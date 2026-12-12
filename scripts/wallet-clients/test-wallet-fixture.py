@@ -188,9 +188,9 @@ class FixtureTests(unittest.TestCase):
         for candidate, fixture, revision, ops, endpoint in (
                 (None, self.release, 'zinder_commit', 'compat_ops', 'lightwalletd'),
                 (self.candidate, self.overlay, 'source_commit', 'ops_endpoint', 'client_endpoint')):
-            health = {'service': 'zinder-compat-lightwalletd', 'network': 'zcash-regtest',
+            health = {'service': 'zinder-lightwalletd', 'network': 'zcash-regtest',
                       'git_commit': fixture[revision]}
-            for field, wrong in [('git_commit', 'f' * 40), ('network', 'zcash-testnet'), ('service', 'zinder-query')]:
+            for field, wrong in [('git_commit', 'f' * 40), ('network', 'zcash-testnet'), ('service', 'zinder-wallet-query')]:
                 with self.subTest(candidate=bool(candidate), field=field):
                     opener = Mock()
                     opener.open.return_value = io.BytesIO(json.dumps(dict(health, **{field: wrong})).encode())
@@ -382,7 +382,7 @@ class FixtureTests(unittest.TestCase):
 
         compose.reset_mock()
         self.assertEqual(lookup(compose, project, legacy), container_id)
-        compose.assert_called_once_with(project, 'ps', '-q', 'zinder-query')
+        compose.assert_called_once_with(project, 'ps', '-q', 'zinder-wallet-query')
 
         for bad_output in ('', 'short', 'g' * 64):
             with self.subTest(bad_output=bad_output):

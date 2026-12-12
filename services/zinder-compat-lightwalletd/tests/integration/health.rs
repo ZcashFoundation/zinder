@@ -14,10 +14,6 @@ use zinder_core::Network;
 use zinder_proto::compat::lightwalletd::{
     ChainSpec, compact_tx_streamer_client::CompactTxStreamerClient,
 };
-use zinder_query::{
-    RocksDbCanonicalReader, RocksDbWalletReader, WalletServingPairSlot, WalletServingQuery,
-    WalletServingReadPair, WalletServingReadiness,
-};
 use zinder_runtime::{
     OpsEndpointHandle, OpsServer, Readiness, ReadinessState, RuntimeService, SupervisedRuntime,
     SupervisedTasks,
@@ -25,6 +21,10 @@ use zinder_runtime::{
 use zinder_testkit::{
     ChainFixture, PublicListenerProbe, WalletServingStoreFixture, next_watch_status,
     sample_regtest_upgrade_activations, watch_ends,
+};
+use zinder_wallet_query::{
+    RocksDbCanonicalReader, RocksDbWalletReader, WalletServingPairSlot, WalletServingQuery,
+    WalletServingReadPair, WalletServingReadiness,
 };
 
 const STREAMER_SERVICE: &str = "cash.z.wallet.sdk.rpc.CompactTxStreamer";
@@ -50,7 +50,7 @@ async fn wallet_mode_listener_health_follows_readyz_through_readiness_and_shutdo
     ));
     let readiness = Readiness::default();
     let serving_readiness = WalletServingReadiness::new(readiness.clone());
-    let runtime = SupervisedRuntime::new(RuntimeService::CompatLightwalletd);
+    let runtime = SupervisedRuntime::new(RuntimeService::Lightwalletd);
     let router = runtime.public_grpc_router(
         LightwalletdGrpcAdapter::new(wallet_query).into_server(),
         zinder_proto::LIGHTWALLETD_COMPAT_FILE_DESCRIPTOR_SET,
@@ -131,7 +131,7 @@ pub(super) async fn spawn_readyz(readiness: &Readiness) -> Result<(SocketAddr, O
     let handle = zinder_runtime::spawn_ops_endpoint(
         ops_address,
         OpsServer {
-            service_name: "zinder-compat-lightwalletd",
+            service_name: "zinder-lightwalletd",
             service_version: "0.0.0",
             network_name: "zcash-regtest",
             advertised_capabilities: Arc::from([]),

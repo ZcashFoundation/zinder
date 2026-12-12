@@ -71,17 +71,17 @@ stores. Capture state bundles and recovery archives again after rebuilding.
 
 | Term | Plain meaning | Where it lives |
 | --- | --- | --- |
-| `CanonicalReader` | The asynchronous, engine-neutral interface to canonical data held at one admitted fence. | `zinder-query` |
-| `WalletProjectionReader` | The asynchronous, engine-neutral interface to wallet projection state held at one admitted source identity. | `zinder-query` |
-| `StorageReadError` | Why a canonical or wallet read returned no value. `QueryError` converts it without changing the public outcome. | `zinder-query` |
-| `RocksDbCanonicalReader`, `RocksDbWalletReader` | The `RocksDB` implementations of the two readers, over admitted secondaries. | `zinder-query` |
-| `WalletServingReadPair` | A canonical reader and a wallet reader proven to describe the same fence, called a serving pair. A request that reads both captures one pair when it starts. | `zinder-query` |
-| `WalletServingPairPublisher` | The reader-process owner that catches up, admits, and publishes serving pairs. | `zinder-query` |
+| `CanonicalReader` | The asynchronous, engine-neutral interface to canonical data held at one admitted fence. | `zinder-wallet-query` |
+| `WalletProjectionReader` | The asynchronous, engine-neutral interface to wallet projection state held at one admitted source identity. | `zinder-wallet-query` |
+| `StorageReadError` | Why a canonical or wallet read returned no value. `QueryError` converts it without changing the public outcome. | `zinder-wallet-query` |
+| `RocksDbCanonicalReader`, `RocksDbWalletReader` | The `RocksDB` implementations of the two readers, over admitted secondaries. | `zinder-wallet-query` |
+| `WalletServingReadPair` | A canonical reader and a wallet reader proven to describe the same fence, called a serving pair. A request that reads both captures one pair when it starts. | `zinder-wallet-query` |
+| `WalletServingPairPublisher` | The reader-process owner that catches up, admits, and publishes serving pairs. | `zinder-wallet-query` |
 | `SupervisedRuntime` | The supervision that stops a wallet-serving runtime's gRPC listener and background tasks together, and ends the calls still open at its drain deadline. | `zinder-runtime` |
-| `WalletQueryApi` | The wallet read and broadcast trait that the gRPC adapters call. The deadline-bound transaction lookup distinguishes a canonical lookup expiring from a forwarded body read timing out. | `zinder-query` |
-| `WalletServingQuery` | The `WalletQueryApi` implementation over a replaceable serving pair. The native and lightwalletd-compatible runtimes share it. | `zinder-query` |
-| `TreeState` | A tree-state read bound to one chain epoch. It carries typed per-pool `finalState` frontier bytes, `None` for a pool not active at that height. Native gRPC encodes them as the `z_gettreestate`-shaped JSON payload. The lightwalletd adapter hex-encodes each pool and rejects `GetTreeState` before Sapling activation with `INVALID_ARGUMENT`, matching Go lightwalletd. Native WalletQuery reads still return inactive pools as `None`. | `zinder-query` |
-| `NativeWalletEndpointCapabilities` | The immutable capability set a native query derives once storage and providers are admitted. | `zinder-query` |
+| `WalletQueryApi` | The wallet read and broadcast trait that the gRPC adapters call. The deadline-bound transaction lookup distinguishes a canonical lookup expiring from a forwarded body read timing out. | `zinder-wallet-query` |
+| `WalletServingQuery` | The `WalletQueryApi` implementation over a replaceable serving pair. The native and lightwalletd-compatible runtimes share it. | `zinder-wallet-query` |
+| `TreeState` | A tree-state read bound to one chain epoch. It carries typed per-pool `finalState` frontier bytes, `None` for a pool not active at that height. Native gRPC encodes them as the `z_gettreestate`-shaped JSON payload. The lightwalletd adapter hex-encodes each pool and rejects `GetTreeState` before Sapling activation with `INVALID_ARGUMENT`, matching Go lightwalletd. Native WalletQuery reads still return inactive pools as `None`. | `zinder-wallet-query` |
+| `NativeWalletEndpointCapabilities` | The immutable capability set a native query derives once storage and providers are admitted. | `zinder-wallet-query` |
 | `MaterializedViewConsumer` | An explorer view builder that applies retained chain events. | `zinder-materialized-views` |
 | `MaterializedViewStore` | The separate store for materialized-view rows, cursors, coverage, and schemas. | `zinder-materialized-views` |
 
@@ -93,7 +93,7 @@ stores. Capture state bundles and recovery archives again after rebuilding.
 | `NodeSet` | The ordered node list, `[node]` then `[node_fallbacks.N]`, read through one active endpoint. | `zinder-source` |
 | `ActiveNodeEndpoint` | The list position a runtime currently reads from, reported as `active_node` on `/readyz`. | `zinder-runtime` |
 | `BroadcastNodeProbe` | What a reader checks on first contact with a broadcast endpoint: its methods, its activation table, and whether its best chain holds a given block. | `zinder-source` |
-| `OrderedBroadcaster` | The ordered, verified endpoints a wallet query broadcasts through. | `zinder-query` |
+| `OrderedBroadcaster` | The ordered, verified endpoints a wallet query broadcasts through. | `zinder-wallet-query` |
 
 ### Client SDK
 
@@ -143,7 +143,7 @@ above, and brevity.
 - Metric labels are bounded enumerations. Never put addresses, transaction
   ids, paths, URLs, or error text in a label. A node endpoint is labeled by its
   list position. Log events use stable snake-case action names such as
-  `canonical_live_append_committed`. [Metrics](../reference/metrics.md) lists
+  `canonical_following_append_committed`. [Metrics](../reference/metrics.md) lists
   the names.
 - When you add or rename a public name, change the protocol, configuration,
   error, metric, and documentation names together. Do not keep an alias unless
@@ -151,9 +151,16 @@ above, and brevity.
 
 ## Runtimes and crates
 
-Use `zinder run lightwalletd` and `zinder run cipherscan` to start the protocol
-adapters. The supervisor uses the same role names in readiness responses.
-The runtime and crate names below identify the implementations.
+Use the same role in `zinder run`, supervisor responses, and RPC metric labels.
+For example, `wallet-query` maps to the `wallet_query` configuration section,
+the `ZINDER_WALLET_QUERY__` environment prefix, and the `zinder-wallet-query`
+service ID. The adapter crates retain their Cargo names
+`zinder-compat-lightwalletd` and `zinder-compat-cipherscan`.
+
+Reserve `phase` for the writer and `stage` for startup and supervisor progress.
+A readiness dependency reports `dependency` and `dependency_cause` in JSON.
+A **source batch** groups blocks fetched from a node. A **settled segment**
+stores immutable history. The **live tail** holds unsettled canonical history.
 
 | Runtime | Role |
 | --- | --- |
@@ -161,16 +168,16 @@ The runtime and crate names below identify the implementations.
 | `zinder-ingest` | Only canonical writer and owner of the live mempool |
 | `zinder-projector` | Only wallet projection writer |
 | `zinder-materializer` | Only materialized-view writer |
-| `zinder-query` | Native `WalletQuery` gRPC server |
-| `zinder-compat-lightwalletd` | Lightwalletd-compatible `CompactTxStreamer` server |
+| `zinder-wallet-query` | Native `WalletQuery` gRPC server |
+| `zinder-lightwalletd` | Lightwalletd-compatible `CompactTxStreamer` server |
 | `zinder-explorer` | Optional `ExplorerQuery` server |
-| `zinder-compat-cipherscan` | Optional Cipherscan-compatible REST and WebSocket adapter |
+| `zinder-cipherscan` | Optional Cipherscan-compatible REST and WebSocket adapter |
 
 [Architecture overview](overview.md) explains how they fit together and which roles each `--preset` (`light-wallet`, `wallet`, `explorer`) activates.
 
 Three crates are published: `zinder-core` (domain values), `zinder-proto`
 (generated protocol modules), and `zinder-client` (the typed Rust client).
-Every other crate is internal: `zinder-segments`, `zinder-store`,
+Every other crate is internal: `zinder-segment-format`, `zinder-store`,
 `zinder-source`, `zinder-runtime`, `zinder-wallet-projection`,
 `zinder-wallet-rocksdb`, `zinder-materialized-views`, `zinder-rocksdb-bulk-load`,
 and `zinder-testkit`.
@@ -264,7 +271,7 @@ crates use their own types and convert at the service adapter.
 
 | Surface | Rust module | Services | Served by |
 | --- | --- | --- | --- |
-| Native wallet API | `zinder_proto::v1::wallet` | `WalletQuery` | `zinder-query` |
+| Native wallet API | `zinder_proto::v1::wallet` | `WalletQuery` | `zinder-wallet-query` |
 | Native explorer API | `zinder_proto::v1::explorer` | `ExplorerQuery` | `zinder-explorer` |
 | Private control APIs | `zinder_proto::v1::ingest` | `CanonicalControl`, `ProjectorControl`, `IngestControl` | `zinder-ingest`, `zinder-projector` |
 | Shared operations messages | `zinder_proto::v1::ops` | `ServerInfo`, `ErrorReason`, readiness messages | Embedded in the surfaces above |

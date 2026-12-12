@@ -1704,7 +1704,7 @@ fn passthrough_wire_check_matches_full_projection_and_rejects_corrupt_tags() -> 
     assert!(!is_passthrough_shielded_block_wire(&[], orchard_nf)?);
     assert!(matches!(
         is_passthrough_shielded_block_wire(&[0x10, 0x80], orchard_nf),
-        Err(zinder_segments::SettledShieldedSegmentError::PayloadIntegrity(_))
+        Err(zinder_segment_format::SettledShieldedSegmentError::PayloadIntegrity(_))
     ));
     Ok(())
 }

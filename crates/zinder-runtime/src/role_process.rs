@@ -29,7 +29,7 @@ pub enum RoleCommand<C, Sub = ()> {
         /// Optional `--config` path used only to read `[ops].listen_addr`.
         config_path: Option<PathBuf>,
     },
-    /// Run a pre-tracing command (such as `zinder-query grpc-healthcheck`)
+    /// Run a pre-tracing command (such as `zinder-wallet-query grpc-healthcheck`)
     /// without installing tracing or reading configuration files.
     CustomNoTracing(Sub),
     /// Print the resolved redacted TOML configuration and exit.
@@ -252,15 +252,15 @@ pub fn emit_runtime_error(service: RuntimeService, error: &(dyn Error + 'static)
             error = %error,
             "materialized-view writer run failed"
         ),
-        RuntimeService::Query => tracing::error!(
-            target: "zinder::query",
-            event = "query_run_failed",
+        RuntimeService::WalletQuery => tracing::error!(
+            target: "zinder::wallet_query",
+            event = "wallet_query_run_failed",
             error = %error,
             "native query run failed"
         ),
-        RuntimeService::CompatLightwalletd => tracing::error!(
-            target: "zinder::compat_lightwalletd",
-            event = "compat_run_failed",
+        RuntimeService::Lightwalletd => tracing::error!(
+            target: "zinder::lightwalletd",
+            event = "lightwalletd_run_failed",
             error = %error,
             "compat run failed"
         ),
@@ -270,9 +270,9 @@ pub fn emit_runtime_error(service: RuntimeService, error: &(dyn Error + 'static)
             error = %error,
             "explorer run failed"
         ),
-        RuntimeService::CompatCipherscan => tracing::error!(
-            target: "zinder::compat::cipherscan",
-            event = "cipherscan_adapter_run_failed",
+        RuntimeService::Cipherscan => tracing::error!(
+            target: "zinder::cipherscan",
+            event = "cipherscan_run_failed",
             error = %error,
             "Cipherscan-compatible REST adapter failed"
         ),

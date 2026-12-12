@@ -139,8 +139,8 @@ pub use metrics::{
     install_metrics_recorder_for_service,
 };
 pub use ops_endpoint::{
-    OpsEndpointHandle, OpsServer, OpsServerError, OpsStatus, PublicStatus, ServedChainStatus,
-    serve_ops_endpoint, spawn_ops_endpoint, spawn_ops_endpoint_for,
+    OpsEndpointHandle, OpsServer, OpsServerError, OpsState, OpsStatus, PublicStatus,
+    ServedChainStatus, serve_ops_endpoint, spawn_ops_endpoint, spawn_ops_endpoint_for,
 };
 pub use ops_healthcheck::{
     DEFAULT_OPS_HEALTHCHECK_PATH, OPS_HEALTHCHECK_TIMEOUT, OPS_LISTEN_ADDR_ENV_VAR,
@@ -156,8 +156,8 @@ pub use public_grpc_server::{
     GrpcReceiveLimit, GrpcReceiveLimitLayer, GrpcReceiveLimits, GrpcRequestDeadline, GrpcSendStall,
     GrpcSendStallLayer, HTTP2_MAX_LOCAL_ERROR_RESETS, MAX_CONCURRENT_STREAMS_PER_CONNECTION,
     PROXY_CLIENT_ADDRESS_HEADER, PublicGrpcLayers, PublicGrpcRouter, PublicGrpcServer,
-    PublicGrpcTls, PublicGrpcTlsSection, QueryTlsSection, RangeAdmissionPolicy, RangeClientKey,
-    ResponseCompression, RetryPushback, WalletRpcMetrics, WalletRpcMetricsLayer,
+    PublicGrpcTls, PublicGrpcTlsSection, RangeAdmissionPolicy, RangeClientKey, ResponseCompression,
+    RetryPushback, WalletQueryTlsSection, WalletRpcMetrics, WalletRpcMetricsLayer,
     guard_public_grpc_bind, public_grpc_reflection, public_grpc_server, public_grpc_server_with,
 };
 pub use readiness::{
@@ -182,21 +182,21 @@ pub use runtime_supervision::{
     RuntimeTaskFailure, ShutdownRequest, SupervisedGrpcRouter, SupervisedRuntime, SupervisedTasks,
 };
 pub use sections::{
-    CipherscanSection, CompatSection, CompatServing, DEFAULT_ALLOW_PUBLIC_BIND,
-    DEFAULT_POSTGRES_CONNECT_TIMEOUT_MS, DEFAULT_POSTGRES_MAX_CONNECTIONS, DEFAULT_POSTGRES_SCHEMA,
+    CipherscanSection, DEFAULT_ALLOW_PUBLIC_BIND, DEFAULT_POSTGRES_CONNECT_TIMEOUT_MS,
+    DEFAULT_POSTGRES_MAX_CONNECTIONS, DEFAULT_POSTGRES_SCHEMA,
     DEFAULT_POSTGRES_STATEMENT_TIMEOUT_MS, DEFAULT_SEGMENT_STORE_REGION,
-    DEFAULT_SEGMENT_STORE_REQUEST_TIMEOUT_MS, DeploymentProfile, DeploymentSection,
-    ExplorerSection, IngestConstructionSection, IngestControlSection, IngestCoverage,
-    IngestFollowSection, IngestMempoolSection, IngestPhaseClassificationSection,
-    IngestRunOverridesSection, IngestSection, IngestTreeStateDensificationSection,
-    IngestTreeStateVerificationSection, MaterializerSection, ObservabilityConfig, OpsSection,
+    DEFAULT_SEGMENT_STORE_REQUEST_TIMEOUT_MS, DeploymentPreset, DeploymentSection, ExplorerSection,
+    IngestConstructionSection, IngestControlSection, IngestCoverage, IngestFollowSection,
+    IngestMempoolSection, IngestPhaseClassificationSection, IngestRunOverridesSection,
+    IngestSection, IngestTreeStateDensificationSection, IngestTreeStateVerificationSection,
+    LightwalletdSection, LightwalletdServing, MaterializerSection, ObservabilityConfig, OpsSection,
     PostgresSslModeSetting, PostgresStorageSection, ProjectorBuildSection, ProjectorControlSection,
-    ProjectorFollowSection, ProjectorSection, QuerySection, ResolvedCanonicalSecondaryStorage,
+    ProjectorFollowSection, ProjectorSection, ResolvedCanonicalSecondaryStorage,
     ResolvedIngestControlReader, ResolvedIngestControlWriter, ResolvedPostgresPoolSettings,
     ResolvedProjectorControl, ResolvedRetention, ResolvedSecondaryStorage,
     ResolvedSegmentStoreSettings, RetentionSection, RocksDbResourceBudgetSection, RuntimeService,
     S3AddressingStyleSetting, SecuritySection, SegmentStoreSection, StorageEngine,
-    StorageRoleSection, StorageSection, TreeStateSelectionName, WalletSection,
+    StorageRoleSection, StorageSection, TreeStateSelectionName, WalletQuerySection, WalletSection,
     defaults as section_defaults, derive_canonical_path, derive_canonical_secondary_path,
     derive_checkpoints_path, derive_explorer_secondary_path, derive_wallet_path,
     derive_wallet_secondary_path, resolve_allow_public_bind,
@@ -455,7 +455,7 @@ pub const fn pasta_backend() -> &'static str {
 /// The `pasta_curves` x86-64 assembly backend (enabled by default in release
 /// images and binary archives via `ZINDER_PASTA_ASM=1`) uses BMI2 and ADX
 /// instructions without runtime dispatch. Because ADX lies above the base
-/// `x86-64-v3` profile, the runtime fails closed before storage opens rather
+/// `x86-64-v3` preset, the runtime fails closed before storage opens rather
 /// than crashing with `SIGILL` on pre-Broadwell/Haswell CPUs (rebuild with
 /// `ZINDER_PASTA_ASM=0` for such hosts). The portable backend and the `AArch64`
 /// and `ARMv7E-M` backends require nothing beyond their target. This is a

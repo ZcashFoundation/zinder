@@ -3,7 +3,7 @@
 //! [`LogCapture`] installs a process-local [`tracing_subscriber::Layer`] that
 //! buffers every emitted event into a `Mutex<Vec<CapturedEvent>>`, and every
 //! opened span, with every value recorded on each of its fields, into a list
-//! of [`CapturedSpan`]s. Tests can then assert on emitted phases, retention
+//! of [`CapturedSpan`]s. Tests can then assert on emitted stages, retention
 //! events, or capability probes without comparing against unstructured
 //! `stderr` text.
 //!
@@ -22,7 +22,7 @@
 //!     run_startup().await;
 //!     let events = capture.events();
 //!     assert!(
-//!         events.iter().any(|event| event.field("phase").is_some_and(|value| value == "check_schema")),
+//!         events.iter().any(|event| event.field("stage").is_some_and(|value| value == "check_schema")),
 //!         "no check_schema event was captured",
 //!     );
 //! }
@@ -344,7 +344,7 @@ mod tests {
     #[test]
     fn capture_target_filter_drops_unmatched_targets() {
         let capture = LogCapture::install_for_target("zinder::startup");
-        info!(target: "zinder::startup", phase = "load_config", "entry");
+        info!(target: "zinder::startup", stage = "load_config", "entry");
         info!(target: "zinder::other", "should be ignored");
         let events = capture.events();
         assert_eq!(events.len(), 1);
@@ -409,12 +409,12 @@ mod tests {
     #[test]
     fn capture_any_matches_a_field() {
         let capture = LogCapture::install();
-        info!(target: "zinder::startup", phase = "open_storage", phase_state = "entry", "begin");
-        info!(target: "zinder::startup", phase = "open_storage", phase_state = "exit", outcome = "ok", elapsed_ms = 12_u64, "done");
+        info!(target: "zinder::startup", stage = "open_storage", stage_state = "entry", "begin");
+        info!(target: "zinder::startup", stage = "open_storage", stage_state = "exit", outcome = "ok", elapsed_ms = 12_u64, "done");
         assert!(capture.any(|event| {
             event.target == "zinder::startup"
-                && event.field("phase") == Some("open_storage")
-                && event.field("phase_state") == Some("exit")
+                && event.field("stage") == Some("open_storage")
+                && event.field("stage_state") == Some("exit")
         }));
     }
 }

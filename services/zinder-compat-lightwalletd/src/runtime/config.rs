@@ -1,4 +1,4 @@
-//! Configuration loading for the `zinder-compat-lightwalletd` runtime.
+//! Configuration loading for the `zinder-lightwalletd` runtime.
 
 use std::{
     net::SocketAddr,
@@ -11,16 +11,11 @@ use thiserror::Error;
 use zcash_address::unified::{Address, Encoding as _};
 use zcash_protocol::consensus::NetworkType;
 use zinder_core::Network;
-use zinder_query::{
-    DEFAULT_TREE_STATE_REPLAY_WAIT, DEFAULT_TREE_STATE_REPLAY_WAITERS_PER_SLOT,
-    ForwardedReadConfig, ForwardedResponseKind, MAX_TREE_STATE_REPLAY_WAIT,
-    MAX_TREE_STATE_REPLAY_WAITERS_PER_SLOT,
-};
-pub use zinder_runtime::CompatServing;
+pub use zinder_runtime::LightwalletdServing;
 use zinder_runtime::{
-    BearerToken, BearerTokenError, ClientAddressSource, CompatSection, ConfigError, ConfigLoader,
-    CorsOrigins, DEFAULT_ALLOW_PUBLIC_BIND, DeploymentProfile, DeploymentSection,
-    GrpcProxyProtocol, IngestControlSection, NetworkSection, OpsSection, PostgresStorageSection,
+    BearerToken, BearerTokenError, ClientAddressSource, ConfigError, ConfigLoader, CorsOrigins,
+    DEFAULT_ALLOW_PUBLIC_BIND, DeploymentPreset, DeploymentSection, GrpcProxyProtocol,
+    IngestControlSection, LightwalletdSection, NetworkSection, OpsSection, PostgresStorageSection,
     PublicGrpcTls, RangeAdmissionPolicy, RedactedCidrs, ResolvedCanonicalSecondaryStorage,
     ResolvedIngestControlReader, ResolvedPostgresPoolSettings, ResolvedSegmentStoreSettings,
     ResponseCompression, RuntimeService, SecuritySection, SegmentStoreSection, StorageEngine,
@@ -38,6 +33,11 @@ use zinder_store::{
     CanonicalReorgPolicy, CanonicalStoreBuildPlanError, CanonicalStoreRequirements,
     RocksDbResourceBudget,
 };
+use zinder_wallet_query::{
+    DEFAULT_TREE_STATE_REPLAY_WAIT, DEFAULT_TREE_STATE_REPLAY_WAITERS_PER_SLOT,
+    ForwardedReadConfig, ForwardedResponseKind, MAX_TREE_STATE_REPLAY_WAIT,
+    MAX_TREE_STATE_REPLAY_WAITERS_PER_SLOT,
+};
 
 use crate::{
     DEFAULT_MAX_CONCURRENT_BLOCK_RANGE_STREAMS, DEFAULT_STALE_TIP_LIMIT, DEFAULT_TIP_WAIT,
@@ -50,22 +50,22 @@ use crate::{
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PublicRoutes {
     /// Whether the listener also answers `GET /status`, as the operational
-    /// endpoint does (`compat.public_status`).
+    /// endpoint does (`lightwalletd.public_status`).
     pub status: bool,
-    /// Whether the listener serves gRPC reflection (`compat.grpc_reflection`).
+    /// Whether the listener serves gRPC reflection (`lightwalletd.grpc_reflection`).
     pub reflection: bool,
 }
 
 /// Resolved lightwalletd compatibility runtime configuration.
 #[derive(Clone, Debug)]
 pub struct LightwalletdConfig {
-    profile: Option<DeploymentProfile>,
+    preset: Option<DeploymentPreset>,
     pub(super) grpc_drain_timeout: Duration,
     pub(super) grpc_close_timeout: Duration,
     /// Target Zcash network.
     pub network: Network,
     /// Compatibility serving mode.
-    pub serving: CompatServing,
+    pub serving: LightwalletdServing,
     /// Canonical storage engine backend.
     pub storage_engine: StorageEngine,
     /// Canonical secondary storage paths and reader tuning.
@@ -146,13 +146,11 @@ pub struct LightwalletdConfig {
     pub node_fallbacks: Vec<NodeTarget>,
 }
 
-/// Command-line overrides for the lightwalletd compat command.
+/// Command-line overrides for the lightwalletd command.
 #[derive(Debug, Default)]
 pub struct LightwalletdConfigOverrides {
     /// Override for `network.name`.
     pub network: Option<String>,
-    /// Override for `compat.serving`.
-    pub serving: Option<CompatServing>,
     /// Override for `storage.path`.
     pub canonical_primary_path: Option<PathBuf>,
     /// Override for `storage.secondary_path`.
@@ -165,21 +163,21 @@ pub struct LightwalletdConfigOverrides {
     pub ingest_control_addr: Option<String>,
     /// Override for `ingest_control.bearer_token_path`.
     pub ingest_control_bearer_token_path: Option<PathBuf>,
-    /// Override for `compat.listen_addr`.
+    /// Override for `lightwalletd.listen_addr`.
     pub listen_addr: Option<SocketAddr>,
     /// Override for `ops.listen_addr`.
     pub ops_listen_addr: Option<SocketAddr>,
     /// Override for `node.json_rpc_addr`.
     pub node_json_rpc_addr: Option<String>,
-    /// Override for `compat.reorg_window_blocks`.
+    /// Override for `lightwalletd.reorg_window_blocks`.
     pub reorg_window_blocks: Option<u32>,
-    /// Override for `compat.donation_address`.
+    /// Override for `lightwalletd.donation_address`.
     pub donation_address: Option<String>,
     /// Whether `--ping-very-insecure` was passed on the command line.
     pub ping_very_insecure: bool,
 }
 
-/// Error returned while resolving lightwalletd compat config or running its gRPC server.
+/// Error returned while resolving lightwalletd config or running its gRPC server.
 #[derive(Debug, Error)]
 pub enum LightwalletdConfigError {
     /// Layered configuration loading or validation failed.
@@ -200,15 +198,15 @@ pub enum LightwalletdConfigError {
 
     /// Canonical/wallet serving pair convergence or refresh error.
     #[error(transparent)]
-    WalletServingPair(#[from] zinder_query::WalletServingPairError),
+    WalletServingPair(#[from] zinder_wallet_query::WalletServingPairError),
 
     /// `IngestControl` startup admission failed.
     #[error(transparent)]
-    IngestControlAdmission(#[from] zinder_query::IngestControlAdmissionError),
+    IngestControlAdmission(#[from] zinder_wallet_query::IngestControlAdmissionError),
 
     /// Native query execution error.
     #[error(transparent)]
-    Query(#[from] zinder_query::QueryError),
+    Query(#[from] zinder_wallet_query::QueryError),
 
     /// Compatibility adapter admission error.
     #[error(transparent)]
@@ -261,21 +259,19 @@ pub enum LightwalletdConfigError {
 }
 
 impl LightwalletdConfig {
-    /// Returns the canonical store requirements implied by the resolved profile and blob policy.
+    /// Returns the canonical store requirements implied by the resolved preset and blob policy.
     #[must_use]
     pub fn canonical_requirements(&self) -> CanonicalStoreRequirements {
-        let profile = self.profile.or_else(|| {
-            (self.serving == CompatServing::LightWallet).then_some(DeploymentProfile::LightWallet)
-        });
-        let requirements = profile.map_or_else(
+        let preset = self.preset;
+        let requirements = preset.map_or_else(
             CanonicalStoreRequirements::default,
-            DeploymentProfile::canonical_requirement,
+            DeploymentPreset::canonical_requirement,
         );
         requirements.with_blob_retention(self.storage.expected_raw_blob_retention)
     }
 }
 
-/// Loads and validates lightwalletd compat configuration.
+/// Loads and validates lightwalletd configuration.
 pub fn load_lightwalletd_config(
     config_path: Option<PathBuf>,
     overrides: LightwalletdConfigOverrides,
@@ -283,7 +279,7 @@ pub fn load_lightwalletd_config(
     load_lightwalletd_config_with_env(config_path, overrides, std::env::vars())
 }
 
-/// Loads and validates lightwalletd compat configuration using explicit
+/// Loads and validates lightwalletd configuration using explicit
 /// `ZINDER_*` environment pairs.
 pub fn load_lightwalletd_config_with_env<I>(
     config_path: Option<PathBuf>,
@@ -327,13 +323,9 @@ fn load_raw_config_from_loader(
     overrides: LightwalletdConfigOverrides,
 ) -> Result<ZinderConfig, ConfigError> {
     loader
-        .with_ops_section(RuntimeService::CompatLightwalletd)?
+        .with_ops_section(RuntimeService::Lightwalletd)?
         .with_security_section()?
         .with_override_if("network.name", overrides.network)?
-        .with_override_if(
-            "compat.serving",
-            overrides.serving.map(|serving| serving.as_str().to_owned()),
-        )?
         .with_override_path_if("storage.path", overrides.canonical_primary_path)?
         .with_override_path_if("storage.secondary_path", overrides.canonical_secondary_root)?
         .with_override_path_if("wallet.path", overrides.wallet_primary_path)?
@@ -344,7 +336,7 @@ fn load_raw_config_from_loader(
             overrides.ingest_control_bearer_token_path,
         )?
         .with_override_if(
-            "compat.listen_addr",
+            "lightwalletd.listen_addr",
             overrides.listen_addr.map(|addr| addr.to_string()),
         )?
         .with_override_if(
@@ -352,21 +344,24 @@ fn load_raw_config_from_loader(
             overrides.ops_listen_addr.map(|addr| addr.to_string()),
         )?
         .with_override_if("node.json_rpc_addr", overrides.node_json_rpc_addr)?
-        .with_override_if("compat.reorg_window_blocks", overrides.reorg_window_blocks)?
-        .with_override_if("compat.donation_address", overrides.donation_address)?
         .with_override_if(
-            "compat.ping_very_insecure",
+            "lightwalletd.reorg_window_blocks",
+            overrides.reorg_window_blocks,
+        )?
+        .with_override_if("lightwalletd.donation_address", overrides.donation_address)?
+        .with_override_if(
+            "lightwalletd.ping_very_insecure",
             overrides.ping_very_insecure.then_some(true),
         )?
         .load()
 }
 
-/// Renders the effective lightwalletd compat configuration in the accepted TOML shape.
+/// Renders the effective lightwalletd configuration in the accepted TOML shape.
 pub fn lightwalletd_config_toml(
     config: &LightwalletdConfig,
 ) -> Result<String, LightwalletdConfigError> {
     let mut storage = StorageSection::from_canonical_secondary(&config.storage);
-    if config.profile.is_some() {
+    if config.preset.is_some() {
         storage.raw_blob_policy = None;
     }
     if config.storage_engine == StorageEngine::Postgres {
@@ -396,7 +391,7 @@ pub fn lightwalletd_config_toml(
         })
     };
     let toml_config = ZinderConfig {
-        deployment: DeploymentSection::from_resolved(config.profile),
+        deployment: DeploymentSection::from_resolved(config.preset),
         network: NetworkSection::from_network(config.network),
         ops: OpsSection::from_resolved(config.ops_listen_addr),
         observability: config.observability.clone(),
@@ -411,7 +406,7 @@ pub fn lightwalletd_config_toml(
                 WalletSection::from_resolved_reader(path.clone(), secondary_path.clone(), rocksdb)
             }),
         ingest_control,
-        compat: build_compat_section(config),
+        lightwalletd: build_lightwalletd_section(config),
         node: config
             .broadcaster
             .as_ref()
@@ -424,8 +419,8 @@ pub fn lightwalletd_config_toml(
     Ok(rendered)
 }
 
-fn build_compat_section(config: &LightwalletdConfig) -> CompatSection {
-    CompatSection {
+fn build_lightwalletd_section(config: &LightwalletdConfig) -> LightwalletdSection {
+    LightwalletdSection {
         listen_addr: Some(config.listen_addr.to_string()),
         tls: config.tls.as_ref().map(PublicGrpcTls::identity_section),
         grpc_web: Some(config.grpc_web),
@@ -482,8 +477,9 @@ fn build_compat_section(config: &LightwalletdConfig) -> CompatSection {
         tip_wait_max_waiters: Some(config.tip_wait_max_waiters.get()),
         donation_address: config.donation_address.clone(),
         ping_very_insecure: Some(config.ping_very_insecure),
-        serving: config.profile.is_none().then_some(config.serving),
-        trust_proxy_client_address: Some(config.client_address_source.trust_proxy_client_address()),
+        trust_client_address_header: Some(
+            config.client_address_source.trust_client_address_header(),
+        ),
         proxy_protocol_trusted_cidrs: RedactedCidrs::from_resolved(
             config.proxy_protocol.is_enabled(),
         ),
@@ -492,7 +488,7 @@ fn build_compat_section(config: &LightwalletdConfig) -> CompatSection {
 }
 
 fn derive_storage_paths(
-    serving: CompatServing,
+    serving: LightwalletdServing,
     storage: &mut StorageSection,
     wallet: Option<&mut WalletSection>,
 ) -> Result<(), ConfigError> {
@@ -510,7 +506,7 @@ fn derive_storage_paths(
         .is_none_or(|section| section.path.is_none() && section.secondary_path.is_none());
     let all_paths_unset = storage.path.is_none()
         && storage.secondary_path.is_none()
-        && (serving != CompatServing::Wallet || all_wallet_unset);
+        && (serving != LightwalletdServing::Wallet || all_wallet_unset);
     let effective_data_dir = storage
         .data_dir
         .as_deref()
@@ -522,7 +518,7 @@ fn derive_storage_paths(
         storage
             .secondary_path
             .get_or_insert_with(|| derive_canonical_secondary_path(dir, "lightwalletd"));
-        if serving == CompatServing::Wallet
+        if serving == LightwalletdServing::Wallet
             && let Some(wallet_section) = wallet
         {
             wallet_section
@@ -537,7 +533,7 @@ fn derive_storage_paths(
 }
 
 /// Validates and resolves an already-deserialized unified [`ZinderConfig`] for
-/// `zinder-compat-lightwalletd`.
+/// `zinder-lightwalletd`.
 #[allow(
     clippy::too_many_lines,
     reason = "lightwalletd config resolution keeps storage, wallet, and serving admission in one function"
@@ -547,16 +543,16 @@ pub fn resolve_lightwalletd_config_from_raw(
 ) -> Result<LightwalletdConfig, LightwalletdConfigError> {
     let serving = resolve_serving(&mut config)?;
     let storage_engine = config.storage.engine.unwrap_or_default();
-    if storage_engine == StorageEngine::Postgres && serving == CompatServing::Wallet {
+    if storage_engine == StorageEngine::Postgres && serving == LightwalletdServing::Wallet {
         return Err(ConfigError::invalid(
-            "storage.engine = \"postgres\" does not support compat.serving = \"wallet\"; select \"light-wallet\"",
+            "storage.engine = \"postgres\" requires deployment.preset = \"light-wallet\" for lightwalletd",
         )
         .into());
     }
     let wallet_present = !config.wallet.is_empty();
-    if serving != CompatServing::Wallet && wallet_present {
+    if serving != LightwalletdServing::Wallet && wallet_present {
         return Err(ConfigError::invalid(format!(
-            "compat.serving = \"{}\" does not accept wallet.path, wallet.secondary_path, or wallet.rocksdb settings; remove the wallet section or select compat.serving = \"wallet\"", serving.as_str()
+            "deployment.preset = \"{}\" does not accept wallet.path, wallet.secondary_path, or wallet.rocksdb settings; remove the wallet section or select deployment.preset = \"wallet\"", serving.as_str()
         ))
         .into());
     }
@@ -567,26 +563,26 @@ pub fn resolve_lightwalletd_config_from_raw(
             storage_engine,
             serving,
             &mut config.storage,
-            (serving == CompatServing::Wallet).then_some(&mut wallet),
+            (serving == LightwalletdServing::Wallet).then_some(&mut wallet),
         )?;
     let (wallet_primary_path, wallet_secondary_root, wallet_rocksdb_budget) =
         resolve_wallet_storage(serving, wallet, &storage)?;
     let (tree_state_replay_wait, tree_state_replay_waiters_per_slot) =
-        resolve_tree_state_replay(&config.compat)?;
-    let forwarded_reads = resolve_forwarded_reads(&config.compat)?;
+        resolve_tree_state_replay(&config.lightwalletd)?;
+    let forwarded_reads = resolve_forwarded_reads(&config.lightwalletd)?;
     let (tip_wait, tip_wait_max_blocks, tip_wait_max_waiters) =
-        resolve_tip_wait(&config.compat, storage.secondary_catchup_interval)?;
+        resolve_tip_wait(&config.lightwalletd, storage.secondary_catchup_interval)?;
     let ResolvedIngestControlReader {
         addr: ingest_control_addr,
         bearer_token_path: ingest_control_bearer_token_path,
         bearer_token: ingest_control_bearer_token,
     } = resolve_compat_ingest_control(storage_engine, config.ingest_control)?;
-    let canonical_reorg_policy = resolve_reorg_policy(&config.compat)?;
+    let canonical_reorg_policy = resolve_reorg_policy(&config.lightwalletd)?;
     let listen_addr_string = config
-        .compat
+        .lightwalletd
         .listen_addr
         .unwrap_or_else(|| "127.0.0.1:9067".to_owned());
-    let listen_addr = parse_socket_addr("compat.listen_addr", &listen_addr_string)?;
+    let listen_addr = parse_socket_addr("lightwalletd.listen_addr", &listen_addr_string)?;
     let ops_listen_addr = resolve_ops_listen_addr(config.ops)?;
     let allow_public_bind = resolve_allow_public_bind(SecuritySection {
         allow_public_bind: Some(
@@ -597,63 +593,68 @@ pub fn resolve_lightwalletd_config_from_raw(
         ),
     })?;
     let pair_convergence_attempts =
-        require_pair_convergence_attempts(config.compat.pair_convergence_attempts)?;
+        require_pair_convergence_attempts(config.lightwalletd.pair_convergence_attempts)?;
     let max_concurrent_block_range_streams = require_max_concurrent_block_range_streams(
-        config.compat.max_concurrent_block_range_streams,
+        config.lightwalletd.max_concurrent_block_range_streams,
     )?;
-    let stale_tip_limit = resolve_stale_tip_limit(config.compat.stale_tip_limit_ms)?;
+    let stale_tip_limit = resolve_stale_tip_limit(config.lightwalletd.stale_tip_limit_ms)?;
     guard_optional_serving_bind("ops.listen_addr", ops_listen_addr, allow_public_bind)?;
     let node = (!config.node.is_empty()).then_some(config.node);
     let full_blocks = storage.full_blocks;
     let (broadcaster, node_fallbacks) =
         resolve_node_list(serving, network, node, config.node_fallbacks)?;
 
-    if let Some(profile) = config.deployment.profile
+    if let Some(preset) = config.deployment.preset
         && matches!(
-            profile,
-            DeploymentProfile::Wallet | DeploymentProfile::Explorer
+            preset,
+            DeploymentPreset::Wallet | DeploymentPreset::Explorer
         )
         && full_blocks != Some(true)
         && broadcaster.is_none()
     {
         return Err(ConfigError::invalid(format!(
-            "the {} profile requires [node] for verified mined transaction bytes",
-            profile.as_str(),
+            "the {} preset requires [node] for verified mined transaction bytes",
+            preset.as_str(),
         ))
         .into());
     }
 
     let grpc_web = config
-        .compat
+        .lightwalletd
         .grpc_web
         .unwrap_or(zinder_runtime::section_defaults::DEFAULT_GRPC_WEB);
-    let cors_origins = config.compat.cors_origins;
-    let client_address_source = ClientAddressSource::from_trust_proxy_client_address(
-        config.compat.trust_proxy_client_address.unwrap_or(false),
+    let cors_origins = config.lightwalletd.cors_origins;
+    let client_address_source = ClientAddressSource::from_trust_client_address_header(
+        config
+            .lightwalletd
+            .trust_client_address_header
+            .unwrap_or(false),
     );
     let tls = config
-        .compat
+        .lightwalletd
         .tls
-        .map(|section| PublicGrpcTls::resolve("compat", section.into(), client_address_source))
+        .map(|section| {
+            PublicGrpcTls::resolve("lightwalletd", section.into(), client_address_source)
+        })
         .transpose()?;
     guard_public_grpc_bind(
-        "compat.listen_addr",
+        "lightwalletd.listen_addr",
         listen_addr,
         allow_public_bind,
         tls.as_ref(),
     )?;
     let proxy_protocol = GrpcProxyProtocol::resolve(
-        config.compat.proxy_protocol_trusted_cidrs.as_deref(),
+        config.lightwalletd.proxy_protocol_trusted_cidrs.as_deref(),
         client_address_source,
     )?;
-    let range_admission =
-        config
-            .compat
-            .range_admission
-            .resolve("compat", client_address_source, tls.as_ref())?;
+    let range_admission = config.lightwalletd.range_admission.resolve(
+        "lightwalletd",
+        client_address_source,
+        tls.as_ref(),
+    )?;
 
     Ok(LightwalletdConfig {
-        profile: config.deployment.profile,
+        preset: config.deployment.preset,
         network,
         serving,
         storage_engine,
@@ -672,22 +673,22 @@ pub fn resolve_lightwalletd_config_from_raw(
         tls,
         grpc_web,
         cors_origins,
-        response_compression: config.compat.response_compression,
+        response_compression: config.lightwalletd.response_compression,
         public_routes: PublicRoutes {
-            status: config.compat.public_status.unwrap_or(false),
+            status: config.lightwalletd.public_status.unwrap_or(false),
             reflection: config
-                .compat
+                .lightwalletd
                 .grpc_reflection
                 .unwrap_or(zinder_runtime::section_defaults::DEFAULT_GRPC_REFLECTION),
         },
         grpc_drain_timeout: config
-            .compat
+            .lightwalletd
             .grpc_drain_timeout_ms
             .map_or(zinder_runtime::GRPC_SERVER_DRAIN_TIMEOUT, |timeout| {
                 Duration::from_millis(timeout.get())
             }),
         grpc_close_timeout: config
-            .compat
+            .lightwalletd
             .grpc_close_timeout_ms
             .map_or(zinder_runtime::GRPC_SERVER_CLOSE_TIMEOUT, |timeout| {
                 Duration::from_millis(timeout.get())
@@ -708,8 +709,8 @@ pub fn resolve_lightwalletd_config_from_raw(
         tip_wait,
         tip_wait_max_blocks,
         tip_wait_max_waiters,
-        donation_address: resolve_donation_address(config.compat.donation_address, network)?,
-        ping_very_insecure: config.compat.ping_very_insecure.unwrap_or(false),
+        donation_address: resolve_donation_address(config.lightwalletd.donation_address, network)?,
+        ping_very_insecure: config.lightwalletd.ping_very_insecure.unwrap_or(false),
         broadcaster,
         node_fallbacks,
     })
@@ -726,11 +727,11 @@ fn resolve_donation_address(
     };
     if address.len() > 255 {
         return Err(ConfigError::invalid(
-            "compat.donation_address must be at most 255 characters",
+            "lightwalletd.donation_address must be at most 255 characters",
         ));
     }
     let (address_network, _, _) = Address::decode(&address).map_err(|_| {
-        ConfigError::invalid("compat.donation_address must be a Zcash Unified Address")
+        ConfigError::invalid("lightwalletd.donation_address must be a Zcash Unified Address")
     })?;
     if !matches!(
         (address_network, network),
@@ -739,44 +740,33 @@ fn resolve_donation_address(
             | (NetworkType::Regtest, Network::ZcashRegtest)
     ) {
         return Err(ConfigError::invalid(
-            "compat.donation_address must match the configured network",
+            "lightwalletd.donation_address must match the configured network",
         ));
     }
     Ok(Some(address))
 }
 
 fn resolve_reorg_policy(
-    compat: &CompatSection,
+    lightwalletd: &LightwalletdSection,
 ) -> Result<CanonicalReorgPolicy, LightwalletdConfigError> {
     Ok(CanonicalReorgPolicy::new(
-        compat
+        lightwalletd
             .reorg_window_blocks
             .unwrap_or(zinder_store::DEFAULT_REORG_WINDOW_BLOCKS),
     )?)
 }
 
-fn resolve_serving(config: &mut ZinderConfig) -> Result<CompatServing, ConfigError> {
-    let Some(profile) = config.deployment.profile else {
-        return Ok(config.compat.serving.unwrap_or_default());
+fn resolve_serving(config: &mut ZinderConfig) -> Result<LightwalletdServing, ConfigError> {
+    let Some(preset) = config.deployment.preset else {
+        return Ok(LightwalletdServing::Wallet);
     };
-    let serving = if profile == DeploymentProfile::LightWallet {
-        CompatServing::LightWallet
+    let serving = if preset == DeploymentPreset::LightWallet {
+        LightwalletdServing::LightWallet
     } else {
-        CompatServing::Wallet
+        LightwalletdServing::Wallet
     };
-    if config
-        .compat
-        .serving
-        .is_some_and(|configured| configured != serving)
-    {
-        return Err(ConfigError::invalid(format!(
-            "deployment.profile = \"{}\" requires compat.serving = \"{}\". To select this profile, remove conflicting overrides",
-            profile.as_str(),
-            serving.as_str(),
-        )));
-    }
     config.storage.raw_blob_policy =
-        Some(profile.resolve_raw_blob_retention(
+        Some(preset.resolve_raw_blob_retention(
             config.storage.full_blocks,
             config.storage.raw_blob_policy,
         )?);
@@ -792,11 +782,11 @@ type WalletStorage = (
 );
 
 fn resolve_wallet_storage(
-    serving: CompatServing,
+    serving: LightwalletdServing,
     wallet: WalletSection,
     storage: &ResolvedCanonicalSecondaryStorage,
 ) -> Result<WalletStorage, LightwalletdConfigError> {
-    if serving != CompatServing::Wallet {
+    if serving != LightwalletdServing::Wallet {
         return Ok((None, None, None));
     }
     let wallet_primary_path = require_field(wallet.path, "wallet.path")?;
@@ -821,12 +811,13 @@ fn resolve_wallet_storage(
 /// `node.json_rpc_addr` is an error rather than a compatibility process
 /// without `SendTransaction`.
 fn resolve_node_list(
-    serving: CompatServing,
+    serving: LightwalletdServing,
     network: Network,
     node: Option<NodeSection>,
     node_fallbacks: NodeFallbackSections,
 ) -> Result<(Option<NodeTarget>, Vec<NodeTarget>), ConfigError> {
-    if serving == CompatServing::LightWallet && (node.is_none() || !node_fallbacks.is_empty()) {
+    if serving == LightwalletdServing::LightWallet && (node.is_none() || !node_fallbacks.is_empty())
+    {
         return Err(ConfigError::invalid(
             "light-wallet serving requires one [node] and does not accept node_fallbacks",
         ));
@@ -848,18 +839,18 @@ fn require_pair_convergence_attempts(
     let configured_attempts = configured_attempts.unwrap_or(DEFAULT_PAIR_CONVERGENCE_ATTEMPTS);
     let Some(non_zero_attempts) = NonZeroU8::new(configured_attempts) else {
         return Err(ConfigError::invalid(
-            "compat.pair_convergence_attempts must be greater than zero",
+            "lightwalletd.pair_convergence_attempts must be greater than zero",
         ));
     };
     if non_zero_attempts.get() > MAX_PAIR_CONVERGENCE_ATTEMPTS {
         return Err(ConfigError::invalid(format!(
-            "compat.pair_convergence_attempts must not exceed {MAX_PAIR_CONVERGENCE_ATTEMPTS}",
+            "lightwalletd.pair_convergence_attempts must not exceed {MAX_PAIR_CONVERGENCE_ATTEMPTS}",
         )));
     }
     Ok(non_zero_attempts)
 }
 
-/// Largest accepted `compat.max_concurrent_block_range_streams`.
+/// Largest accepted `lightwalletd.max_concurrent_block_range_streams`.
 const MAX_CONCURRENT_BLOCK_RANGE_STREAMS: u32 = 65_536;
 
 fn require_max_concurrent_block_range_streams(
@@ -872,7 +863,7 @@ fn require_max_concurrent_block_range_streams(
         .filter(|streams| streams.get() <= MAX_CONCURRENT_BLOCK_RANGE_STREAMS)
         .ok_or_else(|| {
             ConfigError::invalid(format!(
-                "compat.max_concurrent_block_range_streams must be between 1 and \
+                "lightwalletd.max_concurrent_block_range_streams must be between 1 and \
                  {MAX_CONCURRENT_BLOCK_RANGE_STREAMS}",
             ))
         })
@@ -880,11 +871,13 @@ fn require_max_concurrent_block_range_streams(
 
 /// Resolves the tree-state rebuild wait and waiters per slot.
 fn resolve_tree_state_replay(
-    compat: &CompatSection,
+    lightwalletd: &LightwalletdSection,
 ) -> Result<(Duration, NonZeroU32), ConfigError> {
     Ok((
-        resolve_tree_state_replay_wait(compat.tree_state_replay_wait_ms)?,
-        resolve_tree_state_replay_waiters_per_slot(compat.tree_state_replay_waiters_per_slot)?,
+        resolve_tree_state_replay_wait(lightwalletd.tree_state_replay_wait_ms)?,
+        resolve_tree_state_replay_waiters_per_slot(
+            lightwalletd.tree_state_replay_waiters_per_slot,
+        )?,
     ))
 }
 
@@ -896,7 +889,7 @@ fn resolve_tree_state_replay_wait(configured_ms: Option<u64>) -> Result<Duration
             let wait = Duration::from_millis(configured_ms);
             if wait > MAX_TREE_STATE_REPLAY_WAIT {
                 return Err(ConfigError::invalid(format!(
-                    "compat.tree_state_replay_wait_ms must not exceed {}",
+                    "lightwalletd.tree_state_replay_wait_ms must not exceed {}",
                     MAX_TREE_STATE_REPLAY_WAIT.as_millis()
                 )));
             }
@@ -916,7 +909,7 @@ fn resolve_tree_state_replay_waiters_per_slot(
                 .filter(|waiters| *waiters <= MAX_TREE_STATE_REPLAY_WAITERS_PER_SLOT)
                 .ok_or_else(|| {
                     ConfigError::invalid(format!(
-                        "compat.tree_state_replay_waiters_per_slot must be in 1..={MAX_TREE_STATE_REPLAY_WAITERS_PER_SLOT}"
+                        "lightwalletd.tree_state_replay_waiters_per_slot must be in 1..={MAX_TREE_STATE_REPLAY_WAITERS_PER_SLOT}"
                     ))
                 })
         },
@@ -924,31 +917,33 @@ fn resolve_tree_state_replay_waiters_per_slot(
 }
 
 /// Resolves the forwarded-read admission and cache settings.
-fn resolve_forwarded_reads(compat: &CompatSection) -> Result<ForwardedReadConfig, ConfigError> {
+fn resolve_forwarded_reads(
+    lightwalletd: &LightwalletdSection,
+) -> Result<ForwardedReadConfig, ConfigError> {
     ForwardedReadConfig::resolve(
-        compat.forwarded_read_max_concurrent,
-        Some(compat.forwarded_read_wait_ms.unwrap_or(8_000)),
-        compat.forwarded_read_waiters_per_slot,
-        compat.forwarded_transaction_cache_bytes,
+        lightwalletd.forwarded_read_max_concurrent,
+        Some(lightwalletd.forwarded_read_wait_ms.unwrap_or(8_000)),
+        lightwalletd.forwarded_read_waiters_per_slot,
+        lightwalletd.forwarded_transaction_cache_bytes,
     )
     .and_then(|config| {
         config.resolve_response_limit(
             ForwardedResponseKind::UtxoResponse,
-            compat.forwarded_utxo_response_max_concurrent,
-            compat.forwarded_utxo_response_max_waiters,
+            lightwalletd.forwarded_utxo_response_max_concurrent,
+            lightwalletd.forwarded_utxo_response_max_waiters,
         )
     })
     .and_then(|config| {
         config.resolve_response_limit(
             ForwardedResponseKind::HistoryStream,
-            compat.forwarded_history_stream_max_concurrent,
-            compat.forwarded_history_stream_max_waiters,
+            lightwalletd.forwarded_history_stream_max_concurrent,
+            lightwalletd.forwarded_history_stream_max_waiters,
         )
     })
-    .map_err(|error| ConfigError::invalid(format!("compat.{error}")))
+    .map_err(|error| ConfigError::invalid(format!("lightwalletd.{error}")))
 }
 
-/// Shortest accepted nonzero `compat.stale_tip_limit_ms`, which keeps a
+/// Shortest accepted nonzero `lightwalletd.stale_tip_limit_ms`, which keeps a
 /// limit written in seconds from refusing every tip call.
 const MIN_STALE_TIP_LIMIT: Duration = Duration::from_mins(5);
 
@@ -962,7 +957,7 @@ fn resolve_stale_tip_limit(configured_ms: Option<u64>) -> Result<StaleTipLimit, 
             let limit = Duration::from_millis(configured_ms);
             if limit < MIN_STALE_TIP_LIMIT {
                 return Err(ConfigError::invalid(format!(
-                    "compat.stale_tip_limit_ms must be 0 or at least {}",
+                    "lightwalletd.stale_tip_limit_ms must be 0 or at least {}",
                     MIN_STALE_TIP_LIMIT.as_millis()
                 )));
             }
@@ -976,27 +971,28 @@ fn resolve_stale_tip_limit(configured_ms: Option<u64>) -> Result<StaleTipLimit, 
 /// Every serving mode shares them. A nonzero wait must span two catch-up
 /// intervals, because a shorter one cannot reliably see the next publication.
 fn resolve_tip_wait(
-    compat: &CompatSection,
+    lightwalletd: &LightwalletdSection,
     catchup_interval: Duration,
 ) -> Result<(Duration, NonZeroU32, NonZeroU32), ConfigError> {
-    let tip_wait = compat
+    let tip_wait = lightwalletd
         .tip_wait_ms
         .map_or(DEFAULT_TIP_WAIT, Duration::from_millis);
     if !tip_wait.is_zero() && tip_wait < catchup_interval.saturating_mul(2) {
         return Err(ConfigError::invalid(format!(
-            "compat.tip_wait_ms must be 0 or at least twice storage.secondary_catchup_interval_ms ({}), because a shorter wait cannot reliably see the next publication",
+            "lightwalletd.tip_wait_ms must be 0 or at least twice storage.secondary_catchup_interval_ms ({}), because a shorter wait cannot reliably see the next publication",
             catchup_interval.saturating_mul(2).as_millis()
         )));
     }
-    let max_blocks = match compat.tip_wait_max_blocks {
+    let max_blocks = match lightwalletd.tip_wait_max_blocks {
         None => DEFAULT_TIP_WAIT_MAX_BLOCKS,
-        Some(configured) => NonZeroU32::new(configured)
-            .ok_or_else(|| ConfigError::invalid("compat.tip_wait_max_blocks must be at least 1"))?,
+        Some(configured) => NonZeroU32::new(configured).ok_or_else(|| {
+            ConfigError::invalid("lightwalletd.tip_wait_max_blocks must be at least 1")
+        })?,
     };
-    let max_waiters = match compat.tip_wait_max_waiters {
+    let max_waiters = match lightwalletd.tip_wait_max_waiters {
         None => DEFAULT_TIP_WAIT_MAX_WAITERS,
         Some(configured) => NonZeroU32::new(configured).ok_or_else(|| {
-            ConfigError::invalid("compat.tip_wait_max_waiters must be at least 1")
+            ConfigError::invalid("lightwalletd.tip_wait_max_waiters must be at least 1")
         })?,
     };
     Ok((tip_wait, max_blocks, max_waiters))
@@ -1076,7 +1072,7 @@ type ResolvedCompatStorageBackend = (
 
 fn resolve_compat_storage_backend(
     storage_engine: StorageEngine,
-    serving: CompatServing,
+    serving: LightwalletdServing,
     storage_section: &mut StorageSection,
     wallet_section: Option<&mut WalletSection>,
 ) -> Result<ResolvedCompatStorageBackend, ConfigError> {
@@ -1189,12 +1185,12 @@ mod tests {
     #[test]
     fn grpc_shutdown_timeouts_load_and_render() -> Result<(), Box<dyn std::error::Error>> {
         let env = [
-            ("ZINDER_DEPLOYMENT__PROFILE", "light-wallet"),
+            ("ZINDER_DEPLOYMENT__PRESET", "light-wallet"),
             ("ZINDER_NETWORK__NAME", "zcash-regtest"),
             ("ZINDER_NODE__JSON_RPC_ADDR", "http://127.0.0.1:18232"),
             ("ZINDER_INGEST_CONTROL__ADDR", "http://127.0.0.1:9081"),
-            ("ZINDER_COMPAT__GRPC_DRAIN_TIMEOUT_MS", "6000"),
-            ("ZINDER_COMPAT__GRPC_CLOSE_TIMEOUT_MS", "1000"),
+            ("ZINDER_LIGHTWALLETD__GRPC_DRAIN_TIMEOUT_MS", "6000"),
+            ("ZINDER_LIGHTWALLETD__GRPC_CLOSE_TIMEOUT_MS", "1000"),
         ]
         .map(|(key, setting)| (key.to_owned(), setting.to_owned()));
         let config =
@@ -1203,8 +1199,14 @@ mod tests {
         assert_eq!(config.grpc_close_timeout, Duration::from_secs(1));
         let rendered = lightwalletd_config_toml(&config)?;
         let rendered: ZinderConfig = toml::from_str(&rendered)?;
-        assert_eq!(rendered.compat.grpc_drain_timeout_ms, NonZeroU64::new(6000));
-        assert_eq!(rendered.compat.grpc_close_timeout_ms, NonZeroU64::new(1000));
+        assert_eq!(
+            rendered.lightwalletd.grpc_drain_timeout_ms,
+            NonZeroU64::new(6000)
+        );
+        assert_eq!(
+            rendered.lightwalletd.grpc_close_timeout_ms,
+            NonZeroU64::new(1000)
+        );
         Ok(())
     }
 
@@ -1213,7 +1215,7 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error>> {
         let env = [
             (
-                "ZINDER_DEPLOYMENT__PROFILE".to_owned(),
+                "ZINDER_DEPLOYMENT__PRESET".to_owned(),
                 "light-wallet".to_owned(),
             ),
             (
@@ -1243,7 +1245,7 @@ mod tests {
             ),
             (
                 "ZINDER_STORAGE__SEGMENT_STORE__BUCKET".to_owned(),
-                "zinder-segments".to_owned(),
+                "zinder-segment-format".to_owned(),
             ),
             (
                 "ZINDER_STORAGE__SEGMENT_STORE__ACCESS_KEY_ID".to_owned(),
@@ -1257,7 +1259,7 @@ mod tests {
         let loaded =
             load_lightwalletd_config_with_env(None, LightwalletdConfigOverrides::default(), env)?;
         assert_eq!(loaded.storage_engine, StorageEngine::Postgres);
-        assert_eq!(loaded.serving, CompatServing::LightWallet);
+        assert_eq!(loaded.serving, LightwalletdServing::LightWallet);
         assert_eq!(
             loaded.storage.secondary_catchup_interval,
             Duration::from_millis(250)
@@ -1297,7 +1299,7 @@ mod tests {
         ];
 
         let mut wallet_env = base_env.to_vec();
-        wallet_env.push(("ZINDER_COMPAT__SERVING".to_owned(), "wallet".to_owned()));
+        wallet_env.push(("ZINDER_DEPLOYMENT__PRESET".to_owned(), "wallet".to_owned()));
         let wallet_err = load_lightwalletd_config_with_env(
             None,
             LightwalletdConfigOverrides::default(),
@@ -1309,7 +1311,7 @@ mod tests {
 
         let mut ic_env = base_env.to_vec();
         ic_env.push((
-            "ZINDER_COMPAT__SERVING".to_owned(),
+            "ZINDER_DEPLOYMENT__PRESET".to_owned(),
             "light-wallet".to_owned(),
         ));
         ic_env.push((

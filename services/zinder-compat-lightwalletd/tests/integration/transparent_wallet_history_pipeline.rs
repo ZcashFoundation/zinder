@@ -40,14 +40,14 @@ use zinder_core::{
     },
 };
 use zinder_proto::compat::lightwalletd::{self, compact_tx_streamer_server::CompactTxStreamer};
-use zinder_query::{
+use zinder_source::{NodeAuth, ZebraJsonRpcSource};
+use zinder_store::RawBlobRetention;
+use zinder_testkit::{ChainFixture, FixtureTransactionRows, WalletServingStoreFixture};
+use zinder_wallet_query::{
     ForwardedReadConfig, ForwardedReadLimit, OrderedBroadcaster, RocksDbCanonicalReader,
     RocksDbWalletReader, WalletQueryApi as _, WalletServingPairSlot, WalletServingQuery,
     WalletServingReadPair,
 };
-use zinder_source::{NodeAuth, ZebraJsonRpcSource};
-use zinder_store::RawBlobRetention;
-use zinder_testkit::{ChainFixture, FixtureTransactionRows, WalletServingStoreFixture};
 
 use crate::common::verified_node::one_upgrade_per_height;
 
@@ -917,7 +917,7 @@ async fn default_transactions_in_order_fallback_starts_futures_on_demand() -> Re
     let epoch_id = pair.chain_epoch().id;
     let ids: Vec<TransactionId> = (0..24).map(|seq| sequence_txid(0x40, seq)).collect();
 
-    let mut fallback = zinder_query::TransactionsInOrder::empty();
+    let mut fallback = zinder_wallet_query::TransactionsInOrder::empty();
     assert!(!fallback.has_remaining());
     assert!(fallback.next_batch(4).await.is_empty());
 
@@ -1014,7 +1014,7 @@ async fn default_transactions_in_order_without_explicit_pin_locks_one_epoch_acro
     )?;
     let (slot, updater) = WalletServingPairSlot::with_updater(
         Arc::clone(&pair_one),
-        zinder_query::EpochPinRetention::default(),
+        zinder_wallet_query::EpochPinRetention::default(),
     );
     let query_one = WalletServingQuery::from_serving_pair_slot(slot)
         .with_node_broadcast(Some(OrderedBroadcaster::new(source_one, [])))
@@ -1050,7 +1050,7 @@ async fn default_transactions_in_order_without_explicit_pin_locks_one_epoch_acro
         .await;
     assert!(matches!(
         evicted,
-        Err(zinder_query::QueryError::ChainEpochPinUnavailable { chain_epoch_id })
+        Err(zinder_wallet_query::QueryError::ChainEpochPinUnavailable { chain_epoch_id })
             if chain_epoch_id == epoch_one
     ));
     Ok(())

@@ -26,13 +26,13 @@ use zinder_proto::v1::{
     },
 };
 use zinder_proto::wire::{outpoint_from_message, post_quantum_lock_message};
-use zinder_query::{
-    RocksDbCanonicalReader, RocksDbWalletReader, WalletServingPairSlot, WalletServingReadPair,
-};
 use zinder_runtime::{Readiness, ReadinessState, connect_zinder_grpc};
 use zinder_source::{TransparentReceiver, parse_transparent_receiver};
 use zinder_testkit::{
     NU8_ACTIVATION_HEIGHT, Nu8RegtestChain, Nu8TransactionOracle, WalletServingStoreFixture,
+};
+use zinder_wallet_query::{
+    RocksDbCanonicalReader, RocksDbWalletReader, WalletServingPairSlot, WalletServingReadPair,
 };
 use zinder_wallet_rocksdb::RocksDbWalletSecondary;
 

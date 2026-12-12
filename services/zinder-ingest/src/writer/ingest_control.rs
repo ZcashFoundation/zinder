@@ -69,7 +69,7 @@ pub struct CanonicalIngestControlGrpcAdapter {
     network: Network,
     canonical: CanonicalControlHandle,
     mempool: LiveMempoolOwner,
-    node_source: Arc<dyn NodeSource>,
+    block_source: Arc<dyn NodeSource>,
     bearer_token: Option<BearerToken>,
     readiness: ComposedReadiness,
 }
@@ -89,14 +89,14 @@ impl CanonicalIngestControlGrpcAdapter {
         network: Network,
         canonical: CanonicalControlHandle,
         mempool: LiveMempoolOwner,
-        node_source: Arc<dyn NodeSource>,
+        block_source: Arc<dyn NodeSource>,
         readiness: ComposedReadiness,
     ) -> Self {
         Self {
             network,
             canonical,
             mempool,
-            node_source,
+            block_source,
             bearer_token: None,
             readiness,
         }
@@ -123,7 +123,7 @@ impl CanonicalIngestControlGrpcAdapter {
 
     fn advertised_capabilities(&self) -> Vec<String> {
         let chain_value_pools_supported = self
-            .node_source
+            .block_source
             .capabilities()
             .supports(NodeCapability::ChainValuePools);
         capabilities_for_surface(CapabilitySurface::Ingest)
@@ -320,7 +320,7 @@ impl IngestControl for CanonicalIngestControlGrpcAdapter {
         request: Request<wallet::ChainValuePoolsAtTipRequest>,
     ) -> Result<Response<wallet::ChainValuePoolsAtTipResponse>, Status> {
         if !self
-            .node_source
+            .block_source
             .capabilities()
             .supports(NodeCapability::ChainValuePools)
         {
@@ -332,7 +332,7 @@ impl IngestControl for CanonicalIngestControlGrpcAdapter {
             .wait(self.current_chain_epoch())
             .await?;
         let value_pools = self
-            .node_source
+            .block_source
             .fetch_chain_value_pools_at_tip()
             .await
             .map_err(|error| status_from_source_error(&error))?;
@@ -1786,7 +1786,7 @@ mod tests {
                 upstream_verification_progress: Some(0.99),
                 upstream_health: UpstreamHealth {
                     source: std::borrow::Cow::Borrowed("verification_progress_fallback"),
-                    reason: std::borrow::Cow::Borrowed("estimated_gap_above_floor"),
+                    reason: std::borrow::Cow::Borrowed("estimated_gap_exceeded"),
                 },
             }),
         );
@@ -1861,7 +1861,7 @@ mod tests {
                 upstream_verification_progress: Some(0.99),
                 upstream_health: UpstreamHealth {
                     source: std::borrow::Cow::Borrowed("verification_progress_fallback"),
-                    reason: std::borrow::Cow::Borrowed("estimated_gap_above_floor"),
+                    reason: std::borrow::Cow::Borrowed("estimated_gap_exceeded"),
                 },
             }),
         );
@@ -2289,7 +2289,7 @@ mod tests {
         Box<dyn std::error::Error>,
     > {
         let bearer_token = BearerToken::from_str("fixture-control-token")?;
-        let node_source: Arc<dyn NodeSource> = Arc::new(ZebraJsonRpcSource::new(
+        let block_source: Arc<dyn NodeSource> = Arc::new(ZebraJsonRpcSource::new(
             zinder_core::Network::ZcashTestnet,
             "http://127.0.0.1:1",
             NodeAuth::None,
@@ -2305,7 +2305,7 @@ mod tests {
             zinder_core::Network::ZcashTestnet,
             canonical,
             owner,
-            node_source,
+            block_source,
             readiness,
         )
         .with_bearer_token(Some(bearer_token));
@@ -2474,7 +2474,7 @@ mod tests {
             .await?;
 
         let bearer_token = BearerToken::from_str("fixture-control-token")?;
-        let node_source: Arc<dyn NodeSource> = Arc::new(ZebraJsonRpcSource::new(
+        let block_source: Arc<dyn NodeSource> = Arc::new(ZebraJsonRpcSource::new(
             zinder_core::Network::ZcashTestnet,
             "http://127.0.0.1:1",
             NodeAuth::None,
@@ -2497,7 +2497,7 @@ mod tests {
             zinder_core::Network::ZcashTestnet,
             canonical.clone(),
             owner.clone(),
-            node_source,
+            block_source,
             readiness,
         )
         .with_bearer_token(Some(bearer_token));
@@ -2803,7 +2803,7 @@ mod tests {
 
         let readiness = ComposedReadiness::new(Readiness::default(), &[]);
         readiness.publish_admission(ReadinessState::ready(Some(1)));
-        let node_source: Arc<dyn NodeSource> = Arc::new(ZebraJsonRpcSource::new(
+        let block_source: Arc<dyn NodeSource> = Arc::new(ZebraJsonRpcSource::new(
             zinder_core::Network::ZcashTestnet,
             "http://127.0.0.1:1",
             NodeAuth::None,
@@ -2813,7 +2813,7 @@ mod tests {
             zinder_core::Network::ZcashTestnet,
             canonical.clone(),
             owner.clone(),
-            node_source,
+            block_source,
             readiness,
         );
 

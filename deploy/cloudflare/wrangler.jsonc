@@ -28,7 +28,7 @@
   "vars": {
     "CONTAINER_INSTANCE_NAME": "testnet-cloudsql-enam",
     "CONTAINER_LOCATION_HINT": "enam",
-    "ZINDER_DEPLOYMENT__PROFILE": "light-wallet",
+    "ZINDER_DEPLOYMENT__PRESET": "light-wallet",
     "ZINDER_NETWORK__NAME": "zcash-testnet",
     "ZINDER_STORAGE__ENGINE": "postgres",
     "ZINDER_STORAGE__POSTGRES__SSL_MODE": "verify-full",
@@ -40,10 +40,10 @@
     "ZINDER_NODE__AUTH__METHOD": "basic",
     "ZINDER_NODE__AUTH__USERNAME": "zinder_rpc",
     "ZINDER_SECURITY__ALLOW_PUBLIC_BIND": "true",
-    "ZINDER_COMPAT__LISTEN_ADDR": "0.0.0.0:9067",
-    "ZINDER_COMPAT__GRPC_WEB": "true",
-    "ZINDER_COMPAT__CORS_ORIGINS": "*",
-    "ZINDER_COMPAT__TRUST_PROXY_CLIENT_ADDRESS": "true",
+    "ZINDER_LIGHTWALLETD__LISTEN_ADDR": "0.0.0.0:9067",
+    "ZINDER_LIGHTWALLETD__GRPC_WEB": "true",
+    "ZINDER_LIGHTWALLETD__CORS_ORIGINS": "*",
+    "ZINDER_LIGHTWALLETD__TRUST_CLIENT_ADDRESS_HEADER": "true",
     "ZINDER_OPS__LISTEN_ADDR": "0.0.0.0:9108"
   },
   "env": {
@@ -68,7 +68,7 @@
       "vars": {
         "CONTAINER_INSTANCE_NAME": "mainnet-cloudsql-enam",
         "CONTAINER_LOCATION_HINT": "enam",
-        "ZINDER_DEPLOYMENT__PROFILE": "light-wallet",
+        "ZINDER_DEPLOYMENT__PRESET": "light-wallet",
         "ZINDER_NETWORK__NAME": "zcash-mainnet",
         "ZINDER_STORAGE__ENGINE": "postgres",
         "ZINDER_STORAGE__POSTGRES__SSL_MODE": "verify-full",
@@ -80,10 +80,10 @@
         "ZINDER_NODE__AUTH__METHOD": "basic",
         "ZINDER_NODE__AUTH__USERNAME": "zinder_rpc",
         "ZINDER_SECURITY__ALLOW_PUBLIC_BIND": "true",
-        "ZINDER_COMPAT__LISTEN_ADDR": "0.0.0.0:9067",
-        "ZINDER_COMPAT__GRPC_WEB": "true",
-        "ZINDER_COMPAT__CORS_ORIGINS": "*",
-        "ZINDER_COMPAT__TRUST_PROXY_CLIENT_ADDRESS": "true",
+        "ZINDER_LIGHTWALLETD__LISTEN_ADDR": "0.0.0.0:9067",
+        "ZINDER_LIGHTWALLETD__GRPC_WEB": "true",
+        "ZINDER_LIGHTWALLETD__CORS_ORIGINS": "*",
+        "ZINDER_LIGHTWALLETD__TRUST_CLIENT_ADDRESS_HEADER": "true",
         "ZINDER_OPS__LISTEN_ADDR": "0.0.0.0:9108"
       }
     },
@@ -108,7 +108,7 @@
       "vars": {
         "CONTAINER_INSTANCE_NAME": "mainnet-cloudsql-weur",
         "CONTAINER_LOCATION_HINT": "weur",
-        "ZINDER_DEPLOYMENT__PROFILE": "light-wallet",
+        "ZINDER_DEPLOYMENT__PRESET": "light-wallet",
         "ZINDER_NETWORK__NAME": "zcash-mainnet",
         "ZINDER_STORAGE__ENGINE": "postgres",
         "ZINDER_STORAGE__POSTGRES__SSL_MODE": "verify-full",
@@ -120,10 +120,10 @@
         "ZINDER_NODE__AUTH__METHOD": "basic",
         "ZINDER_NODE__AUTH__USERNAME": "zinder_rpc",
         "ZINDER_SECURITY__ALLOW_PUBLIC_BIND": "true",
-        "ZINDER_COMPAT__LISTEN_ADDR": "0.0.0.0:9067",
-        "ZINDER_COMPAT__GRPC_WEB": "true",
-        "ZINDER_COMPAT__CORS_ORIGINS": "*",
-        "ZINDER_COMPAT__TRUST_PROXY_CLIENT_ADDRESS": "true",
+        "ZINDER_LIGHTWALLETD__LISTEN_ADDR": "0.0.0.0:9067",
+        "ZINDER_LIGHTWALLETD__GRPC_WEB": "true",
+        "ZINDER_LIGHTWALLETD__CORS_ORIGINS": "*",
+        "ZINDER_LIGHTWALLETD__TRUST_CLIENT_ADDRESS_HEADER": "true",
         "ZINDER_OPS__LISTEN_ADDR": "0.0.0.0:9108"
       }
     },
@@ -148,7 +148,7 @@
       "vars": {
         "CONTAINER_INSTANCE_NAME": "mainnet-cloudsql-apac",
         "CONTAINER_LOCATION_HINT": "apac-se",
-        "ZINDER_DEPLOYMENT__PROFILE": "light-wallet",
+        "ZINDER_DEPLOYMENT__PRESET": "light-wallet",
         "ZINDER_NETWORK__NAME": "zcash-mainnet",
         "ZINDER_STORAGE__ENGINE": "postgres",
         "ZINDER_STORAGE__POSTGRES__SSL_MODE": "verify-full",
@@ -160,10 +160,10 @@
         "ZINDER_NODE__AUTH__METHOD": "basic",
         "ZINDER_NODE__AUTH__USERNAME": "zinder_rpc",
         "ZINDER_SECURITY__ALLOW_PUBLIC_BIND": "true",
-        "ZINDER_COMPAT__LISTEN_ADDR": "0.0.0.0:9067",
-        "ZINDER_COMPAT__GRPC_WEB": "true",
-        "ZINDER_COMPAT__CORS_ORIGINS": "*",
-        "ZINDER_COMPAT__TRUST_PROXY_CLIENT_ADDRESS": "true",
+        "ZINDER_LIGHTWALLETD__LISTEN_ADDR": "0.0.0.0:9067",
+        "ZINDER_LIGHTWALLETD__GRPC_WEB": "true",
+        "ZINDER_LIGHTWALLETD__CORS_ORIGINS": "*",
+        "ZINDER_LIGHTWALLETD__TRUST_CLIENT_ADDRESS_HEADER": "true",
         "ZINDER_OPS__LISTEN_ADDR": "0.0.0.0:9108"
       }
     }

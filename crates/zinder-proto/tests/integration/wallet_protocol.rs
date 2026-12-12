@@ -1998,7 +1998,7 @@ fn chain_value_pools_response_preserves_source_tip_presence() -> eyre::Result<()
 fn ops_server_info_round_trips_contract_revision() -> eyre::Result<()> {
     let server_info = ops::ServerInfo {
         network: "zcash-regtest".to_owned(),
-        service_name: "zinder-query".to_owned(),
+        service_name: "zinder-wallet-query".to_owned(),
         service_version: "0.1.0".to_owned(),
         build_git_commit: "0123456789abcdef0123456789abcdef01234567".to_owned(),
         capabilities: vec![zinder_proto::capabilities::WALLET_EVENTS_CHAIN_V1.to_owned()],

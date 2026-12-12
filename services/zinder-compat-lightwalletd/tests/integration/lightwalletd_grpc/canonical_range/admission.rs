@@ -11,10 +11,10 @@ use tonic::{Code, Request};
 use zinder_compat_lightwalletd::LightwalletdGrpcAdapter;
 use zinder_core::BlockHeight;
 use zinder_proto::compat::lightwalletd::{self, EncodedBlockRange as _};
-use zinder_query::WalletServingQuery;
 use zinder_testkit::{
     CanonicalBaseline, CanonicalWriterFixture, sample_regtest_upgrade_activations,
 };
+use zinder_wallet_query::WalletServingQuery;
 
 use super::{EpochPinRecorder, ReaderFixture, block_range_request, wallet_chain, writer};
 use crate::integration::lightwalletd_grpc::GatedChunkRead;

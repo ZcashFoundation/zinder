@@ -45,7 +45,10 @@ async fn wallet_readers_waiting_for_their_first_pair_stop_on_sigterm() -> Result
     );
     let control = IngestControlFixture::spawn(Network::ZcashRegtest).await?;
 
-    for (role, section) in [("query", "QUERY"), ("lightwalletd", "COMPAT")] {
+    for (role, section) in [
+        ("wallet-query", "WALLET_QUERY"),
+        ("lightwalletd", "LIGHTWALLETD"),
+    ] {
         let log_path = files.path().join(format!("{role}.stderr"));
         let reservation = TcpListener::bind("127.0.0.1:0")?;
         let listen_addr = reservation.local_addr()?;
@@ -61,7 +64,6 @@ async fn wallet_readers_waiting_for_their_first_pair_stop_on_sigterm() -> Result
                 format!("ZINDER_{section}__LISTEN_ADDR"),
                 listen_addr.to_string(),
             )
-            .env("ZINDER_COMPAT__SERVING", "wallet")
             .env("ZINDER_OPS__LISTEN_ADDR", "127.0.0.1:0")
             .env("ZINDER_STORAGE__PATH", writer.canonical_primary_path())
             .env(

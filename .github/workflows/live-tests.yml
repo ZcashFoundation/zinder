@@ -34,7 +34,7 @@ on:
       - "services/zinder-explorer/**"
       - "services/zinder-ingest/**"
       - "services/zinder-projector/**"
-      - "services/zinder-query/**"
+      - "services/zinder-wallet-query/**"
       - "deploy/systemd/**"
       - "deploy/zakura/**"
       - "deploy/zebra/**"
@@ -114,7 +114,7 @@ jobs:
     # nodes run with cookie auth disabled and ignore the basic-auth pair.
     env:
       ZINDER_TEST_LIVE: "1"
-      ZINDER_NETWORK: zcash-regtest
+      ZINDER_NETWORK__NAME: zcash-regtest
       ZINDER_NODE__JSON_RPC_ADDR: http://127.0.0.1:39232
       ZINDER_NODE__AUTH__METHOD: basic
       ZINDER_NODE__AUTH__USERNAME: zebra
@@ -474,7 +474,7 @@ jobs:
       - name: Run T3 live tests against testnet
         env:
           ZINDER_TEST_LIVE: "1"
-          ZINDER_NETWORK: zcash-testnet
+          ZINDER_NETWORK__NAME: zcash-testnet
           ZINDER_NODE__JSON_RPC_ADDR: ${{ secrets.NODE_TESTNET_JSON_RPC_ADDR }}
           NODE_AUTH_METHOD: ${{ secrets.NODE_TESTNET_AUTH_METHOD }}
           NODE_AUTH_USERNAME: ${{ secrets.NODE_TESTNET_AUTH_USERNAME }}
@@ -516,7 +516,7 @@ jobs:
       - name: Run T3 live tests against mainnet
         env:
           ZINDER_TEST_LIVE: "1"
-          ZINDER_NETWORK: zcash-mainnet
+          ZINDER_NETWORK__NAME: zcash-mainnet
           ZINDER_NODE__JSON_RPC_ADDR: ${{ secrets.NODE_MAINNET_JSON_RPC_ADDR }}
           NODE_AUTH_METHOD: ${{ secrets.NODE_MAINNET_AUTH_METHOD }}
           NODE_AUTH_USERNAME: ${{ secrets.NODE_MAINNET_AUTH_USERNAME }}

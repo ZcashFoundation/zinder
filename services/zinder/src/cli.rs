@@ -2,20 +2,14 @@
 
 use std::{ffi::OsString, net::SocketAddr, num::NonZeroU32, path::PathBuf};
 
-use clap::{Args, Parser, Subcommand, ValueEnum};
+use clap::{Args, Parser, Subcommand};
 use zinder_core::{
     Network,
     wire::{decode_zinder_native_chain_name, encode_zinder_native_chain_name},
 };
 use zinder_ingest::runtime::{IngestConfigOverrides, edge_snapshot::SnapshotCommand};
-use zinder_projector::{
-    recovery_archive::RecoveryCopyWorkers,
-    runtime::{
-        config::ProjectorConfigOverrides,
-        recovery::{ArchiveArgs, RecoveryCommand, ValidationArgs},
-    },
-};
-use zinder_runtime::DeploymentProfile;
+use zinder_projector::runtime::{config::ProjectorConfigOverrides, recovery::RecoveryCommand};
+pub use zinder_runtime::{DeploymentPreset, RuntimeService};
 
 /// Top-level command-line interface for the unified `zinder` runtime.
 #[derive(Debug, Parser)]
@@ -68,7 +62,7 @@ pub struct DarksideArgs {
     pub allow_non_loopback: bool,
     /// Maximum server lifetime in seconds.
     #[arg(long, default_value = "1800")]
-    pub timeout_secs: NonZeroU32,
+    pub timeout_seconds: NonZeroU32,
     /// Browser origin to allow for gRPC-Web, such as `http://127.0.0.1:5173`.
     #[arg(long)]
     pub grpc_web_origin: Option<String>,
@@ -80,91 +74,12 @@ pub struct DarksideArgs {
     pub reject_broadcasts: bool,
 }
 
-/// Coordinated deployment preset for `zinder serve`, `zinder index`, and `zinder config`.
-#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq, ValueEnum)]
-pub enum Preset {
-    /// Canonical writer plus lightwalletd-compatible reader without wallet projection.
-    LightWallet,
-    /// Full wallet serving over canonical and wallet projection stores.
-    #[default]
-    Wallet,
-    /// Full wallet serving plus explorer views, `ExplorerQuery`, and Cipherscan compat.
-    Explorer,
-}
-
-impl Preset {
-    /// Maps this CLI preset onto the shared [`DeploymentProfile`].
-    #[must_use]
-    pub const fn deployment_profile(self) -> DeploymentProfile {
-        match self {
-            Self::LightWallet => DeploymentProfile::LightWallet,
-            Self::Wallet => DeploymentProfile::Wallet,
-            Self::Explorer => DeploymentProfile::Explorer,
-        }
-    }
-
-    /// Returns the kebab-case preset name.
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        self.deployment_profile().as_str()
-    }
-}
-
-/// Individual runtime role executable via `zinder run <role>`.
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, ValueEnum)]
-pub enum ServiceRole {
-    /// Canonical store writer and indexer.
-    Ingest,
-    /// Wallet projection writer.
-    Projector,
-    /// Materialized-view writer for the Explorer.
-    Materializer,
-    /// Native `WalletQuery` `gRPC` reader.
-    Query,
-    /// Lightwalletd-compatible `gRPC` reader.
-    Lightwalletd,
-    /// Explorer materialized-view `gRPC` reader.
-    Explorer,
-    /// Cipherscan-compatible REST adapter.
-    Cipherscan,
-}
-
-impl ServiceRole {
-    /// Returns the underlying service binary name passed to role entrypoints.
-    #[must_use]
-    pub const fn binary_name(self) -> &'static str {
-        match self {
-            Self::Ingest => "zinder-ingest",
-            Self::Projector => "zinder-projector",
-            Self::Materializer => "zinder-materializer",
-            Self::Query => "zinder-query",
-            Self::Lightwalletd => "zinder-compat-lightwalletd",
-            Self::Explorer => "zinder-explorer",
-            Self::Cipherscan => "zinder-compat-cipherscan",
-        }
-    }
-
-    /// Returns a concise role label for status payloads, logs, and diagnostics.
-    #[must_use]
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::Ingest => "ingest",
-            Self::Projector => "projector",
-            Self::Materializer => "materializer",
-            Self::Query => "query",
-            Self::Lightwalletd => "lightwalletd",
-            Self::Explorer => "explorer",
-            Self::Cipherscan => "cipherscan",
-        }
-    }
-}
-
 /// CLI options for `zinder serve`.
 #[derive(Clone, Debug, Args)]
 pub struct ServeArgs {
     /// Deployment preset (`light-wallet`, `wallet`, `explorer`).
     #[arg(long)]
-    pub preset: Option<Preset>,
+    pub preset: Option<DeploymentPreset>,
     /// Run stateless reader roles only without `ingest` or `projector`.
     #[arg(long = "readers-only")]
     pub readers_only: bool,
@@ -187,7 +102,7 @@ pub struct ServeArgs {
 pub struct IndexArgs {
     /// Deployment preset (`light-wallet`, `wallet`, `explorer`).
     #[arg(long)]
-    pub preset: Option<Preset>,
+    pub preset: Option<DeploymentPreset>,
     /// Retain full raw block blobs (`storage.full_blocks = true`).
     #[arg(long = "full-blocks")]
     pub full_blocks: bool,
@@ -206,7 +121,7 @@ pub struct IndexArgs {
 #[derive(Debug, Args)]
 pub struct RunArgs {
     /// Individual service role to run.
-    pub role: ServiceRole,
+    pub role: RuntimeService,
     /// Arguments forwarded verbatim to the selected role entrypoint.
     #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
     pub args: Vec<OsString>,
@@ -221,11 +136,11 @@ pub struct SnapshotArgs {
     /// Network name, such as `zcash-regtest`.
     #[arg(long, global = true)]
     pub network: Option<String>,
-    /// Upstream node source (`zebra-json-rpc` or `zebra-indexer-grpc`).
-    #[arg(long = "node-source", global = true)]
-    pub node_source: Option<String>,
-    /// Upstream Zebra JSON-RPC URL.
-    #[arg(long = "json-rpc-addr", global = true)]
+    /// Block source (`json-rpc` or `indexer-grpc`).
+    #[arg(long = "block-source", global = true)]
+    pub block_source: Option<String>,
+    /// Upstream node JSON-RPC URL.
+    #[arg(long = "node-json-rpc-addr", global = true)]
     pub json_rpc_addr: Option<String>,
     /// Node auth method (`none`, `basic`, or `cookie`).
     #[arg(long = "node-auth-method", global = true)]
@@ -233,17 +148,17 @@ pub struct SnapshotArgs {
     /// Node basic-auth username.
     #[arg(long = "node-auth-username", global = true)]
     pub node_auth_username: Option<String>,
-    /// Path to the Zebra cookie file.
-    #[arg(long = "node-auth-path", global = true)]
-    pub node_auth_path: Option<PathBuf>,
+    /// Path to the node authentication cookie file.
+    #[arg(long = "node-auth-cookie-path", global = true)]
+    pub node_auth_cookie_path: Option<PathBuf>,
     /// Canonical `RocksDB` primary store path.
-    #[arg(long = "storage-path", global = true)]
+    #[arg(long = "canonical-path", global = true)]
     pub storage_path: Option<PathBuf>,
     /// Upstream node RPC request timeout in seconds.
-    #[arg(long = "request-timeout-secs", global = true)]
-    pub request_timeout_secs: Option<u64>,
+    #[arg(long = "node-request-timeout-seconds", global = true)]
+    pub request_timeout_seconds: Option<u64>,
     /// Maximum JSON-RPC response body size in bytes.
-    #[arg(long = "max-response-bytes", global = true)]
+    #[arg(long = "node-max-response-bytes", global = true)]
     pub max_response_bytes: Option<u64>,
     /// Canonical replacement-depth policy window.
     #[arg(long = "reorg-window-blocks", global = true)]
@@ -262,13 +177,13 @@ impl SnapshotArgs {
     pub fn into_parts(self) -> (SnapshotCommand, Option<PathBuf>, IngestConfigOverrides) {
         let overrides = IngestConfigOverrides {
             network: self.network,
-            node_source: self.node_source,
+            block_source: self.block_source,
             json_rpc_addr: self.json_rpc_addr,
             node_auth_method: self.node_auth_method,
             node_auth_username: self.node_auth_username,
-            node_auth_path: self.node_auth_path,
+            node_auth_cookie_path: self.node_auth_cookie_path,
             storage_path: self.storage_path,
-            request_timeout_secs: self.request_timeout_secs,
+            request_timeout_seconds: self.request_timeout_seconds,
             max_response_bytes: self.max_response_bytes,
             reorg_window_blocks: self.reorg_window_blocks,
             checkpoint_height: self.checkpoint_height,
@@ -289,9 +204,9 @@ pub struct BackupArgs {
     // same id, so this must keep the value type of `ArchiveArgs::network`.
     #[arg(long, global = true, value_parser = decode_zinder_native_chain_name)]
     pub network: Option<Network>,
-    /// Loopback projector control `gRPC` listen address used for checkpoint capture.
-    #[arg(long = "projector-control-listen-addr", global = true)]
-    pub projector_control_listen_addr: Option<SocketAddr>,
+    /// Loopback projector control `gRPC` address used for checkpoint capture.
+    #[arg(long = "projector-control-addr", global = true)]
+    pub projector_control_addr: Option<SocketAddr>,
     /// Bearer token file authenticating requests to projector owner control.
     #[arg(long = "projector-control-token-path", global = true)]
     pub projector_control_bearer_token_path: Option<PathBuf>,
@@ -300,82 +215,25 @@ pub struct BackupArgs {
     pub projector_control_checkpoint_staging_root: Option<PathBuf>,
     /// Backup operation to execute.
     #[command(subcommand)]
-    pub action: BackupAction,
+    pub action: RecoveryCommand,
 }
 
 impl BackupArgs {
     /// Converts these CLI arguments into a projector [`RecoveryCommand`] and overrides.
     #[must_use]
     pub fn into_parts(self) -> (RecoveryCommand, Option<PathBuf>, ProjectorConfigOverrides) {
-        let command = match self.action {
-            BackupAction::Create {
-                archive,
-                capture_timeout_seconds,
-                copy_workers,
-                validation,
-            } => RecoveryCommand::Backup {
-                archive,
-                capture_timeout_seconds,
-                copy_workers,
-                validation,
-            },
-            BackupAction::Verify(args) => RecoveryCommand::Verify(args),
-            BackupAction::Restore {
-                backup,
-                into,
-                copy_workers,
-            } => RecoveryCommand::Restore {
-                backup,
-                into,
-                copy_workers,
-            },
-        };
         let overrides = ProjectorConfigOverrides {
             network: self
                 .network
                 .map(|network| encode_zinder_native_chain_name(network).to_owned()),
-            projector_control_listen_addr: self.projector_control_listen_addr,
+            projector_control_listen_addr: self.projector_control_addr,
             projector_control_bearer_token_path: self.projector_control_bearer_token_path,
             projector_control_checkpoint_staging_root: self
                 .projector_control_checkpoint_staging_root,
             ..Default::default()
         };
-        (command, self.config_path, overrides)
+        (self.action, self.config_path, overrides)
     }
-}
-
-/// Backup lifecycle operations under `zinder backup`.
-#[derive(Debug, Subcommand)]
-pub enum BackupAction {
-    /// Capture canonical and wallet stores via the running projector into a sealed backup.
-    Create {
-        /// Destination archive directory.
-        #[arg(long)]
-        archive: PathBuf,
-        /// Maximum seconds to wait for the capture receipt from projector owner control.
-        #[arg(long, default_value = "3600", value_name = "SECONDS")]
-        capture_timeout_seconds: NonZeroU32,
-        /// Number of files to copy at once (1-32). Defaults to available CPUs, capped at 8.
-        #[arg(long, default_value_t)]
-        copy_workers: RecoveryCopyWorkers,
-        /// Bounded verification memory settings.
-        #[command(flatten)]
-        validation: ValidationArgs,
-    },
-    /// Verify a sealed backup archive against its expected manifest SHA-256 digest.
-    Verify(ArchiveArgs),
-    /// Restore a verified backup archive into a fresh directory.
-    Restore {
-        /// Archive identity and verification parameters.
-        #[command(flatten)]
-        backup: ArchiveArgs,
-        /// Fresh destination directory for restored canonical and wallet stores.
-        #[arg(long)]
-        into: PathBuf,
-        /// Number of files to copy at once (1-32). Defaults to available CPUs, capped at 8.
-        #[arg(long, default_value_t)]
-        copy_workers: RecoveryCopyWorkers,
-    },
 }
 
 /// CLI options for `zinder config`.
@@ -400,7 +258,7 @@ pub enum ConfigAction {
 pub struct ConfigScopeArgs {
     /// Deployment preset (`light-wallet`, `wallet`, `explorer`).
     #[arg(long)]
-    pub preset: Option<Preset>,
+    pub preset: Option<DeploymentPreset>,
     /// Inspect reader-only mode (`--readers-only`).
     #[arg(long = "readers-only")]
     pub readers_only: bool,

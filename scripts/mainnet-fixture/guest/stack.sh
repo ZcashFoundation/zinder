@@ -34,16 +34,16 @@ cat > "$cfg/ingest.toml" <<T
 name = "zcash-mainnet"
 [node]
 json_rpc_addr = "http://127.0.0.1:8232"
-request_timeout_secs = 30
+request_timeout_seconds = 30
 max_response_bytes = 67108864
 [node.auth]
 method = "cookie"
-path = "$cookie"
+cookie_path = "$cookie"
 [storage]
 path = "$canonical"
 raw_blob_policy = "none"
 [ingest]
-source = "zebra-json-rpc"
+block_source = "json-rpc"
 reorg_window_blocks = $reorg
 [ingest.run_overrides]
 coverage = "wallet-serving"
@@ -86,11 +86,11 @@ for role in query compat; do
 name = "zcash-mainnet"
 [node]
 json_rpc_addr = "http://127.0.0.1:8232"
-request_timeout_secs = 30
-broadcast_timeout_secs = 7
+request_timeout_seconds = 30
+broadcast_timeout_seconds = 7
 [node.auth]
 method = "cookie"
-path = "$cookie"
+cookie_path = "$cookie"
 [storage]
 path = "$canonical"
 secondary_path = "$root/$role/canonical-secondary"
@@ -106,14 +106,14 @@ listen_addr = "127.0.0.1:$ops"
 [security]
 allow_public_bind = false
 T
-  if [[ $role == query ]]; then printf '[query]\nlisten_addr = "127.0.0.1:%s"\nreorg_window_blocks = %s\npair_convergence_attempts = 12\n' "$lst" "$reorg"
-  else printf '[compat]\nlisten_addr = "127.0.0.1:%s"\nreorg_window_blocks = %s\npair_convergence_attempts = 12\nmax_concurrent_block_range_streams = 100\nping_very_insecure = false\nserving = "wallet"\n' "$lst" "$reorg"
-    [[ -z $history_dir ]] || printf '[compat.shielded_history]\ndirectory = "%s"\npublisher_key = "%s"\nrequire_fs_verity = %s\n' "$history_dir" "$history_key" "$history_verity"
+  if [[ $role == query ]]; then printf '[wallet_query]\nlisten_addr = "127.0.0.1:%s"\nreorg_window_blocks = %s\npair_convergence_attempts = 12\n' "$lst" "$reorg"
+  else printf '[lightwalletd]\nlisten_addr = "127.0.0.1:%s"\nreorg_window_blocks = %s\npair_convergence_attempts = 12\nmax_concurrent_block_range_streams = 100\nping_very_insecure = false\n' "$lst" "$reorg"
+    [[ -z $history_dir ]] || printf '[lightwalletd.shielded_history]\ndirectory = "%s"\npublisher_key = "%s"\nrequire_fs_verity = %s\n' "$history_dir" "$history_key" "$history_verity"
   fi
   } > "$cfg/$role.toml"
 done
 declare -A exe=([ingest]=zinder-ingest [projector]=zinder-projector [query]=zinder-query [compat]=zinder-compat-lightwalletd)
-declare -A run_role=([ingest]=ingest [projector]=projector [query]=query [compat]=lightwalletd)
+declare -A run_role=([ingest]=ingest [projector]=projector [query]=wallet-query [compat]=lightwalletd)
 declare -A cpus=([ingest]=${CPU_INGEST:-2-3} [projector]=${CPU_PROJECTOR:-2-3} [query]=${CPU_QUERY:-4-5} [compat]=${CPU_COMPAT:-4-5})
 for role in ingest projector query compat; do
   after=""; [[ $role != ingest ]] && after="zfx-$name-ingest.service"

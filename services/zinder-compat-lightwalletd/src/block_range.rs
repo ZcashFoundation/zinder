@@ -51,9 +51,9 @@ use tracing::Instrument as _;
 use zinder_core::{
     BlockHash, BlockHeight, BlockHeightRange, ChainEpoch, ChainEpochId, CompactBlockArtifact,
 };
-use zinder_query::DEFAULT_MAX_COMPACT_BLOCK_RANGE;
 use zinder_runtime::RetryPushback;
 use zinder_store::HeightOrder;
+use zinder_wallet_query::DEFAULT_MAX_COMPACT_BLOCK_RANGE;
 
 /// Stored compact-block bytes one block-range chunk keeps at most.
 ///
@@ -241,21 +241,21 @@ const fn offered_heights(chunk: BlockHeightRange) -> u32 {
 }
 
 /// Gauge of the block-range streams that hold a slot.
-const OPEN_STREAMS_GAUGE: &str = "zinder_compat_block_range_streams_open";
+const OPEN_STREAMS_GAUGE: &str = "zinder_lightwalletd_block_range_streams_open";
 /// Counter of the block-range streams that took a slot.
-const ADMITTED_STREAMS_COUNTER: &str = "zinder_compat_block_range_streams_admitted_total";
+const ADMITTED_STREAMS_COUNTER: &str = "zinder_lightwalletd_block_range_streams_admitted_total";
 /// Counter of the block-range requests refused a slot, labelled by
 /// `reason`.
-const REFUSED_STREAMS_COUNTER: &str = "zinder_compat_block_range_stream_refusals_total";
+const REFUSED_STREAMS_COUNTER: &str = "zinder_lightwalletd_block_range_stream_refusals_total";
 /// Histogram of the time a block-range request waited for a slot, labelled
 /// by `outcome`.
-const SLOT_WAIT_HISTOGRAM: &str = "zinder_compat_block_range_slot_wait_duration_seconds";
+const SLOT_WAIT_HISTOGRAM: &str = "zinder_lightwalletd_block_range_slot_wait_duration_seconds";
 /// Histogram of the time one chunk of a block-range stream spent in one
 /// stage, labelled by `stage`.
-const STAGE_DURATION_HISTOGRAM: &str = "zinder_compat_block_range_stage_duration_seconds";
+const STAGE_DURATION_HISTOGRAM: &str = "zinder_lightwalletd_block_range_stage_duration_seconds";
 
 /// A stage of serving one chunk of a block-range stream, timed in
-/// `zinder_compat_block_range_stage_duration_seconds{stage}`.
+/// `zinder_lightwalletd_block_range_stage_duration_seconds{stage}`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub(crate) enum BlockRangeStage {
@@ -412,7 +412,7 @@ impl BlockRangeStreamLimit {
 
     /// Takes a slot for one new stream, waiting for one when every slot is
     /// taken, and counts it in
-    /// `zinder_compat_block_range_streams_admitted_total`.
+    /// `zinder_lightwalletd_block_range_streams_admitted_total`.
     ///
     /// Dropping the returned future while it waits, as tonic does when the
     /// client cancels or disconnects, gives up the request's place in the
@@ -423,7 +423,7 @@ impl BlockRangeStreamLimit {
     /// Returns `UNAVAILABLE` when no slot returns within
     /// [`Self::max_wait`], or at once when three times as many requests
     /// already wait as the limit has slots. Each refusal is counted in
-    /// `zinder_compat_block_range_stream_refusals_total{reason}`.
+    /// `zinder_lightwalletd_block_range_stream_refusals_total{reason}`.
     pub(crate) async fn open(&self) -> Result<BlockRangeStreamSlot, Status> {
         let started_at = Instant::now();
         // The semaphore hands a returned slot to the oldest waiter, so a new
@@ -538,7 +538,7 @@ impl RefusalReason {
     }
 }
 
-/// Describes and pre-registers `zinder_compat_block_range_stream_refusals_total`
+/// Describes and pre-registers `zinder_lightwalletd_block_range_stream_refusals_total`
 /// at zero for every finite refusal reason.
 fn register_refusal_counter() {
     metrics::describe_counter!(
@@ -613,7 +613,7 @@ fn maybe_warn_cgroup_memory_pressure() {
         return;
     }
     tracing::warn!(
-        target: "zinder::compat::lightwalletd",
+        target: "zinder::lightwalletd",
         event = "block_range_wait_timeout_under_cgroup_memory_pressure",
         memory_current_bytes = snapshot.current_bytes,
         memory_limit_bytes = snapshot.limit_bytes,
@@ -623,7 +623,7 @@ fn maybe_warn_cgroup_memory_pressure() {
     );
 }
 
-/// A taken slot, counted in `zinder_compat_block_range_streams_open` until it
+/// A taken slot, counted in `zinder_lightwalletd_block_range_streams_open` until it
 /// is dropped.
 ///
 /// The gauge moves by one on each open and close rather than taking a count,
@@ -1152,8 +1152,8 @@ impl BlockRangeContinuity {
         };
         if link.read_at != self.sent_chain_epoch_id {
             tracing::debug!(
-                target: "zinder::compat_lightwalletd",
-                event = "compat_block_range_continued_at_newer_epoch",
+                target: "zinder::lightwalletd",
+                event = "lightwalletd_block_range_continued_at_newer_epoch",
                 last_sent_height = self.last_sent_height.value(),
                 sent_chain_epoch = self.sent_chain_epoch_id.value(),
                 current_chain_epoch = link.read_at.value(),
@@ -1187,23 +1187,23 @@ impl BlockRangeContinuity {
         current_chain_epoch_id: ChainEpochId,
     ) {
         metrics::counter!(
-            "zinder_compat_block_range_reorg_endings_total",
+            "zinder_lightwalletd_block_range_reorg_endings_total",
             "cause" => cause.label()
         )
         .increment(1);
         // The heights come from the wallet's request, so only the debug
         // event carries them (ADR-0025 decision 7).
         tracing::info!(
-            target: "zinder::compat_lightwalletd",
-            event = "compat_block_range_ended_by_reorg",
+            target: "zinder::lightwalletd",
+            event = "lightwalletd_block_range_ended_by_reorg",
             cause = cause.label(),
             sent_chain_epoch = self.sent_chain_epoch_id.value(),
             current_chain_epoch = current_chain_epoch_id.value(),
             "block-range stream ended because a reorg replaced the chain it was sending"
         );
         tracing::debug!(
-            target: "zinder::compat_lightwalletd",
-            event = "compat_block_range_reorg_heights",
+            target: "zinder::lightwalletd",
+            event = "lightwalletd_block_range_reorg_heights",
             cause = cause.label(),
             last_sent_height = self.last_sent_height.value(),
             next_chunk_start = next_chunk.start.value(),
@@ -1907,8 +1907,12 @@ mod tests {
         let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
         let handle = recorder.handle();
         let _recorder_guard = metrics::set_default_local_recorder(&recorder);
-        let open_streams =
-            || rendered_sample(&handle.render(), "zinder_compat_block_range_streams_open");
+        let open_streams = || {
+            rendered_sample(
+                &handle.render(),
+                "zinder_lightwalletd_block_range_streams_open",
+            )
+        };
         let limit = BlockRangeStreamLimit::new(NonZeroU32::MIN.saturating_add(1));
         assert_eq!(open_streams(), Some(0.0));
         let response_side = limit.open().await?;
@@ -1946,11 +1950,12 @@ mod tests {
 
         let rendered = handle.render();
         assert!(
-            rendered.contains("# HELP zinder_compat_block_range_stream_refusals_total "),
+            rendered.contains("# HELP zinder_lightwalletd_block_range_stream_refusals_total "),
             "missing # HELP for block-range refusals in:\n{rendered}"
         );
         assert!(
-            rendered.contains("# TYPE zinder_compat_block_range_stream_refusals_total counter"),
+            rendered
+                .contains("# TYPE zinder_lightwalletd_block_range_stream_refusals_total counter"),
             "missing # TYPE for block-range refusals in:\n{rendered}"
         );
         for reason in ["wait_timeout", "waiters_full"] {
@@ -1958,7 +1963,7 @@ mod tests {
                 rendered_sample(
                     &rendered,
                     &format!(
-                        "zinder_compat_block_range_stream_refusals_total{{reason=\"{reason}\"}}"
+                        "zinder_lightwalletd_block_range_stream_refusals_total{{reason=\"{reason}\"}}"
                     ),
                 ),
                 Some(0.0),
@@ -2003,13 +2008,13 @@ mod tests {
         let rendered = handle.render();
         let sample = |series: &str| rendered_sample(&rendered, series);
         assert_eq!(
-            sample("zinder_compat_block_range_streams_admitted_total"),
+            sample("zinder_lightwalletd_block_range_streams_admitted_total"),
             Some(1.0)
         );
         for (reason, expected) in [("waiters_full", 1.0), ("wait_timeout", 3.0)] {
             assert_eq!(
                 sample(&format!(
-                    "zinder_compat_block_range_stream_refusals_total{{reason=\"{reason}\"}}"
+                    "zinder_lightwalletd_block_range_stream_refusals_total{{reason=\"{reason}\"}}"
                 )),
                 Some(expected),
                 "unexpected refusal count for {reason}"
@@ -2018,7 +2023,7 @@ mod tests {
         for (outcome, count) in [("admitted", 1.0), ("refused", 4.0), ("cancelled", 1.0)] {
             assert_eq!(
                 sample(&format!(
-                    "zinder_compat_block_range_slot_wait_duration_seconds_count{{outcome=\"{outcome}\"}}"
+                    "zinder_lightwalletd_block_range_slot_wait_duration_seconds_count{{outcome=\"{outcome}\"}}"
                 )),
                 Some(count),
                 "{outcome} requests must each record one slot-wait sample"
@@ -2033,8 +2038,12 @@ mod tests {
         let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
         let handle = recorder.handle();
         let _recorder_guard = metrics::set_default_local_recorder(&recorder);
-        let open_streams =
-            || rendered_sample(&handle.render(), "zinder_compat_block_range_streams_open");
+        let open_streams = || {
+            rendered_sample(
+                &handle.render(),
+                "zinder_lightwalletd_block_range_streams_open",
+            )
+        };
 
         let limit = BlockRangeStreamLimit::new(NonZeroU32::MIN).with_max_wait(Duration::ZERO);
         let mut response = limit
@@ -2071,8 +2080,12 @@ mod tests {
         let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
         let handle = recorder.handle();
         let _recorder_guard = metrics::set_default_local_recorder(&recorder);
-        let open_streams =
-            || rendered_sample(&handle.render(), "zinder_compat_block_range_streams_open");
+        let open_streams = || {
+            rendered_sample(
+                &handle.render(),
+                "zinder_lightwalletd_block_range_streams_open",
+            )
+        };
 
         let limit = BlockRangeStreamLimit::new(NonZeroU32::MIN).with_max_wait(Duration::ZERO);
         let mut response =
@@ -2108,8 +2121,12 @@ mod tests {
         let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
         let handle = recorder.handle();
         let _recorder_guard = metrics::set_default_local_recorder(&recorder);
-        let open_streams =
-            || rendered_sample(&handle.render(), "zinder_compat_block_range_streams_open");
+        let open_streams = || {
+            rendered_sample(
+                &handle.render(),
+                "zinder_lightwalletd_block_range_streams_open",
+            )
+        };
         let limit = BlockRangeStreamLimit::new(NonZeroU32::MIN).with_max_wait(Duration::ZERO);
 
         // Single-chunk stream ending in an error item (never polled to None).

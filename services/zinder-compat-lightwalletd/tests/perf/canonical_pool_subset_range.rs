@@ -26,7 +26,14 @@ use zinder_core::{
 use zinder_proto::compat::lightwalletd::{
     self, PoolType, compact_tx_streamer_client::CompactTxStreamerClient,
 };
-use zinder_query::{
+use zinder_store::{
+    ChainEventStreamFamily, ChainEventStreamResume, EncodedCompactBlockRange,
+    EncodedCompactBlockRangeRequest, EventStreamStartPosition, HeightOrder, StreamCursorTokenV1,
+};
+use zinder_testkit::{
+    CanonicalBaseline, CanonicalWriterFixture, ChainFixture, sample_regtest_upgrade_activations,
+};
+use zinder_wallet_query::{
     BlockHeaderAtEpoch, BlockIdAtEpoch, ChainEvents, CompactBlock, CompactBlockRange, FullBlock,
     FullBlockStream, NativeWalletEndpointCapabilities, QueryError, RocksDbCanonicalReader,
     RocksDbWalletReader, ServedTipSnapshot, SettledTipBlock, SubtreeRoots, TransactionStatus,
@@ -34,13 +41,6 @@ use zinder_query::{
     TransparentAddressUnspentOutputs, TransparentAddressUnspentOutputsRequest,
     TransparentOutpointSpendStatuses, TreeState, UpstreamNodeCapabilities, VisibleTipBlock,
     WalletQueryApi, WalletServingPairSlot, WalletServingQuery, WalletServingReadPair,
-};
-use zinder_store::{
-    ChainEventStreamFamily, ChainEventStreamResume, EncodedCompactBlockRange,
-    EncodedCompactBlockRangeRequest, EventStreamStartPosition, HeightOrder, StreamCursorTokenV1,
-};
-use zinder_testkit::{
-    CanonicalBaseline, CanonicalWriterFixture, ChainFixture, sample_regtest_upgrade_activations,
 };
 
 const TOTAL_BLOCKS: u32 = 4_000;
@@ -665,7 +665,7 @@ async fn orchard_nullifier_range_scan_over_canonical_segments_and_tail_beats_can
     )]
     {
         eprintln!(
-            "compat_orchard_nullifier_perf blocks={TOTAL_BLOCKS} orchard_txs={orc_txs} default_txs={def_txs} server_canonical_us={} server_direct_orchard_us={} server_direct_default_us={} grpc_canonical_us={canonical_micros} grpc_direct_orchard_us={orchard_micros} grpc_direct_default_us={default_micros}",
+            "lightwalletd_orchard_nullifier_perf blocks={TOTAL_BLOCKS} orchard_txs={orc_txs} default_txs={def_txs} server_canonical_us={} server_direct_orchard_us={} server_direct_default_us={} grpc_canonical_us={canonical_micros} grpc_direct_orchard_us={orchard_micros} grpc_direct_default_us={default_micros}",
             srv.canonical_us, srv.orchard_us, srv.default_us
         );
     }

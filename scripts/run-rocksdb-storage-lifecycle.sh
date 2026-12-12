@@ -10,7 +10,7 @@ requested_image="${ZINDER_STORAGE_LIFECYCLE_IMAGE:-zinder-bench:local}"
 source_network="${ZINDER_SOURCE_NETWORK_NAME:-z3-testnet}"
 source_cookie_volume="${ZINDER_SOURCE_COOKIE_VOLUME_NAME:-z3-testnet-cookie}"
 source_chain_volume="${ZINDER_SOURCE_CHAIN_VOLUME_NAME:-z3-testnet-chain}"
-network="${ZINDER_NETWORK:-zcash-testnet}"
+network="${ZINDER_NETWORK__NAME:-zcash-testnet}"
 tip_height="${ZINDER_STORAGE_LIFECYCLE_TIP_HEIGHT:-}"
 cpu_limit_cores="${ZINDER_STORAGE_LIFECYCLE_CPU_LIMIT_CORES:-10}"
 memory_limit_bytes="${ZINDER_STORAGE_LIFECYCLE_MEMORY_LIMIT_BYTES:-10737418240}"
@@ -29,7 +29,7 @@ fail() {
 [[ "$source_cookie_volume" != "$source_chain_volume" ]] || fail \
   "source cookie volume must not be Zebra's chain volume: $source_chain_volume"
 [[ "$network" == "zcash-testnet" ]] || fail \
-  "this local certification runner is testnet-only; ZINDER_NETWORK was $network"
+  "this local certification runner is testnet-only; ZINDER_NETWORK__NAME was $network"
 
 for required_command in docker jq; do
   command -v "$required_command" >/dev/null 2>&1 || fail "$required_command is required"
@@ -214,7 +214,7 @@ jq -e \
       and command_argument("--tip-height") == $tip_height
       and command_argument("--cpu-limit-cores") == $cpu_limit_cores_text
       and command_argument("--memory-limit-bytes") == $memory_limit_bytes
-      and command_argument("--max-response-bytes") == $node_max_response_bytes
+      and command_argument("--node-max-response-bytes") == $node_max_response_bytes
       and command_argument("--canonical-publication-mode") == $canonical_publication_mode
       and command_argument("--tree-state-checkpoint-coverage") == $tree_state_checkpoint_coverage
       and command_argument("--runner-id") == $runner_id
@@ -224,7 +224,7 @@ jq -e \
       and command_argument("--wallet-store") == "/var/lib/zinder/wallet-state/wallet"
       and command_argument("--report")
         == "/var/lib/zinder-evidence/rocksdb-storage-lifecycle.json"
-      and all(.command[]; test("^--(start-height|schema-version|store-version|source-segment-target-response-bytes|source-segment-max-blocks|source-fetch-max-in-flight-requests|source-fetch-max-in-flight-bytes|block-prepare-concurrency|block-prepare-memory-watermark-bytes)$") | not))
+      and all(.command[]; test("^--(start-height|schema-version|store-version|source-batch-target-response-bytes|source-batch-max-blocks|source-fetch-max-in-flight-requests|source-fetch-max-in-flight-bytes|block-prepare-concurrency|block-prepare-memory-watermark-bytes)$") | not))
 ' <<<"$compose_config" >/dev/null || fail \
   "Compose topology differs from the closed storage lifecycle contract"
 

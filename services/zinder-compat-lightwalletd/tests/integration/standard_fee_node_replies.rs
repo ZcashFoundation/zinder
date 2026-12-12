@@ -12,13 +12,13 @@ use zinder_core::{BlockHeight, Network};
 use zinder_proto::compat::lightwalletd::{
     self, compact_tx_streamer_server::CompactTxStreamer as _,
 };
-use zinder_query::{
-    OrderedBroadcaster, RocksDbCanonicalReader, RocksDbWalletReader, WalletServingPairSlot,
-    WalletServingQuery, WalletServingReadPair,
-};
 use zinder_source::{NodeAuth, ZebraJsonRpcSource};
 use zinder_testkit::{
     ChainFixture, JsonRpcTestServer, RpcReply, WalletServingStoreFixture, method,
+};
+use zinder_wallet_query::{
+    OrderedBroadcaster, RocksDbCanonicalReader, RocksDbWalletReader, WalletServingPairSlot,
+    WalletServingQuery, WalletServingReadPair,
 };
 
 #[tokio::test]

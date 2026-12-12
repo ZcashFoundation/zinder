@@ -5,10 +5,12 @@ use zinder_core::CanonicalHistoryBounds;
 use zinder_store::{CanonicalStoreRequirements, CanonicalStoredSet, RawBlobRetention};
 
 /// Selects a coordinated consumer preset across standalone runtimes.
-#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(
+    Clone, Copy, Debug, Default, Deserialize, Eq, Hash, PartialEq, Serialize, clap::ValueEnum,
+)]
 #[serde(rename_all = "kebab-case")]
 #[non_exhaustive]
-pub enum DeploymentProfile {
+pub enum DeploymentPreset {
     /// Canonical wallet history with node-backed reads and no wallet projection.
     LightWallet,
     /// Native and compatibility wallet serving over a local wallet projection
@@ -23,8 +25,8 @@ pub enum DeploymentProfile {
     Explorer,
 }
 
-impl DeploymentProfile {
-    /// Returns the persisted configuration spelling of this profile.
+impl DeploymentPreset {
+    /// Returns the persisted configuration spelling of this preset.
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -34,7 +36,7 @@ impl DeploymentProfile {
         }
     }
 
-    /// Returns the retained data policy the canonical writer builds under this profile.
+    /// Returns the retained data policy the canonical writer builds under this preset.
     #[must_use]
     pub const fn canonical_stored_set(self) -> CanonicalStoredSet {
         let _ = self;
@@ -65,7 +67,7 @@ impl DeploymentProfile {
                 ""
             };
             return Err(crate::ConfigError::invalid(format!(
-                "deployment.profile = \"{}\"{modifier} requires storage.raw_blob_policy = \"{}\"",
+                "deployment.preset = \"{}\"{modifier} requires storage.raw_blob_policy = \"{}\"",
                 self.as_str(),
                 retention.as_kebab_case(),
             )));
@@ -73,7 +75,7 @@ impl DeploymentProfile {
         Ok(retention)
     }
 
-    /// Returns the minimum canonical coverage for this profile's stored set.
+    /// Returns the minimum canonical coverage for this preset's stored set.
     #[must_use]
     pub fn canonical_requirement(self) -> CanonicalStoreRequirements {
         let requirements = CanonicalStoreRequirements::default()
@@ -116,22 +118,22 @@ pub fn resolve_manual_raw_blob_retention(
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct DeploymentSection {
-    /// Named deployment profile. Unset keeps the runtime's own settings.
+    /// Named deployment preset. Unset keeps the runtime's own settings.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub profile: Option<DeploymentProfile>,
+    pub preset: Option<DeploymentPreset>,
 }
 
 impl DeploymentSection {
-    /// Builds a `[deployment]` section projection from the selected profile.
+    /// Builds a `[deployment]` section projection from the selected preset.
     #[must_use]
-    pub const fn from_resolved(profile: Option<DeploymentProfile>) -> Self {
-        Self { profile }
+    pub const fn from_resolved(preset: Option<DeploymentPreset>) -> Self {
+        Self { preset }
     }
 
     /// Reports whether the entire section can be omitted.
     #[must_use]
     pub const fn is_empty(&self) -> bool {
-        self.profile.is_none()
+        self.preset.is_none()
     }
 }
 
@@ -144,43 +146,43 @@ mod tests {
         CanonicalBaseline, CanonicalWriterFixture, ChainFixture, sample_regtest_upgrade_activations,
     };
 
-    use super::{DeploymentProfile, DeploymentSection, resolve_manual_raw_blob_retention};
+    use super::{DeploymentPreset, DeploymentSection, resolve_manual_raw_blob_retention};
 
     #[test]
-    fn deployment_section_deserializes_every_profile() -> Result<()> {
+    fn deployment_section_deserializes_every_preset() -> Result<()> {
         for (encoded, expected) in [
-            ("light-wallet", DeploymentProfile::LightWallet),
-            ("wallet", DeploymentProfile::Wallet),
-            ("explorer", DeploymentProfile::Explorer),
+            ("light-wallet", DeploymentPreset::LightWallet),
+            ("wallet", DeploymentPreset::Wallet),
+            ("explorer", DeploymentPreset::Explorer),
         ] {
-            let section: DeploymentSection = toml::from_str(&format!("profile = \"{encoded}\""))?;
-            assert_eq!(section.profile, Some(expected));
+            let section: DeploymentSection = toml::from_str(&format!("preset = \"{encoded}\""))?;
+            assert_eq!(section.preset, Some(expected));
         }
-        assert_eq!(DeploymentProfile::default(), DeploymentProfile::Wallet);
-        assert!(toml::from_str::<DeploymentSection>("profile = \"wallet-archive\"").is_err());
+        assert_eq!(DeploymentPreset::default(), DeploymentPreset::Wallet);
+        assert!(toml::from_str::<DeploymentSection>("preset = \"wallet-archive\"").is_err());
         Ok(())
     }
 
     #[test]
-    fn every_profile_fixes_the_writer_retention_and_complete_history() -> Result<()> {
+    fn every_preset_fixes_the_writer_retention_and_complete_history() -> Result<()> {
         use zinder_store::RawBlobRetention;
-        for profile in [
-            DeploymentProfile::LightWallet,
-            DeploymentProfile::Wallet,
-            DeploymentProfile::Explorer,
+        for preset in [
+            DeploymentPreset::LightWallet,
+            DeploymentPreset::Wallet,
+            DeploymentPreset::Explorer,
         ] {
-            let stored_set = profile.canonical_stored_set();
+            let stored_set = preset.canonical_stored_set();
             assert_eq!(stored_set.raw_blob_retention(), RawBlobRetention::None);
             assert_eq!(
                 stored_set.first_height(CanonicalStoredData::BlockHistory),
                 Some(BlockHeight::new(1))
             );
             assert_eq!(
-                profile.resolve_raw_blob_retention(Some(true), None)?,
+                preset.resolve_raw_blob_retention(Some(true), None)?,
                 RawBlobRetention::All
             );
             assert!(
-                profile
+                preset
                     .resolve_raw_blob_retention(Some(true), Some(RawBlobRetention::None))
                     .is_err()
             );
@@ -196,12 +198,12 @@ mod tests {
     }
 
     #[test]
-    fn light_wallet_reader_admits_a_published_store_built_with_its_profile() -> Result<()> {
-        let profile = DeploymentProfile::LightWallet;
-        let stored_set = profile.canonical_stored_set();
+    fn light_wallet_reader_admits_a_published_store_built_with_its_preset() -> Result<()> {
+        let preset = DeploymentPreset::LightWallet;
+        let stored_set = preset.canonical_stored_set();
         let first = stored_set
             .first_height(CanonicalStoredData::BlockHistory)
-            .ok_or_else(|| eyre!("the light-wallet profile needs block history"))?;
+            .ok_or_else(|| eyre!("the light-wallet preset needs block history"))?;
         assert_eq!(first, BlockHeight::new(1));
         assert_eq!(
             stored_set.raw_blob_retention(),
@@ -220,7 +222,7 @@ mod tests {
             writer.canonical_primary_path(),
             directory.path(),
             Network::ZcashRegtest,
-            profile.canonical_requirement(),
+            preset.canonical_requirement(),
             primary.reorg_policy(),
             RocksDbResourceBudget::for_local_tests(),
         )?;

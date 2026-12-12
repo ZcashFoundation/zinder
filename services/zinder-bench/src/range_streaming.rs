@@ -23,7 +23,7 @@ use crate::compact_block_range_output::{
 use crate::latency::LatencyPercentilesMillis;
 
 /// Default blocks per streamed chunk, equal to the largest compact-block
-/// range `zinder-query` serves in one request.
+/// range `zinder-wallet-query` serves in one request.
 pub const DEFAULT_RANGE_STREAMING_CHUNK_BLOCKS: u32 = 1_000;
 
 /// Cache treatment of a measurement that starts right after one complete read

@@ -34,6 +34,12 @@ pub(crate) fn regtest_donation_address() -> Result<String> {
     )?)
 }
 
+pub(crate) fn backup_command() -> Command {
+    let mut command = Command::new(zinder_testkit::bin_exe!("zinder"));
+    command.env_clear().arg("backup");
+    command
+}
+
 /// Returns a `Command` that runs `zinder run <role>` with a cleared
 /// environment, ready for env-var and argument injection.
 pub(crate) fn zinder_role_command(role: &str) -> Command {
@@ -184,7 +190,7 @@ pub(crate) struct BoundedIngestConfigToml<'fields> {
     pub(crate) node_auth_password: &'fields str,
     pub(crate) storage_path: &'fields Path,
     pub(crate) target_height: u32,
-    pub(crate) request_timeout_secs: u64,
+    pub(crate) request_timeout_seconds: u64,
 }
 
 /// Builder for a wallet-serving bounded phase-driven ingest TOML config.
@@ -195,7 +201,7 @@ pub(crate) struct WalletServingIngestConfigToml<'fields> {
     pub(crate) node_auth_password: &'fields str,
     pub(crate) storage_path: &'fields Path,
     pub(crate) target_height: u32,
-    pub(crate) request_timeout_secs: u64,
+    pub(crate) request_timeout_seconds: u64,
 }
 
 pub(crate) fn bounded_ingest_config_toml(
@@ -210,7 +216,7 @@ listen_addr = "127.0.0.1:0"
 
 [node]
 json_rpc_addr = "{}"
-request_timeout_secs = {}
+request_timeout_seconds = {}
 
 [node.auth]
 method = "basic"
@@ -221,7 +227,7 @@ password = "{}"
 path = "{}"
 
 [ingest]
-source = "zebra-json-rpc"
+block_source = "json-rpc"
 reorg_window_blocks = 100
 
 [ingest.run_overrides]
@@ -232,7 +238,7 @@ listen_addr = "127.0.0.1:0"
 "#,
         config_toml.network_name,
         config_toml.json_rpc_addr,
-        config_toml.request_timeout_secs,
+        config_toml.request_timeout_seconds,
         config_toml.node_auth_username,
         config_toml.node_auth_password,
         path_str(config_toml.storage_path)?,
@@ -252,7 +258,7 @@ listen_addr = "127.0.0.1:0"
 
 [node]
 json_rpc_addr = "{}"
-request_timeout_secs = {}
+request_timeout_seconds = {}
 
 [node.auth]
 method = "basic"
@@ -263,7 +269,7 @@ password = "{}"
 path = "{}"
 
 [ingest]
-source = "zebra-json-rpc"
+block_source = "json-rpc"
 reorg_window_blocks = 100
 
 [ingest.run_overrides]
@@ -275,7 +281,7 @@ listen_addr = "127.0.0.1:0"
 "#,
         config_toml.network_name,
         config_toml.json_rpc_addr,
-        config_toml.request_timeout_secs,
+        config_toml.request_timeout_seconds,
         config_toml.node_auth_username,
         config_toml.node_auth_password,
         path_str(config_toml.storage_path)?,

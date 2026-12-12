@@ -112,14 +112,15 @@ name = "zcash-regtest"
 [storage]
 path = {json.dumps(ready['canonical_path'])}
 secondary_path = {json.dumps(str(scratch / (name + '-secondary')))}
-raw_blob_policy = {json.dumps(ready['raw_blob_retention'])}
+full_blocks = {json.dumps(ready['raw_blob_retention'] == 'all')}
 [ingest_control]
 addr = {json.dumps(ready['control_endpoint'])}
-[compat]
+[lightwalletd]
 listen_addr = "127.0.0.1:{grpc}"
 reorg_window_blocks = {int(ready['reorg_window'])}
 stale_tip_limit_ms = 0
-serving = "light-wallet"
+[deployment]
+preset = "light-wallet"
 [node]
 json_rpc_addr = "http://127.0.0.1:9"
 [ops]

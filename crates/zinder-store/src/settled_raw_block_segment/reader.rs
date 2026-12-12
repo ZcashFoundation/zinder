@@ -4,7 +4,7 @@ use std::{fs::File, ops::Deref, path::Path};
 
 use sha2::{Digest, Sha256};
 use zinder_core::{BlockHash, BlockHeight, SerializedBytesDigest};
-use zinder_segments::raw_block::{
+use zinder_segment_format::raw_block::{
     format::{DecodedRowIndexEntry, STAGING_CHUNK},
     index::{decode_wire_hash, slice_and_verify_tx, verify_index_digest},
 };
@@ -36,15 +36,15 @@ pub struct SettledRawBlockSegmentOpenOptions {
 }
 
 /// Host-bound settled raw block segment index retaining `fs-verity` metadata
-/// around the portable [`zinder_segments::SettledRawBlockSegmentIndex`].
+/// around the portable [`zinder_segment_format::SettledRawBlockSegmentIndex`].
 pub struct SettledRawBlockSegmentIndex {
-    inner: zinder_segments::SettledRawBlockSegmentIndex,
+    inner: zinder_segment_format::SettledRawBlockSegmentIndex,
     fs_verity_sha256: Option<[u8; 32]>,
     kernel_verified: bool,
 }
 
 impl Deref for SettledRawBlockSegmentIndex {
-    type Target = zinder_segments::SettledRawBlockSegmentIndex;
+    type Target = zinder_segment_format::SettledRawBlockSegmentIndex;
 
     fn deref(&self) -> &Self::Target {
         &self.inner
@@ -67,13 +67,14 @@ impl SettledRawBlockSegmentIndex {
         total_len: u64,
         kernel_verified: bool,
     ) -> Result<Self, SettledRawBlockSegmentError> {
-        let inner = zinder_segments::SettledRawBlockSegmentIndex::decode_index_with_integrity(
-            header_bytes,
-            index_and_trailer,
-            &expected.as_portable(),
-            total_len,
-            index_page_integrity(kernel_verified),
-        )?;
+        let inner =
+            zinder_segment_format::SettledRawBlockSegmentIndex::decode_index_with_integrity(
+                header_bytes,
+                index_and_trailer,
+                &expected.as_portable(),
+                total_len,
+                index_page_integrity(kernel_verified),
+            )?;
         Ok(Self {
             inner,
             fs_verity_sha256: expected.fs_verity_sha256,
@@ -81,9 +82,9 @@ impl SettledRawBlockSegmentIndex {
         })
     }
 
-    /// Returns the underlying portable [`zinder_segments::SettledRawBlockSegmentIndex`].
+    /// Returns the underlying portable [`zinder_segment_format::SettledRawBlockSegmentIndex`].
     #[must_use]
-    pub const fn as_portable(&self) -> &zinder_segments::SettledRawBlockSegmentIndex {
+    pub const fn as_portable(&self) -> &zinder_segment_format::SettledRawBlockSegmentIndex {
         &self.inner
     }
 
@@ -724,7 +725,7 @@ impl<S: PositionalByteSource> SettledRawBlockSegmentReader<S> {
 
 fn verify_all_slab_frames<S: PositionalByteSource>(
     source: &SegmentSource<S>,
-    index: &zinder_segments::SettledRawBlockSegmentIndex,
+    index: &zinder_segment_format::SettledRawBlockSegmentIndex,
     raw_row_index: &[u8],
     whole_digest: &mut Sha256,
     mut drop_behind: Option<ScanDropBehind<'_, S>>,

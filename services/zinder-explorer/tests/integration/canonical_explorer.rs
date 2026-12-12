@@ -60,10 +60,6 @@ use zinder_proto::v1::ops::ErrorReason;
 use zinder_proto::v1::wallet::{
     AddressLookup, address_lookup, wallet_query_server::WalletQueryServer,
 };
-use zinder_query::{
-    AdmittedIngestControl, RocksDbCanonicalReader, RocksDbWalletReader, WalletEndpointMetadata,
-    WalletQueryGrpcAdapter, WalletServingPairSlot, WalletServingQuery, WalletServingReadPair,
-};
 use zinder_runtime::{AuthenticatedChannel, TrafficReadinessInterceptor, connect_zinder_grpc};
 use zinder_store::{
     CanonicalBaselinePublication, CanonicalBuildBlock, CanonicalLiveAppend,
@@ -74,6 +70,10 @@ use zinder_store::{
 use zinder_testkit::{
     IngestControlFixture, WalletServingStoreFixture,
     open_test_materialized_view_store_for_canonical, sample_regtest_upgrade_activations,
+};
+use zinder_wallet_query::{
+    AdmittedIngestControl, RocksDbCanonicalReader, RocksDbWalletReader, WalletEndpointMetadata,
+    WalletQueryGrpcAdapter, WalletServingPairSlot, WalletServingQuery, WalletServingReadPair,
 };
 
 mod ahead_views;

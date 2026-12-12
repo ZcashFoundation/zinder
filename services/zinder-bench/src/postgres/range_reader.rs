@@ -15,7 +15,7 @@ use zinder_core::wire::decode_internal_block_hash;
 use zinder_core::{
     BlockHash, BlockHeight, BlockHeightRange, BlockId, CompactBlockArtifact, Network,
 };
-use zinder_segments::{
+use zinder_segment_format::{
     BlockSupplementRecord, ByteRange, HeightOrder, SettledShieldedSegmentIndex,
     SettledSupplementSegmentIndex, ShieldedFetchedSlab, ShieldedIndexSlice,
     ShieldedProjectionSelection, ShieldedReadStep, ShieldedSegmentHeader, ShieldedSegmentIdentity,

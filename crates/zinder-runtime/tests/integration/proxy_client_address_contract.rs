@@ -233,12 +233,12 @@ fn the_runbook_stops_trusting_the_header_before_restoring_an_older_proxy() -> Re
         .ok_or_else(|| eyre!("the rollback never reloads Caddy"))?;
     let trust_settings = ENVIRONMENT_VARIABLES
         .iter()
-        .filter(|variable| variable.toml_path.ends_with(".trust_proxy_client_address"))
+        .filter(|variable| variable.toml_path.ends_with(".trust_client_address_header"))
         .map(|variable| variable.name)
         .collect::<Vec<_>>();
     ensure!(
         !trust_settings.is_empty(),
-        "no environment variable sets trust_proxy_client_address"
+        "no environment variable sets trust_client_address_header"
     );
     for name in trust_settings {
         let distrust = rollback
@@ -315,7 +315,7 @@ fn index_networks_are_read_from_the_service_block() {
         "    networks:",
         "      node:",
         "        aliases:",
-        "          - zinder-query",
+        "          - zinder-wallet-query",
         "      observability:",
         "    volumes:",
         "      - data:/var/lib/zinder",

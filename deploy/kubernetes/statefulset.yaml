@@ -5,11 +5,11 @@ metadata:
   labels:
     app.kubernetes.io/name: zinder
 data:
-  ZINDER_DEPLOYMENT__PROFILE: wallet
+  ZINDER_DEPLOYMENT__PRESET: wallet
   ZINDER_NETWORK__NAME: zcash-mainnet
   ZINDER_NODE__JSON_RPC_ADDR: http://zcash-node:8232
   ZINDER_NODE__AUTH__METHOD: cookie
-  ZINDER_NODE__AUTH__PATH: /var/run/auth/.cookie
+  ZINDER_NODE__AUTH__COOKIE_PATH: /var/run/auth/.cookie
 ---
 apiVersion: v1
 kind: Service
@@ -22,12 +22,12 @@ spec:
   selector:
     app.kubernetes.io/name: zinder
   ports:
-    - name: compat-grpc
+    - name: lightwalletd
       port: 9067
-      targetPort: compat-grpc
-    - name: query-grpc
+      targetPort: lightwalletd
+    - name: wallet-query
       port: 9102
-      targetPort: query-grpc
+      targetPort: wallet-query
     - name: explorer-grpc
       port: 9068
       targetPort: explorer-grpc
@@ -78,9 +78,9 @@ spec:
               value: /var/lib/zinder
             - name: ZINDER_OPS__LISTEN_ADDR
               value: "[::]:9108"
-            - name: ZINDER_COMPAT__LISTEN_ADDR
+            - name: ZINDER_LIGHTWALLETD__LISTEN_ADDR
               value: "[::]:9067"
-            - name: ZINDER_QUERY__LISTEN_ADDR
+            - name: ZINDER_WALLET_QUERY__LISTEN_ADDR
               value: "[::]:9102"
             - name: ZINDER_EXPLORER__LISTEN_ADDR
               value: "[::]:9068"
@@ -89,13 +89,13 @@ spec:
             - name: ZINDER_SECURITY__ALLOW_PUBLIC_BIND
               value: "true"
           ports:
-            - name: compat-grpc
+            - name: lightwalletd
               containerPort: 9067
             - name: explorer-grpc
               containerPort: 9068
             - name: cipherscan-http
               containerPort: 9070
-            - name: query-grpc
+            - name: wallet-query
               containerPort: 9102
             - name: ops
               containerPort: 9108

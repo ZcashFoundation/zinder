@@ -141,8 +141,8 @@ use super::value_pool_summary::query_value_pool_summary;
 use super::wallet_capabilities::{WALLET_CAPABILITY_PROBE_TIMEOUT, WalletCapabilityDiscovery};
 use zinder_materialized_views::MaterializedViewRead;
 use zinder_materialized_views::{MaterializedViewReplayStopWatch, MaterializedViewStore};
-use zinder_query::CanonicalReader;
 use zinder_store::RocksDbCanonicalSecondary;
+use zinder_wallet_query::CanonicalReader;
 
 /// Settings the binary populates before constructing the adapter.
 #[derive(Clone, Copy, Debug)]
@@ -1948,7 +1948,7 @@ impl ExplorerQueryGrpcAdapter {
         let materialized_view_store = self.views_for(method)?.ok_or_else(|| {
             Status::from(ExplorerError::dependency_not_configured(format!(
                 "{method} requires the BlockSummary materialized view; configure \
-                 --storage-path and start the explorer with the consumer wired"
+                 --canonical-path and start the explorer with the consumer wired"
             )))
         })?;
         if !materialized_view_store.has_explorer_view_manifest() {
@@ -2238,7 +2238,7 @@ mod tests {
             );
             assert!(status.message().starts_with(method), "{}", status.message());
             assert!(
-                !status.message().contains("--storage-path"),
+                !status.message().contains("--canonical-path"),
                 "{method} suggests a flag that cannot satisfy it: {}",
                 status.message()
             );

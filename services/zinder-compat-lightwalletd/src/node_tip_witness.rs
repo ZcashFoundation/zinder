@@ -22,12 +22,12 @@ use zinder_proto::v1::{
     },
     ops::UpstreamNotReadyDetail,
 };
-use zinder_query::wallet_ingest_control_request;
 use zinder_runtime::{AuthenticatedChannel, BearerToken, connect_zinder_grpc};
 use zinder_source::{
     UPSTREAM_HEALTH_REASON_INSUFFICIENT_PEERS, UPSTREAM_HEALTH_REASON_NO_TIP,
     UPSTREAM_HEALTH_REASON_SYNCING, UPSTREAM_HEALTH_SOURCE_ZEBRA_READY_ENDPOINT,
 };
+use zinder_wallet_query::wallet_ingest_control_request;
 
 /// Shortest time one `WriterStatus` reading vouches for a served tip.
 ///
@@ -325,7 +325,7 @@ pub fn spawn_node_tip_witness(
 /// open, and returns the node tip it reports.
 ///
 /// The dial is bounded by the transport's connect timeout and the call by
-/// [`zinder_query::WALLET_INGEST_CONTROL_REQUEST_TIMEOUT`], so a stalled connection attempt
+/// [`zinder_wallet_query::WALLET_INGEST_CONTROL_REQUEST_TIMEOUT`], so a stalled connection attempt
 /// records a failed reading and the next poll dials again.
 async fn read_node_tip(
     endpoint: &str,
@@ -421,10 +421,7 @@ mod tests {
         for (source, reason) in [
             ("zebra_ready_endpoint", "tip_age=1800s"),
             ("zebra_ready_endpoint", "lag=24 blocks"),
-            (
-                "verification_progress_fallback",
-                "estimated_gap_above_floor",
-            ),
+            ("verification_progress_fallback", "estimated_gap_exceeded"),
             (
                 "verification_progress_fallback",
                 "verification_progress_below_floor",

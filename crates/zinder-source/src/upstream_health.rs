@@ -42,8 +42,8 @@ pub const UPSTREAM_HEALTH_REASON_VERIFICATION_PROGRESS_BELOW_FLOOR: &str =
     "verification_progress_below_floor";
 
 /// Reason emitted by the JSON-RPC fallback when
-/// `estimated_height - blocks > estimated_gap_floor_blocks`.
-pub const UPSTREAM_HEALTH_REASON_ESTIMATED_GAP_ABOVE_FLOOR: &str = "estimated_gap_above_floor";
+/// `estimated_height - blocks > max_estimated_gap_blocks`.
+pub const UPSTREAM_HEALTH_REASON_ESTIMATED_GAP_EXCEEDED: &str = "estimated_gap_exceeded";
 
 /// Snapshot of the upstream-sync probe at one observation moment.
 ///

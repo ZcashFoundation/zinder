@@ -13,7 +13,7 @@ Tests are split into tiers by where they live. Each tier has a
 | --- | --- | --- | --- | --- |
 | T0 unit | `#[cfg(test)]` modules in `src/` | `ci` | Nothing | Every pull request |
 | T1 integration | `tests/integration/` | `ci` | Nothing | Every pull request |
-| T1 PostgreSQL | Selected tests in `zinder-bench`, `zinder-postgres`, `zinder-compat-lightwalletd`, and `zinder-ingest` | `ci-postgres` | A disposable PostgreSQL database | Every pull request |
+| T1 PostgreSQL | Selected tests in `zinder-bench`, `zinder-postgres`, `zinder-lightwalletd`, and `zinder-ingest` | `ci-postgres` | A disposable PostgreSQL database | Every pull request |
 | T2 perf | `tests/perf/`, or a crate's `#[cfg(test)] mod perf` when the code it measures is private to the crate | `ci-perf` | Nothing | Every pull request |
 | T3 live | `tests/live/` | `ci-live` | A running node, and for some tests more endpoints | Nightly, on node-facing pull requests, and weekly on Testnet |
 | T4 parity | `tests/parity/` in `zinder-client` | `ci-parity` | Nothing; it uses fixtures | Every pull request |
@@ -125,7 +125,7 @@ reader connects through the pooler and to record its settings. CI runs the
 four-package selection against PostgreSQL 18 directly. It also runs the
 `zinder-bench` and `zinder-postgres` selection through `PgBouncer` on
 PostgreSQL 18 and directly on PostgreSQL 17. A separate PostgreSQL 18
-invocation runs the `zinder-query` regression for tree-state cache reads
+invocation runs the `zinder-wallet-query` regression for tree-state cache reads
 after a reorg.
 
 To exercise reader admission against a lagging replica, include
@@ -183,7 +183,7 @@ cargo mutants --workspace --all-features --cap-lints true \
   --file crates/zinder-source/src/decode/error.rs \
   --file crates/zinder-source/src/decode/v7_refusal.rs \
   --file crates/zinder-store/src/canonical_store/encoded_compact_range.rs \
-  --file crates/zinder-segments/src/shielded/wire_projection.rs \
+  --file crates/zinder-segment-format/src/shielded/wire_projection.rs \
   --file services/zinder-ingest/src/artifact_builder.rs \
   --file services/zinder-ingest/src/writer/upgrade_park.rs \
   --file crates/zinder-rocksdb-bulk-load/src/bulk_load/variable_value_sort.rs \
@@ -225,7 +225,7 @@ Filter with a nextest expression. Integration tests live in each crate's
 
 ```bash
 # One test in one crate.
-cargo nextest run -p zinder-query -E 'test(parallel_compact_block_range_readers_all_drain_to_completion)'
+cargo nextest run -p zinder-wallet-query -E 'test(parallel_compact_block_range_readers_all_drain_to_completion)'
 
 # One module of a tier.
 cargo nextest run -E 'test(/^integration::cli::/)'
@@ -454,7 +454,7 @@ request `allow-proto-breaking` and re-run the failed job.
 ### How live tests are gated and configured
 
 A live test runs only when `ZINDER_TEST_LIVE=1` is set. It reads the network
-from `ZINDER_NETWORK` (`zcash-regtest`, `zcash-testnet`, or `zcash-mainnet`)
+from `ZINDER_NETWORK__NAME` (`zcash-regtest`, `zcash-testnet`, or `zcash-mainnet`)
 and the node endpoint from the same `ZINDER_NODE__*` variables the production
 binaries use (see
 [Configuration](../reference/configuration.md#environment-variables)).
@@ -474,7 +474,7 @@ are set:
 | --- | --- |
 | `ZINDER_NODE__INDEXER_GRPC_ADDR` | The indexer mempool tests, including the node restart test. Add `ZINDER_NODE__INDEXER_TLS__CA_CERT_PATH`, `ZINDER_NODE__INDEXER_TLS__CLIENT_CERT_PATH`, and `ZINDER_NODE__INDEXER_TLS__CLIENT_KEY_PATH` for a mutual-TLS indexer, and `ZINDER_NODE__INDEXER_TLS__SERVER_NAME` when the certificate does not name the URL host. |
 | `ZINDER_TEST_INDEXER_CONTAINER_NAME` | The container the restart test restarts. It defaults to `z3_regtest_sidecar_zebra` and needs a Docker health check. |
-| `ZINDER_TEST_QUERY_GRPC_ADDR` | The standalone native `WalletQuery` smoke test against a running `zinder-query`. `live::nu7_activation` also broadcasts through it when set. |
+| `ZINDER_TEST_WALLET_QUERY_GRPC_ADDR` | The standalone native `WalletQuery` smoke test against a running `zinder-wallet-query`. `live::nu7_activation` also broadcasts through it when set. |
 | `ZINDER_TEST_NU7_BURST` | Set to `1` to run the lightwalletd NU7 broadcast burst on a fresh Regtest chain. |
 | `ZINDER_TEST_NU7_BURST_REPORT` | Set to `1` to log the NU7 broadcast measurements when running against Zebra. |
 | `ZINDER_TEST_PARITY_ZINDER_ADDR`, `ZINDER_TEST_PARITY_LIGHTWALLETD_ADDR` | The `live::parity_against_lightwalletd` tests |
@@ -613,7 +613,7 @@ rest of the suite mines past:
 
 ```bash
 export ZINDER_TEST_LIVE=1 \
-  ZINDER_NETWORK=zcash-regtest \
+  ZINDER_NETWORK__NAME=zcash-regtest \
   ZINDER_NODE__JSON_RPC_ADDR=http://127.0.0.1:39232 \
   ZINDER_NODE__AUTH__METHOD=basic \
   ZINDER_NODE__AUTH__USERNAME=zebra \
@@ -701,7 +701,7 @@ run:
 
 Integration tests in
 `services/zinder-ingest/tests/integration/node_failover.rs` and
-`services/zinder-query/tests/integration/broadcast_failover.rs` cover node
+`services/zinder-wallet-query/tests/integration/broadcast_failover.rs` cover node
 endpoint failover with simulated sources, because the local Regtest nodes do
 not peer with each other. `live::broadcast_fallback` needs one Regtest node: it puts a
 proxy to the node at `[node]` and the node itself at `[node_fallbacks.1]`,
@@ -827,7 +827,7 @@ chain or the chain the script leaves behind.
 
 ```bash
 ZINDER_TEST_LIVE=1 \
-  ZINDER_NETWORK=zcash-regtest \
+  ZINDER_NETWORK__NAME=zcash-regtest \
   ZINDER_NODE__JSON_RPC_ADDR=http://127.0.0.1:48232 \
   ZINDER_NODE__INDEXER_GRPC_ADDR=http://127.0.0.1:48230 \
   ZINDER_NODE__AUTH__METHOD=basic \
@@ -867,7 +867,7 @@ percentiles. See [wallet mempool timing](../reference/lightwalletd-compatibility
 ### Light-wallet serving
 
 Use the pinned Regtest node and mined chain from [Regtest through NU7](#regtest-through-nu7).
-The [light-wallet profile](../reference/configuration.md#light-wallet-profile) serves wallet RPCs with one canonical store and ingest
+The [light-wallet preset](../reference/configuration.md#light-wallet-preset) serves wallet RPCs with one canonical store and ingest
 control. Light-wallet serving checks the writer's canonical fence when admitting
 a reader and also requires the writer to attest the reader's upgrade schedule. It uses the node for
 transparent balances, UTXOs, address history, transaction submission, and the
@@ -922,12 +922,11 @@ start ingest with a fresh store. The example uses the default ingest-control
 listener on port 9100.
 
 ```bash
-unset ZINDER_NETWORK
 export ZINDER_NODE__JSON_RPC_ADDR=http://127.0.0.1:39232
-export ZINDER_DEPLOYMENT__PROFILE=light-wallet
+export ZINDER_DEPLOYMENT__PRESET=light-wallet
 mkdir -p .tmp
 target/debug/zinder run ingest --network zcash-regtest \
-  --storage-path .tmp/light-wallet-canonical >.tmp/light-wallet-ingest.log 2>&1 &
+  --canonical-path .tmp/light-wallet-canonical >.tmp/light-wallet-ingest.log 2>&1 &
 ```
 
 Once ingest reaches the mined tip and its `/readyz` on port 9105 returns 200,
@@ -936,7 +935,7 @@ start compatibility from the same shell:
 ```bash
 target/debug/zinder run lightwalletd --network zcash-regtest \
   --listen-addr 127.0.0.1:9089 \
-  --canonical-primary-path .tmp/light-wallet-canonical \
+  --canonical-path .tmp/light-wallet-canonical \
   --canonical-secondary-root .tmp/light-wallet-secondary
 ```
 
@@ -962,9 +961,8 @@ transaction, which every blob-retention policy keeps. Other bytes return
 `DATA_LOSS`. A transaction the served chain does not mine is looked up in the
 ingest mempool, as wallet serving does, even when the node has mined it in a
 later block. To exercise local mined-transaction reads, repeat with fresh store
-paths. Unset `ZINDER_DEPLOYMENT__PROFILE`, set `ZINDER_STORAGE__RAW_BLOB_POLICY=all`
-for both binaries, set `ZINDER_INGEST__RUN_OVERRIDES__COVERAGE=wallet-serving`
-for ingest, and pass `--serving light-wallet` to compatibility.
+paths. Set `ZINDER_DEPLOYMENT__PRESET=light-wallet` and
+`ZINDER_STORAGE__FULL_BLOCKS=true` on both ingest and lightwalletd.
 
 Use `GetAddressUtxosStream` when a wallet may receive a large set. The
 generated Rust client's default unary decoding limit is 4 MiB. The
@@ -978,9 +976,9 @@ node's own reply and to the Revision 2 fee. To repeat it, use the workflow's dis
 and its wallet-serving process on port 9087. The harness calls
 `getblockchaininfo` without credentials at the host's loopback endpoint and at
 `127.0.0.1:39232` inside the node container. Both compatibility processes use
-`ZINDER_COMPAT__STALE_TIP_LIMIT_MS=0` because the fixture has historical
+`ZINDER_LIGHTWALLETD__STALE_TIP_LIMIT_MS=0` because the fixture has historical
 block timestamps and the outage removes the node witness for its tip.
-With the Regtest node authentication exported and `ZINDER_DEPLOYMENT__PROFILE` unset, run
+With the Regtest node authentication exported and `ZINDER_DEPLOYMENT__PRESET` unset, run
 the following in place of the two manual processes
 above. The harness creates fresh stores for both policies. It submits one
 signed spend and compares pending `GetTransaction`, `GetMempoolTx`, and
@@ -1004,7 +1002,7 @@ reads the cookie from a Z3 stack's shared volume:
 ```bash
 cookie=$(docker run --rm -v z3-testnet-cookie:/auth:ro alpine cat /auth/.cookie)
 ZINDER_TEST_LIVE=1 \
-  ZINDER_NETWORK=zcash-testnet \
+  ZINDER_NETWORK__NAME=zcash-testnet \
   ZINDER_NODE__JSON_RPC_ADDR=http://127.0.0.1:18232 \
   ZINDER_NODE__INDEXER_GRPC_ADDR=http://127.0.0.1:18155 \
   ZINDER_NODE__AUTH__METHOD=basic \
@@ -1014,8 +1012,8 @@ ZINDER_TEST_LIVE=1 \
 ```
 
 Tests that mine or reorg the chain are limited to Regtest and pass without
-running. Set `ZINDER_TEST_QUERY_GRPC_ADDR` to also run the native
-`WalletQuery` smoke against a running `zinder-query`.
+running. Set `ZINDER_TEST_WALLET_QUERY_GRPC_ADDR` to also run the native
+`WalletQuery` smoke against a running `zinder-wallet-query`.
 
 Two tests matter mostly on Testnet and Mainnet:
 
@@ -1053,7 +1051,7 @@ without running.
 ```bash
 cookie=$(docker run --rm -v z3-mainnet-cookie:/auth:ro alpine cat /auth/.cookie)
 ZINDER_TEST_LIVE=1 \
-  ZINDER_NETWORK=zcash-mainnet \
+  ZINDER_NETWORK__NAME=zcash-mainnet \
   ZINDER_NODE__JSON_RPC_ADDR=http://127.0.0.1:8232 \
   ZINDER_NODE__AUTH__METHOD=basic \
   ZINDER_NODE__AUTH__USERNAME=${cookie%%:*} \
@@ -1067,7 +1065,7 @@ The Mainnet-only tests are
 
 ### Parity against a reference lightwalletd
 
-These tests compare `zinder-compat-lightwalletd` with the pinned
+These tests compare `zinder-lightwalletd` with the pinned
 `electriccoinco/lightwalletd` v0.6.3, both reading the same Regtest node. CI
 mines the [Regtest through NU7](#regtest-through-nu7) chain to height 150, so
 the compared range crosses NU7. The tests compare only the fields that the
@@ -1093,12 +1091,10 @@ Next, start a fixed-height Zinder compatibility server on port 9087. Ingest
 builds the canonical store, stops while `zinder-bench` builds the wallet store
 from it, and restarts so the compatibility server can authenticate against a
 live writer. Every process that opens the canonical store must state the same
-raw-blob retention, here `all`. The binaries take the network from
-`--network`, so unset the test-only `ZINDER_NETWORK` first:
+raw-blob retention, here `all`. The binaries and live tests both read `ZINDER_NETWORK__NAME`. An explicit `--network` takes precedence.
 
 ```bash
 cargo build --locked --release -p zinder -p zinder-bench
-unset ZINDER_NETWORK
 export ZINDER_NODE__JSON_RPC_ADDR=http://127.0.0.1:39232 \
   ZINDER_NODE__AUTH__METHOD=basic \
   ZINDER_NODE__AUTH__USERNAME=zebra \
@@ -1106,7 +1102,7 @@ export ZINDER_NODE__JSON_RPC_ADDR=http://127.0.0.1:39232 \
 mkdir -p .tmp
 start_ingest() {
   ZINDER_STORAGE__RAW_BLOB_POLICY=all ./target/release/zinder run ingest --network zcash-regtest \
-    --storage-path .tmp/parity-store > .tmp/ingest.log 2>&1 &
+    --canonical-path .tmp/parity-store > .tmp/ingest.log 2>&1 &
   ingest_pid=$!
   until grep -qE ' visible_tip_height=150( |$)' .tmp/ingest.log; do sleep 2; done
 }
@@ -1114,15 +1110,15 @@ start_ingest
 kill "$ingest_pid"
 wait "$ingest_pid" || true
 ./target/release/zinder-bench rocksdb-wallet-rebuild \
-  --network zcash-regtest --json-rpc-addr http://127.0.0.1:39232 \
+  --network zcash-regtest --node-json-rpc-addr http://127.0.0.1:39232 \
   --raw-blob-retention all \
   --canonical-store .tmp/parity-store \
   --wallet-store .tmp/parity-wallet-store > .tmp/wallet-rebuild.json
 start_ingest
 ZINDER_STORAGE__RAW_BLOB_POLICY=all ./target/release/zinder run lightwalletd --network zcash-regtest \
-  --canonical-primary-path .tmp/parity-store \
+  --canonical-path .tmp/parity-store \
   --canonical-secondary-root .tmp/parity-secondary-compat-canonical \
-  --wallet-primary-path .tmp/parity-wallet-store \
+  --wallet-path .tmp/parity-wallet-store \
   --wallet-secondary-root .tmp/parity-secondary-compat-wallet \
   --listen-addr 127.0.0.1:9087 \
   --node-json-rpc-addr http://127.0.0.1:39232 > .tmp/compat.log 2>&1 &
@@ -1133,7 +1129,7 @@ Then run the parity tests:
 
 ```bash
 ZINDER_TEST_LIVE=1 \
-  ZINDER_NETWORK=zcash-regtest \
+  ZINDER_NETWORK__NAME=zcash-regtest \
   ZINDER_TEST_PARITY_ZINDER_ADDR=http://127.0.0.1:9087 \
   ZINDER_TEST_PARITY_LIGHTWALLETD_ADDR=http://127.0.0.1:9088 \
   ZINDER_TEST_PARITY_TRANSPARENT_ADDRESS=tmDpFafuBHKGUYmuwLsrxWJrwcnSyzEEtYx \
@@ -1214,22 +1210,21 @@ serving after the primary stops, and that a restarted primary resumes from
 the same fence.
 
 When you change a storage commit path, also reproduce it by hand with a real
-process. Export the `ZINDER_NODE__*` variables from step 3 first, but not
-`ZINDER_NETWORK`; the binary takes the network from `--network`.
+process. Export the `ZINDER_NODE__*` variables from step 3 first. The example sets the network with `--network`.
 
 ```bash
 cargo build --release -p zinder
 mkdir -p .tmp
 rm -rf .tmp/regtest.zinder-store
 ./target/release/zinder run ingest --network zcash-regtest \
-  --storage-path .tmp/regtest.zinder-store > .tmp/ingest.log 2>&1 &
+  --canonical-path .tmp/regtest.zinder-store > .tmp/ingest.log 2>&1 &
 ingest_pid=$!
 # Wait until the writer follows the tip, then kill it without warning.
 until grep -q ' visible_tip_height=' .tmp/ingest.log; do sleep 2; done
 kill -9 "$ingest_pid"
 wait "$ingest_pid" 2>/dev/null || true
 ./target/release/zinder run ingest --network zcash-regtest \
-  --storage-path .tmp/regtest.zinder-store probe
+  --canonical-path .tmp/regtest.zinder-store probe
 ```
 
 `probe` prints a JSON line with a numeric `store_tip` and exits zero. Kill the
@@ -1241,11 +1236,11 @@ running. Disable its ops endpoint, so it cannot fail on the port instead:
 
 ```bash
 ./target/release/zinder run ingest --network zcash-regtest \
-  --storage-path .tmp/regtest.zinder-store > .tmp/ingest.log 2>&1 &
+  --canonical-path .tmp/regtest.zinder-store > .tmp/ingest.log 2>&1 &
 first_pid=$!
 sleep 5
 ZINDER_OPS__LISTEN_ADDR=none ./target/release/zinder run ingest --network zcash-regtest \
-  --storage-path .tmp/regtest.zinder-store
+  --canonical-path .tmp/regtest.zinder-store
 kill "$first_pid"
 ```
 
@@ -1255,7 +1250,7 @@ keeps running.
 
 ### Concurrent readers
 
-`services/zinder-query/tests/integration/stream_cancellation.rs` runs in the
+`services/zinder-wallet-query/tests/integration/stream_cancellation.rs` runs in the
 `ci` profile. It checks that a cancelled stream does not break later
 requests, and that 16 parallel readers each drain a full range within 20
 seconds.
@@ -1281,7 +1276,7 @@ after the others finish.
 
 | Question | Run | Result |
 | --- | --- | --- |
-| Did a read path get slower? | `cargo nextest run --profile=ci-perf` | Fails when `services/zinder-query/tests/perf/perf_smoke.rs` exceeds its budgets: 250 ms for the visible tip, 2 s for a compact block range, and 5 s for a full block range of 1,000 blocks. |
+| Did a read path get slower? | `cargo nextest run --profile=ci-perf` | Fails when `services/zinder-wallet-query/tests/perf/perf_smoke.rs` exceeds its budgets: 250 ms for the visible tip, 2 s for a compact block range, and 5 s for a full block range of 1,000 blocks. |
 | Does a reader with less memory than the settled corpus serve repeated ranges from memory? | `cargo nextest run --profile=ci-perf -E 'test(/^perf::constrained/)'` | Fails when `crates/zinder-store/src/perf.rs` fetches more than 5% of its corpus from storage on a reread, when reread pages leave the page cache, or when a one-pass verification leaves them cached. |
 | How fast are reads against a real node? | `read_endpoint_latency_baseline` on Regtest, with `--no-capture` | Prints one `live_latency_baseline` line with microsecond timings. Nothing is asserted; compare the line across changes. |
 | What does each block cost the writer and projector at the tip? | `zinder-bench rocksdb-tip-replay` | Follow [section 4 of the zinder-bench README](../../services/zinder-bench/README.md#4-measure-per-block-cost-at-the-tip). |
@@ -1496,12 +1491,12 @@ wallet activity.
 
 | Message or symptom | Cause | Fix |
 | --- | --- | --- |
-| `set ZINDER_TEST_LIVE=1 plus ZINDER_NETWORK and ZINDER_NODE__* env vars to run live tests` | The live gate is not set. | Export the variables. |
+| `set ZINDER_TEST_LIVE=1 plus ZINDER_NETWORK__NAME and ZINDER_NODE__* env vars to run live tests` | The live gate is not set. | Export the variables. |
 | `resolving node target from environment` | A `ZINDER_NODE__*` value is missing or invalid. | Fix it as in [Configuration](../reference/configuration.md#environment-variables). |
 | A live test passes in milliseconds | It returned early: the selected network is not one it supports, or its endpoint variable is unset. | Check [How live tests are gated and configured](#how-live-tests-are-gated-and-configured). |
 | `connection refused` or `transport error` | The node is not running, or a port is wrong. | Run the probes in step 2. |
 | `canonical store admission refused` with `store schema version` | A scratch store from an older schema. | Delete the scratch store. |
-| `persisted network ... does not equal requested network` | A store reused across networks, or the wrong `ZINDER_NETWORK`. | Use a separate store per network. |
+| `persisted network ... does not equal requested network` | A store reused across networks, or the wrong `ZINDER_NETWORK__NAME`. | Use a separate store per network. |
 | `canonical store RocksDB open ready failed` | Another process holds the store's primary lock. | Stop the other writer. |
 | `nu7_activation_already_reached` in the log | The chain is already past NU7. | Start a fresh node. |
 | The restart test fails, or other tests fail during it | It ran alongside other live tests. | Run it alone, last, after a 6-second wait. |
@@ -1619,7 +1614,7 @@ worker. The listener defaults to
 for parallel workers and read the bound address from the first stdout line.
 
 ```bash
-zinder dev darkside --listen-addr 127.0.0.1:9067 --timeout-secs 120
+zinder dev darkside --listen-addr 127.0.0.1:9067 --timeout-seconds 120
 ```
 
 Point the wallet SDK at the listener over native gRPC with TLS disabled.

@@ -26,21 +26,25 @@ use tokio::{
 use tokio_util::task::AbortOnDropHandle;
 use zinder_bench::metrics_scrape::{MetricSample, parse_prometheus_samples, sum_by_name};
 
-const TREE_STATE_REPLAYED_BLOCKS_COUNT: &str = "zinder_query_tree_state_replayed_blocks_count";
-const TREE_STATE_REPLAYED_BLOCKS: &str = "zinder_query_tree_state_replayed_blocks_sum";
-const TREE_STATE_READS: &str = "zinder_query_tree_state_reads_total";
-const TREE_STATE_REPLAY_ADMISSIONS: &str = "zinder_query_tree_state_replay_admissions_total";
-const TREE_STATE_REPLAY_REFUSALS: &str = "zinder_query_tree_state_replay_refusals_total";
-const TREE_STATE_REPLAY_WAIT_SUM: &str = "zinder_query_tree_state_replay_wait_duration_seconds_sum";
+const TREE_STATE_REPLAYED_BLOCKS_COUNT: &str =
+    "zinder_wallet_query_tree_state_replayed_blocks_count";
+const TREE_STATE_REPLAYED_BLOCKS: &str = "zinder_wallet_query_tree_state_replayed_blocks_sum";
+const TREE_STATE_READS: &str = "zinder_wallet_query_tree_state_reads_total";
+const TREE_STATE_REPLAY_ADMISSIONS: &str = "zinder_wallet_query_tree_state_replay_admissions_total";
+const TREE_STATE_REPLAY_REFUSALS: &str = "zinder_wallet_query_tree_state_replay_refusals_total";
+const TREE_STATE_REPLAY_WAIT_SUM: &str =
+    "zinder_wallet_query_tree_state_replay_wait_duration_seconds_sum";
 const TREE_STATE_REPLAY_WAIT_COUNT: &str =
-    "zinder_query_tree_state_replay_wait_duration_seconds_count";
-const BLOCK_RANGE_ADMISSIONS: &str = "zinder_compat_block_range_streams_admitted_total";
-const BLOCK_RANGE_REFUSALS: &str = "zinder_compat_block_range_stream_refusals_total";
-const BLOCK_RANGE_SLOT_WAIT_SUM: &str = "zinder_compat_block_range_slot_wait_duration_seconds_sum";
+    "zinder_wallet_query_tree_state_replay_wait_duration_seconds_count";
+const BLOCK_RANGE_ADMISSIONS: &str = "zinder_lightwalletd_block_range_streams_admitted_total";
+const BLOCK_RANGE_REFUSALS: &str = "zinder_lightwalletd_block_range_stream_refusals_total";
+const BLOCK_RANGE_SLOT_WAIT_SUM: &str =
+    "zinder_lightwalletd_block_range_slot_wait_duration_seconds_sum";
 const BLOCK_RANGE_SLOT_WAIT_COUNT: &str =
-    "zinder_compat_block_range_slot_wait_duration_seconds_count";
-const BLOCK_RANGE_STAGE_SUM: &str = "zinder_compat_block_range_stage_duration_seconds_sum";
-const BLOCK_RANGE_STAGE_COUNT: &str = "zinder_compat_block_range_stage_duration_seconds_count";
+    "zinder_lightwalletd_block_range_slot_wait_duration_seconds_count";
+const BLOCK_RANGE_STAGE_SUM: &str = "zinder_lightwalletd_block_range_stage_duration_seconds_sum";
+const BLOCK_RANGE_STAGE_COUNT: &str =
+    "zinder_lightwalletd_block_range_stage_duration_seconds_count";
 const RECEIVE_REFUSALS: &str = "zinder_grpc_request_receive_refusals_total";
 const RECEIVE_EVICTIONS: &str = "zinder_grpc_request_receive_evictions_total";
 const RECEIVE_SLOTS_HELD: &str = "zinder_grpc_request_receive_slots_held";
@@ -52,7 +56,7 @@ const RECEIVE_SLOT_HOLD_SUM: &str = "zinder_grpc_request_receive_slot_hold_durat
 const RECEIVE_SLOT_HOLD_COUNT: &str =
     "zinder_grpc_request_receive_slot_hold_duration_seconds_count";
 const PROXY_CLIENT_ADDRESS_FALLBACKS: &str = "zinder_grpc_proxy_client_address_fallbacks_total";
-const STALE_TIP_REFUSALS: &str = "zinder_compat_stale_tip_refusals_total";
+const STALE_TIP_REFUSALS: &str = "zinder_lightwalletd_stale_tip_refusals_total";
 
 /// Every counter the observation subtracts, checked for a reset.
 const OBSERVED_COUNTERS: [&str; 22] = [
@@ -707,13 +711,13 @@ mod tests {
     #[test]
     fn counts_are_increases_over_the_run() -> Result<(), String> {
         let before = parse_prometheus_samples(
-            "zinder_query_tree_state_replayed_blocks_count 4\n\
-             zinder_query_tree_state_replayed_blocks_sum 300\n",
+            "zinder_wallet_query_tree_state_replayed_blocks_count 4\n\
+             zinder_wallet_query_tree_state_replayed_blocks_sum 300\n",
         );
         let after = parse_prometheus_samples(
-            "zinder_query_tree_state_replayed_blocks_count 10\n\
-             zinder_query_tree_state_replayed_blocks_sum 720\n\
-             zinder_query_tree_state_replay_refusals_total 3\n\
+            "zinder_wallet_query_tree_state_replayed_blocks_count 10\n\
+             zinder_wallet_query_tree_state_replayed_blocks_sum 720\n\
+             zinder_wallet_query_tree_state_replay_refusals_total 3\n\
              zinder_grpc_request_receive_refusals_total{pool=\"request\"} 1\n\
              zinder_grpc_request_receive_refusals_total{pool=\"client_stream\"} 1\n",
         );
@@ -734,15 +738,16 @@ mod tests {
         // The server restarted: one source's reads restarted from zero while
         // another source's new process count already exceeds its old one.
         let before = parse_prometheus_samples(
-            "zinder_query_tree_state_reads_total{source=\"stored\"} 50\n\
-             zinder_query_tree_state_reads_total{source=\"cached\"} 1\n",
+            "zinder_wallet_query_tree_state_reads_total{source=\"stored\"} 50\n\
+             zinder_wallet_query_tree_state_reads_total{source=\"cached\"} 1\n",
         );
         let restarted = parse_prometheus_samples(
-            "zinder_query_tree_state_reads_total{source=\"stored\"} 3\n\
-             zinder_query_tree_state_reads_total{source=\"cached\"} 9\n",
+            "zinder_wallet_query_tree_state_reads_total{source=\"stored\"} 3\n\
+             zinder_wallet_query_tree_state_reads_total{source=\"cached\"} 9\n",
         );
-        let missing =
-            parse_prometheus_samples("zinder_query_tree_state_reads_total{source=\"cached\"} 9\n");
+        let missing = parse_prometheus_samples(
+            "zinder_wallet_query_tree_state_reads_total{source=\"cached\"} 9\n",
+        );
 
         for after in [restarted, missing] {
             let refused =
@@ -769,20 +774,20 @@ mod tests {
     #[test]
     fn labeled_reads_waits_and_stages_are_split_by_label() -> Result<(), String> {
         let before = parse_prometheus_samples(
-            "zinder_query_tree_state_reads_total{source=\"stored\"} 2\n\
-             zinder_compat_block_range_stage_duration_seconds_sum{stage=\"read\"} 1.5\n\
-             zinder_compat_block_range_stage_duration_seconds_count{stage=\"read\"} 3\n",
+            "zinder_wallet_query_tree_state_reads_total{source=\"stored\"} 2\n\
+             zinder_lightwalletd_block_range_stage_duration_seconds_sum{stage=\"read\"} 1.5\n\
+             zinder_lightwalletd_block_range_stage_duration_seconds_count{stage=\"read\"} 3\n",
         );
         let after = parse_prometheus_samples(
-            "zinder_query_tree_state_reads_total{source=\"stored\"} 7\n\
-             zinder_query_tree_state_reads_total{source=\"replayed\"} 4\n\
-             zinder_query_tree_state_replayed_blocks_count 9\n\
-             zinder_query_tree_state_replay_wait_duration_seconds_sum 0.25\n\
-             zinder_query_tree_state_replay_wait_duration_seconds_count 4\n\
-             zinder_compat_block_range_stage_duration_seconds_sum{stage=\"read\"} 4.0\n\
-             zinder_compat_block_range_stage_duration_seconds_count{stage=\"read\"} 13\n\
-             zinder_compat_block_range_stage_duration_seconds_sum{stage=\"send\"} 0.5\n\
-             zinder_compat_block_range_stage_duration_seconds_count{stage=\"send\"} 9\n",
+            "zinder_wallet_query_tree_state_reads_total{source=\"stored\"} 7\n\
+             zinder_wallet_query_tree_state_reads_total{source=\"replayed\"} 4\n\
+             zinder_wallet_query_tree_state_replayed_blocks_count 9\n\
+             zinder_wallet_query_tree_state_replay_wait_duration_seconds_sum 0.25\n\
+             zinder_wallet_query_tree_state_replay_wait_duration_seconds_count 4\n\
+             zinder_lightwalletd_block_range_stage_duration_seconds_sum{stage=\"read\"} 4.0\n\
+             zinder_lightwalletd_block_range_stage_duration_seconds_count{stage=\"read\"} 13\n\
+             zinder_lightwalletd_block_range_stage_duration_seconds_sum{stage=\"send\"} 0.5\n\
+             zinder_lightwalletd_block_range_stage_duration_seconds_count{stage=\"send\"} 9\n",
         );
 
         let observed =
@@ -1095,7 +1100,7 @@ mod tests {
             socket
                 .write_all(
                     b"HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\n\r\n\
-                      zinder_query_tree_state_replay_refusals_total 5\n",
+                      zinder_wallet_query_tree_state_replay_refusals_total 5\n",
                 )
                 .await?;
             Ok::<_, std::io::Error>(())
@@ -1150,7 +1155,7 @@ mod tests {
             let (mut socket, _) = listener.accept().await?;
             let mut request = [0_u8; 512];
             let _ = socket.read(&mut request).await?;
-            let body = "zinder_query_tree_state_replay_refusals_total 5\n";
+            let body = "zinder_wallet_query_tree_state_replay_refusals_total 5\n";
             let response = format!(
                 "HTTP/1.0 200 OK\r\nContent-Length: {}\r\n\r\n{}",
                 body.len() + 40,
@@ -1179,7 +1184,7 @@ mod tests {
             let (mut socket, _) = listener.accept().await?;
             let mut request = [0_u8; 512];
             let _ = socket.read(&mut request).await?;
-            let body = "zinder_query_tree_state_replay_refusals_total 5\n".repeat(64);
+            let body = "zinder_wallet_query_tree_state_replay_refusals_total 5\n".repeat(64);
             let response = format!("HTTP/1.0 200 OK\r\n\r\n{body}");
             // The client stops reading at its limit and closes, so a write
             // past it may fail.
@@ -1207,7 +1212,7 @@ mod tests {
                 let (mut socket, _) = listener.accept().await?;
                 let mut request = [0_u8; 512];
                 let _ = socket.read(&mut request).await?;
-                let body = "zinder_query_tree_state_replay_refusals_total 5\n";
+                let body = "zinder_wallet_query_tree_state_replay_refusals_total 5\n";
                 let length = if declare_length {
                     format!("Content-Length: {}\r\n", body.len())
                 } else {
@@ -1237,7 +1242,10 @@ mod tests {
             let read = socket.read(&mut request).await?;
             // The chunks split a metric name, which chunk framing passed to
             // the parser would break.
-            let (first, second) = ("zinder_query_tree_", "state_replay_refusals_total 5\n");
+            let (first, second) = (
+                "zinder_wallet_query_tree_",
+                "state_replay_refusals_total 5\n",
+            );
             let response = format!(
                 "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n\
                  {:x}\r\n{first}\r\n{:x}\r\n{second}\r\n0\r\n\r\n",

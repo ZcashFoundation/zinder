@@ -71,10 +71,10 @@ pub struct Cli {
     #[arg(long)]
     pub network: Option<String>,
     /// Canonical storage root containing the explorer materialized-view store.
-    #[arg(long = "storage-path")]
+    #[arg(long = "canonical-path")]
     pub storage_path: Option<PathBuf>,
     /// Process-unique metadata root for explorer `RocksDB` secondaries.
-    #[arg(long = "secondary-path")]
+    #[arg(long = "canonical-secondary-path")]
     pub secondary_path: Option<PathBuf>,
     /// `ExplorerQuery` gRPC listen address, such as 127.0.0.1:9068.
     #[arg(long = "listen-addr")]
@@ -650,7 +650,7 @@ mod tests {
             .report()
             .degraded
             .into_iter()
-            .find(|dependency| dependency.input == ReadinessInput::MaterializedViewCatchup)
+            .find(|dependency| dependency.dependency == ReadinessInput::MaterializedViewCatchup)
             .map(|dependency| dependency.cause)
     }
 
@@ -731,9 +731,15 @@ mod tests {
             faulted.is_ready,
             "a view fault must not take the Explorer out of rotation"
         );
-        assert!(faulted.degraded.iter().any(|dependency| dependency.input
-            == ReadinessInput::MaterializedViewCatchup
-            && dependency.cause == ReadinessCause::SchemaMismatch));
+        assert!(
+            faulted
+                .degraded
+                .iter()
+                .any(
+                    |dependency| dependency.dependency == ReadinessInput::MaterializedViewCatchup
+                        && dependency.cause == ReadinessCause::SchemaMismatch
+                )
+        );
         assert_eq!(recovered, None);
         assert!(readiness.report().is_ready);
         Ok(())

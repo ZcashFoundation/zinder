@@ -34,7 +34,7 @@ on:
       - "services/zinder-explorer/**"
       - "services/zinder-ingest/**"
       - "services/zinder-projector/**"
-      - "services/zinder-query/**"
+      - "services/zinder-wallet-query/**"
       - "deploy/systemd/**"
       - "deploy/zakura/**"
       - "deploy/zebra/**"
@@ -308,7 +308,7 @@ jobs:
           # raw-blob retention identity. Scope it to each process so unrelated
           # commands in this step keep their own defaults.
           ZINDER_STORAGE__RAW_BLOB_POLICY=all ./target/release/zinder run ingest --network zcash-regtest \
-            --storage-path .tmp/parity-store > .tmp/ingest.log 2>&1 &
+            --canonical-path .tmp/parity-store > .tmp/ingest.log 2>&1 &
           echo "ingest=$!" > .tmp/parity.pids
           tip=$(curl -sf -X POST -H 'content-type: application/json' \
             -d '{"jsonrpc":"2.0","id":1,"method":"getblockcount","params":[]}' \
@@ -337,13 +337,13 @@ jobs:
           wait "${ingest_pid}" || true
           ./target/release/zinder-bench rocksdb-wallet-rebuild \
             --network zcash-regtest \
-            --json-rpc-addr "${REGTEST_NODE_RPC_URL}" \
+            --node-json-rpc-addr "${REGTEST_NODE_RPC_URL}" \
             --raw-blob-retention all \
             --canonical-store .tmp/parity-store \
             --wallet-store .tmp/parity-wallet-store > .tmp/wallet-rebuild.json
 
           ZINDER_STORAGE__RAW_BLOB_POLICY=all ./target/release/zinder run ingest --network zcash-regtest \
-            --storage-path .tmp/parity-store > .tmp/ingest.log 2>&1 &
+            --canonical-path .tmp/parity-store > .tmp/ingest.log 2>&1 &
           echo "ingest=$!" > .tmp/parity.pids
           writer_restored=""
           for _ in $(seq 1 90); do
@@ -360,11 +360,11 @@ jobs:
           fi
 
           # The mined Regtest timestamps predate the outage by years.
-          ZINDER_COMPAT__STALE_TIP_LIMIT_MS=0 ZINDER_STORAGE__RAW_BLOB_POLICY=all \
+          ZINDER_LIGHTWALLETD__STALE_TIP_LIMIT_MS=0 ZINDER_STORAGE__RAW_BLOB_POLICY=all \
             ./target/release/zinder run lightwalletd --network zcash-regtest \
-            --canonical-primary-path .tmp/parity-store \
+            --canonical-path .tmp/parity-store \
             --canonical-secondary-root .tmp/parity-secondary-compat-canonical \
-            --wallet-primary-path .tmp/parity-wallet-store \
+            --wallet-path .tmp/parity-wallet-store \
             --wallet-secondary-root .tmp/parity-secondary-compat-wallet \
             --listen-addr 127.0.0.1:9087 \
             --node-json-rpc-addr http://127.0.0.1:39232 > .tmp/compat.log 2>&1 &
@@ -410,7 +410,7 @@ jobs:
       - name: Run parity diff
         env:
           ZINDER_TEST_LIVE: "1"
-          ZINDER_NETWORK: zcash-regtest
+          ZINDER_NETWORK__NAME: zcash-regtest
           ZINDER_NODE__JSON_RPC_ADDR: http://127.0.0.1:39232
           ZINDER_NODE__AUTH__METHOD: basic
           ZINDER_NODE__AUTH__USERNAME: zebra

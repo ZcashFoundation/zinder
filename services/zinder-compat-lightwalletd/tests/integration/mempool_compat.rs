@@ -30,16 +30,16 @@ use zinder_core::{
 };
 use zinder_proto::compat::lightwalletd::{self, compact_tx_streamer_server::CompactTxStreamer};
 use zinder_proto::wire::TransactionAbsence;
-use zinder_query::{
-    RocksDbCanonicalReader, RocksDbWalletReader, WalletQueryApi as _, WalletServingPairSlot,
-    WalletServingQuery, WalletServingReadPair,
-};
 use zinder_store::{
     CURRENT_ARTIFACT_SCHEMA_VERSION, MempoolEvent, MempoolEventEnvelope, StreamCursorTokenV1,
 };
 use zinder_testkit::{
     ChainFixture, IngestControlFixture, WalletServingStoreFixture,
     sample_regtest_upgrade_activations,
+};
+use zinder_wallet_query::{
+    RocksDbCanonicalReader, RocksDbWalletReader, WalletQueryApi as _, WalletServingPairSlot,
+    WalletServingQuery, WalletServingReadPair,
 };
 
 /// Builds the release serving query over one published block. The mempool

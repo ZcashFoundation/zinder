@@ -20,8 +20,8 @@ use zinder_proto::v1::{
     },
     wallet,
 };
-use zinder_query::CanonicalReader;
 use zinder_store::{BlockHashLookup, chain_epoch_message};
+use zinder_wallet_query::CanonicalReader;
 
 use super::block_paid_fees::BlockFeeInputs;
 use super::canonical_read::{

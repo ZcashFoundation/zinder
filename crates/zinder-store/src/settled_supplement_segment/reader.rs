@@ -17,8 +17,8 @@ use sha2::{Digest as _, Sha256};
 use zinder_core::{BlockHash, BlockHeaderArtifact, BlockHeight, CompactBlockArtifact};
 use zinder_proto::compat::lightwalletd::EncodedBlock;
 #[cfg(test)]
-use zinder_segments::supplement::SUPPLEMENT_VALIDATION_UNVALIDATED;
-use zinder_segments::supplement::{
+use zinder_segment_format::supplement::SUPPLEMENT_VALIDATION_UNVALIDATED;
+use zinder_segment_format::supplement::{
     SUPPLEMENT_CHUNK_INDEX_ENTRY_LEN, SUPPLEMENT_HEADER_LEN, SUPPLEMENT_ROW_INDEX_ENTRY_LEN,
     SUPPLEMENT_STAGING_CHUNK, SUPPLEMENT_TRAILER_LEN, SpliceChunkRowsParams, SpliceScratch,
     block_hash_wire_to_domain, index::verify_header_identity, index::verify_reconstructed_identity,
@@ -54,15 +54,15 @@ pub struct SettledSupplementSegmentOpenOptions {
 }
 
 /// Host-bound settled supplement segment index retaining `fs-verity` metadata
-/// around the portable [`zinder_segments::SettledSupplementSegmentIndex`].
+/// around the portable [`zinder_segment_format::SettledSupplementSegmentIndex`].
 pub struct SettledSupplementSegmentIndex {
-    inner: zinder_segments::SettledSupplementSegmentIndex,
+    inner: zinder_segment_format::SettledSupplementSegmentIndex,
     identity: SupplementSegmentIdentity,
     kernel_verified: bool,
 }
 
 impl Deref for SettledSupplementSegmentIndex {
-    type Target = zinder_segments::SettledSupplementSegmentIndex;
+    type Target = zinder_segment_format::SettledSupplementSegmentIndex;
 
     fn deref(&self) -> &Self::Target {
         &self.inner
@@ -85,13 +85,14 @@ impl SettledSupplementSegmentIndex {
         total_len: u64,
         kernel_verified: bool,
     ) -> Result<Self, SettledSupplementSegmentError> {
-        let inner = zinder_segments::SettledSupplementSegmentIndex::decode_index_with_integrity(
-            header_bytes,
-            indexes_and_trailer,
-            &expected.as_portable(),
-            total_len,
-            index_page_integrity(kernel_verified),
-        )?;
+        let inner =
+            zinder_segment_format::SettledSupplementSegmentIndex::decode_index_with_integrity(
+                header_bytes,
+                indexes_and_trailer,
+                &expected.as_portable(),
+                total_len,
+                index_page_integrity(kernel_verified),
+            )?;
         Ok(Self {
             inner,
             identity: *expected,
@@ -99,9 +100,9 @@ impl SettledSupplementSegmentIndex {
         })
     }
 
-    /// Returns the underlying portable [`zinder_segments::SettledSupplementSegmentIndex`].
+    /// Returns the underlying portable [`zinder_segment_format::SettledSupplementSegmentIndex`].
     #[must_use]
-    pub const fn as_portable(&self) -> &zinder_segments::SettledSupplementSegmentIndex {
+    pub const fn as_portable(&self) -> &zinder_segment_format::SettledSupplementSegmentIndex {
         &self.inner
     }
 
@@ -1042,7 +1043,7 @@ impl<S: PositionalByteSource> SettledSupplementSegmentReader<S> {
             if let Err(err) = (ctx.emit)(block) {
                 emit_failure = Some(err);
                 return Err(
-                    zinder_segments::SettledSupplementSegmentError::InvalidFormat(
+                    zinder_segment_format::SettledSupplementSegmentError::InvalidFormat(
                         "supplement wire splice emission failed".to_owned(),
                     ),
                 );
@@ -1197,7 +1198,7 @@ fn mark_row_and_chunk_range_invalid(
 
 fn decompress_exact_chunk_with_tl(
     chunk_idx: usize,
-    index: &zinder_segments::SettledSupplementSegmentIndex,
+    index: &zinder_segment_format::SettledSupplementSegmentIndex,
     compressed: &[u8],
     uncompressed_len: usize,
 ) -> Result<Vec<u8>, SettledSupplementSegmentError> {
@@ -1230,7 +1231,7 @@ fn decompress_exact_chunk_with_tl(
 
 fn verify_all_compressed_chunks<S: PositionalByteSource>(
     source: &SegmentSource<S>,
-    index: &zinder_segments::SettledSupplementSegmentIndex,
+    index: &zinder_segment_format::SettledSupplementSegmentIndex,
     body_hasher: &mut Sha256,
     mut drop_behind: Option<ScanDropBehind<'_, S>>,
 ) -> Result<(), SettledSupplementSegmentError> {

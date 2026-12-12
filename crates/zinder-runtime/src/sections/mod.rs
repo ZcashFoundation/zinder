@@ -17,7 +17,7 @@ mod runtime_service;
 mod security;
 mod storage;
 
-pub use deployment::{DeploymentProfile, DeploymentSection, resolve_manual_raw_blob_retention};
+pub use deployment::{DeploymentPreset, DeploymentSection, resolve_manual_raw_blob_retention};
 pub use ingest_control::{
     IngestControlSection, ResolvedIngestControlReader, ResolvedIngestControlWriter,
     resolve_ingest_control_reader, resolve_ingest_control_writer,
@@ -31,11 +31,12 @@ pub use projector_control::{
 };
 pub use retention::{ResolvedRetention, RetentionSection, resolve_retention};
 pub use roles::{
-    CipherscanSection, CompatSection, CompatServing, ExplorerSection, IngestConstructionSection,
-    IngestCoverage, IngestFollowSection, IngestMempoolSection, IngestPhaseClassificationSection,
+    CipherscanSection, ExplorerSection, IngestConstructionSection, IngestCoverage,
+    IngestFollowSection, IngestMempoolSection, IngestPhaseClassificationSection,
     IngestRunOverridesSection, IngestSection, IngestTreeStateDensificationSection,
-    IngestTreeStateVerificationSection, MaterializerSection, ProjectorBuildSection,
-    ProjectorFollowSection, ProjectorSection, QuerySection, TreeStateSelectionName,
+    IngestTreeStateVerificationSection, LightwalletdSection, LightwalletdServing,
+    MaterializerSection, ProjectorBuildSection, ProjectorFollowSection, ProjectorSection,
+    TreeStateSelectionName, WalletQuerySection,
 };
 mod postgres_storage;
 

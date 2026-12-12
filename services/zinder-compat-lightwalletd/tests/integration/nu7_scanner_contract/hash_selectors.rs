@@ -9,8 +9,8 @@ use zinder_core::{
 use zinder_proto::compat::lightwalletd::{
     self, compact_tx_streamer_client::CompactTxStreamerClient,
 };
-use zinder_query::{EpochPinRetention, WalletServingPairSlot, WalletServingQuery};
 use zinder_testkit::{CanonicalBaseline, CanonicalWriterFixture, ChainFixture};
+use zinder_wallet_query::{EpochPinRetention, WalletServingPairSlot, WalletServingQuery};
 
 use super::fixture::{CompatListener, scanner_activations, serve_store};
 

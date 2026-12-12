@@ -28,16 +28,16 @@ range. The default range is an inclusive 50,001-block window.
 ```bash
 zinder-bench capture \
   --network zcash-mainnet \
-  --json-rpc-addr http://127.0.0.1:8232 \
+  --node-json-rpc-addr http://127.0.0.1:8232 \
   --from-height 150000 \
   --to-height 200000 \
   --out ./fixtures/mainnet-150k-200k
 ```
 
-Optional flags: `--node-auth-cookie <path>` for cookie auth, `--segment-blocks`
+Optional flags: `--node-auth-cookie-path <path>` for cookie auth, `--segment-blocks`
 (blocks per segment file, default 1000), `--fetch-concurrency` (default 16),
-`--prepare-concurrency` (default 10), `--request-timeout-secs`,
-`--max-response-bytes`.
+`--prepare-concurrency` (default 10), `--node-request-timeout-seconds`,
+`--node-max-response-bytes`.
 
 The fixture directory holds one `segment-NNNNNN.bin` file per segment plus a
 `manifest.json` recording the network, range, consensus activations,
@@ -59,7 +59,7 @@ same range remains on Zebra's best chain:
 zinder-bench capture-canonical-fixture-checkpoints \
   --fixture ./fixtures/mainnet-150k-200k \
   --network zcash-mainnet \
-  --json-rpc-addr http://127.0.0.1:8232
+  --node-json-rpc-addr http://127.0.0.1:8232
 ```
 
 The command admits the manifest, activation fingerprint, every segment digest,
@@ -69,8 +69,8 @@ frontiers to the exact manifest SHA-256. Each frontier stores Zebra's
 `finalRoot` byte order and canonical `finalState` bytes; replay derives the tree
 size when it decodes those bytes. The command publishes the sidecar atomically
 and refuses to replace existing evidence. Optional source flags match
-`capture`: `--node-auth-cookie`, `--request-timeout-secs`, and
-`--max-response-bytes`.
+`capture`: `--node-auth-cookie-path`, `--node-request-timeout-seconds`, and
+`--node-max-response-bytes`.
 
 ## 2. Measure a complete RocksDB storage lifecycle
 
@@ -87,20 +87,20 @@ when omitted, the first observed tip is used.
 ```bash
 zinder-bench rocksdb-storage-lifecycle \
   --network zcash-testnet \
-  --json-rpc-addr http://127.0.0.1:18232 \
-  --node-auth-cookie /var/run/zebra-auth/.cookie \
+  --node-json-rpc-addr http://127.0.0.1:18232 \
+  --node-auth-cookie-path /var/run/zebra-auth/.cookie \
   --canonical-store ./state/canonical \
   --wallet-store ./state/wallet \
   --tip-height 4174755 \
   --cpu-limit-cores 10 \
   --memory-limit-bytes 10737418240 \
-  --max-response-bytes 67108864 \
+  --node-max-response-bytes 67108864 \
   --supported-reorg-depth 100 \
   --report ./rocksdb-storage-lifecycle.json
 ```
 
 The closed lifecycle derives its source and block-preparation limits from the
-declared CPU and memory envelope plus `--max-response-bytes`; it does not accept
+declared CPU and memory envelope plus `--node-max-response-bytes`; it does not accept
 independent pipeline tuning flags. Canonical construction defaults to
 `--tree-state-checkpoint-coverage cadence-and-tip` to match fresh ingest with `explicit` coverage.
 Pass `--tree-state-checkpoint-coverage every-block` to measure the cost of
@@ -226,8 +226,8 @@ You need 3 inputs that line up at a start height `H`:
    zinder-bench capture-tip-replay-checkpoints \
      --fixture ./fixtures/testnet-tip \
      --network zcash-testnet \
-     --json-rpc-addr http://127.0.0.1:18232 \
-     --node-auth-cookie /var/run/zebra-auth/.cookie
+     --node-json-rpc-addr http://127.0.0.1:18232 \
+     --node-auth-cookie-path /var/run/zebra-auth/.cookie
    ```
 
    The command admits the manifest, segment digests, and block linkage before
@@ -345,8 +345,8 @@ report's `final_wallet.projection_digest_hex`.
 | Timer | Covers |
 | --- | --- |
 | `canonical_follow_step` | One follow iteration: fixture reads, settlement, preparation, subtree roots, commit, readiness |
-| `canonical_prepare` | The follower's `zinder_ingest_canonical_live_prepare_seconds` sample |
-| `canonical_commit` | The follower's `zinder_ingest_canonical_live_commit_seconds` sample, around `commit_live_append` |
+| `canonical_prepare` | The follower's `zinder_ingest_canonical_following_prepare_seconds` sample |
+| `canonical_commit` | The follower's `zinder_ingest_canonical_following_commit_seconds` sample, around `commit_live_append` |
 | `canonical_secondary_catch_up` | Secondary catch-up to the new writer fence |
 | `wallet_apply` | `apply_canonical_event_range`, including its replay-row reads from the secondary and the predecessor row that seeds linkage checking |
 | `wallet_step` | Catch-up, the retained-event and epoch reads, and the wallet transition |
@@ -552,7 +552,7 @@ rebuild a wallet from the kept canonical store with `rocksdb-wallet-rebuild`.
 
 `rocksdb-compact-block-range` streams one contiguous ascending range from
 `--streaming-start-height` to the READY tip through one shared
-`RocksDbCanonicalReader`, as concurrent `zinder-query` requests do. Use the
+`RocksDbCanonicalReader`, as concurrent `zinder-wallet-query` requests do. Use the
 following release build to match the x86-64 CPU flags used in Zinder's release
 images. Keep the executable and inputs fixed when comparing read paths.
 
@@ -585,7 +585,7 @@ The compact-block report (version 5) states `mode: "range-streaming"`, the
 store's `raw_blob_retention`, and the READY fence. Every one of
 `--streaming-readers` (default 1) concurrent readers streams the whole range in
 `--streaming-chunk-blocks` chunks (default 1,000, the largest range
-`zinder-query` serves). `range_streaming` reports per-reader and aggregate
+`zinder-wallet-query` serves). `range_streaming` reports per-reader and aggregate
 blocks/s and output bytes/s, per-chunk latency, and the output evidence every
 reader returned identically. This is the `RocksDB` streaming baseline that
 [section 8](#8-compare-the-postgresql-arm-with-rocksdb) consumes.
@@ -676,7 +676,7 @@ Point-read report format 2 labels the requests `GetTreeState(on cadence)` and
 `off_cadence_height`. A dense store can serve both heights directly.
 Format 1 called these requests `stored checkpoint` and `replay` based on
 height alone. To measure how Zinder served them, use the `source` label on
-`zinder_query_tree_state_reads_total`.
+`zinder_wallet_query_tree_state_reads_total`.
 
 The `point-reads` settings below, and the setup they run, apply only to that
 workload. `--workload` values that download blocks refuse them. Setup calls
@@ -1505,13 +1505,13 @@ runs the same steps in Compose with pinned PostgreSQL 17 and 18 images.
    `split`:
 
    ```bash
-   zinder-bench capture --network zcash-mainnet --json-rpc-addr "$node" \
+   zinder-bench capture --network zcash-mainnet --node-json-rpc-addr "$node" \
      --from-height 1 --to-height "$build_tip" --out "$fixture"
-   zinder-bench capture --network zcash-mainnet --json-rpc-addr "$node" \
+   zinder-bench capture --network zcash-mainnet --node-json-rpc-addr "$node" \
      --from-height "$((build_tip + 1))" --to-height "$tip" --out "$tip_fixture"
    for dir in "$fixture" "$tip_fixture"; do
      zinder-bench capture-canonical-fixture-checkpoints \
-       --fixture "$dir" --network zcash-mainnet --json-rpc-addr "$node"
+       --fixture "$dir" --network zcash-mainnet --node-json-rpc-addr "$node"
    done
    ```
 

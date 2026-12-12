@@ -29,13 +29,13 @@ use zinder_source::{
 use zinder_store::{CanonicalReorgPolicy, MempoolEventRetentionConfig, RocksDbResourceBudget};
 
 use crate::{
-    CanonicalCheckpointStagingRoot, CanonicalConstructionConfig, CanonicalControlCommand,
-    CanonicalControlGrpcAdapter, CanonicalControlHandle, CanonicalFollowConfig,
-    CanonicalIngestControlGrpcAdapter, CanonicalRunOverrides, CanonicalStoreDamageSignal,
-    CanonicalWriterConfig, DEFAULT_RUNTIME_MEMORY_METRICS_INTERVAL, EndpointAdmission,
-    FailoverReadiness, HistoricalWorkGate, IngestError, LiveMempoolOwner, MempoolReadySignal,
-    MempoolRetentionSettings, NoNodeEndpointAdmitted, NodeEndpointAdmissions, NodeEndpointMonitor,
-    NodeFailover, NodeFailoverPolicy, NodeSourceKind, TreeStateDensificationContext,
+    BlockSourceKind, CanonicalCheckpointStagingRoot, CanonicalConstructionConfig,
+    CanonicalControlCommand, CanonicalControlGrpcAdapter, CanonicalControlHandle,
+    CanonicalFollowConfig, CanonicalIngestControlGrpcAdapter, CanonicalRunOverrides,
+    CanonicalStoreDamageSignal, CanonicalWriterConfig, DEFAULT_RUNTIME_MEMORY_METRICS_INTERVAL,
+    EndpointAdmission, FailoverReadiness, HistoricalWorkGate, IngestError, LiveMempoolOwner,
+    MempoolReadySignal, MempoolRetentionSettings, NoNodeEndpointAdmitted, NodeEndpointAdmissions,
+    NodeEndpointMonitor, NodeFailover, NodeFailoverPolicy, TreeStateDensificationContext,
     TreeStateVerificationContext, admit_canonical_store, canonical_control_channel,
     check_single_endpoint_genesis, classify_phase, follow_admitted_canonical_store,
     mempool_ready_channel, missing_required_capability, run_live_mempool_owner,
@@ -67,11 +67,11 @@ pub struct Cli {
     /// Network name, such as zcash-regtest.
     #[arg(long, global = true)]
     pub network: Option<String>,
-    /// Upstream node source, `zebra-json-rpc` or `zebra-indexer-grpc`.
-    #[arg(long = "node-source", global = true)]
-    pub node_source: Option<String>,
+    /// Upstream block source, `json-rpc` or `indexer-grpc`.
+    #[arg(long = "block-source", global = true)]
+    pub block_source: Option<String>,
     /// Zebra JSON-RPC address.
-    #[arg(long = "json-rpc-addr", global = true)]
+    #[arg(long = "node-json-rpc-addr", global = true)]
     pub json_rpc_addr: Option<String>,
     /// Node auth method, such as none, basic, or cookie.
     #[arg(long = "node-auth-method", global = true)]
@@ -80,16 +80,16 @@ pub struct Cli {
     #[arg(long = "node-auth-username", global = true)]
     pub node_auth_username: Option<String>,
     /// Node auth cookie path when the method is cookie.
-    #[arg(long = "node-auth-path", global = true)]
-    pub node_auth_path: Option<PathBuf>,
+    #[arg(long = "node-auth-cookie-path", global = true)]
+    pub node_auth_cookie_path: Option<PathBuf>,
     /// Canonical Zinder store path.
-    #[arg(long = "storage-path", global = true)]
+    #[arg(long = "canonical-path", global = true)]
     pub storage_path: Option<PathBuf>,
     /// Node request timeout in seconds.
-    #[arg(long = "request-timeout-secs", global = true)]
-    pub request_timeout_secs: Option<u64>,
+    #[arg(long = "node-request-timeout-seconds", global = true)]
+    pub request_timeout_seconds: Option<u64>,
     /// Maximum JSON-RPC response body size in bytes.
-    #[arg(long = "max-response-bytes", global = true)]
+    #[arg(long = "node-max-response-bytes", global = true)]
     pub max_response_bytes: Option<u64>,
     /// Number of near-tip blocks that may be replaced by a reorg.
     #[arg(long = "reorg-window-blocks", global = true)]
@@ -98,15 +98,15 @@ pub struct Cli {
     #[arg(long = "catchup-threshold-blocks", global = true)]
     pub catchup_threshold_blocks: Option<u32>,
     /// Maximum connected blocks requested from the source in one construction segment.
-    #[arg(long = "source-segment-max-blocks", global = true)]
-    pub source_segment_max_blocks: Option<u32>,
-    /// Target response bytes for adaptive source segment sizing.
-    #[arg(long = "source-segment-target-response-bytes", global = true)]
-    pub source_segment_target_response_bytes: Option<u64>,
-    /// Maximum concurrent source segment fetch requests.
+    #[arg(long = "source-batch-max-blocks", global = true)]
+    pub source_batch_max_blocks: Option<u32>,
+    /// Target response bytes for adaptive source batch sizing.
+    #[arg(long = "source-batch-target-response-bytes", global = true)]
+    pub source_batch_target_response_bytes: Option<u64>,
+    /// Maximum concurrent source batch fetch requests.
     #[arg(long = "source-fetch-max-in-flight-requests", global = true)]
     pub source_fetch_max_in_flight_requests: Option<u32>,
-    /// Maximum reserved response bytes across source segment fetches.
+    /// Maximum reserved response bytes across source batch fetches.
     #[arg(long = "source-fetch-max-in-flight-bytes", global = true)]
     pub source_fetch_max_in_flight_bytes: Option<u64>,
     /// Number of parallel `prepare_canonical_block` invocations on the blocking pool.
@@ -217,8 +217,9 @@ async fn run_probe(
 ) -> Result<(), IngestConfigError> {
     let command_config = config::load_ingest_config(config_path, overrides)?;
     let runtime_config = command_config.runtime_config;
-    validate_indexer_endpoint(runtime_config.node_source, "node", &runtime_config.node)?;
-    let source = ingest_node_endpoint_for_target(runtime_config.node_source, &runtime_config.node)?;
+    validate_indexer_endpoint(runtime_config.block_source, "node", &runtime_config.node)?;
+    let source =
+        ingest_node_endpoint_for_target(runtime_config.block_source, &runtime_config.node)?;
     let activations =
         zinder_source::discover_network_upgrade_activations(&source, "zinder-ingest-probe")
             .await
@@ -599,12 +600,12 @@ fn spawn_canonical_control_tasks(
                 .ingest_control_checkpoint_bearer_token
                 .clone(),
         );
-        let node_source: Arc<dyn NodeSource> = Arc::new(nodes.clone());
+        let block_source: Arc<dyn NodeSource> = Arc::new(nodes.clone());
         let ingest_adapter = CanonicalIngestControlGrpcAdapter::new(
             command_config.runtime_config.node.network,
             canonical_control_handle,
             mempool_owner,
-            node_source,
+            block_source,
             writer_readiness.clone(),
         )
         .with_bearer_token(command_config.ingest_control_bearer_token.clone());
@@ -1184,15 +1185,15 @@ fn connect_node_set(
     ),
     IngestConfigError,
 > {
-    validate_indexer_endpoint(runtime_config.node_source, "node", &runtime_config.node)?;
+    validate_indexer_endpoint(runtime_config.block_source, "node", &runtime_config.node)?;
     let primary =
-        ingest_node_endpoint_for_target(runtime_config.node_source, &runtime_config.node)?;
+        ingest_node_endpoint_for_target(runtime_config.block_source, &runtime_config.node)?;
     let mut fallbacks = Vec::with_capacity(runtime_config.node_fallbacks.len());
     for (index, fallback) in runtime_config.node_fallbacks.iter().enumerate() {
         let section = format!("node_fallbacks.{}", index + 1);
-        validate_indexer_endpoint(runtime_config.node_source, &section, fallback)?;
+        validate_indexer_endpoint(runtime_config.block_source, &section, fallback)?;
         fallbacks.push(ingest_node_endpoint_for_target(
-            runtime_config.node_source,
+            runtime_config.block_source,
             fallback,
         )?);
     }
@@ -1560,15 +1561,15 @@ impl NodeSource for IngestNodeEndpoint {
 }
 
 fn ingest_node_endpoint_for_target(
-    node_source: NodeSourceKind,
+    block_source: BlockSourceKind,
     target: &NodeTarget,
 ) -> Result<IngestNodeEndpoint, IngestConfigError> {
-    match node_source {
-        NodeSourceKind::ZebraJsonRpc => ZebraJsonRpcSource::from_node_target(target)
+    match block_source {
+        BlockSourceKind::JsonRpc => ZebraJsonRpcSource::from_node_target(target)
             .map(IngestNodeEndpoint::ZebraJsonRpc)
             .map_err(IngestError::from)
             .map_err(IngestConfigError::from),
-        NodeSourceKind::ZebraIndexerGrpc => ZebraIndexerBlockSource::from_node_target_lazy(target)
+        BlockSourceKind::IndexerGrpc => ZebraIndexerBlockSource::from_node_target_lazy(target)
             .map(IngestNodeEndpoint::ZebraIndexerGrpc)
             .map_err(IngestError::from)
             .map_err(IngestConfigError::from),
@@ -1576,9 +1577,9 @@ fn ingest_node_endpoint_for_target(
 }
 
 /// Fails startup when the configured indexer endpoint or its TLS files are
-/// unusable, or when `zebra-indexer-grpc` is selected without `indexer_grpc_addr`.
+/// unusable, or when `indexer-grpc` is selected without `indexer_grpc_addr`.
 fn validate_indexer_endpoint(
-    node_source: NodeSourceKind,
+    block_source: BlockSourceKind,
     section: &str,
     node_target: &NodeTarget,
 ) -> Result<(), IngestConfigError> {
@@ -1589,10 +1590,10 @@ fn validate_indexer_endpoint(
             )))
         });
     }
-    match node_source {
-        NodeSourceKind::ZebraJsonRpc => Ok(()),
-        NodeSourceKind::ZebraIndexerGrpc => Err(IngestConfigError::from(ConfigError::invalid(
-            format!("ingest.source = \"zebra-indexer-grpc\" requires {section}.indexer_grpc_addr"),
+    match block_source {
+        BlockSourceKind::JsonRpc => Ok(()),
+        BlockSourceKind::IndexerGrpc => Err(IngestConfigError::from(ConfigError::invalid(
+            format!("ingest.block_source = \"indexer-grpc\" requires {section}.indexer_grpc_addr"),
         ))),
     }
 }
@@ -1652,18 +1653,18 @@ fn ingest_overrides_with_ops(
 ) -> IngestConfigOverrides {
     IngestConfigOverrides {
         network: cli.network.clone(),
-        node_source: cli.node_source.clone(),
+        block_source: cli.block_source.clone(),
         json_rpc_addr: cli.json_rpc_addr.clone(),
         node_auth_method: cli.node_auth_method.clone(),
         node_auth_username: cli.node_auth_username.clone(),
-        node_auth_path: cli.node_auth_path.clone(),
+        node_auth_cookie_path: cli.node_auth_cookie_path.clone(),
         storage_path: cli.storage_path.clone(),
-        request_timeout_secs: cli.request_timeout_secs,
+        request_timeout_seconds: cli.request_timeout_seconds,
         max_response_bytes: cli.max_response_bytes,
         reorg_window_blocks: cli.reorg_window_blocks,
         catchup_threshold_blocks: cli.catchup_threshold_blocks,
-        source_segment_max_blocks: cli.source_segment_max_blocks,
-        source_segment_target_response_bytes: cli.source_segment_target_response_bytes,
+        source_batch_max_blocks: cli.source_batch_max_blocks,
+        source_batch_target_response_bytes: cli.source_batch_target_response_bytes,
         source_fetch_max_in_flight_requests: cli.source_fetch_max_in_flight_requests,
         source_fetch_max_in_flight_bytes: cli.source_fetch_max_in_flight_bytes,
         block_prepare_concurrency: cli.block_prepare_concurrency,
@@ -1788,17 +1789,17 @@ name = "zcash-regtest"
 
 [node]
 json_rpc_addr = "http://127.0.0.1:39232"
-request_timeout_secs = 1
+request_timeout_seconds = 1
 
 [node_fallbacks.1]
 json_rpc_addr = "http://127.0.0.1:39233"
-request_timeout_secs = 30
+request_timeout_seconds = 30
 
 [storage]
 path = "{}"
 
 [ingest]
-source = "zebra-json-rpc"
+block_source = "json-rpc"
 "#,
                 temporary.path().join("store").display()
             ),
@@ -1922,7 +1923,7 @@ json_rpc_addr = "http://127.0.0.1:39232"
 path = "{}"
 
 [ingest]
-source = "zebra-json-rpc"
+block_source = "json-rpc"
 {ingest}
 
 [ingest.tree_state_densification]
@@ -1976,7 +1977,7 @@ max_response_bytes = 268435456
 path = "{}"
 
 [ingest]
-source = "zebra-json-rpc"
+block_source = "json-rpc"
 {construction}
 "#,
                 temporary.path().join("store").display()
@@ -1999,10 +2000,7 @@ source = "zebra-json-rpc"
         let limits = command_config.runtime_config.construction.pipeline_limits;
         assert_eq!(limits.max_response_bytes.get(), 268_435_456);
         assert!(limits.source_fetch_max_in_flight_bytes.get() >= 268_435_456);
-        assert_eq!(
-            limits.source_segment_target_response_bytes.get(),
-            16_777_216
-        );
+        assert_eq!(limits.source_batch_target_response_bytes.get(), 16_777_216);
         Ok(())
     }
 
@@ -2418,7 +2416,7 @@ source = "zebra-json-rpc"
     #[tokio::test]
     async fn ingest_node_endpoint_builds_zebra_indexer_grpc_lazily_and_requires_indexer_addr()
     -> Result<(), Box<dyn std::error::Error>> {
-        use crate::NodeSourceKind;
+        use crate::BlockSourceKind;
         use zinder_source::{NodeSet, NodeTarget};
 
         use super::{
@@ -2430,11 +2428,10 @@ source = "zebra-json-rpc"
         let rpc_only_target =
             NodeTarget::resolve(zinder_core::Network::ZcashRegtest, rpc_only_section)?;
         assert!(
-            validate_indexer_endpoint(NodeSourceKind::ZebraJsonRpc, "node", &rpc_only_target)
-                .is_ok()
+            validate_indexer_endpoint(BlockSourceKind::JsonRpc, "node", &rpc_only_target).is_ok()
         );
         let missing_error = validate_indexer_endpoint(
-            NodeSourceKind::ZebraIndexerGrpc,
+            BlockSourceKind::IndexerGrpc,
             "node_fallbacks.1",
             &rpc_only_target,
         )
@@ -2454,12 +2451,12 @@ source = "zebra-json-rpc"
         ))?;
         let indexer_target =
             NodeTarget::resolve(zinder_core::Network::ZcashRegtest, indexer_section)?;
-        validate_indexer_endpoint(NodeSourceKind::ZebraIndexerGrpc, "node", &indexer_target)?;
+        validate_indexer_endpoint(BlockSourceKind::IndexerGrpc, "node", &indexer_target)?;
 
         let primary =
-            ingest_node_endpoint_for_target(NodeSourceKind::ZebraIndexerGrpc, &indexer_target)?;
+            ingest_node_endpoint_for_target(BlockSourceKind::IndexerGrpc, &indexer_target)?;
         let fallback =
-            ingest_node_endpoint_for_target(NodeSourceKind::ZebraIndexerGrpc, &indexer_target)?;
+            ingest_node_endpoint_for_target(BlockSourceKind::IndexerGrpc, &indexer_target)?;
         let (nodes, _switch) = NodeSet::new(primary, vec![fallback]);
         assert_eq!(nodes.endpoint_count(), 2);
         assert!(matches!(

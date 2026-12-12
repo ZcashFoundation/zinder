@@ -8,7 +8,7 @@ The same Prometheus rules and Grafana dashboard ship with the reference Compose 
 
 `scripts/observability-smoke.sh run` does the following:
 
-1. Builds `zinder-ingest`, `zinder-projector`, `zinder-query`, and `zinder-compat-lightwalletd` with `cargo build`.
+1. Builds `zinder-ingest`, `zinder-projector`, `zinder-wallet-query`, and `zinder-lightwalletd` with `cargo build`.
 2. Starts Prometheus and Grafana from `docker-compose.observability.yml`. They load `observability/prometheus/` and `observability/grafana/`.
 3. Builds a fresh store from a checkpoint 50 blocks below the node's tip.
 4. Starts the four runtimes as host processes and waits until every `/readyz` reports ready.
@@ -56,7 +56,7 @@ Then open:
 
 To print the endpoints and current Prometheus values again, run `scripts/observability-smoke.sh snapshot`.
 
-A run with the default settings mines no blocks. Ingest follows the tip, but `zinder_ingest_canonical_live_appends_total` stays absent until a block arrives. To mine Regtest blocks after startup, set `ZINDER_OBSERVABILITY_GENERATE_BLOCKS` to a positive number.
+A run with the default settings mines no blocks. Ingest follows the tip, but `zinder_ingest_canonical_following_appends_total` stays absent until a block arrives. To mine Regtest blocks after startup, set `ZINDER_OBSERVABILITY_GENERATE_BLOCKS` to a positive number.
 
 If the run fails, it prints the error and copies the logs into the evidence directory. The full logs are under `.tmp/observability/logs/`.
 
@@ -113,13 +113,13 @@ Set the node variables as in the Testnet example to calibrate against a public n
 | `ZINDER_OBSERVABILITY_BULK_CATCHUP_BLOCKS` | `50` | Blocks built after the checkpoint. |
 | `ZINDER_OBSERVABILITY_GENERATE_BLOCKS` | `0` | Regtest blocks to mine after ingest follows the tip. |
 | `ZINDER_OBSERVABILITY_CERTIFY_TOPOLOGY` | `0` | `1` runs the Regtest certification. |
-| `ZINDER_OBSERVABILITY_COMPAT_REPLICA_LAG_THRESHOLD_CHAIN_EPOCHS` | `4` | Compatibility lag threshold in the generated config. |
+| `ZINDER_OBSERVABILITY_LIGHTWALLETD_REPLICA_LAG_THRESHOLD_CHAIN_EPOCHS` | `4` | Compatibility lag threshold in the generated config. |
 | `ZINDER_OBSERVABILITY_CERTIFICATION_LAG_BLOCKS` | threshold plus 1 | Blocks mined while the projector is paused. Must exceed the threshold. |
 | `ZINDER_OBSERVABILITY_RUNS` | `5` | Runs for `calibrate`. |
 | `ZINDER_OBSERVABILITY_WORK_DIR` | `.tmp/observability` | Absolute directory for stores, configs, logs, and reports. |
 | `ZINDER_OBSERVABILITY_RESET` | `1` | `1` deletes the previous run's stores, configs, and logs first. |
 | `ZINDER_PROMETHEUS_PORT`, `ZINDER_GRAFANA_PORT` | `9095`, `3002` | Host ports for Prometheus and Grafana. |
-| `ZINDER_OBSERVABILITY_INGEST_OPS_ADDR`, `ZINDER_OBSERVABILITY_PROJECTOR_OPS_ADDR`, `ZINDER_OBSERVABILITY_QUERY_OPS_ADDR`, `ZINDER_OBSERVABILITY_COMPAT_OPS_ADDR` | `0.0.0.0:9190`, `:9194`, `:9193`, `:9192` | Operational endpoint addresses. Prometheus scrapes the fixed ports in `observability/prometheus/prometheus.yml`. |
+| `ZINDER_OBSERVABILITY_INGEST_OPS_ADDR`, `ZINDER_OBSERVABILITY_PROJECTOR_OPS_ADDR`, `ZINDER_OBSERVABILITY_WALLET_QUERY_OPS_ADDR`, `ZINDER_OBSERVABILITY_LIGHTWALLETD_OPS_ADDR` | `0.0.0.0:9190`, `:9194`, `:9193`, `:9192` | Operational endpoint addresses. Prometheus scrapes the fixed ports in `observability/prometheus/prometheus.yml`. |
 
 The script refuses a work directory that is not empty and was not created by the smoke, so it cannot delete a real store. Do not point it at an operator directory. The runtimes start with a clean environment, so other `ZINDER_*` variables in your shell do not reach them.
 

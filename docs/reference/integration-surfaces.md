@@ -10,22 +10,22 @@ You make two independent choices: which protocol your client speaks, and which Z
 
 Zinder serves two wallet protocols on separate endpoints. A client speaks one of them.
 
-- **You have a lightwalletd wallet or SDK.** Keep it. It speaks `CompactTxStreamer`, and `zinder-compat-lightwalletd` serves that protocol unchanged.
-- **You are writing a new client.** Use the native `zinder.v1.wallet.WalletQuery` API, served by `zinder-query`. It adds reads pinned to one chain snapshot and a resumable event stream, which [Use cases](../use-cases.md) describes for wallets, backends, and payment tracking. The Rust `zinder-client` crate is a typed wrapper over this same API, so it needs a native endpoint.
+- **You have a lightwalletd wallet or SDK.** Keep it. It speaks `CompactTxStreamer`, and `zinder-lightwalletd` serves that protocol unchanged.
+- **You are writing a new client.** Use the native `zinder.v1.wallet.WalletQuery` API, served by `zinder-wallet-query`. It adds reads pinned to one chain snapshot and a resumable event stream, which [Use cases](../use-cases.md) describes for wallets, backends, and payment tracking. The Rust `zinder-client` crate is a typed wrapper over this same API, so it needs a native endpoint.
 
 | You have | Use | Service | Compose port |
 | --- | --- | --- | --- |
-| An existing lightwalletd client or SDK | `CompactTxStreamer` | `zinder-compat-lightwalletd` | 9067 |
-| A browser wallet using lightwalletd | gRPC-Web on the same `CompactTxStreamer` endpoint | `zinder-compat-lightwalletd` | 9067 |
-| A new native application or backend | Native `zinder.v1.wallet.WalletQuery` gRPC | `zinder-query` | 9102 |
-| A new browser wallet or dashboard | gRPC-Web on the configured `WalletQuery` or `ExplorerQuery` listener | `zinder-query` or `zinder-explorer` | 9102 or 9068 |
-| A Rust application | The `zinder-client` crate over `WalletQuery` | `zinder-query` | 9102 |
+| An existing lightwalletd client or SDK | `CompactTxStreamer` | `zinder-lightwalletd` | 9067 |
+| A browser wallet using lightwalletd | gRPC-Web on the same `CompactTxStreamer` endpoint | `zinder-lightwalletd` | 9067 |
+| A new native application or backend | Native `zinder.v1.wallet.WalletQuery` gRPC | `zinder-wallet-query` | 9102 |
+| A new browser wallet or dashboard | gRPC-Web on the configured `WalletQuery` or `ExplorerQuery` listener | `zinder-wallet-query` or `zinder-explorer` | 9102 or 9068 |
+| A Rust application | The `zinder-client` crate over `WalletQuery` | `zinder-wallet-query` | 9102 |
 | An explorer or analytics backend | `zinder.v1.explorer.ExplorerQuery`, plus `WalletQuery` | `zinder-explorer` (`--preset explorer`) | 9068 |
-| A Cipherscan frontend | Cipherscan-compatible REST and WebSocket | `zinder-compat-cipherscan` (`--preset explorer`) | 9070 |
-| A server-side wallet | `zinder-client` plus a wallet library such as librustzcash | `zinder-query` | 9102 |
+| A Cipherscan frontend | Cipherscan-compatible REST and WebSocket | `zinder-cipherscan` (`--preset explorer`) | 9070 |
+| A server-side wallet | `zinder-client` plus a wallet library such as librustzcash | `zinder-wallet-query` | 9102 |
 | A wallet SDK test suite | `DarksideStreamer` plus `CompactTxStreamer` | `zinder dev darkside` | Not in Compose (`127.0.0.1:9067` by default) |
 
-All four client ports (`9067`, `9068`, `9070`, `9102`) are published on host loopback by `deploy/docker-compose.yml` (`zinder-serve` listens on `[::]:9070` with `ZINDER_CIPHERSCAN__LISTEN_ADDR` and `ZINDER_SECURITY__ALLOW_PUBLIC_BIND=true`; set `ZINDER_DEPLOYMENT__PROFILE=explorer` in `zinder.env`, or pass `--preset explorer` on standalone CLI runs, to start Explorer and Cipherscan compat alongside wallet serving). Your operator may publish different ports. To test a wallet SDK against a scripted in-memory chain with no node, see [Run Darkside in wallet SDK CI](../runbooks/testing.md#run-darkside-in-wallet-sdk-ci).
+All four client ports (`9067`, `9068`, `9070`, `9102`) are published on host loopback by `deploy/docker-compose.yml` (`zinder-serve` listens on `[::]:9070` with `ZINDER_CIPHERSCAN__LISTEN_ADDR` and `ZINDER_SECURITY__ALLOW_PUBLIC_BIND=true`; set `ZINDER_DEPLOYMENT__PRESET=explorer` in `zinder.env`, or pass `--preset explorer` on standalone CLI runs, to start Explorer and Cipherscan compat alongside wallet serving). Your operator may publish different ports. To test a wallet SDK against a scripted in-memory chain with no node, see [Run Darkside in wallet SDK CI](../runbooks/testing.md#run-darkside-in-wallet-sdk-ci).
 
 #### Generate bindings from a pinned release
 
@@ -134,7 +134,7 @@ issuance, HTTP/3, and per-client request-rate limits.
 2. `contract_revision` is at least the revision your client was built for. `zinder-client` requires 17 or later.
 3. Every capability string your client depends on is present. Strings match exactly. [Capabilities](capabilities.md) lists them.
 
-On `zinder-query`, a method whose capability is absent fails with `FAILED_PRECONDITION` and `ENDPOINT_CAPABILITY_UNAVAILABLE`. On `zinder-explorer`, a method whose backing store or `WalletQuery` endpoint is not configured fails with `FAILED_PRECONDITION` and `DEPENDENCY_NOT_CONFIGURED`. The `node` field describes the node that broadcasts transactions and can change while the server runs, so read it from a fresh `ServerInfo` instead of caching it.
+On `zinder-wallet-query`, a method whose capability is absent fails with `FAILED_PRECONDITION` and `ENDPOINT_CAPABILITY_UNAVAILABLE`. On `zinder-explorer`, a method whose backing store or `WalletQuery` endpoint is not configured fails with `FAILED_PRECONDITION` and `DEPENDENCY_NOT_CONFIGURED`. The `node` field describes the node that broadcasts transactions and can change while the server runs, so read it from a fresh `ServerInfo` instead of caching it.
 
 **Message compression.** Native gRPC clients of `CompactTxStreamer`, `WalletQuery`, and `ExplorerQuery` can send `gzip` or `zstd` requests. Each compressed request must fit the [request message limits](configuration.md#public-grpc-listeners). Responses are uncompressed unless the operator enables [response compression](configuration.md#response-compression) on the listener. On such a listener, a client that lists an enabled encoding in `grpc-accept-encoding` receives compressed responses. Read the `grpc-encoding` response header to see which codec the server chose.
 
@@ -144,7 +144,7 @@ On `zinder-query`, a method whose capability is absent fails with `FAILED_PRECON
 
 ## Lightwalletd clients
 
-Point the client's server address at the compatibility endpoint. Both wallet and light-wallet serving support native gRPC reflection v1 and v1alpha. Clients using either version can discover `CompactTxStreamer` and its message types without local proto files. When the operator sets [`compat.grpc_reflection = false`](configuration.md#public-status-and-reflection), or a proxy does not forward reflection, `grpcurl` needs local proto files. The Foundation's [public endpoints](public-endpoints.md) do not serve reflection. Use `grpcurl` to request server information.
+Point the client's server address at the compatibility endpoint. Both wallet and light-wallet serving support native gRPC reflection v1 and v1alpha. Clients using either version can discover `CompactTxStreamer` and its message types without local proto files. When the operator sets [`lightwalletd.grpc_reflection = false`](configuration.md#public-status-and-reflection), or a proxy does not forward reflection, `grpcurl` needs local proto files. The Foundation's [public endpoints](public-endpoints.md) do not serve reflection. Use `grpcurl` to request server information.
 
 ```bash
 grpcurl -plaintext -d '{}' 127.0.0.1:9067 \
@@ -192,7 +192,7 @@ bearer token, send it in the RPC's `authorization` metadata.
 
 ## Native gRPC clients
 
-`zinder-query` serves `WalletQuery` and also exposes gRPC reflection:
+`zinder-wallet-query` serves `WalletQuery` and also exposes gRPC reflection:
 
 ```bash
 grpcurl -plaintext -d '{}' 127.0.0.1:9102 \
@@ -227,7 +227,7 @@ Opening the TCP and TLS connection also has a 10-second limit. The client then s
 
 ### Quickstart
 
-This quickstart builds a small program that connects to a native endpoint, confirms the server and its network, and prints the chain tip from one pinned snapshot. You need Rust 1.100 or later and the address of a `zinder-query` endpoint.
+This quickstart builds a small program that connects to a native endpoint, confirms the server and its network, and prints the chain tip from one pinned snapshot. You need Rust 1.100 or later and the address of a `zinder-wallet-query` endpoint.
 
 1. Create the project and add the client and an async runtime:
 
@@ -289,7 +289,7 @@ This quickstart builds a small program that connects to a native endpoint, confi
    The program prints the server identity and three values from one snapshot. The placeholders stand for the server's own values:
 
    ```text
-   zinder-query <version> on ZcashTestnet, contract revision <revision>
+   zinder-wallet-query <version> on ZcashTestnet, contract revision <revision>
    chain epoch <epoch>
    visible tip height <visible-tip>
    settled tip height <settled-tip>
@@ -342,13 +342,13 @@ builds for `wasm32-unknown-unknown` and leaves transport to the caller.
 
 ### A native endpoint is not a lightwalletd endpoint
 
-`zinder-client` speaks the native `zinder.v1.wallet.WalletQuery` protocol, which `zinder-query` serves. It does not speak lightwalletd's `CompactTxStreamer` protocol, which `zinder-compat-lightwalletd` serves on a different address. A lightwalletd URL does not work with `zinder-client`, and a lightwalletd client does not work against a native endpoint. If you have an existing lightwalletd client, keep it and follow [Lightwalletd clients](#lightwalletd-clients).
+`zinder-client` speaks the native `zinder.v1.wallet.WalletQuery` protocol, which `zinder-wallet-query` serves. It does not speak lightwalletd's `CompactTxStreamer` protocol, which `zinder-lightwalletd` serves on a different address. A lightwalletd URL does not work with `zinder-client`, and a lightwalletd client does not work against a native endpoint. If you have an existing lightwalletd client, keep it and follow [Lightwalletd clients](#lightwalletd-clients).
 
 ### Beyond the quickstart
 
 - `ChainIndex` holds every read and live endpoint call. `snapshot()` issues a `VisibleTipBlock` RPC to capture one chain epoch and returns a `ChainSnapshot<&I>` that pins every later read through it to that epoch. `OwnedChainSnapshot` is the same snapshot over an `Arc`, for a cloneable, `'static` view.
 - `compact_blocks_in_range` accepts any range inside retained history.
-  - With `wallet.read.wide_compact_block_range_v1`, the server streams the range in one call and reads settled blocks from later epochs. A long first sync can then outlive the window a pinned epoch stays readable, which is 60 seconds by default and at most 300 ([`query.epoch_pin_retention_seconds`](configuration.md#environment-variables)).
+  - With `wallet.read.wide_compact_block_range_v1`, the server streams the range in one call and reads settled blocks from later epochs. A long first sync can then outlive the window a pinned epoch stays readable, which is 60 seconds by default and at most 300 ([`wallet_query.epoch_pin_retention_seconds`](configuration.md#environment-variables)).
   - Without that capability, a request wider than 1,000 blocks fails closed with `IndexerError::FailedPrecondition`.
   - A range that stops after some blocks because its epoch changed or expired ends with `IndexerError::CompactRangeEpochUnavailable` (`RetryPolicy::RefreshChainEpoch`). A dropped connection ends it with `IndexerError::CompactRangeInterrupted`. Both carry the snapshot's settled tip as a settlement cutoff, not as the last block received, and `IndexerError::compact_range_settled_tip` returns it.
   - Keep the received blocks at or below the cutoff, discard the ones above it, and read every requested height you did not keep from a new snapshot, as [Resume a range on one branch](../architecture/wallet-data-plane.md#resume-a-range-on-one-branch) describes.

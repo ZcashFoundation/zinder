@@ -10,7 +10,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 CONFIG = "/etc/prometheus/prometheus.yml"
 COMPOSE_ROLES = ["zinder-index", "zinder-serve"]
-SMOKE_ROLES = ["zinder-ingest", "zinder-projector", "zinder-query", "zinder-compat-lightwalletd"]
+SMOKE_ROLES = ["zinder-ingest", "zinder-projector", "zinder-wallet-query", "zinder-lightwalletd"]
 
 
 def output(*args):
@@ -24,7 +24,7 @@ def promql_labels(labels):
 def rule_test(rule_files, targets, panel):
     target = next(
         labels
-        for service in ("zinder-serve", "zinder-query", "zinder-compat-lightwalletd")
+        for service in ("zinder-serve", "zinder-wallet-query", "zinder-lightwalletd")
         for labels in targets
         if labels["service"] == service
     )

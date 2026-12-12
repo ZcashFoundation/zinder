@@ -8,16 +8,16 @@ Every deployment builds its stores from your node. The `rocksdb` topology keeps 
 
 ## Step 1: Choose a preset
 
-Select the deployment profile (`ZINDER_DEPLOYMENT__PROFILE=light-wallet|wallet|explorer` in `zinder.env`, or `--preset <light-wallet|wallet|explorer>` on direct CLI invocations) that matches what your clients read. Every preset builds complete canonical history from block 1 and rejects a checkpoint override. To see which wallets each preset can serve, read [Which wallets an endpoint can serve](#which-wallets-an-endpoint-can-serve) before you pick one.
+Select the deployment preset (`ZINDER_DEPLOYMENT__PRESET=light-wallet|wallet|explorer` in `zinder.env`, or `--preset <light-wallet|wallet|explorer>` on direct CLI invocations) that matches what your clients read. Every preset builds complete canonical history from block 1 and rejects a checkpoint override. To see which wallets each preset can serve, read [Which wallets an endpoint can serve](#which-wallets-an-endpoint-can-serve) before you pick one.
 
-| Preset (`deployment.profile`) | Roles run | Disk | Transaction bodies & transparent reads |
+| Preset (`deployment.preset`) | Roles run | Disk | Transaction bodies & transparent reads |
 | --- | --- | --- | --- |
-| **`wallet`** *(recommended production default)* | `zinder-ingest`, `zinder-projector`, `zinder-query`, `zinder-compat-lightwalletd` | Canonical store plus wallet store | Local transparent index (`wallet` store); verified mined transaction bodies forwarded from your primary `[node]` and cached. |
-| **`light-wallet`** (`lightwalletd`) | `zinder-ingest`, `zinder-compat-lightwalletd` | Canonical store | No projector or `zinder-query`. Forwards transparent address reads and omitted transaction bodies to one archive node with transparent address indexes. |
-| **`explorer`** | Everything in `wallet`, plus `zinder-materializer` (Explorer views), `zinder-explorer`, and `zinder-compat-cipherscan` | The `wallet` footprint plus the Explorer view store | Canonical-only displaced-block RPCs (`DisplacedBlockHistory`, `DisplacedBlockDetail`) read `RocksDbCanonicalSecondary` once canonical ingest is READY; `BlockDetail`, block-production, `BlockTransactions`, `CommitmentRootSearch`, fee/flow/ranking analytics, and Cipherscan routes additionally require materializer catch-up/backfill coverage and/or `WalletQuery`. |
+| **`wallet`** *(recommended production default)* | `zinder-ingest`, `zinder-projector`, `zinder-wallet-query`, `zinder-lightwalletd` | Canonical store plus wallet store | Local transparent index (`wallet` store); verified mined transaction bodies forwarded from your primary `[node]` and cached. |
+| **`light-wallet`** (`lightwalletd`) | `zinder-ingest`, `zinder-lightwalletd` | Canonical store | No projector or `zinder-wallet-query`. Forwards transparent address reads and omitted transaction bodies to one archive node with transparent address indexes. |
+| **`explorer`** | Everything in `wallet`, plus `zinder-materializer` (Explorer views), `zinder-explorer`, and `zinder-cipherscan` | The `wallet` footprint plus the Explorer view store | Canonical-only displaced-block RPCs (`DisplacedBlockHistory`, `DisplacedBlockDetail`) read `RocksDbCanonicalSecondary` once canonical ingest is READY; `BlockDetail`, block-production, `BlockTransactions`, `CommitmentRootSearch`, fee/flow/ranking analytics, and Cipherscan routes additionally require materializer catch-up/backfill coverage and/or `WalletQuery`. |
 | **Add `--full-blocks`** (`storage.full_blocks = true`) | Combinable with any preset above | Adds single-copy full consensus block storage (`ZSBLKB01` + `live_tail_raw_block`) | Sets `raw_blob_policy = "all"` to retain full serialized blocks and indexed transaction slices locally (`FullBlocksInRange` + local tx bodies). |
 
-Raw block retention dominates the footprint, so plan storage for the `--full-blocks` setting before the first sync: changing retention on an existing canonical store requires a rebuild. `storage.raw_blob_policy` accepts `none` or `all`; enable `--full-blocks` (`storage.full_blocks = true`, which sets `raw_blob_policy = "all"`) to retain local raw transaction and block bytes. See [Deployment profiles](../reference/configuration.md#deployment-profiles) for setting conflicts and [ADR-0023](../adrs/0023-deployment-profiles.md) for the design contract.
+Raw block retention dominates the footprint, so plan storage for the `--full-blocks` setting before the first sync: changing retention on an existing canonical store requires a rebuild. `storage.raw_blob_policy` accepts `none` or `all`; enable `--full-blocks` (`storage.full_blocks = true`, which sets `raw_blob_policy = "all"`) to retain local raw transaction and block bytes. See [Deployment presets](../reference/configuration.md#deployment-presets) for setting conflicts and [ADR-0023](../adrs/0023-deployment-profiles.md) for the design contract.
 
 Use the `wallet` preset for public Slipstream endpoints. See [UTXO streaming and tip consistency](../reference/lightwalletd-compatibility.md#getaddressutxos-and-getaddressutxosstream).
 
@@ -57,7 +57,7 @@ With `storage.engine = "postgres"` (`ZINDER_STORAGE__ENGINE=postgres`), readers 
 
 The topology supports the `light-wallet` preset. Under the `explorer` preset it runs only `zinder-explorer` for canonical `ExplorerQuery` reads, without materialized views or Cipherscan. Zinder refuses the `wallet` preset on `postgres`, because the wallet projection runs only on `rocksdb`. Use `rocksdb` for the `wallet` preset and for the full `explorer` preset.
 
-A reader can face a managed load balancer without a reverse proxy beside it. Bind `compat.listen_addr` to the platform's container port, which needs `security.allow_public_bind = true`, and have the platform send cleartext HTTP/2 to it (on Cloud Run, name the container port `h2c`). Set `compat.public_status = true` to serve `GET /status` on that port, `compat.grpc_reflection = false` to keep the schema undiscoverable, `compat.trust_proxy_client_address = true` when the load balancer replaces the `x-zinder-client-address` header, and `observability.wallet_rpc_log_sampling_rate` to log each call's gRPC outcome. [Public status and reflection](../reference/configuration.md#public-status-and-reflection) and [Wallet RPC logs](../reference/configuration.md#wallet-rpc-logs) describe them.
+A reader can face a managed load balancer without a reverse proxy beside it. Bind `lightwalletd.listen_addr` to the platform's container port, which needs `security.allow_public_bind = true`, and have the platform send cleartext HTTP/2 to it (on Cloud Run, name the container port `h2c`). Set `lightwalletd.public_status = true` to serve `GET /status` on that port, `lightwalletd.grpc_reflection = false` to keep the schema undiscoverable, `lightwalletd.trust_client_address_header = true` when the load balancer replaces the `x-zinder-client-address` header, and `observability.wallet_rpc_log_sampling_rate` to log each call's gRPC outcome. [Public status and reflection](../reference/configuration.md#public-status-and-reflection) and [Wallet RPC logs](../reference/configuration.md#wallet-rpc-logs) describe them.
 
 Route each wallet connection to one reader, as [Service operations](../architecture/service-operations.md#route-each-wallet-connection-to-one-reader) describes. `zinder backup` does not apply to `postgres`; back up with your database provider's backups and with versioning on the segment bucket. [Configuration](../reference/configuration.md) lists every `ZINDER_STORAGE__POSTGRES__*` and `ZINDER_STORAGE__SEGMENT_STORE__*` setting.
 
@@ -79,7 +79,7 @@ You need an archive Zebra or Zakura node on the same network. Ingest reads every
 
 - **CPU:** 8–16+ vCPUs on an x86-64 host that meets the optimized build requirements above, or AArch64. The optimized builds enable `pasta_curves/asm`, which speeds up Orchard Merkle hashing and canonical construction. To enable it when compiling directly with Cargo, pass `--features pasta_curves/asm`.
 - **RAM:** **64+ GiB RAM** and size `zinder-serve`'s cgroup memory limit above **32 GiB** (`DEPLOY_SERVE_MEMORY_LIMIT`). Allow room for the active settled-segment working set and the rest of the process. If range-stream `wait_timeout` refusals rise alongside disk read saturation, check the [settled-segment memory gauges](../reference/metrics.md#storage) and raise the limit to accommodate the serving workload.
-- **Node feed:** Set `ZINDER_NODE__INDEXER_GRPC_ADDR` in `zinder.env` (and `ZINDER_INGEST__SOURCE=zebra-indexer-grpc`, plus any `ZINDER_NODE__INDEXER_TLS__*` PEMs, in writer-only `index.env` pointed to by `DEPLOY_INDEX_ENV`) to stream mempool events and fetch blocks as binary protobufs instead of polling the full mempool over JSON-RPC on every block.
+- **Node feed:** Set `ZINDER_NODE__INDEXER_GRPC_ADDR` in `zinder.env` (and `ZINDER_INGEST__BLOCK_SOURCE=indexer-grpc`, plus any `ZINDER_NODE__INDEXER_TLS__*` PEMs, in writer-only `index.env` pointed to by `DEPLOY_INDEX_ENV`) to stream mempool events and fetch blocks as binary protobufs instead of polling the full mempool over JSON-RPC on every block.
 - **Edge proxy:** Apply per-client connection, request, and stream limits at the edge. You can terminate TLS there or enable [built-in PEM TLS](../reference/configuration.md#public-grpc-tls) on each public gRPC listener. Zinder can read client addresses from a trusted TCP proxy that sends PROXY protocol ([Forward client addresses from a TCP proxy](exposing-over-tls.md#forward-client-addresses-from-a-tcp-proxy)), and it applies its own per-client [block-range admission](../reference/configuration.md#wallet-block-range-admission). See [Exposing over TLS](exposing-over-tls.md).
 
 The two-container Compose manifest defaults `DEPLOY_SERVE_MEMORY_LIMIT` to
@@ -137,7 +137,7 @@ Builds with less sort memory, and `--full-blocks` builds, have not been measured
 
 Use Docker Engine with the Compose plugin on AMD64 or ARM64 Linux, or Docker
 Desktop on Apple Silicon.
-The bundle starts an archive Zebra node and `zinder serve` with `ZINDER_DEPLOYMENT__PROFILE=light-wallet`.
+The bundle starts an archive Zebra node and `zinder serve` with `ZINDER_DEPLOYMENT__PRESET=light-wallet`.
 Give the stack at least 12 GiB of container memory plus headroom for the host
 or Docker VM. The manifest caps Zebra at 4 GiB and Zinder at 8 GiB by default.
 Use `DEPLOY_SERVE_MEMORY_LIMIT=4g` for a small Regtest stack. For Mainnet,
@@ -202,12 +202,12 @@ In `deploy/docker-compose.yml`, `zinder-index` (`zinder index`) writes the canon
 | --- | --- | --- | --- |
 | `zinder serve` ops | Supervisor `/healthz`, `/readyz`, `/metrics` | `9108` | Default ops listener for `zinder serve` |
 | `zinder index` ops | Writer supervisor `/healthz`, `/readyz`, `/metrics` | `9105` | Default ops listener for `zinder index` (and standalone `zinder-ingest`) |
-| `zinder-compat-lightwalletd` | lightwalletd `CompactTxStreamer` gRPC + gRPC-Web | `9067` | All presets |
-| `zinder-query` | Native `WalletQuery` gRPC | `9102` | `wallet` and `explorer` presets |
+| `zinder-lightwalletd` | lightwalletd `CompactTxStreamer` gRPC + gRPC-Web | `9067` | All presets |
+| `zinder-wallet-query` | Native `WalletQuery` gRPC | `9102` | `wallet` and `explorer` presets |
 | `zinder-explorer` | `ExplorerQuery` gRPC | `9068` | `explorer` preset |
-| `zinder-compat-cipherscan` | Cipherscan-compatible REST & WebSocket | `9070` | `explorer` preset |
+| `zinder-cipherscan` | Cipherscan-compatible REST & WebSocket | `9070` | `explorer` preset |
 
-When running individual roles directly via `zinder run <role>`, per-role standalone ops defaults remain `9105` (`ingest`), `9110` (`projector`), `9106` (`query`), `9107` (`lightwalletd`), `9069` (`explorer`), `9108` (`cipherscan`), and `9111` (`materializer`). The serving gRPC ports also serve `grpc.health.v1.Health` ([gRPC health](../reference/readiness.md#grpc-health)).
+When running individual roles directly via `zinder run <role>`, per-role standalone ops defaults remain `9105` (`ingest`), `9110` (`projector`), `9106` (`wallet-query`), `9107` (`lightwalletd`), `9069` (`explorer`), `9108` (`cipherscan`), and `9111` (`materializer`). The serving gRPC ports also serve `grpc.health.v1.Health` ([gRPC health](../reference/readiness.md#grpc-health)).
 
 These are the **Mainnet** ports. The shipped Compose env files add `+10000` on Testnet (for example, `19067`, `19068`, `19070`, `19102`, `19105`, and `19108`) and `+20000` on Regtest, and bind all six published ports to host loopback (`127.0.0.1`) only.
 
@@ -249,7 +249,7 @@ This quickstart runs Zinder on Testnet beside a Zebra node from the [Z3 stack](h
    ```
 
 4. Set `DEPLOY_VERSION` to your release tag, adding `-portable` for a baseline
-   x86-64 host. Pull the signed image and start Zinder (select the runtime profile via `ZINDER_DEPLOYMENT__PROFILE=light-wallet|wallet|explorer` in `zinder.env`, defaulting to `wallet`; keep `--no-build` so Compose uses the published image; add `--profile observability` to also start Prometheus on `19095` and Grafana on `13002`):
+   x86-64 host. Pull the signed image and start Zinder (select the runtime profile via `ZINDER_DEPLOYMENT__PRESET=light-wallet|wallet|explorer` in `zinder.env`, defaulting to `wallet`; keep `--no-build` so Compose uses the published image; add `--profile observability` to also start Prometheus on `19095` and Grafana on `13002`):
 
    ```bash
    export DEPLOY_VERSION=vX.Y.Z
@@ -279,7 +279,7 @@ This quickstart runs Zinder on Testnet beside a Zebra node from the [Z3 stack](h
      cash.z.wallet.sdk.rpc.CompactTxStreamer/GetLightdInfo
    ```
 
-   `ServerInfo` reports `network: "zcash-testnet"` and `zinder-query`; `GetLightdInfo` reports `chainName: "test"` and a `blockHeight` near your node's tip.
+   `ServerInfo` reports `network: "zcash-testnet"` and `zinder-wallet-query`; `GetLightdInfo` reports `chainName: "test"` and a `blockHeight` near your node's tip.
 
 <a id="build-from-source"></a>
 
@@ -325,7 +325,7 @@ A wallet-facing endpoint keeps all history from block 1, never a checkpoint star
 Every preset enforces this:
 
 - Ingest rejects `ingest.run_overrides.checkpoint_height` and refuses an existing store whose history starts after block 1.
-- The wallet-facing readers, `zinder-query` and `zinder-compat-lightwalletd`, refuse to serve a store that starts later.
+- The wallet-facing readers, `zinder-wallet-query` and `zinder-lightwalletd`, refuse to serve a store that starts later.
 - Edge-snapshot bootstrap refuses a snapshot whose first retained block is above block 1. Bootstrap only from a snapshot whose history starts at block 1.
 
 Following the chain cannot repair omitted history, so rebuild the store. [ADR-0014](../adrs/0014-consumer-neutral-wallet-data-plane.md) decision 3 records this contract. Only a hand-configured deployment with no preset can open a checkpointed store, and it is not wallet-facing.

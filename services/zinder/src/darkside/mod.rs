@@ -224,7 +224,7 @@ pub(crate) async fn run(args: DarksideArgs) -> Result<(), StartError> {
     tokio::pin!(serving);
     announce(address);
 
-    let deadline = tokio::time::sleep(Duration::from_secs(u64::from(args.timeout_secs.get())));
+    let deadline = tokio::time::sleep(Duration::from_secs(u64::from(args.timeout_seconds.get())));
     tokio::pin!(deadline);
     tokio::select! {
         outcome = &mut serving => outcome.map_err(StartError::Serve),

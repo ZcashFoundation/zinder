@@ -63,7 +63,7 @@ async fn ops_endpoint_serves_health_readiness_and_metrics() -> Result<()> {
     let listen_addr: SocketAddr = listener.local_addr()?;
     drop(listener);
 
-    install_metrics_recorder_for_service(RuntimeService::Query, "0.0.0", "zcash-regtest")?;
+    install_metrics_recorder_for_service(RuntimeService::WalletQuery, "0.0.0", "zcash-regtest")?;
     metrics::counter!("zinder_runtime_metrics_emitted_before_ops_spawn_total").increment(7);
 
     let readiness = Readiness::new(ReadinessState::ready(Some(7)));
@@ -95,6 +95,25 @@ async fn ops_endpoint_serves_health_readiness_and_metrics() -> Result<()> {
     assert_eq!(readyz_value["status"], "ready");
     assert_eq!(readyz_value["cause"], "ready");
     assert_eq!(readyz_value["current_height"], 7);
+
+    for (state, lagging, stale) in [
+        (ReadinessState::replica_lagging(3, Some(7)), "3", "0"),
+        (ReadinessState::serving_pair_stale(2, 42, Some(7)), "0", "2"),
+        (ReadinessState::ready(Some(7)), "0", "0"),
+    ] {
+        readiness.set(state);
+        let (_, metrics) = get_text(listen_addr, "/metrics").await?;
+        for (cause, expected) in [("replica_lagging", lagging), ("serving_pair_stale", stale)] {
+            assert!(
+                metrics.lines().any(|line| {
+                    line.starts_with("zinder_readiness_replica_lag_chain_epochs{")
+                        && line.contains(&format!("cause=\"{cause}\""))
+                        && line.ends_with(&format!(" {expected}"))
+                }),
+                "expected {cause} lag {expected}"
+            );
+        }
+    }
 
     readiness.set(ReadinessState::node_unavailable_with_detail(
         zinder_runtime::NodeUnavailableDetail::first_iteration(
@@ -215,7 +234,7 @@ async fn readyz_admits_traffic_and_lists_degraded_dependencies() -> Result<()> {
     let listen_addr: SocketAddr = listener.local_addr()?;
     drop(listener);
 
-    install_metrics_recorder_for_service(RuntimeService::Query, "0.0.0", "zcash-regtest")?;
+    install_metrics_recorder_for_service(RuntimeService::WalletQuery, "0.0.0", "zcash-regtest")?;
     let readiness = Readiness::default();
     let composed = ComposedReadiness::with_dependency_inputs(
         readiness.clone(),
@@ -276,7 +295,7 @@ async fn readyz_admits_traffic_and_lists_degraded_dependencies() -> Result<()> {
     assert_eq!(
         readyz_value["degraded"],
         serde_json::json!([{
-            "input": "node_source",
+            "dependency": "node_source",
             "dependency_cause": {"node_unavailable": {
                 "failure_class": "node_unreachable",
                 "last_reason": "synthetic test outage",
@@ -292,7 +311,7 @@ async fn readyz_admits_traffic_and_lists_degraded_dependencies() -> Result<()> {
             .lines()
             .find(|line| {
                 line.starts_with("zinder_readiness_dependency_state{")
-                    && line.contains(&format!("input=\"{input}\""))
+                    && line.contains(&format!("dependency=\"{input}\""))
                     && line.contains(&format!("cause=\"{cause}\""))
             })
             .and_then(|line| line.rsplit(' ').next())
@@ -328,7 +347,7 @@ async fn readyz_admits_traffic_and_lists_degraded_dependencies() -> Result<()> {
     assert!(
         metrics_text.lines().any(|line| {
             line.starts_with("zinder_readiness_dependency_state{")
-                && line.contains("input=\"node_source\"")
+                && line.contains("dependency=\"node_source\"")
                 && line.contains("cause=\"ready\"")
                 && line.ends_with(" 1")
         }),
@@ -345,7 +364,7 @@ async fn writer_halt_through_a_dependency_refuses_traffic_without_a_degraded_ent
     let listen_addr: SocketAddr = listener.local_addr()?;
     drop(listener);
 
-    install_metrics_recorder_for_service(RuntimeService::Query, "0.0.0", "zcash-regtest")?;
+    install_metrics_recorder_for_service(RuntimeService::WalletQuery, "0.0.0", "zcash-regtest")?;
     let readiness = Readiness::default();
     let composed = ComposedReadiness::with_dependency_inputs(
         readiness.clone(),
@@ -396,7 +415,10 @@ async fn writer_halt_through_a_dependency_refuses_traffic_without_a_degraded_ent
     assert_eq!(
         sample(
             "zinder_readiness_dependency_state{",
-            &["input=\"ingest_control", "cause=\"reorg_window_exceeded"]
+            &[
+                "dependency=\"ingest_control",
+                "cause=\"reorg_window_exceeded"
+            ]
         )
         .as_deref(),
         Some("1"),
@@ -424,7 +446,7 @@ async fn an_upgrade_hold_stays_reported_while_an_unconfirmed_tip_refuses_traffic
     let listen_addr: SocketAddr = listener.local_addr()?;
     drop(listener);
 
-    install_metrics_recorder_for_service(RuntimeService::Query, "0.0.0", "zcash-regtest")?;
+    install_metrics_recorder_for_service(RuntimeService::WalletQuery, "0.0.0", "zcash-regtest")?;
     let readiness = Readiness::default();
     let composed = ComposedReadiness::new(readiness.clone(), &[]);
     composed.publish_admission_and_writer_upgrade_park(
@@ -522,7 +544,7 @@ async fn spawn_ops_endpoint_fails_before_returning_when_port_is_occupied() -> Re
 #[cfg(target_os = "linux")]
 #[test]
 fn installing_the_recorder_starts_its_upkeep_thread() -> Result<()> {
-    install_metrics_recorder_for_service(RuntimeService::Query, "0.0.0", "zcash-regtest")?;
+    install_metrics_recorder_for_service(RuntimeService::WalletQuery, "0.0.0", "zcash-regtest")?;
 
     // A new thread names itself once it starts running, so its name can
     // appear a little after the install returns.
@@ -559,7 +581,7 @@ async fn status_reports_only_public_fields_and_served_epoch() -> Result<()> {
     let server = spawn_ops_endpoint(
         listen_addr,
         OpsServer {
-            service_name: "zinder-query",
+            service_name: "zinder-wallet-query",
             service_version: "0.0.0",
             network_name: "zcash-regtest",
             advertised_capabilities: Arc::from(["private-capability"]),
@@ -570,7 +592,7 @@ async fn status_reports_only_public_fields_and_served_epoch() -> Result<()> {
     let (code, starting) = get_json(listen_addr, "/status").await?;
     let mut expected = serde_json::json!({
         "status": "not_ready",
-        "service": "zinder-query",
+        "service": "zinder-wallet-query",
         "version": "0.0.0",
         "git_commit": zinder_runtime::BUILD_GIT_COMMIT,
         "network": "zcash-regtest",

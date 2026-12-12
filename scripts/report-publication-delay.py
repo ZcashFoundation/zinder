@@ -13,8 +13,8 @@ import re
 import sys
 
 
-APPEND = "canonical_live_append_committed"
-REPLACE = "canonical_live_replacement_committed"
+APPEND = "canonical_following_append_committed"
+REPLACE = "canonical_following_replacement_committed"
 FORK = "canonical_source_fork_discovered"
 PUBLISH = "wallet_serving_pair_publisher_published"
 PROJECT = "wallet_projection_following_applied"

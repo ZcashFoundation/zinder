@@ -30,7 +30,7 @@ def require(condition, message):
 
 
 def query_service_name(ready):
-    return 'zinder-serve' if 'serve' in ready.get('health', {}) else 'zinder-query'
+    return 'zinder-serve' if 'serve' in ready.get('health', {}) else 'zinder-wallet-query'
 
 
 def owned_query_container_id(compose_fn, project, ready):

@@ -11,7 +11,7 @@ use std::{
 use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use zinder::{
-    cli::ServiceRole,
+    cli::RuntimeService,
     ops::{RoleOpsSnapshot, SharedOpsState, StartupStage, spawn_supervisor_ops},
 };
 use zinder_core::Network;
@@ -90,8 +90,8 @@ async fn t0_ops_and_healthcheck_track_readiness_transitions() -> eyre::Result<()
         "wallet",
         "zcash-regtest",
         vec![
-            RoleOpsSnapshot::starting(ServiceRole::Ingest, true, None),
-            RoleOpsSnapshot::starting(ServiceRole::Projector, true, None),
+            RoleOpsSnapshot::starting(RuntimeService::Ingest, true, None),
+            RoleOpsSnapshot::starting(RuntimeService::Projector, true, None),
         ],
     );
     let handle = spawn_supervisor_ops(ops_addr, shared.clone()).await?;
@@ -107,16 +107,16 @@ async fn t0_ops_and_healthcheck_track_readiness_transitions() -> eyre::Result<()
             "version": env!("CARGO_PKG_VERSION"),
             "git_commit": zinder_runtime::BUILD_GIT_COMMIT,
             "network": "zcash-regtest",
-            "cause": "bootstrapping_canonical",
-            "mode": "serve",
+            "stage": "bootstrapping_canonical",
+            "command": "serve",
             "preset": "wallet",
         })
     );
 
     let healthz_probe = clean_zinder_command(&["healthcheck"])
         .env("ZINDER_OPS__LISTEN_ADDR", &ops_str)
-        .env("ZINDER_QUERY__TLS__CERT_PATH", "/unused/server.pem")
-        .env("ZINDER_QUERY__TLS__KEY_PATH", "/unused/server.key")
+        .env("ZINDER_WALLET_QUERY__TLS__CERT_PATH", "/unused/server.pem")
+        .env("ZINDER_WALLET_QUERY__TLS__KEY_PATH", "/unused/server.key")
         .output()?;
     assert!(
         healthz_probe.status.success(),
@@ -135,10 +135,10 @@ async fn t0_ops_and_healthcheck_track_readiness_transitions() -> eyre::Result<()
         "{early_body}"
     );
 
-    let mut ready_ingest = RoleOpsSnapshot::starting(ServiceRole::Ingest, true, None);
+    let mut ready_ingest = RoleOpsSnapshot::starting(RuntimeService::Ingest, true, None);
     ready_ingest.ready = true;
     ready_ingest.state = "ready".to_owned();
-    let mut ready_projector = RoleOpsSnapshot::starting(ServiceRole::Projector, true, None);
+    let mut ready_projector = RoleOpsSnapshot::starting(RuntimeService::Projector, true, None);
     ready_projector.ready = true;
     ready_projector.state = "ready".to_owned();
     shared.update(StartupStage::Ready, vec![ready_ingest, ready_projector]);
@@ -172,7 +172,7 @@ async fn supervised_serve_exposes_t0_ops_and_drains_cleanly_on_sigterm() -> eyre
              [node]\njson_rpc_addr = \"http://{unreachable_node}\"\n\n\
              [ingest_control]\nlisten_addr = \"{ingest_ctrl_addr}\"\n\
              addr = \"http://{ingest_ctrl_addr}\"\n\n\
-             [compat]\nlisten_addr = \"{compat_addr}\"\n"
+             [lightwalletd]\nlisten_addr = \"{compat_addr}\"\n"
         ),
     )?;
 
@@ -300,7 +300,7 @@ async fn readers_only_waits_for_wallet_publication() -> eyre::Result<()> {
         ops_addr,
     )?;
     let outcome = async {
-        await_phase(
+        await_stage(
             ops_addr,
             &mut child,
             StartupStage::CatchingUpWalletProjection,
@@ -317,14 +317,14 @@ async fn readers_only_waits_for_wallet_publication() -> eyre::Result<()> {
             );
             let readiness: serde_json::Value = serde_json::from_str(&body)?;
             eyre::ensure!(
-                readiness["phase"] == StartupStage::CatchingUpWalletProjection.as_str(),
+                readiness["stage"] == StartupStage::CatchingUpWalletProjection.as_str(),
                 "readers started before wallet publication: {body}"
             );
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
         std::fs::rename(&wallet_path, sandbox.path().join("building-wallet"))?;
         std::fs::rename(&ready_path, &wallet_path)?;
-        await_phase(
+        await_stage(
             ops_addr,
             &mut child,
             StartupStage::WaitingForServingListeners,
@@ -351,7 +351,7 @@ async fn light_wallet_readers_only_starts_without_a_wallet_store() -> eyre::Resu
         ops_addr,
     )?;
     let outcome = async {
-        await_phase(
+        await_stage(
             ops_addr,
             &mut child,
             StartupStage::WaitingForServingListeners,
@@ -518,7 +518,7 @@ async fn readyz_views_degraded(ops_addr: SocketAddr) -> Option<(u16, bool)> {
     let degraded = readiness["degraded"].as_array().is_some_and(|entries| {
         entries
             .iter()
-            .any(|entry| entry["input"] == "materialized_view_catchup")
+            .any(|entry| entry["dependency"] == "materialized_view_catchup")
     });
     Some((code, degraded))
 }
@@ -583,10 +583,10 @@ async fn the_explorer_stays_ready_without_views_attaches_them_late_and_survives_
     outcome
 }
 
-async fn await_phase(
+async fn await_stage(
     ops_addr: SocketAddr,
     child: &mut std::process::Child,
-    phase: StartupStage,
+    stage: StartupStage,
 ) -> eyre::Result<()> {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
     loop {
@@ -597,17 +597,17 @@ async fn await_phase(
             }
             eyre::bail!(
                 "supervisor exited while waiting for {} ({status}): {stderr}",
-                phase.as_str()
+                stage.as_str()
             );
         }
         if let Ok((_, body)) = http_get(ops_addr, "/readyz").await {
             let readiness: serde_json::Value = serde_json::from_str(&body)?;
-            if readiness["phase"] == phase.as_str() {
+            if readiness["stage"] == stage.as_str() {
                 return Ok(());
             }
         }
         if tokio::time::Instant::now() >= deadline {
-            eyre::bail!("timed out waiting for supervisor phase {}", phase.as_str());
+            eyre::bail!("timed out waiting for supervisor stage {}", stage.as_str());
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
@@ -634,7 +634,7 @@ fn start_readers_only(
              [node]\njson_rpc_addr = \"http://{unreachable_node}\"\n\n\
              [storage]\npath = \"{canon_display}\"\nsecondary_path = \"{sec_display}\"\ninitial_catchup_timeout_ms = 200\n\n\
              [ingest_control]\naddr = \"http://{unreachable_ctrl}\"\n\n\
-             [compat]\nlisten_addr = \"{compat_addr}\"\n"
+             [lightwalletd]\nlisten_addr = \"{compat_addr}\"\n"
         ),
     )?;
 
@@ -653,7 +653,7 @@ fn start_readers_only(
         "--config",
         cfg_str,
     ])
-    .env("ZINDER_QUERY__LISTEN_ADDR", query_addr.to_string())
+    .env("ZINDER_WALLET_QUERY__LISTEN_ADDR", query_addr.to_string())
     .stdout(Stdio::null())
     .stderr(Stdio::piped())
     .spawn()?;

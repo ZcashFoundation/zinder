@@ -10,7 +10,7 @@ use zinder_client::{ErrorReason, IndexerError, MAX_SUBTREE_ROOTS_PER_REQUEST, Re
 use zinder_core::BlockHeight;
 use zinder_proto::capabilities::WALLET_READ_FULL_BLOCK_AT_V1;
 use zinder_proto::v1::ops::ErrorReason as WireErrorReason;
-use zinder_query::{QueryError, status_from_query_error};
+use zinder_wallet_query::{QueryError, status_from_query_error};
 
 const ZINDER_DOMAIN: &str = "zinder.dev";
 

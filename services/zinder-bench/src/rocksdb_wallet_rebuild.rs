@@ -25,10 +25,10 @@ pub(crate) struct RocksDbWalletRebuildArgs {
     #[arg(long)]
     network: String,
     /// Zebra JSON-RPC base URL used only to authenticate network activations.
-    #[arg(long = "json-rpc-addr")]
+    #[arg(long = "node-json-rpc-addr")]
     json_rpc_addr: String,
     /// Optional node cookie file path.
-    #[arg(long = "node-auth-cookie")]
+    #[arg(long = "node-auth-cookie-path")]
     node_auth_cookie: Option<PathBuf>,
     /// Existing READY canonical store.
     #[arg(long = "canonical-store")]
@@ -44,10 +44,10 @@ pub(crate) struct RocksDbWalletRebuildArgs {
     )]
     raw_blob_retention: RawBlobRetention,
     /// Per-request source timeout in seconds.
-    #[arg(long = "request-timeout-secs", default_value_t = DEFAULT_REQUEST_TIMEOUT_SECONDS)]
+    #[arg(long = "node-request-timeout-seconds", default_value_t = DEFAULT_REQUEST_TIMEOUT_SECONDS)]
     request_timeout_seconds: u64,
     /// Maximum accepted source response body.
-    #[arg(long, default_value_t = DEFAULT_MAX_RESPONSE_BYTES)]
+    #[arg(long = "node-max-response-bytes", default_value_t = DEFAULT_MAX_RESPONSE_BYTES)]
     max_response_bytes: u64,
     /// Number of exact-tip wallet undo rows retained for reorg handling.
     #[arg(long, default_value_t = DEFAULT_SUPPORTED_REORG_DEPTH)]
@@ -182,12 +182,12 @@ pub(crate) fn parse_raw_blob_retention(encoded: &str) -> Result<RawBlobRetention
 fn validate_rebuild_args(args: &RocksDbWalletRebuildArgs) -> Result<(), BenchError> {
     if args.request_timeout_seconds == 0 {
         return Err(BenchError::invalid_argument(
-            "--request-timeout-secs must be greater than zero",
+            "--node-request-timeout-seconds must be greater than zero",
         ));
     }
     if args.max_response_bytes == 0 {
         return Err(BenchError::invalid_argument(
-            "--max-response-bytes must be greater than zero",
+            "--node-max-response-bytes must be greater than zero",
         ));
     }
     if args.canonical_store == args.wallet_store {

@@ -149,7 +149,7 @@ async fn connect_with_startup_retries(
             Err(error @ BearerTokenConnectError::ConnectTimeout { .. }) => {
                 tracing::warn!(
                     target: "zinder::runtime",
-                    event = "zinder_grpc_startup_dial_timed_out",
+                    event = "grpc_startup_dial_timed_out",
                     endpoint = %redact_endpoint_url(endpoint),
                     %error,
                     retry_delay_ms = STARTUP_DIAL_RETRY_DELAY.as_millis(),

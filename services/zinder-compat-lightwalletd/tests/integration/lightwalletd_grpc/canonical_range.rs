@@ -32,15 +32,15 @@ use zinder_core::{
 use zinder_proto::compat::lightwalletd::{
     self, PoolType, compact_tx_streamer_client::CompactTxStreamerClient,
 };
-use zinder_query::{
-    RocksDbCanonicalReader, RocksDbWalletReader, WalletServingPairSlot, WalletServingQuery,
-    WalletServingReadPair,
-};
 use zinder_runtime::ResponseCompression;
 use zinder_store::RawBlobRetention;
 use zinder_testkit::{
     CanonicalBaseline, CanonicalWriterFixture, ChainFixture, FixtureBlock, FixtureTransactionRows,
     WalletServingStoreFixture, sample_regtest_upgrade_activations,
+};
+use zinder_wallet_query::{
+    RocksDbCanonicalReader, RocksDbWalletReader, WalletServingPairSlot, WalletServingQuery,
+    WalletServingReadPair,
 };
 
 const NETWORK: Network = Network::ZcashRegtest;

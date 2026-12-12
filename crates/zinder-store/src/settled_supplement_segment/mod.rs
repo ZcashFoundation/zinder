@@ -2,7 +2,7 @@
 //!
 //! Portable codecs, chunk/row index verification, wire splicing, and
 //! [`CompactBlockArtifact`](zinder_core::CompactBlockArtifact) reconstruction
-//! live in [`zinder_segments::supplement`]; this module binds local regular
+//! live in [`zinder_segment_format::supplement`]; this module binds local regular
 //! files, Linux `fs-verity` measurements, scan drop-behind advice, thread-local
 //! Zstd decompression/chunk caching, and [`PositionalByteSource`] streaming I/O.
 
@@ -24,10 +24,10 @@ use crate::{
     positional_source::ByteRange,
 };
 
-pub use zinder_segments::supplement::CompactBlockSpliceSelection;
+pub use zinder_segment_format::supplement::CompactBlockSpliceSelection;
 #[cfg(test)]
-pub(crate) use zinder_segments::supplement::SETTLED_SUPPLEMENT_SEGMENT_MAGIC;
-pub(crate) use zinder_segments::supplement::{
+pub(crate) use zinder_segment_format::supplement::SETTLED_SUPPLEMENT_SEGMENT_MAGIC;
+pub(crate) use zinder_segment_format::supplement::{
     BlockEnvelopeIdentity, BlockSupplementRecord, CanonicalBlockSupplement,
     CanonicalTransactionSupplement, CompactTransparentSupplementTx,
     DEFAULT_SETTLED_SUPPLEMENT_SEGMENT_MAX_BYTES, ExplicitTransparentFacts,
@@ -50,7 +50,7 @@ pub(crate) fn reconstruct_canonical_block_facts(
     block_header: zinder_core::BlockHeaderArtifact,
     record: &BlockSupplementRecord,
 ) -> Result<zinder_core::CanonicalBlockFacts, SettledSupplementSegmentError> {
-    zinder_segments::supplement::reconstruct_canonical_block_facts(block_header, record)
+    zinder_segment_format::supplement::reconstruct_canonical_block_facts(block_header, record)
         .map_err(Into::into)
 }
 
@@ -58,8 +58,11 @@ pub(crate) fn reconstruct_compact_block_artifact(
     shielded_payload: &[u8],
     supplement: &BlockSupplementRecord,
 ) -> Result<zinder_core::CompactBlockArtifact, SettledSupplementSegmentError> {
-    zinder_segments::supplement::reconstruct_compact_block_artifact(shielded_payload, supplement)
-        .map_err(Into::into)
+    zinder_segment_format::supplement::reconstruct_compact_block_artifact(
+        shielded_payload,
+        supplement,
+    )
+    .map_err(Into::into)
 }
 
 pub(crate) fn splice_compact_block_wire(
@@ -67,7 +70,7 @@ pub(crate) fn splice_compact_block_wire(
     transparent_supplement: &[CompactTransparentSupplementTx],
     selection: CompactBlockSpliceSelection,
 ) -> Result<zinder_proto::compat::lightwalletd::EncodedBlock, SettledSupplementSegmentError> {
-    zinder_segments::supplement::splice_compact_block_wire(
+    zinder_segment_format::supplement::splice_compact_block_wire(
         shielded_payload,
         transparent_supplement,
         selection,
@@ -75,7 +78,7 @@ pub(crate) fn splice_compact_block_wire(
     .map_err(Into::into)
 }
 #[cfg(test)]
-pub(crate) use zinder_segments::supplement::{
+pub(crate) use zinder_segment_format::supplement::{
     format::{self, SupplementSegmentHeaderFields},
     section, wire_splice,
 };
@@ -95,20 +98,22 @@ pub(crate) fn validate_indices(
     rows: &[format::DecodedRowIndexEntry],
     streamed: Option<&[[u8; 32]]>,
 ) -> Result<(), SettledSupplementSegmentError> {
-    zinder_segments::supplement::validate_indices(header, codec, chunks, rows, streamed)
+    zinder_segment_format::supplement::validate_indices(header, codec, chunks, rows, streamed)
         .map_err(Into::into)
 }
 
 /// Fixed `128`-byte header of one `ZSTSUP01` settled supplement segment.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(transparent)]
-pub(crate) struct SupplementSegmentHeader(pub(crate) zinder_segments::SupplementSegmentHeader);
+pub(crate) struct SupplementSegmentHeader(
+    pub(crate) zinder_segment_format::SupplementSegmentHeader,
+);
 
 impl SupplementSegmentHeader {
     pub(crate) fn new(
-        fields: zinder_segments::supplement::format::SupplementSegmentHeaderFields,
+        fields: zinder_segment_format::supplement::format::SupplementSegmentHeaderFields,
     ) -> Result<Self, SettledSupplementSegmentError> {
-        zinder_segments::SupplementSegmentHeader::new(fields)
+        zinder_segment_format::SupplementSegmentHeader::new(fields)
             .map(Self)
             .map_err(Into::into)
     }
@@ -118,23 +123,27 @@ impl SupplementSegmentHeader {
         expected: &SupplementSegmentIdentity,
         total_len: u64,
     ) -> Result<Self, SettledSupplementSegmentError> {
-        zinder_segments::SupplementSegmentHeader::decode(bytes, &expected.as_portable(), total_len)
-            .map(Self)
-            .map_err(Into::into)
+        zinder_segment_format::SupplementSegmentHeader::decode(
+            bytes,
+            &expected.as_portable(),
+            total_len,
+        )
+        .map(Self)
+        .map_err(Into::into)
     }
 
     #[cfg(test)]
     pub(crate) fn decode_unchecked(
         bytes: &[u8; SUPPLEMENT_HEADER_LEN],
     ) -> Result<Self, SettledSupplementSegmentError> {
-        zinder_segments::SupplementSegmentHeader::decode_unchecked(bytes)
+        zinder_segment_format::SupplementSegmentHeader::decode_unchecked(bytes)
             .map(Self)
             .map_err(Into::into)
     }
 }
 
 impl Deref for SupplementSegmentHeader {
-    type Target = zinder_segments::SupplementSegmentHeader;
+    type Target = zinder_segment_format::SupplementSegmentHeader;
 
     fn deref(&self) -> &Self::Target {
         &self.0
@@ -193,26 +202,26 @@ pub enum SettledSupplementSegmentError {
     },
 }
 
-impl From<zinder_segments::SettledSupplementSegmentError> for SettledSupplementSegmentError {
+impl From<zinder_segment_format::SettledSupplementSegmentError> for SettledSupplementSegmentError {
     #[allow(
         clippy::wildcard_enum_match_arm,
-        reason = "Portable SettledSupplementSegmentError in zinder-segments is #[non_exhaustive]."
+        reason = "Portable SettledSupplementSegmentError in zinder-segment-format is #[non_exhaustive]."
     )]
-    fn from(error: zinder_segments::SettledSupplementSegmentError) -> Self {
+    fn from(error: zinder_segment_format::SettledSupplementSegmentError) -> Self {
         match error {
-            zinder_segments::SettledSupplementSegmentError::InvalidFormat(reason) => {
+            zinder_segment_format::SettledSupplementSegmentError::InvalidFormat(reason) => {
                 Self::InvalidFormat(reason)
             }
-            zinder_segments::SettledSupplementSegmentError::InvalidCodecId(codec_id) => {
+            zinder_segment_format::SettledSupplementSegmentError::InvalidCodecId(codec_id) => {
                 Self::InvalidCodecId(codec_id)
             }
-            zinder_segments::SettledSupplementSegmentError::ChainLinkage(reason) => {
+            zinder_segment_format::SettledSupplementSegmentError::ChainLinkage(reason) => {
                 Self::ChainLinkage(reason)
             }
-            zinder_segments::SettledSupplementSegmentError::PayloadIntegrity(reason) => {
+            zinder_segment_format::SettledSupplementSegmentError::PayloadIntegrity(reason) => {
                 Self::PayloadIntegrity(reason)
             }
-            zinder_segments::SettledSupplementSegmentError::PayloadLimitExceeded {
+            zinder_segment_format::SettledSupplementSegmentError::PayloadLimitExceeded {
                 block_height,
                 payload_bytes,
                 max_bytes,
@@ -221,7 +230,7 @@ impl From<zinder_segments::SettledSupplementSegmentError> for SettledSupplementS
                 payload_bytes,
                 max_bytes,
             },
-            zinder_segments::SettledSupplementSegmentError::HeightOutOfRange {
+            zinder_segment_format::SettledSupplementSegmentError::HeightOutOfRange {
                 height,
                 start,
                 end,
@@ -281,10 +290,10 @@ impl SupplementSegmentIdentity {
         }
     }
 
-    /// Returns the portable [`zinder_segments::SupplementSegmentIdentity`] projection.
+    /// Returns the portable [`zinder_segment_format::SupplementSegmentIdentity`] projection.
     #[must_use]
-    pub const fn as_portable(self) -> zinder_segments::SupplementSegmentIdentity {
-        zinder_segments::SupplementSegmentIdentity {
+    pub const fn as_portable(self) -> zinder_segment_format::SupplementSegmentIdentity {
+        zinder_segment_format::SupplementSegmentIdentity {
             network: self.network,
             artifact_schema_version: self.artifact_schema_version,
             start_height: self.start_height,
@@ -297,7 +306,7 @@ impl SupplementSegmentIdentity {
     /// Reattaches host `fs_verity_sha256` metadata to a portable identity.
     #[must_use]
     pub const fn from_portable(
-        portable: zinder_segments::SupplementSegmentIdentity,
+        portable: zinder_segment_format::SupplementSegmentIdentity,
         fs_verity_sha256: Option<[u8; 32]>,
     ) -> Self {
         Self {

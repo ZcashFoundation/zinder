@@ -1,4 +1,4 @@
-//! End-to-end integration test exercising `zinder-compat-cipherscan` over
+//! End-to-end integration test exercising `zinder-cipherscan` over
 //! real canonical + materialized-view + wallet + explorer stores and WebSocket.
 
 use std::{
@@ -58,10 +58,6 @@ use zinder_proto::v1::explorer::{ServerInfoRequest, explorer_query_client::Explo
 use zinder_proto::v1::wallet::{
     self, wallet_query_server::WalletQuery, wallet_query_server::WalletQueryServer,
 };
-use zinder_query::{
-    AdmittedIngestControl, RocksDbCanonicalReader, RocksDbWalletReader, WalletEndpointMetadata,
-    WalletQueryGrpcAdapter, WalletServingPairSlot, WalletServingQuery, WalletServingReadPair,
-};
 use zinder_runtime::{HttpListenerLimits, connect_zinder_grpc, serve_http};
 use zinder_store::{
     CanonicalBaselinePublication, CanonicalBuildBlock, CanonicalLiveAppend,
@@ -73,6 +69,10 @@ use zinder_testkit::{
     IngestControlFixture, WalletServingStoreFixture,
     open_test_materialized_view_store_for_canonical, sample_regtest_upgrade_activations,
     with_fixture_transparent_sizes,
+};
+use zinder_wallet_query::{
+    AdmittedIngestControl, RocksDbCanonicalReader, RocksDbWalletReader, WalletEndpointMetadata,
+    WalletQueryGrpcAdapter, WalletServingPairSlot, WalletServingQuery, WalletServingReadPair,
 };
 
 use super::nu8_store::build_tailer;

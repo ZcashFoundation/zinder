@@ -4,11 +4,11 @@ This page explains how Zinder runtimes start and stop, what you must keep privat
 
 ## Startup and shutdown
 
-### Startup phases
+### Startup stages
 
-Each runtime reports the startup phases it performs. Each phase logs an entry and an exit under the `zinder::startup` target. Both events carry `phase` and `phase_state`. The exit carries an `outcome` of `ok`, `failed`, or `aborted`. The `zinder_startup_phase_duration_seconds` histogram records the same phases.
+Each runtime reports the startup stages it performs. Each stage logs an entry and an exit under the `zinder::startup` target. Both events carry `stage` and `stage_state`. The exit carries an `outcome` of `ok`, `failed`, or `aborted`. The `zinder_startup_stage_duration_seconds` histogram records the same stages.
 
-| Phase | What happens |
+| Stage | What happens |
 | --- | --- |
 | `load_config` | Merge defaults, the config file, environment variables, and flags, and validate the result. |
 | `connect_node` | Ingest only: build the node clients from configuration. |
@@ -21,13 +21,13 @@ Each runtime reports the startup phases it performs. Each phase logs an entry an
 
 The projector reports `start_api` when it binds each enabled listener, first for operations and later for owner control. During `recover_state`, it builds a wallet or resumes the persisted wallet at a retained event. If it must bootstrap from the next retained event, recovery covers that first transition. The projector reports `ready` once, when the wallet first catches up to the attested writer fence. Use `/readyz` for its current state.
 
-Wallet recovery and ingest admission overlap during startup. An error opening the wallet fails `recover_state`. An error checking the initial writer fence fails `admit_ingest_control`. The other unfinished phase reports `aborted`.
+Wallet recovery and ingest admission overlap during startup. An error opening the wallet fails `recover_state`. An error checking the initial writer fence fails `admit_ingest_control`. The other unfinished stage reports `aborted`.
 
-Only ingest contacts a node during startup. The projector, `zinder-query`, and `zinder-compat-lightwalletd` open storage with the network-upgrade schedule that ingest admitted. They therefore start while the node is down or before it has written its cookie file. Ingest needs a reachable node to start.
+Only ingest contacts a node during startup. The projector, `zinder-wallet-query`, and `zinder-lightwalletd` open storage with the network-upgrade schedule that ingest admitted. They therefore start while the node is down or before it has written its cookie file. Ingest needs a reachable node to start.
 
 ### Startup order
 
-Ingest runs first as the sole canonical writer (`zinder-ingest` -> `zinder-projector` -> `zinder-query` and `zinder-compat-lightwalletd`). The projector starts once the writer's control port accepts connections. Wallet-serving readers start once the wallet store is READY, not once the projector is ready. The supervisor checks the wallet store once a second and treats a store it cannot read yet as not READY. A restart finds the store READY at once, so each reader's cold admission overlaps the writer's store reopen and the projector's catch-up. A first build holds the readers until the projector publishes the store. On the `explorer` preset, only the Explorer waits for the `zinder-query` listener, so `zinder-compat-lightwalletd` starts alongside `zinder-query`.
+Ingest runs first as the sole canonical writer (`zinder-ingest` -> `zinder-projector` -> `zinder-wallet-query` and `zinder-lightwalletd`). The projector starts once the writer's control port accepts connections. Wallet-serving readers start once the wallet store is READY, not once the projector is ready. The supervisor checks the wallet store once a second and treats a store it cannot read yet as not READY. A restart finds the store READY at once, so each reader's cold admission overlaps the writer's store reopen and the projector's catch-up. A first build holds the readers until the projector publishes the store. On the `explorer` preset, only the Explorer waits for the `zinder-wallet-query` listener, so `zinder-lightwalletd` starts alongside `zinder-wallet-query`.
 
 A reader that starts behind the writer or the projector keeps converging until it publishes its first serving pair, and only then binds its listeners. It also waits for a writer that has not answered yet. A writer restarted with a larger reorg window raises the store's window at the end of its reopen and answers writer status only afterwards. Until the writer first answers, the projector and the readers therefore retry a store whose window is still smaller than theirs, and the projector logs `projector_waiting_for_reorg_window_raise`. That refusal is final once the writer has answered, and every other admission refusal, such as a different network or schema, is final at once. Behind a parked projector, a reader stays running without listening and logs `wallet_serving_pair_publisher_bootstrap_waiting`. A termination signal stops a waiting reader. A divergent fence, a schema mismatch, or a store that is not READY still stops the reader before it listens.
 
@@ -37,9 +37,9 @@ On a termination signal, a runtime reports `shutting_down` at once and stops acc
 
 When shutdown interrupts an initial wallet build, the projector asks ingest to release its canonical retention lease. If the release returns `UNAVAILABLE`, the projector logs the lease expiry and continues shutdown. Any remaining lease stops protecting its anchor at expiry. A refused renewal still fails the build, even if shutdown begins while the renewal is in flight.
 
-`zinder-query` ends open server streams, such as `ChainEvents` and `MempoolEvents`, with `UNAVAILABLE` and `SERVICE_NOT_READY`, because event streams never end on their own.
+`zinder-wallet-query` ends open server streams, such as `ChainEvents` and `MempoolEvents`, with `UNAVAILABLE` and `SERVICE_NOT_READY`, because event streams never end on their own.
 
-`zinder-query`, `zinder-compat-lightwalletd`, and `zinder-explorer` share the following shutdown order.
+`zinder-wallet-query`, `zinder-lightwalletd`, and `zinder-explorer` share the following shutdown order.
 
 1. They report `shutting_down`, so `/readyz`, their [gRPC health service](../reference/readiness.md#grpc-health), and new requests see it before anything stops. gRPC load balancers and Kubernetes `grpc` probes then stop routing to them while the drain runs.
 2. They stop their background tasks and their operational endpoint, and start the gRPC server's graceful drain at the same time. Open health `Watch` streams end as the drain starts, so they do not hold it open.
@@ -63,9 +63,9 @@ Each runtime therefore watches its tasks next to its gRPC server. When one exits
 
 | Runtime | Watched tasks |
 | --- | --- |
-| `zinder-query` | Serving-pair publisher, node-readiness probe, forwarded-read refusal warnings, ingest-control readiness probe, and operational endpoint |
-| `zinder-compat-lightwalletd`, wallet serving | Serving-pair publisher, node-readiness probe, forwarded-read refusal warnings, ingest-control readiness probe, tip-change publisher, node-tip witness, and operational endpoint |
-| `zinder-compat-lightwalletd`, light-wallet serving | Canonical publisher, forwarding-node readiness probe, forwarded-read refusal warnings, ingest-control readiness probe, tip-change publisher, node-tip witness, and operational endpoint |
+| `zinder-wallet-query` | Serving-pair publisher, node-readiness probe, forwarded-read refusal warnings, ingest-control readiness probe, and operational endpoint |
+| `zinder-lightwalletd`, wallet serving | Serving-pair publisher, node-readiness probe, forwarded-read refusal warnings, ingest-control readiness probe, tip-change publisher, node-tip witness, and operational endpoint |
+| `zinder-lightwalletd`, light-wallet serving | Canonical publisher, forwarding-node readiness probe, forwarded-read refusal warnings, ingest-control readiness probe, tip-change publisher, node-tip witness, and operational endpoint |
 | `zinder-explorer` | Materialized-view catch-up when a view store is open, upstream-observation probe when a node is configured, and operational endpoint when enabled |
 
 The light-wallet probe can report a failed dependency while the publisher continues serving local data. See [During a node outage](../reference/readiness.md#during-a-node-outage).
@@ -109,10 +109,10 @@ Error text can repeat what a node, a proxy, or a configuration file supplied, an
 
 ### Client addresses and request parameters
 
-The `zinder-query`, `zinder-compat-lightwalletd`, and `zinder-explorer` listeners keep what they record about a client apart from what the client asked for, as [ADR-0025](../adrs/0025-oblivious-http-gateway-boundary.md) decision 7 requires:
+The `zinder-wallet-query`, `zinder-lightwalletd`, and `zinder-explorer` listeners keep what they record about a client apart from what the client asked for, as [ADR-0025](../adrs/0025-oblivious-http-gateway-boundary.md) decision 7 requires:
 
 - **No client address in any record.** A client address is the TCP peer, the address a [PROXY preface](../reference/configuration.md#public-grpc-listeners) names, or the `x-zinder-client-address` header. No log event at any level, span attribute, or metric label carries one. The listener resolves the address once, for receive-slot fairness and block-range admission, into a key whose `Debug` output omits it, and holds per-client admission entries in memory only until the client's last call ends. The TCP peer or PROXY-preface address also stays in the connection's transport metadata, which no record reads, until the connection closes, so an idle keep-alive connection holds it after its last call.
-- **No request parameter at `info` or above or in a metric label.** Heights, ranges, transaction IDs, transparent addresses and scripts, subtree indexes, and resume cursors may appear only in `debug` and `trace` events, which carry no connection identifier. The `wallet.request` span carries only the service and method, the sampled [`wallet_rpc_completed`](../reference/metrics.md#wallet-rpc-completion-events) event carries only the surface, method, outcome, transport, and duration, and per-RPC metrics are labelled by surface, method, and outcome. A label may sort requests into a small fixed set that names no height, such as `blocks_ahead` on `zinder_compat_tip_wait_total`, which is `1` to `4`, or `over_4`, blocks past the visible tip. A label that rounds the requested height, such as a band of absolute heights, still names it, so the tree-state metrics carry none.
+- **No request parameter at `info` or above or in a metric label.** Heights, ranges, transaction IDs, transparent addresses and scripts, subtree indexes, and resume cursors may appear only in `debug` and `trace` events, which carry no connection identifier. The `wallet.request` span carries only the service and method, the sampled [`wallet_rpc_completed`](../reference/metrics.md#wallet-rpc-completion-events) event carries only the surface, method, outcome, transport, and duration, and per-RPC metrics are labelled by surface, method, and outcome. A label may sort requests into a small fixed set that names no height, such as `blocks_ahead` on `zinder_lightwalletd_tip_wait_total`, which is `1` to `4`, or `over_4`, blocks past the visible tip. A label that rounds the requested height, such as a band of absolute heights, still names it, so the tree-state metrics carry none.
 
 The listener tests drive every `CompactTxStreamer` method, and the transparent and transaction `WalletQuery` methods, from a direct peer, behind a PROXY preface, and behind the header, with every call logging `wallet_rpc_completed`, and fail if a captured event, span, or metric label breaks either rule. Access logs that your edge proxy writes, and the node's logs of forwarded requests, are outside this rule.
 
@@ -153,11 +153,11 @@ An operator can initialize a separate canonical writer from a publisher's signed
 
 A `rocksdb` deployment runs on one host or `ReadWriteOnce` persistent volume. Ingest is the only writer of the canonical store, and the projector is the only writer of the wallet store. Every reader opens read-only copies of those stores on the same filesystem. Each deployment builds its stores from its own node (or initializes a new `rocksdb` canonical writer via an [ADR-0024](../adrs/0024-verified-edge-snapshot-bootstrap.md) verified edge snapshot and follows from its own node). A `postgres` deployment runs one fenced ingest writer and stateless `light-wallet` readers on any number of hosts, such as Google Cloud Run or Cloudflare Containers + Hyperdrive ([Stateless readers on PostgreSQL](../runbooks/deploying.md#stateless-readers-on-postgresql)). [ADR-0004](../adrs/0004-storage-and-deployment-topologies.md) records both topologies.
 
-[Deploying Zinder](../runbooks/deploying.md#choose-a-deployment) lists the deployments and when to pick each. `deploy/release-images.json` lists the single released OCI image (`zinder`); the single release binary (`bin/zinder`) bundles all serving, indexing, and compatibility roles (`zinder-compat-cipherscan` included via `zinder serve --preset explorer` and `zinder run cipherscan`). The same binary and image carry both the `rocksdb` and `postgres` storage engines. Releases publish `bin/zinder` archives and `ghcr.io/zcashfoundation/zinder`; see [Deploying on a VM](../runbooks/deploying-on-a-vm.md) for host service setup.
+[Deploying Zinder](../runbooks/deploying.md#choose-a-deployment) lists the deployments and when to pick each. `deploy/release-images.json` lists the single released OCI image (`zinder`); the single release binary (`bin/zinder`) bundles all serving, indexing, and compatibility roles (`zinder-cipherscan` included via `zinder serve --preset explorer` and `zinder run cipherscan`). The same binary and image carry both the `rocksdb` and `postgres` storage engines. Releases publish `bin/zinder` archives and `ghcr.io/zcashfoundation/zinder`; see [Deploying on a VM](../runbooks/deploying-on-a-vm.md) for host service setup.
 
 ### More than one reader on a host
 
-You can run more than one `zinder-query` or `zinder-compat-lightwalletd` process over the same stores on one host. Each process needs its own `storage.secondary_path`, and its own `wallet.secondary_path` when it reads the wallet store, because a secondary's metadata directory belongs to one process. Each also needs its own listen and ops addresses. The shipped deployments run one of each. Every reader process runs on the host that holds the stores.
+You can run more than one `zinder-wallet-query` or `zinder-lightwalletd` process over the same stores on one host. Each process needs its own `storage.secondary_path`, and its own `wallet.secondary_path` when it reads the wallet store, because a secondary's metadata directory belongs to one process. Each also needs its own listen and ops addresses. The shipped deployments run one of each. Every reader process runs on the host that holds the stores.
 
 #### Route each wallet connection to one reader
 
@@ -174,7 +174,7 @@ When two calls of one wallet reach different readers, wallets report faults:
 | --- | --- |
 | A tip lower than the previous one, without a reorg, marks the server as behind (`ServerBehind`). | Vizor |
 | At a network upgrade's activation block, the branch ID in `GetLightdInfo` differs from the wallet's branch at a separately fetched `GetLatestBlock` height, and the fastest-server check rules the endpoint out. | ZODL Android |
-| The Ironwood probe asks `GetTreeState` for the height `GetLightdInfo` just reported. A reader that has not published that height waits up to `compat.tip_wait_ms` for it and fails if it does not arrive. | ZODL iOS |
+| The Ironwood probe asks `GetTreeState` for the height `GetLightdInfo` just reported. A reader that has not published that height waits up to `lightwalletd.tip_wait_ms` for it and fails if it does not arrive. | ZODL iOS |
 | `GetTreeState(start - 1)` and the first block of `GetBlockRange(start, …)` disagree on tree sizes or on which block they follow. | Zingo, Vizor, and Slipstream |
 | Answers that break block continuity count as a reorg. A scan allows five recoveries in a row and fails on the sixth. | Slipstream |
 | A polled tip steps back, and a sync can end at a tip the next reader does not serve yet. | Zingo |
@@ -183,7 +183,7 @@ Routing by connection removes disagreement between readers, not between publicat
 
 #### Short skew between readers
 
-`zinder-compat-lightwalletd` waits briefly for a height just past its tip, so a request for a block that a client learned from another reader does not fail while its own reader catches up. [Lightwalletd compatibility](../reference/lightwalletd-compatibility.md#waiting-for-a-height-just-past-the-tip) has the details and settings.
+`zinder-lightwalletd` waits briefly for a height just past its tip, so a request for a block that a client learned from another reader does not fail while its own reader catches up. [Lightwalletd compatibility](../reference/lightwalletd-compatibility.md#waiting-for-a-height-just-past-the-tip) has the details and settings.
 
 The wait covers only that request. It does not make the tip calls agree across readers, and `GetTransaction` can still miss a transaction that was just mined when the request reaches a reader that has not published its block.
 
@@ -194,4 +194,4 @@ The `zodl-ohttp` gateway is the lightwalletd client for every wallet behind it. 
 - One reader as `lwd_addr` gives every wallet behind the gateway one reader's answers, without redundancy.
 - To list several readers, set `lwd_endpoints` to a `host:port` whose host resolves to one address per reader, such as a headless service name with the readers' compat port, and keep `lwd_addr` as the logical name. The gateway resolves the name every 5 seconds, sends each call to one reader at random, skips a reader for 30 seconds after a failed attempt, and sends its one retry to a different reader.
 - The gateway's chain follower keeps its own tip when a reader answers below it on the same chain, and caches `GetLightdInfo` for that tip only from a reader at or above it. It keeps its leader lock through 15 such polls in a row, about 30 seconds, and hands it to another gateway process on the 16th, while readers on one host usually trail each other by about a second. `GetLatestBlock` is not cached, so a wallet's consecutive `GetLatestBlock` answers can still differ by a block for that second after each block.
-- The gateway hedges reads: a read with no response head after `lwd_hedge_delay_ms` also goes to a different reader, and the first answer wins. Set `lwd_hedge_delay_ms` below `compat.tip_wait_ms`, which is 3,000 ms by default. The gateway's default delay is half the call's deadline, 5 seconds for a unary call. A read that waits at a reader that has not published the block can then also reach one that has. The gateway does not hedge heavy calls, such as long block ranges, and caps hedges at about one in ten reads, so a hedge is not guaranteed.
+- The gateway hedges reads: a read with no response head after `lwd_hedge_delay_ms` also goes to a different reader, and the first answer wins. Set `lwd_hedge_delay_ms` below `lightwalletd.tip_wait_ms`, which is 3,000 ms by default. The gateway's default delay is half the call's deadline, 5 seconds for a unary call. A read that waits at a reader that has not published the block can then also reach one that has. The gateway does not hedge heavy calls, such as long block ranges, and caps hedges at about one in ten reads, so a hedge is not guaranteed.

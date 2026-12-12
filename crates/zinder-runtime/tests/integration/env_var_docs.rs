@@ -124,9 +124,9 @@ fn every_documented_env_var_name_is_accepted_by_zinder_config() -> Result<()> {
 #[test]
 fn compatibility_shutdown_timeouts_reject_zero_in_toml_and_environment() -> Result<()> {
     for field in ["grpc_drain_timeout_ms", "grpc_close_timeout_ms"] {
-        let path = format!("compat.{field}");
+        let path = format!("lightwalletd.{field}");
         let env_name = expected_env_var_name(&path);
-        let toml = format!("[compat]\n{field} = 0");
+        let toml = format!("[lightwalletd]\n{field} = 0");
         assert!(toml::from_str::<ZinderConfig>(&toml).is_err());
 
         let outcome = ConfigLoader::new()
@@ -158,7 +158,7 @@ fn expected_env_var_name(toml_path: &str) -> String {
 fn dummy_value_for(toml_path: &str) -> &'static str {
     match toml_path {
         "observability.otlp_endpoint" => "https://collector.internal:4317",
-        "observability.sampling_rate"
+        "observability.trace_sampling_rate"
         | "observability.wallet_rpc_log_sampling_rate"
         | "node.health.verification_progress_floor"
         | "node_fallbacks.<N>.health.verification_progress_floor" => "0.5",
@@ -166,8 +166,8 @@ fn dummy_value_for(toml_path: &str) -> &'static str {
         "ops.listen_addr"
         | "ingest_control.listen_addr"
         | "projector_control.listen_addr"
-        | "query.listen_addr"
-        | "compat.listen_addr"
+        | "wallet_query.listen_addr"
+        | "lightwalletd.listen_addr"
         | "explorer.listen_addr"
         | "cipherscan.listen_addr" => "127.0.0.1:9100",
         "security.allow_public_bind"
@@ -175,12 +175,12 @@ fn dummy_value_for(toml_path: &str) -> &'static str {
         | "ingest.tree_state_densification.enabled"
         | "ingest.tree_state_densification.during_construction"
         | "ingest.tree_state_verification.enabled"
-        | "query.trust_proxy_client_address"
-        | "compat.ping_very_insecure"
-        | "compat.public_status"
-        | "compat.grpc_reflection"
-        | "compat.trust_proxy_client_address"
-        | "explorer.trust_proxy_client_address" => "false",
+        | "wallet_query.trust_client_address_header"
+        | "lightwalletd.ping_very_insecure"
+        | "lightwalletd.public_status"
+        | "lightwalletd.grpc_reflection"
+        | "lightwalletd.trust_client_address_header"
+        | "explorer.trust_client_address_header" => "false",
         "storage.raw_blob_policy" => "none",
         "storage.engine" => "rocksdb",
         "storage.postgres.ssl_mode" => "verify-full",
@@ -191,8 +191,10 @@ fn dummy_value_for(toml_path: &str) -> &'static str {
         | "wallet.rocksdb.statistics_level" => "tickers",
         "ingest.tree_state_densification.selection" => "every-block",
         "ingest.run_overrides.coverage" => "explicit",
-        "deployment.profile" | "compat.serving" => "wallet",
-        "query.range_admission.client_key" | "compat.range_admission.client_key" => "connection",
+        "deployment.preset" => "wallet",
+        "wallet_query.range_admission.client_key" | "lightwalletd.range_admission.client_key" => {
+            "connection"
+        }
         path if path.ends_with(".method") => "none",
         path if path.ends_with(".cors_origins") => "https://wallet.example",
         path if path.ends_with(".grpc_web") => "false",
@@ -247,3 +249,107 @@ fn extract_block(doc: &str) -> Result<&str> {
         .0;
     Ok(block)
 }
+
+#[test]
+fn removed_keys_fail_with_their_replacements_in_toml_and_environment() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let file = dir.path().join("removed.toml");
+    for &(old, new) in REMOVED_SETTINGS {
+        std::fs::write(&file, format!("{old} = 'private-value'"))?;
+        let toml = ConfigLoader::new()
+            .with_file(Some(file.clone()))
+            .load::<ZinderConfig>();
+        let env = ConfigLoader::new()
+            .with_zinder_env_from_map([(expected_env_var_name(old), "private-value".to_owned())])?
+            .load::<ZinderConfig>();
+        for result in [toml, env] {
+            let Err(error) = result else {
+                return Err(eyre!("accepted {old}"));
+            };
+            let message = error.to_string();
+            assert!(message.contains(new), "{old}: {message}");
+            assert!(
+                message.contains(&expected_env_var_name(new)),
+                "{old}: {message}"
+            );
+            assert!(!message.contains("private-value"));
+        }
+    }
+    Ok(())
+}
+
+const REMOVED_SETTINGS: &[(&str, &str)] = &[
+    ("deployment.profile", "deployment.preset"),
+    ("compat.serving", "deployment.preset"),
+    ("lightwalletd.serving", "deployment.preset"),
+    ("query.listen_addr", "wallet_query.listen_addr"),
+    ("compat.listen_addr", "lightwalletd.listen_addr"),
+    (
+        "query.trust_proxy_client_address",
+        "wallet_query.trust_client_address_header",
+    ),
+    (
+        "compat.trust_proxy_client_address",
+        "lightwalletd.trust_client_address_header",
+    ),
+    (
+        "explorer.trust_proxy_client_address",
+        "explorer.trust_client_address_header",
+    ),
+    ("network", "network.name"),
+    ("node.auth.path", "node.auth.cookie_path"),
+    (
+        "node_fallbacks.1.auth.path",
+        "node_fallbacks.1.auth.cookie_path",
+    ),
+    (
+        "node.health.estimated_gap_floor_blocks",
+        "node.health.max_estimated_gap_blocks",
+    ),
+    ("node.request_timeout_secs", "node.request_timeout_seconds"),
+    (
+        "node.broadcast_timeout_secs",
+        "node.broadcast_timeout_seconds",
+    ),
+    ("ingest.source", "ingest.block_source"),
+    (
+        "ingest.construction.source_segment_max_blocks",
+        "ingest.construction.source_batch_max_blocks",
+    ),
+    (
+        "ingest.construction.source_segment_target_response_bytes",
+        "ingest.construction.source_batch_target_response_bytes",
+    ),
+    (
+        "observability.sampling_rate",
+        "observability.trace_sampling_rate",
+    ),
+    (
+        "retention.chain_event_retention_hours",
+        "retention.chain_event_hours",
+    ),
+    (
+        "retention.chain_event_retention_check_interval_ms",
+        "retention.chain_event_check_interval_ms",
+    ),
+    (
+        "retention.mempool_mined_retention_minutes",
+        "retention.mempool_mined_minutes",
+    ),
+    (
+        "retention.mempool_invalidated_retention_hours",
+        "retention.mempool_invalidated_hours",
+    ),
+    (
+        "retention.mempool_event_retention_check_interval_ms",
+        "retention.mempool_event_check_interval_ms",
+    ),
+    (
+        "retention.mempool_event_retention_max_events_per_step",
+        "retention.mempool_event_max_events_per_step",
+    ),
+    (
+        "retention.mempool_event_retention_max_encoded_bytes_per_step",
+        "retention.mempool_event_max_encoded_bytes_per_step",
+    ),
+];

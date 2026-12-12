@@ -6,7 +6,7 @@ Status: Accepted
 
 A wallet sync or explorer request often reads several artifacts for the same range of blocks. If a reorg or a new tip lands between those reads, one response could mix two different best chains. The client would then scan or display data that never existed together.
 
-Zinder also runs as separate processes. `zinder-ingest` writes the canonical store, `zinder-projector` writes the wallet store, and the query, compatibility, and Explorer runtimes read both. Those readers need fresh data without sharing an in-process RocksDB handle and without opening a second writer.
+Zinder also runs as separate processes. `zinder-ingest` writes the canonical store, `zinder-projector` writes the wallet store, and the wallet-query, lightwalletd, and Explorer runtimes read both. Those readers need fresh data without sharing an in-process RocksDB handle and without opening a second writer.
 
 ## Decision
 
@@ -69,6 +69,7 @@ A separate canonical writer can initialize from a publisher checkpoint after pri
 
 ## Revision history
 
+- 2026-12-12. The lightwalletd reader reports its service ID as `zinder-lightwalletd`.
 - 2026-12-12. Decisions 2, 4, and 5 separate schema compatibility from the wallet replay binding.
 
 - 2026-12-11. Decision 7 verifies a broadcast again when the served reader changes during verification, shares the node's own error with requests that waited on an inconclusive schedule check, and renews the kept schedule answer in the background after 30 seconds.

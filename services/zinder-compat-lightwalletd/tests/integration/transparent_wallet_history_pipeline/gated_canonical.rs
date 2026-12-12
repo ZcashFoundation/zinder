@@ -13,12 +13,14 @@ use zinder_core::{
     CanonicalHistoryBounds, ChainEpoch, CompactBlockArtifact, Network, SubtreeRootArtifact,
     SubtreeRootRange, TransactionId,
 };
-use zinder_query::{CanonicalReader, IndexedTransaction, RocksDbCanonicalReader, StorageReadError};
 use zinder_store::{
     BlockHashLookup, CanonicalActivationSchedule, CanonicalEventFence, ChainEventEnvelope,
     ChainEventStreamFamily, ChainEventStreamResume, EventStreamStartPosition, HeightOrder,
     RawBlobRetention, ServedTreeState, StreamCursorTokenV1, TreeStateLookup, TreeStateReplay,
     TreeStateReplayOutcome,
+};
+use zinder_wallet_query::{
+    CanonicalReader, IndexedTransaction, RocksDbCanonicalReader, StorageReadError,
 };
 
 pub(super) struct BatchGate {
@@ -127,7 +129,7 @@ impl CanonicalReader for GatedBatchCanonicalReader {
         &self,
         height: BlockHeight,
         selection: zinder_store::CompactBlockSpliceSelection,
-    ) -> Result<zinder_query::EncodedCompactBlockLookup, StorageReadError> {
+    ) -> Result<zinder_wallet_query::EncodedCompactBlockLookup, StorageReadError> {
         self.inner.encoded_compact_block_at(height, selection).await
     }
 
@@ -135,7 +137,7 @@ impl CanonicalReader for GatedBatchCanonicalReader {
         &self,
         block_hash: BlockHash,
         selection: zinder_store::CompactBlockSpliceSelection,
-    ) -> Result<zinder_query::EncodedCompactBlockLookup, StorageReadError> {
+    ) -> Result<zinder_wallet_query::EncodedCompactBlockLookup, StorageReadError> {
         self.inner
             .encoded_compact_block_by_hash(block_hash, selection)
             .await

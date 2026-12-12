@@ -5,7 +5,7 @@
 
 #[tokio::test]
 async fn explicit_args_run_print_config_in_process() -> eyre::Result<()> {
-    const BINARY: &str = "zinder-compat-lightwalletd";
+    const BINARY: &str = "zinder-lightwalletd";
     let exit = zinder_compat_lightwalletd::runtime::run_process_from_args(
         BINARY,
         [BINARY, "--print-config", "--network", "zcash-regtest"],

@@ -18,10 +18,6 @@ use zinder_core::{Network, RawTransactionBytes, TransactionId};
 use zinder_proto::compat::lightwalletd::{
     self, compact_tx_streamer_client::CompactTxStreamerClient,
 };
-use zinder_query::{
-    OrderedBroadcaster, RocksDbCanonicalReader, RocksDbWalletReader, WalletServingPairSlot,
-    WalletServingQuery, WalletServingReadPair,
-};
 use zinder_runtime::{
     ClientAddressSource, CorsOrigins, GrpcProxyProtocol, RangeAdmissionPolicy, Readiness,
     ReadinessState, RuntimeService, SupervisedRuntime, install_runtime_tracing_from_sources,
@@ -33,6 +29,10 @@ use zinder_testkit::{
         is_trace_export_child, regtest_transparent_address, run_with_trace_export,
     },
     sample_regtest_upgrade_activations,
+};
+use zinder_wallet_query::{
+    OrderedBroadcaster, RocksDbCanonicalReader, RocksDbWalletReader, WalletServingPairSlot,
+    WalletServingQuery, WalletServingReadPair,
 };
 
 use super::{
@@ -134,7 +134,7 @@ impl CapturedListener {
         };
         let runtime = server.runtime()?;
         let _entered = runtime.enter();
-        let supervision = SupervisedRuntime::new(RuntimeService::CompatLightwalletd);
+        let supervision = SupervisedRuntime::new(RuntimeService::Lightwalletd);
         let readiness = Readiness::new(ReadinessState::ready(Some(TIP)));
         let incoming = std::net::TcpListener::bind("127.0.0.1:0")?;
         incoming.set_nonblocking(true)?;
@@ -317,7 +317,8 @@ async fn records_no_client_address_beside_request_parameters(
     if !is_trace_export_child() {
         return run_with_trace_export(module_path!(), test).await;
     }
-    let (_tracing, _merged) = install_runtime_tracing_from_sources(RuntimeService::Query, None)?;
+    let (_tracing, _merged) =
+        install_runtime_tracing_from_sources(RuntimeService::WalletQuery, None)?;
     let listener = CapturedListener::start(origin).await?;
     let channel = OriginChannel::connect(listener.address, origin).await?;
     let mut wallet = CompactTxStreamerClient::new(channel.clone());

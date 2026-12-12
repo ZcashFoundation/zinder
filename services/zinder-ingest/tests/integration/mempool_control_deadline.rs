@@ -14,14 +14,14 @@ use zinder_proto::v1::{
     ops::ErrorReason,
     wallet::{self, wallet_query_server::WalletQuery as _},
 };
-use zinder_query::{
+use zinder_runtime::{ComposedReadiness, Readiness};
+use zinder_store::{EventStreamStartPosition, event_stream_start_message};
+use zinder_testkit::WalletServingStoreFixture;
+use zinder_wallet_query::{
     AdmittedIngestControl, RocksDbCanonicalReader, RocksDbWalletReader,
     WALLET_INGEST_CONTROL_REQUEST_TIMEOUT, WalletEndpointMetadata, WalletQueryGrpcAdapter,
     WalletServingPairSlot, WalletServingQuery, WalletServingReadPair,
 };
-use zinder_runtime::{ComposedReadiness, Readiness};
-use zinder_store::{EventStreamStartPosition, event_stream_start_message};
-use zinder_testkit::WalletServingStoreFixture;
 
 use super::canonical_follow::follower_fixture_at_its_node_tip;
 

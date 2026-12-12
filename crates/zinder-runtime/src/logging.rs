@@ -68,7 +68,7 @@ pub enum TracingSubscriberError {
     ConfigLoad,
     /// The merged observability settings failed validation.
     #[error(
-        "invalid observability configuration. Check observability.otlp_endpoint, observability.sampling_rate, and observability.wallet_rpc_log_sampling_rate"
+        "invalid observability configuration. Check observability.otlp_endpoint, observability.trace_sampling_rate, and observability.wallet_rpc_log_sampling_rate"
     )]
     ObservabilityConfig,
     /// The OTLP gRPC exporter could not be initialized.
@@ -121,7 +121,7 @@ pub fn install_runtime_tracing_from_sources(
         .deserialize()
         .map_err(|_| TracingSubscriberError::ObservabilityConfig)?;
     set_wallet_rpc_log_sampling_rate(config.observability.wallet_rpc_log_sampling_rate());
-    let provider = trace_provider(service.binary_name(), &config.observability)?;
+    let provider = trace_provider(service.service_name(), &config.observability)?;
     if let Some(provider) = provider.as_ref() {
         tracing_subscriber::registry()
             .with(
@@ -214,7 +214,7 @@ fn trace_provider(
                 .build(),
         )
         .build();
-    let rate = observability.sampling_rate.unwrap_or_default();
+    let rate = observability.trace_sampling_rate.unwrap_or_default();
     let sampler = Sampler::ParentBased(Box::new(Sampler::TraceIdRatioBased(rate)));
     let resource = Resource::builder_empty()
         .with_service_name(service_name)
@@ -573,11 +573,11 @@ mod export_tests {
         // This test has no Tokio runtime. Even a lazy tonic channel requires one.
         let config: ProcessObservability = ConfigLoader::new()
             .with_zinder_env_from_map([(
-                "ZINDER_OBSERVABILITY__SAMPLING_RATE".to_owned(),
+                "ZINDER_OBSERVABILITY__TRACE_SAMPLING_RATE".to_owned(),
                 "1".to_owned(),
             )])?
             .load()?;
-        assert!(trace_provider("zinder-query", &config.observability)?.is_none());
+        assert!(trace_provider("zinder-wallet-query", &config.observability)?.is_none());
         Ok(())
     }
 
@@ -593,8 +593,8 @@ mod export_tests {
             r#"otlp_endpoint = "https://test:private-token@collector.internal:4317""#,
             r#"otlp_endpoint = "http://collector.internal/private-token""#,
             r#"otlp_endpoint = "http://collector.internal?token=private-token""#,
-            "sampling_rate = 1.01",
-            "sampling_rate = nan",
+            "trace_sampling_rate = 1.01",
+            "trace_sampling_rate = nan",
             "wallet_rpc_log_sampling_rate = -0.1",
             "wallet_rpc_log_sampling_rate = nan",
         ] {
@@ -680,7 +680,7 @@ mod export_tests {
             wallet_span,
             &[
                 ("rpc.system", "grpc"),
-                ("rpc.service", "wallet_query"),
+                ("rpc.service", "wallet-query"),
                 ("rpc.method", "ServerInfo"),
             ],
         );
@@ -708,11 +708,13 @@ mod export_tests {
         std::fs::write(
             config_file.path(),
             format!(
-                "[observability]\notlp_endpoint = \"http://{collector_addr}\"\nsampling_rate = 1.0\n"
+                "[observability]\notlp_endpoint = \"http://{collector_addr}\"\ntrace_sampling_rate = 1.0\n"
             ),
         )?;
-        let (tracing, _merged) =
-            install_runtime_tracing_from_sources(RuntimeService::Query, Some(config_file.path()))?;
+        let (tracing, _merged) = install_runtime_tracing_from_sources(
+            RuntimeService::WalletQuery,
+            Some(config_file.path()),
+        )?;
         let control_listener = TcpListener::bind("127.0.0.1:0").await?;
         let control_addr = control_listener.local_addr()?;
         let control = tokio::spawn(

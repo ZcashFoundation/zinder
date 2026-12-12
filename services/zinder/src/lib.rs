@@ -10,7 +10,7 @@ pub mod supervisor;
 use std::{ffi::OsString, process::ExitCode};
 
 use clap::Parser;
-use cli::{Cli, Command, ConfigAction, ServiceRole};
+use cli::{Cli, Command, ConfigAction, RuntimeService};
 use config::{ConfigScope, SupervisionPlan, render_combined_redacted_toml};
 use zinder_runtime::{TracingSubscriberError, install_tracing_subscriber};
 
@@ -93,34 +93,35 @@ async fn run_single_role(args: cli::RunArgs) -> ExitCode {
             .chain(args.args)
             .collect();
     match args.role {
-        ServiceRole::Ingest => {
-            zinder_ingest::runtime::run_process_from_args(args.role.binary_name(), forwarded).await
+        RuntimeService::Ingest => {
+            zinder_ingest::runtime::run_process_from_args(args.role.service_name(), forwarded).await
         }
-        ServiceRole::Projector => {
-            zinder_projector::runtime::run_process_from_args(args.role.binary_name(), forwarded)
+        RuntimeService::Projector => {
+            zinder_projector::runtime::run_process_from_args(args.role.service_name(), forwarded)
                 .await
         }
-        ServiceRole::Materializer => {
-            zinder_materializer::runtime::run_process_from_args(args.role.binary_name(), forwarded)
+        RuntimeService::Materializer => {
+            zinder_materializer::runtime::run_process_from_args(args.role.service_name(), forwarded)
                 .await
         }
-        ServiceRole::Query => {
-            zinder_query::runtime::run_process_from_args(args.role.binary_name(), forwarded).await
+        RuntimeService::WalletQuery => {
+            zinder_wallet_query::runtime::run_process_from_args(args.role.service_name(), forwarded)
+                .await
         }
-        ServiceRole::Lightwalletd => {
+        RuntimeService::Lightwalletd => {
             zinder_compat_lightwalletd::runtime::run_process_from_args(
-                args.role.binary_name(),
+                args.role.service_name(),
                 forwarded,
             )
             .await
         }
-        ServiceRole::Explorer => {
-            zinder_explorer::runtime::run_process_from_args(args.role.binary_name(), forwarded)
+        RuntimeService::Explorer => {
+            zinder_explorer::runtime::run_process_from_args(args.role.service_name(), forwarded)
                 .await
         }
-        ServiceRole::Cipherscan => {
+        RuntimeService::Cipherscan => {
             zinder_compat_cipherscan::runtime::run_process_from_args(
-                args.role.binary_name(),
+                args.role.service_name(),
                 forwarded,
             )
             .await

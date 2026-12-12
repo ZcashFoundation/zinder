@@ -1206,7 +1206,7 @@ async fn read_intrinsic_value_balances_at_heights(
     while let Some(next_facts) = stream.next().await {
         let (requested_height, maybe_facts) = match next_facts {
             Ok(pair) => pair,
-            Err(zinder_query::StorageReadError::ReaderInvalidated { .. }) => {
+            Err(zinder_wallet_query::StorageReadError::ReaderInvalidated { .. }) => {
                 return Ok(HashMap::new());
             }
             Err(error) => return Err(internal_storage_error(error)),

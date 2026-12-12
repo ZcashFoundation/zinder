@@ -30,7 +30,7 @@ https://{$DEPLOY_COMPAT_PUBLIC_FQDN}:443 {
 
 		# Name the wallet's own connection, so that Zinder's receive limit
 		# tells wallets apart over Caddy's pooled upstream connections. Set
-		# ZINDER_COMPAT__TRUST_PROXY_CLIENT_ADDRESS=true on Zinder to use it.
+		# ZINDER_LIGHTWALLETD__TRUST_CLIENT_ADDRESS_HEADER=true on Zinder to use it.
 		reverse_proxy h2c://127.0.0.1:{$DEPLOY_COMPAT_HOST_PORT} {
 			header_up X-Zinder-Client-Address {http.request.remote}
 		}

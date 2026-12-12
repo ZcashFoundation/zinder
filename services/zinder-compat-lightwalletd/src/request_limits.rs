@@ -18,7 +18,7 @@ const MAX_ADDRESS_UTXOS_ADDRESSES: usize = 10_000;
 const BALANCE_ADDRESSES: RepeatedFieldLimit = RepeatedFieldLimit::length_delimited(
     "addresses",
     &[1],
-    2 * u32_to_usize(zinder_query::MAX_TRANSPARENT_ADDRESS_BALANCE_ADDRESSES),
+    2 * u32_to_usize(zinder_wallet_query::MAX_TRANSPARENT_ADDRESS_BALANCE_ADDRESSES),
 );
 const UTXO_ADDRESSES: RepeatedFieldLimit =
     RepeatedFieldLimit::length_delimited("addresses", &[1], MAX_ADDRESS_UTXOS_ADDRESSES);

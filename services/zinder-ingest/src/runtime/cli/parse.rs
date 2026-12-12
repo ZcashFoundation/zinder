@@ -2,15 +2,15 @@
 
 use zinder_runtime::ConfigError;
 
-use crate::{IngestError, NodeSourceKind};
+use crate::{BlockSourceKind, IngestError};
 
-/// Parses the public `ingest.source` configuration name.
-pub(crate) fn parse_node_source(node_source: &str) -> Result<NodeSourceKind, IngestError> {
-    match node_source {
-        "zebra-json-rpc" => Ok(NodeSourceKind::ZebraJsonRpc),
-        "zebra-indexer-grpc" => Ok(NodeSourceKind::ZebraIndexerGrpc),
-        _ => Err(IngestError::UnknownNodeSource {
-            node_source: node_source.to_owned(),
+/// Parses the public `ingest.block_source` configuration name.
+pub(crate) fn parse_block_source(block_source: &str) -> Result<BlockSourceKind, IngestError> {
+    match block_source {
+        "json-rpc" => Ok(BlockSourceKind::JsonRpc),
+        "indexer-grpc" => Ok(BlockSourceKind::IndexerGrpc),
+        _ => Err(IngestError::UnknownBlockSource {
+            block_source: block_source.to_owned(),
         }),
     }
 }

@@ -560,11 +560,11 @@ pub struct StorageLifecycleResourceLimits {
     pub request_timeout_seconds: u64,
     /// Maximum accepted source response body.
     pub max_response_bytes: u64,
-    /// Adaptive target for one source segment response.
-    pub source_segment_target_response_bytes: u64,
-    /// Maximum blocks requested in one source segment.
-    pub source_segment_max_blocks: u32,
-    /// Maximum concurrent source segment requests.
+    /// Adaptive target for one source batch response.
+    pub source_batch_target_response_bytes: u64,
+    /// Maximum blocks requested in one source batch.
+    pub source_batch_max_blocks: u32,
+    /// Maximum concurrent source batch requests.
     pub source_fetch_max_in_flight_requests: u32,
     /// Aggregate in-flight source response watermark.
     pub source_fetch_max_in_flight_bytes: u64,
@@ -3219,7 +3219,7 @@ impl RocksDbStorageLifecycleReport {
             self.source.family,
             self.source.fixture_manifest_sha256.as_deref(),
         ) {
-            ("zebra-json-rpc", None) => false,
+            ("json-rpc", None) => false,
             ("canonical-fixture", Some(digest)) if is_lowercase_sha256(digest) => true,
             _ => {
                 return Err(BenchError::report_format(
@@ -3853,7 +3853,7 @@ mod tests {
                 target_arch: "x86_64",
             },
             source: super::StorageLifecycleSourceSummary {
-                family: "zebra-json-rpc",
+                family: "json-rpc",
                 network: "zcash-testnet".to_owned(),
                 network_upgrade_activation_count: 11,
                 network_upgrade_activations_fingerprint_version: 1,
@@ -3876,8 +3876,8 @@ mod tests {
             resource_limits: super::StorageLifecycleResourceLimits {
                 request_timeout_seconds: 30,
                 max_response_bytes: 64 * 1024 * 1024,
-                source_segment_target_response_bytes: 32 * 1024 * 1024,
-                source_segment_max_blocks: 64,
+                source_batch_target_response_bytes: 32 * 1024 * 1024,
+                source_batch_max_blocks: 64,
                 source_fetch_max_in_flight_requests: 12,
                 source_fetch_max_in_flight_bytes: 160 * 1024 * 1024,
                 block_prepare_concurrency: 10,

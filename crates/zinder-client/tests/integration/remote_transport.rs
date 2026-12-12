@@ -223,7 +223,9 @@ async fn served_view_change_reports_an_unsent_broadcast_without_resending_it() -
     let broadcasts = Arc::new(AtomicUsize::new(0));
     let (index, server) = scripted_retry_endpoint(
         RemoteClientOptions::default().with_read_retries(),
-        zinder_query::status_from_query_error(&zinder_query::QueryError::ServedViewChanged),
+        zinder_wallet_query::status_from_query_error(
+            &zinder_wallet_query::QueryError::ServedViewChanged,
+        ),
         Arc::clone(&broadcasts),
         usize::MAX,
     )

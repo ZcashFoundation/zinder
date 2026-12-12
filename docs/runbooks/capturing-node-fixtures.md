@@ -140,7 +140,7 @@ lists the version group and refusal rules.
    ```bash
    cargo nextest run --profile=ci \
      -p zinder-testkit -p zinder-source -p zinder-core -p zinder-ingest \
-     -p zinder-query -p zinder-explorer -p zinder-materializer \
+     -p zinder-wallet-query -p zinder-explorer -p zinder-materializer \
      -p zinder-compat-cipherscan -p zinder-client
    ```
 

@@ -61,7 +61,7 @@ enum RpcShape {
 impl WalletRpcMetricsLayer {
     pub(super) fn label(self) -> &'static str {
         match self {
-            Self::WalletQuery => "wallet_query",
+            Self::WalletQuery => "wallet-query",
             Self::Lightwalletd => "lightwalletd",
         }
     }

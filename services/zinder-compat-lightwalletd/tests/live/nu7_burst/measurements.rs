@@ -11,7 +11,7 @@ use metrics::{
     Counter, Gauge, GaugeFn, Histogram, Key, KeyName, Metadata, Recorder, SharedString, Unit,
 };
 use parking_lot::Mutex;
-use zinder_query::BROADCAST_BYTE_BUDGET;
+use zinder_wallet_query::BROADCAST_BYTE_BUDGET;
 
 use super::SendSample;
 
@@ -105,7 +105,7 @@ impl Recorder for BurstMetrics {
 
     fn register_counter(&self, key: &Key, _: &Metadata<'_>) -> Counter {
         match key.name() {
-            "zinder_query_broadcast_budget_refusals_total" => {
+            "zinder_wallet_query_broadcast_budget_refusals_total" => {
                 Counter::from_arc(self.refusals.clone())
             }
             "zinder_grpc_request_receive_refusals_total"
@@ -127,7 +127,7 @@ impl Recorder for BurstMetrics {
     }
 
     fn register_gauge(&self, key: &Key, _: &Metadata<'_>) -> Gauge {
-        if key.name() == "zinder_query_broadcast_in_flight_bytes" {
+        if key.name() == "zinder_wallet_query_broadcast_in_flight_bytes" {
             Gauge::from_arc(self.bytes.clone())
         } else {
             Gauge::noop()

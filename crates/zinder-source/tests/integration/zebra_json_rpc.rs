@@ -23,7 +23,7 @@ use zinder_core::{
 use zinder_source::{
     CookieSource, JsonRpcMempoolSource, MempoolSource, NodeAuth, NodeCapability, NodeHealthConfig,
     NodeSource, NodeStorageMode, SourceError, SourceFailureClass, TransactionBroadcaster,
-    UPSTREAM_HEALTH_REASON_ESTIMATED_GAP_ABOVE_FLOOR,
+    UPSTREAM_HEALTH_REASON_ESTIMATED_GAP_EXCEEDED,
     UPSTREAM_HEALTH_REASON_VERIFICATION_PROGRESS_BELOW_FLOOR,
     UPSTREAM_HEALTH_SOURCE_VERIFICATION_PROGRESS_FALLBACK, ZebraJsonRpcSource,
     decode_rpc_block_hash,
@@ -2741,12 +2741,12 @@ async fn poll_upstream_health_treats_regtest_tip_observation_as_ready() -> eyre:
 }
 
 #[tokio::test]
-async fn poll_upstream_health_flags_estimated_gap_when_progress_is_above_floor() -> eyre::Result<()>
+async fn poll_upstream_health_rejects_one_block_over_the_maximum_estimated_gap() -> eyre::Result<()>
 {
     let server =
         JsonRpcTestServer::start([method("getblockchaininfo").reply(RpcReply::result(json!({
             "blocks": 100,
-            "estimatedheight": 200,
+            "estimatedheight": 111,
             "verificationprogress": 0.9995,
             "valuePools": [],
             "upgrades": {},
@@ -2757,20 +2757,19 @@ async fn poll_upstream_health_flags_estimated_gap_when_progress_is_above_floor()
     assert!(!snapshot.ready_for_queries);
     assert_eq!(
         snapshot.reason.as_ref(),
-        UPSTREAM_HEALTH_REASON_ESTIMATED_GAP_ABOVE_FLOOR
+        UPSTREAM_HEALTH_REASON_ESTIMATED_GAP_EXCEEDED
     );
     assert_eq!(snapshot.upstream_committed_height, Some(100));
-    assert_eq!(snapshot.upstream_estimated_height, Some(200));
+    assert_eq!(snapshot.upstream_estimated_height, Some(111));
     Ok(())
 }
 
 #[tokio::test]
-async fn poll_upstream_health_reports_ready_when_progress_and_gap_within_floors() -> eyre::Result<()>
-{
+async fn poll_upstream_health_accepts_the_maximum_estimated_gap() -> eyre::Result<()> {
     let server =
         JsonRpcTestServer::start([method("getblockchaininfo").reply(RpcReply::result(json!({
             "blocks": 2_500_000,
-            "estimatedheight": 2_500_005,
+            "estimatedheight": 2_500_010,
             "verificationprogress": 0.9999,
             "valuePools": [],
             "upgrades": {},
@@ -2784,7 +2783,7 @@ async fn poll_upstream_health_reports_ready_when_progress_and_gap_within_floors(
         UPSTREAM_HEALTH_SOURCE_VERIFICATION_PROGRESS_FALLBACK
     );
     assert_eq!(snapshot.upstream_committed_height, Some(2_500_000));
-    assert_eq!(snapshot.upstream_estimated_height, Some(2_500_005));
+    assert_eq!(snapshot.upstream_estimated_height, Some(2_500_010));
     Ok(())
 }
 

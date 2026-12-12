@@ -13,7 +13,7 @@ use std::{
 use sha2::{Digest, Sha256};
 use zinder_core::{BlockHash, BlockHeight, BlockHeightRange, BlockId};
 use zinder_proto::compat::lightwalletd::{EncodedBlock, EncodedBlockBatcher};
-use zinder_segments::shielded::{
+use zinder_segment_format::shielded::{
     ExpectedShieldedBlock,
     format::{
         FRAME_PREFIX_LEN, HEADER_LEN, ROW_INDEX_ENTRY_LEN, TRAILER_LEN, decode_frame_prefix,
@@ -56,15 +56,15 @@ pub struct SettledShieldedSegmentOpenOptions {
 }
 
 /// Host-bound settled shielded segment index retaining `fs-verity` metadata
-/// around the portable [`zinder_segments::SettledShieldedSegmentIndex`].
+/// around the portable [`zinder_segment_format::SettledShieldedSegmentIndex`].
 pub struct SettledShieldedSegmentIndex {
-    inner: zinder_segments::SettledShieldedSegmentIndex,
+    inner: zinder_segment_format::SettledShieldedSegmentIndex,
     fs_verity_sha256: Option<[u8; 32]>,
     kernel_verified: bool,
 }
 
 impl Deref for SettledShieldedSegmentIndex {
-    type Target = zinder_segments::SettledShieldedSegmentIndex;
+    type Target = zinder_segment_format::SettledShieldedSegmentIndex;
 
     fn deref(&self) -> &Self::Target {
         &self.inner
@@ -86,13 +86,14 @@ impl SettledShieldedSegmentIndex {
         total_len: u64,
         kernel_verified: bool,
     ) -> Result<Self, SettledShieldedSegmentError> {
-        let inner = zinder_segments::SettledShieldedSegmentIndex::decode_index_with_integrity(
-            header_bytes,
-            index_and_trailer,
-            &expected.as_portable(),
-            total_len,
-            index_page_integrity(kernel_verified),
-        )?;
+        let inner =
+            zinder_segment_format::SettledShieldedSegmentIndex::decode_index_with_integrity(
+                header_bytes,
+                index_and_trailer,
+                &expected.as_portable(),
+                total_len,
+                index_page_integrity(kernel_verified),
+            )?;
         Ok(Self {
             inner,
             fs_verity_sha256: expected.fs_verity_sha256,
@@ -100,9 +101,9 @@ impl SettledShieldedSegmentIndex {
         })
     }
 
-    /// Returns the underlying portable [`zinder_segments::SettledShieldedSegmentIndex`].
+    /// Returns the underlying portable [`zinder_segment_format::SettledShieldedSegmentIndex`].
     #[must_use]
-    pub const fn as_portable(&self) -> &zinder_segments::SettledShieldedSegmentIndex {
+    pub const fn as_portable(&self) -> &zinder_segment_format::SettledShieldedSegmentIndex {
         &self.inner
     }
 

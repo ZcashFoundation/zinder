@@ -4,12 +4,12 @@ Zinder ships as a single non-root distroless OCI image (`ghcr.io/zcashfoundation
 
 ## Presets and modes
 
-Pass `--preset <preset>` (`light-wallet`, `wallet` default, or `explorer`) or set `ZINDER_DEPLOYMENT__PROFILE`:
+Pass `--preset <preset>` (`light-wallet`, `wallet` default, or `explorer`) or set `ZINDER_DEPLOYMENT__PRESET`:
 
 | Preset | Roles started | Ports |
 | --- | --- | --- |
 | `light-wallet` | `ingest`, `lightwalletd` | `9067` (lightwalletd), `9105`/`9108` (ops) |
-| `wallet` | `ingest`, `projector`, `query`, `lightwalletd` | `9067` (lightwalletd), `9102` (query), `9105`/`9108` (ops) |
+| `wallet` | `ingest`, `projector`, `wallet-query`, `lightwalletd` | `9067` (lightwalletd), `9102` (query), `9105`/`9108` (ops) |
 | `explorer` | `wallet` roles + `materializer`, `explorer`, `cipherscan` | `9067`, `9068` (explorer), `9070` (cipherscan), `9102`, `9105`/`9108` |
 
 Single-container deployments run `zinder serve --preset <preset>` (writer + readers supervised together). Two-container Compose deployments split writer lock ownership (`zinder index`) from readers (`zinder serve --readers-only`) over one shared `data` volume. `--readers-only` skips the writer roles: `ingest`, `projector`, and, under `explorer`, `materializer`.
@@ -19,7 +19,7 @@ With `storage.engine = "postgres"`, one `zinder index` writer and any number of 
 ## Personal-node Compose
 
 [personal/compose.yaml](personal/compose.yaml) runs a bundled archive Zebra node
-alongside `zinder serve` with `ZINDER_DEPLOYMENT__PROFILE=light-wallet`. It
+alongside `zinder serve` with `ZINDER_DEPLOYMENT__PRESET=light-wallet`. It
 limits Zinder to 8 GiB by default, gives Zinder one persistent volume, and
 publishes wallet and ops ports on host loopback. Download
 `zinder-personal-compose.yaml` from the release, or
@@ -62,7 +62,7 @@ The [Tor overlay](docker-compose.tor.yml) adds a Tor v3 sidecar on the shared Zi
 
 ## Kubernetes
 
-Create the `zinder-node-cookie` `Secret` before you apply [kubernetes/statefulset.yaml](kubernetes/statefulset.yaml) ([Deploy on Kubernetes](../docs/runbooks/deploying-single-volume.md#deploy-on-kubernetes-statefulset)). The manifest includes a `zinder-config` `ConfigMap` (`ZINDER_DEPLOYMENT__PROFILE=wallet`) and runs `zinder serve` in a single non-root `StatefulSet` (`UID 10001`, `fsGroup: 10001`, read-only root filesystem, ReadWriteOnce PVC at `/var/lib/zinder`, `startupProbe` and `livenessProbe` on `/healthz`, `readinessProbe` on `/readyz`).
+Create the `zinder-node-cookie` `Secret` before you apply [kubernetes/statefulset.yaml](kubernetes/statefulset.yaml) ([Deploy on Kubernetes](../docs/runbooks/deploying-single-volume.md#deploy-on-kubernetes-statefulset)). The manifest includes a `zinder-config` `ConfigMap` (`ZINDER_DEPLOYMENT__PRESET=wallet`) and runs `zinder serve` in a single non-root `StatefulSet` (`UID 10001`, `fsGroup: 10001`, read-only root filesystem, ReadWriteOnce PVC at `/var/lib/zinder`, `startupProbe` and `livenessProbe` on `/healthz`, `readinessProbe` on `/readyz`).
 
 ## Systemd
 

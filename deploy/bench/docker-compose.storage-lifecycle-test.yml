@@ -84,10 +84,10 @@ services:
     command:
       - rocksdb-storage-lifecycle
       - --network
-      - ${ZINDER_NETWORK:-zcash-testnet}
-      - --json-rpc-addr
+      - ${ZINDER_NETWORK__NAME:-zcash-testnet}
+      - --node-json-rpc-addr
       - ${ZINDER_NODE_JSON_RPC_ADDR:-http://zebra:18232}
-      - --node-auth-cookie
+      - --node-auth-cookie-path
       - /var/run/zebra-auth/.cookie
       - --canonical-store
       - /var/lib/zinder/canonical-state/canonical
@@ -95,9 +95,9 @@ services:
       - /var/lib/zinder/wallet-state/wallet
       - --tip-height
       - ${ZINDER_STORAGE_LIFECYCLE_TIP_HEIGHT:?set the fixed source tip height}
-      - --request-timeout-secs
-      - ${ZINDER_NODE_REQUEST_TIMEOUT_SECS:-30}
-      - --max-response-bytes
+      - --node-request-timeout-seconds
+      - ${ZINDER_NODE_REQUEST_TIMEOUT_SECONDS:-30}
+      - --node-max-response-bytes
       - ${ZINDER_NODE_MAX_RESPONSE_BYTES:-67108864}
       - --supported-reorg-depth
       - ${ZINDER_SUPPORTED_REORG_DEPTH:-1000}

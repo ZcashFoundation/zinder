@@ -30,15 +30,15 @@ use zinder_proto::v1::explorer::{
 };
 use zinder_proto::v1::ops::UpgradeNotDecodableDetail;
 use zinder_proto::v1::wallet::{VisibleTipBlockRequest, wallet_query_client::WalletQueryClient};
-use zinder_query::{
-    RocksDbCanonicalReader, RocksDbWalletReader, WalletServingPairSlot, WalletServingReadPair,
-};
 use zinder_runtime::{
     AuthenticatedChannel, ComposedReadiness, Readiness, ReadinessCause, ReadinessInput,
     ReadinessState, TrafficReadinessInterceptor, connect_zinder_grpc, follow_wallet_upgrade_hold,
     not_ready_status,
 };
 use zinder_testkit::IngestControlFixture;
+use zinder_wallet_query::{
+    RocksDbCanonicalReader, RocksDbWalletReader, WalletServingPairSlot, WalletServingReadPair,
+};
 
 use super::{
     ChainFixtureBundle, ServerHandle, serve_wallet_slot_with_traffic_readiness,

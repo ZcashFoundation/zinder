@@ -27,7 +27,7 @@ async fn fallback_health_config_applies_with_an_absent_or_failed_ready_endpoint(
     std::fs::write(
         &path,
         format!(
-            "[node]\njson_rpc_addr = \"{}\"\n[node.health]\nverification_progress_floor = 0.995\nestimated_gap_floor_blocks = 14\n",
+            "[node]\njson_rpc_addr = \"{}\"\n[node.health]\nverification_progress_floor = 0.995\nmax_estimated_gap_blocks = 14\n",
             rpc.url(),
         ),
     )?;
@@ -62,7 +62,7 @@ async fn fallback_health_config_applies_with_an_absent_or_failed_ready_endpoint(
 
         let printed = toml::Value::try_from(NodeSection::from_resolved(&target))?;
         let health = &printed["health"];
-        assert_eq!(health["estimated_gap_floor_blocks"].as_integer(), Some(14));
+        assert_eq!(health["max_estimated_gap_blocks"].as_integer(), Some(14));
         assert_eq!(
             health["verification_progress_floor"].as_float(),
             Some(0.995)

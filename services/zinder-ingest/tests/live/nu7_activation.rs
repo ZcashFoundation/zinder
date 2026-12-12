@@ -19,7 +19,7 @@
 //! Throughout, the test reads the `GetStandardFee` fee through both serving
 //! modes below NU7, at the last pre-NU7 block, at the first NU7 block, and
 //! after it. Light-wallet serving forwards one node's `getstandardfee`
-//! answer, so the test reads it from the node source; wallet serving forwards
+//! answer, so the test reads it from the block source; wallet serving forwards
 //! it through a verified broadcaster over a constructed serving pair. Each
 //! answer must equal the node's own reply at the same tip and follow the
 //! Revision 2 schedule for the next block, with one recorded divergence (see
@@ -30,11 +30,11 @@
 //! `scripts/mine-live-regtest.sh` checks that a node with
 //! `generatetoaddress` put notes in all three.
 //!
-//! When `ZINDER_TEST_QUERY_GRPC_ADDR` names a running `zinder-query`, every
+//! When `ZINDER_TEST_WALLET_QUERY_GRPC_ADDR` names a running `zinder-wallet-query`, every
 //! broadcast goes through the public `zinder-client` remote chain index, so
 //! the typed rejection is checked across the native wire boundary. Otherwise
 //! the test broadcasts through the same Zebra JSON-RPC broadcaster that
-//! `zinder-query` composes.
+//! `zinder-wallet-query` composes.
 //!
 //! A chain that already reached NU7 cannot exercise the crossing, so the test
 //! logs and returns. CI runs it alone, before the rest of the live suite.
@@ -58,13 +58,15 @@ use zinder_core::{
         decode_rpc_transaction_id_hex, encode_rpc_block_hash_hex, encode_rpc_transaction_id_hex,
     },
 };
-use zinder_query::{OrderedBroadcaster, TransactionStatus, WalletQueryApi, WalletServingQuery};
 use zinder_source::{TransactionBroadcaster as _, ZebraJsonRpcSource};
 use zinder_testkit::live::{LiveTestEnv, init, optional_env, require_live_for};
 use zinder_testkit::standard_fee::{RegtestStandardFee, classify_regtest_standard_fee};
 use zinder_testkit::{
     P2pkhSpendArgs, TRANSPARENT_BROADCAST_TEST_SEED, TransparentAddress, TransparentTestKey,
     WalletServingStoreFixture, ZIP317_FEE_ONE_IN_ONE_OUT_ZATS, local_network_from_activations,
+};
+use zinder_wallet_query::{
+    OrderedBroadcaster, TransactionStatus, WalletQueryApi, WalletServingQuery,
 };
 
 use crate::common::{
@@ -80,7 +82,7 @@ const COINBASE_MATURITY_BLOCKS: u32 = 100;
 /// Expiry headroom for the version-4 spend, so the node rejects it for its
 /// version rather than for expiry.
 const VERSION_4_EXPIRY_HEADROOM_BLOCKS: u32 = 100;
-const QUERY_ENDPOINT_ENV: &str = "ZINDER_TEST_QUERY_GRPC_ADDR";
+const QUERY_ENDPOINT_ENV: &str = "ZINDER_TEST_WALLET_QUERY_GRPC_ADDR";
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "live test; see CLAUDE.md §Live Node Tests"]
@@ -178,7 +180,7 @@ async fn funded_spends_cross_nu7_and_version_4_is_rejected_after_it() -> Result<
 ///
 /// `served` supplies wallet serving, whose query forwards through a verified
 /// broadcaster. Light-wallet serving forwards one node's answer, so the test
-/// reads it from the node source. Neither read crosses the gRPC adapter,
+/// reads it from the block source. Neither read crosses the gRPC adapter,
 /// which `light_wallet::methods_match_wallet_serving_at_the_same_fence`
 /// covers on a chain past NU7.
 async fn assert_standard_fee(
@@ -239,9 +241,9 @@ async fn node_standard_fee(env: &LiveTestEnv) -> Result<StandardFee> {
 
 /// Where the test submits transactions.
 enum Broadcaster {
-    /// The Zebra JSON-RPC broadcaster that `zinder-query` composes.
+    /// The Zebra JSON-RPC broadcaster that `zinder-wallet-query` composes.
     Node(Box<ZebraJsonRpcSource>),
-    /// A running `zinder-query`, reached through the public client.
+    /// A running `zinder-wallet-query`, reached through the public client.
     Query(Box<RemoteChainIndex>),
 }
 
@@ -254,7 +256,7 @@ impl Broadcaster {
             target: "zinder::live",
             event = "nu7_broadcast_through_query",
             %endpoint,
-            "broadcasting through the running zinder-query"
+            "broadcasting through the running zinder-wallet-query"
         );
         Ok(Self::Query(Box::new(RemoteChainIndex::connect(
             RemoteOpenOptions { endpoint, network },

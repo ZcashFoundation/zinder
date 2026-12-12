@@ -4,8 +4,8 @@ use tonic::transport::Channel;
 use zinder_core::wire::{
     encode_internal_block_hash, encode_internal_transaction_id, parse_post_quantum_lookup,
 };
-use zinder_query::WalletQueryApi as _;
 use zinder_testkit::{NU8_ACTIVATION_HEIGHT, Nu8AddressAnswer, Nu8ChainState, Nu8RegtestChain};
+use zinder_wallet_query::WalletQueryApi as _;
 
 use super::*;
 

@@ -25,22 +25,21 @@ use crate::recovery_archive::{
 };
 
 use super::{
-    Cli,
     config::{ProjectorConfigOverrides, load_backup_config},
     projector_control::{CaptureReceiptError, read_capture_receipt},
 };
 
-/// Recovery subcommands (`backup`, `verify`, `restore`) for coherent wallet backups.
+/// Recovery subcommands (`create`, `verify`, `restore`) for coherent wallet backups.
 #[derive(Debug, Subcommand)]
 pub enum RecoveryCommand {
     /// Capture both stores through the running projector and seal a private backup.
-    Backup {
+    Create {
         /// Absolute path to the archive directory.
         ///
         /// The basename identifies this capture on retry. Use 1-64 lowercase ASCII
         /// letters, digits, or interior hyphens. Choose a new name for a new capture.
         #[arg(long)]
-        archive: PathBuf,
+        output: PathBuf,
         /// Maximum seconds to wait for the owner to return a capture receipt.
         #[arg(long, default_value = "3600", value_name = "SECONDS")]
         capture_timeout_seconds: NonZeroU32,
@@ -60,7 +59,7 @@ pub enum RecoveryCommand {
         backup: ArchiveArgs,
         /// Fresh destination directory for the restored canonical and wallet stores.
         #[arg(long)]
-        into: PathBuf,
+        output: PathBuf,
         /// Number of files to copy at once (1-32). Defaults to available CPUs, capped at 8.
         #[arg(long, default_value_t)]
         copy_workers: RecoveryCopyWorkers,
@@ -72,13 +71,13 @@ pub enum RecoveryCommand {
 pub struct ArchiveArgs {
     /// Path to the sealed archive directory.
     #[arg(long)]
-    pub archive: PathBuf,
+    pub input: PathBuf,
     /// Expected Zinder-native network name.
     #[arg(long, value_parser = decode_zinder_native_chain_name)]
     pub network: Network,
     /// Expected outer manifest SHA-256 (64 hex characters) recorded when the archive was created.
     #[arg(long, value_parser = parse_sha256, value_name = "HEX")]
-    pub sha256: [u8; 32],
+    pub manifest_sha256: [u8; 32],
     /// Bounded validation memory settings.
     #[command(flatten)]
     pub validation: ValidationArgs,
@@ -123,7 +122,7 @@ enum RecoveryCommandError {
     #[error("projector capture failed ({code}): {message}")]
     Capture { code: tonic::Code, message: String },
     #[error(
-        "timed out after {seconds}s waiting for the capture receipt for '{candidate}'. The owner may still complete the capture. Retry with the same --archive path"
+        "timed out after {seconds}s waiting for the capture receipt for '{candidate}'. The owner may still complete the capture. Retry with the same --output path"
     )]
     CaptureTimeout {
         candidate: String,
@@ -151,15 +150,15 @@ impl RecoveryCommand {
         overrides: ProjectorConfigOverrides,
     ) -> ExitCode {
         let outcome = match self {
-            Self::Backup {
-                archive,
+            Self::Create {
+                output,
                 capture_timeout_seconds,
                 copy_workers,
                 validation,
             } => match load_backup_config(config_path, overrides) {
                 Ok((network, control)) => {
                     backup(
-                        &archive,
+                        &output,
                         network,
                         &control,
                         capture_timeout_seconds,
@@ -173,28 +172,28 @@ impl RecoveryCommand {
                 Err(error) => Err(error.into()),
             },
             Self::Verify(args) => verify_private_backup(
-                &args.archive,
+                &args.input,
                 args.network,
-                &args.sha256,
+                &args.manifest_sha256,
                 args.validation.into(),
             )
-            .map(|()| args.sha256)
+            .map(|()| args.manifest_sha256)
             .map_err(RecoveryCommandError::from),
             Self::Restore {
                 backup,
-                into,
+                output,
                 copy_workers,
             } => restore_private_backup(
-                &backup.archive,
-                &into,
+                &backup.input,
+                &output,
                 backup.network,
-                &backup.sha256,
+                &backup.manifest_sha256,
                 RecoveryCopyOptions {
                     workers: copy_workers,
                     validation: backup.validation.into(),
                 },
             )
-            .map(|()| backup.sha256)
+            .map(|()| backup.manifest_sha256)
             .map_err(RecoveryCommandError::from),
         };
         match outcome {
@@ -210,11 +209,6 @@ impl RecoveryCommand {
                 ExitCode::FAILURE
             }
         }
-    }
-
-    pub(super) async fn run(self, binary_name: &str, mut cli: Cli) -> ExitCode {
-        let path = cli.config_path.take();
-        self.run_with_overrides(binary_name, path, cli.into()).await
     }
 }
 

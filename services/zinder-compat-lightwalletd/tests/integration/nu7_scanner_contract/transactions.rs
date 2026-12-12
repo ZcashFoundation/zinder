@@ -6,14 +6,14 @@ use sha2::{Digest as _, Sha256};
 use tonic::Code;
 use zinder_core::{BlockHeight, Network};
 use zinder_proto::compat::lightwalletd;
-use zinder_query::{
-    OrderedBroadcaster, RocksDbCanonicalReader, RocksDbWalletReader, WalletServingPairSlot,
-    WalletServingQuery, WalletServingReadPair,
-};
 use zinder_source::{NodeAuth, ZebraJsonRpcSource};
 use zinder_store::RawBlobRetention;
 use zinder_testkit::{
     ChainFixture, RpcReply, WalletServingStoreFixture, method, with_note_commitments,
+};
+use zinder_wallet_query::{
+    OrderedBroadcaster, RocksDbCanonicalReader, RocksDbWalletReader, WalletServingPairSlot,
+    WalletServingQuery, WalletServingReadPair,
 };
 
 use super::fixture::{

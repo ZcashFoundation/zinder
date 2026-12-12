@@ -35,11 +35,6 @@ use zinder_ingest::{CanonicalConstructionConfig, load_fresh_canonical};
 use zinder_proto::compat::lightwalletd::{
     ChainSpec, RawTransaction, SendResponse, compact_tx_streamer_client::CompactTxStreamerClient,
 };
-use zinder_query::{
-    DEFAULT_TREE_STATE_REPLAY_WAIT, DEFAULT_TREE_STATE_REPLAY_WAITERS_PER_SLOT, ForwardedReadLimit,
-    OrderedBroadcaster, RocksDbCanonicalReader, RocksDbWalletReader, WalletServingPairSlot,
-    WalletServingQuery, WalletServingReadPair,
-};
 use zinder_runtime::{
     ClientAddressSource, CorsOrigins, GrpcProxyProtocol, RangeAdmissionPolicy, Readiness,
     ReadinessState, RuntimeService, SupervisedRuntime,
@@ -53,6 +48,11 @@ use zinder_testkit::{
     P2pkhSpendArgs, TRANSPARENT_BROADCAST_TEST_SEED, TransparentTestKey, WalletServingStoreFixture,
     live::{init, optional_env, require_live_for},
     local_network_from_activations,
+};
+use zinder_wallet_query::{
+    DEFAULT_TREE_STATE_REPLAY_WAIT, DEFAULT_TREE_STATE_REPLAY_WAITERS_PER_SLOT, ForwardedReadLimit,
+    OrderedBroadcaster, RocksDbCanonicalReader, RocksDbWalletReader, WalletServingPairSlot,
+    WalletServingQuery, WalletServingReadPair,
 };
 
 use self::measurements::BurstMetrics;
@@ -446,7 +446,7 @@ impl ServingMode {
     {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let endpoint = Endpoint::from_shared(format!("http://{}", listener.local_addr()?))?;
-        let runtime = SupervisedRuntime::new(RuntimeService::CompatLightwalletd);
+        let runtime = SupervisedRuntime::new(RuntimeService::Lightwalletd);
         let readiness = Readiness::new(ReadinessState::ready(Some(height)));
         let settings = BrowserListener {
             grpc_web: false,

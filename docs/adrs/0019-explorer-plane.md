@@ -23,7 +23,7 @@ cannot prove that every block in a wall-clock interval was included.
 
 ## Decision
 
-1. **The Explorer is its own optional runtime enabled cleanly by the `explorer` preset.** `zinder-explorer` serves `ExplorerQuery` (and pairs with `zinder-compat-cipherscan` when `zinder serve --preset explorer` runs). Its role, `[explorer]` config section, `ZINDER_EXPLORER__*` variables, `explorer.*` capabilities, and `zinder_explorer_*` metrics share one name. The reusable view library keeps `MaterializedView*` names, because it describes a pattern rather than this product ([ADR-0020](0020-materialized-views.md)).
+1. **The Explorer is its own optional runtime enabled cleanly by the `explorer` preset.** `zinder-explorer` serves `ExplorerQuery` (and pairs with `zinder-cipherscan` when `zinder serve --preset explorer` runs). Its role, `[explorer]` config section, `ZINDER_EXPLORER__*` variables, `explorer.*` capabilities, and `zinder_explorer_*` metrics share one name. The reusable view library keeps `MaterializedView*` names, because it describes a pattern rather than this product ([ADR-0020](0020-materialized-views.md)).
 2. **Canonical data is the only authority.** `zinder-explorer` reads core block, transaction, commitment-root, and displaced-block facts directly from its read-only canonical secondary (`RocksDbCanonicalSecondary`), composes wallet reads through `WalletQuery`, and reads optional materialized views, written by `zinder-materializer` in the deployments [ADR-0023](0023-deployment-profiles.md) composes, for search, fee distributions, value-pool flows, and rankings. Its own node use is limited to parsing transaction bytes and optionally observing node health for freshness. It never follows the chain itself and never falls back to the node when a canonical fact is missing. A view that needs a new fact extends the node and canonical boundaries first.
 3. **Every response states its freshness on independent axes.** A shared
    `ChainView` carries the chain epoch, the views' indexed tip, the node's
@@ -96,4 +96,5 @@ Methods, capabilities, and response fields are described in
 
 ## Revision history
 
+- 2026-12-12. The Cipherscan adapter reports the service ID `zinder-cipherscan`.
 - 2026-11-29. Decision 2 names `zinder-materializer` as the view writer and links its enablement to ADR-0023. Decision 6 states the continuation rule the Explorer implements and links the planned paging contract. The consequences scope rebuildability to block-derived views.

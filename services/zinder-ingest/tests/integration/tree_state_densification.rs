@@ -25,10 +25,6 @@ use zinder_ingest::{
     HistoricalWorkGate, TreeStateDensificationConfig, TreeStateDensificationContext,
     TreeStateStrideWriteError, TreeStateStrideWriter, spawn_tree_state_densification_task,
 };
-use zinder_query::{
-    RocksDbCanonicalReader, RocksDbWalletReader, WalletQueryApi, WalletServingPairSlot,
-    WalletServingQuery, WalletServingReadPair,
-};
 use zinder_runtime::{ComposedReadiness, IngestPhase, Readiness};
 use zinder_store::{
     CanonicalReorgPolicy, CanonicalStoreError, ConstructionTreeStateCheckpointPolicy,
@@ -39,6 +35,10 @@ use zinder_testkit::{
     CanonicalBaseline, CanonicalWriterFixture, ChainFixture, MockNodeSource,
     commitment_tree_checkpoints, log_capture::LogCapture, sample_regtest_upgrade_activations,
     with_note_commitments,
+};
+use zinder_wallet_query::{
+    RocksDbCanonicalReader, RocksDbWalletReader, WalletQueryApi, WalletServingPairSlot,
+    WalletServingQuery, WalletServingReadPair,
 };
 
 const BASELINE_TIP: u32 = 360;

@@ -19,7 +19,7 @@ use super::{
     SettledShieldedSegmentError, ShieldedSegmentContainer, ShieldedSegmentHeader,
     ShieldedSegmentIdentity,
 };
-use zinder_segments::shielded::{
+use zinder_segment_format::shielded::{
     format::{
         DecodedRowIndexEntry, FRAME_PREFIX_LEN, HEADER_LEN, MAX_SLAB_BYTES,
         ROW_FLAG_UNREPRESENTABLE_WIRE_FEE, ROW_INDEX_ENTRY_LEN, ShieldedSegmentHeaderFields,

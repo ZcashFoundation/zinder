@@ -22,8 +22,8 @@ binary=/usr/local/bin/zinder
 unit_dir=/run/systemd/system
 target=zinder-native.target
 retry_units=(zinder-native-{index,projector}.service)
-optional_units=(zinder-native-{materializer,explorer,compat-cipherscan}.service)
-units=("${retry_units[@]}" zinder-native-{query,compat-lightwalletd}.service "${optional_units[@]}" "$target")
+optional_units=(zinder-native-{materializer,explorer,cipherscan}.service)
+units=("${retry_units[@]}" zinder-native-{wallet-query,lightwalletd}.service "${optional_units[@]}" "$target")
 retry_dropins=("${retry_units[@]/#/$unit_dir/}")
 retry_dropins=("${retry_dropins[@]/%/.d}")
 target_wants="$unit_dir/$target.wants"
@@ -82,7 +82,7 @@ sed -e 's/^ZINDER_NETWORK__NAME=.*/ZINDER_NETWORK__NAME=zcash-regtest/' \
   -e "s|^ZINDER_NODE__JSON_RPC_ADDR=.*|ZINDER_NODE__JSON_RPC_ADDR=$rpc_addr|" \
   -e '/^ZINDER_NODE__AUTH__/d' \
   "$scratch/systemd/zinder.env" > "$scratch/regtest.env"
-grep -Fxq 'ZINDER_DEPLOYMENT__PROFILE=wallet' "$scratch/regtest.env" \
+grep -Fxq 'ZINDER_DEPLOYMENT__PRESET=wallet' "$scratch/regtest.env" \
   || { echo >&2 "Expected the archive to default to the wallet profile"; exit 1; }
 echo 'ZINDER_NODE__AUTH__METHOD=none' >> "$scratch/regtest.env"
 sudo install -m 0600 "$scratch/regtest.env" "$config/zinder.env"
@@ -121,7 +121,7 @@ echo "All four wallet roles returned HTTP 200 on /readyz after both writer retri
 proto="$repo_root/crates/zinder-proto/proto"
 grpcurl -plaintext -max-time 10 -import-path "$proto" -proto zinder/v1/wallet/wallet.proto \
   -d '{}' 127.0.0.1:9102 zinder.v1.wallet.WalletQuery/ServerInfo \
-  | jq -e '.info.common.network == "zcash-regtest" and .info.common.serviceName == "zinder-query"' >/dev/null
+  | jq -e '.info.common.network == "zcash-regtest" and .info.common.serviceName == "zinder-wallet-query"' >/dev/null
 grpcurl -plaintext -max-time 10 -import-path "$proto/compat/lightwalletd" -proto service.proto \
   -d '{}' 127.0.0.1:9067 cash.z.wallet.sdk.rpc.CompactTxStreamer/GetLightdInfo \
   | jq -e '.chainName == "test" and (.blockHeight | tonumber) >= 60' >/dev/null
@@ -129,7 +129,7 @@ echo "WalletQuery ServerInfo and GetLightdInfo returned Regtest data"
 
 sudo systemctl stop "$target"
 sudo rm -rf -- "${retry_dropins[@]}"
-sed 's/^ZINDER_DEPLOYMENT__PROFILE=wallet$/ZINDER_DEPLOYMENT__PROFILE=explorer/' \
+sed 's/^ZINDER_DEPLOYMENT__PRESET=wallet$/ZINDER_DEPLOYMENT__PRESET=explorer/' \
   "$scratch/regtest.env" > "$scratch/explorer.env"
 echo 'ZINDER_MATERIALIZER__MIN_FREE_BYTES=1073741824' >> "$scratch/explorer.env"
 sudo install -m 0600 "$scratch/explorer.env" "$config/zinder.env"

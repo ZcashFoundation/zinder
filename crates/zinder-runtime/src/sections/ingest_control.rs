@@ -206,7 +206,7 @@ pub fn resolve_ingest_control_writer_with_data_dir(
 }
 
 /// Validates and resolves an [`IngestControlSection`] for a reader
-/// (`zinder-projector`, `zinder-query`, `zinder-compat-lightwalletd`).
+/// (`zinder-projector`, `zinder-wallet-query`, `zinder-lightwalletd`).
 pub fn resolve_ingest_control_reader(
     section: IngestControlSection,
 ) -> Result<ResolvedIngestControlReader, ConfigError> {

@@ -146,7 +146,7 @@ const ORCHARD_CANDIDATE_SCAN_VIEWING_KEY_FIELDS: [&str; 6] = [
 ];
 const REORG_HISTORY_PAGE_SIZE: u32 = 1_024;
 const MAX_REORG_HISTORY_PAGES: usize = 16;
-const CIPHERSCAN_ADAPTER_SOURCE: &str = "zinder-compat-cipherscan";
+const CIPHERSCAN_ADAPTER_SOURCE: &str = "zinder-cipherscan";
 const FEE_SUMMARY_WINDOW_BLOCKS: u32 = 256;
 /// Logical actions in Cipherscan's low, standard, and high fee tiers: a
 /// simple transparent transfer, a typical shielded transfer, and a complex
@@ -4221,7 +4221,7 @@ async fn price_at(
         }
         Err(error) => {
             tracing::warn!(
-                target: "zinder::compat::cipherscan",
+                target: "zinder::cipherscan",
                 event = "historical_price_unavailable",
                 requested_date = date,
                 lookup_date,
@@ -4252,7 +4252,7 @@ async fn price(State(adapter): State<CipherscanRestAdapter>) -> Response {
         ),
         Err(error) => {
             tracing::warn!(
-                target: "zinder::compat::cipherscan",
+                target: "zinder::cipherscan",
                 event = "current_price_unavailable",
                 error = %error,
                 "Current market price is unavailable"
@@ -4777,7 +4777,7 @@ async fn fetch_privacy_stats_json_with_epoch_retry(
                     && attempt < PRIVACY_STATS_EPOCH_ATTEMPTS =>
             {
                 tracing::debug!(
-                    target: "zinder::compat::cipherscan",
+                    target: "zinder::cipherscan",
                     event = "cipherscan_privacy_stats_epoch_retry",
                     attempt,
                     "retrying privacy stats after concurrent reader epoch movement"
@@ -14373,7 +14373,7 @@ fn network_health_json(
             "ready": true,
             "healthEndpointAvailable": false,
             "readyEndpointAvailable": false,
-            "source": "zinder-query-plane",
+            "source": "zinder-wallet-query-plane",
             "unavailable": "The adapter derives this compatibility status from successful Zinder explorer and wallet reads, not direct Zebra health endpoints."
         },
         "timestamp": current_unix_millis(),
@@ -18423,7 +18423,7 @@ mod tests {
     }
 
     #[test]
-    fn network_health_json_marks_the_zinder_query_plane_as_ready() {
+    fn network_health_json_marks_the_zinder_wallet_query_plane_as_ready() {
         let health = network_health_json(
             &explorer::ServerInfoResponse::default(),
             &wallet::ServerInfoResponse::default(),
@@ -18435,7 +18435,10 @@ mod tests {
         assert_eq!(health["zebra"]["ready"], json!(true));
         assert_eq!(health["zebra"]["healthEndpointAvailable"], json!(false));
         assert_eq!(health["zebra"]["readyEndpointAvailable"], json!(false));
-        assert_eq!(health["zebra"]["source"], json!("zinder-query-plane"));
+        assert_eq!(
+            health["zebra"]["source"],
+            json!("zinder-wallet-query-plane")
+        );
         assert!(
             health["timestamp"]
                 .as_i64()

@@ -30,7 +30,7 @@ use zinder_runtime::RetryPushback;
 pub const DEFAULT_STALE_TIP_LIMIT: Duration = Duration::from_mins(25);
 
 /// Counter of tip calls refused because the served tip was too old.
-const STALE_TIP_REFUSALS_COUNTER: &str = "zinder_compat_stale_tip_refusals_total";
+const STALE_TIP_REFUSALS_COUNTER: &str = "zinder_lightwalletd_stale_tip_refusals_total";
 
 /// The longest a served tip may age before `GetLatestBlock` and
 /// `GetLightdInfo` fail with `UNAVAILABLE`.
@@ -67,7 +67,7 @@ impl StaleTipLimit {
     ///
     /// Returns `UNAVAILABLE` when the node does not vouch for the tip and the
     /// tip is older than the limit, and counts the refusal in
-    /// `zinder_compat_stale_tip_refusals_total{method}`.
+    /// `zinder_lightwalletd_stale_tip_refusals_total{method}`.
     pub(crate) fn check(
         self,
         method: &'static str,

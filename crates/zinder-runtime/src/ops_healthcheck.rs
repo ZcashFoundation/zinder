@@ -808,7 +808,10 @@ mod tests {
         let not_toml = config_dir.path().join("not-toml.toml");
         std::fs::write(&not_toml, "[ops\nlisten_addr = ")?;
         let without_key = config_dir.path().join("without-key.toml");
-        std::fs::write(&without_key, "[query]\nlisten_addr = \"[::]:9102\"\n")?;
+        std::fs::write(
+            &without_key,
+            "[wallet_query]\nlisten_addr = \"[::]:9102\"\n",
+        )?;
         let non_string = config_dir.path().join("non-string.toml");
         std::fs::write(&non_string, "[ops]\nlisten_addr = 9106\n")?;
         let missing = config_dir.path().join("missing.toml");

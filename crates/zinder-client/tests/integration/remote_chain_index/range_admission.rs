@@ -84,7 +84,7 @@ async fn native_range_admission_refusals_preserve_the_channel_and_its_quota() ->
                         max_streams_per_client: NonZeroU32::MIN,
                         ..GrpcRangeAdmission::default()
                     }
-                    .resolve("query", source, None)?,
+                    .resolve("wallet_query", source, None)?,
                     source,
                 ),
             )

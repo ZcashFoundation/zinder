@@ -12,9 +12,9 @@ use tower::{ServiceBuilder, ServiceExt as _};
 use zinder_compat_lightwalletd::LightwalletdGrpcAdapter;
 use zinder_core::{BlockHeight, Network};
 use zinder_proto::compat::lightwalletd::{CompactBlock, compact_tx_streamer_server::SERVICE_NAME};
-use zinder_query::DEFAULT_MAX_COMPACT_BLOCK_RANGE;
 use zinder_runtime::GrpcSendStallLayer;
 use zinder_testkit::ChainFixture;
+use zinder_wallet_query::DEFAULT_MAX_COMPACT_BLOCK_RANGE;
 
 use super::{
     AcceptanceStore, EpochPinRecorder, REFUSAL_WAIT, acceptance_store_from_chain,

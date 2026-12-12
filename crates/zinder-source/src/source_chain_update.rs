@@ -101,7 +101,7 @@ pub struct SourceChainSegmentLimits {
 }
 
 impl SourceChainSegmentLimits {
-    /// Creates source segment request limits.
+    /// Creates source batch request limits.
     #[must_use]
     pub const fn new(
         cursor: SourceChainCursor,

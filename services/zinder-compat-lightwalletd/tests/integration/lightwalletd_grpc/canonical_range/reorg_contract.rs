@@ -14,7 +14,6 @@ use zinder_core::{
     wire::{encode_internal_block_hash, encode_rpc_block_hash_bytes, encode_rpc_block_hash_hex},
 };
 use zinder_proto::compat::lightwalletd;
-use zinder_query::WalletServingQuery;
 use zinder_store::{
     CanonicalBuildSubtreeRoot, CanonicalReorgPolicy, RawBlobRetention, TreeStateCheckpointSelection,
 };
@@ -22,6 +21,7 @@ use zinder_testkit::{
     CanonicalBaseline, CanonicalWriterFixture, ChainFixture, FIXTURE_NOTE_COMMITMENT,
     FixtureTransactionRows, frontier_of_size, sample_regtest_upgrade_activations,
 };
+use zinder_wallet_query::WalletServingQuery;
 
 use super::{
     Endpoint, EpochPinRecorder, NETWORK, ReaderFixture, assert_one_linked_chain,

@@ -50,7 +50,7 @@ that boundary. The publisher keeps its own store and credentials.
 
 Before export begins, the writer is quiesced at a boundary divisible by 4,096
 blocks (`settled_tip_height == visible_tip_height`). Export refuses any source
-workspace that aliases or overlaps `--output-dir` or its temporary staging
+workspace that aliases or overlaps `--output` or its temporary staging
 directory.
 
 Each file record gives a slash-separated relative path, byte length, and
@@ -182,10 +182,10 @@ require separate qualification.
 ## Operator commands
 
 With the normal ingest config and the source writer stopped, run
-`zinder snapshot export --output-dir BUNDLE --signing-key KEY.der`.
+`zinder snapshot export --output BUNDLE --signing-key-path KEY.der`.
 
 Point the receiving configuration at the empty canonical destination and
-its validator. Run `zinder snapshot import --source BUNDLE
+its validator. Run `zinder snapshot import --input BUNDLE
 --public-key HEX`, using a local directory or an HTTP(S) base URL for
 `BUNDLE`. Repeat `--public-key` during a publisher key transition.
 `--spot-check-blocks` sets a positive sample count.
@@ -241,6 +241,7 @@ its validator. Run `zinder snapshot import --source BUNDLE
 
 ## Revision history
 
+- 2026-12-12. Snapshot export takes `--output` and `--signing-key-path`. Import takes `--input` for either a local bundle or its URL.
 - 2026-12-12. Snapshot anchors and catalog tracks use the 1.x canonical replay binding.
 - 2026-12-12. The unified CLI owns `zinder snapshot export` and `zinder snapshot import`.
 

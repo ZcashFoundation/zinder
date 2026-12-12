@@ -31,13 +31,13 @@ use zinder_proto::v1::ingest::{
     ReleaseCanonicalProjectionBuildLeaseResponse, RenewCanonicalProjectionBuildLeaseRequest,
     canonical_control_server::{CanonicalControl, CanonicalControlServer},
 };
-use zinder_query::{CanonicalReader, RocksDbCanonicalReader};
 use zinder_runtime::{Readiness, ReadinessCause, ReadinessState};
 use zinder_store::{
     CanonicalBaselinePublication, CanonicalBuildBlock, CanonicalLiveAppend, CanonicalReorgPolicy,
     CanonicalStoreBuildPlan, CanonicalStoreRequirements, RawBlobRetention, ResourceGaugeThrottle,
     RocksDbCanonicalBuilder, RocksDbCanonicalStore, RocksDbResourceBudget,
 };
+use zinder_wallet_query::{CanonicalReader, RocksDbCanonicalReader};
 
 use crate::{
     CanonicalReaderSlot, LightwalletdGrpcAdapter, NodeBackedLightWallet,
@@ -569,7 +569,7 @@ async fn a_writer_that_never_answers_its_status_reaches_the_staleness_ceiling()
     control.stall();
     tokio::time::pause();
     let refreshed = tokio::time::timeout(
-        zinder_query::WALLET_INGEST_CONTROL_REQUEST_TIMEOUT * 2,
+        zinder_wallet_query::WALLET_INGEST_CONTROL_REQUEST_TIMEOUT * 2,
         publisher.refresh(),
     )
     .await;
@@ -1469,7 +1469,7 @@ async fn assert_shutdown_interrupts_stalled_read(
         !metrics
             .render()
             .lines()
-            .any(|line| line.starts_with("zinder_compat_light_wallet_refresh_failures_total"))
+            .any(|line| line.starts_with("zinder_lightwalletd_light_wallet_refresh_failures_total"))
     );
     let _ = harness.shutdown.send(());
     harness.server.await??;
@@ -1522,7 +1522,7 @@ async fn assert_stalled_read_expires_at(
     cancel.cancel();
     drained.cancel();
     tokio::time::timeout(
-        zinder_query::WALLET_INGEST_CONTROL_REQUEST_TIMEOUT * 4,
+        zinder_wallet_query::WALLET_INGEST_CONTROL_REQUEST_TIMEOUT * 4,
         publisher_task,
     )
     .await???;
@@ -1571,7 +1571,7 @@ async fn a_publisher_that_starts_after_the_staleness_ceiling_ends_admission_at_o
     cancel.cancel();
     drained.cancel();
     tokio::time::timeout(
-        zinder_query::WALLET_INGEST_CONTROL_REQUEST_TIMEOUT * 4,
+        zinder_wallet_query::WALLET_INGEST_CONTROL_REQUEST_TIMEOUT * 4,
         publisher_task,
     )
     .await???;
@@ -2321,7 +2321,7 @@ fn assert_linked_from_genesis(blocks: &[lightwalletd::CompactBlock], last_height
 #[tokio::test]
 async fn light_wallet_probe_halt_requires_a_confirmed_writer_at_the_served_fence()
 -> Result<(), Box<dyn std::error::Error>> {
-    use zinder_query::{AdmittedIngestControl, spawn_wallet_ingest_control_readiness_probe};
+    use zinder_wallet_query::{AdmittedIngestControl, spawn_wallet_ingest_control_readiness_probe};
     let chain = zinder_testkit::ChainFixture::new(Network::ZcashRegtest)
         .with_raw_blob_retention(RawBlobRetention::None)
         .extend_blocks(2);
@@ -3654,7 +3654,7 @@ async fn an_unconvertible_block_in_a_later_chunk_sends_none_of_that_chunk()
 /// Returns how many block-range streams `rendered` reports open.
 fn open_block_range_streams(rendered: &str) -> Option<u64> {
     rendered.lines().find_map(|line| {
-        line.strip_prefix("zinder_compat_block_range_streams_open ")?
+        line.strip_prefix("zinder_lightwalletd_block_range_streams_open ")?
             .parse::<u64>()
             .ok()
     })
@@ -3662,8 +3662,9 @@ fn open_block_range_streams(rendered: &str) -> Option<u64> {
 
 /// Returns how many samples `rendered` holds for the block-range `stage`.
 fn block_range_stage_samples(rendered: &str, stage: &str) -> Option<u64> {
-    let series =
-        format!("zinder_compat_block_range_stage_duration_seconds_count{{stage=\"{stage}\"}} ");
+    let series = format!(
+        "zinder_lightwalletd_block_range_stage_duration_seconds_count{{stage=\"{stage}\"}} "
+    );
     rendered
         .lines()
         .find_map(|line| line.strip_prefix(series.as_str())?.parse::<u64>().ok())
@@ -3672,7 +3673,7 @@ fn block_range_stage_samples(rendered: &str, stage: &str) -> Option<u64> {
 /// Returns the seconds `rendered` records for the block-range `stage`.
 fn block_range_stage_seconds(rendered: &str, stage: &str) -> Option<f64> {
     let series =
-        format!("zinder_compat_block_range_stage_duration_seconds_sum{{stage=\"{stage}\"}} ");
+        format!("zinder_lightwalletd_block_range_stage_duration_seconds_sum{{stage=\"{stage}\"}} ");
     rendered
         .lines()
         .find_map(|line| line.strip_prefix(series.as_str())?.parse::<f64>().ok())
@@ -4484,7 +4485,7 @@ async fn compact_blocks_listener_health_follows_readyz_through_readiness_and_shu
     let readiness = Readiness::default();
     let serving_readiness = LightWalletServingReadiness::new(readiness.clone());
     let runtime =
-        zinder_runtime::SupervisedRuntime::new(zinder_runtime::RuntimeService::CompatLightwalletd);
+        zinder_runtime::SupervisedRuntime::new(zinder_runtime::RuntimeService::Lightwalletd);
     let router = runtime.public_grpc_router(
         light_wallet_adapter_for_test(CanonicalReaderSlot::new(Arc::new(
             RocksDbCanonicalReader::new(canonical)?,
@@ -4557,7 +4558,7 @@ async fn spawn_readyz(
     let handle = zinder_runtime::spawn_ops_endpoint(
         ops_address,
         zinder_runtime::OpsServer {
-            service_name: "zinder-compat-lightwalletd",
+            service_name: "zinder-lightwalletd",
             service_version: "0.0.0",
             network_name: "zcash-regtest",
             advertised_capabilities: Arc::from([]),
@@ -4571,8 +4572,8 @@ async fn spawn_readyz(
 #[tokio::test]
 async fn compact_blocks_listener_serves_info_and_block_range_over_tls() -> eyre::Result<()> {
     use zinder_runtime::{
-        ClientAddressSource, CorsOrigins, GrpcProxyProtocol, PublicGrpcTls, QueryTlsSection,
-        RangeAdmissionPolicy, RuntimeService, SecretInput, SupervisedRuntime,
+        ClientAddressSource, CorsOrigins, GrpcProxyProtocol, PublicGrpcTls, RangeAdmissionPolicy,
+        RuntimeService, SecretInput, SupervisedRuntime, WalletQueryTlsSection,
     };
 
     let chain = zinder_testkit::ChainFixture::new(Network::ZcashRegtest).extend_blocks(2);
@@ -4586,8 +4587,8 @@ async fn compact_blocks_listener_serves_info_and_block_range_over_tls() -> eyre:
     let identity = rcgen::generate_simple_self_signed(vec!["127.0.0.1".to_owned()])?;
     let client_address = ClientAddressSource::Connection;
     let tls = PublicGrpcTls::resolve(
-        "compat",
-        QueryTlsSection {
+        "lightwalletd",
+        WalletQueryTlsSection {
             cert_pem: Some(
                 SecretInput::new(identity.cert.pem()).map_err(|error| eyre::eyre!(error))?,
             ),
@@ -4595,11 +4596,11 @@ async fn compact_blocks_listener_serves_info_and_block_range_over_tls() -> eyre:
                 SecretInput::new(identity.signing_key.serialize_pem())
                     .map_err(|error| eyre::eyre!(error))?,
             ),
-            ..QueryTlsSection::default()
+            ..WalletQueryTlsSection::default()
         },
         client_address,
     )?;
-    let runtime = SupervisedRuntime::new(RuntimeService::CompatLightwalletd);
+    let runtime = SupervisedRuntime::new(RuntimeService::Lightwalletd);
     let incoming = TcpListener::bind("127.0.0.1:0").await?;
     let addr = incoming.local_addr()?;
     let readiness = Readiness::default();

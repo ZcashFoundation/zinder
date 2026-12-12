@@ -13,7 +13,7 @@ protocol. [#708](https://github.com/ZcashFoundation/zinder/issues/708).
 
 1. **Keep PIR outside Zinder runtimes.** A future standalone, read-only PIR
    service and exporter own shard generation and serving. `bin/zinder`,
-   `zinder-query`, `zinder-compat-lightwalletd`, and `zinder-ingest` carry
+   `zinder-wallet-query`, `zinder-lightwalletd`, and `zinder-ingest` carry
    zero PIR serving state, lattice or RLWE cryptography, or GPU runtimes.
    The exporter stays outside `zinder-materialized-views`, whose closed
    registry contains Explorer views owned by `zinder-materializer`
@@ -62,3 +62,7 @@ protocol. [#708](https://github.com/ZcashFoundation/zinder/issues/708).
   admission.
 - **Export live-tail or mempool records.** Their changing membership would
   require a different freshness and replacement contract.
+
+## Revision history
+
+- 2026-12-12. The wallet and lightwalletd runtime IDs are `zinder-wallet-query` and `zinder-lightwalletd`.

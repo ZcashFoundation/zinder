@@ -1,4 +1,4 @@
-//! Ordered, connected block-segment fetching from the node source with
+//! Ordered, connected block-segment fetching from the block source with
 //! adaptive concurrency, segment sizing, and byte-budget backpressure.
 
 use std::{
@@ -27,10 +27,10 @@ use crate::{
 };
 
 const CANONICAL_STAGE_SOURCE_FETCH: &str = "source_fetch";
-const SOURCE_SEGMENT_DENSITY_SAMPLE_LIMIT: usize = 64;
-const SOURCE_SEGMENT_GROW_AFTER_SUCCESS_COUNT: u32 = 8;
-const SOURCE_SEGMENT_GROW_NUMERATOR: u32 = 5;
-const SOURCE_SEGMENT_GROW_DENOMINATOR: u32 = 4;
+const SOURCE_BATCH_DENSITY_SAMPLE_LIMIT: usize = 64;
+const SOURCE_BATCH_GROW_AFTER_SUCCESS_COUNT: u32 = 8;
+const SOURCE_BATCH_GROW_NUMERATOR: u32 = 5;
+const SOURCE_BATCH_GROW_DENOMINATOR: u32 = 4;
 const SOURCE_RESPONSE_RESERVATION_HEADROOM_NUMERATOR: u64 = 3;
 const SOURCE_RESPONSE_RESERVATION_HEADROOM_DENOMINATOR: u64 = 2;
 
@@ -50,7 +50,7 @@ pub(crate) struct CanonicalSourceFetchConfig {
     pub(crate) target_response_payload_bytes: NonZeroU64,
     pub(crate) source_fetch_max_in_flight_requests: NonZeroU32,
     pub(crate) source_fetch_max_in_flight_bytes: NonZeroU64,
-    pub(crate) source_segment_sizer: Arc<Mutex<SourceSegmentSizer>>,
+    pub(crate) source_batch_sizer: Arc<Mutex<SourceSegmentSizer>>,
     pub(crate) known_source_tip: Option<SourceKnownTip>,
 }
 
@@ -62,7 +62,7 @@ struct SourceBlockStreamState<'a, Source> {
     history_predecessor: Option<BlockId>,
     from_height: BlockHeight,
     to_height: BlockHeight,
-    source_segment_sizer: Arc<Mutex<SourceSegmentSizer>>,
+    source_batch_sizer: Arc<Mutex<SourceSegmentSizer>>,
     known_source_tip: Option<SourceKnownTip>,
     max_response_bytes: NonZeroU64,
     target_response_payload_bytes: NonZeroU64,
@@ -146,7 +146,7 @@ pub(super) fn build_source_block_stream<'a, Source>(
 where
     Source: NodeSource + Clone + 'a,
 {
-    config.source_segment_sizer.lock().reset_probe_in_flight();
+    config.source_batch_sizer.lock().reset_probe_in_flight();
     let state = SourceBlockStreamState {
         source,
         failover,
@@ -155,7 +155,7 @@ where
         history_predecessor: config.history_predecessor,
         from_height: config.from_height,
         to_height: config.to_height,
-        source_segment_sizer: config.source_segment_sizer,
+        source_batch_sizer: config.source_batch_sizer,
         known_source_tip: config.known_source_tip,
         max_response_bytes: config.max_response_bytes,
         target_response_payload_bytes: config.target_response_payload_bytes,
@@ -186,7 +186,7 @@ where
     Source: NodeSource + Clone,
 {
     loop {
-        fill_source_segment_prefetch_queue(state);
+        fill_source_batch_prefetch_queue(state);
         if let Some(prefetched_segment) = pop_next_completed_source_segment(state) {
             let PrefetchedSourceSegment {
                 segment,
@@ -204,7 +204,7 @@ where
                 Err(error) => return Some(Err(error)),
             };
             if let Some(action) = feedback_action {
-                apply_source_segment_feedback_action(state, action);
+                apply_source_batch_feedback_action(state, action);
             }
             state.failed_positions.clear();
             return Some(Ok(source_block_chunk));
@@ -223,7 +223,7 @@ where
                 }));
             }
         };
-        prefetched_segment.feedback_action = state.source_segment_sizer.lock().record_segment(
+        prefetched_segment.feedback_action = state.source_batch_sizer.lock().record_segment(
             prefetched_segment.start_height,
             prefetched_segment.segment.stats(),
         );
@@ -268,11 +268,11 @@ async fn recover_source_fetch<Source: NodeSource>(
     state.known_source_tip = state.known_source_tip.map(|previous_tip| {
         SourceKnownTip::new(standby_tip_height, previous_tip.reorg_window_blocks)
     });
-    state.source_segment_sizer.lock().reset_probe_in_flight();
+    state.source_batch_sizer.lock().reset_probe_in_flight();
     Ok(())
 }
 
-fn fill_source_segment_prefetch_queue<'a, Source>(state: &mut SourceBlockStreamState<'a, Source>)
+fn fill_source_batch_prefetch_queue<'a, Source>(state: &mut SourceBlockStreamState<'a, Source>)
 where
     Source: NodeSource + Clone + 'a,
 {
@@ -282,12 +282,12 @@ where
         let Some(next_height) = state.next_fetch_height else {
             break;
         };
-        let segment_plan = state.source_segment_sizer.lock().plan_segment(
+        let segment_plan = state.source_batch_sizer.lock().plan_segment(
             next_height,
             state.to_height,
             state.max_response_bytes,
         );
-        let (source_segment_max_blocks, reserved_response_bytes) = match segment_plan {
+        let (source_batch_max_blocks, reserved_response_bytes) = match segment_plan {
             SourceSegmentPlan::Ready {
                 max_blocks,
                 reserved_response_bytes,
@@ -314,10 +314,10 @@ where
         };
         metrics::gauge!("zinder_ingest_source_fetch_request_reservation_bytes")
             .set(u64_to_f64(reserved_response_bytes.get()));
-        metrics::histogram!("zinder_ingest_source_segment_reserved_response_bytes")
+        metrics::histogram!("zinder_ingest_source_batch_reserved_response_bytes")
             .record(u64_to_f64(reserved_response_bytes.get()));
         state
-            .source_segment_sizer
+            .source_batch_sizer
             .lock()
             .record_segment_scheduled(next_height);
         state
@@ -327,7 +327,7 @@ where
                 source: state.source.clone(),
                 start_height: next_height,
                 cursor,
-                max_connected_blocks: source_segment_max_blocks,
+                max_connected_blocks: source_batch_max_blocks,
                 target_response_bytes: state.target_response_payload_bytes,
                 max_response_bytes: state.max_response_bytes,
                 known_source_tip: state.known_source_tip,
@@ -335,7 +335,7 @@ where
                 reservation,
             }));
         record_source_fetch_queue_state(state);
-        state.next_fetch_height = next_height_after_segment(next_height, source_segment_max_blocks)
+        state.next_fetch_height = next_height_after_segment(next_height, source_batch_max_blocks)
             .filter(|height| *height <= state.to_height);
     }
 }
@@ -404,9 +404,9 @@ where
         let segment =
             fetch_chain_segment_with_retry(request_timeout, &source, limits, &mut retry_state)
                 .await?;
-        let queued_response_bytes = queued_source_segment_bytes(&segment, reserved_response_bytes);
+        let queued_response_bytes = queued_source_batch_bytes(&segment, reserved_response_bytes);
         if queued_response_bytes > reserved_response_bytes {
-            metrics::counter!("zinder_ingest_source_segment_reservation_undersized_total")
+            metrics::counter!("zinder_ingest_source_batch_reservation_undersized_total")
                 .increment(1);
         }
         let mut reservation = reservation;
@@ -422,7 +422,7 @@ where
     }))
 }
 
-fn queued_source_segment_bytes(segment: &SourceChainSegment, reserved_response_bytes: u64) -> u64 {
+fn queued_source_batch_bytes(segment: &SourceChainSegment, reserved_response_bytes: u64) -> u64 {
     let measured_response_bytes = segment.stats().response_payload_bytes();
     if measured_response_bytes == 0 && !segment.is_empty() {
         reserved_response_bytes
@@ -483,7 +483,7 @@ fn insert_completed_source_segment<Source: Sync>(
 /// its completed segment. Future ranges were requested from disjoint cursors,
 /// so they remain valid after the sizer shrinks. Retaining them also retains
 /// their byte reservations until ordered emission.
-fn apply_source_segment_feedback_action<Source>(
+fn apply_source_batch_feedback_action<Source>(
     state: &SourceBlockStreamState<'_, Source>,
     action: SourceSegmentFeedbackAction,
 ) {
@@ -501,49 +501,49 @@ fn retain_future_source_prefetch<Source>(
     // parent-link validated only when emitted in height order.
     let retained = source_prefetch_queue_accounting(state);
     metrics::counter!(
-        "zinder_ingest_source_segment_prefetch_retained_completed_segments_total",
+        "zinder_ingest_source_batch_prefetch_retained_completed_batches_total",
         "reason" => reason
     )
     .increment(retained.completed_segment_count);
     metrics::counter!(
-        "zinder_ingest_source_segment_prefetch_retained_in_flight_segments_total",
+        "zinder_ingest_source_batch_prefetch_retained_in_flight_batches_total",
         "reason" => reason
     )
     .increment(retained.in_flight_segment_count);
     metrics::counter!(
-        "zinder_ingest_source_segment_prefetch_retained_completed_response_bytes_total",
+        "zinder_ingest_source_batch_prefetch_retained_completed_response_bytes_total",
         "reason" => reason
     )
     .increment(retained.completed_response_bytes);
     tracing::info!(
-        event = "source_segment_prefetch_retained",
+        event = "source_batch_prefetch_retained",
         reason,
         next_fetch_height = ?state.next_fetch_height,
         retained_in_flight_segments = retained.in_flight_segment_count,
         retained_completed_segments = retained.completed_segment_count,
         retained_completed_response_bytes = retained.completed_response_bytes,
-        "retained bounded source prefetch after source segment size adjustment"
+        "retained bounded source prefetch after source batch size adjustment"
     );
 }
 
 fn record_zero_disjoint_prefetch_work() {
     metrics::counter!(
-        "zinder_ingest_source_segment_disjoint_prefetch_discarded_completed_segments_total",
+        "zinder_ingest_source_batch_disjoint_prefetch_discarded_completed_batches_total",
         "reason" => "response_too_large"
     )
     .increment(0);
     metrics::counter!(
-        "zinder_ingest_source_segment_disjoint_prefetch_discarded_in_flight_segments_total",
+        "zinder_ingest_source_batch_disjoint_prefetch_discarded_in_flight_batches_total",
         "reason" => "response_too_large"
     )
     .increment(0);
     metrics::counter!(
-        "zinder_ingest_source_segment_disjoint_prefetch_discarded_completed_response_bytes_total",
+        "zinder_ingest_source_batch_disjoint_prefetch_discarded_completed_response_bytes_total",
         "reason" => "response_too_large"
     )
     .increment(0);
     metrics::counter!(
-        "zinder_ingest_source_segment_disjoint_prefetch_refetched_blocks_total",
+        "zinder_ingest_source_batch_disjoint_prefetch_refetched_blocks_total",
         "reason" => "response_too_large"
     )
     .increment(0);
@@ -573,10 +573,10 @@ fn record_source_fetch_queue_state<Source>(state: &SourceBlockStreamState<'_, So
     ));
     metrics::gauge!("zinder_ingest_source_fetch_queue_bytes")
         .set(u64_to_f64(source_fetch_snapshot.reserved_bytes));
-    metrics::gauge!("zinder_ingest_source_segment_reassembly_segments").set(f64::from(
+    metrics::gauge!("zinder_ingest_source_batch_reassembly_batches").set(f64::from(
         usize_to_u32_saturating(state.completed_segments.len()),
     ));
-    metrics::gauge!("zinder_ingest_source_segment_reassembly_bytes")
+    metrics::gauge!("zinder_ingest_source_batch_reassembly_bytes")
         .set(u64_to_f64(state.completed_segment_bytes));
     record_queue_depth(CANONICAL_STAGE_SOURCE_FETCH, state.in_flight_segments.len());
     record_reorder_buffer(
@@ -706,11 +706,11 @@ fn validate_prefetched_block_link(
 
 fn next_height_after_segment(
     start_height: BlockHeight,
-    source_segment_max_blocks: NonZeroU32,
+    source_batch_max_blocks: NonZeroU32,
 ) -> Option<BlockHeight> {
     start_height
         .value()
-        .checked_add(source_segment_max_blocks.get())
+        .checked_add(source_batch_max_blocks.get())
         .map(BlockHeight::new)
 }
 
@@ -767,11 +767,7 @@ impl SourceSegmentSizer {
     ) -> Self {
         let current_blocks = max_blocks;
         let active_branch_id = activations.consensus_branch_id_at(from_height);
-        record_source_segment_sizer_state(
-            current_blocks,
-            max_blocks,
-            target_response_payload_bytes,
-        );
+        record_source_batch_sizer_state(current_blocks, max_blocks, target_response_payload_bytes);
         Self {
             max_blocks,
             target_response_payload_bytes,
@@ -846,12 +842,12 @@ impl SourceSegmentSizer {
             return;
         }
         self.initial_probe_in_flight = true;
-        metrics::gauge!("zinder_ingest_source_segment_initial_probe_in_flight").set(1.0);
+        metrics::gauge!("zinder_ingest_source_batch_initial_probe_in_flight").set(1.0);
     }
 
     fn reset_probe_in_flight(&mut self) {
         self.initial_probe_in_flight = false;
-        metrics::gauge!("zinder_ingest_source_segment_initial_probe_in_flight").set(0.0);
+        metrics::gauge!("zinder_ingest_source_batch_initial_probe_in_flight").set(0.0);
     }
 
     pub(crate) fn record_segment(
@@ -871,7 +867,7 @@ impl SourceSegmentSizer {
         } else {
             self.blocks_after_success(stats)
         };
-        record_source_segment_sizer_state(
+        record_source_batch_sizer_state(
             self.current_blocks,
             self.max_blocks,
             self.target_response_payload_bytes,
@@ -881,7 +877,7 @@ impl SourceSegmentSizer {
         if previous_blocks != self.current_blocks {
             let reason =
                 feedback_action.map_or("success", |feedback_action| feedback_action.metric_label());
-            record_source_segment_sizer_adjustment(reason, previous_blocks, self.current_blocks);
+            record_source_batch_sizer_adjustment(reason, previous_blocks, self.current_blocks);
         }
         feedback_action
     }
@@ -894,7 +890,7 @@ impl SourceSegmentSizer {
             response_payload_bytes: stats.response_payload_bytes(),
             connected_blocks: stats.connected_blocks(),
         });
-        while self.density_samples.len() > SOURCE_SEGMENT_DENSITY_SAMPLE_LIMIT {
+        while self.density_samples.len() > SOURCE_BATCH_DENSITY_SAMPLE_LIMIT {
             self.density_samples.pop_front();
         }
     }
@@ -931,7 +927,7 @@ impl SourceSegmentSizer {
         }
 
         self.success_count = self.success_count.saturating_add(1);
-        if self.success_count < SOURCE_SEGMENT_GROW_AFTER_SUCCESS_COUNT {
+        if self.success_count < SOURCE_BATCH_GROW_AFTER_SUCCESS_COUNT {
             return self.current_blocks;
         }
 
@@ -939,8 +935,8 @@ impl SourceSegmentSizer {
         let grown = self
             .current_blocks
             .get()
-            .saturating_mul(SOURCE_SEGMENT_GROW_NUMERATOR)
-            .saturating_div(SOURCE_SEGMENT_GROW_DENOMINATOR)
+            .saturating_mul(SOURCE_BATCH_GROW_NUMERATOR)
+            .saturating_div(SOURCE_BATCH_GROW_DENOMINATOR)
             .max(self.current_blocks.get().saturating_add(1));
         let capped = grown.min(self.max_blocks.get());
         nonzero_u32(density_blocks.map_or(capped, |blocks| capped.min(blocks.get())))
@@ -1008,7 +1004,7 @@ impl SourceSegmentSizer {
             return;
         }
         self.overshoot_clear_success_count = self.overshoot_clear_success_count.saturating_add(1);
-        if self.overshoot_clear_success_count >= SOURCE_SEGMENT_GROW_AFTER_SUCCESS_COUNT {
+        if self.overshoot_clear_success_count >= SOURCE_BATCH_GROW_AFTER_SUCCESS_COUNT {
             self.overshoot_bytes_per_block = None;
             self.overshoot_clear_success_count = 0;
         }
@@ -1029,13 +1025,13 @@ impl SourceSegmentSizer {
         self.overshoot_clear_success_count = 0;
         self.initial_probe_in_flight = false;
         self.density_samples.clear();
-        metrics::gauge!("zinder_ingest_source_segment_initial_probe_in_flight").set(0.0);
-        record_source_segment_sizer_state(
+        metrics::gauge!("zinder_ingest_source_batch_initial_probe_in_flight").set(0.0);
+        record_source_batch_sizer_state(
             self.current_blocks,
             self.max_blocks,
             self.target_response_payload_bytes,
         );
-        record_source_segment_sizer_adjustment(
+        record_source_batch_sizer_adjustment(
             "network_upgrade",
             previous_blocks,
             self.current_blocks,
@@ -1087,19 +1083,18 @@ fn usize_to_u64_saturating(amount: usize) -> u64 {
     u64::try_from(amount).unwrap_or(u64::MAX)
 }
 
-fn record_source_segment_sizer_state(
+fn record_source_batch_sizer_state(
     current_blocks: NonZeroU32,
     max_blocks: NonZeroU32,
     target_response_payload_bytes: NonZeroU64,
 ) {
-    metrics::gauge!("zinder_ingest_source_segment_next_blocks")
-        .set(f64::from(current_blocks.get()));
-    metrics::gauge!("zinder_ingest_source_segment_max_blocks").set(f64::from(max_blocks.get()));
-    metrics::gauge!("zinder_ingest_source_segment_target_response_payload_bytes")
+    metrics::gauge!("zinder_ingest_source_batch_next_blocks").set(f64::from(current_blocks.get()));
+    metrics::gauge!("zinder_ingest_source_batch_max_blocks").set(f64::from(max_blocks.get()));
+    metrics::gauge!("zinder_ingest_source_batch_target_response_payload_bytes")
         .set(u64_to_f64(target_response_payload_bytes.get()));
 }
 
-fn record_source_segment_sizer_adjustment(
+fn record_source_batch_sizer_adjustment(
     reason: &'static str,
     previous_blocks: NonZeroU32,
     current_blocks: NonZeroU32,
@@ -1108,7 +1103,7 @@ fn record_source_segment_sizer_adjustment(
         return;
     }
     metrics::counter!(
-        "zinder_ingest_source_segment_sizing_adjustment_total",
+        "zinder_ingest_source_batch_sizing_adjustment_total",
         "reason" => reason
     )
     .increment(1);
@@ -1141,7 +1136,7 @@ mod tests {
 
     use super::{
         CANONICAL_STAGE_SOURCE_FETCH, PrefetchedSourceSegment, SourceBlockStreamState,
-        SourceSegmentFeedbackAction, SourceSegmentSizer, apply_source_segment_feedback_action,
+        SourceSegmentFeedbackAction, SourceSegmentSizer, apply_source_batch_feedback_action,
         insert_completed_source_segment, source_prefetch_queue_accounting,
     };
     use crate::{
@@ -1282,7 +1277,7 @@ mod tests {
         let watermark_before_feedback = state.source_fetch_watermark.snapshot();
         assert_eq!(watermark_before_feedback.reserved_bytes, 70);
         assert_eq!(watermark_before_feedback.reservations, 3);
-        apply_source_segment_feedback_action(&state, SourceSegmentFeedbackAction::ResponseTooLarge);
+        apply_source_batch_feedback_action(&state, SourceSegmentFeedbackAction::ResponseTooLarge);
         let retained = source_prefetch_queue_accounting(&state);
         assert_eq!(retained.completed_segment_count, 2);
         assert_eq!(retained.in_flight_segment_count, 1);
@@ -1302,7 +1297,7 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error>> {
         let state = test_source_prefetch_state()?;
 
-        apply_source_segment_feedback_action(&state, SourceSegmentFeedbackAction::DensityShrink);
+        apply_source_batch_feedback_action(&state, SourceSegmentFeedbackAction::DensityShrink);
 
         let accounting = source_prefetch_queue_accounting(&state);
         assert_eq!(accounting.completed_segment_count, 2);
@@ -1463,7 +1458,7 @@ mod tests {
             history_predecessor: None,
             from_height: BlockHeight::new(1),
             to_height: BlockHeight::new(8),
-            source_segment_sizer: Arc::new(Mutex::new(SourceSegmentSizer::new(
+            source_batch_sizer: Arc::new(Mutex::new(SourceSegmentSizer::new(
                 NonZeroU32::new(2).unwrap_or(NonZeroU32::MIN),
                 NonZeroU64::new(32).unwrap_or(NonZeroU64::MIN),
                 Arc::new(NetworkUpgradeActivations::empty(Network::ZcashRegtest)),

@@ -15,7 +15,7 @@ Run the commands from the repository root. Use the same Compose project
 name and env file as your deployment when switching an existing stack.
 
 ```bash
-env_file=deploy/profiles/mainnet/deploy.env  # Uses ZINDER_DEPLOYMENT__PROFILE=wallet in its zinder.env.
+env_file=deploy/profiles/mainnet/deploy.env  # Uses ZINDER_DEPLOYMENT__PRESET=wallet in its zinder.env.
 compose=(docker compose --env-file "$env_file" -f deploy/docker-compose.yml
   -f deploy/docker-compose.tor.yml --profile tor)
 
@@ -30,8 +30,8 @@ in `deploy/docker-compose.tor.yml` shares the writer's network
 namespace with the readers and Tor. It binds the listeners there to
 `127.0.0.1`, sets `security.allow_public_bind = false` on both Zinder
 processes, forces `PROXY` protocol allowlists to `none` on `zinder-serve`
-(`ZINDER_COMPAT__PROXY_PROTOCOL_TRUSTED_CIDRS=none` and
-`ZINDER_QUERY__PROXY_PROTOCOL_TRUSTED_CIDRS=none`), and removes the base
+(`ZINDER_LIGHTWALLETD__PROXY_PROTOCOL_TRUSTED_CIDRS=none` and
+`ZINDER_WALLET_QUERY__PROXY_PROTOCOL_TRUSTED_CIDRS=none`), and removes the base
 file's host port mappings. Leave the observability profile off and run
 operational probes inside the namespace. The base Compose host-port
 overrides do not change onion ports.
@@ -44,16 +44,16 @@ the onion service. The host needs outbound Tor connectivity. There are no
 host ports to forward from a home router.
 
 For a native installation, run Tor under a dedicated unprivileged account on
-the Zinder host and use the same mapping in its torrc. Set `compat.listen_addr`
-to `127.0.0.1:9067`, `query.listen_addr` to `127.0.0.1:9102`, and keep ops
+the Zinder host and use the same mapping in its torrc. Set `lightwalletd.listen_addr`
+to `127.0.0.1:9067`, `wallet_query.listen_addr` to `127.0.0.1:9102`, and keep ops
 and control on loopback. Leave `security.allow_public_bind` and
-`trust_proxy_client_address` off. Use the Tor account's private, writable data
+`trust_client_address_header` off. Use the Tor account's private, writable data
 directory for `HiddenServiceDir`. See the [Tor setup guide](https://community.torproject.org/onion-services/setup/).
 
 ## Wallet connection patterns over Tor
 
-Use `client_key = "connection"` under both `compat.range_admission` and
-`query.range_admission` for onion listeners.
+Use `client_key = "connection"` under both `lightwalletd.range_admission` and
+`wallet_query.range_admission` for onion listeners.
 With `client_key = "subnet"`, every wallet forwarded from the onion service's
 loopback address shares one `max_streams_per_client` quota. The same key also
 groups wallets behind one Tor exit or NAT into one quota. See [range-admission
@@ -242,7 +242,7 @@ To keep those lookups within your own infrastructure, use upstream nodes you
 operate, including any fallbacks. If you use a third-party node, set
 `ZINDER_STORAGE__FULL_BLOCKS=true` in your Compose runtime `zinder.env` file and build a store
 that retains the transaction bodies. Zinder can then serve those mined reads
-locally. Changing retention requires a new store. See [Configuration](../reference/configuration.md#deployment-profiles).
+locally. Changing retention requires a new store. See [Configuration](../reference/configuration.md#deployment-presets).
 
 ### CompactTxStreamer
 

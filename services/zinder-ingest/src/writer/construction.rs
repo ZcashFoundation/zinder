@@ -64,11 +64,11 @@ const CANONICAL_PREPARE_MEMORY_UNIT_BYTES: u64 = 1_024;
 const CANONICAL_PREPARE_RAW_BLOCK_MULTIPLIER: u64 = 16;
 const CANONICAL_PREPARE_FIXED_BYTES: u64 = 64 * 1_024;
 const MIB: u64 = 1_024 * 1_024;
-const DEFAULT_SOURCE_SEGMENT_TARGET_RESPONSE_BYTES: u64 = 32 * MIB;
-const DEFAULT_SOURCE_SEGMENT_MAX_BLOCKS: u32 = 64;
+const DEFAULT_SOURCE_BATCH_TARGET_RESPONSE_BYTES: u64 = 32 * MIB;
+const DEFAULT_SOURCE_BATCH_MAX_BLOCKS: u32 = 64;
 /// Each segment block is one JSON-RPC batch entry, and Zakura rejects a batch
 /// with more than 1,000 entries.
-const SOURCE_SEGMENT_MAX_BLOCKS_CEILING: u32 = 1_000;
+const SOURCE_BATCH_MAX_BLOCKS_CEILING: u32 = 1_000;
 const DEFAULT_SOURCE_FETCH_MAX_IN_FLIGHT_REQUESTS: u32 = 12;
 const FALLBACK_SOURCE_FETCH_MAX_IN_FLIGHT_BYTES: u64 = 384 * MIB;
 const FALLBACK_BLOCK_PREPARE_MEMORY_WATERMARK_BYTES: u64 = 512 * MIB;
@@ -103,9 +103,9 @@ pub struct CanonicalPipelineLimits {
     /// Maximum bytes accepted from one source response.
     pub max_response_bytes: NonZeroU64,
     /// Adaptive target for one source response payload.
-    pub source_segment_target_response_bytes: NonZeroU64,
-    /// Maximum blocks requested in one source segment.
-    pub source_segment_max_blocks: NonZeroU32,
+    pub source_batch_target_response_bytes: NonZeroU64,
+    /// Maximum blocks requested in one source batch.
+    pub source_batch_max_blocks: NonZeroU32,
     /// Maximum concurrent source-segment requests.
     pub source_fetch_max_in_flight_requests: NonZeroU32,
     /// Aggregate byte watermark for in-flight source responses.
@@ -140,13 +140,13 @@ impl CanonicalPipelineLimits {
         .max(max_response_bytes);
         Self {
             max_response_bytes,
-            source_segment_target_response_bytes: NonZeroU64::new(
+            source_batch_target_response_bytes: NonZeroU64::new(
                 max_response_bytes
                     .get()
-                    .min(DEFAULT_SOURCE_SEGMENT_TARGET_RESPONSE_BYTES),
+                    .min(DEFAULT_SOURCE_BATCH_TARGET_RESPONSE_BYTES),
             )
             .unwrap_or(NonZeroU64::MIN),
-            source_segment_max_blocks: NonZeroU32::new(DEFAULT_SOURCE_SEGMENT_MAX_BLOCKS)
+            source_batch_max_blocks: NonZeroU32::new(DEFAULT_SOURCE_BATCH_MAX_BLOCKS)
                 .unwrap_or(NonZeroU32::MIN),
             source_fetch_max_in_flight_requests: NonZeroU32::new(
                 DEFAULT_SOURCE_FETCH_MAX_IN_FLIGHT_REQUESTS,
@@ -185,18 +185,18 @@ impl CanonicalPipelineLimits {
 
     /// Returns these explicit limits after validating their cross-field invariants.
     pub fn validate(self) -> Result<Self, CanonicalPipelineLimitsError> {
-        if self.source_segment_max_blocks.get() > SOURCE_SEGMENT_MAX_BLOCKS_CEILING {
+        if self.source_batch_max_blocks.get() > SOURCE_BATCH_MAX_BLOCKS_CEILING {
             return Err(
                 CanonicalPipelineLimitsError::SourceSegmentExceedsBatchLimit {
-                    source_segment_max_blocks: self.source_segment_max_blocks,
-                    max_batch_entries: SOURCE_SEGMENT_MAX_BLOCKS_CEILING,
+                    source_batch_max_blocks: self.source_batch_max_blocks,
+                    max_batch_entries: SOURCE_BATCH_MAX_BLOCKS_CEILING,
                 },
             );
         }
-        if self.source_segment_target_response_bytes > self.max_response_bytes {
+        if self.source_batch_target_response_bytes > self.max_response_bytes {
             return Err(
                 CanonicalPipelineLimitsError::SourceTargetExceedsResponseLimit {
-                    source_segment_target_response_bytes: self.source_segment_target_response_bytes,
+                    source_batch_target_response_bytes: self.source_batch_target_response_bytes,
                     max_response_bytes: self.max_response_bytes,
                 },
             );
@@ -217,23 +217,23 @@ impl CanonicalPipelineLimits {
 #[derive(Clone, Copy, Debug, Error, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum CanonicalPipelineLimitsError {
-    /// One source segment would need more JSON-RPC batch entries than a node accepts.
+    /// One source batch would need more JSON-RPC batch entries than a node accepts.
     #[error(
-        "source segment max blocks {source_segment_max_blocks} exceeds the node batch limit of {max_batch_entries} requests"
+        "source batch max blocks {source_batch_max_blocks} exceeds the node batch limit of {max_batch_entries} requests"
     )]
     SourceSegmentExceedsBatchLimit {
-        /// Configured maximum blocks in one source segment.
-        source_segment_max_blocks: NonZeroU32,
+        /// Configured maximum blocks in one source batch.
+        source_batch_max_blocks: NonZeroU32,
         /// Largest JSON-RPC batch every supported node accepts.
         max_batch_entries: u32,
     },
     /// The adaptive response target is larger than the node response cap.
     #[error(
-        "source segment target {source_segment_target_response_bytes} exceeds maximum response {max_response_bytes}"
+        "source batch target {source_batch_target_response_bytes} exceeds maximum response {max_response_bytes}"
     )]
     SourceTargetExceedsResponseLimit {
         /// Configured adaptive response target.
-        source_segment_target_response_bytes: NonZeroU64,
+        source_batch_target_response_bytes: NonZeroU64,
         /// Maximum response accepted from the node.
         max_response_bytes: NonZeroU64,
     },
@@ -287,9 +287,9 @@ impl CanonicalConstructionConfig {
             request_timeout,
             pipeline_limits: CanonicalPipelineLimits {
                 max_response_bytes: NonZeroU64::new(16 * MIB).unwrap_or(NonZeroU64::MIN),
-                source_segment_target_response_bytes: NonZeroU64::new(8 * MIB)
+                source_batch_target_response_bytes: NonZeroU64::new(8 * MIB)
                     .unwrap_or(NonZeroU64::MIN),
-                source_segment_max_blocks: NonZeroU32::new(8).unwrap_or(NonZeroU32::MIN),
+                source_batch_max_blocks: NonZeroU32::new(8).unwrap_or(NonZeroU32::MIN),
                 source_fetch_max_in_flight_requests: NonZeroU32::new(2).unwrap_or(NonZeroU32::MIN),
                 source_fetch_max_in_flight_bytes: NonZeroU64::new(32 * MIB)
                     .unwrap_or(NonZeroU64::MIN),
@@ -924,9 +924,9 @@ fn canonical_source_fetch_config(
     known_source_tip_height: Option<BlockHeight>,
 ) -> CanonicalSourceFetchConfig {
     let first_height = build_plan.history_bounds().first_available_height();
-    let source_segment_sizer = Arc::new(Mutex::new(SourceSegmentSizer::new(
-        config.pipeline_limits.source_segment_max_blocks,
-        config.pipeline_limits.source_segment_target_response_bytes,
+    let source_batch_sizer = Arc::new(Mutex::new(SourceSegmentSizer::new(
+        config.pipeline_limits.source_batch_max_blocks,
+        config.pipeline_limits.source_batch_target_response_bytes,
         Arc::clone(&config.network_upgrade_activations),
         first_height,
     )));
@@ -939,12 +939,12 @@ fn canonical_source_fetch_config(
         from_height: first_height,
         to_height: build_plan.build_tip().height,
         max_response_bytes: config.pipeline_limits.max_response_bytes,
-        target_response_payload_bytes: config.pipeline_limits.source_segment_target_response_bytes,
+        target_response_payload_bytes: config.pipeline_limits.source_batch_target_response_bytes,
         source_fetch_max_in_flight_requests: config
             .pipeline_limits
             .source_fetch_max_in_flight_requests,
         source_fetch_max_in_flight_bytes: config.pipeline_limits.source_fetch_max_in_flight_bytes,
-        source_segment_sizer,
+        source_batch_sizer,
         known_source_tip,
     }
 }
@@ -2396,8 +2396,8 @@ mod tests {
         );
 
         assert_eq!(limits.max_response_bytes.get(), 64 * MIB);
-        assert_eq!(limits.source_segment_target_response_bytes.get(), 32 * MIB);
-        assert_eq!(limits.source_segment_max_blocks.get(), 64);
+        assert_eq!(limits.source_batch_target_response_bytes.get(), 32 * MIB);
+        assert_eq!(limits.source_batch_max_blocks.get(), 64);
         assert_eq!(limits.source_fetch_max_in_flight_requests.get(), 12);
         assert_eq!(limits.source_fetch_max_in_flight_bytes.get(), 160 * MIB);
         assert_eq!(limits.block_prepare_concurrency.get(), 10);
@@ -2411,15 +2411,15 @@ mod tests {
             NonZeroU32::MIN,
             NonZeroU64::new(64 * MIB).unwrap_or(NonZeroU64::MIN),
         );
-        limits.source_segment_max_blocks = NonZeroU32::new(1_000).unwrap_or(NonZeroU32::MIN);
+        limits.source_batch_max_blocks = NonZeroU32::new(1_000).unwrap_or(NonZeroU32::MIN);
         assert_eq!(limits.validate(), Ok(limits));
 
-        limits.source_segment_max_blocks = NonZeroU32::new(1_001).unwrap_or(NonZeroU32::MIN);
+        limits.source_batch_max_blocks = NonZeroU32::new(1_001).unwrap_or(NonZeroU32::MIN);
         assert_eq!(
             limits.validate(),
             Err(
                 CanonicalPipelineLimitsError::SourceSegmentExceedsBatchLimit {
-                    source_segment_max_blocks: limits.source_segment_max_blocks,
+                    source_batch_max_blocks: limits.source_batch_max_blocks,
                     max_batch_entries: 1_000,
                 }
             )

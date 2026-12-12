@@ -3,7 +3,7 @@
 
 use std::time::{Duration, Instant};
 
-use zinder_segments::{ShieldedFrameCheck, ShieldedFrameCheckTimer};
+use zinder_segment_format::{ShieldedFrameCheck, ShieldedFrameCheckTimer};
 
 /// Histogram of the time to open and admit one settled segment reader.
 const READER_OPEN_DURATION_METRIC: &str =

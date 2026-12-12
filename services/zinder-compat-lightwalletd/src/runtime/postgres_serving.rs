@@ -9,16 +9,16 @@ use zinder_postgres::{
     PostgresCanonicalReader as PgCanonicalReader, PostgresCanonicalSnapshot, PostgresReaderConfig,
     PostgresStoreError, PostgresWriterFenceStatus, PostgresWriterUpgradePark,
 };
-use zinder_query::{
-    ForwardedReadConfigSection, ForwardedReadLimit, PostgresCanonicalReader, ServedCanonicalReader,
-    build_postgres_pool_config, build_segment_blob_store,
-};
 use zinder_runtime::{
     ConfigError, Readiness, ReadinessCause, ReadinessInput, ReadinessState, RuntimeService,
     StartupPhase, SupervisedRuntime, SupervisedTasks, spawn_ops_endpoint_for,
 };
 use zinder_source::{DEFAULT_NODE_HEALTH_POLL_INTERVAL_MS, NodeSource as _, ZebraJsonRpcSource};
 use zinder_store::RawBlobRetention;
+use zinder_wallet_query::{
+    ForwardedReadConfigSection, ForwardedReadLimit, PostgresCanonicalReader, ServedCanonicalReader,
+    build_postgres_pool_config, build_segment_blob_store,
+};
 
 use super::{
     LightwalletdConfig, LightwalletdConfigError, configured_ping, configured_tip_wait,
@@ -47,7 +47,7 @@ pub(super) async fn run_postgres_canonical(
     let open_storage_phase = StartupPhase::OpenStorage.start();
     let cancel = runtime.stopping();
     let mut ops_handle = spawn_ops_endpoint_for(
-        RuntimeService::CompatLightwalletd,
+        RuntimeService::Lightwalletd,
         config.ops_listen_addr,
         env!("CARGO_PKG_VERSION"),
         encode_zinder_native_chain_name(config.network),
@@ -113,8 +113,8 @@ pub(super) async fn run_postgres_canonical(
         .supervise(server, tasks, || serving_readiness.publish_shutting_down())
         .await;
     tracing::info!(
-        target: "zinder::compat_lightwalletd",
-        event = "compat_stopped",
+        target: "zinder::lightwalletd",
+        event = "lightwalletd_stopped",
         serving = config.serving.as_str(),
         storage_engine = "postgres",
         "lightwalletd-compatible gRPC server stopped"
@@ -211,9 +211,9 @@ fn build_server_and_tasks(
 fn admit_light_wallet_source(
     config: &LightwalletdConfig,
 ) -> Result<ZebraJsonRpcSource, LightwalletdConfigError> {
-    if config.serving != super::CompatServing::LightWallet {
+    if config.serving != super::LightwalletdServing::LightWallet {
         return Err(ConfigError::invalid(
-            "storage.engine = \"postgres\" requires compat.serving = \"light-wallet\"",
+            "storage.engine = \"postgres\" requires deployment.preset = \"light-wallet\"",
         )
         .into());
     }
@@ -297,7 +297,7 @@ async fn wait_for_ready_store(
             Err(PostgresStoreError::StoreNotReady { schema }) => {
                 if first_wait {
                     tracing::info!(
-                        target: "zinder::compat_lightwalletd",
+                        target: "zinder::lightwalletd",
                         %schema,
                         "waiting for PostgreSQL canonical construction to become ready"
                     );
@@ -409,7 +409,7 @@ fn spawn_postgres_refresh_task(
                 }
                 Err(error) => {
                     tracing::warn!(
-                        target: "zinder::compat_lightwalletd",
+                        target: "zinder::lightwalletd",
                         event = "postgres_canonical_refresh_failed",
                         %error,
                         "PostgreSQL canonical snapshot refresh failed"
@@ -559,8 +559,8 @@ fn log_postgres_compat_started(
     visible_height: u32,
 ) {
     tracing::info!(
-        target: "zinder::compat_lightwalletd",
-        event = "compat_started",
+        target: "zinder::lightwalletd",
+        event = "lightwalletd_started",
         serving = config.serving.as_str(),
         storage_engine = "postgres",
         network = encode_zinder_native_chain_name(config.network),
@@ -651,7 +651,7 @@ mod tests {
             assert_eq!(report.cause, expected_cause);
             assert_eq!(report.current_height, Some(100));
             assert!(report.degraded.iter().any(|dependency| {
-                dependency.input == ReadinessInput::IngestControl
+                dependency.dependency == ReadinessInput::IngestControl
                     && dependency.cause == ReadinessCause::WriterStatusUnavailable
             }));
         }
@@ -1533,7 +1533,7 @@ mod tests {
         assert_eq!(
             prolonged.degraded.as_slice(),
             &[zinder_runtime::ReadinessDependency {
-                input: ReadinessInput::IngestControl,
+                dependency: ReadinessInput::IngestControl,
                 cause: ReadinessCause::WriterStatusUnavailable,
             }]
         );

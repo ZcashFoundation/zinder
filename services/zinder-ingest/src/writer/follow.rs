@@ -325,14 +325,14 @@ where
         let (store, fence) =
             store.commit_live_append(append, self.network_upgrade_activations.as_ref())?;
         ChainTipVisibilityStage::WriterCommit.record(tip_polled_at.elapsed());
-        metrics::counter!("zinder_ingest_canonical_live_appends_total").increment(1);
-        metrics::histogram!("zinder_ingest_canonical_live_commit_seconds")
+        metrics::counter!("zinder_ingest_canonical_following_appends_total").increment(1);
+        metrics::histogram!("zinder_ingest_canonical_following_commit_seconds")
             .record(commit_started.elapsed().as_secs_f64());
         record_fence_metrics(&store, observed_tip);
         self.set_follow_readiness(fence.visible_tip(), Some(observed_tip));
         tracing::info!(
             target: "zinder::ingest",
-            event = "canonical_live_append_committed",
+            event = "canonical_following_append_committed",
             chain_epoch = fence.chain_epoch_id().value(),
             chain_event_sequence = fence.chain_event_sequence(),
             visible_tip_height = fence.visible_tip().height.value(),
@@ -358,14 +358,14 @@ where
         let (store, fence) = store
             .commit_live_replacement(replacement, self.network_upgrade_activations.as_ref())?;
         ChainTipVisibilityStage::WriterCommit.record(tip_polled_at.elapsed());
-        metrics::counter!("zinder_ingest_canonical_live_replacements_total").increment(1);
-        metrics::histogram!("zinder_ingest_canonical_live_replacement_commit_seconds")
+        metrics::counter!("zinder_ingest_canonical_following_replacements_total").increment(1);
+        metrics::histogram!("zinder_ingest_canonical_following_replacement_commit_seconds")
             .record(commit_started.elapsed().as_secs_f64());
         record_fence_metrics(&store, observed_tip);
         self.set_follow_readiness(fence.visible_tip(), Some(observed_tip));
         tracing::info!(
             target: "zinder::ingest",
-            event = "canonical_live_replacement_committed",
+            event = "canonical_following_replacement_committed",
             common_parent_height = common_parent.height.value(),
             common_parent_hash = ?common_parent.hash,
             chain_epoch = fence.chain_epoch_id().value(),
@@ -1599,7 +1599,7 @@ where
     .map_err(|source| CanonicalFollowError::PreparationTaskStopped {
         reason: source.to_string(),
     })??;
-    metrics::histogram!("zinder_ingest_canonical_live_prepare_seconds")
+    metrics::histogram!("zinder_ingest_canonical_following_prepare_seconds")
         .record(preparation_started.elapsed().as_secs_f64());
     let subtree_roots = confirm_live_subtree_roots(
         source,
@@ -1888,7 +1888,7 @@ where
         .map_err(|source| CanonicalFollowError::PreparationTaskStopped {
             reason: source.to_string(),
         })??;
-        metrics::histogram!("zinder_ingest_canonical_live_replacement_prepare_seconds")
+        metrics::histogram!("zinder_ingest_canonical_following_replacement_prepare_seconds")
             .record(preparation_started.elapsed().as_secs_f64());
         let subtree_roots = confirm_live_subtree_roots(
             source,

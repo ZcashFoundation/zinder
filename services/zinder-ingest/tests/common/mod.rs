@@ -1,7 +1,7 @@
 //! Shared helpers for `zinder-ingest`'s integration and live tests.
 //!
 //! These helpers turn a [`LiveTestEnv`] resolved from the unified env-var
-//! schema into node sources, drive regtest RPCs the production source does
+//! schema into block sources, drive regtest RPCs the production source does
 //! not expose, build a production serving pair from a live node, and render
 //! the ingest TOML shapes the CLI tests run.
 
@@ -19,16 +19,16 @@ use eyre::{Result, eyre};
 use zinder_core::NetworkUpgradeActivations;
 use zinder_core::{BlockHeight, BlockId, UnixTimestampMillis};
 use zinder_ingest::{CanonicalConstructionConfig, load_fresh_canonical};
-use zinder_query::{
-    RocksDbCanonicalReader, RocksDbWalletReader, WalletQueryApi, WalletServingPairSlot,
-    WalletServingReadPair,
-};
 use zinder_source::{NodeSource, ZebraJsonRpcSource, ZebraJsonRpcSourceOptions};
 use zinder_store::{
     CanonicalBaselinePublication, CanonicalReorgPolicy, CanonicalStoreBuildPlan, RawBlobRetention,
     RocksDbCanonicalBuilder, RocksDbResourceBudget,
 };
 use zinder_testkit::{WalletServingStoreFixture, live::LiveTestEnv};
+use zinder_wallet_query::{
+    RocksDbCanonicalReader, RocksDbWalletReader, WalletQueryApi, WalletServingPairSlot,
+    WalletServingReadPair,
+};
 
 /// Probes the upstream node tip via a fresh source.
 pub(crate) async fn fetch_live_tip_height(env: &LiveTestEnv) -> Result<BlockHeight> {
@@ -190,7 +190,7 @@ const LIVE_CANONICAL_REORG_WINDOW_BLOCKS: u32 = 100;
 pub(crate) struct LiveServingPair {
     /// Exact admitted canonical and wallet secondaries.
     pub(crate) slot: WalletServingPairSlot,
-    /// Probed node source for node-backed query methods.
+    /// Probed block source for node-backed query methods.
     pub(crate) source: ZebraJsonRpcSource,
     /// Owner of the store directories; dropping it removes them.
     pub(crate) store_fixture: WalletServingStoreFixture,

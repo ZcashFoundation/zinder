@@ -11,7 +11,7 @@
 #   docker run --rm -v z3-testnet-cookie:/auth:ro alpine cat /auth/.cookie \
 #     > "${ZINDER_OBSERVABILITY_WORK_DIR:-/tmp}/z3-testnet.cookie"
 #   export ZINDER_NODE__AUTH__METHOD=cookie
-#   export ZINDER_NODE__AUTH__PATH="${ZINDER_OBSERVABILITY_WORK_DIR:-/tmp}/z3-testnet.cookie"
+#   export ZINDER_NODE__AUTH__COOKIE_PATH="${ZINDER_OBSERVABILITY_WORK_DIR:-/tmp}/z3-testnet.cookie"
 #   ./scripts/observability-smoke.sh
 
 set -euo pipefail
@@ -26,7 +26,7 @@ PIDS_FILE="${WORK_DIR}/pids"
 REPORT_DIR="${WORK_DIR}/reports"
 WORK_DIR_MARKER="${WORK_DIR}/.zinder-observability-smoke-workdir"
 
-NETWORK="${ZINDER_OBSERVABILITY_NETWORK:-${ZINDER_NETWORK:-zcash-regtest}}"
+NETWORK="${ZINDER_OBSERVABILITY_NETWORK:-${ZINDER_NETWORK__NAME:-zcash-regtest}}"
 NODE_ADDR="${ZINDER_OBSERVABILITY_NODE_ADDR:-${ZINDER_NODE__JSON_RPC_ADDR:-http://127.0.0.1:39232}}"
 NODE_AUTH_USERNAME="${ZINDER_OBSERVABILITY_NODE_AUTH_USERNAME:-${ZINDER_NODE__AUTH__USERNAME:-zebra}}"
 NODE_AUTH_PASSWORD="${ZINDER_OBSERVABILITY_NODE_AUTH_PASSWORD:-${ZINDER_NODE__AUTH__PASSWORD:-zebra}}"
@@ -35,16 +35,16 @@ PROMETHEUS_PORT="${ZINDER_PROMETHEUS_PORT:-9095}"
 PROMETHEUS_STACK_LABEL="${ZINDER_OBSERVABILITY_PROMETHEUS_STACK_LABEL:-zinder-local}"
 GRAFANA_PORT="${ZINDER_GRAFANA_PORT:-3002}"
 INGEST_OPS_ADDR="${ZINDER_OBSERVABILITY_INGEST_OPS_ADDR:-0.0.0.0:9190}"
-COMPAT_OPS_ADDR="${ZINDER_OBSERVABILITY_COMPAT_OPS_ADDR:-0.0.0.0:9192}"
-QUERY_OPS_ADDR="${ZINDER_OBSERVABILITY_QUERY_OPS_ADDR:-0.0.0.0:9193}"
+COMPAT_OPS_ADDR="${ZINDER_OBSERVABILITY_LIGHTWALLETD_OPS_ADDR:-0.0.0.0:9192}"
+QUERY_OPS_ADDR="${ZINDER_OBSERVABILITY_WALLET_QUERY_OPS_ADDR:-0.0.0.0:9193}"
 PROJECTOR_OPS_ADDR="${ZINDER_OBSERVABILITY_PROJECTOR_OPS_ADDR:-0.0.0.0:9194}"
 INGEST_CONTROL_ADDR="${ZINDER_OBSERVABILITY_INGEST_CONTROL_ADDR:-${ZINDER_OBSERVABILITY_WRITER_STATUS_ADDR:-127.0.0.1:9100}}"
-COMPAT_GRPC_ADDR="${ZINDER_OBSERVABILITY_COMPAT_GRPC_ADDR:-127.0.0.1:9067}"
-QUERY_GRPC_ADDR="${ZINDER_OBSERVABILITY_QUERY_GRPC_ADDR:-127.0.0.1:9102}"
+COMPAT_GRPC_ADDR="${ZINDER_OBSERVABILITY_LIGHTWALLETD_GRPC_ADDR:-127.0.0.1:9067}"
+QUERY_GRPC_ADDR="${ZINDER_OBSERVABILITY_WALLET_QUERY_GRPC_ADDR:-127.0.0.1:9102}"
 
 BULK_CATCHUP_BLOCKS="${ZINDER_OBSERVABILITY_BULK_CATCHUP_BLOCKS:-50}"
-SOURCE_SEGMENT_MAX_BLOCKS="${ZINDER_OBSERVABILITY_SOURCE_SEGMENT_MAX_BLOCKS:-16}"
-SOURCE_SEGMENT_TARGET_RESPONSE_BYTES="${ZINDER_OBSERVABILITY_SOURCE_SEGMENT_TARGET_RESPONSE_BYTES:-33554432}"
+SOURCE_BATCH_MAX_BLOCKS="${ZINDER_OBSERVABILITY_SOURCE_BATCH_MAX_BLOCKS:-16}"
+SOURCE_BATCH_TARGET_RESPONSE_BYTES="${ZINDER_OBSERVABILITY_SOURCE_BATCH_TARGET_RESPONSE_BYTES:-33554432}"
 SOURCE_FETCH_MAX_IN_FLIGHT_REQUESTS="${ZINDER_OBSERVABILITY_SOURCE_FETCH_MAX_IN_FLIGHT_REQUESTS:-12}"
 SOURCE_FETCH_MAX_IN_FLIGHT_BYTES="${ZINDER_OBSERVABILITY_SOURCE_FETCH_MAX_IN_FLIGHT_BYTES:-402653184}"
 BLOCK_PREPARE_CONCURRENCY="${ZINDER_OBSERVABILITY_BLOCK_PREPARE_CONCURRENCY:-16}"
@@ -55,13 +55,13 @@ CALIBRATION_RUNS="${ZINDER_OBSERVABILITY_RUNS:-5}"
 LIGHTWALLETD_TESTCLIENT="${ZINDER_OBSERVABILITY_LIGHTWALLETD_TESTCLIENT:-0}"
 LIGHTWALLETD_REPO="${ZINDER_OBSERVABILITY_LIGHTWALLETD_REPO:-}"
 CERTIFY_TOPOLOGY="${ZINDER_OBSERVABILITY_CERTIFY_TOPOLOGY:-0}"
-COMPAT_REPLICA_LAG_THRESHOLD_CHAIN_EPOCHS="${ZINDER_OBSERVABILITY_COMPAT_REPLICA_LAG_THRESHOLD_CHAIN_EPOCHS:-4}"
+COMPAT_REPLICA_LAG_THRESHOLD_CHAIN_EPOCHS="${ZINDER_OBSERVABILITY_LIGHTWALLETD_REPLICA_LAG_THRESHOLD_CHAIN_EPOCHS:-4}"
 CERTIFICATION_LAG_BLOCKS="${ZINDER_OBSERVABILITY_CERTIFICATION_LAG_BLOCKS:-$((COMPAT_REPLICA_LAG_THRESHOLD_CHAIN_EPOCHS + 1))}"
 
 INGEST_CONFIG="${CONFIG_DIR}/zinder-ingest.toml"
 PROJECTOR_CONFIG="${CONFIG_DIR}/zinder-projector.toml"
-COMPAT_CONFIG="${CONFIG_DIR}/zinder-compat-lightwalletd.toml"
-QUERY_CONFIG="${CONFIG_DIR}/zinder-query.toml"
+COMPAT_CONFIG="${CONFIG_DIR}/zinder-lightwalletd.toml"
+QUERY_CONFIG="${CONFIG_DIR}/zinder-wallet-query.toml"
 
 BULK_CATCHUP_SECONDS="null"
 RESTORE_STATUS="not_exercised"
@@ -150,7 +150,7 @@ validate_harness_configuration() {
     die "ZINDER_OBSERVABILITY_CERTIFY_TOPOLOGY must be 0 or 1"
   fi
   if ! [[ "$COMPAT_REPLICA_LAG_THRESHOLD_CHAIN_EPOCHS" =~ ^[0-9]+$ ]]; then
-    die "ZINDER_OBSERVABILITY_COMPAT_REPLICA_LAG_THRESHOLD_CHAIN_EPOCHS must be a non-negative integer"
+    die "ZINDER_OBSERVABILITY_LIGHTWALLETD_REPLICA_LAG_THRESHOLD_CHAIN_EPOCHS must be a non-negative integer"
   fi
   if ! [[ "$CERTIFICATION_LAG_BLOCKS" =~ ^[1-9][0-9]*$ ]]; then
     die "ZINDER_OBSERVABILITY_CERTIFICATION_LAG_BLOCKS must be a positive integer"
@@ -221,8 +221,8 @@ service_ops_addr() {
   case "$1" in
     zinder-ingest) printf '%s' "$INGEST_OPS_ADDR" ;;
     zinder-projector) printf '%s' "$PROJECTOR_OPS_ADDR" ;;
-    zinder-query) printf '%s' "$QUERY_OPS_ADDR" ;;
-    zinder-compat-lightwalletd) printf '%s' "$COMPAT_OPS_ADDR" ;;
+    zinder-wallet-query) printf '%s' "$QUERY_OPS_ADDR" ;;
+    zinder-lightwalletd) printf '%s' "$COMPAT_OPS_ADDR" ;;
     *) die "unknown Zinder service: $1" ;;
   esac
 }
@@ -275,7 +275,7 @@ capture_readiness_sample() {
   sample_file="${EVIDENCE_DIR}/readiness/${sample_prefix}.json"
   sample_rows_file="$(mktemp "${WORK_DIR}/readiness-sample.XXXXXX")"
 
-  for service in zinder-ingest zinder-projector zinder-query zinder-compat-lightwalletd; do
+  for service in zinder-ingest zinder-projector zinder-wallet-query zinder-lightwalletd; do
     url="$(service_ready_url "$service")"
     body_file="$(mktemp "${WORK_DIR}/readiness-body.XXXXXX")"
     if ! http_status="$(curl -sS --output "$body_file" --write-out '%{http_code}' "$url" 2>/dev/null)"; then
@@ -348,8 +348,8 @@ wait_complete_readiness() {
   local timeout_seconds="${2:-900}"
   wait_service_ready zinder-ingest "$timeout_seconds"
   wait_service_ready zinder-projector "$timeout_seconds"
-  wait_service_ready zinder-query "$timeout_seconds"
-  wait_service_ready zinder-compat-lightwalletd "$timeout_seconds"
+  wait_service_ready zinder-wallet-query "$timeout_seconds"
+  wait_service_ready zinder-lightwalletd "$timeout_seconds"
   capture_readiness_sample "$label"
   record_evidence_event "$label" passed "all four services traffic-ready"
 }
@@ -504,7 +504,7 @@ name = "${network}"
 
 [node]
 json_rpc_addr = "${node_addr}"
-request_timeout_secs = 30
+request_timeout_seconds = 30
 max_response_bytes = 67108864
 
 [node.auth]
@@ -516,12 +516,12 @@ password = "${node_password}"
 path = "${storage_path}"
 
 [ingest]
-source = "zebra-json-rpc"
+block_source = "json-rpc"
 reorg_window_blocks = 100
 
 [ingest.construction]
-source_segment_max_blocks = ${SOURCE_SEGMENT_MAX_BLOCKS}
-source_segment_target_response_bytes = ${SOURCE_SEGMENT_TARGET_RESPONSE_BYTES}
+source_batch_max_blocks = ${SOURCE_BATCH_MAX_BLOCKS}
+source_batch_target_response_bytes = ${SOURCE_BATCH_TARGET_RESPONSE_BYTES}
 source_fetch_max_in_flight_requests = ${SOURCE_FETCH_MAX_IN_FLIGHT_REQUESTS}
 source_fetch_max_in_flight_bytes = ${SOURCE_FETCH_MAX_IN_FLIGHT_BYTES}
 block_prepare_concurrency = ${BLOCK_PREPARE_CONCURRENCY}
@@ -582,7 +582,7 @@ secondary_path = "${query_wallet_secondary_path}"
 [ingest_control]
 addr = "http://${INGEST_CONTROL_ADDR}"
 
-[query]
+[wallet_query]
 listen_addr = "${QUERY_GRPC_ADDR}"
 reorg_window_blocks = 100
 
@@ -591,7 +591,7 @@ listen_addr = "none"
 
 [node]
 json_rpc_addr = "${node_addr}"
-request_timeout_secs = 30
+request_timeout_seconds = 30
 max_response_bytes = 16777216
 
 [node.auth]
@@ -620,7 +620,7 @@ secondary_path = "${compat_wallet_secondary_path}"
 [ingest_control]
 addr = "http://${INGEST_CONTROL_ADDR}"
 
-[compat]
+[lightwalletd]
 listen_addr = "${COMPAT_GRPC_ADDR}"
 
 [ops]
@@ -628,7 +628,7 @@ listen_addr = "none"
 
 [node]
 json_rpc_addr = "${node_addr}"
-request_timeout_secs = 30
+request_timeout_seconds = 30
 max_response_bytes = 16777216
 
 [node.auth]
@@ -645,8 +645,8 @@ service_executable() {
   case "$1" in
     zinder-ingest) printf '%s' "${ROOT_DIR}/target/debug/zinder run ingest" ;;
     zinder-projector) printf '%s' "${ROOT_DIR}/target/debug/zinder run projector" ;;
-    zinder-query) printf '%s' "${ROOT_DIR}/target/debug/zinder run query" ;;
-    zinder-compat-lightwalletd) printf '%s' "${ROOT_DIR}/target/debug/zinder run lightwalletd" ;;
+    zinder-wallet-query) printf '%s' "${ROOT_DIR}/target/debug/zinder run wallet-query" ;;
+    zinder-lightwalletd) printf '%s' "${ROOT_DIR}/target/debug/zinder run lightwalletd" ;;
     *) return 1 ;;
   esac
 }
@@ -801,14 +801,14 @@ start_service() {
         --config "$PROJECTOR_CONFIG" \
         --ops-listen-addr "$PROJECTOR_OPS_ADDR"
       ;;
-    zinder-query)
-      start_process zinder-query \
-        "${ROOT_DIR}/target/debug/zinder" run query \
+    zinder-wallet-query)
+      start_process zinder-wallet-query \
+        "${ROOT_DIR}/target/debug/zinder" run wallet-query \
         --config "$QUERY_CONFIG" \
         --ops-listen-addr "$QUERY_OPS_ADDR"
       ;;
-    zinder-compat-lightwalletd)
-      start_process zinder-compat-lightwalletd \
+    zinder-lightwalletd)
+      start_process zinder-lightwalletd \
         "${ROOT_DIR}/target/debug/zinder" run lightwalletd \
         --config "$COMPAT_CONFIG" \
         --ops-listen-addr "$COMPAT_OPS_ADDR"
@@ -1089,7 +1089,7 @@ run_controlled_projector_lag() {
   fi
   TARGET_TIP_HEIGHT="$after_tip"
 
-  wait_service_readiness_cause zinder-compat-lightwalletd replica_lagging 240
+  wait_service_readiness_cause zinder-lightwalletd replica_lagging 240
   local unavailable_output="${EVIDENCE_DIR}/grpc/compact-tx-streamer-during-projector-lag.txt"
   if lightwalletd_grpc '{}' cash.z.wallet.sdk.rpc.CompactTxStreamer/GetLatestBlock \
     >"$unavailable_output" 2>&1; then
@@ -1127,7 +1127,7 @@ run_controlled_projector_lag() {
 
 run_restart_certification() {
   local service
-  for service in zinder-compat-lightwalletd zinder-query zinder-projector zinder-ingest; do
+  for service in zinder-lightwalletd zinder-wallet-query zinder-projector zinder-ingest; do
     restart_service "$service"
     canonical_control_grpc >"${EVIDENCE_DIR}/grpc/writer-status-after-restart-${service}.json"
     native_wallet_grpc '{}' zinder.v1.wallet.WalletQuery/ServerInfo \
@@ -1298,7 +1298,7 @@ run_lightwalletd_testclient() {
   case "$COMPAT_GRPC_ADDR" in
     127.0.0.1:9067 | localhost:9067) ;;
     *)
-      die "lightwalletd testclient hard-codes localhost:9067; set ZINDER_OBSERVABILITY_COMPAT_GRPC_ADDR=127.0.0.1:9067"
+      die "lightwalletd testclient hard-codes localhost:9067; set ZINDER_OBSERVABILITY_LIGHTWALLETD_GRPC_ADDR=127.0.0.1:9067"
       ;;
   esac
 
@@ -1371,10 +1371,10 @@ snapshot() {
   print_query_summary "readiness sync lag" 'zinder_readiness_sync_lag_blocks'
   print_query_summary "readiness replica lag" 'zinder_readiness_replica_lag_chain_epochs'
   print_query_summary "node requests" 'sum by (service, method, status, error_class) (zinder_node_request_total)'
-  print_query_summary "canonical committed rate 5m" 'sum(rate(zinder_ingest_canonical_live_appends_total[5m]))'
-  print_query_summary "canonical committed rate 15m" 'sum(rate(zinder_ingest_canonical_live_appends_total[15m]))'
-  print_query_summary "canonical committed rate 30m" 'sum(rate(zinder_ingest_canonical_live_appends_total[30m]))'
-  print_query_summary "canonical committed rate 60m" 'sum(rate(zinder_ingest_canonical_live_appends_total[1h]))'
+  print_query_summary "canonical committed rate 5m" 'sum(rate(zinder_ingest_canonical_following_appends_total[5m]))'
+  print_query_summary "canonical committed rate 15m" 'sum(rate(zinder_ingest_canonical_following_appends_total[15m]))'
+  print_query_summary "canonical committed rate 30m" 'sum(rate(zinder_ingest_canonical_following_appends_total[30m]))'
+  print_query_summary "canonical committed rate 60m" 'sum(rate(zinder_ingest_canonical_following_appends_total[1h]))'
   print_query_summary "canonical writer height" 'zinder_ingest_canonical_tip_height'
   print_query_summary "canonical lag" 'zinder_ingest_canonical_lag_blocks'
   print_query_summary "source request average 15m" 'sum by (operation) (rate(zinder_ingest_source_request_duration_seconds_sum[15m])) / sum by (operation) (rate(zinder_ingest_source_request_duration_seconds_count[15m]))'
@@ -1385,13 +1385,13 @@ snapshot() {
   print_query_summary "memory pressure 15m" 'avg_over_time(zinder_ingest_memory_pressure_ratio[15m])'
   print_query_summary "materialized-view replay state" 'zinder_materialized_view_replay_budget_state'
   print_query_summary "materialized-view replay effective batch" 'zinder_materialized_view_replay_effective_batch_blocks'
-  print_query_summary "ingest live appends" 'sum by (service) (zinder_ingest_canonical_live_appends_total)'
+  print_query_summary "ingest live appends" 'sum by (service) (zinder_ingest_canonical_following_appends_total)'
   print_query_summary "ingest writer progress" 'zinder_ingest_canonical_chain_epoch'
-  print_query_summary "compat wallet-serving pair publications" 'zinder_wallet_serving_pair_publisher_publications_total{service="zinder-compat-lightwalletd"}'
-  print_query_summary "compat wallet-serving pair convergence" 'sum by (outcome) (zinder_wallet_serving_pair_publisher_convergence_total{service="zinder-compat-lightwalletd"})'
-  print_query_summary "compat wallet-serving pair replica lag" 'zinder_wallet_serving_pair_publisher_replica_lag_chain_epochs{service="zinder-compat-lightwalletd"}'
-  print_query_summary "compat writer-status requests" 'sum by (status) (zinder_wallet_serving_writer_status_total{service="zinder-compat-lightwalletd"})'
-  print_query_summary "compat writer-status available" 'zinder_wallet_serving_writer_status_available{service="zinder-compat-lightwalletd"}'
+  print_query_summary "compat wallet-serving pair publications" 'zinder_wallet_serving_pair_publisher_publications_total{service="zinder-lightwalletd"}'
+  print_query_summary "compat wallet-serving pair convergence" 'sum by (outcome) (zinder_wallet_serving_pair_publisher_convergence_total{service="zinder-lightwalletd"})'
+  print_query_summary "compat wallet-serving pair replica lag" 'zinder_wallet_serving_pair_publisher_replica_lag_chain_epochs{service="zinder-lightwalletd"}'
+  print_query_summary "compat writer-status requests" 'sum by (status) (zinder_wallet_serving_writer_status_total{service="zinder-lightwalletd"})'
+  print_query_summary "compat writer-status available" 'zinder_wallet_serving_writer_status_available{service="zinder-lightwalletd"}'
   print_query_summary "node rpc p95" 'histogram_quantile(0.95, sum by (le, method) (rate(zinder_node_request_duration_seconds_bucket[15m])))'
   print_query_summary "rocksdb properties" 'zinder_store_rocksdb_property'
 }
@@ -1419,7 +1419,7 @@ wait_no_traffic_blocking_readiness() {
 
 archive_runtime_evidence() {
   local service metrics_url commit_sha git_describe node_discovery
-  for service in zinder-ingest zinder-projector zinder-query zinder-compat-lightwalletd; do
+  for service in zinder-ingest zinder-projector zinder-wallet-query zinder-lightwalletd; do
     metrics_url="http://$(local_url_addr "$(service_ops_addr "$service")")/metrics"
     curl -fsS "$metrics_url" >"${EVIDENCE_DIR}/metrics/${service}.prom"
   done
@@ -1532,7 +1532,7 @@ write_readiness_report() {
   report_readiness_replica_lag_chain_epochs="$(prometheus_max_value 'max(zinder_readiness_replica_lag_chain_epochs)')"
   report_canonical_writer_height="$(prometheus_max_value 'max(zinder_ingest_canonical_tip_height)')"
   report_canonical_lag_blocks="$(prometheus_max_value 'max(zinder_ingest_canonical_lag_blocks)')"
-  report_canonical_rate_blocks_per_second="$(prometheus_max_value 'sum(rate(zinder_ingest_canonical_live_appends_total[5m]))')"
+  report_canonical_rate_blocks_per_second="$(prometheus_max_value 'sum(rate(zinder_ingest_canonical_following_appends_total[5m]))')"
   report_materialized_view_replay_height="$(prometheus_max_value 'max(zinder_materialized_view_replay_height)')"
   report_materialized_view_replay_tip_height="$(prometheus_max_value 'max(zinder_materialized_view_replay_tip_height)')"
   report_materialized_view_replay_lag_blocks="$(prometheus_max_value 'max(zinder_materialized_view_replay_lag_blocks)')"
@@ -1541,12 +1541,12 @@ write_readiness_report() {
   report_materialized_view_replay_caught_up="$(prometheus_max_value 'max(zinder_materialized_view_replay_caught_up)')"
   report_memory_pressure_ratio="$(prometheus_max_value 'max(zinder_ingest_memory_pressure_ratio)')"
   report_node_rpc_p95_seconds="$(prometheus_max_value 'max(histogram_quantile(0.95, sum by (le, method) (rate(zinder_node_request_duration_seconds_bucket[15m]))))')"
-  report_compat_wallet_serving_pair_publisher_publication_count="$(prometheus_max_value 'sum(zinder_wallet_serving_pair_publisher_publications_total{service="zinder-compat-lightwalletd"})')"
-  report_compat_wallet_serving_pair_publisher_replica_lag_chain_epochs="$(prometheus_max_value 'max(zinder_wallet_serving_pair_publisher_replica_lag_chain_epochs{service="zinder-compat-lightwalletd"})')"
+  report_compat_wallet_serving_pair_publisher_publication_count="$(prometheus_max_value 'sum(zinder_wallet_serving_pair_publisher_publications_total{service="zinder-lightwalletd"})')"
+  report_compat_wallet_serving_pair_publisher_replica_lag_chain_epochs="$(prometheus_max_value 'max(zinder_wallet_serving_pair_publisher_replica_lag_chain_epochs{service="zinder-lightwalletd"})')"
   report_rocksdb_pending_compaction_bytes="$(prometheus_max_value 'max(zinder_store_rocksdb_property{property="rocksdb.estimate-pending-compaction-bytes"})')"
   report_rocksdb_running_compactions="$(prometheus_max_value 'max(zinder_store_rocksdb_property{property="rocksdb.num-running-compactions"})')"
   report_rocksdb_property_samples="$(prometheus_sample_count 'zinder_store_rocksdb_property')"
-  report_ingest_commit_count="$(prometheus_max_value 'sum(zinder_ingest_canonical_live_appends_total)')"
+  report_ingest_commit_count="$(prometheus_max_value 'sum(zinder_ingest_canonical_following_appends_total)')"
   report_node_request_count="$(prometheus_max_value 'sum(zinder_node_request_total)')"
 
   export REPORT_GENERATED_AT="$generated_at"
@@ -1876,8 +1876,8 @@ run_stack() {
   start_service zinder-projector
   wait_http zinder-projector "http://$(local_url_addr "$PROJECTOR_OPS_ADDR")/readyz" 900
 
-  start_service zinder-query
-  start_service zinder-compat-lightwalletd
+  start_service zinder-wallet-query
+  start_service zinder-lightwalletd
   wait_complete_readiness initial-topology-ready 900
 
   maybe_generate_blocks
@@ -1887,10 +1887,10 @@ run_stack() {
 
   wait_prometheus_samples "target scrape status" "zinder:target_scrape_status{stack=\"${PROMETHEUS_STACK_LABEL}\"}" 45 || true
   wait_prometheus_samples "readiness metric" 'zinder_readiness_state' 45 || true
-  wait_prometheus_samples "compat wallet-serving-pair publication metric" 'zinder_wallet_serving_pair_publisher_publications_total{service="zinder-compat-lightwalletd"}' 45 || true
-  wait_prometheus_samples "compat wallet-serving-pair convergence metric" 'zinder_wallet_serving_pair_publisher_convergence_total{service="zinder-compat-lightwalletd"}' 45 || true
+  wait_prometheus_samples "compat wallet-serving-pair publication metric" 'zinder_wallet_serving_pair_publisher_publications_total{service="zinder-lightwalletd"}' 45 || true
+  wait_prometheus_samples "compat wallet-serving-pair convergence metric" 'zinder_wallet_serving_pair_publisher_convergence_total{service="zinder-lightwalletd"}' 45 || true
   wait_prometheus_samples "rocksdb property metric" 'zinder_store_rocksdb_property' 45 || true
-  wait_prometheus_samples "ingest commit metric" 'zinder_ingest_canonical_live_appends_total' 45 || true
+  wait_prometheus_samples "ingest commit metric" 'zinder_ingest_canonical_following_appends_total' 45 || true
   wait_prometheus_samples "ingest writer progress metric" 'zinder_ingest_canonical_chain_epoch' 45 || true
 
   wait_complete_readiness final-traffic-ready 300

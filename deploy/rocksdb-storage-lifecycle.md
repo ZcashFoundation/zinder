@@ -63,7 +63,7 @@ The default envelope is 10 CPU cores and 10 GiB of memory. Override together:
 - `ZINDER_STORAGE_LIFECYCLE_MEMORY_LIMIT_BYTES`
 - `ZINDER_STORAGE_LIFECYCLE_STORAGE_CLASS`
 
-The runner rejects limits above Docker's advertised capacity and derives source and preparation concurrency from the envelope and `ZINDER_NODE_MAX_RESPONSE_BYTES` (default 64 MiB), which the runner passes to the benchmark as `--max-response-bytes`. Zinder services read `ZINDER_NODE__MAX_RESPONSE_BYTES` instead ([configuration reference](../docs/reference/configuration.md)). The CPU limit is a quota, not a reservation (Zebra shares the Docker engine and is not measured).
+The runner rejects limits above Docker's advertised capacity and derives source and preparation concurrency from the envelope and `ZINDER_NODE_MAX_RESPONSE_BYTES` (default 64 MiB), which the runner passes to the benchmark as `--node-max-response-bytes`. Zinder services read `ZINDER_NODE__MAX_RESPONSE_BYTES` instead ([configuration reference](../docs/reference/configuration.md)). The CPU limit is a quota, not a reservation (Zebra shares the Docker engine and is not measured).
 
 Canonical construction uses `cadence-and-tip` tree-state checkpoint coverage by default, matching fresh ingest with `explicit` coverage; set `ZINDER_STORAGE_LIFECYCLE_TREE_STATE_CHECKPOINT_COVERAGE=every-block` to measure dense construction before `READY`. Publication uses the fresh writer's authenticated evidence by default (`trusted-fresh`, where `canonical_cold_validation_seconds` is zero); set `ZINDER_STORAGE_LIFECYCLE_CANONICAL_PUBLICATION_MODE=cold-certified` to measure a full prepublication scan. Both modes reopen the published store before stopping the timer, and report format version 2 records both choices in `resource_limits`.
 
@@ -98,7 +98,7 @@ to provision an archive node. Use one pinned node runtime per run (Zebra 7.3.0
 or Zakura 1.9.1). Record the fixture or node state at startup, including whether
 the node resumed a restored database.
 
-Run each shipped deployment profile at least twice using the
+Run each shipped deployment preset at least twice using the
 [deployment procedure](../docs/runbooks/deploying.md). Record the profile,
 full-block retention, revision, node version, host, CPU pinning, storage class
 or IOPS, and cache state. Keep tree hashing workers and the densification

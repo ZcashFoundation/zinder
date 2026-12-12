@@ -104,7 +104,7 @@ pub(crate) struct RawRangeProbeArgs {
     warmup_repetitions: u32,
     /// Longest one request may take, from sending it to the end of its stream.
     #[arg(long, default_value_t = 60, value_parser = clap::value_parser!(u64).range(1..))]
-    request_timeout_secs: u64,
+    request_timeout_seconds: u64,
     /// Local server process to sample read-only from `/proc` (Linux): CPU time
     /// and resident memory around the timed interval.
     #[arg(long, requires = "server_executable")]
@@ -863,7 +863,7 @@ struct ConfigReport {
     clients: u32,
     repetitions: u32,
     warmup_repetitions: u32,
-    request_timeout_secs: u64,
+    request_timeout_seconds: u64,
 }
 
 #[derive(Serialize)]
@@ -977,7 +977,7 @@ async fn run_timed(
     jobs: &Arc<[OracleJob]>,
     chain_client: &mut CompactTxStreamerClient<Channel>,
 ) -> Result<Timed, BenchError> {
-    let timeout = Duration::from_secs(args.request_timeout_secs);
+    let timeout = Duration::from_secs(args.request_timeout_seconds);
     let counters = counter_source(args);
     let tip_before = read_tip(chain_client).await?;
     let counters_before = match &counters {
@@ -1051,7 +1051,7 @@ fn counter_source(args: &RawRangeProbeArgs) -> Option<CounterSource> {
 pub(crate) async fn run_raw_range_probe(
     args: RawRangeProbeArgs,
 ) -> Result<ProbeOutput, BenchError> {
-    let timeout = Duration::from_secs(args.request_timeout_secs);
+    let timeout = Duration::from_secs(args.request_timeout_seconds);
     counters::validate_aliases(&args.server_counters).map_err(BenchError::invalid_argument)?;
     let (oracle, oracle_source) = load_oracle(&args, timeout).await?;
     let jobs: Arc<[OracleJob]> = oracle.jobs.clone().into();
@@ -1165,7 +1165,7 @@ fn build_report(
             clients: args.clients,
             repetitions: args.repetitions,
             warmup_repetitions: args.warmup_repetitions,
-            request_timeout_secs: args.request_timeout_secs,
+            request_timeout_seconds: args.request_timeout_seconds,
         },
         chain: ChainReport {
             name: lightd.chain_name,
@@ -1222,7 +1222,7 @@ mod tests {
             clients: 3,
             repetitions: 2,
             warmup_repetitions: 1,
-            request_timeout_secs: 10,
+            request_timeout_seconds: 10,
             server_pid: None,
             server_executable: None,
             server_metrics_url: None,

@@ -2,7 +2,7 @@
 //!
 //! This crate owns compatibility translation for the vendored lightwalletd
 //! `CompactTxStreamer` protocol. [`LightwalletdGrpcAdapter`] serves every
-//! method from [`zinder_query::WalletQueryApi`] in `wallet` mode, or from a
+//! method from [`zinder_wallet_query::WalletQueryApi`] in `wallet` mode, or from a
 //! [`CanonicalReaderSlot`] paired with a node source in `light-wallet` mode.
 //! It does not open storage or build artifacts.
 

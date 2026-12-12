@@ -8,11 +8,9 @@ use std::{collections::BTreeMap, fmt, net::SocketAddr, path::PathBuf};
 use secrecy::SecretString;
 use thiserror::Error;
 use zinder_core::Network;
-use zinder_runtime::{
-    DeploymentProfile, ResolvedPostgresPoolSettings, StorageEngine, ZinderConfig,
-};
+use zinder_runtime::{DeploymentPreset, ResolvedPostgresPoolSettings, StorageEngine, ZinderConfig};
 
-use crate::cli::{ConfigScopeArgs, Preset, ServiceRole};
+use crate::cli::{ConfigScopeArgs, RuntimeService};
 
 pub use validate::render_combined_redacted_toml;
 
@@ -31,7 +29,7 @@ pub struct ConfigScope {
     /// Execution mode (`serve` or `index`).
     pub mode: SupervisorMode,
     /// Explicit CLI `--preset` override, if passed.
-    pub preset: Option<Preset>,
+    pub preset: Option<DeploymentPreset>,
     /// Whether writer and projector roles are omitted.
     pub readers_only: bool,
     /// Whether `--full-blocks` forces `storage.full_blocks = true`.
@@ -83,7 +81,7 @@ impl ConfigScope {
 #[derive(Clone)]
 pub struct RoleLaunchSpec {
     /// Service role identifier.
-    pub role: ServiceRole,
+    pub role: RuntimeService,
     /// Non-secret TOML document rendered cleanly for this role.
     pub non_secret_toml: String,
     /// Secret `ZINDER_*` environment pairs scoped to this role.
@@ -111,8 +109,8 @@ impl fmt::Debug for RoleLaunchSpec {
 pub struct SupervisionPlan {
     /// Execution mode (`serve` or `index`).
     pub mode: SupervisorMode,
-    /// Resolved deployment profile (`light-wallet`, `wallet`, or `explorer`).
-    pub profile: DeploymentProfile,
+    /// Resolved deployment preset (`light-wallet`, `wallet`, or `explorer`).
+    pub preset: DeploymentPreset,
     /// Target Zcash network.
     pub network: Network,
     /// Canonical storage engine backend.

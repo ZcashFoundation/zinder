@@ -850,14 +850,14 @@ mod tests {
         ChainMetadata, GetAddressUtxosReply, PoolType, RawTransaction, ShieldedProtocol,
         SubtreeRoot,
     };
-    use zinder_query::{
-        RocksDbCanonicalReader, RocksDbWalletReader, WalletServingPairSlot, WalletServingQuery,
-        WalletServingReadPair,
-    };
     use zinder_store::RawBlobRetention;
     use zinder_testkit::{
         CanonicalBaseline, CanonicalWriterFixture, ChainFixture, WalletServingStoreFixture,
         sample_regtest_upgrade_activations, with_note_commitments,
+    };
+    use zinder_wallet_query::{
+        RocksDbCanonicalReader, RocksDbWalletReader, WalletServingPairSlot, WalletServingQuery,
+        WalletServingReadPair,
     };
 
     use super::{
@@ -953,7 +953,7 @@ mod tests {
             include_taddress_balance: false,
             include_address_utxos_unary: false,
             server_metrics_url: None,
-            target_label: Some("zinder-compat-lightwalletd test server".to_owned()),
+            target_label: Some("zinder-lightwalletd test server".to_owned()),
             report: None,
         }
     }

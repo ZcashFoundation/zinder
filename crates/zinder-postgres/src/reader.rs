@@ -2368,19 +2368,20 @@ fn encode_live_unary_compact_block(
             ));
         }
     }
-    let transparent = zinder_segments::supplement::transparent_supplement_from_compact(&cb);
+    let transparent = zinder_segment_format::supplement::transparent_supplement_from_compact(&cb);
     if transparent.is_empty() && !selection.nullifiers_only {
         encode_live_compact_block(
             &cb,
             proto_bytes,
-            zinder_segments::ShieldedProjectionSelection::DEFAULT_SHIELDED,
+            zinder_segment_format::ShieldedProjectionSelection::DEFAULT_SHIELDED,
             false,
             false,
         )
     } else {
-        zinder_segments::splice_compact_block_wire(proto_bytes, &transparent, selection).map_err(
-            |err| PostgresStoreError::corrupt(ArtifactFamily::CompactBlock, err.to_string()),
-        )
+        zinder_segment_format::splice_compact_block_wire(proto_bytes, &transparent, selection)
+            .map_err(|err| {
+                PostgresStoreError::corrupt(ArtifactFamily::CompactBlock, err.to_string())
+            })
     }
 }
 

@@ -24,16 +24,16 @@ use zinder_core::{
     wire::encode_zinder_native_chain_name,
 };
 use zinder_ingest::{CanonicalConstructionConfig, load_fresh_canonical};
-use zinder_query::{
-    AdmittedIngestControl, RocksDbCanonicalReader, RocksDbWalletReader, WalletEndpointMetadata,
-    WalletQueryGrpcAdapter, WalletServingPairSlot, WalletServingQuery, WalletServingReadPair,
-};
 use zinder_source::{NodeSource, ZebraJsonRpcSource, ZebraJsonRpcSourceOptions};
 use zinder_store::{
     CanonicalBaselinePublication, CanonicalReorgPolicy, CanonicalStoreBuildPlan, RawBlobRetention,
     RocksDbCanonicalBuilder, RocksDbResourceBudget,
 };
 use zinder_testkit::{IngestControlFixture, WalletServingStoreFixture, live::LiveTestEnv};
+use zinder_wallet_query::{
+    AdmittedIngestControl, RocksDbCanonicalReader, RocksDbWalletReader, WalletEndpointMetadata,
+    WalletQueryGrpcAdapter, WalletServingPairSlot, WalletServingQuery, WalletServingReadPair,
+};
 
 /// Reorg window for canonical stores built from a live node in tests.
 const LIVE_CANONICAL_REORG_WINDOW_BLOCKS: u32 = 100;

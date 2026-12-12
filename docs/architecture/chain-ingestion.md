@@ -289,7 +289,7 @@ requests that depend on the chain tip. See [Readiness](../reference/readiness.md
 The PostgreSQL `light-wallet` preset writes a checkpoint for every constructed
 block. The `explorer` preset and ingest configured without a deployment preset
 write checkpoints every 100 blocks and at the build tip. For a writer started
-with `zinder run ingest --config`, set `profile = "light-wallet"` under
+with `zinder run ingest --config`, set `preset = "light-wallet"` under
 `[deployment]` to select dense construction. Existing sparse history uses
 replay until the store is rebuilt from block 1.
 
@@ -604,7 +604,7 @@ the rules.
 | Situation | Failover |
 | --- | --- |
 | Continuous following | Ingest switches between follow iterations. |
-| Broadcast from `zinder-query` or wallet-mode compatibility, and `GetStandardFee` in wallet-mode compatibility | Moves to the next verified endpoint within the request. |
+| Broadcast from `zinder-wallet-query` or wallet-mode compatibility, and `GetStandardFee` in wallet-mode compatibility | Moves to the next verified endpoint within the request. |
 | Fresh construction | Ingest switches after bounded retries on a transport or node-not-ready failure, once it has fixed the build tip. |
 | Explorer | None. It reads only `[node]`. |
 
@@ -668,7 +668,7 @@ Failover rules:
   skips endpoints that exhausted their retries without further progress. Each
   switch and process restart considers endpoints from position 0 in order.
 - Every endpoint must advertise the same activation table.
-- Each endpoint keeps its own `request_timeout_secs` and `max_response_bytes`.
+- Each endpoint keeps its own `request_timeout_seconds` and `max_response_bytes`.
 
 [Metrics](../reference/metrics.md) lists the endpoint state gauge.
 

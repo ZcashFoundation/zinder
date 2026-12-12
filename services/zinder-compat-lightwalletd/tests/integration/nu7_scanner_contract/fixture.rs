@@ -9,13 +9,13 @@ use zinder_core::{BlockHeight, CompactBlockArtifact, Network, NetworkUpgradeActi
 use zinder_proto::compat::lightwalletd::{
     self, compact_tx_streamer_client::CompactTxStreamerClient,
 };
-use zinder_query::{
-    RocksDbCanonicalReader, RocksDbWalletReader, WalletQueryApi, WalletServingPairSlot,
-    WalletServingQuery, WalletServingReadPair,
-};
 use zinder_testkit::{
     CanonicalBaseline, CanonicalWriterFixture, ChainFixture, WalletServingStoreFixture,
     sample_regtest_upgrade_activations, with_note_commitments,
+};
+use zinder_wallet_query::{
+    RocksDbCanonicalReader, RocksDbWalletReader, WalletQueryApi, WalletServingPairSlot,
+    WalletServingQuery, WalletServingReadPair,
 };
 
 /// First height with an active Orchard pool (NU5).

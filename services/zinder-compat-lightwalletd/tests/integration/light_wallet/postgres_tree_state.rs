@@ -296,7 +296,7 @@ async fn open_adapter(
     )
     .await?;
     Ok(LightwalletdGrpcAdapter::for_light_wallet(
-        CanonicalReaderSlot::new(Arc::new(zinder_query::PostgresCanonicalReader::new(
+        CanonicalReaderSlot::new(Arc::new(zinder_wallet_query::PostgresCanonicalReader::new(
             snapshot,
         ))),
         ZebraJsonRpcSource::new(

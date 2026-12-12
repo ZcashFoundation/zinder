@@ -923,7 +923,7 @@ pub trait ChainIndex: Send + Sync + 'static {
     ///
     /// The Zinder header shape is independent of the lightwalletd compact
     /// header and the upstream node's JSON-RPC `getblockheader` shape.
-    /// `zinder-query` serves it as `BlockHeaderBySelector` and advertises
+    /// `zinder-wallet-query` serves it as `BlockHeaderBySelector` and advertises
     /// `wallet.read.block_header_by_selector_v1`.
     ///
     /// # Examples

@@ -4,7 +4,7 @@
 //! configuration validation time. It allows loopback and private ranges.
 //! Public and unspecified plaintext binds require `security.allow_public_bind`
 //! and log a warning. Query, lightwalletd compatibility, and Explorer can
-//! also bind publicly by enabling `[query.tls]`, `[compat.tls]`, or
+//! also bind publicly by enabling `[wallet_query.tls]`, `[lightwalletd.tls]`, or
 //! `[explorer.tls]` through [`crate::guard_public_grpc_bind`].
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -85,7 +85,7 @@ fn is_link_local_v6(address: Ipv6Addr) -> bool {
 /// policy.
 ///
 /// `surface` names the listener for the operator-facing message, e.g.
-/// `query.listen_addr` or `ops.listen_addr`. Loopback and private binds
+/// `wallet_query.listen_addr` or `ops.listen_addr`. Loopback and private binds
 /// always pass. Unspecified and public binds return
 /// [`ConfigError::Invalid`] when `allow_public_bind` is `false`; when it
 /// is `true` they pass with a `tracing::warn!`.
@@ -110,7 +110,7 @@ pub fn guard_serving_bind(
             } else {
                 let tls_hint = surface
                     .strip_suffix(".listen_addr")
-                    .filter(|role| matches!(*role, "query" | "compat" | "explorer"))
+                    .filter(|role| matches!(*role, "wallet_query" | "lightwalletd" | "explorer"))
                     .map_or_else(String::new, |role| {
                         format!(" Configure [{role}.tls] to serve TLS on this address.")
                     });
@@ -233,39 +233,39 @@ mod tests {
     #[test]
     fn loopback_bind_passes_without_opt_in() -> Result<(), ConfigError> {
         let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 9106);
-        guard_serving_bind("query.listen_addr", addr, false)
+        guard_serving_bind("wallet_query.listen_addr", addr, false)
     }
 
     #[test]
     fn private_bind_passes_without_opt_in() -> Result<(), ConfigError> {
         let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)), 9106);
-        guard_serving_bind("query.listen_addr", addr, false)
+        guard_serving_bind("wallet_query.listen_addr", addr, false)
     }
 
     #[test]
     fn unspecified_bind_is_refused_without_opt_in() {
         let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 9101);
-        let outcome = guard_serving_bind("query.listen_addr", addr, false);
+        let outcome = guard_serving_bind("wallet_query.listen_addr", addr, false);
         assert!(matches!(outcome, Err(ConfigError::Invalid { .. })));
     }
 
     #[test]
     fn public_bind_is_refused_without_opt_in() {
         let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 5)), 9101);
-        let outcome = guard_serving_bind("query.listen_addr", addr, false);
+        let outcome = guard_serving_bind("wallet_query.listen_addr", addr, false);
         assert!(matches!(outcome, Err(ConfigError::Invalid { .. })));
     }
 
     #[test]
     fn unspecified_bind_passes_with_opt_in() -> Result<(), ConfigError> {
         let addr = SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 9101);
-        guard_serving_bind("query.listen_addr", addr, true)
+        guard_serving_bind("wallet_query.listen_addr", addr, true)
     }
 
     #[test]
     fn public_bind_passes_with_opt_in() -> Result<(), ConfigError> {
         let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)), 9101);
-        guard_serving_bind("query.listen_addr", addr, true)
+        guard_serving_bind("wallet_query.listen_addr", addr, true)
     }
 
     #[test]

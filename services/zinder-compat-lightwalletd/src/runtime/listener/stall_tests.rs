@@ -40,15 +40,15 @@ use zinder_core::{
 use zinder_proto::compat::lightwalletd::{
     TxFilter, compact_tx_streamer_client::CompactTxStreamerClient,
 };
-use zinder_query::{
-    ForwardedReadLimit, OrderedBroadcaster, RocksDbCanonicalReader, RocksDbWalletReader,
-    WalletServingPairSlot, WalletServingQuery, WalletServingReadPair,
-};
 use zinder_source::{NodeAuth, ZebraJsonRpcSource};
 use zinder_store::{RawBlobRetention, StreamCursorTokenV1};
 use zinder_testkit::{
     ChainFixture, FixtureTransactionRows, JsonRpcTestServer, RpcReply, WalletServingStoreFixture,
     method, sample_regtest_upgrade_activations,
+};
+use zinder_wallet_query::{
+    ForwardedReadLimit, OrderedBroadcaster, RocksDbCanonicalReader, RocksDbWalletReader,
+    WalletServingPairSlot, WalletServingQuery, WalletServingReadPair,
 };
 
 use crate::{
@@ -216,8 +216,8 @@ async fn serve_with_response_delay(response_delay: Duration) -> Result<TestServe
         produced: Arc::clone(&produced),
         freed: Arc::clone(&freed),
     };
-    let runtime = SupervisedRuntime::new(RuntimeService::CompatLightwalletd)
-        .with_grpc_send_stall_timeout(STALL);
+    let runtime =
+        SupervisedRuntime::new(RuntimeService::Lightwalletd).with_grpc_send_stall_timeout(STALL);
     let readiness = Readiness::new(ReadinessState::ready(Some(1)));
     let incoming = TcpListener::bind("127.0.0.1:0").await?;
     let address = incoming.local_addr()?;
@@ -742,7 +742,7 @@ async fn get_transaction_refuses_a_delayed_epoch_miss_before_the_unary_cutoff() 
     let adapter = lagging_transaction_reader(&mut store)?;
     let recorder = PrometheusBuilder::new().build_recorder();
     let _guard = metrics::set_default_local_recorder(&recorder);
-    let runtime = SupervisedRuntime::new(RuntimeService::CompatLightwalletd);
+    let runtime = SupervisedRuntime::new(RuntimeService::Lightwalletd);
     let (address, server) = start_transaction_listener(&runtime, adapter.into_server()).await?;
     let mut client = CompactTxStreamerClient::connect(format!("http://{address}")).await?;
     let mut request = tonic::Request::new(TxFilter {
@@ -775,11 +775,11 @@ async fn get_transaction_refuses_a_delayed_epoch_miss_before_the_unary_cutoff() 
     );
     let metrics = recorder.handle().render();
     assert!(
-        metrics.contains("zinder_compat_get_transaction_epoch_miss_total 1\n"),
+        metrics.contains("zinder_lightwalletd_get_transaction_epoch_miss_total 1\n"),
         "{metrics}"
     );
     assert!(
-        metrics.contains("zinder_compat_tip_waiters 0\n"),
+        metrics.contains("zinder_lightwalletd_tip_waiters 0\n"),
         "{metrics}"
     );
 
@@ -882,7 +882,7 @@ async fn get_transaction_reports_a_stalled_initial_body_before_the_unary_cutoff(
     let query = WalletServingQuery::from_serving_pair_slot(slot)
         .with_node_broadcast(Some(OrderedBroadcaster::new(source, [])))
         .with_verified_cold_transactions(ForwardedReadLimit::default());
-    let runtime = SupervisedRuntime::new(RuntimeService::CompatLightwalletd);
+    let runtime = SupervisedRuntime::new(RuntimeService::Lightwalletd);
     let (address, server) =
         start_transaction_listener(&runtime, LightwalletdGrpcAdapter::new(query).into_server())
             .await?;

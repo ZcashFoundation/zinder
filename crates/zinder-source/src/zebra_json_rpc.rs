@@ -44,7 +44,7 @@ use crate::{
     SourceError, SourceSubtreeRoot, SourceSubtreeRoots, SourceTransparentAddressBalance,
     SourceTransparentUnspentOutput, SourceTransparentUtxoPage, TransactionBroadcaster,
     TransparentAddressLookup, TransparentAddressRowLimit,
-    UPSTREAM_HEALTH_REASON_ESTIMATED_GAP_ABOVE_FLOOR,
+    UPSTREAM_HEALTH_REASON_ESTIMATED_GAP_EXCEEDED,
     UPSTREAM_HEALTH_REASON_VERIFICATION_PROGRESS_BELOW_FLOOR,
     UPSTREAM_HEALTH_SOURCE_VERIFICATION_PROGRESS_FALLBACK, UpstreamHealthSnapshot,
     ZEBRA_REBUILD_THRESHOLD, ZebraIndexerMempoolSource, ZebraIndexerMempoolSourceOptions,
@@ -294,7 +294,7 @@ pub struct ZebraJsonRpcSource {
     broadcast_timeout: Option<Duration>,
     call_budget: NodeCallBudget,
     cached_capabilities: Arc<Mutex<NodeCapabilities>>,
-    health_floors: (f64, u32),
+    health_thresholds: (f64, u32),
     ready_endpoint: Option<(String, ZebraReadyClient)>,
     indexer_target: Option<ZebraIndexerSourceTarget>,
 }
@@ -603,7 +603,7 @@ impl ZebraJsonRpcSource {
             broadcast_timeout,
             call_budget: NodeCallBudget::new(options.max_concurrent_requests),
             cached_capabilities: Arc::new(Mutex::new(default_zebra_capabilities())),
-            health_floors: NodeHealthConfig::default_floors(),
+            health_thresholds: NodeHealthConfig::default_thresholds(),
             ready_endpoint: None,
             indexer_target: None,
         })
@@ -666,13 +666,13 @@ impl ZebraJsonRpcSource {
     ///     ../../../docs/adrs/0009-ingest-lifecycle-and-construction.md#upstream-sync-detection
     #[must_use]
     pub fn with_health_config(mut self, health_config: Option<NodeHealthConfig>) -> Self {
-        self.health_floors =
+        self.health_thresholds =
             health_config
                 .as_ref()
-                .map_or(NodeHealthConfig::default_floors(), |config| {
+                .map_or(NodeHealthConfig::default_thresholds(), |config| {
                     (
                         config.verification_progress_floor,
-                        config.estimated_gap_floor_blocks,
+                        config.max_estimated_gap_blocks,
                     )
                 });
         self.ready_endpoint = health_config.and_then(|config| {
@@ -831,19 +831,19 @@ impl ZebraJsonRpcSource {
                     // A child that is still oversized returns through this branch,
                     // so recursive splits add their own requests and block attempts.
                     metrics::counter!(
-                        "zinder_node_source_segment_split_total",
+                        "zinder_node_source_batch_split_total",
                         "source" => "zebra_json_rpc",
                         "reason" => "response_too_large"
                     )
                     .increment(1);
                     metrics::counter!(
-                        "zinder_node_source_segment_offending_range_retry_requests_total",
+                        "zinder_node_source_batch_offending_range_retry_requests_total",
                         "source" => "zebra_json_rpc",
                         "reason" => "response_too_large"
                     )
                     .increment(retry_accounting.request_count);
                     metrics::counter!(
-                        "zinder_node_source_segment_offending_range_retry_blocks_total",
+                        "zinder_node_source_batch_offending_range_retry_blocks_total",
                         "source" => "zebra_json_rpc",
                         "reason" => "response_too_large"
                     )
@@ -1892,7 +1892,7 @@ impl ZebraJsonRpcSource {
             .await?;
         drop(slot);
 
-        let (progress_floor, gap_floor) = self.health_floors;
+        let (progress_floor, max_gap) = self.health_thresholds;
 
         let progress = snapshot_fields.verification_progress;
         let committed = snapshot_fields.blocks;
@@ -1922,10 +1922,10 @@ impl ZebraJsonRpcSource {
                 progress,
             ));
         }
-        if gap > gap_floor {
+        if gap > max_gap {
             return Ok(UpstreamHealthSnapshot::not_ready(
                 UPSTREAM_HEALTH_SOURCE_VERIFICATION_PROGRESS_FALLBACK,
-                UPSTREAM_HEALTH_REASON_ESTIMATED_GAP_ABOVE_FLOOR,
+                UPSTREAM_HEALTH_REASON_ESTIMATED_GAP_EXCEEDED,
                 Some(committed),
                 Some(estimated),
                 progress,

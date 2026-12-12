@@ -22,10 +22,6 @@ use zinder_ingest::{
     CanonicalIngestControlGrpcAdapter, LiveMempoolOwner, canonical_control_channel,
     follow_canonical_tip_with_control, mempool_ready_channel, run_live_mempool_owner,
 };
-use zinder_query::{
-    AdmittedIngestControl, RocksDbCanonicalReader, RocksDbWalletReader, WalletEndpointMetadata,
-    WalletQueryGrpcAdapter, WalletServingPairSlot, WalletServingQuery, WalletServingReadPair,
-};
 use zinder_runtime::{ComposedReadiness, Readiness};
 use zinder_source::{MempoolSourceEntry, NodeSource};
 use zinder_store::{
@@ -34,6 +30,10 @@ use zinder_store::{
     RocksDbResourceBudget,
 };
 use zinder_testkit::{MockMempoolSource, WalletServingStoreFixture};
+use zinder_wallet_query::{
+    AdmittedIngestControl, RocksDbCanonicalReader, RocksDbWalletReader, WalletEndpointMetadata,
+    WalletQueryGrpcAdapter, WalletServingPairSlot, WalletServingQuery, WalletServingReadPair,
+};
 
 use super::canonical_follow::{
     RecordingParseableSource, follower_fixture_at_its_node_tip,

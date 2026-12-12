@@ -151,13 +151,13 @@ readiness() {
     readiness_problem
   )
 }
-role='{"role":"query","state":"ready","ready":true,"required":true}'
-[[ -z "$(readiness "{\"status\":\"ready\",\"phase\":\"ready\",\"roles\":[$role]}")" ]] \
+role='{"role":"wallet-query","state":"ready","ready":true,"required":true}'
+[[ -z "$(readiness "{\"status\":\"ready\",\"stage\":\"ready\",\"roles\":[$role]}")" ]] \
   || fail "a ready supervisor reported a readiness problem"
-[[ "$(readiness '{"status":"not_ready","phase":"waiting_for_serving_listeners","roles":[]}')" \
+[[ "$(readiness '{"status":"not_ready","stage":"waiting_for_serving_listeners","roles":[]}')" \
   == "readiness: not_ready in waiting_for_serving_listeners; " ]] \
   || fail "a supervisor that is not ready passed readiness"
-[[ -n "$(readiness "{\"status\":\"ready\",\"phase\":\"ready\",\"roles\":[${role%\}},\"cause\":\"upgrade_not_decodable\"}]}")" ]] \
+[[ -n "$(readiness "{\"status\":\"ready\",\"stage\":\"ready\",\"roles\":[${role%\}},\"cause\":\"upgrade_not_decodable\"}]}")" ]] \
   || fail "a role holding for an upgrade passed readiness"
 [[ "$(readiness 'not json')" == "an unreadable /readyz answer: not json" ]] \
   || fail "an unreadable /readyz answer passed readiness"
@@ -387,7 +387,7 @@ e8_height=$(
 # mempool.
 mempool_absent_with_failing_lightwalletd() {
   (
-    timeout_secs=1
+    timeout_seconds=1
     work="$fixture_root/mempool-absent"
     mkdir -p "$work"
     all_pools='["TRANSPARENT"]'
@@ -410,7 +410,7 @@ fi
 # that E8 compares lists it, so a surface that lags behind
 # WalletQuery.MempoolSnapshot is read again rather than failing E8.
 mempool_present_reads=$(
-  timeout_secs=30
+  timeout_seconds=30
   work="$fixture_root/mempool-present"
   mkdir -p "$work"
   all_pools='["TRANSPARENT"]'
@@ -438,7 +438,7 @@ mempool_present_reads=$(
 # CompactTxStreamer.GetMempoolTx serves, so neither the wait nor E8 expects
 # GetMempoolTx to list it.
 pending_input_only=$(
-  timeout_secs=2
+  timeout_seconds=2
   work="$fixture_root/pending-input-only"
   mkdir -p "$work"
   all_pools='["TRANSPARENT"]'
@@ -511,7 +511,7 @@ long_chain_tally=$(
 many_outpoints=$(
   work="$fixture_root/many-outpoints"
   mkdir -p "$work"
-  timeout_secs=5
+  timeout_seconds=5
   : >"$work/requests"
   jq -n '[range(0; 1025) as $n | ($n | tostring | ("0" * (64 - length)) + .) as $t
     | {txid: $t, n: $n, key: "\($t):\($n)", status: "spent",
@@ -554,7 +554,7 @@ many_outpoints=$(
 extra_outpoint=$(
   work="$fixture_root/extra-outpoint"
   mkdir -p "$work"
-  timeout_secs=0
+  timeout_seconds=0
   echo '[{"txid":"t","n":0,"key":"t:0","status":"unspent"}]' >"$work/expected.json"
   node_tip() { echo "2000 tip"; }
   wallet() {
@@ -576,7 +576,7 @@ grep -q 'expectedEntries.*actualEntries' <<<"$extra_outpoint" \
 stale_answers=$(
   work="$fixture_root/stale-answers"
   mkdir -p "$work"
-  timeout_secs=0
+  timeout_seconds=0
   echo '[{"txid":"t","n":0,"key":"t:0","status":"unspent"},{"txid":"t","n":1,"key":"t:1","status":"unspent"}]' \
     >"$work/expected.json"
   node_tip() { echo "2000 tip"; }
@@ -1212,7 +1212,7 @@ address_checkpoint() {
   (
     work="$fixture_root/checkpoint-$mode"
     mkdir -p "$work/checkpoints"
-    activation=2 timeout_secs=0 postgres_active="" compat_port=1 checkpoint_count=0
+    activation=2 timeout_seconds=0 postgres_active="" compat_port=1 checkpoint_count=0
     chain="$work/chain.jsonl"
     cp "$collected" "$work/addresses.jsonl"
     echo '{"height": 1, "hash": "h1", "tx": ["c1"]}' >"$work/node-blocks-below.jsonl"
@@ -1677,7 +1677,7 @@ supply_outcome() {
   (
     work="$fixture_root/e14-$mode"
     mkdir -p "$work"
-    timeout_secs=0
+    timeout_seconds=0
     chain="$work/chain.jsonl"
     node_pool=15
     if [[ "$mode" == empty || "$mode" == rich-list-malformed ]]; then
@@ -1831,7 +1831,7 @@ grep -q '^abort: Zinder serves upgrade schedule \[\] but the node reports' <<<"$
 tip_outcome() {
   local mode=$1
   (
-    timeout_secs=1 zinder_pid=$$
+    timeout_seconds=1 zinder_pid=$$
     wallet() { [[ "$mode" != unanswered ]] || return 1; echo '{"visibleTipBlock": {"height": 3, "blockHash": "0a0b"}}'; }
     lightwalletd() { [[ "$mode" != unanswered ]] || return 1; echo '{"height": "3", "hash": "Cwo="}'; }
     explorer() {

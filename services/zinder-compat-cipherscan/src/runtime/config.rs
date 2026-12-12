@@ -1,4 +1,4 @@
-//! Configuration loading for the `zinder-compat-cipherscan` runtime.
+//! Configuration loading for the `zinder-cipherscan` runtime.
 
 use std::{net::SocketAddr, path::PathBuf};
 
@@ -151,7 +151,7 @@ fn load_cipherscan_config_from_loader(
     overrides: CipherscanConfigOverrides,
 ) -> Result<CipherscanConfig, CipherscanConfigError> {
     let raw: ZinderConfig = loader
-        .with_ops_section(RuntimeService::CompatCipherscan)?
+        .with_ops_section(RuntimeService::Cipherscan)?
         .with_security_section()?
         .with_override_if("network.name", overrides.network)?
         .with_override_if(
@@ -214,7 +214,7 @@ pub fn cipherscan_config_toml(config: &CipherscanConfig) -> Result<String, Ciphe
 }
 
 /// Validates and resolves an already-deserialized unified [`ZinderConfig`] for
-/// `zinder-compat-cipherscan`.
+/// `zinder-cipherscan`.
 pub fn resolve_cipherscan_config_from_raw(
     raw: ZinderConfig,
 ) -> Result<CipherscanConfig, CipherscanConfigError> {

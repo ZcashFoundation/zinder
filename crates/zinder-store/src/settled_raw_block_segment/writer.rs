@@ -16,7 +16,7 @@ use crate::canonical_store::settled_segments::file_container::{
     finish_temp_segment, seal_header_and_trailer,
 };
 
-use zinder_segments::raw_block::format::{
+use zinder_segment_format::raw_block::format::{
     DecodedRowIndexEntry, FRAME_PREFIX_LEN, HEADER_LEN, MAX_SEGMENT_TX_ENTRIES, MAX_SLAB_BYTES,
     MAX_TX_ENTRIES_PER_BLOCK, ROW_INDEX_ENTRY_LEN, RawBlockSegmentHeaderFields, TX_SLICE_ENTRY_LEN,
     TxSliceEntry, ZSTD_COMPRESSION_LEVEL, check_contiguous_block, encode_frame_prefix,

@@ -128,7 +128,7 @@ async fn open_reflection_stream(
 #[tokio::test]
 async fn a_call_open_at_the_drain_deadline_ends_before_serving_generations_are_released()
 -> Result<()> {
-    let runtime = SupervisedRuntime::new(RuntimeService::CompatLightwalletd)
+    let runtime = SupervisedRuntime::new(RuntimeService::Lightwalletd)
         .with_grpc_drain_timeout(SHORT_DRAIN_TIMEOUT);
     let serving_drained = runtime.serving_drained();
     let listener = TcpListener::bind("127.0.0.1:0").await?;
@@ -158,7 +158,7 @@ async fn a_call_open_at_the_drain_deadline_ends_before_serving_generations_are_r
 #[tokio::test]
 async fn health_answers_on_a_supervised_listener_and_its_watch_ends_at_shutdown() -> Result<()> {
     let readiness = ready();
-    let runtime = SupervisedRuntime::new(RuntimeService::Query);
+    let runtime = SupervisedRuntime::new(RuntimeService::WalletQuery);
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let address = listener.local_addr()?;
     let server = serve_wallet_listener(&runtime, &readiness, listener)?;
@@ -266,7 +266,7 @@ fn supervised_reflection_server_child() -> Result<()> {
 }
 
 async fn serve_reflection_until_terminated() -> Result<()> {
-    let runtime = SupervisedRuntime::new(RuntimeService::CompatLightwalletd)
+    let runtime = SupervisedRuntime::new(RuntimeService::Lightwalletd)
         .with_grpc_drain_timeout(SHORT_DRAIN_TIMEOUT);
     let _signal = runtime.request_shutdown_on_terminating_signal();
     let listener = TcpListener::bind("127.0.0.1:0").await?;

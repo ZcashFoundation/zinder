@@ -24,28 +24,28 @@ const FETCH_RETRY_INITIAL_BACKOFF: Duration = Duration::from_millis(1);
 const FETCH_RETRY_MAX_BACKOFF: Duration = Duration::from_secs(5);
 const FETCH_RETRY_FAILURE_BUDGET: u32 = 100;
 
-/// Supported node source kinds for ingestion.
+/// Supported block source kinds for ingestion.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum NodeSourceKind {
+pub enum BlockSourceKind {
     /// Zebra JSON-RPC source.
-    ZebraJsonRpc,
+    JsonRpc,
     /// Zebra binary indexer gRPC block source paired with a JSON-RPC control plane.
-    ZebraIndexerGrpc,
+    IndexerGrpc,
 }
 
 /// Error returned by ingestion operations.
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum IngestError {
-    /// Requested node source name is not supported.
-    #[error("unknown node source: {node_source}")]
-    UnknownNodeSource {
-        /// User-provided node source name.
-        node_source: String,
+    /// Requested block source name is not supported.
+    #[error("unknown block source: {block_source}")]
+    UnknownBlockSource {
+        /// User-provided block source name.
+        block_source: String,
     },
 
-    /// Background source segment fetch task stopped before returning a result.
-    #[error("source segment fetch task stopped unexpectedly: {reason}")]
+    /// Background source batch fetch task stopped before returning a result.
+    #[error("source batch fetch task stopped unexpectedly: {reason}")]
     SourceSegmentFetchTaskStopped {
         /// Task join failure description.
         reason: String,
@@ -167,11 +167,11 @@ where
     record_ingest_source_outcome("fetch_chain_segment", started_at, &source_outcome);
     if let Ok(segment) = &source_outcome {
         let stats = segment.stats();
-        metrics::counter!("zinder_ingest_source_segment_connected_blocks_total")
+        metrics::counter!("zinder_ingest_source_batch_connected_blocks_total")
             .increment(u64::from(stats.connected_blocks()));
-        metrics::histogram!("zinder_ingest_source_segment_updates")
+        metrics::histogram!("zinder_ingest_source_batch_updates")
             .record(usize_to_u32_saturating(segment.len()));
-        metrics::histogram!("zinder_ingest_source_segment_response_payload_bytes")
+        metrics::histogram!("zinder_ingest_source_batch_response_payload_bytes")
             .record(u64_to_f64(stats.response_payload_bytes()));
     }
     source_outcome
@@ -336,9 +336,9 @@ pub(crate) const fn outcome_status<T, E>(outcome: &Result<T, E>) -> &'static str
 pub(crate) fn ingest_error_class(error: Option<&IngestError>) -> &'static str {
     match error {
         None => "none",
-        Some(IngestError::UnknownNodeSource { .. }) => "unknown_node_source",
+        Some(IngestError::UnknownBlockSource { .. }) => "unknown_block_source",
         Some(IngestError::SourceSegmentFetchTaskStopped { .. }) => {
-            "source_segment_fetch_task_stopped"
+            "source_batch_fetch_task_stopped"
         }
         Some(IngestError::SourceRetryBudgetExceeded { .. }) => "source_retry_budget_exceeded",
         Some(IngestError::SourceRetryDeadlineExceeded { .. }) => "source_retry_deadline_exceeded",

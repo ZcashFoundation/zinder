@@ -11,11 +11,11 @@ use tokio_stream::StreamExt as _;
 use tonic::Request;
 use zinder_compat_lightwalletd::LightwalletdGrpcAdapter;
 use zinder_proto::compat::lightwalletd::{self, compact_tx_streamer_server::CompactTxStreamer};
-use zinder_query::{
+use zinder_testkit::{WalletServingStoreFixture, sample_regtest_upgrade_activations};
+use zinder_wallet_query::{
     CanonicalReader, RocksDbCanonicalReader, RocksDbWalletReader, WalletProjectionReader,
     WalletServingPairSlot, WalletServingQuery, WalletServingReadPair,
 };
-use zinder_testkit::{WalletServingStoreFixture, sample_regtest_upgrade_activations};
 
 use super::{
     address_history_filter, build_transparent_address_adapter,

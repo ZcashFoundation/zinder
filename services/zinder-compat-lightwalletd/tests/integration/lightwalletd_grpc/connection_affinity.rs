@@ -65,19 +65,19 @@ const TREE_STATE_HEIGHT: u32 = 114;
 /// A wallet reader serving `CompactTxStreamer` on its own listener. The test
 /// publishes its generations.
 struct Reader {
-    updater: zinder_query::WalletServingPairUpdater,
+    updater: zinder_wallet_query::WalletServingPairUpdater,
     address: SocketAddr,
     server: JoinHandle<()>,
 }
 
 impl Reader {
     async fn serve(first: &Generation) -> eyre::Result<Self> {
-        let (slot, updater) = zinder_query::WalletServingPairSlot::with_updater(
+        let (slot, updater) = zinder_wallet_query::WalletServingPairSlot::with_updater(
             first.read_pair()?,
-            zinder_query::EpochPinRetention::default(),
+            zinder_wallet_query::EpochPinRetention::default(),
         );
         let adapter = LightwalletdGrpcAdapter::new(
-            zinder_query::WalletServingQuery::from_serving_pair_slot(slot),
+            zinder_wallet_query::WalletServingQuery::from_serving_pair_slot(slot),
         );
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let address = listener.local_addr()?;

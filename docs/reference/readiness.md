@@ -22,14 +22,14 @@ The operational endpoint serves without authentication. Keep it private, as
 [Service operations](../architecture/service-operations.md#security-boundary)
 describes.
 
-`zinder-query`, `zinder-compat-lightwalletd`, and `zinder-explorer` also report
+`zinder-wallet-query`, `zinder-lightwalletd`, and `zinder-explorer` also report
 readiness on their gRPC listeners, as [gRPC health](#grpc-health) describes.
 
 ## Response bodies
 
 `/healthz` returns `status` (`alive`), `service`, `version`, `git_commit`,
 `network`, and `capabilities`, the capability strings the runtime advertises.
-The Explorer and `zinder-query` snapshot these at startup; `zinder-query`
+The Explorer and `zinder-wallet-query` snapshot these at startup; `zinder-wallet-query`
 takes its snapshot after its first sample of the node that supplies omitted
 transaction bodies. Query `ServerInfo` for current
 [capabilities](capabilities.md#how-a-client-discovers-capabilities).
@@ -44,7 +44,7 @@ A local build reports `git_commit` as `unknown`.
 | `phase` | Ingest only: `bulk_catchup` or `following_tip`. |
 | `current_height`, `target_height` | The height the runtime serves or has written, and the height it is moving toward. |
 | `served_epoch_age_seconds` | Readers only (wallet-serving readers and light-wallet compatibility): seconds since the writer committed the chain state this reader serves. |
-| `degraded` | Dependencies the runtime serves without, whose cause refuses traffic. Each entry has `input` and `dependency_cause`. |
+| `degraded` | Dependencies the runtime serves without, whose cause refuses traffic. Each entry has `dependency` and `dependency_cause`. |
 | `active_node` | Ingest only, with fallback nodes configured: `{ "position": N }`, where 0 is `[node]`. |
 | `materialized_view_identities` | The Explorer view stores the runtime admitted. |
 | `upgrade_hold` | While ingest holds below a block this release cannot decode: `height`, `consensus_branch_id`, and, when the decoder refused a transaction format, `transaction_version`, as the [`upgrade_not_decodable`](#upgrade-not-decodable) detail reports them. It stays present while another cause, such as `canonical_tip_unconfirmed`, replaces `upgrade_not_decodable`. |
@@ -59,7 +59,7 @@ A wallet-serving reader during a node outage answers like this:
   "served_epoch_age_seconds": 420,
   "degraded": [
     {
-      "input": "node_source",
+      "dependency": "node_source",
       "dependency_cause": {
         "node_unavailable": {
           "failure_class": "node_unreachable",
@@ -83,16 +83,17 @@ runtime's own cause.
 determine whether the runtime is ready. You can expose this summary publicly
 by configuring your reverse proxy to forward the exact `/status` path to the
 private ops listener. Keep the remaining ops routes on the private network.
-Without a proxy, `compat.public_status = true` has the lightwalletd-compatible
+Without a proxy, `lightwalletd.public_status = true` has the lightwalletd-compatible
 listener answer the same `GET /status` on its public port; see
 [Public status and reflection](configuration.md#public-status-and-reflection).
 
 | Field | Meaning |
 | --- | --- |
 | `status` | `ready` or `not_ready`, using the same admission decision as `/readyz`. |
-| `cause` | A readiness cause label for a standalone role or a startup-stage label for the supervisor. |
+| `cause` | A standalone role’s readiness cause. |
+| `stage` | The supervisor’s current startup or readiness stage. |
 | `service`, `version`, `git_commit`, `network` | Role and build identity and the configured network. |
-| `mode`, `preset` | Supervisor command and deployment preset. Standalone roles omit these fields. |
+| `command`, `preset` | Supervisor command and deployment preset. Standalone roles omit these fields. |
 | `served_visible_tip_height`, `served_settled_tip_height` | Heights from the same served chain epoch. Omitted until a reader publishes a chain epoch. |
 | `served_epoch_age_seconds` | Seconds since the writer committed the served epoch. Omitted when unknown. |
 
@@ -105,8 +106,8 @@ only the fields listed above.
 
 When running under the unified `zinder serve` (default `:9108`) or `zinder index` (default `:9105`) supervisor, the parent process binds its operational HTTP endpoint at **T=0** before child stores finish constructing:
 
-- `/healthz`: returns HTTP 200 immediately with `{"status":"alive","service":"zinder","mode":...,"preset":...,"version":...,"git_commit":...,"network":...,"capabilities":[...]}` so container liveness and startup probes succeed while initial sync runs. `capabilities` is the sorted union of the strings the supervised roles advertise, and is empty until a role answers.
-- `/readyz`: aggregates every supervised role into `{"status":"ready"|"not_ready","mode":...,"preset":...,"network":...,"phase":"bootstrapping_canonical"|"catching_up_wallet_projection"|"waiting_for_serving_listeners"|"ready"|"shutting_down"|"failed","roles":[...]}` and returns HTTP 200 only once every required role answers its own `/readyz` with HTTP 200. When a required role reports heights, `current_height` is the lowest of them and `target_height` the highest.
+- `/healthz`: returns HTTP 200 immediately with `{"status":"alive","service":"zinder","command":...,"preset":...,"version":...,"git_commit":...,"network":...,"capabilities":[...]}` so container liveness and startup probes succeed while initial sync runs. `capabilities` is the sorted union of the strings the supervised roles advertise, and is empty until a role answers.
+- `/readyz`: aggregates every supervised role into `{"status":"ready"|"not_ready","command":...,"preset":...,"network":...,"stage":"bootstrapping_canonical"|"catching_up_wallet_projection"|"waiting_for_serving_listeners"|"ready"|"shutting_down"|"failed","roles":[...]}` and returns HTTP 200 only once every required role answers its own `/readyz` with HTTP 200. When a required role reports heights, `current_height` is the lowest of them and `target_height` the highest.
 
   Each `roles` entry has `role`, `required`, `state` (`starting`, `ready`, `not_ready`, `exited`, or `stopped`), and `ready`. It adds `cause` exactly as the role's `/readyz` reports it, detail included, and `phase`, `current_height`, and `target_height` when the role reports them. `detail` carries the exit status once the role has exited, or the parse error when the role answers with a body the supervisor cannot read; the role's HTTP status still decides its `ready`.
 - `/metrics`: exports `zinder_supervisor_ready` and `zinder_supervisor_role_ready` alongside scraped child role metrics.
@@ -132,8 +133,8 @@ The flags and defaults below apply to `zinder healthcheck`:
 | `--addr` | `ZINDER_OPS__LISTEN_ADDR`, then `[ops] listen_addr` in the `--config` file, then `127.0.0.1:9108`. |
 
 Standalone role binaries have two CLI differences:
-- `zinder-ingest`, `zinder-projector`, `zinder-materializer`, `zinder-query`, `zinder-compat-lightwalletd`, and `zinder-explorer` accept `healthcheck --addr <ADDR> --path <PATH> --config <PATH>`, default `--path` to `/readyz` (with no `--ready` flag; pass `--path /healthz` for liveness), and default `--addr` to each role's own ops port.
-- `zinder-compat-cipherscan` has no `healthcheck` subcommand.
+- `zinder-ingest`, `zinder-projector`, `zinder-materializer`, `zinder-wallet-query`, `zinder-lightwalletd`, and `zinder-explorer` accept `healthcheck --addr <ADDR> --path <PATH> --config <PATH>`, default `--path` to `/readyz` (with no `--ready` flag; pass `--path /healthz` for liveness), and default `--addr` to each role's own ops port.
+- `zinder-cipherscan` has no `healthcheck` subcommand.
 
 - The probe reads only `[ops] listen_addr` from the config file. It skips a
   file that is missing, unreadable, or not TOML.
@@ -160,8 +161,8 @@ See [Deploying the single-volume container](../runbooks/deploying-single-volume.
 
 ## gRPC health
 
-`zinder-query`, `zinder-explorer`, and both serving modes of
-`zinder-compat-lightwalletd` serve [`grpc.health.v1.Health`](https://github.com/grpc/grpc/blob/master/doc/health-checking.md)
+`zinder-wallet-query`, `zinder-explorer`, and both serving modes of
+`zinder-lightwalletd` serve [`grpc.health.v1.Health`](https://github.com/grpc/grpc/blob/master/doc/health-checking.md)
 (`Check` and `Watch`) on their public gRPC listeners. gRPC-aware load
 balancers, Envoy, and Kubernetes `grpc` probes can then ask the serving port
 directly. Each gRPC listener reads the same readiness state as its own
@@ -179,8 +180,8 @@ returns the same status. Any other name fails `Check` with `NOT_FOUND`, and
 `Watch` reports `SERVICE_UNKNOWN`.
 There is no per-method or per-capability status.
 
-Use `zinder run query grpc-healthcheck <ADDR>` to probe any of these plaintext gRPC
-listeners. For example, `zinder run query grpc-healthcheck '[::1]:9067'`
+Use `zinder run wallet-query grpc-healthcheck <ADDR>` to probe any of these plaintext gRPC
+listeners. For example, `zinder run wallet-query grpc-healthcheck '[::1]:9067'`
 checks the single-volume lightwalletd listener. The command exits 0 for
 `SERVING`, 3 for a non-serving health response, and 1 if the call fails.
 Connecting and receiving the reply share a three-second deadline. For a
@@ -398,7 +399,7 @@ transition stays `ready` and reports the stop in
 
 ### Wallet-serving readers
 
-`zinder-query` and `zinder-compat-lightwalletd` in wallet mode serve from a
+`zinder-wallet-query` and `zinder-lightwalletd` in wallet mode serve from a
 published pair of read-only store copies: one canonical and one wallet.
 Before publishing a pair, the reader checks it against the writer's private
 status RPC. The pair alone decides readiness. The reasons are recorded in
@@ -596,7 +597,7 @@ catch-up lists `materialized_view_catchup` under `degraded`.
 
 ### Cipherscan adapter
 
-`zinder-compat-cipherscan` stores nothing. It fails startup if it cannot
+`zinder-cipherscan` stores nothing. It fails startup if it cannot
 connect to Explorer and wallet query, and then stays `ready` until shutdown,
 except that it reports `upgrade_not_decodable` while the canonical writer
 holds below a block this release cannot decode. It learns the hold from the
@@ -616,7 +617,7 @@ unreachable.
 | --- | --- | --- | --- |
 | `zinder-ingest` | `node_unavailable` | Its private control API, including writer status. | Committing blocks. The chain tip stops advancing. |
 | `zinder-projector` | `ready` | Its last wallet state. | Nothing new to apply. |
-| `zinder-query`, wallet-mode compatibility | `ready` while writer attestation holds, with configured `node_source` under `degraded` | Stored blocks, retained transactions, pending and absent transaction lookups, transparent address queries, tree states, and subtree roots. Native query also serves chain events and server info. | Broadcasts and wallet-mode `GetStandardFee` fail with `UNAVAILABLE` and `NODE_UNAVAILABLE`. |
+| `zinder-wallet-query`, wallet-mode compatibility | `ready` while writer attestation holds, with configured `node_source` under `degraded` | Stored blocks, retained transactions, pending and absent transaction lookups, transparent address queries, tree states, and subtree roots. Native query also serves chain events and server info. | Broadcasts and wallet-mode `GetStandardFee` fail with `UNAVAILABLE` and `NODE_UNAVAILABLE`. |
 | Light-wallet compatibility | Ready while the canonical view is admitted, with `node_source` under `degraded` after the node probe fails | Local block ranges, tree states, subtree roots, retained transaction bodies, cached verified transaction bodies, and `GetTransaction` answers for pending and absent transactions. | Calls that need the forwarding node fail with `UNAVAILABLE`, including broadcast. A history stream can fail after delivering rows. See the [method contracts](lightwalletd-compatibility.md#method-behavior). |
 | `zinder-explorer` | `ready` | Canonical methods and stored views. | Observing the node's tip for `ExplorerFreshness`. |
 

@@ -8,7 +8,7 @@ The [quickstart](https://github.com/ZcashFoundation/zinder/blob/main/docs/refere
 builds a complete program with this crate: the `Cargo.toml` dependencies, a
 `main` function, the endpoint and network to pass, and the output to expect.
 The SDK speaks Zinder's native `WalletQuery` protocol, so it needs a
-`zinder-query` endpoint, not a lightwalletd one.
+`zinder-wallet-query` endpoint, not a lightwalletd one.
 
 Connect to a native `WalletQuery` endpoint and pin related reads to one chain
 epoch:

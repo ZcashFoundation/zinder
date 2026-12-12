@@ -48,7 +48,7 @@ async fn cli_constructs_bounded_canonical_store_from_config() -> Result<()> {
             node_auth_password: password,
             storage_path: &storage_path,
             target_height: target_height.value(),
-            request_timeout_secs: env.target.request_timeout.as_secs(),
+            request_timeout_seconds: env.target.request_timeout.as_secs(),
         })?,
     )?;
 
@@ -128,7 +128,7 @@ async fn cli_constructs_complete_wallet_serving_history_from_config() -> Result<
             node_auth_password: password,
             storage_path: &storage_path,
             target_height: to_height.value(),
-            request_timeout_secs: env.target.request_timeout.as_secs(),
+            request_timeout_seconds: env.target.request_timeout.as_secs(),
         })?,
     )?;
 

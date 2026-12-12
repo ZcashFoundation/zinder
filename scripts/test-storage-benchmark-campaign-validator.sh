@@ -175,7 +175,7 @@ write_lifecycle_evidence() {
         topology: "rocksdb"
       },
       source: {
-        family: "zebra-json-rpc",
+        family: "json-rpc",
         network: "zcash-testnet",
         network_upgrade_activation_count: 11,
         network_upgrade_activations_fingerprint_version: 1,
@@ -197,8 +197,8 @@ write_lifecycle_evidence() {
         {
           request_timeout_seconds: 30,
           max_response_bytes: 67108864,
-          source_segment_target_response_bytes: 33554432,
-          source_segment_max_blocks: 64,
+          source_batch_target_response_bytes: 33554432,
+          source_batch_max_blocks: 64,
           source_fetch_max_in_flight_requests: 12,
           source_fetch_max_in_flight_bytes: 167772160,
           block_prepare_concurrency: 10,
@@ -563,7 +563,7 @@ if validate_lifecycle_case "$lifecycle_fixture_fed" >/dev/null 2>&1; then
   fail "fixture-fed lifecycle report was accepted as the Testnet node contract"
 fi
 for fixture_fed_mutation in \
-  '.source.family = "zebra-json-rpc"' \
+  '.source.family = "json-rpc"' \
   '.source.fixture_manifest_sha256 = null' \
   '.source.network = "zcash-other"' \
   '.source.source_tip_at_freeze.height = 206' \
@@ -1613,7 +1613,7 @@ expect_campaign_rejected_with claimed-size-ratio 'trial-01-pg18-build.json' '.si
 # rates become denominators.
 expect_campaign_rejected_with rocksdb-lifecycle-phases-exceed-total trial-02-rocksdb-build.json '.phase_durations.total_seconds = 0.9' relink "rocksdb-build report does not satisfy the fixture-fed lifecycle contract"
 expect_campaign_rejected_with rocksdb-lifecycle-without-store-bytes trial-03-rocksdb-build.json '.wallet_storage_ready.physical_store_bytes = 0 | .wallet_storage_ready.wal_file_bytes = 0' relink "rocksdb-build report does not satisfy the fixture-fed lifecycle contract"
-expect_campaign_rejected_with rocksdb-lifecycle-from-a-node trial-01-rocksdb-build.json '.source.family = "zebra-json-rpc" | .source.fixture_manifest_sha256 = null' relink "rocksdb-build report does not satisfy the fixture-fed lifecycle contract"
+expect_campaign_rejected_with rocksdb-lifecycle-from-a-node trial-01-rocksdb-build.json '.source.family = "json-rpc" | .source.fixture_manifest_sha256 = null' relink "rocksdb-build report does not satisfy the fixture-fed lifecycle contract"
 expect_campaign_rejected_with rocksdb-stream-reader-time-disagrees trial-03-rocksdb-streaming.json '.range_streaming.readers[1].elapsed_seconds = 0.2' relink "is not an internally consistent RocksDB stream"
 expect_campaign_rejected_with rocksdb-stream-aggregate-disagrees trial-02-rocksdb-streaming.json '.range_streaming.aggregate_bytes_per_second = 10000.0' relink "is not an internally consistent RocksDB stream"
 expect_campaign_rejected_with rocksdb-stream-past-its-ready-tip trial-01-rocksdb-streaming.json '.ready_fence.visible_tip_height = 11' relink "is not an internally consistent RocksDB stream"

@@ -17,7 +17,7 @@ pub(super) async fn probe(addr: SocketAddr) -> eyre::Result<Output> {
     Ok(tokio::time::timeout(
         OPS_HEALTHCHECK_TIMEOUT + Duration::from_secs(2),
         tokio::process::Command::new(zinder_testkit::bin_exe!("zinder"))
-            .args(["run", "query", "grpc-healthcheck"])
+            .args(["run", "wallet-query", "grpc-healthcheck"])
             .arg(addr.to_string())
             .kill_on_drop(true)
             .output(),

@@ -48,11 +48,11 @@ if prepare_fixture / >/dev/null 2>&1; then
 fi
 
 for required_query_contract in \
-  'start_service zinder-query' \
-  'wait_service_ready zinder-query' \
+  'start_service zinder-wallet-query' \
+  'wait_service_ready zinder-wallet-query' \
   'native_wallet_grpc' \
   'target/debug/zinder' \
-  'run query'; do
+  'run wallet-query'; do
   grep -Fq "$required_query_contract" "$smoke_script" ||
     fail "native query lifecycle contract is missing: $required_query_contract"
 done

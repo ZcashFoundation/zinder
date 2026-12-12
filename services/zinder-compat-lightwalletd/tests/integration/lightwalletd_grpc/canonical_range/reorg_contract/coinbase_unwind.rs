@@ -13,10 +13,6 @@ use zinder_core::{
     wire::encode_internal_transaction_id,
 };
 use zinder_proto::compat::lightwalletd;
-use zinder_query::{
-    RocksDbCanonicalReader, RocksDbWalletReader, WalletServingPairSlot, WalletServingQuery,
-    WalletServingReadPair,
-};
 use zinder_store::{
     CanonicalEventHistoryRequest, CanonicalReorgPolicy, CanonicalStoreRequirements,
     DEFAULT_REORG_WINDOW_BLOCKS, RawBlobRetention, RocksDbCanonicalSecondary,
@@ -26,6 +22,10 @@ use zinder_testkit::{
     CanonicalBaseline, CanonicalWriterFixture, sample_regtest_upgrade_activations,
 };
 use zinder_wallet_projection::WalletCanonicalSourceIdentity;
+use zinder_wallet_query::{
+    RocksDbCanonicalReader, RocksDbWalletReader, WalletServingPairSlot, WalletServingQuery,
+    WalletServingReadPair,
+};
 use zinder_wallet_rocksdb::{
     RocksDbWalletBuildOptions, RocksDbWalletSecondary, build_wallet_from_canonical,
 };

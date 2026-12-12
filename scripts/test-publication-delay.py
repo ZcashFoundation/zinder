@@ -10,8 +10,8 @@ import unittest
 
 
 COMMAND = Path(__file__).with_name("report-publication-delay.py")
-APPEND = "canonical_live_append_committed"
-REPLACE = "canonical_live_replacement_committed"
+APPEND = "canonical_following_append_committed"
+REPLACE = "canonical_following_replacement_committed"
 PUBLISH = "wallet_serving_pair_publisher_published"
 PROJECT = "wallet_projection_following_applied"
 SELECT = "wallet_serving_pair_publisher_generation_selected"
@@ -63,7 +63,7 @@ class PublicationDelay(unittest.TestCase):
         self.scope = dict(release="example", deployment="deployment-a", replica="one", store_lineage="volume-a",
                           event_schema="fence", coverage_start=ts(0), coverage_end=ts(59), coverage_gaps=[],
                           writer=dict(lifetime="writer-a", log="service.jsonl"),
-                          reader=dict(lifetime="reader-a", log="service.jsonl", role="query", pid=42))
+                          reader=dict(lifetime="reader-a", log="service.jsonl", role="wallet-query", pid=42))
 
     def run_report(self, rows, start=1, end=20, through=40, valid=True):
         scope = self.directory / "scope.json"

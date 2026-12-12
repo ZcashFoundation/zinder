@@ -10,7 +10,7 @@ use std::{
 use thiserror::Error;
 use zinder_core::Network;
 use zinder_runtime::{
-    BearerToken, ConfigError, ConfigLoader, DEFAULT_ALLOW_PUBLIC_BIND, DeploymentProfile,
+    BearerToken, ConfigError, ConfigLoader, DEFAULT_ALLOW_PUBLIC_BIND, DeploymentPreset,
     DeploymentSection, IngestControlSection, NetworkSection, OpsSection, OpsServerError,
     ProjectorBuildSection, ProjectorControlSection, ProjectorFollowSection, ProjectorSection,
     ResolvedIngestControlReader, RuntimeService, SecuritySection, StorageRoleSection,
@@ -47,8 +47,8 @@ pub(crate) const DEFAULT_PARKED_RETENTION_LEASE_DURATION: Duration = Duration::f
 /// Resolved release projector configuration.
 #[derive(Clone, Debug)]
 pub struct ProjectorConfig {
-    /// Coordinated deployment profile, when selected.
-    pub profile: Option<DeploymentProfile>,
+    /// Coordinated deployment preset, when selected.
+    pub preset: Option<DeploymentPreset>,
     /// Target Zcash network.
     pub network: Network,
     /// Optional base directory from which unset paths were derived.
@@ -92,12 +92,12 @@ pub struct ProjectorConfig {
 }
 
 impl ProjectorConfig {
-    /// Returns canonical store requirements derived from deployment profile and raw-blob policy.
+    /// Returns canonical store requirements derived from deployment preset and raw-blob policy.
     #[must_use]
     pub fn canonical_requirements(&self) -> zinder_store::CanonicalStoreRequirements {
-        let requirements = self.profile.map_or_else(
+        let requirements = self.preset.map_or_else(
             zinder_store::CanonicalStoreRequirements::default,
-            DeploymentProfile::canonical_requirement,
+            DeploymentPreset::canonical_requirement,
         );
         requirements.with_blob_retention(self.expected_canonical_raw_blob_retention)
     }
@@ -409,7 +409,7 @@ pub(crate) fn load_backup_config(
     overrides: ProjectorConfigOverrides,
 ) -> Result<(Network, zinder_runtime::ResolvedProjectorControl), ConfigError> {
     let capture_settings = std::env::vars().filter(|(name, _)| {
-        name == "ZINDER_NETWORK"
+        name == "ZINDER_NETWORK__NAME"
             || name.starts_with("ZINDER_NETWORK_")
             || name == "ZINDER_PROJECTOR_CONTROL"
             || name.starts_with("ZINDER_PROJECTOR_CONTROL_")
@@ -481,7 +481,7 @@ fn load_raw_projector_config_from_loader(
 /// Renders the complete accepted config shape without exposing auth material.
 pub fn projector_config_toml(config: &ProjectorConfig) -> Result<String, ProjectorError> {
     let toml_config = ZinderConfig {
-        deployment: DeploymentSection::from_resolved(config.profile),
+        deployment: DeploymentSection::from_resolved(config.preset),
         network: NetworkSection::from_network(config.network),
         storage: StorageSection {
             data_dir: config.storage_data_dir.clone(),
@@ -489,7 +489,7 @@ pub fn projector_config_toml(config: &ProjectorConfig) -> Result<String, Project
             secondary_path: Some(config.canonical_secondary_path.clone()),
             full_blocks: config.storage_full_blocks,
             raw_blob_policy: config
-                .profile
+                .preset
                 .is_none()
                 .then_some(config.expected_canonical_raw_blob_retention),
             canonical: StorageRoleSection::from_resolved(config.canonical_rocksdb_budget),
@@ -564,14 +564,14 @@ fn resolve_projector_paths(
 pub fn resolve_projector_config_from_raw(
     mut raw: ZinderConfig,
 ) -> Result<ProjectorConfig, ProjectorError> {
-    let profile = raw.deployment.profile;
+    let preset = raw.deployment.preset;
     let network = raw.network.resolve()?;
     let (canonical_path, canonical_secondary_path, wallet_path) =
         resolve_projector_paths(&mut raw.storage, raw.wallet.path)?;
     let storage_data_dir = raw.storage.data_dir;
     let storage_full_blocks = raw.storage.full_blocks;
     let expected_canonical_raw_blob_retention = resolve_expected_raw_blob_retention(
-        profile,
+        preset,
         storage_full_blocks,
         raw.storage.raw_blob_policy,
     )?;
@@ -609,7 +609,7 @@ pub fn resolve_projector_config_from_raw(
     guard_optional_serving_bind("ops.listen_addr", ops_listen_addr, allow_public_bind)?;
 
     Ok(ProjectorConfig {
-        profile,
+        preset,
         network,
         storage_data_dir,
         canonical_path,
@@ -634,20 +634,20 @@ pub fn resolve_projector_config_from_raw(
 }
 
 fn resolve_expected_raw_blob_retention(
-    profile: Option<DeploymentProfile>,
+    preset: Option<DeploymentPreset>,
     full_blocks: Option<bool>,
     configured: Option<RawBlobRetention>,
 ) -> Result<RawBlobRetention, ConfigError> {
-    let Some(profile) = profile else {
+    let Some(preset) = preset else {
         return Ok(resolve_manual_raw_blob_retention(full_blocks, configured)?
             .unwrap_or(DEFAULT_RAW_BLOB_RETENTION));
     };
-    if matches!(profile, DeploymentProfile::LightWallet) {
+    if matches!(preset, DeploymentPreset::LightWallet) {
         return Err(ConfigError::invalid(
-            "deployment.profile = \"light-wallet\" runs no wallet projector; the light-wallet deployment serves node-backed reads without a wallet projection",
+            "deployment.preset = \"light-wallet\" runs no wallet projector; the light-wallet deployment serves node-backed reads without a wallet projection",
         ));
     }
-    profile.resolve_raw_blob_retention(full_blocks, configured)
+    preset.resolve_raw_blob_retention(full_blocks, configured)
 }
 
 fn resolve_build_config(raw: &ProjectorBuildSection) -> Result<ProjectorBuildConfig, ConfigError> {

@@ -42,13 +42,6 @@ use zinder_proto::{
     },
     v1::ingest::canonical_control_server::CanonicalControlServer,
 };
-use zinder_query::{
-    CanonicalReader, EpochPinRetention, IndexedTransaction, RocksDbCanonicalReader,
-    RocksDbWalletReader, SpendStatusReadEnd, StorageReadError,
-    TRANSPARENT_UNSPENT_OUTPUT_PAGE_SIZE, WalletProjectionReader, WalletServingPairConfig,
-    WalletServingPairPublisher, WalletServingPairSlot, WalletServingQuery, WalletServingReadPair,
-    WalletServingReadiness,
-};
 use zinder_runtime::{Readiness, ReadinessCause, ReadinessState, TrafficReadinessInterceptor};
 use zinder_store::{
     CanonicalEventFence, CanonicalEventHistoryRequest, CanonicalStoreRequirements,
@@ -60,6 +53,13 @@ use zinder_testkit::{
     CanonicalBaseline, CanonicalWriterFixture, ChainFixture, FixtureTransactionRows,
     UNDECODABLE_TEST_BRANCH_ID, WalletServingStoreFixture, chain_mining_at_height_one,
     check_upgrade_park_refusal, sample_regtest_upgrade_activations,
+};
+use zinder_wallet_query::{
+    CanonicalReader, EpochPinRetention, IndexedTransaction, RocksDbCanonicalReader,
+    RocksDbWalletReader, SpendStatusReadEnd, StorageReadError,
+    TRANSPARENT_UNSPENT_OUTPUT_PAGE_SIZE, WalletProjectionReader, WalletServingPairConfig,
+    WalletServingPairPublisher, WalletServingPairSlot, WalletServingQuery, WalletServingReadPair,
+    WalletServingReadiness,
 };
 use zinder_wallet_rocksdb::{
     RocksDbWalletBuildOptions, RocksDbWalletBuildOutcome, build_wallet_from_canonical,
@@ -375,7 +375,7 @@ async fn tip_calls_refuse_while_the_writer_holds_at_an_undecodable_upgrade() -> 
     let adapter = build_wallet_serving_adapter(&mut store_fixture)?
         .with_stale_tip_limit(StaleTipLimit::after(Duration::from_secs(60)))
         .with_serving_readiness(readiness.clone());
-    let runtime = SupervisedRuntime::new(RuntimeService::CompatLightwalletd);
+    let runtime = SupervisedRuntime::new(RuntimeService::Lightwalletd);
     let router = runtime.public_grpc_router_with_transport(
         (
             adapter.into_server(),
@@ -440,7 +440,7 @@ async fn tip_calls_serve_the_nu8_chain_while_no_hold_is_active() -> eyre::Result
     let readiness = Readiness::new(ReadinessState::ready(Some(tip.height.value())));
     let adapter =
         build_wallet_serving_adapter(&mut store_fixture)?.with_serving_readiness(readiness.clone());
-    let runtime = SupervisedRuntime::new(RuntimeService::CompatLightwalletd);
+    let runtime = SupervisedRuntime::new(RuntimeService::Lightwalletd);
     let router = runtime.public_grpc_router_with_transport(
         (
             adapter.into_server(),
@@ -1450,7 +1450,7 @@ async fn wallet_stream_with_zero_limit_finishes_at_its_epoch_after_publication()
     let (control, endpoint, control_task) =
         serve_utxo_writer_status(primary, cancel.clone()).await?;
     let ingest_control =
-        zinder_query::AdmittedIngestControl::connect(&endpoint, None, Network::ZcashRegtest)
+        zinder_wallet_query::AdmittedIngestControl::connect(&endpoint, None, Network::ZcashRegtest)
             .await?;
     let (publisher, slot) = WalletServingPairPublisher::bootstrap_with_admitted_ingest_control(
         config.clone(),

@@ -11,11 +11,11 @@ use zinder_core::{
     CanonicalBlockFactsSequenceDigest, CanonicalBlockFactsSequenceDigestBuilder,
     CompactBlockArtifact, Network,
 };
-use zinder_segment_store::{SegmentBlobKey, SegmentBlobStore};
-use zinder_segments::{
+use zinder_segment_format::{
     RawBlockCodec, RawBlockTransactionSlice, SETTLED_SUPPLEMENT_DEFAULT_CHUNK_BLOCKS,
     SupplementCompressionCodec,
 };
+use zinder_segment_store::{SegmentBlobKey, SegmentBlobStore};
 use zinder_store::{
     RawBlobRetention, RawBlockSegmentIdentity, SettledRawBlockSegmentWriter,
     SettledShieldedSegmentWriter, SettledSupplementSegmentWriteOptions,

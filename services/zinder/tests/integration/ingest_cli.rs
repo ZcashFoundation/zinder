@@ -35,7 +35,7 @@ fn print_config_validates_and_redacts_basic_auth() -> Result<(), Box<dyn Error>>
             "--print-config",
             "--config",
             path_str(&config_path)?,
-            "--json-rpc-addr",
+            "--node-json-rpc-addr",
             "http://127.0.0.1:40000",
         ])
         .output()?;
@@ -115,7 +115,7 @@ fn print_config_accepts_zebra_cookie_auth() -> Result<(), Box<dyn Error>> {
     let stdout = String::from_utf8(output.stdout)?;
     assert!(stdout.contains("[node.auth]"));
     assert!(stdout.contains("method = \"cookie\""));
-    assert!(stdout.contains("path = \"[REDACTED]\""));
+    assert!(stdout.contains("cookie_path = \"[REDACTED]\""));
     assert!(!stdout.contains("zebra-cookie"));
 
     Ok(())
@@ -415,8 +415,8 @@ fn print_config_renders_ingest_sub_sections() -> Result<(), Box<dyn Error>> {
     assert!(stdout.contains("[ingest.phase_classification]"));
     assert!(stdout.contains("catchup_threshold_blocks ="));
     assert!(stdout.contains("[ingest.construction]"));
-    assert!(stdout.contains("source_segment_max_blocks = 64"));
-    assert!(stdout.contains("source_segment_target_response_bytes = 33554432"));
+    assert!(stdout.contains("source_batch_max_blocks = 64"));
+    assert!(stdout.contains("source_batch_target_response_bytes = 33554432"));
     assert!(stdout.contains("source_fetch_max_in_flight_requests = 12"));
     assert!(stdout.contains("source_fetch_max_in_flight_bytes = 402653184"));
     assert!(stdout.contains("block_prepare_concurrency ="));
@@ -705,9 +705,9 @@ fn verify_canonical_replay_subcommand_is_rejected() -> Result<(), Box<dyn Error>
             "verify-canonical-replay",
             "--network",
             "zcash-regtest",
-            "--storage-path",
+            "--canonical-path",
             path_str(&tempdir.path().join("store"))?,
-            "--secondary-path",
+            "--canonical-secondary-path",
             path_str(&tempdir.path().join("secondary"))?,
         ])
         .output()?;
@@ -798,16 +798,13 @@ fn packaged_wallet_configs_select_dense_construction_unless_overridden_or_servin
     fs::write(&token, "fixture-token\n")?;
     let json_rpc_toml = temporary.path().join("ingest-json-rpc.toml");
     let grpc_toml = temporary.path().join("ingest-grpc.toml");
-    for (path, source) in [
-        (&json_rpc_toml, "zebra-json-rpc"),
-        (&grpc_toml, "zebra-indexer-grpc"),
-    ] {
+    for (path, source) in [(&json_rpc_toml, "json-rpc"), (&grpc_toml, "indexer-grpc")] {
         fs::write(
             path,
             format!(
                 concat!(
                     "[storage]\npath = \"/var/lib/zinder/canonical\"\n\n",
-                    "[ingest]\nsource = \"{source}\"\nreorg_window_blocks = 1000\n\n",
+                    "[ingest]\nblock_source = \"{source}\"\nreorg_window_blocks = 1000\n\n",
                     "[ingest.run_overrides]\ncoverage = \"wallet-serving\"\n\n",
                     "[ingest_control]\nlisten_addr = \"127.0.0.1:9100\"\n",
                     "checkpoint_staging_root = \"/var/lib/zinder/checkpoints\"\n",
@@ -825,7 +822,7 @@ fn packaged_wallet_configs_select_dense_construction_unless_overridden_or_servin
     for (label, config_path) in [("json-rpc", &json_rpc_toml), ("indexer-grpc", &grpc_toml)] {
         for (setting, dense) in [
             (None, true),
-            (Some(("ZINDER_DEPLOYMENT__PROFILE", "explorer")), false),
+            (Some(("ZINDER_DEPLOYMENT__PRESET", "explorer")), false),
             (
                 Some((
                     "ZINDER_INGEST__TREE_STATE_DENSIFICATION__DURING_CONSTRUCTION",
@@ -874,8 +871,8 @@ fn ingest_rejects_the_removed_explorer_views_setting() -> Result<(), Box<dyn Err
     let storage_path = temporary.path().join("explorer-views-store");
     let config_path = temporary.path().join("zinder-ingest.toml");
     let config = ingest_config_toml(&storage_path)?.replacen(
-        "[ingest]\nsource = \"zebra-json-rpc\"\n",
-        "[ingest]\nsource = \"zebra-json-rpc\"\nexplorer_views = true\n",
+        "[ingest]\nblock_source = \"json-rpc\"\n",
+        "[ingest]\nblock_source = \"json-rpc\"\nexplorer_views = true\n",
         1,
     );
     fs::write(&config_path, config)?;
@@ -909,15 +906,15 @@ fn wallet_serving_rejects_unknown_raw_blob_policy() -> Result<(), Box<dyn Error>
     )
 }
 
-fn assert_profile_print_and_conflict(
+fn assert_preset_print_and_conflict(
     config_path: &Path,
-    profile: &str,
+    preset: &str,
     full_blocks: Option<&str>,
 ) -> Result<(), Box<dyn Error>> {
     let mut command = zinder_ingest_command();
     command
         .args(["--print-config", "--config", path_str(config_path)?])
-        .env("ZINDER_DEPLOYMENT__PROFILE", profile);
+        .env("ZINDER_DEPLOYMENT__PRESET", preset);
     if let Some(full_blocks) = full_blocks {
         command.env("ZINDER_STORAGE__FULL_BLOCKS", full_blocks);
     }
@@ -927,7 +924,7 @@ fn assert_profile_print_and_conflict(
     let stdout = String::from_utf8(output.stdout)?;
     assert!(stdout.contains("[deployment]"), "{stdout}");
     assert!(
-        stdout.contains(&format!("profile = \"{profile}\"")),
+        stdout.contains(&format!("preset = \"{preset}\"")),
         "{stdout}"
     );
     if full_blocks == Some("true") {
@@ -944,7 +941,7 @@ fn assert_profile_print_and_conflict(
     let mut conflict_command = zinder_ingest_command();
     conflict_command
         .args(["--print-config", "--config", path_str(config_path)?])
-        .env("ZINDER_DEPLOYMENT__PROFILE", profile)
+        .env("ZINDER_DEPLOYMENT__PRESET", preset)
         .env("ZINDER_STORAGE__RAW_BLOB_POLICY", conflicting_policy);
     if let Some(full_blocks) = full_blocks {
         conflict_command.env("ZINDER_STORAGE__FULL_BLOCKS", full_blocks);
@@ -955,7 +952,7 @@ fn assert_profile_print_and_conflict(
 
     let invalid_policy = zinder_ingest_command()
         .args(["--print-config", "--config", path_str(config_path)?])
-        .env("ZINDER_DEPLOYMENT__PROFILE", profile)
+        .env("ZINDER_DEPLOYMENT__PRESET", preset)
         .env("ZINDER_STORAGE__RAW_BLOB_POLICY", "invalid")
         .output()?;
     assert!(!invalid_policy.status.success(), "{invalid_policy:?}");
@@ -969,7 +966,7 @@ fn assert_profile_print_and_conflict(
 }
 
 #[test]
-fn deployment_profiles_render_and_reject_conflicting_retention() -> Result<(), Box<dyn Error>> {
+fn deployment_presets_render_and_reject_conflicting_retention() -> Result<(), Box<dyn Error>> {
     let tempdir = tempdir()?;
     let storage_path = tempdir.path().join("wallet-serving-store");
     let config_path = tempdir.path().join("zinder-ingest.toml");
@@ -977,13 +974,13 @@ fn deployment_profiles_render_and_reject_conflicting_retention() -> Result<(), B
         .replace("coverage = \"wallet-serving\"\n", "");
     fs::write(&config_path, config)?;
 
-    for (profile, full_blocks) in [
+    for (preset, full_blocks) in [
         ("light-wallet", None),
         ("wallet", None),
         ("wallet", Some("true")),
         ("explorer", None),
     ] {
-        assert_profile_print_and_conflict(&config_path, profile, full_blocks)?;
+        assert_preset_print_and_conflict(&config_path, preset, full_blocks)?;
     }
 
     Ok(())
@@ -997,7 +994,7 @@ fn shared_env_tolerates_sibling_sections_derives_data_dir_and_redacts_control_to
     let stripped_config_path = tempdir.path().join("ingest-data-dir.toml");
     fs::write(
         &stripped_config_path,
-        "[network]\nname = \"zcash-regtest\"\n\n[node]\njson_rpc_addr = \"http://127.0.0.1:39232\"\n\n[ingest]\nsource = \"zebra-json-rpc\"\n\n[explorer]\nlisten_addr = \"127.0.0.1:9068\"\n\n[projector]\nreorg_window_blocks = 100\n",
+        "[network]\nname = \"zcash-regtest\"\n\n[node]\njson_rpc_addr = \"http://127.0.0.1:39232\"\n\n[ingest]\nblock_source = \"json-rpc\"\n\n[explorer]\nlisten_addr = \"127.0.0.1:9068\"\n\n[projector]\nreorg_window_blocks = 100\n",
     )?;
     let shared_env_output = zinder_ingest_command()
         .args([
@@ -1094,9 +1091,9 @@ fn max_response_bytes_can_be_overridden_from_cli() -> Result<(), Box<dyn Error>>
             "--print-config",
             "--config",
             path_str(&config_path)?,
-            "--max-response-bytes",
+            "--node-max-response-bytes",
             "8388608",
-            "--source-segment-target-response-bytes",
+            "--source-batch-target-response-bytes",
             "8388608",
         ])
         .output()?;
@@ -1105,7 +1102,7 @@ fn max_response_bytes_can_be_overridden_from_cli() -> Result<(), Box<dyn Error>>
     let stdout = String::from_utf8(output.stdout)?;
     assert!(stdout.contains("max_response_bytes = 8388608"), "{stdout}");
     assert!(
-        stdout.contains("source_segment_target_response_bytes = 8388608"),
+        stdout.contains("source_batch_target_response_bytes = 8388608"),
         "{stdout}"
     );
 
@@ -1258,7 +1255,7 @@ fn fallback_endpoints_refuse_arrays_gaps_and_non_positions() -> Result<(), Box<d
             "expected a position key",
         ),
         (
-            "[node_fallbacks.1]\nrequest_timeout_secs = 5\n",
+            "[node_fallbacks.1]\nrequest_timeout_seconds = 5\n",
             "[node_fallbacks.1]",
         ),
     ] {
@@ -1277,29 +1274,26 @@ fn fallback_endpoints_refuse_arrays_gaps_and_non_positions() -> Result<(), Box<d
 }
 
 #[test]
-fn zero_source_segment_max_blocks_fails_before_storage_creation() -> Result<(), Box<dyn Error>> {
+fn zero_source_batch_max_blocks_fails_before_storage_creation() -> Result<(), Box<dyn Error>> {
     assert_ingest_cli_rejects(
-        |root| ingest_config_toml(&root.join("zero-source-segment-store")),
+        |root| ingest_config_toml(&root.join("zero-source-batch-store")),
         &[],
-        &[(
-            "ZINDER_INGEST__CONSTRUCTION__SOURCE_SEGMENT_MAX_BLOCKS",
-            "0",
-        )],
-        "ingest.construction.source_segment_max_blocks must be greater than zero",
+        &[("ZINDER_INGEST__CONSTRUCTION__SOURCE_BATCH_MAX_BLOCKS", "0")],
+        "ingest.construction.source_batch_max_blocks must be greater than zero",
     )
 }
 
 #[test]
-fn source_segment_max_blocks_above_node_batch_limit_fails_before_storage_creation()
+fn source_batch_max_blocks_above_node_batch_limit_fails_before_storage_creation()
 -> Result<(), Box<dyn Error>> {
     assert_ingest_cli_rejects(
-        |root| ingest_config_toml(&root.join("oversized-source-segment-store")),
+        |root| ingest_config_toml(&root.join("oversized-source-batch-store")),
         &[],
         &[(
-            "ZINDER_INGEST__CONSTRUCTION__SOURCE_SEGMENT_MAX_BLOCKS",
+            "ZINDER_INGEST__CONSTRUCTION__SOURCE_BATCH_MAX_BLOCKS",
             "1001",
         )],
-        "invalid ingest.construction pipeline limits: source segment max blocks 1001 exceeds the node batch limit of 1000 requests",
+        "invalid ingest.construction pipeline limits: source batch max blocks 1001 exceeds the node batch limit of 1000 requests",
     )
 }
 
@@ -1317,7 +1311,7 @@ fn zero_block_prepare_concurrency_fails_before_storage_creation() -> Result<(), 
 fn zero_max_response_bytes_fails_before_storage_creation() -> Result<(), Box<dyn Error>> {
     assert_ingest_cli_rejects(
         |root| ingest_config_toml(&root.join("zero-response-store")),
-        &["--max-response-bytes", "0"],
+        &["--node-max-response-bytes", "0"],
         &[],
         "node.max_response_bytes must be greater than zero",
     )
@@ -1329,7 +1323,7 @@ fn source_fetch_byte_budget_below_max_response_fails_before_storage_creation()
     assert_ingest_cli_rejects(
         |root| ingest_config_toml(&root.join("source-fetch-budget-store")),
         &[
-            "--max-response-bytes",
+            "--node-max-response-bytes",
             "67108864",
             "--source-fetch-max-in-flight-bytes",
             "33554432",
@@ -1357,9 +1351,9 @@ fn storage_path_env_override_preserves_the_explicit_path() -> Result<(), Box<dyn
             "--print-config",
             "--network",
             "zcash-regtest",
-            "--node-source",
-            "zebra-json-rpc",
-            "--json-rpc-addr",
+            "--block-source",
+            "json-rpc",
+            "--node-json-rpc-addr",
             "http://127.0.0.1:18232",
         ])
         .output()?;
@@ -1387,11 +1381,11 @@ fn unknown_network_fails_before_storage_creation() -> Result<(), Box<dyn Error>>
             "--print-config",
             "--network",
             "zcash-mars",
-            "--node-source",
-            "zebra-json-rpc",
-            "--json-rpc-addr",
+            "--block-source",
+            "json-rpc",
+            "--node-json-rpc-addr",
             "http://127.0.0.1:18232",
-            "--storage-path",
+            "--canonical-path",
             path_str(&storage_path)?,
         ])
         .output()?;
@@ -1415,11 +1409,11 @@ fn partial_basic_auth_fails_before_storage_creation() -> Result<(), Box<dyn Erro
             "--print-config",
             "--network",
             "zcash-regtest",
-            "--node-source",
-            "zebra-json-rpc",
-            "--json-rpc-addr",
+            "--block-source",
+            "json-rpc",
+            "--node-json-rpc-addr",
             "http://127.0.0.1:18232",
-            "--storage-path",
+            "--canonical-path",
             path_str(&storage_path)?,
             "--node-auth-method",
             "basic",
@@ -1443,7 +1437,7 @@ fn run_wallet_serving_ingest_print_config(
     config_path: &Path,
     store_path: &Path,
     raw_blob_policy: Option<&str>,
-    profile: Option<&str>,
+    preset: Option<&str>,
 ) -> Result<Output, Box<dyn Error>> {
     let token_path = temporary_root.join("fixture.token");
     fs::write(&token_path, "fixture-token\n")?;
@@ -1469,12 +1463,12 @@ fn run_wallet_serving_ingest_print_config(
             command.env_remove("ZINDER_STORAGE__RAW_BLOB_POLICY");
         }
     }
-    match profile {
-        Some(profile_name) => {
-            command.env("ZINDER_DEPLOYMENT__PROFILE", profile_name);
+    match preset {
+        Some(preset_name) => {
+            command.env("ZINDER_DEPLOYMENT__PRESET", preset_name);
         }
         None => {
-            command.env_remove("ZINDER_DEPLOYMENT__PROFILE");
+            command.env_remove("ZINDER_DEPLOYMENT__PRESET");
         }
     }
     Ok(command.output()?)
@@ -1510,7 +1504,7 @@ fn unknown_policy_fails_closed_under_wallet_serving_override() -> Result<(), Box
         &wallet_serving_ingest_config,
         concat!(
             "[storage]\npath = \"/var/lib/zinder/canonical\"\n\n",
-            "[ingest]\nsource = \"zebra-indexer-grpc\"\nreorg_window_blocks = 1000\n\n",
+            "[ingest]\nblock_source = \"indexer-grpc\"\nreorg_window_blocks = 1000\n\n",
             "[ingest.run_overrides]\ncoverage = \"wallet-serving\"\n\n",
             "[ingest_control]\nlisten_addr = \"127.0.0.1:9100\"\n",
             "checkpoint_staging_root = \"/var/lib/zinder/checkpoints\"\n",
@@ -1527,16 +1521,16 @@ fn unknown_policy_fails_closed_under_wallet_serving_override() -> Result<(), Box
 }
 
 #[test]
-fn mounted_toml_wallet_profile_with_full_blocks_preserves_full_blocks_config()
+fn mounted_toml_wallet_preset_with_full_blocks_preserves_full_blocks_config()
 -> Result<(), Box<dyn Error>> {
     let directory = tempdir()?;
     let custom_ingest_toml = directory.path().join("ingest.toml");
     fs::write(
         &custom_ingest_toml,
         concat!(
-            "[deployment]\nprofile = \"wallet\"\n\n",
+            "[deployment]\npreset = \"wallet\"\n\n",
             "[storage]\nfull_blocks = true\npath = \"/var/lib/zinder/canonical\"\n\n",
-            "[ingest]\nsource = \"zebra-indexer-grpc\"\nreorg_window_blocks = 1000\n\n",
+            "[ingest]\nblock_source = \"indexer-grpc\"\nreorg_window_blocks = 1000\n\n",
             "[ingest_control]\nlisten_addr = \"127.0.0.1:9100\"\n",
             "checkpoint_staging_root = \"/var/lib/zinder/checkpoints\"\n",
             "bearer_token_path = \"/var/run/zinder-control/ingest.token\"\n",
@@ -1545,7 +1539,7 @@ fn mounted_toml_wallet_profile_with_full_blocks_preserves_full_blocks_config()
     )?;
 
     let store_path = directory.path().join("canonical");
-    // When deployment.profile = "wallet" is paired with storage.full_blocks = true,
+    // When deployment.preset = "wallet" is paired with storage.full_blocks = true,
     // ingest keeps full blocks (`all` retention) rather than transaction-only blobs.
     let printed = run_wallet_serving_ingest_print_config(
         directory.path(),
@@ -1556,7 +1550,7 @@ fn mounted_toml_wallet_profile_with_full_blocks_preserves_full_blocks_config()
     )?;
     assert!(printed.status.success(), "{printed:?}");
     let stdout = String::from_utf8(printed.stdout)?;
-    assert!(stdout.contains("profile = \"wallet\""), "{stdout}");
+    assert!(stdout.contains("preset = \"wallet\""), "{stdout}");
     assert!(stdout.contains("full_blocks = true"), "{stdout}");
     assert!(!stdout.contains("raw_blob_policy ="), "{stdout}");
     Ok(())
@@ -1571,13 +1565,13 @@ fn data_dir_derives_checkpoint_staging_root_and_rejects_sibling_typo() -> Result
     fs::write(
         &shared_toml,
         concat!(
-            "[deployment]\nprofile = \"wallet\"\n",
+            "[deployment]\npreset = \"wallet\"\n",
             "[storage]\n",
             "secondary_path = \"/unused/by/ingest/secondary\"\n",
             "[wallet]\n",
             "path = \"/unused/wallet\"\n",
             "secondary_path = \"/unused/wsec\"\n",
-            "[query]\nlisten_addr = \"127.0.0.1:9102\"\n",
+            "[wallet_query]\nlisten_addr = \"127.0.0.1:9102\"\n",
         ),
     )?;
 
@@ -1595,7 +1589,7 @@ fn data_dir_derives_checkpoint_staging_root_and_rejects_sibling_typo() -> Result
         .output()?;
     assert!(output.status.success(), "{output:?}");
     let stdout = String::from_utf8(output.stdout)?;
-    assert!(stdout.contains("profile = \"wallet\""), "{stdout}");
+    assert!(stdout.contains("preset = \"wallet\""), "{stdout}");
     assert!(
         stdout.contains(&format!(
             "checkpoint_staging_root = \"{}\"",
@@ -1608,12 +1602,18 @@ fn data_dir_derives_checkpoint_staging_root_and_rejects_sibling_typo() -> Result
         .arg("--print-config")
         .env("ZINDER_NETWORK__NAME", "zcash-regtest")
         .env("ZINDER_NODE__JSON_RPC_ADDR", "http://127.0.0.1:39232")
-        .env("ZINDER_QUERY__LISTEN_ADRR", "127.0.0.1:9102")
+        .env("ZINDER_WALLET_QUERY__LISTEN_ADRR", "127.0.0.1:9102")
         .output()?;
     assert!(!sibling_env_typo.status.success());
     let stderr = String::from_utf8(sibling_env_typo.stderr)?;
-    assert!(stderr.contains("ZINDER_QUERY__LISTEN_ADRR"), "{stderr}");
-    assert!(stderr.contains("ZINDER_QUERY__LISTEN_ADDR"), "{stderr}");
+    assert!(
+        stderr.contains("ZINDER_WALLET_QUERY__LISTEN_ADRR"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("ZINDER_WALLET_QUERY__LISTEN_ADDR"),
+        "{stderr}"
+    );
 
     let storage_env_typo = zinder_ingest_command()
         .arg("--print-config")
@@ -1660,7 +1660,7 @@ name = "zcash-regtest"
 
 [node]
 json_rpc_addr = "http://127.0.0.1:39232"
-request_timeout_secs = 30
+request_timeout_seconds = 30
 
 [node.auth]
 method = "basic"
@@ -1671,7 +1671,7 @@ password = "file-secret"
 path = "{}"
 
 [ingest]
-source = "zebra-json-rpc"
+block_source = "json-rpc"
 reorg_window_blocks = 100
 
 [ingest_control]
@@ -1688,13 +1688,13 @@ name = "zcash-regtest"
 
 [node]
 json_rpc_addr = "http://127.0.0.1:39232"
-request_timeout_secs = 30
+request_timeout_seconds = 30
 
 [storage]
 path = "{}"
 
 [ingest]
-source = "zebra-json-rpc"
+block_source = "json-rpc"
 reorg_window_blocks = 100
 
 [ingest_control]
@@ -1711,7 +1711,7 @@ name = "zcash-regtest"
 
 [node]
 json_rpc_addr = "http://127.0.0.1:39232"
-request_timeout_secs = 30
+request_timeout_seconds = 30
 
 [node.auth]
 method = "basic"
@@ -1722,7 +1722,7 @@ password = "file-secret"
 path = "{}"
 
 [ingest]
-source = "zebra-json-rpc"
+block_source = "json-rpc"
 reorg_window_blocks = 100
 
 [ingest.run_overrides]
@@ -1744,7 +1744,7 @@ name = "zcash-regtest"
 
 [node]
 json_rpc_addr = "http://127.0.0.1:39232"
-request_timeout_secs = 30
+request_timeout_seconds = 30
 
 [node.auth]
 method = "basic"
@@ -1755,7 +1755,7 @@ password = "file-secret"
 path = "{}"
 
 [ingest]
-source = "zebra-json-rpc"
+block_source = "json-rpc"
 reorg_window_blocks = 100
 
 [ingest.run_overrides]
@@ -1779,17 +1779,17 @@ name = "zcash-regtest"
 
 [node]
 json_rpc_addr = "http://127.0.0.1:39232"
-request_timeout_secs = 30
+request_timeout_seconds = 30
 
 [node.auth]
 method = "cookie"
-path = "{}"
+cookie_path = "{}"
 
 [storage]
 path = "{}"
 
 [ingest]
-source = "zebra-json-rpc"
+block_source = "json-rpc"
 reorg_window_blocks = 100
 
 [ingest_control]

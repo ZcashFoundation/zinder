@@ -11,7 +11,7 @@
 //!
 //! | Env var | Field |
 //! | ------- | ----- |
-//! | `ZINDER_NETWORK` | resolved separately (each binary owns its `[network]`) |
+//! | `ZINDER_NETWORK__NAME` | resolved separately (each binary owns its `[network]`) |
 //! | `ZINDER_NODE__JSON_RPC_ADDR` | [`NodeTarget::json_rpc_addr`] |
 //! | `ZINDER_NODE__INDEXER_GRPC_ADDR` | [`NodeTarget::indexer_grpc_addr`] |
 //! | `ZINDER_NODE__INDEXER_TLS__CA_CERT_PATH` | [`NodeIndexerTls::ca_cert`] (file path) |
@@ -24,9 +24,9 @@
 //! | `ZINDER_NODE__AUTH__METHOD` | `none` / `basic` / `cookie` |
 //! | `ZINDER_NODE__AUTH__USERNAME` | Basic-auth username |
 //! | `ZINDER_NODE__AUTH__PASSWORD` | Basic-auth password |
-//! | `ZINDER_NODE__AUTH__PATH` | Cookie-auth file path |
+//! | `ZINDER_NODE__AUTH__COOKIE_PATH` | Cookie-auth file path |
 //! | `ZINDER_NODE__AUTH__COOKIE` | Cookie-auth inline credentials |
-//! | `ZINDER_NODE__REQUEST_TIMEOUT_SECS` | [`NodeTarget::request_timeout`] |
+//! | `ZINDER_NODE__REQUEST_TIMEOUT_SECONDS` | [`NodeTarget::request_timeout`] |
 //! | `ZINDER_NODE__MAX_RESPONSE_BYTES` | [`NodeTarget::max_response_bytes`] |
 //! | `ZINDER_NODE__MAX_CONCURRENT_REQUESTS` | [`NodeTarget::max_concurrent_requests`] |
 //!
@@ -61,7 +61,7 @@ use zinder_core::wire::decode_zinder_native_chain_name;
 use crate::{CookieSource, DEFAULT_MAX_JSON_RPC_RESPONSE_BYTES, NodeAuth};
 
 /// Default per-RPC node request timeout when the configuration omits one.
-pub const DEFAULT_NODE_REQUEST_TIMEOUT_SECS: u64 = 30;
+pub const DEFAULT_NODE_REQUEST_TIMEOUT_SECONDS: u64 = 30;
 
 /// Default ceiling on JSON-RPC calls one process has in flight to one node
 /// endpoint.
@@ -81,8 +81,8 @@ pub const DEFAULT_NODE_HEALTH_POLL_INTERVAL_MS: u64 = 30_000;
 /// Default lower bound for [`NodeHealthConfig::verification_progress_floor`].
 pub const DEFAULT_NODE_HEALTH_VERIFICATION_PROGRESS_FLOOR: f64 = 0.999;
 
-/// Default upper bound for [`NodeHealthConfig::estimated_gap_floor_blocks`].
-pub const DEFAULT_NODE_HEALTH_ESTIMATED_GAP_FLOOR_BLOCKS: u32 = 10;
+/// Default upper bound for [`NodeHealthConfig::max_estimated_gap_blocks`].
+pub const DEFAULT_NODE_HEALTH_MAX_ESTIMATED_GAP_BLOCKS: u32 = 10;
 
 /// Explicit sentinel string used to disable optional node fields such as
 /// `node.indexer_grpc_addr`.
@@ -221,8 +221,8 @@ pub struct NodeHealthConfig {
     /// when `verificationprogress < verification_progress_floor`.
     pub verification_progress_floor: f64,
     /// Fallback threshold: the JSON-RPC path treats upstream as not-ready
-    /// when `estimatedheight - blocks > estimated_gap_floor_blocks`.
-    pub estimated_gap_floor_blocks: u32,
+    /// when `estimatedheight - blocks > max_estimated_gap_blocks`.
+    pub max_estimated_gap_blocks: u32,
 }
 
 impl NodeHealthConfig {
@@ -232,24 +232,24 @@ impl NodeHealthConfig {
         addr: String,
         poll_interval: Duration,
         verification_progress_floor: f64,
-        estimated_gap_floor_blocks: u32,
+        max_estimated_gap_blocks: u32,
     ) -> Self {
         Self {
             addr: Some(addr),
             poll_interval,
             verification_progress_floor,
-            estimated_gap_floor_blocks,
+            max_estimated_gap_blocks,
         }
     }
 
-    /// Returns the floors used by the JSON-RPC fallback when no
+    /// Returns the thresholds used by the JSON-RPC fallback when no
     /// [`NodeHealthConfig`] is attached to the source. Callers that
     /// already hold a config should read its fields directly.
     #[must_use]
-    pub const fn default_floors() -> (f64, u32) {
+    pub const fn default_thresholds() -> (f64, u32) {
         (
             DEFAULT_NODE_HEALTH_VERIFICATION_PROGRESS_FLOOR,
-            DEFAULT_NODE_HEALTH_ESTIMATED_GAP_FLOOR_BLOCKS,
+            DEFAULT_NODE_HEALTH_MAX_ESTIMATED_GAP_BLOCKS,
         )
     }
 }
@@ -353,8 +353,8 @@ impl NodeTarget {
         })?;
         let request_timeout = Duration::from_secs(
             section
-                .request_timeout_secs
-                .unwrap_or(DEFAULT_NODE_REQUEST_TIMEOUT_SECS),
+                .request_timeout_seconds
+                .unwrap_or(DEFAULT_NODE_REQUEST_TIMEOUT_SECONDS),
         );
         let max_response_bytes_value = section
             .max_response_bytes
@@ -363,7 +363,7 @@ impl NodeTarget {
             NonZeroU64::new(max_response_bytes_value).ok_or(NodeConfigError::Invalid {
                 reason: "node.max_response_bytes must be greater than zero",
             })?;
-        let broadcast_timeout = section.broadcast_timeout_secs.map(Duration::from_secs);
+        let broadcast_timeout = section.broadcast_timeout_seconds.map(Duration::from_secs);
         let max_concurrent_requests =
             resolve_max_concurrent_requests(section.max_concurrent_requests)?;
         let node_auth = resolve_node_auth(section.auth)?;
@@ -429,15 +429,15 @@ impl NodeTarget {
 
     /// Resolves a [`NodeTarget`] directly from the unified env-var schema.
     ///
-    /// Reads `ZINDER_NETWORK` and `ZINDER_NODE__*` from `std::env` without
+    /// Reads `ZINDER_NETWORK__NAME` and `ZINDER_NODE__*` from `std::env` without
     /// going through the runtime config loader.
     /// Used by live tests via `zinder_testkit::live::LiveTestEnv` so the same
     /// env-var schema serves production and tests.
     pub fn from_environment() -> Result<Self, NodeConfigError> {
-        let network_name = read_required("ZINDER_NETWORK")?;
+        let network_name = read_required("ZINDER_NETWORK__NAME")?;
         let network = decode_zinder_native_chain_name(&network_name).ok().ok_or(
             NodeConfigError::Invalid {
-                reason: "ZINDER_NETWORK must be zcash-mainnet, zcash-testnet, or zcash-regtest",
+                reason: "ZINDER_NETWORK__NAME must be zcash-mainnet, zcash-testnet, or zcash-regtest",
             },
         )?;
 
@@ -465,17 +465,17 @@ impl NodeTarget {
                 )?,
                 server_name: read_optional("ZINDER_NODE__INDEXER_TLS__SERVER_NAME"),
             },
-            request_timeout_secs: read_optional_parsed::<u64>(
-                "ZINDER_NODE__REQUEST_TIMEOUT_SECS",
-                "node.request_timeout_secs",
+            request_timeout_seconds: read_optional_parsed::<u64>(
+                "ZINDER_NODE__REQUEST_TIMEOUT_SECONDS",
+                "node.request_timeout_seconds",
             )?,
             max_response_bytes: read_optional_parsed::<u64>(
                 "ZINDER_NODE__MAX_RESPONSE_BYTES",
                 "node.max_response_bytes",
             )?,
-            broadcast_timeout_secs: read_optional_parsed::<u64>(
-                "ZINDER_NODE__BROADCAST_TIMEOUT_SECS",
-                "node.broadcast_timeout_secs",
+            broadcast_timeout_seconds: read_optional_parsed::<u64>(
+                "ZINDER_NODE__BROADCAST_TIMEOUT_SECONDS",
+                "node.broadcast_timeout_seconds",
             )?,
             max_concurrent_requests: read_optional_parsed::<u32>(
                 "ZINDER_NODE__MAX_CONCURRENT_REQUESTS",
@@ -488,7 +488,7 @@ impl NodeTarget {
                     "ZINDER_NODE__AUTH__PASSWORD",
                     "node.auth.password",
                 )?,
-                path: read_optional("ZINDER_NODE__AUTH__PATH").map(PathBuf::from),
+                cookie_path: read_optional("ZINDER_NODE__AUTH__COOKIE_PATH").map(PathBuf::from),
                 cookie: read_optional_secret("ZINDER_NODE__AUTH__COOKIE", "node.auth.cookie")?,
             },
             health: NodeHealthSection {
@@ -501,9 +501,9 @@ impl NodeTarget {
                     "ZINDER_NODE__HEALTH__VERIFICATION_PROGRESS_FLOOR",
                     "node.health.verification_progress_floor",
                 )?,
-                estimated_gap_floor_blocks: read_optional_parsed::<u32>(
-                    "ZINDER_NODE__HEALTH__ESTIMATED_GAP_FLOOR_BLOCKS",
-                    "node.health.estimated_gap_floor_blocks",
+                max_estimated_gap_blocks: read_optional_parsed::<u32>(
+                    "ZINDER_NODE__HEALTH__MAX_ESTIMATED_GAP_BLOCKS",
+                    "node.health.max_estimated_gap_blocks",
                 )?,
             },
         };
@@ -535,16 +535,16 @@ pub struct NodeSection {
     pub indexer_grpc_addr: Option<String>,
     /// Per-RPC request timeout in seconds.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub request_timeout_secs: Option<u64>,
+    pub request_timeout_seconds: Option<u64>,
     /// Maximum JSON-RPC response body size accepted from the node.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_response_bytes: Option<u64>,
     /// Per-broadcast timeout in seconds, applied only to `sendrawtransaction`.
     ///
-    /// Overrides `request_timeout_secs` for broadcast calls only. Omit to
-    /// fall back to `request_timeout_secs`.
+    /// Overrides `request_timeout_seconds` for broadcast calls only. Omit to
+    /// fall back to `request_timeout_seconds`.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub broadcast_timeout_secs: Option<u64>,
+    pub broadcast_timeout_seconds: Option<u64>,
     /// Most JSON-RPC calls this process has in flight to the node at once,
     /// from 1 to 1024. Omit for 64.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -566,9 +566,9 @@ impl NodeSection {
     pub fn is_empty(&self) -> bool {
         self.json_rpc_addr.is_none()
             && self.indexer_grpc_addr.is_none()
-            && self.request_timeout_secs.is_none()
+            && self.request_timeout_seconds.is_none()
             && self.max_response_bytes.is_none()
-            && self.broadcast_timeout_secs.is_none()
+            && self.broadcast_timeout_seconds.is_none()
             && self.max_concurrent_requests.is_none()
             && self.indexer_tls.is_empty()
             && self.auth.is_empty()
@@ -584,9 +584,9 @@ impl NodeSection {
                 .indexer_grpc_addr
                 .as_deref()
                 .map(|addr| redact_endpoint_url(addr).into_owned()),
-            request_timeout_secs: Some(target.request_timeout.as_secs()),
+            request_timeout_seconds: Some(target.request_timeout.as_secs()),
             max_response_bytes: Some(target.max_response_bytes.get()),
-            broadcast_timeout_secs: target.broadcast_timeout.map(|duration| duration.as_secs()),
+            broadcast_timeout_seconds: target.broadcast_timeout.map(|duration| duration.as_secs()),
             max_concurrent_requests: Some(target.max_concurrent_requests.get()),
             indexer_tls: target
                 .indexer_tls
@@ -967,9 +967,9 @@ pub struct NodeHealthSection {
     pub verification_progress_floor: Option<f64>,
     /// Upper bound for `estimatedheight - blocks` used by the JSON-RPC
     /// fallback. Defaults to
-    /// [`DEFAULT_NODE_HEALTH_ESTIMATED_GAP_FLOOR_BLOCKS`].
+    /// [`DEFAULT_NODE_HEALTH_MAX_ESTIMATED_GAP_BLOCKS`].
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub estimated_gap_floor_blocks: Option<u32>,
+    pub max_estimated_gap_blocks: Option<u32>,
 }
 
 impl NodeHealthSection {
@@ -979,7 +979,7 @@ impl NodeHealthSection {
         self.addr.is_none()
             && self.poll_interval_ms.is_none()
             && self.verification_progress_floor.is_none()
-            && self.estimated_gap_floor_blocks.is_none()
+            && self.max_estimated_gap_blocks.is_none()
     }
 
     /// Builds a redacted [`NodeHealthSection`] projection from resolved [`NodeHealthConfig`].
@@ -994,7 +994,7 @@ impl NodeHealthSection {
                 u64::try_from(health.poll_interval.as_millis()).unwrap_or(u64::MAX),
             ),
             verification_progress_floor: Some(health.verification_progress_floor),
-            estimated_gap_floor_blocks: Some(health.estimated_gap_floor_blocks),
+            max_estimated_gap_blocks: Some(health.max_estimated_gap_blocks),
         }
     }
 }
@@ -1014,10 +1014,10 @@ pub struct NodeAuthSection {
     pub password: Option<SecretNodeInput>,
     /// Cookie-auth file path. Mutually exclusive with [`Self::cookie`].
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub path: Option<PathBuf>,
+    pub cookie_path: Option<PathBuf>,
     /// Cookie-auth inline credentials. Used by `PaaS` deployments that inject
     /// the secret as a configuration value. Mutually exclusive with
-    /// [`Self::path`].
+    /// [`Self::cookie_path`].
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cookie: Option<SecretNodeInput>,
 }
@@ -1029,13 +1029,13 @@ impl NodeAuthSection {
         self.method.is_none()
             && self.username.is_none()
             && self.password.is_none()
-            && self.path.is_none()
+            && self.cookie_path.is_none()
             && self.cookie.is_none()
     }
 
     /// Builds a redacted [`NodeAuthSection`] projection from resolved [`NodeAuth`].
     ///
-    /// Both cookie sources render as `path = "[REDACTED]"` so operators inspecting
+    /// Both cookie sources render as `cookie_path = "[REDACTED]"` so operators inspecting
     /// `--print-config` cannot tell file vs inline injection apart.
     #[must_use]
     pub fn from_resolved(auth: &NodeAuth) -> Self {
@@ -1044,21 +1044,21 @@ impl NodeAuthSection {
                 method: Some("none".to_owned()),
                 username: None,
                 password: None,
-                path: None,
+                cookie_path: None,
                 cookie: None,
             },
             NodeAuth::Basic { username, .. } => Self {
                 method: Some("basic".to_owned()),
                 username: Some(username.clone()),
                 password: Some(SecretNodeInput::redacted_placeholder()),
-                path: None,
+                cookie_path: None,
                 cookie: None,
             },
             NodeAuth::Cookie(_) => Self {
                 method: Some("cookie".to_owned()),
                 username: None,
                 password: None,
-                path: Some(PathBuf::from(REDACTED_PLACEHOLDER)),
+                cookie_path: Some(PathBuf::from(REDACTED_PLACEHOLDER)),
                 cookie: None,
             },
         }
@@ -1194,15 +1194,15 @@ fn resolve_node_health(
             reason: "node.health.verification_progress_floor must be in (0.0, 1.0)",
         });
     }
-    let estimated_gap_floor_blocks = section
-        .estimated_gap_floor_blocks
-        .unwrap_or(DEFAULT_NODE_HEALTH_ESTIMATED_GAP_FLOOR_BLOCKS);
+    let max_estimated_gap_blocks = section
+        .max_estimated_gap_blocks
+        .unwrap_or(DEFAULT_NODE_HEALTH_MAX_ESTIMATED_GAP_BLOCKS);
 
     Ok(Some(NodeHealthConfig {
         addr: section.addr,
         poll_interval: Duration::from_millis(poll_interval_ms),
         verification_progress_floor,
-        estimated_gap_floor_blocks,
+        max_estimated_gap_blocks,
     }))
 }
 
@@ -1336,12 +1336,16 @@ fn resolve_node_auth(section: NodeAuthSection) -> Result<NodeAuth, NodeConfigErr
         "none" => {
             warn_unused(section.username.is_some(), "node.auth.username");
             warn_unused(section.password.is_some(), "node.auth.password");
-            warn_unused(section.path.is_some(), "node.auth.path");
+            warn_unused(section.cookie_path.is_some(), "node.auth.cookie_path");
             warn_unused(section.cookie.is_some(), "node.auth.cookie");
             Ok(NodeAuth::None)
         }
         "basic" => {
-            reject_present(section.path.is_some(), "node.auth.path", "basic")?;
+            reject_present(
+                section.cookie_path.is_some(),
+                "node.auth.cookie_path",
+                "basic",
+            )?;
             reject_present(section.cookie.is_some(), "node.auth.cookie", "basic")?;
             let username =
                 reject_blank_optional(section.username, "node.auth.username must not be empty")?
@@ -1366,32 +1370,33 @@ fn resolve_node_auth(section: NodeAuthSection) -> Result<NodeAuth, NodeConfigErr
             reject_present(section.username.is_some(), "node.auth.username", "cookie")?;
             reject_present(section.password.is_some(), "node.auth.password", "cookie")?;
             let cookie_path = reject_blank_or_redacted_path(
-                section.path,
-                "node.auth.path must not be empty or [REDACTED]",
+                section.cookie_path,
+                "node.auth.cookie_path must not be empty or [REDACTED]",
             )?;
-            let source =
-                match (cookie_path, section.cookie) {
-                    (Some(_), Some(_)) => {
-                        return Err(NodeConfigError::Invalid {
-                            reason: "node.auth.path and node.auth.cookie are mutually exclusive",
-                        });
-                    }
-                    (Some(path), None) => CookieSource::File(path),
-                    (None, Some(content)) => {
-                        let validated_cookie = SecretNodeInput::new(content.expose_secret())
-                            .map_err(|_| NodeConfigError::Invalid {
+            let source = match (cookie_path, section.cookie) {
+                (Some(_), Some(_)) => {
+                    return Err(NodeConfigError::Invalid {
+                        reason: "node.auth.cookie_path and node.auth.cookie are mutually exclusive",
+                    });
+                }
+                (Some(path), None) => CookieSource::File(path),
+                (None, Some(content)) => {
+                    let validated_cookie =
+                        SecretNodeInput::new(content.expose_secret()).map_err(|_| {
+                            NodeConfigError::Invalid {
                                 reason: "node.auth.cookie must not be empty or [REDACTED]",
-                            })?;
-                        CookieSource::Inline(SecretString::from(
-                            validated_cookie.expose_secret().to_owned(),
-                        ))
-                    }
-                    (None, None) => {
-                        return Err(NodeConfigError::MissingField {
-                            field: "node.auth.path or node.auth.cookie",
-                        });
-                    }
-                };
+                            }
+                        })?;
+                    CookieSource::Inline(SecretString::from(
+                        validated_cookie.expose_secret().to_owned(),
+                    ))
+                }
+                (None, None) => {
+                    return Err(NodeConfigError::MissingField {
+                        field: "node.auth.cookie_path or node.auth.cookie",
+                    });
+                }
+            };
             Ok(NodeAuth::Cookie(source))
         }
         other => Err(NodeConfigError::UnknownAuthMethod {
@@ -1552,16 +1557,16 @@ mod tests {
         let section = NodeSection {
             json_rpc_addr: Some("http://127.0.0.1:8232".to_owned()),
             indexer_grpc_addr: Some("http://127.0.0.1:8155".to_owned()),
-            request_timeout_secs: Some(15),
+            request_timeout_seconds: Some(15),
             max_response_bytes: None,
-            broadcast_timeout_secs: None,
+            broadcast_timeout_seconds: None,
             max_concurrent_requests: None,
             indexer_tls: NodeIndexerTlsSection::default(),
             auth: NodeAuthSection {
                 method: Some("basic".to_owned()),
                 username: Some("zebra".to_owned()),
                 password: Some(test_secret("zebra")?),
-                path: None,
+                cookie_path: None,
                 cookie: None,
             },
             health: NodeHealthSection::default(),
@@ -1584,16 +1589,16 @@ mod tests {
         let section = NodeSection {
             json_rpc_addr: Some("http://127.0.0.1:8232".to_owned()),
             indexer_grpc_addr: None,
-            request_timeout_secs: None,
+            request_timeout_seconds: None,
             max_response_bytes: None,
-            broadcast_timeout_secs: None,
+            broadcast_timeout_seconds: None,
             max_concurrent_requests: None,
             indexer_tls: NodeIndexerTlsSection::default(),
             auth: NodeAuthSection {
                 method: Some("none".to_owned()),
                 username: None,
                 password: None,
-                path: Some(PathBuf::from("/var/run/auth/.cookie")),
+                cookie_path: Some(PathBuf::from("/var/run/auth/.cookie")),
                 cookie: None,
             },
             health: NodeHealthSection::default(),
@@ -1609,16 +1614,16 @@ mod tests {
         let section = NodeSection {
             json_rpc_addr: Some("http://127.0.0.1:8232".to_owned()),
             indexer_grpc_addr: None,
-            request_timeout_secs: None,
+            request_timeout_seconds: None,
             max_response_bytes: None,
-            broadcast_timeout_secs: None,
+            broadcast_timeout_seconds: None,
             max_concurrent_requests: None,
             indexer_tls: NodeIndexerTlsSection::default(),
             auth: NodeAuthSection {
                 method: Some("none".to_owned()),
                 username: None,
                 password: None,
-                path: None,
+                cookie_path: None,
                 cookie: None,
             },
             health: NodeHealthSection::default(),
@@ -1804,7 +1809,7 @@ mod tests {
             method: Some("basic".to_owned()),
             username: Some("zebra".to_owned()),
             password: Some(test_secret("password-secret")?),
-            path: None,
+            cookie_path: None,
             cookie: Some(test_secret("cookie-secret")?),
         };
         let section_debug = format!("{tls_section:?} {auth_section:?}");
@@ -1946,16 +1951,16 @@ mod tests {
         let section = NodeSection {
             json_rpc_addr: Some("http://127.0.0.1:8232".to_owned()),
             indexer_grpc_addr: None,
-            request_timeout_secs: None,
+            request_timeout_seconds: None,
             max_response_bytes: None,
-            broadcast_timeout_secs: None,
+            broadcast_timeout_seconds: None,
             max_concurrent_requests: None,
             indexer_tls: NodeIndexerTlsSection::default(),
             auth: NodeAuthSection {
                 method: Some("basic".to_owned()),
                 username: Some("zebra".to_owned()),
                 password: Some(test_secret("zebra")?),
-                path: Some(PathBuf::from("/etc/zebra/cookie")),
+                cookie_path: Some(PathBuf::from("/etc/zebra/cookie")),
                 cookie: None,
             },
             health: NodeHealthSection::default(),
@@ -1965,7 +1970,7 @@ mod tests {
         assert!(matches!(
             outcome,
             Err(NodeConfigError::AuthFieldNotApplicable {
-                field: "node.auth.path",
+                field: "node.auth.cookie_path",
                 method: "basic",
             })
         ));
@@ -1977,16 +1982,16 @@ mod tests {
         let section = NodeSection {
             json_rpc_addr: Some("http://127.0.0.1:8232".to_owned()),
             indexer_grpc_addr: None,
-            request_timeout_secs: None,
+            request_timeout_seconds: None,
             max_response_bytes: None,
-            broadcast_timeout_secs: None,
+            broadcast_timeout_seconds: None,
             max_concurrent_requests: None,
             indexer_tls: NodeIndexerTlsSection::default(),
             auth: NodeAuthSection {
                 method: Some("cookie".to_owned()),
                 username: None,
                 password: None,
-                path: Some(PathBuf::from("/var/run/auth/.cookie")),
+                cookie_path: Some(PathBuf::from("/var/run/auth/.cookie")),
                 cookie: None,
             },
             health: NodeHealthSection::default(),
@@ -2005,16 +2010,16 @@ mod tests {
         let section = NodeSection {
             json_rpc_addr: Some("http://127.0.0.1:8232".to_owned()),
             indexer_grpc_addr: None,
-            request_timeout_secs: None,
+            request_timeout_seconds: None,
             max_response_bytes: None,
-            broadcast_timeout_secs: None,
+            broadcast_timeout_seconds: None,
             max_concurrent_requests: None,
             indexer_tls: NodeIndexerTlsSection::default(),
             auth: NodeAuthSection {
                 method: Some("cookie".to_owned()),
                 username: None,
                 password: None,
-                path: None,
+                cookie_path: None,
                 cookie: Some(test_secret("user:cookie-secret")?),
             },
             health: NodeHealthSection::default(),
@@ -2033,16 +2038,16 @@ mod tests {
         let section = NodeSection {
             json_rpc_addr: Some("http://127.0.0.1:8232".to_owned()),
             indexer_grpc_addr: None,
-            request_timeout_secs: None,
+            request_timeout_seconds: None,
             max_response_bytes: None,
-            broadcast_timeout_secs: None,
+            broadcast_timeout_seconds: None,
             max_concurrent_requests: None,
             indexer_tls: NodeIndexerTlsSection::default(),
             auth: NodeAuthSection {
                 method: Some("cookie".to_owned()),
                 username: None,
                 password: None,
-                path: Some(PathBuf::from("/var/run/auth/.cookie")),
+                cookie_path: Some(PathBuf::from("/var/run/auth/.cookie")),
                 cookie: Some(test_secret("user:cookie-secret")?),
             },
             health: NodeHealthSection::default(),
@@ -2052,7 +2057,7 @@ mod tests {
         assert!(matches!(
             outcome,
             Err(NodeConfigError::Invalid {
-                reason: "node.auth.path and node.auth.cookie are mutually exclusive",
+                reason: "node.auth.cookie_path and node.auth.cookie are mutually exclusive",
             })
         ));
         Ok(())
@@ -2063,16 +2068,16 @@ mod tests {
         let section = NodeSection {
             json_rpc_addr: Some("http://127.0.0.1:8232".to_owned()),
             indexer_grpc_addr: None,
-            request_timeout_secs: None,
+            request_timeout_seconds: None,
             max_response_bytes: None,
-            broadcast_timeout_secs: None,
+            broadcast_timeout_seconds: None,
             max_concurrent_requests: None,
             indexer_tls: NodeIndexerTlsSection::default(),
             auth: NodeAuthSection {
                 method: Some("cookie".to_owned()),
                 username: None,
                 password: None,
-                path: None,
+                cookie_path: None,
                 cookie: None,
             },
             health: NodeHealthSection::default(),
@@ -2082,7 +2087,7 @@ mod tests {
         assert!(matches!(
             outcome,
             Err(NodeConfigError::MissingField {
-                field: "node.auth.path or node.auth.cookie",
+                field: "node.auth.cookie_path or node.auth.cookie",
             })
         ));
     }
@@ -2092,16 +2097,16 @@ mod tests {
         let section = NodeSection {
             json_rpc_addr: Some("http://127.0.0.1:8232".to_owned()),
             indexer_grpc_addr: None,
-            request_timeout_secs: None,
+            request_timeout_seconds: None,
             max_response_bytes: None,
-            broadcast_timeout_secs: None,
+            broadcast_timeout_seconds: None,
             max_concurrent_requests: None,
             indexer_tls: NodeIndexerTlsSection::default(),
             auth: NodeAuthSection {
                 method: Some("oauth".to_owned()),
                 username: None,
                 password: None,
-                path: None,
+                cookie_path: None,
                 cookie: None,
             },
             health: NodeHealthSection::default(),
@@ -2119,9 +2124,9 @@ mod tests {
         let section = NodeSection {
             json_rpc_addr: Some("http://127.0.0.1:8232".to_owned()),
             indexer_grpc_addr: None,
-            request_timeout_secs: None,
+            request_timeout_seconds: None,
             max_response_bytes: None,
-            broadcast_timeout_secs: None,
+            broadcast_timeout_seconds: None,
             max_concurrent_requests: None,
             indexer_tls: NodeIndexerTlsSection::default(),
             auth: NodeAuthSection::default(),
@@ -2189,9 +2194,9 @@ mod tests {
         let section = NodeSection {
             json_rpc_addr: Some("http://127.0.0.1:8232".to_owned()),
             indexer_grpc_addr: None,
-            request_timeout_secs: None,
+            request_timeout_seconds: None,
             max_response_bytes: None,
-            broadcast_timeout_secs: None,
+            broadcast_timeout_seconds: None,
             max_concurrent_requests: None,
             indexer_tls: NodeIndexerTlsSection::default(),
             auth: NodeAuthSection::default(),
@@ -2199,7 +2204,7 @@ mod tests {
                 addr: Some("http://127.0.0.1:18233/ready".to_owned()),
                 poll_interval_ms: None,
                 verification_progress_floor: None,
-                estimated_gap_floor_blocks: None,
+                max_estimated_gap_blocks: None,
             },
         };
         let target = NodeTarget::resolve(Network::ZcashRegtest, section)?;
@@ -2217,8 +2222,8 @@ mod tests {
                 < f64::EPSILON
         );
         assert_eq!(
-            health.estimated_gap_floor_blocks,
-            DEFAULT_NODE_HEALTH_ESTIMATED_GAP_FLOOR_BLOCKS
+            health.max_estimated_gap_blocks,
+            DEFAULT_NODE_HEALTH_MAX_ESTIMATED_GAP_BLOCKS
         );
         Ok(())
     }
@@ -2228,9 +2233,9 @@ mod tests {
         let section = NodeSection {
             json_rpc_addr: Some("http://127.0.0.1:8232".to_owned()),
             indexer_grpc_addr: None,
-            request_timeout_secs: None,
+            request_timeout_seconds: None,
             max_response_bytes: None,
-            broadcast_timeout_secs: None,
+            broadcast_timeout_seconds: None,
             max_concurrent_requests: None,
             indexer_tls: NodeIndexerTlsSection::default(),
             auth: NodeAuthSection::default(),
@@ -2238,7 +2243,7 @@ mod tests {
                 addr: Some("http://127.0.0.1:18233/ready".to_owned()),
                 poll_interval_ms: Some(0),
                 verification_progress_floor: None,
-                estimated_gap_floor_blocks: None,
+                max_estimated_gap_blocks: None,
             },
         };
         assert!(matches!(

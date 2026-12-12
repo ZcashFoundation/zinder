@@ -18,15 +18,15 @@ use zinder_client::{
 };
 use zinder_compat_lightwalletd::LightwalletdGrpcAdapter;
 use zinder_proto::compat::lightwalletd;
-use zinder_query::{
-    AdmittedIngestControl, CanonicalReader, RocksDbCanonicalReader, RocksDbWalletReader,
-    WalletEndpointMetadata, WalletProjectionReader, WalletQueryGrpcAdapter, WalletServingPairSlot,
-    WalletServingQuery, WalletServingReadPair,
-};
 use zinder_store::RawBlobRetention;
 use zinder_testkit::{
     ChainFixture, FixtureTransactionRows, IngestControlFixture, WalletServingStoreFixture,
     sample_regtest_upgrade_activations,
+};
+use zinder_wallet_query::{
+    AdmittedIngestControl, CanonicalReader, RocksDbCanonicalReader, RocksDbWalletReader,
+    WalletEndpointMetadata, WalletProjectionReader, WalletQueryGrpcAdapter, WalletServingPairSlot,
+    WalletServingQuery, WalletServingReadPair,
 };
 
 const PARITY_TREE_STATE_PAYLOAD: &[u8] =

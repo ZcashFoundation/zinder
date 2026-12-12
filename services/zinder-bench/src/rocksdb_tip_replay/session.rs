@@ -44,14 +44,15 @@ use super::{
 };
 
 /// Production histogram recorded around `RocksDbCanonicalStore::commit_live_append`.
-const LIVE_COMMIT_HISTOGRAM: &str = "zinder_ingest_canonical_live_commit_seconds";
+const LIVE_COMMIT_HISTOGRAM: &str = "zinder_ingest_canonical_following_commit_seconds";
 /// Production histogram recorded around live block preparation.
-const LIVE_PREPARE_HISTOGRAM: &str = "zinder_ingest_canonical_live_prepare_seconds";
+const LIVE_PREPARE_HISTOGRAM: &str = "zinder_ingest_canonical_following_prepare_seconds";
 /// Production histogram recorded around a live suffix replacement.
-const LIVE_REPLACEMENT_HISTOGRAM: &str = "zinder_ingest_canonical_live_replacement_commit_seconds";
+const LIVE_REPLACEMENT_HISTOGRAM: &str =
+    "zinder_ingest_canonical_following_replacement_commit_seconds";
 /// Production histogram recorded around each replacement block's preparation.
 const LIVE_REPLACEMENT_PREPARE_HISTOGRAM: &str =
-    "zinder_ingest_canonical_live_replacement_prepare_seconds";
+    "zinder_ingest_canonical_following_replacement_prepare_seconds";
 const SOURCE_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Store settings shared by every repeat.
@@ -523,11 +524,11 @@ pub(super) struct RetainedReorg {
 pub(super) struct ForkFollowSamples {
     /// The whole follow loop: fork discovery, preparation, replacement, and the append.
     pub(super) follow_seconds: f64,
-    /// Summed `zinder_ingest_canonical_live_replacement_prepare_seconds` samples.
+    /// Summed `zinder_ingest_canonical_following_replacement_prepare_seconds` samples.
     pub(super) replacement_prepare_seconds: f64,
     /// Replacement blocks the follower prepared.
     pub(super) replacement_prepared_blocks: usize,
-    /// The `zinder_ingest_canonical_live_replacement_commit_seconds` sample.
+    /// The `zinder_ingest_canonical_following_replacement_commit_seconds` sample.
     pub(super) replacement_commit_seconds: f64,
     /// Secondary catch-up to the fork tip.
     pub(super) secondary_catch_up_seconds: f64,

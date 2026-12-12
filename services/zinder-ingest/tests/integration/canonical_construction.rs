@@ -2067,10 +2067,7 @@ mod indexer_parity {
         let mut config = multi_block_writer_config(path, activations, true);
         config.checkpoint_height = Some(BlockHeight::new(1));
         config.reorg_window_blocks = 2;
-        config
-            .construction
-            .pipeline_limits
-            .source_segment_max_blocks =
+        config.construction.pipeline_limits.source_batch_max_blocks =
             NonZeroU32::new(2).ok_or("segment max blocks must be non-zero")?;
         config
             .construction

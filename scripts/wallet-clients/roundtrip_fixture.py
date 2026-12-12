@@ -87,8 +87,8 @@ def verify(ready: dict, network: str, revision: str) -> dict:
         require(peer_count > 0, "live Testnet node has no peers")
 
     for key, service, role in (
-        ("compat_ops", "zinder-compat-lightwalletd", "lightwalletd"),
-        ("query_ops", "zinder-query", "query"),
+        ("compat_ops", "zinder-lightwalletd", "lightwalletd"),
+        ("query_ops", "zinder-wallet-query", "wallet-query"),
     ):
         require_service_ops(
             lambda path, base_url=ready[key]: http_json(base_url, path),
@@ -120,7 +120,7 @@ def verify(ready: dict, network: str, revision: str) -> dict:
     with grpc.insecure_channel(urlsplit(query_url).netloc) as channel:
         service = native.DESCRIPTOR.services_by_name["WalletQuery"].full_name
         info = call(channel, service, "ServerInfo", native.ServerInfoRequest(), native.ServerInfoResponse).info.common
-        require((info.service_name, info.network, info.build_git_commit) == ("zinder-query", name, revision),
+        require((info.service_name, info.network, info.build_git_commit) == ("zinder-wallet-query", name, revision),
                 "wrong native wallet-query server")
         require(FULL_BLOCK_CAPS <= set(info.capabilities), "native query lacks required full-block capabilities")
         rows = call(channel, service, "FullBlocksInRange",

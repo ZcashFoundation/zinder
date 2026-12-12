@@ -15,10 +15,6 @@ use zinder_ingest::{
     follow_admitted_canonical_store,
 };
 use zinder_proto::compat::lightwalletd;
-use zinder_query::{
-    RocksDbCanonicalReader, RocksDbWalletReader, WalletServingPairSlot, WalletServingQuery,
-    WalletServingReadPair,
-};
 use zinder_runtime::{ComposedReadiness, Readiness};
 use zinder_source::{NodeAuth, NodeSource as _, SourceSubtreeRoot, ZebraJsonRpcSource};
 use zinder_store::{
@@ -29,6 +25,10 @@ use zinder_testkit::{
     OrchardTestKey, TransparentTestKey,
     live::{LiveTestEnv, optional_env, require_live_for},
     regtest_unified_address,
+};
+use zinder_wallet_query::{
+    RocksDbCanonicalReader, RocksDbWalletReader, WalletServingPairSlot, WalletServingQuery,
+    WalletServingReadPair,
 };
 use zinder_wallet_rocksdb::{
     RocksDbWalletBuildOptions, RocksDbWalletSecondary, build_wallet_from_canonical,

@@ -28,7 +28,7 @@ Qualification of Zinder behind a gateway is pending.
 
 1. **Use an external lightwalletd-gRPC gateway.** The supported OHTTP route
    runs from the wallet through an independent relay to a third-party gateway
-   that speaks lightwalletd gRPC, with `zinder-compat-lightwalletd` as the
+   that speaks lightwalletd gRPC, with `zinder-lightwalletd` as the
    gateway's backend. `zodl-ohttp` is the deployed example. `bin/zinder`
    holds no HPKE private keys, opens no decapsulation listener, and ships no
    gateway. The route carries `CompactTxStreamer` only; native `WalletQuery`
@@ -86,7 +86,7 @@ Qualification of Zinder behind a gateway is pending.
    compat read is free of side effects, and a repeated `SendTransaction`
    returns the duplicate outcome.
 7. **Keep request parameters apart from client addresses in logs.** Public
-   listeners (`zinder-query`, `zinder-compat-lightwalletd`, and
+   listeners (`zinder-wallet-query`, `zinder-lightwalletd`, and
    `zinder-explorer`) never log or retain a client address together with
    request parameters. The rule applies to direct clients as well as to a
    gateway peer.
@@ -249,7 +249,7 @@ The `zodl-ohttp` citations are to
   tokens, and capabilities, do not reach wallets on this route.
 - The compatibility listener's [unary response budget](../reference/lightwalletd-compatibility.md#rpc-wait-budgets)
   leaves time to return retryable refusals before the gateway's unary deadline.
-- Operators name the gateway in `compat.range_admission.trusted_aggregator_cidrs`
+- Operators name the gateway in `lightwalletd.range_admission.trusted_aggregator_cidrs`
   under [ADR-0007](0007-node-failure-recovery-and-transport-policy.md)
   decision 10, because neither the per-connection nor the `subnet` key fits a
   pooling gateway.
@@ -291,6 +291,7 @@ The `zodl-ohttp` citations are to
 
 ## Revision history
 
+- 2026-12-12. The gateway allowlist belongs to `lightwalletd.range_admission`. The native wallet listener runs as `wallet-query`.
 - 2026-12-02. Decision 7 names the listeners it covers, the three sources of
   a client address, and the request parameters that stay below `info` and
   out of metric labels. Its evidence cites ZIP 307, ZIP 318's broadcast

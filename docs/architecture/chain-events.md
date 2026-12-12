@@ -153,7 +153,7 @@ them misses post-quantum coins.
 
 ## Retention
 
-Ingest keeps chain events for `retention.chain_event_retention_hours`, 168
+Ingest keeps chain events for `retention.chain_event_hours`, 168
 hours (seven days) by default, and prunes older ones without renumbering the
 rest. `0` disables pruning. Events that a running projector build has leased
 are kept. See [Configuration](../reference/configuration.md).

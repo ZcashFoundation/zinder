@@ -83,7 +83,7 @@ groups:
           severity: warning
         annotations:
           summary: "Zinder dependency is degraded"
-          description: "{{ $labels.service }} keeps serving, but its {{ $labels.input }} dependency reports {{ $labels.cause }}; requests that call it fail."
+          description: "{{ $labels.service }} keeps serving, but its {{ $labels.dependency }} dependency reports {{ $labels.cause }}; requests that call it fail."
 
       # A reader serves its last chain view as ready while the node or ingest
       # stops advancing it. Regtest is excluded because it advances only when
@@ -116,7 +116,7 @@ groups:
           description: "{{ $labels.service }} sees {{ $labels.error_class }} errors from {{ $labels.method }}."
 
       - alert: ZinderWalletQueryP95High
-        expr: histogram_quantile(0.95, sum by (service, operation, le) (rate(zinder_query_request_duration_seconds_bucket[5m]))) > 0.25
+        expr: histogram_quantile(0.95, sum by (service, operation, le) (rate(zinder_wallet_query_request_duration_seconds_bucket[5m]))) > 0.25
         for: 5m
         labels:
           severity: warning
@@ -161,7 +161,7 @@ groups:
           description: "{{ $labels.service }} {{ $labels.store_role }} live WAL is above 75% of the role-specific RocksDB max_wal_bytes budget; investigate flush stalls and resource pressure (docs/runbooks/bulk-catchup-resource-tuning.md)."
 
       - alert: ZinderStartupOpenStorageSlow
-        expr: histogram_quantile(0.95, sum by (service, phase, le) (rate(zinder_startup_phase_duration_seconds_bucket{phase="open_storage"}[10m]))) > 60
+        expr: histogram_quantile(0.95, sum by (service, stage, le) (rate(zinder_startup_stage_duration_seconds_bucket{stage="open_storage"}[10m]))) > 60
         for: 2m
         labels:
           severity: warning
@@ -199,13 +199,13 @@ groups:
           description: "{{ $labels.service }} anonymous memory exceeds 85% of its cgroup memory ceiling."
 
       - alert: ZinderCompatBlockRangeRefusals
-        expr: sum by (service, reason) (rate(zinder_compat_block_range_stream_refusals_total[5m])) > 0
+        expr: sum by (service, reason) (rate(zinder_lightwalletd_block_range_stream_refusals_total[5m])) > 0
         for: 2m
         labels:
           severity: warning
         annotations:
-          summary: "Zinder compat block-range streams are being refused"
-          description: "{{ $labels.service }} is refusing lightwalletd block-range stream requests ({{ $labels.reason }}); check compat.max_concurrent_block_range_streams and proxy per-client limits."
+          summary: "Zinder lightwalletd block-range streams are being refused"
+          description: "{{ $labels.service }} is refusing lightwalletd block-range stream requests ({{ $labels.reason }}); check lightwalletd.max_concurrent_block_range_streams and proxy per-client limits."
 
       - alert: ZinderForwardedReadRefusals
         expr: sum by (service, kind, reason) (rate(zinder_forwarded_read_refusals_total[5m])) > 0

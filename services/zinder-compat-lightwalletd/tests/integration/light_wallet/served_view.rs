@@ -31,14 +31,14 @@ use zinder_proto::compat::lightwalletd::{
     self, compact_tx_streamer_client::CompactTxStreamerClient,
     compact_tx_streamer_server::CompactTxStreamer as _,
 };
-use zinder_query::{
-    DEFAULT_TREE_STATE_REPLAY_WAIT, DEFAULT_TREE_STATE_REPLAY_WAITERS_PER_SLOT,
-    ForwardedReadConfig, ForwardedReadLimit, ForwardedResponseKind, RocksDbCanonicalReader,
-};
 use zinder_source::{NodeAuth, ZebraJsonRpcSource};
 use zinder_testkit::{
     CanonicalBaseline, CanonicalWriterFixture, ChainFixture, FixtureTransactionRows, JsonRpcStub,
     JsonRpcTestServer, RpcReply, WalletServingStoreFixture, method,
+};
+use zinder_wallet_query::{
+    DEFAULT_TREE_STATE_REPLAY_WAIT, DEFAULT_TREE_STATE_REPLAY_WAITERS_PER_SLOT,
+    ForwardedReadConfig, ForwardedReadLimit, ForwardedResponseKind, RocksDbCanonicalReader,
 };
 
 use super::{ADDRESS, Fixture, address_output, balance_request, history_request, utxos_at};
@@ -1059,7 +1059,7 @@ async fn measure_forwarded_utxo_mismatches(metrics: &PrometheusHandle) -> Result
 }
 
 async fn wait_for_tip_waiters(metrics: &PrometheusHandle, count: u32) -> Result<()> {
-    let expected = format!("zinder_compat_tip_waiters {count}");
+    let expected = format!("zinder_lightwalletd_tip_waiters {count}");
     let started = Instant::now();
     while !metrics.render().lines().any(|line| line == expected) {
         eyre::ensure!(

@@ -9,11 +9,11 @@ pub const DEFAULT_DATA_DIR: &str = "/var/lib/zinder";
 /// Default canonical store directory for ingest, Explorer, and the projector.
 pub const DEFAULT_CANONICAL_PATH: &str = "/var/lib/zinder/canonical";
 
-/// Default for `query.grpc_web`, `compat.grpc_web`, and `explorer.grpc_web`:
+/// Default for `wallet_query.grpc_web`, `lightwalletd.grpc_web`, and `explorer.grpc_web`:
 /// public gRPC listeners accept gRPC-Web framing unless an operator opts out.
 pub const DEFAULT_GRPC_WEB: bool = true;
 
-/// Default for `compat.grpc_reflection`: the listener serves gRPC reflection,
+/// Default for `lightwalletd.grpc_reflection`: the listener serves gRPC reflection,
 /// as reference lightwalletd does, unless an operator turns it off.
 pub const DEFAULT_GRPC_REFLECTION: bool = true;
 
@@ -28,9 +28,9 @@ pub const fn default_ops_listen_addr(service: RuntimeService) -> &'static str {
     match service {
         RuntimeService::Ingest => "127.0.0.1:9105",
         RuntimeService::Projector => "127.0.0.1:9110",
-        RuntimeService::Query => "127.0.0.1:9106",
-        RuntimeService::CompatLightwalletd => "127.0.0.1:9107",
-        RuntimeService::CompatCipherscan => "127.0.0.1:9108",
+        RuntimeService::WalletQuery => "127.0.0.1:9106",
+        RuntimeService::Lightwalletd => "127.0.0.1:9107",
+        RuntimeService::Cipherscan => "127.0.0.1:9108",
         RuntimeService::Explorer => "127.0.0.1:9069",
         RuntimeService::Materializer => "127.0.0.1:9111",
     }
@@ -44,10 +44,10 @@ pub const fn default_ops_listen_addr(service: RuntimeService) -> &'static str {
 #[must_use]
 pub const fn default_grpc_listen_addr(service: RuntimeService) -> Option<&'static str> {
     match service {
-        RuntimeService::Query => Some("127.0.0.1:9102"),
-        RuntimeService::CompatLightwalletd => Some("127.0.0.1:9067"),
+        RuntimeService::WalletQuery => Some("127.0.0.1:9102"),
+        RuntimeService::Lightwalletd => Some("127.0.0.1:9067"),
         RuntimeService::Explorer => Some("127.0.0.1:9068"),
-        RuntimeService::CompatCipherscan
+        RuntimeService::Cipherscan
         | RuntimeService::Ingest
         | RuntimeService::Projector
         | RuntimeService::Materializer => None,
@@ -79,9 +79,9 @@ mod tests {
         let ports: HashSet<&'static str> = [
             default_ops_listen_addr(RuntimeService::Ingest),
             default_ops_listen_addr(RuntimeService::Projector),
-            default_ops_listen_addr(RuntimeService::Query),
-            default_ops_listen_addr(RuntimeService::CompatLightwalletd),
-            default_ops_listen_addr(RuntimeService::CompatCipherscan),
+            default_ops_listen_addr(RuntimeService::WalletQuery),
+            default_ops_listen_addr(RuntimeService::Lightwalletd),
+            default_ops_listen_addr(RuntimeService::Cipherscan),
             default_ops_listen_addr(RuntimeService::Explorer),
             default_ops_listen_addr(RuntimeService::Materializer),
         ]
@@ -98,15 +98,15 @@ mod tests {
     #[test]
     fn native_wallet_query_defaults_do_not_reuse_projector_control() {
         assert_eq!(
-            default_grpc_listen_addr(RuntimeService::Query),
+            default_grpc_listen_addr(RuntimeService::WalletQuery),
             Some("127.0.0.1:9102")
         );
         assert_eq!(
-            default_ops_listen_addr(RuntimeService::Query),
+            default_ops_listen_addr(RuntimeService::WalletQuery),
             "127.0.0.1:9106"
         );
         assert_ne!(
-            default_grpc_listen_addr(RuntimeService::Query),
+            default_grpc_listen_addr(RuntimeService::WalletQuery),
             Some(DEFAULT_PROJECTOR_CONTROL_LISTEN_ADDR)
         );
     }

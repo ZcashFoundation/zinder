@@ -28,8 +28,8 @@ use zinder_proto::v1::{
     },
     wallet::BlockTip,
 };
-use zinder_query::CanonicalReader;
 use zinder_store::chain_epoch_message;
+use zinder_wallet_query::CanonicalReader;
 
 use super::block_paid_fees::{FeeHydrationBudget, hydrate_coinbase_and_paid_fees_with_budget};
 use super::canonical_read::{

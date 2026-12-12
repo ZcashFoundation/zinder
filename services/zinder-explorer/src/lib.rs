@@ -1,7 +1,7 @@
 //! Explorer-plane runtime serving block-explorer, dashboard, and analytics reads.
 //!
 //! `zinder-explorer` is the fourth Zinder deployable. It runs in a separate
-//! process from `zinder-ingest` and `zinder-query`, reads the ingest-owned
+//! process from `zinder-ingest` and `zinder-wallet-query`, reads the ingest-owned
 //! materialized-view store in secondary mode, and serves the `ExplorerQuery` gRPC surface.
 //!
 //! See `docs/architecture/explorer-plane.md` for the product surface and

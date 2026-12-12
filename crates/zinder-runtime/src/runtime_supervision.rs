@@ -324,7 +324,7 @@ impl SupervisedRuntime {
     where
         Server: Future<Output = Result<(), std::io::Error>>,
     {
-        let service = self.service.binary_name();
+        let service = self.service.service_name();
         let mut running = tasks.start(&self.stopping);
         let mut server = std::pin::pin!(server);
         let exit = tokio::select! {
@@ -395,7 +395,7 @@ impl SupervisedRuntime {
             tracing::warn!(
                 target: "zinder::runtime",
                 event = "runtime_grpc_calls_ended",
-                service = self.service.binary_name(),
+                service = self.service.service_name(),
                 ended_calls,
                 "ended gRPC calls still open after the drain deadline"
             );
@@ -423,7 +423,7 @@ impl SupervisedRuntime {
         tracing::warn!(
             target: "zinder::runtime",
             event = "runtime_grpc_drain_timed_out",
-            service = self.service.binary_name(),
+            service = self.service.service_name(),
             timeout_seconds = self.grpc_drain_timeout.as_secs_f64(),
             "gRPC server did not drain before its shutdown deadline; ending its open calls"
         );
@@ -445,7 +445,7 @@ impl SupervisedRuntime {
         tracing::warn!(
             target: "zinder::runtime",
             event = "runtime_grpc_close_timed_out",
-            service = self.service.binary_name(),
+            service = self.service.service_name(),
             timeout_seconds = self.grpc_close_timeout.as_secs_f64(),
             "gRPC server did not close its connections after its open calls ended; their clients may not receive the calls' status"
         );
@@ -842,11 +842,14 @@ mod tests {
 
     #[tokio::test]
     async fn a_task_that_stops_early_stops_the_runtime_and_is_named() {
-        let run = run_supervised(SupervisedRuntime::new(RuntimeService::Query), |runtime| {
-            SupervisedTasks::new()
-                .with("first task", until_stopping(runtime))
-                .with("ended task", tokio::spawn(async {}))
-        })
+        let run = run_supervised(
+            SupervisedRuntime::new(RuntimeService::WalletQuery),
+            |runtime| {
+                SupervisedTasks::new()
+                    .with("first task", until_stopping(runtime))
+                    .with("ended task", tokio::spawn(async {}))
+            },
+        )
         .await;
 
         assert!(matches!(
@@ -863,11 +866,14 @@ mod tests {
 
     #[tokio::test]
     async fn a_task_that_fails_to_join_is_reported_by_name() {
-        let run = run_supervised(SupervisedRuntime::new(RuntimeService::Query), |runtime| {
-            SupervisedTasks::new()
-                .with("first task", until_stopping(runtime))
-                .with("aborted task", aborted_task())
-        })
+        let run = run_supervised(
+            SupervisedRuntime::new(RuntimeService::WalletQuery),
+            |runtime| {
+                SupervisedTasks::new()
+                    .with("first task", until_stopping(runtime))
+                    .with("aborted task", aborted_task())
+            },
+        )
         .await;
 
         assert!(matches!(
@@ -883,7 +889,7 @@ mod tests {
 
     #[tokio::test]
     async fn requested_shutdown_stops_every_task_cleanly() -> Result<(), RuntimeSupervisionError> {
-        let runtime = SupervisedRuntime::new(RuntimeService::Query);
+        let runtime = SupervisedRuntime::new(RuntimeService::WalletQuery);
         runtime.shutdown_request().request();
         let run = run_supervised(runtime, |runtime| {
             SupervisedTasks::new()
@@ -904,7 +910,7 @@ mod tests {
     #[tokio::test]
     async fn shutting_down_is_published_before_the_runtime_starts_stopping()
     -> Result<(), RuntimeSupervisionError> {
-        let runtime = SupervisedRuntime::new(RuntimeService::Query);
+        let runtime = SupervisedRuntime::new(RuntimeService::WalletQuery);
         let stopping = runtime.stopping();
         let tasks = SupervisedTasks::new().with("task", until_stopping(&runtime));
         let shutdown = runtime.grpc_server_shutdown();
@@ -930,7 +936,7 @@ mod tests {
     #[tokio::test]
     async fn a_task_that_ended_before_a_requested_shutdown_is_reported_by_name() {
         let capture = LogCapture::install_for_target("zinder::runtime");
-        let runtime = SupervisedRuntime::new(RuntimeService::CompatLightwalletd);
+        let runtime = SupervisedRuntime::new(RuntimeService::Lightwalletd);
         let ended = ended_task().await;
         runtime.shutdown_request().request();
 
@@ -960,7 +966,7 @@ mod tests {
     /// and so look like the server stopping on its own.
     #[tokio::test]
     async fn a_shutdown_request_seen_while_the_server_runs_exits_cleanly() {
-        let runtime = SupervisedRuntime::new(RuntimeService::CompatLightwalletd);
+        let runtime = SupervisedRuntime::new(RuntimeService::Lightwalletd);
         let shutdown = runtime.grpc_server_shutdown();
         let request = runtime.shutdown_request();
         let server = async move {
@@ -978,7 +984,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_server_that_stops_on_its_own_is_a_runtime_failure() {
-        let runtime = SupervisedRuntime::new(RuntimeService::Query);
+        let runtime = SupervisedRuntime::new(RuntimeService::WalletQuery);
         let tasks = SupervisedTasks::new().with("first task", until_stopping(&runtime));
         let published_shutting_down = AtomicBool::new(false);
 
@@ -998,7 +1004,7 @@ mod tests {
     #[tokio::test]
     async fn requested_shutdown_reports_every_task_that_fails_while_stopping() {
         let capture = LogCapture::install_for_target("zinder::runtime");
-        let runtime = SupervisedRuntime::new(RuntimeService::Query);
+        let runtime = SupervisedRuntime::new(RuntimeService::WalletQuery);
         runtime.shutdown_request().request();
 
         let run = run_supervised(runtime, |runtime| {
@@ -1035,7 +1041,7 @@ mod tests {
     /// failure must still fail a requested shutdown.
     #[tokio::test]
     async fn a_fallible_task_that_fails_while_stopping_fails_a_requested_shutdown() {
-        let runtime = SupervisedRuntime::new(RuntimeService::Query);
+        let runtime = SupervisedRuntime::new(RuntimeService::WalletQuery);
         runtime.shutdown_request().request();
 
         let run = run_supervised(runtime, |runtime| {
@@ -1065,19 +1071,22 @@ mod tests {
 
     #[tokio::test]
     async fn an_operations_endpoint_that_fails_stops_the_runtime_and_is_named() {
-        let run = run_supervised(SupervisedRuntime::new(RuntimeService::Query), |runtime| {
-            let failed = tokio::spawn(async {
-                Err(OpsServerError::Transport {
-                    source: std::io::Error::other("listener failed"),
-                })
-            });
-            SupervisedTasks::new()
-                .with("first task", until_stopping(runtime))
-                .with_operations_endpoint(Some(OpsEndpointHandle::for_task(
-                    CancellationToken::new(),
-                    failed,
-                )))
-        })
+        let run = run_supervised(
+            SupervisedRuntime::new(RuntimeService::WalletQuery),
+            |runtime| {
+                let failed = tokio::spawn(async {
+                    Err(OpsServerError::Transport {
+                        source: std::io::Error::other("listener failed"),
+                    })
+                });
+                SupervisedTasks::new()
+                    .with("first task", until_stopping(runtime))
+                    .with_operations_endpoint(Some(OpsEndpointHandle::for_task(
+                        CancellationToken::new(),
+                        failed,
+                    )))
+            },
+        )
         .await;
 
         assert!(
@@ -1099,7 +1108,7 @@ mod tests {
     /// after. The server here drains only once the endpoint has closed.
     #[tokio::test(start_paused = true)]
     async fn the_operations_endpoint_closes_while_the_grpc_server_drains() {
-        let runtime = SupervisedRuntime::new(RuntimeService::Query);
+        let runtime = SupervisedRuntime::new(RuntimeService::WalletQuery);
         let operations_closed = CancellationToken::new();
         let tasks = SupervisedTasks::new()
             .with_operations_endpoint(Some(operations_endpoint(operations_closed.clone())));
@@ -1127,7 +1136,7 @@ mod tests {
     /// released.
     #[tokio::test(start_paused = true)]
     async fn requested_shutdown_gives_up_on_a_server_that_does_not_drain() {
-        let runtime = SupervisedRuntime::new(RuntimeService::CompatLightwalletd);
+        let runtime = SupervisedRuntime::new(RuntimeService::Lightwalletd);
         let serving_drained: CancellationToken = runtime.serving_drained();
         runtime.shutdown_request().request();
         let started_at = tokio::time::Instant::now();
@@ -1145,7 +1154,7 @@ mod tests {
     }
     #[tokio::test(start_paused = true)]
     async fn shutdown_obeys_configured_drain_and_close_timeouts() {
-        let runtime = SupervisedRuntime::new(RuntimeService::CompatLightwalletd)
+        let runtime = SupervisedRuntime::new(RuntimeService::Lightwalletd)
             .with_grpc_drain_timeout(Duration::from_secs(6))
             .with_grpc_close_timeout(Duration::from_secs(1));
         let serving_drained = runtime.serving_drained();

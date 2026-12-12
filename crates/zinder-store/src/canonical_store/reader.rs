@@ -758,7 +758,7 @@ fn read_compact_blocks_in_range(
     Ok(blocks)
 }
 
-pub use zinder_segments::HeightOrder;
+pub use zinder_segment_format::HeightOrder;
 
 /// Most rows one batch of a byte-bounded compact-block read fetches.
 const BOUNDED_COMPACT_BLOCK_BATCH_SIZE: usize = 16;

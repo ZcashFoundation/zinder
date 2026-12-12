@@ -405,7 +405,7 @@ async fn fresh_and_resumed_wallets_complete_startup_at_the_writer_fence() -> Tes
         let completed: Vec<_> = events
             .iter()
             .filter(|event| event.field("outcome") == Some("ok"))
-            .filter_map(|event| event.field("phase"))
+            .filter_map(|event| event.field("stage"))
             .collect();
         assert_eq!(
             completed,
@@ -624,11 +624,11 @@ async fn startup_failure(
     let failures: Vec<_> = events
         .iter()
         .filter(|event| event.field("outcome") == Some("failed"))
-        .map(|event| (event.field("phase"), event.field("reason")))
+        .map(|event| (event.field("stage"), event.field("reason")))
         .collect();
     assert_eq!(failures, [(Some(failed), Some(reason.as_str()))]);
     if let Some(aborted) = aborted {
-        assert!(capture.any(|event| event.field("phase") == Some(aborted)
+        assert!(capture.any(|event| event.field("stage") == Some(aborted)
             && event.field("outcome") == Some("aborted")
             && event.field("reason").is_none()));
     }
@@ -926,7 +926,7 @@ fn park_config(
     projector_control_addr: SocketAddr,
 ) -> TestResult<ProjectorConfig> {
     Ok(ProjectorConfig {
-        profile: None,
+        preset: None,
         network: Network::ZcashRegtest,
         storage_data_dir: None,
         canonical_path: root.join("canonical"),
@@ -987,7 +987,7 @@ async fn bind_loopback() -> Result<Option<tokio::net::TcpListener>, std::io::Err
     match tokio::net::TcpListener::bind("127.0.0.1:0").await {
         Ok(listener) => Ok(Some(listener)),
         // Some sandboxed host runners deny every socket operation. The
-        // unrestricted Linux CI profile exercises this boundary.
+        // unrestricted Linux CI preset exercises this boundary.
         Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => Ok(None),
         Err(error) => Err(error),
     }

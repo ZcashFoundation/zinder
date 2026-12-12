@@ -1,6 +1,6 @@
 //! Canonical writer, artifact builders, and ingest-side workers for Zinder.
 //!
-//! This crate owns deterministic conversion from upstream node source values into
+//! This crate owns deterministic conversion from upstream block source values into
 //! canonical artifacts and the writer that constructs and follows the canonical
 //! store. Node I/O belongs to `zinder-source`; durable writes belong to
 //! `zinder-store`.
@@ -27,7 +27,7 @@ pub use artifact_builder::{
     PositionedCanonicalBlock, PreparedCanonicalBlock, RawBlobPolicy, RetainedRawBlobs,
     position_canonical_block, prepare_canonical_block,
 };
-pub use chain_ingest::{IngestError, NodeSourceKind};
+pub use chain_ingest::{BlockSourceKind, IngestError};
 pub use memory_pressure::{
     DEFAULT_RUNTIME_MEMORY_METRICS_INTERVAL, spawn_runtime_memory_metrics_task,
 };

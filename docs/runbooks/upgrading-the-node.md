@@ -6,7 +6,7 @@ Ingest admits network-upgrade table changes strictly above the store's tip (assi
 
 ## Before you start
 
-- Run the same Zinder release across ingest, projector, query, compat, and Explorer.
+- Run the same Zinder release across ingest, projector, wallet-query, lightwalletd, and Explorer.
 - Confirm in the release notes that your Zinder release decodes blocks for every upgrade the new node activates (certified runtimes: **Zebra 7.3.0**, **Zakura 1.9.1**).
 - Confirm the store's tip (`current_height` on ingest `/readyz`) is below any newly activated upgrade's activation height.
 - Upgrade Zakura before Mainnet passes the release's end-of-support height. Zakura halts once the chain tip passes that height. Check `end_of_support.last_supported_height` for the height and `end_of_support.remaining_blocks` for the blocks left.
@@ -24,7 +24,7 @@ Ingest admits network-upgrade table changes strictly above the store's tip (assi
 2. Upgrade the node and wait until JSON-RPC responds.
 3. Verify `upgrades` in the node's `getblockchaininfo`: entries at or below the store's tip must keep the exact same name, branch ID, height, and order; entries above the tip may be added, moved, or removed.
 4. Start `zinder-index` (or `zinder-ingest`) so ingest admits the updated schedule on reopen.
-5. Start `zinder-serve --readers-only` (or `zinder-projector`, `zinder-query`, `zinder-compat-lightwalletd`, and `zinder-explorer` in order; they read the admitted schedule from the store).
+5. Start `zinder-serve --readers-only` (or `zinder-projector`, `zinder-wallet-query`, `zinder-lightwalletd`, and `zinder-explorer` in order; they read the admitted schedule from the store).
 
 ## Verify the upgrade
 

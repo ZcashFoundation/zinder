@@ -438,7 +438,7 @@ fn dependencies(composition: &Composition) -> Vec<ReadinessDependency> {
         .iter()
         .filter(|(input, _)| composition.dependency_inputs.contains(input))
         .map(|(input, cause)| ReadinessDependency {
-            input: *input,
+            dependency: *input,
             cause: cause.clone(),
         })
         .collect()
@@ -804,7 +804,7 @@ mod tests {
             let degraded = dependencies(&composition)
                 .into_iter()
                 .filter(ReadinessDependency::is_degraded)
-                .map(|dependency| dependency.input)
+                .map(|dependency| dependency.dependency)
                 .collect::<Vec<_>>();
             assert_eq!(degraded, expected_degraded, "case: {name}");
         }
@@ -832,11 +832,11 @@ mod tests {
             report.degraded,
             vec![
                 ReadinessDependency {
-                    input: ReadinessInput::NodeSource,
+                    dependency: ReadinessInput::NodeSource,
                     cause: ReadinessCause::Starting,
                 },
                 ReadinessDependency {
-                    input: ReadinessInput::IngestControl,
+                    dependency: ReadinessInput::IngestControl,
                     cause: ReadinessCause::Starting,
                 },
             ]
@@ -859,7 +859,7 @@ mod tests {
         assert_eq!(
             runtime.report().degraded,
             vec![ReadinessDependency {
-                input: ReadinessInput::IngestControl,
+                dependency: ReadinessInput::IngestControl,
                 cause: ReadinessCause::IngestControlUnavailable,
             }]
         );
@@ -1069,7 +1069,7 @@ mod tests {
             )
         });
         let unconfirmed_tip = vec![ReadinessDependency {
-            input: ReadinessInput::WalletQueryTip,
+            dependency: ReadinessInput::WalletQueryTip,
             cause: unconfirmed.clone(),
         }];
 
@@ -1374,7 +1374,7 @@ mod tests {
         let iteration_start = Barrier::new(3);
         let iteration_complete = Barrier::new(3);
         let ingest_down = ReadinessDependency {
-            input: ReadinessInput::IngestControl,
+            dependency: ReadinessInput::IngestControl,
             cause: ReadinessCause::IngestControlUnavailable,
         };
 

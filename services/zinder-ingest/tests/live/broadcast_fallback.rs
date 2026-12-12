@@ -12,9 +12,9 @@ use tokio::{
     task::{JoinHandle, JoinSet},
 };
 use zinder_core::{Network, RawTransactionBytes, TransactionBroadcastOutcome};
-use zinder_query::{OrderedBroadcaster, WalletQueryApi, WalletServingQuery};
 use zinder_source::{ZebraJsonRpcSource, ZebraJsonRpcSourceOptions};
 use zinder_testkit::live::{init, require_live_for};
+use zinder_wallet_query::{OrderedBroadcaster, WalletQueryApi, WalletServingQuery};
 
 use crate::common::{
     fetch_live_network_upgrade_activations, fetch_live_tip_height, live_serving_pair,

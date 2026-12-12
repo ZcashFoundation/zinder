@@ -191,7 +191,7 @@ async fn production_tip_change_publisher_observes_a_post_wait_canonical_event() 
         )
         .await??;
     let ingest_control =
-        zinder_query::AdmittedIngestControl::connect(&endpoint, None, Network::ZcashRegtest)
+        zinder_wallet_query::AdmittedIngestControl::connect(&endpoint, None, Network::ZcashRegtest)
             .await?;
     let (watcher, publisher) =
         spawn_ingest_control_tip_change_publisher(&ingest_control, cancel.clone());
@@ -453,7 +453,7 @@ struct CommitFields {
 impl Visit for CommitFields {
     fn record_str(&mut self, field: &Field, field_content: &str) {
         if field.name() == "event" {
-            self.append_committed = field_content == "canonical_live_append_committed";
+            self.append_committed = field_content == "canonical_following_append_committed";
         }
     }
 

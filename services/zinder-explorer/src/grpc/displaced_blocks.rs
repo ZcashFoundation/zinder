@@ -23,8 +23,8 @@ use zinder_proto::v1::explorer::{
     DisplacedBlockDetailRequest, DisplacedBlockDetailResponse, DisplacedBlockHistoryEntry,
     DisplacedBlockHistoryRequest, DisplacedBlockHistoryResponse, DisplacedBlockSummary,
 };
-use zinder_query::CanonicalReader;
 use zinder_store::{ArchivedDisplacedBlockSummary, DisplacedBlockCursor, chain_epoch_message};
+use zinder_wallet_query::CanonicalReader;
 
 use super::canonical_read::{
     ExplorerCanonicalSource, encode_canonical_counterpart,

@@ -13,12 +13,12 @@ use zinder_core::{
     BlockHeight, BlockId, CompactBlockArtifact, CompactChainMetadata, CompactSaplingSpend,
     CompactTransaction, CompactTransactionData, CompactTransparentOutput, Network, TransactionId,
 };
-use zinder_query::RocksDbCanonicalReader;
 use zinder_runtime::{ClientAddressSource, ResponseCompression, public_grpc_server};
 use zinder_testkit::{
     CanonicalBaseline, CanonicalWriterFixture, ChainFixture, FixtureTransactionRows,
     sample_regtest_upgrade_activations,
 };
+use zinder_wallet_query::RocksDbCanonicalReader;
 
 use stream::{BLOCKS, RangeCase, SPEND_INTERVAL, check_range};
 

@@ -24,10 +24,6 @@ use zinder_proto::compat::lightwalletd::{
     self, compact_tx_streamer_server::CompactTxStreamer as _,
 };
 use zinder_proto::wire::TransactionAbsence;
-use zinder_query::{
-    CanonicalReader as _, OrderedBroadcaster, RocksDbCanonicalReader, RocksDbWalletReader,
-    WalletServingPairSlot, WalletServingQuery, WalletServingReadPair, WalletServingReadiness,
-};
 use zinder_runtime::{Readiness, ReadinessCause, ReadinessInput, ReadinessState};
 use zinder_source::{NodeAuth, ZebraJsonRpcSource, decode::decode_transaction};
 use zinder_store::RawBlobRetention;
@@ -36,6 +32,10 @@ use zinder_testkit::{
     RpcReply, TransparentTestKey, WalletServingStoreFixture, commitment_tree_checkpoints,
     local_network_from_activations, method, sample_regtest_upgrade_activations,
     with_note_commitments,
+};
+use zinder_wallet_query::{
+    CanonicalReader as _, OrderedBroadcaster, RocksDbCanonicalReader, RocksDbWalletReader,
+    WalletServingPairSlot, WalletServingQuery, WalletServingReadPair, WalletServingReadiness,
 };
 
 use super::Fixture;
@@ -174,7 +174,7 @@ impl NodeGate {
 /// node reports each in block 1 once its gate opens.
 fn gated_transactions(
     bytes: std::ops::RangeInclusive<u8>,
-    reads: zinder_query::ForwardedReadLimit,
+    reads: zinder_wallet_query::ForwardedReadLimit,
 ) -> Result<(Fixture, NodeGate)> {
     let chain = ChainFixture::new(Network::ZcashRegtest).extend_blocks(1);
     let block = chain
@@ -227,12 +227,9 @@ async fn forwarded_transactions_queue_coalesce_and_refuse_only_past_their_waitin
 -> Result<()> {
     // Four node-call slots give transaction lookups a cap of two and, at one
     // waiter per slot, two waiting places.
-    let reads = zinder_query::ForwardedReadLimit::new(zinder_query::ForwardedReadConfig::resolve(
-        Some(4),
-        Some(10_000),
-        Some(1),
-        None,
-    )?);
+    let reads = zinder_wallet_query::ForwardedReadLimit::new(
+        zinder_wallet_query::ForwardedReadConfig::resolve(Some(4), Some(10_000), Some(1), None)?,
+    );
     let (fixture, gate) = gated_transactions(0x51..=0x55, reads)?;
     let mut lookups = tokio::task::JoinSet::new();
     let mut lookup = |byte: u8| {
@@ -293,7 +290,7 @@ async fn forwarded_transactions_queue_coalesce_and_refuse_only_past_their_waitin
 
 #[tokio::test]
 async fn saturated_forwarded_unary_reads_refuse_before_ten_seconds() -> Result<()> {
-    use zinder_query::{ForwardedReadConfig, ForwardedReadKind, ForwardedReadLimit};
+    use zinder_wallet_query::{ForwardedReadConfig, ForwardedReadKind, ForwardedReadLimit};
 
     let reads = ForwardedReadLimit::new(ForwardedReadConfig::resolve(
         Some(3),
@@ -359,8 +356,10 @@ async fn saturated_forwarded_unary_reads_refuse_before_ten_seconds() -> Result<(
 
 #[tokio::test]
 async fn ninety_six_concurrent_forwarded_transactions_all_complete_within_the_wait() -> Result<()> {
-    let (fixture, gate) =
-        gated_transactions(0x01..=0x60, zinder_query::ForwardedReadLimit::default())?;
+    let (fixture, gate) = gated_transactions(
+        0x01..=0x60,
+        zinder_wallet_query::ForwardedReadLimit::default(),
+    )?;
     gate.open();
     let lookups = (0x01..=0x60_u8).map(|byte| {
         let adapter = fixture.adapter.clone();
@@ -385,12 +384,9 @@ async fn ninety_six_concurrent_forwarded_transactions_all_complete_within_the_wa
 
 #[tokio::test]
 async fn a_forwarded_transaction_that_waits_past_the_wait_is_unavailable() -> Result<()> {
-    let reads = zinder_query::ForwardedReadLimit::new(zinder_query::ForwardedReadConfig::resolve(
-        Some(4),
-        Some(200),
-        Some(1),
-        None,
-    )?);
+    let reads = zinder_wallet_query::ForwardedReadLimit::new(
+        zinder_wallet_query::ForwardedReadConfig::resolve(Some(4), Some(200), Some(1), None)?,
+    );
     let (fixture, gate) = gated_transactions(0x51..=0x53, reads)?;
     let mut held = tokio::task::JoinSet::new();
     for byte in [0x51, 0x52] {
@@ -418,12 +414,9 @@ async fn a_forwarded_transaction_that_waits_past_the_wait_is_unavailable() -> Re
 
 #[tokio::test]
 async fn a_canonical_miss_answers_while_every_forwarding_slot_is_held() -> Result<()> {
-    let reads = zinder_query::ForwardedReadLimit::new(zinder_query::ForwardedReadConfig::resolve(
-        Some(1),
-        Some(50),
-        Some(1),
-        None,
-    )?);
+    let reads = zinder_wallet_query::ForwardedReadLimit::new(
+        zinder_wallet_query::ForwardedReadConfig::resolve(Some(1), Some(50), Some(1), None)?,
+    );
     let (fixture, gate) = gated_transactions(0x51..=0x51, reads)?;
     let mined_task = tokio::spawn({
         let adapter = fixture.adapter.clone();
@@ -561,7 +554,7 @@ async fn coalesced_get_transaction_codes(
             reply(params[0].as_str().unwrap_or_default(), served)
         })],
         options,
-        zinder_query::ForwardedReadLimit::default(),
+        zinder_wallet_query::ForwardedReadLimit::default(),
     )?;
     let spawn_lookup = || {
         let adapter = fixture.adapter.clone();
@@ -1001,7 +994,7 @@ async fn lookup_after_publication(
     tokio::select! {
         reply = &mut lookup => return Err(eyre!("lookup completed before publication: {reply:?}")),
         seen = tokio::time::timeout(Duration::from_secs(2), async {
-            while !metrics.render().contains("zinder_compat_tip_waiters 1\n") {
+            while !metrics.render().contains("zinder_lightwalletd_tip_waiters 1\n") {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
         }) => seen?,
@@ -1011,7 +1004,7 @@ async fn lookup_after_publication(
     assert!(
         !metrics
             .render()
-            .contains("zinder_compat_get_transaction_epoch_miss_total")
+            .contains("zinder_lightwalletd_get_transaction_epoch_miss_total")
     );
     Ok(reply)
 }
@@ -1051,7 +1044,7 @@ async fn forwarding_rechecks_the_captured_tip_and_recovers_after_a_fork() -> Res
     drop(
         fixture
             .slot
-            .publish(Arc::new(zinder_query::RocksDbCanonicalReader::new(
+            .publish(Arc::new(zinder_wallet_query::RocksDbCanonicalReader::new(
                 store.take_readers()?.0,
             )?)),
     );
@@ -1353,7 +1346,7 @@ async fn check_publication_during_tip_lookup(
         source,
         super::DEFAULT_TREE_STATE_REPLAY_WAIT,
         super::DEFAULT_TREE_STATE_REPLAY_WAITERS_PER_SLOT,
-        zinder_query::ForwardedReadLimit::default(),
+        zinder_wallet_query::ForwardedReadLimit::default(),
     );
     assert_publication_outcomes(&adapter, &node, old_tip.height, new_tip.height).await
 }
@@ -1640,7 +1633,7 @@ async fn dependency_probe_reports_a_missing_broadcast_capability_and_a_divergent
                 let report = runtime.report();
                 assert!(report.is_ready);
                 if report.degraded.iter().any(|row| {
-                    row.input == ReadinessInput::NodeSource
+                    row.dependency == ReadinessInput::NodeSource
                         && (if missing_capability {
                             matches!(row.cause, ReadinessCause::NodeCapabilityMissing { .. })
                         } else {
@@ -1791,7 +1784,7 @@ async fn subtree_pages_follow_an_append_and_reject_replacement_without_holding_a
 -> Result<()> {
     use tokio_stream::StreamExt as _;
     use zinder_core::{BlockId, CompactBlockArtifact};
-    use zinder_query::RocksDbCanonicalReader;
+    use zinder_wallet_query::RocksDbCanonicalReader;
 
     let (mut writer, chain) =
         super::super::lightwalletd_grpc::writer_with_sapling_subtree_roots(1030)?;
@@ -1910,7 +1903,7 @@ fn saturated_replays_return_unavailable_while_latest_checkpoint_is_readable() ->
             )?,
             Duration::ZERO,
             NonZeroU32::MIN,
-            zinder_query::ForwardedReadLimit::default(),
+            zinder_wallet_query::ForwardedReadLimit::default(),
         );
         let mut calls = heights
             .into_iter()
@@ -2028,7 +2021,7 @@ async fn lean_wallet_verifies_and_caches_mined_bytes_without_forwarding_address_
         ],
     )?;
     let query = lean_wallet_query(&mut store, &node)?
-        .with_verified_cold_transactions(zinder_query::ForwardedReadLimit::default());
+        .with_verified_cold_transactions(zinder_wallet_query::ForwardedReadLimit::default());
     assert!(query.has_verified_cold_tx_source());
     let adapter = LightwalletdGrpcAdapter::from_admitted_compatibility_query(query)?;
 
@@ -2124,12 +2117,12 @@ async fn assert_miss_behavior(
     let mut store = WalletServingStoreFixture::from_chain(&chain, &schedule)?;
     let node = super::verifiable_node(&schedule, tip.hash, node_state.tip_replies())?;
     let query = lean_wallet_query(&mut store, &node)?
-        .with_verified_cold_transactions(zinder_query::ForwardedReadLimit::default());
+        .with_verified_cold_transactions(zinder_wallet_query::ForwardedReadLimit::default());
     assert_eq!(
         query.has_verified_cold_tx_source(),
         retention == RawBlobRetention::None
     );
-    let wallet_epoch = zinder_query::WalletQueryApi::visible_tip_block(&query, None)
+    let wallet_epoch = zinder_wallet_query::WalletQueryApi::visible_tip_block(&query, None)
         .await?
         .chain_epoch;
     let wallet = LightwalletdGrpcAdapter::from_admitted_compatibility_query(query)?;
@@ -2237,7 +2230,7 @@ async fn lean_wallet_history_selects_local_rows_and_verifies_cold_bodies() -> Re
     let adapter = LightwalletdGrpcAdapter::from_admitted_compatibility_query(
         query
             .clone()
-            .with_verified_cold_transactions(zinder_query::ForwardedReadLimit::default()),
+            .with_verified_cold_transactions(zinder_wallet_query::ForwardedReadLimit::default()),
     )?;
     let mut corrupt = adapter
         .get_taddress_txids(super::history_request(1, 1))
@@ -2257,7 +2250,7 @@ async fn lean_wallet_history_selects_local_rows_and_verifies_cold_bodies() -> Re
         .await?
         .into_inner();
     let current_adapter = LightwalletdGrpcAdapter::from_admitted_compatibility_query(
-        query.with_verified_cold_transactions(zinder_query::ForwardedReadLimit::default()),
+        query.with_verified_cold_transactions(zinder_wallet_query::ForwardedReadLimit::default()),
     )?;
     let transactions = current_adapter
         .get_taddress_transactions(super::history_request(1, 1))
@@ -2388,7 +2381,7 @@ fn ohttp_gateway_forwarded_read_wait_ms() -> Result<u64> {
         .lines()
         .find_map(|line| {
             line.trim()
-                .strip_prefix("ZINDER_COMPAT__FORWARDED_READ_WAIT_MS=")
+                .strip_prefix("ZINDER_LIGHTWALLETD__FORWARDED_READ_WAIT_MS=")
         })
         .ok_or_else(|| eyre!("the OHTTP gateway profile sets no forwarded-read wait"))?
         .parse()?)

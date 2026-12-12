@@ -4,7 +4,7 @@
 //! pinned [`OwnedChainSnapshot`]: tip, fork-point locate, tree state, full
 //! blocks, subtree roots, transactions, transparent reads, mempool, and
 //! broadcast. Each module here drives one group of those call shapes through
-//! the release wallet composition (`profile = "wallet"` with
+//! the release wallet composition (`preset = "wallet"` with
 //! `storage.full_blocks = true`) and asserts what Zallet depends on, so a
 //! Zinder change that would break the backend fails this suite first.
 //!
@@ -49,16 +49,16 @@ use zinder_core::{
     CommitmentTreeFrontiers, CompactBlockArtifact, CompactChainMetadata, SUBTREE_LEAF_COUNT,
     SubtreeRootHash, TransparentSpendFact,
 };
-use zinder_query::{
-    AdmittedIngestControl, OrderedBroadcaster, RocksDbCanonicalReader, RocksDbWalletReader,
-    WalletEndpointMetadata, WalletQueryGrpcAdapter, WalletServingPairSlot, WalletServingQuery,
-    WalletServingReadPair,
-};
 use zinder_store::{CanonicalBuildSubtreeRoot, RawBlobRetention};
 use zinder_testkit::{
     CanonicalBaseline, CanonicalWriterFixture, ChainFixture, FixtureBlock, FixtureTransactionRows,
     IngestControlFixture, MockTransactionBroadcaster, WalletServingStoreFixture,
     completed_subtree_frontier, sample_regtest_upgrade_activations,
+};
+use zinder_wallet_query::{
+    AdmittedIngestControl, OrderedBroadcaster, RocksDbCanonicalReader, RocksDbWalletReader,
+    WalletEndpointMetadata, WalletQueryGrpcAdapter, WalletServingPairSlot, WalletServingQuery,
+    WalletServingReadPair,
 };
 
 mod epoch_loss;

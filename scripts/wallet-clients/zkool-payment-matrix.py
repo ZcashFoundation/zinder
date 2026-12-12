@@ -379,8 +379,8 @@ def verify_fixture(ready, args, base=None):
             ready["isolation"]["default_ipv4_route"] is False,
             "Regtest fixture is not isolated")
     for key, service, role in (
-        ("compat_ops", "zinder-compat-lightwalletd", "lightwalletd"),
-        ("query_ops", "zinder-query", "query"),
+        ("compat_ops", "zinder-lightwalletd", "lightwalletd"),
+        ("query_ops", "zinder-wallet-query", "wallet-query"),
     ):
         require_service_ops(
             lambda path, base_url=endpoints[key]: http_json(base_url, path),
@@ -414,7 +414,7 @@ def verify_fixture(ready, args, base=None):
         info = call(channel, service, "ServerInfo", native.ServerInfoRequest(),
                     native.ServerInfoResponse).info.common
         require((info.service_name, info.network, info.build_git_commit) ==
-                ("zinder-query", "zcash-regtest", revision),
+                ("zinder-wallet-query", "zcash-regtest", revision),
                 "wrong native wallet-query server")
         require(FULL_BLOCK_CAPS <= set(info.capabilities),
                 "native query lacks full-block capabilities")

@@ -9,7 +9,7 @@ use zinder_core::{
     BlockHash, BlockHeight, BlockId, CanonicalBlockFacts, CompactBlockArtifact, Network,
     SubtreeRootArtifact, TransactionBlobArtifact,
 };
-use zinder_segments::{
+use zinder_segment_format::{
     RawBlockCodec, RawBlockTransactionSlice, SETTLED_SUPPLEMENT_DEFAULT_CHUNK_BLOCKS,
     SupplementCompressionCodec,
 };

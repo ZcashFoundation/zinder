@@ -78,8 +78,8 @@ impl Requirement {
 
 const NODE_SHARED_BINARIES: &[&str] = &[
     "zinder-ingest",
-    "zinder-query",
-    "zinder-compat-lightwalletd",
+    "zinder-wallet-query",
+    "zinder-lightwalletd",
     "zinder-explorer",
 ];
 
@@ -249,8 +249,8 @@ macro_rules! node_env_var_docs {
                 description: $auth_pass_desc,
             },
             EnvVarDoc {
-                name: concat!($env_prefix, "AUTH__PATH"),
-                toml_path: concat!($toml_prefix, "auth.path"),
+                name: concat!($env_prefix, "AUTH__COOKIE_PATH"),
+                toml_path: concat!($toml_prefix, "auth.cookie_path"),
                 used_by: NODE_SHARED_BINARIES,
                 requirement: Requirement::ConditionalOn($auth_cookie_cond),
                 sensitive: false,
@@ -265,8 +265,8 @@ macro_rules! node_env_var_docs {
                 description: $auth_cookie_desc,
             },
             EnvVarDoc {
-                name: concat!($env_prefix, "REQUEST_TIMEOUT_SECS"),
-                toml_path: concat!($toml_prefix, "request_timeout_secs"),
+                name: concat!($env_prefix, "REQUEST_TIMEOUT_SECONDS"),
+                toml_path: concat!($toml_prefix, "request_timeout_seconds"),
                 used_by: NODE_SHARED_BINARIES,
                 requirement: Requirement::Optional,
                 sensitive: false,
@@ -281,8 +281,8 @@ macro_rules! node_env_var_docs {
                 description: $max_resp_desc,
             },
             EnvVarDoc {
-                name: concat!($env_prefix, "BROADCAST_TIMEOUT_SECS"),
-                toml_path: concat!($toml_prefix, "broadcast_timeout_secs"),
+                name: concat!($env_prefix, "BROADCAST_TIMEOUT_SECONDS"),
+                toml_path: concat!($toml_prefix, "broadcast_timeout_seconds"),
                 used_by: NODE_SHARED_BINARIES,
                 requirement: Requirement::Optional,
                 sensitive: false,
@@ -321,8 +321,8 @@ macro_rules! node_env_var_docs {
                 description: $health_vp_desc,
             },
             EnvVarDoc {
-                name: concat!($env_prefix, "HEALTH__ESTIMATED_GAP_FLOOR_BLOCKS"),
-                toml_path: concat!($toml_prefix, "health.estimated_gap_floor_blocks"),
+                name: concat!($env_prefix, "HEALTH__MAX_ESTIMATED_GAP_BLOCKS"),
+                toml_path: concat!($toml_prefix, "health.max_estimated_gap_blocks"),
                 used_by: NODE_SHARED_BINARIES,
                 requirement: Requirement::Optional,
                 sensitive: false,
@@ -453,17 +453,17 @@ const fn flatten_env_var_docs<const TOTAL: usize>(groups: &[&[EnvVarDoc]]) -> [E
 
 const CORE_HEAD_DOCS: &[EnvVarDoc] = &[
     EnvVarDoc {
-        name: "ZINDER_DEPLOYMENT__PROFILE",
-        toml_path: "deployment.profile",
+        name: "ZINDER_DEPLOYMENT__PRESET",
+        toml_path: "deployment.preset",
         used_by: &[
             "zinder-ingest",
             "zinder-projector",
-            "zinder-query",
-            "zinder-compat-lightwalletd",
+            "zinder-wallet-query",
+            "zinder-lightwalletd",
         ],
         requirement: Requirement::Optional,
         sensitive: false,
-        description: "Coordinates the consumer preset (`light-wallet`, `wallet`, or `explorer`; defaults to `wallet` when configuring a preset). Combine with `ZINDER_STORAGE__FULL_BLOCKS=true` to retain full raw blocks. See [deployment profiles](#deployment-profiles).",
+        description: "Coordinates the consumer preset (`light-wallet`, `wallet`, or `explorer`; defaults to `wallet` when configuring a preset). Combine with `ZINDER_STORAGE__FULL_BLOCKS=true` to retain full raw blocks. See [deployment presets](#deployment-presets).",
     },
     EnvVarDoc {
         name: "ZINDER_OBSERVABILITY__OTLP_ENDPOINT",
@@ -472,26 +472,26 @@ const CORE_HEAD_DOCS: &[EnvVarDoc] = &[
             "zinder-ingest",
             "zinder-projector",
             "zinder-materializer",
-            "zinder-query",
-            "zinder-compat-lightwalletd",
+            "zinder-wallet-query",
+            "zinder-lightwalletd",
             "zinder-explorer",
-            "zinder-compat-cipherscan",
+            "zinder-cipherscan",
         ],
         requirement: Requirement::Optional,
         sensitive: true,
         description: "OTLP gRPC collector origin. Omit or set to `\"none\"` to disable trace export; empty values are rejected. See [trace export](#trace-export).",
     },
     EnvVarDoc {
-        name: "ZINDER_OBSERVABILITY__SAMPLING_RATE",
-        toml_path: "observability.sampling_rate",
+        name: "ZINDER_OBSERVABILITY__TRACE_SAMPLING_RATE",
+        toml_path: "observability.trace_sampling_rate",
         used_by: &[
             "zinder-ingest",
             "zinder-projector",
             "zinder-materializer",
-            "zinder-query",
-            "zinder-compat-lightwalletd",
+            "zinder-wallet-query",
+            "zinder-lightwalletd",
             "zinder-explorer",
-            "zinder-compat-cipherscan",
+            "zinder-cipherscan",
         ],
         requirement: Requirement::Optional,
         sensitive: false,
@@ -500,7 +500,7 @@ const CORE_HEAD_DOCS: &[EnvVarDoc] = &[
     EnvVarDoc {
         name: "ZINDER_OBSERVABILITY__WALLET_RPC_LOG_SAMPLING_RATE",
         toml_path: "observability.wallet_rpc_log_sampling_rate",
-        used_by: &["zinder-query", "zinder-compat-lightwalletd"],
+        used_by: &["zinder-wallet-query", "zinder-lightwalletd"],
         requirement: Requirement::Optional,
         sensitive: false,
         description: "Fraction of successful wallet RPCs that log a `wallet_rpc_completed` event with the \
@@ -515,16 +515,15 @@ const CORE_HEAD_DOCS: &[EnvVarDoc] = &[
             "zinder-ingest",
             "zinder-projector",
             "zinder-materializer",
-            "zinder-query",
-            "zinder-compat-lightwalletd",
+            "zinder-wallet-query",
+            "zinder-lightwalletd",
             "zinder-explorer",
-            "zinder-compat-cipherscan",
+            "zinder-cipherscan",
         ],
         requirement: Requirement::Required,
         sensitive: false,
         description: "Network identifier: `zcash-mainnet`, `zcash-testnet`, or `zcash-regtest`. \
-                      Note: live-test gating reads the bare `ZINDER_NETWORK` env var directly \
-                      and never reaches the config loader, so test runbooks still quote that form.",
+                      Live tests read the same variable directly.",
     },
 ];
 
@@ -541,7 +540,7 @@ const NODE_PRIMARY_DOCS: [EnvVarDoc; 22] = node_env_var_docs!(
                Explorer uses the address \
                for upstream tip observation. See [The node sections](#the-node-sections).",
     idx_desc: "Optional Zebra indexer gRPC endpoint enabling the streaming mempool source \
-               and required when `ingest.source = \"zebra-indexer-grpc\"` for binary \
+               and required when `ingest.block_source = \"indexer-grpc\"` for binary \
                `GetBlock` block reads. Omit or set to `\"none\"` to fall back to JSON-RPC mempool polling; empty values are rejected. An `https://` URL negotiates TLS, configured by the \
                `ZINDER_NODE__INDEXER_TLS__*` variables; without them the node is verified \
                against the system roots.",
@@ -560,10 +559,10 @@ const NODE_PRIMARY_DOCS: [EnvVarDoc; 22] = node_env_var_docs!(
     auth_pass_desc: "Basic-auth password. Redacted in `--print-config` and structured logs.",
     auth_cookie_cond: "ZINDER_NODE__AUTH__METHOD=cookie",
     auth_path_desc: "Path to a cookie file. Mutually exclusive with `ZINDER_NODE__AUTH__COOKIE`.",
-    auth_cookie_desc: "Inline cookie credentials (`username:password`). Mutually exclusive with `ZINDER_NODE__AUTH__PATH`. Accepted for PaaS environments without persistent disks.",
+    auth_cookie_desc: "Inline cookie credentials (`username:password`). Mutually exclusive with `ZINDER_NODE__AUTH__COOKIE_PATH`. Accepted for PaaS environments without persistent disks.",
     req_timeout_desc: "Upstream-node JSON-RPC request timeout in seconds. Defaults to 30. With PostgreSQL storage, ingest renews its 30-second writer lease while a request waits. This timeout can therefore be longer than the lease ([PostgreSQL engine](../architecture/storage-backend.md#postgresql-engine)).",
-    max_resp_desc: "Maximum JSON-RPC response body size (bytes) accepted from the node. Defaults to 67108864 (64 MiB). This is a ceiling on what Zinder accepts, not a request size: Zebra 7.3.0 and Zakura 1.9.1 refuse responses above 50 MiB by default, and ingest splits a source segment the node refuses.",
-    broadcast_desc: "Per-call timeout (seconds) applied only to `sendrawtransaction`. When unset, the global `request_timeout_secs` applies instead. Recommended: 7. With fallback endpoints, a broadcast moves to the next endpoint only after the endpoint's own timeout, so keep it well below wallet request deadlines. Fallback endpoints do not inherit it; set `ZINDER_NODE_FALLBACKS__<N>__BROADCAST_TIMEOUT_SECS` for each.",
+    max_resp_desc: "Maximum JSON-RPC response body size (bytes) accepted from the node. Defaults to 67108864 (64 MiB). This is a ceiling on what Zinder accepts, not a request size: Zebra 7.3.0 and Zakura 1.9.1 refuse responses above 50 MiB by default, and ingest splits a source batch the node refuses.",
+    broadcast_desc: "Per-call timeout (seconds) applied only to `sendrawtransaction`. When unset, the global `request_timeout_seconds` applies instead. Recommended: 7. With fallback endpoints, a broadcast moves to the next endpoint only after the endpoint's own timeout, so keep it well below wallet request deadlines. Fallback endpoints do not inherit it; set `ZINDER_NODE_FALLBACKS__<N>__BROADCAST_TIMEOUT_SECONDS` for each.",
     max_conc_desc: "Most JSON-RPC calls the process has in flight to this node at once, from 1 to 1024. Defaults to 64, below Zebra's default limit of 100 JSON-RPC connections, above which Zebra answers HTTP 429. A call beyond the limit waits for a free slot for at most its own timeout. Readiness probes use a separate slot. When several Zinder processes share one node, keep their sum below the node's connection limit. Fallback endpoints do not inherit it.",
     health_addr_desc: "URL of the upstream's HTTP `/ready` endpoint. When set, ingest, the wallet-serving readers, and `zinder-explorer` poll it as the primary upstream-sync signal; when omitted or set to `\"none\"`, they fall back to `getblockchaininfo.verificationprogress`/`estimatedheight` (empty values are rejected). See [ADR-0009](../adrs/0009-ingest-lifecycle-and-construction.md).",
     health_poll_desc: "Cadence of the upstream-health probe in milliseconds. Defaults to 30000. Must be greater than zero. Query and wallet-serving compatibility use it to verify every broadcast endpoint, `[node]` and each fallback, on first contact and then refresh the node dependency their readiness reports; `zinder-explorer` reuses the same cadence for its upstream-observation probe (the one that populates `ExplorerFreshness.chain_view.upstream_tip`).",
@@ -575,7 +574,7 @@ const NODE_FALLBACK_DOCS: [EnvVarDoc; 22] = node_env_var_docs!(
     env_prefix: "ZINDER_NODE_FALLBACKS__<N>__",
     toml_prefix: "node_fallbacks.<N>.",
     rpc_req: Requirement::ConditionalOn("any ZINDER_NODE_FALLBACKS__<N>__* is set"),
-    rpc_desc: "JSON-RPC URL of fallback node endpoint `<N>`. Endpoints form one ordered list: `[node]` is position 0 and `[node_fallbacks.N]` is position `N`, starting at 1 with no gap. Every `ZINDER_NODE__*` field has a `ZINDER_NODE_FALLBACKS__<N>__*` counterpart. `zinder-ingest` switches to a fallback when its active endpoint fails. `zinder-query` and wallet-mode `zinder-compat-lightwalletd` broadcast, and compatibility reads the recommended fee, through the next verified endpoint when one is unreachable. `zinder-explorer` validates the list and reads only `[node]`.",
+    rpc_desc: "JSON-RPC URL of fallback node endpoint `<N>`. Endpoints form one ordered list: `[node]` is position 0 and `[node_fallbacks.N]` is position `N`, starting at 1 with no gap. Every `ZINDER_NODE__*` field has a `ZINDER_NODE_FALLBACKS__<N>__*` counterpart. `zinder-ingest` switches to a fallback when its active endpoint fails. `zinder-wallet-query` and wallet-mode `zinder-lightwalletd` broadcast, and compatibility reads the recommended fee, through the next verified endpoint when one is unreachable. `zinder-explorer` validates the list and reads only `[node]`.",
     idx_desc: "Same as `ZINDER_NODE__INDEXER_GRPC_ADDR`, for fallback endpoint `<N>`. After a switch, ingest follows the mempool of the new endpoint through it.",
     tls_cert_cond: "fallback indexer client key is configured",
     tls_key_cond: "fallback indexer client certificate is configured",
@@ -591,16 +590,16 @@ const NODE_FALLBACK_DOCS: [EnvVarDoc; 22] = node_env_var_docs!(
     auth_user_desc: "Same as `ZINDER_NODE__AUTH__USERNAME`, for fallback endpoint `<N>`.",
     auth_pass_desc: "Same as `ZINDER_NODE__AUTH__PASSWORD`, for fallback endpoint `<N>`. Redacted in `--print-config` and structured logs.",
     auth_cookie_cond: "ZINDER_NODE_FALLBACKS__<N>__AUTH__METHOD=cookie",
-    auth_path_desc: "Same as `ZINDER_NODE__AUTH__PATH`, for fallback endpoint `<N>`.",
+    auth_path_desc: "Same as `ZINDER_NODE__AUTH__COOKIE_PATH`, for fallback endpoint `<N>`.",
     auth_cookie_desc: "Same as `ZINDER_NODE__AUTH__COOKIE`, for fallback endpoint `<N>`. Redacted in `--print-config` and structured logs.",
-    req_timeout_desc: "Same as `ZINDER_NODE__REQUEST_TIMEOUT_SECS`, for fallback endpoint `<N>`.",
+    req_timeout_desc: "Same as `ZINDER_NODE__REQUEST_TIMEOUT_SECONDS`, for fallback endpoint `<N>`.",
     max_resp_desc: "Same as `ZINDER_NODE__MAX_RESPONSE_BYTES`, for fallback endpoint `<N>`.",
-    broadcast_desc: "Same as `ZINDER_NODE__BROADCAST_TIMEOUT_SECS`, for fallback endpoint `<N>`. It is not inherited from `[node]`: when unset, this endpoint's own `request_timeout_secs` applies. Recommended: 7.",
+    broadcast_desc: "Same as `ZINDER_NODE__BROADCAST_TIMEOUT_SECONDS`, for fallback endpoint `<N>`. It is not inherited from `[node]`: when unset, this endpoint's own `request_timeout_seconds` applies. Recommended: 7.",
     max_conc_desc: "Same as `ZINDER_NODE__MAX_CONCURRENT_REQUESTS`, for fallback endpoint `<N>`. It is not inherited from `[node]`: when unset, the default of 64 applies.",
     health_addr_desc: "Same as `ZINDER_NODE__HEALTH__ADDR`, for fallback endpoint `<N>`.",
     health_poll_desc: "Same as `ZINDER_NODE__HEALTH__POLL_INTERVAL_MS`, for fallback endpoint `<N>`, in ingest. Query and wallet-serving compatibility ignore it and verify and observe every endpoint on `ZINDER_NODE__HEALTH__POLL_INTERVAL_MS`.",
     health_vp_desc: "Same as `ZINDER_NODE__HEALTH__VERIFICATION_PROGRESS_FLOOR`, for fallback endpoint `<N>`.",
-    health_gap_desc: "Same as `ZINDER_NODE__HEALTH__ESTIMATED_GAP_FLOOR_BLOCKS`, for fallback endpoint `<N>`.",
+    health_gap_desc: "Same as `ZINDER_NODE__HEALTH__MAX_ESTIMATED_GAP_BLOCKS`, for fallback endpoint `<N>`.",
 );
 
 const OPS_CONTROL_STORAGE_DOCS: &[EnvVarDoc] = &[
@@ -611,10 +610,10 @@ const OPS_CONTROL_STORAGE_DOCS: &[EnvVarDoc] = &[
             "zinder-ingest",
             "zinder-projector",
             "zinder-materializer",
-            "zinder-query",
-            "zinder-compat-lightwalletd",
+            "zinder-wallet-query",
+            "zinder-lightwalletd",
             "zinder-explorer",
-            "zinder-compat-cipherscan",
+            "zinder-cipherscan",
         ],
         requirement: Requirement::Optional,
         sensitive: false,
@@ -631,10 +630,10 @@ const OPS_CONTROL_STORAGE_DOCS: &[EnvVarDoc] = &[
             "zinder-ingest",
             "zinder-projector",
             "zinder-materializer",
-            "zinder-query",
-            "zinder-compat-lightwalletd",
+            "zinder-wallet-query",
+            "zinder-lightwalletd",
             "zinder-explorer",
-            "zinder-compat-cipherscan",
+            "zinder-cipherscan",
         ],
         requirement: Requirement::Optional,
         sensitive: false,
@@ -660,8 +659,8 @@ const OPS_CONTROL_STORAGE_DOCS: &[EnvVarDoc] = &[
         used_by: &[
             "zinder-projector",
             "zinder-materializer",
-            "zinder-query",
-            "zinder-compat-lightwalletd",
+            "zinder-wallet-query",
+            "zinder-lightwalletd",
         ],
         requirement: Requirement::Optional,
         sensitive: false,
@@ -676,8 +675,8 @@ const OPS_CONTROL_STORAGE_DOCS: &[EnvVarDoc] = &[
             "zinder-ingest",
             "zinder-projector",
             "zinder-materializer",
-            "zinder-query",
-            "zinder-compat-lightwalletd",
+            "zinder-wallet-query",
+            "zinder-lightwalletd",
         ],
         requirement: Requirement::ConditionalOn("ingest enforces auth"),
         sensitive: false,
@@ -690,8 +689,8 @@ const OPS_CONTROL_STORAGE_DOCS: &[EnvVarDoc] = &[
             "zinder-ingest",
             "zinder-projector",
             "zinder-materializer",
-            "zinder-query",
-            "zinder-compat-lightwalletd",
+            "zinder-wallet-query",
+            "zinder-lightwalletd",
         ],
         requirement: Requirement::ConditionalOn("ingest enforces auth"),
         sensitive: true,
@@ -772,8 +771,8 @@ const OPS_CONTROL_STORAGE_DOCS: &[EnvVarDoc] = &[
             "zinder-ingest",
             "zinder-projector",
             "zinder-materializer",
-            "zinder-query",
-            "zinder-compat-lightwalletd",
+            "zinder-wallet-query",
+            "zinder-lightwalletd",
             "zinder-explorer",
         ],
         requirement: Requirement::Optional,
@@ -786,18 +785,18 @@ const OPS_CONTROL_STORAGE_DOCS: &[EnvVarDoc] = &[
         used_by: &[
             "zinder-projector",
             "zinder-materializer",
-            "zinder-query",
-            "zinder-compat-lightwalletd",
+            "zinder-wallet-query",
+            "zinder-lightwalletd",
             "zinder-explorer",
         ],
         requirement: Requirement::Optional,
         sensitive: false,
-        description: "Process-unique RocksDB secondary metadata directory. With `storage.data_dir` set, defaults to `<data_dir>/canonical-secondary/<service>` (`<service>` is `projector`, `materializer`, `query`, or `lightwalletd`), or `<data_dir>/explorer` for Explorer. Without it, query and lightwalletd default to `/var/lib/zinder/canonical-secondary/<service>` when all storage paths are omitted and require it when explicit storage paths omit it; projector defaults to `/var/lib/zinder/projector/canonical-secondary`, the materializer to `/var/lib/zinder/canonical-secondary/materializer`, and Explorer to `/var/lib/zinder/explorer/secondary`. Explorer creates the directory, including missing parents, once a canonical store exists. Under `zinder serve` and `zinder index`, a set value is a base directory and each role uses its own subdirectory of it. With `storage.path` set and this unset, the roles use subdirectories of `.secondaries` beside `storage.path`. Never share this path across reader processes.",
+        description: "Process-unique RocksDB secondary metadata directory. With `storage.data_dir` set, defaults to `<data_dir>/canonical-secondary/<service>` (`<service>` is `projector`, `materializer`, `wallet-query`, or `lightwalletd`), or `<data_dir>/explorer` for Explorer. Without it, wallet-query and lightwalletd default to `/var/lib/zinder/canonical-secondary/<service>` when all storage paths are omitted and require it when explicit storage paths omit it; projector defaults to `/var/lib/zinder/projector/canonical-secondary`, the materializer to `/var/lib/zinder/canonical-secondary/materializer`, and Explorer to `/var/lib/zinder/explorer/secondary`. Explorer creates the directory, including missing parents, once a canonical store exists. Under `zinder serve` and `zinder index`, a set value is a base directory and each role uses its own subdirectory of it. With `storage.path` set and this unset, the roles use subdirectories of `.secondaries` beside `storage.path`. Never share this path across reader processes.",
     },
     EnvVarDoc {
         name: "ZINDER_STORAGE__INITIAL_CATCHUP_TIMEOUT_MS",
         toml_path: "storage.initial_catchup_timeout_ms",
-        used_by: &["zinder-query", "zinder-compat-lightwalletd"],
+        used_by: &["zinder-wallet-query", "zinder-lightwalletd"],
         requirement: Requirement::Optional,
         sensitive: false,
         description: "Longest one startup convergence round runs. A wallet-serving reader that \
@@ -807,11 +806,11 @@ const OPS_CONTROL_STORAGE_DOCS: &[EnvVarDoc] = &[
     EnvVarDoc {
         name: "ZINDER_STORAGE__SECONDARY_CATCHUP_INTERVAL_MS",
         toml_path: "storage.secondary_catchup_interval_ms",
-        used_by: &["zinder-query", "zinder-compat-lightwalletd"],
+        used_by: &["zinder-wallet-query", "zinder-lightwalletd"],
         requirement: Requirement::Optional,
         sensitive: false,
         description: "Cadence of RocksDB secondary catchup or PostgreSQL lightwalletd tip refresh \
-                      ticks in milliseconds. A RocksDB `zinder-compat-lightwalletd` reader also \
+                      ticks in milliseconds. A RocksDB `zinder-lightwalletd` reader also \
                       catches up as soon as ingest control announces a commit, so for it the tick \
                       is the fallback. Defaults to 1000 for RocksDB and 250 for PostgreSQL. Must \
                       be greater than zero.",
@@ -819,7 +818,7 @@ const OPS_CONTROL_STORAGE_DOCS: &[EnvVarDoc] = &[
     EnvVarDoc {
         name: "ZINDER_STORAGE__SECONDARY_REPLICA_LAG_THRESHOLD_CHAIN_EPOCHS",
         toml_path: "storage.secondary_replica_lag_threshold_chain_epochs",
-        used_by: &["zinder-query", "zinder-compat-lightwalletd"],
+        used_by: &["zinder-wallet-query", "zinder-lightwalletd"],
         requirement: Requirement::Optional,
         sensitive: false,
         description: "Chain epochs the secondary may trail the primary before `/readyz` reports \
@@ -829,8 +828,8 @@ const OPS_CONTROL_STORAGE_DOCS: &[EnvVarDoc] = &[
         name: "ZINDER_STORAGE__SERVING_PAIR_STALENESS_CEILING_MS",
         toml_path: "storage.serving_pair_staleness_ceiling_ms",
         used_by: &[
-            "zinder-query",
-            "zinder-compat-lightwalletd",
+            "zinder-wallet-query",
+            "zinder-lightwalletd",
             "zinder-explorer",
         ],
         requirement: Requirement::Optional,
@@ -847,8 +846,8 @@ const OPS_CONTROL_STORAGE_DOCS: &[EnvVarDoc] = &[
         toml_path: "wallet.path",
         used_by: &[
             "zinder-projector",
-            "zinder-query",
-            "zinder-compat-lightwalletd",
+            "zinder-wallet-query",
+            "zinder-lightwalletd",
         ],
         requirement: Requirement::Optional,
         sensitive: false,
@@ -857,7 +856,7 @@ const OPS_CONTROL_STORAGE_DOCS: &[EnvVarDoc] = &[
     EnvVarDoc {
         name: "ZINDER_WALLET__SECONDARY_PATH",
         toml_path: "wallet.secondary_path",
-        used_by: &["zinder-query", "zinder-compat-lightwalletd"],
+        used_by: &["zinder-wallet-query", "zinder-lightwalletd"],
         requirement: Requirement::Optional,
         sensitive: false,
         description: "Wallet-serving reader root for immutable wallet-secondary generations. Defaults to `<storage.data_dir>/wallet-secondary/<service>` or `/var/lib/zinder/wallet-secondary/<service>` when all storage paths are omitted; required when explicit storage paths omit it. Must be distinct from every primary and canonical-secondary path.",
@@ -869,12 +868,12 @@ const WALLET_ROCKSDB_DOCS: [EnvVarDoc; 8] = rocksdb_env_var_docs!(
     toml_prefix: "wallet.rocksdb.",
     used_by: &[
         "zinder-projector",
-        "zinder-query",
-        "zinder-compat-lightwalletd",
+        "zinder-wallet-query",
+        "zinder-lightwalletd",
     ],
     block_cache: "Wallet-projection RocksDB block cache budget in bytes. Defaults to 268435456 \
-                  for the writer and 67108864 for the wallet-serving reader. In zinder-query \
-                  and zinder-compat-lightwalletd, one cache of this size serves every wallet \
+                  for the writer and 67108864 for the wallet-serving reader. In zinder-wallet-query \
+                  and zinder-lightwalletd, one cache of this size serves every wallet \
                   secondary generation of the process.",
     max_wal: "Wallet-projection RocksDB live WAL ceiling in bytes. Defaults to 33554432 \
               for the writer and 16777216 for the wallet-serving reader.",
@@ -901,14 +900,14 @@ const CANONICAL_ROCKSDB_DOCS: [EnvVarDoc; 8] = rocksdb_env_var_docs!(
         "zinder-ingest",
         "zinder-projector",
         "zinder-materializer",
-        "zinder-query",
-        "zinder-compat-lightwalletd",
+        "zinder-wallet-query",
+        "zinder-lightwalletd",
         "zinder-explorer",
     ],
     block_cache: "Canonical-store RocksDB block cache budget in bytes. Defaults to 536870912 \
                   for writers. Readers default to one eighth of the detected cgroup memory \
                   limit, clamped between 134217728 and 536870912, and to 134217728 without \
-                  a limit. In zinder-query and zinder-compat-lightwalletd, one cache of this \
+                  a limit. In zinder-wallet-query and zinder-lightwalletd, one cache of this \
                   size serves every canonical secondary generation of the process.",
     max_wal: "Canonical-store RocksDB live WAL ceiling in bytes. Defaults to 268435456 \
               for writers and 33554432 for readers.",
@@ -929,18 +928,18 @@ const CANONICAL_ROCKSDB_DOCS: [EnvVarDoc; 8] = rocksdb_env_var_docs!(
 
 const QUERY_COMPAT_DOCS: &[EnvVarDoc] = &[
     EnvVarDoc {
-        name: "ZINDER_QUERY__LISTEN_ADDR",
-        toml_path: "query.listen_addr",
-        used_by: &["zinder-query"],
+        name: "ZINDER_WALLET_QUERY__LISTEN_ADDR",
+        toml_path: "wallet_query.listen_addr",
+        used_by: &["zinder-wallet-query"],
         requirement: Requirement::Optional,
         sensitive: false,
         description: "Listen address for the native WalletQuery gRPC endpoint. Defaults to \
                       `127.0.0.1:9102`.",
     },
     EnvVarDoc {
-        name: "ZINDER_QUERY__GRPC_WEB",
-        toml_path: "query.grpc_web",
-        used_by: &["zinder-query"],
+        name: "ZINDER_WALLET_QUERY__GRPC_WEB",
+        toml_path: "wallet_query.grpc_web",
+        used_by: &["zinder-wallet-query"],
         requirement: Requirement::Optional,
         sensitive: false,
         description: "Whether the WalletQuery listener accepts gRPC-Web over HTTP/1.1 and HTTP/2 for \
@@ -948,9 +947,9 @@ const QUERY_COMPAT_DOCS: &[EnvVarDoc] = &[
                       `false` to serve native HTTP/2 gRPC only. See [Browser access](#browser-access).",
     },
     EnvVarDoc {
-        name: "ZINDER_QUERY__CORS_ORIGINS",
-        toml_path: "query.cors_origins",
-        used_by: &["zinder-query"],
+        name: "ZINDER_WALLET_QUERY__CORS_ORIGINS",
+        toml_path: "wallet_query.cors_origins",
+        used_by: &["zinder-wallet-query"],
         requirement: Requirement::Optional,
         sensitive: false,
         description: "Browser origins granted CORS access to gRPC-Web on the WalletQuery listener. \
@@ -960,9 +959,9 @@ const QUERY_COMPAT_DOCS: &[EnvVarDoc] = &[
                       rejected. See [Browser access](#browser-access).",
     },
     EnvVarDoc {
-        name: "ZINDER_QUERY__RESPONSE_COMPRESSION",
-        toml_path: "query.response_compression",
-        used_by: &["zinder-query"],
+        name: "ZINDER_WALLET_QUERY__RESPONSE_COMPRESSION",
+        toml_path: "wallet_query.response_compression",
+        used_by: &["zinder-wallet-query"],
         requirement: Requirement::Optional,
         sensitive: false,
         description: "Response encodings the WalletQuery listener may send to clients that accept \
@@ -973,35 +972,35 @@ const QUERY_COMPAT_DOCS: &[EnvVarDoc] = &[
                       [Response compression](#response-compression).",
     },
     EnvVarDoc {
-        name: "ZINDER_QUERY__REORG_WINDOW_BLOCKS",
-        toml_path: "query.reorg_window_blocks",
-        used_by: &["zinder-query"],
+        name: "ZINDER_WALLET_QUERY__REORG_WINDOW_BLOCKS",
+        toml_path: "wallet_query.reorg_window_blocks",
+        used_by: &["zinder-wallet-query"],
         requirement: Requirement::Optional,
         sensitive: false,
         description: "Exact canonical replacement-depth identity expected by native query. Must \
                       be greater than zero and match the canonical writer. Defaults to 1000.",
     },
     EnvVarDoc {
-        name: "ZINDER_QUERY__PAIR_CONVERGENCE_ATTEMPTS",
-        toml_path: "query.pair_convergence_attempts",
-        used_by: &["zinder-query"],
+        name: "ZINDER_WALLET_QUERY__PAIR_CONVERGENCE_ATTEMPTS",
+        toml_path: "wallet_query.pair_convergence_attempts",
+        used_by: &["zinder-wallet-query"],
         requirement: Requirement::Optional,
         sensitive: false,
         description: "Maximum bounded attempts to converge and admit native query's canonical \
                       and wallet secondary pair. Must be in 1..=64; defaults to 12.",
     },
     EnvVarDoc {
-        name: "ZINDER_QUERY__EPOCH_PIN_RETENTION_SECONDS",
-        toml_path: "query.epoch_pin_retention_seconds",
-        used_by: &["zinder-query"],
+        name: "ZINDER_WALLET_QUERY__EPOCH_PIN_RETENTION_SECONDS",
+        toml_path: "wallet_query.epoch_pin_retention_seconds",
+        used_by: &["zinder-wallet-query"],
         requirement: Requirement::Optional,
         sensitive: false,
         description: "Seconds an exposed epoch can still answer pins after replacement. Must be in 60..=300. Defaults to 60. A longer window can delay publication when all four serving generation slots are occupied.",
     },
     EnvVarDoc {
-        name: "ZINDER_QUERY__TREE_STATE_REPLAY_WAIT_MS",
-        toml_path: "query.tree_state_replay_wait_ms",
-        used_by: &["zinder-query"],
+        name: "ZINDER_WALLET_QUERY__TREE_STATE_REPLAY_WAIT_MS",
+        toml_path: "wallet_query.tree_state_replay_wait_ms",
+        used_by: &["zinder-wallet-query"],
         requirement: Requirement::Optional,
         sensitive: false,
         description: "Milliseconds a tree-state rebuild waits for a rebuild slot before it is \
@@ -1009,9 +1008,9 @@ const QUERY_COMPAT_DOCS: &[EnvVarDoc] = &[
                       refuses at once; defaults to 2000.",
     },
     EnvVarDoc {
-        name: "ZINDER_QUERY__TREE_STATE_REPLAY_WAITERS_PER_SLOT",
-        toml_path: "query.tree_state_replay_waiters_per_slot",
-        used_by: &["zinder-query"],
+        name: "ZINDER_WALLET_QUERY__TREE_STATE_REPLAY_WAITERS_PER_SLOT",
+        toml_path: "wallet_query.tree_state_replay_waiters_per_slot",
+        used_by: &["zinder-wallet-query"],
         requirement: Requirement::Optional,
         sensitive: false,
         description: "Tree-state rebuilds that may wait for each rebuild slot; a rebuild that \
@@ -1021,9 +1020,9 @@ const QUERY_COMPAT_DOCS: &[EnvVarDoc] = &[
                       default 2-second wait.",
     },
     EnvVarDoc {
-        name: "ZINDER_QUERY__FORWARDED_READ_MAX_CONCURRENT",
-        toml_path: "query.forwarded_read_max_concurrent",
-        used_by: &["zinder-query"],
+        name: "ZINDER_WALLET_QUERY__FORWARDED_READ_MAX_CONCURRENT",
+        toml_path: "wallet_query.forwarded_read_max_concurrent",
+        used_by: &["zinder-wallet-query"],
         requirement: Requirement::Optional,
         sensitive: false,
         description: "Node calls that reads of mined transaction bodies forwarded to `[node]` run at once, per \
@@ -1032,9 +1031,9 @@ const QUERY_COMPAT_DOCS: &[EnvVarDoc] = &[
                       below Zebra's default limit of 100 JSON-RPC connections.",
     },
     EnvVarDoc {
-        name: "ZINDER_QUERY__FORWARDED_READ_WAIT_MS",
-        toml_path: "query.forwarded_read_wait_ms",
-        used_by: &["zinder-query"],
+        name: "ZINDER_WALLET_QUERY__FORWARDED_READ_WAIT_MS",
+        toml_path: "wallet_query.forwarded_read_wait_ms",
+        used_by: &["zinder-wallet-query"],
         requirement: Requirement::Optional,
         sensitive: false,
         description: "Milliseconds a forwarded transaction read waits for a node-call slot before it is \
@@ -1042,9 +1041,9 @@ const QUERY_COMPAT_DOCS: &[EnvVarDoc] = &[
                       refuses at once when every slot is taken; defaults to 10000.",
     },
     EnvVarDoc {
-        name: "ZINDER_QUERY__FORWARDED_READ_WAITERS_PER_SLOT",
-        toml_path: "query.forwarded_read_waiters_per_slot",
-        used_by: &["zinder-query"],
+        name: "ZINDER_WALLET_QUERY__FORWARDED_READ_WAITERS_PER_SLOT",
+        toml_path: "wallet_query.forwarded_read_waiters_per_slot",
+        used_by: &["zinder-wallet-query"],
         requirement: Requirement::Optional,
         sensitive: false,
         description: "Forwarded reads that may wait for each node-call slot of their kind's cap; a read \
@@ -1052,9 +1051,9 @@ const QUERY_COMPAT_DOCS: &[EnvVarDoc] = &[
                       `FORWARDED_READ_LIMIT_REACHED`. Must be in 1..=256; defaults to 64.",
     },
     EnvVarDoc {
-        name: "ZINDER_QUERY__FORWARDED_TRANSACTION_CACHE_BYTES",
-        toml_path: "query.forwarded_transaction_cache_bytes",
-        used_by: &["zinder-query"],
+        name: "ZINDER_WALLET_QUERY__FORWARDED_TRANSACTION_CACHE_BYTES",
+        toml_path: "wallet_query.forwarded_transaction_cache_bytes",
+        used_by: &["zinder-wallet-query"],
         requirement: Requirement::Optional,
         sensitive: false,
         description: "Bytes of verified mined transaction bodies kept after they are read from the node, \
@@ -1062,41 +1061,41 @@ const QUERY_COMPAT_DOCS: &[EnvVarDoc] = &[
                       the cache; defaults to 67108864 (64 MiB).",
     },
     EnvVarDoc {
-        name: "ZINDER_QUERY__PROXY_PROTOCOL_TRUSTED_CIDRS",
-        toml_path: "query.proxy_protocol_trusted_cidrs",
-        used_by: &["zinder-query"],
+        name: "ZINDER_WALLET_QUERY__PROXY_PROTOCOL_TRUSTED_CIDRS",
+        toml_path: "wallet_query.proxy_protocol_trusted_cidrs",
+        used_by: &["zinder-wallet-query"],
         requirement: Requirement::Optional,
         sensitive: true,
         description: "Comma-separated CIDRs for trusted TCP proxies. Requires a PROXY v1 or v2 preface on every connection. Disabled when omitted or set to `\"none\"`; empty values are rejected.",
     },
     EnvVarDoc {
-        name: "ZINDER_QUERY__RANGE_ADMISSION__MAX_STREAMS_PER_CLIENT",
-        toml_path: "query.range_admission.max_streams_per_client",
-        used_by: &["zinder-query"],
+        name: "ZINDER_WALLET_QUERY__RANGE_ADMISSION__MAX_STREAMS_PER_CLIENT",
+        toml_path: "wallet_query.range_admission.max_streams_per_client",
+        used_by: &["zinder-wallet-query"],
         requirement: Requirement::Optional,
         sensitive: false,
         description: "Maximum concurrent block-range calls per client, including calls waiting to start. Must be greater than zero. Defaults to 4.",
     },
     EnvVarDoc {
-        name: "ZINDER_QUERY__RANGE_ADMISSION__CLIENT_KEY",
-        toml_path: "query.range_admission.client_key",
-        used_by: &["zinder-query"],
+        name: "ZINDER_WALLET_QUERY__RANGE_ADMISSION__CLIENT_KEY",
+        toml_path: "wallet_query.range_admission.client_key",
+        used_by: &["zinder-wallet-query"],
         requirement: Requirement::Optional,
         sensitive: false,
         description: "Quota key for block-range calls. Use `connection` for IP and port, or `subnet` to group IPv4 /32 and IPv6 /64. Defaults to `connection`.",
     },
     EnvVarDoc {
-        name: "ZINDER_QUERY__RANGE_ADMISSION__MAX_SCHEDULING_DELAY_MS",
-        toml_path: "query.range_admission.max_scheduling_delay_ms",
-        used_by: &["zinder-query"],
+        name: "ZINDER_WALLET_QUERY__RANGE_ADMISSION__MAX_SCHEDULING_DELAY_MS",
+        toml_path: "wallet_query.range_admission.max_scheduling_delay_ms",
+        used_by: &["zinder-wallet-query"],
         requirement: Requirement::Optional,
         sensitive: false,
         description: "Scheduling delay in milliseconds that triggers refusal of new block-range calls. Must be greater than zero. Disabled when omitted.",
     },
     EnvVarDoc {
-        name: "ZINDER_QUERY__TRUST_PROXY_CLIENT_ADDRESS",
-        toml_path: "query.trust_proxy_client_address",
-        used_by: &["zinder-query"],
+        name: "ZINDER_WALLET_QUERY__TRUST_CLIENT_ADDRESS_HEADER",
+        toml_path: "wallet_query.trust_client_address_header",
+        used_by: &["zinder-wallet-query"],
         requirement: Requirement::Optional,
         sensitive: false,
         description: "Counts each WalletQuery request against the client connection that a \
@@ -1106,18 +1105,18 @@ const QUERY_COMPAT_DOCS: &[EnvVarDoc] = &[
                       proxy that replaces the header. Defaults to false.",
     },
     EnvVarDoc {
-        name: "ZINDER_COMPAT__LISTEN_ADDR",
-        toml_path: "compat.listen_addr",
-        used_by: &["zinder-compat-lightwalletd"],
+        name: "ZINDER_LIGHTWALLETD__LISTEN_ADDR",
+        toml_path: "lightwalletd.listen_addr",
+        used_by: &["zinder-lightwalletd"],
         requirement: Requirement::Optional,
         sensitive: false,
         description: "Listen address for the lightwalletd-compatible gRPC endpoint. Defaults to \
                       `127.0.0.1:9067`.",
     },
     EnvVarDoc {
-        name: "ZINDER_COMPAT__GRPC_CLOSE_TIMEOUT_MS",
-        toml_path: "compat.grpc_close_timeout_ms",
-        used_by: &["zinder-compat-lightwalletd"],
+        name: "ZINDER_LIGHTWALLETD__GRPC_CLOSE_TIMEOUT_MS",
+        toml_path: "lightwalletd.grpc_close_timeout_ms",
+        used_by: &["zinder-lightwalletd"],
         requirement: Requirement::Optional,
         sensitive: false,
         description: "Time for the lightwalletd listener to send final statuses and close \
@@ -1125,18 +1124,18 @@ const QUERY_COMPAT_DOCS: &[EnvVarDoc] = &[
                       Must be greater than zero.",
     },
     EnvVarDoc {
-        name: "ZINDER_COMPAT__GRPC_DRAIN_TIMEOUT_MS",
-        toml_path: "compat.grpc_drain_timeout_ms",
-        used_by: &["zinder-compat-lightwalletd"],
+        name: "ZINDER_LIGHTWALLETD__GRPC_DRAIN_TIMEOUT_MS",
+        toml_path: "lightwalletd.grpc_drain_timeout_ms",
+        used_by: &["zinder-lightwalletd"],
         requirement: Requirement::Optional,
         sensitive: false,
         description: "Time for open lightwalletd gRPC calls to finish during shutdown, in \
                       milliseconds. Defaults to 10000. Must be greater than zero.",
     },
     EnvVarDoc {
-        name: "ZINDER_COMPAT__GRPC_WEB",
-        toml_path: "compat.grpc_web",
-        used_by: &["zinder-compat-lightwalletd"],
+        name: "ZINDER_LIGHTWALLETD__GRPC_WEB",
+        toml_path: "lightwalletd.grpc_web",
+        used_by: &["zinder-lightwalletd"],
         requirement: Requirement::Optional,
         sensitive: false,
         description: "Whether the CompactTxStreamer listener accepts gRPC-Web over HTTP/1.1 and HTTP/2 for \
@@ -1144,9 +1143,9 @@ const QUERY_COMPAT_DOCS: &[EnvVarDoc] = &[
                       `false` to serve native HTTP/2 gRPC only. See [Browser access](#browser-access).",
     },
     EnvVarDoc {
-        name: "ZINDER_COMPAT__CORS_ORIGINS",
-        toml_path: "compat.cors_origins",
-        used_by: &["zinder-compat-lightwalletd"],
+        name: "ZINDER_LIGHTWALLETD__CORS_ORIGINS",
+        toml_path: "lightwalletd.cors_origins",
+        used_by: &["zinder-lightwalletd"],
         requirement: Requirement::Optional,
         sensitive: false,
         description: "Browser origins granted CORS access to gRPC-Web on the CompactTxStreamer listener. \
@@ -1156,9 +1155,9 @@ const QUERY_COMPAT_DOCS: &[EnvVarDoc] = &[
                       rejected. See [Browser access](#browser-access).",
     },
     EnvVarDoc {
-        name: "ZINDER_COMPAT__RESPONSE_COMPRESSION",
-        toml_path: "compat.response_compression",
-        used_by: &["zinder-compat-lightwalletd"],
+        name: "ZINDER_LIGHTWALLETD__RESPONSE_COMPRESSION",
+        toml_path: "lightwalletd.response_compression",
+        used_by: &["zinder-lightwalletd"],
         requirement: Requirement::Optional,
         sensitive: false,
         description: "Response encodings the lightwalletd-compatible listener may send to clients that accept \
@@ -1169,9 +1168,9 @@ const QUERY_COMPAT_DOCS: &[EnvVarDoc] = &[
                       [Response compression](#response-compression).",
     },
     EnvVarDoc {
-        name: "ZINDER_COMPAT__PUBLIC_STATUS",
-        toml_path: "compat.public_status",
-        used_by: &["zinder-compat-lightwalletd"],
+        name: "ZINDER_LIGHTWALLETD__PUBLIC_STATUS",
+        toml_path: "lightwalletd.public_status",
+        used_by: &["zinder-lightwalletd"],
         requirement: Requirement::Optional,
         sensitive: false,
         description: "Whether the CompactTxStreamer listener also answers `GET /status` with the same JSON \
@@ -1180,9 +1179,9 @@ const QUERY_COMPAT_DOCS: &[EnvVarDoc] = &[
                       false. See [Public status and reflection](#public-status-and-reflection).",
     },
     EnvVarDoc {
-        name: "ZINDER_COMPAT__GRPC_REFLECTION",
-        toml_path: "compat.grpc_reflection",
-        used_by: &["zinder-compat-lightwalletd"],
+        name: "ZINDER_LIGHTWALLETD__GRPC_REFLECTION",
+        toml_path: "lightwalletd.grpc_reflection",
+        used_by: &["zinder-lightwalletd"],
         requirement: Requirement::Optional,
         sensitive: false,
         description: "Whether the CompactTxStreamer listener serves gRPC reflection v1 and v1alpha. Defaults \
@@ -1190,27 +1189,18 @@ const QUERY_COMPAT_DOCS: &[EnvVarDoc] = &[
                       the listener. See [Public status and reflection](#public-status-and-reflection).",
     },
     EnvVarDoc {
-        name: "ZINDER_COMPAT__SERVING",
-        toml_path: "compat.serving",
-        used_by: &["zinder-compat-lightwalletd"],
-        requirement: Requirement::Optional,
-        sensitive: false,
-        description: "Accepts `wallet` or `light-wallet`. Defaults to `wallet` without a profile. \
-                      Prefer `deployment.profile = \"light-wallet\"` for a coordinated deployment.",
-    },
-    EnvVarDoc {
-        name: "ZINDER_COMPAT__REORG_WINDOW_BLOCKS",
-        toml_path: "compat.reorg_window_blocks",
-        used_by: &["zinder-compat-lightwalletd"],
+        name: "ZINDER_LIGHTWALLETD__REORG_WINDOW_BLOCKS",
+        toml_path: "lightwalletd.reorg_window_blocks",
+        used_by: &["zinder-lightwalletd"],
         requirement: Requirement::Optional,
         sensitive: false,
         description: "Exact canonical replacement-depth identity expected by compatibility. Must \
                       be greater than zero and match the canonical writer. Defaults to 1000.",
     },
     EnvVarDoc {
-        name: "ZINDER_COMPAT__PAIR_CONVERGENCE_ATTEMPTS",
-        toml_path: "compat.pair_convergence_attempts",
-        used_by: &["zinder-compat-lightwalletd"],
+        name: "ZINDER_LIGHTWALLETD__PAIR_CONVERGENCE_ATTEMPTS",
+        toml_path: "lightwalletd.pair_convergence_attempts",
+        used_by: &["zinder-lightwalletd"],
         requirement: Requirement::Optional,
         sensitive: false,
         description: "Maximum bounded attempts to converge and admit compatibility's \
@@ -1218,9 +1208,9 @@ const QUERY_COMPAT_DOCS: &[EnvVarDoc] = &[
                       1..=64; defaults to 12.",
     },
     EnvVarDoc {
-        name: "ZINDER_COMPAT__MAX_CONCURRENT_BLOCK_RANGE_STREAMS",
-        toml_path: "compat.max_concurrent_block_range_streams",
-        used_by: &["zinder-compat-lightwalletd"],
+        name: "ZINDER_LIGHTWALLETD__MAX_CONCURRENT_BLOCK_RANGE_STREAMS",
+        toml_path: "lightwalletd.max_concurrent_block_range_streams",
+        used_by: &["zinder-lightwalletd"],
         requirement: Requirement::Optional,
         sensitive: false,
         description: "Maximum concurrent `GetBlockRange` and `GetBlockRangeNullifiers` \
@@ -1232,9 +1222,9 @@ const QUERY_COMPAT_DOCS: &[EnvVarDoc] = &[
                       refusal metrics rise. Must be in 1..=65536; defaults to 100.",
     },
     EnvVarDoc {
-        name: "ZINDER_COMPAT__TREE_STATE_REPLAY_WAIT_MS",
-        toml_path: "compat.tree_state_replay_wait_ms",
-        used_by: &["zinder-compat-lightwalletd"],
+        name: "ZINDER_LIGHTWALLETD__TREE_STATE_REPLAY_WAIT_MS",
+        toml_path: "lightwalletd.tree_state_replay_wait_ms",
+        used_by: &["zinder-lightwalletd"],
         requirement: Requirement::Optional,
         sensitive: false,
         description: "Milliseconds a lightwalletd `GetTreeState` rebuild waits for admission before refusal \
@@ -1243,9 +1233,9 @@ const QUERY_COMPAT_DOCS: &[EnvVarDoc] = &[
                       for PostgreSQL and unary deadlines.",
     },
     EnvVarDoc {
-        name: "ZINDER_COMPAT__TREE_STATE_REPLAY_WAITERS_PER_SLOT",
-        toml_path: "compat.tree_state_replay_waiters_per_slot",
-        used_by: &["zinder-compat-lightwalletd"],
+        name: "ZINDER_LIGHTWALLETD__TREE_STATE_REPLAY_WAITERS_PER_SLOT",
+        toml_path: "lightwalletd.tree_state_replay_waiters_per_slot",
+        used_by: &["zinder-lightwalletd"],
         requirement: Requirement::Optional,
         sensitive: false,
         description: "Number of lightwalletd `GetTreeState` rebuilds that may wait for each rebuild \
@@ -1253,9 +1243,9 @@ const QUERY_COMPAT_DOCS: &[EnvVarDoc] = &[
                       `UNAVAILABLE`. Applies to wallet and light-wallet serving. Accepts 1 to 256 and defaults to 64.",
     },
     EnvVarDoc {
-        name: "ZINDER_COMPAT__FORWARDED_READ_MAX_CONCURRENT",
-        toml_path: "compat.forwarded_read_max_concurrent",
-        used_by: &["zinder-compat-lightwalletd"],
+        name: "ZINDER_LIGHTWALLETD__FORWARDED_READ_MAX_CONCURRENT",
+        toml_path: "lightwalletd.forwarded_read_max_concurrent",
+        used_by: &["zinder-lightwalletd"],
         requirement: Requirement::Optional,
         sensitive: false,
         description: "Node calls that wallet reads forwarded to `[node]` run at once, per process: mined \
@@ -1264,9 +1254,9 @@ const QUERY_COMPAT_DOCS: &[EnvVarDoc] = &[
                       shared. Applies to wallet and light-wallet serving. Accepts 1 to 256 and defaults to 32.",
     },
     EnvVarDoc {
-        name: "ZINDER_COMPAT__FORWARDED_READ_WAIT_MS",
-        toml_path: "compat.forwarded_read_wait_ms",
-        used_by: &["zinder-compat-lightwalletd"],
+        name: "ZINDER_LIGHTWALLETD__FORWARDED_READ_WAIT_MS",
+        toml_path: "lightwalletd.forwarded_read_wait_ms",
+        used_by: &["zinder-lightwalletd"],
         requirement: Requirement::Optional,
         sensitive: false,
         description: "Milliseconds a forwarded read waits for a slot before it fails with `UNAVAILABLE`. \
@@ -1274,9 +1264,9 @@ const QUERY_COMPAT_DOCS: &[EnvVarDoc] = &[
                       when every slot is taken.",
     },
     EnvVarDoc {
-        name: "ZINDER_COMPAT__FORWARDED_READ_WAITERS_PER_SLOT",
-        toml_path: "compat.forwarded_read_waiters_per_slot",
-        used_by: &["zinder-compat-lightwalletd"],
+        name: "ZINDER_LIGHTWALLETD__FORWARDED_READ_WAITERS_PER_SLOT",
+        toml_path: "lightwalletd.forwarded_read_waiters_per_slot",
+        used_by: &["zinder-lightwalletd"],
         requirement: Requirement::Optional,
         sensitive: false,
         description: "Forwarded reads that may wait for each node-call slot of their kind's cap. A read \
@@ -1284,9 +1274,9 @@ const QUERY_COMPAT_DOCS: &[EnvVarDoc] = &[
                       Applies to wallet and light-wallet serving. Accepts 1 to 256 and defaults to 64.",
     },
     EnvVarDoc {
-        name: "ZINDER_COMPAT__FORWARDED_TRANSACTION_CACHE_BYTES",
-        toml_path: "compat.forwarded_transaction_cache_bytes",
-        used_by: &["zinder-compat-lightwalletd"],
+        name: "ZINDER_LIGHTWALLETD__FORWARDED_TRANSACTION_CACHE_BYTES",
+        toml_path: "lightwalletd.forwarded_transaction_cache_bytes",
+        used_by: &["zinder-lightwalletd"],
         requirement: Requirement::Optional,
         sensitive: false,
         description: "Bytes of verified mined transaction bodies kept after they are read from the node, \
@@ -1296,9 +1286,9 @@ const QUERY_COMPAT_DOCS: &[EnvVarDoc] = &[
                       cache.",
     },
     EnvVarDoc {
-        name: "ZINDER_COMPAT__FORWARDED_UTXO_RESPONSE_MAX_CONCURRENT",
-        toml_path: "compat.forwarded_utxo_response_max_concurrent",
-        used_by: &["zinder-compat-lightwalletd"],
+        name: "ZINDER_LIGHTWALLETD__FORWARDED_UTXO_RESPONSE_MAX_CONCURRENT",
+        toml_path: "lightwalletd.forwarded_utxo_response_max_concurrent",
+        used_by: &["zinder-lightwalletd"],
         requirement: Requirement::Optional,
         sensitive: false,
         description: "Light-wallet `GetAddressUtxos` and `GetAddressUtxosStream` responses held at \
@@ -1308,9 +1298,9 @@ const QUERY_COMPAT_DOCS: &[EnvVarDoc] = &[
                       to 2048 and defaults to 64.",
     },
     EnvVarDoc {
-        name: "ZINDER_COMPAT__FORWARDED_UTXO_RESPONSE_MAX_WAITERS",
-        toml_path: "compat.forwarded_utxo_response_max_waiters",
-        used_by: &["zinder-compat-lightwalletd"],
+        name: "ZINDER_LIGHTWALLETD__FORWARDED_UTXO_RESPONSE_MAX_WAITERS",
+        toml_path: "lightwalletd.forwarded_utxo_response_max_waiters",
+        used_by: &["zinder-lightwalletd"],
         requirement: Requirement::Optional,
         sensitive: false,
         description: "Light-wallet UTXO requests that may wait for a response slot. A request that \
@@ -1319,18 +1309,18 @@ const QUERY_COMPAT_DOCS: &[EnvVarDoc] = &[
                       wallets each open two UTXO requests at once.",
     },
     EnvVarDoc {
-        name: "ZINDER_COMPAT__FORWARDED_HISTORY_STREAM_MAX_CONCURRENT",
-        toml_path: "compat.forwarded_history_stream_max_concurrent",
-        used_by: &["zinder-compat-lightwalletd"],
+        name: "ZINDER_LIGHTWALLETD__FORWARDED_HISTORY_STREAM_MAX_CONCURRENT",
+        toml_path: "lightwalletd.forwarded_history_stream_max_concurrent",
+        used_by: &["zinder-lightwalletd"],
         requirement: Requirement::Optional,
         sensitive: false,
         description: "Light-wallet `GetTaddressTxids` and `GetTaddressTransactions` streams open at \
                       once. Accepts 1 to 1024 and defaults to 32.",
     },
     EnvVarDoc {
-        name: "ZINDER_COMPAT__FORWARDED_HISTORY_STREAM_MAX_WAITERS",
-        toml_path: "compat.forwarded_history_stream_max_waiters",
-        used_by: &["zinder-compat-lightwalletd"],
+        name: "ZINDER_LIGHTWALLETD__FORWARDED_HISTORY_STREAM_MAX_WAITERS",
+        toml_path: "lightwalletd.forwarded_history_stream_max_waiters",
+        used_by: &["zinder-lightwalletd"],
         requirement: Requirement::Optional,
         sensitive: false,
         description: "Light-wallet address-history requests that may wait for a stream slot. A \
@@ -1339,9 +1329,9 @@ const QUERY_COMPAT_DOCS: &[EnvVarDoc] = &[
                       each request when 512 wallets each open two history streams at once.",
     },
     EnvVarDoc {
-        name: "ZINDER_COMPAT__STALE_TIP_LIMIT_MS",
-        toml_path: "compat.stale_tip_limit_ms",
-        used_by: &["zinder-compat-lightwalletd"],
+        name: "ZINDER_LIGHTWALLETD__STALE_TIP_LIMIT_MS",
+        toml_path: "lightwalletd.stale_tip_limit_ms",
+        used_by: &["zinder-lightwalletd"],
         requirement: Requirement::Optional,
         sensitive: false,
         description: "Milliseconds the served tip may age, counted from its block time or \
@@ -1355,41 +1345,41 @@ const QUERY_COMPAT_DOCS: &[EnvVarDoc] = &[
                       1500000 (25 minutes).",
     },
     EnvVarDoc {
-        name: "ZINDER_COMPAT__TIP_WAIT_MS",
-        toml_path: "compat.tip_wait_ms",
-        used_by: &["zinder-compat-lightwalletd"],
+        name: "ZINDER_LIGHTWALLETD__TIP_WAIT_MS",
+        toml_path: "lightwalletd.tip_wait_ms",
+        used_by: &["zinder-lightwalletd"],
         requirement: Requirement::Optional,
         sensitive: false,
         description: "Milliseconds a height-selected lightwalletd block read, or a light-wallet forwarded UTXO or balance read whose node answered ahead of the served tip, waits for a height just past the visible tip before continuing or failing. Applies to `GetBlock`, `GetBlockNullifiers`, `GetBlockRange`, `GetBlockRangeNullifiers`, the encoded block range methods, `GetTreeState` by height (wallet and light-wallet serving), and forwarded `GetAddressUtxos`, `GetAddressUtxosStream`, `GetTaddressBalance`, and `GetTaddressBalanceStream` (light-wallet serving). Applies to both serving modes. Also bounds [`GetTransaction` epoch recovery](lightwalletd-compatibility.md#gettransaction) in wallet and light-wallet serving. The worst delay before a block-range response's headers is this wait plus the existing 10-second block-range admission wait. A value of 0 disables the wait. A nonzero value must be at least twice `storage.secondary_catchup_interval_ms`. There is no upper bound. Defaults to 3000, which is provisional pending cross-region skew measurement.",
     },
     EnvVarDoc {
-        name: "ZINDER_COMPAT__TIP_WAIT_MAX_BLOCKS",
-        toml_path: "compat.tip_wait_max_blocks",
-        used_by: &["zinder-compat-lightwalletd"],
+        name: "ZINDER_LIGHTWALLETD__TIP_WAIT_MAX_BLOCKS",
+        toml_path: "lightwalletd.tip_wait_max_blocks",
+        used_by: &["zinder-lightwalletd"],
         requirement: Requirement::Optional,
         sensitive: false,
         description: "Furthest past the visible tip, in blocks, that a read may name or observe and still wait for the tip. A read naming or observing a height further ahead runs or refuses at once. Applies to both serving modes. Must be at least 1, with no upper bound. Defaults to 2.",
     },
     EnvVarDoc {
-        name: "ZINDER_COMPAT__TIP_WAIT_MAX_WAITERS",
-        toml_path: "compat.tip_wait_max_waiters",
-        used_by: &["zinder-compat-lightwalletd"],
+        name: "ZINDER_LIGHTWALLETD__TIP_WAIT_MAX_WAITERS",
+        toml_path: "lightwalletd.tip_wait_max_waiters",
+        used_by: &["zinder-lightwalletd"],
         requirement: Requirement::Optional,
         sensitive: false,
         description: "Most lightwalletd reads that may wait for a tip or writer epoch at once. A read that finds every waiting place taken is refused at once with `UNAVAILABLE`. Applies to both serving modes. Must be at least 1. Defaults to 256.",
     },
     EnvVarDoc {
-        name: "ZINDER_COMPAT__DONATION_ADDRESS",
-        toml_path: "compat.donation_address",
-        used_by: &["zinder-compat-lightwalletd"],
+        name: "ZINDER_LIGHTWALLETD__DONATION_ADDRESS",
+        toml_path: "lightwalletd.donation_address",
+        used_by: &["zinder-lightwalletd"],
         requirement: Requirement::Optional,
         sensitive: false,
         description: "Operator donation Unified Address returned in `GetLightdInfo.donationAddress`. Use an address for the configured network with at most 255 characters. Omit or set to `none` to disable. The role flag `--donation-address` also accepts an empty string. Empty environment values are rejected.",
     },
     EnvVarDoc {
-        name: "ZINDER_COMPAT__PING_VERY_INSECURE",
-        toml_path: "compat.ping_very_insecure",
-        used_by: &["zinder-compat-lightwalletd"],
+        name: "ZINDER_LIGHTWALLETD__PING_VERY_INSECURE",
+        toml_path: "lightwalletd.ping_very_insecure",
+        used_by: &["zinder-lightwalletd"],
         requirement: Requirement::Optional,
         sensitive: false,
         description: "Answers the lightwalletd `Ping` load-testing RPC, as \
@@ -1399,55 +1389,55 @@ const QUERY_COMPAT_DOCS: &[EnvVarDoc] = &[
                       `FAILED_PRECONDITION`.",
     },
     EnvVarDoc {
-        name: "ZINDER_COMPAT__PROXY_PROTOCOL_TRUSTED_CIDRS",
-        toml_path: "compat.proxy_protocol_trusted_cidrs",
-        used_by: &["zinder-compat-lightwalletd"],
+        name: "ZINDER_LIGHTWALLETD__PROXY_PROTOCOL_TRUSTED_CIDRS",
+        toml_path: "lightwalletd.proxy_protocol_trusted_cidrs",
+        used_by: &["zinder-lightwalletd"],
         requirement: Requirement::Optional,
         sensitive: true,
         description: "Comma-separated CIDRs for trusted TCP proxies. Requires a PROXY v1 or v2 preface on every connection. Disabled when omitted or set to `\"none\"`; empty values are rejected.",
     },
     EnvVarDoc {
-        name: "ZINDER_COMPAT__RANGE_ADMISSION__MAX_STREAMS_PER_CLIENT",
-        toml_path: "compat.range_admission.max_streams_per_client",
-        used_by: &["zinder-compat-lightwalletd"],
+        name: "ZINDER_LIGHTWALLETD__RANGE_ADMISSION__MAX_STREAMS_PER_CLIENT",
+        toml_path: "lightwalletd.range_admission.max_streams_per_client",
+        used_by: &["zinder-lightwalletd"],
         requirement: Requirement::Optional,
         sensitive: false,
         description: "Maximum concurrent block-range calls per client, including calls waiting to start. Must be greater than zero. Defaults to 16.",
     },
     EnvVarDoc {
-        name: "ZINDER_COMPAT__RANGE_ADMISSION__CLIENT_KEY",
-        toml_path: "compat.range_admission.client_key",
-        used_by: &["zinder-compat-lightwalletd"],
+        name: "ZINDER_LIGHTWALLETD__RANGE_ADMISSION__CLIENT_KEY",
+        toml_path: "lightwalletd.range_admission.client_key",
+        used_by: &["zinder-lightwalletd"],
         requirement: Requirement::Optional,
         sensitive: false,
         description: "Quota key for block-range calls. Use `connection` for IP and port, or `subnet` to group IPv4 /32 and IPv6 /64. Defaults to `connection`.",
     },
     EnvVarDoc {
-        name: "ZINDER_COMPAT__RANGE_ADMISSION__MAX_SCHEDULING_DELAY_MS",
-        toml_path: "compat.range_admission.max_scheduling_delay_ms",
-        used_by: &["zinder-compat-lightwalletd"],
+        name: "ZINDER_LIGHTWALLETD__RANGE_ADMISSION__MAX_SCHEDULING_DELAY_MS",
+        toml_path: "lightwalletd.range_admission.max_scheduling_delay_ms",
+        used_by: &["zinder-lightwalletd"],
         requirement: Requirement::Optional,
         sensitive: false,
         description: "Scheduling delay in milliseconds that triggers refusal of new block-range calls. Must be greater than zero. Disabled when omitted.",
     },
     EnvVarDoc {
-        name: "ZINDER_COMPAT__RANGE_ADMISSION__TRUSTED_AGGREGATOR_CIDRS",
-        toml_path: "compat.range_admission.trusted_aggregator_cidrs",
-        used_by: &["zinder-compat-lightwalletd"],
+        name: "ZINDER_LIGHTWALLETD__RANGE_ADMISSION__TRUSTED_AGGREGATOR_CIDRS",
+        toml_path: "lightwalletd.range_admission.trusted_aggregator_cidrs",
+        used_by: &["zinder-lightwalletd"],
         requirement: Requirement::Optional,
         sensitive: true,
         description: "Comma-separated CIDRs of trusted aggregators, such as an Oblivious HTTP \
                       gateway, that carry many wallets over a few connections. Their block-range \
                       calls skip the per-client limit and count only against process-wide limits. \
                       Matches the connection's address, or the address in a PROXY preface, never \
-                      a forwarding header. Rejected with `compat.tls` or \
-                      `compat.trust_proxy_client_address`. Disabled when omitted or set to \
+                      a forwarding header. Rejected with `lightwalletd.tls` or \
+                      `lightwalletd.trust_client_address_header`. Disabled when omitted or set to \
                       `\"none\"`; empty values are rejected.",
     },
     EnvVarDoc {
-        name: "ZINDER_COMPAT__TRUST_PROXY_CLIENT_ADDRESS",
-        toml_path: "compat.trust_proxy_client_address",
-        used_by: &["zinder-compat-lightwalletd"],
+        name: "ZINDER_LIGHTWALLETD__TRUST_CLIENT_ADDRESS_HEADER",
+        toml_path: "lightwalletd.trust_client_address_header",
+        used_by: &["zinder-lightwalletd"],
         requirement: Requirement::Optional,
         sensitive: false,
         description: "Counts each lightwalletd-compatible request against the client connection that a \
@@ -1483,16 +1473,16 @@ const MATERIALIZED_VIEWS_ROCKSDB_DOCS: [EnvVarDoc; 8] = rocksdb_env_var_docs!(
 
 const TAIL_DOCS: &[EnvVarDoc] = &[
     EnvVarDoc {
-        name: "ZINDER_INGEST__SOURCE",
-        toml_path: "ingest.source",
+        name: "ZINDER_INGEST__BLOCK_SOURCE",
+        toml_path: "ingest.block_source",
         used_by: &["zinder-ingest"],
         requirement: Requirement::Required,
         sensitive: false,
-        description: "Source-adapter selector (`\"zebra-json-rpc\"` or `\"zebra-indexer-grpc\"`; \
-                      default `\"zebra-json-rpc\"`). Lives on `[ingest]` (not `[node]`) because \
+        description: "Source-adapter selector (`\"json-rpc\"` or `\"indexer-grpc\"`; \
+                      default `\"json-rpc\"`). Lives on `[ingest]` (not `[node]`) because \
                       the choice is a writer-private implementation decision: `[node]` describes \
                       the upstream node itself, `[ingest].source` describes which adapter ingest \
-                      uses to talk to it. Selecting `\"zebra-indexer-grpc\"` requires \
+                      uses to talk to it. Selecting `\"indexer-grpc\"` requires \
                       `indexer_grpc_addr` on `[node]` and every `[node_fallbacks.N]`. See \
                       [ADR-0006](../adrs/0006-node-source-boundary.md).",
     },
@@ -1503,8 +1493,8 @@ const TAIL_DOCS: &[EnvVarDoc] = &[
             "zinder-ingest",
             "zinder-projector",
             "zinder-materializer",
-            "zinder-query",
-            "zinder-compat-lightwalletd",
+            "zinder-wallet-query",
+            "zinder-lightwalletd",
             "zinder-explorer",
         ],
         requirement: Requirement::Optional,
@@ -1517,8 +1507,8 @@ const TAIL_DOCS: &[EnvVarDoc] = &[
         used_by: &[
             "zinder-ingest",
             "zinder-projector",
-            "zinder-query",
-            "zinder-compat-lightwalletd",
+            "zinder-wallet-query",
+            "zinder-lightwalletd",
         ],
         requirement: Requirement::Optional,
         sensitive: false,
@@ -1530,8 +1520,8 @@ const TAIL_DOCS: &[EnvVarDoc] = &[
         used_by: &[
             "zinder-ingest",
             "zinder-projector",
-            "zinder-query",
-            "zinder-compat-lightwalletd",
+            "zinder-wallet-query",
+            "zinder-lightwalletd",
         ],
         requirement: Requirement::Optional,
         sensitive: false,
@@ -1726,8 +1716,8 @@ const TAIL_DOCS: &[EnvVarDoc] = &[
                       [ADR-0009](../adrs/0009-ingest-lifecycle-and-construction.md).",
     },
     EnvVarDoc {
-        name: "ZINDER_INGEST__CONSTRUCTION__SOURCE_SEGMENT_MAX_BLOCKS",
-        toml_path: "ingest.construction.source_segment_max_blocks",
+        name: "ZINDER_INGEST__CONSTRUCTION__SOURCE_BATCH_MAX_BLOCKS",
+        toml_path: "ingest.construction.source_batch_max_blocks",
         used_by: &["zinder-ingest"],
         requirement: Requirement::Optional,
         sensitive: false,
@@ -1737,8 +1727,8 @@ const TAIL_DOCS: &[EnvVarDoc] = &[
                       JSON-RPC batch entry and Zakura refuses batches above 1,000 entries.",
     },
     EnvVarDoc {
-        name: "ZINDER_INGEST__CONSTRUCTION__SOURCE_SEGMENT_TARGET_RESPONSE_BYTES",
-        toml_path: "ingest.construction.source_segment_target_response_bytes",
+        name: "ZINDER_INGEST__CONSTRUCTION__SOURCE_BATCH_TARGET_RESPONSE_BYTES",
+        toml_path: "ingest.construction.source_batch_target_response_bytes",
         used_by: &["zinder-ingest"],
         requirement: Requirement::Optional,
         sensitive: false,
@@ -1753,7 +1743,7 @@ const TAIL_DOCS: &[EnvVarDoc] = &[
         used_by: &["zinder-ingest"],
         requirement: Requirement::Optional,
         sensitive: false,
-        description: "Maximum concurrent source segment requests. Defaults to 12.",
+        description: "Maximum concurrent source batch requests. Defaults to 12.",
     },
     EnvVarDoc {
         name: "ZINDER_INGEST__CONSTRUCTION__SOURCE_FETCH_MAX_IN_FLIGHT_BYTES",
@@ -1951,8 +1941,8 @@ const TAIL_DOCS: &[EnvVarDoc] = &[
                       `\"explicit\"`.",
     },
     EnvVarDoc {
-        name: "ZINDER_RETENTION__CHAIN_EVENT_RETENTION_HOURS",
-        toml_path: "retention.chain_event_retention_hours",
+        name: "ZINDER_RETENTION__CHAIN_EVENT_HOURS",
+        toml_path: "retention.chain_event_hours",
         used_by: &["zinder-ingest", "zinder-materializer"],
         requirement: Requirement::Optional,
         sensitive: false,
@@ -1960,8 +1950,8 @@ const TAIL_DOCS: &[EnvVarDoc] = &[
                       Defaults to 168 (7 days). `0` disables eviction.",
     },
     EnvVarDoc {
-        name: "ZINDER_RETENTION__CHAIN_EVENT_RETENTION_CHECK_INTERVAL_MS",
-        toml_path: "retention.chain_event_retention_check_interval_ms",
+        name: "ZINDER_RETENTION__CHAIN_EVENT_CHECK_INTERVAL_MS",
+        toml_path: "retention.chain_event_check_interval_ms",
         used_by: &["zinder-ingest"],
         requirement: Requirement::Optional,
         sensitive: false,
@@ -1975,11 +1965,11 @@ const TAIL_DOCS: &[EnvVarDoc] = &[
         requirement: Requirement::Optional,
         sensitive: false,
         description: "Cursor-at-risk warning lead time in hours. Must be \u{2264} \
-                      `retention.chain_event_retention_hours`. Defaults to 24.",
+                      `retention.chain_event_hours`. Defaults to 24.",
     },
     EnvVarDoc {
-        name: "ZINDER_RETENTION__MEMPOOL_MINED_RETENTION_MINUTES",
-        toml_path: "retention.mempool_mined_retention_minutes",
+        name: "ZINDER_RETENTION__MEMPOOL_MINED_MINUTES",
+        toml_path: "retention.mempool_mined_minutes",
         used_by: &["zinder-ingest"],
         requirement: Requirement::Optional,
         sensitive: false,
@@ -1987,8 +1977,8 @@ const TAIL_DOCS: &[EnvVarDoc] = &[
                       Defaults to 60. `0` disables retention.",
     },
     EnvVarDoc {
-        name: "ZINDER_RETENTION__MEMPOOL_INVALIDATED_RETENTION_HOURS",
-        toml_path: "retention.mempool_invalidated_retention_hours",
+        name: "ZINDER_RETENTION__MEMPOOL_INVALIDATED_HOURS",
+        toml_path: "retention.mempool_invalidated_hours",
         used_by: &["zinder-ingest"],
         requirement: Requirement::Optional,
         sensitive: false,
@@ -1996,8 +1986,8 @@ const TAIL_DOCS: &[EnvVarDoc] = &[
                       Defaults to 24. `0` disables retention.",
     },
     EnvVarDoc {
-        name: "ZINDER_RETENTION__MEMPOOL_EVENT_RETENTION_CHECK_INTERVAL_MS",
-        toml_path: "retention.mempool_event_retention_check_interval_ms",
+        name: "ZINDER_RETENTION__MEMPOOL_EVENT_CHECK_INTERVAL_MS",
+        toml_path: "retention.mempool_event_check_interval_ms",
         used_by: &["zinder-ingest"],
         requirement: Requirement::Optional,
         sensitive: false,
@@ -2005,8 +1995,8 @@ const TAIL_DOCS: &[EnvVarDoc] = &[
                       than zero. Defaults to 30000.",
     },
     EnvVarDoc {
-        name: "ZINDER_RETENTION__MEMPOOL_EVENT_RETENTION_MAX_EVENTS_PER_STEP",
-        toml_path: "retention.mempool_event_retention_max_events_per_step",
+        name: "ZINDER_RETENTION__MEMPOOL_EVENT_MAX_EVENTS_PER_STEP",
+        toml_path: "retention.mempool_event_max_events_per_step",
         used_by: &["zinder-ingest"],
         requirement: Requirement::Optional,
         sensitive: false,
@@ -2014,8 +2004,8 @@ const TAIL_DOCS: &[EnvVarDoc] = &[
                       greater than zero. Defaults to 1024.",
     },
     EnvVarDoc {
-        name: "ZINDER_RETENTION__MEMPOOL_EVENT_RETENTION_MAX_ENCODED_BYTES_PER_STEP",
-        toml_path: "retention.mempool_event_retention_max_encoded_bytes_per_step",
+        name: "ZINDER_RETENTION__MEMPOOL_EVENT_MAX_ENCODED_BYTES_PER_STEP",
+        toml_path: "retention.mempool_event_max_encoded_bytes_per_step",
         used_by: &["zinder-ingest"],
         requirement: Requirement::Optional,
         sensitive: false,
@@ -2095,8 +2085,8 @@ const TAIL_DOCS: &[EnvVarDoc] = &[
                       [Response compression](#response-compression).",
     },
     EnvVarDoc {
-        name: "ZINDER_EXPLORER__TRUST_PROXY_CLIENT_ADDRESS",
-        toml_path: "explorer.trust_proxy_client_address",
+        name: "ZINDER_EXPLORER__TRUST_CLIENT_ADDRESS_HEADER",
+        toml_path: "explorer.trust_client_address_header",
         used_by: &["zinder-explorer"],
         requirement: Requirement::Optional,
         sensitive: false,
@@ -2120,7 +2110,7 @@ const TAIL_DOCS: &[EnvVarDoc] = &[
     EnvVarDoc {
         name: "ZINDER_CIPHERSCAN__LISTEN_ADDR",
         toml_path: "cipherscan.listen_addr",
-        used_by: &["zinder-compat-cipherscan"],
+        used_by: &["zinder-cipherscan"],
         requirement: Requirement::Optional,
         sensitive: false,
         description: "Listen address for the Cipherscan-compatible REST endpoint. Defaults to \
@@ -2130,7 +2120,7 @@ const TAIL_DOCS: &[EnvVarDoc] = &[
     EnvVarDoc {
         name: "ZINDER_CIPHERSCAN__EXPLORER_QUERY_ENDPOINT",
         toml_path: "cipherscan.explorer_query_endpoint",
-        used_by: &["zinder-compat-cipherscan"],
+        used_by: &["zinder-cipherscan"],
         requirement: Requirement::Optional,
         sensitive: false,
         description: "ExplorerQuery gRPC endpoint the adapter reads explorer views from. \
@@ -2139,7 +2129,7 @@ const TAIL_DOCS: &[EnvVarDoc] = &[
     EnvVarDoc {
         name: "ZINDER_CIPHERSCAN__WALLET_QUERY_ENDPOINT",
         toml_path: "cipherscan.wallet_query_endpoint",
-        used_by: &["zinder-compat-cipherscan"],
+        used_by: &["zinder-cipherscan"],
         requirement: Requirement::Optional,
         sensitive: false,
         description: "WalletQuery gRPC endpoint the adapter reads chain and transaction data \
@@ -2148,7 +2138,7 @@ const TAIL_DOCS: &[EnvVarDoc] = &[
     EnvVarDoc {
         name: "ZINDER_CIPHERSCAN__CURRENT_PRICE_ENDPOINT",
         toml_path: "cipherscan.current_price_endpoint",
-        used_by: &["zinder-compat-cipherscan"],
+        used_by: &["zinder-cipherscan"],
         requirement: Requirement::Optional,
         sensitive: false,
         description: "HTTP or HTTPS URL of the external market-price provider queried for the \
@@ -2157,7 +2147,7 @@ const TAIL_DOCS: &[EnvVarDoc] = &[
     EnvVarDoc {
         name: "ZINDER_CIPHERSCAN__HISTORICAL_PRICE_ENDPOINT_TEMPLATE",
         toml_path: "cipherscan.historical_price_endpoint_template",
-        used_by: &["zinder-compat-cipherscan"],
+        used_by: &["zinder-cipherscan"],
         requirement: Requirement::Optional,
         sensitive: false,
         description: "URL template for historical market-price lookups; `{date}` is replaced \
@@ -2166,7 +2156,7 @@ const TAIL_DOCS: &[EnvVarDoc] = &[
     EnvVarDoc {
         name: "ZINDER_CIPHERSCAN__BEARER_TOKEN_PATH",
         toml_path: "cipherscan.bearer_token_path",
-        used_by: &["zinder-compat-cipherscan"],
+        used_by: &["zinder-cipherscan"],
         requirement: Requirement::Optional,
         sensitive: false,
         description: "Path to the shared-secret bearer token the adapter presents to both the ExplorerQuery and WalletQuery endpoints (ADR-0011). Mutually exclusive with `ZINDER_CIPHERSCAN__BEARER_TOKEN`. Unset sends no token.",
@@ -2174,29 +2164,32 @@ const TAIL_DOCS: &[EnvVarDoc] = &[
     EnvVarDoc {
         name: "ZINDER_CIPHERSCAN__BEARER_TOKEN",
         toml_path: "cipherscan.bearer_token",
-        used_by: &["zinder-compat-cipherscan"],
+        used_by: &["zinder-cipherscan"],
         requirement: Requirement::Optional,
         sensitive: true,
         description: "Inline shared-secret bearer token the adapter presents to both the ExplorerQuery and WalletQuery endpoints (ADR-0011). Mutually exclusive with `ZINDER_CIPHERSCAN__BEARER_TOKEN_PATH`. Redacted in `--print-config` and structured logs.",
     },
 ];
 
-const QUERY_TLS_DOCS: &[EnvVarDoc] =
-    &listener_identity_env_var_docs!("ZINDER_QUERY__TLS__", "query.tls.", "zinder-query");
+const QUERY_TLS_DOCS: &[EnvVarDoc] = &listener_identity_env_var_docs!(
+    "ZINDER_WALLET_QUERY__TLS__",
+    "wallet_query.tls.",
+    "zinder-wallet-query"
+);
 const QUERY_CLIENT_CA_DOCS: &[EnvVarDoc] = &[
     listener_tls_env_var_doc!(
-        "ZINDER_QUERY__TLS__",
-        "query.tls.",
-        "zinder-query",
+        "ZINDER_WALLET_QUERY__TLS__",
+        "wallet_query.tls.",
+        "zinder-wallet-query",
         "CLIENT_CA_PATH",
         "client_ca_path",
         false,
         "Path to the PEM CA bundle used to require and verify TLS client certificates. Mutually exclusive with the inline client CA."
     ),
     listener_tls_env_var_doc!(
-        "ZINDER_QUERY__TLS__",
-        "query.tls.",
-        "zinder-query",
+        "ZINDER_WALLET_QUERY__TLS__",
+        "wallet_query.tls.",
+        "zinder-wallet-query",
         "CLIENT_CA_PEM",
         "client_ca_pem",
         true,
@@ -2204,9 +2197,9 @@ const QUERY_CLIENT_CA_DOCS: &[EnvVarDoc] = &[
     ),
 ];
 const COMPAT_TLS_DOCS: &[EnvVarDoc] = &listener_identity_env_var_docs!(
-    "ZINDER_COMPAT__TLS__",
-    "compat.tls.",
-    "zinder-compat-lightwalletd"
+    "ZINDER_LIGHTWALLETD__TLS__",
+    "lightwalletd.tls.",
+    "zinder-lightwalletd"
 );
 const EXPLORER_TLS_DOCS: &[EnvVarDoc] =
     &listener_identity_env_var_docs!("ZINDER_EXPLORER__TLS__", "explorer.tls.", "zinder-explorer");
@@ -2215,11 +2208,7 @@ const POSTGRES_AND_SEGMENT_STORE_DOCS: &[EnvVarDoc] = &[
     EnvVarDoc {
         name: "ZINDER_STORAGE__ENGINE",
         toml_path: "storage.engine",
-        used_by: &[
-            "zinder-ingest",
-            "zinder-compat-lightwalletd",
-            "zinder-explorer",
-        ],
+        used_by: &["zinder-ingest", "zinder-lightwalletd", "zinder-explorer"],
         requirement: Requirement::Optional,
         sensitive: false,
         description: "Canonical storage engine (`rocksdb` default or `postgres`). `postgres` \
@@ -2233,7 +2222,7 @@ const POSTGRES_AND_SEGMENT_STORE_DOCS: &[EnvVarDoc] = &[
     EnvVarDoc {
         name: "ZINDER_STORAGE__POSTGRES__READ_URL",
         toml_path: "storage.postgres.read_url",
-        used_by: &["zinder-compat-lightwalletd", "zinder-explorer"],
+        used_by: &["zinder-lightwalletd", "zinder-explorer"],
         requirement: Requirement::ConditionalOn("storage.engine=postgres"),
         sensitive: true,
         description: "Read-only PostgreSQL connection URL (`postgres://...`) for serving readers. \
@@ -2243,7 +2232,7 @@ const POSTGRES_AND_SEGMENT_STORE_DOCS: &[EnvVarDoc] = &[
     EnvVarDoc {
         name: "ZINDER_STORAGE__POSTGRES__READ_URL_PATH",
         toml_path: "storage.postgres.read_url_path",
-        used_by: &["zinder-compat-lightwalletd", "zinder-explorer"],
+        used_by: &["zinder-lightwalletd", "zinder-explorer"],
         requirement: Requirement::ConditionalOn("storage.engine=postgres"),
         sensitive: false,
         description: "Path to a file containing the read-only PostgreSQL connection URL. Mutually \
@@ -2273,11 +2262,7 @@ const POSTGRES_AND_SEGMENT_STORE_DOCS: &[EnvVarDoc] = &[
     EnvVarDoc {
         name: "ZINDER_STORAGE__POSTGRES__SCHEMA",
         toml_path: "storage.postgres.schema",
-        used_by: &[
-            "zinder-ingest",
-            "zinder-compat-lightwalletd",
-            "zinder-explorer",
-        ],
+        used_by: &["zinder-ingest", "zinder-lightwalletd", "zinder-explorer"],
         requirement: Requirement::Optional,
         sensitive: false,
         description: "PostgreSQL schema name owning the canonical live-tail tables. Defaults to \
@@ -2286,11 +2271,7 @@ const POSTGRES_AND_SEGMENT_STORE_DOCS: &[EnvVarDoc] = &[
     EnvVarDoc {
         name: "ZINDER_STORAGE__POSTGRES__SSL_MODE",
         toml_path: "storage.postgres.ssl_mode",
-        used_by: &[
-            "zinder-ingest",
-            "zinder-compat-lightwalletd",
-            "zinder-explorer",
-        ],
+        used_by: &["zinder-ingest", "zinder-lightwalletd", "zinder-explorer"],
         requirement: Requirement::Optional,
         sensitive: false,
         description: "PostgreSQL TLS verification mode (`disable`, `require`, `verify-ca`, or \
@@ -2299,11 +2280,7 @@ const POSTGRES_AND_SEGMENT_STORE_DOCS: &[EnvVarDoc] = &[
     EnvVarDoc {
         name: "ZINDER_STORAGE__POSTGRES__SSL_ROOT_CERT_PEM",
         toml_path: "storage.postgres.ssl_root_cert_pem",
-        used_by: &[
-            "zinder-ingest",
-            "zinder-compat-lightwalletd",
-            "zinder-explorer",
-        ],
+        used_by: &["zinder-ingest", "zinder-lightwalletd", "zinder-explorer"],
         requirement: Requirement::Optional,
         sensitive: true,
         description: "Inline PEM CA certificate bundle used when verifying PostgreSQL TLS \
@@ -2314,11 +2291,7 @@ const POSTGRES_AND_SEGMENT_STORE_DOCS: &[EnvVarDoc] = &[
     EnvVarDoc {
         name: "ZINDER_STORAGE__POSTGRES__SSL_ROOT_CERT_PATH",
         toml_path: "storage.postgres.ssl_root_cert_path",
-        used_by: &[
-            "zinder-ingest",
-            "zinder-compat-lightwalletd",
-            "zinder-explorer",
-        ],
+        used_by: &["zinder-ingest", "zinder-lightwalletd", "zinder-explorer"],
         requirement: Requirement::Optional,
         sensitive: false,
         description: "Path to a PEM CA certificate bundle used when verifying PostgreSQL TLS \
@@ -2328,11 +2301,7 @@ const POSTGRES_AND_SEGMENT_STORE_DOCS: &[EnvVarDoc] = &[
     EnvVarDoc {
         name: "ZINDER_STORAGE__POSTGRES__MAX_CONNECTIONS",
         toml_path: "storage.postgres.max_connections",
-        used_by: &[
-            "zinder-ingest",
-            "zinder-compat-lightwalletd",
-            "zinder-explorer",
-        ],
+        used_by: &["zinder-ingest", "zinder-lightwalletd", "zinder-explorer"],
         requirement: Requirement::Optional,
         sensitive: false,
         description: "Maximum pooled PostgreSQL connections per process. Must be greater than \
@@ -2341,11 +2310,7 @@ const POSTGRES_AND_SEGMENT_STORE_DOCS: &[EnvVarDoc] = &[
     EnvVarDoc {
         name: "ZINDER_STORAGE__POSTGRES__CONNECT_TIMEOUT_MS",
         toml_path: "storage.postgres.connect_timeout_ms",
-        used_by: &[
-            "zinder-ingest",
-            "zinder-compat-lightwalletd",
-            "zinder-explorer",
-        ],
+        used_by: &["zinder-ingest", "zinder-lightwalletd", "zinder-explorer"],
         requirement: Requirement::Optional,
         sensitive: false,
         description: "PostgreSQL TCP and TLS dial timeout in milliseconds. Defaults to 10000.",
@@ -2353,11 +2318,7 @@ const POSTGRES_AND_SEGMENT_STORE_DOCS: &[EnvVarDoc] = &[
     EnvVarDoc {
         name: "ZINDER_STORAGE__POSTGRES__STATEMENT_TIMEOUT_MS",
         toml_path: "storage.postgres.statement_timeout_ms",
-        used_by: &[
-            "zinder-ingest",
-            "zinder-compat-lightwalletd",
-            "zinder-explorer",
-        ],
+        used_by: &["zinder-ingest", "zinder-lightwalletd", "zinder-explorer"],
         requirement: Requirement::Optional,
         sensitive: false,
         description: "PostgreSQL `SET LOCAL statement_timeout` transaction guard in milliseconds. \
@@ -2366,11 +2327,7 @@ const POSTGRES_AND_SEGMENT_STORE_DOCS: &[EnvVarDoc] = &[
     EnvVarDoc {
         name: "ZINDER_STORAGE__SEGMENT_STORE__BACKEND",
         toml_path: "storage.segment_store.backend",
-        used_by: &[
-            "zinder-ingest",
-            "zinder-compat-lightwalletd",
-            "zinder-explorer",
-        ],
+        used_by: &["zinder-ingest", "zinder-lightwalletd", "zinder-explorer"],
         requirement: Requirement::ConditionalOn("storage.engine=postgres"),
         sensitive: false,
         description: "External settled-segment object store backend (`fs`, `s3`, or read-only \
@@ -2379,11 +2336,7 @@ const POSTGRES_AND_SEGMENT_STORE_DOCS: &[EnvVarDoc] = &[
     EnvVarDoc {
         name: "ZINDER_STORAGE__SEGMENT_STORE__PATH",
         toml_path: "storage.segment_store.path",
-        used_by: &[
-            "zinder-ingest",
-            "zinder-compat-lightwalletd",
-            "zinder-explorer",
-        ],
+        used_by: &["zinder-ingest", "zinder-lightwalletd", "zinder-explorer"],
         requirement: Requirement::ConditionalOn("storage.segment_store.backend=fs"),
         sensitive: false,
         description: "Local filesystem directory storing immutable settled segments when \
@@ -2392,7 +2345,7 @@ const POSTGRES_AND_SEGMENT_STORE_DOCS: &[EnvVarDoc] = &[
     EnvVarDoc {
         name: "ZINDER_STORAGE__SEGMENT_STORE__PUBLIC_BASE_URL",
         toml_path: "storage.segment_store.public_base_url",
-        used_by: &["zinder-compat-lightwalletd", "zinder-explorer"],
+        used_by: &["zinder-lightwalletd", "zinder-explorer"],
         requirement: Requirement::ConditionalOn("storage.segment_store.backend=http"),
         sensitive: true,
         description: "Read-only HTTP/HTTPS base URL used by byte-range readers when \
@@ -2402,11 +2355,7 @@ const POSTGRES_AND_SEGMENT_STORE_DOCS: &[EnvVarDoc] = &[
     EnvVarDoc {
         name: "ZINDER_STORAGE__SEGMENT_STORE__ENDPOINT",
         toml_path: "storage.segment_store.endpoint",
-        used_by: &[
-            "zinder-ingest",
-            "zinder-compat-lightwalletd",
-            "zinder-explorer",
-        ],
+        used_by: &["zinder-ingest", "zinder-lightwalletd", "zinder-explorer"],
         requirement: Requirement::ConditionalOn("storage.segment_store.backend=s3"),
         sensitive: true,
         description: "S3 or Cloudflare R2 API endpoint URL when `storage.segment_store.backend=s3`. \
@@ -2415,11 +2364,7 @@ const POSTGRES_AND_SEGMENT_STORE_DOCS: &[EnvVarDoc] = &[
     EnvVarDoc {
         name: "ZINDER_STORAGE__SEGMENT_STORE__BUCKET",
         toml_path: "storage.segment_store.bucket",
-        used_by: &[
-            "zinder-ingest",
-            "zinder-compat-lightwalletd",
-            "zinder-explorer",
-        ],
+        used_by: &["zinder-ingest", "zinder-lightwalletd", "zinder-explorer"],
         requirement: Requirement::ConditionalOn("storage.segment_store.backend=s3"),
         sensitive: false,
         description: "S3 or Cloudflare R2 bucket name storing immutable settled segments when \
@@ -2428,11 +2373,7 @@ const POSTGRES_AND_SEGMENT_STORE_DOCS: &[EnvVarDoc] = &[
     EnvVarDoc {
         name: "ZINDER_STORAGE__SEGMENT_STORE__REGION",
         toml_path: "storage.segment_store.region",
-        used_by: &[
-            "zinder-ingest",
-            "zinder-compat-lightwalletd",
-            "zinder-explorer",
-        ],
+        used_by: &["zinder-ingest", "zinder-lightwalletd", "zinder-explorer"],
         requirement: Requirement::Optional,
         sensitive: false,
         description: "AWS SigV4 signing region when `storage.segment_store.backend=s3`. Defaults \
@@ -2441,11 +2382,7 @@ const POSTGRES_AND_SEGMENT_STORE_DOCS: &[EnvVarDoc] = &[
     EnvVarDoc {
         name: "ZINDER_STORAGE__SEGMENT_STORE__PREFIX",
         toml_path: "storage.segment_store.prefix",
-        used_by: &[
-            "zinder-ingest",
-            "zinder-compat-lightwalletd",
-            "zinder-explorer",
-        ],
+        used_by: &["zinder-ingest", "zinder-lightwalletd", "zinder-explorer"],
         requirement: Requirement::Optional,
         sensitive: false,
         description: "Optional object key prefix prepended under `storage.segment_store.bucket` or \
@@ -2454,11 +2391,7 @@ const POSTGRES_AND_SEGMENT_STORE_DOCS: &[EnvVarDoc] = &[
     EnvVarDoc {
         name: "ZINDER_STORAGE__SEGMENT_STORE__ADDRESSING_STYLE",
         toml_path: "storage.segment_store.addressing_style",
-        used_by: &[
-            "zinder-ingest",
-            "zinder-compat-lightwalletd",
-            "zinder-explorer",
-        ],
+        used_by: &["zinder-ingest", "zinder-lightwalletd", "zinder-explorer"],
         requirement: Requirement::Optional,
         sensitive: false,
         description: "S3 request URL addressing style (`path` default or `virtual-hosted`) when \
@@ -2467,11 +2400,7 @@ const POSTGRES_AND_SEGMENT_STORE_DOCS: &[EnvVarDoc] = &[
     EnvVarDoc {
         name: "ZINDER_STORAGE__SEGMENT_STORE__ACCESS_KEY_ID",
         toml_path: "storage.segment_store.access_key_id",
-        used_by: &[
-            "zinder-ingest",
-            "zinder-compat-lightwalletd",
-            "zinder-explorer",
-        ],
+        used_by: &["zinder-ingest", "zinder-lightwalletd", "zinder-explorer"],
         requirement: Requirement::ConditionalOn("storage.segment_store.backend=s3"),
         sensitive: true,
         description: "Inline S3 or Cloudflare R2 access key ID when \
@@ -2482,11 +2411,7 @@ const POSTGRES_AND_SEGMENT_STORE_DOCS: &[EnvVarDoc] = &[
     EnvVarDoc {
         name: "ZINDER_STORAGE__SEGMENT_STORE__ACCESS_KEY_ID_PATH",
         toml_path: "storage.segment_store.access_key_id_path",
-        used_by: &[
-            "zinder-ingest",
-            "zinder-compat-lightwalletd",
-            "zinder-explorer",
-        ],
+        used_by: &["zinder-ingest", "zinder-lightwalletd", "zinder-explorer"],
         requirement: Requirement::ConditionalOn("storage.segment_store.backend=s3"),
         sensitive: false,
         description: "Path to a file containing the S3 or Cloudflare R2 access key ID. Mutually \
@@ -2495,11 +2420,7 @@ const POSTGRES_AND_SEGMENT_STORE_DOCS: &[EnvVarDoc] = &[
     EnvVarDoc {
         name: "ZINDER_STORAGE__SEGMENT_STORE__SECRET_ACCESS_KEY",
         toml_path: "storage.segment_store.secret_access_key",
-        used_by: &[
-            "zinder-ingest",
-            "zinder-compat-lightwalletd",
-            "zinder-explorer",
-        ],
+        used_by: &["zinder-ingest", "zinder-lightwalletd", "zinder-explorer"],
         requirement: Requirement::ConditionalOn("storage.segment_store.backend=s3"),
         sensitive: true,
         description: "Inline S3 or Cloudflare R2 secret access key when \
@@ -2510,11 +2431,7 @@ const POSTGRES_AND_SEGMENT_STORE_DOCS: &[EnvVarDoc] = &[
     EnvVarDoc {
         name: "ZINDER_STORAGE__SEGMENT_STORE__SECRET_ACCESS_KEY_PATH",
         toml_path: "storage.segment_store.secret_access_key_path",
-        used_by: &[
-            "zinder-ingest",
-            "zinder-compat-lightwalletd",
-            "zinder-explorer",
-        ],
+        used_by: &["zinder-ingest", "zinder-lightwalletd", "zinder-explorer"],
         requirement: Requirement::ConditionalOn("storage.segment_store.backend=s3"),
         sensitive: false,
         description: "Path to a file containing the S3 or Cloudflare R2 secret access key. \
@@ -2523,11 +2440,7 @@ const POSTGRES_AND_SEGMENT_STORE_DOCS: &[EnvVarDoc] = &[
     EnvVarDoc {
         name: "ZINDER_STORAGE__SEGMENT_STORE__REQUEST_TIMEOUT_MS",
         toml_path: "storage.segment_store.request_timeout_ms",
-        used_by: &[
-            "zinder-ingest",
-            "zinder-compat-lightwalletd",
-            "zinder-explorer",
-        ],
+        used_by: &["zinder-ingest", "zinder-lightwalletd", "zinder-explorer"],
         requirement: Requirement::Optional,
         sensitive: false,
         description: "Per-attempt HTTP request timeout in milliseconds when fetching or \
@@ -2663,11 +2576,11 @@ mod tests {
             "ZINDER_NODE__AUTH__METHOD",
             "ZINDER_NODE__AUTH__USERNAME",
             "ZINDER_NODE__AUTH__PASSWORD",
-            "ZINDER_NODE__AUTH__PATH",
+            "ZINDER_NODE__AUTH__COOKIE_PATH",
             "ZINDER_NODE__AUTH__COOKIE",
-            "ZINDER_NODE__REQUEST_TIMEOUT_SECS",
+            "ZINDER_NODE__REQUEST_TIMEOUT_SECONDS",
             "ZINDER_NODE__MAX_RESPONSE_BYTES",
-            "ZINDER_NODE__BROADCAST_TIMEOUT_SECS",
+            "ZINDER_NODE__BROADCAST_TIMEOUT_SECONDS",
             "ZINDER_OPS__LISTEN_ADDR",
             "ZINDER_SECURITY__ALLOW_PUBLIC_BIND",
             "ZINDER_INGEST_CONTROL__ADDR",
@@ -2697,8 +2610,8 @@ mod tests {
         for name in shared_names {
             assert!(ENVIRONMENT_VARIABLES.iter().any(|env_var| {
                 env_var.name == name
-                    && env_var.used_by.contains(&"zinder-query")
-                    && env_var.used_by.contains(&"zinder-compat-lightwalletd")
+                    && env_var.used_by.contains(&"zinder-wallet-query")
+                    && env_var.used_by.contains(&"zinder-lightwalletd")
             }));
         }
     }
@@ -2714,32 +2627,32 @@ mod tests {
     #[test]
     fn wallet_query_documents_its_own_settings() {
         assert_eq!(
-            documented_with_prefix("ZINDER_QUERY__"),
+            documented_with_prefix("ZINDER_WALLET_QUERY__"),
             [
-                "ZINDER_QUERY__LISTEN_ADDR",
-                "ZINDER_QUERY__GRPC_WEB",
-                "ZINDER_QUERY__CORS_ORIGINS",
-                "ZINDER_QUERY__RESPONSE_COMPRESSION",
-                "ZINDER_QUERY__REORG_WINDOW_BLOCKS",
-                "ZINDER_QUERY__PAIR_CONVERGENCE_ATTEMPTS",
-                "ZINDER_QUERY__EPOCH_PIN_RETENTION_SECONDS",
-                "ZINDER_QUERY__TREE_STATE_REPLAY_WAIT_MS",
-                "ZINDER_QUERY__TREE_STATE_REPLAY_WAITERS_PER_SLOT",
-                "ZINDER_QUERY__FORWARDED_READ_MAX_CONCURRENT",
-                "ZINDER_QUERY__FORWARDED_READ_WAIT_MS",
-                "ZINDER_QUERY__FORWARDED_READ_WAITERS_PER_SLOT",
-                "ZINDER_QUERY__FORWARDED_TRANSACTION_CACHE_BYTES",
-                "ZINDER_QUERY__PROXY_PROTOCOL_TRUSTED_CIDRS",
-                "ZINDER_QUERY__RANGE_ADMISSION__MAX_STREAMS_PER_CLIENT",
-                "ZINDER_QUERY__RANGE_ADMISSION__CLIENT_KEY",
-                "ZINDER_QUERY__RANGE_ADMISSION__MAX_SCHEDULING_DELAY_MS",
-                "ZINDER_QUERY__TRUST_PROXY_CLIENT_ADDRESS",
-                "ZINDER_QUERY__TLS__CERT_PATH",
-                "ZINDER_QUERY__TLS__CERT_PEM",
-                "ZINDER_QUERY__TLS__KEY_PATH",
-                "ZINDER_QUERY__TLS__KEY_PEM",
-                "ZINDER_QUERY__TLS__CLIENT_CA_PATH",
-                "ZINDER_QUERY__TLS__CLIENT_CA_PEM",
+                "ZINDER_WALLET_QUERY__LISTEN_ADDR",
+                "ZINDER_WALLET_QUERY__GRPC_WEB",
+                "ZINDER_WALLET_QUERY__CORS_ORIGINS",
+                "ZINDER_WALLET_QUERY__RESPONSE_COMPRESSION",
+                "ZINDER_WALLET_QUERY__REORG_WINDOW_BLOCKS",
+                "ZINDER_WALLET_QUERY__PAIR_CONVERGENCE_ATTEMPTS",
+                "ZINDER_WALLET_QUERY__EPOCH_PIN_RETENTION_SECONDS",
+                "ZINDER_WALLET_QUERY__TREE_STATE_REPLAY_WAIT_MS",
+                "ZINDER_WALLET_QUERY__TREE_STATE_REPLAY_WAITERS_PER_SLOT",
+                "ZINDER_WALLET_QUERY__FORWARDED_READ_MAX_CONCURRENT",
+                "ZINDER_WALLET_QUERY__FORWARDED_READ_WAIT_MS",
+                "ZINDER_WALLET_QUERY__FORWARDED_READ_WAITERS_PER_SLOT",
+                "ZINDER_WALLET_QUERY__FORWARDED_TRANSACTION_CACHE_BYTES",
+                "ZINDER_WALLET_QUERY__PROXY_PROTOCOL_TRUSTED_CIDRS",
+                "ZINDER_WALLET_QUERY__RANGE_ADMISSION__MAX_STREAMS_PER_CLIENT",
+                "ZINDER_WALLET_QUERY__RANGE_ADMISSION__CLIENT_KEY",
+                "ZINDER_WALLET_QUERY__RANGE_ADMISSION__MAX_SCHEDULING_DELAY_MS",
+                "ZINDER_WALLET_QUERY__TRUST_CLIENT_ADDRESS_HEADER",
+                "ZINDER_WALLET_QUERY__TLS__CERT_PATH",
+                "ZINDER_WALLET_QUERY__TLS__CERT_PEM",
+                "ZINDER_WALLET_QUERY__TLS__KEY_PATH",
+                "ZINDER_WALLET_QUERY__TLS__KEY_PEM",
+                "ZINDER_WALLET_QUERY__TLS__CLIENT_CA_PATH",
+                "ZINDER_WALLET_QUERY__TLS__CLIENT_CA_PEM",
             ]
         );
     }
@@ -2747,46 +2660,45 @@ mod tests {
     #[test]
     fn lightwalletd_compatibility_documents_its_own_settings() {
         assert_eq!(
-            documented_with_prefix("ZINDER_COMPAT__"),
+            documented_with_prefix("ZINDER_LIGHTWALLETD__"),
             [
-                "ZINDER_COMPAT__LISTEN_ADDR",
-                "ZINDER_COMPAT__GRPC_CLOSE_TIMEOUT_MS",
-                "ZINDER_COMPAT__GRPC_DRAIN_TIMEOUT_MS",
-                "ZINDER_COMPAT__GRPC_WEB",
-                "ZINDER_COMPAT__CORS_ORIGINS",
-                "ZINDER_COMPAT__RESPONSE_COMPRESSION",
-                "ZINDER_COMPAT__PUBLIC_STATUS",
-                "ZINDER_COMPAT__GRPC_REFLECTION",
-                "ZINDER_COMPAT__SERVING",
-                "ZINDER_COMPAT__REORG_WINDOW_BLOCKS",
-                "ZINDER_COMPAT__PAIR_CONVERGENCE_ATTEMPTS",
-                "ZINDER_COMPAT__MAX_CONCURRENT_BLOCK_RANGE_STREAMS",
-                "ZINDER_COMPAT__TREE_STATE_REPLAY_WAIT_MS",
-                "ZINDER_COMPAT__TREE_STATE_REPLAY_WAITERS_PER_SLOT",
-                "ZINDER_COMPAT__FORWARDED_READ_MAX_CONCURRENT",
-                "ZINDER_COMPAT__FORWARDED_READ_WAIT_MS",
-                "ZINDER_COMPAT__FORWARDED_READ_WAITERS_PER_SLOT",
-                "ZINDER_COMPAT__FORWARDED_TRANSACTION_CACHE_BYTES",
-                "ZINDER_COMPAT__FORWARDED_UTXO_RESPONSE_MAX_CONCURRENT",
-                "ZINDER_COMPAT__FORWARDED_UTXO_RESPONSE_MAX_WAITERS",
-                "ZINDER_COMPAT__FORWARDED_HISTORY_STREAM_MAX_CONCURRENT",
-                "ZINDER_COMPAT__FORWARDED_HISTORY_STREAM_MAX_WAITERS",
-                "ZINDER_COMPAT__STALE_TIP_LIMIT_MS",
-                "ZINDER_COMPAT__TIP_WAIT_MS",
-                "ZINDER_COMPAT__TIP_WAIT_MAX_BLOCKS",
-                "ZINDER_COMPAT__TIP_WAIT_MAX_WAITERS",
-                "ZINDER_COMPAT__DONATION_ADDRESS",
-                "ZINDER_COMPAT__PING_VERY_INSECURE",
-                "ZINDER_COMPAT__PROXY_PROTOCOL_TRUSTED_CIDRS",
-                "ZINDER_COMPAT__RANGE_ADMISSION__MAX_STREAMS_PER_CLIENT",
-                "ZINDER_COMPAT__RANGE_ADMISSION__CLIENT_KEY",
-                "ZINDER_COMPAT__RANGE_ADMISSION__MAX_SCHEDULING_DELAY_MS",
-                "ZINDER_COMPAT__RANGE_ADMISSION__TRUSTED_AGGREGATOR_CIDRS",
-                "ZINDER_COMPAT__TRUST_PROXY_CLIENT_ADDRESS",
-                "ZINDER_COMPAT__TLS__CERT_PATH",
-                "ZINDER_COMPAT__TLS__CERT_PEM",
-                "ZINDER_COMPAT__TLS__KEY_PATH",
-                "ZINDER_COMPAT__TLS__KEY_PEM",
+                "ZINDER_LIGHTWALLETD__LISTEN_ADDR",
+                "ZINDER_LIGHTWALLETD__GRPC_CLOSE_TIMEOUT_MS",
+                "ZINDER_LIGHTWALLETD__GRPC_DRAIN_TIMEOUT_MS",
+                "ZINDER_LIGHTWALLETD__GRPC_WEB",
+                "ZINDER_LIGHTWALLETD__CORS_ORIGINS",
+                "ZINDER_LIGHTWALLETD__RESPONSE_COMPRESSION",
+                "ZINDER_LIGHTWALLETD__PUBLIC_STATUS",
+                "ZINDER_LIGHTWALLETD__GRPC_REFLECTION",
+                "ZINDER_LIGHTWALLETD__REORG_WINDOW_BLOCKS",
+                "ZINDER_LIGHTWALLETD__PAIR_CONVERGENCE_ATTEMPTS",
+                "ZINDER_LIGHTWALLETD__MAX_CONCURRENT_BLOCK_RANGE_STREAMS",
+                "ZINDER_LIGHTWALLETD__TREE_STATE_REPLAY_WAIT_MS",
+                "ZINDER_LIGHTWALLETD__TREE_STATE_REPLAY_WAITERS_PER_SLOT",
+                "ZINDER_LIGHTWALLETD__FORWARDED_READ_MAX_CONCURRENT",
+                "ZINDER_LIGHTWALLETD__FORWARDED_READ_WAIT_MS",
+                "ZINDER_LIGHTWALLETD__FORWARDED_READ_WAITERS_PER_SLOT",
+                "ZINDER_LIGHTWALLETD__FORWARDED_TRANSACTION_CACHE_BYTES",
+                "ZINDER_LIGHTWALLETD__FORWARDED_UTXO_RESPONSE_MAX_CONCURRENT",
+                "ZINDER_LIGHTWALLETD__FORWARDED_UTXO_RESPONSE_MAX_WAITERS",
+                "ZINDER_LIGHTWALLETD__FORWARDED_HISTORY_STREAM_MAX_CONCURRENT",
+                "ZINDER_LIGHTWALLETD__FORWARDED_HISTORY_STREAM_MAX_WAITERS",
+                "ZINDER_LIGHTWALLETD__STALE_TIP_LIMIT_MS",
+                "ZINDER_LIGHTWALLETD__TIP_WAIT_MS",
+                "ZINDER_LIGHTWALLETD__TIP_WAIT_MAX_BLOCKS",
+                "ZINDER_LIGHTWALLETD__TIP_WAIT_MAX_WAITERS",
+                "ZINDER_LIGHTWALLETD__DONATION_ADDRESS",
+                "ZINDER_LIGHTWALLETD__PING_VERY_INSECURE",
+                "ZINDER_LIGHTWALLETD__PROXY_PROTOCOL_TRUSTED_CIDRS",
+                "ZINDER_LIGHTWALLETD__RANGE_ADMISSION__MAX_STREAMS_PER_CLIENT",
+                "ZINDER_LIGHTWALLETD__RANGE_ADMISSION__CLIENT_KEY",
+                "ZINDER_LIGHTWALLETD__RANGE_ADMISSION__MAX_SCHEDULING_DELAY_MS",
+                "ZINDER_LIGHTWALLETD__RANGE_ADMISSION__TRUSTED_AGGREGATOR_CIDRS",
+                "ZINDER_LIGHTWALLETD__TRUST_CLIENT_ADDRESS_HEADER",
+                "ZINDER_LIGHTWALLETD__TLS__CERT_PATH",
+                "ZINDER_LIGHTWALLETD__TLS__CERT_PEM",
+                "ZINDER_LIGHTWALLETD__TLS__KEY_PATH",
+                "ZINDER_LIGHTWALLETD__TLS__KEY_PEM",
             ]
         );
     }

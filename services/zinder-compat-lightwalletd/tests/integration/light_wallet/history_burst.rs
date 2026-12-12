@@ -9,12 +9,12 @@ use tokio::{net::TcpListener, sync::Barrier, task::JoinSet};
 use tonic::{Status, transport::Channel};
 use zinder_core::Network;
 use zinder_proto::compat::lightwalletd::compact_tx_streamer_client::CompactTxStreamerClient;
-use zinder_query::{ForwardedReadConfig, ForwardedReadKind, ForwardedReadLimit};
 use zinder_runtime::{
     ClientAddressSource, DEFAULT_GRPC_RECEIVE_TIMEOUT, DEFAULT_GRPC_SEND_STALL_TIMEOUT,
     GrpcReceiveLimits, public_grpc_server_with,
 };
 use zinder_testkit::{ChainFixture, RpcReply, method};
+use zinder_wallet_query::{ForwardedReadConfig, ForwardedReadKind, ForwardedReadLimit};
 
 use super::{
     Fixture, history_request, one_upgrade_per_height,
