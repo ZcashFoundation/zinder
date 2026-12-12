@@ -1,7 +1,0 @@
-kind: fixed
-body: 'After snapshot certification, the streaming mempool source retries a missing `ADDED` transaction up to four times with 1.875 seconds of scheduled delays, excluding RPC and queue time. The `zinder_mempool_hydration_failures_total{reason="not_found"}` counter counts exhausted retries and immediate misses during resnapshots, before certification, or when all 256 retry slots are occupied.'
-time: 2026-12-12T00:52:34Z
-custom:
-    Bump: patch
-    PR: "1100"
-    Upgrade: compatible
