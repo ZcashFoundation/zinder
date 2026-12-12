@@ -255,8 +255,12 @@ zinder migrate verify --data-dir /var/lib/zinder
 
 Restart only after verification succeeds. If interrupted, rerun `apply` or
 use `abort` before publication. Keep the active pointer and its sibling
-directories together. For rollback across a raised compatibility floor,
-restore the pre-upgrade backup with the matching binary. Run `prune` offline
+directories together. Never remove `.zinder-superseded` from a retained
+generation in place. To roll back across a raised compatibility floor,
+restore the pre-upgrade backup or copy the retained database and segments
+to a fresh path without the retirement marker or active-set pointer. Verify
+the restored copy with the matching binary before starting writers.
+Run `prune` offline
 after accepting the new generation. If a reader holds a retired generation,
 stop that reader and retry. [Migration commands](../reference/configuration.md#storage-migrations)
 describe each operation.
