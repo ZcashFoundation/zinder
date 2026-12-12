@@ -1,5 +1,5 @@
 kind: removed
-body: The published Rust SDK no longer exposes canonical block facts, replay codecs, LtHash16, UTXO commitments, or the private writer-fence encoder. Existing stores require no rebuild for this change.
+body: The published Rust SDK no longer exposes canonical block facts, replay codecs, LtHash16, UTXO commitments, the private writer-fence encoder, `zinder_core::wire::derive_lightwalletd_compact_fee`, the UTXO commitment element encoders, or the stored transaction-version helpers; these now live in the unpublished `zinder-canonical` crate. `UnsupportedSection::id()` returns a section's numeric code. Existing stores require no rebuild for this change.
 time: 2026-12-12T05:34:19.977504055Z
 custom:
     Bump: major

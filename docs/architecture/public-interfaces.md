@@ -324,8 +324,10 @@ These rules apply at every protocol boundary.
 - Protobuf bytes are checked for exact length before they become typed hashes,
   outpoints, or commitments.
 - Wire translations of an identifier live in one place:
-  `crates/zinder-core/src/wire/` for pure domain encodings and
-  `crates/zinder-proto/src/wire/` for proto enum mappings. To add a wire
+  `crates/zinder-core/src/wire/` for pure domain encodings,
+  `crates/zinder-proto/src/wire/` for proto enum mappings, and
+  `crates/zinder-canonical/src/wire/` for canonical storage encodings that
+  the published SDK does not expose. To add a wire
   field, find or add the function for that concept there and call it from the
   boundary. Inline `transaction_id.as_bytes()`, inline
   `format!("{:08x}", ...)`, hard-coded capability strings, and duplicate
