@@ -145,7 +145,7 @@ pub mod readiness_cause_detail {
 #[allow(clippy::all)]
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct DerivedStoreRebuildingDetail {
-    /// "wallet" for wallet projection or "view:<consumer>" for one Explorer view.
+    /// `wallet` for wallet projection or `view:<consumer>` for one Explorer view.
     #[prost(string, tag = "1")]
     pub store: ::prost::alloc::string::String,
     /// Last block applied by the rebuild, once a replay page has committed.

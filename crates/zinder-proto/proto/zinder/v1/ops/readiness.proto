@@ -173,7 +173,7 @@ message ReadinessCauseDetail {
 
 // Detail for READINESS_CAUSE_DERIVED_STORE_REBUILDING.
 message DerivedStoreRebuildingDetail {
-  // "wallet" for wallet projection or "view:<consumer>" for one Explorer view.
+  // `wallet` for wallet projection or `view:<consumer>` for one Explorer view.
   string store = 1;
   // Last block applied by the rebuild, once a replay page has committed.
   optional uint32 applied_height = 2;
