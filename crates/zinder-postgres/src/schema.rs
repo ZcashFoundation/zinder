@@ -314,6 +314,8 @@ pub async fn check_runtime_role(config: PostgresPoolConfig) -> Result<(), Postgr
                  WHERE (r.rolname IN (session_user, current_user)
                         OR pg_has_role(session_user, r.oid, 'SET'))
                    AND (r.rolcreatedb OR r.rolcreaterole OR r.rolsuper
+                        OR EXISTS (SELECT FROM pg_auth_members m
+                                   WHERE m.member = r.oid AND m.admin_option)
                         OR has_database_privilege(r.oid, current_database(), 'CREATE,TEMP')
                         OR EXISTS (SELECT FROM pg_namespace n
                                    WHERE has_schema_privilege(r.oid, n.oid, 'CREATE'))
