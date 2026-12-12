@@ -22,6 +22,7 @@ use super::{
     CanonicalSequenceCheckpoint, CanonicalStoreBuildState, CanonicalStoreError,
     CanonicalStoreReadyEvidence, CanonicalStoreRequirements, ConstructionTreeStateCheckpointPolicy,
     activation_schedule::CanonicalActivationSchedule,
+    admission_timing::{AdmissionPhase, AdmissionPhaseTimer},
     block_replay::{
         CanonicalReplayRangeScan, CanonicalReplayScan, read_replay_facts_at_with_cache,
         visit_replay_facts_at_heights_with_cache,
@@ -41,9 +42,11 @@ use super::{
         canonical_column_family_descriptors, read_admitted_schedule, validate_open_store_control,
     },
     settled_segments::{
+        SettledSegmentsError, VerifiedDir,
         cache::SettledSegmentReaderCache,
         layout::SettledSegmentIndexEntry,
         store_access::{self, SegmentStoreContext},
+        verification_record::PayloadVouchers,
     },
     stored_set::{CANONICAL_DATA_COLUMN_FAMILIES, validate_exact_column_families},
 };
@@ -154,7 +157,7 @@ impl RocksDbCanonicalSecondary {
         expected_reorg_policy: super::CanonicalReorgPolicy,
         resources: impl Into<RocksDbOpenResources>,
     ) -> Result<Self, CanonicalStoreError> {
-        let secondary = Self::open_ready_with_expectation(
+        let (secondary, admission) = Self::open_ready_with_expectation(
             primary_path.as_ref(),
             secondary_path.as_ref(),
             &CanonicalStoreAdmissionExpectation::from_activations(
@@ -165,7 +168,7 @@ impl RocksDbCanonicalSecondary {
             &resources.into(),
             canonical_column_family_descriptors,
         )?;
-        secondary.record_settled_corpus_admission(StoreRole::CanonicalSecondary);
+        secondary.record_admission(StoreRole::CanonicalSecondary, &admission);
         Ok(secondary)
     }
 
@@ -185,7 +188,7 @@ impl RocksDbCanonicalSecondary {
         expected_reorg_policy: super::CanonicalReorgPolicy,
         resources: impl Into<RocksDbOpenResources>,
     ) -> Result<Self, CanonicalStoreError> {
-        let secondary = Self::open_ready_with_expectation(
+        let (secondary, admission) = Self::open_ready_with_expectation(
             primary_path.as_ref(),
             secondary_path.as_ref(),
             &CanonicalStoreAdmissionExpectation::adopting_writer_schedule(
@@ -196,7 +199,7 @@ impl RocksDbCanonicalSecondary {
             &resources.into(),
             canonical_column_family_descriptors,
         )?;
-        secondary.record_settled_corpus_admission(StoreRole::CanonicalSecondary);
+        secondary.record_admission(StoreRole::CanonicalSecondary, &admission);
         Ok(secondary)
     }
 
@@ -206,7 +209,7 @@ impl RocksDbCanonicalSecondary {
         expectation: &CanonicalStoreAdmissionExpectation,
         resources: &RocksDbOpenResources,
         column_families: fn(&Cache, RocksDbResourceBudget) -> Vec<ColumnFamilyDescriptor>,
-    ) -> Result<Self, CanonicalStoreError> {
+    ) -> Result<(Self, AdmissionPhaseTimer), CanonicalStoreError> {
         resources
             .validate()
             .map_err(|reason| CanonicalStoreError::InvalidResourceBudget { reason })?;
@@ -235,10 +238,11 @@ impl RocksDbCanonicalSecondary {
                 column_families,
                 recovery_directory: None,
             };
-            let reader = Self::attach(settings, expectation)?;
+            let mut admission = AdmissionPhaseTimer::start();
+            let reader = Self::attach(settings, expectation, &mut admission)?;
             #[cfg(test)]
             super::migration::during_open(root)?;
-            Ok(reader)
+            Ok((reader, admission))
         })
     }
 
@@ -249,6 +253,7 @@ impl RocksDbCanonicalSecondary {
     fn attach(
         settings: SecondaryOpenSettings,
         expectation: &CanonicalStoreAdmissionExpectation,
+        admission: &mut AdmissionPhaseTimer,
     ) -> Result<Self, CanonicalStoreError> {
         let primary_path = &settings.primary_path;
         require_exact_primary_column_family_metadata(primary_path)?;
@@ -271,6 +276,7 @@ impl RocksDbCanonicalSecondary {
                 operation: "initial canonical secondary catch-up",
                 source,
             })?;
+        admission.mark(AdmissionPhase::Open);
         let opened_control =
             validate_open_store_control(&bounded_open.db, primary_path, expectation)?;
         validate_mempool_lifecycle_admission(
@@ -293,6 +299,7 @@ impl RocksDbCanonicalSecondary {
             .admitted_stored_set(manifest_details.subtree_root_coverage);
         expectation.validate_reader_requirements(primary_path, stored_set)?;
         let reorg_policy = opened_control.effective_reorg_policy();
+        admission.mark(AdmissionPhase::Control);
         let sealed_segments = store_access::read_all_settled_segment_entries(&bounded_open.db)?;
         let expected_modules = store_access::segment_modules_for_stored_set(stored_set);
         for entry in &sealed_segments {
@@ -310,6 +317,8 @@ impl RocksDbCanonicalSecondary {
         }
         let segment_cache =
             SettledSegmentReaderCache::with_admitted_corpus(primary_path, &sealed_segments)?;
+        segment_cache.replace_payload_vouchers(recorded_payload_vouchers(primary_path));
+        admission.mark(AdmissionPhase::SettledSegments);
         let ctx = SegmentStoreContext {
             db: &bounded_open.db,
             segment_cache: Some(&segment_cache),
@@ -321,9 +330,11 @@ impl RocksDbCanonicalSecondary {
             reorg_policy,
             &ready_evidence,
         )?;
+        admission.mark(AdmissionPhase::ReadyPublication);
         let activation_schedule =
             read_admitted_schedule(&bounded_open.db, primary_path, &opened_control)?;
-        Ok(Self {
+        admission.mark(AdmissionPhase::Control);
+        let secondary = Self {
             bounded_open,
             open_settings: Box::new(settings),
             // An opening table is checked only at open. Catch-ups
@@ -350,7 +361,8 @@ impl RocksDbCanonicalSecondary {
                 live_tail: Some(live_tail_cache_for(&ready_evidence)),
             }),
             sealed_segments,
-        })
+        };
+        Ok(secondary)
     }
 
     /// Reopens a live follower after an admitted replay height was missing.
@@ -408,7 +420,7 @@ impl RocksDbCanonicalSecondary {
                 path: self.open_settings.secondary_path.clone(),
                 source,
             })?;
-        let mut fresh = Self::open_ready_with_expectation(
+        let (mut fresh, mut admission) = Self::open_ready_with_expectation(
             &self.open_settings.root,
             directory.path(),
             &self.expectation,
@@ -424,11 +436,13 @@ impl RocksDbCanonicalSecondary {
                 "reopened secondary did not reach the READY fence observed during replay",
             ));
         }
+        admission.mark(AdmissionPhase::ReadyPublication);
         fresh
             .open_settings
             .secondary_path
             .clone_from(&self.open_settings.secondary_path);
         fresh.open_settings.recovery_directory = Some(directory);
+        admission.record(role, fresh.sealed_segments.len());
         fresh
             .read_caches
             .settled
@@ -728,6 +742,9 @@ impl RocksDbCanonicalSecondary {
         self.ready_evidence = ready_evidence;
         if let Some((entries, growth)) = updated_sealed_segments.zip(corpus_growth) {
             self.read_caches.settled.admit_corpus_growth(growth, role);
+            self.read_caches
+                .settled
+                .replace_payload_vouchers(recorded_payload_vouchers(self.primary_path()));
             self.sealed_segments = entries;
         }
         self.activation_schedule = activation_schedule;
@@ -906,7 +923,8 @@ impl RocksDbCanonicalSecondary {
         Ok(())
     }
 
-    pub(super) fn record_settled_corpus_admission(&self, role: StoreRole) {
+    pub(super) fn record_admission(&self, role: StoreRole, admission: &AdmissionPhaseTimer) {
+        admission.record(role, self.sealed_segments.len());
         self.read_caches.settled.record_corpus_admission(role);
     }
 
@@ -1159,4 +1177,41 @@ fn require_exact_primary_column_family_metadata(
     })?;
     super::rocksdb::admit_header(&probe.db)?;
     validate_exact_column_families(primary_path, &mut observed)
+}
+
+/// `RocksDB` file in the primary directory that holds its database identity.
+const ROCKSDB_IDENTITY_FILE_NAME: &str = "IDENTITY";
+const MAX_ROCKSDB_IDENTITY_BYTES: usize = 4 * 1024;
+
+/// The payload vouchers of the primary's verification record, or none when
+/// the database identity the record is bound to cannot be read.
+fn recorded_payload_vouchers(primary_path: &Path) -> PayloadVouchers {
+    match read_primary_database_identity(primary_path) {
+        Ok(database_identity) => PayloadVouchers::recorded(primary_path, &database_identity),
+        Err(error) => {
+            tracing::warn!(
+                target: "zinder::store",
+                event = "segment_verification_record_ignored",
+                reason = %error,
+                "could not read the database identity, so the settled segment verification record vouches for no segment"
+            );
+            PayloadVouchers::default()
+        }
+    }
+}
+
+/// Reads the identity the primary reports from `DB::get_db_identity`.
+///
+/// A secondary instance reports an empty identity, so this reads the file
+/// `RocksDB` itself reads for a read-only open.
+fn read_primary_database_identity(primary_path: &Path) -> Result<Vec<u8>, SettledSegmentsError> {
+    let mut identity = VerifiedDir::open_existing(primary_path, &[])?
+        .read_bounded_regular_file_nofollow(
+            ROCKSDB_IDENTITY_FILE_NAME,
+            MAX_ROCKSDB_IDENTITY_BYTES,
+        )?;
+    if identity.last() == Some(&b'\n') {
+        identity.pop();
+    }
+    Ok(identity)
 }
