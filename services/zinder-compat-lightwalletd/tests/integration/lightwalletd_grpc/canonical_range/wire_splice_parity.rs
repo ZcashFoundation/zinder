@@ -26,8 +26,9 @@ use zinder_query::{
 };
 use zinder_source::{NodeAuth, ZebraJsonRpcSource};
 use zinder_store::{
-    CompactBlockSpliceSelection, EncodedCompactBlockOutput, EncodedCompactBlockRangeRequest,
-    HeightOrder, RawBlobRetention, ShieldedProjectionSelection,
+    CanonicalReorgPolicy, CompactBlockSpliceSelection, DEFAULT_SETTLED_SEGMENT_BLOCKS,
+    EncodedCompactBlockOutput, EncodedCompactBlockRangeRequest, HeightOrder, RawBlobRetention,
+    ShieldedProjectionSelection,
 };
 use zinder_testkit::{
     CanonicalBaseline, CanonicalWriterFixture, ChainFixture, JsonRpcTestServer, RpcReply, method,
@@ -36,7 +37,8 @@ use zinder_testkit::{
 
 use super::{
     Endpoint, EpochPinRecorder, NETWORK, ReaderFixture, attach_grpc_subset_rows,
-    block_range_request, direct_recorder, fixture_block, subset_writer,
+    block_range_request, direct_recorder, fixture_block, grpc_subset_action,
+    grpc_subset_sapling_out, subset_writer,
 };
 use crate::common::verified_node::verifiable_node;
 
@@ -184,6 +186,113 @@ fn parity_chain(
         chain = chain.with_compact_block_artifact(compact);
     }
     Ok(chain)
+}
+
+/// Zkool copies compact fields into fixed arrays and treats action ciphertexts
+/// of 84 bytes or more as shielded assets.
+#[tokio::test]
+async fn block_range_keeps_compact_field_widths_across_nu6_3_and_nu7() -> eyre::Result<()> {
+    let activations = sample_regtest_upgrade_activations();
+    let activation = |name| {
+        activations
+            .activation_height_by_name(name)
+            .map(BlockHeight::value)
+            .ok_or_else(|| eyre::eyre!("missing {name} activation"))
+    };
+    let ironwood = activation("NU6.3")?;
+    let first = ironwood - 1;
+    let last = activation("NU7")? + 1;
+    let window = last - first + 1;
+    // Bulk construction seals only whole segments below the reorg window.
+    let sealed_tip = DEFAULT_SETTLED_SEGMENT_BLOCKS + window;
+    let chain = parity_chain(sealed_tip, |height| {
+        if !(first..=last).contains(&height) {
+            return Vec::new();
+        }
+        vec![CompactTransaction {
+            index: 1,
+            transaction_id: unique_txid(height, 1),
+            data: CompactTransactionData {
+                sapling_spends: vec![CompactSaplingSpend { nullifier: [1; 32] }],
+                sapling_outputs: vec![grpc_subset_sapling_out(2)],
+                orchard_actions: vec![grpc_subset_action(5)],
+                ironwood_actions: if height >= ironwood {
+                    vec![grpc_subset_action(9)]
+                } else {
+                    Vec::new()
+                },
+                ..Default::default()
+            },
+        }]
+    })?;
+
+    for (path, tip) in [("live tail", last), ("sealed segment", sealed_tip)] {
+        let baseline = CanonicalBaseline::new(&chain)
+            .through(BlockHeight::new(tip))
+            .with_reorg_policy(CanonicalReorgPolicy::new(window)?)
+            .with_settled_tip(BlockHeight::new(tip - window));
+        let writer = CanonicalWriterFixture::publish(&baseline, &activations)?;
+        let store = ReaderFixture::new(writer.into_serving_store_fixture()?)?;
+        let recorder = direct_recorder(store.query);
+        let mut endpoint = Endpoint::start(
+            Server::builder()
+                .add_service(LightwalletdGrpcAdapter::new(recorder.clone()).into_server()),
+        )
+        .await?;
+        let blocks = endpoint
+            .blocks(block_range_request(first.into(), last.into()))
+            .await?;
+        assert!(
+            !recorder.recorded_encoded_ranges.lock().is_empty(),
+            "{path}"
+        );
+        assert!(
+            recorder.recorded_compact_block_ranges().is_empty(),
+            "{path}"
+        );
+        assert_eq!(blocks.len(), usize::try_from(window)?, "{path}");
+        for (height, block) in (first..=last).zip(blocks) {
+            assert_eq!(block.height, u64::from(height), "{path}");
+            assert_compact_field_widths(&block, height >= ironwood, path)?;
+        }
+    }
+    Ok(())
+}
+
+fn assert_compact_field_widths(
+    block: &lightwalletd::CompactBlock,
+    ironwood_active: bool,
+    path: &str,
+) -> eyre::Result<()> {
+    let height = block.height;
+    let [tx] = block.vtx.as_slice() else {
+        return Err(eyre::eyre!(
+            "{path}: expected one compact transaction at {height}"
+        ));
+    };
+    let width = |field: &str, bytes: &[u8], expected| {
+        assert_eq!(bytes.len(), expected, "{path}: {field} at {height}");
+    };
+    assert_eq!(tx.spends.len(), 1, "{path}: spends at {height}");
+    width("nf", &tx.spends[0].nf, 32);
+    assert_eq!(tx.outputs.len(), 1, "{path}: outputs at {height}");
+    let output = &tx.outputs[0];
+    width("cmu", &output.cmu, 32);
+    width("Sapling ephemeralKey", &output.ephemeral_key, 32);
+    width("Sapling ciphertext", &output.ciphertext, 52);
+    assert_eq!(tx.actions.len(), 1, "{path}: Orchard actions at {height}");
+    assert_eq!(
+        tx.ironwood_actions.len(),
+        usize::from(ironwood_active),
+        "{path}: Ironwood actions at {height}"
+    );
+    for action in tx.actions.iter().chain(&tx.ironwood_actions) {
+        width("nullifier", &action.nullifier, 32);
+        width("cmx", &action.cmx, 32);
+        width("action ephemeralKey", &action.ephemeral_key, 32);
+        width("action ciphertext", &action.ciphertext, 52);
+    }
+    Ok(())
 }
 
 #[allow(
