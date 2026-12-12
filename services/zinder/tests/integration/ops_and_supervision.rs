@@ -243,6 +243,97 @@ async fn stop_supervisor(child: &mut std::process::Child) -> eyre::Result<()> {
     }
 }
 
+fn start_direct_reader(
+    sandbox: &Path,
+    role: &str,
+    store: &Path,
+    wallet: Option<&Path>,
+    control: &str,
+) -> eyre::Result<(std::process::Child, SocketAddr)> {
+    let ops = allocate_free_port()?;
+    let serving = if wallet.is_some() {
+        "wallet"
+    } else {
+        "light-wallet"
+    };
+    let mut command = clean_zinder_command(&["run", role]);
+    command
+        .env("ZINDER_NETWORK__NAME", "zcash-regtest")
+        .env("ZINDER_INGEST_CONTROL__ADDR", control)
+        .env("ZINDER_NODE__JSON_RPC_ADDR", control)
+        .env("ZINDER_OPS__LISTEN_ADDR", ops.to_string())
+        .env("ZINDER_STORAGE__PATH", store)
+        .env("ZINDER_STORAGE__SECONDARY_PATH", sandbox.join("secondary"))
+        .env("ZINDER_COMPAT__SERVING", serving);
+    if let Some(wallet) = wallet {
+        command.env("ZINDER_WALLET__PATH", wallet).env(
+            "ZINDER_WALLET__SECONDARY_PATH",
+            sandbox.join("wallet-secondary"),
+        );
+    }
+    let child = command
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    Ok((child, ops))
+}
+
+#[tokio::test]
+async fn standalone_wallet_readers_wait_for_ready_cutover_before_connecting_to_ingest()
+-> eyre::Result<()> {
+    let canonical = publish_canonical_fixture()?;
+    let primary = canonical.canonical_primary()?;
+    for role in ["query", "compat-lightwalletd"] {
+        let sandbox = TempDir::new()?;
+        let wallet = sandbox.path().join("wallet");
+        drop(zinder_store::open_bounded_rocksdb(
+            zinder_store::RocksDbOpenRole::Primary { path: &wallet },
+            RocksDbResourceBudget::for_local_tests(),
+            |_, _| Vec::new(),
+        )?);
+        let rebuild = zinder_store::DerivedStoreRebuild::begin(&wallet, &wallet)?;
+        let control = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+        let (mut child, ops) = start_direct_reader(
+            sandbox.path(),
+            role,
+            canonical.canonical_primary_path(),
+            Some(&wallet),
+            &format!("http://{}", control.local_addr()?),
+        )?;
+        let outcome = async {
+            poll_until(&mut child, "wallet rebuild admission", || async {
+                matches!(http_get(ops, "/readyz").await,
+                    Ok((503, body)) if body.contains("REBUILD_REQUIRED"))
+            })
+            .await?;
+            drop(build_wallet_from_canonical(
+                primary,
+                rebuild.staging_path(),
+                RocksDbWalletBuildOptions {
+                    supported_reorg_depth: primary.reorg_policy().reorg_window_blocks(),
+                    ..RocksDbWalletBuildOptions::for_local_tests()
+                },
+            )?);
+            let (code, body) = http_get(ops, "/readyz").await?;
+            eyre::ensure!(code == 503 && body.contains("REBUILD_REQUIRED"), "{body}");
+            rebuild.publish()?;
+            // Hold the first ingest connection open to observe the next startup phase.
+            let (_stream, _) =
+                tokio::time::timeout(Duration::from_secs(10), control.accept()).await??;
+            let (code, body) = http_get(ops, "/readyz").await?;
+            eyre::ensure!(code == 503 && !body.contains("REBUILD_REQUIRED"), "{body}");
+            stop_supervisor(&mut child).await
+        }
+        .await;
+        if outcome.is_err() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        outcome?;
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn direct_readers_report_migration_while_ingest_is_offline() -> eyre::Result<()> {
     let sandbox = TempDir::new()?;
@@ -255,40 +346,17 @@ async fn direct_readers_report_migration_while_ingest_is_offline() -> eyre::Resu
         |_, _| Vec::new(),
     )?;
     let offline = format!("http://{}", allocate_free_port()?);
-    for (role, serving, store, wallet) in [
-        ("query", "wallet", migrating.as_path(), Some(&wallet_path)),
+    for (role, store, wallet) in [
+        ("query", migrating.as_path(), Some(wallet_path.as_path())),
         (
             "compat-lightwalletd",
-            "wallet",
             canonical.canonical_primary_path(),
-            Some(&migrating),
+            Some(migrating.as_path()),
         ),
-        ("compat-lightwalletd", "light-wallet", &migrating, None),
+        ("compat-lightwalletd", &migrating, None),
     ] {
         primary.db.put(zinder_store::MIGRATION_JOURNAL_KEY, b"")?;
-        let ops = allocate_free_port()?;
-        let mut command = clean_zinder_command(&["run", role]);
-        command
-            .env("ZINDER_NETWORK__NAME", "zcash-regtest")
-            .env("ZINDER_INGEST_CONTROL__ADDR", &offline)
-            .env("ZINDER_NODE__JSON_RPC_ADDR", &offline)
-            .env("ZINDER_OPS__LISTEN_ADDR", ops.to_string())
-            .env("ZINDER_STORAGE__PATH", store)
-            .env(
-                "ZINDER_STORAGE__SECONDARY_PATH",
-                sandbox.path().join("secondary"),
-            )
-            .env("ZINDER_COMPAT__SERVING", serving);
-        if let Some(wallet) = wallet {
-            command.env("ZINDER_WALLET__PATH", wallet).env(
-                "ZINDER_WALLET__SECONDARY_PATH",
-                sandbox.path().join("wallet-secondary"),
-            );
-        }
-        let mut child = command
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .spawn()?;
+        let (mut child, ops) = start_direct_reader(sandbox.path(), role, store, wallet, &offline)?;
         let outcome = async {
             poll_until(&mut child, "migration admission", || async {
                 let Ok((200, body)) = http_get(ops, "/healthz").await else {

@@ -865,11 +865,12 @@ pub enum WalletServingPairError {
 }
 
 impl WalletServingPairError {
-    fn header_refusal(&self) -> Option<StoreAdmissionError> {
-        if let Self::Canonical(CanonicalStoreError::Header(refusal))
-        | Self::Wallet(RocksDbWalletError::Header(refusal)) = self
-        {
-            Some(*refusal)
+    /// Classify retryability before discarding which store refused admission.
+    fn header_refusal(&self) -> Option<(StoreAdmissionError, bool)> {
+        if let Self::Canonical(CanonicalStoreError::Header(refusal)) = self {
+            Some((*refusal, refusal.is_retryable()))
+        } else if let Self::Wallet(RocksDbWalletError::Header(refusal)) = self {
+            Some((*refusal, refusal.is_retryable_for_wallet_reader()))
         } else {
             None
         }
@@ -879,8 +880,8 @@ impl WalletServingPairError {
 /// Checks the required primaries before contacting a writer that may be offline
 /// for migration.
 ///
-/// If compaction removes a table file, retry after one catch-up interval.
-/// The secondary opens still enforce READY and the serving fence.
+/// Retry migrations, wallet rebuilds, and table files lost to compaction
+/// after one catch-up interval. Secondary opens enforce READY and the serving fence.
 pub async fn wait_for_reader_store_admission(
     storage: &zinder_runtime::ResolvedCanonicalSecondaryStorage,
     wallet_primary: Option<&Path>,
@@ -915,9 +916,9 @@ where
             readiness.set(ReadinessState::starting());
             return Ok(());
         };
-        if let Some(refusal) = error.header_refusal() {
+        if let Some((refusal, retryable)) = error.header_refusal() {
             readiness.set(ReadinessState::not_ready(refusal.into()));
-            if !refusal.is_retryable() {
+            if !retryable {
                 return Err(error);
             }
         } else if bootstrap_can_retry(&error) {
@@ -1147,9 +1148,7 @@ impl WalletServingPairPublisher {
             return Ok(());
         };
         let still_admitted = self.record_refresh_failure(&error);
-        if let Some(refusal) = error.header_refusal()
-            && !refusal.is_retryable()
-        {
+        if let Some((refusal, false)) = error.header_refusal() {
             return Err(refusal);
         }
         if refresh_failure_is_routine_lag(
@@ -1675,7 +1674,8 @@ impl WalletServingPairPublisher {
     /// refusal retries only until the writer first answers writer status:
     /// the writer revises store control, such as raising the reorg window,
     /// before it serves status, so a refusal that outlasts an answer is
-    /// final. Every other failure ends bootstrap closed.
+    /// final. Readers also wait for a migration or a projector rebuilding
+    /// the wallet. Every other failure ends bootstrap closed.
     async fn publish_first_pair(&mut self) -> Result<(), WalletServingPairError> {
         let mut waiting_on = None;
         loop {
@@ -1687,10 +1687,10 @@ impl WalletServingPairPublisher {
                 Ok(()) => return Ok(()),
                 Err(error) => error,
             };
-            if let Some(refusal) = error.header_refusal() {
+            if let Some((refusal, retryable)) = error.header_refusal() {
                 self.readiness
                     .publish_pair_state(ReadinessState::not_ready(refusal.into()));
-                if !refusal.is_retryable() {
+                if !retryable {
                     return Err(error);
                 }
             } else {
@@ -4342,6 +4342,55 @@ mod tests {
                 readiness.report().cause,
                 zinder_runtime::ReadinessCause::Starting
             );
+        }
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn reader_preflight_waits_only_for_a_rebuild_of_the_wallet()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use zinder_store::StoreAdmissionError::{RebuildRequired, StoreNewerThanBinary};
+        use zinder_wallet_rocksdb::RocksDbWalletError;
+        let interval = Duration::from_secs(3);
+        for (error, retry) in [
+            (
+                WalletServingPairError::Wallet(RocksDbWalletError::Header(RebuildRequired)),
+                true,
+            ),
+            (
+                WalletServingPairError::Canonical(CanonicalStoreError::Header(RebuildRequired)),
+                false,
+            ),
+            (
+                WalletServingPairError::Wallet(RocksDbWalletError::Header(StoreNewerThanBinary)),
+                false,
+            ),
+        ] {
+            let readiness = zinder_runtime::Readiness::default();
+            let start = tokio::time::Instant::now();
+            let mut first = Some(error);
+            let result = wait_for_reader_store_probe(&readiness, interval, || {
+                if let Some(error) = first.take() {
+                    return std::future::ready(Err(error));
+                }
+                assert_eq!(
+                    readiness.report().cause,
+                    zinder_runtime::ReadinessCause::RebuildRequired
+                );
+                std::future::ready(Ok(()))
+            })
+            .await;
+            if retry {
+                result?;
+                assert_eq!(start.elapsed(), interval);
+                assert_eq!(
+                    readiness.report().cause,
+                    zinder_runtime::ReadinessCause::Starting
+                );
+            } else {
+                assert!(result.is_err());
+                assert_eq!(start.elapsed(), Duration::ZERO);
+            }
         }
         Ok(())
     }

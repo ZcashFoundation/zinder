@@ -457,10 +457,12 @@ fn report_store_probe(
             if let Some(ops) = ops {
                 ops.set_store_refusal(Some(*refusal));
             }
-            // A separate projector can publish a replacement while readers wait.
-            let wallet_rebuild = matches!(&probe, Err(SupervisorError::WalletStoreProbe(_)))
-                && *refusal == zinder_store::StoreAdmissionError::RebuildRequired;
-            if refusal.is_retryable() || wallet_rebuild {
+            let retryable = if matches!(&probe, Err(SupervisorError::WalletStoreProbe(_))) {
+                refusal.is_retryable_for_wallet_reader()
+            } else {
+                refusal.is_retryable()
+            };
+            if retryable {
                 return Ok(false);
             }
         }
