@@ -110,7 +110,7 @@ pub use tree_state_replay_limit::{
     MAX_TREE_STATE_REPLAY_WAIT, MAX_TREE_STATE_REPLAY_WAITERS_PER_SLOT, ServedTreeStateHex,
 };
 pub use wallet_serving_pair::{
-    EpochPinRetention, WalletServingAdmissionError, WalletServingPairSlot,
+    ChainEpochHold, EpochPinRetention, WalletServingAdmissionError, WalletServingPairSlot,
     WalletServingPairUpdateError, WalletServingPairUpdater, WalletServingReadPair,
 };
 pub use wallet_serving_pair_publisher::{
@@ -211,6 +211,24 @@ pub trait WalletQueryApi: Send + Sync + 'static {
         &self,
         at_epoch_id: Option<ChainEpochId>,
     ) -> Result<VisibleTipBlock, QueryError>;
+
+    /// Reads the visible-tip block for a request that reads again by its
+    /// epoch, and holds that epoch for the request.
+    ///
+    /// A query whose pair slot has request-scoped retention
+    /// ([`EpochPinRetention::request_scoped`]) keeps a replaced epoch
+    /// readable for pins only while a hold on it lives, within the retention
+    /// window, so the request keeps the hold until its last pinned read
+    /// ends. Elsewhere the hold is empty. The default reads
+    /// [`Self::visible_tip_block`] unpinned and returns an empty hold.
+    async fn hold_visible_tip_block(
+        &self,
+    ) -> Result<(VisibleTipBlock, ChainEpochHold), QueryError> {
+        Ok((
+            self.visible_tip_block(None).await?,
+            ChainEpochHold::default(),
+        ))
+    }
 
     /// Reads the visible tip and its block time for one single-shot answer,
     /// such as a latest-block or server-info response.
@@ -382,6 +400,28 @@ pub trait WalletQueryApi: Send + Sync + 'static {
         at_epoch_id: Option<ChainEpochId>,
         deadline: Option<tokio::time::Instant>,
     ) -> Result<TransactionStatus, QueryError>;
+
+    /// Reads typed transaction status by transaction id without the body.
+    ///
+    /// Answers like [`Self::transaction`], except that a mined status never
+    /// carries `raw_transaction_bytes` and the read never needs the body, so a
+    /// located transaction whose body is unavailable still returns
+    /// [`TxStatus::Mined`] instead of
+    /// [`QueryError::TransactionBodyUnavailable`]. Absence and the other
+    /// errors follow [`Self::transaction`].
+    ///
+    /// The default refuses with [`QueryError::EndpointCapabilityUnavailable`]
+    /// for `wallet.read.transaction_status_v1`, so an implementation that does
+    /// not override it never answers a status-only request with a body read.
+    async fn transaction_status(
+        &self,
+        _transaction_id: TransactionId,
+        _at_epoch_id: Option<ChainEpochId>,
+    ) -> Result<TransactionStatus, QueryError> {
+        Err(QueryError::EndpointCapabilityUnavailable {
+            capability: zinder_proto::capabilities::WALLET_READ_TRANSACTION_STATUS_V1,
+        })
+    }
 
     /// Opens an ordered reader for `transaction_ids` at `at_epoch_id`.
     ///

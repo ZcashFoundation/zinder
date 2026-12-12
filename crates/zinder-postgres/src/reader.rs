@@ -1036,10 +1036,12 @@ impl PostgresCanonicalSnapshot {
         }
         let first_h = self.history_bounds.first_available_height().value();
         let raw_retention = self.raw_blob_retention;
-        let (mut map, segs) = self.load_mined_transaction_rows(transaction_ids).await?;
+        let (map, segs) = self
+            .load_mined_transaction_rows(transaction_ids, TransactionBodyRead::Include)
+            .await?;
         let mut results = Vec::with_capacity(transaction_ids.len());
         for &txid in transaction_ids {
-            let Some(entry) = map.remove(&txid) else {
+            let Some(entry) = map.get(&txid) else {
                 if first_h > 1 {
                     return Err(PostgresStoreError::CanonicalHistoryUnavailable {
                         first_available_height: BlockHeight::new(first_h),
@@ -1049,12 +1051,52 @@ impl PostgresCanonicalSnapshot {
                 continue;
             };
             let tx_blob = self
-                .resolve_located_tx_blob(&entry, &segs, raw_retention)
+                .resolve_located_tx_blob(entry, &segs, raw_retention)
                 .await?;
             results.push(Some(LocatedMinedTransaction {
                 location: entry.location,
-                block_header: entry.block_header,
+                block_header: entry.block_header.clone(),
                 transaction_blob: tx_blob,
+            }));
+        }
+        Ok(results)
+    }
+
+    /// Reads mined canonical locations and headers for `transaction_ids`
+    /// without raw transaction bytes.
+    ///
+    /// Answers as [`Self::mined_transactions`] does, including
+    /// [`PostgresStoreError::CanonicalHistoryUnavailable`] for a miss below
+    /// the history floor, except that `transaction_blob` is always `None`.
+    /// Neither the live-tail block bytes nor any settled segment is read, so
+    /// a body that cannot be read never fails the lookup.
+    pub async fn mined_transactions_without_body(
+        &self,
+        transaction_ids: &[TransactionId],
+    ) -> Result<Vec<Option<LocatedMinedTransaction>>, PostgresStoreError> {
+        self.shared.pool.check_admission()?;
+        if transaction_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let first_h = self.history_bounds.first_available_height().value();
+        let (map, _) = self
+            .load_mined_transaction_rows(transaction_ids, TransactionBodyRead::Skip)
+            .await?;
+        let mut results = Vec::with_capacity(transaction_ids.len());
+        for &txid in transaction_ids {
+            let Some(entry) = map.get(&txid) else {
+                if first_h > 1 {
+                    return Err(PostgresStoreError::CanonicalHistoryUnavailable {
+                        first_available_height: BlockHeight::new(first_h),
+                    });
+                }
+                results.push(None);
+                continue;
+            };
+            results.push(Some(LocatedMinedTransaction {
+                location: entry.location,
+                block_header: entry.block_header.clone(),
+                transaction_blob: None,
             }));
         }
         Ok(results)
@@ -1063,6 +1105,7 @@ impl PostgresCanonicalSnapshot {
     async fn load_mined_transaction_rows(
         &self,
         transaction_ids: &[TransactionId],
+        body_read: TransactionBodyRead,
     ) -> Result<
         (
             HashMap<TransactionId, ResolvedTxRow>,
@@ -1086,15 +1129,7 @@ impl PostgresCanonicalSnapshot {
                 Box::pin(async move {
                     verify_pinned_branch_in_txn(&txn, &schema, &pin).await?;
                     let id_slices: Vec<&[u8]> = ids_raw.iter().map(AsRef::as_ref).collect();
-                    let sql = format!(
-                        "SELECT tl.transaction_id, tl.block_height, tl.block_hash, tl.tx_index, \
-                                tl.is_coinbase, tl.raw_offset, tl.raw_len, tl.serialized_digest, \
-                                bh.header_bytes, lt.raw_block_bytes \
-                         FROM {schema}.transaction_location tl \
-                         LEFT JOIN {schema}.block_header bh ON bh.height = tl.block_height \
-                         LEFT JOIN {schema}.live_tail_block lt ON lt.height = tl.block_height \
-                         WHERE tl.transaction_id = ANY($1) AND tl.block_height <= $2"
-                    );
+                    let sql = body_read.mined_transaction_rows_sql(&schema);
                     let rows = txn
                         .query_typed(
                             &sql,
@@ -1110,7 +1145,9 @@ impl PostgresCanonicalSnapshot {
                     let mut missing_settled_heights = Vec::new();
                     for row in rows {
                         let parsed = parse_resolved_tx_row(&row)?;
-                        if raw_retention == RawBlobRetention::All && parsed.live_raw_block.is_none()
+                        if body_read == TransactionBodyRead::Include
+                            && raw_retention == RawBlobRetention::All
+                            && parsed.live_raw_block.is_none()
                         {
                             missing_settled_heights.push(parsed.location.block_height);
                         }
@@ -2172,6 +2209,41 @@ impl PostgresCanonicalSnapshot {
         Ok(Some(TreeStateSeed::Predecessor(Box::new(
             predecessor.clone(),
         ))))
+    }
+}
+
+/// Whether a mined transaction read also loads the bytes needed for the body.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum TransactionBodyRead {
+    /// Load the live-tail block bytes and settled segment descriptors.
+    Include,
+    /// Load only the location row and block header.
+    Skip,
+}
+
+impl TransactionBodyRead {
+    /// Selects mined transaction rows from `schema`, joining the live-tail
+    /// block bytes only when the body is read.
+    fn mined_transaction_rows_sql(self, schema: &str) -> String {
+        match self {
+            Self::Include => format!(
+                "SELECT tl.transaction_id, tl.block_height, tl.block_hash, tl.tx_index, \
+                        tl.is_coinbase, tl.raw_offset, tl.raw_len, tl.serialized_digest, \
+                        bh.header_bytes, lt.raw_block_bytes \
+                 FROM {schema}.transaction_location tl \
+                 LEFT JOIN {schema}.block_header bh ON bh.height = tl.block_height \
+                 LEFT JOIN {schema}.live_tail_block lt ON lt.height = tl.block_height \
+                 WHERE tl.transaction_id = ANY($1) AND tl.block_height <= $2"
+            ),
+            Self::Skip => format!(
+                "SELECT tl.transaction_id, tl.block_height, tl.block_hash, tl.tx_index, \
+                        tl.is_coinbase, tl.raw_offset, tl.raw_len, tl.serialized_digest, \
+                        bh.header_bytes, NULL::bytea AS raw_block_bytes \
+                 FROM {schema}.transaction_location tl \
+                 LEFT JOIN {schema}.block_header bh ON bh.height = tl.block_height \
+                 WHERE tl.transaction_id = ANY($1) AND tl.block_height <= $2"
+            ),
+        }
     }
 }
 

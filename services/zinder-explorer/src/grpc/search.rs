@@ -253,6 +253,7 @@ async fn resolve_transaction_by_hash(
             transaction_id: rpc_hex.clone(),
             at_epoch_id: None,
             at_visible_tip: None,
+            status_only: false,
         }))
         .await;
     match response {

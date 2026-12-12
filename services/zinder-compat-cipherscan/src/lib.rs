@@ -52,7 +52,7 @@ use zebra_chain::{
     amount::{Amount, NonNegative},
     block::Height as ZebraHeight,
     parameters::{
-        Network as ZebraNetwork, NetworkUpgrade, POST_BLOSSOM_POW_TARGET_SPACING,
+        Network as ZebraNetwork, NetworkUpgrade,
         subsidy::{self, block_subsidy, funding_stream_values, height_for_halving, miner_subsidy},
         testnet::RegtestParameters,
     },
@@ -60,7 +60,7 @@ use zebra_chain::{
     work::difficulty::CompactDifficulty,
 };
 use zinder_core::{
-    BlockHeight, Network, NetworkUpgradeActivations,
+    BlockHeight, ConsensusBranchId, Network, NetworkUpgradeActivation, NetworkUpgradeActivations,
     TransactionComponentCounts as CoreTransactionComponentCounts, ZIP317_GRACE_ACTIONS,
     wire::{
         POST_QUANTUM_LOOKUP_FORMAT, encode_bip70_chain_name, encode_post_quantum_lookup,
@@ -103,6 +103,7 @@ use zinder_proto::v1::{
     },
     wallet::{
         self, AddressLookup, BlockSelectorRequest, BroadcastTransactionRequest,
+        NetworkUpgradeActivationsRequest, NetworkUpgradeActivationsResponse,
         SettledTipBlockRequest, TransactionRequest, VisibleTipBlockRequest, address_lookup,
         broadcast_transaction_response, chain_event_envelope, event_stream_start,
         mempool_event_envelope, transaction_location, wallet_query_client::WalletQueryClient,
@@ -134,8 +135,11 @@ const MAX_NON_CANONICAL_BLOCK_LIMIT: u32 = 200;
 const BLOCK_SUMMARY_PAGE_SIZE: u32 = 1_024;
 const MAX_RAW_TRANSACTION_BATCH_SIZE: usize = 1_000;
 const MAX_SCAN_RANGE_BLOCKS: u64 = 1_000_000;
-const POST_BLOSSOM_BLOCKS_PER_DAY: u32 = 86_400 / POST_BLOSSOM_POW_TARGET_SPACING;
-const MAX_ORCHARD_CANDIDATE_SCAN_BLOCKS: u32 = 8_064;
+// Cost bound, not a duration: the widest height range one `/api/scan/orchard`
+// request may span, because the scan reads transaction history per block. Its
+// error text names the same number.
+const ORCHARD_CANDIDATE_SCAN_BLOCK_BUDGET: u32 = 8_064;
+const ORCHARD_CANDIDATE_SCAN_RANGE_TOO_LARGE: &str = "Range too large (max 8064 blocks)";
 const ORCHARD_CANDIDATE_SCAN_VIEWING_KEY_FIELDS: [&str; 6] = [
     "viewingKey",
     "viewing_key",
@@ -170,6 +174,9 @@ const MAX_VALID_MINING_BLOCK_INTERVAL_SECONDS: u32 = 600;
 const COMPONENT_SUMMARY_FUTURE_TIME_MARGIN_SECONDS: i64 = 7_200;
 const PRIVACY_STATS_TREND_DAYS: i64 = 30;
 const PRIVACY_STATS_TREND_POINT_LIMIT: usize = 30;
+// Cost bound, not a duration: the most blocks one usage-clock request
+// aggregates, equal to the Explorer's `BlockActivityDistribution` range limit.
+// The period itself is converted to blocks per height from target spacing.
 const MAX_USAGE_CLOCK_BLOCKS: u32 = 20_000;
 const TRANSACTION_HISTORY_PAGE_SIZE: u32 = 256;
 const MAX_TRANSACTION_HISTORY_OFFSET: u32 = 100_000;
@@ -1710,15 +1717,13 @@ impl CipherscanRestAdapter {
 
     async fn fetch_block_activity_distribution(
         &self,
-        block_limit: u32,
+        window: UsageClockWindow,
     ) -> Result<explorer::BlockActivityDistributionResponse, CipherscanRestError> {
-        let tip = self.fetch_visible_tip_block().await?;
-        let start_height = tip.height.saturating_sub(block_limit.saturating_sub(1));
         Ok(self
             .explorer_client()
             .block_activity_distribution(BlockActivityDistributionRequest {
-                start_height,
-                end_height: tip.height,
+                start_height: window.start_height,
+                end_height: window.end_height,
             })
             .await?
             .into_inner())
@@ -1822,6 +1827,7 @@ impl CipherscanRestAdapter {
                     transaction_id: entry.transaction_id.clone(),
                     at_epoch_id: Some(read_fence.chain_epoch_id),
                     at_visible_tip: None,
+                    status_only: false,
                 })
                 .await?
                 .into_inner();
@@ -1866,6 +1872,7 @@ impl CipherscanRestAdapter {
                 transaction_id: transaction_id.to_owned(),
                 at_epoch_id: None,
                 at_visible_tip: None,
+                status_only: false,
             })
             .await
         else {
@@ -2210,6 +2217,20 @@ impl CipherscanRestAdapter {
 
     async fn fetch_tip_height(&self) -> Result<u32, CipherscanRestError> {
         Ok(self.fetch_visible_tip_block().await?.height)
+    }
+
+    /// Fetches the network-upgrade table the canonical writer admitted from
+    /// its node, as the Explorer does, so activation heights never come from
+    /// library defaults.
+    async fn fetch_network_upgrade_activations(
+        &self,
+    ) -> Result<NetworkUpgradeActivations, CipherscanRestError> {
+        let response = self
+            .wallet_client()
+            .network_upgrade_activations(NetworkUpgradeActivationsRequest {})
+            .await?
+            .into_inner();
+        network_upgrade_activations_from_response(self.network, response)
     }
 
     async fn fetch_visible_tip_block(&self) -> Result<wallet::BlockId, CipherscanRestError> {
@@ -3081,6 +3102,7 @@ impl CipherscanRestAdapter {
                 transaction_id: transaction_id.to_owned(),
                 at_epoch_id: Some(at_epoch_id),
                 at_visible_tip: None,
+                status_only: false,
             })
             .await?
             .into_inner();
@@ -3542,6 +3564,7 @@ async fn raw_transaction(
             transaction_id: transaction_id.clone(),
             at_epoch_id: None,
             at_visible_tip: None,
+            status_only: false,
         })
         .await?
         .into_inner();
@@ -3615,6 +3638,7 @@ async fn verbose_transaction(
             transaction_id: transaction_id.clone(),
             at_epoch_id: None,
             at_visible_tip: None,
+            status_only: false,
         })
         .await
     {
@@ -3660,6 +3684,7 @@ async fn raw_transactions_batch(
                 transaction_id: transaction_id.clone(),
                 at_epoch_id: None,
                 at_visible_tip: None,
+                status_only: false,
             })
             .await;
 
@@ -4910,7 +4935,7 @@ fn privacy_stats_json(
     } else {
         total_value_pools_zat([sprout, sapling, orchard, ironwood])?
     };
-    let chain_supply = complete_chain_supply_zat(&value_pool_summary.pools)?;
+    let chain_supply = value_pool_chain_supply(&value_pool_summary.pools)?.known_zat();
     let all_history_totals =
         all_history_summary
             .totals
@@ -5253,19 +5278,8 @@ fn privacy_history_shielded_pool_zat(
 fn privacy_history_chain_supply_zat(
     point: &explorer::ValuePoolBalanceHistoryPoint,
 ) -> Result<Option<u64>, CipherscanRestError> {
-    if !privacy_history_pool_values_are_known(point)? {
-        return Ok(None);
-    }
-    total_optional_u64(
-        CIPHERSCAN_VALUE_POOL_IDS
-            .into_iter()
-            .map(|id| history_pool_value(&point.pools, id))
-            .chain(
-                OPTIONAL_CIPHERSCAN_VALUE_POOL_IDS
-                    .into_iter()
-                    .map(|id| Some(history_pool_value(&point.pools, id).unwrap_or_default())),
-            ),
-    )
+    validate_history_value_pools(&point.pools)?;
+    Ok(history_point_chain_supply(&point.pools)?.known_zat())
 }
 
 fn privacy_history_pool_values_are_known(
@@ -6033,16 +6047,13 @@ async fn chain_emission(
     let value_pool_summary = value_pool_summary.into_inner();
     validate_value_pools(&value_pool_summary.pools)?;
     let source_tip = verified_value_pool_source_tip(&value_pool_summary)?;
-    let current_chain_supply_zat = complete_chain_supply_zat(&value_pool_summary.pools)?.ok_or(
-        CipherscanRestError::MissingUpstreamField("value_pool_summary.pools.chain_value_zat"),
-    )?;
     let chain_subsidy = derive_chain_subsidy_summary(adapter.network, source_tip.height)?;
-    let chain_supply = chain_supply_summary_from_zats(current_chain_supply_zat)?;
+    let chain_supply = emission_chain_supply_summary(&value_pool_summary.pools)?;
     Ok(json_response(
         StatusCode::OK,
         emission_json(
             &chain_subsidy,
-            &chain_supply,
+            chain_supply.as_ref(),
             source_tip,
             &value_pool_history.into_inner(),
             period,
@@ -6585,14 +6596,21 @@ async fn usage_clock(
     Query(query): Query<UsageClockQuery>,
 ) -> Result<Response, CipherscanRestError> {
     let period = query.period.unwrap_or_else(|| String::from("1y"));
-    let block_limit = usage_clock_block_limit(&period);
-    let distribution = adapter
-        .fetch_block_activity_distribution(block_limit)
-        .await?;
+    let (tip, activations) = tokio::try_join!(
+        adapter.fetch_visible_tip_block(),
+        adapter.fetch_network_upgrade_activations(),
+    )?;
+    let window = usage_clock_window(
+        &activations,
+        tip.height,
+        usage_clock_period_seconds(&period),
+        MAX_USAGE_CLOCK_BLOCKS,
+    )?;
+    let distribution = adapter.fetch_block_activity_distribution(window).await?;
 
     Ok(json_response(
         StatusCode::OK,
-        usage_clock_json(&period, &distribution),
+        usage_clock_json(&period, window, &distribution),
     ))
 }
 
@@ -10243,6 +10261,7 @@ struct UsageClockBucket {
 
 fn usage_clock_json(
     period: &str,
+    window: UsageClockWindow,
     distribution: &explorer::BlockActivityDistributionResponse,
 ) -> Value {
     let mut buckets = vec![UsageClockBucket::default(); 7 * 24];
@@ -10285,6 +10304,16 @@ fn usage_clock_json(
             distribution.missing_block_count
         ));
     }
+    let covered_seconds = distribution
+        .first_block_time_unix_seconds
+        .zip(distribution.last_block_time_unix_seconds)
+        .map(|(first, last)| last.saturating_sub(first));
+    if window.block_cap_reached {
+        unavailable.push(format!(
+            "The {period} period is cut short by the {MAX_USAGE_CLOCK_BLOCKS}-block sampling cap. The sampled blocks cover {} seconds of block time, shown in dateRange and coveredSeconds.",
+            covered_seconds.map_or_else(|| String::from("an unknown number of"), |seconds| seconds.to_string()),
+        ));
+    }
 
     json!({
         "period": period,
@@ -10309,6 +10338,8 @@ fn usage_clock_json(
         "endHeight": distribution.end_height,
         "materializedBlockCount": distribution.materialized_block_count,
         "missingBlockCount": distribution.missing_block_count,
+        "coveredSeconds": covered_seconds,
+        "periodCapped": window.block_cap_reached,
         "degraded": true,
         "unavailable": unavailable,
     })
@@ -10373,11 +10404,114 @@ fn usage_clock_peak_to_low_ratio(peak_transactions: u32, low_transactions: u32) 
     ((f64::from(peak_transactions) / f64::from(low_transactions)) * 100.0).round() / 100.0
 }
 
-fn usage_clock_block_limit(period: &str) -> u32 {
-    usage_clock_period_days(period).map_or(MAX_USAGE_CLOCK_BLOCKS, |days| {
-        days.saturating_mul(POST_BLOSSOM_BLOCKS_PER_DAY)
-            .clamp(1, MAX_USAGE_CLOCK_BLOCKS)
+/// Height window `/api/analytics/usage-clock` samples, ending at the tip.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct UsageClockWindow {
+    start_height: u32,
+    end_height: u32,
+    /// The block cap ended the window before it covered the period.
+    block_cap_reached: bool,
+}
+
+/// Sizes the usage-clock window that ends at `tip_height`.
+///
+/// The window grows back from the tip until the target spacing of its blocks
+/// adds up to `period_seconds`, it reaches genesis, or it holds `block_cap`
+/// blocks. `None` asks for as much history as the cap allows.
+///
+/// Era boundaries come from `activations`, the node-reported table the writer
+/// admitted. Only each upgrade's target spacing comes from the pinned
+/// `zebra-chain` cohort, so a window that crosses NU7 counts 75-second blocks
+/// before the node's NU7 height and 25-second blocks after it.
+fn usage_clock_window(
+    activations: &NetworkUpgradeActivations,
+    tip_height: u32,
+    period_seconds: Option<u64>,
+    block_cap: u32,
+) -> Result<UsageClockWindow, CipherscanRestError> {
+    let mut remaining_seconds = period_seconds.unwrap_or(u64::MAX).max(1);
+    let mut remaining_blocks = block_cap.max(1);
+    let mut next_height = tip_height;
+    loop {
+        // Target spacing is constant from the activation of the upgrade
+        // active at `next_height` up to `next_height`.
+        let active_upgrade = activations.active_at(BlockHeight::new(next_height));
+        let spacing_seconds = upgrade_target_spacing_seconds(active_upgrade)?;
+        let era_start_height = active_upgrade
+            .map_or(0, |activation| activation.activation_height.value())
+            .min(next_height);
+        let era_block_count = next_height - era_start_height + 1;
+        let included_blocks = u32::try_from(remaining_seconds.div_ceil(spacing_seconds))
+            .unwrap_or(u32::MAX)
+            .min(era_block_count)
+            .min(remaining_blocks);
+        remaining_seconds =
+            remaining_seconds.saturating_sub(u64::from(included_blocks) * spacing_seconds);
+        remaining_blocks -= included_blocks;
+        let start_height = next_height + 1 - included_blocks;
+        if remaining_seconds == 0 || start_height == 0 || remaining_blocks == 0 {
+            return Ok(UsageClockWindow {
+                start_height,
+                end_height: tip_height,
+                block_cap_reached: remaining_seconds > 0 && start_height > 0,
+            });
+        }
+        next_height = start_height - 1;
+    }
+}
+
+/// Target spacing, in seconds, of the upgrade `active_upgrade` names, or of
+/// the pre-Overwinter rules when no advertised upgrade is active yet.
+///
+/// The node's table supplies the upgrade by consensus branch id. The spacing
+/// comes from the pinned `zebra-chain` cohort, and an upgrade the cohort does
+/// not know fails instead of guessing a spacing.
+fn upgrade_target_spacing_seconds(
+    active_upgrade: Option<&NetworkUpgradeActivation>,
+) -> Result<u64, CipherscanRestError> {
+    let upgrade = match active_upgrade {
+        None => NetworkUpgrade::Genesis,
+        Some(activation) => NetworkUpgrade::try_from(activation.branch_id.value()).map_err(
+            |_| {
+                chain_economics_unavailable(format!(
+                    "the pinned zebra-chain release has no target spacing for network upgrade {} (branch id {:#010x})",
+                    activation.name,
+                    activation.branch_id.value()
+                ))
+            },
+        )?,
+    };
+    u64::try_from(upgrade.target_spacing().num_seconds())
+        .ok()
+        .filter(|seconds| *seconds > 0)
+        .ok_or_else(|| chain_economics_unavailable("target block spacing is out of range"))
+}
+
+/// Decodes `WalletQuery.NetworkUpgradeActivations` the way the Explorer does.
+fn network_upgrade_activations_from_response(
+    network: Network,
+    response: NetworkUpgradeActivationsResponse,
+) -> Result<NetworkUpgradeActivations, CipherscanRestError> {
+    let activations = response
+        .activations
+        .into_iter()
+        .map(|activation| NetworkUpgradeActivation {
+            branch_id: ConsensusBranchId::new(activation.consensus_branch_id),
+            activation_height: BlockHeight::new(activation.activation_height),
+            name: activation.name,
+        })
+        .collect();
+    NetworkUpgradeActivations::new(network, activations).map_err(|error| {
+        tonic::Status::data_loss(format!(
+            "WalletQuery.NetworkUpgradeActivations returned an invalid table: {error}"
+        ))
+        .into()
     })
+}
+
+fn usage_clock_period_seconds(period: &str) -> Option<u64> {
+    usage_clock_period_days(period)
+        .map(|days| u64::from(days) * UNIX_SECONDS_PER_DAY.unsigned_abs())
 }
 
 fn usage_clock_period_days(period: &str) -> Option<u32> {
@@ -11797,23 +11931,29 @@ fn value_pool_history_page_size(period: &str) -> u32 {
     }
 }
 
+/// The supply history and daily emission arrays of `/api/network/emission`.
+struct EmissionHistoryArrays {
+    supply_history: Vec<Value>,
+    daily_emission: Vec<Value>,
+}
+
+/// Supply history and daily emission arrays for `period`.
+///
+/// Fails when a point in the period has a missing pool value, and returns
+/// `None` when every point is valued but one holds a non-zero pool of unknown
+/// supply semantics.
 fn emission_history_json_arrays(
     history: &ValuePoolBalanceHistoryResponse,
     period: &str,
-) -> Result<(Vec<Value>, Vec<Value>), CipherscanRestError> {
+) -> Result<Option<EmissionHistoryArrays>, CipherscanRestError> {
     let cutoff_day = value_pool_history_cutoff_day(period)?;
-    let mut history_points = history
+    let history_point_supplies = history
         .points
         .iter()
         .filter(|point| cutoff_day.is_none_or(|cutoff| point.day_start_unix_seconds >= cutoff))
         .map(|point| {
             validate_history_value_pools(&point.pools)?;
-            let chain_supply_zat = total_optional_u64(
-                point.pools.iter().map(|pool| pool.value_zat),
-            )?
-            .ok_or(CipherscanRestError::MissingUpstreamField(
-                "value_pool_balance_history.points.pools.value_zat",
-            ))?;
+            let chain_supply = history_point_chain_supply(&point.pools)?;
             let date = OffsetDateTime::from_unix_timestamp(point.day_start_unix_seconds).map_err(
                 |_| {
                     CipherscanRestError::InvalidUpstreamField(
@@ -11824,10 +11964,28 @@ fn emission_history_json_arrays(
             Ok((
                 cipherscan_timestamp_with_millis(date),
                 point.block_height,
-                chain_supply_zat,
+                chain_supply,
             ))
         })
         .collect::<Result<Vec<_>, CipherscanRestError>>()?;
+    let mut has_unknown_pool_value = false;
+    let mut history_points = Vec::with_capacity(history_point_supplies.len());
+    for (date, block_height, chain_supply) in history_point_supplies {
+        match chain_supply {
+            ValuePoolChainSupply::Known(chain_supply_zat) => {
+                history_points.push((date, block_height, chain_supply_zat));
+            }
+            ValuePoolChainSupply::UnknownPoolValue => has_unknown_pool_value = true,
+            ValuePoolChainSupply::MissingPoolValue => {
+                return Err(CipherscanRestError::MissingUpstreamField(
+                    "value_pool_balance_history.points.pools.value_zat",
+                ));
+            }
+        }
+    }
+    if has_unknown_pool_value {
+        return Ok(None);
+    }
     history_points.reverse();
 
     let supply_history = history_points
@@ -11857,12 +12015,54 @@ fn emission_history_json_arrays(
         })
         .collect::<Vec<_>>();
 
-    Ok((supply_history, daily_emission))
+    Ok(Some(EmissionHistoryArrays {
+        supply_history,
+        daily_emission,
+    }))
+}
+
+/// Chain supply for `/api/network/emission`.
+///
+/// Returns `None` when a non-zero pool of unknown supply semantics leaves the
+/// current chain supply unavailable, and fails when a known pool is missing.
+fn emission_chain_supply_summary(
+    pools: &[wallet::ChainValuePool],
+) -> Result<Option<ChainSupplySummary>, CipherscanRestError> {
+    match value_pool_chain_supply(pools)? {
+        ValuePoolChainSupply::Known(chain_supply_zat) => {
+            chain_supply_summary_from_zats(chain_supply_zat).map(Some)
+        }
+        ValuePoolChainSupply::UnknownPoolValue => Ok(None),
+        ValuePoolChainSupply::MissingPoolValue => Err(CipherscanRestError::MissingUpstreamField(
+            "value_pool_summary.pools.chain_value_zat",
+        )),
+    }
+}
+
+fn emission_degraded_json(
+    subsidy_summary: &ChainSubsidySummary,
+    supply_summary: Option<&ChainSupplySummary>,
+    unavailable: &[&str],
+) -> Value {
+    json!({
+        "success": true,
+        "degraded": true,
+        "maxSupply": MAX_SUPPLY_ZEC,
+        "circulating": supply_summary.map(|summary| summary.chain_supply_zec),
+        "remaining": supply_summary.map(|summary| summary.remaining_supply_zec),
+        "circulatingPct": supply_summary.map(|summary| summary.circulating_pct),
+        "dailyEmissionEstimate": subsidy_summary.daily_emission_estimate_zec,
+        "supplyHistory": [],
+        "dailyEmission": [],
+        "hasChainSnapshots": false,
+        "supplyHistorySource": "none",
+        "unavailable": unavailable,
+    })
 }
 
 fn emission_json(
     subsidy_summary: &ChainSubsidySummary,
-    supply_summary: &ChainSupplySummary,
+    supply_summary: Option<&ChainSupplySummary>,
     current_tip: &wallet::BlockTip,
     history: &ValuePoolBalanceHistoryResponse,
     period: &str,
@@ -11877,27 +12077,35 @@ fn emission_json(
             "value_pool_balance_history.freshness.chain_view.chain_epoch.visible_tip",
         ));
     }
-
-    let history_is_complete = value_pool_history_is_historically_complete(history)?;
-    if !history_is_complete {
-        return Ok(json!({
-            "success": true,
-            "degraded": true,
-            "maxSupply": MAX_SUPPLY_ZEC,
-            "circulating": supply_summary.chain_supply_zec,
-            "remaining": supply_summary.remaining_supply_zec,
-            "circulatingPct": supply_summary.circulating_pct,
-            "dailyEmissionEstimate": subsidy_summary.daily_emission_estimate_zec,
-            "supplyHistory": [],
-            "dailyEmission": [],
-            "hasChainSnapshots": false,
-            "supplyHistorySource": "none",
-            "unavailable": [
-                "Historical emission arrays are incomplete while canonical value-pool history is backfilling."
-            ],
-        }));
+    if !value_pool_history_is_historically_complete(history)? {
+        let backfilling = "Historical emission arrays are incomplete while canonical value-pool history is backfilling.";
+        let unavailable = if supply_summary.is_some() {
+            vec![backfilling]
+        } else {
+            vec![backfilling, UNKNOWN_VALUE_POOL_SEMANTICS_UNAVAILABLE]
+        };
+        return Ok(emission_degraded_json(
+            subsidy_summary,
+            supply_summary,
+            &unavailable,
+        ));
     }
-    let (supply_history, daily_emission) = emission_history_json_arrays(history, period)?;
+    // A missing history value fails here, before an unknown pool can degrade.
+    let history_arrays = emission_history_json_arrays(history, period)?;
+    let (
+        Some(supply_summary),
+        Some(EmissionHistoryArrays {
+            supply_history,
+            daily_emission,
+        }),
+    ) = (supply_summary, history_arrays)
+    else {
+        return Ok(emission_degraded_json(
+            subsidy_summary,
+            supply_summary,
+            &[UNKNOWN_VALUE_POOL_SEMANTICS_UNAVAILABLE],
+        ));
+    };
     let supply_history_source = match supply_history.len() {
         0 => "none",
         1 => "partial",
@@ -11950,14 +12158,91 @@ fn value_pool_history_json(
         .iter()
         .filter(|point| cutoff_day.is_none_or(|cutoff| point.day_start_unix_seconds >= cutoff))
         .all(value_pool_history_point_has_known_pool_breakdown);
-    Ok(json!({
+    let mut response = json!({
         "success": true,
         "period": period,
         "format": format,
         "points": points,
         "hasPoolBreakdown": has_pool_breakdown,
         "hasVerifiedPerPoolBreakdown": has_pool_breakdown,
-    }))
+    });
+    if history_period_has_unknown_nonzero_pool(history, period)?
+        && let Some(fields) = response.as_object_mut()
+    {
+        fields.insert(String::from("degraded"), json!(true));
+        fields.insert(
+            String::from("unavailable"),
+            json!([UNKNOWN_VALUE_POOL_SEMANTICS_UNAVAILABLE]),
+        );
+    }
+    Ok(response)
+}
+
+/// Whether a history point inside `period` is fully valued but holds a non-zero
+/// pool of unknown supply semantics, which leaves its chain supply unavailable.
+fn history_period_has_unknown_nonzero_pool(
+    history: &ValuePoolBalanceHistoryResponse,
+    period: &str,
+) -> Result<bool, CipherscanRestError> {
+    let cutoff_day = value_pool_history_cutoff_day(period)?;
+    for point in history
+        .points
+        .iter()
+        .filter(|point| cutoff_day.is_none_or(|cutoff| point.day_start_unix_seconds >= cutoff))
+    {
+        if history_point_chain_supply(&point.pools)? == ValuePoolChainSupply::UnknownPoolValue {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// History counterpart of [`value_pools_are_complete`]: every required pool
+/// is reported with a value, and so is every other monitored pool.
+fn history_value_pools_are_complete(pools: &[explorer::ValuePoolBalance]) -> bool {
+    pools.iter().all(|pool| {
+        pool.value_zat.is_some()
+            || (!CIPHERSCAN_VALUE_POOL_IDS.contains(&pool.id.as_str()) && !pool.monitored)
+    }) && CIPHERSCAN_VALUE_POOL_IDS
+        .iter()
+        .all(|id| history_pool_value(pools, id).is_some())
+}
+
+fn has_unknown_nonzero_history_pool(pools: &[explorer::ValuePoolBalance]) -> bool {
+    pools.iter().any(|pool| {
+        !is_known_value_pool(&pool.id) && pool.value_zat.is_some_and(|value_zat| value_zat != 0)
+    })
+}
+
+/// Chain supply of one history point, by the rules of [`value_pool_chain_supply`].
+///
+/// A required or monitored pool without a value is missing, a non-zero pool
+/// of unknown supply semantics leaves the supply unknown, and the supply sums
+/// the required pools and any optional known pool, such as the FDLDF lockbox,
+/// that the node reports.
+fn history_point_chain_supply(
+    pools: &[explorer::ValuePoolBalance],
+) -> Result<ValuePoolChainSupply<u64>, CipherscanRestError> {
+    if !history_value_pools_are_complete(pools) {
+        return Ok(ValuePoolChainSupply::MissingPoolValue);
+    }
+    if has_unknown_nonzero_history_pool(pools) {
+        return Ok(ValuePoolChainSupply::UnknownPoolValue);
+    }
+    Ok(total_optional_u64(
+        CIPHERSCAN_VALUE_POOL_IDS
+            .into_iter()
+            .map(|id| history_pool_value(pools, id))
+            .chain(
+                OPTIONAL_CIPHERSCAN_VALUE_POOL_IDS
+                    .into_iter()
+                    .map(|id| Some(history_pool_value(pools, id).unwrap_or_default())),
+            ),
+    )?
+    .map_or(
+        ValuePoolChainSupply::MissingPoolValue,
+        ValuePoolChainSupply::Known,
+    ))
 }
 
 fn value_pool_history_is_historically_complete(
@@ -12016,7 +12301,7 @@ fn value_pool_history_point_json(
     let ironwood = history_pool_value(&point.pools, "ironwood");
     let transparent = history_pool_value(&point.pools, "transparent");
     let shielded = total_optional_u64([sprout, sapling, orchard, ironwood])?;
-    let chain_supply = total_optional_u64(point.pools.iter().map(|pool| pool.value_zat))?;
+    let chain_supply = history_point_chain_supply(&point.pools)?.known_zat();
     let shielded_supply_pct = shielded
         .zip(chain_supply)
         .and_then(|(shielded, supply)| (supply > 0).then(|| zatoshi_percentage(shielded, supply)));
@@ -12682,7 +12967,7 @@ fn pool_overview_json(
     let orchard = value_pool_zat(&summary.pools, "orchard");
     let ironwood = value_pool_zat(&summary.pools, "ironwood");
     let shielded = total_value_pools_zat([sprout, sapling, orchard, ironwood])?;
-    let chain_supply = complete_chain_supply_zat(&summary.pools)?;
+    let chain_supply = value_pool_chain_supply(&summary.pools)?.known_zat();
     let history_complete = value_pool_history_is_historically_complete(history)?;
     let mut unavailable = Vec::new();
     if !history_complete {
@@ -13220,29 +13505,60 @@ fn total_value_pools_zat(
     Ok(Some(total_zat))
 }
 
-fn complete_chain_supply_zat(
-    pools: &[wallet::ChainValuePool],
-) -> Result<Option<i64>, CipherscanRestError> {
-    if CIPHERSCAN_VALUE_POOL_IDS
-        .iter()
-        .any(|id| value_pool_zat(pools, id).is_none())
-    {
-        return Ok(None);
-    }
+/// Chain supply derived from one value-pool snapshot.
+///
+/// The two unavailable cases stay distinct because surfaces treat them
+/// differently: a missing pool value keeps each surface's missing-field
+/// behavior, and only a non-zero pool of unknown semantics degrades it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ValuePoolChainSupply<Zat> {
+    /// Sum of the required pools and any optional known pool, such as the
+    /// FDLDF lockbox, that the node reports.
+    Known(Zat),
+    /// A required pool is absent, or a required or monitored pool has no
+    /// value.
+    MissingPoolValue,
+    /// Every required and monitored pool is valued, but a pool whose supply
+    /// semantics Cipherscan does not know holds a non-zero value. It may be value the node excludes from
+    /// issued supply, such as the NU7 NSM reserve, so it is neither summed nor
+    /// silently dropped.
+    UnknownPoolValue,
+}
 
-    let mut chain_supply_zat = 0_i64;
-    for pool in pools {
-        let Some(pool_value_zat) = pool.chain_value_zat else {
-            if CIPHERSCAN_VALUE_POOL_IDS.contains(&pool.id.as_str()) || pool.monitored {
-                return Ok(None);
-            }
-            continue;
-        };
-        chain_supply_zat = chain_supply_zat.checked_add(pool_value_zat).ok_or(
-            CipherscanRestError::InvalidUpstreamField("value_pool_summary.pools.chain_value_zat"),
-        )?;
+impl<Zat> ValuePoolChainSupply<Zat> {
+    /// The supply, or `None` for either unavailable case. Callers that use it
+    /// must report each cause separately.
+    fn known_zat(self) -> Option<Zat> {
+        match self {
+            Self::Known(chain_supply_zat) => Some(chain_supply_zat),
+            Self::MissingPoolValue | Self::UnknownPoolValue => None,
+        }
     }
-    Ok(Some(chain_supply_zat))
+}
+
+fn value_pool_chain_supply(
+    pools: &[wallet::ChainValuePool],
+) -> Result<ValuePoolChainSupply<i64>, CipherscanRestError> {
+    if !value_pools_are_complete(pools) {
+        return Ok(ValuePoolChainSupply::MissingPoolValue);
+    }
+    if has_unknown_nonzero_value_pool(pools) {
+        return Ok(ValuePoolChainSupply::UnknownPoolValue);
+    }
+    Ok(total_value_pools_zat(
+        CIPHERSCAN_VALUE_POOL_IDS
+            .iter()
+            .map(|id| value_pool_zat(pools, id))
+            .chain(
+                OPTIONAL_CIPHERSCAN_VALUE_POOL_IDS
+                    .iter()
+                    .map(|id| Some(value_pool_zat(pools, id).unwrap_or_default())),
+            ),
+    )?
+    .map_or(
+        ValuePoolChainSupply::MissingPoolValue,
+        ValuePoolChainSupply::Known,
+    ))
 }
 
 fn value_pools_are_complete(pools: &[wallet::ChainValuePool]) -> bool {
@@ -14239,15 +14555,16 @@ fn parse_orchard_candidate_scan_range(
         return Err("Viewing keys are not accepted");
     }
     let range = parse_scan_range(body, true)?;
-    if range.end_height.saturating_sub(range.start_height)
-        > u64::from(MAX_ORCHARD_CANDIDATE_SCAN_BLOCKS)
-    {
-        return Err("Range too large (max 8064 blocks)");
-    }
-    Ok(OrchardCandidateScanRange {
+    let range = OrchardCandidateScanRange {
         start_height: u32::try_from(range.start_height).map_err(|_| "Invalid block heights")?,
         end_height: u32::try_from(range.end_height).map_err(|_| "Invalid block heights")?,
-    })
+    };
+    // Both ends are inclusive, so the budget counts blocks, not the distance
+    // between the two heights.
+    if range.total_blocks() > u64::from(ORCHARD_CANDIDATE_SCAN_BLOCK_BUDGET) {
+        return Err(ORCHARD_CANDIDATE_SCAN_RANGE_TOO_LARGE);
+    }
+    Ok(range)
 }
 
 fn scan_height_field(body: &Value, field: &str) -> ScanHeightField {
@@ -15021,16 +15338,24 @@ fn network_supply_json(
                     "value_pool_summary.pools.chain_value_zat",
                 ))
         })?;
-    let chain_supply_zat = complete_chain_supply_zat(pools)?.ok_or(
-        CipherscanRestError::MissingUpstreamField("value_pool_summary.pools.chain_value_zat"),
-    )?;
-    let total_shielded_zec = zec_from_zatoshis(total_shielded_zat);
-    let chain_supply_zec = zec_from_zatoshis(chain_supply_zat);
-    let shielded_percentage = if chain_supply_zec == 0.0 {
-        0.0
-    } else {
-        (total_shielded_zec / chain_supply_zec) * 100.0
+    let chain_supply_zat = match value_pool_chain_supply(pools)? {
+        ValuePoolChainSupply::Known(chain_supply_zat) => Some(chain_supply_zat),
+        ValuePoolChainSupply::UnknownPoolValue => None,
+        ValuePoolChainSupply::MissingPoolValue => {
+            return Err(CipherscanRestError::MissingUpstreamField(
+                "value_pool_summary.pools.chain_value_zat",
+            ));
+        }
     };
+    let total_shielded_zec = zec_from_zatoshis(total_shielded_zat);
+    let chain_supply_zec = chain_supply_zat.map(zec_from_zatoshis);
+    let shielded_percentage = chain_supply_zec.map(|chain_supply_zec| {
+        if chain_supply_zec == 0.0 {
+            0.0
+        } else {
+            (total_shielded_zec / chain_supply_zec) * 100.0
+        }
+    });
     let has_unknown_nonzero_pool = has_unknown_nonzero_value_pool(pools);
     let is_degraded = has_unknown_nonzero_pool;
     let mut unavailable = Vec::new();
@@ -17786,24 +18111,42 @@ mod tests {
                 end_height: 12,
             })
         );
+        // 1..=8,064 is exactly the 8,064 blocks the error text names.
+        let widest = parse_orchard_candidate_scan_range(&json!({
+            "startHeight": 1,
+            "endHeight": ORCHARD_CANDIDATE_SCAN_BLOCK_BUDGET,
+        }));
         assert_eq!(
-            parse_orchard_candidate_scan_range(&json!({
-                "startHeight": 1,
-                "endHeight": MAX_ORCHARD_CANDIDATE_SCAN_BLOCKS + 1,
-            }))
-            .ok(),
-            Some(OrchardCandidateScanRange {
+            widest,
+            Ok(OrchardCandidateScanRange {
                 start_height: 1,
-                end_height: 8_065,
+                end_height: 8_064,
             })
         );
         assert_eq!(
+            widest.map(OrchardCandidateScanRange::total_blocks),
+            Ok(u64::from(ORCHARD_CANDIDATE_SCAN_BLOCK_BUDGET))
+        );
+        // One block more, 1..=8,065, is over the budget.
+        assert_eq!(
             parse_orchard_candidate_scan_range(&json!({
                 "startHeight": 1,
-                "endHeight": MAX_ORCHARD_CANDIDATE_SCAN_BLOCKS + 2,
+                "endHeight": ORCHARD_CANDIDATE_SCAN_BLOCK_BUDGET + 1,
             }))
             .err(),
-            Some("Range too large (max 8064 blocks)")
+            Some(ORCHARD_CANDIDATE_SCAN_RANGE_TOO_LARGE)
+        );
+        assert_eq!(
+            parse_orchard_candidate_scan_range(&json!({
+                "startHeight": 0,
+                "endHeight": ORCHARD_CANDIDATE_SCAN_BLOCK_BUDGET,
+            }))
+            .err(),
+            Some(ORCHARD_CANDIDATE_SCAN_RANGE_TOO_LARGE)
+        );
+        assert_eq!(
+            ORCHARD_CANDIDATE_SCAN_RANGE_TOO_LARGE,
+            format!("Range too large (max {ORCHARD_CANDIDATE_SCAN_BLOCK_BUDGET} blocks)")
         );
         assert_eq!(
             parse_orchard_candidate_scan_range(&json!({
@@ -20694,11 +21037,19 @@ mod tests {
                 block_height,
                 block_hash: SAMPLE_BLOCK_HASH.to_owned(),
                 block_time_unix_seconds: current_day - days_ago * UNIX_SECONDS_PER_DAY + 1,
-                pools: vec![explorer::ValuePoolBalance {
-                    id: "transparent".to_owned(),
-                    monitored: true,
-                    value_zat: Some(chain_supply_zat),
-                }],
+                // Every required pool is reported; only transparent holds value.
+                pools: CIPHERSCAN_VALUE_POOL_IDS
+                    .into_iter()
+                    .map(|id| explorer::ValuePoolBalance {
+                        id: id.to_owned(),
+                        monitored: true,
+                        value_zat: Some(if id == "transparent" {
+                            chain_supply_zat
+                        } else {
+                            0
+                        }),
+                    })
+                    .collect(),
             }
         };
         let history = value_pool_history_test_response(
@@ -20710,7 +21061,7 @@ mod tests {
         let supply = chain_supply_summary_from_zats(1_300)?;
         let response = emission_json(
             &subsidy,
-            &supply,
+            Some(&supply),
             &value_pool_test_source_tip(10),
             &history,
             "7d",
@@ -20738,7 +21089,7 @@ mod tests {
         let incomplete = value_pool_history_test_response(10, false, Vec::new());
         let response = emission_json(
             &subsidy,
-            &supply,
+            Some(&supply),
             &value_pool_test_source_tip(10),
             &incomplete,
             "1y",
@@ -20751,7 +21102,7 @@ mod tests {
         assert!(
             emission_json(
                 &subsidy,
-                &supply,
+                Some(&supply),
                 &value_pool_test_source_tip(11),
                 &incomplete,
                 "1y",
@@ -20825,68 +21176,154 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn network_supply_json_includes_valued_unknown_pools() -> Result<(), CipherscanRestError> {
-        let pools = vec![
-            wallet::ChainValuePool {
-                id: String::from("transparent"),
-                monitored: true,
-                chain_value_zat: Some(1_000),
-            },
-            wallet::ChainValuePool {
-                id: String::from("sprout"),
-                monitored: true,
-                chain_value_zat: Some(0),
-            },
-            wallet::ChainValuePool {
-                id: String::from("sapling"),
-                monitored: true,
-                chain_value_zat: Some(0),
-            },
-            wallet::ChainValuePool {
-                id: String::from("orchard"),
-                monitored: true,
-                chain_value_zat: Some(0),
-            },
-            wallet::ChainValuePool {
-                id: String::from("ironwood"),
-                monitored: true,
-                chain_value_zat: Some(0),
-            },
-            wallet::ChainValuePool {
-                id: String::from("lockbox"),
-                monitored: true,
-                chain_value_zat: Some(0),
-            },
-            wallet::ChainValuePool {
-                id: String::from("future-pool"),
-                monitored: true,
-                chain_value_zat: Some(200),
-            },
-        ];
+    fn value_pools_with_unknown_pool(unknown_pool_zat: i64) -> Vec<wallet::ChainValuePool> {
+        let known_pool = |id: &str, chain_value_zat: i64| wallet::ChainValuePool {
+            id: id.to_owned(),
+            monitored: true,
+            chain_value_zat: Some(chain_value_zat),
+        };
+        vec![
+            known_pool("transparent", 1_000),
+            known_pool("sprout", 0),
+            known_pool("sapling", 100),
+            known_pool("orchard", 0),
+            known_pool("ironwood", 0),
+            known_pool("lockbox", 0),
+            known_pool("future-pool", unknown_pool_zat),
+        ]
+    }
 
-        let supply = network_supply_json("zcash-testnet", "NU6.3", &pools)?;
-        let overview = pool_overview_json(
-            &explorer::ValuePoolSummaryResponse {
-                freshness: Some(rich_list_freshness(10)),
-                pools,
-                source_tip: Some(value_pool_test_source_tip(10)),
-            },
-            &value_pool_history_test_response(10, false, Vec::new()),
-        )?;
+    fn history_point_with_unknown_pool(
+        day_start_unix_seconds: i64,
+        block_height: u32,
+        unknown_pool_zat: u64,
+    ) -> explorer::ValuePoolBalanceHistoryPoint {
+        explorer::ValuePoolBalanceHistoryPoint {
+            day_start_unix_seconds,
+            block_height,
+            block_hash: SAMPLE_BLOCK_HASH.to_owned(),
+            block_time_unix_seconds: day_start_unix_seconds + 1,
+            pools: value_pools_with_unknown_pool(0)
+                .into_iter()
+                .map(|pool| explorer::ValuePoolBalance {
+                    value_zat: if pool.id == "future-pool" {
+                        Some(unknown_pool_zat)
+                    } else {
+                        pool.chain_value_zat.and_then(|zat| u64::try_from(zat).ok())
+                    },
+                    id: pool.id,
+                    monitored: pool.monitored,
+                })
+                .collect(),
+        }
+    }
 
-        assert_eq!(supply["chainSupply"], json!(0.000_012));
-        assert_eq!(supply["degraded"], json!(true));
-        assert!(
-            supply["unavailable"]
-                .as_array()
-                .is_some_and(|fields| !fields.is_empty())
-        );
-        assert!(overview["unavailable"].as_array().is_some_and(|reasons| {
+    fn reports_unknown_pool_reason(response: &Value) -> bool {
+        response["unavailable"].as_array().is_some_and(|reasons| {
             reasons
                 .iter()
                 .any(|reason| reason == UNKNOWN_VALUE_POOL_SEMANTICS_UNAVAILABLE)
-        }));
+        })
+    }
+
+    #[test]
+    fn current_chain_supply_is_unavailable_when_an_unknown_pool_is_nonzero()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let summary = explorer::ValuePoolSummaryResponse {
+            freshness: Some(rich_list_freshness(10)),
+            pools: value_pools_with_unknown_pool(200),
+            source_tip: Some(value_pool_test_source_tip(10)),
+        };
+        let history = value_pool_history_test_response(10, false, Vec::new());
+        let component_summary = TransactionComponentSummaryResponse {
+            freshness: Some(rich_list_freshness(10)),
+            totals: Some(explorer::TransactionComponentTotals::default()),
+            ..Default::default()
+        };
+
+        let supply = network_supply_json("zcash-testnet", "NU6.3", &summary.pools)?;
+        let overview = pool_overview_json(&summary, &history)?;
+        let privacy = privacy_stats_json(
+            &summary,
+            &history,
+            &component_summary,
+            &component_summary,
+            &component_summary,
+            &component_summary,
+            &component_summary,
+            OffsetDateTime::now_utc(),
+        )?;
+        let emission_supply = emission_chain_supply_summary(&summary.pools)?;
+        let emission = emission_json(
+            &derive_chain_subsidy_summary(Network::ZcashTestnet, 10)?,
+            emission_supply.as_ref(),
+            &value_pool_test_source_tip(10),
+            &history,
+            "7d",
+        )?;
+
+        assert_eq!(supply["chainSupply"], Value::Null);
+        assert_eq!(supply["shieldedPercentage"], Value::Null);
+        assert_eq!(supply["transparent"], json!(0.000_01));
+        assert_eq!(supply["degraded"], json!(true));
+        assert!(reports_unknown_pool_reason(&supply));
+        assert_eq!(overview["current"]["chainSupply"], Value::Null);
+        assert!(reports_unknown_pool_reason(&overview));
+        assert_eq!(privacy["shieldedPool"]["chainSupply"], Value::Null);
+        assert!(reports_unknown_pool_reason(&privacy));
+        assert!(emission_supply.is_none());
+        assert_eq!(emission["circulating"], Value::Null);
+        assert_eq!(emission["circulatingPct"], Value::Null);
+        assert_eq!(emission["degraded"], json!(true));
+        assert!(reports_unknown_pool_reason(&emission));
+        Ok(())
+    }
+
+    #[test]
+    fn current_chain_supply_ignores_a_zero_unknown_pool() -> Result<(), CipherscanRestError> {
+        let pools = value_pools_with_unknown_pool(0);
+
+        let supply = network_supply_json("zcash-testnet", "NU6.3", &pools)?;
+
+        assert_eq!(supply["chainSupply"], json!(0.000_011));
+        assert_eq!(supply["degraded"], json!(false));
+        assert_eq!(
+            value_pool_chain_supply(&pools)?,
+            ValuePoolChainSupply::Known(1_100)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn history_chain_supply_is_unavailable_when_an_unknown_pool_is_nonzero()
+    -> Result<(), CipherscanRestError> {
+        let current_day = calendar_date_start_unix_seconds(OffsetDateTime::now_utc().date());
+        let history = value_pool_history_test_response(
+            10,
+            true,
+            vec![
+                history_point_with_unknown_pool(current_day, 10, 200),
+                history_point_with_unknown_pool(current_day - UNIX_SECONDS_PER_DAY, 9, 0),
+            ],
+        );
+
+        let pool_history = value_pool_history_json("7d", "zec", &history)?;
+        let emission = emission_json(
+            &derive_chain_subsidy_summary(Network::ZcashTestnet, 10)?,
+            Some(&chain_supply_summary_from_zats(1_100)?),
+            &value_pool_test_source_tip(10),
+            &history,
+            "7d",
+        )?;
+
+        assert_eq!(pool_history["points"][0]["chainSupply"], json!(0.000_011));
+        assert_eq!(pool_history["points"][1]["chainSupply"], Value::Null);
+        assert_eq!(pool_history["points"][1]["shieldedSupplyPct"], Value::Null);
+        assert!(reports_unknown_pool_reason(&pool_history));
+        assert_eq!(emission["supplyHistory"], json!([]));
+        assert_eq!(emission["dailyEmission"], json!([]));
+        assert_eq!(emission["degraded"], json!(true));
+        assert!(reports_unknown_pool_reason(&emission));
         Ok(())
     }
 
@@ -20949,6 +21386,75 @@ mod tests {
         Ok(())
     }
 
+    /// History pools with the values of [`KNOWN_POOL_VALUES_ZAT`], plus
+    /// `extra_pools`, all monitored unless an extra pool says otherwise.
+    fn known_history_pools(
+        extra_pools: impl IntoIterator<Item = explorer::ValuePoolBalance>,
+    ) -> Vec<explorer::ValuePoolBalance> {
+        KNOWN_POOL_VALUES_ZAT
+            .into_iter()
+            .map(|(id, value_zat)| explorer::ValuePoolBalance {
+                id: id.to_owned(),
+                monitored: true,
+                value_zat: Some(value_zat),
+            })
+            .chain(extra_pools)
+            .collect()
+    }
+
+    #[test]
+    fn history_point_chain_supply_counts_the_fdldf_lockbox_like_the_current_supply() {
+        let fdldf = explorer::ValuePoolBalance {
+            id: String::from("fdldf"),
+            monitored: true,
+            value_zat: Some(500),
+        };
+
+        assert_eq!(
+            history_point_chain_supply(&known_history_pools([])).ok(),
+            Some(ValuePoolChainSupply::Known(2_000))
+        );
+        assert_eq!(
+            history_point_chain_supply(&known_history_pools([fdldf])).ok(),
+            Some(ValuePoolChainSupply::Known(2_500))
+        );
+    }
+
+    #[test]
+    fn history_point_chain_supply_fails_when_a_required_pool_is_omitted() {
+        let without_sapling = known_history_pools([])
+            .into_iter()
+            .filter(|pool| pool.id != "sapling")
+            .collect::<Vec<_>>();
+
+        assert_eq!(
+            history_point_chain_supply(&without_sapling).ok(),
+            Some(ValuePoolChainSupply::MissingPoolValue)
+        );
+    }
+
+    #[test]
+    fn history_point_chain_supply_ignores_an_unvalued_unmonitored_unknown_pool() {
+        let unmonitored_unknown = explorer::ValuePoolBalance {
+            id: String::from("future-pool"),
+            monitored: false,
+            value_zat: None,
+        };
+        let monitored_unknown = explorer::ValuePoolBalance {
+            monitored: true,
+            ..unmonitored_unknown.clone()
+        };
+
+        assert_eq!(
+            history_point_chain_supply(&known_history_pools([unmonitored_unknown])).ok(),
+            Some(ValuePoolChainSupply::Known(2_000))
+        );
+        assert_eq!(
+            history_point_chain_supply(&known_history_pools([monitored_unknown])).ok(),
+            Some(ValuePoolChainSupply::MissingPoolValue)
+        );
+    }
+
     #[test]
     fn privacy_history_supply_includes_a_reported_fdldf_lockbox() -> Result<(), CipherscanRestError>
     {
@@ -20977,6 +21483,125 @@ mod tests {
             privacy_history_shielded_pool_zat(&point(Some(500)))?,
             Some(600)
         );
+        Ok(())
+    }
+
+    #[test]
+    fn incomplete_value_pools_keep_their_errors_beside_a_nonzero_unknown_pool()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let unvalued_sapling = value_pools_with_unknown_pool(200)
+            .into_iter()
+            .map(|pool| wallet::ChainValuePool {
+                chain_value_zat: if pool.id == "sapling" {
+                    None
+                } else {
+                    pool.chain_value_zat
+                },
+                ..pool
+            })
+            .collect::<Vec<_>>();
+        let missing_sapling = value_pools_with_unknown_pool(200)
+            .into_iter()
+            .filter(|pool| pool.id != "sapling")
+            .collect::<Vec<_>>();
+        let history = value_pool_history_test_response(10, false, Vec::new());
+        let component_summary = TransactionComponentSummaryResponse {
+            freshness: Some(rich_list_freshness(10)),
+            totals: Some(explorer::TransactionComponentTotals::default()),
+            ..Default::default()
+        };
+
+        for pools in [unvalued_sapling, missing_sapling] {
+            let summary = explorer::ValuePoolSummaryResponse {
+                freshness: Some(rich_list_freshness(10)),
+                pools,
+                source_tip: Some(value_pool_test_source_tip(10)),
+            };
+            let overview = pool_overview_json(&summary, &history)?;
+            let privacy = privacy_stats_json(
+                &summary,
+                &history,
+                &component_summary,
+                &component_summary,
+                &component_summary,
+                &component_summary,
+                &component_summary,
+                OffsetDateTime::now_utc(),
+            )?;
+
+            assert!(matches!(
+                network_supply_json("zcash-testnet", "NU6.3", &summary.pools),
+                Err(CipherscanRestError::MissingUpstreamField(
+                    "value_pool_summary.pools.chain_value_zat"
+                ))
+            ));
+            assert!(matches!(
+                emission_chain_supply_summary(&summary.pools),
+                Err(CipherscanRestError::MissingUpstreamField(
+                    "value_pool_summary.pools.chain_value_zat"
+                ))
+            ));
+            assert_eq!(overview["current"]["chainSupply"], Value::Null);
+            assert!(overview["unavailable"].as_array().is_some_and(|reasons| {
+                reasons
+                    .iter()
+                    .any(|reason| reason == VALUE_POOL_TOTALS_UNAVAILABLE)
+            }));
+            assert_eq!(privacy["shieldedPool"]["chainSupply"], Value::Null);
+            assert!(privacy["unavailable"].as_array().is_some_and(|reasons| {
+                reasons
+                    .iter()
+                    .any(|reason| reason == VALUE_POOL_TOTALS_UNAVAILABLE)
+            }));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn incomplete_history_points_keep_their_errors_beside_a_nonzero_unknown_pool()
+    -> Result<(), CipherscanRestError> {
+        let current_day = calendar_date_start_unix_seconds(OffsetDateTime::now_utc().date());
+        let mut incomplete_point = history_point_with_unknown_pool(current_day, 10, 200);
+        for pool in &mut incomplete_point.pools {
+            if pool.id == "sapling" {
+                pool.value_zat = None;
+            }
+        }
+        let history = value_pool_history_test_response(
+            10,
+            true,
+            vec![
+                incomplete_point,
+                history_point_with_unknown_pool(current_day - UNIX_SECONDS_PER_DAY, 9, 0),
+            ],
+        );
+
+        let pool_history = value_pool_history_json("7d", "zec", &history)?;
+        let emission = emission_json(
+            &derive_chain_subsidy_summary(Network::ZcashTestnet, 10)?,
+            Some(&chain_supply_summary_from_zats(1_100)?),
+            &value_pool_test_source_tip(10),
+            &history,
+            "7d",
+        );
+        let emission_with_unknown_current_supply = emission_json(
+            &derive_chain_subsidy_summary(Network::ZcashTestnet, 10)?,
+            None,
+            &value_pool_test_source_tip(10),
+            &history,
+            "7d",
+        );
+
+        for emission in [emission, emission_with_unknown_current_supply] {
+            assert!(matches!(
+                emission,
+                Err(CipherscanRestError::MissingUpstreamField(
+                    "value_pool_balance_history.points.pools.value_zat"
+                ))
+            ));
+        }
+        assert_eq!(pool_history["points"][1]["chainSupply"], Value::Null);
+        assert_eq!(pool_history["degraded"], Value::Null);
         Ok(())
     }
 
@@ -22343,7 +22968,12 @@ mod tests {
             ],
             ..Default::default()
         };
-        let clock = usage_clock_json("90d", &distribution);
+        let window = UsageClockWindow {
+            start_height: 100,
+            end_height: 103,
+            block_cap_reached: false,
+        };
+        let clock = usage_clock_json("90d", window, &distribution);
 
         assert_eq!(clock["period"], json!("90d"));
         assert_eq!(clock["dateRange"]["from"], json!("2025-01-05"));
@@ -22378,8 +23008,236 @@ mod tests {
         assert_eq!(usage_clock_peak_hour(&hourly), 3);
         assert_eq!(usage_clock_low_hour(&hourly), 0);
         assert_eq!(json!(usage_clock_peak_to_low_ratio(10, 5)), json!(2.0));
-        assert_eq!(usage_clock_block_limit("all"), MAX_USAGE_CLOCK_BLOCKS);
-        assert_eq!(usage_clock_block_limit("30d"), MAX_USAGE_CLOCK_BLOCKS);
+    }
+
+    /// NU7 height in the node-reported test table. It matches no built-in
+    /// `zebra-chain` schedule, so era boundaries taken from library defaults
+    /// instead of the node's table fail these tests.
+    const NODE_NU7_HEIGHT: u32 = 2_000_000;
+
+    /// The testkit's node-reported Regtest table with NU7 moved to
+    /// [`NODE_NU7_HEIGHT`], standing in for a node with its own schedule.
+    fn node_reported_activations() -> Result<NetworkUpgradeActivations, CipherscanRestError> {
+        let activations = zinder_testkit::sample_regtest_upgrade_activations()
+            .activations()
+            .iter()
+            .cloned()
+            .map(|mut activation| {
+                if activation.name == "NU7" {
+                    activation.activation_height = BlockHeight::new(NODE_NU7_HEIGHT);
+                }
+                activation
+            })
+            .collect();
+        NetworkUpgradeActivations::new(Network::ZcashRegtest, activations)
+            .map_err(|error| chain_economics_unavailable(error.to_string()))
+    }
+
+    fn node_target_spacing_seconds(
+        activations: &NetworkUpgradeActivations,
+        height: u32,
+    ) -> Result<i64, CipherscanRestError> {
+        let spacing =
+            upgrade_target_spacing_seconds(activations.active_at(BlockHeight::new(height)))?;
+        i64::try_from(spacing).map_err(|error| chain_economics_unavailable(error.to_string()))
+    }
+    const THIRTY_DAYS_SECONDS: i64 = 30 * 86_400;
+
+    /// Builds the usage-clock response for `period` over a synthetic chain
+    /// that follows [`node_reported_activations`] and whose blocks arrive
+    /// exactly at target spacing, ending at `tip_height`.
+    fn synthetic_usage_clock(
+        tip_height: u32,
+        period: &str,
+        block_cap: u32,
+    ) -> Result<(UsageClockWindow, Value), CipherscanRestError> {
+        let activations = node_reported_activations()?;
+        let window = usage_clock_window(
+            &activations,
+            tip_height,
+            usage_clock_period_seconds(period),
+            block_cap,
+        )?;
+        let tip_time_unix_seconds = 1_900_000_000_i64;
+        let mut first_block_time_unix_seconds = tip_time_unix_seconds;
+        for height in (window.start_height + 1)..=window.end_height {
+            first_block_time_unix_seconds -= node_target_spacing_seconds(&activations, height)?;
+        }
+        let block_count = window.end_height - window.start_height + 1;
+        let distribution = explorer::BlockActivityDistributionResponse {
+            start_height: window.start_height,
+            end_height: window.end_height,
+            materialized_block_count: block_count,
+            first_block_time_unix_seconds: Some(first_block_time_unix_seconds),
+            last_block_time_unix_seconds: Some(tip_time_unix_seconds),
+            ..Default::default()
+        };
+        Ok((window, usage_clock_json(period, window, &distribution)))
+    }
+
+    fn assert_usage_clock_covers_thirty_days(
+        tip_height: u32,
+        expected_start_height: u32,
+    ) -> Result<(), CipherscanRestError> {
+        let activations = node_reported_activations()?;
+        let (window, clock) = synthetic_usage_clock(tip_height, "30d", u32::MAX)?;
+
+        assert_eq!(window.start_height, expected_start_height);
+        assert!(!window.block_cap_reached);
+        // The first sampled block stands for its own spacing before its time,
+        // so the window covers exactly the 30 days the label names.
+        let first_block_spacing = node_target_spacing_seconds(&activations, window.start_height)?;
+        assert_eq!(
+            clock["coveredSeconds"]
+                .as_i64()
+                .map(|covered| covered + first_block_spacing),
+            Some(THIRTY_DAYS_SECONDS)
+        );
+        assert_eq!(clock["periodCapped"], json!(false));
+        assert_eq!(clock["unavailable"].as_array().map(Vec::len), Some(1));
+
+        let (capped_window, capped_clock) =
+            synthetic_usage_clock(tip_height, "30d", MAX_USAGE_CLOCK_BLOCKS)?;
+        assert_eq!(
+            capped_window.start_height,
+            tip_height - (MAX_USAGE_CLOCK_BLOCKS - 1)
+        );
+        assert!(capped_window.block_cap_reached);
+        assert_eq!(capped_clock["periodCapped"], json!(true));
+        let covered_seconds = capped_clock["coveredSeconds"].as_i64();
+        assert!(covered_seconds.is_some_and(|covered| covered < THIRTY_DAYS_SECONDS));
+        let cap_reason = format!(
+            "The 30d period is cut short by the {MAX_USAGE_CLOCK_BLOCKS}-block sampling cap. The sampled blocks cover {} seconds of block time, shown in dateRange and coveredSeconds.",
+            covered_seconds.unwrap_or_default()
+        );
+        assert!(
+            capped_clock["unavailable"]
+                .as_array()
+                .is_some_and(|reasons| reasons.iter().any(|reason| reason == &json!(cap_reason)))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn usage_clock_period_before_nu7_counts_75_second_blocks() -> Result<(), CipherscanRestError> {
+        // 30 days at 75 seconds is 34,560 blocks.
+        // The last block before NU7 ends a window of 75-second blocks.
+        let tip_height = NODE_NU7_HEIGHT - 1;
+        assert_usage_clock_covers_thirty_days(tip_height, tip_height - 34_559)
+    }
+
+    #[test]
+    fn usage_clock_period_after_nu7_counts_25_second_blocks() -> Result<(), CipherscanRestError> {
+        // 30 days at 25 seconds is 103,680 blocks.
+        let tip_height = NODE_NU7_HEIGHT + 200_000;
+        assert_usage_clock_covers_thirty_days(tip_height, tip_height - 103_679)
+    }
+
+    #[test]
+    fn usage_clock_period_spanning_nu7_counts_each_side_at_its_spacing()
+    -> Result<(), CipherscanRestError> {
+        // 10 days after activation at 25 seconds is 34,560 blocks, and the
+        // other 20 days before it at 75 seconds is 23,040 blocks.
+        let nu7_height = NODE_NU7_HEIGHT;
+        let tip_height = nu7_height + 34_560 - 1;
+        assert_usage_clock_covers_thirty_days(tip_height, nu7_height - 23_040)
+    }
+
+    /// NU8 height in the node-reported test table, above [`NODE_NU7_HEIGHT`].
+    const NODE_NU8_HEIGHT: u32 = NODE_NU7_HEIGHT + 1_000;
+
+    /// [`node_reported_activations`] plus NU8 at [`NODE_NU8_HEIGHT`] and an
+    /// upgrade the pinned cohort does not know at `unknown_height`.
+    fn activations_with_nu8_and_unknown(
+        unknown_height: u32,
+    ) -> Result<NetworkUpgradeActivations, CipherscanRestError> {
+        let mut entries = node_reported_activations()?.activations().to_vec();
+        entries.push(NetworkUpgradeActivation {
+            branch_id: ConsensusBranchId::new(0x42e1_3092),
+            activation_height: BlockHeight::new(NODE_NU8_HEIGHT),
+            name: "NU8".to_owned(),
+        });
+        entries.push(NetworkUpgradeActivation {
+            branch_id: ConsensusBranchId::new(0xffff_0001),
+            activation_height: BlockHeight::new(unknown_height),
+            name: "NU9".to_owned(),
+        });
+        NetworkUpgradeActivations::new(Network::ZcashRegtest, entries)
+            .map_err(|error| chain_economics_unavailable(error.to_string()))
+    }
+
+    #[test]
+    fn usage_clock_window_counts_nu8_blocks_at_the_cohort_spacing()
+    -> Result<(), CipherscanRestError> {
+        let activations = activations_with_nu8_and_unknown(NODE_NU8_HEIGHT + 100_000)?;
+        assert_eq!(
+            node_target_spacing_seconds(&activations, NODE_NU8_HEIGHT)?,
+            25
+        );
+
+        // One hour ending inside NU8 is 144 blocks at 25 seconds, and the
+        // window crosses back into NU7 at the same spacing.
+        let tip_height = NODE_NU8_HEIGHT + 99;
+        let window = usage_clock_window(
+            &activations,
+            tip_height,
+            Some(3_600),
+            MAX_USAGE_CLOCK_BLOCKS,
+        )?;
+        assert_eq!(window.start_height, tip_height - 143);
+        assert!((NODE_NU7_HEIGHT..NODE_NU8_HEIGHT).contains(&window.start_height));
+        assert!(!window.block_cap_reached);
+        Ok(())
+    }
+
+    #[test]
+    fn usage_clock_window_refuses_an_upgrade_the_cohort_has_no_spacing_for()
+    -> Result<(), CipherscanRestError> {
+        let unknown_height = NODE_NU8_HEIGHT + 1_000;
+        let activations = activations_with_nu8_and_unknown(unknown_height)?;
+
+        // An announced upgrade above the tip does not affect the window.
+        let below_unknown = usage_clock_window(
+            &activations,
+            unknown_height - 1,
+            usage_clock_period_seconds("30d"),
+            MAX_USAGE_CLOCK_BLOCKS,
+        )?;
+        assert_eq!(
+            below_unknown.start_height,
+            unknown_height - 1 - (MAX_USAGE_CLOCK_BLOCKS - 1)
+        );
+
+        // Once it is active, the adapter fails instead of guessing a spacing.
+        let past_unknown = usage_clock_window(
+            &activations,
+            unknown_height,
+            usage_clock_period_seconds("30d"),
+            MAX_USAGE_CLOCK_BLOCKS,
+        );
+        assert!(matches!(
+            past_unknown,
+            Err(CipherscanRestError::ChainEconomicsUnavailable(reason)) if reason.contains("NU9")
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn usage_clock_window_stops_at_genesis_without_a_cap_reason() -> Result<(), CipherscanRestError>
+    {
+        let (window, clock) = synthetic_usage_clock(500, "30d", MAX_USAGE_CLOCK_BLOCKS)?;
+        assert_eq!(window.start_height, 0);
+        assert!(!window.block_cap_reached);
+        assert_eq!(clock["periodCapped"], json!(false));
+
+        let (all_window, all_clock) =
+            synthetic_usage_clock(NODE_NU7_HEIGHT, "all", MAX_USAGE_CLOCK_BLOCKS)?;
+        assert_eq!(
+            all_window.start_height,
+            NODE_NU7_HEIGHT - (MAX_USAGE_CLOCK_BLOCKS - 1)
+        );
+        assert_eq!(all_clock["periodCapped"], json!(true));
+        Ok(())
     }
 
     #[test]
@@ -22401,7 +23259,12 @@ mod tests {
             ..Default::default()
         };
 
-        let clock = usage_clock_json("90d", &distribution);
+        let window = UsageClockWindow {
+            start_height: 100,
+            end_height: 103,
+            block_cap_reached: false,
+        };
+        let clock = usage_clock_json("90d", window, &distribution);
 
         assert_eq!(clock["missingBlockCount"], json!(1));
         assert_eq!(clock["degraded"], json!(true));
