@@ -65,6 +65,26 @@ pub(crate) fn path(root: &Path, id: u64) -> io::Result<PathBuf> {
     sibling(root, &format!(".generation-{id:016x}"))
 }
 
+// A secondary can create its leaf directory. A retained name can also be
+// temporarily absent if pruning stopped before the active set was updated.
+fn directory_identity(path: &Path) -> io::Result<impl Eq + use<>> {
+    #[cfg(unix)]
+    let resolve = |path: &Path| {
+        use std::os::unix::fs::MetadataExt as _;
+        path.metadata().map(|meta| (meta.dev(), meta.ino()))
+    };
+    #[cfg(not(unix))]
+    let resolve = Path::canonicalize;
+    match resolve(path) {
+        Ok(identity) => Ok((identity, None)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            let name = path.file_name().ok_or(error)?;
+            Ok((resolve(parent(path))?, Some(name.to_owned())))
+        }
+        Err(error) => Err(error),
+    }
+}
+
 /// Keep the resolved directory alive even when a sibling becomes active.
 pub(crate) fn pin(path: &Path) -> io::Result<File> {
     let directory = File::open(path)?;
@@ -96,6 +116,19 @@ pub(crate) fn new_id(root: &Path) -> io::Result<u64> {
 }
 
 impl ActiveSet {
+    pub(crate) fn contains_directory(&self, root: &Path, candidate: &Path) -> io::Result<bool> {
+        let candidate = directory_identity(candidate)?;
+        if candidate == directory_identity(root)? {
+            return Ok(true);
+        }
+        for id in std::iter::once(self.current).chain(self.retained.iter().copied()) {
+            if id != 0 && candidate == directory_identity(&path(root, id)?)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     pub(crate) fn read(root: &Path) -> io::Result<Self> {
         let pointer = sibling(root, ".active")?;
         let bytes = match fs::read(&pointer) {
