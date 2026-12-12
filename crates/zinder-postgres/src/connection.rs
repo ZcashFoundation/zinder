@@ -829,6 +829,9 @@ fn handshake_error(operation: &'static str, error: &tokio_postgres::Error) -> Po
         Some(&SqlState::INVALID_CATALOG_NAME) => {
             PostgresStoreError::admission("POSTGRES_DATABASE_NOT_FOUND")
         }
+        Some(&SqlState::INSUFFICIENT_PRIVILEGE) => {
+            PostgresStoreError::admission("POSTGRES_CONNECT_DENIED")
+        }
         _ => PostgresStoreError::Connect {
             operation,
             detail: error.to_string(),
