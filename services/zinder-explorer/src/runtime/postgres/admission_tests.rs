@@ -21,7 +21,7 @@ async fn startup_reports_the_hold_even_when_the_writer_lease_has_expired() -> ey
     let (report, park, has_reader) = with_runtime_database(async |db| {
         let schema = "zpg_explorer_expired_lease";
         let pool = PostgresPoolConfig::new(db.url.as_str().to_owned().into(), schema);
-        zinder_postgres::apply_migrations(pool.clone()).await?;
+        zinder_postgres::apply_migrations(pool.clone(), zinder_core::Network::ZcashRegtest).await?;
         let segments = tempfile::tempdir()?;
         let blobs: Arc<dyn SegmentBlobStore> = Arc::new(FsSegmentBlobStore::open(segments.path())?);
         let login = db.login("zinder_reader").await?;
@@ -42,7 +42,7 @@ async fn migration_journal_blocks_explorer_until_it_clears() -> eyre::Result<()>
     with_runtime_database(async |db| {
         let schema = "zpg_explorer_migration";
         let pool = PostgresPoolConfig::new(db.url.as_str().to_owned().into(), schema);
-        zinder_postgres::apply_migrations(pool.clone()).await?;
+        zinder_postgres::apply_migrations(pool.clone(), zinder_core::Network::ZcashRegtest).await?;
         let segments = tempfile::tempdir()?;
         let blobs: Arc<dyn SegmentBlobStore> = Arc::new(FsSegmentBlobStore::open(segments.path())?);
         let _writer = build_store(&pool, &blobs).await?;

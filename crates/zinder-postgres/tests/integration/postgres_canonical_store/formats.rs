@@ -374,9 +374,9 @@ async fn golden_format_postgres_migrations_and_regtest_rows() -> Result<()> {
             .await?;
     }
     restore_segment_blobs(&client, &fresh, &restored).await?;
-    apply_migrations(restored.write_pool_config()).await?;
+    apply_migrations(restored.write_pool_config(), Network::ZcashRegtest).await?;
     assert_eq!(
-        migration_status(restored.write_pool_config()).await?,
+        migration_status(restored.write_pool_config(), Network::ZcashRegtest).await?,
         Some(version)
     );
     assert_populated_tables(&client, &restored.schema_name).await?;

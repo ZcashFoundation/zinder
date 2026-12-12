@@ -420,6 +420,8 @@ impl Runner<'_> {
             db.write_opt(&writes, &options).map_err(rocks)?;
             super::crash_point(if stored.schema_version == step.to() {
                 "migration.step_complete"
+            } else if cursor.is_empty() {
+                "migration.first_batch"
             } else {
                 "migration.batch"
             });
@@ -525,9 +527,9 @@ pub(super) fn test_migration_raising_floor(
 
 #[cfg(test)]
 fn test_runner(root: &Path, network: Network, raise_floor: bool) -> Runner<'_> {
-    struct NoOp(bool);
+    struct NoOp<const RAISE_FLOOR: bool>;
 
-    impl Step for NoOp {
+    impl<const RAISE_FLOOR: bool> Step for NoOp<RAISE_FLOOR> {
         fn from(&self) -> u16 {
             1
         }
@@ -538,15 +540,24 @@ fn test_runner(root: &Path, network: Network, raise_floor: bool) -> Runner<'_> {
             &["block_header"]
         }
         fn raises_floor(&self) -> bool {
-            self.0
+            RAISE_FLOOR
         }
         fn batch(
             &self,
-            _: &DB,
+            db: &DB,
             cursor: &[u8],
             _: &mut WriteBatch,
         ) -> Result<Option<Vec<u8>>, Error> {
-            Ok(cursor.is_empty().then(|| vec![1]))
+            let persisted = db.get(MIGRATION_JOURNAL_KEY).map_err(rocks)?;
+            assert_eq!(persisted.as_deref().unwrap_or_default(), cursor);
+            Ok(match cursor {
+                [] => Some(vec![1]),
+                [1] => Some(vec![2]),
+                last => {
+                    assert_eq!(last, [2]);
+                    None
+                }
+            })
         }
     }
 
@@ -554,9 +565,9 @@ fn test_runner(root: &Path, network: Network, raise_floor: bool) -> Runner<'_> {
         root,
         network,
         steps: if raise_floor {
-            &[&NoOp(true)]
+            &[&NoOp::<true>]
         } else {
-            &[&NoOp(false)]
+            &[&NoOp::<false>]
         },
         target: 2,
     };

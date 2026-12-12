@@ -61,9 +61,10 @@ across the cluster, so use them only within one trust boundary.
 
 1. Supply the owner's URL to a separate migration job as
    `ZINDER_STORAGE__POSTGRES__MIGRATE_URL`. Set `ZINDER_STORAGE__ENGINE=postgres`,
-   the same schema and TLS settings as the writer, and run
+   `ZINDER_NETWORK__NAME`, and the same schema and TLS settings as the writer. Run
    `zinder migrate plan`, `zinder migrate apply`, then `zinder migrate verify`.
-   If the connection drops, run `apply` again. A non-empty schema without
+   Check the network and schema together if the command refuses a network
+   mismatch. If the connection drops, run `apply` again. A non-empty schema without
    the ledger requires a fresh build.
 2. As database administrator, restrict object creation and grant each login
    its group. Replace the database and login names in this example.

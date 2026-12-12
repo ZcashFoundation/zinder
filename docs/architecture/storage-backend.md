@@ -608,8 +608,11 @@ A non-empty PostgreSQL schema without `schema_migrations` predates the baseline.
 Only [`zinder migrate apply`](../reference/configuration.md#storage-migrations)
 creates the tables. Migration 1 installs them and records the SHA-256 of the
 embedded SQL in a single transaction. Its backfill cursor is null. The writer
-inserts the first metadata row when construction starts. Readers and writers
-require the ledger checksum and all tables, including `canonical_standard_fee`.
+inserts the first metadata row when construction starts, binding the schema
+to its network. Subsequent migration commands check that network against
+the writer's configuration. `apply` checks it inside the migration transaction
+before changing the schema. Readers and writers require the ledger checksum
+and all tables, including `canonical_standard_fee`.
 
 A migration journal blocks normal opens even if the header would otherwise
 admit the binary. PostgreSQL uses a non-null `migration_journal` column.

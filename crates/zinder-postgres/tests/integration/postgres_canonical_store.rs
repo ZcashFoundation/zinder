@@ -60,7 +60,7 @@ struct PostgresTestEnv {
 impl PostgresTestEnv {
     async fn setup(slug: &str) -> Result<Self> {
         let env = Self::empty(slug).await?;
-        zinder_postgres::apply_migrations(env.write_pool_config()).await?;
+        zinder_postgres::apply_migrations(env.write_pool_config(), Network::ZcashRegtest).await?;
         Ok(env)
     }
 
@@ -2822,7 +2822,10 @@ async fn writer_cannot_initialize_an_empty_schema_even_when_it_owns_it() -> Resu
         matches!(probe_ready_store(&pool, Network::ZcashRegtest).await, Err(PostgresStoreError::AdmissionRefused { reason })
         if reason.contains("migrate apply"))
     );
-    assert_eq!(zinder_postgres::migration_status(pool).await?, None);
+    assert_eq!(
+        zinder_postgres::migration_status(pool, Network::ZcashRegtest).await?,
+        None
+    );
     assert!(
         zinder_postgres::check_runtime_role(env.write_pool_config())
             .await
@@ -4244,14 +4247,37 @@ async fn assert_prefetch_cancels(
 
 #[tokio::test]
 #[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn migration_rejects_the_wrong_network_inside_the_apply_transaction() -> Result<()> {
+    let env = PostgresTestEnv::setup("wrong_network").await?;
+    let writer = build_fee_test_writer(&env).await?;
+    assert!(matches!(
+        zinder_postgres::apply_migrations(env.write_pool_config(), Network::ZcashMainnet).await,
+        Err(PostgresStoreError::AdmissionRefused { reason }) if reason.contains("stored network")
+    ));
+    assert_eq!(
+        zinder_postgres::migration_status(env.read_pool_config(), writer.network()).await?,
+        Some(zinder_postgres::CANONICAL_SCHEMA_FORMAT_VERSION)
+    );
+    drop(writer);
+    env.cleanup().await
+}
+
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
 async fn migration_checks_the_ledger_even_with_a_current_header() -> Result<()> {
     use zinder_postgres::{apply_migrations, migration_status};
     let env = PostgresTestEnv::empty("ledger").await?;
-    assert_eq!(migration_status(env.write_pool_config()).await?, None);
-    apply_migrations(env.write_pool_config()).await?;
+    assert_eq!(
+        migration_status(env.write_pool_config(), Network::ZcashRegtest).await?,
+        None
+    );
+    apply_migrations(env.write_pool_config(), Network::ZcashRegtest).await?;
     let writer = build_fee_test_writer(&env).await?;
-    apply_migrations(env.write_pool_config()).await?;
-    assert_eq!(migration_status(env.write_pool_config()).await?, Some(1));
+    apply_migrations(env.write_pool_config(), Network::ZcashRegtest).await?;
+    assert_eq!(
+        migration_status(env.write_pool_config(), Network::ZcashRegtest).await?,
+        Some(1)
+    );
     assert_eq!(
         env.count_query(&format!(
             "SELECT COUNT(instance_id) FROM {}.canonical_writer_fence",
@@ -4278,13 +4304,13 @@ async fn migration_checks_the_ledger_even_with_a_current_header() -> Result<()> 
         ))
         .await?;
     assert!(
-        matches!(apply_migrations(env.write_pool_config()).await, Err(PostgresStoreError::AdmissionRefused { reason }) if reason.contains("checksum"))
+        matches!(apply_migrations(env.write_pool_config(), Network::ZcashRegtest).await, Err(PostgresStoreError::AdmissionRefused { reason }) if reason.contains("checksum"))
     );
     client
         .batch_execute(&format!("DROP TABLE {schema}.schema_migrations"))
         .await?;
     assert!(matches!(
-        apply_migrations(env.write_pool_config()).await,
+        apply_migrations(env.write_pool_config(), Network::ZcashRegtest).await,
         Err(PostgresStoreError::Header(
             zinder_store::StoreAdmissionError::RebuildRequired
         ))
@@ -4541,7 +4567,7 @@ async fn check_runtime_database(
     let env = PostgresTestEnv::empty(label).await?;
     zinder_testkit::postgres::with_runtime_database(async |db| {
         let pool = PostgresPoolConfig::new(db.url.as_str().to_owned().into(), &env.schema_name);
-        zinder_postgres::apply_migrations(pool).await?;
+        zinder_postgres::apply_migrations(pool, Network::ZcashRegtest).await?;
         check(&env, db).await
     })
     .await

@@ -52,3 +52,65 @@ fn json_status_reports_a_populated_schema_without_a_ledger() -> eyre::Result<()>
     assert_eq!(status["target_version"], 1);
     Ok(())
 }
+
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn migrations_refuse_another_network_without_touching_the_header_or_ledger()
+-> eyre::Result<()> {
+    use zinder_core::{BlockHash, BlockHeight, BlockId};
+    use zinder_postgres::{PostgresCanonicalBuilder, PostgresPoolConfig, PostgresWriterConfig};
+    use zinder_store::{CanonicalReorgPolicy, CanonicalStoreBuildPlan, RawBlobRetention};
+
+    zinder_testkit::postgres::with_runtime_database(async |db| {
+        let schema = "network_admission";
+        let migrate = |action: &str, network: &str| {
+            zinder_command(&["migrate", action])
+                .envs(postgres_test_base_env())
+                .env("ZINDER_NETWORK__NAME", network)
+                .env("ZINDER_STORAGE__POSTGRES__MIGRATE_URL", db.url.as_str())
+                .env("ZINDER_STORAGE__POSTGRES__SCHEMA", schema)
+                .output()
+        };
+        assert!(migrate("apply", "zcash-regtest")?.status.success());
+        let pool = PostgresPoolConfig::new(db.url.as_str().to_owned().into(), schema);
+        let segments = tempfile::tempdir()?;
+        let blobs = zinder_query::build_segment_blob_store(
+            &zinder_runtime::ResolvedSegmentStoreSettings::Fs {
+                path: segments.path().to_owned(),
+            },
+        )?;
+        let config = PostgresWriterConfig::new(pool, blobs, "network-test");
+        let plan = CanonicalStoreBuildPlan::complete(
+            &zinder_testkit::sample_regtest_upgrade_activations(),
+            0,
+            BlockId::new(BlockHeight::new(1), BlockHash::from_bytes([1; 32])),
+            RawBlobRetention::None,
+            CanonicalReorgPolicy::new(10)?,
+        )?;
+        let _builder = PostgresCanonicalBuilder::begin_construction(config, plan, [1; 32]).await?;
+        let revisions = || async {
+            let row = db
+                .admin
+                .query_one(
+                    "SELECT m.xmin::text, l.xmin::text FROM network_admission.store_metadata m
+                 CROSS JOIN network_admission.schema_migrations l WHERE m.id = 1 AND l.version = 1",
+                    &[],
+                )
+                .await?;
+            eyre::Ok((row.get::<_, String>(0), row.get::<_, String>(1)))
+        };
+        let before = revisions().await?;
+        for action in ["apply", "prune", "abort", "plan", "verify", "status"] {
+            let output = migrate(action, "zcash-mainnet")?;
+            assert!(!output.status.success(), "{action}");
+            assert!(
+                String::from_utf8_lossy(&output.stderr).contains("stored network"),
+                "{action}"
+            );
+        }
+        assert_eq!(revisions().await?, before);
+        assert!(migrate("verify", "zcash-regtest")?.status.success());
+        Ok(())
+    })
+    .await
+}

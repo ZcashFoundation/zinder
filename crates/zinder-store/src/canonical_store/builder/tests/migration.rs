@@ -18,6 +18,7 @@ fn migration_resumes_at_every_durable_boundary() -> TestResult {
     for point in [
         "migration.prepare",
         "migration.transform",
+        "migration.first_batch",
         "migration.batch",
         "migration.verify",
         "migration.published",
@@ -30,6 +31,27 @@ fn migration_resumes_at_every_durable_boundary() -> TestResult {
             &root,
             point,
         )?;
+        if matches!(point, "migration.first_batch" | "migration.batch") {
+            let set = crate::generation::ActiveSet::read(&root)?;
+            let id = set.migration.ok_or("missing migration")?.target;
+            let target = crate::generation::path(&root, id)?;
+            let probe = crate::canonical_store::rocksdb::open_canonical_admission_probe(
+                &target,
+                RocksDbResourceBudget::for_local_tests(),
+            )?;
+            let cursor = probe
+                .db
+                .get(crate::MIGRATION_JOURNAL_KEY)?
+                .ok_or("missing cursor")?;
+            assert_eq!(
+                cursor,
+                [if point == "migration.first_batch" {
+                    1
+                } else {
+                    2
+                }]
+            );
+        }
         if point != "migration.published" {
             assert!(matches!(
                 RocksDbCanonicalStore::read_ready_summary(&root),
@@ -74,6 +96,7 @@ fn migration_abort_preserves_the_original_until_cutover() -> TestResult {
     for point in [
         "migration.prepare",
         "migration.transform",
+        "migration.first_batch",
         "migration.batch",
         "migration.verify",
     ] {
@@ -249,7 +272,7 @@ fn migration_resumes_after_the_batch_that_raises_the_floor_and_clears_the_cursor
     use crate::generation;
     let temp = TempDir::new()?;
     let root = temp.path().join("canonical");
-    drop(published_loaded_store(&root, BlockHeight::new(3))?);
+    let before = published_loaded_store(&root, BlockHeight::new(3))?.ready_evidence();
     process_crash::run_crash_child(
         "canonical_store::builder::tests::migration::migration_floor_crash_child",
         &root,
@@ -281,6 +304,21 @@ fn migration_resumes_after_the_batch_that_raises_the_floor_and_clears_the_cursor
             crate::StoreAdmissionError::StoreNewerThanBinary
         ))
     ));
+
+    let mut selected = generation::ActiveSet::read(&root)?;
+    let original = selected.retained.pop().ok_or("no rollback generation")?;
+    assert_eq!(original, set.current);
+    selected.publish(&root, original)?;
+    assert_eq!(RocksDbCanonicalStore::active_path(&root)?, root);
+    RocksDbCanonicalStore::migrate(&root, Network::ZcashTestnet, RocksDbMigration::Verify)?;
+    let restored = RocksDbCanonicalStore::open_ready(
+        &root,
+        &crate::canonical_store::test_network_upgrade_activations(Network::ZcashTestnet)?,
+        RawBlobRetention::None,
+        CanonicalReorgPolicy::new(100)?,
+        RocksDbResourceBudget::for_local_tests(),
+    )?;
+    assert_eq!(restored.ready_evidence(), before);
     Ok(())
 }
 
