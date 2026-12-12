@@ -101,6 +101,10 @@ pub struct RocksDbCanonicalSecondary {
 }
 
 struct SecondaryOpenSettings {
+    root: PathBuf,
+    generation: u64,
+    _pin: std::fs::File,
+    reopen_pending: bool,
     primary_path: PathBuf,
     secondary_path: PathBuf,
     resources: RocksDbOpenResources,
@@ -211,8 +215,21 @@ impl RocksDbCanonicalSecondary {
         resources
             .validate()
             .map_err(|reason| CanonicalStoreError::InvalidResourceBudget { reason })?;
-        let primary_path =
-            canonical_store_path(&super::RocksDbCanonicalStore::active_path(primary_path)?)?;
+        let root = primary_path;
+        let generation = super::RocksDbCanonicalStore::active_generation(root)?;
+        let selected = crate::generation::path(root, generation).map_err(|source| {
+            CanonicalStoreError::PathUnavailable {
+                path: root.to_owned(),
+                source,
+            }
+        })?;
+        let primary_path = canonical_store_path(&selected)?;
+        let pin = crate::generation::pin(&primary_path).map_err(|source| {
+            CanonicalStoreError::PathUnavailable {
+                path: primary_path.clone(),
+                source,
+            }
+        })?;
         if secondary_path == primary_path {
             return Err(CanonicalStoreError::admission(
                 &primary_path,
@@ -289,9 +306,16 @@ impl RocksDbCanonicalSecondary {
         )?;
         let activation_schedule =
             read_admitted_schedule(&bounded_open.db, &primary_path, &opened_control)?;
+        if super::RocksDbCanonicalStore::active_generation(root)? != generation {
+            return Err(CanonicalStoreError::GenerationChanged);
+        }
         Ok(Self {
             bounded_open,
             open_settings: Box::new(SecondaryOpenSettings {
+                root: root.to_owned(),
+                generation,
+                _pin: pin,
+                reopen_pending: false,
                 primary_path,
                 secondary_path: secondary_path.to_path_buf(),
                 resources,
@@ -365,6 +389,14 @@ impl RocksDbCanonicalSecondary {
         );
         metrics::counter!("zinder_store_canonical_secondary_live_tail_reopens_total").increment(1);
 
+        self.reopen_selected(observed_ready, role)
+    }
+
+    fn reopen_selected(
+        &self,
+        observed_ready: &CanonicalStoreReadyEvidence,
+        role: StoreRole,
+    ) -> Result<Self, CanonicalStoreError> {
         let directory = tempfile::Builder::new()
             .prefix("live-tail-recovery-")
             .tempdir_in(&self.open_settings.secondary_path)
@@ -373,15 +405,15 @@ impl RocksDbCanonicalSecondary {
                 source,
             })?;
         let mut fresh = Self::open_ready_with_expectation(
-            self.primary_path(),
+            &self.open_settings.root,
             directory.path(),
             &self.expectation,
             self.open_settings.resources.clone(),
             self.open_settings.column_families,
         )?;
-        self.validate_reopened_fence(&fresh, before)?;
+        self.validate_reopened_fence(&fresh, self.event_fence())?;
         if fresh.ready_evidence.visible_event_sequence <= observed_ready.visible_event_sequence
-            && fresh.ready_evidence != *observed_ready
+            && !self.same_publication(&fresh, *observed_ready)
         {
             return Err(CanonicalStoreError::admission(
                 self.primary_path(),
@@ -398,6 +430,17 @@ impl RocksDbCanonicalSecondary {
             .settled
             .record_corpus_admission_transition(role, !self.read_caches.settled.constrained());
         Ok(fresh)
+    }
+
+    fn same_publication(&self, fresh: &Self, mut expected: CanonicalStoreReadyEvidence) -> bool {
+        // A verified cutover can advance the physical schema without changing
+        // any chain or replay evidence. Same-generation recovery stays exact.
+        if self.open_settings.generation != fresh.open_settings.generation
+            && fresh.ready_evidence.schema_version > expected.schema_version
+        {
+            expected.schema_version = fresh.ready_evidence.schema_version;
+        }
+        fresh.ready_evidence == expected
     }
 
     fn validate_reopened_fence(
@@ -425,7 +468,7 @@ impl RocksDbCanonicalSecondary {
                 .resulting_fence()
                 == before
         } else {
-            fresh.ready_evidence == self.ready_evidence
+            self.same_publication(fresh, self.ready_evidence)
         };
         if !continuous {
             return Err(CanonicalStoreError::admission(
@@ -536,6 +579,10 @@ impl RocksDbCanonicalSecondary {
     /// incremental check fails, and once per window of incrementally derived
     /// rows. It never repeats a full historical scan for each writer
     /// transition.
+    ///
+    /// A cutover returns [`CanonicalStoreError::GenerationChanged`] once so
+    /// the caller can withdraw readiness. Retrying cold-opens the selected
+    /// generation and requires continuity with the last admitted fence.
     pub fn try_catch_up(
         &mut self,
     ) -> Result<CanonicalSecondaryCatchupOutcome, CanonicalStoreError> {
@@ -565,11 +612,21 @@ impl RocksDbCanonicalSecondary {
         role: StoreRole,
         recover_missing_live_tail: bool,
     ) -> Result<CanonicalSecondaryCatchupOutcome, CanonicalStoreError> {
+        if self.open_settings.reopen_pending {
+            let before = self.event_fence();
+            *self = self.reopen_selected(&self.ready_evidence, role)?;
+            return Ok(CanonicalSecondaryCatchupOutcome {
+                before,
+                after: self.event_fence(),
+            });
+        }
+        self.check_generation()?;
         // RocksDB can advance before admission fails. Restore cached rows
         // only when this handle successfully admits the same READY evidence.
         let previous_cache = self.read_caches.live_tail.take();
         let previous_ready = self.ready_evidence;
         let outcome = self.catch_up_inner(role, recover_missing_live_tail);
+        self.check_generation()?;
         // A successful reopen already installed its own empty cache.
         if outcome.is_ok() && self.read_caches.live_tail.is_none() {
             let cache = match previous_cache {
@@ -579,6 +636,15 @@ impl RocksDbCanonicalSecondary {
             self.read_caches.live_tail = Some(cache);
         }
         outcome
+    }
+
+    fn check_generation(&mut self) -> Result<(), CanonicalStoreError> {
+        let selected = super::RocksDbCanonicalStore::active_generation(&self.open_settings.root)?;
+        if selected != self.open_settings.generation {
+            self.open_settings.reopen_pending = true;
+            return Err(CanonicalStoreError::GenerationChanged);
+        }
+        Ok(())
     }
 
     fn catch_up_inner(

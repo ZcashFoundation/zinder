@@ -700,6 +700,10 @@ pub enum CanonicalStoreError {
     #[error(transparent)]
     Header(#[from] crate::StoreAdmissionError),
 
+    /// The active pointer no longer selects the open secondary's generation.
+    #[error("STORE_GENERATION_CHANGED: reopen the canonical secondary on the selected generation")]
+    GenerationChanged,
+
     /// The caller cancelled a commitment-tree reconstruction.
     #[error("tree-state replay cancelled")]
     ReplayCancelled,

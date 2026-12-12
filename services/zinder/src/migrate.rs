@@ -169,7 +169,7 @@ async fn migrate_rocksdb(
         );
         if matches!(action, MigrationAction::Plan) && version < report.target_version {
             println!(
-                "Stop the writer and run zinder migrate apply to build and verify a sibling generation"
+                "Stop all writers and readers and run zinder migrate apply to build and verify a sibling generation"
             );
         }
     } else {

@@ -64,28 +64,7 @@ spec:
         fsGroup: 10001
         seccompProfile:
           type: RuntimeDefault
-      # Replace both example images with the same release digest before applying.
-      initContainers:
-        - name: zinder-migrate
-          image: ghcr.io/zcashfoundation/zinder:v1.0.0-beta.0
-          args: ["migrate", "apply"]
-          envFrom:
-            - configMapRef:
-                name: zinder-config
-          env:
-            - name: ZINDER_STORAGE__DATA_DIR
-              value: /var/lib/zinder
-          securityContext:
-            allowPrivilegeEscalation: false
-            readOnlyRootFilesystem: true
-            capabilities:
-              drop:
-                - ALL
-          volumeMounts:
-            - name: data
-              mountPath: /var/lib/zinder
-            - name: tmp
-              mountPath: /tmp
+      # Pin the image to the release digest before applying.
       containers:
         - name: zinder
           image: ghcr.io/zcashfoundation/zinder:v1.0.0-beta.0
