@@ -123,7 +123,7 @@ fn read_materialized_block_records(
             &end_key,
             MAX_BLOCK_SUMMARIES_PER_REQUEST as usize,
         )
-        .map_err(|error| ExplorerError::internal(error.to_string()))?
+        .map_err(ExplorerError::from)?
         .into_iter()
         .map(|(_, payload)| {
             BlockSummaryRecord::decode(payload.as_slice()).map_err(|error| {
@@ -253,7 +253,7 @@ fn read_materialized_block_view(
     let key = encode_height_key_ascending(BlockHeight::new(height));
     let payload = materialized_view_store
         .get_consumer(BLOCK_SUMMARY_COLUMN_FAMILY, &key)
-        .map_err(|error| ExplorerError::internal(error.to_string()))?
+        .map_err(ExplorerError::from)?
         .ok_or_else(|| {
             ExplorerError::not_materialized(format!(
                 "BlockSummary is not materialized for height {height}"
@@ -502,6 +502,71 @@ mod tests {
     use zinder_core::wire::encode_rpc_block_hash_hex;
 
     use super::*;
+
+    #[test]
+    fn block_reads_report_a_rebuilding_secondary_as_unavailable()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use tonic_types::StatusExt as _;
+        use zinder_materialized_views::{
+            MaterializedViewStoreError, MaterializedViewStoreOptions,
+            REORG_INCIDENTS_COLUMN_FAMILY, REORG_INCIDENTS_SCHEMA,
+        };
+        use zinder_proto::v1::ops::ErrorReason;
+        use zinder_store::RocksDbResourceBudget;
+
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().join("views");
+        let options = MaterializedViewStoreOptions {
+            rocksdb_resource_budget: RocksDbResourceBudget::for_local_tests(),
+            ..Default::default()
+        };
+        drop(MaterializedViewStore::open(
+            &root,
+            MaterializedViewStoreOptions {
+                consumers: &[REORG_INCIDENTS_SCHEMA],
+                ..options
+            },
+        )?);
+        let _writer = MaterializedViewStore::repair_explorer_views(&root, options)?;
+        let reader = MaterializedViewStore::open_explorer_views_secondary(
+            &root,
+            dir.path().join("reader"),
+            options,
+        )?;
+        assert!(
+            reader
+                .get_consumer(REORG_INCIDENTS_COLUMN_FAMILY, b"k")?
+                .is_none()
+        );
+        let missing = reader
+            .get_consumer("unregistered", b"k")
+            .err()
+            .ok_or("unexpected family")?;
+        assert!(matches!(
+            missing,
+            MaterializedViewStoreError::ConsumerColumnFamilyMissing { .. }
+        ));
+        assert_eq!(
+            Status::from(ExplorerError::from(missing)).code(),
+            tonic::Code::Internal
+        );
+        for error in [
+            read_materialized_block_records(&reader, 0, 1).err(),
+            read_materialized_block_view(&reader, 0).err(),
+        ] {
+            let status = error.ok_or("pending block summary was readable")?;
+            assert_eq!(status.code(), tonic::Code::Unavailable);
+            assert_eq!(
+                status
+                    .get_error_details()
+                    .error_info()
+                    .map(|info| info.reason.as_str()),
+                Some(ErrorReason::UpstreamUnreachable.as_str_name())
+            );
+            assert!(status.message().contains("being rebuilt"));
+        }
+        Ok(())
+    }
 
     /// A block tree where branch 0 is the epoch's chain and every other
     /// branch leaves it above its fork height.

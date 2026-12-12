@@ -132,7 +132,7 @@ pub(crate) fn read_indexed_tip(
     }
     let Some((_, payload)) = materialized_view_store
         .last_consumer_entry(BLOCK_SUMMARY_COLUMN_FAMILY)
-        .map_err(|error| ExplorerError::internal(error.to_string()))?
+        .map_err(ExplorerError::from)?
     else {
         return Ok(None);
     };
@@ -520,7 +520,7 @@ fn read_indexed_tip_at(
             BLOCK_SUMMARY_COLUMN_FAMILY,
             &BlockSummaryConsumer::key_for_height(BlockHeight::new(height)),
         )
-        .map_err(|error| ExplorerError::internal(error.to_string()))?
+        .map_err(ExplorerError::from)?
     else {
         return Ok(None);
     };

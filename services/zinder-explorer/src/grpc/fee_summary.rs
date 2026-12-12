@@ -106,7 +106,7 @@ fn aggregate_block_summaries(
             &end_key,
             MAX_FEE_SUMMARY_BLOCKS_PER_REQUEST as usize,
         )
-        .map_err(|error| ExplorerError::internal(error.to_string()))?;
+        .map_err(ExplorerError::from)?;
 
     let mut aggregate = FeeAggregate::default();
     for (_, payload) in entries {

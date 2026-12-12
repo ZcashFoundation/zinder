@@ -270,7 +270,7 @@ fn read_mv_summary_payloads_in_range(
             &end_key,
             MAX_BLOCK_PRODUCTION_SERIES_BLOCKS as usize,
         )
-        .map_err(|error| ExplorerError::internal(error.to_string()))?;
+        .map_err(ExplorerError::from)?;
     let mut payloads = BTreeMap::new();
     for (key, payload) in entries {
         let height = decode_height_key_ascending(&key)
@@ -459,7 +459,7 @@ async fn read_time_range_snapshot_and_candidates(
             .collect();
         let summary_payloads = snapshot
             .multi_get_consumer(BLOCK_SUMMARY_COLUMN_FAMILY, &summary_keys)
-            .map_err(|error| ExplorerError::internal(error.to_string()))?;
+            .map_err(ExplorerError::from)?;
         drop(snapshot);
         Ok::<_, Status>((mv_state, page, mv_coverage, summary_payloads))
     })
