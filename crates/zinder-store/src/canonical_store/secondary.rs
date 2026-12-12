@@ -636,14 +636,7 @@ impl RocksDbCanonicalSecondary {
             ));
         }
         let updated_sealed_segments = self.sync_settled_segments_on_catch_up(&ready_evidence)?;
-        let corpus_growth = updated_sealed_segments
-            .as_ref()
-            .map(|entries| {
-                self.read_caches
-                    .settled
-                    .prepare_corpus_growth(&entries[self.sealed_segments.len()..])
-            })
-            .transpose()?;
+        let corpus_growth = self.open_new_settled_segments(updated_sealed_segments.as_deref())?;
         let activation_schedule =
             read_admitted_schedule(&self.bounded_open.db, self.primary_path(), &opened_control)?;
         // Unchanged READY evidence is still explained by the tail this reader
@@ -715,6 +708,35 @@ impl RocksDbCanonicalSecondary {
                 }
             })?;
         Ok(())
+    }
+
+    /// Checks the corpus growth of `updated` before opening readers for its
+    /// new strides, because they open into a cache other generations may
+    /// share and must not insert a pin the counted corpus contradicts.
+    fn open_new_settled_segments(
+        &self,
+        updated: Option<&[SettledSegmentIndexEntry]>,
+    ) -> Result<
+        Option<super::settled_segments::page_cache::SettledSegmentPageCache>,
+        CanonicalStoreError,
+    > {
+        let Some(new_entries) = updated.map(|entries| &entries[self.sealed_segments.len()..])
+        else {
+            return Ok(None);
+        };
+        let growth = self
+            .read_caches
+            .settled
+            .prepare_corpus_growth(new_entries)?;
+        for entry in new_entries {
+            store_access::open_replay_segment_readers(
+                &self.bounded_open.db,
+                Some(&self.read_caches.settled),
+                entry,
+            )
+            .map_err(|err| CanonicalStoreError::admission(self.primary_path(), err.to_string()))?;
+        }
+        Ok(Some(growth))
     }
 
     fn sync_settled_segments_on_catch_up(
@@ -790,12 +812,6 @@ impl RocksDbCanonicalSecondary {
                     ),
                 ));
             }
-            store_access::open_replay_segment_readers(
-                &self.bounded_open.db,
-                Some(&self.read_caches.settled),
-                entry,
-            )
-            .map_err(|err| CanonicalStoreError::admission(self.primary_path(), err.to_string()))?;
         }
         Ok(Some(entries))
     }
