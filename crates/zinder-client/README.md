@@ -75,6 +75,11 @@ saving the checkpoint happen separately, restore the durable checkpoint's
 wallet state before resuming. A reorg can give a redelivered height a
 different hash.
 
+Discard checkpoints saved before the token format and restart from a trusted
+wallet state. You can resume with the same token on another replica of the
+same network. The checksum detects corruption but does not authenticate the
+token. Restore tokens only from trusted storage.
+
 `from_bytes` rejects a truncated or corrupt token and one with an unsupported
 version, and the sync rejects a checkpoint from another network or range start
 before it reads anything. Each is an `InvalidRequest` that changes nothing, so

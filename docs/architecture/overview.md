@@ -127,7 +127,7 @@ For a deployment running ingest and a canonical-only compatibility reader, see t
 Ingest publishes the chain as a sequence of complete snapshots called chain
 epochs (`ChainEpoch`), so a reader sees the previous epoch or the new one,
 never half of a write. Native clients can pin related calls to one epoch with
-`at_epoch_id`. See [Wallet data plane](wallet-data-plane.md#how-reads-stay-consistent)
+its visible tip (`at_visible_tip`). See [Wallet data plane](wallet-data-plane.md#how-reads-stay-consistent)
 for native reads and [Lightwalletd compatibility](../reference/lightwalletd-compatibility.md#method-behavior)
 for the view checks on forwarded reads.
 

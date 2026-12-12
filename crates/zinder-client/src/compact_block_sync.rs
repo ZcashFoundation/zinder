@@ -8,10 +8,7 @@ use zinder_core::{
 use crate::{
     Capability, ChainIndex, CompactBlockSyncCheckpoint, CompactRangeQuery, IndexStream,
     IndexerError, RemoteChainIndex, RetryPolicy,
-    remote::{
-        AdmittedChannel, CompactRangeFailure, CompactRangeStream, compact_range_needs_wide,
-        settled_tip_error,
-    },
+    remote::{AdmittedChannel, CompactRangeFailure, CompactRangeStream, compact_range_needs_wide},
     retry::ReadBackoff,
 };
 
@@ -156,7 +153,7 @@ struct PinnedCompactRange {
 
 struct ActiveCompactCall {
     opened_from: Option<CompactBlockSyncCheckpoint>,
-    blocks: CompactRangeStream<CompactBlockArtifact>,
+    blocks: CompactRangeStream<(BlockId, CompactBlockArtifact)>,
 }
 
 /// Additional refreshes permitted without delivering another block.
@@ -224,7 +221,7 @@ impl CompactBlockSync {
                 return Ok(None);
             };
             let next = active.blocks.next().await.transpose().and_then(|block| {
-                if let Some(block) = &block
+                if let Some((_, block)) = &block
                     && self
                         .checkpoint
                         .as_ref()
@@ -238,14 +235,17 @@ impl CompactBlockSync {
                 }
                 Ok(block)
             });
-            let Some(block) = next.map_err(|failure| {
+            let Some((header_settled_tip, block)) = next.map_err(|failure| {
                 failure.map_error(|error| call_error(error, pin, active.opened_from.as_ref()))
             })?
             else {
                 self.active = None;
                 continue;
             };
-            let checkpoint = self.delivered_checkpoint(&block, epoch);
+            let checkpoint = self.delivered_checkpoint(
+                &block,
+                lowest_settled_tip(settled_tip(epoch), header_settled_tip),
+            );
             self.checkpoint = Some(checkpoint.clone());
             return Ok(Some(SyncedCompactBlock {
                 block,
@@ -258,7 +258,7 @@ impl CompactBlockSync {
     fn delivered_checkpoint(
         &self,
         block: &CompactBlockArtifact,
-        epoch: ChainEpoch,
+        settled_tip: BlockId,
     ) -> CompactBlockSyncCheckpoint {
         let parent = block
             .height()
@@ -266,7 +266,6 @@ impl CompactBlockSync {
             .checked_sub(1)
             .map(|height| BlockId::new(BlockHeight::new(height), block.previous_block_hash()));
         let applied = BlockId::new(block.height(), block.block_hash());
-        let settled_tip = settled_tip(epoch);
         self.checkpoint.as_ref().map_or_else(
             || {
                 CompactBlockSyncCheckpoint::first(
@@ -356,7 +355,7 @@ impl CompactBlockSync {
         let blocks = index
             .compact_block_range_call_with_retry_hint(
                 CompactRangeQuery {
-                    at_epoch_id: Some(pin.epoch.id),
+                    at_epoch: Some(pin.epoch.pin()),
                     ..CompactRangeQuery::new(start, end)
                 },
                 Some(settled_tip(pin.epoch)),
@@ -483,7 +482,7 @@ impl CompactBlockSync {
             return Ok(block == settled_tip(epoch));
         }
         let canonical = index
-            .block_id_by_selector(BlockSelector::from_height(block.height), Some(epoch.id))
+            .block_id_by_selector(BlockSelector::from_height(block.height), Some(epoch.pin()))
             .await?;
         Ok(canonical == block)
     }
@@ -491,6 +490,19 @@ impl CompactBlockSync {
 
 const fn settled_tip(epoch: ChainEpoch) -> BlockId {
     BlockId::new(epoch.settled_tip_height, epoch.settled_tip_hash)
+}
+
+/// Returns the lower of two settled tips of one pinned range.
+///
+/// Readers with different `reorg_window_blocks` report different settled
+/// tips for the same visible tip. A range read across them keeps the lowest
+/// one, so it never treats a block as settled that one of them may replace.
+fn lowest_settled_tip(opening: BlockId, reported: BlockId) -> BlockId {
+    if reported.height < opening.height {
+        reported
+    } else {
+        opening
+    }
 }
 
 fn next_height(
@@ -505,12 +517,7 @@ fn call_error(
     pin: &PinnedCompactRange,
     opened_from: Option<&CompactBlockSyncCheckpoint>,
 ) -> IndexerError {
-    let cutoff = settled_tip(pin.epoch);
-    let error = if error.compact_range_settled_tip().is_some() {
-        settled_tip_error(error, cutoff)
-    } else {
-        error
-    };
+    let error = error.with_lowest_compact_range_settled_tip(settled_tip(pin.epoch));
     if error.breaks_stream_contract()
         || (matches!(error, IndexerError::CompactRangeInterrupted { .. })
             && error.compact_range_settled_tip().is_none())

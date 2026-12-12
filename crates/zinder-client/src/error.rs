@@ -556,6 +556,45 @@ impl IndexerError {
         }
     }
 
+    /// Lowers the settlement cutoff this compact-range error reports to
+    /// `ceiling` when `ceiling` is lower.
+    ///
+    /// Readers with different `reorg_window_blocks` report different settled
+    /// tips for one visible tip, so a range read across them keeps the lowest
+    /// settled tip any of them reported. A reported cutoff at `ceiling`'s
+    /// height that names another block is malformed, because both are
+    /// ancestors of the range's pinned visible tip.
+    #[must_use]
+    pub(crate) fn with_lowest_compact_range_settled_tip(self, ceiling: BlockId) -> Self {
+        let Some(reported) = self.compact_range_settled_tip() else {
+            return self;
+        };
+        if reported.height == ceiling.height && reported != ceiling {
+            return Self::MalformedResponse {
+                field: "error_info.metadata.settled_tip",
+                reason: format!(
+                    "the reported settled tip at height {} is not the range's settled tip",
+                    reported.height.value()
+                ),
+            };
+        }
+        if reported.height < ceiling.height {
+            return self;
+        }
+        if let Self::CompactRangeInterrupted { cause, .. } = self {
+            return Self::CompactRangeInterrupted {
+                settled_tip: ceiling,
+                cause,
+            };
+        }
+        if matches!(self, Self::CompactRangeEpochUnavailable { .. }) {
+            return Self::CompactRangeEpochUnavailable {
+                settled_tip: ceiling,
+            };
+        }
+        self
+    }
+
     /// Returns the settlement cutoff below which the blocks a compact-block
     /// or nullifier range sent can be kept, when that holds.
     ///
@@ -718,6 +757,7 @@ const fn retry_policy_for_remote(reason: &ErrorReason, code: Code) -> RetryPolic
         | ErrorReason::NodeUnavailable
         | ErrorReason::NodeRateLimited
         | ErrorReason::ServedTipMismatch
+        | ErrorReason::ServedViewChanged
         | ErrorReason::StorageUnavailable
         | ErrorReason::UnsupportedWalletEncoding
         | ErrorReason::NoVisibleChainEpoch
@@ -1071,6 +1111,28 @@ mod tests {
         let error = IndexerError::from_status(status);
 
         assert_eq!(error.reason(), Some(ErrorReason::ServedTipMismatch));
+        assert_eq!(error.retry_policy(), RetryPolicy::RetryWithBackoff);
+    }
+
+    #[test]
+    fn served_view_changed_refusal_is_retried_after_its_pushback() {
+        let mut status = tonic::Status::with_error_details(
+            Code::Unavailable,
+            "the served chain view changed while the node was verified; the transaction was not sent",
+            ErrorDetails::with_error_info(
+                ErrorReason::ServedViewChanged.as_str(),
+                ZINDER_ERROR_DOMAIN,
+                [],
+            ),
+        );
+        status.metadata_mut().insert(
+            "grpc-retry-pushback-ms",
+            tonic::metadata::MetadataValue::from(250),
+        );
+
+        let error = IndexerError::from_status(status);
+
+        assert_eq!(error.reason(), Some(ErrorReason::ServedViewChanged));
         assert_eq!(error.retry_policy(), RetryPolicy::RetryWithBackoff);
     }
 

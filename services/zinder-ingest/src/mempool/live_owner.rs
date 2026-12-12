@@ -4852,7 +4852,7 @@ mod tests {
                 )]
                 match command {
                     CanonicalControlCommand::ChainEpoch { reply } => {
-                        let _send_outcome = reply.send(Ok(CanonicalWriterSnapshot {
+                        let _send_outcome = reply.seal().send(Ok(CanonicalWriterSnapshot {
                             chain_epoch: *command_epoch.lock(),
                             fence: canonical_fence,
                         }));
@@ -4927,7 +4927,7 @@ mod tests {
                 )]
                 match command {
                     CanonicalControlCommand::ChainEpoch { reply } => {
-                        let _send_outcome = reply.send(Ok(CanonicalWriterSnapshot {
+                        let _send_outcome = reply.seal().send(Ok(CanonicalWriterSnapshot {
                             chain_epoch: *command_epoch.lock(),
                             fence: canonical_fence,
                         }));

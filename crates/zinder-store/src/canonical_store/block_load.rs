@@ -24,8 +24,9 @@ use zinder_rocksdb_bulk_load::{
 use self::codec::{BLOCK_HASH_INDEX_RECORD_LEN, TRANSACTION_LOCATION_RECORD_LEN};
 
 pub(super) use self::codec::{
-    BLOCK_HEADER_VALUE_LEN, StoredTreeStateRoots, TRANSACTION_LOCATION_VALUE_LEN,
-    decode_served_tree_state_checkpoint, decode_stored_tree_state_roots,
+    BLOCK_HEADER_VALUE_LEN, CanonicalFamilyValueDecodeError, StoredTreeStateRoots,
+    TRANSACTION_LOCATION_VALUE_LEN, decode_served_tree_state_checkpoint,
+    decode_stored_tree_state_checkpoint, decode_stored_tree_state_roots,
     decode_tree_state_checkpoint, encode_block_hash_location, encode_block_header,
     encode_block_position, encode_transaction_location, encode_tree_state_checkpoint,
 };

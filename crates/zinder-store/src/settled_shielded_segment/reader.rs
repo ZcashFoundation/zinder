@@ -4,7 +4,10 @@ use std::{
     fs::File,
     ops::Deref,
     path::Path,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use sha2::{Digest, Sha256};
@@ -28,6 +31,7 @@ use crate::{
         read_range_or_latch, verify_opened_full_payload, verify_whole_segment_sha256,
     },
     positional_source::{ByteRange, PositionalByteSource, ScanDropBehind, SegmentSource},
+    settled_segment_metrics::{SettledSegmentIntegrity, SettledShieldedFrameCheckMetrics},
 };
 
 use super::{
@@ -340,6 +344,15 @@ impl<S: PositionalByteSource> SettledShieldedSegmentReader<S> {
 
     pub(crate) fn index_heap_bytes(&self) -> usize {
         self.index.heap_metadata_bytes()
+    }
+
+    /// Times this reader's payload-digest and wire checks in
+    /// `zinder_store_settled_segment_frame_check_duration_seconds`.
+    pub(crate) fn time_frame_checks(&mut self) {
+        let integrity = SettledSegmentIntegrity::from_kernel_verified(self.kernel_verified());
+        self.index
+            .inner
+            .set_frame_check_timer(Arc::new(SettledShieldedFrameCheckMetrics::new(integrity)));
     }
 
     fn from_admitted(

@@ -122,7 +122,7 @@ async fn resolve_pinned_settled_tip(
     expected_network: &str,
 ) -> Result<(u64, wallet::BlockId)> {
     let visible_response = client
-        .visible_tip_block(wallet::VisibleTipBlockRequest { at_epoch_id: None })
+        .visible_tip_block(wallet::VisibleTipBlockRequest::default())
         .await?
         .into_inner();
     let current_epoch = visible_response
@@ -156,6 +156,7 @@ async fn resolve_pinned_settled_tip(
     let settled_response = client
         .settled_tip_block(wallet::SettledTipBlockRequest {
             at_epoch_id: Some(current_epoch_id),
+            at_visible_tip: None,
         })
         .await?
         .into_inner();
@@ -185,6 +186,7 @@ async fn verify_compact_tip(
             start_height: settled_tip.height,
             end_height: settled_tip.height,
             at_epoch_id: Some(current_epoch_id),
+            at_visible_tip: None,
             pool_types: Vec::new(),
         })
         .await?
@@ -234,6 +236,7 @@ async fn verify_tree_state(
         .tree_state_at_height(wallet::TreeStateAtHeightRequest {
             height: settled_tip.height,
             at_epoch_id: Some(current_epoch_id),
+            at_visible_tip: None,
         })
         .await?
         .into_inner();

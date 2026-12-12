@@ -73,8 +73,10 @@ impl CompactBlockSyncCheckpoint {
         self.block
     }
 
-    /// Settlement cutoff of the epoch that delivered or verified this
-    /// position. It can include heights the wallet has not read.
+    /// Settlement cutoff for this position. A delivered block uses the lower
+    /// of the opening epoch's settled tip and the range header's settled tip.
+    /// A rewind uses the verifying epoch's settled tip. Either cutoff can
+    /// include heights the wallet has not read.
     #[must_use]
     pub const fn settled_tip(&self) -> BlockId {
         self.settled_tip

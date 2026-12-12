@@ -143,7 +143,7 @@ Configure the proxy to accept a client ping every 15 seconds, while a stream is 
 
 ## Keep wallets apart in the receive limit
 
-Zinder admits at most 32 requests whose message is still arriving ([Public gRPC listeners](../reference/configuration.md#public-grpc-listeners)). When full, a new request evicts the oldest slot of the client holding the most slots (strictly more than the requester) or fails with `UNAVAILABLE`.
+Zinder admits at most 32 requests at once whose message is over 16 KiB, or compressed, and still arriving. Smaller requests take no slot while a 32 MiB process-wide budget covers their decode memory ([Public gRPC listeners](../reference/configuration.md#public-grpc-listeners)). When the slots are full, a request that needs one evicts the oldest slot of the client holding the most slots (strictly more than the requester) or fails with `UNAVAILABLE`.
 
 Because Caddy multiplexes wallets onto a few pooled `h2c` connections, Zinder would otherwise treat every wallet behind Caddy as one client. With `ZINDER_COMPAT__TRUST_PROXY_CLIENT_ADDRESS=true` and Caddy setting `X-Zinder-Client-Address` to `{http.request.remote}`, Zinder keys each wallet connection independently:
 

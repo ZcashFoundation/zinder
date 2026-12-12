@@ -1073,7 +1073,7 @@ async fn assert_mempool_rejected_canonical_ok(
         mempool_err.code()
     );
     let canonical = client
-        .visible_tip_block(wallet::VisibleTipBlockRequest { at_epoch_id: None })
+        .visible_tip_block(wallet::VisibleTipBlockRequest::default())
         .await?
         .into_inner();
     ensure!(
@@ -1094,7 +1094,7 @@ async fn assert_service_not_ready(
         "readiness gate must close once staleness ceiling lapses"
     );
     let gate_err = client
-        .visible_tip_block(wallet::VisibleTipBlockRequest { at_epoch_id: None })
+        .visible_tip_block(wallet::VisibleTipBlockRequest::default())
         .await
         .err()
         .ok_or_else(|| eyre!("traffic gate must reject reads after staleness ceiling"))?;

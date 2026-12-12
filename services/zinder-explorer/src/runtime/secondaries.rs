@@ -525,7 +525,8 @@ const fn catch_up_failure_cause(error: &MaterializedViewStoreError) -> Readiness
             | MaterializedViewStoreError::ConsumerNotDeclared { .. }
             | MaterializedViewStoreError::ColumnFamilyIdentityMismatch { .. }
             | MaterializedViewStoreError::CanonicalSecondary {
-                source: CanonicalStoreError::AdmissionRefused { .. },
+                source: CanonicalStoreError::AdmissionRefused { .. }
+                    | CanonicalStoreError::ReorgWindowMismatch { .. },
                 ..
             }
     ) {

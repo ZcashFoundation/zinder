@@ -12,6 +12,9 @@ use crate::{
         RawBlockSegmentIdentity, SettledRawBlockSegmentError, SettledRawBlockSegmentOpenOptions,
         SettledRawBlockSegmentReader,
     },
+    settled_segment_metrics::{
+        SettledSegmentIntegrity, UnaryReadPhaseMetrics, reader_open_histogram,
+    },
     settled_shielded_segment::{
         SettledShieldedSegmentError, SettledShieldedSegmentOpenOptions,
         SettledShieldedSegmentReader, ShieldedSegmentIdentity,
@@ -100,6 +103,14 @@ impl LoadedModuleReader {
         }
     }
 
+    fn kernel_verified(&self) -> bool {
+        match self {
+            Self::Shielded(reader) => reader.kernel_verified(),
+            Self::Supplement(reader) => reader.kernel_verified(),
+            Self::RawBlock(reader) => reader.kernel_verified(),
+        }
+    }
+
     #[allow(
         clippy::cast_precision_loss,
         reason = "Prometheus gauges use f64 and segment indexes fit within its exact integer range"
@@ -125,6 +136,8 @@ struct CacheKindMetrics {
     hits: metrics::Counter,
     misses: metrics::Counter,
     evictions: metrics::Counter,
+    kernel_verified_opens: metrics::Histogram,
+    portable_opens: metrics::Histogram,
 }
 
 impl CacheKindMetrics {
@@ -136,11 +149,30 @@ impl CacheKindMetrics {
             hits: metrics::counter!("zinder_store_settled_segment_cache_hits_total", "kind" => kind),
             misses: metrics::counter!("zinder_store_settled_segment_cache_misses_total", "kind" => kind),
             evictions: metrics::counter!("zinder_store_settled_segment_cache_evictions_total", "kind" => kind),
+            kernel_verified_opens: reader_open_histogram(
+                kind,
+                SettledSegmentIntegrity::KernelVerified,
+            ),
+            portable_opens: reader_open_histogram(
+                kind,
+                SettledSegmentIntegrity::PortablePageDigests,
+            ),
         }
     }
 }
 
 struct CacheMetrics([CacheKindMetrics; 3]);
+
+impl CacheKindMetrics {
+    /// Records that opening and admitting one reader took `elapsed`.
+    fn record_open(&self, kernel_verified: bool, elapsed: std::time::Duration) {
+        if kernel_verified {
+            self.kernel_verified_opens.record(elapsed);
+        } else {
+            self.portable_opens.record(elapsed);
+        }
+    }
+}
 
 impl CacheMetrics {
     fn for_kind(&self, kind: SettledSegmentKind) -> &CacheKindMetrics {
@@ -185,6 +217,10 @@ enum CachedOpenFailure {
 impl CachedOpenFailure {
     fn from_error(err: &SettledSegmentsError) -> Self {
         match err {
+            SettledSegmentsError::StaleVerificationRecord { .. } => Self::Io {
+                kind: io::ErrorKind::Other,
+                message: err.to_string(),
+            },
             SettledSegmentsError::Io(source) => Self::Io {
                 kind: source.kind(),
                 message: source.to_string(),
@@ -401,6 +437,7 @@ pub(crate) struct SettledSegmentReaderCache {
     require_fs_verity: bool,
     inner: Mutex<LruReaderState>,
     metrics: CacheMetrics,
+    unary_read_phases: UnaryReadPhaseMetrics,
     #[cfg(test)]
     test_hooks: CacheTestHooks,
 }
@@ -486,9 +523,15 @@ impl SettledSegmentReaderCache {
             require_fs_verity,
             inner: Mutex::new(LruReaderState::new(max_open_segments)),
             metrics: CacheMetrics(SEGMENT_KINDS.map(CacheKindMetrics::new)),
+            unary_read_phases: UnaryReadPhaseMetrics::new(),
             #[cfg(test)]
             test_hooks: CacheTestHooks::default(),
         })
+    }
+
+    /// The single-block read phase histograms this cache's reads record.
+    pub(crate) const fn unary_read_phases(&self) -> &UnaryReadPhaseMetrics {
+        &self.unary_read_phases
     }
 
     /// Creates a shared reader cache with [`DEFAULT_SETTLED_SEGMENT_READER_CACHE_CAPACITY`] (`1,024`).
@@ -893,9 +936,16 @@ impl SettledSegmentReaderCache {
                 hook(kind);
             }
         }
+        let open_started = std::time::Instant::now();
         let loaded = open_single_module(self, entry, kind)
             .map_err(|err| CachedOpenFailure::from_error(&err));
         let final_result = self.commit_leader_outcome(key, expected_pin, inflight, loaded);
+        if let Ok(reader) = &final_result {
+            let elapsed = open_started.elapsed();
+            self.metrics
+                .for_kind(kind)
+                .record_open(reader.kernel_verified(), elapsed);
+        }
 
         let mut state_guard = inflight.state.lock();
         *state_guard = Some(final_result.clone());
@@ -1011,8 +1061,8 @@ fn open_single_module(
     let constrained = cache.constrained();
 
     match kind {
-        SettledSegmentKind::Shielded => Ok(LoadedModuleReader::Shielded(Arc::new(
-            SettledShieldedSegmentReader::open_file_with_scan_policy(
+        SettledSegmentKind::Shielded => {
+            let mut reader = SettledShieldedSegmentReader::open_file_with_scan_policy(
                 file,
                 &entry.shielded_identity,
                 SettledShieldedSegmentOpenOptions {
@@ -1020,8 +1070,10 @@ fn open_single_module(
                     verify_full_payload: false,
                 },
                 constrained,
-            )?,
-        ))),
+            )?;
+            reader.time_frame_checks();
+            Ok(LoadedModuleReader::Shielded(Arc::new(reader)))
+        }
         SettledSegmentKind::Supplement => {
             let sup_id = entry.supplement_identity.as_ref().ok_or_else(|| {
                 SettledSegmentsError::InvalidFormat(

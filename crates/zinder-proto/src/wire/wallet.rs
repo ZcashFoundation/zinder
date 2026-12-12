@@ -10,13 +10,13 @@ use zinder_core::wire::{
 };
 use zinder_core::{
     ArtifactSchemaVersion, AuthDigest, BlockHash, BlockHeight, BlockId, ChainEpoch, ChainEpochId,
-    ChainTipMetadata, CompactBlockArtifact, CompactBlockNullifiers, CompactChainMetadata,
-    CompactPool, CompactSaplingOutput, CompactSaplingSpend, CompactShieldedAction,
-    CompactTransaction, CompactTransactionData, CompactTransactionNullifiers,
-    CompactTransparentInput, CompactTransparentOutput, MempoolEntry, MempoolObservation,
-    MempoolTransactionData, PostQuantumOutput, PostQuantumTransparentFacts, RawTransactionBytes,
-    StandardFee, TransactionId, TransparentInputKind, TransparentLock, TransparentLockHash,
-    TransparentMempoolOutput, TransparentMempoolSpend, TransparentOutPoint,
+    ChainEpochPin, ChainTipMetadata, CompactBlockArtifact, CompactBlockNullifiers,
+    CompactChainMetadata, CompactPool, CompactSaplingOutput, CompactSaplingSpend,
+    CompactShieldedAction, CompactTransaction, CompactTransactionData,
+    CompactTransactionNullifiers, CompactTransparentInput, CompactTransparentOutput, MempoolEntry,
+    MempoolObservation, MempoolTransactionData, PostQuantumOutput, PostQuantumTransparentFacts,
+    RawTransactionBytes, StandardFee, TransactionId, TransparentInputKind, TransparentLock,
+    TransparentLockHash, TransparentMempoolOutput, TransparentMempoolSpend, TransparentOutPoint,
     TransparentOutpointSpendStatus, TransparentUnspentOutput, UnixTimestampMillis,
 };
 
@@ -583,6 +583,25 @@ pub fn chain_epoch_message(epoch: ChainEpoch) -> wallet::ChainEpoch {
         ironwood_commitment_tree_size: epoch.tip_metadata.ironwood_commitment_tree_size,
         created_at_millis: epoch.created_at.value(),
     }
+}
+
+/// Encodes an epoch pin as the `at_visible_tip` of a wallet request.
+#[must_use]
+pub fn chain_epoch_pin_message(pin: ChainEpochPin) -> wallet::BlockTip {
+    wallet::BlockTip {
+        height: pin.visible_tip_height.value(),
+        hash: encode_rpc_block_hash_hex(pin.visible_tip_hash),
+    }
+}
+
+/// Decodes the `at_visible_tip` of a wallet request.
+pub fn chain_epoch_pin_from_message(
+    message: &wallet::BlockTip,
+) -> Result<ChainEpochPin, WalletWireDecodeError> {
+    Ok(ChainEpochPin::new(
+        BlockHeight::new(message.height),
+        decode_block_hash("at_visible_tip.hash", &message.hash)?,
+    ))
 }
 
 /// Decodes a chain epoch from a wallet message.

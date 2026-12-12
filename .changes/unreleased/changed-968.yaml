@@ -1,5 +1,5 @@
 kind: changed
-body: '`zinder-client` makes `CompactBlockSyncCheckpoint` an opaque, versioned token: persist `checkpoint.to_bytes()` and restore it with `CompactBlockSyncCheckpoint::from_bytes` instead of saving its fields, which are now read through `range_start()`, `block()`, and `settled_tip()`. The token records up to 32 applied block hashes, so after a reorg `sync_compact_blocks` rewinds to the highest recorded locator block still on the chain, even after a restart, instead of the settled anchor. Corrupt tokens, unsupported versions, and checkpoints from another network are rejected with `InvalidRequest` before any read.'
+body: '`CompactBlockSyncCheckpoint` is now an opaque token. Save `checkpoint.to_bytes()` with each applied block and restore it with `CompactBlockSyncCheckpoint::from_bytes`. Discard pre-token checkpoints and restart from a trusted wallet state. Tokens work across replicas on the same network. The checksum detects corruption but does not authenticate the token. After a reorg, `sync_compact_blocks` can rewind to the highest recorded locator block still on the chain, even after a restart.'
 time: 2026-12-02T12:53:08Z
 custom:
     Bump: major

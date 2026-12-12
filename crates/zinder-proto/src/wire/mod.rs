@@ -55,7 +55,8 @@ pub use reorg_window_exceeded::{
 pub use transaction_lookup::{
     CANONICAL_HISTORY_FIRST_AVAILABLE_HEIGHT_KEY, TRANSACTION_ABSENCE_CHAIN_EPOCH_ID_KEY,
     TRANSACTION_ABSENCE_COVERS_MEMPOOL_KEY, TRANSACTION_ABSENCE_FIRST_COVERED_HEIGHT_KEY,
-    TRANSACTION_ABSENCE_VISIBLE_TIP_HEIGHT_KEY, TransactionAbsence,
+    TRANSACTION_ABSENCE_VISIBLE_TIP_HASH_KEY, TRANSACTION_ABSENCE_VISIBLE_TIP_HEIGHT_KEY,
+    TransactionAbsence,
 };
 #[cfg(feature = "grpc")]
 pub use transaction_lookup::{
@@ -74,12 +75,13 @@ pub use upgrade_not_decodable::{
 };
 pub use wallet::{
     WalletWireDecodeError, chain_epoch_from_message, chain_epoch_message,
-    compact_block_from_message, compact_block_message, compact_block_message_for_pools,
-    compact_block_nullifiers_from_message, compact_block_nullifiers_message,
-    compact_pool_from_message, compact_pool_message, compact_transaction_data_from_message,
-    compact_transaction_data_message, decode_compact_block, decode_projected_block_nullifiers,
-    encode_compact_block, mempool_entry_from_message, mempool_entry_message, outpoint_from_message,
-    outpoint_message, post_quantum_lock_message, standard_fee_from_message, standard_fee_message,
+    chain_epoch_pin_from_message, chain_epoch_pin_message, compact_block_from_message,
+    compact_block_message, compact_block_message_for_pools, compact_block_nullifiers_from_message,
+    compact_block_nullifiers_message, compact_pool_from_message, compact_pool_message,
+    compact_transaction_data_from_message, compact_transaction_data_message, decode_compact_block,
+    decode_projected_block_nullifiers, encode_compact_block, mempool_entry_from_message,
+    mempool_entry_message, outpoint_from_message, outpoint_message, post_quantum_lock_message,
+    standard_fee_from_message, standard_fee_message,
     transparent_outpoint_spend_status_entry_from_message,
     transparent_outpoint_spend_status_entry_message, transparent_unspent_output_from_message,
     transparent_unspent_output_message,
