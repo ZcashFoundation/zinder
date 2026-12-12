@@ -1542,6 +1542,7 @@ wallet.snapshot.mempool_v4
 wallet.events.mempool_v3
 wallet.read.chain_value_pools_at_tip_v1
 wallet.address.transparent_unspent_outputs_v2
+wallet.address.transparent_unspent_output_tx_index_v1
 wallet.address.transparent_history_v2
 wallet.read.transparent_outpoint_spend_status_v2
 explorer.server_info_v1

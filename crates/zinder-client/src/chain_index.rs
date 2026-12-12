@@ -51,29 +51,6 @@ pub enum ChainEventStreamFamily {
 /// Typed stream returned by chain-index methods.
 pub type IndexStream<T> = Pin<Box<dyn Stream<Item = Result<T, IndexerError>> + Send + 'static>>;
 
-/// Durable position of an ascending compact-block sync.
-///
-/// Persist all fields verbatim in the transaction that applies a block or
-/// rolls the wallet back to this checkpoint.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct CompactBlockSyncCheckpoint {
-    /// First requested height. Pass this same start height on every resume.
-    pub range_start: BlockHeight,
-    /// Last compact block applied by the wallet.
-    pub block: BlockId,
-    /// Settlement cutoff of the range: the lower of the opening epoch's
-    /// settled tip and the one the answering call's header reported, which
-    /// differ when same-tip readers use different `reorg_window_blocks`. It
-    /// can include unread heights.
-    pub settled_tip: BlockId,
-    /// Identity of the applied block's parent, when known. The SDK can verify
-    /// it as a nearby rewind point.
-    pub previous_block: Option<BlockId>,
-    /// Identity of the block immediately before the range, when known.
-    /// The SDK can verify it when a reorg replaces the entire range.
-    pub range_parent: Option<BlockId>,
-}
-
 /// Chain-event stream returned by [`ChainIndex::chain_events`].
 pub type ChainEventStream = IndexStream<ChainEventEnvelope>;
 

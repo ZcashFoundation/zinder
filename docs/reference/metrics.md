@@ -138,7 +138,7 @@ For the single-volume image use the ingest cgroup series once per container.
 Ingest's `zinder_ingest_process_rss_*` series also sample its own process.
 
 Besides these series, the projector exports only its
-[wallet build stages](#zinder-projector). Its wallet store exports no
+[wallet build stages and temporary-file peaks](#zinder-projector). Its wallet store exports no
 `zinder_store_*` metrics. `zinder-cipherscan` exports only the series in
 this table, on its operational endpoint (`127.0.0.1:9108` when it runs
 standalone).
@@ -416,6 +416,7 @@ missing when the host does not expose its source.
 | --- | --- | --- | --- |
 | `zinder_store_canonical_secondary_live_tail_reopens_total` | counter | | Fresh canonical-secondary opens attempted after a live-tail replay row was missing during catch-up or wallet replay. Counts failed opens as well as successful recovery. |
 | `zinder_wallet_projection_build_stage_duration_seconds` | histogram | `stage` | Wall time of each stage of a fresh wallet build, recorded once when the build publishes READY. The stages run in this order and do not overlap: `store_initialization`, `canonical_scan`, `outpoint_run_spill`, `outpoint_sort`, `outpoint_drain`, `primary_sst_write`, `address_index_run_spill`, `address_transaction_run_spill`, `secondary_address_derivation`, `reorg_undo_write`, `logical_evidence`, `row_load`, `flush_and_close`, `cold_reopen`, `cold_validation_family_readback`, `cold_validation_reorg_undo_readback`, and `ready_publication`. A `*_run_spill` stage is the time a sorter spent writing runs while records were still arriving, and `primary_sst_write` is the SST writer time inside `outpoint_drain`; each is taken out of the stage it ran inside. `outpoint_sort` is the outpoint sorter's final run flush and any merge passes that write runs. `secondary_address_derivation` is the wall time of deriving the address-unspent index, address balances, and address transaction history (sorting and draining their sorters). `reorg_undo_write` is always zero, because a fresh build writes its reorg-undo rows while publishing the live tail, inside `ready_publication`. With `projector.build.accumulator_hashing_workers` above 1, `canonical_scan` scans settled canonical replay chunks across that many workers, `outpoint_sort` flushes their sharded runs in parallel, `secondary_address_derivation` runs the address-index and address-transaction branches concurrently while splitting hashing threads between them, bulk `OrderedSstWriter` instances offload `SstFileWriter` writes and dual SHA-256 hashing behind bounded queued batches, and a drain waits at the end for the rows it handed to the hashing threads. `cold_validation_family_readback` is the wall time of the concurrent family scans: the address-index scan, and the primary output and address-transaction scans each split into up to `projector.build.accumulator_hashing_workers` hash-prefix key ranges. The sum is at most the build's total, and the rest is bookkeeping between stages. |
+| `zinder_wallet_projection_build_peak_temporary_file_bytes` | gauge | `sorter` | Highest temporary sort-run bytes one external sorter of a fresh wallet build held at once, set once when the build publishes READY. `sorter` is `outpoint`, `address_index`, or `address_transaction`. The `wallet_projection_construction_complete` [log event](#structured-logs) carries the same values. |
 
 ## zinder-wallet-query and zinder-lightwalletd
 
@@ -861,6 +862,7 @@ the full set.
 | `ingest_run_failed`, `projector_run_failed`, `materializer_run_failed`, `wallet_query_run_failed`, `lightwalletd_run_failed`, `explorer_run_failed`, `cipherscan_run_failed`, `runtime_task_failed` | All runtimes | A runtime stopped with an error, or one of its supervised tasks failed. The `error` field holds the error followed by each of its causes, separated by `: `, with credentials redacted as [Service operations](../architecture/service-operations.md#security-boundary) describes. |
 | `canonical_fresh_construction_ready` | ingest | The canonical baseline was published, installed, and cold-reopened. |
 | `wallet_projector_started`, `wallet_projection_ready_published` | projector | The projector entered runtime startup and later published its fresh wallet store as READY. |
+| `wallet_projection_construction_complete` | projector | A fresh wallet build finished cold validation and the projector reopened the store for following. Logged once per build. Fields include the tip `height`, `build_seconds`, each sorter's peak temporary sort-run bytes (`outpoint_sort_peak_temporary_file_bytes`, `address_index_sort_peak_temporary_file_bytes`, and `address_transaction_sort_peak_temporary_file_bytes`), and their sum, `peak_temporary_file_bytes`. The sorters need not peak at the same moment, so the sum is an upper bound on the temporary files held at once. It excludes the store files and SST files on the same volume. [Mainnet disk](../runbooks/deploying.md#mainnet-disk) uses it to size the volume. |
 | `tree_state_densification_caught_up` | ingest | The pass confirmed a new coverage completion. When a restart verifies a completed watermark and finds only covered strides beyond it, the gauge returns to 1 without another completion event. Fields include the configured `selection`, the confirmed `through_height`, and the observed `settled_tip_height`. |
 | `canonical_writer_started` | ingest | The writer started. |
 | `canonical_ready_store_reopened` | ingest | An existing store was reopened. |
@@ -891,13 +893,14 @@ the full set.
 | `wallet_node_verified`, `wallet_node_verification_failed`, `wallet_node_excluded`, `wallet_node_reverification_inconclusive` | wallet-query, lightwalletd | Broadcast endpoint verification. |
 | `broadcast_endpoint_switched`, `broadcast_reported_accepted_after_unreachable_endpoint` | wallet-query, lightwalletd | A broadcast moved endpoints, or a duplicate answer was reported as accepted. |
 | `broadcast_endpoint_failed` | wallet-query, lightwalletd | A broadcast failed at a node endpoint, with its `position`, the `stage` that failed (`verification`, the light-wallet check before sending, or `send`), `failure_class`, `elapsed_ms`, and the reason. The completion event records only the error class. |
-| `lightwalletd_started` | compatibility | Startup, with its stream limits. |
+| `lightwalletd_started` | lightwalletd | Startup, with its stream limits. |
 | `wallet_rpc_completed` | wallet-query, lightwalletd | A call on the public listener finished. Off unless `observability.wallet_rpc_log_sampling_rate` is above 0. See [Wallet RPC completion events](#wallet-rpc-completion-events). |
 | `forwarded_read_refused` | wallet-query, lightwalletd | Forwarded reads were refused for want of a slot since the last warning, at most one warning per kind and reason every 30 seconds. See [Forwarded reads](#forwarded-reads). |
-| `lightwalletd_block_range_ended_by_reorg` | compatibility | A block-range stream ended at a reorg. |
-| `lightwalletd_block_range_continued_at_newer_epoch` | compatibility | Debug level: a stream continued across a publication. |
-| `block_range_wait_timeout_under_cgroup_memory_pressure` | compatibility | A block-range request timed out waiting for a stream slot while the cgroup used at least 80% of its memory limit. It logs at most once every 30 seconds, with the cgroup's current memory, limit, and file cache. See [Public high-concurrency Mainnet endpoint](../runbooks/deploying.md#public-high-concurrency-mainnet-endpoint). |
-| `light_wallet_serving_refresh_failed` | compatibility | Light-wallet canonical-secondary refresh failed. |
+| `lightwalletd_block_range_ended_by_reorg` | lightwalletd | A block-range stream ended at a reorg. |
+| `lightwalletd_block_range_continued_at_newer_epoch` | lightwalletd | Debug level: a stream continued across a publication. |
+| `block_range_wait_timeout_under_cgroup_memory_pressure` | lightwalletd | A block-range request timed out waiting for a stream slot while the cgroup used at least 80% of its memory limit. It logs at most once every 30 seconds, with the cgroup's current memory, limit, and file cache. See [Public high-concurrency Mainnet endpoint](../runbooks/deploying.md#public-high-concurrency-mainnet-endpoint). |
+| `light_wallet_serving_refresh_failed` | lightwalletd | Light-wallet canonical-secondary refresh failed. |
+| `light_wallet_serving_bootstrap_waiting` | lightwalletd | The first light-wallet generation is waiting for the canonical writer. `error_class` names the cause, such as `replica_behind`, `writer_status_rpc`, or `canonical_secondary`. It logs at info level when the cause changes and at debug level while it holds. |
 | `ops_endpoint_started` | all | The operational endpoint is listening. |
 
 Startup stages log under the `zinder::startup` target, as

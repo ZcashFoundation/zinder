@@ -144,6 +144,7 @@ wallet.snapshot.mempool_v4
 wallet.events.mempool_v3
 wallet.read.chain_value_pools_at_tip_v1
 wallet.address.transparent_unspent_outputs_v2
+wallet.address.transparent_unspent_output_tx_index_v1
 wallet.address.transparent_history_v2
 wallet.read.transparent_outpoint_spend_status_v2
 explorer.server_info_v1
@@ -242,6 +243,7 @@ does not advertise `wallet.read.compact_block_range_v3`.
 | `wallet.events.mempool_v3` | `MempoolEvents` | Ingest control serves mempool events |
 | `wallet.read.chain_value_pools_at_tip_v1` | `ChainValuePoolsAtTip` | Never; `zinder-wallet-query` does not serve it |
 | `wallet.address.transparent_unspent_outputs_v2` | `TransparentAddressUnspentOutputs` | Always |
+| `wallet.address.transparent_unspent_output_tx_index_v1` | `tx_index_in_block` on `TransparentAddressUnspentOutputs` and `TransparentAddressesUnspentOutputs` outputs | Always |
 | `wallet.address.transparent_history_v2` | `TransparentAddressTxIdsInRange` | Always |
 | `wallet.read.transparent_outpoint_spend_status_v2` | `TransparentOutpointSpendStatus` | Always |
 
