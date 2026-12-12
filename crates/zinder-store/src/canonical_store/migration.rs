@@ -229,7 +229,7 @@ impl Runner<'_> {
         &self,
         path: &Path,
         version: u16,
-        source: Option<&DecodedStoreControl>,
+        source: Option<(&DB, &DecodedStoreControl)>,
     ) -> Result<(), Error> {
         let opened = open_canonical_admission_probe(
             path,
@@ -252,7 +252,13 @@ impl Runner<'_> {
                 reader_schema: self.target,
             },
         )?;
-        if let Some(original) = source {
+        if let Some((db, original)) = source {
+            if evidence.database_identity != db.get_db_identity().map_err(rocks)? {
+                return Err(Error::admission(
+                    path,
+                    "migration changed the database identity",
+                ));
+            }
             if stored.cursor_auth_key != original.cursor_auth_key {
                 return Err(Error::admission(
                     path,
@@ -265,6 +271,14 @@ impl Runner<'_> {
                 return Err(Error::admission(
                     path,
                     "migration changed the canonical sequence digest",
+                ));
+            }
+            // The physical schema lives in the header. All decoded control fields,
+            // including the original construction proof and writer revisions, survive.
+            if &stored != original {
+                return Err(Error::admission(
+                    path,
+                    "migration changed canonical store control",
                 ));
             }
         }
@@ -445,7 +459,7 @@ impl Runner<'_> {
                     job.phase = Phase::Verify;
                 }
                 Phase::Verify => {
-                    self.verify(&target, job.version, Some(&original))?;
+                    self.verify(&target, job.version, Some((db, &original)))?;
                     mark_superseded(source)?;
                     super::crash_point("migration.superseded");
                     set.publish(root, job.target).map_err(io_at(root))?;
