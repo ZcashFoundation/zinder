@@ -78,7 +78,7 @@ impl PostgresMempoolReader {
         let _ = validate_schema_name(pool.schema_name())?;
         if !matches!(
             crate::schema::probe_header(&pool).await?,
-            crate::schema::HeaderProbe::Admitted
+            crate::schema::HeaderProbe::Admitted(_)
         ) {
             return Err(PostgresStoreError::StoreNotReady {
                 schema: pool.schema_name().to_owned(),

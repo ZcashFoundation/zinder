@@ -235,7 +235,7 @@ fn load_query_config_from_loader(
         )?
         .with_override_if("node.json_rpc_addr", overrides.node_json_rpc_addr)?
         .with_override_if("query.reorg_window_blocks", overrides.reorg_window_blocks)?
-        .load()?;
+        .load_runtime()?;
 
     resolve_query_config_from_raw(raw_config)
 }

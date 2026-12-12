@@ -26,6 +26,8 @@ pub const DEFAULT_MAX_CONNECTIONS: u16 = 8;
 pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const DEFAULT_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(10);
 const READ_RESPONSE_GRACE: Duration = Duration::from_millis(100);
+/// Allow the server to report its own statement timeout before disconnecting.
+const WRITE_RESPONSE_GRACE: Duration = Duration::from_secs(1);
 const MIN_READ_RETRY_DELAY_MS: u64 = 4;
 const READ_RETRY_JITTER_MS: u64 = 8;
 /// Default PostgreSQL per-transaction `SET LOCAL statement_timeout`.
@@ -335,6 +337,7 @@ impl PostgresClientPool {
             let port = ports.get(index).copied().unwrap_or(DEFAULT_PG_PORT);
             match self.dial_single_host(host, port).await {
                 Ok(conn) => return Ok(conn),
+                Err(error @ PostgresStoreError::AdmissionRefused { .. }) => return Err(error),
                 Err(err) => last_error = Some(err),
             }
         }
@@ -395,10 +398,7 @@ impl PostgresClientPool {
                                 self.inner.connect_timeout
                             ),
                         })?
-                        .map_err(|err| PostgresStoreError::Connect {
-                            operation: "connecting postgres unix socket",
-                            detail: err.to_string(),
-                        })?;
+                        .map_err(|err| handshake_error("connecting postgres unix socket", &err))?;
                 let connection_task = tokio::spawn(async move {
                     if let Err(err) = connection.await {
                         tracing::warn!(
@@ -417,7 +417,7 @@ impl PostgresClientPool {
         }
     }
 
-    /// Executes a simple-protocol DDL or statement batch without prepared statements.
+    #[cfg(test)]
     pub(crate) async fn batch_execute(
         &self,
         operation: &'static str,
@@ -503,6 +503,21 @@ impl PostgresClientPool {
         body: impl for<'a> FnOnce(Transaction<'a>) -> PgTxnFuture<'a, Output>,
     ) -> Result<Output, PostgresStoreError> {
         self.with_transaction(operation, None, body).await
+    }
+
+    /// Bounds checkout through COMMIT without replaying a possibly committed write.
+    pub(crate) async fn with_bounded_write_transaction<Output>(
+        &self,
+        operation: &'static str,
+        body: impl for<'a> FnOnce(Transaction<'a>) -> PgTxnFuture<'a, Output>,
+    ) -> Result<Output, PostgresStoreError> {
+        let budget = self
+            .statement_timeout()
+            .saturating_add(WRITE_RESPONSE_GRACE);
+        // Until COMMIT succeeds, cancellation discards the checked-out connection.
+        tokio::time::timeout(budget, self.with_write_transaction(operation, body))
+            .await
+            .map_err(|_| PostgresStoreError::WriteDeadlineElapsed { operation })?
     }
 
     pub(crate) async fn with_write_transaction_until<Output, Permit>(
@@ -821,6 +836,26 @@ impl PostgresClientPool {
     }
 }
 
+fn handshake_error(operation: &'static str, error: &tokio_postgres::Error) -> PostgresStoreError {
+    use tokio_postgres::error::SqlState;
+
+    match error.code() {
+        Some(&SqlState::INVALID_PASSWORD | &SqlState::INVALID_AUTHORIZATION_SPECIFICATION) => {
+            PostgresStoreError::admission("POSTGRES_AUTHENTICATION_FAILED")
+        }
+        Some(&SqlState::INVALID_CATALOG_NAME) => {
+            PostgresStoreError::admission("POSTGRES_DATABASE_NOT_FOUND")
+        }
+        Some(&SqlState::INSUFFICIENT_PRIVILEGE) => {
+            PostgresStoreError::admission("POSTGRES_CONNECT_DENIED")
+        }
+        _ => PostgresStoreError::Connect {
+            operation,
+            detail: error.to_string(),
+        },
+    }
+}
+
 async fn connect_pg_over_tcp(
     pg_config: &tokio_postgres::Config,
     ssl_mode: PostgresSslMode,
@@ -836,9 +871,8 @@ async fn connect_pg_over_tcp(
                     operation: "authenticating postgres cleartext connection",
                     detail: format!("handshake timed out after {connect_timeout:?}"),
                 })?
-                .map_err(|err| PostgresStoreError::Connect {
-                    operation: "authenticating postgres cleartext connection",
-                    detail: err.to_string(),
+                .map_err(|err| {
+                    handshake_error("authenticating postgres cleartext connection", &err)
                 })?;
         let connection_task = spawn_connection_driver(connection);
         return Ok(PooledClient {
@@ -864,10 +898,7 @@ async fn connect_pg_over_tcp(
                 operation: "authenticating postgres TLS connection",
                 detail: format!("handshake timed out after {connect_timeout:?}"),
             })?
-            .map_err(|err| PostgresStoreError::Connect {
-                operation: "authenticating postgres TLS connection",
-                detail: err.to_string(),
-            })?;
+            .map_err(|err| handshake_error("authenticating postgres TLS connection", &err))?;
     let connection_task = spawn_connection_driver(connection);
     Ok(PooledClient {
         client,

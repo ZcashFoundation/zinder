@@ -17,6 +17,35 @@ mod tree_state_verification;
 
 #[tokio::test]
 #[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn shutdown_interrupts_runtime_role_admission() -> eyre::Result<()> {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let mut fixture = postgres_ingest_test_context(None)?;
+    let settings = fixture
+        .command_config
+        .runtime_config
+        .postgres_writer
+        .as_mut()
+        .ok_or_else(|| eyre::eyre!("missing fixture PostgreSQL settings"))?;
+    settings.database_url = format!("postgres://writer@{}/zinder", listener.local_addr()?).into();
+    settings.connect_timeout = Duration::from_secs(30);
+    let cancel = fixture.cancel;
+    let mut startup = Box::pin(super::execute_ingest(
+        fixture.command_config,
+        zinder_runtime::Readiness::default(),
+        cancel.clone(),
+        None,
+    ));
+    let (_connection, _) = tokio::select! {
+        result = &mut startup => return Err(eyre::eyre!("startup ended before admission: {result:?}")),
+        accepted = tokio::time::timeout(Duration::from_secs(5), listener.accept()) => accepted??,
+    };
+    cancel.cancel();
+    tokio::time::timeout(Duration::from_secs(1), startup).await??;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
 async fn postgres_ingest_releases_leases_on_target_completion_and_shutdown() -> eyre::Result<()> {
     for target in [Some(1), None] {
         Box::pin(check_postgres_ingest_exit(target)).await?;
@@ -56,7 +85,7 @@ async fn postgres_ingest_reopens_a_store_published_after_its_startup_probe() -> 
     let fixture =
         postgres_ingest_fixture(Some(1), "stale_probe", CancellationToken::new(), server)?;
     let activations = Arc::new(zinder_testkit::sample_regtest_upgrade_activations());
-    let config = fixture_writer_config(&fixture)?;
+    let config = fixture_writer_config(&fixture).await?;
     let reorg = zinder_store::CanonicalReorgPolicy::new(
         fixture.command_config.runtime_config.reorg_window_blocks,
     )?;
@@ -157,7 +186,7 @@ async fn postgres_follower_fails_over_when_checkpoint_reads_keep_failing() -> ey
         crate::NodeFailover::with_evaluated_standbys(nodes, crate::NodeFailoverPolicy::default());
     fixture.node_failover = Some(failover.clone());
     let activations = Arc::new(zinder_testkit::sample_regtest_upgrade_activations());
-    let config = fixture_writer_config(&fixture)?;
+    let config = fixture_writer_config(&fixture).await?;
     let reorg = zinder_store::CanonicalReorgPolicy::new(
         fixture.command_config.runtime_config.reorg_window_blocks,
     )?;
@@ -323,7 +352,7 @@ impl SlowNodeFollower {
             zinder_core::Network::ZcashRegtest,
             delayed_upgrades,
         )?);
-        let config = fixture_writer_config(&fixture)?;
+        let config = fixture_writer_config(&fixture).await?;
         let reorg = zinder_store::CanonicalReorgPolicy::new(
             fixture.command_config.runtime_config.reorg_window_blocks,
         )?;
@@ -497,7 +526,7 @@ impl RewoundFollower {
         ])?;
         let fixture = postgres_ingest_fixture(None, label, CancellationToken::new(), server)?;
         let activations = Arc::new(zinder_testkit::sample_regtest_upgrade_activations());
-        let config = fixture_writer_config(&fixture)?;
+        let config = fixture_writer_config(&fixture).await?;
         let reorg = zinder_store::CanonicalReorgPolicy::new(
             fixture.command_config.runtime_config.reorg_window_blocks,
         )?;
@@ -705,7 +734,7 @@ async fn upgrade_hold_fixture(
 )> {
     let network = zinder_core::Network::ZcashRegtest;
     let fixture = postgres_ingest_fixture(None, "upgrade_hold", CancellationToken::new(), server)?;
-    let config = fixture_writer_config(&fixture)?;
+    let config = fixture_writer_config(&fixture).await?;
     let reorg = zinder_store::CanonicalReorgPolicy::new(
         fixture.command_config.runtime_config.reorg_window_blocks,
     )?;
@@ -854,7 +883,7 @@ async fn postgres_ingest_keeps_tip_refusal_while_rechecking_a_decodable_hold() -
     let node = abandoning_test_node(&activations)?;
     let fixture =
         postgres_ingest_fixture(None, "recorded_hold", CancellationToken::new(), node.server)?;
-    let config = fixture_writer_config(&fixture)?;
+    let config = fixture_writer_config(&fixture).await?;
     let reorg = zinder_store::CanonicalReorgPolicy::new(
         fixture.command_config.runtime_config.reorg_window_blocks,
     )?;
@@ -1144,7 +1173,7 @@ where
 async fn check_postgres_ingest_exit(target: Option<u32>) -> eyre::Result<()> {
     let fixture = postgres_ingest_test_context(target)?;
     let activations = Arc::new(zinder_testkit::sample_regtest_upgrade_activations());
-    let fixture_config = fixture_writer_config(&fixture)?;
+    let fixture_config = fixture_writer_config(&fixture).await?;
     let reorg = zinder_store::CanonicalReorgPolicy::new(
         fixture.command_config.runtime_config.reorg_window_blocks,
     )?;
@@ -1507,7 +1536,7 @@ async fn postgres_tip_publication_refreshes_a_sleeping_mempool_poll() -> eyre::R
     let fixture =
         postgres_ingest_fixture(None, "wake_mempool_poll", CancellationToken::new(), server)?;
     let activations = zinder_testkit::sample_regtest_upgrade_activations();
-    let config = fixture_writer_config(&fixture)?;
+    let config = fixture_writer_config(&fixture).await?;
     let reorg = zinder_store::CanonicalReorgPolicy::new(1)?;
     publish_postgres_ingest_test_baseline(config.clone(), reorg, &activations).await?;
     let mut writer = open_successor_writer(config.clone(), reorg, &activations).await?;
@@ -1616,7 +1645,7 @@ impl PostgresMempoolHarness {
         let server = zinder_testkit::JsonRpcTestServer::start([])?;
         let fixture = postgres_ingest_fixture(None, label, CancellationToken::new(), server)?;
         let activations = zinder_testkit::sample_regtest_upgrade_activations();
-        let mut config = fixture_writer_config(&fixture)?;
+        let mut config = fixture_writer_config(&fixture).await?;
         if let Some(lease_ttl) = lease_ttl {
             config.lease_ttl = lease_ttl;
         }
@@ -1979,7 +2008,7 @@ fn json_rpc_endpoint(
     ))
 }
 
-fn fixture_writer_config(
+async fn fixture_writer_config(
     fixture: &PostgresIngestFixture,
 ) -> eyre::Result<zinder_postgres::PostgresWriterConfig> {
     use crate::writer::postgres_writer::{
@@ -1996,8 +2025,10 @@ fn fixture_writer_config(
         .segment_store
         .as_ref()
         .ok_or_else(|| eyre::eyre!("missing fixture segment store settings"))?;
+    let pool = build_postgres_pool_config(pool);
+    zinder_postgres::apply_migrations(pool.clone()).await?;
     Ok(zinder_postgres::PostgresWriterConfig::new(
-        build_postgres_pool_config(pool),
+        pool,
         build_writable_segment_blob_store(segments)?,
         "fixture",
     ))

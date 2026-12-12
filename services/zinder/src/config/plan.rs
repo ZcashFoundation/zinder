@@ -140,7 +140,7 @@ fn load_combined_config(
         .with_security_section()?
         .with_file(scope.config_path.clone())
         .with_zinder_env_from_map(env_entries.iter().cloned())?
-        .load()
+        .load_runtime()
         .map_err(UnifiedConfigError::from)
 }
 

@@ -45,6 +45,7 @@ tower.workspace = true
 tracing.workspace = true
 tracing-opentelemetry.workspace = true
 tracing-subscriber.workspace = true
+url.workspace = true
 zcash_address = { workspace = true, features = ["std"] }
 zcash_keys = { workspace = true, features = ["transparent-inputs", "std"] }
 zcash_primitives = { workspace = true, features = ["circuits", "transparent-inputs", "std", "test-dependencies"] }

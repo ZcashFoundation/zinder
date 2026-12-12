@@ -47,6 +47,67 @@ A `rocksdb` deployment cannot spread readers across hosts. The shipped [deploy/k
 
 ### Stateless readers on PostgreSQL
 
+Before the first writer starts, choose a dedicated database and a fresh schema.
+Use a schema owner separate from the writer and reader logins. The owner
+needs permission to create the schema unless it already owns an empty one.
+Have an administrator create the `zinder_writer` and `zinder_reader` NOLOGIN
+roles in advance if the owner lacks `CREATEROLE`. These groups are shared
+across the cluster, so use them only within one trust boundary.
+
+1. Supply the owner's URL to a separate migration job as
+   `ZINDER_STORAGE__POSTGRES__MIGRATE_URL`. Set `ZINDER_STORAGE__ENGINE=postgres`,
+   the same schema and TLS settings as the writer, and run
+   `zinder migrate plan`, `zinder migrate apply`, then `zinder migrate verify`.
+   If the connection drops or the [client deadline](../reference/configuration.md#postgresql-statement-timeout)
+   expires, rerun `apply`. The server may already have committed, and the
+   ledger keeps the migration from running twice. A non-empty schema
+   without the ledger requires a fresh build.
+   Migration 1 removes the owner's default grants to `PUBLIC`, `zinder_reader`,
+   and `zinder_writer` on this schema, its tables, and its sequences before
+   granting the two groups their runtime access. It leaves the owner's
+   default privileges for future objects unchanged.
+2. As database administrator, restrict object creation and grant each login
+   its group. Replace the database and login names in this example.
+   Revoking temporary objects from `PUBLIC` affects all users of the database.
+
+   ```sql
+   REVOKE CREATE, TEMP ON DATABASE zinder FROM PUBLIC;
+   REVOKE CREATE ON SCHEMA public FROM PUBLIC;
+   GRANT zinder_writer TO index_login;
+   GRANT zinder_reader TO serve_login;
+   ```
+
+3. Start the writer and readers without the owner URL. `zinder index`,
+   `zinder serve`, and `zinder run <role>` refuse PostgreSQL connections with
+   object creation, temporary object, or role administration privileges.
+   Keep runtime logins separate from owners of the database, every non-system
+   schema in it, and every relation in the Zinder schema.
+   Zinder checks the login, the active role, and every role the login can
+   assume with `SET ROLE`. A startup role override still permits `RESET ROLE`.
+   Remove `REPLICATION` and `BYPASSRLS` from runtime logins. Remove direct
+   and indirect memberships in roles with either attribute and in all
+   predefined `pg_*` roles, including `pg_monitor` and `pg_signal_backend`.
+   Admission checks [membership](https://www.postgresql.org/docs/18/functions-info.html#FUNCTIONS-INFO-ACCESS-TABLE)
+   even when a grant disables both `INHERIT` and `SET`. Use a separate login
+   for monitoring or benchmarks that require additional privileges.
+   Remove memberships with `ADMIN OPTION` because they let the login grant
+   itself access again. Check membership in owner roles even with
+   `INHERIT FALSE`. Revoking `CREATE` alone leaves ownership rights intact.
+   Readers need only `SELECT` on the tables. Only the migration owner can
+   change the ledger or the schema version, compatibility floor, store
+   identity, and migration journal. If startup reports excess data grants,
+   check the URL, then revoke any extra grants to the login, its groups,
+   and `PUBLIC`. Repeating `apply` on a current database leaves grants intact.
+   Keep a database backup and matching segment objects for rollback.
+   [Migration commands](../reference/configuration.md#storage-migrations)
+   describe the checks.
+
+If startup exits with `POSTGRES_AUTHENTICATION_FAILED`, check the login,
+password, and server authentication rules. For `POSTGRES_DATABASE_NOT_FOUND`,
+check the database name in the connection URL. For `POSTGRES_CONNECT_DENIED`,
+verify the login has `CONNECT` on that database. Correct the settings before
+restarting. Zinder retries transient connection errors automatically.
+
 With `storage.engine = "postgres"` (`ZINDER_STORAGE__ENGINE=postgres`), readers keep no local state. You can replace, scale, and upgrade them one at a time. A `postgres` deployment has these parts:
 
 - **One writer:** `zinder index` with `ZINDER_STORAGE__POSTGRES__WRITE_URL`. A lease in the database fences the writer, so only one writer commits at a time.

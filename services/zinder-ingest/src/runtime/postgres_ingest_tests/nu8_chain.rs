@@ -50,7 +50,7 @@ async fn postgres_ingest_follows_the_nu8_chain_and_stores_its_post_quantum_coins
     // this window places just below NU8.
     fixture.command_config.runtime_config.reorg_window_blocks =
         tip.height.value() - (NU8_ACTIVATION_HEIGHT.value() - 1);
-    let config = fixture_writer_config(&fixture)?;
+    let config = fixture_writer_config(&fixture).await?;
     let readiness = ComposedReadiness::new(Readiness::default(), &[]);
     run_until(&fixture, &fixture.nodes, &activations, &readiness, || {
         visible_tip_is(&config, tip)

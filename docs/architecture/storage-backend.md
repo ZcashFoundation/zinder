@@ -667,6 +667,14 @@ RocksDB stores the identity bytes followed by `schema_version` and
 writes the header and its initial control record or manifest in one batch.
 PostgreSQL uses `store_identity`, `schema_version`, and `compat_floor`.
 Its `canonical_identity` identifies a particular generation of the store.
+A non-empty PostgreSQL schema without `schema_migrations` predates the baseline.
+An otherwise empty schema containing only a collation, operator, or text search
+configuration also needs a fresh build.
+Only [`zinder migrate apply`](../reference/configuration.md#storage-migrations)
+creates the tables. Migration 1 installs them and records the SHA-256 of the
+embedded SQL in a single transaction. Its backfill cursor is null. The writer
+inserts the first metadata row when construction starts. Readers and writers
+require the ledger checksum and all tables, including `canonical_standard_fee`.
 
 A migration journal blocks normal opens even if the header would otherwise
 admit the binary. In RocksDB the `migration_journal` key in `default` is
@@ -861,9 +869,16 @@ cancelled while it waited on one, the builder refuses further batches and
 publication. Chunk boundaries, segment bytes, and catalog rows
 match staged sealing.
 
-A writer can initialize an empty namespace or a complete set of empty
-pre-created tables. If a populated schema has lost its `store_metadata`
-row, admission returns `REBUILD_REQUIRED` before acquiring the writer lease.
+Only `zinder migrate apply` initializes an empty namespace. It holds an
+exclusive transaction advisory lock for the database. Construction takes
+the same lock in shared mode before acquiring the writer fence. This keeps
+the first lease and header from appearing between a migration's header
+read and its check for existing rows. Independent schemas can still start
+construction concurrently.
+
+The writer requires a verified ledger and a complete set of application
+tables. If a populated schema has lost its `store_metadata` row, admission
+returns `REBUILD_REQUIRED` before acquiring the writer lease.
 
 Construction acquires the writer lease, truncates the canonical tables, and
 resets the build metadata in one transaction. A readiness probe sees the first

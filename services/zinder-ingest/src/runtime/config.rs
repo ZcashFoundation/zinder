@@ -286,7 +286,7 @@ fn load_ingest_config_from_loader(
             "ops.listen_addr",
             overrides.ops_listen_addr.map(|addr| addr.to_string()),
         )?
-        .load()?;
+        .load_runtime()?;
 
     resolve_ingest_config_from_raw(raw_config)
 }

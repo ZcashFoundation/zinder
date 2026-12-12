@@ -28,9 +28,7 @@ use crate::encoding::{
     u32_to_i32, u64_to_i64,
 };
 use crate::reader::PostgresWriterUpgradePark;
-use crate::schema::{
-    CANONICAL_SCHEMA_FORMAT_VERSION, ensure_schema_initialized, validate_schema_name,
-};
+use crate::schema::{SchemaOperation, lock_schema, require_schema, validate_schema_name};
 use crate::segment_sealer::{
     DEFAULT_MAX_SETTLED_SEGMENT_BYTES, SealBatchParams, SealedSegmentBundle, SettledSegmentBlock,
     seal_settled_segments, upload_sealed_bundles,
@@ -59,7 +57,7 @@ const DELETE_SEALED_LIVE_TAIL: &str = "pruning sealed live_tail_block";
 // server-side statement timeout ends.
 const WRITER_LEASE_RELEASE_TIMEOUT: Duration =
     MAX_PRUNE_STATEMENT_TIME.saturating_add(Duration::from_secs(1));
-const CONSTRUCTION_RESET_TABLES: [&str; 11] = [
+pub(crate) const CONSTRUCTION_RESET_TABLES: [&str; 11] = [
     "chain_epoch",
     "settled_segment_catalog",
     "block_header",
@@ -269,14 +267,14 @@ fn memory_seal_limit_for(
 }
 
 impl PostgresCanonicalBuilder {
-    /// Initializes schema and acquires an exclusive writer fence for cold baseline construction.
+    /// Checks the migrated schema and acquires an exclusive writer fence for cold baseline construction.
     pub async fn begin_construction(
         config: PostgresWriterConfig,
         build_plan: CanonicalStoreBuildPlan,
         cursor_auth_key: [u8; 32],
     ) -> Result<Self, PostgresStoreError> {
         let pool = PostgresClientPool::new_async(config.pool).await?;
-        ensure_schema_initialized(&pool).await?;
+        require_schema(&pool).await?;
         let lease_term = reset_for_fresh_construction(
             &pool,
             &FreshConstructionInit {
@@ -995,7 +993,7 @@ impl PostgresCanonicalWriter {
         observed_activations: &NetworkUpgradeActivations,
     ) -> Result<Self, PostgresStoreError> {
         let pool = PostgresClientPool::new_async(config.pool).await?;
-        if !ensure_schema_initialized(&pool).await? {
+        if !require_schema(&pool).await? {
             return Err(PostgresStoreError::StoreNotReady {
                 schema: pool.schema_name().to_owned(),
             });
@@ -2800,6 +2798,7 @@ async fn reset_for_fresh_construction(
 
     pool.with_write_transaction("initializing store_metadata for construction", move |txn| {
         Box::pin(async move {
+            lock_schema(&txn, SchemaOperation::Construction).await?;
             // The first committed lease must be visible together with its header.
             let lease_term = acquire_writer_fence_txn(
                 &txn,
@@ -2952,7 +2951,7 @@ async fn upsert_initial_metadata_txn(
     let seq_bytes = init_seq.as_bytes();
     let meta_sql = format!(
         "INSERT INTO {schema}.store_metadata ( \
-             id, canonical_identity, schema_version, network, raw_blob_retention, reorg_window_blocks, \
+             id, canonical_identity, network, raw_blob_retention, reorg_window_blocks, \
              history_first_height, history_predecessor_height, history_predecessor_hash, \
              history_predecessor_timestamp, history_predecessor_seed, history_predecessor_digest, \
              construction_manifest_version, construction_manifest_sha256, cursor_auth_key, \
@@ -2962,7 +2961,7 @@ async fn upsert_initial_metadata_txn(
              sequence_digest_version, sequence_block_count, sequence_digest, \
              oldest_retained_event_sequence, epoch_created_at_ms \
          ) VALUES ( \
-             1,'canonical:' || pg_catalog.gen_random_uuid()::TEXT,$1,$2,$3,$4,$5,$6,$7,$8,$9,$10,1,$11,$12,NULL,$13,FALSE,0,0,$14,0,$15,$9,0,0,$14,$16,0,$17,1,0 \
+             1,'canonical:' || pg_catalog.gen_random_uuid()::TEXT,$1,$2,$3,$4,$5,$6,$7,$8,$9,1,$10,$11,NULL,$12,FALSE,0,0,$13,0,$14,$8,0,0,$13,$15,0,$16,1,0 \
          ) ON CONFLICT (id) DO UPDATE SET \
              canonical_identity = EXCLUDED.canonical_identity, \
              network = EXCLUDED.network, \
@@ -2981,7 +2980,6 @@ async fn upsert_initial_metadata_txn(
     txn.execute_typed(
         &meta_sql,
         &[
-            (&i32::from(CANONICAL_SCHEMA_FORMAT_VERSION), Type::INT4),
             (&row.net_name, Type::TEXT),
             (&row.ret_str, Type::TEXT),
             (&row.reorg_i32, Type::INT4),
@@ -3660,7 +3658,7 @@ mod tests {
             let pool = PostgresClientPool::new(config)?;
             let (client, connection) = tokio_postgres::connect(&url, tokio_postgres::NoTls).await?;
             let driver = tokio::spawn(connection);
-            ensure_schema_initialized(&pool).await?;
+            crate::apply_migrations(PostgresPoolConfig::new(url.clone().into(), &schema)).await?;
             let term = acquire_writer_fence(&pool, "pruner", Duration::from_secs(30)).await?;
             client
                 .batch_execute(&format!(

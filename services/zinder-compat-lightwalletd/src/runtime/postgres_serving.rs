@@ -255,6 +255,8 @@ async fn open_initial_postgres_reader(
             field: "storage.segment_store.backend",
         })?;
     let pool_cfg = build_postgres_pool_config(pg_settings);
+    zinder_postgres::wait_for_runtime_role(&pool_cfg, zinder_postgres::PostgresRuntimeRole::Reader)
+        .await?;
     let blob_store = build_segment_blob_store(seg_settings)?;
     let mut reader_cfg = PostgresReaderConfig::new(pool_cfg, blob_store, config.network);
     reader_cfg.min_reorg_window_blocks = config.canonical_reorg_policy.reorg_window_blocks();
@@ -768,6 +770,7 @@ mod tests {
         let url = std::env::var("ZINDER_TEST_POSTGRES_DATABASE_URL")?;
         let schema = format!("zpg_slot_{name}_{}", std::process::id());
         let pool = zinder_postgres::PostgresPoolConfig::new(url.clone().into(), &schema);
+        zinder_postgres::apply_migrations(pool.clone()).await?;
         let blobs: Arc<dyn zinder_segment_store::SegmentBlobStore> =
             Arc::new(zinder_segment_store::FsSegmentBlobStore::open(segments)?);
         let writer =
@@ -844,6 +847,7 @@ mod tests {
         let url = std::env::var("ZINDER_TEST_POSTGRES_DATABASE_URL")?;
         let schema = format!("zpg_slot_rebuild_{}", std::process::id());
         let pool = zinder_postgres::PostgresPoolConfig::new(url.clone().into(), &schema);
+        zinder_postgres::apply_migrations(pool.clone()).await?;
         let segments = tempfile::tempdir()?;
         let blobs: Arc<dyn zinder_segment_store::SegmentBlobStore> = Arc::new(
             zinder_segment_store::FsSegmentBlobStore::open(segments.path())?,
@@ -955,6 +959,7 @@ mod tests {
             Err(LightwalletdConfigError::PostgresStore(PostgresStoreError::AdmissionRefused { reason }))
                 if reason.contains(&schema)
         ));
+        zinder_postgres::apply_migrations(pool.clone()).await?;
         let config = zinder_postgres::PostgresWriterConfig::new(pool, blobs, "mempool-tip");
         let mut writer = build_slot_store(config, &schedule).await?;
         let (reader, opening, _) = PgCanonicalReader::open(reader_cfg).await?;
@@ -1053,6 +1058,7 @@ mod tests {
         let url = std::env::var("ZINDER_TEST_POSTGRES_DATABASE_URL")?;
         let schema = format!("zpg_mempool_handoff_{}", std::process::id());
         let pool = zinder_postgres::PostgresPoolConfig::new(url.clone().into(), &schema);
+        zinder_postgres::apply_migrations(pool.clone()).await?;
         let segments = tempfile::tempdir()?;
         let blobs: Arc<dyn zinder_segment_store::SegmentBlobStore> = Arc::new(
             zinder_segment_store::FsSegmentBlobStore::open(segments.path())?,

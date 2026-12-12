@@ -25,6 +25,31 @@ Every standalone listener binds to loopback by default. The [security boundary](
 
 The unified `ghcr.io/zcashfoundation/zinder` OCI image runs `zinder serve` (or `zinder index` in [deploy/docker-compose.yml](../../deploy/docker-compose.yml)) without a baked-in `/etc/zinder/config.toml`. Compose configures public container listeners on `[::]` with `ZINDER_SECURITY__ALLOW_PUBLIC_BIND=true` and publishes loopback host ports for `:9108` (`zinder serve` ops), `:9105` (`zinder index` ops), `:9102` (`WalletQuery`), `:9067` (`CompactTxStreamer`), `:9068` (`ExplorerQuery`, `explorer` preset), and `:9070` (Cipherscan REST, `explorer` preset), while `ingest_control.listen_addr` keeps its loopback default (see [Integration surfaces](integration-surfaces.md#endpoints)).
 
+## Storage migrations
+
+Run `zinder migrate <action> [--config FILE]` with the same storage settings
+as the writer. It needs no node connection. The command exits nonzero on
+refusal. It never converts a pre-1.0 store.
+
+| Action | PostgreSQL behavior |
+| --- | --- |
+| `status` | Report the installed version or an empty schema. Add `--json` for a support bundle with `engine`, `status`, `schema_version` (null when empty), and `target_version`. |
+| `plan` | Show the pending baseline without writing. |
+| `apply` | Create the schema, tables, ledger, and runtime grants in one transaction. Repeating it on a current schema leaves the data intact. |
+| `verify` | Check the header, migration checksum, and required tables. An empty schema fails verification. |
+| `abort` | Report that there is no staged generation. Disconnecting before commit rolls back the transaction. |
+| `prune` | Leave the ledger intact. PostgreSQL keeps no local rollback generation. |
+
+If the store fails admission, `zinder migrate status --json` writes one
+object with `status` set to `refused`, a null `schema_version`, and a `reason`
+such as `REBUILD_REQUIRED`. It still exits nonzero. Capture stdout separately
+from the diagnostic on stderr.
+
+Set `storage.engine = "postgres"` and supply the schema owner's
+`storage.postgres.migrate_url` only to this command.
+[Deploying PostgreSQL](../runbooks/deploying.md#stateless-readers-on-postgresql)
+covers role setup and first use.
+
 ## Deployment profiles
 
 Set `deployment.profile` on each participating runtime, or pass `--preset` to `zinder serve` / `zinder index` (`light-wallet`, `wallet` default, or `explorer`; add `--full-blocks` or `storage.full_blocks = true` on any preset to retain full raw blocks). Matching explicit settings are accepted; conflicting settings fail configuration resolution. `--print-config` prints the profile and omits the settings it supplies. `--preset lightwalletd` is an alias for `--preset light-wallet`.
@@ -280,6 +305,7 @@ See [Tree-state densification](../architecture/chain-ingestion.md#tree-state-den
 | `ZINDER_STORAGE__ENGINE` | zinder-ingest, zinder-compat-lightwalletd, zinder-explorer | Optional | `storage.engine` | Canonical storage engine (`rocksdb` default or `postgres`). `postgres` stores canonical and mempool data in PostgreSQL and settled segments in the segment store, and requires a separate `zinder index` writer and `zinder serve --readers-only` readers. It supports the `light-wallet` preset and, under the `explorer` preset, canonical `ExplorerQuery` reads only. The `wallet` preset, materialized Explorer views, and Cipherscan require `rocksdb`. |
 | `ZINDER_STORAGE__POSTGRES__READ_URL` | zinder-compat-lightwalletd, zinder-explorer | When `storage.engine=postgres` | `storage.postgres.read_url` | Read-only PostgreSQL connection URL (`postgres://...`) for serving readers. Mutually exclusive with `ZINDER_STORAGE__POSTGRES__READ_URL_PATH`. Redacted in `--print-config` and structured logs. (sensitive; redacted) |
 | `ZINDER_STORAGE__POSTGRES__READ_URL_PATH` | zinder-compat-lightwalletd, zinder-explorer | When `storage.engine=postgres` | `storage.postgres.read_url_path` | Path to a file containing the read-only PostgreSQL connection URL. Mutually exclusive with `ZINDER_STORAGE__POSTGRES__READ_URL`. |
+| `ZINDER_STORAGE__POSTGRES__MIGRATE_URL` | zinder migrate | When `storage.engine=postgres` | `storage.postgres.migrate_url` | Schema owner URL for migrations. Supply it only to `zinder migrate`. (sensitive; redacted) |
 | `ZINDER_STORAGE__POSTGRES__WRITE_URL` | zinder-ingest | When `storage.engine=postgres` | `storage.postgres.write_url` | Read-write PostgreSQL connection URL (`postgres://...`) for `zinder-ingest`. Mutually exclusive with `ZINDER_STORAGE__POSTGRES__WRITE_URL_PATH` and rejected in `--readers-only` mode. Redacted in `--print-config` and structured logs. (sensitive; redacted) |
 | `ZINDER_STORAGE__POSTGRES__WRITE_URL_PATH` | zinder-ingest | When `storage.engine=postgres` | `storage.postgres.write_url_path` | Path to a file containing the read-write PostgreSQL connection URL for `zinder-ingest`. Mutually exclusive with `ZINDER_STORAGE__POSTGRES__WRITE_URL` and rejected in `--readers-only` mode. |
 | `ZINDER_STORAGE__POSTGRES__SCHEMA` | zinder-ingest, zinder-compat-lightwalletd, zinder-explorer | Optional | `storage.postgres.schema` | PostgreSQL schema name owning the canonical live-tail tables. Defaults to `zinder_canonical`. |
@@ -288,7 +314,7 @@ See [Tree-state densification](../architecture/chain-ingestion.md#tree-state-den
 | `ZINDER_STORAGE__POSTGRES__SSL_ROOT_CERT_PATH` | zinder-ingest, zinder-compat-lightwalletd, zinder-explorer | Optional | `storage.postgres.ssl_root_cert_path` | Path to a PEM CA certificate bundle used when verifying PostgreSQL TLS connections. Mutually exclusive with `ZINDER_STORAGE__POSTGRES__SSL_ROOT_CERT_PEM`. |
 | `ZINDER_STORAGE__POSTGRES__MAX_CONNECTIONS` | zinder-ingest, zinder-compat-lightwalletd, zinder-explorer | Optional | `storage.postgres.max_connections` | Maximum pooled PostgreSQL connections per process. Must be greater than zero. Defaults to 8. |
 | `ZINDER_STORAGE__POSTGRES__CONNECT_TIMEOUT_MS` | zinder-ingest, zinder-compat-lightwalletd, zinder-explorer | Optional | `storage.postgres.connect_timeout_ms` | PostgreSQL TCP and TLS dial timeout in milliseconds. Defaults to 10000. |
-| `ZINDER_STORAGE__POSTGRES__STATEMENT_TIMEOUT_MS` | zinder-ingest, zinder-compat-lightwalletd, zinder-explorer | Optional | `storage.postgres.statement_timeout_ms` | PostgreSQL `SET LOCAL statement_timeout` transaction guard in milliseconds. Defaults to 15000. See [PostgreSQL statement timeout](#postgresql-statement-timeout). |
+| `ZINDER_STORAGE__POSTGRES__STATEMENT_TIMEOUT_MS` | zinder migrate, zinder-ingest, zinder-compat-lightwalletd, zinder-explorer | Optional | `storage.postgres.statement_timeout_ms` | PostgreSQL `SET LOCAL statement_timeout` transaction guard in milliseconds. Defaults to 15000. See [PostgreSQL statement timeout](#postgresql-statement-timeout). |
 | `ZINDER_STORAGE__SEGMENT_STORE__BACKEND` | zinder-ingest, zinder-compat-lightwalletd, zinder-explorer | When `storage.engine=postgres` | `storage.segment_store.backend` | External settled-segment object store backend (`fs`, `s3`, or read-only `http`). Required when `storage.engine=postgres`. |
 | `ZINDER_STORAGE__SEGMENT_STORE__PATH` | zinder-ingest, zinder-compat-lightwalletd, zinder-explorer | When `storage.segment_store.backend=fs` | `storage.segment_store.path` | Local filesystem directory storing immutable settled segments when `storage.segment_store.backend=fs`. |
 | `ZINDER_STORAGE__SEGMENT_STORE__PUBLIC_BASE_URL` | zinder-compat-lightwalletd, zinder-explorer | When `storage.segment_store.backend=http` | `storage.segment_store.public_base_url` | Read-only HTTP/HTTPS base URL used by byte-range readers when `storage.segment_store.backend=http`. Redacted in `--print-config` and structured logs. (sensitive; redacted) |
@@ -447,6 +473,23 @@ See [Tree-state densification](../architecture/chain-ingestion.md#tree-state-den
 (`ZINDER_STORAGE__POSTGRES__STATEMENT_TIMEOUT_MS`) defaults to 15,000 ms.
 Explicit PostgreSQL read transactions apply this value with
 `SET LOCAL statement_timeout` at the start of the transaction.
+The startup role check uses this read budget. Role and schema checks
+reference `pg_catalog` directly and set `search_path` to `pg_catalog, pg_temp`
+for the transaction. This keeps the login's search path from changing how
+PostgreSQL resolves operators or migration SQL. A stalled connection
+causes the runtime to retry until PostgreSQL responds or the process shuts down.
+A login with ownership, object creation rights, or data privileges beyond
+its [runtime role](../runbooks/deploying.md#stateless-readers-on-postgresql)
+fails startup immediately. Zinder also refuses a login if it or any role
+it belongs to directly or indirectly has `REPLICATION` or `BYPASSRLS`.
+Membership in any predefined PostgreSQL role (`pg_*`) is also disallowed.
+Use a separate read-only login for `read_url`.
+
+`zinder migrate apply` uses this timeout plus one second for the whole
+PostgreSQL transaction, including connection checkout, lock waits, and
+the `COMMIT` response. If the deadline expires, the client discards the
+connection. The server may already have committed. Rerun
+`zinder migrate apply` to check the ledger and apply any missing migration.
 
 Eligible reads can use a single statement when the executing backend already
 enforces a positive timeout at or below the Zinder setting. If the backend

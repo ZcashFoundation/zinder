@@ -34,7 +34,10 @@ pub use reader::{
     PostgresReaderConfig, PostgresWriterFenceStatus, PostgresWriterUpgradePark, PreparedTreeState,
     PreparedTreeStateReplay, probe_ready_store, probe_ready_store_summary,
 };
-pub use schema::{CANONICAL_SCHEMA_FORMAT_VERSION, render_schema_ddl, validate_schema_name};
+pub use schema::{
+    CANONICAL_SCHEMA_FORMAT_VERSION, PostgresRuntimeRole, apply_migrations, check_runtime_role,
+    migration_status, validate_schema_name, wait_for_runtime_role,
+};
 pub use segment_sealer::DEFAULT_MAX_SETTLED_SEGMENT_BYTES;
 pub use tls::PostgresSslMode;
 pub use tree_state_verification::{PostgresTreeStateVerificationRecord, PostgresTreeStateVerifier};

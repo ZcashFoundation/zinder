@@ -50,7 +50,9 @@ use crate::reader_segments::{
     read_settled_block_blob, read_settled_commitments, read_settled_compact_blocks_section,
     read_settled_encoded_compact_block, read_settled_replay_facts_section, read_settled_tx_blob,
 };
-use crate::schema::{HeaderProbe, admit_header, probe_header, validate_schema_name};
+use crate::schema::{
+    HeaderProbe, admit_header, probe_header, require_schema, validate_schema_name,
+};
 use crate::tree_state_verification::ObservedVerification;
 use crate::{PostgresSnapshotInvalidation, PostgresStoreError};
 
@@ -154,7 +156,7 @@ impl PostgresWriterUpgradePark {
     }
 }
 
-/// Probes whether `pool_config`'s schema exists and holds a READY baseline for `expected_network`.
+/// Probes a migrated schema for a READY baseline on `expected_network`.
 pub async fn probe_ready_store(
     pool_config: &PostgresPoolConfig,
     expected_network: Network,
@@ -162,7 +164,7 @@ pub async fn probe_ready_store(
     let pool = PostgresClientPool::new(pool_config.clone())?;
     let schema = validate_schema_name(pool.schema_name())?.to_owned();
     let expected_net = zinder_core::wire::encode_zinder_native_chain_name(expected_network);
-    if !matches!(probe_header(&pool).await?, HeaderProbe::Admitted) {
+    if !require_schema(&pool).await? {
         return Ok(false);
     }
     let sql = format!(
@@ -312,7 +314,7 @@ impl PostgresCanonicalReader {
                 )));
             }
             HeaderProbe::EmptyTables => return Err(PostgresStoreError::StoreNotReady { schema }),
-            HeaderProbe::Admitted => {}
+            HeaderProbe::Admitted(_) => {}
         }
 
         let init = load_admitted_state(

@@ -4,6 +4,7 @@ pub mod cli;
 pub mod config;
 mod darkside;
 pub mod healthcheck;
+mod migrate;
 pub mod ops;
 pub mod supervisor;
 
@@ -27,6 +28,10 @@ async fn dispatch_cli(cli: Cli) -> ExitCode {
         Command::Run(args) => run_single_role(args).await,
         Command::Serve(args) => run_serve(args).await,
         Command::Index(args) => run_index(args).await,
+        Command::Migrate(args) => match migrate::run(args).await {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => emit_cli_error("migrate", &error),
+        },
         Command::Snapshot(args) => run_snapshot_command(args).await,
         Command::Backup(args) => run_backup_command(args).await,
         Command::Dev(cli::DevCommand::Darkside(args)) => match darkside::run(args).await {

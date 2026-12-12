@@ -4,7 +4,7 @@ use std::{path::Path, process::Command};
 
 use tempfile::TempDir;
 
-fn zinder_command(args: &[&str]) -> Command {
+pub(super) fn zinder_command(args: &[&str]) -> Command {
     let mut cmd = Command::new(zinder_testkit::bin_exe!("zinder"));
     cmd.args(args);
     for (env_name, _) in std::env::vars_os() {
@@ -33,6 +33,8 @@ fn subcommand_help_and_version_succeed() -> eyre::Result<()> {
         &["run", "--help"],
         &["snapshot", "--help"],
         &["backup", "--help"],
+        &["migrate", "--help"],
+        &["migrate", "status", "--help"],
         &["config", "--help"],
         &["healthcheck", "--help"],
         &["dev", "darkside", "--help"],
@@ -1243,7 +1245,7 @@ fn combined_explorer_preset_rejects_query_mtls_with_explicit_upstreams() -> eyre
     Ok(())
 }
 
-fn postgres_test_base_env() -> Vec<(String, String)> {
+pub(super) fn postgres_test_base_env() -> Vec<(String, String)> {
     vec![
         (
             "ZINDER_NETWORK__NAME".to_owned(),
@@ -1395,4 +1397,38 @@ fn postgres_engine_rejects_combined_serve_and_wallet_preset() {
         .err()
         .map_or_default(|err| err.to_string());
     assert!(wallet_err.contains("wallet projections"), "{wallet_err}");
+}
+
+#[test]
+fn postgres_migration_credentials_are_isolated_from_runtime_roles() -> eyre::Result<()> {
+    let owner = "postgres://owner:owner-secret@localhost/example";
+    for args in [
+        &["index"][..],
+        &["serve", "--readers-only"],
+        &["run", "ingest", "--print-config"],
+        &["run", "compat-lightwalletd", "--print-config"],
+        &["run", "explorer", "--print-config"],
+        &["run", "query", "--print-config"],
+        &["run", "compat-cipherscan", "--print-config"],
+        &["run", "materializer", "--print-config"],
+        &["run", "projector", "--print-config"],
+    ] {
+        let output = zinder_command(args)
+            .envs(postgres_test_base_env())
+            .env("ZINDER_STORAGE__POSTGRES__MIGRATE_URL", owner)
+            .output()?;
+        let message = String::from_utf8(output.stderr)?;
+        assert!(!output.status.success());
+        assert!(message.contains("migrate_url"), "{message}");
+        assert!(!message.contains("owner-secret"));
+    }
+    for action in ["status", "plan", "apply", "verify", "abort", "prune"] {
+        let output = zinder_command(&["migrate", action])
+            .envs(postgres_test_base_env())
+            .env("ZINDER_STORAGE__POSTGRES__WRITE_URL", owner)
+            .output()?;
+        assert!(!output.status.success());
+        assert!(String::from_utf8(output.stderr)?.contains("migrate_url"));
+    }
+    Ok(())
 }

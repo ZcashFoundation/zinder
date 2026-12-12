@@ -89,11 +89,9 @@ pub(super) async fn serve_postgres_explorer(
     listener: Option<TcpListener>,
 ) -> Result<(), ExplorerConfigError> {
     let start_api_phase = StartupPhase::StartApi.start();
-    if let Err(error) = prepare_tls_and_metrics(&explorer_config) {
-        start_api_phase.fail(&error);
-        return Err(error);
-    }
-    let initial_state = match build_slot_state(&explorer_config) {
+    let initial_state = match prepare_tls_and_metrics(&explorer_config)
+        .and_then(|()| build_slot_state(&explorer_config))
+    {
         Ok(state) => state,
         Err(error) => {
             start_api_phase.fail(&error);
@@ -105,7 +103,14 @@ pub(super) async fn serve_postgres_explorer(
     let composed_readiness =
         ComposedReadiness::new(readiness.clone(), &[ReadinessInput::CanonicalCatchup]);
 
-    if let Err(error) = refresh_slot_once(&slot, &slot_state, &composed_readiness).await
+    let Some(initial) = runtime
+        .stopping()
+        .run_until_cancelled(refresh_slot_once(&slot, &slot_state, &composed_readiness))
+        .await
+    else {
+        return Ok(());
+    };
+    if let Err(error) = initial
         && error.is_fatal_for_reader()
     {
         let wrapped = ExplorerConfigError::PostgresStore(error);
@@ -308,7 +313,13 @@ fn spawn_postgres_refresh_task(
                 () = stopping.cancelled() => return Ok(()),
                 () = tokio::time::sleep(wait) => {}
             }
-            if let Err(error) = refresh_slot_once(&slot, &slot_state, &composed_readiness).await
+            let Some(refreshed) = stopping
+                .run_until_cancelled(refresh_slot_once(&slot, &slot_state, &composed_readiness))
+                .await
+            else {
+                return Ok(());
+            };
+            if let Err(error) = refreshed
                 && error.is_fatal_for_reader()
             {
                 return Err(ExplorerConfigError::PostgresStore(error));
@@ -424,6 +435,11 @@ async fn read_or_open_snapshot(
     if let Some(reader) = state.reader.as_ref() {
         return reader.refresh_snapshot().await;
     }
+    zinder_postgres::check_runtime_role(
+        state.config.pool.clone(),
+        zinder_postgres::PostgresRuntimeRole::Reader,
+    )
+    .await?;
     let (reader, snapshot, fence) = PgCanonicalReader::open(state.config.clone()).await?;
     state.reader = Some(reader);
     Ok((snapshot, fence))
