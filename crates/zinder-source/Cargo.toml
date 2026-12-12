@@ -26,14 +26,20 @@ jsonrpsee.workspace = true
 metrics.workspace = true
 parking_lot.workspace = true
 prost.workspace = true
+# aws-lc-rs supplies the hybrid post-quantum key exchange the indexer TLS
+# client offers first; ring has no post-quantum group.
+rustls = { workspace = true, features = ["aws_lc_rs", "tls12"] }
+rustls-native-certs.workspace = true
 rustls-pki-types.workspace = true
 secrecy.workspace = true
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true, features = ["raw_value"] }
 thiserror.workspace = true
-tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
+tokio = { workspace = true, features = ["macros", "net", "rt", "sync", "time"] }
+tokio-rustls.workspace = true
 tokio-stream.workspace = true
 tonic.workspace = true
+tower.workspace = true
 tracing.workspace = true
 zebra-chain.workspace = true
 zcash_primitives = { workspace = true, features = ["std"] }
@@ -52,7 +58,7 @@ rcgen.workspace = true
 rustls.workspace = true
 sapling.workspace = true
 tempfile.workspace = true
-tokio = { workspace = true, features = ["macros", "net", "rt", "rt-multi-thread", "time"] }
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "rt-multi-thread", "time"] }
 tokio-stream = { workspace = true, features = ["net", "sync"] }
 toml.workspace = true
 zinder-testkit = { path = "../zinder-testkit" }

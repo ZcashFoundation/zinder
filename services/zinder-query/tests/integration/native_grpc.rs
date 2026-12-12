@@ -17,7 +17,8 @@ use tonic::{Code, Request, Response, Status, transport::Server};
 use tonic_types::StatusExt;
 use zinder_core::wire::{encode_rpc_block_hash_hex, encode_rpc_transaction_id_hex};
 use zinder_core::{
-    BlockHeight, ChainEpoch, ChainEpochId, MAX_SUBTREE_ROOTS_PER_REQUEST, Network, TransactionId,
+    BlockHash, BlockHeight, ChainEpoch, ChainEpochId, MAX_SUBTREE_ROOTS_PER_REQUEST, Network,
+    TransactionId,
 };
 use zinder_proto::capabilities::{
     INGEST_CONTROL_MEMPOOL_EVENTS_V3, INGEST_CONTROL_MEMPOOL_SNAPSHOT_V4,
@@ -461,6 +462,7 @@ async fn native_grpc_range_width_follows_the_wide_range_capability() -> eyre::Re
             start_height: 1,
             end_height: over_limit,
             at_epoch_id: None,
+            at_visible_tip: None,
             pool_types: Vec::new(),
         }),
     )
@@ -488,6 +490,7 @@ async fn native_grpc_range_width_follows_the_wide_range_capability() -> eyre::Re
             start_height: 1,
             end_height: over_limit,
             at_epoch_id: None,
+            at_visible_tip: None,
             pool_types: Vec::new(),
         }),
     )
@@ -524,6 +527,7 @@ async fn native_grpc_service_rejects_oversized_subtree_root_range() -> eyre::Res
             start_index: 0,
             max_entries: requested,
             at_epoch_id: None,
+            at_visible_tip: None,
         }),
     )
     .await
@@ -562,6 +566,7 @@ async fn native_grpc_service_maps_missing_artifacts_to_not_found() -> eyre::Resu
         Request::new(wallet::TreeStateAtHeightRequest {
             height: 99,
             at_epoch_id: None,
+            at_visible_tip: None,
         }),
     )
     .await
@@ -574,6 +579,7 @@ async fn native_grpc_service_maps_missing_artifacts_to_not_found() -> eyre::Resu
         Request::new(wallet::CompactBlockRequest {
             height: 99,
             at_epoch_id: None,
+            at_visible_tip: None,
         }),
     )
     .await
@@ -585,6 +591,36 @@ async fn native_grpc_service_maps_missing_artifacts_to_not_found() -> eyre::Resu
     assert_eq!(tree_state_status.code(), Code::NotFound);
     assert_eq!(missing_block_status.code(), Code::NotFound);
 
+    Ok(())
+}
+
+#[tokio::test]
+async fn transaction_rejects_conflicting_pins_on_both_lookup_modes() -> eyre::Result<()> {
+    let (adapter, _store, _ingest) = native_adapter().await?;
+    let epoch = visible_chain_epoch(&adapter).await?;
+    for status_only in [false, true] {
+        let failure = WalletQueryService::transaction(
+            &adapter,
+            Request::new(wallet::TransactionRequest {
+                transaction_id: encode_rpc_transaction_id_hex(TransactionId::from_bytes(
+                    [0x45; 32],
+                )),
+                at_epoch_id: Some(epoch.id.value() + 1),
+                at_visible_tip: Some(wallet::BlockTip {
+                    height: epoch.visible_tip_height.value(),
+                    hash: encode_rpc_block_hash_hex(epoch.visible_tip_hash),
+                }),
+                status_only,
+            }),
+        )
+        .await
+        .err()
+        .ok_or_else(|| eyre!("conflicting pins were accepted"))?;
+        assert_eq!(
+            error_reason(&failure),
+            Some(ops::ErrorReason::ChainEpochPinUnavailable)
+        );
+    }
     Ok(())
 }
 
@@ -706,6 +742,7 @@ async fn history_floor_miss_still_reports_a_pending_transaction() -> eyre::Resul
         Request::new(wallet::TransactionRequest {
             transaction_id: encode_rpc_transaction_id_hex(pending_transaction_id),
             at_epoch_id: None,
+            at_visible_tip: None,
             status_only: false,
         }),
     )
@@ -833,6 +870,7 @@ where
         Request::new(wallet::TransactionRequest {
             transaction_id: encode_rpc_transaction_id_hex(pending),
             at_epoch_id: None,
+            at_visible_tip: None,
             status_only: false,
         }),
     )
@@ -867,6 +905,26 @@ where
         calls + 2,
         "{state}"
     );
+    let status_only = WalletQueryService::transaction(
+        adapter,
+        Request::new(wallet::TransactionRequest {
+            transaction_id: encode_rpc_transaction_id_hex(pending),
+            at_epoch_id: None,
+            at_visible_tip: Some(wallet::BlockTip {
+                height: chain_epoch.visible_tip_height.value(),
+                hash: encode_rpc_block_hash_hex(chain_epoch.visible_tip_hash),
+            }),
+            status_only: true,
+        }),
+    )
+    .await
+    .err()
+    .ok_or_else(|| eyre!("pinned lookup returned a mempool match"))?;
+    assert_eq!(
+        TransactionAbsence::from_status(&status_only)?,
+        Some(TransactionAbsence::at_epoch(chain_epoch, false))
+    );
+    assert_eq!(mempool.mempool_transaction_call_count(), calls + 2);
     Ok(())
 }
 
@@ -1193,6 +1251,7 @@ where
         Request::new(wallet::TransactionRequest {
             transaction_id: encode_rpc_transaction_id_hex(transaction_id),
             at_epoch_id: at_epoch_id.map(ChainEpochId::value),
+            at_visible_tip: None,
             status_only: true,
         }),
     )
@@ -1309,6 +1368,7 @@ where
         Request::new(wallet::TransactionRequest {
             transaction_id: encode_rpc_transaction_id_hex(transaction_id),
             at_epoch_id: at_epoch_id.map(ChainEpochId::value),
+            at_visible_tip: None,
             status_only: false,
         }),
     )
@@ -1327,7 +1387,7 @@ where
 {
     let chain_epoch = WalletQueryService::visible_tip_block(
         adapter,
-        Request::new(wallet::VisibleTipBlockRequest { at_epoch_id: None }),
+        Request::new(wallet::VisibleTipBlockRequest::default()),
     )
     .await?
     .into_inner()
@@ -1503,6 +1563,7 @@ async fn native_grpc_service_honors_request_epoch_pin() -> eyre::Result<()> {
         &grpc_adapter,
         Request::new(wallet::VisibleTipBlockRequest {
             at_epoch_id: Some(current_epoch_id),
+            at_visible_tip: None,
         }),
     )
     .await?
@@ -1522,6 +1583,7 @@ async fn native_grpc_service_honors_request_epoch_pin() -> eyre::Result<()> {
         &grpc_adapter,
         Request::new(wallet::VisibleTipBlockRequest {
             at_epoch_id: Some(current_epoch_id + 1),
+            at_visible_tip: None,
         }),
     )
     .await
@@ -1529,6 +1591,96 @@ async fn native_grpc_service_honors_request_epoch_pin() -> eyre::Result<()> {
     .ok_or_else(|| eyre!("a pin to a non-current epoch must fail closed"))?;
     assert_eq!(unavailable.code(), Code::FailedPrecondition);
 
+    Ok(())
+}
+
+#[tokio::test]
+async fn native_grpc_service_resolves_a_visible_tip_pin_and_refuses_another_chain()
+-> eyre::Result<()> {
+    let (grpc_adapter, _store_fixture, _ingest_control_fixture) = native_adapter().await?;
+    let current = visible_chain_epoch(&grpc_adapter).await?;
+    let pinned_tip = |hash| wallet::BlockTip {
+        height: current.visible_tip_height.value(),
+        hash,
+    };
+    let current_tip = pinned_tip(encode_rpc_block_hash_hex(current.visible_tip_hash));
+
+    let response = WalletQueryService::compact_block(
+        &grpc_adapter,
+        Request::new(wallet::CompactBlockRequest {
+            height: current.visible_tip_height.value(),
+            at_epoch_id: None,
+            at_visible_tip: Some(current_tip.clone()),
+        }),
+    )
+    .await?
+    .into_inner();
+    let response_epoch = response
+        .chain_view
+        .and_then(|chain_view| chain_view.chain_epoch)
+        .ok_or_else(|| eyre!("missing response chain epoch"))?;
+    assert_eq!(response_epoch.chain_epoch_id, current.id.value());
+    assert_eq!(response_epoch.visible_tip, Some(current_tip.clone()));
+
+    // Both pins name the same epoch, so the read answers.
+    WalletQueryService::settled_tip_block(
+        &grpc_adapter,
+        Request::new(wallet::SettledTipBlockRequest {
+            at_epoch_id: Some(current.id.value()),
+            at_visible_tip: Some(current_tip.clone()),
+        }),
+    )
+    .await?;
+
+    // Another chain at the same height is refused, even when the request
+    // also names this reader's epoch id, as a pin taken from another store
+    // with the same id would.
+    let other_chain = pinned_tip(encode_rpc_block_hash_hex(BlockHash::from_bytes([0xee; 32])));
+    for at_epoch_id in [None, Some(current.id.value())] {
+        let refused = WalletQueryService::settled_tip_block(
+            &grpc_adapter,
+            Request::new(wallet::SettledTipBlockRequest {
+                at_epoch_id,
+                at_visible_tip: Some(other_chain.clone()),
+            }),
+        )
+        .await
+        .err()
+        .ok_or_else(|| eyre!("a pin on another chain must fail closed"))?;
+        assert_eq!(refused.code(), Code::FailedPrecondition);
+        assert_eq!(
+            error_reason(&refused),
+            Some(ops::ErrorReason::ChainEpochPinUnavailable)
+        );
+    }
+
+    // A matching tip with another epoch id names two epochs, so it fails.
+    let mismatched_id = WalletQueryService::settled_tip_block(
+        &grpc_adapter,
+        Request::new(wallet::SettledTipBlockRequest {
+            at_epoch_id: Some(current.id.value() + 1),
+            at_visible_tip: Some(current_tip),
+        }),
+    )
+    .await
+    .err()
+    .ok_or_else(|| eyre!("pins that name two epochs must fail closed"))?;
+    assert_eq!(
+        error_reason(&mismatched_id),
+        Some(ops::ErrorReason::ChainEpochPinUnavailable)
+    );
+
+    let malformed = WalletQueryService::settled_tip_block(
+        &grpc_adapter,
+        Request::new(wallet::SettledTipBlockRequest {
+            at_epoch_id: None,
+            at_visible_tip: Some(pinned_tip("not hex".to_owned())),
+        }),
+    )
+    .await
+    .err()
+    .ok_or_else(|| eyre!("a malformed pin must be rejected"))?;
+    assert_eq!(malformed.code(), Code::InvalidArgument);
     Ok(())
 }
 
@@ -1693,6 +1845,7 @@ async fn assert_native_retention_case(
         Request::new(wallet::TransactionRequest {
             transaction_id: encode_rpc_transaction_id_hex(mined_transaction_id),
             at_epoch_id: None,
+            at_visible_tip: None,
             status_only: false,
         }),
     )
@@ -1760,6 +1913,7 @@ async fn assert_native_retention_case(
         Request::new(wallet::TransactionRequest {
             transaction_id: encode_rpc_transaction_id_hex(mempool_transaction_id),
             at_epoch_id: None,
+            at_visible_tip: None,
             status_only: false,
         }),
     )
@@ -1796,6 +1950,7 @@ async fn assert_native_retention_case(
         Request::new(wallet::TransactionRequest {
             transaction_id: encode_rpc_transaction_id_hex(mempool_transaction_id),
             at_epoch_id: Some(canonical_epoch_id),
+            at_visible_tip: None,
             status_only: false,
         }),
     )
@@ -1821,6 +1976,7 @@ async fn assert_native_retention_case(
         Request::new(wallet::FullBlockRequest {
             height: block.height.value(),
             at_epoch_id: Some(canonical_epoch_id),
+            at_visible_tip: None,
         }),
     )
     .await;
@@ -2083,6 +2239,7 @@ async fn native_balance_batch_refuses_unavailable_epoch_and_invalid_selector_cou
         Request::new(wallet::TransparentAddressBalancesRequest {
             addresses: vec![address.clone()],
             at_epoch_id: Some(u64::MAX),
+            at_visible_tip: None,
         }),
     )
     .await
@@ -2101,6 +2258,7 @@ async fn native_balance_batch_refuses_unavailable_epoch_and_invalid_selector_cou
             Request::new(wallet::TransparentAddressBalancesRequest {
                 addresses,
                 at_epoch_id: None,
+                at_visible_tip: None,
             }),
         )
         .await
@@ -2126,7 +2284,7 @@ async fn read_wallet_grpc_responses(
 ) -> Result<WalletGrpcResponses, tonic::Status> {
     let visible_tip_block = WalletQueryService::visible_tip_block(
         grpc_adapter,
-        Request::new(wallet::VisibleTipBlockRequest { at_epoch_id: None }),
+        Request::new(wallet::VisibleTipBlockRequest::default()),
     )
     .await?
     .into_inner();
@@ -2136,6 +2294,7 @@ async fn read_wallet_grpc_responses(
             start_height: 1,
             end_height: 1,
             at_epoch_id: None,
+            at_visible_tip: None,
             pool_types: Vec::new(),
         }),
     )
@@ -2166,7 +2325,7 @@ async fn read_wallet_grpc_responses(
     })?;
     let latest_tree_state_checkpoint = WalletQueryService::latest_tree_state_checkpoint(
         grpc_adapter,
-        Request::new(wallet::LatestTreeStateCheckpointRequest { at_epoch_id: None }),
+        Request::new(wallet::LatestTreeStateCheckpointRequest::default()),
     )
     .await?
     .into_inner();
@@ -2177,6 +2336,7 @@ async fn read_wallet_grpc_responses(
             start_index: 0,
             max_entries: 1,
             at_epoch_id: None,
+            at_visible_tip: None,
         }),
     )
     .await?
@@ -2654,7 +2814,7 @@ async fn served_chain_epochs_report_the_server_info_artifact_schema_version() ->
             .ok_or_else(|| eyre!("native ServerInfo omitted its descriptor"))?;
     let served_epoch = WalletQueryService::visible_tip_block(
         &grpc_adapter,
-        Request::new(wallet::VisibleTipBlockRequest { at_epoch_id: None }),
+        Request::new(wallet::VisibleTipBlockRequest::default()),
     )
     .await?
     .into_inner()
@@ -2886,6 +3046,7 @@ fn balance_batch(at_epoch_id: Option<ChainEpochId>) -> wallet::TransparentAddres
             })
             .collect(),
         at_epoch_id: at_epoch_id.map(ChainEpochId::value),
+        at_visible_tip: None,
     }
 }
 

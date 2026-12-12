@@ -73,13 +73,13 @@ You need an archive Zebra or Zakura node on the same network. Ingest reads every
 
 - **CPU:** 8+ vCPUs on x86-64 or AArch64. The default AMD64 image requires x86-64-v3, ADX, and PCLMULQDQ. If your host lacks any of these, use `ghcr.io/zcashfoundation/zinder:vX.Y.Z-portable` or install the baseline GNU/Linux archive. Both image variants use the same ARM64 binary. Optimized wallet accumulators can use AVX-512F/VL when available. Each release archive's `BUILD-INFO.json` records its CPU baseline in `cpu_baseline` and the extra CPU features it requires in `required_cpu_features`. Hosts with fewer than 8 logical CPUs take longer to sync. See [First sync on fewer than 8 logical CPUs](bulk-catchup-resource-tuning.md#first-sync-on-fewer-than-8-logical-cpus).
 - **RAM:** 32 GiB RAM. Give `zinder-index` enough memory for canonical + wallet construction (`14g`–`24g` on Mainnet), keep `4g`+ on `zinder-serve` for private endpoints (raise for high-concurrency range reads), and give single-volume containers (`zinder serve`) at least 8–16 GB.
-- **Disk:** Fast local SSD/NVMe formatted **`ext4 -O verity`** (when protecting canonical settled segments with optional Linux fs-verity). Reserve **240+ GB free** for `wallet`. Both stores keep growing with the chain, and initial wallet construction needs up to ~130 GB of temporary sort spill on top of them, so keep the headroom until the first sync completes. Enabling `--full-blocks` (`storage.full_blocks = true`, `raw_blob_policy = "all"`) stores a single Zstd-compressed copy of full consensus blocks plus 40-byte transaction slice descriptors (`ZSBLKB01` + `live_tail_raw_block`). Budget at least 500 GB free for the `explorer` preset with `--full-blocks`, including spill and growth.
+- **Disk:** Fast local SSD/NVMe formatted **`ext4 -O verity`** (when protecting canonical settled segments with optional Linux fs-verity). Size the volume for the first build's peak, not for the finished stores. [Mainnet disk](#mainnet-disk) gives measured figures for `light-wallet` and `wallet` and a planning allowance for `explorer` with `--full-blocks`.
 
 ### Public high-concurrency Mainnet endpoint
 
 - **CPU:** 8–16+ vCPUs on an x86-64 host that meets the optimized build requirements above, or AArch64. The optimized builds enable `pasta_curves/asm`, which speeds up Orchard Merkle hashing and canonical construction. To enable it when compiling directly with Cargo, pass `--features pasta_curves/asm`.
 - **RAM:** **64+ GiB RAM** and size `zinder-serve`'s cgroup memory limit above **32 GiB** (`DEPLOY_SERVE_MEMORY_LIMIT`). Allow room for the active settled-segment working set and the rest of the process. If range-stream `wait_timeout` refusals rise alongside disk read saturation, check the [settled-segment memory gauges](../reference/metrics.md#storage) and raise the limit to accommodate the serving workload.
-- **Node feed:** Set `ZINDER_NODE__INDEXER_GRPC_ADDR` in `zinder.env` (and `ZINDER_INGEST__SOURCE=zebra-indexer-grpc`, plus any `ZINDER_NODE__INDEXER_TLS__*` PEMs, in writer-only `index.env` pointed to by `DEPLOY_INDEX_ENV`) to stream mempool events and fetch blocks as binary protobufs instead of polling the full mempool over JSON-RPC on every block.
+- **Node feed:** Set `ZINDER_NODE__INDEXER_GRPC_ADDR` in `zinder.env` (plus any `ZINDER_NODE__INDEXER_TLS__*` PEMs in writer-only `index.env` pointed to by `DEPLOY_INDEX_ENV`) to stream mempool events instead of polling the full mempool over JSON-RPC on every block. This works with either `ingest.source`. To also fetch blocks as binary protobufs, add `ZINDER_INGEST__SOURCE=zebra-indexer-grpc` to `index.env` on a node release that supports it ([Block fetch and mempool streaming](../reference/configuration.md#block-fetch-and-mempool-streaming)).
 - **Edge proxy:** Apply per-client connection, request, and stream limits at the edge. You can terminate TLS there or enable [built-in PEM TLS](../reference/configuration.md#public-grpc-tls) on each public gRPC listener. Zinder can read client addresses from a trusted TCP proxy that sends PROXY protocol ([Forward client addresses from a TCP proxy](exposing-over-tls.md#forward-client-addresses-from-a-tcp-proxy)), and it applies its own per-client [block-range admission](../reference/configuration.md#wallet-block-range-admission). See [Exposing over TLS](exposing-over-tls.md).
 
 The two-container Compose manifest defaults `DEPLOY_SERVE_MEMORY_LIMIT` to
@@ -103,6 +103,29 @@ materializer's memory. To contain it, run it as its own service and give that
 service a memory limit; the shipped native units set none, as
 [Add Explorer and Cipherscan](deploying-on-a-vm.md#add-explorer-and-cipherscan)
 describes.
+
+### Mainnet disk
+
+The first build needs more space than the finished stores. While the projector builds the wallet store, it writes temporary sort files to `<wallet path>.projection-load-staging`, a directory beside the wallet store on the same volume. It deletes them when construction completes. A build that stops before then starts again from scratch.
+
+The table shows the disk Zinder v0.37.0 used to build its RocksDB stores from an empty index to Mainnet height 3,593,347. The node had its own disk. The projector had 4 GiB of outpoint sort memory, its default under a container memory limit of 10 GiB or more. Sizes are decimal gigabytes. The peak comes from samples taken every 5 seconds, so the true peak can be slightly higher.
+
+| Preset | Peak with Zebra 7.3.0 | Peak with Zakura 1.9.1 | Finished stores |
+| --- | ---: | ---: | ---: |
+| `light-wallet` | 34.32 GB | 34.27 GB | 32.49 GB |
+| `wallet` | 88.29 GB | 91.93 GB | 52.98 GB |
+
+The finished `wallet` stores are the 32.49 GB canonical store and the 20.49 GB wallet store. The wallet store and its temporary files used an estimated 59 GB at the peak: the highest measured peak minus the finished canonical store. If you put the wallet store on its own volume, give it at least **78 GB** of free space before the build starts, which adds the same margin as the figures below.
+
+Plan the volume as follows:
+
+- Before the first build starts, give the Zinder volume at least **120 GB** of free space for `wallet` and **45 GB** for `light-wallet`. These figures add about 30 percent to the highest measured peak, for chain growth and the sampling interval.
+- The build consumes this space: the peak counts the stores and the temporary files together, so the volume needs no further free space on top of it. After the build, the space above the finished stores covers their growth with the chain, and the build peak grows with the chain too.
+- To check the sort files on your own data, read `peak_temporary_file_bytes` from the projector's [`wallet_projection_construction_complete`](../reference/metrics.md#structured-logs) log event. It adds up each sorter's own peak, and the sorters need not peak at the same moment, so treat it as a conservative allowance for sort files rather than their share of the disk peak. It leaves out the stores and the SST files staged on the same volume, so do not subtract it from a measured peak to find store usage. To measure total use of the volume, sample its disk usage during the build.
+- Do not size the volume from `projector.build.max_temporary_file_bytes_per_sorter`. That setting (192 GiB by default) stops a build when one sorter's temporary files would exceed it. It does not bound total disk use, because several sorters write temporary files at the same time, and the stores share the volume with them.
+- Allow at least **500 GB** of free space for the `explorer` preset with `--full-blocks`, including temporary files and growth. This is a planning allowance, not a measurement. The full-blocks option (`storage.full_blocks = true`, `raw_blob_policy = "all"`) stores a single Zstd-compressed copy of full consensus blocks plus 40-byte transaction slice descriptors (`ZSBLKB01` + `live_tail_raw_block`).
+
+Builds with less sort memory, and `--full-blocks` builds, have not been measured.
 
 ### Testnet and Regtest baselines
 

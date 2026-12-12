@@ -223,6 +223,7 @@ fn typed_chain_index_covers_every_advertised_wallet_capability() {
             WALLET_READ_WIDE_COMPACT_BLOCK_RANGE_V1,
             "ChainIndex::scan_compact_blocks",
         ),
+        (WALLET_READ_VISIBLE_TIP_PIN_V1, "ChainSnapshot"),
         (
             WALLET_READ_COMPACT_NULLIFIER_RANGE_V1,
             "ChainIndex::scan_compact_nullifiers",

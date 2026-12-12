@@ -31,8 +31,9 @@ use zinder_proto::{
     wire::TransactionAbsence,
 };
 use zinder_runtime::{
-    BearerToken, BearerTokenServerInterceptor, ComposedReadiness, IngestPhase, ReadinessCause,
-    ReadinessInput, ReadinessReport, RetryPushback, UpstreamNotReadyDetail,
+    BearerToken, BearerTokenServerInterceptor, ChainTipVisibilityStage, ComposedReadiness,
+    IngestPhase, ReadinessCause, ReadinessInput, ReadinessReport, RetryPushback,
+    UpstreamNotReadyDetail,
 };
 use zinder_source::{NodeCapability, NodeSource, SourceError};
 use zinder_store::{
@@ -347,6 +348,7 @@ fn spawn_visible_chain_event_stream(
     mut after_cursor: Option<Vec<u8>>,
 ) -> VisibleChainEventsStream {
     let (event_sender, event_receiver) = mpsc::channel(16);
+    let visibility = ChainTipVisibilityStage::EventSent.observe_from_now();
     tokio::spawn(async move {
         loop {
             match canonical
@@ -362,10 +364,12 @@ fn spawn_visible_chain_event_stream(
                 Ok(page) => {
                     for event in page.events {
                         after_cursor = Some(event.cursor.as_bytes().to_vec());
+                        let resulting_epoch = event.resulting_epoch;
                         let message = canonical_event_message(event);
                         if event_sender.send(message).await.is_err() {
                             return;
                         }
+                        visibility.observe_commit(resulting_epoch.id, resulting_epoch.created_at);
                     }
                 }
                 Err(status) => {
@@ -697,11 +701,14 @@ mod tests {
         writer::control::{
             ParkedWriterHalt, apply_canonical_control_command,
             apply_parked_canonical_control_command, canonical_control_channel,
-            test_support::published_fixture_store,
+            test_support::{published_fixture_store, published_fixture_store_created_at},
         },
     };
 
-    use super::{CanonicalIngestControlGrpcAdapter, canonical_event_message};
+    use super::{
+        CanonicalIngestControlGrpcAdapter, canonical_event_message,
+        spawn_visible_chain_event_stream,
+    };
 
     fn assert_reorg_halt(status: &tonic::Status) {
         use tonic_types::StatusExt as _;
@@ -874,6 +881,54 @@ mod tests {
                 .map(|epoch| epoch.chain_epoch_id),
             Some(resulting_epoch.id.value())
         );
+        Ok(())
+    }
+
+    /// The visible chain-event stream records the `event_sent` visibility stage.
+    ///
+    /// The stage is the delay from the writer's commit to sending the
+    /// commit's event. The fixture's epoch is created after the stream
+    /// starts, so its delay counts.
+    #[tokio::test]
+    async fn visible_chain_event_stream_records_the_event_sent_stage()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let rendered_metrics = recorder.handle();
+        let _recorder_guard = metrics::set_default_local_recorder(&recorder);
+        let event_sent = || {
+            rendered_metrics.render().lines().find_map(|line| {
+                line.strip_prefix(
+                    "zinder_chain_tip_visibility_delay_seconds_count{stage=\"event_sent\"} ",
+                )
+                .map(str::to_owned)
+            })
+        };
+        let temporary = tempfile::TempDir::new()?;
+        let created_after_start =
+            UnixTimestampMillis::new(UnixTimestampMillis::now().value().saturating_add(60_000));
+        let store = published_fixture_store_created_at(
+            &temporary.path().join("canonical"),
+            created_after_start,
+        )?;
+        let (canonical, commands) = canonical_control_channel();
+        let parked = Arc::new(parking_lot::Mutex::new(None));
+        let command_task = spawn_fixture_owner_loop(store, commands, parked);
+
+        let mut events = spawn_visible_chain_event_stream(canonical, None);
+        let first = tokio::time::timeout(Duration::from_secs(1), events.next())
+            .await?
+            .ok_or("visible event stream ended before the fixture event")??;
+        assert_eq!(first.event_sequence, 1);
+        for _ in 0..8 {
+            if event_sent().is_some() {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(event_sent(), Some("1".to_owned()));
+
+        drop(events);
+        command_task.abort();
         Ok(())
     }
 

@@ -768,7 +768,7 @@ async fn verify_cipherscan_runtime_explorer_outage(
     let wallet_channel =
         connect_zinder_grpc(&format!("http://{wallet_healthy_addr}"), None).await?;
     let tip_response = WalletQueryClient::new(wallet_channel)
-        .visible_tip_block(VisibleTipBlockRequest { at_epoch_id: None })
+        .visible_tip_block(VisibleTipBlockRequest::default())
         .await?;
     ensure!(
         tip_response.into_inner().visible_tip_block.is_some(),

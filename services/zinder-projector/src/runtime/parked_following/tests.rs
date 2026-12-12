@@ -199,7 +199,8 @@ async fn recover_after_reorg(initial_reconciliation: bool, retry_missing: bool) 
         budget,
         &cancel,
     )?
-    .ok_or("fixture wallet must advance to height two")?;
+    .ok_or("fixture wallet must advance to height two")?
+    .source;
 
     let writer = RecordingCanonicalControl::new(writer);
     writer.append(empty_canonical_block(3, [0x22; 32], [0x33; 32])?)?;
@@ -230,10 +231,14 @@ async fn recover_after_reorg(initial_reconciliation: bool, retry_missing: bool) 
         matches!(initial, NextWalletTransition::ReconcileOverwritten { .. }),
         initial_reconciliation,
     );
-    writer.replace_from_height_two(vec![
-        empty_canonical_block(2, [0x11; 32], [0x52; 32])?,
-        empty_canonical_block(3, [0x52; 32], [0x53; 32])?,
-    ])?;
+    let replanned_created_at = UnixTimestampMillis::new(30);
+    writer.replace_from_height_two_created_at(
+        vec![
+            empty_canonical_block(2, [0x11; 32], [0x52; 32])?,
+            empty_canonical_block(3, [0x52; 32], [0x53; 32])?,
+        ],
+        replanned_created_at,
+    )?;
     let expected = writer.with_writer(|writer| Ok(writer.event_fence()))?;
     let height = initial.resulting_fence().visible_tip().height;
     let mut canonical = CanonicalSecondarySlot(Some(secondary));
@@ -288,6 +293,11 @@ async fn recover_after_reorg(initial_reconciliation: bool, retry_missing: bool) 
         let WalletTransitionOutcome::Applied(applied) = outcome? else {
             return Err("the replacement branch must be applied".into());
         };
+        assert_eq!(
+            applied.committed_at, replanned_created_at,
+            "the visibility delay uses the replanned commit, not the first plan"
+        );
+        let applied = applied.source;
         assert_eq!(applied.source_position().tip, expected.visible_tip());
         assert_eq!(
             applied.source_position().event_sequence,
@@ -442,6 +452,117 @@ async fn startup_attributes_wallet_open_and_writer_fence_errors_to_their_own_pha
     assert!(matches!(error, ProjectorError::CanonicalControl(
         CanonicalWriterControlError::Status(status)
     ) if status.code() == Code::Unavailable));
+    assert_eq!(control.calls.snapshot().writer_statuses, 1);
+    server_cancel.cancel();
+    Ok(())
+}
+
+/// A projector restarted with a larger reorg window waits for the writer to
+/// raise the store's window instead of exiting.
+///
+/// `zinder serve` starts the projector once the writer's control port
+/// accepts connections, before the writer has reopened its store and raised
+/// the window, and the writer answers writer status only after that.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_restarted_projector_waits_for_the_writer_to_raise_the_reorg_window() -> TestResult {
+    let Some(listener) = bind_loopback().await? else {
+        return Ok(());
+    };
+    let root = TempDir::new()?;
+    let canonical_path = root.path().join("canonical");
+    let (mut writer, _) = baseline_writer(
+        &canonical_path,
+        CanonicalReorgPolicy::new(REORG_WINDOW_BLOCKS)?,
+    )?;
+    writer.admit_network_upgrade_schedule(&zinder_testkit::sample_regtest_upgrade_activations())?;
+    let control = RecordingCanonicalControl::new(writer);
+    let server_cancel = CancellationToken::new();
+    let endpoint = spawn_canonical_control(listener, control.clone(), server_cancel.clone())?;
+    let raised = CanonicalReorgPolicy::new(REORG_WINDOW_BLOCKS * 2)?;
+    let config = ProjectorConfig {
+        reorg_window_blocks: raised.reorg_window_blocks(),
+        ..park_config(root.path(), &endpoint, "127.0.0.1:0".parse()?)?
+    };
+    // The writer is reopening: its store still records the old window, and
+    // it does not answer writer status yet.
+    drop(
+        control
+            .writer
+            .lock()
+            .take()
+            .ok_or("missing fixture writer")?,
+    );
+
+    let readiness = Readiness::default();
+    let cancel = CancellationToken::new();
+    let mut owner = Box::pin(super::super::run_owned_projector(
+        &config,
+        &readiness,
+        cancel.clone(),
+    ));
+    tokio::select! {
+        outcome = &mut owner => {
+            return Err(format!("projector exited before the writer raised its reorg window: {outcome:?}").into());
+        }
+        () = tokio::time::sleep(Duration::from_millis(750)) => {}
+    }
+    assert!(control.calls.snapshot().writer_statuses > 0);
+
+    *control.writer.lock() = Some(
+        RocksDbCanonicalStore::open_ready_with_network_upgrade_schedule(
+            &canonical_path,
+            &zinder_testkit::sample_regtest_upgrade_activations(),
+            RawBlobRetention::None,
+            raised,
+            RocksDbResourceBudget::for_local_tests(),
+        )?,
+    );
+    tokio::select! {
+        outcome = &mut owner => {
+            return Err(format!("projector exited after the writer raised its reorg window: {outcome:?}").into());
+        }
+        report = wait_for_report(&readiness, "initial wallet catch-up", |state| state.is_ready) => {
+            report?;
+        }
+    }
+    cancel.cancel();
+    owner.await?;
+    server_cancel.cancel();
+    Ok(())
+}
+
+/// Once the writer has answered, it has finished revising store control, so
+/// a reorg window it never raised refuses the projector.
+#[tokio::test]
+async fn a_reorg_window_the_answering_writer_never_raised_refuses_the_projector() -> TestResult {
+    let Some(listener) = bind_loopback().await? else {
+        return Ok(());
+    };
+    let root = TempDir::new()?;
+    let (mut writer, _) = baseline_writer(
+        &root.path().join("canonical"),
+        CanonicalReorgPolicy::new(REORG_WINDOW_BLOCKS)?,
+    )?;
+    writer.admit_network_upgrade_schedule(&zinder_testkit::sample_regtest_upgrade_activations())?;
+    let control = RecordingCanonicalControl::new(writer);
+    let server_cancel = CancellationToken::new();
+    let endpoint = spawn_canonical_control(listener, control.clone(), server_cancel.clone())?;
+    let config = ProjectorConfig {
+        reorg_window_blocks: REORG_WINDOW_BLOCKS * 2,
+        ..park_config(root.path(), &endpoint, "127.0.0.1:0".parse()?)?
+    };
+
+    let error = startup_failure(&config, "open_storage", None).await?;
+    assert!(
+        matches!(
+            &error,
+            ProjectorError::CanonicalSecondaryOpen {
+                source: CanonicalStoreError::ReorgWindowMismatch { .. },
+                ..
+            }
+        ),
+        "{error}"
+    );
     assert_eq!(control.calls.snapshot().writer_statuses, 1);
     server_cancel.cancel();
     Ok(())
@@ -862,6 +983,69 @@ fn the_projector_adopts_the_schedule_from_canonical_ready_publication() -> TestR
     Ok(())
 }
 
+/// A fresh build that spills every sorter logs each sorter's peak
+/// temporary-run bytes, and their sum, once on its completion event.
+#[tokio::test]
+async fn construction_logs_each_sorters_peak_temporary_file_bytes() -> TestResult {
+    const SPILLING_SORT_MEMORY_BYTES: u64 = 4 * 1024;
+    let root = TempDir::new()?;
+    let reorg_policy = CanonicalReorgPolicy::new(REORG_WINDOW_BLOCKS)?;
+    let (writer, _) = baseline_writer(&root.path().join("canonical"), reorg_policy)?;
+    let dense_block = dense_canonical_block(2, [0x11; 32], [0x22; 32])?;
+    let dense_block_id = BlockId::new(
+        dense_block.facts.block_header.height,
+        dense_block.facts.block_header.block_hash,
+    );
+    let fence = writer.event_fence();
+    let (_writer, _) = writer.commit_live_append(
+        CanonicalLiveAppend::new(
+            fence,
+            dense_block,
+            Vec::new(),
+            dense_block_id,
+            UnixTimestampMillis::new(2),
+        ),
+        &zinder_testkit::sample_regtest_upgrade_activations(),
+    )?;
+    let mut config = park_config(root.path(), "http://127.0.0.1:1", "127.0.0.1:1".parse()?)?;
+    config.build.max_outpoint_sort_memory_bytes = SPILLING_SORT_MEMORY_BYTES;
+    config.build.max_secondary_sort_memory_bytes_per_sorter = SPILLING_SORT_MEMORY_BYTES;
+    let cancel = CancellationToken::new();
+    let secondary = super::super::open_canonical_secondary(&config, reorg_policy, &cancel)?
+        .ok_or("the open must not report cancellation")?;
+
+    let capture = zinder_testkit::LogCapture::install_for_target("zinder::projector");
+    super::super::construct_wallet(&config, secondary, &cancel)
+        .await?
+        .ok_or("the build must not report cancellation")?;
+    let completions: Vec<_> = capture
+        .events()
+        .into_iter()
+        .filter(|event| event.field("event") == Some("wallet_projection_construction_complete"))
+        .collect();
+    let [completion] = completions.as_slice() else {
+        return Err(format!("expected one completion event, got {completions:?}").into());
+    };
+    let logged_bytes = |field: &str| -> TestResult<u64> {
+        Ok(completion
+            .field(field)
+            .ok_or_else(|| format!("completion event lacks {field}: {completion:?}"))?
+            .parse()?)
+    };
+    let mut sorter_total = 0_u64;
+    for field in [
+        "outpoint_sort_peak_temporary_file_bytes",
+        "address_index_sort_peak_temporary_file_bytes",
+        "address_transaction_sort_peak_temporary_file_bytes",
+    ] {
+        let peak = logged_bytes(field)?;
+        assert!(peak > 0, "{field} must count the runs the sorter spilled");
+        sorter_total = sorter_total.checked_add(peak).ok_or("peak sum overflow")?;
+    }
+    assert_eq!(logged_bytes("peak_temporary_file_bytes")?, sorter_total);
+    Ok(())
+}
+
 async fn bind_loopback() -> Result<Option<tokio::net::TcpListener>, std::io::Error> {
     match tokio::net::TcpListener::bind("127.0.0.1:0").await {
         Ok(listener) => Ok(Some(listener)),
@@ -962,17 +1146,19 @@ impl RecordingCanonicalControl {
     }
 
     fn append(&self, block: CanonicalBuildBlock) -> TestResult {
+        self.append_created_at(block, UnixTimestampMillis::new(10))
+    }
+
+    fn append_created_at(
+        &self,
+        block: CanonicalBuildBlock,
+        created_at: UnixTimestampMillis,
+    ) -> TestResult {
         self.commit(|writer, fence| {
             let settled_tip = settled_block_one();
             Ok(writer
                 .commit_live_append(
-                    CanonicalLiveAppend::new(
-                        fence,
-                        block,
-                        Vec::new(),
-                        settled_tip,
-                        UnixTimestampMillis::new(10),
-                    ),
+                    CanonicalLiveAppend::new(fence, block, Vec::new(), settled_tip, created_at),
                     &zinder_testkit::sample_regtest_upgrade_activations(),
                 )?
                 .0)
@@ -980,6 +1166,14 @@ impl RecordingCanonicalControl {
     }
 
     fn replace_from_height_two(&self, blocks: Vec<CanonicalBuildBlock>) -> TestResult {
+        self.replace_from_height_two_created_at(blocks, UnixTimestampMillis::new(20))
+    }
+
+    fn replace_from_height_two_created_at(
+        &self,
+        blocks: Vec<CanonicalBuildBlock>,
+        created_at: UnixTimestampMillis,
+    ) -> TestResult {
         self.commit(|writer, fence| {
             let replacement = blocks
                 .into_iter()
@@ -987,7 +1181,7 @@ impl RecordingCanonicalControl {
                 .collect();
             Ok(writer
                 .commit_live_replacement(
-                    CanonicalLiveReplacement::new(fence, replacement, UnixTimestampMillis::new(20)),
+                    CanonicalLiveReplacement::new(fence, replacement, created_at),
                     &zinder_testkit::sample_regtest_upgrade_activations(),
                 )?
                 .0)
@@ -1202,6 +1396,83 @@ impl CanonicalControl for RecordingCanonicalControl {
             ReleaseCanonicalProjectionBuildLeaseResponse {},
         ))
     }
+}
+
+/// Applying a commit the writer made after following started records the
+/// commit's delay as the `projector_applied` chain-tip visibility stage. The
+/// fixture's earlier commit, applied first, records none.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn applying_a_new_commit_records_its_visibility_delay() -> TestResult {
+    let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+    let rendered_metrics = recorder.handle();
+    let _recorder_guard = metrics::set_default_local_recorder(&recorder);
+    let projector_applied = || {
+        rendered_metrics.render().lines().find_map(|line| {
+            line.strip_prefix(
+                "zinder_chain_tip_visibility_delay_seconds_count{stage=\"projector_applied\"} ",
+            )
+            .map(str::to_owned)
+        })
+    };
+    let Some(canonical_control_listener) = bind_loopback().await? else {
+        return Ok(());
+    };
+    let temporary = TempDir::new()?;
+    let chain = ParkFixture::build(temporary.path())?;
+    let control = RecordingCanonicalControl::new(chain.writer);
+    let server_cancel = CancellationToken::new();
+    let endpoint = spawn_canonical_control(
+        canonical_control_listener,
+        control.clone(),
+        server_cancel.clone(),
+    )?;
+    let mut config = park_config(temporary.path(), &endpoint, "127.0.0.1:0".parse()?)?;
+    config.projector_control.listen_addr = None;
+    config.follow.max_transition_logical_bytes =
+        NonZeroU64::new(16 * 1024 * 1024).ok_or("raised limit must be nonzero")?;
+    let readiness = Readiness::default();
+    let cancel = CancellationToken::new();
+    let canonical_control =
+        CanonicalWriterControlClient::connect(&config.ingest_control_addr, None, None).await?;
+    let owner_control = ProjectorControlTasks::start(&config.projector_control, &cancel).await?;
+    let following = run_continuous_wallet_following(
+        &config,
+        &readiness,
+        cancel.clone(),
+        chain.secondary,
+        canonical_control,
+        chain.wallet,
+        owner_control,
+    );
+    tokio::pin!(following);
+    let script = async {
+        wait_for_report(&readiness, "following ready at height 2", |report| {
+            report.is_ready && report.current_height == Some(2)
+        })
+        .await?;
+        assert_eq!(projector_applied(), None);
+        control.append_created_at(
+            empty_canonical_block(3, [0x22; 32], [0x23; 32])?,
+            UnixTimestampMillis::now(),
+        )?;
+        wait_for_report(&readiness, "following ready at height 3", |report| {
+            report.is_ready && report.current_height == Some(3)
+        })
+        .await?;
+        assert_eq!(projector_applied(), Some("1".to_owned()));
+        cancel.cancel();
+        TestResult::Ok(())
+    };
+    tokio::pin!(script);
+    tokio::select! {
+        outcome = &mut following => {
+            return Err(format!("wallet following ended before applying the commit: {outcome:?}").into());
+        }
+        outcome = &mut script => outcome?,
+    }
+    following.await?;
+    server_cancel.cancel();
+    Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

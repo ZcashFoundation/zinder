@@ -16,8 +16,8 @@ use thiserror::Error;
 use tokio::sync::mpsc;
 use zinder_core::{
     BlockBlobArtifact, BlockHeader, BlockHeight, BlockHeightRange, BlockId, BlockSelector,
-    ChainEpoch, ChainEpochId, CompactBlockArtifact, CompactBlockNullifiers, CompactPool,
-    MAX_SUBTREE_ROOTS_PER_REQUEST, NetworkUpgradeActivations, RawTransactionBytes,
+    ChainEpoch, ChainEpochId, ChainEpochPin, CompactBlockArtifact, CompactBlockNullifiers,
+    CompactPool, MAX_SUBTREE_ROOTS_PER_REQUEST, NetworkUpgradeActivations, RawTransactionBytes,
     ShieldedProtocol, StandardFee, SubtreeRootArtifact, SubtreeRootIndex, SubtreeRootRange,
     TransactionBroadcastOutcome, TransactionId, TransparentAddressBalance,
     TransparentAddressTxIndexArtifact, TransparentLockHash, TransparentOutPoint,
@@ -63,8 +63,9 @@ pub use forwarded_read::{
     DEFAULT_FORWARDED_READ_MAX_CONCURRENT, DEFAULT_FORWARDED_READ_WAIT,
     DEFAULT_FORWARDED_READ_WAITERS_PER_SLOT, DEFAULT_FORWARDED_TRANSACTION_CACHE_BYTES,
     DEFAULT_FORWARDED_UTXO_RESPONSE_MAX_CONCURRENT, DEFAULT_FORWARDED_UTXO_RESPONSE_MAX_WAITERS,
-    FORWARDED_HISTORY_DEADLINE, ForwardedReadConfig, ForwardedReadConfigError, ForwardedReadKind,
-    ForwardedReadLimit, ForwardedReadRefused, ForwardedResponseKind, ForwardedResponsePermit,
+    FORWARDED_HISTORY_DEADLINE, FORWARDED_READ_REFUSAL_WARNING_INTERVAL, ForwardedReadConfig,
+    ForwardedReadConfigError, ForwardedReadConfigSection, ForwardedReadKind, ForwardedReadLimit,
+    ForwardedReadRefused, ForwardedResponseKind, ForwardedResponsePermit,
     ForwardedTransactionError, MAX_FORWARDED_HISTORY_STREAM_MAX_CONCURRENT,
     MAX_FORWARDED_READ_MAX_CONCURRENT, MAX_FORWARDED_READ_WAIT,
     MAX_FORWARDED_READ_WAITERS_PER_SLOT, MAX_FORWARDED_RESPONSE_MAX_WAITERS,
@@ -109,7 +110,7 @@ pub use tree_state_replay_limit::{
     MAX_TREE_STATE_REPLAY_WAIT, MAX_TREE_STATE_REPLAY_WAITERS_PER_SLOT, ServedTreeStateHex,
 };
 pub use wallet_serving_pair::{
-    EpochPinRetention, WalletServingAdmissionError, WalletServingPairSlot,
+    ChainEpochHold, EpochPinRetention, WalletServingAdmissionError, WalletServingPairSlot,
     WalletServingPairUpdateError, WalletServingPairUpdater, WalletServingReadPair,
 };
 pub use wallet_serving_pair_publisher::{
@@ -165,6 +166,26 @@ pub trait WalletQueryApi: Send + Sync + 'static {
         None
     }
 
+    /// Returns the id of the current or retained epoch that `pin` names on
+    /// this reader, or `None` when no such epoch is readable.
+    ///
+    /// With `chain_epoch_id`, only the epoch with that id qualifies, so a
+    /// request that sets both pins reads the epoch its id names even when a
+    /// reorg restored the same visible tip in a newer epoch. The id is local
+    /// to this reader, so a caller passes it straight to a pinned read here.
+    /// The default resolves against [`Self::current_chain_epoch`] only.
+    fn chain_epoch_id_for_pin(
+        &self,
+        pin: ChainEpochPin,
+        chain_epoch_id: Option<ChainEpochId>,
+    ) -> Option<ChainEpochId> {
+        self.current_chain_epoch()
+            .filter(|chain_epoch| {
+                pin.names(chain_epoch) && chain_epoch_id.is_none_or(|id| id == chain_epoch.id)
+            })
+            .map(|chain_epoch| chain_epoch.id)
+    }
+
     /// Returns the immutable structural capability set derived when this query
     /// was composed and admitted.
     fn native_endpoint_capabilities(&self) -> &NativeWalletEndpointCapabilities;
@@ -190,6 +211,24 @@ pub trait WalletQueryApi: Send + Sync + 'static {
         &self,
         at_epoch_id: Option<ChainEpochId>,
     ) -> Result<VisibleTipBlock, QueryError>;
+
+    /// Reads the visible-tip block for a request that reads again by its
+    /// epoch, and holds that epoch for the request.
+    ///
+    /// A query whose pair slot has request-scoped retention
+    /// ([`EpochPinRetention::request_scoped`]) keeps a replaced epoch
+    /// readable for pins only while a hold on it lives, within the retention
+    /// window, so the request keeps the hold until its last pinned read
+    /// ends. Elsewhere the hold is empty. The default reads
+    /// [`Self::visible_tip_block`] unpinned and returns an empty hold.
+    async fn hold_visible_tip_block(
+        &self,
+    ) -> Result<(VisibleTipBlock, ChainEpochHold), QueryError> {
+        Ok((
+            self.visible_tip_block(None).await?,
+            ChainEpochHold::default(),
+        ))
+    }
 
     /// Reads the visible tip and its block time for one single-shot answer,
     /// such as a latest-block or server-info response.
@@ -779,7 +818,10 @@ fn query_error_class(error: Option<&QueryError>) -> &'static str {
             "transparent_history_cursor_invalid"
         }
         Some(QueryError::InvalidAddress { .. }) => "invalid_address",
-        Some(QueryError::ChainEpochPinUnavailable { .. }) => "chain_epoch_pin_unavailable",
+        Some(
+            QueryError::ChainEpochPinUnavailable { .. }
+            | QueryError::VisibleTipPinUnavailable { .. },
+        ) => "chain_epoch_pin_unavailable",
         Some(QueryError::CompactRangeEpochUnavailable { .. }) => "compact_range_epoch_unavailable",
         Some(QueryError::CanonicalHistoryUnavailable { .. }) => "canonical_history_unavailable",
         Some(QueryError::UnsupportedChainEvent { .. }) => "unsupported_chain_event",
@@ -788,6 +830,7 @@ fn query_error_class(error: Option<&QueryError>) -> &'static str {
         Some(QueryError::UnsupportedWalletEncoding { .. }) => "unsupported_wallet_encoding",
         Some(QueryError::BroadcastTransactionTooLarge { .. }) => "broadcast_transaction_too_large",
         Some(QueryError::BroadcastBudgetExhausted { .. }) => "broadcast_budget_exhausted",
+        Some(QueryError::ServedViewChanged) => "served_view_changed",
         Some(QueryError::EndpointCapabilityUnavailable { .. }) => "endpoint_capability_unavailable",
         Some(QueryError::TreeStateReplayLimitReached { .. }) => "tree_state_replay_limit_reached",
         Some(QueryError::CompactBlockStreamLimitReached { .. }) => {
@@ -1288,6 +1331,14 @@ pub enum QueryError {
         chain_epoch_id: ChainEpochId,
     },
 
+    /// No current or retained epoch of this reader has the pinned visible
+    /// tip.
+    #[error("chain-epoch pin is unavailable: {pin:?}")]
+    VisibleTipPinUnavailable {
+        /// Requested pin.
+        pin: ChainEpochPin,
+    },
+
     /// A compact-block range met requested blocks above its header epoch's
     /// settled tip that the current chain no longer holds.
     ///
@@ -1355,6 +1406,17 @@ pub enum QueryError {
         /// Maximum accepted serialized length.
         maximum: usize,
     },
+
+    /// The served chain view kept changing while the query verified its node
+    /// before a broadcast, so it refused before sending the transaction.
+    ///
+    /// This call submitted nothing, so resending is safe. It travels
+    /// as `SERVED_VIEW_CHANGED` with a fixed retry pushback, never as a node
+    /// failure.
+    #[error(
+        "the served chain view changed while the node was verified; the transaction was not sent, retry shortly"
+    )]
+    ServedViewChanged,
 
     /// The process is already broadcasting its budget of transaction bytes.
     #[error(
@@ -1547,13 +1609,14 @@ impl zinder_proto::BoundaryError for QueryError {
             Self::UnsupportedShieldedProtocol { .. } => ErrorReason::UnsupportedShieldedProtocol,
             Self::BroadcastTransactionTooLarge { .. } => ErrorReason::BroadcastTransactionTooLarge,
             Self::BroadcastBudgetExhausted { .. } => ErrorReason::BroadcastBudgetExhausted,
+            Self::ServedViewChanged => ErrorReason::ServedViewChanged,
             Self::EndpointCapabilityUnavailable { .. } => {
                 ErrorReason::EndpointCapabilityUnavailable
             }
             Self::ChainEventCursorExpired { .. } => ErrorReason::ChainEventCursorExpired,
-            Self::ChainEpochPinUnavailable { .. } | Self::CompactRangeEpochUnavailable { .. } => {
-                ErrorReason::ChainEpochPinUnavailable
-            }
+            Self::ChainEpochPinUnavailable { .. }
+            | Self::VisibleTipPinUnavailable { .. }
+            | Self::CompactRangeEpochUnavailable { .. } => ErrorReason::ChainEpochPinUnavailable,
             Self::CanonicalHistoryUnavailable { .. } => ErrorReason::CanonicalHistoryUnavailable,
             Self::ArtifactUnavailable { .. } => ErrorReason::ArtifactUnavailable,
             Self::CompactBlockPayloadMalformed { .. } => ErrorReason::CompactBlockPayloadMalformed,
@@ -1704,6 +1767,7 @@ mod error_reason_tests {
             QueryError::BroadcastBudgetExhausted {
                 budget_bytes: crate::BROADCAST_BYTE_BUDGET,
             },
+            QueryError::ServedViewChanged,
             QueryError::EndpointCapabilityUnavailable {
                 capability: "probe",
             },
@@ -1921,6 +1985,30 @@ mod error_reason_tests {
             .to_str()?
             .parse::<i32>()?;
         assert!((500..=1500).contains(&delay_ms));
+        Ok(())
+    }
+
+    #[test]
+    fn served_view_change_is_its_own_unavailable_reason_with_a_fixed_pushback() -> eyre::Result<()>
+    {
+        let error = QueryError::ServedViewChanged;
+        assert_eq!(error.error_reason(), ErrorReason::ServedViewChanged);
+        assert_eq!(query_error_class(Some(&error)), "served_view_changed");
+        let status = crate::status_from_query_error(&error);
+        assert_eq!(status.code(), tonic::Code::Unavailable);
+        assert_eq!(
+            tonic_types::StatusExt::get_details_error_info(&status)
+                .map(|error_info| error_info.reason),
+            Some("SERVED_VIEW_CHANGED".to_owned())
+        );
+        let pushback = status.metadata().get_all("grpc-retry-pushback-ms");
+        assert_eq!(
+            pushback
+                .iter()
+                .map(|value| value.to_str().map(str::to_owned))
+                .collect::<Result<Vec<_>, _>>()?,
+            ["250"]
+        );
         Ok(())
     }
 }

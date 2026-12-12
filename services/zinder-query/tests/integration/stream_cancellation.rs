@@ -82,6 +82,7 @@ async fn dropping_compact_block_range_stream_does_not_break_subsequent_requests(
             start_height: 1,
             end_height: COMMITTED_BLOCK_COUNT,
             at_epoch_id: None,
+            at_visible_tip: None,
             pool_types: Vec::new(),
         })
         .await?
@@ -107,6 +108,7 @@ async fn dropping_compact_block_range_stream_does_not_break_subsequent_requests(
             start_height: 1,
             end_height: COMMITTED_BLOCK_COUNT,
             at_epoch_id: None,
+            at_visible_tip: None,
             pool_types: Vec::new(),
         })
         .await?
@@ -142,6 +144,7 @@ async fn dropping_full_block_range_stream_does_not_break_subsequent_requests() -
             start_height: 1,
             end_height: COMMITTED_BLOCK_COUNT,
             at_epoch_id: None,
+            at_visible_tip: None,
         })
         .await?
         .into_inner();
@@ -163,6 +166,7 @@ async fn dropping_full_block_range_stream_does_not_break_subsequent_requests() -
             start_height: 1,
             end_height: COMMITTED_BLOCK_COUNT,
             at_epoch_id: None,
+            at_visible_tip: None,
         })
         .await?
         .into_inner();
@@ -196,6 +200,7 @@ async fn parallel_compact_block_range_readers_all_drain_to_completion() -> Resul
                         start_height: 1,
                         end_height: COMMITTED_BLOCK_COUNT,
                         at_epoch_id: None,
+                        at_visible_tip: None,
                         pool_types: Vec::new(),
                     })
                     .await?
@@ -326,6 +331,7 @@ async fn cancelling_an_unspent_output_stream_stops_its_storage_reads_and_release
             }),
             start_height: 0,
             at_epoch_id: None,
+            at_visible_tip: None,
         })
         .await?
         .into_inner();

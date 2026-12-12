@@ -57,7 +57,7 @@ both the reference Compose Prometheus and the local
 | `ZinderIngestOnFallbackNode` | `zinder_ingest_node_endpoint_active{position="0"}` is 0 for 5 minutes. | Ingest runs on a fallback node and stays there until that node fails or ingest restarts. |
 | `ZinderIngestMemoryPressureHigh` | `zinder_ingest_memory_pressure_ratio` is above 0.85 for 5 minutes. | Ingest anonymous memory is close to its cgroup memory limit. |
 | `ZinderCompatBlockRangeRefusals` | `zinder_compat_block_range_stream_refusals_total` grows for 2 minutes. | Compatibility refuses block-range streams. Check `compat.max_concurrent_block_range_streams` and your proxy's per-client limits. |
-| `ZinderForwardedReadRefusals` | `zinder_forwarded_read_refusals_total` grows for 2 minutes. | Reads forwarded to the node are refused. Check `forwarded_read_max_concurrent` and the node's JSON-RPC capacity. |
+| `ZinderForwardedReadRefusals` | `zinder_forwarded_read_refusals_total` grows for 2 minutes. | Reads forwarded to the node are refused. The `reason` label says which setting binds, as [Forwarded reads](#forwarded-reads) describes. |
 | `ZinderWalletRpcReadinessRefusals` | `zinder_wallet_rpc_readiness_refusals_total` grows for 2 minutes. | The readiness gate refuses wallet RPCs. The `surface` and `method` labels say which. |
 
 The **Scrape Targets** panel reads `zinder:target_scrape_status`. Each
@@ -130,6 +130,7 @@ Other signals that need attention when they keep rising:
 | `zinder_supervisor_ready` | gauge | `mode`, `preset`, `network` | 1 when the `zinder serve` or `zinder index` supervisor's required roles are all ready. |
 | `zinder_supervisor_role_ready` | gauge | `role`, `network` | 1 when the supervised role reports ready on its loopback `/readyz`, 0 otherwise. |
 | `zinder_startup_phase_duration_seconds` | histogram | `phase`, `outcome` | Duration of each [startup phase](../architecture/service-operations.md). |
+| `zinder_chain_tip_visibility_delay_seconds` | histogram | `stage` | How long a new tip took to reach one stage of becoming visible to wallets. See [Chain-tip visibility](#chain-tip-visibility). |
 
 Process gauges use scrape target labels. An unavailable kernel field is absent.
 A process that starts and exits between scrapes needs lifecycle event evidence.
@@ -137,10 +138,67 @@ For the single-volume image use the ingest cgroup series once per container.
 Ingest's `zinder_ingest_process_rss_*` series also sample its own process.
 
 Besides these series, the projector exports only its
-[wallet build stages](#zinder-projector). Its wallet store exports no
+[wallet build stages and temporary-file peaks](#zinder-projector). Its wallet store exports no
 `zinder_store_*` metrics. `zinder-compat-cipherscan` exports only the series in
 this table, on its operational endpoint (`127.0.0.1:9108` when it runs
 standalone).
+
+### Chain-tip visibility
+
+`zinder_chain_tip_visibility_delay_seconds` answers where the time goes between
+the writer finding a new tip and a wallet reading it. Each runtime records the
+stages it observes:
+
+| `stage` | Runtime | Starts | Ends |
+| --- | --- | --- | --- |
+| `writer_commit` | ingest | The node tip poll that found the block | The durable commit returning |
+| `event_sent` | ingest | The epoch's `created_at` | Sending the commit's chain event to one `VisibleChainEvents` subscriber; each subscriber adds a sample |
+| `event_received` | lightwalletd compatibility | The epoch's `created_at` | Its tip-change publisher receiving that event |
+| `projector_applied` | projector | The epoch's `created_at` | Applying the commit to the wallet store |
+| `reader_published` | lightwalletd compatibility, query | The epoch's `created_at` | The reader publishing a view that serves the commit |
+
+The stages are independent observers, not one sequence. After the commit, a
+tip reaches readers along separate paths:
+
+- The chain-event stream, from `event_sent` to `event_received`, lets the
+  compatibility runtime end its `GetMempoolStream` responses at a tip change.
+- The projector polls the writer's `EventPage` on its own 250-millisecond timer,
+  so `projector_applied` does not wait for `event_received`.
+- A wallet-serving reader publishes a pair only once the projector has applied
+  the commit, so its `reader_published` follows `projector_applied`.
+- A light-wallet reader refreshes its canonical secondary on its own timer and
+  reads no wallet store, so its `reader_published` depends on neither the
+  projector nor the chain-event stream.
+
+`writer_commit` measures the writer's monotonic clock from the poll. Every other
+stage measures wall-clock time from the epoch's `created_at`, which the writer
+stamps when it finishes preparing the block, before its last pre-commit checks.
+Those stages therefore include the checks, which take one node round trip when
+retained-history checks run.
+
+To compare the stages:
+
+- Compare one quantile across stages on the same path, such as `event_sent`
+  with `event_received`, or `projector_applied` with a wallet-serving
+  `reader_published`. The difference is roughly the time spent between them.
+- Do not subtract one path's stage from another's.
+- Do not add `writer_commit` to a later stage as the whole delay from the
+  poll. Both cover the time from the `created_at` stamp until the commit
+  returns, including the pre-commit checks and the durable commit itself, so
+  the sum overstates the delay, most when storage is slow.
+- Tell the compatibility and query `reader_published` series apart by scrape
+  target.
+
+Runtimes on different hosts need synchronized clocks; a stage that reads a
+clock earlier than the stamp records zero. Each runtime counts only commits
+made after it started, and each chain epoch once, so replayed history and a
+reader republishing the same epoch add no samples. The time between the node
+accepting a block and the writer's next poll is outside Zinder and needs an
+external probe. Buckets run from 5 milliseconds to 30 seconds.
+
+Only the RocksDB storage engine records these stages today. A PostgreSQL writer
+records no `writer_commit` or `event_sent` sample, and PostgreSQL readers record
+no `reader_published` sample.
 
 ## zinder-ingest
 
@@ -272,7 +330,8 @@ This series appears with or without fallbacks.
 | `zinder_mempool_snapshot_age_seconds` | histogram | | Age of the served snapshot when a page is read. |
 | `zinder_mempool_source_tip_changes_total` | counter | | Mempool source generations ended by a tip change. |
 | `zinder_mempool_source_errors_total` | counter | `kind`, `failure_class` | Mempool source errors. |
-| `zinder_mempool_hydration_failures_total` | counter | `backend`, `reason` | Node mempool transactions that failed hydration, by the step that failed. A mempool source counts a failed fetch of a transaction's bytes with `backend` set to `json_rpc_polling` or `zebra_indexer_streaming`, and `reason` set to `not_found` when the node no longer has the transaction or `rpc_error` when the fetch fails. The polling source retries a `not_found` on its next poll. Any other fetch failure reaches ingest as a source error, and ingest reopens the node's mempool. Ingest counts a fetched transaction it cannot admit without `backend`, ends the mempool generation, and reopens the node's mempool after 10 seconds. Its `reason` is `transaction_too_large` for bytes longer than the largest transaction a block can hold, `transaction_parse_failed` for bytes the decoder refuses for a reason other than a [newer protocol](../architecture/wallet-data-plane.md#opaque-mempool-entries), `transaction_id_mismatch`, `auth_digest_mismatch`, `compact_transaction_build_failed`, or `transparent_output_index_overflow`. The RocksDB writer also counts `unknown_source_event_variant` for a source event it does not handle, and reopens the node's mempool after 1 second. |
+| `zinder_mempool_hydration_failures_total` | counter | `backend`, `reason` | Node mempool transactions that failed hydration, by the step that failed. A mempool source counts a failed fetch of a transaction's bytes with `backend` set to `json_rpc_polling` or `zebra_indexer_streaming`, and `reason` set to `not_found` when the node no longer has the transaction or `rpc_error` when the fetch fails. The polling source retries a `not_found` on its next poll. After certification, the streaming source retries an admitted `ADDED` miss up to four times. The scheduled delays total 1.875 seconds, excluding RPC time and queueing. Another change for that transaction or the end of the generation cancels the retry. `reason="not_found"` counts an exhausted retry sequence once. It also counts misses immediately during a resnapshot, before certification, or when all 256 retry slots are occupied. Any other fetch failure reaches ingest as a source error, and ingest reopens the node's mempool. Ingest counts a fetched transaction it cannot admit without `backend`, ends the mempool generation, and reopens the node's mempool after 10 seconds. Its `reason` is `transaction_too_large` for bytes longer than the largest transaction a block can hold, `transaction_parse_failed` for bytes the decoder refuses for a reason other than a [newer protocol](../architecture/wallet-data-plane.md#opaque-mempool-entries), `transaction_id_mismatch`, `auth_digest_mismatch`, `compact_transaction_build_failed`, or `transparent_output_index_overflow`. The RocksDB writer also counts `unknown_source_event_variant` for a source event it does not handle, and reopens the node's mempool after 1 second. |
+| `zinder_mempool_hydration_retries_total` | counter | `backend` | Hydration retries of a streamed `ADDED` transaction whose bytes the node did not return yet. `backend` is `zebra_indexer_streaming`. A retry that returns the bytes adds the transaction; a run of retries that all return `not_found` ends in one `zinder_mempool_hydration_failures_total{reason="not_found"}`. |
 | `zinder_mempool_opaque_entries_total` | counter | `reason` | Node mempool transactions kept as [opaque entries](../architecture/wallet-data-plane.md#opaque-mempool-entries). `reason` is `newer_protocol` when the build cannot decode the bytes, or `entry_too_large` when the decoded entry would not fit a snapshot page. A transaction counts once for each snapshot generation that hydrates it. A sustained rise in `newer_protocol` usually means the node relays a transaction format this Zinder release does not support. |
 | `zinder_mempool_events_retained` | gauge | | Retained mempool events after a retention pass. |
 | `zinder_mempool_event_retention_oldest_sequence` | gauge | | Sequence number of the oldest retained event. |
@@ -357,6 +416,7 @@ missing when the host does not expose its source.
 | --- | --- | --- | --- |
 | `zinder_store_canonical_secondary_live_tail_reopens_total` | counter | | Fresh canonical-secondary opens attempted after a live-tail replay row was missing during catch-up or wallet replay. Counts failed opens as well as successful recovery. |
 | `zinder_wallet_projection_build_stage_duration_seconds` | histogram | `stage` | Wall time of each stage of a fresh wallet build, recorded once when the build publishes READY. The stages run in this order and do not overlap: `store_initialization`, `canonical_scan`, `outpoint_run_spill`, `outpoint_sort`, `outpoint_drain`, `primary_sst_write`, `address_index_run_spill`, `address_transaction_run_spill`, `secondary_address_derivation`, `reorg_undo_write`, `logical_evidence`, `row_load`, `flush_and_close`, `cold_reopen`, `cold_validation_family_readback`, `cold_validation_reorg_undo_readback`, and `ready_publication`. A `*_run_spill` stage is the time a sorter spent writing runs while records were still arriving, and `primary_sst_write` is the SST writer time inside `outpoint_drain`; each is taken out of the stage it ran inside. `outpoint_sort` is the outpoint sorter's final run flush and any merge passes that write runs. `secondary_address_derivation` is the wall time of deriving the address-unspent index, address balances, and address transaction history (sorting and draining their sorters). `reorg_undo_write` is always zero, because a fresh build writes its reorg-undo rows while publishing the live tail, inside `ready_publication`. With `projector.build.accumulator_hashing_workers` above 1, `canonical_scan` scans settled canonical replay chunks across that many workers, `outpoint_sort` flushes their sharded runs in parallel, `secondary_address_derivation` runs the address-index and address-transaction branches concurrently while splitting hashing threads between them, bulk `OrderedSstWriter` instances offload `SstFileWriter` writes and dual SHA-256 hashing behind bounded queued batches, and a drain waits at the end for the rows it handed to the hashing threads. `cold_validation_family_readback` is the wall time of the concurrent family scans: the address-index scan, and the primary output and address-transaction scans each split into up to `projector.build.accumulator_hashing_workers` hash-prefix key ranges. The sum is at most the build's total, and the rest is bookkeeping between stages. |
+| `zinder_wallet_projection_build_peak_temporary_file_bytes` | gauge | `sorter` | Highest temporary sort-run bytes one external sorter of a fresh wallet build held at once, set once when the build publishes READY. `sorter` is `outpoint`, `address_index`, or `address_transaction`. The `wallet_projection_construction_complete` [log event](#structured-logs) carries the same values. |
 
 ## zinder-query and zinder-compat-lightwalletd
 
@@ -465,18 +525,40 @@ Every gauge and refusal series starts at zero when the process starts.
 | `zinder_forwarded_read_refusals_total` | counter | `kind`, `reason` | Reads refused: `waiters_full` when every waiting place was taken, `wait_timeout` when no slot freed within `forwarded_read_wait_ms`, and `node_rate_limited` when the node refused the call with HTTP 429. |
 | `zinder_forwarded_transaction_cache_lookups_total` | counter | `outcome` | Mined transaction body lookups: `hit` from the verified cache, `coalesced` onto a node call already running for the same transaction, or `miss` starting a node call. |
 
-A sustained `zinder_forwarded_read_queued` near the kind's waiting places, or
-growth in `waiters_full` or `wait_timeout` refusals, means wallets need more
-node calls than the budget allows. Raise `forwarded_read_max_concurrent` only
-while the node has spare JSON-RPC connections. `node_rate_limited` refusals
-mean the node itself is at its connection limit. A high `miss` share on a busy
-public deployment is the case for retaining transaction bodies locally.
+For a node-call kind, `waiters_full` refusals mean a burst arrived faster than
+the kind's waiting places hold it. Raise `forwarded_read_waiters_per_slot`.
+`wait_timeout` refusals, or a sustained `zinder_forwarded_read_queued` near the
+kind's waiting places, mean wallets need more node calls than the budget
+allows. Raise `forwarded_read_max_concurrent` only while the node has spare
+JSON-RPC connections. `node_rate_limited` refusals mean the node itself is at
+its connection limit. A high `miss` share on a busy public deployment is the
+case for retaining transaction bodies locally.
 
-For `utxo_response` and `history_stream`, the same signals mean wallets hold
-more responses at once than the response pool allows. Raise
+For `utxo_response` and `history_stream`, `waiters_full` refusals mean a burst
+outgrew the pool's waiting places. Raise
+`compat.forwarded_utxo_response_max_waiters` or
+`compat.forwarded_history_stream_max_waiters`. `wait_timeout` refusals mean
+wallets hold more responses at once than the pool allows. Raise
 `compat.forwarded_utxo_response_max_concurrent` or
 `compat.forwarded_history_stream_max_concurrent` within the server's memory,
 as [Response pools](lightwalletd-compatibility.md#response-pools) describes.
+
+Refusals are also logged, so a server without a metrics scraper still shows
+them. Every 30 seconds, and once when the runtime stops, the process logs one
+`forwarded_read_refused` warning for each kind and reason refused since the
+last warning. Its fields are `kind`, `reason`, `count`, and `config_key`, the
+setting that bounds the refusal in the runtime's own section (`query` or
+`compat`):
+
+| `reason` | `config_key` for a node-call kind | `config_key` for a response kind |
+| --- | --- | --- |
+| `waiters_full` | `forwarded_read_waiters_per_slot` | `forwarded_utxo_response_max_waiters` or `forwarded_history_stream_max_waiters` |
+| `wait_timeout` | `forwarded_read_wait_ms` | `forwarded_read_wait_ms` |
+
+A `wait_timeout` warning names the longest configured wait. A request with a
+shorter deadline of its own stops waiting sooner, so raising
+`forwarded_read_wait_ms` does not always clear it. `node_rate_limited` refusals
+and requests whose clients left produce no warning.
 
 ### Serving pair
 
@@ -518,7 +600,11 @@ it as the writer commits.
 
 `zinder-explorer` exports these series too. `pool` is `request` for unary and
 server-streaming calls, and `client_stream` for client-streaming and
-bidirectional calls.
+bidirectional calls. A unary or server-streaming request whose message is
+16 KiB or smaller takes no slot while the slot-free budget covers it, so the
+`request` series count only requests with larger or compressed messages, or
+that the budget could not cover, except the timeout counter, which counts
+every request.
 
 | Metric | Type | Labels | Meaning |
 | --- | --- | --- | --- |
@@ -526,8 +612,9 @@ bidirectional calls.
 | `zinder_grpc_request_receive_timeouts_total` | counter | `pool` | Requests cancelled because the request or the next client message took more than 20 seconds. |
 | `zinder_grpc_request_receive_evictions_total` | counter | `pool` | Requests cancelled to give their slot to a client holding fewer. |
 | `zinder_grpc_request_receive_slots_held` | gauge | `pool` | Slots the pool holds now. `avg_over_time` over a range gives the mean number of slots held during it. |
-| `zinder_grpc_request_receive_slots_held_at_admission` | histogram | `pool` | Slots the pool held once it admitted a request, the request's own included. Its buckets are 1, 2, 4, 8, 16, 24, 31, and 32, so with the default 32 slots a sample above `le="31"` is a request that left the pool full, by taking its last free slot or another client's slot. |
-| `zinder_grpc_request_receive_slot_hold_duration_seconds` | histogram | `pool` | Time an admitted request held its slot, until its request arrived, its client stream ended, or another client's request took the slot. Each hold is recorded whole when it ends, so `_sum` does not show how many slots were held during a range; `zinder_grpc_request_receive_slots_held` does. |
+| `zinder_grpc_request_receive_slots_held_at_admission` | histogram | `pool` | Slots the pool held once it admitted a request that takes a slot, the request's own included. Its buckets are 1, 2, 4, 8, 16, 24, 31, and 32, so with the default 32 slots a sample above `le="31"` is a request that left the pool full, by taking its last free slot or another client's slot. |
+| `zinder_grpc_request_receive_slot_free_bytes_held` | gauge | | Decode memory, in bytes, that unary and server-streaming requests without a receive slot hold now, out of the 32 MiB slot-free budget. A value near the budget means new small requests are taking receive slots. |
+| `zinder_grpc_request_receive_slot_hold_duration_seconds` | histogram | `pool` | Time a request held its slot, from the moment it took one until its request arrived, its client stream ended, or another client's request took the slot. Each hold is recorded whole when it ends, so `_sum` does not show how many slots were held during a range; `zinder_grpc_request_receive_slots_held` does. |
 | `zinder_grpc_proxy_client_address_fallbacks_total` | counter | `reason` | Requests on a listener with `trust_proxy_client_address` set that used the transport peer because the `x-zinder-client-address` header was `missing`, `repeated` (sent more than once or as a list), or `invalid` (neither one `ip:port` address nor one bare IP address). Excludes headerless loopback `grpc.health.v1.Health/Check` calls. |
 | `zinder_grpc_response_send_stalls_total` | counter | | Responses the listener abandoned because the transport held a piece of their data for 60 seconds, waiting for the client's window or for the connection to write the data ahead of it. The listener resets the response's HTTP/2 stream, or closes its HTTP/1.1 connection. |
 | `zinder_grpc_response_release_probes_total` | counter | | Times the listener probed an HTTP/2 stream's flow-control window before ending a response or waiting for its producer, either by wrapping a chunk of at most 4 KiB whole or by holding back the last byte of a larger chunk to send on its own. Counted when the listener prepares the probe; a stream reset first never finishes sending it. About one per response that ends after data, plus one per pause in a stream. |
@@ -541,7 +628,7 @@ bidirectional calls.
 | `zinder_compat_block_range_streams_admitted_total` | counter | | Block-range requests that took a slot. |
 | `zinder_compat_block_range_stream_refusals_total` | counter | `reason` | Block-range requests refused with `UNAVAILABLE`: `wait_timeout` when no slot returned within 10 seconds, `waiters_full` when three times as many requests already waited as the limit has slots. Both `reason` series are registered and start at zero when the process starts. |
 | `zinder_compat_block_range_slot_wait_duration_seconds` | histogram | `outcome` | Time a block-range request waited before it took a slot (`admitted`), was refused (`refused`), or its client went away (`cancelled`). |
-| `zinder_compat_block_range_stage_duration_seconds` | histogram | `stage` | Time one chunk of a block-range stream spent reading from storage (`read`), converting to lightwalletd messages (`convert`), or, for each chunk after the first, waiting for room for it before its read (`send`). The adapter holds two chunks of a stream, so a chunk waits until the gRPC server has taken every block of the chunk two before it to send. A later read that finds a height outside retained history and gives way to a read of heights an earlier read checked records a `read` sample for each. In light-wallet mode `read` is the storage read alone; in wallet mode it is the wallet query, including its wait for a blocking thread, and ends when the query returns, so it leaves out the conversion's wait for one. |
+| `zinder_compat_block_range_stage_duration_seconds` | histogram | `stage` | Time one chunk of a block-range stream spent reading from storage (`read`), converting to lightwalletd messages (`convert`), or, for each chunk after the first, waiting for room for it before its read (`send`). Direct encoded-range chunks also record `reader_wait`, the wait for one of the process's 16 encoded-range read permits before the read; a first chunk that finds a permit free records zero. The adapter holds two chunks of a stream, so a chunk waits until the gRPC server has taken every block of the chunk two before it to send. A later read that finds a height outside retained history and gives way to a read of heights an earlier read checked records a `read` sample for each. In light-wallet mode `read` is the storage read alone; in wallet mode it is the wallet query, including its wait for a blocking thread, and ends when the query returns, so it leaves out the conversion's wait for one. |
 | `zinder_compat_tip_wait_total` | counter | `method`, `outcome`, `blocks_ahead` | Height-selected block reads and light-wallet forwarded UTXO and balance reads that observed a tip just past the visible tip, by how the [tip wait](lightwalletd-compatibility.md#waiting-for-a-height-just-past-the-tip) ended. `method` is snake_case, such as `get_block`, `get_block_range`, `get_tree_state`, `get_address_utxos`, `get_address_utxos_stream`, `get_taddress_balance`, or `get_taddress_balance_stream`. `outcome` is `served` (the height arrived), `expired` (the wait ran out), `cancelled` (the client left, shutdown began, or the publisher stopped), `waiters_full` (every waiting place was taken), `left_window` (the tip moved down out of the window), or `refused` (reading the tip failed, and the request failed with that status). `blocks_ahead` is `1` to `4`, or `over_4`. |
 | `zinder_compat_tip_wait_duration_seconds` | histogram | `outcome` | Time a read waited for the tip, by the same outcomes. |
 | `zinder_compat_tip_waiters` | gauge | | Reads waiting for a tip or writer epoch now, against `compat.tip_wait_max_waiters`. |
@@ -700,6 +787,23 @@ canonical settled-segment reader caches.
 | `zinder_store_settled_segment_cache_evictions_total` | counter | `kind` | Reader entries removed by LRU capacity eviction. Each removed segment can contribute one entry per kind. |
 | `zinder_store_settled_segment_pread_bytes_total` | counter | `kind` | Bytes returned by successful positional file reads, including headers and indexes read during admission. |
 | `zinder_store_settled_segment_pread_duration_seconds` | histogram | `kind` | Wall time per non-empty positional file read, including failed reads and retries within the operation. |
+| `zinder_store_settled_segment_reader_open_duration_seconds` | histogram | `kind`, `integrity` | Time to open one reader after a cache miss, including its index authentication, and admit it to the cache. Opens or admissions that fail, and lookups that joined an open in flight, record nothing. |
+| `zinder_store_settled_segment_frame_check_duration_seconds` | histogram | `check`, `integrity` | Time one `ZSHRNG02` frame read spent in one check: `payload_digest` (the SHA-256 of the row's payload) or `wire` (validating the `CompactBlock` wire fields, on a row's first read only). |
+| `zinder_store_settled_unary_read_phase_duration_seconds` | histogram | `phase` | Time one settled single-block read spent getting its shielded reader (`shielded_reader`) or supplement reader (`supplement_reader`) from the cache, reading its shielded slab (`shielded_slab`), or reading and splicing its supplement chunk (`supplement_chunk`). The reader phases include any open on a miss. |
+
+`integrity` names how a reader authenticates what it reads: `kernel` when
+Linux `fs-verity` verified the file, so the payload digest runs only on a
+row's first read; `portable` when the reader checks in-process page digests
+and the payload digest on every read; and `resident` for PostgreSQL readers,
+whose admitted index pages stay in memory and which check the payload digest
+on every read. PostgreSQL readers record frame checks but no reader opens.
+
+Together these answer three questions. The open histogram and the hit and miss
+counters give the cost of a reader cache miss. The unary phases show whether a
+slow `GetBlock` spends its time in the cache, the shielded slab, or the
+supplement. The frame-check histogram splits per-block verification into
+hashing and wire validation, by integrity mode. Raw-block and supplement index
+hashing are not timed.
 
 The cache gauges count only resident entries. Requests can hold a reader after
 eviction, in which case its file and index stay live until the last reference
@@ -758,6 +862,7 @@ the full set.
 | `ingest_run_failed`, `projector_run_failed`, `materializer_run_failed`, `query_run_failed`, `compat_run_failed`, `explorer_run_failed`, `cipherscan_adapter_run_failed`, `runtime_task_failed` | All runtimes | A runtime stopped with an error, or one of its supervised tasks failed. The `error` field holds the error followed by each of its causes, separated by `: `, with credentials redacted as [Service operations](../architecture/service-operations.md#security-boundary) describes. |
 | `canonical_fresh_construction_ready` | ingest | The canonical baseline was published, installed, and cold-reopened. |
 | `wallet_projector_started`, `wallet_projection_ready_published` | projector | The projector entered runtime startup and later published its fresh wallet store as READY. |
+| `wallet_projection_construction_complete` | projector | A fresh wallet build finished cold validation and the projector reopened the store for following. Logged once per build. Fields include the tip `height`, `build_seconds`, each sorter's peak temporary sort-run bytes (`outpoint_sort_peak_temporary_file_bytes`, `address_index_sort_peak_temporary_file_bytes`, and `address_transaction_sort_peak_temporary_file_bytes`), and their sum, `peak_temporary_file_bytes`. The sorters need not peak at the same moment, so the sum is an upper bound on the temporary files held at once. It excludes the store files and SST files on the same volume. [Mainnet disk](../runbooks/deploying.md#mainnet-disk) uses it to size the volume. |
 | `tree_state_densification_caught_up` | ingest | The pass confirmed a new coverage completion. When a restart verifies a completed watermark and finds only covered strides beyond it, the gauge returns to 1 without another completion event. Fields include the configured `selection`, the confirmed `through_height`, and the observed `settled_tip_height`. |
 | `canonical_writer_started` | ingest | The writer started. |
 | `canonical_ready_store_reopened` | ingest | An existing store was reopened. |
@@ -775,9 +880,11 @@ the full set.
 | `tree_state_verification_cycle_completed`, `tree_state_verification_mismatch` | ingest | The verification pass checked every settled tree-state row, or found a damaged one, with its `height`, `pool`, and `reason`. |
 | `tree_state_verification_recorded_damage_reported`, `tree_state_verification_recorded_damage_cleared`, `tree_state_verification_recorded_damage_discarded` | ingest | A start reported damage the pass recorded before, a recheck found that row intact, or the record named another store. |
 | `canonical_secondary_behind_writer` | projector | A convergence attempt timed out. |
+| `projector_waiting_for_reorg_window_raise` | projector | The canonical store records a smaller reorg window than the projector's, and the projector waits for the writer to raise it. |
 | `canonical_secondary_live_tail_reopen` | projector | A missing live-tail replay row triggered a reopen attempt. The fields identify the missing height, the admitted tip and event sequence, and the tip of the READY fence being replayed. |
 | `wallet_serving_pair_publisher_published` | query, compatibility | A reader published a fence. The process ID, epoch, sequence, visible tip, and sequence digest identify the observation for the [census](../runbooks/serving-census.md#measure-publication-delay). |
 | `wallet_serving_pair_publisher_refresh_failed` | query, compatibility | A refresh failed. Routine lag logs at debug level. |
+| `wallet_serving_pair_publisher_bootstrap_waiting` | query, compatibility | The first pair is waiting for the writer or the projector. `error_class` names the cause, such as `projection_behind`, `replica_behind`, or `writer_status_rpc`. It logs at info level when the cause changes and at debug level while it holds. |
 | `wallet_projection_following_applied` | projector | The wallet primary applied and verified a retained-event transition at the logged fence. |
 | `wallet_serving_pair_publisher_generation_selected` | query, compatibility | A refresh selected an inactive generation after observing this writer fence. Preparation and convergence follow. |
 | `wallet_serving_pair_publisher_generation_wait_started`, `wallet_serving_pair_publisher_generation_wait_ended` | query, compatibility | The reader first observed occupied slots or ended the observation. A process exit can leave an open interval. |
@@ -788,10 +895,12 @@ the full set.
 | `broadcast_endpoint_failed` | query, compatibility | A broadcast failed at a node endpoint, with its `position`, the `stage` that failed (`verification`, the light-wallet check before sending, or `send`), `failure_class`, `elapsed_ms`, and the reason. The completion event records only the error class. |
 | `compat_started` | compatibility | Startup, with its stream limits. |
 | `wallet_rpc_completed` | query, compatibility | A call on the public listener finished. Off unless `observability.wallet_rpc_log_sampling_rate` is above 0. See [Wallet RPC completion events](#wallet-rpc-completion-events). |
+| `forwarded_read_refused` | query, compatibility | Forwarded reads were refused for want of a slot since the last warning, at most one warning per kind and reason every 30 seconds. See [Forwarded reads](#forwarded-reads). |
 | `compat_block_range_ended_by_reorg` | compatibility | A block-range stream ended at a reorg. |
 | `compat_block_range_continued_at_newer_epoch` | compatibility | Debug level: a stream continued across a publication. |
 | `block_range_wait_timeout_under_cgroup_memory_pressure` | compatibility | A block-range request timed out waiting for a stream slot while the cgroup used at least 80% of its memory limit. It logs at most once every 30 seconds, with the cgroup's current memory, limit, and file cache. See [Public high-concurrency Mainnet endpoint](../runbooks/deploying.md#public-high-concurrency-mainnet-endpoint). |
 | `light_wallet_serving_refresh_failed` | compatibility | Light-wallet canonical-secondary refresh failed. |
+| `light_wallet_serving_bootstrap_waiting` | compatibility | The first light-wallet generation is waiting for the canonical writer. `error_class` names the cause, such as `replica_behind`, `writer_status_rpc`, or `canonical_secondary`. It logs at info level when the cause changes and at debug level while it holds. |
 | `ops_endpoint_started` | all | The operational endpoint is listening. |
 
 Startup phases log under the `zinder::startup` target, as

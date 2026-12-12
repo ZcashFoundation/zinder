@@ -60,7 +60,7 @@ const DELETE_SEALED_LIVE_TAIL: &str = "pruning sealed live_tail_block";
 // server-side statement timeout ends.
 const WRITER_LEASE_RELEASE_TIMEOUT: Duration =
     MAX_PRUNE_STATEMENT_TIME.saturating_add(Duration::from_secs(1));
-const CONSTRUCTION_RESET_TABLES: [&str; 10] = [
+const CONSTRUCTION_RESET_TABLES: [&str; 11] = [
     "chain_epoch",
     "settled_segment_catalog",
     "block_header",
@@ -71,6 +71,7 @@ const CONSTRUCTION_RESET_TABLES: [&str; 10] = [
     "chain_event",
     "displaced_block",
     "displaced_root",
+    "tree_state_verification",
 ];
 const CONSTRUCTION_RESET_TIMEOUT: Duration = Duration::from_secs(120);
 
@@ -1170,6 +1171,19 @@ impl PostgresCanonicalWriter {
             owner_id: self.owner_id.clone(),
             lease_term: self.lease_term,
         }
+    }
+
+    /// Returns a verifier of this store's settled tree-state checkpoints that
+    /// records its progress under this writer's fence term, on a connection
+    /// of its own.
+    #[must_use]
+    pub fn tree_state_verifier(&self) -> crate::PostgresTreeStateVerifier {
+        crate::PostgresTreeStateVerifier::new(
+            self.pool.isolated_write_pool(),
+            self.owner_id.clone(),
+            self.lease_term,
+            self.lease_ttl,
+        )
     }
 
     /// Renews the fenced lease heartbeat via database `clock_timestamp()`.

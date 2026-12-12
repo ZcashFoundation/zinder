@@ -80,6 +80,7 @@ async fn native_listener_counts_readiness_refusals_and_completed_ranges_once() -
         start_height: 1,
         end_height: 2,
         at_epoch_id: None,
+        at_visible_tip: None,
         pool_types: Vec::new(),
     };
     let mut chunks = client
@@ -221,6 +222,7 @@ async fn an_upgrade_hold_leaves_a_post_quantum_spend_status_served() -> eyre::Re
     let spend_status_request = wallet::TransparentOutpointSpendStatusRequest {
         outpoints: vec![outpoint_message(&TransparentOutPoint::new(funding, 0))],
         at_epoch_id: None,
+        at_visible_tip: None,
     };
 
     for holding in [true, false] {
@@ -303,6 +305,7 @@ async fn held_chain_view_serves(
             start_height: 1,
             end_height: 2,
             at_epoch_id: None,
+            at_visible_tip: None,
             pool_types: Vec::new(),
         })
         .await?
@@ -316,6 +319,7 @@ async fn held_chain_view_serves(
         .tree_state_at_height(wallet::TreeStateAtHeightRequest {
             height: 2,
             at_epoch_id: None,
+            at_visible_tip: None,
         })
         .await?
         .into_inner();
@@ -325,12 +329,14 @@ async fn held_chain_view_serves(
         .transaction(wallet::TransactionRequest {
             transaction_id: encode_rpc_transaction_id_hex(mined),
             at_epoch_id: None,
+            at_visible_tip: None,
             status_only: false,
         })
         .await?;
     let pinned_tip = client
         .visible_tip_block(wallet::VisibleTipBlockRequest {
             at_epoch_id: Some(epoch),
+            at_visible_tip: None,
         })
         .await?
         .into_inner();
@@ -341,12 +347,14 @@ async fn held_chain_view_serves(
     client
         .latest_tree_state_checkpoint(wallet::LatestTreeStateCheckpointRequest {
             at_epoch_id: Some(epoch),
+            at_visible_tip: None,
         })
         .await?;
     let pinned_absence = client
         .transaction(wallet::TransactionRequest {
             transaction_id: encode_rpc_transaction_id_hex(TransactionId::from_bytes([0x22; 32])),
             at_epoch_id: Some(epoch),
+            at_visible_tip: None,
             status_only: false,
         })
         .await
@@ -391,6 +399,7 @@ async fn tip_answer_refusals(
         .transaction(wallet::TransactionRequest {
             transaction_id: encode_rpc_transaction_id_hex(TransactionId::from_bytes([0x22; 32])),
             at_epoch_id: None,
+            at_visible_tip: None,
             status_only: false,
         })
         .await
@@ -448,6 +457,7 @@ fn release_native_reads_record_query_request_samples() -> eyre::Result<()> {
                 start_height: 1,
                 end_height: 1001,
                 at_epoch_id: None,
+                at_visible_tip: None,
                 pool_types: Vec::new(),
             }),
         )

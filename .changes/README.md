@@ -22,35 +22,31 @@ context.
 
 ## Upgrade classes
 
-Every pending fragment must set `custom.Upgrade` to one of four values, ordered
-from least to most disruptive:
+Set `custom.Upgrade` on every fragment. Classify the change against the
+previous release. The release headline uses the highest class present, in
+the order below from lowest to highest. Read all entries for the steps that
+apply to your deployment. A projection rebuild can accompany a migration.
 
-| Class | Meaning and operator impact | Rollback contract |
-| --- | --- | --- |
-| `compatible` | Old and new releases read and write the same stores and schemas. | Redeploy the previous release against the same store and schema. |
-| `additive-schema` | Only additive schema changes occur; old and new releases still read and write the same store and each other's rows. | Redeploy the previous release against the same store and schema. |
-| `projection-layout` | A projection store layout changes; that projection must be rebuilt from scratch in a clean path. | Name the affected projection (`wallet`, `explorer`, or `materialized-view`) and its rebuild or rollback steps in `body`. |
-| `canonical-layout` | The canonical store layout changes; the canonical store and dependent projections must be rebuilt from scratch in clean paths. | State the layout change and rebuild or rollback steps in `body`. |
+| Class | Upgrade and rollback |
+| --- | --- |
+| `compatible` | Both releases use the same schema and read and write each other's rows. Roll back by redeploying the previous binary. |
+| `additive-schema` | Apply the additive step. Both releases can read and write the expanded schema, so the previous binary can run against it. |
+| `store-migration` | Run `zinder migrate` to upgrade the canonical store. If the compatibility floor excludes the previous binary, restore the pre-migration generation or backup to roll back. |
+| `projection-rebuild` | The wallet projection or affected materialized views rebuild from canonical data. For rollback, use a matching projection or rebuild it with the previous release. |
+| `canonical-rebuild` | Build a new canonical store and dependent projections. Keep the previous stores or a matching backup for rollback. |
 
-Authoring and policy rules:
+For a storage change, name the affected engine or projection in `body`.
+Explain the upgrade steps, any downtime, and how to roll back. For
+`projection-rebuild`, the validator requires a projection name (`wallet`,
+`explorer`, or `materialized-view`) and rebuild or rollback guidance.
 
-- A change the previous release cannot read is never `compatible` or
-  `additive-schema`. Use `projection-layout` or `canonical-layout`.
-- Any fragment with `Upgrade: projection-layout` must name at least one affected
-  projection (`wallet`, `explorer`, or `materialized-view`) and state rebuild or
-  rollback guidance in `body`. `scripts/validate-changelog.sh` enforces this in
-  `fragments` and `pr` modes.
-- On single-volume `rocksdb` deployments, keeping the previous store path side by
-  side with the new store path is optional (requiring roughly double disk space
-  until the old path is removed); fallback rollback otherwise restores a
-  matching backup or snapshot or rebuilds from empty in a clean path.
-- **Waiver rule:** Checking `- [x] No release note required` on a pull request
-  counts as `compatible`. Never use the waiver for a change to any persisted
-  layout (canonical store, wallet projection, or Explorer materialized views) or
-  one-way store revision.
-- **Release derivation:** Release preparation derives one release-level upgrade
-  class as the highest-precedence class among pending fragments
-  (`compatible < additive-schema < projection-layout < canonical-layout`).
+If the previous release cannot read the new data, neither `compatible` nor
+`additive-schema` applies. The [1.x upgrade policy](../docs/adrs/0004-storage-and-deployment-topologies.md#decision)
+reserves `canonical-rebuild` for the move from 0.x to `1.0.0-beta.0` and
+major versions without a migration path.
+
+The waiver counts as `compatible`. Every storage change needs a fragment,
+even when both releases can use the same store.
 
 Run the local policy checks before opening the pull request:
 

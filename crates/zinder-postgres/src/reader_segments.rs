@@ -36,7 +36,8 @@ use zinder_segments::{
 use zinder_store::{
     ArtifactFamily, CompactBlockSpliceSelection, EncodedCompactBlockLink,
     EncodedCompactBlockOutput, EncodedCompactBlockPayload, EncodedCompactBlockRange,
-    EncodedCompactBlockRangeRequest, HeightOrder,
+    EncodedCompactBlockRangeRequest, HeightOrder, SettledSegmentIntegrity,
+    SettledShieldedFrameCheckMetrics,
 };
 
 use crate::PostgresStoreError;
@@ -343,12 +344,16 @@ impl SegmentIndexCache {
                     read_blob_range(blob_store, desc.shielded_content_key, total_len, idx_range)
                         .await?;
                 tokio::task::spawn_blocking(move || {
-                    let decoded = SettledShieldedSegmentIndex::decode_index_with_resident_pages(
-                        &header_bytes,
-                        &idx_bytes,
-                        &identity,
-                        total_len,
-                    )?;
+                    let mut decoded =
+                        SettledShieldedSegmentIndex::decode_index_with_resident_pages(
+                            &header_bytes,
+                            &idx_bytes,
+                            &identity,
+                            total_len,
+                        )?;
+                    decoded.set_frame_check_timer(Arc::new(SettledShieldedFrameCheckMetrics::new(
+                        SettledSegmentIntegrity::ResidentPages,
+                    )));
                     Ok::<_, zinder_segments::SettledShieldedSegmentError>(ResidentIndex {
                         decoded_bytes: decoded.compact_rows_heap_bytes(),
                         decoded,

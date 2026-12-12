@@ -190,6 +190,7 @@ impl NativeWalletEndpointCapabilities {
                 | capabilities::WALLET_READ_COMPACT_BLOCK_RANGE_V2
                 | capabilities::WALLET_READ_COMPACT_BLOCK_RANGE_V3
                 | capabilities::WALLET_READ_WIDE_COMPACT_BLOCK_RANGE_V1
+                | capabilities::WALLET_READ_VISIBLE_TIP_PIN_V1
                 | capabilities::WALLET_READ_COMPACT_NULLIFIER_RANGE_V1
                 | capabilities::WALLET_READ_COMPACT_BLOCK_IRONWOOD_V2
                 | capabilities::WALLET_READ_TREE_STATE_AT_HEIGHT_V2

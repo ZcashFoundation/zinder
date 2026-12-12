@@ -873,13 +873,10 @@ a reader and also requires the writer to attest the reader's upgrade schedule. I
 transparent balances, UTXOs, address history, transaction submission, and the
 recommended fee. Each forwarded read checks that the node holds, on its best
 chain, the tip of the reader the request captured. A broadcast checks the
-currently served reader instead, and returns `UNAVAILABLE` if the canonical
-fence or schedule revision changes during verification.
-Requests share evidence of broadcast support and agreement with the writer's
-schedule through the next block for up to one minute. A failed tip check, a
-new schedule revision, or a change to the upgrade active at the next block
-requires fresh discovery. If discovery fails, concurrent callers waiting for it
-return the refusal or a retryable error. The next request can retry immediately.
+currently served reader instead, and checks again when Zinder serves a new
+block during that check. [Served-tip checks](../reference/lightwalletd-compatibility.md#served-tip-checks)
+describes how long the schedule evidence is kept and when a broadcast is
+refused without being sent.
 
 Use the forwarded read contracts in
 [Lightwalletd compatibility](../reference/lightwalletd-compatibility.md#method-behavior)
@@ -1527,6 +1524,7 @@ wallet.read.compact_block_at_v2
 wallet.read.compact_block_range_v2
 wallet.read.compact_block_range_v3
 wallet.read.wide_compact_block_range_v1
+wallet.read.visible_tip_pin_v1
 wallet.read.compact_nullifier_range_v1
 wallet.read.standard_fee_v1
 wallet.address.transparent_balances_v2

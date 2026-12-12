@@ -26,7 +26,7 @@ use tonic::{
     Request, Response, Status,
     body::Body as TonicBody,
     codegen::{BoxFuture, Service, http},
-    server::{NamedService, ServerStreamingService},
+    server::{NamedService, ServerStreamingService, UnaryService},
     transport::{Identity, Server, ServerTlsConfig},
 };
 use tonic_types::ErrorDetails;
@@ -40,7 +40,7 @@ use zinder_proto::{
         ops::ErrorReason,
         wallet::{self, compact_blocks_in_range_chunk::Body as RangeChunk},
     },
-    wire::{chain_epoch_message, compact_block_message},
+    wire::{chain_epoch_message, chain_epoch_pin_message, compact_block_message},
 };
 use zinder_testkit::ChainFixture;
 
@@ -219,6 +219,31 @@ async fn read_retries_wait_for_positive_pushback_but_broadcast_has_one_attempt()
 }
 
 #[tokio::test]
+async fn served_view_change_reports_an_unsent_broadcast_without_resending_it() -> eyre::Result<()> {
+    let broadcasts = Arc::new(AtomicUsize::new(0));
+    let (index, server) = scripted_retry_endpoint(
+        RemoteClientOptions::default().with_read_retries(),
+        zinder_query::status_from_query_error(&zinder_query::QueryError::ServedViewChanged),
+        Arc::clone(&broadcasts),
+        usize::MAX,
+    )
+    .await?;
+    let reply = index
+        .broadcast_transaction(RawTransactionBytes::new([1]))
+        .await;
+    assert!(matches!(
+        reply,
+        Err(error) if error.reason() == Some(zinder_client::ErrorReason::ServedViewChanged)
+            && error.retry_policy() == RetryPolicy::RetryWithBackoff
+    ));
+    // The client never resends a broadcast itself; the reason tells the
+    // caller that nothing was sent, so resending is the caller's choice.
+    assert_eq!(broadcasts.load(Ordering::Relaxed), 1);
+    server.abort();
+    Ok(())
+}
+
+#[tokio::test]
 async fn read_retries_are_opt_in_and_stop_at_the_limit_or_pushback_refusal() -> eyre::Result<()> {
     // A `-1` pushback marks a refusal that fails until the deployment
     // changes, so it also reports that an operator must act.
@@ -347,7 +372,9 @@ async fn compact_range_retries_opening_but_surfaces_errors_after_a_block() -> ey
     );
 
     let range = BlockHeightRange::inclusive(first_block.height(), epoch.visible_tip_height);
-    let mut stream = index.compact_blocks_in_range(range, Some(epoch_id)).await?;
+    let mut stream = index
+        .compact_blocks_in_range(range, Some(epoch.pin()))
+        .await?;
     let (first_request, first_attempt) = attempts.try_recv()?;
     let (second_request, second_attempt) = attempts.try_recv()?;
     assert!(second_attempt.duration_since(first_attempt) >= Duration::from_millis(350));
@@ -356,7 +383,8 @@ async fn compact_range_retries_opening_but_surfaces_errors_after_a_block() -> ey
         wallet::CompactBlocksInRangeRequest {
             start_height: range.start.value(),
             end_height: range.end.value(),
-            at_epoch_id: Some(epoch_id.value()),
+            at_epoch_id: None,
+            at_visible_tip: Some(chain_epoch_pin_message(epoch.pin())),
             pool_types: Vec::new(),
         }
     );
@@ -408,6 +436,24 @@ impl Service<http::Request<TonicBody>> for ScriptedCompactRange {
     }
 
     fn call(&mut self, request: http::Request<TonicBody>) -> Self::Future {
+        struct ServerInfoMethod;
+
+        impl UnaryService<wallet::ServerInfoRequest> for ServerInfoMethod {
+            type Response = wallet::ServerInfoResponse;
+            type Future = BoxFuture<Response<Self::Response>, Status>;
+
+            fn call(&mut self, _request: Request<wallet::ServerInfoRequest>) -> Self::Future {
+                Box::pin(async move { Ok(Response::new(super::visible_tip_pin_server_info())) })
+            }
+        }
+
+        if request.uri().path() == "/zinder.v1.wallet.WalletQuery/ServerInfo" {
+            return Box::pin(async move {
+                Ok(tonic::server::Grpc::new(tonic_prost::ProstCodec::default())
+                    .unary(ServerInfoMethod, request)
+                    .await)
+            });
+        }
         let range_rpc = self.clone();
         Box::pin(async move {
             Ok(tonic::server::Grpc::new(tonic_prost::ProstCodec::default())

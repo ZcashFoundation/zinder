@@ -8,8 +8,9 @@ use zinder_core::{
 
 use thiserror::Error;
 
-use crate::canonical_store::served_tree_state::{
-    ServedFrontier, ServedFrontiers, framed_tree_size,
+use crate::canonical_store::{
+    served_tree_state::{ServedFrontier, ServedFrontiers, framed_tree_size},
+    tree_state_verification::StoredCheckpointFrontier,
 };
 
 pub(in crate::canonical_store) const BLOCK_HEADER_VALUE_LEN: usize = 184;
@@ -243,6 +244,20 @@ pub(in crate::canonical_store) fn decode_tree_state_checkpoint(
     let frontiers = CommitmentTreeFrontiers::from_validated_parts(sapling, orchard, ironwood)
         .map_err(|source| CanonicalFamilyValueDecodeError::MisplacedFrontier { source })?;
     Ok((block_time_seconds, frontiers))
+}
+
+/// Decodes the framing of one exact v1 tree-state checkpoint value, keeping
+/// each present frontier's stored root and `finalState` bytes for
+/// [`super::verify_stored_tree_state_checkpoint`] to validate.
+pub(in crate::canonical_store) fn decode_stored_tree_state_checkpoint(
+    encoded: &[u8],
+) -> Result<(u32, [Option<StoredCheckpointFrontier>; 3]), CanonicalFamilyValueDecodeError> {
+    decode_checkpoint_frontiers(encoded, |_, final_root, final_state_bytes| {
+        Ok(StoredCheckpointFrontier {
+            final_root,
+            final_state: final_state_bytes.to_vec(),
+        })
+    })
 }
 
 /// Decodes one exact v1 tree-state checkpoint value for serving.

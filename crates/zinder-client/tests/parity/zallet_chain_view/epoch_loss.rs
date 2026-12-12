@@ -123,7 +123,7 @@ async fn pinned_read_failures(
                     end_height: chain.first_tip()?.height,
                     max_entries: None,
                     from_cursor: None,
-                    at_epoch_id: None,
+                    at_epoch: None,
                 })
                 .await,
             )

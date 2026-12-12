@@ -842,17 +842,8 @@ pub fn resolve_ingest_config_from_raw(
         storage_data_dir.as_deref(),
     )?;
     let retention = resolve_retention(config.retention)?;
-    let mut tree_state_verification =
+    let tree_state_verification =
         resolve_tree_state_verification(config.ingest.tree_state_verification)?;
-    if storage_engine == StorageEngine::Postgres {
-        if config.ingest.tree_state_verification.enabled == Some(true) {
-            return Err(ConfigError::invalid(
-                "ingest.tree_state_verification.enabled is unsupported when storage.engine = \"postgres\"",
-            )
-            .into());
-        }
-        tree_state_verification.enabled = false;
-    }
     let ops_listen_addr = resolve_ops_listen_addr(config.ops)?;
     let allow_public_bind = resolve_allow_public_bind(SecuritySection {
         allow_public_bind: Some(
@@ -1405,7 +1396,7 @@ mod tests {
             loaded.construction_checkpoint_selection(),
             Some(TreeStateCheckpointSelection::EveryBlock),
         );
-        assert!(!loaded.tree_state_verification.enabled);
+        assert!(loaded.tree_state_verification.enabled);
         let expected_hashers = detected_logical_core_count().map_or(1, |cpus| cpus.get().min(8));
         assert_eq!(
             loaded

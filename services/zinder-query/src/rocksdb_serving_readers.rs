@@ -18,6 +18,7 @@ use std::{
 
 use async_trait::async_trait;
 use parking_lot::RwLock;
+use tokio::sync::OnceCell;
 use zinder_core::{
     BlockBlobArtifact, BlockFinalNoteCommitmentRoots, BlockHash, BlockHeaderArtifact, BlockHeight,
     BlockHeightRange, CanonicalBlockFacts, CanonicalHistoryBounds, ChainEpoch, ChainEpochId,
@@ -42,8 +43,8 @@ use zinder_wallet_rocksdb::{RocksDbWalletError, RocksDbWalletSecondary};
 
 use crate::{
     ArtifactKey, CanonicalReader, CanonicalReplayFactsStream, EncodedCompactBlockLookup,
-    IndexedTransaction, SpendStatusReadEnd, StorageReadError, WalletProjectionReader,
-    serving_readers::drives_blocking_read,
+    IndexedTransaction, QueryError, SpendStatusReadEnd, StorageReadError, WalletProjectionReader,
+    serving_readers::drives_blocking_read, tree_state_replay_limit::CachedTreeState,
 };
 
 /// A [`CanonicalReader`] over one admitted `RocksDB` canonical secondary.
@@ -51,10 +52,23 @@ use crate::{
 /// The reader shares the secondary, so its owner takes the secondary back,
 /// for example to catch it up for a later fence, only after every reader and
 /// every read in flight has released it.
+///
+/// The reader serves one fixed chain epoch, so it reads the newest tree-state
+/// checkpoint at or below that epoch's tip at most once and shares it with
+/// its clones.
 #[derive(Clone)]
 pub struct RocksDbCanonicalReader {
     secondary: Arc<RocksDbCanonicalSecondary>,
     chain_epoch: ChainEpoch,
+    generation: Arc<GenerationState>,
+}
+
+/// State one reader generation shares with its clones.
+#[derive(Default)]
+struct GenerationState {
+    latest_tree_state_checkpoint: OnceCell<Arc<CachedTreeState>>,
+    #[cfg(test)]
+    storage_reads: std::sync::atomic::AtomicUsize,
 }
 
 impl RocksDbCanonicalReader {
@@ -77,7 +91,38 @@ impl RocksDbCanonicalReader {
         Ok(Self {
             secondary,
             chain_epoch,
+            generation: Arc::default(),
         })
+    }
+
+    /// Returns the newest tree-state checkpoint at or below this reader's
+    /// visible tip, reading it on the first call only.
+    ///
+    /// A failed read is not kept, so a later call reads again.
+    pub(crate) async fn latest_tree_state_checkpoint(
+        &self,
+    ) -> Result<Arc<CachedTreeState>, QueryError> {
+        self.generation
+            .latest_tree_state_checkpoint
+            .get_or_try_init(|| async {
+                let checkpoint =
+                    crate::wallet_serving_query::canonical_latest_tree_state_checkpoint(
+                        self,
+                        self.chain_epoch.visible_tip_height,
+                    )
+                    .await?;
+                Ok(Arc::new(CachedTreeState::new(checkpoint)))
+            })
+            .await
+            .cloned()
+    }
+
+    /// Returns how many storage reads this reader generation has dispatched.
+    #[cfg(test)]
+    pub(crate) fn storage_reads_for_test(&self) -> usize {
+        self.generation
+            .storage_reads
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Returns the secondary this reader reads, for its owner's lifecycle
@@ -96,9 +141,11 @@ impl RocksDbCanonicalReader {
     /// Returns `self` while anything else shares the secondary.
     pub fn into_secondary(self) -> Result<RocksDbCanonicalSecondary, Self> {
         let chain_epoch = self.chain_epoch;
+        let generation = self.generation;
         Arc::try_unwrap(self.secondary).map_err(|secondary| Self {
             secondary,
             chain_epoch,
+            generation,
         })
     }
 
@@ -112,6 +159,10 @@ impl RocksDbCanonicalReader {
     where
         Output: Send + 'static,
     {
+        #[cfg(test)]
+        self.generation
+            .storage_reads
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let secondary = Arc::clone(&self.secondary);
         off_reactor(move || read(&secondary).map_err(canonical_read_error)).await
     }

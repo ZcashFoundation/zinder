@@ -44,11 +44,12 @@ use super::{
         cache::SettledSegmentReaderCache,
         layout::SettledSegmentIndexEntry,
         sealer::{cleanup_stale_staging_files, cleanup_unreferenced_segment_files},
-        snapshot::{snapshot_pinned_segments, verify_pinned_segments_into_cache},
+        snapshot::snapshot_pinned_segments,
         store_access::{
             SegmentStoreContext, read_all_settled_segment_entries, segment_modules_for_stored_set,
             sync_segments_manifest_from_db, verify_cold_segments_and_manifest,
         },
+        verification_record::verify_primary_segments_into_cache,
     },
     stored_set::{CANONICAL_DATA_COLUMN_FAMILIES, validate_exact_column_families},
 };
@@ -1326,7 +1327,13 @@ fn cleanup_primary_segments_and_build_cache(
     }
     cleanup_unreferenced_segment_files(store_path, &entries)?;
     let cache = SettledSegmentReaderCache::with_admitted_corpus(store_path, &entries)?;
-    verify_pinned_segments_into_cache(store_path, &entries, false, &cache)?;
+    let database_identity =
+        db.get_db_identity()
+            .map_err(|source| CanonicalStoreError::RocksDbOperation {
+                operation: "segment admission database identity read",
+                source,
+            })?;
+    verify_primary_segments_into_cache(store_path, &database_identity, &entries, &cache)?;
     let _ = sync_segments_manifest_from_db(db, network)?;
     Ok((entries, cache))
 }
@@ -1565,14 +1572,11 @@ pub(super) fn validate_open_store_control(
     let persisted_reorg_policy = persisted.effective_reorg_policy();
     match expectation.reorg_policy {
         ReorgPolicyAdmission::Exact(requested) if requested != persisted_reorg_policy => {
-            return Err(CanonicalStoreError::admission(
-                path,
-                format!(
-                    "persisted reorg window {} does not equal requested reorg window {}; configure the store's window, or restart the canonical writer with the larger window so it raises the store",
-                    persisted_reorg_policy.reorg_window_blocks(),
-                    requested.reorg_window_blocks()
-                ),
-            ));
+            return Err(CanonicalStoreError::ReorgWindowMismatch {
+                path: path.to_path_buf(),
+                persisted_window_blocks: persisted_reorg_policy.reorg_window_blocks(),
+                requested_window_blocks: requested.reorg_window_blocks(),
+            });
         }
         ReorgPolicyAdmission::RaiseTo(requested) if requested < persisted_reorg_policy => {
             return Err(reorg_policy_lowering_refused(

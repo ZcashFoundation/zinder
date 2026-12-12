@@ -65,7 +65,7 @@ pub use canonical_block_replay::{
 pub use canonical_history::{CanonicalHistoryBounds, CanonicalHistoryBoundsError};
 pub use chain_epoch::{
     ArtifactSchemaVersion, BlockHash, BlockHeight, BlockHeightRange, BlockHeightRangeIter,
-    ChainEpoch, ChainEpochId, ChainTipMetadata, Network, UnixTimestampMillis,
+    ChainEpoch, ChainEpochId, ChainEpochPin, ChainTipMetadata, Network, UnixTimestampMillis,
 };
 pub use chain_value_pools::{
     BlockValuePoolBalances, ChainValuePool, ChainValuePools, ChainValuePoolsAtTip, ValuePoolBalance,

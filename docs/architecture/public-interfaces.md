@@ -8,6 +8,25 @@ client can see. The values themselves live in reference pages:
 [capabilities](../reference/capabilities.md), and
 [error vocabulary](../reference/error-vocabulary.md).
 
+## Stability tiers at 1.0
+
+**Stable** interfaces preserve compatibility across 1.x releases. They include
+`zinder.v1.wallet`, `zinder.v1.ops`, lightwalletd compatibility on RocksDB and
+PostgreSQL, `wallet.*` capabilities, error reasons, the CLI (except `zinder dev`), configuration,
+`ZINDER_*` environment variables, and the published crates `zinder-core`,
+`zinder-proto`, and `zinder-client`. PostgreSQL supports the `light-wallet`
+preset at 1.0.
+
+Store upgradability is stable from `1.0.0-beta.0`. Physical layouts can
+change under the [forward upgrade policy](../adrs/0004-storage-and-deployment-topologies.md#decision).
+
+**Private** interfaces connect Zinder processes. These include
+`zinder.v1.ingest` and projector control (`ProjectorControl`). External
+clients must use the public APIs.
+
+**Experimental** interfaces can change during 1.x. These include
+`zinder.v1.explorer`, `explorer.*` capabilities, Cipherscan, and `zinder dev`.
+
 ## Core vocabulary
 
 Zinder keeps three kinds of state apart. Canonical state is the chain as
@@ -21,6 +40,7 @@ are optional explorer aggregates. Use `canonical`, `wallet projection`, and
 | Term | Plain meaning | Where it lives |
 | --- | --- | --- |
 | `ChainEpoch` | One immutable snapshot of the visible best chain. Its id starts at 1 and grows by one with each durable canonical commit, so epoch ids and chain-event sequences share one identity space. | `zinder-core` |
+| `ChainEpochPin` | Names a chain epoch by its visible tip height and hash, so every reader of the network resolves it to the same chain. Native requests send it as `at_visible_tip`. The numeric epoch id names an epoch only within one canonical store. | `zinder-core` |
 | `visible_tip` | The best block in a chain epoch. | `ChainEpoch` |
 | `settled_tip` | The highest block buried at least `reorg_window_blocks` deep. | `ChainEpoch` |
 | `artifact_schema_version` | The durable artifact schema version of the serving binary, the version of the contract for compact blocks and scan data. It equals `schema_version` in `WalletServerInfo`; it is not the store layout version. Every served epoch carries it, including the first-seen epoch of a mempool entry. | `ChainEpoch` |
@@ -44,8 +64,8 @@ the on-disk persistence schema independently (`CANONICAL_STORE_SCHEMA_VERSION = 
 The canonical replay format (`CanonicalBlockReplayFormatVersion`, currently 3)
 and the facts digest (`CanonicalBlockFactsDigestVersion`, currently 3) have
 their own versions.
-Schema cutovers require fresh canonical, wallet, and materialized-view stores;
-state bundles and recovery archives must be captured again from the rebuilt stores.
+In 0.x, schema cutovers require fresh canonical, wallet, and materialized-view
+stores. Capture state bundles and recovery archives again after rebuilding.
 
 ### Serving
 

@@ -12,23 +12,110 @@ Each stored chain lookup answers from exactly one epoch. A unary response carrie
 
 To make several reads agree, pin them to one epoch:
 
-1. Make the first read without `at_epoch_id`. The server answers from the current epoch.
-2. Copy `chain_view.chain_epoch.id` from that response.
-3. Send it as `at_epoch_id` on every later read in the same workflow.
+1. Make the first read without a pin. The server answers from the current epoch.
+2. Copy `chain_view.chain_epoch.visible_tip` from that response.
+3. Send it as `at_visible_tip` on every later read in the same workflow.
 
-A pinned read answers from that epoch or fails. It never answers from a newer chain instead.
+A pinned read answers from an epoch with exactly that visible tip height and hash, or fails with `CHAIN_EPOCH_PIN_UNAVAILABLE`. It never answers from a newer chain instead. A block hash commits to every block below it, so the pin names the same chain on every reader: a read that a load balancer sends to another replica, or that reaches a rebuilt store, answers from the same chain or fails. Servers that accept this pin advertise `wallet.read.visible_tip_pin_v1`. A server without it ignores `at_visible_tip` and answers unpinned, so `zinder-client` sends a pinned read, including each retry, only to a server that advertises the capability and otherwise fails with `IndexerError::FailedPrecondition`. A `ChainSnapshot` pins its reads this way.
+
+The older `at_epoch_id` pin takes `chain_view.chain_epoch.chain_epoch_id`. That id counts epochs within one canonical store: every store numbers its first epoch 1 and adds one per commit, so another store, or the same store after a rebuild, can give the same id to a different chain. Use `at_epoch_id` only with one reader that shares its stores. A request that sends both pins reads the epoch its id names, if that epoch is current or retained and has the pinned visible tip, and otherwise fails with `CHAIN_EPOCH_PIN_UNAVAILABLE`. A reorg can restore an earlier visible tip in a newer epoch, and a request with only `at_visible_tip` then reads the newest epoch with that tip. On this page, a method's `at_epoch_id` parameter stands for either pin.
+
+The response reports the answering reader's epoch, including its own `chain_epoch_id` and settled tip. A reader configured with a different `reorg_window_blocks` reports a different settled tip for the same visible tip. `zinder-client` accepts that difference and keeps the lowest settled tip it saw for a pinned range: a `ChainSnapshot` range and `sync_compact_blocks` checkpoints and settlement cutoffs never report a settled tip above the one any answering reader reported. Two settled tips at the same height with different hashes cannot both be ancestors of the pinned visible tip, so the client rejects that response as malformed.
 
 The settled tip is the height at or below which ingest never replaces a block. The gap between the visible and settled tips is the reorg window, reported as `reorg_window_blocks` in `ServerInfo` (1,000 blocks by default). Wallets scan to the visible tip and use the settled tip for decisions that must not be reversed.
 
 ### How long an epoch stays readable
 
-A replaced epoch that a response exposed stays readable for the [configured epoch-pin retention window](../reference/configuration.md#environment-variables) after replacement. An epoch that no response exposed has nothing to pin, so the server releases it as soon as a newer one replaces it. `GetLatestBlock` and `GetLightdInfo` on the compatibility listener expose no epoch, so polling them never extends retention. A workflow that finishes within that window completes across new blocks. After it, a pinned read fails with `FAILED_PRECONDITION` and `CHAIN_EPOCH_PIN_UNAVAILABLE`. The client takes a new snapshot and restarts the whole workflow, not only the failed read. `zinder-client` reports this as `IndexerError::ChainEpochPinUnavailable` with `RetryPolicy::RefreshChainEpoch`.
+A replaced epoch that a response exposed stays readable for the [configured epoch-pin retention window](../reference/configuration.md#environment-variables) after replacement. An epoch that no response exposed has nothing to pin, so the server releases it as soon as a newer one replaces it. `GetLatestBlock` and `GetLightdInfo` on the compatibility listener expose no epoch, so polling them never extends retention. No other compatibility response exposes one either, so a wallet-serving compatibility reader keeps a replaced epoch only while a request that captured it still reads by it, and never longer than 60 seconds. A workflow that finishes within that window completes across new blocks. After it, a pinned read fails with `FAILED_PRECONDITION` and `CHAIN_EPOCH_PIN_UNAVAILABLE`. The client takes a new snapshot and restarts the whole workflow, not only the failed read. `zinder-client` reports this as `IndexerError::ChainEpochPinUnavailable` with `RetryPolicy::RefreshChainEpoch`.
 
 A retained epoch still answers after a reorg replaces its blocks, because a pin promises that epoch's view, not the current best chain.
 
+A server that has not yet published the pinned epoch, or no longer retains it, refuses the pin with `CHAIN_EPOCH_PIN_UNAVAILABLE`. A visible-tip pin can move between servers backed by different stores, because each server checks the tip itself.
+
+### Reads at one height during a reorg
+
+Reads pinned to one epoch describe one chain. `BlockHeaderBySelector`, `CompactBlock`, and `TreeStateAtHeight` at the same height and epoch return the same block hash, and the tree state is the one after that block. The example below follows one client through a reorg that replaces height 6. The responses come from the test `a_pinned_epoch_keeps_one_snapshot_through_a_reorg_until_its_pin_is_released`, which uses a synthetic Regtest chain, so the hashes repeat a pattern. Protobuf messages are shown as JSON, `payload_bytes` is shown decoded, and `finalState` values are shortened.
+
+The client first reads the tree state at height 6 without a pin:
+
+```json
+{
+  "chain_view": {
+    "chain_epoch": {
+      "chain_epoch_id": 1,
+      "network_name": "zcash-regtest",
+      "artifact_schema_version": 1,
+      "created_at_millis": 1774668408000,
+      "visible_tip": { "height": 8, "hash": "c8cdbbf1c8cdbbf1c8cdbbf1c8cdbbf1c8cdbbf1c8cdbbf1c8cdbbf1c8cdbbf1" },
+      "settled_tip": { "height": 4, "hash": "e4e6dd78e4e6dd78e4e6dd78e4e6dd78e4e6dd78e4e6dd78e4e6dd78e4e6dd78" },
+      "sapling_commitment_tree_size": 9,
+      "orchard_commitment_tree_size": 6,
+      "ironwood_commitment_tree_size": 3
+    }
+  },
+  "height": 6,
+  "block_hash": "56da4cb556da4cb556da4cb556da4cb556da4cb556da4cb556da4cb556da4cb5",
+  "payload_bytes": {
+    "sapling": { "commitments": { "finalState": "011715609d0001…" } },
+    "orchard": { "commitments": { "finalState": "0178dde6e40102…" } },
+    "ironwood": { "commitments": { "finalState": "01daa66d2b0003…" } }
+  },
+  "block_time_seconds": 1774668406
+}
+```
+
+It then sends `at_epoch_id: 1` to `BlockHeaderBySelector` and `CompactBlock` for height 6. Both responses carry the same `chain_view`. The header's `block_id` and the compact block name height 6 with hash `56da4cb5…`, the same hash as the tree state.
+
+Ingest now replaces heights 6 through 8 and publishes epoch 2. An unpinned read at height 6 answers from the new chain. This excerpt shows only the epoch, tips, and block identity:
+
+```json
+{
+  "chain_view": {
+    "chain_epoch": {
+      "chain_epoch_id": 2,
+      "visible_tip": { "height": 8, "hash": "c9cdbbf1c9cdbbf1c9cdbbf1c9cdbbf1c9cdbbf1c9cdbbf1c9cdbbf1c9cdbbf1" },
+      "settled_tip": { "height": 4, "hash": "e4e6dd78e4e6dd78e4e6dd78e4e6dd78e4e6dd78e4e6dd78e4e6dd78e4e6dd78" }
+    }
+  },
+  "height": 6,
+  "block_hash": "57da4cb557da4cb557da4cb557da4cb557da4cb557da4cb557da4cb557da4cb5"
+}
+```
+
+The same three reads with `at_epoch_id: 1` still return exactly the responses they returned before the reorg, while epoch 1 is retained. After the retention window, the pinned read fails:
+
+```json
+{
+  "code": "FAILED_PRECONDITION",
+  "message": "chain-epoch pin is unavailable: ChainEpochId(1)",
+  "details": [
+    {
+      "@type": "type.googleapis.com/google.rpc.ErrorInfo",
+      "reason": "CHAIN_EPOCH_PIN_UNAVAILABLE",
+      "domain": "zinder.dev",
+      "metadata": {}
+    },
+    {
+      "@type": "type.googleapis.com/google.rpc.PreconditionFailure",
+      "violations": [
+        {
+          "type": "CHAIN_EPOCH_PIN_UNAVAILABLE",
+          "subject": "chain_epoch:1",
+          "description": "requested chain epoch is not retained"
+        }
+      ]
+    }
+  ]
+}
+```
+
+An id the server never served fails the same way. A `CompactBlocksInRange` stream that ends with this reason also carries the settled tip in its metadata, as [Error vocabulary](../reference/error-vocabulary.md) describes.
+
+The server is trusted for this consistency. A client can still check what the responses show: compare `height` and `block_hash` across the reads, link each block to its parent through `previous_block_hash`, and keep reads that must agree under one `chain_epoch_id`. `BlockHeaderBySelector` does not yet return consensus header bytes, and no method returns inclusion proofs, so a light client cannot check a tree state against consensus headers through this API. [Issue #705](https://github.com/ZcashFoundation/zinder/issues/705) tracks both. Lightwalletd-protocol clients have no epoch to pin; [Lightwalletd compatibility](../reference/lightwalletd-compatibility.md#gettreestate-and-getlatesttreestate) describes how they bind a tree state to a block.
+
 `TransparentAddressUnspentOutputs`, `TransparentAddressesUnspentOutputs`, `CompactNullifiersInRange`, and `FullBlocksInRange` hold their epoch across many storage reads. If one of these streams is still running 30 seconds after its epoch leaves retention, the server ends it with `CHAIN_EPOCH_PIN_UNAVAILABLE` after the items it already sent. Those items are not a complete answer. Discard them and read again at a newer epoch, or for a nullifier range [resume it](#resume-a-range-on-one-branch). `CompactBlocksInRange` holds no epoch between its reads, so retention never ends it; [Compact blocks](#compact-blocks) describes how it stays on its header epoch. Every other read is one bounded storage read and finishes on its own.
 
-A reader keeps at most three replaced epochs open. While retained epochs and slow streams hold all of them, it postpones publishing new blocks. After the last retained epoch expires, streams have up to 30 seconds to release their read views. All generations share the configured block cache for each store. The [storage backend](storage-backend.md#how-readers-pin-a-consistent-view) describes the per-generation memory. A burst of blocks that no workflow reads by epoch does not wait on retention.
+A reader keeps at most three replaced epochs open. While retained epochs and slow streams hold all of them, it postpones publishing new blocks. After the last retained epoch expires, streams have up to 30 seconds to release their read views. All generations share the configured block cache for each store. The [storage backend](storage-backend.md#how-readers-pin-a-consistent-view) describes the per-generation memory. A burst of blocks that no workflow reads by epoch does not wait on retention, and on a compatibility reader only requests still running when a block arrives can postpone it.
 
 ## Wallet projection construction
 
@@ -135,7 +222,7 @@ every 100 blocks and at the build tip. Live following stores one per block.
 The RocksDB background pass fills missing settled checkpoints according to
 the selected policy. See [Chain ingestion](chain-ingestion.md#tree-state-densification).
 
-A height with a checkpoint is read directly: the stored frontier bytes are served as written, with only their framing checked, no hashing, and the stored roots left unread. Every checkpoint is validated when it is written: each frontier is a canonical encoding, derives its stored root, and belongs to the pool it is stored for. The bytes and root cannot show that last binding on their own, because every empty tree encodes as the same bytes and Orchard and Ironwood trees share a hash function. RocksDB block checksums detect corruption at rest, and ingest checks every settled row again in the background, as [Chain ingestion](chain-ingestion.md#tree-state-verification) describes. PostgreSQL exact reads rely on write-time validation and database page checksums when enabled. The background tree-state verification pass is disabled on PostgreSQL. Any other height is rebuilt from the nearest checkpoint below it and the stored compact blocks in between, which replays at most 99 blocks. A rebuild parses that seed checkpoint in full and re-derives its roots before it appends to it.
+A height with a checkpoint is read directly: the stored frontier bytes are served as written, with only their framing checked, no hashing, and the stored roots left unread. Every checkpoint is validated when it is written: each frontier is a canonical encoding, derives its stored root, and belongs to the pool it is stored for. The bytes and root cannot show that last binding on their own, because every empty tree encodes as the same bytes and Orchard and Ironwood trees share a hash function. RocksDB block checksums, and PostgreSQL page checksums when the cluster enables them, detect corruption at rest. On both engines, ingest checks every settled row again in the background, as [Chain ingestion](chain-ingestion.md#tree-state-verification) describes. Any other height is rebuilt from the nearest checkpoint below it and the stored compact blocks in between, which replays at most 99 blocks. A rebuild parses that seed checkpoint in full and re-derives its roots before it appends to it.
 
 Two reads that replay the same number of blocks can use different amounts of CPU. Each shielded note commitment updates its pool's Merkle tree, so blocks with more commitments take more hashing. Before serving the result, the reader decodes each canonical frontier and compares its position, leaf, and other frontier nodes with the tree it just rebuilt. Wallet responses carry only the frontier bytes, so this check requires no final root computation. Concurrent requests for the same height on one reader generation can share this work, including verification of the seed checkpoint. A replacement reader rebuilds against its own storage. The reader can also reuse up to 1,024 settled answers within an 8 MiB budget via a settled-chain LRU cache that survives tip appends with one canonical header check on settled-tip advance and resets on forks, schedule revisions, or retention changes.
 
@@ -182,7 +269,7 @@ A single rebuild in dense history can exceed the default 2-second wait. Retry a 
 - `mined`: block height, hash, and position; `chain_context` with the consensus branch id, block time, and confirmations computed against the answering epoch's visible tip; and `raw_transaction_bytes`. The server reads retained full blocks or retrieves the exact bytes from the verified cold-byte source and checks them against the indexed digest. A located body the cold-byte source does not return fails the lookup with `TRANSACTION_BODY_UNAVAILABLE`. `wallet.read.transaction_bytes_v2` says every body is available now; see [Capabilities](../reference/capabilities.md#wallet-capabilities).
 - `in_mempool`: the live `MempoolEntry`, including raw bytes. The [opaque-entry rules](#opaque-mempool-entries) describe when decoded facts are available.
 
-Without `at_epoch_id`, the server reads the canonical chain first. On a miss, it asks the writer's live mempool through ingest control, with a 15-second timeout. With `at_epoch_id`, the lookup locates the transaction in that epoch's canonical chain and skips the mempool. To learn whether a transaction is pending, make an unpinned lookup.
+Without an epoch pin, the server reads the canonical chain first. On a miss, it asks the writer's live mempool through ingest control, with a 15-second timeout. With a pin, the lookup locates the transaction in that epoch's canonical chain and skips the mempool. To learn whether a transaction is pending, make an unpinned lookup.
 
 A caller that needs only where a transaction is, such as a wallet asking whether a payment is mined, sets `status_only` on the request. The `mined` arm then carries the block location and `chain_context` without `raw_transaction_bytes`, the server never reads the body, and a located transaction is never answered with `TRANSACTION_BODY_UNAVAILABLE`, even on a store that follows a pruned node. Pinning, the mempool fall-through, and absence work as without it. Servers advertise `wallet.read.transaction_status_v1` from contract revision 19. A server without it ignores the field and reads the body, so `zinder-client`'s `transaction_status` checks the capability first and refuses with `FailedPrecondition` when it is missing. It also rejects a status-only answer that carries `raw_transaction_bytes` with `IndexerError::MalformedResponse`, because such a server ignored the selector or read the body. A request without `status_only` answers exactly as before.
 
@@ -194,7 +281,7 @@ A caller that needs only where a transaction is, such as a wallet asking whether
 - the store retains complete history from height 1;
 - for an unpinned lookup, the writer's mempool, answering at the same epoch, has no record either.
 
-`ErrorInfo.metadata` carries `chain_epoch_id`, `first_covered_height` (always `1`), `visible_tip_height`, and `covers_mempool`. The genesis coinbase at height 0 is never indexed and reads as absent. The mempool half of an unpinned absence is best effort around block boundaries; the canonical half is exact. [ADR-0018](../adrs/0018-transaction-facts-status-and-broadcast.md) records why.
+`ErrorInfo.metadata` carries `chain_epoch_id`, `first_covered_height` (always `1`), `visible_tip_height`, `visible_tip_hash`, and `covers_mempool`. The genesis coinbase at height 0 is never indexed and reads as absent. The mempool half of an unpinned absence is best effort around block boundaries; the canonical half is exact. [ADR-0018](../adrs/0018-transaction-facts-status-and-broadcast.md) records why.
 
 Every other miss is an error. Treat none of these as "the transaction does not exist":
 
@@ -309,7 +396,7 @@ index to order one height at a time for [height-complete pages](../reference/lig
 - Only the last item of a page carries a cursor. It is non-empty when more entries may follow. Pass it as `from_cursor` to read the next page.
 - If the connection drops mid-page, request the page again from its start.
 - A cursor resumes on the epoch that issued it. Once that epoch is released, the next page fails with `CHAIN_EPOCH_PIN_UNAVAILABLE`. Restart the history from its first page.
-- The request has no `at_epoch_id`. `zinder-client` checks the header epoch against its snapshot instead and reports a mismatch as `ChainEpochPinUnavailable`.
+- The request has no epoch pin. `zinder-client` checks the header epoch against its snapshot instead and reports a mismatch as `ChainEpochPinUnavailable`.
 
 History is in ascending order. For newest-first address history, use `ExplorerQuery.TransparentAddressActivity`.
 

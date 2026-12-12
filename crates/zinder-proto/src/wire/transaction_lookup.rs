@@ -15,7 +15,9 @@ use thiserror::Error;
 use tonic::{Code, Status};
 #[cfg(feature = "grpc")]
 use tonic_types::{ErrorDetails, StatusExt as _};
-use zinder_core::{BlockHeight, ChainEpoch, ChainEpochId};
+#[cfg(feature = "grpc")]
+use zinder_core::wire::{decode_rpc_block_hash_hex, encode_rpc_block_hash_hex};
+use zinder_core::{BlockHash, BlockHeight, ChainEpoch, ChainEpochId, ChainEpochPin};
 
 #[cfg(feature = "grpc")]
 use crate::error_policy::{ZINDER_ERROR_DOMAIN, status_with_reason_and_metadata};
@@ -26,6 +28,9 @@ use crate::v1::ops::ErrorReason;
 pub const TRANSACTION_ABSENCE_CHAIN_EPOCH_ID_KEY: &str = "chain_epoch_id";
 /// `TRANSACTION_NOT_FOUND` metadata key naming that epoch's visible tip height.
 pub const TRANSACTION_ABSENCE_VISIBLE_TIP_HEIGHT_KEY: &str = "visible_tip_height";
+/// `TRANSACTION_NOT_FOUND` metadata key naming that epoch's visible tip hash
+/// in RPC byte order.
+pub const TRANSACTION_ABSENCE_VISIBLE_TIP_HASH_KEY: &str = "visible_tip_hash";
 /// `TRANSACTION_NOT_FOUND` metadata key naming the first height the search covered.
 pub const TRANSACTION_ABSENCE_FIRST_COVERED_HEIGHT_KEY: &str = "first_covered_height";
 /// `TRANSACTION_NOT_FOUND` metadata key stating whether the live mempool was searched.
@@ -48,6 +53,8 @@ pub struct TransactionAbsence {
     pub first_covered_height: BlockHeight,
     /// Visible tip height of that epoch; the searched canonical range ends here.
     pub visible_tip_height: BlockHeight,
+    /// Visible tip hash of that epoch.
+    pub visible_tip_hash: BlockHash,
     /// Whether the writer's live mempool at the same epoch was searched too.
     pub covers_mempool: bool,
 }
@@ -61,8 +68,15 @@ impl TransactionAbsence {
             chain_epoch_id: chain_epoch.id,
             first_covered_height: BlockHeight::new(1),
             visible_tip_height: chain_epoch.visible_tip_height,
+            visible_tip_hash: chain_epoch.visible_tip_hash,
             covers_mempool,
         }
+    }
+
+    /// Returns the pin that names the searched epoch on any reader.
+    #[must_use]
+    pub const fn pin(&self) -> ChainEpochPin {
+        ChainEpochPin::new(self.visible_tip_height, self.visible_tip_hash)
     }
 
     /// Encodes this verdict as a `NOT_FOUND` status with reason
@@ -86,6 +100,10 @@ impl TransactionAbsence {
                 (
                     TRANSACTION_ABSENCE_VISIBLE_TIP_HEIGHT_KEY.to_owned(),
                     self.visible_tip_height.value().to_string(),
+                ),
+                (
+                    TRANSACTION_ABSENCE_VISIBLE_TIP_HASH_KEY.to_owned(),
+                    encode_rpc_block_hash_hex(self.visible_tip_hash),
                 ),
                 (
                     TRANSACTION_ABSENCE_COVERS_MEMPOOL_KEY.to_owned(),
@@ -125,11 +143,24 @@ impl TransactionAbsence {
             parse_metadata(&metadata, TRANSACTION_ABSENCE_FIRST_COVERED_HEIGHT_KEY)?;
         let visible_tip_height =
             parse_metadata(&metadata, TRANSACTION_ABSENCE_VISIBLE_TIP_HEIGHT_KEY)?;
+        let visible_tip_hash = metadata
+            .get(TRANSACTION_ABSENCE_VISIBLE_TIP_HASH_KEY)
+            .ok_or(TransactionLookupMetadataError::MissingKey {
+                key: TRANSACTION_ABSENCE_VISIBLE_TIP_HASH_KEY,
+            })
+            .and_then(|encoded| {
+                decode_rpc_block_hash_hex(encoded).map_err(|_| {
+                    TransactionLookupMetadataError::MalformedValue {
+                        key: TRANSACTION_ABSENCE_VISIBLE_TIP_HASH_KEY,
+                    }
+                })
+            })?;
         let covers_mempool = parse_metadata(&metadata, TRANSACTION_ABSENCE_COVERS_MEMPOOL_KEY)?;
         Ok(Some(Self {
             chain_epoch_id: ChainEpochId::new(chain_epoch_id),
             first_covered_height: BlockHeight::new(first_covered_height),
             visible_tip_height: BlockHeight::new(visible_tip_height),
+            visible_tip_hash,
             covers_mempool,
         }))
     }

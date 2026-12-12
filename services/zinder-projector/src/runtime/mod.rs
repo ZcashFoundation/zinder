@@ -23,10 +23,10 @@ use zinder_core::{
 use zinder_proto::v1::ingest::{CreateStateBundleCaptureRequest, CreateStateBundleCaptureResponse};
 use zinder_runtime::{
     CanonicalFenceConvergence, CanonicalFenceConvergenceError, CanonicalFenceConvergencePolicy,
-    CanonicalFenceLag, CanonicalFenceProbe, CanonicalFenceRelation, MergedConfig,
-    OpsHealthcheckArgs, OpsServer, OpsServerError, Readiness, ReadinessState, RoleCommand,
-    RoleProcess, RuntimeService, StartupPhase, StartupPhaseGuard, cancel_on_terminating_signal,
-    classify_canonical_writer_fence, compare_canonical_writer_fences,
+    CanonicalFenceLag, CanonicalFenceProbe, CanonicalFenceRelation, ChainTipVisibilityStage,
+    MergedConfig, OpsHealthcheckArgs, OpsServer, OpsServerError, Readiness, ReadinessState,
+    RoleCommand, RoleProcess, RuntimeService, StartupPhase, StartupPhaseGuard,
+    cancel_on_terminating_signal, classify_canonical_writer_fence, compare_canonical_writer_fences,
     converge_on_canonical_writer_fence, expected_writer_fence, install_metrics_recorder,
     run_role_process, spawn_ops_endpoint, writer_attests_network_upgrade_schedule,
 };
@@ -75,6 +75,9 @@ const CANONICAL_CONTROL_EVENT_PAGE_EVENTS: u32 = 1_024;
 const CANONICAL_CONTROL_EVENT_PAGE_EVENTS_USIZE: usize =
     CANONICAL_CONTROL_EVENT_PAGE_EVENTS as usize;
 const FOLLOW_POLL_INTERVAL: Duration = Duration::from_millis(250);
+/// How long the projector waits before it opens its canonical secondary
+/// again while the writer has yet to raise the store's reorg window.
+const REORG_WINDOW_RAISE_RETRY_INTERVAL: Duration = Duration::from_millis(250);
 
 /// Command-line interface for the `zinder-projector` runtime.
 #[derive(Debug, Parser)]
@@ -318,7 +321,7 @@ async fn project_wallet(
         ))
     })?;
     *active_phase = Some(StartupPhase::OpenStorage.start());
-    let Some(canonical) = open_canonical_secondary(config, reorg_policy, &cancel)? else {
+    let Some(canonical) = open_raised_canonical(config, reorg_policy, &cancel).await? else {
         return Ok(());
     };
     complete_pending_phase(active_phase);
@@ -448,6 +451,12 @@ async fn construct_wallet(
         row_count = wallet_row_count(report.row_counts),
         projection_digest = %display_digest(&report.projection_digest.as_bytes()),
         build_seconds = report.phase_durations.total.as_secs_f64(),
+        outpoint_sort_peak_temporary_file_bytes = report.outpoint_sort.peak_temporary_file_bytes,
+        address_index_sort_peak_temporary_file_bytes =
+            report.address_index_sort.peak_temporary_file_bytes,
+        address_transaction_sort_peak_temporary_file_bytes =
+            report.address_transaction_sort.peak_temporary_file_bytes,
+        peak_temporary_file_bytes = report.peak_temporary_file_bytes(),
         "wallet projection constructed, cold-validated, and entering continuous following"
     );
     Ok(Some((canonical, wallet)))
@@ -485,6 +494,7 @@ async fn run_continuous_wallet_following(
             .height
             .value(),
     );
+    let visibility = ChainTipVisibilityStage::ProjectorApplied.observe_from_now();
     loop {
         control.require_running(&cancel)?;
         if cancel.is_cancelled() {
@@ -574,7 +584,12 @@ async fn run_continuous_wallet_following(
         )
         .await?
         {
-            WalletTransitionOutcome::Applied(source) => {
+            WalletTransitionOutcome::Applied(applied) => {
+                let source = applied.source;
+                visibility.observe_commit(
+                    source.source_position().chain_epoch_id,
+                    applied.committed_at,
+                );
                 clear_parked_retention_lease_after_advance(
                     &mut canonical_control,
                     &mut parked_lease,
@@ -929,7 +944,7 @@ fn raise_wallet_reorg_depth(
 
 #[derive(Debug)]
 enum WalletTransitionOutcome {
-    Applied(WalletCanonicalSourceIdentity),
+    Applied(AppliedWalletTransition),
     Cancelled,
     Reconverge,
     Refused(Box<RefusedTransition>),
@@ -937,10 +952,10 @@ enum WalletTransitionOutcome {
 
 fn wallet_transition_outcome(
     transition: &NextWalletTransition,
-    outcome: Result<Option<WalletCanonicalSourceIdentity>, ProjectorError>,
+    outcome: Result<Option<AppliedWalletTransition>, ProjectorError>,
 ) -> Result<WalletTransitionOutcome, ProjectorError> {
     match outcome {
-        Ok(Some(source)) => Ok(WalletTransitionOutcome::Applied(source)),
+        Ok(Some(applied)) => Ok(WalletTransitionOutcome::Applied(applied)),
         Ok(None) => Ok(WalletTransitionOutcome::Cancelled),
         Err(ProjectorError::WalletTransitionLogicalByteLimit {
             limit_bytes,
@@ -1070,6 +1085,16 @@ fn secondary_slot_empty() -> ProjectorError {
 }
 
 struct CanonicalSecondarySlot(Option<RocksDbCanonicalSecondary>);
+
+/// A wallet transition the projector applied and verified.
+#[derive(Clone, Copy, Debug)]
+struct AppliedWalletTransition {
+    /// The canonical source the wallet reached.
+    source: WalletCanonicalSourceIdentity,
+    /// When the writer created the epoch the wallet reached, as the apply
+    /// already read it to find the resulting settled tip.
+    committed_at: UnixTimestampMillis,
+}
 
 impl CanonicalSecondarySlot {
     fn get(&self) -> Result<&RocksDbCanonicalSecondary, ProjectorError> {
@@ -1211,9 +1236,10 @@ fn apply_next_wallet_transition(
     supported_reorg_depth: u32,
     max_logical_bytes: std::num::NonZeroU64,
     cancel: &CancellationToken,
-) -> Result<Option<WalletCanonicalSourceIdentity>, ProjectorError> {
+) -> Result<Option<AppliedWalletTransition>, ProjectorError> {
     let transition_fence = transition.resulting_fence();
-    let resulting_settled_tip = settled_tip_for_transition(canonical, transition)?;
+    let (resulting_settled_tip, committed_at) =
+        resulting_epoch_for_transition(canonical, transition)?;
     let expected_result =
         wallet_source_identity_from_fence(transition_fence, resulting_settled_tip);
     let transition_result = match transition {
@@ -1285,13 +1311,17 @@ fn apply_next_wallet_transition(
         sequence_digest = ?observed.source_sequence_digest().as_bytes(),
         "applied and verified the following wallet fence"
     );
-    Ok(Some(observed))
+    Ok(Some(AppliedWalletTransition {
+        source: observed,
+        committed_at,
+    }))
 }
 
-fn settled_tip_for_transition(
+/// The settled tip and creation time of the epoch a transition results in.
+fn resulting_epoch_for_transition(
     canonical: &RocksDbCanonicalSecondary,
     transition: &NextWalletTransition,
-) -> Result<BlockId, ProjectorError> {
+) -> Result<(BlockId, UnixTimestampMillis), ProjectorError> {
     let event =
         match transition {
             NextWalletTransition::ApplyOne(event) => *event,
@@ -1302,7 +1332,11 @@ fn settled_tip_for_transition(
                     reason: "collapsed reconciliation has no final retained event",
                 })?,
         };
-    settled_tip_for_event(canonical, event)
+    let epoch = canonical.chain_epoch_at(event.resulting_epoch_id())?;
+    Ok((
+        BlockId::new(epoch.settled_tip_height, epoch.settled_tip_hash),
+        epoch.created_at,
+    ))
 }
 
 async fn wait_for_follow_poll(cancel: &CancellationToken) -> bool {
@@ -1340,6 +1374,75 @@ impl WriterFence {
             Self::Trailing {
                 writer_tip_height, ..
             } => *writer_tip_height,
+        }
+    }
+}
+
+/// Opens the canonical secondary, waiting out a writer that has yet to raise
+/// the store's reorg window.
+///
+/// `zinder serve` starts the projector once the writer's control port
+/// accepts connections, which is before the writer has reopened its store. A
+/// writer restarted with a larger window raises the store's window at the end
+/// of that reopen and answers writer status only afterwards. A refusal that
+/// the raise resolves therefore retries until the writer first answers, and a
+/// refusal after that answer is final, like every other failure. Returns
+/// `None` when `cancel` fires first.
+async fn open_raised_canonical(
+    config: &config::ProjectorConfig,
+    reorg_policy: CanonicalReorgPolicy,
+    cancel: &CancellationToken,
+) -> Result<Option<RocksDbCanonicalSecondary>, ProjectorError> {
+    let mut writer_control = None;
+    let mut writer_answered = false;
+    loop {
+        let refusal = match open_canonical_secondary(config, reorg_policy, cancel) {
+            Err(error)
+                if !writer_answered
+                    && matches!(
+                        &error,
+                        ProjectorError::CanonicalSecondaryOpen { source, .. }
+                            if source.awaits_reorg_window_raise()
+                    ) =>
+            {
+                error
+            }
+            outcome => return outcome,
+        };
+        let control = if let Some(control) = &mut writer_control {
+            control
+        } else {
+            tracing::info!(
+                target: "zinder::projector",
+                event = "projector_waiting_for_reorg_window_raise",
+                error = %refusal,
+                "canonical store has not been raised to the configured reorg window; waiting for the writer to answer"
+            );
+            let Some(control) = CanonicalWriterControlClient::connect_at_startup(
+                &config.ingest_control_addr,
+                config.ingest_control_bearer_token.as_ref(),
+                config.projector_control.bearer_token.as_ref(),
+                cancel,
+            )
+            .await?
+            else {
+                return Ok(None);
+            };
+            writer_control.insert(control)
+        };
+        // A writer that answers has finished revising store control, so the
+        // next open is final.
+        writer_answered = tokio::select! {
+            biased;
+            () = cancel.cancelled() => return Ok(None),
+            status = control.writer_status() => status.is_ok(),
+        };
+        if !writer_answered {
+            tokio::select! {
+                biased;
+                () = cancel.cancelled() => return Ok(None),
+                () = tokio::time::sleep(REORG_WINDOW_RAISE_RETRY_INTERVAL) => {}
+            }
         }
     }
 }
@@ -1535,6 +1638,10 @@ impl CanonicalFenceProbe for LiveWriterFenceProbe<'_, '_> {
         Ok(self.control.writer_status().await?)
     }
 
+    fn writer_busy(&self, error: &ProjectorError) -> bool {
+        writer_status_refusal_is_busy(error)
+    }
+
     /// The projector waits for the writer-admitted schedule revision, but
     /// converges on the fence of a parked or unconfirmed writer, or of one
     /// that reports damage in its store: only serving readers refuse that
@@ -1561,6 +1668,21 @@ impl CanonicalFenceProbe for LiveWriterFenceProbe<'_, '_> {
             )
         })
     }
+}
+
+/// Whether a failed writer-status read only says the writer cannot take the
+/// read yet.
+///
+/// The writer refuses a request with `RESOURCE_EXHAUSTED` when its command
+/// queue stays full, as it does while it admits a large store before it
+/// services commands. Following retries that like a writer that has not
+/// answered, so a long admission delays the projector instead of ending it.
+fn writer_status_refusal_is_busy(error: &ProjectorError) -> bool {
+    matches!(
+        error,
+        ProjectorError::CanonicalControl(CanonicalWriterControlError::Status(status))
+            if status.code() == tonic::Code::ResourceExhausted
+    )
 }
 
 /// Whether a secondary at `secondary_event_sequence` holds events that the
@@ -1618,17 +1740,6 @@ fn wallet_source_identity_from_fence(
         fence.sequence_digest(),
         settled_tip,
     )
-}
-
-fn settled_tip_for_event(
-    canonical: &RocksDbCanonicalSecondary,
-    event: CanonicalRetainedEvent,
-) -> Result<BlockId, ProjectorError> {
-    let epoch = canonical.chain_epoch_at(event.resulting_epoch_id())?;
-    Ok(BlockId::new(
-        epoch.settled_tip_height,
-        epoch.settled_tip_hash,
-    ))
 }
 
 /// One authenticated `EventPage` covers the local secondary fence.
@@ -2116,8 +2227,8 @@ mod tests {
         WalletCanonicalSourceIdentity, WalletProjectionSourcePosition,
         converge_without_deadline_exit, encode_zinder_native_chain_name, expected_writer_fence,
         plan_next_wallet_transition, reconciliation_ranges, report_writer_fence_lag,
-        require_bounded_reconciliation_replay, secondary_holds_unapplied_events,
-        settled_tip_for_transition, validate_one_retained_event_page,
+        require_bounded_reconciliation_replay, resulting_epoch_for_transition,
+        secondary_holds_unapplied_events, validate_one_retained_event_page,
         wallet_source_identity_from_fence,
     };
     use zinder_proto::v1::ingest::{
@@ -2261,7 +2372,7 @@ mod tests {
             "the current checkpoint must be ahead of the historical event settlement",
         );
         assert_eq!(
-            settled_tip_for_transition(&secondary, &transition)?,
+            resulting_epoch_for_transition(&secondary, &transition)?.0,
             block_one_id,
         );
         Ok(())
@@ -2764,6 +2875,113 @@ mod tests {
             self.deadlines += 1;
             Ok(())
         }
+    }
+
+    /// A writer that admits its store before it services its command queue.
+    ///
+    /// Each status read it does not answer stays queued, and once the bounded
+    /// queue is full every further read is refused as busy. It attests the
+    /// secondary's fence after `admission_reads` status reads.
+    struct AdmittingWriterProbe {
+        admission_reads: u32,
+        status_reads: u32,
+        queued_reads: usize,
+        busy_refusals: u32,
+        deadlines: u32,
+    }
+
+    /// Command capacity of the simulated writer, as in `zinder-ingest`.
+    const ADMITTING_WRITER_QUEUE_CAPACITY: usize = 64;
+
+    impl CanonicalFenceProbe for AdmittingWriterProbe {
+        type Error = ProjectorError;
+
+        fn catch_up(
+            &mut self,
+        ) -> impl std::future::Future<Output = Result<Option<CanonicalWriterFence>, ProjectorError>> + Send
+        {
+            std::future::ready(Ok(Some(scripted_writer_fence(5))))
+        }
+
+        async fn writer_status(&mut self) -> Result<CanonicalWriterStatusResponse, ProjectorError> {
+            self.status_reads += 1;
+            if self.status_reads > self.admission_reads {
+                return Ok(CanonicalWriterStatusResponse {
+                    network_name: encode_zinder_native_chain_name(test_network()).to_owned(),
+                    fence: Some(scripted_writer_fence(5)),
+                    oldest_retained_event_sequence: 1,
+                    ..CanonicalWriterStatusResponse::default()
+                });
+            }
+            if self.queued_reads < ADMITTING_WRITER_QUEUE_CAPACITY {
+                // The read waits in the queue until convergence drops it at
+                // its deadline, and its slot stays taken.
+                self.queued_reads += 1;
+                return std::future::pending().await;
+            }
+            self.busy_refusals += 1;
+            Err(ProjectorError::CanonicalControl(
+                super::CanonicalWriterControlError::Status(tonic::Status::resource_exhausted(
+                    "canonical writer command queue is full",
+                )),
+            ))
+        }
+
+        fn writer_busy(&self, error: &ProjectorError) -> bool {
+            super::writer_status_refusal_is_busy(error)
+        }
+    }
+
+    impl FollowingFenceProbe for AdmittingWriterProbe {
+        fn deadline_passed(&mut self) -> Result<(), ProjectorError> {
+            self.deadlines += 1;
+            Ok(())
+        }
+    }
+
+    /// A writer that admits its store for longer than its command queue can
+    /// hold unanswered status reads delays following, and does not end it.
+    #[tokio::test]
+    async fn following_survives_a_writer_that_admits_past_a_full_command_queue()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let queue_capacity = u32::try_from(ADMITTING_WRITER_QUEUE_CAPACITY)?;
+        let mut probe = AdmittingWriterProbe {
+            admission_reads: queue_capacity + 40,
+            status_reads: 0,
+            queued_reads: 0,
+            busy_refusals: 0,
+            deadlines: 0,
+        };
+
+        let outcome = converge_without_deadline_exit(
+            &mut probe,
+            test_network(),
+            short_convergence_policy(),
+            &CancellationToken::new(),
+        )
+        .await?;
+
+        assert_eq!(outcome, Some(FollowingConvergence::Attested));
+        assert!(probe.deadlines >= queue_capacity);
+        assert!(probe.busy_refusals >= 1, "the queue never filled");
+        assert_eq!(probe.queued_reads, ADMITTING_WRITER_QUEUE_CAPACITY);
+        Ok(())
+    }
+
+    #[test]
+    fn only_a_resource_exhausted_writer_status_refusal_is_busy() {
+        let refusal = |status| {
+            ProjectorError::CanonicalControl(super::CanonicalWriterControlError::Status(status))
+        };
+        assert!(super::writer_status_refusal_is_busy(&refusal(
+            tonic::Status::resource_exhausted("canonical writer command queue is full")
+        )));
+        assert!(!super::writer_status_refusal_is_busy(&refusal(
+            tonic::Status::unavailable("canonical writer is unavailable")
+        )));
+        assert!(!super::writer_status_refusal_is_busy(&refusal(
+            tonic::Status::failed_precondition("fence mismatch")
+        )));
     }
 
     /// A canonical writer that committed a burst of blocks after its

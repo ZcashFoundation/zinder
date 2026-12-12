@@ -299,20 +299,14 @@ pub trait CanonicalReader: Send + Sync + 'static {
     ///
     /// Answers as [`Self::mined_transaction`] does, including a proven
     /// absence and an unprovable miss, except that `transaction_blob` is
-    /// always `None`. The default reads through [`Self::mined_transaction`]
-    /// and drops the bytes, so a reader that retains bodies overrides it to
-    /// keep the body out of the read, and with it any body read failure.
+    /// always `None`. Readers without a body-free lookup refuse the request.
     async fn mined_transaction_without_body(
         &self,
-        transaction_id: TransactionId,
+        _transaction_id: TransactionId,
     ) -> Result<Option<IndexedTransaction>, StorageReadError> {
-        Ok(self
-            .mined_transaction(transaction_id)
-            .await?
-            .map(|transaction| IndexedTransaction {
-                transaction_blob: None,
-                ..transaction
-            }))
+        Err(StorageReadError::AdmissionRefused {
+            reason: "this reader does not support body-free transaction lookups".to_owned(),
+        })
     }
 
     /// Reads the mined transactions `transaction_ids` name, one entry per

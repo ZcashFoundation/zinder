@@ -13,11 +13,11 @@ use tracing::Instrument as _;
 use zinder_core::{
     BlockHash, BlockHeight, BlockHeightRange, BlockId, BlockSelector,
     CanonicalBlockFactsSequenceDigest, CanonicalBlockFactsSequenceDigestVersion,
-    CanonicalHistoryBounds, ChainEpoch, ChainEpochId, CompactBlockNullifiers, CompactPool,
-    MAX_OUTPOINTS_PER_SPEND_STATUS_REQUEST, MinedTransaction, MinedTransactionChainContext,
-    NetworkUpgradeActivations, RawTransactionBytes, StandardFee, TransactionId,
-    TransparentAddressBalance, TransparentAddressTxIndexArtifact, TransparentLockHash,
-    TransparentOutPoint, TransparentOutpointSpendStatus, TxStatus,
+    CanonicalHistoryBounds, ChainEpoch, ChainEpochId, ChainEpochPin, CompactBlockNullifiers,
+    CompactPool, MAX_OUTPOINTS_PER_SPEND_STATUS_REQUEST, MinedTransaction,
+    MinedTransactionChainContext, NetworkUpgradeActivations, RawTransactionBytes, StandardFee,
+    TransactionId, TransparentAddressBalance, TransparentAddressTxIndexArtifact,
+    TransparentLockHash, TransparentOutPoint, TransparentOutpointSpendStatus, TxStatus,
 };
 use zinder_proto::capabilities::{
     WALLET_BROADCAST_TRANSACTION_V1, WALLET_READ_FULL_BLOCK_AT_V1, WALLET_READ_FULL_BLOCK_RANGE_V1,
@@ -34,16 +34,16 @@ use zinder_wallet_projection::{
 
 use crate::{
     AdmittedIngestControl, ArtifactKey, BlockHeaderAtEpoch, BlockIdAtEpoch,
-    COMPACT_BLOCK_STREAM_SUB_READ_BYTES, ChainEvents, CompactBlock, CompactBlockRange,
-    CompactBlockStream, DEFAULT_MAX_COMPACT_BLOCK_RANGE, DEFAULT_MAX_FULL_BLOCK_RANGE,
-    FULL_BLOCK_STREAM_CHANNEL_CAPACITY, FULL_BLOCK_STREAM_SUB_READ_BLOCKS, FullBlock,
-    FullBlockStream, IndexedTransaction, NativeWalletEndpointCapabilities, OrderedBroadcaster,
-    QueryError, ServedTipSnapshot, ServedTreeStateHex, SettledTipBlock, SpendStatusReadEnd,
-    SubtreeRoots, TransactionStatus, TransparentAddressTxIds,
-    TransparentAddressTxIdsInRangeRequest, TransparentAddressUnspentOutputs,
-    TransparentAddressUnspentOutputsRequest, TransparentOutpointSpendStatuses, TreeState,
-    TreeStateFrontiers, UpstreamNodeCapabilities, VisibleTipBlock, WalletQueryApi,
-    WalletServingPairSlot, WalletServingReadPair,
+    COMPACT_BLOCK_STREAM_SUB_READ_BYTES, ChainEpochHold, ChainEvents, CompactBlock,
+    CompactBlockRange, CompactBlockStream, DEFAULT_MAX_COMPACT_BLOCK_RANGE,
+    DEFAULT_MAX_FULL_BLOCK_RANGE, FULL_BLOCK_STREAM_CHANNEL_CAPACITY,
+    FULL_BLOCK_STREAM_SUB_READ_BLOCKS, FullBlock, FullBlockStream, IndexedTransaction,
+    NativeWalletEndpointCapabilities, OrderedBroadcaster, QueryError, ServedTipSnapshot,
+    ServedTreeStateHex, SettledTipBlock, SpendStatusReadEnd, SubtreeRoots, TransactionStatus,
+    TransparentAddressTxIds, TransparentAddressTxIdsInRangeRequest,
+    TransparentAddressUnspentOutputs, TransparentAddressUnspentOutputsRequest,
+    TransparentOutpointSpendStatuses, TreeState, TreeStateFrontiers, UpstreamNodeCapabilities,
+    VisibleTipBlock, WalletQueryApi, WalletServingPairSlot, WalletServingReadPair,
     broadcast_byte_budget::BroadcastByteBudget,
     compact_range_stream::{self, CompactRangeRead, CompactRangeRequest, RangeBinding},
     node_broadcast::EndpointVerifications,
@@ -719,22 +719,20 @@ impl<NativeIngest>
             )
         });
         let node_probe = spawn_wallet_node_probe(probe, readiness, cancel.clone());
-        if self.cold_transactions.is_none() {
+        let Some(cold_transactions) = self.cold_transactions.clone() else {
             return node_probe;
-        }
-        let refresh = {
-            let cold_transactions = self.cold_transactions.clone();
-            let slot = self.serving_pair_slot.clone();
-            move || {
-                let cold_transactions = cold_transactions.clone();
-                let slot = slot.clone();
-                refresh_byte_evidence(cold_transactions, slot)
-            }
         };
+        let slot = self.serving_pair_slot.clone();
         let evidence = async move {
-            loop {
-                refresh().await;
-                tokio::time::sleep(poll_interval).await;
+            let refreshes = async {
+                loop {
+                    refresh_byte_evidence(Some(Arc::clone(&cold_transactions)), slot.clone()).await;
+                    tokio::time::sleep(poll_interval).await;
+                }
+            };
+            tokio::select! {
+                never = refreshes => never,
+                never = cold_transactions.keep_schedule_fresh(&slot) => never,
             }
         };
         supervise_byte_evidence(node_probe, evidence, cancel)
@@ -817,9 +815,9 @@ async fn refresh_byte_evidence(
         return false;
     };
     let pair = slot.capture_ephemeral();
-    cold_transactions
-        .refresh_archive_evidence(pair.canonical())
-        .await
+    let refresh = cold_transactions.refresh_archive_evidence(pair.canonical());
+    drop(pair);
+    refresh.await
 }
 
 impl<Broadcaster, NativeIngest> WalletServingQuery<Broadcaster, NativeIngest> {
@@ -1254,6 +1252,15 @@ where
         )
     }
 
+    fn chain_epoch_id_for_pin(
+        &self,
+        pin: ChainEpochPin,
+        chain_epoch_id: Option<ChainEpochId>,
+    ) -> Option<ChainEpochId> {
+        self.serving_pair_slot
+            .chain_epoch_id_for_pin(pin, chain_epoch_id)
+    }
+
     fn canonical_history_bounds(&self) -> Option<zinder_core::CanonicalHistoryBounds> {
         Some(
             self.serving_pair_slot
@@ -1299,6 +1306,24 @@ where
                 block_hash: chain_epoch.visible_tip_hash,
                 chain_epoch,
             })
+        })
+        .await
+    }
+
+    async fn hold_visible_tip_block(
+        &self,
+    ) -> Result<(VisibleTipBlock, ChainEpochHold), QueryError> {
+        serving_read::record("visible_tip_block", None, async {
+            let (pair, hold) = self.serving_pair_slot.capture_held();
+            let chain_epoch = pair.chain_epoch();
+            Ok((
+                VisibleTipBlock {
+                    height: chain_epoch.visible_tip_height,
+                    block_hash: chain_epoch.visible_tip_hash,
+                    chain_epoch,
+                },
+                hold,
+            ))
         })
         .await
     }
@@ -3441,6 +3466,7 @@ mod compact_block_stream_tests {
             start_height: 1,
             end_height,
             at_epoch_id: None,
+            at_visible_tip: None,
             pool_types: Vec::new(),
         })
     }
@@ -3721,6 +3747,7 @@ mod compact_block_stream_tests {
                     start_height: start,
                     end_height: end,
                     at_epoch_id: Some(self.pair.chain_epoch().id.value()),
+                    at_visible_tip: None,
                     pool_types: vec![wallet::CompactPool::Orchard as i32],
                 }),
             )
@@ -3819,6 +3846,7 @@ mod compact_block_stream_tests {
             start_height: start,
             end_height: end,
             at_epoch_id: None,
+            at_visible_tip: None,
             pool_types: vec![wallet::CompactPool::Orchard as i32],
         })
     }

@@ -161,6 +161,7 @@ async fn single_address_positions(adapter: &NativeAdapter) -> eyre::Result<BTree
                 address: Some(address_lookup()),
                 start_height: 0,
                 at_epoch_id: None,
+                at_visible_tip: None,
             },
         ))
         .await?
@@ -175,6 +176,7 @@ async fn batch_positions(adapter: &NativeAdapter) -> eyre::Result<BTreeMap<Strin
                 addresses: vec![address_lookup()],
                 start_height: 0,
                 at_epoch_id: None,
+                at_visible_tip: None,
             },
         ))
         .await?

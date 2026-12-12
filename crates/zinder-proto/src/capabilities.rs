@@ -51,6 +51,16 @@ pub const WALLET_READ_COMPACT_BLOCK_RANGE_V3: &str = "wallet.read.compact_block_
 /// capability refuses a range wider than
 /// [`crate::BOUNDED_RANGE_MAX_BLOCKS`] with `BLOCK_RANGE_TOO_LARGE`.
 pub const WALLET_READ_WIDE_COMPACT_BLOCK_RANGE_V1: &str = "wallet.read.wide_compact_block_range_v1";
+/// Capability advertised when every pinnable `WalletQuery` request accepts
+/// `at_visible_tip`.
+///
+/// The server answers such a request from its current or a retained epoch
+/// whose visible tip has exactly that height and hash, and otherwise fails
+/// with `CHAIN_EPOCH_PIN_UNAVAILABLE`. Unlike `at_epoch_id`, which numbers
+/// epochs within one canonical store, the pin names the same chain on every
+/// reader. A server without this capability ignores the field and answers
+/// from its visible epoch.
+pub const WALLET_READ_VISIBLE_TIP_PIN_V1: &str = "wallet.read.visible_tip_pin_v1";
 /// Capability advertised for `WalletQuery.CompactNullifiersInRange`.
 pub const WALLET_READ_COMPACT_NULLIFIER_RANGE_V1: &str = "wallet.read.compact_nullifier_range_v1";
 /// Capability advertised for `WalletQuery.StandardFee`.
@@ -847,6 +857,12 @@ pub const CAPABILITIES: &[CapabilitySpec] = &[
         WALLET_READ_WIDE_COMPACT_BLOCK_RANGE_V1,
         CapabilitySurface::Wallet,
         Some("zinder.v1.wallet.WalletQuery.CompactBlocksInRange"),
+        AdvertisePolicy::AlwaysOn,
+    ),
+    CapabilitySpec::new(
+        WALLET_READ_VISIBLE_TIP_PIN_V1,
+        CapabilitySurface::Wallet,
+        None,
         AdvertisePolicy::AlwaysOn,
     ),
     CapabilitySpec::new(
