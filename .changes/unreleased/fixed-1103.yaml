@@ -1,7 +1,0 @@
-kind: fixed
-body: 'A light-wallet zinder-compat-lightwalletd reader that starts while the canonical writer reopens its store, or behind it, now waits for the writer and logs light_wallet_serving_bootstrap_waiting instead of exiting after storage.initial_catchup_timeout_ms, which now bounds each startup convergence round. It also waits for a restarted writer to raise a larger reorg_window_blocks until the writer first answers writer status. A different network, a smaller reorg window, a schema mismatch, or a diverged fence still stops startup at once. A termination signal now stops a light-wallet reader that is still starting instead of killing it.'
-time: 2026-12-12T04:00:00Z
-custom:
-    Bump: patch
-    PR: "1103"
-    Upgrade: compatible

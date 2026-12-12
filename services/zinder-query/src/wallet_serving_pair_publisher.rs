@@ -1618,6 +1618,7 @@ impl WalletServingPairPublisher {
                     source,
                 }
             })?;
+            let canonical_started_at = Instant::now();
             let canonical = RocksDbCanonicalSecondary::open_ready_adopting_writer_schedule(
                 canonical_primary_path,
                 canonical_secondary_path,
@@ -1626,13 +1627,19 @@ impl WalletServingPairPublisher {
                 canonical_reorg_policy,
                 canonical_resources,
             )?;
+            let canonical_elapsed = canonical_started_at.elapsed();
+            let wallet_started_at = Instant::now();
             let wallet = RocksDbWalletSecondary::open_ready(
                 wallet_primary_path,
                 wallet_secondary_path,
                 network,
                 wallet_resources,
             )?;
-            Ok::<_, WalletServingPairError>(Box::new(SecondaryPairCandidate { canonical, wallet }))
+            Ok::<_, WalletServingPairError>((
+                Box::new(SecondaryPairCandidate { canonical, wallet }),
+                canonical_elapsed,
+                wallet_started_at.elapsed(),
+            ))
         })
         .await
         .unwrap_or_else(|error| Err(WalletServingPairError::CandidateTask(error)));
@@ -1642,16 +1649,18 @@ impl WalletServingPairPublisher {
             "status" => if opened.is_ok() { "ok" } else { "error" }
         )
         .record(elapsed);
-        if opened.is_ok() {
-            tracing::info!(
-                target: "zinder::wallet_serving",
-                event = "wallet_serving_pair_publisher_generation_opened",
-                generation,
-                elapsed_ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX),
-                "opened and cold-admitted a wallet-serving secondary generation"
-            );
-        }
-        opened
+        let (candidate, canonical_elapsed, wallet_elapsed) = opened?;
+        let millis = |elapsed: Duration| u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX);
+        tracing::info!(
+            target: "zinder::wallet_serving",
+            event = "wallet_serving_pair_publisher_generation_opened",
+            generation,
+            elapsed_ms = millis(elapsed),
+            canonical_open_ms = millis(canonical_elapsed),
+            wallet_open_ms = millis(wallet_elapsed),
+            "opened and cold-admitted a wallet-serving secondary generation"
+        );
+        Ok(candidate)
     }
 
     /// Publishes the first serving pair, waiting out a writer or projector
