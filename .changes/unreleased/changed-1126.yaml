@@ -1,0 +1,7 @@
+kind: changed
+body: The projector and materializer rebuild incompatible wallet and Explorer stores beside the previous generation and switch when the replacement is ready. Allow space for both generations and retain the original or a backup for rollback. Rebuilt event views cover only retained history.
+time: 2026-12-12T06:38:04.168689515Z
+custom:
+    Bump: minor
+    PR: "1126"
+    Upgrade: projection-rebuild
