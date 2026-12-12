@@ -274,6 +274,15 @@ Go lightwalletd v0.6.3 leaves `CompactTx.fee` unset for every transaction. A cli
 
 `CompactTx.vout` lists only a transaction's script outputs, and `CompactTx.vin` only its script inputs. [Post-quantum addresses](#post-quantum-addresses) explains why post-quantum coins are absent.
 
+### `CompactTx` field 10
+
+Zinder reserves `CompactTx` field 10 for compatibility and never emits it.
+The upstream schema at `v0.6.0` leaves the number unused. Deployed ZSA clients
+already interpret it as [`issuances`](https://github.com/hhanh00/zkool2/blob/4ec0b5cb35ec60aac3c96550c79d9e2f01c4b55a/protos/compact_formats.proto#L48).
+On every network, Zkool's ZSA build [appends issuance note commitments](https://github.com/hhanh00/zkool2/blob/4ec0b5cb35ec60aac3c96550c79d9e2f01c4b55a/rust/src/warp/sync/shielded.rs#L467-L481)
+to the Orchard tree after each transaction's actions. Reusing the field could
+shift the positions of later notes.
+
 ### `GetBlockRange` and `GetBlockRangeNullifiers`
 
 `GetBlockRange` applies the requested `poolTypes` to every transaction and omits any transaction left with no spends, outputs, actions, or transparent inputs and outputs, as lightwalletd does. With no `poolTypes`, it returns the shielded pools, so a transparent-only coinbase is absent unless the request names the transparent pool. Each remaining transaction keeps its block position in `CompactTx.index`, so a gap marks an omitted transaction. A range with start above end is sent in descending order.
@@ -750,3 +759,17 @@ The vendored protocol and the images the parity suite runs are:
 - `docker.io/zakuracore/zakura:1.9.1@sha256:99e7b901dd61b0dc27fb2d418697a496f72a8a139d780540a738c3f4ce8553c6`, started on Regtest with `deploy/zakura/regtest.toml`, which uses the same schedule.
 
 A release needs the parity suite to pass with both node images. The test setup is in [Testing](../runbooks/testing.md).
+
+### Consumer protocol pins
+
+The following revisions identify the schemas consumers use. They do not establish wallet certification.
+
+| Consumer | Protocol source |
+| --- | --- |
+| [Slipstream `245a2d2`](https://github.com/zodl-inc/slipstream/blob/245a2d2aa1f2bcd5d932d992eff759ad8efaf248/Cargo.lock#L7903-L7905) | `zcash_client_backend` from librustzcash `9a3ffd33`, which vendors `lightwallet-protocol` `v0.5.0` |
+| [ZODL OHTTP gateway `ecf9134`](https://github.com/zodl-inc/zodl-ohttp/blob/ecf9134b2db8178837fa82f246833d2191b82219/gateway/proto/lightwalletd/README.md#L1-L12) | lightwalletd `v0.6.1` (`0bf0a408`). The gateway tests its hand-written decoders against these files. |
+| [ZODL iOS SDK `0571cb4e4`](https://github.com/zodl-inc/zodl-swift-wallet-sdk/blob/0571cb4e435fcb107541a59f71688268134e8a75/lightwallet-protocol/CHANGELOG.md#L8-L25) | `lightwallet-protocol` `v0.5.0` |
+| [librustzcash `84ce70bd`](https://github.com/zcash/librustzcash/blob/84ce70bda7502efb09d978f95c0da007d168efa6/zcash_client_backend/lightwallet-protocol/CHANGELOG.md#L8-L12) | `lightwallet-protocol` `v0.5.0` |
+| Zkool `4ec0b5c` | ZSA schema with [`CompactTx` field 10](#compacttx-field-10) |
+
+The `v0.5.0` schemas lack `GetStandardFee`. All three `v0.5.0` copies and the gateway's copy lack Zinder's [post-quantum fields](#post-quantum-addresses). See the [schema comparison](../../crates/zinder-proto/proto/compat/lightwalletd/UPSTREAM.md#consumer-schema-differences) for the exact differences.
