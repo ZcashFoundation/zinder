@@ -115,14 +115,14 @@ impl ConvergenceFailure {
     /// Returns whether the failure describes only the candidate or the
     /// writer-status RPC, so bootstrap tries the first generation again.
     ///
-    /// Lag, a writer-status outage, and a candidate that opened, caught up,
-    /// or admitted its reader while compaction deleted a table file it had
-    /// just listed qualify. Header refusals follow store admission policy.
+    /// Retry lag, writer-status outages, generation switches, and table
+    /// files lost to compaction. Header refusals follow store admission policy.
     fn is_transient(&self) -> bool {
         match self {
             Self::WriterStatusTransport(_) | Self::WriterAhead => true,
             Self::Storage(LightWalletServingError::Storage(source)) => {
-                source.is_missing_table_file()
+                matches!(source, CanonicalStoreError::GenerationChanged)
+                    || source.is_missing_table_file()
             }
             Self::Storage(LightWalletServingError::Admission(source)) => {
                 matches!(source, StorageReadError::ReaderInvalidated { .. })
@@ -947,13 +947,15 @@ async fn open_generation(
 /// Admits a converged candidate as the reader requests read, reading the
 /// chain epoch it serves.
 async fn admit_generation(
-    candidate: RocksDbCanonicalSecondary,
+    mut candidate: RocksDbCanonicalSecondary,
     admitted_stored_set: Option<CanonicalStoredSet>,
 ) -> Result<RocksDbCanonicalReader, LightWalletServingError> {
     tokio::task::spawn_blocking(move || {
         if let Some(expected) = admitted_stored_set {
             candidate.require_stored_set(expected)?;
         }
+        // The writer can attest the same fence after switching generations.
+        candidate.check_generation()?;
         RocksDbCanonicalReader::new(candidate).map_err(LightWalletServingError::Admission)
     })
     .await
