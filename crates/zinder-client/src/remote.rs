@@ -14,7 +14,7 @@ use tonic::{
     Request,
     transport::{Channel, Endpoint},
 };
-use tonic_types::{ErrorDetails, StatusExt as _};
+use tonic_types::StatusExt as _;
 use tracing::warn;
 use zinder_core::wire::{
     decode_rpc_block_hash_hex, decode_rpc_merkle_root_hex, decode_rpc_transaction_id_hex,
@@ -773,6 +773,7 @@ impl RemoteChainIndex {
                 BlockHeightRange::inclusive(query.start_height, query.end_height),
             )
             .with_settled_tip(settled_tip),
+            CompactRangeKind::Blocks,
             CompactBlockRangeStreamState::accept_with_settled_tip,
         ))
     }
@@ -900,11 +901,6 @@ impl RemoteChainIndex {
         match TransactionAbsence::from_error_details(status.code(), &details) {
             Ok(Some(absence)) => {
                 verify_transaction_absence(absence, at_epoch).map(|()| TxStatus::NotFound)
-            }
-            Ok(None) if is_unverified_transaction_absence(status.code(), &details) => {
-                Err(IndexerError::TransactionAbsenceUnverified {
-                    message: status.message().to_owned(),
-                })
             }
             Ok(None) => Err(IndexerError::from_status(status.clone())),
             Err(metadata_error) => Err(IndexerError::malformed(
@@ -1263,6 +1259,7 @@ impl ChainIndex for RemoteChainIndex {
                 query.at_epoch,
                 BlockHeightRange::inclusive(query.start_height, query.end_height),
             ),
+            CompactRangeKind::Nullifiers,
             CompactBlockRangeStreamState::accept_nullifiers,
         );
         Ok(Box::pin(
@@ -2872,9 +2869,10 @@ impl CompactBlockRangeStreamState {
 
     /// Returns `error` with the header epoch's settled tip named as the
     /// settlement cutoff, when the stream ended after its header.
-    fn interrupted(&self, error: IndexerError) -> IndexerError {
+    fn interrupted(&self, kind: CompactRangeKind, error: IndexerError) -> IndexerError {
         match self.chain_epoch {
             Some(chain_epoch) => settled_tip_error(
+                kind,
                 error,
                 BlockId::new(chain_epoch.settled_tip_height, chain_epoch.settled_tip_hash),
             ),
@@ -2929,10 +2927,17 @@ impl From<IndexerError> for CompactRangeFailure {
 pub(super) type CompactRangeStream<T> =
     Pin<Box<dyn futures_core::Stream<Item = Result<T, CompactRangeFailure>> + Send + 'static>>;
 
+#[derive(Clone, Copy)]
+enum CompactRangeKind {
+    Blocks,
+    Nullifiers,
+}
+
 /// Decodes a compact range, ending after its first error.
 fn compact_range_stream<Chunk, Block>(
     wire_stream: CompactRangeStream<Chunk>,
     state: CompactBlockRangeStreamState,
+    kind: CompactRangeKind,
     accept: fn(&mut CompactBlockRangeStreamState, Chunk) -> Result<Option<Block>, IndexerError>,
 ) -> CompactRangeStream<Block>
 where
@@ -2954,7 +2959,7 @@ where
                     Ok(chunk) => chunk,
                     Err(failure) => {
                         return Some((
-                            Err(failure.map_error(|error| state.interrupted(error))),
+                            Err(failure.map_error(|error| state.interrupted(kind, error))),
                             None,
                         ));
                     }
@@ -2973,15 +2978,23 @@ where
 /// compact range after its header, and checks the settled tip a server
 /// reports.
 ///
-/// After the header, a pin failure must report the header epoch's settled
-/// tip. A missing or mismatched cutoff makes the stream untrustworthy.
-/// Other failures retain their cause in [`IndexerError::CompactRangeInterrupted`].
-pub(super) fn settled_tip_error(error: IndexerError, settled_tip: BlockId) -> IndexerError {
+/// Compact-block pin failures must repeat the header cutoff. Nullifier
+/// streams can report revocation with just the pin error.
+fn settled_tip_error(
+    kind: CompactRangeKind,
+    error: IndexerError,
+    settled_tip: BlockId,
+) -> IndexerError {
     if matches!(error, IndexerError::ChainEpochPinUnavailable) {
-        return IndexerError::malformed(
-            "error_info.metadata.settled_tip",
-            "missing settlement cutoff after the range header",
-        );
+        return match kind {
+            CompactRangeKind::Nullifiers => {
+                IndexerError::CompactRangeEpochUnavailable { settled_tip }
+            }
+            CompactRangeKind::Blocks => IndexerError::malformed(
+                "error_info.metadata.settled_tip",
+                "missing settlement cutoff after the range header",
+            ),
+        };
     }
     if let Some(reported) = error.compact_range_settled_tip()
         && reported != settled_tip
@@ -3844,19 +3857,6 @@ fn subtree_root_hash_from_bytes(
 ) -> Result<SubtreeRootHash, IndexerError> {
     let bytes = fixed_32_bytes(field, bytes)?;
     Ok(SubtreeRootHash::from_bytes(bytes))
-}
-
-fn is_unverified_transaction_absence(code: tonic::Code, details: &ErrorDetails) -> bool {
-    if code != tonic::Code::NotFound {
-        return false;
-    }
-    details
-        .error_info()
-        .filter(|error_info| error_info.domain == ZINDER_ERROR_DOMAIN)
-        .is_none_or(|error_info| {
-            error_info.reason == crate::ErrorReason::ArtifactUnavailable.as_str()
-                && details.resource_info().is_none()
-        })
 }
 
 fn transaction_id_from_rpc_hex(
@@ -5211,6 +5211,7 @@ mod tests {
                 chunks.into_iter().map(|chunk| chunk.map_err(Into::into)),
             )),
             CompactBlockRangeStreamState::new(EXPECTED_NETWORK, at_epoch, block_range),
+            CompactRangeKind::Blocks,
             CompactBlockRangeStreamState::accept,
         );
         futures_util::StreamExt::collect::<Vec<_>>(compact_blocks)

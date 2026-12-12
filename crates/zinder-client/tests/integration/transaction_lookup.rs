@@ -1,9 +1,7 @@
 //! `RemoteChainIndex::transaction_by_id` reports `NotFound` only for a proven
 //! absence.
 //!
-//! The scripted server answers `WalletQuery.Transaction` with one fixed status,
-//! which reproduces both current servers and servers that predate the typed
-//! absence signal.
+//! The scripted server answers `WalletQuery.Transaction` with one fixed status.
 
 use std::{
     convert::Infallible,
@@ -240,26 +238,13 @@ async fn storage_and_chain_failures_are_never_an_absence() -> eyre::Result<()> {
 }
 
 #[tokio::test]
-async fn untyped_not_found_is_unverified_never_a_proven_absence() -> eyre::Result<()> {
-    let missing_artifact = status_with_reason(
-        ops::ErrorReason::ArtifactUnavailable,
-        "transaction is not visible in the canonical chain or live mempool",
-        ErrorDetails::new(),
-    );
-    let foreign_not_found = Status::not_found("not found");
-
-    for status in [missing_artifact, foreign_not_found] {
-        for at_epoch in [None, Some(PIN)] {
-            let outcome = lookup(status.clone(), at_epoch).await?;
-            let Err(error) = outcome else {
-                return Err(eyre!("ambiguous NOT_FOUND became an answer: {outcome:?}"));
-            };
-            assert!(
-                matches!(error, IndexerError::TransactionAbsenceUnverified { .. }),
-                "{error:?}"
-            );
-            assert_eq!(error.retry_policy(), RetryPolicy::OperatorActionRequired);
-        }
+async fn untyped_not_found_is_never_a_proven_absence() -> eyre::Result<()> {
+    for at_epoch in [None, Some(PIN)] {
+        let outcome = lookup(Status::not_found("not found"), at_epoch).await?;
+        assert!(
+            matches!(outcome, Err(IndexerError::ServiceUnavailable { .. })),
+            "{outcome:?}"
+        );
     }
     Ok(())
 }
@@ -306,10 +291,7 @@ async fn query_server_proves_pinned_absence_and_flags_an_untyped_mempool_miss() 
 
     let unpinned = chain_index.transaction_by_id(TRANSACTION_ID, None).await;
     assert!(
-        matches!(
-            unpinned,
-            Err(IndexerError::TransactionAbsenceUnverified { .. })
-        ),
+        matches!(unpinned, Err(IndexerError::RemoteFailure { .. })),
         "{unpinned:?}"
     );
     ingest_control_fixture.shutdown().await
@@ -318,21 +300,24 @@ async fn query_server_proves_pinned_absence_and_flags_an_untyped_mempool_miss() 
 #[tokio::test]
 async fn retry_enabled_transaction_lookup_keeps_absence_terminal() -> eyre::Result<()> {
     let pin = PIN;
-    let missing_artifact = status_with_reason(
-        ops::ErrorReason::ArtifactUnavailable,
-        "transaction bytes are unavailable",
-        ErrorDetails::new(),
+    let corrupt = zinder_proto::status_for_reason(
+        ops::ErrorReason::ArtifactCorrupt,
+        "the live mempool returned NOT_FOUND without a typed transaction absence",
     );
     let (outcome, attempts) = scripted_lookup(
-        missing_artifact,
+        corrupt,
         Some(pin),
         RemoteClientOptions::default().with_read_retries(),
     )
     .await?;
-    let Err(error @ IndexerError::TransactionAbsenceUnverified { .. }) = outcome else {
-        return Err(eyre!(
-            "expected unverified transaction absence: {outcome:?}"
-        ));
+    let Err(
+        error @ IndexerError::RemoteFailure {
+            reason: ErrorReason::ArtifactCorrupt,
+            ..
+        },
+    ) = outcome
+    else {
+        return Err(eyre!("expected ARTIFACT_CORRUPT: {outcome:?}"));
     };
     assert_eq!(error.retry_policy(), RetryPolicy::OperatorActionRequired);
     assert_eq!(attempts, 1);
@@ -381,12 +366,6 @@ fn consumer_can_match_preserved_indexer_error_variants_and_retry_policies() {
             RetryPolicy::RetryWithBackoff,
         ),
         (
-            IndexerError::TransactionAbsenceUnverified {
-                message: "untyped miss".to_owned(),
-            },
-            RetryPolicy::OperatorActionRequired,
-        ),
-        (
             IndexerError::DataLoss {
                 reason: "corrupt frame".to_owned(),
             },
@@ -410,7 +389,6 @@ fn consumer_can_match_preserved_indexer_error_variants_and_retry_policies() {
         let matched = matches!(
             &error,
             IndexerError::NoVisibleChainEpoch
-                | IndexerError::TransactionAbsenceUnverified { .. }
                 | IndexerError::DataLoss { .. }
                 | IndexerError::StorageUnavailable { .. }
                 | IndexerError::BlockingTaskFailed { .. }
