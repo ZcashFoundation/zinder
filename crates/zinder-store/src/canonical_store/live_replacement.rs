@@ -3,12 +3,14 @@
 use std::collections::HashSet;
 
 use rust_rocksdb::{DB, WriteBatch, WriteOptions};
-use zinder_core::{
-    BlockFinalNoteCommitmentRoots, BlockHeight, BlockHeightRange, BlockId,
+use zinder_canonical::{
     CanonicalBlockFactsDigestVersion, CanonicalBlockFactsSequenceDigestBuilder,
-    CanonicalBlockReplayFormatVersion, ChainEpochId, CommitmentTreeAccumulator,
-    CommitmentTreeCheckpoint, NetworkUpgradeActivations, SubtreeRootArtifact, SubtreeRootHash,
-    UnixTimestampMillis, encode_canonical_block_replay,
+    CanonicalBlockReplayFormatVersion, encode_canonical_block_replay,
+};
+use zinder_core::{
+    BlockFinalNoteCommitmentRoots, BlockHeight, BlockHeightRange, BlockId, ChainEpochId,
+    CommitmentTreeAccumulator, CommitmentTreeCheckpoint, NetworkUpgradeActivations,
+    SubtreeRootArtifact, SubtreeRootHash, UnixTimestampMillis,
     wire::{encode_internal_block_hash, encode_internal_transaction_id},
 };
 

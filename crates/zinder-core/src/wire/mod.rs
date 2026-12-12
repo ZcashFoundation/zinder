@@ -40,11 +40,9 @@ mod in_block_position;
 mod merkle_root;
 mod outpoint_key;
 mod post_quantum_lookup;
-mod transaction_fee;
 mod transaction_id;
 mod transparent_lock_hash;
 mod unix_seconds;
-mod utxo_set_commitment;
 mod version_group_id;
 mod wtxid;
 
@@ -74,7 +72,6 @@ pub use post_quantum_lookup::{
     PostQuantumLookup, PostQuantumLookupError, encode_post_quantum_lookup,
     has_post_quantum_lookup_prefix, parse_post_quantum_lookup,
 };
-pub use transaction_fee::derive_lightwalletd_compact_fee;
 pub use transaction_id::{
     decode_internal_transaction_id, decode_rpc_transaction_id_bytes, decode_rpc_transaction_id_hex,
     encode_internal_transaction_id, encode_rpc_transaction_id_hex,
@@ -85,10 +82,6 @@ pub use transparent_lock_hash::{
     encode_transparent_lock_hash, transparent_address_text_kind,
 };
 pub use unix_seconds::{UNIX_SECONDS_KEY_LEN, decode_unix_seconds, encode_unix_seconds};
-pub use utxo_set_commitment::{
-    UTXO_SET_COMMITMENT_ENCODING_VERSION, UTXO_SET_COMMITMENT_PERSONAL, UtxoSetCommitmentElement,
-    UtxoSetCommitmentLock, encode_utxo_set_commitment_element,
-};
 pub use version_group_id::encode_version_group_id_hex;
 pub use wtxid::{
     decode_internal_wtxid, decode_rpc_wtxid_hex, encode_internal_wtxid, encode_rpc_wtxid_hex,
@@ -137,8 +130,3 @@ pub enum WireDecodeError {
         input: String,
     },
 }
-
-pub use crate::canonical_block_replay::{
-    STORED_UNSUPPORTED_TRANSACTION_VERSION_KIND, decode_stored_supported_transaction_version,
-    encode_stored_transaction_version_kind,
-};

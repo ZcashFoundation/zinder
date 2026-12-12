@@ -53,6 +53,7 @@ mod auth;
 mod bind_guard;
 mod browser_transport;
 mod canonical_fence_attestation;
+mod canonical_writer_fence;
 mod canonical_writer_status;
 mod chain_tip_visibility;
 mod composed_readiness;
@@ -97,6 +98,7 @@ pub use canonical_fence_attestation::{
     compare_canonical_writer_fences, converge_on_canonical_writer_fence, expected_writer_fence,
     refresh_within_stale_deadline, writer_attests_network_upgrade_schedule,
 };
+pub use canonical_writer_fence::canonical_writer_fence_message;
 pub use canonical_writer_status::CanonicalWriterStatusClient;
 pub use chain_tip_visibility::{ChainTipVisibilityObserver, ChainTipVisibilityStage};
 pub use composed_readiness::{

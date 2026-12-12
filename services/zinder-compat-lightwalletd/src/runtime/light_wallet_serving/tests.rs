@@ -11,12 +11,14 @@ use tokio::{net::TcpListener, sync::oneshot};
 use tokio_stream::{StreamExt, wrappers::TcpListenerStream};
 use tokio_util::sync::CancellationToken;
 use tonic::{Code, Request, transport::Server};
+use zinder_canonical::{
+    CanonicalBlockFacts, CanonicalBlockFactsDigestVersion, CanonicalBlockReplayFormatVersion,
+    SerializedBytesDigest, encode_canonical_block_replay,
+};
 use zinder_core::{
-    BlockHeight, BlockId, CanonicalBlockFacts, CanonicalBlockFactsDigestVersion,
-    CanonicalBlockReplayFormatVersion, ChainTipMetadata, CommitmentTreeCheckpoint,
-    CommitmentTreeFrontier, CommitmentTreeFrontiers, ConsensusBranchId, Network,
-    NetworkUpgradeActivation, NetworkUpgradeActivations, SerializedBytesDigest, ShieldedProtocol,
-    UnixTimestampMillis, encode_canonical_block_replay,
+    BlockHeight, BlockId, ChainTipMetadata, CommitmentTreeCheckpoint, CommitmentTreeFrontier,
+    CommitmentTreeFrontiers, ConsensusBranchId, Network, NetworkUpgradeActivation,
+    NetworkUpgradeActivations, ShieldedProtocol, UnixTimestampMillis,
 };
 use zinder_proto::compat::lightwalletd::compact_tx_streamer_client::CompactTxStreamerClient;
 use zinder_proto::compat::lightwalletd::{

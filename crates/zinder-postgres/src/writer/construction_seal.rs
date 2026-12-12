@@ -5,7 +5,8 @@ use std::time::{Duration, Instant};
 
 use metrics::Histogram;
 use tokio::task::JoinHandle;
-use zinder_core::{BlockHeight, CanonicalBlockFactsSequenceDigest};
+use zinder_canonical::CanonicalBlockFactsSequenceDigest;
+use zinder_core::BlockHeight;
 use zinder_segment_store::SegmentBlobStore;
 
 use super::{defer_construction_commit_flush, verify_and_renew_fence_txn};

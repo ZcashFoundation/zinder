@@ -1,4 +1,5 @@
-use crate::{CanonicalTransactionFacts, TransactionFeeBasis};
+use crate::CanonicalTransactionFacts;
+use zinder_core::TransactionFeeBasis;
 
 /// Derives the lightwalletd `CompactTx.fee` for a transaction in a block
 /// being indexed.
@@ -45,10 +46,11 @@ pub fn derive_lightwalletd_compact_fee(transaction: &CanonicalTransactionFacts) 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        LockTime, SerializedBytesDigest, TransactionComponentCounts, TransactionId,
-        TransactionIntrinsicValueBalances, TransactionPublicFacts, TransactionVersion,
-        TransparentInputFact, TransparentOutPoint, TransparentOutputFact, classify_privacy_shape,
+    use crate::SerializedBytesDigest;
+    use zinder_core::{
+        LockTime, TransactionComponentCounts, TransactionId, TransactionIntrinsicValueBalances,
+        TransactionPublicFacts, TransactionVersion, TransparentInputFact, TransparentOutPoint,
+        TransparentOutputFact, classify_privacy_shape,
     };
 
     fn transaction(
@@ -173,7 +175,7 @@ mod tests {
             version_group_id: None,
         };
         pre_overwinter.public_facts.unsupported_sections =
-            vec![crate::UnsupportedSection::FutureVersionHeader];
+            vec![zinder_core::UnsupportedSection::FutureVersionHeader];
         assert_eq!(
             derive_lightwalletd_compact_fee(&pre_overwinter),
             Some(5_000)

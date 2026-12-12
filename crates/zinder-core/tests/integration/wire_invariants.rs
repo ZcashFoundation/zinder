@@ -260,7 +260,8 @@ fn network_to_wire_string_match_lives_only_in_wire_module() -> Result<()> {
 #[test]
 fn utxo_set_commitment_personal_lives_only_in_wire_module() -> Result<()> {
     const PERSONAL_TAG_LITERAL: &str = "ZinderUtxoRoot_2";
-    const PERSONAL_ALLOWLIST: &[&str] = &["crates/zinder-core/src/wire/utxo_set_commitment.rs"];
+    const PERSONAL_ALLOWLIST: &[&str] =
+        &["crates/zinder-canonical/src/wire/utxo_set_commitment.rs"];
 
     let root = workspace_root()?;
     let allowlist: Vec<PathBuf> = PERSONAL_ALLOWLIST
@@ -289,8 +290,8 @@ fn utxo_set_commitment_personal_lives_only_in_wire_module() -> Result<()> {
     assert!(
         offenders.is_empty(),
         "the UTXO-set commitment personalization and element encoding must live in \
-         `crates/zinder-core/src/wire/utxo_set_commitment.rs`; call \
-         `zinder_core::wire::encode_utxo_set_commitment_element` instead of \
+         `crates/zinder-canonical/src/wire/utxo_set_commitment.rs`; call \
+         `zinder_canonical::wire::encode_utxo_set_commitment_element` instead of \
          re-serializing the preimage. Found the personalization literal in:\n  {formatted_offenders}",
     );
     Ok(())

@@ -847,14 +847,16 @@ mod tests {
 
     use async_trait::async_trait;
     use tempfile::tempdir;
+    use zinder_canonical::{
+        CanonicalBlockFacts, CanonicalBlockFactsDigestVersion, CanonicalBlockReplayFormatVersion,
+        SerializedBytesDigest, encode_canonical_block_replay,
+    };
     use zinder_core::{
-        BlockHash, BlockHeaderArtifact, BlockHeight, BlockId, CanonicalBlockFacts,
-        CanonicalBlockFactsDigestVersion, CanonicalBlockReplayFormatVersion, ChainTipMetadata,
+        BlockHash, BlockHeaderArtifact, BlockHeight, BlockId, ChainTipMetadata,
         CommitmentTreeCheckpoint, CommitmentTreeFrontier, CommitmentTreeFrontiers,
         CommitmentTreeFrontiersError, CompactBlockArtifact, CompactChainMetadata,
         ConsensusBranchId, Network, NetworkUpgradeActivation, NetworkUpgradeActivations,
-        SerializedBytesDigest, ShieldedProtocol, UnixTimestampMillis,
-        encode_canonical_block_replay,
+        ShieldedProtocol, UnixTimestampMillis,
     };
     use zinder_source::{
         NodeCapabilities, NodeSource, SourceBlock, SourceBlockHeader, SourceError,

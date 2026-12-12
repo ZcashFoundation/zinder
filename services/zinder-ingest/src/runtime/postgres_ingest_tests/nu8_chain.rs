@@ -5,10 +5,11 @@ use std::{collections::HashMap, num::NonZeroU32, sync::Arc};
 use eyre::eyre;
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
+use zinder_canonical::CanonicalTransactionFacts;
 use zinder_core::{
-    BlockHeight, BlockId, CanonicalTransactionFacts, CommitmentTreeCheckpoint,
-    CommitmentTreeFrontier, CommitmentTreeFrontiers, Network, TransparentInputFact,
-    TransparentLock, wire::encode_rpc_block_hash_hex,
+    BlockHeight, BlockId, CommitmentTreeCheckpoint, CommitmentTreeFrontier,
+    CommitmentTreeFrontiers, Network, TransparentInputFact, TransparentLock,
+    wire::encode_rpc_block_hash_hex,
 };
 use zinder_postgres::{PostgresCanonicalReader, PostgresReaderConfig, PostgresWriterConfig};
 use zinder_runtime::{ComposedReadiness, Readiness};

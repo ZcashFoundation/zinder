@@ -31,6 +31,7 @@ thiserror.workspace = true
 tokio = { workspace = true, features = ["sync", "time"] }
 tonic.workspace = true
 tracing.workspace = true
+zinder-canonical.workspace = true
 zinder-core = { workspace = true, features = ["commitment-tree-codec"] }
 zinder-proto.workspace = true
 zinder-rocksdb-bulk-load.workspace = true

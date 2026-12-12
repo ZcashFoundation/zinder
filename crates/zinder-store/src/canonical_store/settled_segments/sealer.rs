@@ -13,10 +13,13 @@ use std::{
 
 use parking_lot::Mutex;
 
-use zinder_core::{
-    BlockHeight, BlockId, CanonicalBlockFacts, CanonicalBlockFactsSequenceDigestBuilder,
+use zinder_canonical::{
+    CanonicalBlockFacts, CanonicalBlockFactsSequenceDigestBuilder,
     CanonicalBlockFactsSequenceDigestVersion, CanonicalBlockReplayFormatVersion,
-    CompactBlockArtifact, Network, encode_canonical_block_replay, wire::encode_internal_block_hash,
+    encode_canonical_block_replay,
+};
+use zinder_core::{
+    BlockHeight, BlockId, CompactBlockArtifact, Network, wire::encode_internal_block_hash,
 };
 
 use crate::{
@@ -498,7 +501,7 @@ impl StrideAccumulator {
         let envelope = encode_canonical_block_replay(
             facts,
             CanonicalBlockReplayFormatVersion::CURRENT,
-            zinder_core::CanonicalBlockFactsDigestVersion::CURRENT,
+            zinder_canonical::CanonicalBlockFactsDigestVersion::CURRENT,
         )?;
         builder
             .try_append(envelope.reference_digest())

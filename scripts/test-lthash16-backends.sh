@@ -42,7 +42,7 @@ for backend in "${backends[@]}"; do
   echo "[lthash16-backends] backend=$backend RUSTFLAGS=${flags# }"
   for test in "${tests[@]}"; do
     log="$(RUSTFLAGS="${flags# }" CARGO_TARGET_DIR="target/lthash16-backends/$backend" \
-      cargo test --locked -p zinder-core --lib -- "$test" 2>&1)" || {
+      cargo test --locked -p zinder-canonical --lib -- "$test" 2>&1)" || {
       printf '%s\n' "$log"
       exit 1
     }

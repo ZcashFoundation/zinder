@@ -14,11 +14,13 @@ use std::{
 };
 
 use parking_lot::{Condvar, Mutex};
+use zinder_canonical::{
+    CanonicalBlockFacts, CanonicalBlockFactsDigest, CanonicalBlockFactsSequenceDigest,
+    CanonicalBlockFactsSequenceDigestBuilder, CanonicalBlockFactsSequenceDigestVersion,
+    ValidatedCanonicalBlockReplay,
+};
 use zinder_core::{
-    BlockHash, BlockHeight, BlockHeightRange, BlockId, CanonicalBlockFacts,
-    CanonicalBlockFactsDigest, CanonicalBlockFactsSequenceDigest,
-    CanonicalBlockFactsSequenceDigestBuilder, CanonicalBlockFactsSequenceDigestVersion, Network,
-    TransactionId, TransparentInputKind, ValidatedCanonicalBlockReplay,
+    BlockHash, BlockHeight, BlockHeightRange, BlockId, Network, TransactionId, TransparentInputKind,
 };
 use zinder_rocksdb_bulk_load::{
     BulkLoadError, OrderedSstWriter, ShardedKeyPrefixSorter, ShardedKeyPrefixWriter,
@@ -2947,12 +2949,15 @@ mod tests {
 
     use rust_rocksdb::Cache;
     use tempfile::TempDir;
+    use zinder_canonical::{
+        CanonicalBlockFacts, CanonicalBlockFactsDigestVersion, CanonicalBlockReplayFormatVersion,
+        CanonicalTransactionFacts, SerializedBytesDigest, decode_canonical_block_replay,
+        encode_canonical_block_replay,
+    };
     use zinder_core::{
-        BlockHeaderArtifact, CanonicalBlockFacts, CanonicalBlockFactsDigestVersion,
-        CanonicalBlockReplayFormatVersion, CanonicalTransactionFacts, LockTime, PrivacyShape,
-        SerializedBytesDigest, TransactionComponentCounts, TransactionIntrinsicValueBalances,
-        TransactionPublicFacts, TransactionVersion, TransparentInputFact, TransparentOutPoint,
-        TransparentOutputFact, decode_canonical_block_replay, encode_canonical_block_replay,
+        BlockHeaderArtifact, LockTime, PrivacyShape, TransactionComponentCounts,
+        TransactionIntrinsicValueBalances, TransactionPublicFacts, TransactionVersion,
+        TransparentInputFact, TransparentOutPoint, TransparentOutputFact,
     };
     use zinder_rocksdb_bulk_load::BulkLoadError;
     use zinder_store::RocksDbResourceBudget;
@@ -3963,7 +3968,7 @@ mod tests {
             build_ready_test_canonical_store(&temporary.path().join("canonical"), &blocks, 11, 5)?;
         let mut other_blocks = blocks;
         other_blocks[1].serialized_bytes_digest =
-            zinder_core::SerializedBytesDigest::from_serialized_bytes(b"other facts");
+            zinder_canonical::SerializedBytesDigest::from_serialized_bytes(b"other facts");
         let other = build_ready_test_canonical_store(
             &temporary.path().join("canonical-other"),
             &other_blocks,

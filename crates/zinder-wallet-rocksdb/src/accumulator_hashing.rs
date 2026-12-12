@@ -26,10 +26,11 @@ use std::{
     },
 };
 
-use zinder_core::{
-    BlockHeight, Network, TransparentOutPoint, TransparentUtxoSetCommitment,
+use zinder_canonical::{
+    TransparentUtxoSetCommitment,
     wire::{UtxoSetCommitmentElement, UtxoSetCommitmentLock},
 };
+use zinder_core::{BlockHeight, Network, TransparentOutPoint};
 #[cfg(test)]
 use zinder_wallet_projection::WalletUnspentOutput;
 use zinder_wallet_projection::{

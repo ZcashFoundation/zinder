@@ -3,9 +3,10 @@
 use std::{io, path::PathBuf};
 
 use thiserror::Error;
-use zinder_core::{
-    CanonicalBlockFactsSequenceLengthOverflow, Network, UtxoSetCommitmentSchemeMismatch,
+use zinder_canonical::{
+    CanonicalBlockFactsSequenceLengthOverflow, UtxoSetCommitmentSchemeMismatch,
 };
+use zinder_core::Network;
 use zinder_rocksdb_bulk_load::BulkLoadError;
 use zinder_store::CanonicalStoreError;
 use zinder_wallet_projection::{WalletCanonicalSourceIdentity, WalletProjectionContractError};

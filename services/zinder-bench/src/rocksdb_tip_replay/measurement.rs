@@ -1,7 +1,7 @@
 //! Block workload counts, workload strata, and nearest-rank latency summaries.
 
 use serde::{Deserialize, Serialize};
-use zinder_core::CanonicalBlockFacts;
+use zinder_canonical::CanonicalBlockFacts;
 
 use super::statistics::{TickerDeltas, TickerSummaries};
 

@@ -15,12 +15,14 @@ use std::time::{Duration, Instant};
 
 use futures_util::stream::{self, StreamExt, TryStreamExt};
 use serde::{Deserialize, Serialize};
+use zinder_canonical::{
+    CanonicalBlockFactsDigest, CanonicalBlockFactsDigestVersion, CanonicalBlockFactsSequenceDigest,
+    CanonicalBlockFactsSequenceDigestBuilder, CanonicalBlockFactsSequenceDigestVersion,
+};
 use zinder_core::{
-    BlockHash, BlockHeight, CanonicalBlockFactsDigest, CanonicalBlockFactsDigestVersion,
-    CanonicalBlockFactsSequenceDigest, CanonicalBlockFactsSequenceDigestBuilder,
-    CanonicalBlockFactsSequenceDigestVersion, ChainTipMetadata, CommitmentTreeAccumulator,
-    CommitmentTreeFrontiers, CompactBlockArtifact, CompletedSubtreeRoot, Network,
-    NetworkUpgradeActivations, ShieldedProtocol, SubtreeRootArtifact,
+    BlockHash, BlockHeight, ChainTipMetadata, CommitmentTreeAccumulator, CommitmentTreeFrontiers,
+    CompactBlockArtifact, CompletedSubtreeRoot, Network, NetworkUpgradeActivations,
+    ShieldedProtocol, SubtreeRootArtifact,
 };
 use zinder_ingest::{
     CommitmentTreeSizes, PositionedCanonicalBlock, PreparedCanonicalBlock, RawBlobPolicy,

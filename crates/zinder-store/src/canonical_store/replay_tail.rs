@@ -17,7 +17,8 @@
 
 use std::collections::VecDeque;
 
-use zinder_core::{BlockHeight, BlockId, CanonicalBlockFactsSequenceDigestBuilder};
+use zinder_canonical::CanonicalBlockFactsSequenceDigestBuilder;
+use zinder_core::{BlockHeight, BlockId};
 
 use super::{
     CanonicalSequenceCheckpoint, CanonicalStoreError,

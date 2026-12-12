@@ -14,12 +14,14 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use tokio_postgres::Client;
-use zinder_core::{
-    BlockHash, BlockHeight, BlockId, CanonicalBlockFactsSequenceDigest,
-    CanonicalBlockFactsSequenceDigestVersion, CommitmentTreeCheckpoint, CommitmentTreeFrontier,
-    Network, NetworkUpgradeActivations, NetworkUpgradeActivationsFingerprintVersion,
-    ShieldedProtocol, SubtreeRootArtifact, SubtreeRootHash, SubtreeRootIndex,
+use zinder_canonical::{
+    CanonicalBlockFactsSequenceDigest, CanonicalBlockFactsSequenceDigestVersion,
     decode_canonical_block_replay,
+};
+use zinder_core::{
+    BlockHash, BlockHeight, BlockId, CommitmentTreeCheckpoint, CommitmentTreeFrontier, Network,
+    NetworkUpgradeActivations, NetworkUpgradeActivationsFingerprintVersion, ShieldedProtocol,
+    SubtreeRootArtifact, SubtreeRootHash, SubtreeRootIndex,
     wire::{decode_internal_block_hash, encode_internal_block_hash},
 };
 use zinder_ingest::CommitmentTreeSizes;

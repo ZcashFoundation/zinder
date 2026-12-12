@@ -49,7 +49,7 @@ pub(crate) use zinder_segments::supplement::{
 pub(crate) fn reconstruct_canonical_block_facts(
     block_header: zinder_core::BlockHeaderArtifact,
     record: &BlockSupplementRecord,
-) -> Result<zinder_core::CanonicalBlockFacts, SettledSupplementSegmentError> {
+) -> Result<zinder_canonical::CanonicalBlockFacts, SettledSupplementSegmentError> {
     zinder_segments::supplement::reconstruct_canonical_block_facts(block_header, record)
         .map_err(Into::into)
 }

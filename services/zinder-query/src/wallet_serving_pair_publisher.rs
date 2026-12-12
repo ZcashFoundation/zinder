@@ -54,13 +54,11 @@ use thiserror::Error;
 use tokio::{sync::watch, task::JoinHandle, time::Instant};
 use tokio_util::sync::CancellationToken;
 use zinder_core::Network;
-use zinder_proto::{
-    v1::{
-        ingest::{CanonicalWriterFence, CanonicalWriterStatusResponse},
-        ops::ReorgWindowExceededDetail,
-    },
-    wire::canonical_writer_fence_message,
+use zinder_proto::v1::{
+    ingest::{CanonicalWriterFence, CanonicalWriterStatusResponse},
+    ops::ReorgWindowExceededDetail,
 };
+use zinder_runtime::canonical_writer_fence_message;
 use zinder_runtime::{
     AuthenticatedChannel, CanonicalFenceConvergence, CanonicalFenceConvergenceError,
     CanonicalFenceConvergencePolicy, CanonicalFenceDivergence, CanonicalFenceLag,
@@ -2515,14 +2513,16 @@ mod tests {
         server_reflection_request::MessageRequest, server_reflection_response::MessageResponse,
     };
     use tonic_types::StatusExt as _;
+    use zinder_canonical::{
+        CanonicalBlockFacts, CanonicalBlockFactsDigestVersion,
+        CanonicalBlockFactsSequenceDigestVersion, CanonicalBlockReplayFormatVersion,
+        SerializedBytesDigest, encode_canonical_block_replay,
+    };
     use zinder_core::{
         BlockHash, BlockHeaderArtifact, BlockHeight, BlockHeightRange, BlockId, BlockSelector,
-        CanonicalBlockFacts, CanonicalBlockFactsDigestVersion,
-        CanonicalBlockFactsSequenceDigestVersion, CanonicalBlockReplayFormatVersion, ChainEpochId,
-        ChainTipMetadata, CommitmentTreeCheckpoint, CommitmentTreeFrontiers, ConsensusBranchId,
-        Network, NetworkUpgradeActivation, NetworkUpgradeActivations, SerializedBytesDigest,
-        TransparentLockHash, UnixTimestampMillis, encode_canonical_block_replay,
-        wire::encode_zinder_native_chain_name,
+        ChainEpochId, ChainTipMetadata, CommitmentTreeCheckpoint, CommitmentTreeFrontiers,
+        ConsensusBranchId, Network, NetworkUpgradeActivation, NetworkUpgradeActivations,
+        TransparentLockHash, UnixTimestampMillis, wire::encode_zinder_native_chain_name,
     };
     use zinder_proto::{
         capabilities::{
@@ -8919,7 +8919,7 @@ mod tests {
         let tip = BlockId::new(BlockHeight::new(3), BlockHash::from_bytes([0x33; 32]));
         WalletCanonicalSourceIdentity::new(
             WalletProjectionSourcePosition::new(ChainEpochId::new(3), tip, event_sequence),
-            zinder_core::CanonicalBlockFactsSequenceDigest::from_admitted_checkpoint_parts(
+            zinder_canonical::CanonicalBlockFactsSequenceDigest::from_admitted_checkpoint_parts(
                 CanonicalBlockFactsSequenceDigestVersion::V1,
                 3,
                 [sequence_digest_byte; 32],
@@ -9032,7 +9032,7 @@ mod tests {
         height: BlockHeight,
         block_hash: BlockHash,
         parent_hash: BlockHash,
-    ) -> Result<CanonicalBuildBlock, zinder_core::CanonicalBlockReplayEncodeError> {
+    ) -> Result<CanonicalBuildBlock, zinder_canonical::CanonicalBlockReplayEncodeError> {
         let facts = CanonicalBlockFacts {
             block_header: BlockHeaderArtifact::new(
                 height,

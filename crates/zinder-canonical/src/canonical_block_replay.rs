@@ -8,14 +8,17 @@
 use prost::Message;
 use thiserror::Error;
 
-use crate::wire::{encode_internal_block_hash, encode_internal_transaction_id};
 use crate::{
-    AuthDigest, BlockHash, BlockHeaderArtifact, BlockHeight, CanonicalBlockFacts,
-    CanonicalBlockFactsDigest, CanonicalBlockFactsDigestVersion, CanonicalTransactionFacts,
-    ConsensusBranchId, LockTime, LockboxDeposit, PrivacyShape, SerializedBytesDigest,
-    TransactionComponentCounts, TransactionId, TransactionIntrinsicValueBalances,
-    TransactionPublicFacts, TransactionVersion, TransparentInputFact, TransparentLock,
-    TransparentOutPoint, TransparentOutputFact, UnsupportedSection, Wtxid,
+    CanonicalBlockFacts, CanonicalBlockFactsDigest, CanonicalBlockFactsDigestVersion,
+    CanonicalTransactionFacts, SerializedBytesDigest,
+};
+use zinder_core::wire::{encode_internal_block_hash, encode_internal_transaction_id};
+use zinder_core::{
+    AuthDigest, BlockHash, BlockHeaderArtifact, BlockHeight, ConsensusBranchId, LockTime,
+    LockboxDeposit, PrivacyShape, TransactionComponentCounts, TransactionId,
+    TransactionIntrinsicValueBalances, TransactionPublicFacts, TransactionVersion,
+    TransparentInputFact, TransparentLock, TransparentOutPoint, TransparentOutputFact,
+    UnsupportedSection, Wtxid,
 };
 
 /// Version of the durable semantic replay format for [`CanonicalBlockFacts`].
@@ -609,7 +612,7 @@ fn transaction_public_facts_record(facts: &TransactionPublicFacts) -> Transactio
             .unsupported_sections
             .iter()
             .copied()
-            .map(unsupported_section_id)
+            .map(|section| u32::from(section.id()))
             .collect(),
         explicit_fee_zat: facts.explicit_fee_zat,
         zip233_amount_zat: facts.zip233_amount_zat,
@@ -862,13 +865,6 @@ fn privacy_shape_from_id(
             field: "payload.transactions.public_facts.privacy_shape",
             discriminant,
         }),
-    }
-}
-
-const fn unsupported_section_id(section: UnsupportedSection) -> u32 {
-    match section {
-        UnsupportedSection::FutureVersionHeader => 1,
-        UnsupportedSection::FutureShieldedProtocol => 2,
     }
 }
 
@@ -1243,12 +1239,15 @@ mod tests {
         encode_canonical_block_replay,
     };
     use crate::{
-        AuthDigest, BlockHash, BlockHeaderArtifact, BlockHeight, CanonicalBlockFacts,
-        CanonicalBlockFactsDigestVersion, CanonicalTransactionFacts, ConsensusBranchId, LockTime,
-        LockboxDeposit, PrivacyShape, SerializedBytesDigest, TransactionComponentCounts,
-        TransactionId, TransactionIntrinsicValueBalances, TransactionPublicFacts,
-        TransactionVersion, TransparentInputFact, TransparentOutPoint, TransparentOutputFact,
-        UnsupportedSection, Wtxid,
+        CanonicalBlockFacts, CanonicalBlockFactsDigestVersion, CanonicalTransactionFacts,
+        SerializedBytesDigest,
+    };
+    use zinder_core::{
+        AuthDigest, BlockHash, BlockHeaderArtifact, BlockHeight, ConsensusBranchId, LockTime,
+        LockboxDeposit, PrivacyShape, TransactionComponentCounts, TransactionId,
+        TransactionIntrinsicValueBalances, TransactionPublicFacts, TransactionVersion,
+        TransparentInputFact, TransparentOutPoint, TransparentOutputFact, UnsupportedSection,
+        Wtxid,
     };
 
     #[test]

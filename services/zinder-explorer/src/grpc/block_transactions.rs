@@ -4,10 +4,10 @@ use std::collections::{BTreeMap, HashMap};
 
 use tokio_stream::StreamExt as _;
 use tonic::{Request, Response, Status};
+use zinder_canonical::{CanonicalBlockFacts, CanonicalTransactionFacts};
 use zinder_core::{
     BlockFinalNoteCommitmentRoots as CoreFinalRoots, BlockHash, BlockHeight, BlockHeightRange,
-    CanonicalBlockFacts, CanonicalTransactionFacts, ChainEpoch, NetworkUpgradeActivations,
-    TransactionId, TransactionLocation, TransparentOutPoint,
+    ChainEpoch, NetworkUpgradeActivations, TransactionId, TransactionLocation, TransparentOutPoint,
     wire::{decode_rpc_block_hash_hex, encode_height_key_ascending, encode_rpc_transaction_id_hex},
 };
 use zinder_materialized_views::MaterializedViewRead;

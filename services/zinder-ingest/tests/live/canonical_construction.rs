@@ -12,9 +12,12 @@ use std::{
 
 use eyre::{Result, eyre};
 use tempfile::tempdir;
+use zinder_canonical::{
+    CanonicalBlockFactsDigestVersion, CanonicalBlockFactsSequenceDigestVersion,
+    CanonicalBlockReplayFormatVersion,
+};
 use zinder_core::{
-    BlockHeight, CanonicalBlockFactsDigestVersion, CanonicalBlockFactsSequenceDigestVersion,
-    CanonicalBlockReplayFormatVersion, Network, NetworkUpgradeActivations,
+    BlockHeight, Network, NetworkUpgradeActivations,
     wire::{encode_rpc_block_hash_hex, encode_zinder_native_chain_name},
 };
 use zinder_ingest::{

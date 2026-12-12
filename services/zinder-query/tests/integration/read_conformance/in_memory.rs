@@ -15,9 +15,11 @@ use std::{
 
 use async_trait::async_trait;
 use eyre::{ensure, eyre};
+use zinder_canonical::{
+    CanonicalBlockFactsSequenceDigest, CanonicalBlockFactsSequenceDigestVersion,
+};
 use zinder_core::{
     BlockBlobArtifact, BlockHash, BlockHeaderArtifact, BlockHeight, BlockHeightRange, BlockId,
-    CanonicalBlockFactsSequenceDigest, CanonicalBlockFactsSequenceDigestVersion,
     CanonicalHistoryBounds, ChainEpoch, ChainEpochId, ChainTipMetadata, CommitmentTreeAccumulator,
     CommitmentTreeCheckpoint, CommitmentTreeFrontiers, CompactBlockArtifact, Network,
     NetworkUpgradeActivations, NetworkUpgradeActivationsFingerprintVersion, ShieldedProtocol,

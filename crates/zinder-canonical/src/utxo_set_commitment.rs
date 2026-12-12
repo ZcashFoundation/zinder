@@ -220,7 +220,7 @@ fn fold_lanes(
 mod tests {
     use super::*;
     use crate::wire::UtxoSetCommitmentLock;
-    use crate::{BlockHeight, TransactionId, TransparentOutPoint};
+    use zinder_core::{BlockHeight, TransactionId, TransparentOutPoint};
 
     /// Number of `u16` lanes in the accumulator.
     const COMMITMENT_LANE_COUNT: usize = UTXO_SET_COMMITMENT_LEN / 2;

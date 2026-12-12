@@ -176,9 +176,9 @@ mod tests {
     use parking_lot::{Condvar, Mutex};
     use serde_json::json;
     use tokio::{sync::mpsc, task::JoinSet, time::timeout};
+    use zinder_canonical::SerializedBytesDigest;
     use zinder_core::{
-        BlockHeight, BlockId, Network, NetworkUpgradeActivations, SerializedBytesDigest,
-        TransactionId,
+        BlockHeight, BlockId, Network, NetworkUpgradeActivations, TransactionId,
         wire::{encode_branch_id_hex, encode_rpc_block_hash_hex, encode_rpc_transaction_id_hex},
     };
     use zinder_source::NodeAuth;

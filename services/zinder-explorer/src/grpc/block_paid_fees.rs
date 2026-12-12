@@ -4,9 +4,10 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use tokio_stream::StreamExt as _;
 use tonic::Status;
+use zinder_canonical::CanonicalTransactionFacts;
 use zinder_core::{
-    BlockHash, BlockHeight, CanonicalTransactionFacts, ChainEpoch, PendingTransactionFee,
-    TransactionFeeBasis, TransactionId, TransparentOutPoint,
+    BlockHash, BlockHeight, ChainEpoch, PendingTransactionFee, TransactionFeeBasis, TransactionId,
+    TransparentOutPoint,
 };
 use zinder_proto::v1::explorer::{BlockSummary, CoinbaseTransactionSummary};
 use zinder_query::CanonicalReader;
@@ -551,8 +552,9 @@ mod tests {
     use std::sync::Arc;
 
     use parking_lot::RwLock;
+    use zinder_canonical::SerializedBytesDigest;
     use zinder_core::{
-        LockTime, Network, PrivacyShape, SerializedBytesDigest, TransactionComponentCounts,
+        LockTime, Network, PrivacyShape, TransactionComponentCounts,
         TransactionIntrinsicValueBalances, TransactionLocation, TransactionPublicFacts,
         TransactionVersion, TransparentInputFact, TransparentLockHash, TransparentOutPoint,
         TransparentOutputFact, TransparentSpendFact, TransparentUnspentOutput,

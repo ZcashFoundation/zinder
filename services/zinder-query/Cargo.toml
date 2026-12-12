@@ -31,6 +31,7 @@ tonic-health.workspace = true
 tonic-reflection.workspace = true
 tonic-types.workspace = true
 tracing.workspace = true
+zinder-canonical.workspace = true
 zinder-core.workspace = true
 zinder-postgres.workspace = true
 zinder-proto.workspace = true

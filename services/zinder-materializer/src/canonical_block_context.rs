@@ -21,13 +21,15 @@ use std::{
     time::Instant,
 };
 
+use zinder_canonical::{
+    CanonicalBlockFacts, CanonicalTransactionFacts, ValidatedCanonicalBlockReplay,
+};
 use zinder_core::{
     BlockFinalNoteCommitmentRoots, BlockHash, BlockHeaderArtifact, BlockHeight, BlockHeightRange,
-    CanonicalBlockFacts, CanonicalTransactionFacts, CommitmentTreeAccumulator,
-    CompactBlockArtifact, Network, NetworkUpgradeActivations, TransactionFactsArtifact,
-    TransactionId, TransactionIntrinsicValueBalances, TransactionLocation, TransparentInputFact,
-    TransparentInputKind, TransparentLockHash, TransparentOutPoint, TransparentOutputFact,
-    TransparentSpendFact, ValidatedCanonicalBlockReplay,
+    CommitmentTreeAccumulator, CompactBlockArtifact, Network, NetworkUpgradeActivations,
+    TransactionFactsArtifact, TransactionId, TransactionIntrinsicValueBalances,
+    TransactionLocation, TransparentInputFact, TransparentInputKind, TransparentLockHash,
+    TransparentOutPoint, TransparentOutputFact, TransparentSpendFact,
 };
 use zinder_materialized_views::{
     BlockCommitContext, BlockCommitInput, TransactionIntrinsicValueBalanceFacts,

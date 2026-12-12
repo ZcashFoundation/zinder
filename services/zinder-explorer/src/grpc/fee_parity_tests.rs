@@ -14,14 +14,16 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use zinder_canonical::{
+    CanonicalTransactionFacts, SerializedBytesDigest, wire::derive_lightwalletd_compact_fee,
+};
 use zinder_core::{
-    ArtifactSchemaVersion, BlockHash, BlockHeight, BlockHeightRange, CanonicalTransactionFacts,
-    ChainEpoch, ChainEpochId, ChainTipMetadata, LockTime, Network, SerializedBytesDigest,
-    TransactionComponentCounts, TransactionFactsArtifact, TransactionId,
-    TransactionIntrinsicValueBalances, TransactionLocation, TransactionPublicFacts,
+    ArtifactSchemaVersion, BlockHash, BlockHeight, BlockHeightRange, ChainEpoch, ChainEpochId,
+    ChainTipMetadata, LockTime, Network, TransactionComponentCounts, TransactionFactsArtifact,
+    TransactionId, TransactionIntrinsicValueBalances, TransactionLocation, TransactionPublicFacts,
     TransactionVersion, TransparentInputFact, TransparentLockHash, TransparentOutPoint,
     TransparentOutputFact, TransparentSpendFact, UnixTimestampMillis, UnsupportedSection,
-    classify_privacy_shape, transaction_fee_zat, wire::derive_lightwalletd_compact_fee,
+    classify_privacy_shape, transaction_fee_zat,
 };
 use zinder_materialized_views::{
     BlockCommitContext, BlockCommitInput, BlockKeyedConsumer, ChainEventDispatchInputs,

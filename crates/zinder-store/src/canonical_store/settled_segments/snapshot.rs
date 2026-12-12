@@ -14,9 +14,9 @@ use std::{
 use parking_lot::Mutex;
 use prost::Message as _;
 use sha2::{Digest as _, Sha256};
+use zinder_canonical::SerializedBytesDigest;
 use zinder_core::{
-    BlockHash, BlockHeight, BlockHeightRange, Network, SerializedBytesDigest,
-    wire::decode_internal_block_hash,
+    BlockHash, BlockHeight, BlockHeightRange, Network, wire::decode_internal_block_hash,
 };
 use zinder_proto::compat::lightwalletd;
 

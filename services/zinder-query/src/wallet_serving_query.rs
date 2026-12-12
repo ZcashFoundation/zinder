@@ -10,14 +10,16 @@ use std::{
 use async_trait::async_trait;
 use tokio::sync::mpsc;
 use tracing::Instrument as _;
-use zinder_core::{
-    BlockHash, BlockHeight, BlockHeightRange, BlockId, BlockSelector,
+use zinder_canonical::{
     CanonicalBlockFactsSequenceDigest, CanonicalBlockFactsSequenceDigestVersion,
-    CanonicalHistoryBounds, ChainEpoch, ChainEpochId, ChainEpochPin, CompactBlockNullifiers,
-    CompactPool, MAX_OUTPOINTS_PER_SPEND_STATUS_REQUEST, MinedTransaction,
-    MinedTransactionChainContext, NetworkUpgradeActivations, RawTransactionBytes, StandardFee,
-    TransactionId, TransparentAddressBalance, TransparentAddressTxIndexArtifact,
-    TransparentLockHash, TransparentOutPoint, TransparentOutpointSpendStatus, TxStatus,
+};
+use zinder_core::{
+    BlockHash, BlockHeight, BlockHeightRange, BlockId, BlockSelector, CanonicalHistoryBounds,
+    ChainEpoch, ChainEpochId, ChainEpochPin, CompactBlockNullifiers, CompactPool,
+    MAX_OUTPOINTS_PER_SPEND_STATUS_REQUEST, MinedTransaction, MinedTransactionChainContext,
+    NetworkUpgradeActivations, RawTransactionBytes, StandardFee, TransactionId,
+    TransparentAddressBalance, TransparentAddressTxIndexArtifact, TransparentLockHash,
+    TransparentOutPoint, TransparentOutpointSpendStatus, TxStatus,
 };
 use zinder_proto::capabilities::{
     WALLET_BROADCAST_TRANSACTION_V1, WALLET_READ_FULL_BLOCK_AT_V1, WALLET_READ_FULL_BLOCK_RANGE_V1,
@@ -209,9 +211,11 @@ mod subtree_root_tests;
 mod tests {
     use std::{error::Error, sync::Arc, time::Duration};
 
+    use zinder_canonical::{
+        CanonicalBlockFactsSequenceDigest, CanonicalBlockFactsSequenceDigestVersion,
+    };
     use zinder_core::{
-        BlockHash, BlockHeight, BlockId, CanonicalBlockFactsSequenceDigest,
-        CanonicalBlockFactsSequenceDigestVersion, ChainEpochId, Network, TransparentLockHash,
+        BlockHash, BlockHeight, BlockId, ChainEpochId, Network, TransparentLockHash,
     };
     use zinder_testkit::{
         ChainFixture, WalletServingStoreFixture, sample_regtest_upgrade_activations,

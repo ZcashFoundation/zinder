@@ -468,8 +468,9 @@ async fn spawn_binary_ingest_control(
     };
     use zinder_proto::{
         v1::ingest::{CanonicalWriterStatusResponse, ingest_control_server::IngestControlServer},
-        wire::{canonical_writer_fence_message, encode_canonical_network_upgrade_schedule},
+        wire::encode_canonical_network_upgrade_schedule,
     };
+    use zinder_runtime::canonical_writer_fence_message;
 
     let fence = store.event_fence();
     let schedule = store

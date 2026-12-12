@@ -3,13 +3,15 @@
 use std::num::NonZeroU32;
 
 use rust_rocksdb::{DB, ReadOptions, WriteBatch};
+use zinder_canonical::{
+    CanonicalBlockFactsDigestVersion, CanonicalBlockReplayFormatVersion, SerializedBytesDigest,
+    decode_canonical_block_replay, encode_canonical_block_replay,
+};
 use zinder_core::{
     BlockFinalNoteCommitmentRoots, BlockHash, BlockHeaderArtifact, BlockHeight, BlockHeightRange,
-    BlockId, CanonicalBlockFactsDigestVersion, CanonicalBlockReplayFormatVersion, ChainEpochId,
-    DisplacedBlock, DisplacedBlockArchiveCoverage, DisplacedRootArchiveCoverage,
-    DisplacedRootCandidate, FinalNoteCommitmentRoot, SerializedBytesDigest, ShieldedProtocol,
-    TransactionId, TransparentOutputFact, UnixTimestampMillis, decode_canonical_block_replay,
-    encode_canonical_block_replay,
+    BlockId, ChainEpochId, DisplacedBlock, DisplacedBlockArchiveCoverage,
+    DisplacedRootArchiveCoverage, DisplacedRootCandidate, FinalNoteCommitmentRoot,
+    ShieldedProtocol, TransactionId, TransparentOutputFact, UnixTimestampMillis,
 };
 
 use super::{
@@ -1643,7 +1645,7 @@ fn validate_borrowed_record_with_context<'a>(
 fn extract_validated_archive_record<'a>(
     position: ArchivePosition,
     record: BorrowedArchiveRecord<'a>,
-    facts: &zinder_core::CanonicalBlockFacts,
+    facts: &zinder_canonical::CanonicalBlockFacts,
 ) -> Result<ValidatedArchiveRecord<'a>, CanonicalStoreError> {
     let transaction_ids = facts
         .transactions

@@ -5,12 +5,14 @@ use std::{
 };
 
 use rust_rocksdb::{DB, ReadOptions};
+use zinder_canonical::{
+    CanonicalBlockFacts, CanonicalBlockFactsDigest, CanonicalBlockFactsDigestVersion,
+    CanonicalBlockFactsSequenceDigest, CanonicalBlockFactsSequenceDigestBuilder,
+    CanonicalBlockFactsSequenceDigestVersion, CanonicalBlockReplayFormatVersion,
+    ValidatedCanonicalBlockReplay,
+};
 use zinder_core::{
-    BlockHash, BlockHeight, BlockHeightRange, BlockId, CanonicalBlockFacts,
-    CanonicalBlockFactsDigest, CanonicalBlockFactsDigestVersion, CanonicalBlockFactsSequenceDigest,
-    CanonicalBlockFactsSequenceDigestBuilder, CanonicalBlockFactsSequenceDigestVersion,
-    CanonicalBlockReplayFormatVersion, ValidatedCanonicalBlockReplay,
-    wire::decode_height_key_ascending,
+    BlockHash, BlockHeight, BlockHeightRange, BlockId, wire::decode_height_key_ascending,
 };
 
 use super::{
@@ -1052,7 +1054,7 @@ where
 
 #[derive(Debug)]
 pub(in crate::canonical_store) struct PersistedReplayStep {
-    pub(in crate::canonical_store) replay: zinder_core::ValidatedCanonicalBlockReplay,
+    pub(in crate::canonical_store) replay: zinder_canonical::ValidatedCanonicalBlockReplay,
     pub(in crate::canonical_store) logical_replay_bytes: u64,
 }
 

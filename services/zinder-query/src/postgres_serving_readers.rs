@@ -12,11 +12,12 @@ use std::{
 };
 
 use async_trait::async_trait;
+use zinder_canonical::CanonicalBlockFacts;
 use zinder_core::{
     BlockBlobArtifact, BlockFinalNoteCommitmentRoots, BlockHash, BlockHeaderArtifact, BlockHeight,
-    BlockHeightRange, CanonicalBlockFacts, CanonicalHistoryBounds, ChainEpoch, ChainEpochId,
-    CompactBlockArtifact, DisplacedBlock, DisplacedBlockArchiveCoverage, FinalNoteCommitmentRoot,
-    Network, NetworkUpgradeActivations, SubtreeRootArtifact, SubtreeRootIndex, SubtreeRootRange,
+    BlockHeightRange, CanonicalHistoryBounds, ChainEpoch, ChainEpochId, CompactBlockArtifact,
+    DisplacedBlock, DisplacedBlockArchiveCoverage, FinalNoteCommitmentRoot, Network,
+    NetworkUpgradeActivations, SubtreeRootArtifact, SubtreeRootIndex, SubtreeRootRange,
     TransactionId, TransactionLocation,
 };
 use zinder_postgres::{

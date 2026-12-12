@@ -8,11 +8,11 @@ use bytes::Bytes;
 use lru::LruCache;
 use parking_lot::Mutex;
 use prost::Message as _;
+use zinder_canonical::CanonicalBlockFacts;
 use zinder_core::wire::decode_internal_block_hash;
 use zinder_core::{
     BlockBlobArtifact, BlockHash, BlockHeaderArtifact, BlockHeight, BlockHeightRange, BlockId,
-    CanonicalBlockFacts, ChainTipMetadata, CompactBlockArtifact, Network, TransactionBlobArtifact,
-    TransactionLocation,
+    ChainTipMetadata, CompactBlockArtifact, Network, TransactionBlobArtifact, TransactionLocation,
 };
 use zinder_proto::compat::lightwalletd::{CompactBlock, EncodedBlock};
 use zinder_segment_store::{SegmentBlobKey, SegmentBlobStore};
@@ -1981,15 +1981,17 @@ fn frame_or_splice_unframed_proto(
 #[cfg(test)]
 mod tests {
     use tempfile::TempDir;
+    use zinder_canonical::{
+        CanonicalBlockFacts, CanonicalBlockFactsDigestVersion,
+        CanonicalBlockFactsSequenceDigestBuilder, CanonicalBlockFactsSequenceDigestVersion,
+        CanonicalTransactionFacts, SerializedBytesDigest,
+    };
     use zinder_core::{
-        BlockHeaderArtifact, BlockHeight, BlockHeightRange, BlockId, CanonicalBlockFacts,
-        CanonicalBlockFactsDigestVersion, CanonicalBlockFactsSequenceDigestBuilder,
-        CanonicalBlockFactsSequenceDigestVersion, CanonicalTransactionFacts, CompactBlockArtifact,
+        BlockHeaderArtifact, BlockHeight, BlockHeightRange, BlockId, CompactBlockArtifact,
         CompactChainMetadata, CompactSaplingOutput, CompactSaplingSpend, CompactShieldedAction,
         CompactTransaction, CompactTransactionData, CompactTransparentOutput, LockTime, Network,
-        PrivacyShape, SerializedBytesDigest, TransactionComponentCounts, TransactionId,
-        TransactionIntrinsicValueBalances, TransactionPublicFacts, TransactionVersion,
-        UnsupportedSection,
+        PrivacyShape, TransactionComponentCounts, TransactionId, TransactionIntrinsicValueBalances,
+        TransactionPublicFacts, TransactionVersion, UnsupportedSection,
     };
     use zinder_proto::compat::lightwalletd::EncodedBlock;
     use zinder_proto::wire::decode_projected_block_nullifiers;

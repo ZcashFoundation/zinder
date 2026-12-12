@@ -16,8 +16,9 @@ use parking_lot::RwLock;
 use tempfile::TempDir;
 use tokio_util::sync::CancellationToken;
 use zebra_chain::transaction::Transaction as ZebraTransaction;
+use zinder_canonical::CanonicalBlockFacts;
 use zinder_core::{
-    BlockFinalNoteCommitmentRoots, BlockHeight, BlockHeightRange, BlockId, CanonicalBlockFacts,
+    BlockFinalNoteCommitmentRoots, BlockHeight, BlockHeightRange, BlockId,
     CommitmentTreeAccumulator, CommitmentTreeCheckpoint, CommitmentTreeFrontier,
     CommitmentTreeFrontiers, ConsensusBranchId, Network, NetworkUpgradeActivation,
     NetworkUpgradeActivations, ShieldedProtocol, TransactionId, TransparentLockHash,
@@ -1873,7 +1874,7 @@ fn coinbase_output(
 
 fn coinbase_facts(
     source_block: &SourceBlock,
-) -> Result<zinder_core::CanonicalTransactionFacts, Box<dyn Error>> {
+) -> Result<zinder_canonical::CanonicalTransactionFacts, Box<dyn Error>> {
     source_block_facts(source_block)?
         .transactions
         .first()

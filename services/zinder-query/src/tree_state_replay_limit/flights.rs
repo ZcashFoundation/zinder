@@ -17,9 +17,10 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 use tracing::Instrument as _;
+use zinder_canonical::CanonicalBlockFactsSequenceDigest;
 use zinder_core::{
-    BlockHeight, BlockId, CanonicalBlockFactsSequenceDigest, CanonicalHistoryBounds, ChainEpoch,
-    Network, NetworkUpgradeActivationsFingerprint,
+    BlockHeight, BlockId, CanonicalHistoryBounds, ChainEpoch, Network,
+    NetworkUpgradeActivationsFingerprint,
 };
 use zinder_postgres::{PostgresCanonicalSnapshot, PreparedTreeState};
 use zinder_store::{ServedTreeState, TreeStateLookup, TreeStateReplayOutcome};

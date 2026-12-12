@@ -62,10 +62,12 @@ use std::{io, num::NonZeroU32, path::PathBuf};
 
 use sha2::{Digest as _, Sha256};
 use thiserror::Error;
+use zinder_canonical::{
+    CanonicalBlockFactsDigestVersion, CanonicalBlockFactsSequenceDigest,
+    CanonicalBlockFactsSequenceDigestVersion, CanonicalBlockReplayFormatVersion,
+};
 use zinder_core::{
-    ArtifactSchemaVersion, BlockHeight, BlockId, CanonicalBlockFactsDigestVersion,
-    CanonicalBlockFactsSequenceDigest, CanonicalBlockFactsSequenceDigestVersion,
-    CanonicalBlockReplayFormatVersion, ChainEpochId, CommitmentTreeCheckpoint,
+    ArtifactSchemaVersion, BlockHeight, BlockId, ChainEpochId, CommitmentTreeCheckpoint,
     CommitmentTreeFrontiers, MAX_COMMITMENT_TREE_FRONTIER_FINAL_STATE_BYTES,
     NetworkUpgradeActivations, NetworkUpgradeActivationsFingerprint,
     NetworkUpgradeActivationsFingerprintVersion, ShieldedProtocol,
@@ -1248,8 +1250,8 @@ impl CanonicalStoreError {
     }
 }
 
-impl From<zinder_core::CanonicalBlockReplayEncodeError> for CanonicalStoreError {
-    fn from(error: zinder_core::CanonicalBlockReplayEncodeError) -> Self {
+impl From<zinder_canonical::CanonicalBlockReplayEncodeError> for CanonicalStoreError {
+    fn from(error: zinder_canonical::CanonicalBlockReplayEncodeError) -> Self {
         Self::block_replay_sequence(error.to_string())
     }
 }

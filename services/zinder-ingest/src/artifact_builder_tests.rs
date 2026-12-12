@@ -622,7 +622,7 @@ fn version_7_zip_233_nsm_block_preserves_nsm_fact_and_compact_fee() -> Result<()
     assert_eq!(nsm_facts.public_facts.zip233_amount_zat, Some(100));
 
     let replayed =
-        zinder_core::decode_canonical_block_replay(positioned.replay_envelope.as_bytes())?;
+        zinder_canonical::decode_canonical_block_replay(positioned.replay_envelope.as_bytes())?;
     assert_eq!(replayed.facts(), &positioned.facts);
 
     let compact_nsm = positioned

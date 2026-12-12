@@ -2,10 +2,8 @@
 
 use std::path::Path;
 
-use zinder_core::{
-    CanonicalBlockFactsSequenceDigest, NetworkUpgradeActivationsFingerprintVersion,
-    ShieldedProtocol,
-};
+use zinder_canonical::CanonicalBlockFactsSequenceDigest;
+use zinder_core::{NetworkUpgradeActivationsFingerprintVersion, ShieldedProtocol};
 use zinder_store::{CanonicalOwnerCheckpointEvidence, CanonicalReorgPolicy, RocksDbCanonicalStore};
 use zinder_wallet_rocksdb::{RocksDbWalletFollowingStore, WalletRecoveryAdmissionConfig};
 

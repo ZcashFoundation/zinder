@@ -14,9 +14,11 @@ use std::{
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use zinder_canonical::{
+    CanonicalBlockFactsDigestVersion, CanonicalBlockFactsSequenceDigestVersion,
+};
 use zinder_core::{
-    BlockHash, BlockHeight, BlockId, CanonicalBlockFactsDigestVersion,
-    CanonicalBlockFactsSequenceDigestVersion, ConsensusBranchId, Network, NetworkUpgradeActivation,
+    BlockHash, BlockHeight, BlockId, ConsensusBranchId, Network, NetworkUpgradeActivation,
     NetworkUpgradeActivations, ShieldedProtocol, SubtreeRootArtifact, SubtreeRootHash,
     SubtreeRootIndex, SubtreeRootRange, wire::decode_zinder_native_chain_name,
 };

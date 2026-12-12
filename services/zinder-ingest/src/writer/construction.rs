@@ -2873,17 +2873,17 @@ mod tests {
             4,
             64,
         );
-        let facts = zinder_core::CanonicalBlockFacts {
+        let facts = zinder_canonical::CanonicalBlockFacts {
             block_header,
-            serialized_bytes_digest: zinder_core::SerializedBytesDigest::from_serialized_bytes(
+            serialized_bytes_digest: zinder_canonical::SerializedBytesDigest::from_serialized_bytes(
                 &height_value.to_be_bytes(),
             ),
             transactions: Vec::new(),
         };
-        let replay_envelope = zinder_core::encode_canonical_block_replay(
+        let replay_envelope = zinder_canonical::encode_canonical_block_replay(
             &facts,
-            zinder_core::CanonicalBlockReplayFormatVersion::CURRENT,
-            zinder_core::CanonicalBlockFactsDigestVersion::CURRENT,
+            zinder_canonical::CanonicalBlockReplayFormatVersion::CURRENT,
+            zinder_canonical::CanonicalBlockFactsDigestVersion::CURRENT,
         )?;
         let compact_transactions = if sapling_commitments.is_empty() {
             Vec::new()

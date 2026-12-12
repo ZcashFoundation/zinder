@@ -13,11 +13,14 @@ use std::{
 };
 
 use rust_rocksdb::{IteratorMode, WriteBatch, WriteOptions};
+use zinder_canonical::{
+    CanonicalBlockFacts, CanonicalBlockFactsDigestVersion, CanonicalBlockFactsSequenceDigest,
+    CanonicalBlockFactsSequenceDigestBuilder, CanonicalTransactionFacts,
+    ValidatedCanonicalBlockReplay,
+};
 use zinder_core::{
-    BlockHeight, BlockHeightRange, BlockId, CanonicalBlockFacts, CanonicalBlockFactsDigestVersion,
-    CanonicalBlockFactsSequenceDigest, CanonicalBlockFactsSequenceDigestBuilder,
-    CanonicalTransactionFacts, Network, TransparentInputFact, TransparentInputKind,
-    TransparentLockHash, TransparentOutPoint, ValidatedCanonicalBlockReplay,
+    BlockHeight, BlockHeightRange, BlockId, Network, TransparentInputFact, TransparentInputKind,
+    TransparentLockHash, TransparentOutPoint,
 };
 use zinder_store::{
     BoundedRocksDbOpen, CanonicalEventFence, CanonicalEventKind, CanonicalRetainedEvent,
@@ -1045,12 +1048,12 @@ fn inclusive_range_len(range: BlockHeightRange) -> Result<u64, RocksDbWalletErro
 
 fn extend_source_sequence_digest(
     source_sequence_digest_before: CanonicalBlockFactsSequenceDigest,
-    replay_digest: zinder_core::CanonicalBlockFactsDigest,
+    replay_digest: zinder_canonical::CanonicalBlockFactsDigest,
 ) -> Result<CanonicalBlockFactsSequenceDigest, RocksDbWalletError> {
     let expected_source_count = source_sequence_digest_before
         .block_count()
         .checked_add(1)
-        .ok_or(zinder_core::CanonicalBlockFactsSequenceLengthOverflow)?;
+        .ok_or(zinder_canonical::CanonicalBlockFactsSequenceLengthOverflow)?;
     let mut source_builder =
         CanonicalBlockFactsSequenceDigestBuilder::resume_from_prefix(source_sequence_digest_before);
     source_builder.try_append(replay_digest)?;
@@ -2703,19 +2706,21 @@ mod tests {
         statistics::Ticker,
     };
     use tempfile::TempDir;
-    use zinder_core::{
-        BlockHash, BlockHeaderArtifact, BlockHeight, BlockHeightRange, BlockId,
+    use zinder_canonical::{
         CanonicalBlockFacts, CanonicalBlockFactsDigest, CanonicalBlockFactsDigestVersion,
         CanonicalBlockFactsSequenceDigest, CanonicalBlockFactsSequenceDigestVersion,
-        CanonicalBlockReplayFormatVersion, CanonicalTransactionFacts, ChainTipMetadata,
+        CanonicalBlockReplayFormatVersion, CanonicalTransactionFacts, SerializedBytesDigest,
+        TransparentUtxoSetCommitment, encode_canonical_block_replay,
+    };
+    use zinder_core::{
+        BlockHash, BlockHeaderArtifact, BlockHeight, BlockHeightRange, BlockId, ChainTipMetadata,
         CommitmentTreeAccumulator, CommitmentTreeCheckpoint, CommitmentTreeFrontiers,
         CompactBlockArtifact, CompactChainMetadata, ConsensusBranchId, LockTime, Network,
-        NetworkUpgradeActivation, NetworkUpgradeActivations, PrivacyShape, SerializedBytesDigest,
+        NetworkUpgradeActivation, NetworkUpgradeActivations, PrivacyShape,
         TransactionComponentCounts, TransactionId, TransactionIntrinsicValueBalances,
         TransactionPublicFacts, TransactionVersion, TransparentInputFact, TransparentInputKind,
         TransparentLock, TransparentLockHash, TransparentOutPoint, TransparentOutputFact,
-        TransparentUtxoSetCommitment, UnixTimestampMillis, UnsupportedSection,
-        encode_canonical_block_replay,
+        UnixTimestampMillis, UnsupportedSection,
     };
     use zinder_store::{
         CanonicalBaselinePublication, CanonicalBuildBlock, CanonicalEventFence,
@@ -3680,7 +3685,7 @@ mod tests {
         parent_hash: [u8; 32],
         block_hash: [u8; 32],
         is_tip: bool,
-    ) -> Result<CanonicalBuildBlock, zinder_core::CanonicalBlockReplayEncodeError> {
+    ) -> Result<CanonicalBuildBlock, zinder_canonical::CanonicalBlockReplayEncodeError> {
         checkpointed_build_block_with_transactions(
             height,
             parent_hash,
@@ -3696,7 +3701,7 @@ mod tests {
         block_hash: [u8; 32],
         is_tip: bool,
         transactions: Vec<CanonicalTransactionFacts>,
-    ) -> Result<CanonicalBuildBlock, zinder_core::CanonicalBlockReplayEncodeError> {
+    ) -> Result<CanonicalBuildBlock, zinder_canonical::CanonicalBlockReplayEncodeError> {
         let block_height = BlockHeight::new(height);
         let block_hash = BlockHash::from_bytes(block_hash);
         let facts = CanonicalBlockFacts {

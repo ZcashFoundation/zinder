@@ -54,6 +54,7 @@ tracing.workspace = true
 tracing-opentelemetry.workspace = true
 tracing-subscriber.workspace = true
 url.workspace = true
+zinder-canonical.workspace = true
 zinder-core.workspace = true
 zinder-proto.workspace = true
 zinder-source.workspace = true

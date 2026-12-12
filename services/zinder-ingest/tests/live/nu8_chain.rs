@@ -30,9 +30,10 @@ use serde::Deserialize;
 use tempfile::TempDir;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
+use zinder_canonical::{CanonicalBlockFacts, ValidatedCanonicalBlockReplay};
 use zinder_core::{
-    BlockHash, BlockHeight, BlockHeightRange, CanonicalBlockFacts, Network,
-    NetworkUpgradeActivations, TransparentOutPoint, ValidatedCanonicalBlockReplay,
+    BlockHash, BlockHeight, BlockHeightRange, Network, NetworkUpgradeActivations,
+    TransparentOutPoint,
     wire::{decode_rpc_block_hash_hex, encode_rpc_block_hash_hex},
 };
 use zinder_ingest::{

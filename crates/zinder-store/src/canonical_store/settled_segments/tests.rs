@@ -13,14 +13,15 @@ use std::{
 use parking_lot::{Condvar, Mutex};
 use sha2::{Digest as _, Sha256};
 use tempfile::{NamedTempFile, TempDir};
+use zinder_canonical::{CanonicalBlockFacts, CanonicalTransactionFacts, SerializedBytesDigest};
 use zinder_core::{
     AuthDigest, BlockHash, BlockHeaderArtifact, BlockHeight, BlockHeightRange, BlockId,
-    CanonicalBlockFacts, CanonicalTransactionFacts, CompactBlockArtifact, CompactChainMetadata,
-    CompactSaplingOutput, CompactSaplingSpend, CompactShieldedAction, CompactTransaction,
-    CompactTransactionData, CompactTransparentInput, CompactTransparentOutput, ConsensusBranchId,
-    LockTime, Network, PrivacyShape, SerializedBytesDigest, TransactionComponentCounts,
-    TransactionId, TransactionIntrinsicValueBalances, TransactionPublicFacts, TransactionVersion,
-    TransparentInputFact, TransparentOutPoint, TransparentOutputFact, UnsupportedSection, Wtxid,
+    CompactBlockArtifact, CompactChainMetadata, CompactSaplingOutput, CompactSaplingSpend,
+    CompactShieldedAction, CompactTransaction, CompactTransactionData, CompactTransparentInput,
+    CompactTransparentOutput, ConsensusBranchId, LockTime, Network, PrivacyShape,
+    TransactionComponentCounts, TransactionId, TransactionIntrinsicValueBalances,
+    TransactionPublicFacts, TransactionVersion, TransparentInputFact, TransparentOutPoint,
+    TransparentOutputFact, UnsupportedSection, Wtxid,
 };
 
 use crate::{

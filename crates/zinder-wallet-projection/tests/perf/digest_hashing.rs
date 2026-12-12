@@ -16,10 +16,10 @@
 use std::hint::black_box;
 use std::time::{Duration, Instant};
 
-use zinder_core::wire::UtxoSetCommitmentElement;
+use zinder_canonical::TransparentUtxoSetCommitment;
+use zinder_canonical::wire::UtxoSetCommitmentElement;
 use zinder_core::{
     BlockHash, BlockHeight, BlockId, Network, TransactionId, TransparentLock, TransparentOutPoint,
-    TransparentUtxoSetCommitment,
 };
 use zinder_wallet_projection::{
     WalletAddressBalance, WalletAddressUnspentOutputKey, WalletOutpointKey,

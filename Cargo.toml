@@ -1,5 +1,6 @@
 [workspace]
 members = [
+    "crates/zinder-canonical",
     "crates/zinder-core",
     "crates/zinder-client",
     "crates/zinder-materialized-views",
@@ -144,6 +145,7 @@ zcash_transparent = { version = "=0.13.0-pre.1", default-features = false }
 zebra-chain = "19.0.0"
 zip32 = "0.3.0"
 zstd = "0.14"
+zinder-canonical = { version = "0.38.0", path = "crates/zinder-canonical" }
 zinder-core = { version = "0.38.0", path = "crates/zinder-core" }
 zinder-rocksdb-bulk-load = { path = "crates/zinder-rocksdb-bulk-load" }
 zinder-client = { version = "0.38.0", path = "crates/zinder-client" }
@@ -229,7 +231,10 @@ opt-level = 3
 # Unoptimized, a 200,000-output fixture takes about 55 seconds to build
 # instead of 3, which pushes UTXO tests past their timeouts on CI runners.
 # The `ChaCha` expansion is generic over its round count, so it compiles in
-# `zinder-core` rather than in `chacha20`.
+# `zinder-canonical` rather than in `chacha20`.
+[profile.dev.package.zinder-canonical]
+opt-level = 3
+
 [profile.dev.package.zinder-core]
 opt-level = 3
 
