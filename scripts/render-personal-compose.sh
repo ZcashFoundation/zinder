@@ -20,6 +20,7 @@ manifest="$(
 docker compose --env-file /dev/null -f - config --format json <<< "$manifest" \
   | jq -e --arg zinder "$zinder_image" '
     .services.zinder.image == $zinder
+    and (.services | has("zinder-migrate") | not)
     and (.services.zebra.image | test("@sha256:[0-9a-f]{64}$"))
   ' >/dev/null || {
   echo >&2 'personal Compose release manifest must pin both images by digest'

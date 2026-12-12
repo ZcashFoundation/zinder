@@ -295,6 +295,120 @@ fn ready_and_checkpoint_admission_refuse_a_tampered_segment_of_every_format() ->
     Ok(())
 }
 
+#[cfg(unix)]
+#[test]
+fn migration_links_sealed_segments_and_preserves_rollback() -> TestResult {
+    use crate::{RocksDbMigration, canonical_store::migration::test_migration};
+    use std::os::unix::fs::MetadataExt as _;
+    let temp = TempDir::new()?;
+    let root = temp.path().join("canonical");
+    drop(published_sealed_store(&root)?);
+    let alias = temp.path().join("alias");
+    std::os::unix::fs::symlink(&root, &alias)?;
+    RocksDbCanonicalStore::migrate(&alias, Network::ZcashTestnet, RocksDbMigration::Verify)?;
+    test_migration(&alias, RocksDbMigration::Apply)?;
+    let target = RocksDbCanonicalStore::active_path(&root)?;
+    for (kind, _) in SEGMENT_FORMATS {
+        assert_eq!(
+            sealed_segment_file(&root, kind)?.metadata()?.ino(),
+            sealed_segment_file(&target, kind)?.metadata()?.ino()
+        );
+    }
+    test_migration(&alias, RocksDbMigration::Prune)?;
+    assert!(alias.is_symlink());
+    assert!(!root.join("CURRENT").exists());
+    test_migration(&alias, RocksDbMigration::Verify)?;
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn migration_refuses_a_changed_settled_nonce_in_the_unpublished_sibling() -> TestResult {
+    use crate::{
+        RocksDbMigration, RocksDbOpenRole,
+        canonical_store::{
+            block_load::encode_block_header, migration::test_migration,
+            reader::decode_block_header, rocksdb::canonical_column_family_descriptors,
+        },
+        generation, open_bounded_rocksdb,
+    };
+    let temp = TempDir::new()?;
+    let root = temp.path().join("canonical");
+    let before = published_sealed_store(&root)?.ready_evidence();
+    process_crash::run_crash_child(
+        "canonical_store::builder::tests::migration::migration_crash_child",
+        &root,
+        "migration.verify",
+    )?;
+    let selected = generation::ActiveSet::read(&root)?;
+    let target = generation::path(&root, selected.migration.ok_or("no staged sibling")?.target)?;
+    {
+        let sibling = open_bounded_rocksdb(
+            RocksDbOpenRole::ExistingPrimary { path: &target },
+            RocksDbResourceBudget::for_local_tests(),
+            canonical_column_family_descriptors,
+        )?;
+        let db = &sibling.db;
+        let family = db
+            .cf_handle(BLOCK_HEADER_COLUMN_FAMILY)
+            .ok_or("missing header family")?;
+        let height = BlockHeight::new(2);
+        let key = encode_block_position(height);
+        let bytes = db.get_cf(&family, key)?.ok_or("missing settled header")?;
+        let mut header = decode_block_header(height, &bytes)?;
+        // Keep the stored hashes and parent links intact so only the digest changes.
+        header.nonce[0] ^= 1;
+        db.put_cf(&family, key, encode_block_header(&header))?;
+    }
+    let failure = test_migration(&root, RocksDbMigration::Apply)
+        .err()
+        .ok_or("published a damaged sibling")?;
+    assert!(
+        matches!(
+            &failure,
+            CanonicalStoreError::BlockReplaySequenceInvalid { reason }
+                if reason.contains("sequence digest does not match READY")
+        ),
+        "{failure}"
+    );
+    assert!(generation::ActiveSet::read(&root)? == selected);
+    assert!(target.join("CURRENT").is_file());
+    test_migration(&root, RocksDbMigration::Abort)?;
+    assert!(!target.try_exists()?);
+    assert_eq!(RocksDbCanonicalStore::active_path(&root)?, root);
+    RocksDbCanonicalStore::migrate(&root, Network::ZcashTestnet, RocksDbMigration::Verify)?;
+    assert_eq!(open_ready_sealed_store(&root)??.ready_evidence(), before);
+    Ok(())
+}
+
+#[test]
+fn migration_will_not_prune_after_a_settled_header_changes() -> TestResult {
+    use crate::{RocksDbMigration, canonical_store::migration::test_migration};
+    let temp = TempDir::new()?;
+    let root = temp.path().join("canonical");
+    drop(published_sealed_store(&root)?);
+    test_migration(&root, RocksDbMigration::Apply)?;
+    let store = open_ready_sealed_store(&root)??;
+    let db = &store.bounded_open.db;
+    let family = db
+        .cf_handle(BLOCK_HEADER_COLUMN_FAMILY)
+        .ok_or("missing header family")?;
+    let key = encode_block_position(BlockHeight::new(2));
+    let mut header = db.get_cf(&family, key)?.ok_or("missing settled header")?;
+    header[0] ^= 1;
+    db.put_cf(&family, key, header)?;
+    drop(family);
+    drop(store);
+    assert!(test_migration(&root, RocksDbMigration::Verify).is_err());
+    assert!(test_migration(&root, RocksDbMigration::Prune).is_err());
+    assert_eq!(
+        test_migration(&root, RocksDbMigration::Status)?.retained_generations,
+        1
+    );
+    assert!(root.join("CURRENT").is_file());
+    Ok(())
+}
+
 /// READY admission records the segments it verified, and a later admission
 /// still refuses a segment rewritten in place after that record.
 #[cfg(unix)]

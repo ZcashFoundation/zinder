@@ -673,12 +673,74 @@ configuration also needs a fresh build.
 Only [`zinder migrate apply`](../reference/configuration.md#storage-migrations)
 creates the tables. Migration 1 installs them and records the SHA-256 of the
 embedded SQL in a single transaction. Its backfill cursor is null. The writer
-inserts the first metadata row when construction starts. Readers and writers
-require the ledger checksum and all tables, including `canonical_standard_fee`.
+inserts the first metadata row when construction starts, binding the schema
+to its network. Subsequent migration commands check that network against
+the writer's configuration. `apply` checks it inside the migration transaction
+before changing the schema. Readers and writers require the ledger checksum
+and all tables, including `canonical_standard_fee`.
 
 A migration journal blocks normal opens even if the header would otherwise
-admit the binary. In RocksDB the `migration_journal` key in `default` is
-present. In PostgreSQL the `migration_journal` column is non-null.
+admit the binary. PostgreSQL uses a non-null `migration_journal` column.
+RocksDB records the pending sibling and phase in `<path>.active`. The
+sibling's `migration_journal` key in `default` advances in the same synced
+batch as each transformation. The runner opens the source as an existing
+RocksDB primary. This takes the same process-local and operating-system
+locks as a writer. Only the sibling receives transformed rows. The
+checkpoint shares immutable tables and settled segments by hard link.
+
+Before publishing a sibling, the runner cold-opens it and scans every
+retained block, including settled history. It checks the resulting sequence
+digest against READY and the original generation. The RocksDB database
+identity and decoded store control must match the source, including the
+cursor authentication key, construction manifest binding, activation
+schedule binding, and reorg policy. Both `zinder migrate verify` and
+`zinder migrate prune` perform the full scan on the active generation.
+Allow time to read the entire history.
+
+Under the primary lock the runner syncs a `.zinder-superseded` marker in
+the source directory and syncs that directory. It then syncs and renames
+one active-set pointer and syncs its parent directory. If interrupted
+before publication, `apply` repeats verification and `abort` removes the
+marker before releasing the source. Normal opens refuse a marked source
+with `MIGRATION_IN_PROGRESS` even if the pointer disappears.
+
+Generation zero is the original directory. Each open or migration resolves
+the configured path once. Retargeting a symlink affects subsequent opens.
+An attached reader follows the original physical root and its pointer.
+Writers recheck the selection after
+acquiring the primary lock and before repairing segments. Readers recheck
+after attaching. If the selection changed, both drop the old handle and
+retry against the new generation, including its compatibility floor.
+
+Give each secondary its own metadata directory. Omit `..` components from
+the path. The reader checks the nearest existing ancestor before creating
+missing parents. Keep metadata outside the original, active, and retained
+generation directories, including their subdirectories and aliases.
+Pruning removes entire siblings and the original segments
+directory, even while a reader follows the new generation. Secondary catch-up
+checks the selection before and after the read. A switch returns
+`STORE_GENERATION_CHANGED`
+and invalidates the admitted view. On retry the secondary opens the
+selected store, checks the header and store identity, and requires
+continuity with the last authenticated fence. The materializer defers
+backfills until canonical admission and replay succeed again. It checks the
+selection even when the writer phase, memory, or free space pauses replay.
+
+The previous generation remains until `zinder migrate prune`. Every
+secondary holds a shared lock on its generation directory. Pruning needs
+an exclusive lock on each retired directory. It removes generated sibling
+directories recursively, even if an earlier attempt already removed
+`CURRENT`. It keeps the original directory in place for ingest progress
+records and independent views. On every attempt, the superseded marker
+keeps that directory nonempty during RocksDB cleanup. A configured symlink
+therefore still resolves to the same active pointer after an interruption.
+Pruning removes the marker last, syncs the preserved directory, then
+syncs the parent directory before dropping retired IDs from the pointer.
+If pruning stops or a directory is busy, stop any remaining readers and
+retry.
+
+Only a contiguous chain of registered adjacent steps permits a migration.
+A gap requires a rebuild. The baseline has an empty RocksDB registry.
 
 For a matching identity, the binary's schema `B` must fall within the
 inclusive range `compat_floor <= B <= schema_version`. For example, a

@@ -6,11 +6,13 @@
 mod block_hash_index;
 mod canonical_store;
 pub use canonical_store::edge_snapshot;
+pub use canonical_store::migration::{MigrationStatus, RocksDbMigration};
 mod cgroup_memory;
 mod chain_event;
 mod event_stream;
 mod event_stream_wire;
 mod format;
+mod generation;
 mod kv;
 mod mempool_event;
 mod mempool_event_store;

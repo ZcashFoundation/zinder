@@ -2026,7 +2026,7 @@ async fn fixture_writer_config(
         .as_ref()
         .ok_or_else(|| eyre::eyre!("missing fixture segment store settings"))?;
     let pool = build_postgres_pool_config(pool);
-    zinder_postgres::apply_migrations(pool.clone()).await?;
+    zinder_postgres::apply_migrations(pool.clone(), zinder_core::Network::ZcashRegtest).await?;
     Ok(zinder_postgres::PostgresWriterConfig::new(
         pool,
         build_writable_segment_blob_store(segments)?,

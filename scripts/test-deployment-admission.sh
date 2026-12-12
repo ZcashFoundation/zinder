@@ -107,6 +107,7 @@ personal_compose_env=(
   docker compose --env-file /dev/null -f "$personal_compose" config --format json \
   | jq -e '
     .services.zinder.command == ["serve"]
+    and (.services | has("zinder-migrate") | not)
     and .services.zinder.environment.ZINDER_DEPLOYMENT__PROFILE == "light-wallet"
     and .services.zinder.environment.ZINDER_COMPAT__LISTEN_ADDR == "[::]:9067"
     and .services.zinder.environment.ZINDER_OPS__LISTEN_ADDR == "[::]:9108"
@@ -126,11 +127,13 @@ personal_compose_env=(
     and any(.services.zinder.volumes[]; .source == "zebra-auth" and .read_only == true)
   ' >/dev/null || fail "personal Compose changed its default configuration"
 
+personal_resolved="$temporary_directory/personal-resolved.json"
 "${personal_compose_env[@]}" DEPLOY_SERVE_MEMORY_LIMIT=4g DEPLOY_IMAGE=zinder:local DEPLOY_VERSION=local \
   ZINDER_DEPLOYMENT__PROFILE=wallet \
   ZINDER_NETWORK__NAME=zcash-testnet ZEBRA_NETWORK__NETWORK=Testnet \
   ZINDER_NODE__JSON_RPC_ADDR=http://zebra:18232 \
   docker compose --env-file /dev/null -f "$personal_compose" config --format json \
+  | tee "$personal_resolved" \
   | jq -e '
     (.services.zinder.mem_limit | tonumber) == 4294967296
     and .services.zinder.image == "zinder:local"
@@ -139,6 +142,14 @@ personal_compose_env=(
     and .services.zinder.environment.ZINDER_NODE__JSON_RPC_ADDR == "http://zebra:18232"
     and .services.zebra.environment.ZEBRA_NETWORK__NETWORK == "Testnet"
   ' >/dev/null || fail "personal Compose did not apply supported overrides"
+
+bash "$validator" --personal-compose-contract "$personal_resolved"
+jq '.services["zinder-migrate"].command = ["migrate", "apply"]' \
+  "$personal_resolved" > "$temporary_directory/personal-migrates.json"
+expect_rejected_because \
+  "the personal stack migrating RocksDB on startup" \
+  "personal RocksDB startup must not run a migration" \
+  --personal-compose-contract "$temporary_directory/personal-migrates.json"
 
 zinder_image_digest="sha256:$(printf '%064d' 1)"
 release_compose="$temporary_directory/zinder-personal-compose.yaml"
@@ -537,6 +548,32 @@ jq 'del(.services["zinder-prometheus"].networks.observability.aliases)' \
 expect_rejected \
   "a Compose contract omitting the prometheus network alias for Grafana" \
   --compose-contract "$invalid_compose"
+
+jq '.services["zinder-migrate"] = (.services["zinder-index"] | .command = ["migrate", "apply"])' \
+  "$resolved_compose" > "$invalid_compose"
+expect_rejected "automatic RocksDB migration" --compose-contract "$invalid_compose"
+
+postgres_compose="$temporary_directory/postgres.json"
+printf 'ZINDER_STORAGE__POSTGRES__MIGRATE_URL=owner\n' > "$temporary_directory/migrate.env"
+printf 'ZINDER_DEPLOYMENT__PROFILE=light-wallet\nZINDER_NETWORK__NAME=zcash-testnet\n' > "$temporary_directory/postgres.env"
+DEPLOY_CONTROL_SECRETS_DIR="$control_secrets" \
+DEPLOY_ZINDER_ENV="$temporary_directory/postgres.env" \
+DEPLOY_MIGRATE_ENV="$temporary_directory/migrate.env" \
+docker compose \
+  --env-file "$repository_root/deploy/profiles/testnet/deploy.env" \
+  -f "$repository_root/deploy/docker-compose.yml" \
+  -f "$repository_root/deploy/docker-compose.postgres.yml" \
+  config --format json > "$postgres_compose"
+bash "$validator" --compose-contract "$postgres_compose"
+jq 'del(.services["zinder-index"].depends_on["zinder-migrate"])' \
+  "$postgres_compose" > "$invalid_compose"
+expect_rejected "a PostgreSQL writer that bypasses migration" --compose-contract "$invalid_compose"
+jq '.services["zinder-migrate"].environment.ZINDER_STORAGE__ENGINE = "rocksdb"' \
+  "$postgres_compose" > "$invalid_compose"
+expect_rejected "a PostgreSQL job that migrates RocksDB" --compose-contract "$invalid_compose"
+jq '.services["zinder-index"].environment.ZINDER_STORAGE__POSTGRES__MIGRATE_URL = "owner"' \
+  "$resolved_compose" > "$invalid_compose"
+expect_rejected "migration credentials on the writer" --compose-contract "$invalid_compose"
 
 missing_state_init_compose="$temporary_directory/missing-state-init-compose.json"
 jq 'del(.services["state-init"]) | del(.services["zinder-index"].depends_on["state-init"])' \
@@ -1638,6 +1675,15 @@ sed '/job_name: "zinder-serve"/,/service: "zinder-serve"/s/service: "zinder-serv
 expect_rejected \
   "a deploy Prometheus config mislabeling the zinder-serve target" \
   --prometheus-config "$mislabeled_serve_prometheus"
+
+sed '/^      containers:/i\      initContainers:\n        - name: zinder-migrate\n          args: ["migrate", "apply"]' \
+  "$repository_root/deploy/kubernetes/statefulset.yaml" > "$temporary_directory/automatic-migration.yaml"
+expect_rejected "a pod migrating RocksDB on startup" --kubernetes-manifest "$temporary_directory/automatic-migration.yaml"
+
+native_index="$repository_root/deploy/systemd/native/zinder-native-index.service"
+bash "$validator" --native-index-unit "$native_index"
+sed '/^ExecStart=/i\ExecStartPre=/usr/local/bin/zinder migrate apply' "$native_index" > "$temporary_directory/automatic-migration.service"
+expect_rejected "native ingest migrating RocksDB on startup" --native-index-unit "$temporary_directory/automatic-migration.service"
 
 root_kube_manifest="$temporary_directory/root-statefulset.yaml"
 sed 's/runAsUser: 10001/runAsUser: 0/' \

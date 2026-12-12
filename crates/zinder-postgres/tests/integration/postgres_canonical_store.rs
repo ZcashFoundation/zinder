@@ -60,7 +60,7 @@ struct PostgresTestEnv {
 impl PostgresTestEnv {
     async fn setup(slug: &str) -> Result<Self> {
         let env = Self::empty(slug).await?;
-        zinder_postgres::apply_migrations(env.write_pool_config()).await?;
+        zinder_postgres::apply_migrations(env.write_pool_config(), Network::ZcashRegtest).await?;
         Ok(env)
     }
 
@@ -2934,7 +2934,10 @@ async fn writer_cannot_initialize_an_empty_schema_even_when_it_owns_it() -> Resu
         matches!(probe_ready_store(&pool, Network::ZcashRegtest).await, Err(PostgresStoreError::AdmissionRefused { reason })
         if reason.contains("migrate apply"))
     );
-    assert_eq!(zinder_postgres::migration_status(pool).await?, None);
+    assert_eq!(
+        zinder_postgres::migration_status(pool, Network::ZcashRegtest).await?,
+        None
+    );
     assert!(
         zinder_postgres::check_runtime_role(env.write_pool_config(), PostgresRuntimeRole::Writer)
             .await
@@ -3973,7 +3976,8 @@ async fn migration_refuses_schemas_containing_only_non_relational_objects() -> R
         );
         assert!(
             matches!(
-                zinder_postgres::apply_migrations(env.write_pool_config()).await,
+                zinder_postgres::apply_migrations(env.write_pool_config(), Network::ZcashRegtest)
+                    .await,
                 Err(PostgresStoreError::Header(
                     zinder_store::StoreAdmissionError::RebuildRequired
                 ))
@@ -4474,13 +4478,30 @@ async fn assert_prefetch_cancels(
 
 #[tokio::test]
 #[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn migration_rejects_the_wrong_network_inside_the_apply_transaction() -> Result<()> {
+    let env = PostgresTestEnv::setup("wrong_network").await?;
+    let writer = build_fee_test_writer(&env).await?;
+    assert!(matches!(
+        zinder_postgres::apply_migrations(env.write_pool_config(), Network::ZcashMainnet).await,
+        Err(PostgresStoreError::AdmissionRefused { reason }) if reason.contains("stored network")
+    ));
+    assert_eq!(
+        zinder_postgres::migration_status(env.read_pool_config(), writer.network()).await?,
+        Some(zinder_postgres::CANONICAL_SCHEMA_FORMAT_VERSION)
+    );
+    drop(writer);
+    env.cleanup().await
+}
+
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
 async fn migration_reapply_serializes_with_first_header_publication() -> Result<()> {
     check_runtime_database("migration_race", async |env, db| {
         let proxy = fee_commit_proxy::CommitProxy::start(&db.url).await?;
         let mut pool = PostgresPoolConfig::new(proxy.writer_url(db.url.clone())?, &env.schema_name);
         pool.ssl_mode = PostgresSslMode::Disable;
         let (header_read, resume) = proxy.pause_empty_select();
-        let apply = zinder_postgres::apply_migrations(pool);
+        let apply = zinder_postgres::apply_migrations(pool, Network::ZcashRegtest);
         tokio::pin!(apply);
         tokio::select! {
             result = &mut apply => return Err(eyre!("migration ended before reading the header: {result:?}")),
@@ -4512,7 +4533,7 @@ async fn migration_reapply_serializes_with_first_header_publication() -> Result<
         apply.await?;
         let _writer = writer.await?;
         let direct = PostgresPoolConfig::new(db.url.as_str().to_owned().into(), &env.schema_name);
-        zinder_postgres::apply_migrations(direct).await?;
+        zinder_postgres::apply_migrations(direct, Network::ZcashRegtest).await?;
         Ok(())
     }).await
 }
@@ -4531,17 +4552,27 @@ async fn migration_deadline_bounds_body_and_unknown_commit_and_allows_reapply() 
         pool.statement_timeout = Duration::from_secs(1);
 
         let mut commit = proxy.withhold_next_commit_response();
-        let result =
-            tokio::time::timeout(Duration::from_secs(5), apply_migrations(pool.clone())).await?;
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            apply_migrations(pool.clone(), Network::ZcashRegtest),
+        )
+        .await?;
         assert!(commit.try_recv().is_ok(), "the server must have committed");
         assert!(
             matches!(result, Err(PostgresStoreError::WriteDeadlineElapsed { .. })),
             "{result:?}"
         );
-        assert_eq!(migration_status(direct.clone()).await?, Some(1));
+        assert_eq!(
+            migration_status(direct.clone(), Network::ZcashRegtest).await?,
+            Some(1)
+        );
 
         let (mut header, _resume) = proxy.pause_empty_select();
-        let result = tokio::time::timeout(Duration::from_secs(5), apply_migrations(pool)).await?;
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            apply_migrations(pool, Network::ZcashRegtest),
+        )
+        .await?;
         assert!(
             header.try_recv().is_ok(),
             "the header response must be held"
@@ -4551,7 +4582,7 @@ async fn migration_deadline_bounds_body_and_unknown_commit_and_allows_reapply() 
             "{result:?}"
         );
         // The stalled transaction held the migration lock. A new apply must be able to acquire it.
-        apply_migrations(direct).await?;
+        apply_migrations(direct, Network::ZcashRegtest).await?;
         let ledger = db
             .admin
             .query_one("SELECT COUNT(*) FROM canonical.schema_migrations", &[])
@@ -4567,11 +4598,17 @@ async fn migration_deadline_bounds_body_and_unknown_commit_and_allows_reapply() 
 async fn migration_checks_the_ledger_even_with_a_current_header() -> Result<()> {
     use zinder_postgres::{apply_migrations, migration_status};
     let env = PostgresTestEnv::empty("ledger").await?;
-    assert_eq!(migration_status(env.write_pool_config()).await?, None);
-    apply_migrations(env.write_pool_config()).await?;
+    assert_eq!(
+        migration_status(env.write_pool_config(), Network::ZcashRegtest).await?,
+        None
+    );
+    apply_migrations(env.write_pool_config(), Network::ZcashRegtest).await?;
     let writer = build_fee_test_writer(&env).await?;
-    apply_migrations(env.write_pool_config()).await?;
-    assert_eq!(migration_status(env.write_pool_config()).await?, Some(1));
+    apply_migrations(env.write_pool_config(), Network::ZcashRegtest).await?;
+    assert_eq!(
+        migration_status(env.write_pool_config(), Network::ZcashRegtest).await?,
+        Some(1)
+    );
     assert_eq!(
         env.count_query(&format!(
             "SELECT COUNT(instance_id) FROM {}.canonical_writer_fence",
@@ -4598,13 +4635,13 @@ async fn migration_checks_the_ledger_even_with_a_current_header() -> Result<()> 
         ))
         .await?;
     assert!(
-        matches!(apply_migrations(env.write_pool_config()).await, Err(PostgresStoreError::AdmissionRefused { reason }) if reason.contains("checksum"))
+        matches!(apply_migrations(env.write_pool_config(), Network::ZcashRegtest).await, Err(PostgresStoreError::AdmissionRefused { reason }) if reason.contains("checksum"))
     );
     client
         .batch_execute(&format!("DROP TABLE {schema}.schema_migrations"))
         .await?;
     assert!(matches!(
-        apply_migrations(env.write_pool_config()).await,
+        apply_migrations(env.write_pool_config(), Network::ZcashRegtest).await,
         Err(PostgresStoreError::Header(
             zinder_store::StoreAdmissionError::RebuildRequired
         ))
@@ -4640,7 +4677,7 @@ async fn migration_overrides_permissive_owner_defaults() -> Result<()> {
             )
             .await?;
         let pool = PostgresPoolConfig::new(db.url.as_str().to_owned().into(), &env.schema_name);
-        zinder_postgres::apply_migrations(pool).await?;
+        zinder_postgres::apply_migrations(pool, Network::ZcashRegtest).await?;
         let grants = db.admin
             .query_one(
                 "SELECT has_schema_privilege('zinder_reader', $1::text, 'CREATE') AS reader_create,
@@ -4824,7 +4861,10 @@ async fn runtime_role_admission_uses_the_catalog_despite_the_login_search_path()
         let pool = PostgresPoolConfig::new(reader.to_string().into(), schema);
         zinder_postgres::check_runtime_role(pool.clone(), PostgresRuntimeRole::Reader).await?;
         runtime_refuses_login(&owner, schema).await?;
-        assert_eq!(zinder_postgres::migration_status(pool.clone()).await?, Some(1));
+        assert_eq!(
+            zinder_postgres::migration_status(pool.clone(), Network::ZcashRegtest).await?,
+            Some(1)
+        );
 
         let member = reader.username();
         let intermediary = db.fresh_role_name();
@@ -5116,7 +5156,7 @@ async fn check_runtime_database(
     let env = PostgresTestEnv::empty(label).await?;
     zinder_testkit::postgres::with_runtime_database(async |db| {
         let pool = PostgresPoolConfig::new(db.url.as_str().to_owned().into(), &env.schema_name);
-        zinder_postgres::apply_migrations(pool).await?;
+        zinder_postgres::apply_migrations(pool, Network::ZcashRegtest).await?;
         check(&env, db).await
     })
     .await

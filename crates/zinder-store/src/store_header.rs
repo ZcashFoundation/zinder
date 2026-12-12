@@ -62,6 +62,21 @@ impl StoreHeader {
         if migrating {
             return Err(StoreAdmissionError::MigrationInProgress);
         }
+        self.admit_with_path(
+            identity,
+            schema_version,
+            compat_floor,
+            crate::canonical_store::migration::has_path,
+        )
+    }
+
+    fn admit_with_path(
+        self,
+        identity: &[u8],
+        schema_version: u16,
+        compat_floor: u16,
+        path: fn(u16, u16) -> bool,
+    ) -> Result<(), StoreAdmissionError> {
         if identity != self.identity || compat_floor == 0 || compat_floor > schema_version {
             return Err(StoreAdmissionError::RebuildRequired);
         }
@@ -70,7 +85,9 @@ impl StoreHeader {
         }
         if self.schema_version > schema_version {
             return Err(
-                if self.identity == crate::CANONICAL_STORE_IDENTITY.as_bytes() {
+                if self.identity == crate::CANONICAL_STORE_IDENTITY.as_bytes()
+                    && path(schema_version, self.schema_version)
+                {
                     StoreAdmissionError::MigrationRequired
                 } else {
                     StoreAdmissionError::RebuildRequired
@@ -106,12 +123,29 @@ impl StoreHeader {
             .get(STORE_HEADER_KEY)
             .map_err(read_error)?
             .ok_or(StoreAdmissionError::RebuildRequired)?;
-        let [identity @ .., sh, sl, fh, fl] = bytes.as_slice() else {
-            return Err(StoreAdmissionError::RebuildRequired.into());
+        let stored = self.decode(&bytes)?;
+        self.admit(
+            stored.identity,
+            stored.schema_version,
+            stored.compat_floor,
+            false,
+        )?;
+        Ok(stored.schema_version)
+    }
+
+    pub(crate) fn decode(self, bytes: &[u8]) -> Result<Self, StoreAdmissionError> {
+        let [identity @ .., sh, sl, fh, fl] = bytes else {
+            return Err(StoreAdmissionError::RebuildRequired);
         };
-        let version = u16::from_be_bytes([*sh, *sl]);
-        self.admit(identity, version, u16::from_be_bytes([*fh, *fl]), false)?;
-        Ok(version)
+        let schema_version = u16::from_be_bytes([*sh, *sl]);
+        let compat_floor = u16::from_be_bytes([*fh, *fl]);
+        let stored = Self {
+            schema_version,
+            compat_floor,
+            ..self
+        };
+        stored.admit(identity, schema_version, compat_floor, false)?;
+        Ok(stored)
     }
 }
 
@@ -139,7 +173,7 @@ mod tests {
             compat_floor: 1,
         };
         for (schema, floor, expected) in [
-            (1, 1, Err(StoreAdmissionError::MigrationRequired)),
+            (1, 1, Err(StoreAdmissionError::RebuildRequired)),
             (2, 1, Ok(())),
             (2, 2, Ok(())),
             (3, 2, Ok(())),
@@ -156,6 +190,10 @@ mod tests {
                 Err(StoreAdmissionError::MigrationInProgress)
             );
         }
+        assert_eq!(
+            binary.admit_with_path(binary.identity, 1, 1, |from, to| (from, to) == (1, 2)),
+            Err(StoreAdmissionError::MigrationRequired)
+        );
         let wallet = StoreHeader {
             identity: b"wallet",
             ..binary

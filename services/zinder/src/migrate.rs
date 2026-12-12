@@ -1,3 +1,4 @@
+use zinder_core::Network;
 use zinder_runtime::{
     ConfigLoader, StorageEngine, ZinderConfig, resolve_postgres_migration_storage,
 };
@@ -9,38 +10,43 @@ pub(super) async fn run(args: MigrateArgs) -> Result<(), String> {
     let config: ZinderConfig = ConfigLoader::new()
         .with_file(args.config_path)
         .with_zinder_env()
-        .map_err(|error| error.to_string())?
-        .load()
-        .map_err(|error| error.to_string())?;
+        .and_then(ConfigLoader::load)
+        .map_err(|error| report_failure(args.action, None, "CONFIGURATION_INVALID", error))?;
     let engine = config.storage.engine.unwrap_or_default();
-    if engine != StorageEngine::Postgres {
-        return Err("select storage.engine=postgres to migrate a PostgreSQL schema".to_owned());
+    let invalid_config =
+        |error| report_failure(args.action, Some(engine), "CONFIGURATION_INVALID", error);
+    let network = config.network.resolve().map_err(invalid_config)?;
+    if engine == StorageEngine::Rocksdb {
+        let data_dir = zinder_runtime::validate_optional_data_dir(
+            args.data_dir.or_else(|| config.storage.data_dir.clone()),
+        )
+        .map_err(invalid_config)?;
+        let root = crate::config::resolve_canonical_primary(&config.storage, data_dir.as_deref());
+        return migrate_rocksdb(root, network, args.action).await;
     }
-    let settings = resolve_postgres_migration_storage(&config.storage.postgres)
-        .map_err(|error| error.to_string())?;
+    let settings =
+        resolve_postgres_migration_storage(&config.storage.postgres).map_err(invalid_config)?;
     let pool = zinder_query::build_postgres_pool_config(&settings);
     if matches!(args.action, MigrationAction::Apply) {
-        zinder_postgres::apply_migrations(pool.clone())
+        zinder_postgres::apply_migrations(pool.clone(), network)
             .await
-            .map_err(|error| {
-                if let zinder_postgres::PostgresStoreError::WriteDeadlineElapsed { .. } = error {
-                    format!("{error}. The transaction may have committed. It is safe to rerun zinder migrate apply.")
-                } else {
-                    error.to_string()
-                }
-            })?;
+            .map_err(|error| postgres_apply_error(&error))?;
     }
     let target = zinder_postgres::CANONICAL_SCHEMA_FORMAT_VERSION;
-    let version = zinder_postgres::migration_status(pool)
+    let version = zinder_postgres::migration_status(pool, network)
         .await
         .map_err(|error| {
-            if let zinder_postgres::PostgresStoreError::Header(refusal) = &error {
-                report_refusal(args.action, engine, target, header_reason(*refusal));
-            } else if let zinder_postgres::PostgresStoreError::AdmissionRefused { reason } = &error
-            {
-                report_refusal(args.action, engine, target, reason);
-            }
-            error.to_string()
+            use zinder_postgres::PostgresStoreError;
+            let reason = if let PostgresStoreError::Header(refusal) = &error {
+                header_reason(*refusal)
+            } else if matches!(error, PostgresStoreError::Config { .. }) {
+                "CONFIGURATION_INVALID"
+            } else if matches!(error, PostgresStoreError::AdmissionRefused { .. }) {
+                "ADMISSION_REFUSED"
+            } else {
+                "STORAGE_UNAVAILABLE"
+            };
+            report_failure(args.action, Some(engine), reason, error)
         })?;
     let status = if version.is_some() {
         "current"
@@ -79,6 +85,16 @@ pub(super) async fn run(args: MigrateArgs) -> Result<(), String> {
     Ok(())
 }
 
+fn postgres_apply_error(error: &zinder_postgres::PostgresStoreError) -> String {
+    if let zinder_postgres::PostgresStoreError::WriteDeadlineElapsed { .. } = error {
+        format!(
+            "{error}. The transaction may have committed. It is safe to rerun zinder migrate apply."
+        )
+    } else {
+        error.to_string()
+    }
+}
+
 fn header_reason(refusal: zinder_store::StoreAdmissionError) -> &'static str {
     zinder_runtime::ReadinessCause::from(refusal)
         .store_admission_reason()
@@ -86,14 +102,85 @@ fn header_reason(refusal: zinder_store::StoreAdmissionError) -> &'static str {
 }
 
 #[allow(clippy::print_stdout, reason = "migration reports are CLI output")]
-fn report_refusal(action: MigrationAction, engine: StorageEngine, target: u16, reason: &str) {
+fn report_failure(
+    action: MigrationAction,
+    engine: Option<StorageEngine>,
+    reason: &'static str,
+    error: impl std::fmt::Display,
+) -> String {
     if matches!(action, MigrationAction::Status { json: true }) {
+        let target = engine.map(|engine| match engine {
+            StorageEngine::Rocksdb => zinder_store::CANONICAL_STORE_SCHEMA_VERSION,
+            StorageEngine::Postgres => zinder_postgres::CANONICAL_SCHEMA_FORMAT_VERSION,
+        });
         println!(
             "{}",
             serde_json::json!({
-                "engine": engine.as_str(), "status": "refused", "schema_version": null,
+                "engine": engine, "status": "refused", "schema_version": null,
                 "target_version": target, "reason": reason,
             })
         );
     }
+    error.to_string()
+}
+
+#[allow(clippy::print_stdout, reason = "migration reports are CLI output")]
+async fn migrate_rocksdb(
+    root: std::path::PathBuf,
+    network: Network,
+    action: MigrationAction,
+) -> Result<(), String> {
+    use zinder_store::{CanonicalStoreError, RocksDbCanonicalStore, RocksDbMigration};
+
+    let engine = Some(StorageEngine::Rocksdb);
+    let operation = match action {
+        MigrationAction::Status { .. } | MigrationAction::Plan => RocksDbMigration::Status,
+        MigrationAction::Apply => RocksDbMigration::Apply,
+        MigrationAction::Abort => RocksDbMigration::Abort,
+        MigrationAction::Verify => RocksDbMigration::Verify,
+        MigrationAction::Prune => RocksDbMigration::Prune,
+    };
+    let report = tokio::task::spawn_blocking(move || {
+        RocksDbCanonicalStore::migrate(&root, network, operation)
+    })
+    .await
+    .map_err(|error| report_failure(action, engine, "STORAGE_UNAVAILABLE", error))?
+    .map_err(|error| {
+        let reason = if let CanonicalStoreError::Header(refusal) = &error {
+            header_reason(*refusal)
+        } else if let CanonicalStoreError::PathUnavailable { source, .. } = &error {
+            if source.kind() == std::io::ErrorKind::InvalidData {
+                "ACTIVE_SET_INVALID"
+            } else {
+                "PATH_UNAVAILABLE"
+            }
+        } else if matches!(error, CanonicalStoreError::AdmissionRefused { .. }) {
+            "ADMISSION_REFUSED"
+        } else {
+            "STORAGE_UNAVAILABLE"
+        };
+        report_failure(action, engine, reason, error)
+    })?;
+    if matches!(action, MigrationAction::Status { json: true }) {
+        let mut status = serde_json::to_value(report)
+            .map_err(|error| report_failure(action, engine, "STORAGE_UNAVAILABLE", error))?;
+        status["engine"] = StorageEngine::Rocksdb.as_str().into();
+        println!("{status}");
+    } else if let Some(version) = report.schema_version {
+        println!(
+            "RocksDB schema {version}, target {}, {}, {} retained generation(s)",
+            report.target_version, report.status, report.retained_generations
+        );
+        if matches!(action, MigrationAction::Plan) && version < report.target_version {
+            println!(
+                "Stop all writers and readers and run zinder migrate apply to build and verify a sibling generation"
+            );
+        }
+    } else {
+        println!(
+            "Empty RocksDB store. The writer will create schema {}",
+            report.target_version
+        );
+    }
+    Ok(())
 }

@@ -11,6 +11,8 @@ Usage:
   validate-deployment-admission.sh --ci-pr-workflow PATH
   validate-deployment-admission.sh --prometheus-config PATH
   validate-deployment-admission.sh --kubernetes-manifest PATH
+  validate-deployment-admission.sh --native-index-unit PATH
+  validate-deployment-admission.sh --personal-compose-contract RESOLVED_COMPOSE_JSON
   validate-deployment-admission.sh --compose-contract RESOLVED_COMPOSE_JSON
 
 CLASS is one of production, canary, or diagnostic.
@@ -32,6 +34,31 @@ release_inputs_explicit=false
 prometheus_config=""
 kubernetes_manifest=""
 compose_contract=""
+
+if [[ "${1:-}" == --personal-compose-contract ]]; then
+  [[ $# -eq 2 ]] || usage
+  if ! jq -e '
+    .services.zinder.environment.ZINDER_NETWORK__NAME as $network
+    | ($network | type == "string" and length > 0)
+      and (.services | has("zinder-migrate") | not)
+      and .services.zinder.command == ["serve"]
+      and .services.zinder.depends_on["zinder-migrate"] == null
+  ' "$2" >/dev/null; then
+    echo "release admission rejected: personal RocksDB startup must not run a migration" >&2
+    exit 1
+  fi
+  exit 0
+fi
+
+if [[ "${1:-}" == --native-index-unit ]]; then
+  [[ $# -eq 2 ]] || usage
+  if ! grep -Fxq 'ExecStart=/usr/local/bin/zinder run ingest' "$2" \
+    || grep -Eq '^ExecStart(Pre|Post)?=.*migrate[[:space:]]+apply' "$2"; then
+    echo "release admission rejected: native RocksDB startup must not run a migration" >&2
+    exit 1
+  fi
+  exit 0
+fi
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -130,6 +157,7 @@ validate_compose_open_file_limits() {
 
   jq -e '
     [
+      "zinder-migrate",
       "zinder-index",
       "zinder-serve"
     ] as $store_services
@@ -249,6 +277,21 @@ if [[ -n "$compose_contract" ]]; then
     and (resolved_volume_name($state_data[0].source) != resolved_volume_name($state_checkpoint[0].source))
     and ($state_checkpoint[0].source == $index_checkpoint[0].source)
     and ($services["zinder-index"].depends_on["state-init"].condition == "service_completed_successfully")
+    and (($services["zinder-index"].environment.ZINDER_STORAGE__ENGINE // "rocksdb") as $engine
+      | ($services["zinder-serve"].environment.ZINDER_STORAGE__ENGINE // "rocksdb") == $engine
+        and (if $engine == "postgres" then
+          $services["zinder-index"].depends_on["zinder-migrate"].condition == "service_completed_successfully"
+          and $services["zinder-migrate"].command == ["migrate", "apply"]
+          and $services["zinder-migrate"].image == $services["zinder-index"].image
+          and $services["zinder-migrate"].environment.ZINDER_STORAGE__ENGINE == "postgres"
+          and ($services["zinder-migrate"].environment.ZINDER_STORAGE__POSTGRES__MIGRATE_URL | type == "string" and length > 0)
+          and ($services["zinder-migrate"].volumes // [] | length == 0)
+        else
+          $engine == "rocksdb" and ($services | has("zinder-migrate") | not)
+          and $services["zinder-index"].depends_on["zinder-migrate"] == null
+        end))
+    and ($services["zinder-index"].environment.ZINDER_STORAGE__POSTGRES__MIGRATE_URL == null)
+    and ($services["zinder-serve"].environment.ZINDER_STORAGE__POSTGRES__MIGRATE_URL == null)
     and ($services["zinder-serve"].network_mode == "service:zinder-index")
     and ($services["zinder-serve"].depends_on["zinder-index"].condition == "service_healthy")
     and ($services["zinder-serve"].image == $services["zinder-index"].image)
@@ -410,6 +453,7 @@ if [[ -n "$kubernetes_manifest" ]]; then
   }
 
   if ! grep -Fq 'kind: StatefulSet' "$kubernetes_manifest" \
+    || grep -Eq 'zinder-migrate|\bmigrate\b' "$kubernetes_manifest" \
     || ! grep -Fq 'kind: ConfigMap' "$kubernetes_manifest" \
     || ! grep -Fq 'name: zinder-config' "$kubernetes_manifest" \
     || ! grep -Fq 'configMapRef:' "$kubernetes_manifest" \
@@ -425,7 +469,7 @@ if [[ -n "$kubernetes_manifest" ]]; then
     cat >&2 <<'EOF'
 release admission rejected: Kubernetes StatefulSet manifest must enforce
 non-root UID/GID 10001, readOnlyRootFilesystem, dropped capabilities,
-ConfigMap configuration, /usr/local/bin/zinder probes, and zero :latest tags,
+ConfigMap configuration, /usr/local/bin/zinder probes, and zero migration hooks, :latest tags,
 hardcoded --preset args, or TOML config mounts.
 EOF
     exit 1

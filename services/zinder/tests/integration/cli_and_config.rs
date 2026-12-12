@@ -1432,3 +1432,165 @@ fn postgres_migration_credentials_are_isolated_from_runtime_roles() -> eyre::Res
     }
     Ok(())
 }
+
+#[test]
+fn migrate_leaves_a_fresh_rocksdb_directory_to_the_writer() -> eyre::Result<()> {
+    let dir = TempDir::new()?;
+    for action in ["plan", "apply", "apply", "abort", "prune", "status"] {
+        let mut cmd = zinder_command(&["migrate", action, "--data-dir"]);
+        cmd.arg(dir.path())
+            .env("ZINDER_NETWORK__NAME", "zcash-regtest");
+        if action == "status" {
+            cmd.arg("--json");
+        }
+        let output = cmd.output()?;
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        if action == "status" {
+            let status: serde_json::Value = serde_json::from_slice(&output.stdout)?;
+            assert_eq!(status["status"], "empty");
+            assert_eq!(status["engine"], "rocksdb");
+            assert_eq!(status["target_version"], 1);
+            assert!(status["schema_version"].is_null());
+        }
+    }
+    assert!(std::fs::read_dir(dir.path())?.next().is_none());
+    Ok(())
+}
+
+#[test]
+fn migrate_status_reports_rocksdb_admission_refusals_as_json() -> eyre::Result<()> {
+    let dir = TempDir::new()?;
+    let path = zinder_runtime::derive_canonical_path(dir.path());
+    let store = zinder_store::open_bounded_rocksdb(
+        zinder_store::RocksDbOpenRole::Primary { path: &path },
+        zinder_store::RocksDbResourceBudget::for_local_tests(),
+        |_, _| Vec::new(),
+    )?;
+    store.db.put(b"store_control", b"legacy")?;
+    drop(store);
+    let output = zinder_command(&["migrate", "status", "--json", "--data-dir"])
+        .env("ZINDER_NETWORK__NAME", "zcash-regtest")
+        .arg(dir.path())
+        .output()?;
+    assert!(!output.status.success());
+    assert!(String::from_utf8(output.stderr)?.contains("REBUILD_REQUIRED"));
+    let status: serde_json::Value = serde_json::from_slice(&output.stdout)?;
+    assert_eq!(status["engine"], "rocksdb");
+    assert_eq!(status["status"], "refused");
+    assert_eq!(status["reason"], "REBUILD_REQUIRED");
+    assert!(status["schema_version"].is_null());
+    assert_eq!(status["target_version"], 1);
+    Ok(())
+}
+
+fn assert_rocksdb_status_refusal(dir: &Path, reason: &str) -> eyre::Result<()> {
+    let output = zinder_command(&["migrate", "status", "--json", "--data-dir"])
+        .env("ZINDER_NETWORK__NAME", "zcash-regtest")
+        .arg(dir)
+        .output()?;
+    assert!(!output.status.success());
+    let status: serde_json::Value = serde_json::from_slice(&output.stdout)?;
+    assert_eq!(status["engine"], "rocksdb");
+    assert_eq!(status["status"], "refused");
+    assert_eq!(status["reason"], reason);
+    assert!(status["schema_version"].is_null());
+    assert_eq!(status["target_version"], 1);
+    assert!(!status.to_string().contains(&dir.display().to_string()));
+    Ok(())
+}
+
+#[test]
+fn migrate_status_reports_invalid_active_generations_as_json() -> eyre::Result<()> {
+    for contents in [
+        "malformed",
+        r#"{"current":"#,
+        r#"{"current":2,"retained":[0],"migration":null}"#,
+    ] {
+        let dir = TempDir::new()?;
+        let root = zinder_runtime::derive_canonical_path(dir.path());
+        let mut pointer = root.into_os_string();
+        pointer.push(".active");
+        std::fs::write(&pointer, contents)?;
+        assert_rocksdb_status_refusal(dir.path(), "ACTIVE_SET_INVALID")?;
+        assert_eq!(std::fs::read_to_string(&pointer)?, contents);
+    }
+    Ok(())
+}
+
+#[test]
+fn migrate_status_keeps_path_diagnostics_out_of_json() -> eyre::Result<()> {
+    let dir = TempDir::new()?;
+    let root = zinder_runtime::derive_canonical_path(dir.path());
+    std::fs::create_dir_all(&root)?;
+    let mut pointer = root.into_os_string();
+    pointer.push(".active");
+    std::fs::create_dir(&pointer)?;
+    assert_rocksdb_status_refusal(dir.path(), "PATH_UNAVAILABLE")?;
+    std::fs::remove_dir(&pointer)?;
+    assert_rocksdb_status_refusal(dir.path(), "ADMISSION_REFUSED")?;
+    Ok(())
+}
+
+#[test]
+fn migrate_status_reports_configuration_failures_as_json() -> eyre::Result<()> {
+    for (engine, expected) in [("invalid", None), ("postgres", Some("postgres"))] {
+        let output = zinder_command(&["migrate", "status", "--json"])
+            .env("ZINDER_STORAGE__ENGINE", engine)
+            .output()?;
+        assert!(!output.status.success());
+        let status: serde_json::Value = serde_json::from_slice(&output.stdout)?;
+        assert_eq!(status["engine"].as_str(), expected);
+        assert_eq!(status["reason"], "CONFIGURATION_INVALID");
+        assert_eq!(status["status"], "refused");
+        assert!(status["schema_version"].is_null());
+        assert_eq!(status["target_version"].as_u64(), expected.map(|_| 1));
+    }
+    Ok(())
+}
+
+#[test]
+fn migrate_refuses_a_different_network_before_pruning_rollback_data() -> eyre::Result<()> {
+    use zinder_core::Network;
+    use zinder_testkit::{
+        CanonicalBaseline, CanonicalWriterFixture, ChainFixture, sample_regtest_upgrade_activations,
+    };
+    let chain = ChainFixture::new(Network::ZcashRegtest).extend_blocks(3);
+    let mut store = CanonicalWriterFixture::publish(
+        &CanonicalBaseline::new(&chain),
+        &sample_regtest_upgrade_activations(),
+    )?;
+    drop(store.take_canonical_primary()?);
+    let root = store.canonical_primary_path();
+    let pointer = root.with_file_name("canonical-primary.active");
+    let retained = root.with_file_name("canonical-primary.generation-0000000000000001");
+    std::fs::create_dir(&retained)?;
+    let rollback = retained.join(zinder_store::SEGMENTS_DIR_NAME);
+    std::fs::create_dir(&rollback)?;
+    let original = br#"{"current":0,"retained":[1],"migration":null}"#;
+    std::fs::write(&pointer, original)?;
+
+    for action in ["prune", "apply", "abort", "verify", "plan", "status"] {
+        let output = zinder_command(&["migrate", action])
+            .env("ZINDER_STORAGE__PATH", root)
+            .env("ZINDER_NETWORK__NAME", "zcash-mainnet")
+            .output()?;
+        assert!(!output.status.success(), "{action}");
+        assert!(String::from_utf8_lossy(&output.stderr).contains("persisted network"));
+        assert_eq!(std::fs::read(&pointer)?, original);
+        assert!(rollback.is_dir());
+    }
+    let output = zinder_command(&["migrate", "verify"])
+        .env("ZINDER_STORAGE__PATH", root)
+        .env("ZINDER_NETWORK__NAME", "zcash-regtest")
+        .output()?;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    Ok(())
+}

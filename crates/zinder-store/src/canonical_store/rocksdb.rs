@@ -211,8 +211,16 @@ pub(super) const CHAIN_EVENT_COLUMN_FAMILY: &str = "chain_event";
 pub(super) const MEMPOOL_EVENT_COLUMN_FAMILY: &str = "mempool_event";
 pub(super) const DISPLACED_BLOCK_FACTS_COLUMN_FAMILY: &str = "displaced_block_facts";
 
+/// Migration and pruning need a digest independent of the stored replay checkpoint.
+#[derive(Clone, Copy)]
+pub(super) enum CheckpointVerification {
+    Publication,
+    FullReplay { reader_schema: u16 },
+}
+
 #[derive(Clone)]
 pub(super) struct CanonicalStoreAdmissionExpectation {
+    reader_schema: u16,
     network: Network,
     activations: ActivationAdmission,
     allow_schedule_update: bool,
@@ -255,6 +263,7 @@ impl CanonicalStoreAdmissionExpectation {
         reorg_policy: super::CanonicalReorgPolicy,
     ) -> Self {
         Self {
+            reader_schema: super::CANONICAL_HEADER.schema_version,
             network: activations.network(),
             activations: ActivationAdmission::NodeObserved(activations.clone()),
             allow_schedule_update: false,
@@ -271,6 +280,7 @@ impl CanonicalStoreAdmissionExpectation {
         reorg_policy: super::CanonicalReorgPolicy,
     ) -> Self {
         Self {
+            reader_schema: super::CANONICAL_HEADER.schema_version,
             network,
             activations: ActivationAdmission::WriterAdmitted,
             allow_schedule_update: false,
@@ -286,6 +296,7 @@ impl CanonicalStoreAdmissionExpectation {
         effective_reorg_policy: super::CanonicalReorgPolicy,
     ) -> Self {
         Self {
+            reader_schema: super::CANONICAL_HEADER.schema_version,
             network: build_plan.network(),
             activations: ActivationAdmission::ConstructionBaseline(
                 build_plan.network_upgrade_activations_fingerprint(),
@@ -700,50 +711,56 @@ impl RocksDbCanonicalStore {
     ) -> Result<(Self, AdmissionPhaseTimer), CanonicalStoreError> {
         let mut admission = AdmissionPhaseTimer::start();
         validate_resource_budget(resource_budget)?;
-        let store_path = canonical_store_path(path)?;
-        let (admitted_database_identity, admitted_control, admitted_manifest_details) =
-            admit_existing_store(&store_path, expectation, resource_budget)?;
-        let (CanonicalStoreBuildState::Ready(_), Some(manifest_details)) =
-            (admitted_control.build_state, admitted_manifest_details)
-        else {
-            return Err(CanonicalStoreError::StoreNotReady { path: store_path });
-        };
-        let bounded_open = open_bounded_rocksdb(
-            RocksDbOpenRole::ExistingPrimary { path: &store_path },
-            resource_budget,
-            canonical_column_family_descriptors,
-        )
-        .map_err(|source| CanonicalStoreError::RocksDbOperation {
-            operation: "open ready",
-            source,
-        })?;
+        let (bounded_open, opened_control, manifest_details, _pin) =
+            Self::open_selected(path, |_, _, store_path, pin| {
+                let (identity, control, details) =
+                    admit_existing_store(&store_path, expectation, resource_budget)?;
+                let (CanonicalStoreBuildState::Ready(_), Some(manifest)) =
+                    (control.build_state, details)
+                else {
+                    return Err(CanonicalStoreError::StoreNotReady { path: store_path });
+                };
+                #[cfg(test)]
+                super::migration::during_open(path)?;
+                let opened =
+                    open_existing_primary(&store_path, resource_budget).map_err(|source| {
+                        CanonicalStoreError::RocksDbOperation {
+                            operation: "open ready",
+                            source,
+                        }
+                    })?;
+                let admitted = verify_opened_primary_control(
+                    &opened.db,
+                    &store_path,
+                    expectation,
+                    &identity,
+                    &control,
+                )?;
+                Ok((opened, admitted, manifest, pin))
+            })?;
+        let store_path = bounded_open.db.path();
         admission.mark(AdmissionPhase::Open);
-        let opened_control = verify_opened_primary_control(
-            &bounded_open.db,
-            &store_path,
-            expectation,
-            &admitted_database_identity,
-            &admitted_control,
-        )?;
         let CanonicalStoreBuildState::Ready(opened_ready_evidence) = opened_control.build_state
         else {
-            return Err(CanonicalStoreError::StoreNotReady { path: store_path });
+            return Err(CanonicalStoreError::StoreNotReady {
+                path: store_path.to_owned(),
+            });
         };
         let activation_schedule =
-            read_admitted_schedule(&bounded_open.db, &store_path, &opened_control)?;
+            read_admitted_schedule(&bounded_open.db, store_path, &opened_control)?;
         let reorg_policy = opened_control.effective_reorg_policy();
         let build_plan = opened_control.build_plan;
         let stored_set = build_plan.admitted_stored_set(manifest_details.subtree_root_coverage);
         admission.mark(AdmissionPhase::Control);
         let (sealed_segments, segment_cache) = match mode {
             PrimarySegmentOpenMode::HealPrimary => cleanup_primary_segments_and_build_cache(
-                &store_path,
+                store_path,
                 &bounded_open.db,
                 build_plan.network(),
                 stored_set,
             )?,
             PrimarySegmentOpenMode::VerifyImmutableCold => verify_cold_segments_and_manifest(
-                &store_path,
+                store_path,
                 &bounded_open.db,
                 build_plan.network(),
                 stored_set,
@@ -919,13 +936,32 @@ impl RocksDbCanonicalStore {
         retention: RawBlobRetention,
         reorg_policy: super::CanonicalReorgPolicy,
     ) -> Result<CanonicalOwnerCheckpointEvidence, CanonicalStoreError> {
+        Self::cold_admit_checkpoint(
+            target,
+            network,
+            retention,
+            reorg_policy,
+            CheckpointVerification::Publication,
+        )
+    }
+
+    pub(super) fn cold_admit_checkpoint(
+        target: &Path,
+        network: Network,
+        retention: RawBlobRetention,
+        reorg_policy: super::CanonicalReorgPolicy,
+        verification: CheckpointVerification,
+    ) -> Result<CanonicalOwnerCheckpointEvidence, CanonicalStoreError> {
         let budget = RocksDbResourceBudget::read_only_probe_defaults();
         let opened = open_canonical_admission_probe(target, budget)?;
-        let expectation = CanonicalStoreAdmissionExpectation::adopting_writer_schedule(
+        let mut expectation = CanonicalStoreAdmissionExpectation::adopting_writer_schedule(
             network,
             StoredDataAdmission::Exact(retention),
             reorg_policy,
         );
+        if let CheckpointVerification::FullReplay { reader_schema } = verification {
+            expectation.reader_schema = reader_schema;
+        }
         let (database_identity, control, manifest_details) =
             admit_open_store(target, &opened.db, &expectation)?;
         let (CanonicalStoreBuildState::Ready(ready_evidence), Some(manifest_details)) =
@@ -946,6 +982,10 @@ impl RocksDbCanonicalStore {
             sealed_segments: Some(&sealed_segments),
         };
         validate_ready_publication(ctx, &control.build_plan, reorg_policy, &ready_evidence)?;
+        if matches!(verification, CheckpointVerification::FullReplay { .. }) {
+            // Exhaustion checks the recomputed count, tip, and sequence digest against READY.
+            CanonicalReplayScan::new(ctx, &ready_evidence)?.try_for_each(|row| row.map(drop))?;
+        }
         let activation_schedule = read_admitted_schedule(&opened.db, target, &control)?;
         Ok(CanonicalOwnerCheckpointEvidence {
             database_identity,
@@ -999,7 +1039,7 @@ impl RocksDbCanonicalStore {
     pub fn read_construction_manifest_binding(
         path: impl AsRef<Path>,
     ) -> Result<super::CanonicalConstructionManifestBinding, CanonicalStoreError> {
-        read_construction_manifest_binding(path.as_ref())
+        read_construction_manifest_binding(&Self::active_path(path.as_ref())?)
     }
 
     /// Reads what a canonical writer checks node endpoints against before it
@@ -1010,7 +1050,8 @@ impl RocksDbCanonicalStore {
     pub fn read_ready_summary(
         path: impl AsRef<Path>,
     ) -> Result<Option<CanonicalReadyStoreSummary>, CanonicalStoreError> {
-        let path = path.as_ref();
+        let selected = Self::active_path(path.as_ref())?;
+        let path = selected.as_path();
         let exists = path.try_exists().map_err(|error| {
             CanonicalStoreError::admission(path, format!("store path check failed: {error}"))
         })?;
@@ -1460,6 +1501,17 @@ pub(super) fn initialize_store_identity(
         })
 }
 
+pub(super) fn open_existing_primary(
+    path: &Path,
+    budget: RocksDbResourceBudget,
+) -> Result<BoundedRocksDbOpen, rust_rocksdb::Error> {
+    open_bounded_rocksdb(
+        RocksDbOpenRole::ExistingPrimary { path },
+        budget,
+        canonical_column_family_descriptors,
+    )
+}
+
 pub(super) fn admit_existing_store(
     path: &Path,
     expectation: &CanonicalStoreAdmissionExpectation,
@@ -1476,7 +1528,7 @@ pub(super) fn admit_existing_store(
     admit_open_store(path, &opened.db, expectation)
 }
 
-fn open_canonical_admission_probe(
+pub(super) fn open_canonical_admission_probe(
     path: &Path,
     resource_budget: RocksDbResourceBudget,
 ) -> Result<BoundedRocksDbOpen, CanonicalStoreError> {
@@ -1537,8 +1589,35 @@ fn validate_stored_data(
     Ok(())
 }
 
+pub(super) fn validate_store_network(
+    path: &Path,
+    persisted: Network,
+    expected: Network,
+) -> Result<(), CanonicalStoreError> {
+    if persisted != expected {
+        return Err(CanonicalStoreError::admission(
+            path,
+            format!(
+                "persisted network {persisted:?} does not equal requested network {expected:?}"
+            ),
+        ));
+    }
+    Ok(())
+}
+
 pub(super) fn admit_header(db: &DB) -> Result<u16, CanonicalStoreError> {
-    super::CANONICAL_HEADER.admit_rocksdb(db, |source| CanonicalStoreError::RocksDbOperation {
+    admit_header_for_schema(db, super::CANONICAL_HEADER.schema_version)
+}
+
+pub(super) fn admit_header_for_schema(
+    db: &DB,
+    schema_version: u16,
+) -> Result<u16, CanonicalStoreError> {
+    crate::StoreHeader {
+        schema_version,
+        ..super::CANONICAL_HEADER
+    }
+    .admit_rocksdb(db, |source| CanonicalStoreError::RocksDbOperation {
         operation: "read canonical header",
         source,
     })
@@ -1553,7 +1632,7 @@ pub(super) fn validate_open_store_control(
     path: &Path,
     expectation: &CanonicalStoreAdmissionExpectation,
 ) -> Result<DecodedStoreControl, CanonicalStoreError> {
-    let schema = admit_header(db)?;
+    let schema = admit_header_for_schema(db, expectation.reader_schema)?;
     validate_exact_column_families(path, &mut db.cf_names())?;
     let mut control = None;
     let mut schedule_keys = Vec::new();
@@ -1585,15 +1664,7 @@ pub(super) fn validate_open_store_control(
     if let CanonicalStoreBuildState::Ready(ref mut ready) = persisted.build_state {
         ready.schema_version = schema;
     }
-    if persisted.network != expectation.network {
-        return Err(CanonicalStoreError::admission(
-            path,
-            format!(
-                "persisted network {:?} does not equal requested network {:?}",
-                persisted.network, expectation.network
-            ),
-        ));
-    }
+    validate_store_network(path, persisted.network, expectation.network)?;
     let persisted_activations_fingerprint = persisted
         .build_plan
         .network_upgrade_activations_fingerprint();

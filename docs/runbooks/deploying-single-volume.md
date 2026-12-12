@@ -95,6 +95,19 @@ Indexer TLS variables follow the same prefix (for example, `ZINDER_NODE_FALLBACK
 
 Never expose `9067`, `9102`, `9068`, `9070`, or `9108` directly to the public internet without TLS, limits, and auth in front ([Before you expose it](deploying.md#before-you-expose-it)).
 
+## Migrate the volume
+
+A normal restart or a fresh volume needs no migration. If the release
+requires one or startup reports `MIGRATION_REQUIRED`, stop all writers and
+readers and take a backup. Run `zinder migrate plan`, `zinder migrate apply`,
+and `zinder migrate verify` explicitly in a one-off job with exclusive access
+to the same volume at `/var/lib/zinder`. Use the target image and the writer's
+network and storage settings. Restart only after verification succeeds.
+
+If interrupted, inspect `zinder migrate status --json` and rerun `apply` or
+[abort before cutover](deploying-on-a-vm.md#upgrade-restart-and-roll-back).
+Pre-1.0 stores require a fresh volume.
+
 ## Deploy on Railway
 
 1. Create a service from `ghcr.io/zcashfoundation/zinder:vX.Y.Z` (or a custom Dockerfile target `--target zinder`).
@@ -108,6 +121,12 @@ Clients reach `<service>.railway.internal:9067` and `:9102` over Railway private
 <a id="kubernetes-statefulset"></a>
 
 ## Deploy on Kubernetes (`StatefulSet`)
+
+Pin the image to a published digest. The StatefulSet starts `serve`
+directly. For a required migration, scale to zero, wait for the pod to
+terminate, and [migrate the volume](#migrate-the-volume) in a Job mounting
+the same PVC with the writer's UID, GID, and ConfigMap. Wait for the Job to
+release the claim before scaling back to one replica.
 
 [deploy/kubernetes/statefulset.yaml](../../deploy/kubernetes/statefulset.yaml) packages the single-volume `zinder serve` pattern as a single-replica Kubernetes `StatefulSet` (`replicas: 1`) with a `zinder-config` `ConfigMap` and one headless `Service`. Create the `zinder-node-cookie` `Secret` before you apply it. The pod mounts it at `/var/run/auth`, so it needs a `.cookie` key that holds your node's cookie. The manifest also sets:
 

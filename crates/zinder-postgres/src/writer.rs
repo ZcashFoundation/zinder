@@ -3200,14 +3200,7 @@ async fn admit_ready_metadata_policy(
         });
     }
     crate::schema::admit_header(row)?;
-    let stored_network = zinder_core::wire::decode_zinder_native_chain_name(row.get::<_, &str>(1))
-        .map_err(|err| PostgresStoreError::admission(err.to_string()))?;
-    if stored_network != params.expected_network {
-        return Err(PostgresStoreError::admission(format!(
-            "stored network {stored_network:?} != {:?}",
-            params.expected_network
-        )));
-    }
+    crate::schema::admit_network(row.get(1), params.expected_network)?;
     let stored_retention = decode_raw_blob_retention(row.get::<_, &str>(2))?;
     if stored_retention != params.expected_retention {
         return Err(PostgresStoreError::admission(format!(
@@ -3658,7 +3651,11 @@ mod tests {
             let pool = PostgresClientPool::new(config)?;
             let (client, connection) = tokio_postgres::connect(&url, tokio_postgres::NoTls).await?;
             let driver = tokio::spawn(connection);
-            crate::apply_migrations(PostgresPoolConfig::new(url.clone().into(), &schema)).await?;
+            crate::apply_migrations(
+                PostgresPoolConfig::new(url.clone().into(), &schema),
+                Network::ZcashRegtest,
+            )
+            .await?;
             let term = acquire_writer_fence(&pool, "pruner", Duration::from_secs(30)).await?;
             client
                 .batch_execute(&format!(

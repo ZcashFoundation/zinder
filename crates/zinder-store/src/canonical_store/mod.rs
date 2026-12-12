@@ -26,6 +26,7 @@ mod live_tail_cache;
 mod mempool_lifecycle;
 #[cfg(test)]
 mod mempool_lifecycle_tests;
+pub(crate) mod migration;
 #[cfg(test)]
 mod note_commitment_trees_tests;
 mod publication;
@@ -699,6 +700,10 @@ pub enum CanonicalStoreError {
     /// The store header refuses admission before layout-specific checks.
     #[error(transparent)]
     Header(#[from] crate::StoreAdmissionError),
+
+    /// The active pointer no longer selects the open secondary's generation.
+    #[error("STORE_GENERATION_CHANGED: reopen the canonical secondary on the selected generation")]
+    GenerationChanged,
 
     /// The caller cancelled a commitment-tree reconstruction.
     #[error("tree-state replay cancelled")]

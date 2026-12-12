@@ -27,9 +27,27 @@ The unified `ghcr.io/zcashfoundation/zinder` OCI image runs `zinder serve` (or `
 
 ## Storage migrations
 
-Run `zinder migrate <action> [--config FILE]` with the same storage settings
-as the writer. It needs no node connection. The command exits nonzero on
-refusal. It never converts a pre-1.0 store.
+Run `zinder migrate <action> [--config FILE]` with the writer's storage
+settings and `network.name` (`ZINDER_NETWORK__NAME`). It needs no node
+connection. Every action exits nonzero if the recorded network differs.
+This protects rollback generations and PostgreSQL schemas from changes
+intended for another network. Migration 1 leaves an empty PostgreSQL schema
+unbound until the writer first constructs the store. The command never
+converts a pre-1.0 store.
+
+For RocksDB, use the writer's logical `storage.path` or the canonical path under
+`--data-dir` or `storage.data_dir`. Keep the logical path unchanged after
+cutover. RocksDB startup never runs a conversion. On `MIGRATION_REQUIRED`,
+stop writers and readers before applying the change explicitly.
+
+| Action | RocksDB behavior |
+| --- | --- |
+| `status` | Report the active schema, target, and retained generation count. Add `--json` for a support bundle including the pending phase. |
+| `plan` | Inspect the upgrade path without writing. The baseline ships with no conversion steps. |
+| `apply` | Build or resume a sibling, verify it, and switch generations. An absent store stays absent for the writer to create. A current store needs no changes. |
+| `verify` | Reopen the selected store read-only, check READY evidence and the manifest, and scan all retained blocks to verify the sequence digest. |
+| `abort` | Discard an unfinished sibling. After publication, the new generation stays selected. |
+| `prune` | Run the same full scan as `verify` and remove retained canonical generations. This ends local rollback. Run `prune` again after an interruption. |
 
 | Action | PostgreSQL behavior |
 | --- | --- |
@@ -40,10 +58,19 @@ refusal. It never converts a pre-1.0 store.
 | `abort` | Report that there is no staged generation. Disconnecting before commit rolls back the transaction. |
 | `prune` | Leave the ledger intact. PostgreSQL keeps no local rollback generation. |
 
-If the store fails admission, `zinder migrate status --json` writes one
-object with `status` set to `refused`, a null `schema_version`, and a `reason`
-such as `REBUILD_REQUIRED`. It still exits nonzero. Capture stdout separately
-from the diagnostic on stderr.
+When `zinder migrate status --json` fails, it writes one object to stdout
+and exits nonzero. The object has `status` set to `refused`, a null
+`schema_version`, and a stable `reason`. Capture stdout separately from
+the diagnostic on stderr. Header refusals keep their
+[store admission reasons](error-vocabulary.md#failed_precondition), such as `REBUILD_REQUIRED`.
+
+| Other reason | What to check |
+| --- | --- |
+| `ACTIVE_SET_INVALID` | Check the RocksDB `.active` file and the selected generation's `CURRENT`. |
+| `PATH_UNAVAILABLE` | Check that the store path and pointer are readable. |
+| `CONFIGURATION_INVALID` | Check the configuration and the selected engine's settings. If loading fails before engine selection, `engine` and `target_version` are null. |
+| `ADMISSION_REFUSED` | Read stderr for the failed store or schema check. |
+| `STORAGE_UNAVAILABLE` | Check storage availability and the connection diagnostic on stderr. |
 
 Set `storage.engine = "postgres"` and supply the schema owner's
 `storage.postgres.migrate_url` only to this command.

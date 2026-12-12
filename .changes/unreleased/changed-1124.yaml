@@ -1,0 +1,7 @@
+kind: changed
+body: The new `zinder migrate` commands let operators inspect and verify RocksDB stores and run offline migrations explicitly. This release adds no RocksDB conversion step.
+time: 2026-12-12T06:29:28.779870221Z
+custom:
+    Bump: minor
+    PR: "1124"
+    Upgrade: compatible

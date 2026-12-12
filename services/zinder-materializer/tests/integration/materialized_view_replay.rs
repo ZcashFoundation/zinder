@@ -406,7 +406,7 @@ async fn the_spawned_tailer_writes_no_view_rows_until_the_writer_follows_the_tip
     readiness.update_admission(|admission| admission.phase = Some(IngestPhase::FollowingTip));
     let followed = wait_until(|| gate.is_open()).await;
     cancel.cancel();
-    handle.await?;
+    handle.await??;
 
     assert!(
         rows_during_catch_up.is_empty(),
@@ -654,7 +654,7 @@ async fn views_on_another_block_at_the_canonical_tip_height_never_report_live()
     );
     let reported = wait_until(|| materialized_view_status(&view).is_ok()).await;
     cancel.cancel();
-    handle.await?;
+    handle.await??;
     reported?;
 
     let status = materialized_view_status(&view)?;
@@ -700,7 +700,7 @@ async fn views_stopped_on_a_displaced_branch_never_report_live() -> Result<(), B
     })
     .await;
     cancel.cancel();
-    handle.await?;
+    handle.await??;
     stopped?;
 
     assert_ne!(
@@ -1072,7 +1072,7 @@ async fn the_spawned_tailer_builds_the_ranking_beside_a_rebuilding_replay()
     })
     .await;
     cancel.cancel();
-    handle.await?;
+    handle.await??;
     built?;
 
     let (_rebuilt_directory, rebuilt) = view_store()?;
@@ -1208,7 +1208,7 @@ async fn the_tailer_publishes_a_live_status_and_opens_the_historical_work_gate()
     })
     .await;
     cancel.cancel();
-    handle.await?;
+    handle.await??;
     opened.map_err(|_| "the tailer must open the historical-work gate at the canonical tip")?;
 
     let status = materialized_view_status(&view)?;
@@ -1255,7 +1255,7 @@ async fn a_volume_below_the_free_space_floor_pauses_replay_until_space_recovers(
     }
     .await;
     cancel.cancel();
-    handle.await?;
+    handle.await??;
     let paused = phases?;
 
     assert_eq!(paused.health, MaterializedViewHealth::Paused as i32);
@@ -1264,6 +1264,109 @@ async fn a_volume_below_the_free_space_floor_pauses_replay_until_space_recovers(
         materialized_view_status(&view)?.health,
         MaterializedViewHealth::Live as i32
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn canonical_migration_pauses_backfills_and_invalid_selection_stops_the_tailer()
+-> Result<(), Box<dyn Error>> {
+    use zinder_runtime::{ReadinessCause, ReadinessState};
+
+    let harness = CanonicalHarness::baseline().await?;
+    let (directory, view) = view_store()?;
+    let runtime = Readiness::default();
+    let readiness = ComposedReadiness::new(runtime.clone(), &[]);
+    readiness.publish_admission(ReadinessState::ready(None));
+    readiness.update_admission(|state| state.phase = Some(IngestPhase::FollowingTip));
+    let gate = zinder_materializer::ViewBackfillGate::new(readiness);
+    let cancel = CancellationToken::new();
+    let guard = Arc::new(VolumeSpaceGuard::new(directory.path(), 1).ok_or("guard enabled")?);
+    let mut tailer = harness.tailer(&view);
+    tailer.volume_space_guard = Some(Arc::clone(&guard));
+    let handle = spawn_materialized_view_tailer_task(
+        tailer,
+        Duration::from_millis(10),
+        gate.clone(),
+        cancel.clone(),
+    );
+    wait_until(|| gate.is_open()).await?;
+
+    let root = harness.temporary.path();
+    let pointer = root.join("canonical.active");
+    let replace = |bytes: &[u8]| {
+        let pending = root.join("pending");
+        std::fs::write(&pending, bytes)?;
+        std::fs::rename(pending, &pointer)
+    };
+    replace(
+        br#"{"current":0,"retained":[],"migration":{"target":1,"version":1,"phase":"prepare"}}"#,
+    )?;
+    wait_until(|| runtime.report().cause == ReadinessCause::MigrationInProgress).await?;
+    assert!(!gate.is_open());
+    assert!(!cancel.is_cancelled());
+    std::fs::remove_file(&pointer)?;
+    wait_until(|| gate.is_open()).await?;
+    assert_eq!(runtime.report().cause, ReadinessCause::Ready);
+
+    guard.set_min_free_bytes(u64::MAX);
+    wait_until(|| !gate.is_open()).await?;
+    replace(b"{")?;
+    wait_until(|| runtime.report().cause == ReadinessCause::StorageUnavailable).await?;
+    assert!(!gate.is_open());
+    tokio::time::timeout(Duration::from_secs(5), cancel.cancelled()).await?;
+    assert!(matches!(
+        handle.await?,
+        Err(MaterializerError::CanonicalStore(
+            zinder_store::CanonicalStoreError::PathUnavailable { .. }
+        ))
+    ));
+    Ok(())
+}
+
+#[tokio::test]
+async fn canonical_recovery_clears_the_migration_cause_even_when_view_replay_stopped()
+-> Result<(), Box<dyn Error>> {
+    use zinder_runtime::{ReadinessCause, ReadinessInput, ReadinessState};
+
+    let harness = CanonicalHarness::baseline().await?;
+    let (_directory, view) = view_store()?;
+    harness.tailer(&view).catch_up()?;
+    let runtime = Readiness::default();
+    let readiness = ComposedReadiness::new(runtime, &[]);
+    readiness.publish_admission(ReadinessState::ready(None));
+    readiness.update_admission(|state| state.phase = Some(IngestPhase::FollowingTip));
+    let gate = zinder_materializer::ViewBackfillGate::new(readiness.clone());
+    let cancel = CancellationToken::new();
+    let pointer = harness.temporary.path().join("canonical.active");
+    std::fs::write(
+        &pointer,
+        br#"{"current":0,"retained":[],"migration":{"target":1,"version":1,"phase":"prepare"}}"#,
+    )?;
+    let handle = spawn_materialized_view_tailer_task(
+        harness.tailer(&view),
+        Duration::from_millis(10),
+        gate.clone(),
+        cancel.clone(),
+    );
+    let canonical = || readiness.input_cause(ReadinessInput::CanonicalCatchup);
+    wait_until(|| canonical() == Some(ReadinessCause::MigrationInProgress)).await?;
+    assert!(!gate.is_open());
+    view.record_replay_stop(MaterializedViewReplayStop::TransitionReplaced)?;
+    std::fs::remove_file(pointer)?;
+    let refreshed = wait_until(|| {
+        canonical() == Some(ReadinessCause::Ready)
+            && materialized_view_status(&view)
+                .is_ok_and(|status| status.health == MaterializedViewHealth::CatchingUp as i32)
+    })
+    .await;
+    cancel.cancel();
+    handle.await??;
+    refreshed?;
+    assert_eq!(
+        view.replay_stop()?,
+        Some(MaterializedViewReplayStop::TransitionReplaced)
+    );
+    assert!(!gate.is_open());
     Ok(())
 }
 
@@ -1557,7 +1660,7 @@ struct CanonicalHarness {
     canonical: Arc<RwLock<RocksDbCanonicalSecondary>>,
     activations: Arc<NetworkUpgradeActivations>,
     reorg_window: u32,
-    _temporary: TempDir,
+    temporary: TempDir,
 }
 
 impl CanonicalHarness {
@@ -1605,7 +1708,7 @@ impl CanonicalHarness {
             canonical: Arc::new(RwLock::new(canonical)),
             activations,
             reorg_window,
-            _temporary: temporary,
+            temporary,
         })
     }
 

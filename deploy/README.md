@@ -2,6 +2,21 @@
 
 Zinder ships as a single non-root distroless OCI image (`ghcr.io/zcashfoundation/zinder`, `USER 10001:10001`) built from [Dockerfile](Dockerfile) (`--target zinder`) and configured purely through CLI flags and `ZINDER_*` environment variables (no TOML config files are baked into the image or mounted by Compose).
 
+## Storage upgrades
+
+RocksDB startup never runs a conversion. If a release requires a migration
+or a runtime reports `MIGRATION_REQUIRED`, stop all writers and readers,
+then run `zinder migrate apply` explicitly with the target release. Follow
+the [VM](../docs/runbooks/deploying-on-a-vm.md#upgrade-restart-and-roll-back)
+or [single-volume](../docs/runbooks/deploying-single-volume.md#migrate-the-volume)
+instructions. A fresh volume needs no migration.
+
+For PostgreSQL, add [docker-compose.postgres.yml](docker-compose.postgres.yml)
+after the base Compose file. Only this overlay runs a migration job before
+the writer. Set `DEPLOY_MIGRATE_ENV` to a private file containing
+`ZINDER_STORAGE__POSTGRES__MIGRATE_URL`. Keep the owner URL out of the
+writer and reader environments. See [PostgreSQL deployment](../docs/runbooks/deploying.md#stateless-readers-on-postgresql).
+
 ## Presets and modes
 
 Pass `--preset <preset>` (`light-wallet`, `wallet` default, or `explorer`) or set `ZINDER_DEPLOYMENT__PROFILE`:

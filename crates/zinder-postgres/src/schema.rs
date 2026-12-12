@@ -2,6 +2,7 @@
 
 use sha2::{Digest, Sha256};
 use tokio_postgres::{Transaction, types::Type};
+use zinder_core::Network;
 use zinder_store::StoreAdmissionError;
 
 use crate::connection::PostgresClientPool;
@@ -273,13 +274,54 @@ pub(crate) async fn lock_schema(
 
 const BASELINE: &str = include_str!("../migrations/0001_canonical.sql");
 
-/// Applies the embedded baseline and grants in the same transaction as its ledger entry.
-/// An existing store must already have a valid ledger. No 0.x schema is modified.
-pub async fn apply_migrations(config: PostgresPoolConfig) -> Result<(), PostgresStoreError> {
-    apply_baseline(config, BASELINE).await
+pub(crate) fn admit_network(name: &str, expected: Network) -> Result<(), PostgresStoreError> {
+    let stored = zinder_core::wire::decode_zinder_native_chain_name(name)
+        .map_err(|err| PostgresStoreError::admission(err.to_string()))?;
+    if stored != expected {
+        return Err(PostgresStoreError::admission(format!(
+            "stored network {stored:?} != {expected:?}"
+        )));
+    }
+    Ok(())
 }
 
-async fn apply_baseline(config: PostgresPoolConfig, sql: &str) -> Result<(), PostgresStoreError> {
+async fn probe_migration_schema(
+    txn: &Transaction<'_>,
+    schema: &str,
+    network: Network,
+) -> Result<HeaderProbe, PostgresStoreError> {
+    let probe = probe_schema(txn, schema).await?;
+    if let HeaderProbe::Admitted(_) = probe {
+        // Only the writer's first construction binds an empty schema to a network.
+        let row = txn
+            .query_typed_one(
+                &format!("SELECT network FROM {schema}.store_metadata WHERE id = 1"),
+                &[],
+            )
+            .await
+            .map_err(|err| PostgresStoreError::sql("reading the migration network", &err))?;
+        let name = row
+            .try_get::<_, &str>(0)
+            .map_err(|_| StoreAdmissionError::RebuildRequired)?;
+        admit_network(name, network)?;
+    }
+    Ok(probe)
+}
+
+/// Applies the embedded baseline and grants in the same transaction as its ledger entry.
+/// An existing store must have a valid ledger and match the configured network.
+pub async fn apply_migrations(
+    config: PostgresPoolConfig,
+    network: Network,
+) -> Result<(), PostgresStoreError> {
+    apply_baseline(config, network, BASELINE).await
+}
+
+async fn apply_baseline(
+    config: PostgresPoolConfig,
+    network: Network,
+    sql: &str,
+) -> Result<(), PostgresStoreError> {
     let pool = PostgresClientPool::new_async(config).await?;
     let schema = pool.schema_name().to_owned();
     let ddl = sql.replace("@schema@", &schema);
@@ -287,7 +329,7 @@ async fn apply_baseline(config: PostgresPoolConfig, sql: &str) -> Result<(), Pos
         Box::pin(async move {
             lock_schema(&txn, SchemaOperation::Migration).await?;
             if matches!(
-                probe_schema(&txn, &schema).await?,
+                probe_migration_schema(&txn, &schema, network).await?,
                 HeaderProbe::MissingSchema
             ) {
                 let exists = txn
@@ -316,7 +358,7 @@ async fn apply_baseline(config: PostgresPoolConfig, sql: &str) -> Result<(), Pos
                 )
                 .await
                 .map_err(|err| PostgresStoreError::sql("recording canonical migration", &err))?;
-                probe_schema(&txn, &schema).await?;
+                probe_migration_schema(&txn, &schema, network).await?;
             }
             Ok((txn, ()))
         })
@@ -324,12 +366,22 @@ async fn apply_baseline(config: PostgresPoolConfig, sql: &str) -> Result<(), Pos
     .await
 }
 
-/// Returns the verified schema version, or `None` for an empty namespace.
+/// Returns the verified schema version for this network, or `None` for an empty namespace.
 pub async fn migration_status(
     config: PostgresPoolConfig,
+    network: Network,
 ) -> Result<Option<u16>, PostgresStoreError> {
     let pool = PostgresClientPool::new_async(config).await?;
-    Ok(match probe_header(&pool).await? {
+    let schema = pool.schema_name().to_owned();
+    let probe = pool
+        .with_read_transaction("checking migration status", move |txn| {
+            Box::pin(async move {
+                let probe = probe_migration_schema(&txn, &schema, network).await?;
+                Ok((txn, probe))
+            })
+        })
+        .await?;
+    Ok(match probe {
         HeaderProbe::MissingSchema => None,
         HeaderProbe::EmptyTables => Some(CANONICAL_SCHEMA_FORMAT_VERSION),
         HeaderProbe::Admitted(version) => Some(version),
@@ -466,13 +518,13 @@ mod tests {
                 let pid: i32 = first.admin.query_one(
                     "SELECT pg_catalog.pg_backend_pid(), pg_catalog.pg_advisory_lock(917661204, 2)", &[]
                 ).await?.get(0);
-                let first_apply = apply_baseline(left.clone(), &paused);
+                let first_apply = apply_baseline(left.clone(), Network::ZcashRegtest, &paused);
                 tokio::pin!(first_apply);
                 let blocking_pid = tokio::select! {
                     result = &mut first_apply => eyre::bail!("first migration ended early: {result:?}"),
                     waiting = blocked_by(&first.admin, pid) => waiting?,
                 };
-                let second_apply = apply_baseline(right.clone(), &sql);
+                let second_apply = apply_baseline(right.clone(), Network::ZcashRegtest, &sql);
                 tokio::pin!(second_apply);
                 tokio::select! {
                     result = &mut second_apply => eyre::bail!("second migration ended early: {result:?}"),
@@ -480,8 +532,8 @@ mod tests {
                 }
                 first.admin.batch_execute("SELECT pg_catalog.pg_advisory_unlock(917661204, 2)").await?;
                 tokio::try_join!(first_apply, second_apply)?;
-                assert_eq!(migration_status(left).await?, Some(1));
-                assert_eq!(migration_status(right).await?, Some(1));
+                assert_eq!(migration_status(left, Network::ZcashRegtest).await?, Some(1));
+                assert_eq!(migration_status(right, Network::ZcashRegtest).await?, Some(1));
                 Ok(())
             }).await
         }).await

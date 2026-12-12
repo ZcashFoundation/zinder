@@ -25,8 +25,8 @@ async fn postgres_standard_fee_uses_only_a_current_publication() -> Result<()> {
     let segments = tempfile::tempdir()?;
     let blobs: Arc<dyn SegmentBlobStore> = Arc::new(FsSegmentBlobStore::open(segments.path())?);
     let pool = PostgresPoolConfig::new(url.into(), &schema);
-    zinder_postgres::apply_migrations(pool.clone()).await?;
     let schedule = one_upgrade_per_height()?;
+    zinder_postgres::apply_migrations(pool.clone(), schedule.network()).await?;
     let policy = CanonicalReorgPolicy::new(10)?;
     let config = PostgresWriterConfig::new(pool, blobs, "fee-test");
     let writer = build_store(config.clone(), &schedule, policy).await?;

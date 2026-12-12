@@ -64,10 +64,10 @@ spec:
         fsGroup: 10001
         seccompProfile:
           type: RuntimeDefault
+      # Pin the image to the release digest before applying.
       containers:
         - name: zinder
-          # Replace v0.37.1 with an immutable release tag or @sha256 digest.
-          image: ghcr.io/zcashfoundation/zinder:v0.37.1
+          image: ghcr.io/zcashfoundation/zinder:v1.0.0-beta.0
           args:
             - serve
           envFrom:
