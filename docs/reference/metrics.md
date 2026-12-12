@@ -680,10 +680,10 @@ within each process.
 
 | Runtime | Roles |
 | --- | --- |
-| `zinder-ingest` | `canonical_primary` (including wallet-only ingest) and `tree_state_verification_secondary` |
-| `zinder-projector` | `wallet_primary` |
+| `zinder-ingest` | `canonical_primary` (including wallet-only ingest), `canonical_secondary` (background passes such as tree-state densification), and `tree_state_verification_secondary` |
+| `zinder-projector` | `wallet_primary` and `canonical_secondary` |
 | `zinder-materializer` | `canonical_secondary` (materialized-view replay) and `materialized_view_primary` |
-| `zinder-explorer` | `materialized_view_secondary` |
+| `zinder-explorer` | `materialized_view_secondary` and `canonical_secondary` |
 | `zinder-query`, wallet-mode `zinder-compat-lightwalletd` | `canonical_secondary` and `wallet_secondary` |
 | Light-wallet-mode `zinder-compat-lightwalletd` | `canonical_secondary` |
 
@@ -772,6 +772,38 @@ The store's `statistics_level` must be `tickers` or `full`.
 | Iterator work | `rocksdb.number.db.seek`, `rocksdb.number.db.next`, `rocksdb.db.iter.bytes.read` |
 | Readahead | `rocksdb.prefetch.bytes`, `rocksdb.prefetch.bytes.useful`, `rocksdb.readahead.trimmed` |
 
+### Canonical store admission
+
+The canonical writer and every canonical secondary record how long each phase
+of their store admission took. The `store_role` label names the handle:
+`canonical_primary` for the writer, and `canonical_secondary` or
+`tree_state_verification_secondary` for a secondary. The phases sum to the
+admission's wall time.
+
+A failed admission records nothing. The writer records its admission only after
+ingest also accepts the store, including the retained history it requires.
+Other opens of the primary record nothing, such as ingest's startup tip probe,
+snapshot and archive restores, and checkpoint verification. A secondary records
+once the store admits it with the reader's requirements. A caller that later
+drops the handle for another reason keeps that sample, for example a serving
+pair whose wallet store fails to open.
+
+| Phase | Work |
+| --- | --- |
+| `open` | Opening RocksDB. The writer first checks the control record, construction manifest, and mempool lifecycle through a read-only probe, then opens the primary. A secondary also catches up with the primary once. |
+| `control` | Checking the control record, mempool lifecycle, and activation schedule of the opened store. A secondary also checks the construction manifest here. The writer also reads its mempool event head, admits the node's activation schedule, raises the reorg window, and checks the retained history that ingest requires. |
+| `settled_segments` | Reading the settled segment index and admitting its files. For the writer, this includes the payload scans its [verification record](../architecture/storage-backend.md#external-settled-segments-and-cache) calls for. |
+| `ready_publication` | Checking the READY publication against the stored live history, reorg archive, and projection lifecycle. |
+
+| Metric | Type | Labels | Meaning |
+| --- | --- | --- | --- |
+| `zinder_store_canonical_admission_phase_duration_seconds` | histogram | `store_role`, `phase` | Wall time of one admission phase. Buckets run from 0.01 s to 600 s. |
+
+The `canonical_store_admission_timed` event logs the same breakdown for each
+admission under the `zinder::store` target: `open_ms`, `control_ms`,
+`settled_segments_ms`, `ready_publication_ms`, and `total_ms`, with
+`store_role` and `settled_segment_count`.
+
 ### Settled-segment readers
 
 The `kind` label is `shielded` for `ZSHRNG02`, `supplement` for `ZSTSUP01`,
@@ -859,6 +891,7 @@ the full set.
 | --- | --- | --- |
 | `rocksdb_direct_io_open_failed` | All store runtimes | The direct I/O open failed. The `error` field holds the RocksDB error, and the process retries with buffered I/O. |
 | `rocksdb_io_mode` | All store runtimes | A successful open resolved to `mode=direct` or `mode=buffered`. |
+| `canonical_store_admission_timed` | All runtimes that open the canonical store | A canonical store was admitted. The fields break its wall time into phases, as [Canonical store admission](#canonical-store-admission) describes. |
 | `ingest_started` | ingest | Ingest entered runtime startup before loading configuration. |
 | `ingest_run_failed`, `projector_run_failed`, `materializer_run_failed`, `query_run_failed`, `compat_run_failed`, `explorer_run_failed`, `cipherscan_adapter_run_failed`, `runtime_task_failed` | All runtimes | A runtime stopped with an error, or one of its supervised tasks failed. The `error` field holds the error followed by each of its causes, separated by `: `, with credentials redacted as [Service operations](../architecture/service-operations.md#security-boundary) describes. |
 | `canonical_fresh_construction_ready` | ingest | The canonical baseline was published, installed, and cold-reopened. |
@@ -889,7 +922,7 @@ the full set.
 | `wallet_projection_following_applied` | projector | The wallet primary applied and verified a retained-event transition at the logged fence. |
 | `wallet_serving_pair_publisher_generation_selected` | query, compatibility | A refresh selected an inactive generation after observing this writer fence. Preparation and convergence follow. |
 | `wallet_serving_pair_publisher_generation_wait_started`, `wallet_serving_pair_publisher_generation_wait_ended` | query, compatibility | The reader first observed occupied slots or ended the observation. A process exit can leave an open interval. |
-| `wallet_serving_pair_publisher_generation_opened` | query, compatibility | A pair slot was opened cold. |
+| `wallet_serving_pair_publisher_generation_opened` | query, compatibility | A pair slot was opened cold. `elapsed_ms` covers the whole open, `canonical_open_ms` the canonical secondary's admission, and `wallet_open_ms` the wallet secondary's. |
 | `wallet_serving_pair_table_file_missing`, `wallet_serving_pair_reads_revoked` | query, compatibility | A pair lost a file to compaction, or its reads were revoked. |
 | `wallet_node_verified`, `wallet_node_verification_failed`, `wallet_node_excluded`, `wallet_node_reverification_inconclusive` | query, compatibility | Broadcast endpoint verification. |
 | `broadcast_endpoint_switched`, `broadcast_reported_accepted_after_unreachable_endpoint` | query, compatibility | A broadcast moved endpoints, or a duplicate answer was reported as accepted. |

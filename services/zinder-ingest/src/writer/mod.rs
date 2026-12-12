@@ -369,7 +369,7 @@ fn open_existing_store(
     if !path_exists(&config.storage_path)? {
         return Ok(None);
     }
-    let store = RocksDbCanonicalStore::open_ready_with_network_upgrade_schedule(
+    let mut store = RocksDbCanonicalStore::open_ready_with_network_upgrade_schedule(
         &config.storage_path,
         network_upgrade_activations,
         config.raw_blob_retention,
@@ -377,6 +377,7 @@ fn open_existing_store(
         config.resource_budget,
     )?;
     validate_retained_history_coverage(&store, config)?;
+    store.record_admission_timing();
     tracing::info!(
         target: "zinder::ingest",
         event = "canonical_ready_store_reopened",
@@ -415,7 +416,7 @@ fn recover_staged_store(
             validate_retained_history_coverage(&staged_ready, config)?;
             drop(staged_ready);
             install_staged_store(staging_path, &config.storage_path)?;
-            let store = RocksDbCanonicalStore::open_ready_with_network_upgrade_schedule(
+            let mut store = RocksDbCanonicalStore::open_ready_with_network_upgrade_schedule(
                 &config.storage_path,
                 network_upgrade_activations,
                 config.raw_blob_retention,
@@ -423,6 +424,7 @@ fn recover_staged_store(
                 config.resource_budget,
             )?;
             validate_retained_history_coverage(&store, config)?;
+            store.record_admission_timing();
             Ok(Some(store))
         }
         Err(CanonicalStoreError::StoreNotReady { .. }) => {
@@ -563,7 +565,7 @@ where
     })?;
     let published_fence = publish_constructed_baseline(loaded, build_tip, cancel).await?;
     install_staged_store(staging_path, &config.storage_path)?;
-    let store = RocksDbCanonicalStore::open_ready_with_network_upgrade_schedule(
+    let mut store = RocksDbCanonicalStore::open_ready_with_network_upgrade_schedule(
         &config.storage_path,
         network_upgrade_activations,
         config.raw_blob_retention,
@@ -574,6 +576,7 @@ where
     if store.event_fence() != published_fence {
         return Err(CanonicalWriterError::InstalledFenceMismatch);
     }
+    store.record_admission_timing();
     tracing::info!(
         target: "zinder::ingest",
         event = "canonical_fresh_construction_ready",
