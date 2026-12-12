@@ -32,6 +32,11 @@ This image runs as non-root UID/GID `10001:10001` on `gcr.io/distroless/cc-debia
 
 Attach one persistent volume at `/var/lib/zinder`, sized per [Size your host](deploying.md#step-3-size-your-host), with at least 8 GB of RAM. The platform memory limit also covers the page cache charged for settled-segment reads. Allow headroom for the other roles sharing the container.
 
+Keep the wallet and materialized-view directories below the mount point.
+Mounting a volume directly at either store puts its active pointer and
+replacement directories outside the volume. Startup refuses this layout.
+See [how to move an existing store](deploying-on-a-vm.md#side-by-side-wallet-rebuild-and-cutover).
+
 ### Required variables
 
 | Variable | Value |

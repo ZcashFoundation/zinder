@@ -717,9 +717,10 @@ after attaching. If the selection changed, both drop the old handle and
 retry against the new generation, including its compatibility floor.
 
 Give each secondary its own metadata directory. The reader creates missing
-parents after it finds the primary. It refuses the logical primary itself
-and any path at or below an active or retained sibling, including aliases,
-because pruning deletes the whole sibling directory. Secondary catch-up
+parents after it finds the primary. Keep metadata outside the original,
+active, and retained generation directories, including their subdirectories
+and aliases. Pruning removes entire siblings and the original segments
+directory, even while a reader follows the new generation. Secondary catch-up
 checks the selection before and after the read. A switch returns
 `STORE_GENERATION_CHANGED`
 and invalidates the admitted view. On retry the secondary opens the
@@ -743,7 +744,13 @@ Only a contiguous chain of registered adjacent steps permits a migration.
 A gap requires a rebuild. The baseline has an empty RocksDB registry.
 
 The wallet and the materialized-view container each have a separate
-`<path>.active` pointer. On `REBUILD_REQUIRED`, the writer reserves the
+`<path>.active` pointer. Each store shares its persistent parent directory
+with that pointer, `<path>.rebuild-lock`, and `<path>.generation-*` siblings.
+The store refuses a path at a mount root before selecting a generation or
+reserving a rebuild. Linux also checks bind mounts on the same filesystem.
+Symlinks are checked at their resolved target.
+
+On `REBUILD_REQUIRED`, the writer reserves the
 staging name under an exclusive lock and persists it across restarts. A
 projector moves an unpublished `BUILDING` wallet out of the way before
 deleting its files. An initial build moves back to `<path>.initializing`.
@@ -759,6 +766,10 @@ interrupted initialization, the writer discards only that sibling under the
 rebuild lock and starts a fresh build. Readers resolve only the selected
 directory. A pending migration or a compatibility floor above the running
 version blocks the open and preserves both directories.
+
+While waiting for replay, the materializer monitors the tailer. If the
+tailer exits unexpectedly, the materializer cancels and joins its workers
+and exits with an error. A restart can reuse the unpublished reservation.
 
 Wallet and view secondaries pin their physical directory and check the
 logical pointer before and after catch-up. A cutover returns

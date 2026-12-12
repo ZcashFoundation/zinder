@@ -51,6 +51,66 @@ pub(crate) fn logical_root(root: &Path) -> io::Result<PathBuf> {
     }
 }
 
+// The pointer, lock, and sibling generations must share the root's mount.
+// A bind mount can have the same device as its parent.
+fn derived_root(configured: &Path) -> io::Result<PathBuf> {
+    checked_derived_root(configured, is_mount_root)
+}
+
+fn checked_derived_root(
+    configured: &Path,
+    mounted: impl FnOnce(&Path) -> io::Result<bool>,
+) -> io::Result<PathBuf> {
+    let root = logical_root(configured)?;
+    if root.parent().is_none() || (root.try_exists()? && mounted(&root)?) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "derived store {} is a mount root. To keep rebuilt generations and their active pointer on persistent storage, mount the parent directory and configure a subdirectory for this store",
+                root.display()
+            ),
+        ));
+    }
+    Ok(root)
+}
+
+#[cfg(target_os = "linux")]
+fn is_mount_root(root: &Path) -> io::Result<bool> {
+    use rustix::fs::{AtFlags, CWD, StatxAttributes, StatxFlags, statx};
+    use std::os::fd::AsRawFd as _;
+
+    if let Ok(stat) = statx(CWD, root, AtFlags::empty(), StatxFlags::empty())
+        && stat
+            .stx_attributes_mask
+            .contains(StatxAttributes::MOUNT_ROOT)
+    {
+        return Ok(stat.stx_attributes.contains(StatxAttributes::MOUNT_ROOT));
+    }
+
+    // Older kernels expose the mount ID through fdinfo but not statx.
+    let mount_id = |path: &Path| -> io::Result<u64> {
+        let directory = File::open(path)?;
+        let metadata = fs::read_to_string(format!("/proc/self/fdinfo/{}", directory.as_raw_fd()))?;
+        metadata
+            .lines()
+            .find_map(|line| line.strip_prefix("mnt_id:"))
+            .and_then(|id| id.trim().parse().ok())
+            .ok_or_else(|| io::Error::other("cannot determine the derived store mount ID"))
+    };
+    Ok(mount_id(root)? != mount_id(parent(root))?)
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn is_mount_root(root: &Path) -> io::Result<bool> {
+    use std::os::unix::fs::MetadataExt as _;
+    Ok(root.metadata()?.dev() != parent(root).metadata()?.dev())
+}
+
+#[cfg(not(unix))]
+fn is_mount_root(root: &Path) -> io::Result<bool> {
+    Ok(root.canonicalize()?.parent().is_none())
+}
+
 fn sibling(root: &Path, suffix: &str) -> io::Result<PathBuf> {
     let mut name = root
         .file_name()
@@ -138,24 +198,20 @@ impl ActiveSet {
             existing = parent(existing);
         }
         let candidate = directory_identity(first_missing.unwrap_or(existing))?;
-        if candidate == directory_identity(root)? {
-            return Ok(true);
-        }
+        let original = directory_identity(root)?;
         let siblings = std::iter::once(self.current)
             .chain(self.retained.iter().copied())
             .filter(|&id| id != 0)
             .map(|id| directory_identity(&path(root, id)?))
             .collect::<io::Result<Vec<_>>>()?;
-        if siblings.is_empty() {
-            return Ok(false);
-        }
-        if siblings.contains(&candidate) {
+        let protected = |identity| original == identity || siblings.contains(&identity);
+        if protected(candidate) {
             return Ok(true);
         }
-        // Prune removes the entire sibling tree. Follow aliases into it and
-        // compare directory identities so bind-mounted roots are protected too.
+        // Prune removes siblings and the original segments tree recursively.
+        // Compare resolved ancestors by identity to include aliases and bind mounts.
         for ancestor in existing.canonicalize()?.ancestors() {
-            if siblings.contains(&directory_identity(ancestor)?) {
+            if protected(directory_identity(ancestor)?) {
                 return Ok(true);
             }
         }
@@ -240,7 +296,7 @@ impl SecondaryGeneration {
     /// Pins the selected wallet or view store. Replacement readers need their
     /// own metadata while in-flight requests still own the previous database.
     pub fn open_derived(root: &Path, secondary: &Path) -> io::Result<Self> {
-        let root = &logical_root(root)?;
+        let root = &derived_root(root)?;
         let set = ActiveSet::read(root)?;
         if set.migration.is_some() || set.contains_directory(root, secondary)? {
             return Err(io::Error::other(
@@ -315,8 +371,11 @@ pub struct DerivedStoreRebuild {
 
 impl DerivedStoreRebuild {
     /// Resolves the selected generation without creating any files.
+    ///
+    /// The configured directory must share its parent's mount so a replacement
+    /// and its active pointer stay on the same volume as generation zero.
     pub fn active_path(root: &Path) -> io::Result<PathBuf> {
-        let root = &logical_root(root)?;
+        let root = &derived_root(root)?;
         let set = ActiveSet::read(root)?;
         if set.migration.is_some() {
             return Err(io::Error::other(
@@ -328,7 +387,7 @@ impl DerivedStoreRebuild {
 
     /// Reserves a sibling only if the generation refused by admission is still selected.
     pub fn begin(root: &Path, refused: &Path) -> io::Result<Self> {
-        let resolved = logical_root(root)?;
+        let resolved = derived_root(root)?;
         let refused = if refused == root {
             resolved.as_path()
         } else {
@@ -383,7 +442,7 @@ impl DerivedStoreRebuild {
     /// The caller verifies the selected wallet or view store under the same
     /// lock that excludes a competing cutover.
     pub fn prune(root: &Path, verify: impl FnOnce(&Path) -> io::Result<bool>) -> io::Result<usize> {
-        let root = &logical_root(root)?;
+        let root = &derived_root(root)?;
         if ActiveSet::read(root)?.retained.is_empty() {
             return Ok(0);
         }
@@ -464,6 +523,43 @@ impl DerivedStoreRebuild {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_bind_mount_refuses_reservation_even_on_the_same_filesystem() -> io::Result<()> {
+        let parent = tempfile::tempdir()?;
+        let root = parent.path().join("wallet");
+        fs::create_dir(&root)?;
+        fs::write(root.join("CURRENT"), "old")?;
+        let physical = root.canonicalize()?;
+        let mounted = |candidate: &Path| Ok(candidate == physical);
+        let refusal = checked_derived_root(&root, mounted);
+        assert!(refusal.is_err_and(|error| error.kind() == io::ErrorKind::InvalidInput));
+        assert_eq!(fs::read(root.join("CURRENT"))?, b"old");
+        assert_eq!(fs::read_dir(parent.path())?.count(), 1);
+
+        let reservation = DerivedStoreRebuild::begin(&root, &root)?;
+        assert_eq!(reservation.staging_path().parent(), physical.parent());
+        drop(reservation);
+        assert_eq!(DerivedStoreRebuild::active_path(&root)?, physical);
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn derived_mount_root_refusal_names_the_required_layout() -> io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let alias = temp.path().join("wallet");
+        std::os::unix::fs::symlink("/proc", &alias)?;
+        let error = DerivedStoreRebuild::active_path(&alias)
+            .err()
+            .ok_or_else(|| io::Error::other("accepted a mount root as a wallet directory"))?;
+        assert!(
+            error.to_string().contains("mount the parent directory"),
+            "{error}"
+        );
+        assert!(!alias.with_extension("active").try_exists()?);
+        Ok(())
+    }
 
     #[test]
     fn interrupted_staging_discard_resumes_without_touching_the_selected_store() -> io::Result<()> {

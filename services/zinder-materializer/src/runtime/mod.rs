@@ -382,6 +382,7 @@ async fn publish_rebuilt_views(
         let store = views.clone();
         let canonical = Arc::clone(canonical);
         let publication_gate = gate.clone();
+        let publication_cancel = cancel.clone();
         let retry = tokio::task::spawn_blocking(move || {
             // The writer can advance after a replay notification but before
             // the tailer's next poll. Refresh and pin the fence through cutover.
@@ -395,6 +396,9 @@ async fn publish_rebuilt_views(
                 if fatal_canonical_refusal(&error) {
                     return Err(error.into());
                 }
+                return Ok(Some(rebuild));
+            }
+            if publication_cancel.is_cancelled() {
                 return Ok(Some(rebuild));
             }
             let outcome = store.try_publish_rebuild(rebuild, &guard.chain_epoch()?)?;
@@ -439,56 +443,66 @@ async fn await_view_workers(
         budget_metrics,
         tailer,
     } = workers;
-    let publication = if let Some(rebuild) = rebuild {
-        let outcome = publish_rebuilt_views(
-            rebuild,
-            &materialized_view_store,
-            &canonical,
-            &backfill_gate,
-            &cancel,
-        )
-        .await;
-        if outcome.is_err() {
-            cancel.cancel();
+    let publish_and_backfill = async {
+        if let Some(rebuild) = rebuild {
+            publish_rebuilt_views(
+                rebuild,
+                &materialized_view_store,
+                &canonical,
+                &backfill_gate,
+                &cancel,
+            )
+            .await?;
         }
-        outcome
-    } else {
+        if cancel.is_cancelled() {
+            return Ok(());
+        }
+        let context = SettledBackfillContext::new(canonical, activations, materialized_view_store);
+        let fees = spawn_conventional_fee_distribution_backfill_task(
+            SettledBackfillConfig::DEFAULT,
+            context.clone(),
+            backfill_gate.clone(),
+            cancel.clone(),
+        );
+        let components = spawn_transaction_component_backfill_task(
+            SettledBackfillConfig::DEFAULT,
+            context,
+            backfill_gate,
+            cancel.clone(),
+        );
+        await_worker_task("conventional_fee_distribution_backfill", fees).await;
+        await_worker_task("transaction_component_backfill", components).await;
         Ok(())
     };
-    let backfill_context =
-        SettledBackfillContext::new(canonical, activations, materialized_view_store);
-    let conventional_fee_distribution_backfill = spawn_conventional_fee_distribution_backfill_task(
-        SettledBackfillConfig::DEFAULT,
-        backfill_context.clone(),
-        backfill_gate.clone(),
-        cancel.clone(),
-    );
-    let transaction_component_backfill = spawn_transaction_component_backfill_task(
-        SettledBackfillConfig::DEFAULT,
-        backfill_context,
-        backfill_gate,
-        cancel.clone(),
-    );
-    let replay = tailer.await;
-    if replay.is_err() {
-        cancel.cancel();
-    }
+    let replay = async {
+        tailer
+            .await
+            .map_err(|error| MaterializerError::BlockingTaskFailed {
+                reason: format!("materialized-view tailer: {error}"),
+            })??;
+        if !cancel.is_cancelled() {
+            return Err(MaterializerError::MaterializedViewDispatch(
+                "materialized-view tailer exited before shutdown".to_owned(),
+            ));
+        }
+        Ok(())
+    };
+    // Finish both futures so an in-flight blocking cutover or backfill is never detached.
+    tokio::pin!(publish_and_backfill, replay);
+    let outcome = tokio::select! {
+        biased;
+        stopped = &mut replay => {
+            cancel.cancel();
+            stopped.and(publish_and_backfill.await)
+        }
+        published = &mut publish_and_backfill => {
+            cancel.cancel();
+            published.and(replay.await)
+        }
+    };
     await_worker_task(UNDO_INDEX_PRUNING_WORKER, undo_index_pruning).await;
     await_worker_task("materialized_view_replay_budget_metrics", budget_metrics).await;
-    await_worker_task(
-        "conventional_fee_distribution_backfill",
-        conventional_fee_distribution_backfill,
-    )
-    .await;
-    await_worker_task(
-        "transaction_component_backfill",
-        transaction_component_backfill,
-    )
-    .await;
-    publication?;
-    replay.map_err(|error| MaterializerError::BlockingTaskFailed {
-        reason: error.to_string(),
-    })?
+    outcome
 }
 
 /// Highest Linux `oom_score_adj`: the kernel's out-of-memory killer picks this
@@ -906,6 +920,58 @@ mod tests {
             zinder_store::RocksDbResourceBudget::for_local_tests(),
         )?;
         Ok((writer, super::Arc::new(super::RwLock::new(reader))))
+    }
+
+    #[tokio::test]
+    async fn aborted_tailer_cancels_workers_before_rebuild_publication() -> eyre::Result<()> {
+        let temporary = tempfile::tempdir()?;
+        let root = legacy_view_root(temporary.path())?;
+        let (store, rebuild) = super::prepare_view_store(
+            temporary.path(),
+            zinder_store::RocksDbResourceBudget::for_local_tests(),
+            zinder_store::CanonicalReorgPolicy::new(3)?,
+        )?;
+        let reservation = rebuild.ok_or_else(|| eyre::eyre!("missing rebuild"))?;
+        let staging = reservation.staging_path().to_owned();
+        let (_writer, canonical) = publication_source(temporary.path())?;
+        let gate = super::ViewBackfillGate::new(super::ComposedReadiness::new(
+            super::Readiness::default(),
+            &[],
+        ));
+        let cancel = super::CancellationToken::new();
+        let tailer = tokio::spawn(std::future::pending());
+        tailer.abort();
+        let mut workers = Vec::new();
+        let mut spawn_worker = || {
+            let worker = tokio::spawn(cancel.clone().cancelled_owned());
+            workers.push(worker.abort_handle());
+            worker
+        };
+        let waiting = super::await_view_workers(
+            super::ViewWorkers {
+                canonical,
+                activations: super::Arc::new(zinder_testkit::sample_regtest_upgrade_activations()),
+                materialized_view_store: store,
+                undo_index_pruning: spawn_worker(),
+                budget_metrics: spawn_worker(),
+                tailer,
+            },
+            gate.clone(),
+            cancel.clone(),
+            Some(reservation),
+        );
+        let outcome = tokio::time::timeout(std::time::Duration::from_secs(3), waiting).await?;
+        assert!(matches!(
+            outcome,
+            Err(super::MaterializerError::BlockingTaskFailed { .. })
+        ));
+        assert!(cancel.is_cancelled());
+        assert!(workers.iter().all(tokio::task::AbortHandle::is_finished));
+        assert!(!gate.is_open());
+        assert_eq!(zinder_store::DerivedStoreRebuild::active_path(&root)?, root);
+        let retry = zinder_store::DerivedStoreRebuild::begin(&root, &root)?;
+        assert_eq!(retry.staging_path(), staging);
+        Ok(())
     }
 
     #[tokio::test]
