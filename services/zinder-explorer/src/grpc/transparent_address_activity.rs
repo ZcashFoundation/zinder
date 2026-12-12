@@ -276,7 +276,7 @@ fn scan_address_activity(
                 &end_key,
                 scan_cap,
             )
-            .map_err(|error| ExplorerError::internal(error.to_string()))?;
+            .map_err(ExplorerError::from)?;
         let row_count = rows.len();
         let mut last_scanned_key = None;
         for (key, payload) in rows {

@@ -29,10 +29,13 @@ use zinder_ingest::{
     prepare_canonical_block,
 };
 use zinder_materialized_views::{
-    BLOCK_SUMMARY_SCHEMA, BlockCommitContext, COMMITMENT_ROOT_SEARCH_SCHEMA,
-    CONVENTIONAL_FEE_DISTRIBUTION_CONSUMER_NAME, CommitmentRootSearchConsumer,
-    ConventionalFeeDistributionBackfillCoverage, ConventionalFeeDistributionConsumer,
-    MaterializedViewConsumerSchema, MaterializedViewStore, MaterializedViewStoreOptions,
+    BLOCK_SUMMARY_COLUMN_FAMILY, BLOCK_SUMMARY_SCHEMA, BlockCommitContext, BlockKeyedConsumer,
+    BlockSummaryConsumer, COMMITMENT_ROOT_SEARCH_SCHEMA,
+    CONVENTIONAL_FEE_DISTRIBUTION_CONSUMER_NAME, ChainEventDispatchInputs,
+    CommitmentRootSearchConsumer, ConventionalFeeDistributionBackfillCoverage,
+    ConventionalFeeDistributionConsumer, MaterializedViewConsumerSchema, MaterializedViewRead,
+    MaterializedViewStore, MaterializedViewStoreOptions, RECENT_TRANSACTIONS_COLUMN_FAMILY,
+    RECENT_TRANSACTIONS_SCHEMA, RecentTransactionsConsumer,
     TRANSACTION_COMPONENT_SUMMARY_CONSUMER_NAME, TRANSPARENT_ADDRESS_RANKING_SCHEMA,
     TRANSPARENT_OUTPOINT_SPEND_SCHEMA, TransactionComponentBackfillCoverage,
     TransactionComponentSummaryConsumer, TransparentAddressRankingConsumer,
@@ -47,8 +50,9 @@ use zinder_materializer::{
 use zinder_runtime::{ComposedReadiness, Readiness};
 use zinder_source::SourceBlock;
 use zinder_store::{
-    CanonicalBaselinePublication, CanonicalReorgPolicy, CanonicalStoreBuildPlan,
-    CanonicalStoreError, RocksDbCanonicalBuilder, RocksDbCanonicalSecondary, RocksDbCanonicalStore,
+    CanonicalBaselinePublication, CanonicalEventCursor, CanonicalEventHistoryRequest,
+    CanonicalReorgPolicy, CanonicalStoreBuildPlan, CanonicalStoreError, ChainEpochCommitted,
+    ChainEvent, RocksDbCanonicalBuilder, RocksDbCanonicalSecondary, RocksDbCanonicalStore,
     RocksDbResourceBudget,
 };
 use zinder_testkit::{
@@ -484,6 +488,194 @@ async fn a_prevout_cache_reads_canonical_storage_after_a_disconnected_range()
     assert_eq!(reads.from_cache, 0);
     assert_eq!(reads.from_canonical, 1);
     assert_eq!(reads.producing_block_reads, 1);
+    Ok(())
+}
+
+fn partial_view_options() -> MaterializedViewStoreOptions {
+    MaterializedViewStoreOptions {
+        consumers: &[BLOCK_SUMMARY_SCHEMA, RECENT_TRANSACTIONS_SCHEMA],
+        rocksdb_resource_budget: RocksDbResourceBudget::for_local_tests(),
+        ..Default::default()
+    }
+}
+
+fn write_partial_view_batch(
+    canonical: &RocksDbCanonicalSecondary,
+    partial: &MaterializedViewStore,
+    consumers: &mut [&mut dyn BlockKeyedConsumer],
+) -> Result<CanonicalEventCursor, Box<dyn Error>> {
+    let epoch = canonical.chain_epoch()?;
+    let sequence = canonical.event_fence().chain_event_sequence();
+    let cursor = CanonicalEventCursor::at(sequence)?;
+    let block_range = BlockHeightRange::inclusive(BlockHeight::new(1), epoch.visible_tip_height);
+    let contexts =
+        CanonicalBlockContextReader::new(canonical, &sample_regtest_upgrade_activations())
+            .read_block_commit_contexts(block_range)?;
+    partial.write_chain_event(
+        consumers,
+        ChainEventDispatchInputs {
+            chain_epoch: epoch,
+            chain_event: &ChainEvent::ChainCommitted {
+                committed: ChainEpochCommitted {
+                    chain_epoch: epoch,
+                    block_range,
+                },
+            },
+            chain_cursor: &cursor.as_bytes(),
+            event_sequence: sequence,
+            settled_tip_height: epoch.settled_tip_height,
+        },
+        &contexts,
+    )?;
+    Ok(cursor)
+}
+
+#[tokio::test]
+async fn partial_views_keep_the_earliest_cursor_and_rebuild_the_view_ahead_of_it()
+-> Result<(), Box<dyn Error>> {
+    let mut harness = CanonicalHarness::forkable(coinbase_chain()?).await?;
+    let directory = TempDir::new()?;
+    let options = partial_view_options();
+    let partial = MaterializedViewStore::open(directory.path(), options)?;
+    let earliest = write_partial_view_batch(
+        harness.secondary(),
+        &partial,
+        &mut [&mut RecentTransactionsConsumer::new()],
+    )?;
+    let tip = block_id(&harness.blocks, CHAIN_TIP_HEIGHT)?;
+    harness
+        .reorg_to(chain_through(REPLACEMENT_TIP_HEIGHT, 0, &|_| {
+            Ok(Vec::new())
+        })?)
+        .await?;
+    let later = write_partial_view_batch(
+        harness.secondary(),
+        &partial,
+        &mut [&mut BlockSummaryConsumer::new()],
+    )?;
+    assert!(later.event_sequence() > earliest.event_sequence());
+    drop(partial);
+    let writer = MaterializedViewStore::repair_explorer_views(directory.path(), options)?;
+    assert_eq!(writer.replay_head()?, Some(tip));
+    assert!(writer.has_consumer(RECENT_TRANSACTIONS_SCHEMA.name));
+    assert!(!writer.has_consumer(BLOCK_SUMMARY_SCHEMA.name));
+    assert_eq!(
+        writer.get_chain_event_cursor(RECENT_TRANSACTIONS_SCHEMA.name)?,
+        Some(earliest.as_bytes().to_vec())
+    );
+    harness.tailer(&writer, "rejoined")?.catch_up()?;
+    assert!(!writer.repair_pending());
+    for schema in [BLOCK_SUMMARY_SCHEMA, RECENT_TRANSACTIONS_SCHEMA] {
+        assert_eq!(
+            writer.get_chain_event_cursor(schema.name)?,
+            Some(later.as_bytes().to_vec())
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn partial_views_on_conflicting_branches_rebuild_before_becoming_readable()
+-> Result<(), Box<dyn Error>> {
+    let canonical = CanonicalHarness::forkable(coinbase_chain()?).await?;
+    let displaced = CanonicalHarness::forkable(forked_spend_chains()?.original).await?;
+    let directory = TempDir::new()?;
+    let options = partial_view_options();
+    let partial = MaterializedViewStore::open(directory.path(), options)?;
+    let summary = write_partial_view_batch(
+        canonical.secondary(),
+        &partial,
+        &mut [&mut BlockSummaryConsumer::new()],
+    )?;
+    let recent = write_partial_view_batch(
+        displaced.secondary(),
+        &partial,
+        &mut [&mut RecentTransactionsConsumer::new()],
+    )?;
+    assert_eq!(summary, recent);
+    drop(partial);
+    let writer = MaterializedViewStore::repair_explorer_views(directory.path(), options)?;
+    assert_eq!(writer.replay_head()?, None);
+    assert!(!writer.has_consumer(BLOCK_SUMMARY_SCHEMA.name));
+    assert!(!writer.has_consumer(RECENT_TRANSACTIONS_SCHEMA.name));
+    canonical.tailer(&writer, "recovered")?.catch_up()?;
+    assert!(!writer.repair_pending());
+    let (_clean_dir, clean) = view_store()?;
+    canonical.tailer(&clean, "clean")?.catch_up()?;
+    assert_eq!(
+        view_rows(&writer, RECENT_TRANSACTIONS_COLUMN_FAMILY)?,
+        view_rows(&clean, RECENT_TRANSACTIONS_COLUMN_FAMILY)?
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn partial_block_views_revert_displaced_rows_after_their_cursor_expires()
+-> Result<(), Box<dyn Error>> {
+    let mut harness = CanonicalHarness::forkable(forked_spend_chains()?.original).await?;
+    let directory = TempDir::new()?;
+    let path = directory.path();
+    let options = partial_view_options();
+    let partial = MaterializedViewStore::open(path, options)?;
+    let tip = block_id(&harness.blocks, CHAIN_TIP_HEIGHT)?;
+    let cursor = write_partial_view_batch(
+        harness.secondary(),
+        &partial,
+        &mut [
+            &mut BlockSummaryConsumer::new(),
+            &mut RecentTransactionsConsumer::new(),
+        ],
+    )?;
+    let displaced =
+        RecentTransactionsConsumer::key_for_row(BlockHeight::new(SPENDING_BLOCK_HEIGHT), 1);
+    assert!(
+        partial
+            .get_consumer(RECENT_TRANSACTIONS_COLUMN_FAMILY, &displaced)?
+            .is_some()
+    );
+    assert_eq!(partial.replay_head()?, None);
+    drop(partial);
+
+    for height in [REPLACEMENT_TIP_HEIGHT, REPLACEMENT_TIP_HEIGHT + 1] {
+        harness
+            .reorg_to(chain_through(height, 1, &|_| Ok(Vec::new()))?)
+            .await?;
+    }
+    let store = harness.store.as_ref().ok_or("missing canonical writer")?;
+    store.prune_canonical_events_before(
+        store.event_fence().chain_event_sequence(),
+        UnixTimestampMillis::new(1_783_933_200_000),
+    )?;
+    harness.secondary.try_catch_up()?;
+    assert!(matches!(
+        harness
+            .secondary()
+            .canonical_event_history(CanonicalEventHistoryRequest::new(
+                Some(&cursor.as_bytes()),
+                std::num::NonZeroU32::MIN,
+            )),
+        Err(CanonicalStoreError::CanonicalEventCursorExpired { .. })
+    ));
+    let writer = MaterializedViewStore::repair_explorer_views(path, options)?;
+    let recovered_head = writer.replay_head()?;
+    drop(writer);
+    let repaired = MaterializedViewStore::open_explorer_views(path, options)?;
+    harness.tailer(&repaired, "recovered")?.catch_up()?;
+    assert!(!repaired.repair_pending());
+    assert!(
+        repaired
+            .get_consumer(RECENT_TRANSACTIONS_COLUMN_FAMILY, &displaced)?
+            .is_none()
+    );
+    assert_eq!(recovered_head, Some(tip));
+    let (_clean_dir, clean) = view_store()?;
+    harness.tailer(&clean, "clean")?.catch_up()?;
+    for family in [
+        BLOCK_SUMMARY_COLUMN_FAMILY,
+        RECENT_TRANSACTIONS_COLUMN_FAMILY,
+    ] {
+        assert_eq!(view_rows(&repaired, family)?, view_rows(&clean, family)?);
+    }
     Ok(())
 }
 

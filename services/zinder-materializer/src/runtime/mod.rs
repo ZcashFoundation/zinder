@@ -9,10 +9,10 @@ use parking_lot::RwLock;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use zinder_core::{NetworkUpgradeActivations, wire::encode_zinder_native_chain_name};
-use zinder_materialized_views::MaterializedViewStore;
+use zinder_materialized_views::{MaterializedViewStore, MaterializedViewStoreError};
 use zinder_runtime::{
     ComposedReadiness, MergedConfig, OpsHealthcheckArgs, OpsServerError, Readiness, ReadinessCause,
-    ReadinessState, RoleCommand, RoleProcess, RuntimeService, StartupPhase,
+    ReadinessInput, ReadinessState, RoleCommand, RoleProcess, RuntimeService, StartupPhase,
     cancel_on_terminating_signal, install_metrics_recorder_for_service, load_role_config,
     run_role_process, spawn_ops_endpoint_for,
 };
@@ -25,7 +25,9 @@ use crate::{
     DEFAULT_MATERIALIZED_VIEW_TAILER_POLL_INTERVAL, MaterializedViewReplayConfig,
     MaterializedViewTailer, MaterializerError, ReplayPrevoutCaches, SettledBackfillConfig,
     SettledBackfillContext, ViewBackfillGate, VolumeSpaceGuard,
-    materialized_view_replay::fatal_canonical_refusal, open_primary_materialized_view_store,
+    materialized_view_replay::{
+        PreparedViews, fatal_canonical_refusal, prepare_view_store, publish_canonical_refusal,
+    },
     require_genesis_complete_history, seed_backfill_owned_consumer_cursors,
     spawn_conventional_fee_distribution_backfill_task,
     spawn_materialized_view_replay_budget_metrics_task, spawn_materialized_view_tailer_task,
@@ -223,6 +225,27 @@ struct AdmittedStores {
     activations: Arc<NetworkUpgradeActivations>,
     reorg_policy: CanonicalReorgPolicy,
     materialized_view_store: MaterializedViewStore,
+    rebuild: Option<zinder_store::DerivedStoreRebuild>,
+}
+
+async fn prepare_views_off_thread(
+    cancel: &CancellationToken,
+    prepare: impl FnOnce() -> Result<PreparedViews, MaterializedViewStoreError> + Send + 'static,
+) -> Result<Option<PreparedViews>, MaterializerError> {
+    // Finish any in-flight repair and release its reservation on the blocking
+    // thread before acknowledging shutdown.
+    let cancel = cancel.clone();
+    tokio::task::spawn_blocking(move || {
+        if cancel.is_cancelled() {
+            return Ok(None);
+        }
+        let views = prepare()?;
+        Ok((!cancel.is_cancelled()).then_some(views))
+    })
+    .await
+    .map_err(|error| MaterializerError::BlockingTaskFailed {
+        reason: format!("view store preparation: {error}"),
+    })?
 }
 
 /// Waits for a published canonical store, then admits it and opens the view
@@ -246,17 +269,21 @@ async fn admit_stores(
             })?,
     );
     let reorg_policy = canonical.reorg_policy();
-    let materialized_view_store = open_primary_materialized_view_store(
-        &config.storage_path,
-        config.materialized_view_rocksdb_budget,
-        reorg_policy,
-    )
-    .map_err(MaterializerError::from)?;
+    let path = config.storage_path.clone();
+    let budget = config.materialized_view_rocksdb_budget;
+    let Some((materialized_view_store, rebuild)) = prepare_views_off_thread(cancel, move || {
+        prepare_view_store(&path, budget, reorg_policy)
+    })
+    .await?
+    else {
+        return Ok(None);
+    };
     Ok(Some(AdmittedStores {
         canonical,
         activations,
         reorg_policy,
         materialized_view_store,
+        rebuild,
     }))
 }
 
@@ -273,11 +300,16 @@ async fn materialize(
         activations,
         reorg_policy,
         materialized_view_store,
+        rebuild,
     }) = admit_stores(config, composed, cancel).await?
     else {
         return Ok(());
     };
-    publish_admitted(readiness, composed, &materialized_view_store);
+    if rebuild.is_some() {
+        publish_rebuilding(composed);
+    } else {
+        publish_admitted(readiness, composed, &materialized_view_store);
+    }
     let volume_space_guard =
         VolumeSpaceGuard::new(&config.storage_path, config.min_free_bytes).map(Arc::new);
     // Pruning only deletes undo below the reorg window and frees space, so it
@@ -297,16 +329,7 @@ async fn materialize(
         await_worker_task(UNDO_INDEX_PRUNING_WORKER, undo_index_pruning).await;
         return Ok(());
     }
-    if let Err(error) =
-        seed_backfill_owned_consumer_cursors(&canonical, &activations, &materialized_view_store)
-    {
-        tracing::warn!(
-            target: "zinder::materializer",
-            event = "materialized_view_backfill_cursor_seed_failed",
-            error = %error,
-            "failed to seed backfill-owned consumer cursors; those consumers replay retained history instead"
-        );
-    }
+    seed_backfills(&canonical, &activations, &materialized_view_store);
     let backfill_gate = ViewBackfillGate::new(composed.clone());
     let budget_metrics = spawn_materialized_view_replay_budget_metrics_task(
         MaterializedViewReplayConfig::DEFAULT,
@@ -343,8 +366,80 @@ async fn materialize(
         },
         backfill_gate,
         cancel.clone(),
+        rebuild,
     )
-    .await?;
+    .await
+    .map_err(MaterializerRunError::from)
+}
+
+fn seed_backfills(
+    canonical: &RocksDbCanonicalSecondary,
+    activations: &NetworkUpgradeActivations,
+    materialized_view_store: &MaterializedViewStore,
+) {
+    if let Err(error) =
+        seed_backfill_owned_consumer_cursors(canonical, activations, materialized_view_store)
+    {
+        tracing::warn!(
+            target: "zinder::materializer",
+            event = "materialized_view_backfill_cursor_seed_failed",
+            error = %error,
+            "failed to seed backfill-owned consumer cursors; those consumers replay retained history instead"
+        );
+    }
+}
+
+async fn publish_rebuilt_views(
+    mut rebuild: zinder_store::DerivedStoreRebuild,
+    views: &MaterializedViewStore,
+    canonical: &Arc<RwLock<RocksDbCanonicalSecondary>>,
+    gate: &ViewBackfillGate,
+    cancel: &CancellationToken,
+) -> Result<(), MaterializerError> {
+    loop {
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => return Ok(()),
+            () = gate.wait_for_replay() => {}
+        }
+        let store = views.clone();
+        let canonical = Arc::clone(canonical);
+        let publication_gate = gate.clone();
+        let publication_cancel = cancel.clone();
+        let retry = tokio::task::spawn_blocking(move || {
+            // The writer can advance after a replay notification but before
+            // the tailer's next poll. Refresh and pin the fence through cutover.
+            let mut guard = canonical.write();
+            if !guard.has_admitted_view() {
+                publication_gate.set_materialized_views_caught_up(false);
+                return Ok(Some(rebuild));
+            }
+            if let Err(error) = guard.try_catch_up() {
+                publish_canonical_refusal(&publication_gate, &error);
+                if fatal_canonical_refusal(&error) {
+                    return Err(error.into());
+                }
+                return Ok(Some(rebuild));
+            }
+            if publication_cancel.is_cancelled() {
+                return Ok(Some(rebuild));
+            }
+            let outcome = store.try_publish_rebuild(rebuild, &guard.chain_epoch()?)?;
+            if outcome.is_some() {
+                publication_gate.set_materialized_views_caught_up(false);
+            }
+            drop(guard);
+            Ok::<_, MaterializerError>(outcome)
+        })
+        .await
+        .map_err(|error| MaterializerError::BlockingTaskFailed {
+            reason: error.to_string(),
+        })??;
+        let Some(reservation) = retry else { break };
+        rebuild = reservation;
+    }
+    let composed = gate.readiness();
+    publish_admitted(&composed.runtime_readiness(), &composed, views);
     Ok(())
 }
 
@@ -361,6 +456,7 @@ async fn await_view_workers(
     workers: ViewWorkers,
     backfill_gate: ViewBackfillGate,
     cancel: CancellationToken,
+    rebuild: Option<zinder_store::DerivedStoreRebuild>,
 ) -> Result<(), MaterializerError> {
     let ViewWorkers {
         canonical,
@@ -370,39 +466,66 @@ async fn await_view_workers(
         budget_metrics,
         tailer,
     } = workers;
-    let backfill_context =
-        SettledBackfillContext::new(canonical, activations, materialized_view_store);
-    let conventional_fee_distribution_backfill = spawn_conventional_fee_distribution_backfill_task(
-        SettledBackfillConfig::DEFAULT,
-        backfill_context.clone(),
-        backfill_gate.clone(),
-        cancel.clone(),
-    );
-    let transaction_component_backfill = spawn_transaction_component_backfill_task(
-        SettledBackfillConfig::DEFAULT,
-        backfill_context,
-        backfill_gate,
-        cancel.clone(),
-    );
-    let replay = tailer.await;
-    if replay.is_err() {
-        cancel.cancel();
-    }
+    let publish_and_backfill = async {
+        if let Some(rebuild) = rebuild {
+            publish_rebuilt_views(
+                rebuild,
+                &materialized_view_store,
+                &canonical,
+                &backfill_gate,
+                &cancel,
+            )
+            .await?;
+        }
+        if cancel.is_cancelled() {
+            return Ok(());
+        }
+        let context = SettledBackfillContext::new(canonical, activations, materialized_view_store);
+        let fees = spawn_conventional_fee_distribution_backfill_task(
+            SettledBackfillConfig::DEFAULT,
+            context.clone(),
+            backfill_gate.clone(),
+            cancel.clone(),
+        );
+        let components = spawn_transaction_component_backfill_task(
+            SettledBackfillConfig::DEFAULT,
+            context,
+            backfill_gate,
+            cancel.clone(),
+        );
+        await_worker_task("conventional_fee_distribution_backfill", fees).await;
+        await_worker_task("transaction_component_backfill", components).await;
+        Ok(())
+    };
+    let replay = async {
+        tailer
+            .await
+            .map_err(|error| MaterializerError::BlockingTaskFailed {
+                reason: format!("materialized-view tailer: {error}"),
+            })??;
+        if !cancel.is_cancelled() {
+            return Err(MaterializerError::MaterializedViewDispatch(
+                "materialized-view tailer exited before shutdown".to_owned(),
+            ));
+        }
+        Ok(())
+    };
+    // Finish both futures so an in-flight blocking cutover or backfill is never detached.
+    tokio::pin!(publish_and_backfill, replay);
+    let outcome = tokio::select! {
+        biased;
+        stopped = &mut replay => {
+            cancel.cancel();
+            stopped.and(publish_and_backfill.await)
+        }
+        published = &mut publish_and_backfill => {
+            cancel.cancel();
+            published.and(replay.await)
+        }
+    };
     await_worker_task(UNDO_INDEX_PRUNING_WORKER, undo_index_pruning).await;
     await_worker_task("materialized_view_replay_budget_metrics", budget_metrics).await;
-    await_worker_task(
-        "conventional_fee_distribution_backfill",
-        conventional_fee_distribution_backfill,
-    )
-    .await;
-    await_worker_task(
-        "transaction_component_backfill",
-        transaction_component_backfill,
-    )
-    .await;
-    replay.map_err(|error| MaterializerError::BlockingTaskFailed {
-        reason: error.to_string(),
-    })?
+    outcome
 }
 
 /// Highest Linux `oom_score_adj`: the kernel's out-of-memory killer picks this
@@ -518,6 +641,16 @@ fn open_canonical_secondary(
     .map(Some)
 }
 
+// Gate on the staging store separately so a canonical refusal still reaches
+// the operational probes before cutover.
+fn publish_rebuilding(composed: &ComposedReadiness) {
+    composed.publish_input(
+        ReadinessInput::MaterializedViewCatchup,
+        ReadinessCause::StorageUnavailable,
+    );
+    composed.publish_admission(ReadinessState::ready(None));
+}
+
 /// Reports the admitted view manifest and turns readiness ready, keeping the
 /// writer phase the observer stamped.
 fn publish_admitted(
@@ -536,6 +669,10 @@ fn publish_admitted(
         *admission = ReadinessState::ready(None);
         admission.phase = phase;
     });
+    composed.publish_input(
+        ReadinessInput::MaterializedViewCatchup,
+        ReadinessCause::Ready,
+    );
     record_explorer_views_admitted(true);
     tracing::info!(
         target: "zinder::materializer",
@@ -602,6 +739,547 @@ mod tests {
             super::ReadinessCause::StorageUnavailable
         );
         assert!(!config.storage_path.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn a_single_mismatched_entry_in_a_complete_manifest_is_replaced()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use prost::Message as _;
+        use zinder_core::{BlockHash, BlockHeight, BlockId, wire::encode_rpc_block_hash_hex};
+        use zinder_materialized_views::{
+            BLOCK_SUMMARY_COLUMN_FAMILY, BlockSummaryConsumer, MaterializedViewConsumerSchema,
+            MaterializedViewRead, MaterializedViewStore, MaterializedViewStoreOptions,
+        };
+        use zinder_proto::v1::explorer::{BlockSummary, BlockSummaryRecord};
+        const BUNDLED: &[MaterializedViewConsumerSchema] =
+            MaterializedViewStore::bundled_consumers();
+        const OLD: [MaterializedViewConsumerSchema; BUNDLED.len()] = {
+            let mut schemas = [BUNDLED[0]; BUNDLED.len()];
+            let mut index = 0;
+            while index < BUNDLED.len() {
+                schemas[index] = BUNDLED[index];
+                index += 1;
+            }
+            schemas[0].schema_version = 0;
+            schemas
+        };
+        let temporary = tempfile::tempdir()?;
+        let root = MaterializedViewStore::path_for_canonical(temporary.path());
+        let policy = zinder_store::CanonicalReorgPolicy::new(3)?;
+        let budget = zinder_store::RocksDbResourceBudget::for_local_tests();
+        let old = MaterializedViewStore::open(
+            &root,
+            MaterializedViewStoreOptions {
+                consumers: &OLD,
+                rocksdb_resource_budget: budget,
+                ..Default::default()
+            },
+        )?;
+        let stale = OLD[0].column_families[0];
+        let tip = BlockId::new(BlockHeight::new(1), BlockHash::from_bytes([7; 32]));
+        let key = BlockSummaryConsumer::key_for_height(tip.height);
+        let row = BlockSummaryRecord {
+            summary: Some(BlockSummary {
+                block_height: tip.height.value(),
+                block_hash: encode_rpc_block_hash_hex(tip.hash),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+        .encode_to_vec();
+        old.put_consumer(stale, b"old", b"data")?;
+        old.put_consumer(BLOCK_SUMMARY_COLUMN_FAMILY, &key, &row)?;
+        drop(old);
+        let (writer, rebuild) = super::prepare_view_store(temporary.path(), budget, policy)?;
+        assert!(rebuild.is_none());
+        assert_eq!(writer.get_consumer(stale, b"old")?, None);
+        assert_eq!(writer.replay_head()?, Some(tip));
+        assert_eq!(
+            writer.get_consumer(BLOCK_SUMMARY_COLUMN_FAMILY, &key)?,
+            Some(row)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn partial_manifest_preserves_the_matching_view_and_resets_only_the_changed_schema()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use zinder_materialized_views::{
+            MEMPOOL_EVENT_COUNTS_COLUMN_FAMILY, MEMPOOL_EVENT_COUNTS_SCHEMA, MaterializedViewRead,
+            MaterializedViewStore, MaterializedViewStoreOptions, REORG_INCIDENTS_COLUMN_FAMILY,
+            REORG_INCIDENTS_SCHEMA,
+        };
+        use zinder_store::{CanonicalReorgPolicy, RocksDbResourceBudget};
+        const OLD: &[zinder_materialized_views::MaterializedViewConsumerSchema] =
+            &[REORG_INCIDENTS_SCHEMA, {
+                let mut old = MEMPOOL_EVENT_COUNTS_SCHEMA;
+                old.schema_version = 0;
+                old
+            }];
+        let temporary = tempfile::tempdir()?;
+        let root = MaterializedViewStore::path_for_canonical(temporary.path());
+        let policy = CanonicalReorgPolicy::new(3)?;
+        let budget = RocksDbResourceBudget::for_local_tests();
+        let old = MaterializedViewStore::open(
+            &root,
+            MaterializedViewStoreOptions {
+                consumers: OLD,
+                rocksdb_resource_budget: budget,
+                ..Default::default()
+            },
+        )?;
+        old.put_consumer(REORG_INCIDENTS_COLUMN_FAMILY, b"saved", b"incident")?;
+        old.put_chain_event_cursor(REORG_INCIDENTS_SCHEMA.name, b"cursor")?;
+        old.put_consumer(MEMPOOL_EVENT_COUNTS_COLUMN_FAMILY, b"old", b"invalid")?;
+        drop(old);
+        let (store, rebuild) = super::prepare_view_store(temporary.path(), budget, policy)?;
+        assert!(rebuild.is_none());
+        assert!(store.has_explorer_view_manifest());
+        assert_eq!(
+            store
+                .get_consumer(REORG_INCIDENTS_COLUMN_FAMILY, b"saved")?
+                .as_deref(),
+            Some(b"incident".as_slice())
+        );
+        assert_eq!(
+            store
+                .get_chain_event_cursor(REORG_INCIDENTS_SCHEMA.name)?
+                .as_deref(),
+            Some(b"cursor".as_slice())
+        );
+        assert_eq!(
+            store.get_consumer(MEMPOOL_EVENT_COUNTS_COLUMN_FAMILY, b"old")?,
+            None
+        );
+        drop(store);
+        assert!(
+            super::prepare_view_store(temporary.path(), budget, policy)?
+                .1
+                .is_none()
+        );
+        Ok(())
+    }
+
+    fn legacy_view_root(canonical: &std::path::Path) -> eyre::Result<std::path::PathBuf> {
+        let root = zinder_materialized_views::MaterializedViewStore::path_for_canonical(canonical);
+        let old = zinder_store::open_bounded_rocksdb(
+            zinder_store::RocksDbOpenRole::Primary { path: &root },
+            zinder_store::RocksDbResourceBudget::for_local_tests(),
+            |_, _| Vec::new(),
+        )?;
+        old.db.put(b"legacy", b"unmodified")?;
+        Ok(root)
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn cancellation_during_view_preparation_leaves_the_reservation_reusable()
+    -> eyre::Result<()> {
+        use zinder_store::{CanonicalReorgPolicy, DerivedStoreRebuild, RocksDbResourceBudget};
+        let temporary = tempfile::tempdir()?;
+        let path = temporary.path().to_owned();
+        let root = legacy_view_root(&path)?;
+        let policy = CanonicalReorgPolicy::new(3)?;
+        let cancel = super::CancellationToken::new();
+        let (started, waiting) = tokio::sync::oneshot::channel();
+        let (release, resume) = std::sync::mpsc::channel();
+        let preparation = super::prepare_views_off_thread(&cancel, move || {
+            let views =
+                super::prepare_view_store(&path, RocksDbResourceBudget::for_local_tests(), policy)?;
+            let _ = started.send(views.1.as_ref().map(|r| r.staging_path().to_owned()));
+            assert!(
+                resume
+                    .recv_timeout(std::time::Duration::from_secs(5))
+                    .is_ok(),
+                "preparation blocked the only runtime worker"
+            );
+            Ok(views)
+        });
+        let shutdown = async {
+            let staging = waiting
+                .await?
+                .ok_or_else(|| eyre::eyre!("missing reservation"))?;
+            cancel.cancel();
+            release.send(())?;
+            Ok::<_, eyre::Report>(staging)
+        };
+        let (prepared, staging) = tokio::join!(preparation, shutdown);
+        assert!(prepared?.is_none());
+        assert_eq!(DerivedStoreRebuild::active_path(&root)?, root);
+        assert_eq!(
+            DerivedStoreRebuild::begin(&root, &root)?.staging_path(),
+            staging?
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn interrupted_view_staging_restarts_only_on_rebuild_required() -> eyre::Result<()> {
+        use zinder_materialized_views::{
+            MATERIALIZED_VIEW_STORE_SUBDIR, MaterializedViewStoreError,
+        };
+        use zinder_store::{
+            CanonicalReorgPolicy, DerivedStoreRebuild, RocksDbOpenRole, RocksDbResourceBudget,
+            StoreAdmissionError, StoreHeader, open_bounded_rocksdb,
+        };
+        let policy = CanonicalReorgPolicy::new(3)?;
+        let budget = RocksDbResourceBudget::for_local_tests();
+        for refusal in [
+            StoreAdmissionError::MigrationInProgress,
+            StoreAdmissionError::StoreNewerThanBinary,
+            StoreAdmissionError::RebuildRequired,
+        ] {
+            let temporary = tempfile::tempdir()?;
+            let root = legacy_view_root(temporary.path())?;
+            let pending = DerivedStoreRebuild::begin(&root, &root)?;
+            let staging = pending.staging_path().to_owned();
+            let interrupted = open_bounded_rocksdb(
+                RocksDbOpenRole::Primary { path: &staging },
+                budget,
+                |_, _| Vec::new(),
+            )?;
+            if refusal == StoreAdmissionError::MigrationInProgress {
+                interrupted
+                    .db
+                    .put(zinder_store::MIGRATION_JOURNAL_KEY, b"pending")?;
+            } else if refusal == StoreAdmissionError::StoreNewerThanBinary {
+                let mut writes = rust_rocksdb::WriteBatch::default();
+                StoreHeader {
+                    identity: MATERIALIZED_VIEW_STORE_SUBDIR.as_bytes(),
+                    schema_version: 2,
+                    compat_floor: 2,
+                }
+                .initialize(&mut writes);
+                interrupted.db.write(&writes)?;
+            }
+            drop(interrupted);
+            drop(pending);
+            let path = temporary.path().to_owned();
+            let opened =
+                super::prepare_views_off_thread(&super::CancellationToken::new(), move || {
+                    super::prepare_view_store(&path, budget, policy)
+                })
+                .await;
+            if refusal == StoreAdmissionError::RebuildRequired {
+                let (store, rebuild) = opened?.ok_or_else(|| eyre::eyre!("unexpected shutdown"))?;
+                assert!(store.has_explorer_view_manifest());
+                assert_eq!(
+                    rebuild
+                        .ok_or_else(|| eyre::eyre!("missing rebuild"))?
+                        .staging_path(),
+                    staging
+                );
+            } else {
+                assert!(
+                    matches!(opened, Err(super::MaterializerError::MaterializedViewStore(MaterializedViewStoreError::Header(error))) if error == refusal)
+                );
+                assert!(staging.join("CURRENT").exists());
+            }
+            assert_eq!(DerivedStoreRebuild::active_path(&root)?, root);
+        }
+        Ok(())
+    }
+
+    fn publication_source(
+        dir: &std::path::Path,
+    ) -> eyre::Result<(
+        zinder_testkit::CanonicalWriterFixture,
+        super::Arc<super::RwLock<super::RocksDbCanonicalSecondary>>,
+    )> {
+        let chain =
+            zinder_testkit::ChainFixture::new(zinder_core::Network::ZcashRegtest).extend_blocks(2);
+        let writer = zinder_testkit::CanonicalWriterFixture::publish(
+            &zinder_testkit::CanonicalBaseline::new(&chain),
+            &zinder_testkit::sample_regtest_upgrade_activations(),
+        )?;
+        let reader = super::RocksDbCanonicalSecondary::open_ready_adopting_writer_schedule(
+            writer.canonical_primary_path(),
+            dir.join("reader"),
+            zinder_core::Network::ZcashRegtest,
+            super::CanonicalStoreRequirements::for_blob_retention(
+                zinder_store::RawBlobRetention::None,
+            ),
+            super::CanonicalReorgPolicy::new(100)?,
+            zinder_store::RocksDbResourceBudget::for_local_tests(),
+        )?;
+        Ok((writer, super::Arc::new(super::RwLock::new(reader))))
+    }
+
+    #[tokio::test]
+    async fn aborted_tailer_cancels_workers_before_rebuild_publication() -> eyre::Result<()> {
+        let temporary = tempfile::tempdir()?;
+        let root = legacy_view_root(temporary.path())?;
+        let (store, rebuild) = super::prepare_view_store(
+            temporary.path(),
+            zinder_store::RocksDbResourceBudget::for_local_tests(),
+            zinder_store::CanonicalReorgPolicy::new(3)?,
+        )?;
+        let reservation = rebuild.ok_or_else(|| eyre::eyre!("missing rebuild"))?;
+        let staging = reservation.staging_path().to_owned();
+        let (_writer, canonical) = publication_source(temporary.path())?;
+        let gate = super::ViewBackfillGate::new(super::ComposedReadiness::new(
+            super::Readiness::default(),
+            &[],
+        ));
+        let cancel = super::CancellationToken::new();
+        let tailer = tokio::spawn(std::future::pending());
+        tailer.abort();
+        let mut workers = Vec::new();
+        let mut spawn_worker = || {
+            let worker = tokio::spawn(cancel.clone().cancelled_owned());
+            workers.push(worker.abort_handle());
+            worker
+        };
+        let waiting = super::await_view_workers(
+            super::ViewWorkers {
+                canonical,
+                activations: super::Arc::new(zinder_testkit::sample_regtest_upgrade_activations()),
+                materialized_view_store: store,
+                undo_index_pruning: spawn_worker(),
+                budget_metrics: spawn_worker(),
+                tailer,
+            },
+            gate.clone(),
+            cancel.clone(),
+            Some(reservation),
+        );
+        let outcome = tokio::time::timeout(std::time::Duration::from_secs(3), waiting).await?;
+        assert!(matches!(
+            outcome,
+            Err(super::MaterializerError::BlockingTaskFailed { .. })
+        ));
+        assert!(cancel.is_cancelled());
+        assert!(workers.iter().all(tokio::task::AbortHandle::is_finished));
+        assert!(!gate.is_open());
+        assert_eq!(zinder_store::DerivedStoreRebuild::active_path(&root)?, root);
+        let retry = zinder_store::DerivedStoreRebuild::begin(&root, &root)?;
+        assert_eq!(retry.staging_path(), staging);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_stop_after_gate_notification_prevents_view_publication() -> eyre::Result<()> {
+        let temporary = tempfile::tempdir()?;
+        let root = legacy_view_root(temporary.path())?;
+        let (store, rebuild) = super::prepare_view_store(
+            temporary.path(),
+            zinder_store::RocksDbResourceBudget::for_local_tests(),
+            zinder_store::CanonicalReorgPolicy::new(3)?,
+        )?;
+        let gate = super::ViewBackfillGate::new(super::ComposedReadiness::new(
+            super::Readiness::default(),
+            &[],
+        ));
+        gate.set_materialized_views_caught_up(true);
+        store.record_replay_stop(
+            zinder_materialized_views::MaterializedViewReplayStop::TransitionReplaced,
+        )?;
+        let result = super::publish_rebuilt_views(
+            rebuild.ok_or_else(|| eyre::eyre!("missing rebuild"))?,
+            &store,
+            &publication_source(temporary.path())?.1,
+            &gate,
+            &super::CancellationToken::new(),
+        )
+        .await;
+        assert!(result.is_err());
+        assert_eq!(zinder_store::DerivedStoreRebuild::active_path(&root)?, root);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_canonical_refusal_during_rebuild_stays_visible_and_prevents_cutover()
+    -> eyre::Result<()> {
+        let temporary = tempfile::tempdir()?;
+        let root = legacy_view_root(temporary.path())?;
+        let (store, rebuild) = super::prepare_view_store(
+            temporary.path(),
+            zinder_store::RocksDbResourceBudget::for_local_tests(),
+            zinder_store::CanonicalReorgPolicy::new(3)?,
+        )?;
+        let runtime = super::Readiness::default();
+        let composed = super::ComposedReadiness::new(runtime.clone(), &[]);
+        super::publish_rebuilding(&composed);
+        assert!(!runtime.report().is_ready);
+        composed.publish_input(
+            super::ReadinessInput::CanonicalCatchup,
+            super::ReadinessCause::MigrationInProgress,
+        );
+        assert_eq!(
+            runtime.report().cause,
+            super::ReadinessCause::MigrationInProgress
+        );
+        composed.publish_input(
+            super::ReadinessInput::CanonicalCatchup,
+            super::ReadinessCause::Ready,
+        );
+        assert!(!runtime.report().is_ready);
+        let gate = super::ViewBackfillGate::new(composed);
+        let cancel = super::CancellationToken::new();
+        cancel.cancel();
+        super::publish_rebuilt_views(
+            rebuild.ok_or_else(|| eyre::eyre!("missing rebuild"))?,
+            &store,
+            &publication_source(temporary.path())?.1,
+            &gate,
+            &cancel,
+        )
+        .await?;
+        assert_eq!(zinder_store::DerivedStoreRebuild::active_path(&root)?, root);
+        Ok(())
+    }
+
+    fn record_replay_tip(
+        store: &super::MaterializedViewStore,
+        canonical: &super::RwLock<super::RocksDbCanonicalSecondary>,
+    ) -> eyre::Result<()> {
+        let epoch = canonical.read().chain_epoch()?;
+        store.put_consumer_state(
+            zinder_materialized_views::TRANSPARENT_OUTPOINT_SPEND_CONSUMER_NAME,
+            zinder_materialized_views::MaterializedViewState {
+                chain_epoch_id: epoch.id,
+                tip_height: epoch.visible_tip_height,
+                tip_hash: epoch.visible_tip_hash,
+                revision: 1,
+                coverage: None,
+            },
+        )?;
+        Ok(())
+    }
+
+    #[test]
+    fn missing_published_views_refuse_writers_and_readers_until_restored() -> eyre::Result<()> {
+        use zinder_materialized_views::{
+            MaterializedViewRead, MaterializedViewStore, MaterializedViewStoreError,
+            MaterializedViewStoreOptions, REORG_INCIDENTS_COLUMN_FAMILY,
+        };
+        use zinder_store::{CanonicalReorgPolicy, RocksDbResourceBudget};
+
+        let temp = tempfile::tempdir()?;
+        let root = legacy_view_root(temp.path())?;
+        let policy = CanonicalReorgPolicy::new(3)?;
+        let budget = RocksDbResourceBudget::for_local_tests();
+        let prepare = || super::prepare_view_store(temp.path(), budget, policy);
+        let (writer, rebuild) = prepare()?;
+        let rebuild = rebuild.ok_or_else(|| eyre::eyre!("missing reservation"))?;
+        let selected = rebuild.staging_path().to_owned();
+        writer.put_consumer(REORG_INCIDENTS_COLUMN_FAMILY, b"saved", b"incident")?;
+        drop(writer);
+        rebuild.publish()?;
+
+        let metadata = temp.path().join("reader");
+        let open_reader = || {
+            MaterializedViewStore::open_explorer_views_secondary(
+                &root,
+                &metadata,
+                MaterializedViewStoreOptions {
+                    rocksdb_resource_budget: budget,
+                    ..Default::default()
+                },
+            )
+        };
+        let hidden = temp.path().join("hidden");
+        for missing in [&selected, &selected.join("CURRENT")] {
+            std::fs::rename(missing, &hidden)?;
+            for error in [
+                prepare().err(),
+                MaterializedViewStore::exists_at_path(&root).err(),
+                open_reader().err(),
+            ] {
+                let Some(MaterializedViewStoreError::Generation(error)) = error else {
+                    return Err(eyre::eyre!("missing generation was not refused"));
+                };
+                assert!(error.to_string().contains("STORAGE_UNAVAILABLE"), "{error}");
+                assert!(error.to_string().contains("CURRENT"), "{error}");
+            }
+            assert!(!missing.try_exists()?);
+            assert!(!metadata.try_exists()?);
+            std::fs::rename(&hidden, missing)?;
+        }
+        let (_writer, rebuild) = prepare()?;
+        assert!(rebuild.is_none());
+        let reader = open_reader()?;
+        assert_eq!(
+            reader
+                .get_consumer(REORG_INCIDENTS_COLUMN_FAMILY, b"saved")?
+                .as_deref(),
+            Some(b"incident".as_slice())
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn incompatible_views_wait_for_replay_before_readers_switch()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use zinder_materialized_views::MaterializedViewStore;
+        use zinder_store::{
+            CanonicalReorgPolicy, DerivedStoreRebuild, RocksDbOpenRole, RocksDbResourceBudget,
+            open_bounded_rocksdb,
+        };
+
+        let temporary = tempfile::tempdir()?;
+        let root = legacy_view_root(temporary.path())?;
+        let policy = CanonicalReorgPolicy::new(3)?;
+        let budget = RocksDbResourceBudget::for_local_tests();
+        let (store, rebuild) = super::prepare_view_store(temporary.path(), budget, policy)?;
+        let rebuild = rebuild.ok_or("no rebuild")?;
+        let staging = rebuild.staging_path().to_owned();
+        let gate = super::ViewBackfillGate::new(super::ComposedReadiness::new(
+            super::Readiness::default(),
+            &[],
+        ));
+        let cancel = super::CancellationToken::new();
+        super::publish_rebuilding(&gate.readiness());
+        let (mut writer, canonical) = publication_source(temporary.path())?;
+        let notified = canonical.read().chain_epoch()?.id;
+        record_replay_tip(&store, &canonical)?;
+        let publication = super::publish_rebuilt_views(rebuild, &store, &canonical, &gate, &cancel);
+        tokio::pin!(publication);
+        tokio::select! {
+            biased;
+            outcome = &mut publication => return Err(format!("published before replay: {outcome:?}").into()),
+            () = tokio::task::yield_now() => {}
+        }
+        assert_eq!(DerivedStoreRebuild::active_path(&root)?, root);
+        gate.readiness().update_admission(|state| {
+            state.phase = Some(zinder_runtime::IngestPhase::FollowingTip);
+        });
+        gate.set_materialized_views_caught_up(true);
+        assert!(gate.is_open());
+        writer.append_live_block(
+            &zinder_testkit::ChainFixture::new(zinder_core::Network::ZcashRegtest).extend_blocks(3),
+        )?;
+        tokio::select! {
+            biased;
+            outcome = &mut publication => return Err(format!("published a stale replay notification: {outcome:?}").into()),
+            () = async { while gate.is_open() { tokio::task::yield_now().await; } } => {}
+        }
+        assert_eq!(DerivedStoreRebuild::active_path(&root)?, root);
+        assert_ne!(canonical.read().chain_epoch()?.id, notified);
+        record_replay_tip(&store, &canonical)?;
+        gate.set_materialized_views_caught_up(true);
+        publication.await?;
+        assert!(gate.readiness().runtime_readiness().report().is_ready);
+        assert_eq!(DerivedStoreRebuild::active_path(&root)?, staging);
+        assert!(MaterializedViewStore::exists_at_path(&root)?);
+        let secondary = MaterializedViewStore::open_explorer_views_secondary(
+            &root,
+            temporary.path().join("secondary"),
+            zinder_materialized_views::MaterializedViewStoreOptions {
+                rocksdb_resource_budget: budget,
+                ..Default::default()
+            },
+        )?;
+        assert!(secondary.has_explorer_view_manifest());
+        let old = open_bounded_rocksdb(
+            RocksDbOpenRole::ReadOnlyProbe { path: &root },
+            budget,
+            |_, _| Vec::new(),
+        )?;
+        assert_eq!(
+            old.db.get(b"legacy")?.as_deref(),
+            Some(b"unmodified".as_slice())
+        );
         Ok(())
     }
 

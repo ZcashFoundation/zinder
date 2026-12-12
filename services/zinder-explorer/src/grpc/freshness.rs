@@ -132,7 +132,7 @@ pub(crate) fn read_indexed_tip(
     }
     let Some((_, payload)) = materialized_view_store
         .last_consumer_entry(BLOCK_SUMMARY_COLUMN_FAMILY)
-        .map_err(|error| ExplorerError::internal(error.to_string()))?
+        .map_err(ExplorerError::from)?
     else {
         return Ok(None);
     };
@@ -416,7 +416,19 @@ pub(crate) async fn view_admission_through(
     wallet_client: &mut WalletQueryClient<AuthenticatedChannel>,
     fence_height: u32,
 ) -> Result<ViewAdmission, Status> {
-    let Some(indexed) = read_indexed_tip(materialized_view_store)?.and_then(|tip| tip.tip) else {
+    // A block-summary repair must not bypass the chain check for surviving views.
+    let indexed = if materialized_view_store.has_consumer(BLOCK_SUMMARY_CONSUMER_NAME) {
+        read_indexed_tip(materialized_view_store)?.and_then(|tip| tip.tip)
+    } else {
+        materialized_view_store
+            .replay_head()
+            .map_err(|error| ExplorerError::internal(error.to_string()))?
+            .map(|head| wallet::BlockTip {
+                height: head.height.value(),
+                hash: encode_rpc_block_hash_hex(head.hash),
+            })
+    };
+    let Some(indexed) = indexed else {
         return Ok(ViewAdmission::OnReportedChain);
     };
     let Some(visible) = chain_epoch.visible_tip.as_ref() else {
@@ -500,12 +512,15 @@ fn read_indexed_tip_at(
     materialized_view_store: &MaterializedViewStore,
     height: u32,
 ) -> Result<Option<IndexedTip>, Status> {
+    if !materialized_view_store.has_consumer(BLOCK_SUMMARY_CONSUMER_NAME) {
+        return Ok(None);
+    }
     let Some(payload) = materialized_view_store
         .get_consumer(
             BLOCK_SUMMARY_COLUMN_FAMILY,
             &BlockSummaryConsumer::key_for_height(BlockHeight::new(height)),
         )
-        .map_err(|error| ExplorerError::internal(error.to_string()))?
+        .map_err(ExplorerError::from)?
     else {
         return Ok(None);
     };

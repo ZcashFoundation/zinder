@@ -124,7 +124,9 @@ pub(crate) async fn query_overview_snapshot(
                 OVERVIEW_MEMPOOL_FIELD_PATH,
             ));
     }
-    if mempool_events.is_none() {
+    if let Some(window) = &mempool_events {
+        window.report_gap(&mut freshness, &[OVERVIEW_MEMPOOL_EVENTS_FIELD_PATH]);
+    } else {
         freshness.unavailable.push(UnavailableField {
             field_path: OVERVIEW_MEMPOOL_EVENTS_FIELD_PATH.to_owned(),
             reason: UnavailableReason::UnavailableNotIndexed as i32,
@@ -146,7 +148,7 @@ pub(crate) async fn query_overview_snapshot(
         freshness: Some(freshness),
         tip_block_time_unix_seconds,
         mempool,
-        mempool_events,
+        mempool_events: mempool_events.map(|window| window.counts),
         fee_summary: Some(fee_summary),
         value_pools,
         recent_blocks,
@@ -221,7 +223,7 @@ fn read_block_summary_records(
     let cap = usize::try_from(window).unwrap_or(MAX_FEE_SUMMARY_BLOCK_COUNT as usize);
     let entries = materialized_view_store
         .range_iterate_consumer(BLOCK_SUMMARY_COLUMN_FAMILY, &start_key, &end_key, cap)
-        .map_err(|error| ExplorerError::internal(error.to_string()))?;
+        .map_err(ExplorerError::from)?;
     let mut records = Vec::with_capacity(entries.len());
     for (_, payload) in entries {
         let record = BlockSummaryRecord::decode(payload.as_slice()).map_err(|error| {
@@ -353,7 +355,7 @@ fn read_recent_transactions(
     let snapshot = materialized_view_store.read_snapshot();
     let rows = snapshot
         .range_iterate_consumer(TRANSACTION_HISTORY_COLUMN_FAMILY, &start_key, &end_key, cap)
-        .map_err(|error| ExplorerError::internal(error.to_string()))?;
+        .map_err(ExplorerError::from)?;
     let mut entries = Vec::with_capacity(rows.len());
     for (key, payload) in rows {
         entries.push(decode_history_entry(&key, &payload)?);

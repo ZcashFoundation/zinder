@@ -95,7 +95,7 @@ pub(crate) async fn query_recent_transactions(
             &end_key,
             scan_cap,
         )
-        .map_err(|error| ExplorerError::internal(error.to_string()))?;
+        .map_err(ExplorerError::from)?;
 
     let mut entries: Vec<RecentTransactionEntry> = Vec::with_capacity(rows.len());
     let mut last_key: Option<[u8; ROW_KEY_LEN]> = None;

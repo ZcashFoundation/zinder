@@ -22,7 +22,7 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 use zinder_runtime::{
     BUILD_GIT_COMMIT, HttpListenerLimits, MetricsHandle, MetricsInstallError, OpsServer, OpsStatus,
-    ServedChainStatus, install_metrics_recorder, serve_http,
+    ReadinessCause, ServedChainStatus, install_metrics_recorder, serve_http,
 };
 
 use crate::cli::ServiceRole;
@@ -141,7 +141,7 @@ struct OpsStateInner {
     preset: &'static str,
     network_name: &'static str,
     stage: StartupStage,
-    store_refusal: Option<zinder_store::StoreAdmissionError>,
+    store_refusal: Option<ReadinessCause>,
     roles: Vec<RoleOpsSnapshot>,
 }
 
@@ -190,12 +190,22 @@ impl SharedOpsState {
         guard.roles = roles;
     }
 
-    pub(crate) fn set_store_refusal(&self, refusal: Option<zinder_store::StoreAdmissionError>) {
+    pub(crate) fn set_store_refusal(&self, refusal: Option<ReadinessCause>) {
         let mut guard = self.inner.write();
         if guard.store_refusal != refusal
-            && let Some(reason) = refusal
+            && let Some(cause) = &refusal
         {
-            tracing::error!(%reason, "store admission blocks startup");
+            if let Some(reason) = cause.store_admission_reason() {
+                tracing::error!(
+                    reason = reason.as_str_name(),
+                    "store admission blocks startup"
+                );
+            } else {
+                tracing::info!(
+                    cause = cause.metric_label(),
+                    "waiting for derived store publication"
+                );
+            }
         }
         guard.store_refusal = refusal;
     }
@@ -284,11 +294,11 @@ impl SharedOpsState {
             .max();
         ReadyzResponseBody {
             status: guard.readiness_status(),
+            cause: guard.store_refusal.clone(),
             reason: guard
                 .store_refusal
-                .and_then(|refusal| {
-                    zinder_runtime::ReadinessCause::from(refusal).store_admission_reason()
-                })
+                .as_ref()
+                .and_then(ReadinessCause::store_admission_reason)
                 .map(|reason| reason.as_str_name().to_owned())
                 .or_else(|| {
                     guard
@@ -372,6 +382,8 @@ struct HealthzBody {
 #[derive(Serialize)]
 struct ReadyzResponseBody {
     status: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cause: Option<ReadinessCause>,
     #[serde(skip_serializing_if = "Option::is_none")]
     reason: Option<String>,
     mode: &'static str,

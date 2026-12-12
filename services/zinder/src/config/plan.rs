@@ -378,10 +378,14 @@ fn resolve_wallet_primary(
     if profile == DeploymentProfile::LightWallet {
         return None;
     }
-    Some(wallet.path.clone().unwrap_or_else(|| {
+    Some(wallet_primary_path(wallet, data_dir))
+}
+
+pub(crate) fn wallet_primary_path(wallet: &WalletSection, data_dir: Option<&Path>) -> PathBuf {
+    wallet.path.clone().unwrap_or_else(|| {
         let root = data_dir.unwrap_or_else(|| Path::new(DEFAULT_DATA_DIR));
         derive_wallet_path(root)
-    }))
+    })
 }
 
 fn resolve_secondary_base(

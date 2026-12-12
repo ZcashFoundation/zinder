@@ -665,6 +665,35 @@ async fn views_on_another_block_at_the_canonical_tip_height_never_report_live()
 }
 
 #[tokio::test]
+async fn stopped_replay_keeps_the_gate_closed_even_at_the_matching_tip()
+-> Result<(), Box<dyn Error>> {
+    let harness = CanonicalHarness::baseline().await?;
+    let (_directory, view) = view_store()?;
+    harness.tailer(&view).catch_up()?;
+    view.record_replay_stop(MaterializedViewReplayStop::TransitionReplaced)?;
+    let readiness = ComposedReadiness::new(Readiness::default(), &[]);
+    readiness.update_admission(|admission| admission.phase = Some(IngestPhase::FollowingTip));
+    let gate = zinder_materializer::ViewBackfillGate::new(readiness);
+    let cancel = CancellationToken::new();
+    let task = spawn_materialized_view_tailer_task(
+        harness.tailer(&view),
+        Duration::from_millis(10),
+        gate.clone(),
+        cancel.clone(),
+    );
+    let refreshed = wait_until(|| materialized_view_status(&view).is_ok()).await;
+    cancel.cancel();
+    task.await??;
+    refreshed?;
+    let status = materialized_view_status(&view)?;
+    assert_eq!(status.indexed_height, BASELINE_TIP_HEIGHT);
+    assert_eq!(status.lag_blocks, 0);
+    assert_ne!(status.health, MaterializedViewHealth::Live as i32);
+    assert!(!gate.is_open());
+    Ok(())
+}
+
+#[tokio::test]
 async fn views_stopped_on_a_displaced_branch_never_report_live() -> Result<(), Box<dyn Error>> {
     let mut harness = CanonicalHarness::baseline().await?;
     harness.follow_to_tip().await?;
@@ -1884,12 +1913,15 @@ impl CanonicalHarness {
         let canonical = self.canonical.read();
         let epoch = canonical.chain_epoch()?;
         let fence_sequence = canonical.event_fence().chain_event_sequence();
-        let first = view
-            .last_materialized_height_ascending(
+        let first = if view.repair_pending() {
+            BlockHeight::new(1)
+        } else {
+            view.last_materialized_height_ascending(
                 zinder_materialized_views::TRANSPARENT_OUTPOINT_SPEND_INDEX_COLUMN_FAMILY,
             )?
             .and_then(BlockHeight::next)
-            .ok_or("the view must hold the baseline")?;
+            .ok_or("the view must hold the baseline")?
+        };
         let page = BlockHeightRange::inclusive(first, page_end);
         let contexts = CanonicalBlockContextReader::new(&canonical, &self.activations)
             .read_block_commit_contexts(page)?;
@@ -2203,4 +2235,294 @@ fn block_id(
         BlockHeight::new(height),
         block_at(blocks, height)?.hash,
     ))
+}
+
+fn open_with_old_block_summary(
+    root: &Path,
+    options: MaterializedViewStoreOptions,
+) -> Result<MaterializedViewStore, Box<dyn Error>> {
+    use zinder_materialized_views::{
+        BLOCK_SUMMARY_SCHEMA, MaterializedViewConsumerSchema, TRANSPARENT_OUTPOINT_SPEND_SCHEMA,
+    };
+    const OLD: &[MaterializedViewConsumerSchema] = &[TRANSPARENT_OUTPOINT_SPEND_SCHEMA, {
+        let mut old = BLOCK_SUMMARY_SCHEMA;
+        old.schema_version = 0;
+        old
+    }];
+    Ok(MaterializedViewStore::open(
+        root,
+        MaterializedViewStoreOptions {
+            consumers: OLD,
+            ..options
+        },
+    )?)
+}
+
+// A v1 binary without scoped repair support admits only an unjournaled header.
+fn check_previous_reader(
+    path: &Path,
+    expected: Result<u16, zinder_store::StoreAdmissionError>,
+) -> Result<(), Box<dyn Error>> {
+    let families = rust_rocksdb::DB::list_cf(&rust_rocksdb::Options::default(), path)?;
+    let opened = zinder_store::open_bounded_rocksdb_read_only_probe(
+        path,
+        &families,
+        RocksDbResourceBudget::for_local_tests(),
+    )?;
+    let header = zinder_store::StoreHeader {
+        identity: zinder_materialized_views::MATERIALIZED_VIEW_STORE_SUBDIR.as_bytes(),
+        schema_version: 1,
+        compat_floor: 1,
+    };
+    let admission = header.admit_rocksdb(&opened.db, |source| {
+        zinder_materialized_views::MaterializedViewStoreError::Open {
+            path: path.to_owned(),
+            source,
+        }
+    });
+    match admission {
+        Ok(version) => assert_eq!(expected, Ok(version)),
+        Err(zinder_materialized_views::MaterializedViewStoreError::Header(reason)) => {
+            assert_eq!(expected, Err(reason));
+        }
+        Err(error) => return Err(error.into()),
+    }
+    Ok(())
+}
+
+fn assert_first_repair_page(store: &MaterializedViewStore) {
+    assert!(matches!(
+        store.check_consumer_ready(BLOCK_SUMMARY_CONSUMER_NAME),
+        Err(
+            zinder_materialized_views::MaterializedViewStoreError::ConsumerRebuilding {
+                consumer: "block_summary",
+                applied_height: Some(1),
+                target_height: Some(BASELINE_TIP_HEIGHT),
+            }
+        )
+    ));
+}
+
+#[tokio::test]
+async fn a_changed_block_view_rejoins_replay_without_rewriting_the_spend_view()
+-> Result<(), Box<dyn Error>> {
+    use zinder_materialized_views::TRANSPARENT_OUTPOINT_SPEND_CONSUMER_NAME;
+    let mut harness = CanonicalHarness::baseline().await?;
+    let directory = TempDir::new()?;
+    let root = MaterializedViewStore::path_for_canonical(directory.path());
+    let budget = RocksDbResourceBudget::for_local_tests();
+    let options = MaterializedViewStoreOptions {
+        rocksdb_resource_budget: budget,
+        ..Default::default()
+    };
+    let original = open_with_old_block_summary(&root, options)?;
+    harness.tailer(&original).catch_up()?;
+    let spend = original
+        .consumer_state(TRANSPARENT_OUTPOINT_SPEND_CONSUMER_NAME)?
+        .ok_or("missing spend checkpoint")?;
+    let cursor = original.get_chain_event_cursor(TRANSPARENT_OUTPOINT_SPEND_CONSUMER_NAME)?;
+    drop(original);
+    let policy = CanonicalReorgPolicy::new(REORG_WINDOW_BLOCKS)?;
+    let open_writer = || {
+        zinder_materializer::open_primary_materialized_view_store(directory.path(), budget, policy)
+    };
+    let writer = open_writer()?;
+    assert_eq!(
+        writer.get_chain_event_cursor(BLOCK_SUMMARY_CONSUMER_NAME)?,
+        None
+    );
+    let repair = writer.rebuilding_views().ok_or("no scoped replay")?;
+    harness.write_first_page_of_synthetic_rebuild(&repair, BlockHeight::new(1))?;
+    assert!(writer.chain_event_transition()?.is_none());
+    assert_first_repair_page(&writer);
+    drop(repair);
+    drop(writer);
+    check_previous_reader(
+        &root,
+        Err(zinder_store::StoreAdmissionError::MigrationInProgress),
+    )?;
+    let writer = open_writer()?;
+    let reader = MaterializedViewStore::open_explorer_views_secondary(
+        &root,
+        directory.path().join("reader"),
+        options,
+    )?;
+    assert!(reader.has_consumer(TRANSPARENT_OUTPOINT_SPEND_CONSUMER_NAME));
+    assert!(!reader.has_consumer(BLOCK_SUMMARY_CONSUMER_NAME));
+    assert_first_repair_page(&reader);
+    reader.check_consumer_ready(TRANSPARENT_OUTPOINT_SPEND_CONSUMER_NAME)?;
+    assert_eq!(
+        reader.consumer_state(TRANSPARENT_OUTPOINT_SPEND_CONSUMER_NAME)?,
+        Some(spend)
+    );
+    harness.tailer(&writer).catch_up()?;
+    reader.try_catch_up()?;
+    reader.check_consumer_ready(BLOCK_SUMMARY_CONSUMER_NAME)?;
+    assert_eq!(
+        reader.consumer_state(TRANSPARENT_OUTPOINT_SPEND_CONSUMER_NAME)?,
+        Some(spend)
+    );
+    assert_eq!(
+        reader.get_chain_event_cursor(BLOCK_SUMMARY_CONSUMER_NAME)?,
+        cursor
+    );
+    assert_eq!(
+        block_summary_hashes(&reader, BASELINE_TIP_HEIGHT)?,
+        harness.canonical_hashes(BASELINE_TIP_HEIGHT)
+    );
+    check_previous_reader(&root, Ok(1))?;
+    harness.follow_to_tip().await?;
+    harness.tailer(&writer).catch_up()?;
+    reader.try_catch_up()?;
+    assert_eq!(
+        block_summary_hashes(&reader, CHAIN_TIP_HEIGHT)?,
+        harness.canonical_hashes(CHAIN_TIP_HEIGHT)
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn displaced_repair_page_restarts_without_stopping_shared_replay()
+-> Result<(), Box<dyn Error>> {
+    let mut harness = CanonicalHarness::baseline().await?;
+    harness.follow_to_tip().await?;
+    let directory = TempDir::new()?;
+    let root = MaterializedViewStore::path_for_canonical(directory.path());
+    let options = MaterializedViewStoreOptions {
+        rocksdb_resource_budget: RocksDbResourceBudget::for_local_tests(),
+        ..Default::default()
+    };
+    let original = open_with_old_block_summary(&root, options)?;
+    harness.tailer(&original).catch_up()?;
+    drop(original);
+    let writer = MaterializedViewStore::repair_explorer_views(&root, options)?;
+    let repair = writer.rebuilding_views().ok_or("missing repair")?;
+    harness.write_first_page_of_synthetic_rebuild(&repair, BlockHeight::new(3))?;
+    drop(repair);
+    harness.reorg_to(6, 2, 1).await?;
+    harness.tailer(&writer).catch_up()?;
+    assert!(writer.replay_stop()?.is_none());
+    assert!(!writer.repair_pending());
+    assert_eq!(
+        block_summary_hashes(&writer, 6)?,
+        harness.canonical_hashes(6)
+    );
+    let spend = writer
+        .consumer_state(zinder_materialized_views::TRANSPARENT_OUTPOINT_SPEND_CONSUMER_NAME)?
+        .ok_or("missing surviving spend view")?;
+    assert_eq!(spend.tip_height, BlockHeight::new(6));
+    Ok(())
+}
+
+#[tokio::test]
+async fn stale_replay_gate_cannot_publish_or_prune_while_a_transition_is_partial()
+-> Result<(), Box<dyn Error>> {
+    use zinder_materialized_views::TRANSPARENT_OUTPOINT_SPEND_CONSUMER_NAME;
+    use zinder_store::DerivedStoreRebuild;
+    let mut harness = CanonicalHarness::baseline().await?;
+    harness.follow_to_tip().await?;
+    let (_dir, old) = view_store()?;
+    let root = old.storage_path().to_owned();
+    drop(old);
+    let rebuild = DerivedStoreRebuild::begin(&root, &root)?;
+    let staging = rebuild.staging_path().to_owned();
+    let writer = MaterializedViewStore::open_explorer_views(
+        &staging,
+        MaterializedViewStoreOptions {
+            rocksdb_resource_budget: RocksDbResourceBudget::for_local_tests(),
+            ..Default::default()
+        },
+    )?;
+    harness.tailer(&writer).catch_up()?;
+    let epoch = harness.canonical.read().chain_epoch()?;
+    assert!(writer.replay_complete_at(&epoch)?);
+    assert!(MaterializedViewStore::ready_for_prune(&staging)?);
+    // A reorg can return to the same block in a later epoch. Only the epoch
+    // distinguishes these two checkpoints after the ready notification.
+    let checkpoint = writer
+        .consumer_state(TRANSPARENT_OUTPOINT_SPEND_CONSUMER_NAME)?
+        .ok_or("missing replay checkpoint")?;
+    let mut stale = checkpoint;
+    stale.chain_epoch_id = zinder_core::ChainEpochId::new(1);
+    assert_ne!(stale.chain_epoch_id, checkpoint.chain_epoch_id);
+    writer.put_consumer_state(TRANSPARENT_OUTPOINT_SPEND_CONSUMER_NAME, stale)?;
+    let rebuild = writer
+        .try_publish_rebuild(rebuild, &epoch)?
+        .ok_or("published a stale epoch with the same tip")?;
+    assert_eq!(DerivedStoreRebuild::active_path(&root)?, root);
+    assert!(!writer.replay_complete_at(&epoch)?);
+    writer.put_consumer_state(TRANSPARENT_OUTPOINT_SPEND_CONSUMER_NAME, checkpoint)?;
+    assert!(writer.replay_complete_at(&epoch)?);
+    harness.replace_tip().await?;
+    harness.write_first_page_of_next_transition(&writer, |_| {})?;
+    let partial = writer
+        .chain_event_transition()?
+        .ok_or("missing transition")?;
+    let replacement = harness.canonical.read().chain_epoch()?;
+    let partial_epoch = zinder_core::ChainEpoch {
+        visible_tip_height: partial.surviving_tip.height,
+        visible_tip_hash: partial.surviving_tip.hash,
+        ..replacement
+    };
+    assert!(!MaterializedViewStore::ready_for_prune(&staging)?);
+    let rebuild = writer
+        .try_publish_rebuild(rebuild, &partial_epoch)?
+        .ok_or("published a partial transition")?;
+    assert_eq!(DerivedStoreRebuild::active_path(&root)?, root);
+    harness.tailer(&writer).catch_up()?;
+    let rebuild = writer
+        .try_publish_rebuild(rebuild, &partial_epoch)?
+        .ok_or("published against a stale fence")?;
+    assert!(writer.try_publish_rebuild(rebuild, &replacement)?.is_none());
+    assert_eq!(DerivedStoreRebuild::active_path(&root)?, staging);
+    assert!(MaterializedViewStore::ready_for_prune(&staging)?);
+    writer.record_replay_stop(MaterializedViewReplayStop::TransitionReplaced)?;
+    assert!(!MaterializedViewStore::ready_for_prune(&staging)?);
+    assert!(
+        DerivedStoreRebuild::prune(&root, |active| {
+            MaterializedViewStore::ready_for_prune(active).map_err(std::io::Error::other)
+        })
+        .is_err()
+    );
+    assert!(root.join("CURRENT").exists());
+    Ok(())
+}
+
+#[tokio::test]
+async fn shared_replay_advances_between_scoped_repair_pages() -> Result<(), Box<dyn Error>> {
+    use zinder_materialized_views::TRANSPARENT_OUTPOINT_SPEND_CONSUMER_NAME;
+    let mut harness = CanonicalHarness::baseline().await?;
+    let directory = TempDir::new()?;
+    let root = directory.path();
+    let options = MaterializedViewStoreOptions {
+        rocksdb_resource_budget: RocksDbResourceBudget::for_local_tests(),
+        ..Default::default()
+    };
+    let original = open_with_old_block_summary(root, options)?;
+    harness.tailer(&original).catch_up()?;
+    drop(original);
+    assert!(MaterializedViewStore::ready_for_prune(root).is_err());
+    let writer = MaterializedViewStore::repair_explorer_views(root, options)?;
+    let mut tailer = harness.tailer(&writer);
+    tailer.config.replay_batch_blocks = NonZeroU32::MIN;
+    tailer.config.min_replay_batch_blocks = NonZeroU32::MIN;
+    tailer.catch_up()?;
+    assert!(writer.repair_pending());
+    assert!(!MaterializedViewStore::ready_for_prune(root)?);
+    harness.follow_to_tip().await?;
+    tailer.catch_up()?;
+    assert!(writer.repair_pending());
+    let spend = writer
+        .consumer_state(TRANSPARENT_OUTPOINT_SPEND_CONSUMER_NAME)?
+        .ok_or("matching view did not advance")?;
+    assert_eq!(spend.tip_height, BlockHeight::new(CHAIN_TIP_HEIGHT));
+    for _ in 0..CHAIN_TIP_HEIGHT {
+        tailer.catch_up()?;
+    }
+    assert!(MaterializedViewStore::ready_for_prune(root)?);
+    assert_eq!(
+        block_summary_hashes(&writer, CHAIN_TIP_HEIGHT)?,
+        harness.canonical_hashes(CHAIN_TIP_HEIGHT)
+    );
+    Ok(())
 }

@@ -125,7 +125,7 @@ fn scan_address_deltas(
             &end_key,
             scan_cap,
         )
-        .map_err(|error| ExplorerError::internal(error.to_string()))?;
+        .map_err(ExplorerError::from)?;
 
     let mut entries: Vec<TransparentAddressDeltasEntry> = Vec::with_capacity(rows.len());
     let mut last_key: Option<RowKey> = None;

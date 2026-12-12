@@ -1,0 +1,7 @@
+kind: changed
+body: The projector and materializer rebuild incompatible stores beside the active generation. Mount the persistent parent directory. Startup refuses wallet and view paths at mount roots. Missing or changed Explorer views rebuild individually. Wallet and Explorer calls waiting for a rebuild return `SERVICE_NOT_READY` with cause `derived_store_rebuilding`, the affected store, and a retry delay. Event responses flag gaps in retained history. Wallet construction pauses below 10 GiB free by default. After verification and backup, stop all roles and run `zinder migrate prune` to reclaim old generations.
+time: 2026-12-12T06:38:04.168689515Z
+custom:
+    Bump: minor
+    PR: "1126"
+    Upgrade: projection-rebuild

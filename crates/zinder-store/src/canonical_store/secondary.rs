@@ -103,11 +103,8 @@ pub struct RocksDbCanonicalSecondary {
 }
 
 struct SecondaryOpenSettings {
-    root: PathBuf,
-    generation: u64,
-    _pin: std::fs::File,
+    generation: crate::SecondaryGeneration,
     reopen_pending: bool,
-    primary_path: PathBuf,
     secondary_path: PathBuf,
     resources: RocksDbOpenResources,
     column_families: fn(&Cache, RocksDbResourceBudget) -> Vec<ColumnFamilyDescriptor>,
@@ -121,7 +118,7 @@ struct SecondaryReadCaches {
 
 impl RocksDbCanonicalSecondary {
     fn primary_path(&self) -> &Path {
-        &self.open_settings.primary_path
+        self.open_settings.generation.primary_path()
     }
 
     /// Returns the writer-admitted schedule revision observed at the last
@@ -225,15 +222,17 @@ impl RocksDbCanonicalSecondary {
                 {
                     return Err(CanonicalStoreError::admission(
                         &primary_path,
-                        "secondary metadata path must omit '..' and stay outside the original, active, and retained generation directories",
+                        crate::generation::SECONDARY_PATH_REFUSAL,
                     ));
                 }
                 let settings = SecondaryOpenSettings {
-                    root: root.to_owned(),
-                    generation: generations.current,
-                    _pin: pin,
+                    generation: crate::SecondaryGeneration::pinned(
+                        root,
+                        generations.current,
+                        primary_path,
+                        pin,
+                    ),
                     reopen_pending: false,
-                    primary_path,
                     secondary_path: secondary_path.to_path_buf(),
                     resources: resources.clone(),
                     column_families,
@@ -257,7 +256,7 @@ impl RocksDbCanonicalSecondary {
         expectation: &CanonicalStoreAdmissionExpectation,
         admission: &mut AdmissionPhaseTimer,
     ) -> Result<Self, CanonicalStoreError> {
-        let primary_path = &settings.primary_path;
+        let primary_path = settings.generation.primary_path();
         require_exact_primary_column_family_metadata(primary_path)?;
         if let Some(parent) = settings.secondary_path.parent() {
             std::fs::create_dir_all(parent).map_err(|source| {
@@ -296,7 +295,7 @@ impl RocksDbCanonicalSecondary {
         )?;
         let CanonicalStoreBuildState::Ready(ready_evidence) = opened_control.build_state else {
             return Err(CanonicalStoreError::StoreNotReady {
-                path: primary_path.clone(),
+                path: primary_path.to_owned(),
             });
         };
         let manifest_details = validate_ready_construction_manifest(
@@ -431,7 +430,7 @@ impl RocksDbCanonicalSecondary {
                 source,
             })?;
         let (mut fresh, mut admission) = Self::open_ready_with_expectation(
-            &self.open_settings.root,
+            self.open_settings.generation.root(),
             directory.path(),
             &self.expectation,
             &self.open_settings.resources,
@@ -463,7 +462,7 @@ impl RocksDbCanonicalSecondary {
     fn same_publication(&self, fresh: &Self, mut expected: CanonicalStoreReadyEvidence) -> bool {
         // A verified cutover can advance the physical schema without changing
         // any chain or replay evidence. Same-generation recovery stays exact.
-        if self.open_settings.generation != fresh.open_settings.generation
+        if self.primary_path() != fresh.primary_path()
             && fresh.ready_evidence.schema_version > expected.schema_version
         {
             expected.schema_version = fresh.ready_evidence.schema_version;
@@ -669,8 +668,11 @@ impl RocksDbCanonicalSecondary {
     /// Checks the active selection without advancing `RocksDB` or replaying rows.
     /// A failed check withdraws the admitted view until catch-up succeeds.
     pub fn check_generation(&mut self) -> Result<(), CanonicalStoreError> {
-        let selected = super::RocksDbCanonicalStore::active_generation(&self.open_settings.root);
-        if matches!(selected, Ok(id) if id == self.open_settings.generation) {
+        let selected = self
+            .open_settings
+            .generation
+            .check_selection(super::RocksDbCanonicalStore::active_generation);
+        if matches!(selected, Ok(true)) {
             return Ok(());
         }
         self.read_caches.live_tail = None;

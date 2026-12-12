@@ -187,11 +187,17 @@ docker compose --env-file /etc/zinder/deploy.env \
   -f deploy/docker-compose.yml up -d --no-build
 ```
 
-`zinder-index` adds `zinder-materializer`, which builds the views, and `zinder-serve` adds `zinder-explorer` (`:9068`) and `zinder-compat-cipherscan` (`:9070`). Wallet roles never wait for the materializer, and `zinder-index` reports ready without it. The Explorer starts on its canonical methods and attaches the views within seconds of the materializer recording the view store's manifest. A view fault never makes it unready: it withdraws the view-backed methods and lists `materialized_view_catchup` under `degraded` on `/readyz`. Views live under `<data_dir>/canonical/materialized-views` and pause automatically on low free space ([Explorer plane](../architecture/explorer-plane.md#what-it-needs)). Canonical-only displaced-block RPCs (`DisplacedBlockHistory`, `DisplacedBlockDetail`) begin serving once `zinder-index` reaches canonical READY (restart `zinder-serve` if `zinder-explorer` started before canonical primary became READY); `BlockDetail`, block production, `BlockTransactions`, `CommitmentRootSearch`, and aggregate/search methods additionally depend on the materializer's catch-up/backfill coverage and `WalletQuery` readiness. If an upgrade changes the view store format or view schemas, the materializer exits with `materializer_run_failed` and a schema mismatch, the supervisor drops it, and the Explorer logs `materialized_view_store_refused`, serves only its canonical methods, and attaches the rebuilt views once they exist. Rebuild the views on a fresh path:
+`zinder-index` adds `zinder-materializer`, which builds the views, and `zinder-serve` adds `zinder-explorer` (`:9068`) and `zinder-compat-cipherscan` (`:9070`). Wallet roles never wait for the materializer, and `zinder-index` reports ready without it. The Explorer starts on its canonical methods and attaches the views within seconds of the materializer recording the view store's manifest. A view fault never makes it unready: it withdraws the view-backed methods and lists `materialized_view_catchup` under `degraded` on `/readyz`. Views live under `<data_dir>/canonical/materialized-views` and pause automatically on low free space ([Explorer plane](../architecture/explorer-plane.md#what-it-needs)). Canonical-only displaced-block RPCs (`DisplacedBlockHistory`, `DisplacedBlockDetail`) begin serving once `zinder-index` reaches canonical READY (restart `zinder-serve` if `zinder-explorer` started before canonical primary became READY); `BlockDetail`, block production, `BlockTransactions`, `CommitmentRootSearch`, and aggregate/search methods additionally depend on the materializer's catch-up/backfill coverage and `WalletQuery` readiness.
+
+A missing view or a changed view schema needs no manual reset. The materializer rebuilds those views inside the container while matching views remain available. Check `ExplorerQuery.ServerInfo` for the return of the affected capabilities. Explorer follows a replacement generation on its next refresh without a restart. Check `freshness.unavailable` on [event responses](../architecture/explorer-plane.md#event-coverage) for gaps in retained history.
+
+On `REBUILD_REQUIRED`, the materializer rebuilds a replacement container beside the original. Leave the existing directory and pointer in place. The Explorer serves canonical methods until the materializer has caught up to the canonical tip and switched the pointer. The `materialized_view_event_coverage_gap` warning means reorg incidents and mempool event counts can cover only retained events. Check the coverage of each backfill before using its results. [Retire old generations](#retire-old-generations) after verification.
+
+For manual recovery after a terminal replay stop or a damaged canonical store, rebuild on a fresh path.
 
 1. Record capabilities from `ExplorerQuery.ServerInfo`.
 2. Stop `zinder-serve` and `zinder-index` (or restart cleanly after moving views). The moved views stay on the same volume until step 5. Keep free space on it above `materializer.min_free_bytes` (10 GiB by default), because the materializer pauses the rebuild below that floor.
-3. Move `/var/lib/zinder/canonical/materialized-views` out of the canonical path on the same volume.
+3. Move `/var/lib/zinder/canonical/materialized-views`, its `.active` pointer, and any `.generation-*` siblings together to a recovery directory on the same volume.
 4. Start `zinder-index` and `zinder-serve` (the materializer rebuilds the views while wallet serving continues).
 5. Delete the moved directory once `ServerInfo` reports `lag_blocks: 0` and all expected capabilities, and the checks below pass.
 
@@ -333,7 +339,22 @@ See [Backups and Edge Snapshots](private-backups.md) for coherent `zinder backup
 
 ## Side-by-side wallet rebuild and cutover
 
-When the projector requires a wallet rebuild (for example, an expired event cursor), never rebuild in place while serving. Provision lane B on the same host reading the same canonical store with distinct `wallet.path`, secondary paths, and gRPC/ops ports. Wait for lane B `/readyz`, verify reads, switch the proxy upstream, then stop lane A after in-flight requests drain.
+Mount the persistent parent directory, for example `/var/lib/zinder` with
+`wallet.path = "/var/lib/zinder/wallet"`. A wallet or view store directly at
+a mount root cannot safely publish a replacement beside it. If startup
+refuses that layout, stop all roles and back up the store. Move the original
+directory, any `.active` pointer, and all `.generation-*` siblings together
+under a persistent parent. Check the old container's parent directory for
+those files before removing the container. Configure the same paths for
+writers and readers, then restart.
+
+When wallet admission reports `REBUILD_REQUIRED`, the projector builds a sibling automatically. Leave room for both stores and keep `wallet.path` unchanged. The readers wait for a validated READY generation. Budget for temporary files as well. If the wallet volume falls below `projector.min_free_bytes` (10 GiB by default), construction pauses at a checkpoint and logs `wallet_build_volume_space_low`. Free space until at least 110% of the floor is available. The projector resumes automatically.
+
+For an expired event cursor or other manual recovery, use a separate deployment while serving. Provision lane B on the same host reading the same canonical store with distinct `wallet.path`, secondary paths, and gRPC/ops ports. Wait for lane B `/readyz`, verify reads, switch the proxy upstream, then stop lane A after in-flight requests drain.
+
+## Retire old generations
+
+Verify reads and capture a matching [backup](private-backups.md) first. Stop the index and serving processes, including any standalone secondaries. Run `zinder migrate prune` with the writer's network, storage volume, and wallet path. This scans the full canonical history and removes rollback copies of all three stores. If a reader still holds a retired directory, stop it and rerun the command. Do not remove individual generation directories or active pointers by hand. Restart the writers and readers and check readiness.
 
 ## Run the release binary without Docker
 

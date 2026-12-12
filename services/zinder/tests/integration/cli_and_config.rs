@@ -1594,3 +1594,70 @@ fn migrate_refuses_a_different_network_before_pruning_rollback_data() -> eyre::R
     );
     Ok(())
 }
+
+#[test]
+fn migrate_prune_waits_for_derived_readers_and_preserves_active_generations() -> eyre::Result<()> {
+    use zinder_core::Network;
+    use zinder_materialized_views::{MaterializedViewStore, MaterializedViewStoreOptions};
+    use zinder_store::{DerivedStoreRebuild, RocksDbResourceBudget};
+    use zinder_testkit::{
+        CanonicalBaseline, CanonicalWriterFixture, ChainFixture, sample_regtest_upgrade_activations,
+    };
+    let chain = ChainFixture::new(Network::ZcashRegtest).extend_blocks(3);
+    let mut store = CanonicalWriterFixture::publish(
+        &CanonicalBaseline::new(&chain),
+        &sample_regtest_upgrade_activations(),
+    )?;
+    let epoch = store.canonical_primary()?.chain_epoch()?;
+    drop(store.take_canonical_primary()?);
+    let root = store.canonical_primary_path();
+    let views = MaterializedViewStore::path_for_canonical(root);
+    let options = MaterializedViewStoreOptions {
+        rocksdb_resource_budget: RocksDbResourceBudget::for_local_tests(),
+        ..Default::default()
+    };
+    drop(MaterializedViewStore::open_explorer_views(&views, options)?);
+    let secondary =
+        MaterializedViewStore::open_explorer_views_secondary(&views, root.join("reader"), options)?;
+    let rebuild = DerivedStoreRebuild::begin(&views, &views)?;
+    let replacement = MaterializedViewStore::open_explorer_views(rebuild.staging_path(), options)?;
+    replacement.put_consumer_state(
+        zinder_materialized_views::TRANSPARENT_OUTPOINT_SPEND_CONSUMER_NAME,
+        zinder_materialized_views::MaterializedViewState {
+            chain_epoch_id: epoch.id,
+            tip_height: epoch.visible_tip_height,
+            tip_hash: epoch.visible_tip_hash,
+            revision: 1,
+            coverage: None,
+        },
+    )?;
+    drop(replacement);
+    let active = rebuild.staging_path().to_path_buf();
+    rebuild.publish()?;
+    let prune = || {
+        zinder_command(&["migrate", "prune"])
+            .env("ZINDER_STORAGE__PATH", root)
+            .env("ZINDER_WALLET__PATH", root.join("wallet"))
+            .env("ZINDER_NETWORK__NAME", "zcash-regtest")
+            .output()
+    };
+    assert!(!prune()?.status.success());
+    assert!(views.join("CURRENT").exists());
+    assert!(matches!(
+        secondary.try_catch_up(),
+        Err(zinder_materialized_views::MaterializedViewStoreError::GenerationChanged)
+    ));
+    drop(secondary);
+    for _ in 0..2 {
+        let output = prune()?;
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(!views.join("CURRENT").exists());
+        assert_eq!(DerivedStoreRebuild::active_path(&views)?, active);
+        assert!(MaterializedViewStore::exists_at_path(&views)?);
+    }
+    Ok(())
+}

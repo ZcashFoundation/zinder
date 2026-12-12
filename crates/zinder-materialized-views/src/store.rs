@@ -11,6 +11,8 @@
 //! `RocksDB` defaults rather than the canonical store's specific layout,
 //! impossible to recur in the materialized-view plane.
 
+mod repair;
+
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     fmt,
@@ -75,9 +77,11 @@ const VIEWS_HEADER: zinder_store::StoreHeader = zinder_store::StoreHeader {
 };
 
 fn admit_header(db: &DB) -> Result<u16, MaterializedViewStoreError> {
-    VIEWS_HEADER.admit_rocksdb(db, |source| MaterializedViewStoreError::Open {
-        path: db.path().to_path_buf(),
-        source,
+    VIEWS_HEADER.admit_rocksdb_with_journal(db, repair::journal_header, |source| {
+        MaterializedViewStoreError::Open {
+            path: db.path().to_path_buf(),
+            source,
+        }
     })
 }
 
@@ -193,6 +197,8 @@ enum ManifestAdmission {
     DeclaredConsumers,
     /// Require exactly the bundled Explorer view manifest before opening.
     ExactBundled,
+    /// Replace incompatible entries only on explicit request from the materializer.
+    RepairBundled,
 }
 
 /// Per-column-family options the materialized-view plane tunes at open time.
@@ -252,6 +258,11 @@ fn existing_column_family_descriptors(
             )
         })
         .collect()
+}
+
+fn active_view_path(root: &Path) -> Result<PathBuf, MaterializedViewStoreError> {
+    zinder_store::DerivedStoreRebuild::active_path(root)
+        .map_err(MaterializedViewStoreError::Generation)
 }
 
 /// Lists the column families already present at `path`, or an empty list when
@@ -387,7 +398,7 @@ pub struct MaterializedViewStoreOptions {
     /// schema version, and the column families it reads and writes through
     /// [`MaterializedViewStore::consumer_column_family`]. On reopen every
     /// declaration must match the persisted manifest exactly; a changed
-    /// consumer requires a fresh materialized-view store.
+    /// consumer needs explicit repair by the materializer.
     pub consumers: &'static [MaterializedViewConsumerSchema],
     /// Bounded `RocksDB` resource budget applied at open time.
     pub rocksdb_resource_budget: RocksDbResourceBudget,
@@ -560,6 +571,17 @@ pub struct UndoIndexPruning {
     pub sst_bytes_after: u64,
 }
 
+/// Contiguous suffix observed from a retained event stream.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct EventCoverage {
+    /// First source sequence after the last gap.
+    pub first_sequence: u64,
+    /// Last sequence committed with the view's cursor.
+    pub through_sequence: u64,
+    /// Source timestamp at the start of a mempool window. Chain events use zero.
+    pub first_observed_unix_millis: u64,
+}
+
 /// One verified contiguous range within a materialized-view consumer.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct MaterializedViewCoverage {
@@ -608,6 +630,9 @@ pub struct ChainEventDispatchConsumers<
 #[derive(Clone)]
 pub struct MaterializedViewStore {
     db: Arc<DB>,
+    pending: Arc<RwLock<repair::PendingViews>>,
+    repair: bool,
+    generation: Option<Arc<zinder_store::SecondaryGeneration>>,
     sync_writes: bool,
     storage_path: PathBuf,
     consumers: &'static [MaterializedViewConsumerSchema],
@@ -733,6 +758,10 @@ impl MaterializedViewStoreReadSnapshot<'_> {
 /// snapshot read observes the sequence the snapshot captured, so several reads
 /// through one snapshot describe one store state. Consumer readers accept any
 /// implementation, so one read path serves both the writer and the explorer.
+///
+/// On a secondary, row reads for a pending view return
+/// [`MaterializedViewStoreError::ConsumerRebuilding`] until the reader observes
+/// the final repair page. Other views remain readable.
 pub trait MaterializedViewRead {
     /// Reads one consumer's atomic state and verified coverage.
     fn consumer_state(
@@ -1006,6 +1035,9 @@ impl StoreReader<'_> {
         self,
         consumer: MaterializedViewConsumerName,
     ) -> Result<Option<MaterializedViewState>, MaterializedViewStoreError> {
+        if self.store.is_secondary && !self.store.has_consumer(consumer) {
+            return Ok(None);
+        }
         self.get_metadata(
             MaterializedViewStoreTable::ConsumerMetadata,
             &consumer_state_key(consumer.as_str()),
@@ -1324,28 +1356,43 @@ impl MaterializedViewStore {
         &BUNDLED_EVENT_ONLY_CHAIN_EVENT_CONSUMER_NAMES
     }
 
-    /// Returns whether this store declared the durable consumer identity at
-    /// open time.
+    /// Returns whether the view participates in this replay group or is readable
+    /// on this secondary. Pending views join when their final page commits.
     #[must_use]
     pub fn has_consumer(&self, consumer_name: MaterializedViewConsumerName) -> bool {
         self.consumers
             .iter()
             .any(|schema| schema.name == consumer_name)
+            && self.pending.read().names.contains(&consumer_name) == self.repair
     }
 
-    /// Iterates the consumer identities selected when this store was opened.
+    /// Checks whether a reader may serve this view, with the last observed
+    /// replay progress if the materializer is still rebuilding it.
+    pub fn check_consumer_ready(
+        &self,
+        name: MaterializedViewConsumerName,
+    ) -> Result<(), MaterializedViewStoreError> {
+        if !self.consumers.iter().any(|schema| schema.name == name) {
+            return Err(MaterializedViewStoreError::ConsumerNotSelected {
+                consumer: name.as_str(),
+            });
+        }
+        self.pending.read().check_ready(name)
+    }
+
+    /// Iterates all declared identities, including views still catching up.
     pub fn consumer_identities(&self) -> impl Iterator<Item = MaterializedViewConsumerName> + '_ {
         self.consumers.iter().map(|schema| schema.name)
     }
 
     /// Returns whether this store was opened with exactly this release's
-    /// Explorer view manifest, so every bundled Explorer view is readable.
+    /// Explorer view manifest. Individual entries may still be rebuilding.
     #[must_use]
     pub fn has_explorer_view_manifest(&self) -> bool {
         self.consumers.len() == BUNDLED_CONSUMERS.len()
             && BUNDLED_CONSUMERS
                 .iter()
-                .all(|consumer| self.has_consumer(consumer.name))
+                .all(|consumer| self.consumers.contains(consumer))
     }
 
     /// Iterates the selected block-keyed chain-event consumer identities.
@@ -1374,7 +1421,7 @@ impl MaterializedViewStore {
     /// declared consumers do not own disjoint column families. On a fresh path
     /// the store-format version and complete manifest are written atomically.
     /// Each later open admits the container header, then requires an exact
-    /// consumer manifest. An incompatible store is left unchanged.
+    /// consumer manifest. Only the materializer can request scoped repair.
     pub fn open(
         path: impl AsRef<Path>,
         options: MaterializedViewStoreOptions,
@@ -1403,8 +1450,9 @@ impl MaterializedViewStore {
     /// store. Rejects a store whose format version differs from this binary or
     /// whose manifest records a consumer this release does not bundle.
     pub fn exists_at_path(path: impl AsRef<Path>) -> Result<bool, MaterializedViewStoreError> {
+        let selected = active_view_path(path.as_ref())?;
         let Some(probed) = Self::probe_existing_store_at_path(
-            path.as_ref(),
+            &selected,
             RocksDbResourceBudget::read_only_probe_defaults(),
         )?
         else {
@@ -1412,6 +1460,19 @@ impl MaterializedViewStore {
         };
         Self::reject_unknown_consumer_identities(&probed.recorded_consumers)?;
         Ok(true)
+    }
+
+    /// Admits the selected physical generation for retirement of its predecessor.
+    /// A recognized repair journal still blocks retirement until replay completes.
+    pub fn ready_for_prune(path: &Path) -> Result<bool, MaterializedViewStoreError> {
+        retry_missing_sst(|_| {
+            Self::probe_existing_store_once(
+                path,
+                RocksDbResourceBudget::read_only_probe_defaults(),
+                true,
+            )
+            .map(|metadata| metadata.is_some())
+        })
     }
 
     fn open_primary(
@@ -1424,8 +1485,10 @@ impl MaterializedViewStore {
             .validate()
             .map_err(|reason| MaterializedViewStoreError::InvalidOptions { reason })?;
         validate_consumer_declarations(options.consumers)?;
-        let probed = Self::probe_existing_store_at_path(path, options.rocksdb_resource_budget)?;
-        Self::open_primary_after_probe(path, options, manifest_admission, probed)
+        let selected = active_view_path(path)?;
+        let probed =
+            Self::probe_existing_store_at_path(&selected, options.rocksdb_resource_budget)?;
+        Self::open_primary_after_probe(&selected, options, manifest_admission, probed)
     }
 
     /// Opens a primary given an unlocked probe of `path`.
@@ -1444,6 +1507,10 @@ impl MaterializedViewStore {
     ) -> Result<Self, MaterializedViewStoreError> {
         let (is_fresh_store, existing_column_families) = match probed {
             None => (true, Vec::new()),
+            Some(probed) if manifest_admission == ManifestAdmission::RepairBundled => {
+                Self::reject_unknown_consumer_identities(&probed.recorded_consumers)?;
+                (false, probed.existing_column_families)
+            }
             Some(probed) => {
                 if manifest_admission == ManifestAdmission::ExactBundled {
                     Self::validate_exact_bundled_consumer_identities(&probed.recorded_consumers)?;
@@ -1492,6 +1559,9 @@ impl MaterializedViewStore {
         }
         let store = Self {
             db: Arc::new(db),
+            generation: None,
+            pending: Arc::default(),
+            repair: false,
             sync_writes: options.sync_writes,
             storage_path: path.to_path_buf(),
             consumers: options.consumers,
@@ -1510,10 +1580,24 @@ impl MaterializedViewStore {
             catch_up_failed: Arc::new(AtomicBool::new(false)),
             catch_up_started: Arc::new(Mutex::new(None)),
         };
-        store.admit_locked_primary(is_fresh_store, manifest_admission)?;
-        *store.view_data_revision.lock() = store.persisted_view_data_revision()?;
-        store.record_rocksdb_properties();
-        Ok(store)
+        store.finish_primary_admission(is_fresh_store, manifest_admission)
+    }
+
+    fn finish_primary_admission(
+        self,
+        is_fresh_store: bool,
+        manifest_admission: ManifestAdmission,
+    ) -> Result<Self, MaterializedViewStoreError> {
+        if manifest_admission == ManifestAdmission::RepairBundled && !is_fresh_store {
+            *self.view_data_revision.lock() = self.persisted_view_data_revision()?;
+            self.repair_locked_views()?;
+        } else {
+            self.admit_locked_primary(is_fresh_store, manifest_admission)?;
+        }
+        self.refresh_repair_set()?;
+        *self.view_data_revision.lock() = self.persisted_view_data_revision()?;
+        self.record_rocksdb_properties();
+        Ok(self)
     }
 
     /// Opens the materialized-view store in `RocksDB` secondary mode.
@@ -1573,6 +1657,11 @@ impl MaterializedViewStore {
             .validate()
             .map_err(|reason| MaterializedViewStoreError::InvalidOptions { reason })?;
         validate_consumer_declarations(options.consumers)?;
+        let generation =
+            zinder_store::SecondaryGeneration::open_derived(primary_path, secondary_path)
+                .map_err(MaterializedViewStoreError::Generation)?;
+        let primary_path = generation.primary_path();
+        let secondary_path = generation.secondary_path(secondary_path);
         let existing_column_families = existing_column_family_names(primary_path)?;
         let bounded_open = open_bounded_rocksdb(
             RocksDbOpenRole::Secondary {
@@ -1592,10 +1681,14 @@ impl MaterializedViewStore {
             path: primary_path.to_path_buf(),
             source,
         })?;
+        let selected_path = primary_path.to_owned();
         let store = Self {
             db: Arc::new(bounded_open.db),
+            generation: Some(Arc::new(generation)),
+            pending: Arc::default(),
+            repair: false,
             sync_writes: options.sync_writes,
-            storage_path: primary_path.to_path_buf(),
+            storage_path: selected_path,
             consumers: options.consumers,
             rocksdb_resource_budget: options.rocksdb_resource_budget,
             reorg_policy: None,
@@ -1613,6 +1706,8 @@ impl MaterializedViewStore {
             catch_up_started: Arc::new(Mutex::new(None)),
         };
         store.admit_open_secondary_store(manifest_admission)?;
+        store.refresh_repair_set()?;
+        store.check_generation()?;
         store.record_rocksdb_properties();
         Ok(store)
     }
@@ -1641,6 +1736,17 @@ impl MaterializedViewStore {
         validate_column_family_identity(&self.db.cf_names(), self.consumers)
     }
 
+    fn check_generation(&self) -> Result<(), MaterializedViewStoreError> {
+        if let Some(generation) = &self.generation
+            && !generation
+                .is_current()
+                .map_err(MaterializedViewStoreError::Generation)?
+        {
+            return Err(MaterializedViewStoreError::GenerationChanged);
+        }
+        Ok(())
+    }
+
     /// Advances the secondary instance's view to the primary's latest
     /// durable state.
     ///
@@ -1652,14 +1758,20 @@ impl MaterializedViewStore {
         }
         *self.catch_up_started.lock() = Some(Instant::now());
         let catch_up_guard = self.catch_up_barrier.write();
-        let outcome = Self::retry_secondary_validation(
-            true,
-            || self.catch_up_secondary(),
-            || {
-                self.store_format_version()?;
-                self.validate_consumer_schemas()
-            },
-        );
+        let outcome = self
+            .check_generation()
+            .and_then(|()| {
+                Self::retry_secondary_validation(
+                    true,
+                    || self.catch_up_secondary(),
+                    || {
+                        self.store_format_version()?;
+                        self.validate_consumer_schemas()?;
+                        self.refresh_repair_set().map(drop)
+                    },
+                )
+            })
+            .and_then(|()| self.check_generation());
         // A failed catch-up withdraws the views until one succeeds, and
         // either change moves the generation a reader's watch compares.
         if self
@@ -1827,6 +1939,54 @@ impl MaterializedViewStore {
     pub fn replay_stop_unchanged_since(&self, watch: MaterializedViewReplayStopWatch) -> bool {
         let current = self.replay_stop_watch();
         !watch.stopped && current == watch
+    }
+
+    /// Checks the shared checkpoint against the canonical epoch and its tip.
+    /// The same block can become the tip again after intervening reorgs.
+    pub fn replay_complete_at(
+        &self,
+        epoch: &ChainEpoch,
+    ) -> Result<bool, MaterializedViewStoreError> {
+        Ok(!self.repair_pending()
+            && self.replay_stop()?.is_none()
+            && self.chain_event_transition()?.is_none()
+            && self
+                .consumer_state(crate::TRANSPARENT_OUTPOINT_SPEND_CONSUMER_NAME)?
+                .is_some_and(|state| {
+                    state.chain_epoch_id == epoch.id
+                        && state.tip_height == epoch.visible_tip_height
+                        && state.tip_hash == epoch.visible_tip_hash
+                }))
+    }
+
+    /// Publishes a replayed sibling while the caller pins the canonical epoch.
+    /// Returns the reservation to retry if another transition began since admission.
+    pub fn try_publish_rebuild(
+        &self,
+        rebuild: zinder_store::DerivedStoreRebuild,
+        epoch: &ChainEpoch,
+    ) -> Result<Option<zinder_store::DerivedStoreRebuild>, MaterializedViewStoreError> {
+        if self.is_secondary || self.storage_path != rebuild.staging_path() {
+            return Err(MaterializedViewStoreError::InvalidOptions {
+                reason: "only the staged view primary can publish its rebuild",
+            });
+        }
+        // Every page and stop marker commits under this lock. Pin the verified
+        // checkpoint until the pointer switch is durable.
+        let _revision = self.view_data_revision.lock();
+        if self.replay_stop_under_guard()?.is_some() {
+            return Err(MaterializedViewStoreError::Generation(
+                std::io::Error::other("replay stopped before view publication"),
+            ));
+        }
+        if !self.replay_complete_at(epoch)? {
+            return Ok(Some(rebuild));
+        }
+        self.flush_wal_to_disk()?;
+        rebuild
+            .publish()
+            .map_err(MaterializedViewStoreError::Generation)?;
+        Ok(None)
     }
 
     /// Flushes the write-ahead log to disk so every prior write is durable.
@@ -2096,31 +2256,49 @@ impl MaterializedViewStore {
         if advance_cursor {
             let cursor_column_family =
                 self.column_family(MaterializedViewStoreTable::ChainEventCursor)?;
-            for consumer in block_consumers.iter() {
-                stage_consumer_cursor_and_measure(
-                    &mut batch,
-                    &cursor_column_family,
-                    consumer.name(),
-                    inputs.chain_cursor,
-                    &mut measurements,
-                );
-            }
             for consumer in event_consumers.iter() {
+                self.stage_event_coverage(&mut batch, consumer.name(), inputs.event_sequence, 0)?;
+            }
+            let names = block_consumers
+                .iter()
+                .map(|view| view.name())
+                .chain(event_consumers.iter().map(|view| view.name()));
+            for name in names {
                 stage_consumer_cursor_and_measure(
                     &mut batch,
                     &cursor_column_family,
-                    consumer.name(),
+                    name,
                     inputs.chain_cursor,
                     &mut measurements,
                 );
             }
         }
-        self.stage_transition_record(&mut batch, progress)?;
-        crash_point("materialized_view.chain_event_chunk.before_write");
-        self.write_batch(&batch)?;
-        crash_point("materialized_view.chain_event_chunk.after_write");
+        self.commit_chain_event_batch(&mut batch, block_checkpoint, progress)?;
         record_materialized_view_write_measurements(&measurements);
         Ok(measurements)
+    }
+
+    fn commit_chain_event_batch(
+        &self,
+        batch: &mut WriteBatch,
+        checkpoint: MaterializedViewBlockCheckpoint<'_>,
+        progress: ChainEventBatchProgress<'_>,
+    ) -> Result<(), MaterializedViewStoreError> {
+        self.stage_replay_head(batch, checkpoint, progress)?;
+        self.stage_transition_record(batch, progress)?;
+        crash_point("materialized_view.chain_event_chunk.before_write");
+        self.write_batch(batch)?;
+        if self.repair
+            && let ChainEventBatchProgress::Page(page) = progress
+        {
+            let mut pending = self.pending.write();
+            match page {
+                ChainEventWriteProgress::Complete => *pending = repair::PendingViews::default(),
+                ChainEventWriteProgress::Partial(transition) => pending.record_progress(transition),
+            }
+        }
+        crash_point("materialized_view.chain_event_chunk.after_write");
+        Ok(())
     }
 
     /// Stages the transition record a page write leaves behind: cleared when
@@ -2139,12 +2317,12 @@ impl MaterializedViewStore {
         let metadata = self.column_family(MaterializedViewStoreTable::ConsumerMetadata)?;
         match progress {
             ChainEventWriteProgress::Complete => {
-                batch.delete_cf(&metadata, CHAIN_EVENT_TRANSITION_KEY);
+                batch.delete_cf(&metadata, self.transition_key());
             }
             ChainEventWriteProgress::Partial(transition) => {
                 batch.put_cf(
                     &metadata,
-                    CHAIN_EVENT_TRANSITION_KEY,
+                    self.transition_key(),
                     encode_transition_progress(transition)?,
                 );
             }
@@ -2359,6 +2537,65 @@ impl MaterializedViewStore {
             .unwrap_or(0)
     }
 
+    /// Reads the observed suffix for one event view. No record means that no
+    /// event has yet established coverage, even when the view has no rows.
+    pub fn event_coverage(
+        &self,
+        consumer: MaterializedViewConsumerName,
+    ) -> Result<Option<EventCoverage>, MaterializedViewStoreError> {
+        let _settled = self.settled_for_read()?;
+        let Some(bytes) = self.get(
+            MaterializedViewStoreTable::ConsumerMetadata,
+            &event_coverage_key(consumer),
+        )?
+        else {
+            return Ok(None);
+        };
+        let ([first, through, observed], []) = bytes.as_chunks::<8>() else {
+            return Err(materialized_view_state_decode_error(
+                "invalid event coverage",
+            ));
+        };
+        let first_sequence = u64::from_be_bytes(*first);
+        let through_sequence = u64::from_be_bytes(*through);
+        if first_sequence > through_sequence {
+            return Err(materialized_view_state_decode_error(
+                "inverted event coverage",
+            ));
+        }
+        Ok(Some(EventCoverage {
+            first_sequence,
+            through_sequence,
+            first_observed_unix_millis: u64::from_be_bytes(*observed),
+        }))
+    }
+
+    fn stage_event_coverage(
+        &self,
+        batch: &mut WriteBatch,
+        consumer: MaterializedViewConsumerName,
+        sequence: u64,
+        observed: u64,
+    ) -> Result<(), MaterializedViewStoreError> {
+        let previous = self
+            .event_coverage(consumer)?
+            .filter(|coverage| coverage.through_sequence.checked_add(1) == Some(sequence));
+        let first = previous.map_or(sequence, |coverage| coverage.first_sequence);
+        let start = previous.map_or(observed, |coverage| coverage.first_observed_unix_millis);
+        let metadata = self.column_family(MaterializedViewStoreTable::ConsumerMetadata)?;
+        batch.put_cf(
+            &metadata,
+            event_coverage_key(consumer),
+            [
+                first.to_be_bytes(),
+                sequence.to_be_bytes(),
+                start.to_be_bytes(),
+            ]
+            .as_flattened(),
+        );
+        Ok(())
+    }
+
     /// Dispatches one mempool consumer and atomically writes its rows plus
     /// cursor advance.
     pub fn write_mempool_event(
@@ -2385,6 +2622,12 @@ impl MaterializedViewStore {
             started_at.elapsed(),
         );
         let cursor_before = WriteBatchSize::capture(&batch);
+        self.stage_event_coverage(
+            &mut batch,
+            consumer_name,
+            event.event_sequence,
+            event.source_observed_unix_millis,
+        )?;
         self.stage_mempool_event_cursor_advance(&mut batch, consumer_name, cursor_bytes)?;
         measurement.add_batch_delta(cursor_before, &batch);
         self.write_batch(&batch)?;
@@ -2541,18 +2784,19 @@ impl MaterializedViewStore {
         &self,
         name: &'static str,
     ) -> Result<Arc<rust_rocksdb::BoundColumnFamily<'_>>, MaterializedViewStoreError> {
-        if !self.owns_consumer_column_family(name) {
-            return Err(MaterializedViewStoreError::ConsumerColumnFamilyMissing { name });
-        }
-        self.db
-            .cf_handle(name)
-            .ok_or(MaterializedViewStoreError::ConsumerColumnFamilyMissing { name })
-    }
-
-    fn owns_consumer_column_family(&self, name: &str) -> bool {
-        self.consumers
+        let schema = self
+            .consumers
             .iter()
-            .any(|schema| schema.column_families.contains(&name))
+            .find(|schema| schema.column_families.contains(&name))
+            .ok_or(MaterializedViewStoreError::ConsumerColumnFamilyMissing { name })?;
+        let handle = self
+            .db
+            .cf_handle(name)
+            .ok_or(MaterializedViewStoreError::ConsumerColumnFamilyMissing { name })?;
+        if self.is_secondary {
+            self.pending.read().check_ready(schema.name)?;
+        }
+        Ok(handle)
     }
 
     /// Writes a single value into a consumer-owned column family.
@@ -2611,7 +2855,7 @@ impl MaterializedViewStore {
         let _settled = self.settled_for_read()?;
         self.get(
             MaterializedViewStoreTable::ConsumerMetadata,
-            CHAIN_EVENT_TRANSITION_KEY,
+            self.transition_key(),
         )?
         .map(|payload| decode_transition_progress(&payload))
         .transpose()
@@ -2813,12 +3057,13 @@ impl MaterializedViewStore {
         path: &Path,
         resource_budget: RocksDbResourceBudget,
     ) -> Result<Option<ProbedStoreMetadata>, MaterializedViewStoreError> {
-        retry_missing_sst(|_| Self::probe_existing_store_once(path, resource_budget))
+        retry_missing_sst(|_| Self::probe_existing_store_once(path, resource_budget, false))
     }
 
     fn probe_existing_store_once(
         path: &Path,
         resource_budget: RocksDbResourceBudget,
+        require_complete: bool,
     ) -> Result<Option<ProbedStoreMetadata>, MaterializedViewStoreError> {
         let existing_column_families = existing_column_family_names(path)?;
         if existing_column_families.is_empty() {
@@ -2842,6 +3087,31 @@ impl MaterializedViewStore {
             IteratorMode::From(CONSUMER_SCHEMA_KEY_PREFIX, rust_rocksdb::Direction::Forward),
         );
         let recorded_consumers = decode_consumer_manifest_entries(iterator)?;
+        if require_complete {
+            Self::validate_declared_consumer_schemas(&BUNDLED_CONSUMERS, &recorded_consumers)?;
+            validate_column_family_identity(&existing_column_families, &BUNDLED_CONSUMERS)?;
+            let open_error = |source| MaterializedViewStoreError::Open {
+                path: path.to_owned(),
+                source,
+            };
+            let db = &bounded_open.db;
+            let metadata = |key: &[u8]| db.get_cf(&column_family, key).map_err(open_error);
+            if db
+                .get(zinder_store::MIGRATION_JOURNAL_KEY)
+                .map_err(open_error)?
+                .is_some()
+                || metadata(REPLAY_STOP_KEY)?.is_some()
+                || metadata(CHAIN_EVENT_TRANSITION_KEY)?.is_some()
+                || metadata(repair::REPAIR_TRANSITION)?.is_some()
+            {
+                return Ok(None);
+            }
+            let spend = crate::TRANSPARENT_OUTPOINT_SPEND_CONSUMER_NAME;
+            let Some(state) = metadata(&consumer_state_key(spend.as_str()))? else {
+                return Ok(None);
+            };
+            decode_materialized_view_state(spend, &state)?;
+        }
         Ok(Some(ProbedStoreMetadata {
             existing_column_families,
             recorded_consumers,
@@ -3352,6 +3622,10 @@ fn consumer_schema_manifest_key(name: &str) -> Vec<u8> {
     key.extend_from_slice(CONSUMER_SCHEMA_KEY_PREFIX);
     key.extend_from_slice(name.as_bytes());
     key
+}
+
+fn event_coverage_key(consumer: MaterializedViewConsumerName) -> Vec<u8> {
+    [b"\x00\x08event_coverage:".as_slice(), consumer.as_ref()].concat()
 }
 
 fn consumer_state_key(name: &str) -> Vec<u8> {
@@ -4808,6 +5082,72 @@ mod tests {
                 ))
             ));
         }
+        Ok(())
+    }
+
+    #[test]
+    fn independent_secondary_metadata_survives_staging_discard_and_publication() -> Result<()> {
+        let temp = tempdir()?;
+        let root = temp.path().join("views");
+        let options = MaterializedViewStoreOptions {
+            consumers: &[TEST_CONSUMER_SCHEMA],
+            rocksdb_resource_budget: RocksDbResourceBudget::for_local_tests(),
+            ..Default::default()
+        };
+        let writer = MaterializedViewStore::open(&root, options)?;
+        writer.put_consumer(TEST_CONSUMER_CF, b"key", b"before")?;
+        let reservation = zinder_store::DerivedStoreRebuild::begin(&root, &root)?;
+        let staging = reservation.staging_path().to_owned();
+        let metadata = temp.path().join("reader");
+        let open = |path: &Path| MaterializedViewStore::open_secondary(&root, path, options);
+        let reject = |directory: &Path| -> Result<()> {
+            for path in [directory, &directory.join("reader")] {
+                assert!(matches!(
+                    open(path),
+                    Err(MaterializedViewStoreError::Generation(_))
+                ));
+            }
+            assert!(!directory.join("reader").try_exists()?);
+            Ok(())
+        };
+        reject(&staging)?;
+        assert!(!staging.try_exists()?);
+        let reader = open(&metadata)?;
+        let marker = metadata.join("keep");
+        std::fs::write(&marker, "independent")?;
+        drop(MaterializedViewStore::open(&staging, options)?);
+        reject(&staging)?;
+        #[cfg(unix)]
+        {
+            let alias = temp.path().join("staging-alias");
+            std::os::unix::fs::symlink(&staging, &alias)?;
+            reject(&alias)?;
+        }
+        reservation.discard_staging()?;
+        assert!(!staging.try_exists()?);
+        reader.try_catch_up()?;
+        drop(reader);
+        let reopened = open(&metadata)?;
+        assert_eq!(
+            reopened.get_consumer(TEST_CONSUMER_CF, b"key")?.as_deref(),
+            Some(b"before".as_slice())
+        );
+        let replacement = MaterializedViewStore::open(&staging, options)?;
+        replacement.put_consumer(TEST_CONSUMER_CF, b"key", b"after")?;
+        reservation.publish()?;
+        assert!(matches!(
+            reopened.try_catch_up(),
+            Err(MaterializedViewStoreError::GenerationChanged)
+        ));
+        drop(reopened);
+        reject(&root)?;
+        reject(&staging)?;
+        let current = open(&metadata)?;
+        assert_eq!(
+            current.get_consumer(TEST_CONSUMER_CF, b"key")?.as_deref(),
+            Some(b"after".as_slice())
+        );
+        assert_eq!(std::fs::read(marker)?, b"independent");
         Ok(())
     }
 

@@ -36,7 +36,26 @@ pub(super) enum ViewStoreOpen {
     Unavailable(String),
     /// A store exists that this release does not admit, such as one in
     /// another format or one whose manifest is not recorded yet.
-    Refused(String),
+    Refused(MaterializedViewStoreError),
+    /// The materializer has reserved a sibling for the incompatible container.
+    Rebuilding,
+}
+
+fn view_open_failure(root: &std::path::Path, error: MaterializedViewStoreError) -> ViewStoreOpen {
+    if matches!(error, MaterializedViewStoreError::Open { .. }) {
+        return ViewStoreOpen::Unavailable(error.to_string());
+    }
+    if matches!(
+        error,
+        MaterializedViewStoreError::Header(StoreAdmissionError::RebuildRequired)
+    ) {
+        match zinder_store::DerivedStoreRebuild::is_pending(root) {
+            Ok(true) => return ViewStoreOpen::Rebuilding,
+            Ok(false) => {}
+            Err(source) => return ViewStoreOpen::Unavailable(source.to_string()),
+        }
+    }
+    ViewStoreOpen::Refused(error)
 }
 
 /// Opens the view store as a secondary when it exists and this release admits
@@ -53,10 +72,7 @@ pub(super) fn try_open_materialized_view_store(
                 "no materialized-view store exists yet".to_owned(),
             ));
         }
-        Err(error @ MaterializedViewStoreError::Open { .. }) => {
-            return Ok(ViewStoreOpen::Unavailable(error.to_string()));
-        }
-        Err(error) => return Ok(ViewStoreOpen::Refused(error.to_string())),
+        Err(error) => return Ok(view_open_failure(&materialized_view_path, error)),
     }
     ensure_secondary_directory(explorer_config)?;
     match MaterializedViewStore::open_explorer_views_secondary(
@@ -72,10 +88,7 @@ pub(super) fn try_open_materialized_view_store(
         },
     ) {
         Ok(store) => Ok(ViewStoreOpen::Admitted(store)),
-        Err(error @ MaterializedViewStoreError::Open { .. }) => {
-            Ok(ViewStoreOpen::Unavailable(error.to_string()))
-        }
-        Err(error) => Ok(ViewStoreOpen::Refused(error.to_string())),
+        Err(error) => Ok(view_open_failure(&materialized_view_path, error)),
     }
 }
 
@@ -131,18 +144,66 @@ impl ViewAttachment {
         state.store.clone()
     }
 
+    pub(super) fn catch_up(&self) -> Option<Result<(), MaterializedViewStoreError>> {
+        let Some(store) = self.store() else {
+            let first = MaterializedViewStore::bundled_consumers().first()?;
+            return self
+                .adapter
+                .detached_view_refusal(first.name.as_str())
+                .map(Err);
+        };
+        let repairing = store.repair_pending();
+        let outcome = store.try_catch_up();
+        if outcome.is_ok() && repairing != store.repair_pending() {
+            self.report_identities(&store);
+        }
+        if matches!(outcome, Err(MaterializedViewStoreError::GenerationChanged)) {
+            let mut state = self.state.lock();
+            self.adapter.detach_retired_views();
+            state.store = None;
+            state.next_attempt_at = Instant::now();
+            drop(state);
+            self.readiness.set_materialized_view_identities(Vec::new());
+        }
+        Some(outcome.and_then(|()| {
+            if store.repair_pending() {
+                for name in store.consumer_identities() {
+                    store.check_consumer_ready(name)?;
+                }
+            }
+            Ok(())
+        }))
+    }
+
+    fn report_identities(&self, store: &MaterializedViewStore) {
+        self.readiness.set_materialized_view_identities(
+            store
+                .consumer_identities()
+                .filter(|identity| store.has_consumer(*identity))
+                .map(|identity| identity.as_str().to_owned())
+                .collect(),
+        );
+    }
+
     fn try_attach(&self, reported: &mut Option<String>) -> Option<MaterializedViewStore> {
         let reason = match try_open_materialized_view_store(&self.explorer_config) {
+            Ok(ViewStoreOpen::Rebuilding) => {
+                self.adapter.report_view_rebuild(true);
+                let reason = "derived_store_rebuilding".to_owned();
+                if reported.as_ref() != Some(&reason) {
+                    tracing::info!(
+                        target: "zinder::explorer",
+                        cause = %reason,
+                        "waiting for the materializer to publish rebuilt views"
+                    );
+                }
+                reason
+            }
             Ok(ViewStoreOpen::Admitted(store)) => {
                 // Only this task attaches, so the slot is still empty here.
                 let attached = self.adapter.attach_materialized_view_store(store.clone());
-                debug_assert!(attached, "the view store attaches once");
-                self.readiness.set_materialized_view_identities(
-                    store
-                        .consumer_identities()
-                        .map(|identity| identity.as_str().to_owned())
-                        .collect(),
-                );
+                debug_assert!(attached, "only one view generation attaches at a time");
+                self.report_identities(&store);
                 tracing::info!(
                     target: "zinder::explorer",
                     event = "materialized_view_store_attached",
@@ -151,6 +212,7 @@ impl ViewAttachment {
                 return Some(store);
             }
             Ok(ViewStoreOpen::Unavailable(reason)) => {
+                self.adapter.detach_retired_views();
                 if reported.as_ref() != Some(&reason) {
                     tracing::info!(
                         target: "zinder::explorer",
@@ -161,7 +223,16 @@ impl ViewAttachment {
                 }
                 reason
             }
-            Ok(ViewStoreOpen::Refused(reason)) => {
+            Ok(ViewStoreOpen::Refused(error)) => {
+                if matches!(
+                    error,
+                    MaterializedViewStoreError::Header(StoreAdmissionError::RebuildRequired)
+                ) {
+                    self.adapter.report_view_rebuild(false);
+                } else {
+                    self.adapter.detach_retired_views();
+                }
+                let reason = error.to_string();
                 if reported.as_ref() != Some(&reason) {
                     tracing::warn!(
                         target: "zinder::explorer",
@@ -173,6 +244,7 @@ impl ViewAttachment {
                 reason
             }
             Err(error) => {
+                self.adapter.detach_retired_views();
                 let reason = error.to_string();
                 if reported.as_ref() != Some(&reason) {
                     tracing::warn!(
@@ -517,6 +589,11 @@ fn catch_up_cause(
 ) -> ReadinessCause {
     match outcome {
         Ok(Ok(())) => ReadinessCause::Ready,
+        Ok(Err(MaterializedViewStoreError::ConsumerRebuilding {
+            consumer,
+            applied_height,
+            target_height,
+        })) => ReadinessCause::view_rebuilding(consumer, applied_height, target_height),
         Ok(Err(error)) => {
             tracing::warn!(
                 target: "zinder::explorer",

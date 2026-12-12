@@ -22,7 +22,8 @@ pub(super) async fn run(args: MigrateArgs) -> Result<(), String> {
         )
         .map_err(invalid_config)?;
         let root = crate::config::resolve_canonical_primary(&config.storage, data_dir.as_deref());
-        return migrate_rocksdb(root, network, args.action).await;
+        let wallet = crate::config::wallet_primary_path(&config.wallet, data_dir.as_deref());
+        return migrate_rocksdb(root, wallet, network, args.action).await;
     }
     let settings =
         resolve_postgres_migration_storage(&config.storage.postgres).map_err(invalid_config)?;
@@ -127,6 +128,7 @@ fn report_failure(
 #[allow(clippy::print_stdout, reason = "migration reports are CLI output")]
 async fn migrate_rocksdb(
     root: std::path::PathBuf,
+    wallet: std::path::PathBuf,
     network: Network,
     action: MigrationAction,
 ) -> Result<(), String> {
@@ -141,7 +143,27 @@ async fn migrate_rocksdb(
         MigrationAction::Prune => RocksDbMigration::Prune,
     };
     let report = tokio::task::spawn_blocking(move || {
-        RocksDbCanonicalStore::migrate(&root, network, operation)
+        let report = RocksDbCanonicalStore::migrate(&root, network, operation)?;
+        if operation == RocksDbMigration::Prune && report.schema_version.is_some() {
+            let views = zinder_materialized_views::MaterializedViewStore::path_for_canonical(&root);
+            zinder_store::DerivedStoreRebuild::prune(&wallet, |active| {
+                zinder_wallet_rocksdb::RocksDbWalletSecondary::primary_is_ready(active, network)
+                    .map_err(std::io::Error::other)
+            })
+            .map_err(|source| CanonicalStoreError::PathUnavailable {
+                path: wallet,
+                source,
+            })?;
+            zinder_store::DerivedStoreRebuild::prune(&views, |active| {
+                zinder_materialized_views::MaterializedViewStore::ready_for_prune(active)
+                    .map_err(std::io::Error::other)
+            })
+            .map_err(|source| CanonicalStoreError::PathUnavailable {
+                path: views,
+                source,
+            })?;
+        }
+        Ok(report)
     })
     .await
     .map_err(|error| report_failure(action, engine, "STORAGE_UNAVAILABLE", error))?

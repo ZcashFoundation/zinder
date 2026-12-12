@@ -1,7 +1,6 @@
 //! Process-local secondary access to an admitted wallet projection.
 
 use std::{
-    fs,
     num::NonZeroU16,
     path::{Path, PathBuf},
 };
@@ -64,25 +63,27 @@ impl WalletSecondaryCatchupOutcome {
 /// source separately, and publish the immutable reader behind a new pair.
 pub struct RocksDbWalletSecondary {
     store: RocksDbWalletStore,
-    primary_path: PathBuf,
+    generation: zinder_store::SecondaryGeneration,
+    secondary_path: PathBuf,
+    resources: RocksDbOpenResources,
     expected_network: Network,
+    reopen_pending: bool,
 }
 
 impl RocksDbWalletSecondary {
     /// Checks whether the primary has published a READY control record for
     /// the expected network, without opening a secondary or taking a writer lock.
     ///
-    /// Returns `false` while the store is absent or still building. Full reader
-    /// admission still requires [`Self::open_ready`].
+    /// Returns `false` during initial construction and [`RocksDbWalletError::Rebuilding`]
+    /// when the projector has reserved a replacement for an incompatible wallet.
+    /// Full reader admission still requires [`Self::open_ready`].
     pub fn primary_is_ready(
         primary_path: impl AsRef<Path>,
         expected_network: Network,
     ) -> Result<bool, RocksDbWalletError> {
-        let path = primary_path.as_ref();
-        if !primary_current_exists(path)? {
-            return Ok(false);
-        }
-        probe_published_primary(path, expected_network)
+        let selected = crate::store::active_wallet_path(primary_path.as_ref())?;
+        selected_primary_is_ready(&selected, expected_network)
+            .map_err(|error| reader_refusal(primary_path.as_ref(), error))
     }
 
     /// Opens one READY wallet secondary and catches it up to the primary's
@@ -102,25 +103,22 @@ impl RocksDbWalletSecondary {
         resources
             .validate()
             .map_err(|reason| RocksDbWalletError::InvalidResourceBudget { reason })?;
-        let primary_path = fs::canonicalize(primary_path.as_ref()).map_err(|source| {
-            RocksDbWalletError::PathUnavailable {
-                path: primary_path.as_ref().to_path_buf(),
-                source,
-            }
-        })?;
+        let root = primary_path.as_ref();
         let secondary_path = secondary_path.as_ref();
-        if secondary_path == primary_path.as_path() {
-            return Err(RocksDbWalletError::AdmissionChanged {
-                reason: "secondary metadata path must differ from the wallet primary path",
-            });
-        }
-        require_exact_column_families(&primary_path)?;
+        let generation = zinder_store::SecondaryGeneration::open_derived(root, secondary_path)
+            .map_err(|source| RocksDbWalletError::PathUnavailable {
+                path: root.to_owned(),
+                source,
+            })?;
+        let primary_path = generation.primary_path();
+        require_exact_column_families(primary_path)
+            .map_err(|error| reader_refusal(generation.root(), error))?;
         let bounded_open = open_bounded_rocksdb(
             RocksDbOpenRole::Secondary {
-                primary_path: &primary_path,
-                secondary_path,
+                primary_path,
+                secondary_path: generation.secondary_path(secondary_path),
             },
-            resources,
+            resources.clone(),
             wallet_column_family_descriptors,
         )
         .map_err(|source| RocksDbWalletError::rocksdb("open wallet secondary", source))?;
@@ -130,11 +128,12 @@ impl RocksDbWalletSecondary {
             .map_err(|source| {
                 RocksDbWalletError::rocksdb("initial wallet secondary catch-up", source)
             })?;
-        let control = admit_control(&bounded_open)?;
-        let ready_evidence =
-            ready_evidence_from_control(&control, &primary_path, expected_network)?;
+        let control = admit_control(&bounded_open)
+            .map_err(|error| reader_refusal(generation.root(), error))?;
+        let ready_evidence = ready_evidence_from_control(&control, primary_path, expected_network)?;
         let block_hash_cache = super::store::BlockHashChunkCache::for_bounded_open(&bounded_open);
-        Ok(Self {
+        let mut reader = Self {
+            generation,
             store: RocksDbWalletStore {
                 bounded_open,
                 control,
@@ -143,32 +142,87 @@ impl RocksDbWalletSecondary {
                 verified_undo_suffix_generation: None,
                 last_transition_footprint: None,
             },
-            primary_path,
+            secondary_path: secondary_path.to_owned(),
+            resources,
             expected_network,
-        })
+            reopen_pending: false,
+        };
+        reader.check_generation()?;
+        Ok(reader)
+    }
+
+    fn check_generation(&mut self) -> Result<(), RocksDbWalletError> {
+        if self
+            .generation
+            .is_current()
+            .map_err(|source| RocksDbWalletError::PathUnavailable {
+                path: self.generation.root().to_owned(),
+                source,
+            })?
+        {
+            return Ok(());
+        }
+        self.reopen_pending = true;
+        Err(RocksDbWalletError::GenerationChanged)
     }
 
     /// Catches up this inactive secondary and authenticates its new READY
     /// control. A source regression or same-sequence replacement is refused.
     pub fn try_catch_up(&mut self) -> Result<WalletSecondaryCatchupOutcome, RocksDbWalletError> {
-        let before =
-            WalletCanonicalSourceIdentity::from_ready_evidence(self.store.ready_evidence());
+        if self.reopen_pending {
+            let fresh = Self::open_ready(
+                self.generation.root(),
+                &self.secondary_path,
+                self.expected_network,
+                self.resources.clone(),
+            )?;
+            let outcome = self.validate_successor(
+                fresh.store.control.supported_reorg_depth,
+                fresh.ready_evidence(),
+            )?;
+            *self = fresh;
+            return Ok(outcome);
+        }
+        self.check_generation()?;
         self.store
             .bounded_open
             .db
             .try_catch_up_with_primary()
             .map_err(|source| RocksDbWalletError::rocksdb("wallet secondary catch-up", source))?;
-        let control = admit_control(&self.store.bounded_open)?;
-        let ready_evidence =
-            ready_evidence_from_control(&control, &self.primary_path, self.expected_network)?;
+        let control = admit_control(&self.store.bounded_open)
+            .map_err(|error| reader_refusal(self.generation.root(), error))?;
+        let ready_evidence = ready_evidence_from_control(
+            &control,
+            self.generation.primary_path(),
+            self.expected_network,
+        )?;
+        let outcome = self.validate_successor(control.supported_reorg_depth, &ready_evidence)?;
+        self.check_generation()?;
+        self.store.control = control;
+        self.store.ready_evidence = ready_evidence;
+        if outcome.advanced() {
+            self.store
+                .block_hash_cache
+                .invalidate_from(outcome.before.settled_tip().height);
+        }
+        Ok(outcome)
+    }
+
+    fn validate_successor(
+        &self,
+        depth: u32,
+        ready_evidence: &WalletProjectionReadyEvidence,
+    ) -> Result<WalletSecondaryCatchupOutcome, RocksDbWalletError> {
+        let before =
+            WalletCanonicalSourceIdentity::from_ready_evidence(self.store.ready_evidence());
         // The projector raises the depth in place when the canonical window
         // is raised; it never lowers it.
-        if control.supported_reorg_depth < self.store.control.supported_reorg_depth {
+        if depth < self.store.control.supported_reorg_depth {
             return Err(RocksDbWalletError::AdmissionChanged {
                 reason: "wallet supported reorg depth regressed during secondary catch-up",
             });
         }
-        let after = WalletCanonicalSourceIdentity::from_ready_evidence(&ready_evidence);
+        let after = WalletCanonicalSourceIdentity::from_ready_evidence(ready_evidence);
         let before_sequence = before.source_position().event_sequence;
         let after_sequence = after.source_position().event_sequence;
         if after_sequence < before_sequence {
@@ -177,18 +231,11 @@ impl RocksDbWalletSecondary {
             });
         }
         if after_sequence == before_sequence
-            && (after != before || ready_evidence != *self.store.ready_evidence())
+            && (after != before || ready_evidence != self.store.ready_evidence())
         {
             return Err(RocksDbWalletError::AdmissionChanged {
                 reason: "wallet READY publication changed without advancing its event sequence",
             });
-        }
-        self.store.control = control;
-        self.store.ready_evidence = ready_evidence;
-        if after != before {
-            self.store
-                .block_hash_cache
-                .invalidate_from(before.settled_tip().height);
         }
         Ok(WalletSecondaryCatchupOutcome { before, after })
     }
@@ -334,6 +381,35 @@ impl RocksDbWalletSecondary {
     }
 }
 
+fn reader_refusal(root: &Path, error: RocksDbWalletError) -> RocksDbWalletError {
+    if !matches!(
+        error,
+        RocksDbWalletError::Header(zinder_store::StoreAdmissionError::RebuildRequired)
+    ) {
+        return error;
+    }
+    match zinder_store::DerivedStoreRebuild::is_pending(root) {
+        Ok(true) => RocksDbWalletError::Rebuilding,
+        Ok(false) => error,
+        Err(source) => RocksDbWalletError::PathUnavailable {
+            path: root.to_owned(),
+            source,
+        },
+    }
+}
+
+// A restarting projector needs the original header refusal to resume its
+// reservation. Only a reader waits for another process to publish it.
+pub(crate) fn selected_primary_is_ready(
+    path: &Path,
+    network: Network,
+) -> Result<bool, RocksDbWalletError> {
+    if !primary_current_exists(path)? {
+        return Ok(false);
+    }
+    probe_published_primary(path, network)
+}
+
 fn primary_current_exists(path: &Path) -> Result<bool, RocksDbWalletError> {
     path.join("CURRENT")
         .try_exists()
@@ -375,6 +451,43 @@ fn probe_published_primary(path: &Path, network: Network) -> Result<bool, RocksD
 mod tests {
     use super::{primary_current_exists, probe_published_primary};
     use zinder_core::Network;
+
+    #[test]
+    fn rebuilding_wallet_blocks_readers_without_hiding_the_projectors_resume_signal()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use super::{RocksDbWalletError, RocksDbWalletSecondary, RocksDbWalletStore};
+        use zinder_store::{
+            DerivedStoreRebuild, RocksDbOpenRole, RocksDbResourceBudget, StoreAdmissionError,
+            open_bounded_rocksdb,
+        };
+        let directory = tempfile::tempdir()?;
+        let wallet = directory.path().join("wallet");
+        let network = Network::ZcashRegtest;
+        let budget = RocksDbResourceBudget::for_local_tests();
+        drop(open_bounded_rocksdb(
+            RocksDbOpenRole::Primary { path: &wallet },
+            budget,
+            |_, _| Vec::new(),
+        )?);
+        let reservation = DerivedStoreRebuild::begin(&wallet, &wallet)?;
+        assert!(matches!(
+            RocksDbWalletSecondary::open_ready(
+                &wallet,
+                directory.path().join("reader"),
+                network,
+                budget
+            ),
+            Err(RocksDbWalletError::Rebuilding)
+        ));
+        drop(reservation);
+        assert!(matches!(
+            RocksDbWalletStore::open_ready_for_following(&wallet, network, budget),
+            Err(RocksDbWalletError::Header(
+                StoreAdmissionError::RebuildRequired
+            ))
+        ));
+        Ok(())
+    }
 
     #[test]
     fn primary_discarded_after_current_check_is_not_ready() -> Result<(), Box<dyn std::error::Error>>

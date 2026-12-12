@@ -425,9 +425,16 @@ async fn wait_for_store_admission(
         }
         let wallet_path = wallet_path.clone();
         let network = plan.network;
-        wait_for_store_ready(cancel, ops, move || {
-            Ok(RocksDbWalletSecondary::primary_is_ready(&wallet_path, network)? || !require_ready)
-        })
+        wait_for_store_ready(
+            cancel,
+            ops,
+            move || match RocksDbWalletSecondary::primary_is_ready(&wallet_path, network) {
+                Err(RocksDbWalletError::Rebuilding | RocksDbWalletError::Header(
+                    zinder_store::StoreAdmissionError::RebuildRequired,
+                )) if !require_ready => Ok(true),
+                outcome => Ok(outcome? || !require_ready),
+            },
+        )
         .await?;
     }
     Ok(())
@@ -440,6 +447,12 @@ fn report_store_probe(
     probe: Result<bool, SupervisorError>,
 ) -> Result<bool, SupervisorError> {
     match &probe {
+        Err(SupervisorError::WalletStoreProbe(RocksDbWalletError::Rebuilding)) => {
+            if let Some(ops) = ops {
+                ops.set_store_refusal(Some(zinder_runtime::ReadinessCause::wallet_rebuilding()));
+            }
+            return Ok(false);
+        }
         Err(
             SupervisorError::CanonicalStoreProbe(CanonicalStoreError::Header(refusal))
             | SupervisorError::WalletStoreProbe(RocksDbWalletError::Header(refusal))
@@ -448,9 +461,14 @@ fn report_store_probe(
             )),
         ) => {
             if let Some(ops) = ops {
-                ops.set_store_refusal(Some(*refusal));
+                ops.set_store_refusal(Some((*refusal).into()));
             }
-            if refusal.is_retryable() {
+            let retryable = if matches!(&probe, Err(SupervisorError::WalletStoreProbe(_))) {
+                refusal.is_retryable_for_wallet_reader()
+            } else {
+                refusal.is_retryable()
+            };
+            if retryable {
                 return Ok(false);
             }
         }
@@ -657,17 +675,21 @@ async fn gate_satisfied(gate: &StartupGate) -> Result<bool, SupervisorError> {
                 RocksDbWalletSecondary::primary_is_ready(&wallet_path, network)
             })
             .await?;
-            // The projector can compact away or discard the files a probe
-            // reads, and it refuses a store it cannot use itself, so a store
-            // the probe cannot read is not ready yet.
-            Ok(probe.unwrap_or_else(|error| {
-                tracing::debug!(
-                    target: "zinder::supervisor",
-                    error = %error,
-                    "wallet store readiness probe failed; retrying"
-                );
-                false
-            }))
+            match probe {
+                Ok(ready) => Ok(ready),
+                Err(error @ (RocksDbWalletError::Header(_) | RocksDbWalletError::Rebuilding)) => {
+                    Err(error.into())
+                }
+                Err(error) => {
+                    // The projector can compact away or discard files during the probe.
+                    tracing::debug!(
+                        target: "zinder::supervisor",
+                        error = %error,
+                        "wallet store readiness probe failed; retrying"
+                    );
+                    Ok(false)
+                }
+            }
         }
         StartupGate::TcpEndpoint { addr } => Ok(TcpStream::connect(*addr).await.is_ok()),
     }
@@ -919,7 +941,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn startup_probe_policy_is_independent_of_the_backend_and_ops_listener() {
+    fn startup_probes_wait_only_for_migrations_and_wallet_rebuilds() {
         use zinder_store::StoreAdmissionError;
         for refusal in [
             StoreAdmissionError::MigrationInProgress,
@@ -934,8 +956,10 @@ mod tests {
                     refusal,
                 )),
             ] {
+                let rebuilding_wallet = matches!(error, SupervisorError::WalletStoreProbe(_))
+                    && refusal == StoreAdmissionError::RebuildRequired;
                 let probe = report_store_probe(None, Err(error));
-                if refusal.is_retryable() {
+                if refusal.is_retryable() || rebuilding_wallet {
                     assert!(matches!(probe, Ok(false)));
                 } else {
                     assert!(
@@ -1373,6 +1397,106 @@ mod tests {
         std::fs::rename(wallet_path, sandbox.path().join("building-wallet"))?;
         std::fs::rename(&ready_path, wallet_path)?;
         assert!(gate_satisfied(&gate).await?);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn readers_only_waits_for_the_external_projector_to_publish_a_wallet() -> eyre::Result<()>
+    {
+        let sandbox = TempDir::new()?;
+        let mut plan = wallet_serve_plan(sandbox.path())?;
+        let chain =
+            zinder_testkit::ChainFixture::new(zinder_core::Network::ZcashRegtest).extend_blocks(2);
+        let canonical = zinder_testkit::CanonicalWriterFixture::publish(
+            &zinder_testkit::CanonicalBaseline::new(&chain),
+            &zinder_testkit::sample_regtest_upgrade_activations(),
+        )?;
+        plan.canonical_path = canonical.canonical_primary_path().to_owned();
+        plan.readers_only = true;
+        let addr = free_loopback_addr()?;
+        plan.ops_listen_addr = Some(addr);
+        let path = planned_wallet_path(&plan)?;
+        let legacy = zinder_store::open_bounded_rocksdb(
+            zinder_store::RocksDbOpenRole::Primary { path },
+            zinder_store::RocksDbResourceBudget::for_local_tests(),
+            |_, _| Vec::new(),
+        )?;
+        legacy.db.put(b"control", b"legacy")?;
+        drop(legacy);
+        let rebuild = zinder_store::DerivedStoreRebuild::begin(path, path)?;
+        publish_ready_wallet(rebuild.staging_path())?;
+        let shared = shared_ops(&[]);
+        let ops = spawn_supervisor_ops(addr, shared.clone()).await?;
+        let cancel = CancellationToken::new();
+        let startup = wait_for_store_admission(&plan, &shared, &cancel);
+        tokio::pin!(startup);
+        let refused = async {
+            loop {
+                let (status, body) = crate::ops::http_get_localhost(addr, "/readyz")
+                    .await
+                    .map_err(|error| eyre::eyre!(error))?;
+                let report = serde_json::from_str::<serde_json::Value>(&body)?;
+                if report["cause"]["derived_store_rebuilding"]["store"] == "wallet" {
+                    assert!(report["reason"].is_null());
+                    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+                    return eyre::Ok(());
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        tokio::select! {
+            result = &mut startup => eyre::bail!("readers exited before cutover: {result:?}"),
+            result = tokio::time::timeout(Duration::from_secs(10), refused) => result??,
+        }
+        rebuild.publish()?;
+        tokio::time::timeout(Duration::from_secs(10), startup).await??;
+        let (_, body) = crate::ops::http_get_localhost(addr, "/readyz")
+            .await
+            .map_err(|error| eyre::eyre!(error))?;
+        let report = serde_json::from_str::<serde_json::Value>(&body)?;
+        assert!(report["reason"].is_null());
+        assert!(report["cause"].is_null());
+        ops.shutdown().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn wallet_gate_waits_for_a_rebuild_and_preserves_other_header_refusals()
+    -> eyre::Result<()> {
+        use zinder_store::{MIGRATION_JOURNAL_KEY, StoreAdmissionError};
+        let sandbox = TempDir::new()?;
+        let plan = wallet_serve_plan(sandbox.path())?;
+        let path = planned_wallet_path(&plan)?;
+        let gate = startup_gate_after(ServiceRole::Projector, &plan);
+        let store = zinder_store::open_bounded_rocksdb(
+            zinder_store::RocksDbOpenRole::Primary { path },
+            zinder_store::RocksDbResourceBudget::for_local_tests(),
+            |_, _| Vec::new(),
+        )?;
+        store.db.put(b"control", b"legacy")?;
+        assert!(!report_store_probe(None, gate_satisfied(&gate).await)?);
+        store.db.put(MIGRATION_JOURNAL_KEY, b"")?;
+        assert!(matches!(
+            gate_satisfied(&gate).await,
+            Err(SupervisorError::WalletStoreProbe(
+                RocksDbWalletError::Header(StoreAdmissionError::MigrationInProgress)
+            ))
+        ));
+        store.db.delete(MIGRATION_JOURNAL_KEY)?;
+        let mut batch = rust_rocksdb::WriteBatch::default();
+        zinder_store::StoreHeader {
+            identity: zinder_wallet_projection::WALLET_PROJECTION_STORE_IDENTITY,
+            schema_version: 2,
+            compat_floor: 2,
+        }
+        .initialize(&mut batch);
+        store.db.write(&batch)?;
+        assert!(matches!(
+            gate_satisfied(&gate).await,
+            Err(SupervisorError::WalletStoreProbe(
+                RocksDbWalletError::Header(StoreAdmissionError::StoreNewerThanBinary)
+            ))
+        ));
         Ok(())
     }
 

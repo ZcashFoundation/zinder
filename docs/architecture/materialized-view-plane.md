@@ -29,14 +29,14 @@ Views are optional and rebuildable. A view failure never changes canonical or wa
 The materializer works in this order:
 
 1. It waits until the canonical store is published, then opens its own canonical secondary and the view store as a primary. It refuses a canonical store whose history does not start at height 1.
-2. It admits the view store only if the recorded consumers match the bundled set exactly (see [Schema versions](#schema-versions)), and reports ready once the store is admitted.
+2. It checks the manifest, repairs missing or incompatible bundled views (see [Schema versions](#schema-versions)), and reports ready on admission of the container. A replacement container must first replay through the canonical tip.
 3. It asks the canonical writer for its phase through `IngestControl.WriterStatus` every second. View work runs only while the writer reports `FOLLOWING_TIP`, memory permits, and the volume holds `materializer.min_free_bytes`, and pauses while the writer constructs, catches up, or cannot be reached. Cursor seeding, block replay, the reorg-incident replay, the backfills, and the ranking build all obey this gate. Replay checks it between event pages, after it reads a batch's blocks, and again under the view write lock before every write; the ranking build checks it under the same lock before each step's write, and cursor seeding runs once at startup, after the gate first admits view work. Undo-index pruning is exempt, because it only deletes undo below the reorg window.
 4. It replays committed blocks into every view and then follows new blocks.
 5. Once the newest block the views applied is the canonical tip, by height and hash, it runs the historical backfills for the conventional-fee distribution and the transaction-component summary.
 
 The view store is a separate RocksDB instance at `<storage.path>/materialized-views`, on the canonical volume. The materializer pauses while that volume has less free space than `materializer.min_free_bytes`, as [What it needs](explorer-plane.md#what-it-needs) describes, and also slows or pauses under memory pressure.
 
-`zinder-explorer` reads the store as a RocksDB secondary. A secondary validates the store after every catch-up and never writes. The Explorer never waits for view work to serve and attaches the store once the materializer has recorded its manifest. Its view catch-up runs apart from its canonical one, and a failed view catch-up withdraws the views until the next one succeeds without making the Explorer unready.
+`zinder-explorer` reads the store as a RocksDB secondary. A secondary validates the store after every catch-up and never writes. The Explorer serves canonical methods during view construction. It attaches a fresh store after manifest publication and a replacement after cutover. Its view catch-up runs apart from its canonical one, and a failed view catch-up withdraws the views until the next one succeeds without making the Explorer unready.
 
 ## Consumer contract
 
@@ -120,15 +120,25 @@ A cursor position is progress, not proof of completeness. Views that make comple
 
 A primary decides that a path is fresh only while it holds the RocksDB lock, so a store another writer created after an unlocked probe is validated, never relabelled. A path whose column families cannot be listed fails to open; it is never treated as fresh.
 
-A fresh store records its complete manifest at creation. Every later open, primary or secondary, requires the exact consumer names, versions, column families, and physical column-family set. Any difference fails without changing the store:
+The materializer opens the view store, replaces column families, and removes interrupted staging data on the blocking pool. Operational probes remain responsive during this work. If shutdown arrives during preparation, the materializer waits for the operation to finish and releases the reservation without starting replay or switching generations.
 
-- A recorded consumer outside the bundled set fails with `ConsumerNotDeclared`.
-- A store that records only part of the bundled set fails with `ExplorerViewManifestRequiresFreshStore`.
-- A consumer version difference fails with a schema mismatch.
+A fresh store records its complete manifest at creation. Ordinary opens require the exact names, versions, and column families. A recorded consumer outside the bundled set fails with `ConsumerNotDeclared`. The materializer handles a missing bundled entry or a mismatched declaration by taking the primary lock and checking the manifest again. It replaces only the affected column families, cursors, and coverage records. It refuses to remove families owned by a matching view or the container.
 
-No service deletes or migrates a view store. After a release that adds, removes, or changes a view, rebuild the views on a fresh path; [Add the Explorer](../runbooks/deploying-on-a-vm.md#add-the-explorer) gives the procedure.
+Before replacing any column family, the materializer saves the original schema, compatibility floor, and pending block views in `migration_journal`. The same synced batch sets the temporary header's floor to 2 and its schema to at least 2. A reader that checks only the header refuses the incomplete store. A reader that checks the journal but cannot resume the repair returns `MIGRATION_IN_PROGRESS`. A repair-aware reader serves matching views only when the header and journal agree.
 
-Any change to a consumer's keys or payloads, including an added field, raises that consumer's version, so the views rebuild on a fresh path and neither the materializer nor the Explorer reads rows it would misread. A change to shared metadata, the cursor encoding, or the transition record raises the container format.
+Matching views stay in shared replay. A partial 1.x store written through the SDK's chunk API can lack a shared checkpoint. On open, the materializer recovers the tip at the earliest surviving block consumer cursor. It checks consumer checkpoints and reads the newest block summary and recent transaction rows for views that store no checkpoint. Views ahead of that cursor rebuild separately. If a recorded cursor has no corresponding tip or the block hashes disagree at the same cursor, the materializer rebuilds the affected block views before serving them. Event and independent backfill views keep their data.
+
+Changed block views replay canonical history separately, with their own durable transition record. Each pass applies at most one repair page before releasing the canonical reader so matching views can follow new blocks. If a reorg replaces that page's surviving tip, the materializer clears only the pending group and replays it from the beginning. A displaced transition in shared replay still stops the container.
+
+While a repair is pending, replay learns spent-output cache entries from resumed pages and reads misses from canonical storage. Switching groups discards the cache, so warming it from the first retained height on every pass could prevent progress after repeated pauses.
+
+The last page publishes the new cursors, restores the original header, and removes the journal in one batch at the same canonical fence. An event-only repair restores the header with its manifest commit. Independently built views follow their registered snapshot or backfill paths.
+
+When the **container** returns `REBUILD_REQUIRED`, the materializer opens a sibling and replays canonical history. The replay checkpoint must match the admitted canonical epoch ID, tip height, and tip hash. A reorg can return to the same block in a later epoch. Before switching, the materializer refreshes its canonical secondary under an exclusive lock. It holds that lock while it compares the checkpoint with the refreshed epoch under the view write lock. If the writer advanced, replay must catch up again. A partial transition, pending repair, or terminal stop prevents publication. Once the checkpoint matches and replay is complete, the materializer syncs the WAL and publishes the generation. A stopped generation stays unpublished even if its branch becomes canonical again. Historical backfills keep their separate coverage gates. See [Add the Explorer](../runbooks/deploying-on-a-vm.md#add-the-explorer) for manual recovery and [schema admission](storage-backend.md#schema-admission) for retiring the old directory.
+
+Event views persist the first and last contiguous source sequence with each cursor advance. A gap starts a new coverage record. Reorg history can cover only retained events. Mempool coverage also records the first source observation time. No production worker supplies mempool events yet. [Explorer event coverage](explorer-plane.md#event-coverage) describes how clients distinguish missing history from zero activity.
+
+Any change to a consumer's keys or payloads, including an added field, raises that consumer's version. The release must provide a rebuild for the affected view before readers use those rows. A change to shared metadata, the cursor encoding, or the transition record raises the container format.
 
 ## Adding a consumer
 
@@ -138,6 +148,6 @@ Any change to a consumer's keys or payloads, including an added field, raises th
 4. Implement apply and revert in one atomic batch, with index payloads in a deterministic order.
 5. Add one registry entry declaring the schema and dispatch.
 6. Persist coverage if the public method makes a completeness claim.
-7. Plan the fresh-store rebuild that the schema change requires.
+7. Test the view's recovery source and replay alongside an unchanged view.
 8. Expose the query on `ExplorerQuery` under a new capability ([Capabilities](../reference/capabilities.md)).
 9. Test replay, crash recovery, secondary catch-up, and refusal on incomplete coverage. Extend the reorg conformance fixture until the consumer writes comparable rows.

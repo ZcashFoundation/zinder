@@ -409,8 +409,10 @@ accumulator. The UTXO set commitment uses the same expansion over its own
 element encoding and personalization.
 [ADR-0017](../adrs/0017-transparent-wallet-queries.md) records the choice and
 its security limits. A store written under another accumulator version carries
-another schema version. The projector refuses to open it, and the wallet must
-be rebuilt.
+another schema version. When the wallet returns `REBUILD_REQUIRED`, the
+projector builds from canonical history in a sibling directory. It validates
+the new store, opens it for following, and then atomically switches the wallet
+pointer. Rewriting the control record never lowers an admitted schema version.
 
 The row digest and the UTXO set commitment are sums of per-row hashes, so they
 do not depend on the order rows are hashed in. Construction also scans the
@@ -680,7 +682,9 @@ before changing the schema. Readers and writers require the ledger checksum
 and all tables, including `canonical_standard_fee`.
 
 A migration journal blocks normal opens even if the header would otherwise
-admit the binary. PostgreSQL uses a non-null `migration_journal` column.
+admit the binary. A [scoped view repair](materialized-view-plane.md) lets
+readers that recognize its journal serve unaffected views. PostgreSQL uses
+a non-null `migration_journal` column.
 RocksDB records the pending sibling and phase in `<path>.active`. The
 sibling's `migration_journal` key in `default` advances in the same synced
 batch as each transformation. The runner opens the source as an existing
@@ -714,13 +718,18 @@ retry against the new generation, including its compatibility floor.
 
 Give each secondary its own metadata directory. Omit `..` components from
 the path. The reader checks the nearest existing ancestor before creating
-missing parents. Keep metadata outside the original, active, and retained
-generation directories, including their subdirectories and aliases.
-Pruning removes entire siblings and the original segments
-directory, even while a reader follows the new generation. Secondary catch-up
-checks the selection before and after the read. A switch returns
-`STORE_GENERATION_CHANGED`
-and invalidates the admitted view. On retry the secondary opens the
+missing parents. Keep metadata outside the original, active, retained, and
+staging directories, including their subdirectories and aliases. For a store
+named `wallet`, reserve `wallet.generation-<16 hex digits>` and its work
+directories even before a rebuild starts. The store also reserves the
+`.active`, `.rebuild-lock`, `.build-lock`, `.initializing`, and
+`.projection-load-staging` suffixes on its name. For example, use a separate
+`wallet-secondary` directory. A rebuild can discard staging data, and pruning
+removes retired siblings and the original segments directory.
+
+Secondary catch-up checks the selection before and after the read. A switch
+returns `STORE_GENERATION_CHANGED` and invalidates the admitted view.
+On retry the secondary opens the
 selected store, checks the header and store identity, and requires
 continuity with the last authenticated fence. The materializer defers
 backfills until canonical admission and replay succeed again. It checks the
@@ -742,6 +751,74 @@ retry.
 Only a contiguous chain of registered adjacent steps permits a migration.
 A gap requires a rebuild. The baseline has an empty RocksDB registry.
 
+The wallet and the materialized-view container each have a separate
+`<path>.active` pointer. Each store shares its persistent parent directory
+with that pointer, `<path>.rebuild-lock`, and `<path>.generation-*` siblings.
+The store refuses a path at a mount root before selecting a generation or
+reserving a rebuild. Linux also checks bind mounts on the same filesystem.
+Symlinks are checked at their resolved target.
+
+Only an absent pointer permits first construction at generation zero.
+After publication, wallet and view writers and readers report
+`STORAGE_UNAVAILABLE` if the selected directory or its RocksDB `CURRENT`
+file is missing or unreadable. Restore the selected generation or correct
+its mount and permissions. Startup leaves the pointer and rollback copies
+intact. A pending rebuild may create its reserved staging directory while
+the pointer continues to select the previous generation.
+
+On `REBUILD_REQUIRED`, the writer reserves the
+staging name under an exclusive lock and persists it across restarts. A
+projector moves an unpublished `BUILDING` wallet out of the way before
+deleting its files. An initial build moves back to `<path>.initializing`.
+A staged replacement moves to `<staging-path>.discarding`. If deletion
+stops partway through, the next build finishes cleanup under the lock
+without opening the partial store.
+
+During an external wallet rebuild, `zinder serve --readers-only`, `zinder run query`,
+and wallet-backed `zinder run compat-lightwalletd` report
+`derived_store_rebuilding` with `store=wallet` on `/readyz` and wait for
+the projector to publish READY. Standalone readers
+retry at `storage.secondary_catchup_interval_ms` before connecting to ingest.
+The materializer resumes view replay at its durable cursor. If the unpublished
+wallet or view container itself returns `REBUILD_REQUIRED` after an upgrade or
+interrupted initialization, the writer discards only that sibling under the
+rebuild lock and starts a fresh build. Readers resolve only the selected
+directory. A pending migration or a compatibility floor above the running
+version blocks the open and preserves both directories.
+
+While waiting for replay, the materializer monitors the tailer. If the
+tailer exits unexpectedly, the materializer cancels and joins its workers
+and exits with an error. A restart can reuse the unpublished reservation.
+
+Wallet and view secondaries pin their physical directory and check the
+logical pointer before and after catch-up. A cutover returns
+`STORE_GENERATION_CHANGED`. On retry the wallet reader checks the new
+READY evidence against its last admitted event sequence and reorg depth.
+Explorer withdraws the retired views, retries attachment on the next
+refresh, and discards view answers that span the change. In-flight reads
+keep the old directory pinned until they release their handles.
+
+The previous directory remains available after publication. Wallet construction
+pauses at a build checkpoint when the wallet volume falls below
+`projector.min_free_bytes` (10 GiB by default). It resumes when the volume
+has 10% more than the floor available. Allow room for the previous generation,
+the replacement, temporary sort files, and writes between checkpoints.
+
+After accepting the new stores, stop all roles and run `zinder migrate prune`
+with the writer's network and paths. It verifies canonical history before
+removing retained canonical, wallet, and view generations. View retirement
+also requires an exact manifest, a replay checkpoint, and no pending repair,
+partial transition, or terminal stop in the selected store. Derived secondaries
+hold shared directory locks for their lifetime. Pruning requires an exclusive
+lock on each retired directory and refuses an active rebuild. The command can
+remove earlier generations before encountering a busy directory. Close the
+reader and rerun it. Keep a separate backup for rollback.
+
+Pruning a wallet or view store preserves its original directory so a
+configured symlink still leads to the same active pointer. A temporary
+`.zinder-pruning` directory keeps that target in place while RocksDB removes
+the old files. If cleanup stops, rerun `zinder migrate prune` to finish it.
+
 For a matching identity, the binary's schema `B` must fall within the
 inclusive range `compat_floor <= B <= schema_version`. For example, a
 schema 1 binary can open a schema 2 store while the floor remains 1.
@@ -750,16 +827,19 @@ Opening that store leaves its header at schema 2.
 | Refusal | Operator action |
 | --- | --- |
 | `MIGRATION_IN_PROGRESS` | Wait for the migration owner to finish or abort the migration. |
-| `REBUILD_REQUIRED` | Rebuild a pre-1.0 store, a store with a missing or invalid header, a store with the wrong identity, or an obsolete derived store on a fresh path. |
+| `REBUILD_REQUIRED` | Rebuild an incompatible canonical store on a fresh path. The projector and materializer stage replacements for incompatible derived stores. |
 | `STORE_NEWER_THAN_BINARY` | Use a binary that meets the compatibility floor. |
 | `MIGRATION_REQUIRED` | Migrate the older canonical store before starting the newer binary. |
 
 A refused open leaves the store unchanged. When a required store has a
 migration journal, the supervisor and readers keep the operational endpoint
 up and retry admission. Both `/readyz` and `zinder healthcheck --ready`
-report `MIGRATION_IN_PROGRESS` until the journal clears. Any other header
-refusal at startup or refresh stops the process with a nonzero exit status
-and the stable reason. The
+report `MIGRATION_IN_PROGRESS` until the journal clears. Wallet readers also
+retry wallet admission so the projector can start separately. An incompatible
+wallet reports `REBUILD_REQUIRED` until the projector reserves its replacement.
+The reader then reports `derived_store_rebuilding` until publication.
+Other header refusals, including a canonical `REBUILD_REQUIRED`, stop readers
+at startup or refresh with a nonzero exit status and the stable reason. The
 [error vocabulary](../reference/error-vocabulary.md#failed_precondition)
 lists the corresponding client errors.
 

@@ -298,6 +298,9 @@ impl IngestRunOverridesSection {
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ProjectorSection {
+    /// Available bytes to reserve on the wallet volume during construction.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub min_free_bytes: Option<u64>,
     /// Expected canonical store reorg window in blocks.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reorg_window_blocks: Option<u32>,
@@ -316,7 +319,8 @@ impl ProjectorSection {
     /// Reports whether every field and subsection in `[projector]` is unset.
     #[must_use]
     pub const fn is_empty(&self) -> bool {
-        self.reorg_window_blocks.is_none()
+        self.min_free_bytes.is_none()
+            && self.reorg_window_blocks.is_none()
             && self.fence_convergence_timeout_seconds.is_none()
             && self.build.is_empty()
             && self.follow.is_empty()

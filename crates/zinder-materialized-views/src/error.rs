@@ -76,9 +76,17 @@ fn source_chain_may_heal(error: &(dyn std::error::Error + 'static)) -> bool {
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum MaterializedViewStoreError {
+    /// The reader must reopen on the newly selected generation.
+    #[error("STORE_GENERATION_CHANGED: reopen the selected store generation")]
+    GenerationChanged,
+
     /// The store header refuses admission before layout-specific checks.
     #[error(transparent)]
     Header(#[from] zinder_store::StoreAdmissionError),
+
+    /// The selected view generation is missing, invalid, or locked by another writer.
+    #[error("materialized-view generation unavailable: {0}")]
+    Generation(#[source] std::io::Error),
 
     /// Store options would reopen an unbounded `RocksDB` resource path.
     #[error("invalid materialized-view store options: {reason}")]
@@ -167,6 +175,16 @@ pub enum MaterializedViewStoreError {
     ConsumerNotSelected {
         /// Stable consumer identity rejected by the store.
         consumer: &'static str,
+    },
+    /// A secondary cannot serve partial rows while this view replays.
+    #[error("materialized view `{consumer}` is being rebuilt")]
+    ConsumerRebuilding {
+        /// Stable identity of the view being repaired.
+        consumer: &'static str,
+        /// Last applied block, once the first repair page commits.
+        applied_height: Option<u32>,
+        /// Tip of the recorded repair transition.
+        target_height: Option<u32>,
     },
     /// A declared consumer's persisted schema contract cannot be read safely
     /// by the running binary. Every opener rejects any incompatible version or
@@ -309,13 +327,15 @@ pub enum MaterializedViewStoreError {
 }
 
 impl MaterializedViewStoreError {
-    /// Returns whether the failure can heal on retry: storage I/O, an open, or
-    /// a canonical secondary read, rather than a refusal of the data itself.
+    /// Returns whether retrying after storage recovery or replay can succeed.
     #[must_use]
     pub const fn may_heal_on_retry(&self) -> bool {
         match self {
-            Self::Open { .. }
+            Self::GenerationChanged
+            | Self::Generation(_)
+            | Self::Open { .. }
             | Self::Operation { .. }
+            | Self::ConsumerRebuilding { .. }
             | Self::ConsumerOperation { .. }
             | Self::Checkpoint { .. }
             | Self::CanonicalSecondary { .. }

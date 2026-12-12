@@ -410,7 +410,9 @@ impl RocksDbWalletBuildStore {
             writer_generation: 0,
             build_state: WalletProjectionBuildState::Building(plan),
         };
-        write_control_sync(&bounded_open, &control)?;
+        let mut initial = WriteBatch::default();
+        WALLET_HEADER.initialize(&mut initial);
+        write_control_sync(&bounded_open, &control, initial)?;
         drop(bounded_open);
         crash_point("wallet_projection.build_store.before_wallet_path_rename");
         fs::rename(&initialization_path, path).map_err(|source| {
@@ -438,7 +440,8 @@ impl RocksDbWalletBuildStore {
         resource_budget: RocksDbResourceBudget,
     ) -> Result<Self, RocksDbWalletError> {
         validate_resource_budget(resource_budget)?;
-        let path = path.as_ref();
+        let selected = active_wallet_path(path.as_ref())?;
+        let path = selected.as_path();
         let store_path =
             fs::canonicalize(path).map_err(|source| RocksDbWalletError::PathUnavailable {
                 path: path.to_path_buf(),
@@ -465,6 +468,26 @@ impl RocksDbWalletBuildStore {
     ///
     /// The build lock excludes a builder that is still active on this path.
     pub fn discard_unpublished(self) -> Result<(), RocksDbWalletError> {
+        self.discard_build(None)
+    }
+
+    /// Retires a reserved BUILDING wallet atomically before deleting its files.
+    pub fn discard_unpublished_sibling(
+        self,
+        rebuild: &zinder_store::DerivedStoreRebuild,
+    ) -> Result<(), RocksDbWalletError> {
+        if self.store_path != rebuild.staging_path() {
+            return Err(RocksDbWalletError::AdmissionChanged {
+                reason: "wallet build does not match the reserved staging path",
+            });
+        }
+        self.discard_build(Some(rebuild))
+    }
+
+    fn discard_build(
+        self,
+        rebuild: Option<&zinder_store::DerivedStoreRebuild>,
+    ) -> Result<(), RocksDbWalletError> {
         let _build_lock = WalletBuildLock::acquire(&self.store_path)?;
         let (bounded_open, _) = self.open_building_control(RocksDbOpenRole::ReadOnlyProbe {
             path: &self.store_path,
@@ -480,10 +503,27 @@ impl RocksDbWalletBuildStore {
                 }
             })?;
         }
-        fs::remove_dir_all(&self.store_path).map_err(|source| RocksDbWalletError::PathUnavailable {
+        let removed = match rebuild {
+            Some(reservation) => reservation.discard_staging(),
+            None => Self::discard_initial_build(&self.store_path),
+        };
+        removed.map_err(|source| RocksDbWalletError::PathUnavailable {
             path: self.store_path,
             source,
         })
+    }
+
+    fn discard_initial_build(path: &Path) -> std::io::Result<()> {
+        // A restart can clear a partial initialization directory under the build
+        // lock. It must never try to admit a partially deleted BUILDING store.
+        let abandoned = crate::build::store_initialization_path(path);
+        let parent = path
+            .parent()
+            .ok_or_else(|| std::io::Error::other("wallet path has no parent"))?;
+        fs::rename(path, &abandoned)?;
+        fs::File::open(parent)?.sync_all()?;
+        crash_point("wallet_projection.build_store.after_discard_rename");
+        fs::remove_dir_all(abandoned)
     }
 
     fn open_building_control(
@@ -774,13 +814,14 @@ impl RocksDbWalletStore {
         resource_budget: RocksDbResourceBudget,
     ) -> Result<RocksDbWalletFollowingStore, RocksDbWalletError> {
         validate_resource_budget(resource_budget)?;
-        let path = path.as_ref();
+        let selected = active_wallet_path(path.as_ref())?;
+        let path = selected.as_path();
         let store_path =
             fs::canonicalize(path).map_err(|source| RocksDbWalletError::PathUnavailable {
                 path: path.to_path_buf(),
                 source,
             })?;
-        if !crate::RocksDbWalletSecondary::primary_is_ready(&store_path, expected_network)? {
+        if !crate::secondary::selected_primary_is_ready(&store_path, expected_network)? {
             return Err(RocksDbWalletError::StoreNotReady { path: store_path });
         }
         let bounded_open = open_bounded_rocksdb(
@@ -1542,7 +1583,11 @@ impl RocksDbWalletFollowingStore {
         }
         let mut next_control = self.store.control.clone();
         next_control.supported_reorg_depth = supported_reorg_depth;
-        write_control_sync(&self.store.bounded_open, &next_control)?;
+        write_control_sync(
+            &self.store.bounded_open,
+            &next_control,
+            WriteBatch::default(),
+        )?;
         if decode_only_control(&self.store.bounded_open)? != next_control {
             return Err(RocksDbWalletError::AdmissionChanged {
                 reason: "wallet supported reorg depth readback differs from the raised control",
@@ -1912,6 +1957,15 @@ fn create_fresh_directory(path: &Path) -> Result<(), RocksDbWalletError> {
     }
 }
 
+pub(crate) fn active_wallet_path(root: &Path) -> Result<std::path::PathBuf, RocksDbWalletError> {
+    zinder_store::DerivedStoreRebuild::active_path(root).map_err(|source| {
+        RocksDbWalletError::PathUnavailable {
+            path: root.to_owned(),
+            source,
+        }
+    })
+}
+
 pub(crate) fn required_column_family_names() -> Vec<String> {
     std::iter::once(DEFAULT_COLUMN_FAMILY_NAME)
         .chain(WALLET_DATA_COLUMN_FAMILIES.map(|(name, _)| name))
@@ -2063,12 +2117,9 @@ pub(crate) fn decode_only_control(
 fn write_control_sync(
     bounded_open: &BoundedRocksDbOpen,
     control: &WalletStoreControlRecord,
+    mut batch: WriteBatch,
 ) -> Result<(), RocksDbWalletError> {
     let encoded = control.encode()?;
-    let mut batch = WriteBatch::default();
-    if matches!(control.build_state, WalletProjectionBuildState::Building(_)) {
-        WALLET_HEADER.initialize(&mut batch);
-    }
     batch.put(WALLET_STORE_CONTROL_KEY, encoded);
     let mut write_options = WriteOptions::default();
     write_options.set_sync(true);
@@ -4503,6 +4554,41 @@ mod tests {
     }
 
     #[test]
+    fn rewriting_building_control_preserves_an_admitted_newer_header()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temporary = TempDir::new()?;
+        let path = temporary.path().join("wallet");
+        let budget = RocksDbResourceBudget::for_local_tests();
+        drop(fresh_builder(
+            &path,
+            Network::ZcashRegtest,
+            source_position(),
+            0,
+            budget,
+        )?);
+        let opened = open_bounded_rocksdb(
+            RocksDbOpenRole::ExistingPrimary { path: &path },
+            budget,
+            wallet_column_family_descriptors,
+        )?;
+        let mut upgrade = WriteBatch::default();
+        zinder_store::StoreHeader {
+            schema_version: 2,
+            ..WALLET_HEADER
+        }
+        .initialize(&mut upgrade);
+        opened.db.write(&upgrade)?;
+        let control = admit_control(&opened)?;
+        assert!(matches!(
+            control.build_state,
+            WalletProjectionBuildState::Building(_)
+        ));
+        write_control_sync(&opened, &control, WriteBatch::default())?;
+        assert_eq!(admit_header(&opened.db)?, 2);
+        Ok(())
+    }
+
+    #[test]
     fn building_store_refuses_ready_admission_and_nonfresh_reuse()
     -> Result<(), Box<dyn std::error::Error>> {
         let temporary = TempDir::new()?;
@@ -4565,17 +4651,18 @@ mod tests {
         let Some(child) = zinder_testkit::process_crash::crash_child() else {
             return Ok(());
         };
-        create_test_build_store(&child.store_path().join("wallet"))?;
-        Err("build-store creation returned without reaching its crash point".into())
+        create_test_build_store(&child.store_path().join("wallet"))?.discard_unpublished()?;
+        Err("build-store operation returned without reaching its crash point".into())
     }
 
     #[cfg(unix)]
     #[test]
-    fn interrupted_build_store_creation_leaves_the_wallet_path_absent_across_process_abort()
+    fn build_store_creation_and_cleanup_keep_the_wallet_path_absent_across_process_abort()
     -> Result<(), Box<dyn std::error::Error>> {
         for crash_point in [
             "wallet_projection.build_store.after_initialization_directory",
             "wallet_projection.build_store.before_wallet_path_rename",
+            "wallet_projection.build_store.after_discard_rename",
         ] {
             let temporary = TempDir::new()?;
             let wallet_path = temporary.path().join("wallet");
@@ -4586,7 +4673,11 @@ mod tests {
             )?;
 
             assert!(!wallet_path.exists(), "{crash_point} exposed a wallet path");
-            assert!(crate::build::store_initialization_path(&wallet_path).is_dir());
+            let abandoned = crate::build::store_initialization_path(&wallet_path);
+            assert!(abandoned.is_dir());
+            if crash_point == "wallet_projection.build_store.after_discard_rename" {
+                fs::remove_file(abandoned.join("CURRENT"))?;
+            }
             assert!(matches!(
                 create_test_build_store(&wallet_path),
                 Err(RocksDbWalletError::PathNotFresh { .. })

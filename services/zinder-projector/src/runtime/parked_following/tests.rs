@@ -926,6 +926,7 @@ fn park_config(
     projector_control_addr: SocketAddr,
 ) -> TestResult<ProjectorConfig> {
     Ok(ProjectorConfig {
+        min_free_bytes: 0,
         profile: None,
         network: Network::ZcashRegtest,
         storage_data_dir: None,

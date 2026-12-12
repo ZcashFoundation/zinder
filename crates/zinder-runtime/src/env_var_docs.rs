@@ -1591,6 +1591,14 @@ const TAIL_DOCS: &[EnvVarDoc] = &[
                       match the canonical writer. Defaults to 1000.",
     },
     EnvVarDoc {
+        name: "ZINDER_PROJECTOR__MIN_FREE_BYTES",
+        toml_path: "projector.min_free_bytes",
+        used_by: &["zinder-projector"],
+        requirement: Requirement::Optional,
+        sensitive: false,
+        description: "Wallet construction pauses below this many available bytes on the wallet volume and resumes with 10% more free. Defaults to 10 GiB. Set to `0` to disable.",
+    },
+    EnvVarDoc {
         name: "ZINDER_PROJECTOR__FENCE_CONVERGENCE_TIMEOUT_SECONDS",
         toml_path: "projector.fence_convergence_timeout_seconds",
         used_by: &["zinder-projector"],

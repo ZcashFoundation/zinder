@@ -28,13 +28,19 @@ pub enum StoreAdmissionError {
 }
 
 impl StoreAdmissionError {
-    /// Whether a reader should remain unready and retry admission in this process.
+    /// Whether any reader can wait for admission without restarting.
     #[must_use]
     pub const fn is_retryable(self) -> bool {
         match self {
             Self::MigrationInProgress => true,
             Self::MigrationRequired | Self::RebuildRequired | Self::StoreNewerThanBinary => false,
         }
+    }
+
+    /// Wallet readers can also wait for the projector to publish a READY replacement.
+    #[must_use]
+    pub const fn is_retryable_for_wallet_reader(self) -> bool {
+        self.is_retryable() || matches!(self, Self::RebuildRequired)
     }
 }
 
@@ -97,7 +103,7 @@ impl StoreHeader {
         Ok(())
     }
 
-    /// Initializes a fresh store atomically with its control or manifest.
+    /// Stages the header atomically with its control, manifest, or repair journal.
     pub fn initialize(self, batch: &mut WriteBatch) {
         let mut bytes = self.identity.to_vec();
         bytes.extend_from_slice(&self.schema_version.to_be_bytes());
@@ -111,19 +117,35 @@ impl StoreHeader {
         db: &DB,
         read_error: impl Fn(rust_rocksdb::Error) -> E,
     ) -> Result<u16, E> {
+        self.admit_rocksdb_with_journal(db, |_| None, read_error)
+    }
+
+    /// Allows a known repair only when its journal and exact temporary header
+    /// agree in one snapshot. Return `None` to refuse an unknown journal.
+    /// Use [`Self::admit_rocksdb`] for normal opens.
+    pub fn admit_rocksdb_with_journal<E: From<StoreAdmissionError>>(
+        self,
+        db: &DB,
+        repair_header: impl FnOnce(&[u8]) -> Option<Self>,
+        read_error: impl Fn(rust_rocksdb::Error) -> E,
+    ) -> Result<u16, E> {
         let snapshot = db.snapshot();
-        if snapshot
+        let repair = snapshot
             .get(MIGRATION_JOURNAL_KEY)
             .map_err(&read_error)?
-            .is_some()
-        {
-            return Err(StoreAdmissionError::MigrationInProgress.into());
-        }
+            .map(|journal| repair_header(&journal).ok_or(StoreAdmissionError::MigrationInProgress))
+            .transpose()?;
         let bytes = snapshot
             .get(STORE_HEADER_KEY)
             .map_err(read_error)?
             .ok_or(StoreAdmissionError::RebuildRequired)?;
         let stored = self.decode(&bytes)?;
+        if let Some(expected) = repair {
+            if stored != expected {
+                return Err(StoreAdmissionError::MigrationInProgress.into());
+            }
+            return Ok(stored.schema_version);
+        }
         self.admit(
             stored.identity,
             stored.schema_version,

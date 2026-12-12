@@ -94,9 +94,8 @@ impl AsRef<[u8]> for MaterializedViewConsumerName {
 /// owns. The materialized-view store admits only the exact persisted
 /// declaration set.
 ///
-/// A version or column-family change requires a fresh materialized-view store
-/// rebuilt from a certified recovery source. This keeps every reader on one
-/// row encoding without mutating an existing store.
+/// A version or column-family change requires the materializer to rebuild
+/// that view from its registered recovery source before readers can use it.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub struct MaterializedViewConsumerSchema {

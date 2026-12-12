@@ -67,11 +67,12 @@ use crate::{
 };
 
 mod transparent_address_ranking;
-mod volume_space;
 
 use transparent_address_ranking::RankingBuildProgress;
 pub use transparent_address_ranking::TransparentAddressRankingBuildStep;
-pub use volume_space::{DEFAULT_EXPLORER_VIEWS_MIN_FREE_BYTES, VolumeSpaceGuard};
+pub use zinder_runtime::{
+    DEFAULT_DERIVED_MIN_FREE_BYTES as DEFAULT_EXPLORER_VIEWS_MIN_FREE_BYTES, VolumeSpaceGuard,
+};
 
 const MATERIALIZED_VIEW_REPLAY_STAGE_READ_EVENTS: &str = "read_events";
 const MATERIALIZED_VIEW_REPLAY_STAGE_HYDRATE_BLOCKS: &str = "hydrate_blocks";
@@ -316,7 +317,7 @@ fn effective_replay_batch_blocks(
 }
 
 /// Opens the replay-host-owned Explorer view store nested under a canonical
-/// store path, admitting only this release's exact bundled consumer manifest.
+/// store path and repairs missing or incompatible bundled views.
 ///
 /// `reorg_policy` is the canonical store's effective window. The store keeps
 /// each height undo index only for that many of its newest heights.
@@ -325,15 +326,72 @@ pub fn open_primary_materialized_view_store(
     rocksdb_resource_budget: RocksDbResourceBudget,
     reorg_policy: CanonicalReorgPolicy,
 ) -> Result<MaterializedViewStore, zinder_materialized_views::MaterializedViewStoreError> {
-    MaterializedViewStore::open_explorer_views(
-        MaterializedViewStore::path_for_canonical(canonical_path),
-        MaterializedViewStoreOptions {
-            sync_writes: false,
-            rocksdb_resource_budget,
-            reorg_policy: Some(reorg_policy),
-            ..MaterializedViewStoreOptions::default()
-        },
+    open_view_generation(
+        &MaterializedViewStore::path_for_canonical(canonical_path),
+        rocksdb_resource_budget,
+        reorg_policy,
     )
+}
+
+pub(crate) type PreparedViews = (
+    MaterializedViewStore,
+    Option<zinder_store::DerivedStoreRebuild>,
+);
+
+pub(crate) fn prepare_view_store(
+    canonical_path: &Path,
+    budget: RocksDbResourceBudget,
+    policy: CanonicalReorgPolicy,
+) -> Result<PreparedViews, MaterializedViewStoreError> {
+    use zinder_store::{DerivedStoreRebuild, StoreAdmissionError};
+    let root = MaterializedViewStore::path_for_canonical(canonical_path);
+    let path =
+        DerivedStoreRebuild::active_path(&root).map_err(MaterializedViewStoreError::Generation)?;
+    match open_view_generation(&path, budget, policy) {
+        Err(MaterializedViewStoreError::Header(StoreAdmissionError::RebuildRequired)) => {
+            let rebuild = DerivedStoreRebuild::begin(&root, &path)
+                .map_err(MaterializedViewStoreError::Generation)?;
+            let staging = rebuild.staging_path();
+            let store = match open_view_generation(staging, budget, policy) {
+                // Initial creation can stop between RocksDB's CURRENT and the
+                // header batch. Only this unpublished generation is disposable.
+                Err(MaterializedViewStoreError::Header(StoreAdmissionError::RebuildRequired)) => {
+                    rebuild
+                        .discard_staging()
+                        .map_err(MaterializedViewStoreError::Generation)?;
+                    open_view_generation(staging, budget, policy)?
+                }
+                outcome => outcome?,
+            };
+            tracing::warn!(
+                target: "zinder::materializer",
+                event = "materialized_view_event_coverage_gap",
+                "rebuilding the view container; reorg incidents and mempool event counts cannot cover events before retained history"
+            );
+            Ok((store, Some(rebuild)))
+        }
+        outcome => Ok((outcome?, None)),
+    }
+}
+
+fn open_view_generation(
+    path: &Path,
+    rocksdb_resource_budget: RocksDbResourceBudget,
+    reorg_policy: CanonicalReorgPolicy,
+) -> Result<MaterializedViewStore, MaterializedViewStoreError> {
+    let options = MaterializedViewStoreOptions {
+        sync_writes: false,
+        rocksdb_resource_budget,
+        reorg_policy: Some(reorg_policy),
+        ..MaterializedViewStoreOptions::default()
+    };
+    match MaterializedViewStore::open_explorer_views(path, options) {
+        Err(
+            MaterializedViewStoreError::ConsumerSchemaMismatch { .. }
+            | MaterializedViewStoreError::ExplorerViewManifestRequiresFreshStore,
+        ) => MaterializedViewStore::repair_explorer_views(path, options),
+        outcome => outcome,
+    }
 }
 
 /// Prunes the view store's height undo indexes to the reorg window on a
@@ -767,6 +825,12 @@ impl Default for ReplayPrevoutCaches {
     }
 }
 
+fn needs_prevout_warm_up(store: &MaterializedViewStore, remaining: u32) -> bool {
+    // Switching replay groups discards the previous cache. Learn from the
+    // resumed pages instead of rereading the entire prefix on every pass.
+    remaining >= PREVOUT_CACHE_WARMUP_MIN_REMAINING_BLOCKS && !store.repair_pending()
+}
+
 impl MaterializedViewTailer {
     /// Replays every retained canonical transition into the materialized-view
     /// store and advances a pending transparent-address ranking build.
@@ -817,12 +881,57 @@ impl MaterializedViewTailer {
         self.replay_event_only_consumers(&canonical, pass)?;
         self.join_transparent_address_ranking_at_genesis(&canonical)?;
         self.replay_block_consumers(&canonical, pass)?;
+        if let Some(repair) = self.materialized_view_store.rebuilding_views()
+            && !pass.yields()
+            && self
+                .materialized_view_store
+                .chain_event_transition()?
+                .is_none()
+        {
+            self.replay_repairs(&canonical, pass, repair)?;
+        }
         if pass.budget.applied_state.is_paused() {
             self.prevout_caches.release_replay();
         } else if matches!(self.replay_caught_up(&canonical), Ok(true)) {
             self.prevout_caches.replay.lock().clear();
         }
         Ok(())
+    }
+
+    /// The canonical read guard pins both groups to one fence. Until the last
+    /// page publishes its cursors, only matching views follow retained events.
+    fn replay_repairs(
+        &self,
+        canonical: &RocksDbCanonicalSecondary,
+        pass: &mut ReplayPass,
+        materialized_view_store: MaterializedViewStore,
+    ) -> Result<(), MaterializerError> {
+        let epoch = canonical.chain_epoch()?;
+        let head = self.materialized_view_store.replay_head()?;
+        if head
+            != Some(BlockId::new(
+                epoch.visible_tip_height,
+                epoch.visible_tip_hash,
+            ))
+        {
+            return Ok(());
+        }
+        self.prevout_caches.release_replay();
+        let repair = Self {
+            canonical: Arc::clone(&self.canonical),
+            materialized_view_store,
+            config: self.config,
+            activations: Arc::clone(&self.activations),
+            reorg_window_blocks: self.reorg_window_blocks,
+            chain_event_retention_window: self.chain_event_retention_window,
+            cursor_at_risk_warning: self.cursor_at_risk_warning,
+            prevout_caches: ReplayPrevoutCaches::default(),
+            volume_space_guard: self.volume_space_guard.clone(),
+        };
+        repair.resolve_transition_record(canonical)?;
+        repair
+            .rebuild_unmaterialized_heights(canonical, pass, FenceCompletion::Always)
+            .map(drop)
     }
 
     /// Replays retained transitions into the block-keyed consumers, then
@@ -910,6 +1019,9 @@ impl MaterializedViewTailer {
             });
         }
         if !block_is_canonical(canonical, recorded.surviving_tip)? {
+            if self.materialized_view_store.restart_displaced_repair()? {
+                return Ok(());
+            }
             self.stop_replay(MaterializedViewReplayStop::TransitionReplaced)?;
             return Err(MaterializerError::InterruptedTransitionReplaced {
                 surviving_tip_height: recorded.surviving_tip.height,
@@ -945,6 +1057,11 @@ impl MaterializedViewTailer {
         canonical: &RocksDbCanonicalSecondary,
         durable_height: BlockHeight,
     ) -> Result<bool, MaterializerError> {
+        if self.materialized_view_store.repair_pending()
+            && let Some(head) = self.materialized_view_store.replay_head()?
+        {
+            return block_is_canonical(canonical, head);
+        }
         let Some(state) = self
             .materialized_view_store
             .consumer_state(TRANSPARENT_OUTPOINT_SPEND_CONSUMER_NAME)?
@@ -1226,8 +1343,10 @@ impl MaterializedViewTailer {
             &mut prevouts,
         );
         if !resume.revert_pending
-            && block_count(BlockHeightRange::inclusive(resume.start, committed.end))
-                >= PREVOUT_CACHE_WARMUP_MIN_REMAINING_BLOCKS
+            && needs_prevout_warm_up(
+                &self.materialized_view_store,
+                block_count(BlockHeightRange::inclusive(resume.start, committed.end)),
+            )
             && let Some(below) = resume.start.value().checked_sub(1)
             && !hydrator.warm_prevout_cache(BlockHeight::new(below), &mut || {
                 self.persist_status_when_due(canonical, pass);
@@ -1242,7 +1361,7 @@ impl MaterializedViewTailer {
             let effective_limits = pass.evaluate();
             if effective_limits.state.is_paused()
                 || pass.budget.is_cancelled()
-                || (!first_page && pass.waits_for_ranking_build(self, canonical))
+                || (!first_page && self.yield_between_pages(canonical, pass))
             {
                 return Ok(TransitionOutcome::Yielded);
             }
@@ -1289,6 +1408,17 @@ impl MaterializedViewTailer {
             first_page = false;
         }
         Ok(TransitionOutcome::Completed)
+    }
+
+    // Yield the canonical guard between repair pages so live views can
+    // follow new blocks before the next page.
+    fn yield_between_pages(
+        &self,
+        canonical: &RocksDbCanonicalSecondary,
+        pass: &ReplayPass,
+    ) -> bool {
+        self.materialized_view_store.is_repairing_views()
+            || pass.waits_for_ranking_build(self, canonical)
     }
 
     /// Completes a transition with no heights left in one metadata-only
@@ -1508,6 +1638,12 @@ impl MaterializedViewTailer {
     }
 
     fn materialized_height(&self) -> Result<Option<BlockHeight>, MaterializerError> {
+        if self.materialized_view_store.repair_pending() {
+            return Ok(self
+                .materialized_view_store
+                .replay_head()?
+                .map(|head| head.height));
+        }
         Ok(self
             .materialized_view_store
             .last_materialized_height_ascending(TRANSPARENT_OUTPOINT_SPEND_INDEX_COLUMN_FAMILY)?)
@@ -1572,8 +1708,7 @@ impl MaterializedViewTailer {
         // canonical tip's height, or stopped ones, are not live.
         let live = indexed_height.is_some()
             && lag_blocks == 0
-            && matches!(self.replay_caught_up(canonical), Ok(true))
-            && matches!(self.materialized_view_store.replay_stop(), Ok(None));
+            && matches!(self.replay_caught_up(canonical), Ok(true));
         let health = if budget_state.is_paused() {
             MaterializedViewHealth::Paused
         } else if live {
@@ -1642,21 +1777,15 @@ impl MaterializedViewTailer {
         drop(canonical);
     }
 
-    /// Returns whether block replay covers the visible tip, compared by block
-    /// identity so a same-height reorg keeps historical work closed until
-    /// replay applies it.
+    /// Keeps historical work closed until replay reaches the admitted epoch.
     fn replay_caught_up(
         &self,
         canonical: &RocksDbCanonicalSecondary,
     ) -> Result<bool, MaterializerError> {
-        let epoch = canonical.chain_epoch()?;
-        Ok(self
-            .materialized_view_store
-            .consumer_state(TRANSPARENT_OUTPOINT_SPEND_CONSUMER_NAME)?
-            .is_some_and(|state| {
-                state.tip_height == epoch.visible_tip_height
-                    && state.tip_hash == epoch.visible_tip_hash
-            }))
+        Ok(canonical.has_admitted_view()
+            && self
+                .materialized_view_store
+                .replay_complete_at(&canonical.chain_epoch()?)?)
     }
 }
 
@@ -2134,17 +2263,21 @@ fn publish_canonical_catchup(
     canonical_admitted: bool,
     outcome: &Result<(), MaterializerError>,
 ) {
-    let cause = match outcome {
-        Err(MaterializerError::CanonicalStore(CanonicalStoreError::Header(refusal))) => {
-            (*refusal).into()
-        }
-        Err(MaterializerError::CanonicalStore(_)) => ReadinessCause::StorageUnavailable,
-        _ if canonical_admitted => ReadinessCause::Ready,
-        _ => return,
-    };
-    if cause != ReadinessCause::Ready {
-        gate.set_materialized_views_caught_up(false);
+    if let Err(MaterializerError::CanonicalStore(error)) = outcome {
+        publish_canonical_refusal(gate, error);
+    } else if canonical_admitted {
+        gate.readiness()
+            .publish_input(ReadinessInput::CanonicalCatchup, ReadinessCause::Ready);
     }
+}
+
+pub(crate) fn publish_canonical_refusal(gate: &ViewBackfillGate, error: &CanonicalStoreError) {
+    let cause = if let CanonicalStoreError::Header(refusal) = error {
+        (*refusal).into()
+    } else {
+        ReadinessCause::StorageUnavailable
+    };
+    gate.set_materialized_views_caught_up(false);
     gate.readiness()
         .publish_input(ReadinessInput::CanonicalCatchup, cause);
 }
@@ -2858,6 +2991,32 @@ mod tests {
             gate.set_materialized_views_caught_up(true);
             assert!(gate.is_open());
         }
+    }
+
+    #[test]
+    fn temporary_repair_passes_never_scan_the_prefix_to_warm_prevouts()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let options = MaterializedViewStoreOptions {
+            rocksdb_resource_budget: RocksDbResourceBudget::for_local_tests(),
+            ..Default::default()
+        };
+        let original = MaterializedViewStore::open(
+            directory.path(),
+            MaterializedViewStoreOptions {
+                consumers: &[zinder_materialized_views::TRANSPARENT_OUTPOINT_SPEND_SCHEMA],
+                ..options
+            },
+        )?;
+        let threshold = PREVOUT_CACHE_WARMUP_MIN_REMAINING_BLOCKS;
+        assert!(needs_prevout_warm_up(&original, threshold));
+        drop(original);
+        let store = MaterializedViewStore::repair_explorer_views(directory.path(), options)?;
+        for remaining in [threshold, u32::MAX] {
+            let group = store.rebuilding_views().ok_or("missing repair group")?;
+            assert!(!needs_prevout_warm_up(&group, remaining));
+        }
+        Ok(())
     }
 
     fn replay_config() -> MaterializedViewReplayConfig {

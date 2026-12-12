@@ -54,7 +54,9 @@ Plan disk, build time, and memory for the Explorer. [Deploying Zinder](../runboo
 - `WalletQuery` on `zinder-query`, for transaction status, tips, the mempool, and the network-upgrade table. Each wallet read is pinned to one chain epoch, the consistent chain snapshot the wallet reader serves ([Wallet data plane](wallet-data-plane.md)).
 - Optionally, the node in `[node]`, polled in the background for the upstream tip. It never supplies a chain fact.
 
-The Explorer opens its canonical secondary at startup and never waits for view work to serve: its refresh task attaches the view store once the materializer has recorded the store's manifest, and retries every five seconds while it cannot admit one. Views built after the Explorer started therefore attach without a restart. The canonical secondary is opened only at startup, so an Explorer started while the canonical primary is still constructing must be restarted after the primary reaches `READY` to advertise canonical-backed capabilities. A view store whose recorded views differ from the bundled set is refused with `materialized_view_store_refused`, and the Explorer keeps serving its canonical methods until rebuilt views appear. Rebuild the views on a fresh path as [Add the Explorer](../runbooks/deploying-on-a-vm.md#add-the-explorer) describes. A store attaches once per process: replacing an attached store needs a restart, which the rebuild procedure includes.
+The Explorer opens its canonical secondary at startup and never waits for view work to serve: its refresh task attaches the view store once the materializer has recorded the store's manifest, and retries every five seconds while it cannot admit one. Views built after the Explorer started therefore attach without a restart. The canonical secondary is opened only at startup, so an Explorer started while the canonical primary is still constructing must be restarted after the primary reaches `READY` to advertise canonical-backed capabilities. A view store whose recorded views differ from the bundled set is refused with `materialized_view_store_refused`, and the Explorer keeps serving its canonical methods until rebuilt views appear. After a generation switch, the Explorer detaches the old secondary during catch-up and opens the selected generation on its next refresh. Requests spanning the switch retry. See [Add the Explorer](../runbooks/deploying-on-a-vm.md#add-the-explorer) for recovery from a terminal replay stop.
+
+During a scoped repair, `ServerInfo` lists only readable view identities and withholds each capability that needs a pending view. A method that needs the view returns `UNAVAILABLE` with reason `SERVICE_NOT_READY` and cause `derived_store_rebuilding` until the reader observes the final repair page. The [refusal](../reference/readiness.md#explorer) identifies `store=view:<consumer>` and reports replay progress when available. For example, a block-summary repair withdraws `BlockDetail` and `BlockSummariesInRange` while `ChainReorgHistory` can still serve recorded incidents.
 
 ## Query families
 
@@ -88,6 +90,13 @@ In the table, "canonical" means the canonical secondary store, "views" means the
 | `DisplacedBlockHistory`, `DisplacedBlockDetail` | Archived non-canonical blocks displaced by reorgs and their current canonical counterparts | Canonical. History pages up to 4,096 blocks |
 | `MigrationOverview`, `MigrationCohorts`, `MigrationDenominations` | Orchard-to-Ironwood migration totals, cohorts by shared anchor, and amount bins | Views and wallet. Cohort and denomination ranges up to 4,096 blocks |
 | `OverviewSnapshot` | One dashboard bundle: tip time, mempool, fee summary, recent blocks, and recent transactions, anchored on one tip. Value pools are absent with `zinder-query` | Views and wallet |
+
+## Event coverage
+
+Check `freshness.unavailable` for `UNAVAILABLE_NOT_INDEXED` before treating event history as complete. A rebuild can recover only retained events. The entries describe missing history even when some rows are present.
+
+- On `ChainReorgHistory`, the `events` entry names the first continuously covered chain event sequence, or reports that no coverage exists yet. The warning also appears on empty pages.
+- On a populated `MempoolEventCounts` window that starts before coverage, the entries for `added_count`, `mined_count`, and `invalidated_count` give the first covered source timestamp in Unix milliseconds. `OverviewSnapshot` reports the same gap under `mempool_events`. Without indexed events, the [existing absence behavior](#methods-that-return-no-data) applies.
 
 ## Transaction detail
 
