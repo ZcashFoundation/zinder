@@ -1164,9 +1164,8 @@ pub trait ChainIndex: Send + Sync + 'static {
     ///   pin, the indexer still reports a pending transaction as
     ///   [`TxStatus::InMempool`] and returns this error only when the mempool
     ///   missed too.
-    /// - [`IndexerError::TransactionAbsenceUnverified`]: the server answered
-    ///   `NOT_FOUND` without the typed absence signal or history floor metadata,
-    ///   so the lookup result is ambiguous.
+    /// - [`IndexerError::RemoteFailure`] with [`crate::ErrorReason::ArtifactCorrupt`]
+    ///   when the writer's mempool miss lacks a valid absence proof.
     /// - [`IndexerError::ChainEpochPinUnavailable`]: the pinned epoch is not
     ///   served or, without a pin, the writer's mempool view has not yet caught
     ///   up with the writer's chain epoch. Retry the lookup.

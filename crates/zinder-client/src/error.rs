@@ -267,18 +267,6 @@ pub enum IndexerError {
         first_available_height: BlockHeight,
     },
 
-    /// The server answered a transaction lookup with `NOT_FOUND` without typed
-    /// transaction-absence or history-floor metadata, so the answer may be a
-    /// storage, mempool, or history failure rather than a proven absence.
-    ///
-    /// Treat the transaction's status as unknown and inspect the indexer or
-    /// upstream store before assuming the transaction is absent.
-    #[error("transaction absence is unverified: {message}")]
-    TransactionAbsenceUnverified {
-        /// Human-readable gRPC status message.
-        message: String,
-    },
-
     /// Requested data is not indexed in the visible chain.
     #[error("{resource} was not found")]
     NotFound {
@@ -498,7 +486,6 @@ impl IndexerError {
             | Self::CompactBlockSyncSettlementPending { .. }
             | Self::CompactBlockSyncTargetNotVisible { .. }
             | Self::NotFound { .. }
-            | Self::TransactionAbsenceUnverified { .. }
             | Self::InvalidRequest { .. }
             | Self::FailedPrecondition { .. }
             | Self::DataLoss { .. }
@@ -544,7 +531,6 @@ impl IndexerError {
             Self::ReorgWindowExceeded { .. }
             | Self::CompactBlockSyncBasisChanged { .. }
             | Self::CanonicalHistoryUnavailable { .. }
-            | Self::TransactionAbsenceUnverified { .. }
             | Self::FailedPrecondition { .. }
             | Self::DataLoss { .. }
             | Self::NetworkMismatch { .. } => RetryPolicy::OperatorActionRequired,
@@ -625,7 +611,6 @@ impl IndexerError {
             | Self::ChainEventCursorExpired { .. }
             | Self::ReorgWindowExceeded { .. }
             | Self::CanonicalHistoryUnavailable { .. }
-            | Self::TransactionAbsenceUnverified { .. }
             | Self::NotFound { .. }
             | Self::ArtifactUnavailable { .. }
             | Self::InvalidRequest { .. }

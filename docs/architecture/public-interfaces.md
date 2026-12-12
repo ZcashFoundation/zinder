@@ -225,9 +225,11 @@ listener's address source.
   `MAX_OUTPOINTS_PER_SPEND_STATUS_REQUEST` (1,024) into requests pinned to one
   epoch.
 - `NotFound` from `ChainIndex::transaction_by_id` or a spend-status read is a
-  proven absence. When the server cannot prove an absence, the client returns
-  `IndexerError::TransactionAbsenceUnverified` or
-  `IndexerError::CanonicalHistoryUnavailable` instead.
+  proven absence. Incomplete canonical history returns
+  `IndexerError::CanonicalHistoryUnavailable`. If the writer reports a mempool
+  miss without a valid absence proof, the query server returns `DATA_LOSS`.
+  The client exposes it as `IndexerError::RemoteFailure` with
+  `ErrorReason::ArtifactCorrupt`.
   [Wallet data plane](wallet-data-plane.md) describes both reads.
 
 Inside Zinder, the serving runtimes read through `WalletServingQuery` and an

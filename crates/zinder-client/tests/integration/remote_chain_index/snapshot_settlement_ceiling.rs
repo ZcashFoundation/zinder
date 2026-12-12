@@ -25,6 +25,7 @@ use tonic::{
 use zinder_client::{
     BlockHeight, BlockId, ChainEpoch, ChainEpochId, ChainIndex as _, CompactPool,
     CompactRangeQuery, IndexStream, IndexerError, Network, RemoteChainIndex, RemoteOpenOptions,
+    RetryPolicy,
 };
 use zinder_core::wire::encode_rpc_block_hash_hex;
 use zinder_proto::{
@@ -132,16 +133,27 @@ impl Service<http::Request<Body>> for SameTipReplica {
                         .await
                 }
                 "/zinder.v1.wallet.WalletQuery/CompactNullifiersInRange" => {
+                    use wallet::compact_nullifiers_in_range_chunk::Body as NullifierBody;
                     let header = wallet::CompactNullifiersInRangeChunk {
-                        body: Some(wallet::compact_nullifiers_in_range_chunk::Body::Header(
-                            chain_view(endpoint.replica),
-                        )),
+                        body: Some(NullifierBody::Header(chain_view(endpoint.replica))),
                     };
+                    let block = wallet::CompactNullifiersInRangeChunk {
+                        body: Some(NullifierBody::Block(wallet::CompactBlockNullifiers {
+                            height: SNAPSHOT_SETTLED - 5,
+                            block_hash: "ab".repeat(32),
+                            previous_block_hash: "cd".repeat(32),
+                            ..Default::default()
+                        })),
+                    };
+                    let revoked = zinder_proto::status_for_reason(
+                        zinder_proto::v1::ops::ErrorReason::ChainEpochPinUnavailable,
+                        "serving pair revoked",
+                    );
                     tonic::server::Grpc::new(tonic_prost::ProstCodec::<
                         wallet::CompactNullifiersInRangeChunk,
                         wallet::CompactNullifiersInRangeRequest,
                     >::default())
-                    .server_streaming(InterruptedAfter(header), request)
+                    .server_streaming(InterruptedAfter(vec![header, block], revoked), request)
                     .await
                 }
                 _ => {
@@ -154,7 +166,13 @@ impl Service<http::Request<Body>> for SameTipReplica {
                         wallet::CompactBlocksInRangeChunk,
                         wallet::CompactBlocksInRangeRequest,
                     >::default())
-                    .server_streaming(InterruptedAfter(header), request)
+                    .server_streaming(
+                        InterruptedAfter(
+                            vec![header],
+                            Status::unavailable("connection reset by peer"),
+                        ),
+                        request,
+                    )
                     .await
                 }
             })
@@ -177,8 +195,7 @@ impl UnaryService<wallet::VisibleTipBlockRequest> for SameTipReplica {
     }
 }
 
-/// Stream that sends one header and then drops, as a lost connection does.
-struct InterruptedAfter<Chunk>(Chunk);
+struct InterruptedAfter<Chunk>(Vec<Chunk>, Status);
 
 type InterruptedChunks<Chunk> =
     futures_util::stream::Iter<std::vec::IntoIter<std::result::Result<Chunk, Status>>>;
@@ -192,10 +209,9 @@ where
     type Future = Ready<std::result::Result<Response<Self::ResponseStream>, Status>>;
 
     fn call(&mut self, _: Request<Req>) -> Self::Future {
-        ready(Ok(Response::new(futures_util::stream::iter(vec![
-            Ok(self.0.clone()),
-            Err(Status::unavailable("connection reset by peer")),
-        ]))))
+        let mut chunks: Vec<_> = self.0.iter().cloned().map(Ok).collect();
+        chunks.push(Err(self.1.clone()));
+        ready(Ok(Response::new(futures_util::stream::iter(chunks))))
     }
 }
 
@@ -249,5 +265,37 @@ async fn interrupted_snapshot_ranges_never_report_a_cutoff_above_the_snapshot() 
     for (method, cutoff) in cutoffs {
         assert_eq!(cutoff, expected, "{method}");
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn revoked_nullifier_stream_recovers_at_the_header_cutoff_after_partial_delivery()
+-> Result<()> {
+    let (index, _) = SameTipReplica::spawn().await?;
+    let replica = epoch_settled_at(REPLICA_SETTLED)?;
+    let start = BlockHeight::new(SNAPSHOT_SETTLED - 5);
+    let mut stream = index
+        .scan_compact_nullifiers(CompactRangeQuery {
+            pools: vec![CompactPool::Sapling],
+            ..CompactRangeQuery::new(start, BlockHeight::new(VISIBLE_TIP))
+        })
+        .await?;
+    let block = stream.next().await.ok_or_eyre("missing first block")??;
+    assert_eq!(block.height, start);
+    let error = stream
+        .next()
+        .await
+        .ok_or_eyre("missing revocation")?
+        .err()
+        .ok_or_eyre("expected revocation")?;
+    assert_eq!(error.retry_policy(), RetryPolicy::RefreshChainEpoch);
+    assert_eq!(
+        error.compact_range_settled_tip(),
+        Some(BlockId::new(
+            replica.settled_tip_height,
+            replica.settled_tip_hash
+        ))
+    );
+    assert!(stream.next().await.is_none());
     Ok(())
 }
