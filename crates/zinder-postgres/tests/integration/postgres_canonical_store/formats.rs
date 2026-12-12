@@ -10,6 +10,12 @@ use zinder_testkit::formats;
 use super::*;
 
 fn pg_dump(env: &PostgresTestEnv, mode: &[&str]) -> Result<String> {
+    // Give every dump a non-UTC default so losing the libpq session override
+    // changes the timestamp fixture even on a UTC host.
+    let dump_env = [
+        ("PGOPTIONS", "-c timezone=America/Los_Angeles"),
+        ("PGTZ", "UTC"),
+    ];
     let config = env
         .write_url
         .expose_secret()
@@ -17,14 +23,18 @@ fn pg_dump(env: &PostgresTestEnv, mode: &[&str]) -> Result<String> {
     let mut command = if let Some(id) = std::env::var_os("ZINDER_TEST_POSTGRES_CONTAINER") {
         // Use the server image's pinned pg_dump over its local socket.
         let mut docker = Command::new("docker");
-        docker.arg("exec").arg(id).arg("pg_dump");
+        docker.arg("exec");
+        for (key, setting) in dump_env {
+            docker.arg("--env").arg(format!("{key}={setting}"));
+        }
+        docker.arg(id).arg("pg_dump");
         docker
     } else {
         let [Host::Tcp(host)] = config.get_hosts() else {
             return Err(eyre!("postgres: expected a direct test database URL"));
         };
         let mut local = Command::new("pg_dump");
-        local.env("PGHOST", host).env(
+        local.envs(dump_env).env("PGHOST", host).env(
             "PGPORT",
             config.get_ports().first().unwrap_or(&5432).to_string(),
         );
@@ -365,6 +375,10 @@ async fn golden_format_postgres_migrations_and_regtest_rows() -> Result<()> {
         UPDATE {schema}.schema_migrations SET applied_at = 'epoch';
     ")).await?;
     let rows = pg_dump(&fresh, &["--data-only", "--column-inserts"])?;
+    ensure!(
+        rows.contains("'1970-01-01 00:00:00+00'"),
+        "postgres: pg_dump must render epoch timestamps in UTC"
+    );
     let seed = formats::vector("postgres", version, "postgres-rows.sql", rows.as_bytes())?;
 
     let restored = PostgresTestEnv::empty("restored").await?;

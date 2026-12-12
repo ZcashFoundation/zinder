@@ -153,6 +153,8 @@ restored segment catalog references. After reapplying migrations, it reads
 compact blocks, raw blocks, and transactions from both settled history and
 the live tail. It also checks the displaced summary and detail, commitment
 roots, and mempool transaction and event.
+Both local and container dumps set the session time zone to UTC. The test
+uses a non-UTC default to catch changes to timestamp output.
 The comparison excludes dump comments, random restriction tokens, owners,
 and grants. The lock covers the original SQL, including grants.
 
