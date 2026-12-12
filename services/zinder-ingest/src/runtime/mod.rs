@@ -250,7 +250,7 @@ async fn run_probe(
     let command_config = config::load_ingest_config(config_path, overrides)?;
     let runtime_config = command_config.runtime_config;
     if let Some(pool) = postgres_writer_pool(&runtime_config) {
-        zinder_postgres::check_runtime_role(pool)
+        zinder_postgres::check_runtime_role(pool, zinder_postgres::PostgresRuntimeRole::Writer)
             .await
             .map_err(crate::CanonicalWriterError::from)?;
     }
@@ -358,7 +358,10 @@ async fn execute_ingest(
 ) -> Result<(), IngestConfigError> {
     if let Some(pool) = postgres_writer_pool(&command_config.runtime_config) {
         let Some(admission) = termination
-            .run_until_cancelled(zinder_postgres::wait_for_runtime_role(&pool))
+            .run_until_cancelled(zinder_postgres::wait_for_runtime_role(
+                &pool,
+                zinder_postgres::PostgresRuntimeRole::Writer,
+            ))
             .await
         else {
             shutdown_ops_endpoint(ops_handle).await?;

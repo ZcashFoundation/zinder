@@ -60,6 +60,10 @@ across the cluster, so use them only within one trust boundary.
    `zinder migrate plan`, `zinder migrate apply`, then `zinder migrate verify`.
    If the connection drops, run `apply` again. A non-empty schema without
    the ledger requires a fresh build.
+   Migration 1 removes the owner's default grants to `PUBLIC`, `zinder_reader`,
+   and `zinder_writer` on this schema, its tables, and its sequences before
+   granting the two groups their runtime access. It leaves the owner's
+   default privileges for future objects unchanged.
 2. As database administrator, restrict object creation and grant each login
    its group. Replace the database and login names in this example.
    Revoking temporary objects from `PUBLIC` affects all users of the database.
@@ -81,6 +85,11 @@ across the cluster, so use them only within one trust boundary.
    Remove memberships with `ADMIN OPTION` because they let the login grant
    itself access again. Check membership in owner roles even with
    `INHERIT FALSE`. Revoking `CREATE` alone leaves ownership rights intact.
+   Readers need only `SELECT` on the tables. Only the migration owner can
+   change the ledger or the schema version, compatibility floor, store
+   identity, and migration journal. If startup reports excess data grants,
+   check the URL, then revoke any extra grants to the login, its groups,
+   and `PUBLIC`. Repeating `apply` on a current database leaves grants intact.
    Keep a database backup and matching segment objects for rollback.
    [Migration commands](../reference/configuration.md#storage-migrations)
    describe the checks.

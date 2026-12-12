@@ -303,43 +303,44 @@ pub async fn migration_status(
     })
 }
 
-/// Refuses runtime credentials with object creation or ownership rights.
-///
-/// A startup role can be reset. Check the login, the current role, and every
-/// role the login can assume, including memberships without inherited privileges.
-pub async fn check_runtime_role(config: PostgresPoolConfig) -> Result<(), PostgresStoreError> {
+/// Maximum privileges for a runtime connection, independent of the login's role names.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PostgresRuntimeRole {
+    /// Serving processes may read canonical data and the migration ledger.
+    Reader,
+    /// Ingest may also change canonical data and reset incomplete construction.
+    Writer,
+}
+
+/// Refuses credentials that can administer the database or exceed the runtime's data grants.
+pub async fn check_runtime_role(
+    config: PostgresPoolConfig,
+    role: PostgresRuntimeRole,
+) -> Result<(), PostgresStoreError> {
     let pool = PostgresClientPool::new_async(config).await?;
     let rows = pool
         .read_typed(
             "checking runtime privileges",
-            "SELECT EXISTS (
-                 SELECT FROM pg_roles r
-                 WHERE (r.rolname IN (session_user, current_user)
-                        OR pg_has_role(session_user, r.oid, 'SET'))
-                   AND (r.rolcreatedb OR r.rolcreaterole OR r.rolsuper
-                        OR EXISTS (SELECT FROM pg_auth_members m
-                                   WHERE m.member = r.oid AND m.admin_option)
-                        OR has_database_privilege(r.oid, current_database(), 'CREATE,TEMP')
-                        OR EXISTS (SELECT FROM pg_namespace n
-                                   WHERE has_schema_privilege(r.oid, n.oid, 'CREATE'))
-                        OR EXISTS (SELECT FROM pg_database d
-                                   WHERE d.datname = current_database()
-                                     AND pg_has_role(r.oid, d.datdba, 'MEMBER'))
-                        OR EXISTS (SELECT FROM pg_namespace n
-                                   WHERE (n.oid = to_regnamespace($1)
-                                          OR (n.nspname NOT IN ('pg_catalog', 'information_schema')
-                                              AND NOT starts_with(n.nspname, 'pg_toast')))
-                                     AND pg_has_role(r.oid, n.nspowner, 'MEMBER'))
-                        OR EXISTS (SELECT FROM pg_class c
-                                   WHERE c.relnamespace = to_regnamespace($1)
-                                     AND pg_has_role(r.oid, c.relowner, 'MEMBER')))
-             )",
-            &[(&pool.schema_name(), Type::TEXT)],
+            include_str!("runtime_privileges.sql"),
+            &[
+                (&pool.schema_name(), Type::TEXT),
+                (&(role == PostgresRuntimeRole::Writer), Type::BOOL),
+                (&REQUIRED_TABLES, Type::TEXT_ARRAY),
+                (
+                    &crate::writer::CONSTRUCTION_RESET_TABLES.as_slice(),
+                    Type::TEXT_ARRAY,
+                ),
+            ],
         )
         .await?;
     if rows.first().is_none_or(|row| row.get::<_, bool>(0)) {
         return Err(PostgresStoreError::admission(
             "runtime role can create objects or assume ownership rights. Remove CREATE, TEMP, role administration, and membership in database, schema, or relation owner roles",
+        ));
+    }
+    if rows.first().is_none_or(|row| row.get::<_, bool>(1)) {
+        return Err(PostgresStoreError::admission(
+            "runtime role exceeds the permitted PostgreSQL data grants. Check the runtime URL and restore the migration grants",
         ));
     }
     Ok(())
@@ -349,9 +350,12 @@ pub async fn check_runtime_role(config: PostgresPoolConfig) -> Result<(), Postgr
 ///
 /// Drop the future on shutdown to interrupt an in-flight read or retry delay.
 /// One-shot probes can use [`check_runtime_role`] for a single bounded attempt.
-pub async fn wait_for_runtime_role(config: &PostgresPoolConfig) -> Result<(), PostgresStoreError> {
+pub async fn wait_for_runtime_role(
+    config: &PostgresPoolConfig,
+    role: PostgresRuntimeRole,
+) -> Result<(), PostgresStoreError> {
     loop {
-        match check_runtime_role(config.clone()).await {
+        match check_runtime_role(config.clone(), role).await {
             Err(error) if !error.is_fatal_for_reader() => {
                 tracing::warn!(
                     target: "zinder::postgres",

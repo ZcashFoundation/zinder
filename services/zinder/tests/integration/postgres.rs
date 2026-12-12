@@ -34,6 +34,40 @@ async fn direct_roles_refuse_privileged_runtime_connections() -> eyre::Result<()
     Ok(())
 }
 
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn reader_startup_refuses_a_writer_login_without_ddl_rights() -> eyre::Result<()> {
+    zinder_testkit::postgres::with_runtime_database(async |db| {
+        let migrated = zinder_command(&["migrate", "apply"])
+            .envs(postgres_test_base_env())
+            .env("ZINDER_STORAGE__POSTGRES__MIGRATE_URL", db.url.as_str())
+            .output()?;
+        assert!(migrated.status.success());
+        let writer = db.login("zinder_writer").await?;
+        for args in [["serve", "--readers-only"], ["run", "compat-lightwalletd"]] {
+            let mut command = zinder_command(&args);
+            command
+                .envs(postgres_test_base_env())
+                .env("ZINDER_DEPLOYMENT__PROFILE", "light-wallet")
+                .env("ZINDER_OPS__LISTEN_ADDR", "none")
+                .env("ZINDER_STORAGE__POSTGRES__READ_URL", writer.as_str());
+            let output = tokio::time::timeout(
+                Duration::from_secs(10),
+                tokio::process::Command::from(command)
+                    .kill_on_drop(true)
+                    .output(),
+            )
+            .await??;
+            assert!(!output.status.success());
+            let message = String::from_utf8(output.stderr)?;
+            assert!(!message.contains(writer.as_str()));
+            assert!(message.contains("data grants"), "{args:?}: {message}");
+        }
+        Ok(())
+    })
+    .await
+}
+
 #[test]
 #[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
 fn json_status_reports_a_populated_schema_without_a_ledger() -> eyre::Result<()> {
