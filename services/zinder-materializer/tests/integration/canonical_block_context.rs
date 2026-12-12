@@ -31,14 +31,15 @@ use zinder_ingest::{
 use zinder_materialized_views::{
     BLOCK_SUMMARY_COLUMN_FAMILY, BLOCK_SUMMARY_SCHEMA, BlockCommitContext, BlockKeyedConsumer,
     BlockSummaryConsumer, COMMITMENT_ROOT_SEARCH_SCHEMA,
-    CONVENTIONAL_FEE_DISTRIBUTION_CONSUMER_NAME, ChainEventDispatchInputs,
-    CommitmentRootSearchConsumer, ConventionalFeeDistributionBackfillCoverage,
-    ConventionalFeeDistributionConsumer, MaterializedViewConsumerSchema, MaterializedViewRead,
-    MaterializedViewStore, MaterializedViewStoreOptions, RECENT_TRANSACTIONS_COLUMN_FAMILY,
-    RECENT_TRANSACTIONS_SCHEMA, RecentTransactionsConsumer,
-    TRANSACTION_COMPONENT_SUMMARY_CONSUMER_NAME, TRANSPARENT_ADDRESS_RANKING_SCHEMA,
-    TRANSPARENT_OUTPOINT_SPEND_SCHEMA, TransactionComponentBackfillCoverage,
-    TransactionComponentSummaryConsumer, TransparentAddressRankingConsumer,
+    CONVENTIONAL_FEE_DISTRIBUTION_CONSUMER_NAME, ChainEventDispatchConsumers,
+    ChainEventDispatchInputs, ChainEventWriteProgress, CommitmentRootSearchConsumer,
+    ConventionalFeeDistributionBackfillCoverage, ConventionalFeeDistributionConsumer,
+    MaterializedViewConsumerSchema, MaterializedViewRead, MaterializedViewStore,
+    MaterializedViewStoreOptions, RECENT_TRANSACTIONS_COLUMN_FAMILY, RECENT_TRANSACTIONS_SCHEMA,
+    RecentTransactionsConsumer, TRANSACTION_COMPONENT_SUMMARY_CONSUMER_NAME,
+    TRANSPARENT_ADDRESS_RANKING_SCHEMA, TRANSPARENT_OUTPOINT_SPEND_SCHEMA,
+    TransactionComponentBackfillCoverage, TransactionComponentSummaryConsumer,
+    TransparentAddressRankingConsumer, TransparentOutpointSpendConsumer,
     bundled_materialized_view_consumer_definitions,
 };
 use zinder_materializer::{
@@ -504,6 +505,15 @@ fn write_partial_view_batch(
     partial: &MaterializedViewStore,
     consumers: &mut [&mut dyn BlockKeyedConsumer],
 ) -> Result<CanonicalEventCursor, Box<dyn Error>> {
+    write_partial_view(canonical, partial, consumers, None)
+}
+
+fn write_partial_view(
+    canonical: &RocksDbCanonicalSecondary,
+    partial: &MaterializedViewStore,
+    consumers: &mut [&mut dyn BlockKeyedConsumer],
+    page: Option<ChainEventWriteProgress<'_>>,
+) -> Result<CanonicalEventCursor, Box<dyn Error>> {
     let epoch = canonical.chain_epoch()?;
     let sequence = canonical.event_fence().chain_event_sequence();
     let cursor = CanonicalEventCursor::at(sequence)?;
@@ -511,23 +521,108 @@ fn write_partial_view_batch(
     let contexts =
         CanonicalBlockContextReader::new(canonical, &sample_regtest_upgrade_activations())
             .read_block_commit_contexts(block_range)?;
-    partial.write_chain_event(
-        consumers,
-        ChainEventDispatchInputs {
-            chain_epoch: epoch,
-            chain_event: &ChainEvent::ChainCommitted {
-                committed: ChainEpochCommitted {
-                    chain_epoch: epoch,
-                    block_range,
-                },
+    let inputs = ChainEventDispatchInputs {
+        chain_epoch: epoch,
+        chain_event: &ChainEvent::ChainCommitted {
+            committed: ChainEpochCommitted {
+                chain_epoch: epoch,
+                block_range,
             },
-            chain_cursor: &cursor.as_bytes(),
-            event_sequence: sequence,
-            settled_tip_height: epoch.settled_tip_height,
         },
-        &contexts,
-    )?;
+        chain_cursor: &cursor.as_bytes(),
+        event_sequence: sequence,
+        settled_tip_height: epoch.settled_tip_height,
+    };
+    if let Some(page) = page {
+        partial.write_chain_event_page(
+            ChainEventDispatchConsumers {
+                block_consumers: consumers,
+                event_consumers: &mut [],
+            },
+            inputs,
+            &contexts,
+            page,
+        )?;
+    } else {
+        partial.write_chain_event(consumers, inputs, &contexts)?;
+    }
     Ok(cursor)
+}
+
+#[tokio::test]
+async fn block_summary_repair_replays_a_healthy_view_behind_the_shared_head()
+-> Result<(), Box<dyn Error>> {
+    let mut harness = CanonicalHarness::forkable(coinbase_chain()?).await?;
+    let directory = TempDir::new()?;
+    let options = MaterializedViewStoreOptions {
+        consumers: &[
+            RECENT_TRANSACTIONS_SCHEMA,
+            TRANSPARENT_OUTPOINT_SPEND_SCHEMA,
+        ],
+        ..partial_view_options()
+    };
+    let partial = MaterializedViewStore::open(directory.path(), options)?;
+    let recent = RECENT_TRANSACTIONS_SCHEMA.name;
+    let earlier = write_partial_view_batch(
+        harness.secondary(),
+        &partial,
+        &mut [&mut RecentTransactionsConsumer::new()],
+    )?;
+    let earlier_tip = block_id(&harness.blocks, CHAIN_TIP_HEIGHT)?;
+    let retained = view_rows(&partial, RECENT_TRANSACTIONS_COLUMN_FAMILY)?;
+    assert_eq!(retained.len(), usize::try_from(CHAIN_TIP_HEIGHT)?);
+    harness
+        .reorg_to(chain_through(REPLACEMENT_TIP_HEIGHT, 0, &|_| {
+            Ok(Vec::new())
+        })?)
+        .await?;
+    assert_eq!(block_id(&harness.blocks, CHAIN_TIP_HEIGHT)?, earlier_tip);
+    let later = write_partial_view(
+        harness.secondary(),
+        &partial,
+        &mut [&mut TransparentOutpointSpendConsumer::new()],
+        Some(ChainEventWriteProgress::Complete),
+    )?;
+    let later_tip = block_id(&harness.blocks, REPLACEMENT_TIP_HEIGHT)?;
+    assert!(later.event_sequence() > earlier.event_sequence());
+    assert_eq!(partial.replay_head()?, Some(later_tip));
+    drop(partial);
+
+    let writer = MaterializedViewStore::repair_explorer_views(directory.path(), options)?;
+    assert_eq!(writer.replay_head()?, Some(earlier_tip));
+    assert!(writer.has_consumer(recent));
+    assert!(!writer.has_consumer(BLOCK_SUMMARY_SCHEMA.name));
+    assert_eq!(
+        writer.get_chain_event_cursor(recent)?,
+        Some(earlier.as_bytes().to_vec())
+    );
+    assert_eq!(
+        view_rows(&writer, RECENT_TRANSACTIONS_COLUMN_FAMILY)?,
+        retained
+    );
+    harness.tailer(&writer, "recovered")?.catch_up()?;
+    assert!(!writer.repair_pending());
+    assert!(writer.replay_stop()?.is_none());
+    assert_eq!(writer.replay_head()?, Some(later_tip));
+    for schema in [
+        BLOCK_SUMMARY_SCHEMA,
+        RECENT_TRANSACTIONS_SCHEMA,
+        TRANSPARENT_OUTPOINT_SPEND_SCHEMA,
+    ] {
+        assert_eq!(
+            writer.get_chain_event_cursor(schema.name)?,
+            Some(later.as_bytes().to_vec())
+        );
+    }
+    let (_clean_dir, clean) = view_store()?;
+    harness.tailer(&clean, "clean")?.catch_up()?;
+    for family in [
+        BLOCK_SUMMARY_COLUMN_FAMILY,
+        RECENT_TRANSACTIONS_COLUMN_FAMILY,
+    ] {
+        assert_eq!(view_rows(&writer, family)?, view_rows(&clean, family)?);
+    }
+    Ok(())
 }
 
 #[tokio::test]

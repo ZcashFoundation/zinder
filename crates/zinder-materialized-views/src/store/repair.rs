@@ -135,10 +135,21 @@ impl MaterializedViewStore {
         let chain = self.column_family(MaterializedViewStoreTable::ChainEventCursor)?;
         let mempool = self.column_family(MaterializedViewStoreTable::MempoolEventCursor)?;
         let mut batch = WriteBatch::default();
-        if self.replay_head()?.is_none()
-            && let Some(head) = self.recover_shared_head(&mut changed)?
+        // A partial page advances the head before its cursors. Leave its
+        // checkpoint and transition record together for the tailer to validate.
+        if self
+            .get(
+                MaterializedViewStoreTable::ConsumerMetadata,
+                CHAIN_EVENT_TRANSITION_KEY,
+            )?
+            .is_none()
         {
-            batch.put_cf(&metadata, SHARED_HEAD, encode_head(head.height, head.hash));
+            match self.recover_shared_head(&mut changed)? {
+                Some(head) => {
+                    batch.put_cf(&metadata, SHARED_HEAD, encode_head(head.height, head.hash));
+                }
+                None => batch.delete_cf(&metadata, SHARED_HEAD),
+            }
         }
         for schema in &changed {
             let name = schema.name;
@@ -174,8 +185,8 @@ impl MaterializedViewStore {
         self.validate_consumer_schemas()
     }
 
-    // The SDK's chunk writes can advance a subset of consumers without a
-    // shared page checkpoint. Never replay an earlier event over later rows.
+    // SDK page writes can advance the shared head for only a subset of views.
+    // Keep the earliest group in replay without applying its events over later rows.
     fn recover_shared_head(
         &self,
         changed: &mut Vec<MaterializedViewConsumerSchema>,
@@ -194,8 +205,9 @@ impl MaterializedViewStore {
                 .map(CanonicalEventCursor::event_sequence);
             positions.push((*schema, sequence));
         }
+        let recorded = self.replay_head()?;
         let Some(earliest) = positions.iter().map(|(_, sequence)| *sequence).min() else {
-            return Ok(None);
+            return Ok(recorded);
         };
         let mut head = None;
         for &(schema, sequence) in &positions {
@@ -209,6 +221,11 @@ impl MaterializedViewStore {
                 }
                 head = Some(tip);
             }
+        }
+        // A shared page can be the only tip evidence for consumers without
+        // their own checkpoints. It cannot attest an earlier cursor group.
+        if head.is_none() && positions.iter().all(|(_, sequence)| *sequence == earliest) {
+            head = recorded;
         }
         // A fresh view has neither a cursor nor a tip. An advanced cursor
         // without any corresponding tip cannot attest a replay position.
