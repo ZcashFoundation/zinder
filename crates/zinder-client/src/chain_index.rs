@@ -1203,8 +1203,7 @@ pub trait ChainIndex: Send + Sync + 'static {
     /// A remote index checks that the endpoint advertises
     /// [`Capability::TransactionStatus`](crate::Capability::TransactionStatus)
     /// first and otherwise returns [`IndexerError::FailedPrecondition`]
-    /// without sending the request, because an endpoint without it would
-    /// ignore the status-only selector and read the body. Pinned lookups also
+    /// without sending the request. Pinned lookups also
     /// require [`Capability::VisibleTipPin`](crate::Capability::VisibleTipPin)
     /// on every attempt. A mined answer
     /// that still carries transaction bytes fails with
