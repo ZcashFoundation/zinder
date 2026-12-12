@@ -60,7 +60,9 @@ fn missing_live_tail_replay_recovers_on_a_fresh_secondary() -> Result<(), Box<dy
         Some(Err(CanonicalStoreError::MissingLiveTailReplay { height: missing })) if missing == height
     ));
 
+    let capture = zinder_testkit::LogCapture::install_for_target("zinder::store");
     secondary.reopen_after_missing_live_tail(height)?;
+    assert_eq!(timed_admissions(&capture, "canonical_secondary"), 1);
     assert_eq!(secondary.event_fence(), store.event_fence());
     assert!(
         secondary
@@ -89,10 +91,12 @@ fn missing_live_tail_replay_fails_closed_when_a_reopen_cannot_admit_it()
         secondary.scan_canonical_replay_range(BlockHeightRange::inclusive(next, next)),
         Err(CanonicalStoreError::MissingLiveTailReplay { height: missing }) if missing == height
     ));
+    let capture = zinder_testkit::LogCapture::install_for_target("zinder::store");
     assert!(matches!(
         secondary.reopen_after_missing_live_tail(height),
         Err(CanonicalStoreError::MissingLiveTailReplay { height: missing }) if missing == height
     ));
+    assert_eq!(timed_admissions(&capture, "canonical_secondary"), 0);
     assert_eq!(secondary.event_fence(), fence);
     assert_eq!(store.event_fence(), fence);
     assert!(secondary.live_tail_cache().is_none());
@@ -1547,18 +1551,11 @@ fn a_writer_reopen_records_its_admission_only_after_revising_the_schedule()
     };
 
     let capture = zinder_testkit::LogCapture::install_for_target("zinder::store");
-    let timed = || {
-        capture
-            .events()
-            .into_iter()
-            .filter(|event| event.field("event") == Some("canonical_store_admission_timed"))
-            .count()
-    };
     let refused = open_writer(&historical)
         .err()
         .ok_or("a historical schedule change must be refused")?;
     assert!(refused.to_string().contains("at or below canonical tip"));
-    assert_eq!(timed(), 0);
+    assert_eq!(timed_admissions(&capture, "canonical_primary"), 0);
 
     let writer = open_writer(&extend_with_future_activation(admitted.activations())?)?;
     assert_eq!(
@@ -1567,7 +1564,7 @@ fn a_writer_reopen_records_its_admission_only_after_revising_the_schedule()
             .map(super::CanonicalActivationSchedule::revision),
         Some(admitted.revision() + 1)
     );
-    assert_eq!(timed(), 1);
+    assert_eq!(timed_admissions(&capture, "canonical_primary"), 1);
     Ok(())
 }
 
@@ -1605,6 +1602,18 @@ fn secondary_refuses_a_required_height_below_the_checkpointed_floor()
         } if required == requested && available == BlockHeight::new(2)
     ));
     Ok(())
+}
+
+/// Counts the timed canonical admissions `capture` logged for `store_role`.
+fn timed_admissions(capture: &zinder_testkit::LogCapture, store_role: &str) -> usize {
+    capture
+        .events()
+        .into_iter()
+        .filter(|event| {
+            event.field("event") == Some("canonical_store_admission_timed")
+                && event.field("store_role") == Some(store_role)
+        })
+        .count()
 }
 
 /// Opens a wallet secondary, returning the admission outcome separately from

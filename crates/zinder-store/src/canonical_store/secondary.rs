@@ -380,7 +380,7 @@ impl RocksDbCanonicalSecondary {
                 path: self.open_settings.secondary_path.clone(),
                 source,
             })?;
-        let (mut fresh, admission) = Self::open_ready_with_expectation(
+        let (mut fresh, mut admission) = Self::open_ready_with_expectation(
             self.primary_path(),
             directory.path(),
             &self.expectation,
@@ -396,6 +396,7 @@ impl RocksDbCanonicalSecondary {
                 "reopened secondary did not reach the READY fence observed during replay",
             ));
         }
+        admission.mark(AdmissionPhase::ReadyPublication);
         fresh
             .open_settings
             .secondary_path
