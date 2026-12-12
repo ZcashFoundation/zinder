@@ -505,12 +505,25 @@ impl RocksDbWalletBuildStore {
         }
         let removed = match rebuild {
             Some(reservation) => reservation.discard_staging(),
-            None => fs::remove_dir_all(&self.store_path),
+            None => Self::discard_initial_build(&self.store_path),
         };
         removed.map_err(|source| RocksDbWalletError::PathUnavailable {
             path: self.store_path,
             source,
         })
+    }
+
+    fn discard_initial_build(path: &Path) -> std::io::Result<()> {
+        // A restart can clear a partial initialization directory under the build
+        // lock. It must never try to admit a partially deleted BUILDING store.
+        let abandoned = crate::build::store_initialization_path(path);
+        let parent = path
+            .parent()
+            .ok_or_else(|| std::io::Error::other("wallet path has no parent"))?;
+        fs::rename(path, &abandoned)?;
+        fs::File::open(parent)?.sync_all()?;
+        crash_point("wallet_projection.build_store.after_discard_rename");
+        fs::remove_dir_all(abandoned)
     }
 
     fn open_building_control(
@@ -4638,17 +4651,18 @@ mod tests {
         let Some(child) = zinder_testkit::process_crash::crash_child() else {
             return Ok(());
         };
-        create_test_build_store(&child.store_path().join("wallet"))?;
-        Err("build-store creation returned without reaching its crash point".into())
+        create_test_build_store(&child.store_path().join("wallet"))?.discard_unpublished()?;
+        Err("build-store operation returned without reaching its crash point".into())
     }
 
     #[cfg(unix)]
     #[test]
-    fn interrupted_build_store_creation_leaves_the_wallet_path_absent_across_process_abort()
+    fn interrupted_build_store_creation_or_cleanup_leaves_the_wallet_path_absent()
     -> Result<(), Box<dyn std::error::Error>> {
         for crash_point in [
             "wallet_projection.build_store.after_initialization_directory",
             "wallet_projection.build_store.before_wallet_path_rename",
+            "wallet_projection.build_store.after_discard_rename",
         ] {
             let temporary = TempDir::new()?;
             let wallet_path = temporary.path().join("wallet");
@@ -4659,7 +4673,11 @@ mod tests {
             )?;
 
             assert!(!wallet_path.exists(), "{crash_point} exposed a wallet path");
-            assert!(crate::build::store_initialization_path(&wallet_path).is_dir());
+            let abandoned = crate::build::store_initialization_path(&wallet_path);
+            assert!(abandoned.is_dir());
+            if crash_point == "wallet_projection.build_store.after_discard_rename" {
+                fs::remove_file(abandoned.join("CURRENT"))?;
+            }
             assert!(matches!(
                 create_test_build_store(&wallet_path),
                 Err(RocksDbWalletError::PathNotFresh { .. })

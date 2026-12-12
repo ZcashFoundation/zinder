@@ -25,7 +25,9 @@ use crate::{
     DEFAULT_MATERIALIZED_VIEW_TAILER_POLL_INTERVAL, MaterializedViewReplayConfig,
     MaterializedViewTailer, MaterializerError, ReplayPrevoutCaches, SettledBackfillConfig,
     SettledBackfillContext, ViewBackfillGate, VolumeSpaceGuard,
-    materialized_view_replay::{fatal_canonical_refusal, prepare_view_store},
+    materialized_view_replay::{
+        fatal_canonical_refusal, prepare_view_store, publish_canonical_refusal,
+    },
     require_genesis_complete_history, seed_backfill_owned_consumer_cursors,
     spawn_conventional_fee_distribution_backfill_task,
     spawn_materialized_view_replay_budget_metrics_task, spawn_materialized_view_tailer_task,
@@ -379,12 +381,26 @@ async fn publish_rebuilt_views(
         }
         let store = views.clone();
         let canonical = Arc::clone(canonical);
+        let publication_gate = gate.clone();
         let retry = tokio::task::spawn_blocking(move || {
-            let guard = canonical.read();
+            // The writer can advance after a replay notification but before
+            // the tailer's next poll. Refresh and pin the fence through cutover.
+            let mut guard = canonical.write();
             if !guard.has_admitted_view() {
+                publication_gate.set_materialized_views_caught_up(false);
+                return Ok(Some(rebuild));
+            }
+            if let Err(error) = guard.try_catch_up() {
+                publish_canonical_refusal(&publication_gate, &error);
+                if fatal_canonical_refusal(&error) {
+                    return Err(error.into());
+                }
                 return Ok(Some(rebuild));
             }
             let outcome = store.try_publish_rebuild(rebuild, &guard.chain_epoch()?)?;
+            if outcome.is_some() {
+                publication_gate.set_materialized_views_caught_up(false);
+            }
             drop(guard);
             Ok::<_, MaterializerError>(outcome)
         })
@@ -394,7 +410,6 @@ async fn publish_rebuilt_views(
         })??;
         let Some(reservation) = retry else { break };
         rebuild = reservation;
-        gate.set_materialized_views_caught_up(false);
     }
     let composed = gate.readiness();
     publish_admitted(&composed.runtime_readiness(), &composed, views);
@@ -965,6 +980,24 @@ mod tests {
         Ok(())
     }
 
+    fn record_replay_tip(
+        store: &super::MaterializedViewStore,
+        canonical: &super::RwLock<super::RocksDbCanonicalSecondary>,
+    ) -> eyre::Result<()> {
+        let epoch = canonical.read().chain_epoch()?;
+        store.put_consumer_state(
+            zinder_materialized_views::TRANSPARENT_OUTPOINT_SPEND_CONSUMER_NAME,
+            zinder_materialized_views::MaterializedViewState {
+                chain_epoch_id: epoch.id,
+                tip_height: epoch.visible_tip_height,
+                tip_hash: epoch.visible_tip_hash,
+                revision: 1,
+                coverage: None,
+            },
+        )?;
+        Ok(())
+    }
+
     #[tokio::test]
     async fn incompatible_views_wait_for_replay_before_readers_switch()
     -> Result<(), Box<dyn std::error::Error>> {
@@ -987,18 +1020,9 @@ mod tests {
         ));
         let cancel = super::CancellationToken::new();
         super::publish_rebuilding(&gate.readiness());
-        let (_writer, canonical) = publication_source(temporary.path())?;
-        let epoch = canonical.read().chain_epoch()?;
-        store.put_consumer_state(
-            zinder_materialized_views::TRANSPARENT_OUTPOINT_SPEND_CONSUMER_NAME,
-            zinder_materialized_views::MaterializedViewState {
-                chain_epoch_id: epoch.id,
-                tip_height: epoch.visible_tip_height,
-                tip_hash: epoch.visible_tip_hash,
-                revision: 1,
-                coverage: None,
-            },
-        )?;
+        let (mut writer, canonical) = publication_source(temporary.path())?;
+        let notified = canonical.read().chain_epoch()?.id;
+        record_replay_tip(&store, &canonical)?;
         let publication = super::publish_rebuilt_views(rebuild, &store, &canonical, &gate, &cancel);
         tokio::pin!(publication);
         tokio::select! {
@@ -1007,6 +1031,22 @@ mod tests {
             () = tokio::task::yield_now() => {}
         }
         assert_eq!(DerivedStoreRebuild::active_path(&root)?, root);
+        gate.readiness().update_admission(|state| {
+            state.phase = Some(zinder_runtime::IngestPhase::FollowingTip);
+        });
+        gate.set_materialized_views_caught_up(true);
+        assert!(gate.is_open());
+        writer.append_live_block(
+            &zinder_testkit::ChainFixture::new(zinder_core::Network::ZcashRegtest).extend_blocks(3),
+        )?;
+        tokio::select! {
+            biased;
+            outcome = &mut publication => return Err(format!("published a stale replay notification: {outcome:?}").into()),
+            () = async { while gate.is_open() { tokio::task::yield_now().await; } } => {}
+        }
+        assert_eq!(DerivedStoreRebuild::active_path(&root)?, root);
+        assert_ne!(canonical.read().chain_epoch()?.id, notified);
+        record_replay_tip(&store, &canonical)?;
         gate.set_materialized_views_caught_up(true);
         publication.await?;
         assert!(gate.readiness().runtime_readiness().report().is_ready);

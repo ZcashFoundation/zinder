@@ -2249,17 +2249,22 @@ pub(crate) fn fatal_canonical_refusal(error: &CanonicalStoreError) -> bool {
 // An old generation can still match every view checkpoint. Keep backfills
 // closed until the secondary has admitted its replacement.
 fn publish_canonical_catchup(gate: &ViewBackfillGate, outcome: &Result<(), MaterializerError>) {
-    let cause = match outcome {
-        Err(MaterializerError::CanonicalStore(CanonicalStoreError::Header(refusal))) => {
-            (*refusal).into()
-        }
-        Err(MaterializerError::CanonicalStore(_)) => ReadinessCause::StorageUnavailable,
-        Ok(()) => ReadinessCause::Ready,
-        Err(_) => return,
-    };
-    if cause != ReadinessCause::Ready {
-        gate.set_materialized_views_caught_up(false);
+    match outcome {
+        Err(MaterializerError::CanonicalStore(error)) => publish_canonical_refusal(gate, error),
+        Ok(()) => gate
+            .readiness()
+            .publish_input(ReadinessInput::CanonicalCatchup, ReadinessCause::Ready),
+        Err(_) => {}
     }
+}
+
+pub(crate) fn publish_canonical_refusal(gate: &ViewBackfillGate, error: &CanonicalStoreError) {
+    let cause = if let CanonicalStoreError::Header(refusal) = error {
+        (*refusal).into()
+    } else {
+        ReadinessCause::StorageUnavailable
+    };
+    gate.set_materialized_views_caught_up(false);
     gate.readiness()
         .publish_input(ReadinessInput::CanonicalCatchup, cause);
 }

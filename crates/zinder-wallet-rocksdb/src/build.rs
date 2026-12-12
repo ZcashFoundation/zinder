@@ -859,8 +859,8 @@ fn wallet_sibling_path(wallet_path: &Path, suffix: &str) -> PathBuf {
     wallet_path.with_file_name(sibling_file_name)
 }
 
-/// Removes the staging and initialization siblings a crashed build left before
-/// its store reached the wallet path.
+/// Removes staging and initialization siblings after interrupted creation or
+/// cleanup of an unpublished build.
 ///
 /// The caller holds the path's [`WalletBuildLock`], so no live build owns them.
 /// Once the wallet path exists, its siblings are left to

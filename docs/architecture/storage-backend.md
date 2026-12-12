@@ -743,8 +743,13 @@ A gap requires a rebuild. The baseline has an empty RocksDB registry.
 The wallet and the materialized-view container each have a separate
 `<path>.active` pointer. On `REBUILD_REQUIRED`, the writer reserves the
 staging name under an exclusive lock and persists it across restarts. A
-projector discards an unpublished BUILDING wallet before repeating the
-build. During an external wallet rebuild, `zinder serve --readers-only`
+projector moves an unpublished `BUILDING` wallet out of the way before
+deleting its files. An initial build moves back to `<path>.initializing`.
+A staged replacement moves to `<staging-path>.discarding`. If deletion
+stops partway through, the next build finishes cleanup under the lock
+without opening the partial store.
+
+During an external wallet rebuild, `zinder serve --readers-only`
 reports `REBUILD_REQUIRED` and waits for the projector to publish READY.
 The materializer resumes view replay at its durable cursor. If the unpublished
 wallet or view container itself returns `REBUILD_REQUIRED` after an upgrade or
