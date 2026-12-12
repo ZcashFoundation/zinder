@@ -369,6 +369,18 @@ class FixtureTests(unittest.TestCase):
         for key in ('--ready', '--candidate'):
             self.assertIn(key, case['steps']['bootstrap']['command'])
 
+    def test_native_expiry_counts_only_wallet_query_requests(self):
+        counts = runpy.run_path(str(SCRIPTS / 'native-expiry.py'))['native_counts']
+        opener = Mock()
+        opener.open.return_value = io.BytesIO(
+            b'zinder_wallet_rpc_requests_total{surface="wallet-query",method="CompactBlocksInRange",'
+            b'grpc_code="ok",error_class="none"} 3\n'
+            b'zinder_wallet_rpc_requests_total{surface="lightwalletd",method="GetBlockRange",'
+            b'grpc_code="ok",error_class="none"} 7\n'
+        )
+        with patch.dict(counts.__globals__, build_opener=Mock(return_value=opener)):
+            self.assertEqual(counts('http://127.0.0.1:11108'), {('CompactBlocksInRange', 'ok', 'none'): 3})
+
     def test_native_expiry_selects_unified_serve_or_legacy_query_container(self):
         lookup = runpy.run_path(str(SCRIPTS / 'native-expiry.py'))['owned_query_container_id']
         project = self.root / 'project'

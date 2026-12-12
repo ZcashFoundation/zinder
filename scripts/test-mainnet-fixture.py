@@ -881,6 +881,22 @@ class StackConfig(Workspace):
                          {'directory': '/srv/fixture data/catalog', 'publisher_key': '/srv/fixture data/publisher.pub',
                           'require_fs_verity': True})
 
+    def test_stack_writes_node_settings_and_role_listeners(self):
+        done = self.stack('/srv/fixture/catalog')
+        self.assertEqual(done.returncode, 0, done.stderr)
+        directory = self.tmp / 'etc/zfx/fixture'
+        ingest = tomllib.loads((directory / 'ingest.toml').read_text())
+        self.assertEqual(ingest['ingest']['block_source'], 'json-rpc')
+        for filename, section, port in (('query.toml', 'wallet_query', 9102),
+                                        ('compat.toml', 'lightwalletd', 9067)):
+            with self.subTest(filename=filename):
+                config = tomllib.loads((directory / filename).read_text())
+                self.assertEqual(config['node']['auth']['cookie_path'], '/run/cookie')
+                self.assertEqual(config['node']['request_timeout_seconds'], 30)
+                self.assertEqual(config['node']['broadcast_timeout_seconds'], 7)
+                self.assertEqual(config[section]['listen_addr'], f'127.0.0.1:{port}')
+                self.assertNotIn('serving', config[section])
+
     def test_paths_that_need_escaping_are_refused(self):
         """Finding 8: a quote or backslash would break the TOML string."""
         for path in ('/srv/a"b', '/srv/a\\b'):
