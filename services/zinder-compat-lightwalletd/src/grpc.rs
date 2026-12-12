@@ -782,7 +782,7 @@ where
         Output: Send + 'static,
         Convert: FnOnce(ChainEpoch, Vec<CompactBlockArtifact>) -> Output + Send + 'static,
     {
-        if read.cancel.is_cancelled() {
+        if read.cancel.load(Ordering::Acquire) {
             return ChunkReadOutcome::unread(ChunkReadFailure::Failed(Status::cancelled(
                 "block-range stream cancelled",
             )));
@@ -821,7 +821,7 @@ where
             }
         };
         let cancel = read.cancel;
-        if cancel.is_cancelled() {
+        if cancel.load(Ordering::Acquire) {
             return ChunkReadOutcome {
                 read_duration,
                 converted: Err(ChunkReadFailure::Failed(Status::cancelled(
@@ -833,7 +833,7 @@ where
         // moves to the blocking pool, inside the caller's span.
         let span = tracing::Span::current();
         let converted = tokio::task::spawn_blocking(move || {
-            if cancel.is_cancelled() {
+            if cancel.load(Ordering::Acquire) {
                 return Err(ChunkReadFailure::Failed(Status::cancelled(
                     "block-range stream cancelled",
                 )));
