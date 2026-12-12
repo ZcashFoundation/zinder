@@ -51,6 +51,7 @@ mod spent_output_record;
 mod stalled_tree_state_verification;
 mod tree_state_replay;
 mod writer_freshness;
+mod writer_recovery;
 
 const CURSOR_AUTH_KEY: [u8; 32] = [0x42; 32];
 
