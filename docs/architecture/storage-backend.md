@@ -518,6 +518,14 @@ All generations in one process share one block cache per store. The configured
 `block_cache_bytes` therefore bounds the process, not each generation. Each
 generation keeps its own table cache and memtables.
 
+The canonical generations of one process also share one settled segment reader
+cache. Generations of one store admit the same immutable settled strides, so a
+new generation reads them through the readers earlier generations opened and
+authenticated, and a generation switch opens no reader. A generation that
+admits a rebuilt store, a store that replaced the directory at the same path,
+or strides that disagree with a reader the cache holds, starts a new cache,
+and older generations keep theirs until they close.
+
 Each secondary replays the primary's write-ahead log into its own memtables.
 It can release those memtables after catch-up sees that the primary has flushed
 their contents and any reads holding the old view finish. A secondary cannot

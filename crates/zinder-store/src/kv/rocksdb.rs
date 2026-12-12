@@ -15,7 +15,10 @@ use rust_rocksdb::{
 };
 
 use self::properties::{record_cache_entries, record_level_gauges};
-use crate::{RocksDbResourceBudget, RocksDbStatisticsLevel};
+use crate::{
+    RocksDbResourceBudget, RocksDbStatisticsLevel,
+    canonical_store::settled_segments::cache::SharedSettledSegmentReaders,
+};
 
 const DIRECT_IO_COMPACTION_READAHEAD_BYTES: usize = 2 * 1024 * 1024;
 const NON_PRIMARY_MAX_FILE_OPENING_THREADS: i32 = 1;
@@ -180,12 +183,16 @@ impl std::fmt::Debug for SharedBlockCache {
     }
 }
 
-/// The cache and cumulative statistics shared by secondary generations of one store.
+/// The caches and cumulative statistics shared by secondary generations of one store.
+///
+/// Canonical secondaries opened with these resources also share one settled
+/// segment reader cache.
 #[derive(Clone)]
 pub struct SharedSecondaryResources {
     budget: RocksDbResourceBudget,
     block_cache: SharedBlockCache,
     options: Arc<Options>,
+    settled_segment_readers: SharedSettledSegmentReaders,
 }
 
 impl SharedSecondaryResources {
@@ -198,6 +205,7 @@ impl SharedSecondaryResources {
             budget,
             block_cache,
             options: Arc::new(options),
+            settled_segment_readers: SharedSettledSegmentReaders::default(),
         }
     }
 
@@ -228,6 +236,7 @@ pub struct RocksDbOpenResources {
     budget: RocksDbResourceBudget,
     shared_block_cache: Option<SharedBlockCache>,
     secondary_options: Option<Arc<Options>>,
+    settled_segment_readers: Option<SharedSettledSegmentReaders>,
 }
 
 impl RocksDbOpenResources {
@@ -246,6 +255,7 @@ impl RocksDbOpenResources {
             budget,
             shared_block_cache: Some(block_cache.clone()),
             secondary_options: None,
+            settled_segment_readers: None,
         }
     }
 
@@ -253,6 +263,13 @@ impl RocksDbOpenResources {
     #[must_use]
     pub const fn budget(&self) -> RocksDbResourceBudget {
         self.budget
+    }
+
+    /// Returns the settled segment reader cache shared across secondary
+    /// generations, when these resources come from
+    /// [`SharedSecondaryResources`].
+    pub(crate) const fn settled_segment_readers(&self) -> Option<&SharedSettledSegmentReaders> {
+        self.settled_segment_readers.as_ref()
     }
 
     /// Validates the budget and, for a shared block cache, that the budget
@@ -286,6 +303,7 @@ impl From<&SharedSecondaryResources> for RocksDbOpenResources {
             budget: resources.budget,
             shared_block_cache: Some(resources.block_cache.clone()),
             secondary_options: Some(Arc::clone(&resources.options)),
+            settled_segment_readers: Some(resources.settled_segment_readers.clone()),
         }
     }
 }
@@ -296,6 +314,7 @@ impl From<RocksDbResourceBudget> for RocksDbOpenResources {
             budget,
             shared_block_cache: None,
             secondary_options: None,
+            settled_segment_readers: None,
         }
     }
 }
@@ -508,6 +527,7 @@ pub fn open_bounded_rocksdb(
         budget: rocksdb_resource_budget,
         shared_block_cache,
         secondary_options,
+        settled_segment_readers: _,
     } = resources.into();
     if matches!(
         role,

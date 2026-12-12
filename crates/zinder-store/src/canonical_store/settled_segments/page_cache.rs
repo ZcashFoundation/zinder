@@ -2,6 +2,8 @@
 
 use std::num::NonZeroU64;
 
+use zinder_core::BlockHeight;
+
 use crate::StoreRole;
 
 use super::{
@@ -15,6 +17,8 @@ use super::{
 pub(in crate::canonical_store) struct SettledSegmentPageCache {
     corpus_bytes: u64,
     memory_budget: Option<NonZeroU64>,
+    /// Last height of the strides `corpus_bytes` counts.
+    measured_through: Option<BlockHeight>,
 }
 
 impl SettledSegmentPageCache {
@@ -26,19 +30,32 @@ impl SettledSegmentPageCache {
         Ok(Self {
             corpus_bytes: corpus_bytes(root, entries)?,
             memory_budget,
+            measured_through: last_height(entries),
         })
     }
 
+    /// Counts the strides of `entries` past the ones already counted, so
+    /// readers sharing this corpus can each report the same growth.
     pub(super) fn with_new_entries(
         self,
         root: &VerifiedDir,
         entries: &[SettledSegmentIndexEntry],
     ) -> Result<Self, SettledSegmentsError> {
+        let unmeasured = entries.partition_point(|entry| {
+            self.measured_through
+                .is_some_and(|through| entry.end_block.height <= through)
+        });
+        let entries = &entries[unmeasured..];
         let added = corpus_bytes(root, entries)?;
         Ok(Self {
             corpus_bytes: add_bytes(self.corpus_bytes, added)?,
+            measured_through: last_height(entries).or(self.measured_through),
             ..self
         })
+    }
+
+    pub(super) const fn measured_through(self) -> Option<BlockHeight> {
+        self.measured_through
     }
 
     fn constrained_budget(self) -> Option<NonZeroU64> {
@@ -77,6 +94,10 @@ impl SettledSegmentPageCache {
     pub(super) fn constrained(self) -> bool {
         self.constrained_budget().is_some()
     }
+}
+
+fn last_height(entries: &[SettledSegmentIndexEntry]) -> Option<BlockHeight> {
+    entries.last().map(|entry| entry.end_block.height)
 }
 
 fn corpus_bytes(
@@ -137,6 +158,7 @@ fn scan_cache_is_constrained_only_when_the_corpus_exceeds_a_finite_budget() {
         let page_cache = SettledSegmentPageCache {
             corpus_bytes: 1024,
             memory_budget: budget,
+            measured_through: None,
         };
         assert_eq!(page_cache.constrained(), expected);
     }

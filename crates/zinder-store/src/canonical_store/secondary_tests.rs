@@ -4318,3 +4318,132 @@ fn unary_encoded_compact_block_reports_missing_retained_live_tail_row_as_unavail
     }
     Ok(())
 }
+
+fn open_boundary_generation(
+    primary: &Path,
+    secondary: &Path,
+    resources: impl Into<RocksDbOpenResources>,
+) -> Result<RocksDbCanonicalSecondary, Box<dyn std::error::Error>> {
+    Ok(
+        RocksDbCanonicalSecondary::open_ready_adopting_writer_schedule(
+            primary,
+            secondary,
+            Network::ZcashTestnet,
+            crate::CanonicalStoreRequirements::for_blob_retention(RawBlobRetention::None),
+            CanonicalReorgPolicy::new(8)?,
+            resources,
+        )?,
+    )
+}
+
+#[test]
+fn a_new_generation_reads_settled_blocks_through_its_predecessors_readers()
+-> Result<(), Box<dyn std::error::Error>> {
+    use super::settled_segments::layout::SettledSegmentKind::{Shielded, Supplement};
+    use crate::CompactBlockSpliceSelection;
+
+    let directory = TempDir::new()?;
+    let primary = directory.path().join("canonical");
+    let (store, _) = published_4096_boundary_store(&primary)?;
+    let shared = SharedSecondaryResources::new(RocksDbResourceBudget::for_local_tests());
+    let height = BlockHeight::new(2_048);
+    let selection = CompactBlockSpliceSelection::FULL_BLOCK;
+
+    let first = open_boundary_generation(&primary, &directory.path().join("gen-0"), &shared)?;
+    assert!(first.encoded_compact_block_at(height, selection)?.is_some());
+    let [entry] = first.sealed_segments.as_slice() else {
+        return Err("expected one sealed segment".into());
+    };
+    let cache = first
+        .segment_context()
+        .segment_cache
+        .ok_or("missing settled cache")?;
+    let shielded = cache.get_or_open_shielded(entry)?;
+    let supplement = cache
+        .get_or_open_supplement(entry)?
+        .ok_or("missing supplement reader")?;
+    let opens = (cache.open_count(Shielded), cache.open_count(Supplement));
+    let decodes = supplement.chunk_decodes();
+    assert!(decodes > 0, "the block must read a supplement chunk");
+
+    let second = open_boundary_generation(&primary, &directory.path().join("gen-1"), &shared)?;
+    let second_cache = second
+        .segment_context()
+        .segment_cache
+        .ok_or("missing settled cache")?;
+    assert!(std::ptr::eq(cache, second_cache));
+    assert!(
+        second
+            .encoded_compact_block_at(height, selection)?
+            .is_some()
+    );
+    assert_eq!(
+        (
+            second_cache.open_count(Shielded),
+            second_cache.open_count(Supplement)
+        ),
+        opens
+    );
+    assert!(std::sync::Arc::ptr_eq(
+        &shielded,
+        &second_cache.get_or_open_shielded(entry)?
+    ));
+    // The second generation's read found the chunk the first one decoded.
+    assert_eq!(supplement.chunk_decodes(), decodes);
+
+    // A secondary opened without shared resources authenticates its own readers.
+    let unshared = open_boundary_generation(
+        &primary,
+        &directory.path().join("unshared"),
+        RocksDbResourceBudget::for_local_tests(),
+    )?;
+    let own = unshared
+        .segment_context()
+        .segment_cache
+        .ok_or("missing settled cache")?;
+    assert!(!std::ptr::eq(cache, own));
+    assert!(
+        unshared
+            .encoded_compact_block_at(height, selection)?
+            .is_some()
+    );
+    let own_supplement = own
+        .get_or_open_supplement(entry)?
+        .ok_or("missing supplement reader")?;
+    assert!(!std::sync::Arc::ptr_eq(&supplement, &own_supplement));
+    assert_eq!(own_supplement.chunk_decodes(), decodes);
+    drop(store);
+    Ok(())
+}
+
+#[test]
+fn a_generation_over_a_rebuilt_store_does_not_read_through_the_old_readers()
+-> Result<(), Box<dyn std::error::Error>> {
+    use crate::CompactBlockSpliceSelection;
+
+    let directory = TempDir::new()?;
+    let primary = directory.path().join("canonical");
+    let (store, _) = published_4096_boundary_store(&primary)?;
+    let shared = SharedSecondaryResources::new(RocksDbResourceBudget::for_local_tests());
+    let height = BlockHeight::new(2_048);
+    let selection = CompactBlockSpliceSelection::FULL_BLOCK;
+    let old = open_boundary_generation(&primary, &directory.path().join("gen-0"), &shared)?;
+    assert!(old.encoded_compact_block_at(height, selection)?.is_some());
+    let old_cache = old
+        .segment_context()
+        .segment_cache
+        .ok_or("missing settled cache")?;
+
+    drop(store);
+    std::fs::remove_dir_all(&primary)?;
+    let (rebuilt, _) = published_4096_boundary_store(&primary)?;
+    let new = open_boundary_generation(&primary, &directory.path().join("gen-1"), &shared)?;
+    let new_cache = new
+        .segment_context()
+        .segment_cache
+        .ok_or("missing settled cache")?;
+    assert!(!std::ptr::eq(old_cache, new_cache));
+    assert!(new.encoded_compact_block_at(height, selection)?.is_some());
+    drop(rebuilt);
+    Ok(())
+}
