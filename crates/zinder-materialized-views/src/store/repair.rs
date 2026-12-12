@@ -1,5 +1,6 @@
 //! Explicit, writer-only repair of bundled views inside an admitted container.
 
+use super::VIEWS_HEADER;
 use super::{
     BUNDLED_CONSUMERS, CHAIN_EVENT_TRANSITION_KEY, ChainEventBatchProgress,
     ChainEventWriteProgress, ConsumerManifestEntry, ManifestAdmission,
@@ -20,14 +21,46 @@ use std::{
     path::Path,
 };
 use zinder_core::BlockId;
-use zinder_store::{MIGRATION_JOURNAL_KEY, StoreAdmissionError};
+use zinder_store::{MIGRATION_JOURNAL_KEY, StoreAdmissionError, StoreHeader};
 
 const REPAIR_V1: &[u8] = b"explorer_view_repair\x01";
 pub(super) const REPAIR_TRANSITION: &[u8] = b"\x00\x0arepair_transition";
 const SHARED_HEAD: &[u8] = b"\x00\x0bshared_head";
 
-pub(super) fn recognizes_journal(journal: &[u8]) -> bool {
-    journal.starts_with(REPAIR_V1)
+// This floor applies only to the unpublished repair state. A header-only
+// reader must refuse it even if it skips the migration journal.
+const REPAIR_FLOOR: u16 = 2;
+
+fn guarded_header(original: StoreHeader) -> StoreHeader {
+    StoreHeader {
+        schema_version: original.schema_version.max(REPAIR_FLOOR),
+        compat_floor: REPAIR_FLOOR,
+        ..original
+    }
+}
+
+fn decode_journal(journal: &[u8]) -> Option<(StoreHeader, &[u8])> {
+    let [sh, sl, fh, fl, names @ ..] = journal.strip_prefix(REPAIR_V1)? else {
+        return None;
+    };
+    let original = StoreHeader {
+        schema_version: u16::from_be_bytes([*sh, *sl]),
+        compat_floor: u16::from_be_bytes([*fh, *fl]),
+        ..VIEWS_HEADER
+    };
+    VIEWS_HEADER
+        .admit(
+            original.identity,
+            original.schema_version,
+            original.compat_floor,
+            false,
+        )
+        .ok()?;
+    Some((original, names))
+}
+
+pub(super) fn journal_header(journal: &[u8]) -> Option<StoreHeader> {
+    decode_journal(journal).map(|(original, _)| guarded_header(original))
 }
 
 impl MaterializedViewStore {
@@ -42,13 +75,16 @@ impl MaterializedViewStore {
     }
 
     pub(super) fn repair_locked_views(&self) -> Result<(), MaterializedViewStoreError> {
-        self.store_format_version()?;
+        let schema_version = self.store_format_version()?;
         let recorded = self.read_consumer_manifest()?;
         Self::reject_unknown_consumer_identities(&recorded)?;
         if Self::validate_declared_consumer_schemas(self.consumers, &recorded).is_ok() {
             return validate_column_family_identity(&self.db.cf_names(), self.consumers);
         }
-        self.refresh_repair_set()?;
+        let original = self.refresh_repair_set()?.unwrap_or(StoreHeader {
+            schema_version,
+            ..VIEWS_HEADER
+        });
         let changed = self
             .consumers
             .iter()
@@ -94,9 +130,10 @@ impl MaterializedViewStore {
         // same repair set after a crash between column-family operations.
         batch.delete_cf(&metadata, REPAIR_TRANSITION);
         if pending.is_empty() {
+            original.initialize(&mut batch);
             batch.delete(MIGRATION_JOURNAL_KEY);
         }
-        self.replace_changed_families(&recorded, &changed, &pending)?;
+        self.replace_changed_families(&recorded, &changed, &pending, original)?;
         super::crash_point("materialized_view.repair.before_commit");
         self.write_batch(&batch)?;
         super::crash_point("materialized_view.repair.after_commit");
@@ -175,6 +212,7 @@ impl MaterializedViewStore {
         recorded: &BTreeMap<String, ConsumerManifestEntry>,
         changed: &[MaterializedViewConsumerSchema],
         pending: &[&str],
+        original: StoreHeader,
     ) -> Result<(), MaterializedViewStoreError> {
         let mut replace = BTreeSet::new();
         for schema in changed {
@@ -207,9 +245,16 @@ impl MaterializedViewStore {
         // Fence readers that do not understand scoped repairs before the first
         // destructive change, even when normal replay uses an unsynced WAL.
         let mut journal = WriteBatch::default();
+        guarded_header(original).initialize(&mut journal);
         journal.put(
             MIGRATION_JOURNAL_KEY,
-            [REPAIR_V1, pending.join("\n").as_bytes()].concat(),
+            [
+                REPAIR_V1,
+                &original.schema_version.to_be_bytes(),
+                &original.compat_floor.to_be_bytes(),
+                pending.join("\n").as_bytes(),
+            ]
+            .concat(),
         );
         self.write_batch(&journal)?;
         self.flush_wal_to_disk()?;
@@ -241,19 +286,24 @@ impl MaterializedViewStore {
         validate_column_family_identity(&self.db.cf_names(), self.consumers)
     }
 
-    pub(super) fn refresh_repair_set(&self) -> Result<(), MaterializedViewStoreError> {
-        let journal = self.db.get(MIGRATION_JOURNAL_KEY).map_err(|source| {
-            MaterializedViewStoreError::Open {
+    fn repair_journal(&self) -> Result<Option<Vec<u8>>, MaterializedViewStoreError> {
+        self.db
+            .get(MIGRATION_JOURNAL_KEY)
+            .map_err(|source| MaterializedViewStoreError::Open {
                 path: self.storage_path.clone(),
                 source,
-            }
-        })?;
-        let bytes = match journal.as_deref() {
-            None => &[][..],
-            Some(bytes) => bytes
-                .strip_prefix(REPAIR_V1)
-                .ok_or(StoreAdmissionError::MigrationInProgress)?,
+            })
+    }
+
+    pub(super) fn refresh_repair_set(
+        &self,
+    ) -> Result<Option<StoreHeader>, MaterializedViewStoreError> {
+        let Some(journal) = self.repair_journal()? else {
+            self.pending.write().clear();
+            return Ok(None);
         };
+        let (original, bytes) =
+            decode_journal(&journal).ok_or(StoreAdmissionError::MigrationInProgress)?;
         let names = std::str::from_utf8(bytes)
             .map_err(|_| materialized_view_state_decode_error("invalid view repair set"))?;
         let pending = names
@@ -269,7 +319,7 @@ impl MaterializedViewStore {
             })
             .collect::<Result<Vec<_>, _>>()?;
         *self.pending.write() = pending;
-        Ok(())
+        Ok(Some(original))
     }
 
     /// Returns only the block consumers rebuilding from canonical history.
@@ -332,6 +382,12 @@ impl MaterializedViewStore {
         let metadata = self.column_family(MaterializedViewStoreTable::ConsumerMetadata)?;
         if self.repair {
             if matches!(page, ChainEventWriteProgress::Complete) {
+                let (original, _) = self
+                    .repair_journal()?
+                    .as_deref()
+                    .and_then(decode_journal)
+                    .ok_or(StoreAdmissionError::MigrationInProgress)?;
+                original.initialize(batch);
                 batch.delete(MIGRATION_JOURNAL_KEY);
             }
         } else if let (Some(height), Some(hash)) = (checkpoint.tip_height, checkpoint.tip_hash) {
@@ -366,7 +422,6 @@ fn follows_blocks(name: MaterializedViewConsumerName) -> bool {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
-    use crate::store::VIEWS_HEADER;
     use zinder_store::RocksDbResourceBudget;
     use zinder_testkit::process_crash;
 
@@ -439,6 +494,21 @@ mod tests {
             &families,
             options.rocksdb_resource_budget,
         )?;
+        let guarded = probe
+            .db
+            .get(zinder_store::STORE_HEADER_KEY)?
+            .ok_or_else(|| eyre::eyre!("missing repair header"))?;
+        let (identity, versions) = guarded.split_at(VIEWS_HEADER.identity.len());
+        let [sh, sl, fh, fl] = versions else {
+            return Err(eyre::eyre!("invalid repair header"));
+        };
+        let schema = u16::from_be_bytes([*sh, *sl]);
+        let floor = u16::from_be_bytes([*fh, *fl]);
+        assert_eq!((schema, floor), (2, 2));
+        assert_eq!(
+            VIEWS_HEADER.admit(identity, schema, floor, false),
+            Err(StoreAdmissionError::StoreNewerThanBinary)
+        );
         let previous =
             VIEWS_HEADER.admit_rocksdb(&probe.db, |source| MaterializedViewStoreError::Open {
                 path: root.to_owned(),
@@ -456,6 +526,64 @@ mod tests {
         assert!(writer.repair_pending());
         assert!(writer.has_consumer(crate::TRANSPARENT_OUTPOINT_SPEND_CONSUMER_NAME));
         assert!(!writer.has_consumer(crate::BLOCK_SUMMARY_CONSUMER_NAME));
+
+        let mut mismatch = WriteBatch::default();
+        VIEWS_HEADER.initialize(&mut mismatch);
+        writer.write_batch(&mismatch)?;
+        assert!(matches!(
+            writer.store_format_version(),
+            Err(MaterializedViewStoreError::Header(
+                StoreAdmissionError::MigrationInProgress
+            ))
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn repair_restores_the_original_header_only_with_the_completed_replay() -> eyre::Result<()> {
+        let options = MaterializedViewStoreOptions {
+            rocksdb_resource_budget: RocksDbResourceBudget::for_local_tests(),
+            ..Default::default()
+        };
+        for version in [1, 3] {
+            let dir = tempfile::tempdir()?;
+            seed_view_replacements(dir.path(), options)?;
+            let original = MaterializedViewStore::open(
+                dir.path(),
+                MaterializedViewStoreOptions {
+                    consumers: INTERRUPTED_VIEWS,
+                    ..options
+                },
+            )?;
+            let mut batch = WriteBatch::default();
+            zinder_store::StoreHeader {
+                schema_version: version,
+                ..VIEWS_HEADER
+            }
+            .initialize(&mut batch);
+            original.write_batch(&batch)?;
+            let before = original.db.get(zinder_store::STORE_HEADER_KEY)?;
+            drop(original);
+
+            let writer = MaterializedViewStore::repair_explorer_views(dir.path(), options)?;
+            let guarded = writer
+                .db
+                .get(zinder_store::STORE_HEADER_KEY)?
+                .ok_or_else(|| eyre::eyre!("missing guarded header"))?;
+            assert_eq!(
+                &guarded[VIEWS_HEADER.identity.len()..],
+                &[0, u8::try_from(version.max(2))?, 0, 2]
+            );
+            drop(writer);
+            let resumed = MaterializedViewStore::open_explorer_views(dir.path(), options)?;
+            let group = resumed
+                .rebuilding_views()
+                .ok_or_else(|| eyre::eyre!("missing repair"))?;
+            commit_final_page(&group)?;
+            assert_eq!(resumed.db.get(zinder_store::STORE_HEADER_KEY)?, before);
+            assert!(resumed.db.get(MIGRATION_JOURNAL_KEY)?.is_none());
+            assert_eq!(resumed.store_format_version()?, version);
+        }
         Ok(())
     }
 

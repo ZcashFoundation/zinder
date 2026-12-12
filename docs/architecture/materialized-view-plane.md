@@ -122,7 +122,7 @@ A primary decides that a path is fresh only while it holds the RocksDB lock, so 
 
 A fresh store records its complete manifest at creation. Ordinary opens require the exact names, versions, and column families. A recorded consumer outside the bundled set fails with `ConsumerNotDeclared`. The materializer handles a missing bundled entry or a mismatched declaration by taking the primary lock and checking the manifest again. It replaces only the affected column families, cursors, and coverage records. It refuses to remove families owned by a matching view or the container.
 
-Before replacing any column family, the materializer syncs a versioned list of pending block views in the container's `migration_journal`. A binary that does not recognize this repair returns `MIGRATION_IN_PROGRESS` even if the manifest already matches. A repair-aware reader can still serve matching views.
+Before replacing any column family, the materializer saves the original schema, compatibility floor, and pending block views in `migration_journal`. The same synced batch sets the temporary header's floor to 2 and its schema to at least 2. A reader that checks only the header refuses the incomplete store. A reader that checks the journal but cannot resume the repair returns `MIGRATION_IN_PROGRESS`. A repair-aware reader serves matching views only when the header and journal agree.
 
 Matching views stay in shared replay. If an older partial manifest lacks a shared checkpoint, the materializer resumes at the tip recorded by the remaining block views. It refuses conflicting checkpoints.
 
@@ -130,7 +130,7 @@ Changed block views replay canonical history separately, with their own durable 
 
 While a repair is pending, replay learns spent-output cache entries from resumed pages and reads misses from canonical storage. Switching groups discards the cache, so warming it from the first retained height on every pass could prevent progress after repeated pauses.
 
-The last page publishes the new cursors and removes the journal in one batch at the same canonical fence. Independently built views follow their registered snapshot or backfill paths.
+The last page publishes the new cursors, restores the original header, and removes the journal in one batch at the same canonical fence. An event-only repair restores the header with its manifest commit. Independently built views follow their registered snapshot or backfill paths.
 
 When the **container** returns `REBUILD_REQUIRED`, the materializer opens a sibling and replays canonical history. The replay checkpoint must match the admitted canonical epoch ID, tip height, and tip hash. A reorg can return to the same block in a later epoch. Before switching, the materializer refreshes its canonical secondary under an exclusive lock. It holds that lock while it compares the checkpoint with the refreshed epoch under the view write lock. If the writer advanced, replay must catch up again. A partial transition, pending repair, or terminal stop prevents publication. Once the checkpoint matches and replay is complete, the materializer syncs the WAL and publishes the generation. A stopped generation stays unpublished even if its branch becomes canonical again. Historical backfills keep their separate coverage gates. See [Add the Explorer](../runbooks/deploying-on-a-vm.md#add-the-explorer) for manual recovery and [schema admission](storage-backend.md#schema-admission) for retiring the old directory.
 

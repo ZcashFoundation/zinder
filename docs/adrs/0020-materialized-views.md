@@ -105,6 +105,14 @@ this one, or [ADR-0019](0019-explorer-plane.md) for Explorer paging.
    Only then does the materializer rebuild all views. Readers serve a view
    only when its manifest entry, column families, and schema match.
 
+   A scoped repair fences incomplete rows before replacing any column
+   family. Its temporary header raises the compatibility floor to 2 and
+   the schema to at least 2. The same durable batch journals the original
+   versions and the affected views. A reader can serve unaffected views
+   only if it recognizes the journal and verifies the temporary header.
+   Completion restores the original header atomically with the repaired
+   state. The published container format stays unchanged.
+
    The container holds the transition record of decision 6 and the replay-stop
    marker of decision 8. A release resumes only transition records it can
    decode. Transparent address activity and delta transaction IDs use 32
@@ -541,6 +549,7 @@ observes in this layer.
 
 ## Revision history
 
+- 2026-12-12. Decision 5 requires a temporary compatibility floor during scoped repairs so older readers cannot serve incomplete rows.
 - 2026-12-12. Decision 5 scopes 1.x rebuilds to the changed views unless the container changes.
 
 - 2026-11-29. Decision 1 drops the Explorer's wait for the view store: the Explorer attaches it once it is admissible, keeps view work off its listener startup and canonical refresh, and view faults never make it unready. Decision 8 stops replay with `ViewWriteRefused` on a write a view refuses deterministically. Decision 11 withdraws the views while a secondary catch-up fails or stalls, admits view rows within one view-data revision and only on the reported chain, through a fence height where the method has one, keeps the view store from refusing canonical methods, and limits `ServerInfo` capabilities and health to what the handlers' admissions allow.

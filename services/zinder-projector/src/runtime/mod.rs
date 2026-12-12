@@ -3663,13 +3663,16 @@ mod tests {
         let alias = temporary.path().join("wallet-alias");
         #[cfg(unix)]
         std::os::unix::fs::symlink(&root, &alias)?;
+        #[cfg(not(unix))]
+        let alias = root.clone();
         let reader = RocksDbWalletSecondary::open_ready(
-            &root,
+            &alias,
             temporary.path().join("reader"),
             config.network,
             RocksDbResourceBudget::for_local_tests(),
         )?;
-        let rebuild = DerivedStoreRebuild::begin(&root, &root)?;
+        let rebuild =
+            DerivedStoreRebuild::begin(&alias, &DerivedStoreRebuild::active_path(&alias)?)?;
         config.wallet_path = rebuild.staging_path().to_path_buf();
         let (_, new_wallet) = super::construct_wallet(&config, canonical, &cancel)
             .await?
@@ -3677,7 +3680,7 @@ mod tests {
         drop(new_wallet);
         rebuild.publish()?;
         let prune = || {
-            DerivedStoreRebuild::prune(&root, |active| {
+            DerivedStoreRebuild::prune(&alias, |active| {
                 RocksDbWalletSecondary::primary_is_ready(active, config.network)
                     .map_err(std::io::Error::other)
             })

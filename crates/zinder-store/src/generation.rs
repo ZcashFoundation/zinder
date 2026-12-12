@@ -36,10 +36,15 @@ pub(crate) enum Phase {
 
 // RocksDB keys its in-process lock registry by path. All aliases must select
 // the same pointer and use the same physical LOCK name, including generation zero.
-fn logical_root(root: &Path) -> io::Result<PathBuf> {
+// Resolve once at the entry point so a retargeted alias cannot redirect a held lock.
+pub(crate) fn logical_root(root: &Path) -> io::Result<PathBuf> {
     match root.canonicalize() {
         Ok(resolved) => Ok(resolved),
-        Err(error) if error.kind() == io::ErrorKind::NotFound && root.file_name().is_some() => {
+        Err(error)
+            if error.kind() == io::ErrorKind::NotFound
+                && root.file_name().is_some()
+                && !root.is_symlink() =>
+        {
             Ok(root.to_owned())
         }
         Err(error) => Err(error),
@@ -47,7 +52,6 @@ fn logical_root(root: &Path) -> io::Result<PathBuf> {
 }
 
 fn sibling(root: &Path, suffix: &str) -> io::Result<PathBuf> {
-    let root = logical_root(root)?;
     let mut name = root
         .file_name()
         .ok_or_else(|| io::Error::other("store has no directory name"))?
@@ -64,7 +68,7 @@ fn parent(root: &Path) -> &Path {
 
 pub(crate) fn path(root: &Path, id: u64) -> io::Result<PathBuf> {
     if id == 0 {
-        return logical_root(root);
+        return Ok(root.to_owned());
     }
     sibling(root, &format!(".generation-{id:016x}"))
 }
@@ -236,6 +240,7 @@ impl SecondaryGeneration {
     /// Pins the selected wallet or view store. Replacement readers need their
     /// own metadata while in-flight requests still own the previous database.
     pub fn open_derived(root: &Path, secondary: &Path) -> io::Result<Self> {
+        let root = &logical_root(root)?;
         let set = ActiveSet::read(root)?;
         if set.migration.is_some() || set.contains_directory(root, secondary)? {
             return Err(io::Error::other(
@@ -311,6 +316,7 @@ pub struct DerivedStoreRebuild {
 impl DerivedStoreRebuild {
     /// Resolves the selected generation without creating any files.
     pub fn active_path(root: &Path) -> io::Result<PathBuf> {
+        let root = &logical_root(root)?;
         let set = ActiveSet::read(root)?;
         if set.migration.is_some() {
             return Err(io::Error::other(
@@ -322,6 +328,13 @@ impl DerivedStoreRebuild {
 
     /// Reserves a sibling only if the generation refused by admission is still selected.
     pub fn begin(root: &Path, refused: &Path) -> io::Result<Self> {
+        let resolved = logical_root(root)?;
+        let refused = if refused == root {
+            resolved.as_path()
+        } else {
+            refused
+        };
+        let root = resolved.as_path();
         let lock = Self::writer_lock(root)?;
         let mut selected = ActiveSet::read(root)?;
         if !refused.join("CURRENT").is_file()
@@ -370,6 +383,7 @@ impl DerivedStoreRebuild {
     /// The caller verifies the selected wallet or view store under the same
     /// lock that excludes a competing cutover.
     pub fn prune(root: &Path, verify: impl FnOnce(&Path) -> io::Result<bool>) -> io::Result<usize> {
+        let root = &logical_root(root)?;
         if ActiveSet::read(root)?.retained.is_empty() {
             return Ok(0);
         }
@@ -467,6 +481,36 @@ mod tests {
         assert!(!discarded.try_exists()?);
         assert!(!staging.try_exists()?);
         assert_eq!(fs::read(root.join("CURRENT"))?, b"old");
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn derived_publication_keeps_the_root_locked_before_an_alias_changed() -> io::Result<()> {
+        use std::os::unix::fs::symlink;
+
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().join("wallet");
+        let alias = temp.path().join("configured");
+        let other = temp.path().join("other");
+        for dir in [&root, &other] {
+            fs::create_dir(dir)?;
+            fs::write(dir.join("CURRENT"), "old")?;
+        }
+        symlink(&root, &alias)?;
+        let pending = DerivedStoreRebuild::begin(&alias, &alias)?;
+        let staging = pending.staging_path().to_owned();
+        fs::create_dir(&staging)?;
+        fs::write(staging.join("CURRENT"), "ready")?;
+        fs::remove_file(&alias)?;
+        symlink(&other, &alias)?;
+        pending.publish()?;
+        assert_eq!(DerivedStoreRebuild::active_path(&root)?, staging);
+        assert_eq!(
+            DerivedStoreRebuild::active_path(&alias)?,
+            other.canonicalize()?
+        );
+        assert!(!other.with_extension("active").try_exists()?);
         Ok(())
     }
 

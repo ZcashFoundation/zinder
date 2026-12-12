@@ -712,7 +712,7 @@ impl RocksDbCanonicalStore {
         let mut admission = AdmissionPhaseTimer::start();
         validate_resource_budget(resource_budget)?;
         let (bounded_open, opened_control, manifest_details, _pin) =
-            Self::open_selected(path, |_, store_path, pin| {
+            Self::open_selected(path, |_, _, store_path, pin| {
                 let (identity, control, details) =
                     admit_existing_store(&store_path, expectation, resource_budget)?;
                 let (CanonicalStoreBuildState::Ready(_), Some(manifest)) =

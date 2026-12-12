@@ -97,7 +97,7 @@ impl StoreHeader {
         Ok(())
     }
 
-    /// Initializes a fresh store atomically with its control or manifest.
+    /// Stages the header atomically with its control, manifest, or repair journal.
     pub fn initialize(self, batch: &mut WriteBatch) {
         let mut bytes = self.identity.to_vec();
         bytes.extend_from_slice(&self.schema_version.to_be_bytes());
@@ -111,29 +111,35 @@ impl StoreHeader {
         db: &DB,
         read_error: impl Fn(rust_rocksdb::Error) -> E,
     ) -> Result<u16, E> {
-        self.admit_rocksdb_with_journal(db, |_| false, read_error)
+        self.admit_rocksdb_with_journal(db, |_| None, read_error)
     }
 
-    /// Admits the header alongside a journal this reader knows how to resume
-    /// or serve around. An unrecognized journal still fences the entire store.
+    /// Allows a known repair only when its journal and exact temporary header
+    /// agree in one snapshot. Return `None` to refuse an unknown journal.
     /// Use [`Self::admit_rocksdb`] for normal opens.
     pub fn admit_rocksdb_with_journal<E: From<StoreAdmissionError>>(
         self,
         db: &DB,
-        recognizes: impl FnOnce(&[u8]) -> bool,
+        repair_header: impl FnOnce(&[u8]) -> Option<Self>,
         read_error: impl Fn(rust_rocksdb::Error) -> E,
     ) -> Result<u16, E> {
         let snapshot = db.snapshot();
-        if let Some(journal) = snapshot.get(MIGRATION_JOURNAL_KEY).map_err(&read_error)?
-            && !recognizes(&journal)
-        {
-            return Err(StoreAdmissionError::MigrationInProgress.into());
-        }
+        let repair = snapshot
+            .get(MIGRATION_JOURNAL_KEY)
+            .map_err(&read_error)?
+            .map(|journal| repair_header(&journal).ok_or(StoreAdmissionError::MigrationInProgress))
+            .transpose()?;
         let bytes = snapshot
             .get(STORE_HEADER_KEY)
             .map_err(read_error)?
             .ok_or(StoreAdmissionError::RebuildRequired)?;
         let stored = self.decode(&bytes)?;
+        if let Some(expected) = repair {
+            if stored != expected {
+                return Err(StoreAdmissionError::MigrationInProgress.into());
+            }
+            return Ok(stored.schema_version);
+        }
         self.admit(
             stored.identity,
             stored.schema_version,
