@@ -531,119 +531,16 @@ fn blank_scalar_env_error_does_not_recommend_none() -> Result<()> {
 }
 
 #[test]
-fn removed_storage_keys_name_their_replacement_in_toml() -> Result<()> {
-    let dir = tempfile::tempdir()?;
-    for (removed, replacement, replacement_env) in [
-        ("canonical_path", "storage.path", "ZINDER_STORAGE__PATH"),
-        (
-            "canonical_secondary_path",
-            "storage.secondary_path",
-            "ZINDER_STORAGE__SECONDARY_PATH",
-        ),
-    ] {
-        let path = dir.path().join("removed.toml");
-        std::fs::write(
-            &path,
-            format!("[storage]\n{removed} = \"/var/lib/zinder\"\n"),
-        )?;
-        let Err(error) = ConfigLoader::new()
-            .with_file(Some(path))
-            .load::<ZinderConfig>()
-        else {
-            return Err(eyre!("expected `storage.{removed}` to be rejected"));
-        };
-        let rendered = error.to_string();
-        assert!(
-            rendered.contains(&format!("unknown field `{removed}`")),
-            "strict rejection must stay:\n{rendered}",
-        );
-        assert!(
-            rendered.contains(&format!("renamed to `{replacement}`"))
-                && rendered.contains(replacement_env),
-            "error must name the replacement key and variable:\n{rendered}",
-        );
-    }
-    Ok(())
-}
-
-#[test]
-fn removed_storage_env_vars_name_their_replacement() -> Result<()> {
-    let Err(error) = ConfigLoader::new()
-        .with_zinder_env_from_map([(
-            "ZINDER_STORAGE__CANONICAL_PATH".to_owned(),
-            "/var/lib/zinder".to_owned(),
-        )])?
-        .load::<ZinderConfig>()
-    else {
-        return Err(eyre!(
-            "expected the removed environment variable to be rejected"
-        ));
-    };
-    assert!(
-        matches!(error, ConfigError::RejectedEnvVar { .. }),
-        "{error:?}"
-    );
-    let rendered = error.to_string();
-    assert!(
-        rendered.contains("ZINDER_STORAGE__CANONICAL_PATH")
-            && rendered.contains("renamed to `storage.path`")
-            && rendered.contains("`ZINDER_STORAGE__PATH`"),
-        "{rendered}",
-    );
-    Ok(())
-}
-
-#[test]
-fn unrelated_unknown_storage_key_gets_no_rename_hint() -> Result<()> {
+fn unknown_storage_key_identifies_the_rejected_variable() -> Result<()> {
     let Err(error) = ConfigLoader::new()
         .with_zinder_env_from_map([("ZINDER_STORAGE__PATHH".to_owned(), "/x".to_owned())])?
         .load::<ZinderConfig>()
     else {
         return Err(eyre!("expected the typo to be rejected"));
     };
-    assert!(!error.to_string().contains("renamed to"), "{error}");
-    Ok(())
-}
-
-#[test]
-fn removed_browser_origins_name_grpc_web_and_cors_origins() -> Result<()> {
-    let dir = tempfile::tempdir()?;
-    for section in ["query", "compat", "explorer"] {
-        let upper = section.to_ascii_uppercase();
-        let path = dir.path().join("removed.toml");
-        std::fs::write(
-            &path,
-            format!("[{section}]\nbrowser_origins = [\"https://wallet.example\"]\n"),
-        )?;
-        let toml_error = ConfigLoader::new()
-            .with_file(Some(path))
-            .load::<ZinderConfig>();
-        let env_error = ConfigLoader::new()
-            .with_zinder_env_from_map([(
-                format!("ZINDER_{upper}__BROWSER_ORIGINS"),
-                "https://wallet.example".to_owned(),
-            )])?
-            .load::<ZinderConfig>();
-        let (Err(toml_error), Err(env_error)) = (toml_error, env_error) else {
-            return Err(eyre!("expected `{section}.browser_origins` to be rejected"));
-        };
-        assert!(
-            matches!(env_error, ConfigError::RejectedEnvVar { .. }),
-            "{env_error:?}"
-        );
-        for rendered in [toml_error.to_string(), env_error.to_string()] {
-            assert!(
-                rendered.contains("unknown field `browser_origins`"),
-                "strict rejection must stay:\n{rendered}",
-            );
-            assert!(
-                rendered.contains(&format!(
-                    "replaced by `{section}.grpc_web` and `{section}.cors_origins`"
-                )) && rendered.contains(&format!("`ZINDER_{upper}__GRPC_WEB`"))
-                    && rendered.contains(&format!("`ZINDER_{upper}__CORS_ORIGINS`")),
-                "error must name both replacement keys and variables:\n{rendered}",
-            );
-        }
-    }
+    assert!(
+        matches!(error, ConfigError::RejectedEnvVar { ref original_name, .. } if original_name == "ZINDER_STORAGE__PATHH"),
+        "{error}"
+    );
     Ok(())
 }

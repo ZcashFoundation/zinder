@@ -28,10 +28,10 @@ OWNERS = {
 EVENT_FIELDS = {
     APPEND: "chain_epoch chain_event_sequence visible_tip_height visible_tip_hash sequence_digest",
     REPLACE: ("chain_epoch chain_event_sequence visible_tip_height visible_tip_hash sequence_digest "
-              "previous_tip_height previous_tip_hash source_tip_height"),
+              "previous_tip_height previous_tip_hash source_tip_height common_parent_height common_parent_hash"),
     FORK: ("common_parent_height common_parent_hash local_tip_height source_tip_height "
            "replacement_tip_height replacement_block_count"),
-    PUBLISH: "chain_epoch event_sequence visible_height generation",
+    PUBLISH: "chain_epoch event_sequence visible_height generation visible_tip_hash sequence_digest",
     PROJECT: "chain_epoch event_sequence visible_height visible_tip_hash sequence_digest",
     SELECT: "chain_epoch event_sequence generation",
     WAIT_START: "chain_epoch event_sequence reason",
@@ -82,9 +82,8 @@ def require_text(mapping, keys):
 
 def validate_scope(scope, start, end, through):
     require_text(scope, ("release", "deployment", "replica", "store_lineage", "event_schema"))
-    schema = scope["event_schema"]
-    if schema not in ("fence", "v0.17.0"):
-        raise ValueError("event_schema must be fence or v0.17.0")
+    if scope["event_schema"] != "fence":
+        raise ValueError("event_schema must be fence")
     for role in ("writer", "reader", "projector"):
         if role == "projector" and role not in scope:
             continue
@@ -92,10 +91,10 @@ def validate_scope(scope, start, end, through):
         require_text(source, ("lifetime", "log"))
         if role == "reader":
             require_text(source, ("role",))
-        if role != "writer" and schema == "fence":
+        if role != "writer":
             if type(source.get("pid")) is not int or source["pid"] <= 0:
                 raise ValueError(f"{role} requires an expected positive pid")
-        elif "pid" in source or (role == "projector" and schema == "v0.17.0"):
+        elif "pid" in source:
             raise ValueError(f"{role} PID is unavailable for this schema")
     begin = timestamp(scope["coverage_start"])
     stop = timestamp(scope["coverage_end"])
@@ -130,23 +129,14 @@ class Record:
         return self["event_sequence"]
 
 
-def decode(message, t, event, schema, source):
+def decode(message, t, event, source):
     pairs = FIELD.findall(message)
     fields = dict(pairs)
     if len(fields) != len(pairs):
         raise ValueError("ambiguous repeated trace field")
     names = EVENT_FIELDS[event].split()
-    if schema == "fence":
-        if event == REPLACE:
-            names += ["common_parent_height", "common_parent_hash"]
-        if event == PUBLISH:
-            names += ["visible_tip_hash", "sequence_digest"]
-        if OWNERS[event] != "writer" and int(fields["process_id"]) != source["pid"]:
-            raise ValueError("unexpected process_id; split process lifetimes and readers")
-    elif event not in (APPEND, REPLACE, FORK, PUBLISH) or (
-            event == PUBLISH and any(k in fields for k in ("visible_tip_hash", "sequence_digest", "process_id"))
-    ) or (event == REPLACE and "common_parent_height" in fields):
-        raise ValueError("event does not match v0.17.0 schema")
+    if OWNERS[event] != "writer" and int(fields["process_id"]) != source["pid"]:
+        raise ValueError("unexpected process_id; split process lifetimes and readers")
     parsed = {}
     for key in names:
         raw = fields[key]
@@ -194,7 +184,7 @@ def load_records(scope, directory, begin, through):
                         continue
                     t = timestamp(message.split(maxsplit=1)[0])
                     if begin <= t < through:
-                        row = decode(message, t, event[1], scope["event_schema"], roles[OWNERS[event[1]]])
+                        row = decode(message, t, event[1], roles[OWNERS[event[1]]])
                         key = (row.t, tuple(row.fields.items()))
                         if key in records[row.event]:
                             duplicates[row.event] += 1
@@ -205,35 +195,24 @@ def load_records(scope, directory, begin, through):
     return {event: sorted(records[event].values(), key=lambda r: r.t) for event in OWNERS}, duplicates
 
 
-def replacement_parent(previous, current, known, discoveries, fork_times, legacy):
+def replacement_parent(previous, current, known):
     if current["visible_tip_hash"] == previous["visible_tip_hash"]:
         return None
     if (current["previous_tip_height"], current["previous_tip_hash"]) != (
         previous["visible_height"], previous["visible_tip_hash"]
     ):
         return None
-    witness = current
-    if legacy:
-        candidates = discoveries[bisect_right(fork_times, previous.t):bisect_right(fork_times, current.t)]
-        matches = [f for f in candidates if f["local_tip_height"] == previous["visible_height"]
-                   and f["source_tip_height"] == current["source_tip_height"]
-                   and f["replacement_tip_height"] == current["visible_height"]
-                   and f["replacement_block_count"] == current["visible_height"] - f["common_parent_height"]]
-        if len(matches) != 1:
-            return None
-        witness = matches[0]
-    height, block = witness["common_parent_height"], witness["common_parent_hash"]
+    height, block = current["common_parent_height"], current["common_parent_hash"]
     if height >= min(current["visible_height"], previous["visible_height"]):
         return None
     if height in known:
         return height if known[height] == block else None
     # A committed parent is authoritative even when older than the retained writer log.
-    return None if legacy else height
+    return height
 
 
-def important_transitions(commits, discoveries, legacy):
+def important_transitions(commits):
     changes, known = {}, {}
-    fork_times = [r.t for r in discoveries]
     for previous, current in zip(commits, commits[1:]):
         known[previous["visible_height"]] = previous["visible_tip_hash"]
         parent = None
@@ -242,20 +221,18 @@ def important_transitions(commits, discoveries, legacy):
                     and current["visible_tip_hash"] != previous["visible_tip_hash"]):
                 continue
             if current.event == REPLACE:
-                parent = replacement_parent(previous, current, known, discoveries, fork_times, legacy)
+                parent = replacement_parent(previous, current, known)
         changes[current.seq] = parent
         known = {} if parent is None else {h: b for h, b in known.items() if h <= parent}
     return changes
 
 
-def matches(commit, observation, legacy):
-    fields = ["chain_epoch", "event_sequence", "visible_height"]
-    if not legacy:
-        fields += ["visible_tip_hash", "sequence_digest"]
+def matches(commit, observation):
+    fields = ("chain_epoch", "event_sequence", "visible_height", "visible_tip_hash", "sequence_digest")
     return all(commit[k] == observation[k] for k in fields)
 
 
-def reconcile(records, start, end, horizon, legacy, closed):
+def reconcile(records, start, end, horizon, closed):
     commits = sorted((c for kind in (APPEND, REPLACE) for c in records[kind] if c.t < horizon),
                      key=lambda c: c.seq)
     pubs = [p for p in records[PUBLISH] if p.t < horizon]
@@ -268,10 +245,10 @@ def reconcile(records, start, end, horizon, legacy, closed):
     for a, b in zip(pubs, pubs[1:]):
         if b.seq < a.seq or (a.t == b.t and a.seq != b.seq):
             raise ValueError("reader sequence reversed or ambiguous; split reader process lifetimes")
-        if a.seq == b.seq and not matches(a, b, legacy):
+        if a.seq == b.seq and not matches(a, b):
             raise ValueError("conflicting reader fences for one sequence")
     by_seq = {c.seq: c for c in commits}
-    changes = important_transitions(commits, records[FORK], legacy)
+    changes = important_transitions(commits)
     changed = list(changes)
     sequences = [p.seq for p in pubs]
     observations = []
@@ -282,7 +259,7 @@ def reconcile(records, start, end, horizon, legacy, closed):
         p = pubs[i] if i < len(pubs) else None
         last = p.seq if p else commits[-1].seq
         row = {"committed_at": utc(c.t), "sequence": c.seq, "height": c["visible_height"]}
-        if p and (last not in by_seq or by_seq[last].t > p.t or not matches(by_seq[last], p, legacy)):
+        if p and (last not in by_seq or by_seq[last].t > p.t or not matches(by_seq[last], p)):
             row.update(outcome="unmatched", reason="unverified_publication")
         else:
             for index in range(bisect_right(changed, c.seq), bisect_right(changed, last)):
@@ -337,7 +314,7 @@ def annotate_stages(records, observations):
         pub, prior = first_pubs[row["sequence"]]
         times = {"commit": committed, "publication": pub.t}
         applied = projections[pub.seq]
-        if len(applied) == 1 and committed <= applied[0].t <= pub.t and matches(applied[0], pub, False):
+        if len(applied) == 1 and committed <= applied[0].t <= pub.t and matches(applied[0], pub):
             times["projection"] = applied[0].t
             row["projected_at"] = utc(times["projection"])
         # A failed or superseded attempt can select the same generation again.
@@ -384,13 +361,12 @@ def report(scope, directory, start, end, through):
     records, duplicates = load_records(scope, directory, begin, through)
     if not records[PUBLISH] or not (records[APPEND] or records[REPLACE]):
         raise ValueError("no retained writer or reader observations in the supplied coverage")
-    legacy = scope["event_schema"] == "v0.17.0"
     closed = scope.get("ends_at_restart", False)
-    cutoff, before = reconcile(records, start, end, end, legacy, closed and end == stop)
+    cutoff, before = reconcile(records, start, end, end, closed and end == stop)
     if end == through:
         summary, observations = cutoff, before
     else:
-        summary, observations = reconcile(records, start, end, through, legacy, closed and through == stop)
+        summary, observations = reconcile(records, start, end, through, closed and through == stop)
     for row, at_cutoff in zip(observations, before, strict=True):
         row["at_cutoff_outcome"] = at_cutoff["outcome"]
     return {
@@ -403,8 +379,8 @@ def report(scope, directory, start, end, through):
                                        "last": utc(rows[-1].t) if rows else None}
                                 for kind, rows in records.items()}},
         "at_cutoff": cutoff, "as_of": summary,
-        "exact_fence_stage_seconds": None if legacy else annotate_stages(records, observations),
-        "reader_waits": None if legacy else wait_intervals(records, start, through),
+        "exact_fence_stage_seconds": annotate_stages(records, observations),
+        "reader_waits": wait_intervals(records, start, through),
         "observations": observations,
     }
 

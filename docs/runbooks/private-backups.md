@@ -48,7 +48,7 @@ Use your operator-controlled private storage and transfer client. Upload the sea
 
 ### Choose copy and wallet validation limits
 
-`backup`, `verify`, and `restore` re-derive address-ordered rows with two external sorts (scratch lives under the archive dir for `backup`, `TMPDIR` for `verify`, and the destination working dir for `restore`). Use the same validation limits across all three commands. The copy worker limit applies to creation and restore. Each worker copies and hashes one file at a time with a 64 KiB buffer.
+`create`, `verify`, and `restore` re-derive address-ordered rows with two external sorts. Scratch files go under the archive directory for `create`, `TMPDIR` for `verify`, and the destination working directory for `restore`. Use the same validation limits across all three commands. The copy worker limit applies to creation and restore. Each worker copies and hashes one file at a time with a 64 KiB buffer.
 
 | Limit | Default | CLI flag |
 | --- | --- | --- |

@@ -308,7 +308,10 @@ async fn query_server_proves_pinned_absence_and_flags_an_untyped_mempool_miss() 
     assert!(
         matches!(
             unpinned,
-            Err(IndexerError::TransactionAbsenceUnverified { .. })
+            Err(IndexerError::RemoteFailure {
+                reason: ErrorReason::ArtifactCorrupt,
+                ..
+            })
         ),
         "{unpinned:?}"
     );

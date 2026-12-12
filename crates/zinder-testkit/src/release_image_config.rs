@@ -1,16 +1,11 @@
-//! Probe that a service binary resolves container listener settings via
-//! environment variables without packaged legacy TOML configuration files.
+//! Probe container listener settings with environment variables alone.
 
-use std::{
-    path::{Path, PathBuf},
-    process::Command,
-};
+use std::{path::Path, process::Command};
 
-use eyre::{Result, WrapErr as _, ensure, eyre};
+use eyre::{Result, WrapErr as _, ensure};
 
-/// Fails unless the repository removes legacy `deploy/config/` files and the
-/// service command resolves container listener and public-bind environment
-/// variables through `--print-config`.
+/// Checks that `--print-config` resolves container listeners and public binding
+/// from the environment.
 pub fn check_release_image_config(
     executable: impl AsRef<Path>,
     prefix_args: &[&str],
@@ -18,13 +13,6 @@ pub fn check_release_image_config(
     required_env: &[(&str, &str)],
 ) -> Result<()> {
     let executable = executable.as_ref();
-    let legacy_config_dir = workspace_root(&crate::manifest_dir!())?.join("deploy/config");
-    ensure!(
-        !legacy_config_dir.exists(),
-        "{} must be removed in zero-TOML deployments",
-        legacy_config_dir.display()
-    );
-
     let mut listener_env = Vec::with_capacity(listeners.len() + 1);
     let mut expected_lines = Vec::with_capacity(listeners.len() + 1);
     for (section, listen_addr) in listeners {
@@ -70,17 +58,4 @@ pub fn check_release_image_config(
         );
     }
     Ok(())
-}
-
-/// The nearest ancestor of `manifest_dir` whose `Cargo.toml` declares
-/// `[workspace]`.
-fn workspace_root(manifest_dir: &Path) -> Result<PathBuf> {
-    manifest_dir
-        .ancestors()
-        .find(|directory| {
-            std::fs::read_to_string(directory.join("Cargo.toml"))
-                .is_ok_and(|manifest| manifest.lines().any(|line| line.trim() == "[workspace]"))
-        })
-        .map(Path::to_path_buf)
-        .ok_or_else(|| eyre!("no workspace Cargo.toml above {}", manifest_dir.display()))
 }

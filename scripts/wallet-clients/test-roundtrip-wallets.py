@@ -193,11 +193,14 @@ class WalletObservations(unittest.TestCase):
             self.native.close()
         op.assert_not_called()
 
-    def test_legacy_pid_is_bound_to_start_time_after_authentication(self):
+    def test_daemon_identity_requires_the_recorded_start_time(self):
         with tempfile.TemporaryDirectory() as temp:
             self.native.directory = Path(temp)
             marker = self.native.directory / "daemon.pid"
-            write_private(marker, "1234")
+            write_private(marker, '{"pid": 1234}')
+            with self.assertRaisesRegex(RuntimeError, "invalid daemon identity"):
+                self.native._owned_identity()
+            write_private(marker, '{"pid": 1234, "start_ticks": 5678}')
             self.native._process_start = Mock(return_value=5678)
             self.native._rpc = Mock(return_value={})
             self.native._start()

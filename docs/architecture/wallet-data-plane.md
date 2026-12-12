@@ -288,7 +288,7 @@ Every other miss is an error. Treat none of these as "the transaction does not e
 | Store history starts after a checkpoint; unpinned lookups reach this only after a mempool miss | `FAILED_PRECONDITION`, `CANONICAL_HISTORY_UNAVAILABLE`, `metadata["first_available_height"]` |
 | Pinned epoch no longer served, or the writer's mempool is not yet coherent with its epoch | `FAILED_PRECONDITION`, `CHAIN_EPOCH_PIN_UNAVAILABLE` |
 | The mempool answered at a different epoch than the canonical read | `NOT_FOUND`, `CHAIN_EPOCH_MISSING`; retry |
-| The writer answered the mempool miss without a typed absence | `NOT_FOUND`, `ARTIFACT_UNAVAILABLE` without `ResourceInfo` |
+| The writer returned a mempool miss with missing or malformed absence metadata | `DATA_LOSS`, `ARTIFACT_CORRUPT` |
 | Storage fault on a visible transaction | `NOT_FOUND`, `ARTIFACT_UNAVAILABLE` with `ResourceInfo`, or another storage reason |
 | Mempool view hydrating, rebuilding, or unreachable | `UNAVAILABLE` |
 

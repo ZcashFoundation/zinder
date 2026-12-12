@@ -196,7 +196,7 @@ fn a_transaction_whose_bytes_are_not_retained_keeps_its_location() -> TestResult
 }
 
 #[test]
-fn transaction_location_rejects_legacy_and_other_non_exact_value_lengths() -> TestResult {
+fn transaction_location_rejects_non_exact_value_lengths() -> TestResult {
     let temporary = TempDir::new()?;
     let store = store_at(&temporary.path().join("canonical"), RawBlobRetention::None)?;
     let transaction_id = mined_at(3);
@@ -212,7 +212,7 @@ fn transaction_location_rejects_legacy_and_other_non_exact_value_lengths() -> Te
         .get_cf(&family, key)?
         .ok_or("location absent")?;
     assert_eq!(stored.len(), 72);
-    for length in [40, 71, 73] {
+    for length in [0, 71, 73] {
         let mut malformed = stored.clone();
         malformed.resize(length, 0);
         store.bounded_open.db.put_cf(&family, key, malformed)?;

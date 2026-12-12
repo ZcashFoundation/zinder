@@ -257,7 +257,6 @@ async fn every_light_wallet_selection_refuses_the_same_checkpointed_history() ->
     for (label, selection) in [
         ("profile", "[deployment]\nprofile = \"light-wallet\""),
         ("serving", "[compat]\nserving = \"light-wallet\""),
-        ("legacy", "[compat]\nserving = \"light-wallet\""),
     ] {
         let config_path = files.path().join(format!("{label}.toml"));
         std::fs::write(&config_path, selection)?;

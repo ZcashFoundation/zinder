@@ -49,7 +49,7 @@ pub(crate) const LIVE_TAIL_RAW_BLOCK_VERSION_V1: u16 = 1;
 const LIVE_TAIL_MAGIC: &[u8; 8] = b"ZSLVTL01";
 const LIVE_TAIL_FLAG_SUPPLEMENT: u8 = 1 << 0;
 const LIVE_TAIL_FLAG_CANONICAL_FACTS: u8 = 1 << 1;
-// Bit 2 is reserved for the retired inline raw-block layout.
+// Bits 2 and 3 are reserved.
 const LIVE_TAIL_FLAG_HAS_WIDE_FEE: u8 = 1 << 4;
 const LIVE_TAIL_KNOWN_FLAGS: u8 =
     LIVE_TAIL_FLAG_SUPPLEMENT | LIVE_TAIL_FLAG_CANONICAL_FACTS | LIVE_TAIL_FLAG_HAS_WIDE_FEE;

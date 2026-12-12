@@ -25,7 +25,6 @@ const HASH_POINTER_KEY_TAG: u8 = 0x02;
 const EVENT_CONTEXT_KEY_TAG: u8 = 0x03;
 const ROOT_INDEX_KEY_TAG: u8 = 0x04;
 const ROOT_UNAVAILABLE_STATE_KEY: [u8; 1] = [0x05];
-const ROOT_BACKFILL_PROGRESS_KEY: [u8; 1] = [0x06];
 const ORDER_KEY_LENGTH: usize = 45;
 const HASH_POINTER_KEY_LENGTH: usize = 33;
 const HASH_POINTER_VALUE_LENGTH: usize = 13;
@@ -273,9 +272,7 @@ fn prepare_root_unavailable_count(
         return Ok(0);
     }
     read_root_unavailable_count_optional(store)?.ok_or_else(|| {
-        CanonicalStoreError::displaced_archive(
-            "archive has no root-unavailable state; Canonical Schema v2 writes the root index with the archive",
-        )
+        CanonicalStoreError::displaced_archive("archive has no root-unavailable state")
     })
 }
 
@@ -766,9 +763,7 @@ fn search_displaced_roots_page(
         limit: page_limit,
     };
     let unavailable_count = read_root_unavailable_count_optional(store)?.ok_or_else(|| {
-        CanonicalStoreError::displaced_archive(
-            "archive has no root-unavailable state; Canonical Schema v2 writes the root index with the archive",
-        )
+        CanonicalStoreError::displaced_archive("archive has no root-unavailable state")
     })?;
     search_displaced_roots(store, state, unavailable_count, query)
 }
@@ -979,22 +974,8 @@ fn validate_root_index_state(
         &ROOT_UNAVAILABLE_STATE_KEY,
         "reorg archive root-unavailable state read",
     )?;
-    let encoded_progress = read_exact_db_row(
-        db,
-        &ROOT_BACKFILL_PROGRESS_KEY,
-        "reorg archive root-backfill progress read",
-    )?;
-    // Canonical Schema v2 writes the root index with every archive event, so
-    // a pre-index archive or an interrupted pre-v2 backfill fails closed.
-    if encoded_progress.is_some() {
-        return Err(CanonicalStoreError::displaced_archive(
-            "archive carries a pre-Schema-v2 root-backfill progress key",
-        ));
-    }
     let encoded = encoded_unavailable.ok_or_else(|| {
-        CanonicalStoreError::displaced_archive(
-            "archive has no root-unavailable state; Canonical Schema v2 writes the root index with the archive",
-        )
+        CanonicalStoreError::displaced_archive("archive has no root-unavailable state")
     })?;
     let unavailable_count = decode_root_unavailable_state(&encoded)?;
     if unavailable_count > archive_block_count {

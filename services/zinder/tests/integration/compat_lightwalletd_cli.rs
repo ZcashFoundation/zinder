@@ -475,12 +475,6 @@ fn light_wallet_profile_resolves_with_standard_binary() -> eyre::Result<()> {
         .output()?;
     assert!(!conflict.status.success(), "{conflict:?}");
     assert!(String::from_utf8(conflict.stderr)?.contains("remove conflicting overrides"));
-    let legacy_key = zinder_compat_command()
-        .args(["--print-config", "--config", path_str(&path)?])
-        .env("ZINDER_PROFILE", "light-wallet")
-        .output()?;
-    assert!(!legacy_key.status.success(), "{legacy_key:?}");
-
     Ok(())
 }
 

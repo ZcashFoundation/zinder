@@ -235,10 +235,12 @@ class Zallet:
         if not path.exists():
             return None
         record = json.loads(path.read_text())
-        pid = record if type(record) is int else record["pid"]
+        require(isinstance(record, dict) and type(record.get("start_ticks")) is int,
+                "invalid daemon identity")
+        pid = record.get("pid")
         require(type(pid) is int and pid > 0, "invalid daemon identity")
         start = self._process_start(pid)
-        if start is None or (type(record) is not int and start != record["start_ticks"]):
+        if start != record["start_ticks"]:
             return None
         return pid, start
 
@@ -279,8 +281,6 @@ class Zallet:
         identity = self._owned_identity()
         if identity is not None:
             self._wait_for_rpc(identity)
-            # Bind legacy PID-only records after the existing daemon authenticates.
-            self._record_identity(*identity)
             return
         with (self.directory / "daemon.log").open("ab") as log:
             child = subprocess.Popen([*self.argv, "start"], stdout=log, stderr=log, start_new_session=True)

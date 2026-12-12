@@ -131,10 +131,10 @@ class RoundTripTests(unittest.TestCase):
             self.assertTrue((state / "receipt.json").is_file())
             self.assertEqual(wallet.close.call_count, 2)
             (state / "zallet").mkdir(exist_ok=True)
-            (state / "zallet/daemon.pid").write_text("123")
-            wallet.close.side_effect = TimeoutError("legacy shutdown")
+            (state / "zallet/daemon.pid").write_text('{"pid": 123, "start_ticks": 42}')
+            wallet.close.side_effect = TimeoutError("resumed shutdown")
             with patch.object(RoundTrip, "run", side_effect=AssertionError("payment replayed")), \
-                    self.assertRaisesRegex(TimeoutError, "legacy shutdown"):
+                    self.assertRaisesRegex(TimeoutError, "resumed shutdown"):
                 M["main"]()
 
     def test_changed_wallet_binary_during_shutdown_withholds_the_receipt(self):

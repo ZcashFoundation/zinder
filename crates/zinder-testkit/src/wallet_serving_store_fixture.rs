@@ -20,7 +20,7 @@ use crate::{CanonicalBaseline, CanonicalWriterFixture, ChainFixture};
 /// This fixture deliberately builds both primaries through their production
 /// publication paths before opening read-only secondaries. Tests can therefore
 /// certify a `WalletServingReadPair` without substituting an
-/// in-memory reader or a retired materialized-view adapter. Use
+/// in-memory reader. Use
 /// [`CanonicalWriterFixture`] for history that is checkpointed, followed,
 /// reorged, or pruned before it is served.
 pub struct WalletServingStoreFixture {

@@ -92,7 +92,7 @@ stores in their own paths for a later upgrade.
 
 ## Problems
 
-The projector uses `<wallet>.build-lock` to hold exclusive access during construction. Remove any `projector.build_owner_hex` or `projector.lease_duration_seconds` settings from older configurations; the strict loader rejects them.
+The projector uses `<wallet>.build-lock` to hold exclusive access during construction.
 
 | Symptom | Cause | Action |
 | --- | --- | --- |

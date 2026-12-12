@@ -1349,46 +1349,17 @@ mod tests {
     }
 
     #[test]
-    fn baseline_rejects_retired_and_canonical_only_reports() -> Result<(), crate::BenchError> {
+    fn baseline_rejects_an_unknown_measurement_kind() -> Result<(), crate::BenchError> {
         let fixture = test_fixture_summary();
         let expected = lifecycle_expectation(&fixture, false);
-
-        let retired_kind = write_json_temp(&serde_json::json!({
-            "contract_identity": "benchmark-report",
-            "report_format_version": 1,
-            "measurement_kind": "retired-storage",
-            "storage_candidate": {
-                "id": "retired-storage-candidate",
-                "canonical_engine": "rocksdb",
-                "topology": "rocksdb"
-            }
-        }))?;
-        let retired_err = read_rocksdb_baseline_report(retired_kind.path(), &expected)
+        let mut report = valid_lifecycle_baseline_json();
+        report["measurement_kind"] = serde_json::json!("unknown");
+        let file = write_json_temp(&report)?;
+        let error = read_rocksdb_baseline_report(file.path(), &expected)
             .err()
-            .ok_or_else(|| crate::BenchError::report_format("retired kind must fail"))?;
+            .ok_or_else(|| crate::BenchError::report_format("unknown kind must fail"))?;
         assert!(
-            retired_err
-                .to_string()
-                .contains("unsupported baseline report measurement_kind")
-        );
-
-        let retired_replay = write_json_temp(&serde_json::json!({
-            "contract_identity": "benchmark-report",
-            "report_format_version": 1,
-            "measurement_kind": "rocksdb-canonical-fixture-replay",
-            "storage_candidate": {
-                "id": "rocksdb-canonical-fixture-replay",
-                "canonical_engine": "rocksdb",
-                "topology": "rocksdb"
-            },
-            "total_seconds": 12.5,
-            "physical_store_bytes": 987_654_u64
-        }))?;
-        let replay_err = read_rocksdb_baseline_report(retired_replay.path(), &expected)
-            .err()
-            .ok_or_else(|| crate::BenchError::report_format("retired replay report must fail"))?;
-        assert!(
-            replay_err
+            error
                 .to_string()
                 .contains("unsupported baseline report measurement_kind")
         );

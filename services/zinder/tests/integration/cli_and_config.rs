@@ -36,8 +36,8 @@ fn subcommand_help_and_version_succeed() -> eyre::Result<()> {
         &["config", "--help"],
         &["healthcheck", "--help"],
         &["dev", "darkside", "--help"],
-        &["snapshot", "export", "--help"],
-        &["snapshot", "import", "--help"],
+        &["snapshot", "export-edge-snapshot", "--help"],
+        &["snapshot", "bootstrap-from-snapshot", "--help"],
         &["backup", "create", "--help"],
     ] {
         let output = zinder_command(args).output()?;
@@ -52,19 +52,15 @@ fn subcommand_help_and_version_succeed() -> eyre::Result<()> {
 }
 
 #[test]
-fn run_subcommand_accepts_every_role_and_alias() -> eyre::Result<()> {
+fn run_subcommand_accepts_every_role() -> eyre::Result<()> {
     for role in [
         "ingest",
         "projector",
-        "wallet-index",
         "materializer",
         "query",
-        "wallet-grpc",
         "compat-lightwalletd",
-        "lightwalletd",
         "explorer",
         "compat-cipherscan",
-        "cipherscan",
     ] {
         let output = zinder_command(&["run", role, "--help"]).output()?;
         assert!(
@@ -151,7 +147,7 @@ fn config_validate_and_print_cover_all_presets_with_redaction() -> eyre::Result<
         .to_str()
         .ok_or_else(|| eyre::eyre!("non-utf8 path"))?;
 
-    for preset in ["light-wallet", "lightwalletd", "wallet", "explorer"] {
+    for preset in ["light-wallet", "wallet", "explorer"] {
         let validate = zinder_command(&[
             "config", "validate", "--preset", preset, "--config", cfg_str,
         ])
@@ -460,13 +456,13 @@ fn explorer_print_config_preserves_cors_origins_and_redacts_urls() -> eyre::Resu
 }
 
 #[test]
-fn legacy_transactions_raw_blob_policy_fails_closed() -> eyre::Result<()> {
+fn unknown_raw_blob_policy_fails_closed() -> eyre::Result<()> {
     let sandbox = TempDir::new()?;
-    let storage_root = sandbox.path().join("legacy-root");
+    let storage_root = sandbox.path().join("invalid-root");
     let config_body = format!(
         concat!(
             "[network]\nname = \"zcash-regtest\"\n\n",
-            "[storage]\ndata_dir = \"{}\"\nraw_blob_policy = \"transactions\"\n\n",
+            "[storage]\ndata_dir = \"{}\"\nraw_blob_policy = \"invalid\"\n\n",
             "[node]\njson_rpc_addr = \"http://127.0.0.1:18232\"\n",
         ),
         storage_root.display()
@@ -477,10 +473,10 @@ fn legacy_transactions_raw_blob_policy_fails_closed() -> eyre::Result<()> {
     let validate = zinder_command(&["config", "validate", "--config", cfg_str]).output()?;
     assert!(
         !validate.status.success(),
-        "legacy raw_blob_policy = transactions must fail closed"
+        "unknown raw_blob_policy must fail closed"
     );
     let stderr = String::from_utf8_lossy(&validate.stderr);
-    assert!(stderr.contains("transactions"), "{stderr}");
+    assert!(stderr.contains("invalid"), "{stderr}");
     Ok(())
 }
 

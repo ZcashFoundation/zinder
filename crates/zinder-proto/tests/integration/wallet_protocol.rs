@@ -1414,13 +1414,6 @@ fn parked_writer_status_round_trips_its_reorg_halt_without_a_chain_view() -> eyr
             covered: Some(1_000),
         })
     );
-    // A reader built before the field decodes the same bytes and sees only
-    // the absent chain view.
-    let legacy = ingest::WriterStatusResponse {
-        reorg_window_exceeded: None,
-        ..decoded
-    };
-    assert_eq!(round_trip(&legacy)?.chain_view, None);
     Ok(())
 }
 
@@ -1476,13 +1469,11 @@ fn canonical_writer_status_round_trips_an_unconfirmed_tip() -> eyre::Result<()> 
     let decoded = round_trip(&response)?;
     assert!(decoded.tip_unconfirmed);
     assert_eq!(decoded.reorg_window_exceeded, None);
-    // A writer that predates the field encodes nothing, which decodes as a
-    // confirmed tip.
-    let legacy = ingest::CanonicalWriterStatusResponse {
+    let confirmed = ingest::CanonicalWriterStatusResponse {
         tip_unconfirmed: false,
         ..decoded
     };
-    assert!(!round_trip(&legacy)?.tip_unconfirmed);
+    assert!(!round_trip(&confirmed)?.tip_unconfirmed);
     Ok(())
 }
 
@@ -1539,13 +1530,11 @@ fn canonical_writer_status_round_trips_store_damage_beside_the_fence() -> eyre::
             .map(|damage| damage.height),
         Some(None)
     );
-    // A writer that predates the field encodes nothing, which decodes as an
-    // undamaged store.
-    let legacy = ingest::CanonicalWriterStatusResponse {
+    let undamaged = ingest::CanonicalWriterStatusResponse {
         canonical_store_damaged: None,
         ..decoded
     };
-    assert_eq!(round_trip(&legacy)?.canonical_store_damaged, None);
+    assert_eq!(round_trip(&undamaged)?.canonical_store_damaged, None);
     Ok(())
 }
 
@@ -1838,7 +1827,7 @@ fn transparent_outpoint_spend_status_entry_requires_a_status() {
 }
 
 #[test]
-fn transparent_address_tx_ids_request_ignores_the_retired_descending_flag() -> eyre::Result<()> {
+fn transparent_address_tx_ids_request_round_trips() -> eyre::Result<()> {
     let request = wallet::TransparentAddressTxIdsInRangeRequest {
         address: Some(wallet::AddressLookup {
             selector: Some(wallet::address_lookup::Selector::LockHash(vec![0x5A; 32])),
@@ -1852,16 +1841,6 @@ fn transparent_address_tx_ids_request_ignores_the_retired_descending_flag() -> e
     let decoded = round_trip(&request)?;
 
     assert_eq!(decoded, request);
-    // Field 6 carried the removed `descending` flag. A request from an older
-    // client that set it decodes to the same ascending request.
-    let mut encoded_with_retired_flag = request.encode_to_vec();
-    encoded_with_retired_flag.extend_from_slice(&[0x30, 0x01]);
-    assert_eq!(
-        wallet::TransparentAddressTxIdsInRangeRequest::decode(
-            encoded_with_retired_flag.as_slice()
-        )?,
-        request
-    );
     Ok(())
 }
 
@@ -2031,17 +2010,6 @@ fn ops_server_info_round_trips_contract_revision() -> eyre::Result<()> {
     assert_eq!(
         decoded.build_git_commit,
         "0123456789abcdef0123456789abcdef01234567"
-    );
-    // Fields 6 and 7 carried the removed materialized-view preset and
-    // identities. A descriptor from an older server decodes without them.
-    let mut encoded_with_retired_fields = server_info.encode_to_vec();
-    encoded_with_retired_fields.extend_from_slice(&[0x32, 0x06]);
-    encoded_with_retired_fields.extend_from_slice(b"wallet");
-    encoded_with_retired_fields.extend_from_slice(&[0x3A, 0x02]);
-    encoded_with_retired_fields.extend_from_slice(b"id");
-    assert_eq!(
-        ops::ServerInfo::decode(encoded_with_retired_fields.as_slice())?,
-        server_info
     );
     Ok(())
 }
@@ -2261,13 +2229,11 @@ fn canonical_writer_status_round_trips_an_undecodable_upgrade_beside_the_fence()
     };
     let decoded = round_trip(&response)?;
     assert_eq!(decoded, response);
-    // A writer that predates the field encodes nothing, which decodes as a
-    // writer that decodes every block it reached.
-    let legacy = ingest::CanonicalWriterStatusResponse {
+    let following = ingest::CanonicalWriterStatusResponse {
         upgrade_not_decodable: None,
         ..decoded
     };
-    assert_eq!(round_trip(&legacy)?.upgrade_not_decodable, None);
+    assert_eq!(round_trip(&following)?.upgrade_not_decodable, None);
     Ok(())
 }
 

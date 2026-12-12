@@ -31,8 +31,7 @@ impl RawBlobRetention {
         matches!(self, Self::All)
     }
 
-    /// Decodes the exact persisted configuration spelling, failing closed on
-    /// retired legacy values such as `"transactions"`.
+    /// Decodes the exact persisted configuration spelling.
     #[must_use]
     pub fn from_kebab_case(encoded: &str) -> Option<Self> {
         match encoded {
@@ -63,7 +62,7 @@ mod tests {
     use super::RawBlobRetention;
 
     #[test]
-    fn serde_round_trips_exact_configuration_spellings_and_refuses_transactions()
+    fn serde_round_trips_exact_configuration_spellings_and_refuses_unknown_values()
     -> Result<(), Box<dyn std::error::Error>> {
         for (retention, encoded, full_blocks) in [
             (RawBlobRetention::None, "\"none\"", false),
@@ -81,9 +80,8 @@ mod tests {
             assert_eq!(RawBlobRetention::from_full_blocks(full_blocks), retention);
             assert_eq!(retention.full_blocks(), full_blocks);
         }
-        assert!(serde_json::from_str::<RawBlobRetention>("\"transactions\"").is_err());
-        assert_eq!(RawBlobRetention::from_kebab_case("transactions"), None);
-        assert_eq!(RawBlobRetention::from_kebab_case("transaction"), None);
+        assert!(serde_json::from_str::<RawBlobRetention>("\"invalid\"").is_err());
+        assert_eq!(RawBlobRetention::from_kebab_case("invalid"), None);
         Ok(())
     }
 }

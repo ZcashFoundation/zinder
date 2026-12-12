@@ -78,7 +78,7 @@ Each column counts only the APIs that the project itself serves.
 | Pinned reads across requests | No | No | No | No[^zingod-pinned] | No | Yes[^zinder-pinned] |
 | Index replication or snapshot serving | No | No | Yes[^ztr-replicator] | No | No | No |
 
-Zebra and Zakura start with node JSON-RPC and Indexer gRPC off until you set their listen addresses. In Zinder `0.32.0`, `zinder-compat-lightwalletd`, `zinder-query`, and `zinder-explorer` serve native `gRPC-Web` on the same port when browser origins are configured (and by default on unreleased `main`).[^zinder-grpc-web]
+Zebra and Zakura start with node JSON-RPC and Indexer gRPC off until you set their listen addresses. In Zinder `0.32.0`, `zinder-compat-lightwalletd`, `zinder-query`, and `zinder-explorer` serve native `gRPC-Web` on the same port when browser origins are configured.[^zinder-grpc-web]
 
 ## Chain data
 
@@ -309,7 +309,7 @@ Limits:
 
 Strengths:
 
-- Serves every vendored lightwalletd method (plus native `gRPC-Web` on each gRPC listener when `browser_origins` is set in `0.32.0`, and by default on unreleased `main` with browser CORS in `cors_origins`), alongside native `WalletQuery` (epoch-pinned reads, resumable reorg-aware `ChainEvents`, and `TransparentOutpointSpendStatus`) and optional `zinder-explorer` search and aggregate views.
+- Serves every vendored lightwalletd method, supports native `gRPC-Web` on each gRPC listener,[^zinder-grpc-web] and provides native `WalletQuery` (epoch-pinned reads, resumable reorg-aware `ChainEvents`, and `TransparentOutpointSpendStatus`) and optional `zinder-explorer` search and aggregate views.
 - Runs several serving processes over one host's stores. [Measured Mainnet workload behavior](#measured-mainnet-workload-behavior-zebra-710-height-3593347) has range and restore results.
 - Fails over across ordered validators (`[node]` + `[node_fallbacks.N]`), stays ready during node outages while reporting `served_epoch_age_seconds`, and supports verified edge-snapshot bootstrap ([ADR-0024](../adrs/0024-verified-edge-snapshot-bootstrap.md)) and coherent private backups ([private-backups.md](../runbooks/private-backups.md)).
 
@@ -368,7 +368,7 @@ The tables reflect Zinder `0.32.0` (`ec54937`, reviewed 2026-11-30) alongside Go
 
 [^ztr-p2p]: Embedded mode also serves `CompactTxStreamer` to Zakura's v2 P2P peers ([README.md](https://github.com/zcashlabs/ztreamer/blob/498258159d868d5592ff44c75e9b311353d51e35/README.md#L54-L56), [embedded.rs](https://github.com/zcashlabs/ztreamer/blob/498258159d868d5592ff44c75e9b311353d51e35/crates/daemon/src/embedded.rs#L81-L84), [lib.rs](https://github.com/zcashlabs/ztreamer/blob/498258159d868d5592ff44c75e9b311353d51e35/crates/p2p/src/lib.rs#L1)).
 
-[^zinder-grpc-web]: In Zinder `0.32.0`, `zinder-compat-lightwalletd`, `zinder-query`, and `zinder-explorer` serve native `gRPC-Web` (binary and text) on their existing listeners when `compat.browser_origins`, `query.browser_origins`, or `explorer.browser_origins` is configured; on unreleased `main`, `gRPC-Web` is enabled by default (`compat.grpc_web`, `query.grpc_web`, and `explorer.grpc_web`) and browser CORS access is configured separately in `compat.cors_origins`, `query.cors_origins`, or `explorer.cors_origins` ([integration-surfaces.md](integration-surfaces.md#browser-wallets), [configuration.md](configuration.md#browser-access)).
+[^zinder-grpc-web]: Since `0.33.0`, Zinder enables `gRPC-Web` by default on the lightwalletd, query, and Explorer listeners. Configure browser access separately with `compat.cors_origins`, `query.cors_origins`, or `explorer.cors_origins` ([integration-surfaces.md](integration-surfaces.md#browser-wallets), [configuration.md](configuration.md#browser-access)).
 
 [^zebra-events]: `NonFinalizedStateChange` resumes from known tips for non-finalized blocks only and sends no undo events ([indexer.proto](https://github.com/ZcashFoundation/zebra/blob/86f3ac7e4dcf7644a88222b8678790ed68734e63/zebra-rpc/proto/indexer.proto#L73-L78)).
 

@@ -87,7 +87,6 @@ pub struct DarksideArgs {
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq, ValueEnum)]
 pub enum Preset {
     /// Canonical writer plus lightwalletd-compatible reader without wallet projection.
-    #[value(name = "light-wallet", alias = "lightwalletd")]
     LightWallet,
     /// Full wallet serving over canonical and wallet projection stores.
     #[default]
@@ -120,20 +119,16 @@ pub enum ServiceRole {
     /// Canonical store writer and indexer (`zinder-ingest`).
     Ingest,
     /// Wallet projection writer (`zinder-projector`).
-    #[value(alias = "wallet-index")]
     Projector,
     /// Materialized-view writer for the Explorer (`zinder-materializer`).
     Materializer,
     /// Native `WalletQuery` `gRPC` reader (`zinder-query`).
-    #[value(alias = "wallet-grpc")]
     Query,
     /// Lightwalletd-compatible `gRPC` reader (`zinder-compat-lightwalletd`).
-    #[value(name = "compat-lightwalletd", alias = "lightwalletd")]
     CompatLightwalletd,
     /// Explorer materialized-view `gRPC` reader (`zinder-explorer`).
     Explorer,
     /// Cipherscan-compatible REST adapter (`zinder-compat-cipherscan`).
-    #[value(name = "compat-cipherscan", alias = "cipherscan")]
     CompatCipherscan,
 }
 
@@ -296,10 +291,8 @@ impl SnapshotArgs {
 #[derive(Debug, Subcommand)]
 pub enum SnapshotAction {
     /// Export a signed canonical edge-snapshot bundle.
-    #[command(name = "export-edge-snapshot", alias = "export")]
     ExportEdgeSnapshot(ExportArgs),
     /// Bootstrap and verify a canonical store from a signed edge snapshot.
-    #[command(name = "bootstrap-from-snapshot", alias = "import")]
     BootstrapFromSnapshot(BootstrapArgs),
 }
 
@@ -333,7 +326,7 @@ impl BackupArgs {
     #[must_use]
     pub fn into_parts(self) -> (RecoveryCommand, Option<PathBuf>, ProjectorConfigOverrides) {
         let command = match self.action {
-            BackupAction::Backup {
+            BackupAction::Create {
                 archive,
                 capture_timeout_seconds,
                 copy_workers,
@@ -373,8 +366,7 @@ impl BackupArgs {
 #[derive(Debug, Subcommand)]
 pub enum BackupAction {
     /// Capture canonical and wallet stores via the running projector into a sealed backup.
-    #[command(alias = "create")]
-    Backup {
+    Create {
         /// Destination archive directory.
         #[arg(long)]
         archive: PathBuf,
