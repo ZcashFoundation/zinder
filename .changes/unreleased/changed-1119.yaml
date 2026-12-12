@@ -1,0 +1,7 @@
+kind: changed
+body: 'A RocksDB `zinder-compat-lightwalletd` reader now publishes a new tip as soon as ingest control announces the commit, in both wallet and light-wallet serving, instead of on its next `storage.secondary_catchup_interval_ms` tick (1 second by default). It reuses the chain-event subscription it already holds, opens no new connection, and admits the new view with the same checks. The tick remains the fallback while that subscription reconnects, and `zinder-query` still publishes on the tick.'
+time: 2026-12-12T05:40:00Z
+custom:
+    Bump: patch
+    PR: "1119"
+    Upgrade: compatible
