@@ -400,6 +400,9 @@ record and in metrics, not as a readiness cause.
 
 During a canonical migration, the materializer keeps `/healthz` live and retries
 admission. Both `/healthz` and `/readyz` report `MIGRATION_IN_PROGRESS`.
+The next successful canonical catch-up clears that cause even if view replay
+has stopped. View status updates resume, and historical backfills stay
+paused until replay succeeds and covers the admitted tip.
 For `storage_unavailable`, both probes report `STORAGE_UNAVAILABLE`. If the
 active pointer is invalid or its selected generation is missing or unreadable,
 the materializer closes backfills, logs the failure, and exits nonzero. Check

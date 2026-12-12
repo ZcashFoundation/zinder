@@ -812,6 +812,7 @@ impl MaterializedViewTailer {
             return Ok(());
         }
         self.canonical.write().try_catch_up()?;
+        pass.canonical_admitted = true;
         let canonical = self.canonical.read();
         self.replay_event_only_consumers(&canonical, pass)?;
         self.join_transparent_address_ranking_at_genesis(&canonical)?;
@@ -1614,6 +1615,7 @@ impl MaterializedViewTailer {
         backfill_gate: &ViewBackfillGate,
         limits: EffectiveMaterializedViewReplayLimits,
         poll_interval: Duration,
+        replay_succeeded: bool,
     ) {
         record_materialized_view_replay_budget(limits, poll_interval);
         if backfill_gate
@@ -1624,7 +1626,7 @@ impl MaterializedViewTailer {
             return;
         }
         let canonical = self.canonical.read();
-        let caught_up = self.replay_caught_up(&canonical).unwrap_or_else(|error| {
+        let caught_up = replay_succeeded && self.replay_caught_up(&canonical).unwrap_or_else(|error| {
             tracing::warn!(
                 target: "zinder::materializer",
                 event = "materialized_view_replay_gate_refresh_failed",
@@ -2027,13 +2029,20 @@ async fn run_materialized_view_tailer(
         match run_materialized_view_tailer_pass(&tailer, budget, &ranking_build, &backfill_gate)
             .await
         {
-            Ok(next) => budget = next,
+            Ok((next, replay_succeeded)) => {
+                budget = next;
+                tailer.refresh_replay_status(
+                    &backfill_gate,
+                    effective_limits,
+                    poll_interval,
+                    replay_succeeded,
+                );
+            }
             Err(error) => {
                 cancel.cancel();
                 break Err(error);
             }
         }
-        tailer.refresh_replay_status(&backfill_gate, effective_limits, poll_interval);
         if let Some(cursor_risk) = cursor_risk.as_mut() {
             cursor_risk.observe(&tailer.materialized_view_store);
         }
@@ -2062,7 +2071,7 @@ async fn run_materialized_view_tailer_pass(
     budget: MaterializedViewReplayBudget,
     ranking_build: &Arc<RankingBuildProgress>,
     backfill_gate: &ViewBackfillGate,
-) -> Result<MaterializedViewReplayBudget, MaterializerError> {
+) -> Result<(MaterializedViewReplayBudget, bool), MaterializerError> {
     let started_at = Instant::now();
     let pass_tailer = Arc::clone(tailer);
     let ranking_build = Arc::clone(ranking_build);
@@ -2074,17 +2083,18 @@ async fn run_materialized_view_tailer_pass(
         if paused {
             pass_tailer.prevout_caches.release_replay();
             let selection = pass_tailer.canonical.write().check_generation();
-            return (budget, selection.map_err(MaterializerError::from));
+            return (budget, false, selection.map_err(MaterializerError::from));
         }
         let mut pass = ReplayPass::new(budget).with_ranking_build(ranking_build);
         let outcome = pass_tailer.catch_up_with_pass(&mut pass);
-        (pass.budget, outcome)
+        (pass.budget, pass.canonical_admitted, outcome)
     })
     .await;
-    let (budget, outcome) = match joined {
-        Ok((budget, outcome)) => (Some(budget), outcome),
+    let (budget, canonical_admitted, outcome) = match joined {
+        Ok(completed) => completed,
         Err(join_error) => (
-            None,
+            fallback_budget,
+            false,
             Err(MaterializerError::BlockingTaskFailed {
                 reason: join_error.to_string(),
             }),
@@ -2093,8 +2103,9 @@ async fn run_materialized_view_tailer_pass(
     // A pointer check can revoke admission but only a full catch-up can restore it.
     if !paused || outcome.is_err() {
         record_materialized_view_tailer_tick(started_at, &outcome);
-        publish_canonical_catchup(backfill_gate, &outcome);
+        publish_canonical_catchup(backfill_gate, canonical_admitted, &outcome);
     }
+    let replay_succeeded = outcome.is_ok();
     if let Err(error) = outcome {
         if let MaterializerError::CanonicalStore(canonical) = &error
             && fatal_canonical_refusal(canonical)
@@ -2108,7 +2119,7 @@ async fn run_materialized_view_tailer_pass(
             "materialized-view tailer failed to replay canonical transitions; retrying"
         );
     }
-    Ok(budget.unwrap_or(fallback_budget))
+    Ok((budget, replay_succeeded))
 }
 
 pub(crate) fn fatal_canonical_refusal(error: &CanonicalStoreError) -> bool {
@@ -2118,14 +2129,18 @@ pub(crate) fn fatal_canonical_refusal(error: &CanonicalStoreError) -> bool {
 
 // An old generation can still match every view checkpoint. Keep backfills
 // closed until the secondary has admitted its replacement.
-fn publish_canonical_catchup(gate: &ViewBackfillGate, outcome: &Result<(), MaterializerError>) {
+fn publish_canonical_catchup(
+    gate: &ViewBackfillGate,
+    canonical_admitted: bool,
+    outcome: &Result<(), MaterializerError>,
+) {
     let cause = match outcome {
         Err(MaterializerError::CanonicalStore(CanonicalStoreError::Header(refusal))) => {
             (*refusal).into()
         }
         Err(MaterializerError::CanonicalStore(_)) => ReadinessCause::StorageUnavailable,
-        Ok(()) => ReadinessCause::Ready,
-        Err(_) => return,
+        _ if canonical_admitted => ReadinessCause::Ready,
+        _ => return,
     };
     if cause != ReadinessCause::Ready {
         gate.set_materialized_views_caught_up(false);
@@ -2294,6 +2309,8 @@ pub fn spawn_materialized_view_replay_budget_metrics_task(
 /// Mutable state one catch-up pass carries across its dispatched pages.
 struct ReplayPass {
     budget: MaterializedViewReplayBudget,
+    // View replay can fail after the canonical reader has recovered.
+    canonical_admitted: bool,
     last_status_persist: Option<Instant>,
     /// Progress shared between the spawned tailer's replay and its ranking
     /// build worker, absent when no build worker runs beside replay.
@@ -2304,6 +2321,7 @@ impl ReplayPass {
     const fn new(budget: MaterializedViewReplayBudget) -> Self {
         Self {
             budget,
+            canonical_admitted: false,
             last_status_persist: None,
             ranking_build: None,
         }
@@ -2816,6 +2834,7 @@ mod tests {
         assert!(gate.is_open());
         publish_canonical_catchup(
             &gate,
+            true,
             &Err(MaterializerError::MaterializedViewDispatch(
                 "view failure".into(),
             )),
@@ -2828,10 +2847,12 @@ mod tests {
                 source: std::io::ErrorKind::InvalidData.into(),
             },
         ] {
-            publish_canonical_catchup(&gate, &Err(error.into()));
+            publish_canonical_catchup(&gate, false, &Err(error.into()));
             assert_eq!(readiness.report().cause, ReadinessCause::StorageUnavailable);
             assert!(!gate.is_open());
-            publish_canonical_catchup(&gate, &Ok(()));
+            publish_canonical_catchup(&gate, false, &Ok(()));
+            assert_eq!(readiness.report().cause, ReadinessCause::StorageUnavailable);
+            publish_canonical_catchup(&gate, true, &Ok(()));
             assert_eq!(readiness.report().cause, ReadinessCause::Ready);
             assert!(!gate.is_open());
             gate.set_materialized_views_caught_up(true);
