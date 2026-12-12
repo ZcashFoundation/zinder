@@ -71,7 +71,7 @@ Both `wallet` and `light-wallet` serving support every method in the table below
 | `GetStandardFee` | Served when a configured node implements `getstandardfee` | See [`GetStandardFee`](#getstandardfee) |
 | `Ping` | Refused unless enabled | See above |
 
-Local wallet reads that span several lookups use the chain epoch captured by the handler. Block-range streams follow the chain under the continuity rules below. Light-wallet's forwarded reads follow the method-specific checks below and the admission rules in [Node-forwarded reads](#node-forwarded-reads). A runtime that is not ready rejects new requests with `UNAVAILABLE` and `SERVICE_NOT_READY`, as [Readiness](readiness.md) describes.
+Local wallet reads that span several lookups use the chain epoch captured by the handler. In wallet serving, the handler holds that epoch only while it reads by it, so client traffic does not delay the publication of a new tip; [Wallet data plane](../architecture/wallet-data-plane.md#how-long-an-epoch-stays-readable) gives the retention. Block-range streams follow the chain under the continuity rules below. Light-wallet's forwarded reads follow the method-specific checks below and the admission rules in [Node-forwarded reads](#node-forwarded-reads). A runtime that is not ready rejects new requests with `UNAVAILABLE` and `SERVICE_NOT_READY`, as [Readiness](readiness.md) describes.
 
 ## Node-forwarded reads
 
