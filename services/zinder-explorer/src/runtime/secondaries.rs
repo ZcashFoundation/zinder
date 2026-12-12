@@ -131,18 +131,41 @@ impl ViewAttachment {
         state.store.clone()
     }
 
+    pub(super) fn catch_up(&self) -> Option<Result<(), MaterializedViewStoreError>> {
+        let store = self.store()?;
+        let repairing = store.repair_pending();
+        let outcome = store.try_catch_up();
+        if outcome.is_ok() && repairing != store.repair_pending() {
+            self.report_identities(&store);
+        }
+        if matches!(outcome, Err(MaterializedViewStoreError::GenerationChanged)) {
+            let mut state = self.state.lock();
+            self.adapter.detach_retired_views();
+            state.store = None;
+            state.next_attempt_at = Instant::now();
+            drop(state);
+            self.readiness.set_materialized_view_identities(Vec::new());
+        }
+        Some(outcome)
+    }
+
+    fn report_identities(&self, store: &MaterializedViewStore) {
+        self.readiness.set_materialized_view_identities(
+            store
+                .consumer_identities()
+                .filter(|identity| store.has_consumer(*identity))
+                .map(|identity| identity.as_str().to_owned())
+                .collect(),
+        );
+    }
+
     fn try_attach(&self, reported: &mut Option<String>) -> Option<MaterializedViewStore> {
         let reason = match try_open_materialized_view_store(&self.explorer_config) {
             Ok(ViewStoreOpen::Admitted(store)) => {
                 // Only this task attaches, so the slot is still empty here.
                 let attached = self.adapter.attach_materialized_view_store(store.clone());
-                debug_assert!(attached, "the view store attaches once");
-                self.readiness.set_materialized_view_identities(
-                    store
-                        .consumer_identities()
-                        .map(|identity| identity.as_str().to_owned())
-                        .collect(),
-                );
+                debug_assert!(attached, "only one view generation attaches at a time");
+                self.report_identities(&store);
                 tracing::info!(
                     target: "zinder::explorer",
                     event = "materialized_view_store_attached",

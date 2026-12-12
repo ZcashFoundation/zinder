@@ -365,22 +365,36 @@ fn seed_backfills(
 }
 
 async fn publish_rebuilt_views(
-    rebuild: zinder_store::DerivedStoreRebuild,
+    mut rebuild: zinder_store::DerivedStoreRebuild,
     views: &MaterializedViewStore,
+    canonical: &Arc<RwLock<RocksDbCanonicalSecondary>>,
     gate: &ViewBackfillGate,
     cancel: &CancellationToken,
 ) -> Result<(), MaterializerError> {
-    tokio::select! {
-        biased;
-        () = cancel.cancelled() => return Ok(()),
-        () = gate.wait_for_replay() => {}
-    }
-    let store = views.clone();
-    tokio::task::spawn_blocking(move || store.publish_rebuild(rebuild))
+    loop {
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => return Ok(()),
+            () = gate.wait_for_replay() => {}
+        }
+        let store = views.clone();
+        let canonical = Arc::clone(canonical);
+        let retry = tokio::task::spawn_blocking(move || {
+            let guard = canonical.read();
+            let epoch = guard.chain_epoch()?;
+            let tip = zinder_core::BlockId::new(epoch.visible_tip_height, epoch.visible_tip_hash);
+            let outcome = store.try_publish_rebuild(rebuild, tip)?;
+            drop(guard);
+            Ok::<_, MaterializerError>(outcome)
+        })
         .await
         .map_err(|error| MaterializerError::BlockingTaskFailed {
             reason: error.to_string(),
         })??;
+        let Some(reservation) = retry else { break };
+        rebuild = reservation;
+        gate.set_materialized_views_caught_up(false);
+    }
     let composed = gate.readiness();
     publish_admitted(&composed.runtime_readiness(), &composed, views);
     Ok(())
@@ -410,8 +424,14 @@ async fn await_view_workers(
         tailer,
     } = workers;
     let publication = if let Some(rebuild) = rebuild {
-        let outcome =
-            publish_rebuilt_views(rebuild, &materialized_view_store, &backfill_gate, &cancel).await;
+        let outcome = publish_rebuilt_views(
+            rebuild,
+            &materialized_view_store,
+            &canonical,
+            &backfill_gate,
+            &cancel,
+        )
+        .await;
         if outcome.is_err() {
             cancel.cancel();
         }
@@ -847,6 +867,31 @@ mod tests {
         Ok(())
     }
 
+    fn publication_source(
+        dir: &std::path::Path,
+    ) -> eyre::Result<(
+        zinder_testkit::CanonicalWriterFixture,
+        super::Arc<super::RwLock<super::RocksDbCanonicalSecondary>>,
+    )> {
+        let chain =
+            zinder_testkit::ChainFixture::new(zinder_core::Network::ZcashRegtest).extend_blocks(2);
+        let writer = zinder_testkit::CanonicalWriterFixture::publish(
+            &zinder_testkit::CanonicalBaseline::new(&chain),
+            &zinder_testkit::sample_regtest_upgrade_activations(),
+        )?;
+        let reader = super::RocksDbCanonicalSecondary::open_ready_adopting_writer_schedule(
+            writer.canonical_primary_path(),
+            dir.join("reader"),
+            zinder_core::Network::ZcashRegtest,
+            super::CanonicalStoreRequirements::for_blob_retention(
+                zinder_store::RawBlobRetention::None,
+            ),
+            super::CanonicalReorgPolicy::new(100)?,
+            zinder_store::RocksDbResourceBudget::for_local_tests(),
+        )?;
+        Ok((writer, super::Arc::new(super::RwLock::new(reader))))
+    }
+
     #[tokio::test]
     async fn a_stop_after_gate_notification_prevents_view_publication() -> eyre::Result<()> {
         let temporary = tempfile::tempdir()?;
@@ -867,6 +912,7 @@ mod tests {
         let result = super::publish_rebuilt_views(
             rebuild.ok_or_else(|| eyre::eyre!("missing rebuild"))?,
             &store,
+            &publication_source(temporary.path())?.1,
             &gate,
             &super::CancellationToken::new(),
         )
@@ -909,6 +955,7 @@ mod tests {
         super::publish_rebuilt_views(
             rebuild.ok_or_else(|| eyre::eyre!("missing rebuild"))?,
             &store,
+            &publication_source(temporary.path())?.1,
             &gate,
             &cancel,
         )
@@ -939,7 +986,19 @@ mod tests {
         ));
         let cancel = super::CancellationToken::new();
         super::publish_rebuilding(&gate.readiness());
-        let publication = super::publish_rebuilt_views(rebuild, &store, &gate, &cancel);
+        let (_writer, canonical) = publication_source(temporary.path())?;
+        let epoch = canonical.read().chain_epoch()?;
+        store.put_consumer_state(
+            zinder_materialized_views::TRANSPARENT_OUTPOINT_SPEND_CONSUMER_NAME,
+            zinder_materialized_views::MaterializedViewState {
+                chain_epoch_id: epoch.id,
+                tip_height: epoch.visible_tip_height,
+                tip_hash: epoch.visible_tip_hash,
+                revision: 1,
+                coverage: None,
+            },
+        )?;
+        let publication = super::publish_rebuilt_views(rebuild, &store, &canonical, &gate, &cancel);
         tokio::pin!(publication);
         tokio::select! {
             biased;

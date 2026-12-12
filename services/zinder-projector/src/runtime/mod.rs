@@ -339,7 +339,7 @@ async fn project_wallet(
     // Admission needs the wallet cursor to choose a fence. Only the phase
     // performing the current operation owns its failure.
     let admission = active_phase.replace(StartupPhase::RecoverState.start());
-    let startup = prepare_wallet(config, canonical.reorg_policy())?;
+    let startup = prepare_wallet_off_thread(config.clone(), canonical.reorg_policy()).await?;
     let recovery = std::mem::replace(active_phase, admission);
     let resumable_source = startup.source();
     let mut startup_readiness = resumable_source.map_or_else(
@@ -939,6 +939,13 @@ fn wallet_path_error(config: &ProjectorConfig, source: std::io::Error) -> RocksD
     }
 }
 
+async fn prepare_wallet_off_thread(
+    config: ProjectorConfig,
+    policy: CanonicalReorgPolicy,
+) -> Result<WalletStartup, ProjectorError> {
+    tokio::task::spawn_blocking(move || prepare_wallet(&config, policy)).await?
+}
+
 fn prepare_wallet(
     config: &ProjectorConfig,
     policy: CanonicalReorgPolicy,
@@ -947,7 +954,7 @@ fn prepare_wallet(
     let mut build_config = config.clone();
     build_config.wallet_path = DerivedStoreRebuild::active_path(root)
         .map_err(|source| wallet_path_error(config, source))?;
-    let (resume, rebuild) = match open_resumable_wallet(&build_config, policy) {
+    let (resume, rebuild) = match open_resumable_wallet(&build_config, policy, None) {
         Err(ProjectorError::WalletStore(RocksDbWalletError::Header(
             zinder_store::StoreAdmissionError::RebuildRequired,
         ))) => {
@@ -956,7 +963,7 @@ fn prepare_wallet(
             rebuild
                 .staging_path()
                 .clone_into(&mut build_config.wallet_path);
-            let resume = match open_resumable_wallet(&build_config, policy) {
+            let resume = match open_resumable_wallet(&build_config, policy, Some(&rebuild)) {
                 Err(ProjectorError::WalletStore(RocksDbWalletError::Header(
                     zinder_store::StoreAdmissionError::RebuildRequired,
                 ))) => {
@@ -981,6 +988,7 @@ fn prepare_wallet(
 fn open_resumable_wallet(
     config: &config::ProjectorConfig,
     canonical_reorg_policy: CanonicalReorgPolicy,
+    rebuild: Option<&DerivedStoreRebuild>,
 ) -> Result<Option<RocksDbWalletFollowingStore>, ProjectorError> {
     if !config.wallet_path.exists() {
         return Ok(None);
@@ -995,12 +1003,15 @@ fn open_resumable_wallet(
             Ok(Some(wallet))
         }
         Err(zinder_wallet_rocksdb::RocksDbWalletError::StoreNotReady { .. }) => {
-            RocksDbWalletBuildStore::open(
+            let building = RocksDbWalletBuildStore::open(
                 &config.wallet_path,
                 config.network,
                 config.wallet_rocksdb_budget,
-            )?
-            .discard_unpublished()?;
+            )?;
+            match rebuild {
+                Some(reservation) => building.discard_unpublished_sibling(reservation)?,
+                None => building.discard_unpublished()?,
+            }
             tracing::info!(
                 target: "zinder::projector",
                 event = "wallet_projection_unpublished_build_discarded",
@@ -3515,7 +3526,7 @@ mod tests {
         canonical_secondary_path: PathBuf,
         wallet_path: PathBuf,
     ) -> Result<super::config::ProjectorConfig, Box<dyn std::error::Error>> {
-        Ok(super::config::load_projector_config_with_env(
+        let mut config = super::config::load_projector_config_with_env(
             None,
             super::config::ProjectorConfigOverrides {
                 network: Some("zcash-regtest".to_owned()),
@@ -3526,7 +3537,9 @@ mod tests {
                 ..Default::default()
             },
             std::iter::empty(),
-        )?)
+        )?;
+        config.min_free_bytes = 0;
+        Ok(config)
     }
 
     #[test]
@@ -3646,6 +3659,10 @@ mod tests {
             .await?
             .ok_or("cancelled")?;
         drop(wallet);
+        #[cfg(unix)]
+        let alias = temporary.path().join("wallet-alias");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&root, &alias)?;
         let reader = RocksDbWalletSecondary::open_ready(
             &root,
             temporary.path().join("reader"),
@@ -3669,11 +3686,66 @@ mod tests {
         assert!(root.join("CURRENT").exists());
         drop(reader);
         assert_eq!(prune()?, 1);
+        #[cfg(unix)]
+        assert!(RocksDbWalletSecondary::primary_is_ready(
+            &alias,
+            config.network
+        )?);
         assert!(!root.join("CURRENT").exists());
         assert!(RocksDbWalletSecondary::primary_is_ready(
             &root,
             config.network
         )?);
+        Ok(())
+    }
+
+    #[test]
+    fn a_building_sibling_is_retired_before_recursive_deletion()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use zinder_store::{DerivedStoreRebuild, RocksDbOpenRole, open_bounded_rocksdb};
+        let dir = TempDir::new()?;
+        let root = dir.path().join("wallet");
+        let config = test_projector_config(
+            dir.path().join("canonical"),
+            dir.path().join("secondary"),
+            root.clone(),
+        )?;
+        let policy = CanonicalReorgPolicy::new(3)?;
+        let old = open_bounded_rocksdb(
+            RocksDbOpenRole::Primary { path: &root },
+            config.wallet_rocksdb_budget,
+            |_, _| Vec::new(),
+        )?;
+        old.db.put(b"legacy", b"unmodified")?;
+        drop(old);
+        let reservation = DerivedStoreRebuild::begin(&root, &root)?;
+        let staging = reservation.staging_path().to_owned();
+        super::RocksDbWalletBuildStore::create_fresh(
+            &staging,
+            config.network,
+            zinder_wallet_projection::WalletProjectionBuildPlan::new(BlockId::new(
+                BlockHeight::new(1),
+                zinder_core::BlockHash::from_bytes([1; 32]),
+            )),
+            3,
+            config.wallet_rocksdb_budget,
+        )?;
+        drop(reservation);
+        let pin = std::fs::File::open(&staging)?;
+        pin.try_lock_shared()?;
+        assert!(super::prepare_wallet(&config, policy).is_err());
+        assert!(staging.join("CURRENT").is_file());
+        drop(pin);
+        let mut name = staging.as_os_str().to_os_string();
+        name.push(".discarding");
+        let retired = PathBuf::from(name);
+        std::fs::rename(&staging, &retired)?;
+        std::fs::remove_file(retired.join("CURRENT"))?;
+        let startup = super::prepare_wallet(&config, policy)?;
+        assert!(startup.resume.is_none());
+        assert!(!retired.try_exists()?);
+        assert_eq!(startup.build_config.wallet_path, staging);
+        assert_eq!(DerivedStoreRebuild::active_path(&root)?, root);
         Ok(())
     }
 
