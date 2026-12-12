@@ -27,12 +27,13 @@ SELECT EXISTS (
        )
        OR EXISTS (SELECT FROM relations c WHERE pg_catalog.pg_has_role(r.oid, c.relowner, 'MEMBER'))
 ) AS can_administer, EXISTS (
-    -- Runtime grants require no predefined role. MEMBER includes indirect
-    -- grants even when a membership disables both INHERIT and SET.
+    -- MEMBER includes the login itself and indirect grants, even when a
+    -- membership disables both INHERIT and SET.
     SELECT FROM runtime_roles r CROSS JOIN pg_catalog.pg_roles elevated
-    WHERE pg_catalog.starts_with(elevated.rolname, 'pg_')
+    WHERE (elevated.rolreplication OR elevated.rolbypassrls
+           OR pg_catalog.starts_with(elevated.rolname, 'pg_'))
       AND pg_catalog.pg_has_role(r.oid, elevated.oid, 'MEMBER')
-) AS has_predefined_role, EXISTS (
+) AS has_privileged_role, EXISTS (
     SELECT FROM runtime_roles r CROSS JOIN relations c
     WHERE CASE
         WHEN c.relkind = 'S' THEN pg_catalog.has_sequence_privilege(r.oid, c.oid, 'SELECT,USAGE,UPDATE')

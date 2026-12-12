@@ -84,9 +84,10 @@ across the cluster, so use them only within one trust boundary.
    schema in it, and every relation in the Zinder schema.
    Zinder checks the login, the active role, and every role the login can
    assume with `SET ROLE`. A startup role override still permits `RESET ROLE`.
-   Runtime logins need no predefined PostgreSQL roles. Remove direct and
-   indirect memberships in all `pg_*` roles, including `pg_monitor` and
-   `pg_signal_backend`. Admission checks [membership](https://www.postgresql.org/docs/18/functions-info.html#FUNCTIONS-INFO-ACCESS-TABLE)
+   Remove `REPLICATION` and `BYPASSRLS` from runtime logins. Remove direct
+   and indirect memberships in roles with either attribute and in all
+   predefined `pg_*` roles, including `pg_monitor` and `pg_signal_backend`.
+   Admission checks [membership](https://www.postgresql.org/docs/18/functions-info.html#FUNCTIONS-INFO-ACCESS-TABLE)
    even when a grant disables both `INHERIT` and `SET`. Use a separate login
    for monitoring or benchmarks that require additional privileges.
    Remove memberships with `ADMIN OPTION` because they let the login grant
