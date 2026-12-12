@@ -2,20 +2,20 @@
 
 use zinder_proto::capabilities::{
     WALLET_ADDRESS_TRANSPARENT_BALANCES_V2, WALLET_ADDRESS_TRANSPARENT_BATCH_UNSPENT_OUTPUTS_V2,
-    WALLET_ADDRESS_TRANSPARENT_HISTORY_V2, WALLET_ADDRESS_TRANSPARENT_UNSPENT_OUTPUTS_V2,
-    WALLET_BROADCAST_TRANSACTION_V1, WALLET_EVENTS_CHAIN_V1, WALLET_EVENTS_MEMPOOL_V3,
-    WALLET_READ_BLOCK_ID_BY_SELECTOR_V1, WALLET_READ_CHAIN_VALUE_POOLS_AT_TIP_V1,
-    WALLET_READ_COMPACT_BLOCK_IRONWOOD_V2, WALLET_READ_COMPACT_BLOCK_RANGE_V2,
-    WALLET_READ_COMPACT_BLOCK_RANGE_V3, WALLET_READ_COMPACT_NULLIFIER_RANGE_V1,
-    WALLET_READ_FULL_BLOCK_AT_V1, WALLET_READ_FULL_BLOCK_RANGE_V1,
-    WALLET_READ_NETWORK_UPGRADE_ACTIVATIONS_V1, WALLET_READ_SERVER_INFO_V2,
-    WALLET_READ_SETTLED_TIP_BLOCK_V1, WALLET_READ_STANDARD_FEE_V1,
+    WALLET_ADDRESS_TRANSPARENT_HISTORY_V2, WALLET_ADDRESS_TRANSPARENT_UNSPENT_OUTPUT_TX_INDEX_V1,
+    WALLET_ADDRESS_TRANSPARENT_UNSPENT_OUTPUTS_V2, WALLET_BROADCAST_TRANSACTION_V1,
+    WALLET_EVENTS_CHAIN_V1, WALLET_EVENTS_MEMPOOL_V3, WALLET_READ_BLOCK_ID_BY_SELECTOR_V1,
+    WALLET_READ_CHAIN_VALUE_POOLS_AT_TIP_V1, WALLET_READ_COMPACT_BLOCK_IRONWOOD_V2,
+    WALLET_READ_COMPACT_BLOCK_RANGE_V2, WALLET_READ_COMPACT_BLOCK_RANGE_V3,
+    WALLET_READ_COMPACT_NULLIFIER_RANGE_V1, WALLET_READ_FULL_BLOCK_AT_V1,
+    WALLET_READ_FULL_BLOCK_RANGE_V1, WALLET_READ_NETWORK_UPGRADE_ACTIVATIONS_V1,
+    WALLET_READ_SERVER_INFO_V2, WALLET_READ_SETTLED_TIP_BLOCK_V1, WALLET_READ_STANDARD_FEE_V1,
     WALLET_READ_SUBTREE_ROOTS_IN_RANGE_V1, WALLET_READ_SUBTREE_ROOTS_IRONWOOD_V1,
     WALLET_READ_TRANSACTION_BY_ID_V3, WALLET_READ_TRANSACTION_BYTES_V1,
-    WALLET_READ_TRANSACTION_BYTES_V2, WALLET_READ_TRANSPARENT_OUTPOINT_SPEND_STATUS_V2,
-    WALLET_READ_TREE_STATE_AT_HEIGHT_V2, WALLET_READ_VISIBLE_TIP_BLOCK_V1,
-    WALLET_READ_VISIBLE_TIP_PIN_V1, WALLET_READ_WIDE_COMPACT_BLOCK_RANGE_V1,
-    WALLET_SNAPSHOT_MEMPOOL_V4,
+    WALLET_READ_TRANSACTION_BYTES_V2, WALLET_READ_TRANSACTION_STATUS_V1,
+    WALLET_READ_TRANSPARENT_OUTPOINT_SPEND_STATUS_V2, WALLET_READ_TREE_STATE_AT_HEIGHT_V2,
+    WALLET_READ_VISIBLE_TIP_BLOCK_V1, WALLET_READ_VISIBLE_TIP_PIN_V1,
+    WALLET_READ_WIDE_COMPACT_BLOCK_RANGE_V1, WALLET_SNAPSHOT_MEMPOOL_V4,
 };
 
 /// A wallet-plane capability advertised by a Zinder endpoint.
@@ -48,6 +48,9 @@ pub enum Capability {
     SubtreeRootsIronwood,
     /// Canonical-or-mempool transaction lookup by transaction identifier.
     Transaction,
+    /// Transaction lookup that answers with status only and never needs the
+    /// transaction body.
+    TransactionStatus,
     /// Raw bytes for every mined transaction on [`Self::Transaction`] at the
     /// time of the `ServerInfo` call.
     ///
@@ -68,6 +71,10 @@ pub enum Capability {
     TransactionBytesForProcessLifetime,
     /// Transparent unspent outputs for one address.
     TransparentAddressUnspentOutputs,
+    /// Position of the creating transaction inside its block on every
+    /// transparent unspent output, which tells a coinbase output (position 0)
+    /// from any other.
+    TransparentUnspentOutputTxIndex,
     /// Ascending transparent-address transaction history.
     TransparentAddressHistory,
     /// Unspent, spent, or not-found status of transparent outpoints.
@@ -121,9 +128,13 @@ impl Capability {
             Self::SubtreeRoots => WALLET_READ_SUBTREE_ROOTS_IN_RANGE_V1,
             Self::SubtreeRootsIronwood => WALLET_READ_SUBTREE_ROOTS_IRONWOOD_V1,
             Self::Transaction => WALLET_READ_TRANSACTION_BY_ID_V3,
+            Self::TransactionStatus => WALLET_READ_TRANSACTION_STATUS_V1,
             Self::TransactionBytes => WALLET_READ_TRANSACTION_BYTES_V2,
             Self::TransactionBytesForProcessLifetime => WALLET_READ_TRANSACTION_BYTES_V1,
             Self::TransparentAddressUnspentOutputs => WALLET_ADDRESS_TRANSPARENT_UNSPENT_OUTPUTS_V2,
+            Self::TransparentUnspentOutputTxIndex => {
+                WALLET_ADDRESS_TRANSPARENT_UNSPENT_OUTPUT_TX_INDEX_V1
+            }
             Self::TransparentAddressHistory => WALLET_ADDRESS_TRANSPARENT_HISTORY_V2,
             Self::TransparentOutpointSpendStatus => {
                 WALLET_READ_TRANSPARENT_OUTPOINT_SPEND_STATUS_V2
@@ -162,9 +173,13 @@ impl Capability {
             WALLET_READ_SUBTREE_ROOTS_IN_RANGE_V1 => Self::SubtreeRoots,
             WALLET_READ_SUBTREE_ROOTS_IRONWOOD_V1 => Self::SubtreeRootsIronwood,
             WALLET_READ_TRANSACTION_BY_ID_V3 => Self::Transaction,
+            WALLET_READ_TRANSACTION_STATUS_V1 => Self::TransactionStatus,
             WALLET_READ_TRANSACTION_BYTES_V2 => Self::TransactionBytes,
             WALLET_READ_TRANSACTION_BYTES_V1 => Self::TransactionBytesForProcessLifetime,
             WALLET_ADDRESS_TRANSPARENT_UNSPENT_OUTPUTS_V2 => Self::TransparentAddressUnspentOutputs,
+            WALLET_ADDRESS_TRANSPARENT_UNSPENT_OUTPUT_TX_INDEX_V1 => {
+                Self::TransparentUnspentOutputTxIndex
+            }
             WALLET_ADDRESS_TRANSPARENT_HISTORY_V2 => Self::TransparentAddressHistory,
             WALLET_READ_TRANSPARENT_OUTPOINT_SPEND_STATUS_V2 => {
                 Self::TransparentOutpointSpendStatus

@@ -34,12 +34,13 @@ use zinder_wallet_projection::{
 
 use crate::{
     AdmittedIngestControl, ArtifactKey, BlockHeaderAtEpoch, BlockIdAtEpoch,
-    COMPACT_BLOCK_STREAM_SUB_READ_BYTES, ChainEvents, CompactBlock, CompactBlockRange,
-    CompactBlockStream, DEFAULT_MAX_COMPACT_BLOCK_RANGE, DEFAULT_MAX_FULL_BLOCK_RANGE,
-    FULL_BLOCK_STREAM_CHANNEL_CAPACITY, FULL_BLOCK_STREAM_SUB_READ_BLOCKS, FullBlock,
-    FullBlockStream, NativeWalletEndpointCapabilities, OrderedBroadcaster, QueryError,
-    ServedTipSnapshot, ServedTreeStateHex, SettledTipBlock, SpendStatusReadEnd, SubtreeRoots,
-    TransactionStatus, TransparentAddressTxIds, TransparentAddressTxIdsInRangeRequest,
+    COMPACT_BLOCK_STREAM_SUB_READ_BYTES, ChainEpochHold, ChainEvents, CompactBlock,
+    CompactBlockRange, CompactBlockStream, DEFAULT_MAX_COMPACT_BLOCK_RANGE,
+    DEFAULT_MAX_FULL_BLOCK_RANGE, FULL_BLOCK_STREAM_CHANNEL_CAPACITY,
+    FULL_BLOCK_STREAM_SUB_READ_BLOCKS, FullBlock, FullBlockStream, IndexedTransaction,
+    NativeWalletEndpointCapabilities, OrderedBroadcaster, QueryError, ServedTipSnapshot,
+    ServedTreeStateHex, SettledTipBlock, SpendStatusReadEnd, SubtreeRoots, TransactionStatus,
+    TransparentAddressTxIds, TransparentAddressTxIdsInRangeRequest,
     TransparentAddressUnspentOutputs, TransparentAddressUnspentOutputsRequest,
     TransparentOutpointSpendStatuses, TreeState, TreeStateFrontiers, UpstreamNodeCapabilities,
     VisibleTipBlock, WalletQueryApi, WalletServingPairSlot, WalletServingReadPair,
@@ -212,9 +213,11 @@ mod tests {
     use zinder_core::{
         BlockHash, BlockHeight, BlockId, CanonicalBlockFactsSequenceDigest,
         CanonicalBlockFactsSequenceDigestVersion, ChainEpochId, Network, TransparentLockHash,
+        TxStatus,
     };
     use zinder_testkit::{
-        ChainFixture, WalletServingStoreFixture, sample_regtest_upgrade_activations,
+        ChainFixture, FixtureTransactionRows, WalletServingStoreFixture,
+        sample_regtest_upgrade_activations,
     };
     use zinder_wallet_projection::{
         WalletAddressTransactionKey, WalletCanonicalSourceIdentity, WalletProjectionSourcePosition,
@@ -265,6 +268,54 @@ mod tests {
         ));
         assert_eq!(tokio::time::Instant::now(), deadline);
         assert!(pair.has_missing_table_file());
+        Ok(())
+    }
+
+    /// A status-only lookup on a store that retains bodies never makes the
+    /// body read, so a failing body read cannot fail it.
+    #[tokio::test(start_paused = true)]
+    async fn transaction_status_never_reads_a_retained_body() -> Result<(), Box<dyn Error>> {
+        let mined_id = zinder_core::TransactionId::from_bytes([0x5c; 32]);
+        let chain = ChainFixture::new(Network::ZcashRegtest)
+            .with_raw_blob_retention(zinder_store::RawBlobRetention::All)
+            .extend_blocks(1);
+        let tip = chain
+            .blocks()
+            .last()
+            .cloned()
+            .ok_or("missing fixture tip")?;
+        let chain = chain.with_transaction_rows(FixtureTransactionRows::from_raw_transaction(
+            mined_id,
+            tip.height,
+            tip.hash,
+            0,
+            b"retained-body".to_vec(),
+        ));
+        let mut store =
+            WalletServingStoreFixture::from_chain(&chain, &sample_regtest_upgrade_activations())?;
+        let (canonical, wallet) = store.take_readers()?;
+        let reader = Arc::new(ObservedCanonicalReader::new(RocksDbCanonicalReader::new(
+            canonical,
+        )?));
+        // The body read is `mined_transaction`; make it fail.
+        reader.fail_next_mined_transaction();
+        let pair = Arc::new(WalletServingReadPair::new(
+            Arc::<ObservedCanonicalReader>::clone(&reader),
+            Arc::new(RocksDbWalletReader::new(wallet)),
+        )?);
+        let query = WalletServingQuery::from_serving_pair_slot(WalletServingPairSlot::new(
+            Arc::clone(&pair),
+        ));
+
+        let lookup = query.transaction_status(mined_id, None).await?;
+
+        let TxStatus::Mined(mined) = lookup.status else {
+            return Err(format!("expected a mined status, got {:?}", lookup.status).into());
+        };
+        assert_eq!(mined.location.transaction_id, mined_id);
+        assert_eq!(mined.location.block_height, tip.height);
+        assert_eq!(mined.raw_transaction_bytes, None);
+        assert!(!pair.has_missing_table_file());
         Ok(())
     }
 
@@ -776,12 +827,36 @@ impl<Broadcaster, NativeIngest> WalletServingQuery<Broadcaster, NativeIngest> {
         at_epoch_id: Option<ChainEpochId>,
     ) -> Result<TransactionStatus, QueryError> {
         let chain_epoch = Self::chain_epoch(pair, at_epoch_id)?;
-        let Some(transaction) = pair
+        let transaction = pair
             .canonical()
             .mined_transaction(id)
             .await
-            .map_err(QueryError::canonical_read)?
-        else {
+            .map_err(QueryError::canonical_read)?;
+        Self::canonical_transaction_status(pair, chain_epoch, transaction)
+    }
+
+    /// Reads the canonical status of `id` without its body, so a body the
+    /// store cannot read never fails the lookup.
+    async fn canonical_transaction_without_body(
+        pair: &WalletServingReadPair,
+        id: TransactionId,
+        at_epoch_id: Option<ChainEpochId>,
+    ) -> Result<TransactionStatus, QueryError> {
+        let chain_epoch = Self::chain_epoch(pair, at_epoch_id)?;
+        let transaction = pair
+            .canonical()
+            .mined_transaction_without_body(id)
+            .await
+            .map_err(QueryError::canonical_read)?;
+        Self::canonical_transaction_status(pair, chain_epoch, transaction)
+    }
+
+    fn canonical_transaction_status(
+        pair: &WalletServingReadPair,
+        chain_epoch: ChainEpoch,
+        transaction: Option<IndexedTransaction>,
+    ) -> Result<TransactionStatus, QueryError> {
+        let Some(transaction) = transaction else {
             return Ok(TransactionStatus {
                 chain_epoch,
                 status: TxStatus::NotFound,
@@ -1235,6 +1310,24 @@ where
         .await
     }
 
+    async fn hold_visible_tip_block(
+        &self,
+    ) -> Result<(VisibleTipBlock, ChainEpochHold), QueryError> {
+        serving_read::record("visible_tip_block", None, async {
+            let (pair, hold) = self.serving_pair_slot.capture_held();
+            let chain_epoch = pair.chain_epoch();
+            Ok((
+                VisibleTipBlock {
+                    height: chain_epoch.visible_tip_height,
+                    block_hash: chain_epoch.visible_tip_hash,
+                    chain_epoch,
+                },
+                hold,
+            ))
+        })
+        .await
+    }
+
     async fn served_tip_snapshot(&self) -> Result<ServedTipSnapshot, QueryError> {
         serving_read::record("visible_tip_block", None, async {
             if let Some(snapshot) = self.serving_pair_slot.with_ephemeral(|pair| {
@@ -1588,6 +1681,21 @@ where
             }
             Ok(lookup)
         })
+        .await
+    }
+
+    async fn transaction_status(
+        &self,
+        transaction_id: TransactionId,
+        at_epoch_id: Option<ChainEpochId>,
+    ) -> Result<TransactionStatus, QueryError> {
+        serving_read::run(
+            "transaction_status",
+            self.pin(at_epoch_id),
+            move |pair| async move {
+                Self::canonical_transaction_without_body(&pair, transaction_id, at_epoch_id).await
+            },
+        )
         .await
     }
 

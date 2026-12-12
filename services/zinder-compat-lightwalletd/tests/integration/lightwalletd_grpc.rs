@@ -16,7 +16,7 @@ use std::{
     num::{NonZeroU16, NonZeroU32},
     sync::{
         Arc,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
 };
 use tokio::net::TcpListener;
@@ -3485,7 +3485,16 @@ struct EpochPinRecorder<Inner> {
 struct GatedChunkRead {
     range: BlockHeightRange,
     max_bytes: usize,
+    cancel: Option<Arc<AtomicBool>>,
     release: tokio::sync::oneshot::Sender<()>,
+}
+
+impl GatedChunkRead {
+    fn is_cancelled(&self) -> bool {
+        self.cancel
+            .as_ref()
+            .is_some_and(|cancel| cancel.load(Ordering::Acquire))
+    }
 }
 
 /// A gate on one read that tells the test when the read has reached it.
@@ -3964,6 +3973,7 @@ impl<Inner: WalletQueryApi + Clone> WalletQueryApi for EpochPinRecorder<Inner> {
                     .send(GatedChunkRead {
                         range: block_range,
                         max_bytes,
+                        cancel: None,
                         release,
                     })
                     .is_ok()
@@ -4034,18 +4044,20 @@ impl<Inner: WalletQueryApi + Clone> WalletQueryApi for EpochPinRecorder<Inner> {
         &self,
         request: zinder_store::EncodedCompactBlockRangeRequest,
         at_epoch_id: Option<ChainEpochId>,
-        cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
+        cancel: Option<Arc<AtomicBool>>,
     ) -> Result<Option<zinder_store::EncodedCompactBlockRange>, QueryError> {
         if !self.expose_encoded_range {
             return Ok(None);
         }
         if let Some(gates) = self.gated_chunk_reads.clone() {
+            let read_cancel = cancel.clone();
             tokio::task::spawn_blocking(move || {
                 let (release, gate) = tokio::sync::oneshot::channel();
                 if gates
                     .send(GatedChunkRead {
                         range: request.range,
                         max_bytes: request.max_bytes,
+                        cancel: read_cancel,
                         release,
                     })
                     .is_ok()

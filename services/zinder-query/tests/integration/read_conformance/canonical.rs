@@ -9,7 +9,7 @@ use zinder_core::{
     Network, SUBTREE_LEAF_COUNT, ShieldedProtocol, SubtreeRootHash, SubtreeRootIndex,
     SubtreeRootRange, TransactionId,
 };
-use zinder_query::{ArtifactKey, CanonicalReader, StorageReadError};
+use zinder_query::{ArtifactKey, CanonicalReader, IndexedTransaction, StorageReadError};
 use zinder_store::{
     ArtifactFamily, BlockHashLookup, CanonicalActivationSchedule, CanonicalBuildSubtreeRoot,
     ChainEvent, ChainEventEnvelope, ChainEventStreamFamily, EventStreamStartPosition, HeightOrder,
@@ -220,6 +220,17 @@ pub(crate) async fn mined_transactions_are_found_or_proven_absent<H: ReaderHarne
         .mined_transaction(mined)
         .await?
         .ok_or_else(|| eyre!("the mined transaction must be found"))?;
+    assert_eq!(
+        reader.mined_transaction_without_body(mined).await?,
+        Some(IndexedTransaction {
+            transaction_blob: None,
+            ..transaction.clone()
+        })
+    );
+    assert_eq!(
+        reader.mined_transaction_without_body(never_mined()).await?,
+        None
+    );
     assert_eq!(transaction.location.transaction_id, mined);
     assert_eq!(transaction.location.block_height, block.height);
     assert_eq!(transaction.location.block_hash, block.hash);
@@ -271,6 +282,12 @@ pub(crate) async fn a_checkpointed_store_cannot_prove_an_absence<H: ReaderHarnes
         BlockHeight::new(3)
     );
     match reader.mined_transaction(never_mined()).await {
+        Err(StorageReadError::CanonicalHistoryUnavailable {
+            first_available_height,
+        }) => assert_eq!(first_available_height, BlockHeight::new(3)),
+        other => return Err(eyre!("expected an unprovable absence, got {other:?}")),
+    }
+    match reader.mined_transaction_without_body(never_mined()).await {
         Err(StorageReadError::CanonicalHistoryUnavailable {
             first_available_height,
         }) => assert_eq!(first_available_height, BlockHeight::new(3)),
