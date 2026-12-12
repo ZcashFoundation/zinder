@@ -471,6 +471,9 @@ See [Tree-state densification](../architecture/chain-ingestion.md#tree-state-den
 (`ZINDER_STORAGE__POSTGRES__STATEMENT_TIMEOUT_MS`) defaults to 15,000 ms.
 Explicit PostgreSQL read transactions apply this value with
 `SET LOCAL statement_timeout` at the start of the transaction.
+The startup role check uses this read budget. A stalled connection causes
+the runtime to retry until PostgreSQL responds or the process shuts down.
+A login with ownership or object creation rights fails startup immediately.
 
 Eligible reads can use a single statement when the executing backend already
 enforces a positive timeout at or below the Zinder setting. If the backend
