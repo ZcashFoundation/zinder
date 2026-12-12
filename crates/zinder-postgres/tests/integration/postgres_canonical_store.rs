@@ -40,6 +40,7 @@ use zinder_store::{
 use zinder_testkit::sample_regtest_upgrade_activations;
 
 mod fee_commit_proxy;
+mod formats;
 mod memory_seal_parity;
 mod mempool_membership;
 mod replica_admission;

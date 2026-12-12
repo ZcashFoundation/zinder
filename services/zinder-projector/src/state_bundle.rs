@@ -1683,7 +1683,7 @@ fn validate_root_entries(root: &Path, allowed: &[&str]) -> Result<(), StateBundl
     Ok(())
 }
 
-fn publish_manifest_last(
+pub(crate) fn publish_manifest_last(
     paths: &StateBundleCapturePaths,
     manifest: &StateBundleManifest,
 ) -> Result<(), StateBundleError> {

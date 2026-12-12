@@ -164,6 +164,12 @@ if [[ -n "$ci_pr_workflow" ]]; then
     echo "CI admission rejected: the PostgreSQL driver gate must run the CLI role and migration tests" >&2
     exit 1
   fi
+  if ! grep -Fxq '        run: python3 scripts/check-formats.py --base HEAD^1' "$ci_pr_workflow" \
+    || ! grep -Eq '^        image: postgres:18\.[0-9]+-bookworm@sha256:[a-f0-9]{64}$' "$ci_pr_workflow" \
+    || ! grep -Fxq '          ZINDER_TEST_POSTGRES_CONTAINER: ${{ job.services.postgres.id }}' <<< "$postgres_driver_step"; then
+    echo "CI admission rejected: compare formats.lock with the PR base and use the pinned PostgreSQL 18 service for pg_dump" >&2
+    exit 1
+  fi
   query_pin_step="$(awk '
     /^      - name: / { in_step = ($0 == "      - name: Test (PostgreSQL 18 query cache pin)") }
     in_step { print }

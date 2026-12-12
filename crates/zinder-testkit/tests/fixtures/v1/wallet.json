@@ -1,0 +1,34 @@
+{
+  "block_hash_by_height": [
+    2,
+    "8a17d83db660cab3e079e5f25690282aec05a2474e69151646a9665a23f6c0fb"
+  ],
+  "default": [
+    2,
+    "1cc8ac69aab39ab69f9228588f499e1d9d7b165e0577c9441c0fd77691a947cb"
+  ],
+  "reorg_undo": [
+    1,
+    "4c6f60a0b0d9038b3361aedc2987dcf0994a576fe283fe6f8b743618ec850185"
+  ],
+  "transparent_address_balance": [
+    1,
+    "8534201ab6bd1f89003eeeecfdf8cac448a3bfdc63a44c4c75df9fb5ec4de4ef"
+  ],
+  "transparent_address_transaction": [
+    1,
+    "26e0fce077e89040cdfef25847e1a6b818f5f3a06a43b69570be7bac68c618c2"
+  ],
+  "transparent_spent_output": [
+    0,
+    "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+  ],
+  "transparent_unspent_output": [
+    1,
+    "059592386ec4320f935cd75ad450c99bd1969050a34a588236a1b2a4809f1e1e"
+  ],
+  "transparent_unspent_output_by_address": [
+    1,
+    "9c98d391c9050e7bdde95d72696cdedebc39f094f7bd2d2f762ee367e7fb8905"
+  ]
+}

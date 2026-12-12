@@ -28,8 +28,10 @@ parking_lot.workspace = true
 prost.workspace = true
 prost-types.workspace = true
 rand = "0.10.4"
+rust-rocksdb.workspace = true
 serde.workspace = true
 serde_json = { workspace = true, features = ["raw_value"] }
+sha2.workspace = true
 secp256k1 = { workspace = true, default-features = false, features = ["alloc"] }
 sapling.workspace = true
 tempfile.workspace = true
@@ -59,6 +61,7 @@ zinder-source.workspace = true
 zinder-store.workspace = true
 zinder-wallet-rocksdb.workspace = true
 zip32.workspace = true
+zstd.workspace = true
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["macros", "rt"] }

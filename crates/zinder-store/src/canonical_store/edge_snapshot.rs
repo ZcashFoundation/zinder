@@ -609,8 +609,17 @@ pub fn export_edge_snapshot(
     create_private_dir(&clean_bundle)?;
     copy.create_owner_checkpoint_physical(clean_bundle.join(CANONICAL))?;
     drop(copy);
+    seal_snapshot(&clean_bundle, anchors, &key)?;
+    publish(&clean_bundle, &output)
+}
+
+fn seal_snapshot(
+    clean_bundle: &Path,
+    anchors: ManifestAnchors,
+    key: &Ed25519KeyPair,
+) -> Result<(), EdgeSnapshotError> {
     let mut files = Vec::new();
-    for (relative, path) in inventory(&clean_bundle)? {
+    for (relative, path) in inventory(clean_bundle)? {
         let (bytes, sha256) = transfer(&path, None, None)?;
         if Path::new(&relative).extension() == Some(std::ffi::OsStr::new("log")) && bytes != 0 {
             return Err(refused("exported checkpoint contains a nonempty WAL"));
@@ -636,8 +645,7 @@ pub fn export_edge_snapshot(
         key.sign(&signature_message(&encoded)).as_ref(),
     )?;
     fs::write(clean_bundle.join(MANIFEST_FILE), encoded)?;
-    sync_tree(&clean_bundle)?;
-    publish(&clean_bundle, &output)
+    sync_tree(clean_bundle)
 }
 
 /// A canonical destination and its exclusively reserved private workspaces.

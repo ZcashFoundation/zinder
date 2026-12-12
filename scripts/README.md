@@ -6,6 +6,7 @@ Every tracked script, harness, fixture helper, and policy asset under `scripts/`
 
 | File | Purpose |
 | --- | --- |
+| [check-formats.py](check-formats.py) | Checks stored format versions and SHA-256 pins, and regenerates the [Regtest vectors](../docs/runbooks/testing.md#stored-format-gate) |
 | [check-native-proto-closure.sh](check-native-proto-closure.sh) | Verifies the native `zinder-proto` descriptor closure has no missing or drifting imports |
 | [check-sdk-dependency-requirement.sh](check-sdk-dependency-requirement.sh) | Checks dependency requirements for publishable SDK crates |
 | [check-sdk-package-policy.sh](check-sdk-package-policy.sh) | Enforces MSRV, metadata, and workspace policy for publishable SDK crates |
@@ -22,6 +23,7 @@ Every tracked script, harness, fixture helper, and policy asset under `scripts/`
 | [runbook-lint.sh](runbook-lint.sh) | Lints documented test commands and `bash -n` syntax of fenced `bash` blocks in runbooks |
 | [test-canonical-storage-defaults.py](test-canonical-storage-defaults.py) | Tests canonical storage configuration defaults and `data_dir` path derivation |
 | [test-changelog.sh](test-changelog.sh) | Self-tests changelog fragment validation and release prep scripts |
+| [test-check-formats.py](test-check-formats.py) | Tests the format gate against modified fixtures, DDL, and upgrade declarations |
 | [test-deployment-admission.sh](test-deployment-admission.sh) | Self-tests deployment admission checks against passing and failing deployment fixtures |
 | [test-compat-lightwalletd-caddyfile.sh](test-compat-lightwalletd-caddyfile.sh) | Validates the reference Caddyfile and checks its TLS protocols, readiness gate, and upstream forwarding with Docker |
 | [test-native-systemd-config.sh](test-native-systemd-config.sh) | Checks that the shipped native systemd configuration uses distinct loopback listeners |

@@ -13,7 +13,7 @@ Tests are split into tiers by where they live. Each tier has a
 | --- | --- | --- | --- | --- |
 | T0 unit | `#[cfg(test)]` modules in `src/` | `ci` | Nothing | Every pull request |
 | T1 integration | `tests/integration/` | `ci` | Nothing | Every pull request |
-| T1 PostgreSQL | Selected tests in `zinder-bench`, `zinder-postgres`, `zinder-compat-lightwalletd`, and `zinder-ingest` | `ci-postgres` | A disposable PostgreSQL database | Every pull request |
+| T1 PostgreSQL | Selected tests in `zinder`, `zinder-bench`, `zinder-postgres`, `zinder-compat-lightwalletd`, `zinder-explorer`, and `zinder-ingest` | `ci-postgres` | A disposable PostgreSQL database and `pg_dump` | Every pull request |
 | T2 perf | `tests/perf/`, or a crate's `#[cfg(test)] mod perf` when the code it measures is private to the crate | `ci-perf` | Nothing | Every pull request |
 | T3 live | `tests/live/` | `ci-live` | A running node, and for some tests more endpoints | Nightly, on node-facing pull requests, and weekly on Testnet |
 | T4 parity | `tests/parity/` in `zinder-client` | `ci-parity` | Nothing; it uses fixtures | Every pull request |
@@ -100,10 +100,63 @@ Buf and serves them as published releases through a fake `gh`.
 answers pull request lookups through a fake `gh`. None of them needs the
 network. The `proto breaking` job runs all three before comparing contracts.
 
+### Stored format gate
+
+Run the format checks before changing a store or an artifact. Set
+`ZINDER_TEST_POSTGRES_DATABASE_URL` to a [disposable database](#postgresql-gate)
+and install PostgreSQL 18's `pg_dump` on your path. For a local PostgreSQL
+container, you can set `ZINDER_TEST_POSTGRES_CONTAINER` to its name or ID to
+run the container's `pg_dump` over its local socket, as CI does.
+
+```bash
+python3 scripts/check-formats.py --base origin/main
+cargo nextest run --profile=ci -E 'test(golden_format_) | test(formats_lock_)'
+cargo nextest run --profile=ci-postgres --run-ignored=all -E 'test(golden_format_)'
+```
+
+Use the target branch in place of `origin/main` for a stacked change.
+[`formats.lock`](../../formats.lock) pins each format version, the SHA-256
+of each [Regtest fixture](../../crates/zinder-testkit/tests/fixtures/v1)
+and migration file, and a digest over the sorted paths and hashes. CI also
+compares the lock with the pull request base. Updating the hashes alone
+cannot approve a format change.
+
+The `ci` profile opens the canonical, wallet, and view checkpoints, verifies
+the state bundle and recovery archive, and bootstraps the signed edge
+snapshot. The snapshot retains heights 4,059 through 4,096 to reach a
+settled snapshot boundary. The canonical test runs a test-only no-op step
+into a sibling generation and compares the sequence digest, row counts,
+and ordered key and value digests for every family with a fresh build.
+The rebuild uses the fixture's cursor key and the step's target header.
+
+The `ci-postgres` profile applies the embedded migrations in an empty schema,
+checks the ledger, and compares `pg_dump --schema-only` with the golden SQL.
+It restores the dumped schema, two blocks of seeded rows, and both segment
+blobs in isolation, reapplies migrations, and reads both compact blocks.
+The comparison excludes dump comments, random restriction tokens, owners,
+and grants. The lock covers the original SQL, including grants.
+
+For an intended change, follow [ADR-0004, decision 9](../adrs/0004-storage-and-deployment-topologies.md#decision).
+
+1. Advance the affected version in code and in `formats.lock` by one.
+   Register the adjacent canonical step, or declare `projection-rebuild`
+   for a wallet or view change in the [release fragment](../../.changes/README.md#upgrade-classes).
+   For an artifact that must be recreated, set `"upgrade": "rebuild"` on
+   its lock entry.
+2. Keep the previous fixture and its reader test. Add the new writer and
+   equivalence case under `golden_format_` and capture its inputs under
+   `crates/zinder-testkit/tests/fixtures/v<N>/`. The compressed `.zst`
+   checkpoints are one-time inputs because RocksDB assigns database IDs
+   and Zinder generates cursor keys. Never replace a released checkpoint.
+3. Run `python3 scripts/check-formats.py --write` with the disposable database
+   configured. The script reuses the physical inputs and regenerates the
+   vectors, manifests, signature, SQL, and pins. Review the diff, then run
+   the checks above. A second generation must produce identical bytes.
+
 ### PostgreSQL gate
 
-The direct PostgreSQL gate covers the benchmark, canonical store,
-lightwalletd compatibility, and ingest lifecycle. Use a disposable database.
+The direct PostgreSQL gate covers the CLI, benchmark, canonical store,
+lightwalletd compatibility, Explorer, and ingest lifecycle. Use a disposable database.
 Each test removes what an earlier run left behind, so repeated runs can share
 one database. Connect as a superuser so the tier can create and drop temporary
 roles for the privilege checks.
@@ -112,8 +165,7 @@ shows how to start and remove that database.
 
 ```bash
 ZINDER_TEST_POSTGRES_DATABASE_URL='postgresql://zinder_bench:zinder_bench_local_only@127.0.0.1:55432/zinder_bench' \
-  cargo nextest run --profile=ci-postgres --run-ignored=all \
-    -E 'package(=zinder-bench) | package(=zinder-postgres) | package(=zinder-compat-lightwalletd) | package(=zinder-ingest)'
+  cargo nextest run --profile=ci-postgres --run-ignored=all
 ```
 
 Set `ZINDER_TEST_POSTGRES_READER_DATABASE_URL` to a `PgBouncer` endpoint in
@@ -122,7 +174,7 @@ readers through the pooler, and set `ZINDER_TEST_POSTGRES_POOLER_ADMIN_DATABASE_
 to that pooler's admin console (database `pgbouncer`, a user in
 `admin_users`). A pooled run needs the admin console to confirm that every
 reader connects through the pooler and to record its settings. CI runs the
-four-package selection against PostgreSQL 18 directly. It also runs the
+full profile against PostgreSQL 18 directly. It also runs the
 `zinder-bench` and `zinder-postgres` selection through `PgBouncer` on
 PostgreSQL 18 and directly on PostgreSQL 17. A separate PostgreSQL 18
 invocation runs the `zinder-query` regression for tree-state cache reads

@@ -1,0 +1,54 @@
+{
+  "block_hash_index": [
+    2,
+    "e237a93312882dc229491d5f0890fadb074043381d474eaf87ccce159fd0ece4"
+  ],
+  "block_header": [
+    2,
+    "3e7700dd5b07bb9665a77440645ea6c57a67019aae1637a9e8fbc61f250f86cd"
+  ],
+  "chain_epoch": [
+    1,
+    "cefef4813cfa71bbdb067fa8fe8adace200cf79d8d8d322589fbf0d0f9cdba3a"
+  ],
+  "chain_event": [
+    1,
+    "66854185862448748e77594a3cf4e7257e7c0de12cb1ebb39b78c616718842e3"
+  ],
+  "default": [
+    3,
+    "0c6c3ca1d5ea030bb93e1a364dd4d30fedb2d7eb844279eeebfa0fb86e5fb4c6"
+  ],
+  "displaced_block_facts": [
+    0,
+    "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+  ],
+  "live_tail_block": [
+    2,
+    "55d29f2815911739b81ebbd18172c968b7db3660a49b5bad4ce5e64f65ca9320"
+  ],
+  "live_tail_raw_block": [
+    0,
+    "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+  ],
+  "mempool_event": [
+    0,
+    "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+  ],
+  "settled_segment_index": [
+    0,
+    "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+  ],
+  "subtree_root": [
+    0,
+    "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+  ],
+  "transaction_location": [
+    1,
+    "5dc5e624a8cd29a58941adfdebf9918d1f759000b4941fc3424d4fbe298ae46e"
+  ],
+  "tree_state_checkpoint": [
+    2,
+    "9f1178ea1b3bb27a12373ae84dcd9d586b1e5bee782369126b607587c73ecc6a"
+  ]
+}

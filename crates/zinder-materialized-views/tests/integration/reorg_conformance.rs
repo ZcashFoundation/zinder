@@ -1210,3 +1210,44 @@ fn ranking_snapshot_rows(block: &BlockCommitContext) -> Vec<TransparentAddressRa
 const fn range(start: u32, end: u32) -> BlockHeightRange {
     BlockHeightRange::inclusive(BlockHeight::new(start), BlockHeight::new(end))
 }
+
+#[test]
+fn golden_format_view_container() -> eyre::Result<()> {
+    use zinder_materialized_views::MATERIALIZED_VIEW_STORE_FORMAT_VERSION;
+    use zinder_testkit::formats;
+
+    let chain = Chain::build(2, PREFIX_BRANCH, &Chain::default());
+    let rebuilt = ReplayStore::open(FIXTURE_REORG_WINDOW_BLOCKS, UndoRows::Pruned)
+        .map_err(|error| eyre::eyre!("{error}"))?;
+    rebuilt
+        .commit_in_chunks(&chain, 1)
+        .map_err(|error| eyre::eyre!("{error}"))?;
+    let root = TempDir::new()?;
+    let fresh = root.path().join("fresh");
+    rebuilt.store.create_checkpoint(&fresh)?;
+    let golden = root.path().join("views");
+    formats::v1_checkpoint("views", &fresh, &golden)?;
+    let rows = formats::family_digests(&fresh)?;
+    formats::vector(
+        "views",
+        MATERIALIZED_VIEW_STORE_FORMAT_VERSION,
+        "views.json",
+        &serde_json::to_vec_pretty(&rows)?,
+    )?;
+    assert_eq!(
+        formats::family_digests(&golden)?,
+        rows,
+        "views: v1 differs from rebuilt container"
+    );
+    let reopened = MaterializedViewStore::open_explorer_views(
+        &golden,
+        MaterializedViewStoreOptions {
+            sync_writes: false,
+            consumers: MaterializedViewStore::bundled_consumers(),
+            rocksdb_resource_budget: RocksDbResourceBudget::for_local_tests(),
+            reorg_policy: Some(CanonicalReorgPolicy::new(FIXTURE_REORG_WINDOW_BLOCKS)?),
+        },
+    )?;
+    assert!(reopened.has_explorer_view_manifest());
+    Ok(())
+}

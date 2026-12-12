@@ -509,3 +509,95 @@ pub(super) fn test_migration(
     assert!(!contiguous(runner.steps, 1, 3));
     runner.run(action)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::canonical_store::control::encode_ready_store_control_with_revisions;
+    use zinder_testkit::formats;
+
+    #[test]
+    fn golden_format_canonical_migrated_equals_rebuilt() -> eyre::Result<()> {
+        let version = CANONICAL_HEADER.schema_version;
+        assert!(
+            has_path(1, version),
+            "canonical: register every adjacent migration from v1"
+        );
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().join("canonical");
+        let mut fixture = formats::regtest_writer()?;
+        let fresh = temp.path().join("rebuilt");
+        fixture
+            .take_canonical_primary()?
+            .create_owner_checkpoint_physical(&fresh)?;
+        formats::v1_checkpoint("canonical", &fresh, &root)?;
+
+        let budget = RocksDbResourceBudget::for_local_tests();
+        let original = open_canonical_admission_probe(&root, budget)?;
+        let key = control(&root, &original.db)?.cursor_auth_key;
+        drop(original);
+        let installed = RocksDbCanonicalStore::migrate(&root, RocksDbMigration::Apply)?;
+        assert_eq!(installed.schema_version, Some(version));
+        let current = RocksDbCanonicalStore::active_path(&root)?;
+        let rebuilt = open_bounded_rocksdb(
+            RocksDbOpenRole::ExistingPrimary { path: &fresh },
+            budget,
+            canonical_column_family_descriptors,
+        )?;
+        let stored = control(&fresh, &rebuilt.db)?;
+        let CanonicalStoreBuildState::Ready(ready) = stored.build_state else {
+            return Err(eyre::eyre!("canonical: rebuilt store is not READY"));
+        };
+        // Only the cursor key is random. The no-op must preserve the original key.
+        let encoded = encode_ready_store_control_with_revisions(
+            &stored.build_plan,
+            key,
+            &ready,
+            stored.revisions(),
+        )?;
+        rebuilt.db.put(STORE_CONTROL_KEY, encoded)?;
+        drop(rebuilt);
+        let rows = formats::family_digests(&fresh)?;
+        formats::vector(
+            "canonical",
+            version,
+            "canonical.json",
+            &serde_json::to_vec_pretty(&rows)?,
+        )?;
+        assert_eq!(
+            formats::family_digests(&current)?,
+            rows,
+            "canonical: v1 differs from rebuilt rows"
+        );
+        let status = test_migration(&root, RocksDbMigration::Apply)?;
+        assert_eq!(status.schema_version, Some(2));
+        let migrated = RocksDbCanonicalStore::active_path(&root)?;
+        assert_ne!(migrated, current);
+        assert_eq!(
+            verify(&migrated, 2)?,
+            verify(&fresh, version)?,
+            "canonical: migrated sequence differs from rebuild"
+        );
+
+        // A fresh build at the test step's target differs only in the frozen header.
+        let rebuilt = open_bounded_rocksdb(
+            RocksDbOpenRole::ExistingPrimary { path: &fresh },
+            budget,
+            canonical_column_family_descriptors,
+        )?;
+        let mut writes = WriteBatch::default();
+        StoreHeader {
+            schema_version: 2,
+            ..CANONICAL_HEADER
+        }
+        .initialize(&mut writes);
+        rebuilt.db.write(&writes)?;
+        drop(rebuilt);
+        assert_eq!(
+            formats::family_digests(&migrated)?,
+            formats::family_digests(&fresh)?,
+            "canonical: migrated row digests or family counts differ from rebuild"
+        );
+        Ok(())
+    }
+}

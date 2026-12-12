@@ -168,10 +168,7 @@ mod tests {
 
     use sha2::{Digest, Sha256};
     use tempfile::TempDir;
-    use zinder_core::{
-        BlockHeight, MempoolEvictionReason, TransactionId, TransparentOutPoint,
-        TransparentUnspentOutput, UnixTimestampMillis,
-    };
+    use zinder_core::{BlockHeight, MempoolEvictionReason, TransactionId, UnixTimestampMillis};
     use zinder_rocksdb_bulk_load::BulkLoadError;
     use zinder_store::{
         CanonicalEventHistoryRequest, ChainEventEnvelope, ChainEventHistoryRequest,
@@ -180,7 +177,7 @@ mod tests {
         RocksDbResourceBudget,
     };
     use zinder_testkit::{
-        CanonicalBaseline, CanonicalWriterFixture, ChainFixture, TransparentTestKey,
+        CanonicalBaseline, CanonicalWriterFixture, ChainFixture, formats,
         sample_regtest_upgrade_activations,
     };
     use zinder_wallet_rocksdb::{
@@ -228,24 +225,80 @@ mod tests {
     }
 
     fn capture_fixture(root: &Path) -> eyre::Result<(PathBuf, [u8; 32])> {
-        let chain = ChainFixture::new(Network::ZcashRegtest).extend_blocks(2);
-        let credit_block = chain
-            .block_at(BlockHeight::new(2))
-            .ok_or_else(|| eyre::eyre!("missing credit block"))?;
-        let script = TransparentTestKey::from_seed(&[42; 32])?.address_script_bytes();
-        let credit = TransparentUnspentOutput::new(
-            script,
-            TransparentOutPoint::new(TransactionId::from_bytes([1; 32]), 0),
-            10,
-            credit_block.height,
-            credit_block.hash,
-        );
-        let chain = chain.with_address_output_index(credit);
-        let mut writer = CanonicalWriterFixture::publish(
-            &CanonicalBaseline::new(&chain).with_settled_tip(BlockHeight::new(1)),
-            &sample_regtest_upgrade_activations(),
-        )?;
+        let mut writer = formats::regtest_writer()?;
         capture_checkpoints(root, &mut writer.take_canonical_primary()?)
+    }
+
+    #[test]
+    fn golden_format_wallet_state_bundle_and_recovery_archive() -> eyre::Result<()> {
+        use crate::recovery_archive::RECOVERY_ARCHIVE_FORMAT_VERSION;
+        use zinder_wallet_projection::WALLET_PROJECTION_SCHEMA_VERSION;
+        use zinder_wallet_rocksdb::RocksDbWalletFollowingStore;
+
+        let temporary = TempDir::new()?;
+        let root = temporary.path();
+        let network = Network::ZcashRegtest;
+        let (fresh, _) = capture_fixture(root)?;
+        let staging = root.join("golden");
+        fs::create_dir(&staging)?;
+        let paths = prepare_state_bundle_capture(&staging, "backup")?;
+        let rebuilt = fresh.join("backup");
+        formats::v1_checkpoint(
+            "canonical",
+            &rebuilt.join(CANONICAL_CHECKPOINT_DIRECTORY_NAME),
+            paths.canonical_checkpoint(),
+        )?;
+        let fresh_wallet = rebuilt.join(WALLET_CHECKPOINT_DIRECTORY_NAME);
+        formats::v1_checkpoint("wallet", &fresh_wallet, paths.wallet_checkpoint())?;
+        let rows = formats::family_digests(&fresh_wallet)?;
+        assert_eq!(
+            formats::family_digests(paths.wallet_checkpoint())?,
+            rows,
+            "wallet: v1 differs from rebuilt projection"
+        );
+        formats::vector(
+            "wallet",
+            WALLET_PROJECTION_SCHEMA_VERSION,
+            "wallet.json",
+            &serde_json::to_vec_pretty(&rows)?,
+        )?;
+
+        let budget = RecoveryValidationBudget::default();
+        let canonical = RocksDbCanonicalStore::cold_admit_recovery_checkpoint(
+            paths.canonical_checkpoint(),
+            network,
+            zinder_store::RawBlobRetention::None,
+            zinder_store::CanonicalReorgPolicy::new(100)?,
+        )?;
+        let wallet = RocksDbWalletFollowingStore::cold_admit_recovery_checkpoint(
+            paths.wallet_checkpoint(),
+            network,
+            budget.wallet_admission(root),
+        )?;
+        let manifest = StateBundleManifest::from_checkpoints("backup", &canonical, &wallet)?;
+        crate::state_bundle::publish_manifest_last(&paths, &manifest)?;
+        let inner = formats::vector(
+            "state-bundle",
+            manifest.format_version(),
+            STATE_BUNDLE_MANIFEST_FILE_NAME,
+            &fs::read(paths.manifest())?,
+        )?;
+        let archive = root.join("backup");
+        let digest = export_private_backup(
+            &staging,
+            &archive,
+            network,
+            &Sha256::digest(&inner).into(),
+            budget.into(),
+        )?;
+        formats::vector(
+            "recovery-archive",
+            RECOVERY_ARCHIVE_FORMAT_VERSION,
+            RECOVERY_ARCHIVE_MANIFEST_FILE_NAME,
+            &fs::read(archive.join(RECOVERY_ARCHIVE_MANIFEST_FILE_NAME))?,
+        )?;
+        verify_private_backup(&archive, network, &digest, budget)?;
+        Ok(())
     }
 
     #[test]
