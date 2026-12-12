@@ -5,30 +5,30 @@
   ],
   "default": [
     2,
-    "6529cfb3d22a902c72551c6217aa09c6b78b32fc7e7b5d28ea84cef7e0cecbc6"
+    "120064a920278ed775ac88cd5e735d317698a09e232e49181888bcd01ec37fdb"
   ],
   "reorg_undo": [
     2,
-    "efa403394ae5edfd57bb7ad9b4b391284585ecff960ff29486194f7aa81c5038"
+    "fea08297c5e70d5717cdbbacd74dbb9647320b9bc64c1ef614480df3661b7ea9"
   ],
   "transparent_address_balance": [
-    1,
-    "d457d4841d5e20734f4a57e2c1d7ec0ba02ea0e7500416203b96a5065b11faeb"
+    2,
+    "3b0f221bcf76189a7ab7f7565a9e4ce906bbfb12f46046433b89c71d73b70319"
   ],
   "transparent_address_transaction": [
-    2,
-    "3a86604371529ad1214b5142b915ab99da633168499e9824e37f997f5f6a53cd"
+    4,
+    "9b490a748282c833c591384775e76a778633f0f9a596dccba75fa7962bc71b6e"
   ],
   "transparent_spent_output": [
-    1,
-    "6b744c30d9402e6df17cce08bd27f7262f5aa481d67a4d0cfa9e0b7b16576201"
+    2,
+    "e6bcb84b3effe162e4297a4af5f81c64336c7a6926954e9bc710cff5b40a98d0"
   ],
   "transparent_unspent_output": [
-    3,
-    "18b8afabbec2299e0c8741c37b0d0fc7e5ef04e3558a317c34a5bd86732ab523"
+    4,
+    "1ad84ffdac0717e84f293d5107eb08aa3201687daccf41970a5436ac0aeeabb9"
   ],
   "transparent_unspent_output_by_address": [
-    3,
-    "efda6ef53a607d007e64e35cf407b3c0fe0c032dad52de404a20cd1f6dddfdf6"
+    4,
+    "07024de8116c58600f70ac196fd3fde1ba519d7f61f4db2a7dcbfb079402bc66"
   ]
 }

@@ -13,8 +13,8 @@ use zinder_core::{
     BlockHeight, CommitmentTreeFrontier, CommitmentTreeFrontiers, CompactBlockArtifact,
     CompactSaplingOutput, CompactSaplingSpend, CompactShieldedAction, CompactTransaction,
     CompactTransactionData, MempoolEvictionReason, Network, SUBTREE_LEAF_COUNT, ShieldedProtocol,
-    SubtreeRootHash, SubtreeRootIndex, TransactionId, TransparentOutPoint, TransparentSpendFact,
-    TransparentUnspentOutput, UnixTimestampMillis,
+    SubtreeRootHash, SubtreeRootIndex, TransactionId, TransparentInputFact, TransparentLock,
+    TransparentOutPoint, TransparentSpendFact, TransparentUnspentOutput, UnixTimestampMillis,
 };
 use zinder_store::{
     CanonicalBuildSubtreeRoot, CanonicalReorgPolicy, DEFAULT_SETTLED_SEGMENT_BLOCKS, MempoolEvent,
@@ -28,6 +28,19 @@ use crate::{
 
 const SETTLED: u32 = DEFAULT_SETTLED_SEGMENT_BLOCKS;
 const TIP: BlockHeight = BlockHeight::new(SETTLED + 2);
+const FUNDING_ID: TransactionId = TransactionId::from_bytes([1; 32]);
+const PAYMENT_ID: TransactionId = TransactionId::from_bytes([3; 32]);
+
+/// The payment spends the first post-quantum output after three script outputs.
+pub const POST_QUANTUM_CREDIT: TransparentOutPoint = TransparentOutPoint::new(FUNDING_ID, 3);
+/// Post-quantum change follows the payment's script change.
+pub const POST_QUANTUM_CHANGE: TransparentOutPoint = TransparentOutPoint::new(PAYMENT_ID, 1);
+/// Distinct tags and nonuniform commitment bytes expose field and byte order changes.
+pub const POST_QUANTUM_LOCK: TransparentLock = TransparentLock::PostQuantum {
+    format: 1,
+    scheme: 2,
+    commitment: *b"post-quantum-regtest-wallet-lock",
+};
 
 /// Seals one segment, replaces the live tip with a transparent spend, and records a mempool event.
 pub fn regtest_writer() -> Result<CanonicalWriterFixture> {
@@ -39,7 +52,7 @@ pub fn regtest_writer() -> Result<CanonicalWriterFixture> {
         .ok_or_else(|| eyre!("missing credit block"))?;
     let credit = TransparentUnspentOutput::new(
         TransparentTestKey::from_seed(&[42; 32])?.address_script_bytes(),
-        TransparentOutPoint::new(TransactionId::from_bytes([1; 32]), 1),
+        TransparentOutPoint::new(FUNDING_ID, 1),
         50_000,
         credit_block.height,
         credit_block.hash,
@@ -67,7 +80,18 @@ pub fn regtest_writer() -> Result<CanonicalWriterFixture> {
         output.outpoint.output_index = index;
         history = history.with_address_output_index(output);
     }
-    let history = with_subtrees(history.with_transaction_rows(displaced))?;
+    let post_quantum = TransparentUnspentOutput::with_lock(
+        POST_QUANTUM_LOCK,
+        POST_QUANTUM_CREDIT,
+        12_000,
+        credit.block_height,
+        credit.block_hash,
+    );
+    let history = with_subtrees(
+        history
+            .with_address_output_index(post_quantum)
+            .with_transaction_rows(displaced),
+    )?;
     let baseline = CanonicalBaseline::new(&history)
         .through(BlockHeight::new(SETTLED + 1))
         .with_history_floor(BlockHeight::new(SETTLED - 1))
@@ -103,11 +127,16 @@ fn spending_branch(
         .block_at(TIP)
         .ok_or_else(|| eyre!("missing replacement"))?
         .hash;
-    let id = TransactionId::from_bytes([3; 32]);
+    let mut payment =
+        FixtureTransactionRows::from_raw_transaction(PAYMENT_ID, TIP, hash, 1, [3; 16]);
+    // Version 7 numbers each input list independently from zero.
+    payment
+        .post_quantum_inputs
+        .push(TransparentInputFact::new(0, POST_QUANTUM_CREDIT));
     let spend = TransparentSpendFact::new(
         credit.outpoint,
         0,
-        id,
+        PAYMENT_ID,
         1,
         TIP,
         hash,
@@ -118,8 +147,15 @@ fn spending_branch(
     );
     let change = TransparentUnspentOutput::with_lock(
         credit.lock.clone(),
-        TransparentOutPoint::new(id, 0),
+        TransparentOutPoint::new(PAYMENT_ID, 0),
         30_000,
+        TIP,
+        hash,
+    );
+    let post_quantum_change = TransparentUnspentOutput::with_lock(
+        POST_QUANTUM_LOCK,
+        POST_QUANTUM_CHANGE,
+        9_000,
         TIP,
         hash,
     );
@@ -131,11 +167,10 @@ fn spending_branch(
                 hash,
                 [5; 16],
             ))
-            .with_transaction_rows(FixtureTransactionRows::from_raw_transaction(
-                id, TIP, hash, 1, [3; 16],
-            ))
+            .with_transaction_rows(payment)
             .with_transparent_spend_fact(spend)
-            .with_address_output_index(change),
+            .with_address_output_index(change)
+            .with_address_output_index(post_quantum_change),
     )
 }
 
