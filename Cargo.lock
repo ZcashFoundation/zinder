@@ -6809,6 +6809,8 @@ dependencies = [
  "async-trait",
  "bytes",
  "eyre",
+ "getrandom 0.4.3",
+ "hex",
  "lru",
  "metrics",
  "parking_lot 0.13.0",

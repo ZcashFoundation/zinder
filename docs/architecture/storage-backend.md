@@ -780,15 +780,18 @@ superseded term fails and stops the writer.
 The fence identifies a writer slot by `owner_id`. By default each process
 chooses a random name. With `storage.postgres.writer_id` set, a replacement
 process can reclaim the same slot before the lease expires. A different slot
-must wait for release or expiry. Each takeover advances the lease term and
-assigns a new `instance_id` UUID. The previous process cannot renew, write,
-or release the replacement's leases.
+must wait for release or expiry. Each takeover advances the lease term.
+The previous process cannot renew, write, or release the replacement's leases.
+
+The writer generates its `instance_id` UUID before its first claim and records
+the proposed term before committing. If the commit acknowledgement is lost,
+it can retry against its own UUID or the preceding term left by a rollback.
+A replacement has a different UUID and a newer term, so the retry cannot
+displace it. After a confirmed claim, only the matching UUID permits recovery,
+even after expiry.
 
 If the database connection fails or a writer read exceeds its client deadline,
-ingest retries in process with a one-second delay. A writer that already
-acquired the fence can reacquire it
-only if its instance UUID still matches, even after expiry. This prevents
-a disconnected writer from displacing its replacement. Ingest reopens the
+ingest retries in process with a one-second delay. Ingest reopens the
 published tip under a new term and recertifies the mempool, so it can observe
 a commit whose acknowledgement was lost. If construction never published a
 ready store, ingest starts construction again.

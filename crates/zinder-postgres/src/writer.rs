@@ -87,7 +87,7 @@ pub struct PostgresWriterConfig {
     pub blob_store: std::sync::Arc<dyn SegmentBlobStore>,
     /// Writer slot stored in `canonical_writer_fence`.
     owner_id: String,
-    instance_id: Arc<tokio::sync::Mutex<Option<String>>>,
+    instance: Arc<tokio::sync::Mutex<WriterInstance>>,
     /// Lease duration renewed with `clock_timestamp()` on every transaction.
     pub lease_ttl: Duration,
     /// Target number of blocks per settled segment bundle.
@@ -111,7 +111,7 @@ impl PostgresWriterConfig {
             pool,
             blob_store,
             owner_id: owner_id.into(),
-            instance_id: Arc::default(),
+            instance: Arc::default(),
             lease_ttl: DEFAULT_LEASE_TTL,
             segment_blocks: DEFAULT_SETTLED_SEGMENT_BLOCKS,
             max_segment_bytes: DEFAULT_MAX_SETTLED_SEGMENT_BYTES,
@@ -121,8 +121,13 @@ impl PostgresWriterConfig {
     async fn acquire(&self) -> Result<(PostgresClientPool, u64), PostgresStoreError> {
         let pool = PostgresClientPool::new_async(self.pool.clone()).await?;
         ensure_schema_initialized(&pool).await?;
-        let term =
-            acquire_writer_fence(&pool, &self.owner_id, self.lease_ttl, &self.instance_id).await?;
+        let term = acquire_writer_fence(
+            &pool,
+            &self.owner_id,
+            self.lease_ttl,
+            Arc::clone(&self.instance),
+        )
+        .await?;
         Ok((pool, term))
     }
 }
@@ -2390,74 +2395,125 @@ async fn delete_suffix_from_height_txn(
     Ok(())
 }
 
+#[derive(Debug, Default)]
+struct WriterInstance {
+    id: Option<String>,
+    claim: FenceClaim,
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+enum FenceClaim {
+    #[default]
+    Initial,
+    Committing(i64),
+    Held,
+}
+
+fn new_instance_id() -> Result<String, PostgresStoreError> {
+    let mut bytes = [0_u8; 16];
+    getrandom::fill(&mut bytes).map_err(|source| PostgresStoreError::Config {
+        reason: format!("failed to generate postgres writer instance UUID: {source}"),
+    })?;
+    // UUIDv4 version and variant bits.
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    Ok(hex::encode(bytes))
+}
+
+impl WriterInstance {
+    async fn claim_fence(
+        &mut self,
+        txn: &Transaction<'_>,
+        schema: &str,
+        owner: &str,
+        ttl_secs: f64,
+    ) -> Result<u64, PostgresStoreError> {
+        let id: &String = match &mut self.id {
+            Some(id) => id,
+            None => self.id.insert(new_instance_id()?),
+        };
+        let row = if matches!(self.claim, FenceClaim::Held) {
+            txn.query_typed_opt(
+                &format!(
+                    "UPDATE {schema}.canonical_writer_fence
+                     SET lease_term = lease_term + 1,
+                         lease_expires_at = clock_timestamp() + make_interval(secs => $2),
+                         fenced_at = clock_timestamp()
+                     WHERE id = 1 AND owner_id = $1 AND instance_id = $3::text::uuid
+                     RETURNING lease_term"
+                ),
+                &[(&owner, Type::TEXT), (&ttl_secs, Type::FLOAT8), (id, Type::TEXT)],
+            )
+            .await
+        } else {
+            // A rolled-back first claim leaves the preceding term in place.
+            // A replacement always advances it, even with the same owner.
+            let preceding_term = if let FenceClaim::Committing(term) = self.claim {
+                Some(term - 1)
+            } else {
+                None
+            };
+            txn.query_typed_opt(
+                &format!(
+                    "INSERT INTO {schema}.canonical_writer_fence AS fence
+                         (id, owner_id, instance_id, lease_term, lease_expires_at)
+                     VALUES (1, $1, $3::text::uuid, 1, clock_timestamp() + make_interval(secs => $2))
+                     ON CONFLICT (id) DO UPDATE SET
+                         lease_term = fence.lease_term + 1,
+                         owner_id = EXCLUDED.owner_id, instance_id = EXCLUDED.instance_id,
+                         lease_expires_at = clock_timestamp() + make_interval(secs => $2),
+                         fenced_at = clock_timestamp()
+                     WHERE (fence.owner_id = EXCLUDED.owner_id
+                            OR fence.lease_expires_at < clock_timestamp())
+                       AND ($4 IS NULL OR fence.lease_term = $4
+                            OR fence.instance_id = EXCLUDED.instance_id)
+                     RETURNING lease_term"
+                ),
+                &[(&owner, Type::TEXT), (&ttl_secs, Type::FLOAT8), (id, Type::TEXT), (&preceding_term, Type::INT8)],
+            )
+            .await
+        }
+        .map_err(|err| PostgresStoreError::sql("acquiring writer fence", &err))?
+        .ok_or_else(|| PostgresStoreError::WriterFenceLost {
+            expected_term: 0,
+            reason: if matches!(self.claim, FenceClaim::Initial) {
+                "canonical writer fence is currently held by another owner"
+            } else {
+                "another writer instance took over during recovery"
+            }
+            .to_owned(),
+        })?;
+        let term = row.get(0);
+        let validated = i64_to_u64(term, ArtifactFamily::BlockHeader, "lease_term")?;
+        if matches!(self.claim, FenceClaim::Initial) {
+            self.claim = FenceClaim::Committing(term);
+        }
+        Ok(validated)
+    }
+}
+
 async fn acquire_writer_fence(
     pool: &PostgresClientPool,
     owner_id: &str,
     lease_ttl: Duration,
-    instance_id: &tokio::sync::Mutex<Option<String>>,
+    instance: Arc<tokio::sync::Mutex<WriterInstance>>,
 ) -> Result<u64, PostgresStoreError> {
     let schema = validate_schema_name(pool.schema_name())?.to_owned();
     let owner = owner_id.to_owned();
     let ttl_secs = lease_ttl.as_secs_f64().max(1.0);
-    // A reconnect must never take the slot back from a newer process, even
-    // when an earlier reconnect committed but its acknowledgement was lost.
-    let mut instance = instance_id.lock().await;
-    let previous = instance.clone();
-    let (term, acquired) = pool
+    let instance = instance.lock_owned().await;
+    let (term, mut instance) = pool
         .with_write_transaction("acquiring canonical_writer_fence lease", move |txn| {
             Box::pin(async move {
-                let row = if let Some(id) = &previous {
-                    txn.query_typed_opt(
-                        &format!(
-                            "UPDATE {schema}.canonical_writer_fence
-                             SET lease_term = lease_term + 1,
-                                 lease_expires_at = clock_timestamp() + make_interval(secs => $2),
-                                 fenced_at = clock_timestamp()
-                             WHERE id = 1 AND owner_id = $1 AND instance_id = $3::text::uuid
-                             RETURNING lease_term, instance_id::text"
-                        ),
-                        &[
-                            (&owner, Type::TEXT),
-                            (&ttl_secs, Type::FLOAT8),
-                            (id, Type::TEXT),
-                        ],
-                    )
-                    .await
-                } else {
-                    txn.query_typed_opt(
-                        &format!(
-                            "INSERT INTO {schema}.canonical_writer_fence AS fence
-                                 (id, owner_id, lease_term, lease_expires_at)
-                             VALUES (1, $1, 1, clock_timestamp() + make_interval(secs => $2))
-                             ON CONFLICT (id) DO UPDATE SET
-                                 lease_term = fence.lease_term + 1,
-                                 owner_id = EXCLUDED.owner_id, instance_id = EXCLUDED.instance_id,
-                                 lease_expires_at = clock_timestamp() + make_interval(secs => $2),
-                                 fenced_at = clock_timestamp()
-                             WHERE fence.owner_id = EXCLUDED.owner_id
-                                OR fence.lease_expires_at < clock_timestamp()
-                             RETURNING lease_term, instance_id::text"
-                        ),
-                        &[(&owner, Type::TEXT), (&ttl_secs, Type::FLOAT8)],
-                    )
-                    .await
-                }
-                .map_err(|err| PostgresStoreError::sql("acquiring writer fence", &err))?
-                .ok_or_else(|| PostgresStoreError::WriterFenceLost {
-                    expected_term: 0,
-                    reason: if previous.is_some() {
-                        "another writer instance took over during recovery"
-                    } else {
-                        "canonical writer fence is currently held by another owner"
-                    }
-                    .to_owned(),
-                })?;
-                let term = i64_to_u64(row.get(0), ArtifactFamily::BlockHeader, "lease_term")?;
-                Ok((txn, (term, row.get::<_, String>(1))))
+                let mut instance = instance;
+                let term = instance
+                    .claim_fence(&txn, &schema, &owner, ttl_secs)
+                    .await?;
+                Ok((txn, (term, instance)))
             })
         })
         .await?;
-    *instance = Some(acquired);
+    instance.claim = FenceClaim::Held;
     drop(instance);
     Ok(term)
 }
@@ -3706,13 +3762,9 @@ mod tests {
             let (client, connection) = tokio_postgres::connect(&url, tokio_postgres::NoTls).await?;
             let driver = tokio::spawn(connection);
             ensure_schema_initialized(&pool).await?;
-            let term = acquire_writer_fence(
-                &pool,
-                "pruner",
-                Duration::from_secs(30),
-                &tokio::sync::Mutex::default(),
-            )
-            .await?;
+            let term =
+                acquire_writer_fence(&pool, "pruner", Duration::from_secs(30), Arc::default())
+                    .await?;
             client
                 .batch_execute(&format!(
                     "INSERT INTO {schema}.live_tail_block
