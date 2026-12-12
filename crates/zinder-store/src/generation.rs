@@ -3,7 +3,7 @@
 use std::{
     fs::{self, File},
     io::{self, Write},
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
 };
 
 use serde::{Deserialize, Serialize};
@@ -184,7 +184,14 @@ pub(crate) fn new_id(root: &Path) -> io::Result<u64> {
 }
 
 impl ActiveSet {
-    pub(crate) fn contains_directory(&self, root: &Path, candidate: &Path) -> io::Result<bool> {
+    pub(crate) fn rejects_secondary_path(&self, root: &Path, candidate: &Path) -> io::Result<bool> {
+        // Creating a missing parent can change where a subsequent ".." resolves.
+        if candidate
+            .components()
+            .any(|part| part == Component::ParentDir)
+        {
+            return Ok(true);
+        }
         // Validate the existing prefix before creating any missing parents.
         // A missing retained sibling must stay reserved until prune commits.
         let absolute = std::path::absolute(candidate)?;
@@ -201,6 +208,7 @@ impl ActiveSet {
         let original = directory_identity(root)?;
         let siblings = std::iter::once(self.current)
             .chain(self.retained.iter().copied())
+            .chain(self.rebuild)
             .filter(|&id| id != 0)
             .map(|id| directory_identity(&path(root, id)?))
             .collect::<io::Result<Vec<_>>>()?;
@@ -298,7 +306,7 @@ impl SecondaryGeneration {
     pub fn open_derived(root: &Path, secondary: &Path) -> io::Result<Self> {
         let root = &derived_root(root)?;
         let set = ActiveSet::read(root)?;
-        if set.migration.is_some() || set.contains_directory(root, secondary)? {
+        if set.migration.is_some() || set.rejects_secondary_path(root, secondary)? {
             return Err(io::Error::other(
                 "invalid derived secondary selection or metadata directory",
             ));
@@ -653,12 +661,17 @@ mod tests {
         fs::write(root.join("CURRENT"), "old")?;
         let pending = DerivedStoreRebuild::begin(&root, &root)?;
         let staging = pending.staging_path().to_owned();
+        let nested = staging.join("reader");
+        assert!(SecondaryGeneration::open_derived(&root, &nested).is_err());
+        assert!(!staging.try_exists()?);
         assert!(DerivedStoreRebuild::begin(&root, &root).is_err());
         assert!(pending.publish().is_err());
         let resumed = DerivedStoreRebuild::begin(&root, &root)?;
         assert_eq!(resumed.staging_path(), staging);
         fs::create_dir(&staging)?;
         fs::write(staging.join("CURRENT"), "ready")?;
+        assert!(SecondaryGeneration::open_derived(&root, &nested).is_err());
+        assert!(!nested.try_exists()?);
         assert_eq!(DerivedStoreRebuild::active_path(&root)?, root);
         resumed.publish()?;
         assert_eq!(DerivedStoreRebuild::active_path(&root)?, staging);

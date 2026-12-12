@@ -512,7 +512,19 @@ fn migration_keeps_secondary_metadata_outside_prunable_subtrees() -> TestResult 
     generation::ActiveSet::default().publish(&root, id)?;
     let metadata = dir.path().join("reader");
     let mut reader = open_migration_reader(&root, &metadata)?;
+    assert_protected(&root, &metadata.join("../outside"))?;
+    assert!(!dir.path().join("outside").try_exists()?);
+    let missing = dir.path().join("missing");
+    let traversing = missing
+        .join("..")
+        .join(sibling.file_name().ok_or("missing sibling name")?)
+        .join("reader");
+    assert_protected(&root, &traversing)?;
+    assert!(!missing.try_exists()?);
+    assert!(!sibling.join("reader").try_exists()?);
     let segments = root.join(crate::SEGMENTS_DIR_NAME);
+    assert_protected(&root, &segments.join("reader"))?;
+    assert!(!segments.try_exists()?);
     std::fs::create_dir(&segments)?;
     assert_protected(&root, &segments.join("reader"))?;
     assert_protected(&root, &root.join("nested/reader"))?;
