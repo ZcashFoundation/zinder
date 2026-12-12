@@ -123,6 +123,15 @@ pub const WALLET_READ_SUBTREE_ROOTS_IRONWOOD_V1: &str = "wallet.read.subtree_roo
 /// [`WALLET_READ_TRANSACTION_BYTES_V2`]. Mempool entries carry tagged output
 /// lock hashes, as every lock hash is from contract revision 18.
 pub const WALLET_READ_TRANSACTION_BY_ID_V3: &str = "wallet.read.transaction_by_id_v3";
+/// `status_only` on `WalletQuery.Transaction`.
+///
+/// Since contract revision 19, a request that sets `status_only` gets the
+/// mined location and chain context without `raw_transaction_bytes`, so a
+/// located transaction whose body the server cannot supply still answers
+/// instead of failing with `TRANSACTION_BODY_UNAVAILABLE`. Mempool and
+/// absence answers are unchanged. A server without this capability ignores
+/// the field, so a client checks it before setting `status_only`.
+pub const WALLET_READ_TRANSACTION_STATUS_V1: &str = "wallet.read.transaction_status_v1";
 /// Field capability promising `raw_transaction_bytes` for every mined
 /// transaction on the mined arm of `WalletQuery.Transaction`, for the life of
 /// the process.
@@ -181,6 +190,16 @@ pub const WALLET_EVENTS_MEMPOOL_V3: &str = "wallet.events.mempool_v3";
 /// Capability advertised for `WalletQuery.TransparentAddressUnspentOutputs`.
 pub const WALLET_ADDRESS_TRANSPARENT_UNSPENT_OUTPUTS_V2: &str =
     "wallet.address.transparent_unspent_outputs_v2";
+/// `tx_index_in_block` on every `TransparentUnspentOutput` that
+/// `WalletQuery.TransparentAddressUnspentOutputs` and
+/// `WalletQuery.TransparentAddressesUnspentOutputs` stream.
+///
+/// Since contract revision 19, the field names the position of the creating
+/// transaction inside its block, the same position
+/// `TransparentAddressTxIdsInRange` reports for it, so position 0 marks a
+/// coinbase output. A server without this capability leaves the field absent.
+pub const WALLET_ADDRESS_TRANSPARENT_UNSPENT_OUTPUT_TX_INDEX_V1: &str =
+    "wallet.address.transparent_unspent_output_tx_index_v1";
 /// Capability advertised for `WalletQuery.TransparentAddressTxIdsInRange`.
 ///
 /// The read is ascending only. Address text may name a script address or a
@@ -919,6 +938,12 @@ pub const CAPABILITIES: &[CapabilitySpec] = &[
         AdvertisePolicy::AlwaysOn,
     ),
     CapabilitySpec::new(
+        WALLET_READ_TRANSACTION_STATUS_V1,
+        CapabilitySurface::Wallet,
+        None,
+        AdvertisePolicy::AlwaysOn,
+    ),
+    CapabilitySpec::new(
         WALLET_READ_TRANSACTION_BYTES_V1,
         CapabilitySurface::Wallet,
         None,
@@ -976,6 +1001,12 @@ pub const CAPABILITIES: &[CapabilitySpec] = &[
         WALLET_ADDRESS_TRANSPARENT_UNSPENT_OUTPUTS_V2,
         CapabilitySurface::Wallet,
         Some("zinder.v1.wallet.WalletQuery.TransparentAddressUnspentOutputs"),
+        AdvertisePolicy::AlwaysOn,
+    ),
+    CapabilitySpec::new(
+        WALLET_ADDRESS_TRANSPARENT_UNSPENT_OUTPUT_TX_INDEX_V1,
+        CapabilitySurface::Wallet,
+        None,
         AdvertisePolicy::AlwaysOn,
     ),
     CapabilitySpec::new(

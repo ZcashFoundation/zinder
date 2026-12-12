@@ -56,7 +56,7 @@ pub(crate) fn light_wallet_adapter(
 /// and commonly overridden method to `&self.$field`, letting thin test
 /// wrappers override only the specific hook(s) they exercise.
 macro_rules! delegate_wallet_query_api {
-    ($ty:ty, $field:tt $(; $($override_item:item)* )?) => {
+    ($ty:ty, $field:tt $(, before_address_read = $before:ident)? $(; $($override_item:item)* )?) => {
         #[async_trait::async_trait]
         impl zinder_query::WalletQueryApi for $ty {
             fn subscribe_publications(&self) -> Option<tokio::sync::watch::Receiver<()>> {
@@ -92,6 +92,12 @@ macro_rules! delegate_wallet_query_api {
                 at_epoch_id: Option<zinder_core::ChainEpochId>,
             ) -> Result<zinder_query::VisibleTipBlock, zinder_query::QueryError> {
                 self.$field.visible_tip_block(at_epoch_id).await
+            }
+
+            async fn hold_visible_tip_block(
+                &self,
+            ) -> Result<(zinder_query::VisibleTipBlock, zinder_query::ChainEpochHold), zinder_query::QueryError> {
+                self.$field.hold_visible_tip_block().await
             }
 
             async fn served_tip_snapshot(
@@ -202,6 +208,7 @@ macro_rules! delegate_wallet_query_api {
                 first_page_size: std::num::NonZeroU16,
                 at_epoch_id: Option<zinder_core::ChainEpochId>,
             ) -> Result<zinder_query::TransparentAddressUnspentOutputs, zinder_query::QueryError> {
+                $(self.$before().await;)?
                 self.$field
                     .transparent_address_unspent_outputs_on_demand(
                         request,
@@ -236,6 +243,7 @@ macro_rules! delegate_wallet_query_api {
                 addresses: Vec<zinder_core::TransparentLockHash>,
                 at_epoch_id: Option<zinder_core::ChainEpochId>,
             ) -> Result<zinder_core::TransparentAddressBalance, zinder_query::QueryError> {
+                $(self.$before().await;)?
                 self.$field
                     .transparent_address_balance(addresses, at_epoch_id)
                     .await

@@ -622,6 +622,16 @@ pub struct TransactionRequest {
     /// name the same epoch. Servers advertise `wallet.read.visible_tip_pin_v1`.
     #[prost(message, optional, tag = "3")]
     pub at_visible_tip: ::core::option::Option<BlockTip>,
+    /// Answer with the transaction's status only. A mined answer carries the
+    /// block location and chain context and never `raw_transaction_bytes`, so
+    /// it succeeds when the server cannot supply the body and never fails with
+    /// `TRANSACTION_BODY_UNAVAILABLE`. Mempool and absence answers are
+    /// unchanged. Requires `wallet.read.transaction_status_v1`, from contract
+    /// revision 19; a server without it refuses the request with
+    /// `ENDPOINT_CAPABILITY_UNAVAILABLE`, and an older server ignores the field
+    /// and answers as if it were unset, so check the capability first.
+    #[prost(bool, tag = "4")]
+    pub status_only: bool,
 }
 /// Block coordinates of a mined transaction.
 #[allow(clippy::all)]
@@ -1761,6 +1771,13 @@ pub struct TransparentUnspentOutput {
     /// Reference: Zcash protocol spec term `\rpcByteOrder`.
     #[prost(string, tag = "6")]
     pub block_hash: ::prost::alloc::string::String,
+    /// Position of the creating transaction inside its block, for script and
+    /// post-quantum outputs alike. A coinbase output has position 0. Set by
+    /// servers that advertise
+    /// `wallet.address.transparent_unspent_output_tx_index_v1`, from contract
+    /// revision 19; absent from earlier servers, so absence is not position 0.
+    #[prost(uint32, optional, tag = "8")]
+    pub tx_index_in_block: ::core::option::Option<u32>,
     /// What spending the output must satisfy. Exactly one arm is set.
     #[prost(oneof = "transparent_unspent_output::Lock", tags = "2, 7")]
     pub lock: ::core::option::Option<transparent_unspent_output::Lock>,

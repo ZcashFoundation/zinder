@@ -147,9 +147,12 @@ fn migration_refuses_missing_replay_below_the_settled_checkpoint() -> TestResult
 
 #[test]
 fn migration_prune_resumes_without_a_retained_current_file() -> TestResult {
+    use crate::canonical_store::settled_segments::verification_record::SEGMENT_VERIFICATION_RECORD_FILE_NAME;
     let temp = TempDir::new()?;
     let root = temp.path().join("canonical");
     drop(published_loaded_store(&root, BlockHeight::new(3))?);
+    drop(reopen_migrated_store(&root)?);
+    assert!(root.join(SEGMENT_VERIFICATION_RECORD_FILE_NAME).is_file());
     test_migration(&root, RocksDbMigration::Apply)?;
     let view = root.join("views");
     std::fs::create_dir(&view)?;
