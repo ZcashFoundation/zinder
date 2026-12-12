@@ -136,6 +136,11 @@ history and the live tail. The fixtures include Sapling spends and outputs,
 Orchard actions, and Ironwood actions. The three-block PostgreSQL fixture
 activates Ironwood at height 2 so both storage paths carry all three pools.
 
+The wallet fixture spends a script output and a post-quantum output in the
+same transaction and retains change of both kinds. The wallet reader checks
+the post-quantum input marker and the change output's format, scheme, and
+commitment in the restored checkpoint.
+
 A separate test restores two copies of the v1 checkpoint. It runs the
 test-only v1-to-v2 no-op step on one copy and changes only the schema
 version in the other copy's header. The test verifies that the migration

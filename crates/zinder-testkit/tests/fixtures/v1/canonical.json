@@ -13,11 +13,11 @@
   ],
   "chain_event": [
     3,
-    "88a9c2524e777742cdc96157295fef91fa6ba554360c99435b4db17991e230ce"
+    "a6ca5e7a4da15a1959b998f759fa97b48e12cf8820779f2d97f59922834b2fba"
   ],
   "default": [
     5,
-    "8b763c98abde87bb9a512057af72dc480907f9ce5b532b53a285f756915f8a27"
+    "65234d281ed68f7d54a1872fa9145ae93fd4b18c03218726090841e18898e8f5"
   ],
   "displaced_block_facts": [
     8,
@@ -25,7 +25,7 @@
   ],
   "live_tail_block": [
     2,
-    "07ad11e739e4d4a6718f05b39d84817232f3db94259a4279f60d32f4da5c85b5"
+    "5f5d881362cb991fec8204ec9368b9eedf355c63fb4b49cb1e687c67b38cbd2d"
   ],
   "live_tail_raw_block": [
     2,

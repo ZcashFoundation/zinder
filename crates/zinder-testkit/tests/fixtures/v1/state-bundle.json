@@ -18,7 +18,7 @@
     "sequence_digest": {
       "version": 1,
       "block_count": 3,
-      "sha256": "49ec535e4acc1fad907c437532a92678d20aa6302768cbf529fa08458eec68aa"
+      "sha256": "e306a6baff3dd7a728e51c90314789e7a14c000dba59e88f5725cf1a3dda367a"
     },
     "network_upgrade_schedule": {
       "revision": 1,
@@ -30,9 +30,9 @@
     "directory": "canonical.rocksdb",
     "store_identity": "canonical",
     "replay_contract_version": 1,
-    "database_identity_sha256": "674e2f09bf117f754e7a6ffa8394be075e2ec9a3741943c451e30dfdda77a4f8",
+    "database_identity_sha256": "36e41a999d421d523c336b667274197e1b896024942da3b4f3d79ceab1d0b8e6",
     "construction_manifest_version": 1,
-    "construction_manifest_sha256": "7f52dcf05d203c568abc99a80236d514876b884ba3bec3e7db70c47024c621e9",
+    "construction_manifest_sha256": "0b2a2ad64519e5189189b66b44d065e407caa38d456472acca46c915bf57b514",
     "cold_admitted": true,
     "build_plan": {
       "activation_fingerprint_version": 1,
@@ -75,7 +75,7 @@
       "hash": "779b9000779b9000779b9000779b9000779b9000779b9000779b9000779b9000"
     },
     "visible_block_count": 3,
-    "visible_logical_replay_bytes": 1334,
+    "visible_logical_replay_bytes": 1467,
     "settled_retained_block_count": 1,
     "settled_sequence_digest": {
       "version": 1,
@@ -88,7 +88,7 @@
     "directory": "wallet.rocksdb",
     "store_identity": "wallet",
     "cold_admitted": true,
-    "database_identity_sha256": "61202af5a441656e070fd8921bab3bb91b9ceb0c5f09ae9b6aca313f504d9f08",
+    "database_identity_sha256": "9471f164f42a5063486b0544cefd6d34f9ebf1ecb03fcdd2fa5b287802cf0771",
     "chain_epoch_id": 3,
     "chain_event_sequence": 3,
     "event_cursor": "010000000000000003",
@@ -103,22 +103,22 @@
     "source_sequence_digest": {
       "version": 1,
       "block_count": 3,
-      "sha256": "49ec535e4acc1fad907c437532a92678d20aa6302768cbf529fa08458eec68aa"
+      "sha256": "e306a6baff3dd7a728e51c90314789e7a14c000dba59e88f5725cf1a3dda367a"
     },
-    "projection_digest": "0cf6bb43bbc3c3ff179b817fb0d0eef061369631ac44d0e8954e7816805d8b85",
-    "projection_accumulator_sha256": "2be2cba978ee58cc2011396d94391cea5220dd78e8b55b92121edba63cb12141",
+    "projection_digest": "7f9698b1f24965ed994283acbcce76fc85b316d14399180493413aaf5b8b1e60",
+    "projection_accumulator_sha256": "abac96ca92a9bca2a2b46aea3ab93c74a8793c381cc835ccbc3e54c7e16b84c1",
     "row_counts": {
-      "transparent_unspent_output": 3,
-      "transparent_unspent_output_by_address": 3,
-      "transparent_spent_output": 1,
-      "transparent_address_transaction": 2,
-      "transparent_address_balance": 1,
+      "transparent_unspent_output": 4,
+      "transparent_unspent_output_by_address": 4,
+      "transparent_spent_output": 2,
+      "transparent_address_transaction": 4,
+      "transparent_address_balance": 2,
       "reorg_undo": 2,
       "block_hash_by_height": 3
     },
-    "utxo_count": 3,
-    "total_value_zat": 130000,
+    "utxo_count": 4,
+    "total_value_zat": 139000,
     "utxo_commitment_scheme": 2,
-    "utxo_commitment_sha256": "be2f28caf71bf1505513b5b6ba9d1dcaea52c844cb119ad553673458ed04f19b"
+    "utxo_commitment_sha256": "e5e05f2f90bc4e5ed3d195d33e792984881203defa22d45ac81b8dbd9b6d3d1e"
   }
 }

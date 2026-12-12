@@ -168,7 +168,10 @@ mod tests {
 
     use sha2::{Digest, Sha256};
     use tempfile::TempDir;
-    use zinder_core::{BlockHeight, MempoolEvictionReason, TransactionId, UnixTimestampMillis};
+    use zinder_core::{
+        BlockHeight, MempoolEvictionReason, TransactionId, TransparentInputKind,
+        UnixTimestampMillis,
+    };
     use zinder_rocksdb_bulk_load::BulkLoadError;
     use zinder_store::{
         CANONICAL_STORE_SCHEMA_VERSION, CanonicalEventHistoryRequest, ChainEventEnvelope,
@@ -183,7 +186,7 @@ mod tests {
     use zinder_wallet_projection::WALLET_PROJECTION_SCHEMA_VERSION;
     use zinder_wallet_rocksdb::{
         RocksDbWalletBuildOptions, RocksDbWalletError, RocksDbWalletFollowingStore,
-        RocksDbWalletStore, build_wallet_from_canonical,
+        RocksDbWalletSecondary, RocksDbWalletStore, build_wallet_from_canonical,
     };
 
     use super::*;
@@ -230,6 +233,29 @@ mod tests {
         capture_checkpoints(root, &mut writer.take_canonical_primary()?)
     }
 
+    fn verify_post_quantum_rows(root: &Path, checkpoint: &Path) -> eyre::Result<()> {
+        let reader = RocksDbWalletSecondary::open_ready(
+            checkpoint,
+            root.join("wallet-secondary"),
+            Network::ZcashRegtest,
+            RocksDbResourceBudget::for_local_tests(),
+        )?;
+        let spent = reader
+            .find_spent_output(formats::POST_QUANTUM_CREDIT)?
+            .ok_or_else(|| eyre::eyre!("wallet: missing post-quantum spend"))?;
+        assert_eq!(spent.input_kind, TransparentInputKind::PostQuantum);
+        assert_eq!(spent.input_index, 0);
+        assert_eq!(
+            spent.spent_at.transaction_id,
+            formats::POST_QUANTUM_CHANGE.transaction_id
+        );
+        let change = reader
+            .find_unspent_output(formats::POST_QUANTUM_CHANGE)?
+            .ok_or_else(|| eyre::eyre!("wallet: missing post-quantum change"))?;
+        assert_eq!(change.lock, formats::POST_QUANTUM_LOCK);
+        Ok(())
+    }
+
     #[test]
     fn golden_format_wallet_state_bundle_and_recovery_archive() -> eyre::Result<()> {
         use crate::recovery_archive::RECOVERY_ARCHIVE_FORMAT_VERSION;
@@ -263,6 +289,7 @@ mod tests {
             rows,
             "wallet: current checkpoint differs from rebuilt projection"
         );
+        verify_post_quantum_rows(root, paths.wallet_checkpoint())?;
         formats::vector(
             "wallet",
             WALLET_PROJECTION_SCHEMA_VERSION,
