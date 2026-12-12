@@ -360,7 +360,7 @@ dependencies = [
  "regex",
  "rustc-hash",
  "shlex",
- "syn 3.0.10",
+ "syn 2.0.119",
 ]
 
 [[package]]
@@ -373,7 +373,7 @@ dependencies = [
  "hmac",
  "ripemd 0.2.0",
  "secp256k1",
- "sha2 0.11.2",
+ "sha2 0.11.3",
  "subtle",
  "zeroize",
 ]
@@ -787,7 +787,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "dec64a10a1f3012c9950a1759c99e09444a61087441a9b1ced0039c21365f859"
 dependencies = [
  "cfg-if",
- "cpufeatures 0.3.1",
+ "cpufeatures 0.2.17",
  "proptest",
  "serde_core",
 ]
@@ -1172,7 +1172,7 @@ dependencies = [
  "pkcs8",
  "rand_core 0.10.1",
  "serde",
- "sha2 0.11.2",
+ "sha2 0.11.3",
  "subtle",
  "zeroize",
 ]
@@ -3183,9 +3183,9 @@ dependencies = [
 
 [[package]]
 name = "pin-project-lite"
-version = "0.2.18"
+version = "0.2.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c938015719552d665fd0553b90d96cd7ff58e83e4c061ca99e6bb78865a72752"
+checksum = "f120c8d5021b34abd2f2ffd7ee96687cbcd6c54a3e68d86b6169f4a5cd480ffe"
 
 [[package]]
 name = "pkcs8"
@@ -3242,7 +3242,7 @@ dependencies = [
  "md-5",
  "memchr",
  "rand 0.10.4",
- "sha2 0.11.2",
+ "sha2 0.11.3",
  "stringprep",
 ]
 
@@ -4266,9 +4266,9 @@ checksum = "8a7852d02fc848982e0c167ef163aaff9cd91dc640ba85e263cb1ce46fae51cd"
 
 [[package]]
 name = "serde"
-version = "1.0.229"
+version = "1.0.230"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4148590afebada386688f18773da617792bf2ef03ffc1e4cbd2b1d45b023e0ba"
+checksum = "8437a8b4601ee770ce0c773480d21c760ee62f8fd64acfa662c4ab70a984f7a9"
 dependencies = [
  "serde_core",
  "serde_derive",
@@ -4285,18 +4285,18 @@ dependencies = [
 
 [[package]]
 name = "serde_core"
-version = "1.0.229"
+version = "1.0.230"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "67dca2c9c51e58a4791a4b1ed58308b39c64224d349a935ab5039aa360942a48"
+checksum = "10d1b8f4d9b0d838d1d99669695e4f1624eee663c864b8082bf19e9ee97d9d28"
 dependencies = [
  "serde_derive",
 ]
 
 [[package]]
 name = "serde_derive"
-version = "1.0.229"
+version = "1.0.230"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e7a5d71263a5a7d47b41f6b3f06ba276f10cc18b0931f1799f710578e2309348"
+checksum = "b0ae7ca74a3d1f19b1f0505dd53c9be96d8f4b54175516764124da7422cfb85e"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -4427,9 +4427,9 @@ dependencies = [
 
 [[package]]
 name = "sha2"
-version = "0.11.2"
+version = "0.11.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5b0e5c7d67bc53f435386b2130fdc900488c5703770f6d8a4633060e34288a27"
+checksum = "820083d430c52864bf834423fc988cbcf61685d6f9d22a765a64e3f6cfe3521c"
 dependencies = [
  "cfg-if",
  "cpufeatures 0.3.1",
@@ -6382,7 +6382,7 @@ dependencies = [
 
 [[package]]
 name = "zinder"
-version = "0.38.0"
+version = "0.40.0"
 dependencies = [
  "axum",
  "base64 0.23.1",
@@ -6406,7 +6406,7 @@ dependencies = [
  "secrecy 0.10.3",
  "serde",
  "serde_json",
- "sha2 0.11.2",
+ "sha2 0.11.3",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
@@ -6443,7 +6443,7 @@ dependencies = [
 
 [[package]]
 name = "zinder-bench"
-version = "0.38.0"
+version = "0.40.0"
 dependencies = [
  "async-trait",
  "clap",
@@ -6461,7 +6461,7 @@ dependencies = [
  "rustls",
  "serde",
  "serde_json",
- "sha2 0.11.2",
+ "sha2 0.11.3",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
@@ -6492,7 +6492,7 @@ dependencies = [
 
 [[package]]
 name = "zinder-client"
-version = "0.38.0"
+version = "0.40.0"
 dependencies = [
  "arc-swap",
  "async-trait",
@@ -6508,7 +6508,7 @@ dependencies = [
  "rustls-native-certs",
  "secrecy 0.10.3",
  "serde_json",
- "sha2 0.11.2",
+ "sha2 0.11.3",
  "subtle",
  "tempfile",
  "thiserror 2.0.21",
@@ -6533,7 +6533,7 @@ dependencies = [
 
 [[package]]
 name = "zinder-compat-cipherscan"
-version = "0.38.0"
+version = "0.40.0"
 dependencies = [
  "axum",
  "clap",
@@ -6570,7 +6570,7 @@ dependencies = [
 
 [[package]]
 name = "zinder-compat-lightwalletd"
-version = "0.38.0"
+version = "0.40.0"
 dependencies = [
  "arc-swap",
  "async-trait",
@@ -6596,7 +6596,7 @@ dependencies = [
  "secrecy 0.10.3",
  "serde",
  "serde_json",
- "sha2 0.11.2",
+ "sha2 0.11.3",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
@@ -6632,7 +6632,7 @@ dependencies = [
 
 [[package]]
 name = "zinder-core"
-version = "0.38.0"
+version = "0.40.0"
 dependencies = [
  "base16ct",
  "bech32",
@@ -6648,7 +6648,7 @@ dependencies = [
  "rayon",
  "sapling-crypto",
  "serde_json",
- "sha2 0.11.2",
+ "sha2 0.11.3",
  "thiserror 2.0.21",
  "zcash_address",
  "zcash_primitives",
@@ -6657,7 +6657,7 @@ dependencies = [
 
 [[package]]
 name = "zinder-explorer"
-version = "0.38.0"
+version = "0.40.0"
 dependencies = [
  "arc-swap",
  "async-trait",
@@ -6667,7 +6667,7 @@ dependencies = [
  "parking_lot 0.13.0",
  "prost",
  "serde_json",
- "sha2 0.11.2",
+ "sha2 0.11.3",
  "tempfile",
  "thiserror 2.0.21",
  "time",
@@ -6699,7 +6699,7 @@ dependencies = [
 
 [[package]]
 name = "zinder-ingest"
-version = "0.38.0"
+version = "0.40.0"
 dependencies = [
  "async-trait",
  "clap",
@@ -6719,7 +6719,7 @@ dependencies = [
  "secrecy 0.10.3",
  "serde",
  "serde_json",
- "sha2 0.11.2",
+ "sha2 0.11.3",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
@@ -6749,7 +6749,7 @@ dependencies = [
 
 [[package]]
 name = "zinder-materialized-views"
-version = "0.38.0"
+version = "0.40.0"
 dependencies = [
  "eyre",
  "metrics",
@@ -6768,7 +6768,7 @@ dependencies = [
 
 [[package]]
 name = "zinder-materializer"
-version = "0.38.0"
+version = "0.40.0"
 dependencies = [
  "async-trait",
  "clap",
@@ -6781,7 +6781,7 @@ dependencies = [
  "rust-rocksdb",
  "rustix",
  "serde_json",
- "sha2 0.11.2",
+ "sha2 0.11.3",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
@@ -6804,7 +6804,7 @@ dependencies = [
 
 [[package]]
 name = "zinder-postgres"
-version = "0.38.0"
+version = "0.40.0"
 dependencies = [
  "async-trait",
  "bytes",
@@ -6820,7 +6820,7 @@ dependencies = [
  "secrecy 0.10.3",
  "serde",
  "serde_json",
- "sha2 0.11.2",
+ "sha2 0.11.3",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
@@ -6838,7 +6838,7 @@ dependencies = [
 
 [[package]]
 name = "zinder-projector"
-version = "0.38.0"
+version = "0.40.0"
 dependencies = [
  "clap",
  "eyre",
@@ -6852,7 +6852,7 @@ dependencies = [
  "rustix",
  "serde",
  "serde_json",
- "sha2 0.11.2",
+ "sha2 0.11.3",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
@@ -6875,7 +6875,7 @@ dependencies = [
 
 [[package]]
 name = "zinder-proto"
-version = "0.38.0"
+version = "0.40.0"
 dependencies = [
  "eyre",
  "http-body",
@@ -6890,14 +6890,14 @@ dependencies = [
 
 [[package]]
 name = "zinder-proto-codegen"
-version = "0.38.0"
+version = "0.40.0"
 dependencies = [
  "tonic-prost-build",
 ]
 
 [[package]]
 name = "zinder-query"
-version = "0.38.0"
+version = "0.40.0"
 dependencies = [
  "arc-swap",
  "async-trait",
@@ -6940,19 +6940,19 @@ dependencies = [
 
 [[package]]
 name = "zinder-rocksdb-bulk-load"
-version = "0.38.0"
+version = "0.40.0"
 dependencies = [
  "parking_lot 0.13.0",
  "rust-rocksdb",
  "rustix",
- "sha2 0.11.2",
+ "sha2 0.11.3",
  "tempfile",
  "thiserror 2.0.21",
 ]
 
 [[package]]
 name = "zinder-runtime"
-version = "0.38.0"
+version = "0.40.0"
 dependencies = [
  "arc-swap",
  "axum",
@@ -7021,7 +7021,7 @@ dependencies = [
 
 [[package]]
 name = "zinder-segment-store"
-version = "0.38.0"
+version = "0.40.0"
 dependencies = [
  "async-trait",
  "bytes",
@@ -7036,7 +7036,7 @@ dependencies = [
  "parking_lot 0.13.0",
  "reqwest",
  "secrecy 0.10.3",
- "sha2 0.11.2",
+ "sha2 0.11.3",
  "tempfile",
  "thiserror 2.0.21",
  "time",
@@ -7048,7 +7048,7 @@ dependencies = [
 
 [[package]]
 name = "zinder-segments"
-version = "0.38.0"
+version = "0.40.0"
 dependencies = [
  "bytes",
  "eyre",
@@ -7057,7 +7057,7 @@ dependencies = [
  "prost",
  "serde",
  "serde_json",
- "sha2 0.11.2",
+ "sha2 0.11.3",
  "subtle",
  "thiserror 2.0.21",
  "zinder-core",
@@ -7067,7 +7067,7 @@ dependencies = [
 
 [[package]]
 name = "zinder-source"
-version = "0.38.0"
+version = "0.40.0"
 dependencies = [
  "arc-swap",
  "async-trait",
@@ -7116,7 +7116,7 @@ dependencies = [
 
 [[package]]
 name = "zinder-store"
-version = "0.38.0"
+version = "0.40.0"
 dependencies = [
  "base64 0.23.1",
  "bytes",
@@ -7135,7 +7135,7 @@ dependencies = [
  "sapling-crypto",
  "serde",
  "serde_json",
- "sha2 0.11.2",
+ "sha2 0.11.3",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
@@ -7152,7 +7152,7 @@ dependencies = [
 
 [[package]]
 name = "zinder-testkit"
-version = "0.38.0"
+version = "0.40.0"
 dependencies = [
  "async-trait",
  "color-eyre",
@@ -7204,7 +7204,7 @@ dependencies = [
 
 [[package]]
 name = "zinder-wallet-projection"
-version = "0.38.0"
+version = "0.40.0"
 dependencies = [
  "blake2b_simd",
  "hex",
@@ -7214,7 +7214,7 @@ dependencies = [
 
 [[package]]
 name = "zinder-wallet-rocksdb"
-version = "0.38.0"
+version = "0.40.0"
 dependencies = [
  "hex",
  "metrics",
