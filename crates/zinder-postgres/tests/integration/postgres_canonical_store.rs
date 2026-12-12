@@ -8,17 +8,19 @@ use eyre::{Result, eyre};
 use secrecy::{ExposeSecret as _, SecretString};
 use tempfile::TempDir;
 use tokio_postgres::{NoTls, Transaction};
+use zinder_canonical::{
+    CanonicalBlockFacts, CanonicalBlockFactsDigestVersion, CanonicalBlockReplayFormatVersion,
+    SerializedBytesDigest, encode_canonical_block_replay,
+};
 use zinder_core::{
     BlockBlobArtifact, BlockHash, BlockHeaderArtifact, BlockHeight, BlockHeightRange, BlockId,
-    CanonicalBlockFacts, CanonicalBlockFactsDigestVersion, CanonicalBlockReplayFormatVersion,
     ChainTipMetadata, CommitmentTreeAccumulator, CommitmentTreeCheckpoint, CommitmentTreeFrontiers,
     CompactBlockArtifact, CompactChainMetadata, CompactSaplingSpend, CompactTransaction,
     CompactTransactionData, ConsensusBranchId, LockTime, MempoolEntry, MempoolEvictionReason,
     MempoolObservation, Network, NetworkUpgradeActivations, PrivacyShape, RawTransactionBytes,
-    SerializedBytesDigest, ShieldedProtocol, StandardFee, TransactionBlobArtifact,
-    TransactionComponentCounts, TransactionIntrinsicValueBalances, TransactionLocation,
-    TransactionPublicFacts, TransactionVersion, UnixTimestampMillis, UnsupportedSection,
-    encode_canonical_block_replay,
+    ShieldedProtocol, StandardFee, TransactionBlobArtifact, TransactionComponentCounts,
+    TransactionIntrinsicValueBalances, TransactionLocation, TransactionPublicFacts,
+    TransactionVersion, UnixTimestampMillis, UnsupportedSection,
 };
 use zinder_postgres::{
     DEFAULT_MEMPOOL_SNAPSHOT_MAX_BYTES, LiveAppendCommit, PostgresCanonicalBuilder,
@@ -263,8 +265,8 @@ impl CanonicalTransactionFactsBuilder {
     fn sample(
         transaction_id: zinder_core::TransactionId,
         raw_transaction_bytes: &[u8],
-    ) -> zinder_core::CanonicalTransactionFacts {
-        zinder_core::CanonicalTransactionFacts {
+    ) -> zinder_canonical::CanonicalTransactionFacts {
+        zinder_canonical::CanonicalTransactionFacts {
             public_facts: TransactionPublicFacts {
                 transaction_id,
                 auth_digest: None,

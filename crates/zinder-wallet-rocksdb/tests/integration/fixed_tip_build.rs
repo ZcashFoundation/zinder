@@ -9,16 +9,19 @@ use std::{
 use std::os::unix::fs::symlink;
 
 use tempfile::TempDir;
+use zinder_canonical::{
+    CanonicalBlockFacts, CanonicalBlockFactsDigestVersion, CanonicalBlockFactsSequenceDigest,
+    CanonicalBlockReplayFormatVersion, CanonicalTransactionFacts, SerializedBytesDigest,
+    encode_canonical_block_replay,
+};
 use zinder_core::{
-    BlockHash, BlockHeaderArtifact, BlockHeight, BlockHeightRange, BlockId, CanonicalBlockFacts,
-    CanonicalBlockFactsDigestVersion, CanonicalBlockFactsSequenceDigest,
-    CanonicalBlockReplayFormatVersion, CanonicalTransactionFacts, ChainTipMetadata,
+    BlockHash, BlockHeaderArtifact, BlockHeight, BlockHeightRange, BlockId, ChainTipMetadata,
     CommitmentTreeCheckpoint, CommitmentTreeFrontiers, CompactBlockArtifact, CompactChainMetadata,
     ConsensusBranchId, LockTime, Network, NetworkUpgradeActivation, NetworkUpgradeActivations,
-    PrivacyShape, SerializedBytesDigest, TransactionBlobArtifact, TransactionComponentCounts,
-    TransactionId, TransactionIntrinsicValueBalances, TransactionLocation, TransactionPublicFacts,
+    PrivacyShape, TransactionBlobArtifact, TransactionComponentCounts, TransactionId,
+    TransactionIntrinsicValueBalances, TransactionLocation, TransactionPublicFacts,
     TransactionVersion, TransparentInputFact, TransparentLockHash, TransparentOutPoint,
-    TransparentOutputFact, UnixTimestampMillis, encode_canonical_block_replay,
+    TransparentOutputFact, UnixTimestampMillis,
 };
 use zinder_store::{
     CANONICAL_STORE_IDENTITY, CANONICAL_STORE_SCHEMA_VERSION, CanonicalBaselinePublication,
@@ -2204,7 +2207,7 @@ fn canonical_build_block_inner(
     facts: CanonicalBlockFacts,
     is_tip: bool,
     retain_blobs: bool,
-) -> Result<CanonicalBuildBlock, zinder_core::CanonicalBlockReplayEncodeError> {
+) -> Result<CanonicalBuildBlock, zinder_canonical::CanonicalBlockReplayEncodeError> {
     let height = facts.block_header.height;
     let block_hash = facts.block_header.block_hash;
     let parent_hash = facts.block_header.parent_hash;
@@ -2271,14 +2274,14 @@ fn canonical_build_block_inner(
 pub(super) fn canonical_build_block(
     facts: CanonicalBlockFacts,
     is_tip: bool,
-) -> Result<CanonicalBuildBlock, zinder_core::CanonicalBlockReplayEncodeError> {
+) -> Result<CanonicalBuildBlock, zinder_canonical::CanonicalBlockReplayEncodeError> {
     canonical_build_block_inner(facts, is_tip, true)
 }
 
 fn canonical_build_block_without_blobs(
     facts: CanonicalBlockFacts,
     is_tip: bool,
-) -> Result<CanonicalBuildBlock, zinder_core::CanonicalBlockReplayEncodeError> {
+) -> Result<CanonicalBuildBlock, zinder_canonical::CanonicalBlockReplayEncodeError> {
     canonical_build_block_inner(facts, is_tip, false)
 }
 

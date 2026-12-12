@@ -1,11 +1,13 @@
 use prost::Message as _;
 use tokio_postgres::NoTls;
-use zinder_core::{
+use zinder_canonical::{
     CanonicalBlockFacts, CanonicalBlockFactsDigestVersion, CanonicalBlockReplayFormatVersion,
+    SerializedBytesDigest, encode_canonical_block_replay,
+};
+use zinder_core::{
     CommitmentTreeAccumulator, CommitmentTreeCheckpoint, CommitmentTreeFrontiers,
     CompactBlockArtifact, CompactChainMetadata, CompactShieldedAction, CompactTransaction,
-    CompactTransactionData, SerializedBytesDigest, UnixTimestampMillis,
-    encode_canonical_block_replay,
+    CompactTransactionData, UnixTimestampMillis,
     wire::{decode_rpc_block_hash_hex, encode_rpc_block_hash_bytes},
 };
 use zinder_postgres::{

@@ -579,9 +579,11 @@ fn log_postgres_compat_started(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use zinder_canonical::{
+        CanonicalBlockFactsSequenceDigest, CanonicalBlockFactsSequenceDigestVersion,
+    };
     use zinder_core::{
-        BlockHash, BlockHeight, BlockId, CanonicalBlockFactsSequenceDigest,
-        CanonicalBlockFactsSequenceDigestVersion, ChainEpochId, ChainTipMetadata, Network,
+        BlockHash, BlockHeight, BlockId, ChainEpochId, ChainTipMetadata, Network,
         UnixTimestampMillis,
     };
     use zinder_store::CanonicalEventFence;
@@ -1353,7 +1355,8 @@ mod tests {
             ),
         ];
         let replay = zinder_testkit::encode_fixture_block_replay(header, &transactions)?;
-        block.facts = zinder_core::decode_canonical_block_replay(replay.as_bytes())?.into_facts();
+        block.facts =
+            zinder_canonical::decode_canonical_block_replay(replay.as_bytes())?.into_facts();
         block.replay_envelope = replay;
         Ok(())
     }
@@ -1455,16 +1458,18 @@ mod tests {
         let tip = BlockId::new(block.height, block.hash);
         let mut header = block.block_header_artifact();
         header.parent_hash = parent_hash;
-        let facts = zinder_core::CanonicalBlockFacts {
+        let facts = zinder_canonical::CanonicalBlockFacts {
             block_header: header,
-            serialized_bytes_digest: zinder_core::SerializedBytesDigest::from_serialized_bytes(&[]),
+            serialized_bytes_digest: zinder_canonical::SerializedBytesDigest::from_serialized_bytes(
+                &[],
+            ),
             transactions: Vec::new(),
         };
         Ok(zinder_store::CanonicalBuildBlock {
-            replay_envelope: zinder_core::encode_canonical_block_replay(
+            replay_envelope: zinder_canonical::encode_canonical_block_replay(
                 &facts,
-                zinder_core::CanonicalBlockReplayFormatVersion::CURRENT,
-                zinder_core::CanonicalBlockFactsDigestVersion::CURRENT,
+                zinder_canonical::CanonicalBlockReplayFormatVersion::CURRENT,
+                zinder_canonical::CanonicalBlockFactsDigestVersion::CURRENT,
             )?,
             compact_block: zinder_core::CompactBlockArtifact::empty(
                 tip,

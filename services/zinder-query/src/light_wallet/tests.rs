@@ -364,11 +364,13 @@ async fn open_postgres_tree_state_fixture(
 fn postgres_tree_state_blocks(
     chain: &ChainFixture,
 ) -> Result<Vec<zinder_store::CanonicalBuildBlock>> {
+    use zinder_canonical::{
+        CanonicalBlockFacts, CanonicalBlockFactsDigestVersion, CanonicalBlockReplayFormatVersion,
+        SerializedBytesDigest, encode_canonical_block_replay,
+    };
     use zinder_core::{
-        BlockId, CanonicalBlockFacts, CanonicalBlockFactsDigestVersion,
-        CanonicalBlockReplayFormatVersion, CommitmentTreeAccumulator, CommitmentTreeCheckpoint,
-        CommitmentTreeFrontiers, CompactBlockArtifact, SerializedBytesDigest,
-        encode_canonical_block_replay,
+        BlockId, CommitmentTreeAccumulator, CommitmentTreeCheckpoint, CommitmentTreeFrontiers,
+        CompactBlockArtifact,
     };
     let activations = sample_regtest_upgrade_activations();
     let mut trees = CommitmentTreeAccumulator::from_validated_frontiers(

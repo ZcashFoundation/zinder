@@ -4,11 +4,11 @@ use sha2::{Digest, Sha256};
 use thiserror::Error;
 
 use crate::wire::encode_stored_transaction_version_kind;
-use crate::{
+use zinder_core::{
     BlockHeaderArtifact, ConsensusBranchId, LockTime, LockboxDeposit, PrivacyShape,
     TransactionComponentCounts, TransactionIntrinsicValueBalances, TransactionPublicFacts,
     TransactionVersion, TransparentInputFact, TransparentLock, TransparentOutPoint,
-    TransparentOutputFact, UnsupportedSection,
+    TransparentOutputFact,
 };
 
 const BLOCK_DIGEST_DOMAIN: &[u8] = b"zinder:canonical-block-facts:fact-only:sha256\0";
@@ -549,11 +549,11 @@ fn encode_transaction_public_facts(facts: &TransactionPublicFacts) -> Vec<u8> {
     fields.field(1, &transaction_id.as_bytes());
     fields.field(
         2,
-        &encode_optional_bytes((*auth_digest).map(crate::AuthDigest::as_bytes)),
+        &encode_optional_bytes((*auth_digest).map(zinder_core::AuthDigest::as_bytes)),
     );
     fields.field(
         3,
-        &encode_optional_bytes((*wtxid).map(crate::Wtxid::as_bytes)),
+        &encode_optional_bytes((*wtxid).map(zinder_core::Wtxid::as_bytes)),
     );
     fields.field(4, &encode_transaction_version(*version));
     fields.field(
@@ -563,7 +563,7 @@ fn encode_transaction_public_facts(facts: &TransactionPublicFacts) -> Vec<u8> {
     fields.field(6, &encode_lock_time(*lock_time));
     fields.field(
         7,
-        &encode_optional_u32((*expiry_height).map(crate::BlockHeight::value)),
+        &encode_optional_u32((*expiry_height).map(zinder_core::BlockHeight::value)),
     );
     fields.field(8, &size_bytes.to_le_bytes());
     fields.field(9, &encode_transaction_counts(*counts));
@@ -574,9 +574,7 @@ fn encode_transaction_public_facts(facts: &TransactionPublicFacts) -> Vec<u8> {
     fields.field(14, &[u8::from(*is_coinbase)]);
     fields.field(
         15,
-        &encode_sequence(unsupported_sections, |section| {
-            encode_unsupported_section(*section)
-        }),
+        &encode_sequence(unsupported_sections, |section| vec![section.id()]),
     );
     // Fields that only a version 7 transaction can carry are encoded only when
     // present, so earlier transactions keep the same per-transaction field
@@ -658,14 +656,6 @@ const fn privacy_shape_code(privacy_shape: PrivacyShape) -> u8 {
         PrivacyShape::ShieldedCoinbase => 7,
         PrivacyShape::Unclassified => 8,
     }
-}
-
-fn encode_unsupported_section(section: UnsupportedSection) -> Vec<u8> {
-    let code = match section {
-        UnsupportedSection::FutureVersionHeader => 1,
-        UnsupportedSection::FutureShieldedProtocol => 2,
-    };
-    vec![code]
 }
 
 fn encode_transparent_input_fact(input: &TransparentInputFact) -> Vec<u8> {
@@ -824,7 +814,8 @@ mod tests {
         CanonicalBlockFactsSequenceDigestBuilder, CanonicalBlockFactsSequenceDigestVersion,
         CanonicalBlockFactsSequenceLengthOverflow,
     };
-    use crate::{BlockHash, BlockHeaderArtifact, BlockHeight, SerializedBytesDigest};
+    use crate::SerializedBytesDigest;
+    use zinder_core::{BlockHash, BlockHeaderArtifact, BlockHeight};
 
     #[test]
     fn reference_encoding_recomputes_the_canonical_digest_from_stored_bytes() {

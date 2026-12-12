@@ -7,10 +7,10 @@
 //! checkpoint below it to the checkpoint at or above it unchanged, so a
 //! segment checkpoint that disagrees with its rows is never returned.
 
-use zinder_core::{
-    BlockHeight, BlockHeightRange, BlockId, CanonicalBlockFactsSequenceDigestBuilder,
-    CanonicalBlockFactsSequenceDigestVersion,
+use zinder_canonical::{
+    CanonicalBlockFactsSequenceDigestBuilder, CanonicalBlockFactsSequenceDigestVersion,
 };
+use zinder_core::{BlockHeight, BlockHeightRange, BlockId};
 
 use super::{
     CanonicalSequenceCheckpoint, CanonicalStoreError, CanonicalStoreReadyEvidence,

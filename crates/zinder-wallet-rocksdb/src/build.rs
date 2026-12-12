@@ -8,10 +8,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-use zinder_core::{
-    BlockHeight, BlockHeightRange, BlockId, CanonicalBlockFactsSequenceDigest,
-    CanonicalBlockFactsSequenceDigestVersion,
+use zinder_canonical::{
+    CanonicalBlockFactsSequenceDigest, CanonicalBlockFactsSequenceDigestVersion,
 };
+use zinder_core::{BlockHeight, BlockHeightRange, BlockId};
 use zinder_rocksdb_bulk_load::{VariableValueSortDurations, VariableValueSortEvidence};
 use zinder_store::{
     CanonicalReplaySliceSource, CanonicalSequenceCheckpoint, CanonicalStoreError,

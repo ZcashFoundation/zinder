@@ -46,10 +46,10 @@ are optional explorer aggregates. Use `canonical`, `wallet projection`, and
 | `artifact_schema_version` | The durable artifact schema version of the serving binary, the version of the contract for compact blocks and scan data. It equals `schema_version` in `WalletServerInfo`; it is not the store layout version. Every served epoch carries it, including the first-seen epoch of a mempool entry. | `ChainEpoch` |
 | `ChainView` | Response envelope: a `ChainEpoch` plus optional `indexed_tip`, `upstream_tip`, and `materialized_views` status. | `zinder.v1.wallet` |
 | `CanonicalEventFence` | Proof of one writer position: chain epoch, event sequence, visible tip, and sequence digest. A reader compares fences to prove it sees exactly what the writer committed. | `zinder-store` |
-| `CanonicalWriterFence` | The wire form of the writer's fence, returned by `CanonicalControl.WriterStatus`. Writer and readers both encode it with `zinder_proto::wire::canonical_writer_fence_message`. | `zinder.v1.ingest` |
+| `CanonicalWriterFence` | The wire form of the writer's fence, returned by `CanonicalControl.WriterStatus`. Writer and readers both encode it with `zinder_runtime::canonical_writer_fence_message`. | `zinder.v1.ingest` |
 | `CanonicalActivationSchedule` | The network-upgrade activation table the writer admitted, with its revision and admission tip. | `zinder-store` |
 | `EdgeSnapshotManifest` | Signed checkpoint inventory and consensus commitments for initializing a canonical writer. [ADR-0024](../adrs/0024-verified-edge-snapshot-bootstrap.md) defines the artifact. | `zinder-store` |
-| `CanonicalBlockFacts` | Everything about one block that replay and materialized views need. | `zinder-core` |
+| `CanonicalBlockFacts` | Everything about one block that replay and materialized views need. | `zinder-canonical` |
 | `TransparentLock` | What spends a transparent output: a script, or a post-quantum lock with a format, a scheme, and a 32-byte commitment. Only version 7 transactions create post-quantum locks. | `zinder-core` |
 | `TransparentLockHash` | The 32-byte key every transparent address index uses for a lock: SHA-256 of `0x00` and the script, or of `0x01`, the format, the scheme, and the commitment. The tag keeps a script and a post-quantum lock from ever sharing a key. `TransparentLockHash::of_address` parses address text into it. | `zinder-core` |
 | Post-quantum lookup string | The text that names a post-quantum lock: a ZIP 316 Revision 2 unified address (`tu1`, `tutest1`, or `turegtest1`) that holds one post-quantum receiver, typecode `0x04`. An Orchard receiver beside it is accepted, a receiver whose typecode Zinder does not recognize is ignored, and a P2PKH, P2SH, or Sapling receiver makes the text invalid. Every native surface that takes a transparent address accepts it. Indexed [lightwalletd address methods](../reference/lightwalletd-compatibility.md#post-quantum-addresses) accept the canonical single-receiver form. | `zinder_core::wire` |
@@ -343,8 +343,10 @@ These rules apply at every protocol boundary.
 - Protobuf bytes are checked for exact length before they become typed hashes,
   outpoints, or commitments.
 - Wire translations of an identifier live in one place:
-  `crates/zinder-core/src/wire/` for pure domain encodings and
-  `crates/zinder-proto/src/wire/` for proto enum mappings. To add a wire
+  `crates/zinder-core/src/wire/` for pure domain encodings,
+  `crates/zinder-proto/src/wire/` for proto enum mappings, and
+  `crates/zinder-canonical/src/wire/` for canonical storage encodings that
+  the published SDK does not expose. To add a wire
   field, find or add the function for that concept there and call it from the
   boundary. Inline `transaction_id.as_bytes()`, inline
   `format!("{:08x}", ...)`, hard-coded capability strings, and duplicate

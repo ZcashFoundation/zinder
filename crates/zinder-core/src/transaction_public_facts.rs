@@ -157,6 +157,17 @@ pub enum UnsupportedSection {
     FutureShieldedProtocol,
 }
 
+impl UnsupportedSection {
+    /// Returns the stable numeric identifier of this transaction section.
+    #[must_use]
+    pub const fn id(self) -> u8 {
+        match self {
+            Self::FutureVersionHeader => 1,
+            Self::FutureShieldedProtocol => 2,
+        }
+    }
+}
+
 /// Component counts feeding [`classify_privacy_shape`] and the wire surface.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct TransactionComponentCounts {

@@ -67,8 +67,8 @@ if [[ "$wallet_schema" == "WALLET_PROJECTION_SCHEMA_VERSION" ]]; then
   wallet_schema="$projection_schema"
 fi
 value_encoding="$(producer_store_version WALLET_PROJECTION_VALUE_ENCODING_VERSION "$projection_source")"
-replay_format="$(producer_current_version crates/zinder-core/src/canonical_block_replay.rs CanonicalBlockReplayFormatVersion)"
-block_digest="$(producer_current_version crates/zinder-core/src/canonical_block_facts.rs CanonicalBlockFactsDigestVersion)"
+replay_format="$(producer_current_version crates/zinder-canonical/src/canonical_block_replay.rs CanonicalBlockReplayFormatVersion)"
+block_digest="$(producer_current_version crates/zinder-canonical/src/canonical_block_facts.rs CanonicalBlockFactsDigestVersion)"
 
 check_lifecycle_pin canonical_store_schema_version "$canonical_schema"
 check_lifecycle_pin wallet_store_schema_version "$wallet_schema"

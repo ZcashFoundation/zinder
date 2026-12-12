@@ -152,6 +152,7 @@ the wallet's.
 
 | Crate | Purpose |
 | --- | --- |
+| `zinder-canonical` | Internal block facts, replay records, and commitments shared by storage backends and projections. |
 | `zinder-core` | Chain vocabulary shared by every crate, such as `ChainEpoch`, `BlockHeight`, and `Network`. Published. |
 | `zinder-proto` | Protocol schemas and checked-in generated code, including the vendored lightwalletd schemas (`grpc` feature enabled by default; pure `prost` types and `wire` helpers compile under `--no-default-features`). Published. |
 | `zinder-client` | Remote-first Rust SDK for `zinder-query`. Published. |

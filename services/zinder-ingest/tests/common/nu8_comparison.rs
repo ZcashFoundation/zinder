@@ -4,9 +4,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use eyre::{Result, ensure, eyre};
 use serde::Deserialize;
+use zinder_canonical::{CanonicalBlockFacts, CanonicalTransactionFacts};
 use zinder_core::{
-    BlockHeight, CanonicalBlockFacts, CanonicalTransactionFacts, TransactionVersion,
-    TransparentInputFact, TransparentLock, TransparentOutPoint,
+    BlockHeight, TransactionVersion, TransparentInputFact, TransparentLock, TransparentOutPoint,
     wire::{
         decode_rpc_transaction_id_hex, encode_rpc_block_hash_hex, encode_rpc_transaction_id_hex,
     },

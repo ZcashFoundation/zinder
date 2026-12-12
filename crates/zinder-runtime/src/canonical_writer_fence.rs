@@ -5,11 +5,10 @@
 //! attests a fence builds the message here, so the writer's emission and each
 //! reader's expected fence agree field for field.
 
-use zinder_core::{
-    BlockId, CanonicalBlockFactsSequenceDigest, ChainEpochId, wire::encode_internal_block_hash,
-};
+use zinder_canonical::CanonicalBlockFactsSequenceDigest;
+use zinder_core::{BlockId, ChainEpochId, wire::encode_internal_block_hash};
 
-use crate::v1::ingest::CanonicalWriterFence;
+use zinder_proto::v1::ingest::CanonicalWriterFence;
 
 /// Encodes one canonical fence as its private control-plane message.
 ///

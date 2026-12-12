@@ -8,10 +8,8 @@ use std::{
 use bytes::Bytes;
 use sha2::{Digest, Sha256};
 use tempfile::{NamedTempFile, TempDir};
-use zinder_core::{
-    BlockHash, BlockHeight, BlockId, Network, SerializedBytesDigest,
-    wire::encode_internal_block_hash,
-};
+use zinder_canonical::SerializedBytesDigest;
+use zinder_core::{BlockHash, BlockHeight, BlockId, Network, wire::encode_internal_block_hash};
 
 use crate::positional_source::PositionalByteSource;
 

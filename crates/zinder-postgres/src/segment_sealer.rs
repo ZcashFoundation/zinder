@@ -6,11 +6,11 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use tempfile::{NamedTempFile, TempDir};
-use zinder_core::{
-    BlockHeight, BlockId, CanonicalBlockFacts, CanonicalBlockFactsDigest,
-    CanonicalBlockFactsSequenceDigest, CanonicalBlockFactsSequenceDigestBuilder,
-    CompactBlockArtifact, Network,
+use zinder_canonical::{
+    CanonicalBlockFacts, CanonicalBlockFactsDigest, CanonicalBlockFactsSequenceDigest,
+    CanonicalBlockFactsSequenceDigestBuilder,
 };
+use zinder_core::{BlockHeight, BlockId, CompactBlockArtifact, Network};
 use zinder_segment_store::{SegmentBlobKey, SegmentBlobStore};
 use zinder_segments::{
     RawBlockCodec, RawBlockTransactionSlice, SETTLED_SUPPLEMENT_DEFAULT_CHUNK_BLOCKS,

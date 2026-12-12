@@ -6,9 +6,10 @@ use arc_swap::ArcSwapOption;
 use parking_lot::RwLock;
 use prost::Message as _;
 use tonic::Status;
+use zinder_canonical::CanonicalBlockFacts;
 use zinder_core::{
-    BlockHeaderArtifact, BlockHeight, CanonicalBlockFacts, CanonicalHistoryBounds, ChainEpoch,
-    ChainEpochId, TransactionIntrinsicValueBalances, TransparentOutputFact,
+    BlockHeaderArtifact, BlockHeight, CanonicalHistoryBounds, ChainEpoch, ChainEpochId,
+    TransactionIntrinsicValueBalances, TransparentOutputFact,
     wire::{decode_rpc_block_hash_hex, encode_rpc_block_hash_hex, encode_rpc_transaction_id_hex},
 };
 use zinder_proto::v1::{
@@ -504,15 +505,16 @@ mod tests {
                 4,
                 0,
             ),
-            serialized_bytes_digest: zinder_core::SerializedBytesDigest::from_serialized_bytes(&[]),
-            transactions: vec![zinder_core::CanonicalTransactionFacts {
+            serialized_bytes_digest: zinder_canonical::SerializedBytesDigest::from_serialized_bytes(
+                &[],
+            ),
+            transactions: vec![zinder_canonical::CanonicalTransactionFacts {
                 public_facts: zinder_core::TransactionPublicFacts {
                     is_coinbase: true,
                     ..zinder_testkit::synthetic_transaction_public_facts(transaction_id, 0)
                 },
-                serialized_bytes_digest: zinder_core::SerializedBytesDigest::from_serialized_bytes(
-                    &[],
-                ),
+                serialized_bytes_digest:
+                    zinder_canonical::SerializedBytesDigest::from_serialized_bytes(&[]),
                 intrinsic_value_balances: zinder_core::TransactionIntrinsicValueBalances::default(),
                 transparent_inputs: Vec::new(),
                 transparent_outputs: vec![

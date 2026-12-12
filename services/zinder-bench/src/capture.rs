@@ -11,11 +11,13 @@ use std::{
 };
 
 use futures_util::StreamExt as _;
+use zinder_canonical::{
+    CanonicalBlockFactsDigest, CanonicalBlockFactsDigestVersion, CanonicalBlockFactsSequenceDigest,
+    CanonicalBlockFactsSequenceDigestBuilder, CanonicalBlockFactsSequenceDigestVersion,
+};
 use zinder_core::{
-    BlockHeight, BlockId, CanonicalBlockFactsDigest, CanonicalBlockFactsDigestVersion,
-    CanonicalBlockFactsSequenceDigest, CanonicalBlockFactsSequenceDigestBuilder,
-    CanonicalBlockFactsSequenceDigestVersion, Network, NetworkUpgradeActivations, ShieldedProtocol,
-    SubtreeRootIndex, wire::encode_zinder_native_chain_name,
+    BlockHeight, BlockId, Network, NetworkUpgradeActivations, ShieldedProtocol, SubtreeRootIndex,
+    wire::encode_zinder_native_chain_name,
 };
 use zinder_ingest::{RawBlobPolicy, prepare_canonical_block};
 use zinder_source::{
@@ -582,9 +584,9 @@ mod tests {
     use std::{collections::HashMap, error::Error, num::NonZeroU32, sync::Arc};
 
     use serde_json::Value;
+    use zinder_canonical::{CanonicalBlockFactsDigest, CanonicalBlockFactsDigestVersion};
     use zinder_core::{
-        BlockHash, BlockHeight, BlockId, CanonicalBlockFactsDigest,
-        CanonicalBlockFactsDigestVersion, Network, ShieldedProtocol, SubtreeRootHash,
+        BlockHash, BlockHeight, BlockId, Network, ShieldedProtocol, SubtreeRootHash,
         SubtreeRootIndex,
     };
     use zinder_source::{SourceBlock, SourceSubtreeRoot};

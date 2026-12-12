@@ -111,7 +111,7 @@ fn a_mined_transaction_comes_back_with_its_location_and_bytes() -> TestResult {
         location,
         TransactionLocation {
             serialized_bytes_sha256: Some(
-                zinder_core::SerializedBytesDigest::from_serialized_bytes(&[103]).as_bytes()
+                zinder_canonical::SerializedBytesDigest::from_serialized_bytes(&[103]).as_bytes()
             ),
             ..TransactionLocation::new(
                 mined_at(3),
@@ -190,7 +190,7 @@ fn a_transaction_whose_bytes_are_not_retained_keeps_its_location() -> TestResult
     assert_eq!(blob, None);
     assert_eq!(
         location.serialized_bytes_sha256,
-        Some(zinder_core::SerializedBytesDigest::from_serialized_bytes(&[103]).as_bytes())
+        Some(zinder_canonical::SerializedBytesDigest::from_serialized_bytes(&[103]).as_bytes())
     );
     Ok(())
 }

@@ -13,9 +13,9 @@ use std::pin::pin;
 
 use futures_util::TryStreamExt;
 use tokio_postgres::{Client, types::ToSql};
+use zinder_canonical::{CanonicalBlockFacts, CanonicalTransactionFacts};
 use zinder_core::{
-    BlockHeight, CanonicalBlockFacts, CanonicalTransactionFacts, TransactionId,
-    TransparentLockHash, TransparentOutPoint,
+    BlockHeight, TransactionId, TransparentLockHash, TransparentOutPoint,
     wire::{
         decode_internal_transaction_id, decode_transparent_lock_hash,
         encode_internal_transaction_id, encode_transparent_lock_hash,
@@ -541,8 +541,9 @@ fn append_address_tx_rows(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use zinder_canonical::SerializedBytesDigest;
     use zinder_core::{
-        BlockHash, BlockHeaderArtifact, SerializedBytesDigest, TransactionComponentCounts,
+        BlockHash, BlockHeaderArtifact, TransactionComponentCounts,
         TransactionIntrinsicValueBalances, TransactionPublicFacts, TransactionVersion,
         TransparentInputFact, TransparentOutputFact,
     };

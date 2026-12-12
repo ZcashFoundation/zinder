@@ -5,9 +5,10 @@ use std::fs;
 use std::path::Path;
 
 use tempfile::{NamedTempFile, TempDir};
+use zinder_canonical::CanonicalBlockFacts;
 use zinder_core::{
-    BlockHash, BlockHeight, BlockId, CanonicalBlockFacts, CompactBlockArtifact, Network,
-    SubtreeRootArtifact, TransactionBlobArtifact,
+    BlockHash, BlockHeight, BlockId, CompactBlockArtifact, Network, SubtreeRootArtifact,
+    TransactionBlobArtifact,
 };
 use zinder_segments::{
     RawBlockCodec, RawBlockTransactionSlice, SETTLED_SUPPLEMENT_DEFAULT_CHUNK_BLOCKS,
@@ -430,10 +431,11 @@ fn seal_raw_block(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use zinder_core::{
-        BlockHeaderArtifact, CanonicalBlockFactsDigestVersion, CanonicalBlockReplayFormatVersion,
-        CompactChainMetadata, SerializedBytesDigest, encode_canonical_block_replay,
+    use zinder_canonical::{
+        CanonicalBlockFactsDigestVersion, CanonicalBlockReplayFormatVersion, SerializedBytesDigest,
+        encode_canonical_block_replay,
     };
+    use zinder_core::{BlockHeaderArtifact, CompactChainMetadata};
 
     fn make_synthetic_prepared_block(
         height: u32,

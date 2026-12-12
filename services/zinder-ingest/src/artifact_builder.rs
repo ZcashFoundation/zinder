@@ -4,16 +4,16 @@ use std::{fmt, time::Instant};
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+use zinder_canonical::{
+    CanonicalBlockFacts, CanonicalBlockFactsDigestVersion, CanonicalBlockReplayEnvelope,
+    CanonicalBlockReplayFormatVersion, CanonicalTransactionFacts, SerializedBytesDigest,
+    encode_canonical_block_replay, wire::derive_lightwalletd_compact_fee,
+};
 use zinder_core::{
-    BlockBlobArtifact, BlockHash, BlockId, CanonicalBlockFacts, CanonicalBlockFactsDigestVersion,
-    CanonicalBlockReplayEnvelope, CanonicalBlockReplayFormatVersion, CanonicalTransactionFacts,
-    ChainTipMetadata, CompactBlockArtifact, CompactChainMetadata, CompactTransaction,
-    NetworkUpgradeActivations, SerializedBytesDigest, ShieldedProtocol, TransactionBlobArtifact,
-    TransactionLocation, encode_canonical_block_replay,
-    wire::{
-        derive_lightwalletd_compact_fee, encode_rpc_block_hash_hex, encode_rpc_merkle_root_hex,
-        encode_rpc_transaction_id_hex,
-    },
+    BlockBlobArtifact, BlockHash, BlockId, ChainTipMetadata, CompactBlockArtifact,
+    CompactChainMetadata, CompactTransaction, NetworkUpgradeActivations, ShieldedProtocol,
+    TransactionBlobArtifact, TransactionLocation,
+    wire::{encode_rpc_block_hash_hex, encode_rpc_merkle_root_hex, encode_rpc_transaction_id_hex},
 };
 use zinder_source::{
     SourceBlock,
@@ -169,7 +169,7 @@ pub enum CanonicalBlockConstructionError {
     ReplayEncodingRefused {
         /// Underlying replay encoding refusal.
         #[from]
-        source: zinder_core::CanonicalBlockReplayEncodeError,
+        source: zinder_canonical::CanonicalBlockReplayEncodeError,
     },
 
     /// Parsing typed transaction facts failed.

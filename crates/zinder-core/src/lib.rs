@@ -11,8 +11,6 @@ pub mod artifact_family;
 mod block_artifact;
 mod block_header;
 mod block_id;
-mod canonical_block_facts;
-mod canonical_block_replay;
 mod canonical_history;
 mod chain_epoch;
 mod chain_value_pools;
@@ -22,7 +20,6 @@ mod compact_scan;
 mod displaced_block;
 pub mod explorer_reasons;
 pub mod explorer_search;
-mod lthash16;
 mod mempool;
 mod network_upgrade_activations;
 mod subtree_root;
@@ -33,15 +30,8 @@ mod transparent_address_balance;
 mod transparent_address_tx_index;
 mod transparent_output;
 mod tree_state;
-mod utxo_set_commitment;
 mod wallet_scan;
 pub mod wire;
-
-pub use lthash16::{LTHASH16_EXPANSION_LEN, expand_lthash16_element};
-pub use utxo_set_commitment::{
-    TransparentUtxoSetCommitment, UTXO_SET_COMMITMENT_DIGEST_LEN, UTXO_SET_COMMITMENT_LEN,
-    UtxoSetCommitmentScheme, UtxoSetCommitmentSchemeMismatch,
-};
 
 pub use block_artifact::{
     BlockBlobArtifact, BlockHeaderArtifact, BlockTransactionIndexArtifact, CompactBlockArtifact,
@@ -49,19 +39,6 @@ pub use block_artifact::{
 };
 pub use block_header::BlockHeader;
 pub use block_id::{BlockId, BlockSelector};
-pub use canonical_block_facts::{
-    CanonicalBlockFacts, CanonicalBlockFactsDigest, CanonicalBlockFactsDigestVersion,
-    CanonicalBlockFactsReferenceEncoding, CanonicalBlockFactsSequenceDigest,
-    CanonicalBlockFactsSequenceDigestBuilder, CanonicalBlockFactsSequenceDigestVersion,
-    CanonicalBlockFactsSequenceLengthOverflow, CanonicalTransactionFacts, SerializedBytesDigest,
-    UnsupportedCanonicalBlockFactsDigestVersion,
-    UnsupportedCanonicalBlockFactsSequenceDigestVersion,
-};
-pub use canonical_block_replay::{
-    CanonicalBlockReplayDecodeError, CanonicalBlockReplayEncodeError, CanonicalBlockReplayEnvelope,
-    CanonicalBlockReplayFormatVersion, UnsupportedCanonicalBlockReplayFormatVersion,
-    ValidatedCanonicalBlockReplay, decode_canonical_block_replay, encode_canonical_block_replay,
-};
 pub use canonical_history::{CanonicalHistoryBounds, CanonicalHistoryBoundsError};
 pub use chain_epoch::{
     ArtifactSchemaVersion, BlockHash, BlockHeight, BlockHeightRange, BlockHeightRangeIter,

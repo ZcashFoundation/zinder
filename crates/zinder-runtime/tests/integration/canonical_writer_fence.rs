@@ -3,11 +3,12 @@
     reason = "Integration test names describe the canonical writer fence wire contract under test."
 )]
 
-use zinder_core::{
-    BlockHash, BlockHeight, BlockId, CanonicalBlockFactsSequenceDigest,
-    CanonicalBlockFactsSequenceDigestVersion, ChainEpochId,
+use zinder_canonical::{
+    CanonicalBlockFactsSequenceDigest, CanonicalBlockFactsSequenceDigestVersion,
 };
-use zinder_proto::{v1::ingest::CanonicalWriterFence, wire::canonical_writer_fence_message};
+use zinder_core::{BlockHash, BlockHeight, BlockId, ChainEpochId};
+use zinder_proto::v1::ingest::CanonicalWriterFence;
+use zinder_runtime::canonical_writer_fence_message;
 
 #[test]
 fn canonical_writer_fence_message_carries_every_fence_field() {

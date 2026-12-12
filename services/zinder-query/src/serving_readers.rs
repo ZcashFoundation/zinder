@@ -26,11 +26,12 @@ use std::{
 
 use async_trait::async_trait;
 use thiserror::Error;
+use zinder_canonical::CanonicalBlockFacts;
 use zinder_core::{
     BlockBlobArtifact, BlockFinalNoteCommitmentRoots, BlockHash, BlockHeaderArtifact, BlockHeight,
-    BlockHeightRange, CanonicalBlockFacts, CanonicalHistoryBounds, ChainEpoch, ChainEpochId,
-    CompactBlockArtifact, DisplacedBlock, DisplacedBlockArchiveCoverage, FinalNoteCommitmentRoot,
-    Network, NetworkUpgradeActivations, StandardFee, SubtreeRootArtifact, SubtreeRootRange,
+    BlockHeightRange, CanonicalHistoryBounds, ChainEpoch, ChainEpochId, CompactBlockArtifact,
+    DisplacedBlock, DisplacedBlockArchiveCoverage, FinalNoteCommitmentRoot, Network,
+    NetworkUpgradeActivations, StandardFee, SubtreeRootArtifact, SubtreeRootRange,
     TransactionBlobArtifact, TransactionId, TransactionLocation, TransparentLockHash,
     TransparentOutPoint, TransparentOutpointSpendStatus,
 };

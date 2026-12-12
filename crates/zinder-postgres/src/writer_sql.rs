@@ -2,10 +2,10 @@
 
 use tokio_postgres::Transaction;
 use tokio_postgres::types::Type;
-use zinder_core::{
-    BlockHash, BlockHeight, CanonicalBlockFactsSequenceDigest, SerializedBytesDigest,
-    TransactionBlobArtifact, decode_canonical_block_replay,
+use zinder_canonical::{
+    CanonicalBlockFactsSequenceDigest, SerializedBytesDigest, decode_canonical_block_replay,
 };
+use zinder_core::{BlockHash, BlockHeight, TransactionBlobArtifact};
 use zinder_segments::RawBlockTransactionSlice;
 use zinder_segments::shielded::encode_default_shielded_block_with_options;
 use zinder_store::{
@@ -111,7 +111,7 @@ pub(crate) fn prepare_build_block(
 
     let block_digest = block
         .facts
-        .digest(zinder_core::CanonicalBlockFactsDigestVersion::CURRENT);
+        .digest(zinder_canonical::CanonicalBlockFactsDigestVersion::CURRENT);
     Ok(PreparedBlockRows {
         height: header.height,
         block_hash: header.block_hash,
@@ -789,11 +789,12 @@ fn decode_live_tail_segment_rows_sync(
             PostgresStoreError::corrupt(ArtifactFamily::CompactBlock, err.to_string())
         })?;
         let facts = decode_canonical_block_replay(&replay_bytes)
-            .map(zinder_core::ValidatedCanonicalBlockReplay::into_facts)
+            .map(zinder_canonical::ValidatedCanonicalBlockReplay::into_facts)
             .map_err(|err| {
                 PostgresStoreError::corrupt(ArtifactFamily::CompactBlock, err.to_string())
             })?;
-        let block_digest = facts.digest(zinder_core::CanonicalBlockFactsDigestVersion::CURRENT);
+        let block_digest =
+            facts.digest(zinder_canonical::CanonicalBlockFactsDigestVersion::CURRENT);
         let raw_tx_slices = raw_slices_bytes
             .as_deref()
             .map(decode_raw_tx_slices_bytes)

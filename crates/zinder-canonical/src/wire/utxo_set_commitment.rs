@@ -19,7 +19,7 @@
 //! ```
 //!
 //! The lock tag keeps a script from encoding the same bytes as a post-quantum
-//! lock, as [`crate::TransparentLockHash`] does for address keys.
+//! lock, as [`zinder_core::TransparentLockHash`] does for address keys.
 //!
 //! `txid` is the internal [`TransactionId`] byte order (the bytes
 //! [`TransactionId::as_bytes`] returns), not the RPC byte-reversed form. The
@@ -29,7 +29,7 @@
 //! third party reproduce the preimage from a plain UTXO dump without BLAKE2
 //! salt plumbing.
 
-use crate::{BlockHeight, TransactionId, TransparentLock, TransparentOutPoint};
+use zinder_core::{BlockHeight, TransactionId, TransparentLock, TransparentOutPoint};
 
 /// `BLAKE2b` root personalization tag for the transparent UTXO-set commitment.
 ///
@@ -101,7 +101,7 @@ impl UtxoSetCommitmentLock<'_> {
 /// extra read.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct UtxoSetCommitmentElement<'a> {
-    /// Stable numeric network identifier ([`crate::Network::id`]).
+    /// Stable numeric network identifier ([`zinder_core::Network::id`]).
     pub network_id: u32,
     /// Output identity (transaction id in internal byte order plus index).
     pub outpoint: TransparentOutPoint,

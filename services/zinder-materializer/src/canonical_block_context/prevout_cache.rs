@@ -14,9 +14,10 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet, btree_map::Entry};
 
+use zinder_canonical::CanonicalBlockFacts;
 use zinder_core::{
-    BlockHash, BlockHeaderArtifact, BlockHeight, BlockId, CanonicalBlockFacts,
-    TransparentInputKind, TransparentLockHash, TransparentOutPoint,
+    BlockHash, BlockHeaderArtifact, BlockHeight, BlockId, TransparentInputKind,
+    TransparentLockHash, TransparentOutPoint,
 };
 
 use super::ProducedOutput;
@@ -386,9 +387,10 @@ impl PrevoutCache {
 
 #[cfg(test)]
 mod tests {
+    use zinder_canonical::{CanonicalTransactionFacts, SerializedBytesDigest};
     use zinder_core::{
-        CanonicalTransactionFacts, SerializedBytesDigest, TransactionId,
-        TransactionIntrinsicValueBalances, TransparentInputFact, TransparentOutputFact,
+        TransactionId, TransactionIntrinsicValueBalances, TransparentInputFact,
+        TransparentOutputFact,
     };
     use zinder_testkit::synthetic_transaction_public_facts;
 

@@ -15,12 +15,14 @@ use zebra_chain::{
     serialization::{ZcashDeserializeInto, ZcashSerialize},
     transaction::Transaction as ZebraTransaction,
 };
-use zinder_core::{
-    BlockHash, BlockHeight, CanonicalBlockFactsDigestVersion,
-    CanonicalBlockFactsSequenceDigestBuilder, CanonicalBlockFactsSequenceDigestVersion,
-    CanonicalTransactionFacts, ConsensusBranchId, Network, NetworkUpgradeActivation,
-    NetworkUpgradeActivations, TransactionFactsArtifact, TransactionLocation, TransparentInputFact,
+use zinder_canonical::{
+    CanonicalBlockFactsDigestVersion, CanonicalBlockFactsSequenceDigestBuilder,
+    CanonicalBlockFactsSequenceDigestVersion, CanonicalTransactionFacts,
     decode_canonical_block_replay,
+};
+use zinder_core::{
+    BlockHash, BlockHeight, ConsensusBranchId, Network, NetworkUpgradeActivation,
+    NetworkUpgradeActivations, TransactionFactsArtifact, TransactionLocation, TransparentInputFact,
     wire::{encode_rpc_auth_digest_hex, encode_rpc_transaction_id_hex},
 };
 use zinder_ingest::{
@@ -794,7 +796,9 @@ fn assert_transaction_bytes_match_parsed_source(
         );
         assert_eq!(
             transaction_facts.serialized_bytes_digest,
-            zinder_core::SerializedBytesDigest::from_serialized_bytes(&parsed_transaction_bytes),
+            zinder_canonical::SerializedBytesDigest::from_serialized_bytes(
+                &parsed_transaction_bytes
+            ),
             "canonical transaction facts must bind the exact source transaction bytes"
         );
     }

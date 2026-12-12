@@ -20,10 +20,13 @@ use tokio::sync::Notify;
 use tokio_stream::wrappers::TcpListenerStream;
 use tokio_util::sync::CancellationToken;
 use tonic::{Code, Request, Response, Status};
+use zinder_canonical::{
+    CanonicalBlockFactsDigestVersion, CanonicalBlockReplayFormatVersion,
+    encode_canonical_block_replay,
+};
 use zinder_core::{
-    BlockHash, BlockId, CanonicalBlockFactsDigestVersion, CanonicalBlockReplayFormatVersion,
-    Network, TransactionComponentCounts, TransactionVersion, TransparentInputFact,
-    TransparentOutPoint, TransparentOutputFact, UnixTimestampMillis, encode_canonical_block_replay,
+    BlockHash, BlockId, Network, TransactionComponentCounts, TransactionVersion,
+    TransparentInputFact, TransparentOutPoint, TransparentOutputFact, UnixTimestampMillis,
 };
 use zinder_proto::v1::ingest::{
     AcquireCanonicalProjectionBuildLeaseRequest, CanonicalEventPageRequest,

@@ -14,16 +14,18 @@ use prost::{
 };
 use sha2::{Digest as _, Sha256};
 use tempfile::{NamedTempFile, TempDir};
+use zinder_canonical::{
+    CanonicalBlockFacts, CanonicalBlockFactsDigestVersion, CanonicalTransactionFacts,
+    SerializedBytesDigest,
+};
 use zinder_core::{
     AuthDigest, BlockHash, BlockHeaderArtifact, BlockHeight, BlockHeightRange, BlockId,
-    CanonicalBlockFacts, CanonicalBlockFactsDigestVersion, CanonicalTransactionFacts,
     CompactBlockArtifact, CompactChainMetadata, CompactSaplingOutput, CompactSaplingSpend,
     CompactShieldedAction, CompactTransaction, CompactTransactionData, CompactTransparentInput,
     CompactTransparentOutput, ConsensusBranchId, LockTime, LockboxDeposit, Network, PrivacyShape,
-    SerializedBytesDigest, TransactionComponentCounts, TransactionId,
-    TransactionIntrinsicValueBalances, TransactionPublicFacts, TransactionVersion,
-    TransparentInputFact, TransparentLock, TransparentOutPoint, TransparentOutputFact,
-    UnsupportedSection, Wtxid,
+    TransactionComponentCounts, TransactionId, TransactionIntrinsicValueBalances,
+    TransactionPublicFacts, TransactionVersion, TransparentInputFact, TransparentLock,
+    TransparentOutPoint, TransparentOutputFact, UnsupportedSection, Wtxid,
     wire::{encode_internal_block_hash, encode_internal_transaction_id},
 };
 use zinder_proto::compat::lightwalletd::{self, EncodedBlock};

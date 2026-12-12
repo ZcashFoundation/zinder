@@ -17,19 +17,21 @@ use tonic::{Code, Status, service::Interceptor as _, transport::Server};
 use tonic_types::StatusExt as _;
 use zebra_chain::serialization::{ZcashDeserialize as _, ZcashSerialize as _};
 use zebra_chain::transaction::Transaction as ZebraTransaction;
+use zinder_canonical::{
+    CanonicalBlockFacts, CanonicalBlockFactsDigestVersion, CanonicalBlockReplayFormatVersion,
+    CanonicalTransactionFacts, SerializedBytesDigest, encode_canonical_block_replay,
+};
 use zinder_core::wire::{encode_rpc_block_hash_hex, encode_rpc_transaction_id_hex};
 use zinder_core::{
     BlockBlobArtifact, BlockFinalNoteCommitmentRoots, BlockHash, BlockHeaderArtifact, BlockHeight,
-    BlockId, CanonicalBlockFacts, CanonicalBlockFactsDigestVersion,
-    CanonicalBlockReplayFormatVersion, CanonicalTransactionFacts, ChainTipMetadata,
-    CommitmentTreeAccumulator, CommitmentTreeCheckpoint, CommitmentTreeFrontier,
-    CommitmentTreeFrontiers, CompactBlockArtifact, CompactChainMetadata, CompactSaplingOutput,
-    CompactShieldedAction, CompactTransaction, CompactTransactionData, LockTime, Network,
-    NetworkUpgradeActivations, PrivacyShape, SerializedBytesDigest, ShieldedProtocol,
+    BlockId, ChainTipMetadata, CommitmentTreeAccumulator, CommitmentTreeCheckpoint,
+    CommitmentTreeFrontier, CommitmentTreeFrontiers, CompactBlockArtifact, CompactChainMetadata,
+    CompactSaplingOutput, CompactShieldedAction, CompactTransaction, CompactTransactionData,
+    LockTime, Network, NetworkUpgradeActivations, PrivacyShape, ShieldedProtocol,
     TransactionBlobArtifact, TransactionComponentCounts, TransactionFactsArtifact, TransactionId,
     TransactionIntrinsicValueBalances, TransactionLocation, TransactionPublicFacts,
     TransactionVersion, TransparentInputFact, TransparentOutPoint, TransparentOutputFact,
-    UnixTimestampMillis, encode_canonical_block_replay,
+    UnixTimestampMillis,
 };
 use zinder_explorer::{ExplorerQueryGrpcAdapter, ExplorerServerInfoSettings};
 use zinder_materialized_views::{

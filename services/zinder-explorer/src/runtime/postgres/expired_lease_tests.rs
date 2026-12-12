@@ -1,8 +1,10 @@
+use zinder_canonical::{
+    CanonicalBlockFacts, CanonicalBlockFactsDigestVersion, CanonicalBlockReplayFormatVersion,
+    SerializedBytesDigest, encode_canonical_block_replay,
+};
 use zinder_core::{
-    BlockHeight, BlockId, CanonicalBlockFacts, CanonicalBlockFactsDigestVersion,
-    CanonicalBlockReplayFormatVersion, ChainTipMetadata, CommitmentTreeCheckpoint,
-    CommitmentTreeFrontiers, CompactBlockArtifact, ConsensusBranchId, SerializedBytesDigest,
-    UnixTimestampMillis, encode_canonical_block_replay,
+    BlockHeight, BlockId, ChainTipMetadata, CommitmentTreeCheckpoint, CommitmentTreeFrontiers,
+    CompactBlockArtifact, ConsensusBranchId, UnixTimestampMillis,
 };
 use zinder_postgres::{PostgresCanonicalBuilder, PostgresPoolConfig, PostgresWriterConfig};
 use zinder_segment_store::{FsSegmentBlobStore, SegmentBlobStore};

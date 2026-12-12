@@ -4,20 +4,25 @@
 
 use prost::Message as _;
 use sha2::{Digest as _, Sha256};
-use zinder_core::{
-    BlockHash, BlockHeaderArtifact, BlockHeight, BlockId, CanonicalBlockFacts,
-    CanonicalBlockFactsDigestVersion, CanonicalBlockReplayEnvelope,
-    CanonicalBlockReplayFormatVersion, CompactBlockArtifact, CompactTransparentInput,
-    CompactTransparentOutput, ConsensusBranchId, LockTime, LockboxDeposit, PrivacyShape,
-    SerializedBytesDigest, TransactionComponentCounts, TransactionIntrinsicValueBalances,
-    TransactionPublicFacts, TransactionVersion, TransparentInputFact, TransparentOutPoint,
-    UnsupportedSection, decode_canonical_block_replay, encode_canonical_block_replay,
+use zinder_canonical::{
+    CanonicalBlockFacts, CanonicalBlockFactsDigestVersion, CanonicalBlockReplayEnvelope,
+    CanonicalBlockReplayFormatVersion, SerializedBytesDigest, decode_canonical_block_replay,
+    encode_canonical_block_replay,
     wire::{
-        STORED_UNSUPPORTED_TRANSACTION_VERSION_KIND, decode_internal_auth_digest,
-        decode_internal_block_hash, decode_internal_transaction_id, decode_internal_wtxid,
-        decode_stored_supported_transaction_version, encode_internal_auth_digest,
-        encode_internal_block_hash, encode_internal_transaction_id, encode_internal_wtxid,
+        STORED_UNSUPPORTED_TRANSACTION_VERSION_KIND, decode_stored_supported_transaction_version,
         encode_stored_transaction_version_kind,
+    },
+};
+use zinder_core::{
+    BlockHash, BlockHeaderArtifact, BlockHeight, BlockId, CompactBlockArtifact,
+    CompactTransparentInput, CompactTransparentOutput, ConsensusBranchId, LockTime, LockboxDeposit,
+    PrivacyShape, TransactionComponentCounts, TransactionIntrinsicValueBalances,
+    TransactionPublicFacts, TransactionVersion, TransparentInputFact, TransparentOutPoint,
+    UnsupportedSection,
+    wire::{
+        decode_internal_auth_digest, decode_internal_block_hash, decode_internal_transaction_id,
+        decode_internal_wtxid, encode_internal_auth_digest, encode_internal_block_hash,
+        encode_internal_transaction_id, encode_internal_wtxid,
     },
 };
 use zinder_proto::compat::lightwalletd;
@@ -2645,11 +2650,11 @@ pub(super) fn build_raw_v1_record_with_outer_checksum(
 
 #[cfg(test)]
 mod tests {
+    use zinder_canonical::{CanonicalBlockFacts, CanonicalTransactionFacts, SerializedBytesDigest};
     use zinder_core::{
-        BlockHash, BlockHeaderArtifact, BlockHeight, BlockId, CanonicalBlockFacts,
-        CanonicalTransactionFacts, CompactBlockArtifact, CompactChainMetadata, CompactTransaction,
-        CompactTransactionData, ConsensusBranchId, LockTime, LockboxDeposit, PrivacyShape,
-        SerializedBytesDigest, TransactionComponentCounts, TransactionId,
+        BlockHash, BlockHeaderArtifact, BlockHeight, BlockId, CompactBlockArtifact,
+        CompactChainMetadata, CompactTransaction, CompactTransactionData, ConsensusBranchId,
+        LockTime, LockboxDeposit, PrivacyShape, TransactionComponentCounts, TransactionId,
         TransactionIntrinsicValueBalances, TransactionPublicFacts, TransactionVersion,
         TransparentInputFact, TransparentOutPoint, TransparentOutputFact,
     };

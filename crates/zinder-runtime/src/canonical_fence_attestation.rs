@@ -11,6 +11,7 @@
 
 use std::{future::Future, num::NonZeroU32, sync::Arc, time::Duration};
 
+use crate::canonical_writer_fence_message;
 use parking_lot::Mutex;
 use thiserror::Error;
 use tokio::{sync::Notify, time::Instant};
@@ -21,7 +22,7 @@ use zinder_proto::{
         ingest::{CanonicalWriterFence, CanonicalWriterStatusResponse},
         ops::ReorgWindowExceededDetail,
     },
-    wire::{canonical_writer_fence_message, encode_canonical_network_upgrade_schedule},
+    wire::encode_canonical_network_upgrade_schedule,
 };
 use zinder_store::{CanonicalActivationSchedule, CanonicalEventFence};
 
@@ -706,10 +707,13 @@ fn refusing(cause: ReadinessCause, visible_height: Option<u32>) -> ReadinessStat
 mod tests {
     use std::{num::NonZeroU32, time::Duration};
 
+    use crate::canonical_writer_fence_message;
     use tokio_util::sync::CancellationToken;
+    use zinder_canonical::{
+        CanonicalBlockFactsSequenceDigest, CanonicalBlockFactsSequenceDigestVersion,
+    };
     use zinder_core::{
-        BlockHash, BlockHeight, BlockId, CanonicalBlockFactsSequenceDigest,
-        CanonicalBlockFactsSequenceDigestVersion, ChainEpochId, Network, ShieldedProtocol,
+        BlockHash, BlockHeight, BlockId, ChainEpochId, Network, ShieldedProtocol,
         wire::encode_zinder_native_chain_name,
     };
     use zinder_proto::{
@@ -720,7 +724,7 @@ mod tests {
             },
             ops::{ReorgWindowExceededDetail, UpgradeNotDecodableDetail},
         },
-        wire::{canonical_store_damaged_detail, canonical_writer_fence_message},
+        wire::canonical_store_damaged_detail,
     };
 
     use super::{

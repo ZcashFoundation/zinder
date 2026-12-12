@@ -8,9 +8,8 @@ use std::{
 
 use sha2::{Digest as _, Sha256};
 use tempfile::NamedTempFile;
-use zinder_core::{
-    BlockHash, BlockId, CanonicalBlockFacts, CompactBlockArtifact, wire::encode_internal_block_hash,
-};
+use zinder_canonical::CanonicalBlockFacts;
+use zinder_core::{BlockHash, BlockId, CompactBlockArtifact, wire::encode_internal_block_hash};
 use zstd::bulk::Compressor;
 
 use crate::canonical_store::settled_segments::file_container::{

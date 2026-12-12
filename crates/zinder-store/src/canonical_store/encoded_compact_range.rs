@@ -1206,14 +1206,14 @@ mod tests {
     use prost::Message as _;
     use rust_rocksdb::DB;
     use tempfile::TempDir;
+    use zinder_canonical::{CanonicalBlockFacts, CanonicalTransactionFacts, SerializedBytesDigest};
     use zinder_core::{
         BlockHash, BlockHeaderArtifact, BlockHeight, BlockHeightRange, BlockId,
-        CanonicalBlockFacts, CanonicalTransactionFacts, CompactBlockArtifact, CompactChainMetadata,
-        CompactSaplingOutput, CompactSaplingSpend, CompactShieldedAction, CompactTransaction,
-        CompactTransactionData, CompactTransparentOutput, LockTime, Network, PrivacyShape,
-        SerializedBytesDigest, TransactionComponentCounts, TransactionId,
-        TransactionIntrinsicValueBalances, TransactionPublicFacts, TransactionVersion,
-        UnsupportedSection,
+        CompactBlockArtifact, CompactChainMetadata, CompactSaplingOutput, CompactSaplingSpend,
+        CompactShieldedAction, CompactTransaction, CompactTransactionData,
+        CompactTransparentOutput, LockTime, Network, PrivacyShape, TransactionComponentCounts,
+        TransactionId, TransactionIntrinsicValueBalances, TransactionPublicFacts,
+        TransactionVersion, UnsupportedSection,
         wire::{encode_height_key_ascending, encode_internal_block_hash},
     };
     use zinder_proto::compat::lightwalletd;

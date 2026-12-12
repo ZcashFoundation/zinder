@@ -1,13 +1,13 @@
 //! Deterministic binary and JSON record codecs shared by `zinder-postgres` writer and reader paths.
 
 use serde::{Deserialize, Serialize};
+use zinder_canonical::{CanonicalBlockFacts, decode_canonical_block_replay};
 use zinder_core::{
     ArtifactSchemaVersion, BlockFinalNoteCommitmentRoots, BlockHash, BlockHeaderArtifact,
-    BlockHeight, BlockId, CanonicalBlockFacts, ChainEpoch, ChainEpochId, ChainTipMetadata,
-    CommitmentTreeFrontier, CommitmentTreeFrontiers, ConsensusBranchId, FinalNoteCommitmentRoot,
-    Network, NetworkUpgradeActivation, NetworkUpgradeActivations,
-    NetworkUpgradeActivationsFingerprint, ShieldedProtocol, TransparentLock, TransparentOutputFact,
-    UnixTimestampMillis, decode_canonical_block_replay,
+    BlockHeight, BlockId, ChainEpoch, ChainEpochId, ChainTipMetadata, CommitmentTreeFrontier,
+    CommitmentTreeFrontiers, ConsensusBranchId, FinalNoteCommitmentRoot, Network,
+    NetworkUpgradeActivation, NetworkUpgradeActivations, NetworkUpgradeActivationsFingerprint,
+    ShieldedProtocol, TransparentLock, TransparentOutputFact, UnixTimestampMillis,
 };
 use zinder_segments::RawBlockTransactionSlice;
 use zinder_store::{
@@ -819,7 +819,7 @@ pub(crate) fn decode_canonical_replay_for_block(
     bytes: &[u8],
 ) -> Result<CanonicalBlockFacts, PostgresStoreError> {
     decode_canonical_block_replay(bytes)
-        .map(zinder_core::ValidatedCanonicalBlockReplay::into_facts)
+        .map(zinder_canonical::ValidatedCanonicalBlockReplay::into_facts)
         .map_err(|err| PostgresStoreError::corrupt(ArtifactFamily::CompactBlock, err.to_string()))
 }
 

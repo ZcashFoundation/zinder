@@ -51,6 +51,7 @@ zcash_primitives = { workspace = true, features = ["circuits", "transparent-inpu
 zcash_protocol = { workspace = true, features = ["local-consensus", "std"] }
 zcash_transparent = { workspace = true, features = ["transparent-inputs", "std"] }
 zebra-chain.workspace = true
+zinder-canonical.workspace = true
 zinder-core.workspace = true
 zinder-materialized-views.workspace = true
 zinder-proto.workspace = true

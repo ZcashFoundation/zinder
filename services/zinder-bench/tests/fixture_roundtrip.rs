@@ -514,9 +514,10 @@ async fn canonical_fixture_checkpoint_capture_rejects_disconnected_segment_bound
         },
         canonical_artifact_schema_version: zinder_store::CURRENT_ARTIFACT_SCHEMA_VERSION.value(),
         canonical_block_facts_digest_evidence: CanonicalBlockFactsDigestEvidence {
-            block_digest_version: zinder_core::CanonicalBlockFactsDigestVersion::CURRENT.value(),
-            sequence_digest_version: zinder_core::CanonicalBlockFactsSequenceDigestVersion::CURRENT
+            block_digest_version: zinder_canonical::CanonicalBlockFactsDigestVersion::CURRENT
                 .value(),
+            sequence_digest_version:
+                zinder_canonical::CanonicalBlockFactsSequenceDigestVersion::CURRENT.value(),
             block_count: 2,
             sequence_digest_sha256: "00".repeat(32),
         },
@@ -752,13 +753,13 @@ async fn segment_and_manifest_round_trip_preserves_blocks() -> Result<()> {
         reloaded
             .canonical_block_facts_digest_evidence
             .block_digest_version,
-        zinder_core::CanonicalBlockFactsDigestVersion::CURRENT.value()
+        zinder_canonical::CanonicalBlockFactsDigestVersion::CURRENT.value()
     );
     assert_eq!(
         reloaded
             .canonical_block_facts_digest_evidence
             .sequence_digest_version,
-        zinder_core::CanonicalBlockFactsSequenceDigestVersion::CURRENT.value()
+        zinder_canonical::CanonicalBlockFactsSequenceDigestVersion::CURRENT.value()
     );
     assert_eq!(
         reloaded.canonical_block_facts_digest_evidence.block_count,

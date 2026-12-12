@@ -1755,16 +1755,7 @@ fn release_lease_response(
 }
 
 fn writer_fence_message(store: &RocksDbCanonicalStore) -> CanonicalWriterFence {
-    writer_fence_from_store_fence(store.event_fence())
-}
-
-fn writer_fence_from_store_fence(fence: zinder_store::CanonicalEventFence) -> CanonicalWriterFence {
-    zinder_proto::wire::canonical_writer_fence_message(
-        fence.chain_epoch_id(),
-        fence.chain_event_sequence(),
-        fence.visible_tip(),
-        fence.sequence_digest(),
-    )
+    zinder_runtime::expected_writer_fence(store.event_fence())
 }
 
 fn retained_event_message(event: zinder_store::CanonicalRetainedEvent) -> CanonicalRetainedEvent {
@@ -1780,7 +1771,9 @@ fn retained_event_message(event: zinder_store::CanonicalRetainedEvent) -> Canoni
         },
         reverted_range: event.reverted_range().map(block_range_message),
         committed_range: Some(block_range_message(event.committed_range())),
-        resulting_fence: Some(writer_fence_from_store_fence(event.resulting_fence())),
+        resulting_fence: Some(zinder_runtime::expected_writer_fence(
+            event.resulting_fence(),
+        )),
     }
 }
 
@@ -1907,15 +1900,16 @@ pub(crate) mod test_support {
     use tokio_stream::wrappers::TcpListenerStream;
     use tokio_util::sync::CancellationToken;
     use tonic::{Request, transport::Server};
+    use zinder_canonical::{
+        CanonicalBlockFacts, CanonicalBlockFactsDigestVersion, CanonicalBlockReplayFormatVersion,
+        CanonicalTransactionFacts, SerializedBytesDigest, encode_canonical_block_replay,
+    };
     use zinder_core::{
-        BlockHash, BlockHeaderArtifact, BlockHeight, BlockId, CanonicalBlockFacts,
-        CanonicalBlockFactsDigestVersion, CanonicalBlockReplayFormatVersion,
-        CanonicalTransactionFacts, ChainTipMetadata, CompactBlockArtifact, CompactChainMetadata,
-        CompactTransactionData, LockTime, MempoolEntry, MempoolEvictionReason, MempoolObservation,
-        Network, PrivacyShape, RawTransactionBytes, SerializedBytesDigest,
+        BlockHash, BlockHeaderArtifact, BlockHeight, BlockId, ChainTipMetadata,
+        CompactBlockArtifact, CompactChainMetadata, CompactTransactionData, LockTime, MempoolEntry,
+        MempoolEvictionReason, MempoolObservation, Network, PrivacyShape, RawTransactionBytes,
         TransactionComponentCounts, TransactionId, TransactionIntrinsicValueBalances,
         TransactionPublicFacts, TransactionVersion, UnixTimestampMillis, UnsupportedSection,
-        encode_canonical_block_replay,
     };
     use zinder_proto::v1::ingest::{
         AcquireCanonicalProjectionBuildLeaseRequest, CanonicalEventPageRequest,
@@ -3670,8 +3664,8 @@ pub(crate) mod test_support {
         zinder_core::NetworkUpgradeActivations::new(Network::ZcashTestnet, activations)
     }
 
-    fn fixture_block() -> Result<CanonicalBuildBlock, zinder_core::CanonicalBlockReplayEncodeError>
-    {
+    fn fixture_block()
+    -> Result<CanonicalBuildBlock, zinder_canonical::CanonicalBlockReplayEncodeError> {
         let raw_transaction_bytes = vec![7];
         let transaction_id = TransactionId::from_bytes([7; 32]);
         let transaction = fixture_transaction(&raw_transaction_bytes, transaction_id);

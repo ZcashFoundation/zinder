@@ -13,7 +13,8 @@ use futures_util::{
 };
 use parking_lot::Mutex;
 use tokio::sync::Notify;
-use zinder_core::{SerializedBytesDigest, TransactionId};
+use zinder_canonical::SerializedBytesDigest;
+use zinder_core::TransactionId;
 
 use super::{CACHE_LOOKUPS_COUNTER, ForwardedReadKind, ForwardedTransactionError};
 use crate::MinedTransactionDigest;

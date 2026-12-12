@@ -16,8 +16,9 @@ use clap::{Parser, Subcommand};
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::TcpListenerStream;
 use tokio_util::sync::CancellationToken;
+use zinder_canonical::CanonicalBlockFactsSequenceDigest;
 use zinder_core::{
-    BlockHeight, BlockHeightRange, BlockId, CanonicalBlockFactsSequenceDigest, UnixTimestampMillis,
+    BlockHeight, BlockHeightRange, BlockId, UnixTimestampMillis,
     wire::encode_zinder_native_chain_name,
 };
 use zinder_proto::v1::ingest::{CreateStateBundleCaptureRequest, CreateStateBundleCaptureResponse};
@@ -2207,16 +2208,18 @@ mod tests {
     use tokio_util::sync::CancellationToken;
     use zinder_runtime::{BearerToken, ResolvedProjectorControl};
 
-    use zinder_core::{
-        BlockHash, BlockHeaderArtifact, BlockHeight, BlockHeightRange, BlockId,
+    use zinder_canonical::{
         CanonicalBlockFacts, CanonicalBlockFactsDigestVersion,
         CanonicalBlockFactsSequenceDigestVersion, CanonicalBlockReplayFormatVersion,
-        CanonicalTransactionFacts, ChainEpochId, ChainTipMetadata, CommitmentTreeCheckpoint,
-        CommitmentTreeFrontier, CommitmentTreeFrontiers, CompactBlockArtifact,
-        CompactChainMetadata, LockTime, Network, PrivacyShape, SerializedBytesDigest,
-        ShieldedProtocol, TransactionBlobArtifact, TransactionComponentCounts, TransactionId,
-        TransactionIntrinsicValueBalances, TransactionLocation, TransactionPublicFacts,
-        TransactionVersion, UnixTimestampMillis, UnsupportedSection, encode_canonical_block_replay,
+        CanonicalTransactionFacts, SerializedBytesDigest, encode_canonical_block_replay,
+    };
+    use zinder_core::{
+        BlockHash, BlockHeaderArtifact, BlockHeight, BlockHeightRange, BlockId, ChainEpochId,
+        ChainTipMetadata, CommitmentTreeCheckpoint, CommitmentTreeFrontier,
+        CommitmentTreeFrontiers, CompactBlockArtifact, CompactChainMetadata, LockTime, Network,
+        PrivacyShape, ShieldedProtocol, TransactionBlobArtifact, TransactionComponentCounts,
+        TransactionId, TransactionIntrinsicValueBalances, TransactionLocation,
+        TransactionPublicFacts, TransactionVersion, UnixTimestampMillis, UnsupportedSection,
     };
 
     use super::{
@@ -2790,7 +2793,7 @@ mod tests {
 
     fn scripted_writer_fence(event_sequence: u64) -> CanonicalWriterFence {
         let height = u32::try_from(event_sequence).unwrap_or(u32::MAX);
-        zinder_proto::wire::canonical_writer_fence_message(
+        zinder_runtime::canonical_writer_fence_message(
             ChainEpochId::new(event_sequence),
             event_sequence,
             block_id(height, 0x44),

@@ -818,10 +818,10 @@ jobs:
             --file crates/zinder-store/src/canonical_store/tree_state_replay.rs \
             --file crates/zinder-store/src/canonical_store/tree_state_densification.rs \
             --file crates/zinder-core/src/network_upgrade_activations.rs \
-            --file crates/zinder-core/src/wire/transaction_fee.rs \
+            --file crates/zinder-canonical/src/wire/transaction_fee.rs \
             --file crates/zinder-core/src/transaction_fee.rs \
             --file crates/zinder-core/src/transaction_public_facts.rs \
-            --file crates/zinder-core/src/canonical_block_replay.rs \
+            --file crates/zinder-canonical/src/canonical_block_replay.rs \
             --file crates/zinder-source/src/source_block.rs \
             --file crates/zinder-source/src/decode/block.rs \
             --file crates/zinder-source/src/decode/transaction.rs \
@@ -835,9 +835,9 @@ jobs:
             --file crates/zinder-wallet-rocksdb/src/accumulator_hashing.rs \
             --file crates/zinder-wallet-rocksdb/src/projection_load.rs \
             --file crates/zinder-wallet-rocksdb/src/store.rs \
-            --file crates/zinder-core/src/utxo_set_commitment.rs \
+            --file crates/zinder-canonical/src/utxo_set_commitment.rs \
             --file crates/zinder-wallet-projection/src/digest.rs \
-            --file crates/zinder-core/src/lthash16.rs \
+            --file crates/zinder-canonical/src/lthash16.rs \
             --file crates/zinder-core/src/wire/transparent_lock_hash.rs \
             --file crates/zinder-core/src/wire/post_quantum_lookup.rs \
             --file crates/zinder-wallet-projection/src/rows.rs \

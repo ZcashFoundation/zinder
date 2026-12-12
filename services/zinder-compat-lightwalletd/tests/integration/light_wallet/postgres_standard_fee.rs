@@ -2,10 +2,12 @@ use std::time::Instant;
 
 use super::*;
 use tokio_postgres::NoTls;
-use zinder_core::{
+use zinder_canonical::{
     CanonicalBlockFacts, CanonicalBlockFactsDigestVersion, CanonicalBlockReplayFormatVersion,
-    CommitmentTreeCheckpoint, CommitmentTreeFrontiers, SerializedBytesDigest, StandardFee,
-    UnixTimestampMillis, encode_canonical_block_replay,
+    SerializedBytesDigest, encode_canonical_block_replay,
+};
+use zinder_core::{
+    CommitmentTreeCheckpoint, CommitmentTreeFrontiers, StandardFee, UnixTimestampMillis,
 };
 use zinder_postgres::{
     PostgresCanonicalBuilder, PostgresPoolConfig, PostgresReaderConfig, PostgresWriterConfig,

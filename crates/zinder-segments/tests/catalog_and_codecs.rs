@@ -4,9 +4,11 @@
 use eyre::{ContextCompat as _, Result, ensure};
 use prost::Message as _;
 use sha2::{Digest as _, Sha256};
+use zinder_canonical::{
+    CanonicalBlockFactsSequenceDigest, CanonicalBlockFactsSequenceDigestVersion,
+};
 use zinder_core::{
-    BlockHash, BlockHeight, BlockHeightRange, BlockId, CanonicalBlockFactsSequenceDigest,
-    CanonicalBlockFactsSequenceDigestVersion, CompactBlockArtifact, CompactChainMetadata,
+    BlockHash, BlockHeight, BlockHeightRange, BlockId, CompactBlockArtifact, CompactChainMetadata,
     CompactShieldedAction, CompactTransaction, CompactTransactionData, CompactTransparentOutput,
     Network, TransactionId, wire::encode_internal_block_hash,
 };

@@ -1,0 +1,7 @@
+kind: removed
+body: The published Rust SDK no longer exposes canonical block facts, replay codecs, LtHash16, UTXO commitments, `zinder_core::wire::derive_lightwalletd_compact_fee`, the UTXO commitment element encoders, or the stored transaction-version helpers; these now live in the unpublished `zinder-canonical` crate. The private writer-fence encoder moved from `zinder-proto` to the unpublished `zinder-runtime` crate as `canonical_writer_fence_message`. `UnsupportedSection::id()` returns a section's numeric code. Existing stores require no rebuild for this change.
+time: 2026-12-12T05:34:19.977504055Z
+custom:
+    Bump: major
+    PR: "1116"
+    Upgrade: compatible

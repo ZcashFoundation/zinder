@@ -12,12 +12,14 @@ use tokio::sync::{oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio_postgres::types::Type;
 use tokio_postgres::{Client, IsolationLevel, Transaction};
+use zinder_canonical::{
+    CanonicalBlockFactsDigestVersion, CanonicalBlockFactsSequenceDigestBuilder,
+    CanonicalBlockFactsSequenceDigestVersion, decode_canonical_block_replay,
+};
 use zinder_core::wire::{decode_internal_block_hash, decode_zinder_native_chain_name};
 use zinder_core::{
-    BlockHash, BlockHeaderArtifact, BlockHeight, BlockHeightRange, BlockId,
-    CanonicalBlockFactsDigestVersion, CanonicalBlockFactsSequenceDigestBuilder,
-    CanonicalBlockFactsSequenceDigestVersion, CompactBlockArtifact, Network,
-    decode_canonical_block_replay,
+    BlockHash, BlockHeaderArtifact, BlockHeight, BlockHeightRange, BlockId, CompactBlockArtifact,
+    Network,
 };
 use zinder_segments::{
     BlockSupplementRecord, ByteRange, HeightOrder, RawBlockCodec, RawBlockRowIndexSlice,

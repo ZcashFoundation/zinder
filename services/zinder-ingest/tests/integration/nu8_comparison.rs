@@ -1,8 +1,8 @@
 use eyre::{Result, ensure, eyre};
 use serde_json::json;
+use zinder_canonical::{CanonicalBlockFacts, CanonicalTransactionFacts, SerializedBytesDigest};
 use zinder_core::{
-    BlockHeight, CanonicalBlockFacts, CanonicalTransactionFacts, Network, SerializedBytesDigest,
-    TransactionId, TransactionIntrinsicValueBalances, TransactionVersion,
+    BlockHeight, Network, TransactionId, TransactionIntrinsicValueBalances, TransactionVersion,
     wire::{encode_rpc_block_hash_hex, encode_rpc_transaction_id_hex},
 };
 use zinder_testkit::{ChainFixture, synthetic_transaction_public_facts};

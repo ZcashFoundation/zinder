@@ -4,11 +4,14 @@ use std::time::{Duration, Instant};
 
 use tokio_postgres::Transaction;
 use tokio_postgres::types::Type;
+use zinder_canonical::{
+    CanonicalBlockFactsSequenceDigest, CanonicalBlockFactsSequenceDigestBuilder,
+    CanonicalBlockFactsSequenceDigestVersion, decode_canonical_block_replay,
+};
 use zinder_core::{
-    ArtifactSchemaVersion, BlockHash, BlockHeight, BlockId, CanonicalBlockFactsSequenceDigest,
-    CanonicalBlockFactsSequenceDigestBuilder, CanonicalBlockFactsSequenceDigestVersion, ChainEpoch,
-    ChainEpochId, ChainTipMetadata, Network, NetworkUpgradeActivations, ShieldedProtocol,
-    StandardFee, UnixTimestampMillis, decode_canonical_block_replay,
+    ArtifactSchemaVersion, BlockHash, BlockHeight, BlockId, ChainEpoch, ChainEpochId,
+    ChainTipMetadata, Network, NetworkUpgradeActivations, ShieldedProtocol, StandardFee,
+    UnixTimestampMillis,
 };
 use zinder_segment_store::SegmentBlobStore;
 use zinder_store::{
@@ -3343,7 +3346,7 @@ fn decode_ready_writer_from_row(
         "oldest_retained_event_sequence",
     )?;
     let sequence_digest =
-        zinder_core::CanonicalBlockFactsSequenceDigest::from_admitted_checkpoint_parts(
+        zinder_canonical::CanonicalBlockFactsSequenceDigest::from_admitted_checkpoint_parts(
             CanonicalBlockFactsSequenceDigestVersion::V1,
             seq_cnt,
             seq_bytes,

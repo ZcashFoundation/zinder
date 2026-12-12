@@ -1,0 +1,27 @@
+[package]
+name = "zinder-canonical"
+version.workspace = true
+description = "Canonical block facts, replay codecs, and set commitments for Zinder storage"
+edition.workspace = true
+readme = "../../README.md"
+keywords = ["zcash", "indexer", "storage"]
+categories = ["database", "encoding"]
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+blake2b_simd.workspace = true
+chacha20.workspace = true
+prost.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+zinder-core = { workspace = true, default-features = false }
+
+[dev-dependencies]
+eyre.workspace = true
+hex.workspace = true
+
+[lints]
+workspace = true

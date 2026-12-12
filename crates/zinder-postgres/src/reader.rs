@@ -8,15 +8,18 @@ use std::sync::{Arc, LazyLock};
 use parking_lot::Mutex;
 use tokio_postgres::types::{ToSql, Type};
 use tokio_postgres::{Row, Transaction};
+use zinder_canonical::{
+    CanonicalBlockFacts, CanonicalBlockFactsSequenceDigest,
+    CanonicalBlockFactsSequenceDigestVersion,
+};
 use zinder_core::{
     ArtifactSchemaVersion, BlockBlobArtifact, BlockFinalNoteCommitmentRoots, BlockHash,
-    BlockHeaderArtifact, BlockHeight, BlockHeightRange, BlockId, CanonicalBlockFacts,
-    CanonicalBlockFactsSequenceDigest, CanonicalBlockFactsSequenceDigestVersion,
-    CanonicalHistoryBounds, ChainEpoch, ChainEpochId, CommitmentTreeAccumulator,
-    CommitmentTreeCheckpoint, CompactBlockArtifact, ConsensusBranchId,
-    DisplacedBlockArchiveCoverage, FinalNoteCommitmentRoot, Network, NetworkUpgradeActivations,
-    StandardFee, SubtreeRootArtifact, SubtreeRootHash, SubtreeRootIndex, SubtreeRootRange,
-    TransactionBlobArtifact, TransactionId, TransactionLocation, UnixTimestampMillis,
+    BlockHeaderArtifact, BlockHeight, BlockHeightRange, BlockId, CanonicalHistoryBounds,
+    ChainEpoch, ChainEpochId, CommitmentTreeAccumulator, CommitmentTreeCheckpoint,
+    CompactBlockArtifact, ConsensusBranchId, DisplacedBlockArchiveCoverage,
+    FinalNoteCommitmentRoot, Network, NetworkUpgradeActivations, StandardFee, SubtreeRootArtifact,
+    SubtreeRootHash, SubtreeRootIndex, SubtreeRootRange, TransactionBlobArtifact, TransactionId,
+    TransactionLocation, UnixTimestampMillis,
 };
 use zinder_proto::compat::lightwalletd::EncodedBlock;
 use zinder_segment_store::{SegmentBlobKey, SegmentBlobStore};

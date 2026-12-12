@@ -6,9 +6,9 @@ use parking_lot::{Condvar, Mutex};
 use serde_json::json;
 use tokio::{sync::mpsc, task::JoinSet, time::Instant};
 use tonic_types::StatusExt as _;
+use zinder_canonical::SerializedBytesDigest;
 use zinder_core::{
-    BlockHash, BlockHeight, SerializedBytesDigest, TransactionId, TransactionLocation,
-    wire::encode_rpc_block_hash_hex,
+    BlockHash, BlockHeight, TransactionId, TransactionLocation, wire::encode_rpc_block_hash_hex,
 };
 use zinder_source::{NodeAuth, NodeCapability, ZebraJsonRpcSource, ZebraJsonRpcSourceOptions};
 use zinder_testkit::{JsonRpcTestServer, RpcReply, method};

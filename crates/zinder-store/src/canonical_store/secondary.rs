@@ -7,9 +7,10 @@ use std::{
 
 use rust_rocksdb::{Cache, ColumnFamilyDescriptor, DB, Options};
 use tempfile::TempDir;
+use zinder_canonical::CanonicalBlockFacts;
 use zinder_core::{
-    BlockHeight, BlockHeightRange, CanonicalBlockFacts, CanonicalHistoryBounds, Network,
-    NetworkUpgradeActivations, NetworkUpgradeActivationsFingerprint,
+    BlockHeight, BlockHeightRange, CanonicalHistoryBounds, Network, NetworkUpgradeActivations,
+    NetworkUpgradeActivationsFingerprint,
 };
 
 use crate::{

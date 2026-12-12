@@ -515,10 +515,11 @@ mod tests {
     }
 
     fn fence_holding_at(park: Option<PostgresWriterUpgradePark>) -> PostgresWriterFenceStatus {
+        use zinder_canonical::{
+            CanonicalBlockFactsSequenceDigest, CanonicalBlockFactsSequenceDigestVersion,
+        };
         use zinder_core::{
-            BlockHeight, BlockId, CanonicalBlockFactsSequenceDigest,
-            CanonicalBlockFactsSequenceDigestVersion, ChainEpoch, ChainTipMetadata, Network,
-            UnixTimestampMillis,
+            BlockHeight, BlockId, ChainEpoch, ChainTipMetadata, Network, UnixTimestampMillis,
         };
         let epoch = ChainEpoch {
             id: ChainEpochId::new(20),

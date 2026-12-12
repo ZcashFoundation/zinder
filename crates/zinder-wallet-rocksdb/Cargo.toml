@@ -17,6 +17,7 @@ parking_lot.workspace = true
 rayon.workspace = true
 rust-rocksdb.workspace = true
 thiserror.workspace = true
+zinder-canonical.workspace = true
 zinder-core.workspace = true
 zinder-rocksdb-bulk-load.workspace = true
 zinder-store.workspace = true

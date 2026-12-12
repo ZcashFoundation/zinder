@@ -1,9 +1,12 @@
 use rust_rocksdb::{DB, WriteBatch, WriteOptions};
-use zinder_core::{
-    BlockHeight, BlockId, CanonicalBlockFactsDigestVersion, CanonicalBlockFactsSequenceDigest,
+use zinder_canonical::{
+    CanonicalBlockFactsDigestVersion, CanonicalBlockFactsSequenceDigest,
     CanonicalBlockFactsSequenceDigestBuilder, CanonicalBlockFactsSequenceDigestVersion,
-    ChainEpochId, CommitmentTreeAccumulator, CommitmentTreeCheckpoint, NetworkUpgradeActivations,
-    ShieldedProtocol, SubtreeRootArtifact, TransactionLocation, UnixTimestampMillis,
+};
+use zinder_core::{
+    BlockHeight, BlockId, ChainEpochId, CommitmentTreeAccumulator, CommitmentTreeCheckpoint,
+    NetworkUpgradeActivations, ShieldedProtocol, SubtreeRootArtifact, TransactionLocation,
+    UnixTimestampMillis,
 };
 
 use crate::StoreRole;
@@ -1016,7 +1019,7 @@ impl PreparedLiveBlockRows {
 
 fn append_transaction_location_rows(
     rows: &mut Vec<PreparedLiveRow>,
-    facts: &zinder_core::CanonicalBlockFacts,
+    facts: &zinder_canonical::CanonicalBlockFacts,
 ) -> Result<(), CanonicalStoreError> {
     let height = facts.block_header.height;
     for (transaction_index, transaction) in facts.transactions.iter().enumerate() {

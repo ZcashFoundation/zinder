@@ -463,18 +463,21 @@ mod tests {
     use metrics_exporter_prometheus::PrometheusBuilder;
     use rust_rocksdb::DB;
     use tempfile::TempDir;
-    use zinder_core::{
-        BlockFinalNoteCommitmentRoots, BlockHash, BlockHeaderArtifact, BlockHeight, BlockId,
+    use zinder_canonical::{
         CanonicalBlockFacts, CanonicalBlockFactsDigestVersion, CanonicalBlockFactsSequenceDigest,
         CanonicalBlockFactsSequenceDigestBuilder, CanonicalBlockFactsSequenceDigestVersion,
-        CanonicalBlockReplayEnvelope, CanonicalBlockReplayFormatVersion, CanonicalHistoryBounds,
-        CanonicalTransactionFacts, ChainEpochId, ChainTipMetadata, CompactBlockArtifact,
+        CanonicalBlockReplayEnvelope, CanonicalBlockReplayFormatVersion, CanonicalTransactionFacts,
+        SerializedBytesDigest, encode_canonical_block_replay,
+    };
+    use zinder_core::{
+        BlockFinalNoteCommitmentRoots, BlockHash, BlockHeaderArtifact, BlockHeight, BlockId,
+        CanonicalHistoryBounds, ChainEpochId, ChainTipMetadata, CompactBlockArtifact,
         CompactTransaction, CompactTransactionData, ConsensusBranchId,
         DisplacedBlockArchiveCoverage, FinalNoteCommitmentRoot, LockTime, NetworkUpgradeActivation,
-        NetworkUpgradeActivations, PrivacyShape, SerializedBytesDigest, TransactionBlobArtifact,
+        NetworkUpgradeActivations, PrivacyShape, TransactionBlobArtifact,
         TransactionComponentCounts, TransactionId, TransactionIntrinsicValueBalances,
         TransactionLocation, TransactionPublicFacts, TransactionVersion, TransparentOutputFact,
-        UnixTimestampMillis, UnsupportedSection, encode_canonical_block_replay,
+        UnixTimestampMillis, UnsupportedSection,
     };
     use zinder_testkit::process_crash;
 
@@ -4480,7 +4483,8 @@ mod tests {
         height: BlockHeight,
         block_hash: [u8; 32],
         parent_hash: [u8; 32],
-    ) -> Result<CanonicalBlockReplayEnvelope, zinder_core::CanonicalBlockReplayEncodeError> {
+    ) -> Result<CanonicalBlockReplayEnvelope, zinder_canonical::CanonicalBlockReplayEncodeError>
+    {
         let facts = CanonicalBlockFacts {
             block_header: BlockHeaderArtifact::new(
                 height,
@@ -4508,7 +4512,7 @@ mod tests {
         height: BlockHeight,
         block_hash: [u8; 32],
         parent_hash: [u8; 32],
-    ) -> Result<crate::CanonicalBuildBlock, zinder_core::CanonicalBlockReplayEncodeError> {
+    ) -> Result<crate::CanonicalBuildBlock, zinder_canonical::CanonicalBlockReplayEncodeError> {
         let facts = CanonicalBlockFacts {
             block_header: BlockHeaderArtifact::new(
                 height,
@@ -4554,7 +4558,7 @@ mod tests {
         height: BlockHeight,
         block_hash: [u8; 32],
         parent_hash: [u8; 32],
-    ) -> Result<crate::CanonicalBuildBlock, zinder_core::CanonicalBlockReplayEncodeError> {
+    ) -> Result<crate::CanonicalBuildBlock, zinder_canonical::CanonicalBlockReplayEncodeError> {
         let mut block = canonical_build_block(height, block_hash, parent_hash)?;
         let raw_transaction_bytes = vec![1, 2, 3, 4, 5];
         let raw_block_bytes = vec![6, 7, 8, 1, 2, 3, 4, 5];
@@ -4621,7 +4625,7 @@ mod tests {
         block_hash: [u8; 32],
         parent_hash: [u8; 32],
         raw_block_bytes: Vec<u8>,
-    ) -> Result<crate::CanonicalBuildBlock, zinder_core::CanonicalBlockReplayEncodeError> {
+    ) -> Result<crate::CanonicalBuildBlock, zinder_canonical::CanonicalBlockReplayEncodeError> {
         let mut block = canonical_build_block(height, block_hash, parent_hash)?;
         block.facts.serialized_bytes_digest =
             SerializedBytesDigest::from_serialized_bytes(&raw_block_bytes);

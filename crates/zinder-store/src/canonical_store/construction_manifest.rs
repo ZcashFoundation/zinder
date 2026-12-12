@@ -14,9 +14,9 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use zinder_canonical::{CanonicalBlockFactsDigestVersion, CanonicalBlockReplayFormatVersion};
 use zinder_core::{
-    BlockHeight, BlockId, CanonicalBlockFactsDigestVersion, CanonicalBlockReplayFormatVersion,
-    CommitmentTreeCheckpoint, CommitmentTreeFrontier, ShieldedProtocol,
+    BlockHeight, BlockId, CommitmentTreeCheckpoint, CommitmentTreeFrontier, ShieldedProtocol,
 };
 use zinder_rocksdb_bulk_load::{
     OrderedKeyValueEvidence, OrderedKeyValueEvidenceAccumulator, SstFileEvidence,

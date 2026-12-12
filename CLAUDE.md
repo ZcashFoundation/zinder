@@ -70,10 +70,10 @@ cargo mutants \
   --file crates/zinder-store/src/canonical_store/tree_state_replay.rs \
   --file crates/zinder-store/src/canonical_store/tree_state_densification.rs \
   --file crates/zinder-core/src/network_upgrade_activations.rs \
-  --file crates/zinder-core/src/wire/transaction_fee.rs \
+  --file crates/zinder-canonical/src/wire/transaction_fee.rs \
   --file crates/zinder-core/src/transaction_fee.rs \
   --file crates/zinder-core/src/transaction_public_facts.rs \
-  --file crates/zinder-core/src/canonical_block_replay.rs \
+  --file crates/zinder-canonical/src/canonical_block_replay.rs \
   --file crates/zinder-source/src/source_block.rs \
   --file crates/zinder-source/src/decode/block.rs \
   --file crates/zinder-source/src/decode/transaction.rs \
@@ -87,9 +87,9 @@ cargo mutants \
   --file crates/zinder-wallet-rocksdb/src/accumulator_hashing.rs \
   --file crates/zinder-wallet-rocksdb/src/projection_load.rs \
   --file crates/zinder-wallet-rocksdb/src/store.rs \
-  --file crates/zinder-core/src/utxo_set_commitment.rs \
+  --file crates/zinder-canonical/src/utxo_set_commitment.rs \
   --file crates/zinder-wallet-projection/src/digest.rs \
-  --file crates/zinder-core/src/lthash16.rs \
+  --file crates/zinder-canonical/src/lthash16.rs \
   --file crates/zinder-core/src/wire/transparent_lock_hash.rs \
   --file crates/zinder-core/src/wire/post_quantum_lookup.rs \
   --file crates/zinder-wallet-projection/src/rows.rs \
@@ -276,7 +276,7 @@ Practical effects:
 - Use `#[non_exhaustive]` for public enums expected to gain variants.
 - Supported build targets must have a pointer width of at least 32 bits; `zinder-core` enforces this so infallible `u32` to `usize` conversions stay honest.
 - "Service" means a deployable runtime, not a Rust trait or struct name. Do not create types named `*Service`, `*Manager`, `*Handler`, `*Helper`, or modules named `utils`, `common`, `helpers`. Full vocabulary in [public-interfaces.md](docs/architecture/public-interfaces.md).
-- Wire-boundary identifier translations live in `crates/zinder-core/src/wire/` (pure-domain helpers) and `crates/zinder-proto/src/wire/` (proto-enum mappings). Adding a new wire field starts there: locate or add a function for the concept, then call it from the boundary. Inline `transaction_id.as_bytes()`, inline `format!("{:08x}", ...)`, hardcoded capability literals, and duplicate `Network` to wire-string tables outside those modules are forbidden patterns (see [Public interfaces §Wire Conventions](docs/architecture/public-interfaces.md#wire-conventions); enforced by `wire_invariants.rs` and `capability_string_uniqueness.rs` on every `cargo nextest run --profile=ci`).
+- Wire-boundary identifier translations live in `crates/zinder-core/src/wire/` (pure-domain helpers), `crates/zinder-proto/src/wire/` (proto-enum mappings), and `crates/zinder-canonical/src/wire/` (unpublished canonical storage encodings such as fees and UTXO commitment elements). Adding a new wire field starts there: locate or add a function for the concept, then call it from the boundary. Inline `transaction_id.as_bytes()`, inline `format!("{:08x}", ...)`, hardcoded capability literals, and duplicate `Network` to wire-string tables outside those modules are forbidden patterns (see [Public interfaces §Wire Conventions](docs/architecture/public-interfaces.md#wire-conventions); enforced by `wire_invariants.rs` and `capability_string_uniqueness.rs` on every `cargo nextest run --profile=ci`).
 
 ## Protobuf Generation
 

@@ -28,6 +28,7 @@ tokio-util.workspace = true
 toml.workspace = true
 tonic = { workspace = true, features = ["transport"] }
 tracing.workspace = true
+zinder-canonical.workspace = true
 zinder-proto.workspace = true
 zinder-core.workspace = true
 zinder-rocksdb-bulk-load.workspace = true

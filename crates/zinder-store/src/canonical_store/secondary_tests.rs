@@ -1996,11 +1996,11 @@ fn build_empty_live_block(
     let mut block = canonical_block(height, block_hash, parent_hash, 1)?;
     block.facts.transactions.clear();
     block.facts.serialized_bytes_digest =
-        zinder_core::SerializedBytesDigest::from_serialized_bytes(&[]);
-    block.replay_envelope = zinder_core::encode_canonical_block_replay(
+        zinder_canonical::SerializedBytesDigest::from_serialized_bytes(&[]);
+    block.replay_envelope = zinder_canonical::encode_canonical_block_replay(
         &block.facts,
-        zinder_core::CanonicalBlockReplayFormatVersion::CURRENT,
-        zinder_core::CanonicalBlockFactsDigestVersion::CURRENT,
+        zinder_canonical::CanonicalBlockReplayFormatVersion::CURRENT,
+        zinder_canonical::CanonicalBlockFactsDigestVersion::CURRENT,
     )?;
     block.transaction_blobs.clear();
     block.block_blob = None;
@@ -2092,13 +2092,13 @@ fn seed_multi_thousand_epoch_store(
             }
             let tip_checkpoint = *checkpoints.back().ok_or("checkpoint queue empty")?;
             let mut digest_builder =
-                zinder_core::CanonicalBlockFactsSequenceDigestBuilder::resume_from_prefix(
+                zinder_canonical::CanonicalBlockFactsSequenceDigestBuilder::resume_from_prefix(
                     tip_checkpoint.sequence_digest(),
                 );
             digest_builder.try_append(
                 block
                     .facts
-                    .digest(zinder_core::CanonicalBlockFactsDigestVersion::CURRENT),
+                    .digest(zinder_canonical::CanonicalBlockFactsDigestVersion::CURRENT),
             )?;
             let visible_tip = BlockId::new(height, block.facts.block_header.block_hash);
             let replay_len = u64::try_from(block.replay_envelope.as_bytes().len())?;
@@ -3210,7 +3210,7 @@ fn synthetic_settled_entry(
     sha_tag: u8,
 ) -> super::settled_segments::layout::SettledSegmentIndexEntry {
     use super::settled_segments::layout::{SettledSegmentIndexEntry, SettledSegmentModules};
-    use zinder_core::{
+    use zinder_canonical::{
         CanonicalBlockFactsSequenceDigest, CanonicalBlockFactsSequenceDigestVersion,
     };
 
@@ -3447,12 +3447,10 @@ fn boundary_tx_and_facts(
     height_num: u32,
 ) -> (
     zinder_core::CompactTransaction,
-    zinder_core::CanonicalTransactionFacts,
+    zinder_canonical::CanonicalTransactionFacts,
 ) {
-    use zinder_core::{
-        CanonicalTransactionFacts, CompactTransaction, SerializedBytesDigest, TransactionId,
-        TransactionIntrinsicValueBalances,
-    };
+    use zinder_canonical::{CanonicalTransactionFacts, SerializedBytesDigest};
+    use zinder_core::{CompactTransaction, TransactionId, TransactionIntrinsicValueBalances};
 
     let tx_id = TransactionId::from_bytes(boundary_det_hash(height_num.wrapping_add(100_000)));
     let (tx_data, counts, shape, outputs) = boundary_tx_variant(height_num);
@@ -3488,11 +3486,11 @@ fn boundary_build_block(
     activations: &NetworkUpgradeActivations,
     with_checkpoint: bool,
 ) -> Result<crate::CanonicalBuildBlock, Box<dyn std::error::Error>> {
-    use zinder_core::{
-        BlockHeaderArtifact, CanonicalBlockFacts, CanonicalBlockFactsDigestVersion,
-        CanonicalBlockReplayFormatVersion, CompactChainMetadata, SerializedBytesDigest,
-        encode_canonical_block_replay,
+    use zinder_canonical::{
+        CanonicalBlockFacts, CanonicalBlockFactsDigestVersion, CanonicalBlockReplayFormatVersion,
+        SerializedBytesDigest, encode_canonical_block_replay,
     };
+    use zinder_core::{BlockHeaderArtifact, CompactChainMetadata};
 
     let height = BlockHeight::new(height_num);
     let block_hash = boundary_det_hash(height_num);

@@ -37,9 +37,10 @@ use zinder_bench::{
     },
     rss::peak_rss,
 };
+use zinder_canonical::CanonicalBlockFactsSequenceDigest;
 use zinder_core::{
-    BlockHeight, BlockId, CanonicalBlockFactsSequenceDigest, NetworkUpgradeActivations,
-    NetworkUpgradeActivationsFingerprintVersion, UnixTimestampMillis,
+    BlockHeight, BlockId, NetworkUpgradeActivations, NetworkUpgradeActivationsFingerprintVersion,
+    UnixTimestampMillis,
     wire::{decode_zinder_native_chain_name, encode_zinder_native_chain_name},
 };
 use zinder_ingest::{CanonicalConstructionConfig, CanonicalPipelineLimits, load_fresh_canonical};
@@ -890,7 +891,7 @@ fn wallet_ready_summary(
         source_tip: block_id_summary(report.source_position.tip),
         source_event_sequence: report.source_position.event_sequence,
         source_sequence_digest: CanonicalBlockFactsSequenceDigestSummary::from_digest(
-            zinder_core::CanonicalBlockFactsDigestVersion::CURRENT,
+            zinder_canonical::CanonicalBlockFactsDigestVersion::CURRENT,
             report.source_sequence_digest,
         ),
         wallet_projection_digest_hex: hex::encode(report.projection_digest.as_bytes()),
@@ -908,10 +909,10 @@ fn wallet_ready_summary(
             utxo_count: utxo_summary.utxo_count,
             total_value_zat: utxo_summary.total_value_zat,
             commitment_scheme: match utxo_summary.commitment.scheme() {
-                zinder_core::UtxoSetCommitmentScheme::LtHash16ChaCha12Locks => {
+                zinder_canonical::UtxoSetCommitmentScheme::LtHash16ChaCha12Locks => {
                     "lthash16-chacha12-locks"
                 }
-                zinder_core::UtxoSetCommitmentScheme::Unspecified => "unspecified",
+                zinder_canonical::UtxoSetCommitmentScheme::Unspecified => "unspecified",
                 _ => "unknown",
             },
             commitment_accumulator_hex: hex::encode(utxo_summary.commitment.accumulator()),

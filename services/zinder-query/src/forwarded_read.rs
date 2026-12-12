@@ -1016,7 +1016,7 @@ impl ForwardedReadLimit {
         if block != zinder_core::BlockId::new(location.block_height, location.block_hash) {
             return Err(ForwardedTransactionError::OutsideServedView);
         }
-        if zinder_core::SerializedBytesDigest::from_serialized_bytes(&bytes)
+        if zinder_canonical::SerializedBytesDigest::from_serialized_bytes(&bytes)
             != mined.serialized_bytes_digest
         {
             return Err(ForwardedTransactionError::DigestMismatch);

@@ -1,9 +1,11 @@
 use std::path::Path;
 
+use zinder_canonical::{
+    CanonicalBlockFactsDigestVersion, CanonicalBlockFactsSequenceDigest,
+    CanonicalBlockFactsSequenceDigestVersion, CanonicalBlockReplayFormatVersion,
+};
 use zinder_core::{
-    BlockHash, BlockHeight, BlockId, CanonicalBlockFactsDigestVersion,
-    CanonicalBlockFactsSequenceDigest, CanonicalBlockFactsSequenceDigestVersion,
-    CanonicalBlockReplayFormatVersion, CanonicalHistoryBounds, ChainEpochId,
+    BlockHash, BlockHeight, BlockId, CanonicalHistoryBounds, ChainEpochId,
     CommitmentTreeCheckpoint, CommitmentTreeFrontier, CommitmentTreeFrontiers,
     FinalNoteCommitmentRoot, MAX_COMMITMENT_TREE_FRONTIER_FINAL_STATE_BYTES, Network,
     NetworkUpgradeActivationsFingerprint, NetworkUpgradeActivationsFingerprintVersion,

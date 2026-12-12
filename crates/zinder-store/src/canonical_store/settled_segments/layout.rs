@@ -4,9 +4,11 @@
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
+use zinder_canonical::{
+    CanonicalBlockFactsSequenceDigest, CanonicalBlockFactsSequenceDigestVersion,
+};
 use zinder_core::{
-    BlockHash, BlockHeight, BlockId, CanonicalBlockFactsSequenceDigest,
-    CanonicalBlockFactsSequenceDigestVersion, Network,
+    BlockHash, BlockHeight, BlockId, Network,
     wire::{
         decode_internal_block_hash, decode_rpc_block_hash_hex, decode_zinder_native_chain_name,
         encode_internal_block_hash, encode_rpc_block_hash_hex, encode_zinder_native_chain_name,
