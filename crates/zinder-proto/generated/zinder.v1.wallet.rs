@@ -479,6 +479,14 @@ pub struct TransactionRequest {
     /// name the same epoch. Servers advertise `wallet.read.visible_tip_pin_v1`.
     #[prost(message, optional, tag = "3")]
     pub at_visible_tip: ::core::option::Option<super::chain::BlockId>,
+    /// Answer with the transaction's status only. A mined answer carries the
+    /// block location and chain context and never `raw_transaction_bytes`, so
+    /// it succeeds when the server cannot supply the body and never fails with
+    /// `TRANSACTION_BODY_UNAVAILABLE`. Mempool and absence answers are
+    /// unchanged. Requires `wallet.read.transaction_status_v1`. A server
+    /// without this capability returns `ENDPOINT_CAPABILITY_UNAVAILABLE`.
+    #[prost(bool, tag = "4")]
+    pub status_only: bool,
 }
 /// Block coordinates of a mined transaction.
 #[allow(clippy::all)]

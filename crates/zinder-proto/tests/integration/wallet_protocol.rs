@@ -1139,6 +1139,34 @@ fn transparent_unspent_outputs_chunk_item_round_trips_through_prost() -> eyre::R
     Ok(())
 }
 
+/// Field 4 selects a status-only answer. Omitting it requests a full lookup.
+#[test]
+fn transaction_request_status_only_round_trips_through_prost() -> eyre::Result<()> {
+    let status_only = wallet::TransactionRequest {
+        transaction_id: "ab".repeat(32),
+        at_epoch_id: Some(9),
+        at_visible_tip: Some(chain::BlockId {
+            height: 7,
+            block_hash: "cd".repeat(32),
+        }),
+        status_only: true,
+    };
+    assert_eq!(round_trip(&status_only)?, status_only);
+
+    let full = wallet::TransactionRequest {
+        status_only: false,
+        ..status_only.clone()
+    };
+    assert_eq!(round_trip(&full)?, full);
+    let mut encoded = full.encode_to_vec();
+    encoded.extend_from_slice(&[0x20, 1]);
+    assert_eq!(status_only.encode_to_vec(), encoded);
+    let pin = wallet::TransactionRequest::decode(&[0x1a, 0x00][..])?;
+    assert_eq!(pin.at_visible_tip, Some(chain::BlockId::default()));
+    assert!(!pin.status_only);
+    Ok(())
+}
+
 /// Coinbase position zero and an unreported position have distinct encodings.
 #[test]
 fn transparent_unspent_output_transaction_index_keeps_presence() -> eyre::Result<()> {
@@ -1670,6 +1698,7 @@ fn transaction_id_wire_field_carries_rpc_form_hex() -> eyre::Result<()> {
         transaction_id: encode_rpc_transaction_id_hex(internal_txid),
         at_epoch_id: None,
         at_visible_tip: None,
+        status_only: false,
     };
     let decoded_request = round_trip(&request)?;
     assert_eq!(decoded_request.transaction_id, canonical_rpc_form);

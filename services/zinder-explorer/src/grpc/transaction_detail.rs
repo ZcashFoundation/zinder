@@ -90,6 +90,7 @@ pub(crate) async fn query_transaction_detail(
             transaction_id: encode_rpc_transaction_id_hex(transaction_id),
             at_epoch_id: inner.at_epoch_id,
             at_visible_tip: None,
+            status_only: false,
         }))
         .await?
         .into_inner();

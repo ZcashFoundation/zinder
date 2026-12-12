@@ -158,8 +158,11 @@ impl NativeWalletEndpointCapabilities {
             let transaction_lookup_supported =
                 ingest_control.supports(capabilities::INGEST_CONTROL_MEMPOOL_TRANSACTION_V1);
             Self::wallet_serving_pair_supports(capability, raw_blob_retention)
-                || (capability == capabilities::WALLET_READ_TRANSACTION_BY_ID_V1
-                    && transaction_lookup_supported)
+                || (matches!(
+                    capability,
+                    capabilities::WALLET_READ_TRANSACTION_BY_ID_V1
+                        | capabilities::WALLET_READ_TRANSACTION_STATUS_V1
+                ) && transaction_lookup_supported)
                 || (capability == capabilities::WALLET_READ_TRANSACTION_BYTES_V1
                     && transaction_lookup_supported
                     && raw_blob_retention.retains_transaction_blobs())

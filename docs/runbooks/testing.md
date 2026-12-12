@@ -1541,6 +1541,7 @@ wallet.read.latest_tree_state_checkpoint_v1
 wallet.read.subtree_roots_in_range_v1
 wallet.read.subtree_roots_ironwood_v1
 wallet.read.transaction_by_id_v1
+wallet.read.transaction_status_v1
 wallet.read.transaction_bytes_v1
 wallet.read.server_info_v1
 wallet.read.network_upgrade_activations_v1

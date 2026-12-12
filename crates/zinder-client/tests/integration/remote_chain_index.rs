@@ -1305,6 +1305,13 @@ async fn wallet_scan_extensions_require_exact_capabilities() -> eyre::Result<()>
             Capability::TransparentBatchUnspentOutputs,
         ),
         (index.standard_fee().await.err(), Capability::StandardFee),
+        (
+            index
+                .transaction_status(TransactionId::from_bytes([0x11; 32]), None)
+                .await
+                .err(),
+            Capability::TransactionStatus,
+        ),
     ];
     for (failure, capability) in failures {
         assert!(

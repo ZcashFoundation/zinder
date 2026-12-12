@@ -607,6 +607,17 @@ where
             .await
     }
 
+    /// Looks up a canonical transaction's status without its body, at the
+    /// captured epoch. See [`ChainIndex::transaction_status`].
+    pub async fn transaction_status(
+        &self,
+        transaction_id: TransactionId,
+    ) -> Result<TxStatus, IndexerError> {
+        self.index()
+            .transaction_status(transaction_id, Some(self.chain_epoch.pin()))
+            .await
+    }
+
     /// Streams compact blocks in endpoint order from the captured epoch.
     pub async fn scan_compact_blocks(
         &self,
@@ -1179,6 +1190,50 @@ pub trait ChainIndex: Send + Sync + 'static {
         transaction_id: TransactionId,
         at_epoch: Option<ChainEpochPin>,
     ) -> Result<TxStatus, IndexerError>;
+
+    /// Looks up a transaction's status without reading its body.
+    ///
+    /// Answers like [`Self::transaction_by_id`], with the same absence
+    /// guarantees and errors, except that a mined status never carries
+    /// transaction bytes. A located transaction whose body the server cannot
+    /// supply, as on a store that follows a pruned node, still returns
+    /// [`TxStatus::Mined`] with the block location and chain context, and the
+    /// lookup never fails because the body is unavailable.
+    ///
+    /// A remote index checks that the endpoint advertises
+    /// [`Capability::TransactionStatus`](crate::Capability::TransactionStatus)
+    /// first and otherwise returns [`IndexerError::FailedPrecondition`]
+    /// without sending the request, because an endpoint without it would
+    /// ignore the status-only selector and read the body. Pinned lookups also
+    /// require [`Capability::VisibleTipPin`](crate::Capability::VisibleTipPin)
+    /// on every attempt. A mined answer
+    /// that still carries transaction bytes fails with
+    /// [`IndexerError::MalformedResponse`]. The default implementation
+    /// returns [`IndexerError::FailedPrecondition`].
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// # use zinder_client::{ChainIndex, IndexerError, TransactionId, TxStatus};
+    /// # async fn demo<T: ChainIndex>(client: &T) -> Result<(), IndexerError> {
+    /// let snapshot = client.snapshot().await?;
+    /// if let TxStatus::Mined(mined) = snapshot
+    ///     .transaction_status(TransactionId::from_bytes([0u8; 32]))
+    ///     .await?
+    /// {
+    ///     let _height = mined.location.block_height;
+    /// }
+    /// # Ok(()) }
+    /// ```
+    async fn transaction_status(
+        &self,
+        _transaction_id: TransactionId,
+        _at_epoch: Option<ChainEpochPin>,
+    ) -> Result<TxStatus, IndexerError> {
+        Err(IndexerError::FailedPrecondition {
+            reason: "the chain index does not support status-only transaction lookups".to_owned(),
+        })
+    }
 
     /// Scans compact blocks in the requested order with the selected pools.
     ///
