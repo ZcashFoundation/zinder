@@ -10,7 +10,6 @@ use std::{
     },
 };
 
-use tokio_util::sync::CancellationToken;
 use tonic::Status;
 use zinder_core::{BlockHeightRange, ChainEpoch, CompactBlockArtifact};
 use zinder_proto::compat::lightwalletd::{EncodedBlock, EncodedBlockBatcher, EncodedBlockFrame};
@@ -273,7 +272,7 @@ impl CanonicalEncodedMode {
         Output: Send + 'static,
         Convert: FnOnce(ChainEpoch, EncodedRangeChunk) -> Output + Send + 'static,
     {
-        if read.cancel.is_cancelled() {
+        if read.cancel.load(Ordering::Acquire) {
             return cancelled_outcome(None);
         }
         let Some((selection, include_transparent)) = self.shape.encoded_range_selection() else {
@@ -306,18 +305,16 @@ impl CanonicalEncodedMode {
             max_bytes,
             enforce_wire_fee_limit: true,
         };
-        let cancel_bridge = CancelBridge::new(&cancel);
         let outcome = reads
-            .read_encoded_compact_block_chunk(view, request, Arc::clone(&cancel_bridge.flag))
+            .read_encoded_compact_block_chunk(view, request, Arc::clone(&cancel))
             .await;
-        drop(cancel_bridge);
         match outcome {
             EncodedChunkReadOutcome::Direct {
                 read_at,
                 range,
                 read_duration,
             } => {
-                if cancel.is_cancelled() {
+                if cancel.load(Ordering::Acquire) {
                     return cancelled_outcome(Some(read_duration));
                 }
                 ChunkReadOutcome {
@@ -358,37 +355,5 @@ fn cancelled_outcome<Output>(
         converted: Err(ChunkReadFailure::Failed(Status::cancelled(
             "block-range stream cancelled",
         ))),
-    }
-}
-
-struct CancelBridge {
-    flag: Arc<AtomicBool>,
-    task: Option<tokio::task::JoinHandle<()>>,
-}
-
-impl CancelBridge {
-    fn new(token: &CancellationToken) -> Self {
-        let flag = Arc::new(AtomicBool::new(token.is_cancelled()));
-        if token.is_cancelled() {
-            return Self { flag, task: None };
-        }
-        let token = token.clone();
-        let task_flag = Arc::clone(&flag);
-        let task = tokio::spawn(async move {
-            token.cancelled().await;
-            task_flag.store(true, Ordering::Release);
-        });
-        Self {
-            flag,
-            task: Some(task),
-        }
-    }
-}
-
-impl Drop for CancelBridge {
-    fn drop(&mut self) {
-        if let Some(task) = self.task.take() {
-            task.abort();
-        }
     }
 }

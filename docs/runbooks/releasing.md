@@ -194,22 +194,11 @@ same `exp-*` tags.
 
 Every release section carries one `**Upgrade class:**` line derived from its
 fragments in strict precedence order
-(`compatible < additive-schema < projection-layout < canonical-layout`).
+(`compatible < additive-schema < store-migration < projection-rebuild < canonical-rebuild`).
 `scripts/extract-release-notes.sh` copies it unchanged into the GitHub Release
-notes:
-
-| Class | Rollback statement |
-| --- | --- |
-| `compatible` | Reversible by redeploying the previous release against the same store and schema. |
-| `additive-schema` | Reversible by redeploying the previous release against the same store and schema. |
-| `projection-layout` | Requires a fresh rebuild of the affected projection; release entries below name the affected projection (`wallet`, `explorer`, or `materialized-view`) and rollback steps. |
-| `canonical-layout` | Requires a fresh rebuild of the canonical store and dependent projections; release entries below state the layout changes and rollback steps. |
-
-Single-volume `rocksdb` deployments restart every runtime on each release,
-regardless of class. Keeping old and new store paths side by side during a
-layout change on `rocksdb` is optional (~2x disk until the old path is removed);
-otherwise, rollback requires restoring a matching backup or snapshot or
-rebuilding from empty in a clean path.
+notes. The classes and their rollback contracts are defined in
+[Upgrade classes](../../.changes/README.md#upgrade-classes). Published 0.x
+sections keep their original `projection-layout` and `canonical-layout` lines.
 
 Pull requests that use the exact `- [x] No release note required` waiver count
 as `compatible` and must not alter any persisted store or projection layout. See

@@ -92,25 +92,23 @@ this one, or [ADR-0019](0019-explorer-plane.md) for Explorer paging.
    that table.
 4. **Key encodings live in the core wire module.** A view that needs a new
    key shape adds a shared helper there instead of encoding bytes inline.
-5. **Admission is exact, and any row change needs a fresh store.** Every
-   open, primary or secondary, requires the store's recorded container format
-   and view manifest to match the running release exactly: the same view
-   set, column families, and schema versions. A primary decides that a path
-   is fresh only while it holds the RocksDB lock, and treats a store it
-   cannot list as unopenable, never as fresh. Container format 2 holds the
-   transition record of decision 6 and the replay-stop marker of decision 8,
-   and stores transparent address activity and delta transaction IDs as 32
-   internal-order bytes. Explorer responses render these IDs in RPC hex order
-   at the protocol boundary. A mismatch fails before the store is changed.
-   Opening never clears rows, resets cursors, or creates missing views. Any
-   change to a view's keys or payloads, including an added field, raises that
-   view's schema version, and the operator then rebuilds every view on a
-   fresh path, because admission requires the exact manifest. A change to
-   shared metadata or cursor encodings that an older release would misread
-   raises the container format. The transition record carries its own
-   version: a release resumes only record versions it implements and stops on
-   any other, so a later layer can add a record version within one container
-   format.
+5. **Each view has its own schema within a versioned container.** The
+   1.x container follows [ADR-0004](0004-storage-and-deployment-topologies.md)
+   decision 9. A primary decides that a path is fresh only while it holds
+   the RocksDB lock. A store it cannot list is unopenable. Opening never
+   clears rows, resets cursors, or creates missing views.
+
+   A change to a view's keys or payloads, including an added field, raises
+   its schema version. The materializer automatically rebuilds that view.
+   A change to the container format, such as an incompatible change to
+   shared metadata or cursor encodings, raises the container version.
+   Only then does the materializer rebuild all views. Readers serve a view
+   only when its manifest entry, column families, and schema match.
+
+   The container holds the transition record of decision 6 and the replay-stop
+   marker of decision 8. A release resumes only transition records it can
+   decode. Transparent address activity and delta transaction IDs use 32
+   internal-order bytes. Explorer responses render them in RPC hex order.
 
 ### Transitions in this layer
 
@@ -472,6 +470,9 @@ observes in this layer.
 - Decision 2: judgment, not measured. The spent-output fallback's random-read
   cost on Mainnet is measured by #559's performance gate; a failing gate
   reopens it.
+- Decision 5 is a judgment. Rebuilding unrelated views discards event
+  history that canonical blocks cannot reproduce. A shared encoding change
+  that makes another view unreadable requires a container change.
 - Decisions 6 to 8: judgment. A revert removes undo before replacement rows
   exist, so only a record written with each batch tells a restart what it may
   still revert, and a record resolved after new work is chosen can be
@@ -502,9 +503,9 @@ observes in this layer.
   while the materializer replays, sharing only the volume.
 - An interrupted transition whose branch canonical storage replaced needs an
   operator rebuild until #812 lands.
-- Any view schema change rebuilds every view on a fresh path. Canonical
-  storage and the wallet store are unaffected; event-derived history older
-  than canonical event retention is lost.
+- Rebuilding a view leaves canonical storage and the wallet store intact.
+  Event-derived views (`reorg_incidents` and `mempool_event_counts`) report
+  a coverage gap on rebuild because blocks cannot reproduce past events.
 - A checkpoint-bootstrapped canonical store cannot host the views, because
   they need history from height 1.
 - Explorer readiness does not wait for history. Clients see partial coverage
@@ -539,6 +540,8 @@ observes in this layer.
   saturate the volume that ingest and wallet serving share.
 
 ## Revision history
+
+- 2026-12-12. Decision 5 scopes 1.x rebuilds to the changed views unless the container changes.
 
 - 2026-11-29. Decision 1 drops the Explorer's wait for the view store: the Explorer attaches it once it is admissible, keeps view work off its listener startup and canonical refresh, and view faults never make it unready. Decision 8 stops replay with `ViewWriteRefused` on a write a view refuses deterministically. Decision 11 withdraws the views while a secondary catch-up fails or stalls, admits view rows within one view-data revision and only on the reported chain, through a fence height where the method has one, keeps the view store from refusing canonical methods, and limits `ServerInfo` capabilities and health to what the handlers' admissions allow.
 
