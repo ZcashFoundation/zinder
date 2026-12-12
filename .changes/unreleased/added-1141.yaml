@@ -1,0 +1,7 @@
+kind: added
+body: 'Every canonical store open by zinder-ingest or a reader now records how long it spent opening RocksDB, checking store control, admitting settled segments, and checking the READY publication, in the zinder_store_canonical_admission_phase_duration_seconds histogram and the canonical_store_admission_timed log event. The wallet_serving_pair_publisher_generation_opened event also reports canonical_open_ms and wallet_open_ms, so operators can see which store slows a wallet reader''s startup.'
+time: 2026-12-12T12:00:00Z
+custom:
+    Bump: minor
+    PR: "1141"
+    Upgrade: compatible
