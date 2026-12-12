@@ -399,7 +399,10 @@ replay and become active. The view status record and metrics report view lag.
 | `cursor_at_risk` | Ready, with a warning: a view cursor has not advanced for `retention.cursor_at_risk_warning_hours`. |
 
 During a canonical migration, the materializer keeps `/healthz` live and retries
-admission, including during a view rebuild. Both `/healthz` and `/readyz` report `MIGRATION_IN_PROGRESS`.
+admission, including during a view rebuild. Both `/healthz` and `/readyz`
+report `MIGRATION_IN_PROGRESS`. The next successful canonical catch-up clears
+that cause even if view replay has stopped. View status updates resume, and
+historical backfills stay paused until replay succeeds and covers the admitted tip.
 For `storage_unavailable`, both probes report `STORAGE_UNAVAILABLE`. If the
 active pointer is invalid or its selected generation is missing or unreadable,
 the materializer closes backfills, logs the failure, and exits nonzero. Check

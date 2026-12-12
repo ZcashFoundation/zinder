@@ -1352,6 +1352,53 @@ async fn canonical_migration_pauses_backfills_and_invalid_selection_stops_the_ta
     Ok(())
 }
 
+#[tokio::test]
+async fn canonical_recovery_clears_the_migration_cause_even_when_view_replay_stopped()
+-> Result<(), Box<dyn Error>> {
+    use zinder_runtime::{ReadinessCause, ReadinessInput, ReadinessState};
+
+    let harness = CanonicalHarness::baseline().await?;
+    let (_directory, view) = view_store()?;
+    harness.tailer(&view).catch_up()?;
+    let runtime = Readiness::default();
+    let readiness = ComposedReadiness::new(runtime, &[]);
+    readiness.publish_admission(ReadinessState::ready(None));
+    readiness.update_admission(|state| state.phase = Some(IngestPhase::FollowingTip));
+    let gate = zinder_materializer::ViewBackfillGate::new(readiness.clone());
+    let cancel = CancellationToken::new();
+    let pointer = harness.temporary.path().join("canonical.active");
+    std::fs::write(
+        &pointer,
+        br#"{"current":0,"retained":[],"migration":{"target":1,"version":1,"phase":"prepare"}}"#,
+    )?;
+    let handle = spawn_materialized_view_tailer_task(
+        harness.tailer(&view),
+        Duration::from_millis(10),
+        gate.clone(),
+        cancel.clone(),
+    );
+    let canonical = || readiness.input_cause(ReadinessInput::CanonicalCatchup);
+    wait_until(|| canonical() == Some(ReadinessCause::MigrationInProgress)).await?;
+    assert!(!gate.is_open());
+    view.record_replay_stop(MaterializedViewReplayStop::TransitionReplaced)?;
+    std::fs::remove_file(pointer)?;
+    let refreshed = wait_until(|| {
+        canonical() == Some(ReadinessCause::Ready)
+            && materialized_view_status(&view)
+                .is_ok_and(|status| status.health == MaterializedViewHealth::CatchingUp as i32)
+    })
+    .await;
+    cancel.cancel();
+    handle.await??;
+    refreshed?;
+    assert_eq!(
+        view.replay_stop()?,
+        Some(MaterializedViewReplayStop::TransitionReplaced)
+    );
+    assert!(!gate.is_open());
+    Ok(())
+}
+
 async fn wait_until(condition: impl Fn() -> bool + Sync) -> Result<(), Box<dyn Error>> {
     tokio::time::timeout(Duration::from_secs(30), async {
         while !condition() {
