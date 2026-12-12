@@ -694,8 +694,10 @@ checkpoint shares immutable tables and settled segments by hard link.
 
 Before publishing a sibling, the runner cold-opens it and scans every
 retained block, including settled history. It checks the resulting sequence
-digest against READY and the original generation, and checks that the
-cursor authentication key is unchanged. Both `zinder migrate verify` and
+digest against READY and the original generation. The RocksDB database
+identity and decoded store control must match the source, including the
+cursor authentication key, construction manifest binding, activation
+schedule binding, and reorg policy. Both `zinder migrate verify` and
 `zinder migrate prune` perform the full scan on the active generation.
 Allow time to read the entire history.
 

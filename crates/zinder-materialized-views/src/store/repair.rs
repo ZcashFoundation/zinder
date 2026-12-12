@@ -229,6 +229,7 @@ impl MaterializedViewStore {
             .flat_map(|schema| schema.column_families.iter().copied())
             .collect::<Vec<_>>();
         if !names.is_empty() {
+            super::crash_point("materialized_view.repair.before_create");
             self.db
                 .create_cfs(
                     names,
@@ -458,13 +459,44 @@ mod tests {
         Ok(())
     }
 
+    const INTERRUPTED_VIEWS: &[MaterializedViewConsumerSchema] = &[
+        crate::REORG_INCIDENTS_SCHEMA,
+        MaterializedViewConsumerSchema {
+            schema_version: 0,
+            ..crate::BLOCK_SUMMARY_SCHEMA
+        },
+        MaterializedViewConsumerSchema {
+            schema_version: 0,
+            ..crate::RECENT_TRANSACTIONS_SCHEMA
+        },
+    ];
+
+    fn seed_view_replacements(
+        path: &Path,
+        options: MaterializedViewStoreOptions,
+    ) -> eyre::Result<()> {
+        let original = MaterializedViewStore::open(
+            path,
+            MaterializedViewStoreOptions {
+                consumers: INTERRUPTED_VIEWS,
+                ..options
+            },
+        )?;
+        let kept = crate::REORG_INCIDENTS_CONSUMER_NAME;
+        original.put_consumer(crate::REORG_INCIDENTS_COLUMN_FAMILY, b"k", b"incident")?;
+        original.put_chain_event_cursor(kept, b"saved")?;
+        let replaced = &INTERRUPTED_VIEWS[1..];
+        for schema in replaced {
+            original.put_chain_event_cursor(schema.name, b"obsolete")?;
+            for family in schema.column_families {
+                original.put_consumer(family, b"k", b"obsolete")?;
+            }
+        }
+        Ok(())
+    }
+
     #[test]
-    fn repair_crash_boundaries_keep_matching_rows_and_allow_completion() -> eyre::Result<()> {
-        const OLD: &[MaterializedViewConsumerSchema] = &[crate::REORG_INCIDENTS_SCHEMA, {
-            let mut schema = crate::BLOCK_SUMMARY_SCHEMA;
-            schema.schema_version = 0;
-            schema
-        }];
+    fn view_repair_preserves_matching_rows_and_resumes_across_process_abort() -> eyre::Result<()> {
         let options = MaterializedViewStoreOptions {
             rocksdb_resource_budget: RocksDbResourceBudget::for_local_tests(),
             ..Default::default()
@@ -474,30 +506,27 @@ mod tests {
             return Err(eyre::eyre!("repair returned before the crash point"));
         }
         for point in [
+            "materialized_view.repair.journal_synced",
             "materialized_view.repair.after_drop",
+            "materialized_view.repair.before_create",
             "materialized_view.repair.after_create",
             "materialized_view.repair.before_commit",
             "materialized_view.repair.after_commit",
         ] {
             let dir = tempfile::tempdir()?;
-            let original = MaterializedViewStore::open(
-                dir.path(),
-                MaterializedViewStoreOptions {
-                    consumers: OLD,
-                    ..options
-                },
-            )?;
+            seed_view_replacements(dir.path(), options)?;
             let kept = crate::REORG_INCIDENTS_CONSUMER_NAME;
-            original.put_consumer(crate::REORG_INCIDENTS_COLUMN_FAMILY, b"k", b"incident")?;
-            original.put_chain_event_cursor(kept, b"saved")?;
-            original.put_consumer(crate::BLOCK_SUMMARY_COLUMN_FAMILY, b"k", b"obsolete")?;
-            drop(original);
+            let replaced = &INTERRUPTED_VIEWS[1..];
             process_crash::run_crash_child(
-                "store::repair::tests::repair_crash_boundaries_keep_matching_rows_and_allow_completion",
+                "store::repair::tests::view_repair_preserves_matching_rows_and_resumes_across_process_abort",
                 dir.path(),
                 point,
             )?;
-            let writer = MaterializedViewStore::repair_explorer_views(dir.path(), options)?;
+            let writer = if point == "materialized_view.repair.after_commit" {
+                MaterializedViewStore::open_explorer_views(dir.path(), options)?
+            } else {
+                MaterializedViewStore::repair_explorer_views(dir.path(), options)?
+            };
             assert_eq!(
                 writer
                     .get_consumer(crate::REORG_INCIDENTS_COLUMN_FAMILY, b"k")?
@@ -511,22 +540,23 @@ mod tests {
             let repair = writer
                 .rebuilding_views()
                 .ok_or_else(|| eyre::eyre!("missing repair after {point}"))?;
-            assert!(
-                repair
-                    .get_consumer(crate::BLOCK_SUMMARY_COLUMN_FAMILY, b"k")?
-                    .is_none()
-            );
+            for schema in replaced {
+                assert!(repair.get_chain_event_cursor(schema.name)?.is_none());
+                for family in schema.column_families {
+                    assert!(repair.get_consumer(family, b"k")?.is_none());
+                }
+            }
             commit_final_page(&repair)?;
             drop(repair);
             drop(writer);
             let reader = MaterializedViewStore::open_explorer_views(dir.path(), options)?;
             assert!(!reader.repair_pending());
-            assert_eq!(
-                reader
-                    .get_chain_event_cursor(crate::BLOCK_SUMMARY_CONSUMER_NAME)?
-                    .as_deref(),
-                Some(b"replayed".as_slice())
-            );
+            for schema in replaced {
+                assert_eq!(
+                    reader.get_chain_event_cursor(schema.name)?.as_deref(),
+                    Some(b"replayed".as_slice())
+                );
+            }
             assert_eq!(
                 reader.get_chain_event_cursor(kept)?.as_deref(),
                 Some(b"saved".as_slice())
