@@ -333,17 +333,16 @@ pub fn open_primary_materialized_view_store(
     )
 }
 
+pub(crate) type PreparedViews = (
+    MaterializedViewStore,
+    Option<zinder_store::DerivedStoreRebuild>,
+);
+
 pub(crate) fn prepare_view_store(
     canonical_path: &Path,
     budget: RocksDbResourceBudget,
     policy: CanonicalReorgPolicy,
-) -> Result<
-    (
-        MaterializedViewStore,
-        Option<zinder_store::DerivedStoreRebuild>,
-    ),
-    MaterializedViewStoreError,
-> {
+) -> Result<PreparedViews, MaterializedViewStoreError> {
     use zinder_store::{DerivedStoreRebuild, StoreAdmissionError};
     let root = MaterializedViewStore::path_for_canonical(canonical_path);
     let path =
