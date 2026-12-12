@@ -359,6 +359,13 @@ impl CanonicalReader for ServedCanonicalReader {
         delegate_served_reader!(self, mined_transaction(transaction_id)).await
     }
 
+    async fn mined_transaction_without_body(
+        &self,
+        transaction_id: TransactionId,
+    ) -> Result<Option<IndexedTransaction>, StorageReadError> {
+        delegate_served_reader!(self, mined_transaction_without_body(transaction_id)).await
+    }
+
     async fn mined_transactions(
         &self,
         transaction_ids: &[TransactionId],

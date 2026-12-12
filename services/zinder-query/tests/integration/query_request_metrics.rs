@@ -330,6 +330,7 @@ async fn held_chain_view_serves(
             transaction_id: encode_rpc_transaction_id_hex(mined),
             at_epoch_id: None,
             at_visible_tip: None,
+            status_only: false,
         })
         .await?;
     let pinned_tip = client
@@ -354,6 +355,7 @@ async fn held_chain_view_serves(
             transaction_id: encode_rpc_transaction_id_hex(TransactionId::from_bytes([0x22; 32])),
             at_epoch_id: Some(epoch),
             at_visible_tip: None,
+            status_only: false,
         })
         .await
         .err()
@@ -398,6 +400,7 @@ async fn tip_answer_refusals(
             transaction_id: encode_rpc_transaction_id_hex(TransactionId::from_bytes([0x22; 32])),
             at_epoch_id: None,
             at_visible_tip: None,
+            status_only: false,
         })
         .await
         .err()

@@ -12,9 +12,10 @@ use zinder_proto::capabilities::{
     WALLET_READ_SETTLED_TIP_BLOCK_V1, WALLET_READ_STANDARD_FEE_V1,
     WALLET_READ_SUBTREE_ROOTS_IN_RANGE_V1, WALLET_READ_SUBTREE_ROOTS_IRONWOOD_V1,
     WALLET_READ_TRANSACTION_BY_ID_V1, WALLET_READ_TRANSACTION_BYTES_V1,
-    WALLET_READ_TRANSPARENT_OUTPOINT_SPEND_STATUS_V1, WALLET_READ_TREE_STATE_AT_HEIGHT_V1,
-    WALLET_READ_VISIBLE_TIP_BLOCK_V1, WALLET_READ_VISIBLE_TIP_PIN_V1,
-    WALLET_READ_WIDE_COMPACT_BLOCK_RANGE_V1, WALLET_SNAPSHOT_MEMPOOL_V1,
+    WALLET_READ_TRANSACTION_STATUS_V1, WALLET_READ_TRANSPARENT_OUTPOINT_SPEND_STATUS_V1,
+    WALLET_READ_TREE_STATE_AT_HEIGHT_V1, WALLET_READ_VISIBLE_TIP_BLOCK_V1,
+    WALLET_READ_VISIBLE_TIP_PIN_V1, WALLET_READ_WIDE_COMPACT_BLOCK_RANGE_V1,
+    WALLET_SNAPSHOT_MEMPOOL_V1,
 };
 
 /// A wallet-plane capability advertised by a Zinder endpoint.
@@ -47,6 +48,9 @@ pub enum Capability {
     SubtreeRootsIronwood,
     /// Canonical-or-mempool transaction lookup by transaction identifier.
     Transaction,
+    /// Transaction lookup that answers with status only and never needs the
+    /// transaction body.
+    TransactionStatus,
     /// Raw bytes for every mined transaction on [`Self::Transaction`] at the
     /// time of the `ServerInfo` call.
     ///
@@ -111,6 +115,7 @@ impl Capability {
             Self::SubtreeRoots => WALLET_READ_SUBTREE_ROOTS_IN_RANGE_V1,
             Self::SubtreeRootsIronwood => WALLET_READ_SUBTREE_ROOTS_IRONWOOD_V1,
             Self::Transaction => WALLET_READ_TRANSACTION_BY_ID_V1,
+            Self::TransactionStatus => WALLET_READ_TRANSACTION_STATUS_V1,
             Self::TransactionBytes => WALLET_READ_TRANSACTION_BYTES_V1,
             Self::TransparentAddressUnspentOutputs => WALLET_ADDRESS_TRANSPARENT_UNSPENT_OUTPUTS_V1,
             Self::TransparentAddressHistory => WALLET_ADDRESS_TRANSPARENT_HISTORY_V1,
@@ -153,6 +158,7 @@ impl Capability {
             WALLET_READ_SUBTREE_ROOTS_IN_RANGE_V1 => Self::SubtreeRoots,
             WALLET_READ_SUBTREE_ROOTS_IRONWOOD_V1 => Self::SubtreeRootsIronwood,
             WALLET_READ_TRANSACTION_BY_ID_V1 => Self::Transaction,
+            WALLET_READ_TRANSACTION_STATUS_V1 => Self::TransactionStatus,
             WALLET_READ_TRANSACTION_BYTES_V1 => Self::TransactionBytes,
             WALLET_ADDRESS_TRANSPARENT_UNSPENT_OUTPUTS_V1 => Self::TransparentAddressUnspentOutputs,
             WALLET_ADDRESS_TRANSPARENT_HISTORY_V1 => Self::TransparentAddressHistory,

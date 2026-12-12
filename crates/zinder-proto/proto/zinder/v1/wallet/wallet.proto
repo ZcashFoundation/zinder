@@ -568,6 +568,13 @@ message TransactionRequest {
   // `CHAIN_EPOCH_PIN_UNAVAILABLE`. When `at_epoch_id` is also set, both must
   // name the same epoch. Servers advertise `wallet.read.visible_tip_pin_v1`.
   optional BlockTip at_visible_tip = 3;
+  // Answer with the transaction's status only. A mined answer carries the
+  // block location and chain context and never `raw_transaction_bytes`, so
+  // it succeeds when the server cannot supply the body and never fails with
+  // `TRANSACTION_BODY_UNAVAILABLE`. Mempool and absence answers are
+  // unchanged. Requires `wallet.read.transaction_status_v1`. A server
+  // without this capability returns `ENDPOINT_CAPABILITY_UNAVAILABLE`.
+  bool status_only = 4;
 }
 
 // Block coordinates of a mined transaction.

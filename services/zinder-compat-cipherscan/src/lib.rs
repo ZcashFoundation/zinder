@@ -1827,6 +1827,7 @@ impl CipherscanRestAdapter {
                     transaction_id: entry.transaction_id.clone(),
                     at_epoch_id: Some(read_fence.chain_epoch_id),
                     at_visible_tip: None,
+                    status_only: false,
                 })
                 .await?
                 .into_inner();
@@ -1871,6 +1872,7 @@ impl CipherscanRestAdapter {
                 transaction_id: transaction_id.to_owned(),
                 at_epoch_id: None,
                 at_visible_tip: None,
+                status_only: false,
             })
             .await
         else {
@@ -3100,6 +3102,7 @@ impl CipherscanRestAdapter {
                 transaction_id: transaction_id.to_owned(),
                 at_epoch_id: Some(at_epoch_id),
                 at_visible_tip: None,
+                status_only: false,
             })
             .await?
             .into_inner();
@@ -3561,6 +3564,7 @@ async fn raw_transaction(
             transaction_id: transaction_id.clone(),
             at_epoch_id: None,
             at_visible_tip: None,
+            status_only: false,
         })
         .await?
         .into_inner();
@@ -3634,6 +3638,7 @@ async fn verbose_transaction(
             transaction_id: transaction_id.clone(),
             at_epoch_id: None,
             at_visible_tip: None,
+            status_only: false,
         })
         .await
     {
@@ -3679,6 +3684,7 @@ async fn raw_transactions_batch(
                 transaction_id: transaction_id.clone(),
                 at_epoch_id: None,
                 at_visible_tip: None,
+                status_only: false,
             })
             .await;
 
