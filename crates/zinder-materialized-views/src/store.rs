@@ -1923,22 +1923,30 @@ impl MaterializedViewStore {
         !watch.stopped && current == watch
     }
 
-    /// Checks the shared block checkpoint and every durable replay barrier.
-    pub fn replay_complete_at(&self, tip: BlockId) -> Result<bool, MaterializedViewStoreError> {
+    /// Checks the shared checkpoint against the canonical epoch and its tip.
+    /// The same block can become the tip again after intervening reorgs.
+    pub fn replay_complete_at(
+        &self,
+        epoch: &ChainEpoch,
+    ) -> Result<bool, MaterializedViewStoreError> {
         Ok(!self.repair_pending()
             && self.replay_stop()?.is_none()
             && self.chain_event_transition()?.is_none()
             && self
                 .consumer_state(crate::TRANSPARENT_OUTPOINT_SPEND_CONSUMER_NAME)?
-                .is_some_and(|state| BlockId::new(state.tip_height, state.tip_hash) == tip))
+                .is_some_and(|state| {
+                    state.chain_epoch_id == epoch.id
+                        && state.tip_height == epoch.visible_tip_height
+                        && state.tip_hash == epoch.visible_tip_hash
+                }))
     }
 
-    /// Publishes a replayed sibling while the caller pins the canonical tip.
+    /// Publishes a replayed sibling while the caller pins the canonical epoch.
     /// Returns the reservation to retry if another transition began since admission.
     pub fn try_publish_rebuild(
         &self,
         rebuild: zinder_store::DerivedStoreRebuild,
-        tip: BlockId,
+        epoch: &ChainEpoch,
     ) -> Result<Option<zinder_store::DerivedStoreRebuild>, MaterializedViewStoreError> {
         if self.is_secondary || self.storage_path != rebuild.staging_path() {
             return Err(MaterializedViewStoreError::InvalidOptions {
@@ -1953,7 +1961,7 @@ impl MaterializedViewStore {
                 std::io::Error::other("replay stopped before view publication"),
             ));
         }
-        if !self.replay_complete_at(tip)? {
+        if !self.replay_complete_at(epoch)? {
             return Ok(Some(rebuild));
         }
         self.flush_wal_to_disk()?;

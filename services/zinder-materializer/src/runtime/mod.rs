@@ -381,9 +381,10 @@ async fn publish_rebuilt_views(
         let canonical = Arc::clone(canonical);
         let retry = tokio::task::spawn_blocking(move || {
             let guard = canonical.read();
-            let epoch = guard.chain_epoch()?;
-            let tip = zinder_core::BlockId::new(epoch.visible_tip_height, epoch.visible_tip_hash);
-            let outcome = store.try_publish_rebuild(rebuild, tip)?;
+            if !guard.has_admitted_view() {
+                return Ok(Some(rebuild));
+            }
+            let outcome = store.try_publish_rebuild(rebuild, &guard.chain_epoch()?)?;
             drop(guard);
             Ok::<_, MaterializerError>(outcome)
         })
