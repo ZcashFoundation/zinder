@@ -1,7 +1,0 @@
-kind: security
-body: 'The node indexer gRPC client now offers the hybrid post-quantum key exchange `X25519MLKEM768` first, then `X25519`, `secp256r1`, and `secp384r1`. Zinder therefore connects to a node whose indexer TLS accepts only hybrid groups, and a node without post-quantum support still negotiates `X25519`. Trust roots, client identity, and server name settings are unchanged.'
-time: 2026-12-12T00:52:34Z
-custom:
-    Bump: minor
-    PR: "1101"
-    Upgrade: compatible
