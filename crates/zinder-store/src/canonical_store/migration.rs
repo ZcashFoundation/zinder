@@ -545,10 +545,7 @@ fn remove_tree(path: &Path) -> Result<(), Error> {
 }
 
 fn prune(path: &Path, id: u64) -> Result<(), Error> {
-    if !path.try_exists().map_err(io_at(path))? {
-        if id == 0 {
-            fs::create_dir(path).map_err(io_at(path))?;
-        }
+    if id != 0 && !path.try_exists().map_err(io_at(path))? {
         return Ok(());
     }
     let _directory = generation::lock_retired(path).map_err(io_at(path))?;
@@ -556,13 +553,14 @@ fn prune(path: &Path, id: u64) -> Result<(), Error> {
         return fs::remove_dir_all(path).map_err(io_at(path));
     }
 
-    // The logical root can also contain independently owned materialized views.
-    // A previous destroy may have removed CURRENT before the last table or WAL.
+    // DestroyDB removes empty directories. Restore the durable fence even on a
+    // retry after cleanup so a configured symlink never loses its target.
+    mark_superseded(path)?;
     DB::destroy(&Options::default(), path).map_err(rocks)?;
+    super::crash_point("migration.prune_rocksdb_removed");
     remove_tree(&path.join(crate::SEGMENTS_DIR_NAME))?;
     for name in [
         CANONICAL_CONSTRUCTION_MANIFEST_FILE_NAME,
-        SUPERSEDED,
         crate::SEGMENTS_MANIFEST_FILE_NAME,
         super::settled_segments::verification_record::SEGMENT_VERIFICATION_RECORD_FILE_NAME,
     ] {
@@ -571,12 +569,7 @@ fn prune(path: &Path, id: u64) -> Result<(), Error> {
             fs::remove_file(&file).map_err(io_at(&file))?;
         }
     }
-    // DestroyDB can remove an empty directory. Ingest still stages progress
-    // records under the logical root after the new generation is selected.
-    fs::create_dir_all(path).map_err(io_at(path))?;
-    File::open(path)
-        .and_then(|root| root.sync_all())
-        .map_err(io_at(path))?;
+    clear_superseded(path)?;
     super::crash_point("migration.prune_root_synced");
     Ok(())
 }

@@ -733,9 +733,11 @@ The previous generation remains until `zinder migrate prune`. Every
 secondary holds a shared lock on its generation directory. Pruning needs
 an exclusive lock on each retired directory. It removes generated sibling
 directories recursively, even if an earlier attempt already removed
-`CURRENT`. It keeps the original directory for ingest progress records,
-removing only canonical store files so independent views survive. It
-syncs the preserved directory after deleting its canonical files, then
+`CURRENT`. It keeps the original directory in place for ingest progress
+records and independent views. On every attempt, the superseded marker
+keeps that directory nonempty during RocksDB cleanup. A configured symlink
+therefore still resolves to the same active pointer after an interruption.
+Pruning removes the marker last, syncs the preserved directory, then
 syncs the parent directory before dropping retired IDs from the pointer.
 If pruning stops or a directory is busy, stop any remaining readers and
 retry.
