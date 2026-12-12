@@ -27,6 +27,7 @@ body: |-
       | Sparse `ErrorReason` and `ReadinessCause` | 1–58 and 1–20 respectively, with zero reserved for unspecified values |
       | Protobuf `ReadinessDependency.input` | `ReadinessDependency.dependency` |
       | `wallet.address.transparent_balances_v1`, `wallet.address.transparent_batch_unspent_outputs_v1` | `wallet.transparent.address_balance_v1`, `wallet.transparent.batch_unspent_outputs_v1` |
+      | `wallet.address.transparent_unspent_output_tx_index_v1`, `Capability::TransparentUnspentOutputTxIndex`, `TransparentUnspentOutput.tx_index_in_block` | `wallet.transparent.unspent_output_transaction_index_v1`, `Capability::TransparentUnspentOutputTransactionIndex`, `TransparentUnspentOutput.transaction_index` |
       | `wallet.address.transparent_unspent_outputs_v1`, `wallet.address.transparent_history_v1`, `wallet.read.transparent_outpoint_spend_status_v1` | `wallet.transparent.unspent_outputs_v1`, `wallet.transparent.history_v1`, `wallet.transparent.outpoint_spend_status_v1` |
       | `wallet.snapshot.mempool_v1`, `wallet.events.mempool_v1`, `wallet.events.chain_v1` | `wallet.mempool.snapshot_v1`, `wallet.mempool.events_v1`, `wallet.chain.events_v1` |
       | `explorer.search_v1`, `explorer.server_info_v1` | `explorer.query.search_v1`, `explorer.query.server_info_v1` |

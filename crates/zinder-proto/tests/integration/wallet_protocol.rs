@@ -1130,15 +1130,71 @@ fn transparent_unspent_outputs_chunk_item_round_trips_through_prost() -> eyre::R
                 value_zat: 5000,
                 block_height: 41,
                 block_hash: "44".repeat(32),
+                transaction_index: Some(3),
             },
         )),
     };
     let decoded = round_trip(&item)?;
-    assert!(matches!(
-        decoded.body,
-        Some(wallet::transparent_unspent_outputs_chunk::Body::Item(output))
-            if output.value_zat == 5000 && output.block_height == 41
-    ));
+    assert_eq!(decoded, item);
+    Ok(())
+}
+
+/// Coinbase position zero and an unreported position have distinct encodings.
+#[test]
+fn transparent_unspent_output_transaction_index_keeps_presence() -> eyre::Result<()> {
+    let output = |transaction_index| wallet::TransparentUnspentOutput {
+        lock_hash: vec![0xAB; 32],
+        lock: Some(wallet::transparent_unspent_output::Lock::ScriptPubKey(
+            vec![0x76, 0xa9],
+        )),
+        outpoint: Some(wallet::OutPoint {
+            transaction_id: "33".repeat(32),
+            output_index: 0,
+        }),
+        value_zat: 625_000_000,
+        block_height: 41,
+        block_hash: "44".repeat(32),
+        transaction_index,
+    };
+    for transaction_index in [Some(0), Some(7), None] {
+        let decoded = round_trip(&output(transaction_index))?;
+        assert_eq!(decoded.transaction_index, transaction_index);
+    }
+
+    let coinbase = output(Some(0)).encode_to_vec();
+    let absent = output(None).encode_to_vec();
+    assert_eq!(
+        coinbase.len(),
+        absent.len() + 2,
+        "an explicit position 0 is encoded as field 8, not dropped as a default"
+    );
+    Ok(())
+}
+
+/// The shared lock codec carries `transaction_index` for script and
+/// post-quantum outputs alike, and keeps an absent position absent.
+#[test]
+fn transparent_unspent_output_codec_carries_transaction_index_for_every_lock() -> eyre::Result<()> {
+    for lock in [
+        TransparentLock::script(vec![0x76, 0xa9]),
+        TransparentLock::PostQuantum {
+            format: 0,
+            scheme: 1,
+            commitment: [0x5c; 32],
+        },
+    ] {
+        for transaction_index in [Some(0), Some(7), None] {
+            let output = TransparentUnspentOutput {
+                transaction_index,
+                ..unspent_output_with_lock(lock.clone())
+            };
+            let message = round_trip(&transparent_unspent_output_message(&output))?;
+            assert_eq!(message.transaction_index, transaction_index);
+            let decoded = transparent_unspent_output_from_message(message)?;
+            assert_eq!(decoded.transaction_index, transaction_index);
+            assert_eq!(decoded, output);
+        }
+    }
     Ok(())
 }
 

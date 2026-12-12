@@ -280,11 +280,19 @@ async fn annotate_summaries_at_epoch(
     summaries: &mut [BlockSummary],
 ) -> Result<(), Status> {
     let epoch_tip = epoch_tip_block(chain_epoch)?;
-    let mut epoch_blocks = WalletEpochBlocks {
-        wallet_client,
-        chain_epoch,
-    };
-    let on_epoch = rows_on_epoch(summaries, epoch_tip, &mut epoch_blocks).await?;
+    let mut epoch_blocks = WalletEpochBlocks::new(wallet_client, chain_epoch);
+    annotate_summaries(summaries, epoch_tip, &mut epoch_blocks).await
+}
+
+/// Sets `confirmations` and `is_canonical` on height-ascending `summaries`
+/// from whether each row's block is the block `epoch_blocks` reports at that
+/// height on the chain ending at `epoch_tip`.
+pub(super) async fn annotate_summaries(
+    summaries: &mut [BlockSummary],
+    epoch_tip: BlockId,
+    epoch_blocks: &mut impl EpochBlocks,
+) -> Result<(), Status> {
+    let on_epoch = rows_on_epoch(summaries, epoch_tip, epoch_blocks).await?;
     for (summary, on_epoch) in summaries.iter_mut().zip(on_epoch) {
         annotate_epoch_fields(summary, epoch_tip.height.value(), on_epoch);
     }
@@ -293,14 +301,27 @@ async fn annotate_summaries_at_epoch(
 
 /// The epoch's block at a height, which the annotation asks for only about
 /// rows that local hash links leave undecided.
-trait EpochBlocks {
+pub(super) trait EpochBlocks {
     async fn at_height(&mut self, height: u32) -> Result<BlockId, Status>;
 }
 
 /// [`EpochBlocks`] answered by `WalletQuery.BlockIdBySelector`.
-struct WalletEpochBlocks<'a> {
+pub(super) struct WalletEpochBlocks<'a> {
     wallet_client: &'a mut WalletQueryClient<AuthenticatedChannel>,
     chain_epoch: &'a chain::ChainEpoch,
+}
+
+impl<'a> WalletEpochBlocks<'a> {
+    /// Answers with `chain_epoch`'s blocks through `wallet_client`.
+    pub(super) const fn new(
+        wallet_client: &'a mut WalletQueryClient<AuthenticatedChannel>,
+        chain_epoch: &'a chain::ChainEpoch,
+    ) -> Self {
+        Self {
+            wallet_client,
+            chain_epoch,
+        }
+    }
 }
 
 impl EpochBlocks for WalletEpochBlocks<'_> {
@@ -457,7 +478,7 @@ fn summary_parent_block_id(summary: &BlockSummary) -> Result<Option<BlockId>, St
     Ok(Some(BlockId::new(BlockHeight::new(parent_height), hash)))
 }
 
-fn epoch_tip_block(chain_epoch: &chain::ChainEpoch) -> Result<BlockId, Status> {
+pub(super) fn epoch_tip_block(chain_epoch: &chain::ChainEpoch) -> Result<BlockId, Status> {
     let visible_tip = chain_epoch.visible_tip.as_ref().ok_or_else(|| {
         ExplorerError::internal("VisibleTipBlockResponse chain epoch visible_tip missing")
     })?;

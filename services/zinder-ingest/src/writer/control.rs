@@ -9,9 +9,12 @@ use std::{
     fs,
     num::NonZeroU32,
     path::{Path, PathBuf},
+    sync::{Arc, Weak},
     time::Duration,
 };
 
+use futures_util::future::{BoxFuture, FutureExt as _, Shared};
+use parking_lot::Mutex;
 use sha2::{Digest, Sha256};
 use tokio::sync::{mpsc, oneshot};
 use tonic::{Request, Response, Status, service::interceptor::InterceptedService};
@@ -362,6 +365,62 @@ struct CanonicalPhysicalCheckpoint {
 pub struct CanonicalControlHandle {
     store_damage: CanonicalStoreDamageSignal,
     sender: mpsc::Sender<CanonicalControlCommand>,
+    queued_reads: Arc<QueuedReads>,
+}
+
+/// The argument-free reads whose callers share one queued command.
+#[derive(Default)]
+struct QueuedReads {
+    writer_status: SharedRead<WriterStatusResponse>,
+    chain_epoch: SharedRead<CanonicalWriterSnapshot>,
+}
+
+/// The one read of a kind that is queued and not yet answered, if any.
+///
+/// Probes such as `WriterStatus` are polled on a timer. A caller that stops
+/// waiting cannot take its command back out of the queue, so while the
+/// follower does not service the queue, as during store admission, each
+/// timed-out probe would keep one slot until the queue is full. Callers of
+/// one argument-free read kind therefore join the read already queued
+/// instead of queueing another, and that kind holds at most one slot.
+type SharedRead<ResponseMessage> = Mutex<Option<QueuedRead<ResponseMessage>>>;
+
+/// One queued read that callers of its kind share.
+struct QueuedRead<ResponseMessage> {
+    /// Queue admission of the command, which every caller waits for.
+    admission: Shared<BoxFuture<'static, Result<(), Status>>>,
+    /// The follower's reply, shared by every caller.
+    reply: Shared<BoxFuture<'static, Result<ResponseMessage, Status>>>,
+    joinable: Weak<()>,
+}
+
+/// A probe reply that closes the group of waiters before the owner reads the store.
+pub struct CanonicalProbeReply<T> {
+    // Cancellation must seal the group before dropping the sender wakes waiters.
+    joinable: Arc<()>,
+    sender: oneshot::Sender<Result<T, Status>>,
+}
+
+impl<T> From<oneshot::Sender<Result<T, Status>>> for CanonicalProbeReply<T> {
+    fn from(sender: oneshot::Sender<Result<T, Status>>) -> Self {
+        Self {
+            sender,
+            joinable: Arc::new(()),
+        }
+    }
+}
+
+impl<T> CanonicalProbeReply<T> {
+    /// Seal the group before sampling. Dropping an unanswered command also seals it.
+    #[must_use]
+    pub fn seal(self) -> oneshot::Sender<Result<T, Status>> {
+        drop(self.joinable);
+        self.sender
+    }
+}
+
+fn owner_stopped_before_replying() -> Status {
+    canonical_owner_unavailable("canonical writer stopped before replying")
 }
 
 impl CanonicalControlHandle {
@@ -371,9 +430,15 @@ impl CanonicalControlHandle {
     }
 
     /// Enqueues a status read against the follower's current primary handle.
+    ///
+    /// A caller joins a status read the follower has not started yet
+    /// instead of queueing another. The follower answers that read after the
+    /// caller started, so the answer is as fresh as one to a read of its own.
     pub async fn writer_status(&self) -> Result<WriterStatusResponse, Status> {
         let mut status = self
-            .request(|reply| CanonicalControlCommand::WriterStatus { reply })
+            .coalesced_read(&self.queued_reads.writer_status, |reply| {
+                CanonicalControlCommand::WriterStatus { reply }
+            })
             .await?;
         // Damage reported before the owner answered must be visible to readers.
         status.canonical_store_damaged = self
@@ -384,9 +449,13 @@ impl CanonicalControlHandle {
     }
 
     /// Reads the exact current epoch from the follower-owned primary.
+    ///
+    /// Joins a queued epoch read like [`Self::writer_status`].
     pub(crate) async fn chain_epoch(&self) -> Result<CanonicalWriterSnapshot, Status> {
-        self.request(|reply| CanonicalControlCommand::ChainEpoch { reply })
-            .await
+        self.coalesced_read(&self.queued_reads.chain_epoch, |reply| {
+            CanonicalControlCommand::ChainEpoch { reply }
+        })
+        .await
     }
 
     /// Reads a bounded retained-event page with every event's exact epoch.
@@ -577,20 +646,92 @@ impl CanonicalControlHandle {
         ) -> CanonicalControlCommand,
     ) -> Result<ResponseMessage, Status> {
         let (reply, response) = oneshot::channel();
-        tokio::time::timeout(
-            CANONICAL_CONTROL_SEND_TIMEOUT,
-            self.sender.send(make_command(reply)),
+        enqueue_command(&self.sender, make_command(reply)).await?;
+        await_reply(
+            response
+                .map(|outcome| outcome.unwrap_or_else(|_| Err(owner_stopped_before_replying()))),
         )
         .await
-        .map_err(|_| Status::resource_exhausted("canonical writer command queue is full"))?
-        .map_err(|_| canonical_owner_unavailable("canonical writer is unavailable"))?;
-        tokio::time::timeout(CANONICAL_CONTROL_REPLY_TIMEOUT, response)
-            .await
-            .map_err(|_| {
-                canonical_owner_unavailable("canonical writer did not service the request")
-            })?
-            .map_err(|_| canonical_owner_unavailable("canonical writer stopped before replying"))?
     }
+
+    /// Joins the read of this kind that is still queued, or queues one.
+    ///
+    /// The owner seals the group before sampling. Each caller waits for
+    /// queue admission and then bounds its own wait for the reply.
+    async fn coalesced_read<ResponseMessage>(
+        &self,
+        slot: &SharedRead<ResponseMessage>,
+        make_command: fn(CanonicalProbeReply<ResponseMessage>) -> CanonicalControlCommand,
+    ) -> Result<ResponseMessage, Status>
+    where
+        ResponseMessage: Clone + Send + Sync + 'static,
+    {
+        let (admission, reply) = {
+            let mut slot = slot.lock();
+            match slot.as_ref() {
+                Some(queued) if queued.joinable.upgrade().is_some() => {
+                    (queued.admission.clone(), queued.reply.clone())
+                }
+                _ => {
+                    let queued = self.queue_shared_read(make_command);
+                    let joined = (queued.admission.clone(), queued.reply.clone());
+                    *slot = Some(queued);
+                    joined
+                }
+            }
+        };
+        admission.await?;
+        await_reply(reply).await
+    }
+
+    fn queue_shared_read<ResponseMessage>(
+        &self,
+        make_command: fn(CanonicalProbeReply<ResponseMessage>) -> CanonicalControlCommand,
+    ) -> QueuedRead<ResponseMessage>
+    where
+        ResponseMessage: Clone + Send + Sync + 'static,
+    {
+        let (reply, response) = oneshot::channel();
+        let sender = self.sender.clone();
+        let reply = CanonicalProbeReply::from(reply);
+        let joinable = Arc::downgrade(&reply.joinable);
+        let command = make_command(reply);
+        let admission = async move { enqueue_command(&sender, command).await }
+            .boxed()
+            .shared();
+        let reply = response
+            .map(|outcome| outcome.unwrap_or_else(|_| Err(owner_stopped_before_replying())))
+            .boxed()
+            .shared();
+        QueuedRead {
+            admission,
+            reply,
+            joinable,
+        }
+    }
+}
+
+/// Queues `command`, waiting at most [`CANONICAL_CONTROL_SEND_TIMEOUT`] for
+/// room. A command that does not enter the queue is dropped with its reply
+/// sender.
+async fn enqueue_command(
+    sender: &mpsc::Sender<CanonicalControlCommand>,
+    command: CanonicalControlCommand,
+) -> Result<(), Status> {
+    tokio::time::timeout(CANONICAL_CONTROL_SEND_TIMEOUT, sender.send(command))
+        .await
+        .map_err(|_| Status::resource_exhausted("canonical writer command queue is full"))?
+        .map_err(|_| canonical_owner_unavailable("canonical writer is unavailable"))
+}
+
+/// Bounds one caller's wait, which starts once its command is queued, for
+/// the command's reply.
+async fn await_reply<ResponseMessage>(
+    reply: impl Future<Output = Result<ResponseMessage, Status>>,
+) -> Result<ResponseMessage, Status> {
+    tokio::time::timeout(CANONICAL_CONTROL_REPLY_TIMEOUT, reply)
+        .await
+        .map_err(|_| canonical_owner_unavailable("canonical writer did not service the request"))?
 }
 
 /// Refusal for a request the owner of the canonical primary did not service.
@@ -614,6 +755,7 @@ pub fn canonical_control_channel() -> (
         CanonicalControlHandle {
             sender,
             store_damage: CanonicalStoreDamageSignal::default(),
+            queued_reads: Arc::default(),
         },
         receiver,
     )
@@ -628,12 +770,12 @@ pub enum CanonicalControlCommand {
     /// Return the current authenticated writer fence and retained floor.
     WriterStatus {
         /// One-shot response delivered by the primary-owning follower.
-        reply: oneshot::Sender<Result<WriterStatusResponse, Status>>,
+        reply: CanonicalProbeReply<WriterStatusResponse>,
     },
     /// Read the exact current epoch without exposing the primary handle.
     ChainEpoch {
         /// One-shot response delivered by the primary-owning follower.
-        reply: oneshot::Sender<Result<CanonicalWriterSnapshot, Status>>,
+        reply: CanonicalProbeReply<CanonicalWriterSnapshot>,
     },
     /// Read retained public chain-event data with exact historical epochs.
     IngestEventPage {
@@ -912,10 +1054,10 @@ pub(crate) fn answer_canonical_control_read(
 ) -> CanonicalControlRead {
     match command {
         CanonicalControlCommand::WriterStatus { reply } => {
-            send_control_response(reply, writer_status_response(store, status_context));
+            send_control_response(reply.seal(), writer_status_response(store, status_context));
         }
         CanonicalControlCommand::ChainEpoch { reply } => {
-            send_control_response(reply, chain_epoch_response(store));
+            send_control_response(reply.seal(), chain_epoch_response(store));
         }
         CanonicalControlCommand::IngestEventPage {
             from_cursor,
@@ -1017,7 +1159,7 @@ pub(crate) fn apply_parked_canonical_control_command(
     match command {
         CanonicalControlCommand::WriterStatus { reply } => {
             send_control_response(
-                reply,
+                reply.seal(),
                 writer_status_response(
                     store,
                     WriterStatusContext {
@@ -1847,6 +1989,288 @@ pub(crate) mod test_support {
         });
         assert_eq!(storage_unavailable(stalled.chain_epoch().await), expected);
         stalled_owner.abort();
+        Ok(())
+    }
+
+    /// Status probes that time out while the owner does not service its
+    /// queue, as during store admission, hold one queue slot between them
+    /// instead of one each, so the queue never fills with abandoned probes.
+    #[tokio::test(start_paused = true)]
+    async fn abandoned_status_probes_hold_one_queue_slot() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let (handle, mut commands) = canonical_control_channel();
+        let probe_timeout = Duration::from_secs(30);
+        for _ in 0..(2 * CANONICAL_CONTROL_COMMAND_CAPACITY) {
+            assert!(
+                tokio::time::timeout(probe_timeout, handle.writer_status())
+                    .await
+                    .is_err(),
+                "an owner that does not drain answered"
+            );
+            assert!(
+                tokio::time::timeout(probe_timeout, handle.chain_epoch())
+                    .await
+                    .is_err(),
+                "an owner that does not drain answered"
+            );
+        }
+        assert_eq!(commands.len(), 2);
+
+        // A caller that is still waiting receives the answer to the one
+        // queued probe once the owner services it.
+        let waiting = tokio::spawn({
+            let handle = handle.clone();
+            async move { handle.writer_status().await }
+        });
+        tokio::task::yield_now().await;
+        assert_eq!(commands.len(), 2);
+        let mut answered = 0;
+        while let Ok(command) = commands.try_recv() {
+            if let CanonicalControlCommand::WriterStatus { reply } = command {
+                reply
+                    .seal()
+                    .send(Ok(WriterStatusResponse {
+                        network_name: "first".to_owned(),
+                        ..WriterStatusResponse::default()
+                    }))
+                    .map_err(|_| "status caller left")?;
+                answered += 1;
+            } else if !matches!(command, CanonicalControlCommand::ChainEpoch { .. }) {
+                return Err("unexpected command".into());
+            }
+        }
+        assert_eq!(answered, 1);
+        assert_eq!(waiting.await??.network_name, "first");
+
+        // An answered probe is never handed to a later caller: the next probe
+        // queues a read of its own.
+        let next = tokio::spawn({
+            let handle = handle.clone();
+            async move { handle.writer_status().await }
+        });
+        let Some(CanonicalControlCommand::WriterStatus { reply }) = commands.recv().await else {
+            return Err("expected a fresh status read".into());
+        };
+        reply
+            .seal()
+            .send(Ok(WriterStatusResponse {
+                network_name: "second".to_owned(),
+                ..WriterStatusResponse::default()
+            }))
+            .map_err(|_| "status caller left")?;
+        assert_eq!(next.await??.network_name, "second");
+        Ok(())
+    }
+
+    // Regression: a caller joined a shared read whose answer another waiter
+    // had already received but not yet published, so it got an epoch or
+    // status from before its call. Each answer here carries its order, and
+    // no caller may receive an answer the owner sent before the call.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_status_read_never_returns_an_answer_sent_before_the_call()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        let (handle, mut commands) = canonical_control_channel();
+        let last_sent = Arc::new(AtomicU64::new(0));
+        let owner = tokio::spawn({
+            let last_sent = Arc::clone(&last_sent);
+            async move {
+                let mut answer = 0_u64;
+                while let Some(command) = commands.recv().await {
+                    let CanonicalControlCommand::WriterStatus { reply } = command else {
+                        continue;
+                    };
+                    answer += 1;
+                    let _ = reply.seal().send(Ok(WriterStatusResponse {
+                        network_name: answer.to_string(),
+                        ..WriterStatusResponse::default()
+                    }));
+                    last_sent.store(answer, Ordering::SeqCst);
+                }
+            }
+        });
+        let callers = (0..8)
+            .map(|_| {
+                let handle = handle.clone();
+                let last_sent = Arc::clone(&last_sent);
+                tokio::spawn(async move {
+                    for _ in 0..2_000 {
+                        let floor = last_sent.load(Ordering::SeqCst);
+                        let status = handle
+                            .writer_status()
+                            .await
+                            .map_err(|status| status.to_string())?;
+                        let answer = status
+                            .network_name
+                            .parse::<u64>()
+                            .map_err(|error| error.to_string())?;
+                        if answer <= floor {
+                            return Err(format!(
+                                "answer {answer} was sent before the call, after answer {floor}"
+                            ));
+                        }
+                    }
+                    Ok::<(), String>(())
+                })
+            })
+            .collect::<Vec<_>>();
+        for caller in callers {
+            caller.await??;
+        }
+        owner.abort();
+        Ok(())
+    }
+
+    // Regression: the reply timeout started before queue admission, so a
+    // command that waited for room and then for a reply within both
+    // timeouts failed.
+    #[tokio::test(start_paused = true)]
+    async fn queue_admission_does_not_shorten_the_reply_timeout()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (handle, mut commands) = canonical_control_channel();
+        for _ in 0..CANONICAL_CONTROL_COMMAND_CAPACITY {
+            let (reply, _response) = oneshot::channel();
+            handle
+                .sender
+                .try_send(CanonicalControlCommand::ChainEpoch {
+                    reply: reply.into(),
+                })
+                .map_err(|_| "the queue filled early")?;
+        }
+        let start = tokio::time::Instant::now();
+        let lease = handle.acquire_projection_build_lease(CanonicalProjectionBuildLease::default());
+        let status = handle.writer_status();
+        tokio::pin!(lease, status);
+        assert!(futures_util::poll!(&mut lease).is_pending());
+        assert!(futures_util::poll!(&mut status).is_pending());
+
+        // Two queued commands leave after 1.5 s, making room for both.
+        tokio::time::advance(Duration::from_millis(1_500)).await;
+        for _ in 0..2 {
+            commands.recv().await.ok_or("the queue closed")?;
+        }
+        assert!(futures_util::poll!(&mut lease).is_pending());
+        assert!(futures_util::poll!(&mut status).is_pending());
+        assert_eq!(commands.len(), CANONICAL_CONTROL_COMMAND_CAPACITY);
+
+        tokio::time::advance(Duration::from_secs(59)).await;
+        assert!(
+            futures_util::poll!(&mut lease).is_pending(),
+            "the reply wait started before queue admission"
+        );
+        assert!(
+            futures_util::poll!(&mut status).is_pending(),
+            "the reply wait started before queue admission"
+        );
+        let (lease, status) = tokio::join!(lease, status);
+        assert_eq!(start.elapsed(), Duration::from_millis(61_500));
+        for status in [lease.err(), status.err()] {
+            assert_eq!(
+                status.ok_or("stalled owner answered")?.code(),
+                tonic::Code::Unavailable
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn probes_after_sampling_queue_fresh_reads_before_the_first_reply()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (handle, mut commands) = canonical_control_channel();
+        let first = handle.writer_status();
+        let epoch = handle.chain_epoch();
+        tokio::pin!(first, epoch);
+        assert!(futures_util::poll!(&mut first).is_pending());
+        assert!(futures_util::poll!(&mut epoch).is_pending());
+        let CanonicalControlCommand::WriterStatus { reply } = commands.try_recv()? else {
+            return Err("expected status".into());
+        };
+        let status_reply = reply.seal();
+        let CanonicalControlCommand::ChainEpoch { reply } = commands.try_recv()? else {
+            return Err("expected epoch".into());
+        };
+        let epoch_reply = reply.seal();
+        let late = handle.writer_status();
+        let late_epoch = handle.chain_epoch();
+        tokio::pin!(late, late_epoch);
+        assert!(futures_util::poll!(&mut late).is_pending());
+        assert!(futures_util::poll!(&mut late_epoch).is_pending());
+        let CanonicalControlCommand::WriterStatus { reply } = commands.try_recv()? else {
+            return Err("expected fresh status".into());
+        };
+        let _ = reply.seal().send(Ok(WriterStatusResponse::default()));
+        let CanonicalControlCommand::ChainEpoch { reply } = commands.try_recv()? else {
+            return Err("expected fresh epoch".into());
+        };
+        let _ = reply.seal().send(Err(Status::unavailable("new epoch")));
+        let _ = status_reply.send(Err(Status::unavailable("old status")));
+        let _ = epoch_reply.send(Err(Status::unavailable("old epoch")));
+        assert_eq!(
+            first.await.err().ok_or("missing error")?.message(),
+            "old status"
+        );
+        assert_eq!(
+            epoch.await.err().ok_or("missing error")?.message(),
+            "old epoch"
+        );
+        late.await?;
+        assert_eq!(
+            late_epoch.await.err().ok_or("missing error")?.message(),
+            "new epoch"
+        );
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn dropping_queued_probes_allows_new_waiters_before_cancellation_is_observed()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (handle, mut commands) = canonical_control_channel();
+        let status = handle.writer_status();
+        let epoch = handle.chain_epoch();
+        tokio::pin!(status, epoch);
+        assert!(futures_util::poll!(&mut status).is_pending());
+        assert!(futures_util::poll!(&mut epoch).is_pending());
+        drop(commands.try_recv()?);
+        drop(commands.try_recv()?);
+        let fresh = handle.writer_status();
+        let fresh_epoch = handle.chain_epoch();
+        tokio::pin!(fresh, fresh_epoch);
+        assert!(futures_util::poll!(&mut fresh).is_pending());
+        assert!(futures_util::poll!(&mut fresh_epoch).is_pending());
+        assert_eq!(commands.len(), 2);
+        assert_eq!(
+            status.await.err().ok_or("missing refusal")?.code(),
+            tonic::Code::Unavailable
+        );
+        assert_eq!(
+            epoch.await.err().ok_or("missing refusal")?.code(),
+            tonic::Code::Unavailable
+        );
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn queue_admission_does_not_consume_the_reply_budget()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (handle, mut commands) = canonical_control_channel();
+        let reserved = handle
+            .sender
+            .reserve_many(CANONICAL_CONTROL_COMMAND_CAPACITY)
+            .await?;
+        let read = handle.event_page(CanonicalEventPageRequest::default());
+        tokio::pin!(read);
+        assert!(futures_util::poll!(&mut read).is_pending());
+        tokio::time::advance(Duration::from_millis(1500)).await;
+        drop(reserved);
+        assert!(futures_util::poll!(&mut read).is_pending());
+        let CanonicalControlCommand::EventPage { reply, .. } = commands.try_recv()? else {
+            return Err("expected event page".into());
+        };
+        tokio::time::advance(Duration::from_secs(59)).await;
+        assert!(futures_util::poll!(&mut read).is_pending());
+        let _ = reply.send(Ok(CanonicalEventPageResponse::default()));
+        read.await?;
         Ok(())
     }
 

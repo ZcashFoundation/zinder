@@ -55,6 +55,7 @@ mod browser_transport;
 mod canonical_fence_attestation;
 mod canonical_writer_fence;
 mod canonical_writer_status;
+mod chain_event_wake;
 mod chain_tip_visibility;
 mod composed_readiness;
 mod config;
@@ -100,6 +101,7 @@ pub use canonical_fence_attestation::{
 };
 pub use canonical_writer_fence::canonical_writer_fence_message;
 pub use canonical_writer_status::CanonicalWriterStatusClient;
+pub use chain_event_wake::ChainEventWake;
 pub use chain_tip_visibility::{ChainTipVisibilityObserver, ChainTipVisibilityStage};
 pub use composed_readiness::{
     ComposedReadiness, ReadinessInput, WALLET_UPGRADE_HOLD_POLL_INTERVAL,

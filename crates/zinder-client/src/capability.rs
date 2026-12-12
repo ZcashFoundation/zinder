@@ -15,7 +15,7 @@ use zinder_proto::capabilities::{
     WALLET_READ_VISIBLE_TIP_PIN_V1, WALLET_READ_WIDE_COMPACT_BLOCK_RANGE_V1,
     WALLET_TRANSPARENT_ADDRESS_BALANCE_V1, WALLET_TRANSPARENT_BATCH_UNSPENT_OUTPUTS_V1,
     WALLET_TRANSPARENT_HISTORY_V1, WALLET_TRANSPARENT_OUTPOINT_SPEND_STATUS_V1,
-    WALLET_TRANSPARENT_UNSPENT_OUTPUTS_V1,
+    WALLET_TRANSPARENT_UNSPENT_OUTPUT_TRANSACTION_INDEX_V1, WALLET_TRANSPARENT_UNSPENT_OUTPUTS_V1,
 };
 
 /// A wallet-plane capability advertised by a Zinder endpoint.
@@ -63,6 +63,10 @@ pub enum Capability {
     TransactionBytes,
     /// Transparent unspent outputs for one address.
     TransparentAddressUnspentOutputs,
+    /// Position of the creating transaction inside its block on every
+    /// transparent unspent output, which tells a coinbase output (position 0)
+    /// from any other.
+    TransparentUnspentOutputTransactionIndex,
     /// Ascending transparent-address transaction history.
     TransparentAddressHistory,
     /// Unspent, spent, or not-found status of transparent outpoints.
@@ -119,6 +123,9 @@ impl Capability {
             Self::Transaction => WALLET_READ_TRANSACTION_BY_ID_V1,
             Self::TransactionBytes => WALLET_READ_TRANSACTION_BYTES_V1,
             Self::TransparentAddressUnspentOutputs => WALLET_TRANSPARENT_UNSPENT_OUTPUTS_V1,
+            Self::TransparentUnspentOutputTransactionIndex => {
+                WALLET_TRANSPARENT_UNSPENT_OUTPUT_TRANSACTION_INDEX_V1
+            }
             Self::TransparentAddressHistory => WALLET_TRANSPARENT_HISTORY_V1,
             Self::TransparentOutpointSpendStatus => WALLET_TRANSPARENT_OUTPOINT_SPEND_STATUS_V1,
             Self::ChainEvents => WALLET_CHAIN_EVENTS_V1,
@@ -157,6 +164,9 @@ impl Capability {
             WALLET_READ_TRANSACTION_BY_ID_V1 => Self::Transaction,
             WALLET_READ_TRANSACTION_BYTES_V1 => Self::TransactionBytes,
             WALLET_TRANSPARENT_UNSPENT_OUTPUTS_V1 => Self::TransparentAddressUnspentOutputs,
+            WALLET_TRANSPARENT_UNSPENT_OUTPUT_TRANSACTION_INDEX_V1 => {
+                Self::TransparentUnspentOutputTransactionIndex
+            }
             WALLET_TRANSPARENT_HISTORY_V1 => Self::TransparentAddressHistory,
             WALLET_TRANSPARENT_OUTPOINT_SPEND_STATUS_V1 => Self::TransparentOutpointSpendStatus,
             WALLET_CHAIN_EVENTS_V1 => Self::ChainEvents,

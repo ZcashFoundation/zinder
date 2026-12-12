@@ -100,11 +100,10 @@ async fn expired_writer_cursors_recover_with_a_fresh_wallet_snapshot() -> TestRe
         .as_bytes()
         .to_vec();
 
-    fixture
-        .with_wallet(restored, Vec::new(), async |client| {
-            assert_wallet_recovery(client, event_cursor, page_cursor, &expected_anchor).await
-        })
-        .await
+    Box::pin(fixture.with_wallet(restored, Vec::new(), async |client| {
+        assert_wallet_recovery(client, event_cursor, page_cursor, &expected_anchor).await
+    }))
+    .await
 }
 
 async fn read_wallet_cursors(

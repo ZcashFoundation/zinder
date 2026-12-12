@@ -291,3 +291,57 @@ fn ready_and_checkpoint_admission_refuse_a_tampered_segment_of_every_format() ->
     }
     Ok(())
 }
+
+/// READY admission records the segments it verified, and a later admission
+/// still refuses a segment rewritten in place after that record.
+#[cfg(unix)]
+#[test]
+fn ready_admission_records_its_segment_verification_and_refuses_a_later_rewrite() -> TestResult {
+    use std::os::unix::fs::FileExt as _;
+
+    let temporary = TempDir::new()?;
+    let store_path = temporary.path().join("canonical");
+    drop(published_sealed_store(&store_path)?);
+    // A file sealed with fs-verity cannot be opened for writing, so each
+    // segment becomes an identical plain file before the record stamps it.
+    for (kind, _) in SEGMENT_FORMATS {
+        let segment = sealed_segment_file(&store_path, kind)?;
+        replace_file(&segment, &fs::read(&segment)?)?;
+    }
+    let record = store_path.join(
+        crate::canonical_store::settled_segments::verification_record::SEGMENT_VERIFICATION_RECORD_FILE_NAME,
+    );
+
+    let capture = zinder_testkit::LogCapture::install_for_target("zinder::store");
+    drop(open_ready_sealed_store(&store_path)??);
+    assert!(
+        record.is_file(),
+        "READY admission wrote no verification record"
+    );
+    assert!(capture.any(|event| {
+        event.field("event") == Some("settled_segment_admission_verified")
+            && event.field("strides") == Some("1")
+    }));
+    drop(capture);
+
+    for (kind, format_prefix) in SEGMENT_FORMATS {
+        // Leave the coarse filesystem clock time to move past the last write.
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        let segment = sealed_segment_file(&store_path, kind)?;
+        let original = fs::read(&segment)?;
+        let index = FlippedByte::Middle.index(kind, &original)?;
+        let file = fs::OpenOptions::new().write(true).open(&segment)?;
+        let byte = original.get(index).ok_or("segment file is empty")? ^ 0xff;
+        file.write_all_at(&[byte], u64::try_from(index)?)?;
+        file.sync_all()?;
+        assert_segment_refusal(
+            open_ready_sealed_store(&store_path)?,
+            &format!("READY admission of a {kind:?} segment rewritten in place"),
+            (format_prefix, FlippedByte::Middle.refusal_fragment()),
+        )?;
+        file.write_all_at(&original[index..=index], u64::try_from(index)?)?;
+        file.sync_all()?;
+        drop(open_ready_sealed_store(&store_path)??);
+    }
+    Ok(())
+}

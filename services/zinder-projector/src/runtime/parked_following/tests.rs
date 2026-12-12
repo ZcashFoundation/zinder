@@ -987,6 +987,69 @@ fn the_projector_adopts_the_schedule_from_canonical_ready_publication() -> TestR
     Ok(())
 }
 
+/// A fresh build that spills every sorter logs each sorter's peak
+/// temporary-run bytes, and their sum, once on its completion event.
+#[tokio::test]
+async fn construction_logs_each_sorters_peak_temporary_file_bytes() -> TestResult {
+    const SPILLING_SORT_MEMORY_BYTES: u64 = 4 * 1024;
+    let root = TempDir::new()?;
+    let reorg_policy = CanonicalReorgPolicy::new(REORG_WINDOW_BLOCKS)?;
+    let (writer, _) = baseline_writer(&root.path().join("canonical"), reorg_policy)?;
+    let dense_block = dense_canonical_block(2, [0x11; 32], [0x22; 32])?;
+    let dense_block_id = BlockId::new(
+        dense_block.facts.block_header.height,
+        dense_block.facts.block_header.block_hash,
+    );
+    let fence = writer.event_fence();
+    let (_writer, _) = writer.commit_live_append(
+        CanonicalLiveAppend::new(
+            fence,
+            dense_block,
+            Vec::new(),
+            dense_block_id,
+            UnixTimestampMillis::new(2),
+        ),
+        &zinder_testkit::sample_regtest_upgrade_activations(),
+    )?;
+    let mut config = park_config(root.path(), "http://127.0.0.1:1", "127.0.0.1:1".parse()?)?;
+    config.build.max_outpoint_sort_memory_bytes = SPILLING_SORT_MEMORY_BYTES;
+    config.build.max_secondary_sort_memory_bytes_per_sorter = SPILLING_SORT_MEMORY_BYTES;
+    let cancel = CancellationToken::new();
+    let secondary = super::super::open_canonical_secondary(&config, reorg_policy, &cancel)?
+        .ok_or("the open must not report cancellation")?;
+
+    let capture = zinder_testkit::LogCapture::install_for_target("zinder::projector");
+    super::super::construct_wallet(&config, secondary, &cancel)
+        .await?
+        .ok_or("the build must not report cancellation")?;
+    let completions: Vec<_> = capture
+        .events()
+        .into_iter()
+        .filter(|event| event.field("event") == Some("wallet_projection_construction_complete"))
+        .collect();
+    let [completion] = completions.as_slice() else {
+        return Err(format!("expected one completion event, got {completions:?}").into());
+    };
+    let logged_bytes = |field: &str| -> TestResult<u64> {
+        Ok(completion
+            .field(field)
+            .ok_or_else(|| format!("completion event lacks {field}: {completion:?}"))?
+            .parse()?)
+    };
+    let mut sorter_total = 0_u64;
+    for field in [
+        "outpoint_sort_peak_temporary_file_bytes",
+        "address_index_sort_peak_temporary_file_bytes",
+        "address_transaction_sort_peak_temporary_file_bytes",
+    ] {
+        let peak = logged_bytes(field)?;
+        assert!(peak > 0, "{field} must count the runs the sorter spilled");
+        sorter_total = sorter_total.checked_add(peak).ok_or("peak sum overflow")?;
+    }
+    assert_eq!(logged_bytes("peak_temporary_file_bytes")?, sorter_total);
+    Ok(())
+}
+
 async fn bind_loopback() -> Result<Option<tokio::net::TcpListener>, std::io::Error> {
     match tokio::net::TcpListener::bind("127.0.0.1:0").await {
         Ok(listener) => Ok(Some(listener)),

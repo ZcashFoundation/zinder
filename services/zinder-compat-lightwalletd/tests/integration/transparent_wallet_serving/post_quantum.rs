@@ -295,14 +295,6 @@ async fn assert_companion_receiver_refused(
     Ok(())
 }
 
-fn take_pair(store: &mut WalletServingStoreFixture) -> Result<Arc<WalletServingReadPair>> {
-    let (canonical, wallet) = store.take_readers()?;
-    Ok(Arc::new(WalletServingReadPair::new(
-        Arc::new(RocksDbCanonicalReader::new(canonical)?),
-        Arc::new(RocksDbWalletReader::new(wallet)),
-    )?))
-}
-
 async fn assert_unadmitted_index_refused(query: &WalletServingQuery<()>) -> Result<()> {
     let no_index = LightwalletdGrpcAdapter::new(query.clone());
     assert!(

@@ -877,9 +877,20 @@ impl WalletQuery for ScriptedWalletQuery {
 
     async fn block_header_by_selector(
         &self,
-        _request: Request<wallet::BlockSelectorRequest>,
+        request: Request<wallet::BlockSelectorRequest>,
     ) -> Result<Response<wallet::BlockHeaderResponse>, Status> {
-        unused_wallet_method()
+        let block_id = self
+            .block_id_by_selector(request)
+            .await?
+            .into_inner()
+            .block_id;
+        Ok(Response::new(wallet::BlockHeaderResponse {
+            chain_view: None,
+            block_header: Some(wallet::BlockHeader {
+                block_id,
+                ..wallet::BlockHeader::default()
+            }),
+        }))
     }
 
     async fn compact_block(
@@ -1863,6 +1874,8 @@ fn seed_view_block(
             summary: Some(BlockSummary {
                 block_height: height,
                 block_hash: hash.to_owned(),
+                // The block summary consumer always records the parent hash.
+                previous_block_hash: "00".repeat(32),
                 transaction_count: 1,
                 confirmations: 1,
                 is_canonical: true,

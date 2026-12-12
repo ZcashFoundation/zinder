@@ -2260,7 +2260,9 @@ async fn timed_writer_status(
     let asked_at = tokio::time::Instant::now();
     let (reply, response) = oneshot::channel();
     commands
-        .send(CanonicalControlCommand::WriterStatus { reply })
+        .send(CanonicalControlCommand::WriterStatus {
+            reply: reply.into(),
+        })
         .await?;
     let status = tokio::time::timeout(READER_WRITER_STATUS_DEADLINE, response).await???;
     Ok((status, asked_at.elapsed()))
@@ -4582,7 +4584,9 @@ async fn wait_for_confirmed_at_tip_status(
     for _ in 0..10_000 {
         let (reply, outcome) = oneshot::channel();
         command_sender
-            .send(CanonicalControlCommand::WriterStatus { reply })
+            .send(CanonicalControlCommand::WriterStatus {
+                reply: reply.into(),
+            })
             .await?;
         let status = tokio::time::timeout(Duration::from_secs(1), outcome).await???;
         if !status.tip_unconfirmed {
@@ -4706,7 +4710,9 @@ async fn sustained_concurrent_reads_do_not_starve_at_tip_poll_or_shutdown()
         while !reader_stop.load(Ordering::Relaxed) {
             let (reply, outcome) = oneshot::channel();
             if reader_sender
-                .send(CanonicalControlCommand::WriterStatus { reply })
+                .send(CanonicalControlCommand::WriterStatus {
+                    reply: reply.into(),
+                })
                 .await
                 .is_err()
             {

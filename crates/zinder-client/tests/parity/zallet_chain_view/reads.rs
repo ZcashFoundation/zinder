@@ -286,13 +286,16 @@ async fn a_pinned_view_serves_transactions_and_transparent_reads() -> eyre::Resu
     }
     assert_eq!(
         unspent,
-        vec![TransparentUnspentOutput::new(
-            TRANSPARENT_SCRIPT_PUB_KEY.to_vec(),
-            chain.unspent_outpoint(),
-            5_000,
-            funding_block.height,
-            funding_block.hash,
-        )]
+        vec![
+            TransparentUnspentOutput::new(
+                TRANSPARENT_SCRIPT_PUB_KEY.to_vec(),
+                chain.unspent_outpoint(),
+                5_000,
+                funding_block.height,
+                funding_block.hash,
+            )
+            .with_transaction_index(0)
+        ]
     );
 
     assert_eq!(

@@ -155,6 +155,7 @@ fn typed_capability_variants_match_table_strings() {
         Capability::CompactNullifierRange,
         Capability::TransparentAddressBalance,
         Capability::TransparentBatchUnspentOutputs,
+        Capability::TransparentUnspentOutputTransactionIndex,
         Capability::ChainEvents,
         Capability::MempoolSnapshot,
         Capability::MempoolEvents,
@@ -301,6 +302,10 @@ fn typed_chain_index_covers_every_advertised_wallet_capability() {
         (WALLET_MEMPOOL_EVENTS_V1, "ChainIndex::mempool_events"),
         (
             WALLET_TRANSPARENT_UNSPENT_OUTPUTS_V1,
+            "ChainIndex::transparent_address_unspent_outputs",
+        ),
+        (
+            WALLET_TRANSPARENT_UNSPENT_OUTPUT_TRANSACTION_INDEX_V1,
             "ChainIndex::transparent_address_unspent_outputs",
         ),
         (

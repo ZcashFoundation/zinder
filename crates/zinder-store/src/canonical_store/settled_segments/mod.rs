@@ -10,6 +10,7 @@ pub(crate) mod snapshot;
 pub(crate) mod store_access;
 #[cfg(test)]
 mod tests;
+pub(crate) mod verification_record;
 
 pub use sealer::DEFAULT_SETTLED_SEGMENT_BLOCKS;
 
@@ -33,6 +34,11 @@ pub(crate) enum SettledSegmentsError {
     /// Filesystem or directory synchronization failure.
     #[error("settled segments I/O failure: {0}")]
     Io(#[from] io::Error),
+    /// The next admission could reuse the same rolling share.
+    #[error(
+        "stale segment verification record may still be readable after replacement failed ({write}) and removal failed ({remove})"
+    )]
+    StaleVerificationRecord { write: String, remove: String },
     /// Shielded segment writer/reader error.
     #[error("settled shielded segment error: {0}")]
     Shielded(#[from] SettledShieldedSegmentError),

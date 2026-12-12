@@ -3856,3 +3856,420 @@ fn bulk_sealer_propagates_earliest_stride_error_deterministically() -> TestResul
     );
     Ok(())
 }
+
+#[cfg(unix)]
+const RECORD_TEST_DATABASE: &[u8] = b"record-test-database";
+
+#[cfg(unix)]
+fn all_modules() -> SettledSegmentModules {
+    SettledSegmentModules {
+        supplement: true,
+        raw_bodies: true,
+    }
+}
+
+#[cfg(unix)]
+fn admit_primary_segments(
+    root: &Path,
+    entries: &[SettledSegmentIndexEntry],
+) -> Result<super::verification_record::PrimarySegmentAdmission, SettledSegmentsError> {
+    let cache = SettledSegmentReaderCache::with_admitted_corpus(root, entries)?;
+    super::verification_record::verify_primary_segments_into_cache(
+        root,
+        RECORD_TEST_DATABASE,
+        entries,
+        &cache,
+    )
+}
+
+#[cfg(unix)]
+/// Flips one payload byte of the second block in `entry`'s shielded file in
+/// place, away from the boundary blocks admission always reads, and returns
+/// the file's modification time before the write.
+fn flip_interior_shielded_payload_byte(
+    root: &Path,
+    entry: &SettledSegmentIndexEntry,
+) -> Result<std::time::SystemTime, Box<dyn std::error::Error>> {
+    use std::{
+        io::{Seek as _, SeekFrom, Write as _},
+        os::unix::fs::FileExt as _,
+    };
+
+    let path = SettledSegmentFilePaths::for_entry(root, entry)?.shielded;
+    let reader = SettledShieldedSegmentReader::open_file(
+        fs::File::open(&path)?,
+        &entry.shielded_identity,
+        SettledShieldedSegmentOpenOptions::default(),
+    )?;
+    let (rel_offset, _frame_len) = reader.index().row_frame_span(1)?;
+    // Past the 5-byte gRPC frame prefix, inside the block's payload.
+    let offset = reader.index().slab_offset() + u64::from(rel_offset) + 6;
+    drop(reader);
+    let mut file = fs::OpenOptions::new().read(true).write(true).open(&path)?;
+    let modified = file.metadata()?.modified()?;
+    let mut byte = [0_u8; 1];
+    file.read_exact_at(&mut byte, offset)?;
+    byte[0] ^= 0x01;
+    file.seek(SeekFrom::Start(offset))?;
+    file.write_all(&byte)?;
+    file.sync_all()?;
+    Ok(modified)
+}
+
+#[cfg(unix)]
+#[test]
+fn a_reopen_skips_the_payload_stream_of_strides_unchanged_since_a_recorded_verification()
+-> TestResult {
+    let root = TempDir::new()?;
+    let entries = seal_multi_test_strides(root.path(), 3, 4, all_modules())?;
+    assert_eq!(entries.len(), 3);
+
+    let first = admit_primary_segments(root.path(), &entries)?;
+    assert_eq!((first.strides, first.streamed, first.rolling), (3, 3, 0));
+    assert!(
+        root.path()
+            .join(super::verification_record::SEGMENT_VERIFICATION_RECORD_FILE_NAME)
+            .is_file()
+    );
+
+    // Only the rolling share, one stride of three, streams again.
+    let second = admit_primary_segments(root.path(), &entries)?;
+    assert_eq!((second.strides, second.streamed, second.rolling), (3, 1, 1));
+
+    // A record written for another database vouches for nothing.
+    let cache = SettledSegmentReaderCache::with_admitted_corpus(root.path(), &entries)?;
+    let other = super::verification_record::verify_primary_segments_into_cache(
+        root.path(),
+        b"another-database",
+        &entries,
+        &cache,
+    )?;
+    assert_eq!(other.streamed, 3);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn a_segment_rewritten_after_a_recorded_verification_is_streamed_and_refused_on_reopen()
+-> TestResult {
+    let root = TempDir::new()?;
+    let entries = seal_multi_test_strides(root.path(), 3, 4, all_modules())?;
+    let victim = &entries[2];
+    // A file sealed with fs-verity cannot be opened for writing, so the
+    // victim becomes an identical plain file before the record stamps it.
+    strip_verity_by_replace(
+        &SettledSegmentFilePaths::for_entry(root.path(), victim)?.shielded,
+        false,
+    )?;
+    admit_primary_segments(root.path(), &entries)?;
+    admit_primary_segments(root.path(), &entries)?;
+
+    // Leave the coarse filesystem clock time to move past the last write.
+    thread::sleep(Duration::from_millis(50));
+    flip_interior_shielded_payload_byte(root.path(), victim)?;
+
+    let refused = admit_primary_segments(root.path(), &entries);
+    assert!(
+        matches!(refused, Err(SettledSegmentsError::Shielded(_))),
+        "rewritten segment was admitted: {refused:?}"
+    );
+    // A refused admission writes no record, so every reopen streams and refuses.
+    assert!(admit_primary_segments(root.path(), &entries).is_err());
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn damage_that_keeps_the_file_stamp_fails_its_reads_and_the_rolling_reverification() -> TestResult {
+    let root = TempDir::new()?;
+    let entries = seal_multi_test_strides(root.path(), 3, 4, all_modules())?;
+    let victim = &entries[2];
+    let path = SettledSegmentFilePaths::for_entry(root.path(), victim)?.shielded;
+    // A file sealed with fs-verity cannot be opened for writing, so the
+    // victim becomes an identical plain file before the record stamps it.
+    strip_verity_by_replace(&path, false)?;
+    // Admission 1 streams everything and admission 2 rolls stride 0.
+    admit_primary_segments(root.path(), &entries)?;
+    admit_primary_segments(root.path(), &entries)?;
+
+    // Damage that leaves the length, inode, and modification time alone, as
+    // media corruption would.
+    let modified = flip_interior_shielded_payload_byte(root.path(), victim)?;
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&path)?
+        .set_modified(modified)?;
+
+    // Admission 3 rolls stride 1 and skips the damaged stride's payloads, so
+    // it admits the store, but a read of the damaged block fails.
+    let cache = SettledSegmentReaderCache::with_admitted_corpus(root.path(), &entries)?;
+    let third = super::verification_record::verify_primary_segments_into_cache(
+        root.path(),
+        RECORD_TEST_DATABASE,
+        &entries,
+        &cache,
+    )?;
+    assert_eq!((third.streamed, third.rolling), (1, 1));
+    let damaged_height = BlockHeight::new(victim.start_height.value() + 1);
+    let read = cache.get_or_open_shielded(victim)?.read_default_range(
+        BlockHeightRange::inclusive(damaged_height, damaged_height),
+        HeightOrder::Ascending,
+    );
+    assert!(
+        matches!(read, Err(SettledShieldedSegmentError::PayloadIntegrity(_))),
+        "damaged block was served: {read:?}"
+    );
+
+    assert!(matches!(
+        verify_pinned_segments(root.path(), &entries, false),
+        Err(SettledSegmentsError::Shielded(_))
+    ));
+
+    // Admission 4 rolls the damaged stride and refuses the store.
+    let refused = admit_primary_segments(root.path(), &entries);
+    assert!(
+        matches!(refused, Err(SettledSegmentsError::Shielded(_))),
+        "damaged segment was admitted: {refused:?}"
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+fn record_path(root: &Path) -> std::path::PathBuf {
+    root.join(super::verification_record::SEGMENT_VERIFICATION_RECORD_FILE_NAME)
+}
+
+/// A change of a file's mode or owner keeps the recorded verification.
+///
+/// Such a change moves only the inode change time, as a recursive ownership
+/// change on mount does to every file. The record keys on what a block-level
+/// copy of the volume preserves, so it still vouches for the unchanged bytes.
+#[cfg(unix)]
+#[test]
+fn a_metadata_only_change_keeps_the_recorded_verification() -> TestResult {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let root = TempDir::new()?;
+    let entries = seal_multi_test_strides(root.path(), 3, 4, all_modules())?;
+    admit_primary_segments(root.path(), &entries)?;
+    for entry in &entries {
+        let path = SettledSegmentFilePaths::for_entry(root.path(), entry)?.shielded;
+        let mode = fs::metadata(&path)?.permissions().mode();
+        fs::set_permissions(&path, fs::Permissions::from_mode(mode ^ 0o040))?;
+        fs::set_permissions(&path, fs::Permissions::from_mode(mode))?;
+    }
+
+    let reopened = admit_primary_segments(root.path(), &entries)?;
+    assert_eq!(
+        (reopened.strides, reopened.streamed, reopened.rolling),
+        (3, 1, 1)
+    );
+    Ok(())
+}
+
+/// A record with inconsistent admission counters is ignored.
+///
+/// A stride that claims a later admission than the record counts could stay
+/// out of the rolling share indefinitely.
+#[cfg(unix)]
+#[test]
+fn a_record_with_inconsistent_admission_counters_streams_every_stride() -> TestResult {
+    let root = TempDir::new()?;
+    let entries = seal_multi_test_strides(root.path(), 3, 4, all_modules())?;
+    admit_primary_segments(root.path(), &entries)?;
+    admit_primary_segments(root.path(), &entries)?;
+    let path = record_path(root.path());
+
+    let mut record: serde_json::Value = serde_json::from_slice(&fs::read(&path)?)?;
+    let admissions = record["admissions"]
+        .as_u64()
+        .ok_or("record has no admission count")?;
+    record["strides"][2]["verified_in_admission"] = (admissions + 1_000).into();
+    fs::write(&path, serde_json::to_vec(&record)?)?;
+    let future_stride = admit_primary_segments(root.path(), &entries)?;
+    assert_eq!(future_stride.streamed, 3);
+
+    let mut record: serde_json::Value = serde_json::from_slice(&fs::read(&path)?)?;
+    record["admissions"] = u64::MAX.into();
+    fs::write(&path, serde_json::to_vec(&record)?)?;
+    let exhausted = admit_primary_segments(root.path(), &entries)?;
+    assert_eq!(exhausted.streamed, 3);
+    Ok(())
+}
+
+#[cfg(unix)]
+fn injected_record_failure() -> SettledSegmentsError {
+    SettledSegmentsError::Io(io::Error::other("injected record failure"))
+}
+
+#[cfg(unix)]
+fn admit_primary_segments_with_record_io(
+    root: &Path,
+    entries: &[SettledSegmentIndexEntry],
+    record_io: super::verification_record::RecordIo,
+) -> Result<super::verification_record::PrimarySegmentAdmission, SettledSegmentsError> {
+    let cache = SettledSegmentReaderCache::with_admitted_corpus(root, entries)?;
+    super::verification_record::verify_primary_segments_with_record_io(
+        root,
+        RECORD_TEST_DATABASE,
+        entries,
+        &cache,
+        record_io,
+    )
+}
+
+/// A record that admission cannot remove vouches for nothing.
+///
+/// Regression: when an admission could neither replace nor remove the
+/// record, the old record stayed readable, and every later admission skipped
+/// all strides but the same rolling share.
+#[cfg(unix)]
+#[test]
+fn admission_fails_when_the_record_cannot_be_replaced_or_removed() -> TestResult {
+    use super::verification_record::RecordIo;
+
+    let root = TempDir::new()?;
+    let entries = seal_multi_test_strides(root.path(), 3, 4, all_modules())?;
+    admit_primary_segments(root.path(), &entries)?;
+    let stuck = RecordIo {
+        remove: |_| Err(injected_record_failure()),
+        write: |_, _| Err(injected_record_failure()),
+    };
+
+    for _ in 0..3 {
+        assert!(matches!(
+            admit_primary_segments_with_record_io(root.path(), &entries, stuck),
+            Err(SettledSegmentsError::StaleVerificationRecord { .. })
+        ));
+        assert!(record_path(root.path()).is_file());
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn a_failed_record_write_leaves_no_record() -> TestResult {
+    use super::verification_record::RecordIo;
+
+    let root = TempDir::new()?;
+    let entries = seal_multi_test_strides(root.path(), 3, 4, all_modules())?;
+    admit_primary_segments(root.path(), &entries)?;
+    let unwritable = RecordIo {
+        write: |_, _| Err(injected_record_failure()),
+        ..RecordIo::FILESYSTEM
+    };
+
+    let skipping = admit_primary_segments_with_record_io(root.path(), &entries, unwritable)?;
+    assert_eq!((skipping.streamed, skipping.rolling), (1, 1));
+    assert!(!record_path(root.path()).exists());
+    let after_failure = admit_primary_segments(root.path(), &entries)?;
+    assert_eq!(after_failure.streamed, 3);
+    assert!(record_path(root.path()).is_file());
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn rolling_plans_reverify_every_unchanged_stride_within_32_admissions() -> TestResult {
+    use super::verification_record::{
+        SegmentScanPlan, SegmentVerificationRecord, StrideFileStamps, StrideVerification,
+    };
+    let root = TempDir::new()?;
+    let template = seal_test_stride(
+        root.path(),
+        1..=4,
+        4,
+        SettledSegmentModules {
+            supplement: false,
+            raw_bodies: false,
+        },
+        None,
+    )?;
+    let file =
+        fs::File::open(SettledSegmentFilePaths::for_entry(root.path(), &template)?.shielded)?;
+    let stamps = StrideFileStamps::of([&file]);
+    let entries: Vec<_> = (0..33)
+        .map(|index| {
+            let mut entry = template.clone();
+            entry.start_height = BlockHeight::new(index * 4 + 1);
+            entry.end_block.height = BlockHeight::new(index * 4 + 4);
+            entry.shielded_identity.start_height = entry.start_height;
+            entry.shielded_identity.end_block = entry.end_block;
+            entry.end_sequence_checkpoint.through = entry.end_block;
+            entry
+        })
+        .collect();
+    for (count, share) in [(32, 1), (33, 2)] {
+        let entries = &entries[..count];
+        let mut record = None;
+        let mut last_scan = vec![0; count];
+        for admission in 0..=64 {
+            let plan = SegmentScanPlan::from_record(record, entries);
+            if admission > 0 {
+                assert_eq!(plan.rolling_len(), share);
+            }
+            let mut outcomes = Vec::new();
+            for (index, entry) in entries.iter().enumerate() {
+                let payloads_scanned = plan.scans_payloads(entry, &stamps);
+                if payloads_scanned {
+                    last_scan[index] = admission;
+                }
+                assert!(
+                    admission - last_scan[index] < 32,
+                    "stride {index} overdue at admission {admission}"
+                );
+                outcomes.push(StrideVerification {
+                    stamps: stamps.clone(),
+                    payloads_scanned,
+                });
+            }
+            assert_eq!(
+                outcomes.iter().filter(|scan| scan.payloads_scanned).count(),
+                if admission == 0 { count } else { share }
+            );
+            record = Some(SegmentVerificationRecord::after_admission(
+                RECORD_TEST_DATABASE,
+                entries,
+                &outcomes,
+                &plan,
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Damage that keeps the file stamp of the stride the rolling share reaches
+/// last is refused within `ROLLING_REVERIFICATION_DIVISOR` reopens.
+#[cfg(unix)]
+#[test]
+fn stamp_preserving_damage_is_refused_within_the_rolling_bound() -> TestResult {
+    use super::verification_record::ROLLING_REVERIFICATION_DIVISOR;
+
+    let bound = u32::try_from(ROLLING_REVERIFICATION_DIVISOR)?;
+    for (stride_count, refused_on_reopen) in [(bound, bound), (bound + 1, bound / 2 + 1)] {
+        let root = TempDir::new()?;
+        let entries = seal_multi_test_strides(root.path(), stride_count, 4, all_modules())?;
+        // The rolling share takes strides in height order among equals, so
+        // the highest stride is reached last.
+        let victim = entries.last().ok_or("no strides")?;
+        let path = SettledSegmentFilePaths::for_entry(root.path(), victim)?.shielded;
+        strip_verity_by_replace(&path, false)?;
+        admit_primary_segments(root.path(), &entries)?;
+
+        let modified = flip_interior_shielded_payload_byte(root.path(), victim)?;
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&path)?
+            .set_modified(modified)?;
+
+        let mut refused = None;
+        for reopen in 1..=bound {
+            if admit_primary_segments(root.path(), &entries).is_err() {
+                refused = Some(reopen);
+                break;
+            }
+        }
+        assert_eq!(refused, Some(refused_on_reopen), "{stride_count} strides");
+    }
+    Ok(())
+}

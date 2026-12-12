@@ -194,6 +194,7 @@ impl NativeWalletEndpointCapabilities {
                 | capabilities::WALLET_READ_NETWORK_UPGRADE_ACTIVATIONS_V1
                 | capabilities::WALLET_CHAIN_EVENTS_V1
                 | capabilities::WALLET_TRANSPARENT_UNSPENT_OUTPUTS_V1
+                | capabilities::WALLET_TRANSPARENT_UNSPENT_OUTPUT_TRANSACTION_INDEX_V1
                 | capabilities::WALLET_TRANSPARENT_BATCH_UNSPENT_OUTPUTS_V1
                 | capabilities::WALLET_TRANSPARENT_ADDRESS_BALANCE_V1
                 | capabilities::WALLET_TRANSPARENT_HISTORY_V1

@@ -290,6 +290,7 @@ fn unspent_output(output: WalletUnspentOutput) -> TransparentUnspentOutput {
         output.created_at.block.height,
         output.created_at.block.hash,
     )
+    .with_transaction_index(output.created_at.tx_index_in_block)
 }
 
 /// One storage page of a stream. `last` marks the page that completes it.

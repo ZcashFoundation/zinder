@@ -15,6 +15,7 @@ use crate::{AuthenticatedChannel, BearerToken, BearerTokenConnectError, connect_
 pub struct CanonicalWriterStatusClient {
     client: IngestControlClient<AuthenticatedChannel>,
     request_timeout: Option<Duration>,
+    answered: bool,
 }
 
 impl CanonicalWriterStatusClient {
@@ -34,6 +35,7 @@ impl CanonicalWriterStatusClient {
         Self {
             client: IngestControlClient::new(channel),
             request_timeout: None,
+            answered: false,
         }
     }
 
@@ -42,6 +44,18 @@ impl CanonicalWriterStatusClient {
     pub const fn with_request_timeout(mut self, timeout: Duration) -> Self {
         self.request_timeout = Some(timeout);
         self
+    }
+
+    /// Returns whether the writer has answered any [`Self::fetch`] through
+    /// this client.
+    ///
+    /// The canonical writer answers writer status only once it has finished
+    /// reopening its store, including any raise of the recorded reorg window,
+    /// so a reader that started alongside it treats an admission refusal it
+    /// sees after the first answer as final.
+    #[must_use]
+    pub const fn has_answered(&self) -> bool {
+        self.answered
     }
 
     /// Reads the canonical writer's current status and fence.
@@ -58,6 +72,7 @@ impl CanonicalWriterStatusClient {
                 "canonical store is still being built",
             ));
         }
+        self.answered = true;
         Ok(status)
     }
 }
@@ -77,6 +92,7 @@ mod tests {
             reader.fetch().await.err().map(|error| error.code()),
             Some(tonic::Code::Unavailable)
         );
+        assert!(!reader.has_answered());
         control.shutdown().await
     }
 }
