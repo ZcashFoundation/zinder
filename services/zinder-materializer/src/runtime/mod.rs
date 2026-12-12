@@ -9,7 +9,7 @@ use parking_lot::RwLock;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use zinder_core::{NetworkUpgradeActivations, wire::encode_zinder_native_chain_name};
-use zinder_materialized_views::MaterializedViewStore;
+use zinder_materialized_views::{MaterializedViewStore, MaterializedViewStoreError};
 use zinder_runtime::{
     ComposedReadiness, MergedConfig, OpsHealthcheckArgs, OpsServerError, Readiness, ReadinessCause,
     ReadinessInput, ReadinessState, RoleCommand, RoleProcess, RuntimeService, StartupPhase,
@@ -26,7 +26,7 @@ use crate::{
     MaterializedViewTailer, MaterializerError, ReplayPrevoutCaches, SettledBackfillConfig,
     SettledBackfillContext, ViewBackfillGate, VolumeSpaceGuard,
     materialized_view_replay::{
-        fatal_canonical_refusal, prepare_view_store, publish_canonical_refusal,
+        PreparedViews, fatal_canonical_refusal, prepare_view_store, publish_canonical_refusal,
     },
     require_genesis_complete_history, seed_backfill_owned_consumer_cursors,
     spawn_conventional_fee_distribution_backfill_task,
@@ -228,6 +228,26 @@ struct AdmittedStores {
     rebuild: Option<zinder_store::DerivedStoreRebuild>,
 }
 
+async fn prepare_views_off_thread(
+    cancel: &CancellationToken,
+    prepare: impl FnOnce() -> Result<PreparedViews, MaterializedViewStoreError> + Send + 'static,
+) -> Result<Option<PreparedViews>, MaterializerError> {
+    // Finish any in-flight repair and release its reservation on the blocking
+    // thread before acknowledging shutdown.
+    let cancel = cancel.clone();
+    tokio::task::spawn_blocking(move || {
+        if cancel.is_cancelled() {
+            return Ok(None);
+        }
+        let views = prepare()?;
+        Ok((!cancel.is_cancelled()).then_some(views))
+    })
+    .await
+    .map_err(|error| MaterializerError::BlockingTaskFailed {
+        reason: format!("view store preparation: {error}"),
+    })?
+}
+
 /// Waits for a published canonical store, then admits it and opens the view
 /// store primary. Returns `None` once the runtime is cancelled.
 async fn admit_stores(
@@ -249,12 +269,15 @@ async fn admit_stores(
             })?,
     );
     let reorg_policy = canonical.reorg_policy();
-    let (materialized_view_store, rebuild) = prepare_view_store(
-        &config.storage_path,
-        config.materialized_view_rocksdb_budget,
-        reorg_policy,
-    )
-    .map_err(MaterializerError::from)?;
+    let path = config.storage_path.clone();
+    let budget = config.materialized_view_rocksdb_budget;
+    let Some((materialized_view_store, rebuild)) = prepare_views_off_thread(cancel, move || {
+        prepare_view_store(&path, budget, reorg_policy)
+    })
+    .await?
+    else {
+        return Ok(None);
+    };
     Ok(Some(AdmittedStores {
         canonical,
         activations,
@@ -835,8 +858,49 @@ mod tests {
         Ok(root)
     }
 
-    #[test]
-    fn interrupted_view_staging_restarts_only_on_rebuild_required() -> eyre::Result<()> {
+    #[tokio::test(flavor = "current_thread")]
+    async fn cancellation_during_view_preparation_leaves_the_reservation_reusable()
+    -> eyre::Result<()> {
+        use zinder_store::{CanonicalReorgPolicy, DerivedStoreRebuild, RocksDbResourceBudget};
+        let temporary = tempfile::tempdir()?;
+        let path = temporary.path().to_owned();
+        let root = legacy_view_root(&path)?;
+        let policy = CanonicalReorgPolicy::new(3)?;
+        let cancel = super::CancellationToken::new();
+        let (started, waiting) = tokio::sync::oneshot::channel();
+        let (release, resume) = std::sync::mpsc::channel();
+        let preparation = super::prepare_views_off_thread(&cancel, move || {
+            let views =
+                super::prepare_view_store(&path, RocksDbResourceBudget::for_local_tests(), policy)?;
+            let _ = started.send(views.1.as_ref().map(|r| r.staging_path().to_owned()));
+            assert!(
+                resume
+                    .recv_timeout(std::time::Duration::from_secs(5))
+                    .is_ok(),
+                "preparation blocked the only runtime worker"
+            );
+            Ok(views)
+        });
+        let shutdown = async {
+            let staging = waiting
+                .await?
+                .ok_or_else(|| eyre::eyre!("missing reservation"))?;
+            cancel.cancel();
+            release.send(())?;
+            Ok::<_, eyre::Report>(staging)
+        };
+        let (prepared, staging) = tokio::join!(preparation, shutdown);
+        assert!(prepared?.is_none());
+        assert_eq!(DerivedStoreRebuild::active_path(&root)?, root);
+        assert_eq!(
+            DerivedStoreRebuild::begin(&root, &root)?.staging_path(),
+            staging?
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn interrupted_view_staging_restarts_only_on_rebuild_required() -> eyre::Result<()> {
         use zinder_materialized_views::{
             MATERIALIZED_VIEW_STORE_SUBDIR, MaterializedViewStoreError,
         };
@@ -876,9 +940,14 @@ mod tests {
             }
             drop(interrupted);
             drop(pending);
-            let opened = super::prepare_view_store(temporary.path(), budget, policy);
+            let path = temporary.path().to_owned();
+            let opened =
+                super::prepare_views_off_thread(&super::CancellationToken::new(), move || {
+                    super::prepare_view_store(&path, budget, policy)
+                })
+                .await;
             if refusal == StoreAdmissionError::RebuildRequired {
-                let (store, rebuild) = opened?;
+                let (store, rebuild) = opened?.ok_or_else(|| eyre::eyre!("unexpected shutdown"))?;
                 assert!(store.has_explorer_view_manifest());
                 assert_eq!(
                     rebuild
@@ -888,7 +957,7 @@ mod tests {
                 );
             } else {
                 assert!(
-                    matches!(opened, Err(MaterializedViewStoreError::Header(error)) if error == refusal)
+                    matches!(opened, Err(super::MaterializerError::MaterializedViewStore(MaterializedViewStoreError::Header(error))) if error == refusal)
                 );
                 assert!(staging.join("CURRENT").exists());
             }

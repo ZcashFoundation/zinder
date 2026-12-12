@@ -28,13 +28,19 @@ pub enum StoreAdmissionError {
 }
 
 impl StoreAdmissionError {
-    /// Whether a reader should remain unready and retry admission in this process.
+    /// Whether any reader can wait for admission without restarting.
     #[must_use]
     pub const fn is_retryable(self) -> bool {
         match self {
             Self::MigrationInProgress => true,
             Self::MigrationRequired | Self::RebuildRequired | Self::StoreNewerThanBinary => false,
         }
+    }
+
+    /// Wallet readers can also wait for the projector to publish a READY replacement.
+    #[must_use]
+    pub const fn is_retryable_for_wallet_reader(self) -> bool {
+        self.is_retryable() || matches!(self, Self::RebuildRequired)
     }
 }
 

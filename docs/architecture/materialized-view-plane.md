@@ -120,6 +120,8 @@ A cursor position is progress, not proof of completeness. Views that make comple
 
 A primary decides that a path is fresh only while it holds the RocksDB lock, so a store another writer created after an unlocked probe is validated, never relabelled. A path whose column families cannot be listed fails to open; it is never treated as fresh.
 
+The materializer opens the view store, replaces column families, and removes interrupted staging data on the blocking pool. Operational probes remain responsive during this work. If shutdown arrives during preparation, the materializer waits for the operation to finish and releases the reservation without starting replay or switching generations.
+
 A fresh store records its complete manifest at creation. Ordinary opens require the exact names, versions, and column families. A recorded consumer outside the bundled set fails with `ConsumerNotDeclared`. The materializer handles a missing bundled entry or a mismatched declaration by taking the primary lock and checking the manifest again. It replaces only the affected column families, cursors, and coverage records. It refuses to remove families owned by a matching view or the container.
 
 Before replacing any column family, the materializer saves the original schema, compatibility floor, and pending block views in `migration_journal`. The same synced batch sets the temporary header's floor to 2 and its schema to at least 2. A reader that checks only the header refuses the incomplete store. A reader that checks the journal but cannot resume the repair returns `MIGRATION_IN_PROGRESS`. A repair-aware reader serves matching views only when the header and journal agree.
