@@ -1,7 +1,0 @@
-kind: fixed
-body: 'The projector no longer exits when the canonical writer refuses its writer-status reads with `RESOURCE_EXHAUSTED` because its command queue is full, as it can be while `zinder-ingest` admits a large store. Previously the projector exited, `zinder index` stopped, and the writer started its admission again. The projector now retries with the same backoff as fence lag and reports `writer_status_unavailable` until the writer answers.'
-time: 2026-12-12T00:52:34Z
-custom:
-    Bump: patch
-    PR: "1097"
-    Upgrade: compatible

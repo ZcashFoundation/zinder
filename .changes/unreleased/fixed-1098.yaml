@@ -1,7 +1,0 @@
-kind: fixed
-body: 'While the canonical writer admits its store and does not answer control requests yet, writer-status and chain-epoch probes that time out no longer each keep one of its 64 command slots. Callers of the same probe share one queued request, so abandoned probes cannot fill the queue and later control requests are not refused with `RESOURCE_EXHAUSTED`.'
-time: 2026-12-12T00:52:34Z
-custom:
-    Bump: patch
-    PR: "1098"
-    Upgrade: compatible
