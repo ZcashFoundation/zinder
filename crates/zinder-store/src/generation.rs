@@ -208,6 +208,7 @@ impl ActiveSet {
         let original = directory_identity(root)?;
         let siblings = std::iter::once(self.current)
             .chain(self.retained.iter().copied())
+            .chain(self.rebuild)
             .filter(|&id| id != 0)
             .map(|id| directory_identity(&path(root, id)?))
             .collect::<io::Result<Vec<_>>>()?;
@@ -660,12 +661,17 @@ mod tests {
         fs::write(root.join("CURRENT"), "old")?;
         let pending = DerivedStoreRebuild::begin(&root, &root)?;
         let staging = pending.staging_path().to_owned();
+        let nested = staging.join("reader");
+        assert!(SecondaryGeneration::open_derived(&root, &nested).is_err());
+        assert!(!staging.try_exists()?);
         assert!(DerivedStoreRebuild::begin(&root, &root).is_err());
         assert!(pending.publish().is_err());
         let resumed = DerivedStoreRebuild::begin(&root, &root)?;
         assert_eq!(resumed.staging_path(), staging);
         fs::create_dir(&staging)?;
         fs::write(staging.join("CURRENT"), "ready")?;
+        assert!(SecondaryGeneration::open_derived(&root, &nested).is_err());
+        assert!(!nested.try_exists()?);
         assert_eq!(DerivedStoreRebuild::active_path(&root)?, root);
         resumed.publish()?;
         assert_eq!(DerivedStoreRebuild::active_path(&root)?, staging);
