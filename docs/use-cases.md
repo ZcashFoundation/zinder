@@ -54,7 +54,7 @@ To test a wallet SDK against scripted sync, reorgs, and broadcasts without a nod
 
 ## Mobile wallet wake-ups
 
-The ratified silent wake-up design is a stateless `zinder-client` companion example outside `bin/zinder`. The bridge holds no device push tokens or viewing keys. It subscribes to `ChainEvents` with `live_tail` on every connection, without persisting or replaying cursors. Each webhook is a level-triggered signal to sync to the current tip. See [ADR-0013](adrs/0013-chain-event-streams.md) and [#698](https://github.com/ZcashFoundation/zinder/issues/698).
+The ratified silent wake-up design is a stateless `zinder-client` companion example outside `bin/zinder`. The bridge holds no device push tokens or viewing keys. It subscribes to `ChainEvents` with `new_events_only` on every connection, without persisting or replaying cursors. Each webhook is a level-triggered signal to sync to the current tip. See [ADR-0013](adrs/0013-chain-event-streams.md) and [#698](https://github.com/ZcashFoundation/zinder/issues/698).
 
 The bridge coalesces tip changes for 20–30 minutes by default, within Apple's guidance of about two to three background pushes per hour. It sends only public `(network, chain_epoch_id, visible_tip, settled_tip_height)` facts to the wallet operator's push gateway and signs the payload and timestamp with HMAC-SHA256. The operator's gateway manages device tokens and push delivery. Wallets jitter reconnects before syncing from their last durable state. [APNs background updates](https://developer.apple.com/documentation/usernotifications/pushing-background-updates-to-your-app).
 

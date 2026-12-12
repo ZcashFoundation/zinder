@@ -8,6 +8,8 @@ Status: Accepted
 
 The supported deployment runs every runtime on one host ([ADR-0004](0004-storage-and-deployment-topologies.md)), so the endpoint normally listens on loopback. An attacker with code execution on that host can already read the store directory, which is the stronger boundary. Some deployments still put the endpoint on a container or private network, where a network check adds real protection.
 
+Readers obtain status through `zinder.v1.ingest.IngestControl.WriterStatus`. Projector requests use `zinder.v1.projector.ProjectorControl`. Both use the same control transport policy.
+
 Native TLS on control listeners (`IngestControl` and `ProjectorControl`) would duplicate certificate provisioning and CA distribution for internal service-to-service channels that are already authenticated with bearer tokens and run behind operator VPNs or reverse proxies ([Service operations](../architecture/service-operations.md#security-boundary)). Public gRPC serving listeners handle opt-in built-in PEM TLS or hosted reference NGINX edge termination separately under [ADR-0007](0007-node-failure-recovery-and-transport-policy.md) and [#245](https://github.com/ZcashFoundation/zinder/issues/245).
 
 ## Decision
@@ -38,5 +40,7 @@ Native TLS on control listeners (`IngestControl` and `ProjectorControl`) would d
 - **Hot reload of the token file.** A partially rotated set of processes is harder to diagnose than a planned restart.
 
 ## Revision history
+
+- 2026-12-12. Recorded the separate projector package and single reader status endpoint.
 
 - 2026-11-28. Narrowed Context and Decision 5 to the control plane (`IngestControl` and `ProjectorControl`), removing the broader claim that every Zinder listener relies on a TLS proxy and pointing public serving listeners to ADR-0007 ([#300](https://github.com/ZcashFoundation/zinder/issues/300)) and [#245](https://github.com/ZcashFoundation/zinder/issues/245).

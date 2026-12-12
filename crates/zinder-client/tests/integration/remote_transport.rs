@@ -353,7 +353,7 @@ async fn compact_range_retries_opening_but_surfaces_errors_after_a_block() -> ey
         rpc_count: Arc::clone(&rpc_count),
         observed,
         opening_failure: transient_failure("350")?,
-        header: wallet::ChainView {
+        header: zinder_proto::v1::chain::ChainView {
             chain_epoch: Some(chain_epoch_message(epoch)),
             ..Default::default()
         },
@@ -418,7 +418,7 @@ struct ScriptedCompactRange {
     rpc_count: Arc<AtomicUsize>,
     observed: mpsc::Sender<(wallet::CompactBlocksInRangeRequest, Instant)>,
     opening_failure: Status,
-    header: wallet::ChainView,
+    header: zinder_proto::v1::chain::ChainView,
     block: wallet::CompactBlock,
 }
 

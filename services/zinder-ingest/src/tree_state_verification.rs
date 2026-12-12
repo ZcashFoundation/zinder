@@ -22,7 +22,7 @@
 //! the store's `tree_state_verification` row, written under the writer fence.
 //!
 //! A row that fails is store damage. The pass first reports it through
-//! [`CanonicalStoreDamageSignal`], which every `CanonicalControl.WriterStatus`
+//! [`CanonicalStoreDamageSignal`], which every `IngestControl.WriterStatus`
 //! answer carries to a `RocksDB` store's readers, and parks ingest readiness
 //! with `canonical_store_damaged` unless another terminal cause already parks
 //! it. Only then does it record the damage, retrying until the record is

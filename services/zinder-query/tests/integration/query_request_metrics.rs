@@ -580,7 +580,7 @@ const SERVING_QUERY_OPERATIONS: &[&str] = &[
     "full_block_at",
     "full_blocks_in_range",
     "transaction_by_id",
-    "transparent_addresses_unspent_outputs",
+    "transparent_batch_unspent_outputs",
     "transparent_address_tx_ids_in_range",
     "transparent_address_balance",
     "tree_state_at",
@@ -744,7 +744,7 @@ async fn request_every_transaction_read(query: &WalletServingQuery<()>) {
 async fn request_every_transparent_read(query: &WalletServingQuery<()>) {
     let lock_hash = TransparentLockHash::from_bytes([0x11; 32]);
     let _ = query
-        .transparent_addresses_unspent_outputs(vec![lock_hash], BlockHeight::new(0), None)
+        .transparent_batch_unspent_outputs(vec![lock_hash], BlockHeight::new(0), None)
         .await;
     let _ = query
         .transparent_address_tx_ids_in_range(

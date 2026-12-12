@@ -88,7 +88,7 @@ pub struct ActiveNodeEndpoint {
 pub struct ReadinessDependency {
     /// Stable snake-case dependency label: `node_source` or `ingest_control`.
     #[prost(string, tag = "1")]
-    pub input: ::prost::alloc::string::String,
+    pub dependency: ::prost::alloc::string::String,
     /// Latest cause the dependency's owner reported.
     #[prost(enumeration = "ReadinessCause", tag = "2")]
     pub cause: i32,
@@ -383,47 +383,47 @@ pub enum ReadinessCause {
     /// window.
     CursorAtRisk = 11,
     /// Service is shutting down and no longer accepting new traffic.
-    ShuttingDown = 15,
+    ShuttingDown = 12,
     /// Upstream node is reachable but reports it is itself behind the network
     /// tip. Sourced from Zebra's `/ready` endpoint when configured, or from
     /// `getblockchaininfo.verificationprogress`/`estimatedheight` as fallback.
     /// See ADR-0009.
-    UpstreamNotReady = 16,
+    UpstreamNotReady = 13,
     /// A wallet-serving reader cannot refresh or match its published canonical
     /// and wallet pair, but the pair is still within its staleness ceiling and
     /// remains exactly what the writer last attested, so it keeps serving.
-    ServingPairStale = 17,
+    ServingPairStale = 14,
     /// The authenticated ingest-control channel or one of its required live
     /// health RPCs is temporarily unavailable.
-    IngestControlUnavailable = 18,
+    IngestControlUnavailable = 15,
     /// The canonical writer has not confirmed its store's visible tip against
     /// its node since it opened the store, so its fence may sit on a branch the
     /// node abandoned. Wallet-serving readers refuse traffic until it does.
-    CanonicalTipUnconfirmed = 19,
+    CanonicalTipUnconfirmed = 16,
     /// The wallet projector refused its next following transition because the
     /// transition needs more logical bytes than its configured limit allows. It
     /// stays parked with the wallet unchanged until it restarts with a larger
     /// limit or a later canonical event changes the transition.
-    WalletTransitionLimitExceeded = 20,
+    WalletTransitionLimitExceeded = 17,
     /// Ingest found a stored canonical row that fails verification, so the
     /// canonical store is damaged. The writer keeps following and keeps its
     /// control plane up, and wallet-serving readers refuse traffic, until an
     /// operator rebuilds the store.
-    CanonicalStoreDamaged = 21,
+    CanonicalStoreDamaged = 18,
     /// The canonical writer follows an existing store from a pruned validator
     /// whose retained block bodies no longer reach the store's required
     /// recovery floor, or whose prune horizon cannot be verified. The writer
     /// commits nothing from that validator and re-checks it until the horizon
     /// is covered again or an operator points ingest at a validator that covers
     /// it.
-    NodeRetainedHistoryInsufficient = 22,
+    NodeRetainedHistoryInsufficient = 19,
     /// The canonical writer reached a block this build cannot decode: the node
     /// activated a consensus branch the build does not support, or the block
     /// carries a transaction format or bundle the build does not decode. The
     /// writer holds its store at the last block it decoded and checks the node
     /// again until the block decodes or the node no longer serves it. Readers
     /// keep admitting traffic but refuse calls that answer with the chain tip.
-    UpgradeNotDecodable = 23,
+    UpgradeNotDecodable = 20,
 }
 impl ReadinessCause {
     /// String value of the enum field names used in the ProtoBuf definition.
@@ -566,61 +566,61 @@ pub enum ErrorReason {
     InvalidChainStoreOptions = 8,
     ArtifactPayloadTooLarge = 9,
     InvalidChainEpochArtifacts = 10,
-    TransparentBalanceAddressCountExceeded = 43,
-    SnapshotPageCursorInvalid = 44,
-    BroadcastTransactionTooLarge = 46,
-    SubtreeRootRangeTooLarge = 49,
+    TransparentBalanceAddressCountExceeded = 11,
+    MempoolSnapshotPageCursorInvalid = 12,
+    BroadcastTransactionTooLarge = 13,
+    SubtreeRootRangeTooLarge = 14,
     /// FAILED_PRECONDITION family.
-    ChainEventCursorExpired = 12,
-    MempoolEventCursorExpired = 13,
-    SnapshotPageCursorExpired = 45,
-    ChainEpochPinUnavailable = 15,
-    SchemaMismatch = 17,
-    SchemaTooNew = 18,
-    ReorgWindowExceeded = 19,
-    ChainEpochConflict = 20,
-    ChainEpochNetworkMismatch = 21,
+    ChainEventCursorExpired = 15,
+    MempoolEventCursorExpired = 16,
+    MempoolSnapshotPageCursorExpired = 17,
+    ChainEpochPinUnavailable = 18,
+    SchemaMismatch = 19,
+    SchemaTooNew = 20,
+    ReorgWindowExceeded = 21,
+    ChainEpochConflict = 22,
+    ChainEpochNetworkMismatch = 23,
     /// NOT_FOUND family.
-    ArtifactUnavailable = 22,
-    ChainEpochMissing = 23,
-    BlockNotInBestChain = 24,
+    ArtifactUnavailable = 24,
+    ChainEpochMissing = 25,
+    BlockNotInBestChain = 26,
     /// DATA_LOSS family.
-    CompactBlockPayloadMalformed = 25,
-    ArtifactCorrupt = 26,
+    CompactBlockPayloadMalformed = 27,
+    ArtifactCorrupt = 28,
     /// UNAVAILABLE family.
-    UnsupportedChainEvent = 27,
-    UnsupportedBlockSelector = 28,
-    UnsupportedTransactionStatus = 29,
-    BlockingTaskFailed = 30,
-    NodeUnavailable = 31,
-    StorageUnavailable = 32,
-    UnsupportedWalletEncoding = 47,
+    UnsupportedChainEvent = 29,
+    UnsupportedBlockSelector = 30,
+    UnsupportedTransactionStatus = 31,
+    InternalTaskFailed = 32,
+    NodeUnavailable = 33,
+    StorageUnavailable = 34,
+    UnsupportedWalletEncoding = 35,
     /// INTERNAL family.
-    EntropyUnavailable = 33,
+    EntropyUnavailable = 36,
     ExplorerInternal = 37,
     /// FAILED_PRECONDITION family (materialized-view and node-capability gates).
-    MaterializedViewUnavailable = 34,
-    NodeCapabilityMissing = 36,
+    MaterializedViewUnavailable = 38,
+    NodeCapabilityMissing = 39,
     ExplorerPreconditionUnsatisfied = 40,
-    EndpointCapabilityUnavailable = 48,
+    EndpointCapabilityUnavailable = 41,
     /// UNAVAILABLE family.
-    NoVisibleChainEpoch = 38,
+    NoVisibleChainEpoch = 42,
     /// UNIMPLEMENTED family.
-    ExplorerMethodDisabled = 39,
+    ExplorerMethodDisabled = 43,
     /// FAILED_PRECONDITION family (operator must reconfigure the deployment).
     /// A federated dependency the request needs (the canonical store, a
     /// materialized view, or a wallet-query endpoint) is not wired on this deployment.
     /// Waiting never clears it; the operator must configure the dependency.
-    DependencyNotConfigured = 41,
+    DependencyNotConfigured = 44,
     /// UNAVAILABLE family.
     /// A configured federated endpoint is temporarily unreachable (cold start,
     /// restart, or transient network fault). Retrying with backoff clears it.
-    UpstreamUnreachable = 42,
+    FederatedEndpointUnreachable = 45,
     /// UNAVAILABLE family.
     /// The process is alive but its shared readiness gate is closed. ErrorInfo
     /// metadata carries the stable `readiness_cause` label; `/readyz` carries
     /// any structured cause detail.
-    ServiceNotReady = 50,
+    ServiceNotReady = 46,
     /// NOT_FOUND family.
     /// Proven absence answered by `WalletQuery.Transaction`: the transaction is
     /// in neither the canonical chain of the answering epoch nor, for a lookup
@@ -629,52 +629,52 @@ pub enum ErrorReason {
     /// `chain_epoch_id`, `first_covered_height`, `visible_tip_height`,
     /// `visible_tip_hash`, and `covers_mempool`. No other failure carries this reason; every other
     /// NOT_FOUND on that method is a failure, not an absence.
-    TransactionNotFound = 51,
+    TransactionNotFound = 47,
     /// FAILED_PRECONDITION family.
     /// The store's retained canonical history starts after a checkpoint, so a
     /// lookup that must cover earlier heights cannot be answered. ErrorInfo
     /// metadata carries `first_available_height`. Waiting never clears it;
     /// query a store with complete history.
-    CanonicalHistoryUnavailable = 52,
+    CanonicalHistoryUnavailable = 48,
     /// INVALID_ARGUMENT family.
     /// A `WalletQuery.TransparentOutpointSpendStatus` request carried no
     /// outpoints or more than the 1,024-outpoint per-request cap.
-    TransparentOutpointCountOutOfRange = 53,
+    TransparentOutpointCountOutOfRange = 49,
     /// RESOURCE_EXHAUSTED family.
     /// `WalletQuery.TreeStateAtHeight` named a height without a stored
     /// checkpoint, and the server already reconstructs its limit of tree states
     /// from stored compact blocks at once. Retry with backoff; a height with a
     /// stored checkpoint is never refused this way.
-    TreeStateReplayLimitReached = 54,
+    TreeStateReplayLimitReached = 50,
     /// UNAVAILABLE family.
     /// A transaction broadcast was refused because the server is already
     /// broadcasting its budget of transaction bytes at once. Retry with
     /// backoff; the budget always fits one maximum-size transaction.
-    BroadcastBudgetExhausted = 55,
+    BroadcastBudgetExhausted = 51,
     /// RESOURCE_EXHAUSTED family.
     /// `WalletQuery.CompactBlocksInRange` was refused because the server already
     /// serves its limit of open block-range streams. Retry with backoff; a slot
     /// frees when an open stream ends.
-    CompactBlockStreamLimitReached = 56,
+    CompactBlockStreamLimitReached = 52,
     /// UNAVAILABLE family.
     /// The upstream node refused a forwarded call with HTTP 429 because it
     /// already holds its JSON-RPC connection or request limit. The node is up;
     /// retry with backoff.
-    NodeRateLimited = 57,
+    NodeRateLimited = 53,
     /// RESOURCE_EXHAUSTED family.
     /// A wallet read the server forwards to its node was refused because every
     /// node-call or response slot of its kind stayed taken through the wait, or
     /// every waiting place was taken. Retry with backoff.
-    ForwardedReadLimitReached = 58,
+    ForwardedReadLimitReached = 54,
     /// UNAVAILABLE family.
     /// A forwarded transparent UTXO or balance lookup answered at a different
     /// tip than the reader's served tip, or consecutive pages disagreed at that
     /// tip. The node is up; retry after the `grpc-retry-pushback-ms` delay.
-    ServedTipMismatch = 59,
+    ServedTipMismatch = 55,
     /// UNAVAILABLE family.
     /// The wallet listener refused a native block-range stream at admission.
     /// Retry on the existing connection after the grpc-retry-pushback-ms delay.
-    BlockRangeAdmissionRefused = 60,
+    BlockRangeAdmissionRefused = 56,
     /// UNAVAILABLE family.
     /// The canonical store locates the mined transaction, but the validator that
     /// supplies omitted bodies did not return its body: a pruned validator no
@@ -682,13 +682,13 @@ pub enum ErrorReason {
     /// block. It never reports an absence. Retry with backoff; on a store without
     /// transaction bodies that only pruned validators back, a pruned body stays
     /// unavailable.
-    TransactionBodyUnavailable = 61,
+    TransactionBodyUnavailable = 57,
     /// UNAVAILABLE family.
     /// The server's served chain view kept changing while it verified its node
     /// before a transaction broadcast, so it refused the broadcast before
     /// submitting the transaction. Resending it after the grpc-retry-pushback-ms
     /// delay is safe.
-    ServedViewChanged = 62,
+    ServedViewChanged = 58,
 }
 impl ErrorReason {
     /// String value of the enum field names used in the ProtoBuf definition.
@@ -711,12 +711,16 @@ impl ErrorReason {
             Self::TransparentBalanceAddressCountExceeded => {
                 "TRANSPARENT_BALANCE_ADDRESS_COUNT_EXCEEDED"
             }
-            Self::SnapshotPageCursorInvalid => "SNAPSHOT_PAGE_CURSOR_INVALID",
+            Self::MempoolSnapshotPageCursorInvalid => {
+                "MEMPOOL_SNAPSHOT_PAGE_CURSOR_INVALID"
+            }
             Self::BroadcastTransactionTooLarge => "BROADCAST_TRANSACTION_TOO_LARGE",
             Self::SubtreeRootRangeTooLarge => "SUBTREE_ROOT_RANGE_TOO_LARGE",
             Self::ChainEventCursorExpired => "CHAIN_EVENT_CURSOR_EXPIRED",
             Self::MempoolEventCursorExpired => "MEMPOOL_EVENT_CURSOR_EXPIRED",
-            Self::SnapshotPageCursorExpired => "SNAPSHOT_PAGE_CURSOR_EXPIRED",
+            Self::MempoolSnapshotPageCursorExpired => {
+                "MEMPOOL_SNAPSHOT_PAGE_CURSOR_EXPIRED"
+            }
             Self::ChainEpochPinUnavailable => "CHAIN_EPOCH_PIN_UNAVAILABLE",
             Self::SchemaMismatch => "SCHEMA_MISMATCH",
             Self::SchemaTooNew => "SCHEMA_TOO_NEW",
@@ -731,7 +735,7 @@ impl ErrorReason {
             Self::UnsupportedChainEvent => "UNSUPPORTED_CHAIN_EVENT",
             Self::UnsupportedBlockSelector => "UNSUPPORTED_BLOCK_SELECTOR",
             Self::UnsupportedTransactionStatus => "UNSUPPORTED_TRANSACTION_STATUS",
-            Self::BlockingTaskFailed => "BLOCKING_TASK_FAILED",
+            Self::InternalTaskFailed => "INTERNAL_TASK_FAILED",
             Self::NodeUnavailable => "NODE_UNAVAILABLE",
             Self::StorageUnavailable => "STORAGE_UNAVAILABLE",
             Self::UnsupportedWalletEncoding => "UNSUPPORTED_WALLET_ENCODING",
@@ -744,7 +748,7 @@ impl ErrorReason {
             Self::NoVisibleChainEpoch => "NO_VISIBLE_CHAIN_EPOCH",
             Self::ExplorerMethodDisabled => "EXPLORER_METHOD_DISABLED",
             Self::DependencyNotConfigured => "DEPENDENCY_NOT_CONFIGURED",
-            Self::UpstreamUnreachable => "UPSTREAM_UNREACHABLE",
+            Self::FederatedEndpointUnreachable => "FEDERATED_ENDPOINT_UNREACHABLE",
             Self::ServiceNotReady => "SERVICE_NOT_READY",
             Self::TransactionNotFound => "TRANSACTION_NOT_FOUND",
             Self::CanonicalHistoryUnavailable => "CANONICAL_HISTORY_UNAVAILABLE",
@@ -781,12 +785,16 @@ impl ErrorReason {
             "TRANSPARENT_BALANCE_ADDRESS_COUNT_EXCEEDED" => {
                 Some(Self::TransparentBalanceAddressCountExceeded)
             }
-            "SNAPSHOT_PAGE_CURSOR_INVALID" => Some(Self::SnapshotPageCursorInvalid),
+            "MEMPOOL_SNAPSHOT_PAGE_CURSOR_INVALID" => {
+                Some(Self::MempoolSnapshotPageCursorInvalid)
+            }
             "BROADCAST_TRANSACTION_TOO_LARGE" => Some(Self::BroadcastTransactionTooLarge),
             "SUBTREE_ROOT_RANGE_TOO_LARGE" => Some(Self::SubtreeRootRangeTooLarge),
             "CHAIN_EVENT_CURSOR_EXPIRED" => Some(Self::ChainEventCursorExpired),
             "MEMPOOL_EVENT_CURSOR_EXPIRED" => Some(Self::MempoolEventCursorExpired),
-            "SNAPSHOT_PAGE_CURSOR_EXPIRED" => Some(Self::SnapshotPageCursorExpired),
+            "MEMPOOL_SNAPSHOT_PAGE_CURSOR_EXPIRED" => {
+                Some(Self::MempoolSnapshotPageCursorExpired)
+            }
             "CHAIN_EPOCH_PIN_UNAVAILABLE" => Some(Self::ChainEpochPinUnavailable),
             "SCHEMA_MISMATCH" => Some(Self::SchemaMismatch),
             "SCHEMA_TOO_NEW" => Some(Self::SchemaTooNew),
@@ -801,7 +809,7 @@ impl ErrorReason {
             "UNSUPPORTED_CHAIN_EVENT" => Some(Self::UnsupportedChainEvent),
             "UNSUPPORTED_BLOCK_SELECTOR" => Some(Self::UnsupportedBlockSelector),
             "UNSUPPORTED_TRANSACTION_STATUS" => Some(Self::UnsupportedTransactionStatus),
-            "BLOCKING_TASK_FAILED" => Some(Self::BlockingTaskFailed),
+            "INTERNAL_TASK_FAILED" => Some(Self::InternalTaskFailed),
             "NODE_UNAVAILABLE" => Some(Self::NodeUnavailable),
             "STORAGE_UNAVAILABLE" => Some(Self::StorageUnavailable),
             "UNSUPPORTED_WALLET_ENCODING" => Some(Self::UnsupportedWalletEncoding),
@@ -818,7 +826,7 @@ impl ErrorReason {
             "NO_VISIBLE_CHAIN_EPOCH" => Some(Self::NoVisibleChainEpoch),
             "EXPLORER_METHOD_DISABLED" => Some(Self::ExplorerMethodDisabled),
             "DEPENDENCY_NOT_CONFIGURED" => Some(Self::DependencyNotConfigured),
-            "UPSTREAM_UNREACHABLE" => Some(Self::UpstreamUnreachable),
+            "FEDERATED_ENDPOINT_UNREACHABLE" => Some(Self::FederatedEndpointUnreachable),
             "SERVICE_NOT_READY" => Some(Self::ServiceNotReady),
             "TRANSACTION_NOT_FOUND" => Some(Self::TransactionNotFound),
             "CANONICAL_HISTORY_UNAVAILABLE" => Some(Self::CanonicalHistoryUnavailable),

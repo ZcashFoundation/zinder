@@ -1805,7 +1805,7 @@ impl From<&ReadinessCause> for Option<ops_proto::ReadinessCauseDetail> {
 impl From<&ReadinessDependency> for ops_proto::ReadinessDependency {
     fn from(dependency: &ReadinessDependency) -> Self {
         Self {
-            input: dependency.input.wire_label().to_owned(),
+            dependency: dependency.input.wire_label().to_owned(),
             cause: ops_proto::ReadinessCause::from(&dependency.cause) as i32,
             detail: Option::<ops_proto::ReadinessCauseDetail>::from(&dependency.cause),
         }
@@ -2953,7 +2953,7 @@ mod tests {
         assert_eq!(
             proto.degraded,
             vec![ops_proto::ReadinessDependency {
-                input: "node_source".to_owned(),
+                dependency: "node_source".to_owned(),
                 cause: ops_proto::ReadinessCause::NodeUnavailable as i32,
                 detail: Some(ops_proto::ReadinessCauseDetail {
                     payload: Some(ops_proto::readiness_cause_detail::Payload::NodeUnavailable(

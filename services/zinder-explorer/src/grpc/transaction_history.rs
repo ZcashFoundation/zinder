@@ -337,7 +337,7 @@ pub(crate) async fn transaction_history_epoch_resolves(
 async fn resolve_transaction_history_chain_epoch(
     wallet_client: &mut WalletQueryClient<AuthenticatedChannel>,
     materialized_view_state: MaterializedViewState,
-) -> Result<zinder_proto::v1::wallet::ChainEpoch, Status> {
+) -> Result<zinder_proto::v1::chain::ChainEpoch, Status> {
     let chain_epoch = resolve_chain_epoch(
         wallet_client,
         Some(materialized_view_state.chain_epoch_id.value()),

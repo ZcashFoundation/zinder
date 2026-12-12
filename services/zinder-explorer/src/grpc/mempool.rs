@@ -21,6 +21,7 @@ use zinder_core::{
 };
 use zinder_proto::ZINDER_ERROR_DOMAIN;
 use zinder_proto::capabilities::{EXPLORER_MEMPOOL_ACTIVITY_V1, EXPLORER_MEMPOOL_SUMMARY_V1};
+use zinder_proto::v1::chain;
 use zinder_proto::v1::explorer::{
     MempoolActivityEntry, MempoolActivityRequest, MempoolActivityResponse, MempoolSnapshotRequest,
     MempoolSnapshotResponse, MempoolSnapshotSummary, MempoolSummaryRequest, MempoolSummaryResponse,
@@ -29,7 +30,7 @@ use zinder_proto::v1::explorer::{
 };
 use zinder_proto::v1::ops::ErrorReason;
 use zinder_proto::v1::wallet::{
-    self, MempoolEntry, MempoolSnapshotRequest as WalletMempoolSnapshotRequest,
+    MempoolEntry, MempoolSnapshotRequest as WalletMempoolSnapshotRequest,
     wallet_query_client::WalletQueryClient,
 };
 use zinder_proto::wire::encode_privacy_shape;
@@ -152,8 +153,8 @@ struct MempoolSnapshotPage {
 /// Completed multi-page `WalletQuery.MempoolSnapshot` drain anchored to one
 /// coherent chain epoch.
 pub(crate) struct DrainedMempoolWalk<T> {
-    pub(crate) chain_epoch: wallet::ChainEpoch,
-    pub(crate) snapshot_age_millis: u64,
+    pub(crate) chain_epoch: chain::ChainEpoch,
+    pub(crate) mempool_snapshot_age_millis: u64,
     pub(crate) output: T,
 }
 
@@ -190,7 +191,7 @@ pub(crate) async fn query_mempool_summary(
             materialized_view_store,
             EXPLORER_MEMPOOL_SUMMARY_V1,
             Some(drained.chain_epoch),
-            drained.snapshot_age_millis,
+            drained.mempool_snapshot_age_millis,
         ),
     )
     .await;
@@ -241,7 +242,7 @@ pub(crate) async fn query_mempool_snapshot(
             materialized_view_store,
             zinder_proto::capabilities::EXPLORER_MEMPOOL_SNAPSHOT_V1,
             Some(drained.chain_epoch),
-            drained.snapshot_age_millis,
+            drained.mempool_snapshot_age_millis,
         ),
     )
     .await;
@@ -297,7 +298,7 @@ fn finish_mempool_snapshot_page(
 
 #[cfg(test)]
 fn build_mempool_snapshot_page(
-    snapshot: &wallet::MempoolSnapshotResponse,
+    snapshot: &zinder_proto::v1::wallet::MempoolSnapshotResponse,
     activations: &NetworkUpgradeActivations,
     max_entries: u32,
     cursor: Option<(u64, u32)>,
@@ -393,7 +394,7 @@ pub(crate) async fn query_mempool_activity(
             materialized_view_store,
             EXPLORER_MEMPOOL_ACTIVITY_V1,
             Some(drained.chain_epoch),
-            drained.snapshot_age_millis,
+            drained.mempool_snapshot_age_millis,
         ),
     )
     .await;
@@ -417,7 +418,7 @@ pub(crate) async fn drain_wallet_mempool_snapshot<T, Init, Observe>(
 ) -> Result<DrainedMempoolWalk<T>, Status>
 where
     Init: FnMut() -> T,
-    Observe: FnMut(&mut T, &wallet::ChainEpoch, &MempoolEntry) -> Result<(), Status>,
+    Observe: FnMut(&mut T, &chain::ChainEpoch, &MempoolEntry) -> Result<(), Status>,
 {
     for _ in 0..MAX_MEMPOOL_SNAPSHOT_WALK_ATTEMPTS {
         match drain_single_snapshot_attempt(wallet_client, max_total_entries, init(), &mut observe)
@@ -434,8 +435,8 @@ where
 }
 
 struct SnapshotWalkAnchor {
-    chain_epoch: wallet::ChainEpoch,
-    snapshot_age_millis: u64,
+    chain_epoch: chain::ChainEpoch,
+    mempool_snapshot_age_millis: u64,
     events_resume_cursor: Vec<u8>,
 }
 
@@ -446,7 +447,7 @@ async fn drain_single_snapshot_attempt<T, Observe>(
     observe: &mut Observe,
 ) -> Result<SnapshotWalkAttempt<T>, Status>
 where
-    Observe: FnMut(&mut T, &wallet::ChainEpoch, &MempoolEntry) -> Result<(), Status>,
+    Observe: FnMut(&mut T, &chain::ChainEpoch, &MempoolEntry) -> Result<(), Status>,
 {
     let mut from_cursor = Vec::new();
     let mut observed_entries: u32 = 0;
@@ -458,7 +459,7 @@ where
         let response = match wallet_client
             .mempool_snapshot(Request::new(WalletMempoolSnapshotRequest {
                 max_entries: remaining,
-                from_cursor,
+                page_cursor: from_cursor,
             }))
             .await
         {
@@ -483,11 +484,11 @@ where
         } else {
             anchor = Some(SnapshotWalkAnchor {
                 chain_epoch: page_epoch,
-                snapshot_age_millis: response.snapshot_age_millis,
+                mempool_snapshot_age_millis: response.snapshot_age_millis,
                 events_resume_cursor: response.events_resume_cursor,
             });
         }
-        if response.entries.is_empty() && !response.next_cursor.is_empty() {
+        if response.entries.is_empty() && !response.next_page_cursor.is_empty() {
             return Err(ExplorerError::internal(
                 "MempoolSnapshotResponse returned next_cursor with an empty page",
             )
@@ -505,14 +506,14 @@ where
             }
         }
         drop(response.entries);
-        let next_cursor = response.next_cursor;
+        let next_cursor = response.next_page_cursor;
         if next_cursor.is_empty() || observed_entries >= max_total_entries {
             let walk_anchor = anchor.ok_or_else(|| {
                 ExplorerError::internal("mempool snapshot walk completed without an anchor")
             })?;
             return Ok(SnapshotWalkAttempt::Completed(DrainedMempoolWalk {
                 chain_epoch: walk_anchor.chain_epoch,
-                snapshot_age_millis: walk_anchor.snapshot_age_millis,
+                mempool_snapshot_age_millis: walk_anchor.mempool_snapshot_age_millis,
                 output,
             }));
         }
@@ -520,7 +521,7 @@ where
     }
 }
 
-fn same_snapshot_epoch(left: &wallet::ChainEpoch, right: &wallet::ChainEpoch) -> bool {
+fn same_snapshot_epoch(left: &chain::ChainEpoch, right: &chain::ChainEpoch) -> bool {
     left.network_name == right.network_name
         && left.chain_epoch_id == right.chain_epoch_id
         && left.visible_tip == right.visible_tip
@@ -546,7 +547,7 @@ fn is_snapshot_walk_reset_status(status: &Status, is_continuation_page: bool) ->
     matches!(
         reason,
         ErrorReason::ChainEpochPinUnavailable
-            | ErrorReason::SnapshotPageCursorExpired
+            | ErrorReason::MempoolSnapshotPageCursorExpired
             | ErrorReason::MempoolEventCursorExpired
     )
 }
@@ -567,7 +568,7 @@ fn parse_fact_set(
 /// Returns the height of the block after `chain_epoch`'s visible tip, whose
 /// ZIP 317 marginal fee prices a pending transaction, or `None` when the
 /// epoch carries no tip.
-pub(super) fn next_block_height(chain_epoch: &wallet::ChainEpoch) -> Option<BlockHeight> {
+pub(super) fn next_block_height(chain_epoch: &chain::ChainEpoch) -> Option<BlockHeight> {
     chain_epoch
         .visible_tip
         .as_ref()
@@ -730,7 +731,7 @@ mod tests {
 
     use super::{build_mempool_activity_entry, build_mempool_snapshot_page};
     use zinder_core::{BlockHeight, Network, TransactionId, wire::encode_rpc_transaction_id_hex};
-    use zinder_proto::v1::wallet;
+    use zinder_proto::v1::{chain, wallet};
     use zinder_source::{decode::decode_transaction, parse_transaction_public_fact_set};
 
     #[test]
@@ -902,12 +903,12 @@ mod tests {
         Ok(())
     }
 
-    fn chain_view_at(visible_tip_height: u32) -> wallet::ChainView {
-        wallet::ChainView {
-            chain_epoch: Some(wallet::ChainEpoch {
-                visible_tip: Some(wallet::BlockTip {
+    fn chain_view_at(visible_tip_height: u32) -> chain::ChainView {
+        chain::ChainView {
+            chain_epoch: Some(chain::ChainEpoch {
+                visible_tip: Some(chain::BlockId {
                     height: visible_tip_height,
-                    hash: "11".repeat(32),
+                    block_hash: "11".repeat(32),
                 }),
                 ..Default::default()
             }),

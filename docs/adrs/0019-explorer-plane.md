@@ -26,11 +26,12 @@ cannot prove that every block in a wall-clock interval was included.
 1. **The Explorer is its own optional runtime enabled cleanly by the `explorer` preset.** `zinder-explorer` serves `ExplorerQuery` (and pairs with `zinder-compat-cipherscan` when `zinder serve --preset explorer` runs). Its role, `[explorer]` config section, `ZINDER_EXPLORER__*` variables, `explorer.*` capabilities, and `zinder_explorer_*` metrics share one name. The reusable view library keeps `MaterializedView*` names, because it describes a pattern rather than this product ([ADR-0020](0020-materialized-views.md)).
 2. **Canonical data is the only authority.** `zinder-explorer` reads core block, transaction, commitment-root, and displaced-block facts directly from its read-only canonical secondary (`RocksDbCanonicalSecondary`), composes wallet reads through `WalletQuery`, and reads optional materialized views, written by `zinder-materializer` in the deployments [ADR-0023](0023-deployment-profiles.md) composes, for search, fee distributions, value-pool flows, and rankings. Its own node use is limited to parsing transaction bytes and optionally observing node health for freshness. It never follows the chain itself and never falls back to the node when a canonical fact is missing. A view that needs a new fact extends the node and canonical boundaries first.
 3. **Every response states its freshness on independent axes.** A shared
-   `ChainView` carries the chain epoch, the views' indexed tip, the node's
-   observed tip, and view replay health. An absent axis means unknown or not
+   `zinder.v1.chain.ChainView` carries the chain epoch and the node's observed
+   tip. `materialized_views` couples replay health with the `MaterializedViewTip`
+   for the answer. An absent axis means unknown or not
    applicable, never "at tip". All axes come from the same pinned snapshots
-   as the response data. `ExplorerFreshness` adds the mempool snapshot age,
-   the capability that produced the response, and a typed list of fields that
+   as the response data. `ExplorerFreshness` adds `mempool_snapshot_age_millis`,
+   the `capability` that produced the response, and a typed list of fields that
    could not be filled. Zero is never used to mean absent.
 4. **Missing optional data degrades the response, not the request.** When a
    view's coverage does not reach the response's tip, the handler leaves the
@@ -95,5 +96,7 @@ Methods, capabilities, and response fields are described in
   when header times repeat or go backwards.
 
 ## Revision history
+
+- 2026-12-12. Grouped the replay tip and health in the shared chain envelope and named the mempool freshness fields.
 
 - 2026-11-29. Decision 2 names `zinder-materializer` as the view writer and links its enablement to ADR-0023. Decision 6 states the continuation rule the Explorer implements and links the planned paging contract. The consequences scope rebuildability to block-derived views.

@@ -697,7 +697,7 @@ A field that its handler also caps gets a bound of twice the cap. A request just
 | `WalletQuery` | `ChainEvents` | `address_filter` | 512 | 256 |
 | `WalletQuery` | `TransparentOutpointSpendStatus` | `outpoints` | 2,048 | 1,024 |
 | `WalletQuery` | `CompactBlocksInRange`, `CompactNullifiersInRange` | `pool_types` | 8 | 4 |
-| `WalletQuery` | `TransparentAddressBalances`, `TransparentAddressesUnspentOutputs` | `addresses` | 512 | 256 |
+| `WalletQuery` | `TransparentAddressBalance`, `TransparentBatchUnspentOutputs` | `addresses` | 512 | 256 |
 | `ExplorerQuery` | `ValuePoolFlowHistory` | `filter.directions`, `filter.pools` | 1,000 each | none |
 | `ExplorerQuery` | `ValuePoolFlowEventsInRange` | `directions`, `pools` | 1,000 each | none |
 | `ExplorerQuery` | `ValuePoolFlowSummary`, `ValuePoolFlowRoundedAmountSummary` | `pools` | 1,000 | none |

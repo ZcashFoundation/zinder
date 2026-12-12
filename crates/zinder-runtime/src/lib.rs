@@ -37,7 +37,7 @@
 //!   ([`RuntimeAllocator`]).
 //! - The process-wide Prometheus metrics recorder
 //!   ([`install_metrics_recorder`], [`install_metrics_recorder_for_service`]).
-//! - Canonical secondary attestation against `CanonicalControl.WriterStatus`
+//! - Canonical secondary attestation against `IngestControl.WriterStatus`
 //!   ([`classify_canonical_writer_fence`],
 //!   [`converge_on_canonical_writer_fence`], [`WriterAttestation`]), shared
 //!   by every runtime that reads a canonical `RocksDB` secondary.

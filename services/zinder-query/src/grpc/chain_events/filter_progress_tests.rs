@@ -80,7 +80,7 @@ async fn filtered_subscription_crosses_a_quiet_page_and_resumes_its_delivered_cu
         WalletServingQuery::from_admitted_native_serving_pair(slot.clone(), ingest),
         WalletEndpointMetadata::default(),
     );
-    let tail = EventStreamStartPosition::LiveTail;
+    let tail = EventStreamStartPosition::NewEventsOnly;
     let mut filtered = adapter
         .chain_events(request(&tail, Some(key.address_base58())))
         .await?
@@ -144,7 +144,7 @@ async fn newly_settled_blocks_are_streamed_with_visible_tip_ahead() -> eyre::Res
     let response = adapter
         .chain_events(Request::new(wallet::ChainEventsRequest {
             start: Some(event_stream_start_message(
-                &EventStreamStartPosition::LiveTail,
+                &EventStreamStartPosition::NewEventsOnly,
             )),
             family: wallet::ChainEventStreamFamily::Settled as i32,
             address_filter: Vec::new(),

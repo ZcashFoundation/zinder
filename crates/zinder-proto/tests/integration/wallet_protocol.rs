@@ -17,6 +17,7 @@ use zinder_core::{
     TransparentInputKind, TransparentLock, TransparentLockHash, TransparentOutPoint,
     TransparentOutpointSpendStatus, TransparentUnspentOutput, UnixTimestampMillis,
 };
+use zinder_proto::v1::chain;
 use zinder_proto::v1::{ingest, ops, wallet};
 use zinder_proto::wire::{
     WalletWireDecodeError, outpoint_message, transparent_outpoint_spend_status_entry_from_message,
@@ -38,9 +39,9 @@ fn chain_epoch_round_trips_through_prost() -> eyre::Result<()> {
         .settled_tip
         .ok_or_else(|| eyre!("settled_tip missing"))?;
     assert_eq!(visible_tip.height, 42);
-    assert_eq!(visible_tip.hash, "11".repeat(32));
+    assert_eq!(visible_tip.block_hash, "11".repeat(32));
     assert_eq!(settled_tip.height, 40);
-    assert_eq!(settled_tip.hash, "22".repeat(32));
+    assert_eq!(settled_tip.block_hash, "22".repeat(32));
     assert_eq!(decoded_chain_epoch.ironwood_commitment_tree_size, 99);
 
     Ok(())
@@ -48,22 +49,21 @@ fn chain_epoch_round_trips_through_prost() -> eyre::Result<()> {
 
 #[test]
 fn chain_view_round_trips_through_prost() -> eyre::Result<()> {
-    let chain_view = wallet::ChainView {
+    let chain_view = chain::ChainView {
         chain_epoch: Some(synthetic_chain_epoch()),
-        indexed_tip: Some(wallet::IndexedTip {
-            tip: Some(wallet::BlockTip {
-                height: 41,
-                hash: "33".repeat(32),
-            }),
-            block_time_unix_seconds: 1_774_670_000,
-        }),
-        upstream_tip: Some(wallet::UpstreamTip {
+        upstream_tip: Some(chain::UpstreamTip {
             committed_height: Some(42),
             estimated_height: Some(44),
         }),
-        materialized_views: Some(wallet::MaterializedViewStatus {
-            health: wallet::MaterializedViewHealth::CatchingUp as i32,
-            indexed_height: 41,
+        materialized_views: Some(chain::MaterializedViewStatus {
+            health: chain::MaterializedViewHealth::CatchingUp as i32,
+            tip: Some(chain::MaterializedViewTip {
+                block: Some(chain::BlockId {
+                    height: 41,
+                    block_hash: "33".repeat(32),
+                }),
+                block_time_unix_seconds: 1_774_670_000,
+            }),
             lag_blocks: 1,
             observed_at_millis: 1_774_670_400_000,
         }),
@@ -71,12 +71,15 @@ fn chain_view_round_trips_through_prost() -> eyre::Result<()> {
     let decoded = round_trip(&chain_view)?;
 
     assert!(decoded.chain_epoch.is_some());
-    let indexed_tip = decoded
-        .indexed_tip
-        .ok_or_else(|| eyre!("indexed_tip missing"))?;
+    let materialized_view_tip = decoded
+        .materialized_views
+        .as_ref()
+        .and_then(|status| status.tip.as_ref())
+        .ok_or_else(|| eyre!("materialized_view_tip missing"))?;
     assert_eq!(
-        indexed_tip
-            .tip
+        materialized_view_tip
+            .block
+            .as_ref()
             .ok_or_else(|| eyre!("indexed tip missing"))?
             .height,
         41
@@ -90,8 +93,8 @@ fn chain_view_round_trips_through_prost() -> eyre::Result<()> {
         decoded
             .materialized_views
             .ok_or_else(|| eyre!("materialized-view status missing"))?
-            .indexed_height,
-        41
+            .lag_blocks,
+        1
     );
 
     Ok(())
@@ -103,10 +106,10 @@ fn compact_block_round_trips_through_prost() -> eyre::Result<()> {
         height: 42,
         block_hash: "33".repeat(32),
         previous_block_hash: "22".repeat(32),
-        time: 1_774_670_000,
+        block_time_unix_seconds: 1_774_670_000,
         transactions: vec![wallet::CompactTransaction {
-            index: 3,
-            transaction_id: vec![0x44; 32],
+            transaction_index: 3,
+            transaction_id_protocol_bytes: (0..32).collect(),
             data: Some(wallet::CompactTransactionData {
                 fee_zat: Some(1_000),
                 sapling_spends: vec![wallet::CompactSaplingSpend {
@@ -130,7 +133,7 @@ fn compact_block_round_trips_through_prost() -> eyre::Result<()> {
                     ciphertext: vec![0x50; 52],
                 }],
                 transparent_inputs: vec![wallet::CompactTransparentInput {
-                    previous_transaction_id: vec![0x51; 32],
+                    previous_transaction_id_protocol_bytes: vec![0x51; 32],
                     previous_output_index: 7,
                 }],
                 transparent_outputs: vec![wallet::CompactTransparentOutput {
@@ -148,6 +151,15 @@ fn compact_block_round_trips_through_prost() -> eyre::Result<()> {
     let decoded_compact_block = round_trip(&compact_block)?;
 
     assert_eq!(decoded_compact_block, compact_block);
+    let block = zinder_proto::wire::compact_block_from_message(decoded_compact_block)?;
+    let transaction = block
+        .transactions()
+        .first()
+        .ok_or_else(|| eyre!("missing compact transaction"))?;
+    assert_eq!(
+        transaction.transaction_id.as_bytes().as_slice(),
+        (0..32).collect::<Vec<_>>()
+    );
 
     Ok(())
 }
@@ -264,16 +276,16 @@ fn compact_block_decoder_rejects_non_increasing_transaction_indexes() {
         height: 42,
         block_hash: "33".repeat(32),
         previous_block_hash: "22".repeat(32),
-        time: 1,
+        block_time_unix_seconds: 1,
         transactions: vec![
             wallet::CompactTransaction {
-                index: 4,
-                transaction_id: vec![0x44; 32],
+                transaction_index: 4,
+                transaction_id_protocol_bytes: vec![0x44; 32],
                 data: Some(data.clone()),
             },
             wallet::CompactTransaction {
-                index: 4,
-                transaction_id: vec![0x45; 32],
+                transaction_index: 4,
+                transaction_id_protocol_bytes: vec![0x45; 32],
                 data: Some(data),
             },
         ],
@@ -314,7 +326,7 @@ fn chain_epoch_decoder_rejects_distinct_hashes_at_same_height() -> eyre::Result<
         .as_mut()
         .ok_or_else(|| eyre!("fixture settled tip missing"))?;
     settled.height = visible.height;
-    settled.hash = "99".repeat(32);
+    settled.block_hash = "99".repeat(32);
     assert_eq!(
         zinder_proto::wire::chain_epoch_from_message(epoch),
         Err(zinder_proto::wire::WalletWireDecodeError::InvalidChainEpoch)
@@ -690,15 +702,15 @@ fn full_block_round_trips_through_prost() -> eyre::Result<()> {
     let full_block = wallet::FullBlock {
         height: 42,
         block_hash: "33".repeat(32),
-        payload_bytes: vec![0x04, 0x05, 0x06],
-        parent_block_hash: "22".repeat(32),
+        raw_block_bytes: vec![0x04, 0x05, 0x06],
+        previous_block_hash: "22".repeat(32),
     };
     let decoded_full_block = round_trip(&full_block)?;
 
     assert_eq!(decoded_full_block.height, 42);
     assert_eq!(decoded_full_block.block_hash, "33".repeat(32));
-    assert_eq!(decoded_full_block.payload_bytes, vec![0x04, 0x05, 0x06]);
-    assert_eq!(decoded_full_block.parent_block_hash, "22".repeat(32));
+    assert_eq!(decoded_full_block.raw_block_bytes, vec![0x04, 0x05, 0x06]);
+    assert_eq!(decoded_full_block.previous_block_hash, "22".repeat(32));
 
     Ok(())
 }
@@ -725,7 +737,7 @@ fn subtree_root_round_trips_through_prost() -> eyre::Result<()> {
 fn visible_tip_block_response_round_trips_through_prost() -> eyre::Result<()> {
     let response = wallet::VisibleTipBlockResponse {
         chain_view: Some(synthetic_chain_view()),
-        visible_tip_block: Some(wallet::BlockId {
+        visible_tip_block: Some(chain::BlockId {
             height: 42,
             block_hash: "55".repeat(32),
         }),
@@ -837,11 +849,11 @@ fn transaction_status_response_carries_mined_location() -> eyre::Result<()> {
                         transaction_id: "ab".repeat(32),
                         block_height: 42,
                         block_hash: "cd".repeat(32),
-                        tx_index_in_block: 3,
+                        transaction_index: 3,
                     }),
                     chain_context: Some(wallet::MinedTransactionChainContext {
                         consensus_branch_id: 0xc2d6_d0b4,
-                        block_time: 1_774_670_000,
+                        block_time_unix_seconds: 1_774_670_000,
                         confirmations: 6,
                     }),
                     raw_transaction_bytes: Some(vec![
@@ -864,7 +876,7 @@ fn transaction_status_response_carries_mined_location() -> eyre::Result<()> {
         .location
         .ok_or_else(|| eyre!("mined location missing"))?;
     assert_eq!(block_location.block_height, 42);
-    assert_eq!(block_location.tx_index_in_block, 3);
+    assert_eq!(block_location.transaction_index, 3);
     assert_eq!(
         mined
             .chain_context
@@ -888,11 +900,11 @@ fn mined_transaction_round_trips_absent_raw_transaction_bytes() -> eyre::Result<
             transaction_id: "ab".repeat(32),
             block_height: 42,
             block_hash: "cd".repeat(32),
-            tx_index_in_block: 3,
+            transaction_index: 3,
         }),
         chain_context: Some(wallet::MinedTransactionChainContext {
             consensus_branch_id: 0xc2d6_d0b4,
-            block_time: 1_774_670_000,
+            block_time_unix_seconds: 1_774_670_000,
             confirmations: 6,
         }),
         raw_transaction_bytes: None,
@@ -1028,7 +1040,7 @@ fn compact_blocks_in_range_chunk_item_round_trips_through_prost() -> eyre::Resul
                 height: 42,
                 block_hash: "33".repeat(32),
                 previous_block_hash: "22".repeat(32),
-                time: 1_774_670_000,
+                block_time_unix_seconds: 1_774_670_000,
                 transactions: Vec::new(),
                 chain_metadata: Some(wallet::CompactChainMetadata {
                     sapling_commitment_tree_size: 10,
@@ -1118,7 +1130,7 @@ fn transparent_unspent_outputs_chunk_item_round_trips_through_prost() -> eyre::R
                 value_zat: 5000,
                 block_height: 41,
                 block_hash: "44".repeat(32),
-                tx_index_in_block: Some(3),
+                transaction_index: Some(3),
             },
         )),
     };
@@ -1133,9 +1145,9 @@ fn transaction_request_status_only_round_trips_through_prost() -> eyre::Result<(
     let status_only = wallet::TransactionRequest {
         transaction_id: "ab".repeat(32),
         at_epoch_id: Some(9),
-        at_visible_tip: Some(wallet::BlockTip {
+        at_visible_tip: Some(chain::BlockId {
             height: 7,
-            hash: "cd".repeat(32),
+            block_hash: "cd".repeat(32),
         }),
         status_only: true,
     };
@@ -1150,15 +1162,15 @@ fn transaction_request_status_only_round_trips_through_prost() -> eyre::Result<(
     encoded.extend_from_slice(&[0x20, 1]);
     assert_eq!(status_only.encode_to_vec(), encoded);
     let pin = wallet::TransactionRequest::decode(&[0x1a, 0x00][..])?;
-    assert_eq!(pin.at_visible_tip, Some(wallet::BlockTip::default()));
+    assert_eq!(pin.at_visible_tip, Some(chain::BlockId::default()));
     assert!(!pin.status_only);
     Ok(())
 }
 
 /// Coinbase position zero and an unreported position have distinct encodings.
 #[test]
-fn transparent_unspent_output_tx_index_in_block_keeps_presence() -> eyre::Result<()> {
-    let output = |tx_index_in_block| wallet::TransparentUnspentOutput {
+fn transparent_unspent_output_transaction_index_keeps_presence() -> eyre::Result<()> {
+    let output = |transaction_index| wallet::TransparentUnspentOutput {
         lock_hash: vec![0xAB; 32],
         lock: Some(wallet::transparent_unspent_output::Lock::ScriptPubKey(
             vec![0x76, 0xa9],
@@ -1170,11 +1182,11 @@ fn transparent_unspent_output_tx_index_in_block_keeps_presence() -> eyre::Result
         value_zat: 625_000_000,
         block_height: 41,
         block_hash: "44".repeat(32),
-        tx_index_in_block,
+        transaction_index,
     };
-    for tx_index_in_block in [Some(0), Some(7), None] {
-        let decoded = round_trip(&output(tx_index_in_block))?;
-        assert_eq!(decoded.tx_index_in_block, tx_index_in_block);
+    for transaction_index in [Some(0), Some(7), None] {
+        let decoded = round_trip(&output(transaction_index))?;
+        assert_eq!(decoded.transaction_index, transaction_index);
     }
 
     let coinbase = output(Some(0)).encode_to_vec();
@@ -1187,10 +1199,10 @@ fn transparent_unspent_output_tx_index_in_block_keeps_presence() -> eyre::Result
     Ok(())
 }
 
-/// The shared lock codec carries `tx_index_in_block` for script and
+/// The shared lock codec carries `transaction_index` for script and
 /// post-quantum outputs alike, and keeps an absent position absent.
 #[test]
-fn transparent_unspent_output_codec_carries_tx_index_in_block_for_every_lock() -> eyre::Result<()> {
+fn transparent_unspent_output_codec_carries_transaction_index_for_every_lock() -> eyre::Result<()> {
     for lock in [
         TransparentLock::script(vec![0x76, 0xa9]),
         TransparentLock::PostQuantum {
@@ -1199,15 +1211,15 @@ fn transparent_unspent_output_codec_carries_tx_index_in_block_for_every_lock() -
             commitment: [0x5c; 32],
         },
     ] {
-        for tx_index_in_block in [Some(0), Some(7), None] {
+        for transaction_index in [Some(0), Some(7), None] {
             let output = TransparentUnspentOutput {
-                tx_index_in_block,
+                transaction_index,
                 ..unspent_output_with_lock(lock.clone())
             };
             let message = round_trip(&transparent_unspent_output_message(&output))?;
-            assert_eq!(message.tx_index_in_block, tx_index_in_block);
+            assert_eq!(message.transaction_index, transaction_index);
             let decoded = transparent_unspent_output_from_message(message)?;
-            assert_eq!(decoded.tx_index_in_block, tx_index_in_block);
+            assert_eq!(decoded.transaction_index, transaction_index);
             assert_eq!(decoded, output);
         }
     }
@@ -1328,7 +1340,7 @@ fn transparent_address_tx_ids_chunk_item_round_trips_through_prost() -> eyre::Re
             wallet::TransparentAddressTxId {
                 transaction_id: "55".repeat(32),
                 block_height: 41,
-                tx_index_in_block: 3,
+                transaction_index: 3,
                 block_hash: "66".repeat(32),
                 cursor: vec![0x01, 0x02],
             },
@@ -1338,7 +1350,7 @@ fn transparent_address_tx_ids_chunk_item_round_trips_through_prost() -> eyre::Re
     assert!(matches!(
         decoded.body,
         Some(wallet::transparent_address_tx_ids_chunk::Body::Item(entry))
-            if entry.block_height == 41 && entry.tx_index_in_block == 3
+            if entry.block_height == 41 && entry.transaction_index == 3
     ));
     Ok(())
 }
@@ -1358,6 +1370,7 @@ fn writer_status_response_round_trips_through_prost() -> eyre::Result<()> {
             upstream_health_reason: "ok".to_owned(),
         }),
         reorg_window_exceeded: None,
+        ..Default::default()
     };
     let decoded_response = round_trip(&response)?;
 
@@ -1426,7 +1439,7 @@ fn canonical_writer_status_admitted_schedule_round_trips_through_prost() -> eyre
             },
         ],
     )?;
-    let response = ingest::CanonicalWriterStatusResponse {
+    let response = ingest::WriterStatusResponse {
         network_name: "zcash-testnet".to_owned(),
         fence: None,
         oldest_retained_event_sequence: 1,
@@ -1437,6 +1450,7 @@ fn canonical_writer_status_admitted_schedule_round_trips_through_prost() -> eyre
         tip_unconfirmed: false,
         canonical_store_damaged: None,
         upgrade_not_decodable: None,
+        ..Default::default()
     };
     let schedule = round_trip(&response)?
         .network_upgrade_schedule
@@ -1466,6 +1480,7 @@ fn writer_phase_enum_round_trips_each_variant() -> eyre::Result<()> {
             gap_blocks: None,
             upstream_not_ready: None,
             reorg_window_exceeded: None,
+            ..Default::default()
         };
         let decoded = round_trip(&response)?;
         assert_eq!(decoded.phase(), phase, "phase round-trip failed: {phase:?}");
@@ -1487,6 +1502,7 @@ fn parked_writer_status_round_trips_its_reorg_halt_without_a_chain_view() -> eyr
             configured: 1_000,
             covered: Some(1_000),
         }),
+        ..Default::default()
     };
     let decoded = round_trip(&response)?;
     assert_eq!(decoded.chain_view, None);
@@ -1516,7 +1532,7 @@ fn parked_canonical_writer_status_round_trips_its_reorg_halt_with_the_frozen_fen
         configured: 1_000,
         covered: Some(1_000),
     };
-    let response = ingest::CanonicalWriterStatusResponse {
+    let response = ingest::WriterStatusResponse {
         network_name: "zcash-regtest".to_owned(),
         fence: Some(ingest::CanonicalWriterFence {
             chain_epoch_id: 7,
@@ -1530,6 +1546,7 @@ fn parked_canonical_writer_status_round_trips_its_reorg_halt_with_the_frozen_fen
         tip_unconfirmed: true,
         canonical_store_damaged: None,
         upgrade_not_decodable: None,
+        ..Default::default()
     };
     let decoded = round_trip(&response)?;
     assert_eq!(decoded.reorg_window_exceeded, Some(halt));
@@ -1543,7 +1560,7 @@ fn parked_canonical_writer_status_round_trips_its_reorg_halt_with_the_frozen_fen
 
 #[test]
 fn canonical_writer_status_round_trips_an_unconfirmed_tip() -> eyre::Result<()> {
-    let response = ingest::CanonicalWriterStatusResponse {
+    let response = ingest::WriterStatusResponse {
         network_name: "zcash-regtest".to_owned(),
         fence: Some(ingest::CanonicalWriterFence {
             chain_epoch_id: 7,
@@ -1556,13 +1573,14 @@ fn canonical_writer_status_round_trips_an_unconfirmed_tip() -> eyre::Result<()> 
         tip_unconfirmed: true,
         canonical_store_damaged: None,
         upgrade_not_decodable: None,
+        ..Default::default()
     };
     let decoded = round_trip(&response)?;
     assert!(decoded.tip_unconfirmed);
     assert_eq!(decoded.reorg_window_exceeded, None);
     // A writer that predates the field encodes nothing, which decodes as a
     // confirmed tip.
-    let legacy = ingest::CanonicalWriterStatusResponse {
+    let legacy = ingest::WriterStatusResponse {
         tip_unconfirmed: false,
         ..decoded
     };
@@ -1576,7 +1594,7 @@ fn canonical_writer_status_round_trips_store_damage_beside_the_fence() -> eyre::
         Some(BlockHeight::new(1_687_104)),
         Some(zinder_core::ShieldedProtocol::Orchard),
     );
-    let response = ingest::CanonicalWriterStatusResponse {
+    let response = ingest::WriterStatusResponse {
         network_name: "zcash-regtest".to_owned(),
         fence: Some(ingest::CanonicalWriterFence {
             chain_epoch_id: 7,
@@ -1590,6 +1608,7 @@ fn canonical_writer_status_round_trips_store_damage_beside_the_fence() -> eyre::
         tip_unconfirmed: false,
         canonical_store_damaged: Some(damage),
         upgrade_not_decodable: None,
+        ..Default::default()
     };
     let decoded = round_trip(&response)?;
     assert_eq!(decoded, response);
@@ -1608,7 +1627,7 @@ fn canonical_writer_status_round_trips_store_damage_beside_the_fence() -> eyre::
     );
     // Damage at an unknown height keeps the field set with no height, which
     // is apart from damage reported at height 0.
-    let unlocated = ingest::CanonicalWriterStatusResponse {
+    let unlocated = ingest::WriterStatusResponse {
         canonical_store_damaged: Some(zinder_proto::wire::canonical_store_damaged_detail(
             None, None,
         )),
@@ -1625,7 +1644,7 @@ fn canonical_writer_status_round_trips_store_damage_beside_the_fence() -> eyre::
     );
     // A writer that predates the field encodes nothing, which decodes as an
     // undamaged store.
-    let legacy = ingest::CanonicalWriterStatusResponse {
+    let legacy = ingest::WriterStatusResponse {
         canonical_store_damaged: None,
         ..decoded
     };
@@ -1639,15 +1658,18 @@ fn tree_state_checkpoint_response_round_trips_through_prost() -> eyre::Result<()
         chain_view: Some(synthetic_chain_view()),
         height: 42,
         block_hash: "66".repeat(32),
-        payload_bytes: br#"{"hash":"block"}"#.to_vec(),
-        block_time_seconds: Some(1_774_668_700),
+        tree_state_json: br#"{"hash":"block"}"#.to_vec(),
+        block_time_unix_seconds: Some(1_774_668_700),
     };
     let decoded_response = round_trip(&response)?;
 
     assert_eq!(decoded_response.height, 42);
     assert_eq!(decoded_response.block_hash, "66".repeat(32));
-    assert_eq!(decoded_response.payload_bytes, br#"{"hash":"block"}"#);
-    assert_eq!(decoded_response.block_time_seconds, Some(1_774_668_700));
+    assert_eq!(decoded_response.tree_state_json, br#"{"hash":"block"}"#);
+    assert_eq!(
+        decoded_response.block_time_unix_seconds,
+        Some(1_774_668_700)
+    );
     assert!(decoded_response.chain_view.is_some());
 
     Ok(())
@@ -1709,7 +1731,7 @@ fn block_hash_wire_field_carries_rpc_form_hex() -> eyre::Result<()> {
     ]);
     let canonical_rpc_form = "0033f1bac622eb8f3dcc0c3a5e1a3f17dbf3a6a3af406f30e49fa0f422fcceee";
 
-    let block_id = wallet::BlockId {
+    let block_id = chain::BlockId {
         height: 4_031_230,
         block_hash: encode_rpc_block_hash_hex(internal_block_hash),
     };
@@ -1723,19 +1745,19 @@ fn block_hash_wire_field_carries_rpc_form_hex() -> eyre::Result<()> {
     Ok(())
 }
 
-fn synthetic_chain_epoch() -> wallet::ChainEpoch {
-    wallet::ChainEpoch {
+fn synthetic_chain_epoch() -> chain::ChainEpoch {
+    chain::ChainEpoch {
         chain_epoch_id: 7,
         network_name: "zcash-regtest".to_owned(),
         artifact_schema_version: 1,
-        created_at_millis: 1_774_670_400_000,
-        visible_tip: Some(wallet::BlockTip {
+        created_at_unix_millis: 1_774_670_400_000,
+        visible_tip: Some(chain::BlockId {
             height: 42,
-            hash: "11".repeat(32),
+            block_hash: "11".repeat(32),
         }),
-        settled_tip: Some(wallet::BlockTip {
+        settled_tip: Some(chain::BlockId {
             height: 40,
-            hash: "22".repeat(32),
+            block_hash: "22".repeat(32),
         }),
         sapling_commitment_tree_size: 0,
         orchard_commitment_tree_size: 0,
@@ -1743,10 +1765,9 @@ fn synthetic_chain_epoch() -> wallet::ChainEpoch {
     }
 }
 
-fn synthetic_chain_view() -> wallet::ChainView {
-    wallet::ChainView {
+fn synthetic_chain_view() -> chain::ChainView {
+    chain::ChainView {
         chain_epoch: Some(synthetic_chain_epoch()),
-        indexed_tip: None,
         upstream_tip: None,
         materialized_views: None,
     }
@@ -1763,9 +1784,9 @@ fn transparent_spend_round_trips_through_prost() -> eyre::Result<()> {
         }),
         spending_transaction_id: encode_rpc_transaction_id_hex(spending_transaction_id),
         input_index: 2,
-        spending_block: Some(wallet::BlockTip {
+        spending_block: Some(chain::BlockId {
             height: 808,
-            hash: encode_rpc_block_hash_hex(spending_block_hash),
+            block_hash: encode_rpc_block_hash_hex(spending_block_hash),
         }),
     };
 
@@ -1788,7 +1809,7 @@ fn transparent_spend_round_trips_through_prost() -> eyre::Result<()> {
         .ok_or_else(|| eyre!("decoded spend is missing its spending block"))?;
     assert_eq!(spending_block.height, 808);
     assert_eq!(
-        decode_rpc_block_hash_hex(&spending_block.hash)?,
+        decode_rpc_block_hash_hex(&spending_block.block_hash)?,
         spending_block_hash
     );
     Ok(())
@@ -1977,13 +1998,13 @@ fn event_stream_start_round_trips_each_position() -> eyre::Result<()> {
     ));
 
     let live_tail = wallet::EventStreamStart {
-        position: Some(wallet::event_stream_start::Position::LiveTail(
-            wallet::LiveTail {},
+        position: Some(wallet::event_stream_start::Position::NewEventsOnly(
+            wallet::NewEventsOnly {},
         )),
     };
     assert!(matches!(
         round_trip(&live_tail)?.position,
-        Some(wallet::event_stream_start::Position::LiveTail(_))
+        Some(wallet::event_stream_start::Position::NewEventsOnly(_))
     ));
 
     let unset = wallet::EventStreamStart { position: None };
@@ -1996,8 +2017,8 @@ fn event_stream_start_round_trips_each_position() -> eyre::Result<()> {
 fn chain_events_request_round_trips_start_and_family() -> eyre::Result<()> {
     let request = wallet::ChainEventsRequest {
         start: Some(wallet::EventStreamStart {
-            position: Some(wallet::event_stream_start::Position::LiveTail(
-                wallet::LiveTail {},
+            position: Some(wallet::event_stream_start::Position::NewEventsOnly(
+                wallet::NewEventsOnly {},
             )),
         }),
         family: wallet::ChainEventStreamFamily::Settled as i32,
@@ -2007,7 +2028,7 @@ fn chain_events_request_round_trips_start_and_family() -> eyre::Result<()> {
 
     assert!(matches!(
         decoded.start.and_then(|start| start.position),
-        Some(wallet::event_stream_start::Position::LiveTail(_))
+        Some(wallet::event_stream_start::Position::NewEventsOnly(_))
     ));
     assert_eq!(
         decoded.family,
@@ -2042,26 +2063,25 @@ fn mempool_events_request_round_trips_start() -> eyre::Result<()> {
 #[test]
 fn mempool_snapshot_response_round_trips_events_resume_cursor() -> eyre::Result<()> {
     let response = wallet::MempoolSnapshotResponse {
-        chain_view: Some(wallet::ChainView {
+        chain_view: Some(chain::ChainView {
             chain_epoch: Some(synthetic_chain_epoch()),
-            indexed_tip: None,
             upstream_tip: None,
             materialized_views: None,
         }),
         events_resume_cursor: vec![0xC4; 82],
         snapshot_age_millis: 250,
         entries: Vec::new(),
-        next_cursor: vec![0xD5; 114],
-        source_tip: Some(wallet::BlockTip {
+        next_page_cursor: vec![0xD5; 114],
+        source_tip: Some(chain::BlockId {
             height: 100,
-            hash: "11".repeat(32),
+            block_hash: "11".repeat(32),
         }),
     };
     let decoded = round_trip(&response)?;
 
     assert_eq!(decoded.events_resume_cursor, vec![0xC4; 82]);
     assert_eq!(decoded.snapshot_age_millis, 250);
-    assert_eq!(decoded.next_cursor, vec![0xD5; 114]);
+    assert_eq!(decoded.next_page_cursor, vec![0xD5; 114]);
     assert_eq!(decoded.source_tip.map(|tip| tip.height), Some(100));
     Ok(())
 }
@@ -2075,9 +2095,9 @@ fn chain_value_pools_response_preserves_source_tip_presence() -> eyre::Result<()
             monitored: true,
             chain_value_zat: Some(42),
         }],
-        source_tip: Some(wallet::BlockTip {
+        source_tip: Some(chain::BlockId {
             height: 1_234,
-            hash: "ab".repeat(32),
+            block_hash: "ab".repeat(32),
         }),
     };
     let decoded = round_trip(&response)?;
@@ -2086,7 +2106,7 @@ fn chain_value_pools_response_preserves_source_tip_presence() -> eyre::Result<()
         .ok_or_else(|| eyre!("source_tip missing"))?;
 
     assert_eq!(source_tip.height, 1_234);
-    assert_eq!(source_tip.hash, "ab".repeat(32));
+    assert_eq!(source_tip.block_hash, "ab".repeat(32));
     assert!(
         round_trip(&wallet::ChainValuePoolsAtTipResponse::default())?
             .source_tip
@@ -2107,7 +2127,7 @@ fn ops_server_info_round_trips_contract_revision() -> eyre::Result<()> {
         service_name: "zinder-query".to_owned(),
         service_version: "0.1.0".to_owned(),
         build_git_commit: "0123456789abcdef0123456789abcdef01234567".to_owned(),
-        capabilities: vec![zinder_proto::capabilities::WALLET_EVENTS_CHAIN_V1.to_owned()],
+        capabilities: vec![zinder_proto::capabilities::WALLET_CHAIN_EVENTS_V1.to_owned()],
         contract_revision: zinder_proto::CONTRACT_REVISION,
     };
     let decoded = round_trip(&server_info)?;
@@ -2215,7 +2235,7 @@ fn ops_readiness_report_round_trips_a_wallet_transition_limit_park() -> eyre::Re
 
     assert_eq!(decoded, report);
     assert_eq!(
-        ops::ReadinessCause::try_from(20)?,
+        ops::ReadinessCause::try_from(17)?,
         ops::ReadinessCause::WalletTransitionLimitExceeded
     );
     assert_eq!(
@@ -2267,7 +2287,7 @@ fn ops_readiness_report_round_trips_a_retained_history_shortfall() -> eyre::Resu
         assert_eq!(detail.required_recovery_floor, 1_900);
     }
     assert_eq!(
-        ops::ReadinessCause::try_from(22)?,
+        ops::ReadinessCause::try_from(19)?,
         ops::ReadinessCause::NodeRetainedHistoryInsufficient
     );
     assert_eq!(
@@ -2311,7 +2331,7 @@ fn ops_readiness_report_round_trips_an_undecodable_upgrade() -> eyre::Result<()>
         assert_eq!(decoded_park, park);
     }
     assert_eq!(
-        ops::ReadinessCause::try_from(23)?,
+        ops::ReadinessCause::try_from(20)?,
         ops::ReadinessCause::UpgradeNotDecodable
     );
     assert_eq!(
@@ -2329,7 +2349,7 @@ fn canonical_writer_status_round_trips_an_undecodable_upgrade_beside_the_fence()
         consensus_branch_id: 0xFFFF_FFFF,
         transaction_version: None,
     };
-    let response = ingest::CanonicalWriterStatusResponse {
+    let response = ingest::WriterStatusResponse {
         network_name: "zcash-regtest".to_owned(),
         fence: Some(ingest::CanonicalWriterFence {
             chain_epoch_id: 7,
@@ -2343,12 +2363,13 @@ fn canonical_writer_status_round_trips_an_undecodable_upgrade_beside_the_fence()
         tip_unconfirmed: false,
         canonical_store_damaged: None,
         upgrade_not_decodable: Some(park),
+        ..Default::default()
     };
     let decoded = round_trip(&response)?;
     assert_eq!(decoded, response);
     // A writer that predates the field encodes nothing, which decodes as a
     // writer that decodes every block it reached.
-    let legacy = ingest::CanonicalWriterStatusResponse {
+    let legacy = ingest::WriterStatusResponse {
         upgrade_not_decodable: None,
         ..decoded
     };
@@ -2380,7 +2401,7 @@ fn ops_readiness_report_round_trips_canonical_store_damage() -> eyre::Result<()>
 
     assert_eq!(decoded, report);
     assert_eq!(
-        ops::ReadinessCause::try_from(21)?,
+        ops::ReadinessCause::try_from(18)?,
         ops::ReadinessCause::CanonicalStoreDamaged
     );
     assert_eq!(
@@ -2401,7 +2422,7 @@ fn ops_readiness_report_round_trips_degraded_dependencies_and_served_epoch_age()
         materialized_view_identities: Vec::new(),
         degraded: vec![
             ops::ReadinessDependency {
-                input: "node_source".to_owned(),
+                dependency: "node_source".to_owned(),
                 cause: ops::ReadinessCause::NodeUnavailable as i32,
                 detail: Some(ops::ReadinessCauseDetail {
                     payload: Some(ops::readiness_cause_detail::Payload::NodeUnavailable(
@@ -2415,7 +2436,7 @@ fn ops_readiness_report_round_trips_degraded_dependencies_and_served_epoch_age()
                 }),
             },
             ops::ReadinessDependency {
-                input: "ingest_control".to_owned(),
+                dependency: "ingest_control".to_owned(),
                 cause: ops::ReadinessCause::IngestControlUnavailable as i32,
                 detail: None,
             },
@@ -2447,7 +2468,7 @@ fn tree_state_replay_refusal_is_resource_exhausted_and_retryable() -> eyre::Resu
         ops::ErrorReason::from_str_name("TREE_STATE_REPLAY_LIMIT_REACHED"),
         Some(reason)
     );
-    assert_eq!(ops::ErrorReason::try_from(54)?, reason);
+    assert_eq!(ops::ErrorReason::try_from(50)?, reason);
     let policy = zinder_proto::reason_policy(reason);
     assert_eq!(policy.code, tonic::Code::ResourceExhausted);
     assert_eq!(
@@ -2466,7 +2487,7 @@ fn broadcast_budget_refusal_is_unavailable_and_retryable() -> eyre::Result<()> {
         ops::ErrorReason::from_str_name("BROADCAST_BUDGET_EXHAUSTED"),
         Some(reason)
     );
-    assert_eq!(ops::ErrorReason::try_from(55)?, reason);
+    assert_eq!(ops::ErrorReason::try_from(51)?, reason);
     let policy = zinder_proto::reason_policy(reason);
     assert_eq!(policy.code, tonic::Code::Unavailable);
     assert_eq!(
@@ -2485,7 +2506,7 @@ fn compact_block_stream_limit_refusal_is_resource_exhausted_and_retryable() -> e
         ops::ErrorReason::from_str_name("COMPACT_BLOCK_STREAM_LIMIT_REACHED"),
         Some(reason)
     );
-    assert_eq!(ops::ErrorReason::try_from(56)?, reason);
+    assert_eq!(ops::ErrorReason::try_from(52)?, reason);
     let policy = zinder_proto::reason_policy(reason);
     assert_eq!(policy.code, tonic::Code::ResourceExhausted);
     assert_eq!(
@@ -2533,7 +2554,7 @@ fn node_rate_limited_refusal_is_unavailable_and_retryable() -> eyre::Result<()> 
         ops::ErrorReason::from_str_name("NODE_RATE_LIMITED"),
         Some(reason)
     );
-    assert_eq!(ops::ErrorReason::try_from(57)?, reason);
+    assert_eq!(ops::ErrorReason::try_from(53)?, reason);
     let policy = zinder_proto::reason_policy(reason);
     assert_eq!(policy.code, tonic::Code::Unavailable);
     assert_eq!(
@@ -2567,7 +2588,7 @@ fn served_tip_mismatch_refusal_is_unavailable_and_retryable() -> eyre::Result<()
         ops::ErrorReason::from_str_name("SERVED_TIP_MISMATCH"),
         Some(reason)
     );
-    assert_eq!(ops::ErrorReason::try_from(59)?, reason);
+    assert_eq!(ops::ErrorReason::try_from(55)?, reason);
     let policy = zinder_proto::reason_policy(reason);
     assert_eq!(policy.code, tonic::Code::Unavailable);
     assert_eq!(
@@ -2604,7 +2625,7 @@ fn served_view_changed_refusal_is_unavailable_and_retryable_without_backoff() ->
         ops::ErrorReason::from_str_name("SERVED_VIEW_CHANGED"),
         Some(reason)
     );
-    assert_eq!(ops::ErrorReason::try_from(62)?, reason);
+    assert_eq!(ops::ErrorReason::try_from(58)?, reason);
     let policy = zinder_proto::reason_policy(reason);
     assert_eq!(policy.code, tonic::Code::Unavailable);
     assert_eq!(policy.retry, zinder_proto::RetryDisposition::Retryable);
@@ -2633,17 +2654,17 @@ fn transaction_lookup_reasons_round_trip_by_name_and_scalar() -> eyre::Result<()
         (
             ops::ErrorReason::TransactionNotFound,
             "TRANSACTION_NOT_FOUND",
-            51,
+            47,
         ),
         (
             ops::ErrorReason::CanonicalHistoryUnavailable,
             "CANONICAL_HISTORY_UNAVAILABLE",
-            52,
+            48,
         ),
         (
             ops::ErrorReason::TransparentOutpointCountOutOfRange,
             "TRANSPARENT_OUTPOINT_COUNT_OUT_OF_RANGE",
-            53,
+            49,
         ),
     ] {
         assert_eq!(reason.as_str_name(), name);
@@ -2707,9 +2728,9 @@ fn visible_tip_pins_round_trip_through_prost() -> eyre::Result<()> {
     };
     assert_eq!(round_trip(&request)?, request);
 
-    let malformed = wallet::BlockTip {
+    let malformed = chain::BlockId {
         height: 42,
-        hash: "not hex".to_owned(),
+        block_hash: "not hex".to_owned(),
     };
     assert!(chain_epoch_pin_from_message(&malformed).is_err());
     Ok(())
@@ -2772,13 +2793,13 @@ fn compact_scan_and_transparent_batches_round_trip_through_prost() -> eyre::Resu
             )),
         })
         .to_vec();
-    let request = wallet::TransparentAddressBalancesRequest {
+    let request = wallet::TransparentAddressBalanceRequest {
         addresses: addresses.clone(),
         at_epoch_id: Some(7),
         at_visible_tip: None,
     };
     assert_eq!(round_trip(&request)?, request);
-    let request = wallet::TransparentAddressesUnspentOutputsRequest {
+    let request = wallet::TransparentBatchUnspentOutputsRequest {
         addresses,
         at_epoch_id: Some(7),
         at_visible_tip: None,

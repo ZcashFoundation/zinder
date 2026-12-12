@@ -21,12 +21,12 @@ use zinder_proto::capabilities::{
     EXPLORER_BLOCK_PRODUCTION_SERIES_V1, EXPLORER_BLOCK_PRODUCTION_TIME_RANGE_V1,
 };
 use zinder_proto::v1::{
+    chain::BlockId,
     explorer::{
         BlockProductionInTimeRangeRequest, BlockProductionInTimeRangeResponse,
         BlockProductionPoint, BlockProductionSeriesRequest, BlockProductionSeriesResponse,
         BlockProductionTimeRangeCoverage, BlockProductionTimeRangeReadFence, BlockSummary,
     },
-    wallet::BlockTip,
 };
 use zinder_query::CanonicalReader;
 use zinder_store::chain_epoch_message;
@@ -623,9 +623,9 @@ fn build_time_range_coverage_and_fence(
     let read_fence = BlockProductionTimeRangeReadFence {
         chain_epoch_id: epoch.id.value(),
         materialized_view_revision: mv_state.revision,
-        materialized_view_tip: Some(BlockTip {
+        materialized_view_tip: Some(BlockId {
             height: mv_state.tip_height.value(),
-            hash: encode_rpc_block_hash_hex(mv_state.tip_hash),
+            block_hash: encode_rpc_block_hash_hex(mv_state.tip_hash),
         }),
     };
     (coverage, read_fence)
@@ -697,7 +697,7 @@ fn encode_time_cursor(
     let tip_hash = fence
         .materialized_view_tip
         .as_ref()
-        .and_then(|tip| zinder_core::wire::decode_rpc_block_hash_hex(&tip.hash).ok())
+        .and_then(|tip| zinder_core::wire::decode_rpc_block_hash_hex(&tip.block_hash).ok())
         .map_or([0_u8; 32], encode_internal_block_hash);
     encoded.extend_from_slice(&tip_hash);
     encoded.extend_from_slice(time_cursor.as_bytes());

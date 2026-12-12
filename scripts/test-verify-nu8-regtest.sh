@@ -236,7 +236,7 @@ capability_mismatches() {
     server_info() { jq -nc --argjson names "$1" '{capabilities: $names, contractRevision: 1}'; }
     wallet() { jq -nc --argjson common "$(server_info "$wallet_names")" '{info: {common: $common}}'; }
     explorer() {
-      jq -nc --argjson common "$(server_info '["explorer.search_v1",
+      jq -nc --argjson common "$(server_info '["explorer.query.search_v1",
         "explorer.transparent_address.activity_v1", "explorer.transparent_address.deltas_v1",
         "explorer.transaction.detail_v1"]')" '{info: {common: $common}}'
     }
@@ -246,9 +246,9 @@ capability_mismatches() {
     check_capabilities
   )
 }
-wallet_reads='["wallet.read.transaction_by_id_v1", "wallet.read.transparent_outpoint_spend_status_v1"]'
-wallet_all='["wallet.read.transaction_by_id_v1", "wallet.read.transparent_outpoint_spend_status_v1",
-  "wallet.snapshot.mempool_v1", "wallet.events.mempool_v1"]'
+wallet_reads='["wallet.read.transaction_by_id_v1", "wallet.transparent.outpoint_spend_status_v1"]'
+wallet_all='["wallet.read.transaction_by_id_v1", "wallet.transparent.outpoint_spend_status_v1",
+  "wallet.mempool.snapshot_v1", "wallet.mempool.events_v1"]'
 ingest_all='["ingest.control.mempool_snapshot_v1", "ingest.control.mempool_transaction_v1",
   "ingest.control.mempool_events_v1"]'
 mismatches=$(capability_mismatches "$wallet_all" "$ingest_all")
@@ -257,7 +257,7 @@ mismatches=$(capability_mismatches "$(jq -c '. + ["unversioned"]' <<<"$wallet_al
 grep -q '^WalletQuery advertises a non-v1 capability' <<<"$mismatches" \
   || fail "E12 accepted an unversioned capability: $mismatches"
 mismatches=$(capability_mismatches "$wallet_reads" '[]')
-grep -q '^WalletQuery does not advertise .*"wallet.events.mempool_v1"' <<<"$mismatches" \
+grep -q '^WalletQuery does not advertise .*"wallet.mempool.events_v1"' <<<"$mismatches" \
   || fail "E12 accepted a WalletQuery without mempool capabilities: $mismatches"
 grep -q '^IngestControl does not advertise .*"ingest.control.mempool_snapshot_v1"' <<<"$mismatches" \
   || fail "E12 accepted an IngestControl without mempool capabilities: $mismatches"
@@ -488,7 +488,7 @@ long_chain_tally=$(
     local start=${BASH_REMATCH[1]} end=${BASH_REMATCH[2]} height
     ((end - start < 1000)) || { echo >&2 "BLOCK_RANGE_TOO_LARGE"; return 1; }
     for ((height = start; height <= end; height++)); do
-      printf '{"fullBlock":{"height":%d,"blockHash":"h%d","parentBlockHash":"h%d","payloadBytes":"r%d"}}\n' \
+      printf '{"fullBlock":{"height":%d,"blockHash":"h%d","previousBlockHash":"h%d","rawBlockBytes":"r%d"}}\n' \
         "$height" "$height" "$((height - 1))" "$height"
     done
   }
@@ -533,8 +533,8 @@ many_outpoints=$(
       : >"$work/seen-$first"
       stale=true
     fi
-    jq -c --argjson stale "$stale" '{chainView: {chainEpoch: {visibleTip: (if $stale then {height: 1999, hash: "old"}
-        else {height: 2000, hash: "tip"} end)}},
+    jq -c --argjson stale "$stale" '{chainView: {chainEpoch: {visibleTip: (if $stale then {height: 1999, blockHash: "old"}
+        else {height: 2000, blockHash: "tip"} end)}},
       entries: [.outpoints[] | .transaction_id as $t | .output_index as $n
         | if $stale then {unspent: {}} else {spentBy: {spendingTransactionId: ("s" + $t[1:]), inputIndex: ($n % 7),
             block: {height: (100 + $n), blockHash: ("h" + $t[1:])}, postQuantumInput: true}} end]}' <<<"$2"
@@ -561,7 +561,7 @@ extra_outpoint=$(
   echo '[{"txid":"t","n":0,"key":"t:0","status":"unspent"}]' >"$work/expected.json"
   node_tip() { echo "2000 tip"; }
   wallet() {
-    echo '{"chainView":{"chainEpoch":{"visibleTip":{"height":2000,"hash":"tip"}}},"entries":[{"unspent":{}},{"unspent":{}}]}'
+    echo '{"chainView":{"chainEpoch":{"visibleTip":{"height":2000,"blockHash":"tip"}}},"entries":[{"unspent":{}},{"unspent":{}}]}'
   }
   eval "$(extract_function in_batches)"
   eval "$(extract_function outpoint_spend_statuses)"
@@ -584,13 +584,13 @@ stale_answers=$(
     >"$work/expected.json"
   node_tip() { echo "2000 tip"; }
   wallet() {
-    jq -c '{chainView: {chainEpoch: {visibleTip: {height: 1999, hash: "old"}}}, entries: [.outpoints[] | {unspent: {}}]}' \
+    jq -c '{chainView: {chainEpoch: {visibleTip: {height: 1999, blockHash: "old"}}}, entries: [.outpoints[] | {unspent: {}}]}' \
       <<<"$2"
   }
   explorer() {
-    local tip='{"height": 2000, "hash": "tip"}' unavailable='[]'
+    local tip='{"height": 2000, "blockHash": "tip"}' unavailable='[]'
     case "$2" in
-      *'"t"'*) tip='{"height": 1999, "hash": "old"}' ;;
+      *'"t"'*) tip='{"height": 1999, "blockHash": "old"}' ;;
       *'"u"'*) unavailable='[{"fieldPath": "post_quantum_outputs.spent_by"}]' ;;
     esac
     jq -nc --argjson tip "$tip" --argjson u "$unavailable" \
@@ -611,7 +611,7 @@ stale_answers=$(
   post_quantum_detail_mismatches "$work/details-expected.json" "$work/details.jsonl"
 ) || true
 [[ "$stale_answers" == "2
-t: ExplorerQuery.TransactionDetail answered at {\"height\":1999,\"hash\":\"old\"}, not at the node tip after 0s
+t: ExplorerQuery.TransactionDetail answered at {\"height\":1999,\"blockHash\":\"old\"}, not at the node tip after 0s
 u: ExplorerQuery.TransactionDetail reported spent_by unavailable after 0s" ]] \
   || fail "answers that never reached the node tip were not each reported: $stale_answers"
 
@@ -630,7 +630,7 @@ mempool_pages=$(
     jq -nc --argjson f "$from" --argjson m "$max" '([$f + $m, 1300] | min) as $end
       | {entries: [range($f; $end) | {transactionId: "t\(.)"}], nextCursor: (if $end < 1300 then "\($end)" else "" end)}'
   }
-  wallet() { mempool_page 1024 "$2"; }
+  wallet() { mempool_page 1024 "$(jq '{max_entries,from_cursor:.page_cursor}' <<<"$2")" | jq '{entries,nextPageCursor:.nextCursor}'; }
   explorer() { mempool_page 256 "$2"; }
   lightwalletd() { echo '{"txid": "dA=="}'; }
   eval "$(extract_function pages)"
@@ -1034,11 +1034,11 @@ e11_outcome() {
       [[ "$1" == CompactBlocksInRange && "$mode" != failing ]] || return 1
       echo '{"header": {"chainEpoch": {}}}'
       [[ -s "$snapshot" ]] || return 0
-      jq -sc --arg mode "$mode" "$served"'served | {item: {height, blockHash: .hash, previousBlockHash: "p", time: 1, chainMetadata: {},
-        transactions: [.txs[] | {index: (.index | tostring), transactionId: .txid_b64, data: {feeZat: "0",
+      jq -sc --arg mode "$mode" "$served"'served | {item: {height, blockHash: .hash, previousBlockHash: "p", blockTimeUnixSeconds: 1, chainMetadata: {},
+        transactions: [.txs[] | {transactionIndex: (.index | tostring), transactionIdProtocolBytes: .txid_b64, data: {feeZat: "0",
           saplingSpends: [], saplingOutputs: [], orchardActions: [],
           ironwoodActions: [range(0; .ironwood) | {nullifier: "", cmx: "", ephemeralKey: "", ciphertext: ""}],
-          transparentInputs: [.vin[] | {previousTransactionId: .txid_b64, previousOutputIndex: .vout}],
+          transparentInputs: [.vin[] | {previousTransactionIdProtocolBytes: .txid_b64, previousOutputIndex: .vout}],
           transparentOutputs: [.vout[] | {valueZat: (.value | tostring), scriptPubKey: .script_b64}]}}]}}' \
         "$snapshot"
     }
@@ -1097,7 +1097,7 @@ empty_checks=$(
   snapshot="$work/chain.jsonl"
   snapshot_block 2 h2 '[{"version": 7}]' >"$snapshot"
   all_pools='["TRANSPARENT"]'
-  wallet() { echo '{"entries": [], "nextCursor": ""}'; }
+  wallet() { echo '{"entries": [], "nextPageCursor": ""}'; }
   explorer() { echo '{"entries": [], "nextCursor": ""}'; }
   lightwalletd() { :; }
   read_transactions() { cat >/dev/null; echo '{}' >"$1"; }
@@ -1238,7 +1238,7 @@ address_checkpoint() {
           history: [{txid: "a1", height: 2, index: 1, hash: "h2"}, $spend]} end
         | . + {record: $record})}) | from_entries' "$work/addresses.jsonl" \
       >"$work/truth.json"
-    view='{"chainEpoch": {"visibleTip": {"height": 3, "hash": "h3"}}}'
+    view='{"chainEpoch": {"visibleTip": {"height": 3, "blockHash": "h3"}}}'
     node_tip() { echo "3 h3"; }
     snapshot_node_chain() { cp "$chain" "$1"; }
     rpc() {
@@ -1258,7 +1258,7 @@ address_checkpoint() {
       jq -c --arg method "$1" --arg mode "$mode" --argjson view "$view" --slurpfile truth "$work/truth.json" "
         def lock_fields: $lock_fields;"'
         $truth[0] as $by_address
-        | if $method == "TransparentAddressBalances" then .addresses[0] as $s
+        | if $method == "TransparentAddressBalance" then .addresses[0] as $s
             | ([$by_address[] | select(.record.address == $s.address or .record.lock_hash == $s.lock_hash)][0])
             | {chainView: $view, confirmedZat: (.balance | tostring)}
           elif $method == "TransparentAddressUnspentOutputs" then $by_address[.address.address] as $t
@@ -1269,7 +1269,7 @@ address_checkpoint() {
           elif $method == "TransparentAddressTxIdsInRange" then $by_address[.address.address] as $t
             | ((.from_cursor // "0") | tonumber) as $k
             | {header: $view}, ($t.history[$k] // empty | {item: {transactionId: .txid, blockHeight: .height,
-                txIndexInBlock: .index, blockHash: .hash, cursor: "\($k + 1)"}})
+                transactionIndex: .index, blockHash: .hash, cursor: "\($k + 1)"}})
           elif $method == "TransparentOutpointSpendStatus" then {chainView: $view, entries: [.outpoints[]
             | if .transaction_id == "a1" and .output_index == 1 then {spentBy: {spendingTransactionId: "b1",
                 inputIndex: 0, block: {height: 3, blockHash: "h3"}, postQuantumInput: true}}
@@ -1290,7 +1290,7 @@ address_checkpoint() {
                else "" end)}
         elif $method == "TransactionDetail" and .transaction_id == "a1" then {freshness: {chainView: $view},
           postQuantumOutputs: [{outputIndex: 1, valueZat: "5", spentBy: {spendingTransactionId: "b1",
-            inputIndex: 0, spendingBlock: {height: 3, hash: "h3"}}}]}
+            inputIndex: 0, spendingBlock: {height: 3, blockHash: "h3"}}}]}
         else error("unexpected ExplorerQuery.\($method)") end' <<<"$2"
     }
     lightwalletd_at() {
@@ -1367,20 +1367,20 @@ e4_populated=$(
   jq -c '.height as $h | .txs[] | select(.version == 7 or (.pqvin | length) + (.pqvout | length) > 0)
     | . + {height: $h}' "$snapshot" >"$work/v7-transactions.jsonl"
   jq -n --arg c "$commitment_b64" '{
-    a1: {txid: "a1", native: {location: {mined: {location: {blockHeight: 2, txIndexInBlock: 1},
+    a1: {txid: "a1", native: {location: {mined: {location: {blockHeight: 2, transactionIndex: 1},
         rawTransactionBytes: "AA=="}}},
       detail: {facts: {counts: {transparentInputCount: 0, transparentOutputCount: 2}},
         transparentOutputs: [{outputIndex: 0, output: {valueZat: "10", scriptPubKey: "dqk="}}],
         postQuantumOutputs: [{outputIndex: 1, valueZat: "5", lock: {format: 0, scheme: 1, commitment: $c}}],
         postQuantumInputs: []}},
-    b1: {txid: "b1", native: {location: {mined: {location: {blockHeight: 3, txIndexInBlock: 1},
+    b1: {txid: "b1", native: {location: {mined: {location: {blockHeight: 3, transactionIndex: 1},
         rawTransactionBytes: "AA=="}}},
       detail: {facts: {counts: {transparentInputCount: 3, transparentOutputCount: 1}},
         transparentOutputs: [{outputIndex: 0, output: {valueZat: "4", scriptPubKey: "dqk="}}],
         postQuantumOutputs: [],
         postQuantumInputs: [{inputIndex: 0, spentOutpoint: {transactionId: "a1", outputIndex: 1},
           valueZat: "5"}]}},
-    c4: {txid: "c4", native: {location: {mined: {location: {blockHeight: 4, txIndexInBlock: 0},
+    c4: {txid: "c4", native: {location: {mined: {location: {blockHeight: 4, transactionIndex: 0},
         rawTransactionBytes: "AA=="}}},
       detail: {facts: {counts: {transparentInputCount: 1, transparentOutputCount: 1}},
         transparentOutputs: [],
@@ -1507,7 +1507,7 @@ pending_surfaces() {
   wallet() {
     [[ "$1" == MempoolSnapshot ]] || return 1
     listed '{"transactionId": "a1", "rawTransactionBytes": "AA==", "compactTransactionData": {"feeZat": "1000"}}' z9 \
-      | jq -sc '{entries: ., nextCursor: ""}'
+      | jq -sc '{entries: ., nextPageCursor: ""}'
   }
   explorer() {
     [[ "$1" == MempoolActivity ]] || return 1
@@ -1834,6 +1834,11 @@ grep -q '^abort: Zinder serves upgrade schedule \[\] but the node reports' <<<"$
 tip_outcome() {
   local mode=$1
   (
+    # Advance the clock only on retry. A wall-clock tick during hash
+    # conversion could otherwise consume the entire one-second test budget.
+    unset SECONDS
+    SECONDS=0
+    sleep() { SECONDS=$((SECONDS + $1)); }
     timeout_secs=1 zinder_pid=$$
     wallet() { [[ "$mode" != unanswered ]] || return 1; echo '{"visibleTipBlock": {"height": 3, "blockHash": "0a0b"}}'; }
     lightwalletd() { [[ "$mode" != unanswered ]] || return 1; echo '{"height": "3", "hash": "Cwo="}'; }
@@ -1885,12 +1890,12 @@ e16_outcome() {
         echo '{"a": {"native": null, "detail": null}}' >"$work/transaction-reads.json"
       elif [[ "$paid_fee" == null ]]; then
         jq -nc '{a: {
-          native: {location: {mined: {location: {blockHeight: 133, txIndexInBlock: 1}, rawTransactionBytes: "AA=="}}},
+          native: {location: {mined: {location: {blockHeight: 133, transactionIndex: 1}, rawTransactionBytes: "AA=="}}},
           detail: {facts: {version: {kind: "TRANSACTION_VERSION_KIND_V7"}}}
         }}' >"$work/transaction-reads.json"
       else
         jq -nc --arg fee "$paid_fee" '{a: {
-          native: {location: {mined: {location: {blockHeight: 133, txIndexInBlock: 1}, rawTransactionBytes: "AA=="}}},
+          native: {location: {mined: {location: {blockHeight: 133, transactionIndex: 1}, rawTransactionBytes: "AA=="}}},
           detail: {facts: {version: {kind: "TRANSACTION_VERSION_KIND_V7"}}, paidFeeZat: $fee}
         }}' >"$work/transaction-reads.json"
       fi

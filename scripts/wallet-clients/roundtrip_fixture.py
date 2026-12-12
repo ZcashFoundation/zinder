@@ -129,8 +129,8 @@ def verify(ready: dict, network: str, revision: str) -> dict:
         first = next(rows, None)
         require(first is not None and next(rows, None) is None, "native query returned the wrong number of blocks")
         full = first.full_block
-        require(full.height == height and full.block_hash == block_hash and full.payload_bytes
-                and full.payload_bytes == bytes.fromhex(rpc(node, "getblock", block_hash, 0)),
+        require(full.height == height and full.block_hash == block_hash and full.raw_block_bytes
+                and full.raw_block_bytes == bytes.fromhex(rpc(node, "getblock", block_hash, 0)),
                 "native full block differs from node at anchor")
         tip = call(channel, service, "VisibleTipBlock", native.VisibleTipBlockRequest(),
                    native.VisibleTipBlockResponse).visible_tip_block
@@ -145,7 +145,7 @@ def verify(ready: dict, network: str, revision: str) -> dict:
         require(-2 * 3600 <= age <= 2 * 3600 and node_tip["height"] - min(compat_tip["height"], query_tip["height"]) <= 2,
                 "live Testnet node or wallet service is behind the chain")
     return {"network": name, "revision": revision, "genesis": GENESIS[network],
-            "anchor": {"height": height, "hash": block_hash}, "full_block_sha256": sha256(full.payload_bytes).hexdigest(),
+            "anchor": {"height": height, "hash": block_hash}, "full_block_sha256": sha256(full.raw_block_bytes).hexdigest(),
             "native_full_block_capabilities": sorted(FULL_BLOCK_CAPS), "peer_count": peer_count,
             "node_tip": node_tip, "native_tip": query_tip, "compat_tip": compat_tip}
 

@@ -30,6 +30,8 @@ fn generate(repository_root: &Path, output_dir: &Path) -> Result<(), Box<dyn Err
     let darkside_root = proto_root.join("compat/darkside");
     let zebra_root = proto_root.join("external/zebra");
     let native_files = [
+        proto_root.join("zinder/v1/chain/chain.proto"),
+        proto_root.join("zinder/v1/projector/projector.proto"),
         proto_root.join("zinder/v1/wallet/wallet.proto"),
         proto_root.join("zinder/v1/ingest/ingest.proto"),
         proto_root.join("zinder/v1/explorer/explorer.proto"),

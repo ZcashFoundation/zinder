@@ -13,8 +13,8 @@ use tokio_util::sync::CancellationToken;
 use tonic::transport::Server;
 use zinder_core::Network;
 use zinder_ingest::{
-    CanonicalCheckpointStagingRoot, CanonicalControlGrpcAdapter, CanonicalFollowConfig,
-    CanonicalFollower, CanonicalStoreDamageSignal, DEFAULT_MAX_REPLACEMENT_BYTES,
+    CanonicalCheckpointStagingRoot, CanonicalControlGrpcAdapter, CanonicalControlHandle,
+    CanonicalFollowConfig, CanonicalFollower, DEFAULT_MAX_REPLACEMENT_BYTES,
     canonical_control_channel, follow_canonical_tip_with_control,
 };
 use zinder_projector::{
@@ -56,11 +56,16 @@ async fn backup_receipt_verifies_and_restores_the_owner_checkpoint_offline() -> 
     let source = ZebraJsonRpcSource::new(NETWORK, node.url(), NodeAuth::None, WAIT)?;
     let token: BearerToken = TOKEN.parse()?;
     let (handle, commands) = canonical_control_channel();
+    let reader =
+        zinder_proto::v1::ingest::ingest_control_server::IngestControlServer::with_interceptor(
+            zinder_testkit::IngestControlFixtureService::new(NETWORK)
+                .with_writer_status(Owner(handle.clone())),
+            zinder_runtime::BearerTokenServerInterceptor::new(Some(token.clone())),
+        );
     let service = CanonicalControlGrpcAdapter::new(
         handle,
         CanonicalCheckpointStagingRoot::new(staging),
         RocksDbResourceBudget::for_local_tests(),
-        CanonicalStoreDamageSignal::default(),
     )
     .with_bearer_token(Some(token.clone()))
     .with_checkpoint_bearer_token(Some(token))
@@ -102,7 +107,7 @@ async fn backup_receipt_verifies_and_restores_the_owner_checkpoint_offline() -> 
             result?;
             bail!("canonical follower exited before the backup")
         },
-        result = Server::builder().add_service(service).serve_with_incoming(TcpListenerStream::new(listener)) => {
+        result = Server::builder().add_service(service).add_service(reader).serve_with_incoming(TcpListenerStream::new(listener)) => {
             result?;
             bail!("canonical control exited before the backup")
         },
@@ -382,4 +387,17 @@ async fn receipt(command: &mut Command) -> Result<String> {
         String::from_utf8_lossy(&output.stderr)
     );
     Ok(serde_json::from_slice::<Receipt>(&output.stdout)?.manifest_sha256)
+}
+
+struct Owner(CanonicalControlHandle);
+
+#[tonic::async_trait]
+impl zinder_testkit::FixtureWriterStatus for Owner {
+    async fn writer_status(
+        &self,
+        _: tonic::Request<zinder_proto::v1::ingest::WriterStatusRequest>,
+    ) -> Result<tonic::Response<zinder_proto::v1::ingest::WriterStatusResponse>, tonic::Status>
+    {
+        self.0.writer_status().await.map(tonic::Response::new)
+    }
 }

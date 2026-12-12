@@ -37,7 +37,7 @@ use zinder_ingest::{
     follow_canonical_tip_with_control, mempool_ready_channel, read_ready_store_summary,
     spawn_node_endpoint_monitor, spawn_upstream_health_probe_task,
 };
-use zinder_proto::v1::ingest::CanonicalWriterStatusResponse;
+use zinder_proto::v1::ingest::WriterStatusResponse;
 use zinder_runtime::{
     ActiveNodeEndpoint, ComposedReadiness, Readiness, ReadinessCause, ReadinessInput,
     RuntimeService, emit_runtime_error,
@@ -2490,8 +2490,8 @@ async fn a_switch_to_a_diverged_endpoint_reports_the_tip_unconfirmed() -> TestRe
 }
 
 struct SwitchStatuses {
-    confirmed: CanonicalWriterStatusResponse,
-    after_switch: CanonicalWriterStatusResponse,
+    confirmed: WriterStatusResponse,
+    after_switch: WriterStatusResponse,
     store: RocksDbCanonicalStore,
 }
 

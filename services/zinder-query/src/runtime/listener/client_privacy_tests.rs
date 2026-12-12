@@ -42,8 +42,8 @@ const CALL_LIMIT: Duration = Duration::from_secs(10);
 /// while trace export is on.
 const DRIVEN_METHODS: [&str; 7] = [
     "TransparentAddressUnspentOutputs",
-    "TransparentAddressBalances",
-    "TransparentAddressesUnspentOutputs",
+    "TransparentAddressBalance",
+    "TransparentBatchUnspentOutputs",
     "TransparentAddressTxIdsInRange",
     "TransparentOutpointSpendStatus",
     "Transaction",
@@ -209,15 +209,15 @@ async fn drive_transparent_and_transaction_methods(
     ))
     .await;
     settle(
-        wallet.transparent_address_balances(wallet::TransparentAddressBalancesRequest {
+        wallet.transparent_address_balance(wallet::TransparentAddressBalanceRequest {
             addresses: vec![by_address(), by_lock_hash()],
             at_epoch_id: None,
             at_visible_tip: None,
         }),
     )
     .await;
-    if let Some(mut pages) = settle(wallet.transparent_addresses_unspent_outputs(
-        wallet::TransparentAddressesUnspentOutputsRequest {
+    if let Some(mut pages) = settle(wallet.transparent_batch_unspent_outputs(
+        wallet::TransparentBatchUnspentOutputsRequest {
             addresses: vec![by_lock_hash()],
             start_height: utxo_height,
             at_epoch_id: None,

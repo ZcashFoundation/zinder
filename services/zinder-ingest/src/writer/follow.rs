@@ -2623,7 +2623,7 @@ mod tests {
         require_nonempty_replacement, update_follow_wait, wait_for_mempool_hydration_change,
     };
     use crate::{
-        mempool_ready_channel,
+        CanonicalStoreDamageSignal, mempool_ready_channel,
         writer::control::{
             CanonicalControlCommand, WriterStatusContext, test_support::published_fixture_store,
         },
@@ -2683,6 +2683,7 @@ mod tests {
         let (status_reply, mut status) = oneshot::channel();
         commands
             .send(CanonicalControlCommand::WriterStatus {
+                store_damage: CanonicalStoreDamageSignal::default(),
                 reply: status_reply.into(),
             })
             .await?;

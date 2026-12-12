@@ -42,7 +42,7 @@ The Explorer reads these settings. [Configuration](../reference/configuration.md
 Plan disk, build time, and memory for the Explorer. [Deploying Zinder](../runbooks/deploying.md) sizes the whole host.
 
 - **Disk.** The views live in `<storage.path>/materialized-views`, on the canonical store's volume. The materializer pauses view work while that volume has less free space than `materializer.min_free_bytes` (10 GiB by default, `0` disables the check), logs `materialized_view_replay_volume_space_low`, and resumes once a tenth more is free. Canonical ingest and wallet serving keep running.
-- **Build time.** A new or rebuilt view store replays the canonical chain from height 1, so view-backed answers cover only the heights replayed so far, as their freshness and coverage report. Check `ExplorerQuery.ServerInfo` for the capabilities available now. Canonical-only displaced-block RPCs (`DisplacedBlockHistory`, `DisplacedBlockDetail`) become available once `zinder-explorer` opens a `READY` canonical primary as a secondary. Methods backed by materialized views (`BlockDetail`, `BlockProductionSeries`, `BlockProductionInTimeRange`, `BlockTransactions`, `CommitmentRootSearch`, fee/flow/ranking aggregates) require a running `zinder-materializer` and track view catch-up and backfill coverage (`freshness.chain_view.indexed_tip` and method coverage envelopes); `WalletQuery`-composed methods also require `explorer.wallet_query_endpoint` (`zinder-query`) to be configured and ready.
+- **Build time.** A new or rebuilt view store replays the canonical chain from height 1, so view-backed answers cover only the heights replayed so far, as their freshness and coverage report. Check `ExplorerQuery.ServerInfo` for the capabilities available now. Canonical-only displaced-block RPCs (`DisplacedBlockHistory`, `DisplacedBlockDetail`) become available once `zinder-explorer` opens a `READY` canonical primary as a secondary. Methods backed by materialized views (`BlockDetail`, `BlockProductionSeries`, `BlockProductionInTimeRange`, `BlockTransactions`, `CommitmentRootSearch`, fee/flow/ranking aggregates) require a running `zinder-materializer` and track view catch-up and backfill coverage (`freshness.chain_view.materialized_views.tip` and method coverage envelopes); `WalletQuery`-composed methods also require `explorer.wallet_query_endpoint` (`zinder-query`) to be configured and ready.
 - **Memory.** Budget extra RAM for `zinder-materializer`'s spent-output caches (up to about 375 MB each for replay and for a ranking build) and RocksDB caches, and for `zinder-explorer`'s RocksDB caches, alongside wallet serving; see [Deploying Zinder](../runbooks/deploying.md) for host memory sizing.
 
 ## How the Explorer reads data
@@ -174,11 +174,11 @@ Every `ExplorerQuery` response carries `ExplorerFreshness` at field tag 1:
 | Field | Meaning |
 | --- | --- |
 | `chain_view.chain_epoch` | The wallet chain snapshot the response was built from. Absent on `ServerInfo`. |
-| `chain_view.indexed_tip` | How far the views have replayed. Absent means unknown, never "at tip". |
+| `chain_view.materialized_views.tip` | How far the views have replayed. Absent means unknown, never "at tip". |
 | `chain_view.upstream_tip` | The node's tip from the background probe. Absent without `[node]` or before the first probe. |
 | `chain_view.materialized_views` | View health: live, catching up, or paused, with lag in blocks. |
-| `snapshot_age_millis` | Age of the mempool snapshot. Zero when the response does not read the mempool. |
-| `capability_version` | The exact capability string that produced the response. |
+| `mempool_snapshot_age_millis` | Age of the mempool snapshot. Zero when the response does not read the mempool. |
+| `capability` | The exact capability string that produced the response. |
 | `unavailable` | Field paths deliberately left absent, each with a structured `reason` and a `human_reason` sentence a UI can show as is. |
 
 View lag is the visible tip height minus the indexed tip height. Lag is reported per response. It is not a readiness cause.

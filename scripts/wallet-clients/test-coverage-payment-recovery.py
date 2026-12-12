@@ -56,7 +56,7 @@ def base(case):
                "run-wallet-roundtrip.py", "roundtrip_fixture.py", "roundtrip_wallets.py", "wallet_fixture.py",
                "run-wallet-roundtrip-regtest.py", "coverage_roundtrip.py", "coverage_evidence.py",
                "docker-compose.yml", "regtest-nu6-at-one.toml", "service_pb2.py", "compact_formats_pb2.py",
-               "wallet_pb2.py", "server_info_pb2.py"]
+               "wallet_pb2.py", "chain_pb2.py", "server_info_pb2.py"]
     if case == "transport":
         sources.append("transport-payment.py")
     pins = {"wallets": {"zingo": ZINGO, "zallet_backend": ZALLET},

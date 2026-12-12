@@ -140,7 +140,7 @@ impl MempoolSurface for IngestControlMempoolSurface {
                     .mempool_snapshot(wallet_ingest_control_request(
                         wallet::MempoolSnapshotRequest {
                             max_entries,
-                            from_cursor: from_cursor.unwrap_or_default(),
+                            page_cursor: from_cursor.unwrap_or_default(),
                         },
                     ))
                     .await
@@ -159,10 +159,10 @@ impl MempoolSurface for IngestControlMempoolSurface {
                 })
             })
             .collect::<Result<Vec<_>, _>>()?;
-        let next_cursor = if response.next_cursor.is_empty() {
+        let next_cursor = if response.next_page_cursor.is_empty() {
             None
         } else {
-            Some(response.next_cursor)
+            Some(response.next_page_cursor)
         };
         let chain_epoch = response
             .chain_view
@@ -181,11 +181,13 @@ impl MempoolSurface for IngestControlMempoolSurface {
             .ok_or_else(|| MempoolSurfaceError::Unavailable {
                 reason: "upstream mempool snapshot omitted source tip".to_owned(),
             })?;
-        let visible_tip_hash = zinder_core::wire::decode_rpc_block_hash_hex(&visible_tip.hash)
-            .map_err(|error| MempoolSurfaceError::Unavailable {
-                reason: format!("upstream mempool snapshot visible tip is invalid: {error}"),
-            })?;
-        let source_tip_hash = zinder_core::wire::decode_rpc_block_hash_hex(&source_tip.hash)
+        let visible_tip_hash = zinder_core::wire::decode_rpc_block_hash_hex(
+            &visible_tip.block_hash,
+        )
+        .map_err(|error| MempoolSurfaceError::Unavailable {
+            reason: format!("upstream mempool snapshot visible tip is invalid: {error}"),
+        })?;
+        let source_tip_hash = zinder_core::wire::decode_rpc_block_hash_hex(&source_tip.block_hash)
             .map_err(|error| MempoolSurfaceError::Unavailable {
                 reason: format!("upstream mempool snapshot source tip is invalid: {error}"),
             })?;
@@ -510,7 +512,7 @@ async fn run_ingest_control_tip_change_session(
                 {
                     visibility.observe_commit(
                         ChainEpochId::new(chain_epoch.chain_epoch_id),
-                        UnixTimestampMillis::new(chain_epoch.created_at_millis),
+                        UnixTimestampMillis::new(chain_epoch.created_at_unix_millis),
                     );
                 }
                 tip_sender.send_if_modified(|latest_event_sequence| {
@@ -538,6 +540,7 @@ async fn run_ingest_control_tip_change_session(
 #[cfg(test)]
 pub(crate) mod tests {
     use std::time::Instant;
+    use zinder_proto::v1::chain;
 
     use tokio::net::TcpListener;
     use zinder_runtime::connect_zinder_grpc;
@@ -745,15 +748,15 @@ pub(crate) mod tests {
         ) -> Result<tonic::Response<Self::VisibleChainEventsStream>, tonic::Status> {
             let envelope = wallet::ChainEventEnvelope {
                 event_sequence: 1,
-                chain_view: Some(wallet::ChainView {
-                    chain_epoch: Some(wallet::ChainEpoch {
+                chain_view: Some(chain::ChainView {
+                    chain_epoch: Some(chain::ChainEpoch {
                         chain_epoch_id: 1,
-                        created_at_millis: UnixTimestampMillis::now()
+                        created_at_unix_millis: UnixTimestampMillis::now()
                             .value()
                             .saturating_add(60_000),
-                        ..wallet::ChainEpoch::default()
+                        ..chain::ChainEpoch::default()
                     }),
-                    ..wallet::ChainView::default()
+                    ..chain::ChainView::default()
                 }),
                 ..wallet::ChainEventEnvelope::default()
             };

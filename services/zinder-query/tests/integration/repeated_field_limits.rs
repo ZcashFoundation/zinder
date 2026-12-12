@@ -184,7 +184,7 @@ async fn address_batch_requests_are_refused_before_decoding_above_the_wire_bound
         2 * zinder_core::MAX_TRANSPARENT_ADDRESSES_PER_BATCH + 1
     ];
     let balance_refusal = client
-        .transparent_address_balances(wallet::TransparentAddressBalancesRequest {
+        .transparent_address_balance(wallet::TransparentAddressBalanceRequest {
             addresses: addresses.clone(),
             at_epoch_id: None,
             at_visible_tip: None,
@@ -193,11 +193,11 @@ async fn address_batch_requests_are_refused_before_decoding_above_the_wire_bound
         .err();
     assert_refused_before_decoding(
         balance_refusal.as_ref(),
-        "TransparentAddressBalances",
+        "TransparentAddressBalance",
         "addresses",
     )?;
     let output_refusal = client
-        .transparent_addresses_unspent_outputs(wallet::TransparentAddressesUnspentOutputsRequest {
+        .transparent_batch_unspent_outputs(wallet::TransparentBatchUnspentOutputsRequest {
             addresses,
             start_height: 1,
             at_epoch_id: None,
@@ -207,7 +207,7 @@ async fn address_batch_requests_are_refused_before_decoding_above_the_wire_bound
         .err();
     assert_refused_before_decoding(
         output_refusal.as_ref(),
-        "TransparentAddressesUnspentOutputs",
+        "TransparentBatchUnspentOutputs",
         "addresses",
     )
 }

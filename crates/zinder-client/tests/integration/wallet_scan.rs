@@ -285,15 +285,15 @@ async fn transparent_address_batch_answers_at_one_epoch_and_deduplicates() -> Re
         network: NETWORK,
     })?;
     let descriptor = index.server_info().await?;
-    assert!(descriptor.supports(Capability::TransparentAddressBalances));
-    assert!(descriptor.supports(Capability::TransparentAddressesUnspentOutputs));
+    assert!(descriptor.supports(Capability::TransparentAddressBalance));
+    assert!(descriptor.supports(Capability::TransparentBatchUnspentOutputs));
     let snapshot = index.snapshot().await?;
     let batch = [addresses[1], addresses[0], addresses[1]];
-    let balance = snapshot.transparent_address_balances(&batch).await?;
+    let balance = snapshot.transparent_address_balance(&batch).await?;
     assert_eq!(balance.chain_epoch, snapshot.chain_epoch());
     assert_eq!((balance.address_count, balance.confirmed_zat), (2, 18));
     let outputs: Vec<_> = snapshot
-        .transparent_addresses_unspent_outputs(&batch, BlockHeight::new(0))
+        .transparent_batch_unspent_outputs(&batch, BlockHeight::new(0))
         .await?
         .try_collect()
         .await?;
@@ -310,7 +310,7 @@ async fn transparent_address_batch_answers_at_one_epoch_and_deduplicates() -> Re
         [addresses[1], addresses[0]]
     );
     let outputs: Vec<_> = snapshot
-        .transparent_addresses_unspent_outputs(&batch, BlockHeight::new(2))
+        .transparent_batch_unspent_outputs(&batch, BlockHeight::new(2))
         .await?
         .try_collect()
         .await?;

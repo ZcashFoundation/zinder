@@ -1120,7 +1120,7 @@ pub enum CanonicalStoreError {
 
     /// A mempool-snapshot paging cursor does not authenticate its anchor.
     #[error("mempool snapshot page cursor is invalid: {reason}")]
-    MempoolSnapshotCursorInvalid {
+    MempoolSnapshotPageCursorInvalid {
         /// Stable validation reason.
         reason: &'static str,
     },
@@ -1129,7 +1129,7 @@ pub enum CanonicalStoreError {
     #[error(
         "mempool snapshot page cursor expired: cursor anchor sequence {anchor_event_sequence}, current {current_event_sequence}"
     )]
-    MempoolSnapshotCursorExpired {
+    MempoolSnapshotPageCursorExpired {
         /// Cursor anchor sequence.
         anchor_event_sequence: u64,
         /// Current durable mempool-event sequence.

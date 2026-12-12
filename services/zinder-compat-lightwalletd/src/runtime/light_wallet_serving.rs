@@ -13,7 +13,7 @@ use std::{num::NonZeroU32, path::PathBuf, sync::Arc, time::Duration};
 use tokio::{task::JoinHandle, time::Instant};
 use tokio_util::sync::CancellationToken;
 use zinder_core::Network;
-use zinder_proto::v1::ingest::{CanonicalWriterFence, CanonicalWriterStatusResponse};
+use zinder_proto::v1::ingest::{CanonicalWriterFence, WriterStatusResponse};
 use zinder_query::{
     CanonicalReader, RocksDbCanonicalReader, StorageReadError,
     WALLET_INGEST_CONTROL_REQUEST_TIMEOUT,
@@ -214,7 +214,7 @@ impl LightWalletServingReadiness {
     }
 
     fn accepts_reader_schedule(
-        status: &CanonicalWriterStatusResponse,
+        status: &WriterStatusResponse,
         schedule: Option<&CanonicalActivationSchedule>,
     ) -> bool {
         writer_attests_network_upgrade_schedule(status, schedule)
@@ -223,7 +223,7 @@ impl LightWalletServingReadiness {
     fn observe_reader_schedule(
         &self,
         attestation: &WriterAttestation,
-        status: &CanonicalWriterStatusResponse,
+        status: &WriterStatusResponse,
         reader: &RocksDbCanonicalReader,
     ) -> bool {
         if Self::accepts_reader_schedule(status, reader.network_upgrade_schedule()) {
@@ -732,8 +732,7 @@ async fn admit_first_generation(
     config: &LightWalletServingConfig,
     resources: &SharedSecondaryResources,
     serving: FirstGenerationServing<'_>,
-) -> Result<Option<(RocksDbCanonicalReader, CanonicalWriterStatusResponse)>, LightWalletServingError>
-{
+) -> Result<Option<(RocksDbCanonicalReader, WriterStatusResponse)>, LightWalletServingError> {
     let FirstGenerationServing {
         attestation,
         readiness,
@@ -958,7 +957,7 @@ impl CanonicalFenceProbe for CandidateFenceProbe<'_> {
         Ok(Some(fence))
     }
 
-    async fn writer_status(&mut self) -> Result<CanonicalWriterStatusResponse, ConvergenceFailure> {
+    async fn writer_status(&mut self) -> Result<WriterStatusResponse, ConvergenceFailure> {
         self.awaiting_writer_status = true;
         let status = self.writer_status.fetch().await;
         self.awaiting_writer_status = status.is_err();
@@ -970,7 +969,7 @@ impl CanonicalFenceProbe for CandidateFenceProbe<'_> {
             if status.code() == tonic::Code::ResourceExhausted)
     }
 
-    fn attests_writer_schedule(&self, status: &CanonicalWriterStatusResponse) -> bool {
+    fn attests_writer_schedule(&self, status: &WriterStatusResponse) -> bool {
         self.candidate.as_ref().is_some_and(|candidate| {
             LightWalletServingReadiness::accepts_reader_schedule(
                 status,
@@ -979,7 +978,7 @@ impl CanonicalFenceProbe for CandidateFenceProbe<'_> {
         })
     }
 
-    fn observe_writer_status(&mut self, status: &CanonicalWriterStatusResponse) {
+    fn observe_writer_status(&mut self, status: &WriterStatusResponse) {
         let height = self
             .served
             .active
@@ -1008,8 +1007,7 @@ async fn converge_candidate<'a>(
     generation: CandidateGeneration<'_>,
     served: ServedReader<'a>,
     shutdown: &CancellationToken,
-) -> Result<Option<(RocksDbCanonicalSecondary, CanonicalWriterStatusResponse)>, ConvergenceFailure>
-{
+) -> Result<Option<(RocksDbCanonicalSecondary, WriterStatusResponse)>, ConvergenceFailure> {
     let retry_delay = config.catchup_interval.min(CONVERGENCE_RETRY_DELAY_CAP);
     if shutdown.is_cancelled() {
         return Ok(None);

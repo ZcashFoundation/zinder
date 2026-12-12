@@ -72,6 +72,50 @@ pub const DARKSIDE_FILE_DESCRIPTOR_SET: &[u8] = include_bytes!(concat!(
 
 /// Native Zinder protocol modules.
 pub mod v1 {
+    /// Shared block identities and chain state.
+    pub mod chain {
+        #![allow(
+            clippy::allow_attributes_without_reason,
+            clippy::default_trait_access,
+            clippy::derive_partial_eq_without_eq,
+            clippy::disallowed_names,
+            clippy::doc_markdown,
+            clippy::missing_fields_in_debug,
+            clippy::must_use_candidate,
+            clippy::too_long_first_doc_paragraph,
+            clippy::too_many_lines,
+            missing_docs,
+            reason = "Generated protobuf code mirrors owned schemas."
+        )]
+
+        include!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/generated/zinder.v1.chain.rs"
+        ));
+    }
+
+    /// Private projector control-plane protocol messages.
+    pub mod projector {
+        #![allow(
+            clippy::allow_attributes_without_reason,
+            clippy::default_trait_access,
+            clippy::derive_partial_eq_without_eq,
+            clippy::disallowed_names,
+            clippy::doc_markdown,
+            clippy::missing_fields_in_debug,
+            clippy::must_use_candidate,
+            clippy::too_long_first_doc_paragraph,
+            clippy::too_many_lines,
+            missing_docs,
+            reason = "Generated protobuf code mirrors owned schemas."
+        )]
+
+        include!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/generated/zinder.v1.projector.rs"
+        ));
+    }
+
     /// Private ingest control-plane protocol messages.
     pub mod ingest {
         #![allow(

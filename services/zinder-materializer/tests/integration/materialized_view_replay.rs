@@ -22,6 +22,7 @@ use zinder_ingest::{
     load_fresh_canonical,
 };
 use zinder_materialized_views::MaterializedViewRead;
+use zinder_materialized_views::store::MaterializedViewStatusRecord;
 use zinder_materialized_views::{
     BLOCK_SUMMARY_COLUMN_FAMILY, BLOCK_SUMMARY_CONSUMER_NAME, BlockKeyedConsumer,
     BlockSummaryConsumer, ChainEventBlockJoin, ChainEventDispatchConsumers,
@@ -41,7 +42,7 @@ use zinder_materializer::{
     MaterializerError, ReplayPrevoutCaches, TransparentAddressRankingBuildStep, VolumeSpaceGuard,
     spawn_materialized_view_tailer_task,
 };
-use zinder_proto::v1::wallet::{MaterializedViewHealth, MaterializedViewStatus};
+use zinder_proto::v1::chain::MaterializedViewHealth;
 use zinder_runtime::{ComposedReadiness, IngestPhase, Readiness};
 use zinder_source::SourceBlock;
 use zinder_store::{
@@ -1542,11 +1543,11 @@ fn chain_event_cursors(view: &MaterializedViewStore) -> Result<ChainEventCursors
 
 fn materialized_view_status(
     view: &MaterializedViewStore,
-) -> Result<MaterializedViewStatus, Box<dyn Error>> {
+) -> Result<MaterializedViewStatusRecord, Box<dyn Error>> {
     let encoded = view
         .get_materialized_view_status()?
         .ok_or("the tailer must persist a materialized-view status record")?;
-    Ok(MaterializedViewStatus::decode(encoded.as_slice())?)
+    Ok(MaterializedViewStatusRecord::decode(encoded.as_slice())?)
 }
 
 /// A published canonical store the driver tests extend, reorg, and prune.

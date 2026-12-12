@@ -35,12 +35,9 @@ use zinder_core::{
     TransparentOutpointSpendStatus, TransparentOutputFact, TransparentUnspentOutput,
     wire::encode_branch_id_hex,
 };
-use zinder_proto::{
-    compat::lightwalletd::{
-        self, compact_tx_streamer_client::CompactTxStreamerClient,
-        compact_tx_streamer_server::CompactTxStreamer,
-    },
-    v1::ingest::canonical_control_server::CanonicalControlServer,
+use zinder_proto::compat::lightwalletd::{
+    self, compact_tx_streamer_client::CompactTxStreamerClient,
+    compact_tx_streamer_server::CompactTxStreamer,
 };
 use zinder_query::{
     CanonicalReader, EpochPinRetention, IndexedTransaction, RocksDbCanonicalReader,
@@ -1550,10 +1547,10 @@ async fn serve_utxo_writer_status(
     let endpoint = format!("http://{}", listener.local_addr()?);
     let task = tokio::spawn(
         Server::builder()
-            .add_service(CanonicalControlServer::new(control.clone()))
             .add_service(
                 zinder_proto::v1::ingest::ingest_control_server::IngestControlServer::new(
-                    zinder_testkit::IngestControlFixtureService::new(primary.network()),
+                    zinder_testkit::IngestControlFixtureService::new(primary.network())
+                        .with_writer_status(control.clone()),
                 ),
             )
             .serve_with_incoming_shutdown(

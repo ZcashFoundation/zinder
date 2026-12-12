@@ -24,18 +24,22 @@ different sets can share both.
 1. **A transparent method exists only when a named consumer calls it.**
    Ownership comes from the consumer's code, not from the protocol or a
    planned feature. The native surface keeps
+   `TransparentAddressBalance`, `TransparentBatchUnspentOutputs`,
    `TransparentAddressUnspentOutputs`, `TransparentAddressTxIdsInRange`
    (oldest first only), and `TransparentOutpointSpendStatus`. Adding a method
    requires a consumer call site, a serving reader, and contract tests.
-2. **No native balance, mempool-by-address, or UTXO-set summary reads.**
-   Wallets sum the unspent outputs they already read to spend. Mempool
+2. **One balance covers all distinct selectors.** `TransparentAddressBalance`
+   returns a confirmed total and a count for 1 to 256 selectors. The batch
+   output stream enforces the same bound. The single-address RPC has its own
+   capability and reports a missing selector as an invalid address. Both
+   streams return the complete unspent set at one epoch. Mempool
    watchers filter `MempoolSnapshot` and `MempoolEvents`, whose entries carry
    transparent outputs and spends. In wallet serving, the lightwalletd
    compatibility runtime still answers `GetTaddressBalance` from the same
    wallet projection rows. Light-wallet serving sums the unspent outputs the
    node reports at the served tip
    ([ADR-0003](0003-epoch-bound-reads-and-storage-roles.md) decision 7).
-   Newest-first history and balance totals belong to the Explorer.
+   Newest-first history belongs to the Explorer.
 3. **Wallet spend status comes from the wallet projection.** Its unspent rows
    decide whether an output is spent, and its spent rows name the spender.
    Both are read from one serving pair at one chain epoch, so a response never
@@ -100,7 +104,7 @@ Method responses and pinning rules are in
 ## Consequences
 
 - A removed read returns only when a consumer needs a shape the kept surface
-  cannot serve, such as a multi-address balance or an address filter on the
+  cannot serve, such as an address filter on the
   mempool feed.
 - Wallet deployments need no Explorer view store for spend status.
 - A spend-status batch reveals the addresses and exact outputs a wallet
@@ -176,6 +180,8 @@ Method responses and pinning rules are in
   layout, and a bad shared contribution would pass both checks.
 
 ## Revision history
+
+- 2026-12-12. Recorded the aggregate confirmed balance and distinct single and batch output contracts.
 
 - 2026-12-06. Decision 3 tracks post-quantum coins and names the spender's
   input list. Decision 6 replaces scheme 1 with scheme 2, whose element

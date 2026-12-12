@@ -28,11 +28,12 @@ use super::chain_epoch::epoch_block;
 use super::error::ExplorerError;
 use zinder_core::BlockHeight;
 use zinder_core::wire::encode_rpc_block_hash_hex;
-use zinder_proto::v1::explorer::{BlockSummaryRecord, ExplorerFreshness};
-use zinder_proto::v1::wallet::{
-    self, ChainView, IndexedTip, MaterializedViewHealth, MaterializedViewStatus, UpstreamTip,
-    block_selector, wallet_query_client::WalletQueryClient,
+use zinder_materialized_views::store::MaterializedViewStatusRecord;
+use zinder_proto::v1::chain::{
+    ChainView, MaterializedViewHealth, MaterializedViewStatus, MaterializedViewTip, UpstreamTip,
 };
+use zinder_proto::v1::explorer::{BlockSummaryRecord, ExplorerFreshness};
+use zinder_proto::v1::wallet::{block_selector, wallet_query_client::WalletQueryClient};
 use zinder_runtime::AuthenticatedChannel;
 use zinder_source::{NodeSource, UpstreamHealthSnapshot};
 
@@ -108,7 +109,6 @@ pub(crate) async fn attach_upstream_observation(
             None => {
                 freshness.chain_view = Some(ChainView {
                     chain_epoch: None,
-                    indexed_tip: None,
                     upstream_tip: Some(upstream_tip),
                     materialized_views: None,
                 });
@@ -126,7 +126,7 @@ pub(crate) async fn attach_upstream_observation(
 /// block-summary head is an accurate indexed tip for every capability.
 pub(crate) fn read_indexed_tip(
     materialized_view_store: &MaterializedViewStore,
-) -> Result<Option<IndexedTip>, Status> {
+) -> Result<Option<MaterializedViewTip>, Status> {
     if !materialized_view_store.has_consumer(BLOCK_SUMMARY_CONSUMER_NAME) {
         return Ok(None);
     }
@@ -139,17 +139,17 @@ pub(crate) fn read_indexed_tip(
     decode_indexed_tip(&payload).map(Some)
 }
 
-fn decode_indexed_tip(payload: &[u8]) -> Result<IndexedTip, Status> {
+fn decode_indexed_tip(payload: &[u8]) -> Result<MaterializedViewTip, Status> {
     let summary = BlockSummaryRecord::decode(payload)
         .map_err(|error| {
             ExplorerError::internal(format!("BlockSummaryRecord decode failed: {error}"))
         })?
         .summary
         .ok_or_else(|| ExplorerError::internal("BlockSummaryRecord.summary missing"))?;
-    Ok(IndexedTip {
-        tip: Some(wallet::BlockTip {
+    Ok(MaterializedViewTip {
+        block: Some(zinder_proto::v1::chain::BlockId {
             height: summary.block_height,
-            hash: summary.block_hash,
+            block_hash: summary.block_hash,
         }),
         block_time_unix_seconds: summary.block_time_unix_seconds,
     })
@@ -162,7 +162,7 @@ fn decode_indexed_tip(payload: &[u8]) -> Result<IndexedTip, Status> {
 /// (`chain_epoch`), the materialized-view plane's indexed tip (the block the response
 /// actually reflects), and the persisted materialized-view status. Consumers read index
 /// lag as `chain_view.chain_epoch.visible_tip.height -
-/// chain_view.indexed_tip.tip.height`. The materialized-view identity (indexed tip
+/// chain_view.materialized_views.tip.block.height`. The materialized-view identity (indexed tip
 /// and materialized-view status) is carried whenever `materialized_view_store` is wired, so the
 /// bootstrap `ServerInfo` call reports how far the materialized views have
 /// materialized even though its `chain_epoch` is absent because it makes no
@@ -171,9 +171,9 @@ fn decode_indexed_tip(payload: &[u8]) -> Result<IndexedTip, Status> {
 /// overlaid separately by [`attach_upstream_observation`].
 pub(crate) fn build_explorer_freshness(
     materialized_view_store: Option<&MaterializedViewStore>,
-    capability_version: &str,
-    chain_epoch: Option<wallet::ChainEpoch>,
-    snapshot_age_millis: u64,
+    capability: &str,
+    chain_epoch: Option<zinder_proto::v1::chain::ChainEpoch>,
+    mempool_snapshot_age_millis: u64,
 ) -> Result<ExplorerFreshness, Status> {
     let (indexed_tip, materialized_views) = match materialized_view_store {
         Some(store) => {
@@ -181,7 +181,7 @@ pub(crate) fn build_explorer_freshness(
             let on_reported_tip = chain_epoch.as_ref().map(|epoch| {
                 indexed_tip
                     .as_ref()
-                    .and_then(|indexed| indexed.tip.as_ref())
+                    .and_then(|indexed| indexed.block.as_ref())
                     == epoch.visible_tip.as_ref()
             });
             let current = !store.replay_stop_watch().stopped();
@@ -194,9 +194,9 @@ pub(crate) fn build_explorer_freshness(
     Ok(explorer_freshness(
         indexed_tip,
         materialized_views,
-        capability_version,
+        capability,
         chain_epoch,
-        snapshot_age_millis,
+        mempool_snapshot_age_millis,
     ))
 }
 
@@ -205,49 +205,54 @@ pub(crate) fn build_explorer_freshness(
 /// failing the response.
 pub(crate) fn optional_view_freshness(
     materialized_view_store: Option<&MaterializedViewStore>,
-    capability_version: &str,
-    chain_epoch: Option<wallet::ChainEpoch>,
-    snapshot_age_millis: u64,
+    capability: &str,
+    chain_epoch: Option<zinder_proto::v1::chain::ChainEpoch>,
+    mempool_snapshot_age_millis: u64,
 ) -> ExplorerFreshness {
     build_explorer_freshness(
         materialized_view_store,
-        capability_version,
+        capability,
         chain_epoch.clone(),
-        snapshot_age_millis,
+        mempool_snapshot_age_millis,
     )
     .unwrap_or_else(|_| {
         explorer_freshness(
             None,
             None,
-            capability_version,
+            capability,
             chain_epoch,
-            snapshot_age_millis,
+            mempool_snapshot_age_millis,
         )
     })
 }
 
 fn explorer_freshness(
-    indexed_tip: Option<IndexedTip>,
+    indexed_tip: Option<MaterializedViewTip>,
     materialized_views: Option<MaterializedViewStatus>,
-    capability_version: &str,
-    chain_epoch: Option<wallet::ChainEpoch>,
-    snapshot_age_millis: u64,
+    capability: &str,
+    chain_epoch: Option<zinder_proto::v1::chain::ChainEpoch>,
+    mempool_snapshot_age_millis: u64,
 ) -> ExplorerFreshness {
     let chain_view =
         if chain_epoch.is_some() || indexed_tip.is_some() || materialized_views.is_some() {
             Some(ChainView {
                 chain_epoch,
-                indexed_tip,
                 upstream_tip: None,
-                materialized_views,
+                materialized_views: match (materialized_views, indexed_tip) {
+                    (None, None) => None,
+                    (status, tip) => Some(MaterializedViewStatus {
+                        tip,
+                        ..status.unwrap_or_default()
+                    }),
+                },
             })
         } else {
             None
         };
     ExplorerFreshness {
         chain_view,
-        snapshot_age_millis,
-        capability_version: capability_version.to_owned(),
+        mempool_snapshot_age_millis,
+        capability: capability.to_owned(),
         unavailable: Vec::new(),
     }
 }
@@ -279,19 +284,19 @@ pub(crate) enum ViewAdmission {
 /// observed, a replay-stop marker.
 pub(crate) async fn admitted_view_freshness(
     materialized_view_store: &MaterializedViewStore,
-    capability_version: &'static str,
-    chain_epoch: wallet::ChainEpoch,
+    capability: &'static str,
+    chain_epoch: zinder_proto::v1::chain::ChainEpoch,
     wallet_client: &mut WalletQueryClient<AuthenticatedChannel>,
 ) -> Result<ExplorerFreshness, Status> {
     match view_admission(materialized_view_store, &chain_epoch, wallet_client).await? {
         ViewAdmission::OnReportedChain => build_explorer_freshness(
             Some(materialized_view_store),
-            capability_version,
+            capability,
             Some(chain_epoch),
             0,
         ),
         admission @ (ViewAdmission::AheadOfFence | ViewAdmission::NotEstablished) => {
-            Err(view_admission_refused(capability_version, admission))
+            Err(view_admission_refused(capability, admission))
         }
     }
 }
@@ -314,8 +319,8 @@ pub(crate) struct FencedViewFreshness {
 /// response's rows describe.
 pub(crate) async fn view_freshness_through(
     materialized_view_store: &MaterializedViewStore,
-    capability_version: &'static str,
-    chain_epoch: wallet::ChainEpoch,
+    capability: &'static str,
+    chain_epoch: zinder_proto::v1::chain::ChainEpoch,
     wallet_client: &mut WalletQueryClient<AuthenticatedChannel>,
     end_height: u32,
 ) -> Result<FencedViewFreshness, Status> {
@@ -336,18 +341,19 @@ pub(crate) async fn view_freshness_through(
                 .await?;
     }
     if admission == ViewAdmission::NotEstablished {
-        return Err(view_admission_refused(capability_version, admission));
+        return Err(view_admission_refused(capability, admission));
     }
     let mut freshness = build_explorer_freshness(
         Some(materialized_view_store),
-        capability_version,
+        capability,
         Some(chain_epoch),
         0,
     )?;
     if admission == ViewAdmission::AheadOfFence
         && let Some(chain_view) = freshness.chain_view.as_mut()
     {
-        chain_view.indexed_tip = read_indexed_tip_at(materialized_view_store, fence)?;
+        chain_view.materialized_views.get_or_insert_default().tip =
+            read_indexed_tip_at(materialized_view_store, fence)?;
     }
     Ok(FencedViewFreshness {
         freshness,
@@ -358,13 +364,13 @@ pub(crate) async fn view_freshness_through(
 /// Like [`view_freshness_through`], for a handler fenced at the reported tip.
 pub(crate) async fn fenced_view_freshness(
     materialized_view_store: &MaterializedViewStore,
-    capability_version: &'static str,
-    chain_epoch: wallet::ChainEpoch,
+    capability: &'static str,
+    chain_epoch: zinder_proto::v1::chain::ChainEpoch,
     wallet_client: &mut WalletQueryClient<AuthenticatedChannel>,
 ) -> Result<ExplorerFreshness, Status> {
     Ok(view_freshness_through(
         materialized_view_store,
-        capability_version,
+        capability,
         chain_epoch,
         wallet_client,
         u32::MAX,
@@ -373,14 +379,14 @@ pub(crate) async fn fenced_view_freshness(
     .freshness)
 }
 
-fn view_admission_refused(capability_version: &'static str, admission: ViewAdmission) -> Status {
+fn view_admission_refused(capability: &'static str, admission: ViewAdmission) -> Status {
     let reason = if admission == ViewAdmission::AheadOfFence {
         "the materialized views are ahead of the chain the response reports"
     } else {
         "the materialized views are not on the chain the response reports"
     };
     ExplorerError::upstream_unreachable(format!(
-        "{capability_version} is unavailable because {reason}; retry once they agree"
+        "{capability} is unavailable because {reason}; retry once they agree"
     ))
     .into()
 }
@@ -389,7 +395,7 @@ fn view_admission_refused(capability_version: &'static str, admission: ViewAdmis
 /// reports, up to its tip.
 pub(crate) async fn view_admission(
     materialized_view_store: &MaterializedViewStore,
-    chain_epoch: &wallet::ChainEpoch,
+    chain_epoch: &zinder_proto::v1::chain::ChainEpoch,
     wallet_client: &mut WalletQueryClient<AuthenticatedChannel>,
 ) -> Result<ViewAdmission, Status> {
     view_admission_through(
@@ -412,11 +418,11 @@ pub(crate) async fn view_admission(
 /// Views with no block yet hold no rows to refuse.
 pub(crate) async fn view_admission_through(
     materialized_view_store: &MaterializedViewStore,
-    chain_epoch: &wallet::ChainEpoch,
+    chain_epoch: &zinder_proto::v1::chain::ChainEpoch,
     wallet_client: &mut WalletQueryClient<AuthenticatedChannel>,
     fence_height: u32,
 ) -> Result<ViewAdmission, Status> {
-    let Some(indexed) = read_indexed_tip(materialized_view_store)?.and_then(|tip| tip.tip) else {
+    let Some(indexed) = read_indexed_tip(materialized_view_store)?.and_then(|tip| tip.block) else {
         return Ok(ViewAdmission::OnReportedChain);
     };
     let Some(visible) = chain_epoch.visible_tip.as_ref() else {
@@ -427,14 +433,14 @@ pub(crate) async fn view_admission_through(
         (indexed, ViewAdmission::OnReportedChain)
     } else {
         let Some(at_fence) =
-            read_indexed_tip_at(materialized_view_store, fence)?.and_then(|tip| tip.tip)
+            read_indexed_tip_at(materialized_view_store, fence)?.and_then(|tip| tip.block)
         else {
             return Ok(ViewAdmission::NotEstablished);
         };
         (at_fence, ViewAdmission::AheadOfFence)
     };
     let on_reported_chain = if checked.height == visible.height {
-        checked.hash == visible.hash
+        checked.block_hash == visible.block_hash
     } else {
         epoch_block(
             wallet_client,
@@ -442,7 +448,7 @@ pub(crate) async fn view_admission_through(
             block_selector::Selector::Height(checked.height),
         )
         .await
-        .is_ok_and(|block| encode_rpc_block_hash_hex(block.hash) == checked.hash)
+        .is_ok_and(|block| encode_rpc_block_hash_hex(block.hash) == checked.block_hash)
     };
     Ok(if on_reported_chain {
         admitted
@@ -456,28 +462,8 @@ pub(crate) async fn view_admission_through(
 /// them.
 pub(crate) fn withhold_view_freshness(freshness: &mut ExplorerFreshness) {
     if let Some(chain_view) = freshness.chain_view.as_mut() {
-        chain_view.indexed_tip = None;
         chain_view.materialized_views = None;
         if chain_view.chain_epoch.is_none() && chain_view.upstream_tip.is_none() {
-            freshness.chain_view = None;
-        }
-    }
-}
-
-/// Sets the view status a freshness envelope reports, so every field that
-/// reports view health carries the same one.
-pub(crate) fn set_view_status(
-    freshness: &mut ExplorerFreshness,
-    status: Option<MaterializedViewStatus>,
-) {
-    if status.is_some() {
-        freshness
-            .chain_view
-            .get_or_insert_with(ChainView::default)
-            .materialized_views = status;
-    } else if let Some(chain_view) = freshness.chain_view.as_mut() {
-        chain_view.materialized_views = None;
-        if chain_view == &ChainView::default() {
             freshness.chain_view = None;
         }
     }
@@ -487,7 +473,7 @@ pub(crate) fn set_view_status(
 /// below its tip.
 pub(crate) async fn views_on_reported_chain(
     materialized_view_store: &MaterializedViewStore,
-    chain_epoch: &wallet::ChainEpoch,
+    chain_epoch: &zinder_proto::v1::chain::ChainEpoch,
     wallet_client: &mut WalletQueryClient<AuthenticatedChannel>,
 ) -> Result<bool, Status> {
     Ok(
@@ -499,7 +485,7 @@ pub(crate) async fn views_on_reported_chain(
 fn read_indexed_tip_at(
     materialized_view_store: &MaterializedViewStore,
     height: u32,
-) -> Result<Option<IndexedTip>, Status> {
+) -> Result<Option<MaterializedViewTip>, Status> {
     let Some(payload) = materialized_view_store
         .get_consumer(
             BLOCK_SUMMARY_COLUMN_FAMILY,
@@ -516,13 +502,14 @@ fn read_indexed_tip_at(
 /// supplied canonical chain epoch.
 pub(crate) fn indexed_tip_matches_chain_epoch(
     freshness: &ExplorerFreshness,
-    chain_epoch: &wallet::ChainEpoch,
+    chain_epoch: &zinder_proto::v1::chain::ChainEpoch,
 ) -> bool {
     freshness
         .chain_view
         .as_ref()
-        .and_then(|chain_view| chain_view.indexed_tip.as_ref())
-        .and_then(|indexed_tip| indexed_tip.tip.as_ref())
+        .and_then(|chain_view| chain_view.materialized_views.as_ref())
+        .and_then(|status| status.tip.as_ref())
+        .and_then(|indexed_tip| indexed_tip.block.as_ref())
         .zip(chain_epoch.visible_tip.as_ref())
         .is_some_and(|(indexed_tip, visible_tip)| indexed_tip == visible_tip)
 }
@@ -593,9 +580,16 @@ pub(crate) fn read_materialized_view_status(
 }
 
 fn decode_materialized_view_status(bytes: &[u8]) -> Result<MaterializedViewStatus, Status> {
-    MaterializedViewStatus::decode(bytes).map_err(|error| {
-        ExplorerError::internal(format!("MaterializedViewStatus decode failed: {error}")).into()
-    })
+    MaterializedViewStatusRecord::decode(bytes)
+        .map(|record| MaterializedViewStatus {
+            health: record.health,
+            tip: None,
+            lag_blocks: record.lag_blocks,
+            observed_at_millis: record.observed_at_millis,
+        })
+        .map_err(|error| {
+            ExplorerError::internal(format!("MaterializedViewStatus decode failed: {error}")).into()
+        })
 }
 
 /// Spawns the background task that refreshes the
@@ -665,7 +659,7 @@ mod tests {
             vouched_view_status_at(
                 MaterializedViewStatus {
                     health: health as i32,
-                    indexed_height: 7,
+                    tip: None,
                     lag_blocks: 0,
                     observed_at_millis,
                 },
@@ -709,17 +703,15 @@ mod tests {
     fn synthetic_freshness(chain_view: Option<ChainView>) -> ExplorerFreshness {
         ExplorerFreshness {
             chain_view,
-            snapshot_age_millis: 0,
-            capability_version: zinder_proto::capabilities::EXPLORER_OVERVIEW_SNAPSHOT_V1
-                .to_owned(),
+            mempool_snapshot_age_millis: 0,
+            capability: zinder_proto::capabilities::EXPLORER_OVERVIEW_SNAPSHOT_V1.to_owned(),
             unavailable: Vec::new(),
         }
     }
 
     fn synthetic_chain_view() -> ChainView {
         ChainView {
-            chain_epoch: Some(wallet::ChainEpoch::default()),
-            indexed_tip: None,
+            chain_epoch: Some(zinder_proto::v1::chain::ChainEpoch::default()),
             upstream_tip: None,
             materialized_views: None,
         }

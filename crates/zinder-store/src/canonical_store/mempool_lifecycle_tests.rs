@@ -171,7 +171,7 @@ fn mempool_snapshot_cursor_round_trips_its_anchor_and_paging_position()
     assert!(
         matches!(
             error,
-            CanonicalStoreError::MempoolSnapshotCursorInvalid { .. }
+            CanonicalStoreError::MempoolSnapshotPageCursorInvalid { .. }
         ),
         "unexpected tampered snapshot error: {error:?}"
     );
@@ -184,7 +184,7 @@ fn mempool_live_tail_start_skips_prior_events_and_delivers_later_appends()
     let temporary = TempDir::new()?;
     let store = ready_store(temporary.path())?;
     assert_eq!(
-        store.resolve_mempool_event_stream_start(&EventStreamStartPosition::LiveTail)?,
+        store.resolve_mempool_event_stream_start(&EventStreamStartPosition::NewEventsOnly)?,
         None,
         "live tail over an empty mempool log starts at the earliest retained event"
     );
@@ -192,7 +192,7 @@ fn mempool_live_tail_start_skips_prior_events_and_delivers_later_appends()
     let second = append_added(&store, 0xA1, UnixTimestampMillis::new(2_000))?;
 
     let head_cursor = store
-        .resolve_mempool_event_stream_start(&EventStreamStartPosition::LiveTail)?
+        .resolve_mempool_event_stream_start(&EventStreamStartPosition::NewEventsOnly)?
         .ok_or("live tail over retained events must resolve to a cursor")?;
     assert_eq!(head_cursor, second.cursor);
     assert_eq!(
@@ -525,7 +525,7 @@ async fn open_mempool_event_stream_authenticates_cursors_and_notifies_on_head_ad
     );
 
     let (after_cursor, after_sequence, head_sequence, mut head_sub) = store
-        .open_mempool_event_stream(&EventStreamStartPosition::LiveTail)?
+        .open_mempool_event_stream(&EventStreamStartPosition::NewEventsOnly)?
         .into_parts();
     assert_eq!((after_cursor, after_sequence, head_sequence), (None, 0, 0));
 
@@ -569,7 +569,7 @@ async fn open_mempool_event_stream_authenticates_cursors_and_notifies_on_head_ad
     let activations = super::test_network_upgrade_activations(Network::ZcashTestnet)?;
     let reopened = open_store(&store_path, &activations, REORG_WINDOW)?;
     let mut reopened_sub = reopened
-        .open_mempool_event_stream(&EventStreamStartPosition::LiveTail)?
+        .open_mempool_event_stream(&EventStreamStartPosition::NewEventsOnly)?
         .into_parts()
         .3;
     assert_eq!(reopened_sub.current_head_sequence(), 3);

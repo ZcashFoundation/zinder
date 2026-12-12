@@ -1,0 +1,114 @@
+syntax = "proto3";
+
+package zinder.v1.chain;
+
+// A visible, internally consistent chain snapshot used to answer a read.
+message ChainEpoch {
+  // Monotonic Zinder chain epoch identifier.
+  uint64 chain_epoch_id = 1;
+
+  // Stable public network name, such as "zcash-regtest".
+  string network_name = 2;
+
+  // Durable artifact schema version used by artifacts in this chain epoch.
+  uint32 artifact_schema_version = 3;
+
+  // Zinder wall-clock creation time for this chain epoch.
+  uint64 created_at_unix_millis = 4;
+
+  // Best visible block in this chain epoch.
+  BlockId visible_tip = 5;
+
+  // Reorg-window settlement watermark for this chain epoch. Wallets scan
+  // through visible_tip under the epoch pin and use this lower height for
+  // settlement-sensitive policy.
+  BlockId settled_tip = 6;
+
+  // Sapling note commitment tree size at the visible tip. Wallets use this to
+  // derive completed subtree counts without decoding compact-block payloads.
+  uint32 sapling_commitment_tree_size = 7;
+
+  // Orchard note commitment tree size at the visible tip.
+  uint32 orchard_commitment_tree_size = 8;
+
+  // Ironwood note commitment tree size at the visible tip.
+  uint32 ironwood_commitment_tree_size = 9;
+}
+
+// Highest block the materialized views can answer for. Replay is asynchronous,
+// so this block can trail the canonical tip in ChainEpoch.
+message MaterializedViewTip {
+  // Materialized block tip.
+  BlockId block = 1;
+
+  // Header time of the materialized block; lets consumers show the real age
+  // of the data without a second lookup.
+  int64 block_time_unix_seconds = 2;
+}
+
+// The upstream node's view of the chain.
+//
+// The upstream probe has no single block hash, so this carries heights only.
+// Both fields are optional because the source-plane probe is async; a response
+// that fires before the first probe leaves them unset. Consumers MUST treat an
+// absent value as "unknown", not zero.
+message UpstreamTip {
+  // Highest block height the upstream node has locally committed (Zebra's
+  // `blocks` from `getblockchaininfo`).
+  optional uint32 committed_height = 1;
+
+  // Highest block height the upstream node estimates exists on the network
+  // (Zebra's `estimatedheight`). Always `>= committed_height`. Use this as the
+  // denominator for sync-progress UI.
+  optional uint32 estimated_height = 2;
+}
+
+// Shared chain state for wallet, Explorer, and ingest responses.
+message ChainView {
+  // Chain epoch this response was produced from.
+  ChainEpoch chain_epoch = 1;
+
+  // Upstream node's view of the chain at response-construction time. Optional
+  // because the source-plane probe is async; an early response may fire before
+  // the first probe completes.
+  optional UpstreamTip upstream_tip = 3;
+
+  // Materialized-view status. Absent on responses without materialized views.
+  optional MaterializedViewStatus materialized_views = 4;
+}
+
+// Materialized-view lifecycle. Separates healthy replay from stalled replay,
+// which a block-count lag alone cannot express.
+enum MaterializedViewHealth {
+  MATERIALIZED_VIEW_HEALTH_UNSPECIFIED = 0;
+  // Materialized view tip is at the canonical tip; reads reflect the latest block.
+  MATERIALIZED_VIEW_HEALTH_LIVE = 1;
+  // Replay is advancing but the materialized view tip is behind the canonical tip.
+  MATERIALIZED_VIEW_HEALTH_CATCHING_UP = 2;
+  // Replay is paused (e.g. memory pressure); the materialized view tip is frozen and
+  // will not advance until the pause clears. Reads serve historical data.
+  MATERIALIZED_VIEW_HEALTH_PAUSED = 3;
+}
+
+// Operator-facing materialized-view summary.
+//
+// Written by the view owner and surfaced on `ChainView.materialized_views` and
+// `ExplorerServerInfo`. The `observed_at_millis` stamp lets a consumer detect a
+// status record that has itself gone stale.
+message MaterializedViewStatus {
+  MaterializedViewHealth health = 1;
+  // Last block used for this answer. Absent before the first block is materialized.
+  optional MaterializedViewTip tip = 2;
+  uint64 lag_blocks = 3;
+  uint64 observed_at_millis = 4;
+}
+
+// Identity of one canonical block.
+message BlockId {
+  // Height of the block.
+  uint32 height = 1;
+
+  // Canonical block hash in RPC byte order (64 lowercase hex characters).
+  // Reference: Zcash protocol spec term `\rpcByteOrder`.
+  string block_hash = 2;
+}

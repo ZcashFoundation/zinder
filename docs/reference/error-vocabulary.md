@@ -21,6 +21,11 @@ reason, because one table, `reason_policy` in
 `crates/zinder-proto/src/error_policy.rs`, assigns both. The enum is defined in
 `crates/zinder-proto/proto/zinder/v1/ops/error.proto`.
 
+The 1.0 descriptor assigns `ErrorReason` values 1 through 58 in declaration
+order. Zero means unspecified. Regenerate bindings before switching to a
+1.0 endpoint. Branch on the symbolic reason in `ErrorInfo`, since that field
+carries the name even when a generated enum also exposes its number.
+
 Transport refusals, which happen before any handler runs, carry no
 `ErrorInfo`. [Configuration](configuration.md#public-grpc-listeners) lists
 them with their status codes.
@@ -117,7 +122,7 @@ disposition and the Rust client's policy.
 | `CHAIN_EVENT_CURSOR_INVALID` | The cursor does not parse, belongs to another network, store, or stream family, or disagrees with the requested family. |
 | `ADDRESS_OUTPUT_CURSOR_INVALID` | The same, for address-output streams. |
 | `TRANSPARENT_HISTORY_CURSOR_INVALID` | The same, for transparent-history streams. |
-| `SNAPSHOT_PAGE_CURSOR_INVALID` | The same, for `MempoolSnapshot` page cursors. |
+| `MEMPOOL_SNAPSHOT_PAGE_CURSOR_INVALID` | The same, for `MempoolSnapshot` page cursors. |
 | `INVALID_ADDRESS` | The address is empty, malformed, or for another network, or a `ChainEvents` address filter has more than 256 entries. |
 | `UNSUPPORTED_SHIELDED_PROTOCOL` | The wallet protocol does not support the requested shielded protocol. |
 | `BROADCAST_TRANSACTION_TOO_LARGE` | The raw transaction is larger than 2,000,000 bytes. |
@@ -135,7 +140,7 @@ with a `type` and `subject`.
 | --- | --- |
 | `CHAIN_EVENT_CURSOR_EXPIRED` | The cursor is older than retained chain events. Client policy: `RestartFromEarliestRetained`. |
 | `MEMPOOL_EVENT_CURSOR_EXPIRED` | The event cursor is older than retained mempool events. The client reports `RefreshMempoolSnapshot`. |
-| `SNAPSHOT_PAGE_CURSOR_EXPIRED` | The snapshot page cursor is ahead of the writer’s applied events, or its pinned multi-page snapshot is no longer retained after the writer’s applied events moved on. The client reports `RefreshMempoolSnapshot`. |
+| `MEMPOOL_SNAPSHOT_PAGE_CURSOR_EXPIRED` | The snapshot page cursor is ahead of the writer’s applied events, or its pinned multi-page snapshot is no longer retained after the writer’s applied events moved on. The client reports `RefreshMempoolSnapshot`. |
 | `CHAIN_EPOCH_PIN_UNAVAILABLE` | The pinned epoch is no longer retained, or, for an `at_visible_tip` pin, no current or retained epoch of this reader has that visible tip height and hash. `ExplorerQuery` methods whose pin the wallet reader resolves return it for the same pins. `BlockTransactions` and the block-production methods return `EXPLORER_PRECONDITION_UNSATISFIED` instead ([Explorer epoch pins](../architecture/explorer-plane.md#epoch-pins)). A `TransparentAddressUnspentOutputs` or `FullBlocksInRange` stream can also end with it after sending items, when its serving pair is released or replaced; discard the partial result and read again at a newer epoch. A `CompactNullifiersInRange` stream ends with it after sending items when its epoch leaves retention; it sent only blocks of its header epoch, so resume it from the header's settled tip. A `CompactBlocksInRange` stream ends with it after sending items only when blocks above its header's settled tip changed, and its metadata then repeats that settled tip as `settled_tip_height` and `settled_tip_hash`. For either range, the settled tip is a settlement cutoff, not the last block sent: keep the sent blocks at or below it, discard the sent blocks above it, and read every requested height you did not keep at a newer epoch, as [Resume a range on one branch](../architecture/wallet-data-plane.md#resume-a-range-on-one-branch) describes. `zinder-client` reports a range that ends this way as `IndexerError::CompactRangeEpochUnavailable`. Client policy: `RefreshChainEpoch`. |
 | `SCHEMA_MISMATCH` | The store's schema does not match the running binary. |
 | `SCHEMA_TOO_NEW` | A newer Zinder wrote the store. Rolling back is unsafe. |
@@ -207,11 +212,11 @@ which is `OperatorActionRequired`.
 | `SERVED_TIP_MISMATCH` | A forwarded transparent UTXO or balance lookup in light-wallet serving answered at a different tip than the reader's served tip, or consecutive UTXO pages disagreed at that tip. Lightwalletd tree-state reads also return this reason when the pinned epoch becomes unavailable. Retry after the delay in [retry pushback](#retry-pushback). |
 | `SERVED_VIEW_CHANGED` | A light-wallet broadcast was refused before Zinder sent it, because the served chain view kept changing while Zinder verified its node. Resending is safe because this call made no submission. The response carries `grpc-retry-pushback-ms: 250`. Lightwalletd `SendTransaction` returns the same reason. A failure after Zinder sent the transaction keeps its node reason, such as `NODE_UNAVAILABLE`, because the node may hold the transaction. |
 | `STORAGE_UNAVAILABLE` | Local storage cannot serve the request. Tree-state replay returns this reason when a required checkpoint or retained header is missing, block linkage fails, or the commitments do not reach the recorded tree sizes. Native query forwards this reason for mempool reads and stream establishment when the writer’s store owner stalls or stops. The writer reserves up to one second of the caller’s deadline to return the refusal. Reads without a deadline and owner writes retain the 60-second bound. |
-| `UPSTREAM_UNREACHABLE` | A configured federated endpoint, such as the explorer's wallet query endpoint or native query's ingest control, is temporarily unreachable. |
+| `FEDERATED_ENDPOINT_UNREACHABLE` | A configured federated endpoint, such as the explorer's wallet query endpoint or native query's ingest control, is temporarily unreachable. |
 | `SERVICE_NOT_READY` | The process is alive but not ready. Metadata: `readiness_cause`, a label from [Readiness](readiness.md#readiness-causes). With `canonical_store_damaged`, retrying does not succeed until an operator rebuilds the canonical store. With `upgrade_not_decodable`, only the [requests whose answer depends on the chain tip](readiness.md#upgrade-not-decodable) fail. Their metadata adds `undecodable_height`, the first block ingest cannot decode, `consensus_branch_id`, the branch the node activates there as 8 lowercase hex digits, and, when ingest refused a transaction format or bundle rather than the branch, `transaction_version`, the refused transaction's version in decimal. The response carries `grpc-retry-pushback-ms: -1`, because retrying does not succeed until an operator upgrades Zinder or the node stops serving that block. |
 | `NO_VISIBLE_CHAIN_EPOCH` | No chain epoch has been committed yet. |
 | `BROADCAST_BUDGET_EXHAUSTED` | The process is already broadcasting its 16 MiB budget of transaction bytes. Covers lightwalletd `SendTransaction` too. The broadcast never reached a node. |
-| `BLOCKING_TASK_FAILED` | An internal background task failed. |
+| `INTERNAL_TASK_FAILED` | An internal background task failed. |
 | `UNSUPPORTED_CHAIN_EVENT` | This binary cannot represent the requested event variant. |
 | `UNSUPPORTED_BLOCK_SELECTOR` | This binary cannot represent the requested selector. |
 | `UNSUPPORTED_TRANSACTION_STATUS` | A transaction status cannot be encoded on the wire. |

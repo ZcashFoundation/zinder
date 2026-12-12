@@ -433,12 +433,12 @@ async fn tip_calls_refuse_an_old_tip_while_the_node_reports_it_is_behind() -> ey
         zinder_proto::v1::ingest::WriterStatusResponse {
             network_name: zinder_core::wire::encode_zinder_native_chain_name(Network::ZcashRegtest)
                 .to_owned(),
-            chain_view: Some(zinder_proto::v1::wallet::ChainView {
-                upstream_tip: Some(zinder_proto::v1::wallet::UpstreamTip {
+            chain_view: Some(zinder_proto::v1::chain::ChainView {
+                upstream_tip: Some(zinder_proto::v1::chain::UpstreamTip {
                     committed_height: Some(tip),
                     estimated_height: None,
                 }),
-                ..zinder_proto::v1::wallet::ChainView::default()
+                ..zinder_proto::v1::chain::ChainView::default()
             }),
             upstream_not_ready: node_health_reason.map(|reason| {
                 // Zebra's `/ready` reports carry no heights; the writer
@@ -4148,7 +4148,7 @@ impl<Inner: WalletQueryApi + Clone> WalletQueryApi for EpochPinRecorder<Inner> {
             .await
     }
 
-    async fn transparent_addresses_unspent_outputs(
+    async fn transparent_batch_unspent_outputs(
         &self,
         addresses: Vec<TransparentLockHash>,
         start_height: BlockHeight,
@@ -4156,7 +4156,7 @@ impl<Inner: WalletQueryApi + Clone> WalletQueryApi for EpochPinRecorder<Inner> {
     ) -> Result<TransparentAddressUnspentOutputs, QueryError> {
         self.record(at_epoch_id);
         self.inner
-            .transparent_addresses_unspent_outputs(addresses, start_height, at_epoch_id)
+            .transparent_batch_unspent_outputs(addresses, start_height, at_epoch_id)
             .await
     }
 

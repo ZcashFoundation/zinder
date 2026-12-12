@@ -37,7 +37,7 @@ use zinder_runtime::{
 };
 use zinder_source::{NodeCapability, NodeSource, SourceError};
 use zinder_store::{
-    CanonicalEventKind, block_tip_message, chain_epoch_message, chain_view_message,
+    CanonicalEventKind, block_id_message, chain_epoch_message, chain_view_message,
     event_stream_start_from_message,
 };
 
@@ -176,11 +176,11 @@ impl IngestControl for CanonicalIngestControlGrpcAdapter {
         // A parked writer reports its frozen fence while it still answers;
         // once its owner loop has stopped, readers still need the typed halt
         // rather than an unavailable control channel.
-        let chain_epoch = match CanonicalReadDeadline::from_request(&request)
-            .wait(self.current_chain_epoch())
+        let status = match CanonicalReadDeadline::from_request(&request)
+            .wait(self.canonical.writer_status())
             .await
         {
-            Ok(snapshot) => Some(snapshot.chain_epoch),
+            Ok(status) => Some(status),
             Err(_)
                 if matches!(
                     readiness_report.cause,
@@ -193,7 +193,7 @@ impl IngestControl for CanonicalIngestControlGrpcAdapter {
         };
         Ok(Response::new(writer_status_response(
             self.network,
-            chain_epoch,
+            status,
             &readiness_report,
             &self.readiness,
         )))
@@ -211,7 +211,7 @@ impl IngestControl for CanonicalIngestControlGrpcAdapter {
         {
             wallet::event_stream_start::Position::AfterCursor(cursor) => Some(cursor),
             wallet::event_stream_start::Position::EarliestRetained(_) => None,
-            wallet::event_stream_start::Position::LiveTail(_) => {
+            wallet::event_stream_start::Position::NewEventsOnly(_) => {
                 let snapshot = deadline.wait(self.current_chain_epoch()).await?;
                 (snapshot.fence.chain_event_sequence() != 0)
                     .then(|| {
@@ -245,7 +245,7 @@ impl IngestControl for CanonicalIngestControlGrpcAdapter {
             .wait(self.mempool.snapshot_page_at_canonical_tip(
                 &self.canonical,
                 bounded_snapshot_page_size(request.max_entries),
-                request.from_cursor,
+                request.page_cursor,
             ))
             .await?;
         let response = wallet::MempoolSnapshotResponse {
@@ -253,8 +253,8 @@ impl IngestControl for CanonicalIngestControlGrpcAdapter {
             events_resume_cursor: page.events_resume_cursor,
             snapshot_age_millis: page.snapshot_age_millis,
             entries: page.entries,
-            next_cursor: page.next_cursor,
-            source_tip: Some(block_tip_message(
+            next_page_cursor: page.next_cursor,
+            source_tip: Some(block_id_message(
                 page.source_tip.height,
                 page.source_tip.hash,
             )),
@@ -529,7 +529,7 @@ impl FollowedNode {
 
 fn writer_status_response(
     network: Network,
-    chain_epoch: Option<ChainEpoch>,
+    status: Option<WriterStatusResponse>,
     readiness_report: &ReadinessReport,
     readiness: &ComposedReadiness,
 ) -> WriterStatusResponse {
@@ -551,29 +551,31 @@ fn writer_status_response(
     } else {
         upstream_tip_from_readiness(followed_node.target_height, upstream_not_ready)
     };
-    let gap_blocks = upstream_tip
-        .as_ref()
-        .and_then(|upstream_tip| upstream_tip.committed_height)
-        .zip(chain_epoch)
-        .map(|(upstream_height, chain_epoch)| {
-            upstream_height.saturating_sub(chain_epoch.visible_tip_height.value())
-        });
-    let chain_view = chain_epoch.map(|chain_epoch| {
-        let mut chain_view = chain_view_message(chain_epoch);
-        chain_view.upstream_tip = upstream_tip;
-        chain_view
-    });
-    WriterStatusResponse {
-        chain_view,
+    let mut status = status.unwrap_or_else(|| WriterStatusResponse {
         network_name: encode_zinder_native_chain_name(network).to_owned(),
-        phase: readiness_report
-            .phase
-            .map_or(WriterPhase::Unspecified, WriterPhase::from)
-            .into(),
-        gap_blocks,
-        upstream_not_ready: upstream_not_ready.map(ops::UpstreamNotReadyDetail::from),
-        reorg_window_exceeded: readiness_report.cause.reorg_window_exceeded_detail(),
+        ..Default::default()
+    });
+    if let Some(view) = status.chain_view.as_mut() {
+        status.gap_blocks = upstream_tip
+            .as_ref()
+            .and_then(|tip| tip.committed_height)
+            .zip(
+                view.chain_epoch
+                    .as_ref()
+                    .and_then(|epoch| epoch.visible_tip.as_ref()),
+            )
+            .map(|(upstream, visible)| upstream.saturating_sub(visible.height));
+        view.upstream_tip = upstream_tip;
     }
+    status.phase = readiness_report
+        .phase
+        .map_or(WriterPhase::Unspecified, WriterPhase::from)
+        .into();
+    status.upstream_not_ready = upstream_not_ready.map(ops::UpstreamNotReadyDetail::from);
+    status.reorg_window_exceeded = status
+        .reorg_window_exceeded
+        .or_else(|| readiness_report.cause.reorg_window_exceeded_detail());
+    status
 }
 
 /// Returns the node tip to report from the follower's observed target and
@@ -585,17 +587,19 @@ fn writer_status_response(
 fn upstream_tip_from_readiness(
     followed_target: Option<u32>,
     upstream_not_ready: Option<&UpstreamNotReadyDetail>,
-) -> Option<wallet::UpstreamTip> {
+) -> Option<zinder_proto::v1::chain::UpstreamTip> {
     let committed_height = upstream_not_ready
         .and_then(|detail| detail.upstream_committed_height)
         .max(followed_target);
     let estimated_height = upstream_not_ready
         .and_then(|detail| detail.upstream_estimated_height)
         .map(|estimated| followed_target.map_or(estimated, |target| estimated.max(target)));
-    (committed_height.is_some() || estimated_height.is_some()).then_some(wallet::UpstreamTip {
-        committed_height,
-        estimated_height,
-    })
+    (committed_height.is_some() || estimated_height.is_some()).then_some(
+        zinder_proto::v1::chain::UpstreamTip {
+            committed_height,
+            estimated_height,
+        },
+    )
 }
 
 fn chain_value_pools_response(
@@ -614,7 +618,7 @@ fn chain_value_pools_response(
                 chain_value_zat: pool.chain_value_zat,
             })
             .collect(),
-        source_tip: Some(block_tip_message(source_tip.height, source_tip.hash)),
+        source_tip: Some(block_id_message(source_tip.height, source_tip.hash)),
     }
 }
 
@@ -672,8 +676,8 @@ mod tests {
         capabilities::INGEST_CONTROL_VISIBLE_CHAIN_EVENTS_V1,
         v1::{
             ingest::{
-                CanonicalWriterStatusRequest, MempoolTransactionRequest, ServerInfoRequest,
-                WriterPhase, WriterStatusRequest, canonical_control_client::CanonicalControlClient,
+                MempoolTransactionRequest, ServerInfoRequest, WriterPhase, WriterStatusRequest,
+                canonical_control_client::CanonicalControlClient,
                 ingest_control_client::IngestControlClient, ingest_control_server::IngestControl,
             },
             wallet::{
@@ -784,7 +788,7 @@ mod tests {
             .ingest_client
             .mempool_snapshot(authenticated(MempoolSnapshotRequest {
                 max_entries: 1,
-                from_cursor: Vec::new(),
+                page_cursor: Vec::new(),
             }))
             .await
         else {
@@ -826,8 +830,8 @@ mod tests {
         assert_reorg_halt(&status);
 
         let writer_status = fixture
-            .canonical_client
-            .writer_status(authenticated(CanonicalWriterStatusRequest {}))
+            .ingest_client
+            .writer_status(authenticated(WriterStatusRequest {}))
             .await?
             .into_inner();
         assert!(writer_status.fence.is_some());
@@ -974,12 +978,12 @@ mod tests {
             .ingest_client
             .mempool_snapshot(authenticated(MempoolSnapshotRequest {
                 max_entries: 1,
-                from_cursor: Vec::new(),
+                page_cursor: Vec::new(),
             }))
             .await?
             .into_inner();
         assert_eq!(first_page.entries.len(), 1);
-        assert_ne!(first_page.next_cursor, [] as [u8; 0]);
+        assert_ne!(first_page.next_page_cursor, [] as [u8; 0]);
         let resume_cursor = first_page.events_resume_cursor.clone();
 
         let late_entry = fixture_mempool_entry_with_id(0xD4, chain_epoch)?;
@@ -994,18 +998,18 @@ mod tests {
             )
             .await?;
 
-        let mut next_cursor = first_page.next_cursor;
+        let mut next_cursor = first_page.next_page_cursor;
         while !next_cursor.is_empty() {
             let later_page = fixture
                 .ingest_client
                 .mempool_snapshot(authenticated(MempoolSnapshotRequest {
                     max_entries: 1,
-                    from_cursor: next_cursor,
+                    page_cursor: next_cursor,
                 }))
                 .await?
                 .into_inner();
             assert_eq!(later_page.events_resume_cursor, resume_cursor);
-            next_cursor = later_page.next_cursor;
+            next_cursor = later_page.next_page_cursor;
         }
 
         let transaction = fixture
@@ -1073,7 +1077,7 @@ mod tests {
             .ingest_client
             .mempool_snapshot(authenticated(MempoolSnapshotRequest {
                 max_entries: 1,
-                from_cursor: Vec::new(),
+                page_cursor: Vec::new(),
             }))
             .await?
             .into_inner();
@@ -1108,7 +1112,7 @@ mod tests {
             .ingest_client
             .mempool_snapshot(authenticated(MempoolSnapshotRequest {
                 max_entries: 10,
-                from_cursor: first_page.next_cursor,
+                page_cursor: first_page.next_page_cursor,
             }))
             .await?
             .into_inner();
@@ -1117,7 +1121,7 @@ mod tests {
             second_page.entries[0].transaction_id,
             encode_rpc_transaction_id_hex(entry_b.transaction_id())
         );
-        assert_eq!(second_page.next_cursor, [] as [u8; 0]);
+        assert_eq!(second_page.next_page_cursor, [] as [u8; 0]);
 
         fixture.shutdown().await
     }
@@ -1146,7 +1150,7 @@ mod tests {
             .ingest_client
             .mempool_snapshot(authenticated(MempoolSnapshotRequest {
                 max_entries: 1,
-                from_cursor: Vec::new(),
+                page_cursor: Vec::new(),
             }))
             .await?
             .into_inner();
@@ -1167,7 +1171,7 @@ mod tests {
                 .ingest_client
                 .mempool_snapshot(authenticated(MempoolSnapshotRequest {
                     max_entries: 1,
-                    from_cursor: Vec::new(),
+                    page_cursor: Vec::new(),
                 }))
                 .await?;
         }
@@ -1176,7 +1180,7 @@ mod tests {
             .ingest_client
             .mempool_snapshot(authenticated(MempoolSnapshotRequest {
                 max_entries: 1,
-                from_cursor: oldest_walk.next_cursor,
+                page_cursor: oldest_walk.next_page_cursor,
             }))
             .await
         else {
@@ -1190,7 +1194,7 @@ mod tests {
                 .map(|detail| (detail.domain.clone(), detail.reason.clone())),
             Some((
                 zinder_proto::ZINDER_ERROR_DOMAIN.to_owned(),
-                zinder_proto::v1::ops::ErrorReason::SnapshotPageCursorExpired
+                zinder_proto::v1::ops::ErrorReason::MempoolSnapshotPageCursorExpired
                     .as_str_name()
                     .to_owned(),
             )),
@@ -1446,6 +1450,10 @@ mod tests {
             .into_inner();
         assert_eq!(response.phase(), WriterPhase::FollowingTip);
         assert_eq!(response.gap_blocks, Some(2));
+        assert_eq!(
+            response.fence.as_ref().map(|fence| fence.chain_epoch_id),
+            Some(chain_epoch.id.value())
+        );
         assert_eq!(
             response
                 .chain_view
@@ -2112,19 +2120,19 @@ mod tests {
             .ingest_client
             .mempool_snapshot(authenticated(MempoolSnapshotRequest {
                 max_entries: 1_024,
-                from_cursor: Vec::new(),
+                page_cursor: Vec::new(),
             }))
             .await?
             .into_inner();
         assert_eq!(first_page.entries.len(), 1);
         assert!(first_page.encoded_len() <= super::MAX_MEMPOOL_SNAPSHOT_RESPONSE_BYTES);
-        assert_ne!(first_page.next_cursor, [] as [u8; 0]);
+        assert_ne!(first_page.next_page_cursor, [] as [u8; 0]);
 
         let second_outcome = fixture
             .ingest_client
             .mempool_snapshot(authenticated(MempoolSnapshotRequest {
                 max_entries: 1_024,
-                from_cursor: first_page.next_cursor,
+                page_cursor: first_page.next_page_cursor,
             }))
             .await;
         let Err(status) = second_outcome else {
@@ -2184,7 +2192,7 @@ mod tests {
         let first_page = client
             .mempool_snapshot(authenticated(MempoolSnapshotRequest {
                 max_entries: 1,
-                from_cursor: Vec::new(),
+                page_cursor: Vec::new(),
             }))
             .await?
             .into_inner();
@@ -2193,7 +2201,7 @@ mod tests {
             first_page.entries[0].transaction_id,
             encode_rpc_transaction_id_hex(expected_ids[0])
         );
-        assert_ne!(first_page.next_cursor, [] as [u8; 0]);
+        assert_ne!(first_page.next_page_cursor, [] as [u8; 0]);
 
         let late_entry = synthetic_mempool_source_entry(4, 1_750_000_000_500)?;
         let late_tx_id = late_entry.transaction_id;
@@ -2203,7 +2211,7 @@ mod tests {
         let second_page = client
             .mempool_snapshot(authenticated(MempoolSnapshotRequest {
                 max_entries: 10,
-                from_cursor: first_page.next_cursor,
+                page_cursor: first_page.next_page_cursor,
             }))
             .await?
             .into_inner();
@@ -2212,7 +2220,7 @@ mod tests {
             second_page.entries[0].transaction_id,
             encode_rpc_transaction_id_hex(expected_ids[1])
         );
-        assert_eq!(second_page.next_cursor, [] as [u8; 0]);
+        assert_eq!(second_page.next_page_cursor, [] as [u8; 0]);
 
         drop(client);
         server_cancel.cancel();
@@ -2490,7 +2498,6 @@ mod tests {
             canonical.clone(),
             CanonicalCheckpointStagingRoot::new(checkpoint_staging_root),
             RocksDbResourceBudget::for_local_tests(),
-            crate::CanonicalStoreDamageSignal::default(),
         )
         .with_bearer_token(Some(bearer_token.clone()));
         let ingest_adapter = CanonicalIngestControlGrpcAdapter::new(
@@ -2534,7 +2541,7 @@ mod tests {
     ) -> Result<(), Box<dyn std::error::Error>> {
         assert_eq!(
             canonical_client
-                .writer_status(CanonicalWriterStatusRequest {})
+                .event_page(zinder_proto::v1::ingest::CanonicalEventPageRequest::default())
                 .await
                 .err()
                 .map(|status| status.code()),
@@ -2549,19 +2556,16 @@ mod tests {
             Some(Code::Unauthenticated)
         );
 
-        let canonical_status = canonical_client
-            .writer_status(authenticated(CanonicalWriterStatusRequest {}))
+        let canonical_status = ingest_client
+            .writer_status(authenticated(WriterStatusRequest {}))
             .await?
             .into_inner();
         assert_eq!(
             canonical_status.fence.map(|fence| fence.event_sequence),
             Some(1)
         );
-        let ingest_status = ingest_client
-            .writer_status(authenticated(WriterStatusRequest {}))
-            .await?
-            .into_inner();
-        assert_eq!(ingest_status.network_name, "zcash-testnet");
+        assert_eq!(canonical_status.network_name, "zcash-testnet");
+        assert!(canonical_status.chain_view.is_some());
         Ok(())
     }
 
@@ -2610,7 +2614,7 @@ mod tests {
         let snapshot = ingest_client
             .mempool_snapshot(authenticated(MempoolSnapshotRequest {
                 max_entries: 10,
-                from_cursor: Vec::new(),
+                page_cursor: Vec::new(),
             }))
             .await?
             .into_inner();
@@ -2827,7 +2831,7 @@ mod tests {
         };
 
         // 1 caught-up idle subscriber incurs zero reads/decodes while idle.
-        let single_tail = subscribe(EventStreamStartPosition::LiveTail)
+        let single_tail = subscribe(EventStreamStartPosition::NewEventsOnly)
             .await?
             .into_inner();
         tokio::task::yield_now().await;
@@ -2835,7 +2839,7 @@ mod tests {
         advance_idle_virtual_time(Duration::from_secs(5)).await;
         assert_eq!(read_idle_mempool_stats(&stats_tx).await?, single_baseline);
 
-        // Scale to 8 concurrent caught-up subscribers (LiveTail, AfterCursor, drained EarliestRetained).
+        // Scale to 8 concurrent caught-up subscribers (NewEventsOnly, AfterCursor, drained EarliestRetained).
         let mut drained = subscribe(EventStreamStartPosition::EarliestRetained)
             .await?
             .into_inner();
@@ -2847,7 +2851,7 @@ mod tests {
         let mut subscribers = vec![single_tail, drained];
         for _ in 0..3 {
             subscribers.push(
-                subscribe(EventStreamStartPosition::LiveTail)
+                subscribe(EventStreamStartPosition::NewEventsOnly)
                     .await?
                     .into_inner(),
             );
@@ -3018,7 +3022,7 @@ mod tests {
             .ingest_client
             .mempool_events(authenticated(MempoolEventsRequest {
                 start: Some(event_stream_start_message(
-                    &EventStreamStartPosition::LiveTail,
+                    &EventStreamStartPosition::NewEventsOnly,
                 )),
             }))
             .await?
@@ -3027,7 +3031,7 @@ mod tests {
             .ingest_client
             .mempool_events(authenticated(MempoolEventsRequest {
                 start: Some(event_stream_start_message(
-                    &EventStreamStartPosition::LiveTail,
+                    &EventStreamStartPosition::NewEventsOnly,
                 )),
             }))
             .await?
@@ -3040,7 +3044,7 @@ mod tests {
             &direct_adapter,
             Request::new(MempoolEventsRequest {
                 start: Some(event_stream_start_message(
-                    &EventStreamStartPosition::LiveTail,
+                    &EventStreamStartPosition::NewEventsOnly,
                 )),
             }),
         )

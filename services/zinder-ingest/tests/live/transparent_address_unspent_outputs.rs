@@ -59,7 +59,7 @@ async fn transparent_address_unspent_outputs_surface_through_typed_wallet_query(
     let wallet_query = WalletServingQuery::from_serving_pair_slot(live.slot);
     let lock_hash = TransparentLockHash::of_script_pub_key(&test_key.address_script_bytes());
     let outputs: Vec<_> = wallet_query
-        .transparent_addresses_unspent_outputs(vec![lock_hash], BlockHeight::new(0), None)
+        .transparent_batch_unspent_outputs(vec![lock_hash], BlockHeight::new(0), None)
         .await?
         .collect::<Result<_, _>>()
         .await?;

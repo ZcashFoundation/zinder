@@ -655,7 +655,7 @@ compare_chain() {
   to=$(jq -s 'map(.height) | max' "$snapshot")
   wallet_range FullBlocksInRange "$from" "$to" 2>>"$work/grpc-errors.log" \
     | jq -c 'select(.fullBlock != null) | .fullBlock
-      | {height, hash: .blockHash, parent: .parentBlockHash, raw: .payloadBytes}' >"$work/full-blocks.jsonl" \
+      | {height, hash: .blockHash, parent: .previousBlockHash, raw: .rawBlockBytes}' >"$work/full-blocks.jsonl" \
     || mismatch "$id" "WalletQuery.FullBlocksInRange from $from to $to failed; see grpc-errors.log"
   for ((height = from; height <= to; height++)); do
     explorer BlockDetail "{\"block_height\":$height}" \
@@ -816,9 +816,9 @@ zinder_address() {
   selector=$(jq -c '{address}' <<<"$record")
   by_lock=$(jq -c '{lock_hash}' <<<"$record")
   {
-    wallet TransparentAddressBalances "$(jq -nc --argjson s "$selector" '{addresses: [$s]}')" \
+    wallet TransparentAddressBalance "$(jq -nc --argjson s "$selector" '{addresses: [$s]}')" \
       | jq -c '{tip: .chainView.chainEpoch.visibleTip, value: (.confirmedZat | tonumber)}' || exit 1
-    wallet TransparentAddressBalances "$(jq -nc --argjson s "$by_lock" '{addresses: [$s]}')" \
+    wallet TransparentAddressBalance "$(jq -nc --argjson s "$by_lock" '{addresses: [$s]}')" \
       | jq -c '{tip: .chainView.chainEpoch.visibleTip, value: (.confirmedZat | tonumber)}' || exit 1
     wallet TransparentAddressUnspentOutputs "$(jq -nc --argjson s "$selector" '{address: $s}')" \
       | jq -sc '{tips: [.[] | .header // empty | .chainEpoch.visibleTip], items: [.[] | .item // empty]}' \
@@ -875,15 +875,15 @@ compare_address_program='
       + (if .postQuantum then {postQuantum} else {scriptPubKey} end)) | sort_by(.txid, .index)) as $got_utxos
   | ($node.txids | map({txid: ., height: $tx[.].height, index: $tx[.].index, hash: $tx[.].hash})
       | sort_by(.height, .index)) as $want_history
-  | ($zinder.history.items | map({txid: .transactionId, height: .blockHeight, index: .txIndexInBlock,
+  | ($zinder.history.items | map({txid: .transactionId, height: .blockHeight, index: .transactionIndex,
       hash: .blockHash})) as $got_history
   | $zinder.activity.summary as $s
   | ($node.txids | length) as $count
   | (if $zinder.balance.value != $node.balance then
-       "\($a): WalletQuery.TransparentAddressBalances confirmed_zat \($zinder.balance.value), node getaddressbalance balance \($node.balance)"
+       "\($a): WalletQuery.TransparentAddressBalance confirmed_zat \($zinder.balance.value), node getaddressbalance balance \($node.balance)"
      else empty end),
     (if $zinder.by_lock.value != $node.balance then
-       "\($a): WalletQuery.TransparentAddressBalances by lock hash \($r.lock_hash) confirmed_zat \($zinder.by_lock.value), node getaddressbalance balance \($node.balance)"
+       "\($a): WalletQuery.TransparentAddressBalance by lock hash \($r.lock_hash) confirmed_zat \($zinder.by_lock.value), node getaddressbalance balance \($node.balance)"
      else empty end),
     (if $got_utxos != $want_utxos then
        "\($a): WalletQuery.TransparentAddressUnspentOutputs \($got_utxos | map("\(.txid):\(.index)=\(.value)@\(.height)")) differ from node getaddressutxos \($want_utxos | map("\(.txid):\(.index)=\(.value)@\(.height)")) or in block hash, lock, or lock hash"
@@ -948,7 +948,7 @@ check_addresses() {
   local -a targets
   dir="$work/checkpoints/$label"
   read -r tip hash <<<"$(node_tip)"
-  tip_json=$(jq -nc --argjson h "$tip" --arg b "$hash" '{height: $h, hash: $b}')
+  tip_json=$(jq -nc --argjson h "$tip" --arg b "$hash" '{height: $h, blockHash: $b}')
   refresh_node_view "$dir" || mismatch "$id" "$label: the node chain from $activation to $tip could not be read"
   [[ -z "$postgres_active" ]] || wait_for_postgres_tip "$id" "$tip" "$hash" || true
   : >"$dir/addresses.jsonl"
@@ -1071,7 +1071,7 @@ post_quantum_detail() {
     reason=$(jq -r --argjson h "${tip:-null}" --arg b "${hash:-}" '
       .freshness.chainView.chainEpoch.visibleTip as $at
       | if .postQuantumOutputs == null then "failed or listed no post-quantum outputs"
-        elif ($at | .height != $h or .hash != $b) then "answered at \($at), not at the node tip"
+        elif ($at | .height != $h or .blockHash != $b) then "answered at \($at), not at the node tip"
         elif any((.freshness.unavailable // [])[]; .fieldPath | test("spent_by")) then "reported spent_by unavailable"
         else empty end' <<<"$answer") || reason="answered with something other than JSON"
     [[ -n "$reason" ]] || break
@@ -1108,7 +1108,7 @@ outpoint_spend_status_batch() {
     read -r tip hash <<<"$(node_tip)"
     answer=$(wallet TransparentOutpointSpendStatus "$request" 2>>"$work/grpc-errors.log") || answer='{}'
     if jq -e --argjson h "${tip:-null}" --arg b "${hash:-}" \
-      '.chainView.chainEpoch.visibleTip | .height == $h and .hash == $b' <<<"$answer" >/dev/null; then
+      '.chainView.chainEpoch.visibleTip | .height == $h and .blockHash == $b' <<<"$answer" >/dev/null; then
       at_tip=true
       break
     fi
@@ -1167,7 +1167,7 @@ post_quantum_detail_mismatches() {
             "\($k): ExplorerQuery.TransactionDetail spent_by \($z), node: unspent"
           elif $e.status == "spent" and ($z == null or $z.spendingTransactionId != $e.spender.txid
               or $z.inputIndex != $e.spender.input
-              or $z.spendingBlock != {height: $e.spender.height, hash: $e.spender.hash}) then
+              or $z.spendingBlock != {height: $e.spender.height, blockHash: $e.spender.hash}) then
             "\($k): ExplorerQuery.TransactionDetail spent_by \($z), node: post-quantum input \($e.spender.input) of \($e.spender.txid) at \($e.spender.height)"
           else empty end)
       end'
@@ -1200,7 +1200,7 @@ check_e4() {
     | $txs[] | select((.pqvin | length) + (.pqvout | length) > 0) | . as $tx
     | ($r[.txid].native.location.mined // null) as $m | ($r[.txid].detail // null) as $d
     | (if $m == null then "\(.txid): WalletQuery.Transaction does not report it mined"
-       elif $m.location.blockHeight != .height or $m.location.txIndexInBlock != .index then
+       elif $m.location.blockHeight != .height or $m.location.transactionIndex != .index then
          "\(.txid): WalletQuery.Transaction location \($m.location), node height \(.height) index \(.index)"
        else empty end),
       (if $m != null and $m.rawTransactionBytes != .hex_b64 then
@@ -1260,8 +1260,8 @@ collect_compact_blocks() {
   wallet_range CompactBlocksInRange "$activation" "$tip" 2>>"$work/grpc-errors.log" \
     | jq -c 'select(.item != null) | .item
       | {height, hash: .blockHash, txs: [(.transactions // [])[]
-      | {txid_b64: .transactionId, fee: .data.feeZat,
-         vin: [.data.transparentInputs[] | {txid_b64: .previousTransactionId, vout: .previousOutputIndex}],
+      | {txid_b64: .transactionIdProtocolBytes, fee: .data.feeZat,
+         vin: [.data.transparentInputs[] | {txid_b64: .previousTransactionIdProtocolBytes, vout: .previousOutputIndex}],
          vout: [.data.transparentOutputs[] | {value: (.valueZat | tonumber), script_b64: .scriptPubKey}],
          ironwood: (.data.ironwoodActions | length)}]}' >"$work/native-compact.jsonl" \
     || for id in E7 E11; do
@@ -1444,7 +1444,7 @@ check_lightwalletd_refusals() {
 # an empty mempool.
 read_mempool_surfaces() {
   local prefix=$1
-  pages from_cursor '.[0].nextCursor' '{"max_entries":1024}' wallet MempoolSnapshot \
+  pages page_cursor '.[0].nextPageCursor' '{"max_entries":1024}' wallet MempoolSnapshot \
     | jq -sc '{entries: [.[][].entries[]]}' >"$prefix-snapshot.json" \
     && pages from_cursor '.[0].nextCursor' '{"max_entries":256}' explorer MempoolActivity \
     | jq -sc '{entries: [.[][].entries[]]}' >"$prefix-activity.json" \
@@ -1825,9 +1825,9 @@ check_capabilities() {
   } >"$work/server-info.jsonl" 2>>"$work/grpc-errors.log"
   # shellcheck disable=SC2016 # a jq program, not a shell expansion
   lines=$(compared ServerInfo jq -rn --slurpfile infos "$work/server-info.jsonl" '
-    {WalletQuery: ["wallet.read.transaction_by_id_v1", "wallet.read.transparent_outpoint_spend_status_v1",
-         "wallet.snapshot.mempool_v1", "wallet.events.mempool_v1"],
-     ExplorerQuery: ["explorer.search_v1", "explorer.transparent_address.activity_v1",
+    {WalletQuery: ["wallet.read.transaction_by_id_v1", "wallet.transparent.outpoint_spend_status_v1",
+         "wallet.mempool.snapshot_v1", "wallet.mempool.events_v1"],
+     ExplorerQuery: ["explorer.query.search_v1", "explorer.transparent_address.activity_v1",
          "explorer.transparent_address.deltas_v1", "explorer.transaction.detail_v1"],
      IngestControl: ["ingest.control.mempool_snapshot_v1", "ingest.control.mempool_transaction_v1",
          "ingest.control.mempool_events_v1"]} as $want
@@ -2118,7 +2118,7 @@ check_e16() {
     | ($r[.txid].native.location.mined // null) as $m | ($r[.txid].detail // null) as $d
     | (-(.fee_delta // 0)) as $fee
     | (if $m == null then "\(.txid): WalletQuery.Transaction does not report it mined"
-       elif $m.location.blockHeight != .height or $m.location.txIndexInBlock != .index then
+       elif $m.location.blockHeight != .height or $m.location.transactionIndex != .index then
          "\(.txid): WalletQuery.Transaction location \($m.location), node height \(.height) index \(.index)"
        else empty end),
       (if $m != null and $m.rawTransactionBytes != .hex_b64 then

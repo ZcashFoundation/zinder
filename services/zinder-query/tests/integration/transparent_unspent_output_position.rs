@@ -16,7 +16,7 @@ use zinder_core::{
     BlockHeight, Network, TransactionId, TransparentLockHash, TransparentOutPoint,
     TransparentUnspentOutput, wire::encode_rpc_transaction_id_hex,
 };
-use zinder_proto::capabilities::WALLET_ADDRESS_TRANSPARENT_UNSPENT_OUTPUT_TX_INDEX_V1;
+use zinder_proto::capabilities::WALLET_TRANSPARENT_UNSPENT_OUTPUT_TRANSACTION_INDEX_V1;
 use zinder_proto::v1::wallet::{self, wallet_query_server::WalletQuery as WalletQueryService};
 use zinder_query::{
     AdmittedIngestControl, WalletEndpointMetadata, WalletQueryApi, WalletQueryGrpcAdapter,
@@ -116,8 +116,8 @@ async fn unspent_outputs_report_the_creating_transaction_position() -> eyre::Res
     ensure!(
         query
             .native_endpoint_capabilities()
-            .contains(WALLET_ADDRESS_TRANSPARENT_UNSPENT_OUTPUT_TX_INDEX_V1),
-        "the native query must advertise {WALLET_ADDRESS_TRANSPARENT_UNSPENT_OUTPUT_TX_INDEX_V1}"
+            .contains(WALLET_TRANSPARENT_UNSPENT_OUTPUT_TRANSACTION_INDEX_V1),
+        "the native query must advertise {WALLET_TRANSPARENT_UNSPENT_OUTPUT_TRANSACTION_INDEX_V1}"
     );
     let adapter = WalletQueryGrpcAdapter::new(query, WalletEndpointMetadata::default());
 
@@ -131,7 +131,7 @@ async fn unspent_outputs_report_the_creating_transaction_position() -> eyre::Res
         (encode_rpc_transaction_id_hex(fixture.block_two_spend), 1),
     ]);
     assert_eq!(single, expected, "TransparentAddressUnspentOutputs");
-    assert_eq!(batch, expected, "TransparentAddressesUnspentOutputs");
+    assert_eq!(batch, expected, "TransparentBatchUnspentOutputs");
     assert_eq!(
         history, expected,
         "TransparentAddressTxIdsInRange reports the same positions"
@@ -171,8 +171,8 @@ async fn single_address_positions(adapter: &NativeAdapter) -> eyre::Result<BTree
 
 async fn batch_positions(adapter: &NativeAdapter) -> eyre::Result<BTreeMap<String, u32>> {
     let stream = adapter
-        .transparent_addresses_unspent_outputs(Request::new(
-            wallet::TransparentAddressesUnspentOutputsRequest {
+        .transparent_batch_unspent_outputs(Request::new(
+            wallet::TransparentBatchUnspentOutputsRequest {
                 addresses: vec![address_lookup()],
                 start_height: 0,
                 at_epoch_id: None,
@@ -194,10 +194,10 @@ async fn output_positions(mut stream: OutputStream) -> eyre::Result<BTreeMap<Str
                 let outpoint = output
                     .outpoint
                     .ok_or_else(|| eyre!("an unspent output must name its outpoint"))?;
-                let tx_index_in_block = output
-                    .tx_index_in_block
-                    .ok_or_else(|| eyre!("an unspent output must carry tx_index_in_block"))?;
-                positions.insert(outpoint.transaction_id, tx_index_in_block);
+                let transaction_index = output
+                    .transaction_index
+                    .ok_or_else(|| eyre!("an unspent output must carry transaction_index"))?;
+                positions.insert(outpoint.transaction_id, transaction_index);
             }
             None => return Err(eyre!("a chunk must carry a body")),
         }
@@ -223,7 +223,7 @@ async fn history_positions(adapter: &NativeAdapter) -> eyre::Result<BTreeMap<Str
         match chunk?.body {
             Some(Body::Header(_)) => {}
             Some(Body::Item(entry)) => {
-                positions.insert(entry.transaction_id, entry.tx_index_in_block);
+                positions.insert(entry.transaction_id, entry.transaction_index);
             }
             None => return Err(eyre!("a chunk must carry a body")),
         }

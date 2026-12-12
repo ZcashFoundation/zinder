@@ -589,6 +589,8 @@ fn spawn_canonical_control_tasks(
     let densification_enabled = command_config.tree_state_densification.enabled;
     if let Some(listen_addr) = command_config.ingest_control_listen_addr {
         let (canonical_control_handle, canonical_control_commands) = canonical_control_channel();
+        let canonical_control_handle =
+            canonical_control_handle.with_store_damage(store_damage.clone());
         let densification_writer = densification_enabled.then(|| canonical_control_handle.clone());
         let mempool = command_config.runtime_config.mempool;
         let mempool_owner =
@@ -623,7 +625,6 @@ fn spawn_canonical_control_tasks(
                     .clone(),
             ),
             command_config.runtime_config.canonical_rocksdb_budget,
-            store_damage.clone(),
         )
         .with_bearer_token(command_config.ingest_control_bearer_token.clone())
         .with_checkpoint_bearer_token(

@@ -962,6 +962,7 @@ def main():
         input_paths.extend([HERE / "zally-payment.rs", HERE / "native-anchor.py",
                             Path(args.zally_source) / "Cargo.lock",
                             args.native_proto_dir / "zinder/v1/wallet/wallet_pb2.py",
+                            args.native_proto_dir / "zinder/v1/chain/chain_pb2.py",
                             args.native_proto_dir / "zinder/v1/ops/server_info_pb2.py"])
     if local_build is not None:
         input_paths.append(local_build)

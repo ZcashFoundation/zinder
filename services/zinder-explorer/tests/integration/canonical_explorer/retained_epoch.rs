@@ -28,9 +28,7 @@ use zinder_proto::v1::explorer::{
     explorer_query_client::ExplorerQueryClient,
 };
 use zinder_proto::v1::ingest::{
-    self, CanonicalWriterFence, CanonicalWriterStatusResponse,
-    canonical_control_server::{CanonicalControl, CanonicalControlServer},
-    ingest_control_server::IngestControlServer,
+    self, CanonicalWriterFence, WriterStatusResponse, ingest_control_server::IngestControlServer,
 };
 use zinder_proto::v1::ops::ErrorReason;
 use zinder_query::{
@@ -364,9 +362,9 @@ fn project_wallet_over_reorg(
     Ok(reconciled?)
 }
 
-fn writer_status_for(store: &RocksDbCanonicalStore) -> CanonicalWriterStatusResponse {
+fn writer_status_for(store: &RocksDbCanonicalStore) -> WriterStatusResponse {
     let fence = store.event_fence();
-    CanonicalWriterStatusResponse {
+    WriterStatusResponse {
         network_name: zinder_core::wire::encode_zinder_native_chain_name(Network::ZcashRegtest)
             .to_owned(),
         fence: Some(CanonicalWriterFence {
@@ -384,23 +382,21 @@ fn writer_status_for(store: &RocksDbCanonicalStore) -> CanonicalWriterStatusResp
                 schedule.revision(),
             )
         }),
-        ..CanonicalWriterStatusResponse::default()
+        ..WriterStatusResponse::default()
     }
 }
 
-async fn serve_writer_status(
-    status: Arc<Mutex<CanonicalWriterStatusResponse>>,
-) -> Result<ServerHandle> {
+async fn serve_writer_status(status: Arc<Mutex<WriterStatusResponse>>) -> Result<ServerHandle> {
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let addr = listener.local_addr()?;
     let cancel = CancellationToken::new();
     let shutdown = cancel.clone();
     let task = tokio::spawn(async move {
         Server::builder()
-            .add_service(CanonicalControlServer::new(WriterStatus(status)))
-            .add_service(IngestControlServer::new(IngestControlFixtureService::new(
-                Network::ZcashRegtest,
-            )))
+            .add_service(IngestControlServer::new(
+                IngestControlFixtureService::new(Network::ZcashRegtest)
+                    .with_writer_status(WriterStatus(status)),
+            ))
             .serve_with_incoming_shutdown(
                 TcpListenerStream::new(listener),
                 shutdown.cancelled_owned(),
@@ -411,59 +407,14 @@ async fn serve_writer_status(
 }
 
 /// Canonical control that serves only the writer status the test sets.
-struct WriterStatus(Arc<Mutex<CanonicalWriterStatusResponse>>);
-
-const WRITER_STATUS_ONLY: &str = "fixture only serves writer status";
+struct WriterStatus(Arc<Mutex<WriterStatusResponse>>);
 
 #[tonic::async_trait]
-impl CanonicalControl for WriterStatus {
+impl zinder_testkit::FixtureWriterStatus for WriterStatus {
     async fn writer_status(
         &self,
-        _: Request<ingest::CanonicalWriterStatusRequest>,
-    ) -> std::result::Result<Response<CanonicalWriterStatusResponse>, Status> {
+        _: Request<ingest::WriterStatusRequest>,
+    ) -> std::result::Result<Response<WriterStatusResponse>, Status> {
         Ok(Response::new(self.0.lock().clone()))
-    }
-
-    async fn event_page(
-        &self,
-        _: Request<ingest::CanonicalEventPageRequest>,
-    ) -> std::result::Result<Response<ingest::CanonicalEventPageResponse>, Status> {
-        Err(Status::unimplemented(WRITER_STATUS_ONLY))
-    }
-
-    async fn create_owner_checkpoint(
-        &self,
-        _: Request<ingest::CreateCanonicalOwnerCheckpointRequest>,
-    ) -> std::result::Result<Response<ingest::CreateCanonicalOwnerCheckpointResponse>, Status> {
-        Err(Status::unimplemented(WRITER_STATUS_ONLY))
-    }
-
-    async fn readmit_owner_checkpoint(
-        &self,
-        _: Request<ingest::ReadmitCanonicalOwnerCheckpointRequest>,
-    ) -> std::result::Result<Response<ingest::CreateCanonicalOwnerCheckpointResponse>, Status> {
-        Err(Status::unimplemented(WRITER_STATUS_ONLY))
-    }
-
-    async fn acquire_projection_build_lease(
-        &self,
-        _: Request<ingest::AcquireCanonicalProjectionBuildLeaseRequest>,
-    ) -> std::result::Result<Response<ingest::CanonicalProjectionBuildLeaseResponse>, Status> {
-        Err(Status::unimplemented(WRITER_STATUS_ONLY))
-    }
-
-    async fn renew_projection_build_lease(
-        &self,
-        _: Request<ingest::RenewCanonicalProjectionBuildLeaseRequest>,
-    ) -> std::result::Result<Response<ingest::CanonicalProjectionBuildLeaseResponse>, Status> {
-        Err(Status::unimplemented(WRITER_STATUS_ONLY))
-    }
-
-    async fn release_projection_build_lease(
-        &self,
-        _: Request<ingest::ReleaseCanonicalProjectionBuildLeaseRequest>,
-    ) -> std::result::Result<Response<ingest::ReleaseCanonicalProjectionBuildLeaseResponse>, Status>
-    {
-        Err(Status::unimplemented(WRITER_STATUS_ONLY))
     }
 }

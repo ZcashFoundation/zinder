@@ -231,7 +231,7 @@ mod tests {
     #[test]
     fn ranking_page_mapping_preserves_order_aggregates_and_coverage() -> Result<(), Status> {
         let freshness = zinder_proto::v1::explorer::ExplorerFreshness {
-            capability_version: EXPLORER_TRANSPARENT_ADDRESS_RANKING_V1.to_owned(),
+            capability: EXPLORER_TRANSPARENT_ADDRESS_RANKING_V1.to_owned(),
             ..Default::default()
         };
         let response = map_page(ranking_page_fixture(), freshness)?;

@@ -7,7 +7,7 @@ use std::{
 
 use tempfile::tempdir;
 use tonic::{Request, Response, Status};
-use zinder_proto::v1::ingest::{
+use zinder_proto::v1::projector::{
     CreateStateBundleCaptureRequest, CreateStateBundleCaptureResponse,
     projector_control_server::ProjectorControl,
 };
@@ -70,7 +70,7 @@ async fn backup_times_out_waiting_for_the_owner_and_retries_the_named_candidate(
 {
     use std::{str::FromStr as _, time::Duration};
     use tokio_stream::wrappers::TcpListenerStream;
-    use zinder_proto::v1::ingest::projector_control_server::ProjectorControlServer;
+    use zinder_proto::v1::projector::projector_control_server::ProjectorControlServer;
     use zinder_runtime::{BearerToken, BearerTokenServerInterceptor};
 
     const TOKEN: &str = "fixture-projector-token";

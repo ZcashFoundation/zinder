@@ -191,14 +191,14 @@ macro_rules! delegate_wallet_query_api {
                     .await
             }
 
-            async fn transparent_addresses_unspent_outputs(
+            async fn transparent_batch_unspent_outputs(
                 &self,
                 addresses: Vec<zinder_core::TransparentLockHash>,
                 start_height: zinder_core::BlockHeight,
                 at_epoch_id: Option<zinder_core::ChainEpochId>,
             ) -> Result<zinder_query::TransparentAddressUnspentOutputs, zinder_query::QueryError> {
                 self.$field
-                    .transparent_addresses_unspent_outputs(addresses, start_height, at_epoch_id)
+                    .transparent_batch_unspent_outputs(addresses, start_height, at_epoch_id)
                     .await
             }
 

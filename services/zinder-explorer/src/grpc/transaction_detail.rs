@@ -22,6 +22,7 @@ use zinder_core::{
     zip317_conventional_fee_zat,
 };
 use zinder_proto::capabilities::EXPLORER_TRANSACTION_DETAIL_V1;
+use zinder_proto::v1::chain;
 use zinder_proto::wire::{TRANSPARENT_OUTPUT_SPENT_BY_FIELD_PATH, encode_privacy_shape};
 
 use zinder_materialized_views::MaterializedViewRead;
@@ -141,7 +142,7 @@ fn transaction_detail_response(
     materialized_view_store: Option<&MaterializedViewStore>,
     network_upgrade_activations: &NetworkUpgradeActivations,
     transaction_id: TransactionId,
-    chain_epoch: wallet::ChainEpoch,
+    chain_epoch: chain::ChainEpoch,
     location: wire_location::Location,
 ) -> Result<TransactionDetailResponse, Status> {
     let is_mined = matches!(location, wire_location::Location::Mined(_));
@@ -241,7 +242,7 @@ type TransparentOutputSpends = Option<HashMap<TransparentOutPoint, wallet::Trans
 
 fn resolve_transparent_rows(
     transaction: &ResolvedTransactionDetail,
-    chain_epoch: &wallet::ChainEpoch,
+    chain_epoch: &chain::ChainEpoch,
     fees: Option<&TransactionFeesRecord>,
     materialized_view_store: Option<&MaterializedViewStore>,
 ) -> Result<ResolvedTransparentRows, Status> {
@@ -449,7 +450,7 @@ fn resolve_fee_record(
 }
 
 fn resolve_transparent_output_spends(
-    chain_epoch: &wallet::ChainEpoch,
+    chain_epoch: &chain::ChainEpoch,
     transaction: &ResolvedTransactionDetail,
     materialized_view_store: Option<&MaterializedViewStore>,
 ) -> Result<TransparentOutputSpends, Status> {
@@ -493,7 +494,7 @@ fn resolve_transparent_output_spends(
 
 fn resolve_materialized_transparent_output_spends(
     materialized_view_store: &MaterializedViewStore,
-    chain_epoch: &wallet::ChainEpoch,
+    chain_epoch: &chain::ChainEpoch,
     transaction: &ResolvedTransactionDetail,
     requested_outpoints: &[TransparentOutPoint],
 ) -> Result<TransparentOutputSpends, Status> {
@@ -1264,11 +1265,11 @@ mod tests {
                 transaction_id: encode_rpc_transaction_id_hex(parsed.public_facts.transaction_id),
                 block_height: block_height.value(),
                 block_hash: "00".repeat(32),
-                tx_index_in_block: 0,
+                transaction_index: 0,
             }),
             chain_context: Some(wallet::MinedTransactionChainContext {
                 consensus_branch_id: 0xAABB_CCDD,
-                block_time: 1_700_000_000,
+                block_time_unix_seconds: 1_700_000_000,
                 confirmations: 1,
             }),
             raw_transaction_bytes: Some(payload_bytes),
@@ -1486,11 +1487,11 @@ mod tests {
                     transaction_id: encode_rpc_transaction_id_hex(transaction_id),
                     block_height,
                     block_hash: "00".repeat(32),
-                    tx_index_in_block: 0,
+                    transaction_index: 0,
                 }),
                 chain_context: Some(wallet::MinedTransactionChainContext {
                     consensus_branch_id: 0xAABB_CCDD,
-                    block_time: 1_700_000_000,
+                    block_time_unix_seconds: 1_700_000_000,
                     confirmations: 1,
                 }),
                 raw_transaction_bytes: Some(payload_bytes),

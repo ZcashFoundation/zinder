@@ -28,6 +28,7 @@ use zinder_materialized_views::{
     BLOCK_SUMMARY_COLUMN_FAMILY, BLOCK_SUMMARY_CONSUMER_NAME, BlockSummaryConsumer,
     MaterializedViewStore, MaterializedViewStoreOptions,
 };
+use zinder_proto::v1::chain;
 use zinder_proto::{
     ZINDER_ERROR_DOMAIN,
     v1::{
@@ -313,7 +314,9 @@ async fn explorer_restarts_on_mid_walk_epoch_change_and_rejects_stalled_or_churn
             .map(|detail| (detail.domain.clone(), detail.reason.clone())),
         Some((
             ZINDER_ERROR_DOMAIN.to_owned(),
-            ErrorReason::UpstreamUnreachable.as_str_name().to_owned(),
+            ErrorReason::FederatedEndpointUnreachable
+                .as_str_name()
+                .to_owned(),
         )),
     );
     churn_guard.shutdown().await;
@@ -594,7 +597,7 @@ pub(super) struct ScriptedWalletQuery {
     recorded_max_entries: Arc<Mutex<Vec<u32>>>,
     during_call: Option<(&'static str, WalletCallHook)>,
     /// The tip `VisibleTipBlock` reports for the current epoch.
-    reported_tip: wallet::BlockTip,
+    reported_tip: chain::BlockId,
     /// Whether a `VisibleTipBlock` pinned to an epoch never answers.
     stalls_epoch_pins: bool,
     /// The block the canonical writer behind this wallet plane cannot
@@ -698,7 +701,7 @@ impl ScriptedWalletQuery {
 
     /// Reports `tip` as the current epoch's visible tip; earlier blocks keep
     /// the fixture's block 1.
-    pub(super) fn reporting_tip(mut self, tip: wallet::BlockTip) -> Self {
+    pub(super) fn reporting_tip(mut self, tip: chain::BlockId) -> Self {
         self.reported_tip = tip;
         self
     }
@@ -780,7 +783,7 @@ fn unused_wallet_method<T>() -> Result<Response<T>, Status> {
 #[tonic::async_trait]
 impl WalletQuery for ScriptedWalletQuery {
     type CompactNullifiersInRangeStream = EmptyWalletStream<wallet::CompactNullifiersInRangeChunk>;
-    type TransparentAddressesUnspentOutputsStream = Self::TransparentAddressUnspentOutputsStream;
+    type TransparentBatchUnspentOutputsStream = Self::TransparentAddressUnspentOutputsStream;
 
     async fn compact_nullifiers_in_range(
         &self,
@@ -798,17 +801,17 @@ impl WalletQuery for ScriptedWalletQuery {
         Err(Status::unimplemented("standard fee is unavailable"))
     }
 
-    async fn transparent_address_balances(
+    async fn transparent_address_balance(
         &self,
-        _: Request<wallet::TransparentAddressBalancesRequest>,
-    ) -> Result<Response<wallet::TransparentAddressBalancesResponse>, Status> {
+        _: Request<wallet::TransparentAddressBalanceRequest>,
+    ) -> Result<Response<wallet::TransparentAddressBalanceResponse>, Status> {
         Err(Status::unimplemented("address balances are unavailable"))
     }
 
-    async fn transparent_addresses_unspent_outputs(
+    async fn transparent_batch_unspent_outputs(
         &self,
-        _: Request<wallet::TransparentAddressesUnspentOutputsRequest>,
-    ) -> Result<Response<Self::TransparentAddressesUnspentOutputsStream>, Status> {
+        _: Request<wallet::TransparentBatchUnspentOutputsRequest>,
+    ) -> Result<Response<Self::TransparentBatchUnspentOutputsStream>, Status> {
         Err(Status::unimplemented(
             "batched unspent outputs are unavailable",
         ))
@@ -832,9 +835,9 @@ impl WalletQuery for ScriptedWalletQuery {
         }
         Ok(Response::new(wallet::SettledTipBlockResponse {
             chain_view: Some(test_chain_view(1)),
-            settled_tip_block: Some(wallet::BlockId {
+            settled_tip_block: Some(chain::BlockId {
                 height: test_block_tip().height,
-                block_hash: test_block_tip().hash,
+                block_hash: test_block_tip().block_hash,
             }),
         }))
     }
@@ -849,7 +852,9 @@ impl WalletQuery for ScriptedWalletQuery {
             .and_then(|selector| selector.selector)
         {
             Some(wallet::block_selector::Selector::Height(height)) => height,
-            Some(wallet::block_selector::Selector::Hash(hash)) if hash == test_block_tip().hash => {
+            Some(wallet::block_selector::Selector::Hash(hash))
+                if hash == test_block_tip().block_hash =>
+            {
                 test_block_tip().height
             }
             Some(wallet::block_selector::Selector::Hash(_)) => {
@@ -858,15 +863,15 @@ impl WalletQuery for ScriptedWalletQuery {
             _ => return unused_wallet_method(),
         };
         let block_hash = if height == self.reported_tip.height {
-            self.reported_tip.hash.clone()
+            self.reported_tip.block_hash.clone()
         } else if height == test_block_tip().height {
-            test_block_tip().hash
+            test_block_tip().block_hash
         } else {
             return Err(Status::not_found("no block at that height"));
         };
         Ok(Response::new(wallet::BlockIdResponse {
             chain_view: None,
-            block_id: Some(wallet::BlockId { height, block_hash }),
+            block_id: Some(chain::BlockId { height, block_hash }),
         }))
     }
 
@@ -1029,9 +1034,9 @@ impl WalletQuery for ScriptedWalletQuery {
         }
         Ok(Response::new(VisibleTipBlockResponse {
             chain_view: Some(chain_view),
-            visible_tip_block: Some(wallet::BlockId {
+            visible_tip_block: Some(chain::BlockId {
                 height: self.reported_tip.height,
-                block_hash: self.reported_tip.hash.clone(),
+                block_hash: self.reported_tip.block_hash.clone(),
             }),
         }))
     }
@@ -1059,7 +1064,7 @@ impl WalletQuery for ScriptedWalletQuery {
             .lock()
             .await
             .push(inner.max_entries);
-        self.serve_scripted_snapshot(&inner.from_cursor)
+        self.serve_scripted_snapshot(&inner.page_cursor)
             .map(Response::new)
     }
 }
@@ -1123,13 +1128,13 @@ fn serve_mainnet_pages(
             )));
         }
     };
-    let tip = wallet::BlockTip {
+    let tip = chain::BlockId {
         height: tip_for_page(page),
-        hash: "22".repeat(32),
+        block_hash: "22".repeat(32),
     };
     Ok(WalletMempoolSnapshotResponse {
-        chain_view: Some(wallet::ChainView {
-            chain_epoch: Some(wallet::ChainEpoch {
+        chain_view: Some(chain::ChainView {
+            chain_epoch: Some(chain::ChainEpoch {
                 chain_epoch_id: u64::from(tip.height),
                 network_name: encode_zinder_native_chain_name(Network::ZcashMainnet).to_owned(),
                 visible_tip: Some(tip.clone()),
@@ -1142,7 +1147,7 @@ fn serve_mainnet_pages(
         events_resume_cursor: Vec::new(),
         snapshot_age_millis: 25,
         entries: pages[page].clone(),
-        next_cursor,
+        next_page_cursor: next_cursor,
         source_tip: Some(tip),
     })
 }
@@ -1171,7 +1176,7 @@ fn serve_expire_once(
         [1] => {
             if !expired_once.swap(true, Ordering::SeqCst) {
                 return Err(zinder_proto::status_for_reason(
-                    ErrorReason::SnapshotPageCursorExpired,
+                    ErrorReason::MempoolSnapshotPageCursorExpired,
                     "snapshot page cursor expired",
                 ));
             }
@@ -1368,8 +1373,7 @@ async fn a_view_write_during_a_mempool_snapshot_serves_the_canonical_page() -> R
         .ok_or_else(|| eyre!("the snapshot reports its chain"))?;
     assert!(chain_view.chain_epoch.is_some());
     assert_eq!(
-        (chain_view.indexed_tip, chain_view.materialized_views),
-        (None, None),
+        chain_view.materialized_views, None,
         "the views' parts are withheld"
     );
     Ok(())
@@ -1491,8 +1495,7 @@ async fn a_stalled_view_read_after_the_mempool_walk_serves_the_wallet_page() -> 
         .ok_or_else(|| eyre!("the snapshot reports its chain"))?;
     assert!(chain_view.chain_epoch.is_some());
     assert_eq!(
-        (chain_view.indexed_tip, chain_view.materialized_views),
-        (None, None),
+        chain_view.materialized_views, None,
         "the views' parts are withheld"
     );
     Ok(())
@@ -1523,7 +1526,7 @@ async fn a_stalled_view_read_during_search_serves_the_candidates() -> Result<()>
     let indexed_tip = search
         .freshness
         .and_then(|freshness| freshness.chain_view)
-        .and_then(|chain_view| chain_view.indexed_tip);
+        .and_then(|chain_view| chain_view.materialized_views);
     assert_eq!(indexed_tip, None, "the views' parts are withheld");
     Ok(())
 }
@@ -1559,7 +1562,7 @@ async fn a_held_wallet_plane_refuses_explorer_tip_answers_and_serves_its_chain_v
             .into_inner();
         assert_eq!(summaries.summaries.len(), 1, "{summaries:?}");
     }
-    for query in ["1".to_owned(), test_block_tip().hash] {
+    for query in ["1".to_owned(), test_block_tip().block_hash] {
         let search = client
             .search(zinder_proto::v1::explorer::SearchRequest {
                 query: query.clone(),
@@ -1680,7 +1683,7 @@ async fn a_status_that_ages_out_during_capability_discovery_is_not_reported_live
         .map(|status| status.health);
     assert_eq!(
         health,
-        Some(wallet::MaterializedViewHealth::Unspecified as i32),
+        Some(chain::MaterializedViewHealth::Unspecified as i32),
         "a status older than 30 seconds at the return is not live"
     );
     assert_eq!(envelope_health, health);
@@ -1931,7 +1934,7 @@ async fn views_ahead_of_the_reported_tip_serve_only_rows_at_or_below_it() -> Res
                 reorg_policy: None,
             },
         )?;
-        seed_view_block(&primary, 1, &test_block_tip().hash, &"c1".repeat(32))?;
+        seed_view_block(&primary, 1, &test_block_tip().block_hash, &"c1".repeat(32))?;
         seed_view_block(&primary, 2, &"a2".repeat(32), &"a2".repeat(32))?;
     }
     secondary.try_catch_up()?;
@@ -1984,8 +1987,9 @@ async fn views_ahead_of_the_reported_tip_serve_only_rows_at_or_below_it() -> Res
     assert_eq!(
         fees.freshness
             .and_then(|freshness| freshness.chain_view)
-            .and_then(|chain_view| chain_view.indexed_tip)
-            .and_then(|indexed| indexed.tip)
+            .and_then(|chain_view| chain_view.materialized_views)
+            .and_then(|status| status.tip)
+            .and_then(|tip| tip.block)
             .map(|tip| tip.height),
         Some(1),
         "the rows describe the views through the reported tip"
@@ -2027,7 +2031,7 @@ async fn server_info_capabilities(
 /// `status` as their persisted status.
 fn views_with_history_at_epoch(
     epoch_id: u64,
-    status: Option<&wallet::MaterializedViewStatus>,
+    status: Option<&zinder_materialized_views::store::MaterializedViewStatusRecord>,
 ) -> Result<(tempfile::TempDir, MaterializedViewStore)> {
     let chain_fixture = ChainFixture::new(Network::ZcashRegtest).extend_blocks(1);
     let (tempdir, secondary) = open_seeded_materialized_view_store(&chain_fixture)?;
@@ -2041,7 +2045,7 @@ fn views_with_history_at_epoch(
                 reorg_policy: None,
             },
         )?;
-        let tip_hash = zinder_core::wire::decode_rpc_block_hash_hex(&test_block_tip().hash)?;
+        let tip_hash = zinder_core::wire::decode_rpc_block_hash_hex(&test_block_tip().block_hash)?;
         primary.put_consumer_state(
             zinder_materialized_views::TRANSACTION_HISTORY_CONSUMER_NAME,
             zinder_materialized_views::MaterializedViewState {
@@ -2070,18 +2074,20 @@ fn advertises_history(capabilities: &[String]) -> bool {
         .any(|capability| capability == zinder_proto::capabilities::EXPLORER_TRANSACTION_HISTORY_V1)
 }
 
-fn live_status_now() -> Result<wallet::MaterializedViewStatus> {
+fn live_status_now() -> Result<zinder_materialized_views::store::MaterializedViewStatusRecord> {
     let observed_at_millis = u64::try_from(
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)?
             .as_millis(),
     )?;
-    Ok(wallet::MaterializedViewStatus {
-        health: wallet::MaterializedViewHealth::Live as i32,
-        indexed_height: 1,
-        lag_blocks: 0,
-        observed_at_millis,
-    })
+    Ok(
+        zinder_materialized_views::store::MaterializedViewStatusRecord {
+            health: chain::MaterializedViewHealth::Live as i32,
+            indexed_height: 1,
+            lag_blocks: 0,
+            observed_at_millis,
+        },
+    )
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -2090,9 +2096,9 @@ async fn views_behind_a_newer_reported_tip_are_not_reported_live() -> Result<()>
     // has advanced to block 2 on the same chain.
     let (tempdir, secondary) = views_with_history_at_epoch(1, Some(&live_status_now()?))?;
     let wallet = ScriptedWalletQuery::three_page_snapshot(Vec::new(), Vec::new(), Vec::new())
-        .reporting_tip(wallet::BlockTip {
+        .reporting_tip(chain::BlockId {
             height: 2,
-            hash: "22".repeat(32),
+            block_hash: "22".repeat(32),
         });
     let (mut client, guard) = spawn_explorer_over_views(wallet, tempdir, secondary).await?;
     let info = client
@@ -2118,7 +2124,7 @@ async fn views_behind_a_newer_reported_tip_are_not_reported_live() -> Result<()>
         .map_or_else(Vec::new, |common| common.capabilities);
     assert_eq!(
         health,
-        Some(wallet::MaterializedViewHealth::CatchingUp as i32),
+        Some(chain::MaterializedViewHealth::CatchingUp as i32),
         "views below the reported tip are catching up, whatever their status says"
     );
     assert_eq!(envelope_health, health);
@@ -2291,7 +2297,7 @@ fn open_seeded_materialized_view_store(
         summary: Some(BlockSummary {
             block_height: 1,
             // The fake WalletQuery reports this block as its canonical tip.
-            block_hash: test_block_tip().hash,
+            block_hash: test_block_tip().block_hash,
             block_time_unix_seconds: i64::from(fixture_block.block_time_seconds),
             transaction_count: 1,
             previous_block_hash: encode_rpc_block_hash_hex(fixture_block.parent_hash),
@@ -2353,14 +2359,14 @@ fn snapshot_response_with_resume(
         events_resume_cursor,
         snapshot_age_millis: 25,
         entries,
-        next_cursor,
+        next_page_cursor: next_cursor,
         source_tip: Some(test_block_tip()),
     }
 }
 
-fn test_chain_view(epoch_id: u64) -> wallet::ChainView {
-    wallet::ChainView {
-        chain_epoch: Some(wallet::ChainEpoch {
+fn test_chain_view(epoch_id: u64) -> chain::ChainView {
+    chain::ChainView {
+        chain_epoch: Some(chain::ChainEpoch {
             chain_epoch_id: epoch_id,
             network_name: "zcash-regtest".to_owned(),
             visible_tip: Some(test_block_tip()),
@@ -2372,10 +2378,10 @@ fn test_chain_view(epoch_id: u64) -> wallet::ChainView {
     }
 }
 
-fn test_block_tip() -> wallet::BlockTip {
-    wallet::BlockTip {
+fn test_block_tip() -> chain::BlockId {
+    chain::BlockId {
         height: 1,
-        hash: "11".repeat(32),
+        block_hash: "11".repeat(32),
     }
 }
 

@@ -6,7 +6,7 @@ use thiserror::Error;
 use tokio::sync::{mpsc, oneshot};
 use tonic::{Request, Response, Status, service::interceptor::InterceptedService};
 use zinder_core::{Network, wire::encode_zinder_native_chain_name};
-use zinder_proto::v1::ingest::{
+use zinder_proto::v1::projector::{
     CreateStateBundleCaptureRequest, CreateStateBundleCaptureResponse,
     projector_control_server::{ProjectorControl, ProjectorControlServer},
 };

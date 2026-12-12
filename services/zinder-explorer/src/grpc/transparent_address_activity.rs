@@ -21,8 +21,8 @@ use zinder_proto::v1::explorer::{
     TransparentAddressRankingCoverage, TransparentAddressSummary as WireTransparentAddressSummary,
 };
 use zinder_proto::v1::wallet::{
-    self, AddressLookup, PostQuantumLock, address_lookup::Selector as AddressSelector,
-    block_selector, wallet_query_client::WalletQueryClient,
+    AddressLookup, PostQuantumLock, address_lookup::Selector as AddressSelector, block_selector,
+    wallet_query_client::WalletQueryClient,
 };
 use zinder_proto::wire::post_quantum_lock_message;
 use zinder_query::{parse_transparent_lock, status_from_query_error};
@@ -134,11 +134,11 @@ pub(crate) async fn query_transparent_address_activity(
     }))
 }
 
-fn visible_tip_block(chain_epoch: &wallet::ChainEpoch) -> Result<BlockId, Status> {
+fn visible_tip_block(chain_epoch: &zinder_proto::v1::chain::ChainEpoch) -> Result<BlockId, Status> {
     let visible_tip = chain_epoch.visible_tip.as_ref().ok_or_else(|| {
         ExplorerError::internal("VisibleTipBlockResponse chain epoch visible_tip missing")
     })?;
-    let hash = decode_rpc_block_hash_hex(&visible_tip.hash).map_err(|error| {
+    let hash = decode_rpc_block_hash_hex(&visible_tip.block_hash).map_err(|error| {
         ExplorerError::internal(format!(
             "VisibleTipBlockResponse chain epoch visible_tip hash is invalid: {error}"
         ))
@@ -711,10 +711,10 @@ mod tests {
     #[test]
     fn visible_tip_block_decodes_the_epoch_tip_identity() -> TestResult {
         let hash = test_block_hash(9);
-        let chain_epoch = wallet::ChainEpoch {
-            visible_tip: Some(wallet::BlockTip {
+        let chain_epoch = zinder_proto::v1::chain::ChainEpoch {
+            visible_tip: Some(zinder_proto::v1::chain::BlockId {
                 height: 9,
-                hash: encode_rpc_block_hash_hex(hash),
+                block_hash: encode_rpc_block_hash_hex(hash),
             }),
             ..Default::default()
         };

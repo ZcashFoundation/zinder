@@ -31,13 +31,14 @@ use zinder_core::{
 use zinder_proto::v1::ingest::{
     AcquireCanonicalProjectionBuildLeaseRequest, CanonicalEventPageRequest,
     CanonicalEventPageResponse, CanonicalProjectionBuildLease,
-    CanonicalProjectionBuildLeaseResponse, CanonicalWriterStatusRequest,
-    CanonicalWriterStatusResponse, CreateCanonicalOwnerCheckpointRequest,
-    CreateCanonicalOwnerCheckpointResponse, CreateStateBundleCaptureRequest,
-    ReadmitCanonicalOwnerCheckpointRequest, ReleaseCanonicalProjectionBuildLeaseRequest,
-    ReleaseCanonicalProjectionBuildLeaseResponse, RenewCanonicalProjectionBuildLeaseRequest,
+    CanonicalProjectionBuildLeaseResponse, CreateCanonicalOwnerCheckpointRequest,
+    CreateCanonicalOwnerCheckpointResponse, ReadmitCanonicalOwnerCheckpointRequest,
+    ReleaseCanonicalProjectionBuildLeaseRequest, ReleaseCanonicalProjectionBuildLeaseResponse,
+    RenewCanonicalProjectionBuildLeaseRequest, WriterStatusRequest, WriterStatusResponse,
     canonical_control_server::{CanonicalControl, CanonicalControlServer},
-    projector_control_client::ProjectorControlClient,
+};
+use zinder_proto::v1::projector::{
+    CreateStateBundleCaptureRequest, projector_control_client::ProjectorControlClient,
 };
 use zinder_runtime::{
     AuthenticatedChannel, BearerToken, Readiness, ReadinessCause, ReadinessReport,
@@ -1075,6 +1076,14 @@ fn spawn_canonical_control(
     let endpoint = format!("http://{}", listener.local_addr()?);
     tokio::spawn(async move {
         tonic::transport::Server::builder()
+            .add_service(
+                zinder_proto::v1::ingest::ingest_control_server::IngestControlServer::new(
+                    zinder_testkit::IngestControlFixtureService::new(
+                        zinder_core::Network::ZcashRegtest,
+                    )
+                    .with_writer_status(control.clone()),
+                ),
+            )
             .add_service(CanonicalControlServer::new(control))
             .serve_with_incoming_shutdown(
                 TcpListenerStream::new(listener),
@@ -1291,14 +1300,14 @@ fn settled_block_one() -> BlockId {
 }
 
 #[tonic::async_trait]
-impl CanonicalControl for RecordingCanonicalControl {
+impl zinder_testkit::FixtureWriterStatus for RecordingCanonicalControl {
     async fn writer_status(
         &self,
-        _request: Request<CanonicalWriterStatusRequest>,
-    ) -> Result<Response<CanonicalWriterStatusResponse>, Status> {
+        _request: Request<WriterStatusRequest>,
+    ) -> Result<Response<WriterStatusResponse>, Status> {
         self.calls.writer_statuses.fetch_add(1, Ordering::SeqCst);
         self.with_writer(|writer| {
-            Ok(CanonicalWriterStatusResponse {
+            Ok(WriterStatusResponse {
                 network_name: zinder_core::wire::encode_zinder_native_chain_name(
                     Network::ZcashRegtest,
                 )
@@ -1315,11 +1324,15 @@ impl CanonicalControl for RecordingCanonicalControl {
                 tip_unconfirmed: false,
                 canonical_store_damaged: None,
                 upgrade_not_decodable: None,
+                ..Default::default()
             })
         })
         .map(Response::new)
     }
+}
 
+#[tonic::async_trait]
+impl CanonicalControl for RecordingCanonicalControl {
     async fn event_page(
         &self,
         request: Request<CanonicalEventPageRequest>,

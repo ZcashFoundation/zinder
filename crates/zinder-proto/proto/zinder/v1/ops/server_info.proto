@@ -42,7 +42,6 @@ message ServerInfo {
   // endpoints do not admit Explorer views; Explorer view identities are on
   // `zinder.v1.explorer.ExplorerServerInfo`.
   reserved 6, 7;
-  reserved "materialized_view_preset", "materialized_view_identities";
 
   // Full Git commit embedded by the release build, or `unknown` for a local
   // build without injected source metadata.

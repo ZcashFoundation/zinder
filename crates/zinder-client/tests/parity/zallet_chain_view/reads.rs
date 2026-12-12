@@ -294,7 +294,7 @@ async fn a_pinned_view_serves_transactions_and_transparent_reads() -> eyre::Resu
                 funding_block.height,
                 funding_block.hash,
             )
-            .with_tx_index_in_block(0)
+            .with_transaction_index(0)
         ]
     );
 
@@ -383,11 +383,11 @@ async fn mempool_snapshot_events_and_broadcast_reach_the_backend() -> eyre::Resu
         .chain_index
         .mempool_snapshot(MempoolSnapshotRequest {
             max_entries: 1_000,
-            from_cursor: None,
+            page_cursor: None,
         })
         .await?;
     assert_eq!(snapshot.entries, std::slice::from_ref(&entry));
-    assert_eq!(snapshot.next_cursor, None);
+    assert_eq!(snapshot.next_page_cursor, None);
 
     let mut events = deployment
         .chain_index

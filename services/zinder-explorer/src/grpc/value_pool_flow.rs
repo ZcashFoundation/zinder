@@ -901,7 +901,7 @@ fn map_event(event: ProjectedEvent) -> Result<ValuePoolFlowEvent, Status> {
         transaction_id: encode_rpc_transaction_id_hex(event.transaction_id),
         block_height: event.block_height.value(),
         block_time_unix_seconds: event.block_time_unix_seconds,
-        transaction_index_in_block: event.transaction_index_in_block,
+        transaction_index: event.transaction_index_in_block,
         direction: direction as i32,
         pool: pool as i32,
         amount_zat: event
@@ -1251,6 +1251,7 @@ mod tests {
     use tonic::Code;
     use zinder_core::{BlockHeight, TransactionId, TransactionIntrinsicValueBalances};
     use zinder_materialized_views::{MaterializedViewStoreOptions, VALUE_POOL_FLOW_HISTORY_SCHEMA};
+    use zinder_proto::v1::chain;
     use zinder_store::RocksDbResourceBudget;
 
     use super::*;
@@ -1375,29 +1376,32 @@ mod tests {
 
     #[test]
     fn flow_event_range_completeness_requires_the_indexed_tip_identity() {
-        let visible_tip = zinder_proto::v1::wallet::BlockTip {
+        let visible_tip = chain::BlockId {
             height: 42,
-            hash: "00".repeat(32),
+            block_hash: "00".repeat(32),
         };
         let freshness = zinder_proto::v1::explorer::ExplorerFreshness {
-            chain_view: Some(zinder_proto::v1::wallet::ChainView {
-                indexed_tip: Some(zinder_proto::v1::wallet::IndexedTip {
-                    tip: Some(visible_tip.clone()),
-                    block_time_unix_seconds: 100,
+            chain_view: Some(chain::ChainView {
+                materialized_views: Some(chain::MaterializedViewStatus {
+                    tip: Some(chain::MaterializedViewTip {
+                        block: Some(visible_tip.clone()),
+                        block_time_unix_seconds: 100,
+                    }),
+                    ..Default::default()
                 }),
                 ..Default::default()
             }),
             ..Default::default()
         };
-        let matching_epoch = zinder_proto::v1::wallet::ChainEpoch {
+        let matching_epoch = chain::ChainEpoch {
             visible_tip: Some(visible_tip.clone()),
             ..Default::default()
         };
         assert!(indexed_tip_matches_chain_epoch(&freshness, &matching_epoch));
 
-        let displaced_epoch = zinder_proto::v1::wallet::ChainEpoch {
-            visible_tip: Some(zinder_proto::v1::wallet::BlockTip {
-                hash: "11".repeat(32),
+        let displaced_epoch = chain::ChainEpoch {
+            visible_tip: Some(chain::BlockId {
+                block_hash: "11".repeat(32),
                 ..visible_tip
             }),
             ..Default::default()

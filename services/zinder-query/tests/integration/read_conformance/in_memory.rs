@@ -721,7 +721,7 @@ impl CanonicalReader for InMemoryCanonicalReader {
                 cursor: None,
                 family: requested_family,
             },
-            EventStreamStartPosition::LiveTail => ChainEventStreamResume {
+            EventStreamStartPosition::NewEventsOnly => ChainEventStreamResume {
                 cursor: Some(encode_cursor(
                     requested_family,
                     self.snapshot.fence.chain_event_sequence(),

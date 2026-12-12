@@ -1,0 +1,41 @@
+kind: changed
+body: |-
+    Regenerate native bindings, include `zinder/v1/chain/chain.proto`, and upgrade `zinder-client` and your server together. Compact transaction IDs stay in protocol order. The lightwalletd contract and stored data are unchanged.
+
+      | Before | 1.0 |
+      | --- | --- |
+      | `wallet.BlockTip { height, hash }`, `wallet.BlockId` | `chain.BlockId { height, block_hash }` |
+      | `wallet.ChainEpoch`, `wallet.ChainView`, and view status | `zinder.v1.chain` |
+      | `ChainView.indexed_tip`, `MaterializedViewStatus.indexed_height` | `ChainView.materialized_views.tip` holds a `MaterializedViewTip` with `block` and `block_time_unix_seconds` |
+      | `CanonicalControl.WriterStatus` and `IngestControl.WriterStatus` | `IngestControl.WriterStatus` returns the chain view, phase, fence, and park or damage evidence |
+      | `ingest.ProjectorControl` | `projector.ProjectorControl` |
+      | `TransparentAddressBalances`, `transparent_address_balances(&addresses, pin)` | `TransparentAddressBalance`, `transparent_address_balance(&addresses, pin)` |
+      | `TransparentAddressesUnspentOutputs`, `transparent_addresses_unspent_outputs(&addresses, height, pin)` | `TransparentBatchUnspentOutputs`, `transparent_batch_unspent_outputs(&addresses, height, pin)` |
+      | `StandardFeeResponse.fee_zat`, `fee.fee_zat()` | `marginal_fee_zat`, `fee.marginal_fee_zat()` |
+      | Compact `transaction_id`, `previous_transaction_id` bytes | `transaction_id_protocol_bytes`, `previous_transaction_id_protocol_bytes` |
+      | `FullBlock.payload_bytes`, `parent_block_hash` | `raw_block_bytes`, `previous_block_hash` |
+      | `TreeStateResponse.payload_bytes` | `tree_state_json` |
+      | Block `time`, `block_time`, `block_time_seconds` | `block_time_unix_seconds` |
+      | `ChainEpoch.created_at_millis`, `WalletServerInfo.schema_version` | `created_at_unix_millis`, `artifact_schema_version` |
+      | `ExplorerFreshness.capability_version`, `snapshot_age_millis` | `capability`, `mempool_snapshot_age_millis` |
+      | Transaction `index`, `tx_index_in_block`, `transaction_index_in_block` | `transaction_index` |
+      | `MempoolSnapshotView`, `MempoolSnapshotCursor` | `MempoolSnapshotPage`, `MempoolSnapshotPageCursor` |
+      | Wallet snapshot `from_cursor`, `next_cursor` | `page_cursor`, `next_page_cursor` |
+      | `EventStreamStart::LiveTail` | `EventStreamStart::NewEventsOnly` |
+      | `SNAPSHOT_PAGE_CURSOR_INVALID`, `SNAPSHOT_PAGE_CURSOR_EXPIRED` | `MEMPOOL_SNAPSHOT_PAGE_CURSOR_INVALID`, `MEMPOOL_SNAPSHOT_PAGE_CURSOR_EXPIRED` |
+      | `UPSTREAM_UNREACHABLE`, `BLOCKING_TASK_FAILED` | `FEDERATED_ENDPOINT_UNREACHABLE`, `INTERNAL_TASK_FAILED` |
+      | Sparse `ErrorReason` and `ReadinessCause` | 1–58 and 1–20 respectively, with zero reserved for unspecified values |
+      | Protobuf `ReadinessDependency.input` | `ReadinessDependency.dependency` |
+      | `wallet.address.transparent_balances_v1`, `wallet.address.transparent_batch_unspent_outputs_v1` | `wallet.transparent.address_balance_v1`, `wallet.transparent.batch_unspent_outputs_v1` |
+      | `wallet.address.transparent_unspent_output_tx_index_v1`, `Capability::TransparentUnspentOutputTxIndex`, `TransparentUnspentOutput.tx_index_in_block` | `wallet.transparent.unspent_output_transaction_index_v1`, `Capability::TransparentUnspentOutputTransactionIndex`, `TransparentUnspentOutput.transaction_index` |
+      | `wallet.address.transparent_unspent_outputs_v1`, `wallet.address.transparent_history_v1`, `wallet.read.transparent_outpoint_spend_status_v1` | `wallet.transparent.unspent_outputs_v1`, `wallet.transparent.history_v1`, `wallet.transparent.outpoint_spend_status_v1` |
+      | `wallet.snapshot.mempool_v1`, `wallet.events.mempool_v1`, `wallet.events.chain_v1` | `wallet.mempool.snapshot_v1`, `wallet.mempool.events_v1`, `wallet.chain.events_v1` |
+      | `explorer.search_v1`, `explorer.server_info_v1` | `explorer.query.search_v1`, `explorer.query.server_info_v1` |
+      | SDK `Capability::Unknown` for header, compact block, and latest checkpoint | `BlockHeaderBySelector`, `CompactBlockAt`, `LatestTreeStateCheckpoint` |
+
+      Check the current capability list before requesting optional data.
+time: 2026-12-12T10:13:42.548952292Z
+custom:
+    Bump: major
+    PR: "1135"
+    Upgrade: compatible

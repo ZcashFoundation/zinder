@@ -16,8 +16,6 @@ package zinder.v1.ops;
 // new scalar code; existing variants' semantics are stable within a major
 // version.
 enum ReadinessCause {
-  reserved 12 to 14;
-  reserved "READINESS_CAUSE_MEMPOOL_CURSOR_AT_RISK", "READINESS_CAUSE_MEMPOOL_SOURCE_UNAVAILABLE", "READINESS_CAUSE_MEMPOOL_HYDRATION_LAGGING";
 
   // Default scalar so unset fields do not silently match a real cause.
   READINESS_CAUSE_UNSPECIFIED = 0;
@@ -46,47 +44,47 @@ enum ReadinessCause {
   // window.
   READINESS_CAUSE_CURSOR_AT_RISK = 11;
   // Service is shutting down and no longer accepting new traffic.
-  READINESS_CAUSE_SHUTTING_DOWN = 15;
+  READINESS_CAUSE_SHUTTING_DOWN = 12;
   // Upstream node is reachable but reports it is itself behind the network
   // tip. Sourced from Zebra's `/ready` endpoint when configured, or from
   // `getblockchaininfo.verificationprogress`/`estimatedheight` as fallback.
   // See ADR-0009.
-  READINESS_CAUSE_UPSTREAM_NOT_READY = 16;
+  READINESS_CAUSE_UPSTREAM_NOT_READY = 13;
   // A wallet-serving reader cannot refresh or match its published canonical
   // and wallet pair, but the pair is still within its staleness ceiling and
   // remains exactly what the writer last attested, so it keeps serving.
-  READINESS_CAUSE_SERVING_PAIR_STALE = 17;
+  READINESS_CAUSE_SERVING_PAIR_STALE = 14;
   // The authenticated ingest-control channel or one of its required live
   // health RPCs is temporarily unavailable.
-  READINESS_CAUSE_INGEST_CONTROL_UNAVAILABLE = 18;
+  READINESS_CAUSE_INGEST_CONTROL_UNAVAILABLE = 15;
   // The canonical writer has not confirmed its store's visible tip against
   // its node since it opened the store, so its fence may sit on a branch the
   // node abandoned. Wallet-serving readers refuse traffic until it does.
-  READINESS_CAUSE_CANONICAL_TIP_UNCONFIRMED = 19;
+  READINESS_CAUSE_CANONICAL_TIP_UNCONFIRMED = 16;
   // The wallet projector refused its next following transition because the
   // transition needs more logical bytes than its configured limit allows. It
   // stays parked with the wallet unchanged until it restarts with a larger
   // limit or a later canonical event changes the transition.
-  READINESS_CAUSE_WALLET_TRANSITION_LIMIT_EXCEEDED = 20;
+  READINESS_CAUSE_WALLET_TRANSITION_LIMIT_EXCEEDED = 17;
   // Ingest found a stored canonical row that fails verification, so the
   // canonical store is damaged. The writer keeps following and keeps its
   // control plane up, and wallet-serving readers refuse traffic, until an
   // operator rebuilds the store.
-  READINESS_CAUSE_CANONICAL_STORE_DAMAGED = 21;
+  READINESS_CAUSE_CANONICAL_STORE_DAMAGED = 18;
   // The canonical writer follows an existing store from a pruned validator
   // whose retained block bodies no longer reach the store's required
   // recovery floor, or whose prune horizon cannot be verified. The writer
   // commits nothing from that validator and re-checks it until the horizon
   // is covered again or an operator points ingest at a validator that covers
   // it.
-  READINESS_CAUSE_NODE_RETAINED_HISTORY_INSUFFICIENT = 22;
+  READINESS_CAUSE_NODE_RETAINED_HISTORY_INSUFFICIENT = 19;
   // The canonical writer reached a block this build cannot decode: the node
   // activated a consensus branch the build does not support, or the block
   // carries a transaction format or bundle the build does not decode. The
   // writer holds its store at the last block it decoded and checks the node
   // again until the block decodes or the node no longer serves it. Readers
   // keep admitting traffic but refuse calls that answer with the chain tip.
-  READINESS_CAUSE_UPGRADE_NOT_DECODABLE = 23;
+  READINESS_CAUSE_UPGRADE_NOT_DECODABLE = 20;
 }
 
 // Snapshot of the current readiness state surfaced to operators and orchestrators.
@@ -103,7 +101,6 @@ message ReadinessReport {
   // Removed materialized-view preset. The Explorer view manifest is the only
   // materialized-view workload.
   reserved 5;
-  reserved "materialized_view_preset";
   // Consumer identities of the Explorer view store this process admitted.
   // Empty when the process has not admitted one.
   repeated string materialized_view_identities = 6;
@@ -131,7 +128,7 @@ message ActiveNodeEndpoint {
 // Latest observation of one dependency a process keeps serving without.
 message ReadinessDependency {
   // Stable snake-case dependency label: `node_source` or `ingest_control`.
-  string input = 1;
+  string dependency = 1;
   // Latest cause the dependency's owner reported.
   ReadinessCause cause = 2;
   // Detail tied to `cause`, under the same rules as `ReadinessReport.detail`.
@@ -143,7 +140,6 @@ message ReadinessDependency {
 // malformed.
 message ReadinessCauseDetail {
   reserved 6, 7;
-  reserved "mempool_cursor_at_risk", "mempool_hydration_lagging";
 
   oneof payload {
     SyncingDetail syncing = 1;

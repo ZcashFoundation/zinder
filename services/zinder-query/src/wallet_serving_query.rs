@@ -1732,13 +1732,13 @@ where
         .await
     }
 
-    async fn transparent_addresses_unspent_outputs(
+    async fn transparent_batch_unspent_outputs(
         &self,
         mut addresses: Vec<TransparentLockHash>,
         start_height: BlockHeight,
         at_epoch_id: Option<ChainEpochId>,
     ) -> Result<TransparentAddressUnspentOutputs, QueryError> {
-        serving_read::record("transparent_addresses_unspent_outputs", None, async {
+        serving_read::record("transparent_batch_unspent_outputs", None, async {
             if !(1..=zinder_core::MAX_TRANSPARENT_ADDRESSES_PER_BATCH).contains(&addresses.len()) {
                 return Err(QueryError::InvalidAddress {
                     reason: "transparent address batch must contain 1 to 256 addresses",
@@ -3716,7 +3716,7 @@ mod compact_block_stream_tests {
             })
         }
 
-        fn expected_view(&self) -> wallet::ChainView {
+        fn expected_view(&self) -> zinder_proto::v1::chain::ChainView {
             zinder_store::chain_view_message(self.pair.chain_epoch())
         }
 

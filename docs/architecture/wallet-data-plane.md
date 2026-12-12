@@ -34,7 +34,7 @@ A server that has not yet published the pinned epoch, or no longer retains it, r
 
 ### Reads at one height during a reorg
 
-Reads pinned to one epoch describe one chain. `BlockHeaderBySelector`, `CompactBlock`, and `TreeStateAtHeight` at the same height and epoch return the same block hash, and the tree state is the one after that block. The example below follows one client through a reorg that replaces height 6. The responses come from the test `a_pinned_epoch_keeps_one_snapshot_through_a_reorg_until_its_pin_is_released`, which uses a synthetic Regtest chain, so the hashes repeat a pattern. Protobuf messages are shown as JSON, `payload_bytes` is shown decoded, and `finalState` values are shortened.
+Reads pinned to one epoch describe one chain. `BlockHeaderBySelector`, `CompactBlock`, and `TreeStateAtHeight` at the same height and epoch return the same block hash, and the tree state is the one after that block. The example below follows one client through a reorg that replaces height 6. The responses come from the test `a_pinned_epoch_keeps_one_snapshot_through_a_reorg_until_its_pin_is_released`, which uses a synthetic Regtest chain, so the hashes repeat a pattern. Protobuf messages are shown as JSON, `tree_state_json` is shown decoded, and `finalState` values are shortened.
 
 The client first reads the tree state at height 6 without a pin:
 
@@ -45,9 +45,9 @@ The client first reads the tree state at height 6 without a pin:
       "chain_epoch_id": 1,
       "network_name": "zcash-regtest",
       "artifact_schema_version": 1,
-      "created_at_millis": 1774668408000,
-      "visible_tip": { "height": 8, "hash": "c8cdbbf1c8cdbbf1c8cdbbf1c8cdbbf1c8cdbbf1c8cdbbf1c8cdbbf1c8cdbbf1" },
-      "settled_tip": { "height": 4, "hash": "e4e6dd78e4e6dd78e4e6dd78e4e6dd78e4e6dd78e4e6dd78e4e6dd78e4e6dd78" },
+      "created_at_unix_millis": 1774668408000,
+      "visible_tip": { "height": 8, "block_hash": "c8cdbbf1c8cdbbf1c8cdbbf1c8cdbbf1c8cdbbf1c8cdbbf1c8cdbbf1c8cdbbf1" },
+      "settled_tip": { "height": 4, "block_hash": "e4e6dd78e4e6dd78e4e6dd78e4e6dd78e4e6dd78e4e6dd78e4e6dd78e4e6dd78" },
       "sapling_commitment_tree_size": 9,
       "orchard_commitment_tree_size": 6,
       "ironwood_commitment_tree_size": 3
@@ -55,12 +55,12 @@ The client first reads the tree state at height 6 without a pin:
   },
   "height": 6,
   "block_hash": "56da4cb556da4cb556da4cb556da4cb556da4cb556da4cb556da4cb556da4cb5",
-  "payload_bytes": {
+  "tree_state_json": {
     "sapling": { "commitments": { "finalState": "011715609d0001…" } },
     "orchard": { "commitments": { "finalState": "0178dde6e40102…" } },
     "ironwood": { "commitments": { "finalState": "01daa66d2b0003…" } }
   },
-  "block_time_seconds": 1774668406
+  "block_time_unix_seconds": 1774668406
 }
 ```
 
@@ -73,8 +73,8 @@ Ingest now replaces heights 6 through 8 and publishes epoch 2. An unpinned read 
   "chain_view": {
     "chain_epoch": {
       "chain_epoch_id": 2,
-      "visible_tip": { "height": 8, "hash": "c9cdbbf1c9cdbbf1c9cdbbf1c9cdbbf1c9cdbbf1c9cdbbf1c9cdbbf1c9cdbbf1" },
-      "settled_tip": { "height": 4, "hash": "e4e6dd78e4e6dd78e4e6dd78e4e6dd78e4e6dd78e4e6dd78e4e6dd78e4e6dd78" }
+      "visible_tip": { "height": 8, "block_hash": "c9cdbbf1c9cdbbf1c9cdbbf1c9cdbbf1c9cdbbf1c9cdbbf1c9cdbbf1c9cdbbf1" },
+      "settled_tip": { "height": 4, "block_hash": "e4e6dd78e4e6dd78e4e6dd78e4e6dd78e4e6dd78e4e6dd78e4e6dd78e4e6dd78" }
     }
   },
   "height": 6,
@@ -113,7 +113,7 @@ An id the server never served fails the same way. A `CompactBlocksInRange` strea
 
 The server is trusted for this consistency. A client can still check what the responses show: compare `height` and `block_hash` across the reads, link each block to its parent through `previous_block_hash`, and keep reads that must agree under one `chain_epoch_id`. `BlockHeaderBySelector` does not yet return consensus header bytes, and no method returns inclusion proofs, so a light client cannot check a tree state against consensus headers through this API. [Issue #705](https://github.com/ZcashFoundation/zinder/issues/705) tracks both. Lightwalletd-protocol clients have no epoch to pin; [Lightwalletd compatibility](../reference/lightwalletd-compatibility.md#gettreestate-and-getlatesttreestate) describes how they bind a tree state to a block.
 
-`TransparentAddressUnspentOutputs`, `TransparentAddressesUnspentOutputs`, `CompactNullifiersInRange`, and `FullBlocksInRange` hold their epoch across many storage reads. If one of these streams is still running 30 seconds after its epoch leaves retention, the server ends it with `CHAIN_EPOCH_PIN_UNAVAILABLE` after the items it already sent. Those items are not a complete answer. Discard them and read again at a newer epoch, or for a nullifier range [resume it](#resume-a-range-on-one-branch). `CompactBlocksInRange` holds no epoch between its reads, so retention never ends it; [Compact blocks](#compact-blocks) describes how it stays on its header epoch. Every other read is one bounded storage read and finishes on its own.
+`TransparentAddressUnspentOutputs`, `TransparentBatchUnspentOutputs`, `CompactNullifiersInRange`, and `FullBlocksInRange` hold their epoch across many storage reads. If one of these streams is still running 30 seconds after its epoch leaves retention, the server ends it with `CHAIN_EPOCH_PIN_UNAVAILABLE` after the items it already sent. Those items are not a complete answer. Discard them and read again at a newer epoch, or for a nullifier range [resume it](#resume-a-range-on-one-branch). `CompactBlocksInRange` holds no epoch between its reads, so retention never ends it; [Compact blocks](#compact-blocks) describes how it stays on its header epoch. Every other read is one bounded storage read and finishes on its own.
 
 A reader keeps at most three replaced epochs open. While retained epochs and slow streams hold all of them, it postpones publishing new blocks. After the last retained epoch expires, streams have up to 30 seconds to release their read views. All generations share the configured block cache for each store. The [storage backend](storage-backend.md#how-readers-pin-a-consistent-view) describes the per-generation memory. A burst of blocks that no workflow reads by epoch does not wait on retention, and on a compatibility reader only requests still running when a block arrives can postpone it.
 
@@ -141,8 +141,8 @@ The service advertises a method's capability string only when this deployment ca
 | `Transaction` | Mined or mempool status of one transaction | Always; mined bytes need retained full blocks or a `[node]` endpoint |
 | `ChainEvents` | Replayable chain events | Always |
 | `MempoolSnapshot`, `MempoolEvents` | Live mempool contents and changes | Always |
-| `TransparentAddressUnspentOutputs`, `TransparentAddressesUnspentOutputs` | Unspent outputs of one or more transparent addresses | Always |
-| `TransparentAddressBalances` | Confirmed balance across transparent addresses | Always |
+| `TransparentAddressUnspentOutputs`, `TransparentBatchUnspentOutputs` | Unspent outputs of one or more transparent addresses | Always |
+| `TransparentAddressBalance` | Confirmed balance across transparent addresses | Always |
 | `TransparentAddressTxIdsInRange` | Transaction ids that touch one transparent address | Always |
 | `TransparentOutpointSpendStatus` | Spend status of up to 1,024 outpoints | Always |
 | `ChainValuePoolsAtTip` | Chain value-pool totals | Never |
@@ -197,7 +197,7 @@ Use the [SDK's resumable range sync](../reference/integration-surfaces.md#beyond
 
 ## Full blocks
 
-`FullBlock(height, at_epoch_id)` returns one consensus-serialized block. `FullBlocksInRange(start_height, end_height, at_epoch_id)` streams an inclusive range of at most 1,000 blocks and repeats the `ChainView` on every chunk. The server reads 16 blocks at a time and buffers at most 4 chunks, so a slow client does not make it hold the whole range.
+`FullBlock(height, at_epoch_id)` returns one consensus-serialized block in `raw_block_bytes` and identifies its parent with `previous_block_hash`. `FullBlocksInRange(start_height, end_height, at_epoch_id)` streams an inclusive range of at most 1,000 blocks and repeats the `ChainView` on every chunk. The server reads 16 blocks at a time and buffers at most 4 chunks, so a slow client does not make it hold the whole range.
 
 Full blocks exist only when ingest writes raw block segments, which requires `storage.raw_blob_policy = "all"` (`storage.full_blocks = true`). Under `none` the methods are not advertised. A missing block inside an `all` store returns `NOT_FOUND` with `ARTIFACT_UNAVAILABLE`. Changing an existing store to `all` requires a rebuilt store.
 
@@ -226,7 +226,7 @@ A height with a checkpoint is read directly: the stored frontier bytes are serve
 
 Two reads that replay the same number of blocks can use different amounts of CPU. Each shielded note commitment updates its pool's Merkle tree, so blocks with more commitments take more hashing. Before serving the result, the reader decodes each canonical frontier and compares its position, leaf, and other frontier nodes with the tree it just rebuilt. Wallet responses carry only the frontier bytes, so this check requires no final root computation. Concurrent requests for the same height on one reader generation can share this work, including verification of the seed checkpoint. A replacement reader rebuilds against its own storage. The reader can also reuse up to 1,024 settled answers within an 8 MiB budget via a settled-chain LRU cache that survives tip appends with one canonical header check on settled-tip advance and resets on forks, schedule revisions, or retention changes.
 
-The query hands each tree state to its adapters as typed per-pool frontier bytes. Native `TreeStateAtHeight` and `LatestTreeStateCheckpoint` encode them as the `z_gettreestate`-shaped JSON `payload_bytes`, with an entry only for each pool active at that height. The lightwalletd adapter hex-encodes the same bytes into its per-pool strings and returns an empty string for an inactive pool.
+The query hands each tree state to its adapters as typed per-pool frontier bytes. Native `TreeStateAtHeight` and `LatestTreeStateCheckpoint` encode them as the `z_gettreestate`-shaped JSON `tree_state_json`, with an entry only for each pool active at that height. The lightwalletd adapter hex-encodes the same bytes into its per-pool strings and returns an empty string for an inactive pool.
 
 | Condition | Status and reason |
 | --- | --- |
@@ -304,15 +304,15 @@ On a store whose history starts after a checkpoint, an unpinned lookup still rep
 
 The writer, `zinder-ingest`, owns the live mempool view. `zinder-query` forwards mempool reads to it through ingest control and keeps no mempool copy of its own. [ADR-0012](../adrs/0012-mempool-topology-and-retention.md) describes the topology and retention.
 
-`MempoolSnapshot(max_entries, from_cursor)` returns one page of the current mempool:
+`MempoolSnapshot(max_entries, page_cursor)` returns one page of the current mempool:
 
 - A page holds at most `max_entries` entries (clamped to 1,024; zero means 256) and at most 3.5 MiB (`3,670,016` bytes) of encoded protobuf response, which fits the 4 MiB receive limit most gRPC clients default to.
-- `next_cursor` is set when more entries remain, whether bounded by `max_entries` or by the response byte budget. Pass it as `from_cursor` for the next page; a multi-page walk serves from the point-in-time mempool membership anchored when the walk began (retaining up to 64 concurrent multi-page walks for 30 seconds at the active chain epoch).
+- `next_page_cursor` is set when more entries remain, whether bounded by `max_entries` or by the response byte budget. Pass it as `page_cursor` for the next page; a multi-page walk serves from the point-in-time mempool membership anchored when the walk began (retaining up to 64 concurrent multi-page walks for 30 seconds at the active chain epoch).
 - Every admitted entry fits an otherwise empty page, so a walk always reaches the end of the snapshot. Ingest reserves 4 KiB of each page for the chain view, cursors, source tip, and age. See [opaque mempool entries](#opaque-mempool-entries) for how ingest enforces the entry budget.
 - `source_tip` equals `chain_view.chain_epoch.visible_tip` by height and hash. When the chain tip moves, the writer waits up to five seconds for the mempool to catch up. A view still not coherent then fails with `CHAIN_EPOCH_PIN_UNAVAILABLE`. A view with no certified generation yet, or one being rebuilt, fails with `UNAVAILABLE`. The server never returns a stale or falsely empty page.
 - `snapshot_age_millis` is the time since the current mempool view was certified.
 - `events_resume_cursor` is the same on every page of one walk. Pass it as `after_cursor` to `MempoolEvents` to follow changes after the walk. Replay from it is at-least-once, so apply events idempotently. It is empty when the writer has applied no event yet; then subscribe with `earliest_retained`.
-- A tampered page cursor fails with `SNAPSHOT_PAGE_CURSOR_INVALID`. A cursor ahead of the writer's applied events, or one whose pinned multi-page snapshot is no longer retained after the writer's applied events moved on, fails with `SNAPSHOT_PAGE_CURSOR_EXPIRED`.
+- A tampered page cursor fails with `MEMPOOL_SNAPSHOT_PAGE_CURSOR_INVALID`. A cursor ahead of the writer's applied events, or one whose pinned multi-page snapshot is no longer retained after the writer's applied events moved on, fails with `MEMPOOL_SNAPSHOT_PAGE_CURSOR_EXPIRED`.
 
 `MempoolEvents(start)` streams `Added`, `Invalidated`, and `Mined` envelopes with cursors. `start` works as in `ChainEvents`. `Mined` carries the mined height and block hash as the node reported them. A new block keeps the live stream open while the replacement mempool certifies, for up to 30 seconds. If the replacement misses that bound, or its node endpoint becomes inactive, snapshot and transaction reads return `NODE_UNAVAILABLE`. While the writer awaits a certified view, the stream replays retained events and then ends with `UNAVAILABLE` and `NODE_UNAVAILABLE`, so silence never looks like an unchanged mempool. Resubscribe from the last delivered cursor with backoff. Follow `ChainEvents` for tip changes.
 
@@ -375,11 +375,11 @@ These reads come from the wallet store that `zinder-projector` writes. Its histo
 
 Each `TransparentUnspentOutput` carries its outpoint, value, mining block, lock hash, and the lock itself in the `lock` field: the `scriptPubKey` of a script output, or a `PostQuantumLock` with the format, scheme, and commitment of a post-quantum output. A post-quantum output has no script, so the message never carries one for it. The outpoint index of post-quantum output `j` of a transaction with `n` script outputs is `n + j`.
 
-Each output, script or post-quantum, also carries `tx_index_in_block`, the position of its creating transaction in its block, read from the wallet projection's stored position. It equals the position `TransparentAddressTxIdsInRange` reports for that transaction, and position 0 marks a coinbase output, so a wallet can exclude immature coinbase outputs or select them for shielding without fetching each transaction. Servers advertise this with `wallet.address.transparent_unspent_output_tx_index_v1`. When the position is absent, `zinder-client` reports `None` and the coinbase status is unknown. The lightwalletd-compatible `GetAddressUtxosReply` has no such field.
+Each output, script or post-quantum, also carries `transaction_index`, the position of its creating transaction in its block, read from the wallet projection's stored position. It equals the position `TransparentAddressTxIdsInRange` reports for that transaction, and position 0 marks a coinbase output, so a wallet can exclude immature coinbase outputs or select them for shielding without fetching each transaction. Servers advertise this with `wallet.transparent.unspent_output_transaction_index_v1`. When the position is absent, `zinder-client` reports `None` and the coinbase status is unknown. The lightwalletd-compatible `GetAddressUtxosReply` has no such field.
 
 The server reads the set in pages of 1,024 outputs and reads the next page only when the client has taken the previous one. It holds at most three pages per stream. A client that stops reading stalls the storage reads. Cancelling the stream releases them. A stream ends without an error only after the address's last output.
 
-Use `TransparentAddressesUnspentOutputs` to read several addresses at one epoch. The request takes 1 to 256 selectors before deduplication. The stream groups outputs by the first occurrence of each distinct address. The same page buffer serves the entire batch.
+Use `TransparentBatchUnspentOutputs` to read several addresses at one epoch. The request takes 1 to 256 selectors before deduplication. The stream groups outputs by the first occurrence of each distinct address. The same page buffer serves the entire batch.
 
 An in-process caller that opens many of these streams for one request can use `WalletQueryApi::transparent_address_unspent_outputs_on_demand` instead. It returns the same outputs in the same order at the same pinned epoch, but reads nothing until the stream is first polled and never reads ahead: it reads the next page only when the caller has taken every output of the previous one. The caller chooses the first page's size, at most 1,024 outputs, from how many streams it holds. Later pages double up to 1,024 as the caller consumes them, so such a stream holds at most the page its caller is reading, and a stream not yet polled holds none.
 
@@ -420,11 +420,11 @@ The status covers script outputs and the post-quantum outputs of version 7 trans
 
 ### Balance
 
-Call `TransparentAddressBalances` with 1 to 256 selectors to sum confirmed unspent balances at a single epoch. Duplicate addresses count once. The response gives the total in zatoshis and the number of distinct addresses. Explorer clients use `ExplorerQuery.TransparentAddressActivity` for address activity.
+Call `TransparentAddressBalance` with 1 to 256 selectors to sum confirmed unspent balances at a single epoch. Duplicate addresses count once. The response gives the total in zatoshis and the number of distinct addresses. Explorer clients use `ExplorerQuery.TransparentAddressActivity` for address activity.
 
 ## Standard fee
 
-`StandardFee` returns the upstream node's recommended [ZIP 317](https://zips.z.cash/zip-0317) fee per logical action and the estimator version. The server queries only verified nodes and tries a verified fallback when an earlier node is unavailable, rate-limited, or lacks the method. Estimator version zero identifies the static estimate.
+`StandardFee` returns the upstream node's `marginal_fee_zat`, the recommended [ZIP 317](https://zips.z.cash/zip-0317) fee per logical action and the estimator version. The server queries only verified nodes and tries a verified fallback when an earlier node is unavailable, rate-limited, or lacks the method. Estimator version zero identifies the static estimate.
 
 ## Value pools
 

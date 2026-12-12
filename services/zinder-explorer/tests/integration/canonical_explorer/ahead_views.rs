@@ -23,13 +23,14 @@ use zinder_proto::capabilities::{
     EXPLORER_BLOCK_TRANSACTIONS_V1, EXPLORER_MIGRATION_OVERVIEW_V1,
     EXPLORER_TRANSPARENT_ADDRESS_ACTIVITY_V1,
 };
+use zinder_proto::v1::chain::BlockId;
 use zinder_proto::v1::explorer::{
     BlockActivityDistributionRequest, BlockDetailRequest, ExplorerFreshness, FeeSummaryRequest,
     MigrationOverviewRequest, ServerInfoRequest, TransparentAddressActivityRequest,
     TransparentAddressDeltasRequest, block_detail_request,
 };
 use zinder_proto::v1::wallet::{
-    AddressLookup, BlockTip, address_lookup, wallet_query_server::WalletQueryServer,
+    AddressLookup, address_lookup, wallet_query_server::WalletQueryServer,
 };
 use zinder_testkit::sample_regtest_upgrade_activations;
 
@@ -149,9 +150,9 @@ async fn methods_with_their_own_fence_are_advertised_and_serve_ahead_views() -> 
     // reports block 2 of the same branch.
     let wallet = spawn_scripted_wallet(
         ScriptedWalletQuery::three_page_snapshot(Vec::new(), Vec::new(), Vec::new()).reporting_tip(
-            BlockTip {
+            BlockId {
                 height: 2,
-                hash: encode_rpc_block_hash_hex(fixture.b2_new_hash),
+                block_hash: encode_rpc_block_hash_hex(fixture.b2_new_hash),
             },
         ),
     )

@@ -104,7 +104,7 @@ def receipt(result, release, case):
                 "run-wallet-roundtrip.py", "roundtrip_fixture.py", "roundtrip_wallets.py", "wallet_fixture.py",
                 "run-wallet-roundtrip-regtest.py", "coverage_roundtrip.py", "coverage_evidence.py",
                 "docker-compose.yml", "regtest-nu6-at-one.toml", "compact_formats_pb2.py", "service_pb2.py",
-                "wallet_pb2.py", "server_info_pb2.py"}
+                "wallet_pb2.py", "chain_pb2.py", "server_info_pb2.py"}
     if case == "transport":
         required.add("transport-payment.py")
     require(required <= harness.keys(), "incomplete recovery harness pins")

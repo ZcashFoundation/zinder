@@ -78,29 +78,26 @@ fn no_real_reason_round_trips_back_to_the_sentinel() -> Result<()> {
 }
 
 #[test]
-fn retired_broadcast_reason_reserves_its_name_and_number() -> Result<()> {
+fn ops_enums_assign_every_number_from_zero() -> Result<()> {
     let descriptor = FileDescriptorSet::decode(ZINDER_V1_FILE_DESCRIPTOR_SET)?;
-    let reasons = descriptor
-        .file
-        .iter()
-        .filter(|file| file.package() == "zinder.v1.ops")
-        .flat_map(|file| &file.enum_type)
-        .find(|definition| definition.name() == ERROR_REASON_ENUM)
-        .ok_or_else(|| eyre!("ops.ErrorReason descriptor is missing"))?;
-
-    assert!(
-        reasons
-            .reserved_name
+    for name in [ERROR_REASON_ENUM, "ReadinessCause"] {
+        let definition = descriptor
+            .file
             .iter()
-            .any(|name| name == "BROADCAST_DISABLED")
-    );
-    assert!(
-        reasons
-            .reserved_range
-            .iter()
-            .any(|range| (range.start()..=range.end()).contains(&11))
-    );
-    assert!(ErrorReason::try_from(11).is_err());
+            .filter(|file| file.package() == "zinder.v1.ops")
+            .flat_map(|file| &file.enum_type)
+            .find(|definition| definition.name() == name)
+            .ok_or_else(|| eyre!("ops.{name} descriptor is missing"))?;
+        assert!(definition.value.len() > 1);
+        for (index, value) in definition.value.iter().enumerate() {
+            assert_eq!(
+                value.number(),
+                i32::try_from(index)?,
+                "{name}.{}",
+                value.name()
+            );
+        }
+    }
     Ok(())
 }
 

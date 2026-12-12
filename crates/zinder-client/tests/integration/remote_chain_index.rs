@@ -626,7 +626,7 @@ async fn an_unmarked_stream_rejects_settled_subscriptions_and_enforces_visible_r
     assert!(matches!(
         index
             .chain_events_for_family(
-                EventStreamStart::LiveTail,
+                EventStreamStart::NewEventsOnly,
                 zinder_client::ChainEventStreamFamily::Settled
             )
             .await,
@@ -737,7 +737,7 @@ async fn a_wrong_network_reorg_preserves_the_network_error() -> eyre::Result<()>
         zinder_core::wire::encode_zinder_native_chain_name(Network::ZcashTestnet).to_owned();
     let mut stream = chain_events_at_revision(
         WalletRevision::Reported(zinder_proto::CONTRACT_REVISION),
-        EventStreamStart::LiveTail,
+        EventStreamStart::NewEventsOnly,
         vec![event],
     )
     .await?;
@@ -913,9 +913,8 @@ fn chain_event_message(
     wallet::ChainEventEnvelope {
         cursor,
         event_sequence,
-        chain_view: Some(wallet::ChainView {
+        chain_view: Some(zinder_proto::v1::chain::ChainView {
             chain_epoch: Some(zinder_proto::wire::chain_epoch_message(chain_epoch)),
-            indexed_tip: None,
             upstream_tip: None,
             materialized_views: None,
         }),
@@ -1293,17 +1292,17 @@ async fn wallet_scan_extensions_require_exact_capabilities() -> eyre::Result<()>
         ),
         (
             index
-                .transparent_address_balances(&[address], None)
+                .transparent_address_balance(&[address], None)
                 .await
                 .err(),
-            Capability::TransparentAddressBalances,
+            Capability::TransparentAddressBalance,
         ),
         (
             index
-                .transparent_addresses_unspent_outputs(&[address], BlockHeight::new(1), None)
+                .transparent_batch_unspent_outputs(&[address], BlockHeight::new(1), None)
                 .await
                 .err(),
-            Capability::TransparentAddressesUnspentOutputs,
+            Capability::TransparentBatchUnspentOutputs,
         ),
         (index.standard_fee().await.err(), Capability::StandardFee),
         (
@@ -1420,7 +1419,7 @@ impl UnaryService<wallet::StandardFeeRequest> for StubStandardFeeRpc {
                 return Err(Status::unavailable("simulated backend restart"));
             }
             Ok(Response::new(wallet::StandardFeeResponse {
-                fee_zat: 1_000,
+                marginal_fee_zat: 1_000,
                 estimator_version: 0,
             }))
         })
@@ -1578,10 +1577,10 @@ async fn capability_cache_refreshes_across_absent_to_present_and_channel_replace
     // handle (and its clone) discovers it immediately and caches it thereafter.
     advertise_standard_fee.store(true, std::sync::atomic::Ordering::SeqCst);
     let discovered_fee = clone.standard_fee().await?;
-    assert_eq!(discovered_fee.fee_zat(), 1_000);
+    assert_eq!(discovered_fee.marginal_fee_zat(), 1_000);
     let calls_after_upgrade = calls.load(std::sync::atomic::Ordering::SeqCst);
     assert_eq!(calls_after_upgrade, calls_before_upgrade + 1);
-    assert_eq!(index.standard_fee().await?.fee_zat(), 1_000);
+    assert_eq!(index.standard_fee().await?.marginal_fee_zat(), 1_000);
     assert_eq!(
         calls.load(std::sync::atomic::Ordering::SeqCst),
         calls_after_upgrade
@@ -2178,7 +2177,7 @@ fn scripted_unspent_output(
         wallet::transparent_unspent_output::Lock,
     ),
     height: u32,
-    tx_index_in_block: Option<u32>,
+    transaction_index: Option<u32>,
 ) -> wallet::TransparentUnspentOutputsChunk {
     wallet::TransparentUnspentOutputsChunk {
         body: Some(wallet::transparent_unspent_outputs_chunk::Body::Item(
@@ -2194,7 +2193,7 @@ fn scripted_unspent_output(
                     output_index: 0,
                 }),
                 lock: Some(lock),
-                tx_index_in_block,
+                transaction_index,
             },
         )),
     }
@@ -2345,7 +2344,7 @@ async fn public_unspent_streams_emit_each_failure_once() -> eyre::Result<()> {
 }
 
 #[tokio::test]
-async fn public_unspent_streams_carry_the_wire_tx_index_in_block() -> eyre::Result<()> {
+async fn public_unspent_streams_carry_the_wire_transaction_index() -> eyre::Result<()> {
     let epoch = ChainFixture::new(Network::ZcashRegtest)
         .extend_blocks(2)
         .chain_epoch(zinder_client::ChainEpochId::new(7))
@@ -2367,14 +2366,14 @@ async fn public_unspent_streams_carry_the_wire_tx_index_in_block() -> eyre::Resu
         let address = lock.0;
         for batch in [false, true] {
             // A missing position must not classify an output as coinbase.
-            for tx_index_in_block in [Some(0), Some(7), None] {
+            for transaction_index in [Some(0), Some(7), None] {
                 let script = vec![
                     Ok(header.clone()),
                     Ok(scripted_unspent_output(
                         epoch,
                         lock.clone(),
                         2,
-                        tx_index_in_block,
+                        transaction_index,
                     )),
                 ];
                 let mut stream =
@@ -2385,7 +2384,7 @@ async fn public_unspent_streams_carry_the_wire_tx_index_in_block() -> eyre::Resu
                     .ok_or_else(|| eyre!("missing output for batch={batch}"))??;
                 assert_eq!(output.output.lock_hash(), address, "batch={batch}");
                 assert_eq!(
-                    output.output.tx_index_in_block, tx_index_in_block,
+                    output.output.transaction_index, transaction_index,
                     "batch={batch}"
                 );
                 assert!(stream.next().await.is_none(), "batch={batch}");
@@ -2404,13 +2403,13 @@ async fn open_scripted_unspent_stream(
     let revision = WalletRevision::WithCapabilities(
         zinder_proto::CONTRACT_REVISION,
         &[
-            zinder_proto::capabilities::WALLET_ADDRESS_TRANSPARENT_BATCH_UNSPENT_OUTPUTS_V1,
+            zinder_proto::capabilities::WALLET_TRANSPARENT_BATCH_UNSPENT_OUTPUTS_V1,
             zinder_proto::capabilities::WALLET_READ_VISIBLE_TIP_PIN_V1,
         ],
     );
     let endpoint = if batch {
-        spawn_scripted_wallet_stream::<wallet::TransparentAddressesUnspentOutputsRequest, _>(
-            "/zinder.v1.wallet.WalletQuery/TransparentAddressesUnspentOutputs",
+        spawn_scripted_wallet_stream::<wallet::TransparentBatchUnspentOutputsRequest, _>(
+            "/zinder.v1.wallet.WalletQuery/TransparentBatchUnspentOutputs",
             script,
             revision,
         )
@@ -2431,7 +2430,7 @@ async fn open_scripted_unspent_stream(
     let at_epoch = Some(epoch.pin());
     Ok(if batch {
         index
-            .transparent_addresses_unspent_outputs(&[address], start_height, at_epoch)
+            .transparent_batch_unspent_outputs(&[address], start_height, at_epoch)
             .await?
     } else {
         index

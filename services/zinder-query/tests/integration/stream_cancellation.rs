@@ -267,8 +267,8 @@ async fn shutdown_ends_an_open_chain_events_stream_and_drains_the_server() -> Re
     let mut events = client
         .chain_events(wallet::ChainEventsRequest {
             start: Some(wallet::EventStreamStart {
-                position: Some(wallet::event_stream_start::Position::LiveTail(
-                    wallet::LiveTail {},
+                position: Some(wallet::event_stream_start::Position::NewEventsOnly(
+                    wallet::NewEventsOnly {},
                 )),
             }),
             family: wallet::ChainEventStreamFamily::Visible as i32,

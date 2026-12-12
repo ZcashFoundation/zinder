@@ -2,153 +2,16 @@ syntax = "proto3";
 
 package zinder.v1.wallet;
 
+import "zinder/v1/chain/chain.proto";
 import "zinder/v1/ops/server_info.proto";
-
-// One named chain height with the block hash at that height.
-//
-// Reused for every `{role}_tip` in the chain-view family (`visible_tip`,
-// `settled_tip`, `indexed_tip`) so the height/hash pairing has one shape.
-message BlockTip {
-  // Block height for this tip.
-  uint32 height = 1;
-
-  // Block hash at `height` in RPC byte order (64 lowercase hex characters).
-  // Reference: Zcash protocol spec term `\rpcByteOrder`.
-  string hash = 2;
-}
-
-// A visible, internally consistent chain snapshot used to answer a wallet
-// query.
-message ChainEpoch {
-  // Monotonic Zinder chain epoch identifier.
-  uint64 chain_epoch_id = 1;
-
-  // Stable public network name, such as "zcash-regtest".
-  string network_name = 2;
-
-  // Durable artifact schema version used by artifacts in this chain epoch.
-  uint32 artifact_schema_version = 3;
-
-  // Zinder wall-clock creation time for this chain epoch.
-  uint64 created_at_millis = 4;
-
-  // Best visible block in this chain epoch.
-  BlockTip visible_tip = 5;
-
-  // Reorg-window settlement watermark for this chain epoch. Wallets scan
-  // through visible_tip under the epoch pin and use this lower height for
-  // settlement-sensitive policy.
-  BlockTip settled_tip = 6;
-
-  // Sapling note commitment tree size at the visible tip. Wallets use this to
-  // derive completed subtree counts without decoding compact-block payloads.
-  uint32 sapling_commitment_tree_size = 7;
-
-  // Orchard note commitment tree size at the visible tip.
-  uint32 orchard_commitment_tree_size = 8;
-
-  // Ironwood note commitment tree size at the visible tip.
-  uint32 ironwood_commitment_tree_size = 9;
-}
-
-// Highest block the materialized views have fully materialized.
-//
-// Distinct from the canonical chain tip on `ChainEpoch`: the materialized-view plane
-// replays canonical chain events asynchronously and trails the canonical tip
-// while catching up. This is the height every materialized-view-backed read response can
-// actually answer for.
-message IndexedTip {
-  // Materialized block tip.
-  BlockTip tip = 1;
-
-  // Header time of the materialized block; lets consumers show the real age
-  // of the data without a second lookup.
-  int64 block_time_unix_seconds = 2;
-}
-
-// The upstream node's view of the chain.
-//
-// The upstream probe has no single block hash, so this carries heights only.
-// Both fields are optional because the source-plane probe is async; a response
-// that fires before the first probe leaves them unset. Consumers MUST treat an
-// absent value as "unknown", not zero.
-message UpstreamTip {
-  // Highest block height the upstream node has locally committed (Zebra's
-  // `blocks` from `getblockchaininfo`).
-  optional uint32 committed_height = 1;
-
-  // Highest block height the upstream node estimates exists on the network
-  // (Zebra's `estimatedheight`). Always `>= committed_height`. Use this as the
-  // denominator for sync-progress UI.
-  optional uint32 estimated_height = 2;
-}
-
-// Cross-plane chain-state envelope carried at field tag 1 on every
-// `WalletQuery`, `ExplorerQuery`, and `IngestControl` read response.
-//
-// Folds the epoch identity, the reorg-vs-replay tips, the upstream view, and
-// the materialized-view status into one shape so a consumer reads chain state the
-// same way on every surface. See ADR-0019.
-message ChainView {
-  // Chain epoch this response was produced from.
-  ChainEpoch chain_epoch = 1;
-
-  // Materialized-view replay ceiling. Optional because responses that do not read the
-  // materialized-view store, and cold starts before the first materialized block, leave
-  // it unset. Absent means "unknown", never "at tip".
-  optional IndexedTip indexed_tip = 2;
-
-  // Upstream node's view of the chain at response-construction time. Optional
-  // because the source-plane probe is async; an early response may fire before
-  // the first probe completes.
-  optional UpstreamTip upstream_tip = 3;
-
-  // Materialized-view status. Absent on responses without materialized views.
-  optional MaterializedViewStatus materialized_views = 4;
-}
-
-// Materialized-view lifecycle. Separates healthy replay from stalled replay,
-// which a block-count lag alone cannot express.
-enum MaterializedViewHealth {
-  MATERIALIZED_VIEW_HEALTH_UNSPECIFIED = 0;
-  // Indexed tip is at the canonical tip; reads reflect the latest block.
-  MATERIALIZED_VIEW_HEALTH_LIVE = 1;
-  // Replay is advancing but the indexed tip is behind the canonical tip.
-  MATERIALIZED_VIEW_HEALTH_CATCHING_UP = 2;
-  // Replay is paused (e.g. memory pressure); the indexed tip is frozen and
-  // will not advance until the pause clears. Reads serve historical data.
-  MATERIALIZED_VIEW_HEALTH_PAUSED = 3;
-}
-
-// Operator-facing materialized-view summary.
-//
-// Written by the view owner and surfaced on `ChainView.materialized_views` and
-// `ExplorerServerInfo`. The `observed_at_millis` stamp lets a consumer detect a
-// status record that has itself gone stale.
-message MaterializedViewStatus {
-  MaterializedViewHealth health = 1;
-  uint32 indexed_height = 2;
-  uint64 lag_blocks = 3;
-  uint64 observed_at_millis = 4;
-}
-
-// Identity of one canonical block.
-message BlockId {
-  // Height of the block.
-  uint32 height = 1;
-
-  // Canonical block hash in RPC byte order (64 lowercase hex characters).
-  // Reference: Zcash protocol spec term `\rpcByteOrder`.
-  string block_hash = 2;
-}
 
 // Visible-tip block identity response bound to one chain epoch.
 message VisibleTipBlockResponse {
   // Cross-plane chain-state envelope for this response (ADR-0019, field tag 1).
-  ChainView chain_view = 1;
+  zinder.v1.chain.ChainView chain_view = 1;
 
   // Visible-tip block in this chain epoch.
-  BlockId visible_tip_block = 2;
+  zinder.v1.chain.BlockId visible_tip_block = 2;
 }
 
 // Visible-tip block identity request.
@@ -163,17 +26,17 @@ message VisibleTipBlockRequest {
   // answers from it; otherwise the request fails with
   // `CHAIN_EPOCH_PIN_UNAVAILABLE`. When `at_epoch_id` is also set, both must
   // name the same epoch. Servers advertise `wallet.read.visible_tip_pin_v1`.
-  optional BlockTip at_visible_tip = 2;
+  optional zinder.v1.chain.BlockId at_visible_tip = 2;
 }
 
 // Settled-tip block metadata response bound to one chain epoch. Returns the
 // block at the chain epoch's settlement watermark.
 message SettledTipBlockResponse {
   // Cross-plane chain-state envelope for this response (ADR-0019, field tag 1).
-  ChainView chain_view = 1;
+  zinder.v1.chain.ChainView chain_view = 1;
 
   // Block at chain_view.chain_epoch.settled_tip.height.
-  BlockId settled_tip_block = 2;
+  zinder.v1.chain.BlockId settled_tip_block = 2;
 }
 
 // Settled-tip block metadata request.
@@ -188,7 +51,7 @@ message SettledTipBlockRequest {
   // answers from it; otherwise the request fails with
   // `CHAIN_EPOCH_PIN_UNAVAILABLE`. When `at_epoch_id` is also set, both must
   // name the same epoch. Servers advertise `wallet.read.visible_tip_pin_v1`.
-  optional BlockTip at_visible_tip = 2;
+  optional zinder.v1.chain.BlockId at_visible_tip = 2;
 }
 
 // Typed selector for a block in the canonical best chain.
@@ -224,23 +87,23 @@ message BlockSelectorRequest {
   // answers from it; otherwise the request fails with
   // `CHAIN_EPOCH_PIN_UNAVAILABLE`. When `at_epoch_id` is also set, both must
   // name the same epoch. Servers advertise `wallet.read.visible_tip_pin_v1`.
-  optional BlockTip at_visible_tip = 3;
+  optional zinder.v1.chain.BlockId at_visible_tip = 3;
 }
 
 // Block-identity resolver response bound to one chain epoch.
 message BlockIdResponse {
   // Cross-plane chain-state envelope for this response (ADR-0019, field tag 1).
-  ChainView chain_view = 1;
+  zinder.v1.chain.ChainView chain_view = 1;
 
   // Resolved block identity in the canonical best chain.
-  BlockId block_id = 2;
+  zinder.v1.chain.BlockId block_id = 2;
 }
 
 // Typed block-header read-model response. The shape is Zinder-native and
 // does not re-export upstream-node JSON-RPC fields.
 message BlockHeader {
   // Resolved block identity.
-  BlockId block_id = 1;
+  zinder.v1.chain.BlockId block_id = 1;
 
   // Previous block hash in RPC byte order (64 lowercase hex characters).
   // Reference: Zcash protocol spec term `\rpcByteOrder`.
@@ -256,7 +119,7 @@ message BlockHeader {
   bytes commitment_bytes = 4;
 
   // Block-time as Unix seconds.
-  int64 block_time = 5;
+  int64 block_time_unix_seconds = 5;
 
   // Compact representation of the difficulty target.
   uint32 bits = 6;
@@ -271,7 +134,7 @@ message BlockHeader {
 // Block-header read response bound to one chain epoch.
 message BlockHeaderResponse {
   // Cross-plane chain-state envelope for this response (ADR-0019, field tag 1).
-  ChainView chain_view = 1;
+  zinder.v1.chain.ChainView chain_view = 1;
 
   // Block-header read-model value at the resolved selector.
   BlockHeader block_header = 2;
@@ -291,7 +154,7 @@ message CompactBlock {
   string previous_block_hash = 3;
 
   // Block time as Unix seconds.
-  uint32 time = 4;
+  uint32 block_time_unix_seconds = 4;
 
   // Wallet-relevant transactions in consensus block order.
   repeated CompactTransaction transactions = 5;
@@ -316,11 +179,11 @@ message CompactChainMetadata {
 // Wallet-relevant transaction data within a compact block.
 message CompactTransaction {
   // Zero-based transaction position in consensus block order.
-  uint64 index = 1;
+  uint64 transaction_index = 1;
 
   // Consensus transaction identifier as exactly 32 bytes in Zcash protocol
   // byte order. Reference: Zcash protocol spec section 7.1.
-  bytes transaction_id = 2;
+  bytes transaction_id_protocol_bytes = 2;
 
   // Required structured wallet scan fields for this transaction.
   CompactTransactionData data = 3;
@@ -393,7 +256,7 @@ message CompactShieldedAction {
 message CompactTransparentInput {
   // Spent transaction identifier as exactly 32 bytes in Zcash protocol byte
   // order. Reference: Zcash protocol spec section 7.1.
-  bytes previous_transaction_id = 1;
+  bytes previous_transaction_id_protocol_bytes = 1;
 
   // Zero-based output index in the spent transaction.
   uint32 previous_output_index = 2;
@@ -438,7 +301,7 @@ message CompactBlocksInRangeRequest {
   // answers from it; otherwise the request fails with
   // `CHAIN_EPOCH_PIN_UNAVAILABLE`. When `at_epoch_id` is also set, both must
   // name the same epoch. Servers advertise `wallet.read.visible_tip_pin_v1`.
-  optional BlockTip at_visible_tip = 5;
+  optional zinder.v1.chain.BlockId at_visible_tip = 5;
 
   // Pools to include. Empty includes every pool.
   repeated CompactPool pool_types = 4;
@@ -459,13 +322,13 @@ message CompactBlockRequest {
   // answers from it; otherwise the request fails with
   // `CHAIN_EPOCH_PIN_UNAVAILABLE`. When `at_epoch_id` is also set, both must
   // name the same epoch. Servers advertise `wallet.read.visible_tip_pin_v1`.
-  optional BlockTip at_visible_tip = 3;
+  optional zinder.v1.chain.BlockId at_visible_tip = 3;
 }
 
 // Single compact block response bound to one chain epoch.
 message CompactBlockResponse {
   // Cross-plane chain-state envelope for this response (ADR-0019, field tag 1).
-  ChainView chain_view = 1;
+  zinder.v1.chain.ChainView chain_view = 1;
 
   // Compact block at the requested height.
   CompactBlock compact_block = 2;
@@ -487,11 +350,11 @@ message FullBlock {
   string block_hash = 2;
 
   // Consensus-serialized full block bytes.
-  bytes payload_bytes = 3;
+  bytes raw_block_bytes = 3;
 
   // Parent block hash in RPC byte order (64 lowercase hex characters).
   // Reference: Zcash protocol spec term `\rpcByteOrder`.
-  string parent_block_hash = 4;
+  string previous_block_hash = 4;
 }
 
 // Single full block request.
@@ -509,13 +372,13 @@ message FullBlockRequest {
   // answers from it; otherwise the request fails with
   // `CHAIN_EPOCH_PIN_UNAVAILABLE`. When `at_epoch_id` is also set, both must
   // name the same epoch. Servers advertise `wallet.read.visible_tip_pin_v1`.
-  optional BlockTip at_visible_tip = 3;
+  optional zinder.v1.chain.BlockId at_visible_tip = 3;
 }
 
 // Single full block response bound to one chain epoch.
 message FullBlockResponse {
   // Cross-plane chain-state envelope for this response (ADR-0019, field tag 1).
-  ChainView chain_view = 1;
+  zinder.v1.chain.ChainView chain_view = 1;
 
   // Full block at the requested height.
   FullBlock full_block = 2;
@@ -539,13 +402,13 @@ message FullBlocksInRangeRequest {
   // answers from it; otherwise the request fails with
   // `CHAIN_EPOCH_PIN_UNAVAILABLE`. When `at_epoch_id` is also set, both must
   // name the same epoch. Servers advertise `wallet.read.visible_tip_pin_v1`.
-  optional BlockTip at_visible_tip = 4;
+  optional zinder.v1.chain.BlockId at_visible_tip = 4;
 }
 
 // Streamed full block range chunk bound to one chain epoch.
 message FullBlocksInRangeChunk {
   // Cross-plane chain-state envelope for this chunk (ADR-0019, field tag 1).
-  ChainView chain_view = 1;
+  zinder.v1.chain.ChainView chain_view = 1;
 
   // Full block at the next requested height.
   FullBlock full_block = 2;
@@ -567,7 +430,7 @@ message TransactionRequest {
   // answers from it; otherwise the request fails with
   // `CHAIN_EPOCH_PIN_UNAVAILABLE`. When `at_epoch_id` is also set, both must
   // name the same epoch. Servers advertise `wallet.read.visible_tip_pin_v1`.
-  optional BlockTip at_visible_tip = 3;
+  optional zinder.v1.chain.BlockId at_visible_tip = 3;
   // Answer with the transaction's status only. A mined answer carries the
   // block location and chain context and never `raw_transaction_bytes`, so
   // it succeeds when the server cannot supply the body and never fails with
@@ -591,7 +454,7 @@ message MinedBlockLocation {
   string block_hash = 3;
 
   // Block-local transaction index.
-  uint32 tx_index_in_block = 4;
+  uint32 transaction_index = 4;
 }
 
 // Mined-transaction enrichment bound to a response's chain epoch.
@@ -608,7 +471,7 @@ message MinedTransactionChainContext {
   uint32 consensus_branch_id = 1;
 
   // Block-time as Unix seconds, taken from the mined block header.
-  int64 block_time = 2;
+  int64 block_time_unix_seconds = 2;
 
   // Confirmations: visible_tip.height - mined_height + 1, bound to the
   // response's chain epoch.
@@ -664,7 +527,7 @@ message TransactionLocation {
 // because typed errors do not consume oneof slots.
 message TransactionStatusResponse {
   // Chain epoch used to answer this response.
-  ChainView chain_view = 1;
+  zinder.v1.chain.ChainView chain_view = 1;
 
   // Canonical transaction-location discriminator.
   TransactionLocation location = 2;
@@ -690,7 +553,7 @@ message CompactBlocksInRangeChunk {
   oneof body {
     // Leading header carrying the chain epoch that answers the entire range
     // (ADR-0003, ADR-0014). Sent once, before any item.
-    ChainView header = 1;
+    zinder.v1.chain.ChainView header = 1;
 
     // Compact block at the next requested height. Sent after the header.
     CompactBlock item = 2;
@@ -713,7 +576,7 @@ message CompactNullifiersInRangeRequest {
   // answers from it; otherwise the request fails with
   // `CHAIN_EPOCH_PIN_UNAVAILABLE`. When `at_epoch_id` is also set, both must
   // name the same epoch. Servers advertise `wallet.read.visible_tip_pin_v1`.
-  optional BlockTip at_visible_tip = 5;
+  optional zinder.v1.chain.BlockId at_visible_tip = 5;
   // Shielded pools to include. Empty includes every shielded pool.
   repeated CompactPool pool_types = 4;
 }
@@ -721,9 +584,9 @@ message CompactNullifiersInRangeRequest {
 // Shielded nullifiers from one transaction in consensus order.
 message CompactTransactionNullifiers {
   // Zero-based transaction position in consensus block order.
-  uint64 index = 1;
+  uint64 transaction_index = 1;
   // Transaction identifier in Zcash protocol byte order.
-  bytes transaction_id = 2;
+  bytes transaction_id_protocol_bytes = 2;
   // Sapling spend nullifiers, each exactly 32 consensus bytes.
   repeated bytes sapling_nullifiers = 3;
   // Orchard action nullifiers, each exactly 32 consensus bytes.
@@ -741,7 +604,7 @@ message CompactBlockNullifiers {
   // Canonical parent block hash in RPC byte order.
   string previous_block_hash = 3;
   // Block time as Unix seconds.
-  uint32 time = 4;
+  uint32 block_time_unix_seconds = 4;
   // Transactions with nullifiers in the selected pools, in block order.
   repeated CompactTransactionNullifiers transactions = 5;
 }
@@ -754,7 +617,7 @@ message CompactBlockNullifiers {
 message CompactNullifiersInRangeChunk {
   oneof body {
     // Chain view pinned for the entire stream.
-    ChainView header = 1;
+    zinder.v1.chain.ChainView header = 1;
     // Nullifiers for the next block in requested height order.
     CompactBlockNullifiers block = 2;
   }
@@ -766,7 +629,7 @@ message StandardFeeRequest {}
 // The upstream node's recommended fee per logical action.
 message StandardFeeResponse {
   // Recommended fee per logical action, in zatoshis.
-  uint64 fee_zat = 1;
+  uint64 marginal_fee_zat = 1;
   // Node fee estimator version. Zero identifies the static estimate.
   uint32 estimator_version = 2;
 }
@@ -790,7 +653,7 @@ message TreeStateAtHeightRequest {
   // answers from it; otherwise the request fails with
   // `CHAIN_EPOCH_PIN_UNAVAILABLE`. When `at_epoch_id` is also set, both must
   // name the same epoch. Servers advertise `wallet.read.visible_tip_pin_v1`.
-  optional BlockTip at_visible_tip = 3;
+  optional zinder.v1.chain.BlockId at_visible_tip = 3;
 }
 
 // Latest checkpoint tree-state request.
@@ -805,13 +668,13 @@ message LatestTreeStateCheckpointRequest {
   // answers from it; otherwise the request fails with
   // `CHAIN_EPOCH_PIN_UNAVAILABLE`. When `at_epoch_id` is also set, both must
   // name the same epoch. Servers advertise `wallet.read.visible_tip_pin_v1`.
-  optional BlockTip at_visible_tip = 2;
+  optional zinder.v1.chain.BlockId at_visible_tip = 2;
 }
 
 // Checkpoint tree-state response bound to one chain epoch.
 message TreeStateResponse {
   // Cross-plane chain-state envelope for this response (ADR-0019, field tag 1).
-  ChainView chain_view = 1;
+  zinder.v1.chain.ChainView chain_view = 1;
 
   // Height this tree state belongs to.
   uint32 height = 2;
@@ -822,10 +685,10 @@ message TreeStateResponse {
   string block_hash = 3;
 
   // Encoded tree-state payload bytes.
-  bytes payload_bytes = 4;
+  bytes tree_state_json = 4;
 
   // Required block timestamp in Unix seconds.
-  optional uint32 block_time_seconds = 5;
+  optional uint32 block_time_unix_seconds = 5;
 }
 
 // One network-upgrade activation in the writer-admitted schedule.
@@ -894,7 +757,7 @@ message SubtreeRootsRequest {
   // answers from it; otherwise the request fails with
   // `CHAIN_EPOCH_PIN_UNAVAILABLE`. When `at_epoch_id` is also set, both must
   // name the same epoch. Servers advertise `wallet.read.visible_tip_pin_v1`.
-  optional BlockTip at_visible_tip = 5;
+  optional zinder.v1.chain.BlockId at_visible_tip = 5;
 }
 
 // A complete shielded subtree root.
@@ -919,7 +782,7 @@ message SubtreeRoot {
 // Subtree-root range response bound to one chain epoch.
 message SubtreeRootsResponse {
   // Cross-plane chain-state envelope for this response (ADR-0019, field tag 1).
-  ChainView chain_view = 1;
+  zinder.v1.chain.ChainView chain_view = 1;
 
   // Shielded protocol returned.
   ShieldedProtocol shielded_protocol = 2;
@@ -1061,7 +924,7 @@ enum ChainEventStreamFamily {
 message EarliestRetained {}
 
 // Marker for the live-tail start position of an event stream.
-message LiveTail {}
+message NewEventsOnly {}
 
 // Explicit start position shared by every replayable event-stream request.
 message EventStreamStart {
@@ -1081,7 +944,7 @@ message EventStreamStart {
     // Resolves once at subscribe time to the current stream head for the
     // request's family field, delivering only events applied after
     // subscription.
-    LiveTail live_tail = 3;
+    NewEventsOnly new_events_only = 3;
   }
 }
 
@@ -1091,7 +954,7 @@ message ChainEventsRequest {
   // bytes from a previously delivered envelope.
   EventStreamStart start = 1;
 
-  // Stream family for the `earliest_retained` and `live_tail` start
+  // Stream family for the `earliest_retained` and `new_events_only` start
   // positions. With `after_cursor`, the cursor's encoded family is
   // authoritative and this field must be unset/default or match it.
   ChainEventStreamFamily family = 2;
@@ -1112,7 +975,7 @@ message ChainEventsRequest {
 // Durable range committed by one chain event.
 message ChainEpochCommitted {
   // Chain epoch visible after the commit.
-  ChainEpoch chain_epoch = 1;
+  zinder.v1.chain.ChainEpoch chain_epoch = 1;
 
   // First committed block height.
   uint32 start_height = 2;
@@ -1124,7 +987,7 @@ message ChainEpochCommitted {
 // Durable range reverted by one chain event.
 message ChainRangeReverted {
   // Chain epoch that contained the reverted range.
-  ChainEpoch chain_epoch = 1;
+  zinder.v1.chain.ChainEpoch chain_epoch = 1;
 
   // First reverted block height.
   uint32 start_height = 2;
@@ -1162,7 +1025,7 @@ message ChainEventEnvelope {
   // field tag 3 on this message). `chain_view.chain_epoch` is the epoch
   // visible after the event; `chain_view.chain_epoch.settled_tip.height`
   // carries the settled tip height that was true for this event.
-  ChainView chain_view = 3;
+  zinder.v1.chain.ChainView chain_view = 3;
 
   oneof event {
     ChainCommitted chain_committed = 10;
@@ -1184,7 +1047,7 @@ message WalletServerInfo {
   reserved 2;
 
   // Canonical artifact schema version.
-  uint32 schema_version = 3;
+  uint32 artifact_schema_version = 3;
 
   // Configured reorg window depth, in blocks. A block becomes part of the
   // settled prefix (settled_tip_height) once it is buried at least this deep.
@@ -1310,7 +1173,7 @@ message MempoolEntry {
   uint64 first_seen_unix_millis = 5;
 
   // Chain epoch visible to ingest when this entry was first observed.
-  ChainEpoch first_seen_chain_epoch = 6;
+  zinder.v1.chain.ChainEpoch first_seen_chain_epoch = 6;
 
   // Transparent outputs created by this mempool transaction: its script
   // outputs, then its post-quantum outputs. Empty for an opaque entry.
@@ -1329,13 +1192,13 @@ message MempoolSnapshotRequest {
   uint32 max_entries = 1;
 
   // Optional next-page cursor returned by a previous paged request.
-  bytes from_cursor = 2;
+  bytes page_cursor = 2;
 }
 
 // Snapshot response bound to one chain epoch.
 message MempoolSnapshotResponse {
   // Cross-plane chain-state envelope for this response (ADR-0019, field tag 1).
-  ChainView chain_view = 1;
+  zinder.v1.chain.ChainView chain_view = 1;
 
   // Opaque `MempoolEvents` `after_cursor` value anchored at the moment the
   // snapshot walk began. Identical on every page of one paged walk.
@@ -1351,11 +1214,11 @@ message MempoolSnapshotResponse {
   repeated MempoolEntry entries = 4;
 
   // Next-page cursor when the response was truncated.
-  bytes next_cursor = 5;
+  bytes next_page_cursor = 5;
 
   // Upstream source tip under which this mempool snapshot was certified.
   // It exactly matches `chain_view.chain_epoch.visible_tip`.
-  BlockTip source_tip = 6;
+  zinder.v1.chain.BlockId source_tip = 6;
 }
 
 // Canonical-chain spend of a transparent outpoint, carried by
@@ -1376,7 +1239,7 @@ message TransparentSpend {
   uint32 input_index = 3;
 
   // Block that mined the spending transaction (height plus RPC-form hash).
-  BlockTip spending_block = 4;
+  zinder.v1.chain.BlockId spending_block = 4;
 }
 
 // Intrinsic value and scriptPubKey of one transparent output, carried by
@@ -1488,7 +1351,7 @@ message TransparentAddressUnspentOutputsRequest {
   // scan from genesis.
   uint32 start_height = 2;
 
-  // Optional chain-epoch id that pins the read to a specific `ChainEpoch`.
+  // Optional chain-epoch id that pins the read to a specific `zinder.v1.chain.ChainEpoch`.
   // Absent resolves against the live visible tip.
   optional uint64 at_epoch_id = 3;
 
@@ -1498,11 +1361,11 @@ message TransparentAddressUnspentOutputsRequest {
   // answers from it; otherwise the request fails with
   // `CHAIN_EPOCH_PIN_UNAVAILABLE`. When `at_epoch_id` is also set, both must
   // name the same epoch. Servers advertise `wallet.read.visible_tip_pin_v1`.
-  optional BlockTip at_visible_tip = 4;
+  optional zinder.v1.chain.BlockId at_visible_tip = 4;
 }
 
 // Request the confirmed total balance across a set of transparent addresses.
-message TransparentAddressBalancesRequest {
+message TransparentAddressBalanceRequest {
   // Between 1 and 256 selectors. Duplicate addresses count once.
   repeated AddressLookup addresses = 1;
   // Optional chain epoch pin.
@@ -1514,13 +1377,13 @@ message TransparentAddressBalancesRequest {
   // answers from it; otherwise the request fails with
   // `CHAIN_EPOCH_PIN_UNAVAILABLE`. When `at_epoch_id` is also set, both must
   // name the same epoch. Servers advertise `wallet.read.visible_tip_pin_v1`.
-  optional BlockTip at_visible_tip = 3;
+  optional zinder.v1.chain.BlockId at_visible_tip = 3;
 }
 
 // Confirmed balance across the requested addresses at one chain epoch.
-message TransparentAddressBalancesResponse {
+message TransparentAddressBalanceResponse {
   // Chain view used for every address.
-  ChainView chain_view = 1;
+  zinder.v1.chain.ChainView chain_view = 1;
   // Confirmed unspent balance in zatoshis.
   uint64 confirmed_zat = 2;
   // Number of distinct addresses included in the total.
@@ -1528,7 +1391,7 @@ message TransparentAddressBalancesResponse {
 }
 
 // Request the complete unspent output set across transparent addresses.
-message TransparentAddressesUnspentOutputsRequest {
+message TransparentBatchUnspentOutputsRequest {
   // Between 1 and 256 selectors. Duplicate addresses count once.
   repeated AddressLookup addresses = 1;
   // Minimum mined height to include. Zero includes all retained heights.
@@ -1542,7 +1405,7 @@ message TransparentAddressesUnspentOutputsRequest {
   // answers from it; otherwise the request fails with
   // `CHAIN_EPOCH_PIN_UNAVAILABLE`. When `at_epoch_id` is also set, both must
   // name the same epoch. Servers advertise `wallet.read.visible_tip_pin_v1`.
-  optional BlockTip at_visible_tip = 4;
+  optional zinder.v1.chain.BlockId at_visible_tip = 4;
 }
 
 // What spending a post-quantum output of a version 7 transaction must
@@ -1593,9 +1456,9 @@ message TransparentUnspentOutput {
   // Position of the creating transaction inside its block, for script and
   // post-quantum outputs alike. A coinbase output has position 0. Set by
   // servers that advertise
-  // `wallet.address.transparent_unspent_output_tx_index_v1`. An absent
+  // `wallet.transparent.unspent_output_transaction_index_v1`. An absent
   // position leaves the coinbase status unknown.
-  optional uint32 tx_index_in_block = 8;
+  optional uint32 transaction_index = 8;
 }
 
 // One message in the [`TransparentAddressUnspentOutputs`] server stream.
@@ -1609,7 +1472,7 @@ message TransparentUnspentOutputsChunk {
   oneof body {
     // Leading header carrying the chain epoch pinned for the entire stream
     // (ADR-0003, ADR-0014). Sent once, before any item.
-    ChainView header = 1;
+    zinder.v1.chain.ChainView header = 1;
 
     // One unspent transparent output. Sent after the header.
     TransparentUnspentOutput item = 2;
@@ -1625,7 +1488,7 @@ message TransparentOutpointSpendStatusRequest {
   // Duplicate outpoints are answered once per occurrence.
   repeated OutPoint outpoints = 1;
 
-  // Optional chain-epoch id that pins the read to a specific `ChainEpoch`.
+  // Optional chain-epoch id that pins the read to a specific `zinder.v1.chain.ChainEpoch`.
   // Absent resolves against the live visible tip.
   optional uint64 at_epoch_id = 2;
 
@@ -1635,14 +1498,14 @@ message TransparentOutpointSpendStatusRequest {
   // answers from it; otherwise the request fails with
   // `CHAIN_EPOCH_PIN_UNAVAILABLE`. When `at_epoch_id` is also set, both must
   // name the same epoch. Servers advertise `wallet.read.visible_tip_pin_v1`.
-  optional BlockTip at_visible_tip = 3;
+  optional zinder.v1.chain.BlockId at_visible_tip = 3;
 }
 
 // Spend status of every requested outpoint, read at one chain epoch.
 message TransparentOutpointSpendStatusResponse {
   // Cross-plane chain-state envelope for this response (ADR-0019, field tag 1).
   // Every entry was read at `chain_view.chain_epoch`.
-  ChainView chain_view = 1;
+  zinder.v1.chain.ChainView chain_view = 1;
 
   // One entry per requested outpoint, in request order.
   repeated TransparentOutpointSpendStatusEntry entries = 2;
@@ -1687,7 +1550,7 @@ message TransparentOutpointSpentBy {
   uint32 input_index = 2;
 
   // Block that mined the spending transaction.
-  BlockId block = 3;
+  zinder.v1.chain.BlockId block = 3;
 
   // True when a post-quantum input of a version 7 transaction spends the
   // output, which happens exactly when the output is a post-quantum output.
@@ -1721,7 +1584,7 @@ message ChainValuePoolsAtTipRequest {}
 message ChainValuePoolsAtTipResponse {
   // Cross-plane chain-state envelope for this response (ADR-0019, field tag 1).
   // Visible to Zinder when the upstream value-pool read was answered.
-  ChainView chain_view = 1;
+  zinder.v1.chain.ChainView chain_view = 1;
 
   // Upstream value-pool entries, preserved in upstream order so unknown
   // future pools can flow through without a wire-shape change.
@@ -1730,7 +1593,7 @@ message ChainValuePoolsAtTipResponse {
   // Source tip returned by the same upstream `getblockchaininfo` response as
   // `pools`. Successful responses populate this field so consumers can verify
   // both height and hash against a canonical chain identity.
-  BlockTip source_tip = 4;
+  zinder.v1.chain.BlockId source_tip = 4;
 }
 
 // Transparent-address tx-history range request, server-streamed.
@@ -1760,7 +1623,6 @@ message TransparentAddressTxIdsInRangeRequest {
   // and no release server served it; history is ascending only. Use
   // `ExplorerQuery.TransparentAddressActivity` for newest-first history.
   reserved 6;
-  reserved "descending";
 }
 
 // One indexed transparent-address tx-history entry.
@@ -1773,7 +1635,7 @@ message TransparentAddressTxId {
   uint32 block_height = 2;
 
   // Position of the indexed transaction inside its block.
-  uint32 tx_index_in_block = 3;
+  uint32 transaction_index = 3;
 
   // Canonical block hash in RPC byte order (64 lowercase hex characters)
   // of the block that mined the indexed transaction.
@@ -1796,7 +1658,7 @@ message TransparentAddressTxIdsChunk {
   oneof body {
     // Leading header carrying the chain epoch pinned for the entire stream
     // (ADR-0003, ADR-0014). Sent once, before any item.
-    ChainView header = 1;
+    zinder.v1.chain.ChainView header = 1;
 
     // One indexed transparent-address tx-history entry. Sent after the header.
     TransparentAddressTxId item = 2;
@@ -1821,7 +1683,7 @@ service WalletQuery {
   rpc CompactBlock(CompactBlockRequest) returns (CompactBlockResponse);
 
   // Stream compact blocks for an inclusive height range: one leading
-  // `ChainView` header, then one compact block per height. With
+  // `zinder.v1.chain.ChainView` header, then one compact block per height. With
   // `wallet.read.wide_compact_block_range_v1`, one call covers any range of
   // retained history up to the visible tip.
   rpc CompactBlocksInRange(CompactBlocksInRangeRequest) returns (stream CompactBlocksInRangeChunk);
@@ -1839,7 +1701,7 @@ service WalletQuery {
   rpc FullBlock(FullBlockRequest) returns (FullBlockResponse);
 
   // Stream full serialized blocks for an inclusive height range. Each chunk
-  // carries its own ChainView. Served from stored block blobs; reads for
+  // carries its own zinder.v1.chain.ChainView. Served from stored block blobs; reads for
   // unretained heights return NOT_FOUND.
   rpc FullBlocksInRange(FullBlocksInRangeRequest) returns (stream FullBlocksInRangeChunk);
 
@@ -1892,11 +1754,11 @@ service WalletQuery {
       returns (stream TransparentUnspentOutputsChunk);
 
   // Return the confirmed unspent balance across the requested addresses.
-  rpc TransparentAddressBalances(TransparentAddressBalancesRequest)
-      returns (TransparentAddressBalancesResponse);
+  rpc TransparentAddressBalance(TransparentAddressBalanceRequest)
+      returns (TransparentAddressBalanceResponse);
 
   // Stream complete unspent output sets across the requested addresses.
-  rpc TransparentAddressesUnspentOutputs(TransparentAddressesUnspentOutputsRequest)
+  rpc TransparentBatchUnspentOutputs(TransparentBatchUnspentOutputsRequest)
       returns (stream TransparentUnspentOutputsChunk);
 
   // Stream the transparent-address tx-history index for an inclusive
@@ -1910,7 +1772,7 @@ service WalletQuery {
   // one chain epoch. A store whose history starts after a checkpoint cannot
   // prove an outpoint absent, so a request that misses one fails with
   // `FAILED_PRECONDITION` and `CANONICAL_HISTORY_UNAVAILABLE`. Capability:
-  // `wallet.read.transparent_outpoint_spend_status_v1`.
+  // `wallet.transparent.outpoint_spend_status_v1`.
   rpc TransparentOutpointSpendStatus(TransparentOutpointSpendStatusRequest)
       returns (TransparentOutpointSpendStatusResponse);
 

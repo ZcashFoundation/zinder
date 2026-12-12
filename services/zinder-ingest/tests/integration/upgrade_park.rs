@@ -15,17 +15,11 @@ use zinder_core::{
     BlockHeight, ConsensusBranchId, Network, NetworkUpgradeActivation, NetworkUpgradeActivations,
 };
 use zinder_ingest::{
-    CanonicalBlockConstructionError, CanonicalCheckpointStagingRoot, CanonicalControlGrpcAdapter,
-    CanonicalFollowConfig, CanonicalFollowError, CanonicalFollower, CanonicalStoreDamageSignal,
-    canonical_control_channel, follow_canonical_tip, follow_canonical_tip_with_control,
+    CanonicalBlockConstructionError, CanonicalControlHandle, CanonicalFollowConfig,
+    CanonicalFollowError, CanonicalFollower, canonical_control_channel, follow_canonical_tip,
+    follow_canonical_tip_with_control,
 };
-use zinder_proto::v1::{
-    ingest::{
-        CanonicalWriterStatusRequest, CanonicalWriterStatusResponse,
-        canonical_control_server::CanonicalControl as _,
-    },
-    ops::UpgradeNotDecodableDetail,
-};
+use zinder_proto::v1::{ingest::WriterStatusResponse, ops::UpgradeNotDecodableDetail};
 use zinder_runtime::{
     ComposedReadiness, Readiness, ReadinessCause, ReadinessReport, ReadinessState,
     TrafficReadinessInterceptor, WalletRpcMetricsLayer, WriterAttestation,
@@ -82,7 +76,7 @@ async fn a_scheduled_undecodable_upgrade_holds_the_writer_below_it_until_the_sch
     let readiness = ComposedReadiness::new(Readiness::default(), &[]);
     let cancel = CancellationToken::new();
     let (canonical, commands) = canonical_control_channel();
-    let control = control_adapter(canonical, temporary.path());
+    let control = canonical;
     let follower = follower_to(&source, &activations, UPGRADE_HEIGHT, (&readiness, &cancel));
     let drive = async {
         let held = report_once(&readiness, |cause| {
@@ -91,10 +85,7 @@ async fn a_scheduled_undecodable_upgrade_holds_the_writer_below_it_until_the_sch
         .await?;
         tokio::time::sleep(RECHECK_INTERVAL * 5).await;
         let reads_while_held = upgrade_block_reads(&source);
-        let status = control
-            .writer_status(tonic::Request::new(CanonicalWriterStatusRequest {}))
-            .await?
-            .into_inner();
+        let status = control.writer_status().await?;
         // The node stops activating the branch.
         source.serve_upgrade_schedule(sample_regtest_upgrade_activations());
         let resumed =
@@ -157,7 +148,7 @@ async fn a_held_writer_keeps_reporting_its_hold_through_a_node_outage()
     let readiness = ComposedReadiness::new(Readiness::default(), &[]);
     let cancel = CancellationToken::new();
     let (canonical, commands) = canonical_control_channel();
-    let control = control_adapter(canonical, temporary.path());
+    let control = canonical;
     let follower = follower_to(&source, &activations, UPGRADE_HEIGHT, (&readiness, &cancel));
     let drive = async {
         report_once(&readiness, |cause| {
@@ -170,10 +161,7 @@ async fn a_held_writer_keeps_reporting_its_hold_through_a_node_outage()
             matches!(cause, ReadinessCause::NodeUnavailable(_))
         })
         .await?;
-        let status = control
-            .writer_status(tonic::Request::new(CanonicalWriterStatusRequest {}))
-            .await?
-            .into_inner();
+        let status = control.writer_status().await?;
         source.replace_chain(honest.clone(), checkpoints.clone(), UPGRADE_HEIGHT);
         let held_again = report_after_recheck(&readiness, |cause| {
             matches!(cause, ReadinessCause::UpgradeNotDecodable { .. })
@@ -408,7 +396,7 @@ async fn a_reorganization_whose_first_replacement_block_is_undecodable_holds_wit
     let readiness = ComposedReadiness::new(Readiness::default(), &[]);
     let cancel = CancellationToken::new();
     let (canonical, commands) = canonical_control_channel();
-    let control = control_adapter(canonical, temporary.path());
+    let control = canonical;
     // The writer reads the node's table once at start and not again on its
     // own during the test, so only the refusal can teach it the upgrade. Its
     // target lies above the node's tip, so it keeps following.
@@ -503,7 +491,7 @@ async fn an_unknown_version_7_group_under_nu8_holds_the_writer_below_it()
         let readiness = ComposedReadiness::new(Readiness::default(), &[]);
         let cancel = CancellationToken::new();
         let (canonical, commands) = canonical_control_channel();
-        let control = control_adapter(canonical, temporary.path());
+        let control = canonical;
         let follower = follower_to(&source, &activations, UPGRADE_HEIGHT, (&readiness, &cancel));
         let drive = async {
             let held = report_once(&readiness, |cause| {
@@ -512,10 +500,7 @@ async fn an_unknown_version_7_group_under_nu8_holds_the_writer_below_it()
             .await?;
             tokio::time::sleep(RECHECK_INTERVAL * 5).await;
             let reads_while_held = upgrade_block_reads(&source);
-            let status = control
-                .writer_status(tonic::Request::new(CanonicalWriterStatusRequest {}))
-                .await?
-                .into_inner();
+            let status = control.writer_status().await?;
             source.replace_chain(honest.clone(), checkpoints.clone(), UPGRADE_HEIGHT);
             let resumed =
                 report_after_recheck(&readiness, |cause| *cause == ReadinessCause::Ready).await?;
@@ -614,7 +599,7 @@ async fn a_writer_restarted_below_a_refused_block_lets_readers_serve_below_it()
     let readiness = ComposedReadiness::new(Readiness::default(), &[]);
     let cancel = CancellationToken::new();
     let (canonical, commands) = canonical_control_channel();
-    let control = control_adapter(canonical, temporary.path());
+    let control = canonical;
     let restarted = follower_to(&source, &activations, UPGRADE_HEIGHT, (&readiness, &cancel));
     let drive = async {
         let status =
@@ -642,7 +627,7 @@ async fn a_writer_restarted_below_a_refused_block_lets_readers_serve_below_it()
 /// Checks that a reader at height 2 that attests `status` serves history
 /// and refuses a tip call with `upgrade_not_decodable`.
 fn assert_reader_serves_below_the_hold(
-    status: &CanonicalWriterStatusResponse,
+    status: &WriterStatusResponse,
     hold: UpgradeNotDecodableDetail,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let reader = ComposedReadiness::new(Readiness::default(), &[]);
@@ -836,7 +821,7 @@ async fn a_reorganization_onto_another_version_7_draft_replaces_up_to_its_block(
     let readiness = ComposedReadiness::new(Readiness::default(), &[]);
     let cancel = CancellationToken::new();
     let (canonical, commands) = canonical_control_channel();
-    let control = control_adapter(canonical, temporary.path());
+    let control = canonical;
     // The target lies above the node's tip, so the writer keeps following.
     let follower = follower_to(
         &source,
@@ -958,19 +943,6 @@ const fn unknown_branch_park() -> UpgradeNotDecodableDetail {
         consensus_branch_id: UNKNOWN_BRANCH,
         transaction_version: None,
     }
-}
-
-/// The writer's control adapter.
-fn control_adapter(
-    canonical: zinder_ingest::CanonicalControlHandle,
-    directory: &std::path::Path,
-) -> CanonicalControlGrpcAdapter {
-    CanonicalControlGrpcAdapter::new(
-        canonical,
-        CanonicalCheckpointStagingRoot::new(directory.join("staging")),
-        zinder_store::RocksDbResourceBudget::for_local_tests(),
-        CanonicalStoreDamageSignal::default(),
-    )
 }
 
 pub(super) fn follower_to<'a>(
@@ -1151,10 +1123,10 @@ fn upgrade_block_reads(source: &RecordingParseableSource) -> usize {
 /// It returns that status with `tip_unconfirmed` of each earlier status that
 /// reported a hold with the visible tip still at `abandoned_height`.
 async fn status_once_replaced(
-    control: &CanonicalControlGrpcAdapter,
+    control: &CanonicalControlHandle,
     abandoned_height: BlockHeight,
     replaced_height: BlockHeight,
-) -> Result<(CanonicalWriterStatusResponse, Vec<bool>), Box<dyn std::error::Error>> {
+) -> Result<(WriterStatusResponse, Vec<bool>), Box<dyn std::error::Error>> {
     let mut held_on_abandoned_tip = Vec::new();
     let status = writer_status_once(control, |status| {
         let visible_height = status.fence.as_ref().map(|fence| fence.visible_tip_height);
@@ -1172,15 +1144,12 @@ async fn status_once_replaced(
 /// Waits for the first writer status, read through the control endpoint,
 /// that satisfies `accepts`.
 async fn writer_status_once(
-    control: &CanonicalControlGrpcAdapter,
-    mut accepts: impl FnMut(&CanonicalWriterStatusResponse) -> bool,
-) -> Result<CanonicalWriterStatusResponse, Box<dyn std::error::Error>> {
+    control: &CanonicalControlHandle,
+    mut accepts: impl FnMut(&WriterStatusResponse) -> bool,
+) -> Result<WriterStatusResponse, Box<dyn std::error::Error>> {
     let deadline = tokio::time::Instant::now() + READINESS_DEADLINE;
     loop {
-        let status = control
-            .writer_status(tonic::Request::new(CanonicalWriterStatusRequest {}))
-            .await?
-            .into_inner();
+        let status = control.writer_status().await?;
         if accepts(&status) {
             return Ok(status);
         }

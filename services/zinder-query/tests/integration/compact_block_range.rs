@@ -351,7 +351,7 @@ async fn compact_block_range_stream_sends_one_header_then_blocks() -> eyre::Resu
         chain_epoch.visible_tip_height.value()
     );
     assert_eq!(
-        response_visible_tip.hash,
+        response_visible_tip.block_hash,
         encode_rpc_block_hash_hex(chain_epoch.visible_tip_hash)
     );
     assert_eq!(
@@ -359,7 +359,7 @@ async fn compact_block_range_stream_sends_one_header_then_blocks() -> eyre::Resu
         chain_epoch.settled_tip_height.value()
     );
     assert_eq!(
-        response_settled_tip.hash,
+        response_settled_tip.block_hash,
         encode_rpc_block_hash_hex(chain_epoch.settled_tip_hash)
     );
     assert_eq!(
@@ -367,7 +367,7 @@ async fn compact_block_range_stream_sends_one_header_then_blocks() -> eyre::Resu
         u32::from(chain_epoch.artifact_schema_version.value())
     );
     assert_eq!(
-        response_chain_epoch.created_at_millis,
+        response_chain_epoch.created_at_unix_millis,
         chain_epoch.created_at.value()
     );
     assert_eq!(
@@ -450,7 +450,7 @@ async fn tree_state_checkpoint_response_uses_native_wallet_proto_shape() -> eyre
         encode_rpc_block_hash_hex(tip.hash)
     );
     assert_eq!(
-        decoded_response.payload_bytes,
+        decoded_response.tree_state_json,
         EMPTY_SAPLING_TREE_STATE_PAYLOAD
     );
 
@@ -480,7 +480,7 @@ async fn latest_tree_state_checkpoint_response_uses_tip_tree_state() -> eyre::Re
         encode_rpc_block_hash_hex(tip.hash)
     );
     assert_eq!(
-        decoded_response.payload_bytes,
+        decoded_response.tree_state_json,
         EMPTY_SAPLING_AND_ORCHARD_TREE_STATE_PAYLOAD
     );
 

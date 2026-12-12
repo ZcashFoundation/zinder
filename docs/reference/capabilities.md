@@ -74,11 +74,15 @@ If you need raw transaction bytes, check `Capability::TransactionBytes`
 on a fresh `ServerInfo` before each request. An endpoint that depends on
 an archive node can lose access to historical bodies while it runs.
 
-These wallet strings have no typed variant and arrive as
-`Capability::Unknown`: `wallet.read.block_header_by_selector_v1`,
-`wallet.read.compact_block_at_v1`, and
-`wallet.read.latest_tree_state_checkpoint_v1`. To check one, call
-`info.has("wallet.read.compact_block_at_v1")` with the exact string.
+Every registered wallet capability maps to one `Capability` variant. For
+example, `Capability::CompactBlockAt` selects a single compact block and
+`Capability::CompactBlockRange` selects a range.
+
+Names follow `domain.subject.capability_v1`. The `wallet.transparent`
+subject groups address and outpoint reads. Check `TransparentAddressBalance`
+for one confirmed total across up to 256 selectors, `TransparentBatchUnspentOutputs`
+for the complete output stream across that batch, and
+`TransparentAddressUnspentOutputs` for the single-selector RPC.
 
 `WalletServerInfo.node` is a different list. It holds the capabilities that
 the first verified broadcast node reported, and it stays empty until a node
@@ -102,8 +106,8 @@ wallet.read.wide_compact_block_range_v1
 wallet.read.visible_tip_pin_v1
 wallet.read.compact_nullifier_range_v1
 wallet.read.standard_fee_v1
-wallet.address.transparent_balances_v1
-wallet.address.transparent_batch_unspent_outputs_v1
+wallet.transparent.address_balance_v1
+wallet.transparent.batch_unspent_outputs_v1
 wallet.read.compact_block_ironwood_v1
 wallet.read.full_block_at_v1
 wallet.read.full_block_range_v1
@@ -117,15 +121,15 @@ wallet.read.transaction_bytes_v1
 wallet.read.server_info_v1
 wallet.read.network_upgrade_activations_v1
 wallet.broadcast.transaction_v1
-wallet.events.chain_v1
-wallet.snapshot.mempool_v1
-wallet.events.mempool_v1
+wallet.chain.events_v1
+wallet.mempool.snapshot_v1
+wallet.mempool.events_v1
 wallet.read.chain_value_pools_at_tip_v1
-wallet.address.transparent_unspent_outputs_v1
-wallet.address.transparent_unspent_output_tx_index_v1
-wallet.address.transparent_history_v1
-wallet.read.transparent_outpoint_spend_status_v1
-explorer.server_info_v1
+wallet.transparent.unspent_outputs_v1
+wallet.transparent.unspent_output_transaction_index_v1
+wallet.transparent.history_v1
+wallet.transparent.outpoint_spend_status_v1
+explorer.query.server_info_v1
 explorer.transaction.detail_v1
 explorer.block.summary_v1
 explorer.block.production_series_v1
@@ -134,7 +138,7 @@ explorer.block.detail_v1
 explorer.block.transactions_v1
 explorer.block.final_note_commitment_roots_v1
 explorer.block.activity_distribution_v1
-explorer.search_v1
+explorer.query.search_v1
 explorer.commitment_root.search_v1
 explorer.commitment_root.displaced_matches_v1
 explorer.mempool.summary_v1
@@ -196,8 +200,8 @@ persisted retention.
 | `wallet.read.visible_tip_pin_v1` | `at_visible_tip` epoch pins on every pinnable method ([How reads stay consistent](../architecture/wallet-data-plane.md#how-reads-stay-consistent)) | Always |
 | `wallet.read.compact_nullifier_range_v1` | `CompactNullifiersInRange` | Always |
 | `wallet.read.standard_fee_v1` | `StandardFee` | With a configured upstream node; reads require verification |
-| `wallet.address.transparent_balances_v1` | `TransparentAddressBalances` | Always |
-| `wallet.address.transparent_batch_unspent_outputs_v1` | `TransparentAddressesUnspentOutputs` | Always |
+| `wallet.transparent.address_balance_v1` | `TransparentAddressBalance` | Always |
+| `wallet.transparent.batch_unspent_outputs_v1` | `TransparentBatchUnspentOutputs` | Always |
 | `wallet.read.compact_block_ironwood_v1` | Ironwood fields on compact blocks | Always |
 | `wallet.read.full_block_at_v1` | `FullBlock` | The admitted canonical store retains all raw blobs |
 | `wallet.read.full_block_range_v1` | `FullBlocksInRange` | The admitted canonical store retains all raw blobs |
@@ -211,30 +215,30 @@ persisted retention.
 | `wallet.read.server_info_v1` | `ServerInfo` | Always |
 | `wallet.read.network_upgrade_activations_v1` | `NetworkUpgradeActivations` | Always |
 | `wallet.broadcast.transaction_v1` | `BroadcastTransaction` | A `[node]` endpoint is configured |
-| `wallet.events.chain_v1` | `ChainEvents` | Always |
-| `wallet.snapshot.mempool_v1` | `MempoolSnapshot` | Ingest control serves mempool snapshots |
-| `wallet.events.mempool_v1` | `MempoolEvents` | Ingest control serves mempool events |
+| `wallet.chain.events_v1` | `ChainEvents` | Always |
+| `wallet.mempool.snapshot_v1` | `MempoolSnapshot` | Ingest control serves mempool snapshots |
+| `wallet.mempool.events_v1` | `MempoolEvents` | Ingest control serves mempool events |
 | `wallet.read.chain_value_pools_at_tip_v1` | `ChainValuePoolsAtTip` | Never; `zinder-query` does not serve it |
-| `wallet.address.transparent_unspent_outputs_v1` | `TransparentAddressUnspentOutputs` | Always |
-| `wallet.address.transparent_unspent_output_tx_index_v1` | `tx_index_in_block` on `TransparentAddressUnspentOutputs` and `TransparentAddressesUnspentOutputs` outputs | Always |
-| `wallet.address.transparent_history_v1` | `TransparentAddressTxIdsInRange` | Always |
-| `wallet.read.transparent_outpoint_spend_status_v1` | `TransparentOutpointSpendStatus` | Always |
+| `wallet.transparent.unspent_outputs_v1` | `TransparentAddressUnspentOutputs` | Always |
+| `wallet.transparent.unspent_output_transaction_index_v1` | `transaction_index` on every output from `TransparentAddressUnspentOutputs` and `TransparentBatchUnspentOutputs` | Always |
+| `wallet.transparent.history_v1` | `TransparentAddressTxIdsInRange` | Always |
+| `wallet.transparent.outpoint_spend_status_v1` | `TransparentOutpointSpendStatus` | Always |
 
 `zinder-ingest` serves every mempool lookup, so the three
 ingest-control conditions hold in a normal deployment.
 
-The four `wallet.address.*_v1` capabilities accept a post-quantum address
+The four address reads under `wallet.transparent` accept a post-quantum address
 as well as a script address, and their unspent outputs carry a post-quantum
 output's lock rather than a script; see
 [Transparent address data](../architecture/wallet-data-plane.md#transparent-address-data).
 
 Every lock hash is tagged, so a script's lock hash differs from the plain
 SHA-256 of its `scriptPubKey`. `wallet.read.transaction_by_id_v1`,
-`wallet.snapshot.mempool_v1`, and `wallet.events.mempool_v1` carry tagged
+`wallet.mempool.snapshot_v1`, and `wallet.mempool.events_v1` carry tagged
 output lock hashes in mempool entries, and so do ingest control's
 `ingest.control.mempool_snapshot_v1`, `ingest.control.mempool_transaction_v1`,
 and `ingest.control.mempool_events_v1`.
-`wallet.read.transparent_outpoint_spend_status_v1` reports an `input_index`
+`wallet.transparent.outpoint_spend_status_v1` reports an `input_index`
 that can number a post-quantum input. The Explorer capabilities that carry
 lock hashes are listed under [Explorer capabilities](#explorer-capabilities).
 
@@ -264,8 +268,8 @@ for `storage.path` is open.
 
 | Capability | Gates | Advertised when |
 | --- | --- | --- |
-| `explorer.server_info_v1` | `ServerInfo` | Always |
-| `explorer.search_v1` | `Search` | Wallet query |
+| `explorer.query.server_info_v1` | `ServerInfo` | Always |
+| `explorer.query.search_v1` | `Search` | Wallet query |
 | `explorer.mempool.summary_v1` | `MempoolSummary` | Wallet query |
 | `explorer.mempool.snapshot_v1` | `MempoolSnapshot` | Wallet query |
 | `explorer.mempool.activity_v1` | `MempoolActivity` | Wallet query |
@@ -314,7 +318,7 @@ These explorer capabilities are defined on the wire but a Zinder deployment neve
 - `explorer.mempool.event_counts_v1`
 - `explorer.value_pool.summary_v1`
 
-`explorer.search_v1`, `explorer.transparent_address.activity_v1`,
+`explorer.query.search_v1`, `explorer.transparent_address.activity_v1`,
 `explorer.transparent_address.deltas_v1`, `explorer.transparent_address.ranking_v1`,
 and `explorer.transaction.detail_v1` take and return tagged lock hashes and
 name post-quantum keys.

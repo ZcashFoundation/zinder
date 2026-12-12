@@ -766,11 +766,11 @@ async fn scripted_mined_index(
                         block_hash: zinder_core::wire::encode_rpc_block_hash_hex(
                             chain_epoch.visible_tip_hash,
                         ),
-                        tx_index_in_block: 0,
+                        transaction_index: 0,
                     }),
                     chain_context: Some(wallet::MinedTransactionChainContext {
                         consensus_branch_id: 0,
-                        block_time: 0,
+                        block_time_unix_seconds: 0,
                         confirmations: 1,
                     }),
                     raw_transaction_bytes,

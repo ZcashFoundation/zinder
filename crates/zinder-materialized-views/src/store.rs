@@ -88,6 +88,28 @@ const MISSING_SST_ATTEMPTS: u32 = 3;
 
 const STORE_FORMAT_VERSION_KEY: &[u8] = b"\x00\x01schema_version";
 const MATERIALIZED_VIEW_STATUS_KEY: &[u8] = b"\x00\x02materialized_view_status";
+
+/// Persisted replay observation. The response tip comes from the block summary
+/// at the read fence, which can differ from this sampled height.
+#[derive(Clone, Copy, PartialEq, Eq, prost::Message)]
+pub struct MaterializedViewStatusRecord {
+    /// Replay health at sampling time.
+    #[prost(
+        enumeration = "zinder_proto::v1::chain::MaterializedViewHealth",
+        tag = "1"
+    )]
+    pub health: i32,
+    /// Last materialized height when the observation was written.
+    #[prost(uint32, tag = "2")]
+    pub indexed_height: u32,
+    /// Distance from the canonical tip at sampling time.
+    #[prost(uint64, tag = "3")]
+    pub lag_blocks: u64,
+    /// Observation time in Unix milliseconds.
+    #[prost(uint64, tag = "4")]
+    pub observed_at_millis: u64,
+}
+
 const CONSUMER_SCHEMA_KEY_PREFIX: &[u8] = b"\x00\x03consumer_schema:";
 const MATERIALIZED_VIEW_STATE_KEY_PREFIX: &[u8] = b"\x00\x04consumer_state:";
 const MATERIALIZED_VIEW_STATE_VERSION: u8 = 1;
@@ -3853,6 +3875,17 @@ mod tests {
 
     use super::*;
     use crate::{PAID_FEE_DISTRIBUTION_SCHEMA, REORG_INCIDENTS_CONSUMER_NAME};
+
+    #[test]
+    fn stored_status_preserves_the_height_at_tag_two() -> Result<()> {
+        use prost::Message;
+
+        let bytes = [8, 1, 16, 7, 24, 2, 32, 9];
+        let record = MaterializedViewStatusRecord::decode(bytes.as_slice())?;
+        assert_eq!(record.indexed_height, 7);
+        assert_eq!(record.encode_to_vec(), bytes);
+        Ok(())
+    }
 
     const TEST_CONSUMER: MaterializedViewConsumerName =
         MaterializedViewConsumerName::from_static("test_consumer");

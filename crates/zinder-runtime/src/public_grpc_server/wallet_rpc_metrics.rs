@@ -96,8 +96,8 @@ impl WalletRpcMetricsLayer {
                 ("MempoolSnapshot", Unary),
                 ("MempoolEvents", Stream),
                 ("TransparentAddressUnspentOutputs", Stream),
-                ("TransparentAddressBalances", Unary),
-                ("TransparentAddressesUnspentOutputs", Stream),
+                ("TransparentAddressBalance", Unary),
+                ("TransparentBatchUnspentOutputs", Stream),
                 ("TransparentAddressTxIdsInRange", Stream),
                 ("TransparentOutpointSpendStatus", Unary),
                 ("ChainValuePoolsAtTip", Unary),
@@ -177,9 +177,9 @@ impl WalletRpcMetricsLayer {
                 "TransparentAddressUnspentOutputs" => {
                     Some(("TransparentAddressUnspentOutputs", Stream))
                 }
-                "TransparentAddressBalances" => Some(("TransparentAddressBalances", Unary)),
-                "TransparentAddressesUnspentOutputs" => {
-                    Some(("TransparentAddressesUnspentOutputs", Stream))
+                "TransparentAddressBalance" => Some(("TransparentAddressBalance", Unary)),
+                "TransparentBatchUnspentOutputs" => {
+                    Some(("TransparentBatchUnspentOutputs", Stream))
                 }
                 "TransparentAddressTxIdsInRange" => {
                     Some(("TransparentAddressTxIdsInRange", Stream))

@@ -162,10 +162,10 @@ async fn observe_once(
 
     let wallet_info = chain_index.server_info().await?;
     println!(
-        "connected: network={:?} service_version={} schema_version={}",
+        "connected: network={:?} service_version={} artifact_schema_version={}",
         wallet_info.network,
         wallet_info.service_version,
-        wallet_info.schema_version.value()
+        wallet_info.artifact_schema_version.value()
     );
 
     let snapshot = chain_index.snapshot().await?;

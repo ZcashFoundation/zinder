@@ -13,6 +13,7 @@ use zinder_proto::capabilities::{
     EXPLORER_NETWORK_UPGRADE_STATUS_V1, EXPLORER_OVERVIEW_SNAPSHOT_V1,
     EXPLORER_TRANSPARENT_ADDRESS_DELTAS_V1,
 };
+use zinder_proto::v1::chain;
 use zinder_proto::v1::{explorer, wallet};
 
 #[test]
@@ -34,7 +35,7 @@ fn missing_overview_counts_round_trip_with_an_unavailable_field() -> eyre::Resul
 
 #[test]
 fn upstream_tip_round_trips_through_prost() -> eyre::Result<()> {
-    let upstream_tip = wallet::UpstreamTip {
+    let upstream_tip = chain::UpstreamTip {
         committed_height: Some(2_530_000),
         estimated_height: Some(2_544_375),
     };
@@ -47,7 +48,7 @@ fn upstream_tip_round_trips_through_prost() -> eyre::Result<()> {
 
 #[test]
 fn upstream_tip_optional_fields_default_to_none() -> eyre::Result<()> {
-    let upstream_tip = wallet::UpstreamTip::default();
+    let upstream_tip = chain::UpstreamTip::default();
     let decoded = round_trip(&upstream_tip)?;
 
     assert!(decoded.committed_height.is_none());
@@ -58,28 +59,27 @@ fn upstream_tip_optional_fields_default_to_none() -> eyre::Result<()> {
 #[test]
 fn explorer_freshness_carries_chain_view_with_every_axis() -> eyre::Result<()> {
     let freshness = explorer::ExplorerFreshness {
-        chain_view: Some(wallet::ChainView {
-            chain_epoch: Some(wallet::ChainEpoch::default()),
-            indexed_tip: Some(wallet::IndexedTip {
-                tip: Some(wallet::BlockTip {
-                    height: 2_529_999,
-                    hash: "11".repeat(32),
-                }),
-                block_time_unix_seconds: 1_774_670_000,
-            }),
-            upstream_tip: Some(wallet::UpstreamTip {
+        chain_view: Some(chain::ChainView {
+            chain_epoch: Some(chain::ChainEpoch::default()),
+            upstream_tip: Some(chain::UpstreamTip {
                 committed_height: Some(2_530_000),
                 estimated_height: Some(2_544_375),
             }),
-            materialized_views: Some(wallet::MaterializedViewStatus {
-                health: wallet::MaterializedViewHealth::CatchingUp as i32,
-                indexed_height: 2_529_999,
+            materialized_views: Some(chain::MaterializedViewStatus {
+                health: chain::MaterializedViewHealth::CatchingUp as i32,
+                tip: Some(chain::MaterializedViewTip {
+                    block: Some(chain::BlockId {
+                        height: 2_529_999,
+                        block_hash: "11".repeat(32),
+                    }),
+                    block_time_unix_seconds: 1_774_670_000,
+                }),
                 lag_blocks: 1,
                 observed_at_millis: 1_774_670_400_000,
             }),
         }),
-        snapshot_age_millis: 0,
-        capability_version: EXPLORER_OVERVIEW_SNAPSHOT_V1.to_owned(),
+        mempool_snapshot_age_millis: 0,
+        capability: EXPLORER_OVERVIEW_SNAPSHOT_V1.to_owned(),
         unavailable: Vec::new(),
     };
     let decoded = round_trip(&freshness)?;
@@ -92,12 +92,15 @@ fn explorer_freshness_carries_chain_view_with_every_axis() -> eyre::Result<()> {
         .ok_or_else(|| eyre!("upstream_tip not set"))?;
     assert_eq!(upstream.committed_height, Some(2_530_000));
     assert_eq!(upstream.estimated_height, Some(2_544_375));
-    let indexed_tip = chain_view
-        .indexed_tip
-        .ok_or_else(|| eyre!("indexed_tip not set"))?;
+    let materialized_view_tip = chain_view
+        .materialized_views
+        .as_ref()
+        .and_then(|status| status.tip.as_ref())
+        .ok_or_else(|| eyre!("materialized_view_tip not set"))?;
     assert_eq!(
-        indexed_tip
-            .tip
+        materialized_view_tip
+            .block
+            .as_ref()
             .ok_or_else(|| eyre!("indexed tip missing"))?
             .height,
         2_529_999
@@ -105,19 +108,18 @@ fn explorer_freshness_carries_chain_view_with_every_axis() -> eyre::Result<()> {
     Ok(())
 }
 
-/// An absent `indexed_tip` means "materialized-view head unknown", never "at tip"; the
+/// An absent `materialized_view_tip` means "materialized-view head unknown", never "at tip"; the
 /// proto3 optional message survives the round trip as `None`.
 #[test]
-fn explorer_freshness_absent_indexed_tip_means_unknown() -> eyre::Result<()> {
+fn explorer_freshness_absent_materialized_view_tip_means_unknown() -> eyre::Result<()> {
     let freshness = explorer::ExplorerFreshness {
-        chain_view: Some(wallet::ChainView {
-            chain_epoch: Some(wallet::ChainEpoch::default()),
-            indexed_tip: None,
+        chain_view: Some(chain::ChainView {
+            chain_epoch: Some(chain::ChainEpoch::default()),
             upstream_tip: None,
             materialized_views: None,
         }),
-        snapshot_age_millis: 0,
-        capability_version: EXPLORER_OVERVIEW_SNAPSHOT_V1.to_owned(),
+        mempool_snapshot_age_millis: 0,
+        capability: EXPLORER_OVERVIEW_SNAPSHOT_V1.to_owned(),
         unavailable: Vec::new(),
     };
     let decoded = round_trip(&freshness)?;
@@ -125,7 +127,7 @@ fn explorer_freshness_absent_indexed_tip_means_unknown() -> eyre::Result<()> {
     let chain_view = decoded
         .chain_view
         .ok_or_else(|| eyre!("chain_view not set"))?;
-    assert!(chain_view.indexed_tip.is_none());
+    assert!(chain_view.materialized_views.is_none());
     assert!(chain_view.upstream_tip.is_none());
     Ok(())
 }
@@ -134,7 +136,7 @@ fn explorer_freshness_absent_indexed_tip_means_unknown() -> eyre::Result<()> {
 fn block_production_series_round_trips_coverage_header_and_coinbase() -> eyre::Result<()> {
     let response = explorer::BlockProductionSeriesResponse {
         freshness: Some(explorer::ExplorerFreshness {
-            capability_version: EXPLORER_BLOCK_PRODUCTION_SERIES_V1.to_owned(),
+            capability: EXPLORER_BLOCK_PRODUCTION_SERIES_V1.to_owned(),
             ..Default::default()
         }),
         start_height: 99,
@@ -210,7 +212,7 @@ fn block_production_time_range_round_trips_request_coverage_and_read_fence() -> 
 
     let response = explorer::BlockProductionInTimeRangeResponse {
         freshness: Some(explorer::ExplorerFreshness {
-            capability_version: EXPLORER_BLOCK_PRODUCTION_TIME_RANGE_V1.to_owned(),
+            capability: EXPLORER_BLOCK_PRODUCTION_TIME_RANGE_V1.to_owned(),
             ..Default::default()
         }),
         points: vec![explorer::BlockProductionPoint {
@@ -238,9 +240,9 @@ fn block_production_time_range_round_trips_request_coverage_and_read_fence() -> 
         read_fence: Some(explorer::BlockProductionTimeRangeReadFence {
             chain_epoch_id: 47,
             materialized_view_revision: 9,
-            materialized_view_tip: Some(wallet::BlockTip {
+            materialized_view_tip: Some(chain::BlockId {
                 height: 2_530_000,
-                hash: "cd".repeat(32),
+                block_hash: "cd".repeat(32),
             }),
         }),
     };
@@ -281,7 +283,7 @@ fn block_production_time_range_round_trips_request_coverage_and_read_fence() -> 
         decoded_response
             .freshness
             .ok_or_else(|| eyre!("freshness envelope missing after round-trip"))?
-            .capability_version,
+            .capability,
         EXPLORER_BLOCK_PRODUCTION_TIME_RANGE_V1
     );
     Ok(())
@@ -371,11 +373,11 @@ fn transaction_detail_response_fixture() -> explorer::TransactionDetailResponse 
                         transaction_id: "ab".repeat(32),
                         block_height: 99,
                         block_hash: "cd".repeat(32),
-                        tx_index_in_block: 1,
+                        transaction_index: 1,
                     }),
                     chain_context: Some(wallet::MinedTransactionChainContext {
                         consensus_branch_id: 0xc2d6_d0b4,
-                        block_time: 1_774_670_000,
+                        block_time_unix_seconds: 1_774_670_000,
                         confirmations: 12,
                     }),
                     raw_transaction_bytes: None,
@@ -406,9 +408,9 @@ fn transaction_detail_response_fixture() -> explorer::TransactionDetailResponse 
                 }),
                 spending_transaction_id: "11".repeat(32),
                 input_index: 2,
-                spending_block: Some(wallet::BlockTip {
+                spending_block: Some(chain::BlockId {
                     height: 101,
-                    hash: "22".repeat(32),
+                    block_hash: "22".repeat(32),
                 }),
             }),
         }],
@@ -534,7 +536,7 @@ fn block_transactions_response_preserves_optional_facts_and_transparent_rows() -
         decoded
             .freshness
             .ok_or_else(|| eyre!("freshness envelope missing"))?
-            .capability_version,
+            .capability,
         EXPLORER_BLOCK_TRANSACTIONS_V1
     );
     Ok(())
@@ -543,7 +545,7 @@ fn block_transactions_response_preserves_optional_facts_and_transparent_rows() -
 fn block_transactions_response_fixture() -> explorer::BlockTransactionsResponse {
     explorer::BlockTransactionsResponse {
         freshness: Some(explorer::ExplorerFreshness {
-            capability_version: EXPLORER_BLOCK_TRANSACTIONS_V1.to_owned(),
+            capability: EXPLORER_BLOCK_TRANSACTIONS_V1.to_owned(),
             ..Default::default()
         }),
         summary: Some(explorer::BlockSummary {
@@ -685,7 +687,7 @@ fn logical_actions_round_trip_apart_from_component_counts() -> eyre::Result<()> 
 fn mempool_snapshot_round_trips_one_summary_and_page() -> eyre::Result<()> {
     let response = explorer::MempoolSnapshotResponse {
         freshness: Some(explorer::ExplorerFreshness {
-            capability_version: EXPLORER_MEMPOOL_SNAPSHOT_V1.to_owned(),
+            capability: EXPLORER_MEMPOOL_SNAPSHOT_V1.to_owned(),
             ..Default::default()
         }),
         summary: Some(explorer::MempoolSnapshotSummary {
@@ -742,7 +744,7 @@ fn mempool_snapshot_round_trips_one_summary_and_page() -> eyre::Result<()> {
 fn block_activity_distribution_round_trips_coverage_and_fixed_buckets() -> eyre::Result<()> {
     let response = explorer::BlockActivityDistributionResponse {
         freshness: Some(explorer::ExplorerFreshness {
-            capability_version: EXPLORER_BLOCK_ACTIVITY_DISTRIBUTION_V1.to_owned(),
+            capability: EXPLORER_BLOCK_ACTIVITY_DISTRIBUTION_V1.to_owned(),
             ..Default::default()
         }),
         start_height: 100,
@@ -776,7 +778,7 @@ fn block_activity_distribution_round_trips_coverage_and_fixed_buckets() -> eyre:
         decoded
             .freshness
             .ok_or_else(|| eyre!("freshness envelope missing"))?
-            .capability_version,
+            .capability,
         EXPLORER_BLOCK_ACTIVITY_DISTRIBUTION_V1
     );
     Ok(())
@@ -821,7 +823,7 @@ fn transparent_address_deltas_entry_round_trips_signed_values() -> eyre::Result<
 fn transparent_address_deltas_response_carries_freshness_and_cursor() -> eyre::Result<()> {
     let response = explorer::TransparentAddressDeltasResponse {
         freshness: Some(explorer::ExplorerFreshness {
-            capability_version: EXPLORER_TRANSPARENT_ADDRESS_DELTAS_V1.to_owned(),
+            capability: EXPLORER_TRANSPARENT_ADDRESS_DELTAS_V1.to_owned(),
             ..Default::default()
         }),
         entries: vec![explorer::TransparentAddressDeltasEntry::default()],
@@ -835,7 +837,7 @@ fn transparent_address_deltas_response_carries_freshness_and_cursor() -> eyre::R
         decoded
             .freshness
             .ok_or_else(|| eyre!("freshness envelope missing"))?
-            .capability_version,
+            .capability,
         EXPLORER_TRANSPARENT_ADDRESS_DELTAS_V1
     );
     Ok(())
@@ -905,7 +907,7 @@ fn migration_overview_request_round_trips_absent_bounds() -> eyre::Result<()> {
 fn migration_overview_response_round_trips_the_two_sided_audit() -> eyre::Result<()> {
     let response = explorer::MigrationOverviewResponse {
         freshness: Some(explorer::ExplorerFreshness {
-            capability_version: EXPLORER_MIGRATION_OVERVIEW_V1.to_owned(),
+            capability: EXPLORER_MIGRATION_OVERVIEW_V1.to_owned(),
             ..Default::default()
         }),
         total_migrated_ironwood_zat: 4_200_000_000,
@@ -927,7 +929,7 @@ fn migration_overview_response_round_trips_the_two_sided_audit() -> eyre::Result
         decoded
             .freshness
             .ok_or_else(|| eyre!("freshness envelope missing"))?
-            .capability_version,
+            .capability,
         EXPLORER_MIGRATION_OVERVIEW_V1
     );
     Ok(())
@@ -938,7 +940,7 @@ fn migration_cohorts_response_round_trips_anchor_and_summary() -> eyre::Result<(
     let anchor = vec![0xab; 32];
     let response = explorer::MigrationCohortsResponse {
         freshness: Some(explorer::ExplorerFreshness {
-            capability_version: EXPLORER_MIGRATION_COHORTS_V1.to_owned(),
+            capability: EXPLORER_MIGRATION_COHORTS_V1.to_owned(),
             ..Default::default()
         }),
         cohorts: vec![explorer::MigrationCohort {
@@ -968,7 +970,7 @@ fn migration_cohorts_response_round_trips_anchor_and_summary() -> eyre::Result<(
         decoded
             .freshness
             .ok_or_else(|| eyre!("freshness envelope missing"))?
-            .capability_version,
+            .capability,
         EXPLORER_MIGRATION_COHORTS_V1
     );
     Ok(())
@@ -978,7 +980,7 @@ fn migration_cohorts_response_round_trips_anchor_and_summary() -> eyre::Result<(
 fn migration_denominations_response_round_trips_bins() -> eyre::Result<()> {
     let response = explorer::MigrationDenominationsResponse {
         freshness: Some(explorer::ExplorerFreshness {
-            capability_version: EXPLORER_MIGRATION_DENOMINATIONS_V1.to_owned(),
+            capability: EXPLORER_MIGRATION_DENOMINATIONS_V1.to_owned(),
             ..Default::default()
         }),
         bins: vec![
@@ -1009,7 +1011,7 @@ fn migration_denominations_response_round_trips_bins() -> eyre::Result<()> {
         decoded
             .freshness
             .ok_or_else(|| eyre!("freshness envelope missing"))?
-            .capability_version,
+            .capability,
         EXPLORER_MIGRATION_DENOMINATIONS_V1
     );
     Ok(())
@@ -1019,7 +1021,7 @@ fn migration_denominations_response_round_trips_bins() -> eyre::Result<()> {
 fn network_upgrade_status_response_round_trips_entries_and_active_pointer() -> eyre::Result<()> {
     let response = explorer::NetworkUpgradeStatusResponse {
         freshness: Some(explorer::ExplorerFreshness {
-            capability_version: EXPLORER_NETWORK_UPGRADE_STATUS_V1.to_owned(),
+            capability: EXPLORER_NETWORK_UPGRADE_STATUS_V1.to_owned(),
             ..Default::default()
         }),
         tip_height: 2_530_000,
@@ -1058,7 +1060,7 @@ fn network_upgrade_status_response_round_trips_entries_and_active_pointer() -> e
         decoded
             .freshness
             .ok_or_else(|| eyre!("freshness envelope missing"))?
-            .capability_version,
+            .capability,
         EXPLORER_NETWORK_UPGRADE_STATUS_V1
     );
     Ok(())

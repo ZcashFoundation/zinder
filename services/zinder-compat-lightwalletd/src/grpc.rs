@@ -2694,7 +2694,7 @@ fn standard_fee_response(
 ) -> Result<Response<lightwalletd::StandardFee>, Status> {
     match fee {
         Ok(fee) => Ok(Response::new(lightwalletd::StandardFee {
-            fee_zat: fee.fee_zat(),
+            fee_zat: fee.marginal_fee_zat(),
             estimator_version: fee.estimator_version(),
         })),
         Err(QueryError::Node(

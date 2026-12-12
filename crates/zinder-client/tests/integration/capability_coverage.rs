@@ -65,8 +65,8 @@ fn assert_wallet_chain_index_methods_compile<T: ChainIndex>() {
     let _ = T::compact_blocks_in_range;
     let _ = T::scan_compact_blocks;
     let _ = T::scan_compact_nullifiers;
-    let _ = T::transparent_address_balances;
-    let _ = T::transparent_addresses_unspent_outputs;
+    let _ = T::transparent_address_balance;
+    let _ = T::transparent_batch_unspent_outputs;
     let _ = T::full_block_at;
     let _ = T::full_blocks_in_range;
     let _ = T::tree_state_at;
@@ -101,8 +101,8 @@ fn assert_chain_snapshot_methods_compile<T: ChainIndex>() {
     let _ = ChainSnapshot::<&T>::compact_blocks_in_range;
     let _ = ChainSnapshot::<&T>::scan_compact_blocks;
     let _ = ChainSnapshot::<&T>::scan_compact_nullifiers;
-    let _ = ChainSnapshot::<&T>::transparent_address_balances;
-    let _ = ChainSnapshot::<&T>::transparent_addresses_unspent_outputs;
+    let _ = ChainSnapshot::<&T>::transparent_address_balance;
+    let _ = ChainSnapshot::<&T>::transparent_batch_unspent_outputs;
     let _ = ChainSnapshot::<&T>::full_block_at;
     let _ = ChainSnapshot::<&T>::full_blocks_in_range;
     let _ = ChainSnapshot::<&T>::tree_state_at;
@@ -129,8 +129,8 @@ fn assert_owned_chain_snapshot_methods_compile<T: ChainIndex>() {
     let _ = OwnedChainSnapshot::<T>::compact_blocks_in_range;
     let _ = OwnedChainSnapshot::<T>::scan_compact_blocks;
     let _ = OwnedChainSnapshot::<T>::scan_compact_nullifiers;
-    let _ = OwnedChainSnapshot::<T>::transparent_address_balances;
-    let _ = OwnedChainSnapshot::<T>::transparent_addresses_unspent_outputs;
+    let _ = OwnedChainSnapshot::<T>::transparent_address_balance;
+    let _ = OwnedChainSnapshot::<T>::transparent_batch_unspent_outputs;
     let _ = OwnedChainSnapshot::<T>::full_block_at;
     let _ = OwnedChainSnapshot::<T>::full_blocks_in_range;
     let _ = OwnedChainSnapshot::<T>::tree_state_at;
@@ -156,9 +156,9 @@ fn typed_capability_variants_match_table_strings() {
         Capability::CompactBlockRange,
         Capability::WideCompactBlockRange,
         Capability::CompactNullifierRange,
-        Capability::TransparentAddressBalances,
-        Capability::TransparentAddressesUnspentOutputs,
-        Capability::TransparentUnspentOutputTxIndex,
+        Capability::TransparentAddressBalance,
+        Capability::TransparentBatchUnspentOutputs,
+        Capability::TransparentUnspentOutputTransactionIndex,
         Capability::ChainEvents,
         Capability::MempoolSnapshot,
         Capability::MempoolEvents,
@@ -228,12 +228,12 @@ fn typed_chain_index_covers_every_advertised_wallet_capability() {
             "ChainIndex::scan_compact_nullifiers",
         ),
         (
-            WALLET_ADDRESS_TRANSPARENT_BALANCES_V1,
-            "ChainIndex::transparent_address_balances",
+            WALLET_TRANSPARENT_ADDRESS_BALANCE_V1,
+            "ChainIndex::transparent_address_balance",
         ),
         (
-            WALLET_ADDRESS_TRANSPARENT_BATCH_UNSPENT_OUTPUTS_V1,
-            "ChainIndex::transparent_addresses_unspent_outputs",
+            WALLET_TRANSPARENT_BATCH_UNSPENT_OUTPUTS_V1,
+            "ChainIndex::transparent_batch_unspent_outputs",
         ),
         (
             WALLET_READ_VISIBLE_TIP_BLOCK_V1,
@@ -305,23 +305,23 @@ fn typed_chain_index_covers_every_advertised_wallet_capability() {
             WALLET_BROADCAST_TRANSACTION_V1,
             "ChainIndex::broadcast_transaction",
         ),
-        (WALLET_EVENTS_CHAIN_V1, "ChainIndex::chain_events"),
-        (WALLET_SNAPSHOT_MEMPOOL_V1, "ChainIndex::mempool_snapshot"),
-        (WALLET_EVENTS_MEMPOOL_V1, "ChainIndex::mempool_events"),
+        (WALLET_CHAIN_EVENTS_V1, "ChainIndex::chain_events"),
+        (WALLET_MEMPOOL_SNAPSHOT_V1, "ChainIndex::mempool_snapshot"),
+        (WALLET_MEMPOOL_EVENTS_V1, "ChainIndex::mempool_events"),
         (
-            WALLET_ADDRESS_TRANSPARENT_UNSPENT_OUTPUTS_V1,
+            WALLET_TRANSPARENT_UNSPENT_OUTPUTS_V1,
             "ChainIndex::transparent_address_unspent_outputs",
         ),
         (
-            WALLET_ADDRESS_TRANSPARENT_UNSPENT_OUTPUT_TX_INDEX_V1,
+            WALLET_TRANSPARENT_UNSPENT_OUTPUT_TRANSACTION_INDEX_V1,
             "ChainIndex::transparent_address_unspent_outputs",
         ),
         (
-            WALLET_ADDRESS_TRANSPARENT_HISTORY_V1,
+            WALLET_TRANSPARENT_HISTORY_V1,
             "ChainIndex::transparent_address_tx_ids_in_range",
         ),
         (
-            WALLET_READ_TRANSPARENT_OUTPOINT_SPEND_STATUS_V1,
+            WALLET_TRANSPARENT_OUTPOINT_SPEND_STATUS_V1,
             "ChainIndex::transparent_outpoint_spend_status",
         ),
     ];

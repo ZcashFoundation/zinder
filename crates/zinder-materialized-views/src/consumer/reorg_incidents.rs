@@ -11,7 +11,7 @@ use zinder_proto::v1::{
     explorer::ChainReorgHistoryEvent,
     wallet::{ChainEpochCommitted, ChainRangeReverted},
 };
-use zinder_store::{block_tip_message, chain_epoch_message};
+use zinder_store::{block_id_message, chain_epoch_message};
 
 use crate::consumer::{
     ChainCommittedEvent, ChainReorgedEvent, CommittedRange, MaterializedViewConsumer,
@@ -81,11 +81,11 @@ impl ReorgIncidentsConsumer {
             cursor: Self::cursor_for_event_sequence(event.event_sequence).to_vec(),
             chain_epoch_id: event.chain_epoch.id.value(),
             chain_epoch_created_at_millis: event.chain_epoch.created_at.value(),
-            visible_tip: Some(block_tip_message(
+            visible_tip: Some(block_id_message(
                 event.chain_epoch.visible_tip_height,
                 event.chain_epoch.visible_tip_hash,
             )),
-            settled_tip: Some(block_tip_message(
+            settled_tip: Some(block_id_message(
                 event.chain_epoch.settled_tip_height,
                 event.chain_epoch.settled_tip_hash,
             )),

@@ -26,6 +26,7 @@ use zinder_core::{
 };
 use zinder_explorer::{ExplorerQueryGrpcAdapter, ExplorerServerInfoSettings};
 use zinder_materialized_views::MaterializedViewRead;
+use zinder_materialized_views::store::MaterializedViewStatusRecord;
 use zinder_materialized_views::{
     BLOCK_SUMMARY_COLUMN_FAMILY, BLOCK_SUMMARY_CONSUMER_NAME, BlockSummaryConsumer,
     MaterializedViewReplayStop, MaterializedViewStore, MaterializedViewStoreOptions,
@@ -35,10 +36,11 @@ use zinder_materialized_views::{
 use zinder_proto::capabilities::{
     EXPLORER_BLOCK_ACTIVITY_DISTRIBUTION_V1, EXPLORER_BLOCK_SUMMARY_V1,
     EXPLORER_CHAIN_REORG_HISTORY_V1, EXPLORER_MEMPOOL_EVENT_COUNTS_V1,
-    EXPLORER_OVERVIEW_SNAPSHOT_V1, EXPLORER_SERVER_INFO_V1, EXPLORER_TRANSACTION_DETAIL_V1,
+    EXPLORER_OVERVIEW_SNAPSHOT_V1, EXPLORER_QUERY_SERVER_INFO_V1, EXPLORER_TRANSACTION_DETAIL_V1,
     EXPLORER_TRANSACTION_FEES_V1, EXPLORER_TRANSPARENT_ADDRESS_DELTAS_V1,
     EXPLORER_VALUE_POOL_BALANCE_HISTORY_V1, EXPLORER_VALUE_POOL_SUMMARY_V1,
 };
+use zinder_proto::v1::chain::MaterializedViewHealth;
 use zinder_proto::v1::explorer::{
     BlockActivityDistributionRequest, BlockSummariesInRangeRequest, BlockSummary,
     BlockSummaryRecord, ChainReorgHistoryRequest, MempoolEventCountsRequest,
@@ -47,10 +49,7 @@ use zinder_proto::v1::explorer::{
     TransparentDeltaKind, UnavailableReason, explorer_query_client::ExplorerQueryClient,
 };
 use zinder_proto::v1::ops::ErrorReason;
-use zinder_proto::v1::wallet::{
-    AddressLookup, MaterializedViewHealth, MaterializedViewStatus,
-    address_lookup::Selector as AddressSelector,
-};
+use zinder_proto::v1::wallet::{AddressLookup, address_lookup::Selector as AddressSelector};
 use zinder_proto::wire::{TRANSPARENT_DELTA_KIND_RECEIVED_BYTE, TRANSPARENT_DELTA_KIND_SPENT_BYTE};
 use zinder_query::{
     AdmittedIngestControl, RocksDbCanonicalReader, RocksDbWalletReader, WalletEndpointMetadata,
@@ -115,7 +114,7 @@ async fn explorer_query_server_info_advertises_ready_capability() -> Result<()> 
         common
             .capabilities
             .iter()
-            .any(|advertised| { advertised == EXPLORER_SERVER_INFO_V1 })
+            .any(|advertised| { advertised == EXPLORER_QUERY_SERVER_INFO_V1 })
     );
 
     server_handle.abort();
@@ -239,16 +238,17 @@ async fn explorer_query_serves_block_summary_from_secondary_materialized_view_st
         "ServerInfo makes no snapshot-consistency claim",
     );
     let indexed_tip = chain_view
-        .indexed_tip
+        .materialized_views
         .as_ref()
-        .and_then(|indexed_tip| indexed_tip.tip.as_ref())
+        .and_then(|status| status.tip.as_ref())
+        .and_then(|indexed_tip| indexed_tip.block.as_ref())
         .ok_or_else(|| eyre!("ServerInfo freshness missing indexed_tip"))?;
     let fixture_block = chain_fixture
         .block_at(BlockHeight::new(1))
         .ok_or_else(|| eyre!("fixture block missing"))?;
     assert_eq!(indexed_tip.height, 1);
     assert_eq!(
-        indexed_tip.hash,
+        indexed_tip.block_hash,
         encode_rpc_block_hash_hex(fixture_block.hash)
     );
 
@@ -412,7 +412,7 @@ async fn explorer_query_aggregates_block_activity_with_explicit_coverage() -> Re
 /// Two consecutive calls against the same upstream tip return the same
 /// `tip_hash`; the response's `recent_blocks[0]` carries the seeded
 /// block's height and timestamp; the bundle's single
-/// `freshness.capability_version` is the overview capability string.
+/// `freshness.capability` is the overview capability string.
 #[tokio::test]
 async fn explorer_query_serves_overview_snapshot_with_seeded_materialized_view_store() -> Result<()>
 {
@@ -441,10 +441,7 @@ async fn explorer_query_serves_overview_snapshot_with_seeded_materialized_view_s
         .as_ref()
         .ok_or_else(|| eyre!("overview response missing freshness"))?;
     let first_visible_tip = freshness_visible_tip(first_freshness)?;
-    assert_eq!(
-        first_freshness.capability_version,
-        EXPLORER_OVERVIEW_SNAPSHOT_V1
-    );
+    assert_eq!(first_freshness.capability, EXPLORER_OVERVIEW_SNAPSHOT_V1);
     assert_eq!(first_visible_tip.height, 1);
     assert_eq!(first.recent_blocks.len(), 1);
     assert_eq!(first.recent_blocks[0].block_height, 1);
@@ -473,7 +470,7 @@ async fn explorer_query_serves_overview_snapshot_with_seeded_materialized_view_s
         .as_ref()
         .ok_or_else(|| eyre!("second response missing freshness"))?;
     let second_visible_tip = freshness_visible_tip(second_freshness)?;
-    assert_eq!(second_visible_tip.hash, first_visible_tip.hash);
+    assert_eq!(second_visible_tip.block_hash, first_visible_tip.block_hash);
     assert_eq!(second_visible_tip.height, first_visible_tip.height);
 
     explorer_handle.abort();
@@ -753,10 +750,7 @@ async fn assert_recorded_reorg_history_page(
         .freshness
         .as_ref()
         .ok_or_else(|| eyre!("reorg history response missing freshness"))?;
-    assert_eq!(
-        freshness.capability_version,
-        EXPLORER_CHAIN_REORG_HISTORY_V1
-    );
+    assert_eq!(freshness.capability, EXPLORER_CHAIN_REORG_HISTORY_V1);
     assert_eq!(first_page.next_cursor, [] as [u8; 0]);
     assert_eq!(first_page.events.len(), 1);
     let reorg = first_page
@@ -999,13 +993,13 @@ fn reopen_seeded_primary(seeded: &SeededMaterializedViewStore) -> Result<Materia
     )?)
 }
 
-fn live_status_now() -> Result<MaterializedViewStatus> {
+fn live_status_now() -> Result<MaterializedViewStatusRecord> {
     let observed_at_millis = u64::try_from(
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)?
             .as_millis(),
     )?;
-    Ok(MaterializedViewStatus {
+    Ok(MaterializedViewStatusRecord {
         health: MaterializedViewHealth::Live as i32,
         indexed_height: 1,
         lag_blocks: 0,
@@ -1172,7 +1166,7 @@ async fn empty_count_windows_report_local_absence_when_the_wallet_is_unreachable
     assert_mempool_counts_error(
         &mut client,
         tonic::Code::Unavailable,
-        ErrorReason::UpstreamUnreachable,
+        ErrorReason::FederatedEndpointUnreachable,
     )
     .await?;
     server.abort();
@@ -1373,7 +1367,7 @@ async fn await_with_retry(addr: std::net::SocketAddr) -> Result<Channel> {
 /// path the overview-snapshot coherence assertions read.
 fn freshness_visible_tip(
     freshness: &zinder_proto::v1::explorer::ExplorerFreshness,
-) -> Result<zinder_proto::v1::wallet::BlockTip> {
+) -> Result<zinder_proto::v1::chain::BlockId> {
     freshness
         .chain_view
         .as_ref()
