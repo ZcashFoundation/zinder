@@ -1632,6 +1632,10 @@ impl CanonicalFenceProbe for LiveWriterFenceProbe<'_, '_> {
         Ok(self.control.writer_status().await?)
     }
 
+    fn writer_busy(&self, error: &ProjectorError) -> bool {
+        writer_status_refusal_is_busy(error)
+    }
+
     /// The projector waits for the writer-admitted schedule revision, but
     /// converges on the fence of a parked or unconfirmed writer, or of one
     /// that reports damage in its store: only serving readers refuse that
@@ -1658,6 +1662,21 @@ impl CanonicalFenceProbe for LiveWriterFenceProbe<'_, '_> {
             )
         })
     }
+}
+
+/// Whether a failed writer-status read only says the writer cannot take the
+/// read yet.
+///
+/// The writer refuses a request with `RESOURCE_EXHAUSTED` when its command
+/// queue stays full, as it does while it admits a large store before it
+/// services commands. Following retries that like a writer that has not
+/// answered, so a long admission delays the projector instead of ending it.
+fn writer_status_refusal_is_busy(error: &ProjectorError) -> bool {
+    matches!(
+        error,
+        ProjectorError::CanonicalControl(CanonicalWriterControlError::Status(status))
+            if status.code() == tonic::Code::ResourceExhausted
+    )
 }
 
 /// Whether a secondary at `secondary_event_sequence` holds events that the
@@ -2850,6 +2869,113 @@ mod tests {
             self.deadlines += 1;
             Ok(())
         }
+    }
+
+    /// A writer that admits its store before it services its command queue.
+    ///
+    /// Each status read it does not answer stays queued, and once the bounded
+    /// queue is full every further read is refused as busy. It attests the
+    /// secondary's fence after `admission_reads` status reads.
+    struct AdmittingWriterProbe {
+        admission_reads: u32,
+        status_reads: u32,
+        queued_reads: usize,
+        busy_refusals: u32,
+        deadlines: u32,
+    }
+
+    /// Command capacity of the simulated writer, as in `zinder-ingest`.
+    const ADMITTING_WRITER_QUEUE_CAPACITY: usize = 64;
+
+    impl CanonicalFenceProbe for AdmittingWriterProbe {
+        type Error = ProjectorError;
+
+        fn catch_up(
+            &mut self,
+        ) -> impl std::future::Future<Output = Result<Option<CanonicalWriterFence>, ProjectorError>> + Send
+        {
+            std::future::ready(Ok(Some(scripted_writer_fence(5))))
+        }
+
+        async fn writer_status(&mut self) -> Result<CanonicalWriterStatusResponse, ProjectorError> {
+            self.status_reads += 1;
+            if self.status_reads > self.admission_reads {
+                return Ok(CanonicalWriterStatusResponse {
+                    network_name: encode_zinder_native_chain_name(test_network()).to_owned(),
+                    fence: Some(scripted_writer_fence(5)),
+                    oldest_retained_event_sequence: 1,
+                    ..CanonicalWriterStatusResponse::default()
+                });
+            }
+            if self.queued_reads < ADMITTING_WRITER_QUEUE_CAPACITY {
+                // The read waits in the queue until convergence drops it at
+                // its deadline, and its slot stays taken.
+                self.queued_reads += 1;
+                return std::future::pending().await;
+            }
+            self.busy_refusals += 1;
+            Err(ProjectorError::CanonicalControl(
+                super::CanonicalWriterControlError::Status(tonic::Status::resource_exhausted(
+                    "canonical writer command queue is full",
+                )),
+            ))
+        }
+
+        fn writer_busy(&self, error: &ProjectorError) -> bool {
+            super::writer_status_refusal_is_busy(error)
+        }
+    }
+
+    impl FollowingFenceProbe for AdmittingWriterProbe {
+        fn deadline_passed(&mut self) -> Result<(), ProjectorError> {
+            self.deadlines += 1;
+            Ok(())
+        }
+    }
+
+    /// A writer that admits its store for longer than its command queue can
+    /// hold unanswered status reads delays following, and does not end it.
+    #[tokio::test]
+    async fn following_survives_a_writer_that_admits_past_a_full_command_queue()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let queue_capacity = u32::try_from(ADMITTING_WRITER_QUEUE_CAPACITY)?;
+        let mut probe = AdmittingWriterProbe {
+            admission_reads: queue_capacity + 40,
+            status_reads: 0,
+            queued_reads: 0,
+            busy_refusals: 0,
+            deadlines: 0,
+        };
+
+        let outcome = converge_without_deadline_exit(
+            &mut probe,
+            test_network(),
+            short_convergence_policy(),
+            &CancellationToken::new(),
+        )
+        .await?;
+
+        assert_eq!(outcome, Some(FollowingConvergence::Attested));
+        assert!(probe.deadlines >= queue_capacity);
+        assert!(probe.busy_refusals >= 1, "the queue never filled");
+        assert_eq!(probe.queued_reads, ADMITTING_WRITER_QUEUE_CAPACITY);
+        Ok(())
+    }
+
+    #[test]
+    fn only_a_resource_exhausted_writer_status_refusal_is_busy() {
+        let refusal = |status| {
+            ProjectorError::CanonicalControl(super::CanonicalWriterControlError::Status(status))
+        };
+        assert!(super::writer_status_refusal_is_busy(&refusal(
+            tonic::Status::resource_exhausted("canonical writer command queue is full")
+        )));
+        assert!(!super::writer_status_refusal_is_busy(&refusal(
+            tonic::Status::unavailable("canonical writer is unavailable")
+        )));
+        assert!(!super::writer_status_refusal_is_busy(&refusal(
+            tonic::Status::failed_precondition("fence mismatch")
+        )));
     }
 
     /// A canonical writer that committed a burst of blocks after its

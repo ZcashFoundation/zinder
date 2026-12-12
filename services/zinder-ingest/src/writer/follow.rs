@@ -2683,7 +2683,7 @@ mod tests {
         let (status_reply, mut status) = oneshot::channel();
         commands
             .send(CanonicalControlCommand::WriterStatus {
-                reply: status_reply,
+                reply: status_reply.into(),
             })
             .await?;
 

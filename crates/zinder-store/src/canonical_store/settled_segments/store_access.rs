@@ -526,9 +526,9 @@ pub(in crate::canonical_store) fn map_settled_segments_read_error(
             family: ArtifactFamily::CompactBlock,
             reason: error.to_string(),
         },
-        SettledSegmentsError::Supplement(_) | SettledSegmentsError::RawBlock(_) => {
-            CanonicalStoreError::from(error)
-        }
+        SettledSegmentsError::StaleVerificationRecord { .. }
+        | SettledSegmentsError::Supplement(_)
+        | SettledSegmentsError::RawBlock(_) => CanonicalStoreError::from(error),
     }
 }
 
