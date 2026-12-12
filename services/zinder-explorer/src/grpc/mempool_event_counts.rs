@@ -116,7 +116,7 @@ pub(super) fn read_mempool_event_counts(
             &end_key,
             window_seconds as usize,
         )
-        .map_err(|error| ExplorerError::internal(error.to_string()))?;
+        .map_err(ExplorerError::from)?;
 
     if entries.is_empty() {
         return Ok(None);

@@ -176,6 +176,12 @@ pub enum MaterializedViewStoreError {
         /// Stable consumer identity rejected by the store.
         consumer: &'static str,
     },
+    /// A secondary cannot serve partial rows while this view replays.
+    #[error("materialized view `{consumer}` is being rebuilt")]
+    ConsumerRebuilding {
+        /// Stable identity of the view being repaired.
+        consumer: &'static str,
+    },
     /// A declared consumer's persisted schema contract cannot be read safely
     /// by the running binary. Every opener rejects any incompatible version or
     /// column-family identity before it can decode consumer rows.
@@ -317,8 +323,7 @@ pub enum MaterializedViewStoreError {
 }
 
 impl MaterializedViewStoreError {
-    /// Returns whether the failure can heal on retry: storage I/O, an open, or
-    /// a canonical secondary read, rather than a refusal of the data itself.
+    /// Returns whether retrying after storage recovery or replay can succeed.
     #[must_use]
     pub const fn may_heal_on_retry(&self) -> bool {
         match self {
@@ -326,6 +331,7 @@ impl MaterializedViewStoreError {
             | Self::Generation(_)
             | Self::Open { .. }
             | Self::Operation { .. }
+            | Self::ConsumerRebuilding { .. }
             | Self::ConsumerOperation { .. }
             | Self::Checkpoint { .. }
             | Self::CanonicalSecondary { .. }

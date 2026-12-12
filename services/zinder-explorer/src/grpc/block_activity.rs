@@ -62,7 +62,7 @@ pub(crate) async fn query_block_activity_distribution(
                 &encode_height_key_ascending(BlockHeight::new(fenced.read_through)),
                 usize::try_from(requested_block_count).unwrap_or(usize::MAX),
             )
-            .map_err(|error| ExplorerError::internal(error.to_string()))?
+            .map_err(ExplorerError::from)?
     } else {
         Vec::new()
     };

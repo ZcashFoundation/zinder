@@ -107,7 +107,7 @@ impl TransactionHistoryMaterializedViewReadError {
                 "TransactionHistory is unavailable because {reason}"
             ))
             .into(),
-            Self::Storage(error) => ExplorerError::internal(error.to_string()).into(),
+            Self::Storage(error) => ExplorerError::from(error).into(),
             Self::Request(status) => status,
         }
     }
@@ -439,7 +439,7 @@ fn transaction_history_total_count(
     if filter.is_unfiltered() {
         snapshot
             .consumer_row_count(TRANSACTION_HISTORY_COLUMN_FAMILY)
-            .map_err(|error| ExplorerError::internal(error.to_string()).into())
+            .map_err(|error| ExplorerError::from(error).into())
     } else {
         count_matching_transaction_history_rows(snapshot, filter)
     }
@@ -725,13 +725,13 @@ fn transaction_history_height_bounds(
 ) -> Result<Option<(BlockHeight, BlockHeight)>, Status> {
     let maximum_height = snapshot
         .last_materialized_height_descending(TRANSACTION_HISTORY_COLUMN_FAMILY)
-        .map_err(|error| ExplorerError::internal(error.to_string()))?;
+        .map_err(ExplorerError::from)?;
     let Some(maximum_height) = maximum_height else {
         return Ok(None);
     };
     let minimum_key = snapshot
         .last_consumer_key(TRANSACTION_HISTORY_COLUMN_FAMILY)
-        .map_err(|error| ExplorerError::internal(error.to_string()))?
+        .map_err(ExplorerError::from)?
         .ok_or_else(|| ExplorerError::internal("transaction-history bounds disagree"))?;
     let minimum_height = decode_history_key(&minimum_key)?.0;
     Ok(Some((minimum_height, maximum_height)))
@@ -750,7 +750,7 @@ fn transaction_history_entries_at_height(
             &end_key,
             MAX_TRANSACTION_HISTORY_ENTRIES_PER_BLOCK.saturating_add(1),
         )
-        .map_err(|error| ExplorerError::internal(error.to_string()))?;
+        .map_err(ExplorerError::from)?;
     if rows.len() > MAX_TRANSACTION_HISTORY_ENTRIES_PER_BLOCK {
         return Err(ExplorerError::internal(
             "transaction-history block exceeds the per-block read bound",
@@ -822,7 +822,7 @@ fn validate_history_anchor(
         TransactionHistoryConsumer::key_for_row(anchor.block_height, anchor.transaction_index);
     let payload = snapshot
         .get_consumer(TRANSACTION_HISTORY_COLUMN_FAMILY, &key)
-        .map_err(|error| ExplorerError::internal(error.to_string()))?
+        .map_err(ExplorerError::from)?
         .ok_or_else(|| {
             ExplorerError::unsatisfied_precondition(
                 "transaction-history cursor or anchor is no longer canonical",
@@ -1119,7 +1119,7 @@ pub(super) fn join_projected_paid_fees(
         .collect();
     let values = snapshot
         .multi_get_consumer(TRANSACTION_FEES_COLUMN_FAMILY, &keys)
-        .map_err(|error| ExplorerError::internal(error.to_string()))?;
+        .map_err(ExplorerError::from)?;
     let mut records = HashMap::with_capacity(values.len());
     for (transaction_id, maybe_bytes) in lookup_targets.iter().copied().zip(values) {
         if let Some(bytes) = maybe_bytes

@@ -251,7 +251,7 @@ fn read_validated_block_summary(
             BLOCK_SUMMARY_COLUMN_FAMILY,
             &encode_height_key_ascending(height),
         )
-        .map_err(|error| ExplorerError::internal(error.to_string()))?
+        .map_err(ExplorerError::from)?
         .ok_or_else(|| {
             ExplorerError::not_materialized(format!(
                 "BlockSummary is not materialized for height {}",

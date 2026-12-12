@@ -223,7 +223,7 @@ fn read_block_summary_records(
     let cap = usize::try_from(window).unwrap_or(MAX_FEE_SUMMARY_BLOCK_COUNT as usize);
     let entries = materialized_view_store
         .range_iterate_consumer(BLOCK_SUMMARY_COLUMN_FAMILY, &start_key, &end_key, cap)
-        .map_err(|error| ExplorerError::internal(error.to_string()))?;
+        .map_err(ExplorerError::from)?;
     let mut records = Vec::with_capacity(entries.len());
     for (_, payload) in entries {
         let record = BlockSummaryRecord::decode(payload.as_slice()).map_err(|error| {
@@ -355,7 +355,7 @@ fn read_recent_transactions(
     let snapshot = materialized_view_store.read_snapshot();
     let rows = snapshot
         .range_iterate_consumer(TRANSACTION_HISTORY_COLUMN_FAMILY, &start_key, &end_key, cap)
-        .map_err(|error| ExplorerError::internal(error.to_string()))?;
+        .map_err(ExplorerError::from)?;
     let mut entries = Vec::with_capacity(rows.len());
     for (key, payload) in rows {
         entries.push(decode_history_entry(&key, &payload)?);

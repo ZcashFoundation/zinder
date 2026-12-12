@@ -64,7 +64,7 @@ pub(crate) async fn query_chain_reorg_history(
             &end_key,
             scan_cap,
         )
-        .map_err(|error| ExplorerError::internal(error.to_string()))?;
+        .map_err(ExplorerError::from)?;
 
     let has_more = rows.len() > max_events as usize;
     if has_more {

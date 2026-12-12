@@ -9,7 +9,7 @@
 
 use thiserror::Error;
 use tonic::Status;
-use zinder_materialized_views::MaterializedViewRead;
+use zinder_materialized_views::{MaterializedViewRead, MaterializedViewStoreError};
 use zinder_proto::v1::ops::ErrorReason;
 use zinder_proto::{BoundaryError, status_for_reason};
 use zinder_runtime::RetryPushback;
@@ -115,6 +115,16 @@ pub(crate) fn require_current_views(
              read: {error}"
         ))
         .into()),
+    }
+}
+
+impl From<MaterializedViewStoreError> for ExplorerError {
+    fn from(error: MaterializedViewStoreError) -> Self {
+        if matches!(error, MaterializedViewStoreError::ConsumerRebuilding { .. }) {
+            Self::upstream_unreachable(error.to_string())
+        } else {
+            Self::internal(error.to_string())
+        }
     }
 }
 

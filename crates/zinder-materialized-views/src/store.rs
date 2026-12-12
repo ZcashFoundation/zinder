@@ -758,6 +758,10 @@ impl MaterializedViewStoreReadSnapshot<'_> {
 /// snapshot read observes the sequence the snapshot captured, so several reads
 /// through one snapshot describe one store state. Consumer readers accept any
 /// implementation, so one read path serves both the writer and the explorer.
+///
+/// On a secondary, row reads for a pending view return
+/// [`MaterializedViewStoreError::ConsumerRebuilding`] until the reader observes
+/// the final repair page. Other views remain readable.
 pub trait MaterializedViewRead {
     /// Reads one consumer's atomic state and verified coverage.
     fn consumer_state(
@@ -2765,19 +2769,21 @@ impl MaterializedViewStore {
         &self,
         name: &'static str,
     ) -> Result<Arc<rust_rocksdb::BoundColumnFamily<'_>>, MaterializedViewStoreError> {
-        if !self.owns_consumer_column_family(name) {
-            return Err(MaterializedViewStoreError::ConsumerColumnFamilyMissing { name });
-        }
-        self.db
+        let schema = self
+            .consumers
+            .iter()
+            .find(|schema| schema.column_families.contains(&name))
+            .ok_or(MaterializedViewStoreError::ConsumerColumnFamilyMissing { name })?;
+        let handle = self
+            .db
             .cf_handle(name)
-            .ok_or(MaterializedViewStoreError::ConsumerColumnFamilyMissing { name })
-    }
-
-    fn owns_consumer_column_family(&self, name: &str) -> bool {
-        self.consumers.iter().any(|schema| {
-            schema.column_families.contains(&name)
-                && (!self.is_secondary || self.has_consumer(schema.name))
-        })
+            .ok_or(MaterializedViewStoreError::ConsumerColumnFamilyMissing { name })?;
+        if self.is_secondary && self.pending.read().contains(&schema.name) {
+            return Err(MaterializedViewStoreError::ConsumerRebuilding {
+                consumer: schema.name.as_str(),
+            });
+        }
+        Ok(handle)
     }
 
     /// Writes a single value into a consumer-owned column family.
