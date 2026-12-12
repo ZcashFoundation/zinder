@@ -1,6 +1,6 @@
 use std::process::Command;
 
-use eyre::ensure;
+use eyre::{WrapErr as _, ensure};
 use tokio_postgres::{Client, config::Host};
 use zinder_core::{ChainEpoch, SubtreeRootHash, SubtreeRootIndex, SubtreeRootRange};
 use zinder_postgres::{CANONICAL_SCHEMA_FORMAT_VERSION, apply_migrations, migration_status};
@@ -196,31 +196,87 @@ async fn assert_populated_tables(client: &Client, schema: &str) -> Result<()> {
     Ok(())
 }
 
+async fn restore_segment_blobs(
+    client: &Client,
+    fresh: &PostgresTestEnv,
+    restored: &PostgresTestEnv,
+) -> Result<()> {
+    let catalog = client
+        .query(
+            &format!(
+                "SELECT * FROM {}.settled_segment_catalog ORDER BY start_height",
+                restored.schema_name
+            ),
+            &[],
+        )
+        .await?;
+    for row in &catalog {
+        let start: i64 = row.try_get("start_height")?;
+        for (index, column) in row.columns().iter().enumerate() {
+            let Some(module) = column.name().strip_suffix("_content_sha256") else {
+                continue;
+            };
+            let Some(digest) = row.try_get::<_, Option<&[u8]>>(index)? else {
+                continue;
+            };
+            let key = SegmentBlobKey::from_sha256(digest.try_into()?);
+            let len = u64::try_from(row.try_get::<_, i64>(format!("{module}_byte_len").as_str())?)?;
+            let bytes = fresh
+                .blob_store
+                .read_range(key, len, 0, usize::try_from(len)?)
+                .await?;
+            let module = module.replace('_', "-");
+            let file = if catalog.len() == 1 {
+                format!("postgres-{module}.zseg")
+            } else {
+                format!("postgres-{module}-{start}.zseg")
+            };
+            let golden =
+                formats::vector("postgres", CANONICAL_SCHEMA_FORMAT_VERSION, &file, &bytes)
+                    .wrap_err_with(|| {
+                        format!("postgres: restoring {file} for catalog key {key}")
+                    })?;
+            restored.blob_store.put(key, golden.into()).await?;
+            restored.blob_store.verify(key, len).await?;
+        }
+    }
+    assert_eq!(
+        restored.blob_store.usage().await?,
+        fresh.blob_store.usage().await?,
+        "postgres: segment catalog did not restore every fixture blob"
+    );
+    Ok(())
+}
+
 async fn verify_restored_rows(env: &PostgresTestEnv, epoch: ChainEpoch) -> Result<()> {
     let (reader, snapshot, _) =
         PostgresCanonicalReader::open(env.reader_config(Network::ZcashRegtest, true)).await?;
     assert_eq!(snapshot.chain_epoch(), epoch);
+    assert_eq!(epoch.settled_tip_height, BlockHeight::new(2));
+    let mut parent = Network::ZcashRegtest.genesis_hash();
     for (height, salt) in [(1, 1), (2, 1), (3, 9)] {
+        let mut expected = build_synthetic_block(height, salt, parent, true)?;
         let block = snapshot
             .compact_block_at(BlockHeight::new(height))
             .await?
             .ok_or_else(|| eyre!("postgres: missing compact block at {height}"))?;
-        assert_eq!(block.block_hash(), synthetic_hash(height, salt));
+        assert_eq!(block.block_hash(), expected.facts.block_header.block_hash);
+        assert_eq!(
+            snapshot.block_blob_at(BlockHeight::new(height)).await?,
+            expected.block_blob
+        );
+        let digest = expected.facts.transactions[0].serialized_bytes_digest;
+        expected.transaction_blobs[0]
+            .location
+            .serialized_bytes_sha256 = Some(digest.as_bytes());
+        assert_eq!(
+            snapshot
+                .transaction_blob_by_id(make_tx_id(height, salt))
+                .await?,
+            expected.transaction_blobs[0]
+        );
+        parent = block.block_hash();
     }
-    let mut live = build_synthetic_block(3, 9, synthetic_hash(2, 1), true)?;
-    assert_eq!(
-        snapshot.block_blob_at(BlockHeight::new(3)).await?,
-        live.block_blob
-    );
-    live.transaction_blobs[0].location.serialized_bytes_sha256 = Some(
-        live.facts.transactions[0]
-            .serialized_bytes_digest
-            .as_bytes(),
-    );
-    assert_eq!(
-        snapshot.transaction_blob_by_id(make_tx_id(3, 9)).await?,
-        live.transaction_blobs[0]
-    );
     let roots = snapshot
         .subtree_roots(SubtreeRootRange::new(
             ShieldedProtocol::Sapling,
@@ -317,18 +373,7 @@ async fn golden_format_postgres_migrations_and_regtest_rows() -> Result<()> {
             .batch_execute(&String::from_utf8(bytes)?.replace("@schema@", &restored.schema_name))
             .await?;
     }
-    let catalog = client.query_one(
-        &format!("SELECT shielded_content_sha256, supplement_content_sha256 FROM {schema}.settled_segment_catalog"), &[]
-    ).await?;
-    for (column, file) in ["postgres-shielded.zseg", "postgres-supplement.zseg"]
-        .into_iter()
-        .enumerate()
-    {
-        let key = SegmentBlobKey::from_sha256(catalog.get::<_, &[u8]>(column).try_into()?);
-        let bytes = std::fs::read(fresh.segment_dir.path().join(key.relative_path()))?;
-        let golden = formats::vector("postgres", version, file, &bytes)?;
-        restored.blob_store.put(key, golden.into()).await?;
-    }
+    restore_segment_blobs(&client, &fresh, &restored).await?;
     apply_migrations(restored.write_pool_config()).await?;
     assert_eq!(
         migration_status(restored.write_pool_config()).await?,

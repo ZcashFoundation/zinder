@@ -17,10 +17,7 @@ VECTORS = {
     "canonical": ("canonical.json", "canonical.zst"),
     "wallet": ("wallet.json", "wallet.zst"),
     "views": ("views.json", "views.zst"),
-    "postgres": (
-        "postgres.sql", "postgres-rows.sql",
-        "postgres-shielded.zseg", "postgres-supplement.zseg",
-    ),
+    "postgres": ("postgres.sql", "postgres-rows.sql"),
     "state-bundle": ("state-bundle.json",),
     "recovery-archive": ("recovery-archive.json",),
     "edge-snapshot": ("edge-snapshot.zst", "manifest.v{v}.json", "manifest.v{v}.sig"),
@@ -56,6 +53,11 @@ def fingerprint(store, version):
         for v in versions for name in VECTORS[store]
     ]
     if store == "postgres":
+        for v in versions:
+            blobs = list((FIXTURES / f"v{v}").glob("postgres-*.zseg"))
+            if not blobs:
+                raise SystemExit(f"postgres: missing v{v} segment blobs, restore the catalog fixtures")
+            paths.extend(blobs)
         steps = sorted(MIGRATIONS.glob("*.sql"))
         if [step.name.partition("_")[0] for step in steps] != [f"{v:04}" for v in versions]:
             raise SystemExit("postgres: register one numbered SQL migration per schema version")

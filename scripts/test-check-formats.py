@@ -38,6 +38,7 @@ class FormatChanges(unittest.TestCase):
         for files in self.formats["VECTORS"].values():
             for name in files:
                 (root / name.format(v=version)).write_bytes(b"fixture")
+        (root / "postgres-shielded.zseg").write_bytes(b"shielded")
         sql = self.formats["MIGRATIONS"] / f"{version:04}_canonical.sql"
         sql.parent.mkdir(parents=True, exist_ok=True)
         sql.write_text("SELECT 1;")
@@ -58,6 +59,15 @@ class FormatChanges(unittest.TestCase):
         else:
             self.assertNotEqual(result.returncode, 0)
             self.assertIn(error, result.stderr)
+
+    def test_postgres_pins_each_segment_blob(self):
+        blob = self.formats["FIXTURES"] / "v1/postgres-raw-block.zseg"
+        blob.write_bytes(b"raw")
+        self.check("postgres: DDL or golden fixture differs")
+        self.write_lock({})
+        self.assertIn(str(blob), self.entries["postgres"]["files"])
+        blob.unlink()
+        self.check("postgres: DDL or golden fixture differs")
 
     def test_digest_changes_require_a_version_even_after_repinning(self):
         self.check()

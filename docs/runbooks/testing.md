@@ -148,9 +148,11 @@ checks the ledger, and compares `pg_dump --schema-only` with the golden SQL.
 The fixture settles two blocks, appends and replaces a live tip, and
 publishes a mempool snapshot. Every table must contain a row, so extend
 the fixture through the writer when adding a table. The test restores the
-schema, rows, and both segment blobs in isolation, reapplies migrations,
-and reads the settled and live blocks, displaced summary and detail,
-commitment roots, and mempool transaction and event.
+schema and rows in isolation, then copies and verifies every blob the
+restored segment catalog references. After reapplying migrations, it reads
+compact blocks, raw blocks, and transactions from both settled history and
+the live tail. It also checks the displaced summary and detail, commitment
+roots, and mempool transaction and event.
 The comparison excludes dump comments, random restriction tokens, owners,
 and grants. The lock covers the original SQL, including grants.
 
