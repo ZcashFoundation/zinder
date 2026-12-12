@@ -73,6 +73,7 @@ fn assert_wallet_chain_index_methods_compile<T: ChainIndex>() {
     let _ = T::latest_tree_state_checkpoint;
     let _ = T::subtree_roots_in_range;
     let _ = T::transaction_by_id;
+    let _ = T::transaction_status;
     let _ = T::transparent_address_unspent_outputs;
     let _ = T::transparent_address_tx_ids_in_range;
     let _ = T::transparent_outpoint_spend_status;
@@ -108,6 +109,7 @@ fn assert_chain_snapshot_methods_compile<T: ChainIndex>() {
     let _ = ChainSnapshot::<&T>::latest_tree_state_checkpoint;
     let _ = ChainSnapshot::<&T>::subtree_roots_in_range;
     let _ = ChainSnapshot::<&T>::transaction_by_id;
+    let _ = ChainSnapshot::<&T>::transaction_status;
     let _ = ChainSnapshot::<&T>::transparent_address_unspent_outputs;
     let _ = ChainSnapshot::<&T>::transparent_address_tx_ids_in_range;
     let _ = ChainSnapshot::<&T>::transparent_outpoint_spend_status;
@@ -135,6 +137,7 @@ fn assert_owned_chain_snapshot_methods_compile<T: ChainIndex>() {
     let _ = OwnedChainSnapshot::<T>::latest_tree_state_checkpoint;
     let _ = OwnedChainSnapshot::<T>::subtree_roots_in_range;
     let _ = OwnedChainSnapshot::<T>::transaction_by_id;
+    let _ = OwnedChainSnapshot::<T>::transaction_status;
     let _ = OwnedChainSnapshot::<T>::transparent_address_unspent_outputs;
     let _ = OwnedChainSnapshot::<T>::transparent_address_tx_ids_in_range;
     let _ = OwnedChainSnapshot::<T>::transparent_outpoint_spend_status;
@@ -166,6 +169,7 @@ fn typed_capability_variants_match_table_strings() {
         Capability::BlockIdBySelector,
         Capability::NetworkUpgradeActivations,
         Capability::TransparentOutpointSpendStatus,
+        Capability::TransactionStatus,
         Capability::TransactionBytes,
         Capability::TransactionBytesForProcessLifetime,
     ] {
@@ -284,6 +288,10 @@ fn typed_chain_index_covers_every_advertised_wallet_capability() {
         (
             WALLET_READ_TRANSACTION_BY_ID_V3,
             "ChainIndex::transaction_by_id",
+        ),
+        (
+            WALLET_READ_TRANSACTION_STATUS_V1,
+            "ChainIndex::transaction_status",
         ),
         (
             WALLET_READ_TRANSACTION_BYTES_V1,

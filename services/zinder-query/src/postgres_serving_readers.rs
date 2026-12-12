@@ -346,6 +346,18 @@ impl CanonicalReader for PostgresCanonicalReader {
         Ok(rows.pop().flatten().map(into_indexed_transaction))
     }
 
+    async fn mined_transaction_without_body(
+        &self,
+        transaction_id: TransactionId,
+    ) -> Result<Option<IndexedTransaction>, StorageReadError> {
+        let mut rows = self
+            .snapshot
+            .mined_transactions_without_body(&[transaction_id])
+            .await
+            .map_err(map_postgres_store_error)?;
+        Ok(rows.pop().flatten().map(into_indexed_transaction))
+    }
+
     async fn mined_transactions(
         &self,
         transaction_ids: &[TransactionId],
