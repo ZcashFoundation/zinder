@@ -50,6 +50,28 @@ pub(crate) fn path(root: &Path, id: u64) -> io::Result<PathBuf> {
     sibling(root, &format!(".generation-{id:016x}"))
 }
 
+/// Keep the resolved directory alive even when a sibling becomes active.
+pub(crate) fn pin(path: &Path) -> io::Result<File> {
+    let directory = File::open(path)?;
+    directory.try_lock_shared().map_err(io::Error::from)?;
+    Ok(directory)
+}
+
+/// A reader can outlive publication. Only prune after the last handle closes.
+pub(crate) fn lock_retired(path: &Path) -> io::Result<File> {
+    if path.is_symlink() || !path.is_dir() {
+        return Err(io::Error::other("invalid retired generation directory"));
+    }
+    let directory = File::open(path)?;
+    directory.try_lock().map_err(|error| {
+        io::Error::other(format!(
+            "retained generation {} is in use: {error}",
+            path.display()
+        ))
+    })?;
+    Ok(directory)
+}
+
 pub(crate) fn new_id(root: &Path) -> io::Result<u64> {
     let id = getrandom::u64().map_err(io::Error::other)?;
     if id == 0 || path(root, id)?.try_exists()? {
@@ -172,9 +194,7 @@ impl DerivedStoreRebuild {
 
     /// Pins the directory of a resolved derived store until its reader closes.
     pub fn pin(path: &Path) -> io::Result<File> {
-        let directory = File::open(path)?;
-        directory.try_lock_shared().map_err(io::Error::from)?;
-        Ok(directory)
+        pin(path)
     }
 
     /// Reclaims superseded derived databases. A busy reader leaves the
@@ -201,16 +221,7 @@ impl DerivedStoreRebuild {
             if !retired.try_exists()? {
                 continue;
             }
-            if retired.is_symlink() || !retired.is_dir() {
-                return Err(io::Error::other("invalid retained derived directory"));
-            }
-            let directory = File::open(&retired)?;
-            directory.try_lock().map_err(|error| {
-                io::Error::other(format!(
-                    "retained generation {} is in use: {error}",
-                    retired.display()
-                ))
-            })?;
+            let _retired = lock_retired(&retired)?;
             // Destroy only RocksDB's files, never unrelated operator files.
             rust_rocksdb::DB::destroy(&rust_rocksdb::Options::default(), &retired)
                 .map_err(io::Error::other)?;

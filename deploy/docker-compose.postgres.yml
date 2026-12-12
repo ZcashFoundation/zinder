@@ -1,0 +1,29 @@
+# Add this file after docker-compose.yml for a PostgreSQL deployment.
+services:
+  zinder-migrate:
+    image: ${DEPLOY_IMAGE:-ghcr.io/zcashfoundation/zinder:${DEPLOY_VERSION:-local}}
+    restart: "no"
+    mem_limit: ${DEPLOY_INDEX_MEMORY_LIMIT:-20g}
+    ulimits:
+      nofile:
+        soft: ${DEPLOY_NOFILE_SOFT_LIMIT:-65536}
+        hard: ${DEPLOY_NOFILE_HARD_LIMIT:-65536}
+    networks: [node]
+    command: ["migrate", "apply"]
+    env_file:
+      - path: ${DEPLOY_ZINDER_ENV:?set DEPLOY_ZINDER_ENV to your Zinder runtime env file}
+      - path: ${DEPLOY_INDEX_ENV-./profiles/empty-index.env}
+      - path: ${DEPLOY_MIGRATE_ENV:?set DEPLOY_MIGRATE_ENV to the PostgreSQL owner env file}
+    environment:
+      ZINDER_STORAGE__ENGINE: postgres
+
+  zinder-index:
+    depends_on:
+      zinder-migrate:
+        condition: service_completed_successfully
+    environment:
+      ZINDER_STORAGE__ENGINE: postgres
+
+  zinder-serve:
+    environment:
+      ZINDER_STORAGE__ENGINE: postgres
