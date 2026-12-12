@@ -499,7 +499,7 @@ async fn execute_light_wallet(
         light_wallet_serving::LightWalletServingReadiness::new(readiness.clone());
     let start_api_phase = StartupPhase::StartApi.start();
     let open_storage_phase = StartupPhase::OpenStorage.start();
-    let bootstrap = light_wallet_serving::LightWalletPublisher::bootstrap(
+    let bootstrap = Box::pin(light_wallet_serving::LightWalletPublisher::bootstrap(
         light_wallet_serving::LightWalletServingConfig {
             canonical_primary_path: lightwalletd_config.storage.path.clone(),
             canonical_secondary_root: lightwalletd_config.storage.secondary_path.clone(),
@@ -518,14 +518,15 @@ async fn execute_light_wallet(
         serving_readiness.clone(),
         &lightwalletd_config.ingest_control_addr,
         lightwalletd_config.ingest_control_bearer_token.as_ref(),
-    );
-    let (publisher, slot) = tokio::select! {
-        outcome = bootstrap => outcome.map_err(LightwalletdConfigError::LightWalletServing)?,
-        () = startup_cancel.cancelled() => {
-            open_storage_phase.complete();
-            start_api_phase.complete();
-            return Ok(());
-        }
+        &startup_cancel,
+    ))
+    .await
+    .map_err(LightwalletdConfigError::LightWalletServing)?;
+    // Bootstrap closes any candidate it opened before it reports shutdown.
+    let Some((publisher, slot)) = bootstrap else {
+        open_storage_phase.complete();
+        start_api_phase.complete();
+        return Ok(());
     };
     let visible_height = Some(slot.capture().event_fence().visible_tip().height.value());
     open_storage_phase.complete();

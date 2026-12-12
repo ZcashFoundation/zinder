@@ -55,6 +55,24 @@ impl LightWalletPublisher {
     async fn refresh(&mut self) {
         self.refresh_once(&CancellationToken::new()).await;
     }
+
+    /// Bootstraps with a shutdown signal that never fires.
+    async fn bootstrap_without_shutdown(
+        config: LightWalletServingConfig,
+        readiness: LightWalletServingReadiness,
+        writer_status_endpoint: &str,
+        bearer_token: Option<&zinder_runtime::BearerToken>,
+    ) -> Result<(Self, CanonicalReaderSlot), LightWalletServingError> {
+        Self::bootstrap(
+            config,
+            readiness,
+            writer_status_endpoint,
+            bearer_token,
+            &CancellationToken::new(),
+        )
+        .await?
+        .ok_or_else(|| LightWalletServingError::Runtime("bootstrap was cancelled".to_owned()))
+    }
 }
 
 fn transaction_requirements() -> CanonicalStoreRequirements {
@@ -413,7 +431,7 @@ fn spawn_single_attempt_bootstrap(
         ..config
     };
     tokio::spawn(async move {
-        LightWalletPublisher::bootstrap(config, readiness, &endpoint, None).await
+        LightWalletPublisher::bootstrap_without_shutdown(config, readiness, &endpoint, None).await
     })
 }
 
@@ -449,6 +467,84 @@ async fn bootstrap_waits_for_a_writer_that_is_still_reopening()
         slot.capture().event_fence().visible_tip().height,
         BlockHeight::new(1)
     );
+    let _ = shutdown.send(());
+    server.await??;
+    Ok(())
+}
+
+/// A writer-status read the convergence deadline interrupts is an outage, not
+/// lag.
+///
+/// The writer here never answers, and each convergence round ends long
+/// before the writer-status request times out, so bootstrap must report the
+/// writer as unavailable instead of claiming the secondary trails it.
+#[tokio::test(flavor = "multi_thread")]
+async fn bootstrap_reports_a_writer_that_never_answers_as_unavailable()
+-> Result<(), Box<dyn std::error::Error>> {
+    let temporary = tempfile::tempdir()?;
+    let config =
+        light_wallet_serving_config(&temporary, Duration::from_millis(1), Duration::from_mins(1))?;
+    let (primary, _) = lifecycle_store(&config.canonical_primary_path, &lifecycle_activations())?;
+    let control = MutableCanonicalControl::new(lifecycle_writer_status(&primary));
+    control.stall();
+    let (endpoint, shutdown, server) = serve_control(&control).await?;
+    let readiness = LightWalletServingReadiness::new(Readiness::default());
+    let bootstrap = spawn_single_attempt_bootstrap(config, readiness.clone(), endpoint);
+
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(
+        !bootstrap.is_finished(),
+        "bootstrap ended before the writer answered"
+    );
+    let waiting = readiness.runtime().report();
+    assert!(!waiting.is_ready);
+    assert_eq!(waiting.cause.metric_label(), "writer_status_unavailable");
+
+    control
+        .stalled
+        .store(false, std::sync::atomic::Ordering::Relaxed);
+    tokio::time::timeout(Duration::from_secs(10), bootstrap).await???;
+    assert!(readiness.runtime().report().is_ready);
+    let _ = shutdown.send(());
+    server.await??;
+    Ok(())
+}
+
+/// Shutdown ends a bootstrap whose open candidate awaits writer status.
+///
+/// The writer never answers and the convergence deadline is far away, so
+/// only the shutdown signal can end the wait. Bootstrap must return without
+/// a publisher once it has closed the candidate, instead of leaving the
+/// caller to drop it mid-convergence.
+#[tokio::test(flavor = "multi_thread")]
+async fn shutdown_ends_a_bootstrap_waiting_on_writer_status()
+-> Result<(), Box<dyn std::error::Error>> {
+    let temporary = tempfile::tempdir()?;
+    let config = LightWalletServingConfig {
+        convergence_timeout: Duration::from_mins(1),
+        ..light_wallet_serving_config(&temporary, Duration::from_millis(1), Duration::from_mins(1))?
+    };
+    let (primary, _) = lifecycle_store(&config.canonical_primary_path, &lifecycle_activations())?;
+    let control = MutableCanonicalControl::new(lifecycle_writer_status(&primary));
+    control.stall();
+    let (endpoint, shutdown, server) = serve_control(&control).await?;
+    let readiness = LightWalletServingReadiness::new(Readiness::default());
+    let cancel = CancellationToken::new();
+    let bootstrap = tokio::spawn({
+        let readiness = readiness.clone();
+        let cancel = cancel.clone();
+        async move {
+            LightWalletPublisher::bootstrap(config, readiness, &endpoint, None, &cancel)
+                .await
+                .map(|bootstrapped| bootstrapped.is_some())
+        }
+    });
+
+    tokio::time::timeout(Duration::from_secs(10), control.stalled_read.notified()).await?;
+    cancel.cancel();
+    let published = tokio::time::timeout(Duration::from_secs(2), bootstrap).await???;
+    assert!(!published, "bootstrap published after shutdown");
+    assert!(!readiness.runtime().report().is_ready);
     let _ = shutdown.send(());
     server.await??;
     Ok(())
@@ -689,7 +785,7 @@ async fn bootstrap_rejects_a_writer_fence_with_a_different_visible_block_count()
         lag_threshold: 0,
     };
 
-    let outcome = LightWalletPublisher::bootstrap(
+    let outcome = LightWalletPublisher::bootstrap_without_shutdown(
         config,
         LightWalletServingReadiness::new(Readiness::default()),
         &endpoint,
@@ -746,7 +842,7 @@ async fn bootstrap_adopts_the_schedule_from_ready_publication()
         lag_threshold: 0,
     };
     let bootstrap = tokio::spawn(async move {
-        LightWalletPublisher::bootstrap(
+        LightWalletPublisher::bootstrap_without_shutdown(
             config,
             LightWalletServingReadiness::new(Readiness::default()),
             &endpoint,
@@ -817,7 +913,7 @@ async fn a_writer_that_never_answers_its_status_reaches_the_staleness_ceiling()
         staleness_ceiling: Duration::from_millis(50),
         lag_threshold: 0,
     };
-    let (mut publisher, _slot) = LightWalletPublisher::bootstrap(
+    let (mut publisher, _slot) = LightWalletPublisher::bootstrap_without_shutdown(
         config,
         LightWalletServingReadiness::new(readiness.clone()),
         &endpoint,
@@ -900,8 +996,13 @@ async fn generations_open_on_one_block_cache() -> Result<(), Box<dyn std::error:
         staleness_ceiling: Duration::from_mins(1),
         lag_threshold: 0,
     };
-    let (mut publisher, slot) =
-        LightWalletPublisher::bootstrap(config, serving_readiness, &endpoint, None).await?;
+    let (mut publisher, slot) = LightWalletPublisher::bootstrap_without_shutdown(
+        config,
+        serving_readiness,
+        &endpoint,
+        None,
+    )
+    .await?;
     let block_cache = publisher.resources.block_cache().clone();
     let initial = slot.capture();
     let first_block = initial.compact_block_at(BlockHeight::new(1)).await?;
@@ -1046,8 +1147,13 @@ async fn publisher_exports_live_sst_size_for_active_generation_without_per_file_
         staleness_ceiling: Duration::from_mins(1),
         lag_threshold: 0,
     };
-    let (mut publisher, slot) =
-        LightWalletPublisher::bootstrap(config, serving_readiness, &endpoint, None).await?;
+    let (mut publisher, slot) = LightWalletPublisher::bootstrap_without_shutdown(
+        config,
+        serving_readiness,
+        &endpoint,
+        None,
+    )
+    .await?;
     publisher.metrics_recorder = Some(Arc::clone(&recorder));
     let initial = slot.capture();
     let retained_live_tail_sst_bytes = initial
@@ -1201,8 +1307,13 @@ async fn publisher_lifecycle_replaces_and_preserves_readiness_while_leased()
         staleness_ceiling,
         lag_threshold: 0,
     };
-    let (mut publisher, slot) =
-        LightWalletPublisher::bootstrap(config, serving_readiness, &endpoint, None).await?;
+    let (mut publisher, slot) = LightWalletPublisher::bootstrap_without_shutdown(
+        config,
+        serving_readiness,
+        &endpoint,
+        None,
+    )
+    .await?;
     let initial = slot.capture();
     assert_eq!(
         initial.event_fence().visible_tip().height,
@@ -1358,7 +1469,7 @@ async fn publisher_refuses_at_once_while_the_writer_reports_store_damage()
     let control = MutableCanonicalControl::new(lifecycle_writer_status(&primary));
     let (endpoint, shutdown_sender, server) = serve_control(&control).await?;
     let readiness = Readiness::default();
-    let (mut publisher, slot) = LightWalletPublisher::bootstrap(
+    let (mut publisher, slot) = LightWalletPublisher::bootstrap_without_shutdown(
         light_wallet_serving_config(&temporary, Duration::from_millis(1), Duration::from_mins(1))?,
         LightWalletServingReadiness::new(readiness.clone()),
         &endpoint,
@@ -1414,7 +1525,7 @@ async fn damage_reported_while_a_candidate_trails_survives_a_later_outage()
     let control = MutableCanonicalControl::new(lifecycle_writer_status(&primary));
     let (endpoint, shutdown_sender, server) = serve_control(&control).await?;
     let readiness = Readiness::default();
-    let (mut publisher, slot) = LightWalletPublisher::bootstrap(
+    let (mut publisher, slot) = LightWalletPublisher::bootstrap_without_shutdown(
         light_wallet_serving_config(&temporary, Duration::from_millis(1), Duration::from_mins(1))?,
         LightWalletServingReadiness::new(readiness.clone()),
         &endpoint,
@@ -1475,7 +1586,7 @@ async fn the_staleness_ceiling_holds_with_a_longer_catch_up_interval()
     let control = MutableCanonicalControl::new(lifecycle_writer_status(&primary));
     let (endpoint, shutdown_sender, server) = serve_control(&control).await?;
     let readiness = Readiness::default();
-    let (publisher, slot) = LightWalletPublisher::bootstrap(
+    let (publisher, slot) = LightWalletPublisher::bootstrap_without_shutdown(
         light_wallet_serving_config(&temporary, Duration::from_hours(1), staleness_ceiling)?,
         LightWalletServingReadiness::new(readiness.clone()),
         &endpoint,
@@ -1761,7 +1872,7 @@ async fn assert_stalled_read_expires_at(
     let readiness = Readiness::default();
     let config =
         light_wallet_serving_config(&temporary, Duration::from_secs(1), staleness_ceiling)?;
-    let (publisher, slot) = LightWalletPublisher::bootstrap(
+    let (publisher, slot) = LightWalletPublisher::bootstrap_without_shutdown(
         config,
         LightWalletServingReadiness::new(readiness.clone()),
         &endpoint,
@@ -1811,7 +1922,7 @@ async fn a_publisher_that_starts_after_the_staleness_ceiling_ends_admission_at_o
     let control = MutableCanonicalControl::new(lifecycle_writer_status(&primary));
     let (endpoint, shutdown_sender, server) = serve_control(&control).await?;
     let readiness = Readiness::default();
-    let (publisher, slot) = LightWalletPublisher::bootstrap(
+    let (publisher, slot) = LightWalletPublisher::bootstrap_without_shutdown(
         light_wallet_serving_config(&temporary, Duration::from_hours(1), staleness_ceiling)?,
         LightWalletServingReadiness::new(readiness.clone()),
         &endpoint,
@@ -1864,7 +1975,7 @@ async fn an_answering_writer_keeps_admission_past_the_staleness_ceiling()
     let control = MutableCanonicalControl::new(lifecycle_writer_status(&primary));
     let (endpoint, shutdown_sender, server) = serve_control(&control).await?;
     let readiness = Readiness::default();
-    let (publisher, slot) = LightWalletPublisher::bootstrap(
+    let (publisher, slot) = LightWalletPublisher::bootstrap_without_shutdown(
         light_wallet_serving_config(&temporary, Duration::from_hours(1), staleness_ceiling)?,
         LightWalletServingReadiness::new(readiness.clone()),
         &endpoint,
@@ -2001,8 +2112,13 @@ async fn publisher_refuses_a_writer_with_an_unconfirmed_tip()
         staleness_ceiling: Duration::from_mins(1),
         lag_threshold: 0,
     };
-    let (mut publisher, slot) =
-        LightWalletPublisher::bootstrap(config, serving_readiness, &endpoint, None).await?;
+    let (mut publisher, slot) = LightWalletPublisher::bootstrap_without_shutdown(
+        config,
+        serving_readiness,
+        &endpoint,
+        None,
+    )
+    .await?;
     assert_eq!(
         readiness.report().cause,
         ReadinessCause::CanonicalTipUnconfirmed
@@ -2107,8 +2223,13 @@ async fn publisher_refuses_a_parked_writer_with_the_typed_halt()
         staleness_ceiling: Duration::from_mins(1),
         lag_threshold: 0,
     };
-    let (mut publisher, slot) =
-        LightWalletPublisher::bootstrap(config, serving_readiness, &endpoint, None).await?;
+    let (mut publisher, slot) = LightWalletPublisher::bootstrap_without_shutdown(
+        config,
+        serving_readiness,
+        &endpoint,
+        None,
+    )
+    .await?;
     let expected_halt = ReadinessCause::ReorgWindowExceeded {
         depth: 1_001,
         configured: 1_000,
@@ -2187,8 +2308,13 @@ async fn rotation_attested_by_a_parked_writer_refuses_with_the_halt()
         staleness_ceiling: Duration::from_mins(1),
         lag_threshold: 0,
     };
-    let (mut publisher, slot) =
-        LightWalletPublisher::bootstrap(config, serving_readiness, &endpoint, None).await?;
+    let (mut publisher, slot) = LightWalletPublisher::bootstrap_without_shutdown(
+        config,
+        serving_readiness,
+        &endpoint,
+        None,
+    )
+    .await?;
     assert!(readiness.report().is_ready);
 
     let second = blocks
@@ -2320,8 +2446,13 @@ async fn publisher_keeps_refreshing_after_the_chain_crosses_a_later_admitted_act
         staleness_ceiling: Duration::from_mins(1),
         lag_threshold: 4,
     };
-    let (mut publisher, slot) =
-        LightWalletPublisher::bootstrap(config, serving_readiness, &endpoint, None).await?;
+    let (mut publisher, slot) = LightWalletPublisher::bootstrap_without_shutdown(
+        config,
+        serving_readiness,
+        &endpoint,
+        None,
+    )
+    .await?;
     let adapter = light_wallet_adapter_for_test(slot.clone())?;
     let startup = adapter
         .get_lightd_info(Request::new(lightwalletd::Empty::default()))
@@ -2473,8 +2604,13 @@ impl LongRangeHarness {
             staleness_ceiling: Duration::from_mins(1),
             lag_threshold: 0,
         };
-        let (publisher, slot) =
-            LightWalletPublisher::bootstrap(config, serving_readiness, &endpoint, None).await?;
+        let (publisher, slot) = LightWalletPublisher::bootstrap_without_shutdown(
+            config,
+            serving_readiness,
+            &endpoint,
+            None,
+        )
+        .await?;
         let adapter = light_wallet_adapter_for_test(slot.clone())?;
         Ok(Self {
             writer,
