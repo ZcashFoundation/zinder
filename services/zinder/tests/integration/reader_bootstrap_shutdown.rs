@@ -18,7 +18,7 @@ const WAITING_EVENT: &str = "wallet_serving_pair_publisher_bootstrap_waiting";
 /// A wallet-serving reader that waits for its first serving pair stops on
 /// `SIGTERM`.
 ///
-/// The ingest control here admits each reader but never answers writer
+/// The ingest control here admits each reader but cannot provide writer
 /// status, so both readers wait without a deadline. Each must still exit
 /// cleanly once terminated.
 #[tokio::test(flavor = "multi_thread")]
@@ -44,7 +44,7 @@ async fn wallet_readers_waiting_for_their_first_pair_stop_on_sigterm() -> Result
         .store,
     );
     let control = IngestControlFixture::spawn(Network::ZcashRegtest).await?;
-    control.set_health_stalled(true);
+    control.set_health_available(false);
 
     for (role, section) in [("query", "QUERY"), ("compat-lightwalletd", "COMPAT")] {
         let log_path = files.path().join(format!("{role}.stderr"));

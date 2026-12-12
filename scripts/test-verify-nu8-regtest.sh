@@ -1834,6 +1834,11 @@ grep -q '^abort: Zinder serves upgrade schedule \[\] but the node reports' <<<"$
 tip_outcome() {
   local mode=$1
   (
+    # Advance the clock only on retry. A wall-clock tick during hash
+    # conversion could otherwise consume the entire one-second test budget.
+    unset SECONDS
+    SECONDS=0
+    sleep() { SECONDS=$((SECONDS + $1)); }
     timeout_secs=1 zinder_pid=$$
     wallet() { [[ "$mode" != unanswered ]] || return 1; echo '{"visibleTipBlock": {"height": 3, "blockHash": "0a0b"}}'; }
     lightwalletd() { [[ "$mode" != unanswered ]] || return 1; echo '{"height": "3", "hash": "Cwo="}'; }
