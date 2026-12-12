@@ -8,6 +8,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 
+## [0.40.1] - 2026-12-12
+
+**Upgrade class:** `compatible` — Reversible by redeploying the previous release against the same store and schema.
+
+### Changed
+
+- On Unix, wallet and light-wallet readers can reuse open settled segment readers and decoded supplement chunks across serving generations. This reduces file opens and index authentication work for GetBlock requests after a new block arrives. The open reader and index heap gauges count each shared reader once. ([#1160](https://github.com/ZcashFoundation/zinder/pull/1160))
+
+
 ## [0.40.0] - 2026-12-12
 
 **Upgrade class:** `compatible` — Reversible by redeploying the previous release against the same store and schema.
