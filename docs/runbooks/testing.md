@@ -143,6 +143,12 @@ contain a row. An empty family cannot detect changes to its key or value
 encoding. When you add a family, extend the Regtest fixture to exercise
 its writer. Use the store's encoder for rows that a short chain cannot produce.
 
+The `views` entry covers the checkpoint, shared metadata, cursors, and the
+manifest encoding for a fixed declaration. Each `view:<name>` entry pins
+that consumer's manifest row and column families at its own schema version.
+The test compares unchanged views with the frozen checkpoint and opens
+changed views through the materializer's [selective repair path](../architecture/materialized-view-plane.md#schema-versions).
+
 The `ci-postgres` profile applies the embedded migrations in an empty schema,
 checks the ledger, and compares `pg_dump --schema-only` with the golden SQL.
 The fixture settles two blocks, appends and replaces a live tip, and
@@ -153,6 +159,8 @@ restored segment catalog references. After reapplying migrations, it reads
 compact blocks, raw blocks, and transactions from both settled history and
 the live tail. It also checks the displaced summary and detail, commitment
 roots, and mempool transaction and event.
+Both local and container dumps set the session time zone to UTC. The test
+uses a non-UTC default to catch changes to timestamp output.
 The comparison excludes dump comments, random restriction tokens, owners,
 and grants. The lock covers the original SQL, including grants.
 
@@ -161,6 +169,9 @@ For an intended change, follow [ADR-0004, decision 9](../adrs/0004-storage-and-d
 1. Advance the affected version in code and in `formats.lock` by one.
    Register the adjacent canonical step, or declare `projection-rebuild`
    for a wallet or view change in the [release fragment](../../.changes/README.md#upgrade-classes).
+   For a change to `block_summary` alone, advance `BLOCK_SUMMARY_SCHEMA`
+   and `view:block_summary`, leave `views` unchanged, and name
+   `Explorer block_summary` in the fragment body.
    For an artifact that must be recreated, set `"upgrade": "rebuild"` on
    its lock entry.
 2. Keep the previous fixture and its reader test. Add the new writer and

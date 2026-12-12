@@ -13,6 +13,7 @@ import unittest
 
 
 SCRIPT = Path(__file__).with_name("check-formats.py").resolve()
+CONSUMERS = ("block_summary", "recent_transactions")
 
 
 class FormatChanges(unittest.TestCase):
@@ -38,6 +39,8 @@ class FormatChanges(unittest.TestCase):
         for files in self.formats["VECTORS"].values():
             for name in files:
                 (root / name.format(v=version)).write_bytes(b"fixture")
+        for name in CONSUMERS:
+            (root / f"view-{name}.json").write_bytes(b"view")
         (root / "postgres-shielded.zseg").write_bytes(b"shielded")
         sql = self.formats["MIGRATIONS"] / f"{version:04}_canonical.sql"
         sql.parent.mkdir(parents=True, exist_ok=True)
@@ -46,7 +49,7 @@ class FormatChanges(unittest.TestCase):
     def write_lock(self, versions):
         self.entries = {
             store: self.formats["fingerprint"](store, versions.get(store, 1))
-            for store in self.formats["VECTORS"]
+            for store in [*self.formats["VECTORS"], *(f"view:{name}" for name in CONSUMERS)]
         }
         self.lock.write_text(json.dumps(self.entries))
 
@@ -82,17 +85,51 @@ class FormatChanges(unittest.TestCase):
                 path.write_bytes(saved)
                 self.write_lock({})
 
+    def declare_rebuild(self, projection, upgrade="projection-rebuild"):
+        fragment = Path(".changes/unreleased/changed-123.yaml")
+        fragment.parent.mkdir(parents=True, exist_ok=True)
+        fragment.write_text(f"body: Rebuild {projection}.\ncustom:\n    Upgrade: {upgrade}\n")
+        subprocess.run(["git", "add", fragment], check=True)
+
+    def test_consumer_bump_requires_only_its_own_named_rebuild(self):
+        updated = self.formats["FIXTURES"] / "v2/view-block_summary.json"
+        updated.parent.mkdir()
+        updated.write_bytes(b"new schema")
+        self.write_lock({"view:block_summary": 2})
+        self.check("view:block_summary: declare projection-rebuild")
+        self.declare_rebuild("Explorer recent_transactions")
+        self.check("view:block_summary: declare projection-rebuild")
+        self.declare_rebuild("Explorer block_summary", upgrade="compatible")
+        self.check("view:block_summary: declare projection-rebuild")
+        self.declare_rebuild("Explorer block_summary")
+        self.check()
+        (self.formats["FIXTURES"] / "v1/view-block_summary.json").write_bytes(b"changed")
+        self.write_lock({"view:block_summary": 2})
+        self.check("view:block_summary: preserve")
+
+    def test_consumer_bump_does_not_cover_container_changes(self):
+        root = self.formats["FIXTURES"]
+        shutil.copytree(root / "v1", root / "v2")
+        self.declare_rebuild("Explorer block_summary")
+        for filename in ("views.json", "views-manifest.json"):
+            with self.subTest(filename=filename):
+                shared = root / "v1" / filename
+                shared.write_bytes(b"new container")
+                self.write_lock({"view:block_summary": 2})
+                self.check("views: format changed")
+                shared.write_bytes(b"fixture")
+                (root / "v2" / filename).write_bytes(b"new container")
+                self.write_lock({"views": 2})
+                self.check()
+
     def test_upgrade_preserves_old_vectors_and_names_the_rebuilt_projection(self):
         self.capture(2)
         versions = {"postgres": 2, "wallet": 2, "state-bundle": 2}
         self.write_lock(versions)
         self.check("wallet: declare projection-rebuild")
-        fragment = Path(".changes/unreleased/changed-123.yaml")
-        fragment.parent.mkdir(parents=True)
-        fragment.write_text("body: Rebuild Explorer.\ncustom:\n    Upgrade: projection-rebuild\n")
-        subprocess.run(["git", "add", fragment], check=True)
+        self.declare_rebuild("Explorer")
         self.check("wallet: declare projection-rebuild")
-        fragment.write_text("body: Rebuild the wallet.\ncustom:\n    Upgrade: projection-rebuild\n")
+        self.declare_rebuild("the wallet")
         self.check("state-bundle: declare the artifact rebuild")
         self.entries["state-bundle"]["upgrade"] = "rebuild"
         self.lock.write_text(json.dumps(self.entries))

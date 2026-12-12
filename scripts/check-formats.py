@@ -16,7 +16,7 @@ MIGRATIONS = Path("crates/zinder-postgres/migrations")
 VECTORS = {
     "canonical": ("canonical.json", "canonical.zst"),
     "wallet": ("wallet.json", "wallet.zst"),
-    "views": ("views.json", "views.zst"),
+    "views": ("views.json", "views-manifest.json", "views.zst"),
     "postgres": ("postgres.sql", "postgres-rows.sql"),
     "state-bundle": ("state-bundle.json",),
     "recovery-archive": ("recovery-archive.json",),
@@ -48,9 +48,13 @@ def regenerate():
 
 def fingerprint(store, version):
     versions = range(1, version + 1)
+    if store.startswith("view:"):
+        names = (f"view-{store.removeprefix('view:')}.json",)
+    else:
+        names = VECTORS[store]
     paths = [
         FIXTURES / f"v{v}" / name.format(v=v)
-        for v in versions for name in VECTORS[store]
+        for v in versions for name in names
     ]
     if store == "postgres":
         for v in versions:
@@ -82,9 +86,12 @@ def check_upgrade(store, old, new, base):
     # The Rust tests check the actual production registry and applied SQL ledger.
     if store in ("canonical", "postgres"):
         return
-    if store in ("views", "wallet"):
+    if store in ("views", "wallet") or store.startswith("view:"):
         changed = git("diff", "--name-only", "--diff-filter=AM", base, "--", ".changes/unreleased/*.yaml")
-        projection = r"\bwallet\b" if store == "wallet" else r"\b(explorer|materialized[- ]views?)\b"
+        if store == "views":
+            projection = r"\b(explorer|materialized[- ]views?)\b"
+        else:
+            projection = rf"\b{re.escape(store.removeprefix('view:'))}\b"
         for path in changed.splitlines():
             fragment = Path(path).read_text()
             if re.search(projection, fragment, re.I) and re.search(
@@ -103,10 +110,15 @@ def main():
     parser.add_argument("--write", action="store_true", help="regenerate vectors and SHA-256 pins")
     args = parser.parse_args()
     lock = json.loads(LOCK.read_text())
-    if lock.keys() != VECTORS.keys():
-        raise SystemExit(f"formats.lock: missing or unknown formats {lock.keys() ^ VECTORS.keys()}")
     if args.write:
         regenerate()
+    consumers = {
+        "view:" + path.stem.removeprefix("view-")
+        for path in (FIXTURES / "v1").glob("view-*.json")
+    }
+    formats = VECTORS.keys() | consumers
+    if lock.keys() != formats:
+        raise SystemExit(f"formats.lock: missing or unknown formats {lock.keys() ^ formats}")
     base = None
     if args.base and git("ls-tree", "--name-only", args.base, "--", str(LOCK)):
         base = json.loads(git("show", f"{args.base}:{LOCK}"))
@@ -126,7 +138,7 @@ def main():
                 f"{store}: DDL or golden fixture differs from formats.lock, "
                 "restore it or bump the version and register a migration or rebuild"
             )
-        if base:
+        if base and store in base:
             check_upgrade(store, base[store], expected, args.base)
         elif args.base and version != 1:
             raise SystemExit(f"{store}: the baseline must start at v1")

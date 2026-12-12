@@ -1,0 +1,18 @@
+{
+  "manifest:value_pool_flow_history": [
+    1,
+    "1790b89789649470dd60b73ced52d5ade8aade6e4eb19cf5deb71a39f8f7365c"
+  ],
+  "value_pool_flow_history": [
+    1,
+    "e2be95b529d7115dc3b5e1a69f189b9137eed89d4ebd822188935884914fa62f"
+  ],
+  "value_pool_flow_history_coverage": [
+    3,
+    "045409c7bfc34c190c74e49a5b692269b5dc1f70ec9509bb526d68da944465f9"
+  ],
+  "value_pool_flow_history_index": [
+    2,
+    "44652f34c1ef245f19d9f0bfdb807c652e70acdda9fad7c9b03d49263abc640c"
+  ]
+}
