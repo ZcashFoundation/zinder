@@ -11,9 +11,15 @@ use zinder_postgres::PostgresFeeCommitFence;
 
 use super::*;
 
+struct ResponseGate {
+    command: &'static [u8],
+    reached: oneshot::Sender<()>,
+    resume: Option<oneshot::Receiver<()>>,
+}
+
 pub(super) struct CommitProxy {
     address: std::net::SocketAddr,
-    intercept: Arc<Mutex<Option<oneshot::Sender<()>>>>,
+    intercept: Arc<Mutex<Option<ResponseGate>>>,
     relay: JoinHandle<io::Result<()>>,
 }
 
@@ -57,8 +63,25 @@ impl CommitProxy {
     }
 
     pub(super) fn withhold_next_commit_response(&self) -> oneshot::Receiver<()> {
-        let (seen_commit, received) = oneshot::channel();
-        *self.intercept.lock() = Some(seen_commit);
+        self.intercept_response(b"COMMIT\0", None)
+    }
+
+    pub(super) fn pause_empty_select(&self) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+        let (resume, wait) = oneshot::channel();
+        (self.intercept_response(b"SELECT 0\0", Some(wait)), resume)
+    }
+
+    fn intercept_response(
+        &self,
+        command: &'static [u8],
+        resume: Option<oneshot::Receiver<()>>,
+    ) -> oneshot::Receiver<()> {
+        let (reached, received) = oneshot::channel();
+        *self.intercept.lock() = Some(ResponseGate {
+            command,
+            reached,
+            resume,
+        });
         received
     }
 
@@ -82,7 +105,7 @@ impl Drop for CommitProxy {
 async fn relay_responses(
     mut upstream: tcp::OwnedReadHalf,
     mut client: tcp::OwnedWriteHalf,
-    intercept: &Mutex<Option<oneshot::Sender<()>>>,
+    intercept: &Mutex<Option<ResponseGate>>,
 ) -> io::Result<()> {
     loop {
         let tag = upstream.read_u8().await?;
@@ -90,11 +113,14 @@ async fn relay_responses(
         let payload_length = length.checked_sub(4).ok_or(io::ErrorKind::InvalidData)?;
         let mut payload = vec![0; usize::try_from(payload_length).map_err(io::Error::other)?];
         upstream.read_exact(&mut payload).await?;
-        if tag == b'C' && payload == b"COMMIT\0" {
-            let seen_commit = intercept.lock().take();
-            if let Some(seen_commit) = seen_commit {
-                let _ = seen_commit.send(());
-                return std::future::pending().await;
+        if tag == b'C' {
+            let gate = intercept.lock().take_if(|gate| gate.command == payload);
+            if let Some(gate) = gate {
+                let _ = gate.reached.send(());
+                let Some(resume) = gate.resume else {
+                    return std::future::pending().await;
+                };
+                let _ = resume.await;
             }
         }
         client.write_u8(tag).await?;
