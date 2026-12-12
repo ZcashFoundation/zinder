@@ -145,9 +145,9 @@ pub fn shielded_data(id: TransactionId) -> CompactTransactionData {
     let bytes = id.as_bytes();
     let field = |tag| crate::note_commitment_chain::note_commitment(tag, bytes, bytes[31]);
     let ciphertext = |tag| {
-        let mut data = [tag; 52];
-        data[..32].copy_from_slice(&bytes);
-        data
+        let mut encrypted_note = [tag; 52];
+        encrypted_note[..32].copy_from_slice(&bytes);
+        encrypted_note
     };
     let action = |pool: u8| CompactShieldedAction {
         nullifier: field(pool + 0x10),

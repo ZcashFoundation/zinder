@@ -107,13 +107,13 @@ fn shielded_block(
     let parent = synthetic_hash(height - 1, 1);
     let mut block = build_synthetic_block(height, salt, parent, true)?;
     let id = make_tx_id(height, salt);
-    let data = formats::shielded_data(id);
+    let shielded = formats::shielded_data(id);
     let block_id = BlockId::new(BlockHeight::new(height), synthetic_hash(height, salt));
     trees.append_block_commitments(
         block_id.height,
-        &[data.sapling_outputs[0].commitment],
-        &[data.orchard_actions[0].commitment],
-        &[data.ironwood_actions[0].commitment],
+        &[shielded.sapling_outputs[0].commitment],
+        &[shielded.orchard_actions[0].commitment],
+        &[shielded.ironwood_actions[0].commitment],
     )?;
     let time = block.compact_block.time();
     block.tip_metadata = trees.tip_metadata();
@@ -129,7 +129,7 @@ fn shielded_block(
         vec![CompactTransaction {
             index: 0,
             transaction_id: id,
-            data,
+            data: shielded,
         }],
         CompactChainMetadata {
             sapling_commitment_tree_size: block.tip_metadata.sapling_commitment_tree_size,
@@ -476,7 +476,7 @@ async fn golden_format_postgres_migrations_and_regtest_rows() -> Result<()> {
     let (client, connection) =
         tokio_postgres::connect(fresh.write_url.expose_secret(), NoTls).await?;
     let driver = tokio::spawn(connection);
-    let writer = seed_chain(&fresh).await?;
+    let writer = Box::pin(seed_chain(&fresh)).await?;
     seed_writer_state(&writer).await?;
     let epoch = writer.visible_epoch();
     // Releasing the lease withdraws tip certification from the mempool snapshot.

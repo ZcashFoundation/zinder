@@ -695,11 +695,10 @@ mod tests {
                 .ok_or_else(|| eyre::eyre!("canonical: missing compact block at {height:?}"))?;
             assert!(
                 expected.transactions().iter().any(|tx| {
-                    let data = &tx.data;
-                    !data.sapling_spends.is_empty()
-                        && !data.sapling_outputs.is_empty()
-                        && !data.orchard_actions.is_empty()
-                        && !data.ironwood_actions.is_empty()
+                    !tx.data.sapling_spends.is_empty()
+                        && !tx.data.sapling_outputs.is_empty()
+                        && !tx.data.orchard_actions.is_empty()
+                        && !tx.data.ironwood_actions.is_empty()
                 }),
                 "canonical: missing shielded compact fields at {height:?}"
             );
