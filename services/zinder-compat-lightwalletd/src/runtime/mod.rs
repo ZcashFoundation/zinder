@@ -276,7 +276,9 @@ async fn execute_wallet(
             replica_lag_threshold_chain_epochs: lightwalletd_config
                 .storage
                 .secondary_replica_lag_threshold_chain_epochs,
-            epoch_pin_retention: zinder_query::EpochPinRetention::default(),
+            // No lightwalletd response exposes an epoch, so only a running
+            // request reads by one again.
+            epoch_pin_retention: zinder_query::EpochPinRetention::default().request_scoped(),
             serving_pair_staleness_ceiling: lightwalletd_config
                 .storage
                 .serving_pair_staleness_ceiling,

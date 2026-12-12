@@ -100,7 +100,8 @@ pub(crate) const RELEASED_PAIR_READ_LIMIT: Duration = Duration::from_secs(30);
 /// replaced pair inside its retention window, or a released pair that a
 /// request still holds, so at most three replaced pairs are retained. While
 /// no slot is free, the publisher waits. A retained pair frees its slot when
-/// its window ends. A released pair that a request holds frees it at most one
+/// its window ends, or, with request-scoped retention, once no request holds
+/// its epoch. A released pair that a request holds frees it at most one
 /// page read after [`RELEASED_PAIR_READ_LIMIT`]. A publication therefore
 /// follows the previous one within about the window plus the read limit.
 const SECONDARY_GENERATION_COUNT: usize = 4;
@@ -7873,6 +7874,186 @@ mod tests {
         assert!(publisher.generation_wait.is_none());
 
         drop(last_published);
+        drop(slot);
+        drop(publisher);
+        primaries.shutdown().await
+    }
+
+    /// Publishes blocks while a request loop reads every published pair.
+    ///
+    /// Each of `blocks` blocks gets one refresh, while the loop captures the
+    /// current epoch with a hold and reads the tip header pinned to it.
+    /// Returns how many blocks the refresh right after their commit
+    /// published.
+    async fn publish_under_request_traffic(
+        retention: crate::EpochPinRetention,
+        blocks: usize,
+    ) -> Result<usize, Box<dyn std::error::Error>> {
+        let mut primaries = AdvancingPrimaries::start().await?;
+        let config = WalletServingPairConfig {
+            epoch_pin_retention: retention,
+            ..primaries.pair_config()?
+        };
+        let (mut publisher, slot) = bootstrap_test_publisher(
+            config,
+            pair_only_readiness(zinder_runtime::Readiness::default()),
+            &primaries.endpoint,
+            None,
+        )
+        .await?;
+        let query = WalletServingQuery::from_serving_pair_slot(slot.clone());
+        let stop = CancellationToken::new();
+        let requests = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let traffic = tokio::spawn({
+            let stop = stop.clone();
+            let requests = Arc::clone(&requests);
+            async move {
+                while !stop.is_cancelled() {
+                    let (tip, hold) = query.hold_visible_tip_block().await?;
+                    let header = query
+                        .block_header_by_selector(
+                            crate::BlockSelector::Height(tip.height),
+                            Some(tip.chain_epoch.id),
+                        )
+                        .await?;
+                    drop(hold);
+                    if header.chain_epoch.id != tip.chain_epoch.id {
+                        return Err(crate::QueryError::ChainEpochPinUnavailable {
+                            chain_epoch_id: tip.chain_epoch.id,
+                        });
+                    }
+                    requests.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                    tokio::task::yield_now().await;
+                }
+                Ok::<_, crate::QueryError>(())
+            }
+        });
+        // Two more requests finish only after one started on the pair
+        // published now, so every published pair is read by its epoch.
+        let read_by_a_request = || {
+            let seen = requests.load(std::sync::atomic::Ordering::Acquire);
+            let requests = Arc::clone(&requests);
+            tokio::time::timeout(Duration::from_secs(10), async move {
+                while requests.load(std::sync::atomic::Ordering::Acquire) < seen + 2 {
+                    tokio::task::yield_now().await;
+                }
+            })
+        };
+
+        read_by_a_request().await?;
+        let mut published_at_once = 0;
+        for _ in 0..blocks {
+            let fence = primaries.append_block()?;
+            publisher.refresh_once().await?;
+            if slot.capture_ephemeral().canonical_fence() == fence {
+                published_at_once += 1;
+            }
+            read_by_a_request().await?;
+        }
+        stop.cancel();
+        traffic.await??;
+
+        drop(slot);
+        drop(publisher);
+        primaries.shutdown().await?;
+        Ok(published_at_once)
+    }
+
+    /// Request-scoped retention publishes each block under traffic at once.
+    ///
+    /// The requests keep reading by the epochs they capture, and each block
+    /// is published on the refresh right after its commit, because a
+    /// replaced pair that no running request holds frees its generation.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_reader_under_continuous_request_traffic_publishes_each_block_at_once()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let recorder = PrometheusBuilder::new().build_recorder();
+        let rendered_metrics = recorder.handle();
+        let _recorder_guard = metrics::set_default_local_recorder(&recorder);
+        let blocks = 3 * SECONDARY_GENERATION_COUNT;
+        let published_at_once = publish_under_request_traffic(
+            crate::EpochPinRetention::default().request_scoped(),
+            blocks,
+        )
+        .await?;
+        assert_eq!(published_at_once, blocks);
+        assert_eq!(
+            generation_waits(&rendered_metrics.render(), "retention_window"),
+            0
+        );
+        Ok(())
+    }
+
+    /// The same traffic under window retention makes blocks wait.
+    ///
+    /// Every replaced pair stays for the whole window, so once the spare
+    /// slots fill, the next block is not published.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn continuous_request_traffic_waits_for_the_window_without_request_scope()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let recorder = PrometheusBuilder::new().build_recorder();
+        let rendered_metrics = recorder.handle();
+        let _recorder_guard = metrics::set_default_local_recorder(&recorder);
+        let published_at_once = publish_under_request_traffic(
+            crate::EpochPinRetention::default(),
+            SECONDARY_GENERATION_COUNT + 1,
+        )
+        .await?;
+        assert_eq!(published_at_once, SECONDARY_GENERATION_COUNT - 1);
+        assert!(generation_waits(&rendered_metrics.render(), "retention_window") > 0);
+        Ok(())
+    }
+
+    /// A held epoch answers its pins until its request ends.
+    ///
+    /// With request-scoped retention it answers however many blocks are
+    /// published. Once the request drops the hold, the next refresh releases
+    /// the pair and a pin on the epoch is refused with
+    /// `CHAIN_EPOCH_PIN_UNAVAILABLE`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_held_epoch_answers_pins_until_its_request_ends()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut primaries = AdvancingPrimaries::start().await?;
+        let config = WalletServingPairConfig {
+            epoch_pin_retention: crate::EpochPinRetention::default().request_scoped(),
+            ..primaries.pair_config()?
+        };
+        let (mut publisher, slot) = bootstrap_test_publisher(
+            config,
+            pair_only_readiness(zinder_runtime::Readiness::default()),
+            &primaries.endpoint,
+            None,
+        )
+        .await?;
+        let query = WalletServingQuery::from_serving_pair_slot(slot.clone());
+        let (tip, hold) = query.hold_visible_tip_block().await?;
+        let pinned_header = || {
+            query.block_header_by_selector(
+                crate::BlockSelector::Height(tip.height),
+                Some(tip.chain_epoch.id),
+            )
+        };
+
+        for _ in 1..SECONDARY_GENERATION_COUNT {
+            let fence = primaries.append_block()?;
+            publisher.refresh_once().await?;
+            assert_eq!(slot.capture_ephemeral().canonical_fence(), fence);
+            assert_eq!(pinned_header().await?.chain_epoch.id, tip.chain_epoch.id);
+        }
+        assert_eq!(slot.retained_pair_count(), 1);
+
+        drop(hold);
+        let fence = primaries.append_block()?;
+        publisher.refresh_once().await?;
+        assert_eq!(slot.capture_ephemeral().canonical_fence(), fence);
+        assert_eq!(slot.retained_pair_count(), 0);
+        assert!(matches!(
+            pinned_header().await,
+            Err(crate::QueryError::ChainEpochPinUnavailable { chain_epoch_id })
+                if chain_epoch_id == tip.chain_epoch.id
+        ));
+
+        drop(query);
         drop(slot);
         drop(publisher);
         primaries.shutdown().await
