@@ -21,14 +21,15 @@ use tonic::Status;
 use zinder_materialized_views::MaterializedViewRead;
 use zinder_materialized_views::{
     BLOCK_SUMMARY_COLUMN_FAMILY, BLOCK_SUMMARY_CONSUMER_NAME, BlockSummaryConsumer,
-    MaterializedViewStore,
+    MaterializedViewStore, RECENT_TRANSACTIONS_COLUMN_FAMILY, RECENT_TRANSACTIONS_CONSUMER_NAME,
+    RecentTransactionsConsumer,
 };
 
 use super::chain_epoch::epoch_block;
 use super::error::ExplorerError;
 use zinder_core::BlockHeight;
 use zinder_core::wire::encode_rpc_block_hash_hex;
-use zinder_proto::v1::explorer::{BlockSummaryRecord, ExplorerFreshness};
+use zinder_proto::v1::explorer::{BlockSummaryRecord, ExplorerFreshness, RecentTransactionEntry};
 use zinder_proto::v1::wallet::{
     self, ChainView, IndexedTip, MaterializedViewHealth, MaterializedViewStatus, UpstreamTip,
     block_selector, wallet_query_client::WalletQueryClient,
@@ -513,7 +514,33 @@ fn read_indexed_tip_at(
     height: u32,
 ) -> Result<Option<IndexedTip>, Status> {
     if !materialized_view_store.has_consumer(BLOCK_SUMMARY_CONSUMER_NAME) {
-        return Ok(None);
+        // A shared head above the wallet pin cannot prove the branch at the
+        // pin. The surviving recent-transactions view has one coinbase per block.
+        if !materialized_view_store.has_consumer(RECENT_TRANSACTIONS_CONSUMER_NAME) {
+            return Ok(None);
+        }
+        let Some(payload) = materialized_view_store
+            .get_consumer(
+                RECENT_TRANSACTIONS_COLUMN_FAMILY,
+                &RecentTransactionsConsumer::key_for_row(BlockHeight::new(height), 0),
+            )
+            .map_err(ExplorerError::from)?
+        else {
+            return Ok(None);
+        };
+        let row = RecentTransactionEntry::decode(payload.as_slice()).map_err(|error| {
+            ExplorerError::internal(format!("RecentTransactionEntry decode failed: {error}"))
+        })?;
+        if row.block_height != height || !row.is_coinbase {
+            return Ok(None);
+        }
+        return Ok(Some(IndexedTip {
+            tip: Some(wallet::BlockTip {
+                height,
+                hash: row.block_hash,
+            }),
+            block_time_unix_seconds: row.block_time_unix_seconds,
+        }));
     }
     let Some(payload) = materialized_view_store
         .get_consumer(

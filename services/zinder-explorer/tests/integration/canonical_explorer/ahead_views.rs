@@ -19,6 +19,11 @@ use tonic::transport::Server;
 use zinder_core::BlockHeight;
 use zinder_core::wire::encode_rpc_block_hash_hex;
 use zinder_explorer::{ExplorerQueryGrpcAdapter, ExplorerServerInfoSettings};
+use zinder_materialized_views::{
+    BLOCK_SUMMARY_SCHEMA, MaterializedViewStore, MaterializedViewStoreOptions,
+    RECENT_TRANSACTIONS_SCHEMA, TRANSPARENT_ADDRESS_DELTAS_SCHEMA,
+    TRANSPARENT_OUTPOINT_SPEND_SCHEMA,
+};
 use zinder_proto::capabilities::{
     EXPLORER_BLOCK_TRANSACTIONS_V2, EXPLORER_MIGRATION_OVERVIEW_V1,
     EXPLORER_TRANSPARENT_ADDRESS_ACTIVITY_V3,
@@ -31,6 +36,7 @@ use zinder_proto::v1::explorer::{
 use zinder_proto::v1::wallet::{
     AddressLookup, BlockTip, address_lookup, wallet_query_server::WalletQueryServer,
 };
+use zinder_store::RocksDbResourceBudget;
 use zinder_testkit::sample_regtest_upgrade_activations;
 
 use super::super::mempool_pagination::ScriptedWalletQuery;
@@ -120,6 +126,86 @@ async fn views_ahead_of_a_trailing_wallet_tip_serve_only_fenced_methods() -> Res
         BlockHeight::new(2),
         "no request catches the canonical secondary up"
     );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn block_summary_repair_checks_a_wallet_pin_below_the_shared_head() -> Result<()> {
+    let activations = sample_regtest_upgrade_activations();
+    let dir = TempDir::new()?;
+    let (_primary, baseline) =
+        publish_baseline_store(&dir.path().join("canonical"), dir.path(), &activations)?;
+    let script_hash =
+        zinder_core::TransparentLockHash::of_script_pub_key(&baseline.tx_b1_script).as_bytes();
+    let path = dir.path().join("partial");
+    let options = MaterializedViewStoreOptions {
+        consumers: &[
+            RECENT_TRANSACTIONS_SCHEMA,
+            TRANSPARENT_ADDRESS_DELTAS_SCHEMA,
+            TRANSPARENT_OUTPOINT_SPEND_SCHEMA,
+        ],
+        rocksdb_resource_budget: RocksDbResourceBudget::for_local_tests(),
+        ..Default::default()
+    };
+    super::build_tailer(
+        baseline.tail_canonical,
+        MaterializedViewStore::open(&path, options)?,
+        Arc::new(activations),
+        super::TEST_REORG_WINDOW,
+    )
+    .catch_up()?;
+    let _writer = MaterializedViewStore::repair_explorer_views(&path, options)?;
+    let reader = MaterializedViewStore::open_explorer_views_secondary(
+        &path,
+        dir.path().join("reader"),
+        options,
+    )?;
+    assert!(!reader.has_consumer(BLOCK_SUMMARY_SCHEMA.name));
+    assert_eq!(
+        reader.replay_head()?.map(|tip| tip.height),
+        Some(BlockHeight::new(2))
+    );
+
+    for (byte, same_branch) in [(0x11, true), (0x99, false)] {
+        let pin = BlockTip {
+            height: 1,
+            hash: encode_rpc_block_hash_hex(zinder_core::BlockHash::from_bytes([byte; 32])),
+        };
+        let wallet = spawn_scripted_wallet(
+            ScriptedWalletQuery::three_page_snapshot(Vec::new(), Vec::new(), Vec::new())
+                .reporting_tip(pin.clone()),
+        )
+        .await?;
+        let adapter = ExplorerQueryGrpcAdapter::new(ExplorerServerInfoSettings {
+            network: zinder_core::Network::ZcashRegtest,
+        })
+        .with_materialized_view_store(reader.clone())
+        .with_wallet_query_endpoint(format!("http://{}", wallet.addr));
+        let (explorer, mut client) = spawn_explorer_server(adapter).await?;
+        let result = client
+            .transparent_address_deltas(deltas_through_block_three(script_hash))
+            .await;
+        explorer.shutdown().await?;
+        wallet.shutdown().await?;
+        if !same_branch {
+            assert_eq!(
+                result.err().map(|status| status.code()),
+                Some(Code::Unavailable)
+            );
+            continue;
+        }
+        let deltas = result?.into_inner();
+        assert!(!deltas.entries.is_empty(), "block 1 pays the script");
+        assert!(deltas.entries.iter().all(|entry| entry.block_height == 1));
+        assert_eq!(
+            deltas
+                .freshness
+                .and_then(|freshness| freshness.chain_view)
+                .and_then(|view| view.indexed_tip)
+                .and_then(|indexed| indexed.tip),
+            Some(pin)
+        );
+    }
     Ok(())
 }
 
