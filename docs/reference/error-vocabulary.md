@@ -140,7 +140,7 @@ with a `type` and `subject`.
 | `SCHEMA_MISMATCH` | The store's schema does not match the running binary. |
 | `SCHEMA_TOO_NEW` | A newer Zinder wrote the store. Rolling back is unsafe. |
 | `MIGRATION_REQUIRED` | The binary has a complete sequence of steps from the installed canonical schema to its target. Stop the RocksDB writer and run `zinder migrate apply` before restarting. |
-| `REBUILD_REQUIRED` | The store lacks a valid header, its identity differs, no complete canonical migration path exists, or the derived store is obsolete. Rebuild the affected store on a fresh path. All pre-1.0 stores require a rebuild. |
+| `REBUILD_REQUIRED` | The store lacks a valid header, its identity differs, no complete canonical migration path exists, or the derived store is obsolete. Rebuild incompatible canonical stores on a fresh path. The projector and materializer rebuild refused wallet and view containers beside their original directories. All pre-1.0 stores require a rebuild. |
 | `STORE_NEWER_THAN_BINARY` | The store's compatibility floor exceeds the binary's schema. Start a binary that supports the floor. |
 | `MIGRATION_IN_PROGRESS` | A migration journal is present. Wait for the migration owner to finish or abort it before reopening the store. |
 | `REORG_WINDOW_EXCEEDED` | A reorg went deeper than the reorg window, and the writer is parked until an operator reconciles it. Native query also sends it as the last item of open `ChainEvents` and `MempoolEvents` streams. Metadata: `readiness_cause`, `replacement_depth_blocks`, `reorg_window_blocks`, and `covered_depth_blocks` when known. |

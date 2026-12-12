@@ -425,9 +425,16 @@ async fn wait_for_store_admission(
         }
         let wallet_path = wallet_path.clone();
         let network = plan.network;
-        wait_for_store_ready(cancel, ops, move || {
-            Ok(RocksDbWalletSecondary::primary_is_ready(&wallet_path, network)? || !require_ready)
-        })
+        wait_for_store_ready(
+            cancel,
+            ops,
+            move || match RocksDbWalletSecondary::primary_is_ready(&wallet_path, network) {
+                Err(RocksDbWalletError::Header(
+                    zinder_store::StoreAdmissionError::RebuildRequired,
+                )) if !require_ready => Ok(true),
+                outcome => Ok(outcome? || !require_ready),
+            },
+        )
         .await?;
     }
     Ok(())

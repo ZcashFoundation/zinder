@@ -410,7 +410,9 @@ impl RocksDbWalletBuildStore {
             writer_generation: 0,
             build_state: WalletProjectionBuildState::Building(plan),
         };
-        write_control_sync(&bounded_open, &control)?;
+        let mut initial = WriteBatch::default();
+        WALLET_HEADER.initialize(&mut initial);
+        write_control_sync(&bounded_open, &control, initial)?;
         drop(bounded_open);
         crash_point("wallet_projection.build_store.before_wallet_path_rename");
         fs::rename(&initialization_path, path).map_err(|source| {
@@ -438,7 +440,8 @@ impl RocksDbWalletBuildStore {
         resource_budget: RocksDbResourceBudget,
     ) -> Result<Self, RocksDbWalletError> {
         validate_resource_budget(resource_budget)?;
-        let path = path.as_ref();
+        let selected = active_wallet_path(path.as_ref())?;
+        let path = selected.as_path();
         let store_path =
             fs::canonicalize(path).map_err(|source| RocksDbWalletError::PathUnavailable {
                 path: path.to_path_buf(),
@@ -774,7 +777,8 @@ impl RocksDbWalletStore {
         resource_budget: RocksDbResourceBudget,
     ) -> Result<RocksDbWalletFollowingStore, RocksDbWalletError> {
         validate_resource_budget(resource_budget)?;
-        let path = path.as_ref();
+        let selected = active_wallet_path(path.as_ref())?;
+        let path = selected.as_path();
         let store_path =
             fs::canonicalize(path).map_err(|source| RocksDbWalletError::PathUnavailable {
                 path: path.to_path_buf(),
@@ -1542,7 +1546,11 @@ impl RocksDbWalletFollowingStore {
         }
         let mut next_control = self.store.control.clone();
         next_control.supported_reorg_depth = supported_reorg_depth;
-        write_control_sync(&self.store.bounded_open, &next_control)?;
+        write_control_sync(
+            &self.store.bounded_open,
+            &next_control,
+            WriteBatch::default(),
+        )?;
         if decode_only_control(&self.store.bounded_open)? != next_control {
             return Err(RocksDbWalletError::AdmissionChanged {
                 reason: "wallet supported reorg depth readback differs from the raised control",
@@ -1912,6 +1920,15 @@ fn create_fresh_directory(path: &Path) -> Result<(), RocksDbWalletError> {
     }
 }
 
+pub(crate) fn active_wallet_path(root: &Path) -> Result<std::path::PathBuf, RocksDbWalletError> {
+    zinder_store::DerivedStoreRebuild::active_path(root).map_err(|source| {
+        RocksDbWalletError::PathUnavailable {
+            path: root.to_owned(),
+            source,
+        }
+    })
+}
+
 pub(crate) fn required_column_family_names() -> Vec<String> {
     std::iter::once(DEFAULT_COLUMN_FAMILY_NAME)
         .chain(WALLET_DATA_COLUMN_FAMILIES.map(|(name, _)| name))
@@ -2063,12 +2080,9 @@ pub(crate) fn decode_only_control(
 fn write_control_sync(
     bounded_open: &BoundedRocksDbOpen,
     control: &WalletStoreControlRecord,
+    mut batch: WriteBatch,
 ) -> Result<(), RocksDbWalletError> {
     let encoded = control.encode()?;
-    let mut batch = WriteBatch::default();
-    if matches!(control.build_state, WalletProjectionBuildState::Building(_)) {
-        WALLET_HEADER.initialize(&mut batch);
-    }
     batch.put(WALLET_STORE_CONTROL_KEY, encoded);
     let mut write_options = WriteOptions::default();
     write_options.set_sync(true);
@@ -4499,6 +4513,41 @@ mod tests {
             }
         }
         refresh_prepared_evidence(prepared, evidence)?;
+        Ok(())
+    }
+
+    #[test]
+    fn rewriting_building_control_preserves_an_admitted_newer_header()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temporary = TempDir::new()?;
+        let path = temporary.path().join("wallet");
+        let budget = RocksDbResourceBudget::for_local_tests();
+        drop(fresh_builder(
+            &path,
+            Network::ZcashRegtest,
+            source_position(),
+            0,
+            budget,
+        )?);
+        let opened = open_bounded_rocksdb(
+            RocksDbOpenRole::ExistingPrimary { path: &path },
+            budget,
+            wallet_column_family_descriptors,
+        )?;
+        let mut upgrade = WriteBatch::default();
+        zinder_store::StoreHeader {
+            schema_version: 2,
+            ..WALLET_HEADER
+        }
+        .initialize(&mut upgrade);
+        opened.db.write(&upgrade)?;
+        let control = admit_control(&opened)?;
+        assert!(matches!(
+            control.build_state,
+            WalletProjectionBuildState::Building(_)
+        ));
+        write_control_sync(&opened, &control, WriteBatch::default())?;
+        assert_eq!(admit_header(&opened.db)?, 2);
         Ok(())
     }
 

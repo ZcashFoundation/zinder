@@ -78,7 +78,8 @@ impl RocksDbWalletSecondary {
         primary_path: impl AsRef<Path>,
         expected_network: Network,
     ) -> Result<bool, RocksDbWalletError> {
-        let path = primary_path.as_ref();
+        let selected = crate::store::active_wallet_path(primary_path.as_ref())?;
+        let path = selected.as_path();
         if !primary_current_exists(path)? {
             return Ok(false);
         }
@@ -102,12 +103,12 @@ impl RocksDbWalletSecondary {
         resources
             .validate()
             .map_err(|reason| RocksDbWalletError::InvalidResourceBudget { reason })?;
-        let primary_path = fs::canonicalize(primary_path.as_ref()).map_err(|source| {
-            RocksDbWalletError::PathUnavailable {
+        let selected = crate::store::active_wallet_path(primary_path.as_ref())?;
+        let primary_path =
+            fs::canonicalize(selected).map_err(|source| RocksDbWalletError::PathUnavailable {
                 path: primary_path.as_ref().to_path_buf(),
                 source,
-            }
-        })?;
+            })?;
         let secondary_path = secondary_path.as_ref();
         if secondary_path == primary_path.as_path() {
             return Err(RocksDbWalletError::AdmissionChanged {

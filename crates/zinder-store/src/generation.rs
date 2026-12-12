@@ -15,6 +15,8 @@ pub(crate) struct ActiveSet {
     pub(crate) current: u64,
     pub(crate) retained: Vec<u64>,
     pub(crate) migration: Option<Migration>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    rebuild: Option<u64>,
 }
 
 #[derive(Clone, Copy, Deserialize, Eq, PartialEq, Serialize)]
@@ -66,6 +68,12 @@ impl ActiveSet {
         };
         let set: Self = serde_json::from_slice(&bytes)?;
         if set.retained.contains(&set.current)
+            || set.rebuild.is_some_and(|id| {
+                id == 0
+                    || id == set.current
+                    || set.retained.contains(&id)
+                    || set.migration.is_some()
+            })
             || set.migration.is_some_and(|job| {
                 job.target == 0 || job.target == set.current || set.retained.contains(&job.target)
             })
@@ -97,5 +105,103 @@ impl ActiveSet {
         self.current = id;
         self.migration = None;
         self.persist(root)
+    }
+}
+
+/// Exclusive staging area for rebuilding a wallet or view container from canonical history.
+///
+/// Readers keep resolving the original generation until its owner has verified
+/// READY and called [`Self::publish`]. A restart can reuse the staging path.
+pub struct DerivedStoreRebuild {
+    root: PathBuf,
+    staging: PathBuf,
+    selected: ActiveSet,
+    _lock: File,
+}
+
+impl DerivedStoreRebuild {
+    /// Resolves the selected generation without creating any files.
+    pub fn active_path(root: &Path) -> io::Result<PathBuf> {
+        let set = ActiveSet::read(root)?;
+        if set.migration.is_some() {
+            return Err(io::Error::other(
+                "canonical migration pending on derived path",
+            ));
+        }
+        path(root, set.current)
+    }
+
+    /// Reserves a sibling only if the generation refused by admission is still selected.
+    pub fn begin(root: &Path, refused: &Path) -> io::Result<Self> {
+        let lock = File::open(refused)?;
+        lock.try_lock().map_err(io::Error::from)?;
+        let mut selected = ActiveSet::read(root)?;
+        if path(root, selected.current)? != refused || selected.migration.is_some() {
+            return Err(io::Error::other(
+                "derived generation changed during admission",
+            ));
+        }
+        let id = if let Some(id) = selected.rebuild {
+            id
+        } else {
+            let id = new_id(root)?;
+            selected.rebuild = Some(id);
+            selected.persist(root)?;
+            id
+        };
+        Ok(Self {
+            root: root.to_owned(),
+            staging: path(root, id)?,
+            selected,
+            _lock: lock,
+        })
+    }
+
+    /// Physical path for reconstruction. It can contain an interrupted build.
+    #[must_use]
+    pub fn staging_path(&self) -> &Path {
+        &self.staging
+    }
+
+    /// Switches readers to the new generation after the writer has durably published READY.
+    pub fn publish(mut self) -> io::Result<()> {
+        if !self.staging.join("CURRENT").is_file() || ActiveSet::read(&self.root)? != self.selected
+        {
+            return Err(io::Error::other("derived generation is missing or changed"));
+        }
+        let id = self
+            .selected
+            .rebuild
+            .take()
+            .ok_or_else(|| io::Error::other("no rebuild pending"))?;
+        File::open(&self.staging)?.sync_all()?;
+        self.selected.publish(&self.root, id)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn derived_cutover_keeps_one_staging_path_and_fences_competing_writers() -> io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().join("wallet");
+        fs::create_dir(&root)?;
+        fs::write(root.join("CURRENT"), "old")?;
+        let pending = DerivedStoreRebuild::begin(&root, &root)?;
+        let staging = pending.staging_path().to_owned();
+        assert!(DerivedStoreRebuild::begin(&root, &root).is_err());
+        assert!(pending.publish().is_err());
+        let resumed = DerivedStoreRebuild::begin(&root, &root)?;
+        assert_eq!(resumed.staging_path(), staging);
+        fs::create_dir(&staging)?;
+        fs::write(staging.join("CURRENT"), "ready")?;
+        assert_eq!(DerivedStoreRebuild::active_path(&root)?, root);
+        resumed.publish()?;
+        assert_eq!(DerivedStoreRebuild::active_path(&root)?, staging);
+        assert!(DerivedStoreRebuild::begin(&root, &root).is_err());
+        assert_eq!(fs::read(root.join("CURRENT"))?, b"old");
+        Ok(())
     }
 }

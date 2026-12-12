@@ -13,6 +13,7 @@ mod event_stream;
 mod event_stream_wire;
 mod format;
 mod generation;
+pub use generation::DerivedStoreRebuild;
 mod kv;
 mod mempool_event;
 mod mempool_event_store;

@@ -353,8 +353,10 @@ accumulator. The UTXO set commitment uses the same expansion over its own
 element encoding and personalization.
 [ADR-0017](../adrs/0017-transparent-wallet-queries.md) records the choice and
 its security limits. A store written under another accumulator version carries
-another schema version. The projector refuses to open it, and the wallet must
-be rebuilt.
+another schema version. When the wallet returns `REBUILD_REQUIRED`, the
+projector builds from canonical history in a sibling directory. It validates
+the new store, opens it for following, and then atomically switches the wallet
+pointer. Rewriting the control record never lowers an admitted schema version.
 
 The row digest and the UTXO set commitment are sums of per-row hashes, so they
 do not depend on the order rows are hashed in. Construction also scans the
@@ -623,6 +625,16 @@ that pointer. The previous generation remains until `zinder migrate prune`.
 Only a contiguous chain of registered adjacent steps permits a migration.
 A gap requires a rebuild. The baseline has an empty RocksDB registry.
 
+The wallet and the materialized-view container each have a separate
+`<path>.active` pointer. On `REBUILD_REQUIRED`, the writer reserves the
+staging name under an exclusive lock and persists it across restarts. A
+projector discards an unpublished BUILDING wallet before repeating the
+build. A materializer resumes view replay at its durable cursor. Readers
+resolve only the selected directory. A pending migration or a compatibility
+floor above the running version blocks the open without starting a rebuild.
+The previous directory remains available after publication. Canonical
+`migrate prune` leaves derived stores alone.
+
 For a matching identity, the binary's schema `B` must fall within the
 inclusive range `compat_floor <= B <= schema_version`. For example, a
 schema 1 binary can open a schema 2 store while the floor remains 1.
@@ -631,7 +643,7 @@ Opening that store leaves its header at schema 2.
 | Refusal | Operator action |
 | --- | --- |
 | `MIGRATION_IN_PROGRESS` | Wait for the migration owner to finish or abort the migration. |
-| `REBUILD_REQUIRED` | Rebuild a pre-1.0 store, a store with a missing or invalid header, a store with the wrong identity, or an obsolete derived store on a fresh path. |
+| `REBUILD_REQUIRED` | Rebuild an incompatible canonical store on a fresh path. The projector and materializer stage replacements for incompatible derived stores. |
 | `STORE_NEWER_THAN_BINARY` | Use a binary that meets the compatibility floor. |
 | `MIGRATION_REQUIRED` | Migrate the older canonical store before starting the newer binary. |
 

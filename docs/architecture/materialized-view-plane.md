@@ -29,14 +29,14 @@ Views are optional and rebuildable. A view failure never changes canonical or wa
 The materializer works in this order:
 
 1. It waits until the canonical store is published, then opens its own canonical secondary and the view store as a primary. It refuses a canonical store whose history does not start at height 1.
-2. It admits the view store only if the recorded consumers match the bundled set exactly (see [Schema versions](#schema-versions)), and reports ready once the store is admitted.
+2. It admits the view store only if the recorded consumers match the bundled set exactly (see [Schema versions](#schema-versions)), and reports ready on admission for a fresh or compatible store. A replacement container must first replay through the canonical tip.
 3. It asks the canonical writer for its phase through `IngestControl.WriterStatus` every second. View work runs only while the writer reports `FOLLOWING_TIP`, memory permits, and the volume holds `materializer.min_free_bytes`, and pauses while the writer constructs, catches up, or cannot be reached. Cursor seeding, block replay, the reorg-incident replay, the backfills, and the ranking build all obey this gate. Replay checks it between event pages, after it reads a batch's blocks, and again under the view write lock before every write; the ranking build checks it under the same lock before each step's write, and cursor seeding runs once at startup, after the gate first admits view work. Undo-index pruning is exempt, because it only deletes undo below the reorg window.
 4. It replays committed blocks into every view and then follows new blocks.
 5. Once the newest block the views applied is the canonical tip, by height and hash, it runs the historical backfills for the conventional-fee distribution and the transaction-component summary.
 
 The view store is a separate RocksDB instance at `<storage.path>/materialized-views`, on the canonical volume. The materializer pauses while that volume has less free space than `materializer.min_free_bytes`, as [What it needs](explorer-plane.md#what-it-needs) describes, and also slows or pauses under memory pressure.
 
-`zinder-explorer` reads the store as a RocksDB secondary. A secondary validates the store after every catch-up and never writes. The Explorer never waits for view work to serve and attaches the store once the materializer has recorded its manifest. Its view catch-up runs apart from its canonical one, and a failed view catch-up withdraws the views until the next one succeeds without making the Explorer unready.
+`zinder-explorer` reads the store as a RocksDB secondary. A secondary validates the store after every catch-up and never writes. The Explorer serves canonical methods during view construction. It attaches a fresh store after manifest publication and a replacement after cutover. Its view catch-up runs apart from its canonical one, and a failed view catch-up withdraws the views until the next one succeeds without making the Explorer unready.
 
 ## Consumer contract
 
@@ -126,9 +126,9 @@ A fresh store records its complete manifest at creation. Every later open, prima
 - A store that records only part of the bundled set fails with `ExplorerViewManifestRequiresFreshStore`.
 - A consumer version difference fails with a schema mismatch.
 
-No service deletes or migrates a view store. After a release that adds, removes, or changes a view, rebuild the views on a fresh path; [Add the Explorer](../runbooks/deploying-on-a-vm.md#add-the-explorer) gives the procedure.
+When the **container** returns `REBUILD_REQUIRED`, the materializer opens a sibling and replays canonical history. It syncs the WAL and publishes the new generation when replay reaches the visible tip by height and hash. Historical backfills keep their separate coverage gates. The `materialized_view_event_coverage_gap` warning identifies reorg incidents and mempool event counts that cannot be reconstructed before retained history. The old directory remains intact. A consumer manifest mismatch alone does not authorize replacing the whole container. See [Add the Explorer](../runbooks/deploying-on-a-vm.md#add-the-explorer) for manual recovery.
 
-Any change to a consumer's keys or payloads, including an added field, raises that consumer's version, so the views rebuild on a fresh path and neither the materializer nor the Explorer reads rows it would misread. A change to shared metadata, the cursor encoding, or the transition record raises the container format.
+Any change to a consumer's keys or payloads, including an added field, raises that consumer's version. The release must provide a rebuild for the affected view before readers use those rows. A change to shared metadata, the cursor encoding, or the transition record raises the container format.
 
 ## Adding a consumer
 

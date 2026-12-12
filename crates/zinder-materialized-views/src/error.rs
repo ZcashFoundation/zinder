@@ -80,6 +80,10 @@ pub enum MaterializedViewStoreError {
     #[error(transparent)]
     Header(#[from] zinder_store::StoreAdmissionError),
 
+    /// The selected view generation is missing, invalid, or locked by another writer.
+    #[error("materialized-view generation unavailable: {0}")]
+    Generation(#[source] std::io::Error),
+
     /// Store options would reopen an unbounded `RocksDB` resource path.
     #[error("invalid materialized-view store options: {reason}")]
     InvalidOptions {
@@ -314,7 +318,8 @@ impl MaterializedViewStoreError {
     #[must_use]
     pub const fn may_heal_on_retry(&self) -> bool {
         match self {
-            Self::Open { .. }
+            Self::Generation(_)
+            | Self::Open { .. }
             | Self::Operation { .. }
             | Self::ConsumerOperation { .. }
             | Self::Checkpoint { .. }

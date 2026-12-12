@@ -254,6 +254,11 @@ fn existing_column_family_descriptors(
         .collect()
 }
 
+fn active_view_path(root: &Path) -> Result<PathBuf, MaterializedViewStoreError> {
+    zinder_store::DerivedStoreRebuild::active_path(root)
+        .map_err(MaterializedViewStoreError::Generation)
+}
+
 /// Lists the column families already present at `path`, or an empty list when
 /// the path holds no `RocksDB` store yet.
 ///
@@ -1403,8 +1408,9 @@ impl MaterializedViewStore {
     /// store. Rejects a store whose format version differs from this binary or
     /// whose manifest records a consumer this release does not bundle.
     pub fn exists_at_path(path: impl AsRef<Path>) -> Result<bool, MaterializedViewStoreError> {
+        let selected = active_view_path(path.as_ref())?;
         let Some(probed) = Self::probe_existing_store_at_path(
-            path.as_ref(),
+            &selected,
             RocksDbResourceBudget::read_only_probe_defaults(),
         )?
         else {
@@ -1424,8 +1430,10 @@ impl MaterializedViewStore {
             .validate()
             .map_err(|reason| MaterializedViewStoreError::InvalidOptions { reason })?;
         validate_consumer_declarations(options.consumers)?;
-        let probed = Self::probe_existing_store_at_path(path, options.rocksdb_resource_budget)?;
-        Self::open_primary_after_probe(path, options, manifest_admission, probed)
+        let selected = active_view_path(path)?;
+        let probed =
+            Self::probe_existing_store_at_path(&selected, options.rocksdb_resource_budget)?;
+        Self::open_primary_after_probe(&selected, options, manifest_admission, probed)
     }
 
     /// Opens a primary given an unlocked probe of `path`.
@@ -1573,6 +1581,8 @@ impl MaterializedViewStore {
             .validate()
             .map_err(|reason| MaterializedViewStoreError::InvalidOptions { reason })?;
         validate_consumer_declarations(options.consumers)?;
+        let selected = active_view_path(primary_path)?;
+        let primary_path = selected.as_path();
         let existing_column_families = existing_column_family_names(primary_path)?;
         let bounded_open = open_bounded_rocksdb(
             RocksDbOpenRole::Secondary {

@@ -7,10 +7,6 @@
 
 use std::{
     num::{NonZeroU32, NonZeroU64},
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
     time::Duration,
 };
 
@@ -73,7 +69,7 @@ pub(crate) const fn nonzero_u32(candidate: u32) -> NonZeroU32 {
 #[derive(Clone, Debug)]
 pub struct ViewBackfillGate {
     readiness: ComposedReadiness,
-    materialized_views_caught_up: Arc<AtomicBool>,
+    materialized_views_caught_up: tokio::sync::watch::Sender<bool>,
 }
 
 impl ViewBackfillGate {
@@ -84,7 +80,7 @@ impl ViewBackfillGate {
         metrics::gauge!("zinder_materialized_view_replay_caught_up").set(0.0);
         Self {
             readiness,
-            materialized_views_caught_up: Arc::new(AtomicBool::new(false)),
+            materialized_views_caught_up: tokio::sync::watch::Sender::new(false),
         }
     }
 
@@ -96,9 +92,7 @@ impl ViewBackfillGate {
 
     /// Publishes whether materialized-view replay has materialized the canonical tip.
     pub fn set_materialized_views_caught_up(&self, caught_up: bool) {
-        let was_caught_up = self
-            .materialized_views_caught_up
-            .swap(caught_up, Ordering::AcqRel);
+        let was_caught_up = self.materialized_views_caught_up.send_replace(caught_up);
         metrics::gauge!("zinder_materialized_view_replay_caught_up").set(if caught_up {
             1.0
         } else {
@@ -123,11 +117,16 @@ impl ViewBackfillGate {
         }
     }
 
+    pub(crate) async fn wait_for_replay(&self) {
+        let mut replay = self.materialized_views_caught_up.subscribe();
+        let _ = replay.wait_for(|caught_up| *caught_up).await;
+    }
+
     /// Returns whether view backfills may take a batch now.
     #[must_use]
     pub fn is_open(&self) -> bool {
         self.readiness.runtime_readiness().phase() == Some(IngestPhase::FollowingTip)
-            && self.materialized_views_caught_up.load(Ordering::Acquire)
+            && *self.materialized_views_caught_up.borrow()
     }
 
     pub(crate) fn record_open_metric(&self) -> bool {

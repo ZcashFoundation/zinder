@@ -33,8 +33,8 @@ use zinder_runtime::{
 use zinder_store::{
     CanonicalActivationSchedule, CanonicalEventCursor, CanonicalEventFence,
     CanonicalEventHistoryRequest, CanonicalReorgPolicy, CanonicalRetainedEvent,
-    CanonicalStoreError, CanonicalStoreReadyEvidence, RocksDbCanonicalSecondary,
-    SharedSecondaryResources,
+    CanonicalStoreError, CanonicalStoreReadyEvidence, DerivedStoreRebuild,
+    RocksDbCanonicalSecondary, SharedSecondaryResources,
 };
 use zinder_wallet_projection::{WalletCanonicalSourceIdentity, WalletProjectionSourcePosition};
 use zinder_wallet_rocksdb::{
@@ -339,18 +339,13 @@ async fn project_wallet(
     // Admission needs the wallet cursor to choose a fence. Only the phase
     // performing the current operation owns its failure.
     let admission = active_phase.replace(StartupPhase::RecoverState.start());
-    let resumable_wallet = open_resumable_wallet(config, canonical.reorg_policy())?;
+    let startup = prepare_wallet(config, canonical.reorg_policy())?;
     let recovery = std::mem::replace(active_phase, admission);
-    let resumable_source = resumable_wallet
-        .as_ref()
-        .map(|wallet| WalletCanonicalSourceIdentity::from_ready_evidence(wallet.ready_evidence()));
+    let resumable_source = startup.source();
     let mut startup_readiness = resumable_source.map_or_else(
         || FollowingReadiness::new(readiness),
-        |wallet_source| {
-            FollowingReadiness::for_wallet(
-                readiness,
-                wallet_source.source_position().tip.height.value(),
-            )
+        |source| {
+            FollowingReadiness::for_wallet(readiness, source.source_position().tip.height.value())
         },
     );
     // Following authenticates every event past a resumed wallet against the
@@ -372,7 +367,7 @@ async fn project_wallet(
     let canonical = canonical.take()?;
     complete_pending_phase(active_phase);
     *active_phase = recovery;
-    let (canonical, wallet) = if let Some(wallet) = resumable_wallet {
+    let (canonical, wallet) = if let Some(wallet) = startup.resume {
         (canonical, wallet)
     } else {
         let canonical_ready = writer_fence.secondary();
@@ -381,11 +376,16 @@ async fn project_wallet(
             None,
             Some(canonical_ready.visible_tip.height.value()),
         ));
-        let Some(built) = construct_wallet(config, canonical, &cancel).await? else {
+        let Some(built) = construct_wallet(&startup.build_config, canonical, &cancel).await? else {
             return Ok(());
         };
         built
     };
+    if let Some(rebuild) = startup.rebuild {
+        rebuild
+            .publish()
+            .map_err(|source| wallet_path_error(config, source))?;
+    }
     complete_pending_phase(active_phase);
     let control = ProjectorControlTasks::start(&config.projector_control, &cancel).await?;
     run_continuous_wallet_following(
@@ -877,6 +877,55 @@ fn state_bundle_status(error: &StateBundleError) -> tonic::Status {
         "state-bundle capture refused"
     );
     tonic::Status::failed_precondition(error.to_string())
+}
+
+struct WalletStartup {
+    build_config: ProjectorConfig,
+    resume: Option<RocksDbWalletFollowingStore>,
+    rebuild: Option<DerivedStoreRebuild>,
+}
+
+impl WalletStartup {
+    fn source(&self) -> Option<WalletCanonicalSourceIdentity> {
+        self.resume.as_ref().map(|wallet| {
+            WalletCanonicalSourceIdentity::from_ready_evidence(wallet.ready_evidence())
+        })
+    }
+}
+
+fn wallet_path_error(config: &ProjectorConfig, source: std::io::Error) -> RocksDbWalletError {
+    RocksDbWalletError::PathUnavailable {
+        path: config.wallet_path.clone(),
+        source,
+    }
+}
+
+fn prepare_wallet(
+    config: &ProjectorConfig,
+    policy: CanonicalReorgPolicy,
+) -> Result<WalletStartup, ProjectorError> {
+    let root = &config.wallet_path;
+    let mut build_config = config.clone();
+    build_config.wallet_path = DerivedStoreRebuild::active_path(root)
+        .map_err(|source| wallet_path_error(config, source))?;
+    let (resume, rebuild) = match open_resumable_wallet(&build_config, policy) {
+        Err(ProjectorError::WalletStore(RocksDbWalletError::Header(
+            zinder_store::StoreAdmissionError::RebuildRequired,
+        ))) => {
+            let rebuild = DerivedStoreRebuild::begin(root, &build_config.wallet_path)
+                .map_err(|source| wallet_path_error(config, source))?;
+            rebuild
+                .staging_path()
+                .clone_into(&mut build_config.wallet_path);
+            (open_resumable_wallet(&build_config, policy)?, Some(rebuild))
+        }
+        outcome => (outcome?, None),
+    };
+    Ok(WalletStartup {
+        build_config,
+        resume,
+        rebuild,
+    })
 }
 
 fn open_resumable_wallet(
@@ -3302,6 +3351,114 @@ mod tests {
             },
             std::iter::empty(),
         )?)
+    }
+
+    #[test]
+    fn a_newer_wallet_or_a_pending_migration_cannot_start_a_rebuild()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use zinder_store::{RocksDbOpenRole, StoreAdmissionError, open_bounded_rocksdb};
+        for (key, bytes, expected) in [
+            (
+                zinder_store::STORE_HEADER_KEY,
+                b"wallet\0\x02\0\x02".as_slice(),
+                StoreAdmissionError::StoreNewerThanBinary,
+            ),
+            (
+                zinder_store::MIGRATION_JOURNAL_KEY,
+                b"pending",
+                StoreAdmissionError::MigrationInProgress,
+            ),
+        ] {
+            let temporary = TempDir::new()?;
+            let root = temporary.path().join("wallet");
+            let config = test_projector_config(
+                temporary.path().join("canonical"),
+                temporary.path().join("secondary"),
+                root.clone(),
+            )?;
+            let old = open_bounded_rocksdb(
+                RocksDbOpenRole::Primary { path: &root },
+                RocksDbResourceBudget::for_local_tests(),
+                |_, _| Vec::new(),
+            )?;
+            old.db.put(key, bytes)?;
+            drop(old);
+            assert!(
+                matches!(super::prepare_wallet(&config, CanonicalReorgPolicy::new(3)?),
+                    Err(ProjectorError::WalletStore(super::RocksDbWalletError::Header(refusal))) if refusal == expected
+                )
+            );
+            assert!(!temporary.path().join("wallet.active").exists());
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn incompatible_wallet_switches_only_after_the_sibling_reaches_ready()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use zinder_store::{DerivedStoreRebuild, RocksDbOpenRole, open_bounded_rocksdb};
+        use zinder_wallet_rocksdb::RocksDbWalletSecondary;
+
+        let temporary = TempDir::new()?;
+        let root = temporary.path().join("wallet");
+        let canonical_path = temporary.path().join("canonical");
+        let policy = CanonicalReorgPolicy::new(3)?;
+        let _canonical = publish_test_canonical_store(&canonical_path, policy)?;
+        let config = test_projector_config(
+            canonical_path,
+            temporary.path().join("secondary"),
+            root.clone(),
+        )?;
+        let old = open_bounded_rocksdb(
+            RocksDbOpenRole::Primary { path: &root },
+            RocksDbResourceBudget::for_local_tests(),
+            |_, _| Vec::new(),
+        )?;
+        old.db.put(b"legacy", b"unmodified")?;
+        drop(old);
+        let startup = super::prepare_wallet(&config, policy)?;
+        assert!(startup.resume.is_none());
+        let rebuild = startup.rebuild.ok_or("no rebuild")?;
+        let cancel = CancellationToken::new();
+        let secondary = super::open_canonical_secondary(&config, policy, &cancel)?
+            .ok_or("no canonical store")?;
+        let (_, wallet) = super::construct_wallet(&startup.build_config, secondary, &cancel)
+            .await?
+            .ok_or("build cancelled")?;
+        assert_eq!(DerivedStoreRebuild::active_path(&root)?, root);
+        assert!(RocksDbWalletSecondary::primary_is_ready(
+            rebuild.staging_path(),
+            config.network
+        )?);
+        rebuild.publish()?;
+        assert!(RocksDbWalletSecondary::primary_is_ready(
+            &root,
+            config.network
+        )?);
+        let secondary = RocksDbWalletSecondary::open_ready(
+            &root,
+            temporary.path().join("wallet-secondary"),
+            config.network,
+            RocksDbResourceBudget::for_local_tests(),
+        )?;
+        drop(secondary);
+        drop(wallet);
+        drop(super::RocksDbWalletStore::open_ready_for_following(
+            &root,
+            config.network,
+            RocksDbResourceBudget::for_local_tests(),
+        )?);
+        assert!(super::prepare_wallet(&config, policy)?.resume.is_some());
+        let old = open_bounded_rocksdb(
+            RocksDbOpenRole::ReadOnlyProbe { path: &root },
+            RocksDbResourceBudget::for_local_tests(),
+            |_, _| Vec::new(),
+        )?;
+        assert_eq!(
+            old.db.get(b"legacy")?.as_deref(),
+            Some(b"unmodified".as_slice())
+        );
+        Ok(())
     }
 
     #[test]

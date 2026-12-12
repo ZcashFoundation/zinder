@@ -157,7 +157,7 @@ Recover by setting `ZINDER_PROJECTOR__FOLLOW__MAX_TRANSITION_LOGICAL_BYTES` well
 
 ## Serve the Explorer from the same volume
 
-Pass `--preset explorer` (or set `ZINDER_DEPLOYMENT__PROFILE=explorer`) on `zinder serve` to add `zinder-materializer` (Explorer views), `zinder-explorer` (`ExplorerQuery` on `:9068`), and `zinder-compat-cipherscan` (`:9070`). Add RAM and disk beyond the 8 GB `wallet` minimum. To rebuild materialized views after a schema change, move `/var/lib/zinder/canonical/materialized-views` out of the canonical directory on the same volume and restart (`zinder-index` / `zinder serve`).
+Pass `--preset explorer` (or set `ZINDER_DEPLOYMENT__PROFILE=explorer`) on `zinder serve` to add `zinder-materializer` (Explorer views), `zinder-explorer` (`ExplorerQuery` on `:9068`), and `zinder-compat-cipherscan` (`:9070`). Add RAM and disk beyond the 8 GB `wallet` minimum. After a view container refusal with `REBUILD_REQUIRED`, the materializer replays into a sibling and switches when replay reaches the canonical tip. Keep enough free space for both generations. [View recovery](deploying-on-a-vm.md#add-the-explorer) covers event history gaps and manual recovery.
 
 ## Standalone canonical writer (`zinder index`)
 

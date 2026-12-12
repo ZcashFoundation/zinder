@@ -324,8 +324,51 @@ pub fn open_primary_materialized_view_store(
     rocksdb_resource_budget: RocksDbResourceBudget,
     reorg_policy: CanonicalReorgPolicy,
 ) -> Result<MaterializedViewStore, zinder_materialized_views::MaterializedViewStoreError> {
+    open_view_generation(
+        &MaterializedViewStore::path_for_canonical(canonical_path),
+        rocksdb_resource_budget,
+        reorg_policy,
+    )
+}
+
+pub(crate) fn prepare_view_store(
+    canonical_path: &Path,
+    budget: RocksDbResourceBudget,
+    policy: CanonicalReorgPolicy,
+) -> Result<
+    (
+        MaterializedViewStore,
+        Option<zinder_store::DerivedStoreRebuild>,
+    ),
+    MaterializedViewStoreError,
+> {
+    use zinder_store::{DerivedStoreRebuild, StoreAdmissionError};
+    let root = MaterializedViewStore::path_for_canonical(canonical_path);
+    let path =
+        DerivedStoreRebuild::active_path(&root).map_err(MaterializedViewStoreError::Generation)?;
+    match open_view_generation(&path, budget, policy) {
+        Err(MaterializedViewStoreError::Header(StoreAdmissionError::RebuildRequired)) => {
+            let rebuild = DerivedStoreRebuild::begin(&root, &path)
+                .map_err(MaterializedViewStoreError::Generation)?;
+            let store = open_view_generation(rebuild.staging_path(), budget, policy)?;
+            tracing::warn!(
+                target: "zinder::materializer",
+                event = "materialized_view_event_coverage_gap",
+                "rebuilding the view container; reorg incidents and mempool event counts cannot cover events before retained history"
+            );
+            Ok((store, Some(rebuild)))
+        }
+        outcome => Ok((outcome?, None)),
+    }
+}
+
+fn open_view_generation(
+    path: &Path,
+    rocksdb_resource_budget: RocksDbResourceBudget,
+    reorg_policy: CanonicalReorgPolicy,
+) -> Result<MaterializedViewStore, MaterializedViewStoreError> {
     MaterializedViewStore::open_explorer_views(
-        MaterializedViewStore::path_for_canonical(canonical_path),
+        path,
         MaterializedViewStoreOptions {
             sync_writes: false,
             rocksdb_resource_budget,
