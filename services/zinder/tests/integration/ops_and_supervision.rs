@@ -460,6 +460,60 @@ fn publish_canonical_fixture() -> eyre::Result<CanonicalWriterFixture> {
 }
 
 #[tokio::test]
+async fn materializer_starts_in_an_empty_data_directory_with_default_store_paths()
+-> eyre::Result<()> {
+    let data = TempDir::new()?;
+    let canonical = data.path().join("canonical");
+    let secondary_parent = data.path().join("canonical-secondary");
+    let control = zinder_testkit::IngestControlFixture::spawn(Network::ZcashRegtest).await?;
+    let ops = allocate_free_port()?;
+    let mut child = clean_zinder_command(&["run", "materializer"])
+        .env("ZINDER_NETWORK__NAME", "zcash-regtest")
+        .env("ZINDER_STORAGE__DATA_DIR", data.path())
+        .env("ZINDER_INGEST_CONTROL__ADDR", control.endpoint())
+        .env("ZINDER_OPS__LISTEN_ADDR", ops.to_string())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let outcome = async {
+        poll_until(&mut child, "the missing canonical store", || async {
+            matches!(http_get(ops, "/readyz").await,
+                Ok((503, body)) if body.contains("storage_unavailable"))
+        })
+        .await?;
+        eyre::ensure!(
+            !canonical.try_exists()? && !secondary_parent.try_exists()?,
+            "materializer created store paths before canonical publication"
+        );
+
+        // Publish the closed READY fixture atomically, without creating any secondary directories.
+        let mut writer = publish_canonical_fixture()?;
+        drop(writer.take_canonical_primary()?);
+        std::fs::rename(writer.canonical_primary_path(), &canonical)?;
+        poll_until(
+            &mut child,
+            "materializer admission after publication",
+            || async { matches!(http_get(ops, "/readyz").await, Ok((200, _))) },
+        )
+        .await?;
+        eyre::ensure!(secondary_parent.join("materializer").is_dir());
+        eyre::ensure!(
+            MaterializedViewStore::path_for_canonical(&canonical)
+                .join("CURRENT")
+                .is_file()
+        );
+        stop_supervisor(&mut child).await
+    }
+    .await;
+    if outcome.is_err() {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    control.shutdown().await?;
+    outcome
+}
+
+#[tokio::test]
 async fn readers_only_waits_for_wallet_publication() -> eyre::Result<()> {
     let sandbox = TempDir::new()?;
     let canonical = publish_canonical_fixture()?;
