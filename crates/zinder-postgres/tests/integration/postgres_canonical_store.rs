@@ -4950,6 +4950,50 @@ async fn runtime_refuses_create_reachable_only_through_set_role() -> Result<()> 
 
 #[tokio::test]
 #[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn runtime_refuses_inherited_or_switchable_server_access() -> Result<()> {
+    check_runtime_database("server_access", async |env, db| {
+        for (group, role, membership) in [
+            (
+                "zinder_reader",
+                PostgresRuntimeRole::Reader,
+                "INHERIT TRUE, SET FALSE",
+            ),
+            (
+                "zinder_writer",
+                PostgresRuntimeRole::Writer,
+                "INHERIT FALSE, SET TRUE",
+            ),
+        ] {
+            let login = db.login(group).await?;
+            let pool = PostgresPoolConfig::new(login.as_str().to_owned().into(), &env.schema_name);
+            let name = login.username();
+            for elevated in [
+                "pg_read_server_files",
+                "pg_write_server_files",
+                "pg_execute_server_program",
+            ] {
+                db.admin
+                    .batch_execute(&format!("GRANT {elevated} TO {name} WITH {membership}"))
+                    .await?;
+                let outcome = zinder_postgres::check_runtime_role(pool.clone(), role).await;
+                db.admin
+                    .batch_execute(&format!("REVOKE {elevated} FROM {name}"))
+                    .await?;
+                assert!(
+                    matches!(outcome, Err(PostgresStoreError::AdmissionRefused { reason })
+                        if reason.contains("server files")),
+                    "expected refusal of {elevated} for {role:?}"
+                );
+                zinder_postgres::check_runtime_role(pool.clone(), role).await?;
+            }
+        }
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
 async fn runtime_refuses_admin_membership_without_inherit_or_set() -> Result<()> {
     check_runtime_database("admin_member", async |env, db| {
         let login = db.login("zinder_reader").await?;

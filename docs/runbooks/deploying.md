@@ -84,6 +84,10 @@ across the cluster, so use them only within one trust boundary.
    schema in it, and every relation in the Zinder schema.
    Zinder checks the login, the active role, and every role the login can
    assume with `SET ROLE`. A startup role override still permits `RESET ROLE`.
+   Keep `pg_read_server_files`, `pg_write_server_files`, and
+   `pg_execute_server_program` out of the runtime's inherited and
+   switchable roles. They grant access to the PostgreSQL host beyond the
+   application's table permissions.
    Remove memberships with `ADMIN OPTION` because they let the login grant
    itself access again. Check membership in owner roles even with
    `INHERIT FALSE`. Revoking `CREATE` alone leaves ownership rights intact.
