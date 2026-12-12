@@ -224,7 +224,7 @@ impl RocksDbCanonicalSecondary {
             {
                 return Err(CanonicalStoreError::admission(
                     &primary_path,
-                    "secondary metadata path must differ from the logical primary and every active or retained generation",
+                    "secondary metadata path must differ from the logical primary and stay outside active or retained siblings",
                 ));
             }
             let settings = SecondaryOpenSettings {
@@ -257,6 +257,14 @@ impl RocksDbCanonicalSecondary {
     ) -> Result<Self, CanonicalStoreError> {
         let primary_path = &settings.primary_path;
         require_exact_primary_column_family_metadata(primary_path)?;
+        if let Some(parent) = settings.secondary_path.parent() {
+            std::fs::create_dir_all(parent).map_err(|source| {
+                CanonicalStoreError::PathUnavailable {
+                    path: parent.to_owned(),
+                    source,
+                }
+            })?;
+        }
         let bounded_open = open_bounded_rocksdb(
             RocksDbOpenRole::Secondary {
                 primary_path,
@@ -656,7 +664,9 @@ impl RocksDbCanonicalSecondary {
         outcome
     }
 
-    fn check_generation(&mut self) -> Result<(), CanonicalStoreError> {
+    /// Checks the active selection without advancing `RocksDB` or replaying rows.
+    /// A failed check withdraws the admitted view until catch-up succeeds.
+    pub fn check_generation(&mut self) -> Result<(), CanonicalStoreError> {
         let selected = super::RocksDbCanonicalStore::active_generation(&self.open_settings.root);
         if matches!(selected, Ok(id) if id == self.open_settings.generation) {
             return Ok(());

@@ -119,12 +119,37 @@ pub(crate) fn new_id(root: &Path) -> io::Result<u64> {
 
 impl ActiveSet {
     pub(crate) fn contains_directory(&self, root: &Path, candidate: &Path) -> io::Result<bool> {
-        let candidate = directory_identity(candidate)?;
+        // Validate the existing prefix before creating any missing parents.
+        // A missing retained sibling must stay reserved until prune commits.
+        let absolute = std::path::absolute(candidate)?;
+        let mut existing = absolute.as_path();
+        let mut first_missing = None;
+        while !existing.try_exists()? {
+            if existing.file_name().is_none() || existing.is_symlink() {
+                return Err(io::Error::other("unresolvable secondary metadata path"));
+            }
+            first_missing = Some(existing);
+            existing = parent(existing);
+        }
+        let candidate = directory_identity(first_missing.unwrap_or(existing))?;
         if candidate == directory_identity(root)? {
             return Ok(true);
         }
-        for id in std::iter::once(self.current).chain(self.retained.iter().copied()) {
-            if id != 0 && candidate == directory_identity(&path(root, id)?)? {
+        let siblings = std::iter::once(self.current)
+            .chain(self.retained.iter().copied())
+            .filter(|&id| id != 0)
+            .map(|id| directory_identity(&path(root, id)?))
+            .collect::<io::Result<Vec<_>>>()?;
+        if siblings.is_empty() {
+            return Ok(false);
+        }
+        if siblings.contains(&candidate) {
+            return Ok(true);
+        }
+        // Prune removes the entire sibling tree. Follow aliases into it and
+        // compare directory identities so bind-mounted roots are protected too.
+        for ancestor in existing.canonicalize()?.ancestors() {
+            if siblings.contains(&directory_identity(ancestor)?) {
                 return Ok(true);
             }
         }

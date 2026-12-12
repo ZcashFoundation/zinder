@@ -710,14 +710,17 @@ acquiring the primary lock and before repairing segments. Readers recheck
 after attaching. If the selection changed, both drop the old handle and
 retry against the new generation, including its compatibility floor.
 
-Give each secondary its own metadata directory. A path that resolves to
-the logical primary, active generation, or a retained generation is refused
-before RocksDB writes metadata. Secondary catch-up checks the selection
-before and after the read. A switch returns `STORE_GENERATION_CHANGED`
+Give each secondary its own metadata directory. The reader creates missing
+parents after it finds the primary. It refuses the logical primary itself
+and any path at or below an active or retained sibling, including aliases,
+because pruning deletes the whole sibling directory. Secondary catch-up
+checks the selection before and after the read. A switch returns
+`STORE_GENERATION_CHANGED`
 and invalidates the admitted view. On retry the secondary opens the
 selected store, checks the header and store identity, and requires
 continuity with the last authenticated fence. The materializer defers
-backfills until canonical admission and replay succeed again.
+backfills until canonical admission and replay succeed again. It checks the
+selection even when the writer phase, memory, or free space pauses replay.
 
 The previous generation remains until `zinder migrate prune`. Every
 secondary holds a shared lock on its generation directory. Pruning needs
