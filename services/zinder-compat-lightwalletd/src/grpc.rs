@@ -959,11 +959,12 @@ where
 
         let start_height = u32::try_from(request.start_height)
             .map_err(|_| Status::invalid_argument("startHeight exceeds u32"))?;
-        let visible_tip_block = self
+        let (visible_tip_block, hold) = self
             .query_api
-            .visible_tip_block(None)
+            .hold_visible_tip_block()
             .await
             .map_err(|error| status_from_query_error(&error))?;
+        merge.hold = hold;
         let mut seen_addresses = HashSet::new();
         let mut distinct_addresses = Vec::new();
         let mut post_quantum = false;
@@ -1088,7 +1089,11 @@ where
         if distinct.lock_hashes.is_empty() {
             return Err(Status::invalid_argument(EMPTY_BALANCE_ADDRESSES));
         }
-        let visible_tip_block = self.compat_visible_tip_block().await?;
+        let (visible_tip_block, _hold) = self
+            .query_api
+            .hold_visible_tip_block()
+            .await
+            .map_err(|error| status_from_query_error(&error))?;
         if post_quantum {
             self.require_post_quantum_schedule().await?;
         }
@@ -2326,6 +2331,7 @@ fn address_utxo_first_page_size(
 /// The storage index orders by height and outpoint. The merge stages one
 /// height at a time and sorts it by transaction position.
 struct AddressUtxoMerge {
+    hold: ChainEpochHold,
     addresses: Vec<MergedAddress>,
     next_outputs: BinaryHeap<Reverse<NextAddressUtxo>>,
     current_height: std::vec::IntoIter<NextAddressUtxo>,
@@ -2380,6 +2386,7 @@ impl Ord for NextAddressUtxo {
 impl AddressUtxoMerge {
     fn new(max_entries: Option<usize>, response_limit: Option<usize>) -> Self {
         Self {
+            hold: ChainEpochHold::default(),
             addresses: Vec::new(),
             next_outputs: BinaryHeap::new(),
             current_height: Vec::new().into_iter(),

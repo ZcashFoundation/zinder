@@ -1,5 +1,5 @@
 kind: changed
-body: 'A wallet-serving `zinder-compat-lightwalletd` reader now publishes a new tip as promptly under client traffic as when idle. Each request used to keep the view it read for the whole 60-second epoch-pin retention window, so with blocks about 25 seconds apart every serving generation filled and publication waited, counted by `zinder_wallet_serving_pair_publisher_generation_wait_total{reason="retention_window"}`. No lightwalletd response exposes a chain epoch, so the reader now keeps a replaced view only while a request still reads by it, and still for at most 60 seconds. Native `zinder-query` keeps every epoch a response exposed for its configured window.'
+body: 'In wallet mode, `zinder-compat-lightwalletd` keeps a replaced view only while a request still needs it, for at most 60 seconds. Concurrent long-running requests can still occupy all serving generations and delay publication, while native `zinder-query` retains exposed epochs for its configured window.'
 time: 2026-12-12T07:24:10Z
 custom:
     Bump: patch
