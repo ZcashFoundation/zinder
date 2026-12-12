@@ -7218,6 +7218,7 @@ version = "0.38.0"
 dependencies = [
  "hex",
  "metrics",
+ "metrics-exporter-prometheus",
  "parking_lot 0.13.0",
  "prost",
  "rayon",
