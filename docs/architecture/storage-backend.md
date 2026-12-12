@@ -744,7 +744,13 @@ Only a contiguous chain of registered adjacent steps permits a migration.
 A gap requires a rebuild. The baseline has an empty RocksDB registry.
 
 The wallet and the materialized-view container each have a separate
-`<path>.active` pointer. On `REBUILD_REQUIRED`, the writer reserves the
+`<path>.active` pointer. Each store shares its persistent parent directory
+with that pointer, `<path>.rebuild-lock`, and `<path>.generation-*` siblings.
+The store refuses a path at a mount root before selecting a generation or
+reserving a rebuild. Linux also checks bind mounts on the same filesystem.
+Symlinks are checked at their resolved target.
+
+On `REBUILD_REQUIRED`, the writer reserves the
 staging name under an exclusive lock and persists it across restarts. A
 projector moves an unpublished `BUILDING` wallet out of the way before
 deleting its files. An initial build moves back to `<path>.initializing`.

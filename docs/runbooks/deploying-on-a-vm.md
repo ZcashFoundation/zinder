@@ -339,6 +339,15 @@ See [Backups and Edge Snapshots](private-backups.md) for coherent `zinder backup
 
 ## Side-by-side wallet rebuild and cutover
 
+Mount the persistent parent directory, for example `/var/lib/zinder` with
+`wallet.path = "/var/lib/zinder/wallet"`. A wallet or view store directly at
+a mount root cannot safely publish a replacement beside it. If startup
+refuses that layout, stop all roles and back up the store. Move the original
+directory, any `.active` pointer, and all `.generation-*` siblings together
+under a persistent parent. Check the old container's parent directory for
+those files before removing the container. Configure the same paths for
+writers and readers, then restart.
+
 When wallet admission reports `REBUILD_REQUIRED`, the projector builds a sibling automatically. Leave room for both stores and keep `wallet.path` unchanged. The readers wait for a validated READY generation. Budget for temporary files as well. If the wallet volume falls below `projector.min_free_bytes` (10 GiB by default), construction pauses at a checkpoint and logs `wallet_build_volume_space_low`. Free space until at least 110% of the floor is available. The projector resumes automatically.
 
 For an expired event cursor or other manual recovery, use a separate deployment while serving. Provision lane B on the same host reading the same canonical store with distinct `wallet.path`, secondary paths, and gRPC/ops ports. Wait for lane B `/readyz`, verify reads, switch the proxy upstream, then stop lane A after in-flight requests drain.

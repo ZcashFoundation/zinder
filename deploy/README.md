@@ -4,6 +4,11 @@ Zinder ships as a single non-root distroless OCI image (`ghcr.io/zcashfoundation
 
 ## Storage upgrades
 
+Mount the persistent data directory at `/var/lib/zinder`. Keep the wallet
+and view stores in subdirectories so their active pointers and replacement
+generations stay on the volume. A mount directly at a wallet or view store
+is refused. See [moving an existing store](../docs/runbooks/deploying-on-a-vm.md#side-by-side-wallet-rebuild-and-cutover).
+
 RocksDB startup never runs a conversion. If a release requires a migration
 or a runtime reports `MIGRATION_REQUIRED`, stop all writers and readers,
 then run `zinder migrate apply` explicitly with the target release. Follow
