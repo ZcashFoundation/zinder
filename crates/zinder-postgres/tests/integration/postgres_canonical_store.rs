@@ -37,7 +37,7 @@ use zinder_store::{
     EventStreamStartPosition, HeightOrder, RawBlobRetention, ShieldedProjectionSelection,
     SnapshotPageCursorAnchor, StreamCursorTokenV1, TreeStateLookup, TreeStateReplayOutcome,
 };
-use zinder_testkit::sample_regtest_upgrade_activations;
+use zinder_testkit::{postgres::RuntimeDatabase, sample_regtest_upgrade_activations};
 
 mod fee_commit_proxy;
 mod memory_seal_parity;
@@ -4308,22 +4308,17 @@ async fn migration_separates_runtime_roles_and_refuses_create_grants() -> Result
 #[tokio::test]
 #[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
 async fn runtime_refuses_a_schema_owner_after_revoking_create() -> Result<()> {
-    check_runtime_database("owner", async |env, url| {
-        let (admin, connection) = tokio_postgres::connect(url.as_str(), NoTls).await?;
-        let driver = tokio::spawn(connection);
+    check_runtime_database("owner", async |env, db| {
         let schema = &env.schema_name;
-        let owner = format!("{schema}_owner");
-        admin
+        let login = db.login("zinder_writer").await?;
+        let owner = login.username();
+        db.admin
             .batch_execute(&format!(
-                "CREATE ROLE {owner};
-                 GRANT zinder_writer TO {owner};
-                 ALTER SCHEMA {schema} OWNER TO {owner};
-                 REVOKE CREATE ON SCHEMA {schema} FROM {owner}"
+                "ALTER SCHEMA {schema} OWNER TO {owner};
+             REVOKE CREATE ON SCHEMA {schema} FROM {owner}"
             ))
             .await?;
-        let refused = runtime_refuses_owner(url, schema, &owner).await;
-        driver.abort();
-        refused
+        runtime_refuses_login(&login, schema).await
     })
     .await
 }
@@ -4331,83 +4326,103 @@ async fn runtime_refuses_a_schema_owner_after_revoking_create() -> Result<()> {
 #[tokio::test]
 #[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
 async fn runtime_refuses_membership_in_a_relation_owner_without_inheritance() -> Result<()> {
-    check_runtime_database("member", async |env, url| {
-        let (admin, connection) = tokio_postgres::connect(url.as_str(), NoTls).await?;
-        let driver = tokio::spawn(connection);
+    check_runtime_database("member", async |env, db| {
         let schema = &env.schema_name;
-        let owner = format!("{schema}_owner");
-        let member = format!("{schema}_member");
-        admin.batch_execute(&format!(
-            "CREATE ROLE {owner};
-             CREATE ROLE {member} LOGIN;
-             GRANT zinder_reader TO {member};
-             GRANT {owner} TO {member} WITH INHERIT FALSE, SET TRUE;
+        let owner_login = db.login("zinder_writer").await?;
+        let owner = owner_login.username();
+        let login = db.login("zinder_reader").await?;
+        let member = login.username();
+        db.admin.batch_execute(&format!(
+            "GRANT {owner} TO {member} WITH INHERIT FALSE, SET TRUE;
              ALTER TABLE {schema}.block_header OWNER TO {owner}"
         )).await?;
-        let membership = admin.query_one(
+        let membership = db.admin.query_one(
             "SELECT pg_has_role($1::name, $2::name, 'MEMBER'), pg_has_role($1::name, $2::name, 'USAGE')",
             &[&member, &owner],
         ).await?;
         assert!(membership.get::<_, bool>(0));
         assert!(!membership.get::<_, bool>(1));
-        let refused = runtime_refuses_owner(url, schema, &member).await;
-        driver.abort();
-        refused
+        runtime_refuses_login(&login, schema).await
     }).await
 }
 
-async fn runtime_refuses_owner(mut url: url::Url, schema: &str, role: &str) -> Result<()> {
-    url.query_pairs_mut()
-        .append_pair("options", &format!("-crole={role}"));
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn runtime_refuses_an_admin_session_even_with_a_reader_startup_role() -> Result<()> {
+    check_runtime_database("reset_role", async |env, db| {
+        let mut url = db.url.clone();
+        url.query_pairs_mut()
+            .append_pair("options", "-crole=zinder_reader");
+        let (client, connection) = tokio_postgres::connect(url.as_str(), NoTls).await?;
+        let driver = tokio::spawn(connection);
+        let row = client
+            .query_one("SELECT current_user, session_user <> current_user", &[])
+            .await?;
+        assert_eq!(row.get::<_, &str>(0), "zinder_reader");
+        assert!(row.get::<_, bool>(1));
+        driver.abort();
+        runtime_refuses_login(&url, &env.schema_name).await
+    })
+    .await
+}
+
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn runtime_refuses_create_reachable_only_through_set_role() -> Result<()> {
+    check_runtime_database("switch_role", async |env, db| {
+        let schema = &env.schema_name;
+        let login = db.login("zinder_reader").await?;
+        let creator = db.login("zinder_reader").await?;
+        let role = creator.username();
+        let member = login.username();
+        db.admin.batch_execute(&format!(
+            "GRANT {role} TO {member} WITH INHERIT FALSE, SET TRUE;
+             GRANT CREATE ON SCHEMA {schema} TO {role}"
+        )).await?;
+        let row = db.admin.query_one(
+            "SELECT has_schema_privilege($1::name, $2::text, 'CREATE'), pg_has_role($1::name, $3::name, 'SET')",
+            &[&member, &schema, &role],
+        ).await?;
+        assert!(!row.get::<_, bool>(0));
+        assert!(row.get::<_, bool>(1));
+        runtime_refuses_login(&login, schema).await
+    }).await
+}
+
+async fn runtime_refuses_login(url: &url::Url, schema: &str) -> Result<()> {
     let pool = PostgresPoolConfig::new(url.as_str().to_owned().into(), schema);
     let error = zinder_postgres::check_runtime_role(pool)
         .await
         .err()
-        .ok_or_else(|| eyre!("accepted role with ownership rights"))?;
+        .ok_or_else(|| eyre!("accepted a privileged runtime login"))?;
     assert!(error.is_fatal_for_reader());
     assert!(error.is_fatal_for_writer());
     assert!(
-        matches!(error, PostgresStoreError::AdmissionRefused { reason } if reason.contains("owner"))
+        matches!(error, PostgresStoreError::AdmissionRefused { reason } if reason.contains("runtime role"))
     );
     Ok(())
 }
 
 async fn check_runtime_database(
     label: &str,
-    check: impl AsyncFnOnce(&PostgresTestEnv, url::Url) -> Result<()>,
+    check: impl AsyncFnOnce(&PostgresTestEnv, &mut RuntimeDatabase) -> Result<()>,
 ) -> Result<()> {
-    let env = PostgresTestEnv::setup(label).await?;
-    let (admin, connection) = tokio_postgres::connect(env.write_url.expose_secret(), NoTls).await?;
-    let driver = tokio::spawn(connection);
-    let prefix = &env.schema_name;
-    let outcome = zinder_testkit::postgres::with_runtime_database(async |url| {
-        let pool = PostgresPoolConfig::new(url.as_str().to_owned().into(), &env.schema_name);
+    let env = PostgresTestEnv::empty(label).await?;
+    zinder_testkit::postgres::with_runtime_database(async |db| {
+        let pool = PostgresPoolConfig::new(db.url.as_str().to_owned().into(), &env.schema_name);
         zinder_postgres::apply_migrations(pool).await?;
-        check(&env, url).await
+        check(&env, db).await
     })
-    .await;
-    admin
-        .batch_execute(&format!(
-            "DROP ROLE IF EXISTS {prefix}_member, {prefix}_owner"
-        ))
-        .await?;
-    driver.abort();
-    env.cleanup().await?;
-    outcome
+    .await
 }
 
-async fn check_runtime_grants(env: &PostgresTestEnv, url: url::Url) -> Result<()> {
+async fn check_runtime_grants(env: &PostgresTestEnv, db: &mut RuntimeDatabase) -> Result<()> {
     use zinder_postgres::check_runtime_role;
-    let (admin, connection) = tokio_postgres::connect(url.as_str(), NoTls).await?;
-    let driver = tokio::spawn(connection);
     let schema = &env.schema_name;
-    let pool = PostgresPoolConfig::new(url.as_str().to_owned().into(), schema);
+    let pool = PostgresPoolConfig::new(db.url.as_str().to_owned().into(), schema);
     assert!(check_runtime_role(pool).await.is_err());
     for role in ["zinder_writer", "zinder_reader"] {
-        let mut runtime = url.clone();
-        runtime
-            .query_pairs_mut()
-            .append_pair("options", &format!("-crole={role}"));
+        let runtime = db.login(role).await?;
         let pool = PostgresPoolConfig::new(runtime.as_str().to_owned().into(), schema);
         check_runtime_role(pool.clone()).await?;
         let (client, connection) = tokio_postgres::connect(runtime.as_str(), NoTls).await?;
@@ -4440,7 +4455,7 @@ async fn check_runtime_grants(env: &PostgresTestEnv, url: url::Url) -> Result<()
             );
             assert!(probe_ready_store(&pool, Network::ZcashRegtest).await?);
         }
-        admin
+        db.admin
             .batch_execute(&format!("GRANT CREATE ON SCHEMA {schema} TO {role}"))
             .await?;
         assert!(
@@ -4448,6 +4463,5 @@ async fn check_runtime_grants(env: &PostgresTestEnv, url: url::Url) -> Result<()
         );
         runtime_driver.abort();
     }
-    driver.abort();
     Ok(())
 }

@@ -75,8 +75,10 @@ across the cluster, so use them only within one trust boundary.
    `zinder serve`, and `zinder run <role>` refuse PostgreSQL connections with
    object creation, temporary object, or role administration privileges.
    Keep runtime logins separate from owners of the schema and its relations.
-   Check membership in owner roles even with `INHERIT FALSE`.
-   Revoking `CREATE` alone leaves ownership rights intact.
+   Zinder checks the login, the active role, and every role the login can
+   assume with `SET ROLE`. A startup role override still permits `RESET ROLE`.
+   Check membership in owner roles even with `INHERIT FALSE`. Revoking
+   `CREATE` alone leaves ownership rights intact.
    Keep a database backup and matching segment objects for rollback.
    [Migration commands](../reference/configuration.md#storage-migrations)
    describe the checks.
