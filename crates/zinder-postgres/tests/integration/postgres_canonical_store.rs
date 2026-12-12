@@ -4838,6 +4838,32 @@ async fn runtime_refuses_another_schema_owner_after_revoking_create() -> Result<
 
 #[tokio::test]
 #[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn runtime_role_admission_uses_the_catalog_despite_the_login_search_path() -> Result<()> {
+    check_runtime_database("catalog_path", async |env, db| {
+        db.admin
+            .batch_execute(
+                "CREATE SCHEMA reporting;
+                 CREATE TABLE reporting.pg_roles (label text);
+                 GRANT USAGE ON SCHEMA reporting TO zinder_reader;
+                 GRANT SELECT ON reporting.pg_roles TO zinder_reader",
+            )
+            .await?;
+        let mut reader = db.login("zinder_reader").await?;
+        let mut owner = db.url.clone();
+        for login in [&mut reader, &mut owner] {
+            login
+                .query_pairs_mut()
+                .append_pair("options", "-csearch_path=reporting,pg_catalog");
+        }
+        let pool = PostgresPoolConfig::new(reader.to_string().into(), &env.schema_name);
+        zinder_postgres::check_runtime_role(pool, PostgresRuntimeRole::Reader).await?;
+        runtime_refuses_login(&owner, &env.schema_name).await
+    })
+    .await
+}
+
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
 async fn runtime_role_admission_bounds_a_stalled_response() -> Result<()> {
     check_runtime_database("stalled_role", async |env, db| {
         let mut login = db.login("zinder_reader").await?;

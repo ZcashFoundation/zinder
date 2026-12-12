@@ -387,27 +387,41 @@ pub async fn check_runtime_role(
     role: PostgresRuntimeRole,
 ) -> Result<(), PostgresStoreError> {
     let pool = PostgresClientPool::new_async(config).await?;
-    let rows = pool
-        .read_typed(
-            "checking runtime privileges",
-            include_str!("runtime_privileges.sql"),
-            &[
-                (&pool.schema_name(), Type::TEXT),
-                (&(role == PostgresRuntimeRole::Writer), Type::BOOL),
-                (&REQUIRED_TABLES, Type::TEXT_ARRAY),
-                (
-                    &crate::writer::CONSTRUCTION_RESET_TABLES.as_slice(),
-                    Type::TEXT_ARRAY,
-                ),
-            ],
-        )
+    let schema = pool.schema_name().to_owned();
+    let privileges = pool
+        .with_read_transaction("checking runtime privileges", move |txn| {
+            Box::pin(async move {
+                // Explicitly list pg_temp last so it cannot precede the catalog.
+                txn.batch_execute("SET LOCAL search_path = pg_catalog, pg_temp")
+                    .await
+                    .map_err(|err| {
+                        PostgresStoreError::sql("setting the role check search path", &err)
+                    })?;
+                let row = txn
+                    .query_typed_one(
+                        include_str!("runtime_privileges.sql"),
+                        &[
+                            (&schema, Type::TEXT),
+                            (&(role == PostgresRuntimeRole::Writer), Type::BOOL),
+                            (&REQUIRED_TABLES, Type::TEXT_ARRAY),
+                            (
+                                &crate::writer::CONSTRUCTION_RESET_TABLES.as_slice(),
+                                Type::TEXT_ARRAY,
+                            ),
+                        ],
+                    )
+                    .await
+                    .map_err(|err| PostgresStoreError::sql("checking runtime privileges", &err))?;
+                Ok((txn, row))
+            })
+        })
         .await?;
-    if rows.first().is_none_or(|row| row.get::<_, bool>(0)) {
+    if privileges.get::<_, bool>("can_administer") {
         return Err(PostgresStoreError::admission(
             "runtime role can create objects or assume ownership rights. Remove CREATE, TEMP, role administration, and membership in database, schema, or relation owner roles",
         ));
     }
-    if rows.first().is_none_or(|row| row.get::<_, bool>(1)) {
+    if privileges.get::<_, bool>("excess_data_privileges") {
         return Err(PostgresStoreError::admission(
             "runtime role exceeds the permitted PostgreSQL data grants. Check the runtime URL and restore the migration grants",
         ));
