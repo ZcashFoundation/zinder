@@ -52,3 +52,103 @@ async fn stalled_writer_read_reconnects_from_the_published_tip() -> Result<()> {
     assert!(recovered.upgrade_park().await?.is_none());
     env.cleanup().await
 }
+
+async fn lose_first_commit_response(
+    env: &PostgresTestEnv,
+    reorg: CanonicalReorgPolicy,
+) -> Result<PostgresWriterConfig> {
+    let (proxy, mut config) = proxied_writer(env).await?;
+    let committed = proxy.withhold_next_commit_response();
+    let attempt = open(config.clone(), reorg);
+    tokio::pin!(attempt);
+    tokio::select! {
+        outcome = &mut attempt => return Err(eyre!("expected a withheld commit, got {:?}", outcome.err())),
+        withheld = tokio::time::timeout(TIMEOUT, committed) => withheld??,
+    }
+    drop(proxy);
+    let failure = tokio::time::timeout(TIMEOUT, attempt).await?;
+    assert!(failure.is_err_and(|error| error.is_connection_failure()));
+    config.pool = env.write_pool_config();
+    Ok(config)
+}
+
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn lost_first_commit_response_cannot_displace_a_replacement() -> Result<()> {
+    let env = PostgresTestEnv::setup("first_commit").await?;
+    let reorg = CanonicalReorgPolicy::new(10)?;
+    let initial = build_fee_test_writer(&env).await?;
+    let config = lose_first_commit_response(&env, reorg).await?;
+    let replacement = open(
+        env.writer_config("fee-test", 2, Duration::from_secs(60)),
+        reorg,
+    )
+    .await?;
+    assert_eq!(replacement.lease_term(), initial.lease_term() + 2);
+
+    assert!(matches!(
+        open(config, reorg).await,
+        Err(PostgresStoreError::WriterFenceLost { .. })
+    ));
+    replacement.renew_lease().await?;
+    env.cleanup().await
+}
+
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn lost_first_commit_response_preserves_the_instance_on_retry() -> Result<()> {
+    let env = PostgresTestEnv::setup("retry_commit").await?;
+    let reorg = CanonicalReorgPolicy::new(10)?;
+    let initial = build_fee_test_writer(&env).await?;
+    let config = lose_first_commit_response(&env, reorg).await?;
+    let (client, connection) =
+        tokio_postgres::connect(env.write_url.expose_secret(), NoTls).await?;
+    let driver = tokio::spawn(connection);
+    let query = format!(
+        "SELECT instance_id::text FROM {}.canonical_writer_fence WHERE id = 1",
+        env.schema_name
+    );
+    let before: String = client.query_one(&query, &[]).await?.get(0);
+    let recovered = open(config, reorg).await?;
+    let after: String = client.query_one(&query, &[]).await?.get(0);
+    assert_eq!(before, after);
+    assert_eq!(recovered.lease_term(), initial.lease_term() + 2);
+    driver.abort();
+    env.cleanup().await
+}
+
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn a_rolled_back_first_claim_can_retry_against_the_preceding_term() -> Result<()> {
+    let env = PostgresTestEnv::setup("rollback_claim").await?;
+    let reorg = CanonicalReorgPolicy::new(10)?;
+    let initial = build_fee_test_writer(&env).await?;
+    let config = env.writer_config("fee-test", 2, Duration::from_secs(60));
+    let (client, connection) =
+        tokio_postgres::connect(env.write_url.expose_secret(), NoTls).await?;
+    let driver = tokio::spawn(connection);
+    let schema = &env.schema_name;
+    // The deferred trigger runs after RETURNING but before COMMIT becomes durable.
+    client
+        .batch_execute(&format!(
+            "CREATE FUNCTION {schema}.disconnect() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN
+             PERFORM pg_terminate_backend(pg_backend_pid());
+             RETURN NEW;
+         END $$;
+         CREATE CONSTRAINT TRIGGER disconnect AFTER UPDATE ON {schema}.canonical_writer_fence
+             DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION {schema}.disconnect();"
+        ))
+        .await?;
+    let failure = open(config.clone(), reorg).await;
+    assert!(failure.is_err_and(|error| error.is_connection_failure()));
+    client
+        .batch_execute(&format!(
+            "DROP TRIGGER disconnect ON {schema}.canonical_writer_fence"
+        ))
+        .await?;
+    let recovered = open(config, reorg).await?;
+    assert_eq!(recovered.lease_term(), initial.lease_term() + 1);
+    driver.abort();
+    env.cleanup().await
+}
