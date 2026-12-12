@@ -32,6 +32,7 @@ async fn postgres_tree_state_reports_replay_damage_as_storage_unavailable() -> R
     let segments = tempfile::tempdir()?;
     let blobs: Arc<dyn SegmentBlobStore> = Arc::new(FsSegmentBlobStore::open(segments.path())?);
     let pool = PostgresPoolConfig::new(url.into(), &schema);
+    zinder_postgres::apply_migrations(pool.clone()).await?;
     let schedule = one_upgrade_per_height()?;
     let network = schedule.network();
     let config = PostgresWriterConfig::new(pool.clone(), Arc::clone(&blobs), "tree-state-status");
@@ -64,6 +65,7 @@ async fn postgres_tree_state_hash_lookup_distinguishes_reorg_from_damage() -> Re
     let segments = tempfile::tempdir()?;
     let blobs: Arc<dyn SegmentBlobStore> = Arc::new(FsSegmentBlobStore::open(segments.path())?);
     let pool = PostgresPoolConfig::new(url.into(), &schema);
+    zinder_postgres::apply_migrations(pool.clone()).await?;
     let schedule = one_upgrade_per_height()?;
     let config = PostgresWriterConfig::new(pool.clone(), Arc::clone(&blobs), "tree-state-hash");
     build_sparse_store(config, &schedule).await?;
@@ -181,6 +183,7 @@ async fn rejected_tree_state_after_pin_change(
     let segments = tempfile::tempdir()?;
     let blobs: Arc<dyn SegmentBlobStore> = Arc::new(FsSegmentBlobStore::open(segments.path())?);
     let pool = PostgresPoolConfig::new(url.into(), &schema);
+    zinder_postgres::apply_migrations(pool.clone()).await?;
     let schedule = one_upgrade_per_height()?;
     let config = PostgresWriterConfig::new(pool.clone(), Arc::clone(&blobs), "tree-state-reorg");
     build_sparse_store(config, &schedule).await?;

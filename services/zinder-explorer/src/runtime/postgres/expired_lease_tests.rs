@@ -21,6 +21,7 @@ async fn startup_reports_the_hold_even_when_the_writer_lease_has_expired() -> ey
     let url = std::env::var("ZINDER_TEST_POSTGRES_DATABASE_URL")?;
     let schema = format!("zpg_explorer_expired_lease_{}", std::process::id());
     let pool = PostgresPoolConfig::new(url.clone().into(), &schema);
+    zinder_postgres::apply_migrations(pool.clone()).await?;
     let segments = tempfile::tempdir()?;
     let blobs: Arc<dyn SegmentBlobStore> = Arc::new(FsSegmentBlobStore::open(segments.path())?);
     let (client, connection) = tokio_postgres::connect(&url, tokio_postgres::NoTls).await?;

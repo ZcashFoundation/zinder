@@ -60,6 +60,12 @@ pub(super) fn build_supervision_plan(
     env_entries: &[(String, String)],
 ) -> Result<SupervisionPlan, UnifiedConfigError> {
     let base_config = load_combined_config(scope, env_entries)?;
+    if base_config.storage.postgres.migrate_url.is_some() {
+        return Err(zinder_runtime::ConfigError::invalid(
+            "storage.postgres.migrate_url is reserved for zinder migrate",
+        )
+        .into());
+    }
     if scope.readers_only {
         base_config.reject_writer_only_secrets()?;
     }

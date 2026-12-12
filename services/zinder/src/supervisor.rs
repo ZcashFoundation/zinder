@@ -480,7 +480,10 @@ async fn wait_for_postgres_probe(
         let probe = tokio::select! {
             biased;
             () = cancel.cancelled() => return Ok(()),
-            probe = zinder_postgres::probe_ready_store(pool_config, network) => probe,
+            probe = async {
+                zinder_postgres::check_runtime_role(pool_config.clone()).await?;
+                zinder_postgres::probe_ready_store(pool_config, network).await
+            } => probe,
         };
         let admitted = match probe {
             Ok(ready) => Ok(ready || !require_ready),

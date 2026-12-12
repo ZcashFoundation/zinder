@@ -402,7 +402,7 @@ impl PostgresClientPool {
         }
     }
 
-    /// Executes a simple-protocol DDL or statement batch without prepared statements.
+    #[cfg(test)]
     pub(crate) async fn batch_execute(
         &self,
         operation: &'static str,

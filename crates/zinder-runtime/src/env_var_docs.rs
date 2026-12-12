@@ -2248,6 +2248,14 @@ const POSTGRES_AND_SEGMENT_STORE_DOCS: &[EnvVarDoc] = &[
                       exclusive with `ZINDER_STORAGE__POSTGRES__READ_URL`.",
     },
     EnvVarDoc {
+        name: "ZINDER_STORAGE__POSTGRES__MIGRATE_URL",
+        toml_path: "storage.postgres.migrate_url",
+        used_by: &["zinder migrate"],
+        requirement: Requirement::ConditionalOn("storage.engine=postgres"),
+        sensitive: true,
+        description: "Schema owner URL for migrations. Supply it only to `zinder migrate`.",
+    },
+    EnvVarDoc {
         name: "ZINDER_STORAGE__POSTGRES__WRITE_URL",
         toml_path: "storage.postgres.write_url",
         used_by: &["zinder-ingest"],

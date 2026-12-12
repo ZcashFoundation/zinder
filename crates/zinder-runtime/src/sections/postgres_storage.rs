@@ -154,6 +154,9 @@ impl FromStr for S3AddressingStyleSetting {
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct PostgresStorageSection {
+    /// Schema owner URL reserved for the migration command.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub migrate_url: Option<SecretInput>,
     /// Read-only PostgreSQL URL (`postgres://...`) for serving roles. Mutually exclusive with `read_url_path`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub read_url: Option<SecretInput>,
@@ -193,7 +196,8 @@ impl PostgresStorageSection {
     /// Reports whether every field in `[storage.postgres]` is unset.
     #[must_use]
     pub const fn is_empty(&self) -> bool {
-        self.read_url.is_none()
+        self.migrate_url.is_none()
+            && self.read_url.is_none()
             && self.read_url_path.is_none()
             && self.write_url.is_none()
             && self.write_url_path.is_none()
@@ -421,6 +425,22 @@ pub enum ResolvedSegmentStoreSettings {
         /// Per-request timeout.
         request_timeout: Duration,
     },
+}
+
+/// Resolves the dedicated owner connection without consulting either runtime URL.
+pub fn resolve_postgres_migration_storage(
+    section: &PostgresStorageSection,
+) -> Result<ResolvedPostgresPoolSettings, ConfigError> {
+    let owner = section
+        .migrate_url
+        .as_ref()
+        .ok_or(ConfigError::MissingField {
+            field: "storage.postgres.migrate_url",
+        })?;
+    resolve_postgres_common(
+        section,
+        SecretString::from(owner.expose_secret().to_owned()),
+    )
 }
 
 /// Resolves writer-role PostgreSQL pool settings (`storage.postgres.write_url*`).

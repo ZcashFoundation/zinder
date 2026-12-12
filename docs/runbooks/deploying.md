@@ -47,6 +47,37 @@ A `rocksdb` deployment cannot spread readers across hosts. The shipped [deploy/k
 
 ### Stateless readers on PostgreSQL
 
+Before the first writer starts, choose a dedicated database and a fresh schema.
+Use a schema owner separate from the writer and reader logins. The owner
+needs permission to create the schema unless it already owns an empty one.
+Have an administrator create the `zinder_writer` and `zinder_reader` NOLOGIN
+roles in advance if the owner lacks `CREATEROLE`. These groups are shared
+across the cluster, so use them only within one trust boundary.
+
+1. Supply the owner's URL to a separate migration job as
+   `ZINDER_STORAGE__POSTGRES__MIGRATE_URL`. Set `ZINDER_STORAGE__ENGINE=postgres`,
+   the same schema and TLS settings as the writer, and run
+   `zinder migrate plan`, `zinder migrate apply`, then `zinder migrate verify`.
+   If the connection drops, run `apply` again. A non-empty schema without
+   the ledger requires a fresh build.
+2. As database administrator, restrict object creation and grant each login
+   its group. Replace the database and login names in this example.
+   Revoking temporary objects from `PUBLIC` affects all users of the database.
+
+   ```sql
+   REVOKE CREATE, TEMP ON DATABASE zinder FROM PUBLIC;
+   REVOKE CREATE ON SCHEMA public FROM PUBLIC;
+   GRANT zinder_writer TO index_login;
+   GRANT zinder_reader TO serve_login;
+   ```
+
+3. Start the writer and readers without the owner URL. Both commands refuse
+   roles with schema or database creation privileges, temporary object
+   privileges, or role administration privileges. Check inherited grants if
+   startup fails. Keep a database backup and matching segment objects for
+   rollback. [Migration commands](../reference/configuration.md#storage-migrations)
+   describe the checks.
+
 With `storage.engine = "postgres"` (`ZINDER_STORAGE__ENGINE=postgres`), readers keep no local state. You can replace, scale, and upgrade them one at a time. A `postgres` deployment has these parts:
 
 - **One writer:** `zinder index` with `ZINDER_STORAGE__POSTGRES__WRITE_URL`. A lease in the database fences the writer, so only one writer commits at a time.

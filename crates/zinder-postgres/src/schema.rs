@@ -1,9 +1,11 @@
 //! PostgreSQL canonical schema definition (`postgres-canonical-v1`) and least-privilege setup.
 
-use tokio_postgres::types::Type;
+use sha2::{Digest, Sha256};
+use tokio_postgres::{Transaction, types::Type};
+use zinder_store::StoreAdmissionError;
 
-use crate::PostgresStoreError;
 use crate::connection::PostgresClientPool;
+use crate::{PostgresPoolConfig, PostgresStoreError};
 
 /// Durable PostgreSQL physical schema version identifier.
 pub const CANONICAL_SCHEMA_FORMAT_VERSION: u16 = 1;
@@ -30,35 +32,6 @@ pub(crate) fn admit_header(row: &tokio_postgres::Row) -> Result<(), PostgresStor
         row.try_get("migrating").map_err(invalid)?,
     )?;
     Ok(())
-}
-
-/// Only a namespace with no relations can be initialized. A metadata table
-/// without the frozen fields belongs to a different storage lineage.
-pub(crate) async fn probe_header(pool: &PostgresClientPool) -> Result<bool, PostgresStoreError> {
-    let schema = validate_schema_name(pool.schema_name())?;
-    let shape = pool.query_typed_opt(
-        "locating the canonical header",
-        "SELECT EXISTS (SELECT 1 FROM pg_class WHERE relnamespace = to_regnamespace($1)),
-                (SELECT count(*) FROM pg_attribute
-                 WHERE attrelid = to_regclass($1 || '.store_metadata') AND NOT attisdropped
-                   AND attname IN ('store_identity', 'schema_version', 'compat_floor', 'migration_journal'))",
-        &[(&schema, Type::TEXT)],
-    ).await?.ok_or_else(|| PostgresStoreError::admission("missing schema probe"))?;
-    if !shape.get::<_, bool>(0) {
-        return Ok(false);
-    }
-    if shape.get::<_, i64>(1) != 4 {
-        return Err(zinder_store::StoreAdmissionError::RebuildRequired.into());
-    }
-    if let Some(row) = pool.query_typed_opt(
-        "admitting the canonical header",
-        &format!("SELECT store_identity, schema_version, compat_floor, migration_journal IS NOT NULL AS migrating
-                  FROM {schema}.store_metadata WHERE id = 1"),
-        &[],
-    ).await? {
-        admit_header(&row)?;
-    }
-    Ok(true)
 }
 
 const REQUIRED_TABLES: &[&str] = &[
@@ -100,348 +73,160 @@ pub fn validate_schema_name(raw: &str) -> Result<&str, PostgresStoreError> {
     Ok(raw)
 }
 
-/// Verifies all `postgres-canonical-v1` tables exist or creates them when absent.
-///
-/// Pre-provisioned least-privilege schemas owned by a separate role (where the
-/// writer lacks `CREATE` privileges) pass via `to_regclass` probes without running DDL.
-pub(crate) async fn ensure_schema_initialized(
-    pool: &PostgresClientPool,
-) -> Result<(), PostgresStoreError> {
-    let schema = validate_schema_name(pool.schema_name())?;
-    if probe_header(pool).await? {
-        return verify_required_tables_present(pool, schema).await;
-    }
+const BASELINE: &str = include_str!("../migrations/0001_canonical.sql");
 
-    let schema_exists: bool = pool
-        .query_typed_opt(
-            "checking postgres schema namespace existence",
-            "SELECT EXISTS (SELECT 1 FROM pg_namespace WHERE nspname = $1)",
-            &[(&schema, Type::TEXT)],
-        )
-        .await?
-        .is_some_and(|row| row.get(0));
-
-    let ddl = if schema_exists {
-        render_tables_ddl(schema)
-    } else {
-        render_schema_ddl(schema)
-    };
-    pool.batch_execute("initializing postgres canonical schema DDL", &ddl)
-        .await
+/// Applies the embedded baseline and grants in the same transaction as its ledger entry.
+/// An existing store must already have a valid ledger. No 0.x schema is modified.
+pub async fn apply_migrations(config: PostgresPoolConfig) -> Result<(), PostgresStoreError> {
+    let pool = PostgresClientPool::new_async(config).await?;
+    let schema = pool.schema_name().to_owned();
+    pool.with_write_transaction("applying canonical migrations", move |txn| {
+        Box::pin(async move {
+            // Role creation is shared across schemas in this database.
+            txn.batch_execute("SELECT pg_advisory_xact_lock(917661204, 1)")
+                .await
+                .map_err(|err| PostgresStoreError::sql("locking canonical migrations", &err))?;
+            if inspect(&txn, &schema).await?.is_none() {
+                let exists = txn
+                    .query_one("SELECT to_regnamespace($1) IS NOT NULL", &[&schema])
+                    .await
+                    .map_err(|err| PostgresStoreError::sql("locating schema", &err))?
+                    .get::<_, bool>(0);
+                if !exists {
+                    txn.batch_execute(&format!("CREATE SCHEMA {schema}"))
+                        .await
+                        .map_err(|err| {
+                            PostgresStoreError::sql("creating canonical schema", &err)
+                        })?;
+                }
+                txn.batch_execute(&BASELINE.replace("@schema@", &schema))
+                    .await
+                    .map_err(|err| PostgresStoreError::sql("applying canonical baseline", &err))?;
+                txn.execute(
+                    &format!(
+                        "INSERT INTO {schema}.schema_migrations (version, checksum) VALUES (1, $1)"
+                    ),
+                    &[&Sha256::digest(BASELINE).as_slice()],
+                )
+                .await
+                .map_err(|err| PostgresStoreError::sql("recording canonical migration", &err))?;
+                inspect(&txn, &schema).await?;
+            }
+            Ok((txn, ()))
+        })
+    })
+    .await
 }
 
-async fn verify_required_tables_present(
-    pool: &PostgresClientPool,
-    schema: &str,
-) -> Result<(), PostgresStoreError> {
-    let qualified: Vec<String> = REQUIRED_TABLES
-        .iter()
-        .map(|table| format!("{schema}.{table}"))
-        .collect();
-    let rows = pool
-        .query_typed(
-            "verifying pre-created postgres canonical tables",
-            "SELECT req, to_regclass(req)::text FROM unnest($1::text[]) AS req",
-            &[(&qualified, Type::TEXT_ARRAY)],
+/// Returns the verified schema version, or `None` for an empty namespace.
+pub async fn migration_status(
+    config: PostgresPoolConfig,
+) -> Result<Option<u16>, PostgresStoreError> {
+    let pool = PostgresClientPool::new_async(config).await?;
+    inspect_pool(&pool).await
+}
+
+/// Refuses runtime credentials that can create objects, including inherited privileges.
+pub async fn check_runtime_role(config: PostgresPoolConfig) -> Result<(), PostgresStoreError> {
+    let pool = PostgresClientPool::new_async(config).await?;
+    let row = pool
+        .query_typed_opt(
+            "checking runtime privileges",
+            "SELECT rolcreatedb OR rolcreaterole OR rolsuper
+             OR has_database_privilege(current_database(), 'CREATE,TEMP')
+             OR EXISTS (SELECT FROM pg_namespace WHERE has_schema_privilege(oid, 'CREATE'))
+         FROM pg_roles WHERE rolname = current_user",
+            &[],
         )
         .await?;
-    for row in rows {
-        let name: String = row.get(0);
-        let regclass: Option<String> = row.get(1);
-        if regclass.is_none() {
-            return Err(PostgresStoreError::AdmissionRefused {
-                reason: format!(
-                    "required table {name} is missing in pre-created schema '{schema}'"
-                ),
-            });
-        }
+    if row.is_none_or(|row| row.get::<_, bool>(0)) {
+        return Err(PostgresStoreError::admission(
+            "runtime role can create objects: remove CREATE, TEMP, and role administration privileges, and use the schema owner only for zinder migrate",
+        ));
+    }
+    require_schema(&pool).await
+}
+
+pub(crate) async fn require_schema(pool: &PostgresClientPool) -> Result<(), PostgresStoreError> {
+    if !probe_header(pool).await? {
+        return Err(PostgresStoreError::admission(
+            "empty PostgreSQL schema: run zinder migrate apply before starting Zinder",
+        ));
     }
     Ok(())
 }
 
-/// Renders the idempotent PostgreSQL DDL for `schema`.
-#[must_use]
-pub fn render_schema_ddl(schema: &str) -> String {
-    format!(
-        "\nCREATE SCHEMA IF NOT EXISTS {schema};\n{}",
-        render_tables_ddl(schema),
-    )
+pub(crate) async fn probe_header(pool: &PostgresClientPool) -> Result<bool, PostgresStoreError> {
+    Ok(inspect_pool(pool).await?.is_some())
 }
 
-fn render_tables_ddl(schema: &str) -> String {
-    format!(
-        "{}\n{}\n{}\n{}\n{}\n{}",
-        render_metadata_and_header_ddl(schema),
-        render_segment_and_live_ddl(schema),
-        render_archive_and_mempool_ddl(schema),
-        render_standard_fee_ddl(schema),
-        render_writer_park_ddl(schema),
-        render_tree_state_verification_ddl(schema),
-    )
+async fn inspect_pool(pool: &PostgresClientPool) -> Result<Option<u16>, PostgresStoreError> {
+    let schema = pool.schema_name().to_owned();
+    pool.with_read_transaction("admitting canonical schema", move |txn| {
+        Box::pin(async move {
+            let version = inspect(&txn, &schema).await?;
+            Ok((txn, version))
+        })
+    })
+    .await
 }
 
-/// The first block a writer's build cannot decode, and whether the writer's
-/// node abandoned the visible tip at or above it.
-///
-/// The row outlives the lease term that wrote it: a successor writer clears
-/// it only once it commits a block at or above `undecodable_height` or finds
-/// that no upgrade table activates an undecodable branch at or below it, and
-/// otherwise records it again.
-fn render_writer_park_ddl(schema: &str) -> String {
-    format!(
-        "CREATE TABLE IF NOT EXISTS {schema}.canonical_writer_park (
-            id SMALLINT PRIMARY KEY CHECK (id = 1),
-            undecodable_height INT8 NOT NULL CHECK (undecodable_height BETWEEN 0 AND 4294967295),
-            consensus_branch_id INT8 NOT NULL CHECK (consensus_branch_id BETWEEN 0 AND 4294967295),
-            transaction_version INT8 NULL CHECK (transaction_version BETWEEN 0 AND 4294967295),
-            tip_unconfirmed BOOLEAN NOT NULL,
-            lease_term INT8 NOT NULL,
-            observed_at TIMESTAMPTZ NOT NULL
-        );"
-    )
-}
-
-/// Where the tree-state verification pass continues its cycle, and the
-/// damage it found, which every reader refuses traffic over.
-///
-/// A damage site names a height unless it is `unknown`. The row outlives the
-/// lease term that wrote it, and only a pass that finds the damaged row
-/// intact again clears its damage.
-fn render_tree_state_verification_ddl(schema: &str) -> String {
-    format!(
-        "CREATE TABLE IF NOT EXISTS {schema}.tree_state_verification (
-            id SMALLINT PRIMARY KEY CHECK (id = 1),
-            next_height INT8 NOT NULL CHECK (next_height BETWEEN 0 AND 4294967295),
-            damage_site TEXT NULL CHECK (damage_site IN ('row', 'at_or_above', 'unknown')),
-            damage_height INT8 NULL CHECK (damage_height BETWEEN 0 AND 4294967295),
-            damage_pool TEXT NULL,
-            lease_term INT8 NOT NULL,
-            revision INT8 NOT NULL CHECK (revision >= 1),
-            recorded_at TIMESTAMPTZ NOT NULL,
-            CHECK ((damage_height IS NULL) = (damage_site IS NULL OR damage_site = 'unknown')),
-            CHECK (damage_pool IS NULL OR damage_site IS NOT NULL)
-        );"
-    )
-}
-
-fn render_standard_fee_ddl(schema: &str) -> String {
-    format!(
-        "CREATE TABLE IF NOT EXISTS {schema}.canonical_standard_fee (
-            id SMALLINT PRIMARY KEY CHECK (id = 1),
-            standard_fee_zatoshis INT8 NOT NULL CHECK (standard_fee_zatoshis > 0),
-            estimator_version INT8 NOT NULL CHECK (estimator_version BETWEEN 0 AND 4294967295),
-            epoch_id INT8 NOT NULL,
-            tip_height INT8 NOT NULL,
-            tip_hash BYTEA NOT NULL,
-            lease_term INT8 NOT NULL,
-            observed_at TIMESTAMPTZ NOT NULL
-        );"
-    )
-}
-
-fn render_metadata_and_header_ddl(schema: &str) -> String {
-    let identity = zinder_store::CANONICAL_STORE_IDENTITY;
-    let floor = POSTGRES_HEADER.compat_floor;
-    format!(
-        r"
-CREATE TABLE IF NOT EXISTS {schema}.store_metadata (
-    id SMALLINT PRIMARY KEY CHECK (id = 1),
-    canonical_identity TEXT NOT NULL,
-    store_identity TEXT NOT NULL DEFAULT '{identity}',
-    schema_version INT4 NOT NULL,
-    compat_floor INT4 NOT NULL DEFAULT {floor},
-    migration_journal BYTEA,
-    network TEXT NOT NULL,
-    raw_blob_retention TEXT NOT NULL,
-    reorg_window_blocks INT4 NOT NULL,
-    history_first_height INT8 NOT NULL,
-    history_predecessor_height INT8 NOT NULL,
-    history_predecessor_hash BYTEA NOT NULL,
-    history_predecessor_timestamp INT8 NOT NULL,
-    history_predecessor_seed BYTEA NOT NULL,
-    history_predecessor_digest BYTEA NOT NULL,
-    construction_manifest_version INT4 NOT NULL,
-    construction_manifest_sha256 BYTEA NOT NULL,
-    cursor_auth_key BYTEA NOT NULL,
-    activation_schedule_json TEXT NULL,
-    segment_blocks INT4 NOT NULL,
-    ready BOOLEAN NOT NULL,
-    visible_epoch_id INT8 NOT NULL,
-    visible_tip_height INT8 NOT NULL,
-    visible_tip_hash BYTEA NOT NULL,
-    visible_tip_time INT8 NOT NULL,
-    visible_tip_commitment_sizes BYTEA NOT NULL,
-    visible_tip_frontiers BYTEA NOT NULL,
-    visible_event_sequence INT8 NOT NULL,
-    settled_tip_height INT8 NOT NULL,
-    settled_tip_hash BYTEA NOT NULL,
-    sequence_digest_version INT4 NOT NULL,
-    sequence_block_count INT8 NOT NULL,
-    sequence_digest BYTEA NOT NULL,
-    oldest_retained_event_sequence INT8 NOT NULL,
-    epoch_created_at_ms INT8 NOT NULL,
-    visible_tip_published_at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp(),
-    updated_at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp()
-);
-
-CREATE TABLE IF NOT EXISTS {schema}.canonical_writer_fence (
-    id SMALLINT PRIMARY KEY CHECK (id = 1),
-    owner_id TEXT NOT NULL,
-    lease_term INT8 NOT NULL,
-    lease_expires_at TIMESTAMPTZ NOT NULL,
-    fenced_at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp()
-);
-
-CREATE TABLE IF NOT EXISTS {schema}.chain_epoch (
-    epoch_id INT8 PRIMARY KEY,
-    visible_tip_height INT8 NOT NULL,
-    visible_tip_hash BYTEA NOT NULL,
-    settled_tip_height INT8 NOT NULL,
-    settled_tip_hash BYTEA NOT NULL,
-    event_sequence INT8 NOT NULL,
-    created_at_ms INT8 NOT NULL,
-    visible_tip_frontiers BYTEA NOT NULL
-);
-"
-    )
-}
-
-fn render_segment_and_live_ddl(schema: &str) -> String {
-    format!(
-        r"
-CREATE TABLE IF NOT EXISTS {schema}.settled_segment_catalog (
-    start_height INT8 PRIMARY KEY,
-    end_height INT8 NOT NULL UNIQUE,
-    end_hash BYTEA NOT NULL,
-    segment_blocks INT4 NOT NULL,
-    modules_mask INT4 NOT NULL,
-    shielded_content_sha256 BYTEA NOT NULL,
-    shielded_file_sha256 BYTEA NOT NULL,
-    shielded_index_sha256 BYTEA NOT NULL,
-    shielded_byte_len INT8 NOT NULL,
-    supplement_content_sha256 BYTEA NULL,
-    supplement_file_sha256 BYTEA NULL,
-    supplement_index_sha256 BYTEA NULL,
-    supplement_byte_len INT8 NULL,
-    raw_block_content_sha256 BYTEA NULL,
-    raw_block_file_sha256 BYTEA NULL,
-    raw_block_index_sha256 BYTEA NULL,
-    raw_block_byte_len INT8 NULL,
-    end_sequence_digest_version INT4 NOT NULL,
-    end_sequence_block_count INT8 NOT NULL,
-    end_sequence_digest BYTEA NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS {schema}.block_header (
-    height INT8 PRIMARY KEY,
-    block_hash BYTEA NOT NULL UNIQUE,
-    previous_block_hash BYTEA NOT NULL,
-    block_time INT8 NOT NULL,
-    header_bytes BYTEA NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS {schema}.live_tail_block (
-    height INT8 PRIMARY KEY,
-    block_hash BYTEA NOT NULL,
-    previous_block_hash BYTEA NOT NULL,
-    compact_block_bytes BYTEA NOT NULL,
-    compact_block_proto BYTEA NOT NULL,
-    canonical_replay_bytes BYTEA NOT NULL,
-    raw_block_bytes BYTEA NULL,
-    raw_tx_slices_bytes BYTEA NULL
-);
-
-ALTER TABLE {schema}.live_tail_block ALTER COLUMN raw_block_bytes SET STORAGE EXTERNAL;
-
-CREATE TABLE IF NOT EXISTS {schema}.transaction_location (
-    transaction_id BYTEA PRIMARY KEY,
-    block_height INT8 NOT NULL,
-    block_hash BYTEA NOT NULL,
-    tx_index INT4 NOT NULL,
-    is_coinbase BOOLEAN NOT NULL,
-    raw_offset INT8 NOT NULL,
-    raw_len INT8 NOT NULL,
-    serialized_digest BYTEA NULL
-);
-
-CREATE INDEX IF NOT EXISTS idx_{schema}_transaction_location_height
-    ON {schema}.transaction_location (block_height);
-"
-    )
-}
-
-fn render_archive_and_mempool_ddl(schema: &str) -> String {
-    format!(
-        r"
-CREATE TABLE IF NOT EXISTS {schema}.subtree_root (
-    protocol INT2 NOT NULL,
-    subtree_index INT4 NOT NULL,
-    root_hash BYTEA NOT NULL,
-    completing_height INT8 NOT NULL,
-    PRIMARY KEY (protocol, subtree_index)
-);
-
-CREATE TABLE IF NOT EXISTS {schema}.tree_state_checkpoint (
-    height INT8 PRIMARY KEY,
-    block_hash BYTEA NOT NULL,
-    block_time INT8 NOT NULL,
-    frontiers_bytes BYTEA NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS {schema}.chain_event (
-    event_sequence INT8 PRIMARY KEY,
-    event_kind INT2 NOT NULL,
-    epoch_id INT8 NOT NULL,
-    payload_bytes BYTEA NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS {schema}.displaced_block (
-    displacement_event_sequence INT8 NOT NULL,
-    block_height INT8 NOT NULL,
-    block_hash BYTEA NOT NULL,
-    summary_payload BYTEA NOT NULL,
-    detail_payload BYTEA NOT NULL,
-    PRIMARY KEY (displacement_event_sequence, block_height, block_hash)
-);
-
-CREATE INDEX IF NOT EXISTS idx_{schema}_displaced_block_hash
-    ON {schema}.displaced_block (block_hash, displacement_event_sequence DESC);
-
-CREATE TABLE IF NOT EXISTS {schema}.displaced_root (
-    final_root_bytes BYTEA NOT NULL,
-    protocol INT2 NOT NULL,
-    displacement_event_sequence INT8 NOT NULL,
-    block_height INT8 NOT NULL,
-    block_hash BYTEA NOT NULL,
-    PRIMARY KEY (final_root_bytes, protocol, displacement_event_sequence, block_height, block_hash)
-);
-
-CREATE TABLE IF NOT EXISTS {schema}.mempool_writer_state (
-    id SMALLINT PRIMARY KEY CHECK (id = 1),
-    writer_term INT8 NOT NULL,
-    writer_identity TEXT NOT NULL,
-    snapshot_epoch INT8 NOT NULL,
-    certified_tip_height INT8,
-    certified_tip_hash BYTEA,
-    certification_lost_at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp(),
-    CHECK ((certified_tip_height IS NULL) = (certified_tip_hash IS NULL)),
-    latest_sequence INT8 NOT NULL,
-    oldest_retained_sequence INT8 NOT NULL,
-    heartbeat_expires_at TIMESTAMPTZ NOT NULL,
-    network TEXT NOT NULL,
-    updated_at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp()
-);
-
-CREATE TABLE IF NOT EXISTS {schema}.mempool_tx (
-    transaction_id BYTEA PRIMARY KEY,
-    added_sequence INT8 NOT NULL,
-    entry_bytes BYTEA NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS {schema}.mempool_event (
-    event_sequence INT8 PRIMARY KEY,
-    envelope_bytes BYTEA NOT NULL
-);
-"
-    )
+async fn inspect(txn: &Transaction<'_>, schema: &str) -> Result<Option<u16>, PostgresStoreError> {
+    let shape = txn.query_typed_one(
+        "SELECT EXISTS (SELECT FROM pg_class WHERE relnamespace = to_regnamespace($1))
+             OR EXISTS (SELECT FROM pg_proc WHERE pronamespace = to_regnamespace($1))
+             OR EXISTS (SELECT FROM pg_type WHERE typnamespace = to_regnamespace($1)),
+             (SELECT count(*) FROM pg_attribute
+              WHERE attrelid = to_regclass($1 || '.store_metadata') AND NOT attisdropped
+                AND attname IN ('id','store_identity','schema_version','compat_floor','migration_journal')),
+             to_regclass($1 || '.schema_migrations') IS NOT NULL",
+        &[(&schema, Type::TEXT)],
+    ).await.map_err(|err| PostgresStoreError::sql("locating canonical header", &err))?;
+    if !shape.get::<_, bool>(0) {
+        return Ok(None);
+    }
+    if shape.get::<_, i64>(1) != 5 || !shape.get::<_, bool>(2) {
+        return Err(StoreAdmissionError::RebuildRequired.into());
+    }
+    let header = txn.query_typed_opt(
+        &format!("SELECT store_identity, schema_version, compat_floor, migration_journal IS NOT NULL AS migrating
+                  FROM {schema}.store_metadata WHERE id = 1"), &[],
+    ).await.map_err(|err| PostgresStoreError::sql("admitting canonical header", &err))?;
+    let version = if let Some(row) = header {
+        admit_header(&row)?;
+        u16::try_from(row.get::<_, i32>("schema_version"))
+            .map_err(|_| StoreAdmissionError::RebuildRequired)?
+    } else {
+        CANONICAL_SCHEMA_FORMAT_VERSION
+    };
+    let ledger = txn.query_typed_opt(&format!(
+        "SELECT checksum, backfill_cursor IS NOT NULL FROM {schema}.schema_migrations WHERE version = 1"
+    ), &[]).await.map_err(|err| PostgresStoreError::sql("reading migration ledger", &err))?
+        .ok_or(StoreAdmissionError::RebuildRequired)?;
+    if ledger.get::<_, bool>(1) {
+        return Err(StoreAdmissionError::MigrationInProgress.into());
+    }
+    if ledger.try_get::<_, &[u8]>(0).ok() != Some(Sha256::digest(BASELINE).as_slice()) {
+        return Err(PostgresStoreError::admission(
+            "migration 1 checksum mismatch",
+        ));
+    }
+    let qualified: Vec<_> = REQUIRED_TABLES
+        .iter()
+        .map(|name| format!("{schema}.{name}"))
+        .collect();
+    if let Some(row) = txn
+        .query_typed_opt(
+            "SELECT name FROM unnest($1::text[]) AS name WHERE to_regclass(name) IS NULL LIMIT 1",
+            &[(&qualified, Type::TEXT_ARRAY)],
+        )
+        .await
+        .map_err(|err| PostgresStoreError::sql("checking required tables", &err))?
+    {
+        return Err(PostgresStoreError::admission(format!(
+            "required table {} is missing",
+            row.get::<_, &str>(0)
+        )));
+    }
+    Ok(Some(version))
 }

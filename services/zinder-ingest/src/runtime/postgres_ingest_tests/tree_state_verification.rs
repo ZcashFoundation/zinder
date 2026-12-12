@@ -241,7 +241,7 @@ impl VerifiedStore {
             CancellationToken::new(),
             zinder_testkit::JsonRpcTestServer::start([tip_stub(tip)])?,
         )?;
-        let config = fixture_writer_config(&fixture)?;
+        let config = fixture_writer_config(&fixture).await?;
         let reorg =
             CanonicalReorgPolicy::new(fixture.command_config.runtime_config.reorg_window_blocks)?;
         let activations = Arc::new(zinder_testkit::sample_regtest_upgrade_activations());

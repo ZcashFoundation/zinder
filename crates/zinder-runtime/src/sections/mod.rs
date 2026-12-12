@@ -44,8 +44,9 @@ pub use postgres_storage::{
     DEFAULT_POSTGRES_STATEMENT_TIMEOUT_MS, DEFAULT_SEGMENT_STORE_REGION,
     DEFAULT_SEGMENT_STORE_REQUEST_TIMEOUT_MS, PostgresSslModeSetting, PostgresStorageSection,
     ResolvedPostgresPoolSettings, ResolvedSegmentStoreSettings, S3AddressingStyleSetting,
-    SegmentStoreSection, StorageEngine, resolve_postgres_reader_storage,
-    resolve_postgres_writer_storage, resolve_segment_store_settings,
+    SegmentStoreSection, StorageEngine, resolve_postgres_migration_storage,
+    resolve_postgres_reader_storage, resolve_postgres_writer_storage,
+    resolve_segment_store_settings,
 };
 pub use runtime_service::RuntimeService;
 pub use security::{DEFAULT_ALLOW_PUBLIC_BIND, SecuritySection, resolve_allow_public_bind};

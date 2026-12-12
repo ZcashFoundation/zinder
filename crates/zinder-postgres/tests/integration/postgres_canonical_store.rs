@@ -58,6 +58,12 @@ struct PostgresTestEnv {
 
 impl PostgresTestEnv {
     async fn setup(slug: &str) -> Result<Self> {
+        let env = Self::empty(slug).await?;
+        zinder_postgres::apply_migrations(env.write_pool_config()).await?;
+        Ok(env)
+    }
+
+    async fn empty(slug: &str) -> Result<Self> {
         let write_raw = std::env::var("ZINDER_TEST_POSTGRES_DATABASE_URL").map_err(|_| {
             eyre!("ZINDER_TEST_POSTGRES_DATABASE_URL must be set to run ignored postgres tests")
         })?;
@@ -2768,8 +2774,8 @@ fn replace_postgres_credentials(base_url: &str, role: &str, pass: &str) -> Resul
 
 #[tokio::test]
 #[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
-async fn precreated_empty_schema_initializes_without_database_create_privilege() -> Result<()> {
-    let env = PostgresTestEnv::setup("precreated_schema").await?;
+async fn writer_cannot_initialize_an_empty_schema_even_when_it_owns_it() -> Result<()> {
+    let env = PostgresTestEnv::empty("precreated_schema").await?;
     let role = format!("zpg_lim_{}", std::process::id());
     let pass = "local_test_pass_only_1";
     let (client, connection) =
@@ -2795,7 +2801,28 @@ async fn precreated_empty_schema_initializes_without_database_create_privilege()
     assert!(!priv_row.get::<_, bool>(0));
 
     let limited_url = replace_postgres_credentials(env.write_url.expose_secret(), &role, pass)?;
-    let outcome = run_precreated_schema_construction(&env, limited_url).await;
+    let mut pool = env.write_pool_config();
+    pool.database_url = limited_url;
+    let mut cfg = env.writer_config("not-a-migrator", 2, Duration::from_secs(60));
+    cfg.pool = pool.clone();
+    let attempt = PostgresCanonicalWriter::open_ready(
+        cfg,
+        Network::ZcashRegtest,
+        RawBlobRetention::None,
+        CanonicalReorgPolicy::new(10)?,
+        &sample_regtest_upgrade_activations(),
+    )
+    .await;
+    assert!(
+        matches!(attempt, Err(PostgresStoreError::AdmissionRefused { reason })
+        if reason.contains("migrate apply"))
+    );
+    assert_eq!(zinder_postgres::migration_status(pool).await?, None);
+    assert!(
+        zinder_postgres::check_runtime_role(env.write_pool_config())
+            .await
+            .is_err()
+    );
     let cleanup_sql = format!(
         "DROP SCHEMA IF EXISTS \"{}\" CASCADE; DROP ROLE IF EXISTS \"{role}\";",
         env.schema_name
@@ -2803,48 +2830,12 @@ async fn precreated_empty_schema_initializes_without_database_create_privilege()
     let _ = client.batch_execute(&cleanup_sql).await;
     drop(client);
     driver.abort();
-    outcome
+    Ok(())
 }
 
 async fn db_name_from_client(client: &tokio_postgres::Client) -> Result<String> {
     let row = client.query_one("SELECT current_database()", &[]).await?;
     Ok(row.get(0))
-}
-
-async fn run_precreated_schema_construction(
-    env: &PostgresTestEnv,
-    limited_url: SecretString,
-) -> Result<()> {
-    let activations = sample_regtest_upgrade_activations();
-    let initial = build_synthetic_chain(activations.network(), 2, 3, false)?;
-    let tip = BlockId::new(
-        BlockHeight::new(2),
-        initial[1].facts.block_header.block_hash,
-    );
-    let plan = CanonicalStoreBuildPlan::complete(
-        &activations,
-        0,
-        tip,
-        RawBlobRetention::None,
-        CanonicalReorgPolicy::new(10)?,
-    )?;
-    let mut pool_cfg = PostgresPoolConfig::new(limited_url, &env.schema_name);
-    pool_cfg.ssl_mode = PostgresSslMode::Prefer;
-    pool_cfg.max_connections = NonZeroU16::new(4).unwrap_or(NonZeroU16::MIN);
-    let mut writer_cfg = PostgresWriterConfig::new(pool_cfg, Arc::clone(&env.blob_store), "lim-1");
-    writer_cfg.segment_blocks = 2;
-    let mut builder =
-        PostgresCanonicalBuilder::begin_construction(writer_cfg, plan, CURSOR_AUTH_KEY).await?;
-    builder.bulk_load_blocks(initial, Vec::new()).await?;
-    let (_writer, fence) = builder
-        .finish_baseline(
-            tip,
-            UnixTimestampMillis::new(1_700_000_005_000),
-            &activations,
-        )
-        .await?;
-    assert_eq!(fence.visible_tip(), tip);
-    Ok(())
 }
 
 #[tokio::test]
@@ -3634,7 +3625,7 @@ async fn reader_refresh_requires_readmission_after_store_rebuilds() -> Result<()
 #[tokio::test]
 #[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
 async fn pre_header_metadata_is_refused_before_any_application_table_is_read() -> Result<()> {
-    let env = PostgresTestEnv::setup("pre_header").await?;
+    let env = PostgresTestEnv::empty("pre_header").await?;
     let (client, connection) =
         tokio_postgres::connect(env.write_url.expose_secret(), NoTls).await?;
     let driver = tokio::spawn(connection);
@@ -4046,5 +4037,136 @@ async fn assert_prefetch_cancels(
         Err(PostgresStoreError::Cancelled)
     ));
     assert_eq!(probe.waiting.load(Ordering::SeqCst), 0);
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn migration_checks_the_ledger_even_with_a_current_header() -> Result<()> {
+    use zinder_postgres::{apply_migrations, migration_status};
+    let env = PostgresTestEnv::empty("ledger").await?;
+    assert_eq!(migration_status(env.write_pool_config()).await?, None);
+    apply_migrations(env.write_pool_config()).await?;
+    let writer = build_fee_test_writer(&env).await?;
+    apply_migrations(env.write_pool_config()).await?;
+    assert_eq!(migration_status(env.write_pool_config()).await?, Some(1));
+    assert_eq!(
+        env.count_query(&format!(
+            "SELECT COUNT(*) FROM {}.schema_migrations",
+            env.schema_name
+        ))
+        .await?,
+        1
+    );
+    let (client, connection) =
+        tokio_postgres::connect(env.write_url.expose_secret(), NoTls).await?;
+    let driver = tokio::spawn(connection);
+    let schema = &env.schema_name;
+    client
+        .batch_execute(&format!(
+            "UPDATE {schema}.schema_migrations SET checksum = repeat('x', 32)::bytea"
+        ))
+        .await?;
+    assert!(
+        matches!(apply_migrations(env.write_pool_config()).await, Err(PostgresStoreError::AdmissionRefused { reason }) if reason.contains("checksum"))
+    );
+    client
+        .batch_execute(&format!("DROP TABLE {schema}.schema_migrations"))
+        .await?;
+    assert!(matches!(
+        apply_migrations(env.write_pool_config()).await,
+        Err(PostgresStoreError::Header(
+            zinder_store::StoreAdmissionError::RebuildRequired
+        ))
+    ));
+    assert!(matches!(
+        probe_ready_store(&env.read_pool_config(), Network::ZcashRegtest).await,
+        Err(PostgresStoreError::Header(
+            zinder_store::StoreAdmissionError::RebuildRequired
+        ))
+    ));
+    drop(writer);
+    driver.abort();
+    env.cleanup().await
+}
+
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn migration_separates_runtime_roles_and_refuses_create_grants() -> Result<()> {
+    let env = PostgresTestEnv::setup("privileges").await?;
+    let (admin, connection) = tokio_postgres::connect(env.write_url.expose_secret(), NoTls).await?;
+    let driver = tokio::spawn(connection);
+    let database = format!("zpg_privileges_{}", std::process::id());
+    admin
+        .batch_execute(&format!("CREATE DATABASE {database}"))
+        .await?;
+    let mut url = url::Url::parse(env.write_url.expose_secret())?;
+    url.set_path(&database);
+    let outcome = check_runtime_grants(&env, url, &database).await;
+    admin
+        .batch_execute(&format!("DROP DATABASE {database} WITH (FORCE)"))
+        .await?;
+    driver.abort();
+    env.cleanup().await?;
+    outcome
+}
+
+async fn check_runtime_grants(env: &PostgresTestEnv, url: url::Url, database: &str) -> Result<()> {
+    use zinder_postgres::check_runtime_role;
+    let (admin, connection) = tokio_postgres::connect(url.as_str(), NoTls).await?;
+    let driver = tokio::spawn(connection);
+    let schema = &env.schema_name;
+    let pool = PostgresPoolConfig::new(url.as_str().to_owned().into(), schema);
+    zinder_postgres::apply_migrations(pool.clone()).await?;
+    assert!(check_runtime_role(pool).await.is_err());
+    admin
+        .batch_execute(&format!("REVOKE TEMP ON DATABASE {database} FROM PUBLIC"))
+        .await?;
+    for role in ["zinder_writer", "zinder_reader"] {
+        let mut runtime = url.clone();
+        runtime
+            .query_pairs_mut()
+            .append_pair("options", &format!("-crole={role}"));
+        let pool = PostgresPoolConfig::new(runtime.as_str().to_owned().into(), schema);
+        check_runtime_role(pool.clone()).await?;
+        let (client, connection) = tokio_postgres::connect(runtime.as_str(), NoTls).await?;
+        let runtime_driver = tokio::spawn(connection);
+        for sql in [
+            format!("CREATE TABLE {schema}.forbidden (id INT)"),
+            format!("DELETE FROM {schema}.schema_migrations"),
+            format!("UPDATE {schema}.store_metadata SET schema_version = 99"),
+        ] {
+            let error = client
+                .batch_execute(&sql)
+                .await
+                .err()
+                .ok_or_else(|| eyre!("{role} executed {sql}"))?;
+            assert_eq!(
+                error.code(),
+                Some(&tokio_postgres::error::SqlState::INSUFFICIENT_PRIVILEGE)
+            );
+        }
+        if role == "zinder_writer" {
+            let mut cfg = env.writer_config("limited", 2, Duration::from_secs(60));
+            cfg.pool = pool.clone();
+            build_fee_test_writer_with_config(cfg).await?;
+        } else {
+            assert!(
+                client
+                    .batch_execute(&format!("DELETE FROM {schema}.block_header"))
+                    .await
+                    .is_err()
+            );
+            assert!(probe_ready_store(&pool, Network::ZcashRegtest).await?);
+        }
+        admin
+            .batch_execute(&format!("GRANT CREATE ON SCHEMA {schema} TO {role}"))
+            .await?;
+        assert!(
+            matches!(check_runtime_role(pool).await, Err(PostgresStoreError::AdmissionRefused{reason}) if reason.contains("create objects"))
+        );
+        runtime_driver.abort();
+    }
+    driver.abort();
     Ok(())
 }

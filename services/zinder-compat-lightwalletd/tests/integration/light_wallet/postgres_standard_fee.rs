@@ -25,6 +25,7 @@ async fn postgres_standard_fee_uses_only_a_current_publication() -> Result<()> {
     let segments = tempfile::tempdir()?;
     let blobs: Arc<dyn SegmentBlobStore> = Arc::new(FsSegmentBlobStore::open(segments.path())?);
     let pool = PostgresPoolConfig::new(url.into(), &schema);
+    zinder_postgres::apply_migrations(pool.clone()).await?;
     let schedule = one_upgrade_per_height()?;
     let policy = CanonicalReorgPolicy::new(10)?;
     let config = PostgresWriterConfig::new(pool, blobs, "fee-test");
@@ -77,13 +78,14 @@ async fn postgres_standard_fee_uses_only_a_current_publication() -> Result<()> {
     assert_eq!(read().await?.fee_zat, 2500);
     assert_eq!(node.requests_for("getstandardfee")?.len(), node_calls);
 
-    // Without the fee table, a reader asks the node and a writer refuses
-    // the store.
     client
         .batch_execute(&format!("DROP TABLE {schema}.canonical_standard_fee"))
         .await?;
-    assert_eq!(read().await?.fee_zat, 1000);
-    assert_eq!(node.requests_for("getstandardfee")?.len(), node_calls + 1);
+    assert!(
+        zinder_postgres::probe_ready_store(&config.pool, schedule.network())
+            .await
+            .is_err()
+    );
     let refusal = reopen_writer(&config, &schedule, policy)
         .await
         .err()

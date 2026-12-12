@@ -391,6 +391,11 @@ fn extract_storage_secrets(
         secret_env,
     );
     extract_secret_input(
+        &mut non_secret.storage.postgres.migrate_url,
+        "ZINDER_STORAGE__POSTGRES__MIGRATE_URL",
+        secret_env,
+    );
+    extract_secret_input(
         &mut non_secret.storage.postgres.write_url,
         "ZINDER_STORAGE__POSTGRES__WRITE_URL",
         secret_env,

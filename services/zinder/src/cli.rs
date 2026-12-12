@@ -40,6 +40,8 @@ pub enum Command {
     Index(IndexArgs),
     /// Run a single split-process service role directly.
     Run(RunArgs),
+    /// Inspect or upgrade the canonical store.
+    Migrate(MigrateArgs),
     /// Export or bootstrap signed canonical edge snapshots.
     Snapshot(SnapshotArgs),
     /// Create, verify, or restore coherent private wallet backups.
@@ -51,6 +53,38 @@ pub enum Command {
     /// Run standalone developer test tools.
     #[command(subcommand)]
     Dev(DevCommand),
+}
+
+/// Storage migration command options.
+#[derive(Debug, Args)]
+pub struct MigrateArgs {
+    /// TOML configuration file loaded before environment variables.
+    #[arg(long = "config", global = true)]
+    pub config_path: Option<PathBuf>,
+    /// Operation to perform.
+    #[command(subcommand)]
+    pub action: MigrationAction,
+}
+
+/// Canonical store migration operations.
+#[derive(Clone, Copy, Debug, Subcommand)]
+pub enum MigrationAction {
+    /// Report the installed version and any pending change.
+    Status {
+        /// Emit one credential-free JSON object for support bundles.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show the changes apply would make without writing to storage.
+    Plan,
+    /// Apply pending migrations or resume an interrupted migration.
+    Apply,
+    /// Check the installed schema and migration evidence.
+    Verify,
+    /// Discard unfinished work before cutover.
+    Abort,
+    /// Remove retained rollback generations.
+    Prune,
 }
 
 /// Developer tools isolated from the indexing and serving runtimes.

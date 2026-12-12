@@ -602,6 +602,12 @@ RocksDB stores the identity bytes followed by `schema_version` and
 writes the header and its initial control record or manifest in one batch.
 PostgreSQL uses `store_identity`, `schema_version`, and `compat_floor`.
 Its `canonical_identity` identifies a particular generation of the store.
+A non-empty PostgreSQL schema without `schema_migrations` predates the baseline.
+Only [`zinder migrate apply`](../reference/configuration.md#storage-migrations)
+creates the tables. Migration 1 installs them and records the SHA-256 of the
+embedded SQL in a single transaction. Its backfill cursor is null. The writer
+inserts the first metadata row when construction starts. Readers and writers
+require the ledger checksum and all tables, including `canonical_standard_fee`.
 
 A migration journal blocks normal opens even if the header would otherwise
 admit the binary. In RocksDB the `migration_journal` key in `default` is

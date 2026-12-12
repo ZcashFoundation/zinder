@@ -333,6 +333,7 @@ async fn open_postgres_tree_state_fixture(
     let schema = format!("zpg_light_wallet_cache_{}", std::process::id());
     let database_url = std::env::var("ZINDER_TEST_POSTGRES_DATABASE_URL")?;
     let mut pool = PostgresPoolConfig::new(database_url.into(), schema);
+    zinder_postgres::apply_migrations(pool.clone()).await?;
     pool.ssl_mode = PostgresSslMode::Prefer;
     let blobs: Arc<dyn SegmentBlobStore> = Arc::new(FsSegmentBlobStore::open(segment_dir)?);
     let plan = CanonicalStoreBuildPlan::complete(

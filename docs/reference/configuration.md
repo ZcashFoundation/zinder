@@ -25,6 +25,26 @@ Every standalone listener binds to loopback by default. The [security boundary](
 
 The unified `ghcr.io/zcashfoundation/zinder` OCI image runs `zinder serve` (or `zinder index` in [deploy/docker-compose.yml](../../deploy/docker-compose.yml)) without a baked-in `/etc/zinder/config.toml`. Compose configures public container listeners on `[::]` with `ZINDER_SECURITY__ALLOW_PUBLIC_BIND=true` and publishes loopback host ports for `:9108` (`zinder serve` ops), `:9105` (`zinder index` ops), `:9102` (`WalletQuery`), `:9067` (`CompactTxStreamer`), `:9068` (`ExplorerQuery`, `explorer` preset), and `:9070` (Cipherscan REST, `explorer` preset), while `ingest_control.listen_addr` keeps its loopback default (see [Integration surfaces](integration-surfaces.md#endpoints)).
 
+## Storage migrations
+
+Run `zinder migrate <action> [--config FILE]` with the same storage settings
+as the writer. It needs no node connection. The command exits nonzero on
+refusal. It never converts a pre-1.0 store.
+
+| Action | PostgreSQL behavior |
+| --- | --- |
+| `status` | Report the installed version or an empty schema. Add `--json` for a support bundle with `engine`, `status`, `schema_version` (null when empty), and `target_version`. |
+| `plan` | Show the pending baseline without writing. |
+| `apply` | Create the schema, tables, ledger, and runtime grants in one transaction. Repeating it on a current schema leaves the data intact. |
+| `verify` | Check the header, migration checksum, and required tables. An empty schema fails verification. |
+| `abort` | Report that there is no staged generation. Disconnecting before commit rolls back the transaction. |
+| `prune` | Leave the ledger intact. PostgreSQL keeps no local rollback generation. |
+
+Set `storage.engine = "postgres"` and supply the schema owner's
+`storage.postgres.migrate_url` only to this command.
+[Deploying PostgreSQL](../runbooks/deploying.md#stateless-readers-on-postgresql)
+covers role setup and first use.
+
 ## Deployment profiles
 
 Set `deployment.profile` on each participating runtime, or pass `--preset` to `zinder serve` / `zinder index` (`light-wallet`, `wallet` default, or `explorer`; add `--full-blocks` or `storage.full_blocks = true` on any preset to retain full raw blocks). Matching explicit settings are accepted; conflicting settings fail configuration resolution. `--print-config` prints the profile and omits the settings it supplies. `--preset lightwalletd` is an alias for `--preset light-wallet`.
@@ -265,6 +285,7 @@ See [Tree-state densification](../architecture/chain-ingestion.md#tree-state-den
 | `ZINDER_STORAGE__ENGINE` | zinder-ingest, zinder-compat-lightwalletd, zinder-explorer | Optional | `storage.engine` | Canonical storage engine (`rocksdb` default or `postgres`). `postgres` stores canonical and mempool data in PostgreSQL and settled segments in the segment store, and requires a separate `zinder index` writer and `zinder serve --readers-only` readers. It supports the `light-wallet` preset and, under the `explorer` preset, canonical `ExplorerQuery` reads only. The `wallet` preset, materialized Explorer views, and Cipherscan require `rocksdb`. |
 | `ZINDER_STORAGE__POSTGRES__READ_URL` | zinder-compat-lightwalletd, zinder-explorer | When `storage.engine=postgres` | `storage.postgres.read_url` | Read-only PostgreSQL connection URL (`postgres://...`) for serving readers. Mutually exclusive with `ZINDER_STORAGE__POSTGRES__READ_URL_PATH`. Redacted in `--print-config` and structured logs. (sensitive; redacted) |
 | `ZINDER_STORAGE__POSTGRES__READ_URL_PATH` | zinder-compat-lightwalletd, zinder-explorer | When `storage.engine=postgres` | `storage.postgres.read_url_path` | Path to a file containing the read-only PostgreSQL connection URL. Mutually exclusive with `ZINDER_STORAGE__POSTGRES__READ_URL`. |
+| `ZINDER_STORAGE__POSTGRES__MIGRATE_URL` | zinder migrate | When `storage.engine=postgres` | `storage.postgres.migrate_url` | Schema owner URL for migrations. Supply it only to `zinder migrate`. (sensitive; redacted) |
 | `ZINDER_STORAGE__POSTGRES__WRITE_URL` | zinder-ingest | When `storage.engine=postgres` | `storage.postgres.write_url` | Read-write PostgreSQL connection URL (`postgres://...`) for `zinder-ingest`. Mutually exclusive with `ZINDER_STORAGE__POSTGRES__WRITE_URL_PATH` and rejected in `--readers-only` mode. Redacted in `--print-config` and structured logs. (sensitive; redacted) |
 | `ZINDER_STORAGE__POSTGRES__WRITE_URL_PATH` | zinder-ingest | When `storage.engine=postgres` | `storage.postgres.write_url_path` | Path to a file containing the read-write PostgreSQL connection URL for `zinder-ingest`. Mutually exclusive with `ZINDER_STORAGE__POSTGRES__WRITE_URL` and rejected in `--readers-only` mode. |
 | `ZINDER_STORAGE__POSTGRES__SCHEMA` | zinder-ingest, zinder-compat-lightwalletd, zinder-explorer | Optional | `storage.postgres.schema` | PostgreSQL schema name owning the canonical live-tail tables. Defaults to `zinder_canonical`. |
