@@ -85,6 +85,11 @@ across the cluster, so use them only within one trust boundary.
    [Migration commands](../reference/configuration.md#storage-migrations)
    describe the checks.
 
+If startup exits with `POSTGRES_AUTHENTICATION_FAILED`, check the login,
+password, and server authentication rules. For `POSTGRES_DATABASE_NOT_FOUND`,
+check the database name in the connection URL. Correct the settings before
+restarting. Zinder retries transient connection errors automatically.
+
 With `storage.engine = "postgres"` (`ZINDER_STORAGE__ENGINE=postgres`), readers keep no local state. You can replace, scale, and upgrade them one at a time. A `postgres` deployment has these parts:
 
 - **One writer:** `zinder index` with `ZINDER_STORAGE__POSTGRES__WRITE_URL`. A lease in the database fences the writer, so only one writer commits at a time.
