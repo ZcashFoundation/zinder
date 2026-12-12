@@ -107,6 +107,9 @@ Run the format checks before changing a store or an artifact. Set
 and install PostgreSQL 18's `pg_dump` on your path. For a local PostgreSQL
 container, you can set `ZINDER_TEST_POSTGRES_CONTAINER` to its name or ID to
 run the container's `pg_dump` over its local socket, as CI does.
+For a wallet or view version bump, install Changie v1.26.0. The base
+comparison uses the changelog validator to read `custom.Upgrade` and
+looks for the affected projection in the same fragment's body.
 
 ```bash
 python3 scripts/check-formats.py --base origin/main
@@ -127,6 +130,11 @@ It checks the sequence digest, row counts, and ordered key and value digests
 for every family. The migrated store must retain the original construction
 manifest. When the schema changes, the fresh build can have different
 construction evidence because it wrote the new encoding directly.
+
+Both RocksDB and PostgreSQL restore complete compact blocks from settled
+history and the live tail. The fixtures include Sapling spends and outputs,
+Orchard actions, and Ironwood actions. The three-block PostgreSQL fixture
+activates Ironwood at height 2 so both storage paths carry all three pools.
 
 A separate test restores two copies of the v1 checkpoint. It runs the
 test-only v1-to-v2 no-op step on one copy and changes only the schema

@@ -13,6 +13,7 @@ usage() {
   cat >&2 <<'USAGE'
 usage:
   validate-changelog.sh fragments [REPOSITORY]
+  validate-changelog.sh fragments-json [REPOSITORY]
   validate-changelog.sh pr BASE HEAD PR_BODY_FILE [REPOSITORY]
   validate-changelog.sh release v<semver> [REPOSITORY]
   validate-changelog.sh upgrade-line [REPOSITORY]
@@ -85,20 +86,21 @@ version_requires_upgrade_class() {
   (( 10#$major > 0 || (10#$major == 0 && 10#$minor >= 28) ))
 }
 
-derive_pending_upgrade_class() {
+inspect_pending_fragments() {
   local repository_root="$1"
-  local derived_class
+  local inspection
 
-  if ! derived_class="$(
-    python3 - "$repository_root" "$changie_bin" 2>&1 <<'PY'
+  if ! inspection="$(
+    python3 - "$repository_root" "$changie_bin" "${2:-upgrade}" 2>&1 <<'PY'
 import glob
+import json
 import os
 import re
 import subprocess
 import sys
 import tempfile
 
-repository_root, changie_bin = sys.argv[1:3]
+repository_root, changie_bin, output = sys.argv[1:]
 unreleased_dir = os.path.join(repository_root, ".changes", "unreleased")
 PRECEDENCE = {
     "compatible": 0,
@@ -258,12 +260,18 @@ for filename in expected_files:
         highest_rank = rank
         highest_class = upgrade_value
 
-print(highest_class)
+if output == "json":
+    print(json.dumps({
+        name: {"body": body, "custom": custom}
+        for name, (body, custom) in fragments.items()
+    }))
+else:
+    print(highest_class)
 PY
   )"; then
-    fail "$derived_class"
+    fail "$inspection"
   fi
-  printf '%s\n' "$derived_class"
+  printf '%s\n' "$inspection"
 }
 
 inspect_release_section() {
@@ -386,7 +394,7 @@ validate_pending_fragments() {
     cd "$repository_root"
     "$changie_bin" batch auto --dry-run --allow-no-changes=false >/dev/null
   ) || fail "pending fragments are not valid Changie v1.26.0 changes"
-  derive_pending_upgrade_class "$repository_root" >/dev/null
+  inspect_pending_fragments "$repository_root" >/dev/null
 }
 
 validate_repository() {
@@ -412,7 +420,7 @@ validate_upgrade_line() {
     || fail "no pending .changes/unreleased/*.yaml fragments"
   validate_pending_fragments "$repository_root"
   local derived_class
-  derived_class="$(derive_pending_upgrade_class "$repository_root")"
+  derived_class="$(inspect_pending_fragments "$repository_root")"
   format_upgrade_class_line "$derived_class"
 }
 
@@ -526,7 +534,7 @@ validate_release() {
     then
       local derived_upgrade_class
       local expected_upgrade_line
-      derived_upgrade_class="$(derive_pending_upgrade_class "$repository_root")"
+      derived_upgrade_class="$(inspect_pending_fragments "$repository_root")"
       expected_upgrade_line="$(format_upgrade_class_line "$derived_upgrade_class")"
       [[ "$changelog_upgrade_line" == "$expected_upgrade_line" ]] \
         || fail "prerelease CHANGELOG.md Upgrade class does not match retained fragments"
@@ -548,6 +556,10 @@ validate_release() {
 command="$1"
 shift
 case "$command" in
+  fragments-json)
+    [[ $# -le 1 ]] || usage
+    inspect_pending_fragments "${1:-$default_repository_root}" json
+    ;;
   fragments)
     [[ $# -le 1 ]] || usage
     validate_fragments "$@"
