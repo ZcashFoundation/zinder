@@ -19,15 +19,17 @@ use zinder_query::{
     WalletServingReadiness, spawn_wallet_ingest_control_readiness_probe,
 };
 use zinder_runtime::{
-    MergedConfig, OpsHealthcheckArgs, OpsServerError, Readiness, RoleCommand, RoleProcess,
-    RuntimeService, StartupPhase, SupervisedRuntime, install_metrics_recorder_for_service,
-    load_role_config, run_role_process, spawn_ops_endpoint_for,
+    ChainEventWake, MergedConfig, OpsHealthcheckArgs, OpsServerError, Readiness, RoleCommand,
+    RoleProcess, RuntimeService, StartupPhase, SupervisedRuntime,
+    install_metrics_recorder_for_service, load_role_config, run_role_process,
+    spawn_ops_endpoint_for,
 };
 use zinder_source::{DEFAULT_NODE_HEALTH_POLL_INTERVAL_MS, NodeTarget, ZebraJsonRpcSource};
 
 use crate::{
     IngestControlMempoolSurface, LightwalletdGrpcAdapter, LightwalletdPing, NodeTipWitness,
-    TipWait, spawn_ingest_control_tip_change_publisher, spawn_node_tip_witness,
+    SharedTipChangeWatcher, TipWait, mempool::spawn_ingest_control_tip_change_feed,
+    spawn_node_tip_witness,
 };
 
 pub use config::{
@@ -274,7 +276,9 @@ async fn execute_wallet(
             replica_lag_threshold_chain_epochs: lightwalletd_config
                 .storage
                 .secondary_replica_lag_threshold_chain_epochs,
-            epoch_pin_retention: zinder_query::EpochPinRetention::default(),
+            // No lightwalletd response exposes an epoch, so only a running
+            // request reads by one again.
+            epoch_pin_retention: zinder_query::EpochPinRetention::default().request_scoped(),
             serving_pair_staleness_ceiling: lightwalletd_config
                 .storage
                 .serving_pair_staleness_ceiling,
@@ -355,11 +359,16 @@ async fn execute_wallet(
         lightwalletd_config.storage.secondary_catchup_interval,
         cancel.clone(),
     );
-    let serving_pair_publisher_handle =
-        serving_pair_publisher.spawn(cancel.clone(), runtime.serving_drained());
+    // The publisher refreshes on the commit events the mempool surface
+    // already subscribes to, so a new tip is published without waiting for
+    // the next catch-up tick.
+    let (tip_change_watcher, chain_event_wake, tip_publisher_handle) =
+        spawn_tip_change_feed(&ingest_control, &cancel);
+    let serving_pair_publisher_handle = serving_pair_publisher
+        .with_chain_event_wake(chain_event_wake)
+        .spawn(cancel.clone(), runtime.serving_drained());
     metrics::gauge!("zinder_compat_serving_info", "serving" => "wallet").set(1.0);
-    let (grpc_adapter, tip_publisher_handle) =
-        with_ingest_mempool(grpc_adapter, &ingest_control, &cancel);
+    let grpc_adapter = with_ingest_mempool(grpc_adapter, &ingest_control, tip_change_watcher);
 
     tracing::info!(
         target: "zinder::compat_lightwalletd",
@@ -422,19 +431,28 @@ async fn execute_wallet(
     Ok(runtime_outcome?)
 }
 
+/// Subscribes to the writer's commit events once, for both the mempool
+/// surface's tip-change watcher and the publisher's chain-event wake.
+fn spawn_tip_change_feed(
+    ingest_control: &AdmittedIngestControl,
+    cancel: &CancellationToken,
+) -> (
+    SharedTipChangeWatcher,
+    ChainEventWake,
+    tokio::task::JoinHandle<()>,
+) {
+    spawn_ingest_control_tip_change_feed(ingest_control, cancel.clone())
+}
+
 fn with_ingest_mempool<Query>(
     grpc_adapter: LightwalletdGrpcAdapter<Query>,
     ingest_control: &AdmittedIngestControl,
-    cancel: &CancellationToken,
-) -> (LightwalletdGrpcAdapter<Query>, tokio::task::JoinHandle<()>) {
+    tip_change_watcher: SharedTipChangeWatcher,
+) -> LightwalletdGrpcAdapter<Query> {
     let mempool_surface = Arc::new(IngestControlMempoolSurface::admitted(ingest_control));
-    let (tip_change_watcher, tip_publisher_handle) =
-        spawn_ingest_control_tip_change_publisher(ingest_control, cancel.clone());
-    let grpc_adapter = grpc_adapter
+    grpc_adapter
         .with_mempool_surface(mempool_surface)
-        .with_tip_change_watcher(tip_change_watcher);
-
-    (grpc_adapter, tip_publisher_handle)
+        .with_tip_change_watcher(tip_change_watcher)
 }
 
 #[allow(
@@ -529,7 +547,9 @@ async fn execute_light_wallet(
     .with_donation_address(lightwalletd_config.donation_address.as_deref())
     .with_ping(configured_ping(&lightwalletd_config, &cancel))
     .with_response_compression(lightwalletd_config.response_compression);
-    let (adapter, tip_publisher) = with_ingest_mempool(adapter, &ingest, &cancel);
+    let (tip_change_watcher, chain_event_wake, tip_publisher) =
+        spawn_tip_change_feed(&ingest, &cancel);
+    let adapter = with_ingest_mempool(adapter, &ingest, tip_change_watcher);
     let node_probe = adapter.spawn_node_readiness_probe(
         serving_readiness.dependencies(),
         poll_interval,
@@ -554,7 +574,9 @@ async fn execute_light_wallet(
             &runtime.serving_drained(),
         );
     let tasks = LightWalletServingTasks {
-        canonical_publisher: publisher.spawn(cancel.clone(), runtime.serving_drained()),
+        canonical_publisher: publisher
+            .with_chain_event_wake(chain_event_wake)
+            .spawn(cancel.clone(), runtime.serving_drained()),
         node_readiness_probe: node_probe,
         forwarded_read_warnings,
         ingest_control_readiness_probe: ingest_probe,

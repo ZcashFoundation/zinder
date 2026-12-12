@@ -203,7 +203,7 @@ custom:
   Bump: minor
   PR: "28"
   Upgrade: compatible
-  Upgrade: canonical-layout
+  Upgrade: canonical-rebuild
 YAML
 expect_rejected \
   "fragment with duplicate custom.Upgrade" \
@@ -236,6 +236,17 @@ expect_rejected \
 git -C "$fixture_repository" rm -q .changes/unreleased/unknown-upgrade.yaml
 git -C "$fixture_repository" commit -qm "cleanup unknown Upgrade"
 clean_commit="$(git -C "$fixture_repository" rev-parse HEAD)"
+
+for retired_class in projection-layout canonical-layout; do
+  cat > "$fixture_repository/.changes/unreleased/retired.yaml" <<YAML
+kind: changed
+body: Rebuild the wallet projection and restore the old store for rollback.
+time: 2026-07-21T19:00:00Z
+custom: { Bump: patch, PR: "24", Upgrade: $retired_class }
+YAML
+  expect_rejected "retired fragment class $retired_class" run_validator fragments "$fixture_repository"
+done
+rm "$fixture_repository/.changes/unreleased/retired.yaml"
 
 # Case-mismatched custom.Upgrade must fail.
 cat > "$fixture_repository/.changes/unreleased/case-upgrade.yaml" <<'YAML'
@@ -549,14 +560,14 @@ custom:
 custom:
   Bump: patch
   PR: "30"
-  Upgrade: canonical-layout
+  Upgrade: canonical-rebuild
 YAML
 expect_rejected \
   "fragment with duplicate top-level custom mapping" \
   run_validator fragments "$fixture_repository"
 rm "$fixture_repository/.changes/unreleased/duplicate-custom.yaml"
 
-# projection-layout missing projection name must fail in both fragments and pr modes.
+# projection-rebuild missing projection name must fail in both fragments and pr modes.
 cat > "$fixture_repository/.changes/unreleased/proj-no-name.yaml" <<'YAML'
 kind: changed
 body: Rebuild the secondary projection in a fresh path and roll back via snapshot restore.
@@ -564,16 +575,16 @@ time: 2026-07-21T19:15:00Z
 custom:
   Bump: minor
   PR: "31"
-  Upgrade: projection-layout
+  Upgrade: projection-rebuild
 YAML
 git -C "$fixture_repository" add .changes/unreleased/proj-no-name.yaml
-git -C "$fixture_repository" commit -qm "projection-layout missing projection name"
+git -C "$fixture_repository" commit -qm "projection-rebuild missing projection name"
 proj_no_name_commit="$(git -C "$fixture_repository" rev-parse HEAD)"
 expect_rejected \
-  "projection-layout missing projection name (fragments)" \
+  "projection-rebuild missing projection name (fragments)" \
   run_validator fragments "$fixture_repository"
 expect_rejected \
-  "projection-layout missing projection name (pr)" \
+  "projection-rebuild missing projection name (pr)" \
   run_validator pr \
   "$clean_commit" \
   "$proj_no_name_commit" \
@@ -583,7 +594,7 @@ git -C "$fixture_repository" rm -q .changes/unreleased/proj-no-name.yaml
 git -C "$fixture_repository" commit -qm "cleanup proj-no-name"
 clean_commit="$(git -C "$fixture_repository" rev-parse HEAD)"
 
-# projection-layout naming wallet/explorer but missing rebuild/rollback guidance must fail.
+# projection-rebuild naming wallet/explorer but missing rebuild/rollback guidance must fail.
 cat > "$fixture_repository/.changes/unreleased/proj-no-guidance.yaml" <<'YAML'
 kind: changed
 body: Change wallet projection SST encoding to version 3.
@@ -591,16 +602,16 @@ time: 2026-07-21T19:20:00Z
 custom:
   Bump: minor
   PR: "32"
-  Upgrade: projection-layout
+  Upgrade: projection-rebuild
 YAML
 git -C "$fixture_repository" add .changes/unreleased/proj-no-guidance.yaml
-git -C "$fixture_repository" commit -qm "projection-layout missing guidance"
+git -C "$fixture_repository" commit -qm "projection-rebuild missing guidance"
 proj_no_guidance_commit="$(git -C "$fixture_repository" rev-parse HEAD)"
 expect_rejected \
-  "projection-layout missing rebuild/rollback guidance (fragments)" \
+  "projection-rebuild missing rebuild/rollback guidance (fragments)" \
   run_validator fragments "$fixture_repository"
 expect_rejected \
-  "projection-layout missing rebuild/rollback guidance (pr)" \
+  "projection-rebuild missing rebuild/rollback guidance (pr)" \
   run_validator pr \
   "$clean_commit" \
   "$proj_no_guidance_commit" \
@@ -610,8 +621,8 @@ git -C "$fixture_repository" rm -q .changes/unreleased/proj-no-guidance.yaml
 git -C "$fixture_repository" commit -qm "cleanup proj-no-guidance"
 clean_commit="$(git -C "$fixture_repository" rev-parse HEAD)"
 
-# Valid projection-layout variants (wallet, explorer, multiline block materialized-view)
-# and valid canonical-layout without rebuild/rollback keywords must pass.
+# Valid projection-rebuild variants (wallet, explorer, multiline block materialized-view)
+# and valid canonical-rebuild without rebuild/rollback keywords must pass.
 cat > "$fixture_repository/.changes/unreleased/proj-wallet.yaml" <<'YAML'
 kind: changed
 body: Change wallet projection SST layout; rebuild the wallet projection in a clean path and roll back using a matching backup or clean rebuild.
@@ -619,7 +630,7 @@ time: 2026-07-21T19:25:00Z
 custom:
   Bump: minor
   PR: "33"
-  Upgrade: projection-layout
+  Upgrade: projection-rebuild
 YAML
 cat > "$fixture_repository/.changes/unreleased/proj-explorer.yaml" <<'YAML'
 kind: changed
@@ -627,7 +638,7 @@ body: |-
   Update Explorer materialized-view column families.
   Rebuild explorer views in a clean directory; roll back by restoring a snapshot.
 time: 2026-07-21T19:26:00Z
-custom: { Bump: patch, PR: "34", Upgrade: projection-layout }
+custom: { Bump: patch, PR: "34", Upgrade: projection-rebuild }
 YAML
 cat > "$fixture_repository/.changes/unreleased/proj-wrapped-rollback.yaml" <<'YAML'
 kind: changed
@@ -637,7 +648,7 @@ time: 2026-07-21T19:26:30Z
 custom:
   Bump: minor
   PR: "34"
-  Upgrade: projection-layout
+  Upgrade: projection-rebuild
 YAML
 cat > "$fixture_repository/.changes/unreleased/canonical-minimal.yaml" <<'YAML'
 kind: changed
@@ -646,7 +657,7 @@ time: 2026-07-21T19:27:00Z
 custom:
   Bump: minor
   PR: "35"
-  Upgrade: canonical-layout
+  Upgrade: canonical-rebuild
 YAML
 run_validator fragments "$fixture_repository"
 rm \
@@ -703,6 +714,13 @@ write_baseline_changelog \
   "$fixture_repository/CHANGELOG.md" \
   "$repository_root/.changes/v0.27.0.md"
 run_validator release v0.27.0 "$fixture_repository"
+
+for version in 0.31.0 0.38.0; do
+  write_baseline_changelog "$fixture_repository/CHANGELOG.md" "$repository_root/.changes/v$version.md"
+  run_validator release "v$version" "$fixture_repository"
+  sed -i "s/^## \[$version\]/## [1.0.0]/" "$fixture_repository/CHANGELOG.md"
+  expect_rejected "retired class in 1.0.0" run_validator release v1.0.0 "$fixture_repository"
+done
 
 cp "$valid_changelog" "$fixture_repository/CHANGELOG.md"
 cat > "$fixture_repository/CHANGELOG.md" <<'MARKDOWN'
@@ -812,7 +830,7 @@ cat > "$fixture_repository/CHANGELOG.md" <<'MARKDOWN'
 
 ## [0.28.0] - 2026-11-28
 
-**Upgrade class:** `canonical-layout` — Requires a fresh rebuild of the canonical store and dependent projections; see release entries below for layout changes and rollback steps.
+**Upgrade class:** `canonical-rebuild` — Rebuild the canonical store and dependent projections. Keep the previous stores or a matching backup for rollback.
   **Upgrade class:** `compatible` — Reversible by redeploying the previous release against the same store and schema.
 
 ### Added
@@ -1150,7 +1168,27 @@ env CHANGIE_BIN="$changie_bin" \
 [[ "$(sha256sum "$prepare_repository/CHANGELOG.md")" == "$rc2_digest" ]] \
   || fail "repeated RC2 preparation changed CHANGELOG.md"
 
-# Escalate further: additive-schema -> projection-layout (RC3).
+cat > "$prepare_repository/.changes/unreleased/changed-rc-migration.yaml" <<'YAML'
+kind: changed
+body: Run zinder migrate offline. Restore the previous generation for rollback.
+time: 2026-11-27T11:30:00Z
+custom:
+  Bump: minor
+  PR: "34"
+  Upgrade: store-migration
+YAML
+run_validator fragments "$prepare_repository"
+set_prepare_product_version 0.28.0-rc.3
+env CHANGIE_BIN="$changie_bin" \
+  bash "$prepare_repository/scripts/prepare-changelog-release.sh" \
+    0.28.0-rc.3 >/dev/null
+run_validator release v0.28.0-rc.3 "$prepare_repository"
+# shellcheck disable=SC2016
+expected_migration_line='**Upgrade class:** `store-migration` — Run `zinder migrate`. If the compatibility floor rises past the previous binary, restore the pre-migration generation or backup to roll back.'
+grep -Fqx "$expected_migration_line" "$prepare_repository/.changes/v0.28.0-rc.3.md" \
+  || fail "RC3 archive did not escalate to store-migration"
+
+# Escalate further: store-migration -> projection-rebuild (RC4).
 cat > "$prepare_repository/.changes/unreleased/changed-rc-projection.yaml" <<'YAML'
 kind: changed
 body: Update wallet projection table layout; rebuild the wallet projection in a clean path and roll back from a matching backup.
@@ -1158,23 +1196,23 @@ time: 2026-11-27T12:00:00Z
 custom:
   Bump: patch
   PR: "32"
-  Upgrade: projection-layout
+  Upgrade: projection-rebuild
 YAML
-set_prepare_product_version 0.28.0-rc.3
+set_prepare_product_version 0.28.0-rc.4
 env CHANGIE_BIN="$changie_bin" \
   bash "$prepare_repository/scripts/prepare-changelog-release.sh" \
-    0.28.0-rc.3 >/dev/null
-run_validator release v0.28.0-rc.3 "$prepare_repository"
+    0.28.0-rc.4 >/dev/null
+run_validator release v0.28.0-rc.4 "$prepare_repository"
 # shellcheck disable=SC2016
-expected_projection_line='**Upgrade class:** `projection-layout` — Requires a fresh rebuild of the affected projection; see release entries below for affected projections and rollback steps.'
-grep -Fqx "$expected_projection_line" "$prepare_repository/.changes/v0.28.0-rc.3.md" \
-  || fail "RC3 archive did not escalate to projection-layout"
-rc3_extracted="$temporary_directory/rc3-extracted.md"
-bash "$extractor" 0.28.0-rc.3 "$prepare_repository/CHANGELOG.md" > "$rc3_extracted"
-grep -Fqx "$expected_projection_line" "$rc3_extracted" \
-  || fail "RC3 extracted notes omitted projection-layout line"
+expected_projection_line='**Upgrade class:** `projection-rebuild` — Affected projections rebuild from canonical data. See the entries below for any required migrations and rollback steps.'
+grep -Fqx "$expected_projection_line" "$prepare_repository/.changes/v0.28.0-rc.4.md" \
+  || fail "RC4 archive did not escalate to projection-rebuild"
+rc4_extracted="$temporary_directory/rc4-extracted.md"
+bash "$extractor" 0.28.0-rc.4 "$prepare_repository/CHANGELOG.md" > "$rc4_extracted"
+grep -Fqx "$expected_projection_line" "$rc4_extracted" \
+  || fail "RC4 extracted notes omitted projection-rebuild line"
 
-# Escalate to canonical-layout with all four classes mixed for stable v0.28.0.
+# Escalate to canonical-rebuild with all five classes mixed for stable v0.28.0.
 cat > "$prepare_repository/.changes/unreleased/changed-canonical.yaml" <<'YAML'
 kind: changed
 body: Bump canonical store schema to v3; build fresh stores in clean paths before cutover.
@@ -1182,7 +1220,7 @@ time: 2026-11-27T13:00:00Z
 custom:
   Bump: patch
   PR: "33"
-  Upgrade: canonical-layout
+  Upgrade: canonical-rebuild
 YAML
 set_prepare_product_version 0.28.0
 env CHANGIE_BIN="$changie_bin" \
@@ -1191,10 +1229,10 @@ run_validator release v0.28.0 "$prepare_repository"
 require_canonical_changelog_end \
   "$prepare_repository/CHANGELOG.md" \
   "stable"
-[[ ! -e "$prepare_repository/.changes/v0.28.0-rc.3.md" ]] \
-  || fail "stable preparation retained the superseded RC3 archive"
-if grep -Fq '## [0.28.0-rc.3] - ' "$prepare_repository/CHANGELOG.md"; then
-  fail "stable preparation retained the superseded RC3 changelog section"
+[[ ! -e "$prepare_repository/.changes/v0.28.0-rc.4.md" ]] \
+  || fail "stable preparation retained the superseded RC4 archive"
+if grep -Fq '## [0.28.0-rc.4] - ' "$prepare_repository/CHANGELOG.md"; then
+  fail "stable preparation retained the superseded RC4 changelog section"
 fi
 [[ -f "$prepare_repository/.changes/v0.28.0.md" ]] \
   || fail "stable preparation did not archive its release notes"
@@ -1202,7 +1240,7 @@ fi
   || fail "stable preparation left pending fragments"
 
 # shellcheck disable=SC2016
-expected_canonical_line='**Upgrade class:** `canonical-layout` — Requires a fresh rebuild of the canonical store and dependent projections; see release entries below for layout changes and rollback steps.'
+expected_canonical_line='**Upgrade class:** `canonical-rebuild` — Rebuild the canonical store and dependent projections. Keep the previous stores or a matching backup for rollback.'
 release_date="$(sed -n 's/^## \[0\.28\.0\] - //p' "$prepare_repository/.changes/v0.28.0.md")"
 [[ -n "$release_date" ]] || fail "could not read v0.28.0 release date"
 
@@ -1217,6 +1255,7 @@ ${expected_canonical_line}
 ### Changed
 
 - Add an optional column readable by older and newer releases. ([#31](https://github.com/ZcashFoundation/zinder/pull/31))
+- Run zinder migrate offline. Restore the previous generation for rollback. ([#34](https://github.com/ZcashFoundation/zinder/pull/34))
 - Update wallet projection table layout; rebuild the wallet projection in a clean path and roll back from a matching backup. ([#32](https://github.com/ZcashFoundation/zinder/pull/32))
 - Bump canonical store schema to v3; build fresh stores in clean paths before cutover. ([#33](https://github.com/ZcashFoundation/zinder/pull/33))
 
@@ -1225,7 +1264,7 @@ ${expected_canonical_line}
 - Correct an operator-visible release defect. ([#24](https://github.com/ZcashFoundation/zinder/pull/24))
 MARKDOWN
 cmp "$stable_expected" "$stable_extracted" \
-  || fail "extracted v0.28.0 release notes did not match expected canonical-layout output"
+  || fail "extracted v0.28.0 release notes did not match expected canonical-rebuild output"
 
 stable_digest="$(sha256sum "$prepare_repository/CHANGELOG.md")"
 env CHANGIE_BIN="$changie_bin" \

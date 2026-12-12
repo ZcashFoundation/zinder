@@ -34,12 +34,13 @@ use zinder_wallet_projection::{
 
 use crate::{
     AdmittedIngestControl, ArtifactKey, BlockHeaderAtEpoch, BlockIdAtEpoch,
-    COMPACT_BLOCK_STREAM_SUB_READ_BYTES, ChainEvents, CompactBlock, CompactBlockRange,
-    CompactBlockStream, DEFAULT_MAX_COMPACT_BLOCK_RANGE, DEFAULT_MAX_FULL_BLOCK_RANGE,
-    FULL_BLOCK_STREAM_CHANNEL_CAPACITY, FULL_BLOCK_STREAM_SUB_READ_BLOCKS, FullBlock,
-    FullBlockStream, NativeWalletEndpointCapabilities, OrderedBroadcaster, QueryError,
-    ServedTipSnapshot, ServedTreeStateHex, SettledTipBlock, SpendStatusReadEnd, SubtreeRoots,
-    TransactionStatus, TransparentAddressTxIds, TransparentAddressTxIdsInRangeRequest,
+    COMPACT_BLOCK_STREAM_SUB_READ_BYTES, ChainEpochHold, ChainEvents, CompactBlock,
+    CompactBlockRange, CompactBlockStream, DEFAULT_MAX_COMPACT_BLOCK_RANGE,
+    DEFAULT_MAX_FULL_BLOCK_RANGE, FULL_BLOCK_STREAM_CHANNEL_CAPACITY,
+    FULL_BLOCK_STREAM_SUB_READ_BLOCKS, FullBlock, FullBlockStream,
+    NativeWalletEndpointCapabilities, OrderedBroadcaster, QueryError, ServedTipSnapshot,
+    ServedTreeStateHex, SettledTipBlock, SpendStatusReadEnd, SubtreeRoots, TransactionStatus,
+    TransparentAddressTxIds, TransparentAddressTxIdsInRangeRequest,
     TransparentAddressUnspentOutputs, TransparentAddressUnspentOutputsRequest,
     TransparentOutpointSpendStatuses, TreeState, TreeStateFrontiers, UpstreamNodeCapabilities,
     VisibleTipBlock, WalletQueryApi, WalletServingPairSlot, WalletServingReadPair,
@@ -1231,6 +1232,24 @@ where
                 block_hash: chain_epoch.visible_tip_hash,
                 chain_epoch,
             })
+        })
+        .await
+    }
+
+    async fn hold_visible_tip_block(
+        &self,
+    ) -> Result<(VisibleTipBlock, ChainEpochHold), QueryError> {
+        serving_read::record("visible_tip_block", None, async {
+            let (pair, hold) = self.serving_pair_slot.capture_held();
+            let chain_epoch = pair.chain_epoch();
+            Ok((
+                VisibleTipBlock {
+                    height: chain_epoch.visible_tip_height,
+                    block_hash: chain_epoch.visible_tip_hash,
+                    chain_epoch,
+                },
+                hold,
+            ))
         })
         .await
     }

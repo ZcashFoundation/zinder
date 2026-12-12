@@ -64,7 +64,7 @@ use zinder_proto::{
 use zinder_runtime::{
     AuthenticatedChannel, CanonicalFenceConvergence, CanonicalFenceConvergenceError,
     CanonicalFenceConvergencePolicy, CanonicalFenceDivergence, CanonicalFenceLag,
-    CanonicalFenceProbe, CanonicalFenceRelation, ChainTipVisibilityObserver,
+    CanonicalFenceProbe, CanonicalFenceRelation, ChainEventWake, ChainTipVisibilityObserver,
     ChainTipVisibilityStage, ComposedReadiness, NodeUnavailableDetail, Readiness, ReadinessCause,
     ReadinessInput, ReadinessState, UpstreamHealth, UpstreamNotReadyDetail, WriterAttestation,
     classify_canonical_writer_fence, converge_on_canonical_writer_fence,
@@ -100,7 +100,8 @@ pub(crate) const RELEASED_PAIR_READ_LIMIT: Duration = Duration::from_secs(30);
 /// replaced pair inside its retention window, or a released pair that a
 /// request still holds, so at most three replaced pairs are retained. While
 /// no slot is free, the publisher waits. A retained pair frees its slot when
-/// its window ends. A released pair that a request holds frees it at most one
+/// its window ends, or, with request-scoped retention, once no request holds
+/// its epoch. A released pair that a request holds frees it at most one
 /// page read after [`RELEASED_PAIR_READ_LIMIT`]. A publication therefore
 /// follows the previous one within about the window plus the read limit.
 const SECONDARY_GENERATION_COUNT: usize = 4;
@@ -918,6 +919,8 @@ pub struct WalletServingPairPublisher {
     observed_lag_chain_epochs: u64,
     /// Records how long each commit took to reach a published pair.
     visibility: ChainTipVisibilityObserver,
+    /// Refreshes as soon as the writer announces a commit.
+    chain_event_wake: ChainEventWake,
     #[cfg(test)]
     candidate_preparations: CandidatePreparationCounts,
     #[cfg(test)]
@@ -969,6 +972,7 @@ impl WalletServingPairPublisher {
             writer_attestation,
             observed_lag_chain_epochs: 0,
             visibility: ChainTipVisibilityStage::ReaderPublished.observe_from_now(),
+            chain_event_wake: ChainEventWake::none(),
             #[cfg(test)]
             candidate_preparations: CandidatePreparationCounts::default(),
             #[cfg(test)]
@@ -982,13 +986,26 @@ impl WalletServingPairPublisher {
         Ok((publisher, serving_pair_slot))
     }
 
+    /// Refreshes the pair as soon as `wake` reports that the writer
+    /// committed, instead of only on the next catch-up interval.
+    ///
+    /// The catch-up interval stays the fallback, so a commit whose event the
+    /// reader misses, or one made while its subscription reconnects, is
+    /// published on the next tick as before.
+    #[must_use]
+    pub fn with_chain_event_wake(mut self, wake: ChainEventWake) -> Self {
+        self.chain_event_wake = wake;
+        self
+    }
+
     /// Runs bounded refreshes until shutdown, then retains reader ownership
     /// until the serving runtime confirms its request paths have drained.
     ///
     /// A refresh runs every catch-up interval, but at least every half
     /// staleness ceiling, at once when a read first finds a pair missing a
-    /// table file, and when the staleness ceiling passes after the writer
-    /// last attested the pair. A writer that answers therefore attests the
+    /// table file, when the [chain-event wake](Self::with_chain_event_wake)
+    /// reports a commit, and when the staleness ceiling passes after the
+    /// writer last attested the pair. A writer that answers therefore attests the
     /// pair again before the ceiling passes, whatever the catch-up interval.
     /// Admission on an unattested pair ends at the ceiling even while a
     /// refresh is still running, and at once when the loop starts after it,
@@ -1019,6 +1036,7 @@ impl WalletServingPairPublisher {
                     () = cancel.cancelled() => break,
                     () = tokio::time::sleep(refresh_interval) => {}
                     () = missing_table_file_reported(signals.as_deref()) => {}
+                    () = self.chain_event_wake.announced() => {}
                     () = self.writer_attestation.stale_deadline().passed() => {}
                 }
                 self.refresh_within_staleness_ceiling().await;
@@ -7576,6 +7594,142 @@ mod tests {
         primaries.shutdown().await
     }
 
+    /// Polls `slot` until it serves `fence`, for at most `limit`, and
+    /// returns whether it did.
+    async fn published_within(
+        slot: &WalletServingPairSlot,
+        fence: zinder_store::CanonicalEventFence,
+        limit: Duration,
+    ) -> bool {
+        let deadline = tokio::time::Instant::now() + limit;
+        while tokio::time::Instant::now() < deadline {
+            if slot.capture_ephemeral().canonical_fence() == fence {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        false
+    }
+
+    /// A commit the writer announces is published at once, instead of on
+    /// the next catch-up interval.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_announced_commit_is_published_before_the_next_catch_up_interval()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut primaries = AdvancingPrimaries::start().await?;
+        let (publisher, slot) = primaries
+            .bootstrap_publisher_every(
+                zinder_runtime::Readiness::default(),
+                Duration::from_hours(1),
+            )
+            .await?;
+        let (event_sequences, received) = tokio::sync::watch::channel(0_u64);
+        let publisher_cancel = CancellationToken::new();
+        let drained = CancellationToken::new();
+        let publisher_task = publisher
+            .with_chain_event_wake(zinder_runtime::ChainEventWake::from_event_sequences(
+                received,
+            ))
+            .spawn(publisher_cancel.clone(), drained.clone());
+
+        let fence = primaries.append_block()?;
+        let published_without_event =
+            published_within(&slot, fence, Duration::from_millis(300)).await;
+        event_sequences.send_replace(fence.chain_event_sequence());
+        let published_after_event = published_within(&slot, fence, Duration::from_secs(10)).await;
+        publisher_cancel.cancel();
+        drained.cancel();
+        publisher_task.await??;
+
+        assert!(
+            !published_without_event,
+            "without an event the commit waits for the catch-up interval"
+        );
+        assert!(
+            published_after_event,
+            "the announced commit must be published"
+        );
+        drop(slot);
+        primaries.shutdown().await
+    }
+
+    /// A commit announced before the projector applies it is published once
+    /// the projection catches up.
+    ///
+    /// The refresh the announcement starts waits for the projection, so the
+    /// wake does not depend on the projector being first.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_commit_announced_before_its_projection_is_published_once_projected()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut primaries = AdvancingPrimaries::start().await?;
+        let (publisher, slot) = primaries
+            .bootstrap_publisher_every(
+                zinder_runtime::Readiness::default(),
+                Duration::from_hours(1),
+            )
+            .await?;
+        let (event_sequences, received) = tokio::sync::watch::channel(0_u64);
+        let publisher_cancel = CancellationToken::new();
+        let drained = CancellationToken::new();
+        let publisher_task = publisher
+            .with_chain_event_wake(zinder_runtime::ChainEventWake::from_event_sequences(
+                received,
+            ))
+            .spawn(publisher_cancel.clone(), drained.clone());
+
+        let fence = primaries.append_canonical_block()?;
+        event_sequences.send_replace(fence.chain_event_sequence());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        primaries.project_canonical_tip()?;
+        let projected_and_served = published_within(&slot, fence, Duration::from_secs(10)).await;
+        publisher_cancel.cancel();
+        drained.cancel();
+        publisher_task.await??;
+
+        assert!(
+            projected_and_served,
+            "the projected commit must be published"
+        );
+        drop(slot);
+        primaries.shutdown().await
+    }
+
+    /// A chain-event source that closes leaves the publisher on its
+    /// catch-up interval instead of refreshing in a loop.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_closed_chain_event_source_does_not_refresh_in_a_loop()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let primaries = AdvancingPrimaries::start().await?;
+        let (publisher, slot) = primaries
+            .bootstrap_publisher_every(
+                zinder_runtime::Readiness::default(),
+                Duration::from_hours(1),
+            )
+            .await?;
+        let (event_sequences, received) = tokio::sync::watch::channel(0_u64);
+        let publisher_cancel = CancellationToken::new();
+        let drained = CancellationToken::new();
+        let publisher_task = publisher
+            .with_chain_event_wake(zinder_runtime::ChainEventWake::from_event_sequences(
+                received,
+            ))
+            .spawn(publisher_cancel.clone(), drained.clone());
+        let reads_before = primaries.control.writer_status_reads();
+        drop(event_sequences);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let reads_after = primaries.control.writer_status_reads();
+        publisher_cancel.cancel();
+        drained.cancel();
+        publisher_task.await??;
+
+        assert_eq!(
+            reads_after, reads_before,
+            "a closed source must not start refreshes"
+        );
+        drop(slot);
+        primaries.shutdown().await
+    }
+
     /// Reads one `generation_wait_total` series from a Prometheus exposition.
     fn generation_waits(exposition: &str, reason: &str) -> u64 {
         let series = format!(
@@ -7720,6 +7874,186 @@ mod tests {
         assert!(publisher.generation_wait.is_none());
 
         drop(last_published);
+        drop(slot);
+        drop(publisher);
+        primaries.shutdown().await
+    }
+
+    /// Publishes blocks while a request loop reads every published pair.
+    ///
+    /// Each of `blocks` blocks gets one refresh, while the loop captures the
+    /// current epoch with a hold and reads the tip header pinned to it.
+    /// Returns how many blocks the refresh right after their commit
+    /// published.
+    async fn publish_under_request_traffic(
+        retention: crate::EpochPinRetention,
+        blocks: usize,
+    ) -> Result<usize, Box<dyn std::error::Error>> {
+        let mut primaries = AdvancingPrimaries::start().await?;
+        let config = WalletServingPairConfig {
+            epoch_pin_retention: retention,
+            ..primaries.pair_config()?
+        };
+        let (mut publisher, slot) = bootstrap_test_publisher(
+            config,
+            pair_only_readiness(zinder_runtime::Readiness::default()),
+            &primaries.endpoint,
+            None,
+        )
+        .await?;
+        let query = WalletServingQuery::from_serving_pair_slot(slot.clone());
+        let stop = CancellationToken::new();
+        let requests = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let traffic = tokio::spawn({
+            let stop = stop.clone();
+            let requests = Arc::clone(&requests);
+            async move {
+                while !stop.is_cancelled() {
+                    let (tip, hold) = query.hold_visible_tip_block().await?;
+                    let header = query
+                        .block_header_by_selector(
+                            crate::BlockSelector::Height(tip.height),
+                            Some(tip.chain_epoch.id),
+                        )
+                        .await?;
+                    drop(hold);
+                    if header.chain_epoch.id != tip.chain_epoch.id {
+                        return Err(crate::QueryError::ChainEpochPinUnavailable {
+                            chain_epoch_id: tip.chain_epoch.id,
+                        });
+                    }
+                    requests.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                    tokio::task::yield_now().await;
+                }
+                Ok::<_, crate::QueryError>(())
+            }
+        });
+        // Two more requests finish only after one started on the pair
+        // published now, so every published pair is read by its epoch.
+        let read_by_a_request = || {
+            let seen = requests.load(std::sync::atomic::Ordering::Acquire);
+            let requests = Arc::clone(&requests);
+            tokio::time::timeout(Duration::from_secs(10), async move {
+                while requests.load(std::sync::atomic::Ordering::Acquire) < seen + 2 {
+                    tokio::task::yield_now().await;
+                }
+            })
+        };
+
+        read_by_a_request().await?;
+        let mut published_at_once = 0;
+        for _ in 0..blocks {
+            let fence = primaries.append_block()?;
+            publisher.refresh_once().await?;
+            if slot.capture_ephemeral().canonical_fence() == fence {
+                published_at_once += 1;
+            }
+            read_by_a_request().await?;
+        }
+        stop.cancel();
+        traffic.await??;
+
+        drop(slot);
+        drop(publisher);
+        primaries.shutdown().await?;
+        Ok(published_at_once)
+    }
+
+    /// Request-scoped retention publishes each block under traffic at once.
+    ///
+    /// The requests keep reading by the epochs they capture, and each block
+    /// is published on the refresh right after its commit, because a
+    /// replaced pair that no running request holds frees its generation.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_reader_under_continuous_request_traffic_publishes_each_block_at_once()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let recorder = PrometheusBuilder::new().build_recorder();
+        let rendered_metrics = recorder.handle();
+        let _recorder_guard = metrics::set_default_local_recorder(&recorder);
+        let blocks = 3 * SECONDARY_GENERATION_COUNT;
+        let published_at_once = publish_under_request_traffic(
+            crate::EpochPinRetention::default().request_scoped(),
+            blocks,
+        )
+        .await?;
+        assert_eq!(published_at_once, blocks);
+        assert_eq!(
+            generation_waits(&rendered_metrics.render(), "retention_window"),
+            0
+        );
+        Ok(())
+    }
+
+    /// The same traffic under window retention makes blocks wait.
+    ///
+    /// Every replaced pair stays for the whole window, so once the spare
+    /// slots fill, the next block is not published.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn continuous_request_traffic_waits_for_the_window_without_request_scope()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let recorder = PrometheusBuilder::new().build_recorder();
+        let rendered_metrics = recorder.handle();
+        let _recorder_guard = metrics::set_default_local_recorder(&recorder);
+        let published_at_once = publish_under_request_traffic(
+            crate::EpochPinRetention::default(),
+            SECONDARY_GENERATION_COUNT + 1,
+        )
+        .await?;
+        assert_eq!(published_at_once, SECONDARY_GENERATION_COUNT - 1);
+        assert!(generation_waits(&rendered_metrics.render(), "retention_window") > 0);
+        Ok(())
+    }
+
+    /// A held epoch answers its pins until its request ends.
+    ///
+    /// With request-scoped retention it answers however many blocks are
+    /// published. Once the request drops the hold, the next refresh releases
+    /// the pair and a pin on the epoch is refused with
+    /// `CHAIN_EPOCH_PIN_UNAVAILABLE`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_held_epoch_answers_pins_until_its_request_ends()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut primaries = AdvancingPrimaries::start().await?;
+        let config = WalletServingPairConfig {
+            epoch_pin_retention: crate::EpochPinRetention::default().request_scoped(),
+            ..primaries.pair_config()?
+        };
+        let (mut publisher, slot) = bootstrap_test_publisher(
+            config,
+            pair_only_readiness(zinder_runtime::Readiness::default()),
+            &primaries.endpoint,
+            None,
+        )
+        .await?;
+        let query = WalletServingQuery::from_serving_pair_slot(slot.clone());
+        let (tip, hold) = query.hold_visible_tip_block().await?;
+        let pinned_header = || {
+            query.block_header_by_selector(
+                crate::BlockSelector::Height(tip.height),
+                Some(tip.chain_epoch.id),
+            )
+        };
+
+        for _ in 1..SECONDARY_GENERATION_COUNT {
+            let fence = primaries.append_block()?;
+            publisher.refresh_once().await?;
+            assert_eq!(slot.capture_ephemeral().canonical_fence(), fence);
+            assert_eq!(pinned_header().await?.chain_epoch.id, tip.chain_epoch.id);
+        }
+        assert_eq!(slot.retained_pair_count(), 1);
+
+        drop(hold);
+        let fence = primaries.append_block()?;
+        publisher.refresh_once().await?;
+        assert_eq!(slot.capture_ephemeral().canonical_fence(), fence);
+        assert_eq!(slot.retained_pair_count(), 0);
+        assert!(matches!(
+            pinned_header().await,
+            Err(crate::QueryError::ChainEpochPinUnavailable { chain_epoch_id })
+                if chain_epoch_id == tip.chain_epoch.id
+        ));
+
+        drop(query);
         drop(slot);
         drop(publisher);
         primaries.shutdown().await
@@ -9692,6 +10026,8 @@ mod tests {
         stalled: Arc<std::sync::atomic::AtomicBool>,
         /// How long each writer-status call waits before it answers.
         answer_delay: Arc<Mutex<Duration>>,
+        /// Writer-status calls received.
+        reads: Arc<std::sync::atomic::AtomicUsize>,
     }
 
     impl MutableCanonicalControl {
@@ -9702,7 +10038,12 @@ mod tests {
                 available: Arc::new(std::sync::atomic::AtomicBool::new(true)),
                 stalled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 answer_delay: Arc::new(Mutex::new(Duration::ZERO)),
+                reads: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             }
+        }
+
+        fn writer_status_reads(&self) -> usize {
+            self.reads.load(std::sync::atomic::Ordering::Relaxed)
         }
 
         fn stall(&self) {
@@ -9735,6 +10076,8 @@ mod tests {
             &self,
             _request: Request<CanonicalWriterStatusRequest>,
         ) -> Result<Response<CanonicalWriterStatusResponse>, Status> {
+            self.reads
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             if self.stalled.load(std::sync::atomic::Ordering::Relaxed) {
                 std::future::pending::<()>().await;
             }

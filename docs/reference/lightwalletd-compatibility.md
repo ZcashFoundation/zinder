@@ -71,7 +71,7 @@ Both `wallet` and `light-wallet` serving support every method in the table below
 | `GetStandardFee` | Served when a configured node implements `getstandardfee` | See [`GetStandardFee`](#getstandardfee) |
 | `Ping` | Refused unless enabled | See above |
 
-Local wallet reads that span several lookups use the chain epoch captured by the handler. Block-range streams follow the chain under the continuity rules below. Light-wallet's forwarded reads follow the method-specific checks below and the admission rules in [Node-forwarded reads](#node-forwarded-reads). A runtime that is not ready rejects new requests with `UNAVAILABLE` and `SERVICE_NOT_READY`, as [Readiness](readiness.md) describes.
+Local wallet reads that span several lookups use the chain epoch captured by the handler. In wallet serving, the handler holds that epoch only while it needs it. Concurrent long-running requests can still occupy every serving generation and delay publication of a new tip. [Wallet data plane](../architecture/wallet-data-plane.md#how-long-an-epoch-stays-readable) gives the retention. Block-range streams follow the chain under the continuity rules below. Light-wallet's forwarded reads follow the method-specific checks below and the admission rules in [Node-forwarded reads](#node-forwarded-reads). A runtime that is not ready rejects new requests with `UNAVAILABLE` and `SERVICE_NOT_READY`, as [Readiness](readiness.md) describes.
 
 ## Node-forwarded reads
 
@@ -387,7 +387,9 @@ frames are under 256 bytes.
 | 0.4.15, 0.4.16, 0.4.18, and 0.4.20 | Completes | Completes | Not tested | Historical certification across earlier `h2` small-frame-guard releases |
 | 0.4.21, with the default budget and a 25,600-byte budget | Completes | Completes | Completes | Continuous workspace regression (`sparse_range_completes_for_slow_h2_clients`) |
 
-`PublicGrpcServer` sizes each stream's HTTP/2 send buffer to `1 MiB` and feeds response chunks in pieces of at most `64 KiB` bounded by the send-stall deadline and cooperative cancellation (`CancelBridge`). A disconnect propagates `AtomicBool` cancellation into blocking `zinder-store` segment and live-tail reads, halting queued work immediately. Every `ZSHRNG02` segment read validates frame lengths and payload SHA-256 digests (and kernel `fs-verity` measurements when enabled); a corrupt frame or digest mismatch terminates the affected stream with `DATA_LOSS`.
+`PublicGrpcServer` sets a `1 MiB` HTTP/2 send buffer per stream and sends pieces of at most `64 KiB` under the send-stall deadline. Dropping the call or response stream sets the cancellation flag shared with the active encoded read. Blocking segment and live-tail reads check that flag at cooperative cancellation points. The reader permit stays occupied until the read finishes.
+
+Every `ZSHRNG02` segment read validates frame lengths and payload SHA-256 digests, along with kernel `fs-verity` measurements when enabled. A corrupt frame or digest mismatch terminates the affected stream with `DATA_LOSS`.
 
 ### `GetTreeState` and `GetLatestTreeState`
 
@@ -680,7 +682,7 @@ A pool list containing only unrecognized numeric values yields an empty stream. 
 
 `GetMempoolStream` sends every current mempool transaction, then each new one, at height 0, and each transaction id at most once per stream, as lightwalletd does.
 
-- The stream ends with `OK` when ingest publishes the committed tip change, including a change already observed while the stream was starting. This notification is independent of the reader's one-second secondary catch-up poll. Clients reconnect, as with lightwalletd.
+- The stream ends with `OK` when ingest publishes the committed tip change, including a change already observed while the stream was starting. The stream does not wait for the reader to publish the new tip; the same notification starts the reader's catch-up. Clients reconnect, as with lightwalletd.
 - If the tip-change signal itself closes, for example during shutdown, the stream ends with `UNAVAILABLE`, so a client does not mistake it for a new block.
 - One stream sends at most 100,000 distinct transactions between tip changes. The next new one ends it with `UNAVAILABLE`.
 
