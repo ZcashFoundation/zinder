@@ -56,7 +56,7 @@ use zinder_proto::{
 use zinder_query::{
     AdmittedIngestControl, WALLET_INGEST_CONTROL_REQUEST_TIMEOUT, wallet_ingest_control_request,
 };
-use zinder_runtime::{AuthenticatedChannel, ChainTipVisibilityStage};
+use zinder_runtime::{AuthenticatedChannel, ChainEventWake, ChainTipVisibilityStage};
 use zinder_store::{
     EventStreamStartPosition, StreamCursorTokenV1, event_stream_start_message,
     mempool_entry_from_message, mempool_event_envelope_from_message,
@@ -430,9 +430,39 @@ pub fn spawn_ingest_control_tip_change_publisher(
     ingest_control: &AdmittedIngestControl,
     cancel: CancellationToken,
 ) -> (Arc<dyn TipChangeWatcher>, tokio::task::JoinHandle<()>) {
+    let (watcher, _chain_event_wake, handle) =
+        spawn_ingest_control_tip_change_feed(ingest_control, cancel);
+    (watcher, handle)
+}
+
+/// Spawns the task of [`spawn_ingest_control_tip_change_publisher`].
+///
+/// It also returns a [`ChainEventWake`] over the event sequences the task
+/// receives, so the reader's publisher can refresh on the same subscription.
+pub(crate) fn spawn_ingest_control_tip_change_feed(
+    ingest_control: &AdmittedIngestControl,
+    cancel: CancellationToken,
+) -> (
+    Arc<dyn TipChangeWatcher>,
+    ChainEventWake,
+    tokio::task::JoinHandle<()>,
+) {
+    spawn_tip_change_feed_on(ingest_control.channel(), cancel)
+}
+
+fn spawn_tip_change_feed_on(
+    channel: AuthenticatedChannel,
+    cancel: CancellationToken,
+) -> (
+    Arc<dyn TipChangeWatcher>,
+    ChainEventWake,
+    tokio::task::JoinHandle<()>,
+) {
     let (tip_sender, tip_receiver) = watch::channel(0_u64);
+    // The wake exists before the task that feeds it starts, so it misses no
+    // sequence the task receives, however soon.
+    let chain_event_wake = ChainEventWake::from_event_sequences(tip_receiver.clone());
     let watcher = Arc::new(WatchTipChangeWatcher::new(tip_receiver));
-    let channel = ingest_control.channel();
     let handle = tokio::spawn(async move {
         while cancel
             .run_until_cancelled(async {
@@ -443,7 +473,7 @@ pub fn spawn_ingest_control_tip_change_publisher(
             .is_some()
         {}
     });
-    (watcher, handle)
+    (watcher, chain_event_wake, handle)
 }
 
 async fn run_ingest_control_tip_change_session(
@@ -798,6 +828,38 @@ mod tests {
         });
         assert_eq!(event_received, Some("1".to_owned()));
         control.shutdown().await;
+        Ok(())
+    }
+
+    // Regression: the wake was built from the feed's receiver after the feed
+    // task started, and building it marked every sequence received so far as
+    // seen. A commit announced between the two was lost, so the publisher
+    // waited for its catch-up tick.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_sequence_received_before_the_publisher_starts_still_wakes_it()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let control = IdleIngestControl::spawn().await?;
+        let channel = connect_zinder_grpc(&control.endpoint, None).await?;
+        let cancel = CancellationToken::new();
+        let (watcher, mut chain_event_wake, feed) =
+            spawn_tip_change_feed_on(channel, cancel.clone());
+
+        // The feed receives the control's one event before the publisher
+        // polls its wake.
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            watcher.await_tip_change_after(ChainEpochId::new(0)),
+        )
+        .await??;
+        let woke = tokio::time::timeout(Duration::from_secs(5), chain_event_wake.announced()).await;
+
+        cancel.cancel();
+        let _ = feed.await;
+        control.shutdown().await;
+        assert!(
+            woke.is_ok(),
+            "the publisher missed a sequence its feed received"
+        );
         Ok(())
     }
 

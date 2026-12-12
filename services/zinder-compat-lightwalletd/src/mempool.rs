@@ -11,6 +11,7 @@ mod surface;
 
 pub(crate) use exclusions::MAX_EXCLUDED_TXID_SUFFIXES_PER_REQUEST;
 pub use exclusions::{MempoolExclusions, MempoolExclusionsError};
+pub(crate) use ingest_control::spawn_ingest_control_tip_change_feed;
 pub use ingest_control::{
     IngestControlMempoolSurface, WatchTipChangeWatcher, spawn_ingest_control_tip_change_publisher,
 };
