@@ -649,25 +649,39 @@ A migration journal blocks normal opens even if the header would otherwise
 admit the binary. PostgreSQL uses a non-null `migration_journal` column.
 RocksDB records the pending sibling and phase in `<path>.active`. The
 sibling's `migration_journal` key in `default` advances in the same synced
-batch as each transformation. The source stays read-only. An offline
+batch as each transformation. The runner opens the source as an existing
+RocksDB primary. This takes the same process-local and operating-system
+locks as a writer. Only the sibling receives transformed rows. The
 checkpoint shares immutable tables and settled segments by hard link.
 
 Before publishing a sibling, the runner cold-opens it and scans every
 retained block, including settled history. It checks the resulting sequence
-digest against READY and the original generation. Both `zinder migrate verify`
-and `zinder migrate prune` perform the full scan on the active generation.
+digest against READY and the original generation, and checks that the
+cursor authentication key is unchanged. Both `zinder migrate verify` and
+`zinder migrate prune` perform the full scan on the active generation.
 Allow time to read the entire history.
 
-To publish, the runner syncs and renames one pointer file and syncs its
-directory. Generation zero is the original directory. Runtime opens resolve
-the logical path through that pointer. Give each secondary its own metadata
-directory. A path that resolves to the logical primary, active generation,
-or a retained generation is refused before RocksDB writes metadata.
-Secondary catch-up checks the selection before and after the read.
-A switch returns `STORE_GENERATION_CHANGED` and withdraws readiness. On
-retry the secondary opens the selected store, checks the header and store
-identity, and requires continuity with the last authenticated fence. The
-materializer defers backfills until replay catches up again.
+Under the primary lock the runner syncs a `.zinder-superseded` marker in
+the source directory and syncs that directory. It then syncs and renames
+one active-set pointer and syncs its parent directory. If interrupted
+before publication, `apply` repeats verification and `abort` removes the
+marker before releasing the source. Normal opens refuse a marked source
+with `MIGRATION_IN_PROGRESS` even if the pointer disappears.
+
+Generation zero is the original directory. Existing aliases resolve to
+the same physical root and pointer. Writers recheck the selection after
+acquiring the primary lock and before repairing segments. Readers recheck
+after attaching. If the selection changed, both drop the old handle and
+retry against the new generation, including its compatibility floor.
+
+Give each secondary its own metadata directory. A path that resolves to
+the logical primary, active generation, or a retained generation is refused
+before RocksDB writes metadata. Secondary catch-up checks the selection
+before and after the read. A switch returns `STORE_GENERATION_CHANGED`
+and invalidates the admitted view. On retry the secondary opens the
+selected store, checks the header and store identity, and requires
+continuity with the last authenticated fence. The materializer defers
+backfills until canonical admission and replay succeed again.
 
 The previous generation remains until `zinder migrate prune`. Every
 secondary holds a shared lock on its generation directory. Pruning needs

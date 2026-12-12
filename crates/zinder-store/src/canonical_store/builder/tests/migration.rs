@@ -26,6 +26,7 @@ fn migration_resumes_at_every_durable_boundary() -> TestResult {
         "migration.first_batch",
         "migration.batch",
         "migration.verify",
+        "migration.superseded",
         "migration.published",
     ] {
         let temp = TempDir::new()?;
@@ -56,6 +57,9 @@ fn migration_resumes_at_every_durable_boundary() -> TestResult {
                     2
                 }]
             );
+        }
+        if matches!(point, "migration.superseded" | "migration.published") {
+            assert!(root.join(".zinder-superseded").is_file());
         }
         if point != "migration.published" {
             assert!(matches!(
@@ -98,6 +102,7 @@ fn migration_abort_preserves_the_original_until_cutover() -> TestResult {
         "migration.first_batch",
         "migration.batch",
         "migration.verify",
+        "migration.superseded",
     ] {
         let temp = TempDir::new()?;
         let root = temp.path().join("canonical");
@@ -330,14 +335,32 @@ fn migration_resumes_after_the_batch_that_raises_the_floor_and_clears_the_cursor
         ))
     ));
 
-    let mut selected = generation::ActiveSet::read(&root)?;
-    let original = selected.retained.pop().ok_or("no rollback generation")?;
-    assert_eq!(original, set.current);
-    selected.publish(&root, original)?;
-    assert_eq!(RocksDbCanonicalStore::active_path(&root)?, root);
-    RocksDbCanonicalStore::migrate(&root, Network::ZcashTestnet, RocksDbMigration::Verify)?;
-    let restored = reopen_migrated_store(&root)?;
+    let selected = generation::ActiveSet::read(&root)?;
+    assert_eq!(selected.retained, [set.current]);
+    let restored_path = temp.path().join("restored");
+    restore_retained_database(&generation::path(&root, set.current)?, &restored_path)?;
+    RocksDbCanonicalStore::migrate(
+        &restored_path,
+        Network::ZcashTestnet,
+        RocksDbMigration::Verify,
+    )?;
+    let restored = reopen_migrated_store(&restored_path)?;
     assert_eq!(restored.ready_evidence(), before);
+    Ok(())
+}
+
+#[cfg(unix)]
+fn restore_retained_database(source: &Path, destination: &Path) -> TestResult {
+    std::fs::create_dir(destination)?;
+    for entry in std::fs::read_dir(source)? {
+        let entry = entry?;
+        let target = destination.join(entry.file_name());
+        if entry.file_type()?.is_dir() {
+            restore_retained_database(&entry.path(), &target)?;
+        } else if entry.file_name() != ".zinder-superseded" {
+            std::fs::copy(entry.path(), target)?;
+        }
+    }
     Ok(())
 }
 
@@ -369,7 +392,9 @@ fn migration_fences_open_secondaries_and_reopens_the_selected_generation() -> Te
         reader.try_catch_up(),
         Err(CanonicalStoreError::GenerationChanged)
     ));
+    assert!(!reader.has_admitted_view());
     let outcome = reader.try_catch_up_following()?;
+    assert!(reader.has_admitted_view());
     assert_eq!(outcome.before(), before);
     assert_eq!(outcome.after(), before);
     assert_eq!(
@@ -474,6 +499,7 @@ fn migration_retry_never_accepts_the_old_generation_after_a_floor_raise() -> Tes
         Err(CanonicalStoreError::GenerationChanged)
     ));
     for _ in 0..2 {
+        assert!(!reader.has_admitted_view());
         assert!(matches!(
             reader.try_catch_up(),
             Err(CanonicalStoreError::Header(
@@ -570,7 +596,7 @@ fn migration_opens_current_and_parent_directory_paths() -> TestResult {
 
 #[cfg(unix)]
 #[test]
-fn migration_excludes_a_writer_in_another_process() -> TestResult {
+fn migration_excludes_same_process_writers_without_releasing_their_lock() -> TestResult {
     if std::env::var_os("ZINDER_MIGRATION_TEST_CHILD").is_some() {
         let root = std::env::current_dir()?;
         for action in [RocksDbMigration::Apply, RocksDbMigration::Prune] {
@@ -590,11 +616,183 @@ fn migration_excludes_a_writer_in_another_process() -> TestResult {
     let writer = published_loaded_store(&root, BlockHeight::new(3))?;
     let before = writer.ready_evidence();
     let sequence = writer.bounded_open.db.latest_sequence_number();
-    run_migration_process(&root, "migration_excludes_a_writer_in_another_process")?;
+    let alias = temp.path().join("alias");
+    std::os::unix::fs::symlink(&root, &alias)?;
+    for path in [&root, &alias] {
+        for action in [RocksDbMigration::Apply, RocksDbMigration::Prune] {
+            assert!(matches!(
+                test_migration(path, action),
+                Err(CanonicalStoreError::AdmissionRefused { reason, .. }) if reason.contains("stop the writer")
+            ));
+        }
+    }
+    // A failed in-process attempt must leave the process's record lock intact.
+    run_migration_process(
+        &root,
+        "migration_excludes_same_process_writers_without_releasing_their_lock",
+    )?;
     assert!(!temp.path().join("canonical.active").try_exists()?);
     assert_eq!(writer.bounded_open.db.latest_sequence_number(), sequence);
     drop(writer);
     assert_eq!(reopen_migrated_store(&root)?.ready_evidence(), before);
     test_migration(&root, RocksDbMigration::Apply)?;
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn migration_cutover_during_writer_and_reader_admission_reselects_the_locked_store() -> TestResult {
+    use crate::canonical_store::migration::{DURING_OPEN, test_migration_raising_floor};
+
+    for writer in [true, false] {
+        for raise_floor in [false, true] {
+            let temp = TempDir::new()?;
+            let root = temp.path().join("canonical");
+            drop(published_loaded_store(&root, BlockHeight::new(3))?);
+            DURING_OPEN.set(Some(if raise_floor {
+                |path| test_migration_raising_floor(path, RocksDbMigration::Apply).map(drop)
+            } else {
+                |path| test_migration(path, RocksDbMigration::Apply).map(drop)
+            }));
+            let opened = if writer {
+                reopen_migrated_store(&root).map(|store| store.bounded_open.db.path().to_owned())
+            } else {
+                open_migration_reader(&root, &temp.path().join("secondary"))
+                    .map(|reader| reader.bounded_open.db.path().to_owned())
+            };
+            let selected = RocksDbCanonicalStore::active_path(&root)?;
+            assert_ne!(selected, root);
+            if raise_floor {
+                let err = opened.err().ok_or("reopened a superseded generation")?;
+                assert!(
+                    matches!(
+                        err.downcast_ref::<CanonicalStoreError>(),
+                        Some(CanonicalStoreError::Header(
+                            crate::StoreAdmissionError::StoreNewerThanBinary
+                        ))
+                    ),
+                    "{err}"
+                );
+            } else {
+                assert_eq!(opened?, selected);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn migration_named_symlink_follows_cutover_through_verification_and_pruning() -> TestResult {
+    let temp = TempDir::new()?;
+    let root = temp.path().join("canonical");
+    let alias = temp.path().join("alias");
+    std::os::unix::fs::symlink(&root, &alias)?;
+    drop(published_loaded_store(&root, BlockHeight::new(3))?);
+    RocksDbCanonicalStore::migrate(&alias, Network::ZcashTestnet, RocksDbMigration::Verify)?;
+    test_migration(&alias, RocksDbMigration::Apply)?;
+    let selected = RocksDbCanonicalStore::active_path(&root)?;
+    assert_ne!(selected, root);
+    assert_eq!(RocksDbCanonicalStore::active_path(&alias)?, selected);
+    let mut reader = open_migration_reader(&alias, &temp.path().join("secondary"))?;
+    assert_eq!(reader.bounded_open.db.path(), selected);
+    test_migration(&alias, RocksDbMigration::Prune)?;
+    reader.try_catch_up()?;
+    assert!(alias.is_symlink());
+    assert_eq!(
+        reopen_migrated_store(&alias)?.bounded_open.db.path(),
+        selected
+    );
+    Ok(())
+}
+
+#[test]
+fn migration_missing_pointer_cannot_resurrect_a_superseded_source() -> TestResult {
+    let temp = TempDir::new()?;
+    let root = temp.path().join("canonical");
+    drop(published_loaded_store(&root, BlockHeight::new(3))?);
+    test_migration(&root, RocksDbMigration::Apply)?;
+    std::fs::remove_file(temp.path().join("canonical.active"))?;
+    for err in [
+        reopen_migrated_store(&root).err(),
+        open_migration_reader(&root, &temp.path().join("secondary")).err(),
+    ] {
+        let err = err.ok_or("opened the superseded source")?;
+        assert!(
+            matches!(
+                err.downcast_ref::<CanonicalStoreError>(),
+                Some(CanonicalStoreError::Header(
+                    crate::StoreAdmissionError::MigrationInProgress
+                ))
+            ),
+            "{err}"
+        );
+    }
+    assert!(test_migration(&root, RocksDbMigration::Apply).is_err());
+    Ok(())
+}
+
+#[test]
+fn migration_pointer_error_invalidates_the_view_until_a_successful_catchup() -> TestResult {
+    let temp = TempDir::new()?;
+    let root = temp.path().join("canonical");
+    drop(published_loaded_store(&root, BlockHeight::new(3))?);
+    let mut reader = open_migration_reader(&root, &temp.path().join("secondary"))?;
+    let pointer = temp.path().join("canonical.active");
+    std::fs::write(&pointer, b"broken")?;
+    assert!(matches!(
+        reader.try_catch_up(),
+        Err(CanonicalStoreError::PathUnavailable { .. })
+    ));
+    assert!(!reader.has_admitted_view());
+    std::fs::remove_file(pointer)?;
+    reader.try_catch_up()?;
+    assert!(reader.has_admitted_view());
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn migration_rejects_a_changed_cursor_key_on_resumed_verification() -> TestResult {
+    use crate::{RocksDbOpenRole, generation, open_bounded_rocksdb};
+    let temp = TempDir::new()?;
+    let root = temp.path().join("canonical");
+    drop(published_loaded_store(&root, BlockHeight::new(3))?);
+    process_crash::run_crash_child(
+        "canonical_store::builder::tests::migration::migration_crash_child",
+        &root,
+        "migration.verify",
+    )?;
+    let set = generation::ActiveSet::read(&root)?;
+    let target = generation::path(&root, set.migration.ok_or("no pending generation")?.target)?;
+    let sibling = open_bounded_rocksdb(
+        RocksDbOpenRole::ExistingPrimary { path: &target },
+        RocksDbResourceBudget::for_local_tests(),
+        crate::canonical_store::rocksdb::canonical_column_family_descriptors,
+    )?;
+    let bytes = sibling
+        .db
+        .get(STORE_CONTROL_KEY)?
+        .ok_or("missing sibling control")?;
+    let mut control = decode_store_control(&target, &bytes)?;
+    let CanonicalStoreBuildState::Ready(ready) = control.build_state else {
+        return Err("unready migration fixture".into());
+    };
+    control.cursor_auth_key[0] ^= 1;
+    let changed = encode_ready_store_control_with_revisions(
+        &control.build_plan,
+        control.cursor_auth_key,
+        &ready,
+        control.revisions(),
+    )?;
+    sibling.db.put(STORE_CONTROL_KEY, changed)?;
+    drop(sibling);
+    assert!(matches!(
+        test_migration(&root, RocksDbMigration::Apply),
+        Err(CanonicalStoreError::AdmissionRefused { reason, .. }) if reason.contains("cursor authentication")
+    ));
+    assert!(generation::ActiveSet::read(&root)? == set);
+    test_migration(&root, RocksDbMigration::Abort)?;
+    drop(reopen_migrated_store(&root)?);
     Ok(())
 }

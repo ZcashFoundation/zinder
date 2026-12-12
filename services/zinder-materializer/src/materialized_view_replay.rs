@@ -2215,12 +2215,10 @@ async fn run_materialized_view_tailer_pass(
 // closed until the secondary has admitted its replacement.
 fn publish_canonical_catchup(gate: &ViewBackfillGate, outcome: &Result<(), MaterializerError>) {
     let cause = match outcome {
-        Err(MaterializerError::CanonicalStore(CanonicalStoreError::GenerationChanged)) => {
-            ReadinessCause::StorageUnavailable
-        }
         Err(MaterializerError::CanonicalStore(CanonicalStoreError::Header(refusal))) => {
             (*refusal).into()
         }
+        Err(MaterializerError::CanonicalStore(_)) => ReadinessCause::StorageUnavailable,
         Ok(()) => ReadinessCause::Ready,
         Err(_) => return,
     };
@@ -2911,14 +2909,29 @@ mod tests {
         let gate = ViewBackfillGate::new(composed);
         gate.set_materialized_views_caught_up(true);
         assert!(gate.is_open());
-        publish_canonical_catchup(&gate, &Err(CanonicalStoreError::GenerationChanged.into()));
-        assert_eq!(readiness.report().cause, ReadinessCause::StorageUnavailable);
-        assert!(!gate.is_open());
-        publish_canonical_catchup(&gate, &Ok(()));
-        assert_eq!(readiness.report().cause, ReadinessCause::Ready);
-        assert!(!gate.is_open());
-        gate.set_materialized_views_caught_up(true);
+        publish_canonical_catchup(
+            &gate,
+            &Err(MaterializerError::MaterializedViewDispatch(
+                "view failure".into(),
+            )),
+        );
         assert!(gate.is_open());
+        for error in [
+            CanonicalStoreError::GenerationChanged,
+            CanonicalStoreError::PathUnavailable {
+                path: "canonical.active".into(),
+                source: std::io::ErrorKind::InvalidData.into(),
+            },
+        ] {
+            publish_canonical_catchup(&gate, &Err(error.into()));
+            assert_eq!(readiness.report().cause, ReadinessCause::StorageUnavailable);
+            assert!(!gate.is_open());
+            publish_canonical_catchup(&gate, &Ok(()));
+            assert_eq!(readiness.report().cause, ReadinessCause::Ready);
+            assert!(!gate.is_open());
+            gate.set_materialized_views_caught_up(true);
+            assert!(gate.is_open());
+        }
     }
 
     fn replay_config() -> MaterializedViewReplayConfig {

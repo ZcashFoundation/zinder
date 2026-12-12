@@ -1,4 +1,4 @@
-//! Offline canonical migration. Only the sibling is opened for writes.
+//! Offline canonical migration under the source primary lock.
 
 use std::{
     fs::{self, File},
@@ -18,18 +18,17 @@ use super::{
     },
     control::{DecodedStoreControl, decode_store_control},
     rocksdb::{
-        CheckpointVerification, STORE_CONTROL_KEY, canonical_column_family_descriptors,
-        open_canonical_admission_probe,
+        CheckpointVerification, STORE_CONTROL_KEY, open_canonical_admission_probe,
+        open_existing_primary,
     },
     settled_segments::{
         snapshot::snapshot_pinned_segments, store_access::read_all_settled_segment_entries,
     },
 };
 use crate::{
-    MIGRATION_JOURNAL_KEY, RocksDbOpenRole, RocksDbResourceBudget, STORE_HEADER_KEY,
-    StoreAdmissionError, StoreHeader,
+    MIGRATION_JOURNAL_KEY, RocksDbResourceBudget, STORE_HEADER_KEY, StoreAdmissionError,
+    StoreHeader,
     generation::{self, ActiveSet, Migration, Phase},
-    open_bounded_rocksdb,
 };
 
 /// An offline operation on the canonical store at its configured logical path.
@@ -127,6 +126,37 @@ fn header(db: &DB) -> Result<StoreHeader, Error> {
     Ok(CANONICAL_HEADER.decode(&bytes)?)
 }
 
+// This marker lives outside the database so rollback can restore the retained
+// rows unchanged. A missing pointer must never silently select the old database.
+const SUPERSEDED: &str = ".zinder-superseded";
+
+fn superseded(path: &Path) -> Result<bool, Error> {
+    path.join(SUPERSEDED).try_exists().map_err(io_at(path))
+}
+
+fn mark_superseded(path: &Path) -> Result<(), Error> {
+    File::options()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path.join(SUPERSEDED))
+        .and_then(|marker| marker.sync_all())
+        .map_err(io_at(path))?;
+    File::open(path)
+        .and_then(|dir| dir.sync_all())
+        .map_err(io_at(path))
+}
+
+fn clear_superseded(path: &Path) -> Result<(), Error> {
+    match fs::remove_file(path.join(SUPERSEDED)) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        other => other.map_err(io_at(path))?,
+    }
+    File::open(path)
+        .and_then(|dir| dir.sync_all())
+        .map_err(io_at(path))
+}
+
 impl RocksDbCanonicalStore {
     /// Resolves the selected physical generation. An unpublished migration fences runtime opens.
     pub fn active_path(root: &Path) -> Result<PathBuf, Error> {
@@ -137,12 +167,38 @@ impl RocksDbCanonicalStore {
         Ok(Self::admitted_generations(root)?.current)
     }
 
-    pub(super) fn admitted_generations(root: &Path) -> Result<ActiveSet, Error> {
-        let set = ActiveSet::read(root).map_err(io_at(root))?;
-        if set.migration.is_some() {
-            return Err(StoreAdmissionError::MigrationInProgress.into());
+    fn admitted_generations(root: &Path) -> Result<ActiveSet, Error> {
+        loop {
+            let set = ActiveSet::read(root).map_err(io_at(root))?;
+            if set.migration.is_some() {
+                return Err(StoreAdmissionError::MigrationInProgress.into());
+            }
+            if !superseded(&generation::path(root, set.current).map_err(io_at(root))?)? {
+                return Ok(set);
+            }
+            if ActiveSet::read(root).map_err(io_at(root))?.current == set.current {
+                return Err(StoreAdmissionError::MigrationInProgress.into());
+            }
         }
-        Ok(set)
+    }
+
+    // A cutover can invalidate even a failed open (for example during prune).
+    // Only return a handle or a refusal for the generation still selected after
+    // the primary lock or secondary attachment has been acquired.
+    pub(super) fn open_selected<T>(
+        root: &Path,
+        mut attach: impl FnMut(&ActiveSet, PathBuf, File) -> Result<T, Error>,
+    ) -> Result<T, Error> {
+        loop {
+            let set = Self::admitted_generations(root)?;
+            let path = generation::path(root, set.current).map_err(io_at(root))?;
+            let opened = generation::pin(&path)
+                .map_err(io_at(&path))
+                .and_then(|pin| attach(&set, path, pin));
+            if Self::active_generation(root)? == set.current {
+                return opened;
+            }
+        }
     }
 
     /// Runs one offline migration operation. A fresh directory is left for the writer to build.
@@ -169,7 +225,12 @@ struct Runner<'a> {
 }
 
 impl Runner<'_> {
-    fn verify(&self, path: &Path, version: u16) -> Result<[u8; 32], Error> {
+    fn verify(
+        &self,
+        path: &Path,
+        version: u16,
+        source: Option<&DecodedStoreControl>,
+    ) -> Result<(), Error> {
         let opened = open_canonical_admission_probe(
             path,
             RocksDbResourceBudget::read_only_probe_defaults(),
@@ -191,13 +252,32 @@ impl Runner<'_> {
                 reader_schema: self.target,
             },
         )?;
-        Ok(evidence.ready_evidence.visible_sequence_digest)
+        if let Some(original) = source {
+            if stored.cursor_auth_key != original.cursor_auth_key {
+                return Err(Error::admission(
+                    path,
+                    "migration changed the cursor authentication key",
+                ));
+            }
+            if let CanonicalStoreBuildState::Ready(ready) = original.build_state
+                && evidence.ready_evidence.visible_sequence_digest != ready.visible_sequence_digest
+            {
+                return Err(Error::admission(
+                    path,
+                    "migration changed the canonical sequence digest",
+                ));
+            }
+        }
+        Ok(())
     }
 
     fn run(&self, action: RocksDbMigration) -> Result<MigrationStatus, Error> {
         let root = self.root;
         let set = ActiveSet::read(root).map_err(io_at(root))?;
         let source = generation::path(root, set.current).map_err(io_at(root))?;
+        if superseded(&source)? && !set.migration.is_some_and(|job| job.phase == Phase::Verify) {
+            return Err(StoreAdmissionError::MigrationInProgress.into());
+        }
         let mut report = MigrationStatus {
             schema_version: None,
             target_version: self.target,
@@ -246,7 +326,7 @@ impl Runner<'_> {
                 return Err(StoreAdmissionError::MigrationInProgress.into());
             }
             RocksDbMigration::Verify => {
-                self.verify(&source, stored.schema_version)?;
+                self.verify(&source, stored.schema_version, None)?;
                 return Ok(report);
             }
             RocksDbMigration::Apply | RocksDbMigration::Abort | RocksDbMigration::Prune => {}
@@ -265,14 +345,17 @@ impl Runner<'_> {
         sequence: u64,
     ) -> Result<(), Error> {
         let root = self.root;
-        let _lock = offline_lock(source)?;
+        let _pin = generation::pin(source).map_err(io_at(source))?;
+        // RocksDB checks its in-process registry before opening LOCK. Closing a
+        // second descriptor here would release the process's POSIX record lock.
+        let opened =
+            open_existing_primary(source, RocksDbResourceBudget::canonical_writer_defaults())
+                .map_err(|error| {
+                    Error::admission(source, format!("stop the writer before migration: {error}"))
+                })?;
         if ActiveSet::read(root).map_err(io_at(root))? != set {
             return Err(Error::admission(root, "active generation changed"));
         }
-        let opened = open_canonical_admission_probe(
-            source,
-            RocksDbResourceBudget::read_only_probe_defaults(),
-        )?;
         let db = &opened.db;
         if db.latest_sequence_number() != sequence {
             return Err(Error::admission(
@@ -286,12 +369,13 @@ impl Runner<'_> {
                 control(source, db, self.network)?;
                 if let Some(job) = set.migration.take() {
                     remove_tree(&generation::path(root, job.target).map_err(io_at(root))?)?;
+                    clear_superseded(source)?;
                     set.persist(root).map_err(io_at(root))?;
                 }
             }
             RocksDbMigration::Apply => self.apply(set, source, db, stored)?,
             RocksDbMigration::Prune => {
-                self.verify(source, stored.schema_version)?;
+                self.verify(source, stored.schema_version, None)?;
                 for &id in &set.retained {
                     prune(&generation::path(root, id).map_err(io_at(root))?, id)?;
                 }
@@ -310,12 +394,12 @@ impl Runner<'_> {
         stored: StoreHeader,
     ) -> Result<(), Error> {
         let root = self.root;
-        let CanonicalStoreBuildState::Ready(ready) = control(source, db, self.network)?.build_state
-        else {
+        let original = control(source, db, self.network)?;
+        if !matches!(original.build_state, CanonicalStoreBuildState::Ready(_)) {
             return Err(Error::StoreNotReady {
                 path: source.to_owned(),
             });
-        };
+        }
         let mut job = match set.migration {
             Some(job) if job.version == self.target && self.target > stored.schema_version => job,
             Some(_) => return Err(StoreAdmissionError::MigrationInProgress.into()),
@@ -338,11 +422,8 @@ impl Runner<'_> {
                 Phase::Prepare => {
                     remove_tree(&target)?;
                     Checkpoint::new(db)
-                        .and_then(|checkpoint| {
-                            checkpoint.create_checkpoint_with_log_size(&target, u64::MAX)
-                        })
+                        .and_then(|checkpoint| checkpoint.create_checkpoint(&target))
                         .map_err(rocks)?;
-                    copy_offline_wals(source, &target).map_err(io_at(&target))?;
                     let snapshot = open_canonical_admission_probe(
                         &target,
                         RocksDbResourceBudget::read_only_probe_defaults(),
@@ -364,12 +445,9 @@ impl Runner<'_> {
                     job.phase = Phase::Verify;
                 }
                 Phase::Verify => {
-                    if self.verify(&target, job.version)? != ready.visible_sequence_digest {
-                        return Err(Error::admission(
-                            &target,
-                            "migration changed the canonical sequence digest",
-                        ));
-                    }
+                    self.verify(&target, job.version, Some(&original))?;
+                    mark_superseded(source)?;
+                    super::crash_point("migration.superseded");
                     set.publish(root, job.target).map_err(io_at(root))?;
                     super::crash_point("migration.published");
                     return Ok(());
@@ -379,12 +457,9 @@ impl Runner<'_> {
     }
 
     fn transform(&self, path: &Path) -> Result<(), Error> {
-        let opened = open_bounded_rocksdb(
-            RocksDbOpenRole::ExistingPrimary { path },
-            RocksDbResourceBudget::canonical_writer_defaults(),
-            canonical_column_family_descriptors,
-        )
-        .map_err(rocks)?;
+        let opened =
+            open_existing_primary(path, RocksDbResourceBudget::canonical_writer_defaults())
+                .map_err(rocks)?;
         let db = &opened.db;
         let mut options = WriteOptions::default();
         options.set_sync(true);
@@ -437,42 +512,6 @@ impl Runner<'_> {
     }
 }
 
-// A read-only checkpoint cannot flush recovered memtables and can omit
-// their WALs. The offline lock keeps these files stable through the copy.
-fn copy_offline_wals(source: &Path, target: &Path) -> io::Result<()> {
-    for entry in fs::read_dir(source)? {
-        let entry = entry?;
-        let path = entry.path();
-        if path.extension().is_some_and(|ext| ext == "log")
-            && path
-                .file_stem()
-                .and_then(|id| id.to_str())
-                .is_some_and(|id| id.parse::<u64>().is_ok())
-            && entry.file_type()?.is_file()
-        {
-            let mut wal = tempfile::NamedTempFile::new_in(target)?;
-            io::copy(&mut File::open(path)?, &mut wal)?;
-            wal.as_file().sync_all()?;
-            wal.persist(target.join(entry.file_name()))?;
-        }
-    }
-    File::open(target)?.sync_all()
-}
-
-fn offline_lock(source: &Path) -> Result<File, Error> {
-    let file = File::options()
-        .write(true)
-        .open(source.join("LOCK"))
-        .map_err(io_at(source))?;
-    file.try_lock()
-        .map_err(|error| Error::admission(source, error.to_string()))?;
-    #[cfg(unix)]
-    rustix::fs::fcntl_lock(&file, rustix::fs::FlockOperation::NonBlockingLockExclusive).map_err(
-        |error| Error::admission(source, format!("stop the writer before migration: {error}")),
-    )?;
-    Ok(file)
-}
-
 fn remove_tree(path: &Path) -> Result<(), Error> {
     if path.try_exists().map_err(io_at(path))? {
         fs::remove_dir_all(path).map_err(io_at(path))?;
@@ -498,6 +537,7 @@ fn prune(path: &Path, id: u64) -> Result<(), Error> {
     remove_tree(&path.join(crate::SEGMENTS_DIR_NAME))?;
     for name in [
         CANONICAL_CONSTRUCTION_MANIFEST_FILE_NAME,
+        SUPERSEDED,
         crate::SEGMENTS_MANIFEST_FILE_NAME,
         super::settled_segments::verification_record::SEGMENT_VERIFICATION_RECORD_FILE_NAME,
     ] {
@@ -841,4 +881,21 @@ mod tests {
         expected.db.write(&writes)?;
         Ok(())
     }
+}
+
+#[cfg(test)]
+type OpenHook = fn(&Path) -> Result<(), Error>;
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static DURING_OPEN: std::cell::Cell<Option<OpenHook>> =
+        const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(super) fn during_open(root: &Path) -> Result<(), Error> {
+    if let Some(hook) = DURING_OPEN.take() {
+        hook(root)?;
+    }
+    Ok(())
 }
