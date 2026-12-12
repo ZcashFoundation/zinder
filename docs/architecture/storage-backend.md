@@ -226,11 +226,6 @@ digests).
 
 ### Canonical fee facts
 
-Rebuild pre-1.0 canonical stores and their dependent projections from scratch.
-The transaction record and canonical sequence digest now include fee facts.
-This is a `canonical-rebuild` layout change. There is no conversion or
-fallback for segments written without these facts.
-
 `CanonicalTransactionFacts::fee_facts()` exposes the same facts before and
 after sealing. The record carries the unpriced ZIP 317 logical action count,
 the full paid fee, the ZIP 233 burn, and signed pool changes in zatoshis.
@@ -247,8 +242,9 @@ to calculate a paid fee. A version 7 transaction states the fee directly.
 The compact wallet field carries only known fees that fit in 32 bits.
 
 The transaction digest and replay payload both use field 8 for the same
-encoded record. The live tail and settled supplement Tag 2 store it after
-the compact fee and raw burn fields, prefixed by a four-byte big-endian
+encoded record. Each block's digest commits these facts to the canonical
+sequence digest. The live tail and settled supplement Tag 2 store the record
+after the compact fee and raw burn fields, prefixed by a four-byte big-endian
 length. Canonical readers verify the record against the recovered transaction
 before returning its facts. A different value or presence bit fails the read.
 

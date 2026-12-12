@@ -1310,6 +1310,8 @@ mod tests {
         let encoding = encoded_replay()?;
         let actual_digest: [u8; 32] = Sha256::digest(encoding.as_bytes()).into();
 
+        // In 1.x, changing these bytes requires a new format version and
+        // either a migration step or a declared rebuild class.
         assert_eq!(
             actual_digest,
             [
