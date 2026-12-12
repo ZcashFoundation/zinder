@@ -238,6 +238,26 @@ async fn verify_required_tables(
     Ok(())
 }
 
+pub(crate) enum SchemaOperation {
+    Migration,
+    Construction,
+}
+
+/// Serialize migration probes with first-header publication. Independent
+/// constructions can share the database lock and still take their own fences.
+pub(crate) async fn lock_schema(
+    txn: &Transaction<'_>,
+    operation: SchemaOperation,
+) -> Result<(), PostgresStoreError> {
+    let sql = match operation {
+        SchemaOperation::Migration => "SELECT pg_advisory_xact_lock(917661204, 1)",
+        SchemaOperation::Construction => "SELECT pg_advisory_xact_lock_shared(917661204, 1)",
+    };
+    txn.batch_execute(sql)
+        .await
+        .map_err(|err| PostgresStoreError::sql("locking canonical schema initialization", &err))
+}
+
 const BASELINE: &str = include_str!("../migrations/0001_canonical.sql");
 
 /// Applies the embedded baseline and grants in the same transaction as its ledger entry.
@@ -250,12 +270,9 @@ async fn apply_baseline(config: PostgresPoolConfig, sql: &str) -> Result<(), Pos
     let pool = PostgresClientPool::new_async(config).await?;
     let schema = pool.schema_name().to_owned();
     let ddl = sql.replace("@schema@", &schema);
-    pool.with_write_transaction("applying canonical migrations", move |txn| {
+    pool.with_bounded_write_transaction("applying canonical migrations", move |txn| {
         Box::pin(async move {
-            // This lock serializes schema changes within one database. Roles span databases.
-            txn.batch_execute("SELECT pg_advisory_xact_lock(917661204, 1)")
-                .await
-                .map_err(|err| PostgresStoreError::sql("locking canonical migrations", &err))?;
+            lock_schema(&txn, SchemaOperation::Migration).await?;
             if matches!(
                 probe_schema(&txn, &schema).await?,
                 HeaderProbe::MissingSchema

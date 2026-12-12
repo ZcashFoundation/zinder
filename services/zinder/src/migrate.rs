@@ -22,7 +22,13 @@ pub(super) async fn run(args: MigrateArgs) -> Result<(), String> {
     if matches!(args.action, MigrationAction::Apply) {
         zinder_postgres::apply_migrations(pool.clone())
             .await
-            .map_err(|error| error.to_string())?;
+            .map_err(|error| {
+                if let zinder_postgres::PostgresStoreError::WriteDeadlineElapsed { .. } = error {
+                    format!("{error}. The transaction may have committed. It is safe to rerun zinder migrate apply.")
+                } else {
+                    error.to_string()
+                }
+            })?;
     }
     let target = zinder_postgres::CANONICAL_SCHEMA_FORMAT_VERSION;
     let version = zinder_postgres::migration_status(pool)

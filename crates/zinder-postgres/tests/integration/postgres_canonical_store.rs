@@ -4474,6 +4474,96 @@ async fn assert_prefetch_cancels(
 
 #[tokio::test]
 #[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn migration_reapply_serializes_with_first_header_publication() -> Result<()> {
+    check_runtime_database("migration_race", async |env, db| {
+        let proxy = fee_commit_proxy::CommitProxy::start(&db.url).await?;
+        let mut pool = PostgresPoolConfig::new(proxy.writer_url(db.url.clone())?, &env.schema_name);
+        pool.ssl_mode = PostgresSslMode::Disable;
+        let (header_read, resume) = proxy.pause_empty_select();
+        let apply = zinder_postgres::apply_migrations(pool);
+        tokio::pin!(apply);
+        tokio::select! {
+            result = &mut apply => return Err(eyre!("migration ended before reading the header: {result:?}")),
+            seen = header_read => seen?,
+        }
+
+        // The first empty result is the absent header. Start a writer before
+        // the migration can check whether the application tables contain rows.
+        let mut config = env.writer_config("race", 2, Duration::from_secs(60));
+        config.pool.database_url = db.login("zinder_writer").await?.to_string().into();
+        let lock = db.admin.transaction().await?;
+        let pid = lock.query_one(
+            "SELECT pid FROM pg_locks WHERE relation = to_regclass($1)
+             AND database = (SELECT oid FROM pg_database WHERE datname = current_database())
+             AND mode = 'AccessShareLock' AND granted",
+            &[&format!("{}.store_metadata", env.schema_name)],
+        ).await?.get(0);
+        let mut writer = Box::pin(build_fee_test_writer_with_config(config));
+        tokio::select! {
+            result = &mut writer => {
+                let _writer = result?;
+                let _ = resume.send(());
+                apply.await?;
+                return Err(eyre!("writer published during migration admission"));
+            }
+            blocked = wait_for_blocked_statement(&lock, pid) => blocked?,
+        }
+        let _ = resume.send(());
+        apply.await?;
+        let _writer = writer.await?;
+        let direct = PostgresPoolConfig::new(db.url.as_str().to_owned().into(), &env.schema_name);
+        zinder_postgres::apply_migrations(direct).await?;
+        Ok(())
+    }).await
+}
+
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn migration_deadline_bounds_body_and_unknown_commit_and_allows_reapply() -> Result<()> {
+    use zinder_postgres::{apply_migrations, migration_status};
+
+    zinder_testkit::postgres::with_runtime_database(async |db| {
+        let direct = PostgresPoolConfig::new(db.url.as_str().to_owned().into(), "canonical");
+        let proxy = fee_commit_proxy::CommitProxy::start(&db.url).await?;
+        let mut pool = direct.clone();
+        pool.database_url = proxy.writer_url(db.url.clone())?;
+        pool.ssl_mode = PostgresSslMode::Disable;
+        pool.statement_timeout = Duration::from_secs(1);
+
+        let mut commit = proxy.withhold_next_commit_response();
+        let result =
+            tokio::time::timeout(Duration::from_secs(5), apply_migrations(pool.clone())).await?;
+        assert!(commit.try_recv().is_ok(), "the server must have committed");
+        assert!(
+            matches!(result, Err(PostgresStoreError::WriteDeadlineElapsed { .. })),
+            "{result:?}"
+        );
+        assert_eq!(migration_status(direct.clone()).await?, Some(1));
+
+        let (mut header, _resume) = proxy.pause_empty_select();
+        let result = tokio::time::timeout(Duration::from_secs(5), apply_migrations(pool)).await?;
+        assert!(
+            header.try_recv().is_ok(),
+            "the header response must be held"
+        );
+        assert!(
+            matches!(result, Err(PostgresStoreError::WriteDeadlineElapsed { .. })),
+            "{result:?}"
+        );
+        // The stalled transaction held the migration lock. A new apply must be able to acquire it.
+        apply_migrations(direct).await?;
+        let ledger = db
+            .admin
+            .query_one("SELECT COUNT(*) FROM canonical.schema_migrations", &[])
+            .await?;
+        assert_eq!(ledger.get::<_, i64>(0), 1);
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
 async fn migration_checks_the_ledger_even_with_a_current_header() -> Result<()> {
     use zinder_postgres::{apply_migrations, migration_status};
     let env = PostgresTestEnv::empty("ledger").await?;

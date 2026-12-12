@@ -58,8 +58,10 @@ across the cluster, so use them only within one trust boundary.
    `ZINDER_STORAGE__POSTGRES__MIGRATE_URL`. Set `ZINDER_STORAGE__ENGINE=postgres`,
    the same schema and TLS settings as the writer, and run
    `zinder migrate plan`, `zinder migrate apply`, then `zinder migrate verify`.
-   If the connection drops, run `apply` again. A non-empty schema without
-   the ledger requires a fresh build.
+   If the connection drops or the [client deadline](../reference/configuration.md#postgresql-statement-timeout)
+   expires, rerun `apply`. The server may already have committed, and the
+   ledger keeps the migration from running twice. A non-empty schema
+   without the ledger requires a fresh build.
    Migration 1 removes the owner's default grants to `PUBLIC`, `zinder_reader`,
    and `zinder_writer` on this schema, its tables, and its sequences before
    granting the two groups their runtime access. It leaves the owner's

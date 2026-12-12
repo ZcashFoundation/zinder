@@ -2363,6 +2363,7 @@ const POSTGRES_AND_SEGMENT_STORE_DOCS: &[EnvVarDoc] = &[
         name: "ZINDER_STORAGE__POSTGRES__STATEMENT_TIMEOUT_MS",
         toml_path: "storage.postgres.statement_timeout_ms",
         used_by: &[
+            "zinder migrate",
             "zinder-ingest",
             "zinder-compat-lightwalletd",
             "zinder-explorer",
