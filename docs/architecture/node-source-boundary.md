@@ -31,6 +31,9 @@ own refusal messages.
 JSON-RPC is always required. Setting `node.indexer_grpc_addr` switches mempool
 updates to streaming and allows `ingest.source = "zebra-indexer-grpc"` to fetch
 raw blocks as binary protobuf payloads instead of JSON-RPC hex strings.
+Point the indexer and JSON-RPC endpoints at the same node. Only after snapshot
+certification does the streaming source retry a missing transaction announced
+by `ADDED`, until a later change supersedes it or the [retry budget](../reference/metrics.md) runs out.
 
 The JSON-RPC library exposes no connection-pool limit, so every concurrent call
 can open another HTTP connection. `ZebraJsonRpcSource` therefore admits its

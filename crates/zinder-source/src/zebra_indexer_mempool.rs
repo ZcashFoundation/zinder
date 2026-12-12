@@ -29,10 +29,10 @@
 //!
 //! The node can announce an `ADDED` transaction a moment before
 //! `getrawtransaction` returns its bytes. A `not_found` hydration of a
-//! streamed `ADDED` is retried with a short, bounded backoff
+//! streamed `ADDED` after certification can be retried with a bounded backoff
 //! (`STREAMING_HYDRATION_RETRY_POLICY`) instead of ending the generation at
 //! once. Retrying stops when the stream reports another change for the
-//! transaction or the generation ends. Only the final `not_found` counts in
+//! transaction or the generation ends. Unscheduled and final misses count in
 //! `zinder_mempool_hydration_failures_total`; each retry counts in
 //! `zinder_mempool_hydration_retries_total`.
 
@@ -41,8 +41,11 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use futures_util::{FutureExt as _, Stream, StreamExt as _, stream::TryStreamExt};
-use tokio::sync::mpsc;
 use tokio::time::Instant;
+use tokio::{
+    sync::{mpsc, oneshot},
+    task::JoinSet,
+};
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::Request;
 use tonic::transport::Channel;
@@ -273,17 +276,19 @@ impl MempoolSource for ZebraIndexerMempoolSource {
 
         let (event_sender, event_receiver) = mpsc::channel(self.options.event_channel_capacity);
         let (wire_sender, wire_receiver) = mpsc::channel(self.options.event_channel_capacity);
+        let (finish_prefix, boundary) = oneshot::channel();
         spawn_wire_event_pump(
             wire_stream,
             self.hydration_json_rpc.clone(),
             STREAMING_HYDRATION_RETRY_POLICY,
             wire_sender,
+            Some(boundary),
         );
         spawn_certified_event_aggregator(
             self.hydration_json_rpc.clone(),
             self.options.admission_limits,
             chain_tip_stream,
-            wire_receiver,
+            (wire_receiver, finish_prefix),
             event_sender,
         );
 
@@ -291,11 +296,20 @@ impl MempoolSource for ZebraIndexerMempoolSource {
     }
 }
 
+type Hydration = Result<Option<MempoolSourceEvent>, SourceError>;
+type WireEvents = mpsc::Receiver<Result<MempoolSourceEvent, SourceError>>;
+
+struct PrefixBoundary {
+    source_tip: BlockId,
+    certified: oneshot::Receiver<()>,
+}
+
 fn spawn_wire_event_pump<WireStream>(
     wire_stream: WireStream,
     hydration_json_rpc: ZebraJsonRpcSource,
     retry_policy: HydrationRetryPolicy,
     wire_sender: mpsc::Sender<Result<MempoolSourceEvent, SourceError>>,
+    boundary: Option<oneshot::Receiver<PrefixBoundary>>,
 ) where
     WireStream: Stream<Item = Result<MempoolChangeMessage, tonic::Status>> + Send + 'static,
 {
@@ -303,51 +317,85 @@ fn spawn_wire_event_pump<WireStream>(
         let mut pump = WireEventPump {
             hydration_json_rpc,
             retry_policy,
-            pending: PendingHydrations::default(),
+            pending: HashMap::new(),
             wire_sender,
+            retry: JoinSet::new(),
+            retrying: None,
         };
-        pump.run(wire_stream).await;
+        pump.run(wire_stream, boundary).await;
     });
 }
 
-/// Forwards wire changes and owns the `not_found` hydration retries.
 struct WireEventPump {
     hydration_json_rpc: ZebraJsonRpcSource,
     retry_policy: HydrationRetryPolicy,
-    pending: PendingHydrations,
+    pending: HashMap<TransactionId, PendingHydration>,
     wire_sender: mpsc::Sender<Result<MempoolSourceEvent, SourceError>>,
-}
-
-enum PumpStep {
-    ReceiverClosed,
-    RetryDue,
-    Wire(Option<Result<MempoolChangeMessage, tonic::Status>>),
+    retry: JoinSet<Hydration>,
+    retrying: Option<TransactionId>,
 }
 
 impl WireEventPump {
-    async fn run<WireStream>(&mut self, wire_stream: WireStream)
-    where
+    async fn run<WireStream>(
+        &mut self,
+        wire_stream: WireStream,
+        mut boundary: Option<oneshot::Receiver<PrefixBoundary>>,
+    ) where
         WireStream: Stream<Item = Result<MempoolChangeMessage, tonic::Status>> + Send,
     {
         let mut wire_stream = std::pin::pin!(wire_stream);
+        let mut burst = 0usize;
         loop {
-            let next_retry_at = self.pending.next_due();
-            // A due retry goes before a wire message that is not ready yet,
-            // so a busy stream cannot postpone it. Wire messages that are
-            // already ready go first (`retry_due_hydrations`): one may
-            // withdraw the retry.
-            let step = tokio::select! {
+            let due = self.pending.values().map(|pending| pending.due).min();
+            // Start one due RPC under continuous traffic. Its result must
+            // still wait behind every already-ready wire change.
+            if burst >= MAX_READY_WIRE_MESSAGES_PER_RETRY {
+                burst = 0;
+                tokio::task::yield_now().await;
+                if self.retry.is_empty() && due.is_some_and(|time| time <= Instant::now()) {
+                    self.start_retry();
+                }
+            }
+            let outcome = tokio::select! {
                 biased;
-                () = self.wire_sender.closed() => PumpStep::ReceiverClosed,
-                () = sleep_until_due(next_retry_at) => PumpStep::RetryDue,
-                wire_message = wire_stream.next() => PumpStep::Wire(wire_message),
-            };
-            let outcome = match step {
-                // The generation ended, for example at a tip change; its
-                // replacement resnapshots the mempool, so pending retries go.
-                PumpStep::ReceiverClosed => return,
-                PumpStep::RetryDue => self.retry_due_hydrations(&mut wire_stream).await,
-                PumpStep::Wire(wire_message) => self.handle_wire_item(wire_message).await,
+                () = self.wire_sender.closed() => return,
+                finish = async { boundary.as_mut()?.await.ok() }, if boundary.is_some() => {
+                    let Some(finish) = finish else { return };
+                    // This fence follows every in-flight prefix lookup in the same FIFO.
+                    let marker = MempoolSourceEvent::InitialSnapshotComplete { source_tip: finish.source_tip };
+                    if self.wire_sender.send(Ok(marker)).await.is_err() || finish.certified.await.is_err() {
+                        return;
+                    }
+                    boundary = None;
+                    continue;
+                }
+                message = wire_stream.next() => {
+                    burst += 1;
+                    match message {
+                        None => return,
+                        Some(Ok(change)) => {
+                            let sender = self.wire_sender.clone();
+                            tokio::select! {
+                                () = sender.closed() => return,
+                                outcome = self.forward_wire_message(change, boundary.is_none()) => outcome,
+                            }
+                        }
+                        Some(Err(status)) => {
+                            let _ = forward_error(SourceError::MempoolStreamUnavailable {
+                                reason: format!("indexer mempool_change stream ended: {}", grpc_status_diagnostic(&status)),
+                            }, &self.wire_sender).await;
+                            return;
+                        }
+                    }
+                }
+                Some(done) = self.retry.join_next(), if !self.retry.is_empty() => {
+                    burst = 0;
+                    self.finish_retry(done).await
+                }
+                () = sleep_until_due(due), if self.retry.is_empty() => {
+                    self.start_retry();
+                    continue;
+                }
             };
             if matches!(outcome, ForwardOutcome::ChannelClosed) {
                 return;
@@ -355,73 +403,46 @@ impl WireEventPump {
         }
     }
 
-    /// Forwards one wire stream item. The end of the stream or a stream
-    /// error stops the pump, reported as [`ForwardOutcome::ChannelClosed`].
-    async fn handle_wire_item(
-        &mut self,
-        wire_message: Option<Result<MempoolChangeMessage, tonic::Status>>,
-    ) -> ForwardOutcome {
-        match wire_message {
-            None => ForwardOutcome::ChannelClosed,
-            Some(Ok(wire_message)) => self.forward_wire_message(wire_message).await,
-            Some(Err(stream_status)) => {
-                let _ = self
-                    .wire_sender
-                    .send(Err(SourceError::MempoolStreamUnavailable {
-                        reason: format!(
-                            "indexer mempool_change stream ended: {}",
-                            grpc_status_diagnostic(&stream_status)
-                        ),
-                    }))
-                    .await;
-                ForwardOutcome::ChannelClosed
-            }
-        }
-    }
-
-    /// Runs every due retry, earliest first.
-    ///
-    /// Before each retry it forwards the wire messages already ready, at
-    /// most [`MAX_READY_WIRE_MESSAGES_PER_RETRY`], so a queued `INVALIDATED`
-    /// or `MINED` withdraws the retry instead of racing it. A retry still
-    /// waiting for the node stops when the generation ends.
-    async fn retry_due_hydrations<WireStream>(
-        &mut self,
-        wire_stream: &mut std::pin::Pin<&mut WireStream>,
-    ) -> ForwardOutcome
-    where
-        WireStream: Stream<Item = Result<MempoolChangeMessage, tonic::Status>> + Send,
-    {
-        loop {
-            for _ in 0..MAX_READY_WIRE_MESSAGES_PER_RETRY {
-                let Some(wire_message) = wire_stream.next().now_or_never() else {
-                    break;
-                };
-                if matches!(
-                    self.handle_wire_item(wire_message).await,
-                    ForwardOutcome::ChannelClosed
-                ) {
-                    return ForwardOutcome::ChannelClosed;
-                }
-            }
-            let Some((transaction_id, announced)) = self.pending.take_next_due(Instant::now())
-            else {
-                return ForwardOutcome::Continue;
-            };
+    fn start_retry(&mut self) {
+        let Some((&id, pending)) = self
+            .pending
+            .iter()
+            .min_by_key(|(id, entry)| (entry.due, **id))
+        else {
+            return;
+        };
+        let announced = pending.announced;
+        let rpc = self.hydration_json_rpc.clone();
+        self.retrying = Some(id);
+        self.retry.spawn(async move {
             increment_streaming_hydration_retry();
-            let receiver_gone = self.wire_sender.clone();
-            let outcome = tokio::select! {
-                biased;
-                () = receiver_gone.closed() => ForwardOutcome::ChannelClosed,
-                outcome = self.hydrate_announced(transaction_id, announced) => outcome,
-            };
-            if matches!(outcome, ForwardOutcome::ChannelClosed) {
-                return ForwardOutcome::ChannelClosed;
-            }
-        }
+            fetch_added_event(&rpc, id, announced.auth_digest, announced.observed_at).await
+        });
     }
 
-    async fn forward_wire_message(&mut self, wire_message: MempoolChangeMessage) -> ForwardOutcome {
+    async fn finish_retry(
+        &mut self,
+        done: Result<Hydration, tokio::task::JoinError>,
+    ) -> ForwardOutcome {
+        let Some(id) = self.retrying.take() else {
+            return ForwardOutcome::Continue;
+        };
+        let Some(pending) = self.pending.remove(&id) else {
+            return ForwardOutcome::Continue;
+        };
+        let outcome = done.unwrap_or_else(|_| {
+            Err(SourceError::MempoolStreamUnavailable {
+                reason: "mempool hydration retry task stopped".to_owned(),
+            })
+        });
+        self.forward_hydration(id, pending.announced, outcome).await
+    }
+
+    async fn forward_wire_message(
+        &mut self,
+        wire_message: MempoolChangeMessage,
+        certified: bool,
+    ) -> ForwardOutcome {
         let observed_at = UnixTimestampMillis::now();
         let transaction_id = match decode_transaction_id(&wire_message.tx_hash) {
             Ok(transaction_id) => transaction_id,
@@ -433,18 +454,39 @@ impl WireEventPump {
         };
         // A later change for the transaction supersedes its pending retry:
         // the stream either withdrew it or announced it again.
-        self.pending.withdraw(transaction_id);
+        self.pending.remove(&transaction_id);
+        if self.retrying == Some(transaction_id) {
+            self.retrying = None;
+            self.retry.abort_all();
+        }
 
         let outcome = match ChangeType::try_from(wire_message.change_type) {
+            Ok(ChangeType::Added) if !certified => {
+                build_added_event(
+                    &self.hydration_json_rpc,
+                    transaction_id,
+                    auth_digest,
+                    observed_at,
+                )
+                .await
+            }
             Ok(ChangeType::Added) => {
+                let fetched = fetch_added_event(
+                    &self.hydration_json_rpc,
+                    transaction_id,
+                    auth_digest,
+                    observed_at,
+                )
+                .await;
                 return self
-                    .hydrate_announced(
+                    .forward_hydration(
                         transaction_id,
                         AnnouncedTransaction {
                             auth_digest,
                             observed_at,
                             retries: 0,
                         },
+                        fetched,
                     )
                     .await;
             }
@@ -466,28 +508,20 @@ impl WireEventPump {
         }
     }
 
-    /// Fetches an announced transaction and forwards its `Added` event, or
-    /// schedules a retry while the node does not return it yet.
-    async fn hydrate_announced(
+    async fn forward_hydration(
         &mut self,
         transaction_id: TransactionId,
         announced: AnnouncedTransaction,
+        fetched: Hydration,
     ) -> ForwardOutcome {
-        match fetch_added_event(
-            &self.hydration_json_rpc,
-            transaction_id,
-            announced.auth_digest,
-            announced.observed_at,
-        )
-        .await
-        {
+        match fetched {
             Ok(Some(source_event)) => forward_event(source_event, &self.wire_sender).await,
             Ok(None) => {
                 if announced.retries < self.retry_policy.max_retries
                     && self.pending.len() < self.retry_policy.max_pending
                 {
                     let retries = announced.retries.saturating_add(1);
-                    self.pending.schedule(
+                    self.pending.insert(
                         transaction_id,
                         PendingHydration {
                             announced: AnnouncedTransaction {
@@ -529,48 +563,11 @@ struct PendingHydration {
     due: Instant,
 }
 
-/// Announced transactions waiting for a hydration retry, by transaction ID.
-#[derive(Debug, Default)]
-struct PendingHydrations {
-    entries: HashMap<TransactionId, PendingHydration>,
-}
-
-impl PendingHydrations {
-    fn len(&self) -> usize {
-        self.entries.len()
-    }
-
-    fn next_due(&self) -> Option<Instant> {
-        self.entries.values().map(|pending| pending.due).min()
-    }
-
-    fn schedule(&mut self, transaction_id: TransactionId, pending: PendingHydration) {
-        self.entries.insert(transaction_id, pending);
-    }
-
-    fn withdraw(&mut self, transaction_id: TransactionId) {
-        self.entries.remove(&transaction_id);
-    }
-
-    /// Removes and returns the earliest retry due at `now`.
-    fn take_next_due(&mut self, now: Instant) -> Option<(TransactionId, AnnouncedTransaction)> {
-        let transaction_id = self
-            .entries
-            .iter()
-            .filter(|(_, pending)| pending.due <= now)
-            .min_by_key(|(transaction_id, pending)| (pending.due, **transaction_id))
-            .map(|(transaction_id, _)| *transaction_id)?;
-        self.entries
-            .remove(&transaction_id)
-            .map(|pending| (transaction_id, pending.announced))
-    }
-}
-
 fn spawn_certified_event_aggregator(
     snapshot_json_rpc: ZebraJsonRpcSource,
     admission_limits: MempoolSourceAdmissionLimits,
     mut chain_tip_stream: crate::ChainTipNotificationStream,
-    mut wire_receiver: mpsc::Receiver<Result<MempoolSourceEvent, SourceError>>,
+    (mut wire_receiver, finish_prefix): (WireEvents, oneshot::Sender<PrefixBoundary>),
     event_sender: mpsc::Sender<Result<MempoolSourceEvent, SourceError>>,
 ) {
     tokio::spawn(async move {
@@ -599,6 +596,11 @@ fn spawn_certified_event_aggregator(
                     return;
                 }
             };
+        let (certify, certified) = oneshot::channel();
+        let _ = finish_prefix.send(PrefixBoundary {
+            source_tip,
+            certified,
+        });
         if matches!(
             flush_certification_prefix(
                 source_tip,
@@ -619,6 +621,7 @@ fn spawn_certified_event_aggregator(
         ) {
             return;
         }
+        let _ = certify.send(());
         forward_certified_generation(
             source_tip,
             &mut admission,
@@ -652,8 +655,19 @@ async fn flush_certification_prefix(
                 return GenerationOutcome::Ended;
             }
         }
-        match wire_receiver.try_recv() {
-            Ok(wire_event) => {
+        let event = tokio::select! {
+            () = event_sender.closed() => return GenerationOutcome::Ended,
+            event = wire_receiver.recv() => event,
+        };
+        match event {
+            Some(Ok(MempoolSourceEvent::InitialSnapshotComplete { .. })) => {
+                return GenerationOutcome::Continue;
+            }
+            Some(Err(error)) => {
+                let _ = forward_error(error, event_sender).await;
+                return GenerationOutcome::Ended;
+            }
+            Some(wire_event) => {
                 if matches!(
                     forward_admitted_result(wire_event, admission, event_sender).await,
                     ForwardOutcome::ChannelClosed
@@ -661,10 +675,7 @@ async fn flush_certification_prefix(
                     return GenerationOutcome::Ended;
                 }
             }
-            Err(tokio::sync::mpsc::error::TryRecvError::Empty) => {
-                return GenerationOutcome::Continue;
-            }
-            Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
+            None => {
                 let _ = forward_error(
                     SourceError::MempoolStreamUnavailable {
                         reason: "indexer mempool-change stream ended before the generation was certified".to_owned(),
@@ -1016,8 +1027,7 @@ async fn build_mined_event(
     }
 }
 
-/// Hydrates a resnapshot transaction. A `not_found` is final here: the
-/// transaction left the mempool between `getrawmempool` and the fetch.
+/// A resnapshot or prefix miss must reach the consumer before certification.
 async fn build_added_event(
     hydration_json_rpc: &ZebraJsonRpcSource,
     transaction_id: TransactionId,
@@ -1671,7 +1681,7 @@ mod tests {
             hydration_json_rpc,
             MempoolSourceAdmissionLimits::default(),
             chain_tip_stream,
-            wire_receiver,
+            (wire_receiver, oneshot::channel().0),
             event_sender,
         );
 
@@ -1919,13 +1929,14 @@ mod tests {
             hydration_json_rpc: ZebraJsonRpcSource,
             retry_policy: HydrationRetryPolicy,
         ) -> (mpsc::Sender<WireItem>, mpsc::Receiver<EventItem>) {
-            let (wire_sender, wire_receiver) = mpsc::channel(8);
+            let (wire_sender, wire_receiver) = mpsc::channel(64);
             let (event_sender, event_receiver) = mpsc::channel(8);
             spawn_wire_event_pump(
                 ReceiverStream::new(wire_receiver),
                 hydration_json_rpc,
                 retry_policy,
                 event_sender,
+                None,
             );
             (wire_sender, event_receiver)
         }
@@ -1963,6 +1974,141 @@ mod tests {
         const RETRIES_SERIES: &str =
             "zinder_mempool_hydration_retries_total{backend=\"zebra_indexer_streaming\"}";
         const NOT_FOUND_SERIES: &str = "zinder_mempool_hydration_failures_total{backend=\"zebra_indexer_streaming\",reason=\"not_found\"}";
+
+        #[tokio::test]
+        async fn an_inflight_prefix_miss_precedes_certification() -> eyre::Result<()> {
+            let server = JsonRpcTestServer::start([method("getrawtransaction")
+                .reply(RpcReply::delayed(Duration::from_millis(100), not_found()))])?;
+            let (wire, input) = mpsc::channel(8);
+            let (output, mut events) = mpsc::channel(8);
+            let (finish, boundary) = tokio::sync::oneshot::channel();
+            spawn_wire_event_pump(
+                ReceiverStream::new(input),
+                hydration_source(&server)?,
+                fast_policy(Duration::ZERO),
+                output,
+                Some(boundary),
+            );
+            wire.send(Ok(change(ChangeType::Added, 0x11))).await?;
+            wait_for_requests(&server, 1).await?;
+            let (_certify, certified) = tokio::sync::oneshot::channel();
+            let source_tip = zinder_core::BlockId::new(
+                zinder_core::BlockHeight::new(1),
+                zinder_core::BlockHash::from_bytes([1; 32]),
+            );
+            finish
+                .send(super::super::PrefixBoundary {
+                    source_tip,
+                    certified,
+                })
+                .map_err(|_| eyre::eyre!("pump ended before certification"))?;
+            assert!(matches!(
+                next_event(&mut events).await?,
+                Err(SourceError::MempoolHydrationFailed { .. })
+            ));
+            assert_eq!(server.requests_for("getrawtransaction")?.len(), 1);
+            Ok(())
+        }
+
+        #[tokio::test]
+        async fn withdrawal_buffered_when_the_last_retry_is_due_wins() -> eyre::Result<()> {
+            let server =
+                JsonRpcTestServer::start(
+                    [method("getrawtransaction").reply_with(|_| not_found())],
+                )?;
+            let policy = HydrationRetryPolicy {
+                max_retries: 1,
+                ..fast_policy(Duration::ZERO)
+            };
+            let (wire, mut events) = start_pump(hydration_source(&server)?, policy);
+            wire.try_send(Ok(change(ChangeType::Added, 0x11)))?;
+            for _ in 0..32 {
+                wire.try_send(Ok(change(ChangeType::Invalidated, 0x22)))?;
+            }
+            wire.try_send(Ok(change(ChangeType::Invalidated, 0x11)))?;
+            for _ in 0..32 {
+                assert!(matches!(next_event(&mut events).await??,
+                    MempoolSourceEvent::Invalidated {transaction_id,..} if transaction_id == TransactionId::from_bytes([0x22; 32])));
+            }
+            assert!(
+                matches!(next_event(&mut events).await??, MempoolSourceEvent::Invalidated {transaction_id,..} if transaction_id == TransactionId::from_bytes([0x11; 32]))
+            );
+            wire.send(Ok(change(ChangeType::Invalidated, 0x33))).await?;
+            assert!(matches!(next_event(&mut events).await??,
+                MempoolSourceEvent::Invalidated {transaction_id,..} if transaction_id == TransactionId::from_bytes([0x33; 32])));
+            assert!(events.try_recv().is_err());
+            Ok(())
+        }
+        #[tokio::test]
+        async fn withdrawal_and_receiver_shutdown_interrupt_an_outstanding_retry()
+        -> eyre::Result<()> {
+            for withdraw in [true, false] {
+                let server = JsonRpcTestServer::start([
+                    method("getrawtransaction").reply(not_found()),
+                    method("getrawtransaction")
+                        .reply(RpcReply::delayed(Duration::from_secs(3), not_found())),
+                ])?;
+                let (wire, mut events) =
+                    start_pump(hydration_source(&server)?, fast_policy(Duration::ZERO));
+                wire.send(Ok(change(ChangeType::Added, 0x11))).await?;
+                wait_for_requests(&server, 2).await?;
+                if withdraw {
+                    wire.send(Ok(change(ChangeType::Invalidated, 0x11))).await?;
+                    assert!(matches!(
+                        tokio::time::timeout(Duration::from_secs(1), next_event(&mut events))
+                            .await???,
+                        MempoolSourceEvent::Invalidated { .. }
+                    ));
+                }
+                drop(events);
+                tokio::time::timeout(Duration::from_secs(1), wire.closed()).await?;
+                assert_eq!(server.requests_for("getrawtransaction")?.len(), 2);
+            }
+            Ok(())
+        }
+
+        #[tokio::test]
+        async fn the_pump_enables_retries_only_after_the_public_snapshot_marker() -> eyre::Result<()>
+        {
+            let tip = serde_json::json!({"height": 7, "hash": vec![0x07; 32]});
+            let server = JsonRpcTestServer::start([
+                method("getbestblockheightandhash").reply(RpcReply::result(tip.clone())),
+                method("getrawmempool").reply(RpcReply::result(serde_json::json!([]))),
+                method("getbestblockheightandhash").reply(RpcReply::result(tip)),
+                method("getrawtransaction").reply(not_found()),
+                method("getrawtransaction").reply(RpcReply::result(serde_json::json!("deadbeef"))),
+            ])?;
+            let (wire, input) = mpsc::channel(1);
+            let (output, buffered) = mpsc::channel(1);
+            let (finish, boundary) = tokio::sync::oneshot::channel();
+            let (public, mut events) = mpsc::channel(1);
+            let rpc = hydration_source(&server)?;
+            spawn_wire_event_pump(
+                ReceiverStream::new(input),
+                rpc.clone(),
+                fast_policy(Duration::ZERO),
+                output,
+                Some(boundary),
+            );
+            super::super::spawn_certified_event_aggregator(
+                rpc,
+                crate::MempoolSourceAdmissionLimits::default(),
+                Box::pin(futures_util::stream::pending()),
+                (buffered, finish),
+                public,
+            );
+            assert!(matches!(
+                next_event(&mut events).await??,
+                MempoolSourceEvent::InitialSnapshotComplete { .. }
+            ));
+            wire.send(Ok(change(ChangeType::Added, 0x11))).await?;
+            assert!(matches!(
+                next_event(&mut events).await??,
+                MempoolSourceEvent::Added(_)
+            ));
+            assert_eq!(server.requests_for("getrawtransaction")?.len(), 2);
+            Ok(())
+        }
 
         #[test]
         fn default_policy_retries_for_about_two_seconds() {
@@ -2357,6 +2503,7 @@ mod tests {
                 hydration_json_rpc,
                 super::super::STREAMING_HYDRATION_RETRY_POLICY,
                 wire_sender,
+                None,
             );
 
             let Some(Err(SourceError::MempoolStreamUnavailable { reason })) =
