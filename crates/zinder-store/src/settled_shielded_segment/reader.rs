@@ -349,10 +349,9 @@ impl<S: PositionalByteSource> SettledShieldedSegmentReader<S> {
     /// Skips the payload digest on each row's first read when the kernel
     /// verifies this file with `fs-verity`.
     ///
-    /// Only a reader of the canonical store's admitted corpus may call this:
-    /// the store's sealer writes each payload digest over the bytes it
-    /// writes, and admission streams every payload of a file it did not seal
-    /// through its digest before the file can be read.
+    /// Call this only for the exact file, by pinned entry and file stamp,
+    /// whose payloads an admission checked against this index: in this
+    /// process, or as the primary's verification record lists it.
     pub(crate) fn admit_payloads(&mut self) {
         if self.kernel_verified() {
             self.index.inner.admit_payloads();

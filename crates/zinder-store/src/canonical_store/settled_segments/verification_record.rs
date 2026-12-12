@@ -29,17 +29,21 @@
 //! a recursive ownership or mode change on mount moves it on every file
 //! without changing any byte.
 //!
-//! The record is only an optimization: a record that is missing, unreadable,
-//! of another version, written for another database, or whose admission
-//! counters are inconsistent streams everything, as before. When an
-//! admission cannot replace the record, it removes the old one, so the next
-//! admission streams everything instead of repeating the same rolling share.
-//! If removal or directory synchronization fails, admission fails.
+//! A record that is missing, unreadable, of another version, written for
+//! another database, or whose admission counters are inconsistent vouches
+//! for nothing, so admission streams everything. When an admission cannot
+//! replace the record, it removes the old one, so the next admission streams
+//! everything instead of repeating the same rolling share. If removal or
+//! directory synchronization fails, admission fails.
+//!
 //! Without kernel `fs-verity` every served segment read verifies the payload
 //! it returns against the authenticated index. With it the kernel verifies
-//! every page it reads, and a row's first read skips the payload digest
-//! because the file was either sealed by this store or streamed through
-//! its digests by an admission.
+//! every page it reads, and a row's first read skips the payload digest only
+//! for a shielded file whose payloads an admission checked, as
+//! [`PayloadVouchers`] holds them. A secondary reads them from this record
+//! when it opens and whenever its settled corpus grows. A stride sealed after
+//! the primary's last admission is not in the record, so a secondary digests
+//! its payloads on first read until an admission records it.
 
 use std::{
     collections::{HashMap, HashSet},
@@ -202,14 +206,93 @@ impl FileStamp {
     }
 }
 
-/// Stamps of every file of one stride, in module order, or `None` when one of
-/// them has no stamp.
+/// Stamps of every file of one stride in module order, the shielded file
+/// first, or `None` when one of them has no stamp.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub(crate) struct StrideFileStamps(Option<Vec<FileStamp>>);
 
 impl StrideFileStamps {
     pub(crate) fn of<'a>(files: impl IntoIterator<Item = &'a File>) -> Self {
         Self(files.into_iter().map(FileStamp::of).collect())
+    }
+
+    /// The stamp of the stride's shielded file, which comes first.
+    pub(crate) fn shielded(&self) -> Option<FileStamp> {
+        self.0.as_deref().and_then(<[FileStamp]>::first).copied()
+    }
+}
+
+/// Shielded files whose payloads an admission checked against their row
+/// index, by stride.
+///
+/// A kernel-verified reader skips the first-read payload digest only for a
+/// file vouched for here under the pinned entry and the stamp it was opened
+/// with. The primary vouches for every stride its own admission verified.
+/// A secondary has no admission of its own, so it vouches only for what the
+/// primary's verification record lists.
+#[derive(Debug, Default)]
+pub(crate) struct PayloadVouchers(HashMap<u32, VouchedShieldedFile>);
+
+#[derive(Clone, Copy, Debug)]
+struct VouchedShieldedFile {
+    entry_sha256: [u8; 32],
+    stamp: FileStamp,
+}
+
+impl PayloadVouchers {
+    /// Vouches for the shielded file of `entry` that admission opened with
+    /// `stamp` and whose payloads it checked or found recorded.
+    pub(crate) fn insert(&mut self, entry: &SettledSegmentIndexEntry, stamp: FileStamp) {
+        if let Some(entry_sha256) = entry_digest(entry) {
+            self.0.insert(
+                entry.start_height.value(),
+                VouchedShieldedFile {
+                    entry_sha256,
+                    stamp,
+                },
+            );
+        }
+    }
+
+    /// Returns whether the shielded file of `entry`, opened with `stamp`, is
+    /// the file an admission vouched for.
+    pub(crate) fn vouches(
+        &self,
+        entry: &SettledSegmentIndexEntry,
+        stamp: Option<FileStamp>,
+    ) -> bool {
+        let (Some(vouched), Some(stamp)) = (self.0.get(&entry.start_height.value()), stamp) else {
+            return false;
+        };
+        vouched.stamp == stamp && Some(vouched.entry_sha256) == entry_digest(entry)
+    }
+
+    /// The vouchers of the verification record in `store_root` written for
+    /// `database_identity`, or none when there is no usable record.
+    pub(crate) fn recorded(store_root: &Path, database_identity: &[u8]) -> Self {
+        let record = VerifiedDir::open_existing(store_root, &[])
+            .map_err(|error| log_unusable_record(&error.to_string()))
+            .ok()
+            .and_then(|root_dir| SegmentVerificationRecord::read(&root_dir, database_identity));
+        let Some(record) = record else {
+            return Self::default();
+        };
+        Self(
+            record
+                .strides
+                .into_iter()
+                .filter_map(|stride| {
+                    let stamp = *stride.files.first()?;
+                    Some((
+                        stride.start_height,
+                        VouchedShieldedFile {
+                            entry_sha256: stride.entry_sha256,
+                            stamp,
+                        },
+                    ))
+                })
+                .collect(),
+        )
     }
 }
 
@@ -452,6 +535,6 @@ fn log_unusable_record(reason: &str) {
         target: "zinder::store",
         event = "segment_verification_record_ignored",
         reason,
-        "settled segment verification record is unusable, so admission streams every segment"
+        "settled segment verification record is unusable, so it vouches for no segment"
     );
 }

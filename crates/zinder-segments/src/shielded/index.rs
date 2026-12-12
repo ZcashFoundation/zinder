@@ -461,13 +461,16 @@ impl SettledShieldedSegmentIndex {
         self
     }
 
-    /// Records that the file's payloads were checked against this index when
-    /// the file was sealed or admitted, so a row's first read validates only
-    /// its wire fields and skips the payload digest.
+    /// Skips the payload digest on each row's first read, which then checks
+    /// only the row's wire fields.
     ///
-    /// Call this only when the backing storage authenticates the exact file
-    /// on every read, as kernel `fs-verity` does. An index that checks the
+    /// The caller must already have checked every payload of this exact file
+    /// against this index, and the storage must authenticate that file on
+    /// every read, as kernel `fs-verity` does. Otherwise a payload that
+    /// disagrees with its row's digest is served. An index that checks the
     /// payload digest on every read keeps doing so.
+    // Hidden because only the canonical store holds that evidence.
+    #[doc(hidden)]
     pub const fn admit_payloads(&mut self) {
         self.payloads_admitted = true;
     }

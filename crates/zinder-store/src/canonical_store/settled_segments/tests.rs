@@ -1296,11 +1296,15 @@ fn strip_verity_by_replace(path: &Path, flip_last_byte: bool) -> TestResult {
     Ok(())
 }
 
-/// Kernel-verified reads skip the first-read payload digest, so admission
-/// must catch a pinned file whose payload disagrees with its own index.
+/// A kernel-verified read skips the first-read payload digest only for a file
+/// an admission vouched for, and admission refuses a pinned file whose
+/// payload disagrees with its own index.
+#[cfg(target_os = "linux")]
 #[test]
-fn kernel_verified_reads_rely_on_admission_to_check_payload_digests() -> TestResult {
+fn kernel_verified_reads_skip_the_payload_digest_only_for_vouched_files() -> TestResult {
     use std::io::Write as _;
+
+    use super::verification_record::FileStamp;
 
     let dir = TempDir::new()?;
     let modules = SettledSegmentModules {
@@ -1343,13 +1347,22 @@ fn kernel_verified_reads_rely_on_admission_to_check_payload_digests() -> TestRes
         Err(SettledShieldedSegmentError::PayloadIntegrity(_))
     ));
 
-    let _verity =
-        crate::segment_verity::simulated::SimulatedVerity::new(&fs::File::open(&path)?, pin)?;
-    let kernel = SettledSegmentReaderCache::new(dir.path(), 4, false)?;
-    let reader = kernel.get_or_open_shielded(&entry)?;
+    let file = fs::File::open(&path)?;
+    let _verity = crate::segment_verity::simulated::SimulatedVerity::new(&file, pin)?;
+    let unvouched = SettledSegmentReaderCache::new(dir.path(), 4, false)?;
+    let reader = unvouched.get_or_open_shielded(&entry)?;
     assert!(reader.kernel_verified());
+    assert!(matches!(
+        reader.read_default_range(height_2, HeightOrder::Ascending),
+        Err(SettledShieldedSegmentError::PayloadIntegrity(_))
+    ));
+
+    let vouched = SettledSegmentReaderCache::new(dir.path(), 4, false)?;
+    let stamp = FileStamp::of(&file).ok_or("the segment file has no stamp")?;
+    vouched.vouch_for_payloads(&entry, stamp);
     assert_eq!(
-        reader
+        vouched
+            .get_or_open_shielded(&entry)?
             .read_default_range(height_2, HeightOrder::Ascending)?
             .len(),
         1

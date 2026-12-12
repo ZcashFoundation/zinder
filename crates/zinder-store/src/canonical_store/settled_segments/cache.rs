@@ -3,7 +3,7 @@
 
 use std::{collections::HashMap, fmt, io, num::NonZeroU64, path::Path, sync::Arc};
 
-use parking_lot::{Condvar, Mutex};
+use parking_lot::{Condvar, Mutex, RwLock};
 use zinder_core::{BlockHeight, BlockId};
 
 use crate::{
@@ -33,6 +33,7 @@ use super::{
         format_segment_filename,
     },
     page_cache::SettledSegmentPageCache,
+    verification_record::{FileStamp, PayloadVouchers},
 };
 
 /// Default shared bounded-LRU segment reader capacity (`1,024` segments).
@@ -436,6 +437,7 @@ pub(crate) struct SettledSegmentReaderCache {
     max_open_segments: usize,
     require_fs_verity: bool,
     inner: Mutex<LruReaderState>,
+    payload_vouchers: RwLock<PayloadVouchers>,
     metrics: CacheMetrics,
     unary_read_phases: UnaryReadPhaseMetrics,
     #[cfg(test)]
@@ -522,6 +524,7 @@ impl SettledSegmentReaderCache {
             max_open_segments,
             require_fs_verity,
             inner: Mutex::new(LruReaderState::new(max_open_segments)),
+            payload_vouchers: RwLock::new(PayloadVouchers::default()),
             metrics: CacheMetrics(SEGMENT_KINDS.map(CacheKindMetrics::new)),
             unary_read_phases: UnaryReadPhaseMetrics::new(),
             #[cfg(test)]
@@ -613,6 +616,22 @@ impl SettledSegmentReaderCache {
 
     pub(in crate::canonical_store) fn constrained(&self) -> bool {
         self.inner.lock().page_cache.constrained()
+    }
+
+    /// Vouches for the shielded payloads of `entry`, whose file admission
+    /// opened with `stamp` and whose payloads it checked or found recorded.
+    pub(in crate::canonical_store) fn vouch_for_payloads(
+        &self,
+        entry: &SettledSegmentIndexEntry,
+        stamp: FileStamp,
+    ) {
+        self.payload_vouchers.write().insert(entry, stamp);
+    }
+
+    /// Replaces every voucher with `vouchers`, read from the primary's
+    /// verification record.
+    pub(in crate::canonical_store) fn replace_payload_vouchers(&self, vouchers: PayloadVouchers) {
+        *self.payload_vouchers.write() = vouchers;
     }
 
     /// Returns the configured maximum number of open segments held in the cache.
@@ -1062,6 +1081,7 @@ fn open_single_module(
 
     match kind {
         SettledSegmentKind::Shielded => {
+            let stamp = FileStamp::of(&file);
             let mut reader = SettledShieldedSegmentReader::open_file_with_scan_policy(
                 file,
                 &entry.shielded_identity,
@@ -1072,7 +1092,9 @@ fn open_single_module(
                 constrained,
             )?;
             reader.time_frame_checks();
-            reader.admit_payloads();
+            if cache.payload_vouchers.read().vouches(entry, stamp) {
+                reader.admit_payloads();
+            }
             Ok(LoadedModuleReader::Shielded(Arc::new(reader)))
         }
         SettledSegmentKind::Supplement => {

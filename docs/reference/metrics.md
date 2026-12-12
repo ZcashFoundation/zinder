@@ -792,9 +792,10 @@ canonical settled-segment reader caches.
 | `zinder_store_settled_unary_read_phase_duration_seconds` | histogram | `phase` | Time one settled single-block read spent getting its shielded reader (`shielded_reader`) or supplement reader (`supplement_reader`) from the cache, reading its shielded slab (`shielded_slab`), or reading and splicing its supplement chunk (`supplement_chunk`). The reader phases include any open on a miss. |
 
 `integrity` names how a reader authenticates what it reads: `kernel` when
-Linux `fs-verity` verified the file, so reads record no payload digest and a
-row's first read records its wire check; `portable` when the reader checks in-process page digests
-and the payload digest on every read; and `resident` for PostgreSQL readers,
+Linux `fs-verity` verified the file, so only a row's first read records a
+wire check and, unless an admission vouched for the file, a payload digest;
+`portable` when the reader checks in-process page digests and the payload
+digest on every read; and `resident` for PostgreSQL readers,
 whose admitted index pages stay in memory and which check the payload digest
 on every read. PostgreSQL readers record frame checks but no reader opens.
 

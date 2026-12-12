@@ -777,6 +777,9 @@ fn verify_single_entry_files(
             sup_reader.map(Arc::new),
             raw_reader.map(Arc::new),
         )?;
+        if let Some(stamp) = stamps.shielded() {
+            target_cache.vouch_for_payloads(entry, stamp);
+        }
     }
     Ok(StrideVerification {
         stamps,
