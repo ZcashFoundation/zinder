@@ -214,7 +214,7 @@ impl RocksDbCanonicalSecondary {
             primary_path,
             |root, generations, primary_path, pin| {
                 if generations
-                    .contains_directory(root, secondary_path)
+                    .rejects_secondary_path(root, secondary_path)
                     .map_err(|source| CanonicalStoreError::PathUnavailable {
                         path: secondary_path.to_owned(),
                         source,
@@ -222,7 +222,7 @@ impl RocksDbCanonicalSecondary {
                 {
                     return Err(CanonicalStoreError::admission(
                         &primary_path,
-                        "secondary metadata path must stay outside the original, active, and retained generation directories",
+                        "secondary metadata path must omit '..' and stay outside the original, active, and retained generation directories",
                     ));
                 }
                 let settings = SecondaryOpenSettings {

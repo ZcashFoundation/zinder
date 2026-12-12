@@ -3,7 +3,7 @@
 use std::{
     fs::{self, File},
     io::{self, Write},
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
 };
 
 use serde::{Deserialize, Serialize};
@@ -184,7 +184,14 @@ pub(crate) fn new_id(root: &Path) -> io::Result<u64> {
 }
 
 impl ActiveSet {
-    pub(crate) fn contains_directory(&self, root: &Path, candidate: &Path) -> io::Result<bool> {
+    pub(crate) fn rejects_secondary_path(&self, root: &Path, candidate: &Path) -> io::Result<bool> {
+        // Creating a missing parent can change where a subsequent ".." resolves.
+        if candidate
+            .components()
+            .any(|part| part == Component::ParentDir)
+        {
+            return Ok(true);
+        }
         // Validate the existing prefix before creating any missing parents.
         // A missing retained sibling must stay reserved until prune commits.
         let absolute = std::path::absolute(candidate)?;
@@ -298,7 +305,7 @@ impl SecondaryGeneration {
     pub fn open_derived(root: &Path, secondary: &Path) -> io::Result<Self> {
         let root = &derived_root(root)?;
         let set = ActiveSet::read(root)?;
-        if set.migration.is_some() || set.contains_directory(root, secondary)? {
+        if set.migration.is_some() || set.rejects_secondary_path(root, secondary)? {
             return Err(io::Error::other(
                 "invalid derived secondary selection or metadata directory",
             ));

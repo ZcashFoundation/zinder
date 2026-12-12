@@ -716,10 +716,11 @@ acquiring the primary lock and before repairing segments. Readers recheck
 after attaching. If the selection changed, both drop the old handle and
 retry against the new generation, including its compatibility floor.
 
-Give each secondary its own metadata directory. The reader creates missing
-parents after it finds the primary. Keep metadata outside the original,
-active, and retained generation directories, including their subdirectories
-and aliases. Pruning removes entire siblings and the original segments
+Give each secondary its own metadata directory. Omit `..` components from
+the path. The reader checks the nearest existing ancestor before creating
+missing parents. Keep metadata outside the original, active, and retained
+generation directories, including their subdirectories and aliases.
+Pruning removes entire siblings and the original segments
 directory, even while a reader follows the new generation. Secondary catch-up
 checks the selection before and after the read. A switch returns
 `STORE_GENERATION_CHANGED`
