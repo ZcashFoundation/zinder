@@ -44,10 +44,6 @@ const PAGE_OPERATION: &str = "reading tree-state checkpoints for verification";
 const ROW_OPERATION: &str = "reading one tree-state checkpoint for verification";
 const RECORD_OPERATION: &str = "recording tree-state verification progress";
 
-/// Time past the statement timeout a record write waits for the server to
-/// report its own timeout before the client gives up on the connection.
-const RECORD_RESPONSE_GRACE: Duration = Duration::from_secs(1);
-
 const DAMAGE_SITE_ROW: &str = "row";
 const DAMAGE_SITE_AT_OR_ABOVE: &str = "at_or_above";
 const DAMAGE_SITE_UNKNOWN: &str = "unknown";
@@ -275,13 +271,8 @@ impl PostgresTreeStateVerifier {
         let pool_name = damage
             .and_then(|damage| damage.pool)
             .map(ShieldedProtocol::rpc_pool_name);
-        let write_deadline = self
-            .pool
-            .statement_timeout()
-            .saturating_add(RECORD_RESPONSE_GRACE);
-        let write = self
-            .pool
-            .with_write_transaction(RECORD_OPERATION, move |txn| {
+        self.pool
+            .with_bounded_write_transaction(RECORD_OPERATION, move |txn| {
                 Box::pin(async move {
                     verify_and_renew_fence_txn(&txn, &schema, &owner_id, term, ttl).await?;
                     txn.execute_typed(
@@ -311,14 +302,8 @@ impl PostgresTreeStateVerifier {
                     .map_err(|err| PostgresStoreError::sql(RECORD_OPERATION, &err))?;
                     Ok((txn, ()))
                 })
-            });
-        // A connection that stops answering fails the write instead of
-        // holding the pass, and the shutdown that waits for it.
-        tokio::time::timeout(write_deadline, write)
+            })
             .await
-            .map_err(|_| PostgresStoreError::WriteDeadlineElapsed {
-                operation: RECORD_OPERATION,
-            })?
     }
 }
 

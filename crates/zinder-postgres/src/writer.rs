@@ -28,7 +28,7 @@ use crate::encoding::{
     u32_to_i32, u64_to_i64,
 };
 use crate::reader::PostgresWriterUpgradePark;
-use crate::schema::{require_schema, validate_schema_name};
+use crate::schema::{SchemaOperation, lock_schema, require_schema, validate_schema_name};
 use crate::segment_sealer::{
     DEFAULT_MAX_SETTLED_SEGMENT_BYTES, SealBatchParams, SealedSegmentBundle, SettledSegmentBlock,
     seal_settled_segments, upload_sealed_bundles,
@@ -2798,6 +2798,7 @@ async fn reset_for_fresh_construction(
 
     pool.with_write_transaction("initializing store_metadata for construction", move |txn| {
         Box::pin(async move {
+            lock_schema(&txn, SchemaOperation::Construction).await?;
             // The first committed lease must be visible together with its header.
             let lease_term = acquire_writer_fence_txn(
                 &txn,

@@ -341,7 +341,7 @@ See [Tree-state densification](../architecture/chain-ingestion.md#tree-state-den
 | `ZINDER_STORAGE__POSTGRES__SSL_ROOT_CERT_PATH` | zinder-ingest, zinder-compat-lightwalletd, zinder-explorer | Optional | `storage.postgres.ssl_root_cert_path` | Path to a PEM CA certificate bundle used when verifying PostgreSQL TLS connections. Mutually exclusive with `ZINDER_STORAGE__POSTGRES__SSL_ROOT_CERT_PEM`. |
 | `ZINDER_STORAGE__POSTGRES__MAX_CONNECTIONS` | zinder-ingest, zinder-compat-lightwalletd, zinder-explorer | Optional | `storage.postgres.max_connections` | Maximum pooled PostgreSQL connections per process. Must be greater than zero. Defaults to 8. |
 | `ZINDER_STORAGE__POSTGRES__CONNECT_TIMEOUT_MS` | zinder-ingest, zinder-compat-lightwalletd, zinder-explorer | Optional | `storage.postgres.connect_timeout_ms` | PostgreSQL TCP and TLS dial timeout in milliseconds. Defaults to 10000. |
-| `ZINDER_STORAGE__POSTGRES__STATEMENT_TIMEOUT_MS` | zinder-ingest, zinder-compat-lightwalletd, zinder-explorer | Optional | `storage.postgres.statement_timeout_ms` | PostgreSQL `SET LOCAL statement_timeout` transaction guard in milliseconds. Defaults to 15000. See [PostgreSQL statement timeout](#postgresql-statement-timeout). |
+| `ZINDER_STORAGE__POSTGRES__STATEMENT_TIMEOUT_MS` | zinder migrate, zinder-ingest, zinder-compat-lightwalletd, zinder-explorer | Optional | `storage.postgres.statement_timeout_ms` | PostgreSQL `SET LOCAL statement_timeout` transaction guard in milliseconds. Defaults to 15000. See [PostgreSQL statement timeout](#postgresql-statement-timeout). |
 | `ZINDER_STORAGE__SEGMENT_STORE__BACKEND` | zinder-ingest, zinder-compat-lightwalletd, zinder-explorer | When `storage.engine=postgres` | `storage.segment_store.backend` | External settled-segment object store backend (`fs`, `s3`, or read-only `http`). Required when `storage.engine=postgres`. |
 | `ZINDER_STORAGE__SEGMENT_STORE__PATH` | zinder-ingest, zinder-compat-lightwalletd, zinder-explorer | When `storage.segment_store.backend=fs` | `storage.segment_store.path` | Local filesystem directory storing immutable settled segments when `storage.segment_store.backend=fs`. |
 | `ZINDER_STORAGE__SEGMENT_STORE__PUBLIC_BASE_URL` | zinder-compat-lightwalletd, zinder-explorer | When `storage.segment_store.backend=http` | `storage.segment_store.public_base_url` | Read-only HTTP/HTTPS base URL used by byte-range readers when `storage.segment_store.backend=http`. Redacted in `--print-config` and structured logs. (sensitive; redacted) |
@@ -506,6 +506,12 @@ the runtime to retry until PostgreSQL responds or the process shuts down.
 A login with ownership, object creation rights, or data privileges beyond
 its [runtime role](../runbooks/deploying.md#stateless-readers-on-postgresql)
 fails startup immediately. Use a separate read-only login for `read_url`.
+
+`zinder migrate apply` uses this timeout plus one second for the whole
+PostgreSQL transaction, including connection checkout, lock waits, and
+the `COMMIT` response. If the deadline expires, the client discards the
+connection. The server may already have committed. Rerun
+`zinder migrate apply` to check the ledger and apply any missing migration.
 
 Eligible reads can use a single statement when the executing backend already
 enforces a positive timeout at or below the Zinder setting. If the backend
