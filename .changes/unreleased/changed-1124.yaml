@@ -1,0 +1,7 @@
+kind: changed
+body: Stop the RocksDB writer and readers and run `zinder migrate apply` before restarting. Compose, Kubernetes, and native systemd run this step before the writer. Keep the pre-migration generation or a matching backup for rollback until you accept the new store and run `zinder migrate prune`. Pre-1.0 stores still require a fresh build.
+time: 2026-12-12T06:29:28.779870221Z
+custom:
+    Bump: minor
+    PR: "1124"
+    Upgrade: store-migration
