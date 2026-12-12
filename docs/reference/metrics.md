@@ -898,6 +898,7 @@ the full set.
 | `compat_block_range_continued_at_newer_epoch` | compatibility | Debug level: a stream continued across a publication. |
 | `block_range_wait_timeout_under_cgroup_memory_pressure` | compatibility | A block-range request timed out waiting for a stream slot while the cgroup used at least 80% of its memory limit. It logs at most once every 30 seconds, with the cgroup's current memory, limit, and file cache. See [Public high-concurrency Mainnet endpoint](../runbooks/deploying.md#public-high-concurrency-mainnet-endpoint). |
 | `light_wallet_serving_refresh_failed` | compatibility | Light-wallet canonical-secondary refresh failed. |
+| `light_wallet_serving_bootstrap_waiting` | compatibility | The first light-wallet generation is waiting for the canonical writer. `error_class` names the cause, such as `replica_behind`, `writer_status_rpc`, or `canonical_secondary`. It logs at info level when the cause changes and at debug level while it holds. |
 | `ops_endpoint_started` | all | The operational endpoint is listening. |
 
 Startup phases log under the `zinder::startup` target, as

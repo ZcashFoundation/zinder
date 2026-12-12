@@ -801,8 +801,9 @@ const OPS_CONTROL_STORAGE_DOCS: &[EnvVarDoc] = &[
         requirement: Requirement::Optional,
         sensitive: false,
         description: "Longest one startup convergence round runs. A wallet-serving reader that \
-                      has not published its first serving pair starts another round and waits \
-                      without listening, while a light-wallet reader exits. Defaults to 30000.",
+                      has not published its first serving pair, or a light-wallet reader that \
+                      has not published its first generation, starts another round and waits \
+                      without listening. Defaults to 30000.",
     },
     EnvVarDoc {
         name: "ZINDER_STORAGE__SECONDARY_CATCHUP_INTERVAL_MS",
