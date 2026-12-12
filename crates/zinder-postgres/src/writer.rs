@@ -57,7 +57,7 @@ const DELETE_SEALED_LIVE_TAIL: &str = "pruning sealed live_tail_block";
 // server-side statement timeout ends.
 const WRITER_LEASE_RELEASE_TIMEOUT: Duration =
     MAX_PRUNE_STATEMENT_TIME.saturating_add(Duration::from_secs(1));
-const CONSTRUCTION_RESET_TABLES: [&str; 11] = [
+pub(crate) const CONSTRUCTION_RESET_TABLES: [&str; 11] = [
     "chain_epoch",
     "settled_segment_catalog",
     "block_header",

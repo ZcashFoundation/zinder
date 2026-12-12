@@ -35,8 +35,8 @@ pub use reader::{
     PreparedTreeStateReplay, probe_ready_store, probe_ready_store_summary,
 };
 pub use schema::{
-    CANONICAL_SCHEMA_FORMAT_VERSION, apply_migrations, check_runtime_role, migration_status,
-    validate_schema_name, wait_for_runtime_role,
+    CANONICAL_SCHEMA_FORMAT_VERSION, PostgresRuntimeRole, apply_migrations, check_runtime_role,
+    migration_status, validate_schema_name, wait_for_runtime_role,
 };
 pub use segment_sealer::DEFAULT_MAX_SETTLED_SEGMENT_BYTES;
 pub use tls::PostgresSslMode;
