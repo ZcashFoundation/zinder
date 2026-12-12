@@ -1,0 +1,7 @@
+kind: changed
+body: A wallet or light-wallet reader now keeps one settled segment reader cache for all of its serving generations. The reader switches to another generation as blocks arrive, and each generation used to open and authenticate its own shielded and supplement readers, so a `GetBlock` at a random settled height often opened both readers again after a new block. A new generation now reads through the readers earlier generations opened, together with the supplement chunks they decoded. `zinder_store_settled_segment_cache_open_readers` and `zinder_store_settled_segment_cache_index_heap_bytes` count each resident reader once instead of once per generation, and the reader keeps fewer segment files open. A generation that opens a rebuilt store, or a store that replaced the directory at the same path, starts a new cache.
+time: 2026-12-12T16:40:25.522673815Z
+custom:
+    Bump: patch
+    PR: "1160"
+    Upgrade: compatible

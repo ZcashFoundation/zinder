@@ -278,6 +278,28 @@ impl VerifiedDir {
         &self.display_path
     }
 
+    /// Returns whether `path` is this handle's path and still names the
+    /// directory the handle opened, rather than one that replaced it.
+    pub(super) fn still_opens(&self, path: &Path) -> bool {
+        if self.display_path != path {
+            return false;
+        }
+        #[cfg(unix)]
+        {
+            let Ok(current) = Self::open_root_existing(path) else {
+                return false;
+            };
+            matches!(
+                (rustix::fs::fstat(&self.fd), rustix::fs::fstat(&current.fd)),
+                (Ok(opened), Ok(now)) if opened.st_dev == now.st_dev && opened.st_ino == now.st_ino
+            )
+        }
+        #[cfg(not(unix))]
+        {
+            true
+        }
+    }
+
     pub(super) fn try_clone(&self) -> Result<Self, SettledSegmentsError> {
         #[cfg(unix)]
         {

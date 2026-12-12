@@ -280,8 +280,16 @@ impl RocksDbCanonicalSecondary {
                 });
             }
         }
-        let segment_cache =
-            SettledSegmentReaderCache::with_admitted_corpus(&primary_path, &sealed_segments)?;
+        let segment_cache = match resources.settled_segment_readers() {
+            Some(shared) => shared.admit(
+                &primary_path,
+                &opened_control.cursor_auth_key,
+                &sealed_segments,
+            )?,
+            None => {
+                SettledSegmentReaderCache::with_admitted_corpus(&primary_path, &sealed_segments)?
+            }
+        };
         segment_cache.replace_payload_vouchers(recorded_payload_vouchers(&primary_path));
         admission.mark(AdmissionPhase::SettledSegments);
         let ctx = SegmentStoreContext {

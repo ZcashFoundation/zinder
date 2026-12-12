@@ -39,6 +39,55 @@ use super::{
 /// Default shared bounded-LRU segment reader capacity (`1,024` segments).
 pub(crate) const DEFAULT_SETTLED_SEGMENT_READER_CACHE_CAPACITY: usize = 1_024;
 
+/// The settled segment reader cache that the canonical secondaries opened
+/// with one [`crate::SharedSecondaryResources`] read through.
+///
+/// A serving process opens a secondary generation for each new pair, and
+/// generations of one store admit the same immutable settled strides, so one
+/// cache lets a new generation read through the readers its predecessors
+/// opened instead of opening and authenticating them again. A generation that
+/// admits another store, or strides that disagree with a reader the cache
+/// holds, starts a new cache, and generations still on the old one keep it
+/// until they close.
+#[derive(Clone, Default)]
+pub(crate) struct SharedSettledSegmentReaders {
+    current: Arc<Mutex<Option<SharedReaderCache>>>,
+}
+
+struct SharedReaderCache {
+    store_key: [u8; 32],
+    cache: Arc<SettledSegmentReaderCache>,
+}
+
+impl SharedSettledSegmentReaders {
+    /// Returns the cache for the store at `store_root`, identified by
+    /// `store_key`, whose admitted settled strides are `entries`.
+    pub(in crate::canonical_store) fn admit(
+        &self,
+        store_root: &Path,
+        store_key: &[u8; 32],
+        entries: &[SettledSegmentIndexEntry],
+    ) -> Result<Arc<SettledSegmentReaderCache>, SettledSegmentsError> {
+        let mut current = self.current.lock();
+        if let Some(shared) = current.as_ref()
+            && shared.store_key == *store_key
+            && shared.cache.serves_corpus(store_root, entries)
+        {
+            let cache = Arc::clone(&shared.cache);
+            drop(current);
+            cache.adopt_corpus(cache.prepare_corpus_growth(entries)?);
+            return Ok(cache);
+        }
+        let cache = SettledSegmentReaderCache::with_admitted_corpus(store_root, entries)?;
+        *current = Some(SharedReaderCache {
+            store_key: *store_key,
+            cache: Arc::clone(&cache),
+        });
+        drop(current);
+        Ok(cache)
+    }
+}
+
 /// Bundle of shared authenticated readers for one settled segment stride.
 #[cfg(test)]
 #[derive(Clone)]
@@ -625,8 +674,10 @@ impl SettledSegmentReaderCache {
         role: StoreRole,
         warn_if_constrained: bool,
     ) {
-        let page_cache = self.inner.lock().page_cache;
-        page_cache.record_admission(role, warn_if_constrained);
+        // Recorded under the lock, so a concurrent corpus growth cannot
+        // publish its newer measurement before this one.
+        let inner = self.inner.lock();
+        inner.page_cache.record_admission(role, warn_if_constrained);
     }
 
     pub(in crate::canonical_store) fn prepare_corpus_growth(
@@ -643,15 +694,55 @@ impl SettledSegmentReaderCache {
         role: StoreRole,
     ) {
         let mut inner = self.inner.lock();
+        let changed = Self::adopt_corpus_locked(&mut inner, &self.metrics, page_cache);
+        // Records the measurement the cache keeps, not `page_cache`, which an
+        // older growth may have lost to a newer one. Recorded under the lock,
+        // so the gauges never step back to an older measurement.
+        inner.page_cache.record_admission(role, changed);
+    }
+
+    /// Adopts `page_cache` unless this cache already counts a longer corpus,
+    /// returning whether the scan policy changed.
+    fn adopt_corpus(&self, page_cache: SettledSegmentPageCache) -> bool {
+        Self::adopt_corpus_locked(&mut self.inner.lock(), &self.metrics, page_cache)
+    }
+
+    fn adopt_corpus_locked(
+        inner: &mut LruReaderState,
+        metrics: &CacheMetrics,
+        page_cache: SettledSegmentPageCache,
+    ) -> bool {
+        if page_cache.measured_through() < inner.page_cache.measured_through() {
+            return false;
+        }
         let changed = inner.page_cache.constrained() != page_cache.constrained();
         inner.page_cache = page_cache;
         if changed {
             inner.generation = inner.generation.wrapping_add(1);
-            inner.clear_resident_readers(&self.metrics);
+            inner.clear_resident_readers(metrics);
             inner.inflight.clear();
         }
-        drop(inner);
-        page_cache.record_admission(role, changed);
+        changed
+    }
+
+    /// Returns whether this cache's root handle still opens `store_root`,
+    /// every reader it holds or is opening belongs to `entries`, and
+    /// `entries` covers every stride it counts.
+    fn serves_corpus(&self, store_root: &Path, entries: &[SettledSegmentIndexEntry]) -> bool {
+        // A store replaced at the same path, even by a copy that keeps its
+        // key, is another directory this cache's root handle does not open.
+        if !self.root_dir.still_opens(store_root) {
+            return false;
+        }
+        let listed = |pin: &CacheIdentityPin| {
+            entries
+                .binary_search_by_key(&pin.start_height, |entry| entry.start_height)
+                .is_ok_and(|position| CacheIdentityPin::from_entry(&entries[position]) == *pin)
+        };
+        let inner = self.inner.lock();
+        inner.page_cache.measured_through() <= entries.last().map(|entry| entry.end_block.height)
+            && inner.slots.values().all(|slot| listed(&slot.pin))
+            && inner.inflight.values().all(|load| listed(&load.pin))
     }
 
     pub(in crate::canonical_store) fn constrained(&self) -> bool {
