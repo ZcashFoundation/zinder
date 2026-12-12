@@ -346,6 +346,19 @@ impl<S: PositionalByteSource> SettledShieldedSegmentReader<S> {
         self.index.heap_metadata_bytes()
     }
 
+    /// Skips the payload digest on each row's first read when the kernel
+    /// verifies this file with `fs-verity`.
+    ///
+    /// Only a reader of the canonical store's admitted corpus may call this:
+    /// the store's sealer writes each payload digest over the bytes it
+    /// writes, and admission streams every payload of a file it did not seal
+    /// through its digest before the file can be read.
+    pub(crate) fn admit_payloads(&mut self) {
+        if self.kernel_verified() {
+            self.index.inner.admit_payloads();
+        }
+    }
+
     /// Times this reader's payload-digest and wire checks in
     /// `zinder_store_settled_segment_frame_check_duration_seconds`.
     pub(crate) fn time_frame_checks(&mut self) {

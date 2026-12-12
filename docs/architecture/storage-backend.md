@@ -204,6 +204,20 @@ presplit deterministically):
 singleflight deduplication. Opening `ZSHRNG02` never touches `ZSTSUP01` or
 `ZSBLKB01`, and opening `ZSTSUP01` never touches `ZSBLKB01`.
 
+Every `ZSHRNG02` read checks each frame's length against the row index. A
+row's first read also validates the `CompactBlock` wire fields (height, block
+hash, previous block hash, time, and pool presence) against the index. The
+payload's SHA-256 digest is checked as follows:
+
+- Without kernel `fs-verity`, and for PostgreSQL resident pages, every read
+  checks the digest.
+- With kernel `fs-verity`, the kernel verifies every page the store reads, so
+  the store does not check the digest. The sealer computes each digest over
+  the exact bytes it writes, and admission streams every payload of a file
+  that the store did not seal through its digest. That covers signed
+  snapshots, checkpoints, and restores, and it happens before readers can open
+  the file.
+
 Supplement readers reuse a Zstd decompressor on each reader thread. They share
 an LRU that retains up to 4 MiB of decompressed chunk payloads across the
 process. Each reader verifies the compressed chunk from its own source before
@@ -215,10 +229,10 @@ During cold store admission (`verify_pinned_segments_into_cache`), storage
 admission checks `kernel_verified()` on each pinned `ZSHRNG02`, `ZSTSUP01`, and
 `ZSBLKB01` segment reader. `O(index)` describes opening and index
 authentication for an individual segment reader rather than total cold store
-admission: when kernel `fs-verity` verification confirms a file digest,
-per-file `verify_full_payload` scans are skipped, whereas without kernel
-`fs-verity` admission falls back to full-payload verification across all three
-segment formats. Cold admission also verifies cross-stride and cross-module
+admission. Admission streams every `ZSHRNG02` payload through its digest. When
+kernel `fs-verity` verification confirms a file digest, it skips the
+`ZSTSUP01` and `ZSBLKB01` full-payload scans. Without kernel `fs-verity` it
+runs full-payload verification for all three segment formats. Cold admission also verifies cross-stride and cross-module
 linkage across pinned segments (boundary block checks and, when both
 `ZSTSUP01` and `ZSBLKB01` are present, `verify_raw_against_supplement_range`,
 which reads and decodes every `ZSTSUP01` chunk to cross-check raw-block
@@ -239,7 +253,8 @@ Served reads verify payloads independently against the authenticated index
 or through kernel `fs-verity`. Cold checkpoint admission and certification
 ignore the record and always stream the payloads.
 
-A missing, unreadable, foreign, or inconsistent record forces a full scan.
+A missing, unreadable, foreign, older-format, or inconsistent record forces
+a full scan.
 If replacement fails, the primary removes the stale record so the next
 admission scans every stride. Admission fails if removal fails or the
 primary cannot sync the directory after invalidation.

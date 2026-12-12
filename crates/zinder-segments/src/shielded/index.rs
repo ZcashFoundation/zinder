@@ -348,6 +348,7 @@ pub struct SettledShieldedSegmentIndex {
     identity: ShieldedSegmentIdentity,
     integrity: IndexPageIntegrity,
     reverify_payloads: bool,
+    payloads_admitted: bool,
     latch_failed_rows: bool,
     slab_offset: u64,
     slab_len: u32,
@@ -443,6 +444,7 @@ impl SettledShieldedSegmentIndex {
             identity: *expected,
             integrity,
             reverify_payloads: matches!(integrity, IndexPageIntegrity::PortablePageDigests),
+            payloads_admitted: false,
             latch_failed_rows: true,
             slab_offset: header.slab_offset,
             slab_len,
@@ -457,6 +459,17 @@ impl SettledShieldedSegmentIndex {
     pub(super) fn for_http_downloads(mut self) -> Self {
         self.latch_failed_rows = false;
         self
+    }
+
+    /// Records that the file's payloads were checked against this index when
+    /// the file was sealed or admitted, so a row's first read validates only
+    /// its wire fields and skips the payload digest.
+    ///
+    /// Call this only when the backing storage authenticates the exact file
+    /// on every read, as kernel `fs-verity` does. An index that checks the
+    /// payload digest on every read keeps doing so.
+    pub const fn admit_payloads(&mut self) {
+        self.payloads_admitted = true;
     }
 
     /// Times every payload-digest and wire check this index runs with
@@ -1374,8 +1387,9 @@ impl SettledShieldedSegmentIndex {
             ));
         }
         let payload = &frame[FRAME_PREFIX_LEN..];
-        let need_index_checks = self.reverify_payloads || state != VALIDATION_VALID;
-        if !need_index_checks {
+        let first_read = state != VALIDATION_VALID;
+        let check_digest = self.reverify_payloads || (first_read && !self.payloads_admitted);
+        if !check_digest && !first_read {
             return Ok(());
         }
         let index_view = verified_index.ok_or_else(|| {
@@ -1384,15 +1398,17 @@ impl SettledShieldedSegmentIndex {
             )
         })?;
         let entry = index_view.entry(row_idx)?;
-        let payload_digest = self.timed_frame_check(ShieldedFrameCheck::PayloadDigest, || {
-            <[u8; 32]>::from(Sha256::digest(payload))
-        });
-        if payload_digest != entry.payload_sha256 {
-            return Err(SettledShieldedSegmentError::PayloadIntegrity(
-                "shielded segment payload SHA-256 mismatch on read".to_owned(),
-            ));
+        if check_digest {
+            let payload_digest = self.timed_frame_check(ShieldedFrameCheck::PayloadDigest, || {
+                <[u8; 32]>::from(Sha256::digest(payload))
+            });
+            if payload_digest != entry.payload_sha256 {
+                return Err(SettledShieldedSegmentError::PayloadIntegrity(
+                    "shielded segment payload SHA-256 mismatch on read".to_owned(),
+                ));
+            }
         }
-        if state != VALIDATION_VALID {
+        if first_read {
             let height = self.height_at(row_idx)?;
             let prev_hash_wire = if row_idx == 0 {
                 self.first_prev_hash_wire

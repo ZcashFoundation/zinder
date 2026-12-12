@@ -4,9 +4,9 @@
 //!
 //! Opening the primary always authenticates every pinned segment's header,
 //! index, `index_sha256`, block hashes, boundary blocks, and stride and
-//! module linkage. Without kernel `fs-verity` it also streams every payload
-//! byte through SHA-256, and with raw blocks it decodes every supplement
-//! chunk to cross-check it against them. That second part depends only on
+//! module linkage. It also streams every shielded payload through its
+//! SHA-256 digest, and with raw blocks it decodes every supplement chunk to
+//! cross-check it against them. That second part depends only on
 //! the bytes of files whose pins `RocksDB` holds, and it dominates admission
 //! of a large store.
 //!
@@ -35,9 +35,11 @@
 //! admission cannot replace the record, it removes the old one, so the next
 //! admission streams everything instead of repeating the same rolling share.
 //! If removal or directory synchronization fails, admission fails.
-//! Reads never rely on it. Without kernel `fs-verity` every served
-//! segment read verifies the payload it returns against the authenticated
-//! index, and with it the kernel verifies every page it reads.
+//! Without kernel `fs-verity` every served segment read verifies the payload
+//! it returns against the authenticated index. With it the kernel verifies
+//! every page it reads, and a row's first read skips the payload digest
+//! because the file was either sealed by this store or streamed through
+//! its digests by an admission.
 
 use std::{
     collections::{HashMap, HashSet},
@@ -158,7 +160,9 @@ pub(crate) const SEGMENT_VERIFICATION_RECORD_FILE_NAME: &str = "segments-verific
 /// recorded strides again, those streamed the most admissions ago first.
 pub(crate) const ROLLING_REVERIFICATION_DIVISOR: usize = 32;
 
-const RECORD_FORMAT_VERSION: u32 = 1;
+/// Changes whenever a stride's scan starts checking more, so a record from
+/// an older scan cannot vouch for a stride the current scan would check.
+const RECORD_FORMAT_VERSION: u32 = 2;
 const MAX_RECORD_BYTES: usize = 64 * 1024 * 1024;
 
 /// Identity of one opened segment file as the filesystem reports it.

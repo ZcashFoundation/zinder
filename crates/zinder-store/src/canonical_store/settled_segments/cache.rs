@@ -1072,6 +1072,7 @@ fn open_single_module(
                 constrained,
             )?;
             reader.time_frame_checks();
+            reader.admit_payloads();
             Ok(LoadedModuleReader::Shielded(Arc::new(reader)))
         }
         SettledSegmentKind::Supplement => {

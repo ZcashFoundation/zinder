@@ -716,7 +716,7 @@ fn verify_single_entry_files(
     } = open_entry_files(dirs, entry)?;
     let scan_payloads = plan.scans_payloads(entry, &stamps);
     let constrained = cache.is_some_and(SettledSegmentReaderCache::constrained);
-    let shielded_reader = SettledShieldedSegmentReader::open_file_with_scan_policy(
+    let mut shielded_reader = SettledShieldedSegmentReader::open_file_with_scan_policy(
         shielded_file,
         &entry.shielded_identity,
         SettledShieldedSegmentOpenOptions {
@@ -725,7 +725,9 @@ fn verify_single_entry_files(
         },
         constrained,
     )?;
-    if scan_payloads && !shielded_reader.kernel_verified() {
+    // Kernel-verified reads skip the first-read payload digest, so a scan
+    // checks every payload digest even when `fs-verity` protects the file.
+    if scan_payloads {
         shielded_reader.verify_full_payload()?;
     }
     let first_prev_hash = shielded_reader.first_previous_block_hash()?;
@@ -768,6 +770,7 @@ fn verify_single_entry_files(
         };
 
     if let Some(target_cache) = cache {
+        shielded_reader.admit_payloads();
         target_cache.insert_verified_readers(
             entry,
             Arc::new(shielded_reader),

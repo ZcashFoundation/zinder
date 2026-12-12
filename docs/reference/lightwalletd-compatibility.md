@@ -389,7 +389,7 @@ frames are under 256 bytes.
 
 `PublicGrpcServer` sets a `1 MiB` HTTP/2 send buffer per stream and sends pieces of at most `64 KiB` under the send-stall deadline. Dropping the call or response stream sets the cancellation flag shared with the active encoded read. Blocking segment and live-tail reads check that flag at cooperative cancellation points. The reader permit stays occupied until the read finishes.
 
-Every `ZSHRNG02` segment read validates frame lengths and payload SHA-256 digests, along with kernel `fs-verity` measurements when enabled. A corrupt frame or digest mismatch terminates the affected stream with `DATA_LOSS`.
+Every `ZSHRNG02` segment read validates frame lengths and authenticates each payload. It checks the payload's SHA-256 digest, or, when kernel `fs-verity` protects the file, relies on the kernel's verification of every page it reads. [Storage backend](../architecture/storage-backend.md#external-settled-segments-and-cache) lists the checks for each case. A corrupt frame, a digest mismatch, or a page the kernel refuses ends the affected stream with `DATA_LOSS`.
 
 ### `GetTreeState` and `GetLatestTreeState`
 
