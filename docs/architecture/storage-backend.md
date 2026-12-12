@@ -738,14 +738,19 @@ sealed tip advances. It reloads the catalog on an epoch regression or a
 discontinuity at the append boundary within the admitted generation. Compact
 ranges strictly below the newest cached segment plan from that catalog.
 
-A reader stays bound to its admitted store generation and cursor key. A
-confirmed ready replacement generation or cursor key rotation permanently
-refuses further reads and refreshes through that reader. The serving
-process exits with an admission error and the supervisor or deployment
-platform restarts it. Lightwalletd serves operational probes and reports
-syncing while it waits for a building store to become ready. Lightwalletd
-and Explorer exit during admission if the configured schema has no
-`store_metadata` relation.
+Each PostgreSQL refresh admits the header in the same transaction before
+reading the segment catalog, writer fence, or readiness and generation fields.
+During a migration, Explorer withdraws its snapshot and keeps reporting
+`MIGRATION_IN_PROGRESS` on `/readyz`. Reads can resume after the journal
+clears and a refresh admits the store again.
+
+An incompatible header permanently revokes the reader and all its snapshots.
+A confirmed ready replacement generation or cursor key rotation also revokes
+them and causes the serving process to exit with an admission error. The
+supervisor or deployment platform restarts it. Lightwalletd serves operational
+probes and reports syncing while it waits for a building store to become ready.
+Lightwalletd and Explorer exit during admission if the configured schema has
+no `store_metadata` relation.
 
 Send fresh admissions to the primary or to a physical standby that has
 replayed the primary's latest rebuild. An endpoint that alternates between
@@ -793,9 +798,14 @@ cancelled while it waited on one, the builder refuses further batches and
 publication. Chunk boundaries, segment bytes, and catalog rows
 match staged sealing.
 
-Construction truncates the canonical tables and resets
-the build metadata in one transaction, with a five-second lock timeout and a
-two-minute statement timeout for the reset. Under the writer fence, the
+Only `zinder migrate apply` initializes an empty namespace. The writer
+requires a verified ledger and a complete set of application tables. If a populated schema has lost its `store_metadata`
+row, admission returns `REBUILD_REQUIRED` before acquiring the writer lease.
+
+Construction acquires the writer lease, truncates the canonical tables, and
+resets the build metadata in one transaction. A readiness probe sees the first
+lease and header together. The reset uses a five-second lock timeout and a
+two-minute statement timeout. Under the writer fence, the
 reset checks the header, stored network, and READY flag before it
 changes any rows. A separate writer role needs the `TRUNCATE` privilege on
 those tables, which the reset checks before issuing the command. Construction

@@ -174,7 +174,7 @@ async fn assert_blocked_invalidation_preserves_lease_renewal(
     tokio::pin!(invalidate);
     tokio::select! {
         outcome = &mut invalidate => return Err(eyre!("invalidation did not block: {outcome:?}")),
-        blocked = wait_for_fee_test_blocker(&lock, pid) => blocked?,
+        blocked = wait_for_blocked_statement(&lock, pid) => blocked?,
     }
     tokio::time::timeout(Duration::from_secs(3), writer.renew_lease()).await??;
     assert!(matches!(
