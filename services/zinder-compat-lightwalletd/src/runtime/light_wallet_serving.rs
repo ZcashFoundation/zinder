@@ -309,11 +309,15 @@ impl LightWalletPublisher {
         bearer_token: Option<&BearerToken>,
         shutdown: &CancellationToken,
     ) -> Result<Option<(Self, CanonicalReaderSlot)>, LightWalletServingError> {
-        let mut writer_status =
-            CanonicalWriterStatusClient::connect(writer_status_endpoint, bearer_token)
-                .await
-                .map_err(|error| LightWalletServingError::WriterStatus(error.to_string()))?
-                .with_request_timeout(WALLET_INGEST_CONTROL_REQUEST_TIMEOUT);
+        // Nothing is open yet, so dropping the dial on shutdown is safe.
+        let connected = tokio::select! {
+            biased;
+            () = shutdown.cancelled() => return Ok(None),
+            connected = CanonicalWriterStatusClient::connect(writer_status_endpoint, bearer_token) => connected,
+        };
+        let mut writer_status = connected
+            .map_err(|error| LightWalletServingError::WriterStatus(error.to_string()))?
+            .with_request_timeout(WALLET_INGEST_CONTROL_REQUEST_TIMEOUT);
         let resources = SharedSecondaryResources::new(config.resource_budget);
         let mut writer_attestation =
             WriterAttestation::new(config.network, config.staleness_ceiling)
