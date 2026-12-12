@@ -229,8 +229,10 @@ allow space beside the store for changed column families. The Compose unit
 waits for `state-init` and then `zinder-migrate` to complete successfully
 before it launches the writer. With a native binary, run the target
 release's commands against the writer's data directory while it is offline.
+Set `ZINDER_NETWORK__NAME` to match the writer. This example uses mainnet.
 
 ```bash
+export ZINDER_NETWORK__NAME=zcash-mainnet
 zinder migrate status --json --data-dir /var/lib/zinder
 zinder migrate plan --data-dir /var/lib/zinder
 zinder migrate apply --data-dir /var/lib/zinder

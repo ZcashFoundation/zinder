@@ -8,6 +8,7 @@ use std::{
 
 use rust_rocksdb::{DB, Options, WriteBatch, WriteOptions, checkpoint::Checkpoint};
 use serde::Serialize;
+use zinder_core::Network;
 
 use super::{
     CANONICAL_HEADER, CanonicalStoreBuildState, CanonicalStoreError as Error,
@@ -108,12 +109,14 @@ fn rocks(source: rust_rocksdb::Error) -> Error {
     }
 }
 
-fn control(path: &Path, db: &DB) -> Result<DecodedStoreControl, Error> {
+fn control(path: &Path, db: &DB, network: Network) -> Result<DecodedStoreControl, Error> {
     let bytes = db
         .get(STORE_CONTROL_KEY)
         .map_err(rocks)?
         .ok_or_else(|| Error::admission(path, "missing canonical control"))?;
-    decode_store_control(path, &bytes)
+    let stored = decode_store_control(path, &bytes)?;
+    super::rocksdb::validate_store_network(path, stored.network, network)?;
+    Ok(stored)
 }
 
 fn header(db: &DB) -> Result<StoreHeader, Error> {
@@ -122,27 +125,6 @@ fn header(db: &DB) -> Result<StoreHeader, Error> {
         .map_err(rocks)?
         .ok_or(StoreAdmissionError::RebuildRequired)?;
     Ok(CANONICAL_HEADER.decode(&bytes)?)
-}
-
-fn verify(path: &Path, version: u16) -> Result<[u8; 32], Error> {
-    let opened =
-        open_canonical_admission_probe(path, RocksDbResourceBudget::read_only_probe_defaults())?;
-    if super::rocksdb::admit_header(&opened.db)? != version {
-        return Err(Error::admission(
-            path,
-            "unexpected migration verification schema",
-        ));
-    }
-    let stored = control(path, &opened.db)?;
-    drop(opened);
-    let evidence = RocksDbCanonicalStore::cold_admit_checkpoint(
-        path,
-        stored.network,
-        stored.build_plan.raw_blob_retention(),
-        stored.effective_reorg_policy(),
-        CheckpointVerification::FullReplay,
-    )?;
-    Ok(evidence.ready_evidence.visible_sequence_digest)
 }
 
 impl RocksDbCanonicalStore {
@@ -156,9 +138,14 @@ impl RocksDbCanonicalStore {
     }
 
     /// Runs one offline migration operation. A fresh directory is left for the writer to build.
-    pub fn migrate(root: &Path, action: RocksDbMigration) -> Result<MigrationStatus, Error> {
+    pub fn migrate(
+        root: &Path,
+        network: Network,
+        action: RocksDbMigration,
+    ) -> Result<MigrationStatus, Error> {
         Runner {
             root,
+            network,
             steps: STEPS,
             target: CANONICAL_HEADER.schema_version,
         }
@@ -168,11 +155,37 @@ impl RocksDbCanonicalStore {
 
 struct Runner<'a> {
     root: &'a Path,
+    network: Network,
     steps: &'a [&'static dyn Step],
     target: u16,
 }
 
 impl Runner<'_> {
+    fn verify(&self, path: &Path, version: u16) -> Result<[u8; 32], Error> {
+        let opened = open_canonical_admission_probe(
+            path,
+            RocksDbResourceBudget::read_only_probe_defaults(),
+        )?;
+        if super::rocksdb::admit_header_for_schema(&opened.db, self.target)? != version {
+            return Err(Error::admission(
+                path,
+                "unexpected migration verification schema",
+            ));
+        }
+        let stored = control(path, &opened.db, self.network)?;
+        drop(opened);
+        let evidence = RocksDbCanonicalStore::cold_admit_checkpoint(
+            path,
+            self.network,
+            stored.build_plan.raw_blob_retention(),
+            stored.effective_reorg_policy(),
+            CheckpointVerification::FullReplay {
+                reader_schema: self.target,
+            },
+        )?;
+        Ok(evidence.ready_evidence.visible_sequence_digest)
+    }
+
     fn run(&self, action: RocksDbMigration) -> Result<MigrationStatus, Error> {
         let root = self.root;
         let set = ActiveSet::read(root).map_err(io_at(root))?;
@@ -212,6 +225,7 @@ impl Runner<'_> {
         } else {
             return Err(StoreAdmissionError::RebuildRequired.into());
         };
+        control(&source, db, self.network)?;
         match action {
             RocksDbMigration::Status => return Ok(report),
             RocksDbMigration::Apply
@@ -224,7 +238,7 @@ impl Runner<'_> {
                 return Err(StoreAdmissionError::MigrationInProgress.into());
             }
             RocksDbMigration::Verify => {
-                verify(&source, stored.schema_version)?;
+                self.verify(&source, stored.schema_version)?;
                 return Ok(report);
             }
             RocksDbMigration::Apply | RocksDbMigration::Abort | RocksDbMigration::Prune => {}
@@ -261,6 +275,7 @@ impl Runner<'_> {
         let stored = header(db)?;
         match action {
             RocksDbMigration::Abort => {
+                control(source, db, self.network)?;
                 if let Some(job) = set.migration.take() {
                     remove_tree(&generation::path(root, job.target).map_err(io_at(root))?)?;
                     set.persist(root).map_err(io_at(root))?;
@@ -268,7 +283,7 @@ impl Runner<'_> {
             }
             RocksDbMigration::Apply => self.apply(set, source, db, stored)?,
             RocksDbMigration::Prune => {
-                verify(source, stored.schema_version)?;
+                self.verify(source, stored.schema_version)?;
                 for id in set.retained.drain(..) {
                     let old = generation::path(root, id).map_err(io_at(root))?;
                     prune(&old)?;
@@ -288,7 +303,8 @@ impl Runner<'_> {
         stored: StoreHeader,
     ) -> Result<(), Error> {
         let root = self.root;
-        let CanonicalStoreBuildState::Ready(ready) = control(source, db)?.build_state else {
+        let CanonicalStoreBuildState::Ready(ready) = control(source, db, self.network)?.build_state
+        else {
             return Err(Error::StoreNotReady {
                 path: source.to_owned(),
             });
@@ -341,7 +357,7 @@ impl Runner<'_> {
                     job.phase = Phase::Verify;
                 }
                 Phase::Verify => {
-                    if verify(&target, job.version)? != ready.visible_sequence_digest {
+                    if self.verify(&target, job.version)? != ready.visible_sequence_digest {
                         return Err(Error::admission(
                             &target,
                             "migration changed the canonical sequence digest",
@@ -399,7 +415,11 @@ impl Runner<'_> {
                 return Err(Error::admission(path, "migration batch exceeds 16 MiB"));
             }
             db.write_opt(&writes, &options).map_err(rocks)?;
-            super::crash_point("migration.batch");
+            super::crash_point(if stored.schema_version == step.to() {
+                "migration.step_complete"
+            } else {
+                "migration.batch"
+            });
         }
         if stored.schema_version != self.target {
             return Err(Error::admission(path, "unexpected migration target schema"));
@@ -478,7 +498,24 @@ pub(super) fn test_migration(
     root: &Path,
     action: RocksDbMigration,
 ) -> Result<MigrationStatus, Error> {
-    struct NoOp;
+    test_step(root, action, false)
+}
+
+#[cfg(all(test, unix))]
+pub(super) fn test_migration_raising_floor(
+    root: &Path,
+    action: RocksDbMigration,
+) -> Result<MigrationStatus, Error> {
+    test_step(root, action, true)
+}
+
+#[cfg(test)]
+fn test_step(
+    root: &Path,
+    action: RocksDbMigration,
+    raise_floor: bool,
+) -> Result<MigrationStatus, Error> {
+    struct NoOp(bool);
 
     impl Step for NoOp {
         fn from(&self) -> u16 {
@@ -491,7 +528,7 @@ pub(super) fn test_migration(
             &["block_header"]
         }
         fn raises_floor(&self) -> bool {
-            false
+            self.0
         }
         fn batch(
             &self,
@@ -505,7 +542,12 @@ pub(super) fn test_migration(
 
     let runner = Runner {
         root,
-        steps: &[&NoOp],
+        network: Network::ZcashTestnet,
+        steps: if raise_floor {
+            &[&NoOp(true)]
+        } else {
+            &[&NoOp(false)]
+        },
         target: 2,
     };
     assert!(contiguous(runner.steps, 1, 2));

@@ -110,6 +110,7 @@ personal_compose_env=(
     and .services.zinder.depends_on["zinder-migrate"].condition == "service_completed_successfully"
     and .services["zinder-migrate"].command == ["migrate", "apply", "--data-dir", "/var/lib/zinder"]
     and .services["zinder-migrate"].image == .services.zinder.image
+    and .services["zinder-migrate"].environment.ZINDER_NETWORK__NAME == "zcash-mainnet"
     and .services.zinder.environment.ZINDER_DEPLOYMENT__PROFILE == "light-wallet"
     and .services.zinder.environment.ZINDER_COMPAT__LISTEN_ADDR == "[::]:9067"
     and .services.zinder.environment.ZINDER_OPS__LISTEN_ADDR == "[::]:9108"
@@ -129,11 +130,13 @@ personal_compose_env=(
     and any(.services.zinder.volumes[]; .source == "zebra-auth" and .read_only == true)
   ' >/dev/null || fail "personal Compose changed its default configuration"
 
+personal_resolved="$temporary_directory/personal-resolved.json"
 "${personal_compose_env[@]}" DEPLOY_SERVE_MEMORY_LIMIT=4g DEPLOY_IMAGE=zinder:local DEPLOY_VERSION=local \
   ZINDER_DEPLOYMENT__PROFILE=wallet \
   ZINDER_NETWORK__NAME=zcash-testnet ZEBRA_NETWORK__NETWORK=Testnet \
   ZINDER_NODE__JSON_RPC_ADDR=http://zebra:18232 \
   docker compose --env-file /dev/null -f "$personal_compose" config --format json \
+  | tee "$personal_resolved" \
   | jq -e '
     (.services.zinder.mem_limit | tonumber) == 4294967296
     and .services.zinder.image == "zinder:local"
@@ -142,6 +145,14 @@ personal_compose_env=(
     and .services.zinder.environment.ZINDER_NODE__JSON_RPC_ADDR == "http://zebra:18232"
     and .services.zebra.environment.ZEBRA_NETWORK__NETWORK == "Testnet"
   ' >/dev/null || fail "personal Compose did not apply supported overrides"
+
+bash "$validator" --personal-compose-contract "$personal_resolved"
+jq '.services["zinder-migrate"].environment.ZINDER_NETWORK__NAME = "zcash-mainnet"' \
+  "$personal_resolved" > "$temporary_directory/personal-wrong-network.json"
+expect_rejected_because \
+  "the personal migration on a different network" \
+  "the personal migration must use the writer network" \
+  --personal-compose-contract "$temporary_directory/personal-wrong-network.json"
 
 zinder_image_digest="sha256:$(printf '%064d' 1)"
 release_compose="$temporary_directory/zinder-personal-compose.yaml"
