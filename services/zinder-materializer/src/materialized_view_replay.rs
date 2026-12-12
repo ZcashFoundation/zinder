@@ -42,7 +42,8 @@ use zinder_materialized_views::{
 };
 use zinder_proto::v1::wallet::{MaterializedViewHealth, MaterializedViewStatus};
 use zinder_runtime::{
-    ComposedReadiness, IngestPhase, Readiness, ReadinessCause, RuntimeMemorySnapshot,
+    ComposedReadiness, IngestPhase, Readiness, ReadinessCause, ReadinessInput,
+    RuntimeMemorySnapshot,
 };
 use zinder_store::{
     BlockHashLookup, CanonicalEventCursor, CanonicalEventHistoryRequest, CanonicalEventKind,
@@ -1615,6 +1616,13 @@ impl MaterializedViewTailer {
         poll_interval: Duration,
     ) {
         record_materialized_view_replay_budget(limits, poll_interval);
+        if backfill_gate
+            .readiness()
+            .input_cause(ReadinessInput::CanonicalCatchup)
+            .is_some_and(|cause| cause != ReadinessCause::Ready)
+        {
+            return;
+        }
         let canonical = self.canonical.read();
         let caught_up = self.replay_caught_up(&canonical).unwrap_or_else(|error| {
             tracing::warn!(
@@ -2018,7 +2026,9 @@ async fn run_materialized_view_tailer(
         if effective_limits.state.is_paused() {
             tailer.prevout_caches.release_replay();
         } else {
-            budget = run_materialized_view_tailer_pass(&tailer, budget, &ranking_build).await;
+            budget =
+                run_materialized_view_tailer_pass(&tailer, budget, &ranking_build, &backfill_gate)
+                    .await;
         }
         if let Some(cursor_risk) = cursor_risk.as_mut() {
             cursor_risk.observe(&tailer.materialized_view_store);
@@ -2046,6 +2056,7 @@ async fn run_materialized_view_tailer_pass(
     tailer: &Arc<MaterializedViewTailer>,
     budget: MaterializedViewReplayBudget,
     ranking_build: &Arc<RankingBuildProgress>,
+    backfill_gate: &ViewBackfillGate,
 ) -> MaterializedViewReplayBudget {
     let started_at = Instant::now();
     let pass_tailer = Arc::clone(tailer);
@@ -2068,6 +2079,7 @@ async fn run_materialized_view_tailer_pass(
             }),
         ),
     };
+    publish_canonical_catchup(backfill_gate, &outcome);
     record_materialized_view_tailer_tick(started_at, &outcome);
     if let Err(error) = outcome {
         tracing::warn!(
@@ -2078,6 +2090,26 @@ async fn run_materialized_view_tailer_pass(
         );
     }
     budget.unwrap_or(fallback_budget)
+}
+
+// An old generation can still match every view checkpoint. Keep backfills
+// closed until the secondary has admitted its replacement.
+fn publish_canonical_catchup(gate: &ViewBackfillGate, outcome: &Result<(), MaterializerError>) {
+    let cause = match outcome {
+        Err(MaterializerError::CanonicalStore(CanonicalStoreError::GenerationChanged)) => {
+            ReadinessCause::StorageUnavailable
+        }
+        Err(MaterializerError::CanonicalStore(CanonicalStoreError::Header(refusal))) => {
+            (*refusal).into()
+        }
+        Ok(()) => ReadinessCause::Ready,
+        Err(_) => return,
+    };
+    if cause != ReadinessCause::Ready {
+        gate.set_materialized_views_caught_up(false);
+    }
+    gate.readiness()
+        .publish_input(ReadinessInput::CanonicalCatchup, cause);
 }
 
 const SECONDS_PER_HOUR: u64 = 3_600;
@@ -2750,6 +2782,25 @@ mod tests {
     use zinder_core::{BlockHash, ChainEpochId, ChainTipMetadata, Network, UnixTimestampMillis};
 
     use super::*;
+
+    #[test]
+    fn generation_change_withdraws_readiness_and_closes_backfills_until_reopened() {
+        let readiness = Readiness::default();
+        let composed = ComposedReadiness::new(readiness.clone(), &[]);
+        composed.publish_admission(zinder_runtime::ReadinessState::ready(None));
+        composed.update_admission(|state| state.phase = Some(IngestPhase::FollowingTip));
+        let gate = ViewBackfillGate::new(composed);
+        gate.set_materialized_views_caught_up(true);
+        assert!(gate.is_open());
+        publish_canonical_catchup(&gate, &Err(CanonicalStoreError::GenerationChanged.into()));
+        assert_eq!(readiness.report().cause, ReadinessCause::StorageUnavailable);
+        assert!(!gate.is_open());
+        publish_canonical_catchup(&gate, &Ok(()));
+        assert_eq!(readiness.report().cause, ReadinessCause::Ready);
+        assert!(!gate.is_open());
+        gate.set_materialized_views_caught_up(true);
+        assert!(gate.is_open());
+    }
 
     fn replay_config() -> MaterializedViewReplayConfig {
         MaterializedViewReplayConfig {

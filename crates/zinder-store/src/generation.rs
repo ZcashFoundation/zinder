@@ -48,6 +48,28 @@ pub(crate) fn path(root: &Path, id: u64) -> io::Result<PathBuf> {
     sibling(root, &format!(".generation-{id:016x}"))
 }
 
+/// Keep the resolved directory alive even when a sibling becomes active.
+pub(crate) fn pin(path: &Path) -> io::Result<File> {
+    let directory = File::open(path)?;
+    directory.try_lock_shared().map_err(io::Error::from)?;
+    Ok(directory)
+}
+
+/// A reader can outlive publication. Only prune after the last handle closes.
+pub(crate) fn lock_retired(path: &Path) -> io::Result<File> {
+    if path.is_symlink() || !path.is_dir() {
+        return Err(io::Error::other("invalid retired generation directory"));
+    }
+    let directory = File::open(path)?;
+    directory.try_lock().map_err(|error| {
+        io::Error::other(format!(
+            "retained generation {} is in use: {error}",
+            path.display()
+        ))
+    })?;
+    Ok(directory)
+}
+
 pub(crate) fn new_id(root: &Path) -> io::Result<u64> {
     let id = getrandom::u64().map_err(io::Error::other)?;
     if id == 0 || path(root, id)?.try_exists()? {

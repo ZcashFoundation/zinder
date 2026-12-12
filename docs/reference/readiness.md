@@ -392,7 +392,8 @@ record and in metrics, not as a readiness cause.
 
 | Cause | When |
 | --- | --- |
-| `storage_unavailable` | Waiting for the canonical writer to publish a ready store. |
+| `storage_unavailable` | Waiting for the canonical writer to publish a ready store, or reopening after `STORE_GENERATION_CHANGED`. Backfills wait for replay to catch up on the replacement. |
+| `migration_in_progress` | A pending canonical migration blocks catch-up. Finish or abort the migration. |
 | `ready` | Also while the views trail the canonical tip, and while view work pauses because the writer is not following the tip, memory is short, or the volume is below `materializer.min_free_bytes`. |
 | `cursor_at_risk` | Ready, with a warning: a view cursor has not advanced for `retention.cursor_at_risk_warning_hours`. |
 

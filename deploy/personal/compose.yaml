@@ -28,20 +28,6 @@ services:
       timeout: 3s
       retries: 12
 
-  zinder-migrate:
-    image: ${DEPLOY_IMAGE:-ghcr.io/zcashfoundation/zinder:${DEPLOY_VERSION:?set the Zinder release tag}}
-    restart: "no"
-    mem_limit: ${DEPLOY_SERVE_MEMORY_LIMIT:-8g}
-    ulimits:
-      nofile:
-        soft: 65536
-        hard: 65536
-    command: ["migrate", "apply", "--data-dir", "/var/lib/zinder"]
-    environment:
-      ZINDER_NETWORK__NAME: ${ZINDER_NETWORK__NAME:-zcash-mainnet}
-    volumes:
-      - zinder-data:/var/lib/zinder
-
   zinder:
     image: ${DEPLOY_IMAGE:-ghcr.io/zcashfoundation/zinder:${DEPLOY_VERSION:?set the Zinder release tag}}
     restart: unless-stopped
@@ -52,8 +38,6 @@ services:
         soft: 65536
         hard: 65536
     depends_on:
-      zinder-migrate:
-        condition: service_completed_successfully
       zebra:
         condition: service_healthy
     command: ["serve"]
