@@ -451,6 +451,11 @@ roots. The client certificate and key, which mutual TLS needs, must be set
 together. `server_name` overrides the name checked against the certificate.
 The section is rejected without an indexer URL or with an `http://` one.
 
+The TLS client uses the `aws-lc-rs` provider and offers the hybrid
+post-quantum group `X25519MLKEM768` first, then `X25519`, `secp256r1`, and
+`secp384r1`, so a node that accepts only hybrid groups completes the
+handshake and a node without post-quantum support negotiates `X25519`.
+
 When using file paths, the transport rereads the PEM files whenever it opens a channel, so a stream picks up rotated files on its next reconnect. You can alternatively supply inline certificates and keys via `ZINDER_NODE__INDEXER_TLS__CA_CERT_PEM`, `CLIENT_CERT_PEM`, and `CLIENT_KEY_PEM` (mutually exclusive with each `*_PATH`). `zinder-ingest` validates the TLS inputs at startup and exits when a certificate or key is missing or invalid. See [Deploying on a VM](../runbooks/deploying-on-a-vm.md) for configuring `node.indexer_tls` in Docker Compose.
 
 ## Upstream health probe
