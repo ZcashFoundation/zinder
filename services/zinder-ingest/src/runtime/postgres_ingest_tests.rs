@@ -17,6 +17,35 @@ mod tree_state_verification;
 
 #[tokio::test]
 #[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn shutdown_interrupts_runtime_role_admission() -> eyre::Result<()> {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let mut fixture = postgres_ingest_test_context(None)?;
+    let settings = fixture
+        .command_config
+        .runtime_config
+        .postgres_writer
+        .as_mut()
+        .ok_or_else(|| eyre::eyre!("missing fixture PostgreSQL settings"))?;
+    settings.database_url = format!("postgres://writer@{}/zinder", listener.local_addr()?).into();
+    settings.connect_timeout = Duration::from_secs(30);
+    let cancel = fixture.cancel;
+    let mut startup = Box::pin(super::execute_ingest(
+        fixture.command_config,
+        zinder_runtime::Readiness::default(),
+        cancel.clone(),
+        None,
+    ));
+    let (_connection, _) = tokio::select! {
+        result = &mut startup => return Err(eyre::eyre!("startup ended before admission: {result:?}")),
+        accepted = tokio::time::timeout(Duration::from_secs(5), listener.accept()) => accepted??,
+    };
+    cancel.cancel();
+    tokio::time::timeout(Duration::from_secs(1), startup).await??;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
 async fn postgres_ingest_releases_leases_on_target_completion_and_shutdown() -> eyre::Result<()> {
     for target in [Some(1), None] {
         Box::pin(check_postgres_ingest_exit(target)).await?;

@@ -4308,6 +4308,106 @@ async fn migration_separates_runtime_roles_and_refuses_create_grants() -> Result
 
 #[tokio::test]
 #[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn runtime_refuses_a_database_owner_after_revoking_create_and_temp() -> Result<()> {
+    check_runtime_database("database_owner", async |env, db| {
+        let login = db.login("zinder_reader").await?;
+        let owner = login.username();
+        let database = db.url.path().trim_start_matches('/');
+        db.admin
+            .batch_execute(&format!(
+                "ALTER SCHEMA public OWNER TO CURRENT_USER;
+             ALTER DATABASE {database} OWNER TO {owner};
+             REVOKE CREATE, TEMP ON DATABASE {database} FROM {owner}"
+            ))
+            .await?;
+        let row = db
+            .admin
+            .query_one(
+                "SELECT has_database_privilege($1::name, current_database(), 'CREATE,TEMP')",
+                &[&owner],
+            )
+            .await?;
+        assert!(!row.get::<_, bool>(0));
+        runtime_refuses_login(&login, &env.schema_name).await
+    })
+    .await
+}
+
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn runtime_refuses_another_schema_owner_after_revoking_create() -> Result<()> {
+    check_runtime_database("other_owner", async |env, db| {
+        let login = db.login("zinder_reader").await?;
+        let owner = login.username();
+        db.admin
+            .batch_execute(&format!(
+                "CREATE SCHEMA other AUTHORIZATION {owner};
+             REVOKE CREATE ON SCHEMA other FROM {owner}"
+            ))
+            .await?;
+        let row = db
+            .admin
+            .query_one(
+                "SELECT has_schema_privilege($1::name, 'other', 'CREATE')",
+                &[&owner],
+            )
+            .await?;
+        assert!(!row.get::<_, bool>(0));
+        runtime_refuses_login(&login, &env.schema_name).await?;
+        let member = db.login("zinder_writer").await?;
+        db.admin
+            .batch_execute(&format!(
+                "GRANT {owner} TO {} WITH INHERIT FALSE, SET FALSE",
+                member.username()
+            ))
+            .await?;
+        runtime_refuses_login(&member, &env.schema_name).await
+    })
+    .await
+}
+
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn runtime_role_admission_bounds_a_stalled_response() -> Result<()> {
+    check_runtime_database("stalled_role", async |env, db| {
+        let mut login = db.login("zinder_reader").await?;
+        login
+            .query_pairs_mut()
+            .append_pair("options", "-cstatement_timeout=0");
+        let proxy = fee_commit_proxy::CommitProxy::start(&login).await?;
+        let mut pool = PostgresPoolConfig::new(proxy.writer_url(login)?, &env.schema_name);
+        pool.ssl_mode = PostgresSslMode::Disable;
+        pool.statement_timeout = Duration::from_secs(1);
+        let mut withheld = proxy.withhold_next_commit_response();
+        let error = tokio::time::timeout(
+            pool.statement_timeout * 3,
+            zinder_postgres::check_runtime_role(pool.clone()),
+        )
+        .await?
+        .err()
+        .ok_or_else(|| eyre!("admitted without a complete role check"))?;
+        assert!(withheld.try_recv().is_ok());
+        assert!(matches!(
+            error,
+            PostgresStoreError::ReadDeadlineElapsed { .. }
+        ));
+        assert!(!error.is_fatal_for_reader());
+        assert!(!error.is_fatal_for_writer());
+
+        let mut stalled_attempt = proxy.withhold_next_commit_response();
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            zinder_postgres::wait_for_runtime_role(&pool),
+        )
+        .await??;
+        assert!(stalled_attempt.try_recv().is_ok());
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
 async fn runtime_refuses_a_schema_owner_after_revoking_create() -> Result<()> {
     check_runtime_database("owner", async |env, db| {
         let schema = &env.schema_name;
@@ -4388,6 +4488,36 @@ async fn runtime_refuses_create_reachable_only_through_set_role() -> Result<()> 
         assert!(row.get::<_, bool>(1));
         runtime_refuses_login(&login, schema).await
     }).await
+}
+
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn runtime_refuses_admin_membership_without_inherit_or_set() -> Result<()> {
+    check_runtime_database("admin_member", async |env, db| {
+        let login = db.login("zinder_reader").await?;
+        let creator = db.login("zinder_reader").await?;
+        let role = creator.username();
+        let member = login.username();
+        let schema = &env.schema_name;
+        db.admin
+            .batch_execute(&format!(
+                "GRANT {role} TO {member} WITH ADMIN TRUE, INHERIT FALSE, SET FALSE;
+             GRANT CREATE ON SCHEMA {schema} TO {role}"
+            ))
+            .await?;
+        let row = db
+            .admin
+            .query_one(
+                "SELECT has_schema_privilege($1::name, $2::text, 'CREATE'),
+                    pg_has_role($1::name, $3::name, 'SET')",
+                &[&member, &schema, &role],
+            )
+            .await?;
+        assert!(!row.get::<_, bool>(0));
+        assert!(!row.get::<_, bool>(1));
+        runtime_refuses_login(&login, schema).await
+    })
+    .await
 }
 
 async fn runtime_refuses_login(url: &url::Url, schema: &str) -> Result<()> {

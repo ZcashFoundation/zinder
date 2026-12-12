@@ -306,19 +306,26 @@ pub async fn migration_status(
 /// role the login can assume, including memberships without inherited privileges.
 pub async fn check_runtime_role(config: PostgresPoolConfig) -> Result<(), PostgresStoreError> {
     let pool = PostgresClientPool::new_async(config).await?;
-    let row = pool
-        .query_typed_opt(
+    let rows = pool
+        .read_typed(
             "checking runtime privileges",
             "SELECT EXISTS (
                  SELECT FROM pg_roles r
                  WHERE (r.rolname IN (session_user, current_user)
                         OR pg_has_role(session_user, r.oid, 'SET'))
                    AND (r.rolcreatedb OR r.rolcreaterole OR r.rolsuper
+                        OR EXISTS (SELECT FROM pg_auth_members m
+                                   WHERE m.member = r.oid AND m.admin_option)
                         OR has_database_privilege(r.oid, current_database(), 'CREATE,TEMP')
                         OR EXISTS (SELECT FROM pg_namespace n
                                    WHERE has_schema_privilege(r.oid, n.oid, 'CREATE'))
+                        OR EXISTS (SELECT FROM pg_database d
+                                   WHERE d.datname = current_database()
+                                     AND pg_has_role(r.oid, d.datdba, 'MEMBER'))
                         OR EXISTS (SELECT FROM pg_namespace n
-                                   WHERE n.oid = to_regnamespace($1)
+                                   WHERE (n.oid = to_regnamespace($1)
+                                          OR (n.nspname NOT IN ('pg_catalog', 'information_schema')
+                                              AND NOT starts_with(n.nspname, 'pg_toast')))
                                      AND pg_has_role(r.oid, n.nspowner, 'MEMBER'))
                         OR EXISTS (SELECT FROM pg_class c
                                    WHERE c.relnamespace = to_regnamespace($1)
@@ -327,12 +334,32 @@ pub async fn check_runtime_role(config: PostgresPoolConfig) -> Result<(), Postgr
             &[(&pool.schema_name(), Type::TEXT)],
         )
         .await?;
-    if row.is_none_or(|row| row.get::<_, bool>(0)) {
+    if rows.first().is_none_or(|row| row.get::<_, bool>(0)) {
         return Err(PostgresStoreError::admission(
-            "runtime role can create objects or assume ownership rights. Remove CREATE, TEMP, role administration, and membership in schema or relation owner roles",
+            "runtime role can create objects or assume ownership rights. Remove CREATE, TEMP, role administration, and membership in database, schema, or relation owner roles",
         ));
     }
     Ok(())
+}
+
+/// Waits for role admission during startup, retrying transient failures.
+///
+/// Drop the future on shutdown to interrupt an in-flight read or retry delay.
+/// One-shot probes can use [`check_runtime_role`] for a single bounded attempt.
+pub async fn wait_for_runtime_role(config: &PostgresPoolConfig) -> Result<(), PostgresStoreError> {
+    loop {
+        match check_runtime_role(config.clone()).await {
+            Err(error) if !error.is_fatal_for_reader() => {
+                tracing::warn!(
+                    target: "zinder::postgres",
+                    %error,
+                    "PostgreSQL role check unavailable, retrying"
+                );
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            }
+            outcome => return outcome,
+        }
+    }
 }
 
 /// Returns whether the migrated schema has a canonical header.
