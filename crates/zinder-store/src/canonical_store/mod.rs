@@ -5,6 +5,7 @@
 //! and no compatibility decoder for earlier Zinder stores.
 
 mod activation_schedule;
+mod admission_timing;
 mod block_load;
 mod block_replay;
 mod builder;

@@ -1,7 +1,0 @@
-kind: added
-body: Native `TransparentAddressUnspentOutputs` and `TransparentAddressesUnspentOutputs` report the creating transaction’s position for script and post-quantum outputs. Check `Capability::TransparentUnspentOutputTxIndex` (`wallet.address.transparent_unspent_output_tx_index_v1`) and read `TransparentUnspentOutput.tx_index_in_block`. Position `Some(0)` means coinbase. A missing position (`None`) leaves coinbase status unknown. Rust struct literals must supply this field. The lightwalletd `GetAddressUtxos` reply is unchanged.
-time: 2026-12-02T01:37:33Z
-custom:
-    Bump: minor
-    PR: "953"
-    Upgrade: compatible

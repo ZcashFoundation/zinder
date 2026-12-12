@@ -1,0 +1,7 @@
+kind: changed
+body: A lightwalletd `GetBlock` for a settled height whose segment files are not open in the reader cache now opens the shielded and supplement readers at the same time and asks the kernel to read ahead the index, slab, and chunk bytes the block needs. A cold read waits for about three dependent disk reads instead of six, which roughly halves its latency on local disks and on disks with a 1 ms read latency. Verification is unchanged. On a cold read the `shielded_reader` and `supplement_reader` phases of `zinder_store_settled_unary_read_phase_duration_seconds` overlap, so the phases can sum to more than the read took.
+time: 2026-12-12T11:36:18.56305917Z
+custom:
+    Bump: patch
+    PR: "1140"
+    Upgrade: compatible

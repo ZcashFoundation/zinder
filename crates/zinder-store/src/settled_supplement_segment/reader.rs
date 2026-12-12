@@ -249,6 +249,12 @@ impl ChunkCache {
         Some(bytes)
     }
 
+    fn contains(&self, reader_id: &Arc<()>, chunk_idx: usize) -> bool {
+        self.entries
+            .iter()
+            .any(|entry| Arc::ptr_eq(&entry.reader_id, reader_id) && entry.chunk_idx == chunk_idx)
+    }
+
     fn insert(&mut self, entry: CachedChunk) {
         if self.get(&entry.reader_id, entry.chunk_idx).is_some() {
             return;
@@ -703,6 +709,45 @@ impl<S: PositionalByteSource> SettledSupplementSegmentReader<S> {
             records.extend(self.read_chunk_rows(step, verified_rows, drop_behind.as_mut())?);
         }
         Ok(records)
+    }
+
+    /// Starts fetching `step`'s compressed chunk unless the shared chunk
+    /// cache already holds it decoded.
+    fn prefetch_chunk(&self, step: &SupplementChunkReadStep) {
+        if !CHUNK_CACHE
+            .lock()
+            .contains(&self.cache_id, step.chunk_idx())
+        {
+            self.source.prefetch(step.compressed_range());
+        }
+    }
+
+    /// Starts fetching the row index slice and compressed chunk that splicing
+    /// `height` for `selection` needs, without waiting for either.
+    ///
+    /// A block that needs no chunk is not spliced, so nothing is fetched for
+    /// it. A height the splice would refuse is ignored here; the splice
+    /// reports it.
+    pub(crate) fn prefetch_splice(
+        &self,
+        height: BlockHeight,
+        selection: CompactBlockSpliceSelection,
+    ) {
+        let Ok(plan) = self.index.plan_splice_range(height, height, selection) else {
+            return;
+        };
+        let mut needed = plan
+            .chunks()
+            .iter()
+            .filter(|step| step.compressed_range().is_some())
+            .peekable();
+        if needed.peek().is_none() {
+            return;
+        }
+        self.source.prefetch(plan.row_index_range());
+        for step in needed {
+            self.prefetch_chunk(step.decode_step());
+        }
     }
 
     fn read_chunk_rows(
