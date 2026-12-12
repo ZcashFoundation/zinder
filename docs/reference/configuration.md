@@ -501,9 +501,10 @@ See [Tree-state densification](../architecture/chain-ingestion.md#tree-state-den
 (`ZINDER_STORAGE__POSTGRES__STATEMENT_TIMEOUT_MS`) defaults to 15,000 ms.
 Explicit PostgreSQL read transactions apply this value with
 `SET LOCAL statement_timeout` at the start of the transaction.
-The startup role check uses this read budget. It sets `search_path` to
-`pg_catalog, pg_temp` for the transaction so the login's search path
-cannot change how PostgreSQL resolves catalog names. A stalled connection
+The startup role check uses this read budget. Role and schema checks
+reference `pg_catalog` directly and set `search_path` to `pg_catalog, pg_temp`
+for the transaction. This keeps the login's search path from changing how
+PostgreSQL resolves operators or migration SQL. A stalled connection
 causes the runtime to retry until PostgreSQL responds or the process shuts down.
 A login with ownership, object creation rights, or data privileges beyond
 its [runtime role](../runbooks/deploying.md#stateless-readers-on-postgresql)
