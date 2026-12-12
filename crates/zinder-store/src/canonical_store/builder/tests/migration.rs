@@ -8,7 +8,7 @@ fn migration_crash_child() -> TestResult {
     let Some(child) = process_crash::crash_child() else {
         return Ok(());
     };
-    let action = if child.crash_point() == "migration.prune_root_synced" {
+    let action = if child.crash_point().starts_with("migration.prune_") {
         RocksDbMigration::Prune
     } else {
         RocksDbMigration::Apply
@@ -186,6 +186,23 @@ fn migration_prune_resumes_without_a_retained_current_file() -> TestResult {
 }
 
 #[test]
+fn migration_prune_does_not_recreate_a_missing_logical_root() -> TestResult {
+    let temp = TempDir::new()?;
+    let root = temp.path().join("canonical");
+    drop(published_loaded_store(&root, BlockHeight::new(3))?);
+    test_migration(&root, RocksDbMigration::Apply)?;
+    let selected = crate::generation::ActiveSet::read(&root)?;
+    std::fs::rename(&root, temp.path().join("moved"))?;
+    assert!(matches!(
+        test_migration(&root, RocksDbMigration::Prune),
+        Err(CanonicalStoreError::PathUnavailable { .. })
+    ));
+    assert!(!root.try_exists()?);
+    assert!(crate::generation::ActiveSet::read(&root)? == selected);
+    Ok(())
+}
+
+#[test]
 fn migration_prune_removes_a_partially_destroyed_sibling_before_forgetting_it() -> TestResult {
     use crate::generation;
     let temp = TempDir::new()?;
@@ -243,6 +260,56 @@ fn migration_prune_keeps_the_retained_id_until_the_preserved_root_is_synced() ->
     );
     assert_eq!(std::fs::read(marker)?, b"independent");
     test_migration(&root, RocksDbMigration::Verify)?;
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn migration_prune_retry_keeps_the_same_symlink_target_across_crashes() -> TestResult {
+    use std::os::unix::fs::{MetadataExt as _, symlink};
+
+    let temp = TempDir::new()?;
+    let root = temp.path().join("canonical");
+    let alias = temp.path().join("alias");
+    drop(published_loaded_store(&root, BlockHeight::new(3))?);
+    symlink(&root, &alias)?;
+    let original = std::fs::File::open(&root)?;
+    test_migration(&alias, RocksDbMigration::Apply)?;
+    let selected = RocksDbCanonicalStore::active_path(&root)?;
+    assert_ne!(selected, root);
+    for point in [
+        "migration.prune_root_synced",
+        "migration.prune_rocksdb_removed",
+    ] {
+        process_crash::run_crash_child(
+            "canonical_store::builder::tests::migration::migration_crash_child",
+            &alias,
+            point,
+        )?;
+        assert!(alias.is_dir(), "dangling symlink at {point}");
+        assert_eq!(alias.metadata()?.ino(), original.metadata()?.ino());
+        if point == "migration.prune_root_synced" {
+            assert!(std::fs::read_dir(&root)?.next().is_none());
+        }
+        let status = test_migration(&alias, RocksDbMigration::Status)?;
+        assert_eq!(status.status, "current");
+        assert_eq!(status.retained_generations, 1);
+        assert_eq!(
+            reopen_migrated_store(&alias)?.bounded_open.db.path(),
+            selected
+        );
+    }
+    assert_eq!(
+        test_migration(&alias, RocksDbMigration::Prune)?.retained_generations,
+        0
+    );
+    assert_eq!(alias.metadata()?.ino(), original.metadata()?.ino());
+    assert!(std::fs::read_dir(&root)?.next().is_none());
+    assert!(!temp.path().join("alias.active").try_exists()?);
+    assert_eq!(
+        reopen_migrated_store(&alias)?.bounded_open.db.path(),
+        selected
+    );
     Ok(())
 }
 
@@ -749,6 +816,8 @@ fn migration_cutover_during_writer_and_reader_admission_reselects_the_locked_sto
 #[cfg(unix)]
 #[test]
 fn migration_named_symlink_follows_cutover_through_verification_and_pruning() -> TestResult {
+    use crate::generation::{self, ActiveSet, Migration, Phase};
+
     let temp = TempDir::new()?;
     let root = temp.path().join("canonical");
     let alias = temp.path().join("alias");
@@ -767,6 +836,24 @@ fn migration_named_symlink_follows_cutover_through_verification_and_pruning() ->
     assert_eq!(
         reopen_migrated_store(&alias)?.bounded_open.db.path(),
         selected
+    );
+
+    let mut set = ActiveSet::read(&root)?;
+    set.migration = Some(Migration {
+        target: generation::new_id(&root)?,
+        version: 3,
+        phase: Phase::Prepare,
+    });
+    set.persist(&root)?;
+    assert!(matches!(
+        RocksDbCanonicalStore::read_ready_summary(&alias),
+        Err(CanonicalStoreError::Header(
+            crate::StoreAdmissionError::MigrationInProgress
+        ))
+    ));
+    assert_eq!(
+        test_migration(&alias, RocksDbMigration::Status)?.status,
+        "in_progress"
     );
     Ok(())
 }
