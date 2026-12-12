@@ -303,7 +303,10 @@ fn migration_links_sealed_segments_and_preserves_rollback() -> TestResult {
     let temp = TempDir::new()?;
     let root = temp.path().join("canonical");
     drop(published_sealed_store(&root)?);
-    test_migration(&root, RocksDbMigration::Apply)?;
+    let alias = temp.path().join("alias");
+    std::os::unix::fs::symlink(&root, &alias)?;
+    RocksDbCanonicalStore::migrate(&alias, Network::ZcashTestnet, RocksDbMigration::Verify)?;
+    test_migration(&alias, RocksDbMigration::Apply)?;
     let target = RocksDbCanonicalStore::active_path(&root)?;
     for (kind, _) in SEGMENT_FORMATS {
         assert_eq!(
@@ -311,6 +314,10 @@ fn migration_links_sealed_segments_and_preserves_rollback() -> TestResult {
             sealed_segment_file(&target, kind)?.metadata()?.ino()
         );
     }
+    test_migration(&alias, RocksDbMigration::Prune)?;
+    assert!(alias.is_symlink());
+    assert!(!root.join("CURRENT").exists());
+    test_migration(&alias, RocksDbMigration::Verify)?;
     Ok(())
 }
 

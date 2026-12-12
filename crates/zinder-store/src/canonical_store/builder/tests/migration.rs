@@ -407,21 +407,72 @@ fn migration_fences_open_secondaries_and_reopens_the_selected_generation() -> Te
 }
 
 #[test]
-fn migration_protects_every_generation_from_secondary_metadata() -> TestResult {
-    use crate::generation;
+fn secondary_creates_a_missing_materializer_parent_only_for_an_existing_primary() -> TestResult {
+    let dir = TempDir::new()?;
+    let root = dir.path().join("canonical");
+    let metadata = dir.path().join("canonical-secondary/materializer");
+    assert!(open_migration_reader(&root, &metadata).is_err());
+    assert!(!dir.path().join("canonical-secondary").exists());
+    drop(published_loaded_store(&root, BlockHeight::new(3))?);
+    open_migration_reader(&root, &metadata)?.try_catch_up()?;
+    assert!(metadata.is_dir());
+    Ok(())
+}
 
-    fn assert_protected(root: &Path, candidate: &Path) -> TestResult {
-        let error = open_migration_reader(root, candidate)
-            .err()
-            .ok_or_else(|| format!("accepted secondary metadata in {}", candidate.display()))?;
-        assert!(
-            matches!(error.downcast_ref::<CanonicalStoreError>(),
+fn assert_protected(root: &Path, candidate: &Path) -> TestResult {
+    let error = open_migration_reader(root, candidate)
+        .err()
+        .ok_or_else(|| format!("accepted secondary metadata in {}", candidate.display()))?;
+    assert!(
+        matches!(error.downcast_ref::<CanonicalStoreError>(),
                 Some(CanonicalStoreError::AdmissionRefused { reason, .. })
                     if reason.contains("secondary metadata path")),
-            "{error}"
-        );
-        Ok(())
+        "{error}"
+    );
+    Ok(())
+}
+
+#[test]
+fn migration_keeps_secondary_metadata_outside_prunable_subtrees() -> TestResult {
+    use crate::generation;
+
+    let dir = TempDir::new()?;
+    let root = dir.path().join("canonical");
+    let id = generation::new_id(&root)?;
+    let sibling = generation::path(&root, id)?;
+    drop(published_loaded_store(&sibling, BlockHeight::new(3))?);
+    std::fs::create_dir(&root)?;
+    generation::ActiveSet::default().publish(&root, id)?;
+    let metadata = dir.path().join("reader");
+    let mut reader = open_migration_reader(&root, &metadata)?;
+    assert_protected(&root, &sibling.join("reader"))?;
+    test_migration(&root, RocksDbMigration::Apply)?;
+    assert!(matches!(
+        reader.try_catch_up(),
+        Err(CanonicalStoreError::GenerationChanged)
+    ));
+    reader.try_catch_up()?;
+    assert_protected(&root, &sibling.join("nested/reader"))?;
+    assert!(!sibling.join("nested").exists());
+    #[cfg(unix)]
+    {
+        let nested = sibling.join("child");
+        std::fs::create_dir(&nested)?;
+        let alias = dir.path().join("alias");
+        std::os::unix::fs::symlink(&nested, &alias)?;
+        assert_protected(&root, &alias.join("reader"))?;
+        assert!(!nested.join("reader").exists());
     }
+    test_migration(&root, RocksDbMigration::Prune)?;
+    assert!(!sibling.exists());
+    assert!(metadata.is_dir());
+    reader.try_catch_up()?;
+    Ok(())
+}
+
+#[test]
+fn migration_protects_every_generation_from_secondary_metadata() -> TestResult {
+    use crate::generation;
 
     let temp = TempDir::new()?;
     let root = temp.path().join("canonical");
@@ -457,6 +508,7 @@ fn migration_protects_every_generation_from_secondary_metadata() -> TestResult {
     assert!(std::fs::read_dir(&root)?.next().is_none());
     std::fs::remove_dir_all(&retired)?;
     assert_protected(&root, &retired)?;
+    assert_protected(&root, &retired.join("missing/reader"))?;
     assert!(!retired.try_exists()?);
     open_migration_reader(&root, &temp.path().join("reader"))?.try_catch_up()?;
     Ok(())
