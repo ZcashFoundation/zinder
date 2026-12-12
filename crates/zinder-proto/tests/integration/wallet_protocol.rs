@@ -1118,15 +1118,75 @@ fn transparent_unspent_outputs_chunk_item_round_trips_through_prost() -> eyre::R
                 value_zat: 5000,
                 block_height: 41,
                 block_hash: "44".repeat(32),
+                tx_index_in_block: Some(3),
             },
         )),
     };
     let decoded = round_trip(&item)?;
-    assert!(matches!(
-        decoded.body,
-        Some(wallet::transparent_unspent_outputs_chunk::Body::Item(output))
-            if output.value_zat == 5000 && output.block_height == 41
-    ));
+    assert_eq!(decoded, item);
+    Ok(())
+}
+
+/// Revision 19 adds `tx_index_in_block` with explicit presence.
+///
+/// A coinbase position 0 survives the round trip as `Some(0)`, and an output
+/// from a server that predates the field decodes as `None`, not as a coinbase.
+#[test]
+fn transparent_unspent_output_tx_index_in_block_keeps_presence() -> eyre::Result<()> {
+    let output = |tx_index_in_block| wallet::TransparentUnspentOutput {
+        lock_hash: vec![0xAB; 32],
+        lock: Some(wallet::transparent_unspent_output::Lock::ScriptPubKey(
+            vec![0x76, 0xa9],
+        )),
+        outpoint: Some(wallet::OutPoint {
+            transaction_id: "33".repeat(32),
+            output_index: 0,
+        }),
+        value_zat: 625_000_000,
+        block_height: 41,
+        block_hash: "44".repeat(32),
+        tx_index_in_block,
+    };
+    for tx_index_in_block in [Some(0), Some(7), None] {
+        let decoded = round_trip(&output(tx_index_in_block))?;
+        assert_eq!(decoded.tx_index_in_block, tx_index_in_block);
+    }
+
+    let coinbase = output(Some(0)).encode_to_vec();
+    let absent = output(None).encode_to_vec();
+    assert_eq!(
+        coinbase.len(),
+        absent.len() + 2,
+        "an explicit position 0 is encoded as field 8, not dropped as a default"
+    );
+    assert_eq!(zinder_proto::CONTRACT_REVISION, 19);
+    Ok(())
+}
+
+/// The shared lock codec carries `tx_index_in_block` for script and
+/// post-quantum outputs alike, and keeps an absent position absent.
+#[test]
+fn transparent_unspent_output_codec_carries_tx_index_in_block_for_every_lock() -> eyre::Result<()> {
+    for lock in [
+        TransparentLock::script(vec![0x76, 0xa9]),
+        TransparentLock::PostQuantum {
+            format: 0,
+            scheme: 1,
+            commitment: [0x5c; 32],
+        },
+    ] {
+        for tx_index_in_block in [Some(0), Some(7), None] {
+            let output = TransparentUnspentOutput {
+                tx_index_in_block,
+                ..unspent_output_with_lock(lock.clone())
+            };
+            let message = round_trip(&transparent_unspent_output_message(&output))?;
+            assert_eq!(message.tx_index_in_block, tx_index_in_block);
+            let decoded = transparent_unspent_output_from_message(message)?;
+            assert_eq!(decoded.tx_index_in_block, tx_index_in_block);
+            assert_eq!(decoded, output);
+        }
+    }
     Ok(())
 }
 

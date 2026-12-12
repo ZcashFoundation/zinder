@@ -496,7 +496,7 @@ async fn spawn_binary_ingest_control(
     tokio::spawn(async move {
         while let Some(command) = commands.recv().await {
             if let CanonicalControlCommand::WriterStatus { reply } = command {
-                let _ = reply.send(Ok(status.clone()));
+                let _ = reply.seal().send(Ok(status.clone()));
             }
         }
     });

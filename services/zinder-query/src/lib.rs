@@ -110,7 +110,7 @@ pub use tree_state_replay_limit::{
     MAX_TREE_STATE_REPLAY_WAIT, MAX_TREE_STATE_REPLAY_WAITERS_PER_SLOT, ServedTreeStateHex,
 };
 pub use wallet_serving_pair::{
-    EpochPinRetention, WalletServingAdmissionError, WalletServingPairSlot,
+    ChainEpochHold, EpochPinRetention, WalletServingAdmissionError, WalletServingPairSlot,
     WalletServingPairUpdateError, WalletServingPairUpdater, WalletServingReadPair,
 };
 pub use wallet_serving_pair_publisher::{
@@ -211,6 +211,24 @@ pub trait WalletQueryApi: Send + Sync + 'static {
         &self,
         at_epoch_id: Option<ChainEpochId>,
     ) -> Result<VisibleTipBlock, QueryError>;
+
+    /// Reads the visible-tip block for a request that reads again by its
+    /// epoch, and holds that epoch for the request.
+    ///
+    /// A query whose pair slot has request-scoped retention
+    /// ([`EpochPinRetention::request_scoped`]) keeps a replaced epoch
+    /// readable for pins only while a hold on it lives, within the retention
+    /// window, so the request keeps the hold until its last pinned read
+    /// ends. Elsewhere the hold is empty. The default reads
+    /// [`Self::visible_tip_block`] unpinned and returns an empty hold.
+    async fn hold_visible_tip_block(
+        &self,
+    ) -> Result<(VisibleTipBlock, ChainEpochHold), QueryError> {
+        Ok((
+            self.visible_tip_block(None).await?,
+            ChainEpochHold::default(),
+        ))
+    }
 
     /// Reads the visible tip and its block time for one single-shot answer,
     /// such as a latest-block or server-info response.

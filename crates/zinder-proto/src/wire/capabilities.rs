@@ -159,6 +159,16 @@ pub const WALLET_EVENTS_MEMPOOL_V1: &str = "wallet.events.mempool_v1";
 /// Capability advertised for `WalletQuery.TransparentAddressUnspentOutputs`.
 pub const WALLET_ADDRESS_TRANSPARENT_UNSPENT_OUTPUTS_V1: &str =
     "wallet.address.transparent_unspent_outputs_v1";
+/// `tx_index_in_block` on every `TransparentUnspentOutput` that
+/// `WalletQuery.TransparentAddressUnspentOutputs` and
+/// `WalletQuery.TransparentAddressesUnspentOutputs` stream.
+///
+/// The field names the position of the creating
+/// transaction inside its block, the same position
+/// `TransparentAddressTxIdsInRange` reports for it, so position 0 marks a
+/// coinbase output. A server without this capability leaves the field absent.
+pub const WALLET_ADDRESS_TRANSPARENT_UNSPENT_OUTPUT_TX_INDEX_V1: &str =
+    "wallet.address.transparent_unspent_output_tx_index_v1";
 /// Capability advertised for `WalletQuery.TransparentAddressTxIdsInRange`.
 ///
 /// The read is ascending only. Address text may name a script address or a
@@ -924,6 +934,12 @@ pub const CAPABILITIES: &[CapabilitySpec] = &[
         WALLET_ADDRESS_TRANSPARENT_UNSPENT_OUTPUTS_V1,
         CapabilitySurface::Wallet,
         Some("zinder.v1.wallet.WalletQuery.TransparentAddressUnspentOutputs"),
+        AdvertisePolicy::AlwaysOn,
+    ),
+    CapabilitySpec::new(
+        WALLET_ADDRESS_TRANSPARENT_UNSPENT_OUTPUT_TX_INDEX_V1,
+        CapabilitySurface::Wallet,
+        None,
         AdvertisePolicy::AlwaysOn,
     ),
     CapabilitySpec::new(

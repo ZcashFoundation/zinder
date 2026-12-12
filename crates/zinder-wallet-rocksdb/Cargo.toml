@@ -25,6 +25,7 @@ zinder-wallet-projection.workspace = true
 
 [dev-dependencies]
 hex.workspace = true
+metrics-exporter-prometheus.workspace = true
 prost.workspace = true
 tempfile.workspace = true
 zinder-proto.workspace = true

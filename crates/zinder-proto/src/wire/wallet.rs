@@ -725,10 +725,14 @@ pub fn transparent_unspent_output_message(
         value_zat: output.value_zat,
         block_height: output.block_height.value(),
         block_hash: encode_rpc_block_hash_hex(output.block_hash),
+        tx_index_in_block: output.tx_index_in_block,
     }
 }
 
 /// Decodes one native `TransparentUnspentOutput`.
+///
+/// `tx_index_in_block` keeps its presence for script and post-quantum outputs
+/// alike: an absent field decodes to `None`, never to position 0.
 ///
 /// # Errors
 ///
@@ -775,16 +779,19 @@ pub fn transparent_unspent_output_from_message(
         .ok_or(WalletWireDecodeError::MissingField {
             field: "transparent_unspent_output.outpoint",
         })?;
-    Ok(TransparentUnspentOutput::with_lock(
-        lock,
-        outpoint_from_message(
-            "transparent_unspent_output.outpoint.transaction_id",
-            outpoint,
-        )?,
-        message.value_zat,
-        BlockHeight::new(message.block_height),
-        decode_block_hash("transparent_unspent_output.block_hash", &message.block_hash)?,
-    ))
+    Ok(TransparentUnspentOutput {
+        tx_index_in_block: message.tx_index_in_block,
+        ..TransparentUnspentOutput::with_lock(
+            lock,
+            outpoint_from_message(
+                "transparent_unspent_output.outpoint.transaction_id",
+                outpoint,
+            )?,
+            message.value_zat,
+            BlockHeight::new(message.block_height),
+            decode_block_hash("transparent_unspent_output.block_hash", &message.block_hash)?,
+        )
+    })
 }
 
 /// Encodes one outpoint and its spend status as a native

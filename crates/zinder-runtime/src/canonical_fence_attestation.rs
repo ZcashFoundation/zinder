@@ -190,6 +190,18 @@ pub trait CanonicalFenceProbe {
         true
     }
 
+    /// Returns whether `error`, returned by [`Self::writer_status`], only
+    /// says the writer cannot take the read yet, such as a writer whose
+    /// command queue is full while it still admits its store.
+    ///
+    /// Convergence retries such a round with the same backoff as fence lag,
+    /// until the deadline or attempt bound, instead of failing. A writer that
+    /// stays busy therefore ends the attempt like a writer that does not
+    /// answer. The default treats every error as a failure.
+    fn writer_busy(&self, _error: &Self::Error) -> bool {
+        false
+    }
+
     /// Observes each writer status convergence reads that names a fence on
     /// the probe's network, before convergence compares that fence with the
     /// secondary's or retries.
@@ -284,17 +296,27 @@ where
             .catch_up()
             .await
             .map_err(CanonicalFenceConvergenceError::Probe)?;
-        if let Some(local) = local {
-            let status = tokio::select! {
-                biased;
-                () = cancel.cancelled() => return Ok(CanonicalFenceConvergence::Cancelled),
-                () = tokio::time::sleep_until(deadline) => {
-                    return Err(CanonicalFenceConvergenceError::DidNotConverge);
+        let read = match local {
+            Some(local) => {
+                let status = tokio::select! {
+                    biased;
+                    () = cancel.cancelled() => return Ok(CanonicalFenceConvergence::Cancelled),
+                    () = tokio::time::sleep_until(deadline) => {
+                        return Err(CanonicalFenceConvergenceError::DidNotConverge);
+                    }
+                    status = probe.writer_status() => status,
+                };
+                match status {
+                    Ok(status) => Some((local, status)),
+                    // A busy writer answers nothing about its fence, so the
+                    // round is retried like one whose secondary is behind.
+                    Err(error) if probe.writer_busy(&error) => None,
+                    Err(error) => return Err(CanonicalFenceConvergenceError::Probe(error)),
                 }
-                status = probe.writer_status() => {
-                    status.map_err(CanonicalFenceConvergenceError::Probe)?
-                }
-            };
+            }
+            None => None,
+        };
+        if let Some((local, status)) = read {
             let relation = classify_canonical_writer_fence(&status, network, &local);
             if !matches!(
                 relation,
@@ -1058,6 +1080,114 @@ mod tests {
             outcome,
             Ok(Err(CanonicalFenceConvergenceError::DidNotConverge))
         ));
+    }
+
+    /// Probe whose writer reports itself busy for `busy_reads` status reads,
+    /// then attests the probe's fence.
+    struct BusyWriterProbe {
+        busy_reads: u32,
+        status_reads: u32,
+        /// Whether the probe types a busy refusal as busy.
+        recognizes_busy: bool,
+    }
+
+    #[derive(Debug, Eq, PartialEq)]
+    enum BusyProbeError {
+        Busy,
+    }
+
+    impl CanonicalFenceProbe for BusyWriterProbe {
+        type Error = BusyProbeError;
+
+        fn catch_up(
+            &mut self,
+        ) -> impl Future<Output = Result<Option<CanonicalWriterFence>, BusyProbeError>> {
+            std::future::ready(Ok(Some(fence(5, 1))))
+        }
+
+        fn writer_status(
+            &mut self,
+        ) -> impl Future<Output = Result<CanonicalWriterStatusResponse, BusyProbeError>> {
+            self.status_reads += 1;
+            std::future::ready(if self.status_reads <= self.busy_reads {
+                Err(BusyProbeError::Busy)
+            } else {
+                Ok(status(fence(5, 1)))
+            })
+        }
+
+        fn writer_busy(&self, error: &BusyProbeError) -> bool {
+            self.recognizes_busy && *error == BusyProbeError::Busy
+        }
+    }
+
+    #[tokio::test]
+    async fn a_busy_writer_is_retried_until_it_attests_the_fence() {
+        let mut probe = BusyWriterProbe {
+            busy_reads: 100,
+            status_reads: 0,
+            recognizes_busy: true,
+        };
+
+        let outcome = converge_on_canonical_writer_fence(
+            &mut probe,
+            NETWORK,
+            fast_policy(Duration::from_secs(30)),
+            &CancellationToken::new(),
+        )
+        .await;
+
+        assert!(matches!(
+            outcome,
+            Ok(CanonicalFenceConvergence::Converged(_))
+        ));
+        assert_eq!(probe.status_reads, 101);
+    }
+
+    #[tokio::test]
+    async fn a_writer_busy_past_the_deadline_does_not_converge_instead_of_failing() {
+        let mut probe = BusyWriterProbe {
+            busy_reads: u32::MAX,
+            status_reads: 0,
+            recognizes_busy: true,
+        };
+
+        let outcome = converge_on_canonical_writer_fence(
+            &mut probe,
+            NETWORK,
+            fast_policy(Duration::from_millis(30)),
+            &CancellationToken::new(),
+        )
+        .await;
+
+        assert!(matches!(
+            outcome,
+            Err(CanonicalFenceConvergenceError::DidNotConverge)
+        ));
+        assert!(probe.status_reads > 1);
+    }
+
+    #[tokio::test]
+    async fn a_busy_refusal_the_probe_does_not_recognize_still_fails() {
+        let mut probe = BusyWriterProbe {
+            busy_reads: 1,
+            status_reads: 0,
+            recognizes_busy: false,
+        };
+
+        let outcome = converge_on_canonical_writer_fence(
+            &mut probe,
+            NETWORK,
+            fast_policy(Duration::from_secs(30)),
+            &CancellationToken::new(),
+        )
+        .await;
+
+        assert!(matches!(
+            outcome,
+            Err(CanonicalFenceConvergenceError::Probe(BusyProbeError::Busy))
+        ));
+        assert_eq!(probe.status_reads, 1);
     }
 
     #[tokio::test]

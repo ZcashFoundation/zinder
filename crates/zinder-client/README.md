@@ -67,15 +67,31 @@ the block to apply, the `CompactBlockSyncCheckpoint` to save with it, and the
 opening chain epoch. Pass `None` as the checkpoint on the first call. On later
 calls, keep the original start height and pass the checkpoint saved with the
 last applied block. The SDK does not store checkpoints, so your wallet saves
-them. Commit all checkpoint fields and their wallet changes in one
-transaction. If applying changes and saving the checkpoint happen separately,
-restore the durable checkpoint's wallet state before resuming. A reorg can
-give a redelivered height a different hash.
+them. The checkpoint is an opaque, versioned token of at most
+`CompactBlockSyncCheckpoint::MAX_ENCODED_LEN` bytes: commit
+`checkpoint.to_bytes()` and its wallet changes in one transaction, and restore
+it with `CompactBlockSyncCheckpoint::from_bytes`. If applying changes and
+saving the checkpoint happen separately, restore the durable checkpoint's
+wallet state before resuming. A reorg can give a redelivered height a
+different hash.
+
+Discard checkpoints saved before the token format and restart from a trusted
+wallet state. You can resume with the same token on another replica of the
+same network. The checksum detects corruption but does not authenticate the
+token. Restore tokens only from trusted storage.
+
+`from_bytes` rejects a truncated or corrupt token and one with an unsupported
+version, and the sync rejects a checkpoint from another network or range start
+before it reads anything. Each is an `InvalidRequest` that changes nothing, so
+keep the wallet state and restore a trusted token or starting state.
 
 The SDK refreshes expired pins and retryable interruptions. It verifies the last
 applied hash against the new epoch before continuing. If the block was displaced,
-roll back to the checkpoint in `CompactBlockSyncRewindRequired`. The SDK can
-verify a saved parent, an applied settlement anchor, or the block immediately
+roll back to the checkpoint in `CompactBlockSyncRewindRequired`. The checkpoint
+records up to 32 applied block hashes at exponentially spaced heights, so the
+SDK rewinds to the highest recorded locator block still on the chain, even
+after a restart, rather than to the settlement anchor. Without a surviving recorded
+block, it verifies the applied settlement anchor or the block immediately
 before the range. If the error carries no checkpoint, establish a trusted
 starting state before opening another range. The method's example rolls back
 and retries a verified rewind once before surfacing a repeated error.

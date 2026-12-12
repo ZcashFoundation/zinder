@@ -40,6 +40,10 @@ the release claiming precision it does not have for native libraries.
    under `systemd/`.
    `deploy/release-images.json` lists the single OCI image (`zinder`).
    Benchmark (`zinder-bench`) and code-generation binaries are excluded.
+   For 1.x, the same executable carries `zinder migrate` and all adjacent
+   steps required by [ADR-0004](0004-storage-and-deployment-topologies.md)
+   decision 9. The [upgrade class](../../.changes/README.md#upgrade-classes)
+   in the release notes tells operators which action the release requires.
 3. **Builds are deterministic and proven by reproduction.** The build pins
    the toolchain, the source date, file order, ownership, modes, and
    compression, and fixes build settings that would otherwise depend on the
@@ -138,6 +142,9 @@ The release procedure and how operators verify a download are in
 
 ## Evidence
 
+- Decision 2 is a judgment. Bundling each step keeps the migration code
+  and target schema under the same release signature. A supported upgrade
+  that needs a separately installed converter reopens this choice.
 - Decision 10: Judgment. The versioned wire contract gives wrappers a shared
   compatibility baseline. Waiting for `sync_compact_blocks` gives them a
   common recovery contract. Reopen if a committed consumer demonstrates a
@@ -210,6 +217,8 @@ The release procedure and how operators verify a download are in
   consumers install packaged artifacts without compiling Rust.
 
 ## Revision history
+
+- 2026-12-12. Decision 2 binds 1.x migrations and upgrade classes to the released binary.
 
 - 2026-12-01. Extended decision 12 so `edge-images` also supports manual dispatches from non-`main` branches under isolated `exp-branch-<slug>-<ref-hash>` and `exp-sha-<ref-hash>-<commit>` tags (plus optional `zinder-bench` when `include_bench=true`).
 - 2026-11-29. Decision 12 adds on-demand `edge` images from `main` for pre-release validation, and decision 6 scopes the approval gate to release publication.
