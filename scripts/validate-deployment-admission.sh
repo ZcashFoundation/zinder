@@ -12,6 +12,7 @@ Usage:
   validate-deployment-admission.sh --prometheus-config PATH
   validate-deployment-admission.sh --kubernetes-manifest PATH
   validate-deployment-admission.sh --native-index-unit PATH
+  validate-deployment-admission.sh --personal-compose-contract RESOLVED_COMPOSE_JSON
   validate-deployment-admission.sh --compose-contract RESOLVED_COMPOSE_JSON
 
 CLASS is one of production, canary, or diagnostic.
@@ -33,6 +34,19 @@ release_inputs_explicit=false
 prometheus_config=""
 kubernetes_manifest=""
 compose_contract=""
+
+if [[ "${1:-}" == --personal-compose-contract ]]; then
+  [[ $# -eq 2 ]] || usage
+  if ! jq -e '
+    .services.zinder.environment.ZINDER_NETWORK__NAME as $network
+    | ($network | type == "string" and length > 0)
+      and .services["zinder-migrate"].environment.ZINDER_NETWORK__NAME == $network
+  ' "$2" >/dev/null; then
+    echo "release admission rejected: the personal migration must use the writer network" >&2
+    exit 1
+  fi
+  exit 0
+fi
 
 if [[ "${1:-}" == --native-index-unit ]]; then
   [[ $# -eq 2 ]] || usage

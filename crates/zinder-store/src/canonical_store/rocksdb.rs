@@ -213,11 +213,12 @@ pub(super) const DISPLACED_BLOCK_FACTS_COLUMN_FAMILY: &str = "displaced_block_fa
 #[derive(Clone, Copy)]
 pub(super) enum CheckpointVerification {
     Publication,
-    FullReplay,
+    FullReplay { reader_schema: u16 },
 }
 
 #[derive(Clone)]
 pub(super) struct CanonicalStoreAdmissionExpectation {
+    reader_schema: u16,
     network: Network,
     activations: ActivationAdmission,
     allow_schedule_update: bool,
@@ -260,6 +261,7 @@ impl CanonicalStoreAdmissionExpectation {
         reorg_policy: super::CanonicalReorgPolicy,
     ) -> Self {
         Self {
+            reader_schema: super::CANONICAL_HEADER.schema_version,
             network: activations.network(),
             activations: ActivationAdmission::NodeObserved(activations.clone()),
             allow_schedule_update: false,
@@ -276,6 +278,7 @@ impl CanonicalStoreAdmissionExpectation {
         reorg_policy: super::CanonicalReorgPolicy,
     ) -> Self {
         Self {
+            reader_schema: super::CANONICAL_HEADER.schema_version,
             network,
             activations: ActivationAdmission::WriterAdmitted,
             allow_schedule_update: false,
@@ -291,6 +294,7 @@ impl CanonicalStoreAdmissionExpectation {
         effective_reorg_policy: super::CanonicalReorgPolicy,
     ) -> Self {
         Self {
+            reader_schema: super::CANONICAL_HEADER.schema_version,
             network: build_plan.network(),
             activations: ActivationAdmission::ConstructionBaseline(
                 build_plan.network_upgrade_activations_fingerprint(),
@@ -904,11 +908,14 @@ impl RocksDbCanonicalStore {
     ) -> Result<CanonicalOwnerCheckpointEvidence, CanonicalStoreError> {
         let budget = RocksDbResourceBudget::read_only_probe_defaults();
         let opened = open_canonical_admission_probe(target, budget)?;
-        let expectation = CanonicalStoreAdmissionExpectation::adopting_writer_schedule(
+        let mut expectation = CanonicalStoreAdmissionExpectation::adopting_writer_schedule(
             network,
             StoredDataAdmission::Exact(retention),
             reorg_policy,
         );
+        if let CheckpointVerification::FullReplay { reader_schema } = verification {
+            expectation.reader_schema = reader_schema;
+        }
         let (database_identity, control, manifest_details) =
             admit_open_store(target, &opened.db, &expectation)?;
         let (CanonicalStoreBuildState::Ready(ready_evidence), Some(manifest_details)) =
@@ -929,7 +936,7 @@ impl RocksDbCanonicalStore {
             sealed_segments: Some(&sealed_segments),
         };
         validate_ready_publication(ctx, &control.build_plan, reorg_policy, &ready_evidence)?;
-        if matches!(verification, CheckpointVerification::FullReplay) {
+        if matches!(verification, CheckpointVerification::FullReplay { .. }) {
             // Exhaustion checks the recomputed count, tip, and sequence digest against READY.
             CanonicalReplayScan::new(ctx, &ready_evidence)?.try_for_each(|row| row.map(drop))?;
         }
@@ -1519,8 +1526,35 @@ fn validate_stored_data(
     Ok(())
 }
 
+pub(super) fn validate_store_network(
+    path: &Path,
+    persisted: Network,
+    expected: Network,
+) -> Result<(), CanonicalStoreError> {
+    if persisted != expected {
+        return Err(CanonicalStoreError::admission(
+            path,
+            format!(
+                "persisted network {persisted:?} does not equal requested network {expected:?}"
+            ),
+        ));
+    }
+    Ok(())
+}
+
 pub(super) fn admit_header(db: &DB) -> Result<u16, CanonicalStoreError> {
-    super::CANONICAL_HEADER.admit_rocksdb(db, |source| CanonicalStoreError::RocksDbOperation {
+    admit_header_for_schema(db, super::CANONICAL_HEADER.schema_version)
+}
+
+pub(super) fn admit_header_for_schema(
+    db: &DB,
+    schema_version: u16,
+) -> Result<u16, CanonicalStoreError> {
+    crate::StoreHeader {
+        schema_version,
+        ..super::CANONICAL_HEADER
+    }
+    .admit_rocksdb(db, |source| CanonicalStoreError::RocksDbOperation {
         operation: "read canonical header",
         source,
     })
@@ -1535,7 +1569,7 @@ pub(super) fn validate_open_store_control(
     path: &Path,
     expectation: &CanonicalStoreAdmissionExpectation,
 ) -> Result<DecodedStoreControl, CanonicalStoreError> {
-    let schema = admit_header(db)?;
+    let schema = admit_header_for_schema(db, expectation.reader_schema)?;
     validate_exact_column_families(path, &mut db.cf_names())?;
     let mut control = None;
     let mut schedule_keys = Vec::new();
@@ -1567,15 +1601,7 @@ pub(super) fn validate_open_store_control(
     if let CanonicalStoreBuildState::Ready(ref mut ready) = persisted.build_state {
         ready.schema_version = schema;
     }
-    if persisted.network != expectation.network {
-        return Err(CanonicalStoreError::admission(
-            path,
-            format!(
-                "persisted network {:?} does not equal requested network {:?}",
-                persisted.network, expectation.network
-            ),
-        ));
-    }
+    validate_store_network(path, persisted.network, expectation.network)?;
     let persisted_activations_fingerprint = persisted
         .build_plan
         .network_upgrade_activations_fingerprint();

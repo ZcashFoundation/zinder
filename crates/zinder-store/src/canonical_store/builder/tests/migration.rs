@@ -107,7 +107,7 @@ fn migration_refuses_missing_replay_below_the_settled_checkpoint() -> TestResult
     drop(family);
     drop(store);
     assert!(matches!(
-        test_migration(&root, RocksDbMigration::Verify),
+        RocksDbCanonicalStore::migrate(&root, Network::ZcashTestnet, RocksDbMigration::Verify),
         Err(CanonicalStoreError::MissingLiveTailReplay { height: missing }) if missing == height
     ));
     assert!(matches!(
@@ -143,5 +143,102 @@ fn migration_prune_resumes_without_a_retained_current_file() -> TestResult {
     assert_eq!(std::fs::read(&independent)?, b"preserve");
     assert!(std::fs::read_dir(&root)?.all(|entry| entry.is_ok_and(|entry| entry.path() == view)));
     test_migration(&root, RocksDbMigration::Verify)?;
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn migration_keeps_the_original_when_a_sibling_fails_resumed_verification() -> TestResult {
+    use crate::{RocksDbOpenRole, generation, open_bounded_rocksdb};
+    let temp = TempDir::new()?;
+    let root = temp.path().join("canonical");
+    let before = published_loaded_store(&root, BlockHeight::new(3))?.ready_evidence();
+    process_crash::run_crash_child(
+        "canonical_store::builder::tests::migration::migration_crash_child",
+        &root,
+        "migration.verify",
+    )?;
+    let set = generation::ActiveSet::read(&root)?;
+    let pending = set.migration.ok_or("no pending generation")?;
+    let target = generation::path(&root, pending.target)?;
+    let sibling = open_bounded_rocksdb(
+        RocksDbOpenRole::ExistingPrimary { path: &target },
+        RocksDbResourceBudget::for_local_tests(),
+        crate::canonical_store::rocksdb::canonical_column_family_descriptors,
+    )?;
+    sibling.db.delete(STORE_CONTROL_KEY)?;
+    drop(sibling);
+    assert!(matches!(
+        test_migration(&root, RocksDbMigration::Apply),
+        Err(CanonicalStoreError::AdmissionRefused { .. })
+    ));
+    assert!(generation::ActiveSet::read(&root)? == set);
+    test_migration(&root, RocksDbMigration::Abort)?;
+    assert!(!target.exists());
+    assert_eq!(RocksDbCanonicalStore::active_path(&root)?, root);
+    RocksDbCanonicalStore::migrate(&root, Network::ZcashTestnet, RocksDbMigration::Verify)?;
+    let original = RocksDbCanonicalStore::open_ready(
+        &root,
+        &crate::canonical_store::test_network_upgrade_activations(Network::ZcashTestnet)?,
+        RawBlobRetention::None,
+        CanonicalReorgPolicy::new(100)?,
+        RocksDbResourceBudget::for_local_tests(),
+    )?;
+    assert_eq!(original.ready_evidence(), before);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn migration_floor_crash_child() -> TestResult {
+    let Some(child) = process_crash::crash_child() else {
+        return Ok(());
+    };
+    crate::canonical_store::migration::test_migration_raising_floor(
+        child.store_path(),
+        RocksDbMigration::Apply,
+    )?;
+    Err("expected the migration to abort the process".into())
+}
+
+#[cfg(unix)]
+#[test]
+fn migration_resumes_after_the_batch_that_raises_the_floor_and_clears_the_cursor() -> TestResult {
+    use crate::canonical_store::migration::test_migration_raising_floor;
+    use crate::generation;
+    let temp = TempDir::new()?;
+    let root = temp.path().join("canonical");
+    drop(published_loaded_store(&root, BlockHeight::new(3))?);
+    process_crash::run_crash_child(
+        "canonical_store::builder::tests::migration::migration_floor_crash_child",
+        &root,
+        "migration.step_complete",
+    )?;
+    let set = generation::ActiveSet::read(&root)?;
+    let target = generation::path(&root, set.migration.ok_or("missing migration")?.target)?;
+    let probe = crate::canonical_store::rocksdb::open_canonical_admission_probe(
+        &target,
+        RocksDbResourceBudget::for_local_tests(),
+    )?;
+    assert!(probe.db.get(crate::MIGRATION_JOURNAL_KEY)?.is_none());
+    let stored = crate::canonical_store::CANONICAL_HEADER.decode(
+        &probe
+            .db
+            .get(crate::STORE_HEADER_KEY)?
+            .ok_or("missing sibling header")?,
+    )?;
+    assert_eq!((stored.schema_version, stored.compat_floor), (2, 2));
+    drop(probe);
+
+    test_migration_raising_floor(&root, RocksDbMigration::Apply)?;
+    let verified = test_migration_raising_floor(&root, RocksDbMigration::Verify)?;
+    assert_eq!(verified.schema_version, Some(2));
+    assert_eq!(verified.retained_generations, 1);
+    assert!(matches!(
+        RocksDbCanonicalStore::read_ready_summary(&root),
+        Err(CanonicalStoreError::Header(
+            crate::StoreAdmissionError::StoreNewerThanBinary
+        ))
+    ));
     Ok(())
 }

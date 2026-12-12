@@ -1438,7 +1438,8 @@ fn migrate_leaves_a_fresh_rocksdb_directory_to_the_writer() -> eyre::Result<()> 
     let dir = TempDir::new()?;
     for action in ["plan", "apply", "apply", "abort", "prune", "status"] {
         let mut cmd = zinder_command(&["migrate", action, "--data-dir"]);
-        cmd.arg(dir.path());
+        cmd.arg(dir.path())
+            .env("ZINDER_NETWORK__NAME", "zcash-regtest");
         if action == "status" {
             cmd.arg("--json");
         }
@@ -1472,6 +1473,7 @@ fn migrate_status_reports_rocksdb_admission_refusals_as_json() -> eyre::Result<(
     store.db.put(b"store_control", b"legacy")?;
     drop(store);
     let output = zinder_command(&["migrate", "status", "--json", "--data-dir"])
+        .env("ZINDER_NETWORK__NAME", "zcash-regtest")
         .arg(dir.path())
         .output()?;
     assert!(!output.status.success());
@@ -1497,6 +1499,7 @@ fn migrate_status_reports_unreadable_active_generations_as_json() -> eyre::Resul
         pointer.push(".active");
         std::fs::write(&pointer, contents)?;
         let output = zinder_command(&["migrate", "status", "--json", "--data-dir"])
+            .env("ZINDER_NETWORK__NAME", "zcash-regtest")
             .arg(dir.path())
             .output()?;
         assert!(!output.status.success());
@@ -1507,5 +1510,48 @@ fn migrate_status_reports_unreadable_active_generations_as_json() -> eyre::Resul
         assert!(status["schema_version"].is_null());
         assert_eq!(std::fs::read_to_string(&pointer)?, contents);
     }
+    Ok(())
+}
+
+#[test]
+fn migrate_refuses_a_different_network_before_pruning_rollback_data() -> eyre::Result<()> {
+    use zinder_core::Network;
+    use zinder_testkit::{
+        CanonicalBaseline, CanonicalWriterFixture, ChainFixture, sample_regtest_upgrade_activations,
+    };
+    let chain = ChainFixture::new(Network::ZcashRegtest).extend_blocks(3);
+    let mut store = CanonicalWriterFixture::publish(
+        &CanonicalBaseline::new(&chain),
+        &sample_regtest_upgrade_activations(),
+    )?;
+    drop(store.take_canonical_primary()?);
+    let root = store.canonical_primary_path();
+    let pointer = root.with_file_name("canonical-primary.active");
+    let retained = root.with_file_name("canonical-primary.generation-0000000000000001");
+    std::fs::create_dir(&retained)?;
+    let rollback = retained.join(zinder_store::SEGMENTS_DIR_NAME);
+    std::fs::create_dir(&rollback)?;
+    let original = br#"{"current":0,"retained":[1],"migration":null}"#;
+    std::fs::write(&pointer, original)?;
+
+    for action in ["prune", "apply", "abort", "verify", "plan", "status"] {
+        let output = zinder_command(&["migrate", action])
+            .env("ZINDER_STORAGE__PATH", root)
+            .env("ZINDER_NETWORK__NAME", "zcash-mainnet")
+            .output()?;
+        assert!(!output.status.success(), "{action}");
+        assert!(String::from_utf8_lossy(&output.stderr).contains("persisted network"));
+        assert_eq!(std::fs::read(&pointer)?, original);
+        assert!(rollback.is_dir());
+    }
+    let output = zinder_command(&["migrate", "verify"])
+        .env("ZINDER_STORAGE__PATH", root)
+        .env("ZINDER_NETWORK__NAME", "zcash-regtest")
+        .output()?;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
     Ok(())
 }
