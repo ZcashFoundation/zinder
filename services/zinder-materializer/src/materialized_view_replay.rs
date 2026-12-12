@@ -2154,17 +2154,13 @@ async fn run_materialized_view_tailer(
         );
     let replay = loop {
         let effective_limits = budget.evaluate_current();
-        if effective_limits.state.is_paused() {
-            tailer.prevout_caches.release_replay();
-        } else {
-            match run_materialized_view_tailer_pass(&tailer, budget, &ranking_build, &backfill_gate)
-                .await
-            {
-                Ok(next) => budget = next,
-                Err(error) => {
-                    cancel.cancel();
-                    break Err(error);
-                }
+        match run_materialized_view_tailer_pass(&tailer, budget, &ranking_build, &backfill_gate)
+            .await
+        {
+            Ok(next) => budget = next,
+            Err(error) => {
+                cancel.cancel();
+                break Err(error);
             }
         }
         tailer.refresh_replay_status(&backfill_gate, effective_limits, poll_interval);
@@ -2203,7 +2199,13 @@ async fn run_materialized_view_tailer_pass(
     // A panicked pass loses its budget; the copy keeps the phase gate,
     // cancellation, and free-space guard for the next pass.
     let fallback_budget = budget.clone();
+    let paused = budget.applied_state.is_paused();
     let joined = tokio::task::spawn_blocking(move || {
+        if paused {
+            pass_tailer.prevout_caches.release_replay();
+            let selection = pass_tailer.canonical.write().check_generation();
+            return (budget, selection.map_err(MaterializerError::from));
+        }
         let mut pass = ReplayPass::new(budget).with_ranking_build(ranking_build);
         let outcome = pass_tailer.catch_up_with_pass(&mut pass);
         (pass.budget, outcome)
@@ -2218,8 +2220,11 @@ async fn run_materialized_view_tailer_pass(
             }),
         ),
     };
-    record_materialized_view_tailer_tick(started_at, &outcome);
-    publish_canonical_catchup(backfill_gate, &outcome);
+    // A pointer check can revoke admission but only a full catch-up can restore it.
+    if !paused || outcome.is_err() {
+        record_materialized_view_tailer_tick(started_at, &outcome);
+        publish_canonical_catchup(backfill_gate, &outcome);
+    }
     if let Err(error) = outcome {
         if let MaterializerError::CanonicalStore(canonical) = &error
             && fatal_canonical_refusal(canonical)
@@ -2244,17 +2249,22 @@ pub(crate) fn fatal_canonical_refusal(error: &CanonicalStoreError) -> bool {
 // An old generation can still match every view checkpoint. Keep backfills
 // closed until the secondary has admitted its replacement.
 fn publish_canonical_catchup(gate: &ViewBackfillGate, outcome: &Result<(), MaterializerError>) {
-    let cause = match outcome {
-        Err(MaterializerError::CanonicalStore(CanonicalStoreError::Header(refusal))) => {
-            (*refusal).into()
-        }
-        Err(MaterializerError::CanonicalStore(_)) => ReadinessCause::StorageUnavailable,
-        Ok(()) => ReadinessCause::Ready,
-        Err(_) => return,
-    };
-    if cause != ReadinessCause::Ready {
-        gate.set_materialized_views_caught_up(false);
+    match outcome {
+        Err(MaterializerError::CanonicalStore(error)) => publish_canonical_refusal(gate, error),
+        Ok(()) => gate
+            .readiness()
+            .publish_input(ReadinessInput::CanonicalCatchup, ReadinessCause::Ready),
+        Err(_) => {}
     }
+}
+
+pub(crate) fn publish_canonical_refusal(gate: &ViewBackfillGate, error: &CanonicalStoreError) {
+    let cause = if let CanonicalStoreError::Header(refusal) = error {
+        (*refusal).into()
+    } else {
+        ReadinessCause::StorageUnavailable
+    };
+    gate.set_materialized_views_caught_up(false);
     gate.readiness()
         .publish_input(ReadinessInput::CanonicalCatchup, cause);
 }

@@ -1302,15 +1302,18 @@ async fn canonical_migration_pauses_backfills_and_invalid_selection_stops_the_ta
     use zinder_runtime::{ReadinessCause, ReadinessState};
 
     let harness = CanonicalHarness::baseline().await?;
-    let (_directory, view) = view_store()?;
+    let (directory, view) = view_store()?;
     let runtime = Readiness::default();
     let readiness = ComposedReadiness::new(runtime.clone(), &[]);
     readiness.publish_admission(ReadinessState::ready(None));
     readiness.update_admission(|state| state.phase = Some(IngestPhase::FollowingTip));
     let gate = zinder_materializer::ViewBackfillGate::new(readiness);
     let cancel = CancellationToken::new();
+    let guard = Arc::new(VolumeSpaceGuard::new(directory.path(), 1).ok_or("guard enabled")?);
+    let mut tailer = harness.tailer(&view);
+    tailer.volume_space_guard = Some(Arc::clone(&guard));
     let handle = spawn_materialized_view_tailer_task(
-        harness.tailer(&view),
+        tailer,
         Duration::from_millis(10),
         gate.clone(),
         cancel.clone(),
@@ -1334,6 +1337,8 @@ async fn canonical_migration_pauses_backfills_and_invalid_selection_stops_the_ta
     wait_until(|| gate.is_open()).await?;
     assert_eq!(runtime.report().cause, ReadinessCause::Ready);
 
+    guard.set_min_free_bytes(u64::MAX);
+    wait_until(|| !gate.is_open()).await?;
     replace(b"{")?;
     wait_until(|| runtime.report().cause == ReadinessCause::StorageUnavailable).await?;
     assert!(!gate.is_open());

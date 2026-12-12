@@ -714,14 +714,17 @@ acquiring the primary lock and before repairing segments. Readers recheck
 after attaching. If the selection changed, both drop the old handle and
 retry against the new generation, including its compatibility floor.
 
-Give each secondary its own metadata directory. A path that resolves to
-the logical primary, active generation, or a retained generation is refused
-before RocksDB writes metadata. Secondary catch-up checks the selection
-before and after the read. A switch returns `STORE_GENERATION_CHANGED`
+Give each secondary its own metadata directory. The reader creates missing
+parents after it finds the primary. It refuses the logical primary itself
+and any path at or below an active or retained sibling, including aliases,
+because pruning deletes the whole sibling directory. Secondary catch-up
+checks the selection before and after the read. A switch returns
+`STORE_GENERATION_CHANGED`
 and invalidates the admitted view. On retry the secondary opens the
 selected store, checks the header and store identity, and requires
 continuity with the last authenticated fence. The materializer defers
-backfills until canonical admission and replay succeed again.
+backfills until canonical admission and replay succeed again. It checks the
+selection even when the writer phase, memory, or free space pauses replay.
 
 The previous generation remains until `zinder migrate prune`. Every
 secondary holds a shared lock on its generation directory. Pruning needs
@@ -740,8 +743,13 @@ A gap requires a rebuild. The baseline has an empty RocksDB registry.
 The wallet and the materialized-view container each have a separate
 `<path>.active` pointer. On `REBUILD_REQUIRED`, the writer reserves the
 staging name under an exclusive lock and persists it across restarts. A
-projector discards an unpublished BUILDING wallet before repeating the
-build. During an external wallet rebuild, `zinder serve --readers-only`
+projector moves an unpublished `BUILDING` wallet out of the way before
+deleting its files. An initial build moves back to `<path>.initializing`.
+A staged replacement moves to `<staging-path>.discarding`. If deletion
+stops partway through, the next build finishes cleanup under the lock
+without opening the partial store.
+
+During an external wallet rebuild, `zinder serve --readers-only`
 reports `REBUILD_REQUIRED` and waits for the projector to publish READY.
 The materializer resumes view replay at its durable cursor. If the unpublished
 wallet or view container itself returns `REBUILD_REQUIRED` after an upgrade or
