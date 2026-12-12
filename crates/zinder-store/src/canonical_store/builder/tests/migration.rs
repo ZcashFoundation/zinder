@@ -754,7 +754,81 @@ fn migration_pointer_error_invalidates_the_view_until_a_successful_catchup() -> 
 #[cfg(unix)]
 #[test]
 fn migration_rejects_a_changed_cursor_key_on_resumed_verification() -> TestResult {
-    use crate::{RocksDbOpenRole, generation, open_bounded_rocksdb};
+    assert_resumed_verification_refuses("cursor authentication", |target| {
+        change_sibling_control(target, |control| control.cursor_auth_key[0] ^= 1)
+    })
+}
+
+#[cfg(unix)]
+#[test]
+fn migration_rejects_a_changed_writer_policy_on_resumed_verification() -> TestResult {
+    let raised = CanonicalReorgPolicy::new(101)?;
+    assert_resumed_verification_refuses("store control", |target| {
+        change_sibling_control(target, |control| {
+            control.revised_reorg_policy = Some(raised);
+        })
+    })
+}
+
+#[cfg(unix)]
+#[test]
+fn migration_rejects_a_different_database_with_identical_control_and_history() -> TestResult {
+    use crate::canonical_store::rocksdb::open_existing_primary;
+
+    assert_resumed_verification_refuses("database identity", |target| {
+        let budget = RocksDbResourceBudget::for_local_tests();
+        let checkpoint = target.with_extension("checkpoint");
+        std::fs::rename(target, &checkpoint)?;
+        drop(published_loaded_store(target, BlockHeight::new(3))?);
+        let original = open_existing_primary(&checkpoint, budget)?;
+        let replacement = open_existing_primary(target, budget)?;
+        assert_ne!(
+            original.db.get_db_identity()?,
+            replacement.db.get_db_identity()?
+        );
+        for key in [crate::STORE_HEADER_KEY, STORE_CONTROL_KEY] {
+            replacement
+                .db
+                .put(key, original.db.get(key)?.ok_or("missing identity")?)?;
+        }
+        Ok(())
+    })
+}
+
+#[cfg(unix)]
+fn change_sibling_control(
+    target: &Path,
+    change: impl FnOnce(&mut crate::canonical_store::control::DecodedStoreControl),
+) -> TestResult {
+    let sibling = crate::canonical_store::rocksdb::open_existing_primary(
+        target,
+        RocksDbResourceBudget::for_local_tests(),
+    )?;
+    let bytes = sibling
+        .db
+        .get(STORE_CONTROL_KEY)?
+        .ok_or("missing sibling control")?;
+    let mut control = decode_store_control(target, &bytes)?;
+    let CanonicalStoreBuildState::Ready(ready) = control.build_state else {
+        return Err("unready migration fixture".into());
+    };
+    change(&mut control);
+    let changed = encode_ready_store_control_with_revisions(
+        &control.build_plan,
+        control.cursor_auth_key,
+        &ready,
+        control.revisions(),
+    )?;
+    sibling.db.put(STORE_CONTROL_KEY, changed)?;
+    Ok(())
+}
+
+#[cfg(unix)]
+fn assert_resumed_verification_refuses(
+    expected: &str,
+    change: impl FnOnce(&Path) -> TestResult,
+) -> TestResult {
+    use crate::generation;
     let temp = TempDir::new()?;
     let root = temp.path().join("canonical");
     drop(published_loaded_store(&root, BlockHeight::new(3))?);
@@ -765,32 +839,15 @@ fn migration_rejects_a_changed_cursor_key_on_resumed_verification() -> TestResul
     )?;
     let set = generation::ActiveSet::read(&root)?;
     let target = generation::path(&root, set.migration.ok_or("no pending generation")?.target)?;
-    let sibling = open_bounded_rocksdb(
-        RocksDbOpenRole::ExistingPrimary { path: &target },
-        RocksDbResourceBudget::for_local_tests(),
-        crate::canonical_store::rocksdb::canonical_column_family_descriptors,
-    )?;
-    let bytes = sibling
-        .db
-        .get(STORE_CONTROL_KEY)?
-        .ok_or("missing sibling control")?;
-    let mut control = decode_store_control(&target, &bytes)?;
-    let CanonicalStoreBuildState::Ready(ready) = control.build_state else {
-        return Err("unready migration fixture".into());
-    };
-    control.cursor_auth_key[0] ^= 1;
-    let changed = encode_ready_store_control_with_revisions(
-        &control.build_plan,
-        control.cursor_auth_key,
-        &ready,
-        control.revisions(),
-    )?;
-    sibling.db.put(STORE_CONTROL_KEY, changed)?;
-    drop(sibling);
-    assert!(matches!(
-        test_migration(&root, RocksDbMigration::Apply),
-        Err(CanonicalStoreError::AdmissionRefused { reason, .. }) if reason.contains("cursor authentication")
-    ));
+    change(&target)?;
+    let result = test_migration(&root, RocksDbMigration::Apply);
+    assert!(
+        matches!(
+            &result,
+            Err(CanonicalStoreError::AdmissionRefused { reason, .. }) if reason.contains(expected)
+        ),
+        "{result:?}"
+    );
     assert!(generation::ActiveSet::read(&root)? == set);
     test_migration(&root, RocksDbMigration::Abort)?;
     drop(reopen_migrated_store(&root)?);
