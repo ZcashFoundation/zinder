@@ -2134,18 +2134,63 @@ fn block_id(
     ))
 }
 
-#[tokio::test]
-async fn a_changed_block_view_rejoins_replay_without_rewriting_the_spend_view()
--> Result<(), Box<dyn Error>> {
+fn open_with_old_block_summary(
+    root: &Path,
+    options: MaterializedViewStoreOptions,
+) -> Result<MaterializedViewStore, Box<dyn Error>> {
     use zinder_materialized_views::{
-        BLOCK_SUMMARY_SCHEMA, MaterializedViewConsumerSchema,
-        TRANSPARENT_OUTPOINT_SPEND_CONSUMER_NAME, TRANSPARENT_OUTPOINT_SPEND_SCHEMA,
+        BLOCK_SUMMARY_SCHEMA, MaterializedViewConsumerSchema, TRANSPARENT_OUTPOINT_SPEND_SCHEMA,
     };
     const OLD: &[MaterializedViewConsumerSchema] = &[TRANSPARENT_OUTPOINT_SPEND_SCHEMA, {
         let mut old = BLOCK_SUMMARY_SCHEMA;
         old.schema_version = 0;
         old
     }];
+    Ok(MaterializedViewStore::open(
+        root,
+        MaterializedViewStoreOptions {
+            consumers: OLD,
+            ..options
+        },
+    )?)
+}
+
+// A v1 binary without scoped repair support admits only an unjournaled header.
+fn check_previous_reader(
+    path: &Path,
+    expected: Result<u16, zinder_store::StoreAdmissionError>,
+) -> Result<(), Box<dyn Error>> {
+    let families = rust_rocksdb::DB::list_cf(&rust_rocksdb::Options::default(), path)?;
+    let opened = zinder_store::open_bounded_rocksdb_read_only_probe(
+        path,
+        &families,
+        RocksDbResourceBudget::for_local_tests(),
+    )?;
+    let header = zinder_store::StoreHeader {
+        identity: zinder_materialized_views::MATERIALIZED_VIEW_STORE_SUBDIR.as_bytes(),
+        schema_version: 1,
+        compat_floor: 1,
+    };
+    let admission = header.admit_rocksdb(&opened.db, |source| {
+        zinder_materialized_views::MaterializedViewStoreError::Open {
+            path: path.to_owned(),
+            source,
+        }
+    });
+    match admission {
+        Ok(version) => assert_eq!(expected, Ok(version)),
+        Err(zinder_materialized_views::MaterializedViewStoreError::Header(reason)) => {
+            assert_eq!(expected, Err(reason));
+        }
+        Err(error) => return Err(error.into()),
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_changed_block_view_rejoins_replay_without_rewriting_the_spend_view()
+-> Result<(), Box<dyn Error>> {
+    use zinder_materialized_views::TRANSPARENT_OUTPOINT_SPEND_CONSUMER_NAME;
     let mut harness = CanonicalHarness::baseline().await?;
     let directory = TempDir::new()?;
     let root = MaterializedViewStore::path_for_canonical(directory.path());
@@ -2154,13 +2199,7 @@ async fn a_changed_block_view_rejoins_replay_without_rewriting_the_spend_view()
         rocksdb_resource_budget: budget,
         ..Default::default()
     };
-    let original = MaterializedViewStore::open(
-        &root,
-        MaterializedViewStoreOptions {
-            consumers: OLD,
-            ..options
-        },
-    )?;
+    let original = open_with_old_block_summary(&root, options)?;
     harness.tailer(&original).catch_up()?;
     let spend = original
         .consumer_state(TRANSPARENT_OUTPOINT_SPEND_CONSUMER_NAME)?
@@ -2181,6 +2220,10 @@ async fn a_changed_block_view_rejoins_replay_without_rewriting_the_spend_view()
     assert!(writer.chain_event_transition()?.is_none());
     drop(repair);
     drop(writer);
+    check_previous_reader(
+        &root,
+        Err(zinder_store::StoreAdmissionError::MigrationInProgress),
+    )?;
     let writer = open_writer()?;
     let reader = MaterializedViewStore::open_explorer_views_secondary(
         &root,
@@ -2207,6 +2250,7 @@ async fn a_changed_block_view_rejoins_replay_without_rewriting_the_spend_view()
         block_summary_hashes(&reader, BASELINE_TIP_HEIGHT)?,
         harness.canonical_hashes(BASELINE_TIP_HEIGHT)
     );
+    check_previous_reader(&root, Ok(1))?;
     harness.follow_to_tip().await?;
     harness.tailer(&writer).catch_up()?;
     reader.try_catch_up()?;

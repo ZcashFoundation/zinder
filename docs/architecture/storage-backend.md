@@ -646,7 +646,9 @@ before changing the schema. Readers and writers require the ledger checksum
 and all tables, including `canonical_standard_fee`.
 
 A migration journal blocks normal opens even if the header would otherwise
-admit the binary. PostgreSQL uses a non-null `migration_journal` column.
+admit the binary. A [scoped view repair](materialized-view-plane.md) lets
+readers that recognize its journal serve unaffected views. PostgreSQL uses
+a non-null `migration_journal` column.
 RocksDB records the pending sibling and phase in `<path>.active`. The
 sibling's `migration_journal` key in `default` advances in the same synced
 batch as each transformation. The runner opens the source as an existing
