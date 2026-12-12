@@ -59,7 +59,7 @@ are optional explorer aggregates. Use `canonical`, `wallet projection`, and
 | `transaction_fee_zat` | The paid fee: what a transaction paid, from its transparent input and output values and its shielded value balances. The only paid-fee derivation; [Fees](explorer-plane.md#fees) describes both fees. | `zinder-core` |
 | `zip317_conventional_fee_zat` | The conventional fee: the ZIP 317 fee a wallet should attach to a transaction of that shape, priced for its network and height. The only conventional-fee derivation. | `zinder-core` |
 
-Native services advertise network contract revision 19. Store admission checks
+Native services advertise network contract revision 1. Store admission checks
 the on-disk persistence schema independently (`CANONICAL_STORE_SCHEMA_VERSION = 4`).
 The canonical replay format (`CanonicalBlockReplayFormatVersion`, currently 3)
 and the facts digest (`CanonicalBlockFactsDigestVersion`, currently 3) have
@@ -244,9 +244,11 @@ listener's address source.
   `MAX_OUTPOINTS_PER_SPEND_STATUS_REQUEST` (1,024) into requests pinned to one
   epoch.
 - `NotFound` from `ChainIndex::transaction_by_id` or a spend-status read is a
-  proven absence. When the server cannot prove an absence, the client returns
-  `IndexerError::TransactionAbsenceUnverified` or
-  `IndexerError::CanonicalHistoryUnavailable` instead.
+  proven absence. Incomplete canonical history returns
+  `IndexerError::CanonicalHistoryUnavailable`. If the writer reports a mempool
+  miss without a valid absence proof, the query server returns `DATA_LOSS`.
+  The client exposes it as `IndexerError::RemoteFailure` with
+  `ErrorReason::ArtifactCorrupt`.
   [Wallet data plane](wallet-data-plane.md) describes both reads.
 
 Inside Zinder, the serving runtimes read through `WalletServingQuery` and an

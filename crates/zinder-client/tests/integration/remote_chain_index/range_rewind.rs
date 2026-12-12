@@ -46,11 +46,7 @@ const TIP: u32 = 20;
 /// How the endpoint ends a range read at the opening epoch.
 #[derive(Clone, Copy)]
 enum OpeningEnd {
-    /// `CHAIN_EPOCH_PIN_UNAVAILABLE` reporting this settled tip, as a
-    /// revision 17 server ends it.
     Reports(BlockId),
-    /// `CHAIN_EPOCH_PIN_UNAVAILABLE` reporting no settled tip, as a revision
-    /// 16 server ends it.
     Silent,
     /// A transport failure without Zinder error details, as a dropped
     /// connection ends it.
@@ -358,26 +354,36 @@ async fn a_dropped_unpinned_range_reports_its_opening_cutoff() -> Result<()> {
 /// branch alone, although the range had sent blocks the reorg replaced.
 #[tokio::test]
 async fn rewinding_to_the_settled_tip_ends_on_one_branch() -> Result<()> {
-    for named in [
-        OpeningEnd::Reports(block_id(OPENING_EPOCH, SETTLED_TIP)?),
-        OpeningEnd::Silent,
-    ] {
-        let index = ReorgedEndpoint::spawn(named).await?;
-        let (sent, error) = read_opening_range(&index, Some(opening_pin()?)).await?;
-        assert_eq!(sent, branch(OPENING_EPOCH, 1..=LAST_SENT)?);
-        assert!(
-            !sent.contains(&block_id(REORGED_EPOCH, FORK_HEIGHT)?),
-            "the reorg replaces blocks the range already sent"
-        );
-        let IndexerError::CompactRangeEpochUnavailable { settled_tip } = error else {
-            return Err(eyre::eyre!("unexpected range end {error:?}"));
-        };
-        assert_eq!(settled_tip, block_id(OPENING_EPOCH, SETTLED_TIP)?);
-        assert_eq!(error.retry_policy(), RetryPolicy::RefreshChainEpoch);
+    let index =
+        ReorgedEndpoint::spawn(OpeningEnd::Reports(block_id(OPENING_EPOCH, SETTLED_TIP)?)).await?;
+    let (sent, error) = read_opening_range(&index, Some(opening_pin()?)).await?;
+    assert_eq!(sent, branch(OPENING_EPOCH, 1..=LAST_SENT)?);
+    assert!(
+        !sent.contains(&block_id(REORGED_EPOCH, FORK_HEIGHT)?),
+        "the reorg replaces blocks the range already sent"
+    );
+    let IndexerError::CompactRangeEpochUnavailable { settled_tip } = error else {
+        return Err(eyre::eyre!("unexpected range end {error:?}"));
+    };
+    assert_eq!(settled_tip, block_id(OPENING_EPOCH, SETTLED_TIP)?);
+    assert_eq!(error.retry_policy(), RetryPolicy::RefreshChainEpoch);
 
-        let scanned = resume(&index, sent, settled_tip).await?;
-        assert_eq!(scanned, branch(REORGED_EPOCH, 1..=TIP)?);
-    }
+    let scanned = resume(&index, sent, settled_tip).await?;
+    assert_eq!(scanned, branch(REORGED_EPOCH, 1..=TIP)?);
+    Ok(())
+}
+
+#[tokio::test]
+async fn missing_settled_tip_after_the_header_is_malformed() -> Result<()> {
+    let index = ReorgedEndpoint::spawn(OpeningEnd::Silent).await?;
+    let (_, error) = read_opening_range(&index, Some(opening_pin()?)).await?;
+    assert!(matches!(
+        error,
+        IndexerError::MalformedResponse {
+            field: "error_info.metadata.settled_tip",
+            ..
+        }
+    ));
     Ok(())
 }
 

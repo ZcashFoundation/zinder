@@ -1044,7 +1044,7 @@ fn compact_blocks_in_range_chunk_item_round_trips_through_prost() -> eyre::Resul
     Ok(())
 }
 
-/// A revision 17 wide range request names heights beyond the bounded width
+/// A wide range request names heights beyond the bounded width
 /// with the same message, so a wide request round-trips unchanged and stays
 /// readable by earlier servers that refuse it by width.
 #[test]
@@ -1060,7 +1060,7 @@ fn wide_compact_blocks_in_range_request_round_trips_through_prost() -> eyre::Res
         };
         assert_eq!(round_trip(&request)?, request);
     }
-    assert_eq!(zinder_proto::CONTRACT_REVISION, 19);
+    assert_eq!(zinder_proto::CONTRACT_REVISION, 1);
     assert_eq!(bounded, 1_000);
     Ok(())
 }
@@ -1127,11 +1127,7 @@ fn transparent_unspent_outputs_chunk_item_round_trips_through_prost() -> eyre::R
     Ok(())
 }
 
-/// Revision 19 adds `status_only` to `TransactionRequest`.
-///
-/// A status-only request round-trips with the selector set, and a request
-/// without it encodes exactly as a revision 18 request, so existing callers
-/// send the same bytes.
+/// Field 4 selects a status-only answer. Omitting it requests a full lookup.
 #[test]
 fn transaction_request_status_only_round_trips_through_prost() -> eyre::Result<()> {
     let status_only = wallet::TransactionRequest {
@@ -1159,10 +1155,7 @@ fn transaction_request_status_only_round_trips_through_prost() -> eyre::Result<(
     Ok(())
 }
 
-/// Revision 19 adds `tx_index_in_block` with explicit presence.
-///
-/// A coinbase position 0 survives the round trip as `Some(0)`, and an output
-/// from a server that predates the field decodes as `None`, not as a coinbase.
+/// Coinbase position zero and an unreported position have distinct encodings.
 #[test]
 fn transparent_unspent_output_tx_index_in_block_keeps_presence() -> eyre::Result<()> {
     let output = |tx_index_in_block| wallet::TransparentUnspentOutput {
@@ -1191,7 +1184,6 @@ fn transparent_unspent_output_tx_index_in_block_keeps_presence() -> eyre::Result
         absent.len() + 2,
         "an explicit position 0 is encoded as field 8, not dropped as a default"
     );
-    assert_eq!(zinder_proto::CONTRACT_REVISION, 19);
     Ok(())
 }
 

@@ -320,8 +320,7 @@ pub struct TransparentUnspentOutput {
     /// Position of the creating transaction inside its block, when known.
     ///
     /// Position 0 is the coinbase transaction. `None` means the source did
-    /// not report a position, as a server before contract revision 19 does,
-    /// and says nothing about whether the output is a coinbase output.
+    /// not report a position, so coinbase status is unknown.
     pub tx_index_in_block: Option<u32>,
 }
 

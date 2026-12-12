@@ -476,8 +476,7 @@ pub struct CompactBlocksInRangeRequest {
     /// name the same epoch. Servers advertise `wallet.read.visible_tip_pin_v1`.
     #[prost(message, optional, tag = "5")]
     pub at_visible_tip: ::core::option::Option<BlockTip>,
-    /// Pools to include. Empty includes every pool. Ascending requests without
-    /// this field work on endpoints that advertise only the v2 capability.
+    /// Pools to include. Empty includes every pool.
     #[prost(enumeration = "CompactPool", repeated, tag = "4")]
     pub pool_types: ::prost::alloc::vec::Vec<i32>,
 }
@@ -626,10 +625,8 @@ pub struct TransactionRequest {
     /// block location and chain context and never `raw_transaction_bytes`, so
     /// it succeeds when the server cannot supply the body and never fails with
     /// `TRANSACTION_BODY_UNAVAILABLE`. Mempool and absence answers are
-    /// unchanged. Requires `wallet.read.transaction_status_v1`, from contract
-    /// revision 19; a server without it refuses the request with
-    /// `ENDPOINT_CAPABILITY_UNAVAILABLE`, and an older server ignores the field
-    /// and answers as if it were unset, so check the capability first.
+    /// unchanged. Requires `wallet.read.transaction_status_v1`. A server
+    /// without this capability returns `ENDPOINT_CAPABILITY_UNAVAILABLE`.
     #[prost(bool, tag = "4")]
     pub status_only: bool,
 }
@@ -695,7 +692,7 @@ pub struct MinedTransaction {
     /// source exists. A located body that node does not return, as a pruned
     /// node answers for a body it dropped, fails the lookup with
     /// `TRANSACTION_BODY_UNAVAILABLE` instead. The
-    /// `wallet.read.transaction_bytes_v2` capability says every body is
+    /// `wallet.read.transaction_bytes_v1` capability says every body is
     /// available: the store retains them, or that node is a verified archive
     /// now. Without it, clients still branch on presence.
     #[prost(bytes = "vec", optional, tag = "3")]
@@ -942,8 +939,7 @@ pub struct TreeStateResponse {
     /// Encoded tree-state payload bytes.
     #[prost(bytes = "vec", tag = "4")]
     pub payload_bytes: ::prost::alloc::vec::Vec<u8>,
-    /// Block timestamp in Unix seconds. Presence is required by contract
-    /// revision 2 so clients can reject responses from older implementations.
+    /// Required block timestamp in Unix seconds.
     #[prost(uint32, optional, tag = "5")]
     pub block_time_seconds: ::core::option::Option<u32>,
 }
@@ -1774,8 +1770,8 @@ pub struct TransparentUnspentOutput {
     /// Position of the creating transaction inside its block, for script and
     /// post-quantum outputs alike. A coinbase output has position 0. Set by
     /// servers that advertise
-    /// `wallet.address.transparent_unspent_output_tx_index_v1`, from contract
-    /// revision 19; absent from earlier servers, so absence is not position 0.
+    /// `wallet.address.transparent_unspent_output_tx_index_v1`. An absent
+    /// position leaves the coinbase status unknown.
     #[prost(uint32, optional, tag = "8")]
     pub tx_index_in_block: ::core::option::Option<u32>,
     /// What spending the output must satisfy. Exactly one arm is set.
@@ -2829,7 +2825,7 @@ pub mod wallet_query_client {
                 );
             self.inner.unary(req, path, codec).await
         }
-        /// Stream replayable chain events. From contract revision 12, a subscription
+        /// Stream replayable chain events. A subscription
         /// whose resolved family is Settled carries initial gRPC metadata
         /// `zinder-chain-event-family: settled`, including when resuming from a cursor.
         pub async fn chain_events(
@@ -3051,7 +3047,7 @@ pub mod wallet_query_client {
         /// one chain epoch. A store whose history starts after a checkpoint cannot
         /// prove an outpoint absent, so a request that misses one fails with
         /// `FAILED_PRECONDITION` and `CANONICAL_HISTORY_UNAVAILABLE`. Capability:
-        /// `wallet.read.transparent_outpoint_spend_status_v2`.
+        /// `wallet.read.transparent_outpoint_spend_status_v1`.
         pub async fn transparent_outpoint_spend_status(
             &mut self,
             request: impl tonic::IntoRequest<
@@ -3360,7 +3356,7 @@ pub mod wallet_query_server {
             >
             + std::marker::Send
             + 'static;
-        /// Stream replayable chain events. From contract revision 12, a subscription
+        /// Stream replayable chain events. A subscription
         /// whose resolved family is Settled carries initial gRPC metadata
         /// `zinder-chain-event-family: settled`, including when resuming from a cursor.
         async fn chain_events(
@@ -3460,7 +3456,7 @@ pub mod wallet_query_server {
         /// one chain epoch. A store whose history starts after a checkpoint cannot
         /// prove an outpoint absent, so a request that misses one fails with
         /// `FAILED_PRECONDITION` and `CANONICAL_HISTORY_UNAVAILABLE`. Capability:
-        /// `wallet.read.transparent_outpoint_spend_status_v2`.
+        /// `wallet.read.transparent_outpoint_spend_status_v1`.
         async fn transparent_outpoint_spend_status(
             &self,
             request: tonic::Request<super::TransparentOutpointSpendStatusRequest>,

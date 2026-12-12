@@ -14,7 +14,7 @@ use zinder_core::wire::{
     encode_rpc_transaction_id_hex, encode_transparent_lock_hash,
 };
 use zinder_core::{BlockHeight, BlockId, Network, TransparentLock, TransparentLockHash};
-use zinder_proto::capabilities::EXPLORER_TRANSPARENT_ADDRESS_ACTIVITY_V3;
+use zinder_proto::capabilities::EXPLORER_TRANSPARENT_ADDRESS_ACTIVITY_V1;
 use zinder_proto::v1::explorer::{
     TransparentAddressActivityEntry, TransparentAddressActivityRecord,
     TransparentAddressActivityRequest, TransparentAddressActivityResponse,
@@ -119,7 +119,7 @@ pub(crate) async fn query_transparent_address_activity(
         upstream_observation_cache,
         build_explorer_freshness(
             Some(materialized_view_store),
-            EXPLORER_TRANSPARENT_ADDRESS_ACTIVITY_V3,
+            EXPLORER_TRANSPARENT_ADDRESS_ACTIVITY_V1,
             Some(chain_epoch),
             0,
         )?,

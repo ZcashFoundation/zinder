@@ -22,7 +22,6 @@ use prost_types::FileDescriptorSet;
 use zinder_proto::ZINDER_V1_FILE_DESCRIPTOR_SET;
 use zinder_proto::capabilities::{
     CAPABILITIES, CapabilitySurface, EXPLORER_TRANSACTION_HISTORY_V1,
-    EXPLORER_TRANSACTION_HISTORY_V2,
 };
 
 /// Fully qualified methods the descriptor serves but no capability of their
@@ -93,7 +92,7 @@ fn every_served_method_maps_to_exactly_one_capability() -> Result<()> {
 }
 
 #[test]
-fn transaction_history_capability_versions_share_one_rpc() {
+fn transaction_history_has_one_capability() {
     let history_capabilities: BTreeSet<&str> = CAPABILITIES
         .iter()
         .filter(|spec| spec.method == Some("zinder.v1.explorer.ExplorerQuery.TransactionHistory"))
@@ -102,10 +101,7 @@ fn transaction_history_capability_versions_share_one_rpc() {
 
     assert_eq!(
         history_capabilities,
-        BTreeSet::from([
-            EXPLORER_TRANSACTION_HISTORY_V1,
-            EXPLORER_TRANSACTION_HISTORY_V2,
-        ])
+        BTreeSet::from([EXPLORER_TRANSACTION_HISTORY_V1])
     );
 }
 

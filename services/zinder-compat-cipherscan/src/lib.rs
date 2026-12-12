@@ -72,8 +72,8 @@ use zinder_proto::MAX_EXPLORER_TRANSACTION_DETAIL_RESPONSE_BYTES;
 use zinder_proto::capabilities::{
     EXPLORER_BLOCK_PRODUCTION_TIME_RANGE_V1, EXPLORER_CHAIN_DISPLACED_BLOCK_DETAIL_V1,
     EXPLORER_CHAIN_DISPLACED_BLOCK_HISTORY_V1, EXPLORER_COMMITMENT_ROOT_DISPLACED_MATCHES_V1,
-    EXPLORER_PAID_FEE_DISTRIBUTION_V1, EXPLORER_TRANSACTION_COMPONENT_SUMMARY_V2,
-    EXPLORER_TRANSACTION_DETAIL_V5, EXPLORER_TRANSACTION_HISTORY_V2,
+    EXPLORER_PAID_FEE_DISTRIBUTION_V1, EXPLORER_TRANSACTION_COMPONENT_SUMMARY_V1,
+    EXPLORER_TRANSACTION_DETAIL_V1, EXPLORER_TRANSACTION_HISTORY_V1,
     EXPLORER_TRANSACTION_INTRINSIC_VALUE_BALANCES_V1, EXPLORER_VALUE_POOL_BALANCE_HISTORY_V1,
     EXPLORER_VALUE_POOL_FLOW_AMOUNT_THRESHOLD_SUMMARY_V1,
     EXPLORER_VALUE_POOL_FLOW_EVENTS_IN_RANGE_V1, EXPLORER_VALUE_POOL_FLOW_HISTORY_V1,
@@ -1528,7 +1528,7 @@ impl CipherscanRestAdapter {
         if !explorer_supports_capability(
             &server_info,
             EXPLORER_TRANSACTION_INTRINSIC_VALUE_BALANCES_V1,
-        ) || !explorer_supports_capability(&server_info, EXPLORER_TRANSACTION_HISTORY_V2)
+        ) || !explorer_supports_capability(&server_info, EXPLORER_TRANSACTION_HISTORY_V1)
         {
             return Ok(MigrationAnalyticsState::Unavailable(
                 MigrationAnalyticsUnavailable::CapabilityUnavailable,
@@ -3422,7 +3422,7 @@ async fn transaction_detail(
     };
     let server_info = adapter.fetch_explorer_server_info().await?;
     let conventional_fee_advertised =
-        explorer_supports_capability(&server_info, EXPLORER_TRANSACTION_DETAIL_V5);
+        explorer_supports_capability(&server_info, EXPLORER_TRANSACTION_DETAIL_V1);
     let coinbase_miner_fields = if facts.is_coinbase {
         raw_transaction_bytes(response.location.as_ref())
             .map(decode_cipherscan_coinbase_miner_fields)
@@ -3724,7 +3724,7 @@ async fn scan_orchard(
         Err(error) => return Ok(scan_bad_request_response(error)),
     };
     adapter
-        .require_explorer_capability(EXPLORER_TRANSACTION_HISTORY_V2)
+        .require_explorer_capability(EXPLORER_TRANSACTION_HISTORY_V1)
         .await?;
     let scan = adapter.fetch_orchard_candidates(range).await?;
     adapter.require_orchard_candidate_raw_bytes(&scan).await?;
@@ -3756,7 +3756,7 @@ async fn transactions_list(
     Query(query): Query<PageQuery>,
 ) -> Result<Response, CipherscanRestError> {
     adapter
-        .require_explorer_capability(EXPLORER_TRANSACTION_HISTORY_V2)
+        .require_explorer_capability(EXPLORER_TRANSACTION_HISTORY_V1)
         .await?;
     let limit = query_limit(query.limit, DEFAULT_RECENT_TRANSACTION_LIMIT);
     let direction = cipherscan_transaction_history_direction(query.direction.as_deref());
@@ -3811,7 +3811,7 @@ async fn shielded_transactions(
     Query(raw_query): Query<ShieldedTransactionQuery>,
 ) -> Result<Response, CipherscanRestError> {
     adapter
-        .require_explorer_capability(EXPLORER_TRANSACTION_HISTORY_V2)
+        .require_explorer_capability(EXPLORER_TRANSACTION_HISTORY_V1)
         .await?;
     let query = match parse_shielded_transaction_query(raw_query) {
         Ok(query) => query,
@@ -3868,7 +3868,7 @@ async fn shielded_transactions(
             },
             "degraded": true,
             "unavailable": [
-                "Actual paid fees and any non-retained intrinsic pool balances remain null; ZIP-317 conventional fees are exposed separately. Rows, filters, and exact pagination totals come from explorer.transaction.history_v2."
+                "Actual paid fees and any non-retained intrinsic pool balances remain null; ZIP-317 conventional fees are exposed separately. Rows, filters, and exact pagination totals come from explorer.transaction.history_v1."
             ],
         }),
     ))
@@ -4826,7 +4826,7 @@ async fn fetch_privacy_stats_json(
     adapter: &CipherscanRestAdapter,
 ) -> Result<Value, CipherscanRestError> {
     adapter
-        .require_explorer_capability(EXPLORER_TRANSACTION_COMPONENT_SUMMARY_V2)
+        .require_explorer_capability(EXPLORER_TRANSACTION_COMPONENT_SUMMARY_V1)
         .await?;
     let generated_at = OffsetDateTime::now_utc();
     let now = generated_at.unix_timestamp();
@@ -5717,7 +5717,7 @@ async fn shielded_count(
     Query(query): Query<ShieldedCountQuery>,
 ) -> Result<Response, CipherscanRestError> {
     adapter
-        .require_explorer_capability(EXPLORER_TRANSACTION_COMPONENT_SUMMARY_V2)
+        .require_explorer_capability(EXPLORER_TRANSACTION_COMPONENT_SUMMARY_V1)
         .await?;
     let Some(since) = query.since else {
         return Ok(shielded_stats_missing_since_response());
@@ -5754,7 +5754,7 @@ async fn shielded_daily(
     Query(query): Query<ShieldedDailyQuery>,
 ) -> Result<Response, CipherscanRestError> {
     adapter
-        .require_explorer_capability(EXPLORER_TRANSACTION_COMPONENT_SUMMARY_V2)
+        .require_explorer_capability(EXPLORER_TRANSACTION_COMPONENT_SUMMARY_V1)
         .await?;
     let Some(since) = query.since else {
         return Ok(shielded_stats_missing_since_response());
@@ -6575,7 +6575,7 @@ async fn protocol_stats(
     State(adapter): State<CipherscanRestAdapter>,
 ) -> Result<Response, CipherscanRestError> {
     adapter
-        .require_explorer_capability(EXPLORER_TRANSACTION_COMPONENT_SUMMARY_V2)
+        .require_explorer_capability(EXPLORER_TRANSACTION_COMPONENT_SUMMARY_V1)
         .await?;
     let commitment_tree_sizes = adapter.fetch_visible_tip_commitment_tree_sizes().await?;
     let end_time_unix_seconds = OffsetDateTime::now_utc()
@@ -7341,7 +7341,7 @@ struct CipherscanTransactionDetailJsonInput<'a> {
     facts: &'a explorer::TransactionPublicFacts,
     location: Option<&'a wallet::TransactionLocation>,
     response: &'a explorer::TransactionDetailResponse,
-    /// Whether the Explorer advertises `explorer.transaction.detail_v5`,
+    /// Whether the Explorer advertises `explorer.transaction.detail_v1`,
     /// without which `zip317_conventional_fee_zat` is not read.
     conventional_fee_advertised: bool,
     coinbase_total_output_zat: Option<u64>,
@@ -8037,7 +8037,7 @@ fn cipherscan_fee_unavailable(
             "The actual paid fee and the ZIP-317 conventional fee are both unavailable for this transaction.",
         ),
         "unavailable" => Some(
-            "The actual paid fee is unavailable for this transaction, and the Explorer does not advertise explorer.transaction.detail_v5, so no fee is shown.",
+            "The actual paid fee is unavailable for this transaction, and the Explorer does not advertise explorer.transaction.detail_v1, so no fee is shown.",
         ),
         _ => None,
     }
@@ -16949,7 +16949,7 @@ mod tests {
                 .as_array()
                 .is_some_and(|fields| fields.iter().any(|field| field
                     .as_str()
-                    .is_some_and(|note| note.contains(EXPLORER_TRANSACTION_DETAIL_V5))))
+                    .is_some_and(|note| note.contains(EXPLORER_TRANSACTION_DETAIL_V1))))
         );
     }
 

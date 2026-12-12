@@ -89,13 +89,11 @@ matched substrings of node messages broke whenever the wording changed.
    unknown transaction, so a forwarded body the validator does not return
    fails with `UNAVAILABLE` and the `TRANSACTION_BODY_UNAVAILABLE` reason,
    on `WalletQuery.Transaction` and on `CompactTxStreamer.GetTransaction`
-   alike. A native lookup that asks for the body fails whole rather than
-   answering a mined status without bytes, because a client built against
-   an older contract accepts an absent `raw_transaction_bytes` and would not
-   fail closed. A caller that needs only the status sets `status_only` on
-   `TransactionRequest`, behind `wallet.read.transaction_status_v1`: the
-   server answers a located transaction with its mined location and chain
-   context and no bytes, never reads the body, and never returns
+   alike. A native lookup that asks for the body fails the entire request
+   when the body is unavailable. A caller that needs only the status sets
+   `status_only` on `TransactionRequest` after checking for
+   `wallet.read.transaction_status_v1`. The server returns the mined location
+   and chain context without reading the body. It never returns
    `TRANSACTION_BODY_UNAVAILABLE` for it. The selector is on the request,
    so a request without it is answered exactly as before. Neither surface
    can produce `TRANSACTION_NOT_FOUND` for a located transaction. The indexed location and digest remain
@@ -236,7 +234,7 @@ with their retry rules are in
 
 ## Revision history
 
-- 2026-12-11. Decision 9 adds the status-only selector on `WalletQuery.Transaction` ([#810](https://github.com/ZcashFoundation/zinder/issues/810)), advertised as `wallet.read.transaction_status_v1` at `contract_revision` 19. A status watcher on a store that follows a pruned node no longer retries `TRANSACTION_BODY_UNAVAILABLE` without end. Answering the existing request with the mined arm and no bytes was rejected, because clients at revision 18 accept that shape and would not fail closed. The full lookup keeps whole-lookup unavailability and its retry classification.
+- 2026-12-11. Decision 9 adds the status-only selector on `WalletQuery.Transaction` ([#810](https://github.com/ZcashFoundation/zinder/issues/810)), advertised as `wallet.read.transaction_status_v1`. A status watcher on a store that follows a pruned node no longer retries `TRANSACTION_BODY_UNAVAILABLE` without end. Answering the existing request with the mined arm and no bytes was rejected, because clients at revision 18 accept that shape and would not fail closed. The full lookup keeps whole-lookup unavailability and its retry classification.
 
 - 2026-12-08. Decision 13 specifies indexed post-quantum lightwalletd
   address serving and the paired capability and UTXO fields.

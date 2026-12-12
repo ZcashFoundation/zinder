@@ -21,7 +21,7 @@ use zinder_core::{
     TransparentLockHash, TransparentOutPoint, TransparentOutpointSpendStatus,
     TransparentOutputFact, TransparentSpendFact, TransparentUnspentOutput,
 };
-use zinder_proto::capabilities::WALLET_READ_TRANSPARENT_OUTPOINT_SPEND_STATUS_V2;
+use zinder_proto::capabilities::WALLET_READ_TRANSPARENT_OUTPOINT_SPEND_STATUS_V1;
 use zinder_proto::v1::{
     ops,
     wallet::{self, wallet_query_server::WalletQuery as WalletQueryService},
@@ -586,7 +586,7 @@ async fn native_endpoint_advertises_and_serves_spend_status_over_grpc() -> eyre:
         server_info
             .capabilities
             .iter()
-            .any(|capability| capability == WALLET_READ_TRANSPARENT_OUTPOINT_SPEND_STATUS_V2)
+            .any(|capability| capability == WALLET_READ_TRANSPARENT_OUTPOINT_SPEND_STATUS_V1)
     );
     let outpoints = [spend_chain.spent_by_input_one, spend_chain.unspent];
 

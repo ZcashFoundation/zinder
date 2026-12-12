@@ -88,7 +88,8 @@ impl ColdTransactionSource {
                     target: "zinder::query",
                     event = "forwarded_transaction_bytes_evidence_changed",
                     archive,
-                    "the node that supplies omitted transaction bodies changed its archive standing; wallet.read.transaction_bytes_v2 follows it"
+                    capability = zinder_proto::capabilities::WALLET_READ_TRANSACTION_BYTES_V1,
+                    "the node that supplies omitted transaction bodies changed its archive standing"
                 );
             }
             archive

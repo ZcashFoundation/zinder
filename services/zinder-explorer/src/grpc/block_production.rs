@@ -18,7 +18,7 @@ use zinder_materialized_views::{
     MaterializedViewState, MaterializedViewStore,
 };
 use zinder_proto::capabilities::{
-    EXPLORER_BLOCK_PRODUCTION_SERIES_V2, EXPLORER_BLOCK_PRODUCTION_TIME_RANGE_V1,
+    EXPLORER_BLOCK_PRODUCTION_SERIES_V1, EXPLORER_BLOCK_PRODUCTION_TIME_RANGE_V1,
 };
 use zinder_proto::v1::{
     explorer::{
@@ -81,7 +81,7 @@ pub(crate) async fn query_block_production_series(
         context.upstream_observation_cache,
         build_explorer_freshness(
             Some(context.materialized_view_store),
-            EXPLORER_BLOCK_PRODUCTION_SERIES_V2,
+            EXPLORER_BLOCK_PRODUCTION_SERIES_V1,
             Some(chain_epoch_message(epoch)),
             0,
         )?,

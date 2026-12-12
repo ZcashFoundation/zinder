@@ -1993,7 +1993,7 @@ async fn views_ahead_of_the_reported_tip_serve_only_rows_at_or_below_it() -> Res
     Ok(())
 }
 
-async fn server_info_capabilities_over_history_at_epoch(epoch_id: u64) -> Result<Vec<String>> {
+async fn history_at_epoch(epoch_id: u64) -> Result<(Vec<String>, Option<Code>)> {
     let (tempdir, secondary) = views_with_history_at_epoch(epoch_id, None)?;
     let activations = NetworkUpgradeActivations::empty(Network::ZcashRegtest);
     let wallet = ScriptedWalletQuery::three_page_snapshot(
@@ -2003,8 +2003,11 @@ async fn server_info_capabilities_over_history_at_epoch(epoch_id: u64) -> Result
     );
     let (mut client, guard) = spawn_explorer_over_views(wallet, tempdir, secondary).await?;
     let capabilities = server_info_capabilities(&mut client).await?;
+    let history = client
+        .transaction_history(zinder_proto::v1::explorer::TransactionHistoryRequest::default())
+        .await;
     guard.shutdown().await;
-    Ok(capabilities)
+    Ok((capabilities, history.err().map(|error| error.code())))
 }
 
 async fn server_info_capabilities(
@@ -2062,10 +2065,9 @@ fn views_with_history_at_epoch(
 }
 
 fn advertises_history(capabilities: &[String]) -> bool {
-    capabilities.iter().any(|capability| {
-        capability == zinder_proto::capabilities::EXPLORER_TRANSACTION_HISTORY_V1
-            || capability == zinder_proto::capabilities::EXPLORER_TRANSACTION_HISTORY_V2
-    })
+    capabilities
+        .iter()
+        .any(|capability| capability == zinder_proto::capabilities::EXPLORER_TRANSACTION_HISTORY_V1)
 }
 
 fn live_status_now() -> Result<wallet::MaterializedViewStatus> {
@@ -2121,8 +2123,8 @@ async fn views_behind_a_newer_reported_tip_are_not_reported_live() -> Result<()>
     );
     assert_eq!(envelope_health, health);
     assert!(
-        advertises_history(&capabilities),
-        "views on the reported chain below its tip still serve: {capabilities:?}"
+        !advertises_history(&capabilities),
+        "history behind the reported tip cannot claim complete coverage: {capabilities:?}"
     );
     Ok(())
 }
@@ -2169,14 +2171,13 @@ async fn a_stalled_history_pin_bounds_server_info_and_the_history() -> Result<()
 
 #[tokio::test(flavor = "multi_thread")]
 async fn history_recorded_at_an_expired_epoch_is_not_advertised() -> Result<()> {
-    let current = server_info_capabilities_over_history_at_epoch(1).await?;
-    let expired = server_info_capabilities_over_history_at_epoch(7).await?;
-
-    assert!(advertises_history(&current), "{current:?}");
-    assert!(
-        !advertises_history(&expired),
-        "the history method fails while its epoch no longer resolves: {expired:?}"
-    );
+    let (current, served) = history_at_epoch(1).await?;
+    let (expired, refused) = history_at_epoch(7).await?;
+    // The fixture has no canonical store to certify either projection.
+    assert!(!advertises_history(&current), "{current:?}");
+    assert!(!advertises_history(&expired), "{expired:?}");
+    assert_eq!(served, None);
+    assert_eq!(refused, Some(Code::FailedPrecondition));
     Ok(())
 }
 

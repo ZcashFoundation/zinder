@@ -139,7 +139,7 @@ async fn scan_orchard_downward<T: ChainIndex>(index: &T) -> Result<(), IndexerEr
 ```
 
 A descending or pool-filtered block scan needs a server that advertises
-`wallet.read.compact_block_range_v3`, and a nullifier scan needs
+`wallet.read.compact_block_range_v1`, and a nullifier scan needs
 `wallet.read.compact_nullifier_range_v1`. Without the capability, the remote
 client fails the call with `IndexerError::FailedPrecondition` before it opens
 the scan.
@@ -158,7 +158,7 @@ use zinder_client::{Capability, CapabilityDescriptor, ChainIndex, IndexerError, 
 
 async fn can_scan_descending(index: &RemoteChainIndex) -> Result<bool, IndexerError> {
     let server_info = index.server_info().await?;
-    Ok(server_info.supports(Capability::CompactBlockScan))
+    Ok(server_info.supports(Capability::CompactBlockRange))
 }
 ```
 

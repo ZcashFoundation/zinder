@@ -26,7 +26,7 @@ When a page needs a reusable chain fact that the native APIs cannot supply, the 
 
 ## How failures reach Cipherscan
 
-`zinder-explorer` serves the canonical-backed explorer methods (`BlockProductionSeries`, `BlockProductionInTimeRange`, `BlockTransactions`, `CommitmentRootSearch`, `DisplacedBlockHistory`, and `DisplacedBlockDetail`), plus `intrinsic_value_balances` and `explorer.transaction.history_v2` once its canonical secondary and view coverage match the canonical tip ([Explorer plane](explorer-plane.md)). `PaidFeeDistribution`, `ValuePoolBalanceHistory`, and `MempoolEventCounts` are not advertised. Routes that call `ValuePoolSummary` without checking a capability first, such as `/api/supply`, `/api/supply/transparent-breakdown`, `/api/network/stats`, and `/api/migration/overview`, answer 502 `upstream_error` against `zinder-query`, because it does not serve chain value pools ([Explorer capabilities](../reference/capabilities.md#explorer-capabilities)). When a route's required capability is unadvertised or the canonical/view coverage is not ready yet, it responds in one of three ways:
+`zinder-explorer` serves the canonical-backed explorer methods (`BlockProductionSeries`, `BlockProductionInTimeRange`, `BlockTransactions`, `CommitmentRootSearch`, `DisplacedBlockHistory`, and `DisplacedBlockDetail`), plus `intrinsic_value_balances` and `explorer.transaction.history_v1` once its canonical secondary and view coverage match the canonical tip ([Explorer plane](explorer-plane.md)). `PaidFeeDistribution`, `ValuePoolBalanceHistory`, and `MempoolEventCounts` are not advertised. Routes that call `ValuePoolSummary` without checking a capability first, such as `/api/supply`, `/api/supply/transparent-breakdown`, `/api/network/stats`, and `/api/migration/overview`, answer 502 `upstream_error` against `zinder-query`, because it does not serve chain value pools ([Explorer capabilities](../reference/capabilities.md#explorer-capabilities)). When a route's required capability is unadvertised or the canonical/view coverage is not ready yet, it responds in one of three ways:
 
 - If the adapter calls the method directly, a native `FAILED_PRECONDITION` becomes HTTP 502 with code `upstream_error`. The one exception is a pending transaction whose format this Zinder build cannot decode, described under [Pending transactions](#pending-transactions).
 - If the adapter checks the capability first, it returns HTTP 503 with code `upstream_field_unavailable`.
@@ -63,7 +63,7 @@ Status is what each route family does against the current Explorer runtime when 
 | `/api/blocks`, `/api/blocks/list`, `/api/network/blocks/recent`, `/api/block/:heightOrHash` | Works (`BlockDetail` / `BlockTransactions` / `DisplacedBlockDetail` for orphaned hashes) | `BlockProductionSeries`, `BlockTransactions`, `DisplacedBlockDetail` |
 | `/api/tx/:txid`, `/api/tx/:txid/raw`, `/api/tx/raw/batch` (POST), `/api/tx/:txid/verbose` | Works for retained bytes and for [pending transactions](#pending-transactions). Verbose decoding is degraded. Output `spent` is `null` while the spend view does not cover the response epoch. See [Transaction fees](#transaction-fees) for `fee` and `feeSource` | `TransactionDetail`, `WalletQuery.Transaction` |
 | `/api/tx/broadcast` (POST) | Works | `WalletQuery.BroadcastTransaction` |
-| `/api/transactions/list`, `/api/tx/shielded` | Works once transaction history covers the canonical tip (`explorer.transaction.history_v2`) | `TransactionHistory` |
+| `/api/transactions/list`, `/api/tx/shielded` | Works once transaction history covers the canonical tip (`explorer.transaction.history_v1`) | `TransactionHistory` |
 | `/api/scan/orchard` (POST) | Works under the same condition. Answers 503 with code `candidate_scan_unavailable` when transaction-history coverage does not include the requested range, such as a range above the indexed tip, when the range exceeds the bounded scan, or when a candidate lacks retained raw bytes | `TransactionHistory`, `WalletQuery.Transaction` |
 | `/api/search/anchor/:root` | Works, including retained displaced matches | `CommitmentRootSearch` |
 | `/api/mempool`, `/api/mempool/tx/:txid` | Works. See [Pending transactions](#pending-transactions) | `MempoolSnapshot`, `TransactionDetail`, `WalletQuery.Transaction` |
@@ -105,7 +105,7 @@ Status is what each route family does against the current Explorer runtime when 
 `/api/tx/:txid` and the rows of `/api/transactions/list` show one fee and name its source in `feeSource`:
 
 - `paid-fee`: `fee` is the [paid fee](explorer-plane.md#fees), which `paid_fee_zat` also carries. A proven zero fee shows as `0`.
-- `zip317-conventional`: the paid fee is unknown, so `fee` is the [conventional fee](explorer-plane.md#fees). `/api/tx/:txid` reads the conventional fee only while the Explorer advertises `explorer.transaction.detail_v5`.
+- `zip317-conventional`: the paid fee is unknown, so `fee` is the [conventional fee](explorer-plane.md#fees). `/api/tx/:txid` reads the conventional fee only while the Explorer advertises `explorer.transaction.detail_v1`.
 - `unavailable`: neither fee is known, and `fee` is `null`.
 - `coinbase`: `fee` is `null`.
 

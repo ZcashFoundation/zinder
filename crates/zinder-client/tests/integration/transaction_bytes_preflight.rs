@@ -1,10 +1,4 @@
-//! Typed preflight for the transaction-bytes capabilities.
-//!
-//! A client that needs raw transaction bytes requires
-//! [`Capability::TransactionBytes`] or
-//! [`Capability::TransactionBytesForProcessLifetime`] in its startup
-//! preflight, so a store that cannot serve bodies is rejected before the
-//! first transaction lookup.
+//! Check current transaction body availability through the typed client.
 
 use eyre::Result;
 use zinder_client::{
@@ -19,43 +13,26 @@ use super::{remote_chain_index::spawn_wallet_query, wallet_scan::serving_fixture
 
 const NETWORK: Network = Network::ZcashRegtest;
 
-/// The capabilities a client that caches raw bytes for its process lifetime
-/// requires, in the order a preflight reports them.
-const REQUIRED: [Capability; 3] = [
-    Capability::Transaction,
-    Capability::TransactionBytes,
-    Capability::TransactionBytesForProcessLifetime,
-];
+const REQUIRED: [Capability; 2] = [Capability::Transaction, Capability::TransactionBytes];
 
 #[tokio::test]
 async fn archive_store_passes_a_transaction_bytes_preflight() -> Result<()> {
     let descriptor = server_info_for(RawBlobRetention::All).await?;
     assert_eq!(missing_capabilities(&descriptor), Vec::<Capability>::new());
-    // The advertised strings parse to the typed variants, not `Unknown`.
-    for capability in [
-        Capability::TransactionBytes,
-        Capability::TransactionBytesForProcessLifetime,
-    ] {
-        assert!(
-            descriptor.capabilities.contains(&capability),
-            "ServerInfo did not parse {capability:?} to its typed variant: {:?}",
-            descriptor.capabilities
-        );
-    }
+    assert!(
+        descriptor
+            .capabilities
+            .contains(&Capability::TransactionBytes)
+    );
     Ok(())
 }
 
-/// A store without bodies and without a verified archive node advertises
-/// neither bytes capability, so the preflight names both.
 #[tokio::test]
 async fn lean_store_without_an_archive_node_fails_a_transaction_bytes_preflight() -> Result<()> {
     let descriptor = server_info_for(RawBlobRetention::None).await?;
     assert_eq!(
         missing_capabilities(&descriptor),
-        [
-            Capability::TransactionBytes,
-            Capability::TransactionBytesForProcessLifetime,
-        ]
+        [Capability::TransactionBytes,]
     );
     Ok(())
 }

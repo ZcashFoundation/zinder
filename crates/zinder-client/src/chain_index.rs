@@ -44,7 +44,6 @@ pub enum ChainEventStreamFamily {
     /// Every visible chain transition, including reorgs.
     Visible,
     /// Newly settled ranges, each ending at the settled tip of its full chain epoch.
-    /// The remote endpoint must support wallet contract revision 12 or later.
     Settled,
 }
 
@@ -1153,9 +1152,8 @@ pub trait ChainIndex: Send + Sync + 'static {
     ///   pin, the indexer still reports a pending transaction as
     ///   [`TxStatus::InMempool`] and returns this error only when the mempool
     ///   missed too.
-    /// - [`IndexerError::TransactionAbsenceUnverified`]: the server answered
-    ///   `NOT_FOUND` without the typed absence signal or history floor metadata,
-    ///   so the lookup result is ambiguous.
+    /// - [`IndexerError::RemoteFailure`] with [`crate::ErrorReason::ArtifactCorrupt`]
+    ///   when the writer's mempool miss lacks a valid absence proof.
     /// - [`IndexerError::ChainEpochPinUnavailable`]: the pinned epoch is not
     ///   served or, without a pin, the writer's mempool view has not yet caught
     ///   up with the writer's chain epoch. Retry the lookup.
@@ -1205,8 +1203,7 @@ pub trait ChainIndex: Send + Sync + 'static {
     /// A remote index checks that the endpoint advertises
     /// [`Capability::TransactionStatus`](crate::Capability::TransactionStatus)
     /// first and otherwise returns [`IndexerError::FailedPrecondition`]
-    /// without sending the request, because an endpoint without it would
-    /// ignore the status-only selector and read the body. Pinned lookups also
+    /// without sending the request. Pinned lookups also
     /// require [`Capability::VisibleTipPin`](crate::Capability::VisibleTipPin)
     /// on every attempt. A mined answer
     /// that still carries transaction bytes fails with
@@ -1507,8 +1504,7 @@ pub trait ChainIndex: Send + Sync + 'static {
 
     /// Opens a visible chain-event stream, or resumes the family of a supplied cursor.
     ///
-    /// [`crate::RemoteChainIndex`] verifies native wallet contract revision `17`
-    /// or later via `ServerInfo` before opening the stream.
+    /// [`crate::RemoteChainIndex`] verifies the wallet contract revision via `ServerInfo` before opening the stream.
     ///
     /// The stream fails with [`IndexerError::MalformedResponse`] instead of
     /// yielding an event whose `event_sequence` does not strictly increase or
@@ -1851,7 +1847,7 @@ mod tests {
 
         async fn server_info(&self) -> Result<ServerInfo, IndexerError> {
             let mut info = ServerInfo::new(Network::ZcashRegtest, "custom-index", "0.1.0");
-            info.capabilities = vec![Capability::CompactBlockScan];
+            info.capabilities = vec![Capability::CompactBlockRange];
             info.node = Some(NodeServerInfo::new(
                 Some("1.0.0".to_owned()),
                 vec!["jsonrpc".to_owned()],

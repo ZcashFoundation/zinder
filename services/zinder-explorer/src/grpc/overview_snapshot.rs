@@ -30,7 +30,7 @@ use zinder_materialized_views::{
 use zinder_proto::ZINDER_ERROR_DOMAIN;
 use zinder_proto::capabilities::{
     EXPLORER_OVERVIEW_SNAPSHOT_V1, WALLET_READ_CHAIN_VALUE_POOLS_AT_TIP_V1,
-    WALLET_SNAPSHOT_MEMPOOL_V4,
+    WALLET_SNAPSHOT_MEMPOOL_V1,
 };
 use zinder_proto::v1::explorer::{
     BlockSummary, BlockSummaryRecord, OverviewFeeSummary, OverviewMempool, OverviewSnapshotRequest,
@@ -405,7 +405,7 @@ async fn aggregate_mempool_summary(
     .await
     {
         Ok(drained) => drained,
-        Err(status) if is_endpoint_capability_unavailable(&status, WALLET_SNAPSHOT_MEMPOOL_V4) => {
+        Err(status) if is_endpoint_capability_unavailable(&status, WALLET_SNAPSHOT_MEMPOOL_V1) => {
             return Ok(None);
         }
         Err(status) => return Err(status),
@@ -672,12 +672,12 @@ mod tests {
             ZINDER_ERROR_DOMAIN,
             endpoint_reason,
             endpoint_reason,
-            WALLET_SNAPSHOT_MEMPOOL_V4,
+            WALLET_SNAPSHOT_MEMPOOL_V1,
         );
 
         assert!(is_endpoint_capability_unavailable(
             &status,
-            WALLET_SNAPSHOT_MEMPOOL_V4
+            WALLET_SNAPSHOT_MEMPOOL_V1
         ));
     }
 
@@ -689,12 +689,12 @@ mod tests {
             ZINDER_ERROR_DOMAIN,
             endpoint_reason,
             endpoint_reason,
-            WALLET_SNAPSHOT_MEMPOOL_V4,
+            WALLET_SNAPSHOT_MEMPOOL_V1,
         );
 
         assert!(!is_endpoint_capability_unavailable(
             &status,
-            WALLET_SNAPSHOT_MEMPOOL_V4
+            WALLET_SNAPSHOT_MEMPOOL_V1
         ));
     }
 
@@ -706,12 +706,12 @@ mod tests {
             "foreign.example",
             endpoint_reason,
             endpoint_reason,
-            WALLET_SNAPSHOT_MEMPOOL_V4,
+            WALLET_SNAPSHOT_MEMPOOL_V1,
         );
 
         assert!(!is_endpoint_capability_unavailable(
             &status,
-            WALLET_SNAPSHOT_MEMPOOL_V4
+            WALLET_SNAPSHOT_MEMPOOL_V1
         ));
     }
 
@@ -723,12 +723,12 @@ mod tests {
             ZINDER_ERROR_DOMAIN,
             ErrorReason::DependencyNotConfigured.as_str_name(),
             endpoint_reason,
-            WALLET_SNAPSHOT_MEMPOOL_V4,
+            WALLET_SNAPSHOT_MEMPOOL_V1,
         );
 
         assert!(!is_endpoint_capability_unavailable(
             &status,
-            WALLET_SNAPSHOT_MEMPOOL_V4
+            WALLET_SNAPSHOT_MEMPOOL_V1
         ));
     }
 
@@ -740,12 +740,12 @@ mod tests {
             ZINDER_ERROR_DOMAIN,
             endpoint_reason,
             ErrorReason::DependencyNotConfigured.as_str_name(),
-            WALLET_SNAPSHOT_MEMPOOL_V4,
+            WALLET_SNAPSHOT_MEMPOOL_V1,
         );
 
         assert!(!is_endpoint_capability_unavailable(
             &status,
-            WALLET_SNAPSHOT_MEMPOOL_V4
+            WALLET_SNAPSHOT_MEMPOOL_V1
         ));
     }
 
@@ -762,7 +762,7 @@ mod tests {
 
         assert!(!is_endpoint_capability_unavailable(
             &status,
-            WALLET_SNAPSHOT_MEMPOOL_V4
+            WALLET_SNAPSHOT_MEMPOOL_V1
         ));
     }
 
@@ -771,7 +771,7 @@ mod tests {
         let endpoint_reason = ErrorReason::EndpointCapabilityUnavailable.as_str_name();
         let mut details = ErrorDetails::with_precondition_failure_violation(
             endpoint_reason,
-            WALLET_SNAPSHOT_MEMPOOL_V4,
+            WALLET_SNAPSHOT_MEMPOOL_V1,
             "test precondition",
         );
         details.add_precondition_failure_violation(
@@ -784,7 +784,7 @@ mod tests {
 
         assert!(!is_endpoint_capability_unavailable(
             &status,
-            WALLET_SNAPSHOT_MEMPOOL_V4
+            WALLET_SNAPSHOT_MEMPOOL_V1
         ));
     }
 
@@ -843,7 +843,7 @@ mod tests {
 
         assert!(!is_endpoint_capability_unavailable(
             &status,
-            WALLET_SNAPSHOT_MEMPOOL_V4
+            WALLET_SNAPSHOT_MEMPOOL_V1
         ));
     }
 }

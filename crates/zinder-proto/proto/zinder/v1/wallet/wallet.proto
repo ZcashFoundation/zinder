@@ -440,8 +440,7 @@ message CompactBlocksInRangeRequest {
   // name the same epoch. Servers advertise `wallet.read.visible_tip_pin_v1`.
   optional BlockTip at_visible_tip = 5;
 
-  // Pools to include. Empty includes every pool. Ascending requests without
-  // this field work on endpoints that advertise only the v2 capability.
+  // Pools to include. Empty includes every pool.
   repeated CompactPool pool_types = 4;
 }
 
@@ -573,10 +572,8 @@ message TransactionRequest {
   // block location and chain context and never `raw_transaction_bytes`, so
   // it succeeds when the server cannot supply the body and never fails with
   // `TRANSACTION_BODY_UNAVAILABLE`. Mempool and absence answers are
-  // unchanged. Requires `wallet.read.transaction_status_v1`, from contract
-  // revision 19; a server without it refuses the request with
-  // `ENDPOINT_CAPABILITY_UNAVAILABLE`, and an older server ignores the field
-  // and answers as if it were unset, so check the capability first.
+  // unchanged. Requires `wallet.read.transaction_status_v1`. A server
+  // without this capability returns `ENDPOINT_CAPABILITY_UNAVAILABLE`.
   bool status_only = 4;
 }
 
@@ -636,7 +633,7 @@ message MinedTransaction {
   // source exists. A located body that node does not return, as a pruned
   // node answers for a body it dropped, fails the lookup with
   // `TRANSACTION_BODY_UNAVAILABLE` instead. The
-  // `wallet.read.transaction_bytes_v2` capability says every body is
+  // `wallet.read.transaction_bytes_v1` capability says every body is
   // available: the store retains them, or that node is a verified archive
   // now. Without it, clients still branch on presence.
   optional bytes raw_transaction_bytes = 3;
@@ -827,8 +824,7 @@ message TreeStateResponse {
   // Encoded tree-state payload bytes.
   bytes payload_bytes = 4;
 
-  // Block timestamp in Unix seconds. Presence is required by contract
-  // revision 2 so clients can reject responses from older implementations.
+  // Required block timestamp in Unix seconds.
   optional uint32 block_time_seconds = 5;
 }
 
@@ -1597,8 +1593,8 @@ message TransparentUnspentOutput {
   // Position of the creating transaction inside its block, for script and
   // post-quantum outputs alike. A coinbase output has position 0. Set by
   // servers that advertise
-  // `wallet.address.transparent_unspent_output_tx_index_v1`, from contract
-  // revision 19; absent from earlier servers, so absence is not position 0.
+  // `wallet.address.transparent_unspent_output_tx_index_v1`. An absent
+  // position leaves the coinbase status unknown.
   optional uint32 tx_index_in_block = 8;
 }
 
@@ -1878,7 +1874,7 @@ service WalletQuery {
   // UNAVAILABLE and `BROADCAST_BUDGET_EXHAUSTED`.
   rpc BroadcastTransaction(BroadcastTransactionRequest) returns (BroadcastTransactionResponse);
 
-  // Stream replayable chain events. From contract revision 12, a subscription
+  // Stream replayable chain events. A subscription
   // whose resolved family is Settled carries initial gRPC metadata
   // `zinder-chain-event-family: settled`, including when resuming from a cursor.
   rpc ChainEvents(ChainEventsRequest) returns (stream ChainEventEnvelope);
@@ -1914,7 +1910,7 @@ service WalletQuery {
   // one chain epoch. A store whose history starts after a checkpoint cannot
   // prove an outpoint absent, so a request that misses one fails with
   // `FAILED_PRECONDITION` and `CANONICAL_HISTORY_UNAVAILABLE`. Capability:
-  // `wallet.read.transparent_outpoint_spend_status_v2`.
+  // `wallet.read.transparent_outpoint_spend_status_v1`.
   rpc TransparentOutpointSpendStatus(TransparentOutpointSpendStatusRequest)
       returns (TransparentOutpointSpendStatusResponse);
 

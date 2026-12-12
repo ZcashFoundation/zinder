@@ -656,7 +656,7 @@ impl<NativeIngest>
     /// does not return fails with [`QueryError::TransactionBodyUnavailable`],
     /// never with an absence.
     ///
-    /// `wallet.read.transaction_bytes_v2` is advertised only while the node
+    /// `wallet.read.transaction_bytes_v1` is advertised only while the node
     /// passes verification against the served chain and reports archive
     /// storage: a pruned node can drop historical bodies. The task
     /// [`Self::spawn_node_readiness_probe`] starts re-evaluates it once per
@@ -685,7 +685,7 @@ impl<NativeIngest>
 
     /// Re-evaluates whether the node that supplies omitted transaction
     /// bodies is a verified archive, which gates
-    /// `wallet.read.transaction_bytes_v2`, and returns the outcome.
+    /// `wallet.read.transaction_bytes_v1`, and returns the outcome.
     ///
     /// The readiness probe calls this once per poll interval; a query
     /// without a node byte source returns `false`.

@@ -1,0 +1,7 @@
+kind: changed
+body: The native wire contract resets to revision 1 and every capability now ends in `_v1`. Upgrade servers and `zinder-client` together, use `Capability::CompactBlockRange` for descending and pool-filtered scans, and check `Capability::TransactionBytes` on a fresh `ServerInfo` before each request. Handle a malformed mempool absence proof as `IndexerError::RemoteFailure` with `ErrorReason::ArtifactCorrupt`. The client no longer exposes `TransactionAbsenceUnverified`.
+time: 2026-12-12T05:28:23.872268555Z
+custom:
+    Bump: major
+    PR: "1115"
+    Upgrade: compatible

@@ -21,7 +21,7 @@ use zinder_core::{
     },
     zip317_conventional_fee_zat,
 };
-use zinder_proto::capabilities::EXPLORER_TRANSACTION_DETAIL_V5;
+use zinder_proto::capabilities::EXPLORER_TRANSACTION_DETAIL_V1;
 use zinder_proto::wire::{TRANSPARENT_OUTPUT_SPENT_BY_FIELD_PATH, encode_privacy_shape};
 
 use zinder_materialized_views::MaterializedViewRead;
@@ -162,7 +162,7 @@ fn transaction_detail_response(
     )?;
     let mut freshness = build_explorer_freshness(
         materialized_view_store,
-        EXPLORER_TRANSACTION_DETAIL_V5,
+        EXPLORER_TRANSACTION_DETAIL_V1,
         Some(chain_epoch),
         0,
     )?;

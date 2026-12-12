@@ -74,13 +74,8 @@ A cursor records its family. With `after_cursor`, the cursor's family applies.
 The request's `family` must be left at its default or match the cursor, or the
 request fails with `INVALID_ARGUMENT`.
 
-A server that advertises `contract_revision` 12 or later sends
-`zinder-chain-event-family: settled` in the initial gRPC metadata whenever the
-resolved family is Settled, including on cursor resume. A server below revision
-12 can stay silent as blocks settle, so custom gRPC clients should check
-`ServerInfo` before subscribing to Settled; `zinder-client` requires
-`contract_revision` 17 or later and validates the serving channel before
-subscribing.
+The server sends `zinder-chain-event-family: settled` in the initial gRPC
+metadata whenever the resolved family is Settled, including on cursor resume.
 
 ## Resume with a cursor
 
@@ -119,12 +114,9 @@ The stream continues only with later events. If you disconnect before applying
 the replacement, reconnect with your saved cursor and the server computes
 recovery against the tip it then serves.
 
-Durable synthesized-reorg recovery across pruning was added in
-`contract_revision` 10, and the current `zinder-client` Rust SDK requires
-`contract_revision` 18 or later (`MIN_SUPPORTED_CONTRACT_REVISION = 18`). Before
-opening `ChainEvents`, `zinder-client` validates `ServerInfo` on the serving
-channel and rejects servers below revision 18 with `FailedPrecondition` before
-subscribing. If the revision lookup times out
+Before opening `ChainEvents`, `zinder-client` validates `ServerInfo` on the
+serving channel. It rejects a missing or zero contract revision with
+`FailedPrecondition`. If the revision lookup times out
 or `ServerInfo` is unavailable, the SDK returns `ServiceUnavailable`.
 Reconnect with your last saved cursor.
 

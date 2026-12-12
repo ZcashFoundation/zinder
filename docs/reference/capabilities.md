@@ -15,11 +15,10 @@ version. Every string has this shape:
 {surface}.{noun}.{operation}_v{N}
 ```
 
-For example, `wallet.read.compact_block_range_v2` gates
+For example, `wallet.read.compact_block_range_v1` gates
 `WalletQuery.CompactBlocksInRange`.
 
-- Match strings exactly. The `_vN` suffix is part of the identity, so
-  `_v2` is a different capability from `_v1`, not an upgrade of it.
+- Match strings exactly, including the version suffix. Every current capability uses `_v1`.
 - A server advertises a capability only when the endpoint it composed can
   serve it: the method, the stored data it needs, and the providers behind
   it. Wallet capabilities describe the admitted runtime. A temporary outage
@@ -29,20 +28,15 @@ For example, `wallet.read.compact_block_range_v2` gates
 - A method can exist in the protobuf schema without its capability being
   advertised. On `WalletQuery`, calling such a method fails with
   `ENDPOINT_CAPABILITY_UNAVAILABLE`.
-- Field capabilities, such as `wallet.read.transaction_bytes_v2`, gate an
+- Field capabilities, such as `wallet.read.transaction_bytes_v1`, gate an
   optional field on another method. Without the capability, the field is
   absent, and absence says nothing about the chain. One case differs: a
   store without transaction bodies whose `[node]` is not a verified archive
-  withholds `wallet.read.transaction_bytes_v2`, yet `Transaction` still
+  withholds `wallet.read.transaction_bytes_v1`, yet `Transaction` still
   carries the bodies that node returns and fails with
   `TRANSACTION_BODY_UNAVAILABLE` for one it does not. That capability is
   also the only one that can change while `zinder-query` runs, so read it
   from `ServerInfo`, which reports it per request, rather than caching it.
-  `wallet.read.transaction_bytes_v1` is advertised only by a store that
-  retains every body, together with `_v2`.
-  A client that needs bytes requires `_v2` and reads it per request, or
-  requires `_v1` when it checks once and caches the answer for its process
-  lifetime.
 - Capability names describe meaning, not implementation. They never name a
   storage engine, a transport, or a consumer product.
 
@@ -56,7 +50,7 @@ For example, `wallet.read.compact_block_range_v2` gates
 | Operator or dashboard | The `capabilities` field of `/healthz` on the operational endpoint. The Explorer and `zinder-query` report their startup snapshot here; use `ServerInfo` for current capabilities |
 | Lightwalletd client | None. `CompactTxStreamer` has no capability strings; see [Lightwalletd compatibility](lightwalletd-compatibility.md). |
 
-The same `ServerInfo` also carries `contract_revision`, which increases when
+The server reports `contract_revision` 1 in `ServerInfo`. This number increases when
 the meaning of an existing wire surface changes. A client can require a
 minimum revision as well as specific capabilities. `zinder-query` and
 `zinder-compat-lightwalletd` admit ingest control only at their own contract
@@ -76,30 +70,15 @@ if info.supports(Capability::Broadcast) {
 }
 ```
 
-The transaction-bytes strings have typed variants. Check
-`Capability::TransactionBytes` (`wallet.read.transaction_bytes_v2`) on the
-`ServerInfo` you fetch for each request, and
-`Capability::TransactionBytesForProcessLifetime`
-(`wallet.read.transaction_bytes_v1`) when you check once at startup and cache
-the answer:
-
-```rust
-// Per request: re-read ServerInfo, because this one can change while the server runs.
-if info.supports(Capability::TransactionBytes) {
-    // `Transaction` carries raw bytes for this request.
-}
-
-// Startup preflight whose answer is cached for the process lifetime.
-if info.supports(Capability::TransactionBytesForProcessLifetime) {
-    // The store retains every transaction body.
-}
-```
+If you need raw transaction bytes, check `Capability::TransactionBytes`
+on a fresh `ServerInfo` before each request. An endpoint that depends on
+an archive node can lose access to historical bodies while it runs.
 
 These wallet strings have no typed variant and arrive as
 `Capability::Unknown`: `wallet.read.block_header_by_selector_v1`,
-`wallet.read.compact_block_at_v2`, and
-`wallet.read.latest_tree_state_checkpoint_v2`. To check one, call
-`info.has("wallet.read.compact_block_at_v2")` with the exact string.
+`wallet.read.compact_block_at_v1`, and
+`wallet.read.latest_tree_state_checkpoint_v1`. To check one, call
+`info.has("wallet.read.compact_block_at_v1")` with the exact string.
 
 `WalletServerInfo.node` is a different list. It holds the capabilities that
 the first verified broadcast node reported, and it stays empty until a node
@@ -117,54 +96,52 @@ wallet.read.visible_tip_block_v1
 wallet.read.settled_tip_block_v1
 wallet.read.block_id_by_selector_v1
 wallet.read.block_header_by_selector_v1
-wallet.read.compact_block_at_v2
-wallet.read.compact_block_range_v2
-wallet.read.compact_block_range_v3
+wallet.read.compact_block_at_v1
+wallet.read.compact_block_range_v1
 wallet.read.wide_compact_block_range_v1
 wallet.read.visible_tip_pin_v1
 wallet.read.compact_nullifier_range_v1
 wallet.read.standard_fee_v1
-wallet.address.transparent_balances_v2
-wallet.address.transparent_batch_unspent_outputs_v2
-wallet.read.compact_block_ironwood_v2
+wallet.address.transparent_balances_v1
+wallet.address.transparent_batch_unspent_outputs_v1
+wallet.read.compact_block_ironwood_v1
 wallet.read.full_block_at_v1
 wallet.read.full_block_range_v1
-wallet.read.tree_state_at_height_v2
-wallet.read.latest_tree_state_checkpoint_v2
+wallet.read.tree_state_at_height_v1
+wallet.read.latest_tree_state_checkpoint_v1
 wallet.read.subtree_roots_in_range_v1
 wallet.read.subtree_roots_ironwood_v1
-wallet.read.transaction_by_id_v3
+wallet.read.transaction_by_id_v1
 wallet.read.transaction_status_v1
 wallet.read.transaction_bytes_v1
-wallet.read.transaction_bytes_v2
-wallet.read.server_info_v2
+wallet.read.server_info_v1
 wallet.read.network_upgrade_activations_v1
 wallet.broadcast.transaction_v1
 wallet.events.chain_v1
-wallet.snapshot.mempool_v4
-wallet.events.mempool_v3
+wallet.snapshot.mempool_v1
+wallet.events.mempool_v1
 wallet.read.chain_value_pools_at_tip_v1
-wallet.address.transparent_unspent_outputs_v2
+wallet.address.transparent_unspent_outputs_v1
 wallet.address.transparent_unspent_output_tx_index_v1
-wallet.address.transparent_history_v2
-wallet.read.transparent_outpoint_spend_status_v2
+wallet.address.transparent_history_v1
+wallet.read.transparent_outpoint_spend_status_v1
 explorer.server_info_v1
-explorer.transaction.detail_v5
+explorer.transaction.detail_v1
 explorer.block.summary_v1
-explorer.block.production_series_v2
+explorer.block.production_series_v1
 explorer.block.production_time_range_v1
 explorer.block.detail_v1
-explorer.block.transactions_v2
+explorer.block.transactions_v1
 explorer.block.final_note_commitment_roots_v1
 explorer.block.activity_distribution_v1
-explorer.search_v2
+explorer.search_v1
 explorer.commitment_root.search_v1
 explorer.commitment_root.displaced_matches_v1
 explorer.mempool.summary_v1
 explorer.mempool.snapshot_v1
 explorer.mempool.activity_v1
-explorer.transparent_address.activity_v3
-explorer.transparent_address.deltas_v2
+explorer.transparent_address.activity_v1
+explorer.transparent_address.deltas_v1
 explorer.fee.summary_v1
 explorer.fee.conventional_distribution_v1
 explorer.fee.paid_distribution_v1
@@ -181,12 +158,11 @@ explorer.chain.displaced_block_history_v1
 explorer.chain.displaced_block_detail_v1
 explorer.mempool.event_counts_v1
 explorer.transaction.fees_v1
-explorer.transaction.history_v1
 explorer.transaction.recent_v1
-explorer.transaction.history_v2
+explorer.transaction.history_v1
 explorer.transaction.intrinsic_value_balances_v1
-explorer.transaction.component_summary_v2
-explorer.transparent_address.ranking_v2
+explorer.transaction.component_summary_v1
+explorer.transparent_address.ranking_v1
 explorer.overview.snapshot_v1
 explorer.migration.overview_v1
 explorer.migration.cohorts_v1
@@ -199,7 +175,7 @@ explorer.migration.denominations_v1
 `zinder-query` derives its wallet capability set once, after it admits its
 storage and its ingest control connection, and keeps it for the life of the
 process, with one exception: on a store without transaction bodies,
-`wallet.read.transaction_bytes_v2` follows its node's current standing and
+`wallet.read.transaction_bytes_v1` follows its node's current standing and
 can appear or go away while the query runs. The admitted storage and
 dependencies determine the set.
 `storage.raw_blob_policy` on the reader sets minimum retention. An admitted
@@ -207,9 +183,6 @@ primary may retain additional blobs, and capabilities reflect the primary's
 persisted retention.
 
 "Always" below means every `zinder-query` that starts advertises it.
-A `CompactBlocksInRange` request that asks for a descending range or a
-pool filter fails with `ENDPOINT_CAPABILITY_UNAVAILABLE` on a server that
-does not advertise `wallet.read.compact_block_range_v3`.
 
 | Capability | Gates | Advertised when |
 | --- | --- | --- |
@@ -217,53 +190,51 @@ does not advertise `wallet.read.compact_block_range_v3`.
 | `wallet.read.settled_tip_block_v1` | `SettledTipBlock` | Always |
 | `wallet.read.block_id_by_selector_v1` | `BlockIdBySelector` | Always |
 | `wallet.read.block_header_by_selector_v1` | `BlockHeaderBySelector` | Always |
-| `wallet.read.compact_block_at_v2` | `CompactBlock` | Always |
-| `wallet.read.compact_block_range_v2` | `CompactBlocksInRange` | Always |
-| `wallet.read.compact_block_range_v3` | Descending ranges and pool filters on `CompactBlocksInRange` | Always |
+| `wallet.read.compact_block_at_v1` | `CompactBlock` | Always |
+| `wallet.read.compact_block_range_v1` | `CompactBlocksInRange` in either direction with optional pool filters | Always |
 | `wallet.read.wide_compact_block_range_v1` | Ranges wider than 1,000 blocks on `CompactBlocksInRange` | Always |
 | `wallet.read.visible_tip_pin_v1` | `at_visible_tip` epoch pins on every pinnable method ([How reads stay consistent](../architecture/wallet-data-plane.md#how-reads-stay-consistent)) | Always |
 | `wallet.read.compact_nullifier_range_v1` | `CompactNullifiersInRange` | Always |
 | `wallet.read.standard_fee_v1` | `StandardFee` | With a configured upstream node; reads require verification |
-| `wallet.address.transparent_balances_v2` | `TransparentAddressBalances` | Always |
-| `wallet.address.transparent_batch_unspent_outputs_v2` | `TransparentAddressesUnspentOutputs` | Always |
-| `wallet.read.compact_block_ironwood_v2` | Ironwood fields on compact blocks | Always |
+| `wallet.address.transparent_balances_v1` | `TransparentAddressBalances` | Always |
+| `wallet.address.transparent_batch_unspent_outputs_v1` | `TransparentAddressesUnspentOutputs` | Always |
+| `wallet.read.compact_block_ironwood_v1` | Ironwood fields on compact blocks | Always |
 | `wallet.read.full_block_at_v1` | `FullBlock` | The admitted canonical store retains all raw blobs |
 | `wallet.read.full_block_range_v1` | `FullBlocksInRange` | The admitted canonical store retains all raw blobs |
-| `wallet.read.tree_state_at_height_v2` | `TreeStateAtHeight` | Always |
-| `wallet.read.latest_tree_state_checkpoint_v2` | `LatestTreeStateCheckpoint` | Always |
+| `wallet.read.tree_state_at_height_v1` | `TreeStateAtHeight` | Always |
+| `wallet.read.latest_tree_state_checkpoint_v1` | `LatestTreeStateCheckpoint` | Always |
 | `wallet.read.subtree_roots_in_range_v1` | `SubtreeRoots` | Always |
 | `wallet.read.subtree_roots_ironwood_v1` | Ironwood protocol on `SubtreeRoots` | Always |
-| `wallet.read.transaction_by_id_v3` | `Transaction` | Ingest control serves mempool transaction lookups |
+| `wallet.read.transaction_by_id_v1` | `Transaction` | Ingest control serves mempool transaction lookups |
 | `wallet.read.transaction_status_v1` | `status_only` on `Transaction`, which answers a mined transaction without reading its body | As above |
-| `wallet.read.transaction_bytes_v1` | `raw_transaction_bytes` on `Transaction`, for the life of the process | As above, and the admitted query retains every transaction body itself |
-| `wallet.read.transaction_bytes_v2` | `raw_transaction_bytes` on `Transaction` | As above, and the admitted query retains transaction bodies, or its `[node]` currently passes verification against the served chain and reports archive storage, re-evaluated once per `[node.health].poll_interval` |
-| `wallet.read.server_info_v2` | `ServerInfo` | Always |
+| `wallet.read.transaction_bytes_v1` | `raw_transaction_bytes` on `Transaction` | As above, and the admitted query retains transaction bodies, or its `[node]` currently passes verification against the served chain and reports archive storage, re-evaluated once per `[node.health].poll_interval` |
+| `wallet.read.server_info_v1` | `ServerInfo` | Always |
 | `wallet.read.network_upgrade_activations_v1` | `NetworkUpgradeActivations` | Always |
 | `wallet.broadcast.transaction_v1` | `BroadcastTransaction` | A `[node]` endpoint is configured |
 | `wallet.events.chain_v1` | `ChainEvents` | Always |
-| `wallet.snapshot.mempool_v4` | `MempoolSnapshot` | Ingest control serves mempool snapshots |
-| `wallet.events.mempool_v3` | `MempoolEvents` | Ingest control serves mempool events |
+| `wallet.snapshot.mempool_v1` | `MempoolSnapshot` | Ingest control serves mempool snapshots |
+| `wallet.events.mempool_v1` | `MempoolEvents` | Ingest control serves mempool events |
 | `wallet.read.chain_value_pools_at_tip_v1` | `ChainValuePoolsAtTip` | Never; `zinder-query` does not serve it |
-| `wallet.address.transparent_unspent_outputs_v2` | `TransparentAddressUnspentOutputs` | Always |
+| `wallet.address.transparent_unspent_outputs_v1` | `TransparentAddressUnspentOutputs` | Always |
 | `wallet.address.transparent_unspent_output_tx_index_v1` | `tx_index_in_block` on `TransparentAddressUnspentOutputs` and `TransparentAddressesUnspentOutputs` outputs | Always |
-| `wallet.address.transparent_history_v2` | `TransparentAddressTxIdsInRange` | Always |
-| `wallet.read.transparent_outpoint_spend_status_v2` | `TransparentOutpointSpendStatus` | Always |
+| `wallet.address.transparent_history_v1` | `TransparentAddressTxIdsInRange` | Always |
+| `wallet.read.transparent_outpoint_spend_status_v1` | `TransparentOutpointSpendStatus` | Always |
 
 `zinder-ingest` serves every mempool lookup, so the three
 ingest-control conditions hold in a normal deployment.
 
-The four `wallet.address.*_v2` capabilities accept a post-quantum address
+The four `wallet.address.*_v1` capabilities accept a post-quantum address
 as well as a script address, and their unspent outputs carry a post-quantum
 output's lock rather than a script; see
 [Transparent address data](../architecture/wallet-data-plane.md#transparent-address-data).
 
 Every lock hash is tagged, so a script's lock hash differs from the plain
-SHA-256 of its `scriptPubKey`. `wallet.read.transaction_by_id_v3`,
-`wallet.snapshot.mempool_v4`, and `wallet.events.mempool_v3` carry tagged
+SHA-256 of its `scriptPubKey`. `wallet.read.transaction_by_id_v1`,
+`wallet.snapshot.mempool_v1`, and `wallet.events.mempool_v1` carry tagged
 output lock hashes in mempool entries, and so do ingest control's
-`ingest.control.mempool_snapshot_v4`, `ingest.control.mempool_transaction_v3`,
-and `ingest.control.mempool_events_v3`.
-`wallet.read.transparent_outpoint_spend_status_v2` reports an `input_index`
+`ingest.control.mempool_snapshot_v1`, `ingest.control.mempool_transaction_v1`,
+and `ingest.control.mempool_events_v1`.
+`wallet.read.transparent_outpoint_spend_status_v1` reports an `input_index`
 that can number a post-quantum input. The Explorer capabilities that carry
 lock hashes are listed under [Explorer capabilities](#explorer-capabilities).
 
@@ -294,7 +265,7 @@ for `storage.path` is open.
 | Capability | Gates | Advertised when |
 | --- | --- | --- |
 | `explorer.server_info_v1` | `ServerInfo` | Always |
-| `explorer.search_v2` | `Search` | Wallet query |
+| `explorer.search_v1` | `Search` | Wallet query |
 | `explorer.mempool.summary_v1` | `MempoolSummary` | Wallet query |
 | `explorer.mempool.snapshot_v1` | `MempoolSnapshot` | Wallet query |
 | `explorer.mempool.activity_v1` | `MempoolActivity` | Wallet query |
@@ -303,25 +274,24 @@ for `storage.path` is open.
 | `explorer.chain.reorg_history_v1` | `ChainReorgHistory` | Views |
 | `explorer.chain.displaced_block_history_v1` | `DisplacedBlockHistory` | Canonical store |
 | `explorer.chain.displaced_block_detail_v1` | `DisplacedBlockDetail` | Canonical store |
-| `explorer.transaction.detail_v5` | `TransactionDetail` | Views and wallet query |
+| `explorer.transaction.detail_v1` | `TransactionDetail` | Views and wallet query |
 | `explorer.transaction.fees_v1` | Input values and paid fee on `TransactionDetail` | Views and wallet query |
 | `explorer.transaction.intrinsic_value_balances_v1` | `intrinsic_value_balances` on `TransactionDetail` and `TransactionHistory` | Views, wallet query, and canonical store |
 | `explorer.transaction.recent_v1` | `RecentTransactions` | Views and wallet query |
-| `explorer.transaction.component_summary_v2` | `TransactionComponentSummary` | Views and wallet query |
-| `explorer.transaction.history_v1` | `TransactionHistory` | Wallet query, and the transaction history view has data |
-| `explorer.transaction.history_v2` | `TransactionHistory` | Wallet query, canonical store, and complete transaction-history coverage matching the canonical tip |
+| `explorer.transaction.component_summary_v1` | `TransactionComponentSummary` | Views and wallet query |
+| `explorer.transaction.history_v1` | `TransactionHistory` with a read fence, verified coverage, and count scope | Wallet query, canonical store, and complete transaction-history coverage matching the canonical tip |
 | `explorer.block.summary_v1` | `BlockSummariesInRange` | Views and wallet query |
-| `explorer.block.production_series_v2` | `BlockProductionSeries` | Views and canonical store |
+| `explorer.block.production_series_v1` | `BlockProductionSeries` | Views and canonical store |
 | `explorer.block.production_time_range_v1` | `BlockProductionInTimeRange` | Views, canonical store, and the block production time view covers the chain |
 | `explorer.block.detail_v1` | `BlockDetail` | Views and wallet query |
-| `explorer.block.transactions_v2` | `BlockTransactions` | Views, wallet query, and canonical store |
+| `explorer.block.transactions_v1` | `BlockTransactions` | Views, wallet query, and canonical store |
 | `explorer.block.final_note_commitment_roots_v1` | `final_note_commitment_roots` on `BlockTransactions` | Views, wallet query, and canonical store |
 | `explorer.block.activity_distribution_v1` | `BlockActivityDistribution` | Views and wallet query |
 | `explorer.commitment_root.search_v1` | `CommitmentRootSearch` | Views and canonical store |
 | `explorer.commitment_root.displaced_matches_v1` | Displaced matches and coverage on `CommitmentRootSearch` | Views and canonical store |
-| `explorer.transparent_address.activity_v3` | `TransparentAddressActivity` | Views and wallet query, and the address ranking is built |
-| `explorer.transparent_address.ranking_v2` | `TransparentAddressRanking` | Views and wallet query, and the address ranking is built |
-| `explorer.transparent_address.deltas_v2` | `TransparentAddressDeltas` | Views and wallet query |
+| `explorer.transparent_address.activity_v1` | `TransparentAddressActivity` | Views and wallet query, and the address ranking is built |
+| `explorer.transparent_address.ranking_v1` | `TransparentAddressRanking` | Views and wallet query, and the address ranking is built |
+| `explorer.transparent_address.deltas_v1` | `TransparentAddressDeltas` | Views and wallet query |
 | `explorer.fee.summary_v1` | `FeeSummary` | Views and wallet query |
 | `explorer.fee.conventional_distribution_v1` | `ConventionalFeeDistribution` | Views and wallet query, and the distribution covers the chain |
 | `explorer.fee.paid_distribution_v1` | `PaidFeeDistribution` | Unadvertised. The materializer builds the `paid_fee_distribution` view, but `zinder-explorer` does not serve it |
@@ -344,9 +314,9 @@ These explorer capabilities are defined on the wire but a Zinder deployment neve
 - `explorer.mempool.event_counts_v1`
 - `explorer.value_pool.summary_v1`
 
-`explorer.search_v2`, `explorer.transparent_address.activity_v3`,
-`explorer.transparent_address.deltas_v2`, `explorer.transparent_address.ranking_v2`,
-and `explorer.transaction.detail_v5` take and return tagged lock hashes and
+`explorer.search_v1`, `explorer.transparent_address.activity_v1`,
+`explorer.transparent_address.deltas_v1`, `explorer.transparent_address.ranking_v1`,
+and `explorer.transaction.detail_v1` take and return tagged lock hashes and
 name post-quantum keys.
 
 [Explorer plane](../architecture/explorer-plane.md) describes what each
@@ -369,11 +339,11 @@ presets then require a `[node]`. As a result:
 
 - `wallet.read.standard_fee_v1` and `wallet.broadcast.transaction_v1` are
   advertised.
-- `wallet.read.transaction_bytes_v2` needs that `[node]` to pass verification
+- `wallet.read.transaction_bytes_v1` needs that `[node]` to pass verification
   and report archive storage.
-- `wallet.read.full_block_at_v1`, `wallet.read.full_block_range_v1`, and
-  `wallet.read.transaction_bytes_v1` are absent. `--full-blocks` sets
-  `storage.raw_blob_policy = "all"`, which advertises them.
+- `wallet.read.full_block_at_v1` and `wallet.read.full_block_range_v1` are absent.
+  With `--full-blocks`, the store retains all raw blobs and provides both
+  full-block capabilities and transaction bytes independently of the node.
 
 Several explorer conditions need the materialized views to cover the chain, so
 a freshly started `explorer` preset advertises fewer strings until the views

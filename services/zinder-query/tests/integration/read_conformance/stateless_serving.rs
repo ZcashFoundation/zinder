@@ -25,8 +25,8 @@ use zinder_core::{
 use zinder_proto::{
     CONTRACT_REVISION,
     capabilities::{
-        INGEST_CONTROL_MEMPOOL_EVENTS_V3, INGEST_CONTROL_MEMPOOL_SNAPSHOT_V4,
-        INGEST_CONTROL_MEMPOOL_TRANSACTION_V3, INGEST_CONTROL_SERVER_INFO_V1,
+        INGEST_CONTROL_MEMPOOL_EVENTS_V1, INGEST_CONTROL_MEMPOOL_SNAPSHOT_V1,
+        INGEST_CONTROL_MEMPOOL_TRANSACTION_V1, INGEST_CONTROL_SERVER_INFO_V1,
         INGEST_CONTROL_WRITER_STATUS_V1,
     },
     v1::{
@@ -474,9 +474,9 @@ impl IngestControl for SharedKeyMempoolIngest {
             capabilities: vec![
                 INGEST_CONTROL_SERVER_INFO_V1.to_owned(),
                 INGEST_CONTROL_WRITER_STATUS_V1.to_owned(),
-                INGEST_CONTROL_MEMPOOL_SNAPSHOT_V4.to_owned(),
-                INGEST_CONTROL_MEMPOOL_TRANSACTION_V3.to_owned(),
-                INGEST_CONTROL_MEMPOOL_EVENTS_V3.to_owned(),
+                INGEST_CONTROL_MEMPOOL_SNAPSHOT_V1.to_owned(),
+                INGEST_CONTROL_MEMPOOL_TRANSACTION_V1.to_owned(),
+                INGEST_CONTROL_MEMPOOL_EVENTS_V1.to_owned(),
             ],
         };
         Ok(Response::new(ingest::ServerInfoResponse {

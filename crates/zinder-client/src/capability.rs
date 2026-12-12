@@ -1,21 +1,21 @@
 //! Client-owned wallet capability vocabulary.
 
 use zinder_proto::capabilities::{
-    WALLET_ADDRESS_TRANSPARENT_BALANCES_V2, WALLET_ADDRESS_TRANSPARENT_BATCH_UNSPENT_OUTPUTS_V2,
-    WALLET_ADDRESS_TRANSPARENT_HISTORY_V2, WALLET_ADDRESS_TRANSPARENT_UNSPENT_OUTPUT_TX_INDEX_V1,
-    WALLET_ADDRESS_TRANSPARENT_UNSPENT_OUTPUTS_V2, WALLET_BROADCAST_TRANSACTION_V1,
-    WALLET_EVENTS_CHAIN_V1, WALLET_EVENTS_MEMPOOL_V3, WALLET_READ_BLOCK_ID_BY_SELECTOR_V1,
-    WALLET_READ_CHAIN_VALUE_POOLS_AT_TIP_V1, WALLET_READ_COMPACT_BLOCK_IRONWOOD_V2,
-    WALLET_READ_COMPACT_BLOCK_RANGE_V2, WALLET_READ_COMPACT_BLOCK_RANGE_V3,
-    WALLET_READ_COMPACT_NULLIFIER_RANGE_V1, WALLET_READ_FULL_BLOCK_AT_V1,
-    WALLET_READ_FULL_BLOCK_RANGE_V1, WALLET_READ_NETWORK_UPGRADE_ACTIVATIONS_V1,
-    WALLET_READ_SERVER_INFO_V2, WALLET_READ_SETTLED_TIP_BLOCK_V1, WALLET_READ_STANDARD_FEE_V1,
+    WALLET_ADDRESS_TRANSPARENT_BALANCES_V1, WALLET_ADDRESS_TRANSPARENT_BATCH_UNSPENT_OUTPUTS_V1,
+    WALLET_ADDRESS_TRANSPARENT_HISTORY_V1, WALLET_ADDRESS_TRANSPARENT_UNSPENT_OUTPUT_TX_INDEX_V1,
+    WALLET_ADDRESS_TRANSPARENT_UNSPENT_OUTPUTS_V1, WALLET_BROADCAST_TRANSACTION_V1,
+    WALLET_EVENTS_CHAIN_V1, WALLET_EVENTS_MEMPOOL_V1, WALLET_READ_BLOCK_ID_BY_SELECTOR_V1,
+    WALLET_READ_CHAIN_VALUE_POOLS_AT_TIP_V1, WALLET_READ_COMPACT_BLOCK_IRONWOOD_V1,
+    WALLET_READ_COMPACT_BLOCK_RANGE_V1, WALLET_READ_COMPACT_NULLIFIER_RANGE_V1,
+    WALLET_READ_FULL_BLOCK_AT_V1, WALLET_READ_FULL_BLOCK_RANGE_V1,
+    WALLET_READ_NETWORK_UPGRADE_ACTIVATIONS_V1, WALLET_READ_SERVER_INFO_V1,
+    WALLET_READ_SETTLED_TIP_BLOCK_V1, WALLET_READ_STANDARD_FEE_V1,
     WALLET_READ_SUBTREE_ROOTS_IN_RANGE_V1, WALLET_READ_SUBTREE_ROOTS_IRONWOOD_V1,
-    WALLET_READ_TRANSACTION_BY_ID_V3, WALLET_READ_TRANSACTION_BYTES_V1,
-    WALLET_READ_TRANSACTION_BYTES_V2, WALLET_READ_TRANSACTION_STATUS_V1,
-    WALLET_READ_TRANSPARENT_OUTPOINT_SPEND_STATUS_V2, WALLET_READ_TREE_STATE_AT_HEIGHT_V2,
-    WALLET_READ_VISIBLE_TIP_BLOCK_V1, WALLET_READ_VISIBLE_TIP_PIN_V1,
-    WALLET_READ_WIDE_COMPACT_BLOCK_RANGE_V1, WALLET_SNAPSHOT_MEMPOOL_V4,
+    WALLET_READ_TRANSACTION_BY_ID_V1, WALLET_READ_TRANSACTION_BYTES_V1,
+    WALLET_READ_TRANSACTION_STATUS_V1, WALLET_READ_TRANSPARENT_OUTPOINT_SPEND_STATUS_V1,
+    WALLET_READ_TREE_STATE_AT_HEIGHT_V1, WALLET_READ_VISIBLE_TIP_BLOCK_V1,
+    WALLET_READ_VISIBLE_TIP_PIN_V1, WALLET_READ_WIDE_COMPACT_BLOCK_RANGE_V1,
+    WALLET_SNAPSHOT_MEMPOOL_V1,
 };
 
 /// A wallet-plane capability advertised by a Zinder endpoint.
@@ -36,7 +36,7 @@ pub enum Capability {
     SettledTipBlock,
     /// Canonical block identity resolved by height or hash selector.
     BlockIdBySelector,
-    /// Stream of compact blocks over a bounded range.
+    /// Compact blocks in either direction, with optional pool filters.
     CompactBlockRange,
     /// Ironwood fields in compact block responses.
     CompactBlockIronwood,
@@ -56,19 +56,8 @@ pub enum Capability {
     ///
     /// A store without transaction bodies advertises this only while its
     /// node is a verified archive, so it can appear or disappear while the
-    /// server runs. Require it when you read it from `ServerInfo` per
-    /// request. To check once and rely on bytes for the rest of the process,
-    /// require [`Self::TransactionBytesForProcessLifetime`] instead.
+    /// server runs. Fetch fresh server information before each request.
     TransactionBytes,
-    /// Raw bytes for every mined transaction on [`Self::Transaction`] for the
-    /// life of the server process.
-    ///
-    /// Only a store that retains every transaction body advertises this, and
-    /// always together with [`Self::TransactionBytes`]. Require it when the
-    /// client checks capabilities once and caches the answer for its process
-    /// lifetime, such as a wallet backend that preflights an archive store at
-    /// startup.
-    TransactionBytesForProcessLifetime,
     /// Transparent unspent outputs for one address.
     TransparentAddressUnspentOutputs,
     /// Position of the creating transaction inside its block on every
@@ -93,8 +82,6 @@ pub enum Capability {
     FullBlockRange,
     /// Named network-upgrade activation heights and branch identifiers.
     NetworkUpgradeActivations,
-    /// Descending or pool-filtered compact block ranges.
-    CompactBlockScan,
     /// Compact block ranges of any width up to the visible tip in one call.
     WideCompactBlockRange,
     /// Epoch pins by visible tip, which every reader of the network can
@@ -118,42 +105,40 @@ impl Capability {
     pub fn as_str(&self) -> &str {
         match self {
             Self::Broadcast => WALLET_BROADCAST_TRANSACTION_V1,
-            Self::ServerInfo => WALLET_READ_SERVER_INFO_V2,
+            Self::ServerInfo => WALLET_READ_SERVER_INFO_V1,
             Self::VisibleTipBlock => WALLET_READ_VISIBLE_TIP_BLOCK_V1,
             Self::SettledTipBlock => WALLET_READ_SETTLED_TIP_BLOCK_V1,
             Self::BlockIdBySelector => WALLET_READ_BLOCK_ID_BY_SELECTOR_V1,
-            Self::CompactBlockRange => WALLET_READ_COMPACT_BLOCK_RANGE_V2,
-            Self::CompactBlockIronwood => WALLET_READ_COMPACT_BLOCK_IRONWOOD_V2,
-            Self::TreeState => WALLET_READ_TREE_STATE_AT_HEIGHT_V2,
+            Self::CompactBlockRange => WALLET_READ_COMPACT_BLOCK_RANGE_V1,
+            Self::CompactBlockIronwood => WALLET_READ_COMPACT_BLOCK_IRONWOOD_V1,
+            Self::TreeState => WALLET_READ_TREE_STATE_AT_HEIGHT_V1,
             Self::SubtreeRoots => WALLET_READ_SUBTREE_ROOTS_IN_RANGE_V1,
             Self::SubtreeRootsIronwood => WALLET_READ_SUBTREE_ROOTS_IRONWOOD_V1,
-            Self::Transaction => WALLET_READ_TRANSACTION_BY_ID_V3,
+            Self::Transaction => WALLET_READ_TRANSACTION_BY_ID_V1,
             Self::TransactionStatus => WALLET_READ_TRANSACTION_STATUS_V1,
-            Self::TransactionBytes => WALLET_READ_TRANSACTION_BYTES_V2,
-            Self::TransactionBytesForProcessLifetime => WALLET_READ_TRANSACTION_BYTES_V1,
-            Self::TransparentAddressUnspentOutputs => WALLET_ADDRESS_TRANSPARENT_UNSPENT_OUTPUTS_V2,
+            Self::TransactionBytes => WALLET_READ_TRANSACTION_BYTES_V1,
+            Self::TransparentAddressUnspentOutputs => WALLET_ADDRESS_TRANSPARENT_UNSPENT_OUTPUTS_V1,
+            Self::TransparentAddressHistory => WALLET_ADDRESS_TRANSPARENT_HISTORY_V1,
             Self::TransparentUnspentOutputTxIndex => {
                 WALLET_ADDRESS_TRANSPARENT_UNSPENT_OUTPUT_TX_INDEX_V1
             }
-            Self::TransparentAddressHistory => WALLET_ADDRESS_TRANSPARENT_HISTORY_V2,
             Self::TransparentOutpointSpendStatus => {
-                WALLET_READ_TRANSPARENT_OUTPOINT_SPEND_STATUS_V2
+                WALLET_READ_TRANSPARENT_OUTPOINT_SPEND_STATUS_V1
             }
             Self::ChainEvents => WALLET_EVENTS_CHAIN_V1,
-            Self::MempoolSnapshot => WALLET_SNAPSHOT_MEMPOOL_V4,
-            Self::MempoolEvents => WALLET_EVENTS_MEMPOOL_V3,
+            Self::MempoolSnapshot => WALLET_SNAPSHOT_MEMPOOL_V1,
+            Self::MempoolEvents => WALLET_EVENTS_MEMPOOL_V1,
             Self::ChainValuePools => WALLET_READ_CHAIN_VALUE_POOLS_AT_TIP_V1,
             Self::FullBlock => WALLET_READ_FULL_BLOCK_AT_V1,
             Self::FullBlockRange => WALLET_READ_FULL_BLOCK_RANGE_V1,
             Self::NetworkUpgradeActivations => WALLET_READ_NETWORK_UPGRADE_ACTIVATIONS_V1,
-            Self::CompactBlockScan => WALLET_READ_COMPACT_BLOCK_RANGE_V3,
             Self::WideCompactBlockRange => WALLET_READ_WIDE_COMPACT_BLOCK_RANGE_V1,
             Self::VisibleTipPin => WALLET_READ_VISIBLE_TIP_PIN_V1,
             Self::CompactNullifierRange => WALLET_READ_COMPACT_NULLIFIER_RANGE_V1,
             Self::StandardFee => WALLET_READ_STANDARD_FEE_V1,
-            Self::TransparentAddressBalances => WALLET_ADDRESS_TRANSPARENT_BALANCES_V2,
+            Self::TransparentAddressBalances => WALLET_ADDRESS_TRANSPARENT_BALANCES_V1,
             Self::TransparentAddressesUnspentOutputs => {
-                WALLET_ADDRESS_TRANSPARENT_BATCH_UNSPENT_OUTPUTS_V2
+                WALLET_ADDRESS_TRANSPARENT_BATCH_UNSPENT_OUTPUTS_V1
             }
             Self::Unknown(capability) => capability,
         }
@@ -163,41 +148,39 @@ impl Capability {
     pub(crate) fn from_wire_name(capability: String) -> Self {
         match capability.as_str() {
             WALLET_BROADCAST_TRANSACTION_V1 => Self::Broadcast,
-            WALLET_READ_SERVER_INFO_V2 => Self::ServerInfo,
+            WALLET_READ_SERVER_INFO_V1 => Self::ServerInfo,
             WALLET_READ_VISIBLE_TIP_BLOCK_V1 => Self::VisibleTipBlock,
             WALLET_READ_SETTLED_TIP_BLOCK_V1 => Self::SettledTipBlock,
             WALLET_READ_BLOCK_ID_BY_SELECTOR_V1 => Self::BlockIdBySelector,
-            WALLET_READ_COMPACT_BLOCK_RANGE_V2 => Self::CompactBlockRange,
-            WALLET_READ_COMPACT_BLOCK_IRONWOOD_V2 => Self::CompactBlockIronwood,
-            WALLET_READ_TREE_STATE_AT_HEIGHT_V2 => Self::TreeState,
+            WALLET_READ_COMPACT_BLOCK_RANGE_V1 => Self::CompactBlockRange,
+            WALLET_READ_COMPACT_BLOCK_IRONWOOD_V1 => Self::CompactBlockIronwood,
+            WALLET_READ_TREE_STATE_AT_HEIGHT_V1 => Self::TreeState,
             WALLET_READ_SUBTREE_ROOTS_IN_RANGE_V1 => Self::SubtreeRoots,
             WALLET_READ_SUBTREE_ROOTS_IRONWOOD_V1 => Self::SubtreeRootsIronwood,
-            WALLET_READ_TRANSACTION_BY_ID_V3 => Self::Transaction,
+            WALLET_READ_TRANSACTION_BY_ID_V1 => Self::Transaction,
             WALLET_READ_TRANSACTION_STATUS_V1 => Self::TransactionStatus,
-            WALLET_READ_TRANSACTION_BYTES_V2 => Self::TransactionBytes,
-            WALLET_READ_TRANSACTION_BYTES_V1 => Self::TransactionBytesForProcessLifetime,
-            WALLET_ADDRESS_TRANSPARENT_UNSPENT_OUTPUTS_V2 => Self::TransparentAddressUnspentOutputs,
+            WALLET_READ_TRANSACTION_BYTES_V1 => Self::TransactionBytes,
+            WALLET_ADDRESS_TRANSPARENT_UNSPENT_OUTPUTS_V1 => Self::TransparentAddressUnspentOutputs,
+            WALLET_ADDRESS_TRANSPARENT_HISTORY_V1 => Self::TransparentAddressHistory,
             WALLET_ADDRESS_TRANSPARENT_UNSPENT_OUTPUT_TX_INDEX_V1 => {
                 Self::TransparentUnspentOutputTxIndex
             }
-            WALLET_ADDRESS_TRANSPARENT_HISTORY_V2 => Self::TransparentAddressHistory,
-            WALLET_READ_TRANSPARENT_OUTPOINT_SPEND_STATUS_V2 => {
+            WALLET_READ_TRANSPARENT_OUTPOINT_SPEND_STATUS_V1 => {
                 Self::TransparentOutpointSpendStatus
             }
             WALLET_EVENTS_CHAIN_V1 => Self::ChainEvents,
-            WALLET_SNAPSHOT_MEMPOOL_V4 => Self::MempoolSnapshot,
-            WALLET_EVENTS_MEMPOOL_V3 => Self::MempoolEvents,
+            WALLET_SNAPSHOT_MEMPOOL_V1 => Self::MempoolSnapshot,
+            WALLET_EVENTS_MEMPOOL_V1 => Self::MempoolEvents,
             WALLET_READ_CHAIN_VALUE_POOLS_AT_TIP_V1 => Self::ChainValuePools,
             WALLET_READ_FULL_BLOCK_AT_V1 => Self::FullBlock,
             WALLET_READ_FULL_BLOCK_RANGE_V1 => Self::FullBlockRange,
             WALLET_READ_NETWORK_UPGRADE_ACTIVATIONS_V1 => Self::NetworkUpgradeActivations,
-            WALLET_READ_COMPACT_BLOCK_RANGE_V3 => Self::CompactBlockScan,
             WALLET_READ_WIDE_COMPACT_BLOCK_RANGE_V1 => Self::WideCompactBlockRange,
             WALLET_READ_VISIBLE_TIP_PIN_V1 => Self::VisibleTipPin,
             WALLET_READ_COMPACT_NULLIFIER_RANGE_V1 => Self::CompactNullifierRange,
             WALLET_READ_STANDARD_FEE_V1 => Self::StandardFee,
-            WALLET_ADDRESS_TRANSPARENT_BALANCES_V2 => Self::TransparentAddressBalances,
-            WALLET_ADDRESS_TRANSPARENT_BATCH_UNSPENT_OUTPUTS_V2 => {
+            WALLET_ADDRESS_TRANSPARENT_BALANCES_V1 => Self::TransparentAddressBalances,
+            WALLET_ADDRESS_TRANSPARENT_BATCH_UNSPENT_OUTPUTS_V1 => {
                 Self::TransparentAddressesUnspentOutputs
             }
             _ => Self::Unknown(capability),
@@ -221,20 +204,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn transaction_bytes_strings_parse_to_typed_variants_and_back() {
-        for (wire_name, expected) in [
-            (
-                WALLET_READ_TRANSACTION_BYTES_V2,
-                Capability::TransactionBytes,
-            ),
-            (
-                WALLET_READ_TRANSACTION_BYTES_V1,
-                Capability::TransactionBytesForProcessLifetime,
-            ),
-        ] {
-            let parsed = Capability::from_wire_name(wire_name.to_owned());
-            assert_eq!(parsed, expected);
-            assert_eq!(parsed.as_str(), wire_name);
-        }
+    fn transaction_bytes_round_trips() {
+        let parsed = Capability::from_wire_name(WALLET_READ_TRANSACTION_BYTES_V1.to_owned());
+        assert_eq!(parsed, Capability::TransactionBytes);
+        assert_eq!(parsed.as_str(), WALLET_READ_TRANSACTION_BYTES_V1);
     }
 }

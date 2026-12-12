@@ -92,6 +92,11 @@ with `PROTOC` unavailable, and compiles a standalone consumer against the
 extracted packages. It catches path leakage and missing package files that a
 workspace build hides.
 
+The SDK job runs `cargo semver-checks` on all three published crates with
+all features enabled. It compares the checkout with its first parent, the
+base branch on a pull request. A breaking change requires a new release
+note with `Bump: major`. A failed comparison always blocks the job.
+
 `scripts/test-base-proto-compatibility.sh` builds fixture contracts with Buf
 and checks them as a pull request and its base, with and without the label.
 `scripts/test-published-proto-compatibility.sh` builds fixture contracts with
@@ -305,7 +310,7 @@ The `ci-pr` Rust jobs run in parallel:
 | `test (shard N/4)` | The `ci` profile from the archive, split into four `hash` partitions |
 | `test tiers` | From the same archive: the nextest selector check, the paired wallet reader measurement, the ext4 protected-history tests, and the `ci-postgres`, `ci-parity`, and `ci-perf` profiles |
 | Pasta and LtHash16 parity | Assembly and portable backends, including the assembly-enabled Pasta guard, on x86-64 and AArch64 |
-| `public SDK packages` | The registry packages and an extracted consumer build |
+| `public SDK packages` | Public Rust API compatibility, registry packages, and an extracted consumer build |
 
 All workflows follow these rules:
 
@@ -1511,7 +1516,7 @@ wallet activity.
 `testing_runbook_capability_list_mirrors_zinder_capabilities` in
 `crates/zinder-proto/tests/integration/capability_docs.rs` checks that this
 list equals the wallet and explorer rows of the
-[`CAPABILITIES`](../../crates/zinder-proto/src/capabilities.rs) table. The
+[`CAPABILITIES`](../../crates/zinder-proto/src/wire/capabilities.rs) table. The
 [capabilities reference](../reference/capabilities.md) explains each string.
 
 <!-- capability-list:testing-runbook:start -->
@@ -1520,54 +1525,52 @@ wallet.read.visible_tip_block_v1
 wallet.read.settled_tip_block_v1
 wallet.read.block_id_by_selector_v1
 wallet.read.block_header_by_selector_v1
-wallet.read.compact_block_at_v2
-wallet.read.compact_block_range_v2
-wallet.read.compact_block_range_v3
+wallet.read.compact_block_at_v1
+wallet.read.compact_block_range_v1
 wallet.read.wide_compact_block_range_v1
 wallet.read.visible_tip_pin_v1
 wallet.read.compact_nullifier_range_v1
 wallet.read.standard_fee_v1
-wallet.address.transparent_balances_v2
-wallet.address.transparent_batch_unspent_outputs_v2
-wallet.read.compact_block_ironwood_v2
+wallet.address.transparent_balances_v1
+wallet.address.transparent_batch_unspent_outputs_v1
+wallet.read.compact_block_ironwood_v1
 wallet.read.full_block_at_v1
 wallet.read.full_block_range_v1
-wallet.read.tree_state_at_height_v2
-wallet.read.latest_tree_state_checkpoint_v2
+wallet.read.tree_state_at_height_v1
+wallet.read.latest_tree_state_checkpoint_v1
 wallet.read.subtree_roots_in_range_v1
 wallet.read.subtree_roots_ironwood_v1
-wallet.read.transaction_by_id_v3
+wallet.read.transaction_by_id_v1
 wallet.read.transaction_status_v1
 wallet.read.transaction_bytes_v1
-wallet.read.transaction_bytes_v2
-wallet.read.server_info_v2
+wallet.read.server_info_v1
 wallet.read.network_upgrade_activations_v1
 wallet.broadcast.transaction_v1
 wallet.events.chain_v1
-wallet.snapshot.mempool_v4
-wallet.events.mempool_v3
+wallet.snapshot.mempool_v1
+wallet.events.mempool_v1
 wallet.read.chain_value_pools_at_tip_v1
-wallet.address.transparent_unspent_outputs_v2
+wallet.address.transparent_unspent_outputs_v1
 wallet.address.transparent_unspent_output_tx_index_v1
-wallet.address.transparent_history_v2
-wallet.read.transparent_outpoint_spend_status_v2
+wallet.address.transparent_history_v1
+wallet.read.transparent_outpoint_spend_status_v1
 explorer.server_info_v1
-explorer.transaction.detail_v5
+explorer.transaction.detail_v1
 explorer.block.summary_v1
-explorer.block.production_series_v2
+explorer.block.production_series_v1
 explorer.block.production_time_range_v1
 explorer.block.detail_v1
-explorer.block.transactions_v2
+explorer.block.transactions_v1
 explorer.block.final_note_commitment_roots_v1
 explorer.block.activity_distribution_v1
-explorer.search_v2
+explorer.search_v1
 explorer.commitment_root.search_v1
 explorer.commitment_root.displaced_matches_v1
 explorer.mempool.summary_v1
 explorer.mempool.snapshot_v1
 explorer.mempool.activity_v1
-explorer.transparent_address.activity_v3
-explorer.transparent_address.deltas_v2
+explorer.transparent_address.activity_v1
+explorer.transparent_address.deltas_v1
 explorer.fee.summary_v1
 explorer.fee.conventional_distribution_v1
 explorer.fee.paid_distribution_v1
@@ -1584,12 +1587,11 @@ explorer.chain.displaced_block_history_v1
 explorer.chain.displaced_block_detail_v1
 explorer.mempool.event_counts_v1
 explorer.transaction.fees_v1
-explorer.transaction.history_v1
 explorer.transaction.recent_v1
-explorer.transaction.history_v2
+explorer.transaction.history_v1
 explorer.transaction.intrinsic_value_balances_v1
-explorer.transaction.component_summary_v2
-explorer.transparent_address.ranking_v2
+explorer.transaction.component_summary_v1
+explorer.transparent_address.ranking_v1
 explorer.overview.snapshot_v1
 explorer.migration.overview_v1
 explorer.migration.cohorts_v1

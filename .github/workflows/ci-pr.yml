@@ -649,12 +649,29 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
 
       - name: Install Rust
         uses: ./.github/actions/setup-rust
         with:
+          tools: cargo-semver-checks
           cache-key: sdk
           save-cache: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Check public Rust API compatibility
+        run: |
+          base=$(git rev-parse HEAD^1)
+          status=0
+          cargo semver-checks --baseline-rev "$base" --release-type minor --all-features \
+            -p zinder-core -p zinder-proto -p zinder-client || status=$?
+          # Only a completed check with breaking changes returns 100.
+          if [[ "$status" == 100 ]] && git diff --diff-filter=A "$base" HEAD -- '.changes/unreleased/*.yaml' \
+              | grep -Ex '\+[[:space:]]+Bump: major' >/dev/null; then
+            echo "::warning::Public Rust API break declared by a major release note."
+          else
+            exit "$status"
+          fi
 
       - name: Check domain-only SDK for WebAssembly
         run: |

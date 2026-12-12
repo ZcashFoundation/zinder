@@ -1993,7 +1993,7 @@ service ExplorerQuery {
   rpc ServerInfo(ServerInfoRequest) returns (ServerInfoResponse);
 
   // Returns a typed read model for one transaction. Capability:
-  // `explorer.transaction.detail_v5`.
+  // `explorer.transaction.detail_v1`.
   rpc TransactionDetail(TransactionDetailRequest)
       returns (TransactionDetailResponse);
 
@@ -2005,7 +2005,7 @@ service ExplorerQuery {
 
   // Joins existing block-summary rows to canonical header difficulty bits over
   // one bounded height range. Capability:
-  // `explorer.block.production_series_v2`.
+  // `explorer.block.production_series_v1`.
   rpc BlockProductionSeries(BlockProductionSeriesRequest)
       returns (BlockProductionSeriesResponse);
 
@@ -2022,13 +2022,13 @@ service ExplorerQuery {
 
   // Returns canonical transaction-component totals and UTC-day buckets over
   // one half-open block-time range. Capability:
-  // `explorer.transaction.component_summary_v2`.
+  // `explorer.transaction.component_summary_v1`.
   rpc TransactionComponentSummary(TransactionComponentSummaryRequest)
       returns (TransactionComponentSummaryResponse);
 
   // Returns positive-balance transparent addresses, standard scripts and
   // post-quantum keys, in deterministic balance order with optional lifetime
-  // activity facts. Capability: `explorer.transparent_address.ranking_v2`.
+  // activity facts. Capability: `explorer.transparent_address.ranking_v1`.
   rpc TransparentAddressRanking(TransparentAddressRankingRequest)
       returns (TransparentAddressRankingResponse);
 
@@ -2037,14 +2037,14 @@ service ExplorerQuery {
   rpc BlockDetail(BlockDetailRequest) returns (BlockDetailResponse);
 
   // Returns page-ready public transaction rows for one canonical block.
-  // Capability: `explorer.block.transactions_v2`.
+  // Capability: `explorer.block.transactions_v1`.
   rpc BlockTransactions(BlockDetailRequest) returns (BlockTransactionsResponse);
 
   // Classifies a raw user input string into typed search candidates per
   // [ADR-0019](../../../../../docs/adrs/0019-explorer-plane.md).
   // Shielded receivers, viewing keys, and shielded receivers inside
   // unified addresses route to the typed `NotPubliclyIndexable` arm and
-  // never reach a storage read. Capability: `explorer.search_v2`.
+  // never reach a storage read. Capability: `explorer.search_v1`.
   rpc Search(SearchRequest) returns (SearchResponse);
 
   // Finds canonical blocks whose post-block Sapling, Orchard, or Ironwood
@@ -2076,7 +2076,7 @@ service ExplorerQuery {
   // no per-address mempool read; pending activity comes from filtering
   // `WalletQuery.MempoolSnapshot` and `MempoolEvents` entries on their
   // `transparent_outputs` and `transparent_spends`. Capability:
-  // `explorer.transparent_address.activity_v3`.
+  // `explorer.transparent_address.activity_v1`.
   rpc TransparentAddressActivity(TransparentAddressActivityRequest)
       returns (TransparentAddressActivityResponse);
 
@@ -2085,7 +2085,7 @@ service ExplorerQuery {
   // Materialized by `TransparentAddressDeltasConsumer`. The per-transaction
   // net folds these same events; this surface emits each received output and
   // each resolved spend individually. Capability:
-  // `explorer.transparent_address.deltas_v2`.
+  // `explorer.transparent_address.deltas_v1`.
   rpc TransparentAddressDeltas(TransparentAddressDeltasRequest)
       returns (TransparentAddressDeltasResponse);
 
@@ -3072,7 +3072,7 @@ message OverviewSnapshotResponse {
 
   // Mempool snapshot (counts and freshness extremes) at the bundle's
   // observation instant. Absent when the wallet query structurally lacks
-  // `wallet.snapshot.mempool_v4`; `freshness.unavailable` then contains the
+  // `wallet.snapshot.mempool_v1`; `freshness.unavailable` then contains the
   // field path `mempool`.
   OverviewMempool mempool = 3;
 

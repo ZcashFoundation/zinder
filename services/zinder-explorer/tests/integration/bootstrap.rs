@@ -35,8 +35,8 @@ use zinder_materialized_views::{
 use zinder_proto::capabilities::{
     EXPLORER_BLOCK_ACTIVITY_DISTRIBUTION_V1, EXPLORER_BLOCK_SUMMARY_V1,
     EXPLORER_CHAIN_REORG_HISTORY_V1, EXPLORER_MEMPOOL_EVENT_COUNTS_V1,
-    EXPLORER_OVERVIEW_SNAPSHOT_V1, EXPLORER_SERVER_INFO_V1, EXPLORER_TRANSACTION_DETAIL_V5,
-    EXPLORER_TRANSACTION_FEES_V1, EXPLORER_TRANSPARENT_ADDRESS_DELTAS_V2,
+    EXPLORER_OVERVIEW_SNAPSHOT_V1, EXPLORER_SERVER_INFO_V1, EXPLORER_TRANSACTION_DETAIL_V1,
+    EXPLORER_TRANSACTION_FEES_V1, EXPLORER_TRANSPARENT_ADDRESS_DELTAS_V1,
     EXPLORER_VALUE_POOL_BALANCE_HISTORY_V1, EXPLORER_VALUE_POOL_SUMMARY_V1,
 };
 use zinder_proto::v1::explorer::{
@@ -160,7 +160,7 @@ async fn explorer_query_failed_precondition_without_wallet_query_endpoint() -> R
         !common
             .capabilities
             .iter()
-            .any(|advertised| { advertised == EXPLORER_TRANSACTION_DETAIL_V5 }),
+            .any(|advertised| { advertised == EXPLORER_TRANSACTION_DETAIL_V1 }),
         "transaction_detail capability must not advertise without a wallet_query_endpoint",
     );
     assert_mempool_counts_error(
@@ -1553,7 +1553,7 @@ async fn explorer_query_serves_transparent_address_deltas_ascending() -> Result<
         .info
         .and_then(|info| info.common)
         .ok_or_else(|| eyre!("explorer info missing common ops.ServerInfo"))?;
-    assert_advertises_capability(&common.capabilities, EXPLORER_TRANSPARENT_ADDRESS_DELTAS_V2);
+    assert_advertises_capability(&common.capabilities, EXPLORER_TRANSPARENT_ADDRESS_DELTAS_V1);
 
     let entries = client
         .transparent_address_deltas(deltas_request(DELTAS_TEST_ADDRESS, 0, 100, 0, Vec::new()))
