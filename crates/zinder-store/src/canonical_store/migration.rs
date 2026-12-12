@@ -230,7 +230,7 @@ impl Runner<'_> {
         path: &Path,
         version: u16,
         source: Option<&DecodedStoreControl>,
-    ) -> Result<(), Error> {
+    ) -> Result<[u8; 32], Error> {
         let opened = open_canonical_admission_probe(
             path,
             RocksDbResourceBudget::read_only_probe_defaults(),
@@ -268,7 +268,7 @@ impl Runner<'_> {
                 ));
             }
         }
-        Ok(())
+        Ok(evidence.ready_evidence.visible_sequence_digest)
     }
 
     fn run(&self, action: RocksDbMigration) -> Result<MigrationStatus, Error> {
@@ -700,8 +700,8 @@ mod tests {
         let current = RocksDbCanonicalStore::active_path(runner.root)?;
         // Cold admission authenticates both READY bindings before any normalization.
         assert_eq!(
-            runner.verify(&current, runner.target)?,
-            runner.verify(fresh, runner.target)?,
+            runner.verify(&current, runner.target, None)?,
+            runner.verify(fresh, runner.target, None)?,
             "canonical: migrated sequence differs from rebuild"
         );
         assert_eq!(
@@ -709,11 +709,7 @@ mod tests {
             historical,
             "canonical: migration replaced the source construction manifest"
         );
-        let rebuilt = open_bounded_rocksdb(
-            RocksDbOpenRole::ExistingPrimary { path: fresh },
-            budget,
-            canonical_column_family_descriptors,
-        )?;
+        let rebuilt = open_existing_primary(fresh, budget)?;
         let stored = control(fresh, &rebuilt.db, runner.network)?;
         let CanonicalStoreBuildState::Ready(mut ready) = stored.build_state else {
             return Err(eyre::eyre!("canonical: rebuilt store is not READY"));
@@ -794,11 +790,7 @@ mod tests {
         };
 
         // Model a predecessor whose subtree values used the opposite byte order.
-        let source = open_bounded_rocksdb(
-            RocksDbOpenRole::ExistingPrimary { path: &root },
-            RocksDbResourceBudget::for_local_tests(),
-            canonical_column_family_descriptors,
-        )?;
+        let source = open_existing_primary(&root, RocksDbResourceBudget::for_local_tests())?;
         let stored = control(&root, &source.db, runner.network)?;
         let CanonicalStoreBuildState::Ready(mut ready) = stored.build_state else {
             return Err(eyre::eyre!("canonical: source is not READY"));
@@ -855,8 +847,8 @@ mod tests {
         let migrated = RocksDbCanonicalStore::active_path(&root)?;
         assert_ne!(migrated, root);
         assert_eq!(
-            runner.verify(&migrated, step.to())?,
-            runner.verify(&expected, step.to())?,
+            runner.verify(&migrated, step.to(), None)?,
+            runner.verify(&expected, step.to(), None)?,
             "canonical: no-op migration changed the sequence"
         );
         assert_eq!(
@@ -868,11 +860,7 @@ mod tests {
     }
 
     fn write_expected_header(path: &Path, step: &dyn Step) -> eyre::Result<()> {
-        let expected = open_bounded_rocksdb(
-            RocksDbOpenRole::ExistingPrimary { path },
-            RocksDbResourceBudget::for_local_tests(),
-            canonical_column_family_descriptors,
-        )?;
+        let expected = open_existing_primary(path, RocksDbResourceBudget::for_local_tests())?;
         let mut stored = header(&expected.db)?;
         assert_eq!(stored.schema_version, step.from());
         stored.schema_version = step.to();
