@@ -124,10 +124,16 @@ cannot approve a format change.
 The `ci` profile opens the canonical, wallet, and view checkpoints, verifies
 the state bundle and recovery archive, and bootstraps the signed edge
 snapshot. The snapshot retains heights 4,059 through 4,096 to reach a
-settled snapshot boundary. The canonical test runs a test-only no-op step
-into a sibling generation and compares the sequence digest, row counts,
-and ordered key and value digests for every family with a fresh build.
-The rebuild uses the fixture's cursor key and the step's target header.
+settled snapshot boundary. The canonical test applies production migrations
+to the v1 checkpoint and compares the result with a fresh build that uses
+the fixture's cursor key. It checks the sequence digest, row counts, and
+ordered key and value digests for every family.
+
+A separate test restores two copies of the v1 checkpoint. It runs the
+test-only v1-to-v2 no-op step on one copy and changes only the schema
+version in the other copy's header. The test verifies that the migration
+switches generations and that both copies have identical digests and counts.
+
 RocksDB embeds the hostname in staged SST files. The canonical and edge
 snapshot tests verify the original construction manifest digest, then
 use the fixture's physical SST lengths for the byte comparison.

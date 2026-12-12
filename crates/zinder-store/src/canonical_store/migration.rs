@@ -623,40 +623,62 @@ mod tests {
             rows,
             "canonical: v1 differs from rebuilt rows"
         );
-        let runner = test_runner(&root, network, false);
-        let status = runner.run(RocksDbMigration::Apply)?;
-        assert_eq!(status.schema_version, Some(2));
-        let migrated = RocksDbCanonicalStore::active_path(&root)?;
-        assert_ne!(migrated, current);
-        write_rebuilt_header(&fresh, runner.target)?;
+        let production = Runner {
+            root: &root,
+            network,
+            steps: STEPS,
+            target: version,
+        };
         assert_eq!(
-            runner.verify(&migrated, runner.target)?,
-            runner.verify(&fresh, runner.target)?,
+            production.verify(&current, version)?,
+            production.verify(&fresh, version)?,
             "canonical: migrated sequence differs from rebuild"
-        );
-
-        assert_eq!(
-            formats::family_digests(&migrated)?,
-            formats::family_digests(&fresh)?,
-            "canonical: migrated row digests or family counts differ from rebuild"
         );
         Ok(())
     }
 
-    fn write_rebuilt_header(fresh: &Path, target: u16) -> eyre::Result<()> {
-        // A fresh build at the test step's target differs only in the frozen header.
-        let rebuilt = open_bounded_rocksdb(
-            RocksDbOpenRole::ExistingPrimary { path: fresh },
+    #[test]
+    fn golden_format_canonical_noop_migrates_v1() -> eyre::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().join("source");
+        let expected = temp.path().join("expected");
+        formats::restore_v1_checkpoint("canonical", &root)?;
+        formats::restore_v1_checkpoint("canonical", &expected)?;
+        let runner = test_runner(&root, Network::ZcashRegtest, false);
+        let step = runner.steps[0];
+        let before = runner.run(RocksDbMigration::Status)?;
+        assert_eq!(before.schema_version, Some(step.from()));
+        write_expected_header(&expected, step)?;
+
+        let status = runner.run(RocksDbMigration::Apply)?;
+        assert_eq!(status.schema_version, Some(step.to()));
+        let migrated = RocksDbCanonicalStore::active_path(&root)?;
+        assert_ne!(migrated, root);
+        assert_eq!(
+            runner.verify(&migrated, step.to())?,
+            runner.verify(&expected, step.to())?,
+            "canonical: no-op migration changed the sequence"
+        );
+        assert_eq!(
+            formats::family_digests(&migrated)?,
+            formats::family_digests(&expected)?,
+            "canonical: no-op migration changed rows beyond the header"
+        );
+        Ok(())
+    }
+
+    fn write_expected_header(path: &Path, step: &dyn Step) -> eyre::Result<()> {
+        let expected = open_bounded_rocksdb(
+            RocksDbOpenRole::ExistingPrimary { path },
             RocksDbResourceBudget::for_local_tests(),
             canonical_column_family_descriptors,
         )?;
+        let mut stored = header(&expected.db)?;
+        assert_eq!(stored.schema_version, step.from());
+        stored.schema_version = step.to();
         let mut writes = WriteBatch::default();
-        StoreHeader {
-            schema_version: target,
-            ..CANONICAL_HEADER
-        }
-        .initialize(&mut writes);
-        rebuilt.db.write(&writes)?;
+        stored.initialize(&mut writes);
+        expected.db.write(&writes)?;
         Ok(())
     }
 }

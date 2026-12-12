@@ -208,6 +208,12 @@ pub fn v1_checkpoint(name: &str, fresh: &Path, destination: &Path) -> Result<()>
         let bytes = serde_json::to_vec(&files)?;
         fs::write(&path, zstd::encode_all(bytes.as_slice(), 12)?)?;
     }
+    restore_v1_checkpoint(name, destination)
+}
+
+/// Restores a frozen v1 checkpoint without consulting the current writer.
+pub fn restore_v1_checkpoint(name: &str, destination: &Path) -> Result<()> {
+    let path = fixtures(1).join(format!("{name}.zst"));
     let files: BTreeMap<String, String> =
         serde_json::from_reader(zstd::Decoder::new(fs::File::open(path)?)?)?;
     fs::create_dir(destination)?;
