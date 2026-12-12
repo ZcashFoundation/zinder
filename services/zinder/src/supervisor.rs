@@ -819,8 +819,10 @@ async fn refresh_child_snapshot(entry: &mut ManagedChild) {
     if !entry.snapshot.capabilities_loaded
         && let Some(capabilities) = fetch_child_capabilities(entry.ops_addr).await
     {
+        // A role that opens operations before store admission answers with an
+        // empty list until admission publishes its snapshot; keep refetching.
+        entry.snapshot.capabilities_loaded = is_ready || !capabilities.is_empty();
         entry.snapshot.capabilities = capabilities;
-        entry.snapshot.capabilities_loaded = true;
     }
     entry.snapshot.ready = is_ready;
     entry.snapshot.state = if is_ready {
