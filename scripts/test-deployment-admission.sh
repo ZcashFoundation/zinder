@@ -35,6 +35,24 @@ expect_rejected_because() {
     || fail "$description was rejected for an unrelated reason: $(cat "$error_file")"
 }
 
+bash "$validator" --role-launchers "$repository_root"
+launchers="$temporary_directory/launchers"
+launcher_files=(
+  deploy/systemd/native/zinder-native-compat-{lightwalletd,cipherscan}.service
+  deploy/cloudflare/src/index.ts
+  .github/workflows/parity-compat.yml
+)
+for file in "${launcher_files[@]}"; do
+  mkdir -p "$launchers/$(dirname "$file")"
+  cp "$repository_root/$file" "$launchers/$file"
+done
+bash "$validator" --role-launchers "$launchers"
+for file in "${launcher_files[@]}"; do
+  sed -E 's/(run[", ]+)(lightwalletd|cipherscan)/\1compat-\2/g' "$repository_root/$file" > "$launchers/$file"
+  expect_rejected_because "old role in $file" "must start zinder run" --role-launchers "$launchers"
+  cp "$repository_root/$file" "$launchers/$file"
+done
+
 bash "$validator" \
   --deployment-class production \
   --target zinder

@@ -113,7 +113,7 @@ T
   } > "$cfg/$role.toml"
 done
 declare -A exe=([ingest]=zinder-ingest [projector]=zinder-projector [query]=zinder-query [compat]=zinder-compat-lightwalletd)
-declare -A run_role=([ingest]=ingest [projector]=projector [query]=query [compat]=compat-lightwalletd)
+declare -A run_role=([ingest]=ingest [projector]=projector [query]=query [compat]=lightwalletd)
 declare -A cpus=([ingest]=${CPU_INGEST:-2-3} [projector]=${CPU_PROJECTOR:-2-3} [query]=${CPU_QUERY:-4-5} [compat]=${CPU_COMPAT:-4-5})
 for role in ingest projector query compat; do
   after=""; [[ $role != ingest ]] && after="zfx-$name-ingest.service"

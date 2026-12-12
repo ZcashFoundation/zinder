@@ -1156,7 +1156,7 @@ class NegativeControls(CounterpartyCase):
                 "target_height": None,
                 "roles": [
                     {"role": "query", "ready": True, "state": "ready"},
-                    {"role": "compat-lightwalletd", "ready": True, "state": "ready"},
+                    {"role": "lightwalletd", "ready": True, "state": "ready"},
                 ],
             },
         }
@@ -1191,7 +1191,7 @@ class NegativeControls(CounterpartyCase):
             unready_role["readiness"]["serve"]["roles"][1]["ready"] = False
             p.write_text(json.dumps(unready_role))
             pins["fixture_ready_sha256"] = digest(p)
-            with self.assertRaisesRegex(ValueError, "compat-lightwalletd was not ready"):
+            with self.assertRaisesRegex(ValueError, "lightwalletd was not ready"):
                 roles.readiness(Path(td) / "receipt.json", pins, "vizor", RELEASE)
 
             missing_roles = copy.deepcopy(unified)

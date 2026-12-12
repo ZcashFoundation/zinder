@@ -86,7 +86,7 @@ pub(crate) async fn serve_live_wallet_endpoint(env: &LiveTestEnv) -> Result<Live
     let activations = fetch_live_network_upgrade_activations(env).await?;
     let (store_fixture, slot, tip_height) =
         Box::pin(build_live_serving_pair(env, &activations)).await?;
-    let ingest_control = IngestControlFixture::spawn(network).await?;
+    let ingest_control = IngestControlFixture::spawn_at_epoch(slot.capture().chain_epoch()).await?;
     let admitted_ingest_control =
         AdmittedIngestControl::connect(ingest_control.endpoint(), None, network).await?;
     let wallet_query =

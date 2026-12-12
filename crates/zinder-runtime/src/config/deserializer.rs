@@ -302,15 +302,7 @@ fn removed_key_hint(parent_path: &str, field: &str, replacements: &[&str]) -> St
 
 /// Keys that earlier releases accepted and the strict loader now rejects,
 /// as `(section, removed key, replacement keys)`.
-const REMOVED_KEYS: &[(&str, &str, &[&str])] = &[
-    ("storage", "canonical_path", &["path"]),
-    ("storage", "canonical_secondary_path", &["secondary_path"]),
-    ("projector", "build_owner_hex", &[]),
-    ("projector", "lease_duration_seconds", &[]),
-    ("query", "browser_origins", &["grpc_web", "cors_origins"]),
-    ("compat", "browser_origins", &["grpc_web", "cors_origins"]),
-    ("explorer", "browser_origins", &["grpc_web", "cors_origins"]),
-];
+const REMOVED_KEYS: &[(&str, &str, &[&str])] = &[];
 
 fn removed_key_replacement(parent_path: &str, field: &str) -> Option<&'static [&'static str]> {
     REMOVED_KEYS

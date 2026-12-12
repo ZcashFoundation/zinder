@@ -3178,32 +3178,6 @@ fn cold_admission_rejects_missing_extra_or_mismatched_displaced_root_index_rows(
     Ok(())
 }
 
-#[test]
-fn admission_refuses_a_pre_schema_v2_root_backfill_marker() -> Result<(), Box<dyn std::error::Error>>
-{
-    let temporary = TempDir::new()?;
-    let store_path = temporary.path().join("canonical");
-    let fixture = open_reindexed_archive_for_mutation(&store_path)?;
-    let archive_cf = column_family(
-        &fixture.store.bounded_open.db,
-        DISPLACED_BLOCK_FACTS_COLUMN_FAMILY,
-    )?;
-    fixture
-        .store
-        .bounded_open
-        .db
-        .put_cf(&archive_cf, [0x06], [0x01])?;
-    fixture.store.bounded_open.db.flush_wal(true)?;
-    drop(archive_cf);
-    let activations = fixture.activations;
-    drop(fixture.store);
-    let refused = open_store(&store_path, &activations, REORG_WINDOW)
-        .err()
-        .ok_or("a pre-Schema-v2 backfill marker was admitted")?;
-    assert!(refused.to_string().contains("root-backfill progress key"));
-    Ok(())
-}
-
 fn synthetic_settled_entry(
     start: u32,
     end: u32,

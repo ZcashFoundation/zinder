@@ -521,7 +521,7 @@ fn derive_storage_paths(
             .get_or_insert_with(|| derive_canonical_path(dir));
         storage
             .secondary_path
-            .get_or_insert_with(|| derive_canonical_secondary_path(dir, "compat-lightwalletd"));
+            .get_or_insert_with(|| derive_canonical_secondary_path(dir, "lightwalletd"));
         if serving == CompatServing::Wallet
             && let Some(wallet_section) = wallet
         {
@@ -530,7 +530,7 @@ fn derive_storage_paths(
                 .get_or_insert_with(|| derive_wallet_path(dir));
             wallet_section
                 .secondary_path
-                .get_or_insert_with(|| derive_wallet_secondary_path(dir, "compat-lightwalletd"));
+                .get_or_insert_with(|| derive_wallet_secondary_path(dir, "lightwalletd"));
         }
     }
     Ok(())

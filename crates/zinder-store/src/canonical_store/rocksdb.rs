@@ -2015,93 +2015,43 @@ mod tests {
     }
 
     #[test]
-    fn unadmitted_schema_marker_is_refused_without_adoption()
-    -> Result<(), Box<dyn std::error::Error>> {
+    fn ready_open_refuses_to_recreate_missing_control() -> Result<(), Box<dyn std::error::Error>> {
         let temporary = TempDir::new()?;
-        let path = temporary.path().join("unadmitted-schema-marker");
-        let mut options = Options::default();
-        options.create_if_missing(true);
-        options.create_missing_column_families(true);
-        let descriptors = CANONICAL_DATA_COLUMN_FAMILIES
-            .into_iter()
-            .map(|name| ColumnFamilyDescriptor::new(name, Options::default()));
-        let db = DB::open_cf_descriptors(&options, &path, descriptors)?;
-        db.put(b"schema_version", 1_u16.to_le_bytes())?;
-        drop(db);
-
-        let error = RocksDbCanonicalStore::open_ready(
-            &path,
-            &crate::canonical_store::test_network_upgrade_activations(Network::ZcashTestnet)?,
-            RawBlobRetention::All,
-            CanonicalReorgPolicy::new(100)?,
-            RocksDbResourceBudget::for_local_tests(),
-        )
-        .err()
-        .ok_or("unadmitted schema marker should be rejected")?;
+        let path = temporary.path().join("canonical");
+        let store = published_store(&path, 2, BlockHeight::new(4), BlockHeight::new(2))?;
+        store.bounded_open.db.delete(STORE_CONTROL_KEY)?;
+        drop(store);
+        let activations =
+            crate::canonical_store::test_network_upgrade_activations(Network::ZcashTestnet)?;
         assert!(matches!(
-            error,
-            CanonicalStoreError::AdmissionRefused { .. }
+            RocksDbCanonicalStore::open_ready(
+                &path,
+                &activations,
+                RawBlobRetention::All,
+                CanonicalReorgPolicy::new(2)?,
+                RocksDbResourceBudget::for_local_tests(),
+            ),
+            Err(CanonicalStoreError::AdmissionRefused { .. })
         ));
-
-        let column_families = DB::list_cf(&Options::default(), &path)?;
-        let db = DB::open_cf_for_read_only(&Options::default(), &path, &column_families, false)?;
-        assert_eq!(
-            db.get(b"schema_version")?,
-            Some(1_u16.to_le_bytes().to_vec())
-        );
+        let families = DB::list_cf(&Options::default(), &path)?;
+        let db = DB::open_cf_for_read_only(&Options::default(), &path, &families, false)?;
         assert_eq!(db.get(STORE_CONTROL_KEY)?, None);
         Ok(())
     }
 
-    /// The 15 column families of the retired Schema v1 canonical store.
-    const SCHEMA_V1_COLUMN_FAMILIES: [&str; 15] = [
-        "block_header",
-        "block_hash_index",
-        "block_replay",
-        "daily_value_pool_balance",
-        "transaction_location",
-        "compact_block",
-        "tree_state_checkpoint",
-        "block_final_note_commitment_roots",
-        "subtree_root",
-        "chain_epoch",
-        "chain_event",
-        "mempool_event",
-        "displaced_block_facts",
-        "block_blob",
-        "transaction_blob",
-    ];
-    const SCHEMA_V1_ROW_KEY: &[u8] = b"v1-compact-block";
-    const SCHEMA_V1_ROW: &[u8] = b"v1-compact-block-bytes";
-
     #[test]
-    fn schema_v1_store_is_refused_by_every_v2_open_path_without_mutation()
+    fn every_open_path_rejects_an_extra_family_without_mutation()
     -> Result<(), Box<dyn std::error::Error>> {
         let temporary = TempDir::new()?;
-        let path = temporary.path().join("schema-v1");
-        let mut v1_control = CANONICAL_STORE_IDENTITY.as_bytes().to_vec();
-        v1_control.extend_from_slice(&1_u16.to_le_bytes());
-        v1_control.extend_from_slice(&[0x5a; 8]);
-        let mut options = Options::default();
-        options.create_if_missing(true);
-        options.create_missing_column_families(true);
-        let descriptors = SCHEMA_V1_COLUMN_FAMILIES
-            .into_iter()
-            .map(|name| ColumnFamilyDescriptor::new(name, Options::default()));
-        let db = DB::open_cf_descriptors(&options, &path, descriptors)?;
-        db.put(STORE_CONTROL_KEY, &v1_control)?;
-        let compact_blocks = db
-            .cf_handle("compact_block")
-            .ok_or("the v1 compact_block family must exist")?;
-        db.put_cf(&compact_blocks, SCHEMA_V1_ROW_KEY, SCHEMA_V1_ROW)?;
-        drop(compact_blocks);
-        drop(db);
-        let before = schema_v1_state(&path)?;
-        assert_eq!(
-            before.column_families.len(),
-            SCHEMA_V1_COLUMN_FAMILIES.len() + 1
-        );
-        assert_eq!(before.compact_block_row.as_deref(), Some(SCHEMA_V1_ROW));
+        let path = temporary.path().join("canonical");
+        let store = published_store(&path, 2, BlockHeight::new(4), BlockHeight::new(2))?;
+        store
+            .bounded_open
+            .db
+            .create_cf("unexpected_family", &Options::default())?;
+        drop(store);
+        let before = DB::list_cf(&Options::default(), &path)?;
+        let control = read_control(&path)?;
 
         let activations =
             crate::canonical_store::test_network_upgrade_activations(Network::ZcashTestnet)?;
@@ -2138,46 +2088,25 @@ mod tests {
             ];
             for (open_path, refusal) in refusals {
                 let refusal =
-                    refusal.ok_or_else(|| format!("{open_path} must refuse a Schema v1 store"))?;
+                    refusal.ok_or_else(|| format!("{open_path} admitted an unexpected family"))?;
                 assert!(
                     matches!(
                         &refusal,
                         CanonicalStoreError::AdmissionRefused { reason, .. }
                             if reason.contains("do not exactly match required canonical set")
-                                && reason.contains("compact_block")
+                                && reason.contains("unexpected_family")
                     ),
                     "{open_path} / {retention}: {refusal:?}"
                 );
                 assert_eq!(
-                    schema_v1_state(&path)?,
+                    DB::list_cf(&Options::default(), &path)?,
                     before,
-                    "{open_path} / {retention} mutated the Schema v1 store"
+                    "{open_path} / {retention} changed the column families"
                 );
+                assert_eq!(read_control(&path)?, control, "{open_path} / {retention}");
             }
         }
         Ok(())
-    }
-
-    /// Column families, the control row, and the v1 compact-block row of a
-    /// Schema v1 store, read without opening it for writes.
-    #[derive(Debug, Eq, PartialEq)]
-    struct SchemaV1State {
-        column_families: Vec<String>,
-        control: Option<Vec<u8>>,
-        compact_block_row: Option<Vec<u8>>,
-    }
-
-    fn schema_v1_state(path: &Path) -> Result<SchemaV1State, Box<dyn std::error::Error>> {
-        let column_families = DB::list_cf(&Options::default(), path)?;
-        let db = DB::open_cf_for_read_only(&Options::default(), path, &column_families, false)?;
-        let compact_blocks = db
-            .cf_handle("compact_block")
-            .ok_or("the v1 compact_block family must exist")?;
-        Ok(SchemaV1State {
-            control: db.get(STORE_CONTROL_KEY)?,
-            compact_block_row: db.get_cf(&compact_blocks, SCHEMA_V1_ROW_KEY)?,
-            column_families,
-        })
     }
 
     #[test]

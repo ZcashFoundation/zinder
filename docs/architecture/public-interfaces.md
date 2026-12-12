@@ -151,6 +151,10 @@ above, and brevity.
 
 ## Runtimes and crates
 
+Use `zinder run lightwalletd` and `zinder run cipherscan` to start the protocol
+adapters. The supervisor uses the same role names in readiness responses.
+The runtime and crate names below identify the implementations.
+
 | Runtime | Role |
 | --- | --- |
 | `zinder` (`services/zinder`) | Unified CLI (`serve`, `index`, `run`, `snapshot`, `backup`, `config`, `healthcheck`) and preset supervisor shipped as the single release binary and OCI image |

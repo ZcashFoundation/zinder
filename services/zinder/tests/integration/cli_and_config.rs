@@ -52,25 +52,26 @@ fn subcommand_help_and_version_succeed() -> eyre::Result<()> {
 }
 
 #[test]
-fn run_subcommand_accepts_every_role_and_alias() -> eyre::Result<()> {
+fn run_subcommand_accepts_every_role() -> eyre::Result<()> {
     for role in [
         "ingest",
         "projector",
-        "wallet-index",
         "materializer",
         "query",
-        "wallet-grpc",
-        "compat-lightwalletd",
         "lightwalletd",
         "explorer",
-        "compat-cipherscan",
         "cipherscan",
     ] {
-        let output = zinder_command(&["run", role, "--help"]).output()?;
+        let output = zinder_command(&["run", role, "--", "--help"]).output()?;
         assert!(
             output.status.success(),
-            "`zinder run {role} --help` failed: {}",
+            "`zinder run {role} -- --help` failed: {}",
             String::from_utf8_lossy(&output.stderr)
+        );
+        let help = String::from_utf8(output.stdout)?;
+        assert!(
+            help.contains(&format!("Usage: zinder run {role}")),
+            "{help}"
         );
     }
     Ok(())
@@ -88,9 +89,9 @@ fn role_startup_distinguishes_config_sources_from_observability_settings() -> ey
         "projector",
         "materializer",
         "query",
-        "compat-lightwalletd",
+        "lightwalletd",
         "explorer",
-        "compat-cipherscan",
+        "cipherscan",
     ] {
         let output = zinder_command(&["run", role, "--config", missing_path]).output()?;
         assert!(!output.status.success(), "{role}");
@@ -151,7 +152,7 @@ fn config_validate_and_print_cover_all_presets_with_redaction() -> eyre::Result<
         .to_str()
         .ok_or_else(|| eyre::eyre!("non-utf8 path"))?;
 
-    for preset in ["light-wallet", "lightwalletd", "wallet", "explorer"] {
+    for preset in ["light-wallet", "wallet", "explorer"] {
         let validate = zinder_command(&[
             "config", "validate", "--preset", preset, "--config", cfg_str,
         ])
@@ -460,13 +461,13 @@ fn explorer_print_config_preserves_cors_origins_and_redacts_urls() -> eyre::Resu
 }
 
 #[test]
-fn legacy_transactions_raw_blob_policy_fails_closed() -> eyre::Result<()> {
+fn unknown_raw_blob_policy_fails_closed() -> eyre::Result<()> {
     let sandbox = TempDir::new()?;
-    let storage_root = sandbox.path().join("legacy-root");
+    let storage_root = sandbox.path().join("invalid-root");
     let config_body = format!(
         concat!(
             "[network]\nname = \"zcash-regtest\"\n\n",
-            "[storage]\ndata_dir = \"{}\"\nraw_blob_policy = \"transactions\"\n\n",
+            "[storage]\ndata_dir = \"{}\"\nraw_blob_policy = \"invalid\"\n\n",
             "[node]\njson_rpc_addr = \"http://127.0.0.1:18232\"\n",
         ),
         storage_root.display()
@@ -477,10 +478,10 @@ fn legacy_transactions_raw_blob_policy_fails_closed() -> eyre::Result<()> {
     let validate = zinder_command(&["config", "validate", "--config", cfg_str]).output()?;
     assert!(
         !validate.status.success(),
-        "legacy raw_blob_policy = transactions must fail closed"
+        "unknown raw_blob_policy must fail closed"
     );
     let stderr = String::from_utf8_lossy(&validate.stderr);
-    assert!(stderr.contains("transactions"), "{stderr}");
+    assert!(stderr.contains("invalid"), "{stderr}");
     Ok(())
 }
 
@@ -902,7 +903,7 @@ fn reader_launch_specs_strip_primary_and_fallback_indexer_tls_and_endpoint() -> 
 
     for role in [
         ServiceRole::Query,
-        ServiceRole::CompatLightwalletd,
+        ServiceRole::Lightwalletd,
         ServiceRole::Explorer,
     ] {
         let reader = plan
@@ -1325,7 +1326,7 @@ fn postgres_engine_presets_scrub_writer_secrets() -> eyre::Result<()> {
         "8000".to_owned(),
     ));
     for (preset, expected_role) in [
-        (Preset::LightWallet, ServiceRole::CompatLightwalletd),
+        (Preset::LightWallet, ServiceRole::Lightwalletd),
         (Preset::Explorer, ServiceRole::Explorer),
     ] {
         let serve_scope = ConfigScope::serve(ConfigScopeArgs {

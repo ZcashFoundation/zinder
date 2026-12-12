@@ -2533,7 +2533,7 @@ fn live_tail_predicted_encoded_len_matches_actual_with_and_without_transparent_i
 }
 
 #[test]
-fn live_tail_raw_block_split_codec_round_trip_and_legacy_flag_rejection() -> TestResult {
+fn live_tail_raw_block_split_codec_round_trip_and_unknown_flag_rejection() -> TestResult {
     assert_eq!(LIVE_TAIL_RAW_BLOCK_VERSION_V1, 1);
     let fixture = build_block_fixture(19);
     let encoded_raw = fixture.raw_block.encode_v1()?;
@@ -2555,11 +2555,11 @@ fn live_tail_raw_block_split_codec_round_trip_and_legacy_flag_rejection() -> Tes
         true,
         Some(fixture.canonical_facts),
     )?;
-    let mut legacy_flagged = record.encode_v1()?;
-    legacy_flagged[10] |= 0x04;
-    recompute_live_tail_trailer(&mut legacy_flagged);
+    let mut unknown_flagged = record.encode_v1()?;
+    unknown_flagged[10] |= 0x80;
+    recompute_live_tail_trailer(&mut unknown_flagged);
     assert!(matches!(
-        LiveTailBlockRecord::decode_v1(&legacy_flagged),
+        LiveTailBlockRecord::decode_v1(&unknown_flagged),
         Err(SettledSegmentsError::InvalidFormat(_))
     ));
     Ok(())

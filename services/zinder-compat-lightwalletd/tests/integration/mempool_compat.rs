@@ -562,8 +562,8 @@ async fn lightwalletd_get_transaction_reads_pending_transactions_through_ingest_
 -> eyre::Result<()> {
     let (wallet_query, _store_fixture) = single_block_serving_query()?;
     let canonical_epoch = wallet_query.visible_tip_block(None).await?.chain_epoch;
-    let ingest_control = IngestControlFixture::spawn(Network::ZcashRegtest).await?;
-    let pending_entry = synthetic_entry(0x5c, synthetic_chain_epoch())?;
+    let ingest_control = IngestControlFixture::spawn_at_epoch(canonical_epoch).await?;
+    let pending_entry = synthetic_entry(0x5c, canonical_epoch)?;
     ingest_control.set_mempool_entries(std::slice::from_ref(&pending_entry));
     let adapter = LightwalletdGrpcAdapter::new(wallet_query)
         .with_mempool_surface(admitted_mempool_surface(ingest_control.endpoint()).await?);
@@ -582,6 +582,7 @@ async fn lightwalletd_get_transaction_reads_pending_transactions_through_ingest_
 
     let unknown_transaction_id = TransactionId::from_bytes([0x5d; 32]);
     // A bare NOT_FOUND names no writer epoch, so it cannot prove the absence.
+    ingest_control.set_mempool_transaction_error(Some(tonic::Status::not_found("untyped miss")));
     let unproven = adapter
         .get_transaction(Request::new(transaction_filter(unknown_transaction_id)))
         .await
@@ -599,10 +600,7 @@ async fn lightwalletd_get_transaction_reads_pending_transactions_through_ingest_
         .ok_or_else(|| eyre!("a failed mempool read must fail the lookup"))?;
     assert_eq!(failed.code(), Code::Unavailable);
 
-    // A typed absence at the canonical read's epoch proves the miss.
-    ingest_control.set_mempool_transaction_error(Some(
-        TransactionAbsence::at_epoch(canonical_epoch, true).into_status("not in the mempool"),
-    ));
+    ingest_control.set_mempool_transaction_error(None);
     let unknown = adapter
         .get_transaction(Request::new(transaction_filter(unknown_transaction_id)))
         .await

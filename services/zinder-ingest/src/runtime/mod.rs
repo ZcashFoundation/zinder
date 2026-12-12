@@ -135,7 +135,7 @@ pub struct Cli {
     /// by the ingest-control endpoint.
     #[arg(long = "ingest-control-token-path", global = true)]
     pub ingest_control_token_path: Option<PathBuf>,
-    /// Optional operational or snapshot subcommand.
+    /// Optional operational subcommand.
     #[command(subcommand)]
     pub command: Option<Command>,
 }
@@ -150,45 +150,32 @@ pub enum Command {
     /// Probe the operational endpoint once and exit 0 only when it answers
     /// HTTP 200. Reads only `[ops] listen_addr` from the `--config` file.
     Healthcheck(OpsHealthcheckArgs),
-    /// Export or bootstrap signed canonical edge snapshots.
-    #[command(flatten)]
-    Snapshot(edge_snapshot::SnapshotCommand),
-}
-
-enum IngestSubcommand {
-    Probe,
-    Snapshot(edge_snapshot::SnapshotCommand),
 }
 
 struct IngestRole;
 
 impl RoleProcess for IngestRole {
     type Cli = Cli;
-    type Subcommand = IngestSubcommand;
+    type Subcommand = ();
     type Error = IngestConfigError;
 
     const SERVICE: RuntimeService = RuntimeService::Ingest;
 
-    fn classify(mut cli: Cli) -> RoleCommand<Cli, IngestSubcommand> {
+    fn classify(mut cli: Cli) -> RoleCommand<Cli, ()> {
         match cli.command.take() {
             Some(Command::Healthcheck(args)) => RoleCommand::Healthcheck {
                 args,
                 config_path: cli.config_path,
             },
-            Some(Command::Probe) if !cli.print_config => RoleCommand::Subcommand {
-                cli,
-                subcommand: IngestSubcommand::Probe,
-            },
-            Some(Command::Snapshot(command)) if !cli.print_config => RoleCommand::Subcommand {
-                cli,
-                subcommand: IngestSubcommand::Snapshot(command),
-            },
             _ if cli.print_config => RoleCommand::PrintConfig(cli),
+            Some(Command::Probe) => RoleCommand::Subcommand {
+                cli,
+                subcommand: (),
+            },
             None => {
                 let config_path = cli.config_path.clone();
                 RoleCommand::Serve { cli, config_path }
             }
-            Some(Command::Probe | Command::Snapshot(_)) => RoleCommand::PrintConfig(cli),
         }
     }
 
@@ -197,30 +184,11 @@ impl RoleProcess for IngestRole {
         print_ingest_config(cli.config_path, overrides)
     }
 
-    async fn run_subcommand(
-        _binary_name: &str,
-        cli: Cli,
-        subcommand: IngestSubcommand,
-    ) -> ExitCode {
+    async fn run_subcommand(_binary_name: &str, cli: Cli, (): ()) -> ExitCode {
         let overrides = ingest_overrides_with_ops(&cli, cli.ops_listen_addr);
-        let config_path = cli.config_path;
-        match subcommand {
-            IngestSubcommand::Probe => match run_probe(config_path, overrides).await {
-                Ok(()) => ExitCode::SUCCESS,
-                Err(error) => emit_runtime_error(RuntimeService::Ingest, &error),
-            },
-            IngestSubcommand::Snapshot(command) => {
-                match Box::pin(edge_snapshot::run(command, config_path, overrides)).await {
-                    Ok(()) => ExitCode::SUCCESS,
-                    Err(error) => {
-                        tracing::error!(
-                            error = %zinder_runtime::ErrorChain(&error),
-                            "edge snapshot command failed"
-                        );
-                        ExitCode::FAILURE
-                    }
-                }
-            }
+        match run_probe(cli.config_path, overrides).await {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => emit_runtime_error(RuntimeService::Ingest, &error),
         }
     }
 

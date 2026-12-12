@@ -112,7 +112,7 @@ fn validate_combined_query_tls(
     active_roles: &[ServiceRole],
 ) -> Result<(), UnifiedConfigError> {
     if active_roles.contains(&ServiceRole::Query)
-        && active_roles.contains(&ServiceRole::CompatCipherscan)
+        && active_roles.contains(&ServiceRole::Cipherscan)
         && config
             .query
             .tls
@@ -180,7 +180,7 @@ fn active_roles_for(
                 DeploymentProfile::LightWallet | DeploymentProfile::Explorer,
             ) => Ok(vec![ServiceRole::Ingest]),
             (SupervisorMode::Serve, DeploymentProfile::LightWallet) => {
-                Ok(vec![ServiceRole::CompatLightwalletd])
+                Ok(vec![ServiceRole::Lightwalletd])
             }
             (SupervisorMode::Serve, DeploymentProfile::Explorer) => Ok(vec![ServiceRole::Explorer]),
             _ => Err(UnifiedConfigError::Invalid(format!(
@@ -210,7 +210,7 @@ fn active_roles_for(
             if !readers_only {
                 roles.push(ServiceRole::Ingest);
             }
-            roles.push(ServiceRole::CompatLightwalletd);
+            roles.push(ServiceRole::Lightwalletd);
         }
         DeploymentProfile::Wallet => {
             if !readers_only {
@@ -218,7 +218,7 @@ fn active_roles_for(
                 roles.push(ServiceRole::Projector);
             }
             roles.push(ServiceRole::Query);
-            roles.push(ServiceRole::CompatLightwalletd);
+            roles.push(ServiceRole::Lightwalletd);
         }
         DeploymentProfile::Explorer => {
             if !readers_only {
@@ -228,10 +228,10 @@ fn active_roles_for(
             }
             // The Explorer waits for Query's listener, so the compatibility
             // reader starts first and does not wait with it.
-            roles.push(ServiceRole::CompatLightwalletd);
+            roles.push(ServiceRole::Lightwalletd);
             roles.push(ServiceRole::Query);
             roles.push(ServiceRole::Explorer);
-            roles.push(ServiceRole::CompatCipherscan);
+            roles.push(ServiceRole::Cipherscan);
         }
         _ => {
             return Err(UnifiedConfigError::Invalid(format!(
@@ -318,7 +318,7 @@ fn derive_wiring(
             ServiceRole::Projector
                 | ServiceRole::Materializer
                 | ServiceRole::Query
-                | ServiceRole::CompatLightwalletd
+                | ServiceRole::Lightwalletd
         )
     });
     let storage_engine = base.storage.engine.unwrap_or_default();
@@ -490,7 +490,7 @@ fn resolve_explorer_endpoints(
         None
     };
     let explorer_addr = if active_roles.contains(&ServiceRole::Explorer)
-        && active_roles.contains(&ServiceRole::CompatCipherscan)
+        && active_roles.contains(&ServiceRole::Cipherscan)
     {
         let raw = base
             .explorer
@@ -589,13 +589,13 @@ fn scrub_unrelated_role_sections(role: ServiceRole, role_cfg: &mut ZinderConfig)
     if role != ServiceRole::Query {
         role_cfg.query = QuerySection::default();
     }
-    if role != ServiceRole::CompatLightwalletd {
+    if role != ServiceRole::Lightwalletd {
         role_cfg.compat = CompatSection::default();
     }
     if role != ServiceRole::Explorer {
         role_cfg.explorer = ExplorerSection::default();
     }
-    if role != ServiceRole::CompatCipherscan {
+    if role != ServiceRole::Cipherscan {
         role_cfg.cipherscan = CipherscanSection::default();
     }
 }
@@ -606,7 +606,7 @@ fn scrub_shared_infrastructure_sections(
     profile: DeploymentProfile,
     storage_engine: StorageEngine,
 ) {
-    if matches!(role, ServiceRole::Explorer | ServiceRole::CompatCipherscan) {
+    if matches!(role, ServiceRole::Explorer | ServiceRole::Cipherscan) {
         role_cfg.deployment = DeploymentSection::default();
         role_cfg.ingest_control = IngestControlSection::default();
     }
@@ -615,7 +615,7 @@ fn scrub_shared_infrastructure_sections(
     }
     if matches!(
         role,
-        ServiceRole::Projector | ServiceRole::Materializer | ServiceRole::CompatCipherscan
+        ServiceRole::Projector | ServiceRole::Materializer | ServiceRole::Cipherscan
     ) {
         let _cleared_node = std::mem::take(&mut role_cfg.node);
         let _cleared_fallbacks = std::mem::take(&mut role_cfg.node_fallbacks);
@@ -632,8 +632,8 @@ fn scrub_shared_infrastructure_sections(
         ServiceRole::Ingest
             | ServiceRole::Materializer
             | ServiceRole::Explorer
-            | ServiceRole::CompatCipherscan
-    ) || (role == ServiceRole::CompatLightwalletd && profile == DeploymentProfile::LightWallet)
+            | ServiceRole::Cipherscan
+    ) || (role == ServiceRole::Lightwalletd && profile == DeploymentProfile::LightWallet)
     {
         role_cfg.wallet = WalletSection::default();
     }
@@ -648,13 +648,13 @@ fn scrub_shared_infrastructure_sections(
         ServiceRole::Projector
             | ServiceRole::Materializer
             | ServiceRole::Query
-            | ServiceRole::CompatLightwalletd
+            | ServiceRole::Lightwalletd
     ) {
         role_cfg.ingest_control.listen_addr = Toggle::Defaulted;
     }
     if matches!(
         role,
-        ServiceRole::Materializer | ServiceRole::Query | ServiceRole::CompatLightwalletd
+        ServiceRole::Materializer | ServiceRole::Query | ServiceRole::Lightwalletd
     ) {
         role_cfg.ingest_control.checkpoint_bearer_token = None;
         role_cfg.ingest_control.checkpoint_bearer_token_path = None;
@@ -681,7 +681,7 @@ fn scrub_storage_subfields(role: ServiceRole, role_cfg: &mut ZinderConfig) {
             role_cfg.storage.postgres.write_url_path = None;
             clear_reader_catchup_fields(&mut role_cfg.storage);
         }
-        ServiceRole::Query | ServiceRole::CompatLightwalletd => {
+        ServiceRole::Query | ServiceRole::Lightwalletd => {
             role_cfg.storage.materialized_views = StorageRoleSection::default();
             role_cfg.storage.postgres.write_url = None;
             role_cfg.storage.postgres.write_url_path = None;
@@ -694,7 +694,7 @@ fn scrub_storage_subfields(role: ServiceRole, role_cfg: &mut ZinderConfig) {
             role_cfg.storage.postgres.write_url = None;
             role_cfg.storage.postgres.write_url_path = None;
         }
-        ServiceRole::CompatCipherscan => {
+        ServiceRole::Cipherscan => {
             role_cfg.storage = StorageSection::default();
         }
     }
@@ -717,7 +717,7 @@ fn apply_role_overrides(
         ServiceRole::Ingest
             | ServiceRole::Projector
             | ServiceRole::Query
-            | ServiceRole::CompatLightwalletd
+            | ServiceRole::Lightwalletd
     ) {
         role_cfg.deployment.profile = Some(wiring.profile);
     }
@@ -727,7 +727,7 @@ fn apply_role_overrides(
 }
 
 fn apply_storage_overrides(role: ServiceRole, role_cfg: &mut ZinderConfig, wiring: &DerivedWiring) {
-    if role == ServiceRole::CompatCipherscan {
+    if role == ServiceRole::Cipherscan {
         return;
     }
     if wiring.full_blocks {
@@ -740,7 +740,7 @@ fn apply_storage_overrides(role: ServiceRole, role_cfg: &mut ZinderConfig, wirin
         role_cfg.storage.data_dir = Some(dir.clone());
     }
     apply_secondary_storage_paths(role, &mut role_cfg.storage, wiring);
-    if matches!(role, ServiceRole::Query | ServiceRole::CompatLightwalletd)
+    if matches!(role, ServiceRole::Query | ServiceRole::Lightwalletd)
         && wiring.profile != DeploymentProfile::LightWallet
         && let Some(role_slug) = reader_role_slug(role)
         && let Some(sec_path) = role_cfg.wallet.secondary_path.as_mut()
@@ -766,10 +766,10 @@ fn apply_secondary_storage_paths(
             ServiceRole::Projector => base.join("projector"),
             ServiceRole::Materializer => derive_canonical_secondary_path(base, role_slug),
             ServiceRole::Explorer => derive_explorer_secondary_path(base),
-            ServiceRole::Query | ServiceRole::CompatLightwalletd => {
+            ServiceRole::Query | ServiceRole::Lightwalletd => {
                 derive_canonical_secondary_path(base, role_slug)
             }
-            ServiceRole::Ingest | ServiceRole::CompatCipherscan => return,
+            ServiceRole::Ingest | ServiceRole::Cipherscan => return,
         };
         storage.secondary_path = Some(derived);
     }
@@ -777,12 +777,12 @@ fn apply_secondary_storage_paths(
 
 const fn reader_role_slug(role: ServiceRole) -> Option<&'static str> {
     match role {
-        ServiceRole::Projector => Some("projector"),
-        ServiceRole::Materializer => Some("materializer"),
-        ServiceRole::Query => Some("query"),
-        ServiceRole::CompatLightwalletd => Some("compat-lightwalletd"),
-        ServiceRole::Explorer => Some("explorer"),
-        ServiceRole::Ingest | ServiceRole::CompatCipherscan => None,
+        ServiceRole::Projector
+        | ServiceRole::Materializer
+        | ServiceRole::Query
+        | ServiceRole::Lightwalletd
+        | ServiceRole::Explorer => Some(role.label()),
+        ServiceRole::Ingest | ServiceRole::Cipherscan => None,
     }
 }
 
@@ -801,9 +801,9 @@ fn apply_control_and_endpoint_overrides(
             }
             ServiceRole::Materializer
             | ServiceRole::Query
-            | ServiceRole::CompatLightwalletd
+            | ServiceRole::Lightwalletd
             | ServiceRole::Explorer
-            | ServiceRole::CompatCipherscan => {}
+            | ServiceRole::Cipherscan => {}
         }
     }
     if matches!(
@@ -811,7 +811,7 @@ fn apply_control_and_endpoint_overrides(
         ServiceRole::Projector
             | ServiceRole::Materializer
             | ServiceRole::Query
-            | ServiceRole::CompatLightwalletd
+            | ServiceRole::Lightwalletd
     ) && let Some(url) = &wiring.ingest_control_url
         && role_cfg.ingest_control.addr.is_none()
     {
@@ -837,7 +837,7 @@ fn wire_explorer_preset_upstreams(
         let url = format!("http://{}", loopback_target(query_addr));
         role_cfg.explorer.wallet_query_endpoint = Toggle::Enabled(wrap_url(url)?);
     }
-    if role == ServiceRole::CompatCipherscan {
+    if role == ServiceRole::Cipherscan {
         if let Some(exp_addr) = wiring.explorer_listen_addr
             && role_cfg.cipherscan.explorer_query_endpoint.is_none()
         {
@@ -889,7 +889,7 @@ fn apply_generated_token_overrides(
                 | ServiceRole::Projector
                 | ServiceRole::Materializer
                 | ServiceRole::Query
-                | ServiceRole::CompatLightwalletd
+                | ServiceRole::Lightwalletd
         )
     {
         role_cfg.ingest_control.bearer_token = Some(wrap_secret(read_token.clone())?);

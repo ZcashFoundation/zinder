@@ -175,7 +175,7 @@ data may be corrupt.
 | Reason | Meaning |
 | --- | --- |
 | `COMPACT_BLOCK_PAYLOAD_MALFORMED` | A stored compact block failed to decode. |
-| `ARTIFACT_CORRUPT` | A stored artifact has an invalid checksum or shape, or a federated response carried an unusable value, such as a missing outpoint or an out-of-range amount. |
+| `ARTIFACT_CORRUPT` | A stored artifact has an invalid checksum or shape, or a federated response carried an unusable value, such as a missing outpoint, an out-of-range amount, or a mempool miss without the required transaction absence metadata. |
 
 ### `RESOURCE_EXHAUSTED`
 

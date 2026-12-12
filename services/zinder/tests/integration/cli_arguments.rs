@@ -67,39 +67,37 @@ fn assert_network_required(
 
 #[test]
 fn backup_create_reads_network_whether_given_or_omitted() -> eyre::Result<()> {
-    for action in ["backup", "create"] {
-        for (args, expected) in [
-            (vec!["backup", action, "--archive", ARCHIVE], None),
-            (
-                vec![
-                    "backup",
-                    action,
-                    "--archive",
-                    ARCHIVE,
-                    "--network",
-                    "zcash-regtest",
-                ],
-                Some("zcash-regtest"),
-            ),
-            (
-                vec![
-                    "backup",
-                    "--network",
-                    "zcash-testnet",
-                    action,
-                    "--archive",
-                    ARCHIVE,
-                ],
-                Some("zcash-testnet"),
-            ),
-        ] {
-            let (command, network) = parse_backup(&args)??;
-            assert!(
-                matches!(command, RecoveryCommand::Backup { .. }),
-                "{command:?}"
-            );
-            assert_eq!(network.as_deref(), expected, "zinder {}", args.join(" "));
-        }
+    for (args, expected) in [
+        (vec!["backup", "create", "--archive", ARCHIVE], None),
+        (
+            vec![
+                "backup",
+                "create",
+                "--archive",
+                ARCHIVE,
+                "--network",
+                "zcash-regtest",
+            ],
+            Some("zcash-regtest"),
+        ),
+        (
+            vec![
+                "backup",
+                "--network",
+                "zcash-testnet",
+                "create",
+                "--archive",
+                ARCHIVE,
+            ],
+            Some("zcash-testnet"),
+        ),
+    ] {
+        let (command, network) = parse_backup(&args)??;
+        assert!(
+            matches!(command, RecoveryCommand::Backup { .. }),
+            "{command:?}"
+        );
+        assert_eq!(network.as_deref(), expected, "zinder {}", args.join(" "));
     }
     Ok(())
 }
@@ -205,6 +203,47 @@ fn snapshot_subcommands_read_network_whether_given_or_omitted() -> eyre::Result<
             parse_snapshot_network(&args)?.as_deref(),
             Some("zcash-regtest")
         );
+    }
+    Ok(())
+}
+
+#[test]
+fn cli_rejects_alternate_preset_role_and_subcommand_names() -> eyre::Result<()> {
+    for args in [
+        &["serve", "--preset", "lightwalletd"][..],
+        &["run", "wallet-index"],
+        &["run", "wallet-grpc"],
+        &["run", "compat-lightwalletd"],
+        &["run", "compat-cipherscan"],
+        &["snapshot", "export-edge-snapshot"],
+        &["snapshot", "bootstrap-from-snapshot"],
+        &["backup", "backup"],
+    ] {
+        let Err(error) = parse_unified_cli(args)? else {
+            eyre::bail!("accepted `zinder {}`", args.join(" "));
+        };
+        let expected = match args[0] {
+            "serve" | "run" => ErrorKind::InvalidValue,
+            _ => ErrorKind::InvalidSubcommand,
+        };
+        assert_eq!(error.kind(), expected, "{error}");
+    }
+    Ok(())
+}
+
+#[test]
+fn ingest_does_not_expose_a_second_snapshot_command() -> eyre::Result<()> {
+    for action in [
+        "export-edge-snapshot",
+        "bootstrap-from-snapshot",
+        "export",
+        "import",
+    ] {
+        let Err(error) = zinder_ingest::runtime::Cli::try_parse_from(["zinder run ingest", action])
+        else {
+            eyre::bail!("accepted `zinder run ingest {action}`");
+        };
+        assert_eq!(error.kind(), ErrorKind::InvalidSubcommand, "{error}");
     }
     Ok(())
 }

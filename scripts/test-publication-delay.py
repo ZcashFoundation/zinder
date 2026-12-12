@@ -12,7 +12,6 @@ import unittest
 COMMAND = Path(__file__).with_name("report-publication-delay.py")
 APPEND = "canonical_live_append_committed"
 REPLACE = "canonical_live_replacement_committed"
-FORK = "canonical_source_fork_discovered"
 PUBLISH = "wallet_serving_pair_publisher_published"
 PROJECT = "wallet_projection_following_applied"
 SELECT = "wallet_serving_pair_publisher_generation_selected"
@@ -43,11 +42,10 @@ def commit(t, seq, height, previous=None, parent=None):
     return trace(t, REPLACE if previous else APPEND, **fields)
 
 
-def observed(t, seq, height, name=PUBLISH, legacy=False, **updates):
+def observed(t, seq, height, name=PUBLISH, **updates):
     fields = dict(chain_epoch=seq, event_sequence=seq, visible_height=height)
-    if not legacy:
-        fields.update(visible_tip_hash=identity(seq), sequence_digest=[seq + 10] * 32,
-                      process_id=42 if name == PUBLISH else 43)
+    fields.update(visible_tip_hash=identity(seq), sequence_digest=[seq + 10] * 32,
+                  process_id=42 if name == PUBLISH else 43)
     if name == PUBLISH:
         fields["generation"] = 1
     return trace(t, name, **(fields | updates))
@@ -98,21 +96,11 @@ class PublicationDelay(unittest.TestCase):
         self.assertEqual(result["coverage"]["events"][PUBLISH]["duplicates"], 1)
         self.assertEqual(result["coverage"]["events"][APPEND]["duplicates"], 1)
 
-    def test_legacy_discovery_must_match_committed_replacement_unambiguously(self):
-        self.scope["event_schema"] = "v0.17.0"
-        del self.scope["reader"]["pid"]
-        rows = [commit(1, 1, 100), commit(3, 2, 101), commit(10, 3, 101, previous=(101, 2)),
-                observed(12, 3, 101, legacy=True)]
-        discovery = dict(common_parent_height=100, common_parent_hash=identity(1), local_tip_height=101,
-                         source_tip_height=101, replacement_tip_height=101, replacement_block_count=1)
-        known = self.run_report(rows + [trace(9, FORK, **discovery)])
-        self.assertEqual(known["as_of"]["counts"]["superseded"], 1)
-        self.assertIsNone(known["exact_fence_stage_seconds"])
-        self.assertIsNone(known["reader_waits"])
-        for discoveries in ([], [trace(8, FORK, **discovery), trace(9, FORK, **discovery)]):
-            summary = self.run_report(rows + discoveries)["as_of"]
-            self.assertEqual(summary["counts"]["unmatched"], 2)
-            self.assertEqual(summary["unverified_transitions"], [3])
+    def test_unknown_schema_and_missing_committed_parent_are_rejected(self):
+        rows = [commit(1, 1, 100), observed(2, 1, 100)]
+        self.run_report(rows + [commit(3, 2, 100, previous=(100, 1))], valid=False)
+        self.scope["event_schema"] = "unknown"
+        self.assertIn("event_schema", self.run_report(rows, valid=False))
 
     def test_missing_sequence_breaks_ancestry_and_denominator(self):
         summary = self.run_report([commit(2, 1, 100), commit(8, 3, 102), observed(10, 3, 102)])["as_of"]
@@ -198,7 +186,7 @@ class PublicationDelay(unittest.TestCase):
         self.run_report([commit(1, 1, 100)], valid=False)
         error = self.run_report([commit(1, 1, 100), '{"sensitive": "never expose payload"}'], valid=False)
         self.assertNotIn("never expose", error)
-        self.run_report([commit(1, 1, 100), observed(2, 1, 100, legacy=True)], valid=False)
+        self.run_report([commit(1, 1, 100), observed(2, 1, 100).replace("process_id=42", "")], valid=False)
 
 
 if __name__ == "__main__":

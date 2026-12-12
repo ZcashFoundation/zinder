@@ -264,21 +264,22 @@ async fn untyped_not_found_is_unverified_never_a_proven_absence() -> eyre::Resul
     Ok(())
 }
 
-/// A query server proves a pinned absence on its own, and refuses to turn a
-/// writer's untyped mempool miss into an absence for an unpinned lookup.
 #[tokio::test]
-async fn query_server_proves_pinned_absence_and_flags_an_untyped_mempool_miss() -> eyre::Result<()>
+async fn query_server_requires_a_typed_mempool_miss_only_for_unpinned_absence() -> eyre::Result<()>
 {
     let activations = Arc::new(sample_regtest_upgrade_activations());
     let chain_fixture = ChainFixture::new(Network::ZcashRegtest).extend_blocks(2);
-    let mut store_fixture =
-        WalletServingStoreFixture::from_chain(&chain_fixture, activations.as_ref())?;
+    let mut store_fixture = WalletServingStoreFixture::from_chain_after_live_append(
+        &chain_fixture,
+        activations.as_ref(),
+    )?;
     let (canonical_reader, wallet_reader) = store_fixture.take_readers()?;
     let serving_pair = Arc::new(WalletServingReadPair::new(
         Arc::new(RocksDbCanonicalReader::new(canonical_reader)?),
         Arc::new(RocksDbWalletReader::new(wallet_reader)),
     )?);
-    let ingest_control_fixture = IngestControlFixture::spawn(Network::ZcashRegtest).await?;
+    let ingest_control_fixture =
+        IngestControlFixture::spawn_at_epoch(serving_pair.chain_epoch()).await?;
     let admitted_ingest_control = AdmittedIngestControl::connect(
         ingest_control_fixture.endpoint(),
         None,
@@ -298,6 +299,12 @@ async fn query_server_proves_pinned_absence_and_flags_an_untyped_mempool_miss() 
         network: Network::ZcashRegtest,
     })?;
 
+    assert!(matches!(
+        chain_index.transaction_by_id(TRANSACTION_ID, None).await?,
+        TxStatus::NotFound
+    ));
+
+    ingest_control_fixture.set_mempool_transaction_error(Some(Status::not_found("untyped miss")));
     let snapshot = chain_index.snapshot().await?;
     assert!(matches!(
         snapshot.transaction_by_id(TRANSACTION_ID).await?,
@@ -312,7 +319,10 @@ async fn query_server_proves_pinned_absence_and_flags_an_untyped_mempool_miss() 
     assert!(
         matches!(
             unpinned,
-            Err(IndexerError::TransactionAbsenceUnverified { .. })
+            Err(IndexerError::RemoteFailure {
+                reason: ErrorReason::ArtifactCorrupt,
+                ..
+            })
         ),
         "{unpinned:?}"
     );

@@ -124,7 +124,7 @@ This section indexes rules that agents repeatedly missed while working in this r
 ### Configuration
 
 - **Load configuration through the one strict, type-directed loader, and never coerce env values before the destination type is known.** The previous generic config crate mangled secret strings and coerced scalars, and the typed loader preserves exact bytes and fails closed (#755, #758). See [How configuration is loaded](docs/reference/configuration.md#how-configuration-is-loaded) and [ADR-0021](docs/adrs/0021-shared-configuration-sections.md#decision).
-- **When you rename or remove a key, keep strict rejection and add it to `REMOVED_KEYS` so the error names the replacement.** The `storage.canonical_path` rename shipped with a bare unknown-field failure (#835). See [Renamed keys](docs/reference/configuration.md#renamed-keys).
+- **When you rename or remove a key after 1.0, keep strict rejection and add it to `REMOVED_KEYS` so the error names the replacement.** A rename once shipped with a bare unknown-field failure (#835). See [Unknown and removed keys](docs/reference/configuration.md#unknown-and-removed-keys).
 - **Give a `global = true` Clap argument and any same-id subcommand argument the same value type.** Clap panics at run time on a mismatched read, which `cargo check` cannot catch (#829). Keep the sweep in `services/zinder/tests/integration/cli_arguments.rs` passing.
 
 ### Kubernetes, containers, and deployment

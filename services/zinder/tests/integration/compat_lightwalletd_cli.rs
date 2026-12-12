@@ -475,12 +475,6 @@ fn light_wallet_profile_resolves_with_standard_binary() -> eyre::Result<()> {
         .output()?;
     assert!(!conflict.status.success(), "{conflict:?}");
     assert!(String::from_utf8(conflict.stderr)?.contains("remove conflicting overrides"));
-    let legacy_key = zinder_compat_command()
-        .args(["--print-config", "--config", path_str(&path)?])
-        .env("ZINDER_PROFILE", "light-wallet")
-        .output()?;
-    assert!(!legacy_key.status.success(), "{legacy_key:?}");
-
     Ok(())
 }
 
@@ -528,9 +522,8 @@ fn omitted_paths_default_from_data_dir_and_partial_explicit_paths_require_storag
         "{default_stdout}"
     );
     assert!(
-        default_stdout.contains(
-            "secondary_path = \"/var/lib/zinder/canonical-secondary/compat-lightwalletd\""
-        ),
+        default_stdout
+            .contains("secondary_path = \"/var/lib/zinder/canonical-secondary/lightwalletd\""),
         "{default_stdout}"
     );
     assert!(
@@ -539,7 +532,7 @@ fn omitted_paths_default_from_data_dir_and_partial_explicit_paths_require_storag
     );
     assert!(
         default_stdout
-            .contains("secondary_path = \"/var/lib/zinder/wallet-secondary/compat-lightwalletd\""),
+            .contains("secondary_path = \"/var/lib/zinder/wallet-secondary/lightwalletd\""),
         "{default_stdout}"
     );
 
@@ -562,7 +555,7 @@ fn omitted_paths_default_from_data_dir_and_partial_explicit_paths_require_storag
         derived_stdout.contains(&format!(
             "secondary_path = \"{}\"",
             derived_root
-                .join("canonical-secondary/compat-lightwalletd")
+                .join("canonical-secondary/lightwalletd")
                 .display()
         )),
         "{derived_stdout}"
@@ -1492,7 +1485,7 @@ listen_addr = "127.0.0.1:9067"
 }
 
 fn zinder_compat_command() -> Command {
-    crate::common::zinder_role_command("compat-lightwalletd")
+    crate::common::zinder_role_command("lightwalletd")
 }
 
 fn path_str(path: &Path) -> eyre::Result<&str> {
@@ -1529,7 +1522,7 @@ async fn wallet_profiles_refuse_checkpointed_canonical_history() -> eyre::Result
             .reorg_policy()
             .reorg_window_blocks();
         let directory = tempfile::tempdir()?;
-        let mut command = crate::common::zinder_role_tokio_command("compat-lightwalletd");
+        let mut command = crate::common::zinder_role_tokio_command("lightwalletd");
         command
             .env("ZINDER_DEPLOYMENT__PROFILE", profile)
             .env("ZINDER_NETWORK__NAME", "zcash-regtest")

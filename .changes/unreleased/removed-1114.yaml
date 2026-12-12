@@ -1,0 +1,7 @@
+kind: removed
+body: Use `zinder snapshot export` and `zinder snapshot import` in place of `export-edge-snapshot` and `bootstrap-from-snapshot`, including in scripts that called `zinder run ingest`. For `zinder run`, replace `compat-lightwalletd` with `lightwalletd`, `compat-cipherscan` with `cipherscan`, `wallet-index` with `projector`, and `wallet-grpc` with `query`. The supervisor reports the new role names, and default lightwalletd secondary directories now end in `lightwalletd`. Replace `--preset lightwalletd` with `--preset light-wallet` and `zinder backup backup` with `zinder backup create`.
+time: 2026-12-12T05:28:20.787077253Z
+custom:
+    Bump: major
+    PR: "1114"
+    Upgrade: compatible

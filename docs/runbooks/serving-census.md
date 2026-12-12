@@ -215,7 +215,7 @@ first deployment and time for which each new observation has coverage.
 ### Replay one retained interval
 
 Use Python 3.10 or later with a JSONL log export containing a text tracing
-`message` on each line. Put the scope file beside the exports. Identify one
+`message` on each line. Put the scope file beside the exports. Set `event_schema` to `fence`. Identify one
 writer, reader, and store lineage from deployment and process lifecycle
 records. Include the projector to measure its contribution. Times must share
 a clock with a known offset. Verify collection continuity independently of

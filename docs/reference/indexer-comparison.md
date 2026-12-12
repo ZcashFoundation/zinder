@@ -78,7 +78,7 @@ Each column counts only the APIs that the project itself serves.
 | Pinned reads across requests | No | No | No | No[^zingod-pinned] | No | Yes[^zinder-pinned] |
 | Index replication or snapshot serving | No | No | Yes[^ztr-replicator] | No | No | No |
 
-Zebra and Zakura start with node JSON-RPC and Indexer gRPC off until you set their listen addresses. In Zinder `0.32.0`, `zinder-compat-lightwalletd`, `zinder-query`, and `zinder-explorer` serve native `gRPC-Web` on the same port when browser origins are configured (and by default on unreleased `main`).[^zinder-grpc-web]
+Zebra and Zakura start with node JSON-RPC and Indexer gRPC off until you set their listen addresses. In Zinder `0.32.0`, `zinder-compat-lightwalletd`, `zinder-query`, and `zinder-explorer` serve native `gRPC-Web` on the same port when browser origins are configured.[^zinder-grpc-web]
 
 ## Chain data
 
@@ -309,7 +309,7 @@ Limits:
 
 Strengths:
 
-- Serves every vendored lightwalletd method (plus native `gRPC-Web` on each gRPC listener when `browser_origins` is set in `0.32.0`, and by default on unreleased `main` with browser CORS in `cors_origins`), alongside native `WalletQuery` (epoch-pinned reads, resumable reorg-aware `ChainEvents`, and `TransparentOutpointSpendStatus`) and optional `zinder-explorer` search and aggregate views.
+- Serves every vendored lightwalletd method, supports native `gRPC-Web` on each gRPC listener,[^zinder-grpc-web] and provides native `WalletQuery` (epoch-pinned reads, resumable reorg-aware `ChainEvents`, and `TransparentOutpointSpendStatus`) and optional `zinder-explorer` search and aggregate views.
 - Runs several serving processes over one host's stores. [Measured Mainnet workload behavior](#measured-mainnet-workload-behavior-zebra-710-height-3593347) has range and restore results.
 - Fails over across ordered validators (`[node]` + `[node_fallbacks.N]`), stays ready during node outages while reporting `served_epoch_age_seconds`, and supports verified edge-snapshot bootstrap ([ADR-0024](../adrs/0024-verified-edge-snapshot-bootstrap.md)) and coherent private backups ([private-backups.md](../runbooks/private-backups.md)).
 
@@ -368,7 +368,7 @@ The tables reflect Zinder `0.32.0` (`ec54937`, reviewed 2026-11-30) alongside Go
 
 [^ztr-p2p]: Embedded mode also serves `CompactTxStreamer` to Zakura's v2 P2P peers ([README.md](https://github.com/zcashlabs/ztreamer/blob/498258159d868d5592ff44c75e9b311353d51e35/README.md#L54-L56), [embedded.rs](https://github.com/zcashlabs/ztreamer/blob/498258159d868d5592ff44c75e9b311353d51e35/crates/daemon/src/embedded.rs#L81-L84), [lib.rs](https://github.com/zcashlabs/ztreamer/blob/498258159d868d5592ff44c75e9b311353d51e35/crates/p2p/src/lib.rs#L1)).
 
-[^zinder-grpc-web]: In Zinder `0.32.0`, `zinder-compat-lightwalletd`, `zinder-query`, and `zinder-explorer` serve native `gRPC-Web` (binary and text) on their existing listeners when `compat.browser_origins`, `query.browser_origins`, or `explorer.browser_origins` is configured; on unreleased `main`, `gRPC-Web` is enabled by default (`compat.grpc_web`, `query.grpc_web`, and `explorer.grpc_web`) and browser CORS access is configured separately in `compat.cors_origins`, `query.cors_origins`, or `explorer.cors_origins` ([integration-surfaces.md](integration-surfaces.md#browser-wallets), [configuration.md](configuration.md#browser-access)).
+[^zinder-grpc-web]: Since `0.33.0`, Zinder enables `gRPC-Web` by default on the lightwalletd, query, and Explorer listeners. Configure browser access separately with `compat.cors_origins`, `query.cors_origins`, or `explorer.cors_origins` ([integration-surfaces.md](integration-surfaces.md#browser-wallets), [configuration.md](configuration.md#browser-access)).
 
 [^zebra-events]: `NonFinalizedStateChange` resumes from known tips for non-finalized blocks only and sends no undo events ([indexer.proto](https://github.com/ZcashFoundation/zebra/blob/86f3ac7e4dcf7644a88222b8678790ed68734e63/zebra-rpc/proto/indexer.proto#L73-L78)).
 
@@ -532,13 +532,13 @@ The tables reflect Zinder `0.32.0` (`ec54937`, reviewed 2026-11-30) alongside Go
 
 [^zingod-snap]: Uses a `[snapshot]` manifest and `aria2c` to populate empty index directories ([config.rs](https://github.com/zingolabs/zingod/blob/3664ce0bbea3f1945c84c8730359795b84959ed2/packages/zingod/src/config.rs#L533-L545)).
 
-[^zinder-snap]: `zinder snapshot export-edge-snapshot` and `bootstrap-from-snapshot` (or `zinder-ingest`) verify Ed25519-signed canonical checkpoints against validator consensus anchors ([ADR-0024](../adrs/0024-verified-edge-snapshot-bootstrap.md)). For coherent canonical + wallet recovery on private deployments, use `zinder backup create` and `restore` (or `zinder-projector`; [private-backups.md](../runbooks/private-backups.md)).
+[^zinder-snap]: `zinder snapshot export` and `zinder snapshot import` verify Ed25519-signed canonical checkpoints against validator consensus anchors ([ADR-0024](../adrs/0024-verified-edge-snapshot-bootstrap.md)). For coherent canonical + wallet recovery on private deployments, use `zinder backup create` and `restore` (or `zinder-projector`; [private-backups.md](../runbooks/private-backups.md)).
 
 [^zingod-image]: `zingodevops/zingod` Docker image (`linux/amd64` only) ([release.yaml](https://github.com/zingolabs/zingod/blob/3664ce0bbea3f1945c84c8730359795b84959ed2/.github/workflows/release.yaml#L120-L135)).
 
 [^lwd-image]: Docker images only, no standalone binaries ([RELEASING.md](https://github.com/zcash/lightwalletd/blob/f8fe2cca7ede03b1f06b1d637a2ab467d151b79d/RELEASING.md#L77-L86)).
 
-[^zinder-processes]: Supervised by the unified `zinder` binary (`deploy/release-images.json` publishes the single `zinder` OCI image). In Compose ([docker-compose.yml](../../deploy/docker-compose.yml)), `zinder-index` (`zinder index`) and `zinder-serve` (`zinder serve --readers-only`) run as two persistent supervisor parents over their child role subprocesses. Including the validator and both supervisor parents, Compose runs 5 processes in `light-wallet` (`zinder index` + `ingest`, `zinder serve` + `compat-lightwalletd`), 7 in `wallet` (adding `projector` under `zinder index` and `query` under `zinder serve`), and 10 in `explorer` (adding `materializer` under `zinder index`, and `explorer` and `compat-cipherscan` under `zinder serve`). All-in-one `zinder serve` uses one supervisor parent (4 / 6 / 9 processes), while direct `zinder run <role>` standalone deployments have no supervisor parent (3 / 5 / 8 processes) ([ADR-0023](../adrs/0023-deployment-profiles.md), [release-images.json](../../deploy/release-images.json), [ADR-0004](../adrs/0004-storage-and-deployment-topologies.md)).
+[^zinder-processes]: Supervised by the unified `zinder` binary (`deploy/release-images.json` publishes the single `zinder` OCI image). In Compose ([docker-compose.yml](../../deploy/docker-compose.yml)), `zinder-index` (`zinder index`) and `zinder-serve` (`zinder serve --readers-only`) run as two persistent supervisor parents over their child role subprocesses. Including the validator and both supervisor parents, Compose runs 5 processes in `light-wallet` (`zinder index` + `ingest`, `zinder serve` + `lightwalletd`), 7 in `wallet` (adding `projector` under `zinder index` and `query` under `zinder serve`), and 10 in `explorer` (adding `materializer` under `zinder index`, and `explorer` and `cipherscan` under `zinder serve`). All-in-one `zinder serve` uses one supervisor parent (4 / 6 / 9 processes), while direct `zinder run <role>` standalone deployments have no supervisor parent (3 / 5 / 8 processes) ([ADR-0023](../adrs/0023-deployment-profiles.md), [release-images.json](../../deploy/release-images.json), [ADR-0004](../adrs/0004-storage-and-deployment-topologies.md)).
 
 [^zinder-node-targets]: `zinder-ingest` follows `[node]` and `[node_fallbacks.N]`. `zinder-query` and wallet-mode `zinder-compat-lightwalletd` use the list for broadcasts and fee reads; `zinder-explorer` reads `[node]` only; `zinder-projector` ignores `[node]` ([node-source-boundary.md](../architecture/node-source-boundary.md#ordered-node-list), [configuration.md](configuration.md#the-node-sections), [lightwalletd-compatibility.md](lightwalletd-compatibility.md#getstandardfee)).
 

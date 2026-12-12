@@ -367,45 +367,6 @@ fn print_config_rejects_lexically_aliased_storage_roots() -> eyre::Result<()> {
 }
 
 #[test]
-fn print_config_rejects_removed_build_lease_keys() -> eyre::Result<()> {
-    let tempdir = tempdir()?;
-    let config_path = tempdir.path().join("legacy-projector.toml");
-    fs::write(
-        &config_path,
-        r#"[network]
-name = "zcash-regtest"
-
-[projector]
-build_owner_hex = "00112233445566778899aabbccddeeff"
-lease_duration_seconds = 14400
-"#,
-    )?;
-
-    let toml_output = projector_command()
-        .env_clear()
-        .args(["--print-config", "--config", path_str(&config_path)?])
-        .output()?;
-    assert!(!toml_output.status.success(), "{toml_output:?}");
-    let toml_stderr = String::from_utf8(toml_output.stderr)?;
-    assert!(toml_stderr.contains("build_owner_hex"), "{toml_stderr}");
-
-    for env_key in [
-        "ZINDER_PROJECTOR__BUILD_OWNER_HEX",
-        "ZINDER_PROJECTOR__LEASE_DURATION_SECONDS",
-    ] {
-        let env_output = projector_command()
-            .env_clear()
-            .args(["--print-config", "--network", "zcash-regtest"])
-            .env(env_key, "14400")
-            .output()?;
-        assert!(!env_output.status.success(), "{env_output:?}");
-        let env_stderr = String::from_utf8(env_output.stderr)?;
-        assert!(env_stderr.contains(env_key), "{env_stderr}");
-    }
-    Ok(())
-}
-
-#[test]
 fn print_config_rejects_a_zero_fence_convergence_timeout() -> eyre::Result<()> {
     let tempdir = tempdir()?;
 
@@ -573,18 +534,15 @@ fn wallet_profiles_supply_omitted_retention_and_round_trip_printed_config() -> e
         assert!(!conflict.status.success(), "{conflict:?}");
         assert!(String::from_utf8(conflict.stderr)?.contains("storage.raw_blob_policy"));
 
-        let legacy_transactions = initial()
-            .env("ZINDER_STORAGE__RAW_BLOB_POLICY", "transactions")
+        let invalid_policy = initial()
+            .env("ZINDER_STORAGE__RAW_BLOB_POLICY", "invalid")
             .output()?;
+        assert!(!invalid_policy.status.success(), "{invalid_policy:?}");
+        let invalid_stderr = String::from_utf8(invalid_policy.stderr)?;
         assert!(
-            !legacy_transactions.status.success(),
-            "{legacy_transactions:?}"
-        );
-        let legacy_stderr = String::from_utf8(legacy_transactions.stderr)?;
-        assert!(
-            legacy_stderr.contains("ZINDER_STORAGE__RAW_BLOB_POLICY")
-                && legacy_stderr.contains("expected `none` or `all`"),
-            "{legacy_stderr}"
+            invalid_stderr.contains("ZINDER_STORAGE__RAW_BLOB_POLICY")
+                && invalid_stderr.contains("expected `none` or `all`"),
+            "{invalid_stderr}"
         );
     }
     Ok(())
@@ -687,8 +645,6 @@ fn data_dir_and_inline_bearer_tokens_work() -> eyre::Result<()> {
         )),
         "{stdout}"
     );
-    assert!(!stdout.contains("build_owner_hex"), "{stdout}");
-    assert!(!stdout.contains("lease_duration_seconds"), "{stdout}");
     assert!(stdout.contains("bearer_token = \"[REDACTED]\""), "{stdout}");
     assert!(!stdout.contains("proj-ingest-secret"), "{stdout}");
     assert!(!stdout.contains("proj-control-secret"), "{stdout}");

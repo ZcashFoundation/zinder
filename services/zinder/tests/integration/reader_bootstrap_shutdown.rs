@@ -46,7 +46,7 @@ async fn wallet_readers_waiting_for_their_first_pair_stop_on_sigterm() -> Result
     );
     let control = IngestControlFixture::spawn(Network::ZcashRegtest).await?;
 
-    for (role, section) in [("query", "QUERY"), ("compat-lightwalletd", "COMPAT")] {
+    for (role, section) in [("query", "QUERY"), ("lightwalletd", "COMPAT")] {
         let log_path = files.path().join(format!("{role}.stderr"));
         let reservation = TcpListener::bind("127.0.0.1:0")?;
         let listen_addr = reservation.local_addr()?;
@@ -116,7 +116,7 @@ async fn a_light_wallet_reader_waiting_for_its_first_generation_stops_on_sigterm
         .reorg_window_blocks();
     let files = tempfile::tempdir()?;
     let control = IngestControlFixture::spawn(Network::ZcashRegtest).await?;
-    let log_path = files.path().join("compat-lightwalletd.stderr");
+    let log_path = files.path().join("lightwalletd.stderr");
     let mut child = light_wallet_reader(&writer, &control, files.path(), reorg_window)?
         .stderr(File::create(&log_path)?)
         .spawn()?;
@@ -126,16 +126,14 @@ async fn a_light_wallet_reader_waiting_for_its_first_generation_stops_on_sigterm
         .id()
         .and_then(|id| i32::try_from(id).ok())
         .and_then(rustix::process::Pid::from_raw)
-        .ok_or_else(|| eyre!("compat-lightwalletd has no process id"))?;
+        .ok_or_else(|| eyre!("lightwalletd has no process id"))?;
     rustix::process::kill_process(pid, rustix::process::Signal::TERM)?;
     let status = tokio::time::timeout(Duration::from_secs(10), child.wait())
         .await
-        .map_err(|_| {
-            eyre!("compat-lightwalletd kept waiting for its first generation after SIGTERM")
-        })??;
+        .map_err(|_| eyre!("lightwalletd kept waiting for its first generation after SIGTERM"))??;
     assert!(
         status.success(),
-        "compat-lightwalletd exited with {status} after SIGTERM: {}",
+        "lightwalletd exited with {status} after SIGTERM: {}",
         std::fs::read_to_string(&log_path)?
     );
     control.shutdown().await
@@ -156,7 +154,7 @@ async fn a_light_wallet_reader_the_store_refuses_exits_without_waiting() -> Resu
         .reorg_window_blocks();
     let files = tempfile::tempdir()?;
     let control = IngestControlFixture::spawn(Network::ZcashRegtest).await?;
-    let log_path = files.path().join("compat-lightwalletd.stderr");
+    let log_path = files.path().join("lightwalletd.stderr");
     let mut child = light_wallet_reader(
         &writer,
         &control,
@@ -168,7 +166,7 @@ async fn a_light_wallet_reader_the_store_refuses_exits_without_waiting() -> Resu
 
     let status = tokio::time::timeout(Duration::from_secs(30), child.wait())
         .await
-        .map_err(|_| eyre!("compat-lightwalletd kept waiting on a store that refuses it"))??;
+        .map_err(|_| eyre!("lightwalletd kept waiting on a store that refuses it"))??;
     let log = std::fs::read_to_string(&log_path)?;
     assert!(!status.success(), "a refused reader exited cleanly: {log}");
     assert!(
@@ -178,7 +176,7 @@ async fn a_light_wallet_reader_the_store_refuses_exits_without_waiting() -> Resu
     control.shutdown().await
 }
 
-/// Builds `zinder run compat-lightwalletd` in the light-wallet profile over
+/// Builds `zinder run lightwalletd` in the light-wallet profile over
 /// `writer`'s store, admitted by `control`.
 fn light_wallet_reader(
     writer: &CanonicalWriterFixture,
@@ -189,7 +187,7 @@ fn light_wallet_reader(
     let reservation = TcpListener::bind("127.0.0.1:0")?;
     let listen_addr = reservation.local_addr()?;
     drop(reservation);
-    let mut command = zinder_role_tokio_command("compat-lightwalletd");
+    let mut command = zinder_role_tokio_command("lightwalletd");
     command
         .env("ZINDER_NETWORK__NAME", "zcash-regtest")
         .env("ZINDER_INGEST_CONTROL__ADDR", control.endpoint())
@@ -204,7 +202,7 @@ fn light_wallet_reader(
         .env("ZINDER_STORAGE__PATH", writer.canonical_primary_path())
         .env(
             "ZINDER_STORAGE__SECONDARY_PATH",
-            files.join("compat-lightwalletd-canonical-secondary"),
+            files.join("lightwalletd-canonical-secondary"),
         )
         .kill_on_drop(true);
     Ok(command)

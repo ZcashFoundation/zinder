@@ -1,4 +1,4 @@
-//! Subprocess tests for `zinder run compat-lightwalletd` light-wallet and
+//! Subprocess tests for `zinder run lightwalletd` light-wallet and
 //! checkpointed wallet-pair startup and serving.
 
 use std::{
@@ -193,7 +193,7 @@ async fn light_wallet_profile_serves_canonical_and_forwarded_reads_from_the_bina
     let addr = reservation.local_addr()?;
     drop(reservation);
     let donation_address = regtest_donation_address()?;
-    let mut child = zinder_role_tokio_command("compat-lightwalletd")
+    let mut child = zinder_role_tokio_command("lightwalletd")
         .env("ZINDER_COMPAT__DONATION_ADDRESS", &donation_address)
         .env("ZINDER_DEPLOYMENT__PROFILE", "light-wallet")
         .env("ZINDER_NETWORK__NAME", "zcash-regtest")
@@ -257,11 +257,10 @@ async fn every_light_wallet_selection_refuses_the_same_checkpointed_history() ->
     for (label, selection) in [
         ("profile", "[deployment]\nprofile = \"light-wallet\""),
         ("serving", "[compat]\nserving = \"light-wallet\""),
-        ("legacy", "[compat]\nserving = \"light-wallet\""),
     ] {
         let config_path = files.path().join(format!("{label}.toml"));
         std::fs::write(&config_path, selection)?;
-        let child = zinder_role_tokio_command("compat-lightwalletd")
+        let child = zinder_role_tokio_command("lightwalletd")
             .args([
                 "--config",
                 config_path
@@ -333,7 +332,7 @@ async fn wallet_pair_bootstraps_and_serves_with_a_missing_early_root() -> Result
     drop(reservation);
     let log_path = files.path().join("wallet.stderr");
     let donation_address = regtest_donation_address()?;
-    let mut wallet = zinder_role_tokio_command("compat-lightwalletd")
+    let mut wallet = zinder_role_tokio_command("lightwalletd")
         .env("ZINDER_COMPAT__DONATION_ADDRESS", &donation_address)
         .env("ZINDER_COMPAT__STALE_TIP_LIMIT_MS", "0")
         .env("ZINDER_NETWORK__NAME", "zcash-regtest")

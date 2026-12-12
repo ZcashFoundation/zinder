@@ -182,10 +182,10 @@ require separate qualification.
 ## Operator commands
 
 With the normal ingest config and the source writer stopped, run
-`zinder-ingest export-edge-snapshot --output-dir BUNDLE --signing-key KEY.der`.
+`zinder snapshot export --output-dir BUNDLE --signing-key KEY.der`.
 
 Point the receiving configuration at the empty canonical destination and
-its validator. Run `zinder-ingest bootstrap-from-snapshot --source BUNDLE
+its validator. Run `zinder snapshot import --source BUNDLE
 --public-key HEX`, using a local directory or an HTTP(S) base URL for
 `BUNDLE`. Repeat `--public-key` during a publisher key transition.
 `--spot-check-blocks` sets a positive sample count.
@@ -242,6 +242,7 @@ its validator. Run `zinder-ingest bootstrap-from-snapshot --source BUNDLE
 ## Revision history
 
 - 2026-12-12. Snapshot anchors and catalog tracks use the 1.x canonical replay binding.
+- 2026-12-12. The unified CLI owns `zinder snapshot export` and `zinder snapshot import`.
 
 - 2026-11-28. Added the ratified shared HTTPS segment pool, resumable transfers, and signed availability for regional bootstrap and wallet downloads.
 - 2026-11-27. Removed `canonical workload` from `ManifestAnchors` and documented `segments-manifest.json` / `segments/` within `canonical-rocksdb/` for Canonical Schema v2.

@@ -88,9 +88,10 @@ async fn run_single_role(args: cli::RunArgs) -> ExitCode {
     if let Err(error) = supervisor::bind_to_supervisor() {
         return emit_cli_error(args.role.label(), &error.to_string());
     }
-    let forwarded: Vec<OsString> = std::iter::once(OsString::from(args.role.binary_name()))
-        .chain(args.args)
-        .collect();
+    let forwarded: Vec<OsString> =
+        std::iter::once(OsString::from(format!("zinder run {}", args.role.label())))
+            .chain(args.args)
+            .collect();
     match args.role {
         ServiceRole::Ingest => {
             zinder_ingest::runtime::run_process_from_args(args.role.binary_name(), forwarded).await
@@ -106,7 +107,7 @@ async fn run_single_role(args: cli::RunArgs) -> ExitCode {
         ServiceRole::Query => {
             zinder_query::runtime::run_process_from_args(args.role.binary_name(), forwarded).await
         }
-        ServiceRole::CompatLightwalletd => {
+        ServiceRole::Lightwalletd => {
             zinder_compat_lightwalletd::runtime::run_process_from_args(
                 args.role.binary_name(),
                 forwarded,
@@ -117,7 +118,7 @@ async fn run_single_role(args: cli::RunArgs) -> ExitCode {
             zinder_explorer::runtime::run_process_from_args(args.role.binary_name(), forwarded)
                 .await
         }
-        ServiceRole::CompatCipherscan => {
+        ServiceRole::Cipherscan => {
             zinder_compat_cipherscan::runtime::run_process_from_args(
                 args.role.binary_name(),
                 forwarded,

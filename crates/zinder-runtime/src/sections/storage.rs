@@ -947,8 +947,8 @@ mod tests {
         );
         assert_eq!(derive_wallet_path(root), root.join("wallet"));
         assert_eq!(
-            derive_wallet_secondary_path(root, "compat-lightwalletd"),
-            root.join("wallet-secondary/compat-lightwalletd")
+            derive_wallet_secondary_path(root, "lightwalletd"),
+            root.join("wallet-secondary/lightwalletd")
         );
         assert_eq!(derive_explorer_secondary_path(root), root.join("explorer"));
     }

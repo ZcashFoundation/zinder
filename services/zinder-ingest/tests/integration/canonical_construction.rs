@@ -2530,7 +2530,7 @@ async fn every_block_multi_batch_construction_matches_serial_across_workers()
     Ok(())
 }
 
-fn assert_compose_legacy_transactions_fails_closed(
+fn assert_compose_unknown_policy_fails_closed(
     temporary_root: &std::path::Path,
     store_path: &std::path::Path,
 ) -> Result<(), Box<dyn std::error::Error>> {
@@ -2550,7 +2550,7 @@ fn assert_compose_legacy_transactions_fails_closed(
         [
             (
                 "ZINDER_STORAGE__RAW_BLOB_POLICY".to_owned(),
-                "transactions".to_owned(),
+                "invalid".to_owned(),
             ),
             (
                 "ZINDER_INGEST__RUN_OVERRIDES__COVERAGE".to_owned(),
@@ -2580,7 +2580,7 @@ fn assert_compose_legacy_transactions_fails_closed(
         ],
     )
     .err()
-    .ok_or("legacy transactions raw_blob_policy must fail closed")?;
+    .ok_or("unknown raw_blob_policy must fail closed")?;
     let rendered = error.to_string();
     assert!(
         rendered.contains("ZINDER_STORAGE__RAW_BLOB_POLICY")
@@ -2591,7 +2591,7 @@ fn assert_compose_legacy_transactions_fails_closed(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn legacy_transactions_compose_override_fails_closed_and_binary_mismatch_is_refused()
+async fn unknown_policy_compose_override_fails_closed_and_binary_mismatch_is_refused()
 -> Result<(), Box<dyn std::error::Error>> {
     let (source_block, chain_checkpoint) = held_construction_chain()?;
     let fixed_tip = chain_checkpoint.block_id;
@@ -2602,7 +2602,7 @@ async fn legacy_transactions_compose_override_fails_closed_and_binary_mismatch_i
     let none_config = held_construction_writer_config(store_path.clone(), regtest_activations());
     assert_eq!(none_config.raw_blob_retention, RawBlobRetention::None);
 
-    assert_compose_legacy_transactions_fails_closed(temporary.path(), &store_path)?;
+    assert_compose_unknown_policy_fails_closed(temporary.path(), &store_path)?;
 
     let readiness = ComposedReadiness::new(Readiness::default(), &[]);
     let initial_store = admit_canonical_store(

@@ -1540,28 +1540,6 @@ mod tests {
     }
 
     #[test]
-    fn decode_rejects_retired_v2_format_and_digest_versions() -> Result<()> {
-        let mut format_v2 = encoded_envelope()?;
-        format_v2.format_version = 2;
-        assert!(matches!(
-            decode_canonical_block_replay(&format_v2.encode_to_vec()),
-            Err(CanonicalBlockReplayDecodeError::UnsupportedFormatVersion { encoded_version: 2 })
-        ));
-
-        let mut digest_v2 = encoded_envelope()?;
-        digest_v2.digest_version = 2;
-        assert!(matches!(
-            decode_canonical_block_replay(&digest_v2.encode_to_vec()),
-            Err(
-                CanonicalBlockReplayDecodeError::UnsupportedReferenceDigestVersion {
-                    encoded_version: 2
-                }
-            )
-        ));
-        Ok(())
-    }
-
-    #[test]
     fn version_7_facts_on_an_earlier_transaction_are_refused_both_ways() -> Result<()> {
         let mut earlier = version_7_block_facts();
         for transaction in &mut earlier.transactions {

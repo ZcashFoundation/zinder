@@ -48,7 +48,7 @@ Use your operator-controlled private storage and transfer client. Upload the sea
 
 ### Choose copy and wallet validation limits
 
-`backup`, `verify`, and `restore` re-derive address-ordered rows with two external sorts (scratch lives under the archive dir for `backup`, `TMPDIR` for `verify`, and the destination working dir for `restore`). Use the same validation limits across all three commands. The copy worker limit applies to creation and restore. Each worker copies and hashes one file at a time with a 64 KiB buffer.
+`create`, `verify`, and `restore` re-derive address-ordered rows with two external sorts. Scratch files go under the archive directory for `create`, `TMPDIR` for `verify`, and the destination working directory for `restore`. Use the same validation limits across all three commands. The copy worker limit applies to creation and restore. Each worker copies and hashes one file at a time with a 64 KiB buffer.
 
 | Limit | Default | CLI flag |
 | --- | --- | --- |
@@ -106,7 +106,7 @@ An edge snapshot (`zinder-edge-snapshot.v1`) lets a new regional `zinder-ingest`
 Prepare a quiesced READY canonical store whose visible and settled tips name the **same block** at a height divisible by `4,096` and that retains each terminal completed subtree root at that boundary. Stop the source `zinder-ingest` writer, then run:
 
 ```bash
-zinder snapshot export-edge-snapshot \
+zinder snapshot export \
   --output-dir /srv/zinder-snapshots/mainnet-3592192 \
   --signing-key /etc/zinder/snapshot-publisher.pk8
 ```
@@ -119,7 +119,7 @@ zinder snapshot export-edge-snapshot \
 Point the receiving writer (`ZINDER_*` or `--config`) at an absent or empty `storage.path` and your own configured `NodeSource` validator (`--source` accepts a local directory or an `http://` / `https://` base URL without credentials, query, or fragment):
 
 ```bash
-zinder snapshot bootstrap-from-snapshot \
+zinder snapshot import \
   --source https://snapshots.example.org/mainnet-3592192 \
   --public-key "$PUBLISHER_PUBKEY_HEX"
 ```
@@ -128,4 +128,4 @@ zinder snapshot bootstrap-from-snapshot \
 - `--spot-check-blocks` sets the positive random block sample count compared against your validator (default `32`, plus the snapshot boundary).
 - Before writing or downloading payloads, bootstrap verifies the manifest signature, store config (`network`, `raw_blob_policy`, `reorg_window_blocks`, `checkpoint_height`), and file lengths/SHA-256 digests. After cold admission, it attests genesis, network-upgrade schedule, validator tip (at least `reorg_window_blocks` ahead of the snapshot), commitment roots, terminal subtrees, and spot-checked blocks against your validator, generates a fresh `cursor_auth_key`, and atomically publishes `storage.path`.
 
-After bootstrap succeeds, start `zinder serve` / `zinder index` (or `zinder run ingest` + `zinder run projector` for `wallet` and `explorer` presets) normally to follow from the snapshot tip. If `bootstrap-from-snapshot` is interrupted, confirm no snapshot process is running and inspect `<storage.path>` before retrying: if `<storage.path>` was already published, preserve it rather than re-running bootstrap; otherwise remove `<storage.path>.bootstrap.staging` and `<storage.path>.bootstrap.download` so the retry does not fail with `snapshot destination is occupied`.
+After bootstrap succeeds, start `zinder serve` / `zinder index` (or `zinder run ingest` + `zinder run projector` for `wallet` and `explorer` presets) normally to follow from the snapshot tip. If `zinder snapshot import` is interrupted, confirm no snapshot process is running and inspect `<storage.path>` before retrying: if `<storage.path>` was already published, preserve it rather than re-running bootstrap; otherwise remove `<storage.path>.bootstrap.staging` and `<storage.path>.bootstrap.download` so the retry does not fail with `snapshot destination is occupied`.

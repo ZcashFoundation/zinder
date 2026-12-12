@@ -106,8 +106,7 @@ async fn mempool_transaction(
 /// same epoch. A mempool view at a different epoch may have dropped the
 /// transaction into a block this replica has not caught up to, so that case
 /// fails with `CHAIN_EPOCH_MISSING` for the writer's epoch and the caller
-/// retries. A writer that answers a miss without the typed absence keeps the
-/// legacy ambiguous `ARTIFACT_UNAVAILABLE` shape, never an absence.
+/// retries. A miss without the required metadata is a malformed response.
 async fn mempool_transaction_after_canonical_miss(
     client: AuthenticatedIngestControlClient,
     transaction_id: TransactionId,
@@ -137,8 +136,8 @@ async fn mempool_transaction_after_canonical_miss(
             ),
         )),
         Ok(None) if status.code() == Code::NotFound => Err(status_for_reason(
-            ErrorReason::ArtifactUnavailable,
-            "the live mempool answered without a typed absence; transaction absence cannot be proven",
+            ErrorReason::ArtifactCorrupt,
+            "the live mempool returned NOT_FOUND without a typed transaction absence",
         )),
         Ok(None) => Err(status),
         Err(metadata_error) => Err(status_for_reason(
