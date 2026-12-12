@@ -516,8 +516,7 @@ async fn execute_light_wallet(
                 .secondary_replica_lag_threshold_chain_epochs,
         },
         serving_readiness.clone(),
-        &lightwalletd_config.ingest_control_addr,
-        lightwalletd_config.ingest_control_bearer_token.as_ref(),
+        zinder_runtime::CanonicalWriterStatusClient::from_channel(ingest.channel()),
         &startup_cancel,
     ))
     .await

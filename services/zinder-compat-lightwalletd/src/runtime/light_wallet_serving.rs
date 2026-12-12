@@ -19,13 +19,11 @@ use zinder_query::{
     WALLET_INGEST_CONTROL_REQUEST_TIMEOUT,
 };
 use zinder_runtime::{
-    BearerToken, CanonicalFenceConvergence, CanonicalFenceConvergenceError,
-    CanonicalFenceConvergencePolicy, CanonicalFenceProbe, CanonicalFenceRelation,
-    CanonicalWriterStatusClient, ChainEventWake, ChainTipVisibilityObserver,
-    ChainTipVisibilityStage, Readiness, ReadinessCause, ReadinessState, WriterAttestation,
-    classify_canonical_writer_fence, connect_zinder_grpc_at_startup,
-    converge_on_canonical_writer_fence, expected_writer_fence, refresh_within_stale_deadline,
-    writer_attests_network_upgrade_schedule,
+    CanonicalFenceConvergence, CanonicalFenceConvergenceError, CanonicalFenceConvergencePolicy,
+    CanonicalFenceProbe, CanonicalFenceRelation, CanonicalWriterStatusClient, ChainEventWake,
+    ChainTipVisibilityObserver, ChainTipVisibilityStage, Readiness, ReadinessCause, ReadinessState,
+    WriterAttestation, classify_canonical_writer_fence, converge_on_canonical_writer_fence,
+    expected_writer_fence, refresh_within_stale_deadline, writer_attests_network_upgrade_schedule,
 };
 use zinder_store::{
     CanonicalActivationSchedule, CanonicalReorgPolicy, CanonicalStoreError,
@@ -93,7 +91,7 @@ async fn close_unpublished_generation<T: Send + 'static>(generation: Option<T>) 
 #[derive(Debug, thiserror::Error)]
 enum ConvergenceFailure {
     #[error("writer status transport failed: {0}")]
-    WriterStatusTransport(String),
+    WriterStatusTransport(#[source] tonic::Status),
     #[error("writer is ahead of the candidate secondary")]
     WriterAhead,
     #[error("writer fence diverged from the candidate secondary")]
@@ -306,22 +304,11 @@ impl LightWalletPublisher {
     pub(crate) async fn bootstrap(
         config: LightWalletServingConfig,
         readiness: LightWalletServingReadiness,
-        writer_status_endpoint: &str,
-        bearer_token: Option<&BearerToken>,
+        writer_status: CanonicalWriterStatusClient,
         shutdown: &CancellationToken,
     ) -> Result<Option<(Self, CanonicalReaderSlot)>, LightWalletServingError> {
-        // A writer that is slow to come up delays the first generation
-        // instead of ending it, and nothing is open yet, so dropping the dial
-        // on shutdown is safe.
-        let Some(channel) =
-            connect_zinder_grpc_at_startup(writer_status_endpoint, bearer_token, shutdown)
-                .await
-                .map_err(|error| LightWalletServingError::WriterStatus(error.to_string()))?
-        else {
-            return Ok(None);
-        };
-        let mut writer_status = CanonicalWriterStatusClient::from_channel(channel)
-            .with_request_timeout(WALLET_INGEST_CONTROL_REQUEST_TIMEOUT);
+        let mut writer_status =
+            writer_status.with_request_timeout(WALLET_INGEST_CONTROL_REQUEST_TIMEOUT);
         let resources = SharedSecondaryResources::new(config.resource_budget);
         let mut writer_attestation =
             WriterAttestation::new(config.network, config.staleness_ceiling)
@@ -945,8 +932,7 @@ struct CandidateFenceProbe<'a> {
     writer_status: &'a mut CanonicalWriterStatusClient,
     candidate: Option<RocksDbCanonicalSecondary>,
     served: ServedReader<'a>,
-    /// Set while a writer-status read is in flight, so a convergence deadline
-    /// that drops the read reads as a writer that did not answer, not as lag.
+    /// A busy writer, like an outstanding RPC, gives no evidence of replica lag.
     awaiting_writer_status: bool,
 }
 
@@ -975,9 +961,13 @@ impl CanonicalFenceProbe for CandidateFenceProbe<'_> {
     async fn writer_status(&mut self) -> Result<CanonicalWriterStatusResponse, ConvergenceFailure> {
         self.awaiting_writer_status = true;
         let status = self.writer_status.fetch().await;
-        self.awaiting_writer_status = false;
-        status
-            .map_err(|error| ConvergenceFailure::WriterStatusTransport(error.message().to_owned()))
+        self.awaiting_writer_status = status.is_err();
+        status.map_err(ConvergenceFailure::WriterStatusTransport)
+    }
+
+    fn writer_busy(&self, error: &Self::Error) -> bool {
+        matches!(error, ConvergenceFailure::WriterStatusTransport(status)
+            if status.code() == tonic::Code::ResourceExhausted)
     }
 
     fn attests_writer_schedule(&self, status: &CanonicalWriterStatusResponse) -> bool {
@@ -1054,11 +1044,11 @@ async fn converge_candidate<'a>(
             return Ok(Some((candidate, *attesting_status)));
         }
         Ok(CanonicalFenceConvergence::Cancelled) => Ok(None),
-        Err(CanonicalFenceConvergenceError::DidNotConverge) if probe.awaiting_writer_status => {
-            Err(ConvergenceFailure::WriterStatusTransport(
-                "writer status did not answer before the convergence deadline".to_owned(),
-            ))
-        }
+        Err(CanonicalFenceConvergenceError::DidNotConverge) if probe.awaiting_writer_status => Err(
+            ConvergenceFailure::WriterStatusTransport(tonic::Status::deadline_exceeded(
+                "writer status unavailable within the convergence bounds",
+            )),
+        ),
         Ok(CanonicalFenceConvergence::Trailing(_))
         | Err(CanonicalFenceConvergenceError::DidNotConverge) => {
             Err(ConvergenceFailure::WriterAhead)

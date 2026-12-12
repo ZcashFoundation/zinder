@@ -66,8 +66,12 @@ impl LightWalletPublisher {
         Self::bootstrap(
             config,
             readiness,
-            writer_status_endpoint,
-            bearer_token,
+            zinder_runtime::CanonicalWriterStatusClient::connect(
+                writer_status_endpoint,
+                bearer_token,
+            )
+            .await
+            .map_err(|error| LightWalletServingError::WriterStatus(error.to_string()))?,
             &CancellationToken::new(),
         )
         .await?
@@ -85,6 +89,7 @@ struct MutableCanonicalControl {
     /// Answers served once each, in order, before `writer_status`; `None`
     /// answers with an outage.
     queued_statuses: Arc<Mutex<std::collections::VecDeque<Option<CanonicalWriterStatusResponse>>>>,
+    busy_reads: Arc<Mutex<usize>>,
     available: Arc<std::sync::atomic::AtomicBool>,
     /// Leaves writer-status calls pending once all queued answers have been served.
     stalled: Arc<std::sync::atomic::AtomicBool>,
@@ -98,6 +103,7 @@ impl MutableCanonicalControl {
         Self {
             writer_status: Arc::new(Mutex::new(writer_status)),
             queued_statuses: Arc::new(Mutex::new(std::collections::VecDeque::new())),
+            busy_reads: Arc::default(),
             available: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             stalled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             stalled_read: Arc::default(),
@@ -144,6 +150,14 @@ impl CanonicalControl for MutableCanonicalControl {
         }
         if !self.available.load(std::sync::atomic::Ordering::Relaxed) {
             return Err(tonic::Status::unavailable("fixture writer status outage"));
+        }
+        {
+            let mut remaining = self.busy_reads.lock();
+            if *remaining > 0 {
+                *remaining -= 1;
+                drop(remaining);
+                return Err(tonic::Status::resource_exhausted("busy writer"));
+            }
         }
         let queued = self.queued_statuses.lock().pop_front();
         match queued {
@@ -530,11 +544,12 @@ async fn shutdown_ends_a_bootstrap_waiting_on_writer_status()
     let (endpoint, shutdown, server) = serve_control(&control).await?;
     let readiness = LightWalletServingReadiness::new(Readiness::default());
     let cancel = CancellationToken::new();
+    let client = zinder_runtime::CanonicalWriterStatusClient::connect(&endpoint, None).await?;
     let bootstrap = tokio::spawn({
         let readiness = readiness.clone();
         let cancel = cancel.clone();
         async move {
-            LightWalletPublisher::bootstrap(config, readiness, &endpoint, None, &cancel)
+            LightWalletPublisher::bootstrap(config, readiness, client, &cancel)
                 .await
                 .map(|bootstrapped| bootstrapped.is_some())
         }
@@ -550,103 +565,57 @@ async fn shutdown_ends_a_bootstrap_waiting_on_writer_status()
     Ok(())
 }
 
-/// Shutdown ends a bootstrap still dialing the writer-status endpoint.
-///
-/// The peer accepts TCP but never sends its HTTP/2 settings, so the dial
-/// would run to its connect timeout. Bootstrap must return without a
-/// publisher as soon as shutdown fires, not report a writer-status error.
-#[tokio::test(flavor = "multi_thread")]
-async fn shutdown_ends_a_bootstrap_dialing_writer_status() -> Result<(), Box<dyn std::error::Error>>
-{
-    let temporary = tempfile::tempdir()?;
-    let config =
-        light_wallet_serving_config(&temporary, Duration::from_millis(1), Duration::from_mins(1))?;
-    let listener = TcpListener::bind("127.0.0.1:0").await?;
-    let endpoint = format!("http://{}", listener.local_addr()?);
-    let accepted = Arc::new(tokio::sync::Notify::new());
-    let silent_peer = tokio::spawn({
-        let accepted = Arc::clone(&accepted);
-        async move {
-            // Hold the accepted connection open without ever answering.
-            if let Ok((_silent_connection, _)) = listener.accept().await {
-                accepted.notify_one();
-                std::future::pending::<()>().await;
-            }
-        }
-    });
-    let readiness = LightWalletServingReadiness::new(Readiness::default());
-    let cancel = CancellationToken::new();
-    let bootstrap = tokio::spawn({
-        let readiness = readiness.clone();
-        let cancel = cancel.clone();
-        async move {
-            LightWalletPublisher::bootstrap(config, readiness, &endpoint, None, &cancel)
-                .await
-                .map(|bootstrapped| bootstrapped.is_some())
-        }
-    });
-
-    tokio::time::timeout(Duration::from_secs(10), accepted.notified()).await?;
-    cancel.cancel();
-    let published = tokio::time::timeout(Duration::from_secs(1), bootstrap).await???;
-    assert!(!published, "bootstrap published after shutdown");
-    assert!(!readiness.runtime().report().is_ready);
-    silent_peer.abort();
-    Ok(())
+#[tokio::test]
+async fn busy_writer_retries_on_one_candidate() -> Result<(), Box<dyn std::error::Error>> {
+    check_busy_writer(1).await
 }
 
-/// A writer-status dial that times out at startup dials again instead of
-/// ending bootstrap.
-///
-/// The peer accepts each connection and never answers, so the first dial
-/// runs out its connect timeout. Bootstrap must dial a second time and keep
-/// waiting rather than return the timeout as a startup error.
-#[tokio::test(flavor = "multi_thread")]
-async fn bootstrap_dials_writer_status_again_after_a_dial_timeout()
+#[tokio::test]
+async fn sustained_writer_contention_reports_unavailable_instead_of_lag()
 -> Result<(), Box<dyn std::error::Error>> {
+    check_busy_writer(4).await
+}
+
+async fn check_busy_writer(busy_reads: usize) -> Result<(), Box<dyn std::error::Error>> {
     let temporary = tempfile::tempdir()?;
     let config =
         light_wallet_serving_config(&temporary, Duration::from_millis(1), Duration::from_mins(1))?;
-    let listener = TcpListener::bind("127.0.0.1:0").await?;
-    let endpoint = format!("http://{}", listener.local_addr()?);
-    let (dials, mut dialed) = tokio::sync::mpsc::unbounded_channel();
-    let silent_peer = tokio::spawn(async move {
-        let mut held = Vec::new();
-        // Hold every accepted connection open without ever answering.
-        while let Ok((connection, _)) = listener.accept().await {
-            held.push(connection);
-            if dials.send(held.len()).is_err() {
-                break;
-            }
-        }
-    });
+    let (primary, _) = lifecycle_store(&config.canonical_primary_path, &lifecycle_activations())?;
+    let control = MutableCanonicalControl::new(lifecycle_writer_status(&primary));
+    *control.busy_reads.lock() = busy_reads;
+    let (endpoint, shutdown, server) = serve_control(&control).await?;
+    let mut client = zinder_runtime::CanonicalWriterStatusClient::connect(&endpoint, None).await?;
+    let mut attestation = super::WriterAttestation::new(config.network, config.staleness_ceiling);
     let readiness = LightWalletServingReadiness::new(Readiness::default());
-    let cancel = CancellationToken::new();
-    let bootstrap = tokio::spawn({
-        let readiness = readiness.clone();
-        let cancel = cancel.clone();
-        async move {
-            LightWalletPublisher::bootstrap(config, readiness, &endpoint, None, &cancel)
-                .await
-                .map(|bootstrapped| bootstrapped.is_some())
-        }
-    });
-
-    let deadline = Duration::from_secs(20);
-    let mut dial_count = 0;
-    while dial_count < 2 {
-        dial_count = tokio::time::timeout(deadline, dialed.recv())
-            .await?
-            .ok_or("silent peer stopped accepting")?;
+    let resources = super::SharedSecondaryResources::new(config.resource_budget);
+    let outcome = super::converge_candidate(
+        &mut client,
+        &config,
+        super::CandidateGeneration {
+            resources: &resources,
+            generation: 0,
+        },
+        super::ServedReader {
+            attestation: &mut attestation,
+            readiness: &readiness,
+            active: None,
+        },
+        &CancellationToken::new(),
+    )
+    .await;
+    assert_eq!(*control.busy_reads.lock(), 0);
+    if busy_reads == 1 {
+        let (candidate, _) = outcome?.ok_or("cancelled convergence")?;
+        super::close_unpublished_generation(Some(candidate)).await;
+    } else {
+        let failure = outcome.err().ok_or("busy writer admitted the candidate")?;
+        assert_eq!(
+            failure.bootstrap_readiness(0).cause,
+            ReadinessCause::WriterStatusUnavailable
+        );
     }
-    assert!(
-        !bootstrap.is_finished(),
-        "bootstrap ended after a writer-status dial timeout"
-    );
-    cancel.cancel();
-    let published = tokio::time::timeout(Duration::from_secs(1), bootstrap).await???;
-    assert!(!published, "bootstrap published after shutdown");
-    silent_peer.abort();
+    let _ = shutdown.send(());
+    server.await??;
     Ok(())
 }
 
