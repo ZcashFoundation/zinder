@@ -10,7 +10,7 @@
 use thiserror::Error;
 use tonic::Status;
 use zinder_materialized_views::{MaterializedViewRead, MaterializedViewStoreError};
-use zinder_proto::v1::ops::{ErrorReason, MaterializedViewRebuildingDetail};
+use zinder_proto::v1::ops::ErrorReason;
 use zinder_proto::{BoundaryError, status_for_reason};
 use zinder_runtime::RetryPushback;
 
@@ -40,8 +40,12 @@ pub(crate) enum ExplorerError {
     UpstreamUnreachable(String),
 
     /// A local view this request needs is being replayed.
-    #[error("materialized view `{}` is being rebuilt", .0.consumer)]
-    MaterializedViewRebuilding(MaterializedViewRebuildingDetail),
+    #[error("materialized view `{consumer}` is being rebuilt")]
+    MaterializedViewRebuilding {
+        consumer: &'static str,
+        applied_height: Option<u32>,
+        target_height: Option<u32>,
+    },
 
     /// The requested resource is not materialized in the explorer's materialized view.
     #[error("{0}")]
@@ -130,11 +134,11 @@ impl From<MaterializedViewStoreError> for ExplorerError {
             target_height,
         } = error
         {
-            Self::MaterializedViewRebuilding(MaterializedViewRebuildingDetail {
-                consumer: consumer.to_owned(),
+            Self::MaterializedViewRebuilding {
+                consumer,
                 applied_height,
                 target_height,
-            })
+            }
         } else {
             Self::internal(error.to_string())
         }
@@ -147,7 +151,7 @@ impl BoundaryError for ExplorerError {
             Self::InvalidRequest(_) => ErrorReason::InvalidAddress,
             Self::DependencyNotConfigured(_) => ErrorReason::DependencyNotConfigured,
             Self::UpstreamUnreachable(_) => ErrorReason::UpstreamUnreachable,
-            Self::MaterializedViewRebuilding(_) => ErrorReason::ServiceNotReady,
+            Self::MaterializedViewRebuilding { .. } => ErrorReason::ServiceNotReady,
             Self::NotMaterialized(_) => ErrorReason::ArtifactUnavailable,
             Self::UnsatisfiedPrecondition(_) => ErrorReason::ExplorerPreconditionUnsatisfied,
             Self::Unsupported(_) => ErrorReason::ExplorerMethodDisabled,
@@ -158,9 +162,18 @@ impl BoundaryError for ExplorerError {
 
 impl From<ExplorerError> for Status {
     fn from(error: ExplorerError) -> Self {
-        if let ExplorerError::MaterializedViewRebuilding(detail) = error {
+        if let ExplorerError::MaterializedViewRebuilding {
+            consumer,
+            applied_height,
+            target_height,
+        } = error
+        {
             return zinder_runtime::not_ready_status(
-                &zinder_runtime::ReadinessCause::MaterializedViewRebuilding { detail },
+                &zinder_runtime::ReadinessCause::view_rebuilding(
+                    consumer,
+                    applied_height,
+                    target_height,
+                ),
             );
         }
         let status = status_for_reason(error.error_reason(), error.to_string());
@@ -195,11 +208,8 @@ pub(super) fn assert_view_rebuilding(
     let details = status.get_error_details();
     let info = details.error_info().ok_or("missing ErrorInfo")?;
     assert_eq!(info.reason, ErrorReason::ServiceNotReady.as_str_name());
-    assert_eq!(
-        info.metadata["readiness_cause"],
-        "materialized_view_rebuilding"
-    );
-    assert_eq!(info.metadata["consumer"], consumer);
+    assert_eq!(info.metadata["readiness_cause"], "derived_store_rebuilding");
+    assert_eq!(info.metadata["store"], format!("view:{consumer}"));
     assert_eq!(
         info.metadata.get("applied_height").map(String::as_str),
         heights.map(|(applied, _)| applied)
@@ -245,10 +255,11 @@ mod tests {
             ExplorerError::invalid_request("probe"),
             ExplorerError::dependency_not_configured("probe"),
             ExplorerError::upstream_unreachable("probe"),
-            ExplorerError::MaterializedViewRebuilding(MaterializedViewRebuildingDetail {
-                consumer: "block_summary".to_owned(),
-                ..Default::default()
-            }),
+            ExplorerError::MaterializedViewRebuilding {
+                consumer: "block_summary",
+                applied_height: None,
+                target_height: None,
+            },
             ExplorerError::not_materialized("probe"),
             ExplorerError::unsatisfied_precondition("probe"),
             ExplorerError::unsupported("probe"),

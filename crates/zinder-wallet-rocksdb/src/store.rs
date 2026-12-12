@@ -821,7 +821,7 @@ impl RocksDbWalletStore {
                 path: path.to_path_buf(),
                 source,
             })?;
-        if !crate::RocksDbWalletSecondary::primary_is_ready(&store_path, expected_network)? {
+        if !crate::secondary::selected_primary_is_ready(&store_path, expected_network)? {
             return Err(RocksDbWalletError::StoreNotReady { path: store_path });
         }
         let bounded_open = open_bounded_rocksdb(

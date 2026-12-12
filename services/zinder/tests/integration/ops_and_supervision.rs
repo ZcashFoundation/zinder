@@ -291,7 +291,6 @@ async fn standalone_wallet_readers_wait_for_ready_cutover_before_connecting_to_i
             RocksDbResourceBudget::for_local_tests(),
             |_, _| Vec::new(),
         )?);
-        let rebuild = zinder_store::DerivedStoreRebuild::begin(&wallet, &wallet)?;
         let control = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
         let (mut child, ops) = start_direct_reader(
             sandbox.path(),
@@ -300,10 +299,22 @@ async fn standalone_wallet_readers_wait_for_ready_cutover_before_connecting_to_i
             Some(&wallet),
             &format!("http://{}", control.local_addr()?),
         )?;
+        let rebuilding = |body: &str| {
+            serde_json::from_str::<serde_json::Value>(body).is_ok_and(|report| {
+                report["cause"]["derived_store_rebuilding"]["store"] == "wallet"
+                    && report["reason"] != "REBUILD_REQUIRED"
+            })
+        };
         let outcome = async {
+            poll_until(&mut child, "wallet requires a rebuild", || async {
+                matches!(http_get(ops, "/readyz").await,
+                    Ok((503, body)) if body.contains("REBUILD_REQUIRED") && !rebuilding(&body))
+            })
+            .await?;
+            let rebuild = zinder_store::DerivedStoreRebuild::begin(&wallet, &wallet)?;
             poll_until(&mut child, "wallet rebuild admission", || async {
                 matches!(http_get(ops, "/readyz").await,
-                    Ok((503, body)) if body.contains("REBUILD_REQUIRED"))
+                    Ok((503, body)) if rebuilding(&body))
             })
             .await?;
             drop(build_wallet_from_canonical(
@@ -315,13 +326,13 @@ async fn standalone_wallet_readers_wait_for_ready_cutover_before_connecting_to_i
                 },
             )?);
             let (code, body) = http_get(ops, "/readyz").await?;
-            eyre::ensure!(code == 503 && body.contains("REBUILD_REQUIRED"), "{body}");
+            eyre::ensure!(code == 503 && rebuilding(&body), "{body}");
             rebuild.publish()?;
             // Hold the first ingest connection open to observe the next startup phase.
             let (_stream, _) =
                 tokio::time::timeout(Duration::from_secs(10), control.accept()).await??;
             let (code, body) = http_get(ops, "/readyz").await?;
-            eyre::ensure!(code == 503 && !body.contains("REBUILD_REQUIRED"), "{body}");
+            eyre::ensure!(code == 503 && !rebuilding(&body), "{body}");
             stop_supervisor(&mut child).await
         }
         .await;

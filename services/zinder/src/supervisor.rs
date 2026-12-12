@@ -429,7 +429,7 @@ async fn wait_for_store_admission(
             cancel,
             ops,
             move || match RocksDbWalletSecondary::primary_is_ready(&wallet_path, network) {
-                Err(RocksDbWalletError::Header(
+                Err(RocksDbWalletError::Rebuilding | RocksDbWalletError::Header(
                     zinder_store::StoreAdmissionError::RebuildRequired,
                 )) if !require_ready => Ok(true),
                 outcome => Ok(outcome? || !require_ready),
@@ -447,6 +447,12 @@ fn report_store_probe(
     probe: Result<bool, SupervisorError>,
 ) -> Result<bool, SupervisorError> {
     match &probe {
+        Err(SupervisorError::WalletStoreProbe(RocksDbWalletError::Rebuilding)) => {
+            if let Some(ops) = ops {
+                ops.set_store_refusal(Some(zinder_runtime::ReadinessCause::wallet_rebuilding()));
+            }
+            return Ok(false);
+        }
         Err(
             SupervisorError::CanonicalStoreProbe(CanonicalStoreError::Header(refusal))
             | SupervisorError::WalletStoreProbe(RocksDbWalletError::Header(refusal))
@@ -455,7 +461,7 @@ fn report_store_probe(
             )),
         ) => {
             if let Some(ops) = ops {
-                ops.set_store_refusal(Some(*refusal));
+                ops.set_store_refusal(Some((*refusal).into()));
             }
             let retryable = if matches!(&probe, Err(SupervisorError::WalletStoreProbe(_))) {
                 refusal.is_retryable_for_wallet_reader()
@@ -671,11 +677,9 @@ async fn gate_satisfied(gate: &StartupGate) -> Result<bool, SupervisorError> {
             .await?;
             match probe {
                 Ok(ready) => Ok(ready),
-                // The projector is replacing the old wallet and has yet to publish its sibling.
-                Err(RocksDbWalletError::Header(
-                    zinder_store::StoreAdmissionError::RebuildRequired,
-                )) => Ok(false),
-                Err(error @ RocksDbWalletError::Header(_)) => Err(error.into()),
+                Err(error @ (RocksDbWalletError::Header(_) | RocksDbWalletError::Rebuilding)) => {
+                    Err(error.into())
+                }
                 Err(error) => {
                     // The projector can compact away or discard files during the probe.
                     tracing::debug!(
@@ -1431,8 +1435,9 @@ mod tests {
                 let (status, body) = crate::ops::http_get_localhost(addr, "/readyz")
                     .await
                     .map_err(|error| eyre::eyre!(error))?;
-                if serde_json::from_str::<serde_json::Value>(&body)?["reason"] == "REBUILD_REQUIRED"
-                {
+                let report = serde_json::from_str::<serde_json::Value>(&body)?;
+                if report["cause"]["derived_store_rebuilding"]["store"] == "wallet" {
+                    assert!(report["reason"].is_null());
                     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
                     return eyre::Ok(());
                 }
@@ -1448,7 +1453,9 @@ mod tests {
         let (_, body) = crate::ops::http_get_localhost(addr, "/readyz")
             .await
             .map_err(|error| eyre::eyre!(error))?;
-        assert!(serde_json::from_str::<serde_json::Value>(&body)?["reason"].is_null());
+        let report = serde_json::from_str::<serde_json::Value>(&body)?;
+        assert!(report["reason"].is_null());
+        assert!(report["cause"].is_null());
         ops.shutdown().await?;
         Ok(())
     }
@@ -1467,7 +1474,7 @@ mod tests {
             |_, _| Vec::new(),
         )?;
         store.db.put(b"control", b"legacy")?;
-        assert!(!gate_satisfied(&gate).await?);
+        assert!(!report_store_probe(None, gate_satisfied(&gate).await)?);
         store.db.put(MIGRATION_JOURNAL_KEY, b"")?;
         assert!(matches!(
             gate_satisfied(&gate).await,

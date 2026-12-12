@@ -2198,19 +2198,23 @@ fn ops_readiness_report_round_trips_the_active_node_endpoint() -> eyre::Result<(
 }
 
 #[test]
-fn ops_readiness_round_trips_a_rebuilding_view_before_and_during_replay() -> eyre::Result<()> {
+fn ops_readiness_round_trips_a_wallet_or_view_rebuild() -> eyre::Result<()> {
     assert_eq!(
         ops::ReadinessCause::try_from(28)?,
-        ops::ReadinessCause::MaterializedViewRebuilding
+        ops::ReadinessCause::DerivedStoreRebuilding
     );
-    for (applied_height, target_height) in [(None, None), (Some(12), Some(30))] {
+    for (store, applied_height, target_height) in [
+        ("wallet", None, None),
+        ("view:block_summary", None, None),
+        ("view:block_summary", Some(12), Some(30)),
+    ] {
         let report = ops::ReadinessReport {
-            cause: ops::ReadinessCause::MaterializedViewRebuilding as i32,
+            cause: ops::ReadinessCause::DerivedStoreRebuilding as i32,
             detail: Some(ops::ReadinessCauseDetail {
                 payload: Some(
-                    ops::readiness_cause_detail::Payload::MaterializedViewRebuilding(
-                        ops::MaterializedViewRebuildingDetail {
-                            consumer: "block_summary".to_owned(),
+                    ops::readiness_cause_detail::Payload::DerivedStoreRebuilding(
+                        ops::DerivedStoreRebuildingDetail {
+                            store: store.to_owned(),
                             applied_height,
                             target_height,
                         },

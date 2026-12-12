@@ -76,7 +76,9 @@ capture a new backup after construction.
 If the canonical store passes admission and only the wallet layout or
 canonical replay contract is incompatible, keep the canonical store.
 
-Keep `wallet.path` unchanged. The projector builds a sibling and publishes
+Start the projector and keep `wallet.path` unchanged. Once it reserves the
+replacement, the reader reports `derived_store_rebuilding` with `store=wallet`
+on `/readyz`. Wait for publication. The projector builds a sibling and publishes
 it after READY validation. Reserve space for both generations and temporary
 sort files. Construction pauses below `projector.min_free_bytes` and resumes
 once a tenth more than that floor is free. Verify the replacement, capture a

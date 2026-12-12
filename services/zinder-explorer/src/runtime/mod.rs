@@ -692,6 +692,140 @@ mod tests {
         (readiness, composed)
     }
 
+    #[tokio::test]
+    async fn view_repair_degrades_only_the_affected_explorer_dependency() -> eyre::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let config = load_explorer_config(
+            None,
+            ExplorerConfigOverrides {
+                network: Some("zcash-regtest".to_owned()),
+                storage_path: Some(dir.path().join("store")),
+                secondary_path: Some(dir.path().join("secondary")),
+                ..ExplorerConfigOverrides::default()
+            },
+        )?;
+        let root = MaterializedViewStore::path_for_canonical(&config.storage.path);
+        let options = MaterializedViewStoreOptions {
+            rocksdb_resource_budget: RocksDbResourceBudget::for_local_tests(),
+            ..Default::default()
+        };
+        drop(MaterializedViewStore::open(
+            &root,
+            MaterializedViewStoreOptions {
+                consumers: &[zinder_materialized_views::REORG_INCIDENTS_SCHEMA],
+                ..options
+            },
+        )?);
+        let writer = MaterializedViewStore::repair_explorer_views(&root, options)?;
+        let pending = writer
+            .consumer_identities()
+            .find(|name| !writer.has_consumer(*name))
+            .ok_or_else(|| eyre::eyre!("missing pending consumer"))?;
+        let (readiness, composed) = explorer_readiness();
+        let adapter =
+            crate::ExplorerQueryGrpcAdapter::new(crate::ExplorerServerInfoSettings::default());
+        let attachment = super::ViewAttachment::new(config, adapter, readiness.clone());
+        let cancel = CancellationToken::new();
+        let (handle, workers) = spawn_secondary_catchup_task(
+            Some(|| Ok(())),
+            ViewRefresh {
+                attached: attachment.attached(),
+                catch_up: move || attachment.catch_up(),
+            },
+            composed,
+            Duration::from_millis(10),
+            cancel.clone(),
+        );
+        let expected = ReadinessCause::view_rebuilding(pending.as_str(), None, None);
+        wait_for(&readiness, |state| {
+            degraded_views(state).as_ref() == Some(&expected)
+        })
+        .await;
+        cancel.cancel();
+        handle.await??;
+        workers.join();
+        assert_eq!(degraded_views(&readiness), Some(expected));
+        assert!(readiness.report().is_ready);
+        assert!(
+            readiness
+                .report()
+                .materialized_view_identities
+                .iter()
+                .any(|name| name == "reorg_incidents")
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn view_container_rebuild_reports_the_consumer_the_call_needs() -> eyre::Result<()> {
+        use tonic_types::StatusExt as _;
+        use zinder_proto::v1::explorer::{
+            BlockSummariesInRangeRequest, explorer_query_server::ExplorerQuery as _,
+        };
+
+        let dir = tempfile::tempdir()?;
+        let config = load_explorer_config(
+            None,
+            ExplorerConfigOverrides {
+                network: Some("zcash-regtest".to_owned()),
+                storage_path: Some(dir.path().join("store")),
+                secondary_path: Some(dir.path().join("secondary")),
+                ..ExplorerConfigOverrides::default()
+            },
+        )?;
+        let root = MaterializedViewStore::path_for_canonical(&config.storage.path);
+        std::fs::create_dir_all(&root)?;
+        drop(zinder_store::open_bounded_rocksdb(
+            zinder_store::RocksDbOpenRole::Primary { path: &root },
+            RocksDbResourceBudget::for_local_tests(),
+            |_, _| Vec::new(),
+        )?);
+        let adapter =
+            crate::ExplorerQueryGrpcAdapter::new(crate::ExplorerServerInfoSettings::default());
+        let mut reservation = None;
+        for pending in [false, true] {
+            if pending {
+                reservation = Some(zinder_store::DerivedStoreRebuild::begin(&root, &root)?);
+            }
+            let attachment =
+                super::ViewAttachment::new(config.clone(), adapter.clone(), Readiness::default());
+            let fault = attachment
+                .catch_up()
+                .and_then(Result::err)
+                .ok_or_else(|| eyre::eyre!("missing view refusal"))?;
+            let status = adapter
+                .block_summaries_in_range(tonic::Request::new(
+                    BlockSummariesInRangeRequest::default(),
+                ))
+                .await
+                .err()
+                .ok_or_else(|| eyre::eyre!("served unavailable view"))?;
+            let details = status.get_error_details();
+            let info = details
+                .error_info()
+                .ok_or_else(|| eyre::eyre!("missing ErrorInfo"))?;
+            if pending {
+                assert!(matches!(
+                    fault,
+                    MaterializedViewStoreError::ConsumerRebuilding { .. }
+                ));
+                assert_eq!(info.reason, "SERVICE_NOT_READY");
+                assert_eq!(info.metadata["readiness_cause"], "derived_store_rebuilding");
+                assert_eq!(info.metadata["store"], "view:block_summary");
+            } else {
+                assert!(matches!(
+                    fault,
+                    MaterializedViewStoreError::Header(
+                        zinder_store::StoreAdmissionError::RebuildRequired
+                    )
+                ));
+                assert_eq!(info.reason, "REBUILD_REQUIRED");
+            }
+        }
+        drop(reservation);
+        Ok(())
+    }
+
     #[test]
     fn retired_view_secondary_withdraws_and_attaches_the_selected_generation() -> eyre::Result<()> {
         use zinder_materialized_views::MaterializedViewRead;
