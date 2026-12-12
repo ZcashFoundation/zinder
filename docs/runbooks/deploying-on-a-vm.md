@@ -189,7 +189,7 @@ docker compose --env-file /etc/zinder/deploy.env \
 
 `zinder-index` adds `zinder-materializer`, which builds the views, and `zinder-serve` adds `zinder-explorer` (`:9068`) and `zinder-compat-cipherscan` (`:9070`). Wallet roles never wait for the materializer, and `zinder-index` reports ready without it. The Explorer starts on its canonical methods and attaches the views within seconds of the materializer recording the view store's manifest. A view fault never makes it unready: it withdraws the view-backed methods and lists `materialized_view_catchup` under `degraded` on `/readyz`. Views live under `<data_dir>/canonical/materialized-views` and pause automatically on low free space ([Explorer plane](../architecture/explorer-plane.md#what-it-needs)). Canonical-only displaced-block RPCs (`DisplacedBlockHistory`, `DisplacedBlockDetail`) begin serving once `zinder-index` reaches canonical READY (restart `zinder-serve` if `zinder-explorer` started before canonical primary became READY); `BlockDetail`, block production, `BlockTransactions`, `CommitmentRootSearch`, and aggregate/search methods additionally depend on the materializer's catch-up/backfill coverage and `WalletQuery` readiness.
 
-A missing view or a changed view schema needs no manual reset. The materializer rebuilds those views inside the container while matching views remain available. Check `freshness.unavailable` on [event responses](../architecture/explorer-plane.md#event-coverage) for gaps in retained history.
+A missing view or a changed view schema needs no manual reset. The materializer rebuilds those views inside the container while matching views remain available. Check `ExplorerQuery.ServerInfo` for the return of the affected capabilities. Explorer follows a replacement generation on its next refresh without a restart. Check `freshness.unavailable` on [event responses](../architecture/explorer-plane.md#event-coverage) for gaps in retained history.
 
 On `REBUILD_REQUIRED`, the materializer rebuilds a replacement container beside the original. Leave the existing directory and pointer in place. The Explorer serves canonical methods until the materializer has caught up to the canonical tip and switched the pointer. The `materialized_view_event_coverage_gap` warning means reorg incidents and mempool event counts can cover only retained events. Check the coverage of each backfill before using its results. [Retire old generations](#retire-old-generations) after verification.
 
@@ -261,8 +261,12 @@ zinder migrate verify --data-dir /var/lib/zinder
 
 Restart only after verification succeeds. If interrupted, rerun `apply` or
 use `abort` before publication. Keep the active pointer and its sibling
-directories together. For rollback across a raised compatibility floor,
-restore the pre-upgrade backup with the matching binary. Run `prune` offline
+directories together. Never remove `.zinder-superseded` from a retained
+generation in place. To roll back across a raised compatibility floor,
+restore the pre-upgrade backup or copy the retained database and segments
+to a fresh path without the retirement marker or active-set pointer. Verify
+the restored copy with the matching binary before starting writers.
+Run `prune` offline
 after accepting the new generation. If a reader holds a retired generation,
 stop that reader and retry. [Migration commands](../reference/configuration.md#storage-migrations)
 describe each operation.

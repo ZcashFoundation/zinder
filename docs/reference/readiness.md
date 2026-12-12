@@ -30,7 +30,8 @@ readiness on their gRPC listeners, as [gRPC health](#grpc-health) describes.
 `/healthz` returns `status` (`alive`), `service`, `version`, `git_commit`,
 `network`, and `capabilities`, the capability strings the runtime advertises.
 While a store header blocks admission, the role also reports the same
-`reason` as `/readyz`. Liveness remains HTTP 200 during a migration.
+`reason` as `/readyz`. The materializer also reports `STORAGE_UNAVAILABLE`
+when canonical storage or the view store is unavailable. Liveness remains HTTP 200 during a migration.
 Explorer and `zinder-query` report an empty list until they publish their
 startup capability snapshot. `zinder-query` takes its snapshot after its
 first sample of the node that supplies omitted
@@ -43,7 +44,7 @@ A local build reports `git_commit` as `unknown`.
 | Field | Meaning |
 | --- | --- |
 | `status` | `ready` or `not_ready`. |
-| `reason` | During a store admission refusal, the stable [error reason](error-vocabulary.md#failed_precondition) that `zinder healthcheck --ready` reports. |
+| `reason` | During a store admission refusal, the stable [error reason](error-vocabulary.md) that `zinder healthcheck --ready` reports. |
 | `cause` | The runtime's own readiness cause, a string or an object with detail. |
 | `phase` | Ingest only: `bulk_catchup` or `following_tip`. |
 | `current_height`, `target_height` | The height the runtime serves or has written, and the height it is moving toward. |
@@ -387,15 +388,22 @@ traffic over it.
 ### Materializer
 
 `zinder-materializer` is ready once it holds the view store primary and has
-admitted the store's view manifest. View lag is reported in the view status
-record and in metrics, not as a readiness cause.
+admitted the store's view manifest. A replacement store must also finish
+replay and become active. The view status record and metrics report view lag.
 
 | Cause | When |
 | --- | --- |
-| `storage_unavailable` | Waiting for the canonical writer to publish a ready store, or reopening after `STORE_GENERATION_CHANGED`. Backfills wait for replay to catch up on the replacement. |
+| `storage_unavailable` | Waiting for initial canonical publication or view cutover, reopening after `STORE_GENERATION_CHANGED`, or unable to read the selected canonical generation. Backfills stay closed until replay reaches the admitted tip. |
 | `migration_in_progress` | A pending canonical migration blocks catch-up. Finish or abort the migration. |
 | `ready` | Also while the views trail the canonical tip, and while view work pauses because the writer is not following the tip, memory is short, or the volume is below `materializer.min_free_bytes`. |
 | `cursor_at_risk` | Ready, with a warning: a view cursor has not advanced for `retention.cursor_at_risk_warning_hours`. |
+
+During a canonical migration, the materializer keeps `/healthz` live and retries
+admission, including during a view rebuild. Both `/healthz` and `/readyz` report `MIGRATION_IN_PROGRESS`.
+For `storage_unavailable`, both probes report `STORAGE_UNAVAILABLE`. If the
+active pointer is invalid or its selected generation is missing or unreadable,
+the materializer closes backfills, logs the failure, and exits nonzero. Check
+the mount, directory permissions, and active pointer before restarting it.
 
 A materializer that cannot open the view store, or that finds a canonical store
 whose history does not start at height 1, exits with an error. A unified

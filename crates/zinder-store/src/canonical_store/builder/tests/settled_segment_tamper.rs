@@ -3,7 +3,10 @@
 //! One byte of a sealed `ZSHRNG02`, `ZSTSUP01`, or `ZSBLKB01` file is flipped in a
 //! built store. Cold certification, READY admission, and cold checkpoint
 //! admission must each refuse the store with a typed settled-segment error, and
-//! must admit it again once the original bytes are restored.
+//! must admit it again once the original bytes are restored. A secondary reading
+//! a kernel-verified file whose payload disagrees with its index must refuse the
+//! row by its payload digest unless the primary's verification record vouches
+//! for that file.
 
 use std::io;
 
@@ -450,5 +453,153 @@ fn ready_admission_records_its_segment_verification_and_refuses_a_later_rewrite(
         file.sync_all()?;
         drop(open_ready_sealed_store(&store_path)??);
     }
+    Ok(())
+}
+
+/// Reads the sealed stride through a new secondary, so every row read is a
+/// first read.
+#[cfg(target_os = "linux")]
+fn first_secondary_read(
+    store_path: &Path,
+    secondary_path: PathBuf,
+) -> Result<Result<Vec<CompactBlockArtifact>, CanonicalStoreError>, Box<dyn std::error::Error>> {
+    let activations =
+        crate::canonical_store::test_network_upgrade_activations(Network::ZcashTestnet)?;
+    let secondary = crate::RocksDbCanonicalSecondary::open_ready(
+        store_path,
+        secondary_path,
+        &activations,
+        crate::CanonicalStoreRequirements::for_blob_retention(RawBlobRetention::All),
+        CanonicalReorgPolicy::new(REORG_WINDOW)?,
+        RocksDbResourceBudget::for_local_tests(),
+    )?;
+    Ok(
+        secondary.compact_blocks_in_range(zinder_core::BlockHeightRange::inclusive(
+            BlockHeight::new(1),
+            BlockHeight::new(SETTLED_HEIGHT),
+        )),
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn refused_by_the_payload_digest(
+    outcome: &Result<Vec<CompactBlockArtifact>, CanonicalStoreError>,
+) -> bool {
+    matches!(
+        outcome,
+        Err(CanonicalStoreError::ArtifactCorrupt { reason, .. })
+            if reason.contains("payload SHA-256 mismatch on read")
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn edited_record(
+    record: &[u8],
+    field: &str,
+    value: serde_json::Value,
+) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+    let mut parsed: serde_json::Value = serde_json::from_slice(record)?;
+    parsed
+        .as_object_mut()
+        .ok_or("verification record is not an object")?
+        .insert(field.to_owned(), value);
+    Ok(serde_json::to_vec(&parsed)?)
+}
+
+/// A secondary skips a kernel-verified first read's payload digest only for
+/// files the primary's verification record vouches for.
+///
+/// It has no admission of its own, so the record must name the stride under
+/// the same pinned entry and file stamp.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_secondary_skips_the_payload_digest_only_for_files_the_record_vouches_for() -> TestResult {
+    use std::{io::Write as _, os::unix::fs::FileExt as _};
+
+    use crate::{
+        canonical_store::settled_segments::verification_record::SEGMENT_VERIFICATION_RECORD_FILE_NAME,
+        segment_verity::simulated::SimulatedVerity,
+    };
+
+    let temporary = TempDir::new()?;
+    let store_path = temporary.path().join("canonical");
+    drop(published_sealed_store(&store_path)?);
+    let shielded = sealed_segment_file(&store_path, SettledSegmentKind::Shielded)?;
+    let original = fs::read(&shielded)?;
+    // A file sealed with fs-verity cannot be opened for writing.
+    replace_file(&shielded, &original)?;
+    drop(open_ready_sealed_store(&store_path)??);
+    let record_path = store_path.join(SEGMENT_VERIFICATION_RECORD_FILE_NAME);
+    let record = fs::read(&record_path)?;
+
+    // A payload byte flipped in place keeps the stamp the record holds, and
+    // the simulated kernel accepts the file under the pin of its original
+    // bytes: a pinned file whose payload disagrees with its own index.
+    let modified = fs::metadata(&shielded)?.modified()?;
+    let index = FlippedByte::Middle.index(SettledSegmentKind::Shielded, &original)?;
+    let byte = original.get(index).ok_or("segment file is empty")? ^ 0xff;
+    let file = fs::OpenOptions::new().write(true).open(&shielded)?;
+    file.write_all_at(&[byte], u64::try_from(index)?)?;
+    file.set_modified(modified)?;
+    file.sync_all()?;
+    drop(file);
+    let mut verity = fs_verity::new_dyn(fs_verity::InnerHashAlgorithm::Sha256);
+    verity.write_all(&original)?;
+    let pin: [u8; 32] = verity.finalize().as_ref().try_into()?;
+    let _verity = SimulatedVerity::new(&fs::File::open(&shielded)?, pin)?;
+
+    // Wire validation still runs on a first read. The flipped byte lands in
+    // a block's previous hash, so the vouched read refuses the row there
+    // instead of at its payload digest.
+    let vouched = first_secondary_read(&store_path, temporary.path().join("vouched"))?;
+    assert!(
+        matches!(
+            &vouched,
+            Err(CanonicalStoreError::ArtifactCorrupt { reason, .. })
+                if reason.contains("prev_hash disagrees with row index")
+        ),
+        "a vouched file was not read past its payload digest: {:?}",
+        vouched.as_ref().map(Vec::len)
+    );
+
+    // A record without the stride stands for a stride sealed after the
+    // primary's last admission.
+    for (label, replacement) in [
+        (
+            "version-1",
+            Some(edited_record(&record, "version", 1.into())?),
+        ),
+        (
+            "stride-less",
+            Some(edited_record(
+                &record,
+                "strides",
+                serde_json::Value::Array(Vec::new()),
+            )?),
+        ),
+        ("missing", None),
+    ] {
+        match replacement {
+            Some(bytes) => fs::write(&record_path, bytes)?,
+            None => fs::remove_file(&record_path)?,
+        }
+        let outcome = first_secondary_read(&store_path, temporary.path().join(label))?;
+        assert!(
+            refused_by_the_payload_digest(&outcome),
+            "a secondary with a {label} record served the row without its digest: {:?}",
+            outcome.as_ref().map(Vec::len)
+        );
+    }
+
+    // A replacement keeps the bytes and the pin but not the inode.
+    fs::write(&record_path, &record)?;
+    replace_file(&shielded, &fs::read(&shielded)?)?;
+    let _replaced_verity = SimulatedVerity::new(&fs::File::open(&shielded)?, pin)?;
+    let replaced = first_secondary_read(&store_path, temporary.path().join("replaced"))?;
+    assert!(
+        refused_by_the_payload_digest(&replaced),
+        "a secondary vouched for a replaced file: {:?}",
+        replaced.as_ref().map(Vec::len)
+    );
     Ok(())
 }

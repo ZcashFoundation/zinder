@@ -406,7 +406,7 @@ async fn the_spawned_tailer_writes_no_view_rows_until_the_writer_follows_the_tip
     readiness.update_admission(|admission| admission.phase = Some(IngestPhase::FollowingTip));
     let followed = wait_until(|| gate.is_open()).await;
     cancel.cancel();
-    handle.await?;
+    handle.await??;
 
     assert!(
         rows_during_catch_up.is_empty(),
@@ -654,7 +654,7 @@ async fn views_on_another_block_at_the_canonical_tip_height_never_report_live()
     );
     let reported = wait_until(|| materialized_view_status(&view).is_ok()).await;
     cancel.cancel();
-    handle.await?;
+    handle.await??;
     reported?;
 
     let status = materialized_view_status(&view)?;
@@ -683,7 +683,7 @@ async fn stopped_replay_keeps_the_gate_closed_even_at_the_matching_tip()
     );
     let refreshed = wait_until(|| materialized_view_status(&view).is_ok()).await;
     cancel.cancel();
-    task.await?;
+    task.await??;
     refreshed?;
     let status = materialized_view_status(&view)?;
     assert_eq!(status.indexed_height, BASELINE_TIP_HEIGHT);
@@ -729,7 +729,7 @@ async fn views_stopped_on_a_displaced_branch_never_report_live() -> Result<(), B
     })
     .await;
     cancel.cancel();
-    handle.await?;
+    handle.await??;
     stopped?;
 
     assert_ne!(
@@ -1101,7 +1101,7 @@ async fn the_spawned_tailer_builds_the_ranking_beside_a_rebuilding_replay()
     })
     .await;
     cancel.cancel();
-    handle.await?;
+    handle.await??;
     built?;
 
     let (_rebuilt_directory, rebuilt) = view_store()?;
@@ -1237,7 +1237,7 @@ async fn the_tailer_publishes_a_live_status_and_opens_the_historical_work_gate()
     })
     .await;
     cancel.cancel();
-    handle.await?;
+    handle.await??;
     opened.map_err(|_| "the tailer must open the historical-work gate at the canonical tip")?;
 
     let status = materialized_view_status(&view)?;
@@ -1284,7 +1284,7 @@ async fn a_volume_below_the_free_space_floor_pauses_replay_until_space_recovers(
     }
     .await;
     cancel.cancel();
-    handle.await?;
+    handle.await??;
     let paused = phases?;
 
     assert_eq!(paused.health, MaterializedViewHealth::Paused as i32);
@@ -1293,6 +1293,57 @@ async fn a_volume_below_the_free_space_floor_pauses_replay_until_space_recovers(
         materialized_view_status(&view)?.health,
         MaterializedViewHealth::Live as i32
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn canonical_migration_pauses_backfills_and_invalid_selection_stops_the_tailer()
+-> Result<(), Box<dyn Error>> {
+    use zinder_runtime::{ReadinessCause, ReadinessState};
+
+    let harness = CanonicalHarness::baseline().await?;
+    let (_directory, view) = view_store()?;
+    let runtime = Readiness::default();
+    let readiness = ComposedReadiness::new(runtime.clone(), &[]);
+    readiness.publish_admission(ReadinessState::ready(None));
+    readiness.update_admission(|state| state.phase = Some(IngestPhase::FollowingTip));
+    let gate = zinder_materializer::ViewBackfillGate::new(readiness);
+    let cancel = CancellationToken::new();
+    let handle = spawn_materialized_view_tailer_task(
+        harness.tailer(&view),
+        Duration::from_millis(10),
+        gate.clone(),
+        cancel.clone(),
+    );
+    wait_until(|| gate.is_open()).await?;
+
+    let root = harness.temporary.path();
+    let pointer = root.join("canonical.active");
+    let replace = |bytes: &[u8]| {
+        let pending = root.join("pending");
+        std::fs::write(&pending, bytes)?;
+        std::fs::rename(pending, &pointer)
+    };
+    replace(
+        br#"{"current":0,"retained":[],"migration":{"target":1,"version":1,"phase":"prepare"}}"#,
+    )?;
+    wait_until(|| runtime.report().cause == ReadinessCause::MigrationInProgress).await?;
+    assert!(!gate.is_open());
+    assert!(!cancel.is_cancelled());
+    std::fs::remove_file(&pointer)?;
+    wait_until(|| gate.is_open()).await?;
+    assert_eq!(runtime.report().cause, ReadinessCause::Ready);
+
+    replace(b"{")?;
+    wait_until(|| runtime.report().cause == ReadinessCause::StorageUnavailable).await?;
+    assert!(!gate.is_open());
+    tokio::time::timeout(Duration::from_secs(5), cancel.cancelled()).await?;
+    assert!(matches!(
+        handle.await?,
+        Err(MaterializerError::CanonicalStore(
+            zinder_store::CanonicalStoreError::PathUnavailable { .. }
+        ))
+    ));
     Ok(())
 }
 
@@ -1586,7 +1637,7 @@ struct CanonicalHarness {
     canonical: Arc<RwLock<RocksDbCanonicalSecondary>>,
     activations: Arc<NetworkUpgradeActivations>,
     reorg_window: u32,
-    _temporary: TempDir,
+    temporary: TempDir,
 }
 
 impl CanonicalHarness {
@@ -1634,7 +1685,7 @@ impl CanonicalHarness {
             canonical: Arc::new(RwLock::new(canonical)),
             activations,
             reorg_window,
-            _temporary: temporary,
+            temporary,
         })
     }
 
@@ -2134,18 +2185,63 @@ fn block_id(
     ))
 }
 
-#[tokio::test]
-async fn a_changed_block_view_rejoins_replay_without_rewriting_the_spend_view()
--> Result<(), Box<dyn Error>> {
+fn open_with_old_block_summary(
+    root: &Path,
+    options: MaterializedViewStoreOptions,
+) -> Result<MaterializedViewStore, Box<dyn Error>> {
     use zinder_materialized_views::{
-        BLOCK_SUMMARY_SCHEMA, MaterializedViewConsumerSchema,
-        TRANSPARENT_OUTPOINT_SPEND_CONSUMER_NAME, TRANSPARENT_OUTPOINT_SPEND_SCHEMA,
+        BLOCK_SUMMARY_SCHEMA, MaterializedViewConsumerSchema, TRANSPARENT_OUTPOINT_SPEND_SCHEMA,
     };
     const OLD: &[MaterializedViewConsumerSchema] = &[TRANSPARENT_OUTPOINT_SPEND_SCHEMA, {
         let mut old = BLOCK_SUMMARY_SCHEMA;
         old.schema_version = 0;
         old
     }];
+    Ok(MaterializedViewStore::open(
+        root,
+        MaterializedViewStoreOptions {
+            consumers: OLD,
+            ..options
+        },
+    )?)
+}
+
+// A v1 binary without scoped repair support admits only an unjournaled header.
+fn check_previous_reader(
+    path: &Path,
+    expected: Result<u16, zinder_store::StoreAdmissionError>,
+) -> Result<(), Box<dyn Error>> {
+    let families = rust_rocksdb::DB::list_cf(&rust_rocksdb::Options::default(), path)?;
+    let opened = zinder_store::open_bounded_rocksdb_read_only_probe(
+        path,
+        &families,
+        RocksDbResourceBudget::for_local_tests(),
+    )?;
+    let header = zinder_store::StoreHeader {
+        identity: zinder_materialized_views::MATERIALIZED_VIEW_STORE_SUBDIR.as_bytes(),
+        schema_version: 1,
+        compat_floor: 1,
+    };
+    let admission = header.admit_rocksdb(&opened.db, |source| {
+        zinder_materialized_views::MaterializedViewStoreError::Open {
+            path: path.to_owned(),
+            source,
+        }
+    });
+    match admission {
+        Ok(version) => assert_eq!(expected, Ok(version)),
+        Err(zinder_materialized_views::MaterializedViewStoreError::Header(reason)) => {
+            assert_eq!(expected, Err(reason));
+        }
+        Err(error) => return Err(error.into()),
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_changed_block_view_rejoins_replay_without_rewriting_the_spend_view()
+-> Result<(), Box<dyn Error>> {
+    use zinder_materialized_views::TRANSPARENT_OUTPOINT_SPEND_CONSUMER_NAME;
     let mut harness = CanonicalHarness::baseline().await?;
     let directory = TempDir::new()?;
     let root = MaterializedViewStore::path_for_canonical(directory.path());
@@ -2154,13 +2250,7 @@ async fn a_changed_block_view_rejoins_replay_without_rewriting_the_spend_view()
         rocksdb_resource_budget: budget,
         ..Default::default()
     };
-    let original = MaterializedViewStore::open(
-        &root,
-        MaterializedViewStoreOptions {
-            consumers: OLD,
-            ..options
-        },
-    )?;
+    let original = open_with_old_block_summary(&root, options)?;
     harness.tailer(&original).catch_up()?;
     let spend = original
         .consumer_state(TRANSPARENT_OUTPOINT_SPEND_CONSUMER_NAME)?
@@ -2181,6 +2271,10 @@ async fn a_changed_block_view_rejoins_replay_without_rewriting_the_spend_view()
     assert!(writer.chain_event_transition()?.is_none());
     drop(repair);
     drop(writer);
+    check_previous_reader(
+        &root,
+        Err(zinder_store::StoreAdmissionError::MigrationInProgress),
+    )?;
     let writer = open_writer()?;
     let reader = MaterializedViewStore::open_explorer_views_secondary(
         &root,
@@ -2207,11 +2301,138 @@ async fn a_changed_block_view_rejoins_replay_without_rewriting_the_spend_view()
         block_summary_hashes(&reader, BASELINE_TIP_HEIGHT)?,
         harness.canonical_hashes(BASELINE_TIP_HEIGHT)
     );
+    check_previous_reader(&root, Ok(1))?;
     harness.follow_to_tip().await?;
     harness.tailer(&writer).catch_up()?;
     reader.try_catch_up()?;
     assert_eq!(
         block_summary_hashes(&reader, CHAIN_TIP_HEIGHT)?,
+        harness.canonical_hashes(CHAIN_TIP_HEIGHT)
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn displaced_repair_page_restarts_without_stopping_shared_replay()
+-> Result<(), Box<dyn Error>> {
+    let mut harness = CanonicalHarness::baseline().await?;
+    harness.follow_to_tip().await?;
+    let directory = TempDir::new()?;
+    let root = MaterializedViewStore::path_for_canonical(directory.path());
+    let options = MaterializedViewStoreOptions {
+        rocksdb_resource_budget: RocksDbResourceBudget::for_local_tests(),
+        ..Default::default()
+    };
+    let original = open_with_old_block_summary(&root, options)?;
+    harness.tailer(&original).catch_up()?;
+    drop(original);
+    let writer = MaterializedViewStore::repair_explorer_views(&root, options)?;
+    let repair = writer.rebuilding_views().ok_or("missing repair")?;
+    harness.write_first_page_of_synthetic_rebuild(&repair, BlockHeight::new(3))?;
+    drop(repair);
+    harness.reorg_to(6, 2, 1).await?;
+    harness.tailer(&writer).catch_up()?;
+    assert!(writer.replay_stop()?.is_none());
+    assert!(!writer.repair_pending());
+    assert_eq!(
+        block_summary_hashes(&writer, 6)?,
+        harness.canonical_hashes(6)
+    );
+    let spend = writer
+        .consumer_state(zinder_materialized_views::TRANSPARENT_OUTPOINT_SPEND_CONSUMER_NAME)?
+        .ok_or("missing surviving spend view")?;
+    assert_eq!(spend.tip_height, BlockHeight::new(6));
+    Ok(())
+}
+
+#[tokio::test]
+async fn stale_replay_gate_cannot_publish_or_prune_while_a_transition_is_partial()
+-> Result<(), Box<dyn Error>> {
+    use zinder_store::DerivedStoreRebuild;
+    let mut harness = CanonicalHarness::baseline().await?;
+    harness.follow_to_tip().await?;
+    let (_dir, old) = view_store()?;
+    let root = old.storage_path().to_owned();
+    drop(old);
+    let rebuild = DerivedStoreRebuild::begin(&root, &root)?;
+    let staging = rebuild.staging_path().to_owned();
+    let writer = MaterializedViewStore::open_explorer_views(
+        &staging,
+        MaterializedViewStoreOptions {
+            rocksdb_resource_budget: RocksDbResourceBudget::for_local_tests(),
+            ..Default::default()
+        },
+    )?;
+    harness.tailer(&writer).catch_up()?;
+    assert!(writer.replay_complete_at(block_id(&harness.blocks, CHAIN_TIP_HEIGHT)?)?);
+    assert!(MaterializedViewStore::ready_for_prune(&staging)?);
+    harness.replace_tip().await?;
+    harness.write_first_page_of_next_transition(&writer, |_| {})?;
+    let partial = writer
+        .chain_event_transition()?
+        .ok_or("missing transition")?;
+    assert!(!MaterializedViewStore::ready_for_prune(&staging)?);
+    let rebuild = writer
+        .try_publish_rebuild(rebuild, partial.surviving_tip)?
+        .ok_or("published a partial transition")?;
+    assert_eq!(DerivedStoreRebuild::active_path(&root)?, root);
+    harness.tailer(&writer).catch_up()?;
+    let rebuild = writer
+        .try_publish_rebuild(rebuild, partial.surviving_tip)?
+        .ok_or("published against a stale fence")?;
+    assert!(
+        writer
+            .try_publish_rebuild(rebuild, block_id(&harness.blocks, REPLACEMENT_TIP_HEIGHT)?)?
+            .is_none()
+    );
+    assert_eq!(DerivedStoreRebuild::active_path(&root)?, staging);
+    assert!(MaterializedViewStore::ready_for_prune(&staging)?);
+    writer.record_replay_stop(MaterializedViewReplayStop::TransitionReplaced)?;
+    assert!(!MaterializedViewStore::ready_for_prune(&staging)?);
+    assert!(
+        DerivedStoreRebuild::prune(&root, |active| {
+            MaterializedViewStore::ready_for_prune(active).map_err(std::io::Error::other)
+        })
+        .is_err()
+    );
+    assert!(root.join("CURRENT").exists());
+    Ok(())
+}
+
+#[tokio::test]
+async fn shared_replay_advances_between_scoped_repair_pages() -> Result<(), Box<dyn Error>> {
+    use zinder_materialized_views::TRANSPARENT_OUTPOINT_SPEND_CONSUMER_NAME;
+    let mut harness = CanonicalHarness::baseline().await?;
+    let directory = TempDir::new()?;
+    let root = directory.path();
+    let options = MaterializedViewStoreOptions {
+        rocksdb_resource_budget: RocksDbResourceBudget::for_local_tests(),
+        ..Default::default()
+    };
+    let original = open_with_old_block_summary(root, options)?;
+    harness.tailer(&original).catch_up()?;
+    drop(original);
+    assert!(MaterializedViewStore::ready_for_prune(root).is_err());
+    let writer = MaterializedViewStore::repair_explorer_views(root, options)?;
+    let mut tailer = harness.tailer(&writer);
+    tailer.config.replay_batch_blocks = NonZeroU32::MIN;
+    tailer.config.min_replay_batch_blocks = NonZeroU32::MIN;
+    tailer.catch_up()?;
+    assert!(writer.repair_pending());
+    assert!(!MaterializedViewStore::ready_for_prune(root)?);
+    harness.follow_to_tip().await?;
+    tailer.catch_up()?;
+    assert!(writer.repair_pending());
+    let spend = writer
+        .consumer_state(TRANSPARENT_OUTPOINT_SPEND_CONSUMER_NAME)?
+        .ok_or("matching view did not advance")?;
+    assert_eq!(spend.tip_height, BlockHeight::new(CHAIN_TIP_HEIGHT));
+    for _ in 0..CHAIN_TIP_HEIGHT {
+        tailer.catch_up()?;
+    }
+    assert!(MaterializedViewStore::ready_for_prune(root)?);
+    assert_eq!(
+        block_summary_hashes(&writer, CHAIN_TIP_HEIGHT)?,
         harness.canonical_hashes(CHAIN_TIP_HEIGHT)
     );
     Ok(())

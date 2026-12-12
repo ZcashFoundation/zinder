@@ -145,7 +145,7 @@ async fn migrate_rocksdb(
                 source,
             })?;
             zinder_store::DerivedStoreRebuild::prune(&views, |active| {
-                zinder_materialized_views::MaterializedViewStore::exists_at_path(active)
+                zinder_materialized_views::MaterializedViewStore::ready_for_prune(active)
                     .map_err(std::io::Error::other)
             })
             .map_err(|source| CanonicalStoreError::PathUnavailable {

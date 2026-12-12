@@ -76,6 +76,10 @@ fn source_chain_may_heal(error: &(dyn std::error::Error + 'static)) -> bool {
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum MaterializedViewStoreError {
+    /// The reader must reopen on the newly selected generation.
+    #[error("STORE_GENERATION_CHANGED: reopen the selected store generation")]
+    GenerationChanged,
+
     /// The store header refuses admission before layout-specific checks.
     #[error(transparent)]
     Header(#[from] zinder_store::StoreAdmissionError),
@@ -318,7 +322,8 @@ impl MaterializedViewStoreError {
     #[must_use]
     pub const fn may_heal_on_retry(&self) -> bool {
         match self {
-            Self::Generation(_)
+            Self::GenerationChanged
+            | Self::Generation(_)
             | Self::Open { .. }
             | Self::Operation { .. }
             | Self::ConsumerOperation { .. }

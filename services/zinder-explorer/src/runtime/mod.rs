@@ -232,7 +232,7 @@ fn spawn_secondary_refresh(
     spawn_secondary_catchup_task(
         canonical,
         ViewRefresh {
-            catch_up: move || view_attachment.store().map(|store| store.try_catch_up()),
+            catch_up: move || view_attachment.catch_up(),
             attached,
         },
         composed_readiness.clone(),
@@ -690,6 +690,62 @@ mod tests {
         composed.publish_admission(ReadinessState::ready(None));
         composed.publish_input(ReadinessInput::CanonicalCatchup, ReadinessCause::Ready);
         (readiness, composed)
+    }
+
+    #[test]
+    fn retired_view_secondary_withdraws_and_attaches_the_selected_generation() -> eyre::Result<()> {
+        use zinder_materialized_views::MaterializedViewRead;
+        use zinder_store::DerivedStoreRebuild;
+
+        let dir = tempfile::tempdir()?;
+        let config = load_explorer_config(
+            None,
+            ExplorerConfigOverrides {
+                network: Some("zcash-regtest".to_owned()),
+                storage_path: Some(dir.path().join("store")),
+                secondary_path: Some(dir.path().join("secondary")),
+                ..ExplorerConfigOverrides::default()
+            },
+        )?;
+        let root = MaterializedViewStore::path_for_canonical(&config.storage.path);
+        let options = MaterializedViewStoreOptions {
+            rocksdb_resource_budget: RocksDbResourceBudget::for_local_tests(),
+            ..Default::default()
+        };
+        let original = MaterializedViewStore::open_explorer_views(&root, options)?;
+        let adapter =
+            crate::ExplorerQueryGrpcAdapter::new(crate::ExplorerServerInfoSettings::default());
+        let attachment = super::ViewAttachment::new(config, adapter.clone(), Readiness::default());
+        let before = attachment
+            .store()
+            .ok_or_else(|| eyre::eyre!("missing initial attachment"))?;
+        let rebuild = DerivedStoreRebuild::begin(&root, &root)?;
+        let replacement =
+            MaterializedViewStore::open_explorer_views(rebuild.staging_path(), options)?;
+        replacement.put_materialized_view_status(b"current")?;
+        drop(original);
+        rebuild.publish()?;
+        assert!(matches!(
+            attachment.catch_up(),
+            Some(Err(MaterializedViewStoreError::GenerationChanged))
+        ));
+        assert!(!adapter.has_materialized_view_store());
+        assert!(before.replay_stop_watch().stopped());
+        let prune = || DerivedStoreRebuild::prune(&root, |_| Ok(true));
+        assert!(prune().is_err());
+        assert!(matches!(attachment.catch_up(), Some(Ok(()))));
+        assert!(adapter.has_materialized_view_store());
+        let after = attachment
+            .store()
+            .ok_or_else(|| eyre::eyre!("missing replacement"))?;
+        assert_eq!(after.storage_path(), replacement.storage_path());
+        assert_eq!(
+            after.get_materialized_view_status()?.as_deref(),
+            Some(b"current".as_slice())
+        );
+        drop(before);
+        assert_eq!(prune()?, 1);
+        Ok(())
     }
 
     #[test]

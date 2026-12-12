@@ -22,6 +22,7 @@ use super::{
     CanonicalSequenceCheckpoint, CanonicalStoreBuildState, CanonicalStoreError,
     CanonicalStoreReadyEvidence, CanonicalStoreRequirements, ConstructionTreeStateCheckpointPolicy,
     activation_schedule::CanonicalActivationSchedule,
+    admission_timing::{AdmissionPhase, AdmissionPhaseTimer},
     block_replay::{
         CanonicalReplayRangeScan, CanonicalReplayScan, read_replay_facts_at_with_cache,
         visit_replay_facts_at_heights_with_cache,
@@ -38,13 +39,14 @@ use super::{
     replay_tail::AuthenticatedReplayTail,
     rocksdb::{
         CanonicalStoreAdmissionExpectation, StoredDataAdmission,
-        canonical_column_family_descriptors, canonical_store_path, read_admitted_schedule,
-        validate_open_store_control,
+        canonical_column_family_descriptors, read_admitted_schedule, validate_open_store_control,
     },
     settled_segments::{
+        SettledSegmentsError, VerifiedDir,
         cache::SettledSegmentReaderCache,
         layout::SettledSegmentIndexEntry,
         store_access::{self, SegmentStoreContext},
+        verification_record::PayloadVouchers,
     },
     stored_set::{CANONICAL_DATA_COLUMN_FAMILIES, validate_exact_column_families},
 };
@@ -101,11 +103,8 @@ pub struct RocksDbCanonicalSecondary {
 }
 
 struct SecondaryOpenSettings {
-    root: PathBuf,
-    generation: u64,
-    _pin: std::fs::File,
+    generation: crate::SecondaryGeneration,
     reopen_pending: bool,
-    primary_path: PathBuf,
     secondary_path: PathBuf,
     resources: RocksDbOpenResources,
     column_families: fn(&Cache, RocksDbResourceBudget) -> Vec<ColumnFamilyDescriptor>,
@@ -119,7 +118,7 @@ struct SecondaryReadCaches {
 
 impl RocksDbCanonicalSecondary {
     fn primary_path(&self) -> &Path {
-        &self.open_settings.primary_path
+        self.open_settings.generation.primary_path()
     }
 
     /// Returns the writer-admitted schedule revision observed at the last
@@ -155,7 +154,7 @@ impl RocksDbCanonicalSecondary {
         expected_reorg_policy: super::CanonicalReorgPolicy,
         resources: impl Into<RocksDbOpenResources>,
     ) -> Result<Self, CanonicalStoreError> {
-        let secondary = Self::open_ready_with_expectation(
+        let (secondary, admission) = Self::open_ready_with_expectation(
             primary_path.as_ref(),
             secondary_path.as_ref(),
             &CanonicalStoreAdmissionExpectation::from_activations(
@@ -163,10 +162,10 @@ impl RocksDbCanonicalSecondary {
                 StoredDataAdmission::Minimum(requirements),
                 expected_reorg_policy,
             ),
-            resources.into(),
+            &resources.into(),
             canonical_column_family_descriptors,
         )?;
-        secondary.record_settled_corpus_admission(StoreRole::CanonicalSecondary);
+        secondary.record_admission(StoreRole::CanonicalSecondary, &admission);
         Ok(secondary)
     }
 
@@ -186,7 +185,7 @@ impl RocksDbCanonicalSecondary {
         expected_reorg_policy: super::CanonicalReorgPolicy,
         resources: impl Into<RocksDbOpenResources>,
     ) -> Result<Self, CanonicalStoreError> {
-        let secondary = Self::open_ready_with_expectation(
+        let (secondary, admission) = Self::open_ready_with_expectation(
             primary_path.as_ref(),
             secondary_path.as_ref(),
             &CanonicalStoreAdmissionExpectation::adopting_writer_schedule(
@@ -194,63 +193,76 @@ impl RocksDbCanonicalSecondary {
                 StoredDataAdmission::Minimum(requirements),
                 expected_reorg_policy,
             ),
-            resources.into(),
+            &resources.into(),
             canonical_column_family_descriptors,
         )?;
-        secondary.record_settled_corpus_admission(StoreRole::CanonicalSecondary);
+        secondary.record_admission(StoreRole::CanonicalSecondary, &admission);
         Ok(secondary)
+    }
+
+    pub(super) fn open_ready_with_expectation(
+        primary_path: &Path,
+        secondary_path: &Path,
+        expectation: &CanonicalStoreAdmissionExpectation,
+        resources: &RocksDbOpenResources,
+        column_families: fn(&Cache, RocksDbResourceBudget) -> Vec<ColumnFamilyDescriptor>,
+    ) -> Result<(Self, AdmissionPhaseTimer), CanonicalStoreError> {
+        resources
+            .validate()
+            .map_err(|reason| CanonicalStoreError::InvalidResourceBudget { reason })?;
+        let root = primary_path;
+        super::RocksDbCanonicalStore::open_selected(root, |generations, primary_path, pin| {
+            if generations
+                .contains_directory(root, secondary_path)
+                .map_err(|source| CanonicalStoreError::PathUnavailable {
+                    path: secondary_path.to_owned(),
+                    source,
+                })?
+            {
+                return Err(CanonicalStoreError::admission(
+                    &primary_path,
+                    "secondary metadata path must differ from the logical primary and every active or retained generation",
+                ));
+            }
+            let settings = SecondaryOpenSettings {
+                generation: crate::SecondaryGeneration::pinned(
+                    root,
+                    generations.current,
+                    primary_path,
+                    pin,
+                ),
+                reopen_pending: false,
+                secondary_path: secondary_path.to_path_buf(),
+                resources: resources.clone(),
+                column_families,
+                recovery_directory: None,
+            };
+            let mut admission = AdmissionPhaseTimer::start();
+            let reader = Self::attach(settings, expectation, &mut admission)?;
+            #[cfg(test)]
+            super::migration::during_open(root)?;
+            Ok((reader, admission))
+        })
     }
 
     #[allow(
         clippy::too_many_lines,
         reason = "initial secondary admission binds control, schedule, manifest, and READY publication"
     )]
-    pub(super) fn open_ready_with_expectation(
-        primary_path: &Path,
-        secondary_path: &Path,
+    fn attach(
+        settings: SecondaryOpenSettings,
         expectation: &CanonicalStoreAdmissionExpectation,
-        resources: RocksDbOpenResources,
-        column_families: fn(&Cache, RocksDbResourceBudget) -> Vec<ColumnFamilyDescriptor>,
+        admission: &mut AdmissionPhaseTimer,
     ) -> Result<Self, CanonicalStoreError> {
-        resources
-            .validate()
-            .map_err(|reason| CanonicalStoreError::InvalidResourceBudget { reason })?;
-        let root = primary_path;
-        let generations = super::RocksDbCanonicalStore::admitted_generations(root)?;
-        let generation = generations.current;
-        let selected = crate::generation::path(root, generation).map_err(|source| {
-            CanonicalStoreError::PathUnavailable {
-                path: root.to_owned(),
-                source,
-            }
-        })?;
-        let primary_path = canonical_store_path(&selected)?;
-        let pin = crate::generation::pin(&primary_path).map_err(|source| {
-            CanonicalStoreError::PathUnavailable {
-                path: primary_path.clone(),
-                source,
-            }
-        })?;
-        if generations
-            .contains_directory(root, secondary_path)
-            .map_err(|source| CanonicalStoreError::PathUnavailable {
-                path: secondary_path.to_owned(),
-                source,
-            })?
-        {
-            return Err(CanonicalStoreError::admission(
-                &primary_path,
-                "secondary metadata path must differ from the logical primary and every active or retained generation",
-            ));
-        }
-        require_exact_primary_column_family_metadata(&primary_path)?;
+        let primary_path = settings.generation.primary_path();
+        require_exact_primary_column_family_metadata(primary_path)?;
         let bounded_open = open_bounded_rocksdb(
             RocksDbOpenRole::Secondary {
-                primary_path: &primary_path,
-                secondary_path,
+                primary_path,
+                secondary_path: &settings.secondary_path,
             },
-            resources.clone(),
-            column_families,
+            settings.resources.clone(),
+            settings.column_families,
         )
         .map_err(|source| CanonicalStoreError::RocksDbOperation {
             operation: "open canonical secondary",
@@ -263,26 +275,30 @@ impl RocksDbCanonicalSecondary {
                 operation: "initial canonical secondary catch-up",
                 source,
             })?;
+        admission.mark(AdmissionPhase::Open);
         let opened_control =
-            validate_open_store_control(&bounded_open.db, &primary_path, expectation)?;
+            validate_open_store_control(&bounded_open.db, primary_path, expectation)?;
         validate_mempool_lifecycle_admission(
             &bounded_open.db,
             opened_control.network,
             opened_control.cursor_auth_key,
         )?;
         let CanonicalStoreBuildState::Ready(ready_evidence) = opened_control.build_state else {
-            return Err(CanonicalStoreError::StoreNotReady { path: primary_path });
+            return Err(CanonicalStoreError::StoreNotReady {
+                path: primary_path.to_owned(),
+            });
         };
         let manifest_details = validate_ready_construction_manifest(
-            &primary_path,
+            primary_path,
             &ready_evidence,
             &opened_control.build_plan,
         )?;
         let stored_set = opened_control
             .build_plan
             .admitted_stored_set(manifest_details.subtree_root_coverage);
-        expectation.validate_reader_requirements(&primary_path, stored_set)?;
+        expectation.validate_reader_requirements(primary_path, stored_set)?;
         let reorg_policy = opened_control.effective_reorg_policy();
+        admission.mark(AdmissionPhase::Control);
         let sealed_segments = store_access::read_all_settled_segment_entries(&bounded_open.db)?;
         let expected_modules = store_access::segment_modules_for_stored_set(stored_set);
         for entry in &sealed_segments {
@@ -299,7 +315,9 @@ impl RocksDbCanonicalSecondary {
             }
         }
         let segment_cache =
-            SettledSegmentReaderCache::with_admitted_corpus(&primary_path, &sealed_segments)?;
+            SettledSegmentReaderCache::with_admitted_corpus(primary_path, &sealed_segments)?;
+        segment_cache.replace_payload_vouchers(recorded_payload_vouchers(primary_path));
+        admission.mark(AdmissionPhase::SettledSegments);
         let ctx = SegmentStoreContext {
             db: &bounded_open.db,
             segment_cache: Some(&segment_cache),
@@ -311,24 +329,13 @@ impl RocksDbCanonicalSecondary {
             reorg_policy,
             &ready_evidence,
         )?;
+        admission.mark(AdmissionPhase::ReadyPublication);
         let activation_schedule =
-            read_admitted_schedule(&bounded_open.db, &primary_path, &opened_control)?;
-        if super::RocksDbCanonicalStore::active_generation(root)? != generation {
-            return Err(CanonicalStoreError::GenerationChanged);
-        }
-        Ok(Self {
+            read_admitted_schedule(&bounded_open.db, primary_path, &opened_control)?;
+        admission.mark(AdmissionPhase::Control);
+        let secondary = Self {
             bounded_open,
-            open_settings: Box::new(SecondaryOpenSettings {
-                root: root.to_owned(),
-                generation,
-                _pin: pin,
-                reopen_pending: false,
-                primary_path,
-                secondary_path: secondary_path.to_path_buf(),
-                resources,
-                column_families,
-                recovery_directory: None,
-            }),
+            open_settings: Box::new(settings),
             // An opening table is checked only at open. Catch-ups
             // authenticate the schedule journal and follow each revision the
             // writer admits, so a long-running reader never pins its startup
@@ -353,7 +360,8 @@ impl RocksDbCanonicalSecondary {
                 live_tail: Some(live_tail_cache_for(&ready_evidence)),
             }),
             sealed_segments,
-        })
+        };
+        Ok(secondary)
     }
 
     /// Reopens a live follower after an admitted replay height was missing.
@@ -411,11 +419,11 @@ impl RocksDbCanonicalSecondary {
                 path: self.open_settings.secondary_path.clone(),
                 source,
             })?;
-        let mut fresh = Self::open_ready_with_expectation(
-            &self.open_settings.root,
+        let (mut fresh, mut admission) = Self::open_ready_with_expectation(
+            self.open_settings.generation.root(),
             directory.path(),
             &self.expectation,
-            self.open_settings.resources.clone(),
+            &self.open_settings.resources,
             self.open_settings.column_families,
         )?;
         self.validate_reopened_fence(&fresh, self.event_fence())?;
@@ -427,11 +435,13 @@ impl RocksDbCanonicalSecondary {
                 "reopened secondary did not reach the READY fence observed during replay",
             ));
         }
+        admission.mark(AdmissionPhase::ReadyPublication);
         fresh
             .open_settings
             .secondary_path
             .clone_from(&self.open_settings.secondary_path);
         fresh.open_settings.recovery_directory = Some(directory);
+        admission.record(role, fresh.sealed_segments.len());
         fresh
             .read_caches
             .settled
@@ -442,7 +452,7 @@ impl RocksDbCanonicalSecondary {
     fn same_publication(&self, fresh: &Self, mut expected: CanonicalStoreReadyEvidence) -> bool {
         // A verified cutover can advance the physical schema without changing
         // any chain or replay evidence. Same-generation recovery stays exact.
-        if self.open_settings.generation != fresh.open_settings.generation
+        if self.primary_path() != fresh.primary_path()
             && fresh.ready_evidence.schema_version > expected.schema_version
         {
             expected.schema_version = fresh.ready_evidence.schema_version;
@@ -627,10 +637,10 @@ impl RocksDbCanonicalSecondary {
                 after: self.event_fence(),
             });
         }
-        self.check_generation()?;
-        // RocksDB can advance before admission fails. Restore cached rows
-        // only when this handle successfully admits the same READY evidence.
+        // An unavailable pointer or a failed reopen also invalidates the old
+        // view, even when RocksDB hasn't advanced yet.
         let previous_cache = self.read_caches.live_tail.take();
+        self.check_generation()?;
         let previous_ready = self.ready_evidence;
         let outcome = self.catch_up_inner(role, recover_missing_live_tail);
         self.check_generation()?;
@@ -646,12 +656,17 @@ impl RocksDbCanonicalSecondary {
     }
 
     fn check_generation(&mut self) -> Result<(), CanonicalStoreError> {
-        let selected = super::RocksDbCanonicalStore::active_generation(&self.open_settings.root)?;
-        if selected != self.open_settings.generation {
-            self.open_settings.reopen_pending = true;
-            return Err(CanonicalStoreError::GenerationChanged);
+        let selected = self
+            .open_settings
+            .generation
+            .check_selection(super::RocksDbCanonicalStore::active_generation);
+        if matches!(selected, Ok(true)) {
+            return Ok(());
         }
-        Ok(())
+        self.read_caches.live_tail = None;
+        selected?;
+        self.open_settings.reopen_pending = true;
+        Err(CanonicalStoreError::GenerationChanged)
     }
 
     fn catch_up_inner(
@@ -729,6 +744,9 @@ impl RocksDbCanonicalSecondary {
         self.ready_evidence = ready_evidence;
         if let Some((entries, growth)) = updated_sealed_segments.zip(corpus_growth) {
             self.read_caches.settled.admit_corpus_growth(growth, role);
+            self.read_caches
+                .settled
+                .replace_payload_vouchers(recorded_payload_vouchers(self.primary_path()));
             self.sealed_segments = entries;
         }
         self.activation_schedule = activation_schedule;
@@ -907,7 +925,8 @@ impl RocksDbCanonicalSecondary {
         Ok(())
     }
 
-    pub(super) fn record_settled_corpus_admission(&self, role: StoreRole) {
+    pub(super) fn record_admission(&self, role: StoreRole, admission: &AdmissionPhaseTimer) {
+        admission.record(role, self.sealed_segments.len());
         self.read_caches.settled.record_corpus_admission(role);
     }
 
@@ -1160,4 +1179,41 @@ fn require_exact_primary_column_family_metadata(
     })?;
     super::rocksdb::admit_header(&probe.db)?;
     validate_exact_column_families(primary_path, &mut observed)
+}
+
+/// `RocksDB` file in the primary directory that holds its database identity.
+const ROCKSDB_IDENTITY_FILE_NAME: &str = "IDENTITY";
+const MAX_ROCKSDB_IDENTITY_BYTES: usize = 4 * 1024;
+
+/// The payload vouchers of the primary's verification record, or none when
+/// the database identity the record is bound to cannot be read.
+fn recorded_payload_vouchers(primary_path: &Path) -> PayloadVouchers {
+    match read_primary_database_identity(primary_path) {
+        Ok(database_identity) => PayloadVouchers::recorded(primary_path, &database_identity),
+        Err(error) => {
+            tracing::warn!(
+                target: "zinder::store",
+                event = "segment_verification_record_ignored",
+                reason = %error,
+                "could not read the database identity, so the settled segment verification record vouches for no segment"
+            );
+            PayloadVouchers::default()
+        }
+    }
+}
+
+/// Reads the identity the primary reports from `DB::get_db_identity`.
+///
+/// A secondary instance reports an empty identity, so this reads the file
+/// `RocksDB` itself reads for a read-only open.
+fn read_primary_database_identity(primary_path: &Path) -> Result<Vec<u8>, SettledSegmentsError> {
+    let mut identity = VerifiedDir::open_existing(primary_path, &[])?
+        .read_bounded_regular_file_nofollow(
+            ROCKSDB_IDENTITY_FILE_NAME,
+            MAX_ROCKSDB_IDENTITY_BYTES,
+        )?;
+    if identity.last() == Some(&b'\n') {
+        identity.pop();
+    }
+    Ok(identity)
 }

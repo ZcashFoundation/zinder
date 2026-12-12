@@ -468,6 +468,26 @@ impl RocksDbWalletBuildStore {
     ///
     /// The build lock excludes a builder that is still active on this path.
     pub fn discard_unpublished(self) -> Result<(), RocksDbWalletError> {
+        self.discard_build(None)
+    }
+
+    /// Retires a reserved BUILDING wallet atomically before deleting its files.
+    pub fn discard_unpublished_sibling(
+        self,
+        rebuild: &zinder_store::DerivedStoreRebuild,
+    ) -> Result<(), RocksDbWalletError> {
+        if self.store_path != rebuild.staging_path() {
+            return Err(RocksDbWalletError::AdmissionChanged {
+                reason: "wallet build does not match the reserved staging path",
+            });
+        }
+        self.discard_build(Some(rebuild))
+    }
+
+    fn discard_build(
+        self,
+        rebuild: Option<&zinder_store::DerivedStoreRebuild>,
+    ) -> Result<(), RocksDbWalletError> {
         let _build_lock = WalletBuildLock::acquire(&self.store_path)?;
         let (bounded_open, _) = self.open_building_control(RocksDbOpenRole::ReadOnlyProbe {
             path: &self.store_path,
@@ -483,7 +503,11 @@ impl RocksDbWalletBuildStore {
                 }
             })?;
         }
-        fs::remove_dir_all(&self.store_path).map_err(|source| RocksDbWalletError::PathUnavailable {
+        let removed = match rebuild {
+            Some(reservation) => reservation.discard_staging(),
+            None => fs::remove_dir_all(&self.store_path),
+        };
+        removed.map_err(|source| RocksDbWalletError::PathUnavailable {
             path: self.store_path,
             source,
         })

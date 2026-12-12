@@ -14,6 +14,10 @@ use zinder_wallet_projection::{WalletCanonicalSourceIdentity, WalletProjectionCo
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum RocksDbWalletError {
+    /// The reader must reopen on the newly selected generation.
+    #[error("STORE_GENERATION_CHANGED: reopen the selected store generation")]
+    GenerationChanged,
+
     /// The store header refuses admission before layout-specific checks.
     #[error(transparent)]
     Header(#[from] zinder_store::StoreAdmissionError),

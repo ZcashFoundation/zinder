@@ -111,11 +111,21 @@ impl StoreHeader {
         db: &DB,
         read_error: impl Fn(rust_rocksdb::Error) -> E,
     ) -> Result<u16, E> {
+        self.admit_rocksdb_with_journal(db, |_| false, read_error)
+    }
+
+    /// Admits the header alongside a journal this reader knows how to resume
+    /// or serve around. An unrecognized journal still fences the entire store.
+    /// Use [`Self::admit_rocksdb`] for normal opens.
+    pub fn admit_rocksdb_with_journal<E: From<StoreAdmissionError>>(
+        self,
+        db: &DB,
+        recognizes: impl FnOnce(&[u8]) -> bool,
+        read_error: impl Fn(rust_rocksdb::Error) -> E,
+    ) -> Result<u16, E> {
         let snapshot = db.snapshot();
-        if snapshot
-            .get(MIGRATION_JOURNAL_KEY)
-            .map_err(&read_error)?
-            .is_some()
+        if let Some(journal) = snapshot.get(MIGRATION_JOURNAL_KEY).map_err(&read_error)?
+            && !recognizes(&journal)
         {
             return Err(StoreAdmissionError::MigrationInProgress.into());
         }

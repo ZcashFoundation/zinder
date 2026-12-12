@@ -54,6 +54,46 @@ fn process_gauge(metrics: &str, name: &str) -> Result<f64> {
 }
 
 #[tokio::test]
+async fn materializer_reports_canonical_storage_refusals_on_both_probes() -> Result<()> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let listen_addr = listener.local_addr()?;
+    drop(listener);
+    let readiness = Readiness::default();
+    let handle = spawn_ops_endpoint(
+        listen_addr,
+        OpsServer {
+            service_name: RuntimeService::Materializer.binary_name(),
+            service_version: "0.0.0",
+            network_name: "zcash-regtest",
+            advertised_capabilities: Arc::from([]),
+        },
+        readiness.clone(),
+    )
+    .await?;
+    for (cause, reason) in [
+        (ReadinessCause::StorageUnavailable, "STORAGE_UNAVAILABLE"),
+        (ReadinessCause::MigrationInProgress, "MIGRATION_IN_PROGRESS"),
+    ] {
+        readiness.set(ReadinessState::not_ready(cause));
+        for (path, status) in [("/healthz", 200), ("/readyz", 503)] {
+            let (code, body) = get_json(listen_addr, path).await?;
+            assert_eq!(code, status);
+            assert_eq!(body["reason"], reason);
+        }
+    }
+    readiness.set(ReadinessState::ready(None));
+    assert!(
+        get_json(listen_addr, "/healthz")
+            .await?
+            .1
+            .get("reason")
+            .is_none()
+    );
+    handle.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn ops_reports_a_journal_before_admission_publishes_capabilities() -> Result<()> {
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let listen_addr = listener.local_addr()?;

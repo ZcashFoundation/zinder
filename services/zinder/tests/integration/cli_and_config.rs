@@ -1608,6 +1608,7 @@ fn migrate_prune_waits_for_derived_readers_and_preserves_active_generations() ->
         &CanonicalBaseline::new(&chain),
         &sample_regtest_upgrade_activations(),
     )?;
+    let epoch = store.canonical_primary()?.chain_epoch()?;
     drop(store.take_canonical_primary()?);
     let root = store.canonical_primary_path();
     let views = MaterializedViewStore::path_for_canonical(root);
@@ -1619,10 +1620,18 @@ fn migrate_prune_waits_for_derived_readers_and_preserves_active_generations() ->
     let secondary =
         MaterializedViewStore::open_explorer_views_secondary(&views, root.join("reader"), options)?;
     let rebuild = DerivedStoreRebuild::begin(&views, &views)?;
-    drop(MaterializedViewStore::open_explorer_views(
-        rebuild.staging_path(),
-        options,
-    )?);
+    let replacement = MaterializedViewStore::open_explorer_views(rebuild.staging_path(), options)?;
+    replacement.put_consumer_state(
+        zinder_materialized_views::TRANSPARENT_OUTPOINT_SPEND_CONSUMER_NAME,
+        zinder_materialized_views::MaterializedViewState {
+            chain_epoch_id: epoch.id,
+            tip_height: epoch.visible_tip_height,
+            tip_hash: epoch.visible_tip_hash,
+            revision: 1,
+            coverage: None,
+        },
+    )?;
+    drop(replacement);
     let active = rebuild.staging_path().to_path_buf();
     rebuild.publish()?;
     let prune = || {
@@ -1634,7 +1643,10 @@ fn migrate_prune_waits_for_derived_readers_and_preserves_active_generations() ->
     };
     assert!(!prune()?.status.success());
     assert!(views.join("CURRENT").exists());
-    secondary.try_catch_up()?;
+    assert!(matches!(
+        secondary.try_catch_up(),
+        Err(zinder_materialized_views::MaterializedViewStoreError::GenerationChanged)
+    ));
     drop(secondary);
     for _ in 0..2 {
         let output = prune()?;

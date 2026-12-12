@@ -21,6 +21,7 @@ use super::{
     CANONICAL_STORE_IDENTITY, CanonicalStoreBuildState, CanonicalStoreError,
     CanonicalStoreReadyEvidence, ConstructionTreeStateCheckpointPolicy,
     activation_schedule::CanonicalActivationSchedule,
+    admission_timing::{AdmissionPhase, AdmissionPhaseTimer},
     block_replay::CanonicalReplayScan,
     construction_manifest::{
         ConstructionManifestDetails, copy_construction_manifest,
@@ -363,6 +364,9 @@ pub struct RocksDbCanonicalStore {
     pub(super) segment_cache: Arc<SettledSegmentReaderCache>,
     /// Contiguous ascending settled-segment entries cached in memory for `O(log N)` routing.
     pub(super) sealed_segments: Vec<SettledSegmentIndexEntry>,
+    /// Phase timing of this handle's admission, held until the writer accepts
+    /// the store and records it.
+    unrecorded_admission: Option<AdmissionPhaseTimer>,
 }
 
 impl RocksDbCanonicalStore {
@@ -400,6 +404,7 @@ impl RocksDbCanonicalStore {
             replay_tail,
             segment_cache,
             sealed_segments,
+            unrecorded_admission: None,
         }
     }
 
@@ -435,7 +440,10 @@ impl RocksDbCanonicalStore {
             StoredDataAdmission::Exact(expected_raw_blob_retention),
             expected_reorg_policy,
         );
-        Self::open_ready_with_expectation(path, &expectation, resource_budget)
+        let (mut store, admission) =
+            Self::open_ready_with_expectation(path, &expectation, resource_budget)?;
+        store.unrecorded_admission = Some(admission);
+        Ok(store)
     }
 
     /// Opens the primary as the canonical writer, admits the node's current
@@ -459,11 +467,30 @@ impl RocksDbCanonicalStore {
         )
         .allowing_schedule_update()
         .allowing_reorg_policy_raise();
-        let mut store =
+        let (mut store, mut admission) =
             Self::open_ready_with_expectation(path.as_ref(), &expectation, resource_budget)?;
         store.admit_network_upgrade_schedule(observed_activations)?;
         store.raise_reorg_policy(reorg_policy)?;
+        admission.mark(AdmissionPhase::Control);
+        store.unrecorded_admission = Some(admission);
         Ok(store)
+    }
+
+    /// Records how long this handle's admission took, under the
+    /// `canonical_primary` store role, as the `canonical_store_admission_timed`
+    /// event and the `zinder_store_canonical_admission_phase_duration_seconds`
+    /// histogram.
+    ///
+    /// The canonical writer calls this once it accepts the store, so a store
+    /// that it refuses for its own requirements, or that a caller opens only to
+    /// inspect, records nothing. Time since the open, including the writer's
+    /// own checks, counts toward the `control` phase. Only the first call
+    /// records.
+    pub fn record_admission_timing(&mut self) {
+        if let Some(mut admission) = self.unrecorded_admission.take() {
+            admission.mark(AdmissionPhase::Control);
+            admission.record(StoreRole::CanonicalPrimary, self.sealed_segments.len());
+        }
     }
 
     /// Durably records `reorg_policy` as the effective window when it raises
@@ -659,8 +686,8 @@ impl RocksDbCanonicalStore {
         path: &Path,
         expectation: &CanonicalStoreAdmissionExpectation,
         resource_budget: RocksDbResourceBudget,
-    ) -> Result<Self, CanonicalStoreError> {
-        let store = Self::open_ready_with_mode(
+    ) -> Result<(Self, AdmissionPhaseTimer), CanonicalStoreError> {
+        let (store, admission) = Self::open_ready_with_mode(
             path,
             expectation,
             resource_budget,
@@ -669,63 +696,77 @@ impl RocksDbCanonicalStore {
         store
             .segment_cache
             .record_corpus_admission(StoreRole::CanonicalPrimary);
-        Ok(store)
+        Ok((store, admission))
     }
 
+    #[allow(
+        clippy::too_many_lines,
+        reason = "primary admission times the probe, control, segments, and READY publication as one sequence"
+    )]
     fn open_ready_with_mode(
         path: &Path,
         expectation: &CanonicalStoreAdmissionExpectation,
         resource_budget: RocksDbResourceBudget,
         mode: PrimarySegmentOpenMode,
-    ) -> Result<Self, CanonicalStoreError> {
+    ) -> Result<(Self, AdmissionPhaseTimer), CanonicalStoreError> {
+        let mut admission = AdmissionPhaseTimer::start();
         validate_resource_budget(resource_budget)?;
-        let store_path = canonical_store_path(&Self::active_path(path)?)?;
-        let (admitted_database_identity, admitted_control, admitted_manifest_details) =
-            admit_existing_store(&store_path, expectation, resource_budget)?;
-        let (CanonicalStoreBuildState::Ready(_), Some(manifest_details)) =
-            (admitted_control.build_state, admitted_manifest_details)
-        else {
-            return Err(CanonicalStoreError::StoreNotReady { path: store_path });
-        };
-        let bounded_open = open_bounded_rocksdb(
-            RocksDbOpenRole::ExistingPrimary { path: &store_path },
-            resource_budget,
-            canonical_column_family_descriptors,
-        )
-        .map_err(|source| CanonicalStoreError::RocksDbOperation {
-            operation: "open ready",
-            source,
-        })?;
-        let opened_control = verify_opened_primary_control(
-            &bounded_open.db,
-            &store_path,
-            expectation,
-            &admitted_database_identity,
-            &admitted_control,
-        )?;
+        let (bounded_open, opened_control, manifest_details, _pin) =
+            Self::open_selected(path, |_, store_path, pin| {
+                let (identity, control, details) =
+                    admit_existing_store(&store_path, expectation, resource_budget)?;
+                let (CanonicalStoreBuildState::Ready(_), Some(manifest)) =
+                    (control.build_state, details)
+                else {
+                    return Err(CanonicalStoreError::StoreNotReady { path: store_path });
+                };
+                #[cfg(test)]
+                super::migration::during_open(path)?;
+                let opened =
+                    open_existing_primary(&store_path, resource_budget).map_err(|source| {
+                        CanonicalStoreError::RocksDbOperation {
+                            operation: "open ready",
+                            source,
+                        }
+                    })?;
+                let admitted = verify_opened_primary_control(
+                    &opened.db,
+                    &store_path,
+                    expectation,
+                    &identity,
+                    &control,
+                )?;
+                Ok((opened, admitted, manifest, pin))
+            })?;
+        let store_path = bounded_open.db.path();
+        admission.mark(AdmissionPhase::Open);
         let CanonicalStoreBuildState::Ready(opened_ready_evidence) = opened_control.build_state
         else {
-            return Err(CanonicalStoreError::StoreNotReady { path: store_path });
+            return Err(CanonicalStoreError::StoreNotReady {
+                path: store_path.to_owned(),
+            });
         };
         let activation_schedule =
-            read_admitted_schedule(&bounded_open.db, &store_path, &opened_control)?;
+            read_admitted_schedule(&bounded_open.db, store_path, &opened_control)?;
         let reorg_policy = opened_control.effective_reorg_policy();
         let build_plan = opened_control.build_plan;
         let stored_set = build_plan.admitted_stored_set(manifest_details.subtree_root_coverage);
+        admission.mark(AdmissionPhase::Control);
         let (sealed_segments, segment_cache) = match mode {
             PrimarySegmentOpenMode::HealPrimary => cleanup_primary_segments_and_build_cache(
-                &store_path,
+                store_path,
                 &bounded_open.db,
                 build_plan.network(),
                 stored_set,
             )?,
             PrimarySegmentOpenMode::VerifyImmutableCold => verify_cold_segments_and_manifest(
-                &store_path,
+                store_path,
                 &bounded_open.db,
                 build_plan.network(),
                 stored_set,
             )?,
         };
+        admission.mark(AdmissionPhase::SettledSegments);
         let ctx = SegmentStoreContext {
             db: &bounded_open.db,
             segment_cache: Some(&segment_cache),
@@ -733,8 +774,10 @@ impl RocksDbCanonicalStore {
         };
         let replay_tail =
             validate_ready_publication(ctx, &build_plan, reorg_policy, &opened_ready_evidence)?;
+        admission.mark(AdmissionPhase::ReadyPublication);
         let initial_mempool_event_sequence = read_initial_mempool_event_sequence(&bounded_open.db)?;
-        Ok(Self {
+        admission.mark(AdmissionPhase::Control);
+        let store = Self {
             bounded_open,
             build_plan,
             cursor_auth_key: opened_control.cursor_auth_key,
@@ -751,7 +794,9 @@ impl RocksDbCanonicalStore {
             replay_tail,
             segment_cache,
             sealed_segments,
-        })
+            unrecorded_admission: None,
+        };
+        Ok((store, admission))
     }
 
     /// Creates and cold-admits one physical checkpoint from this canonical owner.
@@ -845,7 +890,7 @@ impl RocksDbCanonicalStore {
             &admission.build_plan,
             admission.reorg_policy,
         );
-        let cold_checkpoint = Self::open_ready_with_mode(
+        let (cold_checkpoint, _) = Self::open_ready_with_mode(
             target,
             &expectation,
             admission_resource_budget,
@@ -964,7 +1009,7 @@ impl RocksDbCanonicalStore {
             &checkpoint.build_plan,
             checkpoint.reorg_policy,
         );
-        let store = Self::open_ready_with_mode(
+        let (store, _) = Self::open_ready_with_mode(
             target,
             &expectation,
             RocksDbResourceBudget::read_only_probe_defaults(),
@@ -1454,6 +1499,17 @@ pub(super) fn initialize_store_identity(
             operation: "identity initialization",
             source,
         })
+}
+
+pub(super) fn open_existing_primary(
+    path: &Path,
+    budget: RocksDbResourceBudget,
+) -> Result<BoundedRocksDbOpen, rust_rocksdb::Error> {
+    open_bounded_rocksdb(
+        RocksDbOpenRole::ExistingPrimary { path },
+        budget,
+        canonical_column_family_descriptors,
+    )
 }
 
 pub(super) fn admit_existing_store(

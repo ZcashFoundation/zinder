@@ -23,8 +23,9 @@ use zinder_core::{
 use zinder_postgres::{
     DEFAULT_MEMPOOL_SNAPSHOT_MAX_BYTES, LiveAppendCommit, PostgresCanonicalBuilder,
     PostgresCanonicalReader, PostgresCanonicalWriter, PostgresMempoolDelta,
-    PostgresMempoolTransactionLookup, PostgresPoolConfig, PostgresReaderConfig, PostgresSslMode,
-    PostgresStoreError, PostgresWriterConfig, PostgresWriterUpgradePark, probe_ready_store,
+    PostgresMempoolTransactionLookup, PostgresPoolConfig, PostgresReaderConfig,
+    PostgresRuntimeRole, PostgresSslMode, PostgresStoreError, PostgresWriterConfig,
+    PostgresWriterUpgradePark, probe_ready_store,
 };
 use zinder_proto::wire::decode_projected_block_nullifiers;
 use zinder_segment_store::{
@@ -2939,7 +2940,7 @@ async fn writer_cannot_initialize_an_empty_schema_even_when_it_owns_it() -> Resu
         None
     );
     assert!(
-        zinder_postgres::check_runtime_role(env.write_pool_config())
+        zinder_postgres::check_runtime_role(env.write_pool_config(), PostgresRuntimeRole::Writer)
             .await
             .is_err()
     );
@@ -4028,7 +4029,7 @@ async fn permanent_connection_refusals_end_runtime_startup() -> Result<()> {
             let pool = PostgresPoolConfig::new(url.as_str().to_owned().into(), &env.schema_name);
             let error = tokio::time::timeout(
                 Duration::from_secs(5),
-                zinder_postgres::wait_for_runtime_role(&pool),
+                zinder_postgres::wait_for_runtime_role(&pool, PostgresRuntimeRole::Reader),
             )
             .await?
             .err()
@@ -4047,7 +4048,7 @@ async fn permanent_connection_refusals_end_runtime_startup() -> Result<()> {
             .map_err(|()| eyre!("invalid test port"))?;
         drop(listener);
         let pool = PostgresPoolConfig::new(offline.as_str().to_owned().into(), &env.schema_name);
-        let error = zinder_postgres::check_runtime_role(pool)
+        let error = zinder_postgres::check_runtime_role(pool, PostgresRuntimeRole::Reader)
             .await
             .err()
             .ok_or_else(|| eyre!("expected connection failure"))?;
@@ -4565,6 +4566,118 @@ async fn migration_separates_runtime_roles_and_refuses_create_grants() -> Result
 
 #[tokio::test]
 #[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn migration_overrides_permissive_owner_defaults() -> Result<()> {
+    // Install the cluster groups before assigning them defaults in an isolated database.
+    let env = PostgresTestEnv::setup("defaults").await?;
+    let outcome = zinder_testkit::postgres::with_runtime_database(async |db| {
+        db.admin
+            .batch_execute(
+                "ALTER DEFAULT PRIVILEGES GRANT ALL ON SCHEMAS TO PUBLIC, zinder_reader, zinder_writer;
+                 ALTER DEFAULT PRIVILEGES GRANT ALL ON TABLES TO PUBLIC, zinder_reader, zinder_writer;
+                 ALTER DEFAULT PRIVILEGES GRANT ALL ON SEQUENCES TO PUBLIC, zinder_reader, zinder_writer;",
+            )
+            .await?;
+        let pool = PostgresPoolConfig::new(db.url.as_str().to_owned().into(), &env.schema_name);
+        zinder_postgres::apply_migrations(pool, Network::ZcashRegtest).await?;
+        let grants = db.admin
+            .query_one(
+                "SELECT has_schema_privilege('zinder_reader', $1::text, 'CREATE') AS reader_create,
+                        has_table_privilege('zinder_reader', $1 || '.block_header',
+                                            'INSERT,UPDATE,DELETE') AS reader_write,
+                        has_table_privilege('zinder_writer', $1 || '.schema_migrations',
+                                            'INSERT,UPDATE,DELETE,TRUNCATE') AS ledger_write,
+                        has_column_privilege('zinder_writer', $1 || '.store_metadata',
+                                             'schema_version', 'UPDATE') AS version_write",
+                &[&env.schema_name],
+            )
+            .await?;
+        for grant in ["reader_create", "reader_write", "ledger_write", "version_write"] {
+            assert!(!grants.get::<_, bool>(grant), "default privilege {grant} survived migration");
+        }
+        check_runtime_grants(&env, db).await
+    })
+    .await;
+    env.cleanup().await?;
+    outcome
+}
+
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn runtime_refuses_excess_table_and_column_grants() -> Result<()> {
+    use PostgresRuntimeRole::{Reader, Writer};
+
+    check_runtime_database("runtime_grants", async |env, db| {
+        let schema = &env.schema_name;
+        let reader = db.login("zinder_reader").await?;
+        let writer = db.login("zinder_writer").await?;
+        let writer_pool = PostgresPoolConfig::new(writer.as_str().to_owned().into(), schema);
+        zinder_postgres::check_runtime_role(writer_pool.clone(), Writer).await?;
+        assert!(matches!(
+            zinder_postgres::check_runtime_role(writer_pool, Reader).await,
+            Err(PostgresStoreError::AdmissionRefused { .. })
+        ));
+        db.admin
+            .batch_execute(&format!("CREATE SEQUENCE {schema}.extra"))
+            .await?;
+        for (role, grantee, grant) in [
+            (Reader, "PUBLIC", format!("DELETE ON {schema}.chain_epoch")),
+            (
+                Reader,
+                "zinder_reader",
+                format!("UPDATE (ready) ON {schema}.store_metadata"),
+            ),
+            (
+                Writer,
+                "zinder_writer",
+                format!("UPDATE (schema_version) ON {schema}.store_metadata"),
+            ),
+            (
+                Writer,
+                writer.username(),
+                format!("DELETE ON {schema}.schema_migrations"),
+            ),
+            (
+                Writer,
+                writer.username(),
+                format!("TRUNCATE ON {schema}.canonical_writer_fence"),
+            ),
+            (
+                Writer,
+                writer.username(),
+                format!("TRIGGER ON {schema}.chain_epoch"),
+            ),
+            (
+                Reader,
+                "PUBLIC",
+                format!("USAGE ON SEQUENCE {schema}.extra"),
+            ),
+        ] {
+            let login = match role {
+                Reader => &reader,
+                Writer => &writer,
+            };
+            let pool = PostgresPoolConfig::new(login.as_str().to_owned().into(), schema);
+            db.admin
+                .batch_execute(&format!("GRANT {grant} TO {grantee}"))
+                .await?;
+            let result = zinder_postgres::check_runtime_role(pool.clone(), role).await;
+            assert!(
+                matches!(result, Err(PostgresStoreError::AdmissionRefused { reason })
+                if reason.contains("data grants")),
+                "accepted {grant} for {role:?}"
+            );
+            db.admin
+                .batch_execute(&format!("REVOKE {grant} FROM {grantee}"))
+                .await?;
+            zinder_postgres::check_runtime_role(pool, role).await?;
+        }
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
 async fn runtime_refuses_a_database_owner_after_revoking_create_and_temp() -> Result<()> {
     check_runtime_database("database_owner", async |env, db| {
         let login = db.login("zinder_reader").await?;
@@ -4638,7 +4751,7 @@ async fn runtime_role_admission_bounds_a_stalled_response() -> Result<()> {
         let mut withheld = proxy.withhold_next_commit_response();
         let error = tokio::time::timeout(
             pool.statement_timeout * 3,
-            zinder_postgres::check_runtime_role(pool.clone()),
+            zinder_postgres::check_runtime_role(pool.clone(), PostgresRuntimeRole::Reader),
         )
         .await?
         .err()
@@ -4654,7 +4767,7 @@ async fn runtime_role_admission_bounds_a_stalled_response() -> Result<()> {
         let mut stalled_attempt = proxy.withhold_next_commit_response();
         tokio::time::timeout(
             Duration::from_secs(5),
-            zinder_postgres::wait_for_runtime_role(&pool),
+            zinder_postgres::wait_for_runtime_role(&pool, PostgresRuntimeRole::Reader),
         )
         .await??;
         assert!(stalled_attempt.try_recv().is_ok());
@@ -4779,14 +4892,14 @@ async fn runtime_refuses_admin_membership_without_inherit_or_set() -> Result<()>
 
 async fn runtime_refuses_login(url: &url::Url, schema: &str) -> Result<()> {
     let pool = PostgresPoolConfig::new(url.as_str().to_owned().into(), schema);
-    let error = zinder_postgres::check_runtime_role(pool)
+    let error = zinder_postgres::check_runtime_role(pool, PostgresRuntimeRole::Reader)
         .await
         .err()
         .ok_or_else(|| eyre!("accepted a privileged runtime login"))?;
     assert!(error.is_fatal_for_reader());
     assert!(error.is_fatal_for_writer());
     assert!(
-        matches!(error, PostgresStoreError::AdmissionRefused { reason } if reason.contains("runtime role"))
+        matches!(error, PostgresStoreError::AdmissionRefused { reason } if reason.contains("create objects"))
     );
     Ok(())
 }
@@ -4808,11 +4921,18 @@ async fn check_runtime_grants(env: &PostgresTestEnv, db: &mut RuntimeDatabase) -
     use zinder_postgres::check_runtime_role;
     let schema = &env.schema_name;
     let pool = PostgresPoolConfig::new(db.url.as_str().to_owned().into(), schema);
-    assert!(check_runtime_role(pool).await.is_err());
-    for role in ["zinder_writer", "zinder_reader"] {
+    assert!(
+        check_runtime_role(pool, PostgresRuntimeRole::Writer)
+            .await
+            .is_err()
+    );
+    for (role, access) in [
+        ("zinder_writer", PostgresRuntimeRole::Writer),
+        ("zinder_reader", PostgresRuntimeRole::Reader),
+    ] {
         let runtime = db.login(role).await?;
         let pool = PostgresPoolConfig::new(runtime.as_str().to_owned().into(), schema);
-        check_runtime_role(pool.clone()).await?;
+        check_runtime_role(pool.clone(), access).await?;
         let (client, connection) = tokio_postgres::connect(runtime.as_str(), NoTls).await?;
         let runtime_driver = tokio::spawn(connection);
         for sql in [
@@ -4847,7 +4967,7 @@ async fn check_runtime_grants(env: &PostgresTestEnv, db: &mut RuntimeDatabase) -
             .batch_execute(&format!("GRANT CREATE ON SCHEMA {schema} TO {role}"))
             .await?;
         assert!(
-            matches!(check_runtime_role(pool).await, Err(PostgresStoreError::AdmissionRefused{reason}) if reason.contains("create objects"))
+            matches!(check_runtime_role(pool, access).await, Err(PostgresStoreError::AdmissionRefused{reason}) if reason.contains("create objects"))
         );
         runtime_driver.abort();
     }

@@ -25,7 +25,9 @@ For example, `wallet.read.compact_block_range_v2` gates
   it. Wallet capabilities describe the admitted runtime. A temporary outage
   can cause a wallet request to fail while its capability remains advertised.
   The Explorer also checks view coverage and the wallet descriptor for methods
-  that require them.
+  that require them. During repair, `ServerInfo` withholds capabilities that
+  depend on the rebuilding views. Retry affected methods once their capabilities
+  return.
 - A method can exist in the protobuf schema without its capability being
   advertised. On `WalletQuery`, calling such a method fails with
   `ENDPOINT_CAPABILITY_UNAVAILABLE`.

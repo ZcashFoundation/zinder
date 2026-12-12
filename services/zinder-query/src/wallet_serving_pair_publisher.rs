@@ -920,7 +920,7 @@ where
             if !refusal.is_retryable() {
                 return Err(error);
             }
-        } else if candidate_failure_is_transient(&error) {
+        } else if bootstrap_can_retry(&error) {
             readiness.set(ReadinessState::not_ready(
                 ReadinessCause::StorageUnavailable,
             ));
@@ -1618,6 +1618,7 @@ impl WalletServingPairPublisher {
                     source,
                 }
             })?;
+            let canonical_started_at = Instant::now();
             let canonical = RocksDbCanonicalSecondary::open_ready_adopting_writer_schedule(
                 canonical_primary_path,
                 canonical_secondary_path,
@@ -1626,13 +1627,19 @@ impl WalletServingPairPublisher {
                 canonical_reorg_policy,
                 canonical_resources,
             )?;
+            let canonical_elapsed = canonical_started_at.elapsed();
+            let wallet_started_at = Instant::now();
             let wallet = RocksDbWalletSecondary::open_ready(
                 wallet_primary_path,
                 wallet_secondary_path,
                 network,
                 wallet_resources,
             )?;
-            Ok::<_, WalletServingPairError>(Box::new(SecondaryPairCandidate { canonical, wallet }))
+            Ok::<_, WalletServingPairError>((
+                Box::new(SecondaryPairCandidate { canonical, wallet }),
+                canonical_elapsed,
+                wallet_started_at.elapsed(),
+            ))
         })
         .await
         .unwrap_or_else(|error| Err(WalletServingPairError::CandidateTask(error)));
@@ -1642,16 +1649,18 @@ impl WalletServingPairPublisher {
             "status" => if opened.is_ok() { "ok" } else { "error" }
         )
         .record(elapsed);
-        if opened.is_ok() {
-            tracing::info!(
-                target: "zinder::wallet_serving",
-                event = "wallet_serving_pair_publisher_generation_opened",
-                generation,
-                elapsed_ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX),
-                "opened and cold-admitted a wallet-serving secondary generation"
-            );
-        }
-        opened
+        let (candidate, canonical_elapsed, wallet_elapsed) = opened?;
+        let millis = |elapsed: Duration| u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX);
+        tracing::info!(
+            target: "zinder::wallet_serving",
+            event = "wallet_serving_pair_publisher_generation_opened",
+            generation,
+            elapsed_ms = millis(elapsed),
+            canonical_open_ms = millis(canonical_elapsed),
+            wallet_open_ms = millis(wallet_elapsed),
+            "opened and cold-admitted a wallet-serving secondary generation"
+        );
+        Ok(candidate)
     }
 
     /// Publishes the first serving pair, waiting out a writer or projector
@@ -1732,7 +1741,7 @@ impl WalletServingPairPublisher {
             }
             return true;
         }
-        candidate_failure_is_transient(error)
+        bootstrap_can_retry(error)
     }
 
     async fn converge_and_publish(
@@ -1791,8 +1800,18 @@ impl WalletServingPairPublisher {
         };
         let started_at = Instant::now();
         let candidate_task_outcome = tokio::task::spawn_blocking(move || {
-            candidate.canonical.try_catch_up()?;
-            candidate.wallet.try_catch_up()?;
+            // Retry on the same candidate so reopening checks continuity with
+            // the last attested pair. A second cutover fails this attempt.
+            match candidate.canonical.try_catch_up() {
+                Err(CanonicalStoreError::GenerationChanged) => {
+                    candidate.canonical.try_catch_up()?
+                }
+                outcome => outcome?,
+            };
+            match candidate.wallet.try_catch_up() {
+                Err(RocksDbWalletError::GenerationChanged) => candidate.wallet.try_catch_up()?,
+                outcome => outcome?,
+            };
             let convergence = candidate_convergence(&candidate)?;
             Ok::<_, WalletServingPairError>((candidate, convergence))
         })
@@ -2490,6 +2509,15 @@ fn record_replica_lag(lag_chain_epochs: u64) {
     )]
     let lag = lag_chain_epochs as f64;
     metrics::gauge!("zinder_wallet_serving_pair_publisher_replica_lag_chain_epochs").set(lag);
+}
+
+/// Bootstrap can retry a cutover without leaving a retired pair in service.
+fn bootstrap_can_retry(error: &WalletServingPairError) -> bool {
+    matches!(
+        error,
+        WalletServingPairError::Canonical(CanonicalStoreError::GenerationChanged)
+            | WalletServingPairError::Wallet(RocksDbWalletError::GenerationChanged)
+    ) || candidate_failure_is_transient(error)
 }
 
 /// Returns whether a failure describes only the candidate or the status RPC.

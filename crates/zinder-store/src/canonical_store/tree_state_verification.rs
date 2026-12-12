@@ -161,11 +161,11 @@ impl RocksDbTreeStateVerifier {
                 ),
                 expected_reorg_policy,
             ),
-            resource_budget.into(),
+            &resource_budget.into(),
             canonical_verification_column_family_descriptors,
         )
-        .map(|secondary| {
-            secondary.record_settled_corpus_admission(StoreRole::TreeStateVerificationSecondary);
+        .map(|(secondary, admission)| {
+            secondary.record_admission(StoreRole::TreeStateVerificationSecondary, &admission);
             Self { secondary }
         })
     }
