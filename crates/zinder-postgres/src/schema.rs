@@ -78,21 +78,30 @@ pub(crate) async fn probe_header(
     .await
 }
 
+// Operators and the checksummed migration SQL also use the search path.
+// Listing pg_temp last prevents implicit precedence over the catalog.
+async fn use_catalog_path(txn: &Transaction<'_>) -> Result<(), PostgresStoreError> {
+    txn.batch_execute("SET LOCAL search_path = pg_catalog, pg_temp")
+        .await
+        .map_err(|err| PostgresStoreError::sql("setting the catalog search path", &err))
+}
+
 async fn probe_schema(
     txn: &Transaction<'_>,
     schema: &str,
 ) -> Result<HeaderProbe, PostgresStoreError> {
+    use_catalog_path(txn).await?;
     // Namespace dependencies cover schema objects such as collations, operators,
     // and text search configurations. Pinned system relations can lack a dependency.
     let shape = txn.query_typed_one(
-        "SELECT EXISTS (SELECT FROM pg_class WHERE relnamespace = to_regnamespace($1))
-             OR EXISTS (SELECT FROM pg_depend
-                        WHERE refclassid = 'pg_namespace'::regclass
-                          AND refobjid = to_regnamespace($1)),
-             (SELECT count(*) FROM pg_attribute
-              WHERE attrelid = to_regclass($1 || '.store_metadata') AND NOT attisdropped
+        "SELECT EXISTS (SELECT FROM pg_catalog.pg_class WHERE relnamespace = pg_catalog.to_regnamespace($1))
+             OR EXISTS (SELECT FROM pg_catalog.pg_depend
+                        WHERE refclassid = 'pg_catalog.pg_namespace'::pg_catalog.regclass
+                          AND refobjid = pg_catalog.to_regnamespace($1)),
+             (SELECT pg_catalog.count(*) FROM pg_catalog.pg_attribute
+              WHERE attrelid = pg_catalog.to_regclass($1 || '.store_metadata') AND NOT attisdropped
                 AND attname IN ('id','store_identity','schema_version','compat_floor','migration_journal')),
-             to_regclass($1 || '.schema_migrations') IS NOT NULL",
+             pg_catalog.to_regclass($1 || '.schema_migrations') IS NOT NULL",
         &[(&schema, Type::TEXT)],
     ).await.map_err(|err| PostgresStoreError::sql("locating canonical header", &err))?;
     if !shape.get::<_, bool>(0) {
@@ -121,8 +130,9 @@ async fn check_empty_tables(txn: &Transaction<'_>, schema: &str) -> Result<(), P
     // lack a header. An empty metadata table alone does not establish this.
     let tables = txn
         .query_typed(
-            "SELECT relname::text FROM pg_class WHERE relnamespace = to_regnamespace($1)
-         AND relname <> 'schema_migrations' AND relkind IN ('r', 'p', 'f', 'm')",
+            "SELECT relname::pg_catalog.text FROM pg_catalog.pg_class
+             WHERE relnamespace = pg_catalog.to_regnamespace($1)
+               AND relname <> 'schema_migrations' AND relkind IN ('r', 'p', 'f', 'm')",
             &[(&schema, Type::TEXT)],
         )
         .await
@@ -224,7 +234,8 @@ async fn verify_required_tables(
         .collect();
     if let Some(row) = txn
         .query_typed_opt(
-            "SELECT name FROM unnest($1::text[]) AS name WHERE to_regclass(name) IS NULL LIMIT 1",
+            "SELECT name FROM pg_catalog.unnest($1::pg_catalog.text[]) AS name
+             WHERE pg_catalog.to_regclass(name) IS NULL LIMIT 1",
             &[(&qualified, Type::TEXT_ARRAY)],
         )
         .await
@@ -250,8 +261,10 @@ pub(crate) async fn lock_schema(
     operation: SchemaOperation,
 ) -> Result<(), PostgresStoreError> {
     let sql = match operation {
-        SchemaOperation::Migration => "SELECT pg_advisory_xact_lock(917661204, 1)",
-        SchemaOperation::Construction => "SELECT pg_advisory_xact_lock_shared(917661204, 1)",
+        SchemaOperation::Migration => "SELECT pg_catalog.pg_advisory_xact_lock(917661204, 1)",
+        SchemaOperation::Construction => {
+            "SELECT pg_catalog.pg_advisory_xact_lock_shared(917661204, 1)"
+        }
     };
     txn.batch_execute(sql)
         .await
@@ -278,7 +291,10 @@ async fn apply_baseline(config: PostgresPoolConfig, sql: &str) -> Result<(), Pos
                 HeaderProbe::MissingSchema
             ) {
                 let exists = txn
-                    .query_one("SELECT to_regnamespace($1) IS NOT NULL", &[&schema])
+                    .query_one(
+                        "SELECT pg_catalog.to_regnamespace($1) IS NOT NULL",
+                        &[&schema],
+                    )
                     .await
                     .map_err(|err| PostgresStoreError::sql("locating schema", &err))?
                     .get::<_, bool>(0);
@@ -339,12 +355,7 @@ pub async fn check_runtime_role(
     let privileges = pool
         .with_read_transaction("checking runtime privileges", move |txn| {
             Box::pin(async move {
-                // Explicitly list pg_temp last so it cannot precede the catalog.
-                txn.batch_execute("SET LOCAL search_path = pg_catalog, pg_temp")
-                    .await
-                    .map_err(|err| {
-                        PostgresStoreError::sql("setting the role check search path", &err)
-                    })?;
+                use_catalog_path(&txn).await?;
                 let row = txn
                     .query_typed_one(
                         include_str!("runtime_privileges.sql"),
@@ -429,7 +440,7 @@ mod tests {
             loop {
                 if let Some(row) = client
                     .query_opt(
-                        "SELECT pid FROM pg_locks WHERE NOT granted AND $1 = ANY(pg_blocking_pids(pid)) LIMIT 1",
+                        "SELECT pid FROM pg_catalog.pg_locks WHERE NOT granted AND $1 = ANY(pg_catalog.pg_blocking_pids(pid)) LIMIT 1",
                         &[&pid],
                     ).await? {
                     return Ok::<i32, tokio_postgres::Error>(row.get(0));
@@ -451,9 +462,9 @@ mod tests {
                 let right = PostgresPoolConfig::new(second.url.as_str().to_owned().into(), "canonical");
                 // Hold the first transaction after CREATE ROLE until the other database
                 // has attempted to insert the same role into the shared catalog.
-                let paused = format!("{sql}\nSELECT pg_advisory_xact_lock(917661204, 2);");
+                let paused = format!("{sql}\nSELECT pg_catalog.pg_advisory_xact_lock(917661204, 2);");
                 let pid: i32 = first.admin.query_one(
-                    "SELECT pg_backend_pid(), pg_advisory_lock(917661204, 2)", &[]
+                    "SELECT pg_catalog.pg_backend_pid(), pg_catalog.pg_advisory_lock(917661204, 2)", &[]
                 ).await?.get(0);
                 let first_apply = apply_baseline(left.clone(), &paused);
                 tokio::pin!(first_apply);
@@ -467,7 +478,7 @@ mod tests {
                     result = &mut second_apply => eyre::bail!("second migration ended early: {result:?}"),
                     waiting = blocked_by(&first.admin, blocking_pid) => { waiting?; }
                 }
-                first.admin.batch_execute("SELECT pg_advisory_unlock(917661204, 2)").await?;
+                first.admin.batch_execute("SELECT pg_catalog.pg_advisory_unlock(917661204, 2)").await?;
                 tokio::try_join!(first_apply, second_apply)?;
                 assert_eq!(migration_status(left).await?, Some(1));
                 assert_eq!(migration_status(right).await?, Some(1));

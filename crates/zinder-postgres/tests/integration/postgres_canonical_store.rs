@@ -4805,9 +4805,11 @@ async fn runtime_role_admission_uses_the_catalog_despite_the_login_search_path()
         db.admin
             .batch_execute(
                 "CREATE SCHEMA reporting;
-                 CREATE TABLE reporting.pg_roles (label text);
+                 CREATE VIEW reporting.pg_roles AS SELECT * FROM pg_catalog.pg_roles WHERE false;
+                 CREATE VIEW reporting.pg_class AS SELECT * FROM pg_catalog.pg_class WHERE false;
+                 CREATE VIEW reporting.pg_depend AS SELECT * FROM pg_catalog.pg_depend WHERE false;
                  GRANT USAGE ON SCHEMA reporting TO zinder_reader;
-                 GRANT SELECT ON reporting.pg_roles TO zinder_reader",
+                 GRANT SELECT ON ALL TABLES IN SCHEMA reporting TO zinder_reader",
             )
             .await?;
         let mut reader = db.login("zinder_reader").await?;
@@ -4817,9 +4819,22 @@ async fn runtime_role_admission_uses_the_catalog_despite_the_login_search_path()
                 .query_pairs_mut()
                 .append_pair("options", "-csearch_path=reporting,pg_catalog");
         }
-        let pool = PostgresPoolConfig::new(reader.to_string().into(), &env.schema_name);
-        zinder_postgres::check_runtime_role(pool, PostgresRuntimeRole::Reader).await?;
-        runtime_refuses_login(&owner, &env.schema_name).await
+        let schema = &env.schema_name;
+        let pool = PostgresPoolConfig::new(reader.to_string().into(), schema);
+        zinder_postgres::check_runtime_role(pool.clone(), PostgresRuntimeRole::Reader).await?;
+        runtime_refuses_login(&owner, schema).await?;
+        assert_eq!(zinder_postgres::migration_status(pool).await?, Some(1));
+
+        let creator = db.login("zinder_reader").await?;
+        let role = creator.username();
+        let member = reader.username();
+        db.admin
+            .batch_execute(&format!(
+                "GRANT {role} TO {member} WITH INHERIT TRUE, SET FALSE;
+                 GRANT CREATE ON SCHEMA {schema} TO {role}"
+            ))
+            .await?;
+        runtime_refuses_login(&reader, schema).await
     })
     .await
 }
