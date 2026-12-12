@@ -1470,7 +1470,9 @@ fn canonical_admissions_record_each_phase_under_their_store_role()
     let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
     let _recorder = metrics::set_default_local_recorder(&recorder);
     let capture = zinder_testkit::LogCapture::install_for_target("zinder::store");
-    let _store = open_store(&path, &activations, REORG_WINDOW)?;
+    let mut store = open_store(&path, &activations, REORG_WINDOW)?;
+    store.record_admission_timing();
+    store.record_admission_timing();
     let _secondary = open_secondary(
         &path,
         temporary.path().join("secondary"),
@@ -1520,7 +1522,7 @@ fn canonical_admissions_record_each_phase_under_their_store_role()
 }
 
 #[test]
-fn a_writer_reopen_records_its_admission_only_after_revising_the_schedule()
+fn a_writer_admission_records_only_once_the_writer_accepts_the_store()
 -> Result<(), Box<dyn std::error::Error>> {
     let temporary = TempDir::new()?;
     let path = temporary.path().join("canonical");
@@ -1557,13 +1559,15 @@ fn a_writer_reopen_records_its_admission_only_after_revising_the_schedule()
     assert!(refused.to_string().contains("at or below canonical tip"));
     assert_eq!(timed_admissions(&capture, "canonical_primary"), 0);
 
-    let writer = open_writer(&extend_with_future_activation(admitted.activations())?)?;
+    let mut writer = open_writer(&extend_with_future_activation(admitted.activations())?)?;
     assert_eq!(
         writer
             .network_upgrade_schedule()
             .map(super::CanonicalActivationSchedule::revision),
         Some(admitted.revision() + 1)
     );
+    assert_eq!(timed_admissions(&capture, "canonical_primary"), 0);
+    writer.record_admission_timing();
     assert_eq!(timed_admissions(&capture, "canonical_primary"), 1);
     Ok(())
 }

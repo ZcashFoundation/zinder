@@ -680,7 +680,7 @@ within each process.
 
 | Runtime | Roles |
 | --- | --- |
-| `zinder-ingest` | `canonical_primary` (including wallet-only ingest) and `tree_state_verification_secondary` |
+| `zinder-ingest` | `canonical_primary` (including wallet-only ingest), `canonical_secondary` (background passes such as tree-state densification), and `tree_state_verification_secondary` |
 | `zinder-projector` | `wallet_primary` and `canonical_secondary` |
 | `zinder-materializer` | `canonical_secondary` (materialized-view replay) and `materialized_view_primary` |
 | `zinder-explorer` | `materialized_view_secondary` and `canonical_secondary` |
@@ -774,17 +774,24 @@ The store's `statistics_level` must be `tickers` or `full`.
 
 ### Canonical store admission
 
-Every open of an existing canonical store, by the writer or by a secondary,
-records how long each admission phase took. The `store_role` label names the
-handle: `canonical_primary` for the writer, and `canonical_secondary` or
+The canonical writer and every canonical secondary record how long each phase
+of their store admission took. The `store_role` label names the handle:
+`canonical_primary` for the writer, and `canonical_secondary` or
 `tree_state_verification_secondary` for a secondary. The phases sum to the
-admission's wall time. A failed admission records nothing, and neither does the
-cold verification of a checkpoint.
+admission's wall time.
+
+A failed admission records nothing. The writer records its admission only after
+ingest also accepts the store, including the retained history it requires.
+Other opens of the primary record nothing, such as ingest's startup tip probe,
+snapshot and archive restores, and checkpoint verification. A secondary records
+once the store admits it with the reader's requirements. A caller that later
+drops the handle for another reason keeps that sample, for example a serving
+pair whose wallet store fails to open.
 
 | Phase | Work |
 | --- | --- |
-| `open` | Opening RocksDB. The writer first checks the store through a read-only probe, then opens the primary. A secondary also catches up with the primary once. |
-| `control` | Checking the control record, mempool lifecycle, construction manifest, and activation schedule. The writer also admits the node's activation schedule and raises the reorg window. |
+| `open` | Opening RocksDB. The writer first checks the control record, construction manifest, and mempool lifecycle through a read-only probe, then opens the primary. A secondary also catches up with the primary once. |
+| `control` | Checking the control record, mempool lifecycle, and activation schedule of the opened store. A secondary also checks the construction manifest here. The writer also reads its mempool event head, admits the node's activation schedule, raises the reorg window, and checks the retained history that ingest requires. |
 | `settled_segments` | Reading the settled segment index and admitting its files. For the writer, this includes the payload scans its [verification record](../architecture/storage-backend.md#external-settled-segments-and-cache) calls for. |
 | `ready_publication` | Checking the READY publication against the stored live history, reorg archive, and projection lifecycle. |
 

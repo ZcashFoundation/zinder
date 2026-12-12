@@ -353,6 +353,9 @@ pub struct RocksDbCanonicalStore {
     pub(super) segment_cache: Arc<SettledSegmentReaderCache>,
     /// Contiguous ascending settled-segment entries cached in memory for `O(log N)` routing.
     pub(super) sealed_segments: Vec<SettledSegmentIndexEntry>,
+    /// Phase timing of this handle's admission, held until the writer accepts
+    /// the store and records it.
+    unrecorded_admission: Option<AdmissionPhaseTimer>,
 }
 
 impl RocksDbCanonicalStore {
@@ -390,6 +393,7 @@ impl RocksDbCanonicalStore {
             replay_tail,
             segment_cache,
             sealed_segments,
+            unrecorded_admission: None,
         }
     }
 
@@ -425,9 +429,9 @@ impl RocksDbCanonicalStore {
             StoredDataAdmission::Exact(expected_raw_blob_retention),
             expected_reorg_policy,
         );
-        let (store, admission) =
+        let (mut store, admission) =
             Self::open_ready_with_expectation(path, &expectation, resource_budget)?;
-        admission.record(StoreRole::CanonicalPrimary, store.sealed_segments.len());
+        store.unrecorded_admission = Some(admission);
         Ok(store)
     }
 
@@ -457,8 +461,25 @@ impl RocksDbCanonicalStore {
         store.admit_network_upgrade_schedule(observed_activations)?;
         store.raise_reorg_policy(reorg_policy)?;
         admission.mark(AdmissionPhase::Control);
-        admission.record(StoreRole::CanonicalPrimary, store.sealed_segments.len());
+        store.unrecorded_admission = Some(admission);
         Ok(store)
+    }
+
+    /// Records how long this handle's admission took, under the
+    /// `canonical_primary` store role, as the `canonical_store_admission_timed`
+    /// event and the `zinder_store_canonical_admission_phase_duration_seconds`
+    /// histogram.
+    ///
+    /// The canonical writer calls this once it accepts the store, so a store
+    /// that it refuses for its own requirements, or that a caller opens only to
+    /// inspect, records nothing. Time since the open, including the writer's
+    /// own checks, counts toward the `control` phase. Only the first call
+    /// records.
+    pub fn record_admission_timing(&mut self) {
+        if let Some(mut admission) = self.unrecorded_admission.take() {
+            admission.mark(AdmissionPhase::Control);
+            admission.record(StoreRole::CanonicalPrimary, self.sealed_segments.len());
+        }
     }
 
     /// Durably records `reorg_policy` as the effective window when it raises
@@ -667,6 +688,10 @@ impl RocksDbCanonicalStore {
         Ok((store, admission))
     }
 
+    #[allow(
+        clippy::too_many_lines,
+        reason = "primary admission times the probe, control, segments, and READY publication as one sequence"
+    )]
     fn open_ready_with_mode(
         path: &Path,
         expectation: &CanonicalStoreAdmissionExpectation,
@@ -732,8 +757,9 @@ impl RocksDbCanonicalStore {
         };
         let replay_tail =
             validate_ready_publication(ctx, &build_plan, reorg_policy, &opened_ready_evidence)?;
-        let initial_mempool_event_sequence = read_initial_mempool_event_sequence(&bounded_open.db)?;
         admission.mark(AdmissionPhase::ReadyPublication);
+        let initial_mempool_event_sequence = read_initial_mempool_event_sequence(&bounded_open.db)?;
+        admission.mark(AdmissionPhase::Control);
         let store = Self {
             bounded_open,
             build_plan,
@@ -751,6 +777,7 @@ impl RocksDbCanonicalStore {
             replay_tail,
             segment_cache,
             sealed_segments,
+            unrecorded_admission: None,
         };
         Ok((store, admission))
     }
