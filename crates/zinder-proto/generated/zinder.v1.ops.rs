@@ -624,10 +624,10 @@ pub enum ErrorReason {
     /// NOT_FOUND family.
     /// Proven absence answered by `WalletQuery.Transaction`: the transaction is
     /// in neither the canonical chain of the answering epoch nor, for a lookup
-    /// without `at_epoch_id`, the writer's live mempool at that same epoch, and
+    /// without an epoch pin, the writer's live mempool at that same epoch, and
     /// the store retains complete canonical history. ErrorInfo metadata carries
-    /// `chain_epoch_id`, `first_covered_height`, `visible_tip_height`, and
-    /// `covers_mempool`. No other failure carries this reason; every other
+    /// `chain_epoch_id`, `first_covered_height`, `visible_tip_height`,
+    /// `visible_tip_hash`, and `covers_mempool`. No other failure carries this reason; every other
     /// NOT_FOUND on that method is a failure, not an absence.
     TransactionNotFound = 51,
     /// FAILED_PRECONDITION family.
@@ -683,6 +683,12 @@ pub enum ErrorReason {
     /// transaction bodies that only pruned validators back, a pruned body stays
     /// unavailable.
     TransactionBodyUnavailable = 61,
+    /// UNAVAILABLE family.
+    /// The server's served chain view kept changing while it verified its node
+    /// before a transaction broadcast, so it refused the broadcast before
+    /// submitting the transaction. Resending it after the grpc-retry-pushback-ms
+    /// delay is safe.
+    ServedViewChanged = 62,
 }
 impl ErrorReason {
     /// String value of the enum field names used in the ProtoBuf definition.
@@ -753,6 +759,7 @@ impl ErrorReason {
             Self::ServedTipMismatch => "SERVED_TIP_MISMATCH",
             Self::BlockRangeAdmissionRefused => "BLOCK_RANGE_ADMISSION_REFUSED",
             Self::TransactionBodyUnavailable => "TRANSACTION_BODY_UNAVAILABLE",
+            Self::ServedViewChanged => "SERVED_VIEW_CHANGED",
         }
     }
     /// Creates an enum from field names used in the ProtoBuf definition.
@@ -828,6 +835,7 @@ impl ErrorReason {
             "SERVED_TIP_MISMATCH" => Some(Self::ServedTipMismatch),
             "BLOCK_RANGE_ADMISSION_REFUSED" => Some(Self::BlockRangeAdmissionRefused),
             "TRANSACTION_BODY_UNAVAILABLE" => Some(Self::TransactionBodyUnavailable),
+            "SERVED_VIEW_CHANGED" => Some(Self::ServedViewChanged),
             _ => None,
         }
     }

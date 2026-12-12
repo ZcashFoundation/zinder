@@ -690,6 +690,56 @@ fn built_wallet_passes_independent_semantic_rederivation_after_digest_readback()
     Ok(())
 }
 
+/// Each sorter's peak temporary-run bytes cover at least the final runs it
+/// left for its reader, and the build records them once as gauges.
+#[test]
+fn build_reports_and_records_each_sorters_peak_temporary_file_bytes()
+-> Result<(), Box<dyn std::error::Error>> {
+    let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+    let rendered_metrics = recorder.handle();
+    let _recorder_guard = metrics::set_default_local_recorder(&recorder);
+    let temporary = TempDir::new()?;
+    let fixture = wallet_baseline_fixture();
+    let canonical_store = build_ready_canonical_store(&temporary, &fixture)?;
+    let outcome = build_wallet_from_canonical(
+        &canonical_store,
+        temporary.path().join("wallet"),
+        RocksDbWalletBuildOptions {
+            max_secondary_sort_memory_bytes_per_sorter: 128,
+            supported_reorg_depth: 2,
+            ..RocksDbWalletBuildOptions::for_local_tests()
+        },
+    )?;
+    let report = &outcome.report;
+
+    let rendered = rendered_metrics.render();
+    let mut sorter_total = 0_u64;
+    for (sorter, evidence) in [
+        ("outpoint", report.outpoint_sort),
+        ("address_index", report.address_index_sort),
+        ("address_transaction", report.address_transaction_sort),
+    ] {
+        assert!(evidence.final_run_file_bytes > 0, "{sorter} wrote no runs");
+        assert!(
+            evidence.peak_temporary_file_bytes >= evidence.final_run_file_bytes,
+            "{sorter} peak {evidence:?} is below its final runs",
+        );
+        let gauge = format!(
+            "zinder_wallet_projection_build_peak_temporary_file_bytes{{sorter=\"{sorter}\"}} {}",
+            evidence.peak_temporary_file_bytes
+        );
+        assert!(
+            rendered.lines().any(|line| line == gauge),
+            "missing `{gauge}` in:\n{rendered}"
+        );
+        sorter_total = sorter_total
+            .checked_add(evidence.peak_temporary_file_bytes)
+            .ok_or("peak sum overflow")?;
+    }
+    assert_eq!(report.peak_temporary_file_bytes(), sorter_total);
+    Ok(())
+}
+
 #[test]
 fn closed_canonical_primary_secondary_build_matches_primary_oracle()
 -> Result<(), Box<dyn std::error::Error>> {

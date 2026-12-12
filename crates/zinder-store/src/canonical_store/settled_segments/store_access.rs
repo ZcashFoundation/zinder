@@ -526,9 +526,9 @@ pub(in crate::canonical_store) fn map_settled_segments_read_error(
             family: ArtifactFamily::CompactBlock,
             reason: error.to_string(),
         },
-        SettledSegmentsError::Supplement(_) | SettledSegmentsError::RawBlock(_) => {
-            CanonicalStoreError::from(error)
-        }
+        SettledSegmentsError::StaleVerificationRecord { .. }
+        | SettledSegmentsError::Supplement(_)
+        | SettledSegmentsError::RawBlock(_) => CanonicalStoreError::from(error),
     }
 }
 
@@ -2298,6 +2298,125 @@ mod tests {
             assert_segment_residency(&metrics.render(), [0; 3], [1; 3])?;
             Ok(())
         })
+    }
+
+    /// A settled `GetBlock` read records reader opens, read phases, and frame checks.
+    ///
+    /// A portable segment checks the payload digest on every read and the
+    /// wire fields only on a row's first read.
+    #[test]
+    fn a_settled_block_read_records_opens_phases_and_frame_checks() -> TestResult {
+        let dir = TempDir::new()?;
+        let db = open_bridge_test_db(dir.path())?;
+        let stored_all = CanonicalStoredSet::for_history(
+            RawBlobRetention::All,
+            CanonicalHistoryBounds::complete(),
+        );
+        seed_segment_and_live_tail_db(dir.path(), &db, stored_all, 4)?;
+        let entries = read_all_settled_segment_entries(&db)?;
+        let first = entries.first().ok_or("expected a settled segment")?;
+        let recorder = PrometheusBuilder::new()
+            .set_buckets_for_metric(Matcher::Suffix("_duration_seconds".to_owned()), &[1.0])?
+            .build_recorder();
+        let metrics = recorder.handle();
+        metrics::with_local_recorder(&recorder, || {
+            let cache = SettledSegmentReaderCache::new(dir.path(), 4, false)?;
+            let ctx = SegmentStoreContext {
+                db: &db,
+                segment_cache: Some(&cache),
+                sealed_segments: None,
+            };
+            for _ in 0..2 {
+                super::super::super::encoded_compact_range::encoded_compact_block_at_for_context(
+                    ctx,
+                    first.start_height,
+                    crate::settled_supplement_segment::CompactBlockSpliceSelection::FULL_BLOCK,
+                )?;
+            }
+            let rendered = metrics.render();
+            let count = |metric: &str, labels: &[&str]| {
+                rendered
+                    .lines()
+                    .filter(|line| line.starts_with(&format!("{metric}_count{{")))
+                    .find(|line| labels.iter().all(|label| line.contains(label)))
+                    .and_then(|line| line.rsplit_once(' '))
+                    .and_then(|(_, count)| count.parse::<u64>().ok())
+            };
+            for kind in ["kind=\"shielded\"", "kind=\"supplement\""] {
+                assert_eq!(
+                    count(
+                        "zinder_store_settled_segment_reader_open_duration_seconds",
+                        &[kind, "integrity=\"portable\""],
+                    ),
+                    Some(1),
+                    "one open of {kind}"
+                );
+            }
+            for phase in ["shielded_reader", "supplement_reader", "shielded_slab"] {
+                assert_eq!(
+                    count(
+                        "zinder_store_settled_unary_read_phase_duration_seconds",
+                        &[&format!("phase=\"{phase}\"")],
+                    ),
+                    Some(2),
+                    "two reads through {phase}"
+                );
+            }
+            let frame_checks = |check: &str| {
+                count(
+                    "zinder_store_settled_segment_frame_check_duration_seconds",
+                    &[&format!("check=\"{check}\""), "integrity=\"portable\""],
+                )
+            };
+            assert_eq!(frame_checks("payload_digest"), Some(2));
+            assert_eq!(frame_checks("wire"), Some(1));
+            Ok(())
+        })
+    }
+
+    /// A settled `GetBlock` records its read phases in the histograms its
+    /// reader cache bound when it was created, not ones looked up per read.
+    #[test]
+    fn settled_block_read_phases_use_the_histograms_bound_with_the_cache() -> TestResult {
+        let dir = TempDir::new()?;
+        let db = open_bridge_test_db(dir.path())?;
+        let stored_all = CanonicalStoredSet::for_history(
+            RawBlobRetention::All,
+            CanonicalHistoryBounds::complete(),
+        );
+        seed_segment_and_live_tail_db(dir.path(), &db, stored_all, 4)?;
+        let entries = read_all_settled_segment_entries(&db)?;
+        let first = entries.first().ok_or("expected a settled segment")?;
+        let bound = PrometheusBuilder::new().build_recorder();
+        let cache = metrics::with_local_recorder(&bound, || {
+            SettledSegmentReaderCache::new(dir.path(), 4, false)
+        })?;
+        let later = PrometheusBuilder::new().build_recorder();
+        metrics::with_local_recorder(&later, || {
+            super::super::super::encoded_compact_range::encoded_compact_block_at_for_context(
+                SegmentStoreContext {
+                    db: &db,
+                    segment_cache: Some(&cache),
+                    sealed_segments: None,
+                },
+                first.start_height,
+                crate::settled_supplement_segment::CompactBlockSpliceSelection::FULL_BLOCK,
+            )
+        })?;
+        let phase_count = |rendered: &str| {
+            rendered
+                .lines()
+                .find(|line| {
+                    line.starts_with(
+                        "zinder_store_settled_unary_read_phase_duration_seconds_count{phase=\"shielded_slab\"}",
+                    )
+                })
+                .and_then(|line| line.rsplit_once(' '))
+                .and_then(|(_, count)| count.parse::<u64>().ok())
+        };
+        assert_eq!(phase_count(&bound.handle().render()), Some(1));
+        assert_eq!(phase_count(&later.handle().render()), None);
+        Ok(())
     }
 
     #[test]

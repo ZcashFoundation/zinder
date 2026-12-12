@@ -14,6 +14,7 @@ use http_body::Frame;
 use http_body_util::{BodyExt as _, StreamBody};
 use hyper::body::Incoming;
 use hyper_util::rt::{TokioExecutor, TokioIo};
+use metrics_exporter_prometheus::{PrometheusBuilder, PrometheusHandle};
 use prost::Message as _;
 use tokio::{net::TcpListener, sync::mpsc, task::JoinHandle, time::MissedTickBehavior};
 use tokio_stream::{Stream, StreamExt as _, wrappers::ReceiverStream};
@@ -37,9 +38,10 @@ use tonic_reflection::pb::v1::{
 };
 use tower::ServiceExt as _;
 use zinder_runtime::{
-    ClientAddressSource, DEFAULT_GRPC_RECEIVE_SLOTS, GrpcReceiveLimits, MAX_DECODING_MESSAGE_BYTES,
-    PROXY_CLIENT_ADDRESS_HEADER, Readiness, ReadinessState, RuntimeService, SupervisedRuntime,
-    public_grpc_reflection, public_grpc_server_with,
+    ClientAddressSource, DEFAULT_GRPC_RECEIVE_SLOTS, DEFAULT_GRPC_SLOT_FREE_MESSAGE_BYTES,
+    GrpcReceiveLimits, MAX_DECODING_MESSAGE_BYTES, PROXY_CLIENT_ADDRESS_HEADER, Readiness,
+    ReadinessState, RuntimeService, SupervisedRuntime, public_grpc_reflection,
+    public_grpc_server_with,
 };
 use zinder_testkit::{ServerFrameTally, TappedConnection};
 
@@ -55,6 +57,12 @@ const SHORT_SEND_STALL_TIMEOUT: Duration = Duration::from_millis(300);
 /// Time for a request started on loopback to reach the server and claim or
 /// be refused a slot.
 const CLAIM_SETTLE: Duration = Duration::from_millis(300);
+/// Message length a stalled request declares: over the slot-free allowance,
+/// so it takes a receive slot, and within the decoding limit.
+const STALLED_MESSAGE_BYTES: u32 = 64 * 1024;
+/// What a request without a receive slot charges the slot-free budget when
+/// it arrives: tonic's default decode buffer.
+const SLOT_FREE_BASE_BYTES: usize = 8 * 1024;
 
 struct TestServer {
     address: SocketAddr,
@@ -70,6 +78,21 @@ impl TestServer {
             .connect()
             .await?)
     }
+}
+
+/// Serves the test services with `limits` and the short send stall timeout.
+async fn serve_limits(limits: GrpcReceiveLimits) -> Result<TestServer> {
+    serve_with_limits(
+        limits,
+        SHORT_SEND_STALL_TIMEOUT,
+        ClientAddressSource::Connection,
+        None,
+    )
+    .await
+}
+
+fn two_slots() -> Result<NonZeroUsize> {
+    NonZeroUsize::new(2).ok_or_else(|| eyre!("two is non-zero"))
 }
 
 /// Serves gRPC health (unary `Check`, server-streaming `Watch`) and
@@ -108,6 +131,22 @@ async fn serve_with_tls(
     client_address: ClientAddressSource,
     identity: Option<&rcgen::CertifiedKey<rcgen::KeyPair>>,
 ) -> Result<TestServer> {
+    let slots = NonZeroUsize::new(slots).ok_or_else(|| eyre!("slots must be non-zero"))?;
+    serve_with_limits(
+        GrpcReceiveLimits::new(slots, receive_timeout),
+        send_stall_timeout,
+        client_address,
+        identity,
+    )
+    .await
+}
+
+async fn serve_with_limits(
+    limits: GrpcReceiveLimits,
+    send_stall_timeout: Duration,
+    client_address: ClientAddressSource,
+    identity: Option<&rcgen::CertifiedKey<rcgen::KeyPair>>,
+) -> Result<TestServer> {
     let tls = identity
         .map(|identity| {
             let section = zinder_runtime::QueryTlsSection {
@@ -128,21 +167,16 @@ async fn serve_with_tls(
             )?)
         })
         .transpose()?;
-    let slots = NonZeroUsize::new(slots).ok_or_else(|| eyre!("slots must be non-zero"))?;
     let (health, health_server) = tonic_health::server::health_reporter();
     let reflection = public_grpc_reflection(zinder_proto::ZINDER_V1_FILE_DESCRIPTOR_SET)?;
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let address = listener.local_addr()?;
     let server = tokio::spawn(
-        public_grpc_server_with(
-            GrpcReceiveLimits::new(slots, receive_timeout),
-            send_stall_timeout,
-            client_address,
-        )
-        .with_tls(tls)
-        .add_service(health_server.max_decoding_message_size(MAX_DECODING_MESSAGE_BYTES))
-        .add_service(reflection)
-        .serve_with_incoming(listener),
+        public_grpc_server_with(limits, send_stall_timeout, client_address)
+            .with_tls(tls)
+            .add_service(health_server.max_decoding_message_size(MAX_DECODING_MESSAGE_BYTES))
+            .add_service(reflection)
+            .serve_with_incoming(listener),
     );
     let endpoint = if let Some(identity) = identity {
         let ca = tonic::transport::Certificate::from_pem(identity.cert.pem());
@@ -160,14 +194,60 @@ async fn serve_with_tls(
     })
 }
 
-/// Starts `count` `Check` calls on `channel` whose bodies never arrive, and
-/// waits until each has claimed a slot or been refused one.
+/// Starts `count` `Check` calls on `channel` whose messages never arrive
+/// after their prefix, and waits until each has claimed a slot or been
+/// refused one.
 async fn stall_checks(channel: &Channel, count: usize) -> Vec<JoinHandle<Result<(), Status>>> {
     let stalled = (0..count)
-        .map(|_| tokio::spawn(check_with_body(channel.clone(), tokio_stream::pending())))
+        .map(|_| tokio::spawn(stalled_check(channel.clone())))
         .collect();
     tokio::time::sleep(CLAIM_SETTLE).await;
     stalled
+}
+
+/// The gRPC prefix of an uncompressed message of `length` bytes.
+fn message_prefix(length: u32) -> Bytes {
+    let mut prefix = vec![0];
+    prefix.extend_from_slice(&length.to_be_bytes());
+    Bytes::from(prefix)
+}
+
+/// Sends a `Check` whose message prefix declares [`STALLED_MESSAGE_BYTES`],
+/// and then nothing more, so the call holds a receive slot.
+async fn stalled_check(channel: Channel) -> Result<(), Status> {
+    let body = tokio_stream::once(Ok::<_, Status>(Frame::data(message_prefix(
+        STALLED_MESSAGE_BYTES,
+    ))))
+    .chain(tokio_stream::pending());
+    raw_check(channel, Body::new(StreamBody::new(body))).await
+}
+
+/// Sends a `Check` whose request body is `body`, raw gRPC bytes.
+async fn raw_check(channel: Channel, body: Body) -> Result<(), Status> {
+    let request = http::Request::post(HEALTH_CHECK_PATH)
+        .header(http::header::CONTENT_TYPE, "application/grpc")
+        .header(http::header::TE, "trailers")
+        .body(body)
+        .map_err(|error| Status::internal(error.to_string()))?;
+    let response = channel
+        .oneshot(request)
+        .await
+        .map_err(|error| Status::unknown(error.to_string()))?;
+    let status = match Status::from_header_map(response.headers()) {
+        Some(status) => status,
+        None => response
+            .into_body()
+            .collect()
+            .await?
+            .trailers()
+            .and_then(Status::from_header_map)
+            .ok_or_else(|| Status::unknown("the response carried no grpc-status"))?,
+    };
+    if status.code() == Code::Ok {
+        Ok(())
+    } else {
+        Err(status)
+    }
 }
 
 async fn outcome(call: JoinHandle<Result<(), Status>>) -> Result<Option<Code>> {
@@ -201,20 +281,52 @@ async fn check(channel: &Channel) -> Result<(), Status> {
         .map(|_| ())
 }
 
-/// Opens a `Check` whose body never arrives and waits until it holds the
-/// only request slot, which shows as the next `Check` being refused.
+/// A `Check` whose message encodes to exactly `length` bytes. It names a
+/// service the server does not know, so it ends with `NOT_FOUND` once its
+/// message is received.
+async fn check_of_length(channel: &Channel, length: usize) -> Result<Result<(), Status>> {
+    let mut request = HealthCheckRequest {
+        service: "x".repeat(length),
+    };
+    while request.encoded_len() > length {
+        request.service.pop();
+    }
+    if request.encoded_len() != length {
+        bail!("no health check request encodes to {length} bytes");
+    }
+    Ok(HealthClient::new(channel.clone())
+        .check(request)
+        .await
+        .map(|_| ()))
+}
+
+/// A `Check` whose message is over the slot-free allowance, so it needs a
+/// receive slot.
+async fn large_check(channel: &Channel) -> Result<(), Status> {
+    let length = DEFAULT_GRPC_SLOT_FREE_MESSAGE_BYTES + 1;
+    match check_of_length(channel, length).await {
+        Ok(Err(status)) if status.code() == Code::NotFound => Ok(()),
+        Ok(outcome) => outcome,
+        Err(error) => Err(Status::internal(error.to_string())),
+    }
+}
+
+/// Opens a `Check` whose message never arrives after its prefix and waits
+/// until it holds the only request slot, which shows as the next large
+/// `Check` on the same connection being refused.
 async fn hold_the_request_slot(server: &TestServer) -> Result<JoinHandle<Result<(), Status>>> {
-    let stalled = tokio::spawn(check_with_body(
-        server.channel.clone(),
-        tokio_stream::pending(),
-    ));
+    let stalled = tokio::spawn(stalled_check(server.channel.clone()));
     let channel = server.channel.clone();
     wait_until(
-        "a check is refused while the stalled call holds the slot",
+        "a large check is refused while the stalled call holds the slot",
         || {
             let channel = channel.clone();
             async move {
-                check(&channel).await.err().map(|status| status.code()) == Some(Code::Unavailable)
+                large_check(&channel)
+                    .await
+                    .err()
+                    .map(|status| status.code())
+                    == Some(Code::Unavailable)
             }
         },
     )
@@ -257,7 +369,7 @@ fn list_services() -> ServerReflectionRequest {
 async fn requests_past_the_receive_slots_are_refused_until_one_returns() -> Result<()> {
     let server = serve(1, Duration::from_secs(30)).await?;
     let stalled = hold_the_request_slot(&server).await?;
-    let refusal = check(&server.channel)
+    let refusal = large_check(&server.channel)
         .await
         .err()
         .ok_or_else(|| eyre!("request exceeded receive slots without refusal"))?;
@@ -274,22 +386,34 @@ async fn requests_past_the_receive_slots_are_refused_until_one_returns() -> Resu
     let channel = server.channel.clone();
     wait_until("the cancelled call returns its slot", || {
         let channel = channel.clone();
-        async move { check(&channel).await.is_ok() }
+        async move { large_check(&channel).await.is_ok() }
     })
     .await
 }
 
 #[tokio::test]
 async fn a_request_that_does_not_arrive_in_time_is_cancelled() -> Result<()> {
+    let recorder = PrometheusBuilder::new().build_recorder();
+    let metrics = recorder.handle();
+    let _recorder = metrics::set_default_local_recorder(&recorder);
     let server = serve(1, SHORT_RECEIVE_TIMEOUT).await?;
 
-    let nothing_sent = within_wait_limit(check_with_body(
+    // A call that sends nothing takes no slot, so it blocks no other call,
+    // a large one included, before its deadline ends it.
+    let nothing_sent = tokio::spawn(check_with_body(
         server.channel.clone(),
         tokio_stream::pending(),
-    ))
-    .await?;
+    ));
+    tokio::time::sleep(CLAIM_SETTLE / 10).await;
+    check(&server.channel).await?;
+    large_check(&server.channel).await?;
+    assert_eq!(outcome(nothing_sent).await?, Some(Code::DeadlineExceeded));
+
+    // So does a call that declares a large message and sends no more of it,
+    // which holds the slot.
+    let large_stalled = within_wait_limit(stalled_check(server.channel.clone())).await?;
     assert_eq!(
-        nothing_sent.err().map(|status| status.code()),
+        large_stalled.err().map(|status| status.code()),
         Some(Code::DeadlineExceeded)
     );
 
@@ -304,7 +428,7 @@ async fn a_request_that_does_not_arrive_in_time_is_cancelled() -> Result<()> {
     );
 
     check(&server.channel).await?;
-    Ok(())
+    wait_until_receive_memory_is_returned(&metrics).await
 }
 
 #[tokio::test]
@@ -940,12 +1064,15 @@ async fn one_connection_cannot_lock_other_connections_out() -> Result<()> {
     }
     // The attacker holds every slot, so its own next request is refused.
     assert_eq!(
-        check(&attacker).await.err().map(|status| status.code()),
+        large_check(&attacker)
+            .await
+            .err()
+            .map(|status| status.code()),
         Some(Code::Unavailable)
     );
 
     // Another connection takes the attacker's oldest slot instead.
-    check(&victim).await?;
+    large_check(&victim).await?;
     let oldest = stalled.remove(0);
     assert_eq!(outcome(oldest).await?, Some(Code::Unavailable));
     if stalled.iter().any(JoinHandle::is_finished) {
@@ -974,7 +1101,7 @@ async fn connections_holding_equal_shares_are_refused_across_the_process() -> Re
     // slots, so neither may take the other's.
     for channel in [&first, &second] {
         assert_eq!(
-            check(channel).await.err().map(|status| status.code()),
+            large_check(channel).await.err().map(|status| status.code()),
             Some(Code::Unavailable)
         );
     }
@@ -984,6 +1111,341 @@ async fn connections_holding_equal_shares_are_refused_across_the_process() -> Re
         .any(JoinHandle::is_finished)
     {
         bail!("a refused request evicted a stalled call");
+    }
+    Ok(())
+}
+
+/// The `pool="request"` sample of `metric` in a Prometheus rendering, or
+/// zero when the series never recorded one.
+fn request_pool_sample(rendered: &str, metric: &str) -> Result<f64> {
+    series_sample(rendered, &format!("{metric}{{pool=\"request\"}}"))
+}
+
+/// The sample of `series` in a Prometheus rendering, or zero when the series
+/// never recorded one.
+fn series_sample(rendered: &str, series: &str) -> Result<f64> {
+    let prefix = format!("{series} ");
+    rendered
+        .lines()
+        .find_map(|line| line.strip_prefix(&prefix))
+        .map_or(Ok(0.0), |sample| Ok(sample.trim().parse::<f64>()?))
+}
+
+/// Decode memory that slot-free requests hold now.
+fn slot_free_bytes_held(rendered: &str) -> Result<f64> {
+    series_sample(rendered, "zinder_grpc_request_receive_slot_free_bytes_held")
+}
+
+/// Waits until slot-free requests hold no decode memory and the request pool
+/// holds no slot.
+async fn wait_until_receive_memory_is_returned(metrics: &PrometheusHandle) -> Result<()> {
+    wait_until(
+        "every slot-free charge and request slot is returned",
+        || {
+            let rendered = metrics.render();
+            async move {
+                slot_free_bytes_held(&rendered).is_ok_and(|held| held == 0.0)
+                    && request_pool_sample(&rendered, "zinder_grpc_request_receive_slots_held")
+                        .is_ok_and(|held| held == 0.0)
+            }
+        },
+    )
+    .await
+}
+
+/// A gRPC call on its own HTTP/2 connection whose request headers have been
+/// sent and whose body has not.
+struct OpenedCall {
+    response: h2::client::ResponseFuture,
+    request_body: h2::SendStream<Bytes>,
+    connection: JoinHandle<Result<(), h2::Error>>,
+}
+
+impl OpenedCall {
+    /// Opens a new connection and sends the headers of a call to `path`.
+    async fn open(address: SocketAddr, path: &str) -> Result<Self> {
+        let socket = tokio::net::TcpStream::connect(address).await?;
+        let (requests, connection) = h2::client::handshake(socket).await?;
+        let connection = tokio::spawn(connection);
+        let request = http::Request::post(format!("http://{address}{path}"))
+            .header("content-type", "application/grpc")
+            .header("te", "trailers")
+            .body(())?;
+        let mut ready = within_wait_limit(requests.ready()).await??;
+        let (response, request_body) = ready.send_request(request, false)?;
+        Ok(Self {
+            response,
+            request_body,
+            connection,
+        })
+    }
+
+    /// Closes the call's connection, as a client that goes away does.
+    fn abandon(self) {
+        self.connection.abort();
+    }
+
+    /// Sends `body` as more of the request, leaving it open.
+    fn send(&mut self, body: Bytes) -> Result<()> {
+        Ok(self.request_body.send_data(body, false)?)
+    }
+
+    /// Sends `body` as the rest of the request and returns the call's status.
+    ///
+    /// A call the server already ended cannot take the body, so its status
+    /// is returned without it.
+    async fn finish(mut self, body: Bytes) -> Result<Code> {
+        let sent = self.request_body.send_data(body, true);
+        let status = self.status().await?;
+        if status == Code::Ok {
+            sent?;
+        }
+        Ok(status)
+    }
+
+    /// Waits for the call to end and returns its status.
+    async fn status(self) -> Result<Code> {
+        let response = within_wait_limit(self.response).await??;
+        if let Some(status) = response.headers().get("grpc-status") {
+            return Ok(Code::from_bytes(status.as_bytes()));
+        }
+        finish_response(response.into_body()).await
+    }
+}
+
+#[tokio::test]
+async fn small_requests_whose_bodies_follow_their_headers_take_no_receive_slot() -> Result<()> {
+    let recorder = PrometheusBuilder::new().build_recorder();
+    let metrics = recorder.handle();
+    let _recorder = metrics::set_default_local_recorder(&recorder);
+    let server = serve(2, Duration::from_secs(30)).await?;
+
+    // Three clients open a call each before any of them sends its message,
+    // one more than the pool has slots.
+    let mut opened = Vec::new();
+    for _ in 0..3 {
+        opened.push(OpenedCall::open(server.address, HEALTH_CHECK_PATH).await?);
+    }
+    tokio::time::sleep(CLAIM_SETTLE).await;
+    let message = grpc_message(&HealthCheckRequest::default().encode_to_vec())?;
+    for call in opened {
+        assert_eq!(call.finish(message.clone()).await?, Code::Ok);
+    }
+
+    let rendered = metrics.render();
+    for metric in [
+        "zinder_grpc_request_receive_evictions_total",
+        "zinder_grpc_request_receive_refusals_total",
+        "zinder_grpc_request_receive_slots_held_at_admission_count",
+    ] {
+        assert_eq!(
+            request_pool_sample(&rendered, metric)?,
+            0.0,
+            "{metric}:\n{rendered}"
+        );
+    }
+    assert_eq!(slot_free_bytes_held(&rendered)?, 0.0, "{rendered}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn requests_the_slot_free_budget_cannot_cover_take_receive_slots() -> Result<()> {
+    let recorder = PrometheusBuilder::new().build_recorder();
+    let metrics = recorder.handle();
+    let _recorder = metrics::set_default_local_recorder(&recorder);
+    let limits = GrpcReceiveLimits::new(two_slots()?, Duration::from_secs(30))
+        .with_slot_free_budget_bytes(SLOT_FREE_BASE_BYTES);
+    let server = serve_limits(limits).await?;
+
+    // The budget covers the first call, and the other two take the slots.
+    let mut opened = Vec::new();
+    for _ in 0..3 {
+        opened.push(OpenedCall::open(server.address, HEALTH_CHECK_PATH).await?);
+    }
+    tokio::time::sleep(CLAIM_SETTLE).await;
+    let message = grpc_message(&HealthCheckRequest::default().encode_to_vec())?;
+    for call in opened {
+        assert_eq!(call.finish(message.clone()).await?, Code::Ok);
+    }
+
+    let rendered = metrics.render();
+    let admitted = request_pool_sample(
+        &rendered,
+        "zinder_grpc_request_receive_slots_held_at_admission_count",
+    )?;
+    assert_eq!(admitted, 2.0, "{rendered}");
+    for metric in [
+        "zinder_grpc_request_receive_evictions_total",
+        "zinder_grpc_request_receive_refusals_total",
+    ] {
+        assert_eq!(request_pool_sample(&rendered, metric)?, 0.0, "{rendered}");
+    }
+    wait_until_receive_memory_is_returned(&metrics).await
+}
+
+#[tokio::test]
+async fn stalled_small_messages_across_connections_hold_at_most_the_slot_free_budget() -> Result<()>
+{
+    let recorder = PrometheusBuilder::new().build_recorder();
+    let metrics = recorder.handle();
+    let _recorder = metrics::set_default_local_recorder(&recorder);
+    let per_call = SLOT_FREE_BASE_BYTES + DEFAULT_GRPC_SLOT_FREE_MESSAGE_BYTES;
+    let limits = GrpcReceiveLimits::new(NonZeroUsize::MIN, Duration::from_secs(30))
+        .with_slot_free_budget_bytes(2 * per_call);
+    let server = serve_limits(limits).await?;
+
+    // Each call declares the largest slot-free message and sends no more.
+    let declared = u32::try_from(DEFAULT_GRPC_SLOT_FREE_MESSAGE_BYTES)?;
+    let mut stalled = Vec::new();
+    for _ in 0..3 {
+        let mut call = OpenedCall::open(server.address, HEALTH_CHECK_PATH).await?;
+        call.send(message_prefix(declared))?;
+        stalled.push(call);
+    }
+    tokio::time::sleep(CLAIM_SETTLE).await;
+    let rendered = metrics.render();
+    assert_eq!(
+        slot_free_bytes_held(&rendered)?,
+        f64::from(u32::try_from(2 * per_call)?),
+        "{rendered}"
+    );
+    assert_eq!(
+        request_pool_sample(&rendered, "zinder_grpc_request_receive_slots_held")?,
+        1.0,
+        "{rendered}"
+    );
+
+    for call in stalled {
+        call.abandon();
+    }
+    wait_until_receive_memory_is_returned(&metrics).await
+}
+
+#[tokio::test]
+async fn a_flood_of_calls_that_send_nothing_holds_at_most_the_budget_and_the_slots() -> Result<()> {
+    const FLOOD: usize = 10;
+    const COVERED: usize = 4;
+    let recorder = PrometheusBuilder::new().build_recorder();
+    let metrics = recorder.handle();
+    let _recorder = metrics::set_default_local_recorder(&recorder);
+    let limits = GrpcReceiveLimits::new(NonZeroUsize::MIN, Duration::from_secs(30))
+        .with_slot_free_budget_bytes(COVERED * SLOT_FREE_BASE_BYTES);
+    let server = serve_limits(limits).await?;
+
+    let mut flood = Vec::new();
+    for _ in 0..FLOOD {
+        flood.push(OpenedCall::open(server.address, HEALTH_CHECK_PATH).await?);
+    }
+    tokio::time::sleep(CLAIM_SETTLE).await;
+
+    // The budget covers four calls. The rest take the one slot in turn, each
+    // from a client holding none, so each evicts the call before it.
+    let rendered = metrics.render();
+    assert_eq!(
+        slot_free_bytes_held(&rendered)?,
+        f64::from(u32::try_from(COVERED * SLOT_FREE_BASE_BYTES)?),
+        "{rendered}"
+    );
+    assert_eq!(
+        request_pool_sample(&rendered, "zinder_grpc_request_receive_slots_held")?,
+        1.0,
+        "{rendered}"
+    );
+    assert_eq!(
+        request_pool_sample(&rendered, "zinder_grpc_request_receive_evictions_total")?,
+        f64::from(u32::try_from(FLOOD - COVERED - 1)?),
+        "{rendered}"
+    );
+
+    for call in flood {
+        call.abandon();
+    }
+    wait_until_receive_memory_is_returned(&metrics).await
+}
+
+#[tokio::test]
+async fn a_message_of_the_slot_free_allowance_takes_no_slot_and_one_byte_more_takes_one()
+-> Result<()> {
+    let recorder = PrometheusBuilder::new().build_recorder();
+    let metrics = recorder.handle();
+    let _recorder = metrics::set_default_local_recorder(&recorder);
+    let server = serve(1, Duration::from_secs(30)).await?;
+    let stalled = hold_the_request_slot(&server).await?;
+
+    // The stalled call's connection holds the only slot, so a request from
+    // it that needs a slot is refused.
+    let allowance = DEFAULT_GRPC_SLOT_FREE_MESSAGE_BYTES;
+    let at_allowance = check_of_length(&server.channel, allowance).await?;
+    assert_eq!(
+        at_allowance.err().map(|status| status.code()),
+        Some(Code::NotFound)
+    );
+    let over_allowance = check_of_length(&server.channel, allowance + 1).await?;
+    assert_eq!(
+        over_allowance.err().map(|status| status.code()),
+        Some(Code::Unavailable)
+    );
+    if stalled.is_finished() {
+        bail!("the stalled call lost its slot");
+    }
+    // The stalled call returned its arrival charge when it took the slot,
+    // and the served and refused calls returned theirs when they ended.
+    let rendered = metrics.render();
+    assert_eq!(slot_free_bytes_held(&rendered)?, 0.0, "{rendered}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_message_prefix_split_across_frames_takes_a_slot_once_complete() -> Result<()> {
+    let recorder = PrometheusBuilder::new().build_recorder();
+    let metrics = recorder.handle();
+    let _recorder = metrics::set_default_local_recorder(&recorder);
+    let server = serve(1, Duration::from_secs(30)).await?;
+
+    let prefix = message_prefix(STALLED_MESSAGE_BYTES);
+    let (head, tail) = (prefix.slice(..2), prefix.slice(2..));
+    let mut split = OpenedCall::open(server.address, HEALTH_CHECK_PATH).await?;
+    split.send(head)?;
+    tokio::time::sleep(CLAIM_SETTLE).await;
+    // Half a prefix declares nothing yet, so the slot is still free.
+    large_check(&server.channel).await?;
+    split.send(tail)?;
+    tokio::time::sleep(CLAIM_SETTLE).await;
+
+    // The split call now holds the slot, and another connection's request
+    // takes it from the split call.
+    large_check(&server.channel).await?;
+    assert_eq!(split.status().await?, Code::Unavailable);
+    let rendered = metrics.render();
+    assert_eq!(
+        request_pool_sample(&rendered, "zinder_grpc_request_receive_evictions_total")?,
+        1.0,
+        "{rendered}"
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sixty_four_clients_sending_small_requests_at_once_are_all_served() -> Result<()> {
+    const CLIENTS: usize = 64;
+    let server = serve(DEFAULT_GRPC_RECEIVE_SLOTS.get(), Duration::from_secs(30)).await?;
+    let mut channels = Vec::with_capacity(CLIENTS);
+    for _ in 0..CLIENTS {
+        channels.push(server.connect().await?);
+    }
+    let start = std::sync::Arc::new(tokio::sync::Barrier::new(CLIENTS));
+    let calls = channels
+        .into_iter()
+        .map(|channel| {
+            let start = std::sync::Arc::clone(&start);
+            tokio::spawn(async move {
+                start.wait().await;
+                check(&channel).await
+            })
+        })
+        .collect::<Vec<_>>();
+    for call in calls {
+        within_wait_limit(call).await???;
     }
     Ok(())
 }
@@ -1047,11 +1509,14 @@ async fn one_client_behind_a_trusted_proxy_cannot_lock_other_clients_out() -> Re
     // attacker alone holds every slot, so only its own next request is
     // refused.
     assert_eq!(
-        check(&attacker).await.err().map(|status| status.code()),
+        large_check(&attacker)
+            .await
+            .err()
+            .map(|status| status.code()),
         Some(Code::Unavailable)
     );
 
-    check(&victim).await?;
+    large_check(&victim).await?;
     let oldest = stalled.remove(0);
     assert_eq!(outcome(oldest).await?, Some(Code::Unavailable));
     if stalled.iter().any(JoinHandle::is_finished) {
@@ -1085,7 +1550,11 @@ async fn a_supervised_wallet_listener_tells_clients_behind_a_trusted_proxy_apart
     wait_until("the attacker holds every request slot", || {
         let attacker = attacker.clone();
         async move {
-            check(&attacker).await.err().map(|status| status.code()) == Some(Code::Unavailable)
+            large_check(&attacker)
+                .await
+                .err()
+                .map(|status| status.code())
+                == Some(Code::Unavailable)
         }
     })
     .await?;
@@ -1093,7 +1562,7 @@ async fn a_supervised_wallet_listener_tells_clients_behind_a_trusted_proxy_apart
         bail!("a stalled call ended before holding a slot");
     }
 
-    check(&victim).await?;
+    large_check(&victim).await?;
     let oldest = stalled.remove(0);
     assert_eq!(outcome(oldest).await?, Some(Code::Unavailable));
     if stalled.iter().any(JoinHandle::is_finished) {
@@ -1116,7 +1585,7 @@ async fn a_listener_that_trusts_no_proxy_counts_every_proxied_client_as_one() ->
     // The header names a different client, but this listener ignores it and
     // sees one connection that already holds every slot.
     assert_eq!(
-        check(&victim).await.err().map(|status| status.code()),
+        large_check(&victim).await.err().map(|status| status.code()),
         Some(Code::Unavailable)
     );
     if stalled.iter().any(JoinHandle::is_finished) {

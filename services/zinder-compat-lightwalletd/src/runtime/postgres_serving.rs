@@ -3,15 +3,15 @@
 use std::{future::Future, pin::Pin, sync::Arc, time::Duration};
 
 use tokio::{net::TcpListener, sync::watch, task::JoinHandle, time::Instant};
-use tokio_util::sync::CancellationToken;
+use tokio_util::sync::{CancellationToken, DropGuard};
 use zinder_core::{ChainEpoch, wire::encode_zinder_native_chain_name};
 use zinder_postgres::{
     PostgresCanonicalReader as PgCanonicalReader, PostgresCanonicalSnapshot, PostgresReaderConfig,
     PostgresStoreError, PostgresWriterFenceStatus, PostgresWriterUpgradePark,
 };
 use zinder_query::{
-    ForwardedReadLimit, PostgresCanonicalReader, ServedCanonicalReader, build_postgres_pool_config,
-    build_segment_blob_store,
+    ForwardedReadConfigSection, ForwardedReadLimit, PostgresCanonicalReader, ServedCanonicalReader,
+    build_postgres_pool_config, build_segment_blob_store,
 };
 use zinder_runtime::{
     ConfigError, Readiness, ReadinessCause, ReadinessInput, ReadinessState, RuntimeService,
@@ -89,7 +89,7 @@ pub(super) async fn run_postgres_canonical(
     let poll_interval = node_poll_interval(&config);
     let node_tip_witness = NodeTipWitness::for_poll_interval(poll_interval);
 
-    let (server, tasks) = build_server_and_tasks(
+    let (server, tasks, _stop_forwarded_read_warnings) = build_server_and_tasks(
         &config,
         (&runtime, &readiness, &serving_readiness, incoming),
         (
@@ -151,7 +151,8 @@ fn build_server_and_tasks(
         Option<zinder_runtime::OpsEndpointHandle>,
         CancellationToken,
     ),
-) -> Result<(GrpcServer, SupervisedTasks), LightwalletdConfigError> {
+) -> Result<(GrpcServer, SupervisedTasks, DropGuard), LightwalletdConfigError> {
+    let forwarded_reads = ForwardedReadLimit::new(config.forwarded_reads);
     let (mempool, mempool_poller) =
         PostgresMempoolSurface::spawn(pg_reader.mempool_reader(), cancel.clone());
     let publisher_handle = spawn_postgres_refresh_task(
@@ -172,7 +173,7 @@ fn build_server_and_tasks(
         source.clone(),
         config.tree_state_replay_wait,
         config.tree_state_replay_waiters_per_slot,
-        ForwardedReadLimit::new(config.forwarded_reads),
+        forwarded_reads.clone(),
     )
     .with_max_concurrent_block_range_streams(config.max_concurrent_block_range_streams)
     .with_stale_tip_limit(config.stale_tip_limit)
@@ -191,16 +192,20 @@ fn build_server_and_tasks(
     );
     let witness_task =
         spawn_direct_node_tip_witness(source, node_tip_witness, poll_interval, cancel);
+    let server = listener::serve(runtime, adapter.into_server(), incoming, config, readiness)?;
+    let (forwarded_read_warnings, stop_forwarded_read_warnings) = forwarded_reads
+        .spawn_refusal_warnings(
+            ForwardedReadConfigSection::Compat,
+            &runtime.serving_drained(),
+        );
     let tasks = SupervisedTasks::new()
         .with_fallible("postgres-canonical publisher", publisher_handle)
         .with("postgres mempool poller", mempool_poller)
         .with("light-wallet node probe", node_probe)
+        .with("forwarded-read refusal warnings", forwarded_read_warnings)
         .with("node-tip witness", witness_task)
         .with_operations_endpoint(ops_handle);
-    Ok((
-        listener::serve(runtime, adapter.into_server(), incoming, config, readiness)?,
-        tasks,
-    ))
+    Ok((server, tasks, stop_forwarded_read_warnings))
 }
 
 fn admit_light_wallet_source(
@@ -492,6 +497,16 @@ fn pg_admission(
     within_ceiling: bool,
 ) -> ReadinessState {
     let visible_height = Some(fence.epoch.visible_tip_height.value());
+    if let Some(damage) = fence.canonical_store_damaged {
+        // Damage refuses traffic first and has no staleness allowance.
+        return ReadinessState {
+            current_height: visible_height,
+            ..ReadinessState::not_ready(ReadinessCause::canonical_store_damaged(
+                damage.height(),
+                damage.pool,
+            ))
+        };
+    }
     if fence
         .upgrade_not_decodable
         .is_some_and(|park| park.tip_unconfirmed)
@@ -1495,6 +1510,7 @@ mod tests {
             lease_expires_in_ms: -299_999,
             metadata_updated_age_ms: 301_000,
             activation_schedule: None,
+            canonical_store_damaged: None,
             upgrade_not_decodable: None,
         };
         let ceiling = Duration::from_secs(300);
@@ -1570,6 +1586,7 @@ mod tests {
             lease_expires_in_ms: 10_000,
             metadata_updated_age_ms: 0,
             activation_schedule: None,
+            canonical_store_damaged: None,
             upgrade_not_decodable: Some(zinder_postgres::PostgresWriterUpgradePark {
                 height: zinder_core::BlockHeight::new(101),
                 consensus_branch_id: zinder_core::ConsensusBranchId::new(0xFFFF_FFF0),
@@ -1610,6 +1627,62 @@ mod tests {
         assert_eq!(readiness.runtime().report().cause, ReadinessCause::Ready);
     }
 
+    /// Damage the writer recorded in the store refuses traffic, even while
+    /// the writer's lease is within its staleness allowance, and leaves when
+    /// the writer clears the record.
+    #[tokio::test]
+    async fn recorded_canonical_store_damage_refuses_traffic_until_the_writer_clears_it() {
+        let readiness = LightWalletServingReadiness::new(Readiness::default());
+        readiness
+            .dependencies()
+            .canonical_admission()
+            .publish_input(ReadinessInput::NodeSource, ReadinessCause::Ready);
+        let epoch = epoch(20, 100);
+        let damage = zinder_store::CanonicalStoreDamage {
+            site: zinder_store::CanonicalStoreDamageSite::Row(zinder_core::BlockHeight::new(42)),
+            pool: Some(zinder_core::ShieldedProtocol::Sapling),
+        };
+        let mut fence = PostgresWriterFenceStatus {
+            epoch,
+            fence: CanonicalEventFence::new(
+                epoch.id,
+                20,
+                BlockId::new(epoch.visible_tip_height, epoch.visible_tip_hash),
+                CanonicalBlockFactsSequenceDigest::from_admitted_checkpoint_parts(
+                    CanonicalBlockFactsSequenceDigestVersion::V1,
+                    100,
+                    [0; 32],
+                ),
+            ),
+            owner_id: Some("writer".to_owned()),
+            lease_term: Some(1),
+            lease_active: false,
+            lease_expires_in_ms: -1_000,
+            metadata_updated_age_ms: 0,
+            activation_schedule: None,
+            canonical_store_damaged: Some(damage),
+            upgrade_not_decodable: None,
+        };
+        let ceiling = Duration::from_secs(300);
+
+        publish_pg_readiness(&readiness, &fence, ceiling, std::future::ready(true)).await;
+        let damaged = readiness.runtime().report();
+        assert!(!damaged.is_ready);
+        assert_eq!(damaged.current_height, Some(100));
+        assert_eq!(
+            damaged.cause,
+            ReadinessCause::canonical_store_damaged(damage.height(), damage.pool)
+        );
+
+        fence.canonical_store_damaged = None;
+        fence.lease_active = true;
+        fence.lease_expires_in_ms = 10_000;
+        publish_pg_readiness(&readiness, &fence, ceiling, std::future::ready(true)).await;
+        let cleared = readiness.runtime().report();
+        assert!(cleared.is_ready);
+        assert_eq!(cleared.cause, ReadinessCause::Ready);
+    }
+
     /// A hold recorded with an unconfirmed tip refuses traffic before the
     /// mempool heartbeat probe answers, so a stalled probe cannot keep the
     /// previous admitting state in front of requests.
@@ -1635,6 +1708,7 @@ mod tests {
             lease_expires_in_ms: 10_000,
             metadata_updated_age_ms: 0,
             activation_schedule: None,
+            canonical_store_damaged: None,
             upgrade_not_decodable: None,
         };
         let ceiling = Duration::from_secs(300);

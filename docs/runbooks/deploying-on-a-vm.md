@@ -68,7 +68,7 @@ Check these core variables in `/etc/zinder/zinder.env` (never put `DEPLOY_*` var
 | `ZINDER_NODE__INDEXER_GRPC_ADDR` | Optional node indexer gRPC URL (omit or set `none` to poll mempool over JSON-RPC; empty `ZINDER_NODE__INDEXER_GRPC_ADDR=` is rejected). |
 
 - **Profiles and raw-blob retention:** `deploy/profiles/*/zinder.env` sets `ZINDER_DEPLOYMENT__PROFILE=wallet` (`raw_blob_policy = "none"`), and `deploy/docker-compose.yml` passes `ZINDER_*` settings via `env_file:`. Set `ZINDER_DEPLOYMENT__PROFILE=light-wallet` for minimal shielded-only serving, `ZINDER_DEPLOYMENT__PROFILE=explorer` to add `zinder-materializer`, `ExplorerQuery`, and `zinder-compat-cipherscan`, and add `ZINDER_STORAGE__FULL_BLOCKS=true` (`raw_blob_policy = "all"`) to retain full raw block and transaction blobs. Changing persisted retention requires rebuilding on fresh volumes.
-- **Streaming mempool & binary block fetch:** Set `ZEBRA_RPC__INDEXER_LISTEN_ADDR=0.0.0.0:8155` in Z3's `.env`, restart Z3, set `ZINDER_NODE__INDEXER_GRPC_ADDR=http://zebra:8155` in `/etc/zinder/zinder.env`, and put `ZINDER_INGEST__SOURCE=zebra-indexer-grpc` in writer-only `/etc/zinder/index.env` referenced by `DEPLOY_INDEX_ENV=/etc/zinder/index.env` in `/etc/zinder/deploy.env` (`zinder-serve` rejects writer-only ingest settings; for standalone binaries, export `ZINDER_INGEST__SOURCE=zebra-indexer-grpc` for `zinder index` / `zinder-ingest`).
+- **Streaming mempool & binary block fetch:** Set `ZEBRA_RPC__INDEXER_LISTEN_ADDR=0.0.0.0:8155` in Z3's `.env`, restart Z3, and set `ZINDER_NODE__INDEXER_GRPC_ADDR=http://zebra:8155` in `/etc/zinder/zinder.env` to stream mempool events with either `ingest.source`. To also fetch blocks over indexer gRPC on a node release that supports it ([Block fetch and mempool streaming](../reference/configuration.md#block-fetch-and-mempool-streaming)), put `ZINDER_INGEST__SOURCE=zebra-indexer-grpc` in writer-only `/etc/zinder/index.env` referenced by `DEPLOY_INDEX_ENV=/etc/zinder/index.env` in `/etc/zinder/deploy.env` (`zinder-serve` rejects writer-only ingest settings; for standalone binaries, export `ZINDER_INGEST__SOURCE=zebra-indexer-grpc` for `zinder index` / `zinder-ingest`).
 - **High-concurrency Mainnet endpoints:** On 64+ GiB hosts, size `zinder-serve`'s memory ceiling above 32 GiB (`DEPLOY_SERVE_MEMORY_LIMIT`). See the [settled-segment sizing guidance](deploying.md#step-3-size-your-host).
 - Leave `DEPLOY_VERSION` unset to build `:local` from the checkout instead of pulling the release image, or pin `ghcr.io/zcashfoundation/zinder@sha256:...` via `DEPLOY_IMAGE`.
 
@@ -151,10 +151,9 @@ Ingest `/readyz` reports `active_node.position`, and failovers log `node_endpoin
 
 When a node requires mutual TLS on its indexer gRPC port (such as Zakura off loopback), configure the node with `ZAKURA_RPC__INDEXER_LISTEN_ADDR=0.0.0.0:8230`, `ZAKURA_RPC__INDEXER_TLS__CERT_FILE`, `ZAKURA_RPC__INDEXER_TLS__KEY_FILE`, and `ZAKURA_RPC__INDEXER_TLS__CLIENT_CA_FILE` (with the server cert naming `zakura`).
 
-Put `ZINDER_INGEST__SOURCE=zebra-indexer-grpc` and inline `ZINDER_NODE__INDEXER_TLS__*` PEM/SNI settings in a dedicated writer-only `/etc/zinder/index.env` (never in shared `/etc/zinder/zinder.env`, because `zinder serve --readers-only` rejects writer-only TLS secrets) and point `DEPLOY_INDEX_ENV=/etc/zinder/index.env` in `/etc/zinder/deploy.env` so Compose loads it only into `zinder-index`:
+Put the inline `ZINDER_NODE__INDEXER_TLS__*` PEM/SNI settings in a dedicated writer-only `/etc/zinder/index.env` (never in shared `/etc/zinder/zinder.env`, because `zinder serve --readers-only` rejects writer-only TLS secrets) and point `DEPLOY_INDEX_ENV=/etc/zinder/index.env` in `/etc/zinder/deploy.env` so Compose loads it only into `zinder-index`:
 
 ```env
-ZINDER_INGEST__SOURCE=zebra-indexer-grpc
 ZINDER_NODE__INDEXER_GRPC_ADDR=https://zakura:8230
 ZINDER_NODE__INDEXER_TLS__SERVER_NAME=zakura.internal
 ZINDER_NODE__INDEXER_TLS__CA_CERT_PEM=...
@@ -168,7 +167,6 @@ If you prefer file-backed PEM paths (`*_PATH` readable by UID `10001`, reread on
 services:
   zinder-index:
     environment:
-      ZINDER_INGEST__SOURCE: zebra-indexer-grpc
       ZINDER_NODE__INDEXER_GRPC_ADDR: https://zakura:8230
       ZINDER_NODE__INDEXER_TLS__CA_CERT_PATH: /run/zinder-tls/ca.pem
       ZINDER_NODE__INDEXER_TLS__CLIENT_CERT_PATH: /run/zinder-tls/client.pem
@@ -220,13 +218,12 @@ You see `zinder_materialized_view_replay_stopped{reason}` at 1 on the materializ
 
 ## Upgrade, restart, and roll back
 
-Every release declares an `**Upgrade class:**` line at the top of its release notes. A release's class describes compatibility against the release before it. When you skip releases, read the class of every release up to and including the target. Apply the most disruptive class (`compatible < additive-schema < projection-layout < canonical-layout`). Rebuild every projection (`wallet`, `explorer`, or `materialized-view`) that any of those releases names. If any of them is `canonical-layout`, follow its canonical rebuild steps instead. The classes mean:
+Every release declares an `**Upgrade class:**` line at the top of its release notes. A release's class describes compatibility against the release before it. When you skip releases, read the notes of every release up to and including the target, and complete the upgrade steps of each one in release order: a skipped release can require a migration or a rebuild that a later release does not repeat. The [upgrade classes](../../.changes/README.md#upgrade-classes) define each class and its rollback contract.
 
-- **`compatible` and `additive-schema`:** Upgrade in place against existing stores and schemas (provided no skipped intervening release has a higher class). Roll back by redeploying the previous release against the same store and schema.
-- **`projection-layout`:** Rebuild the affected projection(s) named across the release (and any skipped intervening releases) in fresh empty paths ([Schema admission](../architecture/storage-backend.md#schema-admission)).
-- **`canonical-layout`:** Rebuild the canonical store and dependent projections in fresh empty paths ([Schema admission](../architecture/storage-backend.md#schema-admission)). If the release notes say an existing store opens in place, back it up first: the new release can write data the earlier release refuses, so rolling back needs that backup or a rebuild.
+- **`compatible`:** Upgrade in place against the existing stores. Roll back by redeploying the previous release against the same stores.
+- **Any other class:** Follow the upgrade and rollback steps in that release's notes before you start the new runtimes. They name the affected stores or projections and any command to run. Back up or keep the previous stores until the new release is serving.
 
-Single-volume `rocksdb` hosts restart every runtime at each release, whatever the class. For layout changes on `rocksdb`, keeping old and new store paths side by side for rollback is optional (~2x disk until you delete the old path); fallback rollback otherwise requires restoring a matching backup or snapshot ([Backups and Edge Snapshots](private-backups.md)) or rebuilding from empty in a clean path with the previous release.
+Releases up to v0.38.0 use the earlier classes `projection-layout` and `canonical-layout`, which mean a rebuild from scratch of the named projection or of the canonical store in fresh empty paths ([Schema admission](../architecture/storage-backend.md#schema-admission)). Single-volume `rocksdb` hosts restart every runtime at each release, whatever the class.
 
 1. Fetch tags, check out the release, and update `DEPLOY_VERSION` in `/etc/zinder/deploy.env`:
 
@@ -245,7 +242,7 @@ Single-volume `rocksdb` hosts restart every runtime at each release, whatever th
 
 3. If the checked-out unit changed, reinstall `/opt/zinder/deploy/systemd/zinder.service` and reload systemd (`sudo cp /opt/zinder/deploy/systemd/zinder.service /etc/systemd/system/zinder.service && sudo systemctl daemon-reload`), keeping any `/etc/systemd/system/zinder.service.d/` drop-in aligned with your `/etc/zinder/docker-compose.override.yml`. Then restart `sudo systemctl restart zinder` (or restart `zinder-index` then `zinder-serve` cleanly; readers stop serving 5 minutes after `zinder-index` stops).
 
-To roll back across releases on `rocksdb`, check every release you step back over. If all of them are `compatible` or `additive-schema`, redeploy the earlier release against the existing store. If any is `projection-layout` or `canonical-layout`, start the earlier release against a store path you kept, restore a matching backup or snapshot, or rebuild the affected stores from empty in clean paths.
+To roll back across releases on `rocksdb`, check every release you step back over. If all of them are `compatible`, redeploy the earlier release against the existing store. Otherwise follow the rollback steps in each release's notes, newest first, or start the earlier release against a store path you kept, restore a matching backup or snapshot, or rebuild the affected stores from empty in clean paths.
 
 ## Inspect a runtime container
 

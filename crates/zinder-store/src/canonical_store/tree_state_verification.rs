@@ -2,33 +2,39 @@
 //!
 //! A stored tree-state read serves a checkpoint row after checking only its
 //! framing, so a served row rests on the checks made when it was written and
-//! on `RocksDB` block checksums. Verification reads settled rows again and
-//! checks each one as a writer does: every frontier parses with the official
-//! codec, is its canonical encoding, and derives the root stored beside it,
-//! the row carries a frontier for exactly the pools active at its height, and
-//! its block time is the canonical block time at that height. A caller
-//! repeats bounded verifications over settled history, so a damaged row is
-//! found within one pass over it.
+//! on the storage engine's own checksums. Verification reads settled rows
+//! again and checks each one as a writer does:
+//! [`verify_stored_tree_state_checkpoint`] requires every frontier to parse
+//! with the official codec, be its canonical encoding, and derive the root
+//! stored beside it, the row to carry a frontier for exactly the pools active
+//! at its height, and its block time to be the canonical block time at that
+//! height. Each storage engine frames its rows and reads the canonical block
+//! itself, and both share that check. A caller repeats bounded verifications
+//! over settled history, so a damaged row is found within one pass over it.
 //!
-//! Verification reads through a [`RocksDbTreeStateVerifier`], a canonical
-//! secondary that bypasses the block cache for checkpoints and block headers.
-//! Each read of a data block from their table files rechecks its checksum.
-//! A checksum failure is reported as damage. If the primary has deleted a
-//! table file, the secondary retries after catching up.
+//! On `RocksDB`, verification reads through a [`RocksDbTreeStateVerifier`], a
+//! canonical secondary that bypasses the block cache for checkpoints and
+//! block headers. Each read of a data block from their table files rechecks
+//! its checksum. A checksum failure is reported as damage. If the primary has
+//! deleted a table file, the secondary retries after catching up.
 
 use std::{num::NonZeroU32, path::Path};
 
 use rust_rocksdb::{Direction, ErrorKind, IteratorMode, ReadOptions};
 use thiserror::Error;
 use zinder_core::{
-    BlockHeight, NetworkUpgradeActivations, ShieldedProtocol,
+    BlockHeight, CommitmentTreeFrontier, CommitmentTreeFrontiers, FinalNoteCommitmentRoot,
+    NetworkUpgradeActivations, ShieldedProtocol,
     wire::{ascending_height_key_scan_start, decode_height_key_ascending},
 };
+use zinder_proto::{v1::ops::CanonicalStoreDamagedDetail, wire::canonical_store_damaged_detail};
 
 use super::{
     CanonicalReorgPolicy, CanonicalSecondaryCatchupOutcome, CanonicalStoreError,
     CanonicalStoreReadyEvidence, RocksDbCanonicalSecondary,
-    block_load::{decode_tree_state_checkpoint, encode_block_position},
+    block_load::{
+        CanonicalFamilyValueDecodeError, decode_stored_tree_state_checkpoint, encode_block_position,
+    },
     frontier_presence_mismatch,
     publication::column_family,
     reader::{CanonicalServingRead, decode_block_header},
@@ -394,14 +400,121 @@ fn verify_row(
     height: BlockHeight,
     encoded: &[u8],
 ) -> Result<Option<TreeStateCheckpointMismatch>, CanonicalStoreError> {
+    let (block_time_seconds, frontiers) = match decode_stored_tree_state_checkpoint(encoded) {
+        Ok(decoded) => decoded,
+        Err(error) => {
+            return Ok(Some(TreeStateCheckpointMismatch {
+                height,
+                kind: TreeStateCheckpointMismatchKind::Row,
+                pool: error.protocol(),
+                reason: error.to_string(),
+            }));
+        }
+    };
+    verify_stored_tree_state_checkpoint(
+        StoredTreeStateCheckpoint {
+            height,
+            block_time_seconds,
+            frontiers,
+        },
+        network_upgrade_activations,
+        || canonical_block_at(store, height),
+    )
+}
+
+/// Reads the canonical block a row at `height` must match: the history
+/// predecessor, which has no retained header, or the canonical header.
+///
+/// Every other settled height has a header, so a header that is missing,
+/// sits in a block that fails its checksum, or does not decode fails the
+/// row as well, instead of stopping verification at it.
+fn canonical_block_at(
+    store: &impl CanonicalServingRead,
+    height: BlockHeight,
+) -> Result<CanonicalCheckpointBlock, CanonicalStoreError> {
+    let history_predecessor = store.serving_build_plan().history_predecessor();
+    if height == history_predecessor.block_id.height {
+        return Ok(CanonicalCheckpointBlock::BlockTime(i64::from(
+            history_predecessor.block_time_seconds,
+        )));
+    }
+    let encoded = match read_checksummed(store, BLOCK_HEADER_COLUMN_FAMILY, height)? {
+        ChecksummedRead::Stored(encoded) => encoded,
+        ChecksummedRead::Absent => {
+            return Ok(CanonicalCheckpointBlock::Unusable(
+                "no canonical block header is stored at the checkpoint's height".to_owned(),
+            ));
+        }
+        ChecksummedRead::Corrupt(source) => {
+            return Ok(CanonicalCheckpointBlock::Unusable(format!(
+                "the stored block_header block holding the checkpoint's height is corrupt: {source}"
+            )));
+        }
+    };
+    Ok(match decode_block_header(height, &encoded) {
+        Ok(header) => CanonicalCheckpointBlock::BlockTime(header.block_time),
+        Err(error) => CanonicalCheckpointBlock::Unusable(format!(
+            "the canonical block header at the checkpoint's height does not decode: {error}"
+        )),
+    })
+}
+
+/// One stored tree-state checkpoint row as its storage engine framed it.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct StoredTreeStateCheckpoint {
+    /// Height the row is stored at.
+    pub height: BlockHeight,
+    /// Block time the row records, in Unix seconds.
+    pub block_time_seconds: u32,
+    /// The Sapling, Orchard, and Ironwood frontiers the row stores, in that
+    /// order, each `None` when the row stores none for that pool.
+    pub frontiers: [Option<StoredCheckpointFrontier>; 3],
+}
+
+/// One frontier a stored checkpoint row holds, not yet validated.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct StoredCheckpointFrontier {
+    /// Root stored beside the frontier, in Zebra RPC display order.
+    pub final_root: FinalNoteCommitmentRoot,
+    /// Stored `finalState` bytes.
+    pub final_state: Vec<u8>,
+}
+
+/// The canonical block a stored checkpoint row must match, as its storage
+/// engine read it.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum CanonicalCheckpointBlock {
+    /// The canonical block time at the row's height, in Unix seconds.
+    BlockTime(i64),
+    /// The canonical block cannot vouch for the row, for this reason: its
+    /// header is missing, damaged, or names another block than the row.
+    Unusable(String),
+}
+
+/// Checks one stored checkpoint row as a writer checks the checkpoint it
+/// stores.
+///
+/// Every frontier must parse with the official codec, be its canonical
+/// encoding, and derive the root stored beside it. The row must carry a
+/// frontier for exactly the pools `network_upgrade_activations` activates at
+/// or below its height, and the block time of the canonical block at its
+/// height, which `canonical_block` reads only once every other check passes.
+/// Returns the first check that fails, or the error `canonical_block`
+/// returns.
+pub fn verify_stored_tree_state_checkpoint<Error>(
+    row: StoredTreeStateCheckpoint,
+    network_upgrade_activations: &NetworkUpgradeActivations,
+    canonical_block: impl FnOnce() -> Result<CanonicalCheckpointBlock, Error>,
+) -> Result<Option<TreeStateCheckpointMismatch>, Error> {
+    let height = row.height;
     let mismatch = |pool, reason| TreeStateCheckpointMismatch {
         height,
         kind: TreeStateCheckpointMismatchKind::Row,
         pool,
         reason,
     };
-    let (block_time_seconds, frontiers) = match decode_tree_state_checkpoint(encoded) {
-        Ok(decoded) => decoded,
+    let frontiers = match validated_frontiers(row.frontiers) {
+        Ok(frontiers) => frontiers,
         Err(error) => return Ok(Some(mismatch(error.protocol(), error.to_string()))),
     };
     if let Some(presence) =
@@ -412,52 +525,113 @@ fn verify_row(
             format!("the checkpoint {}", presence.describe()),
         )));
     }
-    Ok(block_time_failure(store, height, block_time_seconds)?.map(|reason| mismatch(None, reason)))
-}
-
-/// Returns why `block_time_seconds`, the block time of the row at `height`,
-/// fails to be the canonical block time there: the history predecessor's,
-/// which has no retained header, or the canonical header's.
-///
-/// Every other settled height has a header, so a header that is missing,
-/// sits in a block that fails its checksum, or does not decode fails the
-/// row as well, instead of stopping verification at it.
-fn block_time_failure(
-    store: &impl CanonicalServingRead,
-    height: BlockHeight,
-    block_time_seconds: u32,
-) -> Result<Option<String>, CanonicalStoreError> {
-    let history_predecessor = store.serving_build_plan().history_predecessor();
-    let canonical_block_time = if height == history_predecessor.block_id.height {
-        i64::from(history_predecessor.block_time_seconds)
-    } else {
-        let encoded = match read_checksummed(store, BLOCK_HEADER_COLUMN_FAMILY, height)? {
-            ChecksummedRead::Stored(encoded) => encoded,
-            ChecksummedRead::Absent => {
-                return Ok(Some(
-                    "no canonical block header is stored at the checkpoint's height".to_owned(),
-                ));
-            }
-            ChecksummedRead::Corrupt(source) => {
-                return Ok(Some(format!(
-                    "the stored block_header block holding the checkpoint's height is corrupt: {source}"
-                )));
-            }
-        };
-        match decode_block_header(height, &encoded) {
-            Ok(header) => header.block_time,
-            Err(error) => {
-                return Ok(Some(format!(
-                    "the canonical block header at the checkpoint's height does not decode: {error}"
-                )));
-            }
-        }
+    let canonical_block_time = match canonical_block()? {
+        CanonicalCheckpointBlock::BlockTime(block_time) => block_time,
+        CanonicalCheckpointBlock::Unusable(reason) => return Ok(Some(mismatch(None, reason))),
     };
+    let block_time_seconds = row.block_time_seconds;
     Ok((canonical_block_time != i64::from(block_time_seconds)).then(|| {
-        format!(
-            "the checkpoint block time {block_time_seconds} differs from the canonical block time {canonical_block_time}"
+        mismatch(
+            None,
+            format!(
+                "the checkpoint block time {block_time_seconds} differs from the canonical block time {canonical_block_time}"
+            ),
         )
     }))
+}
+
+/// Validates each stored frontier for the pool whose position holds it.
+fn validated_frontiers(
+    [sapling, orchard, ironwood]: [Option<StoredCheckpointFrontier>; 3],
+) -> Result<CommitmentTreeFrontiers, CanonicalFamilyValueDecodeError> {
+    let validate = |protocol, stored: Option<StoredCheckpointFrontier>| {
+        stored
+            .map(|stored| {
+                CommitmentTreeFrontier::from_canonical_final_state(
+                    protocol,
+                    stored.final_root,
+                    stored.final_state,
+                )
+                .map_err(|source| {
+                    CanonicalFamilyValueDecodeError::InvalidFrontier { protocol, source }
+                })
+            })
+            .transpose()
+    };
+    CommitmentTreeFrontiers::from_validated_parts(
+        validate(ShieldedProtocol::Sapling, sapling)?,
+        validate(ShieldedProtocol::Orchard, orchard)?,
+        validate(ShieldedProtocol::Ironwood, ironwood)?,
+    )
+    .map_err(|source| CanonicalFamilyValueDecodeError::MisplacedFrontier { source })
+}
+
+/// Damage the tree-state verification pass found in a canonical store.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct CanonicalStoreDamage {
+    /// Where the damage is.
+    pub site: CanonicalStoreDamageSite,
+    /// Pool whose frontier failed, or `None` when the row failed outside any
+    /// one pool.
+    pub pool: Option<ShieldedProtocol>,
+}
+
+/// Where the verification pass found damage.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CanonicalStoreDamageSite {
+    /// The checkpoint row stored at this height failed verification. The
+    /// damage clears only once a row stored at this height passes.
+    Row(BlockHeight),
+    /// An entry the pass could not read as a row, such as a key that is not
+    /// a height or a block that fails its checksum, lies at or above this
+    /// height.
+    AtOrAbove(BlockHeight),
+    /// The pass cannot read the record of its last verification, so it
+    /// cannot tell where damage it found before it restarted is. The damage
+    /// clears only once a full cycle passes.
+    Unknown,
+}
+
+impl CanonicalStoreDamage {
+    /// Damage behind a verification record that cannot be read.
+    pub const UNKNOWN: Self = Self {
+        site: CanonicalStoreDamageSite::Unknown,
+        pool: None,
+    };
+
+    /// Returns the height the damage is reported at, or `None` when it is
+    /// unknown.
+    #[must_use]
+    pub const fn height(self) -> Option<BlockHeight> {
+        match self.site {
+            CanonicalStoreDamageSite::Row(height) | CanonicalStoreDamageSite::AtOrAbove(height) => {
+                Some(height)
+            }
+            CanonicalStoreDamageSite::Unknown => None,
+        }
+    }
+
+    /// Returns the detail a reader refuses traffic with for this damage.
+    #[must_use]
+    pub fn detail(self) -> CanonicalStoreDamagedDetail {
+        canonical_store_damaged_detail(self.height(), self.pool)
+    }
+}
+
+impl From<&TreeStateCheckpointMismatch> for CanonicalStoreDamage {
+    fn from(mismatch: &TreeStateCheckpointMismatch) -> Self {
+        Self {
+            site: match mismatch.kind {
+                TreeStateCheckpointMismatchKind::Row => {
+                    CanonicalStoreDamageSite::Row(mismatch.height)
+                }
+                TreeStateCheckpointMismatchKind::UnreadableEntry => {
+                    CanonicalStoreDamageSite::AtOrAbove(mismatch.height)
+                }
+            },
+            pool: mismatch.pool,
+        }
+    }
 }
 
 /// What a read of the value stored at one height found, with the checksum of

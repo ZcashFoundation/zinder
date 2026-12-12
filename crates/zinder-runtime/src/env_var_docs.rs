@@ -800,9 +800,10 @@ const OPS_CONTROL_STORAGE_DOCS: &[EnvVarDoc] = &[
         used_by: &["zinder-query", "zinder-compat-lightwalletd"],
         requirement: Requirement::Optional,
         sensitive: false,
-        description: "Maximum startup RocksDB secondary catchup duration before a reader starts \
-                      with the opened secondary and lets /readyz report replica lag. Defaults to \
-                      30000.",
+        description: "Longest one startup convergence round runs. A wallet-serving reader that \
+                      has not published its first serving pair, or a light-wallet reader that \
+                      has not published its first generation, starts another round and waits \
+                      without listening. Defaults to 30000.",
     },
     EnvVarDoc {
         name: "ZINDER_STORAGE__SECONDARY_CATCHUP_INTERVAL_MS",
@@ -811,8 +812,10 @@ const OPS_CONTROL_STORAGE_DOCS: &[EnvVarDoc] = &[
         requirement: Requirement::Optional,
         sensitive: false,
         description: "Cadence of RocksDB secondary catchup or PostgreSQL lightwalletd tip refresh \
-                      ticks in milliseconds. Defaults to 1000 for RocksDB and 250 for PostgreSQL. \
-                      Must be greater than zero.",
+                      ticks in milliseconds. A RocksDB `zinder-compat-lightwalletd` reader also \
+                      catches up as soon as ingest control announces a commit, so for it the tick \
+                      is the fallback. Defaults to 1000 for RocksDB and 250 for PostgreSQL. Must \
+                      be greater than zero.",
     },
     EnvVarDoc {
         name: "ZINDER_STORAGE__SECONDARY_REPLICA_LAG_THRESHOLD_CHAIN_EPOCHS",
@@ -1313,7 +1316,8 @@ const QUERY_COMPAT_DOCS: &[EnvVarDoc] = &[
         sensitive: false,
         description: "Light-wallet UTXO requests that may wait for a response slot. A request that \
                       finds every waiting place taken fails at once with `UNAVAILABLE`. Accepts 0 \
-                      to 2048 and defaults to 1024.",
+                      to 2048 and defaults to 1024, a waiting place for each request when 512 \
+                      wallets each open two UTXO requests at once.",
     },
     EnvVarDoc {
         name: "ZINDER_COMPAT__FORWARDED_HISTORY_STREAM_MAX_CONCURRENT",
@@ -1332,7 +1336,8 @@ const QUERY_COMPAT_DOCS: &[EnvVarDoc] = &[
         sensitive: false,
         description: "Light-wallet address-history requests that may wait for a stream slot. A \
                       request that finds every waiting place taken fails at once with \
-                      `UNAVAILABLE`. Accepts 0 to 2048 and defaults to 128.",
+                      `UNAVAILABLE`. Accepts 0 to 2048 and defaults to 1024, a waiting place for \
+                      each request when 512 wallets each open two history streams at once.",
     },
     EnvVarDoc {
         name: "ZINDER_COMPAT__STALE_TIP_LIMIT_MS",
@@ -1635,8 +1640,12 @@ const TAIL_DOCS: &[EnvVarDoc] = &[
         used_by: &["zinder-projector"],
         requirement: Requirement::Optional,
         sensitive: false,
-        description: "Temporary spill-file ceiling for each wallet builder sorter. Defaults to \
-                      206158430208.",
+        description: "Temporary spill-file ceiling for each wallet builder sorter. A build stops \
+                      when one sorter's files would exceed it. The sorters write to `<wallet \
+                      path>.projection-load-staging` beside the wallet store, several at a time, \
+                      so the setting does not bound total disk use; [Mainnet \
+                      disk](../runbooks/deploying.md#mainnet-disk) gives the measured peak. \
+                      Defaults to 206158430208 (192 GiB).",
     },
     EnvVarDoc {
         name: "ZINDER_PROJECTOR__BUILD__SST_TARGET_LOGICAL_BYTES",

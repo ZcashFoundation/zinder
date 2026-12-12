@@ -76,6 +76,7 @@ async fn assert_reads_match_the_node(
         .transparent_address_balances(TransparentAddressBalancesRequest {
             addresses: vec![lookup(address)],
             at_epoch_id: None,
+            at_visible_tip: None,
         })
         .await
         .map_err(|status| eyre!("{address}: balance refused: {status:?}"))?
@@ -114,6 +115,7 @@ async fn unspent_outputs(
             address: Some(lookup(address)),
             start_height: 0,
             at_epoch_id: None,
+            at_visible_tip: None,
         })
         .await
         .map_err(|status| eyre!("{address}: unspent outputs refused: {status:?}"))?

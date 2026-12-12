@@ -1,7 +1,0 @@
-kind: changed
-body: Reduced per-RPC readiness overhead, coalesced settled range boundary reads, batched multi-root partial subtree-root pages, and deduplicated transparent lock hashing during wallet projection transitions.
-time: 2026-12-10T11:06:12.69702975Z
-custom:
-    Bump: patch
-    PR: "1066"
-    Upgrade: compatible

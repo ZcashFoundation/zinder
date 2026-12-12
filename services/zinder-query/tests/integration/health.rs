@@ -65,7 +65,7 @@ async fn native_listener_health_follows_readyz_through_readiness_and_shutdown() 
         ServingStatus::NotServing
     );
     let refused = wallet_client
-        .visible_tip_block(wallet::VisibleTipBlockRequest { at_epoch_id: None })
+        .visible_tip_block(wallet::VisibleTipBlockRequest::default())
         .await;
     let refusal = refused
         .err()
@@ -96,7 +96,7 @@ async fn native_listener_health_follows_readyz_through_readiness_and_shutdown() 
     assert_eq!(probe.check(WALLET_SERVICE).await?, ServingStatus::Serving);
     assert_eq!(next_watch_status(&mut watch).await?, ServingStatus::Serving);
     wallet_client
-        .visible_tip_block(wallet::VisibleTipBlockRequest { at_epoch_id: None })
+        .visible_tip_block(wallet::VisibleTipBlockRequest::default())
         .await?;
 
     serving_readiness.publish_shutting_down();
@@ -161,7 +161,7 @@ async fn supervisor_grpc_healthcheck_preserves_the_proxy_fallback_counter() -> R
     let after_check = missing_proxy_header_count(ops).await?;
     let mut wallet = WalletQueryClient::connect(format!("http://{addr}")).await?;
     wallet
-        .visible_tip_block(wallet::VisibleTipBlockRequest { at_epoch_id: None })
+        .visible_tip_block(wallet::VisibleTipBlockRequest::default())
         .await?;
     let after_wallet = missing_proxy_header_count(ops).await?;
     assert_eq!(

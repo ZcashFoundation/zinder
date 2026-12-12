@@ -3,7 +3,7 @@
 use std::{
     collections::HashSet,
     net::SocketAddr,
-    num::{NonZeroU32, NonZeroUsize},
+    num::NonZeroU32,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -26,8 +26,8 @@ use zinder_query::{
     WalletServingReadPair,
 };
 use zinder_runtime::{
-    ClientAddressSource, DEFAULT_GRPC_RECEIVE_TIMEOUT, DEFAULT_GRPC_SEND_STALL_TIMEOUT,
-    GrpcReceiveLimits, WalletRpcMetricsLayer, public_grpc_server_with,
+    ClientAddressSource, DEFAULT_GRPC_SEND_STALL_TIMEOUT, GrpcReceiveLimits, WalletRpcMetricsLayer,
+    public_grpc_server_with,
 };
 use zinder_store::RawBlobRetention;
 use zinder_testkit::{
@@ -227,12 +227,10 @@ impl TwoWorkerServer {
                     .send(listener.local_addr()?)
                     .map_err(|_| eyre!("addr receiver dropped"))?;
                 let max_streams = NonZeroU32::new(200).ok_or_else(|| eyre!("zero max streams"))?;
-                let receive_slots =
-                    NonZeroUsize::new(256).ok_or_else(|| eyre!("zero receive slots"))?;
                 let adapter = LightwalletdGrpcAdapter::new(query)
                     .with_max_concurrent_block_range_streams(max_streams);
                 let router = public_grpc_server_with(
-                    GrpcReceiveLimits::new(receive_slots, DEFAULT_GRPC_RECEIVE_TIMEOUT),
+                    GrpcReceiveLimits::default(),
                     DEFAULT_GRPC_SEND_STALL_TIMEOUT,
                     ClientAddressSource::Connection,
                 )

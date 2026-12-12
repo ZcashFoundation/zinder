@@ -43,7 +43,7 @@ Point a browser SDK such as WebZjs at the same HTTPS URL native light wallets us
 Build new wallets, SDKs, and server-side services on `WalletQuery` (or the typed `zinder-client` Rust crate) rather than `CompactTxStreamer`:
 
 1. Call `ServerInfo` on connect to confirm `network`, `contract_revision`, and required [capabilities](reference/capabilities.md).
-2. Capture a chain snapshot (`snapshot()` / `at_epoch_id`) so block reads, tree states, and transparent queries agree on one chain epoch.
+2. Capture a chain snapshot (`snapshot()` / `at_visible_tip`) so block reads, tree states, and transparent queries agree on one chain epoch.
 3. Branch on `google.rpc.ErrorInfo` reasons (or `IndexerError::retry_policy()` in Rust) instead of message text.
 
 Beyond ascending block ranges, `WalletQuery` scans blocks newest first or by pool, streams only nullifiers, answers batches of transparent addresses, and returns the node's recommended fee ([Wallet data plane](architecture/wallet-data-plane.md#methods)).

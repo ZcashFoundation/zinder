@@ -27,7 +27,9 @@ Only ingest contacts a node during startup. The projector, `zinder-query`, and `
 
 ### Startup order
 
-Ingest runs first as the sole canonical writer (`zinder-ingest` -> `zinder-projector` -> `zinder-query` and `zinder-compat-lightwalletd`). A reader started behind a parked projector cannot publish its first serving pair and fails before listening; see [Initial sync](../runbooks/initial-sync.md#restarts-during-the-first-sync).
+Ingest runs first as the sole canonical writer (`zinder-ingest` -> `zinder-projector` -> `zinder-query` and `zinder-compat-lightwalletd`). The projector starts once the writer's control port accepts connections. Wallet-serving readers start once the wallet store is READY, not once the projector is ready. The supervisor checks the wallet store once a second and treats a store it cannot read yet as not READY. A restart finds the store READY at once, so each reader's cold admission overlaps the writer's store reopen and the projector's catch-up. A first build holds the readers until the projector publishes the store. On the `explorer` preset, only the Explorer waits for the `zinder-query` listener, so `zinder-compat-lightwalletd` starts alongside `zinder-query`.
+
+A reader that starts behind the writer or the projector keeps converging until it publishes its first serving pair, and only then binds its listeners. It also waits for a writer that has not answered yet. A writer restarted with a larger reorg window raises the store's window at the end of its reopen and answers writer status only afterwards. Until the writer first answers, the projector and the readers therefore retry a store whose window is still smaller than theirs, and the projector logs `projector_waiting_for_reorg_window_raise`. That refusal is final once the writer has answered, and every other admission refusal, such as a different network or schema, is final at once. Behind a parked projector, a reader stays running without listening and logs `wallet_serving_pair_publisher_bootstrap_waiting`. A light-wallet reader applies the same rules to its first canonical generation and logs `light_wallet_serving_bootstrap_waiting` while it waits. A termination signal stops a waiting reader. A divergent fence, a schema mismatch, or a store that is not READY still stops the reader before it listens.
 
 ### Shutdown
 
@@ -61,9 +63,9 @@ Each runtime therefore watches its tasks next to its gRPC server. When one exits
 
 | Runtime | Watched tasks |
 | --- | --- |
-| `zinder-query` | Serving-pair publisher, node-readiness probe, ingest-control readiness probe, and operational endpoint |
-| `zinder-compat-lightwalletd`, wallet serving | Serving-pair publisher, node-readiness probe, ingest-control readiness probe, tip-change publisher, node-tip witness, and operational endpoint |
-| `zinder-compat-lightwalletd`, light-wallet serving | Canonical publisher, forwarding-node readiness probe, ingest-control readiness probe, tip-change publisher, node-tip witness, and operational endpoint |
+| `zinder-query` | Serving-pair publisher, node-readiness probe, forwarded-read refusal warnings, ingest-control readiness probe, and operational endpoint |
+| `zinder-compat-lightwalletd`, wallet serving | Serving-pair publisher, node-readiness probe, forwarded-read refusal warnings, ingest-control readiness probe, tip-change publisher, node-tip witness, and operational endpoint |
+| `zinder-compat-lightwalletd`, light-wallet serving | Canonical publisher, forwarding-node readiness probe, forwarded-read refusal warnings, ingest-control readiness probe, tip-change publisher, node-tip witness, and operational endpoint |
 | `zinder-explorer` | Materialized-view catch-up when a view store is open, upstream-observation probe when a node is configured, and operational endpoint when enabled |
 
 The light-wallet probe can report a failed dependency while the publisher continues serving local data. See [During a node outage](../reference/readiness.md#during-a-node-outage).
@@ -96,7 +98,7 @@ and any additional authentication.
 
 Zinder refuses plaintext binds to `0.0.0.0`, `::`, or a public address unless you set `security.allow_public_bind = true`. Loopback, private addresses, and public gRPC listeners configured with built-in TLS are exempt. A public plaintext bind logs a warning and relies on protection from your proxy and network.
 
-Zinder's request receive pools, listed in [Configuration](../reference/configuration.md#listener-and-request-limits), each allow 32 requests across the process. The HTTP/2 concurrent-stream cap applies per connection. Configure proxy connection and request rate limits using [Exposing over TLS](../runbooks/exposing-over-tls.md#add-access-control-and-rate-limits), with shared Tor, NAT, and onion source addresses in mind.
+Zinder's request receive pools, listed in [Configuration](../reference/configuration.md#listener-and-request-limits), each allow 32 requests across the process. Unary and server-streaming requests whose message is 16 KiB or smaller take no slot while a 32 MiB process-wide decode budget covers them. The HTTP/2 concurrent-stream cap applies per connection. Configure proxy connection and request rate limits using [Exposing over TLS](../runbooks/exposing-over-tls.md#add-access-control-and-rate-limits), with shared Tor, NAT, and onion source addresses in mind.
 
 Bearer tokens are read from files. Configuration output, such as `--print-config`, shows redaction markers in place of secrets, and errors name only the field or the path. A TOML syntax error names the line and column, never the line's text. Log events that carry a node URL replace its user information, query, and fragment with `[REDACTED]`.
 

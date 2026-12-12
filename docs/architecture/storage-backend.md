@@ -224,6 +224,26 @@ linkage across pinned segments (boundary block checks and, when both
 which reads and decodes every `ZSTSUP01` chunk to cross-check raw-block
 digests).
 
+The RocksDB canonical primary records the SHA-256 of each pinned index entry
+and each file's inode, length, and modification time in
+`segments-verification-record.json` in the store root. On reopen, a changed
+pin or file stamp forces a full scan of that stride. Matching strides can
+skip the payload scan and the `ZSTSUP01`/`ZSBLKB01` range cross-check.
+All other checks still run. The stamp omits device ID and inode change time
+so block-level restores and ownership changes can reuse the record.
+
+Each reopen also scans the oldest 1/32 of the recorded strides, rounded up.
+Damage that preserves the inode, length, and modification time can escape
+detection until that stride's next scan, within 32 successful reopens.
+Served reads verify payloads independently against the authenticated index
+or through kernel `fs-verity`. Cold checkpoint admission and certification
+ignore the record and always stream the payloads.
+
+A missing, unreadable, foreign, or inconsistent record forces a full scan.
+If replacement fails, the primary removes the stale record so the next
+admission scans every stride. Admission fails if removal fails or the
+primary cannot sync the directory after invalidation.
+
 ### Canonical read path
 
 Construction and every transition verify each block's compact block and
@@ -274,6 +294,15 @@ reads to `MultiGet` lookups into compacted-away SSTs); checkpoint-at-or-before
 lookups on `tree_state_checkpoint` still use a reverse RocksDB `iterator_cf` and
 can therefore also trigger secondary invalidation, which reader-pair replacement
 handles cleanly as recorded in [ADR-0015](../adrs/0015-wallet-runtime-composition.md).
+
+Three [settled-segment reader metrics](../reference/metrics.md#settled-segment-readers)
+show where a settled read spends its time. The reader-open histogram, with the
+cache hit and miss counters, gives the cost of a reader cache miss. The
+single-block phase histogram splits a settled `GetBlock` into getting its
+readers, reading its shielded slab, and splicing its supplement. The
+frame-check histogram splits per-block verification into payload hashing and
+wire validation, labelled by whether `fs-verity`, in-process page digests, or
+PostgreSQL resident pages authenticate the segment.
 
 A transaction byte lookup by ID reads the `72`-byte `transaction_location` row
 once through the active handle (seeing one immutable chain view). When
@@ -427,6 +456,13 @@ catches both up, then checks that they share the network and reorg window,
 that the wallet was built from this canonical store, and that both have reached
 the same canonical chain event. Only then do new requests switch to the pair. A
 request keeps the pair it started on until it finishes.
+
+A reader tries to publish every `storage.secondary_catchup_interval_ms`.
+`zinder-compat-lightwalletd`, in both serving modes, also tries as soon as its
+`IngestControl.VisibleChainEvents` subscription receives a newer chain event,
+and the interval remains its fallback. The event only starts the catch-up; the
+same checks admit the new view
+([ADR-0003](../adrs/0003-epoch-bound-reads-and-storage-roles.md) decision 4).
 
 The reader rotates through four generation slots. The current pair holds one.
 The others hold the next candidate, replaced pairs, or pairs still in use by

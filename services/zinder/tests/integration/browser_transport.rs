@@ -344,6 +344,7 @@ async fn wallet_browser_calls(listener: &NativeListener, http: &Client) -> Resul
                         start_height: 1,
                         end_height: 2,
                         at_epoch_id: None,
+                        at_visible_tip: None,
                         pool_types: Vec::new(),
                     },
                 ),
@@ -393,7 +394,7 @@ async fn spawn_control(
         let requests = async {
             while let Some(command) = commands.recv().await {
                 if let CanonicalControlCommand::WriterStatus { reply } = command {
-                    let _ = reply.send(Ok(status.clone()));
+                    let _ = reply.seal().send(Ok(status.clone()));
                 }
             }
         };

@@ -13,7 +13,7 @@ use zinder_segments::RawBlockTransactionSlice;
 use zinder_store::{
     ArtifactFamily, CanonicalActivationSchedule, ChainEpochCommitted, ChainEvent,
     ChainEventCursorAnchor, ChainEventEnvelope, ChainEventLocator, ChainEventStreamFamily,
-    ChainRangeReverted, RawBlobRetention, StreamCursorTokenV1,
+    ChainRangeReverted, RawBlobRetention, StoredCheckpointFrontier, StreamCursorTokenV1,
 };
 
 use crate::PostgresStoreError;
@@ -316,6 +316,27 @@ pub(crate) fn decode_frontiers_bytes(
     cursor.finish("frontiers")?;
     CommitmentTreeFrontiers::from_validated_parts(sapling, orchard, ironwood)
         .map_err(|err| PostgresStoreError::corrupt(family, err.to_string()))
+}
+
+/// Decodes the framing of stored `frontiers_bytes`, keeping each present
+/// frontier's stored root and `finalState` bytes unvalidated, in Sapling,
+/// Orchard, and Ironwood order.
+pub(crate) fn decode_stored_checkpoint_frontiers(
+    bytes: &[u8],
+) -> Result<[Option<StoredCheckpointFrontier>; 3], PostgresStoreError> {
+    let family = ArtifactFamily::TreeState;
+    let mut cursor = ByteCursor::new(bytes, family);
+    let mut frontier = || {
+        read_optional_frontier(&mut cursor, family).map(|stored| {
+            stored.map(|(final_root, final_state)| StoredCheckpointFrontier {
+                final_root,
+                final_state,
+            })
+        })
+    };
+    let frontiers = [frontier()?, frontier()?, frontier()?];
+    cursor.finish("frontiers")?;
+    Ok(frontiers)
 }
 
 pub(crate) fn decode_served_tree_state(
