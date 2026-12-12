@@ -481,21 +481,26 @@ async fn wait_for_postgres_store_ready(
 async fn wait_for_postgres_probe(
     pool_config: &zinder_postgres::PostgresPoolConfig,
     network: zinder_core::Network,
-    require_ready: bool,
+    readers_only: bool,
     ops: Option<&SharedOpsState>,
     cancel: &CancellationToken,
 ) -> Result<(), SupervisorError> {
+    let role = if readers_only {
+        zinder_postgres::PostgresRuntimeRole::Reader
+    } else {
+        zinder_postgres::PostgresRuntimeRole::Writer
+    };
     loop {
         let probe = tokio::select! {
             biased;
             () = cancel.cancelled() => return Ok(()),
             probe = async {
-                zinder_postgres::check_runtime_role(pool_config.clone()).await?;
+                zinder_postgres::check_runtime_role(pool_config.clone(), role).await?;
                 zinder_postgres::probe_ready_store(pool_config, network).await
             } => probe,
         };
         let admitted = match probe {
-            Ok(ready) => Ok(ready || !require_ready),
+            Ok(ready) => Ok(ready || !readers_only),
             Err(error)
                 if error.is_fatal_for_reader()
                     || matches!(error, zinder_postgres::PostgresStoreError::Header(_)) =>
