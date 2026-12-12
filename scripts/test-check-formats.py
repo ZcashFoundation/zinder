@@ -124,6 +124,22 @@ class FormatChanges(unittest.TestCase):
         self.declare_rebuild("wallet", '"projection-rebuild" # rebuild required')
         self.check()
 
+    def test_a_renamed_fragment_can_declare_the_rebuild(self):
+        root = self.formats["FIXTURES"]
+        shutil.copytree(root / "v1", root / "v2")
+        self.write_lock({"wallet": 2})
+        self.declare_rebuild("an earlier change", "compatible")
+        self.base = subprocess.check_output(["git", "write-tree"], text=True).strip()
+        renamed = Path(".changes/unreleased/changed-124.yaml")
+        subprocess.run(["git", "mv", ".changes/unreleased/changed-123.yaml", renamed], check=True)
+        renamed.write_text(
+            renamed.read_text()
+            .replace("Upgrade: compatible", "Upgrade: projection-rebuild")
+            .replace("an earlier change", "the wallet")
+        )
+        subprocess.run(["git", "add", renamed], check=True)
+        self.check()
+
     def test_consumer_bump_requires_only_its_own_named_rebuild(self):
         updated = self.formats["FIXTURES"] / "v2/view-block_summary.json"
         updated.parent.mkdir()

@@ -79,7 +79,7 @@ def fingerprint(store, version):
 @cache
 def projection_rebuilds(base):
     paths = git(
-        "diff", "--name-only", "-z", "--diff-filter=AM", base, "--", ".changes/unreleased/*.yaml"
+        "diff", "--name-only", "-z", "--diff-filter=ACMR", base, "--", ".changes/unreleased/*.yaml"
     )
     if not paths:
         return []
