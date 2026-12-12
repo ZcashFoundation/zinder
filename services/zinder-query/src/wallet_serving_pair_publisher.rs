@@ -1675,8 +1675,8 @@ impl WalletServingPairPublisher {
     /// refusal retries only until the writer first answers writer status:
     /// the writer revises store control, such as raising the reorg window,
     /// before it serves status, so a refusal that outlasts an answer is
-    /// final. Readers also wait for a migration or a projector rebuilding
-    /// the wallet. Every other failure ends bootstrap closed.
+    /// final. Readers wait for migrations and wallet rebuilds, then repeat
+    /// admission if a generation changes. Every other failure ends bootstrap closed.
     async fn publish_first_pair(&mut self) -> Result<(), WalletServingPairError> {
         let mut waiting_on = None;
         loop {
@@ -1873,7 +1873,7 @@ impl WalletServingPairPublisher {
             &mut self.generations[generation].state,
             SecondaryGenerationState::Vacant,
         );
-        let SecondaryGenerationState::Candidate { candidate } = state else {
+        let SecondaryGenerationState::Candidate { mut candidate } = state else {
             return Err(WalletServingPairError::CandidateUnavailable { generation });
         };
         let admitted_stored_set = self.admitted_stored_set;
@@ -1886,6 +1886,8 @@ impl WalletServingPairPublisher {
             if let Some(expected) = admitted_stored_set {
                 candidate.canonical.require_stored_set(expected)?;
             }
+            // Equal writer fences do not distinguish a migration from its source.
+            candidate.canonical.check_generation()?;
             let readers = PublishedReaders::new(*candidate);
             let canonical =
                 RocksDbCanonicalReader::new(Arc::clone(&readers.canonical)).map_err(|error| {
@@ -4453,6 +4455,7 @@ mod tests {
                 last_outcome: WalletServingConvergence::SchemaOrFenceMismatch,
             },
             WalletServingPairError::PairSlotUnavailable,
+            WalletServingPairError::Canonical(CanonicalStoreError::GenerationChanged),
             WalletServingPairError::CandidateUnavailable { generation: 0 },
             WalletServingPairError::PairPublication(crate::QueryError::canonical_read(
                 crate::StorageReadError::AdmissionRefused {
@@ -4677,6 +4680,49 @@ mod tests {
             "unexpected bootstrap outcome: {:?}",
             outcome.map(drop)
         );
+        primaries.shutdown().await
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pair_bootstrap_reopens_after_a_canonical_cutover_before_first_publication()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut primaries = AdvancingPrimaries::start().await?;
+        let config = primaries.pair_config()?;
+        let root = &config.canonical_primary_path;
+        let sibling = root.with_extension("generation-0000000000000001");
+        let primary = primaries
+            .canonical_primary
+            .as_mut()
+            .ok_or("missing writer")?;
+        let fence = primary.event_fence();
+        primary.create_owner_checkpoint_physical(&sibling)?;
+        primaries.close_canonical_primary()?;
+        let pointer = root.with_extension("active");
+        let staged = root.with_extension("pending");
+        std::fs::write(&staged, br#"{"current":1,"retained":[0],"migration":null}"#)?;
+
+        // A failed writer RPC leaves the admitted candidate in slot zero.
+        primaries.control.set_available(false);
+        let readiness = zinder_runtime::Readiness::default();
+        let bootstrap = primaries.spawn_single_attempt_bootstrap(readiness.clone(), config);
+        wait_for_readiness_cause(&readiness, |cause| {
+            matches!(
+                cause,
+                zinder_runtime::ReadinessCause::WriterStatusUnavailable
+            )
+        })
+        .await?;
+        std::fs::rename(staged, pointer)?;
+        assert!(!readiness.report().is_ready);
+        primaries.control.set_available(true);
+        let (_publisher, slot) =
+            tokio::time::timeout(Duration::from_secs(10), bootstrap).await???;
+        assert!(readiness.report().is_ready);
+        assert!(matches!(
+            std::fs::File::open(sibling)?.try_lock(),
+            Err(std::fs::TryLockError::WouldBlock)
+        ));
+        assert_eq!(slot.capture().canonical_fence(), fence);
         primaries.shutdown().await
     }
 
