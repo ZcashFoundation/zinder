@@ -6,7 +6,7 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
-use eyre::{Result, ensure, eyre};
+use eyre::{Result, WrapErr as _, ensure, eyre};
 use rust_rocksdb::{DB, IteratorMode, Options};
 use sha2::{Digest, Sha256};
 use zinder_core::{
@@ -174,6 +174,11 @@ fn writing() -> bool {
     std::env::var("ZINDER_TEST_WRITE_FORMATS").as_deref() == Ok("1")
 }
 
+/// Reads a checkpoint file at its original version without consulting the current writer.
+pub fn read_fixture(version: u16, file: &str) -> Result<Vec<u8>> {
+    fs::read(fixtures(version).join(file)).wrap_err_with(|| format!("reading v{version}/{file}"))
+}
+
 /// Checks the compiled version and exact writer output against the locked vector.
 /// Returns the fixture bytes so the reader exercises the checked-in representation.
 pub fn vector(store: &str, version: u16, file: &str, encoded: &[u8]) -> Result<Vec<u8>> {
@@ -183,11 +188,12 @@ pub fn vector(store: &str, version: u16, file: &str, encoded: &[u8]) -> Result<V
         "{store}: version differs from formats.lock, register a migration or declare a rebuild"
     );
     let path = fixtures(version).join(file);
-    if writing() {
+    // PostgreSQL dumps and blobs are the migration source, like the RocksDB checkpoints.
+    if writing() && (store != "postgres" || !path.try_exists()?) {
         fs::create_dir_all(fixtures(version))?;
         fs::write(&path, encoded)?;
     }
-    let golden = fs::read(&path)?;
+    let golden = read_fixture(version, file)?;
     ensure!(
         encoded == golden,
         "{store}: {file} changed, bump the format version and add a migration or declare a rebuild"

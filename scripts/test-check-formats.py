@@ -72,6 +72,19 @@ class FormatChanges(unittest.TestCase):
         blob.unlink()
         self.check("postgres: DDL or golden fixture differs")
 
+    def test_postgres_upgrade_preserves_the_original_checkpoint(self):
+        baseline = self.entries["postgres"]["files"]
+        self.capture(2)
+        self.write_lock({"postgres": 2})
+        self.check()
+        for path in map(Path, baseline):
+            with self.subTest(path=path):
+                original = path.read_bytes()
+                path.write_bytes(b"rewritten")
+                self.write_lock({"postgres": 2})
+                self.check(f"postgres: preserve {path}")
+                path.write_bytes(original)
+
     def test_digest_changes_require_a_version_even_after_repinning(self):
         self.check()
         for store in self.entries:
