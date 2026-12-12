@@ -220,6 +220,27 @@ You see `zinder_materialized_view_replay_stopped{reason}` at 1 on the materializ
 
 ## Upgrade, restart, and roll back
 
+Stop the old writers and readers before switching images. Keep a backup and
+allow space beside the store for changed column families. The Compose unit
+waits for `state-init` and then `zinder-migrate` to complete successfully
+before it launches the writer. With a native binary, run the target
+release's commands against the writer's data directory while it is offline.
+
+```bash
+zinder migrate status --json --data-dir /var/lib/zinder
+zinder migrate plan --data-dir /var/lib/zinder
+zinder migrate apply --data-dir /var/lib/zinder
+zinder migrate verify --data-dir /var/lib/zinder
+```
+
+Skip verification until first publication on a fresh installation. If
+interrupted, rerun `apply` or use `abort` before publication. After
+publication, keep the active pointer and its sibling directories together.
+For rollback across a raised compatibility floor, restore the pre-upgrade
+backup with the matching binary. Run `prune` offline only after accepting
+the new generation. [Migration commands](../reference/configuration.md#storage-migrations)
+describe each operation.
+
 Every release declares an `**Upgrade class:**` line at the top of its release notes. A release's class describes compatibility against the release before it. When you skip releases, read the notes of every release up to and including the target, and complete the upgrade steps of each one in release order: a skipped release can require a migration or a rebuild that a later release does not repeat. The [upgrade classes](../../.changes/README.md#upgrade-classes) define each class and its rollback contract.
 
 - **`compatible`:** Upgrade in place against the existing stores. Roll back by redeploying the previous release against the same stores.

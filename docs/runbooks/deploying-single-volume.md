@@ -95,6 +95,15 @@ Indexer TLS variables follow the same prefix (for example, `ZINDER_NODE_FALLBACK
 
 Never expose `9067`, `9102`, `9068`, `9070`, or `9108` directly to the public internet without TLS, limits, and auth in front ([Before you expose it](deploying.md#before-you-expose-it)).
 
+## Migrate the volume
+
+Stop the existing deployment and take a backup. With the new image and the
+same volume mounted at `/var/lib/zinder`, run `migrate apply` before `serve`.
+Use a one-off job that has exclusive volume access. A fresh volume needs no
+preparation by the writer. For a failed migration, inspect `migrate status
+--json` and rerun `migrate apply` or [abort before cutover](deploying-on-a-vm.md#upgrade-restart-and-roll-back).
+Pre-1.0 stores require a fresh volume.
+
 ## Deploy on Railway
 
 1. Create a service from `ghcr.io/zcashfoundation/zinder:vX.Y.Z` (or a custom Dockerfile target `--target zinder`).
@@ -108,6 +117,10 @@ Clients reach `<service>.railway.internal:9067` and `:9102` over Railway private
 <a id="kubernetes-statefulset"></a>
 
 ## Deploy on Kubernetes (`StatefulSet`)
+
+Pin both example image references to the same published digest. The
+`zinder-migrate` init container runs `migrate apply` on the pod's data
+volume. Check its logs if the pod stays in initialization.
 
 [deploy/kubernetes/statefulset.yaml](../../deploy/kubernetes/statefulset.yaml) packages the single-volume `zinder serve` pattern as a single-replica Kubernetes `StatefulSet` (`replicas: 1`) with a `zinder-config` `ConfigMap` and one headless `Service`. Create the `zinder-node-cookie` `Secret` before you apply it. The pod mounts it at `/var/run/auth`, so it needs a `.cookie` key that holds your node's cookie. The manifest also sets:
 

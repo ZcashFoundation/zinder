@@ -1422,3 +1422,30 @@ fn postgres_migration_credentials_are_isolated_from_runtime_roles() -> eyre::Res
     }
     Ok(())
 }
+
+#[test]
+fn migrate_leaves_a_fresh_rocksdb_directory_to_the_writer() -> eyre::Result<()> {
+    let dir = TempDir::new()?;
+    for action in ["plan", "apply", "apply", "abort", "prune", "status"] {
+        let mut cmd = zinder_command(&["migrate", action, "--data-dir"]);
+        cmd.arg(dir.path());
+        if action == "status" {
+            cmd.arg("--json");
+        }
+        let output = cmd.output()?;
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        if action == "status" {
+            let status: serde_json::Value = serde_json::from_slice(&output.stdout)?;
+            assert_eq!(status["status"], "empty");
+            assert_eq!(status["engine"], "rocksdb");
+            assert_eq!(status["target_version"], 1);
+            assert!(status["schema_version"].is_null());
+        }
+    }
+    assert!(std::fs::read_dir(dir.path())?.next().is_none());
+    Ok(())
+}

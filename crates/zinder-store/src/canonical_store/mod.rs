@@ -25,6 +25,7 @@ mod live_tail_cache;
 mod mempool_lifecycle;
 #[cfg(test)]
 mod mempool_lifecycle_tests;
+pub(crate) mod migration;
 #[cfg(test)]
 mod note_commitment_trees_tests;
 mod publication;

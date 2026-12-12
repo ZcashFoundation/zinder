@@ -1,0 +1,101 @@
+//! Durable selection of a sibling store. Generation zero is the original directory.
+
+use std::{
+    fs::{self, File},
+    io::{self, Write},
+    path::{Path, PathBuf},
+};
+
+use serde::{Deserialize, Serialize};
+use tempfile::NamedTempFile;
+
+#[derive(Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ActiveSet {
+    pub(crate) current: u64,
+    pub(crate) retained: Vec<u64>,
+    pub(crate) migration: Option<Migration>,
+}
+
+#[derive(Clone, Copy, Deserialize, Eq, PartialEq, Serialize)]
+pub(crate) struct Migration {
+    pub(crate) target: u64,
+    pub(crate) version: u16,
+    pub(crate) phase: Phase,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Phase {
+    Prepare,
+    Transform,
+    Verify,
+}
+
+fn sibling(root: &Path, suffix: &str) -> io::Result<PathBuf> {
+    let mut name = root
+        .file_name()
+        .ok_or_else(|| io::Error::other("store has no directory name"))?
+        .to_owned();
+    name.push(suffix);
+    Ok(root.with_file_name(name))
+}
+
+pub(crate) fn path(root: &Path, id: u64) -> io::Result<PathBuf> {
+    if id == 0 {
+        return Ok(root.to_owned());
+    }
+    sibling(root, &format!(".generation-{id:016x}"))
+}
+
+pub(crate) fn new_id(root: &Path) -> io::Result<u64> {
+    let id = getrandom::u64().map_err(io::Error::other)?;
+    if id == 0 || path(root, id)?.try_exists()? {
+        return Err(io::Error::other("generation path already exists"));
+    }
+    Ok(id)
+}
+
+impl ActiveSet {
+    pub(crate) fn read(root: &Path) -> io::Result<Self> {
+        let pointer = sibling(root, ".active")?;
+        let bytes = match fs::read(&pointer) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Self::default()),
+            Err(error) => return Err(error),
+        };
+        let set: Self = serde_json::from_slice(&bytes)?;
+        if set.retained.contains(&set.current)
+            || set.migration.is_some_and(|job| {
+                job.target == 0 || job.target == set.current || set.retained.contains(&job.target)
+            })
+            || !path(root, set.current)?.join("CURRENT").is_file()
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid active store generation",
+            ));
+        }
+        Ok(set)
+    }
+
+    pub(crate) fn persist(&self, root: &Path) -> io::Result<()> {
+        let pointer = sibling(root, ".active")?;
+        let parent = pointer
+            .parent()
+            .filter(|dir| !dir.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let mut file = NamedTempFile::new_in(parent)?;
+        file.write_all(&serde_json::to_vec(self)?)?;
+        file.as_file().sync_all()?;
+        file.persist(&pointer)?;
+        File::open(parent)?.sync_all()
+    }
+
+    pub(crate) fn publish(mut self, root: &Path, id: u64) -> io::Result<()> {
+        self.retained.push(self.current);
+        self.current = id;
+        self.migration = None;
+        self.persist(root)
+    }
+}

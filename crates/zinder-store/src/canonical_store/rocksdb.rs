@@ -667,7 +667,7 @@ impl RocksDbCanonicalStore {
         mode: PrimarySegmentOpenMode,
     ) -> Result<Self, CanonicalStoreError> {
         validate_resource_budget(resource_budget)?;
-        let store_path = canonical_store_path(path)?;
+        let store_path = canonical_store_path(&Self::active_path(path)?)?;
         let (admitted_database_identity, admitted_control, admitted_manifest_details) =
             admit_existing_store(&store_path, expectation, resource_budget)?;
         let (CanonicalStoreBuildState::Ready(_), Some(manifest_details)) =
@@ -959,7 +959,7 @@ impl RocksDbCanonicalStore {
     pub fn read_construction_manifest_binding(
         path: impl AsRef<Path>,
     ) -> Result<super::CanonicalConstructionManifestBinding, CanonicalStoreError> {
-        read_construction_manifest_binding(path.as_ref())
+        read_construction_manifest_binding(&Self::active_path(path.as_ref())?)
     }
 
     /// Reads what a canonical writer checks node endpoints against before it
@@ -970,7 +970,8 @@ impl RocksDbCanonicalStore {
     pub fn read_ready_summary(
         path: impl AsRef<Path>,
     ) -> Result<Option<CanonicalReadyStoreSummary>, CanonicalStoreError> {
-        let path = path.as_ref();
+        let selected = Self::active_path(path.as_ref())?;
+        let path = selected.as_path();
         let exists = path.try_exists().map_err(|error| {
             CanonicalStoreError::admission(path, format!("store path check failed: {error}"))
         })?;
@@ -1430,7 +1431,7 @@ pub(super) fn admit_existing_store(
     admit_open_store(path, &opened.db, expectation)
 }
 
-fn open_canonical_admission_probe(
+pub(super) fn open_canonical_admission_probe(
     path: &Path,
     resource_budget: RocksDbResourceBudget,
 ) -> Result<BoundedRocksDbOpen, CanonicalStoreError> {

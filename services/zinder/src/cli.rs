@@ -61,6 +61,9 @@ pub struct MigrateArgs {
     /// TOML configuration file loaded before environment variables.
     #[arg(long = "config", global = true)]
     pub config_path: Option<PathBuf>,
+    /// Base data directory, as for index and serve.
+    #[arg(long, global = true)]
+    pub data_dir: Option<PathBuf>,
     /// Operation to perform.
     #[command(subcommand)]
     pub action: MigrationAction,

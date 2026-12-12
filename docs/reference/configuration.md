@@ -31,6 +31,19 @@ Run `zinder migrate <action> [--config FILE]` with the same storage settings
 as the writer. It needs no node connection. The command exits nonzero on
 refusal. It never converts a pre-1.0 store.
 
+RocksDB uses the writer's logical `storage.path` or the canonical path under
+`--data-dir` or `storage.data_dir`. Keep the logical path unchanged after
+cutover. Stop writers and readers before applying a change.
+
+| Action | RocksDB behavior |
+| --- | --- |
+| `status` | Report the active schema, target, and retained generation count. Add `--json` for a support bundle including the pending phase. |
+| `plan` | Inspect the upgrade path without writing. The baseline ships with no conversion steps. |
+| `apply` | Build or resume a sibling, verify it, and switch generations. An absent store stays absent for the writer to create. A current store needs no changes. |
+| `verify` | Reopen the selected store read-only and check READY evidence, the manifest, and settled segments. |
+| `abort` | Discard an unfinished sibling. After publication, the new generation stays selected. |
+| `prune` | Check the selected store and remove retained canonical generations. This ends local rollback. |
+
 | Action | PostgreSQL behavior |
 | --- | --- |
 | `status` | Report the installed version or an empty schema. Add `--json` for a support bundle with `engine`, `status`, `schema_version` (null when empty), and `target_version`. |

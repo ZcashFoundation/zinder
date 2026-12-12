@@ -291,3 +291,22 @@ fn ready_and_checkpoint_admission_refuse_a_tampered_segment_of_every_format() ->
     }
     Ok(())
 }
+
+#[cfg(unix)]
+#[test]
+fn migration_links_sealed_segments_and_preserves_rollback() -> TestResult {
+    use crate::{RocksDbMigration, canonical_store::migration::test_migration};
+    use std::os::unix::fs::MetadataExt as _;
+    let temp = TempDir::new()?;
+    let root = temp.path().join("canonical");
+    drop(published_sealed_store(&root)?);
+    test_migration(&root, RocksDbMigration::Apply)?;
+    let target = RocksDbCanonicalStore::active_path(&root)?;
+    for (kind, _) in SEGMENT_FORMATS {
+        assert_eq!(
+            sealed_segment_file(&root, kind)?.metadata()?.ino(),
+            sealed_segment_file(&target, kind)?.metadata()?.ino()
+        );
+    }
+    Ok(())
+}

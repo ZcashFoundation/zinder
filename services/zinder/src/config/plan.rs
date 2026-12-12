@@ -366,7 +366,10 @@ fn derive_wiring(
     })
 }
 
-fn resolve_canonical_primary(storage: &StorageSection, data_dir: Option<&Path>) -> PathBuf {
+pub(crate) fn resolve_canonical_primary(
+    storage: &StorageSection,
+    data_dir: Option<&Path>,
+) -> PathBuf {
     storage.path.clone().unwrap_or_else(|| {
         let root = data_dir.unwrap_or_else(|| Path::new(DEFAULT_DATA_DIR));
         derive_canonical_path(root)

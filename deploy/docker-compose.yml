@@ -59,6 +59,31 @@ services:
         volume:
           nocopy: true
 
+  zinder-migrate:
+    <<: *zinder-image
+    mem_limit: ${DEPLOY_INDEX_MEMORY_LIMIT:-20g}
+    ulimits:
+      nofile:
+        soft: ${DEPLOY_NOFILE_SOFT_LIMIT:-65536}
+        hard: ${DEPLOY_NOFILE_HARD_LIMIT:-65536}
+    restart: "no"
+    depends_on:
+      state-init:
+        condition: service_completed_successfully
+    networks: [node]
+    volumes:
+      - data:/var/lib/zinder
+    command: ["migrate", "apply"]
+    env_file:
+      - path: ${DEPLOY_ZINDER_ENV:?set DEPLOY_ZINDER_ENV to your Zinder runtime env file}
+        required: true
+      - path: ${DEPLOY_INDEX_ENV-./profiles/empty-index.env}
+        required: true
+      - path: ${DEPLOY_MIGRATE_ENV-./profiles/empty-index.env}
+        required: true
+    environment:
+      ZINDER_STORAGE__DATA_DIR: /var/lib/zinder
+
   zinder-index:
     <<: *zinder-image
     mem_limit: ${DEPLOY_INDEX_MEMORY_LIMIT:-20g}
@@ -68,7 +93,7 @@ services:
         hard: ${DEPLOY_NOFILE_HARD_LIMIT:-65536}
     restart: on-failure
     depends_on:
-      state-init:
+      zinder-migrate:
         condition: service_completed_successfully
     networks:
       node:

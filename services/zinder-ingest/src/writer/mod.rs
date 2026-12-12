@@ -301,7 +301,7 @@ where
 pub fn read_ready_store_summary(
     storage_path: &std::path::Path,
 ) -> Result<Option<CanonicalReadyStoreSummary>, CanonicalWriterError> {
-    if path_exists(storage_path)? {
+    if path_exists(&RocksDbCanonicalStore::active_path(storage_path)?)? {
         return Ok(RocksDbCanonicalStore::read_ready_summary(storage_path)?);
     }
     let staging_path = construction_staging_path(storage_path);
@@ -366,7 +366,7 @@ fn open_existing_store(
     network_upgrade_activations: &NetworkUpgradeActivations,
     config: &CanonicalWriterConfig,
 ) -> Result<Option<RocksDbCanonicalStore>, CanonicalWriterError> {
-    if !path_exists(&config.storage_path)? {
+    if !path_exists(&RocksDbCanonicalStore::active_path(&config.storage_path)?)? {
         return Ok(None);
     }
     let store = RocksDbCanonicalStore::open_ready_with_network_upgrade_schedule(

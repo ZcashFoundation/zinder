@@ -211,7 +211,8 @@ impl RocksDbCanonicalSecondary {
         resources
             .validate()
             .map_err(|reason| CanonicalStoreError::InvalidResourceBudget { reason })?;
-        let primary_path = canonical_store_path(primary_path)?;
+        let primary_path =
+            canonical_store_path(&super::RocksDbCanonicalStore::active_path(primary_path)?)?;
         if secondary_path == primary_path {
             return Err(CanonicalStoreError::admission(
                 &primary_path,

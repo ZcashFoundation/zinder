@@ -13,8 +13,13 @@ pub(super) async fn run(args: MigrateArgs) -> Result<(), String> {
         .load()
         .map_err(|error| error.to_string())?;
     let engine = config.storage.engine.unwrap_or_default();
-    if engine != StorageEngine::Postgres {
-        return Err("select storage.engine=postgres to migrate a PostgreSQL schema".to_owned());
+    if engine == StorageEngine::Rocksdb {
+        let data_dir = zinder_runtime::validate_optional_data_dir(
+            args.data_dir.or_else(|| config.storage.data_dir.clone()),
+        )
+        .map_err(|error| error.to_string())?;
+        let root = crate::config::resolve_canonical_primary(&config.storage, data_dir.as_deref());
+        return migrate_rocksdb(root, args.action).await;
     }
     let settings = resolve_postgres_migration_storage(&config.storage.postgres)
         .map_err(|error| error.to_string())?;
@@ -61,6 +66,45 @@ pub(super) async fn run(args: MigrateArgs) -> Result<(), String> {
                 println!("Empty PostgreSQL schema. Run zinder migrate apply");
             }
         }
+    }
+    Ok(())
+}
+
+#[allow(clippy::print_stdout, reason = "migration reports are CLI output")]
+async fn migrate_rocksdb(root: std::path::PathBuf, action: MigrationAction) -> Result<(), String> {
+    use zinder_store::{RocksDbCanonicalStore, RocksDbMigration};
+
+    let operation = match action {
+        MigrationAction::Status { .. } | MigrationAction::Plan => RocksDbMigration::Status,
+        MigrationAction::Apply => RocksDbMigration::Apply,
+        MigrationAction::Abort => RocksDbMigration::Abort,
+        MigrationAction::Verify => RocksDbMigration::Verify,
+        MigrationAction::Prune => RocksDbMigration::Prune,
+    };
+    let report =
+        tokio::task::spawn_blocking(move || RocksDbCanonicalStore::migrate(&root, operation))
+            .await
+            .map_err(|error| error.to_string())?
+            .map_err(|error| error.to_string())?;
+    if matches!(action, MigrationAction::Status { json: true }) {
+        let mut status = serde_json::to_value(report).map_err(|error| error.to_string())?;
+        status["engine"] = StorageEngine::Rocksdb.as_str().into();
+        println!("{status}");
+    } else if let Some(version) = report.schema_version {
+        println!(
+            "RocksDB schema {version}, target {}, {}, {} retained generation(s)",
+            report.target_version, report.status, report.retained_generations
+        );
+        if matches!(action, MigrationAction::Plan) && version < report.target_version {
+            println!(
+                "Stop the writer and run zinder migrate apply to build and verify a sibling generation"
+            );
+        }
+    } else {
+        println!(
+            "Empty RocksDB store. The writer will create schema {}",
+            report.target_version
+        );
     }
     Ok(())
 }

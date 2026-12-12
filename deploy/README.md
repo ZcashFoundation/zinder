@@ -2,6 +2,15 @@
 
 Zinder ships as a single non-root distroless OCI image (`ghcr.io/zcashfoundation/zinder`, `USER 10001:10001`) built from [Dockerfile](Dockerfile) (`--target zinder`) and configured purely through CLI flags and `ZINDER_*` environment variables (no TOML config files are baked into the image or mounted by Compose).
 
+## Migrate before starting a writer
+
+Compose runs `zinder migrate apply` after volume initialization. The
+Kubernetes StatefulSet uses an init container, and the native RocksDB
+index unit uses `ExecStartPre`. Stop existing writers before upgrading.
+For PostgreSQL, point `DEPLOY_MIGRATE_ENV` at a private file containing
+`ZINDER_STORAGE__POSTGRES__MIGRATE_URL`. Keep this URL out of the index and
+reader environment files. See [migration commands](../docs/reference/configuration.md#storage-migrations).
+
 ## Presets and modes
 
 Pass `--preset <preset>` (`light-wallet`, `wallet` default, or `explorer`) or set `ZINDER_DEPLOYMENT__PROFILE`:

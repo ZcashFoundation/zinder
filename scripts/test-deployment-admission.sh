@@ -102,6 +102,9 @@ personal_compose_env=(
   docker compose --env-file /dev/null -f "$personal_compose" config --format json \
   | jq -e '
     .services.zinder.command == ["serve"]
+    and .services.zinder.depends_on["zinder-migrate"].condition == "service_completed_successfully"
+    and .services["zinder-migrate"].command == ["migrate", "apply", "--data-dir", "/var/lib/zinder"]
+    and .services["zinder-migrate"].image == .services.zinder.image
     and .services.zinder.environment.ZINDER_DEPLOYMENT__PROFILE == "light-wallet"
     and .services.zinder.environment.ZINDER_COMPAT__LISTEN_ADDR == "[::]:9067"
     and .services.zinder.environment.ZINDER_OPS__LISTEN_ADDR == "[::]:9108"
@@ -532,6 +535,13 @@ jq 'del(.services["zinder-prometheus"].networks.observability.aliases)' \
 expect_rejected \
   "a Compose contract omitting the prometheus network alias for Grafana" \
   --compose-contract "$invalid_compose"
+
+jq 'del(.services["zinder-index"].depends_on["zinder-migrate"])' \
+  "$resolved_compose" > "$invalid_compose"
+expect_rejected "a writer that bypasses migration" --compose-contract "$invalid_compose"
+jq '.services["zinder-index"].environment.ZINDER_STORAGE__POSTGRES__MIGRATE_URL = "owner"' \
+  "$resolved_compose" > "$invalid_compose"
+expect_rejected "migration credentials on the writer" --compose-contract "$invalid_compose"
 
 missing_state_init_compose="$temporary_directory/missing-state-init-compose.json"
 jq 'del(.services["state-init"]) | del(.services["zinder-index"].depends_on["state-init"])' \
@@ -1633,6 +1643,15 @@ sed '/job_name: "zinder-serve"/,/service: "zinder-serve"/s/service: "zinder-serv
 expect_rejected \
   "a deploy Prometheus config mislabeling the zinder-serve target" \
   --prometheus-config "$mislabeled_serve_prometheus"
+
+sed '/^      initContainers:/,/^      containers:/{ /^      containers:/!d; }' \
+  "$repository_root/deploy/kubernetes/statefulset.yaml" > "$temporary_directory/no-migration.yaml"
+expect_rejected "a pod that bypasses migration" --kubernetes-manifest "$temporary_directory/no-migration.yaml"
+
+native_index="$repository_root/deploy/systemd/native/zinder-native-index.service"
+bash "$validator" --native-index-unit "$native_index"
+sed '/^ExecStartPre=/d' "$native_index" > "$temporary_directory/no-migration.service"
+expect_rejected "native ingest without migration" --native-index-unit "$temporary_directory/no-migration.service"
 
 root_kube_manifest="$temporary_directory/root-statefulset.yaml"
 sed 's/runAsUser: 10001/runAsUser: 0/' \

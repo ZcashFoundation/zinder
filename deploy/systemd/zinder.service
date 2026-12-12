@@ -30,6 +30,7 @@ EnvironmentFile=-/etc/zinder/deploy.env
 # is correct. `--no-build` avoids unintended image builds during unit restarts,
 # and ExecStop tears down the topology on explicit stop without wiping an
 # active non-resumable sync before startup.
+# Compose requires a successful zinder migrate apply before starting zinder-index.
 ExecStart=/usr/bin/docker compose --env-file /etc/zinder/deploy.env -f docker-compose.yml up --no-build
 ExecStop=/usr/bin/docker compose --env-file /etc/zinder/deploy.env -f docker-compose.yml down
 

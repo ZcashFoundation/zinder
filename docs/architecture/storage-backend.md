@@ -610,8 +610,18 @@ inserts the first metadata row when construction starts. Readers and writers
 require the ledger checksum and all tables, including `canonical_standard_fee`.
 
 A migration journal blocks normal opens even if the header would otherwise
-admit the binary. In RocksDB the `migration_journal` key in `default` is
-present. In PostgreSQL the `migration_journal` column is non-null.
+admit the binary. PostgreSQL uses a non-null `migration_journal` column.
+RocksDB records the pending sibling and phase in `<path>.active`. The
+sibling's `migration_journal` key in `default` advances in the same synced
+batch as each transformation. The source stays read-only. An offline
+checkpoint shares immutable tables and settled segments by hard link.
+
+After cold admission and a sequence digest comparison, the runner syncs
+and renames one pointer file and syncs its directory. Generation zero is
+the original directory. Runtime opens resolve the logical path through
+that pointer. The previous generation remains until `zinder migrate prune`.
+Only a contiguous chain of registered adjacent steps permits a migration.
+A gap requires a rebuild. The baseline has an empty RocksDB registry.
 
 For a matching identity, the binary's schema `B` must fall within the
 inclusive range `compat_floor <= B <= schema_version`. For example, a

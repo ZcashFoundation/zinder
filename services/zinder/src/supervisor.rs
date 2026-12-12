@@ -406,7 +406,11 @@ async fn wait_for_store_admission(
     let canonical_path = plan.canonical_path.clone();
     let require_ready = plan.readers_only;
     wait_for_store_ready(cancel, ops, move || {
-        if !require_ready && !canonical_path.join("CURRENT").try_exists()? {
+        if !require_ready
+            && !RocksDbCanonicalStore::active_path(&canonical_path)?
+                .join("CURRENT")
+                .try_exists()?
+        {
             return Ok(true);
         }
         Ok(RocksDbCanonicalStore::read_ready_summary(&canonical_path)?.is_some() || !require_ready)
@@ -630,7 +634,9 @@ async fn gate_satisfied(gate: &StartupGate) -> Result<bool, SupervisorError> {
         StartupGate::CanonicalPrimaryAndControl {
             canonical_path,
             control_addr,
-        } => Ok(canonical_path.join("CURRENT").exists()
+        } => Ok(RocksDbCanonicalStore::active_path(canonical_path)?
+            .join("CURRENT")
+            .exists()
             && TcpStream::connect(*control_addr).await.is_ok()),
         StartupGate::WalletPrimaryReady {
             wallet_path,

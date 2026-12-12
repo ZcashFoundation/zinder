@@ -488,7 +488,8 @@ fn open_canonical_secondary(
     explorer_config: &ExplorerConfig,
 ) -> Result<Option<SharedCanonicalSecondary>, ExplorerConfigError> {
     let primary_path = &explorer_config.storage.path;
-    let current_exists = primary_path
+    let current_exists = RocksDbCanonicalStore::active_path(primary_path)
+        .map_err(|error| canonical_secondary_error("resolve canonical generation", error))?
         .join("CURRENT")
         .try_exists()
         .map_err(|source| {
