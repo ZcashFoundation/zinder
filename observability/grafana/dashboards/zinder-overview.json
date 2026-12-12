@@ -917,7 +917,7 @@
           },
           "editorMode": "code",
           "expr": "zinder_readiness_replica_lag_chain_epochs",
-          "legendFormat": "{{service}} readiness",
+          "legendFormat": "{{service}} readiness ({{cause}})",
           "range": true,
           "refId": "A"
         },
@@ -1711,7 +1711,7 @@
           "refId": "C"
         }
       ],
-      "title": "Compat Block-Range Streams & Refusals",
+      "title": "lightwalletd Block-Range Streams & Refusals",
       "type": "timeseries"
     },
     {

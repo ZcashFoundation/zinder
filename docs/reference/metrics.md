@@ -45,7 +45,7 @@ both the reference Compose Prometheus and the local
 | `ZinderUpgradeNotDecodable` | `zinder_readiness_upgrade_not_decodable_height` above 0 for 1 minute, whatever the readiness cause. | Ingest reached a block this Zinder release cannot decode, under a consensus branch it does not support or with a transaction format or bundle it does not decode. Ingest holds below it, and readers refuse the requests whose answer depends on the chain tip. Upgrade Zinder, as [Upgrading the node](../runbooks/upgrading-the-node.md#when-zinder-cannot-decode-a-new-upgrade) describes. |
 | `ZinderDependencyDegraded` | `zinder_readiness_dependency_state` reports a refusing cause, other than a writer halt, for 2 minutes. | A reader stays ready, but its broadcasts or mempool calls fail. |
 | `ZinderServedChainStale` | `zinder_readiness_served_epoch_age_seconds` is above 1,800 for 5 minutes, outside Regtest. | The served chain stopped advancing. Wallets build transactions that expire. |
-| `ZinderReplicaLag` | `zinder_readiness_replica_lag_chain_epochs` is above 0 for 2 minutes. | A reader trails the writer. |
+| `ZinderReplicaLag` | `zinder_readiness_replica_lag_chain_epochs` is above 0 for 2 minutes. | A reader trails the writer. Check the alert’s `cause` for `replica_lagging` or `serving_pair_stale`. |
 | `ZinderNodeRpcErrors` | `zinder_node_request_total{status!="ok"}` grows for 2 minutes. | Node calls fail. The `error_class` label names how. |
 | `ZinderWalletQueryP95High` | p95 of `zinder_wallet_query_request_duration_seconds` is above 250 ms for 5 minutes. | Wallet reads are slow. |
 | `ZinderRocksDbCompactionPressure` | Pending compaction bytes are above 256 MiB for 5 minutes. | Compaction falls behind writes. |
@@ -56,7 +56,7 @@ both the reference Compose Prometheus and the local
 | `ZinderCanonicalStoreDamaged` | `zinder_ingest_tree_state_verification_mismatches_total` or `zinder_ingest_tree_state_densification_strides_total{outcome="integrity_failure"}` is above 0 for 30 seconds. | The canonical store is damaged. Rebuild it. |
 | `ZinderIngestOnFallbackNode` | `zinder_ingest_node_endpoint_active{position="0"}` is 0 for 5 minutes. | Ingest runs on a fallback node and stays there until that node fails or ingest restarts. |
 | `ZinderIngestMemoryPressureHigh` | `zinder_ingest_memory_pressure_ratio` is above 0.85 for 5 minutes. | Ingest anonymous memory is close to its cgroup memory limit. |
-| `ZinderCompatBlockRangeRefusals` | `zinder_lightwalletd_block_range_stream_refusals_total` grows for 2 minutes. | Compatibility refuses block-range streams. Check `lightwalletd.max_concurrent_block_range_streams` and your proxy's per-client limits. |
+| `ZinderLightwalletdBlockRangeRefusals` | `zinder_lightwalletd_block_range_stream_refusals_total` grows for 2 minutes. | lightwalletd refuses block-range streams. Check `lightwalletd.max_concurrent_block_range_streams` and your proxy's per-client limits. |
 | `ZinderForwardedReadRefusals` | `zinder_forwarded_read_refusals_total` grows for 2 minutes. | Reads forwarded to the node are refused. The `reason` label says which setting binds, as [Forwarded reads](#forwarded-reads) describes. |
 | `ZinderWalletRpcReadinessRefusals` | `zinder_wallet_rpc_readiness_refusals_total` grows for 2 minutes. | The readiness gate refuses wallet RPCs. The `surface` and `method` labels say which. |
 

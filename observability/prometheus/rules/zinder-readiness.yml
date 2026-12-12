@@ -98,13 +98,13 @@ groups:
           description: "{{ $labels.service }} serves a chain epoch the writer committed {{ $value }} seconds ago."
 
       - alert: ZinderReplicaLag
-        expr: max by (service) (zinder_readiness_replica_lag_chain_epochs) > 0
+        expr: max by (service, cause) (zinder_readiness_replica_lag_chain_epochs) > 0
         for: 2m
         labels:
           severity: warning
         annotations:
           summary: "Zinder secondary replica lag"
-          description: "{{ $labels.service }} has a non-zero secondary replica lag."
+          description: "{{ $labels.service }} trails the writer by {{ $value }} chain epochs ({{ $labels.cause }})."
 
       - alert: ZinderNodeRpcErrors
         expr: sum by (service, method, error_class) (rate(zinder_node_request_total{status!="ok"}[5m])) > 0
@@ -198,7 +198,7 @@ groups:
           summary: "Zinder ingest memory pressure is high"
           description: "{{ $labels.service }} anonymous memory exceeds 85% of its cgroup memory ceiling."
 
-      - alert: ZinderCompatBlockRangeRefusals
+      - alert: ZinderLightwalletdBlockRangeRefusals
         expr: sum by (service, reason) (rate(zinder_lightwalletd_block_range_stream_refusals_total[5m])) > 0
         for: 2m
         labels:

@@ -33,7 +33,7 @@ Qualification of Zinder behind a gateway is pending.
    holds no HPKE private keys, opens no decapsulation listener, and ships no
    gateway. The route carries `CompactTxStreamer` only; native `WalletQuery`
    and gRPC-Web are not part of it.
-2. **Serve the gateway as a qualified backend.** A compat listener that a
+2. **Serve the gateway as a qualified backend.** A lightwalletd listener that a
    gateway fronts meets this profile:
    - It accepts cleartext HTTP/2 with prior knowledge (h2c) from the gateway
      over a private network, because the gateway's upstream client does not

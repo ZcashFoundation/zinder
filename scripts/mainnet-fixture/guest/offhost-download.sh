@@ -2,7 +2,7 @@
 # offhost-download.sh <key_prefix> <name> <dest_parent>
 # Fetches the manifest first and refuses a prefix without one, then the
 # checksum list, then the bundle, and checks every file against the list.
-# Run `zinder-projector verify` with the independently held pin afterwards.
+# Run `zinder backup verify` with the independently held pin afterwards.
 # Verify hashes every file against the pinned manifest again, so for a private
 # backup CHECK_FILES=0 skips this script's own pass over the payload.
 set -euo pipefail

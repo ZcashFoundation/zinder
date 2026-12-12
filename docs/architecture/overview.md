@@ -177,7 +177,7 @@ Answer these questions in order. The first "yes" decides.
 2. **Is it a new fact from the node?** Add it to `zinder-source` as a typed
    value first. Ingest then turns it into a stored record.
 3. **Can it be computed at request time from one epoch's existing records?**
-   Compute it in the query runtime. Do not add storage.
+   Compute it in the wallet-query runtime. Do not add storage.
 4. **Is it a block-level chain fact that several consumers need, with its own
    lookup key and reorg behavior?** Add a canonical record in `zinder-store`,
    written by ingest. A canonical layout change raises the store's schema

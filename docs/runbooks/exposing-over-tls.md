@@ -37,7 +37,7 @@ sends over the mixnet require an `https://` endpoint on port `443` and use
 edge proxy at `:443` and forward HTTP/2 to Zinder.
 
 Use the corresponding `ZINDER_WALLET_QUERY__TLS__*` or `ZINDER_EXPLORER__TLS__*`
-variables for the other listeners. The query listener can require a client
+variables for the other listeners. The wallet-query listener can require a client
 certificate through `ZINDER_WALLET_QUERY__TLS__CLIENT_CA_PATH`. Review the
 [public gRPC TLS settings](../reference/configuration.md#public-grpc-tls)
 if the combined explorer preset uses either listener as an upstream.

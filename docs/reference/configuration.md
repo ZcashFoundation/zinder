@@ -559,7 +559,7 @@ corresponding listener. Provide one certificate chain source
 (`cert_path` or `cert_pem`) and one matching private key source
 (`key_path` or `key_pem`). List the leaf certificate first in the chain.
 Inline PEM values support multiline environment variables and render as
-`[REDACTED]` in effective configuration. The query listener also accepts
+`[REDACTED]` in effective configuration. The wallet-query listener also accepts
 `client_ca_path` or `client_ca_pem` to require a trusted client certificate
 on every connection, including gRPC health and reflection.
 
@@ -592,7 +592,7 @@ whose issuing CA the clients trust through the system roots.
 
 The combined explorer preset rejects `wallet_query.tls.client_ca_path` and
 `wallet_query.tls.client_ca_pem`. Explorer and Cipherscan cannot present a client
-certificate. To require query mTLS, run the roles separately and point their
+certificate. To require wallet-query mTLS, run the roles separately and point their
 `wallet_query_endpoint` settings at a proxy that presents a client certificate
 to WalletQuery.
 
@@ -630,7 +630,7 @@ A client is the connection a request arrives on. A proxy reaches Zinder over a f
 
 For a TCP proxy in front of `WalletQuery` or the lightwalletd compatibility listener, set `wallet_query.proxy_protocol_trusted_cidrs` or `lightwalletd.proxy_protocol_trusted_cidrs` to enable PROXY protocol. The value is a comma-separated string of 1 to 64 CIDRs with nonzero prefixes. The listener checks the TCP peer against the allowlist before reading its preface and closes untrusted connections. A trusted peer has one second to send a valid preface, limited to 107 bytes for v1 and 4,096 bytes for v2. At most 128 connections per listener may await prefaces simultaneously. TCP4 and TCP6 prefaces supply the client IP and port. The v1 `UNKNOWN` and v2 `LOCAL`, `UNSPEC`, UDP, and UNIX forms use the TCP peer address. Effective configuration redacts the allowlist. Leave `trust_client_address_header` off for this listener.
 
-The combined explorer preset requires a query listener that accepts direct gRPC connections. Remove `wallet_query.proxy_protocol_trusted_cidrs` and unset `ZINDER_WALLET_QUERY__PROXY_PROTOCOL_TRUSTED_CIDRS` to use this preset. To keep PROXY protocol enabled, run the roles separately and point `explorer.wallet_query_endpoint` and `cipherscan.wallet_query_endpoint` at a TCP proxy that sends the preface.
+The combined explorer preset requires a wallet-query listener that accepts direct gRPC connections. Remove `wallet_query.proxy_protocol_trusted_cidrs` and unset `ZINDER_WALLET_QUERY__PROXY_PROTOCOL_TRUSTED_CIDRS` to use this preset. To keep PROXY protocol enabled, run the roles separately and point `explorer.wallet_query_endpoint` and `cipherscan.wallet_query_endpoint` at a TCP proxy that sends the preface.
 
 These limits count all clients together. A client that opens many connections counts as many clients when Zinder keys it by connection, as it does for a direct connection or an `ip:port` proxy header. When a proxy names only a bare IP address, every connection from that address counts as one client. For proxy-side connection and request rate guidance, see [Exposing over TLS](../runbooks/exposing-over-tls.md#add-access-control-and-rate-limits).
 

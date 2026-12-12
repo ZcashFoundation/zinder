@@ -1805,7 +1805,7 @@ a new wallet and output directory on each run.
 
 For native WalletQuery, select the lifecycle adapter from the exact Zallet
 integration-tests or Zally revision under test. Zallet also requires canonical
-full blocks. Retain them during ingest and configure the query service with the
+full blocks. Retain them during ingest and configure the wallet-query service with the
 same retention policy before starting the wallet.
 
 To run the pinned zcash-devtool case, start the all-at-one Regtest fixture and
