@@ -271,6 +271,8 @@ A single rebuild in dense history can exceed the default 2-second wait. Retry a 
 
 Without an epoch pin, the server reads the canonical chain first. On a miss, it asks the writer's live mempool through ingest control, with a 15-second timeout. With a pin, the lookup locates the transaction in that epoch's canonical chain and skips the mempool. To learn whether a transaction is pending, make an unpinned lookup.
 
+A caller that needs only where a transaction is, such as a wallet asking whether a payment is mined, sets `status_only` on the request. The `mined` arm then carries the block location and `chain_context` without `raw_transaction_bytes`, the server never reads the body, and a located transaction is never answered with `TRANSACTION_BODY_UNAVAILABLE`, even on a store that follows a pruned node. Pinning, the mempool fall-through, and absence work as without it. Servers advertise `wallet.read.transaction_status_v1` from contract revision 19. A server without it ignores the field and reads the body, so `zinder-client`'s `transaction_status` checks the capability first and refuses with `FailedPrecondition` when it is missing. It also rejects a status-only answer that carries `raw_transaction_bytes` with `IndexerError::MalformedResponse`, because such a server ignored the selector or read the body. A request without `status_only` answers exactly as before.
+
 ### Absence
 
 "Not found" is an answer, and the server returns it only when it can prove it. The response is `NOT_FOUND` with `TRANSACTION_NOT_FOUND` when all of these hold:

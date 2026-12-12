@@ -1127,6 +1127,38 @@ fn transparent_unspent_outputs_chunk_item_round_trips_through_prost() -> eyre::R
     Ok(())
 }
 
+/// Revision 19 adds `status_only` to `TransactionRequest`.
+///
+/// A status-only request round-trips with the selector set, and a request
+/// without it encodes exactly as a revision 18 request, so existing callers
+/// send the same bytes.
+#[test]
+fn transaction_request_status_only_round_trips_through_prost() -> eyre::Result<()> {
+    let status_only = wallet::TransactionRequest {
+        transaction_id: "ab".repeat(32),
+        at_epoch_id: Some(9),
+        at_visible_tip: Some(wallet::BlockTip {
+            height: 7,
+            hash: "cd".repeat(32),
+        }),
+        status_only: true,
+    };
+    assert_eq!(round_trip(&status_only)?, status_only);
+
+    let full = wallet::TransactionRequest {
+        status_only: false,
+        ..status_only.clone()
+    };
+    assert_eq!(round_trip(&full)?, full);
+    let mut encoded = full.encode_to_vec();
+    encoded.extend_from_slice(&[0x20, 1]);
+    assert_eq!(status_only.encode_to_vec(), encoded);
+    let pin = wallet::TransactionRequest::decode(&[0x1a, 0x00][..])?;
+    assert_eq!(pin.at_visible_tip, Some(wallet::BlockTip::default()));
+    assert!(!pin.status_only);
+    Ok(())
+}
+
 /// Revision 19 adds `tx_index_in_block` with explicit presence.
 ///
 /// A coinbase position 0 survives the round trip as `Some(0)`, and an output
@@ -1652,6 +1684,7 @@ fn transaction_id_wire_field_carries_rpc_form_hex() -> eyre::Result<()> {
         transaction_id: encode_rpc_transaction_id_hex(internal_txid),
         at_epoch_id: None,
         at_visible_tip: None,
+        status_only: false,
     };
     let decoded_request = round_trip(&request)?;
     assert_eq!(decoded_request.transaction_id, canonical_rpc_form);
