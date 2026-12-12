@@ -1,5 +1,5 @@
 kind: changed
-body: The projector and materializer rebuild incompatible wallet and Explorer stores beside the previous generation and switch when the replacement is ready. Allow space for both generations and retain the original or a backup for rollback. Rebuilt event views cover only retained history.
+body: The projector and materializer rebuild incompatible stores beside the active generation. Missing or changed Explorer views rebuild individually. Event responses flag gaps in retained history. Wallet construction pauses below 10 GiB free by default. After verification and backup, stop all roles and run `zinder migrate prune` to reclaim old generations.
 time: 2026-12-12T06:38:04.168689515Z
 custom:
     Bump: minor

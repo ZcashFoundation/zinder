@@ -37,6 +37,8 @@ services:
         soft: 65536
         hard: 65536
     command: ["migrate", "apply", "--data-dir", "/var/lib/zinder"]
+    environment:
+      ZINDER_NETWORK__NAME: ${ZINDER_NETWORK__NAME:-zcash-mainnet}
     volumes:
       - zinder-data:/var/lib/zinder
 

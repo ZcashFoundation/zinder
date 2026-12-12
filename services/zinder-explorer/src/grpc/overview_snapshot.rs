@@ -117,7 +117,9 @@ pub(crate) async fn query_overview_snapshot(
                 OVERVIEW_MEMPOOL_FIELD_PATH,
             ));
     }
-    if mempool_events.is_none() {
+    if let Some(window) = &mempool_events {
+        window.report_gap(&mut freshness, &[OVERVIEW_MEMPOOL_EVENTS_FIELD_PATH]);
+    } else {
         freshness.unavailable.push(UnavailableField {
             field_path: OVERVIEW_MEMPOOL_EVENTS_FIELD_PATH.to_owned(),
             reason: UnavailableReason::UnavailableNotIndexed as i32,
@@ -139,7 +141,7 @@ pub(crate) async fn query_overview_snapshot(
         freshness: Some(freshness),
         tip_block_time_unix_seconds,
         mempool,
-        mempool_events,
+        mempool_events: mempool_events.map(|window| window.counts),
         fee_summary: Some(fee_summary),
         value_pools,
         recent_blocks,

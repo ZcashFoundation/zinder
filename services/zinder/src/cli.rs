@@ -86,7 +86,7 @@ pub enum MigrationAction {
     Verify,
     /// Discard unfinished work before cutover.
     Abort,
-    /// Remove retained rollback generations.
+    /// Remove retained canonical, wallet, and Explorer generations after stopping all roles.
     Prune,
 }
 

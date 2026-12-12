@@ -1,3 +1,4 @@
+use zinder_core::Network;
 use zinder_runtime::{
     ConfigLoader, StorageEngine, ZinderConfig, resolve_postgres_migration_storage,
 };
@@ -19,7 +20,12 @@ pub(super) async fn run(args: MigrateArgs) -> Result<(), String> {
         )
         .map_err(|error| error.to_string())?;
         let root = crate::config::resolve_canonical_primary(&config.storage, data_dir.as_deref());
-        return migrate_rocksdb(root, args.action).await;
+        let network = config
+            .network
+            .resolve()
+            .map_err(|error| error.to_string())?;
+        let wallet = crate::config::wallet_primary_path(&config.wallet, data_dir.as_deref());
+        return migrate_rocksdb(root, wallet, network, args.action).await;
     }
     let settings = resolve_postgres_migration_storage(&config.storage.postgres)
         .map_err(|error| error.to_string())?;
@@ -98,7 +104,12 @@ fn report_refusal(action: MigrationAction, engine: StorageEngine, target: u16, r
 }
 
 #[allow(clippy::print_stdout, reason = "migration reports are CLI output")]
-async fn migrate_rocksdb(root: std::path::PathBuf, action: MigrationAction) -> Result<(), String> {
+async fn migrate_rocksdb(
+    root: std::path::PathBuf,
+    wallet: std::path::PathBuf,
+    network: Network,
+    action: MigrationAction,
+) -> Result<(), String> {
     use zinder_store::{CanonicalStoreError, RocksDbCanonicalStore, RocksDbMigration};
 
     let operation = match action {
@@ -108,24 +119,45 @@ async fn migrate_rocksdb(root: std::path::PathBuf, action: MigrationAction) -> R
         MigrationAction::Verify => RocksDbMigration::Verify,
         MigrationAction::Prune => RocksDbMigration::Prune,
     };
-    let report =
-        tokio::task::spawn_blocking(move || RocksDbCanonicalStore::migrate(&root, operation))
-            .await
-            .map_err(|error| error.to_string())?
-            .map_err(|error| {
-                let target = zinder_store::CANONICAL_STORE_SCHEMA_VERSION;
-                let reason = if let CanonicalStoreError::Header(refusal) = &error {
-                    header_reason(*refusal)
-                } else if let CanonicalStoreError::AdmissionRefused { reason, .. } = &error {
-                    reason.as_str()
-                } else if matches!(error, CanonicalStoreError::PathUnavailable { .. }) {
-                    "PATH_UNAVAILABLE"
-                } else {
-                    return error.to_string();
-                };
-                report_refusal(action, StorageEngine::Rocksdb, target, reason);
-                error.to_string()
+    let report = tokio::task::spawn_blocking(move || {
+        let report = RocksDbCanonicalStore::migrate(&root, network, operation)?;
+        if operation == RocksDbMigration::Prune && report.schema_version.is_some() {
+            let views = zinder_materialized_views::MaterializedViewStore::path_for_canonical(&root);
+            zinder_store::DerivedStoreRebuild::prune(&wallet, |active| {
+                zinder_wallet_rocksdb::RocksDbWalletSecondary::primary_is_ready(active, network)
+                    .map_err(std::io::Error::other)
+            })
+            .map_err(|source| CanonicalStoreError::PathUnavailable {
+                path: wallet,
+                source,
             })?;
+            zinder_store::DerivedStoreRebuild::prune(&views, |active| {
+                zinder_materialized_views::MaterializedViewStore::exists_at_path(active)
+                    .map_err(std::io::Error::other)
+            })
+            .map_err(|source| CanonicalStoreError::PathUnavailable {
+                path: views,
+                source,
+            })?;
+        }
+        Ok(report)
+    })
+    .await
+    .map_err(|error| error.to_string())?
+    .map_err(|error| {
+        let target = zinder_store::CANONICAL_STORE_SCHEMA_VERSION;
+        let reason = if let CanonicalStoreError::Header(refusal) = &error {
+            header_reason(*refusal)
+        } else if let CanonicalStoreError::AdmissionRefused { reason, .. } = &error {
+            reason.as_str()
+        } else if matches!(error, CanonicalStoreError::PathUnavailable { .. }) {
+            "PATH_UNAVAILABLE"
+        } else {
+            return error.to_string();
+        };
+        report_refusal(action, StorageEngine::Rocksdb, target, reason);
+        error.to_string()
+    })?;
     if matches!(action, MigrationAction::Status { json: true }) {
         let mut status = serde_json::to_value(report).map_err(|error| error.to_string())?;
         status["engine"] = StorageEngine::Rocksdb.as_str().into();

@@ -63,6 +63,8 @@ mod http_listener;
 mod logging;
 mod memory_budget;
 mod memory_pressure;
+mod volume_space;
+pub use volume_space::{DEFAULT_DERIVED_MIN_FREE_BYTES, VolumeSpaceGuard};
 mod metrics;
 mod ops_endpoint;
 mod ops_healthcheck;

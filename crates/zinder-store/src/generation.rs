@@ -133,10 +133,12 @@ impl DerivedStoreRebuild {
 
     /// Reserves a sibling only if the generation refused by admission is still selected.
     pub fn begin(root: &Path, refused: &Path) -> io::Result<Self> {
-        let lock = File::open(refused)?;
-        lock.try_lock().map_err(io::Error::from)?;
+        let lock = Self::writer_lock(root)?;
         let mut selected = ActiveSet::read(root)?;
-        if path(root, selected.current)? != refused || selected.migration.is_some() {
+        if !refused.join("CURRENT").is_file()
+            || path(root, selected.current)? != refused
+            || selected.migration.is_some()
+        {
             return Err(io::Error::other(
                 "derived generation changed during admission",
             ));
@@ -155,6 +157,66 @@ impl DerivedStoreRebuild {
             selected,
             _lock: lock,
         })
+    }
+
+    fn writer_lock(root: &Path) -> io::Result<File> {
+        // The active pointer is replaced at publication. Lock a stable sibling
+        // so pruning and rebuilding can never overwrite each other's selection.
+        let lock = File::options()
+            .create(true)
+            .append(true)
+            .open(sibling(root, ".rebuild-lock")?)?;
+        lock.try_lock().map_err(io::Error::from)?;
+        Ok(lock)
+    }
+
+    /// Pins the directory of a resolved derived store until its reader closes.
+    pub fn pin(path: &Path) -> io::Result<File> {
+        let directory = File::open(path)?;
+        directory.try_lock_shared().map_err(io::Error::from)?;
+        Ok(directory)
+    }
+
+    /// Reclaims superseded derived databases. A busy reader leaves the
+    /// generation listed for a later retry. The active database is untouched.
+    /// The caller verifies the selected wallet or view store under the same
+    /// lock that excludes a competing cutover.
+    pub fn prune(root: &Path, verify: impl FnOnce(&Path) -> io::Result<bool>) -> io::Result<usize> {
+        if ActiveSet::read(root)?.retained.is_empty() {
+            return Ok(0);
+        }
+        let _lock = Self::writer_lock(root)?;
+        let mut selected = ActiveSet::read(root)?;
+        let active = path(root, selected.current)?;
+        if selected.rebuild.is_some()
+            || selected.migration.is_some()
+            || active.is_symlink()
+            || !verify(&active)?
+        {
+            return Err(io::Error::other("expected a published derived generation"));
+        }
+        let count = selected.retained.len();
+        for id in selected.retained.drain(..) {
+            let retired = path(root, id)?;
+            if !retired.try_exists()? {
+                continue;
+            }
+            if retired.is_symlink() || !retired.is_dir() {
+                return Err(io::Error::other("invalid retained derived directory"));
+            }
+            let directory = File::open(&retired)?;
+            directory.try_lock().map_err(|error| {
+                io::Error::other(format!(
+                    "retained generation {} is in use: {error}",
+                    retired.display()
+                ))
+            })?;
+            // Destroy only RocksDB's files, never unrelated operator files.
+            rust_rocksdb::DB::destroy(&rust_rocksdb::Options::default(), &retired)
+                .map_err(io::Error::other)?;
+        }
+        selected.persist(root)?;
+        Ok(count)
     }
 
     /// Physical path for reconstruction. It can contain an interrupted build.

@@ -89,6 +89,13 @@ In the table, "canonical" means the canonical secondary store, "views" means the
 | `MigrationOverview`, `MigrationCohorts`, `MigrationDenominations` | Orchard-to-Ironwood migration totals, cohorts by shared anchor, and amount bins | Views and wallet. Cohort and denomination ranges up to 4,096 blocks |
 | `OverviewSnapshot` | One dashboard bundle: tip time, mempool, fee summary, recent blocks, and recent transactions, anchored on one tip. Value pools are absent with `zinder-query` | Views and wallet |
 
+## Event coverage
+
+Check `freshness.unavailable` for `UNAVAILABLE_NOT_INDEXED` before treating event history as complete. A rebuild can recover only retained events. The entries describe missing history even when some rows are present.
+
+- On `ChainReorgHistory`, the `events` entry names the first continuously covered chain event sequence, or reports that no coverage exists yet. The warning also appears on empty pages.
+- On a populated `MempoolEventCounts` window that starts before coverage, the entries for `added_count`, `mined_count`, and `invalidated_count` give the first covered source timestamp in Unix milliseconds. `OverviewSnapshot` reports the same gap under `mempool_events`. Without indexed events, the [existing absence behavior](#methods-that-return-no-data) applies.
+
 ## Transaction detail
 
 `TransactionDetail` reads the transaction's location and raw bytes from `WalletQuery.Transaction` and parses them with the parser ingest uses.

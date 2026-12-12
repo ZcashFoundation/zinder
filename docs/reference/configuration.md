@@ -31,18 +31,20 @@ Run `zinder migrate <action> [--config FILE]` with the same storage settings
 as the writer. It needs no node connection. The command exits nonzero on
 refusal. It never converts a pre-1.0 store.
 
-RocksDB uses the writer's logical `storage.path` or the canonical path under
+For RocksDB, supply the writer's `network.name` (`ZINDER_NETWORK__NAME`).
+Every action checks the stored network before changing a generation or
+removing a rollback copy. Use the writer's logical `storage.path` or the canonical path under
 `--data-dir` or `storage.data_dir`. Keep the logical path unchanged after
 cutover. Stop writers and readers before applying a change.
 
 | Action | RocksDB behavior |
 | --- | --- |
-| `status` | Report the active schema, target, and retained generation count. Add `--json` for a support bundle including the pending phase. |
+| `status` | Report the active schema, target, and retained canonical generation count. Add `--json` for a support bundle including the pending phase. |
 | `plan` | Inspect the upgrade path without writing. The baseline ships with no conversion steps. |
 | `apply` | Build or resume a sibling, verify it, and switch generations. An absent store stays absent for the writer to create. A current store needs no changes. |
 | `verify` | Reopen the selected store read-only, check READY evidence and the manifest, and scan all retained blocks to verify the sequence digest. |
 | `abort` | Discard an unfinished sibling. After publication, the new generation stays selected. |
-| `prune` | Run the same full scan as `verify` and remove retained canonical generations. This ends local rollback. Run `prune` again after an interruption. |
+| `prune` | Stop all roles. Run the same full scan as `verify` and remove retained canonical, wallet, and view generations. Set `wallet.path` if it differs from the default. This ends local rollback. Retry after an interruption or a busy reader. |
 
 | Action | PostgreSQL behavior |
 | --- | --- |
@@ -397,6 +399,7 @@ See [Tree-state densification](../architecture/chain-ingestion.md#tree-state-den
 | `ZINDER_INGEST__MEMPOOL__MAX_TOTAL_RAW_TRANSACTION_BYTES` | zinder-ingest | Optional | `ingest.mempool.max_total_raw_transaction_bytes` | Maximum cumulative raw transaction bytes admitted into one coherent live mempool. Exceeding the bound withdraws the serving generation and retries source hydration. Must be greater than zero. Defaults to 80000000. |
 | `ZINDER_INGEST__MEMPOOL__RECONCILIATION_BATCH_TARGET_RAW_TRANSACTION_BYTES` | zinder-ingest | Optional | `ingest.mempool.reconciliation_batch_target_raw_transaction_bytes` | Target raw transaction bytes for one durable mempool reconciliation write. A single protocol-valid transaction above the target is written alone so reconciliation can make progress. Must be greater than zero. Defaults to 16000000. |
 | `ZINDER_PROJECTOR__REORG_WINDOW_BLOCKS` | zinder-projector | Optional | `projector.reorg_window_blocks` | Wallet undo suffix depth and expected canonical replacement policy. Must match the canonical writer. Defaults to 1000. |
+| `ZINDER_PROJECTOR__MIN_FREE_BYTES` | zinder-projector | Optional | `projector.min_free_bytes` | Wallet construction pauses below this many available bytes on the wallet volume and resumes with 10% more free. Defaults to 10 GiB. Set to `0` to disable. |
 | `ZINDER_PROJECTOR__FENCE_CONVERGENCE_TIMEOUT_SECONDS` | zinder-projector | Optional | `projector.fence_convergence_timeout_seconds` | Deadline for each attempt of the projector's canonical secondary to reach the writer's fence. A projector with a wallet open, including one that resumes after a restart, stops waiting once its secondary holds a block the wallet has not applied, even while the writer is ahead; a fresh wallet build waits for the writer to attest the secondary's exact fence. An attempt that passes the deadline logs `canonical_secondary_behind_writer`, reports `replica_lagging`, or `writer_status_unavailable` when the writer did not answer, until the secondary gives the wallet a block to apply, and starts another attempt; the projector does not exit. A same-sequence mismatch or a secondary ahead of the writer fails immediately. Readiness while the wallet trails is described in [Readiness](readiness.md#projector). Must be greater than zero. Defaults to 30. |
 | `ZINDER_PROJECTOR__BUILD__MAX_OUTPOINT_SORT_MEMORY_BYTES` | zinder-projector | Optional | `projector.build.max_outpoint_sort_memory_bytes` | Memory ceiling for the wallet builder's outpoint sorter. Defaults to 40% of the detected container memory limit clamped between 64 MiB (or half the limit below 128 MiB) and 4294967296 (4 GiB), and to 4294967296 without a container limit. |
 | `ZINDER_PROJECTOR__BUILD__MAX_SECONDARY_SORT_MEMORY_BYTES_PER_SORTER` | zinder-projector | Optional | `projector.build.max_secondary_sort_memory_bytes_per_sorter` | Memory ceiling for each wallet secondary-index sorter (the address-transaction sorter may also recycle up to half of `projector.build.max_outpoint_sort_memory_bytes` once the outpoint sorter has flushed to disk). Defaults to 10% of the detected container memory limit clamped between 32 MiB (or an eighth of the limit below 256 MiB) and 1073741824 (1 GiB), and to 1073741824 without a container limit. |

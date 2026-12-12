@@ -84,7 +84,7 @@ pub(crate) async fn query_chain_reorg_history(
         }
         events.push(event);
     }
-    let freshness = attach_upstream_observation(
+    let mut freshness = attach_upstream_observation(
         upstream_observation_cache,
         build_explorer_freshness(
             Some(materialized_view_store),
@@ -95,6 +95,7 @@ pub(crate) async fn query_chain_reorg_history(
     )
     .await;
 
+    report_history_coverage(materialized_view_store, &mut freshness)?;
     Ok(Response::new(ChainReorgHistoryResponse {
         freshness: Some(freshness),
         events,
@@ -106,7 +107,7 @@ async fn empty_response(
     materialized_view_store: &MaterializedViewStore,
     upstream_observation_cache: &UpstreamObservationCache,
 ) -> Result<Response<ChainReorgHistoryResponse>, Status> {
-    let freshness = attach_upstream_observation(
+    let mut freshness = attach_upstream_observation(
         upstream_observation_cache,
         build_explorer_freshness(
             Some(materialized_view_store),
@@ -116,9 +117,34 @@ async fn empty_response(
         )?,
     )
     .await;
+    report_history_coverage(materialized_view_store, &mut freshness)?;
     Ok(Response::new(ChainReorgHistoryResponse {
         freshness: Some(freshness),
         events: Vec::new(),
         next_cursor: Vec::new(),
     }))
+}
+
+fn report_history_coverage(
+    store: &MaterializedViewStore,
+    freshness: &mut zinder_proto::v1::explorer::ExplorerFreshness,
+) -> Result<(), Status> {
+    use zinder_proto::v1::explorer::{UnavailableField, UnavailableReason};
+    let coverage = store
+        .event_coverage(zinder_materialized_views::REORG_INCIDENTS_CONSUMER_NAME)
+        .map_err(|error| ExplorerError::internal(error.to_string()))?;
+    let human_reason = match coverage {
+        Some(coverage) if coverage.first_sequence <= 1 => return Ok(()),
+        Some(coverage) => format!(
+            "Continuous reorg history begins at chain event sequence {}. Earlier incidents may be missing.",
+            coverage.first_sequence
+        ),
+        None => "Reorg history has no verified event coverage yet.".to_owned(),
+    };
+    freshness.unavailable.push(UnavailableField {
+        field_path: "events".to_owned(),
+        reason: UnavailableReason::UnavailableNotIndexed as i32,
+        human_reason,
+    });
+    Ok(())
 }

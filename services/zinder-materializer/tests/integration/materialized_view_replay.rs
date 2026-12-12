@@ -1781,12 +1781,15 @@ impl CanonicalHarness {
         let canonical = self.canonical.read();
         let epoch = canonical.chain_epoch()?;
         let fence_sequence = canonical.event_fence().chain_event_sequence();
-        let first = view
-            .last_materialized_height_ascending(
+        let first = if view.repair_pending() {
+            BlockHeight::new(1)
+        } else {
+            view.last_materialized_height_ascending(
                 zinder_materialized_views::TRANSPARENT_OUTPOINT_SPEND_INDEX_COLUMN_FAMILY,
             )?
             .and_then(BlockHeight::next)
-            .ok_or("the view must hold the baseline")?;
+            .ok_or("the view must hold the baseline")?
+        };
         let page = BlockHeightRange::inclusive(first, page_end);
         let contexts = CanonicalBlockContextReader::new(&canonical, &self.activations)
             .read_block_commit_contexts(page)?;
@@ -2100,4 +2103,87 @@ fn block_id(
         BlockHeight::new(height),
         block_at(blocks, height)?.hash,
     ))
+}
+
+#[tokio::test]
+async fn a_changed_block_view_rejoins_replay_without_rewriting_the_spend_view()
+-> Result<(), Box<dyn Error>> {
+    use zinder_materialized_views::{
+        BLOCK_SUMMARY_SCHEMA, MaterializedViewConsumerSchema,
+        TRANSPARENT_OUTPOINT_SPEND_CONSUMER_NAME, TRANSPARENT_OUTPOINT_SPEND_SCHEMA,
+    };
+    const OLD: &[MaterializedViewConsumerSchema] = &[TRANSPARENT_OUTPOINT_SPEND_SCHEMA, {
+        let mut old = BLOCK_SUMMARY_SCHEMA;
+        old.schema_version = 0;
+        old
+    }];
+    let mut harness = CanonicalHarness::baseline().await?;
+    let directory = TempDir::new()?;
+    let root = MaterializedViewStore::path_for_canonical(directory.path());
+    let budget = RocksDbResourceBudget::for_local_tests();
+    let options = MaterializedViewStoreOptions {
+        rocksdb_resource_budget: budget,
+        ..Default::default()
+    };
+    let original = MaterializedViewStore::open(
+        &root,
+        MaterializedViewStoreOptions {
+            consumers: OLD,
+            ..options
+        },
+    )?;
+    harness.tailer(&original).catch_up()?;
+    let spend = original
+        .consumer_state(TRANSPARENT_OUTPOINT_SPEND_CONSUMER_NAME)?
+        .ok_or("missing spend checkpoint")?;
+    let cursor = original.get_chain_event_cursor(TRANSPARENT_OUTPOINT_SPEND_CONSUMER_NAME)?;
+    drop(original);
+    let policy = CanonicalReorgPolicy::new(REORG_WINDOW_BLOCKS)?;
+    let open_writer = || {
+        zinder_materializer::open_primary_materialized_view_store(directory.path(), budget, policy)
+    };
+    let writer = open_writer()?;
+    assert_eq!(
+        writer.get_chain_event_cursor(BLOCK_SUMMARY_CONSUMER_NAME)?,
+        None
+    );
+    let repair = writer.rebuilding_views().ok_or("no scoped replay")?;
+    harness.write_first_page_of_synthetic_rebuild(&repair, BlockHeight::new(1))?;
+    assert!(writer.chain_event_transition()?.is_none());
+    drop(repair);
+    drop(writer);
+    let writer = open_writer()?;
+    let reader = MaterializedViewStore::open_explorer_views_secondary(
+        &root,
+        directory.path().join("reader"),
+        options,
+    )?;
+    assert!(reader.has_consumer(TRANSPARENT_OUTPOINT_SPEND_CONSUMER_NAME));
+    assert!(!reader.has_consumer(BLOCK_SUMMARY_CONSUMER_NAME));
+    assert_eq!(
+        reader.consumer_state(TRANSPARENT_OUTPOINT_SPEND_CONSUMER_NAME)?,
+        Some(spend)
+    );
+    harness.tailer(&writer).catch_up()?;
+    reader.try_catch_up()?;
+    assert_eq!(
+        reader.consumer_state(TRANSPARENT_OUTPOINT_SPEND_CONSUMER_NAME)?,
+        Some(spend)
+    );
+    assert_eq!(
+        reader.get_chain_event_cursor(BLOCK_SUMMARY_CONSUMER_NAME)?,
+        cursor
+    );
+    assert_eq!(
+        block_summary_hashes(&reader, BASELINE_TIP_HEIGHT)?,
+        harness.canonical_hashes(BASELINE_TIP_HEIGHT)
+    );
+    harness.follow_to_tip().await?;
+    harness.tailer(&writer).catch_up()?;
+    reader.try_catch_up()?;
+    assert_eq!(
+        block_summary_hashes(&reader, CHAIN_TIP_HEIGHT)?,
+        harness.canonical_hashes(CHAIN_TIP_HEIGHT)
+    );
+    Ok(())
 }

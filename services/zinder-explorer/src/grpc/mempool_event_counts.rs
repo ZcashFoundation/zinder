@@ -43,7 +43,7 @@ pub(crate) async fn query_mempool_event_counts(
 ) -> Result<Response<MempoolEventCountsResponse>, Status> {
     let inner = request.into_inner();
     let window_seconds = clamp_window(inner.window_seconds);
-    let counts = read_mempool_event_counts(materialized_view_store, window_seconds)?
+    let window = read_mempool_event_counts(materialized_view_store, window_seconds)?
         .ok_or_else(|| ExplorerError::not_materialized(MEMPOOL_EVENT_COUNTS_NOT_INDEXED))?;
 
     let mut client = wallet_client.await?;
@@ -52,7 +52,7 @@ pub(crate) async fn query_mempool_event_counts(
     // its tip refusal rather than read as an idle mempool.
     let (chain_epoch, _tip_height) = resolve_visible_tip(&mut client).await?;
 
-    let freshness = attach_upstream_observation(
+    let mut freshness = attach_upstream_observation(
         upstream_observation_cache,
         build_explorer_freshness(
             Some(materialized_view_store),
@@ -62,6 +62,11 @@ pub(crate) async fn query_mempool_event_counts(
         )?,
     )
     .await;
+    window.report_gap(
+        &mut freshness,
+        &["added_count", "mined_count", "invalidated_count"],
+    );
+    let counts = window.counts;
     Ok(Response::new(MempoolEventCountsResponse {
         freshness: Some(freshness),
         window_seconds,
@@ -71,10 +76,35 @@ pub(crate) async fn query_mempool_event_counts(
     }))
 }
 
+#[derive(Debug, PartialEq)]
+pub(super) struct MempoolWindow {
+    pub(super) counts: OverviewMempoolEvents,
+    gap: Option<String>,
+}
+
+impl MempoolWindow {
+    pub(super) fn report_gap(
+        &self,
+        freshness: &mut zinder_proto::v1::explorer::ExplorerFreshness,
+        fields: &[&str],
+    ) {
+        use zinder_proto::v1::explorer::{UnavailableField, UnavailableReason};
+        if let Some(reason) = &self.gap {
+            freshness
+                .unavailable
+                .extend(fields.iter().map(|field| UnavailableField {
+                    field_path: (*field).to_owned(),
+                    reason: UnavailableReason::UnavailableNotIndexed as i32,
+                    human_reason: reason.clone(),
+                }));
+        }
+    }
+}
+
 pub(super) fn read_mempool_event_counts(
     materialized_view_store: &MaterializedViewStore,
     window_seconds: u32,
-) -> Result<Option<OverviewMempoolEvents>, Status> {
+) -> Result<Option<MempoolWindow>, Status> {
     let now_seconds = current_unix_seconds();
     let window_start = now_seconds.saturating_sub(u64::from(window_seconds - 1));
     let start_key = MempoolEventCountsConsumer::key_for_second(window_start);
@@ -102,11 +132,29 @@ pub(super) fn read_mempool_event_counts(
         invalidated_count = invalidated_count.saturating_add(invalidated);
     }
 
-    Ok(Some(OverviewMempoolEvents {
-        window_seconds,
-        added_count,
-        mined_count,
-        invalidated_count,
+    let coverage = materialized_view_store
+        .event_coverage(zinder_materialized_views::MEMPOOL_EVENT_COUNTS_CONSUMER_NAME)
+        .map_err(|error| ExplorerError::internal(error.to_string()))?;
+    let gap = match coverage {
+        Some(coverage)
+            if coverage.first_observed_unix_millis <= window_start.saturating_mul(1_000) =>
+        {
+            None
+        }
+        Some(coverage) => Some(format!(
+            "Continuous mempool coverage begins at {} Unix milliseconds. Earlier events in this window may be missing.",
+            coverage.first_observed_unix_millis
+        )),
+        None => Some("Mempool counts have no verified event coverage yet.".to_owned()),
+    };
+    Ok(Some(MempoolWindow {
+        gap,
+        counts: OverviewMempoolEvents {
+            window_seconds,
+            added_count,
+            mined_count,
+            invalidated_count,
+        },
     }))
 }
 
@@ -153,7 +201,7 @@ mod tests {
         assert!(read_mempool_event_counts(&store, DEFAULT_WINDOW_SECONDS)?.is_none());
         store.put_consumer(MEMPOOL_EVENT_COUNTS_COLUMN_FAMILY, &recent, &[0; 12])?;
         assert_eq!(
-            read_mempool_event_counts(&store, DEFAULT_WINDOW_SECONDS)?,
+            read_mempool_event_counts(&store, DEFAULT_WINDOW_SECONDS)?.map(|window| window.counts),
             Some(OverviewMempoolEvents {
                 window_seconds: DEFAULT_WINDOW_SECONDS,
                 ..Default::default()

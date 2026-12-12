@@ -17,10 +17,10 @@
   },
   "views": {
     "version": 1,
-    "sha256": "3bffa8b6c70e0fa8cbe9eb48164ecd09df51e463a6fe897e62f4a46d5160f7af",
+    "sha256": "11609823d12bfdb21c891a543e014cd731582ca7fa1aacdf414792cd5318db59",
     "files": {
-      "crates/zinder-testkit/tests/fixtures/v1/views.json": "bf08fd357c97ba2cac2e002f478ce9d0dab9b6025184f548d815f47b9ffe5b2e",
-      "crates/zinder-testkit/tests/fixtures/v1/views.zst": "117ac1b080e4010703778fa9fab32852ed21b7a147511206e2775c70ff3f754a"
+      "crates/zinder-testkit/tests/fixtures/v1/views.json": "401b8b97f1d098a07a38475c8234901ce0a8a6d3f9b7736acc0b71e87c7d4184",
+      "crates/zinder-testkit/tests/fixtures/v1/views.zst": "5acfefc29b197d286c2a6656b1ea6c0ff085995b9413dfcfcc413685d4eac9f6"
     }
   },
   "postgres": {

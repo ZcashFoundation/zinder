@@ -47,6 +47,8 @@ pub(crate) const DEFAULT_PARKED_RETENTION_LEASE_DURATION: Duration = Duration::f
 /// Resolved release projector configuration.
 #[derive(Clone, Debug)]
 pub struct ProjectorConfig {
+    /// Bytes reserved on the wallet volume during construction.
+    pub min_free_bytes: u64,
     /// Coordinated deployment profile, when selected.
     pub profile: Option<DeploymentProfile>,
     /// Target Zcash network.
@@ -500,6 +502,7 @@ pub fn projector_config_toml(config: &ProjectorConfig) -> Result<String, Project
             config.wallet_rocksdb_budget,
         ),
         projector: ProjectorSection {
+            min_free_bytes: Some(config.min_free_bytes),
             reorg_window_blocks: Some(config.reorg_window_blocks),
             fence_convergence_timeout_seconds: Some(config.fence_convergence_timeout.as_secs()),
             build: ProjectorBuildSection {
@@ -609,6 +612,10 @@ pub fn resolve_projector_config_from_raw(
     guard_optional_serving_bind("ops.listen_addr", ops_listen_addr, allow_public_bind)?;
 
     Ok(ProjectorConfig {
+        min_free_bytes: raw
+            .projector
+            .min_free_bytes
+            .unwrap_or(zinder_runtime::DEFAULT_DERIVED_MIN_FREE_BYTES),
         profile,
         network,
         storage_data_dir,

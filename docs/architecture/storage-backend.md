@@ -639,8 +639,19 @@ projector discards an unpublished BUILDING wallet before repeating the
 build. A materializer resumes view replay at its durable cursor. Readers
 resolve only the selected directory. A pending migration or a compatibility
 floor above the running version blocks the open without starting a rebuild.
-The previous directory remains available after publication. Canonical
-`migrate prune` leaves derived stores alone.
+The previous directory remains available after publication. Wallet construction
+pauses at a build checkpoint when the wallet volume falls below
+`projector.min_free_bytes` (10 GiB by default). It resumes when the volume
+has 10% more than the floor available. Allow room for the previous generation,
+the replacement, temporary sort files, and writes between checkpoints.
+
+After accepting the new stores, stop all roles and run `zinder migrate prune`
+with the writer's network and paths. It verifies canonical history before
+removing retained canonical, wallet, and view generations. Derived secondaries
+hold shared directory locks for their lifetime. Pruning requires an exclusive
+lock on each retired directory and refuses an active rebuild. The command can
+remove earlier generations before encountering a busy directory. Close the
+reader and rerun it. Keep a separate backup for rollback.
 
 For a matching identity, the binary's schema `B` must fall within the
 inclusive range `compat_floor <= B <= schema_version`. For example, a

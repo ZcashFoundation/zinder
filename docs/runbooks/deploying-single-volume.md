@@ -155,9 +155,13 @@ When a deep reorg or busy-address transition exceeds `projector.follow.max_trans
 
 Recover by setting `ZINDER_PROJECTOR__FOLLOW__MAX_TRANSITION_LOGICAL_BYTES` well above `required_bytes` (at most `1073741824`) and redeploying, adding `1.5x` the added byte delta to container/pod RAM. If `required_bytes` exceeds `1073741824`, rebuild the wallet on a fresh volume and cut over.
 
+## Reclaim space after a rebuild
+
+Allow room for both wallet generations and sort files. The projector pauses construction below `ZINDER_PROJECTOR__MIN_FREE_BYTES` (10 GiB by default) and resumes once 10% more than the floor is free. After verifying the replacement and taking a backup, stop all roles and run `zinder migrate prune` on the mounted volume with the same network and paths. This removes retained canonical, wallet, and view stores. [Retire old generations](deploying-on-a-vm.md#retire-old-generations) describes retrying a busy reader.
+
 ## Serve the Explorer from the same volume
 
-Pass `--preset explorer` (or set `ZINDER_DEPLOYMENT__PROFILE=explorer`) on `zinder serve` to add `zinder-materializer` (Explorer views), `zinder-explorer` (`ExplorerQuery` on `:9068`), and `zinder-compat-cipherscan` (`:9070`). Add RAM and disk beyond the 8 GB `wallet` minimum. After a view container refusal with `REBUILD_REQUIRED`, the materializer replays into a sibling and switches when replay reaches the canonical tip. Keep enough free space for both generations. [View recovery](deploying-on-a-vm.md#add-the-explorer) covers event history gaps and manual recovery.
+Pass `--preset explorer` (or set `ZINDER_DEPLOYMENT__PROFILE=explorer`) on `zinder serve` to add `zinder-materializer` (Explorer views), `zinder-explorer` (`ExplorerQuery` on `:9068`), and `zinder-compat-cipherscan` (`:9070`). Add RAM and disk beyond the 8 GB `wallet` minimum. The materializer automatically rebuilds missing or incompatible views and keeps matching views available. After a view container refusal with `REBUILD_REQUIRED`, the materializer replays into a sibling and switches when replay reaches the canonical tip. Keep enough free space for both generations. [View recovery](deploying-on-a-vm.md#add-the-explorer) covers event history gaps and manual recovery.
 
 ## Standalone canonical writer (`zinder index`)
 
