@@ -378,6 +378,9 @@ pub struct CanonicalOwnerCheckpointReadyEvidence {
     /// Domain-separated SHA-256 of the complete construction-manifest sidecar.
     #[prost(bytes = "vec", tag = "9")]
     pub construction_manifest_sha256: ::prost::alloc::vec::Vec<u8>,
+    /// Canonical replay semantics required by projections and recovery artifacts.
+    #[prost(uint32, tag = "10")]
+    pub replay_contract_version: u32,
 }
 /// Requests a canonical owner checkpoint by an opaque, operator-selected
 /// candidate id. The writer resolves this identifier below its configured

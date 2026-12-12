@@ -18,8 +18,8 @@ use crate::{
 };
 
 use super::{
-    CANONICAL_STORE_IDENTITY, CANONICAL_STORE_SCHEMA_VERSION, CanonicalStoreBuildState,
-    CanonicalStoreError, CanonicalStoreReadyEvidence, ConstructionTreeStateCheckpointPolicy,
+    CANONICAL_STORE_IDENTITY, CanonicalStoreBuildState, CanonicalStoreError,
+    CanonicalStoreReadyEvidence, ConstructionTreeStateCheckpointPolicy,
     activation_schedule::CanonicalActivationSchedule,
     block_replay::CanonicalReplayScan,
     construction_manifest::{
@@ -863,7 +863,7 @@ impl RocksDbCanonicalStore {
         Ok(CanonicalOwnerCheckpointEvidence {
             database_identity: cold_database_identity,
             store_identity: CANONICAL_STORE_IDENTITY,
-            schema_version: CANONICAL_STORE_SCHEMA_VERSION,
+            schema_version: cold_checkpoint.ready_evidence.schema_version,
             build_plan: cold_checkpoint.build_plan.clone(),
             ready_evidence: cold_checkpoint.ready_evidence,
             reorg_policy: cold_checkpoint.reorg_policy(),
@@ -910,7 +910,7 @@ impl RocksDbCanonicalStore {
         Ok(CanonicalOwnerCheckpointEvidence {
             database_identity,
             store_identity: CANONICAL_STORE_IDENTITY,
-            schema_version: CANONICAL_STORE_SCHEMA_VERSION,
+            schema_version: ready_evidence.schema_version,
             build_plan: control.build_plan,
             ready_evidence,
             reorg_policy,
@@ -979,7 +979,6 @@ impl RocksDbCanonicalStore {
         }
         let mut column_families = DB::list_cf(&Options::default(), path)
             .map_err(|source| ready_summary_open_error(path, "column-family discovery", source))?;
-        validate_exact_column_families(path, &mut column_families)?;
         let bounded_open = open_bounded_rocksdb_read_only_probe(
             path,
             &column_families,
@@ -987,6 +986,8 @@ impl RocksDbCanonicalStore {
         )
         .map_err(|source| ready_summary_open_error(path, "read-only open", source))?;
         let db = &bounded_open.db;
+        admit_header(db)?;
+        validate_exact_column_families(path, &mut column_families)?;
         let encoded_control = db
             .get(STORE_CONTROL_KEY)
             .map_err(|source| CanonicalStoreError::RocksDbOperation {
@@ -1399,6 +1400,7 @@ pub(super) fn initialize_store_identity(
     let mut batch = WriteBatch::default();
     let encoded_control = encode_building_store_control(build_plan, cursor_auth_key)
         .map_err(|source| CanonicalStoreError::admission(path, source.to_string()))?;
+    super::CANONICAL_HEADER.initialize(&mut batch);
     batch.put(STORE_CONTROL_KEY, encoded_control);
     let mut options = WriteOptions::default();
     options.disable_wal(false);
@@ -1432,10 +1434,9 @@ fn open_canonical_admission_probe(
     path: &Path,
     resource_budget: RocksDbResourceBudget,
 ) -> Result<BoundedRocksDbOpen, CanonicalStoreError> {
-    let mut column_families = DB::list_cf(&Options::default(), path).map_err(|source| {
+    let column_families = DB::list_cf(&Options::default(), path).map_err(|source| {
         CanonicalStoreError::admission(path, format!("column-family discovery failed: {source}"))
     })?;
-    validate_exact_column_families(path, &mut column_families)?;
     open_bounded_rocksdb_read_only_probe(path, &column_families, resource_budget).map_err(
         |source| CanonicalStoreError::admission(path, format!("read-only open failed: {source}")),
     )
@@ -1490,6 +1491,13 @@ fn validate_stored_data(
     Ok(())
 }
 
+pub(super) fn admit_header(db: &DB) -> Result<u16, CanonicalStoreError> {
+    super::CANONICAL_HEADER.admit_rocksdb(db, |source| CanonicalStoreError::RocksDbOperation {
+        operation: "read canonical header",
+        source,
+    })
+}
+
 #[allow(
     clippy::too_many_lines,
     reason = "one default-family admission pass binds control and every schedule-journal key"
@@ -1499,6 +1507,8 @@ pub(super) fn validate_open_store_control(
     path: &Path,
     expectation: &CanonicalStoreAdmissionExpectation,
 ) -> Result<DecodedStoreControl, CanonicalStoreError> {
+    let schema = admit_header(db)?;
+    validate_exact_column_families(path, &mut db.cf_names())?;
     let mut control = None;
     let mut schedule_keys = Vec::new();
     for row in db.iterator(IteratorMode::Start) {
@@ -1506,7 +1516,8 @@ pub(super) fn validate_open_store_control(
             row.map_err(|source| store_control_iteration_error(path, source))?;
         match key.as_ref() {
             STORE_CONTROL_KEY => control = Some(encoded_control),
-            RETENTION_FLOOR_KEY
+            crate::STORE_HEADER_KEY
+            | RETENTION_FLOOR_KEY
             | PROJECTION_BUILD_LEASE_GENERATION_KEY
             | MEMPOOL_EVENT_SEQUENCE_KEY
             | MEMPOOL_EVENT_RETENTION_FLOOR_KEY => {}
@@ -1524,7 +1535,10 @@ pub(super) fn validate_open_store_control(
     }
     let control =
         control.ok_or_else(|| CanonicalStoreError::admission(path, "store identity is absent"))?;
-    let persisted = decode_store_control(path, &control)?;
+    let mut persisted = decode_store_control(path, &control)?;
+    if let CanonicalStoreBuildState::Ready(ref mut ready) = persisted.build_state {
+        ready.schema_version = schema;
+    }
     if persisted.network != expectation.network {
         return Err(CanonicalStoreError::admission(
             path,
@@ -1994,7 +2008,7 @@ mod tests {
         .ok_or("unadmitted schema marker should be rejected")?;
         assert!(matches!(
             error,
-            CanonicalStoreError::AdmissionRefused { .. }
+            CanonicalStoreError::Header(crate::StoreAdmissionError::RebuildRequired)
         ));
 
         let column_families = DB::list_cf(&Options::default(), &path)?;
@@ -2029,11 +2043,11 @@ mod tests {
     const SCHEMA_V1_ROW: &[u8] = b"v1-compact-block-bytes";
 
     #[test]
-    fn schema_v1_store_is_refused_by_every_v2_open_path_without_mutation()
+    fn pre_header_store_is_refused_before_family_or_row_decoding()
     -> Result<(), Box<dyn std::error::Error>> {
         let temporary = TempDir::new()?;
         let path = temporary.path().join("schema-v1");
-        let mut v1_control = CANONICAL_STORE_IDENTITY.as_bytes().to_vec();
+        let mut v1_control = b"canonical".to_vec();
         v1_control.extend_from_slice(&1_u16.to_le_bytes());
         v1_control.extend_from_slice(&[0x5a; 8]);
         let mut options = Options::default();
@@ -2096,9 +2110,8 @@ mod tests {
                 assert!(
                     matches!(
                         &refusal,
-                        CanonicalStoreError::AdmissionRefused { reason, .. }
-                            if reason.contains("do not exactly match required canonical set")
-                                && reason.contains("compact_block")
+                        CanonicalStoreError::Header(crate::StoreAdmissionError::RebuildRequired)
+                            if refusal.to_string().contains("rebuild")
                     ),
                     "{open_path} / {retention}: {refusal:?}"
                 );
@@ -2151,13 +2164,9 @@ mod tests {
 
             let column_families = DB::list_cf(&Options::default(), &path)?;
             let db = DB::open_cf(&Options::default(), &path, &column_families)?;
-            let mut control = db.get(STORE_CONTROL_KEY)?.ok_or("control should exist")?;
-            let schema_version_start = CANONICAL_STORE_IDENTITY.len();
-            control[schema_version_start..schema_version_start + 2]
-                .copy_from_slice(&7_u16.to_le_bytes());
-            db.put(STORE_CONTROL_KEY, &control)?;
+            let control = db.get(STORE_CONTROL_KEY)?.ok_or("control should exist")?;
+            db.put(crate::STORE_HEADER_KEY, b"canonical\0\x07\0\x07")?;
             drop(db);
-
             let error = RocksDbCanonicalStore::open_ready(
                 &path,
                 &crate::canonical_store::test_network_upgrade_activations(Network::ZcashTestnet)?,
@@ -2167,12 +2176,10 @@ mod tests {
             )
             .err()
             .ok_or("another schema version should be rejected")?;
-            assert!(
-                error
-                    .to_string()
-                    .contains("schema version 7 does not equal required version 4"),
-                "{retention}: {error}"
-            );
+            assert!(matches!(
+                error,
+                CanonicalStoreError::Header(crate::StoreAdmissionError::StoreNewerThanBinary)
+            ));
             assert_eq!(read_control(&path)?, control, "{retention}");
         }
         Ok(())
@@ -2276,9 +2283,46 @@ mod tests {
     }
 
     #[test]
+    fn compatible_newer_header_opens_and_a_journal_fences_even_a_corrupt_control()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory = TempDir::new()?;
+        let path = directory.path().join("canonical");
+        let store = published_store(&path, 2, BlockHeight::new(4), BlockHeight::new(2))?;
+        let db = &store.bounded_open.db;
+        db.put(crate::STORE_HEADER_KEY, b"canonical\x00\x02\x00\x01")?;
+        assert!(RocksDbCanonicalStore::read_ready_summary(&path)?.is_some());
+        drop(store);
+        let activations = super::super::test_network_upgrade_activations(Network::ZcashTestnet)?;
+        let reopened = RocksDbCanonicalStore::open_ready(
+            &path,
+            &activations,
+            RawBlobRetention::All,
+            CanonicalReorgPolicy::new(2)?,
+            RocksDbResourceBudget::for_local_tests(),
+        )?;
+        assert_eq!(reopened.ready_evidence().schema_version, 2);
+        let mut advanced = append_block_five_for_filter_test(reopened, &activations)?;
+        advanced.raise_reorg_policy(CanonicalReorgPolicy::new(3)?)?;
+        let db = &advanced.bounded_open.db;
+        assert_eq!(
+            db.get(crate::STORE_HEADER_KEY)?.as_deref(),
+            Some(b"canonical\x00\x02\x00\x01".as_slice())
+        );
+        db.put(crate::MIGRATION_JOURNAL_KEY, b"")?;
+        db.put(STORE_CONTROL_KEY, b"")?;
+        assert!(matches!(
+            RocksDbCanonicalStore::read_ready_summary(&path),
+            Err(CanonicalStoreError::Header(
+                crate::StoreAdmissionError::MigrationInProgress
+            ))
+        ));
+        Ok(())
+    }
+
+    #[test]
     fn contract_identity_and_schema_are_exact() {
         assert_eq!(CANONICAL_STORE_IDENTITY, "canonical");
-        assert_eq!(CANONICAL_STORE_SCHEMA_VERSION, 4);
+        assert_eq!(CANONICAL_STORE_SCHEMA_VERSION, 1);
     }
 
     fn read_control(path: &Path) -> Result<Vec<u8>, Box<dyn std::error::Error>> {

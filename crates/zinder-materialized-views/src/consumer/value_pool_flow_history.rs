@@ -49,7 +49,7 @@ pub const VALUE_POOL_FLOW_HISTORY_CONSUMER_NAME: MaterializedViewConsumerName =
 pub const VALUE_POOL_FLOW_HISTORY_SCHEMA: MaterializedViewConsumerSchema =
     MaterializedViewConsumerSchema::new(
         VALUE_POOL_FLOW_HISTORY_CONSUMER_NAME,
-        2,
+        1,
         VALUE_POOL_FLOW_HISTORY_COLUMN_FAMILIES,
     );
 
@@ -832,7 +832,7 @@ pub enum ValuePoolFlowHistoryConsumerError {
         /// Observed byte length.
         bytes: usize,
     },
-    /// Primary value bytes do not match schema v2.
+    /// Primary value bytes do not match schema v1.
     #[error("value-pool flow event value has invalid length {bytes}")]
     MalformedEventValue {
         /// Observed byte length.

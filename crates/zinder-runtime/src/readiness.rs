@@ -157,6 +157,14 @@ pub enum ReadinessCause {
     StorageUnavailable,
     /// Persisted store schema is incompatible with this binary.
     SchemaMismatch,
+    /// The canonical store must migrate forward.
+    MigrationRequired,
+    /// A fresh store must be built.
+    RebuildRequired,
+    /// This binary predates the store's compatibility floor.
+    StoreNewerThanBinary,
+    /// The migration journal is present.
+    MigrationInProgress,
     /// Reorg replacement crossed the configured reorg window depth.
     ReorgWindowExceeded {
         /// Number of replaced visible heights.
@@ -423,7 +431,49 @@ impl NodeUnavailableDetail {
     }
 }
 
+impl From<zinder_store::StoreAdmissionError> for ReadinessCause {
+    fn from(error: zinder_store::StoreAdmissionError) -> Self {
+        match error {
+            zinder_store::StoreAdmissionError::MigrationRequired => Self::MigrationRequired,
+            zinder_store::StoreAdmissionError::RebuildRequired => Self::RebuildRequired,
+            zinder_store::StoreAdmissionError::StoreNewerThanBinary => Self::StoreNewerThanBinary,
+            zinder_store::StoreAdmissionError::MigrationInProgress => Self::MigrationInProgress,
+        }
+    }
+}
+
 impl ReadinessCause {
+    /// Returns the stable refusal reason when a store header blocks startup or catch-up.
+    #[must_use]
+    pub const fn store_admission_reason(&self) -> Option<ErrorReason> {
+        match self {
+            Self::MigrationRequired => Some(ErrorReason::MigrationRequired),
+            Self::RebuildRequired => Some(ErrorReason::RebuildRequired),
+            Self::StoreNewerThanBinary => Some(ErrorReason::StoreNewerThanBinary),
+            Self::MigrationInProgress => Some(ErrorReason::MigrationInProgress),
+            Self::Starting
+            | Self::Syncing { .. }
+            | Self::Ready
+            | Self::NodeUnavailable(_)
+            | Self::NodeCapabilityMissing { .. }
+            | Self::StorageUnavailable
+            | Self::SchemaMismatch
+            | Self::ReorgWindowExceeded { .. }
+            | Self::WalletTransitionLimitExceeded { .. }
+            | Self::ReplicaLagging { .. }
+            | Self::ServingPairStale { .. }
+            | Self::WriterStatusUnavailable
+            | Self::IngestControlUnavailable
+            | Self::CanonicalTipUnconfirmed
+            | Self::CursorAtRisk { .. }
+            | Self::CanonicalStoreDamaged { .. }
+            | Self::NodeRetainedHistoryInsufficient { .. }
+            | Self::UpgradeNotDecodable { .. }
+            | Self::ShuttingDown
+            | Self::UpstreamNotReady(_) => None,
+        }
+    }
+
     /// Updates writer-lease freshness and returns the PostgreSQL serving readiness cause.
     #[must_use]
     pub fn observe_postgres_writer_lease(
@@ -464,6 +514,10 @@ impl ReadinessCause {
         "node_capability_missing",
         "storage_unavailable",
         "schema_mismatch",
+        "migration_required",
+        "rebuild_required",
+        "store_newer_than_binary",
+        "migration_in_progress",
         "reorg_window_exceeded",
         "wallet_transition_limit_exceeded",
         "replica_lagging",
@@ -490,6 +544,10 @@ impl ReadinessCause {
             Self::NodeCapabilityMissing { .. } => "node_capability_missing",
             Self::StorageUnavailable => "storage_unavailable",
             Self::SchemaMismatch => "schema_mismatch",
+            Self::MigrationRequired => "migration_required",
+            Self::RebuildRequired => "rebuild_required",
+            Self::StoreNewerThanBinary => "store_newer_than_binary",
+            Self::MigrationInProgress => "migration_in_progress",
             Self::ReorgWindowExceeded { .. } => "reorg_window_exceeded",
             Self::WalletTransitionLimitExceeded { .. } => "wallet_transition_limit_exceeded",
             Self::ReplicaLagging { .. } => "replica_lagging",
@@ -523,6 +581,10 @@ impl ReadinessCause {
             | Self::NodeCapabilityMissing { .. }
             | Self::StorageUnavailable
             | Self::SchemaMismatch
+            | Self::MigrationRequired
+            | Self::RebuildRequired
+            | Self::StoreNewerThanBinary
+            | Self::MigrationInProgress
             | Self::ReorgWindowExceeded { .. }
             | Self::WalletTransitionLimitExceeded { .. }
             | Self::ReplicaLagging { .. }
@@ -1140,8 +1202,9 @@ impl Interceptor for TrafficReadinessInterceptor {
 /// maps to the typed `REORG_WINDOW_EXCEEDED` reason, with
 /// `replacement_depth_blocks`, `reorg_window_blocks`, and, when known,
 /// `covered_depth_blocks` metadata, because
-/// retrying cannot succeed until an operator reconciles the store. Every
-/// other cause maps to `SERVICE_NOT_READY`. A writer held by
+/// retrying cannot succeed until an operator reconciles the store.
+/// Store admission refusals carry their own reasons. Other causes map to
+/// `SERVICE_NOT_READY`. A writer held by
 /// `upgrade_not_decodable` adds `undecodable_height` and
 /// `consensus_branch_id` metadata, and `transaction_version` when the writer
 /// refused a transaction format or bundle rather than a consensus branch.
@@ -1150,6 +1213,14 @@ pub fn not_ready_status(cause: &ReadinessCause) -> Status {
     let readiness_cause = cause.metric_label();
     let mut metadata =
         HashMap::from([(READINESS_CAUSE_KEY.to_owned(), readiness_cause.to_owned())]);
+    if let Some(reason) = cause.store_admission_reason() {
+        return crate::RetryPushback::DoNotRetry.apply(status_with_reason_and_metadata(
+            reason,
+            reason.as_str_name(),
+            ErrorDetails::new(),
+            metadata,
+        ));
+    }
     if let Some(
         halt @ ops_proto::ReorgWindowExceededDetail {
             depth,
@@ -1573,6 +1644,10 @@ impl From<&ReadinessCause> for ops_proto::ReadinessCause {
             ReadinessCause::NodeCapabilityMissing { .. } => Self::NodeCapabilityMissing,
             ReadinessCause::StorageUnavailable => Self::StorageUnavailable,
             ReadinessCause::SchemaMismatch => Self::SchemaMismatch,
+            ReadinessCause::MigrationRequired => Self::MigrationRequired,
+            ReadinessCause::RebuildRequired => Self::RebuildRequired,
+            ReadinessCause::StoreNewerThanBinary => Self::StoreNewerThanBinary,
+            ReadinessCause::MigrationInProgress => Self::MigrationInProgress,
             ReadinessCause::ReorgWindowExceeded { .. } => Self::ReorgWindowExceeded,
             ReadinessCause::WalletTransitionLimitExceeded { .. } => {
                 Self::WalletTransitionLimitExceeded
@@ -1791,6 +1866,10 @@ impl From<&ReadinessCause> for Option<ops_proto::ReadinessCauseDetail> {
             | ReadinessCause::Ready
             | ReadinessCause::StorageUnavailable
             | ReadinessCause::SchemaMismatch
+            | ReadinessCause::MigrationRequired
+            | ReadinessCause::RebuildRequired
+            | ReadinessCause::StoreNewerThanBinary
+            | ReadinessCause::MigrationInProgress
             | ReadinessCause::WriterStatusUnavailable
             | ReadinessCause::IngestControlUnavailable
             | ReadinessCause::CanonicalTipUnconfirmed
@@ -1842,6 +1921,33 @@ mod tests {
     use tonic_types::StatusExt as _;
 
     use super::*;
+
+    #[test]
+    fn admission_refusals_reach_clients_with_distinct_stable_reasons() {
+        use zinder_store::StoreAdmissionError;
+        for (error, reason) in [
+            (StoreAdmissionError::MigrationRequired, "MIGRATION_REQUIRED"),
+            (StoreAdmissionError::RebuildRequired, "REBUILD_REQUIRED"),
+            (
+                StoreAdmissionError::StoreNewerThanBinary,
+                "STORE_NEWER_THAN_BINARY",
+            ),
+            (
+                StoreAdmissionError::MigrationInProgress,
+                "MIGRATION_IN_PROGRESS",
+            ),
+        ] {
+            let status = not_ready_status(&ReadinessCause::from(error));
+            assert_eq!(status.code(), tonic::Code::FailedPrecondition);
+            assert_eq!(
+                status
+                    .get_error_details()
+                    .error_info()
+                    .map(|info| info.reason.as_str()),
+                Some(reason),
+            );
+        }
+    }
 
     #[test]
     fn report_marks_ready_for_ready_cause() {
@@ -2505,6 +2611,10 @@ mod tests {
             ReadinessCause::NodeCapabilityMissing { capability: "test" },
             ReadinessCause::StorageUnavailable,
             ReadinessCause::SchemaMismatch,
+            ReadinessCause::MigrationRequired,
+            ReadinessCause::RebuildRequired,
+            ReadinessCause::StoreNewerThanBinary,
+            ReadinessCause::MigrationInProgress,
             ReadinessCause::ReorgWindowExceeded {
                 depth: 0,
                 configured: 0,
@@ -2573,6 +2683,10 @@ mod tests {
             }
             ReadinessCause::StorageUnavailable => ops_proto::ReadinessCause::StorageUnavailable,
             ReadinessCause::SchemaMismatch => ops_proto::ReadinessCause::SchemaMismatch,
+            ReadinessCause::MigrationRequired => ops_proto::ReadinessCause::MigrationRequired,
+            ReadinessCause::RebuildRequired => ops_proto::ReadinessCause::RebuildRequired,
+            ReadinessCause::StoreNewerThanBinary => ops_proto::ReadinessCause::StoreNewerThanBinary,
+            ReadinessCause::MigrationInProgress => ops_proto::ReadinessCause::MigrationInProgress,
             ReadinessCause::ReorgWindowExceeded { .. } => {
                 ops_proto::ReadinessCause::ReorgWindowExceeded
             }
@@ -2633,6 +2747,10 @@ mod tests {
             },
             ReadinessCause::StorageUnavailable,
             ReadinessCause::SchemaMismatch,
+            ReadinessCause::MigrationRequired,
+            ReadinessCause::RebuildRequired,
+            ReadinessCause::StoreNewerThanBinary,
+            ReadinessCause::MigrationInProgress,
             ReadinessCause::ReorgWindowExceeded {
                 depth: 0,
                 configured: 0,

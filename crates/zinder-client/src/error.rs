@@ -731,6 +731,10 @@ const fn retry_policy_for_remote(reason: &ErrorReason, code: Code) -> RetryPolic
             RetryPolicy::RefreshMempoolSnapshot
         }
         ErrorReason::SchemaMismatch
+        | ErrorReason::MigrationRequired
+        | ErrorReason::RebuildRequired
+        | ErrorReason::StoreNewerThanBinary
+        | ErrorReason::MigrationInProgress
         | ErrorReason::SchemaTooNew
         | ErrorReason::ReorgWindowExceeded
         | ErrorReason::ChainEpochConflict

@@ -357,6 +357,10 @@ async fn refresh_slot_once(
             );
             Err(error)
         }
+        Err(error @ PostgresStoreError::Header(refusal)) => {
+            composed_readiness.publish_input(ReadinessInput::CanonicalCatchup, refusal.into());
+            Err(error)
+        }
         Err(error @ PostgresStoreError::AdmissionRefused { .. }) => {
             composed_readiness.publish_input(
                 ReadinessInput::CanonicalCatchup,

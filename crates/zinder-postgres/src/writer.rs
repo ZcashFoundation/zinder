@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 use tokio_postgres::Transaction;
 use tokio_postgres::types::Type;
 use zinder_core::{
-    ArtifactSchemaVersion, BlockHash, BlockHeight, BlockId, CanonicalBlockFactsSequenceDigest,
+    BlockHash, BlockHeight, BlockId, CanonicalBlockFactsSequenceDigest,
     CanonicalBlockFactsSequenceDigestBuilder, CanonicalBlockFactsSequenceDigestVersion, ChainEpoch,
     ChainEpochId, ChainTipMetadata, Network, NetworkUpgradeActivations, ShieldedProtocol,
     StandardFee, UnixTimestampMillis, decode_canonical_block_replay,
@@ -46,7 +46,6 @@ mod construction_seal;
 
 use construction_seal::{ConstructionLease, ConstructionStageTimers, InFlightSeal, MemorySealJob};
 
-const CURRENT_ARTIFACT_SCHEMA: ArtifactSchemaVersion = ArtifactSchemaVersion::new(1);
 const DEFAULT_LEASE_TTL: Duration = Duration::from_secs(30);
 const MAX_LIVE_TAIL_PRUNE_BATCH: i64 = 256;
 const FAST_LIVE_TAIL_PRUNE: Duration = Duration::from_millis(250);
@@ -817,7 +816,7 @@ impl PostgresCanonicalBuilder {
             visible_tip_hash: visible_tip.hash,
             settled_tip_height: settled_tip.height,
             settled_tip_hash: settled_tip.hash,
-            artifact_schema_version: CURRENT_ARTIFACT_SCHEMA,
+            artifact_schema_version: zinder_store::CURRENT_ARTIFACT_SCHEMA_VERSION,
             tip_metadata: tip_meta,
             created_at,
         };
@@ -1394,7 +1393,7 @@ impl PostgresCanonicalWriter {
             visible_tip_hash: prepared.block_hash,
             settled_tip_height: commit.settled_tip.height,
             settled_tip_hash: commit.settled_tip.hash,
-            artifact_schema_version: CURRENT_ARTIFACT_SCHEMA,
+            artifact_schema_version: zinder_store::CURRENT_ARTIFACT_SCHEMA_VERSION,
             tip_metadata: commit.block.tip_metadata,
             created_at: commit.created_at,
         };
@@ -1822,7 +1821,7 @@ impl PostgresCanonicalWriter {
             visible_tip_hash: last_rep.block_hash,
             settled_tip_height: self.visible_epoch.settled_tip_height,
             settled_tip_hash: self.visible_epoch.settled_tip_hash,
-            artifact_schema_version: CURRENT_ARTIFACT_SCHEMA,
+            artifact_schema_version: zinder_store::CURRENT_ARTIFACT_SCHEMA_VERSION,
             tip_metadata: last_blk.tip_metadata,
             created_at,
         };
@@ -2868,15 +2867,15 @@ async fn check_construction_reset(
     expected_network: &str,
 ) -> Result<(), PostgresStoreError> {
     let identity = txn.query_typed_opt(
-        &format!("SELECT ready, network, schema_version FROM {schema}.store_metadata WHERE id = 1 FOR UPDATE"),
+        &format!("SELECT ready, network, schema_version, store_identity, compat_floor, migration_journal IS NOT NULL AS migrating FROM {schema}.store_metadata WHERE id = 1 FOR UPDATE"),
         &[],
     ).await.map_err(|err| PostgresStoreError::sql("locking canonical store identity for construction", &err))?;
     if let Some(row) = identity {
+        crate::schema::admit_header(&row)?;
         let network: &str = row.get(1);
-        let schema_version: i32 = row.get(2);
-        if network != expected_network || schema_version != CANONICAL_SCHEMA_FORMAT_VERSION {
+        if network != expected_network {
             return Err(PostgresStoreError::admission(format!(
-                "schema '{schema}' has network '{network}' and version {schema_version}, expected '{expected_network}' and version {CANONICAL_SCHEMA_FORMAT_VERSION}"
+                "schema '{schema}' has network '{network}', expected '{expected_network}'"
             )));
         }
         if row.get(0) {
@@ -2956,7 +2955,7 @@ async fn upsert_initial_metadata_txn(
              1,'canonical:' || pg_catalog.gen_random_uuid()::TEXT,$1,$2,$3,$4,$5,$6,$7,$8,$9,$10,1,$11,$12,NULL,$13,FALSE,0,0,$14,0,$15,$9,0,0,$14,$16,0,$17,1,0 \
          ) ON CONFLICT (id) DO UPDATE SET \
              canonical_identity = EXCLUDED.canonical_identity, \
-             schema_version = EXCLUDED.schema_version, network = EXCLUDED.network, \
+             network = EXCLUDED.network, \
              raw_blob_retention = EXCLUDED.raw_blob_retention, \
              reorg_window_blocks = EXCLUDED.reorg_window_blocks, \
              history_first_height = EXCLUDED.history_first_height, \
@@ -2972,7 +2971,7 @@ async fn upsert_initial_metadata_txn(
     txn.execute_typed(
         &meta_sql,
         &[
-            (&CANONICAL_SCHEMA_FORMAT_VERSION, Type::INT4),
+            (&i32::from(CANONICAL_SCHEMA_FORMAT_VERSION), Type::INT4),
             (&row.net_name, Type::TEXT),
             (&row.ret_str, Type::TEXT),
             (&row.reorg_i32, Type::INT4),
@@ -3107,7 +3106,7 @@ async fn load_ready_writer(
                         visible_tip_hash, visible_tip_commitment_sizes, visible_tip_frontiers, \
                         visible_event_sequence, settled_tip_height, settled_tip_hash, \
                         sequence_digest_version, sequence_block_count, sequence_digest, \
-                        oldest_retained_event_sequence, epoch_created_at_ms \
+                        oldest_retained_event_sequence, epoch_created_at_ms, store_identity, compat_floor, migration_journal IS NOT NULL AS migrating \
                  FROM {schema}.store_metadata WHERE id = 1"
             ),
             &[],
@@ -3192,12 +3191,7 @@ async fn admit_ready_metadata_policy(
             schema: schema.to_owned(),
         });
     }
-    let schema_ver: i32 = row.get(0);
-    if schema_ver != CANONICAL_SCHEMA_FORMAT_VERSION {
-        return Err(PostgresStoreError::admission(format!(
-            "unsupported schema_version {schema_ver}"
-        )));
-    }
+    crate::schema::admit_header(row)?;
     let stored_network = zinder_core::wire::decode_zinder_native_chain_name(row.get::<_, &str>(1))
         .map_err(|err| PostgresStoreError::admission(err.to_string()))?;
     if stored_network != params.expected_network {
@@ -3415,7 +3409,7 @@ fn decode_ready_epoch(
         visible_tip_hash,
         settled_tip_height,
         settled_tip_hash,
-        artifact_schema_version: CURRENT_ARTIFACT_SCHEMA,
+        artifact_schema_version: zinder_store::CURRENT_ARTIFACT_SCHEMA_VERSION,
         tip_metadata,
         created_at: UnixTimestampMillis::new(created_ms),
     })

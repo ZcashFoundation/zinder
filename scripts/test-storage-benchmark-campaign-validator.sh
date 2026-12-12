@@ -61,19 +61,12 @@ producer_current_version() {
 
 projection_source=crates/zinder-wallet-projection/src/lib.rs
 canonical_schema="$(producer_store_version CANONICAL_STORE_SCHEMA_VERSION crates/zinder-store/src/canonical_store/mod.rs)"
-projection_schema="$(producer_store_version WALLET_PROJECTION_SCHEMA_VERSION "$projection_source")"
-wallet_schema="$(producer_store_version WALLET_ROCKSDB_SCHEMA_VERSION crates/zinder-wallet-rocksdb/src/store.rs)"
-if [[ "$wallet_schema" == "WALLET_PROJECTION_SCHEMA_VERSION" ]]; then
-  wallet_schema="$projection_schema"
-fi
-value_encoding="$(producer_store_version WALLET_PROJECTION_VALUE_ENCODING_VERSION "$projection_source")"
+wallet_schema="$(producer_store_version WALLET_PROJECTION_SCHEMA_VERSION "$projection_source")"
 replay_format="$(producer_current_version crates/zinder-core/src/canonical_block_replay.rs CanonicalBlockReplayFormatVersion)"
 block_digest="$(producer_current_version crates/zinder-core/src/canonical_block_facts.rs CanonicalBlockFactsDigestVersion)"
 
 check_lifecycle_pin canonical_store_schema_version "$canonical_schema"
 check_lifecycle_pin wallet_store_schema_version "$wallet_schema"
-check_lifecycle_pin wallet_projection_schema_version "$projection_schema"
-check_lifecycle_pin wallet_value_encoding_version "$value_encoding"
 check_lifecycle_pin replay_format_version "$replay_format"
 check_lifecycle_pin block_digest_version "$block_digest"
 
@@ -111,8 +104,6 @@ write_lifecycle_evidence() {
     --argjson cold_validation_seconds "$cold_validation_seconds" \
     --argjson canonical_schema "$canonical_schema" \
     --argjson wallet_schema "$wallet_schema" \
-    --argjson projection_schema "$projection_schema" \
-    --argjson value_encoding "$value_encoding" \
     --argjson replay_format "$replay_format" \
     --argjson block_digest "$block_digest" '
     def canonical_budget: {
@@ -189,9 +180,7 @@ write_lifecycle_evidence() {
         canonical_store_identity: "canonical",
         canonical_store_schema_version: $canonical_schema,
         wallet_store_identity: "wallet",
-        wallet_store_schema_version: $wallet_schema,
-        wallet_projection_schema_version: $projection_schema,
-        wallet_value_encoding_version: $value_encoding
+        wallet_store_schema_version: $wallet_schema
       },
       resource_limits: (
         {
@@ -514,11 +503,9 @@ expect_lifecycle_rejected() {
     fail "lifecycle report $name was accepted"
   fi
 }
-expect_lifecycle_rejected wrong-canonical-store-schema '.contracts.canonical_store_schema_version = 1'
+expect_lifecycle_rejected wrong-canonical-store-schema '.contracts.canonical_store_schema_version = 2'
 expect_lifecycle_rejected wrong-store-schema '.contracts.wallet_store_schema_version = 3'
 expect_lifecycle_rejected wrong-commitment-scheme '.wallet_storage_ready.utxo_summary.commitment_scheme = "lthash16"'
-expect_lifecycle_rejected wrong-projection-schema '.contracts.wallet_projection_schema_version = 3'
-expect_lifecycle_rejected wrong-value-encoding '.contracts.wallet_value_encoding_version = 2'
 expect_lifecycle_rejected wrong-replay-format '.canonical_storage_ready.replay_format_version += 1'
 expect_lifecycle_rejected missing-block-hash-row-count 'del(.wallet_storage_ready.row_counts.block_hash_by_height_count)'
 expect_lifecycle_rejected wrong-block-hash-row-count '.wallet_storage_ready.row_counts.block_hash_by_height_count = 204'
@@ -606,7 +593,7 @@ cat >"$postgres_valid_report" <<'JSON'
     "contract_identity": "canonical-fixture",
     "fixture_format_version": 1,
     "canonical_block_facts_digest_evidence": {
-      "block_digest_version": 3,
+      "block_digest_version": 1,
       "sequence_digest_version": 1,
       "block_count": 10,
       "sequence_digest_sha256": "2222222222222222222222222222222222222222222222222222222222222222"
@@ -907,7 +894,7 @@ expect_postgres_rejected corrupt-digest '.validation.fixture_sequence_digest_mat
 expect_postgres_rejected altered-persisted-digest '.validation.persisted_sequence_digest_hex = "9999999999999999999999999999999999999999999999999999999999999999"'
 expect_postgres_rejected missing-persisted-digest 'del(.validation.persisted_sequence_digest_hex)'
 expect_postgres_rejected missing-fixture-digest 'del(.fixture.canonical_block_facts_digest_evidence.sequence_digest_sha256)'
-expect_postgres_rejected retired-v2-block-digest '.fixture.canonical_block_facts_digest_evidence.block_digest_version = 2'
+expect_postgres_rejected unsupported-block-digest '.fixture.canonical_block_facts_digest_evidence.block_digest_version = 2'
 expect_postgres_rejected missing-block-digest-version 'del(.fixture.canonical_block_facts_digest_evidence.block_digest_version)'
 expect_postgres_rejected unsupported-sequence-digest-version '.fixture.canonical_block_facts_digest_evidence.sequence_digest_version = 2'
 expect_postgres_rejected mismatched-digest-block-count '.fixture.canonical_block_facts_digest_evidence.block_count = 9'

@@ -48,7 +48,7 @@ pub const BLOCK_SUMMARY_CAPABILITIES: &[&str] = &[
 pub const BLOCK_SUMMARY_SCHEMA: MaterializedViewConsumerSchema =
     MaterializedViewConsumerSchema::new(
         BLOCK_SUMMARY_CONSUMER_NAME,
-        2,
+        1,
         &[BLOCK_SUMMARY_COLUMN_FAMILY],
     );
 

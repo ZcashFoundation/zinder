@@ -1,18 +1,14 @@
 //! Wallet projection build, readiness, and control contracts.
 
 use zinder_core::{
-    BlockHash, BlockHeight, BlockId, CanonicalBlockFactsSequenceDigest,
-    CanonicalBlockFactsSequenceDigestVersion, ChainEpochId, Network, TransparentUtxoSetCommitment,
-    UTXO_SET_COMMITMENT_LEN, UtxoSetCommitmentScheme,
+    BlockHash, BlockHeight, BlockId, CANONICAL_REPLAY_CONTRACT_VERSION, CANONICAL_STORE_IDENTITY,
+    CanonicalBlockFactsSequenceDigest, CanonicalBlockFactsSequenceDigestVersion, ChainEpochId,
+    Network, TransparentUtxoSetCommitment, UTXO_SET_COMMITMENT_LEN, UtxoSetCommitmentScheme,
 };
 
 use crate::{
-    REQUIRED_CANONICAL_FACTS_DIGEST_VERSION, REQUIRED_CANONICAL_REPLAY_FORMAT_VERSION,
-    REQUIRED_CANONICAL_SEQUENCE_DIGEST_VERSION, REQUIRED_CANONICAL_STORE_SCHEMA_VERSION,
     WALLET_PROJECTION_ACCUMULATOR_LEN, WALLET_PROJECTION_ACCUMULATOR_VERSION,
-    WALLET_PROJECTION_SCHEMA_VERSION, WALLET_PROJECTION_STORE_IDENTITY,
-    WALLET_PROJECTION_VALUE_ENCODING_VERSION, WalletProjectionAccumulator,
-    WalletProjectionContractError,
+    WalletProjectionAccumulator, WalletProjectionContractError,
 };
 
 const WALLET_PROJECTION_EVENT_CURSOR_VERSION: u8 = 1;
@@ -295,14 +291,9 @@ impl WalletStoreControlRecord {
     /// Encodes the exact, single-version wallet control record.
     pub fn encode(&self) -> Result<Vec<u8>, WalletProjectionContractError> {
         let mut bytes = Vec::new();
-        bytes.extend_from_slice(WALLET_PROJECTION_STORE_IDENTITY);
-        bytes.extend_from_slice(&WALLET_PROJECTION_SCHEMA_VERSION.to_be_bytes());
-        bytes.extend_from_slice(&WALLET_PROJECTION_VALUE_ENCODING_VERSION.to_be_bytes());
+        bytes.extend_from_slice(CANONICAL_STORE_IDENTITY.as_bytes());
+        bytes.extend_from_slice(&CANONICAL_REPLAY_CONTRACT_VERSION.to_be_bytes());
         bytes.extend_from_slice(&self.network.id().to_be_bytes());
-        bytes.extend_from_slice(&REQUIRED_CANONICAL_STORE_SCHEMA_VERSION.to_be_bytes());
-        bytes.extend_from_slice(&REQUIRED_CANONICAL_REPLAY_FORMAT_VERSION.to_be_bytes());
-        bytes.extend_from_slice(&REQUIRED_CANONICAL_FACTS_DIGEST_VERSION.to_be_bytes());
-        bytes.extend_from_slice(&REQUIRED_CANONICAL_SEQUENCE_DIGEST_VERSION.to_be_bytes());
         bytes.extend_from_slice(&self.supported_reorg_depth.to_be_bytes());
         bytes.extend_from_slice(&self.writer_generation.to_be_bytes());
         match &self.build_state {
@@ -321,16 +312,15 @@ impl WalletStoreControlRecord {
     /// Decodes and validates one exact wallet control record.
     pub fn decode(encoded: &[u8]) -> Result<Self, WalletProjectionContractError> {
         let mut decoder = WalletControlDecoder::new(encoded);
-        let identity = decoder.read_bytes(WALLET_PROJECTION_STORE_IDENTITY.len())?;
-        if identity != WALLET_PROJECTION_STORE_IDENTITY {
-            return Err(WalletProjectionContractError::DurableIdentityMismatch {
-                field: "wallet store control",
-            });
+        if decoder.read_bytes(CANONICAL_STORE_IDENTITY.len())?
+            != CANONICAL_STORE_IDENTITY.as_bytes()
+        {
+            return Err(WalletProjectionContractError::CanonicalIdentityMismatch);
         }
-        decoder.require_projection_schema_version()?;
-        decoder.require_u16(
-            "wallet projection value encoding version",
-            WALLET_PROJECTION_VALUE_ENCODING_VERSION,
+        require_canonical_contract(
+            "replay contract",
+            u64::from(decoder.read_u16()?),
+            u64::from(CANONICAL_REPLAY_CONTRACT_VERSION),
         )?;
         let network_id = decoder.read_u32()?;
         let network = Network::from_id(network_id).ok_or_else(|| {
@@ -339,30 +329,6 @@ impl WalletStoreControlRecord {
                 encoded: u64::from(network_id),
             }
         })?;
-        let canonical_store_schema = decoder.read_u16()?;
-        require_canonical_contract(
-            "store schema",
-            u64::from(canonical_store_schema),
-            u64::from(REQUIRED_CANONICAL_STORE_SCHEMA_VERSION),
-        )?;
-        let canonical_replay_format = decoder.read_u32()?;
-        require_canonical_contract(
-            "replay format",
-            u64::from(canonical_replay_format),
-            u64::from(REQUIRED_CANONICAL_REPLAY_FORMAT_VERSION),
-        )?;
-        let canonical_facts_digest = decoder.read_u16()?;
-        require_canonical_contract(
-            "facts digest",
-            u64::from(canonical_facts_digest),
-            u64::from(REQUIRED_CANONICAL_FACTS_DIGEST_VERSION),
-        )?;
-        let canonical_sequence_digest = decoder.read_u16()?;
-        require_canonical_contract(
-            "sequence digest",
-            u64::from(canonical_sequence_digest),
-            u64::from(REQUIRED_CANONICAL_SEQUENCE_DIGEST_VERSION),
-        )?;
         let supported_reorg_depth = decoder.read_u32()?;
         let writer_generation = decoder.read_u64()?;
         let build_state = match decoder.read_u8()? {
@@ -506,7 +472,7 @@ impl<'a> WalletControlDecoder<'a> {
     ) -> Result<CanonicalBlockFactsSequenceDigest, WalletProjectionContractError> {
         self.require_u16(
             "wallet source sequence digest version",
-            REQUIRED_CANONICAL_SEQUENCE_DIGEST_VERSION,
+            CanonicalBlockFactsSequenceDigestVersion::CURRENT.value(),
         )?;
         let sequence_block_count = self.read_u64()?;
         let sequence_digest = self.read_array::<32>()?;
@@ -524,19 +490,6 @@ impl<'a> WalletControlDecoder<'a> {
             BlockHeight::new(self.read_u32()?),
             BlockHash::from_bytes(self.read_array::<32>()?),
         ))
-    }
-
-    fn require_projection_schema_version(&mut self) -> Result<(), WalletProjectionContractError> {
-        let encoded = self.read_u16()?;
-        if encoded != WALLET_PROJECTION_SCHEMA_VERSION {
-            return Err(
-                WalletProjectionContractError::UnsupportedWalletProjectionSchemaVersion {
-                    encoded: u64::from(encoded),
-                    supported: WALLET_PROJECTION_SCHEMA_VERSION,
-                },
-            );
-        }
-        Ok(())
     }
 
     fn require_u16(
@@ -698,7 +651,7 @@ fn validate_ready_evidence(
         &evidence.utxo_summary,
     )?;
     if evidence.source_sequence_digest.version().value()
-        != REQUIRED_CANONICAL_SEQUENCE_DIGEST_VERSION
+        != CanonicalBlockFactsSequenceDigestVersion::CURRENT.value()
     {
         return Err(WalletProjectionContractError::ReadySourceSequenceVersionMismatch);
     }
@@ -758,7 +711,8 @@ fn validate_row_evidence(
 mod tests {
     use super::*;
     use zinder_core::{
-        BlockHash, BlockHeight, CanonicalBlockFactsDigest, CanonicalBlockFactsDigestVersion,
+        BlockHash, BlockHeight, CANONICAL_REPLAY_CONTRACT_VERSION, CANONICAL_STORE_IDENTITY,
+        CanonicalBlockFactsDigest, CanonicalBlockFactsDigestVersion,
         CanonicalBlockFactsSequenceDigestBuilder, CanonicalBlockFactsSequenceDigestVersion,
     };
 
@@ -820,28 +774,6 @@ mod tests {
     }
 
     #[test]
-    fn control_decode_rejects_the_pre_reset_wallet_projection_identity() {
-        let control = sample_control(WalletProjectionBuildState::Building(
-            WalletProjectionBuildPlan::new(sample_source_position(1).tip),
-        ));
-        let current = control
-            .encode()
-            .unwrap_or_else(|error| unreachable!("valid building control: {error}"));
-        let mut pre_reset = b"wallet-projection".to_vec();
-        pre_reset.extend_from_slice(&current[WALLET_PROJECTION_STORE_IDENTITY.len()..]);
-
-        assert!(matches!(
-            WalletStoreControlRecord::decode(&pre_reset),
-            Err(
-                WalletProjectionContractError::UnsupportedWalletProjectionSchemaVersion {
-                    encoded: 0x2d70,
-                    ..
-                }
-            )
-        ));
-    }
-
-    #[test]
     fn building_control_has_exact_current_version_bytes() {
         let control = sample_control(WalletProjectionBuildState::Building(
             WalletProjectionBuildPlan::new(sample_source_position(0x0a0b_0c0d).tip),
@@ -852,14 +784,9 @@ mod tests {
         assert_eq!(
             hex::encode(&encoded),
             concat!(
-                "77616c6c6574",
-                "0005",
-                "0004",
-                "00000003",
-                "0004",
-                "00000003",
-                "0003",
+                "63616e6f6e6963616c",
                 "0001",
+                "00000003",
                 "00000064",
                 "0102030405060708",
                 "01",
@@ -878,14 +805,10 @@ mod tests {
         let mut encoded = control
             .encode()
             .unwrap_or_else(|error| unreachable!("valid building control: {error}"));
-        encoded[..WALLET_PROJECTION_STORE_IDENTITY.len()].copy_from_slice(b"canonx");
-        let message = WalletStoreControlRecord::decode(&encoded)
-            .err()
-            .unwrap_or_else(|| unreachable!("a foreign identity was admitted"))
-            .to_string();
+        encoded[0] ^= 1;
         assert_eq!(
-            message,
-            "wallet store control does not begin with the wallet store identity \"wallet\""
+            WalletStoreControlRecord::decode(&encoded),
+            Err(WalletProjectionContractError::CanonicalIdentityMismatch)
         );
     }
 
@@ -917,18 +840,13 @@ mod tests {
     }
 
     #[test]
-    fn ready_control_has_exact_version_four_bytes() {
+    fn ready_control_has_exact_version_one_bytes() {
         let evidence = ready_evidence();
         let control = sample_control(WalletProjectionBuildState::Ready(evidence.clone()));
         let mut expected = Vec::new();
-        expected.extend_from_slice(WALLET_PROJECTION_STORE_IDENTITY);
-        expected.extend_from_slice(&WALLET_PROJECTION_SCHEMA_VERSION.to_be_bytes());
-        expected.extend_from_slice(&WALLET_PROJECTION_VALUE_ENCODING_VERSION.to_be_bytes());
+        expected.extend_from_slice(CANONICAL_STORE_IDENTITY.as_bytes());
+        expected.extend_from_slice(&CANONICAL_REPLAY_CONTRACT_VERSION.to_be_bytes());
         expected.extend_from_slice(&Network::ZcashRegtest.id().to_be_bytes());
-        expected.extend_from_slice(&REQUIRED_CANONICAL_STORE_SCHEMA_VERSION.to_be_bytes());
-        expected.extend_from_slice(&REQUIRED_CANONICAL_REPLAY_FORMAT_VERSION.to_be_bytes());
-        expected.extend_from_slice(&REQUIRED_CANONICAL_FACTS_DIGEST_VERSION.to_be_bytes());
-        expected.extend_from_slice(&REQUIRED_CANONICAL_SEQUENCE_DIGEST_VERSION.to_be_bytes());
         expected.extend_from_slice(&100u32.to_be_bytes());
         expected.extend_from_slice(&0x0102_0304_0506_0708u64.to_be_bytes());
         expected.push(2);
@@ -977,72 +895,19 @@ mod tests {
             .encode()
             .unwrap_or_else(|error| unreachable!("valid building control: {error}"));
 
-        let schema_offset = WALLET_PROJECTION_STORE_IDENTITY.len();
-        for unsupported_schema in [
-            WALLET_PROJECTION_SCHEMA_VERSION - 1,
-            WALLET_PROJECTION_SCHEMA_VERSION + 1,
-        ] {
-            let mut wrong_schema = encoded.clone();
-            wrong_schema[schema_offset..schema_offset + 2]
-                .copy_from_slice(&unsupported_schema.to_be_bytes());
-            assert_eq!(
-                WalletStoreControlRecord::decode(&wrong_schema),
-                Err(
-                    WalletProjectionContractError::UnsupportedWalletProjectionSchemaVersion {
-                        encoded: u64::from(unsupported_schema),
-                        supported: WALLET_PROJECTION_SCHEMA_VERSION,
-                    }
-                )
-            );
-        }
-
-        let encoding_offset = schema_offset + 2;
-        for unsupported_encoding in [3_u16, 5_u16] {
-            let mut wrong_encoding = encoded.clone();
-            wrong_encoding[encoding_offset..encoding_offset + 2]
-                .copy_from_slice(&unsupported_encoding.to_be_bytes());
-            assert_eq!(
-                WalletStoreControlRecord::decode(&wrong_encoding),
-                Err(WalletProjectionContractError::UnsupportedEncodedValue {
-                    field: "wallet projection value encoding version",
-                    encoded: u64::from(unsupported_encoding),
-                })
-            );
-        }
-
-        // Earlier releases recorded replay format 1 or 2 and facts digest 1 or 2.
-        let replay_offset = encoding_offset + 2 + 4 + 2;
-        for recorded in [1_u32, 2_u32] {
-            let mut earlier_replay = encoded.clone();
-            earlier_replay[replay_offset..replay_offset + 4]
-                .copy_from_slice(&recorded.to_be_bytes());
-            assert_eq!(
-                WalletStoreControlRecord::decode(&earlier_replay),
-                Err(WalletProjectionContractError::CanonicalContractMismatch {
-                    contract: "replay format",
-                    recorded: u64::from(recorded),
-                    canonical: 3,
-                })
-            );
-        }
-        let facts_digest_offset = replay_offset + 4;
-        for recorded in [1_u16, 2_u16] {
-            let mut earlier_facts_digest = encoded.clone();
-            earlier_facts_digest[facts_digest_offset..facts_digest_offset + 2]
-                .copy_from_slice(&recorded.to_be_bytes());
-            assert_eq!(
-                WalletStoreControlRecord::decode(&earlier_facts_digest),
-                Err(WalletProjectionContractError::CanonicalContractMismatch {
-                    contract: "facts digest",
-                    recorded: u64::from(recorded),
-                    canonical: 3,
-                })
-            );
-        }
-
+        let replay_offset = CANONICAL_STORE_IDENTITY.len();
+        let mut wrong_contract = encoded.clone();
+        wrong_contract[replay_offset..replay_offset + 2].copy_from_slice(&2_u16.to_be_bytes());
+        assert_eq!(
+            WalletStoreControlRecord::decode(&wrong_contract),
+            Err(WalletProjectionContractError::CanonicalContractMismatch {
+                contract: "replay contract",
+                recorded: 2,
+                canonical: 1,
+            })
+        );
         let mut unknown_state = encoded.clone();
-        let state_offset =
-            WALLET_PROJECTION_STORE_IDENTITY.len() + 2 + 2 + 4 + 2 + 4 + 2 + 2 + 4 + 8;
+        let state_offset = replay_offset + 2 + 4 + 4 + 8;
         unknown_state[state_offset] = 3;
         assert!(matches!(
             WalletStoreControlRecord::decode(&unknown_state),

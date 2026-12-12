@@ -32,7 +32,7 @@ pub const MEMPOOL_EVENT_COUNTS_CONSUMER_NAME: MaterializedViewConsumerName =
 pub const MEMPOOL_EVENT_COUNTS_SCHEMA: MaterializedViewConsumerSchema =
     MaterializedViewConsumerSchema::new(
         MEMPOOL_EVENT_COUNTS_CONSUMER_NAME,
-        2,
+        1,
         &[MEMPOOL_EVENT_COUNTS_COLUMN_FAMILY],
     );
 

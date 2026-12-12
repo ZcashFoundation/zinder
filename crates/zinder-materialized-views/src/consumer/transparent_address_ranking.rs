@@ -56,7 +56,7 @@ pub const TRANSPARENT_ADDRESS_RANKING_CONSUMER_NAME: MaterializedViewConsumerNam
 pub const TRANSPARENT_ADDRESS_RANKING_SCHEMA: MaterializedViewConsumerSchema =
     MaterializedViewConsumerSchema::new(
         TRANSPARENT_ADDRESS_RANKING_CONSUMER_NAME,
-        3,
+        1,
         TRANSPARENT_ADDRESS_RANKING_COLUMN_FAMILIES,
     );
 

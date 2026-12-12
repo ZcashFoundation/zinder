@@ -2443,6 +2443,10 @@ fn refresh_failure_is_routine_lag(
 /// replica lag rather than as a storage failure.
 fn refresh_failure_not_ready_cause(error: &WalletServingPairError) -> Option<ReadinessCause> {
     match error {
+        WalletServingPairError::Canonical(CanonicalStoreError::Header(refusal))
+        | WalletServingPairError::Wallet(RocksDbWalletError::Header(refusal)) => {
+            Some((*refusal).into())
+        }
         WalletServingPairError::WriterStatusRpc(_) => Some(ReadinessCause::WriterStatusUnavailable),
         WalletServingPairError::WriterStatusInvalid
         | WalletServingPairError::WriterFenceMismatch

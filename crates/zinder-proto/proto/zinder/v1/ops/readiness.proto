@@ -87,6 +87,12 @@ enum ReadinessCause {
   // again until the block decodes or the node no longer serves it. Readers
   // keep admitting traffic but refuse calls that answer with the chain tip.
   READINESS_CAUSE_UPGRADE_NOT_DECODABLE = 23;
+
+  // Store header admission.
+  READINESS_CAUSE_MIGRATION_REQUIRED = 24;
+  READINESS_CAUSE_REBUILD_REQUIRED = 25;
+  READINESS_CAUSE_STORE_NEWER_THAN_BINARY = 26;
+  READINESS_CAUSE_MIGRATION_IN_PROGRESS = 27;
 }
 
 // Snapshot of the current readiness state surfaced to operators and orchestrators.

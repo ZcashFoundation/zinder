@@ -31,17 +31,15 @@ use zinder_store::{
 #[cfg(unix)]
 use zinder_testkit::process_crash;
 use zinder_wallet_projection::{
-    REQUIRED_CANONICAL_FACTS_DIGEST_VERSION, REQUIRED_CANONICAL_REPLAY_FORMAT_VERSION,
-    REQUIRED_CANONICAL_SEQUENCE_DIGEST_VERSION, REQUIRED_CANONICAL_STORE_SCHEMA_VERSION,
-    WALLET_PROJECTION_STORE_IDENTITY, WALLET_STORE_CONTROL_KEY, WalletAddressTransactionKey,
-    WalletAddressUnspentOutputKey, WalletCanonicalSourceIdentity, WalletProjectionContractError,
-    WalletProjectionFamilyRowCounts,
+    WALLET_PROJECTION_SCHEMA_VERSION, WALLET_PROJECTION_STORE_IDENTITY, WALLET_STORE_CONTROL_KEY,
+    WalletAddressTransactionKey, WalletAddressUnspentOutputKey, WalletCanonicalSourceIdentity,
+    WalletProjectionContractError, WalletProjectionFamilyRowCounts,
 };
 use zinder_wallet_rocksdb::{
     RocksDbWalletBuildOptions, RocksDbWalletBuildOutcome, RocksDbWalletBuildReport,
     RocksDbWalletBuildStore, RocksDbWalletError, RocksDbWalletFollowingStore,
-    RocksDbWalletSecondary, RocksDbWalletStore, WALLET_ROCKSDB_SCHEMA_VERSION,
-    WalletProjectionReplaySource, WalletRecoveryAdmissionConfig, build_wallet_from_canonical,
+    RocksDbWalletSecondary, RocksDbWalletStore, WalletProjectionReplaySource,
+    WalletRecoveryAdmissionConfig, build_wallet_from_canonical,
     build_wallet_from_canonical_secondary,
 };
 
@@ -253,7 +251,7 @@ fn owner_checkpoints_are_cold_admitted_and_remain_exact_after_sources_advance()
     );
     assert_eq!(
         wallet_checkpoint.schema_version,
-        WALLET_ROCKSDB_SCHEMA_VERSION
+        WALLET_PROJECTION_SCHEMA_VERSION
     );
     assert_eq!(wallet_checkpoint.network, Network::ZcashRegtest);
     assert_eq!(wallet_checkpoint.ready_evidence, wallet_before);
@@ -505,7 +503,7 @@ fn fixed_tip_build_matches_exact_version_one_wallet_contract()
     let canonical_store = build_ready_canonical_store(&temporary, &fixture)?;
     assert_eq!(
         canonical_store.ready_evidence().schema_version,
-        zinder_wallet_projection::REQUIRED_CANONICAL_STORE_SCHEMA_VERSION
+        CANONICAL_STORE_SCHEMA_VERSION
     );
 
     let outcome = build_wallet_from_canonical(
@@ -958,10 +956,11 @@ impl WalletProjectionReplaySource for SchemaVersionMismatchReplaySource<'_> {
 
     fn wallet_projection_settled_prefix(
         &self,
-        _height: BlockHeight,
+        height: BlockHeight,
     ) -> Result<zinder_store::CanonicalSequenceCheckpoint, CanonicalStoreError> {
         self.scan_invocations.fetch_add(1, Ordering::Relaxed);
-        Err(CanonicalStoreError::ReplayCancelled)
+        self.canonical_store
+            .wallet_projection_settled_prefix(height)
     }
 }
 
@@ -970,7 +969,7 @@ fn schema_version_mismatch_source<'a>(
     scan_invocations: &'a AtomicU64,
 ) -> SchemaVersionMismatchReplaySource<'a> {
     let mut ready = canonical_store.ready_evidence();
-    ready.schema_version = REQUIRED_CANONICAL_STORE_SCHEMA_VERSION.saturating_add(1);
+    ready.schema_version = CANONICAL_STORE_SCHEMA_VERSION.saturating_add(1);
     SchemaVersionMismatchReplaySource {
         canonical_store,
         ready,
@@ -979,33 +978,7 @@ fn schema_version_mismatch_source<'a>(
 }
 
 #[test]
-fn canonical_ready_evidence_records_the_versions_the_wallet_store_requires()
--> Result<(), Box<dyn std::error::Error>> {
-    let temporary = TempDir::new()?;
-    let canonical_store = build_ready_canonical_store(&temporary, &wallet_baseline_fixture())?;
-    let ready = canonical_store.ready_evidence();
-
-    assert_eq!(
-        ready.schema_version,
-        REQUIRED_CANONICAL_STORE_SCHEMA_VERSION
-    );
-    assert_eq!(
-        ready.replay_format_version.value(),
-        REQUIRED_CANONICAL_REPLAY_FORMAT_VERSION
-    );
-    assert_eq!(
-        ready.block_digest_version.value(),
-        REQUIRED_CANONICAL_FACTS_DIGEST_VERSION
-    );
-    assert_eq!(
-        ready.sequence_digest_version.value(),
-        REQUIRED_CANONICAL_SEQUENCE_DIGEST_VERSION
-    );
-    Ok(())
-}
-
-#[test]
-fn a_wallet_store_recording_another_canonical_facts_digest_is_refused()
+fn a_wallet_store_recording_another_replay_contract_is_refused()
 -> Result<(), Box<dyn std::error::Error>> {
     let temporary = TempDir::new()?;
     let canonical_store = build_ready_canonical_store(&temporary, &wallet_baseline_fixture())?;
@@ -1018,7 +991,6 @@ fn a_wallet_store_recording_another_canonical_facts_digest_is_refused()
     let expected_source = outcome.report.canonical_source_identity();
     drop(outcome.store);
 
-    // Record facts digest 1, as a wallet built before version 2 would.
     {
         let families = rust_rocksdb::DB::list_cf(&rust_rocksdb::Options::default(), &wallet_path)?;
         let wallet =
@@ -1026,22 +998,18 @@ fn a_wallet_store_recording_another_canonical_facts_digest_is_refused()
         let mut control = wallet
             .get(WALLET_STORE_CONTROL_KEY)?
             .ok_or("missing wallet store control")?;
-        let facts_digest_offset = WALLET_PROJECTION_STORE_IDENTITY.len() + 2 + 2 + 4 + 2 + 4;
-        let facts_digest = control
-            .get_mut(facts_digest_offset..facts_digest_offset + 2)
+        let replay_contract_offset = CANONICAL_STORE_IDENTITY.len();
+        let replay_contract = control
+            .get_mut(replay_contract_offset..replay_contract_offset + 2)
             .ok_or("short wallet store control")?;
         assert_eq!(
-            facts_digest,
-            REQUIRED_CANONICAL_FACTS_DIGEST_VERSION.to_be_bytes()
+            replay_contract,
+            zinder_core::CANONICAL_REPLAY_CONTRACT_VERSION.to_be_bytes()
         );
-        facts_digest.copy_from_slice(&1_u16.to_be_bytes());
+        replay_contract.copy_from_slice(&2_u16.to_be_bytes());
         wallet.put(WALLET_STORE_CONTROL_KEY, control)?;
     }
 
-    let canonical_facts_digest = canonical_store
-        .ready_evidence()
-        .block_digest_version
-        .value();
     assert!(matches!(
         RocksDbWalletStore::open_ready(
             &wallet_path,
@@ -1049,19 +1017,15 @@ fn a_wallet_store_recording_another_canonical_facts_digest_is_refused()
             expected_source,
             RocksDbResourceBudget::for_local_tests(),
         ),
-        Err(RocksDbWalletError::Contract(
-            WalletProjectionContractError::CanonicalContractMismatch {
-                contract: "facts digest",
-                recorded: 1,
-                canonical,
-            }
-        )) if canonical == u64::from(canonical_facts_digest)
+        Err(RocksDbWalletError::Header(
+            zinder_store::StoreAdmissionError::RebuildRequired
+        ))
     ));
     Ok(())
 }
 
 #[test]
-fn canonical_schema_mismatch_is_rejected_at_build_startup_before_scanning_or_creating_paths()
+fn compatible_canonical_schema_does_not_invalidate_wallet_replay()
 -> Result<(), Box<dyn std::error::Error>> {
     let temporary = TempDir::new()?;
     let fixture = wallet_baseline_fixture();
@@ -1069,23 +1033,12 @@ fn canonical_schema_mismatch_is_rejected_at_build_startup_before_scanning_or_cre
     let scan_invocations = AtomicU64::new(0);
     let source = schema_version_mismatch_source(&canonical_store, &scan_invocations);
     let wallet_path = temporary.path().join("wallet-schema-mismatch");
-    let staging_path = temporary
-        .path()
-        .join("wallet-schema-mismatch.projection-load-staging");
-    let initialization_path = temporary.path().join("wallet-schema-mismatch.initializing");
-
-    assert!(matches!(
-        build_wallet_from_canonical(
-            &source,
-            &wallet_path,
-            RocksDbWalletBuildOptions::for_local_tests(),
-        ),
-        Err(RocksDbWalletError::CanonicalSourceFenceMismatch { .. })
-    ));
-    assert_eq!(scan_invocations.load(Ordering::Relaxed), 0);
-    assert!(!wallet_path.exists());
-    assert!(!staging_path.exists());
-    assert!(!initialization_path.exists());
+    let _wallet = build_wallet_from_canonical(
+        &source,
+        &wallet_path,
+        RocksDbWalletBuildOptions::for_local_tests(),
+    )?;
+    assert!(scan_invocations.load(Ordering::Relaxed) > 0);
     Ok(())
 }
 
@@ -1780,9 +1733,9 @@ fn assert_report(outcome: &RocksDbWalletBuildOutcome) {
     assert_eq!(
         outcome.report.projection_digest.as_bytes(),
         [
-            0xa8, 0x86, 0xbb, 0x5a, 0xba, 0xee, 0x7c, 0x0a, 0xf4, 0x05, 0x07, 0x1b, 0xac, 0x19,
-            0x77, 0x09, 0x88, 0x11, 0x20, 0x11, 0x6f, 0xb4, 0x66, 0x6b, 0x84, 0xa2, 0x3f, 0x81,
-            0xb3, 0x0b, 0x2e, 0x7b,
+            0xc7, 0xc7, 0xd4, 0x55, 0x54, 0xa0, 0xf3, 0xc5, 0x3d, 0x62, 0x37, 0x53, 0x60, 0x38,
+            0x70, 0x4b, 0xbd, 0x58, 0x3f, 0x2d, 0x87, 0xe4, 0x71, 0x1d, 0x79, 0x97, 0xfa, 0x34,
+            0x48, 0x49, 0x18, 0x8f,
         ]
     );
     assert_eq!(outcome.report.scanned_block_count, 3);

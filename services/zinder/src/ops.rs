@@ -78,6 +78,9 @@ pub struct RoleOpsSnapshot {
     /// Readiness cause the child role reported, as it serialized it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cause: Option<serde_json::Value>,
+    /// Stable store admission reason when a header blocks this role.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
     /// Optional startup phase reported by the child role.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub phase: Option<String>,
@@ -112,6 +115,7 @@ impl RoleOpsSnapshot {
             state: "starting".to_owned(),
             ready: false,
             cause: None,
+            reason: None,
             phase: None,
             current_height: None,
             target_height: None,
@@ -137,12 +141,14 @@ struct OpsStateInner {
     preset: &'static str,
     network_name: &'static str,
     stage: StartupStage,
+    store_refusal: Option<zinder_store::StoreAdmissionError>,
     roles: Vec<RoleOpsSnapshot>,
 }
 
 impl OpsStateInner {
     fn readiness_status(&self) -> &'static str {
-        if self.stage == StartupStage::Ready
+        if self.store_refusal.is_none()
+            && self.stage == StartupStage::Ready
             && !self.roles.is_empty()
             && self
                 .roles
@@ -171,6 +177,7 @@ impl SharedOpsState {
                 preset,
                 network_name,
                 stage: StartupStage::BootstrappingCanonical,
+                store_refusal: None,
                 roles,
             })),
         }
@@ -181,6 +188,16 @@ impl SharedOpsState {
         let mut guard = self.inner.write();
         guard.stage = stage;
         guard.roles = roles;
+    }
+
+    pub(crate) fn set_store_refusal(&self, refusal: Option<zinder_store::StoreAdmissionError>) {
+        let mut guard = self.inner.write();
+        if guard.store_refusal != refusal
+            && let Some(reason) = refusal
+        {
+            tracing::error!(%reason, "store admission blocks startup");
+        }
+        guard.store_refusal = refusal;
     }
 
     /// Updates only the startup stage while preserving existing role snapshots.
@@ -267,6 +284,19 @@ impl SharedOpsState {
             .max();
         ReadyzResponseBody {
             status: guard.readiness_status(),
+            reason: guard
+                .store_refusal
+                .and_then(|refusal| {
+                    zinder_runtime::ReadinessCause::from(refusal).store_admission_reason()
+                })
+                .map(|reason| reason.as_str_name().to_owned())
+                .or_else(|| {
+                    guard
+                        .roles
+                        .iter()
+                        .filter(|role| role.required && !role.ready)
+                        .find_map(|role| role.reason.clone())
+                }),
             mode: guard.mode,
             preset: guard.preset,
             network: guard.network_name,
@@ -342,6 +372,8 @@ struct HealthzBody {
 #[derive(Serialize)]
 struct ReadyzResponseBody {
     status: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reason: Option<String>,
     mode: &'static str,
     preset: &'static str,
     network: &'static str,
@@ -369,6 +401,9 @@ pub struct ChildReadyzPayload {
     /// `zinder_runtime::ReadinessCause`: a label, or an object whose one key
     /// names the cause and whose value carries its detail.
     pub cause: Option<serde_json::Value>,
+    /// Stable store admission reason when a header blocks this role.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
     /// Child startup phase label.
     pub phase: Option<String>,
     /// Current synced chain height.

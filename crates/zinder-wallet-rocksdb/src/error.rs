@@ -14,6 +14,10 @@ use zinder_wallet_projection::{WalletCanonicalSourceIdentity, WalletProjectionCo
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum RocksDbWalletError {
+    /// The store header refuses admission before layout-specific checks.
+    #[error(transparent)]
+    Header(#[from] zinder_store::StoreAdmissionError),
+
     /// The authenticated canonical replay refused a row or its terminal fence.
     #[error("wallet projection canonical replay failed")]
     CanonicalReplay {
@@ -119,7 +123,9 @@ pub enum RocksDbWalletError {
         observed: Vec<String>,
     },
     /// The default column family did not contain exactly one control record.
-    #[error("wallet RocksDB default column family must contain only store_control")]
+    #[error(
+        "wallet RocksDB default column family must contain only store_header and store_control"
+    )]
     StoreControlCardinalityMismatch,
     /// The singleton wallet control record is absent.
     #[error("wallet RocksDB store_control record is missing")]

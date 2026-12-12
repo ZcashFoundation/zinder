@@ -152,7 +152,7 @@ jq -e \
     and (.hash_hex | hex_bytes(32));
   def sequence_digest:
     exact_keys(["block_count", "block_digest_version", "sequence_digest_version", "sha256"])
-    and .block_digest_version == 3
+    and .block_digest_version == 1
     and .sequence_digest_version == 1
     and (.block_count | positive_integer)
     and (.sha256 | hex_bytes(32));
@@ -457,17 +457,13 @@ jq -e \
       | exact_keys([
           "canonical_store_identity",
           "canonical_store_schema_version",
-          "wallet_projection_schema_version",
           "wallet_store_identity",
-          "wallet_store_schema_version",
-          "wallet_value_encoding_version"
+          "wallet_store_schema_version"
         ])
       and .canonical_store_identity == "canonical"
-      and .canonical_store_schema_version == 4
+      and .canonical_store_schema_version == 1
       and .wallet_store_identity == "wallet"
-      and .wallet_store_schema_version == 5
-      and .wallet_projection_schema_version == 5
-      and .wallet_value_encoding_version == 4)
+      and .wallet_store_schema_version == 1)
     and ((.resource_limits
       | exact_keys(
           [
@@ -628,7 +624,7 @@ jq -e \
           )
       )
       and (.subtree_root_count | nonnegative_integer)
-      and .replay_format_version == 3
+      and .replay_format_version == 1
       and (.sequence_digest | sequence_digest)
       and .sequence_digest.block_count == .block_count
       and (.logical_replay_bytes | positive_integer)

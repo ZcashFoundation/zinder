@@ -244,6 +244,33 @@ async fn stop_supervisor(child: &mut std::process::Child) -> eyre::Result<()> {
 }
 
 #[tokio::test]
+async fn readiness_and_healthcheck_report_a_pre_header_store() -> eyre::Result<()> {
+    let sandbox = TempDir::new()?;
+    let ops_addr = allocate_free_port()?;
+    let path = sandbox.path().join("canonical");
+    rust_rocksdb::DB::open_default(&path)?.put(b"store_control", b"canonical")?;
+    let mut child = start_readers_only(sandbox.path(), &path, "light-wallet", ops_addr)?;
+    let outcome = async {
+        poll_until(&mut child, "store refusal", || async {
+            matches!(http_get(ops_addr, "/readyz").await,
+                Ok((503, body)) if body.contains("REBUILD_REQUIRED"))
+        })
+        .await?;
+        let check =
+            clean_zinder_command(&["healthcheck", "--ready", "--addr", &ops_addr.to_string()])
+                .output()?;
+        assert!(!check.status.success());
+        assert!(String::from_utf8(check.stderr)?.contains("REBUILD_REQUIRED"));
+        stop_supervisor(&mut child).await
+    }
+    .await;
+    if outcome.is_err() {
+        let _ = child.kill();
+    }
+    outcome
+}
+
+#[tokio::test]
 async fn readers_only_waits_for_missing_canonical_store() -> eyre::Result<()> {
     let sandbox = TempDir::new()?;
     let ops_addr = allocate_free_port()?;

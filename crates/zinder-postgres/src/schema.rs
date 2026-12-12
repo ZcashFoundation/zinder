@@ -1,4 +1,4 @@
-//! PostgreSQL canonical schema definition (`postgres-canonical-v4`) and least-privilege setup.
+//! PostgreSQL canonical schema definition (`postgres-canonical-v1`) and least-privilege setup.
 
 use tokio_postgres::types::Type;
 
@@ -6,7 +6,60 @@ use crate::PostgresStoreError;
 use crate::connection::PostgresClientPool;
 
 /// Durable PostgreSQL physical schema version identifier.
-pub const CANONICAL_SCHEMA_FORMAT_VERSION: i32 = 4;
+pub const CANONICAL_SCHEMA_FORMAT_VERSION: u16 = 1;
+
+const POSTGRES_HEADER: zinder_store::StoreHeader = zinder_store::StoreHeader {
+    identity: zinder_store::CANONICAL_STORE_IDENTITY.as_bytes(),
+    schema_version: CANONICAL_SCHEMA_FORMAT_VERSION,
+    compat_floor: 1,
+};
+
+pub(crate) fn admit_header(row: &tokio_postgres::Row) -> Result<(), PostgresStoreError> {
+    let invalid = |_| zinder_store::StoreAdmissionError::RebuildRequired;
+    let version = |name: &str| {
+        let recorded_version = row.try_get::<_, i32>(name).map_err(invalid)?;
+        u16::try_from(recorded_version)
+            .map_err(|_| zinder_store::StoreAdmissionError::RebuildRequired)
+    };
+    POSTGRES_HEADER.admit(
+        row.try_get::<_, &str>("store_identity")
+            .map_err(invalid)?
+            .as_bytes(),
+        version("schema_version")?,
+        version("compat_floor")?,
+        row.try_get("migrating").map_err(invalid)?,
+    )?;
+    Ok(())
+}
+
+/// Only a namespace with no relations can be initialized. A metadata table
+/// without the frozen fields belongs to a different storage lineage.
+pub(crate) async fn probe_header(pool: &PostgresClientPool) -> Result<bool, PostgresStoreError> {
+    let schema = validate_schema_name(pool.schema_name())?;
+    let shape = pool.query_typed_opt(
+        "locating the canonical header",
+        "SELECT EXISTS (SELECT 1 FROM pg_class WHERE relnamespace = to_regnamespace($1)),
+                (SELECT count(*) FROM pg_attribute
+                 WHERE attrelid = to_regclass($1 || '.store_metadata') AND NOT attisdropped
+                   AND attname IN ('store_identity', 'schema_version', 'compat_floor', 'migration_journal'))",
+        &[(&schema, Type::TEXT)],
+    ).await?.ok_or_else(|| PostgresStoreError::admission("missing schema probe"))?;
+    if !shape.get::<_, bool>(0) {
+        return Ok(false);
+    }
+    if shape.get::<_, i64>(1) != 4 {
+        return Err(zinder_store::StoreAdmissionError::RebuildRequired.into());
+    }
+    if let Some(row) = pool.query_typed_opt(
+        "admitting the canonical header",
+        &format!("SELECT store_identity, schema_version, compat_floor, migration_journal IS NOT NULL AS migrating
+                  FROM {schema}.store_metadata WHERE id = 1"),
+        &[],
+    ).await? {
+        admit_header(&row)?;
+    }
+    Ok(true)
+}
 
 const REQUIRED_TABLES: &[&str] = &[
     "store_metadata",
@@ -47,7 +100,7 @@ pub fn validate_schema_name(raw: &str) -> Result<&str, PostgresStoreError> {
     Ok(raw)
 }
 
-/// Verifies all `postgres-canonical-v4` tables exist or creates them when absent.
+/// Verifies all `postgres-canonical-v1` tables exist or creates them when absent.
 ///
 /// Pre-provisioned least-privilege schemas owned by a separate role (where the
 /// writer lacks `CREATE` privileges) pass via `to_regclass` probes without running DDL.
@@ -55,32 +108,7 @@ pub(crate) async fn ensure_schema_initialized(
     pool: &PostgresClientPool,
 ) -> Result<(), PostgresStoreError> {
     let schema = validate_schema_name(pool.schema_name())?;
-    let probe_name = format!("{schema}.store_metadata");
-    let exists: Option<String> = pool
-        .query_typed_opt(
-            "checking postgres canonical schema existence",
-            "SELECT to_regclass($1)::text",
-            &[(&probe_name, Type::TEXT)],
-        )
-        .await?
-        .and_then(|row| row.get(0));
-
-    if exists.is_some() {
-        let version = pool
-            .query_typed_opt(
-                "checking existing canonical schema version",
-                &format!("SELECT schema_version FROM {schema}.store_metadata WHERE id = 1"),
-                &[],
-            )
-            .await?
-            .map(|row| row.get::<_, i32>(0));
-        if let Some(version) = version
-            && version != CANONICAL_SCHEMA_FORMAT_VERSION
-        {
-            return Err(PostgresStoreError::admission(format!(
-                "unsupported schema_version {version}"
-            )));
-        }
+    if probe_header(pool).await? {
         return verify_required_tables_present(pool, schema).await;
     }
 
@@ -212,12 +240,17 @@ fn render_standard_fee_ddl(schema: &str) -> String {
 }
 
 fn render_metadata_and_header_ddl(schema: &str) -> String {
+    let identity = zinder_store::CANONICAL_STORE_IDENTITY;
+    let floor = POSTGRES_HEADER.compat_floor;
     format!(
         r"
 CREATE TABLE IF NOT EXISTS {schema}.store_metadata (
     id SMALLINT PRIMARY KEY CHECK (id = 1),
     canonical_identity TEXT NOT NULL,
+    store_identity TEXT NOT NULL DEFAULT '{identity}',
     schema_version INT4 NOT NULL,
+    compat_floor INT4 NOT NULL DEFAULT {floor},
+    migration_journal BYTEA,
     network TEXT NOT NULL,
     raw_blob_retention TEXT NOT NULL,
     reorg_window_blocks INT4 NOT NULL,

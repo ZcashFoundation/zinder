@@ -61,7 +61,7 @@ pub const TRANSPARENT_OUTPOINT_SPEND_CONSUMER_NAME: MaterializedViewConsumerName
 pub const TRANSPARENT_OUTPOINT_SPEND_SCHEMA: MaterializedViewConsumerSchema =
     MaterializedViewConsumerSchema::new(
         TRANSPARENT_OUTPOINT_SPEND_CONSUMER_NAME,
-        2,
+        1,
         TRANSPARENT_OUTPOINT_SPEND_COLUMN_FAMILIES,
     )
     .with_height_undo_index(TRANSPARENT_OUTPOINT_SPEND_INDEX_COLUMN_FAMILY);

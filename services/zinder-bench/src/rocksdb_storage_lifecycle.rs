@@ -51,13 +51,10 @@ use zinder_store::{
     CanonicalReorgPolicy, CanonicalStoreBuildPlan, CanonicalStoreReadyEvidence, RawBlobRetention,
     RocksDbCanonicalBuilder, RocksDbCanonicalStore, RocksDbResourceBudget,
 };
-use zinder_wallet_projection::{
-    WALLET_PROJECTION_SCHEMA_VERSION, WALLET_PROJECTION_VALUE_ENCODING_VERSION,
-};
+use zinder_wallet_projection::WALLET_PROJECTION_SCHEMA_VERSION;
 use zinder_wallet_rocksdb::{
     RocksDbWalletBuildOptions, RocksDbWalletBuildReport, RocksDbWalletStore,
-    WALLET_ROCKSDB_SCHEMA_VERSION, address_transaction_sort_memory_bytes,
-    build_wallet_from_canonical,
+    address_transaction_sort_memory_bytes, build_wallet_from_canonical,
 };
 
 const DEFAULT_REQUEST_TIMEOUT_SECONDS: u64 = 30;
@@ -605,9 +602,7 @@ async fn run_discovered_lifecycle<S: NodeSource + Clone>(
             canonical_store_identity: CANONICAL_STORE_IDENTITY,
             canonical_store_schema_version: CANONICAL_STORE_SCHEMA_VERSION,
             wallet_store_identity: "wallet",
-            wallet_store_schema_version: WALLET_ROCKSDB_SCHEMA_VERSION,
-            wallet_projection_schema_version: WALLET_PROJECTION_SCHEMA_VERSION,
-            wallet_value_encoding_version: WALLET_PROJECTION_VALUE_ENCODING_VERSION,
+            wallet_store_schema_version: WALLET_PROJECTION_SCHEMA_VERSION,
         },
         resource_limits: StorageLifecycleResourceLimits {
             request_timeout_seconds: validated.request_timeout.as_secs(),

@@ -1208,6 +1208,7 @@ pub(super) fn validate_projection_lifecycle_records(
         })?;
         match key.as_ref() {
             STORE_CONTROL_KEY
+            | crate::STORE_HEADER_KEY
             | RETENTION_FLOOR_KEY
             | PROJECTION_BUILD_LEASE_GENERATION_KEY
             | MEMPOOL_EVENT_SEQUENCE_KEY

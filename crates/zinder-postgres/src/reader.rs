@@ -9,11 +9,10 @@ use parking_lot::Mutex;
 use tokio_postgres::types::{ToSql, Type};
 use tokio_postgres::{Row, Transaction};
 use zinder_core::{
-    ArtifactSchemaVersion, BlockBlobArtifact, BlockFinalNoteCommitmentRoots, BlockHash,
-    BlockHeaderArtifact, BlockHeight, BlockHeightRange, BlockId, CanonicalBlockFacts,
-    CanonicalBlockFactsSequenceDigest, CanonicalBlockFactsSequenceDigestVersion,
-    CanonicalHistoryBounds, ChainEpoch, ChainEpochId, CommitmentTreeAccumulator,
-    CommitmentTreeCheckpoint, CompactBlockArtifact, ConsensusBranchId,
+    BlockBlobArtifact, BlockFinalNoteCommitmentRoots, BlockHash, BlockHeaderArtifact, BlockHeight,
+    BlockHeightRange, BlockId, CanonicalBlockFacts, CanonicalBlockFactsSequenceDigest,
+    CanonicalBlockFactsSequenceDigestVersion, CanonicalHistoryBounds, ChainEpoch, ChainEpochId,
+    CommitmentTreeAccumulator, CommitmentTreeCheckpoint, CompactBlockArtifact, ConsensusBranchId,
     DisplacedBlockArchiveCoverage, FinalNoteCommitmentRoot, Network, NetworkUpgradeActivations,
     StandardFee, SubtreeRootArtifact, SubtreeRootHash, SubtreeRootIndex, SubtreeRootRange,
     TransactionBlobArtifact, TransactionId, TransactionLocation, UnixTimestampMillis,
@@ -51,7 +50,7 @@ use crate::reader_segments::{
     read_settled_block_blob, read_settled_commitments, read_settled_compact_blocks_section,
     read_settled_encoded_compact_block, read_settled_replay_facts_section, read_settled_tx_blob,
 };
-use crate::schema::{CANONICAL_SCHEMA_FORMAT_VERSION, validate_schema_name};
+use crate::schema::{admit_header, probe_header, validate_schema_name};
 use crate::tree_state_verification::ObservedVerification;
 use crate::{PostgresSnapshotInvalidation, PostgresStoreError};
 
@@ -163,32 +162,19 @@ pub async fn probe_ready_store(
     let pool = PostgresClientPool::new(pool_config.clone())?;
     let schema = validate_schema_name(pool.schema_name())?.to_owned();
     let expected_net = zinder_core::wire::encode_zinder_native_chain_name(expected_network);
-    let table_name = format!("{schema}.store_metadata");
-    let exists: Option<String> = pool
-        .query_typed_opt(
-            "probing store_metadata existence",
-            "SELECT to_regclass($1)::text",
-            &[(&table_name, Type::TEXT)],
-        )
-        .await?
-        .and_then(|row| row.get(0));
-    if exists.is_none() {
+    if !probe_header(&pool).await? {
         return Ok(false);
     }
-    let sql =
-        format!("SELECT schema_version, network, ready FROM {schema}.store_metadata WHERE id = 1");
+    let sql = format!(
+        "SELECT schema_version, network, ready, store_identity, compat_floor, migration_journal IS NOT NULL AS migrating FROM {schema}.store_metadata WHERE id = 1"
+    );
     let Some(row) = pool
         .query_typed_opt("probing store_metadata ready flag", &sql, &[])
         .await?
     else {
         return Ok(false);
     };
-    let schema_ver: i32 = row.get(0);
-    if schema_ver != CANONICAL_SCHEMA_FORMAT_VERSION {
-        return Err(PostgresStoreError::admission(format!(
-            "unsupported postgres canonical schema_version {schema_ver} != {CANONICAL_SCHEMA_FORMAT_VERSION}"
-        )));
-    }
+    admit_header(&row)?;
     let stored_net: String = row.get(1);
     if stored_net != expected_net {
         return Err(PostgresStoreError::admission(format!(
@@ -319,18 +305,9 @@ impl PostgresCanonicalReader {
         let schema = validate_schema_name(pool.schema_name())?.to_owned();
         let expected_net =
             zinder_core::wire::encode_zinder_native_chain_name(config.expected_network);
-        let probe_name = format!("{schema}.store_metadata");
-        let exists: Option<String> = pool
-            .query_typed_opt(
-                "checking canonical store table presence",
-                "SELECT to_regclass($1)::text",
-                &[(&probe_name, Type::TEXT)],
-            )
-            .await?
-            .and_then(|row| row.get(0));
-        if exists.is_none() {
+        if !probe_header(&pool).await? {
             return Err(PostgresStoreError::admission(format!(
-                "canonical store relation {probe_name} is missing"
+                "canonical store relation {schema}.store_metadata is missing"
             )));
         }
 
@@ -2431,7 +2408,7 @@ fn admission_metadata_sql(schema: &str) -> String {
             pg_catalog.pg_is_in_recovery() AS on_standby, \
             (pg_catalog.pg_is_in_recovery() AND COALESCE(\
                 pg_catalog.pg_last_wal_replay_lsn() < $1::text::pg_lsn, TRUE)) \
-                AS standby_behind_admission \
+                AS standby_behind_admission, store_identity, compat_floor, migration_journal IS NOT NULL AS migrating \
      FROM {schema}.store_metadata WHERE id = 1"
     )
 }
@@ -2737,12 +2714,7 @@ fn decode_admitted_metadata_row(
     expected_network: Network,
     expected_net_name: &'static str,
 ) -> Result<DecodedAdmittedMetadata, PostgresStoreError> {
-    let schema_ver: i32 = row.get(0);
-    if schema_ver != CANONICAL_SCHEMA_FORMAT_VERSION {
-        return Err(PostgresStoreError::admission(format!(
-            "unsupported schema_version {schema_ver} != {CANONICAL_SCHEMA_FORMAT_VERSION}"
-        )));
-    }
+    admit_header(row)?;
     let stored_net: String = row.get(1);
     if stored_net != expected_net_name {
         return Err(PostgresStoreError::admission(format!(
@@ -2842,7 +2814,7 @@ fn decode_admitted_epoch(
         visible_tip_hash,
         settled_tip_height,
         settled_tip_hash,
-        artifact_schema_version: ArtifactSchemaVersion::new(1),
+        artifact_schema_version: zinder_store::CURRENT_ARTIFACT_SCHEMA_VERSION,
         tip_metadata,
         created_at: UnixTimestampMillis::new(epoch_created_at_ms),
     })
@@ -2956,7 +2928,7 @@ fn build_admitted_store_state(
 
 /// Reads the writer's upgrade park row, whatever lease term recorded it.
 ///
-/// The table is part of the `postgres-canonical-v4` schema, so a store
+/// The table is part of the `postgres-canonical-v1` schema, so a store
 /// without it returns the SQL error rather than a store with no hold.
 pub(crate) async fn read_writer_upgrade_park(
     pool: &PostgresClientPool,

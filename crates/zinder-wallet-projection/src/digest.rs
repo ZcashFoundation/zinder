@@ -5,8 +5,7 @@ use zinder_core::{LTHASH16_EXPANSION_LEN, expand_lthash16_element};
 
 use crate::contract_error::encoded_len;
 use crate::{
-    WALLET_PROJECTION_VALUE_ENCODING_VERSION, WalletProjectionContractError,
-    WalletProjectionDigest, WalletProjectionFamilyRowCounts,
+    WalletProjectionContractError, WalletProjectionDigest, WalletProjectionFamilyRowCounts,
 };
 
 /// Version of the full wallet-row accumulator durable encoding.
@@ -333,7 +332,6 @@ fn row_preimage(
     let mut preimage = Vec::new();
     preimage.extend_from_slice(PROJECTION_ROW_DOMAIN);
     preimage.extend_from_slice(&WALLET_PROJECTION_ACCUMULATOR_VERSION.to_be_bytes());
-    preimage.extend_from_slice(&WALLET_PROJECTION_VALUE_ENCODING_VERSION.to_be_bytes());
     preimage.push(family.tag());
     preimage.extend_from_slice(&key_len.to_be_bytes());
     preimage.extend_from_slice(key);
@@ -795,10 +793,10 @@ mod tests {
                 hex::encode(builder.finish().as_bytes()),
             ),
             (
-                "cf4ea1f1c6cfde313f3a87c8e8c4c493".to_owned(),
-                "97c8f2ea124f9818fd9fb35cffedbbe3".to_owned(),
-                "3783d1396d7fa032b536dafc1b6cbd32".to_owned(),
-                "22888511a8f435efc9c212427528fdaedf0fb5effa081b93c722abecbef1d209".to_owned(),
+                "d082a174a807a5ab60a9c2e2c22b0167".to_owned(),
+                "5fd528db97ec86163d814a2f3f6fee35".to_owned(),
+                "8b8e9d38b8cf5b713cc47886b17a07d1".to_owned(),
+                "d03ec5dbb868b0f43c05e85754a8b8767c8f52b5bc7a8ff3c5e7dfe0b6da76c6".to_owned(),
             )
         );
         Ok(())

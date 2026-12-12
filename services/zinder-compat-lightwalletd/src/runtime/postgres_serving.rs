@@ -402,6 +402,9 @@ fn spawn_postgres_refresh_task(
                 Err(PostgresStoreError::StoreNotReady { .. }) => {
                     serving_readiness.publish_storage(ReadinessState::syncing(None, None, None));
                 }
+                Err(PostgresStoreError::Header(refusal)) => {
+                    serving_readiness.publish_storage(ReadinessState::not_ready(refusal.into()));
+                }
                 Err(error) if error.is_fatal_for_reader() => {
                     serving_readiness
                         .publish_storage(ReadinessState::not_ready(ReadinessCause::SchemaMismatch));

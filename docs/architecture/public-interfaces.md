@@ -60,12 +60,10 @@ are optional explorer aggregates. Use `canonical`, `wallet projection`, and
 | `zip317_conventional_fee_zat` | The conventional fee: the ZIP 317 fee a wallet should attach to a transaction of that shape, priced for its network and height. The only conventional-fee derivation. | `zinder-core` |
 
 Native services advertise network contract revision 18. Store admission checks
-the on-disk persistence schema independently (`CANONICAL_STORE_SCHEMA_VERSION = 4`).
-The canonical replay format (`CanonicalBlockReplayFormatVersion`, currently 3)
-and the facts digest (`CanonicalBlockFactsDigestVersion`, currently 3) have
-their own versions.
-In 0.x, schema cutovers require fresh canonical, wallet, and materialized-view
-stores. Capture state bundles and recovery archives again after rebuilding.
+the [store header](storage-backend.md#schema-admission) independently.
+Wallet projections, state bundles, and edge snapshots bind to the canonical
+identity and `CANONICAL_REPLAY_CONTRACT_VERSION`. Replay and facts digest tags
+select the codecs for individual records.
 
 ### Serving
 

@@ -51,7 +51,7 @@ pub const TRANSACTION_COMPONENT_SUMMARY_CONSUMER_NAME: MaterializedViewConsumerN
 pub const TRANSACTION_COMPONENT_SUMMARY_SCHEMA: MaterializedViewConsumerSchema =
     MaterializedViewConsumerSchema::new(
         TRANSACTION_COMPONENT_SUMMARY_CONSUMER_NAME,
-        2,
+        1,
         TRANSACTION_COMPONENT_SUMMARY_COLUMN_FAMILIES,
     );
 

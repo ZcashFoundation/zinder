@@ -32,18 +32,18 @@ pub enum CanonicalBlockFactsDigestVersion {
     /// Tagged fact encoding that records each transaction's transparent input
     /// and output serialized sizes and any version 7 ZIP 233 NSM removal
     /// amount.
-    V3,
+    V1,
 }
 
 impl CanonicalBlockFactsDigestVersion {
     /// Version emitted by new reference-digest computations.
-    pub const CURRENT: Self = Self::V3;
+    pub const CURRENT: Self = Self::V1;
 
     /// Returns the stable numeric version written into digest preimages.
     #[must_use]
     pub const fn value(self) -> u16 {
         match self {
-            Self::V3 => 3,
+            Self::V1 => 1,
         }
     }
 }
@@ -60,7 +60,7 @@ impl TryFrom<u16> for CanonicalBlockFactsDigestVersion {
 
     fn try_from(encoded_version: u16) -> Result<Self, Self::Error> {
         match encoded_version {
-            3 => Ok(Self::V3),
+            1 => Ok(Self::V1),
             _ => Err(UnsupportedCanonicalBlockFactsDigestVersion { encoded_version }),
         }
     }
@@ -164,7 +164,7 @@ impl CanonicalBlockFactsDigest {
         reference_encoding: &[u8],
     ) -> Self {
         let bytes = match version {
-            CanonicalBlockFactsDigestVersion::V3 => {
+            CanonicalBlockFactsDigestVersion::V1 => {
                 sha256_domain_and_bytes(BLOCK_DIGEST_DOMAIN, reference_encoding)
             }
         };
@@ -411,7 +411,7 @@ impl CanonicalBlockFacts {
         version: CanonicalBlockFactsDigestVersion,
     ) -> CanonicalBlockFactsReferenceEncoding {
         let bytes = match version {
-            CanonicalBlockFactsDigestVersion::V3 => tagged_reference_encoding(self, version),
+            CanonicalBlockFactsDigestVersion::V1 => tagged_reference_encoding(self, version),
         };
         CanonicalBlockFactsReferenceEncoding { version, bytes }
     }
@@ -859,11 +859,11 @@ mod tests {
     #[test]
     fn persisted_digest_versions_fail_closed_when_unknown() {
         assert_eq!(
-            CanonicalBlockFactsDigestVersion::try_from(3),
-            Ok(CanonicalBlockFactsDigestVersion::V3)
+            CanonicalBlockFactsDigestVersion::try_from(1),
+            Ok(CanonicalBlockFactsDigestVersion::V1)
         );
         assert!(CanonicalBlockFactsDigestVersion::try_from(0).is_err());
-        assert!(CanonicalBlockFactsDigestVersion::try_from(1).is_err());
+        assert!(CanonicalBlockFactsDigestVersion::try_from(3).is_err());
         assert!(CanonicalBlockFactsDigestVersion::try_from(2).is_err());
         assert!(CanonicalBlockFactsDigestVersion::try_from(4).is_err());
         assert_eq!(
@@ -899,11 +899,11 @@ mod tests {
     fn sequence_digest_v1_matches_known_answers_and_resumes_at_every_split() {
         let version = CanonicalBlockFactsSequenceDigestVersion::V1;
         let first = CanonicalBlockFactsDigest::from_reference_encoding(
-            CanonicalBlockFactsDigestVersion::V3,
+            CanonicalBlockFactsDigestVersion::V1,
             b"first",
         );
         let second = CanonicalBlockFactsDigest::from_reference_encoding(
-            CanonicalBlockFactsDigestVersion::V3,
+            CanonicalBlockFactsDigestVersion::V1,
             b"second",
         );
         let digests = [first, second];
@@ -915,13 +915,13 @@ mod tests {
         assert!(known_answer_builder.try_append(first).is_ok());
         assert_eq!(
             hex::encode(known_answer_builder.clone().finish().as_bytes()),
-            "009e12646f07e7f2bb7c0e578fdb7961d76770557dc0d2a9c09874ba1d084ed1"
+            "7c6ba3c2a4c9742dfcd137cd0f4f67aada0595b59d53b366e34c3089e4845d92"
         );
         assert!(known_answer_builder.try_append(second).is_ok());
         let complete_digest = known_answer_builder.finish();
         assert_eq!(
             hex::encode(complete_digest.as_bytes()),
-            "b090c5b56f227b7609521a5f917ab841dd524323327d96cb10293fd34b30365f"
+            "617127199fc8e94e21802af628b3680834442e4d9ad269bd3c0391851e4aac04"
         );
 
         for split in 0..=digests.len() {

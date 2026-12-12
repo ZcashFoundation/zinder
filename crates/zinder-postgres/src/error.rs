@@ -66,6 +66,10 @@ pub enum PostgresSnapshotInvalidation {
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum PostgresStoreError {
+    /// The store header refuses admission before layout-specific checks.
+    #[error(transparent)]
+    Header(#[from] zinder_store::StoreAdmissionError),
+
     /// Invalid PostgreSQL configuration or schema name.
     #[error("invalid postgres configuration: {reason}")]
     Config {
@@ -321,6 +325,7 @@ impl PostgresStoreError {
             self,
             Self::Config { .. }
                 | Self::Tls { .. }
+                | Self::Header(_)
                 | Self::AdmissionRefused { .. }
                 | Self::ArtifactCorrupt { .. }
         )
@@ -333,6 +338,7 @@ impl PostgresStoreError {
             self,
             Self::Config { .. }
                 | Self::Tls { .. }
+                | Self::Header(_)
                 | Self::AdmissionRefused { .. }
                 | Self::WriterFenceLost { .. }
                 | Self::ArtifactCorrupt { .. }

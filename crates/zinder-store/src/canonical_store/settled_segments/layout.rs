@@ -30,8 +30,6 @@ pub use zinder_segments::catalog::{
 };
 /// Staging directory name under `<store_root>/segments` holding in-flight files.
 pub const SEGMENTS_STAGING_DIR_NAME: &str = ".staging";
-/// Schema revision recorded in [`CanonicalSegmentsManifest`].
-pub(crate) const CANONICAL_SEGMENTS_MANIFEST_SCHEMA_VERSION: u32 = 2;
 /// Binary format version of encoded [`SettledSegmentIndexEntry`] records.
 pub(crate) const SETTLED_SEGMENT_INDEX_FORMAT_V1: u16 = 1;
 
@@ -495,8 +493,6 @@ fn check_entry_contiguity(
 /// JSON-persisted manifest enumerating pinned external settled segments.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct CanonicalSegmentsManifest {
-    /// Manifest format revision (`CANONICAL_SEGMENTS_MANIFEST_SCHEMA_VERSION`).
-    pub(crate) schema_version: u32,
     /// Network shared by every entry in this store.
     pub(crate) network: Network,
     /// Last block pinned in `entries`, or `None` when zero segments are sealed.
@@ -513,7 +509,6 @@ impl CanonicalSegmentsManifest {
     ) -> Result<Self, SettledSegmentsError> {
         let sealed_tip = entries.last().map(|last| last.end_block);
         let manifest = Self {
-            schema_version: CANONICAL_SEGMENTS_MANIFEST_SCHEMA_VERSION,
             network,
             sealed_tip,
             entries,
@@ -522,14 +517,8 @@ impl CanonicalSegmentsManifest {
         Ok(manifest)
     }
 
-    /// Validates schema version, network uniformity, contiguity, and `sealed_tip`.
+    /// Validates network uniformity, contiguity, and `sealed_tip`.
     pub(crate) fn validate(&self) -> Result<(), SettledSegmentsError> {
-        if self.schema_version != CANONICAL_SEGMENTS_MANIFEST_SCHEMA_VERSION {
-            return Err(SettledSegmentsError::InvalidFormat(format!(
-                "unsupported canonical segments manifest version {}",
-                self.schema_version
-            )));
-        }
         let entries_net = validate_contiguous_index_entries(&self.entries)?;
         if let Some(net) = entries_net
             && net != self.network
@@ -822,7 +811,6 @@ fn decode_network_id(network_id: u32) -> Result<Network, SettledSegmentsError> {
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct ManifestJson {
-    schema_version: u32,
     network: String,
     sealed_tip: Option<ManifestBlockIdJson>,
     entries: Vec<ManifestSegmentEntryJson>,
@@ -831,7 +819,6 @@ struct ManifestJson {
 impl ManifestJson {
     fn from_domain(manifest: &CanonicalSegmentsManifest) -> Self {
         Self {
-            schema_version: manifest.schema_version,
             network: encode_zinder_native_chain_name(manifest.network).to_owned(),
             sealed_tip: manifest.sealed_tip.map(ManifestBlockIdJson::from_domain),
             entries: manifest
@@ -854,7 +841,6 @@ impl ManifestJson {
             .map(ManifestSegmentEntryJson::into_domain)
             .collect::<Result<Vec<_>, _>>()?;
         Ok(CanonicalSegmentsManifest {
-            schema_version: self.schema_version,
             network,
             sealed_tip,
             entries,

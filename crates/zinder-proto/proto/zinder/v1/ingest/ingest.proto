@@ -300,6 +300,8 @@ message CanonicalOwnerCheckpointReadyEvidence {
   uint32 construction_manifest_version = 8;
   // Domain-separated SHA-256 of the complete construction-manifest sidecar.
   bytes construction_manifest_sha256 = 9;
+  // Canonical replay semantics required by projections and recovery artifacts.
+  uint32 replay_contract_version = 10;
 }
 
 // Requests a canonical owner checkpoint by an opaque, operator-selected

@@ -1246,8 +1246,8 @@ fn a_corrupt_store_control_row_refuses_admission() -> Result<(), Box<dyn std::er
         assert!(
             matches!(
                 &failure,
-                CanonicalStoreError::AdmissionRefused { reason, .. }
-                    if reason.starts_with("store-control iteration failed: Corruption")
+                CanonicalStoreError::RocksDbOperation { operation: "read canonical header", source }
+                    if source.to_string().starts_with("Corruption")
             ),
             "{retention}: unexpected failure: {failure:?}"
         );

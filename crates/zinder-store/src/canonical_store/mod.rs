@@ -143,18 +143,14 @@ pub use tree_state_verification::{
     TreeStateVerificationError, verify_stored_tree_state_checkpoint,
 };
 
-/// Exact persisted identity of the clean canonical store.
-pub const CANONICAL_STORE_IDENTITY: &str = "canonical";
-/// Exact physical schema accepted by this canonical store implementation.
-///
-/// The schema binds the initial activation schedule, effective reorg window,
-/// and construction manifest in the control record, persisting settled history
-/// in external segment files (`settled_segment_index`) and unsealed tail blocks
-/// in `live_tail_block` and `live_tail_raw_block`. Schema 4 adopts replay
-/// format version 3 and block facts digest version 3 to persist and authenticate
-/// version 7 ZIP 233 NSM removal amounts (`zip233_amount_zat`), which schema 3
-/// readers cannot decode. Store admission requires this exact layout.
-pub const CANONICAL_STORE_SCHEMA_VERSION: u16 = 4;
+pub use zinder_core::CANONICAL_STORE_IDENTITY;
+/// Physical schema written by the canonical `RocksDB` adapter.
+pub const CANONICAL_STORE_SCHEMA_VERSION: u16 = 1;
+const CANONICAL_HEADER: crate::StoreHeader = crate::StoreHeader {
+    identity: CANONICAL_STORE_IDENTITY.as_bytes(),
+    schema_version: CANONICAL_STORE_SCHEMA_VERSION,
+    compat_floor: 1,
+};
 /// Durable artifact schema version written by this binary.
 ///
 /// The current artifact contract includes structured compact blocks and shared
@@ -663,7 +659,7 @@ impl CanonicalSequenceCheckpoint {
 /// Validation evidence that makes a constructed canonical store visible.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct CanonicalStoreReadyEvidence {
-    /// Storage schema version admitted from canonical control.
+    /// Storage schema version admitted from the frozen header.
     pub schema_version: u16,
     /// First retained canonical block.
     pub first_retained_block: BlockId,
@@ -699,6 +695,10 @@ pub struct CanonicalStoreReadyEvidence {
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum CanonicalStoreError {
+    /// The store header refuses admission before layout-specific checks.
+    #[error(transparent)]
+    Header(#[from] crate::StoreAdmissionError),
+
     /// The caller cancelled a commitment-tree reconstruction.
     #[error("tree-state replay cancelled")]
     ReplayCancelled,

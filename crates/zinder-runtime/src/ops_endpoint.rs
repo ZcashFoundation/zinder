@@ -412,6 +412,8 @@ struct HealthzBody {
 struct ReadinessResponseBody {
     status: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
+    reason: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     phase: Option<crate::IngestPhase>,
     cause: crate::ReadinessCause,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -448,6 +450,10 @@ fn readyz_handler(readiness: &Readiness) -> (StatusCode, Json<ReadinessResponseB
         } else {
             "not_ready"
         },
+        reason: report
+            .cause
+            .store_admission_reason()
+            .map(|reason| reason.as_str_name()),
         phase: report.phase,
         cause: report.cause,
         current_height: report.current_height,
@@ -575,6 +581,10 @@ fn readiness_sync_lag_blocks(cause: &crate::ReadinessCause) -> f64 {
         | crate::ReadinessCause::NodeCapabilityMissing { .. }
         | crate::ReadinessCause::StorageUnavailable
         | crate::ReadinessCause::SchemaMismatch
+        | crate::ReadinessCause::MigrationRequired
+        | crate::ReadinessCause::RebuildRequired
+        | crate::ReadinessCause::StoreNewerThanBinary
+        | crate::ReadinessCause::MigrationInProgress
         | crate::ReadinessCause::ReorgWindowExceeded { .. }
         | crate::ReadinessCause::WalletTransitionLimitExceeded { .. }
         | crate::ReadinessCause::ReplicaLagging { .. }
@@ -604,6 +614,10 @@ fn readiness_replica_lag_chain_epochs(cause: &crate::ReadinessCause) -> f64 {
         | crate::ReadinessCause::NodeCapabilityMissing { .. }
         | crate::ReadinessCause::StorageUnavailable
         | crate::ReadinessCause::SchemaMismatch
+        | crate::ReadinessCause::MigrationRequired
+        | crate::ReadinessCause::RebuildRequired
+        | crate::ReadinessCause::StoreNewerThanBinary
+        | crate::ReadinessCause::MigrationInProgress
         | crate::ReadinessCause::ReorgWindowExceeded { .. }
         | crate::ReadinessCause::WalletTransitionLimitExceeded { .. }
         | crate::ReadinessCause::WriterStatusUnavailable

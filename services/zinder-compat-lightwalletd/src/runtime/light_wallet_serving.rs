@@ -507,11 +507,18 @@ impl LightWalletPublisher {
                 );
                 return;
             }
-            Err(ConvergenceFailure::Storage(_)) => {
-                self.record_failure(
-                    ReadinessCause::StorageUnavailable,
-                    active.event_fence().visible_tip().height.value(),
-                );
+            Err(ConvergenceFailure::Storage(error)) => {
+                let cause = match error {
+                    LightWalletServingError::Storage(CanonicalStoreError::Header(refusal)) => {
+                        refusal.into()
+                    }
+                    LightWalletServingError::Storage(_)
+                    | LightWalletServingError::Admission(_)
+                    | LightWalletServingError::WriterStatus(_)
+                    | LightWalletServingError::Runtime(_)
+                    | LightWalletServingError::Teardown(_) => ReadinessCause::StorageUnavailable,
+                };
+                self.record_failure(cause, active.event_fence().visible_tip().height.value());
                 return;
             }
         };
@@ -529,11 +536,16 @@ impl LightWalletPublisher {
                     self.writer_attestation.withdraw_allowance();
                     self.stored_set_retry_at = Some(Instant::now() + STORED_SET_RETRY_DELAY);
                 }
-                let cause = if matches!(error, LightWalletServingError::Storage(_)) {
-                    ReadinessCause::SchemaMismatch
-                } else {
-                    ReadinessCause::StorageUnavailable
-                };
+                let cause =
+                    if let LightWalletServingError::Storage(CanonicalStoreError::Header(refusal)) =
+                        &error
+                    {
+                        (*refusal).into()
+                    } else if matches!(error, LightWalletServingError::Storage(_)) {
+                        ReadinessCause::SchemaMismatch
+                    } else {
+                        ReadinessCause::StorageUnavailable
+                    };
                 tracing::warn!(%error, "refusing light-wallet replacement generation");
                 self.record_failure(cause, active.event_fence().visible_tip().height.value());
                 return;

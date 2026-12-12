@@ -11,9 +11,9 @@ use zinder_core::{
 };
 
 use super::{
-    CANONICAL_STORE_IDENTITY, CANONICAL_STORE_SCHEMA_VERSION, CanonicalSequenceCheckpoint,
-    CanonicalStoreBuildPlan, CanonicalStoreBuildPlanError, CanonicalStoreBuildState,
-    CanonicalStoreError, CanonicalStoreReadyEvidence,
+    CANONICAL_STORE_SCHEMA_VERSION, CanonicalSequenceCheckpoint, CanonicalStoreBuildPlan,
+    CanonicalStoreBuildPlanError, CanonicalStoreBuildState, CanonicalStoreError,
+    CanonicalStoreReadyEvidence,
 };
 use crate::RawBlobRetention;
 
@@ -29,11 +29,9 @@ const ACTIVATIONS_FINGERPRINT_FIELDS_LENGTH: usize = 2 + 32;
 const HISTORY_FIXED_FIELDS_LENGTH: usize = 1 + 4 + 32 + 4 + 3;
 const BUILD_TIP_FIELDS_LENGTH: usize = 4 + 32;
 const READY_FIELDS_LENGTH: usize =
-    4 + 32 + 4 + 32 + 8 + 8 + 8 + 2 + 4 + 2 + 32 + 8 + 4 + 32 + 8 + 2 + 32 + 8 + 2 + 32;
+    4 + 32 + 4 + 32 + 8 + 8 + 8 + 2 + 2 + 32 + 8 + 4 + 32 + 8 + 2 + 32 + 8 + 2 + 32;
 const REVISION_FIELDS_LENGTH: usize = 8 + 32 + 4;
-const STORE_CONTROL_MINIMUM_LENGTH: usize = CANONICAL_STORE_IDENTITY.len()
-    + 2
-    + 4
+const STORE_CONTROL_MINIMUM_LENGTH: usize = 4
     + ACTIVATIONS_FINGERPRINT_FIELDS_LENGTH
     + 1
     + 4
@@ -122,8 +120,7 @@ pub(super) fn encode_ready_store_control_with_revisions(
     encoded.extend_from_slice(&ready_evidence.visible_epoch.value().to_le_bytes());
     encoded.extend_from_slice(&ready_evidence.visible_event_sequence.to_le_bytes());
     encoded.extend_from_slice(&ready_evidence.visible_block_count.to_le_bytes());
-    encoded.extend_from_slice(&ready_evidence.block_digest_version.value().to_le_bytes());
-    encoded.extend_from_slice(&ready_evidence.replay_format_version.value().to_le_bytes());
+    encoded.extend_from_slice(&zinder_core::CANONICAL_REPLAY_CONTRACT_VERSION.to_le_bytes());
     encoded.extend_from_slice(&ready_evidence.sequence_digest_version.value().to_le_bytes());
     encoded.extend_from_slice(&ready_evidence.visible_sequence_digest);
     encoded.extend_from_slice(&ready_evidence.visible_logical_replay_bytes.to_le_bytes());
@@ -161,8 +158,6 @@ fn encode_store_control_prefix(
     cursor_auth_key: [u8; 32],
 ) -> Result<Vec<u8>, CanonicalStoreBuildPlanError> {
     let mut encoded = Vec::with_capacity(STORE_CONTROL_MINIMUM_LENGTH);
-    encoded.extend_from_slice(CANONICAL_STORE_IDENTITY.as_bytes());
-    encoded.extend_from_slice(&CANONICAL_STORE_SCHEMA_VERSION.to_le_bytes());
     encoded.extend_from_slice(&build_plan.network().id().to_le_bytes());
     let activations_fingerprint = build_plan.network_upgrade_activations_fingerprint();
     encoded.extend_from_slice(&activations_fingerprint.version().value().to_le_bytes());
@@ -246,22 +241,6 @@ pub(super) fn decode_store_control(
     encoded: &[u8],
 ) -> Result<DecodedStoreControl, CanonicalStoreError> {
     let mut decoder = Decoder::new(path, encoded);
-    let identity = decoder.read_bytes(CANONICAL_STORE_IDENTITY.len(), "identity")?;
-    if identity != CANONICAL_STORE_IDENTITY.as_bytes() {
-        return Err(CanonicalStoreError::admission(
-            path,
-            format!("store identity must be exactly {CANONICAL_STORE_IDENTITY:?}"),
-        ));
-    }
-    let schema_version = decoder.read_u16("schema version")?;
-    if schema_version != CANONICAL_STORE_SCHEMA_VERSION {
-        return Err(CanonicalStoreError::admission(
-            path,
-            format!(
-                "store schema version {schema_version} does not equal required version {CANONICAL_STORE_SCHEMA_VERSION}"
-            ),
-        ));
-    }
     let network_id = decoder.read_u32("network")?;
     let network = Network::from_id(network_id).ok_or_else(|| {
         CanonicalStoreError::admission(
@@ -298,7 +277,7 @@ pub(super) fn decode_store_control(
             CanonicalStoreBuildState::Building
         }
         READY_STATE => CanonicalStoreBuildState::Ready(decoder.decode_ready_evidence(
-            schema_version,
+            CANONICAL_STORE_SCHEMA_VERSION,
             history_bounds,
             build_tip,
         )?),
@@ -538,12 +517,11 @@ impl<'encoded> Decoder<'encoded> {
         let visible_epoch = self.read_u64("visible epoch")?;
         let visible_event_sequence = self.read_u64("visible event sequence")?;
         let visible_block_count = self.read_u64("visible block count")?;
-        let block_digest_version =
-            CanonicalBlockFactsDigestVersion::try_from(self.read_u16("block digest version")?)
-                .map_err(|source| CanonicalStoreError::admission(self.path, source.to_string()))?;
-        let replay_format_version =
-            CanonicalBlockReplayFormatVersion::try_from(self.read_u32("replay format version")?)
-                .map_err(|source| CanonicalStoreError::admission(self.path, source.to_string()))?;
+        if self.read_u16("replay contract version")?
+            != zinder_core::CANONICAL_REPLAY_CONTRACT_VERSION
+        {
+            return Err(crate::StoreAdmissionError::RebuildRequired.into());
+        }
         let sequence_digest_version = CanonicalBlockFactsSequenceDigestVersion::try_from(
             self.read_u16("sequence digest version")?,
         )
@@ -595,8 +573,8 @@ impl<'encoded> Decoder<'encoded> {
             visible_epoch: ChainEpochId::new(visible_epoch),
             visible_event_sequence,
             visible_block_count,
-            block_digest_version,
-            replay_format_version,
+            block_digest_version: CanonicalBlockFactsDigestVersion::CURRENT,
+            replay_format_version: CanonicalBlockReplayFormatVersion::CURRENT,
             sequence_digest_version,
             visible_sequence_digest,
             visible_logical_replay_bytes,
@@ -604,20 +582,16 @@ impl<'encoded> Decoder<'encoded> {
             construction_manifest_version,
             construction_manifest_sha256,
         };
-        self.validate_ready_contract_versions(&ready_evidence)?;
+        self.validate_manifest_binding(&ready_evidence)?;
         Ok(ready_evidence)
     }
 
-    fn validate_ready_contract_versions(
+    fn validate_manifest_binding(
         &self,
         ready_evidence: &CanonicalStoreReadyEvidence,
     ) -> Result<(), CanonicalStoreError> {
-        if ready_evidence.block_digest_version != CanonicalBlockFactsDigestVersion::CURRENT
-            || ready_evidence.replay_format_version != CanonicalBlockReplayFormatVersion::CURRENT
-            || ready_evidence.sequence_digest_version
-                != CanonicalBlockFactsSequenceDigestVersion::V1
-            || ready_evidence.construction_manifest_version
-                != super::CANONICAL_CONSTRUCTION_MANIFEST_FORMAT_VERSION
+        if ready_evidence.construction_manifest_version
+            != super::CANONICAL_CONSTRUCTION_MANIFEST_FORMAT_VERSION
             || ready_evidence
                 .construction_manifest_sha256
                 .iter()
@@ -625,7 +599,7 @@ impl<'encoded> Decoder<'encoded> {
         {
             return Err(CanonicalStoreError::admission(
                 self.path,
-                "ready store control has an unsupported contract version",
+                "ready store control has an invalid construction manifest binding",
             ));
         }
         Ok(())
@@ -771,8 +745,7 @@ mod tests {
             );
         }
 
-        let reorg_window_offset =
-            CANONICAL_STORE_IDENTITY.len() + 2 + 4 + ACTIVATIONS_FINGERPRINT_FIELDS_LENGTH + 1;
+        let reorg_window_offset = 4 + ACTIVATIONS_FINGERPRINT_FIELDS_LENGTH + 1;
         let mut zero_reorg_window = encode_building_store_control(
             &complete_build_plan(Network::ZcashTestnet),
             CURSOR_AUTH_KEY,
@@ -834,9 +807,7 @@ mod tests {
         let decoded_building = decode_store_control(Path::new("canonical"), &building_control)?;
         assert_ne!(decoded_building, decoded_ready);
 
-        let ready_fields = CANONICAL_STORE_IDENTITY.len()
-            + 2
-            + 4
+        let ready_fields = 4
             + ACTIVATIONS_FINGERPRINT_FIELDS_LENGTH
             + 1
             + 4
@@ -864,25 +835,15 @@ mod tests {
             })?;
         assert!(error.to_string().contains("invalid chain position"));
 
-        let block_digest_version = block_count + 8;
-        for (version, expected_error) in [
-            (1_u16, "unsupported canonical block facts digest version 1"),
-            (2_u16, "unsupported canonical block facts digest version 2"),
-            (4_u16, "unsupported canonical block facts digest version 4"),
-        ] {
-            let mut wrong_version = encoded.clone();
-            wrong_version[block_digest_version..block_digest_version + 2]
-                .copy_from_slice(&version.to_le_bytes());
-            let error = decode_store_control(Path::new("canonical"), &wrong_version)
-                .err()
-                .ok_or_else(|| {
-                    CanonicalStoreError::admission(Path::new("canonical"), "expected error")
-                })?;
-            assert!(
-                error.to_string().contains(expected_error),
-                "digest version {version}: {error}"
-            );
-        }
+        let contract = block_count + 8;
+        let mut wrong_version = encoded;
+        wrong_version[contract..contract + 2].copy_from_slice(&2_u16.to_le_bytes());
+        assert!(matches!(
+            decode_store_control(Path::new("canonical"), &wrong_version),
+            Err(CanonicalStoreError::Header(
+                crate::StoreAdmissionError::RebuildRequired
+            ))
+        ));
         Ok(())
     }
 
@@ -934,8 +895,7 @@ mod tests {
     fn malformed_control_variants_fail_closed() -> Result<(), Box<dyn std::error::Error>> {
         let build_plan = complete_build_plan(Network::ZcashTestnet);
         let base = encode_building_store_control(&build_plan, CURSOR_AUTH_KEY)?;
-        let identity_end = CANONICAL_STORE_IDENTITY.len();
-        let network_start = identity_end + 2;
+        let network_start = 0;
         let activations_fingerprint_version = network_start + 4;
         let raw_blob_retention_offset =
             activations_fingerprint_version + ACTIVATIONS_FINGERPRINT_FIELDS_LENGTH;
@@ -946,35 +906,6 @@ mod tests {
         let state_offset = cursor_auth_key + 32;
         let ready_fields_start = state_offset + 1;
         let cases = [
-            {
-                let mut encoded = base.clone();
-                encoded[0] ^= 0xff;
-                (encoded, "identity")
-            },
-            {
-                let mut encoded = base.clone();
-                encoded[identity_end..identity_end + 2].copy_from_slice(&2_u16.to_le_bytes());
-                (
-                    encoded,
-                    "store schema version 2 does not equal required version 4",
-                )
-            },
-            {
-                let mut encoded = base.clone();
-                encoded[identity_end..identity_end + 2].copy_from_slice(&3_u16.to_le_bytes());
-                (
-                    encoded,
-                    "store schema version 3 does not equal required version 4",
-                )
-            },
-            {
-                let mut encoded = base.clone();
-                encoded[identity_end..identity_end + 2].copy_from_slice(&7_u16.to_le_bytes());
-                (
-                    encoded,
-                    "store schema version 7 does not equal required version 4",
-                )
-            },
             {
                 let mut encoded = base.clone();
                 encoded[network_start..network_start + 4].copy_from_slice(&99_u32.to_le_bytes());
@@ -1052,8 +983,7 @@ mod tests {
         let history_bounds = CanonicalHistoryBounds::checkpointed(checkpoint)?;
         let build_plan = checkpointed_build_plan(checkpoint, history_bounds)?;
         let encoded = encode_building_store_control(&build_plan, CURSOR_AUTH_KEY)?;
-        let history_kind =
-            CANONICAL_STORE_IDENTITY.len() + 2 + 4 + ACTIVATIONS_FINGERPRINT_FIELDS_LENGTH + 1 + 4;
+        let history_kind = 4 + ACTIVATIONS_FINGERPRINT_FIELDS_LENGTH + 1 + 4;
         let sapling_presence = history_kind + 1 + 4 + 32 + 4;
         assert_eq!(encoded[sapling_presence], FRONTIER_PRESENT);
         let sapling_root = sapling_presence + 1;
@@ -1079,8 +1009,6 @@ mod tests {
 
     fn valid_ready_control() -> Vec<u8> {
         let mut encoded = Vec::with_capacity(STORE_CONTROL_MINIMUM_LENGTH);
-        encoded.extend_from_slice(CANONICAL_STORE_IDENTITY.as_bytes());
-        encoded.extend_from_slice(&CANONICAL_STORE_SCHEMA_VERSION.to_le_bytes());
         encoded.extend_from_slice(&Network::ZcashTestnet.id().to_le_bytes());
         encoded.extend_from_slice(&ACTIVATIONS_FINGERPRINT.version().value().to_le_bytes());
         encoded.extend_from_slice(&ACTIVATIONS_FINGERPRINT.as_bytes());
@@ -1104,16 +1032,7 @@ mod tests {
         encoded.extend_from_slice(&1_u64.to_le_bytes());
         encoded.extend_from_slice(&1_u64.to_le_bytes());
         encoded.extend_from_slice(&2_u64.to_le_bytes());
-        encoded.extend_from_slice(
-            &CanonicalBlockFactsDigestVersion::CURRENT
-                .value()
-                .to_le_bytes(),
-        );
-        encoded.extend_from_slice(
-            &CanonicalBlockReplayFormatVersion::CURRENT
-                .value()
-                .to_le_bytes(),
-        );
+        encoded.extend_from_slice(&zinder_core::CANONICAL_REPLAY_CONTRACT_VERSION.to_le_bytes());
         encoded.extend_from_slice(
             &CanonicalBlockFactsSequenceDigestVersion::V1
                 .value()

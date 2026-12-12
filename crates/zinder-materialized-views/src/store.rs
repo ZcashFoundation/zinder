@@ -65,28 +65,26 @@ const fn crash_point(_name: &str) {}
 /// one `storage.path` per service.
 pub const MATERIALIZED_VIEW_STORE_SUBDIR: &str = "materialized-views";
 
-/// Container-format version of the materialized-view store.
-///
-/// Gates the parts shared by every consumer: the per-consumer schema
-/// manifest layout, the cursor encoding, the chain-event transition record,
-/// and the metadata column family. Format 2 adds the transition record.
-/// Per-consumer column-family layouts version themselves through
-/// [`MaterializedViewConsumerSchema::schema_version`]; a consumer changing its own
-/// persisted row contract bumps its own version. The running binary admits
-/// only an exact manifest, so any consumer schema change requires a fresh
-/// materialized-view store. This constant bumps only when the shared container
-/// changes. No persisted consumer data survives any schema change, so an
-/// incompatible store is rejected until an operator supplies a fresh store and
-/// rebuilds it from a certified recovery source. The version is persisted in
-/// the `consumer_metadata` column family on first open and validated on
-/// subsequent opens.
-pub const MATERIALIZED_VIEW_STORE_FORMAT_VERSION: u16 = 2;
+/// Physical version of the shared container. Consumer row layouts are versioned separately.
+pub const MATERIALIZED_VIEW_STORE_FORMAT_VERSION: u16 = 1;
+
+const VIEWS_HEADER: zinder_store::StoreHeader = zinder_store::StoreHeader {
+    identity: MATERIALIZED_VIEW_STORE_SUBDIR.as_bytes(),
+    schema_version: MATERIALIZED_VIEW_STORE_FORMAT_VERSION,
+    compat_floor: 1,
+};
+
+fn admit_header(db: &DB) -> Result<u16, MaterializedViewStoreError> {
+    VIEWS_HEADER.admit_rocksdb(db, |source| MaterializedViewStoreError::Open {
+        path: db.path().to_path_buf(),
+        source,
+    })
+}
 
 /// Total attempts used to cross a primary-compaction race while a secondary
 /// catches up and validates its newly replayed manifest.
 const MISSING_SST_ATTEMPTS: u32 = 3;
 
-const STORE_FORMAT_VERSION_KEY: &[u8] = b"\x00\x01schema_version";
 const MATERIALIZED_VIEW_STATUS_KEY: &[u8] = b"\x00\x02materialized_view_status";
 const CONSUMER_SCHEMA_KEY_PREFIX: &[u8] = b"\x00\x03consumer_schema:";
 const MATERIALIZED_VIEW_STATE_KEY_PREFIX: &[u8] = b"\x00\x04consumer_state:";
@@ -1375,10 +1373,8 @@ impl MaterializedViewStore {
     /// Rejects with [`MaterializedViewStoreError::ConsumerColumnFamilyConflict`] when the
     /// declared consumers do not own disjoint column families. On a fresh path
     /// the store-format version and complete manifest are written atomically.
-    /// On every subsequent open, the persisted container version and every
-    /// declared consumer identity must match exactly. Any divergence is
-    /// rejected without mutation; the operator must choose a fresh path and
-    /// rebuild from a certified recovery source.
+    /// Each later open admits the container header, then requires an exact
+    /// consumer manifest. An incompatible store is left unchanged.
     pub fn open(
         path: impl AsRef<Path>,
         options: MaterializedViewStoreOptions,
@@ -1514,8 +1510,8 @@ impl MaterializedViewStore {
             catch_up_failed: Arc::new(AtomicBool::new(false)),
             catch_up_started: Arc::new(Mutex::new(None)),
         };
-        *store.view_data_revision.lock() = store.persisted_view_data_revision()?;
         store.admit_locked_primary(is_fresh_store, manifest_admission)?;
+        *store.view_data_revision.lock() = store.persisted_view_data_revision()?;
         store.record_rocksdb_properties();
         Ok(store)
     }
@@ -1533,14 +1529,8 @@ impl MaterializedViewStore {
     /// [`Self::try_catch_up`] is called; reads observe the snapshot from
     /// the last successful catchup.
     ///
-    /// A secondary reader cannot initialize schemas, so it validates instead:
-    /// the persisted container version must equal
-    /// [`MATERIALIZED_VIEW_STORE_FORMAT_VERSION`], and every declared consumer's version
-    /// must match the persisted manifest. A divergence returns
-    /// [`MaterializedViewStoreError::SchemaMismatch`] or
-    /// [`MaterializedViewStoreError::ConsumerSchemaMismatch`]; the caller
-    /// retries against a fresh store after rebuilding from a certified recovery
-    /// source.
+    /// A secondary requires a compatible container header and the exact
+    /// consumer versions recorded in the manifest.
     pub fn open_secondary(
         primary_path: impl AsRef<Path>,
         secondary_path: impl AsRef<Path>,
@@ -1642,7 +1632,7 @@ impl MaterializedViewStore {
         &self,
         manifest_admission: ManifestAdmission,
     ) -> Result<(), MaterializedViewStoreError> {
-        self.require_matching_store_format_version()?;
+        self.store_format_version()?;
         let recorded = self.read_consumer_manifest()?;
         if manifest_admission == ManifestAdmission::ExactBundled {
             Self::validate_exact_bundled_consumer_identities(&recorded)?;
@@ -1666,7 +1656,7 @@ impl MaterializedViewStore {
             true,
             || self.catch_up_secondary(),
             || {
-                self.require_matching_store_format_version()?;
+                self.store_format_version()?;
                 self.validate_consumer_schemas()
             },
         );
@@ -2472,23 +2462,9 @@ impl MaterializedViewStore {
             })
     }
 
-    /// Returns the persisted store-format version recorded under
-    /// `consumer_metadata`.
+    /// Reads the admitted container version from the frozen header.
     pub fn store_format_version(&self) -> Result<u16, MaterializedViewStoreError> {
-        let Some(bytes) = self.get(
-            MaterializedViewStoreTable::ConsumerMetadata,
-            STORE_FORMAT_VERSION_KEY,
-        )?
-        else {
-            return Err(MaterializedViewStoreError::SchemaMismatch {
-                persisted: 0,
-                running: MATERIALIZED_VIEW_STORE_FORMAT_VERSION,
-            });
-        };
-        decode_store_format_version(&bytes).map_err(|reason| MaterializedViewStoreError::Decode {
-            column_family: MaterializedViewStoreColumnFamily::ConsumerMetadata,
-            reason,
-        })
+        admit_header(&self.db)
     }
 
     /// Commits a prepared `WriteBatch` to the database.
@@ -2825,22 +2801,6 @@ impl MaterializedViewStore {
         Ok(())
     }
 
-    /// Fails unless the persisted container version equals the running one.
-    ///
-    /// Secondary readers cannot initialize or migrate, so they reject a
-    /// divergent container version instead of writing to the store.
-    fn require_matching_store_format_version(&self) -> Result<(), MaterializedViewStoreError> {
-        let persisted = self.store_format_version()?;
-        if persisted == MATERIALIZED_VIEW_STORE_FORMAT_VERSION {
-            Ok(())
-        } else {
-            Err(MaterializedViewStoreError::SchemaMismatch {
-                persisted,
-                running: MATERIALIZED_VIEW_STORE_FORMAT_VERSION,
-            })
-        }
-    }
-
     /// Reads an existing store's format version and consumer manifest in one
     /// bounded read-only probe, without opening the store for writes or
     /// creating column families.
@@ -2848,7 +2808,7 @@ impl MaterializedViewStore {
     /// Returns `Ok(None)` when `path` does not yet hold a materialized-view
     /// `RocksDB` store. Validates the persisted container format version
     /// before decoding the consumer manifest so an incompatible store format
-    /// always fails with [`MaterializedViewStoreError::SchemaMismatch`].
+    /// always fails with [`MaterializedViewStoreError::Header`].
     fn probe_existing_store_at_path(
         path: &Path,
         resource_budget: RocksDbResourceBudget,
@@ -2870,34 +2830,13 @@ impl MaterializedViewStore {
                     path: path.to_path_buf(),
                     source,
                 })?;
+        admit_header(&bounded_open.db)?;
         let column_family = bounded_open
             .db
             .cf_handle(MaterializedViewStoreTable::ConsumerMetadata.column_family_name())
             .ok_or(MaterializedViewStoreError::ColumnFamilyMissing {
                 column_family: MaterializedViewStoreColumnFamily::ConsumerMetadata,
             })?;
-        let persisted_format_version = bounded_open
-            .db
-            .get_cf(&column_family, STORE_FORMAT_VERSION_KEY)
-            .map_err(|source| MaterializedViewStoreError::Operation {
-                operation: "get",
-                column_family: MaterializedViewStoreColumnFamily::ConsumerMetadata,
-                source,
-            })?
-            .map(|bytes| decode_store_format_version(&bytes))
-            .transpose()
-            .map_err(|reason| MaterializedViewStoreError::Decode {
-                column_family: MaterializedViewStoreColumnFamily::ConsumerMetadata,
-                reason,
-            })?;
-        if let Some(persisted) = persisted_format_version
-            && persisted != MATERIALIZED_VIEW_STORE_FORMAT_VERSION
-        {
-            return Err(MaterializedViewStoreError::SchemaMismatch {
-                persisted,
-                running: MATERIALIZED_VIEW_STORE_FORMAT_VERSION,
-            });
-        }
         let iterator = bounded_open.db.iterator_cf(
             &column_family,
             IteratorMode::From(CONSUMER_SCHEMA_KEY_PREFIX, rust_rocksdb::Direction::Forward),
@@ -2909,28 +2848,16 @@ impl MaterializedViewStore {
         }))
     }
 
-    /// Writes the current container version and the full consumer manifest to
-    /// a fresh store. A crash before this batch commits leaves no initialized
-    /// schema to reopen; a crash after it commits leaves a complete identity.
-    /// Settles store admission while this process holds the `RocksDB` lock.
-    ///
-    /// The probe before the open ran unlocked, so another writer may have
-    /// created and filled the store since. A store that records a format
-    /// version is validated, never relabelled; only a store with no recorded
-    /// version is initialized.
+    /// Recheck under the writer lock because another process can publish after the probe.
     fn admit_locked_primary(
         &self,
         probed_fresh: bool,
         manifest_admission: ManifestAdmission,
     ) -> Result<(), MaterializedViewStoreError> {
-        let recorded_version = self.get(
-            MaterializedViewStoreTable::ConsumerMetadata,
-            STORE_FORMAT_VERSION_KEY,
-        )?;
-        if probed_fresh && recorded_version.is_none() {
+        if probed_fresh && self.db.latest_sequence_number() == 0 {
             return self.initialize_schema_manifest();
         }
-        self.require_matching_store_format_version()?;
+        self.store_format_version()?;
         if !probed_fresh {
             return self.validate_consumer_schemas();
         }
@@ -2948,11 +2875,7 @@ impl MaterializedViewStore {
     fn initialize_schema_manifest(&self) -> Result<(), MaterializedViewStoreError> {
         let metadata = self.column_family(MaterializedViewStoreTable::ConsumerMetadata)?;
         let mut batch = WriteBatch::default();
-        batch.put_cf(
-            &metadata,
-            STORE_FORMAT_VERSION_KEY,
-            MATERIALIZED_VIEW_STORE_FORMAT_VERSION.to_be_bytes(),
-        );
+        VIEWS_HEADER.initialize(&mut batch);
         for consumer in self.consumers {
             let payload = encode_manifest_entry(consumer.schema_version, consumer.column_families)
                 .map_err(|reason| MaterializedViewStoreError::ConsumerManifest {
@@ -3378,13 +3301,6 @@ where
         }
         _ => Err(MaterializedViewError::UnsupportedChainEvent),
     }
-}
-
-fn decode_store_format_version(bytes: &[u8]) -> Result<u16, String> {
-    let array: [u8; 2] = bytes
-        .try_into()
-        .map_err(|_| format!("store format version requires 2 bytes; got {}", bytes.len()))?;
-    Ok(u16::from_be_bytes(array))
 }
 
 fn decode_consumer_manifest_entries(
@@ -3941,21 +3857,16 @@ mod tests {
             },
         )?;
         store.put_consumer(TEST_CONSUMER_CF, b"row", b"value")?;
-        let other_writer_version = MATERIALIZED_VIEW_STORE_FORMAT_VERSION - 1;
-        store.put(
-            MaterializedViewStoreTable::ConsumerMetadata,
-            STORE_FORMAT_VERSION_KEY,
-            &other_writer_version.to_be_bytes(),
-        )?;
-
+        let mut batch = WriteBatch::default();
+        batch.put(zinder_store::MIGRATION_JOURNAL_KEY, b"");
+        store.write_batch(&batch)?;
         let outcome = store.admit_locked_primary(true, ManifestAdmission::DeclaredConsumers);
-
         assert!(matches!(
             outcome,
-            Err(MaterializedViewStoreError::SchemaMismatch { persisted, .. })
-                if persisted == other_writer_version
+            Err(MaterializedViewStoreError::Header(
+                zinder_store::StoreAdmissionError::MigrationInProgress
+            ))
         ));
-        assert_eq!(store.store_format_version()?, other_writer_version);
         assert_eq!(
             store.get_consumer(TEST_CONSUMER_CF, b"row")?,
             Some(b"value".to_vec())
@@ -4208,12 +4119,9 @@ mod tests {
         let admitted = secondary.replay_stop_watch();
         assert!(!admitted.stopped());
 
-        let other_format = MATERIALIZED_VIEW_STORE_FORMAT_VERSION.wrapping_add(1);
-        primary.put(
-            MaterializedViewStoreTable::ConsumerMetadata,
-            STORE_FORMAT_VERSION_KEY,
-            &other_format.to_be_bytes(),
-        )?;
+        let mut batch = WriteBatch::default();
+        batch.put(zinder_store::MIGRATION_JOURNAL_KEY, b"");
+        primary.write_batch(&batch)?;
         assert!(secondary.try_catch_up().is_err());
         assert!(
             secondary.replay_stop_watch().stopped(),
@@ -4221,11 +4129,9 @@ mod tests {
         );
         assert!(!secondary.replay_stop_unchanged_since(admitted));
 
-        primary.put(
-            MaterializedViewStoreTable::ConsumerMetadata,
-            STORE_FORMAT_VERSION_KEY,
-            &MATERIALIZED_VIEW_STORE_FORMAT_VERSION.to_be_bytes(),
-        )?;
+        let mut batch = WriteBatch::default();
+        batch.delete(zinder_store::MIGRATION_JOURNAL_KEY);
+        primary.write_batch(&batch)?;
         secondary.try_catch_up()?;
         let recovered = secondary.replay_stop_watch();
         assert!(
@@ -4778,11 +4684,14 @@ mod tests {
             )?;
             store.put_consumer(TEST_CONSUMER_CF, b"row", b"value")?;
             store.put_chain_event_cursor(TEST_CONSUMER, b"cursor")?;
-            store.put(
-                MaterializedViewStoreTable::ConsumerMetadata,
-                STORE_FORMAT_VERSION_KEY,
-                &persisted_version.to_be_bytes(),
-            )?;
+            let mut batch = WriteBatch::default();
+            zinder_store::StoreHeader {
+                schema_version: persisted_version,
+                compat_floor: persisted_version,
+                ..VIEWS_HEADER
+            }
+            .initialize(&mut batch);
+            store.write_batch(&batch)?;
         }
         let column_families_before = existing_column_family_names(tempdir.path())?;
         let outcome = MaterializedViewStore::open(
@@ -4794,10 +4703,7 @@ mod tests {
         );
         assert!(matches!(
             outcome,
-            Err(MaterializedViewStoreError::SchemaMismatch {
-                persisted,
-                running,
-            }) if persisted == persisted_version && running == MATERIALIZED_VIEW_STORE_FORMAT_VERSION
+            Err(MaterializedViewStoreError::Header(_))
         ));
         assert_eq!(
             existing_column_family_names(tempdir.path())?,
@@ -4825,12 +4731,12 @@ mod tests {
                 .as_deref(),
             Some(b"cursor".as_slice())
         );
-        let metadata = db
-            .cf_handle(MaterializedViewStoreTable::ConsumerMetadata.column_family_name())
-            .ok_or_else(|| eyre::eyre!("consumer metadata column family is missing"))?;
+        let header = db
+            .get(zinder_store::STORE_HEADER_KEY)?
+            .ok_or_else(|| eyre::eyre!("missing header"))?;
         assert_eq!(
-            db.get_cf(&metadata, STORE_FORMAT_VERSION_KEY)?.as_deref(),
-            Some(persisted_version.to_be_bytes().as_slice())
+            &header[VIEWS_HEADER.identity.len()..],
+            [persisted_version.to_be_bytes(); 2].concat()
         );
         Ok(())
     }
@@ -4866,11 +4772,9 @@ mod tests {
                 &consumer_schema_manifest_key(TEST_CONSUMER.as_str()),
                 &[0, 1, 0, 0, 0, 1],
             )?;
-            store.put(
-                MaterializedViewStoreTable::ConsumerMetadata,
-                STORE_FORMAT_VERSION_KEY,
-                &0_u16.to_be_bytes(),
-            )?;
+            let mut batch = WriteBatch::default();
+            batch.delete(zinder_store::STORE_HEADER_KEY);
+            store.write_batch(&batch)?;
         }
 
         let secondary = tempfile::tempdir()?;
@@ -4899,10 +4803,9 @@ mod tests {
         ] {
             assert!(matches!(
                 outcome,
-                Err(MaterializedViewStoreError::SchemaMismatch {
-                    persisted,
-                    running,
-                }) if persisted == 0 && running == MATERIALIZED_VIEW_STORE_FORMAT_VERSION
+                Err(MaterializedViewStoreError::Header(
+                    zinder_store::StoreAdmissionError::RebuildRequired
+                ))
             ));
         }
         Ok(())
@@ -4936,9 +4839,9 @@ mod tests {
         );
         assert!(matches!(
             missing_metadata_outcome,
-            Err(MaterializedViewStoreError::ColumnFamilyMissing {
-                column_family: MaterializedViewStoreColumnFamily::ConsumerMetadata,
-            })
+            Err(MaterializedViewStoreError::Header(
+                zinder_store::StoreAdmissionError::RebuildRequired
+            ))
         ));
         Ok(())
     }
@@ -4993,15 +4896,11 @@ mod tests {
         let mut attempts = Vec::new();
         let result = retry_missing_sst(|attempt| {
             attempts.push(attempt);
-            Err::<(), _>(MaterializedViewStoreError::SchemaMismatch {
-                persisted: 0,
-                running: MATERIALIZED_VIEW_STORE_FORMAT_VERSION,
-            })
+            Err::<(), _>(MaterializedViewStoreError::Header(
+                zinder_store::StoreAdmissionError::RebuildRequired,
+            ))
         });
-        assert!(matches!(
-            result,
-            Err(MaterializedViewStoreError::SchemaMismatch { .. })
-        ));
+        assert!(matches!(result, Err(MaterializedViewStoreError::Header(_))));
         assert_eq!(attempts, [1]);
         Ok(())
     }

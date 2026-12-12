@@ -76,6 +76,10 @@ fn source_chain_may_heal(error: &(dyn std::error::Error + 'static)) -> bool {
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum MaterializedViewStoreError {
+    /// The store header refuses admission before layout-specific checks.
+    #[error(transparent)]
+    Header(#[from] zinder_store::StoreAdmissionError),
+
     /// Store options would reopen an unbounded `RocksDB` resource path.
     #[error("invalid materialized-view store options: {reason}")]
     InvalidOptions {
@@ -150,16 +154,6 @@ pub enum MaterializedViewStoreError {
         complete_through_height: u32,
         /// Staged materialized-view tip height.
         tip_height: u32,
-    },
-    /// Persisted store-format version is incompatible with the running binary.
-    #[error(
-        "materialized-view store format version mismatch: persisted={persisted}, running={running}"
-    )]
-    SchemaMismatch {
-        /// Store-format version persisted on disk.
-        persisted: u16,
-        /// Store-format version the running binary expects.
-        running: u16,
     },
     /// The store's durable consumer identities differ from this release's
     /// bundled Explorer view manifest.
@@ -331,7 +325,7 @@ impl MaterializedViewStoreError {
             | Self::UndeclaredHeightUndoIndex { .. }
             | Self::Decode { .. }
             | Self::InvalidMaterializedViewCoverage { .. }
-            | Self::SchemaMismatch { .. }
+            | Self::Header(_)
             | Self::ExplorerViewManifestRequiresFreshStore
             | Self::ConsumerNotSelected { .. }
             | Self::ConsumerSchemaMismatch { .. }

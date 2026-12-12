@@ -76,6 +76,11 @@ impl PostgresMempoolReader {
     pub async fn open(config: PostgresMempoolReaderConfig) -> Result<Self, PostgresStoreError> {
         let pool = PostgresClientPool::new_async(config.pool).await?;
         let _ = validate_schema_name(pool.schema_name())?;
+        if !crate::schema::probe_header(&pool).await? {
+            return Err(PostgresStoreError::StoreNotReady {
+                schema: pool.schema_name().to_owned(),
+            });
+        }
         let schema = pool.schema_name().to_owned();
         let expected_net =
             zinder_core::wire::encode_zinder_native_chain_name(config.expected_network);
@@ -84,7 +89,7 @@ impl PostgresMempoolReader {
             .with_read_transaction("admitting postgres mempool reader metadata", move |txn| {
                 Box::pin(async move {
                     let sql = format!(
-                        "SELECT network, cursor_auth_key, schema_version, canonical_identity
+                        "SELECT network, cursor_auth_key, schema_version, canonical_identity, store_identity, compat_floor, migration_journal IS NOT NULL AS migrating
                          FROM {schema}.store_metadata WHERE id = 1 AND ready"
                     );
                     let row = txn
@@ -99,12 +104,7 @@ impl PostgresMempoolReader {
                         .ok_or_else(|| PostgresStoreError::StoreNotReady {
                             schema: schema.clone(),
                         })?;
-                    let schema_version: i32 = row.get(2);
-                    if schema_version != crate::CANONICAL_SCHEMA_FORMAT_VERSION {
-                        return Err(PostgresStoreError::admission(format!(
-                            "unsupported schema_version {schema_version}"
-                        )));
-                    }
+                    crate::schema::admit_header(&row)?;
                     let stored_net: String = row.get(0);
                     if stored_net != expected_net {
                         return Err(PostgresStoreError::admission(format!(

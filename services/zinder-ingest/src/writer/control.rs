@@ -1505,6 +1505,7 @@ fn checkpoint_ready_evidence_message(
             canonical_sequence_digest: evidence.visible_sequence_digest.to_vec(),
             visible_block_count: evidence.visible_block_count,
         }),
+        replay_contract_version: u32::from(zinder_core::CANONICAL_REPLAY_CONTRACT_VERSION),
         block_digest_version: u32::from(evidence.block_digest_version.value()),
         replay_format_version: evidence.replay_format_version.value(),
         sequence_digest_version: u32::from(evidence.sequence_digest_version.value()),

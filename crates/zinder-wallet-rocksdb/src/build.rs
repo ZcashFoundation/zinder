@@ -591,7 +591,6 @@ fn prepare_settled_build(
         });
     }
     let ready = canonical.wallet_projection_ready_evidence();
-    validate_canonical_schema(&ready)?;
     check_cancelled(cancelled)?;
     let checkpoint = ready.sequence_checkpoint;
     let network = canonical.wallet_projection_network();
@@ -792,17 +791,6 @@ pub(crate) fn canonical_source_identity(
         ),
         evidence.sequence_checkpoint.through(),
     )
-}
-
-fn validate_canonical_schema(
-    ready: &CanonicalStoreReadyEvidence,
-) -> Result<(), RocksDbWalletError> {
-    if ready.schema_version != zinder_wallet_projection::REQUIRED_CANONICAL_STORE_SCHEMA_VERSION {
-        return Err(RocksDbWalletError::CanonicalSourceFenceMismatch {
-            reason: "canonical store schema version differs from the wallet projection contract",
-        });
-    }
-    Ok(())
 }
 
 pub(crate) fn projection_staging_path(wallet_path: &Path) -> PathBuf {

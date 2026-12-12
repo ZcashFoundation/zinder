@@ -73,7 +73,7 @@ pub const TRANSACTION_FEES_CONSUMER_NAME: MaterializedViewConsumerName =
 pub const TRANSACTION_FEES_SCHEMA: MaterializedViewConsumerSchema =
     MaterializedViewConsumerSchema::new(
         TRANSACTION_FEES_CONSUMER_NAME,
-        3,
+        1,
         TRANSACTION_FEES_COLUMN_FAMILIES,
     )
     .with_height_undo_index(TRANSACTION_FEES_INDEX_COLUMN_FAMILY);

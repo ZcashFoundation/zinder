@@ -51,7 +51,7 @@ pub const CONVENTIONAL_FEE_DISTRIBUTION_CONSUMER_NAME: MaterializedViewConsumerN
 pub const CONVENTIONAL_FEE_DISTRIBUTION_SCHEMA: MaterializedViewConsumerSchema =
     MaterializedViewConsumerSchema::new(
         CONVENTIONAL_FEE_DISTRIBUTION_CONSUMER_NAME,
-        2,
+        1,
         CONVENTIONAL_FEE_DISTRIBUTION_COLUMN_FAMILIES,
     );
 

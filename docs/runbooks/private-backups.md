@@ -95,7 +95,12 @@ If transfer stops, resume or repeat it with your transfer client and verify agai
 
 The shipped commands can report a wallet projection digest at a newly captured fence. They provide no digest lookup at an operator-selected height. The sampled wallet-store check covers the returned address history page.
 
-Verification and restore check canonical and wallet schemas before copying. Rebuild from empty paths on a schema bump ([ADR-0004](../adrs/0004-storage-and-deployment-topologies.md)). Zinder reads only wallet schema 5, so it refuses a backup captured under another wallet schema before copying it; [Rebuild a refused wallet store](initial-sync.md#rebuild-a-refused-wallet-store) gives the message and the rebuild steps. Capture a new backup once the rebuilt wallet is READY.
+State bundle v1 and edge snapshot v1 bind the canonical identity and replay
+contract. Verification and restore also check the physical stores through
+[schema admission](../architecture/storage-backend.md#schema-admission).
+A pre-1.0 backup cannot restore a 1.0 deployment. Rebuild on fresh paths,
+then capture a new backup once the wallet is READY. For an incompatible
+wallet alone, see [Rebuild a refused wallet store](initial-sync.md#rebuild-a-refused-wallet-store).
 
 ## Verified edge snapshot bootstrap (`ADR-0024`)
 

@@ -702,10 +702,9 @@ mod tests {
                     let schema_mismatch = Arc::clone(&schema_mismatch);
                     move || {
                         Some(if schema_mismatch.load(Ordering::SeqCst) {
-                            Err(MaterializedViewStoreError::SchemaMismatch {
-                                persisted: 1,
-                                running: 2,
-                            })
+                            Err(MaterializedViewStoreError::Header(
+                                zinder_store::StoreAdmissionError::RebuildRequired,
+                            ))
                         } else {
                             Ok(())
                         })
@@ -733,7 +732,7 @@ mod tests {
         );
         assert!(faulted.degraded.iter().any(|dependency| dependency.input
             == ReadinessInput::MaterializedViewCatchup
-            && dependency.cause == ReadinessCause::SchemaMismatch));
+            && dependency.cause == ReadinessCause::RebuildRequired));
         assert_eq!(recovered, None);
         assert!(readiness.report().is_ready);
         Ok(())

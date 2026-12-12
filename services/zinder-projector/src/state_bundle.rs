@@ -18,9 +18,8 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 use zinder_core::{
-    BlockHash, BlockHeight, BlockId, CanonicalBlockFactsDigestVersion,
-    CanonicalBlockFactsSequenceDigest, CanonicalBlockFactsSequenceDigestVersion,
-    CanonicalBlockReplayFormatVersion, ChainEpochId,
+    BlockHash, BlockHeight, BlockId, CanonicalBlockFactsSequenceDigest,
+    CanonicalBlockFactsSequenceDigestVersion, ChainEpochId,
     MAX_COMMITMENT_TREE_FRONTIER_FINAL_STATE_BYTES, Network, UtxoSetCommitmentScheme,
     wire::{decode_zinder_native_chain_name, encode_zinder_native_chain_name},
 };
@@ -29,21 +28,19 @@ use zinder_proto::{
     wire::canonical_writer_fence_message,
 };
 use zinder_store::{
-    CANONICAL_CONSTRUCTION_MANIFEST_FORMAT_VERSION, CANONICAL_STORE_IDENTITY,
-    CANONICAL_STORE_SCHEMA_VERSION, RawBlobRetention, RocksDbResourceBudget,
+    CANONICAL_CONSTRUCTION_MANIFEST_FORMAT_VERSION, CANONICAL_STORE_IDENTITY, RawBlobRetention,
+    RocksDbResourceBudget,
 };
 use zinder_wallet_projection::{
     WALLET_PROJECTION_STORE_IDENTITY, WalletCanonicalSourceIdentity,
     WalletProjectionFamilyRowCounts, WalletProjectionReadyEvidence,
 };
-use zinder_wallet_rocksdb::{
-    RocksDbWalletFollowingStore, WALLET_ROCKSDB_SCHEMA_VERSION, WalletOwnerCheckpointEvidence,
-};
+use zinder_wallet_rocksdb::{RocksDbWalletFollowingStore, WalletOwnerCheckpointEvidence};
 
 /// Exact bundle identity admitted by this release.
 pub const STATE_BUNDLE_IDENTITY: &str = "state-bundle";
 /// Exact state-bundle manifest format admitted by this release.
-pub const STATE_BUNDLE_FORMAT_VERSION: u16 = 2;
+pub const STATE_BUNDLE_FORMAT_VERSION: u16 = 1;
 /// Only certified physical topology represented by a state bundle.
 pub const STATE_BUNDLE_TOPOLOGY: &str = "rocksdb";
 /// Fixed canonical checkpoint directory within a bundle.
@@ -434,7 +431,7 @@ impl StateBundleManifest {
         )?;
         require_manifest_value(
             self.format_version == STATE_BUNDLE_FORMAT_VERSION,
-            "state bundle format version must be 2",
+            "state bundle format version must be 1",
         )?;
         require_manifest_value(
             self.topology == STATE_BUNDLE_TOPOLOGY,
@@ -504,7 +501,6 @@ pub fn complete_state_bundle_capture(
         wallet.network(),
         wallet.ready_evidence(),
         WALLET_PROJECTION_STORE_IDENTITY,
-        WALLET_ROCKSDB_SCHEMA_VERSION,
         None,
     )?;
     validate_exact_fence(canonical, &live_wallet)?;
@@ -573,7 +569,7 @@ pub enum StateBundleError {
         reason: String,
     },
     /// A manifest was not valid exact JSON.
-    #[error("state-bundle manifest {path} is not valid format-2 or format-3 JSON: {source}")]
+    #[error("state-bundle manifest {path} is not valid format-1 JSON: {source}")]
     ManifestDecode {
         /// Manifest path.
         path: PathBuf,
@@ -628,7 +624,6 @@ struct CanonicalAdmission {
     construction_manifest_version: u16,
     construction_manifest_sha256: [u8; 32],
     store_identity: String,
-    schema_version: u16,
     network: Network,
     build_plan: CanonicalBuildPlanAdmission,
     effective_reorg_window_blocks: Option<u32>,
@@ -638,8 +633,6 @@ struct CanonicalAdmission {
     visible_epoch: u64,
     visible_event_sequence: u64,
     visible_block_count: u64,
-    block_digest_version: u16,
-    replay_format_version: u32,
     visible_sequence_digest: CanonicalBlockFactsSequenceDigest,
     visible_logical_replay_bytes: u64,
     settled_tip: BlockId,
@@ -684,7 +677,6 @@ struct DecodedCanonicalCheckpointResponse {
     candidate_id: String,
     database_identity: Vec<u8>,
     store_identity: String,
-    schema_version: u16,
     network: Network,
     build_plan: zinder_proto::v1::ingest::CanonicalOwnerCheckpointBuildPlanEvidence,
     effective_reorg_window_blocks: Option<u32>,
@@ -699,8 +691,6 @@ struct DecodedCanonicalReadyEvidence {
     visible_epoch: u64,
     visible_event_sequence: u64,
     visible_block_count: u64,
-    block_digest_version: u16,
-    replay_format_version: u32,
     sequence_digest_version: CanonicalBlockFactsSequenceDigestVersion,
     visible_sequence_digest: [u8; 32],
     visible_logical_replay_bytes: u64,
@@ -741,7 +731,6 @@ impl TryFrom<CreateCanonicalOwnerCheckpointResponse> for CanonicalCheckpointAdmi
             candidate_id,
             database_identity,
             store_identity,
-            schema_version,
             network,
             build_plan,
             effective_reorg_window_blocks,
@@ -768,7 +757,6 @@ impl TryFrom<CreateCanonicalOwnerCheckpointResponse> for CanonicalCheckpointAdmi
             ..assemble_canonical_admission(
                 &database_identity,
                 store_identity,
-                schema_version,
                 network,
                 &ready,
                 build_plan,
@@ -794,18 +782,9 @@ fn decode_checkpoint_response(
         response.store_identity == CANONICAL_STORE_IDENTITY,
         "canonical checkpoint identity must be exactly canonical",
     )?;
-    let schema_version = u16::try_from(response.schema_version).map_err(|_| {
-        StateBundleError::manifest_contract(
-            "canonical checkpoint schema does not fit the physical u16 contract",
-        )
-    })?;
-    require_manifest_value(
-        schema_version == CANONICAL_STORE_SCHEMA_VERSION,
-        "canonical checkpoint schema is unsupported",
-    )?;
     require_manifest_value(
         response.workload.is_empty(),
-        "canonical checkpoint workload field must be empty in schema v2",
+        "canonical checkpoint workload field must be empty",
     )?;
     require_manifest_value(
         !response.database_identity.is_empty() && response.database_identity.len() <= 256,
@@ -842,7 +821,6 @@ fn decode_checkpoint_response(
         candidate_id: response.candidate_id,
         database_identity: response.database_identity,
         store_identity: response.store_identity,
-        schema_version,
         network,
         build_plan,
         effective_reorg_window_blocks: response.effective_reorg_window_blocks,
@@ -855,21 +833,14 @@ fn decode_ready_evidence(
     ready: zinder_proto::v1::ingest::CanonicalOwnerCheckpointReadyEvidence,
 ) -> Result<DecodedCanonicalReadyEvidence, StateBundleError> {
     require_manifest_value(
-        ready.block_digest_version == u32::from(CanonicalBlockFactsDigestVersion::CURRENT.value()),
-        "canonical block digest version must be the current version",
-    )?;
-    require_manifest_value(
-        ready.replay_format_version == CanonicalBlockReplayFormatVersion::CURRENT.value(),
-        "canonical replay format version must be the current version",
+        ready.replay_contract_version == u32::from(zinder_core::CANONICAL_REPLAY_CONTRACT_VERSION),
+        "canonical checkpoint replay contract is unsupported",
     )?;
     require_manifest_value(
         ready.construction_manifest_version
             == u32::from(CANONICAL_CONSTRUCTION_MANIFEST_FORMAT_VERSION),
         "canonical construction-manifest version is unsupported",
     )?;
-    let block_digest_version = u16::try_from(ready.block_digest_version).map_err(|_| {
-        StateBundleError::manifest_contract("canonical block digest version does not fit u16")
-    })?;
     let sequence_digest_version = u16::try_from(ready.sequence_digest_version)
         .ok()
         .and_then(|version| CanonicalBlockFactsSequenceDigestVersion::try_from(version).ok())
@@ -899,8 +870,6 @@ fn decode_ready_evidence(
         visible_epoch: visible.epoch,
         visible_event_sequence: visible.event_sequence,
         visible_block_count: visible.block_count,
-        block_digest_version,
-        replay_format_version: ready.replay_format_version,
         sequence_digest_version,
         visible_sequence_digest: visible.sequence_digest,
         visible_logical_replay_bytes: ready.visible_logical_replay_bytes,
@@ -985,7 +954,6 @@ fn decode_settled_checkpoint(
 fn assemble_canonical_admission(
     database_identity: &[u8],
     store_identity: String,
-    schema_version: u16,
     network: Network,
     ready: &DecodedCanonicalReadyEvidence,
     build_plan: CanonicalBuildPlanAdmission,
@@ -996,7 +964,6 @@ fn assemble_canonical_admission(
         construction_manifest_version: ready.construction_manifest_version,
         construction_manifest_sha256: ready.construction_manifest_sha256,
         store_identity,
-        schema_version,
         network,
         build_plan,
         effective_reorg_window_blocks: None,
@@ -1006,8 +973,6 @@ fn assemble_canonical_admission(
         visible_epoch: ready.visible_epoch,
         visible_event_sequence: ready.visible_event_sequence,
         visible_block_count: ready.visible_block_count,
-        block_digest_version: ready.block_digest_version,
-        replay_format_version: ready.replay_format_version,
         visible_sequence_digest: CanonicalBlockFactsSequenceDigest::from_admitted_checkpoint_parts(
             ready.sequence_digest_version,
             ready.visible_block_count,
@@ -1028,7 +993,6 @@ fn assemble_canonical_admission(
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct WalletAdmission {
     store_identity: String,
-    schema_version: u16,
     network: Network,
     source: WalletCanonicalSourceIdentity,
     ready: WalletProjectionReadyEvidence,
@@ -1040,14 +1004,12 @@ impl WalletAdmission {
         network: Network,
         ready: &WalletProjectionReadyEvidence,
         store_identity: &[u8],
-        schema_version: u16,
         checkpoint_database_identity: Option<&[u8]>,
     ) -> Result<Self, StateBundleError> {
         require_manifest_value(
             store_identity == WALLET_PROJECTION_STORE_IDENTITY,
             "wallet checkpoint identity must be exactly wallet",
         )?;
-        require_wallet_checkpoint_schema(schema_version)?;
         if let Some(database_identity) = checkpoint_database_identity {
             require_manifest_value(
                 !database_identity.is_empty(),
@@ -1058,7 +1020,6 @@ impl WalletAdmission {
             store_identity: String::from_utf8(store_identity.to_vec()).map_err(|_| {
                 StateBundleError::manifest_contract("wallet checkpoint identity is not UTF-8")
             })?,
-            schema_version,
             network,
             source: WalletCanonicalSourceIdentity::from_ready_evidence(ready),
             ready: ready.clone(),
@@ -1068,7 +1029,6 @@ impl WalletAdmission {
 
     fn has_same_source_evidence(&self, other: &Self) -> bool {
         self.store_identity == other.store_identity
-            && self.schema_version == other.schema_version
             && self.network == other.network
             && self.source == other.source
             && self.ready == other.ready
@@ -1083,7 +1043,6 @@ impl TryFrom<&WalletOwnerCheckpointEvidence> for WalletAdmission {
             evidence.network,
             &evidence.ready_evidence,
             evidence.store_identity,
-            evidence.schema_version,
             Some(&evidence.database_identity),
         )
     }
@@ -1168,7 +1127,7 @@ impl StateBundleFence {
 struct CanonicalCheckpointManifest {
     directory: String,
     store_identity: String,
-    schema_version: u16,
+    replay_contract_version: u16,
     database_identity_sha256: String,
     construction_manifest_version: u16,
     construction_manifest_sha256: String,
@@ -1181,8 +1140,6 @@ struct CanonicalCheckpointManifest {
     effective_reorg_window_blocks: Option<u32>,
     first_retained_block: BlockManifest,
     visible_block_count: u64,
-    block_digest_version: u16,
-    replay_format_version: u32,
     visible_logical_replay_bytes: u64,
     settled_retained_block_count: u64,
     settled_sequence_digest: SequenceDigestManifest,
@@ -1194,7 +1151,7 @@ impl CanonicalCheckpointManifest {
         Self {
             directory: CANONICAL_CHECKPOINT_DIRECTORY_NAME.to_owned(),
             store_identity: canonical.store_identity.clone(),
-            schema_version: canonical.schema_version,
+            replay_contract_version: zinder_core::CANONICAL_REPLAY_CONTRACT_VERSION,
             database_identity_sha256: canonical.database_identity_sha256.clone(),
             construction_manifest_version: canonical.construction_manifest_version,
             construction_manifest_sha256: hex::encode(canonical.construction_manifest_sha256),
@@ -1203,8 +1160,6 @@ impl CanonicalCheckpointManifest {
             effective_reorg_window_blocks: canonical.effective_reorg_window_blocks,
             first_retained_block: BlockManifest::from_block(canonical.first_retained_block),
             visible_block_count: canonical.visible_block_count,
-            block_digest_version: canonical.block_digest_version,
-            replay_format_version: canonical.replay_format_version,
             visible_logical_replay_bytes: canonical.visible_logical_replay_bytes,
             settled_retained_block_count: canonical.settled_retained_block_count,
             settled_sequence_digest: SequenceDigestManifest::from_digest(
@@ -1228,8 +1183,8 @@ impl CanonicalCheckpointManifest {
             "canonical checkpoint identity must be exactly canonical",
         )?;
         require_manifest_value(
-            self.schema_version == CANONICAL_STORE_SCHEMA_VERSION,
-            "canonical checkpoint schema is unsupported",
+            self.replay_contract_version == zinder_core::CANONICAL_REPLAY_CONTRACT_VERSION,
+            "canonical replay contract is unsupported",
         )?;
         validate_lower_hex_32(
             &self.database_identity_sha256,
@@ -1259,14 +1214,6 @@ impl CanonicalCheckpointManifest {
         require_manifest_value(
             self.visible_block_count == fence.sequence_digest.block_count,
             "canonical visible block count does not match the shared sequence digest",
-        )?;
-        require_manifest_value(
-            self.block_digest_version == CanonicalBlockFactsDigestVersion::CURRENT.value(),
-            "canonical block digest version must be the current version",
-        )?;
-        require_manifest_value(
-            self.replay_format_version == CanonicalBlockReplayFormatVersion::CURRENT.value(),
-            "canonical replay format version must be the current version",
         )?;
         self.settled_sequence_digest
             .validate("canonical settled sequence digest")?;
@@ -1478,7 +1425,6 @@ impl CanonicalFrontierManifest {
 struct WalletCheckpointManifest {
     directory: String,
     store_identity: String,
-    schema_version: u16,
     cold_admitted: bool,
     database_identity_sha256: String,
     chain_epoch_id: u64,
@@ -1510,7 +1456,6 @@ impl WalletCheckpointManifest {
         Ok(Self {
             directory: WALLET_CHECKPOINT_DIRECTORY_NAME.to_owned(),
             store_identity: wallet.store_identity.clone(),
-            schema_version: wallet.schema_version,
             cold_admitted: true,
             database_identity_sha256,
             chain_epoch_id: ready.source_position.chain_epoch_id.value(),
@@ -1548,7 +1493,6 @@ impl WalletCheckpointManifest {
             self.store_identity == "wallet",
             "wallet checkpoint identity must be exactly wallet",
         )?;
-        require_wallet_checkpoint_schema(self.schema_version)?;
         require_manifest_value(
             self.cold_admitted,
             "wallet checkpoint was not cold-admitted",
@@ -1702,19 +1646,6 @@ fn validate_capture_candidate(
         "temporary state-bundle manifest",
     )?;
     validate_root_entries(&root, &[CANONICAL_CHECKPOINT_DIRECTORY_NAME])
-}
-
-/// Refuses a wallet checkpoint written under a wallet schema this release does
-/// not read, naming the observed and supported versions and the rebuild.
-fn require_wallet_checkpoint_schema(schema_version: u16) -> Result<(), StateBundleError> {
-    if schema_version == WALLET_ROCKSDB_SCHEMA_VERSION {
-        return Ok(());
-    }
-    Err(StateBundleError::manifest_contract(format!(
-        "wallet checkpoint uses wallet schema version {schema_version}, and this release reads \
-         only version {WALLET_ROCKSDB_SCHEMA_VERSION}; rebuild the wallet store from the \
-         canonical store and capture a new state bundle"
-    )))
 }
 
 fn validate_complete_layout(
@@ -2226,7 +2157,7 @@ pub(crate) mod tests {
         assert_eq!(admitted, manifest);
         assert_eq!(admitted.identity, STATE_BUNDLE_IDENTITY);
         assert_eq!(admitted.format_version, STATE_BUNDLE_FORMAT_VERSION);
-        assert_eq!(admitted.format_version, 2);
+        assert_eq!(admitted.format_version, 1);
         assert_eq!(admitted.topology, STATE_BUNDLE_TOPOLOGY);
         assert_eq!(admitted.topology, "rocksdb");
         assert_eq!(admitted.fence.chain_epoch_id(), 7);
@@ -2279,146 +2210,54 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn manifest_admission_names_the_unsupported_wallet_schema_and_the_rebuild()
+    fn manifest_refuses_an_unsupported_utxo_commitment_scheme()
     -> Result<(), Box<dyn std::error::Error>> {
-        let manifest = StateBundleManifest::from_admitted(
+        let mut manifest = StateBundleManifest::from_admitted(
             "bundle-a",
             &sample_canonical_admission(7),
             &sample_wallet_admission(7)?,
         )?;
-        let valid = serde_json::to_value(manifest)?;
-        for (pointer, unsupported, observed) in [
-            (
-                "/wallet_checkpoint/schema_version",
-                4_u16,
-                "wallet schema version 4",
-            ),
-            (
-                "/wallet_checkpoint/schema_version",
-                6_u16,
-                "wallet schema version 6",
-            ),
-            (
-                "/wallet_checkpoint/utxo_commitment_scheme",
-                1_u16,
-                "UTXO commitment scheme 1",
-            ),
-        ] {
-            let mut stale = valid.clone();
-            *stale
-                .pointer_mut(pointer)
-                .ok_or("test mutation pointer must resolve")? = Value::from(unsupported);
-            let decoded = serde_json::from_value::<StateBundleManifest>(stale)?;
-            let message = decoded
-                .validate(Network::ZcashRegtest)
-                .err()
-                .ok_or("a incompatible wallet checkpoint was admitted")?
-                .to_string();
-            assert!(message.contains(observed), "{message}");
-            assert!(message.contains("this release reads only"), "{message}");
-            assert!(message.contains("rebuild the wallet store"), "{message}");
-        }
+        manifest.wallet_checkpoint.utxo_commitment_scheme = 1;
+        let message = manifest
+            .validate(Network::ZcashRegtest)
+            .err()
+            .ok_or("an incompatible wallet checkpoint was admitted")?
+            .to_string();
+        assert!(message.contains("UTXO commitment scheme 1"), "{message}");
+        assert!(message.contains("rebuild the wallet store"), "{message}");
         Ok(())
     }
 
     #[test]
-    fn genuine_v1_manifest_without_block_hash_row_count_reports_schema_mismatch_and_v2_requires_it()
-    -> Result<(), Box<dyn std::error::Error>> {
+    fn manifest_requires_a_block_hash_row_count() -> Result<(), Box<dyn std::error::Error>> {
         let manifest = StateBundleManifest::from_admitted(
             "bundle-a",
             &sample_canonical_admission(7),
             &sample_wallet_admission(7)?,
         )?;
         let valid = serde_json::to_value(manifest)?;
-
-        let temporary = TempDir::new()?;
-        let paths = prepare_state_bundle_capture(temporary.path(), "bundle-a")?;
-        fs::create_dir(paths.canonical_checkpoint())?;
-        fs::create_dir(paths.wallet_checkpoint())?;
-        let mut v1_manifest = valid.clone();
-        *v1_manifest
-            .pointer_mut("/wallet_checkpoint/schema_version")
-            .ok_or("wallet schema_version pointer must resolve")? = Value::from(1_u16);
-        v1_manifest
+        let mut missing = valid.clone();
+        missing
             .pointer_mut("/wallet_checkpoint/row_counts")
             .and_then(Value::as_object_mut)
             .ok_or("wallet row_counts pointer must resolve")?
             .remove("block_hash_by_height");
-        fs::write(paths.manifest(), serde_json::to_vec_pretty(&v1_manifest)?)?;
-
-        let v1_error = StateBundleManifest::read(paths.root(), Network::ZcashRegtest)
-            .err()
-            .ok_or("genuine v1 manifest without block_hash_by_height was admitted")?;
-        assert!(
-            matches!(v1_error, StateBundleError::ManifestContract { .. }),
-            "{v1_error}"
-        );
-        let v1_message = v1_error.to_string();
-        assert!(
-            v1_message.contains("wallet schema version 1"),
-            "{v1_message}"
-        );
-        assert!(
-            v1_message.contains("this release reads only"),
-            "{v1_message}"
-        );
-        assert!(
-            v1_message.contains("rebuild the wallet store"),
-            "{v1_message}"
-        );
-
-        let mut v2_missing = valid.clone();
-        v2_missing
-            .pointer_mut("/wallet_checkpoint/row_counts")
-            .and_then(Value::as_object_mut)
-            .ok_or("wallet row_counts pointer must resolve")?
-            .remove("block_hash_by_height");
-        let mut v2_null = valid;
-        *v2_null
+        let mut null = valid;
+        *null
             .pointer_mut("/wallet_checkpoint/row_counts/block_hash_by_height")
             .ok_or("wallet block_hash_by_height pointer must resolve")? = Value::Null;
-        for invalid_v2 in [v2_missing, v2_null] {
-            let decoded = serde_json::from_value::<StateBundleManifest>(invalid_v2)?;
+        for invalid in [missing, null] {
+            let decoded = serde_json::from_value::<StateBundleManifest>(invalid)?;
             let error = decoded
                 .validate(Network::ZcashRegtest)
                 .err()
-                .ok_or("v2 manifest without block_hash_by_height was admitted")?;
+                .ok_or("manifest without block_hash_by_height was admitted")?;
             assert!(
                 matches!(error, StateBundleError::ManifestContract { .. }),
                 "{error}"
             );
             let message = error.to_string();
             assert!(message.contains("block_hash_by_height"), "{message}");
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn checkpoint_evidence_names_the_unsupported_wallet_schema_and_the_rebuild()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let admitted = sample_wallet_admission(7)?;
-        for unsupported_schema in [4_u16, 6_u16] {
-            let message = WalletAdmission::from_ready(
-                Network::ZcashRegtest,
-                &admitted.ready,
-                WALLET_PROJECTION_STORE_IDENTITY,
-                unsupported_schema,
-                None,
-            )
-            .err()
-            .ok_or("a incompatible wallet checkpoint was admitted")?
-            .to_string();
-            assert!(
-                message.contains(&format!("wallet schema version {unsupported_schema}")),
-                "{message}"
-            );
-            assert!(
-                message.contains(&format!(
-                    "this release reads only version {WALLET_ROCKSDB_SCHEMA_VERSION}"
-                )),
-                "{message}"
-            );
-            assert!(message.contains("rebuild the wallet store"), "{message}");
         }
         Ok(())
     }
@@ -2432,25 +2271,22 @@ pub(crate) mod tests {
             &sample_wallet_admission(7)?,
         )?;
         let valid = serde_json::to_value(manifest)?;
-        let unsupported_canonical_schema_version = CANONICAL_STORE_SCHEMA_VERSION
-            .checked_add(1)
-            .ok_or("canonical schema test version overflow")?;
         let unsupported_construction_manifest_version =
             CANONICAL_CONSTRUCTION_MANIFEST_FORMAT_VERSION
                 .checked_add(1)
                 .ok_or("construction manifest test version overflow")?;
-        let mutations: [(&str, Value); 24] = [
+        let mutations = [
             ("/identity", Value::String("state_bundle".to_owned())),
             ("/format_version", Value::from(0)),
-            ("/format_version", Value::from(1)),
+            ("/format_version", Value::from(2)),
             ("/format_version", Value::from(3)),
             ("/topology", Value::String("mixed-runtime".to_owned())),
             ("/topology", Value::String("rocksdb-single-host".to_owned())),
             ("/candidate_id", Value::String("../outside".to_owned())),
             ("/network", Value::String("mainnet".to_owned())),
             (
-                "/canonical_checkpoint/schema_version",
-                Value::from(unsupported_canonical_schema_version),
+                "/canonical_checkpoint/replay_contract_version",
+                Value::from(2),
             ),
             (
                 "/canonical_checkpoint/database_identity_sha256",
@@ -2480,8 +2316,6 @@ pub(crate) mod tests {
                 "/canonical_checkpoint/build_plan/history_predecessor/block_id/hash",
                 Value::String(hex::encode([0x99; 32])),
             ),
-            ("/wallet_checkpoint/schema_version", Value::from(4)),
-            ("/wallet_checkpoint/schema_version", Value::from(6)),
             ("/wallet_checkpoint/utxo_commitment_scheme", Value::from(1)),
             (
                 "/wallet_checkpoint/database_identity_sha256",
@@ -2522,34 +2356,33 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn v1_format_and_legacy_topology_are_rejected_with_v2_errors()
-    -> Result<(), Box<dyn std::error::Error>> {
+    fn unknown_format_and_topology_are_rejected() -> Result<(), Box<dyn std::error::Error>> {
         let manifest = sample_manifest()?;
         let valid = serde_json::to_value(manifest)?;
 
-        let mut legacy_format = valid.clone();
-        *legacy_format
+        let mut wrong_format = valid.clone();
+        *wrong_format
             .pointer_mut("/format_version")
-            .ok_or("format_version pointer must resolve")? = Value::from(1);
-        let format_error = serde_json::from_value::<StateBundleManifest>(legacy_format)?
+            .ok_or("format_version pointer must resolve")? = Value::from(2);
+        let format_error = serde_json::from_value::<StateBundleManifest>(wrong_format)?
             .validate(Network::ZcashRegtest)
             .err()
-            .ok_or("v1 state bundle format was admitted")?
+            .ok_or("unknown state bundle format was admitted")?
             .to_string();
         assert!(
-            format_error.contains("format version must be 2"),
+            format_error.contains("format version must be 1"),
             "{format_error}"
         );
 
-        let mut legacy_topology = valid;
-        *legacy_topology
+        let mut wrong_topology = valid;
+        *wrong_topology
             .pointer_mut("/topology")
             .ok_or("topology pointer must resolve")? =
             Value::String("rocksdb-single-host".to_owned());
-        let topology_error = serde_json::from_value::<StateBundleManifest>(legacy_topology)?
+        let topology_error = serde_json::from_value::<StateBundleManifest>(wrong_topology)?
             .validate(Network::ZcashRegtest)
             .err()
-            .ok_or("legacy topology was admitted")?
+            .ok_or("unknown topology was admitted")?
             .to_string();
         assert!(
             topology_error.contains("topology must be exactly rocksdb"),
@@ -2583,7 +2416,7 @@ pub(crate) mod tests {
         let evidence = WalletOwnerCheckpointEvidence {
             database_identity: vec![0x42; 16],
             store_identity: WALLET_PROJECTION_STORE_IDENTITY,
-            schema_version: WALLET_ROCKSDB_SCHEMA_VERSION,
+            schema_version: 2,
             network: sample.network,
             ready_evidence: sample.ready,
         };
@@ -2636,9 +2469,15 @@ pub(crate) mod tests {
     fn assert_checkpoint_response_rejects_invalid_identity(
         response: &CreateCanonicalOwnerCheckpointResponse,
     ) {
-        let mut wrong_schema = response.clone();
-        wrong_schema.schema_version = u32::from(CANONICAL_STORE_SCHEMA_VERSION).saturating_add(1);
-        assert!(CanonicalCheckpointAdmissionEvidence::try_from(wrong_schema).is_err());
+        let mut changed_layout = response.clone();
+        changed_layout.schema_version = 2;
+        assert!(CanonicalCheckpointAdmissionEvidence::try_from(changed_layout).is_ok());
+
+        let mut incompatible_replay = response.clone();
+        if let Some(ready) = incompatible_replay.ready_evidence.as_mut() {
+            ready.replay_contract_version += 1;
+        }
+        assert!(CanonicalCheckpointAdmissionEvidence::try_from(incompatible_replay).is_err());
 
         let mut missing_ready = response.clone();
         missing_ready.ready_evidence = None;
@@ -2848,7 +2687,6 @@ pub(crate) mod tests {
             construction_manifest_version: CANONICAL_CONSTRUCTION_MANIFEST_FORMAT_VERSION,
             construction_manifest_sha256: [0xbb; 32],
             store_identity: CANONICAL_STORE_IDENTITY.to_owned(),
-            schema_version: CANONICAL_STORE_SCHEMA_VERSION,
             network: Network::ZcashRegtest,
             effective_reorg_window_blocks: None,
             build_plan: CanonicalBuildPlanAdmission {
@@ -2878,8 +2716,6 @@ pub(crate) mod tests {
             visible_epoch: sequence,
             visible_event_sequence: sequence,
             visible_block_count: sequence,
-            block_digest_version: zinder_core::CanonicalBlockFactsDigestVersion::CURRENT.value(),
-            replay_format_version: CanonicalBlockReplayFormatVersion::CURRENT.value(),
             visible_sequence_digest: digest,
             visible_logical_replay_bytes: sequence * 100,
             settled_tip,
@@ -2895,7 +2731,7 @@ pub(crate) mod tests {
             candidate_id: "bundle-a".to_owned(),
             database_identity: b"sample-canonical-database-identity".to_vec(),
             store_identity: canonical.store_identity.clone(),
-            schema_version: u32::from(canonical.schema_version),
+            schema_version: u32::from(zinder_store::CANONICAL_STORE_SCHEMA_VERSION),
             workload: String::new(),
             network_name: network_name(canonical.network).to_owned(),
             effective_reorg_window_blocks: None,
@@ -2918,8 +2754,12 @@ pub(crate) mod tests {
                         .to_vec(),
                     visible_block_count: canonical.visible_block_count,
                 }),
-                block_digest_version: u32::from(canonical.block_digest_version),
-                replay_format_version: canonical.replay_format_version,
+                replay_contract_version: u32::from(zinder_core::CANONICAL_REPLAY_CONTRACT_VERSION),
+                block_digest_version: u32::from(
+                    zinder_core::CanonicalBlockFactsDigestVersion::CURRENT.value(),
+                ),
+                replay_format_version: zinder_core::CanonicalBlockReplayFormatVersion::CURRENT
+                    .value(),
                 sequence_digest_version: u32::from(
                     canonical.visible_sequence_digest.version().value(),
                 ),
@@ -3001,7 +2841,6 @@ pub(crate) mod tests {
         };
         Ok(WalletAdmission {
             store_identity: "wallet".to_owned(),
-            schema_version: WALLET_ROCKSDB_SCHEMA_VERSION,
             network: Network::ZcashRegtest,
             source,
             ready,

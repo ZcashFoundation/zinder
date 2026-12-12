@@ -517,11 +517,18 @@ fn catch_up_cause(
     }
 }
 
-const fn catch_up_failure_cause(error: &MaterializedViewStoreError) -> ReadinessCause {
+fn catch_up_failure_cause(error: &MaterializedViewStoreError) -> ReadinessCause {
+    if let MaterializedViewStoreError::Header(refusal)
+    | MaterializedViewStoreError::CanonicalSecondary {
+        source: CanonicalStoreError::Header(refusal),
+        ..
+    } = error
+    {
+        return (*refusal).into();
+    }
     if matches!(
         error,
-        MaterializedViewStoreError::SchemaMismatch { .. }
-            | MaterializedViewStoreError::ConsumerSchemaMismatch { .. }
+        MaterializedViewStoreError::ConsumerSchemaMismatch { .. }
             | MaterializedViewStoreError::ConsumerNotDeclared { .. }
             | MaterializedViewStoreError::ColumnFamilyIdentityMismatch { .. }
             | MaterializedViewStoreError::CanonicalSecondary {

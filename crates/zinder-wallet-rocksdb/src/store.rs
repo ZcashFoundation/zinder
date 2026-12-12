@@ -57,8 +57,11 @@ use zinder_testkit::process_crash::crash_point;
 #[cfg(not(test))]
 const fn crash_point(_name: &str) {}
 
-/// Exact clean wallet-store schema supported by this adapter.
-pub const WALLET_ROCKSDB_SCHEMA_VERSION: u16 = WALLET_PROJECTION_SCHEMA_VERSION;
+const WALLET_HEADER: zinder_store::StoreHeader = zinder_store::StoreHeader {
+    identity: WALLET_PROJECTION_STORE_IDENTITY,
+    schema_version: WALLET_PROJECTION_SCHEMA_VERSION,
+    compat_floor: 1,
+};
 
 /// Cold-admitted identity and READY evidence for an owner-created wallet checkpoint.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -428,7 +431,7 @@ impl RocksDbWalletBuildStore {
         })
     }
 
-    /// Reopens an existing BUILDING store after exact schema and network admission.
+    /// Reopens an existing BUILDING store after header and network admission.
     pub fn open(
         path: impl AsRef<Path>,
         expected_network: Network,
@@ -448,7 +451,7 @@ impl RocksDbWalletBuildStore {
             wallet_column_family_descriptors,
         )
         .map_err(|source| RocksDbWalletError::rocksdb("build-store reopen", source))?;
-        let control = decode_only_control(&bounded_open)?;
+        let control = admit_control(&bounded_open)?;
         require_building_control(&control, &store_path, expected_network)?;
         drop(bounded_open);
         Ok(Self {
@@ -491,7 +494,7 @@ impl RocksDbWalletBuildStore {
         let bounded_open =
             open_bounded_rocksdb(role, self.resource_budget, wallet_column_family_descriptors)
                 .map_err(|source| RocksDbWalletError::rocksdb("building store open", source))?;
-        let control = decode_only_control(&bounded_open)?;
+        let control = admit_control(&bounded_open)?;
         require_building_control(&control, &self.store_path, self.network)?;
         Ok((bounded_open, control))
     }
@@ -589,7 +592,7 @@ impl RocksDbWalletBuilder {
                 reason: "database identity changed before cold publication validation",
             });
         }
-        let reopened_control = decode_only_control(&bounded_open)?;
+        let reopened_control = admit_control(&bounded_open)?;
         if reopened_control != expected_control {
             return Err(RocksDbWalletError::AdmissionChanged {
                 reason: "BUILDING control changed before cold publication validation",
@@ -739,7 +742,7 @@ impl ValidatedRocksDbWalletBuild {
 }
 
 impl RocksDbWalletStore {
-    /// Opens an existing READY store after exact schema and control admission.
+    /// Opens an existing READY store after header and control admission.
     pub fn open_ready(
         path: impl AsRef<Path>,
         expected_network: Network,
@@ -752,7 +755,7 @@ impl RocksDbWalletStore {
 
     /// Cold-opens READY state for canonical following without serving it.
     ///
-    /// This path performs the same exact on-disk schema, singleton-control,
+    /// This path performs the same header, singleton-control,
     /// network, READY lifecycle, and serialized-accumulator decoding as
     /// [`Self::open_ready`], but deliberately does not compare the persisted
     /// source fence with a potentially newer canonical writer. It does not
@@ -786,8 +789,7 @@ impl RocksDbWalletStore {
             wallet_column_family_descriptors,
         )
         .map_err(|source| RocksDbWalletError::rocksdb("ready open", source))?;
-        require_exact_open_column_families(&bounded_open.db)?;
-        let control = decode_only_control(&bounded_open)?;
+        let control = admit_control(&bounded_open)?;
         let ready_evidence = ready_evidence_from_control(&control, &store_path, expected_network)?;
         let block_hash_cache = BlockHashChunkCache::for_bounded_open(&bounded_open);
         Ok(RocksDbWalletFollowingStore {
@@ -1320,7 +1322,7 @@ impl RocksDbWalletFollowingStore {
             wallet_column_family_descriptors,
         )
         .map_err(|source| RocksDbWalletError::rocksdb("recovery read-only open", source))?;
-        let expected_control = decode_only_control(&opened)?;
+        let expected_control = admit_control(&opened)?;
         if expected_control.network != expected_network {
             return Err(RocksDbWalletError::NetworkMismatch {
                 expected: expected_network,
@@ -1347,7 +1349,7 @@ impl RocksDbWalletFollowingStore {
             ready_evidence,
             config,
         )?;
-        let observed_control = decode_only_control(&opened)?;
+        let observed_control = admit_control(&opened)?;
         let observed_identity =
             opened
                 .db
@@ -1364,7 +1366,7 @@ impl RocksDbWalletFollowingStore {
         Ok(WalletOwnerCheckpointEvidence {
             database_identity,
             store_identity: WALLET_PROJECTION_STORE_IDENTITY,
-            schema_version: WALLET_ROCKSDB_SCHEMA_VERSION,
+            schema_version: admit_header(&opened.db)?,
             network: expected_network,
             ready_evidence: ready_evidence.clone(),
         })
@@ -1462,7 +1464,7 @@ impl RocksDbWalletFollowingStore {
         Ok(WalletOwnerCheckpointEvidence {
             database_identity: cold_database_identity,
             store_identity: WALLET_PROJECTION_STORE_IDENTITY,
-            schema_version: WALLET_ROCKSDB_SCHEMA_VERSION,
+            schema_version: admit_header(&cold_checkpoint.store.bounded_open.db)?,
             network: cold_checkpoint.network(),
             ready_evidence: cold_checkpoint.ready_evidence().clone(),
         })
@@ -1919,16 +1921,38 @@ pub(crate) fn required_column_family_names() -> Vec<String> {
 
 /// Requires the closed store at `path` to hold exactly the wallet column families.
 pub(crate) fn require_exact_column_families(path: &Path) -> Result<(), RocksDbWalletError> {
+    let probe = zinder_store::open_bounded_rocksdb_read_only_probe(
+        path,
+        &["default"],
+        RocksDbResourceBudget::read_only_probe_defaults(),
+    )
+    .map_err(|source| RocksDbWalletError::rocksdb("probe wallet header", source))?;
+    admit_header(&probe.db)?;
     let observed = rust_rocksdb::DB::list_cf(&Options::default(), path)
         .map_err(|source| RocksDbWalletError::rocksdb("column-family admission", source))?;
     require_exact_column_family_names(observed)
 }
 
-/// Requires an open store to hold exactly the wallet column families.
-pub(crate) fn require_exact_open_column_families(
-    db: &rust_rocksdb::DB,
-) -> Result<(), RocksDbWalletError> {
-    require_exact_column_family_names(db.cf_names())
+fn admit_header(db: &rust_rocksdb::DB) -> Result<u16, RocksDbWalletError> {
+    WALLET_HEADER.admit_rocksdb(db, |source| {
+        RocksDbWalletError::rocksdb("read wallet header", source)
+    })
+}
+
+pub(crate) fn admit_control(
+    opened: &BoundedRocksDbOpen,
+) -> Result<WalletStoreControlRecord, RocksDbWalletError> {
+    admit_header(&opened.db)?;
+    require_exact_column_family_names(opened.db.cf_names())?;
+    match decode_only_control(opened) {
+        Err(RocksDbWalletError::Contract(
+            zinder_wallet_projection::WalletProjectionContractError::CanonicalIdentityMismatch
+            | zinder_wallet_projection::WalletProjectionContractError::CanonicalContractMismatch {
+                ..
+            },
+        )) => Err(zinder_store::StoreAdmissionError::RebuildRequired.into()),
+        outcome => outcome,
+    }
 }
 
 fn require_exact_column_family_names(mut observed: Vec<String>) -> Result<(), RocksDbWalletError> {
@@ -2019,15 +2043,20 @@ fn ingest_projection_families(
 pub(crate) fn decode_only_control(
     bounded_open: &BoundedRocksDbOpen,
 ) -> Result<WalletStoreControlRecord, RocksDbWalletError> {
-    let mut iterator = bounded_open.db.iterator(IteratorMode::Start);
-    let Some(first) = iterator.next() else {
-        return Err(RocksDbWalletError::StoreControlMissing);
-    };
-    let (key, encoded) =
-        first.map_err(|source| RocksDbWalletError::rocksdb("control scan", source))?;
-    if key.as_ref() != WALLET_STORE_CONTROL_KEY || iterator.next().is_some() {
-        return Err(RocksDbWalletError::StoreControlCardinalityMismatch);
+    let mut control = None;
+    for row in bounded_open.db.iterator(IteratorMode::Start) {
+        let (key, bytes) =
+            row.map_err(|source| RocksDbWalletError::rocksdb("control scan", source))?;
+        match key.as_ref() {
+            WALLET_STORE_CONTROL_KEY => control = Some(bytes),
+            zinder_store::STORE_HEADER_KEY => {}
+            zinder_store::MIGRATION_JOURNAL_KEY => {
+                return Err(zinder_store::StoreAdmissionError::MigrationInProgress.into());
+            }
+            _ => return Err(RocksDbWalletError::StoreControlCardinalityMismatch),
+        }
     }
+    let encoded = control.ok_or(RocksDbWalletError::StoreControlMissing)?;
     WalletStoreControlRecord::decode(&encoded).map_err(RocksDbWalletError::from)
 }
 
@@ -2037,6 +2066,9 @@ fn write_control_sync(
 ) -> Result<(), RocksDbWalletError> {
     let encoded = control.encode()?;
     let mut batch = WriteBatch::default();
+    if matches!(control.build_state, WalletProjectionBuildState::Building(_)) {
+        WALLET_HEADER.initialize(&mut batch);
+    }
     batch.put(WALLET_STORE_CONTROL_KEY, encoded);
     let mut write_options = WriteOptions::default();
     write_options.set_sync(true);
@@ -5835,7 +5867,7 @@ mod tests {
     }
 
     #[test]
-    fn ready_store_serves_exact_version_two_rows() -> Result<(), Box<dyn std::error::Error>> {
+    fn ready_store_serves_exact_projection_rows() -> Result<(), Box<dyn std::error::Error>> {
         let temporary = TempDir::new()?;
         let path = temporary.path().join("wallet");
         let network = Network::ZcashRegtest;
@@ -6266,34 +6298,6 @@ mod tests {
         Ok(())
     }
 
-    fn rewrite_control_header_version(
-        wallet_path: &Path,
-        byte_offset: usize,
-        expected_current: u16,
-        replacement: u16,
-    ) -> Result<(), Box<dyn std::error::Error>> {
-        let bounded_open = open_bounded_rocksdb(
-            RocksDbOpenRole::ExistingPrimary { path: wallet_path },
-            RocksDbResourceBudget::for_local_tests(),
-            wallet_column_family_descriptors,
-        )?;
-        let mut control_bytes = bounded_open
-            .db
-            .get(WALLET_STORE_CONTROL_KEY)?
-            .ok_or("missing wallet store_control")?;
-        let slice = control_bytes
-            .get_mut(byte_offset..byte_offset + 2)
-            .ok_or("control header byte offset out of range")?;
-        if slice != expected_current.to_be_bytes() {
-            return Err("unexpected current control header version".into());
-        }
-        slice.copy_from_slice(&replacement.to_be_bytes());
-        bounded_open
-            .db
-            .put(WALLET_STORE_CONTROL_KEY, &control_bytes)?;
-        Ok(())
-    }
-
     fn assert_all_ready_entry_points_reject<F>(
         wallet_path: &Path,
         check_label: &str,
@@ -6393,68 +6397,40 @@ mod tests {
     }
 
     #[test]
-    fn ready_entry_points_refuse_unsupported_schema_versions()
+    fn ready_entry_points_refuse_foreign_and_migrating_stores()
     -> Result<(), Box<dyn std::error::Error>> {
-        for unsupported_version in [4_u16, 6_u16] {
+        use zinder_store::StoreAdmissionError;
+        for (key, bytes, expected) in [
+            (
+                zinder_store::STORE_HEADER_KEY,
+                b"wallet\0\x01".as_slice(),
+                StoreAdmissionError::RebuildRequired,
+            ),
+            (
+                zinder_store::STORE_HEADER_KEY,
+                b"wallet\0\x02\0\x02",
+                StoreAdmissionError::StoreNewerThanBinary,
+            ),
+            (
+                zinder_store::MIGRATION_JOURNAL_KEY,
+                b"",
+                StoreAdmissionError::MigrationInProgress,
+            ),
+        ] {
             let temporary = TempDir::new()?;
-            let wallet_path = temporary
-                .path()
-                .join(format!("wallet-schema-{unsupported_version}"));
+            let wallet_path = temporary.path().join("wallet");
             publish_minimal_ready_wallet(&wallet_path)?;
-            rewrite_control_header_version(
-                &wallet_path,
-                WALLET_PROJECTION_STORE_IDENTITY.len(),
-                WALLET_PROJECTION_SCHEMA_VERSION,
-                unsupported_version,
+            let opened = open_bounded_rocksdb(
+                RocksDbOpenRole::ExistingPrimary { path: &wallet_path },
+                RocksDbResourceBudget::for_local_tests(),
+                wallet_column_family_descriptors,
             )?;
+            opened.db.put(key, bytes)?;
+            drop(opened);
             assert_all_ready_entry_points_reject(
                 &wallet_path,
-                &format!("schema v{unsupported_version}"),
-                |error| {
-                    matches!(
-                        error,
-                        RocksDbWalletError::Contract(
-                            zinder_wallet_projection::WalletProjectionContractError::UnsupportedWalletProjectionSchemaVersion {
-                                encoded,
-                                supported: WALLET_PROJECTION_SCHEMA_VERSION,
-                            }
-                        ) if *encoded == u64::from(unsupported_version)
-                    )
-                },
-            )?;
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn ready_entry_points_refuse_unsupported_value_encoding_versions()
-    -> Result<(), Box<dyn std::error::Error>> {
-        for unsupported_version in [3_u16, 5_u16] {
-            let temporary = TempDir::new()?;
-            let wallet_path = temporary
-                .path()
-                .join(format!("wallet-encoding-{unsupported_version}"));
-            publish_minimal_ready_wallet(&wallet_path)?;
-            rewrite_control_header_version(
-                &wallet_path,
-                WALLET_PROJECTION_STORE_IDENTITY.len() + 2,
-                zinder_wallet_projection::WALLET_PROJECTION_VALUE_ENCODING_VERSION,
-                unsupported_version,
-            )?;
-            assert_all_ready_entry_points_reject(
-                &wallet_path,
-                &format!("value encoding v{unsupported_version}"),
-                |error| {
-                    matches!(
-                        error,
-                        RocksDbWalletError::Contract(
-                            zinder_wallet_projection::WalletProjectionContractError::UnsupportedEncodedValue {
-                                field: "wallet projection value encoding version",
-                                encoded,
-                            }
-                        ) if *encoded == u64::from(unsupported_version)
-                    )
-                },
+                &expected.to_string(),
+                |error| matches!(error, RocksDbWalletError::Header(reason) if *reason == expected),
             )?;
         }
         Ok(())
