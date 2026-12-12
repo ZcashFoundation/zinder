@@ -347,6 +347,18 @@ impl<S: PositionalByteSource> SettledShieldedSegmentReader<S> {
         self.index.heap_metadata_bytes()
     }
 
+    /// Skips the payload digest on each row's first read when the kernel
+    /// verifies this file with `fs-verity`.
+    ///
+    /// Call this only for the exact file, by pinned entry and file stamp,
+    /// whose payloads an admission checked against this index: in this
+    /// process, or as the primary's verification record lists it.
+    pub(crate) fn admit_payloads(&mut self) {
+        if self.kernel_verified() {
+            self.index.inner.admit_payloads();
+        }
+    }
+
     /// Times this reader's payload-digest and wire checks in
     /// `zinder_store_settled_segment_frame_check_duration_seconds`.
     pub(crate) fn time_frame_checks(&mut self) {
@@ -704,6 +716,33 @@ impl<S: PositionalByteSource> SettledShieldedSegmentReader<S> {
     /// outside this segment.
     pub fn native_bytes_at(&self, height: BlockHeight) -> Result<u32, SettledShieldedSegmentError> {
         self.index.native_bytes_at(height)
+    }
+
+    /// Starts fetching the index slice and slab that a `projection` read of
+    /// `height` needs, without waiting for either.
+    ///
+    /// A height the read would refuse is ignored here; the read reports it.
+    pub(crate) fn prefetch_block(
+        &self,
+        height: BlockHeight,
+        projection: ShieldedProjectionSelection,
+    ) {
+        let Ok(plan) = self
+            .index
+            .plan_block_range(BlockHeightRange::inclusive(height, height), projection)
+        else {
+            return;
+        };
+        if let Some(index_range) = plan.needed_index_byte_range() {
+            self.source.prefetch(index_range);
+        }
+        for slab_range in plan
+            .steps()
+            .iter()
+            .filter_map(ShieldedReadStep::slab_byte_range)
+        {
+            self.source.prefetch(slab_range);
+        }
     }
 
     /// Reads the default shielded `CompactBlock` frames across `range`.

@@ -41,8 +41,8 @@ const DURATION_SECONDS_BUCKETS: &[f64] = &[
     1e-6, 3e-6, 1e-5, 3e-5, 1e-4, 3e-4, 1e-3, 3e-3, 1e-2, 3e-2, 1e-1, 3e-1, 1.0, 3.0, 10.0,
 ];
 
-/// Histogram bucket boundaries (in seconds) for the startup-phase
-/// duration histogram.
+/// Histogram bucket boundaries (in seconds) for the startup-phase and
+/// canonical-admission-phase duration histograms.
 ///
 /// Startup phases span ~10 ms for config loading to several minutes for
 /// cold WAL replay, so the buckets cover 0.01 s to 600 s. The upper
@@ -231,6 +231,10 @@ fn prometheus_builder() -> Result<PrometheusBuilder, BuildError> {
     PrometheusBuilder::new()
         .set_buckets_for_metric(
             Matcher::Full("zinder_startup_stage_duration_seconds".to_owned()),
+            STARTUP_PHASE_DURATION_SECONDS_BUCKETS,
+        )?
+        .set_buckets_for_metric(
+            Matcher::Full("zinder_store_canonical_admission_phase_duration_seconds".to_owned()),
             STARTUP_PHASE_DURATION_SECONDS_BUCKETS,
         )?
         .set_buckets_for_metric(
@@ -432,6 +436,30 @@ mod tests {
             r#"zinder_wallet_rpc_block_range_blocks_bucket{le="256"} 0"#,
             r#"zinder_wallet_rpc_block_range_blocks_bucket{le="1000"} 1"#,
         ] {
+            assert!(
+                exposition.lines().any(|line| line == sample),
+                "{sample}\n{exposition}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn canonical_admission_phases_export_startup_scale_buckets() -> Result<(), super::BuildError> {
+        let recorder = prometheus_builder()?.build_recorder();
+        metrics::with_local_recorder(&recorder, || {
+            metrics::histogram!(
+                "zinder_store_canonical_admission_phase_duration_seconds",
+                "store_role" => "canonical_secondary",
+                "phase" => "settled_segments"
+            )
+            .record(42.0);
+        });
+        let exposition = recorder.handle().render();
+        for (le, count) in [("0.01", 0), ("30", 0), ("60", 1), ("600", 1)] {
+            let sample = format!(
+                "zinder_store_canonical_admission_phase_duration_seconds_bucket{{store_role=\"canonical_secondary\",phase=\"settled_segments\",le=\"{le}\"}} {count}"
+            );
             assert!(
                 exposition.lines().any(|line| line == sample),
                 "{sample}\n{exposition}"

@@ -17,9 +17,10 @@ use zinder_segment_format::{
     SegmentCatalog, SegmentCatalogEntry, SegmentCatalogError, SegmentFileDescriptor,
     SettledRawBlockSegmentError, SettledRawBlockSegmentIndex, SettledShieldedSegmentError,
     SettledShieldedSegmentIndex, SettledSupplementSegmentError, SettledSupplementSegmentIndex,
-    ShieldedFetchedSlab, ShieldedIndexSlice, ShieldedProjectionSelection, ShieldedRangeByteBudget,
-    ShieldedSegmentHeader, ShieldedSegmentIdentity, SupplementCompressionCodec,
-    SupplementRowIndexSlice, SupplementSegmentHeader, SupplementSegmentIdentity,
+    ShieldedFetchedSlab, ShieldedFrameCheck, ShieldedFrameCheckTimer, ShieldedIndexSlice,
+    ShieldedProjectionSelection, ShieldedRangeByteBudget, ShieldedSegmentHeader,
+    ShieldedSegmentIdentity, SupplementCompressionCodec, SupplementRowIndexSlice,
+    SupplementSegmentHeader, SupplementSegmentIdentity,
     raw_block::format::{
         DecodedRowIndexEntry as RawRowEntry, HEADER_LEN as RAW_HEADER_LEN,
         ROW_INDEX_ENTRY_LEN as RAW_ROW_INDEX_ENTRY_LEN, RawBlockSegmentHeaderFields,
@@ -469,6 +470,118 @@ fn resident_shielded_pages_still_verify_every_slab_fetch() -> Result<()> {
         read(true)?,
         Err(SettledShieldedSegmentError::PayloadIntegrity(_))
     ));
+    Ok(())
+}
+
+/// Counts the payload-digest and wire checks an index runs.
+#[derive(Default)]
+struct CountedFrameChecks {
+    payload_digests: std::sync::atomic::AtomicUsize,
+    wire: std::sync::atomic::AtomicUsize,
+}
+
+impl CountedFrameChecks {
+    fn take(&self) -> (usize, usize) {
+        use std::sync::atomic::Ordering;
+        (
+            self.payload_digests.swap(0, Ordering::Relaxed),
+            self.wire.swap(0, Ordering::Relaxed),
+        )
+    }
+}
+
+impl ShieldedFrameCheckTimer for CountedFrameChecks {
+    fn now(&self) -> std::time::Duration {
+        std::time::Duration::ZERO
+    }
+
+    fn record(&self, check: ShieldedFrameCheck, _elapsed: std::time::Duration) {
+        let counter = if check == ShieldedFrameCheck::PayloadDigest {
+            &self.payload_digests
+        } else {
+            &self.wire
+        };
+        counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+#[test]
+fn admitted_payloads_skip_the_digest_only_for_externally_authenticated_first_reads() -> Result<()> {
+    let block = make_shielded_and_transparent_block(10)?;
+    let (fixture, identity) = build_shielded_segment(Network::ZcashMainnet, &[block])?;
+    let total_len = u64::try_from(fixture.bytes.len())?;
+    let header = ShieldedSegmentHeader::decode(&fixture.header_bytes, &identity, total_len)?;
+    let index_and_trailer = slice_byte_range(&fixture.bytes, header.index_and_trailer_range()?)?;
+    let range = BlockHeightRange::inclusive(identity.start_height, identity.end_block.height);
+    let selection = ShieldedProjectionSelection::DEFAULT_SHIELDED;
+    let read = |index: &SettledShieldedSegmentIndex| -> Result<()> {
+        let plan = index.plan_block_range(range, selection)?;
+        let step = plan.steps().first().context("missing slab step")?;
+        let verified = step
+            .index_byte_range()
+            .map(|rows| -> Result<_> {
+                Ok(index.authenticate_index_slice(ShieldedIndexSlice::new(
+                    rows.offset,
+                    slice_byte_range(&fixture.bytes, rows)?,
+                ))?)
+            })
+            .transpose()?;
+        let slab = slice_byte_range(
+            &fixture.bytes,
+            step.slab_byte_range().context("missing slab range")?,
+        )?
+        .to_vec();
+        index.verify_and_decode_slab(
+            step,
+            ShieldedFetchedSlab::new(Some(slab), verified),
+            selection,
+            HeightOrder::Ascending,
+        )?;
+        Ok(())
+    };
+    let externally_authenticated = || {
+        SettledShieldedSegmentIndex::decode_index_with_integrity(
+            &fixture.header_bytes,
+            index_and_trailer,
+            &identity,
+            total_len,
+            IndexPageIntegrity::ExternallyAuthenticated,
+        )
+    };
+    let portable = || {
+        SettledShieldedSegmentIndex::decode_index(
+            &fixture.header_bytes,
+            index_and_trailer,
+            &identity,
+            total_len,
+        )
+    };
+    let resident = || {
+        SettledShieldedSegmentIndex::decode_index_with_resident_pages(
+            &fixture.header_bytes,
+            index_and_trailer,
+            &identity,
+            total_len,
+        )
+    };
+    // Each case lists the (payload digests, wire checks) of a first and a
+    // second read of the same row.
+    for (mut index, admitted, expected) in [
+        (externally_authenticated()?, true, [(0, 1), (0, 0)]),
+        (externally_authenticated()?, false, [(1, 1), (0, 0)]),
+        (portable()?, true, [(1, 1), (1, 0)]),
+        (resident()?, true, [(1, 1), (1, 0)]),
+    ] {
+        let checks = std::sync::Arc::new(CountedFrameChecks::default());
+        index.set_frame_check_timer(checks.clone());
+        if admitted {
+            index.admit_payloads();
+        }
+        for expected_checks in expected {
+            read(&index)?;
+            ensure!(checks.take() == expected_checks);
+        }
+    }
     Ok(())
 }
 

@@ -593,10 +593,16 @@ where
         let request = request.into_inner();
         let transaction_id = transaction_id_from_request(&request.transaction_id)?;
         let at_epoch_id = self.epoch_pin(request.at_epoch_id, request.at_visible_tip)?;
-        let canonical_lookup = self
-            .query_api
-            .transaction(transaction_id, at_epoch_id, None)
-            .await;
+        let canonical_lookup = if request.status_only {
+            self.require_endpoint_capability(capabilities::WALLET_READ_TRANSACTION_STATUS_V1)?;
+            self.query_api
+                .transaction_status(transaction_id, at_epoch_id)
+                .await
+        } else {
+            self.query_api
+                .transaction(transaction_id, at_epoch_id, None)
+                .await
+        };
 
         let chain_epoch = match canonical_lookup {
             Ok(status) => {

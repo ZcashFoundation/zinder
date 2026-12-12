@@ -679,6 +679,31 @@ async fn snapshot_below_the_configured_history_floor_is_refused_before_payloads(
     Ok(())
 }
 
+/// Counts the writer admissions that `capture` logged and that `recorder`
+/// sampled in the `open` phase histogram.
+fn timed_writer_admissions(
+    capture: &zinder_testkit::LogCapture,
+    recorder: &metrics_exporter_prometheus::PrometheusRecorder,
+) -> (usize, String) {
+    let events = capture
+        .events()
+        .into_iter()
+        .filter(|event| event.field("event") == Some("canonical_store_admission_timed"))
+        .count();
+    let samples = recorder
+        .handle()
+        .render()
+        .lines()
+        .find_map(|line| {
+            line.strip_prefix(
+                "zinder_store_canonical_admission_phase_duration_seconds_count{store_role=\"canonical_primary\",phase=\"open\"} ",
+            )
+            .map(str::to_owned)
+        })
+        .unwrap_or_else(|| "0".to_owned());
+    (events, samples)
+}
+
 #[tokio::test]
 async fn bootstrapped_store_passes_normal_writer_admission() -> TestResult {
     let root = tempfile::tempdir()?;
@@ -695,6 +720,10 @@ async fn bootstrapped_store_passes_normal_writer_admission() -> TestResult {
     let node = validator.node();
     let policy = config.reorg_policy;
     let required = config.required_first_available_height;
+    let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+    let _recorder = metrics::set_default_local_recorder(&recorder);
+    let capture = zinder_testkit::LogCapture::install_for_target("zinder::store");
+    let timed_admissions = || timed_writer_admissions(&capture, &recorder);
     prepare_bootstrapped_store(
         destination,
         EdgeSnapshotBootstrap {
@@ -745,10 +774,15 @@ async fn bootstrapped_store_passes_normal_writer_admission() -> TestResult {
             .await
         }
     };
+    // Restoring the snapshot opens the store only to inspect it, so only the
+    // writer admissions below record a timing.
+    assert_eq!(timed_admissions(), (0, "0".to_owned()));
     admit(Some(checkpoint_height)).await?;
+    assert_eq!(timed_admissions(), (1, "1".to_owned()));
     assert!(matches!(
         admit(None).await,
         Err(CanonicalWriterError::InsufficientRetainedHistory { .. })
     ));
+    assert_eq!(timed_admissions(), (1, "1".to_owned()));
     Ok(())
 }

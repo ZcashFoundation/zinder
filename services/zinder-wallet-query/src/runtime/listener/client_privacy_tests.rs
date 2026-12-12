@@ -253,6 +253,7 @@ async fn drive_transparent_and_transaction_methods(
         transaction_id: LOOKED_UP_TRANSACTION.to_owned(),
         at_epoch_id: None,
         at_visible_tip: None,
+        status_only: false,
     }))
     .await;
     let broadcast = settle(
