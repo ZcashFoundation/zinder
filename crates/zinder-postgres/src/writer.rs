@@ -2401,11 +2401,15 @@ struct WriterInstance {
     claim: FenceClaim,
 }
 
-#[derive(Debug, Default, Clone, Copy)]
+#[derive(Debug, Default)]
 enum FenceClaim {
     #[default]
     Initial,
-    Committing(i64),
+    Vacant,
+    Observed {
+        term: i64,
+        instance_id: String,
+    },
     Held,
 }
 
@@ -2432,63 +2436,70 @@ impl WriterInstance {
             Some(id) => id,
             None => self.id.insert(new_instance_id()?),
         };
-        let row = if matches!(self.claim, FenceClaim::Held) {
-            txn.query_typed_opt(
+        // Save the comparison before sending any write. Even RETURNING can be lost.
+        if matches!(self.claim, FenceClaim::Initial) {
+            let row = txn
+                .query_typed_opt(
+                    &format!("SELECT lease_term, instance_id::text FROM {schema}.canonical_writer_fence WHERE id = 1"),
+                    &[],
+                )
+                .await
+                .map_err(|err| PostgresStoreError::sql("observing writer fence", &err))?;
+            self.claim = row.map_or(FenceClaim::Vacant, |row| FenceClaim::Observed {
+                term: row.get(0),
+                instance_id: row.get(1),
+            });
+        }
+        if matches!(self.claim, FenceClaim::Vacant)
+            && let Some(row) = txn
+                .query_typed_opt(
+                    &format!(
+                        "INSERT INTO {schema}.canonical_writer_fence
+                             (id, owner_id, instance_id, lease_term, lease_expires_at)
+                         VALUES (1, $1, $3::text::uuid, 1, clock_timestamp() + make_interval(secs => $2))
+                         ON CONFLICT (id) DO NOTHING RETURNING lease_term"
+                    ),
+                    &[(&owner, Type::TEXT), (&ttl_secs, Type::FLOAT8), (id, Type::TEXT)],
+                )
+                .await
+                .map_err(|err| PostgresStoreError::sql("inserting writer fence", &err))?
+        {
+            return i64_to_u64(row.get(0), ArtifactFamily::BlockHeader, "lease_term");
+        }
+
+        let (previous_term, previous_id) = match &self.claim {
+            FenceClaim::Observed { term, instance_id } => (Some(*term), Some(instance_id.as_str())),
+            FenceClaim::Initial | FenceClaim::Vacant | FenceClaim::Held => (None, None),
+        };
+        let row = txn
+            .query_typed_opt(
                 &format!(
                     "UPDATE {schema}.canonical_writer_fence
                      SET lease_term = lease_term + 1,
+                         owner_id = $1, instance_id = $3::text::uuid,
                          lease_expires_at = clock_timestamp() + make_interval(secs => $2),
                          fenced_at = clock_timestamp()
-                     WHERE id = 1 AND owner_id = $1 AND instance_id = $3::text::uuid
+                     WHERE id = 1 AND (
+                         (owner_id = $1 AND instance_id = $3::text::uuid)
+                         OR (lease_term = $4 AND instance_id = $5::text::uuid
+                             AND (owner_id = $1 OR lease_expires_at < clock_timestamp())))
                      RETURNING lease_term"
                 ),
-                &[(&owner, Type::TEXT), (&ttl_secs, Type::FLOAT8), (id, Type::TEXT)],
+                &[
+                    (&owner, Type::TEXT),
+                    (&ttl_secs, Type::FLOAT8),
+                    (id, Type::TEXT),
+                    (&previous_term, Type::INT8),
+                    (&previous_id, Type::TEXT),
+                ],
             )
             .await
-        } else {
-            // A rolled-back first claim leaves the preceding term in place.
-            // A replacement always advances it, even with the same owner.
-            let preceding_term = if let FenceClaim::Committing(term) = self.claim {
-                Some(term - 1)
-            } else {
-                None
-            };
-            txn.query_typed_opt(
-                &format!(
-                    "INSERT INTO {schema}.canonical_writer_fence AS fence
-                         (id, owner_id, instance_id, lease_term, lease_expires_at)
-                     VALUES (1, $1, $3::text::uuid, 1, clock_timestamp() + make_interval(secs => $2))
-                     ON CONFLICT (id) DO UPDATE SET
-                         lease_term = fence.lease_term + 1,
-                         owner_id = EXCLUDED.owner_id, instance_id = EXCLUDED.instance_id,
-                         lease_expires_at = clock_timestamp() + make_interval(secs => $2),
-                         fenced_at = clock_timestamp()
-                     WHERE (fence.owner_id = EXCLUDED.owner_id
-                            OR fence.lease_expires_at < clock_timestamp())
-                       AND ($4 IS NULL OR fence.lease_term = $4
-                            OR fence.instance_id = EXCLUDED.instance_id)
-                     RETURNING lease_term"
-                ),
-                &[(&owner, Type::TEXT), (&ttl_secs, Type::FLOAT8), (id, Type::TEXT), (&preceding_term, Type::INT8)],
-            )
-            .await
-        }
-        .map_err(|err| PostgresStoreError::sql("acquiring writer fence", &err))?
-        .ok_or_else(|| PostgresStoreError::WriterFenceLost {
-            expected_term: 0,
-            reason: if matches!(self.claim, FenceClaim::Initial) {
-                "canonical writer fence is currently held by another owner"
-            } else {
-                "another writer instance took over during recovery"
-            }
-            .to_owned(),
-        })?;
-        let term = row.get(0);
-        let validated = i64_to_u64(term, ArtifactFamily::BlockHeader, "lease_term")?;
-        if matches!(self.claim, FenceClaim::Initial) {
-            self.claim = FenceClaim::Committing(term);
-        }
-        Ok(validated)
+            .map_err(|err| PostgresStoreError::sql("acquiring writer fence", &err))?
+            .ok_or_else(|| PostgresStoreError::WriterFenceLost {
+                expected_term: 0,
+                reason: "canonical writer fence changed or is held by another owner".to_owned(),
+            })?;
+        i64_to_u64(row.get(0), ArtifactFamily::BlockHeader, "lease_term")
     }
 }
 

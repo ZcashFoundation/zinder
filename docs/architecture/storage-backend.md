@@ -783,12 +783,13 @@ process can reclaim the same slot before the lease expires. A different slot
 must wait for release or expiry. Each takeover advances the lease term.
 The previous process cannot renew, write, or release the replacement's leases.
 
-The writer generates its `instance_id` UUID before its first claim and records
-the proposed term before committing. If the commit acknowledgement is lost,
-it can retry against its own UUID or the preceding term left by a rollback.
-A replacement has a different UUID and a newer term, so the retry cannot
-displace it. After a confirmed claim, only the matching UUID permits recovery,
-even after expiry.
+Before its first claim, the writer generates its `instance_id` UUID and reads
+the slot's current term and UUID, or records that the slot is empty. The
+first claim and any retry can take the slot only if that observation still
+matches or the row already carries the writer's UUID. A disconnect before
+the write returns or after it commits cannot let a retry displace a
+replacement. After a confirmed claim, only the matching UUID permits
+recovery, even after expiry.
 
 If the database connection fails or a writer read exceeds its client deadline,
 ingest retries in process with a one-second delay. Ingest reopens the
