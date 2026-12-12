@@ -1,0 +1,7 @@
+kind: fixed
+body: 'With the streaming mempool source (`node.indexer_grpc_addr` set), a transaction that the node announces before `getrawtransaction` returns it is retried up to 4 times over about 2 seconds instead of failing at once, so it reaches the mempool index without ending the mempool generation. The new `zinder_mempool_hydration_retries_total` counter counts each retry, and `zinder_mempool_hydration_failures_total{reason="not_found"}` counts a retried transaction only when its last retry also returns `not_found`. See the [metrics reference](docs/reference/metrics.md).'
+time: 2026-12-12T00:52:34Z
+custom:
+    Bump: patch
+    PR: "1100"
+    Upgrade: compatible
