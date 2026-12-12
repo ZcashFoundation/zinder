@@ -4012,10 +4012,17 @@ async fn permanent_connection_refusals_end_runtime_startup() -> Result<()> {
         db.admin
             .batch_execute(&format!("ALTER ROLE {} NOLOGIN", disabled.username()))
             .await?;
+        db.admin
+            .batch_execute(&format!(
+                "REVOKE CONNECT ON DATABASE {} FROM PUBLIC",
+                db.url.path().trim_start_matches('/')
+            ))
+            .await?;
         for (url, reason) in [
             (bad_password, "POSTGRES_AUTHENTICATION_FAILED"),
             (disabled, "POSTGRES_AUTHENTICATION_FAILED"),
             (absent_db, "POSTGRES_DATABASE_NOT_FOUND"),
+            (login.clone(), "POSTGRES_CONNECT_DENIED"),
         ] {
             let pool = PostgresPoolConfig::new(url.as_str().to_owned().into(), &env.schema_name);
             let error = tokio::time::timeout(
