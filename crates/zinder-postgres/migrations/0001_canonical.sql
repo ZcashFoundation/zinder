@@ -1,12 +1,20 @@
 -- The migration login owns the schema. Runtime logins inherit one group.
 DO $roles$
+DECLARE
+    runtime_role text;
 BEGIN
-    IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'zinder_reader') THEN
-        CREATE ROLE zinder_reader NOLOGIN;
-    END IF;
-    IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'zinder_writer') THEN
-        CREATE ROLE zinder_writer NOLOGIN;
-    END IF;
+    FOREACH runtime_role IN ARRAY ARRAY['zinder_reader', 'zinder_writer'] LOOP
+        IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = runtime_role) THEN
+            BEGIN
+                EXECUTE format('CREATE ROLE %I NOLOGIN', runtime_role);
+            EXCEPTION WHEN duplicate_object OR unique_violation THEN
+                -- Another database can commit the same cluster role during our insert.
+                IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = runtime_role) THEN
+                    RAISE;
+                END IF;
+            END;
+        END IF;
+    END LOOP;
 END
 $roles$;
 
