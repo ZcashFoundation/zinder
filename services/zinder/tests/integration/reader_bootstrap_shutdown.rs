@@ -101,7 +101,7 @@ async fn wallet_readers_waiting_for_their_first_pair_stop_on_sigterm() -> Result
 /// A light-wallet reader that waits for its first generation stops on
 /// `SIGTERM`.
 ///
-/// The ingest control here admits the reader but never answers writer
+/// The ingest control here admits the reader but cannot provide writer
 /// status, as a writer still reopening its store would, so the reader waits
 /// without a deadline. It must still exit cleanly once terminated.
 #[tokio::test(flavor = "multi_thread")]
@@ -117,6 +117,7 @@ async fn a_light_wallet_reader_waiting_for_its_first_generation_stops_on_sigterm
         .reorg_window_blocks();
     let files = tempfile::tempdir()?;
     let control = IngestControlFixture::spawn(Network::ZcashRegtest).await?;
+    control.set_health_available(false);
     let log_path = files.path().join("compat-lightwalletd.stderr");
     let mut child = light_wallet_reader(&writer, &control, files.path(), reorg_window)?
         .stderr(File::create(&log_path)?)
@@ -157,6 +158,7 @@ async fn a_light_wallet_reader_the_store_refuses_exits_without_waiting() -> Resu
         .reorg_window_blocks();
     let files = tempfile::tempdir()?;
     let control = IngestControlFixture::spawn(Network::ZcashRegtest).await?;
+    control.set_health_available(false);
     let log_path = files.path().join("compat-lightwalletd.stderr");
     let mut child = light_wallet_reader(
         &writer,
