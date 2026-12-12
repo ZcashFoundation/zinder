@@ -29,6 +29,8 @@ readiness on their gRPC listeners, as [gRPC health](#grpc-health) describes.
 
 `/healthz` returns `status` (`alive`), `service`, `version`, `git_commit`,
 `network`, and `capabilities`, the capability strings the runtime advertises.
+While a store header blocks admission, the role also reports the same
+`reason` as `/readyz`. Liveness remains HTTP 200 during a migration.
 Explorer and `zinder-query` report an empty list until they publish their
 startup capability snapshot. `zinder-query` takes its snapshot after its
 first sample of the node that supplies omitted
