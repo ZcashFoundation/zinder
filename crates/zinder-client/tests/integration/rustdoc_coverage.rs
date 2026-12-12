@@ -174,6 +174,7 @@ fn extract_chain_index_body_matches_known_method_set() -> Result<()> {
         "latest_tree_state_checkpoint",
         "subtree_roots_in_range",
         "transaction_by_id",
+        "transaction_status",
         "transparent_address_unspent_outputs",
         "transparent_address_tx_ids_in_range",
         "server_info",

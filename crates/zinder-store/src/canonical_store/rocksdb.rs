@@ -44,11 +44,12 @@ use super::{
         cache::SettledSegmentReaderCache,
         layout::SettledSegmentIndexEntry,
         sealer::{cleanup_stale_staging_files, cleanup_unreferenced_segment_files},
-        snapshot::{snapshot_pinned_segments, verify_pinned_segments_into_cache},
+        snapshot::snapshot_pinned_segments,
         store_access::{
             SegmentStoreContext, read_all_settled_segment_entries, segment_modules_for_stored_set,
             sync_segments_manifest_from_db, verify_cold_segments_and_manifest,
         },
+        verification_record::verify_primary_segments_into_cache,
     },
     stored_set::{CANONICAL_DATA_COLUMN_FAMILIES, validate_exact_column_families},
 };
@@ -1327,7 +1328,13 @@ fn cleanup_primary_segments_and_build_cache(
     }
     cleanup_unreferenced_segment_files(store_path, &entries)?;
     let cache = SettledSegmentReaderCache::with_admitted_corpus(store_path, &entries)?;
-    verify_pinned_segments_into_cache(store_path, &entries, false, &cache)?;
+    let database_identity =
+        db.get_db_identity()
+            .map_err(|source| CanonicalStoreError::RocksDbOperation {
+                operation: "segment admission database identity read",
+                source,
+            })?;
+    verify_primary_segments_into_cache(store_path, &database_identity, &entries, &cache)?;
     let _ = sync_segments_manifest_from_db(db, network)?;
     Ok((entries, cache))
 }

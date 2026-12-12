@@ -246,7 +246,6 @@ const ALLOWED_ITEMS: &[AllowedItems] = &[
             "block::Height",
             "parameters::Network",
             "parameters::NetworkUpgrade",
-            "parameters::POST_BLOSSOM_POW_TARGET_SPACING",
             "parameters::subsidy",
             "parameters::testnet::RegtestParameters",
             "transparent",
