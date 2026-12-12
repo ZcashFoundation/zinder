@@ -12,21 +12,22 @@ use zinder_core::{NetworkUpgradeActivations, wire::encode_zinder_native_chain_na
 use zinder_materialized_views::MaterializedViewStore;
 use zinder_runtime::{
     ComposedReadiness, MergedConfig, OpsHealthcheckArgs, OpsServerError, Readiness, ReadinessCause,
-    ReadinessState, RoleCommand, RoleProcess, RuntimeService, StartupPhase,
+    ReadinessInput, ReadinessState, RoleCommand, RoleProcess, RuntimeService, StartupPhase,
     cancel_on_terminating_signal, install_metrics_recorder_for_service, load_role_config,
     run_role_process, spawn_ops_endpoint_for,
 };
 use zinder_store::{
-    CanonicalReorgPolicy, CanonicalStoreRequirements, RocksDbCanonicalSecondary,
-    RocksDbCanonicalStore,
+    CanonicalReorgPolicy, CanonicalStoreError, CanonicalStoreRequirements,
+    RocksDbCanonicalSecondary, RocksDbCanonicalStore,
 };
 
 use crate::{
     DEFAULT_MATERIALIZED_VIEW_TAILER_POLL_INTERVAL, MaterializedViewReplayConfig,
     MaterializedViewTailer, MaterializerError, ReplayPrevoutCaches, SettledBackfillConfig,
     SettledBackfillContext, ViewBackfillGate, VolumeSpaceGuard,
-    materialized_view_replay::prepare_view_store, require_genesis_complete_history,
-    seed_backfill_owned_consumer_cursors, spawn_conventional_fee_distribution_backfill_task,
+    materialized_view_replay::{fatal_canonical_refusal, prepare_view_store},
+    require_genesis_complete_history, seed_backfill_owned_consumer_cursors,
+    spawn_conventional_fee_distribution_backfill_task,
     spawn_materialized_view_replay_budget_metrics_task, spawn_materialized_view_tailer_task,
     spawn_transaction_component_backfill_task, spawn_undo_index_pruning_task,
     spawn_writer_phase_observer, wait_for_view_work_admission,
@@ -189,6 +190,18 @@ pub async fn run_materializer(config: MaterializerConfig) -> Result<(), Material
         "materialized-view writer started"
     );
     let outcome = materialize(&config, &readiness, &composed, &cancel).await;
+    if let Err(MaterializerRunError::Materializer(MaterializerError::CanonicalStore(
+        error @ CanonicalStoreError::PathUnavailable { .. },
+    ))) = &outcome
+    {
+        tracing::error!(
+            target: "zinder::materializer",
+            event = "materializer_canonical_path_unavailable",
+            reason = zinder_proto::v1::ops::ErrorReason::StorageUnavailable.as_str_name(),
+            %error,
+            "cannot read the selected canonical generation"
+        );
+    }
     composed.publish_shutting_down();
     cancel.cancel();
     signal.abort();
@@ -217,9 +230,11 @@ struct AdmittedStores {
 /// store primary. Returns `None` once the runtime is cancelled.
 async fn admit_stores(
     config: &MaterializerConfig,
+    composed: &ComposedReadiness,
     cancel: &CancellationToken,
 ) -> Result<Option<AdmittedStores>, MaterializerRunError> {
-    let Some(canonical) = open_canonical_secondary_when_published(config, cancel).await else {
+    let Some(canonical) = open_canonical_secondary_when_published(config, composed, cancel).await?
+    else {
         return Ok(None);
     };
     require_genesis_complete_history(&canonical)?;
@@ -261,11 +276,13 @@ async fn materialize(
         reorg_policy,
         materialized_view_store,
         rebuild,
-    }) = admit_stores(config, cancel).await?
+    }) = admit_stores(config, composed, cancel).await?
     else {
         return Ok(());
     };
-    if rebuild.is_none() {
+    if rebuild.is_some() {
+        publish_rebuilding(composed);
+    } else {
         publish_admitted(readiness, composed, &materialized_view_store);
     }
     let volume_space_guard =
@@ -375,7 +392,7 @@ struct ViewWorkers {
     materialized_view_store: MaterializedViewStore,
     undo_index_pruning: JoinHandle<()>,
     budget_metrics: JoinHandle<()>,
-    tailer: JoinHandle<()>,
+    tailer: JoinHandle<Result<(), MaterializerError>>,
 }
 
 async fn await_view_workers(
@@ -414,9 +431,12 @@ async fn await_view_workers(
         SettledBackfillConfig::DEFAULT,
         backfill_context,
         backfill_gate,
-        cancel,
+        cancel.clone(),
     );
-    await_worker_task("materialized_view_tailer", tailer).await;
+    let replay = tailer.await;
+    if replay.is_err() {
+        cancel.cancel();
+    }
     await_worker_task(UNDO_INDEX_PRUNING_WORKER, undo_index_pruning).await;
     await_worker_task("materialized_view_replay_budget_metrics", budget_metrics).await;
     await_worker_task(
@@ -429,7 +449,10 @@ async fn await_view_workers(
         transaction_component_backfill,
     )
     .await;
-    publication
+    publication?;
+    replay.map_err(|error| MaterializerError::BlockingTaskFailed {
+        reason: error.to_string(),
+    })?
 }
 
 /// Highest Linux `oom_score_adj`: the kernel's out-of-memory killer picks this
@@ -480,35 +503,49 @@ fn write_oom_score_adj(path: &std::path::Path) -> std::io::Result<()> {
 /// reopen it cannot satisfy.
 async fn open_canonical_secondary_when_published(
     config: &MaterializerConfig,
+    composed: &ComposedReadiness,
     cancel: &CancellationToken,
-) -> Option<RocksDbCanonicalSecondary> {
-    let mut waiting_logged = false;
+) -> Result<Option<RocksDbCanonicalSecondary>, MaterializerError> {
+    let mut previous = None;
     loop {
-        match open_canonical_secondary(config) {
-            Ok(canonical) => {
-                tracing::info!(
-                    target: "zinder::materializer",
-                    event = "materialized_view_canonical_secondary_opened",
-                    storage_path = %config.storage_path.display(),
-                    secondary_path = %config.secondary_path.display(),
-                    "materializer opened its canonical secondary"
-                );
-                return Some(canonical);
-            }
-            Err(error) if !waiting_logged => {
-                waiting_logged = true;
-                tracing::info!(
-                    target: "zinder::materializer",
-                    event = "materialized_view_canonical_secondary_unavailable",
-                    error = %error,
-                    retry_interval_seconds = CANONICAL_SECONDARY_OPEN_RETRY_INTERVAL.as_secs(),
-                    "waiting for the canonical writer to publish a ready store before building materialized views"
-                );
-            }
-            Err(_) => {}
+        let open_config = config.clone();
+        let outcome = tokio::task::spawn_blocking(move || open_canonical_secondary(&open_config))
+            .await
+            .map_err(|error| MaterializerError::BlockingTaskFailed {
+                reason: error.to_string(),
+            })?;
+        if let Ok(Some(canonical)) = outcome {
+            tracing::info!(
+                target: "zinder::materializer",
+                event = "materialized_view_canonical_secondary_opened",
+                storage_path = %config.storage_path.display(),
+                secondary_path = %config.secondary_path.display(),
+                "materializer opened its canonical secondary"
+            );
+            return Ok(Some(canonical));
+        }
+        let cause = match &outcome {
+            Err(CanonicalStoreError::Header(refusal)) => (*refusal).into(),
+            _ => ReadinessCause::StorageUnavailable,
+        };
+        if previous.as_ref() != Some(&cause) {
+            composed.publish_admission(ReadinessState::not_ready(cause.clone()));
+            previous = Some(cause);
+            tracing::info!(
+                target: "zinder::materializer",
+                event = "materialized_view_canonical_secondary_unavailable",
+                error = ?outcome.as_ref().err(),
+                storage_path = %config.storage_path.display(),
+                "canonical store unavailable for materialized views"
+            );
+        }
+        if let Err(error) = outcome
+            && fatal_canonical_refusal(&error)
+        {
+            return Err(error.into());
         }
         tokio::select! {
-            () = cancel.cancelled() => return None,
+            () = cancel.cancelled() => return Ok(None),
             () = tokio::time::sleep(CANONICAL_SECONDARY_OPEN_RETRY_INTERVAL) => {}
         }
     }
@@ -516,17 +553,10 @@ async fn open_canonical_secondary_when_published(
 
 fn open_canonical_secondary(
     config: &MaterializerConfig,
-) -> Result<RocksDbCanonicalSecondary, zinder_store::CanonicalStoreError> {
-    let summary =
-        RocksDbCanonicalStore::read_ready_summary(&config.storage_path)?.ok_or_else(|| {
-            zinder_store::CanonicalStoreError::PathUnavailable {
-                path: config.storage_path.clone(),
-                source: std::io::Error::new(
-                    std::io::ErrorKind::NotFound,
-                    "canonical store is not READY",
-                ),
-            }
-        })?;
+) -> Result<Option<RocksDbCanonicalSecondary>, CanonicalStoreError> {
+    let Some(summary) = RocksDbCanonicalStore::read_ready_summary(&config.storage_path)? else {
+        return Ok(None);
+    };
     RocksDbCanonicalSecondary::open_ready_adopting_writer_schedule(
         &config.storage_path,
         &config.secondary_path,
@@ -535,6 +565,17 @@ fn open_canonical_secondary(
         summary.reorg_policy(),
         config.canonical_rocksdb_budget,
     )
+    .map(Some)
+}
+
+// Gate on the staging store separately so a canonical refusal still reaches
+// the operational probes before cutover.
+fn publish_rebuilding(composed: &ComposedReadiness) {
+    composed.publish_input(
+        ReadinessInput::MaterializedViewCatchup,
+        ReadinessCause::StorageUnavailable,
+    );
+    composed.publish_admission(ReadinessState::ready(None));
 }
 
 /// Reports the admitted view manifest and turns readiness ready, keeping the
@@ -555,6 +596,10 @@ fn publish_admitted(
         *admission = ReadinessState::ready(None);
         admission.phase = phase;
     });
+    composed.publish_input(
+        ReadinessInput::MaterializedViewCatchup,
+        ReadinessCause::Ready,
+    );
     record_explorer_views_admitted(true);
     tracing::info!(
         target: "zinder::materializer",
@@ -582,6 +627,47 @@ async fn await_worker_task(worker: &'static str, handle: JoinHandle<()>) {
 #[cfg(test)]
 mod tests {
     use super::{MATERIALIZER_OOM_SCORE_ADJ, write_oom_score_adj};
+
+    #[tokio::test]
+    async fn canonical_startup_refusals_distinguish_missing_publication_from_missing_generation()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let config = super::load_materializer_config_with_env(
+            None,
+            super::MaterializerConfigOverrides {
+                network: Some("zcash-regtest".into()),
+                storage_path: Some(directory.path().join("canonical")),
+                secondary_path: Some(directory.path().join("secondary")),
+                ..Default::default()
+            },
+            [],
+        )?;
+        assert!(super::open_canonical_secondary(&config)?.is_none());
+        let runtime = super::Readiness::default();
+        let composed = super::ComposedReadiness::new(runtime.clone(), &[]);
+        let cancel = super::CancellationToken::new();
+        std::fs::write(
+            directory.path().join("canonical.active"),
+            br#"{"current":7,"retained":[0],"migration":null}"#,
+        )?;
+        let admission = tokio::time::timeout(
+            super::CANONICAL_SECONDARY_OPEN_RETRY_INTERVAL,
+            super::open_canonical_secondary_when_published(&config, &composed, &cancel),
+        )
+        .await?;
+        assert!(matches!(
+            admission,
+            Err(super::MaterializerError::CanonicalStore(
+                super::CanonicalStoreError::PathUnavailable { .. }
+            ))
+        ));
+        assert_eq!(
+            runtime.report().cause,
+            super::ReadinessCause::StorageUnavailable
+        );
+        assert!(!config.storage_path.exists());
+        Ok(())
+    }
 
     #[test]
     fn a_single_mismatched_entry_in_a_complete_manifest_is_replaced()
@@ -791,6 +877,47 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_canonical_refusal_during_rebuild_stays_visible_and_prevents_cutover()
+    -> eyre::Result<()> {
+        let temporary = tempfile::tempdir()?;
+        let root = legacy_view_root(temporary.path())?;
+        let (store, rebuild) = super::prepare_view_store(
+            temporary.path(),
+            zinder_store::RocksDbResourceBudget::for_local_tests(),
+            zinder_store::CanonicalReorgPolicy::new(3)?,
+        )?;
+        let runtime = super::Readiness::default();
+        let composed = super::ComposedReadiness::new(runtime.clone(), &[]);
+        super::publish_rebuilding(&composed);
+        assert!(!runtime.report().is_ready);
+        composed.publish_input(
+            super::ReadinessInput::CanonicalCatchup,
+            super::ReadinessCause::MigrationInProgress,
+        );
+        assert_eq!(
+            runtime.report().cause,
+            super::ReadinessCause::MigrationInProgress
+        );
+        composed.publish_input(
+            super::ReadinessInput::CanonicalCatchup,
+            super::ReadinessCause::Ready,
+        );
+        assert!(!runtime.report().is_ready);
+        let gate = super::ViewBackfillGate::new(composed);
+        let cancel = super::CancellationToken::new();
+        cancel.cancel();
+        super::publish_rebuilt_views(
+            rebuild.ok_or_else(|| eyre::eyre!("missing rebuild"))?,
+            &store,
+            &gate,
+            &cancel,
+        )
+        .await?;
+        assert_eq!(zinder_store::DerivedStoreRebuild::active_path(&root)?, root);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn incompatible_views_wait_for_replay_before_readers_switch()
     -> Result<(), Box<dyn std::error::Error>> {
         use zinder_materialized_views::MaterializedViewStore;
@@ -811,6 +938,7 @@ mod tests {
             &[],
         ));
         let cancel = super::CancellationToken::new();
+        super::publish_rebuilding(&gate.readiness());
         let publication = super::publish_rebuilt_views(rebuild, &store, &gate, &cancel);
         tokio::pin!(publication);
         tokio::select! {
@@ -821,6 +949,7 @@ mod tests {
         assert_eq!(DerivedStoreRebuild::active_path(&root)?, root);
         gate.set_materialized_views_caught_up(true);
         publication.await?;
+        assert!(gate.readiness().runtime_readiness().report().is_ready);
         assert_eq!(DerivedStoreRebuild::active_path(&root)?, staging);
         assert!(MaterializedViewStore::exists_at_path(&root)?);
         let secondary = MaterializedViewStore::open_explorer_views_secondary(
