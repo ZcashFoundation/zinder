@@ -629,7 +629,7 @@ async fn wait_for_gate(
 ) -> Result<(), SupervisorError> {
     while !cancel.is_cancelled() {
         poll_children_and_publish(managed, shared_ops).await?;
-        if gate_satisfied(gate).await? {
+        if report_store_probe(Some(shared_ops), gate_satisfied(gate).await)? {
             return Ok(());
         }
         tokio::select! {
@@ -944,6 +944,32 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[tokio::test]
+    async fn canonical_startup_gate_waits_for_a_pending_generation() -> eyre::Result<()> {
+        let sandbox = TempDir::new()?;
+        let root = sandbox.path().join("canonical");
+        std::fs::create_dir(&root)?;
+        std::fs::write(root.join("CURRENT"), "MANIFEST-000001\n")?;
+        let pointer = sandbox.path().join("canonical.active");
+        std::fs::write(
+            &pointer,
+            r#"{"current":0,"retained":[],"migration":{"target":1,"version":2,"phase":"prepare"}}"#,
+        )?;
+        let control = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let gate = StartupGate::CanonicalPrimaryAndControl {
+            canonical_path: root,
+            control_addr: control.local_addr()?,
+        };
+        let shared = shared_ops(&[]);
+        let cancel = CancellationToken::new();
+        let waiting = wait_for_gate(&mut [], &gate, &shared, &cancel);
+        tokio::pin!(waiting);
+        assert!(futures_util::poll!(&mut waiting).is_pending());
+        std::fs::remove_file(pointer)?;
+        tokio::time::timeout(Duration::from_secs(5), waiting).await??;
+        Ok(())
     }
 
     #[tokio::test]

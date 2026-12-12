@@ -1459,3 +1459,28 @@ fn migrate_leaves_a_fresh_rocksdb_directory_to_the_writer() -> eyre::Result<()> 
     assert!(std::fs::read_dir(dir.path())?.next().is_none());
     Ok(())
 }
+
+#[test]
+fn migrate_status_reports_rocksdb_admission_refusals_as_json() -> eyre::Result<()> {
+    let dir = TempDir::new()?;
+    let path = zinder_runtime::derive_canonical_path(dir.path());
+    let store = zinder_store::open_bounded_rocksdb(
+        zinder_store::RocksDbOpenRole::Primary { path: &path },
+        zinder_store::RocksDbResourceBudget::for_local_tests(),
+        |_, _| Vec::new(),
+    )?;
+    store.db.put(b"store_control", b"legacy")?;
+    drop(store);
+    let output = zinder_command(&["migrate", "status", "--json", "--data-dir"])
+        .arg(dir.path())
+        .output()?;
+    assert!(!output.status.success());
+    assert!(String::from_utf8(output.stderr)?.contains("REBUILD_REQUIRED"));
+    let status: serde_json::Value = serde_json::from_slice(&output.stdout)?;
+    assert_eq!(status["engine"], "rocksdb");
+    assert_eq!(status["status"], "refused");
+    assert_eq!(status["reason"], "REBUILD_REQUIRED");
+    assert!(status["schema_version"].is_null());
+    assert_eq!(status["target_version"], 1);
+    Ok(())
+}

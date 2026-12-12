@@ -78,6 +78,25 @@ pub(super) async fn run(args: MigrateArgs) -> Result<(), String> {
     Ok(())
 }
 
+fn header_reason(refusal: zinder_store::StoreAdmissionError) -> &'static str {
+    zinder_runtime::ReadinessCause::from(refusal)
+        .store_admission_reason()
+        .map_or("SCHEMA_MISMATCH", |reason| reason.as_str_name())
+}
+
+#[allow(clippy::print_stdout, reason = "migration reports are CLI output")]
+fn report_refusal(action: MigrationAction, engine: StorageEngine, target: u16, reason: &str) {
+    if matches!(action, MigrationAction::Status { json: true }) {
+        println!(
+            "{}",
+            serde_json::json!({
+                "engine": engine.as_str(), "status": "refused", "schema_version": null,
+                "target_version": target, "reason": reason,
+            })
+        );
+    }
+}
+
 #[allow(clippy::print_stdout, reason = "migration reports are CLI output")]
 async fn migrate_rocksdb(root: std::path::PathBuf, action: MigrationAction) -> Result<(), String> {
     use zinder_store::{RocksDbCanonicalStore, RocksDbMigration};
@@ -93,7 +112,23 @@ async fn migrate_rocksdb(root: std::path::PathBuf, action: MigrationAction) -> R
         tokio::task::spawn_blocking(move || RocksDbCanonicalStore::migrate(&root, operation))
             .await
             .map_err(|error| error.to_string())?
-            .map_err(|error| error.to_string())?;
+            .map_err(|error| {
+                let target = zinder_store::CANONICAL_STORE_SCHEMA_VERSION;
+                if let zinder_store::CanonicalStoreError::Header(refusal) = &error {
+                    report_refusal(
+                        action,
+                        StorageEngine::Rocksdb,
+                        target,
+                        header_reason(*refusal),
+                    );
+                } else if let zinder_store::CanonicalStoreError::AdmissionRefused {
+                    reason, ..
+                } = &error
+                {
+                    report_refusal(action, StorageEngine::Rocksdb, target, reason);
+                }
+                error.to_string()
+            })?;
     if matches!(action, MigrationAction::Status { json: true }) {
         let mut status = serde_json::to_value(report).map_err(|error| error.to_string())?;
         status["engine"] = StorageEngine::Rocksdb.as_str().into();
@@ -115,23 +150,4 @@ async fn migrate_rocksdb(root: std::path::PathBuf, action: MigrationAction) -> R
         );
     }
     Ok(())
-}
-
-fn header_reason(refusal: zinder_store::StoreAdmissionError) -> &'static str {
-    zinder_runtime::ReadinessCause::from(refusal)
-        .store_admission_reason()
-        .map_or("SCHEMA_MISMATCH", |reason| reason.as_str_name())
-}
-
-#[allow(clippy::print_stdout, reason = "migration reports are CLI output")]
-fn report_refusal(action: MigrationAction, engine: StorageEngine, target: u16, reason: &str) {
-    if matches!(action, MigrationAction::Status { json: true }) {
-        println!(
-            "{}",
-            serde_json::json!({
-                "engine": engine.as_str(), "status": "refused", "schema_version": null,
-                "target_version": target, "reason": reason,
-            })
-        );
-    }
 }
