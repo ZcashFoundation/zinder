@@ -588,6 +588,111 @@ async fn await_worker_task(worker: &'static str, handle: JoinHandle<()>) {
 mod tests {
     use super::{MATERIALIZER_OOM_SCORE_ADJ, write_oom_score_adj};
 
+    #[test]
+    fn a_single_mismatched_entry_in_a_complete_manifest_is_replaced()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use zinder_materialized_views::{
+            MaterializedViewConsumerSchema, MaterializedViewRead, MaterializedViewStore,
+            MaterializedViewStoreOptions,
+        };
+        const BUNDLED: &[MaterializedViewConsumerSchema] =
+            MaterializedViewStore::bundled_consumers();
+        const OLD: [MaterializedViewConsumerSchema; BUNDLED.len()] = {
+            let mut schemas = [BUNDLED[0]; BUNDLED.len()];
+            let mut index = 0;
+            while index < BUNDLED.len() {
+                schemas[index] = BUNDLED[index];
+                index += 1;
+            }
+            schemas[0].schema_version = 0;
+            schemas
+        };
+        let temporary = tempfile::tempdir()?;
+        let root = MaterializedViewStore::path_for_canonical(temporary.path());
+        let policy = zinder_store::CanonicalReorgPolicy::new(3)?;
+        let budget = zinder_store::RocksDbResourceBudget::for_local_tests();
+        let old = MaterializedViewStore::open(
+            &root,
+            MaterializedViewStoreOptions {
+                consumers: &OLD,
+                rocksdb_resource_budget: budget,
+                ..Default::default()
+            },
+        )?;
+        let stale = OLD[0].column_families[0];
+        let current = OLD[1].column_families[0];
+        old.put_consumer(stale, b"old", b"data")?;
+        old.put_consumer(current, b"kept", b"data")?;
+        drop(old);
+        let (writer, rebuild) = super::prepare_view_store(temporary.path(), budget, policy)?;
+        assert!(rebuild.is_none());
+        assert_eq!(writer.get_consumer(stale, b"old")?, None);
+        assert_eq!(
+            writer.get_consumer(current, b"kept")?.as_deref(),
+            Some(b"data".as_slice())
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn partial_manifest_preserves_the_matching_view_and_resets_only_the_changed_schema()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use zinder_materialized_views::{
+            MEMPOOL_EVENT_COUNTS_COLUMN_FAMILY, MEMPOOL_EVENT_COUNTS_SCHEMA, MaterializedViewRead,
+            MaterializedViewStore, MaterializedViewStoreOptions, REORG_INCIDENTS_COLUMN_FAMILY,
+            REORG_INCIDENTS_SCHEMA,
+        };
+        use zinder_store::{CanonicalReorgPolicy, RocksDbResourceBudget};
+        const OLD: &[zinder_materialized_views::MaterializedViewConsumerSchema] =
+            &[REORG_INCIDENTS_SCHEMA, {
+                let mut old = MEMPOOL_EVENT_COUNTS_SCHEMA;
+                old.schema_version = 0;
+                old
+            }];
+        let temporary = tempfile::tempdir()?;
+        let root = MaterializedViewStore::path_for_canonical(temporary.path());
+        let policy = CanonicalReorgPolicy::new(3)?;
+        let budget = RocksDbResourceBudget::for_local_tests();
+        let old = MaterializedViewStore::open(
+            &root,
+            MaterializedViewStoreOptions {
+                consumers: OLD,
+                rocksdb_resource_budget: budget,
+                ..Default::default()
+            },
+        )?;
+        old.put_consumer(REORG_INCIDENTS_COLUMN_FAMILY, b"saved", b"incident")?;
+        old.put_chain_event_cursor(REORG_INCIDENTS_SCHEMA.name, b"cursor")?;
+        old.put_consumer(MEMPOOL_EVENT_COUNTS_COLUMN_FAMILY, b"old", b"invalid")?;
+        drop(old);
+        let (store, rebuild) = super::prepare_view_store(temporary.path(), budget, policy)?;
+        assert!(rebuild.is_none());
+        assert!(store.has_explorer_view_manifest());
+        assert_eq!(
+            store
+                .get_consumer(REORG_INCIDENTS_COLUMN_FAMILY, b"saved")?
+                .as_deref(),
+            Some(b"incident".as_slice())
+        );
+        assert_eq!(
+            store
+                .get_chain_event_cursor(REORG_INCIDENTS_SCHEMA.name)?
+                .as_deref(),
+            Some(b"cursor".as_slice())
+        );
+        assert_eq!(
+            store.get_consumer(MEMPOOL_EVENT_COUNTS_COLUMN_FAMILY, b"old")?,
+            None
+        );
+        drop(store);
+        assert!(
+            super::prepare_view_store(temporary.path(), budget, policy)?
+                .1
+                .is_none()
+        );
+        Ok(())
+    }
+
     #[tokio::test]
     async fn incompatible_views_wait_for_replay_before_readers_switch()
     -> Result<(), Box<dyn std::error::Error>> {

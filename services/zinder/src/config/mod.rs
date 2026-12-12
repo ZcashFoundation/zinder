@@ -14,7 +14,7 @@ use zinder_runtime::{
 
 use crate::cli::{ConfigScopeArgs, Preset, ServiceRole};
 
-pub(crate) use plan::resolve_canonical_primary;
+pub(crate) use plan::{resolve_canonical_primary, wallet_primary_path};
 pub use validate::render_combined_redacted_toml;
 
 /// Selects whether `zinder` supervises a full serving preset or writer-only `index`.

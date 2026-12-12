@@ -1732,6 +1732,7 @@ impl ExplorerQueryGrpcAdapter {
             .map_or_else(Vec::new, |store| {
                 store
                     .consumer_identities()
+                    .filter(|identity| store.has_consumer(*identity))
                     .map(|identity| identity.as_str().to_owned())
                     .collect()
             })

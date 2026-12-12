@@ -76,12 +76,12 @@ capture a new backup after construction.
 If the canonical store passes admission and only the wallet layout or
 canonical replay contract is incompatible, keep the canonical store.
 
-To rebuild:
-
-1. Stop every process that opens the wallet store: `zinder serve` or `zinder index`, or the standalone `zinder-projector`, `zinder-query`, and `zinder-compat-lightwalletd`.
-2. Move the `wallet.path` directory aside, or remove it; with `--data-dir`, that is its `wallet` directory. Do not leave an empty directory in its place: the projector opens any existing `wallet.path` as a wallet store and fails. Keep the canonical store.
-3. Start the writers. The projector builds a schema-1 wallet from the canonical store, as in the wallet construction phase above, and readers start once it is READY.
-4. Capture a new backup ([Backups and Edge Snapshots](private-backups.md)). A backup restores only with a release that reads its schema.
+Keep `wallet.path` unchanged. The projector builds a sibling and publishes
+it after READY validation. Reserve space for both generations and temporary
+sort files. Construction pauses below `projector.min_free_bytes` and resumes
+once a tenth more than that floor is free. Verify the replacement, capture a
+new [backup](private-backups.md), and [retire old generations](deploying-on-a-vm.md#retire-old-generations)
+with `zinder migrate prune` when you no longer need local rollback.
 
 To roll back across an incompatible layout change, stop all Zinder
 processes and restore the earlier release's compatible canonical store and

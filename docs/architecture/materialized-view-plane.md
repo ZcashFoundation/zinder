@@ -29,7 +29,7 @@ Views are optional and rebuildable. A view failure never changes canonical or wa
 The materializer works in this order:
 
 1. It waits until the canonical store is published, then opens its own canonical secondary and the view store as a primary. It refuses a canonical store whose history does not start at height 1.
-2. It admits the view store only if the recorded consumers match the bundled set exactly (see [Schema versions](#schema-versions)), and reports ready on admission for a fresh or compatible store. A replacement container must first replay through the canonical tip.
+2. It checks the manifest, repairs missing or incompatible bundled views (see [Schema versions](#schema-versions)), and reports ready on admission of the container. A replacement container must first replay through the canonical tip.
 3. It asks the canonical writer for its phase through `IngestControl.WriterStatus` every second. View work runs only while the writer reports `FOLLOWING_TIP`, memory permits, and the volume holds `materializer.min_free_bytes`, and pauses while the writer constructs, catches up, or cannot be reached. Cursor seeding, block replay, the reorg-incident replay, the backfills, and the ranking build all obey this gate. Replay checks it between event pages, after it reads a batch's blocks, and again under the view write lock before every write; the ranking build checks it under the same lock before each step's write, and cursor seeding runs once at startup, after the gate first admits view work. Undo-index pruning is exempt, because it only deletes undo below the reorg window.
 4. It replays committed blocks into every view and then follows new blocks.
 5. Once the newest block the views applied is the canonical tip, by height and hash, it runs the historical backfills for the conventional-fee distribution and the transaction-component summary.
@@ -120,13 +120,13 @@ A cursor position is progress, not proof of completeness. Views that make comple
 
 A primary decides that a path is fresh only while it holds the RocksDB lock, so a store another writer created after an unlocked probe is validated, never relabelled. A path whose column families cannot be listed fails to open; it is never treated as fresh.
 
-A fresh store records its complete manifest at creation. Every later open, primary or secondary, requires the exact consumer names, versions, column families, and physical column-family set. Any difference fails without changing the store:
+A fresh store records its complete manifest at creation. Ordinary opens require the exact names, versions, and column families. A recorded consumer outside the bundled set fails with `ConsumerNotDeclared`. The materializer handles a missing bundled entry or a mismatched declaration by taking the primary lock and checking the manifest again. It replaces only the affected column families, cursors, and coverage records. It refuses to remove families owned by a matching view or the container.
 
-- A recorded consumer outside the bundled set fails with `ConsumerNotDeclared`.
-- A store that records only part of the bundled set fails with `ExplorerViewManifestRequiresFreshStore`.
-- A consumer version difference fails with a schema mismatch.
+The materializer keeps matching views in shared replay. Changed block views replay canonical history separately, with their own durable transition record. Readers can use matching views while the others rebuild. The last page publishes the new cursors and removes the repair marker in one batch at the same canonical fence. Independently built views follow their registered snapshot or backfill paths.
 
-When the **container** returns `REBUILD_REQUIRED`, the materializer opens a sibling and replays canonical history. It syncs the WAL and publishes the new generation when replay reaches the visible tip by height and hash. Historical backfills keep their separate coverage gates. The `materialized_view_event_coverage_gap` warning identifies reorg incidents and mempool event counts that cannot be reconstructed before retained history. The old directory remains intact. A consumer manifest mismatch alone does not authorize replacing the whole container. See [Add the Explorer](../runbooks/deploying-on-a-vm.md#add-the-explorer) for manual recovery.
+When the **container** returns `REBUILD_REQUIRED`, the materializer opens a sibling and replays canonical history. It syncs the WAL and publishes the new generation when replay reaches the visible tip by height and hash. Historical backfills keep their separate coverage gates. See [Add the Explorer](../runbooks/deploying-on-a-vm.md#add-the-explorer) for manual recovery and [schema admission](storage-backend.md#schema-admission) for retiring the old directory.
+
+Event views persist the first and last contiguous source sequence with each cursor advance. A gap starts a new coverage record. Reorg history can cover only retained events. Mempool coverage also records the first source observation time. No production worker supplies mempool events yet. [Explorer event coverage](explorer-plane.md#event-coverage) describes how clients distinguish missing history from zero activity.
 
 Any change to a consumer's keys or payloads, including an added field, raises that consumer's version. The release must provide a rebuild for the affected view before readers use those rows. A change to shared metadata, the cursor encoding, or the transition record raises the container format.
 
@@ -138,6 +138,6 @@ Any change to a consumer's keys or payloads, including an added field, raises th
 4. Implement apply and revert in one atomic batch, with index payloads in a deterministic order.
 5. Add one registry entry declaring the schema and dispatch.
 6. Persist coverage if the public method makes a completeness claim.
-7. Plan the fresh-store rebuild that the schema change requires.
+7. Test the view's recovery source and replay alongside an unchanged view.
 8. Expose the query on `ExplorerQuery` under a new capability ([Capabilities](../reference/capabilities.md)).
 9. Test replay, crash recovery, secondary catch-up, and refusal on incomplete coverage. Extend the reorg conformance fixture until the consumer writes comparable rows.

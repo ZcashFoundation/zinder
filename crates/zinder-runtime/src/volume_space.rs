@@ -1,11 +1,4 @@
-//! Pauses Explorer view replay before the views fill the storage volume.
-//!
-//! The Explorer view store nests inside the canonical store directory, so the
-//! views share the canonical volume, and often the wallet store's volume too.
-//! Views are rebuildable; canonical storage is not cheap to rebuild. When the
-//! volume's available space falls below the configured floor, replay stops
-//! at its next page boundary so the remaining space stays with canonical
-//! ingest and wallet serving.
+//! Volume admission for derived-store writers.
 
 use std::{
     io,
@@ -17,11 +10,10 @@ use std::{
 use parking_lot::Mutex;
 use tokio_util::sync::CancellationToken;
 
-/// Default `materializer.min_free_bytes`: 10 GiB.
-pub const DEFAULT_EXPLORER_VIEWS_MIN_FREE_BYTES: u64 = 10 * 1024 * 1024 * 1024;
+/// Default free-space floor for derived storage, in bytes.
+pub const DEFAULT_DERIVED_MIN_FREE_BYTES: u64 = 10 * 1024 * 1024 * 1024;
 
-/// Watches available space on the volume holding the canonical and Explorer
-/// view stores.
+/// Watches available space on the volume holding a derived store.
 ///
 /// Replay pauses while fewer than `min_free_bytes` are available and resumes
 /// once at least a tenth more than that is available again, so a volume
@@ -29,6 +21,7 @@ pub const DEFAULT_EXPLORER_VIEWS_MIN_FREE_BYTES: u64 = 10 * 1024 * 1024 * 1024;
 /// in a process, so each transition is logged once.
 #[derive(Debug)]
 pub struct VolumeSpaceGuard {
+    wallet: bool,
     storage_path: PathBuf,
     min_free_bytes: AtomicU64,
     state: Mutex<VolumeSpaceState>,
@@ -49,10 +42,19 @@ impl VolumeSpaceGuard {
     #[must_use]
     pub fn new(storage_path: impl Into<PathBuf>, min_free_bytes: u64) -> Option<Self> {
         (min_free_bytes > 0).then(|| Self {
+            wallet: false,
             storage_path: storage_path.into(),
             min_free_bytes: AtomicU64::new(min_free_bytes),
             state: Mutex::new(VolumeSpaceState::default()),
         })
+    }
+
+    /// Applies the same free-space policy to a wallet build on its own volume.
+    #[must_use]
+    pub fn for_wallet(storage_path: impl Into<PathBuf>, min_free_bytes: u64) -> Option<Self> {
+        let mut guard = Self::new(storage_path, min_free_bytes)?;
+        guard.wallet = true;
+        Some(guard)
     }
 
     /// Replaces the free-space floor; the next sample applies it.
@@ -62,7 +64,7 @@ impl VolumeSpaceGuard {
         self.min_free_bytes.store(min_free_bytes, Ordering::Relaxed);
     }
 
-    /// Waits until the volume has room for Explorer view writes, sampling once
+    /// Waits until the volume has room for derived store writes, sampling once
     /// per `poll_interval`.
     ///
     /// Returns `false` when `cancel` fires first.
@@ -80,7 +82,8 @@ impl VolumeSpaceGuard {
     ///
     /// A failed sample keeps the previous decision and is logged once per run
     /// of failures.
-    pub(super) fn is_low(&self) -> bool {
+    #[must_use]
+    pub fn is_low(&self) -> bool {
         let sample = available_bytes(&self.storage_path);
         let mut state = self.state.lock();
         match sample {
@@ -91,11 +94,11 @@ impl VolumeSpaceGuard {
                 if !state.sample_failed {
                     state.sample_failed = true;
                     tracing::warn!(
-                        target: "zinder::materializer",
-                        event = "materialized_view_replay_volume_space_unavailable",
+                        target: "zinder::storage",
+                        event = if self.wallet { "wallet_build_volume_space_unavailable" } else { "materialized_view_replay_volume_space_unavailable" },
                         path = %self.storage_path.display(),
                         error = %error,
-                        "failed to read available space on the storage volume; the Explorer view free-space guard keeps its last decision"
+                        "failed to read available space on the storage volume; the free-space guard keeps its last decision"
                     );
                 }
             }
@@ -103,13 +106,16 @@ impl VolumeSpaceGuard {
         state.low
     }
 
+    #[allow(clippy::cast_precision_loss, reason = "metric samples use f64")]
     fn record(&self, state: &mut VolumeSpaceState, available_bytes: u64) {
         state.sample_failed = false;
         let min_free_bytes = self.min_free_bytes.load(Ordering::Relaxed);
-        metrics::gauge!("zinder_materialized_view_replay_volume_available_bytes")
-            .set(super::u64_to_f64(available_bytes));
-        metrics::gauge!("zinder_materialized_view_replay_volume_min_free_bytes")
-            .set(super::u64_to_f64(min_free_bytes));
+        if !self.wallet {
+            metrics::gauge!("zinder_materialized_view_replay_volume_available_bytes")
+                .set(available_bytes as f64);
+            metrics::gauge!("zinder_materialized_view_replay_volume_min_free_bytes")
+                .set(min_free_bytes as f64);
+        }
         let low = next_volume_space_low(state.low, available_bytes, min_free_bytes);
         if low == state.low {
             return;
@@ -117,22 +123,22 @@ impl VolumeSpaceGuard {
         state.low = low;
         if low {
             tracing::warn!(
-                target: "zinder::materializer",
-                event = "materialized_view_replay_volume_space_low",
+                target: "zinder::storage",
+                event = if self.wallet { "wallet_build_volume_space_low" } else { "materialized_view_replay_volume_space_low" },
                 path = %self.storage_path.display(),
                 available_bytes,
                 min_free_bytes,
                 resume_free_bytes = resume_free_bytes(min_free_bytes),
-                "Explorer view replay paused because the storage volume has less available space than materializer.min_free_bytes; canonical ingest and wallet serving continue"
+                "derived store construction paused below the free-space floor"
             );
         } else {
             tracing::info!(
-                target: "zinder::materializer",
-                event = "materialized_view_replay_volume_space_recovered",
+                target: "zinder::storage",
+                event = if self.wallet { "wallet_build_volume_space_recovered" } else { "materialized_view_replay_volume_space_recovered" },
                 path = %self.storage_path.display(),
                 available_bytes,
                 min_free_bytes,
-                "Explorer view replay resumed because the storage volume has available space again"
+                "derived store construction resumed after disk space recovered"
             );
         }
     }

@@ -706,6 +706,12 @@ async fn assert_recorded_reorg_history_page(
         freshness.capability_version,
         EXPLORER_CHAIN_REORG_HISTORY_V1
     );
+    assert!(
+        freshness
+            .unavailable
+            .iter()
+            .any(|entry| entry.field_path == "events" && entry.human_reason.contains("sequence 2"))
+    );
     assert_eq!(first_page.next_cursor, [] as [u8; 0]);
     assert_eq!(first_page.events.len(), 1);
     let reorg = first_page
@@ -762,6 +768,12 @@ async fn assert_reorg_history_empty_after(
         empty_page.events,
         [] as [zinder_proto::v1::explorer::ChainReorgHistoryEvent; 0]
     );
+    assert!(empty_page.freshness.is_some_and(|freshness| {
+        freshness
+            .unavailable
+            .iter()
+            .any(|entry| entry.field_path == "events" && entry.human_reason.contains("sequence 2"))
+    }));
     assert_eq!(empty_page.next_cursor, [] as [u8; 0]);
     Ok(())
 }
@@ -872,7 +884,8 @@ fn seeded_block_summary_materialized_view_store_with_transaction_ids(
 /// Replays the recorded canonical transitions into the reorg-incident log.
 fn record_reorg_incidents(materialized_view_store: &MaterializedViewStore) -> Result<()> {
     let blocks = std::collections::HashMap::new();
-    for recorded in recorded_chain_reorg_events()? {
+    // A rebuild can see the reorg after its preceding event expired.
+    for recorded in recorded_chain_reorg_events()?.into_iter().skip(1) {
         let chain_cursor = recorded.cursor.as_bytes();
         let mut reorg_incidents = zinder_materialized_views::ReorgIncidentsConsumer::new();
         let mut block_consumers: [&mut dyn zinder_materialized_views::BlockKeyedConsumer; 0] = [];
@@ -1083,6 +1096,55 @@ async fn assert_mempool_counts_error(
             .map(|details| details.reason.as_str()),
         Some(reason.as_str_name())
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_reopened_mempool_view_reports_where_window_coverage_starts() -> Result<()> {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    use zinder_materialized_views::{
+        MempoolConsumerEvent, MempoolConsumerEventVariant, MempoolEventCountsConsumer,
+    };
+    let directory = tempfile::tempdir()?;
+    let options = MaterializedViewStoreOptions {
+        rocksdb_resource_budget: zinder_store::RocksDbResourceBudget::for_local_tests(),
+        ..Default::default()
+    };
+    let store = MaterializedViewStore::open_explorer_views(directory.path(), options)?;
+    let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
+    let start = (now - 15) * 1_000;
+    for (sequence, timestamp) in [(12_u64, start), (13, now * 1_000)] {
+        let event = MempoolConsumerEvent::new(
+            sequence,
+            timestamp,
+            MempoolConsumerEventVariant::Invalidated {
+                transaction_id: &[0; 32],
+            },
+        );
+        store.write_mempool_event(
+            &mut MempoolEventCountsConsumer::new(),
+            &event,
+            &sequence.to_be_bytes(),
+        )?;
+    }
+    drop(store);
+    let reopened = MaterializedViewStore::open_explorer_views(directory.path(), options)?;
+    let chain = ChainFixture::new(Network::ZcashRegtest).extend_blocks(1);
+    let (_fixture, wallet_addr, wallet) = spawn_wallet_query_server(&chain).await?;
+    let (mut client, server) = spawn_explorer_query_server(reopened, wallet_addr).await?;
+    let counts = client
+        .mempool_event_counts(MempoolEventCountsRequest::default())
+        .await?
+        .into_inner();
+    assert_eq!(counts.invalidated_count, 2);
+    assert!(counts.freshness.is_some_and(|freshness| {
+        freshness.unavailable.iter().any(|entry| {
+            entry.field_path == "invalidated_count"
+                && entry.human_reason.contains(&start.to_string())
+        })
+    }));
+    server.abort();
+    wallet.abort();
     Ok(())
 }
 

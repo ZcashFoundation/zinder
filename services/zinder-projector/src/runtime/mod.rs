@@ -400,6 +400,31 @@ async fn project_wallet(
     .await
 }
 
+/// Wallet workers check cancellation on every sorted row. Sample free space
+/// independently so those workers only need an atomic load.
+async fn guarded_wallet_build<T: Send + 'static>(
+    space: Option<zinder_runtime::VolumeSpaceGuard>,
+    build: impl FnOnce(&std::sync::atomic::AtomicBool) -> T + Send + 'static,
+) -> Result<T, tokio::task::JoinError> {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let low = || {
+        space
+            .as_ref()
+            .is_some_and(zinder_runtime::VolumeSpaceGuard::is_low)
+    };
+    let paused = Arc::new(AtomicBool::new(low()));
+    let flag = Arc::clone(&paused);
+    let mut worker = tokio::task::spawn_blocking(move || build(&flag));
+    loop {
+        tokio::select! {
+            completion = &mut worker => return completion,
+            () = tokio::time::sleep(Duration::from_secs(1)), if space.is_some() => {
+                paused.store(low(), Ordering::Relaxed);
+            }
+        }
+    }
+}
+
 async fn construct_wallet(
     config: &ProjectorConfig,
     mut canonical: RocksDbCanonicalSecondary,
@@ -418,13 +443,21 @@ async fn construct_wallet(
         accumulator_hashing_workers: config.build.accumulator_hashing_workers,
     };
     let wallet_path = config.wallet_path.clone();
+    let space = zinder_runtime::VolumeSpaceGuard::for_wallet(&wallet_path, config.min_free_bytes);
     let build_cancel = cancel.clone();
-    let (canonical, built) = tokio::task::spawn_blocking(move || {
+    let (canonical, built) = guarded_wallet_build(space, move |paused| {
         let built = build_wallet_from_canonical_secondary(
             &mut canonical,
             wallet_path,
             build_options,
-            || build_cancel.is_cancelled(),
+            || {
+                while paused.load(std::sync::atomic::Ordering::Relaxed)
+                    && !build_cancel.is_cancelled()
+                {
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                build_cancel.is_cancelled()
+            },
         );
         (canonical, built)
     })
@@ -3390,6 +3423,91 @@ mod tests {
             );
             assert!(!temporary.path().join("wallet.active").exists());
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn low_wallet_space_pauses_construction_until_cancelled()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temporary = TempDir::new()?;
+        let canonical_path = temporary.path().join("canonical");
+        let policy = CanonicalReorgPolicy::new(3)?;
+        let _canonical = publish_test_canonical_store(&canonical_path, policy)?;
+        let mut config = test_projector_config(
+            canonical_path,
+            temporary.path().join("secondary"),
+            temporary.path().join("wallet"),
+        )?;
+        config.min_free_bytes = u64::MAX;
+        let cancel = CancellationToken::new();
+        let secondary = super::open_canonical_secondary(&config, policy, &cancel)?
+            .ok_or("no canonical store")?;
+        let build = super::construct_wallet(&config, secondary, &cancel);
+        tokio::pin!(build);
+        tokio::select! {
+            completion = &mut build => return Err(format!("build finished with no space: {}", completion.is_ok()).into()),
+            () = tokio::time::sleep(std::time::Duration::from_millis(300)) => {}
+        }
+        assert!(!config.wallet_path.exists());
+        cancel.cancel();
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_secs(2), build)
+                .await??
+                .is_none()
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn pruning_waits_for_wallet_secondaries_to_close()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use zinder_store::DerivedStoreRebuild;
+        use zinder_wallet_rocksdb::RocksDbWalletSecondary;
+        let temporary = TempDir::new()?;
+        let root = temporary.path().join("wallet");
+        let canonical_path = temporary.path().join("canonical");
+        let policy = CanonicalReorgPolicy::new(3)?;
+        let _canonical = publish_test_canonical_store(&canonical_path, policy)?;
+        let mut config = test_projector_config(
+            canonical_path,
+            temporary.path().join("secondary"),
+            root.clone(),
+        )?;
+        let cancel = CancellationToken::new();
+        let canonical = super::open_canonical_secondary(&config, policy, &cancel)?
+            .ok_or("missing canonical")?;
+        let (canonical, wallet) = super::construct_wallet(&config, canonical, &cancel)
+            .await?
+            .ok_or("cancelled")?;
+        drop(wallet);
+        let reader = RocksDbWalletSecondary::open_ready(
+            &root,
+            temporary.path().join("reader"),
+            config.network,
+            RocksDbResourceBudget::for_local_tests(),
+        )?;
+        let rebuild = DerivedStoreRebuild::begin(&root, &root)?;
+        config.wallet_path = rebuild.staging_path().to_path_buf();
+        let (_, new_wallet) = super::construct_wallet(&config, canonical, &cancel)
+            .await?
+            .ok_or("cancelled")?;
+        drop(new_wallet);
+        rebuild.publish()?;
+        let prune = || {
+            DerivedStoreRebuild::prune(&root, |active| {
+                RocksDbWalletSecondary::primary_is_ready(active, config.network)
+                    .map_err(std::io::Error::other)
+            })
+        };
+        assert!(prune().is_err());
+        assert!(root.join("CURRENT").exists());
+        drop(reader);
+        assert_eq!(prune()?, 1);
+        assert!(!root.join("CURRENT").exists());
+        assert!(RocksDbWalletSecondary::primary_is_ready(
+            &root,
+            config.network
+        )?);
         Ok(())
     }
 

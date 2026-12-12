@@ -64,6 +64,7 @@ impl WalletSecondaryCatchupOutcome {
 /// source separately, and publish the immutable reader behind a new pair.
 pub struct RocksDbWalletSecondary {
     store: RocksDbWalletStore,
+    _generation: std::fs::File,
     primary_path: PathBuf,
     expected_network: Network,
 }
@@ -115,6 +116,12 @@ impl RocksDbWalletSecondary {
                 reason: "secondary metadata path must differ from the wallet primary path",
             });
         }
+        let pin = zinder_store::DerivedStoreRebuild::pin(&primary_path).map_err(|source| {
+            RocksDbWalletError::PathUnavailable {
+                path: primary_path.clone(),
+                source,
+            }
+        })?;
         require_exact_column_families(&primary_path)?;
         let bounded_open = open_bounded_rocksdb(
             RocksDbOpenRole::Secondary {
@@ -136,6 +143,7 @@ impl RocksDbWalletSecondary {
             ready_evidence_from_control(&control, &primary_path, expected_network)?;
         let block_hash_cache = super::store::BlockHashChunkCache::for_bounded_open(&bounded_open);
         Ok(Self {
+            _generation: pin,
             store: RocksDbWalletStore {
                 bounded_open,
                 control,
