@@ -255,7 +255,7 @@ async fn open_initial_postgres_reader(
             field: "storage.segment_store.backend",
         })?;
     let pool_cfg = build_postgres_pool_config(pg_settings);
-    zinder_postgres::check_runtime_role(pool_cfg.clone()).await?;
+    zinder_postgres::wait_for_runtime_role(&pool_cfg).await?;
     let blob_store = build_segment_blob_store(seg_settings)?;
     let mut reader_cfg = PostgresReaderConfig::new(pool_cfg, blob_store, config.network);
     reader_cfg.min_reorg_window_blocks = config.canonical_reorg_policy.reorg_window_blocks();

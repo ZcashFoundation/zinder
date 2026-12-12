@@ -1,5 +1,5 @@
 kind: changed
-body: Before starting the PostgreSQL writer, run `zinder migrate apply` with the schema owner URL and give the writer and readers separate logins without object creation privileges or membership in schema or table owner roles. Build the 1.0 store in a fresh schema and keep the previous database and segment objects available for rollback during the rebuild.
+body: Before starting the PostgreSQL writer, run `zinder migrate apply` with the schema owner URL and give the writer and readers separate logins without object creation privileges or membership in database, schema, or table owner roles. Build the 1.0 store in a fresh schema and keep the previous database and segment objects available for rollback during the rebuild.
 time: 2026-12-12T06:14:55.618452107Z
 custom:
     Bump: major
