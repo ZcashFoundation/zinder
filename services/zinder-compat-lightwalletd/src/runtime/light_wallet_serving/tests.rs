@@ -94,6 +94,7 @@ struct MutableCanonicalControl {
     /// Leaves writer-status calls pending once all queued answers have been served.
     stalled: Arc<std::sync::atomic::AtomicBool>,
     stalled_read: Arc<tokio::sync::Notify>,
+    resume_read: Arc<tokio::sync::Notify>,
     /// How long each writer-status call waits before it answers.
     answer_delay: Arc<Mutex<Duration>>,
 }
@@ -107,6 +108,7 @@ impl MutableCanonicalControl {
             available: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             stalled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             stalled_read: Arc::default(),
+            resume_read: Arc::default(),
             answer_delay: Arc::new(Mutex::new(Duration::ZERO)),
         }
     }
@@ -167,7 +169,8 @@ impl CanonicalControl for MutableCanonicalControl {
             )),
             None if self.stalled.load(std::sync::atomic::Ordering::Relaxed) => {
                 self.stalled_read.notify_one();
-                std::future::pending().await
+                self.resume_read.notified().await;
+                Ok(tonic::Response::new(self.writer_status.lock().clone()))
             }
             None => Ok(tonic::Response::new(self.writer_status.lock().clone())),
         }
@@ -388,6 +391,59 @@ fn readiness_follows_the_published_generation_and_shutdown_is_irreversible() {
     assert_eq!(runtime.report().cause, ReadinessCause::ShuttingDown);
     readiness.publish_storage(ReadinessState::ready(Some(11)));
     assert_eq!(runtime.report().cause, ReadinessCause::ShuttingDown);
+}
+
+#[tokio::test]
+async fn light_wallet_bootstrap_reopens_after_a_canonical_cutover_during_attestation()
+-> Result<(), Box<dyn std::error::Error>> {
+    let temporary = tempfile::tempdir()?;
+    let config = LightWalletServingConfig {
+        convergence_timeout: Duration::from_mins(1),
+        ..light_wallet_serving_config(&temporary, Duration::from_millis(1), Duration::from_secs(5))?
+    };
+    let root = config.canonical_primary_path.clone();
+    let sibling = root.with_extension("generation-0000000000000001");
+    let (mut primary, _) = lifecycle_store(&root, &lifecycle_activations())?;
+    let control = MutableCanonicalControl::new(lifecycle_writer_status(&primary));
+    let fence = primary.event_fence();
+    primary.create_owner_checkpoint_physical(&sibling)?;
+    drop(primary);
+    let staged = root.with_extension("pending");
+    std::fs::write(&staged, br#"{"current":1,"retained":[0],"migration":null}"#)?;
+    control.stall();
+    let (endpoint, shutdown, server) = serve_control(&control).await?;
+    let readiness = LightWalletServingReadiness::new(Readiness::default());
+    let opening = LightWalletPublisher::bootstrap_without_shutdown(
+        config,
+        readiness.clone(),
+        &endpoint,
+        None,
+    );
+    tokio::pin!(opening);
+    tokio::select! {
+        outcome = &mut opening => {
+            outcome?;
+            return Err("published before writer attestation".into());
+        }
+        result = tokio::time::timeout(Duration::from_secs(5), control.stalled_read.notified()) => result?,
+    }
+    assert!(!readiness.runtime().report().is_ready);
+    std::fs::rename(staged, root.with_extension("active"))?;
+    control
+        .stalled
+        .store(false, std::sync::atomic::Ordering::Relaxed);
+    control.resume_read.notify_one();
+    let (_publisher, slot) = tokio::time::timeout(Duration::from_secs(5), opening).await??;
+    assert!(readiness.runtime().report().is_ready);
+    assert_eq!(slot.capture().event_fence(), fence);
+    std::fs::File::open(root)?.try_lock()?;
+    assert!(matches!(
+        std::fs::File::open(sibling)?.try_lock(),
+        Err(std::fs::TryLockError::WouldBlock)
+    ));
+    let _ = shutdown.send(());
+    server.await??;
+    Ok(())
 }
 
 #[tokio::test]

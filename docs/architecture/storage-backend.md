@@ -722,7 +722,10 @@ checks the selection before and after the read. A switch returns
 `STORE_GENERATION_CHANGED`
 and invalidates the admitted view. On retry the secondary opens the
 selected store, checks the header and store identity, and requires
-continuity with the last authenticated fence. The materializer defers
+continuity with the last authenticated fence. Query and lightwalletd check
+the selection again after writer attestation because both generations can
+carry the same fence. A switch during bootstrap keeps the reader unready
+while it reopens the selected store and repeats admission. The materializer defers
 backfills until canonical admission and replay succeed again. It checks the
 selection even when the writer phase, memory, or free space pauses replay.
 
