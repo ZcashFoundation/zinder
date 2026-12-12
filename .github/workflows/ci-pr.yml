@@ -47,10 +47,6 @@ jobs:
         with:
           fetch-depth: 2
 
-      - name: Check stored formats against the pull request base
-        if: github.event_name == 'pull_request'
-        run: python3 scripts/check-formats.py --base HEAD^1
-
       - name: Classify changed files
         id: scope
         env:
@@ -445,6 +441,10 @@ jobs:
         uses: miniscruff/changie-action@3223cb29b92a0972dedc864ace3da01e04780ae4 # v3.0.1
         with:
           version: v1.26.0
+
+      - name: Check stored formats against the pull request base
+        if: github.event_name == 'pull_request'
+        run: python3 scripts/check-formats.py --base HEAD^1
 
       - name: Test changelog policy
         run: scripts/test-changelog.sh

@@ -80,11 +80,11 @@ expect_rejected_because \
   "the PostgreSQL driver suite without CLI tests" \
   "the PostgreSQL driver gate must run the CLI role and migration tests" \
   --ci-pr-workflow "$temporary_directory/no-postgres-cli.yml"
-for pattern in 'check-formats.py' 'image: postgres:18' 'ZINDER_TEST_POSTGRES_CONTAINER'; do
+for pattern in 'changie-action@' 'check-formats.py' 'image: postgres:18' 'ZINDER_TEST_POSTGRES_CONTAINER'; do
   sed "/$pattern/d" "$ci_pr_workflow" > "$temporary_directory/no-formats.yml"
   expect_rejected_because \
     "stored format gate missing $pattern" \
-    "compare formats.lock with the PR base and use the pinned PostgreSQL 18 service for pg_dump" \
+    "install Changie before comparing formats.lock with the PR base and use the pinned PostgreSQL 18 service for pg_dump" \
     --ci-pr-workflow "$temporary_directory/no-formats.yml"
 done
 sed 's/ --ignore-default-filter --run-ignored=all / --run-ignored=all /' \

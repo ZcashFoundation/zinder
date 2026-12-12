@@ -25,6 +25,10 @@ class FormatChanges(unittest.TestCase):
         Path("scripts").mkdir()
         self.script = Path("scripts") / SCRIPT.name
         shutil.copyfile(SCRIPT, self.script)
+        shutil.copy(SCRIPT.with_name("validate-changelog.sh"), "scripts")
+        shutil.copy(SCRIPT.parents[1] / ".changie.yaml", ".")
+        Path(".changes/unreleased").mkdir(parents=True)
+        shutil.copy(SCRIPT.parents[1] / ".changes/header.tpl.md", ".changes")
         self.formats = runpy.run_path(str(self.script))
         self.lock = self.formats["LOCK"]
         self.capture(1)
@@ -101,8 +105,24 @@ class FormatChanges(unittest.TestCase):
     def declare_rebuild(self, projection, upgrade="projection-rebuild"):
         fragment = Path(".changes/unreleased/changed-123.yaml")
         fragment.parent.mkdir(parents=True, exist_ok=True)
-        fragment.write_text(f"body: Rebuild {projection}.\ncustom:\n    Upgrade: {upgrade}\n")
+        fragment.write_text(
+            "kind: changed\ntime: 2026-07-21T13:04:21Z\n"
+            f"body: |\n  Rebuild {projection}.\n"
+            f'custom:\n  Bump: minor\n  PR: "123"\n  Upgrade: {upgrade}\n'
+        )
         subprocess.run(["git", "add", fragment], check=True)
+
+    def test_only_custom_upgrade_and_the_body_declare_a_rebuild(self):
+        root = self.formats["FIXTURES"]
+        shutil.copytree(root / "v1", root / "v2")
+        self.write_lock({"wallet": 2})
+        error = "wallet: declare projection-rebuild"
+        self.declare_rebuild("wallet.\n  Upgrade: projection-rebuild\n  Keep a backup", "compatible")
+        self.check(error)
+        self.declare_rebuild("Explorer", "projection-rebuild # wallet")
+        self.check(error)
+        self.declare_rebuild("wallet", '"projection-rebuild" # rebuild required')
+        self.check()
 
     def test_consumer_bump_requires_only_its_own_named_rebuild(self):
         updated = self.formats["FIXTURES"] / "v2/view-block_summary.json"

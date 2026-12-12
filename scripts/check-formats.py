@@ -2,6 +2,7 @@
 """Verify the stored format pins and the upgrade path from a PR's base."""
 
 import argparse
+from functools import cache
 import hashlib
 import json
 import os
@@ -75,6 +76,26 @@ def fingerprint(store, version):
     return {"version": version, "sha256": hashlib.sha256(checksums.encode()).hexdigest(), "files": pins}
 
 
+@cache
+def projection_rebuilds(base):
+    paths = git(
+        "diff", "--name-only", "-z", "--diff-filter=AM", base, "--", ".changes/unreleased/*.yaml"
+    )
+    if not paths:
+        return []
+    changed = set(paths.split("\0"))
+    # Use the same Changie parser and custom fields as the release gate.
+    fragments = json.loads(
+        subprocess.check_output(["scripts/validate-changelog.sh", "fragments-json"])
+    )
+    return [
+        fragment["body"]
+        for name, fragment in fragments.items()
+        if f".changes/unreleased/{name}" in changed
+        and fragment["custom"]["Upgrade"] == "projection-rebuild"
+    ]
+
+
 def check_upgrade(store, old, new, base):
     if old == new:
         return
@@ -87,17 +108,12 @@ def check_upgrade(store, old, new, base):
     if store in ("canonical", "postgres"):
         return
     if store in ("views", "wallet") or store.startswith("view:"):
-        changed = git("diff", "--name-only", "--diff-filter=AM", base, "--", ".changes/unreleased/*.yaml")
         if store == "views":
             projection = r"\b(explorer|materialized[- ]views?)\b"
         else:
             projection = rf"\b{re.escape(store.removeprefix('view:'))}\b"
-        for path in changed.splitlines():
-            fragment = Path(path).read_text()
-            if re.search(projection, fragment, re.I) and re.search(
-                r"""(?m)^\s+Upgrade:\s*['"]?projection-rebuild['"]?\s*$""", fragment
-            ):
-                return
+        if any(re.search(projection, body, re.I) for body in projection_rebuilds(base)):
+            return
         raise SystemExit(f"{store}: declare projection-rebuild and name the projection in a release fragment")
     if new.get("upgrade") != "rebuild":
         raise SystemExit(f"{store}: declare the artifact rebuild in formats.lock with upgrade = rebuild")

@@ -664,9 +664,8 @@ mod tests {
         let network = Network::ZcashRegtest;
         let mut fixture = formats::regtest_writer()?;
         let fresh = temp.path().join("rebuilt");
-        fixture
-            .take_canonical_primary()?
-            .create_owner_checkpoint_physical(&fresh)?;
+        let mut writer = fixture.take_canonical_primary()?;
+        writer.create_owner_checkpoint_physical(&fresh)?;
         if version == 1 {
             formats::v1_checkpoint("canonical", &fresh, &root)?;
         } else {
@@ -679,6 +678,33 @@ mod tests {
             target: version,
         };
         migrate_and_compare(&production, &fresh)?;
+        let restored = RocksDbCanonicalStore::open_ready(
+            &root,
+            &zinder_testkit::sample_regtest_upgrade_activations(),
+            crate::RawBlobRetention::All,
+            crate::CanonicalReorgPolicy::new(2)?,
+            RocksDbResourceBudget::for_local_tests(),
+        )?;
+        let fence = writer.event_fence();
+        for height in [
+            writer.sequence_checkpoint().through().height,
+            fence.visible_tip().height,
+        ] {
+            let expected = writer
+                .compact_block_at(height)?
+                .ok_or_else(|| eyre::eyre!("canonical: missing compact block at {height:?}"))?;
+            assert!(
+                expected.transactions().iter().any(|tx| {
+                    let data = &tx.data;
+                    !data.sapling_spends.is_empty()
+                        && !data.sapling_outputs.is_empty()
+                        && !data.orchard_actions.is_empty()
+                        && !data.ironwood_actions.is_empty()
+                }),
+                "canonical: missing shielded compact fields at {height:?}"
+            );
+            assert_eq!(restored.compact_block_at(height)?, Some(expected));
+        }
         formats::vector(
             "canonical",
             version,
