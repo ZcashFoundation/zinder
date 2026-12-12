@@ -134,11 +134,15 @@ impl RocksDbCanonicalStore {
     }
 
     pub(super) fn active_generation(root: &Path) -> Result<u64, Error> {
+        Ok(Self::admitted_generations(root)?.current)
+    }
+
+    pub(super) fn admitted_generations(root: &Path) -> Result<ActiveSet, Error> {
         let set = ActiveSet::read(root).map_err(io_at(root))?;
         if set.migration.is_some() {
             return Err(StoreAdmissionError::MigrationInProgress.into());
         }
-        Ok(set.current)
+        Ok(set)
     }
 
     /// Runs one offline migration operation. A fresh directory is left for the writer to build.
@@ -507,7 +511,9 @@ fn prune(path: &Path, id: u64) -> Result<(), Error> {
     fs::create_dir_all(path).map_err(io_at(path))?;
     File::open(path)
         .and_then(|root| root.sync_all())
-        .map_err(io_at(path))
+        .map_err(io_at(path))?;
+    super::crash_point("migration.prune_root_synced");
+    Ok(())
 }
 
 #[cfg(test)]
