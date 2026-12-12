@@ -107,10 +107,10 @@ pub use transaction::{
     TransactionLocation, TxStatus,
 };
 pub use transaction_fee::{
-    PendingTransactionFee, TransactionFeeBasis, TransactionFeeError, ZIP317_GRACE_ACTIONS,
-    ZIP317_MARGINAL_FEE_BEFORE_REDUCTION_ZAT, ZIP317_MARGINAL_FEE_FROM_REDUCTION_ZAT,
-    transaction_fee_zat, zip317_conventional_fee_zat, zip317_fee_for_logical_actions_zat,
-    zip317_marginal_fee_zat,
+    CanonicalFeeFacts, PendingTransactionFee, TransactionFeeBasis, TransactionFeeError,
+    TransactionValuePool, ZIP317_GRACE_ACTIONS, ZIP317_MARGINAL_FEE_BEFORE_REDUCTION_ZAT,
+    ZIP317_MARGINAL_FEE_FROM_REDUCTION_ZAT, transaction_fee_zat, zip317_conventional_fee_zat,
+    zip317_fee_for_logical_actions_zat, zip317_marginal_fee_zat,
 };
 pub use transaction_public_facts::{
     LockTime, PrivacyShape, TransactionComponentCounts, TransactionPublicFacts, TransactionVersion,

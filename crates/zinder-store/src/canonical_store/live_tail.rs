@@ -1332,6 +1332,10 @@ fn scan_canonical_tx_supplement_for_wide_fee(
     skip_opt(cursor, 32, "canonical_tx_sup.sapling_anchor")?;
     let wide_fee = opt_u64_exceeds_u32(cursor, "canonical_tx_sup.fee_zat")?;
     skip_opt(cursor, 8, "canonical_tx_sup.burn_zat")?;
+    let _ = cursor.read_len_prefixed_slice(
+        SETTLED_SUPPLEMENT_SEGMENT_MAX_BLOCK_BYTES,
+        "canonical_tx_sup.fee_facts",
+    )?;
     skip_explicit_transparent_facts(cursor, is_version_7)?;
     if is_version_7 {
         let _ = decode_version_7_trailer(cursor)?;
@@ -1850,6 +1854,7 @@ fn encode_canonical_tx_supplement(
     encode_opt_fixed(out, tx_sup.shielded_anchors.sapling);
     encode_opt_u64(out, tx_sup.fee_and_burn.fee_zat);
     encode_opt_u64(out, tx_sup.fee_and_burn.burn_zat);
+    push_len_prefixed_bytes(out, &tx_sup.encoded_fee_facts, "canonical_tx_sup.fee_facts")?;
     encode_explicit_transparent_facts(out, tx_sup.explicit_transparent_facts.as_ref())?;
     if tx_sup.public_facts.version == TransactionVersion::V7 {
         encode_version_7_trailer(out, tx_sup.version_7_facts.as_ref())?;
@@ -1981,6 +1986,10 @@ fn decode_canonical_tx_supplement(
     if public_facts.version == TransactionVersion::V7 {
         public_facts.zip233_amount_zat = fee_and_burn.burn_zat;
     }
+    let encoded_fee_facts = cursor.read_len_prefixed_vec(
+        SETTLED_SUPPLEMENT_SEGMENT_MAX_BLOCK_BYTES,
+        "canonical_tx_sup.fee_facts",
+    )?;
     let explicit_transparent_facts =
         decode_explicit_transparent_facts(cursor, public_facts.version == TransactionVersion::V7)?;
     let version_7_facts = if public_facts.version == TransactionVersion::V7 {
@@ -1995,6 +2004,7 @@ fn decode_canonical_tx_supplement(
         intrinsic_value_balances,
         shielded_anchors,
         fee_and_burn,
+        encoded_fee_facts,
         explicit_transparent_facts,
         version_7_facts,
     })
@@ -2420,7 +2430,8 @@ fn encoded_canonical_tx_sup_len(
         + encoded_opt_fixed_len::<32>(tx_sup.shielded_anchors.ironwood.is_some())
         + encoded_opt_fixed_len::<32>(tx_sup.shielded_anchors.sapling.is_some())
         + encoded_opt_u64_len(tx_sup.fee_and_burn.fee_zat)
-        + encoded_opt_u64_len(tx_sup.fee_and_burn.burn_zat);
+        + encoded_opt_u64_len(tx_sup.fee_and_burn.burn_zat)
+        + 4;
     let explicit_len =
         encoded_explicit_transparent_facts_len(tx_sup.explicit_transparent_facts.as_ref())?;
     let version_7_len = if facts.version == TransactionVersion::V7 {
@@ -2429,7 +2440,8 @@ fn encoded_canonical_tx_sup_len(
         0
     };
     fixed_len
-        .checked_add(facts.unsupported_sections.len())
+        .checked_add(tx_sup.encoded_fee_facts.len())
+        .and_then(|acc| acc.checked_add(facts.unsupported_sections.len()))
         .and_then(|acc| acc.checked_add(explicit_len))
         .and_then(|acc| acc.checked_add(version_7_len))
         .ok_or_else(live_tail_size_overflow)

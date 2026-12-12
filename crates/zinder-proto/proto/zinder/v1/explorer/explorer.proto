@@ -417,6 +417,13 @@ message TransactionDetailResponse {
   repeated PostQuantumOutput post_quantum_outputs = 13;
 }
 
+// Marks a conventional-fee sum as a known-subset total. An absent marker
+// means every non-coinbase transaction contributed its conventional fee.
+message KnownFeeSubset {
+  // Number of non-coinbase transactions whose fee could not be priced.
+  uint32 unknown_transaction_count = 1;
+}
+
 // Compact summary of one canonical block.
 //
 // Materialized once at materialization time and read back by both
@@ -447,17 +454,12 @@ message BlockSummary {
   // renders block size without re-fetching the block.
   uint64 total_size_bytes = 6;
 
-  // Sum of the ZIP 317 conventional fee, at this block's height, across
-  // every non-coinbase transaction whose logical actions Zinder can count.
-  // This is what wallets should have attached, not what they paid; the paid
-  // sum is `paid_fees_collected_zat`.
+  // Sum of the ZIP 317 conventional fees at each transaction's block height.
+  // When known_fee_subset is present, this covers only priced transactions.
   uint64 fees_collected_zat = 7;
 
-  // Sum of the fees the block's non-coinbase transactions paid, each their
-  // transparent input values plus shielded value balances minus transparent
-  // output values. Absent when any transaction's fee is unknown, such as when
-  // a previous output could not be resolved; consumers fall back to
-  // `fees_collected_zat`.
+  // Sum of the fees paid by non-coinbase transactions. Absent when any
+  // paid fee is unknown, including when a required previous output is missing.
   optional uint64 paid_fees_collected_zat = 8;
 
   // Sum of transparent coinbase outputs, in zatoshis. Shielded coinbase
@@ -486,6 +488,9 @@ message BlockSummary {
 
   // Sum of Ironwood action counts across every transaction in the block.
   uint32 ironwood_action_count = 14;
+
+  // Present only when fees_collected_zat is a known-subset total.
+  KnownFeeSubset known_fee_subset = 15;
 }
 
 // Materialized storage record for the `BlockSummary` materialized view.
@@ -1573,8 +1578,8 @@ message FeeSummaryResponse {
   // because they have no fee.
   uint32 transaction_count = 3;
 
-  // Sum of `zip317_conventional_fee_zat` across every non-coinbase
-  // transaction.
+  // Sum of the ZIP 317 conventional fees at each transaction's block height.
+  // When known_fee_subset is present, this covers only priced transactions.
   uint64 total_zip317_conventional_fee_zat = 4;
 
   // Smallest `zip317_conventional_fee_zat` observed across the range,
@@ -1584,6 +1589,9 @@ message FeeSummaryResponse {
   // Largest `zip317_conventional_fee_zat` observed across the range,
   // zero when the range carries no non-coinbase transactions.
   uint64 max_zip317_conventional_fee_zat = 6;
+
+  // Present only when total_zip317_conventional_fee_zat is a known-subset total.
+  KnownFeeSubset known_fee_subset = 7;
 }
 
 // `ExplorerQuery.MigrationOverview` request.
@@ -3167,8 +3175,8 @@ message OverviewFeeSummary {
   // window holds no transaction Zinder can price.
   uint32 transaction_count = 2;
 
-  // Sum of `zip317_conventional_fee_zat` across the window. Zero when
-  // `transaction_count == 0`.
+  // Sum of the ZIP 317 conventional fees at each transaction's block height.
+  // When known_fee_subset is present, this covers only priced transactions.
   uint64 total_zip317_conventional_fee_zat = 3;
 
   // Smallest `zip317_conventional_fee_zat` observed in the window. Zero
@@ -3178,4 +3186,7 @@ message OverviewFeeSummary {
   // Largest `zip317_conventional_fee_zat` observed in the window. Zero
   // when `transaction_count == 0`.
   uint64 max_zip317_conventional_fee_zat = 5;
+
+  // Present only when total_zip317_conventional_fee_zat is a known-subset total.
+  KnownFeeSubset known_fee_subset = 6;
 }

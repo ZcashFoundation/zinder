@@ -3,7 +3,7 @@
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
-use crate::wire::encode_stored_transaction_version_kind;
+use crate::wire::{encode_canonical_fee_facts, encode_stored_transaction_version_kind};
 use crate::{
     BlockHeaderArtifact, ConsensusBranchId, LockTime, LockboxDeposit, PrivacyShape,
     TransactionComponentCounts, TransactionIntrinsicValueBalances, TransactionPublicFacts,
@@ -511,6 +511,7 @@ fn encode_canonical_transaction_facts(facts: &CanonicalTransactionFacts) -> Vec<
             &encode_sequence(lockbox_deposits, encode_lockbox_deposit),
         );
     }
+    fields.field(8, &encode_canonical_fee_facts(facts.fee_facts()));
     fields.into_bytes()
 }
 

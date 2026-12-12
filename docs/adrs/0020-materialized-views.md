@@ -313,12 +313,14 @@ this one, or [ADR-0019](0019-explorer-plane.md) for Explorer paging.
 
 ### Inputs later layers use
 
-12. **Fee views wait for canonical fee facts.** Exact fee facts land in
-    canonical storage in their own pull request, identical on the live and
-    settled read paths, before the fee layer of #559 starts
-    ([#816](https://github.com/ZcashFoundation/zinder/issues/816)). Until
-    then the bundled fee views keep the inputs they have. Reopen if canonical
-    facts cannot express a fee rule the Explorer must serve.
+12. **Fee views use the same canonical facts before and after settlement.**
+    [Canonical fee facts](../architecture/storage-backend.md#canonical-fee-facts)
+    preserve each value's availability. Rebuild stores that predate them.
+    Views price logical actions at the block's network and height and resolve
+    spent outputs when a paid fee needs them. A total with an unknown
+    contributor must be absent or explicitly labeled as a known subset with
+    a count of unknown contributors. The bundled views omit incomplete
+    paid totals and label partial conventional totals as known subsets.
 13. **Mempool event counts consume `IngestControl.MempoolEvents`.** The
     materializer reads mempool events from the writer's control interface on
     every topology. Until it does, the mempool event counts hold no rows and
@@ -364,11 +366,6 @@ until that pull request decides it in its owning ADR: this one, or
   record only nonempty gaps, and transfer rows only with their cursor and
   coverage. Open: which component mints the identity and how both read
   interfaces expose it.
-- **Canonical fee facts
-  ([#816](https://github.com/ZcashFoundation/zinder/issues/816)).** Exact,
-  extensible fee and value facts on both read paths, with the known-subset rule
-  for totals with unknown contributors. Open: whether older segments are
-  rebuilt or report unknown facts.
 - **Paging continuity across reorgs
   ([#817](https://github.com/ZcashFoundation/zinder/issues/817)).** Keep
   cursors valid across reorgs and appends that cannot change their results,
@@ -541,6 +538,8 @@ observes in this layer.
 
 ## Revision history
 
+- 2026-12-12. Decision 12 specifies fee availability across settlement, the
+  canonical rebuild, and how views report incomplete totals ([#816](https://github.com/ZcashFoundation/zinder/issues/816)).
 - 2026-12-12. Decision 5 scopes 1.x rebuilds to the changed views unless the container changes.
 
 - 2026-11-29. Decision 1 drops the Explorer's wait for the view store: the Explorer attaches it once it is admissible, keeps view work off its listener startup and canonical refresh, and view faults never make it unready. Decision 8 stops replay with `ViewWriteRefused` on a write a view refuses deterministically. Decision 11 withdraws the views while a secondary catch-up fails or stalls, admits view rows within one view-data revision and only on the reported chain, through a fence height where the method has one, keeps the view store from refusing canonical methods, and limits `ServerInfo` capabilities and health to what the handlers' admissions allow.

@@ -72,3 +72,7 @@ pub const TRANSPARENT_OUTPUT_SPEND_STATUS_NOT_INDEXED: &str = "Transparent outpu
 /// No mempool event counts were recorded for the requested window.
 pub const MEMPOOL_EVENT_COUNTS_NOT_INDEXED: &str =
     "Mempool event counts are unavailable because this window has no indexed event counts.";
+
+/// A block in the requested fee window lacks its indexed summary.
+pub const OVERVIEW_FEES_NOT_INDEXED: &str =
+    "The fee summary is unavailable because a block in this window has no indexed summary.";

@@ -131,6 +131,33 @@ fn explorer_freshness_absent_indexed_tip_means_unknown() -> eyre::Result<()> {
 }
 
 #[test]
+fn conventional_totals_distinguish_a_known_subset_from_an_exact_zero() -> eyre::Result<()> {
+    for known_fee_subset in [
+        None,
+        Some(explorer::KnownFeeSubset {
+            unknown_transaction_count: 2,
+        }),
+    ] {
+        let block = explorer::BlockSummary {
+            known_fee_subset,
+            ..Default::default()
+        };
+        let range = explorer::FeeSummaryResponse {
+            known_fee_subset,
+            ..Default::default()
+        };
+        let overview = explorer::OverviewFeeSummary {
+            known_fee_subset,
+            ..Default::default()
+        };
+        assert_eq!(round_trip(&block)?, block);
+        assert_eq!(round_trip(&range)?, range);
+        assert_eq!(round_trip(&overview)?, overview);
+    }
+    Ok(())
+}
+
+#[test]
 fn block_production_series_round_trips_coverage_header_and_coinbase() -> eyre::Result<()> {
     let response = explorer::BlockProductionSeriesResponse {
         freshness: Some(explorer::ExplorerFreshness {

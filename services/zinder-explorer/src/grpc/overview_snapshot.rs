@@ -20,7 +20,10 @@ use tonic::{Code, Request, Response, Status};
 use tonic_types::StatusExt as _;
 use zinder_core::{
     BlockHeight, BlockId,
-    explorer_reasons::{MEMPOOL_EVENT_COUNTS_NOT_INDEXED, WALLET_QUERY_CAPABILITY_NOT_SUPPORTED},
+    explorer_reasons::{
+        MEMPOOL_EVENT_COUNTS_NOT_INDEXED, OVERVIEW_FEES_NOT_INDEXED,
+        WALLET_QUERY_CAPABILITY_NOT_SUPPORTED,
+    },
     wire::{encode_height_key_ascending, encode_rpc_block_hash_hex},
 };
 use zinder_materialized_views::MaterializedViewRead;
@@ -42,8 +45,8 @@ use zinder_proto::v1::wallet::{
     wallet_query_client::WalletQueryClient,
 };
 use zinder_proto::wire::{
-    OVERVIEW_MEMPOOL_EVENTS_FIELD_PATH, OVERVIEW_MEMPOOL_FIELD_PATH,
-    OVERVIEW_VALUE_POOLS_FIELD_PATH,
+    OVERVIEW_FEE_SUMMARY_FIELD_PATH, OVERVIEW_MEMPOOL_EVENTS_FIELD_PATH,
+    OVERVIEW_MEMPOOL_FIELD_PATH, OVERVIEW_VALUE_POOLS_FIELD_PATH,
 };
 use zinder_runtime::AuthenticatedChannel;
 
@@ -98,7 +101,7 @@ pub(crate) async fn query_overview_snapshot(
         &mut WalletEpochBlocks::new(wallet_client, &anchor.chain_epoch),
     )
     .await?;
-    let fee_summary = aggregate_fee_summary(&block_records, limits.fee_summary_blocks);
+    let fee_summary = aggregate_fee_summary(&block_records, limits.fee_summary_blocks)?;
     let tip_block_time_unix_seconds =
         epoch_tip_block_time(wallet_client, &anchor.chain_epoch, epoch_tip).await?;
     let recent_transactions = read_recent_transactions(
@@ -131,6 +134,13 @@ pub(crate) async fn query_overview_snapshot(
             human_reason: MEMPOOL_EVENT_COUNTS_NOT_INDEXED.to_owned(),
         });
     }
+    if fee_summary.is_none() {
+        freshness.unavailable.push(UnavailableField {
+            field_path: OVERVIEW_FEE_SUMMARY_FIELD_PATH.to_owned(),
+            reason: UnavailableReason::UnavailableNotIndexed as i32,
+            human_reason: OVERVIEW_FEES_NOT_INDEXED.to_owned(),
+        });
+    }
     let value_pools = if let Some(value_pools) = available_value_pools {
         value_pools
     } else {
@@ -147,7 +157,7 @@ pub(crate) async fn query_overview_snapshot(
         tip_block_time_unix_seconds,
         mempool,
         mempool_events,
-        fee_summary: Some(fee_summary),
+        fee_summary,
         value_pools,
         recent_blocks,
         recent_transactions,
@@ -299,39 +309,16 @@ async fn epoch_tip_block_time(
     Ok(header.block_time)
 }
 
-fn aggregate_fee_summary(records: &[BlockSummaryRecord], limit: u32) -> OverviewFeeSummary {
+fn aggregate_fee_summary(
+    records: &[BlockSummaryRecord],
+    limit: u32,
+) -> Result<Option<OverviewFeeSummary>, Status> {
     let cap = usize::try_from(limit).unwrap_or(MAX_FEE_SUMMARY_BLOCK_COUNT as usize);
-    let mut block_count: u32 = 0;
-    let mut transaction_count: u32 = 0;
-    let mut total_fee_zat: u64 = 0;
-    let mut min_fee_zat: Option<u64> = None;
-    let mut max_fee_zat: Option<u64> = None;
-    for record in records.iter().rev().take(cap) {
-        block_count = block_count.saturating_add(1);
-        transaction_count = transaction_count.saturating_add(record.fee_transaction_count);
-        if let Some(summary) = &record.summary {
-            total_fee_zat = total_fee_zat.saturating_add(summary.fees_collected_zat);
-        }
-        if record.fee_transaction_count > 0 {
-            min_fee_zat = Some(
-                min_fee_zat.map_or(record.min_zip317_conventional_fee_zat, |prior| {
-                    prior.min(record.min_zip317_conventional_fee_zat)
-                }),
-            );
-            max_fee_zat = Some(
-                max_fee_zat.map_or(record.max_zip317_conventional_fee_zat, |prior| {
-                    prior.max(record.max_zip317_conventional_fee_zat)
-                }),
-            );
-        }
+    let window = &records[records.len().saturating_sub(cap)..];
+    if window.iter().any(|record| record.summary.is_none()) {
+        return Ok(None);
     }
-    OverviewFeeSummary {
-        block_count,
-        transaction_count,
-        total_zip317_conventional_fee_zat: total_fee_zat,
-        min_zip317_conventional_fee_zat: min_fee_zat.unwrap_or(0),
-        max_zip317_conventional_fee_zat: max_fee_zat.unwrap_or(0),
-    }
+    super::fee_summary::aggregate_fees(window).map(Some)
 }
 
 /// Reads the newest transactions at or below `through_height`, the reported

@@ -11,8 +11,8 @@ use zinder_core::{
     wire::{
         STORED_UNSUPPORTED_TRANSACTION_VERSION_KIND, decode_internal_auth_digest,
         decode_internal_block_hash, decode_internal_transaction_id, decode_internal_wtxid,
-        decode_stored_supported_transaction_version, encode_internal_auth_digest,
-        encode_internal_transaction_id, encode_internal_wtxid,
+        decode_stored_supported_transaction_version, encode_canonical_fee_facts,
+        encode_internal_auth_digest, encode_internal_transaction_id, encode_internal_wtxid,
         encode_stored_transaction_version_kind,
     },
 };
@@ -87,7 +87,7 @@ pub struct SupplementShieldedAnchors {
 /// Optional transaction-derived fee and burn amounts stored in Tag 2.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct SupplementTxFeeAndBurn {
-    /// Derived transaction fee in zatoshis, when known.
+    /// Fee in the matching compact frame, when present.
     pub fee_zat: Option<u64>,
     /// Explicit burn slot in zatoshis, when present.
     pub burn_zat: Option<u64>,
@@ -166,8 +166,10 @@ pub struct CanonicalTransactionSupplement {
     pub intrinsic_value_balances: TransactionIntrinsicValueBalances,
     /// Explicit optional shielded anchors without all-zero sentinels.
     pub shielded_anchors: SupplementShieldedAnchors,
-    /// Transaction-derived fee and burn amounts.
+    /// Compact fee and raw ZIP 233 bundle presence.
     pub fee_and_burn: SupplementTxFeeAndBurn,
+    /// Full-width fee facts, checked against the reconstructed transaction.
+    pub encoded_fee_facts: Vec<u8>,
     /// Explicit transparent facts when divergent from Tag 1: synthetic
     /// fixtures, or a transaction with a post-quantum output.
     pub explicit_transparent_facts: Option<ExplicitTransparentFacts>,
@@ -416,7 +418,7 @@ fn reconstruct_tx_facts(
         } else {
             (Vec::new(), Vec::new())
         };
-    Ok(CanonicalTransactionFacts {
+    let facts = CanonicalTransactionFacts {
         public_facts: tx_sup.public_facts.clone(),
         serialized_bytes_digest: tx_sup.serialized_bytes_digest,
         intrinsic_value_balances: tx_sup.intrinsic_value_balances,
@@ -430,7 +432,13 @@ fn reconstruct_tx_facts(
             .version_7_facts
             .as_ref()
             .map_or_else(Vec::new, |facts| facts.lockbox_deposits.clone()),
-    })
+    };
+    if encode_canonical_fee_facts(facts.fee_facts()) != tx_sup.encoded_fee_facts {
+        return Err(SettledSupplementSegmentError::PayloadIntegrity(
+            "Tag 2 fee facts disagree with the reconstructed transaction".to_owned(),
+        ));
+    }
+    Ok(facts)
 }
 
 /// Authenticated block envelope identity pinned inside each `ZSTSUP01` block record.
@@ -504,6 +512,7 @@ fn transaction_supplement_from_facts(
             ironwood: None,
             sapling: None,
         },
+        encoded_fee_facts: encode_canonical_fee_facts(tx_facts.fee_facts()),
         fee_and_burn: SupplementTxFeeAndBurn {
             fee_zat,
             burn_zat: tx_facts.public_facts.zip233_amount_zat,
@@ -1106,6 +1115,11 @@ fn encode_tag2_tx(
     encode_shielded_anchors(out, tx.shielded_anchors);
     encode_optional_u64(out, tx.fee_and_burn.fee_zat);
     encode_optional_u64(out, tx.fee_and_burn.burn_zat);
+    let fee_len = u32::try_from(tx.encoded_fee_facts.len()).map_err(|_| {
+        SettledSupplementSegmentError::InvalidFormat("Tag 2 fee facts length overflow".to_owned())
+    })?;
+    out.extend_from_slice(&fee_len.to_be_bytes());
+    out.extend_from_slice(&tx.encoded_fee_facts);
     encode_tag2_tx_ext_tlvs(
         out,
         tx.explicit_transparent_facts.as_ref(),
@@ -1556,6 +1570,12 @@ fn decode_tag2_tx(
     if public_facts.version == TransactionVersion::V7 {
         public_facts.zip233_amount_zat = fee_and_burn.burn_zat;
     }
+    let fee_len = usize::try_from(read_u32(cursor, "Tag 2 fee facts length")?).map_err(|_| {
+        SettledSupplementSegmentError::PayloadIntegrity(
+            "Tag 2 fee facts length overflow".to_owned(),
+        )
+    })?;
+    let encoded_fee_facts = take_slice(cursor, fee_len, "Tag 2 fee facts")?.to_vec();
     let (explicit_transparent_facts, version_7_facts) =
         decode_tag2_tx_ext_tlvs(cursor, public_facts.version == TransactionVersion::V7)?;
     if version_7_facts.is_some() && public_facts.version != TransactionVersion::V7 {
@@ -1571,6 +1591,7 @@ fn decode_tag2_tx(
         intrinsic_value_balances,
         shielded_anchors,
         fee_and_burn,
+        encoded_fee_facts,
         explicit_transparent_facts,
         version_7_facts,
     })

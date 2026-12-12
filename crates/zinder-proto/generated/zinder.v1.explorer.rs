@@ -406,6 +406,15 @@ pub struct TransactionDetailResponse {
     #[prost(message, repeated, tag = "13")]
     pub post_quantum_outputs: ::prost::alloc::vec::Vec<PostQuantumOutput>,
 }
+/// Marks a conventional-fee sum as a known-subset total. An absent marker
+/// means every non-coinbase transaction contributed its conventional fee.
+#[allow(clippy::all)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct KnownFeeSubset {
+    /// Number of non-coinbase transactions whose fee could not be priced.
+    #[prost(uint32, tag = "1")]
+    pub unknown_transaction_count: u32,
+}
 /// Compact summary of one canonical block.
 ///
 /// Materialized once at materialization time and read back by both
@@ -438,17 +447,12 @@ pub struct BlockSummary {
     /// renders block size without re-fetching the block.
     #[prost(uint64, tag = "6")]
     pub total_size_bytes: u64,
-    /// Sum of the ZIP 317 conventional fee, at this block's height, across
-    /// every non-coinbase transaction whose logical actions Zinder can count.
-    /// This is what wallets should have attached, not what they paid; the paid
-    /// sum is `paid_fees_collected_zat`.
+    /// Sum of the ZIP 317 conventional fees at each transaction's block height.
+    /// When known_fee_subset is present, this covers only priced transactions.
     #[prost(uint64, tag = "7")]
     pub fees_collected_zat: u64,
-    /// Sum of the fees the block's non-coinbase transactions paid, each their
-    /// transparent input values plus shielded value balances minus transparent
-    /// output values. Absent when any transaction's fee is unknown, such as when
-    /// a previous output could not be resolved; consumers fall back to
-    /// `fees_collected_zat`.
+    /// Sum of the fees paid by non-coinbase transactions. Absent when any
+    /// paid fee is unknown, including when a required previous output is missing.
     #[prost(uint64, optional, tag = "8")]
     pub paid_fees_collected_zat: ::core::option::Option<u64>,
     /// Sum of transparent coinbase outputs, in zatoshis. Shielded coinbase
@@ -478,6 +482,9 @@ pub struct BlockSummary {
     /// Sum of Ironwood action counts across every transaction in the block.
     #[prost(uint32, tag = "14")]
     pub ironwood_action_count: u32,
+    /// Present only when fees_collected_zat is a known-subset total.
+    #[prost(message, optional, tag = "15")]
+    pub known_fee_subset: ::core::option::Option<KnownFeeSubset>,
 }
 /// Materialized storage record for the `BlockSummary` materialized view.
 ///
@@ -1723,8 +1730,8 @@ pub struct FeeSummaryResponse {
     /// because they have no fee.
     #[prost(uint32, tag = "3")]
     pub transaction_count: u32,
-    /// Sum of `zip317_conventional_fee_zat` across every non-coinbase
-    /// transaction.
+    /// Sum of the ZIP 317 conventional fees at each transaction's block height.
+    /// When known_fee_subset is present, this covers only priced transactions.
     #[prost(uint64, tag = "4")]
     pub total_zip317_conventional_fee_zat: u64,
     /// Smallest `zip317_conventional_fee_zat` observed across the range,
@@ -1735,6 +1742,9 @@ pub struct FeeSummaryResponse {
     /// zero when the range carries no non-coinbase transactions.
     #[prost(uint64, tag = "6")]
     pub max_zip317_conventional_fee_zat: u64,
+    /// Present only when total_zip317_conventional_fee_zat is a known-subset total.
+    #[prost(message, optional, tag = "7")]
+    pub known_fee_subset: ::core::option::Option<KnownFeeSubset>,
 }
 /// `ExplorerQuery.MigrationOverview` request.
 ///
@@ -3467,8 +3477,8 @@ pub struct OverviewFeeSummary {
     /// window holds no transaction Zinder can price.
     #[prost(uint32, tag = "2")]
     pub transaction_count: u32,
-    /// Sum of `zip317_conventional_fee_zat` across the window. Zero when
-    /// `transaction_count == 0`.
+    /// Sum of the ZIP 317 conventional fees at each transaction's block height.
+    /// When known_fee_subset is present, this covers only priced transactions.
     #[prost(uint64, tag = "3")]
     pub total_zip317_conventional_fee_zat: u64,
     /// Smallest `zip317_conventional_fee_zat` observed in the window. Zero
@@ -3479,6 +3489,9 @@ pub struct OverviewFeeSummary {
     /// when `transaction_count == 0`.
     #[prost(uint64, tag = "5")]
     pub max_zip317_conventional_fee_zat: u64,
+    /// Present only when total_zip317_conventional_fee_zat is a known-subset total.
+    #[prost(message, optional, tag = "6")]
+    pub known_fee_subset: ::core::option::Option<KnownFeeSubset>,
 }
 /// Coarse classification of why an explorer field is absent.
 #[allow(clippy::all)]

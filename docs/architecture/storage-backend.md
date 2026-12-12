@@ -244,6 +244,30 @@ If replacement fails, the primary removes the stale record so the next
 admission scans every stride. Admission fails if removal fails or the
 primary cannot sync the directory after invalidation.
 
+### Canonical fee facts
+
+`CanonicalTransactionFacts::fee_facts()` exposes the same facts before and
+after sealing. The record carries the unpriced ZIP 317 logical action count,
+the full paid fee, the ZIP 233 burn, and signed pool changes in zatoshis.
+Each value has its own presence bit. A known zero burn includes transactions
+without a burn bundle. A missing value means unknown. The ordered pool entries
+use stable identifiers for transparent (1), Sprout (2), Sapling (3), Orchard
+(4), and Ironwood (5). Positive changes increase the pool balance. Script and
+post-quantum coins share the transparent pool.
+
+A spend needs previous-output values to establish the transparent change.
+The canonical record keeps that change unknown even after settlement. The
+[fee view](explorer-plane.md#fees) resolves those values when it needs them
+to calculate a paid fee. A version 7 transaction states the fee directly.
+The compact wallet field carries only known fees that fit in 32 bits.
+
+The transaction digest and replay payload both use field 8 for the same
+encoded record. Each block's digest commits these facts to the canonical
+sequence digest. The live tail and settled supplement Tag 2 store the record
+after the compact fee and raw burn fields, prefixed by a four-byte big-endian
+length. Canonical readers verify the record against the recovered transaction
+before returning its facts. A different value or presence bit fails the read.
+
 ### Canonical read path
 
 Construction and every transition verify each block's compact block and
