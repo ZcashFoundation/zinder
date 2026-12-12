@@ -963,9 +963,16 @@ cancelled while it waited on one, the builder refuses further batches and
 publication. Chunk boundaries, segment bytes, and catalog rows
 match staged sealing.
 
-Only `zinder migrate apply` initializes an empty namespace. The writer
-requires a verified ledger and a complete set of application tables. If a populated schema has lost its `store_metadata`
-row, admission returns `REBUILD_REQUIRED` before acquiring the writer lease.
+Only `zinder migrate apply` initializes an empty namespace. It holds an
+exclusive transaction advisory lock for the database. Construction takes
+the same lock in shared mode before acquiring the writer fence. This keeps
+the first lease and header from appearing between a migration's header
+read and its check for existing rows. Independent schemas can still start
+construction concurrently.
+
+The writer requires a verified ledger and a complete set of application
+tables. If a populated schema has lost its `store_metadata` row, admission
+returns `REBUILD_REQUIRED` before acquiring the writer lease.
 
 Construction acquires the writer lease, truncates the canonical tables, and
 resets the build metadata in one transaction. A readiness probe sees the first

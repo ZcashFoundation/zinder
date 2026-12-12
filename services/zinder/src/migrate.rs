@@ -31,7 +31,7 @@ pub(super) async fn run(args: MigrateArgs) -> Result<(), String> {
     if matches!(args.action, MigrationAction::Apply) {
         zinder_postgres::apply_migrations(pool.clone(), network)
             .await
-            .map_err(|error| error.to_string())?;
+            .map_err(|error| postgres_apply_error(&error))?;
     }
     let target = zinder_postgres::CANONICAL_SCHEMA_FORMAT_VERSION;
     let version = zinder_postgres::migration_status(pool, network)
@@ -84,6 +84,16 @@ pub(super) async fn run(args: MigrateArgs) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+fn postgres_apply_error(error: &zinder_postgres::PostgresStoreError) -> String {
+    if let zinder_postgres::PostgresStoreError::WriteDeadlineElapsed { .. } = error {
+        format!(
+            "{error}. The transaction may have committed. It is safe to rerun zinder migrate apply."
+        )
+    } else {
+        error.to_string()
+    }
 }
 
 fn header_reason(refusal: zinder_store::StoreAdmissionError) -> &'static str {
