@@ -1,0 +1,7 @@
+kind: removed
+body: The CLI no longer accepts aliases. Replace `--preset lightwalletd` with `--preset light-wallet`. For `zinder run`, replace `wallet-index` with `projector`, `wallet-grpc` with `query`, `lightwalletd` with `compat-lightwalletd`, and `cipherscan` with `compat-cipherscan`. For `zinder snapshot`, replace `export` with `export-edge-snapshot` and `import` with `bootstrap-from-snapshot`. Use `zinder backup create` in place of `zinder backup backup`.
+time: 2026-12-12T05:28:20.787077253Z
+custom:
+    Bump: major
+    PR: "1114"
+    Upgrade: compatible
