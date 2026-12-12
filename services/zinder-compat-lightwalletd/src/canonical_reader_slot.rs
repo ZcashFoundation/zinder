@@ -268,7 +268,7 @@ async fn read_chunk_async<Output>(
         view,
         cancel,
     } = read;
-    if cancel.is_cancelled() {
+    if cancel.load(Ordering::Acquire) {
         return ChunkReadOutcome::unread(ChunkReadFailure::Failed(Status::cancelled(
             "block-range stream cancelled",
         )));
@@ -287,7 +287,7 @@ async fn read_chunk_async<Output>(
         .await;
     let read_duration = started_at.elapsed();
     drop(reader);
-    if cancel.is_cancelled() {
+    if cancel.load(Ordering::Acquire) {
         return ChunkReadOutcome {
             read_duration: Some(read_duration),
             converted: Err(ChunkReadFailure::Failed(Status::cancelled(
@@ -361,7 +361,7 @@ fn read_chunk_on_this_thread<Output>(
         view,
         cancel,
     } = read;
-    if cancel.is_cancelled() {
+    if cancel.load(Ordering::Acquire) {
         return ChunkReadOutcome::unread(ChunkReadFailure::Failed(Status::cancelled(
             "block-range stream cancelled",
         )));
@@ -379,7 +379,7 @@ fn read_chunk_on_this_thread<Output>(
         read_on_blocking_thread(reader.compact_blocks_in_range_up_to(chunk, order, max_bytes));
     let read_duration = started_at.elapsed();
     drop(reader);
-    if cancel.is_cancelled() {
+    if cancel.load(Ordering::Acquire) {
         return ChunkReadOutcome {
             read_duration: Some(read_duration),
             converted: Err(ChunkReadFailure::Failed(Status::cancelled(
