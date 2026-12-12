@@ -56,12 +56,19 @@ stop writers and readers before applying the change explicitly.
 | `abort` | Report that there is no staged generation. Disconnecting before commit rolls back the transaction. |
 | `prune` | Leave the ledger intact. PostgreSQL keeps no local rollback generation. |
 
-If the store fails admission, `zinder migrate status --json` writes one
-object with `status` set to `refused`, a null `schema_version`, and a `reason`
-such as `REBUILD_REQUIRED`. It still exits nonzero. Capture stdout separately
-from the diagnostic on stderr. For RocksDB, `PATH_UNAVAILABLE` means Zinder
-could not read the store path or select a valid active generation. Check
-the `.active` file and the selected generation's `CURRENT` before restarting.
+When `zinder migrate status --json` fails, it writes one object to stdout
+and exits nonzero. The object has `status` set to `refused`, a null
+`schema_version`, and a stable `reason`. Capture stdout separately from
+the diagnostic on stderr. Header refusals keep their
+[store admission reasons](error-vocabulary.md#failed_precondition), such as `REBUILD_REQUIRED`.
+
+| Other reason | What to check |
+| --- | --- |
+| `ACTIVE_SET_INVALID` | Check the RocksDB `.active` file and the selected generation's `CURRENT`. |
+| `PATH_UNAVAILABLE` | Check that the store path and pointer are readable. |
+| `CONFIGURATION_INVALID` | Check the configuration and the selected engine's settings. If loading fails before engine selection, `engine` and `target_version` are null. |
+| `ADMISSION_REFUSED` | Read stderr for the failed store or schema check. |
+| `STORAGE_UNAVAILABLE` | Check storage availability and the connection diagnostic on stderr. |
 
 Set `storage.engine = "postgres"` and supply the schema owner's
 `storage.postgres.migrate_url` only to this command.

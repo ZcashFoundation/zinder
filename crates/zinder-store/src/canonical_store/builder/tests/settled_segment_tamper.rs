@@ -311,6 +311,63 @@ fn migration_links_sealed_segments_and_preserves_rollback() -> TestResult {
     Ok(())
 }
 
+#[cfg(unix)]
+#[test]
+fn migration_refuses_a_changed_settled_nonce_in_the_unpublished_sibling() -> TestResult {
+    use crate::{
+        RocksDbMigration, RocksDbOpenRole,
+        canonical_store::{
+            block_load::encode_block_header, migration::test_migration,
+            reader::decode_block_header, rocksdb::canonical_column_family_descriptors,
+        },
+        generation, open_bounded_rocksdb,
+    };
+    let temp = TempDir::new()?;
+    let root = temp.path().join("canonical");
+    drop(published_sealed_store(&root)?);
+    process_crash::run_crash_child(
+        "canonical_store::builder::tests::migration::migration_crash_child",
+        &root,
+        "migration.verify",
+    )?;
+    let selected = generation::ActiveSet::read(&root)?;
+    let target = generation::path(&root, selected.migration.ok_or("no staged sibling")?.target)?;
+    {
+        let sibling = open_bounded_rocksdb(
+            RocksDbOpenRole::ExistingPrimary { path: &target },
+            RocksDbResourceBudget::for_local_tests(),
+            canonical_column_family_descriptors,
+        )?;
+        let db = &sibling.db;
+        let family = db
+            .cf_handle(BLOCK_HEADER_COLUMN_FAMILY)
+            .ok_or("missing header family")?;
+        let height = BlockHeight::new(2);
+        let key = encode_block_position(height);
+        let bytes = db.get_cf(&family, key)?.ok_or("missing settled header")?;
+        let mut header = decode_block_header(height, &bytes)?;
+        // Keep the stored hashes and parent links intact so only the digest changes.
+        header.nonce[0] ^= 1;
+        db.put_cf(&family, key, encode_block_header(&header))?;
+    }
+    let failure = test_migration(&root, RocksDbMigration::Apply)
+        .err()
+        .ok_or("published a damaged sibling")?;
+    assert!(
+        matches!(
+            &failure,
+            CanonicalStoreError::BlockReplaySequenceInvalid { reason }
+                if reason.contains("sequence digest does not match READY")
+        ),
+        "{failure}"
+    );
+    assert!(generation::ActiveSet::read(&root)? == selected);
+    test_migration(&root, RocksDbMigration::Abort)?;
+    assert_eq!(RocksDbCanonicalStore::active_path(&root)?, root);
+    RocksDbCanonicalStore::migrate(&root, Network::ZcashTestnet, RocksDbMigration::Verify)?;
+    Ok(())
+}
+
 #[test]
 fn migration_will_not_prune_after_a_settled_header_changes() -> TestResult {
     use crate::{RocksDbMigration, canonical_store::migration::test_migration};

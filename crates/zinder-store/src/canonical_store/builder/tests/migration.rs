@@ -155,6 +155,38 @@ fn migration_prune_resumes_without_a_retained_current_file() -> TestResult {
     Ok(())
 }
 
+#[test]
+fn migration_prune_removes_a_partially_destroyed_sibling_before_forgetting_it() -> TestResult {
+    use crate::generation;
+    let temp = TempDir::new()?;
+    let root = temp.path().join("canonical");
+    drop(published_loaded_store(&root, BlockHeight::new(3))?);
+    test_migration(&root, RocksDbMigration::Apply)?;
+    let mut selected = generation::ActiveSet::read(&root)?;
+    let id = generation::new_id(&root)?;
+    let retired = generation::path(&root, id)?;
+    std::fs::rename(&root, &retired)?;
+    selected.retained = vec![id];
+    selected.persist(&root)?;
+    std::fs::remove_file(retired.join("CURRENT"))?;
+    std::fs::create_dir(retired.join("partial"))?;
+    std::fs::write(retired.join("partial/000007.log"), b"unfinished")?;
+    let pin = generation::pin(&retired)?;
+    assert!(test_migration(&root, RocksDbMigration::Prune).is_err());
+    assert!(generation::ActiveSet::read(&root)? == selected);
+    drop(pin);
+    test_migration(&root, RocksDbMigration::Prune)?;
+    assert!(!retired.try_exists()?);
+    selected.retained.clear();
+    assert!(generation::ActiveSet::read(&root)? == selected);
+    assert_eq!(
+        test_migration(&root, RocksDbMigration::Prune)?.retained_generations,
+        0
+    );
+    test_migration(&root, RocksDbMigration::Verify)?;
+    Ok(())
+}
+
 #[cfg(unix)]
 #[test]
 fn migration_keeps_the_original_when_a_sibling_fails_resumed_verification() -> TestResult {

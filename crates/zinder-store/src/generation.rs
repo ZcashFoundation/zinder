@@ -41,6 +41,12 @@ fn sibling(root: &Path, suffix: &str) -> io::Result<PathBuf> {
     Ok(root.with_file_name(name))
 }
 
+fn parent(root: &Path) -> &Path {
+    root.parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+}
+
 pub(crate) fn path(root: &Path, id: u64) -> io::Result<PathBuf> {
     if id == 0 {
         return Ok(root.to_owned());
@@ -86,7 +92,8 @@ impl ActiveSet {
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Self::default()),
             Err(error) => return Err(error),
         };
-        let set: Self = serde_json::from_slice(&bytes)?;
+        let set: Self = serde_json::from_slice(&bytes)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
         if set.retained.contains(&set.current)
             || set.migration.is_some_and(|job| {
                 job.target == 0 || job.target == set.current || set.retained.contains(&job.target)
@@ -103,15 +110,19 @@ impl ActiveSet {
 
     pub(crate) fn persist(&self, root: &Path) -> io::Result<()> {
         let pointer = sibling(root, ".active")?;
-        let parent = pointer
-            .parent()
-            .filter(|dir| !dir.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
+        let parent = parent(&pointer);
         let mut file = NamedTempFile::new_in(parent)?;
         file.write_all(&serde_json::to_vec(self)?)?;
         file.as_file().sync_all()?;
         file.persist(&pointer)?;
         File::open(parent)?.sync_all()
+    }
+
+    pub(crate) fn finish_prune(mut self, root: &Path) -> io::Result<()> {
+        // Make removals durable before the pointer loses the IDs needed for a retry.
+        File::open(parent(root))?.sync_all()?;
+        self.retained.clear();
+        self.persist(root)
     }
 
     pub(crate) fn publish(mut self, root: &Path, id: u64) -> io::Result<()> {
