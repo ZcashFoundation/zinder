@@ -267,7 +267,7 @@ fn memory_seal_limit_for(
 }
 
 impl PostgresCanonicalBuilder {
-    /// Initializes schema and acquires an exclusive writer fence for cold baseline construction.
+    /// Checks the migrated schema and acquires an exclusive writer fence for cold baseline construction.
     pub async fn begin_construction(
         config: PostgresWriterConfig,
         build_plan: CanonicalStoreBuildPlan,
@@ -275,27 +275,17 @@ impl PostgresCanonicalBuilder {
     ) -> Result<Self, PostgresStoreError> {
         let pool = PostgresClientPool::new_async(config.pool).await?;
         require_schema(&pool).await?;
-        let lease_term = acquire_writer_fence(&pool, &config.owner_id, config.lease_ttl).await?;
-        let reset = reset_for_fresh_construction(
+        let lease_term = reset_for_fresh_construction(
             &pool,
             &FreshConstructionInit {
                 owner_id: &config.owner_id,
-                lease_term,
                 lease_ttl: config.lease_ttl,
                 plan: &build_plan,
                 segment_blocks: config.segment_blocks,
                 cursor_auth_key,
             },
         )
-        .await;
-        if let Err(error) = reset {
-            if let Err(release_error) =
-                release_writer_fence(&pool, &config.owner_id, lease_term).await
-            {
-                tracing::warn!(%release_error, "could not release PostgreSQL writer lease after reset failure");
-            }
-            return Err(error);
-        }
+        .await?;
         let heartbeat = Some(spawn_lease_heartbeat(
             pool.clone(),
             config.owner_id.clone(),
@@ -1003,7 +993,11 @@ impl PostgresCanonicalWriter {
         observed_activations: &NetworkUpgradeActivations,
     ) -> Result<Self, PostgresStoreError> {
         let pool = PostgresClientPool::new_async(config.pool).await?;
-        require_schema(&pool).await?;
+        if !require_schema(&pool).await? {
+            return Err(PostgresStoreError::StoreNotReady {
+                schema: pool.schema_name().to_owned(),
+            });
+        }
         let lease_term = acquire_writer_fence(&pool, &config.owner_id, config.lease_ttl).await?;
         let outcome = async {
             let mut writer = load_ready_writer(ReadyWriterOpenParams {
@@ -2382,10 +2376,24 @@ async fn acquire_writer_fence(
 ) -> Result<u64, PostgresStoreError> {
     let schema = validate_schema_name(pool.schema_name())?.to_owned();
     let owner_owned = owner_id.to_owned();
+    pool.with_write_transaction("acquiring canonical_writer_fence lease", move |txn| {
+        Box::pin(async move {
+            let term = acquire_writer_fence_txn(&txn, &schema, &owner_owned, lease_ttl).await?;
+            Ok((txn, term))
+        })
+    })
+    .await
+}
+
+async fn acquire_writer_fence_txn(
+    txn: &Transaction<'_>,
+    schema: &str,
+    owner_id: &str,
+    lease_ttl: Duration,
+) -> Result<u64, PostgresStoreError> {
     let ttl_secs = lease_ttl.as_secs_f64().max(1.0);
-    pool.with_write_transaction("acquiring canonical_writer_fence lease", move |txn| Box::pin(async move {
-        let sql = format!(
-            "INSERT INTO {schema}.canonical_writer_fence (id, owner_id, lease_term, lease_expires_at, fenced_at) \
+    let sql = format!(
+        "INSERT INTO {schema}.canonical_writer_fence (id, owner_id, lease_term, lease_expires_at, fenced_at) \
              VALUES (1, $1, 1, clock_timestamp() + make_interval(secs => $2), clock_timestamp()) \
              ON CONFLICT (id) DO UPDATE SET \
                  lease_term = {schema}.canonical_writer_fence.lease_term + 1, \
@@ -2395,19 +2403,16 @@ async fn acquire_writer_fence(
              WHERE {schema}.canonical_writer_fence.owner_id = EXCLUDED.owner_id \
                 OR {schema}.canonical_writer_fence.lease_expires_at < clock_timestamp() \
              RETURNING lease_term"
-        );
-        let row = txn
-            .query_typed_opt(&sql, &[(&owner_owned, Type::TEXT), (&ttl_secs, Type::FLOAT8)])
-            .await
-            .map_err(|err| PostgresStoreError::sql("acquiring writer fence", &err))?
-            .ok_or_else(|| PostgresStoreError::WriterFenceLost {
-                expected_term: 0,
-                reason: "canonical writer fence is currently held by another owner".to_owned(),
-            })?;
-        let term = i64_to_u64(row.get(0), ArtifactFamily::BlockHeader, "lease_term")?;
-        Ok((txn, term))
-    }))
-    .await
+    );
+    let row = txn
+        .query_typed_opt(&sql, &[(&owner_id, Type::TEXT), (&ttl_secs, Type::FLOAT8)])
+        .await
+        .map_err(|err| PostgresStoreError::sql("acquiring writer fence", &err))?
+        .ok_or_else(|| PostgresStoreError::WriterFenceLost {
+            expected_term: 0,
+            reason: "canonical writer fence is currently held by another owner".to_owned(),
+        })?;
+    i64_to_u64(row.get(0), ArtifactFamily::BlockHeader, "lease_term")
 }
 
 pub(crate) async fn verify_and_renew_fence_txn(
@@ -2761,7 +2766,6 @@ async fn prune_live_tail_batch(
 
 struct FreshConstructionInit<'a> {
     owner_id: &'a str,
-    lease_term: u64,
     lease_ttl: Duration,
     plan: &'a CanonicalStoreBuildPlan,
     segment_blocks: u32,
@@ -2771,10 +2775,9 @@ struct FreshConstructionInit<'a> {
 async fn reset_for_fresh_construction(
     pool: &PostgresClientPool,
     init: &FreshConstructionInit<'_>,
-) -> Result<(), PostgresStoreError> {
+) -> Result<u64, PostgresStoreError> {
     let schema = pool.schema_name().to_owned();
     let owner_owned = init.owner_id.to_owned();
-    let lease_term = init.lease_term;
     let lease_ttl = init.lease_ttl;
     let net_name =
         zinder_core::wire::encode_zinder_native_chain_name(init.plan.network()).to_owned();
@@ -2795,11 +2798,11 @@ async fn reset_for_fresh_construction(
 
     pool.with_write_transaction("initializing store_metadata for construction", move |txn| {
         Box::pin(async move {
-            verify_and_renew_fence_txn(
+            // The first committed lease must be visible together with its header.
+            let lease_term = acquire_writer_fence_txn(
                 &txn,
                 &schema,
                 &owner_owned,
-                lease_term,
                 CONSTRUCTION_RESET_TIMEOUT.saturating_add(lease_ttl),
             )
             .await?;
@@ -2839,7 +2842,7 @@ async fn reset_for_fresh_construction(
             )
             .await?;
             verify_and_renew_fence_txn(&txn, &schema, &owner_owned, lease_term, lease_ttl).await?;
-            Ok((txn, ()))
+            Ok((txn, lease_term))
         })
     })
     .await
@@ -2881,6 +2884,13 @@ async fn check_construction_reset(
                 schema: schema.to_owned(),
             });
         }
+    } else if txn
+        .query_typed_one(&crate::schema::application_rows_sql(schema), &[])
+        .await
+        .map_err(|err| PostgresStoreError::sql("checking for canonical rows before reset", &err))?
+        .get(0)
+    {
+        return Err(zinder_store::StoreAdmissionError::RebuildRequired.into());
     }
 
     let missing = txn
