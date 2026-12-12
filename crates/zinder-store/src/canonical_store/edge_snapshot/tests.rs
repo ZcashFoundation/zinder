@@ -734,6 +734,7 @@ fn export_refuses_source_overlapping_staging_path() -> TestResult {
 
 #[tokio::test]
 async fn golden_format_edge_snapshot() -> eyre::Result<()> {
+    use crate::canonical_store::construction_manifest::golden_ready_evidence;
     use zinder_testkit::formats;
 
     let temp = tempfile::tempdir()?;
@@ -784,7 +785,7 @@ async fn golden_format_edge_snapshot() -> eyre::Result<()> {
     .await?;
     assert_eq!(
         config().open(&target)?.ready_evidence(),
-        source.ready_evidence()
+        golden_ready_evidence(&fresh, &target, source.ready_evidence())?
     );
     Ok(())
 }

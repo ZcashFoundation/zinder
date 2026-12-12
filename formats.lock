@@ -1,26 +1,26 @@
 {
   "canonical": {
     "version": 1,
-    "sha256": "8f8803ef3e3c4287927def14cac674f1a1631017ab2e04e70df71f10c8b57fb3",
+    "sha256": "03da9c3767f0f532bee314a05a3ba118a5b426b3d42863cc5611cf610d416ad7",
     "files": {
-      "crates/zinder-testkit/tests/fixtures/v1/canonical.json": "14b4634958bbc2215b41005aefd3f04e0170943b54ec61d16a3273b0534529a3",
-      "crates/zinder-testkit/tests/fixtures/v1/canonical.zst": "730832366192ddc9998d879a620544674e03e972cee6a0a08ce614ebf5c4ad93"
+      "crates/zinder-testkit/tests/fixtures/v1/canonical.json": "c1a9884723717e459ff5c74ff5d7a006e98dbc50bc810f6317cb6590ea5f064a",
+      "crates/zinder-testkit/tests/fixtures/v1/canonical.zst": "47b12e792a67843b5e44cf90b23bf1e38119a808768304b1c00de129db947d87"
     }
   },
   "wallet": {
     "version": 1,
-    "sha256": "2b3337ec33e3c57ca7eab6fc80faffaf5bc1ca3adee88e43d5b5767fdc9d3c40",
+    "sha256": "599f59eb89203722f2fccb67cc0edbdf6c317564d89da3c82d94873aab486867",
     "files": {
-      "crates/zinder-testkit/tests/fixtures/v1/wallet.json": "05ca73411cbc2bb77bd8ca535473b32ddb487e11c9ced2bedec05c9e633aaf7b",
-      "crates/zinder-testkit/tests/fixtures/v1/wallet.zst": "69e42e50a065e97bb99318e19b8d68128917d0bad44375d2de4d9ef90fb90747"
+      "crates/zinder-testkit/tests/fixtures/v1/wallet.json": "7fbb0db3b8738e4e1d1cea3e45ca2cabba62d5dccb6389f5adf9e7296b8083bd",
+      "crates/zinder-testkit/tests/fixtures/v1/wallet.zst": "bc0d06771195ed1a0104020ab6a4b740a57d0a01b6a4d1aab7965a14f95e0df1"
     }
   },
   "views": {
     "version": 1,
-    "sha256": "84d47fb0d9bd793b864edecdfbc4d58c3f1c180bb90d3d1579237940a93dfd82",
+    "sha256": "3bffa8b6c70e0fa8cbe9eb48164ecd09df51e463a6fe897e62f4a46d5160f7af",
     "files": {
-      "crates/zinder-testkit/tests/fixtures/v1/views.json": "2693dd2591322716ed49da1bd666ae85f5f9535e75f1edc70c5d26809f7d3869",
-      "crates/zinder-testkit/tests/fixtures/v1/views.zst": "fa308d6d8fdd3b1f1cc390194d2c849dbdca3f7510a55a6dcb0708cea080444c"
+      "crates/zinder-testkit/tests/fixtures/v1/views.json": "bf08fd357c97ba2cac2e002f478ce9d0dab9b6025184f548d815f47b9ffe5b2e",
+      "crates/zinder-testkit/tests/fixtures/v1/views.zst": "117ac1b080e4010703778fa9fab32852ed21b7a147511206e2775c70ff3f754a"
     }
   },
   "postgres": {
@@ -36,9 +36,9 @@
   },
   "state-bundle": {
     "version": 1,
-    "sha256": "1cfdaf430ee4fd5470f813c9a15bbc0cd9cb4d32850d71460c272a7ae54cae4b",
+    "sha256": "ea97fb217677f3c42f7b672d60cd124433a64df888f3724b4984a959df3915aa",
     "files": {
-      "crates/zinder-testkit/tests/fixtures/v1/state-bundle.json": "f7f7613ec31e28ca56dda49ad32c13d85ac8e49aca20fa95a5f3bf22ba5b9473"
+      "crates/zinder-testkit/tests/fixtures/v1/state-bundle.json": "14cdb8658e80d371619715fdb43837d600d6cbd0a998419a482389fd3e6733a4"
     }
   },
   "edge-snapshot": {
@@ -52,9 +52,9 @@
   },
   "recovery-archive": {
     "version": 1,
-    "sha256": "2442e1237b2c56fe3d7dd2519d61d256309edb2d1c58f038ae34f4d1ab35c25d",
+    "sha256": "1d2567ed64d85ec551b991b8fbeed48fdd9552ad2edfaa025d74d7d6ba39dfcf",
     "files": {
-      "crates/zinder-testkit/tests/fixtures/v1/recovery-archive.json": "68d0fb99cdfa6ed3967a538242cee3102148dee5668b6ac30171398567146cc9"
+      "crates/zinder-testkit/tests/fixtures/v1/recovery-archive.json": "2f7719530e29079b7a479b1ff7f85d313d4e3696d7b13518b5c0cef52d4d55ec"
     }
   }
 }

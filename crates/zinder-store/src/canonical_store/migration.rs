@@ -513,7 +513,10 @@ pub(super) fn test_migration(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::canonical_store::control::encode_ready_store_control_with_revisions;
+    use crate::canonical_store::{
+        construction_manifest::golden_ready_evidence,
+        control::encode_ready_store_control_with_revisions,
+    };
     use zinder_testkit::formats;
 
     #[test]
@@ -548,7 +551,10 @@ mod tests {
         let CanonicalStoreBuildState::Ready(ready) = stored.build_state else {
             return Err(eyre::eyre!("canonical: rebuilt store is not READY"));
         };
-        // Only the cursor key is random. The no-op must preserve the original key.
+        // Rebind the disposable checkpoint to the verified fixture lengths and cursor key.
+        let ready = golden_ready_evidence(&fresh, &current, ready)?;
+        fs::remove_file(fresh.join(CANONICAL_CONSTRUCTION_MANIFEST_FILE_NAME))?;
+        copy_construction_manifest(&current, &fresh)?;
         let encoded = encode_ready_store_control_with_revisions(
             &stored.build_plan,
             key,

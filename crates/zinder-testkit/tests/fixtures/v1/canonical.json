@@ -1,54 +1,54 @@
 {
   "block_hash_index": [
-    2,
-    "e237a93312882dc229491d5f0890fadb074043381d474eaf87ccce159fd0ece4"
+    3,
+    "83a9ad4bd3be455afc2c9dc1d92984227719e80bdbe085948c8d205b8738036c"
   ],
   "block_header": [
-    2,
-    "3e7700dd5b07bb9665a77440645ea6c57a67019aae1637a9e8fbc61f250f86cd"
+    3,
+    "56d6c0062225319d83451e56a09bc08ec044609aea6b3cf8db06ee8ee8b8a16d"
   ],
   "chain_epoch": [
-    1,
-    "cefef4813cfa71bbdb067fa8fe8adace200cf79d8d8d322589fbf0d0f9cdba3a"
+    3,
+    "8bddbe8b4ba7eb66bac7e9b7cddeeef9cc940283aa93c6a1840f6b24c7a21c2e"
   ],
   "chain_event": [
-    1,
-    "66854185862448748e77594a3cf4e7257e7c0de12cb1ebb39b78c616718842e3"
+    3,
+    "c2724ade5976ee1586a4803015bed350403811860a17721993745ac913b3d4f4"
   ],
   "default": [
-    3,
-    "0c6c3ca1d5ea030bb93e1a364dd4d30fedb2d7eb844279eeebfa0fb86e5fb4c6"
+    5,
+    "0ee1a2f99b1f826b3e1463fbc94e78a3e2a2ff47cc947565162498f29716668b"
   ],
   "displaced_block_facts": [
-    0,
-    "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    8,
+    "e3ba4b4dd709ff4582c53fd06c7122d08c1c7b4285a1921b7ab01b4780ab3383"
   ],
   "live_tail_block": [
     2,
-    "55d29f2815911739b81ebbd18172c968b7db3660a49b5bad4ce5e64f65ca9320"
+    "11df9ddfb0b59641312859e9a5e78214415e8981ad62ed6f67983184ea8ed981"
   ],
   "live_tail_raw_block": [
-    0,
-    "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    2,
+    "ec7b7d98faa9a541456137b42baddb45f8cbf58a2381c8629c484144b547b4ca"
   ],
   "mempool_event": [
-    0,
-    "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    1,
+    "f9d63992ee7c34703347c51659123d0364a94ebf62141c6f552b49dac94ffab0"
   ],
   "settled_segment_index": [
-    0,
-    "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    1,
+    "9878e01df9114e4ac77c872b4f97739a394e49360d71a32430bebccaaa6cc15c"
   ],
   "subtree_root": [
-    0,
-    "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    2,
+    "803e900221ab6d9519c1e7fa36b6e32b240520e58f58d591840cb94d855dcf6c"
   ],
   "transaction_location": [
-    1,
-    "5dc5e624a8cd29a58941adfdebf9918d1f759000b4941fc3424d4fbe298ae46e"
+    3,
+    "1ab3d21244abb9b260371619b34544c127c6fff511f75c01dddaa078ec2b9514"
   ],
   "tree_state_checkpoint": [
-    2,
-    "9f1178ea1b3bb27a12373ae84dcd9d586b1e5bee782369126b607587c73ecc6a"
+    4,
+    "cf41b76e3de1603fbc3bb2a33fdb95397beedff1f9358967c07a59cccf0f142a"
   ]
 }

@@ -238,7 +238,9 @@ mod tests {
         let temporary = TempDir::new()?;
         let root = temporary.path();
         let network = Network::ZcashRegtest;
-        let (fresh, _) = capture_fixture(root)?;
+        let mut writer = formats::regtest_writer()?;
+        let mut owner = writer.take_canonical_primary()?;
+        let (fresh, _) = capture_checkpoints(root, &mut owner)?;
         let staging = root.join("golden");
         fs::create_dir(&staging)?;
         let paths = prepare_state_bundle_capture(&staging, "backup")?;
@@ -267,8 +269,8 @@ mod tests {
         let canonical = RocksDbCanonicalStore::cold_admit_recovery_checkpoint(
             paths.canonical_checkpoint(),
             network,
-            zinder_store::RawBlobRetention::None,
-            zinder_store::CanonicalReorgPolicy::new(100)?,
+            owner.raw_blob_retention(),
+            owner.reorg_policy(),
         )?;
         let wallet = RocksDbWalletFollowingStore::cold_admit_recovery_checkpoint(
             paths.wallet_checkpoint(),
@@ -849,7 +851,7 @@ mod tests {
                 .is_err()
         );
         assert!(!archive.exists());
-        fs::remove_dir_all(canonical.join("segments"))?;
+        fs::remove_dir(&staging_dir)?;
 
         let wallet_sub = staged_backup
             .join(WALLET_CHECKPOINT_DIRECTORY_NAME)

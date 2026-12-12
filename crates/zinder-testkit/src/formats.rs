@@ -10,33 +10,159 @@ use eyre::{Result, ensure, eyre};
 use rust_rocksdb::{DB, IteratorMode, Options};
 use sha2::{Digest, Sha256};
 use zinder_core::{
-    BlockHeight, Network, TransactionId, TransparentOutPoint, TransparentUnspentOutput,
+    BlockHeight, CommitmentTreeFrontier, CommitmentTreeFrontiers, CompactBlockArtifact,
+    MempoolEvictionReason, Network, SUBTREE_LEAF_COUNT, ShieldedProtocol, SubtreeRootHash,
+    SubtreeRootIndex, TransactionId, TransparentOutPoint, TransparentSpendFact,
+    TransparentUnspentOutput, UnixTimestampMillis,
 };
-use zinder_store::{RocksDbResourceBudget, open_bounded_rocksdb_read_only_probe};
+use zinder_store::{
+    CanonicalBuildSubtreeRoot, CanonicalReorgPolicy, DEFAULT_SETTLED_SEGMENT_BLOCKS, MempoolEvent,
+    RawBlobRetention, RocksDbResourceBudget, open_bounded_rocksdb_read_only_probe,
+};
 
 use crate::{
-    CanonicalBaseline, CanonicalWriterFixture, ChainFixture, TransparentTestKey,
-    sample_regtest_upgrade_activations,
+    CanonicalBaseline, CanonicalWriterFixture, ChainFixture, FixtureTransactionRows,
+    TransparentTestKey, frontier_of_size, sample_regtest_upgrade_activations,
 };
 
-/// Publishes two blocks with a settled prefix and a wallet credit at the live tip.
+const SETTLED: u32 = DEFAULT_SETTLED_SEGMENT_BLOCKS;
+const TIP: BlockHeight = BlockHeight::new(SETTLED + 2);
+
+/// Seals one segment, replaces the live tip with a transparent spend, and records a mempool event.
 pub fn regtest_writer() -> Result<CanonicalWriterFixture> {
-    let chain = ChainFixture::new(Network::ZcashRegtest).extend_blocks(2);
-    let block = chain
-        .block_at(BlockHeight::new(2))
+    let chain = ChainFixture::new(Network::ZcashRegtest)
+        .with_raw_blob_retention(RawBlobRetention::All)
+        .extend_blocks(TIP.value());
+    let credit_block = chain
+        .block_at(BlockHeight::new(SETTLED + 1))
         .ok_or_else(|| eyre!("missing credit block"))?;
     let credit = TransparentUnspentOutput::new(
         TransparentTestKey::from_seed(&[42; 32])?.address_script_bytes(),
         TransparentOutPoint::new(TransactionId::from_bytes([1; 32]), 0),
-        10,
-        block.height,
-        block.hash,
+        50_000,
+        credit_block.height,
+        credit_block.hash,
     );
-    let chain = chain.with_address_output_index(credit);
-    CanonicalWriterFixture::publish(
-        &CanonicalBaseline::new(&chain).with_settled_tip(BlockHeight::new(1)),
-        &sample_regtest_upgrade_activations(),
+    let funding = FixtureTransactionRows::from_raw_transaction(
+        credit.outpoint.transaction_id,
+        credit.block_height,
+        credit.block_hash,
+        0,
+        [1; 16],
+    );
+    let tip = chain.block_at(TIP).ok_or_else(|| eyre!("missing tip"))?;
+    let displaced = FixtureTransactionRows::coinbase(
+        TransactionId::from_bytes([2; 32]),
+        TIP,
+        tip.hash,
+        [2; 16],
+    );
+    let replacement = spending_branch(&chain, &credit)?;
+    let history = with_subtrees(
+        chain
+            .with_transaction_rows(funding)
+            .with_address_output_index(credit)
+            .with_transaction_rows(displaced),
+    )?;
+    let mut baseline = CanonicalBaseline::new(&history)
+        .through(BlockHeight::new(SETTLED + 1))
+        .with_history_floor(BlockHeight::new(SETTLED - 1))
+        .with_settled_tip(BlockHeight::new(SETTLED))
+        .with_reorg_policy(CanonicalReorgPolicy::new(2)?)
+        .with_every_block_tree_state_checkpoints();
+    for index in 0..2 {
+        baseline = baseline.with_subtree_root(CanonicalBuildSubtreeRoot {
+            protocol: ShieldedProtocol::Sapling,
+            subtree_index: SubtreeRootIndex::new(index),
+            root_hash: SubtreeRootHash::from_bytes([0x17 + u8::try_from(index)?; 32]),
+            completing_block_height: BlockHeight::new(SETTLED),
+        });
+    }
+    let mut writer =
+        CanonicalWriterFixture::publish(&baseline, &sample_regtest_upgrade_activations())?;
+    writer.append_live_block(&history)?;
+    writer.replace_live_blocks(&replacement, TIP)?;
+    writer.canonical_primary()?.append_mempool_event(
+        MempoolEvent::Invalidated {
+            transaction_id: TransactionId::from_bytes([4; 32]),
+            reason: MempoolEvictionReason::Conflict,
+        },
+        UnixTimestampMillis::new(1_700_006_400_000),
+    )?;
+    Ok(writer)
+}
+
+fn spending_branch(
+    chain: &ChainFixture,
+    credit: &TransparentUnspentOutput,
+) -> Result<ChainFixture> {
+    let branch = chain.fork_at(TIP)?.extend_blocks(1);
+    let hash = branch
+        .block_at(TIP)
+        .ok_or_else(|| eyre!("missing replacement"))?
+        .hash;
+    let id = TransactionId::from_bytes([3; 32]);
+    let spend = TransparentSpendFact::new(
+        credit.outpoint,
+        0,
+        id,
+        1,
+        TIP,
+        hash,
+        credit.value_zat,
+        credit.lock_hash(),
+        credit.block_height,
+        credit.block_hash,
+    );
+    let change = TransparentUnspentOutput::with_lock(
+        credit.lock.clone(),
+        TransparentOutPoint::new(id, 0),
+        30_000,
+        TIP,
+        hash,
+    );
+    with_subtrees(
+        branch
+            .with_transaction_rows(FixtureTransactionRows::coinbase(
+                TransactionId::from_bytes([5; 32]),
+                TIP,
+                hash,
+                [5; 16],
+            ))
+            .with_transaction_rows(FixtureTransactionRows::from_raw_transaction(
+                id, TIP, hash, 1, [3; 16],
+            ))
+            .with_transparent_spend_fact(spend)
+            .with_address_output_index(change),
     )
+}
+
+fn with_subtrees(mut chain: ChainFixture) -> Result<ChainFixture> {
+    // A synthetic frontier avoids constructing 2^17 leaves. Index 1 exposes key byte order.
+    let size = 2 * SUBTREE_LEAF_COUNT;
+    for block in chain
+        .compact_block_artifacts()
+        .into_iter()
+        .filter(|block| block.height().value() >= SETTLED)
+    {
+        let mut parts = block.into_parts();
+        parts.chain_metadata.sapling_commitment_tree_size = size;
+        chain = chain.with_compact_block_artifact(CompactBlockArtifact::new(
+            parts.block_id,
+            parts.previous_block_hash,
+            parts.time,
+            parts.transactions,
+            parts.chain_metadata,
+        )?);
+    }
+    Ok(chain.with_commitment_tree_frontiers_at(
+        BlockHeight::new(SETTLED),
+        CommitmentTreeFrontiers::from_validated_parts(
+            Some(frontier_of_size(ShieldedProtocol::Sapling, size)?),
+            Some(CommitmentTreeFrontier::empty(ShieldedProtocol::Orchard)),
+            Some(CommitmentTreeFrontier::empty(ShieldedProtocol::Ironwood)),
+        )?,
+    ))
 }
 
 fn fixtures(version: u16) -> PathBuf {
@@ -74,20 +200,7 @@ pub fn v1_checkpoint(name: &str, fresh: &Path, destination: &Path) -> Result<()>
     let path = fixtures(1).join(format!("{name}.zst"));
     if writing() && !path.try_exists()? {
         let mut files = BTreeMap::new();
-        for entry in fs::read_dir(fresh)? {
-            let entry = entry?;
-            if entry.file_name() == "LOG" {
-                continue;
-            }
-            ensure!(entry.file_type()?.is_file(), "expected a flat checkpoint");
-            files.insert(
-                entry
-                    .file_name()
-                    .into_string()
-                    .map_err(|_| eyre!("non-UTF8 file"))?,
-                hex::encode(fs::read(entry.path())?),
-            );
-        }
+        capture_files(fresh, fresh, &mut files)?;
         if name == "canonical" {
             // The offline migration runner locks this existing file before opening the source.
             files.entry("LOCK".to_owned()).or_default();
@@ -99,17 +212,46 @@ pub fn v1_checkpoint(name: &str, fresh: &Path, destination: &Path) -> Result<()>
         serde_json::from_reader(zstd::Decoder::new(fs::File::open(path)?)?)?;
     fs::create_dir(destination)?;
     for (file, bytes) in files {
-        let mut components = Path::new(&file).components();
+        let relative = Path::new(&file);
         ensure!(
-            matches!(components.next(), Some(Component::Normal(_))) && components.next().is_none(),
+            !file.is_empty()
+                && relative
+                    .components()
+                    .all(|part| matches!(part, Component::Normal(_))),
             "invalid fixture file name"
         );
-        fs::write(destination.join(file), hex::decode(bytes)?)?;
+        let target = destination.join(relative);
+        if let Some(parent) = target.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::write(target, hex::decode(bytes)?)?;
     }
     Ok(())
 }
 
-/// Counts and hashes every family, including empty ones, in bytewise key order.
+fn capture_files(
+    root: &Path,
+    directory: &Path,
+    files: &mut BTreeMap<String, String>,
+) -> Result<()> {
+    for entry in fs::read_dir(directory)? {
+        let entry = entry?;
+        let path = entry.path();
+        if entry.file_type()?.is_dir() {
+            capture_files(root, &path, files)?;
+        } else if entry.file_name() != "LOG" {
+            ensure!(entry.file_type()?.is_file(), "expected a checkpoint file");
+            let name = path
+                .strip_prefix(root)?
+                .to_str()
+                .ok_or_else(|| eyre!("non-UTF8 file"))?;
+            files.insert(name.to_owned(), hex::encode(fs::read(&path)?));
+        }
+    }
+    Ok(())
+}
+
+/// Counts and hashes every family in bytewise key order, requiring at least one encoded row.
 pub fn family_digests(path: &Path) -> Result<BTreeMap<String, (u64, String)>> {
     let names = DB::list_cf(&Options::default(), path)?;
     let opened = open_bounded_rocksdb_read_only_probe(
@@ -133,6 +275,11 @@ pub fn family_digests(path: &Path) -> Result<BTreeMap<String, (u64, String)>> {
             }
             count += 1;
         }
+        ensure!(
+            count > 0,
+            "{}: empty column family {name}, add a fixture row through its writer",
+            path.display()
+        );
         families.insert(name, (count, hex::encode(hash.finalize())));
     }
     Ok(families)

@@ -5,20 +5,20 @@
   "candidate_id": "backup",
   "network": "zcash-regtest",
   "fence": {
-    "chain_epoch_id": 1,
-    "chain_event_sequence": 1,
+    "chain_epoch_id": 3,
+    "chain_event_sequence": 3,
     "visible_tip": {
-      "height": 2,
-      "hash": "3c6ef3723c6ef3723c6ef3723c6ef3723c6ef3723c6ef3723c6ef3723c6ef372"
+      "height": 4098,
+      "hash": "b40a8373b40a8373b40a8373b40a8373b40a8373b40a8373b40a8373b40a8373"
     },
     "settled_tip": {
-      "height": 1,
-      "hash": "9e3779b99e3779b99e3779b99e3779b99e3779b99e3779b99e3779b99e3779b9"
+      "height": 4096,
+      "hash": "779b9000779b9000779b9000779b9000779b9000779b9000779b9000779b9000"
     },
     "sequence_digest": {
       "version": 1,
-      "block_count": 2,
-      "sha256": "fb0d67fe33df9a08d6e8d6494348d480b68cc1a186010e9437ce4d40b2b05246"
+      "block_count": 3,
+      "sha256": "da6a746f8da0f3bcc173620816b9db61531788cadf87ff92ad253786b0a46539"
     },
     "network_upgrade_schedule": {
       "revision": 1,
@@ -30,80 +30,95 @@
     "directory": "canonical.rocksdb",
     "store_identity": "canonical",
     "replay_contract_version": 1,
-    "database_identity_sha256": "575a5cb9a8d083e2ae454cb9625036f9e684ae072561efb5455af26a4e595e97",
+    "database_identity_sha256": "810c21585a0623ce11e831419ca01b31226be1250509403b8de62c6aa5abc02b",
     "construction_manifest_version": 1,
-    "construction_manifest_sha256": "3fdc192667ab747244beb4cd2cad026699c44122b964009111b9bf29ace9106b",
+    "construction_manifest_sha256": "bae328a7bfc6fcba1e32755103b6cd4bb4e5d6bb8ee4552d0de0a336427a7652",
     "cold_admitted": true,
     "build_plan": {
       "activation_fingerprint_version": 1,
       "activation_fingerprint": "91de3cb1f523f579c12c393d2efb29eb4a2cdc7737804e36763aaf41d6d0871d",
-      "raw_blob_retention": "none",
-      "reorg_window_blocks": 100,
-      "history_preceding_checkpoint": null,
+      "raw_blob_retention": "all",
+      "reorg_window_blocks": 2,
+      "history_preceding_checkpoint": {
+        "height": 4095,
+        "hash": "d9641647d9641647d9641647d9641647d9641647d9641647d9641647d9641647"
+      },
       "history_predecessor": {
         "block_id": {
-          "height": 0,
-          "hash": "27e30134d620e9fe61f719938320bab63e7e72c91b5e23025676f90ed8119f02"
+          "height": 4095,
+          "hash": "d9641647d9641647d9641647d9641647d9641647d9641647d9641647d9641647"
         },
-        "block_time_seconds": 1774668400,
-        "sapling_frontier": null,
-        "orchard_frontier": null,
-        "ironwood_frontier": null
+        "block_time_seconds": 1774672495,
+        "sapling_frontier": {
+          "final_root": "3e49b5f954aa9d3545bc6c37744661eea48d7c34e3000d82b7f0010c30f4c2fb",
+          "final_state_bytes": 3,
+          "final_state_sha256": "709e80c88487a2411e1ee4dfb9f22a861492d20c4765150c0c794abd70f8147c"
+        },
+        "orchard_frontier": {
+          "final_root": "ae2935f1dfd8a24aed7c70df7de3a668eb7a49b1319880dde2bbd9031ae5d82f",
+          "final_state_bytes": 3,
+          "final_state_sha256": "709e80c88487a2411e1ee4dfb9f22a861492d20c4765150c0c794abd70f8147c"
+        },
+        "ironwood_frontier": {
+          "final_root": "ae2935f1dfd8a24aed7c70df7de3a668eb7a49b1319880dde2bbd9031ae5d82f",
+          "final_state_bytes": 3,
+          "final_state_sha256": "709e80c88487a2411e1ee4dfb9f22a861492d20c4765150c0c794abd70f8147c"
+        }
       },
       "build_tip": {
-        "height": 2,
-        "hash": "3c6ef3723c6ef3723c6ef3723c6ef3723c6ef3723c6ef3723c6ef3723c6ef372"
+        "height": 4097,
+        "hash": "15d309b915d309b915d309b915d309b915d309b915d309b915d309b915d309b9"
       }
     },
     "first_retained_block": {
-      "height": 1,
-      "hash": "9e3779b99e3779b99e3779b99e3779b99e3779b99e3779b99e3779b99e3779b9"
+      "height": 4096,
+      "hash": "779b9000779b9000779b9000779b9000779b9000779b9000779b9000779b9000"
     },
-    "visible_block_count": 2,
-    "visible_logical_replay_bytes": 640,
+    "visible_block_count": 3,
+    "visible_logical_replay_bytes": 1170,
     "settled_retained_block_count": 1,
     "settled_sequence_digest": {
       "version": 1,
       "block_count": 1,
-      "sha256": "33495787c6832ec3dc61d7792799b20a6ace07b64fb7e8108dda8c9d718f936e"
+      "sha256": "b76b54ed9436ff209b936a90878dbe739406ecf77e968b48713214447877cd63"
     },
-    "settled_logical_replay_bytes": 258
+    "settled_logical_replay_bytes": 259
   },
   "wallet_checkpoint": {
     "directory": "wallet.rocksdb",
     "store_identity": "wallet",
     "cold_admitted": true,
-    "database_identity_sha256": "449d88f611b1a5c1462285d22f7100386e389929714d6326830f24cc176005dd",
-    "chain_epoch_id": 1,
-    "chain_event_sequence": 1,
-    "event_cursor": "010000000000000001",
+    "database_identity_sha256": "776482858c917994f5cabf41b019bb7cc56d5e8b74b288b2540d238b3d248c82",
+    "chain_epoch_id": 3,
+    "chain_event_sequence": 3,
+    "event_cursor": "010000000000000003",
     "visible_tip": {
-      "height": 2,
-      "hash": "3c6ef3723c6ef3723c6ef3723c6ef3723c6ef3723c6ef3723c6ef3723c6ef372"
+      "height": 4098,
+      "hash": "b40a8373b40a8373b40a8373b40a8373b40a8373b40a8373b40a8373b40a8373"
     },
     "settled_tip": {
-      "height": 1,
-      "hash": "9e3779b99e3779b99e3779b99e3779b99e3779b99e3779b99e3779b99e3779b9"
+      "height": 4096,
+      "hash": "779b9000779b9000779b9000779b9000779b9000779b9000779b9000779b9000"
     },
     "source_sequence_digest": {
       "version": 1,
-      "block_count": 2,
-      "sha256": "fb0d67fe33df9a08d6e8d6494348d480b68cc1a186010e9437ce4d40b2b05246"
+      "block_count": 3,
+      "sha256": "da6a746f8da0f3bcc173620816b9db61531788cadf87ff92ad253786b0a46539"
     },
-    "projection_digest": "8f47d09847da1084adfb6053dd88bd7834fe1e937c93b19d19ec59127f044c34",
-    "projection_accumulator_sha256": "25326fc742b57d4556e4961d0df97f7678d296f157f35360ac1b6fd78bee00aa",
+    "projection_digest": "c0bb259be42d78a384758a946d267fe3ca4d2a0c07301a472036ce716e958160",
+    "projection_accumulator_sha256": "870077c7d128d8638b4bcb71ba70e489de646e1f3c3a8838483ff4de76796161",
     "row_counts": {
       "transparent_unspent_output": 1,
       "transparent_unspent_output_by_address": 1,
-      "transparent_spent_output": 0,
-      "transparent_address_transaction": 1,
+      "transparent_spent_output": 1,
+      "transparent_address_transaction": 2,
       "transparent_address_balance": 1,
-      "reorg_undo": 1,
-      "block_hash_by_height": 2
+      "reorg_undo": 2,
+      "block_hash_by_height": 3
     },
     "utxo_count": 1,
-    "total_value_zat": 10,
+    "total_value_zat": 30000,
     "utxo_commitment_scheme": 2,
-    "utxo_commitment_sha256": "a4b5f5c0f24c32a80ffbd0e6df2dbc205b03ba3cffc23d414249d006f3522e49"
+    "utxo_commitment_sha256": "420e80c32d19333970dd552b54497a7898317a2ccc0a7649e08127ddcdf5589b"
   }
 }

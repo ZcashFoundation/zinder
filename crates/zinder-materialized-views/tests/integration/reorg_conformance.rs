@@ -46,8 +46,9 @@ use zinder_materialized_views::{
     bundled_materialized_view_consumer_definitions,
 };
 use zinder_store::{
-    CanonicalReorgPolicy, ChainEpochCommitted, ChainEvent, ChainRangeReverted,
-    RocksDbResourceBudget,
+    CanonicalReorgPolicy, ChainEpochCommitted, ChainEvent, ChainEventCursorAnchor,
+    ChainEventLocator, ChainEventStreamFamily, ChainRangeReverted, RocksDbResourceBudget,
+    StreamCursorTokenV1,
 };
 
 type TestResult<T = ()> = Result<T, Box<dyn Error + Send + Sync>>;
@@ -60,6 +61,7 @@ const FIRST_BLOCK_TIME: i64 = 1_700_006_400;
 const BLOCK_SPACING_SECONDS: i64 = 28_800;
 const BRANCH_TIME_SHIFT_SECONDS: i64 = 30_000;
 const RANKING_GENERATION: u64 = 1;
+const FIXTURE_CURSOR_KEY: [u8; 32] = [42; 32];
 /// Blocks the fixture's settled tip trails its visible tip by.
 ///
 /// No chain shape replaces more blocks than this, so every fixture reorg
@@ -648,11 +650,10 @@ impl BlockFixture {
             transactions.push(transaction);
         }
         if self.height.value() % 2 == 1 {
-            let transaction = self.shielded_only(u32::try_from(transactions.len()).unwrap_or(0));
-            balances.insert(
-                transaction.location.transaction_id,
-                TransactionIntrinsicValueBalances::new(0, 0, 1_500, 0),
-            );
+            let migration = TransactionIntrinsicValueBalances::new(0, 0, 51_500, -50_000);
+            let transaction =
+                self.ironwood_migration(u32::try_from(transactions.len()).unwrap_or(0), migration);
+            balances.insert(transaction.location.transaction_id, migration);
             transactions.push(transaction);
         }
         for transaction in &transactions {
@@ -780,18 +781,29 @@ impl BlockFixture {
         (transaction, i64::try_from(shielded_zat).unwrap_or(i64::MAX))
     }
 
-    fn shielded_only(&self, index: u32) -> TransactionFactsArtifact {
-        self.transaction(
+    fn ironwood_migration(
+        &self,
+        index: u32,
+        migration: TransactionIntrinsicValueBalances,
+    ) -> TransactionFactsArtifact {
+        let mut transaction = self.transaction(
             index,
             TransactionKind {
                 privacy_shape: PrivacyShape::ShieldedOnly,
                 is_coinbase: false,
                 counts: TransactionComponentCounts {
                     orchard_action_count: 2,
+                    ironwood_action_count: 1,
                     ..TransactionComponentCounts::EMPTY
                 },
             },
-        )
+        );
+        let facts = &mut transaction.public_facts;
+        facts.version = TransactionVersion::V6;
+        facts.orchard_value_balance_zat = Some(migration.orchard_zat);
+        facts.ironwood_value_balance_zat = Some(migration.ironwood_zat);
+        facts.orchard_anchor = Some([0x16; 32]);
+        transaction
     }
 
     fn spend_fact(
@@ -1019,7 +1031,16 @@ impl ReplayStore {
         }
         let event_sequence = self.next_event_sequence.get();
         self.next_event_sequence.set(event_sequence + 1);
-        let cursor = event_sequence.to_be_bytes();
+        let cursor = StreamCursorTokenV1::chain_event(
+            chain_epoch.network,
+            ChainEventStreamFamily::Visible,
+            event_sequence,
+            &ChainEventLocator::new(vec![ChainEventCursorAnchor {
+                height: chain_epoch.visible_tip_height,
+                hash: chain_epoch.visible_tip_hash,
+            }])?,
+            FIXTURE_CURSOR_KEY,
+        )?;
         let (mut block_consumers, mut event_consumers) = self.registry_consumers()?;
         let mut block_refs: Vec<&mut dyn BlockKeyedConsumer> = Vec::new();
         for consumer in &mut block_consumers {
@@ -1037,7 +1058,7 @@ impl ReplayStore {
             ChainEventDispatchInputs {
                 chain_epoch,
                 chain_event: event,
-                chain_cursor: &cursor,
+                chain_cursor: cursor.as_bytes(),
                 event_sequence,
                 settled_tip_height: chain_epoch.settled_tip_height,
             },
@@ -1211,17 +1232,68 @@ const fn range(start: u32, end: u32) -> BlockHeightRange {
     BlockHeightRange::inclusive(BlockHeight::new(start), BlockHeight::new(end))
 }
 
+fn golden_views() -> TestResult<ReplayStore> {
+    use zinder_materialized_views::{
+        BlockProductionTimeBackfillCoverage, BlockProductionTimeConsumer,
+        CommitmentRootBackfillCoverage, CommitmentRootSearchConsumer, MempoolConsumerEvent,
+        MempoolConsumerEventVariant, MempoolEventCountsConsumer, ValuePoolBalanceBackfillCoverage,
+        ValuePoolBalanceHistoryConsumer,
+    };
+
+    let prefix = Chain::build(1, PREFIX_BRANCH, &Chain::default());
+    let replaced = Chain::build(2, REPLACED_BRANCH, &prefix);
+    let replacement = Chain::build(2, REPLACEMENT_BRANCH, &prefix);
+    let replay = ReplayStore::open(FIXTURE_REORG_WINDOW_BLOCKS, UndoRows::Pruned)?;
+    replay.commit_in_chunks(&replaced, 1)?;
+    replay.reorg(2, &replaced, &replacement)?;
+
+    let settled = prefix.block(1)?;
+    let blocks = std::slice::from_ref(settled.as_ref());
+    let height = settled.height;
+    let time = settled.block_time_unix_seconds;
+    BlockProductionTimeConsumer::new().write_backfill_batch(
+        &replay.store,
+        blocks,
+        BlockProductionTimeBackfillCoverage::new(height, height, time, time),
+    )?;
+    CommitmentRootSearchConsumer::new().write_backfill_batch(
+        &replay.store,
+        blocks,
+        CommitmentRootBackfillCoverage::new(height, height),
+    )?;
+    ValuePoolBalanceHistoryConsumer::new().write_backfill_batch(
+        &replay.store,
+        blocks,
+        ValuePoolBalanceBackfillCoverage::new(height, height),
+    )?;
+    let transaction_id = [4; 32];
+    let event = MempoolConsumerEvent::new(
+        1,
+        1_700_006_400_000,
+        MempoolConsumerEventVariant::Invalidated {
+            transaction_id: &transaction_id,
+        },
+    );
+    let cursor = StreamCursorTokenV1::mempool_event(
+        Network::ZcashRegtest,
+        event.event_sequence,
+        TransactionId::from_bytes(transaction_id),
+        FIXTURE_CURSOR_KEY,
+    )?;
+    replay.store.write_mempool_event(
+        &mut MempoolEventCountsConsumer::new(),
+        &event,
+        cursor.as_bytes(),
+    )?;
+    Ok(replay)
+}
+
 #[test]
 fn golden_format_view_container() -> eyre::Result<()> {
     use zinder_materialized_views::MATERIALIZED_VIEW_STORE_FORMAT_VERSION;
     use zinder_testkit::formats;
 
-    let chain = Chain::build(2, PREFIX_BRANCH, &Chain::default());
-    let rebuilt = ReplayStore::open(FIXTURE_REORG_WINDOW_BLOCKS, UndoRows::Pruned)
-        .map_err(|error| eyre::eyre!("{error}"))?;
-    rebuilt
-        .commit_in_chunks(&chain, 1)
-        .map_err(|error| eyre::eyre!("{error}"))?;
+    let rebuilt = golden_views().map_err(|error| eyre::eyre!("{error}"))?;
     let root = TempDir::new()?;
     let fresh = root.path().join("fresh");
     rebuilt.store.create_checkpoint(&fresh)?;

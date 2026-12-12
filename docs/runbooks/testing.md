@@ -128,6 +128,14 @@ settled snapshot boundary. The canonical test runs a test-only no-op step
 into a sibling generation and compares the sequence digest, row counts,
 and ordered key and value digests for every family with a fresh build.
 The rebuild uses the fixture's cursor key and the step's target header.
+RocksDB embeds the hostname in staged SST files. The canonical and edge
+snapshot tests verify the original construction manifest digest, then
+use the fixture's physical SST lengths for the byte comparison.
+
+Every column family in the canonical, wallet, and view fixtures must
+contain a row. An empty family cannot detect changes to its key or value
+encoding. When you add a family, extend the Regtest fixture to exercise
+its writer. Use the store's encoder for rows that a short chain cannot produce.
 
 The `ci-postgres` profile applies the embedded migrations in an empty schema,
 checks the ledger, and compares `pg_dump --schema-only` with the golden SQL.
