@@ -115,7 +115,7 @@ pub use wallet_serving_pair::{
 };
 pub use wallet_serving_pair_publisher::{
     WalletServingConvergence, WalletServingPairConfig, WalletServingPairError,
-    WalletServingPairPublisher, WalletServingPairTeardownError, WalletServingReadiness,
+    WalletServingPairPublisher, WalletServingPairPublisherError, WalletServingReadiness,
     spawn_wallet_ingest_control_readiness_probe,
 };
 pub use wallet_serving_query::WalletServingQuery;

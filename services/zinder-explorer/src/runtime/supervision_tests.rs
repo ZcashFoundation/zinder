@@ -43,16 +43,29 @@ async fn an_early_exit_or_panic_names_the_task_and_drains_before_exit_one() -> R
             cause_at_drain = Some(readiness.report().cause);
             Ok(())
         };
-        let until_stop = tokio::spawn(runtime.stopping().cancelled_owned());
+        let until_stop = runtime.stopping().cancelled_owned();
         let tasks = if panics {
             #[allow(
                 clippy::panic,
                 reason = "inject a probe panic to exercise its JoinError"
             )]
             let probe = tokio::spawn(async { panic!("injected probe failure") });
-            supervised_tasks(None, Some(probe), Some(until_stop), None)
+            supervised_tasks(
+                None,
+                Some(probe),
+                Some(tokio::spawn(async move {
+                    until_stop.await;
+                    Ok(())
+                })),
+                None,
+            )
         } else {
-            supervised_tasks(None, Some(until_stop), Some(tokio::spawn(async {})), None)
+            supervised_tasks(
+                None,
+                Some(tokio::spawn(until_stop)),
+                Some(tokio::spawn(async { Ok(()) })),
+                None,
+            )
         };
         let error = timeout(
             PROBE_WAIT_LIMIT,

@@ -53,6 +53,11 @@ cutover. Stop writers and readers before applying a change.
 | `abort` | Report that there is no staged generation. Disconnecting before commit rolls back the transaction. |
 | `prune` | Leave the ledger intact. PostgreSQL keeps no local rollback generation. |
 
+If the store fails admission, `zinder migrate status --json` writes one
+object with `status` set to `refused`, a null `schema_version`, and a `reason`
+such as `REBUILD_REQUIRED`. It still exits nonzero. Capture stdout separately
+from the diagnostic on stderr.
+
 Set `storage.engine = "postgres"` and supply the schema owner's
 `storage.postgres.migrate_url` only to this command.
 [Deploying PostgreSQL](../runbooks/deploying.md#stateless-readers-on-postgresql)

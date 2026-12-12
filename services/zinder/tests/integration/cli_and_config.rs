@@ -4,7 +4,7 @@ use std::{path::Path, process::Command};
 
 use tempfile::TempDir;
 
-fn zinder_command(args: &[&str]) -> Command {
+pub(super) fn zinder_command(args: &[&str]) -> Command {
     let mut cmd = Command::new(zinder_testkit::bin_exe!("zinder"));
     cmd.args(args);
     for (env_name, _) in std::env::vars_os() {
@@ -1245,7 +1245,7 @@ fn combined_explorer_preset_rejects_query_mtls_with_explicit_upstreams() -> eyre
     Ok(())
 }
 
-fn postgres_test_base_env() -> Vec<(String, String)> {
+pub(super) fn postgres_test_base_env() -> Vec<(String, String)> {
     vec![
         (
             "ZINDER_NETWORK__NAME".to_owned(),
@@ -1402,7 +1402,17 @@ fn postgres_engine_rejects_combined_serve_and_wallet_preset() {
 #[test]
 fn postgres_migration_credentials_are_isolated_from_runtime_roles() -> eyre::Result<()> {
     let owner = "postgres://owner:owner-secret@localhost/example";
-    for args in [&["index"][..], &["serve", "--readers-only"]] {
+    for args in [
+        &["index"][..],
+        &["serve", "--readers-only"],
+        &["run", "ingest", "--print-config"],
+        &["run", "compat-lightwalletd", "--print-config"],
+        &["run", "explorer", "--print-config"],
+        &["run", "query", "--print-config"],
+        &["run", "compat-cipherscan", "--print-config"],
+        &["run", "materializer", "--print-config"],
+        &["run", "projector", "--print-config"],
+    ] {
         let output = zinder_command(args)
             .envs(postgres_test_base_env())
             .env("ZINDER_STORAGE__POSTGRES__MIGRATE_URL", owner)
@@ -1447,5 +1457,30 @@ fn migrate_leaves_a_fresh_rocksdb_directory_to_the_writer() -> eyre::Result<()> 
         }
     }
     assert!(std::fs::read_dir(dir.path())?.next().is_none());
+    Ok(())
+}
+
+#[test]
+fn migrate_status_reports_rocksdb_admission_refusals_as_json() -> eyre::Result<()> {
+    let dir = TempDir::new()?;
+    let path = zinder_runtime::derive_canonical_path(dir.path());
+    let store = zinder_store::open_bounded_rocksdb(
+        zinder_store::RocksDbOpenRole::Primary { path: &path },
+        zinder_store::RocksDbResourceBudget::for_local_tests(),
+        |_, _| Vec::new(),
+    )?;
+    store.db.put(b"store_control", b"legacy")?;
+    drop(store);
+    let output = zinder_command(&["migrate", "status", "--json", "--data-dir"])
+        .arg(dir.path())
+        .output()?;
+    assert!(!output.status.success());
+    assert!(String::from_utf8(output.stderr)?.contains("REBUILD_REQUIRED"));
+    let status: serde_json::Value = serde_json::from_slice(&output.stdout)?;
+    assert_eq!(status["engine"], "rocksdb");
+    assert_eq!(status["status"], "refused");
+    assert_eq!(status["reason"], "REBUILD_REQUIRED");
+    assert!(status["schema_version"].is_null());
+    assert_eq!(status["target_version"], 1);
     Ok(())
 }

@@ -446,8 +446,7 @@ fn report_store_probe(
     ops: Option<&SharedOpsState>,
     probe: Result<bool, SupervisorError>,
 ) -> Result<bool, SupervisorError> {
-    let Some(ops) = ops else { return probe };
-    match probe {
+    match &probe {
         Err(
             SupervisorError::CanonicalStoreProbe(CanonicalStoreError::Header(refusal))
             | SupervisorError::WalletStoreProbe(RocksDbWalletError::Header(refusal))
@@ -455,15 +454,21 @@ fn report_store_probe(
                 refusal,
             )),
         ) => {
-            ops.set_store_refusal(Some(refusal));
-            Ok(false)
+            if let Some(ops) = ops {
+                ops.set_store_refusal(Some(*refusal));
+            }
+            if refusal.is_retryable() {
+                return Ok(false);
+            }
         }
-        Ok(ready) => {
-            ops.set_store_refusal(None);
-            Ok(ready)
+        Ok(_) => {
+            if let Some(ops) = ops {
+                ops.set_store_refusal(None);
+            }
         }
-        Err(error) => Err(error),
+        Err(_) => {}
     }
+    probe
 }
 
 async fn wait_for_postgres_store_ready(
@@ -498,12 +503,12 @@ async fn wait_for_postgres_probe(
         };
         let admitted = match probe {
             Ok(ready) => Ok(ready || !require_ready),
-            Err(
-                error @ (zinder_postgres::PostgresStoreError::Config { .. }
-                | zinder_postgres::PostgresStoreError::Tls { .. }
-                | zinder_postgres::PostgresStoreError::Header(_)
-                | zinder_postgres::PostgresStoreError::AdmissionRefused { .. }),
-            ) => Err(SupervisorError::PostgresStoreProbe(error)),
+            Err(error)
+                if error.is_fatal_for_reader()
+                    || matches!(error, zinder_postgres::PostgresStoreError::Header(_)) =>
+            {
+                Err(SupervisorError::PostgresStoreProbe(error))
+            }
             Err(error) => {
                 tracing::debug!(
                     target: "zinder::supervisor",
@@ -624,7 +629,7 @@ async fn wait_for_gate(
 ) -> Result<(), SupervisorError> {
     while !cancel.is_cancelled() {
         poll_children_and_publish(managed, shared_ops).await?;
-        if gate_satisfied(gate).await? {
+        if report_store_probe(Some(shared_ops), gate_satisfied(gate).await)? {
             return Ok(());
         }
         tokio::select! {
@@ -654,17 +659,23 @@ async fn gate_satisfied(gate: &StartupGate) -> Result<bool, SupervisorError> {
                 RocksDbWalletSecondary::primary_is_ready(&wallet_path, network)
             })
             .await?;
-            // The projector can compact away or discard the files a probe
-            // reads, and it refuses a store it cannot use itself, so a store
-            // the probe cannot read is not ready yet.
-            Ok(probe.unwrap_or_else(|error| {
-                tracing::debug!(
-                    target: "zinder::supervisor",
-                    error = %error,
-                    "wallet store readiness probe failed; retrying"
-                );
-                false
-            }))
+            match probe {
+                Ok(ready) => Ok(ready),
+                // The projector is replacing the old wallet and has yet to publish its sibling.
+                Err(RocksDbWalletError::Header(
+                    zinder_store::StoreAdmissionError::RebuildRequired,
+                )) => Ok(false),
+                Err(error @ RocksDbWalletError::Header(_)) => Err(error.into()),
+                Err(error) => {
+                    // The projector can compact away or discard files during the probe.
+                    tracing::debug!(
+                        target: "zinder::supervisor",
+                        error = %error,
+                        "wallet store readiness probe failed; retrying"
+                    );
+                    Ok(false)
+                }
+            }
         }
         StartupGate::TcpEndpoint { addr } => Ok(TcpStream::connect(*addr).await.is_ok()),
     }
@@ -912,6 +923,60 @@ mod tests {
     use axum::http::StatusCode;
 
     use super::*;
+
+    #[test]
+    fn startup_probe_policy_is_independent_of_the_backend_and_ops_listener() {
+        use zinder_store::StoreAdmissionError;
+        for refusal in [
+            StoreAdmissionError::MigrationInProgress,
+            StoreAdmissionError::RebuildRequired,
+            StoreAdmissionError::StoreNewerThanBinary,
+            StoreAdmissionError::MigrationRequired,
+        ] {
+            for error in [
+                SupervisorError::CanonicalStoreProbe(CanonicalStoreError::Header(refusal)),
+                SupervisorError::WalletStoreProbe(RocksDbWalletError::Header(refusal)),
+                SupervisorError::PostgresStoreProbe(zinder_postgres::PostgresStoreError::Header(
+                    refusal,
+                )),
+            ] {
+                let probe = report_store_probe(None, Err(error));
+                if refusal.is_retryable() {
+                    assert!(matches!(probe, Ok(false)));
+                } else {
+                    assert!(
+                        probe.is_err_and(|error| error.to_string().contains(&refusal.to_string()))
+                    );
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn canonical_startup_gate_waits_for_a_pending_generation() -> eyre::Result<()> {
+        let sandbox = TempDir::new()?;
+        let root = sandbox.path().join("canonical");
+        std::fs::create_dir(&root)?;
+        std::fs::write(root.join("CURRENT"), "MANIFEST-000001\n")?;
+        let pointer = sandbox.path().join("canonical.active");
+        std::fs::write(
+            &pointer,
+            r#"{"current":0,"retained":[],"migration":{"target":1,"version":2,"phase":"prepare"}}"#,
+        )?;
+        let control = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let gate = StartupGate::CanonicalPrimaryAndControl {
+            canonical_path: root,
+            control_addr: control.local_addr()?,
+        };
+        let shared = shared_ops(&[]);
+        let cancel = CancellationToken::new();
+        let waiting = wait_for_gate(&mut [], &gate, &shared, &cancel);
+        tokio::pin!(waiting);
+        assert!(futures_util::poll!(&mut waiting).is_pending());
+        std::fs::remove_file(pointer)?;
+        tokio::time::timeout(Duration::from_secs(5), waiting).await??;
+        Ok(())
+    }
 
     #[tokio::test]
     async fn readers_retry_transient_canonical_probe_errors_within_budget() {
@@ -1314,6 +1379,46 @@ mod tests {
         std::fs::rename(wallet_path, sandbox.path().join("building-wallet"))?;
         std::fs::rename(&ready_path, wallet_path)?;
         assert!(gate_satisfied(&gate).await?);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn wallet_gate_waits_for_a_rebuild_and_preserves_other_header_refusals()
+    -> eyre::Result<()> {
+        use zinder_store::{MIGRATION_JOURNAL_KEY, StoreAdmissionError};
+        let sandbox = TempDir::new()?;
+        let plan = wallet_serve_plan(sandbox.path())?;
+        let path = planned_wallet_path(&plan)?;
+        let gate = startup_gate_after(ServiceRole::Projector, &plan);
+        let store = zinder_store::open_bounded_rocksdb(
+            zinder_store::RocksDbOpenRole::Primary { path },
+            zinder_store::RocksDbResourceBudget::for_local_tests(),
+            |_, _| Vec::new(),
+        )?;
+        store.db.put(b"control", b"legacy")?;
+        assert!(!gate_satisfied(&gate).await?);
+        store.db.put(MIGRATION_JOURNAL_KEY, b"")?;
+        assert!(matches!(
+            gate_satisfied(&gate).await,
+            Err(SupervisorError::WalletStoreProbe(
+                RocksDbWalletError::Header(StoreAdmissionError::MigrationInProgress)
+            ))
+        ));
+        store.db.delete(MIGRATION_JOURNAL_KEY)?;
+        let mut batch = rust_rocksdb::WriteBatch::default();
+        zinder_store::StoreHeader {
+            identity: zinder_wallet_projection::WALLET_PROJECTION_STORE_IDENTITY,
+            schema_version: 2,
+            compat_floor: 2,
+        }
+        .initialize(&mut batch);
+        store.db.write(&batch)?;
+        assert!(matches!(
+            gate_satisfied(&gate).await,
+            Err(SupervisorError::WalletStoreProbe(
+                RocksDbWalletError::Header(StoreAdmissionError::StoreNewerThanBinary)
+            ))
+        ));
         Ok(())
     }
 

@@ -240,11 +240,16 @@ const BASELINE: &str = include_str!("../migrations/0001_canonical.sql");
 /// Applies the embedded baseline and grants in the same transaction as its ledger entry.
 /// An existing store must already have a valid ledger. No 0.x schema is modified.
 pub async fn apply_migrations(config: PostgresPoolConfig) -> Result<(), PostgresStoreError> {
+    apply_baseline(config, BASELINE).await
+}
+
+async fn apply_baseline(config: PostgresPoolConfig, sql: &str) -> Result<(), PostgresStoreError> {
     let pool = PostgresClientPool::new_async(config).await?;
     let schema = pool.schema_name().to_owned();
+    let ddl = sql.replace("@schema@", &schema);
     pool.with_write_transaction("applying canonical migrations", move |txn| {
         Box::pin(async move {
-            // Role creation is shared across schemas in this database.
+            // This lock serializes schema changes within one database. Roles span databases.
             txn.batch_execute("SELECT pg_advisory_xact_lock(917661204, 1)")
                 .await
                 .map_err(|err| PostgresStoreError::sql("locking canonical migrations", &err))?;
@@ -264,7 +269,7 @@ pub async fn apply_migrations(config: PostgresPoolConfig) -> Result<(), Postgres
                             PostgresStoreError::sql("creating canonical schema", &err)
                         })?;
                 }
-                txn.batch_execute(&BASELINE.replace("@schema@", &schema))
+                txn.batch_execute(&ddl)
                     .await
                     .map_err(|err| PostgresStoreError::sql("applying canonical baseline", &err))?;
                 txn.execute(
@@ -295,25 +300,39 @@ pub async fn migration_status(
     })
 }
 
-/// Refuses runtime credentials that can create objects, including inherited privileges.
+/// Refuses runtime credentials with object creation or ownership rights.
+///
+/// A startup role can be reset. Check the login, the current role, and every
+/// role the login can assume, including memberships without inherited privileges.
 pub async fn check_runtime_role(config: PostgresPoolConfig) -> Result<(), PostgresStoreError> {
     let pool = PostgresClientPool::new_async(config).await?;
     let row = pool
         .query_typed_opt(
             "checking runtime privileges",
-            "SELECT rolcreatedb OR rolcreaterole OR rolsuper
-             OR has_database_privilege(current_database(), 'CREATE,TEMP')
-             OR EXISTS (SELECT FROM pg_namespace WHERE has_schema_privilege(oid, 'CREATE'))
-         FROM pg_roles WHERE rolname = current_user",
-            &[],
+            "SELECT EXISTS (
+                 SELECT FROM pg_roles r
+                 WHERE (r.rolname IN (session_user, current_user)
+                        OR pg_has_role(session_user, r.oid, 'SET'))
+                   AND (r.rolcreatedb OR r.rolcreaterole OR r.rolsuper
+                        OR has_database_privilege(r.oid, current_database(), 'CREATE,TEMP')
+                        OR EXISTS (SELECT FROM pg_namespace n
+                                   WHERE has_schema_privilege(r.oid, n.oid, 'CREATE'))
+                        OR EXISTS (SELECT FROM pg_namespace n
+                                   WHERE n.oid = to_regnamespace($1)
+                                     AND pg_has_role(r.oid, n.nspowner, 'MEMBER'))
+                        OR EXISTS (SELECT FROM pg_class c
+                                   WHERE c.relnamespace = to_regnamespace($1)
+                                     AND pg_has_role(r.oid, c.relowner, 'MEMBER')))
+             )",
+            &[(&pool.schema_name(), Type::TEXT)],
         )
         .await?;
     if row.is_none_or(|row| row.get::<_, bool>(0)) {
         return Err(PostgresStoreError::admission(
-            "runtime role can create objects: remove CREATE, TEMP, and role administration privileges, and use the schema owner only for zinder migrate",
+            "runtime role can create objects or assume ownership rights. Remove CREATE, TEMP, role administration, and membership in schema or relation owner roles",
         ));
     }
-    require_schema(&pool).await.map(|_| ())
+    Ok(())
 }
 
 /// Returns whether the migrated schema has a canonical header.
@@ -324,5 +343,66 @@ pub(crate) async fn require_schema(pool: &PostgresClientPool) -> Result<bool, Po
         )),
         HeaderProbe::EmptyTables => Ok(false),
         HeaderProbe::Admitted(_) => Ok(true),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use zinder_testkit::postgres::with_runtime_database;
+
+    use super::*;
+
+    async fn blocked_by(client: &tokio_postgres::Client, pid: i32) -> eyre::Result<i32> {
+        Ok(tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Some(row) = client
+                    .query_opt(
+                        "SELECT pid FROM pg_locks WHERE NOT granted AND $1 = ANY(pg_blocking_pids(pid)) LIMIT 1",
+                        &[&pid],
+                    ).await? {
+                    return Ok::<i32, tokio_postgres::Error>(row.get(0));
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }).await??)
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a disposable PostgreSQL database"]
+    async fn concurrent_first_migrations_share_cluster_roles() -> eyre::Result<()> {
+        with_runtime_database(async |first| {
+            let sql = BASELINE
+                .replace("zinder_reader", &first.fresh_role_name())
+                .replace("zinder_writer", &first.fresh_role_name());
+            with_runtime_database(async |second| {
+                let left = PostgresPoolConfig::new(first.url.as_str().to_owned().into(), "canonical");
+                let right = PostgresPoolConfig::new(second.url.as_str().to_owned().into(), "canonical");
+                // Hold the first transaction after CREATE ROLE until the other database
+                // has attempted to insert the same role into the shared catalog.
+                let paused = format!("{sql}\nSELECT pg_advisory_xact_lock(917661204, 2);");
+                let pid: i32 = first.admin.query_one(
+                    "SELECT pg_backend_pid(), pg_advisory_lock(917661204, 2)", &[]
+                ).await?.get(0);
+                let first_apply = apply_baseline(left.clone(), &paused);
+                tokio::pin!(first_apply);
+                let blocking_pid = tokio::select! {
+                    result = &mut first_apply => eyre::bail!("first migration ended early: {result:?}"),
+                    waiting = blocked_by(&first.admin, pid) => waiting?,
+                };
+                let second_apply = apply_baseline(right.clone(), &sql);
+                tokio::pin!(second_apply);
+                tokio::select! {
+                    result = &mut second_apply => eyre::bail!("second migration ended early: {result:?}"),
+                    waiting = blocked_by(&first.admin, blocking_pid) => { waiting?; }
+                }
+                first.admin.batch_execute("SELECT pg_advisory_unlock(917661204, 2)").await?;
+                tokio::try_join!(first_apply, second_apply)?;
+                assert_eq!(migration_status(left).await?, Some(1));
+                assert_eq!(migration_status(right).await?, Some(1));
+                Ok(())
+            }).await
+        }).await
     }
 }
