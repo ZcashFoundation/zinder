@@ -37,9 +37,9 @@ use super::{
 #[derive(Debug, Subcommand)]
 pub enum SnapshotCommand {
     /// Create a publisher-signed bundle from a settled canonical store.
-    ExportEdgeSnapshot(ExportArgs),
-    /// Verify a snapshot against a publisher key and the configured validator.
-    BootstrapFromSnapshot(BootstrapArgs),
+    Export(ExportArgs),
+    /// Verify a signed snapshot against the configured validator and initialize a canonical store.
+    Import(BootstrapArgs),
 }
 
 /// CLI arguments for exporting a signed canonical edge snapshot.
@@ -140,7 +140,7 @@ pub async fn run(
         resource_budget: runtime.canonical_rocksdb_budget,
     };
     match command {
-        SnapshotCommand::ExportEdgeSnapshot(args) => {
+        SnapshotCommand::Export(args) => {
             let mut store = RocksDbCanonicalStore::open_ready(
                 &runtime.storage_path,
                 &activations,
@@ -150,7 +150,7 @@ pub async fn run(
             )?;
             export_edge_snapshot(&mut store, &args.output_dir, &args.signing_key)?;
         }
-        SnapshotCommand::BootstrapFromSnapshot(args) => {
+        SnapshotCommand::Import(args) => {
             bootstrap(
                 &args,
                 &runtime.storage_path,

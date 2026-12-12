@@ -229,7 +229,7 @@ impl SharedOpsState {
 
     fn public_status(&self) -> OpsStatus {
         let guard = self.inner.read();
-        let served_chain = [ServiceRole::Query, ServiceRole::CompatLightwalletd]
+        let served_chain = [ServiceRole::Query, ServiceRole::Lightwalletd]
             .iter()
             .find_map(|role| {
                 guard
@@ -821,9 +821,9 @@ mod tests {
                 materializer,
                 ready(ServiceRole::Projector),
                 ready(ServiceRole::Query),
-                ready(ServiceRole::CompatLightwalletd),
+                ready(ServiceRole::Lightwalletd),
                 ready(ServiceRole::Explorer),
-                ready(ServiceRole::CompatCipherscan),
+                ready(ServiceRole::Cipherscan),
             ],
         );
         shared.set_stage(StartupStage::Ready);
@@ -842,7 +842,7 @@ mod tests {
             "wallet.read.address_txids_v1".to_owned(),
         ];
 
-        let mut compat = RoleOpsSnapshot::starting(ServiceRole::CompatLightwalletd, true, None);
+        let mut compat = RoleOpsSnapshot::starting(ServiceRole::Lightwalletd, true, None);
         compat.ready = true;
         compat.current_height = Some(148);
         compat.target_height = Some(150);

@@ -36,8 +36,8 @@ fn subcommand_help_and_version_succeed() -> eyre::Result<()> {
         &["config", "--help"],
         &["healthcheck", "--help"],
         &["dev", "darkside", "--help"],
-        &["snapshot", "export-edge-snapshot", "--help"],
-        &["snapshot", "bootstrap-from-snapshot", "--help"],
+        &["snapshot", "export", "--help"],
+        &["snapshot", "import", "--help"],
         &["backup", "create", "--help"],
     ] {
         let output = zinder_command(args).output()?;
@@ -58,15 +58,20 @@ fn run_subcommand_accepts_every_role() -> eyre::Result<()> {
         "projector",
         "materializer",
         "query",
-        "compat-lightwalletd",
+        "lightwalletd",
         "explorer",
-        "compat-cipherscan",
+        "cipherscan",
     ] {
-        let output = zinder_command(&["run", role, "--help"]).output()?;
+        let output = zinder_command(&["run", role, "--", "--help"]).output()?;
         assert!(
             output.status.success(),
-            "`zinder run {role} --help` failed: {}",
+            "`zinder run {role} -- --help` failed: {}",
             String::from_utf8_lossy(&output.stderr)
+        );
+        let help = String::from_utf8(output.stdout)?;
+        assert!(
+            help.contains(&format!("Usage: zinder run {role}")),
+            "{help}"
         );
     }
     Ok(())
@@ -84,9 +89,9 @@ fn role_startup_distinguishes_config_sources_from_observability_settings() -> ey
         "projector",
         "materializer",
         "query",
-        "compat-lightwalletd",
+        "lightwalletd",
         "explorer",
-        "compat-cipherscan",
+        "cipherscan",
     ] {
         let output = zinder_command(&["run", role, "--config", missing_path]).output()?;
         assert!(!output.status.success(), "{role}");
@@ -898,7 +903,7 @@ fn reader_launch_specs_strip_primary_and_fallback_indexer_tls_and_endpoint() -> 
 
     for role in [
         ServiceRole::Query,
-        ServiceRole::CompatLightwalletd,
+        ServiceRole::Lightwalletd,
         ServiceRole::Explorer,
     ] {
         let reader = plan
@@ -1321,7 +1326,7 @@ fn postgres_engine_presets_scrub_writer_secrets() -> eyre::Result<()> {
         "8000".to_owned(),
     ));
     for (preset, expected_role) in [
-        (Preset::LightWallet, ServiceRole::CompatLightwalletd),
+        (Preset::LightWallet, ServiceRole::Lightwalletd),
         (Preset::Explorer, ServiceRole::Explorer),
     ] {
         let serve_scope = ConfigScope::serve(ConfigScopeArgs {

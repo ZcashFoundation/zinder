@@ -12,7 +12,7 @@ const HEALTHCHECK_ROLES: &[&str] = &[
     "projector",
     "materializer",
     "query",
-    "compat-lightwalletd",
+    "lightwalletd",
     "explorer",
 ];
 
@@ -53,7 +53,7 @@ const RELEASE_CONFIG_CASES: &[RoleReleaseConfigCase] = &[
         ],
     },
     RoleReleaseConfigCase {
-        role: "compat-lightwalletd",
+        role: "lightwalletd",
         listeners: &[("ops", "[::]:9107"), ("compat", "[::]:9067")],
         required_env: &[
             ("ZINDER_NETWORK__NAME", "zcash-regtest"),
@@ -75,7 +75,7 @@ const RELEASE_CONFIG_CASES: &[RoleReleaseConfigCase] = &[
         required_env: &[("ZINDER_NETWORK__NAME", "zcash-regtest")],
     },
     RoleReleaseConfigCase {
-        role: "compat-cipherscan",
+        role: "cipherscan",
         listeners: &[("ops", "[::]:9108"), ("cipherscan", "[::]:9070")],
         required_env: &[("ZINDER_NETWORK__NAME", "zcash-regtest")],
     },

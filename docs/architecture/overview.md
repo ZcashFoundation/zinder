@@ -23,7 +23,7 @@ Operators run the unified `zinder` binary (`services/zinder`):
 
 - `zinder serve [--preset <light-wallet|wallet|explorer>]`: supervises the selected role processes in one container or host process, exposing T=0 `/healthz`, `/readyz`, and aggregated `/metrics` on `:9108`. Adding `--readers-only` runs only serving readers against an existing writer.
 - `zinder index [--preset <light-wallet|wallet|explorer>]`: runs the canonical writer (and the projector for `wallet` and `explorer`, plus the materializer for `explorer`) cleanly separated from reader processes, as in the two-container [Docker Compose deployment](../../deploy/docker-compose.yml).
-- `zinder run <role>`: invokes an individual role process directly (`ingest`, `projector`, `materializer`, `query`, `compat-lightwalletd`, `explorer`, or `compat-cipherscan`).
+- `zinder run <role>`: invokes an individual role process directly (`ingest`, `projector`, `materializer`, `query`, `lightwalletd`, `explorer`, or `cipherscan`).
 - `zinder snapshot` and `zinder backup`: export and restore edge snapshots and private backups ([Backups and edge snapshots](../runbooks/private-backups.md)).
 - `zinder config <print|validate>`: prints or validates the effective configuration across the active roles.
 - `zinder healthcheck`: probes the `/healthz` or `/readyz` endpoint for container health checks ([Container healthcheck](../reference/readiness.md#container-healthcheck)).

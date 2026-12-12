@@ -554,9 +554,9 @@ fn startup_gate_after(role: ServiceRole, plan: &SupervisionPlan) -> StartupGate 
         }
         // Nothing waits for the materializer: the Explorer attaches its views
         // once they exist.
-        ServiceRole::Materializer
-        | ServiceRole::CompatLightwalletd
-        | ServiceRole::CompatCipherscan => StartupGate::None,
+        ServiceRole::Materializer | ServiceRole::Lightwalletd | ServiceRole::Cipherscan => {
+            StartupGate::None
+        }
     }
 }
 
@@ -737,7 +737,7 @@ async fn poll_children_and_publish(
 async fn refresh_child_snapshot(entry: &mut ManagedChild) {
     let serves_wallet_chain = matches!(
         entry.spec.role,
-        ServiceRole::Query | ServiceRole::CompatLightwalletd
+        ServiceRole::Query | ServiceRole::Lightwalletd
     );
     let (readyz, served_chain) = tokio::join!(fetch_child_readyz(entry.ops_addr), async {
         if serves_wallet_chain {
@@ -1120,9 +1120,9 @@ mod tests {
             ServiceRole::Ingest,
             ServiceRole::Projector,
             ServiceRole::Query,
-            ServiceRole::CompatLightwalletd,
+            ServiceRole::Lightwalletd,
             ServiceRole::Explorer,
-            ServiceRole::CompatCipherscan,
+            ServiceRole::Cipherscan,
         ] {
             assert!(
                 !role_is_optional(role),
@@ -1285,10 +1285,7 @@ mod tests {
         let mut waits_for_a_listener = false;
         let mut checked = 0;
         for spec in &plan.roles {
-            if matches!(
-                spec.role,
-                ServiceRole::Query | ServiceRole::CompatLightwalletd
-            ) {
+            if matches!(spec.role, ServiceRole::Query | ServiceRole::Lightwalletd) {
                 assert!(
                     !waits_for_a_listener,
                     "{} waits for a listener",

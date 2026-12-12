@@ -8,9 +8,9 @@ Pass `--preset <preset>` (`light-wallet`, `wallet` default, or `explorer`) or se
 
 | Preset | Roles started | Ports |
 | --- | --- | --- |
-| `light-wallet` | `ingest`, `compat-lightwalletd` | `9067` (compat), `9105`/`9108` (ops) |
-| `wallet` | `ingest`, `projector`, `query`, `compat-lightwalletd` | `9067` (compat), `9102` (query), `9105`/`9108` (ops) |
-| `explorer` | `wallet` roles + `materializer`, `explorer`, `compat-cipherscan` | `9067`, `9068` (explorer), `9070` (cipherscan), `9102`, `9105`/`9108` |
+| `light-wallet` | `ingest`, `lightwalletd` | `9067` (lightwalletd), `9105`/`9108` (ops) |
+| `wallet` | `ingest`, `projector`, `query`, `lightwalletd` | `9067` (lightwalletd), `9102` (query), `9105`/`9108` (ops) |
+| `explorer` | `wallet` roles + `materializer`, `explorer`, `cipherscan` | `9067`, `9068` (explorer), `9070` (cipherscan), `9102`, `9105`/`9108` |
 
 Single-container deployments run `zinder serve --preset <preset>` (writer + readers supervised together). Two-container Compose deployments split writer lock ownership (`zinder index`) from readers (`zinder serve --readers-only`) over one shared `data` volume. `--readers-only` skips the writer roles: `ingest`, `projector`, and, under `explorer`, `materializer`.
 

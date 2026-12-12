@@ -646,7 +646,7 @@ service_executable() {
     zinder-ingest) printf '%s' "${ROOT_DIR}/target/debug/zinder run ingest" ;;
     zinder-projector) printf '%s' "${ROOT_DIR}/target/debug/zinder run projector" ;;
     zinder-query) printf '%s' "${ROOT_DIR}/target/debug/zinder run query" ;;
-    zinder-compat-lightwalletd) printf '%s' "${ROOT_DIR}/target/debug/zinder run compat-lightwalletd" ;;
+    zinder-compat-lightwalletd) printf '%s' "${ROOT_DIR}/target/debug/zinder run lightwalletd" ;;
     *) return 1 ;;
   esac
 }
@@ -809,7 +809,7 @@ start_service() {
       ;;
     zinder-compat-lightwalletd)
       start_process zinder-compat-lightwalletd \
-        "${ROOT_DIR}/target/debug/zinder" run compat-lightwalletd \
+        "${ROOT_DIR}/target/debug/zinder" run lightwalletd \
         --config "$COMPAT_CONFIG" \
         --ops-listen-addr "$COMPAT_OPS_ADDR"
       ;;

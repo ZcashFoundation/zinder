@@ -934,7 +934,7 @@ Once ingest reaches the mined tip and its `/readyz` on port 9105 returns 200,
 start compatibility from the same shell:
 
 ```bash
-target/debug/zinder run compat-lightwalletd --network zcash-regtest \
+target/debug/zinder run lightwalletd --network zcash-regtest \
   --listen-addr 127.0.0.1:9089 \
   --canonical-primary-path .tmp/light-wallet-canonical \
   --canonical-secondary-root .tmp/light-wallet-secondary
@@ -1119,7 +1119,7 @@ wait "$ingest_pid" || true
   --canonical-store .tmp/parity-store \
   --wallet-store .tmp/parity-wallet-store > .tmp/wallet-rebuild.json
 start_ingest
-ZINDER_STORAGE__RAW_BLOB_POLICY=all ./target/release/zinder run compat-lightwalletd --network zcash-regtest \
+ZINDER_STORAGE__RAW_BLOB_POLICY=all ./target/release/zinder run lightwalletd --network zcash-regtest \
   --canonical-primary-path .tmp/parity-store \
   --canonical-secondary-root .tmp/parity-secondary-compat-canonical \
   --wallet-primary-path .tmp/parity-wallet-store \

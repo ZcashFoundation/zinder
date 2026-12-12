@@ -256,7 +256,7 @@ export class ZinderLightwalletContainer extends DurableObject<Env> {
     if (!container.running) {
       container.start({
         enableInternet: true,
-        entrypoint: ["/usr/local/bin/zinder", "run", "compat-lightwalletd"],
+        entrypoint: ["/usr/local/bin/zinder", "run", "lightwalletd"],
         env: buildContainerEnv(this.env),
       });
     }
@@ -281,7 +281,7 @@ export class ZinderLightwalletContainer extends DurableObject<Env> {
     }
 
     throw new Error(
-      `zinder compat-lightwalletd failed to answer on TCP ${OPS_PORT} after ${STARTUP_MAX_ATTEMPTS} attempts: ${String(lastError)}`,
+      `zinder run lightwalletd failed to answer on TCP ${OPS_PORT} after ${STARTUP_MAX_ATTEMPTS} attempts: ${String(lastError)}`,
     );
   }
 

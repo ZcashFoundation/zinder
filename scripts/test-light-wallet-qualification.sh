@@ -121,7 +121,7 @@ start_candidate() {
     ZINDER_INGEST_CONTROL__ADDR="http://127.0.0.1:$port" \
     ZINDER_COMPAT__STALE_TIP_LIMIT_MS=0 \
     ZINDER_OPS__LISTEN_ADDR="127.0.0.1:$((port + 3))" \
-    "$bin_dir/zinder" run compat-lightwalletd --network zcash-regtest \
+    "$bin_dir/zinder" run lightwalletd --network zcash-regtest \
       --listen-addr "127.0.0.1:$((port + 2))" \
       --canonical-primary-path "$root/$policy-canonical" \
       --canonical-secondary-root "$root/$policy-secondary" >"$root/$policy-compat.log" 2>&1 &

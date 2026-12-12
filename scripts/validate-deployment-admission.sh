@@ -9,6 +9,7 @@ Usage:
   validate-deployment-admission.sh --build-images-workflow PATH [--release-images-catalog PATH] [--dockerfile PATH]
   validate-deployment-admission.sh --edge-images-workflow PATH [--release-images-catalog PATH]
   validate-deployment-admission.sh --ci-pr-workflow PATH
+  validate-deployment-admission.sh --role-launchers REPOSITORY_ROOT
   validate-deployment-admission.sh --prometheus-config PATH
   validate-deployment-admission.sh --kubernetes-manifest PATH
   validate-deployment-admission.sh --compose-contract RESOLVED_COMPOSE_JSON
@@ -32,6 +33,23 @@ release_inputs_explicit=false
 prometheus_config=""
 kubernetes_manifest=""
 compose_contract=""
+
+if [[ "${1:-}" == --role-launchers ]]; then
+  [[ $# -eq 2 ]] || usage
+  for role in lightwalletd cipherscan; do
+    unit="$2/deploy/systemd/native/zinder-native-compat-$role.service"
+    if ! grep -Fxq "ExecStart=/usr/local/bin/zinder run $role" "$unit"; then
+      echo "deployment admission rejected: $unit must start zinder run $role" >&2
+      exit 1
+    fi
+  done
+  if ! grep -Fq '["/usr/local/bin/zinder", "run", "lightwalletd"]' "$2/deploy/cloudflare/src/index.ts" \
+    || ! grep -Fq './target/release/zinder run lightwalletd ' "$2/.github/workflows/parity-compat.yml"; then
+    echo "deployment admission rejected: Cloudflare and parity must start zinder run lightwalletd" >&2
+    exit 1
+  fi
+  exit 0
+fi
 
 while [[ $# -gt 0 ]]; do
   case "$1" in

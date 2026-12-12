@@ -531,7 +531,7 @@ async fn post_web_request(
 }
 
 async fn start_listener(config: &Path, log: &Path) -> Result<(SocketAddr, tokio::process::Child)> {
-    let mut child = crate::common::zinder_role_tokio_command("compat-lightwalletd")
+    let mut child = crate::common::zinder_role_tokio_command("lightwalletd")
         .arg("--config")
         .arg(config)
         .stderr(fs::File::create(log)?)

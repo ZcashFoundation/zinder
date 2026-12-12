@@ -233,7 +233,7 @@ def refusal(args, trusted_key):
                f'ZINDER_COMPAT__LISTEN_ADDR=127.0.0.1:{free_port()}', f'ZINDER_OPS__LISTEN_ADDR=127.0.0.1:{free_port()}',
                f'ZINDER_STORAGE__SECONDARY_PATH={work}/canonical-secondary',
                f'ZINDER_WALLET__SECONDARY_PATH={work}/wallet-secondary']
-        reader_cmd = ([args.refusal_binary, 'run', 'compat-lightwalletd']
+        reader_cmd = ([args.refusal_binary, 'run', 'lightwalletd']
                       if Path(args.refusal_binary).name == 'zinder'
                       else [args.refusal_binary])
         command = ['timeout', '-k', '10', str(args.refusal_timeout), 'env', *env,

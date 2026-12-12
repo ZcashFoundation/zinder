@@ -159,7 +159,7 @@ def verify_services(ready, revision):
 
     opener = build_opener(ProxyHandler({}))
     for name, service, key in (
-        ("compat-lightwalletd", "zinder-compat-lightwalletd", "compat_ops"),
+        ("lightwalletd", "zinder-compat-lightwalletd", "compat_ops"),
         ("query", "zinder-query", "query_ops"),
     ):
         def fetch(path, base_url=ready[key]):

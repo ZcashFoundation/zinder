@@ -94,14 +94,14 @@ def reader_command(binary, environment):
     key = str(binary)
     if key not in _UNIFIED_READER_CAPABLE:
         probe = subprocess.run(
-            [key, "run", "compat-lightwalletd", "--help"],
+            [key, "run", "lightwalletd", "--help"],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
             env=environment,
             check=False,
         )
         _UNIFIED_READER_CAPABLE[key] = probe.returncode == 0
-    return [binary, "run", "compat-lightwalletd"] if _UNIFIED_READER_CAPABLE[key] else [binary]
+    return [binary, "run", "lightwalletd"] if _UNIFIED_READER_CAPABLE[key] else [binary]
 
 
 def start_reader(stack, name, binary, scratch, evidence, ready, environment, cpu_list):

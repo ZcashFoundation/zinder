@@ -28,12 +28,10 @@ pub(super) fn validate_all_roles(
     plan: &SupervisionPlan,
 ) -> Result<ValidatedRoleRenderings, UnifiedConfigError> {
     let mut role_tomls = Vec::with_capacity(plan.roles.len());
-    let has_wallet_query_consumers = plan.roles.iter().any(|spec| {
-        matches!(
-            spec.role,
-            ServiceRole::Explorer | ServiceRole::CompatCipherscan
-        )
-    });
+    let has_wallet_query_consumers = plan
+        .roles
+        .iter()
+        .any(|spec| matches!(spec.role, ServiceRole::Explorer | ServiceRole::Cipherscan));
 
     for spec in &plan.roles {
         let rendered = validate_single_role(spec, has_wallet_query_consumers)?;
@@ -76,7 +74,7 @@ fn validate_single_role(
             }
             query_config_toml(&loaded).map_err(|err| role_err(role, &err.to_string()))
         }
-        ServiceRole::CompatLightwalletd => {
+        ServiceRole::Lightwalletd => {
             let loaded = resolve_lightwalletd_config_from_raw(raw)
                 .map_err(|err| role_err(role, &err.to_string()))?;
             lightwalletd_config_toml(&loaded).map_err(|err| role_err(role, &err.to_string()))
@@ -86,7 +84,7 @@ fn validate_single_role(
                 .map_err(|err| role_err(role, &err.to_string()))?;
             explorer_config_toml(&loaded).map_err(|err| role_err(role, &err.to_string()))
         }
-        ServiceRole::CompatCipherscan => {
+        ServiceRole::Cipherscan => {
             let loaded = resolve_cipherscan_config_from_raw(raw)
                 .map_err(|err| role_err(role, &err.to_string()))?;
             cipherscan_config_toml(&loaded).map_err(|err| role_err(role, &err.to_string()))

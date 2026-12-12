@@ -4,7 +4,7 @@ Use this procedure to confirm that an unchanged Cipherscan frontend works agains
 
 ## Prerequisites
 
-- Run `zinder serve --preset explorer` (which starts `zinder-materializer`, `zinder-explorer`, `zinder-query`, and `zinder-compat-cipherscan` together), or run `zinder-compat-cipherscan` (`zinder run compat-cipherscan`) pointing at running `zinder-explorer` and `zinder-query` instances ([Explorer plane](../architecture/explorer-plane.md)).
+- Run `zinder serve --preset explorer` (which starts `zinder-materializer`, `zinder-explorer`, `zinder-query`, and `zinder-compat-cipherscan` together), or point `zinder run cipherscan` at running `zinder-explorer` and `zinder-query` instances ([Explorer plane](../architecture/explorer-plane.md)).
 - The adapter listens for REST on `127.0.0.1:9070` and exposes `/healthz` and `/readyz` on `127.0.0.1:9108` (`zinder serve` aggregates `/healthz` and `/readyz` across all roles on `:9108`). Adjust the commands below if you changed them.
 - A Cipherscan checkout whose API base URL points at the adapter.
 
