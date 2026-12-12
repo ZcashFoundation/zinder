@@ -374,7 +374,7 @@ following the canonical store at a position the writer attests.
 | `ready` | Also while the wallet trails the writer, as long as it applies a block at least every 30 seconds and has trailed for less than 2 minutes. |
 | `syncing` | Building the wallet, or trailing past either bound above. |
 | `replica_lagging` | Its canonical copy could not reach the writer's state within `projector.fence_convergence_timeout_seconds`. It keeps retrying and does not exit. |
-| `writer_status_unavailable` | The writer did not answer during that attempt. |
+| `writer_status_unavailable` | The writer did not answer during that attempt, or refused every status read as busy (`RESOURCE_EXHAUSTED`), as it can while it admits its store. It keeps retrying and does not exit. |
 | `wallet_transition_limit_exceeded` | Parked on an oversized update, until a restart with a larger limit or a later reorg that changes the update. |
 
 The heights the projector reports are the wallet's, not the canonical

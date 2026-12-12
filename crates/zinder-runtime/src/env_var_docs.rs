@@ -801,8 +801,9 @@ const OPS_CONTROL_STORAGE_DOCS: &[EnvVarDoc] = &[
         requirement: Requirement::Optional,
         sensitive: false,
         description: "Longest one startup convergence round runs. A wallet-serving reader that \
-                      has not published its first serving pair starts another round and waits \
-                      without listening, while a light-wallet reader exits. Defaults to 30000.",
+                      has not published its first serving pair, or a light-wallet reader that \
+                      has not published its first generation, starts another round and waits \
+                      without listening. Defaults to 30000.",
     },
     EnvVarDoc {
         name: "ZINDER_STORAGE__SECONDARY_CATCHUP_INTERVAL_MS",
@@ -811,8 +812,10 @@ const OPS_CONTROL_STORAGE_DOCS: &[EnvVarDoc] = &[
         requirement: Requirement::Optional,
         sensitive: false,
         description: "Cadence of RocksDB secondary catchup or PostgreSQL lightwalletd tip refresh \
-                      ticks in milliseconds. Defaults to 1000 for RocksDB and 250 for PostgreSQL. \
-                      Must be greater than zero.",
+                      ticks in milliseconds. A RocksDB `zinder-compat-lightwalletd` reader also \
+                      catches up as soon as ingest control announces a commit, so for it the tick \
+                      is the fallback. Defaults to 1000 for RocksDB and 250 for PostgreSQL. Must \
+                      be greater than zero.",
     },
     EnvVarDoc {
         name: "ZINDER_STORAGE__SECONDARY_REPLICA_LAG_THRESHOLD_CHAIN_EPOCHS",

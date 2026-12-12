@@ -495,6 +495,7 @@ fn prune(path: &Path, id: u64) -> Result<(), Error> {
     for name in [
         CANONICAL_CONSTRUCTION_MANIFEST_FILE_NAME,
         crate::SEGMENTS_MANIFEST_FILE_NAME,
+        super::settled_segments::verification_record::SEGMENT_VERIFICATION_RECORD_FILE_NAME,
     ] {
         let file = path.join(name);
         if file.try_exists().map_err(io_at(&file))? {
