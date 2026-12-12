@@ -826,6 +826,12 @@ impl Default for ReplayPrevoutCaches {
     }
 }
 
+fn needs_prevout_warm_up(store: &MaterializedViewStore, remaining: u32) -> bool {
+    // Switching replay groups discards the previous cache. Learn from the
+    // resumed pages instead of rereading the entire prefix on every pass.
+    remaining >= PREVOUT_CACHE_WARMUP_MIN_REMAINING_BLOCKS && !store.repair_pending()
+}
+
 impl MaterializedViewTailer {
     /// Replays every retained canonical transition into the materialized-view
     /// store and advances a pending transparent-address ranking build.
@@ -1334,8 +1340,10 @@ impl MaterializedViewTailer {
             &mut prevouts,
         );
         if !resume.revert_pending
-            && block_count(BlockHeightRange::inclusive(resume.start, committed.end))
-                >= PREVOUT_CACHE_WARMUP_MIN_REMAINING_BLOCKS
+            && needs_prevout_warm_up(
+                &self.materialized_view_store,
+                block_count(BlockHeightRange::inclusive(resume.start, committed.end)),
+            )
             && let Some(below) = resume.start.value().checked_sub(1)
             && !hydrator.warm_prevout_cache(BlockHeight::new(below), &mut || {
                 self.persist_status_when_due(canonical, pass);
@@ -2932,6 +2940,32 @@ mod tests {
             gate.set_materialized_views_caught_up(true);
             assert!(gate.is_open());
         }
+    }
+
+    #[test]
+    fn temporary_repair_passes_never_scan_the_prefix_to_warm_prevouts()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let options = MaterializedViewStoreOptions {
+            rocksdb_resource_budget: RocksDbResourceBudget::for_local_tests(),
+            ..Default::default()
+        };
+        let original = MaterializedViewStore::open(
+            directory.path(),
+            MaterializedViewStoreOptions {
+                consumers: &[zinder_materialized_views::TRANSPARENT_OUTPOINT_SPEND_SCHEMA],
+                ..options
+            },
+        )?;
+        let threshold = PREVOUT_CACHE_WARMUP_MIN_REMAINING_BLOCKS;
+        assert!(needs_prevout_warm_up(&original, threshold));
+        drop(original);
+        let store = MaterializedViewStore::repair_explorer_views(directory.path(), options)?;
+        for remaining in [threshold, u32::MAX] {
+            let group = store.rebuilding_views().ok_or("missing repair group")?;
+            assert!(!needs_prevout_warm_up(&group, remaining));
+        }
+        Ok(())
     }
 
     fn replay_config() -> MaterializedViewReplayConfig {

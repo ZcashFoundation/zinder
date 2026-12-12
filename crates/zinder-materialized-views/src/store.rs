@@ -77,9 +77,11 @@ const VIEWS_HEADER: zinder_store::StoreHeader = zinder_store::StoreHeader {
 };
 
 fn admit_header(db: &DB) -> Result<u16, MaterializedViewStoreError> {
-    VIEWS_HEADER.admit_rocksdb(db, |source| MaterializedViewStoreError::Open {
-        path: db.path().to_path_buf(),
-        source,
+    VIEWS_HEADER.admit_rocksdb_with_journal(db, repair::recognizes_journal, |source| {
+        MaterializedViewStoreError::Open {
+            path: db.path().to_path_buf(),
+            source,
+        }
     })
 }
 

@@ -122,7 +122,11 @@ A primary decides that a path is fresh only while it holds the RocksDB lock, so 
 
 A fresh store records its complete manifest at creation. Ordinary opens require the exact names, versions, and column families. A recorded consumer outside the bundled set fails with `ConsumerNotDeclared`. The materializer handles a missing bundled entry or a mismatched declaration by taking the primary lock and checking the manifest again. It replaces only the affected column families, cursors, and coverage records. It refuses to remove families owned by a matching view or the container.
 
-The materializer keeps matching views in shared replay. Changed block views replay canonical history separately, with their own durable transition record. Readers can use matching views while the others rebuild. The last page publishes the new cursors and removes the repair marker in one batch at the same canonical fence. Independently built views follow their registered snapshot or backfill paths.
+Before replacing any column family, the materializer syncs a versioned list of pending block views in the container's `migration_journal`. A binary that does not recognize this repair returns `MIGRATION_IN_PROGRESS` even if the manifest already matches. A repair-aware reader can still serve matching views.
+
+Matching views stay in shared replay. Changed block views replay canonical history separately, with their own durable transition record. While a repair is pending, replay learns spent-output cache entries from resumed pages and reads misses from canonical storage. Switching groups discards the cache, so warming it from the first retained height on every pass could prevent progress after repeated pauses.
+
+The last page publishes the new cursors and removes the journal in one batch at the same canonical fence. Independently built views follow their registered snapshot or backfill paths.
 
 When the **container** returns `REBUILD_REQUIRED`, the materializer opens a sibling and replays canonical history. The replay gate requires a matching tip height and hash and no persisted replay stop. The materializer rechecks the stop marker under the write lock before syncing the WAL and publishing the generation. A stopped generation stays unpublished even if its branch becomes canonical again. Historical backfills keep their separate coverage gates. See [Add the Explorer](../runbooks/deploying-on-a-vm.md#add-the-explorer) for manual recovery and [schema admission](storage-backend.md#schema-admission) for retiring the old directory.
 

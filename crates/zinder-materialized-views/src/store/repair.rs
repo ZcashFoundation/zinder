@@ -20,10 +20,15 @@ use std::{
     path::Path,
 };
 use zinder_core::BlockId;
+use zinder_store::{MIGRATION_JOURNAL_KEY, StoreAdmissionError};
 
-const REPAIR_SET: &[u8] = b"\x00\x09repair_set";
+const REPAIR_V1: &[u8] = b"explorer_view_repair\x01";
 const REPAIR_TRANSITION: &[u8] = b"\x00\x0arepair_transition";
 const SHARED_HEAD: &[u8] = b"\x00\x0bshared_head";
+
+pub(super) fn recognizes_journal(journal: &[u8]) -> bool {
+    journal.starts_with(REPAIR_V1)
+}
 
 impl MaterializedViewStore {
     /// Resets only missing or incompatible bundled views under the primary lock.
@@ -93,8 +98,10 @@ impl MaterializedViewStore {
         // Until this final batch commits, the old manifest still selects the
         // same repair set after a crash between column-family operations.
         batch.delete_cf(&metadata, REPAIR_TRANSITION);
-        batch.put_cf(&metadata, REPAIR_SET, pending.join("\n").as_bytes());
-        self.replace_changed_families(&recorded, &changed)?;
+        if pending.is_empty() {
+            batch.delete(MIGRATION_JOURNAL_KEY);
+        }
+        self.replace_changed_families(&recorded, &changed, &pending)?;
         self.write_batch(&batch)?;
         self.validate_consumer_schemas()
     }
@@ -103,6 +110,7 @@ impl MaterializedViewStore {
         &self,
         recorded: &BTreeMap<String, ConsumerManifestEntry>,
         changed: &[MaterializedViewConsumerSchema],
+        pending: &[&str],
     ) -> Result<(), MaterializedViewStoreError> {
         let mut replace = BTreeSet::new();
         for schema in changed {
@@ -132,6 +140,16 @@ impl MaterializedViewStore {
                 expected: fresh_column_family_names(self.consumers),
             });
         }
+        // Fence readers that do not understand scoped repairs before the first
+        // destructive change, even when normal replay uses an unsynced WAL.
+        let mut journal = WriteBatch::default();
+        journal.put(
+            MIGRATION_JOURNAL_KEY,
+            [REPAIR_V1, pending.join("\n").as_bytes()].concat(),
+        );
+        self.write_batch(&journal)?;
+        self.flush_wal_to_disk()?;
+        super::crash_point("materialized_view.repair.journal_synced");
         let open_error = |source| MaterializedViewStoreError::Open {
             path: self.storage_path.clone(),
             source,
@@ -157,10 +175,19 @@ impl MaterializedViewStore {
     }
 
     pub(super) fn refresh_repair_set(&self) -> Result<(), MaterializedViewStoreError> {
-        let bytes = self
-            .get(MaterializedViewStoreTable::ConsumerMetadata, REPAIR_SET)?
-            .unwrap_or_default();
-        let names = std::str::from_utf8(&bytes)
+        let journal = self.db.get(MIGRATION_JOURNAL_KEY).map_err(|source| {
+            MaterializedViewStoreError::Open {
+                path: self.storage_path.clone(),
+                source,
+            }
+        })?;
+        let bytes = match journal.as_deref() {
+            None => &[][..],
+            Some(bytes) => bytes
+                .strip_prefix(REPAIR_V1)
+                .ok_or(StoreAdmissionError::MigrationInProgress)?,
+        };
+        let names = std::str::from_utf8(bytes)
             .map_err(|_| materialized_view_state_decode_error("invalid view repair set"))?;
         let pending = names
             .lines()
@@ -232,7 +259,7 @@ impl MaterializedViewStore {
         let metadata = self.column_family(MaterializedViewStoreTable::ConsumerMetadata)?;
         if self.repair {
             if matches!(page, ChainEventWriteProgress::Complete) {
-                batch.delete_cf(&metadata, REPAIR_SET);
+                batch.delete(MIGRATION_JOURNAL_KEY);
             }
         } else if let (Some(height), Some(hash)) = (checkpoint.tip_height, checkpoint.tip_hash) {
             batch.put_cf(&metadata, SHARED_HEAD, encode_head(height, hash));
@@ -261,4 +288,88 @@ fn follows_blocks(name: MaterializedViewConsumerName) -> bool {
                     }
                 )
         })
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use crate::store::VIEWS_HEADER;
+    use zinder_store::RocksDbResourceBudget;
+    use zinder_testkit::process_crash;
+
+    #[test]
+    fn repair_journal_fences_the_preceding_reader_before_replacement() -> eyre::Result<()> {
+        let options = MaterializedViewStoreOptions {
+            rocksdb_resource_budget: RocksDbResourceBudget::for_local_tests(),
+            ..Default::default()
+        };
+        if let Some(child) = process_crash::crash_child() {
+            MaterializedViewStore::repair_explorer_views(child.store_path(), options)?;
+            return Err(eyre::eyre!("repair returned before the crash point"));
+        }
+
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        let original = MaterializedViewStore::open(
+            root,
+            MaterializedViewStoreOptions {
+                consumers: &[crate::TRANSPARENT_OUTPOINT_SPEND_SCHEMA],
+                ..options
+            },
+        )?;
+        let families = original.db.cf_names();
+        drop(original);
+        process_crash::run_crash_child(
+            "store::repair::tests::repair_journal_fences_the_preceding_reader_before_replacement",
+            root,
+            "materialized_view.repair.journal_synced",
+        )?;
+        let probe = zinder_store::open_bounded_rocksdb_read_only_probe(
+            root,
+            &families,
+            options.rocksdb_resource_budget,
+        )?;
+        let previous =
+            VIEWS_HEADER.admit_rocksdb(&probe.db, |source| MaterializedViewStoreError::Open {
+                path: root.to_owned(),
+                source,
+            });
+        assert!(matches!(
+            previous,
+            Err(MaterializedViewStoreError::Header(
+                StoreAdmissionError::MigrationInProgress
+            ))
+        ));
+        drop(probe);
+
+        let writer = MaterializedViewStore::repair_explorer_views(root, options)?;
+        assert!(writer.repair_pending());
+        assert!(writer.has_consumer(crate::TRANSPARENT_OUTPOINT_SPEND_CONSUMER_NAME));
+        assert!(!writer.has_consumer(crate::BLOCK_SUMMARY_CONSUMER_NAME));
+        Ok(())
+    }
+
+    #[test]
+    fn an_unknown_repair_journal_still_fences_a_repair_aware_reader() -> eyre::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let options = MaterializedViewStoreOptions {
+            rocksdb_resource_budget: RocksDbResourceBudget::for_local_tests(),
+            ..Default::default()
+        };
+        let writer = MaterializedViewStore::open_explorer_views(dir.path(), options)?;
+        let mut batch = WriteBatch::default();
+        batch.put(
+            MIGRATION_JOURNAL_KEY,
+            b"explorer_view_repair\x02block_summary",
+        );
+        writer.write_batch(&batch)?;
+        drop(writer);
+        assert!(matches!(
+            MaterializedViewStore::repair_explorer_views(dir.path(), options),
+            Err(MaterializedViewStoreError::Header(
+                StoreAdmissionError::MigrationInProgress
+            ))
+        ));
+        Ok(())
+    }
 }
