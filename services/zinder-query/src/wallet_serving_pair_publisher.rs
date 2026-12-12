@@ -923,7 +923,8 @@ where
             }
         } else if bootstrap_can_retry(&error) {
             readiness.set(ReadinessState::not_ready(
-                ReadinessCause::StorageUnavailable,
+                refresh_failure_not_ready_cause(&error)
+                    .unwrap_or(ReadinessCause::StorageUnavailable),
             ));
         } else {
             return Err(error);
@@ -2516,7 +2517,9 @@ fn bootstrap_can_retry(error: &WalletServingPairError) -> bool {
     matches!(
         error,
         WalletServingPairError::Canonical(CanonicalStoreError::GenerationChanged)
-            | WalletServingPairError::Wallet(RocksDbWalletError::GenerationChanged)
+            | WalletServingPairError::Wallet(
+                RocksDbWalletError::GenerationChanged | RocksDbWalletError::Rebuilding
+            )
     ) || candidate_failure_is_transient(error)
 }
 
@@ -2575,6 +2578,9 @@ fn refresh_failure_is_routine_lag(
 /// replica lag rather than as a storage failure.
 fn refresh_failure_not_ready_cause(error: &WalletServingPairError) -> Option<ReadinessCause> {
     match error {
+        WalletServingPairError::Wallet(RocksDbWalletError::Rebuilding) => {
+            Some(ReadinessCause::wallet_rebuilding())
+        }
         WalletServingPairError::Canonical(CanonicalStoreError::Header(refusal))
         | WalletServingPairError::Wallet(RocksDbWalletError::Header(refusal)) => {
             Some((*refusal).into())

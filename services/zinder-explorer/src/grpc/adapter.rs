@@ -173,13 +173,22 @@ pub struct ExplorerQueryGrpcAdapter {
     bearer_token: Option<BearerToken>,
     canonical_store: Option<ExplorerCanonicalSource>,
     /// Each request pins its attachment without holding the lock across I/O.
-    materialized_views: Arc<RwLock<Option<Arc<AttachedViews>>>>,
+    materialized_views: Arc<RwLock<ViewAvailability>>,
     network_upgrade_activations: NetworkUpgradeActivationsCache,
     wallet_channel: Option<LazyZinderGrpcChannel>,
     wallet_capabilities: WalletCapabilityDiscovery,
     prevout_resolution_online: bool,
     upstream_observation_cache: UpstreamObservationCache,
     response_compression: ResponseCompression,
+}
+
+#[derive(Default)]
+enum ViewAvailability {
+    #[default]
+    Detached,
+    RebuildRequired,
+    Rebuilding,
+    Attached(Arc<AttachedViews>),
 }
 
 /// The admitted view store and the reader built over it, attached together.
@@ -263,7 +272,9 @@ impl ExplorerQueryGrpcAdapter {
     /// materialized `BlockSummary` records.
     #[must_use]
     pub fn with_materialized_view_store(mut self, store: MaterializedViewStore) -> Self {
-        self.materialized_views = Arc::new(RwLock::new(Some(Arc::new(AttachedViews::new(store)))));
+        self.materialized_views = Arc::new(RwLock::new(ViewAvailability::Attached(Arc::new(
+            AttachedViews::new(store),
+        ))));
         self
     }
 
@@ -276,20 +287,50 @@ impl ExplorerQueryGrpcAdapter {
     #[must_use]
     pub fn attach_materialized_view_store(&self, store: MaterializedViewStore) -> bool {
         let mut slot = self.materialized_views.write();
-        if slot.is_some() {
+        if matches!(*slot, ViewAvailability::Attached(_)) {
             return false;
         }
-        *slot = Some(Arc::new(AttachedViews::new(store)));
+        *slot = ViewAvailability::Attached(Arc::new(AttachedViews::new(store)));
         true
     }
 
     pub(crate) fn detach_retired_views(&self) {
-        let retired = self.materialized_views.write().take();
+        let retired = std::mem::take(&mut *self.materialized_views.write());
         drop(retired);
     }
 
+    pub(crate) fn report_view_rebuild(&self, pending: bool) {
+        *self.materialized_views.write() = if pending {
+            ViewAvailability::Rebuilding
+        } else {
+            ViewAvailability::RebuildRequired
+        };
+    }
+
+    pub(crate) fn detached_view_refusal(
+        &self,
+        consumer: &'static str,
+    ) -> Option<zinder_materialized_views::MaterializedViewStoreError> {
+        use zinder_materialized_views::MaterializedViewStoreError;
+        match &*self.materialized_views.read() {
+            ViewAvailability::Rebuilding => Some(MaterializedViewStoreError::ConsumerRebuilding {
+                consumer,
+                applied_height: None,
+                target_height: None,
+            }),
+            ViewAvailability::RebuildRequired => Some(MaterializedViewStoreError::Header(
+                zinder_store::StoreAdmissionError::RebuildRequired,
+            )),
+            ViewAvailability::Detached | ViewAvailability::Attached(_) => None,
+        }
+    }
+
     fn attachment(&self) -> Option<Arc<AttachedViews>> {
-        self.materialized_views.read().clone()
+        if let ViewAvailability::Attached(views) = &*self.materialized_views.read() {
+            Some(Arc::clone(views))
+        } else {
+            None
+        }
     }
 
     /// Returns whether a view store is attached.
@@ -577,12 +618,11 @@ impl ExplorerQueryGrpcAdapter {
 }
 
 /// `ServerInfo` and request admission must require the same set of readable views.
-fn require_ready_views(
-    store: &MaterializedViewStore,
+fn required_views(
     method: &str,
-) -> Result<(), zinder_materialized_views::MaterializedViewStoreError> {
+) -> &'static [zinder_materialized_views::MaterializedViewConsumerName] {
     use zinder_materialized_views as views;
-    let required: &[views::MaterializedViewConsumerName] = match method {
+    match method {
         "BlockSummariesInRange"
         | "BlockDetail"
         | "BlockTransactions"
@@ -627,8 +667,14 @@ fn require_ready_views(
             &[views::IRONWOOD_MIGRATION_CONSUMER_NAME]
         }
         _ => &[],
-    };
-    required
+    }
+}
+
+fn require_ready_views(
+    store: &MaterializedViewStore,
+    method: &str,
+) -> Result<(), zinder_materialized_views::MaterializedViewStoreError> {
+    required_views(method)
         .iter()
         .try_for_each(|&name| store.check_consumer_ready(name))
 }
@@ -2025,6 +2071,16 @@ impl ExplorerQueryGrpcAdapter {
     /// while its views are not current.
     fn views_for(&self, method: &'static str) -> Result<Option<MaterializedViewStore>, Status> {
         let Some(store) = self.attached_store() else {
+            if let Some(name) = required_views(method).first()
+                && let Some(error) = self.detached_view_refusal(name.as_str())
+            {
+                if let zinder_materialized_views::MaterializedViewStoreError::Header(refusal) =
+                    error
+                {
+                    return Err(zinder_runtime::not_ready_status(&refusal.into()));
+                }
+                return Err(ExplorerError::from(error).into());
+            }
             return Ok(None);
         };
         if store.replay_stop_watch().stopped() {

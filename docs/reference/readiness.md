@@ -246,7 +246,12 @@ grpcurl -plaintext -d '{}' 127.0.0.1:9102 grpc.health.v1.Health/Check
 
 The runtime reports readiness causes in `/readyz`, in the `zinder.v1.ops.ReadinessReport`
 protobuf message, and in the `cause` label of `zinder_readiness_state`.
-Explorer reports `materialized_view_rebuilding` only on affected calls.
+While the projector replaces an incompatible wallet, a wallet reader returns
+HTTP 503 with `"cause": {"derived_store_rebuilding": {"store": "wallet"}}`.
+The reservation persists across restarts until the projector publishes READY.
+Leave both generations in place. If progress stalls, check the projector and
+its [free space](../runbooks/initial-sync.md#rebuild-a-refused-wallet-store).
+[Explorer](#explorer) reports the same cause under `degraded` for views.
 For the listener as a whole, only
 `ready`, `cursor_at_risk`, `serving_pair_stale`, and `upgrade_not_decodable`
 admit traffic. `upgrade_not_decodable` still refuses the
@@ -263,10 +268,10 @@ admit traffic. `upgrade_not_decodable` still refuses the
 | `upstream_not_ready` | Refused | The node answers but is not synchronized. Detail: node heights, verification progress, and the health source and reason. | Wait for the node to sync. |
 | `storage_unavailable` | Refused | A required store cannot be opened or read. | Check the volume, free space, and permissions. If the store is damaged, rebuild it; see [Recovery](../architecture/service-operations.md#recovery). After an in-place canonical store replacement, restart the reader; see [Canonical store replacement](#canonical-store-replacement). |
 | `migration_required` | Refused | The canonical schema is too old for this binary. | Migrate the canonical store. |
-| `rebuild_required` | Refused | A header is absent or incompatible, or a derived store is obsolete. | Rebuild the affected store on a fresh path. |
+| `rebuild_required` | Refused | The store is incompatible and has no replacement in progress. | Rebuild canonical storage on a fresh path or start the projector or materializer for a derived store. |
 | `store_newer_than_binary` | Refused | The store requires a newer binary. | Use a binary that supports the compatibility floor. |
 | `migration_in_progress` | Refused | A migration journal is present. | Wait for the migration owner to finish or abort. |
-| `materialized_view_rebuilding` | Only calls that need the view are refused | The materializer is replaying a local [Explorer view](#explorer). | Retry the affected call after the server's pushback delay. |
+| `derived_store_rebuilding` | Calls that need the store are refused | The projector is rebuilding `wallet` or the materializer is replaying `view:<consumer>`. | Wait for publication. Retry the affected call after the server's pushback delay. |
 | `canonical_store_damaged` | Refused | Ingest found a stored row of the canonical store that fails verification. Ingest and the store's wallet-serving readers report it. Detail: `height`, absent when ingest cannot read its verification record, and, when one pool's frontier failed, `pool`. | Rebuild the canonical store; see [Recovery](../architecture/service-operations.md#recovery). Restarting does not help: ingest reports the recorded damage again until it checks it. |
 | `schema_mismatch` | Refused | A store's identity or schema differs from what the binary expects. | Run a binary that matches the store, or rebuild the store. See [Recovery](../architecture/service-operations.md#recovery). After an in-place canonical store replacement, restart the reader; see [Canonical store replacement](#canonical-store-replacement). |
 | `reorg_window_exceeded` | Refused | Ingest refused a reorg deeper than its reorg window and stopped following. Detail: `depth`, `configured`, and `covered`. | Look for a replaced, resynced, or misbehaving node. Confirm the correct chain, then rebuild the stores; see [Recovery](../architecture/service-operations.md#recovery). Restarting ingest parks it again. |
@@ -602,13 +607,15 @@ Explorer's own copy. A successful answer or an `upgrade_not_decodable`
 refusal reopens the gate. Inconclusive probes leave an observed refusal and
 any recorded hold in place.
 
-During a view rebuild, only calls that need the rebuilding view fail with
-`UNAVAILABLE` and reason `SERVICE_NOT_READY`. In `ErrorInfo.metadata`,
-`readiness_cause` is `materialized_view_rebuilding` and `consumer` names the
-required view, such as `block_summary`. After Explorer observes the first
-committed replay page, `applied_height` and `target_height` give the last
-applied block and the replay target as decimal heights. Retry after the
-`grpc-retry-pushback-ms` delay of 500 to 1,500 milliseconds.
+During a view rebuild, `/readyz` lists `materialized_view_catchup` under
+`degraded` with cause `derived_store_rebuilding`. If several views are
+rebuilding, the entry names the first pending consumer in registry order.
+Each affected RPC identifies the view that call needs, such as
+`store=view:block_summary`. Other views remain available during a scoped
+repair. After Explorer observes a committed replay page, `applied_height`
+and `target_height` give the last applied block and the replay target.
+Readers omit heights they cannot observe, including unpublished sibling
+progress. See [retryable RPC refusals](error-vocabulary.md#unavailable).
 
 The views never make the Explorer unready. It never waits for view work to
 serve, and without an admitted store it serves its canonical methods and tries

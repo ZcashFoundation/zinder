@@ -18,6 +18,10 @@ pub enum RocksDbWalletError {
     #[error("STORE_GENERATION_CHANGED: reopen the selected store generation")]
     GenerationChanged,
 
+    /// The reader must wait for the projector to publish its reserved replacement.
+    #[error("the projector is rebuilding the wallet")]
+    Rebuilding,
+
     /// The store header refuses admission before layout-specific checks.
     #[error(transparent)]
     Header(#[from] zinder_store::StoreAdmissionError),

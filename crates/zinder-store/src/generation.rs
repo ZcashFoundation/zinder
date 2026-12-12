@@ -484,6 +484,13 @@ impl DerivedStoreRebuild {
         Ok(selected)
     }
 
+    /// Returns whether the writer has reserved a replacement and still owes publication.
+    /// The reservation survives interruption, including before the first replay page.
+    pub fn is_pending(root: &Path) -> io::Result<bool> {
+        let (set, _) = ActiveSet::select_derived(&derived_root(root)?)?;
+        Ok(set.rebuild.is_some())
+    }
+
     /// Reserves a sibling only if the generation refused by admission is still selected.
     pub fn begin(root: &Path, refused: &Path) -> io::Result<Self> {
         let resolved = derived_root(root)?;

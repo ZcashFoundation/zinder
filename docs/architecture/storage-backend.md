@@ -775,8 +775,9 @@ stops partway through, the next build finishes cleanup under the lock
 without opening the partial store.
 
 During an external wallet rebuild, `zinder serve --readers-only`, `zinder run query`,
-and wallet-backed `zinder run compat-lightwalletd` report `REBUILD_REQUIRED`
-on `/readyz` and wait for the projector to publish READY. Standalone readers
+and wallet-backed `zinder run compat-lightwalletd` report
+`derived_store_rebuilding` with `store=wallet` on `/readyz` and wait for
+the projector to publish READY. Standalone readers
 retry at `storage.secondary_catchup_interval_ms` before connecting to ingest.
 The materializer resumes view replay at its durable cursor. If the unpublished
 wallet or view container itself returns `REBUILD_REQUIRED` after an upgrade or
@@ -834,7 +835,9 @@ A refused open leaves the store unchanged. When a required store has a
 migration journal, the supervisor and readers keep the operational endpoint
 up and retry admission. Both `/readyz` and `zinder healthcheck --ready`
 report `MIGRATION_IN_PROGRESS` until the journal clears. Wallet readers also
-retry `REBUILD_REQUIRED` from the wallet store while the projector rebuilds it.
+retry wallet admission so the projector can start separately. An incompatible
+wallet reports `REBUILD_REQUIRED` until the projector reserves its replacement.
+The reader then reports `derived_store_rebuilding` until publication.
 Other header refusals, including a canonical `REBUILD_REQUIRED`, stop readers
 at startup or refresh with a nonzero exit status and the stable reason. The
 [error vocabulary](../reference/error-vocabulary.md#failed_precondition)

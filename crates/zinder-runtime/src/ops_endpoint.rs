@@ -645,7 +645,7 @@ fn readiness_sync_lag_blocks(cause: &crate::ReadinessCause) -> f64 {
         | crate::ReadinessCause::RebuildRequired
         | crate::ReadinessCause::StoreNewerThanBinary
         | crate::ReadinessCause::MigrationInProgress
-        | crate::ReadinessCause::MaterializedViewRebuilding { .. }
+        | crate::ReadinessCause::DerivedStoreRebuilding { .. }
         | crate::ReadinessCause::ReorgWindowExceeded { .. }
         | crate::ReadinessCause::WalletTransitionLimitExceeded { .. }
         | crate::ReadinessCause::ReplicaLagging { .. }
@@ -679,7 +679,7 @@ fn readiness_replica_lag_chain_epochs(cause: &crate::ReadinessCause) -> f64 {
         | crate::ReadinessCause::RebuildRequired
         | crate::ReadinessCause::StoreNewerThanBinary
         | crate::ReadinessCause::MigrationInProgress
-        | crate::ReadinessCause::MaterializedViewRebuilding { .. }
+        | crate::ReadinessCause::DerivedStoreRebuilding { .. }
         | crate::ReadinessCause::ReorgWindowExceeded { .. }
         | crate::ReadinessCause::WalletTransitionLimitExceeded { .. }
         | crate::ReadinessCause::WriterStatusUnavailable

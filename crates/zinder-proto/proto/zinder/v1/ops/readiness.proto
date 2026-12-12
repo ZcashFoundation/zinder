@@ -94,8 +94,8 @@ enum ReadinessCause {
   READINESS_CAUSE_STORE_NEWER_THAN_BINARY = 26;
   READINESS_CAUSE_MIGRATION_IN_PROGRESS = 27;
 
-  // Only Explorer calls that need this view must wait for replay.
-  READINESS_CAUSE_MATERIALIZED_VIEW_REBUILDING = 28;
+  // The projector or materializer is rebuilding a store needed by this call.
+  READINESS_CAUSE_DERIVED_STORE_REBUILDING = 28;
 }
 
 // Snapshot of the current readiness state surfaced to operators and orchestrators.
@@ -167,14 +167,14 @@ message ReadinessCauseDetail {
     CanonicalStoreDamagedDetail canonical_store_damaged = 12;
     NodeRetainedHistoryInsufficientDetail node_retained_history_insufficient = 13;
     UpgradeNotDecodableDetail upgrade_not_decodable = 14;
-    MaterializedViewRebuildingDetail materialized_view_rebuilding = 15;
+    DerivedStoreRebuildingDetail derived_store_rebuilding = 15;
   }
 }
 
-// Detail for READINESS_CAUSE_MATERIALIZED_VIEW_REBUILDING.
-message MaterializedViewRebuildingDetail {
-  // Stable identity of the required Explorer view.
-  string consumer = 1;
+// Detail for READINESS_CAUSE_DERIVED_STORE_REBUILDING.
+message DerivedStoreRebuildingDetail {
+  // "wallet" for wallet projection or "view:<consumer>" for one Explorer view.
+  string store = 1;
   // Last block applied by the rebuild, once a replay page has committed.
   optional uint32 applied_height = 2;
   // Tip the recorded replay is working toward, when known.
