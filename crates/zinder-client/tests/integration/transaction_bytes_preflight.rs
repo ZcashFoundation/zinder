@@ -11,9 +11,9 @@ use zinder_client::{
     Capability, CapabilityDescriptor, ChainIndex, Network, RemoteChainIndex, RemoteOpenOptions,
     ServerInfo,
 };
-use zinder_query::{WalletEndpointMetadata, WalletQueryGrpcAdapter, WalletServingQuery};
 use zinder_store::RawBlobRetention;
 use zinder_testkit::{ChainFixture, WalletServingStoreFixture, sample_regtest_upgrade_activations};
+use zinder_wallet_query::{WalletEndpointMetadata, WalletQueryGrpcAdapter, WalletServingQuery};
 
 use super::{remote_chain_index::spawn_wallet_query, wallet_scan::serving_fixture};
 

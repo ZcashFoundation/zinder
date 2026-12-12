@@ -27,7 +27,7 @@ scrape_configs:
           stack: "zinder-local"
           service: "zinder-projector"
 
-  - job_name: "zinder-query"
+  - job_name: "zinder-wallet-query"
     scrape_interval: 5s
     scrape_timeout: 3s
     metrics_path: "/metrics"
@@ -35,9 +35,9 @@ scrape_configs:
       - targets: ["host.docker.internal:9193"]
         labels:
           stack: "zinder-local"
-          service: "zinder-query"
+          service: "zinder-wallet-query"
 
-  - job_name: "zinder-compat-lightwalletd"
+  - job_name: "zinder-lightwalletd"
     scrape_interval: 5s
     scrape_timeout: 3s
     metrics_path: "/metrics"
@@ -45,4 +45,4 @@ scrape_configs:
       - targets: ["host.docker.internal:9192"]
         labels:
           stack: "zinder-local"
-          service: "zinder-compat-lightwalletd"
+          service: "zinder-lightwalletd"

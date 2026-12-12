@@ -21,10 +21,6 @@ use zinder_core::{
 use zinder_proto::compat::lightwalletd::{
     BlockId as ProtoBlockId, BlockRange, compact_tx_streamer_client::CompactTxStreamerClient,
 };
-use zinder_query::{
-    RocksDbCanonicalReader, RocksDbWalletReader, WalletServingPairSlot, WalletServingQuery,
-    WalletServingReadPair,
-};
 use zinder_runtime::{
     ClientAddressSource, DEFAULT_GRPC_SEND_STALL_TIMEOUT, GrpcReceiveLimits, WalletRpcMetricsLayer,
     public_grpc_server_with,
@@ -33,6 +29,10 @@ use zinder_store::RawBlobRetention;
 use zinder_testkit::{
     CanonicalBaseline, CanonicalWriterFixture, ChainFixture, FixtureTransactionRows,
     WalletServingStoreFixture, sample_regtest_upgrade_activations,
+};
+use zinder_wallet_query::{
+    RocksDbCanonicalReader, RocksDbWalletReader, WalletServingPairSlot, WalletServingQuery,
+    WalletServingReadPair,
 };
 
 const SEALED_SEGMENT_BLOCKS: u32 = 4_096;

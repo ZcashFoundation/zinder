@@ -1,4 +1,4 @@
-//! Reusable runtime entrypoints and CLI parsing for `zinder-compat-cipherscan`.
+//! Reusable runtime entrypoints and CLI parsing for `zinder-cipherscan`.
 
 pub mod config;
 
@@ -23,9 +23,9 @@ pub use config::{
     load_cipherscan_config, load_cipherscan_config_with_env, resolve_cipherscan_config_from_raw,
 };
 
-/// Command-line interface for the `zinder-compat-cipherscan` adapter.
+/// Command-line interface for the `zinder-cipherscan` adapter.
 #[derive(Debug, Parser)]
-#[command(name = "zinder-compat-cipherscan")]
+#[command(name = "zinder-cipherscan")]
 #[command(about = "Cipherscan-compatible REST adapter over Zinder native gRPC services")]
 #[command(version)]
 pub struct Cli {
@@ -68,7 +68,7 @@ impl RoleProcess for CompatCipherscanRole {
     type Subcommand = ();
     type Error = CipherscanConfigError;
 
-    const SERVICE: RuntimeService = RuntimeService::CompatCipherscan;
+    const SERVICE: RuntimeService = RuntimeService::Cipherscan;
 
     fn classify(cli: Cli) -> RoleCommand<Cli> {
         if cli.print_config {
@@ -122,7 +122,7 @@ async fn run_standalone_cipherscan(
     let readiness = Readiness::default();
     readiness.set(ReadinessState::starting());
     let ops_handle = spawn_ops_endpoint_for(
-        RuntimeService::CompatCipherscan,
+        RuntimeService::Cipherscan,
         cipherscan_config.ops_listen_addr,
         env!("CARGO_PKG_VERSION"),
         encode_zinder_native_chain_name(cipherscan_config.network),
@@ -206,8 +206,8 @@ async fn serve_adapter_with_ops(
     adapter.shutdown_realtime().await;
 
     tracing::info!(
-        target: "zinder::compat::cipherscan",
-        event = "cipherscan_adapter_stopped",
+        target: "zinder::cipherscan",
+        event = "cipherscan_stopped",
         "Cipherscan-compatible REST adapter stopped"
     );
 
@@ -223,7 +223,7 @@ async fn finish_adapter_shutdown(
         Err(error) => {
             if let Err(ops_error) = ops_shutdown {
                 tracing::warn!(
-                    target: "zinder::compat::cipherscan",
+                    target: "zinder::cipherscan",
                     event = "ops_endpoint_shutdown_failed",
                     error = %ops_error,
                     "operational endpoint shutdown also failed"
@@ -240,8 +240,8 @@ async fn finish_adapter_shutdown(
 fn log_adapter_started(cipherscan_config: &CipherscanConfig) {
     let market_price_endpoints = &cipherscan_config.market_price_endpoints;
     tracing::info!(
-        target: "zinder::compat::cipherscan",
-        event = "cipherscan_adapter_started",
+        target: "zinder::cipherscan",
+        event = "cipherscan_started",
         network = encode_zinder_native_chain_name(cipherscan_config.network),
         listen_addr = %cipherscan_config.listen_addr,
         explorer_query_endpoint = %redact_endpoint_url(&cipherscan_config.explorer_query_endpoint),
@@ -309,14 +309,14 @@ mod tests {
             bearer_token_path: None,
             bearer_token: None,
         };
-        let capture = LogCapture::install_for_target("zinder::compat::cipherscan");
+        let capture = LogCapture::install_for_target("zinder::cipherscan");
 
         log_adapter_started(&cipherscan_config);
 
         let events = capture.events();
         let started = events
             .iter()
-            .find(|event| event.field("event") == Some("cipherscan_adapter_started"))
+            .find(|event| event.field("event") == Some("cipherscan_started"))
             .ok_or("the started event must be logged")?;
         for (field, logged) in &started.fields {
             assert!(

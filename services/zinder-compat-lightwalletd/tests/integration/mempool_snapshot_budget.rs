@@ -22,10 +22,6 @@ use zinder_ingest::{
 use zinder_proto::compat::lightwalletd::{
     self, compact_tx_streamer_client::CompactTxStreamerClient,
 };
-use zinder_query::{
-    RocksDbCanonicalReader, RocksDbWalletReader, WalletServingPairSlot, WalletServingQuery,
-    WalletServingReadPair,
-};
 use zinder_runtime::{ClientAddressSource, ComposedReadiness, Readiness, public_grpc_server};
 use zinder_source::{MempoolSourceEntry, NodeSource};
 use zinder_store::{
@@ -34,6 +30,10 @@ use zinder_store::{
 use zinder_testkit::{
     CanonicalBaseline, CanonicalWriterFixture, ChainFixture, MockMempoolSource,
     MockMempoolSourceControl, MockNodeSource, sample_regtest_upgrade_activations,
+};
+use zinder_wallet_query::{
+    RocksDbCanonicalReader, RocksDbWalletReader, WalletServingPairSlot, WalletServingQuery,
+    WalletServingReadPair,
 };
 
 type TestOutcome<T> = eyre::Result<T>;

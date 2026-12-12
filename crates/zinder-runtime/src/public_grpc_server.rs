@@ -1,6 +1,6 @@
 //! The gRPC server that every public Zinder listener serves with.
 //!
-//! `zinder-query`, `zinder-compat-lightwalletd`, and `zinder-explorer` accept
+//! `zinder-wallet-query`, `zinder-lightwalletd`, and `zinder-explorer` accept
 //! connections from clients Zinder does not control. [`public_grpc_server`]
 //! gives them one transport policy:
 //!
@@ -117,7 +117,9 @@ pub use self::response_compression::ResponseCompression;
 use self::send_stall::ResponseCancellation;
 pub use self::send_stall::{GrpcSendStall, GrpcSendStallLayer};
 pub use self::serving::{PublicGrpcRouter, PublicGrpcServer};
-pub use self::tls::{PublicGrpcTls, PublicGrpcTlsSection, QueryTlsSection, guard_public_grpc_bind};
+pub use self::tls::{
+    PublicGrpcTls, PublicGrpcTlsSection, WalletQueryTlsSection, guard_public_grpc_bind,
+};
 pub(crate) use self::wallet_rpc_metrics::{RANGE_BLOCKS, RANGE_DURATION, WalletRpcMethod};
 pub use self::wallet_rpc_metrics::{WalletRpcMetrics, WalletRpcMetricsLayer};
 use self::{
@@ -372,10 +374,10 @@ pub enum ClientAddressSource {
 }
 
 impl ClientAddressSource {
-    /// The source for a listener whose `trust_proxy_client_address` setting
+    /// The source for a listener whose `trust_client_address_header` setting
     /// is `trusted`.
     #[must_use]
-    pub const fn from_trust_proxy_client_address(trusted: bool) -> Self {
+    pub const fn from_trust_client_address_header(trusted: bool) -> Self {
         if trusted {
             Self::ProxyHeader
         } else {
@@ -383,9 +385,9 @@ impl ClientAddressSource {
         }
     }
 
-    /// The `trust_proxy_client_address` setting that selects this source.
+    /// The `trust_client_address_header` setting that selects this source.
     #[must_use]
-    pub const fn trust_proxy_client_address(self) -> bool {
+    pub const fn trust_client_address_header(self) -> bool {
         matches!(self, Self::ProxyHeader)
     }
 }

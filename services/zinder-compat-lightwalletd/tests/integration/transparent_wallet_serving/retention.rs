@@ -1,5 +1,5 @@
 use tokio::sync::Notify;
-use zinder_query::{QueryError, WalletQueryApi as _};
+use zinder_wallet_query::{QueryError, WalletQueryApi as _};
 
 use super::*;
 

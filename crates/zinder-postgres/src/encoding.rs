@@ -9,7 +9,7 @@ use zinder_core::{
     NetworkUpgradeActivationsFingerprint, ShieldedProtocol, TransparentLock, TransparentOutputFact,
     UnixTimestampMillis, decode_canonical_block_replay,
 };
-use zinder_segments::RawBlockTransactionSlice;
+use zinder_segment_format::RawBlockTransactionSlice;
 use zinder_store::{
     ArtifactFamily, CanonicalActivationSchedule, ChainEpochCommitted, ChainEvent,
     ChainEventCursorAnchor, ChainEventEnvelope, ChainEventLocator, ChainEventStreamFamily,

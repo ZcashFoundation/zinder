@@ -1,6 +1,6 @@
 //! Structural assertions on [`StartupPhase`] event emission.
 //!
-//! These tests pair the structured phase API with [`LogCapture`] so the
+//! These tests pair the structured stage API with [`LogCapture`] so the
 //! "entry plus outcome" contract every service binary depends on does not
 //! silently regress. They live in `zinder-runtime`'s integration tier
 //! (not under `tests/live/`) because they exercise the in-process tracing
@@ -8,7 +8,7 @@
 
 #![allow(
     missing_docs,
-    reason = "Integration test names describe the phase-emission contract under test."
+    reason = "Integration test names describe the stage-emission contract under test."
 )]
 
 use tracing::Level;
@@ -18,8 +18,8 @@ use zinder_testkit::LogCapture;
 #[test]
 fn complete_emits_entry_then_ok_exit() {
     let capture = LogCapture::install_for_target("zinder::startup");
-    let phase = StartupPhase::OpenStorage.start();
-    phase.complete();
+    let stage = StartupPhase::OpenStorage.start();
+    stage.complete();
 
     let events = capture.events();
     assert_eq!(
@@ -27,10 +27,10 @@ fn complete_emits_entry_then_ok_exit() {
         2,
         "complete must emit exactly one entry and one exit event",
     );
-    assert_eq!(events[0].field("phase"), Some("open_storage"));
-    assert_eq!(events[0].field("phase_state"), Some("entry"));
-    assert_eq!(events[1].field("phase"), Some("open_storage"));
-    assert_eq!(events[1].field("phase_state"), Some("exit"));
+    assert_eq!(events[0].field("stage"), Some("open_storage"));
+    assert_eq!(events[0].field("stage_state"), Some("entry"));
+    assert_eq!(events[1].field("stage"), Some("open_storage"));
+    assert_eq!(events[1].field("stage_state"), Some("exit"));
     assert_eq!(events[1].field("outcome"), Some("ok"));
     assert_eq!(events[0].level, Level::INFO);
     assert_eq!(events[1].level, Level::INFO);
@@ -43,13 +43,13 @@ fn complete_emits_entry_then_ok_exit() {
 #[test]
 fn fail_emits_failed_exit_with_reason() {
     let capture = LogCapture::install_for_target("zinder::startup");
-    let phase = StartupPhase::ConnectNode.start();
-    phase.fail(&"upstream node refused connection");
+    let stage = StartupPhase::ConnectNode.start();
+    stage.fail(&"upstream node refused connection");
 
     let events = capture.events();
     assert_eq!(events.len(), 2);
     let exit = &events[1];
-    assert_eq!(exit.field("phase_state"), Some("exit"));
+    assert_eq!(exit.field("stage_state"), Some("exit"));
     assert_eq!(exit.field("outcome"), Some("failed"));
     assert_eq!(
         exit.field("reason"),
@@ -61,13 +61,13 @@ fn fail_emits_failed_exit_with_reason() {
 fn drop_without_close_emits_aborted_outcome() {
     let capture = LogCapture::install_for_target("zinder::startup");
     {
-        let _phase = StartupPhase::CheckSchema.start();
+        let _stage = StartupPhase::CheckSchema.start();
         // No complete() and no fail(): the guard is dropped at scope exit.
     }
 
     let events = capture.events();
     assert_eq!(events.len(), 2);
-    assert_eq!(events[1].field("phase_state"), Some("exit"));
+    assert_eq!(events[1].field("stage_state"), Some("exit"));
     assert_eq!(events[1].field("outcome"), Some("aborted"));
     assert!(
         events[1].field("reason").is_none(),
@@ -76,7 +76,7 @@ fn drop_without_close_emits_aborted_outcome() {
 }
 
 #[test]
-fn ordered_phases_keep_their_individual_entry_exit_pairs() {
+fn ordered_stages_keep_their_individual_entry_exit_pairs() {
     let capture = LogCapture::install_for_target("zinder::startup");
     StartupPhase::LoadConfig.start().complete();
     StartupPhase::OpenStorage.start().complete();
@@ -84,12 +84,12 @@ fn ordered_phases_keep_their_individual_entry_exit_pairs() {
     StartupPhase::Ready.start().complete();
 
     let events = capture.events();
-    let phase_sequence: Vec<&str> = events
+    let stage_sequence: Vec<&str> = events
         .iter()
-        .filter_map(|event| event.field("phase"))
+        .filter_map(|event| event.field("stage"))
         .collect();
     assert_eq!(
-        phase_sequence,
+        stage_sequence,
         vec![
             "load_config",
             "load_config",
@@ -100,6 +100,6 @@ fn ordered_phases_keep_their_individual_entry_exit_pairs() {
             "ready",
             "ready",
         ],
-        "each phase emits one entry then one exit, in the order it was started",
+        "each stage emits one entry then one exit, in the order it was started",
     );
 }

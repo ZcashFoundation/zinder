@@ -25,7 +25,7 @@ use zinder_runtime::{
     ServedChainStatus, install_metrics_recorder, serve_http,
 };
 
-use crate::cli::ServiceRole;
+use crate::cli::RuntimeService;
 
 const OPS_MAX_REQUEST_BODY_BYTES: usize = 4 * 1024;
 const OPS_MAX_CONNECTIONS: usize = 64;
@@ -93,7 +93,7 @@ pub struct RoleOpsSnapshot {
     #[serde(skip)]
     pub(crate) ops_addr: Option<SocketAddr>,
     #[serde(skip)]
-    pub(crate) role_kind: ServiceRole,
+    pub(crate) role_kind: RuntimeService,
     #[serde(skip)]
     pub(crate) capabilities: Vec<String>,
     #[serde(skip)]
@@ -105,7 +105,7 @@ pub struct RoleOpsSnapshot {
 impl RoleOpsSnapshot {
     /// Creates an initial `starting` snapshot for a role.
     #[must_use]
-    pub fn starting(role: ServiceRole, required: bool, ops_addr: Option<SocketAddr>) -> Self {
+    pub fn starting(role: RuntimeService, required: bool, ops_addr: Option<SocketAddr>) -> Self {
         Self {
             role: role.label(),
             required,
@@ -133,7 +133,7 @@ pub struct SharedOpsState {
 
 #[derive(Debug)]
 struct OpsStateInner {
-    mode: &'static str,
+    command: &'static str,
     preset: &'static str,
     network_name: &'static str,
     stage: StartupStage,
@@ -160,14 +160,14 @@ impl SharedOpsState {
     /// Constructs initial operational state prior to launching child roles.
     #[must_use]
     pub fn new(
-        mode: &'static str,
+        command: &'static str,
         preset: &'static str,
         network_name: &'static str,
         roles: Vec<RoleOpsSnapshot>,
     ) -> Self {
         Self {
             inner: Arc::new(RwLock::new(OpsStateInner {
-                mode,
+                command,
                 preset,
                 network_name,
                 stage: StartupStage::BootstrappingCanonical,
@@ -190,7 +190,7 @@ impl SharedOpsState {
 
     /// Snapshots all child internal operational addresses currently alive.
     #[must_use]
-    pub fn scrape_targets(&self) -> Vec<(ServiceRole, SocketAddr)> {
+    pub fn scrape_targets(&self) -> Vec<(RuntimeService, SocketAddr)> {
         let guard = self.inner.read();
         guard
             .roles
@@ -207,8 +207,8 @@ impl SharedOpsState {
         self.inner.read().network_name
     }
 
-    fn mode(&self) -> &'static str {
-        self.inner.read().mode
+    fn command(&self) -> &'static str {
+        self.inner.read().command
     }
 
     fn preset(&self) -> &'static str {
@@ -229,7 +229,7 @@ impl SharedOpsState {
 
     fn public_status(&self) -> OpsStatus {
         let guard = self.inner.read();
-        let served_chain = [ServiceRole::Query, ServiceRole::Lightwalletd]
+        let served_chain = [RuntimeService::WalletQuery, RuntimeService::Lightwalletd]
             .iter()
             .find_map(|role| {
                 guard
@@ -244,9 +244,11 @@ impl SharedOpsState {
             version: env!("CARGO_PKG_VERSION"),
             git_commit: BUILD_GIT_COMMIT,
             network: guard.network_name,
-            cause: guard.stage.as_str(),
-            mode: Some(guard.mode),
-            preset: Some(guard.preset),
+            state: zinder_runtime::OpsState::Supervisor {
+                command: guard.command,
+                preset: guard.preset,
+                stage: guard.stage.as_str(),
+            },
             served_chain: served_chain.unwrap_or_default(),
         }
     }
@@ -267,10 +269,10 @@ impl SharedOpsState {
             .max();
         ReadyzResponseBody {
             status: guard.readiness_status(),
-            mode: guard.mode,
+            command: guard.command,
             preset: guard.preset,
             network: guard.network_name,
-            phase: guard.stage,
+            stage: guard.stage,
             current_height,
             target_height,
             roles: guard.roles.clone(),
@@ -331,7 +333,7 @@ impl Drop for SupervisorOpsHandle {
 struct HealthzBody {
     status: &'static str,
     service: &'static str,
-    mode: &'static str,
+    command: &'static str,
     preset: &'static str,
     version: &'static str,
     git_commit: &'static str,
@@ -342,10 +344,10 @@ struct HealthzBody {
 #[derive(Serialize)]
 struct ReadyzResponseBody {
     status: &'static str,
-    mode: &'static str,
+    command: &'static str,
     preset: &'static str,
     network: &'static str,
-    phase: StartupStage,
+    stage: StartupStage,
     #[serde(skip_serializing_if = "Option::is_none")]
     current_height: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -400,7 +402,7 @@ pub async fn spawn_supervisor_ops(
     let healthz = HealthzBody {
         status: "alive",
         service: "zinder",
-        mode: shared.mode(),
+        command: shared.command(),
         preset: shared.preset(),
         version: env!("CARGO_PKG_VERSION"),
         git_commit: BUILD_GIT_COMMIT,
@@ -489,7 +491,7 @@ async fn handle_metrics(State(state): State<SupervisorHttpState>) -> (StatusCode
     .set(1.0);
     metrics::gauge!(
         "zinder_supervisor_ready",
-        "mode" => summary.mode,
+        "command" => summary.command,
         "preset" => summary.preset,
         "network" => summary.network
     )
@@ -511,7 +513,7 @@ async fn handle_metrics(State(state): State<SupervisorHttpState>) -> (StatusCode
 
 async fn aggregate_prometheus_metrics(
     local_metrics: &str,
-    targets: &[(ServiceRole, SocketAddr)],
+    targets: &[(RuntimeService, SocketAddr)],
 ) -> String {
     let mut output = String::with_capacity(local_metrics.len() + targets.len() * 2048);
     let mut seen_headers = HashSet::new();
@@ -520,7 +522,7 @@ async fn aggregate_prometheus_metrics(
     for &(role, addr) in targets {
         if let Ok((StatusCode::OK, body)) = http_get_localhost(addr, "/metrics").await {
             let _ = writeln!(output, "# child_role: {}", role.label());
-            append_prometheus_section(&mut output, &body, role.binary_name(), &mut seen_headers);
+            append_prometheus_section(&mut output, &body, role.service_name(), &mut seen_headers);
         }
     }
     output
@@ -778,23 +780,23 @@ mod tests {
 
         let mut output = String::new();
         let mut seen = HashSet::new();
-        append_prometheus_section(&mut output, query_metrics, "zinder-query", &mut seen);
+        append_prometheus_section(&mut output, query_metrics, "zinder-wallet-query", &mut seen);
         append_prometheus_section(
             &mut output,
             compat_metrics,
-            "zinder-compat-lightwalletd",
+            "zinder-lightwalletd",
             &mut seen,
         );
 
         assert!(output.contains(
-            "zinder_rocksdb_property{service=\"zinder-query\",cf=\"default\",store_role=\"canonical_secondary\"} 123"
+            "zinder_rocksdb_property{service=\"zinder-wallet-query\",cf=\"default\",store_role=\"canonical_secondary\"} 123"
         ));
         assert!(output.contains(
-            "zinder_rocksdb_property{service=\"zinder-compat-lightwalletd\",cf=\"default\",store_role=\"canonical_secondary\"} 456"
+            "zinder_rocksdb_property{service=\"zinder-lightwalletd\",cf=\"default\",store_role=\"canonical_secondary\"} 456"
         ));
         assert!(output.contains("zinder_child_ready{service=\"custom-query\",other=\"a,b\"} 1"));
-        assert!(output.contains("zinder_bare_counter{service=\"zinder-query\"} 42"));
-        assert!(output.contains("zinder_empty_braces{service=\"zinder-query\"} 7"));
+        assert!(output.contains("zinder_bare_counter{service=\"zinder-wallet-query\"} 42"));
+        assert!(output.contains("zinder_empty_braces{service=\"zinder-wallet-query\"} 7"));
         assert_eq!(
             output
                 .matches("# HELP zinder_rocksdb_property Sample RocksDB property.")
@@ -810,20 +812,20 @@ mod tests {
             snapshot.ready = true;
             snapshot
         };
-        let mut materializer = RoleOpsSnapshot::starting(ServiceRole::Materializer, false, None);
+        let mut materializer = RoleOpsSnapshot::starting(RuntimeService::Materializer, false, None);
         "exited".clone_into(&mut materializer.state);
         let shared = SharedOpsState::new(
             "serve",
             "explorer",
             "zcash-regtest",
             vec![
-                ready(ServiceRole::Ingest),
+                ready(RuntimeService::Ingest),
                 materializer,
-                ready(ServiceRole::Projector),
-                ready(ServiceRole::Query),
-                ready(ServiceRole::Lightwalletd),
-                ready(ServiceRole::Explorer),
-                ready(ServiceRole::Cipherscan),
+                ready(RuntimeService::Projector),
+                ready(RuntimeService::WalletQuery),
+                ready(RuntimeService::Lightwalletd),
+                ready(RuntimeService::Explorer),
+                ready(RuntimeService::Cipherscan),
             ],
         );
         shared.set_stage(StartupStage::Ready);
@@ -833,7 +835,7 @@ mod tests {
 
     #[test]
     fn shared_ops_state_aggregates_capabilities_and_required_heights() {
-        let mut query = RoleOpsSnapshot::starting(ServiceRole::Query, true, None);
+        let mut query = RoleOpsSnapshot::starting(RuntimeService::WalletQuery, true, None);
         query.ready = true;
         query.current_height = Some(150);
         query.target_height = Some(151);
@@ -842,7 +844,7 @@ mod tests {
             "wallet.read.address_txids_v1".to_owned(),
         ];
 
-        let mut compat = RoleOpsSnapshot::starting(ServiceRole::Lightwalletd, true, None);
+        let mut compat = RoleOpsSnapshot::starting(RuntimeService::Lightwalletd, true, None);
         compat.ready = true;
         compat.current_height = Some(148);
         compat.target_height = Some(150);
@@ -851,7 +853,7 @@ mod tests {
             "lightwalletd.compat.v1".to_owned(),
         ];
 
-        let mut helper = RoleOpsSnapshot::starting(ServiceRole::Explorer, false, None);
+        let mut helper = RoleOpsSnapshot::starting(RuntimeService::Explorer, false, None);
         helper.current_height = Some(10);
         helper.target_height = Some(999);
 

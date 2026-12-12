@@ -11,7 +11,7 @@ const HEALTHCHECK_ROLES: &[&str] = &[
     "ingest",
     "projector",
     "materializer",
-    "query",
+    "wallet-query",
     "lightwalletd",
     "explorer",
 ];
@@ -36,36 +36,36 @@ const RELEASE_CONFIG_CASES: &[RoleReleaseConfigCase] = &[
         required_env: &[("ZINDER_NETWORK__NAME", "zcash-regtest")],
     },
     RoleReleaseConfigCase {
-        role: "query",
-        listeners: &[("ops", "[::]:9106"), ("query", "[::]:9102")],
+        role: "wallet-query",
+        listeners: &[("ops", "[::]:9106"), ("wallet_query", "[::]:9102")],
         required_env: &[
             ("ZINDER_NETWORK__NAME", "zcash-regtest"),
             ("ZINDER_STORAGE__PATH", "/var/lib/zinder/canonical"),
             (
                 "ZINDER_STORAGE__SECONDARY_PATH",
-                "/var/lib/zinder/query/canonical-secondary",
+                "/var/lib/zinder/wallet-query/canonical-secondary",
             ),
             ("ZINDER_WALLET__PATH", "/var/lib/zinder/wallet"),
             (
                 "ZINDER_WALLET__SECONDARY_PATH",
-                "/var/lib/zinder/query/wallet-secondary",
+                "/var/lib/zinder/wallet-query/wallet-secondary",
             ),
         ],
     },
     RoleReleaseConfigCase {
         role: "lightwalletd",
-        listeners: &[("ops", "[::]:9107"), ("compat", "[::]:9067")],
+        listeners: &[("ops", "[::]:9107"), ("lightwalletd", "[::]:9067")],
         required_env: &[
             ("ZINDER_NETWORK__NAME", "zcash-regtest"),
             ("ZINDER_STORAGE__PATH", "/var/lib/zinder/canonical"),
             (
                 "ZINDER_STORAGE__SECONDARY_PATH",
-                "/var/lib/zinder/compat/canonical-secondary",
+                "/var/lib/zinder/lightwalletd/canonical-secondary",
             ),
             ("ZINDER_WALLET__PATH", "/var/lib/zinder/wallet"),
             (
                 "ZINDER_WALLET__SECONDARY_PATH",
-                "/var/lib/zinder/compat/wallet-secondary",
+                "/var/lib/zinder/lightwalletd/wallet-secondary",
             ),
         ],
     },

@@ -35,7 +35,7 @@ def main():
                    "--writer", args.writer, "--output", str(output), "--policy", str(policy),
                    "--blocks", "32", "--width", "4", "--pairs", "2", "--clients", "2",
                    "--repetitions", "4"]
-        environment = {**os.environ, "ZINDER_NETWORK": "invalid-inherited-network"}
+        environment = {**os.environ, "ZINDER_NETWORK__NAME": "invalid-inherited-network"}
         result = subprocess.run(command, stdout=subprocess.DEVNULL, env=environment, check=False)
         if result.returncode:
             for log in sorted(output.rglob("*.log")):

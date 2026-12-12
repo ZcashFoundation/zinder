@@ -1,12 +1,12 @@
 # Wallet data plane
 
-This page describes what the native `zinder.v1.wallet.WalletQuery` gRPC service returns and the rules a client can rely on: which reads agree with each other, how ranges and pages are bounded, and which errors to handle. It is for developers who build a wallet backend or SDK against `zinder-query`. Clients of the lightwalletd protocol use `zinder-compat-lightwalletd` instead, described in [Lightwalletd compatibility](../reference/lightwalletd-compatibility.md).
+This page describes what the native `zinder.v1.wallet.WalletQuery` gRPC service returns and the rules a client can rely on: which reads agree with each other, how ranges and pages are bounded, and which errors to handle. It is for developers who build a wallet backend or SDK against `zinder-wallet-query`. Clients of the lightwalletd protocol use `zinder-lightwalletd` instead, described in [Lightwalletd compatibility](../reference/lightwalletd-compatibility.md).
 
 Zinder serves public chain data. Keys, trial decryption, note and account state, and transaction building stay in the wallet, as [Overview](overview.md) explains. The reasons for this API shape are recorded in [ADR-0014](../adrs/0014-consumer-neutral-wallet-data-plane.md) and [ADR-0015](../adrs/0015-wallet-runtime-composition.md). Capability strings are listed in [Capabilities](../reference/capabilities.md), and error reasons with their retry rules in [Error vocabulary](../reference/error-vocabulary.md).
 
 ## How reads stay consistent
 
-Zinder publishes the chain as a sequence of numbered, immutable snapshots called chain epochs. Each time ingest commits new blocks or a reorg, it creates a new epoch, and `zinder-query` starts serving it. An epoch names one visible tip, one settled tip, and the stored data that belongs to that chain.
+Zinder publishes the chain as a sequence of numbered, immutable snapshots called chain epochs. Each time ingest commits new blocks or a reorg, it creates a new epoch, and `zinder-wallet-query` starts serving it. An epoch names one visible tip, one settled tip, and the stored data that belongs to that chain.
 
 Each stored chain lookup answers from exactly one epoch. A unary response carries it in `chain_view.chain_epoch`. A range or transparent-address stream sends it once in a leading header message. `FullBlocksInRange` repeats it on every chunk. One response therefore never mixes data from two branches of a reorg.
 
@@ -150,7 +150,7 @@ The service advertises a method's capability string only when this deployment ca
 | `BroadcastTransaction` | Typed broadcast outcome | A `[node]` endpoint is configured |
 | `ServerInfo` | Network, contract revision, capabilities, broadcast node | Always, not gated |
 
-"Always" means in the release `zinder-query` binary, which requires ingest control and a wallet-serving store. `Transaction`, `MempoolSnapshot`, and `MempoolEvents` also need ingest control to serve mempool lookups, which a release `zinder-ingest` always does; [Capabilities](../reference/capabilities.md) lists each condition. Hashes in native messages are 64-character hex strings in RPC byte order. Compact transaction ids are 32 bytes in protocol byte order. [Public interfaces](public-interfaces.md#wire-conventions) owns these conventions.
+"Always" means in the release `zinder-wallet-query` binary, which requires ingest control and a wallet-serving store. `Transaction`, `MempoolSnapshot`, and `MempoolEvents` also need ingest control to serve mempool lookups, which a release `zinder-ingest` always does; [Capabilities](../reference/capabilities.md) lists each condition. Hashes in native messages are 64-character hex strings in RPC byte order. Compact transaction ids are 32 bytes in protocol byte order. [Public interfaces](public-interfaces.md#wire-conventions) owns these conventions.
 
 ## Compact blocks
 
@@ -216,7 +216,7 @@ Full blocks exist only when ingest writes raw block segments, which requires `st
 RocksDB first sync stores a checkpoint at every height by default with
 `wallet-serving` coverage and Explorer views off. PostgreSQL writes a
 checkpoint at every constructed height with the `light-wallet` deployment
-profile. PostgreSQL Explorer and ingest without a deployment profile, and
+profile. PostgreSQL Explorer and ingest without a deployment preset, and
 RocksDB with Explorer views or `explicit` coverage, default to checkpoints
 every 100 blocks and at the build tip. Live following stores one per block.
 The RocksDB background pass fills missing settled checkpoints according to
@@ -234,13 +234,13 @@ The query hands each tree state to its adapters as typed per-pool frontier bytes
 | A request needs reconstruction and its admission deadline expires, or every waiting place is taken | `RESOURCE_EXHAUSTED`, `TREE_STATE_REPLAY_LIMIT_REACHED` |
 | A required seed checkpoint or retained header is missing, or replayed history does not link or reach the recorded tree sizes | `UNAVAILABLE`, `STORAGE_UNAVAILABLE` (store damage) |
 
-Stored checkpoints and settled cache hits bypass rebuild admission. Each process has one rebuild slot per available CPU. The default wait for a slot is 2 seconds, with a maximum setting of 5 seconds. The same deadline applies across reader replacements. Set `query.tree_state_replay_wait_ms` for native query or `compat.tree_state_replay_wait_ms` for wallet-serving lightwalletd.
+Stored checkpoints and settled cache hits bypass rebuild admission. Each process has one rebuild slot per available CPU. The default wait for a slot is 2 seconds, with a maximum setting of 5 seconds. The same deadline applies across reader replacements. Set `wallet_query.tree_state_replay_wait_ms` for native query or `lightwalletd.tree_state_replay_wait_ms` for wallet-serving lightwalletd.
 
 On PostgreSQL light-wallet deployments, preparation admits one replay per
 available CPU, with a minimum of two slots to overlap reads with hashing.
 Preparation reads the target header and projects shielded commitments without
 reading transparent supplements. A prepared replay gets a fresh wait of
-`compat.tree_state_replay_wait_ms` for a hashing slot. It releases its
+`lightwalletd.tree_state_replay_wait_ms` for a hashing slot. It releases its
 preparation slot when the hashing worker starts or when its last caller
 disconnects while it waits for hashing.
 
@@ -250,9 +250,9 @@ inputs. A missing pinned header at or below the published tip is storage damage.
 See [lightwalletd tree-state statuses](../reference/lightwalletd-compatibility.md#gettreestate-and-getlatesttreestate)
 for the retry response when a reorg invalidates the pin.
 
-The default waiting capacity is 64 requests per hashing slot. A request joining an existing rebuild uses one waiting place, including while the rebuild is running. Set `query.tree_state_replay_waiters_per_slot` or `compat.tree_state_replay_waiters_per_slot` to a value from 1 to 256. A disconnect releases the caller's place. Other callers keep their place in the queue and can still receive the answer. When the last caller leaves, the worker can stop at its next cancellation check. The slot becomes available when the worker exits.
+The default waiting capacity is 64 requests per hashing slot. A request joining an existing rebuild uses one waiting place, including while the rebuild is running. Set `wallet_query.tree_state_replay_waiters_per_slot` or `lightwalletd.tree_state_replay_waiters_per_slot` to a value from 1 to 256. A disconnect releases the caller's place. Other callers keep their place in the queue and can still receive the answer. When the last caller leaves, the worker can stop at its next cancellation check. The slot becomes available when the worker exits.
 
-A single rebuild in dense history can exceed the default 2-second wait. Retry a refused request after a short delay. `zinder_query_tree_state_replay_refusals_total` counts refusals by reason.
+A single rebuild in dense history can exceed the default 2-second wait. Retry a refused request after a short delay. `zinder_wallet_query_tree_state_replay_refusals_total` counts refusals by reason.
 
 `LatestTreeStateCheckpoint(at_epoch_id)` returns the newest stored checkpoint at or below the visible tip.
 
@@ -302,7 +302,7 @@ On a store whose history starts after a checkpoint, an unpinned lookup still rep
 
 ## Mempool
 
-The writer, `zinder-ingest`, owns the live mempool view. `zinder-query` forwards mempool reads to it through ingest control and keeps no mempool copy of its own. [ADR-0012](../adrs/0012-mempool-topology-and-retention.md) describes the topology and retention.
+The writer, `zinder-ingest`, owns the live mempool view. `zinder-wallet-query` forwards mempool reads to it through ingest control and keeps no mempool copy of its own. [ADR-0012](../adrs/0012-mempool-topology-and-retention.md) describes the topology and retention.
 
 `MempoolSnapshot(max_entries, from_cursor)` returns one page of the current mempool:
 
@@ -437,7 +437,7 @@ Call `TransparentAddressBalances` with 1 to 256 selectors to sum confirmed unspe
 - The method is advertised when `[node]` is configured. The query does not contact its nodes at startup. It verifies each endpoint on first contact, and a broadcast fails with the retryable `NODE_UNAVAILABLE` until one passes.
 - With `[node_fallbacks.N]` configured, a broadcast tries the verified endpoints in order and moves to the next one when an endpoint is unreachable or rejects the transaction's consensus branch. If an earlier endpoint was unreachable, a later `duplicate` or `queued` answer is reported as `accepted`, because the unreachable endpoint may have accepted the transaction.
 - A transaction larger than 2,000,000 bytes fails with `INVALID_ARGUMENT` and `BROADCAST_TRANSACTION_TOO_LARGE`.
-- The process forwards at most 16 MiB of transactions at once. A broadcast that does not fit fails at once with `UNAVAILABLE` and `BROADCAST_BUDGET_EXHAUSTED` and reaches no node. `zinder_query_broadcast_budget_refusals_total` counts refusals.
+- The process forwards at most 16 MiB of transactions at once. A broadcast that does not fit fails at once with `UNAVAILABLE` and `BROADCAST_BUDGET_EXHAUSTED` and reaches no node. `zinder_wallet_query_broadcast_budget_refusals_total` counts refusals.
 
 A node verdict is a successful response, not a gRPC error:
 

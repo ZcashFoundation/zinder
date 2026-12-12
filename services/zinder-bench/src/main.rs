@@ -49,7 +49,7 @@ const DEFAULT_TO_HEIGHT: u32 = 200_000;
 const DEFAULT_SEGMENT_BLOCKS: u32 = 1_000;
 const DEFAULT_FETCH_CONCURRENCY: u32 = 16;
 const DEFAULT_CAPTURE_PREPARE_CONCURRENCY: u32 = 10;
-const DEFAULT_REQUEST_TIMEOUT_SECS: u64 = 30;
+const DEFAULT_REQUEST_TIMEOUT_SECONDS: u64 = 30;
 const DEFAULT_MAX_RESPONSE_BYTES: u64 = 256 * 1024 * 1024;
 
 #[derive(Parser)]
@@ -106,10 +106,10 @@ struct CaptureArgs {
     #[arg(long)]
     network: String,
     /// Zebra JSON-RPC base URL.
-    #[arg(long = "json-rpc-addr")]
+    #[arg(long = "node-json-rpc-addr")]
     json_rpc_addr: String,
     /// Optional node cookie file path.
-    #[arg(long = "node-auth-cookie")]
+    #[arg(long = "node-auth-cookie-path")]
     node_auth_cookie: Option<PathBuf>,
     /// First block height to capture.
     #[arg(long = "from-height", default_value_t = DEFAULT_FROM_HEIGHT)]
@@ -130,10 +130,10 @@ struct CaptureArgs {
     )]
     prepare_concurrency: u32,
     /// Per-request source timeout in seconds.
-    #[arg(long = "request-timeout-secs", default_value_t = DEFAULT_REQUEST_TIMEOUT_SECS)]
-    request_timeout_secs: u64,
+    #[arg(long = "node-request-timeout-seconds", default_value_t = DEFAULT_REQUEST_TIMEOUT_SECONDS)]
+    request_timeout_seconds: u64,
     /// Maximum JSON-RPC response body size in bytes.
-    #[arg(long = "max-response-bytes", default_value_t = DEFAULT_MAX_RESPONSE_BYTES)]
+    #[arg(long = "node-max-response-bytes", default_value_t = DEFAULT_MAX_RESPONSE_BYTES)]
     max_response_bytes: u64,
     /// Destination fixture directory.
     #[arg(long = "out")]
@@ -149,16 +149,16 @@ struct CaptureCanonicalFixtureCheckpointsArgs {
     #[arg(long)]
     network: String,
     /// Zebra JSON-RPC base URL.
-    #[arg(long = "json-rpc-addr")]
+    #[arg(long = "node-json-rpc-addr")]
     json_rpc_addr: String,
     /// Optional node cookie file path.
-    #[arg(long = "node-auth-cookie")]
+    #[arg(long = "node-auth-cookie-path")]
     node_auth_cookie: Option<PathBuf>,
     /// Per-request source timeout in seconds.
-    #[arg(long = "request-timeout-secs", default_value_t = DEFAULT_REQUEST_TIMEOUT_SECS)]
-    request_timeout_secs: u64,
+    #[arg(long = "node-request-timeout-seconds", default_value_t = DEFAULT_REQUEST_TIMEOUT_SECONDS)]
+    request_timeout_seconds: u64,
     /// Maximum JSON-RPC response body size in bytes.
-    #[arg(long = "max-response-bytes", default_value_t = DEFAULT_MAX_RESPONSE_BYTES)]
+    #[arg(long = "node-max-response-bytes", default_value_t = DEFAULT_MAX_RESPONSE_BYTES)]
     max_response_bytes: u64,
 }
 
@@ -171,19 +171,19 @@ struct CaptureTipReplayCheckpointsArgs {
     #[arg(long)]
     network: String,
     /// Zebra JSON-RPC base URL.
-    #[arg(long = "json-rpc-addr")]
+    #[arg(long = "node-json-rpc-addr")]
     json_rpc_addr: String,
     /// Optional node cookie file path.
-    #[arg(long = "node-auth-cookie")]
+    #[arg(long = "node-auth-cookie-path")]
     node_auth_cookie: Option<PathBuf>,
     /// Concurrent `z_gettreestate` requests issued against the node.
     #[arg(long = "fetch-concurrency", default_value_t = DEFAULT_FETCH_CONCURRENCY)]
     fetch_concurrency: u32,
     /// Per-request source timeout in seconds.
-    #[arg(long = "request-timeout-secs", default_value_t = DEFAULT_REQUEST_TIMEOUT_SECS)]
-    request_timeout_secs: u64,
+    #[arg(long = "node-request-timeout-seconds", default_value_t = DEFAULT_REQUEST_TIMEOUT_SECONDS)]
+    request_timeout_seconds: u64,
     /// Maximum JSON-RPC response body size in bytes.
-    #[arg(long = "max-response-bytes", default_value_t = DEFAULT_MAX_RESPONSE_BYTES)]
+    #[arg(long = "node-max-response-bytes", default_value_t = DEFAULT_MAX_RESPONSE_BYTES)]
     max_response_bytes: u64,
 }
 
@@ -285,8 +285,11 @@ async fn run_capture_tip_replay_checkpoints(
         &args.json_rpc_addr,
         node_auth,
         ZebraJsonRpcSourceOptions {
-            request_timeout: Duration::from_secs(args.request_timeout_secs),
-            max_response_bytes: require_nonzero_u64(args.max_response_bytes, "max-response-bytes")?,
+            request_timeout: Duration::from_secs(args.request_timeout_seconds),
+            max_response_bytes: require_nonzero_u64(
+                args.max_response_bytes,
+                "node-max-response-bytes",
+            )?,
             broadcast_timeout: None,
             ..ZebraJsonRpcSourceOptions::default()
         },
@@ -324,8 +327,11 @@ async fn run_capture_canonical_fixture_checkpoints(
         &args.json_rpc_addr,
         node_auth,
         ZebraJsonRpcSourceOptions {
-            request_timeout: Duration::from_secs(args.request_timeout_secs),
-            max_response_bytes: require_nonzero_u64(args.max_response_bytes, "max-response-bytes")?,
+            request_timeout: Duration::from_secs(args.request_timeout_seconds),
+            max_response_bytes: require_nonzero_u64(
+                args.max_response_bytes,
+                "node-max-response-bytes",
+            )?,
             broadcast_timeout: None,
             ..ZebraJsonRpcSourceOptions::default()
         },
@@ -359,8 +365,11 @@ async fn run_capture(args: CaptureArgs) -> Result<(), BenchError> {
         segment_blocks: require_nonzero_u32(args.segment_blocks, "segment-blocks")?,
         fetch_concurrency: require_nonzero_u32(args.fetch_concurrency, "fetch-concurrency")?,
         prepare_concurrency: require_nonzero_u32(args.prepare_concurrency, "prepare-concurrency")?,
-        request_timeout: Duration::from_secs(args.request_timeout_secs),
-        max_response_bytes: require_nonzero_u64(args.max_response_bytes, "max-response-bytes")?,
+        request_timeout: Duration::from_secs(args.request_timeout_seconds),
+        max_response_bytes: require_nonzero_u64(
+            args.max_response_bytes,
+            "node-max-response-bytes",
+        )?,
         output_directory: args.out,
     };
     let manifest = capture_fixed_range(config).await?;
@@ -446,7 +455,7 @@ mod tests {
             "rocksdb-storage-lifecycle",
             "--network",
             "zcash-testnet",
-            "--json-rpc-addr",
+            "--node-json-rpc-addr",
             "http://zebra:18232",
             "--canonical-store",
             "canonical",
@@ -466,7 +475,7 @@ mod tests {
                     "rocksdb-storage-lifecycle",
                     "--network",
                     "zcash-testnet",
-                    "--json-rpc-addr",
+                    "--node-json-rpc-addr",
                     "http://zebra:18232",
                     "--canonical-store",
                     "canonical",
@@ -496,7 +505,7 @@ mod tests {
             "fixture",
             "--network",
             "zcash-mainnet",
-            "--json-rpc-addr",
+            "--node-json-rpc-addr",
             "http://zebra:8232",
         ])?;
 
@@ -514,7 +523,7 @@ mod tests {
             "rocksdb-wallet-rebuild",
             "--network",
             "zcash-testnet",
-            "--json-rpc-addr",
+            "--node-json-rpc-addr",
             "http://zebra:18232",
             "--canonical-store",
             "canonical",
@@ -717,7 +726,7 @@ mod tests {
             "fixture",
             "--network",
             "zcash-testnet",
-            "--json-rpc-addr",
+            "--node-json-rpc-addr",
             "http://zebra:18232",
         ])?;
         let compare = Cli::try_parse_from([
@@ -775,7 +784,7 @@ mod tests {
             "capture",
             "--network",
             "zcash-mainnet",
-            "--json-rpc-addr",
+            "--node-json-rpc-addr",
             "http://zebra.invalid:8232",
             "--prepare-concurrency",
             "0",
@@ -800,7 +809,7 @@ mod tests {
             "capture",
             "--network",
             "zcash-mainnet",
-            "--json-rpc-addr",
+            "--node-json-rpc-addr",
             "http://zebra:8232",
             "--out",
             "fixture",

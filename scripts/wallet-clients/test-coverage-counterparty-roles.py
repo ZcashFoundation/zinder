@@ -165,7 +165,7 @@ def endpoint(engine, commit=RELEASE["commit"], anchor=None):
                 "anchor_verified": True, "anchor_height": 150,
                 "expected_height": 150, "anchor_hash": anchor,
                 "expected_hash": anchor, "contract_revision": 15,
-                "service_name": "zinder-query"},
+                "service_name": "zinder-wallet-query"},
             "anchor_verified": True}
 
 
@@ -1105,7 +1105,7 @@ class NegativeControls(CounterpartyCase):
             lambda r: r["isolation"].update(peer_count=1),
             lambda r: r["isolation"].update(default_ipv4_route=True),
             lambda r: r["images"].pop("query"),
-            lambda r: r["image_references"].update(query="offline-pin/zinder-query:0.22.1"),
+            lambda r: r["image_references"].update(query="offline-pin/zinder-wallet-query:0.22.1"),
             lambda r: r["binaries"].pop("ingest"),
             lambda r: r["binaries"]["ingest"].update(sha256="short"),
             lambda r: r["health"]["query"].update(git_commit="8" * 40),
@@ -1144,18 +1144,18 @@ class NegativeControls(CounterpartyCase):
         unified["readiness"] = {
             "index": {
                 "status": "ready",
-                "phase": "ready",
+                "stage": "ready",
                 "current_height": 150,
                 "target_height": 150,
                 "roles": [{"role": "ingest", "ready": True, "state": "ready"}],
             },
             "serve": {
                 "status": "ready",
-                "phase": "ready",
+                "stage": "ready",
                 "current_height": 150,
                 "target_height": None,
                 "roles": [
-                    {"role": "query", "ready": True, "state": "ready"},
+                    {"role": "wallet-query", "ready": True, "state": "ready"},
                     {"role": "lightwalletd", "ready": True, "state": "ready"},
                 ],
             },

@@ -44,7 +44,7 @@ impl NodeServerInfo {
 pub struct ServerInfo {
     /// Network served by the endpoint.
     pub network: Network,
-    /// Stable service identifier, such as `zinder-query`.
+    /// Stable service identifier, such as `zinder-wallet-query`.
     pub service_name: String,
     /// Service semantic version.
     pub service_version: String,

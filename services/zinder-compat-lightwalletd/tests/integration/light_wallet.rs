@@ -24,18 +24,18 @@ use zinder_core::{
 use zinder_proto::compat::lightwalletd::{
     self, compact_tx_streamer_server::CompactTxStreamer as _,
 };
-use zinder_query::{
-    AdmittedIngestControl, DEFAULT_TREE_STATE_REPLAY_WAIT,
-    DEFAULT_TREE_STATE_REPLAY_WAITERS_PER_SLOT, ForwardedReadConfig, ForwardedReadLimit,
-    ForwardedResponseKind, RocksDbCanonicalReader, WalletServingReadiness,
-    spawn_wallet_ingest_control_readiness_probe,
-};
 use zinder_runtime::{Readiness, ReadinessState};
 use zinder_source::{NodeAuth, ZebraJsonRpcSource, ZebraJsonRpcSourceOptions};
 use zinder_testkit::{
     CanonicalBaseline, CanonicalWriterFixture, ChainFixture, FixtureTransactionRows,
     IngestControlFixture, JsonRpcStub, JsonRpcTestServer, RpcReply, WalletServingStoreFixture,
     method,
+};
+use zinder_wallet_query::{
+    AdmittedIngestControl, DEFAULT_TREE_STATE_REPLAY_WAIT,
+    DEFAULT_TREE_STATE_REPLAY_WAITERS_PER_SLOT, ForwardedReadConfig, ForwardedReadLimit,
+    ForwardedResponseKind, RocksDbCanonicalReader, WalletServingReadiness,
+    spawn_wallet_ingest_control_readiness_probe,
 };
 
 mod address_validation;
@@ -606,7 +606,7 @@ async fn history_evidence_admission() -> Result<()> {
     let (fixture, _) = history_fixture([
         method("getrawtransaction").reply_with(|params| verbose_reply(&params[0], 1))
     ])?;
-    let logs = zinder_testkit::LogCapture::install_for_target("zinder::compat_lightwalletd");
+    let logs = zinder_testkit::LogCapture::install_for_target("zinder::lightwalletd");
     let mut first = fixture
         .adapter
         .get_taddress_txids(history_request(1, 1))
@@ -1148,7 +1148,7 @@ async fn assert_degraded_node_readiness(
             let body: Value = serde_json::from_str(&report.text().await?)?;
             if body["degraded"].as_array().is_some_and(|rows| {
                 rows.iter().any(|row| {
-                    row["input"] == "node_source"
+                    row["dependency"] == "node_source"
                         && row["dependency_cause"]["node_unavailable"].is_object()
                 })
             }) {

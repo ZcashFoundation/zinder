@@ -122,12 +122,12 @@ fn live_construction_config(
         request_timeout: env.target.request_timeout,
         pipeline_limits: CanonicalPipelineLimits {
             max_response_bytes: env.target.max_response_bytes,
-            source_segment_target_response_bytes: NonZeroU64::new(
+            source_batch_target_response_bytes: NonZeroU64::new(
                 env.target.max_response_bytes.get().min(12 * MIB),
             )
             .ok_or_else(|| eyre!("invalid source response target"))?,
-            source_segment_max_blocks: NonZeroU32::new(8)
-                .ok_or_else(|| eyre!("invalid source segment bound"))?,
+            source_batch_max_blocks: NonZeroU32::new(8)
+                .ok_or_else(|| eyre!("invalid source batch bound"))?,
             source_fetch_max_in_flight_requests: NonZeroU32::new(8)
                 .ok_or_else(|| eyre!("invalid source request bound"))?,
             source_fetch_max_in_flight_bytes: NonZeroU64::new(

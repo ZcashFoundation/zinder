@@ -64,7 +64,7 @@ impl LightwalletdPing {
     ) -> Result<lightwalletd::PingResponse, Status> {
         let Some(enabled) = self.enabled.as_ref() else {
             return Err(Status::failed_precondition(
-                "Ping is not enabled; set compat.ping_very_insecure = true to enable it",
+                "Ping is not enabled; set lightwalletd.ping_very_insecure = true to enable it",
             ));
         };
         let call = InFlightPing::start(&enabled.in_flight);

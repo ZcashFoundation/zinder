@@ -152,7 +152,7 @@ pub fn install_metrics_recorder_for_service(
     service_version: &'static str,
     network_name: &'static str,
 ) -> Result<MetricsHandle, MetricsInstallError> {
-    install_metrics_recorder_with_identity(service.binary_name(), service_version, network_name)
+    install_metrics_recorder_with_identity(service.service_name(), service_version, network_name)
 }
 
 fn install_metrics_recorder_with_identity(
@@ -230,7 +230,7 @@ fn spawn_upkeep(interval: Duration, upkeep: impl Fn() + Send + 'static) -> io::R
 fn prometheus_builder() -> Result<PrometheusBuilder, BuildError> {
     PrometheusBuilder::new()
         .set_buckets_for_metric(
-            Matcher::Full("zinder_startup_phase_duration_seconds".to_owned()),
+            Matcher::Full("zinder_startup_stage_duration_seconds".to_owned()),
             STARTUP_PHASE_DURATION_SECONDS_BUCKETS,
         )?
         .set_buckets_for_metric(

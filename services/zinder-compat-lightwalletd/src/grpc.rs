@@ -39,18 +39,18 @@ use zinder_proto::{
     compat::lightwalletd::{self, EncodedBlock, compact_tx_streamer_server},
     wire::{LightwalletdAddressUtxoError, lightwalletd_address_utxo_message},
 };
-use zinder_query::{
-    ArtifactKey, ChainEpochHold, MAX_TRANSPARENT_ADDRESS_BALANCE_ADDRESSES, PendingTransaction,
-    QueryError, StorageReadError, SubtreeRoots, TRANSPARENT_UNSPENT_OUTPUT_PAGE_SIZE,
-    TransactionStatus, TransactionsInOrder, TransparentAddressTxIdsInRangeRequest,
-    TransparentAddressUnspentOutputs, TransparentAddressUnspentOutputsRequest, WalletQueryApi,
-    WalletServingQuery, parse_transparent_lock, parse_transparent_lookup, status_from_query_error,
-};
 use zinder_runtime::{Readiness, RepeatedFieldGuard, ResponseCompression, RetryPushback};
 use zinder_source::{NodeCapability, SourceError, TransparentReceiver, parse_transparent_receiver};
 use zinder_store::{
     ArtifactFamily, CompactBlockSpliceSelection, EncodedCompactBlockRangeRequest, MempoolEvent,
     RawBlobRetention,
+};
+use zinder_wallet_query::{
+    ArtifactKey, ChainEpochHold, MAX_TRANSPARENT_ADDRESS_BALANCE_ADDRESSES, PendingTransaction,
+    QueryError, StorageReadError, SubtreeRoots, TRANSPARENT_UNSPENT_OUTPUT_PAGE_SIZE,
+    TransactionStatus, TransactionsInOrder, TransparentAddressTxIdsInRangeRequest,
+    TransparentAddressUnspentOutputs, TransparentAddressUnspentOutputsRequest, WalletQueryApi,
+    WalletServingQuery, parse_transparent_lock, parse_transparent_lookup, status_from_query_error,
 };
 
 use crate::block_methods::{
@@ -273,7 +273,7 @@ impl<QueryApi> LightwalletdGrpcAdapter<QueryApi> {
     /// `GetLightdInfo` fail with `UNAVAILABLE`.
     ///
     /// The adapter defaults to [`StaleTipLimit::DISABLED`]; the
-    /// `zinder-compat-lightwalletd` binary sets the configured limit.
+    /// `zinder-lightwalletd` binary sets the configured limit.
     #[must_use]
     pub const fn with_stale_tip_limit(mut self, stale_tip_limit: StaleTipLimit) -> Self {
         self.block_methods.stale_tip_limit = stale_tip_limit;
@@ -313,7 +313,7 @@ impl<QueryApi> LightwalletdGrpcAdapter<QueryApi> {
     /// transparent balance reads observe a node tip ahead of the served tip.
     /// It also bounds the wait for a newer writer epoch in `GetTransaction`.
     /// The adapter defaults to [`TipWait::disabled`]; the
-    /// `zinder-compat-lightwalletd` binary sets the configured wait.
+    /// `zinder-lightwalletd` binary sets the configured wait.
     #[must_use]
     pub fn with_tip_wait(mut self, tip_wait: TipWait) -> Self {
         self.block_methods = self.block_methods.with_tip_wait(tip_wait);
@@ -1110,7 +1110,9 @@ where
         Ok(lightwalletd::Balance { value_zat })
     }
 
-    async fn compat_visible_tip_block(&self) -> Result<zinder_query::VisibleTipBlock, Status> {
+    async fn compat_visible_tip_block(
+        &self,
+    ) -> Result<zinder_wallet_query::VisibleTipBlock, Status> {
         self.query_api
             .visible_tip_block(None)
             .await
@@ -1120,7 +1122,7 @@ where
     async fn tree_state_hex_for_height(
         &self,
         height: BlockHeight,
-    ) -> Result<zinder_query::ServedTreeStateHex, Status>
+    ) -> Result<zinder_wallet_query::ServedTreeStateHex, Status>
     where
         QueryApi: Clone,
     {
@@ -1944,7 +1946,7 @@ type HistoryPermit = tokio::sync::mpsc::OwnedPermit<Result<lightwalletd::RawTran
 
 struct HistoryPipeline {
     in_flight: futures_util::stream::FuturesOrdered<PendingHistoryRow>,
-    refill: Option<zinder_query::CanonicalRefill>,
+    refill: Option<zinder_wallet_query::CanonicalRefill>,
     permits: Vec<HistoryPermit>,
 }
 
@@ -2173,8 +2175,8 @@ where
 }
 
 async fn poll_optional_refill(
-    refill: &mut Option<zinder_query::CanonicalRefill>,
-) -> zinder_query::CompletedCanonicalRefill {
+    refill: &mut Option<zinder_wallet_query::CanonicalRefill>,
+) -> zinder_wallet_query::CompletedCanonicalRefill {
     let Some(active) = refill.as_mut() else {
         return std::future::pending().await;
     };
@@ -2769,7 +2771,7 @@ fn pre_sapling_tree_state() -> Status {
 }
 
 fn lightwalletd_tree_state_from_hex(
-    tree_state: zinder_query::ServedTreeStateHex,
+    tree_state: zinder_wallet_query::ServedTreeStateHex,
 ) -> Result<lightwalletd::TreeState, Status> {
     if !tree_state.has_sapling {
         return Err(pre_sapling_tree_state());
@@ -2965,7 +2967,7 @@ fn record_mempool_stream_tip_signal(
     match tip_change_outcome {
         Ok(()) => {
             tracing::debug!(
-                target: "zinder::compat_lightwalletd",
+                target: "zinder::lightwalletd",
                 event = "mempool_stream_close_on_tip_change",
                 "GetMempoolStream closing on observed best-chain tip change"
             );
@@ -2973,7 +2975,7 @@ fn record_mempool_stream_tip_signal(
         }
         Err(error @ TipChangeWatcherError::SignalClosed) => {
             tracing::warn!(
-                target: "zinder::compat_lightwalletd",
+                target: "zinder::lightwalletd",
                 event = "mempool_stream_tip_signal_closed",
                 error = %error,
                 "tip-change signal source closed; GetMempoolStream will end"
@@ -3339,7 +3341,7 @@ impl CanonicalTransactionMiss {
         if let Self::NotInChain { at_epoch_id } = self
             && at_epoch_id != writer_epoch
         {
-            metrics::counter!("zinder_compat_get_transaction_epoch_miss_total").increment(1);
+            metrics::counter!("zinder_lightwalletd_get_transaction_epoch_miss_total").increment(1);
             return RetryPushback::Backoff.apply(Status::unavailable(format!(
                 "the live mempool answered at chain epoch {}, and this reader searched at epoch {}. Please retry with a fresh snapshot",
                 writer_epoch.value(),
@@ -3380,8 +3382,8 @@ mod tests {
         ArtifactSchemaVersion, ChainTipMetadata, TransparentAddressBalance, UnixTimestampMillis,
         wire::encode_rpc_block_hash_hex,
     };
-    use zinder_query::TreeState;
     use zinder_source::parse_transparent_receiver;
+    use zinder_wallet_query::TreeState;
 
     #[test]
     fn a_forwarded_read_refusal_is_unavailable_and_other_errors_keep_their_status() {
@@ -3679,7 +3681,7 @@ mod tests {
         Ok(())
     }
 
-    fn tree_state_with_frontiers(frontiers: zinder_query::TreeStateFrontiers) -> TreeState {
+    fn tree_state_with_frontiers(frontiers: zinder_wallet_query::TreeStateFrontiers) -> TreeState {
         TreeState {
             chain_epoch: test_chain_epoch(),
             height: BlockHeight::new(1),
@@ -3691,14 +3693,15 @@ mod tests {
 
     #[test]
     fn tree_state_maps_every_pool_final_state_and_the_typed_identity() -> Result<(), Status> {
-        let tree_state =
-            lightwalletd_tree_state_from_hex(zinder_query::ServedTreeStateHex::from_tree_state(
-                &tree_state_with_frontiers(zinder_query::TreeStateFrontiers {
+        let tree_state = lightwalletd_tree_state_from_hex(
+            zinder_wallet_query::ServedTreeStateHex::from_tree_state(&tree_state_with_frontiers(
+                zinder_wallet_query::TreeStateFrontiers {
                     sapling_final_state: Some(vec![0xaa]),
                     orchard_final_state: Some(vec![0xbb]),
                     ironwood_final_state: Some(vec![0xcc]),
-                }),
-            ))?;
+                },
+            )),
+        )?;
 
         assert_eq!(
             tree_state.network,
@@ -3718,14 +3721,15 @@ mod tests {
 
     #[test]
     fn tree_state_reports_an_inactive_pool_as_an_empty_tree() -> Result<(), Status> {
-        let tree_state =
-            lightwalletd_tree_state_from_hex(zinder_query::ServedTreeStateHex::from_tree_state(
-                &tree_state_with_frontiers(zinder_query::TreeStateFrontiers {
+        let tree_state = lightwalletd_tree_state_from_hex(
+            zinder_wallet_query::ServedTreeStateHex::from_tree_state(&tree_state_with_frontiers(
+                zinder_wallet_query::TreeStateFrontiers {
                     sapling_final_state: Some(vec![0x00, 0x00, 0x00]),
                     orchard_final_state: None,
                     ironwood_final_state: None,
-                }),
-            ))?;
+                },
+            )),
+        )?;
 
         assert_eq!(tree_state.sapling_tree, "000000");
         assert_eq!(tree_state.orchard_tree, "");

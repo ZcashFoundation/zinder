@@ -440,7 +440,7 @@ jq -e \
           and (.network == "zcash-mainnet" or .network == "zcash-testnet" or .network == "zcash-regtest")
           and .source_tip_at_freeze == .fixed_build_tip
         else
-          .family == "zebra-json-rpc"
+          .family == "json-rpc"
           and .fixture_manifest_sha256 == null
           and .network == $expected_network
           and .fixed_build_tip.height == $expected_tip_height
@@ -478,8 +478,8 @@ jq -e \
             "request_timeout_seconds",
             "source_fetch_max_in_flight_bytes",
             "source_fetch_max_in_flight_requests",
-            "source_segment_max_blocks",
-            "source_segment_target_response_bytes",
+            "source_batch_max_blocks",
+            "source_batch_target_response_bytes",
             "supported_reorg_depth",
             "wallet_max_accounted_reorg_undo_bytes",
             "wallet_max_address_transaction_sort_memory_bytes",
@@ -516,8 +516,8 @@ jq -e \
       and ([
         .request_timeout_seconds,
         .max_response_bytes,
-        .source_segment_target_response_bytes,
-        .source_segment_max_blocks,
+        .source_batch_target_response_bytes,
+        .source_batch_max_blocks,
         .source_fetch_max_in_flight_requests,
         .source_fetch_max_in_flight_bytes,
         .block_prepare_concurrency,
@@ -530,8 +530,8 @@ jq -e \
         .wallet_sst_target_logical_bytes,
         .wallet_max_accounted_reorg_undo_bytes
       ] | all(.[]; positive_integer))
-      and .source_segment_target_response_bytes == ([.max_response_bytes, 33554432] | min)
-      and .source_segment_max_blocks == 64
+      and .source_batch_target_response_bytes == ([.max_response_bytes, 33554432] | min)
+      and .source_batch_max_blocks == 64
       and .source_fetch_max_in_flight_requests == 12
       and .source_fetch_max_in_flight_bytes == ([
         .max_response_bytes,

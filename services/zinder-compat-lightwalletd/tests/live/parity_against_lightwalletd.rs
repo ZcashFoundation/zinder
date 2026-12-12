@@ -1,4 +1,4 @@
-//! Live parity diff between Zinder's `zinder-compat-lightwalletd` and the
+//! Live parity diff between Zinder's `zinder-lightwalletd` and the
 //! upstream `electriccoinco/lightwalletd` Go reference implementation, both
 //! pointed at the same node.
 //!

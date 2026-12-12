@@ -2,8 +2,8 @@
 //! its gRPC server.
 
 use tokio::task::JoinHandle;
-use zinder_query::WalletServingPairTeardownError;
 use zinder_runtime::{OpsEndpointHandle, SupervisedTasks};
+use zinder_wallet_query::WalletServingPairTeardownError;
 
 use super::light_wallet_serving::LightWalletServingError;
 
@@ -72,11 +72,11 @@ mod tests {
     use std::{net::SocketAddr, sync::Arc};
 
     use parking_lot::Mutex;
-    use zinder_query::WalletServingReadiness;
     use zinder_runtime::{
         Readiness, ReadinessCause, RuntimeService, RuntimeSupervisionError, SupervisedRuntime,
         spawn_ops_endpoint_for,
     };
+    use zinder_wallet_query::WalletServingReadiness;
 
     use super::super::light_wallet_serving::LightWalletServingReadiness;
     use super::*;
@@ -120,7 +120,7 @@ mod tests {
         publish_shutting_down: impl FnOnce(),
         make_tasks: impl FnOnce(&SupervisedRuntime) -> SupervisedTasks,
     ) {
-        let runtime = SupervisedRuntime::new(RuntimeService::CompatLightwalletd);
+        let runtime = SupervisedRuntime::new(RuntimeService::Lightwalletd);
         let tasks = make_tasks(&runtime);
         let readiness_at_drain = Arc::new(Mutex::new(None));
         let server = {
@@ -263,7 +263,7 @@ mod tests {
         let loopback: SocketAddr = "127.0.0.1:0".parse()?;
         let operations_endpoint = || {
             spawn_ops_endpoint_for(
-                RuntimeService::CompatLightwalletd,
+                RuntimeService::Lightwalletd,
                 Some(loopback),
                 "test",
                 "zcash-regtest",

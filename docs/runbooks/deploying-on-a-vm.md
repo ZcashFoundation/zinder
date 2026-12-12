@@ -53,22 +53,22 @@ Check these core variables in `/etc/zinder/deploy.env`:
 | --- | --- |
 | `DEPLOY_NETWORK` | `mainnet`, `testnet`, or `regtest` (names the Compose project and volumes). |
 | `DEPLOY_ZINDER_ENV` | Path to the shared runtime `zinder.env` loaded into both `zinder-index` and `zinder-serve`. |
-| `DEPLOY_INDEX_ENV` | Optional path to a writer-only env file loaded only into `zinder-index` (for `ZINDER_NODE__INDEXER_TLS__*`, `ZINDER_NODE_FALLBACKS__*__INDEXER_TLS__*`, or `ZINDER_INGEST__SOURCE`). |
+| `DEPLOY_INDEX_ENV` | Optional path to a writer-only env file loaded only into `zinder-index` (for `ZINDER_NODE__INDEXER_TLS__*`, `ZINDER_NODE_FALLBACKS__*__INDEXER_TLS__*`, or `ZINDER_INGEST__BLOCK_SOURCE`). |
 | `COMPOSE_PROFILES` | Optional Compose profiles (set `observability` for Prometheus + Grafana). |
 | `DEPLOY_NODE_NETWORK` | Node's external Docker network. |
 | `DEPLOY_NODE_COOKIE_VOLUME` | Node's external `.cookie` volume. |
 
-Check these core variables in `/etc/zinder/zinder.env` (never put `DEPLOY_*` variables or empty `ZINDER_*=` placeholders in `zinder.env`, and never put writer-only `ZINDER_NODE__INDEXER_TLS__*` or `ZINDER_INGEST__SOURCE` keys in shared `zinder.env`):
+Check these core variables in `/etc/zinder/zinder.env` (never put `DEPLOY_*` variables or empty `ZINDER_*=` placeholders in `zinder.env`, and never put writer-only `ZINDER_NODE__INDEXER_TLS__*` or `ZINDER_INGEST__BLOCK_SOURCE` keys in shared `zinder.env`):
 
 | Variable | Meaning |
 | --- | --- |
-| `ZINDER_DEPLOYMENT__PROFILE` | Deployment profile: `light-wallet`, `wallet` (default), or `explorer`. |
+| `ZINDER_DEPLOYMENT__PRESET` | Deployment preset: `light-wallet`, `wallet` (default), or `explorer`. |
 | `ZINDER_NETWORK__NAME` | `zcash-mainnet`, `zcash-testnet`, or `zcash-regtest`. |
 | `ZINDER_NODE__JSON_RPC_ADDR` | Node's JSON-RPC URL on that network. |
 | `ZINDER_NODE__INDEXER_GRPC_ADDR` | Optional node indexer gRPC URL (omit or set `none` to poll mempool over JSON-RPC; empty `ZINDER_NODE__INDEXER_GRPC_ADDR=` is rejected). |
 
-- **Profiles and raw-blob retention:** `deploy/profiles/*/zinder.env` sets `ZINDER_DEPLOYMENT__PROFILE=wallet` (`raw_blob_policy = "none"`), and `deploy/docker-compose.yml` passes `ZINDER_*` settings via `env_file:`. Set `ZINDER_DEPLOYMENT__PROFILE=light-wallet` for minimal shielded-only serving, `ZINDER_DEPLOYMENT__PROFILE=explorer` to add `zinder-materializer`, `ExplorerQuery`, and `zinder-compat-cipherscan`, and add `ZINDER_STORAGE__FULL_BLOCKS=true` (`raw_blob_policy = "all"`) to retain full raw block and transaction blobs. Changing persisted retention requires rebuilding on fresh volumes.
-- **Streaming mempool & binary block fetch:** Set `ZEBRA_RPC__INDEXER_LISTEN_ADDR=0.0.0.0:8155` in Z3's `.env`, restart Z3, and set `ZINDER_NODE__INDEXER_GRPC_ADDR=http://zebra:8155` in `/etc/zinder/zinder.env` to stream mempool events with either `ingest.source`. To also fetch blocks over indexer gRPC on a node release that supports it ([Block fetch and mempool streaming](../reference/configuration.md#block-fetch-and-mempool-streaming)), put `ZINDER_INGEST__SOURCE=zebra-indexer-grpc` in writer-only `/etc/zinder/index.env` referenced by `DEPLOY_INDEX_ENV=/etc/zinder/index.env` in `/etc/zinder/deploy.env` (`zinder-serve` rejects writer-only ingest settings; for standalone binaries, export `ZINDER_INGEST__SOURCE=zebra-indexer-grpc` for `zinder index` / `zinder-ingest`).
+- **Profiles and raw-blob retention:** `deploy/profiles/*/zinder.env` sets `ZINDER_DEPLOYMENT__PRESET=wallet` (`raw_blob_policy = "none"`), and `deploy/docker-compose.yml` passes `ZINDER_*` settings via `env_file:`. Set `ZINDER_DEPLOYMENT__PRESET=light-wallet` for minimal shielded-only serving, `ZINDER_DEPLOYMENT__PRESET=explorer` to add `zinder-materializer`, `ExplorerQuery`, and `zinder-cipherscan`, and add `ZINDER_STORAGE__FULL_BLOCKS=true` (`raw_blob_policy = "all"`) to retain full raw block and transaction blobs. Changing persisted retention requires rebuilding on fresh volumes.
+- **Streaming mempool & binary block fetch:** Set `ZEBRA_RPC__INDEXER_LISTEN_ADDR=0.0.0.0:8155` in Z3's `.env`, restart Z3, and set `ZINDER_NODE__INDEXER_GRPC_ADDR=http://zebra:8155` in `/etc/zinder/zinder.env` to stream mempool events with either `ingest.block_source`. To also fetch blocks over indexer gRPC on a node release that supports it ([Block fetch and mempool streaming](../reference/configuration.md#block-fetch-and-mempool-streaming)), put `ZINDER_INGEST__BLOCK_SOURCE=indexer-grpc` in writer-only `/etc/zinder/index.env` referenced by `DEPLOY_INDEX_ENV=/etc/zinder/index.env` in `/etc/zinder/deploy.env` (`zinder-serve` rejects writer-only ingest settings; for standalone binaries, export `ZINDER_INGEST__BLOCK_SOURCE=indexer-grpc` for `zinder index` / `zinder-ingest`).
 - **High-concurrency Mainnet endpoints:** On 64+ GiB hosts, size `zinder-serve`'s memory ceiling above 32 GiB (`DEPLOY_SERVE_MEMORY_LIMIT`). See the [settled-segment sizing guidance](deploying.md#step-3-size-your-host).
 - Leave `DEPLOY_VERSION` unset to build `:local` from the checkout instead of pulling the release image, or pin `ghcr.io/zcashfoundation/zinder@sha256:...` via `DEPLOY_IMAGE`.
 
@@ -132,7 +132,7 @@ ZINDER_NODE_FALLBACKS__1__JSON_RPC_ADDR=http://zebra-backup:8232
 ZINDER_NODE_FALLBACKS__1__AUTH__METHOD=basic
 ZINDER_NODE_FALLBACKS__1__AUTH__USERNAME=rpcuser
 ZINDER_NODE_FALLBACKS__1__AUTH__PASSWORD=rpcpass
-ZINDER_NODE_FALLBACKS__1__BROADCAST_TIMEOUT_SECS=7
+ZINDER_NODE_FALLBACKS__1__BROADCAST_TIMEOUT_SECONDS=7
 ```
 
 Put writer-only `ZINDER_NODE_FALLBACKS__1__INDEXER_TLS__*` secrets (and optionally `ZINDER_NODE_FALLBACKS__1__INDEXER_GRPC_ADDR`) in writer-only `/etc/zinder/index.env` referenced by `DEPLOY_INDEX_ENV=/etc/zinder/index.env` in `/etc/zinder/deploy.env` so `zinder-serve` never sees `INDEXER_TLS__*`. If the fallback node uses its own external Docker network or `.cookie` volume, attach that network or volume in `/etc/zinder/docker-compose.override.yml`, then recreate with both Compose files (omit `-f /etc/zinder/docker-compose.override.yml` if you do not use an override file):
@@ -179,7 +179,7 @@ Recreate with `-f deploy/docker-compose.yml -f /etc/zinder/docker-compose.overri
 
 ## Add the Explorer
 
-Set `ZINDER_DEPLOYMENT__PROFILE=explorer` in `/etc/zinder/zinder.env` and update the Compose deployment:
+Set `ZINDER_DEPLOYMENT__PRESET=explorer` in `/etc/zinder/zinder.env` and update the Compose deployment:
 
 ```bash
 cd /opt/zinder
@@ -187,7 +187,7 @@ docker compose --env-file /etc/zinder/deploy.env \
   -f deploy/docker-compose.yml up -d --no-build
 ```
 
-`zinder-index` adds `zinder-materializer`, which builds the views, and `zinder-serve` adds `zinder-explorer` (`:9068`) and `zinder-compat-cipherscan` (`:9070`). Wallet roles never wait for the materializer, and `zinder-index` reports ready without it. The Explorer starts on its canonical methods and attaches the views within seconds of the materializer recording the view store's manifest. A view fault never makes it unready: it withdraws the view-backed methods and lists `materialized_view_catchup` under `degraded` on `/readyz`. Views live under `<data_dir>/canonical/materialized-views` and pause automatically on low free space ([Explorer plane](../architecture/explorer-plane.md#what-it-needs)). Canonical-only displaced-block RPCs (`DisplacedBlockHistory`, `DisplacedBlockDetail`) begin serving once `zinder-index` reaches canonical READY (restart `zinder-serve` if `zinder-explorer` started before canonical primary became READY); `BlockDetail`, block production, `BlockTransactions`, `CommitmentRootSearch`, and aggregate/search methods additionally depend on the materializer's catch-up/backfill coverage and `WalletQuery` readiness. If an upgrade changes the view store format or view schemas, the materializer exits with `materializer_run_failed` and a schema mismatch, the supervisor drops it, and the Explorer logs `materialized_view_store_refused`, serves only its canonical methods, and attaches the rebuilt views once they exist. Rebuild the views on a fresh path:
+`zinder-index` adds `zinder-materializer`, which builds the views, and `zinder-serve` adds `zinder-explorer` (`:9068`) and `zinder-cipherscan` (`:9070`). Wallet roles never wait for the materializer, and `zinder-index` reports ready without it. The Explorer starts on its canonical methods and attaches the views within seconds of the materializer recording the view store's manifest. A view fault never makes it unready: it withdraws the view-backed methods and lists `materialized_view_catchup` under `degraded` on `/readyz`. Views live under `<data_dir>/canonical/materialized-views` and pause automatically on low free space ([Explorer plane](../architecture/explorer-plane.md#what-it-needs)). Canonical-only displaced-block RPCs (`DisplacedBlockHistory`, `DisplacedBlockDetail`) begin serving once `zinder-index` reaches canonical READY (restart `zinder-serve` if `zinder-explorer` started before canonical primary became READY); `BlockDetail`, block production, `BlockTransactions`, `CommitmentRootSearch`, and aggregate/search methods additionally depend on the materializer's catch-up/backfill coverage and `WalletQuery` readiness. If an upgrade changes the view store format or view schemas, the materializer exits with `materializer_run_failed` and a schema mismatch, the supervisor drops it, and the Explorer logs `materialized_view_store_refused`, serves only its canonical methods, and attaches the rebuilt views once they exist. Rebuild the views on a fresh path:
 
 1. Record capabilities from `ExplorerQuery.ServerInfo`.
 2. Stop `zinder-serve` and `zinder-index` (or restart cleanly after moving views). The moved views stay on the same volume until step 5. Keep free space on it above `materializer.min_free_bytes` (10 GiB by default), because the materializer pauses the rebuild below that floor.
@@ -214,7 +214,7 @@ The materializer stops block replay, instead of guessing, when an interrupted mu
 | `TransitionRecordMismatch` | The record names a different transition than the one replay reaches next. |
 | `ViewWriteRefused` | A view refused its input, such as a revert whose undo entry is missing or a row it cannot decode. |
 
-You see `zinder_materialized_view_replay_stopped{reason}` at 1 on the materializer's `/metrics` (`transition_replaced`, `transition_unsupported`, or `view_write_refused`), one `materialized_view_replay_stopped` error log, and a `materialized_view_tailer_replay_failed` warning naming the stop reason on every later pass. The materializer stays ready; Explorer view-backed methods fail with `UNAVAILABLE`, their capabilities are unadvertised, and canonical and wallet serving keep running. The stop is terminal: replay never clears it, even when a later reorg restores the stopped branch. Rebuild the views with steps 1 to 5 above. The rebuild keeps no reorg incidents older than canonical event retention (`retention.chain_event_retention_hours`).
+You see `zinder_materialized_view_replay_stopped{reason}` at 1 on the materializer's `/metrics` (`transition_replaced`, `transition_unsupported`, or `view_write_refused`), one `materialized_view_replay_stopped` error log, and a `materialized_view_tailer_replay_failed` warning naming the stop reason on every later pass. The materializer stays ready; Explorer view-backed methods fail with `UNAVAILABLE`, their capabilities are unadvertised, and canonical and wallet serving keep running. The stop is terminal: replay never clears it, even when a later reorg restores the stopped branch. Rebuild the views with steps 1 to 5 above. The rebuild keeps no reorg incidents older than canonical event retention (`retention.chain_event_hours`).
 
 ## Upgrade, restart, and roll back
 
@@ -346,7 +346,7 @@ Run `sudoedit /etc/zinder/native/zinder.env`. Keep only `ZINDER_*` runtime
 settings in this file. Set `ZINDER_NETWORK__NAME` and
 `ZINDER_NODE__JSON_RPC_ADDR` for your node. The sample selects Mainnet and
 reads its RPC cookie from `/etc/zinder/native/node.cookie`. Set
-`ZINDER_NODE__AUTH__PATH` to a current cookie file readable by `zinder`
+`ZINDER_NODE__AUTH__COOKIE_PATH` to a current cookie file readable by `zinder`
 after every node restart. Keep it outside home directories and `/tmp` so
 the service sandbox can access it. Alternatively, set
 `ZINDER_NODE__AUTH__METHOD=basic`, remove the cookie path, and set
@@ -396,12 +396,12 @@ grpcurl -plaintext -d '{}' 127.0.0.1:9067 cash.z.wallet.sdk.rpc.CompactTxStreame
 
 ### Add Explorer and Cipherscan
 
-Stop `zinder-native.target`, set `ZINDER_DEPLOYMENT__PROFILE=explorer` in
+Stop `zinder-native.target`, set `ZINDER_DEPLOYMENT__PRESET=explorer` in
 `/etc/zinder/native/zinder.env`, and enable the extra services before starting
 the target again:
 
 ```bash
-sudo systemctl enable zinder-native-materializer.service zinder-native-explorer.service zinder-native-compat-cipherscan.service
+sudo systemctl enable zinder-native-materializer.service zinder-native-explorer.service zinder-native-cipherscan.service
 sudo systemctl start --no-block zinder-native.target
 ```
 

@@ -37,14 +37,14 @@ use zinder_client::{
 };
 use zinder_core::TransparentSpendFact;
 use zinder_proto::v1::wallet;
-use zinder_query::{
-    AdmittedIngestControl, RocksDbCanonicalReader, RocksDbWalletReader, WalletEndpointMetadata,
-    WalletQueryApi, WalletQueryGrpcAdapter, WalletServingPairSlot, WalletServingQuery,
-    WalletServingReadPair,
-};
 use zinder_testkit::{
     ChainFixture, IngestControlFixture, WalletServingStoreFixture,
     sample_regtest_upgrade_activations,
+};
+use zinder_wallet_query::{
+    AdmittedIngestControl, RocksDbCanonicalReader, RocksDbWalletReader, WalletEndpointMetadata,
+    WalletQueryApi, WalletQueryGrpcAdapter, WalletServingPairSlot, WalletServingQuery,
+    WalletServingReadPair,
 };
 
 #[tokio::test]
@@ -100,7 +100,7 @@ async fn remote_chain_index_round_trips_chain_index_calls_over_grpc() -> eyre::R
         .ok_or_else(|| eyre!("chain-events stream closed before first event"))??;
 
     assert_eq!(server_info.network, Network::ZcashRegtest);
-    assert_eq!(server_info.service_name, "zinder-query");
+    assert_eq!(server_info.service_name, "zinder-wallet-query");
     assert_eq!(current_epoch.visible_tip_height, BlockHeight::new(2));
     assert_eq!(compact_block.height(), BlockHeight::new(1));
     assert_eq!(compact_block_count, 2);

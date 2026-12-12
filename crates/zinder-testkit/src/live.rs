@@ -3,7 +3,7 @@
 //! Live tests live under each crate's `tests/live/` submodule. They use the
 //! same environment schema as production binaries so live-test setup and
 //! service setup cannot drift.
-//! They reuse the production `ZINDER_NETWORK` and `ZINDER_NODE__*` env-var
+//! They reuse the production `ZINDER_NETWORK__NAME` and `ZINDER_NODE__*` env-var
 //! schema instead of inventing a parallel namespace, plus a single
 //! `ZINDER_TEST_LIVE=1` opt-in gate.
 //!
@@ -170,7 +170,7 @@ impl Drop for InitGuard {
 fn resolve_live_env() -> eyre::Result<LiveTestEnv> {
     if std::env::var("ZINDER_TEST_LIVE").as_deref() != Ok("1") {
         return Err(eyre!(
-            "set ZINDER_TEST_LIVE=1 plus ZINDER_NETWORK and ZINDER_NODE__* env vars to run live tests"
+            "set ZINDER_TEST_LIVE=1 plus ZINDER_NETWORK__NAME and ZINDER_NODE__* env vars to run live tests"
         ));
     }
     let target = NodeTarget::from_environment()

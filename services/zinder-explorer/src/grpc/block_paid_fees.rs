@@ -9,7 +9,7 @@ use zinder_core::{
     TransactionFeeBasis, TransactionId, TransparentOutPoint,
 };
 use zinder_proto::v1::explorer::{BlockSummary, CoinbaseTransactionSummary};
-use zinder_query::CanonicalReader;
+use zinder_wallet_query::CanonicalReader;
 
 use super::canonical_read::{
     ExplorerCanonicalSource, encode_coinbase_summary, internal_storage_error,

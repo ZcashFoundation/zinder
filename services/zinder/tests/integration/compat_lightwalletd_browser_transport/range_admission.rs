@@ -49,7 +49,7 @@ async fn one_connection_admits_a_head_range_and_four_prefetches() -> Result<()> 
 async fn shared_ip_quota_admits_parallel_ranges_and_reopened_heads() -> Result<()> {
     for client_key in ["connection", "subnet"] {
         let settings = format!(
-            "trust_proxy_client_address = true\n[compat.range_admission]\nclient_key = \"{client_key}\""
+            "trust_client_address_header = true\n[lightwalletd.range_admission]\nclient_key = \"{client_key}\""
         );
         let runtime = CompatProcess::start_with_settings("light-wallet", None, &settings).await?;
         let endpoint = range_endpoint(&runtime)?;

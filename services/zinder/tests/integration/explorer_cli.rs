@@ -55,9 +55,9 @@ fn print_config_accepts_explorer_bearer_token_path() -> eyre::Result<()> {
             "--print-config",
             "--network",
             "zcash-regtest",
-            "--storage-path",
+            "--canonical-path",
             path_str(&storage_path)?,
-            "--secondary-path",
+            "--canonical-secondary-path",
             path_str(&secondary_path)?,
             "--listen-addr",
             "127.0.0.1:9068",
@@ -191,9 +191,9 @@ fn invalid_explorer_bearer_token_path_is_rejected() -> eyre::Result<()> {
             "--print-config",
             "--network",
             "zcash-regtest",
-            "--storage-path",
+            "--canonical-path",
             path_str(&storage_path)?,
-            "--secondary-path",
+            "--canonical-secondary-path",
             path_str(&secondary_path)?,
             "--listen-addr",
             "127.0.0.1:9068",
@@ -362,7 +362,7 @@ fn data_dir_and_inline_bearer_token_work_with_redaction() -> eyre::Result<()> {
         .env("ZINDER_NETWORK__NAME", "zcash-regtest")
         .env("ZINDER_STORAGE__DATA_DIR", &custom_dir)
         .env("ZINDER_EXPLORER__BEARER_TOKEN", "explorer-inline-secret")
-        .env("ZINDER_INGEST__SOURCE", "zebra-json-rpc")
+        .env("ZINDER_INGEST__BLOCK_SOURCE", "json-rpc")
         .output()?;
     assert!(output.status.success(), "{output:?}");
     let stdout = String::from_utf8(output.stdout)?;
@@ -607,9 +607,9 @@ fn startup_with_a_primary_fails_naming_an_uncreatable_secondary_path() -> eyre::
         .args([
             "--network",
             "zcash-regtest",
-            "--storage-path",
+            "--canonical-path",
             path_str(seeded.canonical_primary_path())?,
-            "--secondary-path",
+            "--canonical-secondary-path",
             path_str(&secondary_path)?,
             "--listen-addr",
             &grpc.to_string(),
@@ -647,9 +647,9 @@ async fn explorer_startup_exports_settled_segment_metrics_from_opened_readers() 
             .args([
                 "--network",
                 "zcash-regtest",
-                "--storage-path",
+                "--canonical-path",
                 path_str(seeded.canonical_primary_path())?,
-                "--secondary-path",
+                "--canonical-secondary-path",
                 path_str(&secondary_root)?,
                 "--listen-addr",
                 &grpc.to_string(),
@@ -832,9 +832,9 @@ async fn a_stalled_view_catch_up_blocks_neither_rpcs_nor_shutdown() -> eyre::Res
             .args([
                 "--network",
                 "zcash-regtest",
-                "--storage-path",
+                "--canonical-path",
                 path_str(seeded.canonical_primary_path())?,
-                "--secondary-path",
+                "--canonical-secondary-path",
                 path_str(&dir.path().join("secondary"))?,
                 "--listen-addr",
                 &grpc.to_string(),

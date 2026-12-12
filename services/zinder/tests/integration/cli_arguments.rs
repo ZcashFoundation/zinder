@@ -68,12 +68,12 @@ fn assert_network_required(
 #[test]
 fn backup_create_reads_network_whether_given_or_omitted() -> eyre::Result<()> {
     for (args, expected) in [
-        (vec!["backup", "create", "--archive", ARCHIVE], None),
+        (vec!["backup", "create", "--output", ARCHIVE], None),
         (
             vec![
                 "backup",
                 "create",
-                "--archive",
+                "--output",
                 ARCHIVE,
                 "--network",
                 "zcash-regtest",
@@ -86,7 +86,7 @@ fn backup_create_reads_network_whether_given_or_omitted() -> eyre::Result<()> {
                 "--network",
                 "zcash-testnet",
                 "create",
-                "--archive",
+                "--output",
                 ARCHIVE,
             ],
             Some("zcash-testnet"),
@@ -94,7 +94,7 @@ fn backup_create_reads_network_whether_given_or_omitted() -> eyre::Result<()> {
     ] {
         let (command, network) = parse_backup(&args)??;
         assert!(
-            matches!(command, RecoveryCommand::Backup { .. }),
+            matches!(command, RecoveryCommand::Create { .. }),
             "{command:?}"
         );
         assert_eq!(network.as_deref(), expected, "zinder {}", args.join(" "));
@@ -107,19 +107,19 @@ fn backup_verify_and_restore_read_network_whether_given_or_omitted() -> eyre::Re
     let verify = [
         "backup",
         "verify",
-        "--archive",
+        "--input",
         ARCHIVE,
-        "--sha256",
+        "--manifest-sha256",
         MANIFEST_SHA256,
     ];
     let restore = [
         "backup",
         "restore",
-        "--archive",
+        "--input",
         ARCHIVE,
-        "--sha256",
+        "--manifest-sha256",
         MANIFEST_SHA256,
-        "--into",
+        "--output",
         "/var/lib/zinder-restored",
     ];
     for base in [&verify[..], &restore[..]] {
@@ -136,7 +136,7 @@ fn backup_verify_and_restore_read_network_whether_given_or_omitted() -> eyre::Re
             | RecoveryCommand::Restore {
                 backup: archive, ..
             } => archive.network,
-            RecoveryCommand::Backup { .. } => eyre::bail!("parsed as create: {command:?}"),
+            RecoveryCommand::Create { .. } => eyre::bail!("parsed as create: {command:?}"),
         };
         assert_eq!(archive_network, Network::ZcashTestnet);
         assert_eq!(override_network.as_deref(), Some("zcash-testnet"));
@@ -150,7 +150,7 @@ fn backup_rejects_an_unknown_network_name() -> eyre::Result<()> {
         &[
             "backup",
             "create",
-            "--archive",
+            "--output",
             ARCHIVE,
             "--network",
             "mainnet",
@@ -158,9 +158,9 @@ fn backup_rejects_an_unknown_network_name() -> eyre::Result<()> {
         &[
             "backup",
             "verify",
-            "--archive",
+            "--input",
             ARCHIVE,
-            "--sha256",
+            "--manifest-sha256",
             MANIFEST_SHA256,
             "--network",
             "mainnet",
@@ -179,15 +179,15 @@ fn snapshot_subcommands_read_network_whether_given_or_omitted() -> eyre::Result<
     let export = [
         "snapshot",
         "export",
-        "--output-dir",
+        "--output",
         ARCHIVE,
-        "--signing-key",
+        "--signing-key-path",
         "/run/key",
     ];
     let import = [
         "snapshot",
         "import",
-        "--source",
+        "--input",
         ARCHIVE,
         "--public-key",
         PUBLIC_KEY_HEX,
@@ -213,6 +213,7 @@ fn cli_rejects_alternate_preset_role_and_subcommand_names() -> eyre::Result<()> 
         &["serve", "--preset", "lightwalletd"][..],
         &["run", "wallet-index"],
         &["run", "wallet-grpc"],
+        &["run", "query"],
         &["run", "compat-lightwalletd"],
         &["run", "compat-cipherscan"],
         &["snapshot", "export-edge-snapshot"],
@@ -242,6 +243,19 @@ fn ingest_does_not_expose_a_second_snapshot_command() -> eyre::Result<()> {
         let Err(error) = zinder_ingest::runtime::Cli::try_parse_from(["zinder run ingest", action])
         else {
             eyre::bail!("accepted `zinder run ingest {action}`");
+        };
+        assert_eq!(error.kind(), ErrorKind::InvalidSubcommand, "{error}");
+    }
+    Ok(())
+}
+
+#[test]
+fn projector_only_runs_the_writer_and_healthcheck() -> eyre::Result<()> {
+    for action in ["backup", "verify", "restore"] {
+        let Err(error) =
+            zinder_projector::runtime::Cli::try_parse_from(["zinder run projector", action])
+        else {
+            eyre::bail!("accepted `zinder run projector {action}`");
         };
         assert_eq!(error.kind(), ErrorKind::InvalidSubcommand, "{error}");
     }
@@ -294,7 +308,7 @@ fn global_arguments_keep_one_value_type_in_every_subcommand() {
         zinder_ingest::runtime::Cli::command(),
         zinder_projector::runtime::Cli::command(),
         zinder_materializer::runtime::Cli::command(),
-        zinder_query::runtime::Cli::command(),
+        zinder_wallet_query::runtime::Cli::command(),
         zinder_compat_lightwalletd::runtime::Cli::command(),
         zinder_explorer::runtime::Cli::command(),
         zinder_compat_cipherscan::runtime::Cli::command(),

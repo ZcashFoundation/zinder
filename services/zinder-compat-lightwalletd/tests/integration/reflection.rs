@@ -19,11 +19,11 @@ use tonic_reflection::pb::v1alpha;
 use zinder_compat_lightwalletd::LightwalletdGrpcAdapter;
 use zinder_core::Network;
 use zinder_proto::LIGHTWALLETD_COMPAT_FILE_DESCRIPTOR_SET;
-use zinder_query::{
+use zinder_testkit::{ChainFixture, WalletServingStoreFixture, sample_regtest_upgrade_activations};
+use zinder_wallet_query::{
     RocksDbCanonicalReader, RocksDbWalletReader, WalletServingPairSlot, WalletServingQuery,
     WalletServingReadPair,
 };
-use zinder_testkit::{ChainFixture, WalletServingStoreFixture, sample_regtest_upgrade_activations};
 
 const EXPECTED_SERVICE: &str = "cash.z.wallet.sdk.rpc.CompactTxStreamer";
 
@@ -42,7 +42,7 @@ async fn compat_listener() -> Result<Channel> {
     ));
     let adapter = LightwalletdGrpcAdapter::new(wallet_query).into_server();
     let runtime =
-        zinder_runtime::SupervisedRuntime::new(zinder_runtime::RuntimeService::CompatLightwalletd);
+        zinder_runtime::SupervisedRuntime::new(zinder_runtime::RuntimeService::Lightwalletd);
     let router = runtime.public_grpc_router(
         adapter,
         LIGHTWALLETD_COMPAT_FILE_DESCRIPTOR_SET,

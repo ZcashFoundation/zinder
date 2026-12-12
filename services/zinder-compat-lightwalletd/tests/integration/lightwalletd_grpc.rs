@@ -52,17 +52,6 @@ use zinder_proto::compat::lightwalletd::{
     compact_tx_streamer_server::CompactTxStreamer,
 };
 
-use zinder_query::{
-    ArtifactKey, BlockHeaderAtEpoch, BlockIdAtEpoch, ChainEvents, CompactBlock, CompactBlockRange,
-    DEFAULT_MAX_COMPACT_BLOCK_RANGE, EpochPinRetention, FullBlock, FullBlockStream,
-    MAX_TRANSPARENT_ADDRESS_BALANCE_ADDRESSES, OrderedBroadcaster, QueryError,
-    RocksDbCanonicalReader, RocksDbWalletReader, ServedTreeStateHex, SettledTipBlock,
-    StorageReadError, SubtreeRoots, TransactionStatus, TransparentAddressTxIds,
-    TransparentAddressTxIdsInRangeRequest, TransparentAddressUnspentOutputs,
-    TransparentAddressUnspentOutputsRequest, TransparentOutpointSpendStatuses, TreeState,
-    VisibleTipBlock, WalletQueryApi, WalletServingPairSlot, WalletServingQuery,
-    WalletServingReadPair,
-};
 use zinder_store::{
     ArtifactFamily, CanonicalBuildSubtreeRoot, ChainEventStreamFamily, ChainEventStreamResume,
     EventStreamStartPosition, HeightOrder, RawBlobRetention, StreamCursorTokenV1,
@@ -73,6 +62,17 @@ use zinder_testkit::{
     FixtureTransactionRows, LogCapture, MockTransactionBroadcaster, WalletServingStoreFixture,
     commitment_tree_checkpoints, completed_subtree_frontier, frontier_of_size, one_leaf_frontier,
     sample_regtest_upgrade_activations, synthetic_transaction_public_facts, with_note_commitments,
+};
+use zinder_wallet_query::{
+    ArtifactKey, BlockHeaderAtEpoch, BlockIdAtEpoch, ChainEvents, CompactBlock, CompactBlockRange,
+    DEFAULT_MAX_COMPACT_BLOCK_RANGE, EpochPinRetention, FullBlock, FullBlockStream,
+    MAX_TRANSPARENT_ADDRESS_BALANCE_ADDRESSES, OrderedBroadcaster, QueryError,
+    RocksDbCanonicalReader, RocksDbWalletReader, ServedTreeStateHex, SettledTipBlock,
+    StorageReadError, SubtreeRoots, TransactionStatus, TransparentAddressTxIds,
+    TransparentAddressTxIdsInRangeRequest, TransparentAddressUnspentOutputs,
+    TransparentAddressUnspentOutputsRequest, TransparentOutpointSpendStatuses, TreeState,
+    VisibleTipBlock, WalletQueryApi, WalletServingPairSlot, WalletServingQuery,
+    WalletServingReadPair,
 };
 
 const ACCEPTANCE_BLOCK_HEIGHT: BlockHeight = BlockHeight::new(1);
@@ -970,7 +970,7 @@ async fn get_block_range_streams_windows_wider_than_one_store_read() -> eyre::Re
 /// Returns how many slot-wait samples `rendered` holds for `outcome`.
 fn slot_wait_samples(rendered: &str, outcome: &str) -> Option<u64> {
     let series = format!(
-        "zinder_compat_block_range_slot_wait_duration_seconds_count{{outcome=\"{outcome}\"}} "
+        "zinder_lightwalletd_block_range_slot_wait_duration_seconds_count{{outcome=\"{outcome}\"}} "
     );
     rendered
         .lines()
@@ -980,7 +980,7 @@ fn slot_wait_samples(rendered: &str, outcome: &str) -> Option<u64> {
 /// Returns how many open block-range streams `rendered` reports.
 fn open_block_range_streams(rendered: &str) -> Option<u64> {
     rendered.lines().find_map(|line| {
-        line.strip_prefix("zinder_compat_block_range_streams_open ")?
+        line.strip_prefix("zinder_lightwalletd_block_range_streams_open ")?
             .parse::<u64>()
             .ok()
     })
@@ -988,7 +988,8 @@ fn open_block_range_streams(rendered: &str) -> Option<u64> {
 
 /// Returns how many block-range stream refusals `rendered` reports for `reason`.
 fn block_range_refusals(rendered: &str, reason: &str) -> Option<u64> {
-    let series = format!("zinder_compat_block_range_stream_refusals_total{{reason=\"{reason}\"}} ");
+    let series =
+        format!("zinder_lightwalletd_block_range_stream_refusals_total{{reason=\"{reason}\"}} ");
     rendered
         .lines()
         .find_map(|line| line.strip_prefix(series.as_str())?.parse::<u64>().ok())
@@ -996,8 +997,9 @@ fn block_range_refusals(rendered: &str, reason: &str) -> Option<u64> {
 
 /// Returns how many samples `rendered` holds for the block-range `stage`.
 fn block_range_stage_samples(rendered: &str, stage: &str) -> Option<u64> {
-    let series =
-        format!("zinder_compat_block_range_stage_duration_seconds_count{{stage=\"{stage}\"}} ");
+    let series = format!(
+        "zinder_lightwalletd_block_range_stage_duration_seconds_count{{stage=\"{stage}\"}} "
+    );
     rendered
         .lines()
         .find_map(|line| line.strip_prefix(series.as_str())?.parse::<u64>().ok())
@@ -1018,11 +1020,11 @@ fn adapter_preregisters_block_range_refusal_counters_at_zero() -> eyre::Result<(
 
     let rendered = metrics_handle.render();
     assert!(
-        rendered.contains("# HELP zinder_compat_block_range_stream_refusals_total "),
+        rendered.contains("# HELP zinder_lightwalletd_block_range_stream_refusals_total "),
         "missing # HELP in:\n{rendered}"
     );
     assert!(
-        rendered.contains("# TYPE zinder_compat_block_range_stream_refusals_total counter"),
+        rendered.contains("# TYPE zinder_lightwalletd_block_range_stream_refusals_total counter"),
         "missing # TYPE in:\n{rendered}"
     );
     for reason in ["wait_timeout", "waiters_full"] {
@@ -1118,7 +1120,7 @@ async fn convert_a_chunk_while_the_blocking_pool_is_held() -> eyre::Result<()> {
 /// Returns the seconds `rendered` records for the block-range `stage`.
 fn block_range_stage_seconds(rendered: &str, stage: &str) -> Option<f64> {
     let series =
-        format!("zinder_compat_block_range_stage_duration_seconds_sum{{stage=\"{stage}\"}} ");
+        format!("zinder_lightwalletd_block_range_stage_duration_seconds_sum{{stage=\"{stage}\"}} ");
     rendered
         .lines()
         .find_map(|line| line.strip_prefix(series.as_str())?.parse::<f64>().ok())
@@ -1292,13 +1294,13 @@ fn assert_stream_ended_with(ending: Option<&Status>, code: Code) {
 }
 
 /// Returns the `cause` and `sent_chain_epoch` of every
-/// `compat_block_range_ended_by_reorg` event, and checks that the event
+/// `lightwalletd_block_range_ended_by_reorg` event, and checks that the event
 /// carries no height the wallet's request chose.
 fn reorg_endings(log_capture: &LogCapture) -> Vec<(String, String)> {
     log_capture
         .events()
         .iter()
-        .filter(|event| event.field("event") == Some("compat_block_range_ended_by_reorg"))
+        .filter(|event| event.field("event") == Some("lightwalletd_block_range_ended_by_reorg"))
         .inspect(|event| {
             assert_eq!(event.level, tracing::Level::INFO);
             for height_field in ["last_sent_height", "next_chunk_start", "next_chunk_end"] {
@@ -1322,12 +1324,14 @@ fn reorg_endings(log_capture: &LogCapture) -> Vec<(String, String)> {
 }
 
 /// Returns the `current_chain_epoch` of every
-/// `compat_block_range_continued_at_newer_epoch` event.
+/// `lightwalletd_block_range_continued_at_newer_epoch` event.
 fn continued_at_newer_epochs(log_capture: &LogCapture) -> Vec<String> {
     log_capture
         .events()
         .iter()
-        .filter(|event| event.field("event") == Some("compat_block_range_continued_at_newer_epoch"))
+        .filter(|event| {
+            event.field("event") == Some("lightwalletd_block_range_continued_at_newer_epoch")
+        })
         .map(|event| {
             event
                 .field("current_chain_epoch")
@@ -1362,7 +1366,7 @@ async fn stream_across_views(
 #[tokio::test]
 async fn get_block_range_completes_across_publications_while_the_client_reads_slowly()
 -> eyre::Result<()> {
-    let log_capture = LogCapture::install_for_target("zinder::compat_lightwalletd");
+    let log_capture = LogCapture::install_for_target("zinder::lightwalletd");
     let store_fixture = acceptance_store_fixture()?;
     let recorder = EpochPinRecorder::new(store_fixture.query()).with_synthetic_views(vec![
         SyntheticView::entry(ENTRY_EPOCH, 3_500),
@@ -1415,7 +1419,7 @@ async fn get_block_range_completes_across_publications_while_the_client_reads_sl
 /// the replacing branch is sent.
 #[tokio::test]
 async fn get_block_range_ends_aborted_when_a_sent_block_is_replaced() -> eyre::Result<()> {
-    let log_capture = LogCapture::install_for_target("zinder::compat_lightwalletd");
+    let log_capture = LogCapture::install_for_target("zinder::lightwalletd");
     let store_fixture = acceptance_store_fixture()?;
 
     let drained = stream_across_views(
@@ -1443,7 +1447,7 @@ async fn get_block_range_ends_aborted_when_a_sent_block_is_replaced() -> eyre::R
     );
     assert!(
         log_capture.any(|event| {
-            event.field("event") == Some("compat_block_range_reorg_heights")
+            event.field("event") == Some("lightwalletd_block_range_reorg_heights")
                 && event.level == tracing::Level::DEBUG
                 && event.field("last_sent_height") == Some("1000")
         }),
@@ -1575,7 +1579,7 @@ async fn descending_get_block_range_continues_only_into_the_parent_of_its_last_s
 #[tokio::test]
 async fn get_block_range_ends_out_of_range_when_the_tip_falls_below_the_range() -> eyre::Result<()>
 {
-    let log_capture = LogCapture::install_for_target("zinder::compat_lightwalletd");
+    let log_capture = LogCapture::install_for_target("zinder::lightwalletd");
     let store_fixture = acceptance_store_fixture()?;
 
     let drained = stream_across_views(
@@ -1644,7 +1648,7 @@ async fn get_block_range_nullifiers_follows_the_same_chunk_contract() -> eyre::R
 async fn get_block_range_ends_when_a_live_replacement_displaces_sent_blocks() -> eyre::Result<()> {
     const TIP_HEIGHT: u32 = 1_020;
     const FORK_HEIGHT: u32 = 995;
-    let log_capture = LogCapture::install_for_target("zinder::compat_lightwalletd");
+    let log_capture = LogCapture::install_for_target("zinder::lightwalletd");
     let mut chain = ChainFixture::new(Network::ZcashRegtest)
         .with_raw_blob_retention(RawBlobRetention::None)
         .extend_blocks(TIP_HEIGHT);
@@ -2964,7 +2968,7 @@ async fn run_concurrent_block_range_wave(
 ///
 /// Under the default 100-slot, 3x-waiter limit, every stream completes with no
 /// `UNAVAILABLE` / `waiters_full` refusal and
-/// `zinder_compat_block_range_streams_open` returns to 0 afterward.
+/// `zinder_lightwalletd_block_range_streams_open` returns to 0 afterward.
 #[tokio::test]
 async fn concurrent_clients_at_default_capacity_and_256_burst_suffer_no_refusals()
 -> eyre::Result<()> {
@@ -3858,11 +3862,13 @@ impl SyntheticView {
 
 #[async_trait]
 impl<Inner: WalletQueryApi + Clone> WalletQueryApi for EpochPinRecorder<Inner> {
-    fn native_endpoint_capabilities(&self) -> &zinder_query::NativeWalletEndpointCapabilities {
+    fn native_endpoint_capabilities(
+        &self,
+    ) -> &zinder_wallet_query::NativeWalletEndpointCapabilities {
         self.inner.native_endpoint_capabilities()
     }
 
-    fn upstream_node_capabilities(&self) -> Option<zinder_query::UpstreamNodeCapabilities> {
+    fn upstream_node_capabilities(&self) -> Option<zinder_wallet_query::UpstreamNodeCapabilities> {
         self.inner.upstream_node_capabilities()
     }
 
@@ -3949,7 +3955,7 @@ impl<Inner: WalletQueryApi + Clone> WalletQueryApi for EpochPinRecorder<Inner> {
         height: BlockHeight,
         selection: zinder_store::CompactBlockSpliceSelection,
         at_epoch_id: Option<ChainEpochId>,
-    ) -> Result<Option<zinder_query::EncodedCompactBlock>, QueryError> {
+    ) -> Result<Option<zinder_wallet_query::EncodedCompactBlock>, QueryError> {
         if !self.expose_encoded_range {
             return Ok(None);
         }
@@ -4138,7 +4144,7 @@ impl<Inner: WalletQueryApi + Clone> WalletQueryApi for EpochPinRecorder<Inner> {
         &self,
         transaction_ids: Vec<TransactionId>,
         at_epoch_id: Option<ChainEpochId>,
-    ) -> Result<zinder_query::TransactionsInOrder, QueryError>
+    ) -> Result<zinder_wallet_query::TransactionsInOrder, QueryError>
     where
         Self: Sized + Clone,
     {
@@ -6182,7 +6188,7 @@ async fn tree_state_methods_serve_first_checkpoint_above_retained_history_floor(
     Ok(())
 }
 
-fn reference_encoded_tree_state(tree_state: &zinder_query::TreeState) -> Vec<u8> {
+fn reference_encoded_tree_state(tree_state: &zinder_wallet_query::TreeState) -> Vec<u8> {
     use prost::Message as _;
     use zinder_core::wire::encode_bip70_chain_name;
 

@@ -1,7 +1,7 @@
 use eyre::{ensure, eyre};
 use zinder_core::{BlockHeight, wire::encode_rpc_block_hash_hex};
 use zinder_proto::compat::lightwalletd;
-use zinder_query::WalletQueryApi as _;
+use zinder_wallet_query::WalletQueryApi as _;
 
 use super::{
     fixture::{

@@ -380,7 +380,7 @@ pub async fn run_with_trace_export(module_path: &str, test: &str) -> Result<()> 
             "ZINDER_OBSERVABILITY__OTLP_ENDPOINT",
             UNREACHABLE_OTLP_ENDPOINT,
         )
-        .env_remove("ZINDER_OBSERVABILITY__SAMPLING_RATE")
+        .env_remove("ZINDER_OBSERVABILITY__TRACE_SAMPLING_RATE")
         .env("ZINDER_OBSERVABILITY__WALLET_RPC_LOG_SAMPLING_RATE", "1")
         .stdin(Stdio::null())
         .output()

@@ -59,7 +59,7 @@ impl PublicGrpcTlsSection {
 /// PEM settings for the native `WalletQuery` gRPC listener.
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(default, deny_unknown_fields)]
-pub struct QueryTlsSection {
+pub struct WalletQueryTlsSection {
     /// Path to the server PEM certificate chain, leaf first.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cert_path: Option<PathBuf>,
@@ -80,7 +80,7 @@ pub struct QueryTlsSection {
     pub client_ca_pem: Option<SecretInput>,
 }
 
-impl QueryTlsSection {
+impl WalletQueryTlsSection {
     /// Returns whether the listener reads any TLS material from a file.
     #[must_use]
     pub const fn has_files(&self) -> bool {
@@ -88,7 +88,7 @@ impl QueryTlsSection {
     }
 }
 
-impl From<PublicGrpcTlsSection> for QueryTlsSection {
+impl From<PublicGrpcTlsSection> for WalletQueryTlsSection {
     fn from(section: PublicGrpcTlsSection) -> Self {
         Self {
             cert_path: section.cert_path,
@@ -105,7 +105,7 @@ impl From<PublicGrpcTlsSection> for QueryTlsSection {
 #[derive(Clone)]
 pub struct PublicGrpcTls {
     role: &'static str,
-    section: QueryTlsSection,
+    section: WalletQueryTlsSection,
     initial: Arc<ServerConfig>,
 }
 
@@ -125,21 +125,25 @@ impl PublicGrpcTls {
     /// Reports a configuration error naming the offending field before binding.
     pub fn resolve(
         role: &'static str,
-        section: QueryTlsSection,
+        section: WalletQueryTlsSection,
         client_address: ClientAddressSource,
     ) -> Result<Self, ConfigError> {
-        if client_address.trust_proxy_client_address() {
+        if client_address.trust_client_address_header() {
             return Err(ConfigError::invalid(format!(
-                "{role}.trust_proxy_client_address must be false when {role}.tls is configured"
+                "{role}.trust_client_address_header must be false when {role}.tls is configured"
             )));
         }
-        if role != "query" {
+        if role != "wallet_query" {
             for (configured, field) in [
                 (section.client_ca_path.is_some(), "client_ca_path"),
                 (section.client_ca_pem.is_some(), "client_ca_pem"),
             ] {
                 if configured {
-                    return Err(field_error(role, field, "is supported only on query.tls"));
+                    return Err(field_error(
+                        role,
+                        field,
+                        "is supported only on wallet_query.tls",
+                    ));
                 }
             }
         }
@@ -154,7 +158,7 @@ impl PublicGrpcTls {
     /// Returns the configuration inputs for effective configuration output.
     /// Inline PEMs are redacted by their serializers.
     #[must_use]
-    pub fn query_section(&self) -> QueryTlsSection {
+    pub fn query_section(&self) -> WalletQueryTlsSection {
         self.section.clone()
     }
 
@@ -261,7 +265,10 @@ fn load_pem<'a>(
     }
 }
 
-fn build_server_config(role: &str, section: &QueryTlsSection) -> Result<ServerConfig, ConfigError> {
+fn build_server_config(
+    role: &str,
+    section: &WalletQueryTlsSection,
+) -> Result<ServerConfig, ConfigError> {
     let cert = load_pem(
         role,
         "cert",

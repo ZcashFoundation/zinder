@@ -88,7 +88,7 @@ pub enum ConfigError {
     InvalidEnvValue {
         /// Original `ZINDER_…` variable name set by the operator.
         original_name: String,
-        /// Target configuration-key path, such as `node.request_timeout_secs`.
+        /// Target configuration-key path, such as `node.request_timeout_seconds`.
         key: String,
         /// Parse or validation failure reason without echoing raw env values.
         reason: String,
@@ -704,8 +704,8 @@ mod tests {
         assert_eq!(suggest_double_underscore_form("ZINDER_NETWORK"), None);
         assert_eq!(suggest_double_underscore_form("FOO_BAR"), None);
         assert_eq!(
-            suggest_env_var("ZINDER_INJEST__SOURCE", "injest.source"),
-            Some("ZINDER_INGEST__SOURCE".to_owned()),
+            suggest_env_var("ZINDER_INJEST__BLOCK_SOURCE", "injest.block_source"),
+            Some("ZINDER_INGEST__BLOCK_SOURCE".to_owned()),
         );
         assert_eq!(
             suggest_env_var(
@@ -719,11 +719,11 @@ mod tests {
     #[test]
     fn require_field_returns_missing_field_for_none() {
         let outcome: Result<u32, _> =
-            require_field(None, "ingest.construction.source_segment_max_blocks");
+            require_field(None, "ingest.construction.source_batch_max_blocks");
         assert!(matches!(
             outcome,
             Err(ConfigError::MissingField {
-                field: "ingest.construction.source_segment_max_blocks"
+                field: "ingest.construction.source_batch_max_blocks"
             })
         ));
     }
@@ -763,7 +763,7 @@ mod tests {
             rendered,
             concat!(
                 "json_rpc_addr = \"http://127.0.0.1:18232\"\n",
-                "request_timeout_secs = 30\n",
+                "request_timeout_seconds = 30\n",
                 "max_response_bytes = 1\n",
                 "max_concurrent_requests = 64\n",
                 "\n",
@@ -774,7 +774,7 @@ mod tests {
                 "addr = \"http://127.0.0.1:18233/ready\"\n",
                 "poll_interval_ms = 1250\n",
                 "verification_progress_floor = 0.875\n",
-                "estimated_gap_floor_blocks = 42\n",
+                "max_estimated_gap_blocks = 42\n",
             )
         );
         Ok(())
@@ -807,7 +807,7 @@ mod tests {
             concat!(
                 "json_rpc_addr = \"http://127.0.0.1:18232\"\n",
                 "indexer_grpc_addr = \"https://zakura:8230\"\n",
-                "request_timeout_secs = 30\n",
+                "request_timeout_seconds = 30\n",
                 "max_response_bytes = 1\n",
                 "max_concurrent_requests = 64\n",
                 "\n",
@@ -947,18 +947,18 @@ mod tests {
             &toml_path,
             concat!(
                 "[network]\nname = \"zcash-regtest\"\n",
-                "[ingest]\nsource = \"zebra-json-rpc\"\n",
+                "[ingest]\nblock_source = \"json-rpc\"\n",
                 "[explorer]\nlisten_addr = \"127.0.0.1:9068\"\nwallet_query_endpoint = \"none\"\n",
             ),
         )
         .map_err(|err| ConfigError::invalid(err.to_string()))?;
 
         let loaded: ZinderConfig = ConfigLoader::new()
-            .with_ops_section(RuntimeService::CompatCipherscan)?
+            .with_ops_section(RuntimeService::Cipherscan)?
             .with_file(Some(toml_path))
             .with_zinder_env_from_map([
                 (
-                    "ZINDER_QUERY__LISTEN_ADDR".to_owned(),
+                    "ZINDER_WALLET_QUERY__LISTEN_ADDR".to_owned(),
                     "127.0.0.1:9102".to_owned(),
                 ),
                 ("ZINDER_WALLET__PATH".to_owned(), "/tmp/wallet".to_owned()),
@@ -1004,9 +1004,9 @@ mod tests {
         ));
 
         let typo = ConfigLoader::new()
-            .with_ops_section(RuntimeService::CompatCipherscan)?
+            .with_ops_section(RuntimeService::Cipherscan)?
             .with_file(Some(toml_path))
-            .with_zinder_env_from_map([("ZINDER_INJEST__SOURCE".to_owned(), "x".to_owned())])?
+            .with_zinder_env_from_map([("ZINDER_INJEST__BLOCK_SOURCE".to_owned(), "x".to_owned())])?
             .load::<ZinderConfig>();
         assert!(matches!(
             typo,
@@ -1014,14 +1014,14 @@ mod tests {
                 ref original_name,
                 ref suggested_name,
                 ..
-            }) if original_name == "ZINDER_INJEST__SOURCE"
-                && suggested_name.as_deref() == Some("ZINDER_INGEST__SOURCE")
+            }) if original_name == "ZINDER_INJEST__BLOCK_SOURCE"
+                && suggested_name.as_deref() == Some("ZINDER_INGEST__BLOCK_SOURCE")
         ));
 
         let nested_env_typo = ConfigLoader::new()
             .with_ops_section(RuntimeService::Ingest)?
             .with_zinder_env_from_map([(
-                "ZINDER_QUERY__LISTEN_ADRR".to_owned(),
+                "ZINDER_WALLET_QUERY__LISTEN_ADRR".to_owned(),
                 "127.0.0.1:9102".to_owned(),
             )])?
             .load::<ZinderConfig>();
@@ -1031,14 +1031,14 @@ mod tests {
                 ref original_name,
                 ref suggested_name,
                 ..
-            }) if original_name == "ZINDER_QUERY__LISTEN_ADRR"
-                && suggested_name.as_deref() == Some("ZINDER_QUERY__LISTEN_ADDR")
+            }) if original_name == "ZINDER_WALLET_QUERY__LISTEN_ADRR"
+                && suggested_name.as_deref() == Some("ZINDER_WALLET_QUERY__LISTEN_ADDR")
         ));
 
         let nested_toml_typo_path = dir.path().join("nested_typo.toml");
         std::fs::write(
             &nested_toml_typo_path,
-            "[network]\nname = \"zcash-regtest\"\n[query]\nlisten_adrr = \"127.0.0.1:9102\"\n",
+            "[network]\nname = \"zcash-regtest\"\n[wallet_query]\nlisten_adrr = \"127.0.0.1:9102\"\n",
         )
         .map_err(|err| ConfigError::invalid(err.to_string()))?;
         let nested_toml_typo = ConfigLoader::new()
@@ -1048,7 +1048,7 @@ mod tests {
         assert!(nested_toml_typo.is_err());
 
         let shared_typo = ConfigLoader::new()
-            .with_ops_section(RuntimeService::Query)?
+            .with_ops_section(RuntimeService::WalletQuery)?
             .with_zinder_env_from_map([(
                 "ZINDER_WALLET__SECONDRY_PATH".to_owned(),
                 "/typo".to_owned(),
@@ -1208,7 +1208,7 @@ mod tests {
             rendered,
             concat!(
                 "json_rpc_addr = \"http://127.0.0.1:18232\"\n",
-                "request_timeout_secs = 30\n",
+                "request_timeout_seconds = 30\n",
                 "max_response_bytes = 1\n",
                 "max_concurrent_requests = 64\n",
                 "\n",
@@ -1311,10 +1311,10 @@ mod tests {
         let toml_path = dir.path().join("custom-deserializer.toml");
         std::fs::write(
             &toml_path,
-            "[query]\nresponse_compression = [\"password=hunter2-secret\"]\n",
+            "[wallet_query]\nresponse_compression = [\"password=hunter2-secret\"]\n",
         )
         .map_err(|err| ConfigError::invalid(err.to_string()))?;
-        let capture = zinder_testkit::LogCapture::install_for_target("zinder::query");
+        let capture = zinder_testkit::LogCapture::install_for_target("zinder::wallet_query");
 
         let Err(error) = ConfigLoader::new()
             .with_file(Some(toml_path))
@@ -1324,24 +1324,27 @@ mod tests {
                 "an unsupported encoding must not load",
             ));
         };
-        let exit = crate::emit_runtime_error(RuntimeService::Query, &error);
+        let exit = crate::emit_runtime_error(RuntimeService::WalletQuery, &error);
 
         assert_eq!(exit, std::process::ExitCode::FAILURE);
         assert!(
             matches!(
                 &error,
                 ConfigError::Deserialize { path: Some(path), .. }
-                    if path.starts_with("query.response_compression")
+                    if path.starts_with("wallet_query.response_compression")
             ),
             "{error:?}"
         );
         let logged = capture
             .events()
             .iter()
-            .find(|event| event.field("event") == Some("query_run_failed"))
+            .find(|event| event.field("event") == Some("wallet_query_run_failed"))
             .and_then(|event| event.field("error").map(str::to_owned))
             .ok_or_else(|| ConfigError::invalid("the fatal event must carry the error"))?;
-        assert!(logged.contains("query.response_compression"), "{logged}");
+        assert!(
+            logged.contains("wallet_query.response_compression"),
+            "{logged}"
+        );
         assert!(logged.contains(REDACTED_UNTRUSTED_TEXT), "{logged}");
         assert!(!logged.contains("hunter2"), "{logged}");
         Ok(())
@@ -1372,7 +1375,7 @@ mod tests {
             concat!(
                 "[network]\nname = \"zcash-testnet\"\n",
                 "[ops]\nlisten_addr = \"127.0.0.1:9991\"\n",
-                "[observability]\nsampling_rate = 0.5\n",
+                "[observability]\ntrace_sampling_rate = 0.5\n",
             ),
         )
         .map_err(|err| ConfigError::invalid(err.to_string()))?;
@@ -1390,7 +1393,7 @@ mod tests {
 
         let loaded: ZinderConfig = merged
             .into_loader()
-            .with_ops_section(RuntimeService::Query)?
+            .with_ops_section(RuntimeService::WalletQuery)?
             .with_security_section()?
             .with_override_if("network.name", Some("zcash-regtest"))?
             .load()?;
@@ -1400,14 +1403,14 @@ mod tests {
             Toggle::Enabled(parse_socket_addr("ops.listen_addr", "127.0.0.1:9991")?)
         );
         assert_eq!(loaded.security.allow_public_bind, Some(true));
-        assert_eq!(loaded.observability.sampling_rate, Some(0.5));
+        assert_eq!(loaded.observability.trace_sampling_rate, Some(0.5));
 
         let unknown_merged = ConfigLoader::new()
             .with_zinder_env_from_map([("ZINDER_BOGUS__KEY".to_owned(), "1".to_owned())])?
             .merge_sources()?;
         let rejected = unknown_merged
             .into_loader()
-            .with_ops_section(RuntimeService::Query)?
+            .with_ops_section(RuntimeService::WalletQuery)?
             .with_security_section()?
             .load::<ZinderConfig>();
         assert!(matches!(

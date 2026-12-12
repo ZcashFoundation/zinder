@@ -177,7 +177,7 @@ impl PipelinedConstructionFault {
                         .metrics
                         .render()
                         .lines()
-                        .any(|line| line == "zinder_ingest_source_segment_reassembly_segments 1")
+                        .any(|line| line == "zinder_ingest_source_batch_reassembly_batches 1")
                     {
                         tokio::task::yield_now().await;
                     }
@@ -902,10 +902,7 @@ async fn run_construction_with_pipeline(
 ) -> TestResult<ConstructionRun> {
     let activations = Arc::new(sample_regtest_upgrade_activations());
     let mut config = multi_block_writer_config(path.to_owned(), Arc::clone(&activations), true);
-    config
-        .construction
-        .pipeline_limits
-        .source_segment_max_blocks = blocks_per_segment;
+    config.construction.pipeline_limits.source_batch_max_blocks = blocks_per_segment;
     config
         .construction
         .pipeline_limits

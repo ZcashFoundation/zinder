@@ -21,7 +21,7 @@ use zinder_core::{
     },
 };
 use zinder_proto::compat::lightwalletd;
-use zinder_segments::ExplicitTransparentFactsLimits;
+use zinder_segment_format::ExplicitTransparentFactsLimits;
 
 use crate::{
     settled_raw_block_segment::{

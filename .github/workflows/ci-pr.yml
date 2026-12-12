@@ -111,8 +111,8 @@ jobs:
       - name: Check portable wasm32-unknown-unknown crates
         run: |
           rustup target add wasm32-unknown-unknown
-          cargo check --locked -p zinder-proto -p zinder-segments --no-default-features --target wasm32-unknown-unknown
-          cargo test --locked -p zinder-proto -p zinder-segments --no-default-features
+          cargo check --locked -p zinder-proto -p zinder-segment-format --no-default-features --target wasm32-unknown-unknown
+          cargo test --locked -p zinder-proto -p zinder-segment-format --no-default-features
 
       - name: Clippy
         run: cargo clippy --workspace --all-targets --all-features -- -D warnings
@@ -388,7 +388,7 @@ jobs:
       - name: Test (PostgreSQL 18 query cache pin)
         env:
           ZINDER_TEST_POSTGRES_DATABASE_URL: postgresql://zinder_bench:zinder_bench_ci_only@127.0.0.1:5432/zinder_bench
-        run: archived-nextest run --profile=ci-postgres --ignore-default-filter --run-ignored=all -E 'package(=zinder-query) & test(=light_wallet::tests::postgres_tree_state_cache_refuses_reorged_pin_before_slot_refresh)'
+        run: archived-nextest run --profile=ci-postgres --ignore-default-filter --run-ignored=all -E 'package(=zinder-wallet-query) & test(=light_wallet::tests::postgres_tree_state_cache_refuses_reorged_pin_before_slot_refresh)'
 
       # The segmented tests reject a reused schema, so the pooled run writes
       # to its own database on the same PostgreSQL 18 server.
@@ -811,7 +811,7 @@ jobs:
             --file crates/zinder-source/src/decode/error.rs \
             --file crates/zinder-source/src/decode/v7_refusal.rs \
             --file crates/zinder-store/src/canonical_store/encoded_compact_range.rs \
-            --file crates/zinder-segments/src/shielded/wire_projection.rs \
+            --file crates/zinder-segment-format/src/shielded/wire_projection.rs \
             --file services/zinder-ingest/src/artifact_builder.rs \
             --file services/zinder-ingest/src/writer/upgrade_park.rs \
             --file crates/zinder-rocksdb-bulk-load/src/bulk_load/variable_value_sort.rs \

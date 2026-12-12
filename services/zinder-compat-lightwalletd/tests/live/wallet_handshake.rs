@@ -10,11 +10,6 @@ use zinder_ingest::{CanonicalConstructionConfig, load_fresh_canonical};
 use zinder_proto::compat::lightwalletd::{
     self as rpc, compact_tx_streamer_client::CompactTxStreamerClient,
 };
-use zinder_query::{
-    DEFAULT_TREE_STATE_REPLAY_WAIT, DEFAULT_TREE_STATE_REPLAY_WAITERS_PER_SLOT, ForwardedReadLimit,
-    RocksDbCanonicalReader, RocksDbWalletReader, WalletServingPairSlot, WalletServingQuery,
-    WalletServingReadPair,
-};
 use zinder_source::{NodeSource as _, ZebraJsonRpcSource, ZebraJsonRpcSourceOptions};
 use zinder_store::{
     CanonicalBaselinePublication, CanonicalReorgPolicy, CanonicalStoreBuildPlan, RawBlobRetention,
@@ -23,6 +18,11 @@ use zinder_store::{
 use zinder_testkit::{
     WalletServingStoreFixture,
     live::{init, require_live},
+};
+use zinder_wallet_query::{
+    DEFAULT_TREE_STATE_REPLAY_WAIT, DEFAULT_TREE_STATE_REPLAY_WAITERS_PER_SLOT, ForwardedReadLimit,
+    RocksDbCanonicalReader, RocksDbWalletReader, WalletServingPairSlot, WalletServingQuery,
+    WalletServingReadPair,
 };
 
 use crate::{CanonicalReaderSlot, LightwalletdGrpcAdapter};

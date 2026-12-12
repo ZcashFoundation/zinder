@@ -19,7 +19,7 @@ use std::{
 
 use sha2::{Digest as _, Sha256};
 use tempfile::NamedTempFile;
-use zinder_segments::IndexPageIntegrity;
+use zinder_segment_format::IndexPageIntegrity;
 
 use crate::{
     positional_source::{ByteRange, PositionalByteSource, SegmentSource},
@@ -36,7 +36,7 @@ pub(crate) const SEGMENT_TRAILER_LEN: usize = 32;
 pub(crate) const SEGMENT_STAGING_CHUNK: usize = 256 * 1024;
 
 const _: () = {
-    use zinder_segments::{raw_block, shielded, supplement};
+    use zinder_segment_format::{raw_block, shielded, supplement};
     assert!(shielded::format::HEADER_LEN == SEGMENT_HEADER_LEN);
     assert!(supplement::format::HEADER_LEN == SEGMENT_HEADER_LEN);
     assert!(raw_block::format::HEADER_LEN == SEGMENT_HEADER_LEN);

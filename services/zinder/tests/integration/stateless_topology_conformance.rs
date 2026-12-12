@@ -41,10 +41,6 @@ use zinder_proto::{
         wallet::{VisibleTipBlockRequest, wallet_query_client::WalletQueryClient},
     },
 };
-use zinder_query::{
-    AdmittedIngestControl, WalletEndpointMetadata, WalletQueryGrpcAdapter, WalletServingPairSlot,
-    WalletServingQuery, WalletServingReadPair,
-};
 use zinder_runtime::{
     ClientAddressSource, HttpListenerLimits, OpsEndpointHandle, Readiness, RuntimeService,
     connect_zinder_grpc, serve_http, spawn_ops_endpoint_for,
@@ -58,6 +54,10 @@ use zinder_testkit::{
     CanonicalBaseline, CanonicalWriterFixture, ChainFixture, FixtureTransactionRows,
     IngestControlFixture, open_test_materialized_view_store_for_canonical,
     sample_regtest_upgrade_activations,
+};
+use zinder_wallet_query::{
+    AdmittedIngestControl, WalletEndpointMetadata, WalletQueryGrpcAdapter, WalletServingPairSlot,
+    WalletServingQuery, WalletServingReadPair,
 };
 
 const TEST_REORG_WINDOW: u32 = 100;
@@ -152,8 +152,10 @@ async fn spawn_wallet_and_compat(
     let admitted =
         AdmittedIngestControl::connect(ingest_endpoint, None, Network::ZcashRegtest).await?;
     let pair = Arc::new(WalletServingReadPair::new(
-        Arc::new(zinder_query::RocksDbCanonicalReader::new(canon_reader)?),
-        Arc::new(zinder_query::RocksDbWalletReader::new(wallet_reader)),
+        Arc::new(zinder_wallet_query::RocksDbCanonicalReader::new(
+            canon_reader,
+        )?),
+        Arc::new(zinder_wallet_query::RocksDbWalletReader::new(wallet_reader)),
     )?);
     let query = WalletServingQuery::from_admitted_native_serving_pair(
         WalletServingPairSlot::new(pair),
@@ -581,7 +583,7 @@ async fn spawn_cipherscan_ops(
 ) -> eyre::Result<(SocketAddr, OpsEndpointHandle)> {
     let ops_addr = reserve_loopback_addr().await?;
     let ops_handle = spawn_ops_endpoint_for(
-        RuntimeService::CompatCipherscan,
+        RuntimeService::Cipherscan,
         Some(ops_addr),
         env!("CARGO_PKG_VERSION"),
         encode_zinder_native_chain_name(Network::ZcashRegtest),

@@ -137,8 +137,8 @@ class MetricNameTests(unittest.TestCase):
 
     def test_names_and_derived_series_match_exactly(self):
         gauge = "zinder_readiness_state"
-        histogram = "zinder_query_request_duration_seconds"
-        summary = "zinder_query_compact_block_range_block_count"
+        histogram = "zinder_wallet_query_request_duration_seconds"
+        summary = "zinder_wallet_query_compact_block_range_block_count"
         series = exported_series(
             {gauge: {"gauge"}, histogram: {"histogram"}, summary: {"histogram"}}, {histogram}
         )

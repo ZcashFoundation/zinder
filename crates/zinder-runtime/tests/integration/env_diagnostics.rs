@@ -32,7 +32,7 @@ struct TypedSection {
     required_secret: String,
     flag: Option<bool>,
     count_u64: Option<u64>,
-    timeout_secs: Option<u32>,
+    timeout_seconds: Option<u32>,
     tags: Vec<String>,
 }
 
@@ -137,12 +137,12 @@ fn env_booleans_and_integers_are_strict_and_preserve_u64_precision() -> Result<(
         .with_zinder_env_from_map([
             ("ZINDER_TYPED__FLAG".to_owned(), "true".to_owned()),
             ("ZINDER_TYPED__COUNT_U64".to_owned(), max_u64),
-            ("ZINDER_TYPED__TIMEOUT_SECS".to_owned(), "42".to_owned()),
+            ("ZINDER_TYPED__TIMEOUT_SECONDS".to_owned(), "42".to_owned()),
         ])?
         .load()?;
     assert_eq!(valid.typed.flag, Some(true));
     assert_eq!(valid.typed.count_u64, Some(u64::MAX));
-    assert_eq!(valid.typed.timeout_secs, Some(42));
+    assert_eq!(valid.typed.timeout_seconds, Some(42));
 
     let false_cfg = load_toy_env(("ZINDER_TYPED__FLAG", "false"))?;
     assert_eq!(false_cfg.typed.flag, Some(false));
@@ -196,9 +196,9 @@ fn toml_scalars_are_strict_without_coercion() -> Result<()> {
         "[typed]\nflag = 2\n",
         "[typed]\nflag = \"on\"\n",
         "[typed]\nflag = \"true\"\n",
-        "[typed]\ntimeout_secs = \"on\"\n",
-        "[typed]\ntimeout_secs = 3.7\n",
-        "[typed]\ntimeout_secs = true\n",
+        "[typed]\ntimeout_seconds = \"on\"\n",
+        "[typed]\ntimeout_seconds = 3.7\n",
+        "[typed]\ntimeout_seconds = true\n",
     ] {
         let path = dir.path().join("bad.toml");
         std::fs::write(&path, bad_toml)?;
@@ -308,7 +308,7 @@ fn node_type_errors_and_fallback_merges_preserve_provenance_and_precedence() -> 
 
     let type_err = ConfigLoader::new()
         .with_zinder_env_from_map([(
-            "ZINDER_NODE__REQUEST_TIMEOUT_SECS".to_owned(),
+            "ZINDER_NODE__REQUEST_TIMEOUT_SECONDS".to_owned(),
             "30s".to_owned(),
         )])?
         .load::<NodeProbe>();
@@ -319,8 +319,8 @@ fn node_type_errors_and_fallback_merges_preserve_provenance_and_precedence() -> 
                 ref original_name,
                 ref key,
                 ..
-            }) if original_name == "ZINDER_NODE__REQUEST_TIMEOUT_SECS"
-                && key == "node.request_timeout_secs"
+            }) if original_name == "ZINDER_NODE__REQUEST_TIMEOUT_SECONDS"
+                && key == "node.request_timeout_seconds"
         ),
         "unexpected outcome: {type_err:?}"
     );
@@ -381,7 +381,7 @@ fn section_validation_attributes_failing_leaf_without_blaming_siblings() -> Resu
                 "http://127.0.0.1:4317".to_owned(),
             ),
             (
-                "ZINDER_OBSERVABILITY__SAMPLING_RATE".to_owned(),
+                "ZINDER_OBSERVABILITY__TRACE_SAMPLING_RATE".to_owned(),
                 "2".to_owned(),
             ),
             (
@@ -397,15 +397,15 @@ fn section_validation_attributes_failing_leaf_without_blaming_siblings() -> Resu
                 ref original_name,
                 ref key,
                 ..
-            }) if original_name == "ZINDER_OBSERVABILITY__SAMPLING_RATE"
-                && key == "observability.sampling_rate"
+            }) if original_name == "ZINDER_OBSERVABILITY__TRACE_SAMPLING_RATE"
+                && key == "observability.trace_sampling_rate"
         ),
         "unexpected outcome for env sampling rate: {invalid_rate:?}"
     );
 
     let dir = tempfile::tempdir()?;
     let toml_path = dir.path().join("obs.toml");
-    std::fs::write(&toml_path, "[observability]\nsampling_rate = 2.0\n")?;
+    std::fs::write(&toml_path, "[observability]\ntrace_sampling_rate = 2.0\n")?;
     let toml_rate = ConfigLoader::new()
         .with_file(Some(toml_path))
         .with_zinder_env_from_map([(
@@ -419,7 +419,7 @@ fn section_validation_attributes_failing_leaf_without_blaming_siblings() -> Resu
             Err(ConfigError::Deserialize {
                 path: Some(ref failing_path),
                 ..
-            }) if failing_path == "observability.sampling_rate"
+            }) if failing_path == "observability.trace_sampling_rate"
         ),
         "TOML validation failure must not blame sibling env var: {toml_rate:?}"
     );
@@ -431,7 +431,7 @@ fn section_validation_attributes_failing_leaf_without_blaming_siblings() -> Resu
                 "not-a-uri".to_owned(),
             ),
             (
-                "ZINDER_OBSERVABILITY__SAMPLING_RATE".to_owned(),
+                "ZINDER_OBSERVABILITY__TRACE_SAMPLING_RATE".to_owned(),
                 "0.5".to_owned(),
             ),
         ])?
@@ -465,7 +465,7 @@ fn whitespace_only_env_string_is_rejected_while_nonblank_preserves_bytes() -> Re
                 "ZINDER_NETWORK__NAME".to_owned(),
                 "zcash-regtest".to_owned(),
             ),
-            ("ZINDER_INGEST__SOURCE".to_owned(), "   ".to_owned()),
+            ("ZINDER_INGEST__BLOCK_SOURCE".to_owned(), "   ".to_owned()),
         ])?
         .load::<zinder_runtime::ZinderConfig>();
     assert!(
@@ -475,7 +475,7 @@ fn whitespace_only_env_string_is_rejected_while_nonblank_preserves_bytes() -> Re
                 ref original_name,
                 ref key,
                 ..
-            }) if original_name == "ZINDER_INGEST__SOURCE" && key == "ingest.source"
+            }) if original_name == "ZINDER_INGEST__BLOCK_SOURCE" && key == "ingest.block_source"
         ),
         "expected whitespace-only inactive string to fail closed: {inactive_whitespace:?}"
     );
@@ -502,7 +502,7 @@ fn blank_scalar_env_error_does_not_recommend_none() -> Result<()> {
     for env_pair in [
         ("ZINDER_TYPED__FLAG", ""),
         ("ZINDER_TYPED__COUNT_U64", ""),
-        ("ZINDER_TYPED__TIMEOUT_SECS", "   "),
+        ("ZINDER_TYPED__TIMEOUT_SECONDS", "   "),
     ] {
         let Err(error) = load_toy_env(env_pair) else {
             return Err(eyre!(

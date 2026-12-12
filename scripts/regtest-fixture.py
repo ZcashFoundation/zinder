@@ -373,7 +373,7 @@ def provision(args, directory):
         'ZINDER_NODE__AUTH__METHOD=none',
     ]
     if args.raw_blob_policy == 'all':
-        zinder_env_lines.insert(0, 'ZINDER_DEPLOYMENT__PROFILE=wallet')
+        zinder_env_lines.insert(0, 'ZINDER_DEPLOYMENT__PRESET=wallet')
     (directory / 'zinder.env').write_text('\n'.join(zinder_env_lines) + '\n')
     (directory / 'zinder.env').chmod(0o644)
     env = dict(os.environ,
@@ -416,11 +416,11 @@ def provision(args, directory):
             service['environment']['ZINDER_STORAGE__FULL_BLOCKS'] = 'true'
         else:
             service['command'] = ['index'] if name == 'index' else ['serve', '--readers-only']
-            service['environment'].pop('ZINDER_DEPLOYMENT__PROFILE', None)
+            service['environment'].pop('ZINDER_DEPLOYMENT__PRESET', None)
             service['environment'].pop('ZINDER_STORAGE__FULL_BLOCKS', None)
             service['environment']['ZINDER_STORAGE__RAW_BLOB_POLICY'] = 'none'
         if name == 'serve':
-            service['environment']['ZINDER_COMPAT__STALE_TIP_LIMIT_MS'] = '0'
+            service['environment']['ZINDER_LIGHTWALLETD__STALE_TIP_LIMIT_MS'] = '0'
         if binary_mount:
             service['volumes'].append(dict(binary_mount))
             service['entrypoint'] = ['/usr/local/bin/zinder']

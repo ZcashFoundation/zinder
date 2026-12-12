@@ -16,12 +16,10 @@ if [[ ! "$rpc_url" =~ ^http://127\.0\.0\.1:[0-9]+/?$ || ! "$wallet_url" =~ ^http
   echo "the parity fixture requires loopback node and wallet endpoints" >&2
   exit 2
 fi
-if [[ ${ZINDER_NETWORK:-zcash-regtest} != zcash-regtest ]]; then
+if [[ ${ZINDER_NETWORK__NAME:-zcash-regtest} != zcash-regtest ]]; then
   echo "the light-wallet harness requires zcash-regtest" >&2
   exit 2
 fi
-# Binaries read network.name from --network. The bare key belongs to testkit.
-unset ZINDER_NETWORK
 [[ -x "$bin_dir/zinder" ]] || { echo "missing binary: $bin_dir/zinder" >&2; exit 2; }
 
 # NEXTEST_ARCHIVE_FILE runs the tests from an archive of the compat package's
@@ -88,7 +86,7 @@ wait_ready() {
     if curl -fs --max-time 2 "http://127.0.0.1:$port/readyz" | jq -e \
       --argjson tip "$tip" --argjson stopped "$stopped" \
       '.status == "ready" and .current_height == $tip and
-        (any(.degraded[]?; .input == "node_source") == $stopped)' >/dev/null; then
+        (any(.degraded[]?; .dependency == "node_source") == $stopped)' >/dev/null; then
       return 0
     fi
     sleep 1
@@ -101,29 +99,29 @@ start_candidate() {
   local policy=$1 port=$2
   local -a ingest_selection compat_selection
   if [[ $policy == none ]]; then
-    ingest_selection=(ZINDER_DEPLOYMENT__PROFILE=light-wallet)
-    compat_selection=(ZINDER_DEPLOYMENT__PROFILE=light-wallet)
+    ingest_selection=(ZINDER_DEPLOYMENT__PRESET=light-wallet)
+    compat_selection=(ZINDER_DEPLOYMENT__PRESET=light-wallet)
   else
     ingest_selection=("ZINDER_STORAGE__RAW_BLOB_POLICY=$policy" ZINDER_INGEST__RUN_OVERRIDES__COVERAGE=wallet-serving)
-    compat_selection=("ZINDER_STORAGE__RAW_BLOB_POLICY=$policy" ZINDER_COMPAT__SERVING=light-wallet)
+    compat_selection=(ZINDER_STORAGE__FULL_BLOCKS=true ZINDER_DEPLOYMENT__PRESET=light-wallet)
   fi
-  env -u ZINDER_DEPLOYMENT__PROFILE -u ZINDER_STORAGE__RAW_BLOB_POLICY -u ZINDER_INGEST__RUN_OVERRIDES__COVERAGE \
+  env -u ZINDER_DEPLOYMENT__PRESET -u ZINDER_STORAGE__RAW_BLOB_POLICY -u ZINDER_INGEST__RUN_OVERRIDES__COVERAGE \
     "${ingest_selection[@]}" \
     ZINDER_INGEST_CONTROL__LISTEN_ADDR="127.0.0.1:$port" \
     ZINDER_OPS__LISTEN_ADDR="127.0.0.1:$((port + 1))" \
     "$bin_dir/zinder" run ingest --network zcash-regtest \
-      --storage-path "$root/$policy-canonical" >"$root/$policy-ingest.log" 2>&1 &
+      --canonical-path "$root/$policy-canonical" >"$root/$policy-ingest.log" 2>&1 &
   pids+=("$!")
   wait_ready "$!" "$((port + 1))" false
 
-  env -u ZINDER_DEPLOYMENT__PROFILE -u ZINDER_STORAGE__RAW_BLOB_POLICY -u ZINDER_COMPAT__SERVING \
+  env -u ZINDER_DEPLOYMENT__PRESET -u ZINDER_STORAGE__RAW_BLOB_POLICY -u ZINDER_STORAGE__FULL_BLOCKS \
     "${compat_selection[@]}" \
     ZINDER_INGEST_CONTROL__ADDR="http://127.0.0.1:$port" \
-    ZINDER_COMPAT__STALE_TIP_LIMIT_MS=0 \
+    ZINDER_LIGHTWALLETD__STALE_TIP_LIMIT_MS=0 \
     ZINDER_OPS__LISTEN_ADDR="127.0.0.1:$((port + 3))" \
     "$bin_dir/zinder" run lightwalletd --network zcash-regtest \
       --listen-addr "127.0.0.1:$((port + 2))" \
-      --canonical-primary-path "$root/$policy-canonical" \
+      --canonical-path "$root/$policy-canonical" \
       --canonical-secondary-root "$root/$policy-secondary" >"$root/$policy-compat.log" 2>&1 &
   pids+=("$!")
   compat_pids[$policy]=$!
@@ -134,7 +132,7 @@ run_tests() {
   local policy=$1 port=$2 stopped=$3
   local reference=${4:-$wallet_url} filter=${5:-'test(/^live::light_wallet::/) or test(tree_state_by_hash_matches_reference) or test(unknown_tree_state_queries_match_reference_status)'}
   echo "Checking raw_blob_policy=$policy, node_stopped=$stopped, tip=$tip"
-  ZINDER_TEST_LIVE=1 ZINDER_NETWORK=zcash-regtest \
+  ZINDER_TEST_LIVE=1 ZINDER_NETWORK__NAME=zcash-regtest \
     ZINDER_TEST_LIGHT_WALLET_RAW_BLOB_POLICY="$policy" \
     ZINDER_TEST_LIGHT_WALLET_NODE_STOPPED="$stopped" \
     ZINDER_TEST_PARITY_ZINDER_ADDR="http://127.0.0.1:$((port + 2))" \

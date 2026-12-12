@@ -38,7 +38,7 @@ expect_rejected_because() {
 bash "$validator" --role-launchers "$repository_root"
 launchers="$temporary_directory/launchers"
 launcher_files=(
-  deploy/systemd/native/zinder-native-compat-{lightwalletd,cipherscan}.service
+  deploy/systemd/native/zinder-native-{wallet-query,lightwalletd,cipherscan}.service
   deploy/cloudflare/src/index.ts
   .github/workflows/parity-compat.yml
 )
@@ -48,7 +48,7 @@ for file in "${launcher_files[@]}"; do
 done
 bash "$validator" --role-launchers "$launchers"
 for file in "${launcher_files[@]}"; do
-  sed -E 's/(run[", ]+)(lightwalletd|cipherscan)/\1compat-\2/g' "$repository_root/$file" > "$launchers/$file"
+  sed -E 's/(run[", ]+)(lightwalletd|cipherscan)/\1compat-\2/g; s/run wallet-query/run query/g' "$repository_root/$file" > "$launchers/$file"
   expect_rejected_because "old role in $file" "must start zinder run" --role-launchers "$launchers"
   cp "$repository_root/$file" "$launchers/$file"
 done
@@ -113,15 +113,15 @@ fi
 personal_compose="$repository_root/deploy/personal/compose.yaml"
 personal_compose_env=(
   env -u DEPLOY_IMAGE -u DEPLOY_VERSION -u DEPLOY_SERVE_MEMORY_LIMIT
-  -u ZINDER_DEPLOYMENT__PROFILE -u ZINDER_NETWORK__NAME
+  -u ZINDER_DEPLOYMENT__PRESET -u ZINDER_NETWORK__NAME
   -u ZEBRA_NETWORK__NETWORK -u ZINDER_NODE__JSON_RPC_ADDR
 )
 "${personal_compose_env[@]}" DEPLOY_VERSION=v0.27.0 \
   docker compose --env-file /dev/null -f "$personal_compose" config --format json \
   | jq -e '
     .services.zinder.command == ["serve"]
-    and .services.zinder.environment.ZINDER_DEPLOYMENT__PROFILE == "light-wallet"
-    and .services.zinder.environment.ZINDER_COMPAT__LISTEN_ADDR == "[::]:9067"
+    and .services.zinder.environment.ZINDER_DEPLOYMENT__PRESET == "light-wallet"
+    and .services.zinder.environment.ZINDER_LIGHTWALLETD__LISTEN_ADDR == "[::]:9067"
     and .services.zinder.environment.ZINDER_OPS__LISTEN_ADDR == "[::]:9108"
     and (.services.zinder.mem_limit | tonumber) == 8589934592
     and .services.zinder.stop_grace_period == "30s"
@@ -140,14 +140,14 @@ personal_compose_env=(
   ' >/dev/null || fail "personal Compose changed its default configuration"
 
 "${personal_compose_env[@]}" DEPLOY_SERVE_MEMORY_LIMIT=4g DEPLOY_IMAGE=zinder:local DEPLOY_VERSION=local \
-  ZINDER_DEPLOYMENT__PROFILE=wallet \
+  ZINDER_DEPLOYMENT__PRESET=wallet \
   ZINDER_NETWORK__NAME=zcash-testnet ZEBRA_NETWORK__NETWORK=Testnet \
   ZINDER_NODE__JSON_RPC_ADDR=http://zebra:18232 \
   docker compose --env-file /dev/null -f "$personal_compose" config --format json \
   | jq -e '
     (.services.zinder.mem_limit | tonumber) == 4294967296
     and .services.zinder.image == "zinder:local"
-    and .services.zinder.environment.ZINDER_DEPLOYMENT__PROFILE == "wallet"
+    and .services.zinder.environment.ZINDER_DEPLOYMENT__PRESET == "wallet"
     and .services.zinder.environment.ZINDER_NETWORK__NAME == "zcash-testnet"
     and .services.zinder.environment.ZINDER_NODE__JSON_RPC_ADDR == "http://zebra:18232"
     and .services.zebra.environment.ZEBRA_NETWORK__NETWORK == "Testnet"
@@ -197,8 +197,8 @@ done
 
 [[ "$(profile_zinder_value regtest ZINDER_NODE__AUTH__METHOD)" == "none" ]] \
   || fail "regtest zinder.env must set ZINDER_NODE__AUTH__METHOD=none"
-if grep -Eq '^ZINDER_NODE__AUTH__PATH=' "$repository_root/deploy/profiles/regtest/zinder.env"; then
-  fail "regtest zinder.env must omit ZINDER_NODE__AUTH__PATH"
+if grep -Eq '^ZINDER_NODE__AUTH__COOKIE_PATH=' "$repository_root/deploy/profiles/regtest/zinder.env"; then
+  fail "regtest zinder.env must omit ZINDER_NODE__AUTH__COOKIE_PATH"
 fi
 
 for zakura_network in mainnet testnet; do
@@ -212,7 +212,7 @@ for zakura_network in mainnet testnet; do
       == "$(profile_deploy_value "$zakura_network" "$shared_name")" ]] \
       || fail "the zakura-$zakura_network deploy.env does not share $shared_name with the $zakura_network deployment"
   done
-  for shared_runtime in ZINDER_DEPLOYMENT__PROFILE ZINDER_NETWORK__NAME; do
+  for shared_runtime in ZINDER_DEPLOYMENT__PRESET ZINDER_NETWORK__NAME; do
     [[ "$(profile_zinder_value "zakura-$zakura_network" "$shared_runtime")" \
       == "$(profile_zinder_value "$zakura_network" "$shared_runtime")" ]] \
       || fail "the zakura-$zakura_network zinder.env does not share $shared_runtime with the $zakura_network deployment"
@@ -237,8 +237,8 @@ jq -e '
   .services as $services
   | $services["zinder-index"].command == ["index"]
   and $services["zinder-serve"].command == ["serve", "--readers-only"]
-  and $services["zinder-index"].environment.ZINDER_DEPLOYMENT__PROFILE == "wallet"
-  and $services["zinder-serve"].environment.ZINDER_DEPLOYMENT__PROFILE == "wallet"
+  and $services["zinder-index"].environment.ZINDER_DEPLOYMENT__PRESET == "wallet"
+  and $services["zinder-serve"].environment.ZINDER_DEPLOYMENT__PRESET == "wallet"
   and $services["zinder-grafana"].environment.GF_SECURITY_ADMIN_PASSWORD == "test-grafana-password"
   and (($services["zinder-index"].environment // {}) | has("ZINDER_NODE__INDEXER_GRPC_ADDR") | not)
   and (($services["zinder-serve"].environment // {}) | has("ZINDER_NODE__INDEXER_GRPC_ADDR") | not)
@@ -246,25 +246,25 @@ jq -e '
   and (($services["zinder-serve"].environment // {}) | keys | all((startswith("DEPLOY_") | not) and . != "ZINDER_PRESET"))
   and ($services | has("zinder-history-publisher") | not)
   and (($services["zinder-serve"].environment // {})
-    | keys | all(startswith("ZINDER_COMPAT__SHIELDED_HISTORY__") | not))
+    | keys | all(startswith("ZINDER_LIGHTWALLETD__SHIELDED_HISTORY__") | not))
 ' "$resolved_compose" >/dev/null \
   || fail "the default Compose topology does not resolve pure runtime env_file isolation and canonical serving"
 
 custom_zinder_env="$temporary_directory/custom-zinder.env"
 cat > "$custom_zinder_env" <<'EOF'
-ZINDER_DEPLOYMENT__PROFILE=explorer
+ZINDER_DEPLOYMENT__PRESET=explorer
 ZINDER_NETWORK__NAME=zcash-testnet
 ZINDER_NODE__JSON_RPC_ADDR=http://zakura:18232
 ZINDER_NODE__AUTH__METHOD=cookie
-ZINDER_NODE__AUTH__PATH=/var/run/auth/.cookie
-ZINDER_COMPAT__CORS_ORIGINS=https://wallet.example
-ZINDER_QUERY__TRUST_PROXY_CLIENT_ADDRESS=true
-ZINDER_COMPAT__TRUST_PROXY_CLIENT_ADDRESS=true
-ZINDER_EXPLORER__TRUST_PROXY_CLIENT_ADDRESS=true
+ZINDER_NODE__AUTH__COOKIE_PATH=/var/run/auth/.cookie
+ZINDER_LIGHTWALLETD__CORS_ORIGINS=https://wallet.example
+ZINDER_WALLET_QUERY__TRUST_CLIENT_ADDRESS_HEADER=true
+ZINDER_LIGHTWALLETD__TRUST_CLIENT_ADDRESS_HEADER=true
+ZINDER_EXPLORER__TRUST_CLIENT_ADDRESS_HEADER=true
 EOF
 custom_index_env="$temporary_directory/custom-index.env"
 cat > "$custom_index_env" <<'EOF'
-ZINDER_INGEST__SOURCE=zebra-indexer-grpc
+ZINDER_INGEST__BLOCK_SOURCE=indexer-grpc
 ZINDER_NODE__INDEXER_GRPC_ADDR=https://zakura:8230
 ZINDER_NODE__INDEXER_TLS__SERVER_NAME=zakura.internal
 ZINDER_NODE__INDEXER_TLS__CA_CERT_PEM=CA-PEM
@@ -285,20 +285,20 @@ jq -e '
   .services as $services
   | $services["zinder-index"].command == ["index"]
   and $services["zinder-serve"].command == ["serve", "--readers-only"]
-  and $services["zinder-index"].environment.ZINDER_DEPLOYMENT__PROFILE == "explorer"
-  and $services["zinder-serve"].environment.ZINDER_DEPLOYMENT__PROFILE == "explorer"
-  and $services["zinder-index"].environment.ZINDER_COMPAT__CORS_ORIGINS == "https://wallet.example"
-  and $services["zinder-serve"].environment.ZINDER_COMPAT__CORS_ORIGINS == "https://wallet.example"
-  and $services["zinder-serve"].environment.ZINDER_QUERY__TRUST_PROXY_CLIENT_ADDRESS == "true"
-  and $services["zinder-serve"].environment.ZINDER_COMPAT__TRUST_PROXY_CLIENT_ADDRESS == "true"
-  and $services["zinder-serve"].environment.ZINDER_EXPLORER__TRUST_PROXY_CLIENT_ADDRESS == "true"
-  and $services["zinder-index"].environment.ZINDER_INGEST__SOURCE == "zebra-indexer-grpc"
+  and $services["zinder-index"].environment.ZINDER_DEPLOYMENT__PRESET == "explorer"
+  and $services["zinder-serve"].environment.ZINDER_DEPLOYMENT__PRESET == "explorer"
+  and $services["zinder-index"].environment.ZINDER_LIGHTWALLETD__CORS_ORIGINS == "https://wallet.example"
+  and $services["zinder-serve"].environment.ZINDER_LIGHTWALLETD__CORS_ORIGINS == "https://wallet.example"
+  and $services["zinder-serve"].environment.ZINDER_WALLET_QUERY__TRUST_CLIENT_ADDRESS_HEADER == "true"
+  and $services["zinder-serve"].environment.ZINDER_LIGHTWALLETD__TRUST_CLIENT_ADDRESS_HEADER == "true"
+  and $services["zinder-serve"].environment.ZINDER_EXPLORER__TRUST_CLIENT_ADDRESS_HEADER == "true"
+  and $services["zinder-index"].environment.ZINDER_INGEST__BLOCK_SOURCE == "indexer-grpc"
   and $services["zinder-index"].environment.ZINDER_NODE__INDEXER_GRPC_ADDR == "https://zakura:8230"
   and $services["zinder-index"].environment.ZINDER_NODE__INDEXER_TLS__SERVER_NAME == "zakura.internal"
   and $services["zinder-index"].environment.ZINDER_NODE__INDEXER_TLS__CA_CERT_PEM == "CA-PEM"
   and $services["zinder-index"].environment.ZINDER_NODE__INDEXER_TLS__CLIENT_CERT_PEM == "CLIENT-CERT-PEM"
   and $services["zinder-index"].environment.ZINDER_NODE__INDEXER_TLS__CLIENT_KEY_PEM == "CLIENT-KEY-PEM"
-  and (($services["zinder-serve"].environment // {}) | has("ZINDER_INGEST__SOURCE") | not)
+  and (($services["zinder-serve"].environment // {}) | has("ZINDER_INGEST__BLOCK_SOURCE") | not)
   and (($services["zinder-serve"].environment // {}) | has("ZINDER_NODE__INDEXER_GRPC_ADDR") | not)
   and (($services["zinder-serve"].environment // {}) | keys | all(startswith("ZINDER_NODE__INDEXER_TLS__") | not))
 ' "$explorer_preset_compose" >/dev/null \
@@ -323,7 +323,7 @@ if DEPLOY_CONTROL_SECRETS_DIR="$control_secrets" \
 fi
 
 light_wallet_zinder_env="$temporary_directory/light-wallet-zinder.env"
-sed 's/^ZINDER_DEPLOYMENT__PROFILE=wallet$/ZINDER_DEPLOYMENT__PROFILE=light-wallet/' \
+sed 's/^ZINDER_DEPLOYMENT__PRESET=wallet$/ZINDER_DEPLOYMENT__PRESET=light-wallet/' \
   "$repository_root/deploy/profiles/testnet/zinder.env" > "$light_wallet_zinder_env"
 light_wallet_preset_compose="$temporary_directory/light-wallet-preset-compose.json"
 DEPLOY_CONTROL_SECRETS_DIR="$control_secrets" \
@@ -337,10 +337,10 @@ jq -e '
   .services as $services
   | $services["zinder-index"].command == ["index"]
   and $services["zinder-serve"].command == ["serve", "--readers-only"]
-  and $services["zinder-index"].environment.ZINDER_DEPLOYMENT__PROFILE == "light-wallet"
-  and $services["zinder-serve"].environment.ZINDER_DEPLOYMENT__PROFILE == "light-wallet"
+  and $services["zinder-index"].environment.ZINDER_DEPLOYMENT__PRESET == "light-wallet"
+  and $services["zinder-serve"].environment.ZINDER_DEPLOYMENT__PRESET == "light-wallet"
 ' "$light_wallet_preset_compose" >/dev/null \
-  || fail "the Compose topology does not propagate ZINDER_DEPLOYMENT__PROFILE=light-wallet"
+  || fail "the Compose topology does not propagate ZINDER_DEPLOYMENT__PRESET=light-wallet"
 
 tor_compose="$temporary_directory/tor-compose.json"
 DEPLOY_CONTROL_SECRETS_DIR="$control_secrets" \
@@ -359,15 +359,15 @@ jq -e '
   and $services["zinder-index"].environment.ZINDER_OPS__LISTEN_ADDR == "127.0.0.1:9105"
   and $services["zinder-serve"].environment.ZINDER_SECURITY__ALLOW_PUBLIC_BIND == "false"
   and $services["zinder-serve"].environment.ZINDER_OPS__LISTEN_ADDR == "127.0.0.1:9108"
-  and $services["zinder-serve"].environment.ZINDER_COMPAT__LISTEN_ADDR == "127.0.0.1:9067"
-  and $services["zinder-serve"].environment.ZINDER_QUERY__LISTEN_ADDR == "127.0.0.1:9102"
+  and $services["zinder-serve"].environment.ZINDER_LIGHTWALLETD__LISTEN_ADDR == "127.0.0.1:9067"
+  and $services["zinder-serve"].environment.ZINDER_WALLET_QUERY__LISTEN_ADDR == "127.0.0.1:9102"
   and $services["zinder-serve"].environment.ZINDER_EXPLORER__LISTEN_ADDR == "127.0.0.1:9068"
   and $services["zinder-serve"].environment.ZINDER_CIPHERSCAN__LISTEN_ADDR == "127.0.0.1:9070"
-  and $services["zinder-serve"].environment.ZINDER_COMPAT__TRUST_PROXY_CLIENT_ADDRESS == "false"
-  and $services["zinder-serve"].environment.ZINDER_QUERY__TRUST_PROXY_CLIENT_ADDRESS == "false"
-  and $services["zinder-serve"].environment.ZINDER_EXPLORER__TRUST_PROXY_CLIENT_ADDRESS == "false"
-  and $services["zinder-serve"].environment.ZINDER_COMPAT__PROXY_PROTOCOL_TRUSTED_CIDRS == "none"
-  and $services["zinder-serve"].environment.ZINDER_QUERY__PROXY_PROTOCOL_TRUSTED_CIDRS == "none"
+  and $services["zinder-serve"].environment.ZINDER_LIGHTWALLETD__TRUST_CLIENT_ADDRESS_HEADER == "false"
+  and $services["zinder-serve"].environment.ZINDER_WALLET_QUERY__TRUST_CLIENT_ADDRESS_HEADER == "false"
+  and $services["zinder-serve"].environment.ZINDER_EXPLORER__TRUST_CLIENT_ADDRESS_HEADER == "false"
+  and $services["zinder-serve"].environment.ZINDER_LIGHTWALLETD__PROXY_PROTOCOL_TRUSTED_CIDRS == "none"
+  and $services["zinder-serve"].environment.ZINDER_WALLET_QUERY__PROXY_PROTOCOL_TRUSTED_CIDRS == "none"
 ' "$tor_compose" >/dev/null \
   || fail "the Compose Tor overlay does not reset ports, bind loopback, untrust proxies, and disable PROXY protocol"
 
@@ -431,9 +431,9 @@ jq '.services["zinder-history-publisher"] = .services["zinder-serve"]' \
 expect_rejected "a Compose contract declaring retired zinder-history-publisher" \
   --compose-contract "$invalid_compose"
 
-jq '.services["zinder-serve"].environment.ZINDER_COMPAT__SHIELDED_HISTORY__DIRECTORY = "/var/lib/zinder-history"' \
+jq '.services["zinder-serve"].environment.ZINDER_LIGHTWALLETD__SHIELDED_HISTORY__DIRECTORY = "/var/lib/zinder-history"' \
   "$resolved_compose" > "$invalid_compose"
-expect_rejected "a zinder-serve contract configuring retired ZINDER_COMPAT__SHIELDED_HISTORY__" \
+expect_rejected "a zinder-serve contract configuring retired ZINDER_LIGHTWALLETD__SHIELDED_HISTORY__" \
   --compose-contract "$invalid_compose"
 
 jq '.services["zinder-index"].environment.ZINDER_HISTORY_PUBLISHER__DIRECTORY = "/var/lib/zinder-history"' \
@@ -698,10 +698,10 @@ expect_rejected \
   --compose-contract "$legacy_preset_env_compose"
 
 mismatched_profile_compose="$temporary_directory/mismatched-profile-compose.json"
-jq '.services["zinder-serve"].environment.ZINDER_DEPLOYMENT__PROFILE = "explorer"' \
+jq '.services["zinder-serve"].environment.ZINDER_DEPLOYMENT__PRESET = "explorer"' \
   "$resolved_compose" > "$mismatched_profile_compose"
 expect_rejected \
-  "a Compose contract with mismatched zinder-index and zinder-serve ZINDER_DEPLOYMENT__PROFILE" \
+  "a Compose contract with mismatched zinder-index and zinder-serve ZINDER_DEPLOYMENT__PRESET" \
   --compose-contract "$mismatched_profile_compose"
 
 hardcoded_preset_cmd_compose="$temporary_directory/hardcoded-preset-cmd-compose.json"
@@ -726,10 +726,10 @@ expect_rejected \
   --compose-contract "$leaked_fallback_tls_compose"
 
 leaked_ingest_source_compose="$temporary_directory/leaked-ingest-source-compose.json"
-jq '.services["zinder-serve"].environment.ZINDER_INGEST__SOURCE = "zebra-indexer-grpc"' \
+jq '.services["zinder-serve"].environment.ZINDER_INGEST__BLOCK_SOURCE = "indexer-grpc"' \
   "$resolved_compose" > "$leaked_ingest_source_compose"
 expect_rejected \
-  "a Compose contract forwarding ZINDER_INGEST__SOURCE to zinder-serve" \
+  "a Compose contract forwarding ZINDER_INGEST__BLOCK_SOURCE to zinder-serve" \
   --compose-contract "$leaked_ingest_source_compose"
 
 missing_cipherscan_port_compose="$temporary_directory/missing-cipherscan-port-compose.json"

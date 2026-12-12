@@ -39,19 +39,19 @@ Attach one persistent volume at `/var/lib/zinder`, sized per [Size your host](de
 | `ZINDER_NETWORK__NAME` | `zcash-mainnet` or `zcash-testnet` |
 | `ZINDER_NODE__JSON_RPC_ADDR` | Node JSON-RPC URL, e.g. `http://zebra.railway.internal:18232` |
 | `ZINDER_NODE__AUTH__METHOD` | `cookie` (or `basic` / `none`) |
-| `ZINDER_NODE__AUTH__COOKIE` | Inline `user:password` cookie string (or `ZINDER_NODE__AUTH__PATH` for mounted files) |
+| `ZINDER_NODE__AUTH__COOKIE` | Inline `user:password` cookie string (or `ZINDER_NODE__AUTH__COOKIE_PATH` for mounted files) |
 
-Set `ZINDER_OPS__LISTEN_ADDR=[::]:9108`, `ZINDER_QUERY__LISTEN_ADDR=[::]:9102`, `ZINDER_COMPAT__LISTEN_ADDR=[::]:9067`, and `ZINDER_SECURITY__ALLOW_PUBLIC_BIND=true` (plus `ZINDER_EXPLORER__LISTEN_ADDR=[::]:9068` and `ZINDER_CIPHERSCAN__LISTEN_ADDR=[::]:9070` for `--preset explorer`) when platform health probes or private networking reach listeners off container loopback.
+Set `ZINDER_OPS__LISTEN_ADDR=[::]:9108`, `ZINDER_WALLET_QUERY__LISTEN_ADDR=[::]:9102`, `ZINDER_LIGHTWALLETD__LISTEN_ADDR=[::]:9067`, and `ZINDER_SECURITY__ALLOW_PUBLIC_BIND=true` (plus `ZINDER_EXPLORER__LISTEN_ADDR=[::]:9068` and `ZINDER_CIPHERSCAN__LISTEN_ADDR=[::]:9070` for `--preset explorer`) when platform health probes or private networking reach listeners off container loopback.
 
 ### Optional variables
 
 | Variable | Effect |
 | --- | --- |
-| `ZINDER_DEPLOYMENT__PROFILE` | Preset (`light-wallet`, `wallet` default, or `explorer`; also selectable via `--preset`). |
+| `ZINDER_DEPLOYMENT__PRESET` | Preset (`light-wallet`, `wallet` default, or `explorer`; also selectable via `--preset`). |
 | `ZINDER_STORAGE__FULL_BLOCKS` | Set `true` (or pass `--full-blocks`) to retain all raw blocks and transactions locally (`raw_blob_policy = "all"`). |
 | `ZINDER_STORAGE__DATA_DIR` | Root persistent storage directory (defaults to `/var/lib/zinder`), from which canonical, wallet, secondary, checkpoint, and explorer paths derive. |
 | `ZINDER_NODE__INDEXER_GRPC_ADDR` | Optional node indexer gRPC URL (`http://...` or `https://...` for mTLS); falls back to JSON-RPC mempool polling when unset. |
-| `ZINDER_INGEST__SOURCE` | `zebra-json-rpc` (default) or `zebra-indexer-grpc`. |
+| `ZINDER_INGEST__BLOCK_SOURCE` | `json-rpc` (default) or `indexer-grpc`. |
 | `RUST_LOG` | Log filter (default `info`; unparseable values stop startup). |
 
 On hosts with fewer than 8 logical CPUs, also check [First sync on fewer than 8 logical CPUs](bulk-catchup-resource-tuning.md#first-sync-on-fewer-than-8-logical-cpus). To retain local raw block and transaction bytes, pass `--full-blocks` (`ZINDER_STORAGE__FULL_BLOCKS=true`, which sets `raw_blob_policy = "all"`) on fresh storage.
@@ -78,7 +78,7 @@ Configure fallbacks starting at position `1` ([node endpoint failover](../archit
 | `ZINDER_NODE_FALLBACKS__1__AUTH__METHOD` | `cookie` |
 | `ZINDER_NODE_FALLBACKS__1__AUTH__COOKIE` | Fallback node cookie |
 | `ZINDER_NODE_FALLBACKS__1__INDEXER_GRPC_ADDR` | Fallback indexer gRPC URL |
-| `ZINDER_NODE_FALLBACKS__1__BROADCAST_TIMEOUT_SECS` | `7` (not inherited from `[node]`) |
+| `ZINDER_NODE_FALLBACKS__1__BROADCAST_TIMEOUT_SECONDS` | `7` (not inherited from `[node]`) |
 
 Indexer TLS variables follow the same prefix (for example, `ZINDER_NODE_FALLBACKS__1__INDEXER_TLS__CLIENT_KEY_PEM`).
 
@@ -144,7 +144,7 @@ Recover by setting `ZINDER_PROJECTOR__FOLLOW__MAX_TRANSITION_LOGICAL_BYTES` well
 
 ## Serve the Explorer from the same volume
 
-Pass `--preset explorer` (or set `ZINDER_DEPLOYMENT__PROFILE=explorer`) on `zinder serve` to add `zinder-materializer` (Explorer views), `zinder-explorer` (`ExplorerQuery` on `:9068`), and `zinder-compat-cipherscan` (`:9070`). Add RAM and disk beyond the 8 GB `wallet` minimum. To rebuild materialized views after a schema change, move `/var/lib/zinder/canonical/materialized-views` out of the canonical directory on the same volume and restart (`zinder-index` / `zinder serve`).
+Pass `--preset explorer` (or set `ZINDER_DEPLOYMENT__PRESET=explorer`) on `zinder serve` to add `zinder-materializer` (Explorer views), `zinder-explorer` (`ExplorerQuery` on `:9068`), and `zinder-cipherscan` (`:9070`). Add RAM and disk beyond the 8 GB `wallet` minimum. To rebuild materialized views after a schema change, move `/var/lib/zinder/canonical/materialized-views` out of the canonical directory on the same volume and restart (`zinder-index` / `zinder serve`).
 
 ## Standalone canonical writer (`zinder index`)
 

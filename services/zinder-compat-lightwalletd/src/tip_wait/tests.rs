@@ -559,7 +559,7 @@ async fn waits_record_outcome_duration_and_waiter_metrics() -> Result<()> {
     settle().await;
     let gauge_while_waiting = recorder.handle().render();
     assert!(
-        gauge_while_waiting.contains("zinder_compat_tip_waiters 1"),
+        gauge_while_waiting.contains("zinder_lightwalletd_tip_waiters 1"),
         "one parked waiter: {gauge_while_waiting}"
     );
     // waiters_full, while the single place is taken
@@ -599,7 +599,7 @@ async fn waits_record_outcome_duration_and_waiter_metrics() -> Result<()> {
         ("refused", "1"),
     ] {
         let counter = text.lines().find(|line| {
-            line.starts_with("zinder_compat_tip_wait_total{")
+            line.starts_with("zinder_lightwalletd_tip_wait_total{")
                 && line.contains(&format!("outcome=\"{outcome}\""))
         });
         let counter = counter.ok_or_else(|| eyre!("no counter for {outcome}: {text}"))?;
@@ -617,7 +617,7 @@ async fn waits_record_outcome_duration_and_waiter_metrics() -> Result<()> {
         );
         assert!(
             text.lines().any(|line| {
-                line.starts_with("zinder_compat_tip_wait_duration_seconds_count{")
+                line.starts_with("zinder_lightwalletd_tip_wait_duration_seconds_count{")
                     && line.contains(&format!("outcome=\"{outcome}\""))
                     && line.ends_with(" 1")
             }),
@@ -626,7 +626,7 @@ async fn waits_record_outcome_duration_and_waiter_metrics() -> Result<()> {
     }
     assert!(
         text.lines()
-            .any(|line| line == "zinder_compat_tip_waiters 0"),
+            .any(|line| line == "zinder_lightwalletd_tip_waiters 0"),
         "every waiter released its gauge: {text}"
     );
     Ok(())

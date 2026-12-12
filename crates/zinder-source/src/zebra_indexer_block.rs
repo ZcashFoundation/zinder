@@ -134,8 +134,7 @@ impl ZebraIndexerBlockSource {
         let control_plane = ZebraJsonRpcSource::from_node_target(target)?;
         let Some(indexer_target) = ZebraIndexerSourceTarget::from_node_target(target) else {
             return Err(SourceError::NodeUnavailable {
-                reason: "node.indexer_grpc_addr is required for zebra-indexer-grpc source"
-                    .to_owned(),
+                reason: "node.indexer_grpc_addr is required for indexer-grpc source".to_owned(),
             });
         };
         let options = ZebraIndexerBlockSourceOptions {

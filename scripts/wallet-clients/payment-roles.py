@@ -159,8 +159,8 @@ def verify_services(ready, revision):
 
     opener = build_opener(ProxyHandler({}))
     for name, service, key in (
-        ("lightwalletd", "zinder-compat-lightwalletd", "compat_ops"),
-        ("query", "zinder-query", "query_ops"),
+        ("lightwalletd", "zinder-lightwalletd", "compat_ops"),
+        ("wallet-query", "zinder-wallet-query", "query_ops"),
     ):
         def fetch(path, base_url=ready[key]):
             with opener.open(base_url + path, timeout=10) as response:

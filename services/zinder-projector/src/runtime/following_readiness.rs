@@ -319,9 +319,9 @@ mod tests {
 
         let events = capture.events();
         assert_eq!(events.len(), 2);
-        assert_eq!(events[0].field("phase"), Some("ready"));
-        assert_eq!(events[0].field("phase_state"), Some("entry"));
-        assert_eq!(events[1].field("phase_state"), Some("exit"));
+        assert_eq!(events[0].field("stage"), Some("ready"));
+        assert_eq!(events[0].field("stage_state"), Some("entry"));
+        assert_eq!(events[1].field("stage_state"), Some("exit"));
         assert_eq!(events[1].field("outcome"), Some("ok"));
     }
 

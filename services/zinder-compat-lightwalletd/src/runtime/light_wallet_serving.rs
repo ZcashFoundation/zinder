@@ -14,10 +14,6 @@ use tokio::{task::JoinHandle, time::Instant};
 use tokio_util::sync::CancellationToken;
 use zinder_core::Network;
 use zinder_proto::v1::ingest::{CanonicalWriterFence, CanonicalWriterStatusResponse};
-use zinder_query::{
-    CanonicalReader, RocksDbCanonicalReader, StorageReadError,
-    WALLET_INGEST_CONTROL_REQUEST_TIMEOUT,
-};
 use zinder_runtime::{
     CanonicalFenceConvergence, CanonicalFenceConvergenceError, CanonicalFenceConvergencePolicy,
     CanonicalFenceProbe, CanonicalFenceRelation, CanonicalWriterStatusClient, ChainEventWake,
@@ -30,6 +26,10 @@ use zinder_store::{
     CanonicalStoreRequirements, CanonicalStoredSet, ResourceGaugeThrottle,
     RocksDbCanonicalSecondary, RocksDbOpenResources, RocksDbResourceBudget,
     SharedSecondaryResources, StoreRole, record_instance_memory_gauges,
+};
+use zinder_wallet_query::{
+    CanonicalReader, RocksDbCanonicalReader, StorageReadError,
+    WALLET_INGEST_CONTROL_REQUEST_TIMEOUT,
 };
 
 use crate::CanonicalReaderSlot;
@@ -67,7 +67,7 @@ async fn tear_down_on_blocking_thread<T: Send + 'static>(
         .await
         .map_err(LightWalletServingError::Teardown)?;
     tracing::info!(
-        target: "zinder::compat_lightwalletd",
+        target: "zinder::lightwalletd",
         event = "light_wallet_serving_publisher_teardown_complete",
         "light-wallet serving publisher teardown completed"
     );
@@ -80,7 +80,7 @@ async fn close_unpublished_generation<T: Send + 'static>(generation: Option<T>) 
     };
     if let Err(error) = tokio::task::spawn_blocking(move || drop(generation)).await {
         tracing::error!(
-            target: "zinder::compat_lightwalletd",
+            target: "zinder::lightwalletd",
             event = "light_wallet_serving_candidate_teardown_failed",
             error = %error,
             "unpublished light-wallet generation teardown failed"
@@ -180,17 +180,17 @@ impl ConvergenceFailure {
 /// Readiness inputs and reader admission policy for light-wallet canonical serving.
 #[derive(Clone)]
 pub(crate) struct LightWalletServingReadiness {
-    inputs: zinder_query::WalletServingReadiness,
+    inputs: zinder_wallet_query::WalletServingReadiness,
 }
 
 impl LightWalletServingReadiness {
     pub(crate) fn new(runtime: Readiness) -> Self {
         Self {
-            inputs: zinder_query::WalletServingReadiness::new(runtime),
+            inputs: zinder_wallet_query::WalletServingReadiness::new(runtime),
         }
     }
 
-    pub(crate) fn dependencies(&self) -> zinder_query::WalletServingReadiness {
+    pub(crate) fn dependencies(&self) -> zinder_wallet_query::WalletServingReadiness {
         self.inputs.clone()
     }
 
@@ -526,7 +526,7 @@ impl LightWalletPublisher {
             };
             if let Err(error) = tokio::task::spawn_blocking(move || drop(retired)).await {
                 tracing::error!(
-                    target: "zinder::compat_lightwalletd",
+                    target: "zinder::lightwalletd",
                     event = "light_wallet_serving_retired_generation_teardown_failed",
                     error = %error,
                     "retired light-wallet serving generation teardown failed"
@@ -685,12 +685,12 @@ impl LightWalletPublisher {
 
     fn record_failure(&self, cause: ReadinessCause, height: u32) {
         metrics::counter!(
-            "zinder_compat_light_wallet_refresh_failures_total",
+            "zinder_lightwalletd_light_wallet_refresh_failures_total",
             "cause" => cause.metric_label()
         )
         .increment(1);
         tracing::warn!(
-            target: "zinder::compat_lightwalletd",
+            target: "zinder::lightwalletd",
             event = "light_wallet_serving_refresh_failed",
             cause = cause.metric_label(),
             height,
@@ -788,7 +788,7 @@ async fn admit_first_generation(
         let error_class = failure.class();
         if waiting_on == Some(error_class) {
             tracing::debug!(
-                target: "zinder::compat_lightwalletd",
+                target: "zinder::lightwalletd",
                 event = "light_wallet_serving_bootstrap_waiting",
                 error_class,
                 error = %failure,
@@ -796,7 +796,7 @@ async fn admit_first_generation(
             );
         } else {
             tracing::info!(
-                target: "zinder::compat_lightwalletd",
+                target: "zinder::lightwalletd",
                 event = "light_wallet_serving_bootstrap_waiting",
                 error_class,
                 error = %failure,
@@ -832,7 +832,7 @@ async fn bootstrap_waits_out(
         // admission of the next open is final.
         if let Err(status_error) = writer_status.fetch().await {
             tracing::debug!(
-                target: "zinder::compat_lightwalletd",
+                target: "zinder::lightwalletd",
                 event = "light_wallet_serving_bootstrap_waiting",
                 error = %status_error,
                 "canonical writer has not answered since the candidate admission refusal"

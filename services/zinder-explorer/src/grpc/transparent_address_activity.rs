@@ -25,8 +25,8 @@ use zinder_proto::v1::wallet::{
     block_selector, wallet_query_client::WalletQueryClient,
 };
 use zinder_proto::wire::post_quantum_lock_message;
-use zinder_query::{parse_transparent_lock, status_from_query_error};
 use zinder_runtime::AuthenticatedChannel;
+use zinder_wallet_query::{parse_transparent_lock, status_from_query_error};
 
 use super::chain_epoch::{epoch_block, resolve_chain_epoch};
 use super::clamp_max_entries;

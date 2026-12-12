@@ -31,10 +31,10 @@ fn private_backup_requires_authenticated_owner_control() -> eyre::Result<()> {
     let config = directory.path().join("projector.toml");
     fs::write(&config, "[network]\nname = \"zcash-regtest\"\n")?;
     let archive = directory.path().join("wallet-backup");
-    let output = projector_command()
+    let output = crate::common::backup_command()
         .arg("--config")
         .arg(config)
-        .args(["backup", "--archive"])
+        .args(["create", "--output"])
         .arg(&archive)
         .output()?;
     assert!(!output.status.success());
@@ -100,19 +100,19 @@ async fn backup_times_out_waiting_for_the_owner_and_retries_the_named_candidate(
             .serve_with_incoming(TcpListenerStream::new(listener)),
     );
     let archive = directory.path().join("wallet-backup");
-    let mut invocation = tokio::process::Command::from(projector_command());
+    let mut invocation = tokio::process::Command::from(crate::common::backup_command());
     invocation
         .kill_on_drop(true)
         .arg("--config")
         .arg(config)
-        .args(["backup", "--capture-timeout-seconds", "1", "--archive"])
+        .args(["create", "--capture-timeout-seconds", "1", "--output"])
         .arg(&archive);
     let timeout = tokio::time::timeout(Duration::from_secs(15), invocation.output()).await??;
     assert!(!timeout.status.success());
     let stderr = String::from_utf8(timeout.stderr)?;
     assert!(stderr.contains("timed out after 1s"), "{stderr}");
     assert!(stderr.contains("wallet-backup"), "{stderr}");
-    assert!(stderr.contains("Retry with the same --archive"), "{stderr}");
+    assert!(stderr.contains("Retry with the same --output"), "{stderr}");
     assert!(!stderr.contains(TOKEN));
     assert_eq!(timeout.stdout, b"");
     assert!(!archive.try_exists()?);
@@ -130,12 +130,12 @@ async fn backup_times_out_waiting_for_the_owner_and_retries_the_named_candidate(
 
 #[test]
 fn backup_rejects_a_zero_capture_timeout() -> eyre::Result<()> {
-    let output = projector_command()
+    let output = crate::common::backup_command()
         .args([
-            "backup",
+            "create",
             "--capture-timeout-seconds",
             "0",
-            "--archive",
+            "--output",
             "test",
         ])
         .output()?;
@@ -150,9 +150,9 @@ fn backup_rejects_a_zero_capture_timeout() -> eyre::Result<()> {
 fn backup_reports_unknown_projector_control_environment_settings() -> eyre::Result<()> {
     let directory = tempdir()?;
     let archive = directory.path().join("backup");
-    let output = projector_command()
+    let output = crate::common::backup_command()
         .env("ZINDER_PROJECTOR_CONTROL__UNKNOWN_OPTION", "true")
-        .args(["backup", "--archive"])
+        .args(["create", "--output"])
         .arg(&archive)
         .output()?;
     assert!(!output.status.success());
@@ -168,26 +168,26 @@ fn backup_reports_unknown_projector_control_environment_settings() -> eyre::Resu
 #[test]
 fn offline_backup_commands_require_an_explicit_network_and_digest() -> eyre::Result<()> {
     for command in ["verify", "restore"] {
-        let mut invocation = projector_command();
-        invocation.args([command, "--archive", "/unused/backup"]);
+        let mut invocation = crate::common::backup_command();
+        invocation.args([command, "--input", "/unused/backup"]);
         if command == "restore" {
-            invocation.args(["--into", "/unused/replacement"]);
+            invocation.args(["--output", "/unused/replacement"]);
         }
         let missing = invocation.output()?;
         assert!(!missing.status.success());
         let stderr = String::from_utf8(missing.stderr)?;
         assert!(
-            stderr.contains("--network") && stderr.contains("--sha256"),
+            stderr.contains("--network") && stderr.contains("--manifest-sha256"),
             "{stderr}"
         );
 
         let malformed = invocation
-            .args(["--network", "zcash-regtest", "--sha256", "f0"])
+            .args(["--network", "zcash-regtest", "--manifest-sha256", "f0"])
             .output()?;
         assert!(!malformed.status.success());
         let stderr = String::from_utf8(malformed.stderr)?;
         assert!(
-            stderr.contains("invalid value") && stderr.contains("--sha256"),
+            stderr.contains("invalid value") && stderr.contains("--manifest-sha256"),
             "{stderr}"
         );
     }
@@ -201,16 +201,19 @@ fn offline_backup_failure_leaves_the_destination_absent_without_writer_config() 
     let archive = directory.path().join("missing-archive");
     let destination = directory.path().join("replacement");
     for command in ["verify", "restore"] {
-        let mut invocation = projector_command();
+        let mut invocation = crate::common::backup_command();
         invocation
-            .arg("--config")
-            .arg(directory.path().join("missing-projector.toml"))
             .env("ZINDER_NODE__JSON_RPC_ADDR", "invalid")
-            .args([command, "--archive"])
+            .args([command, "--input"])
             .arg(&archive)
-            .args(["--network", "zcash-regtest", "--sha256", &"00".repeat(32)]);
+            .args([
+                "--network",
+                "zcash-regtest",
+                "--manifest-sha256",
+                &"00".repeat(32),
+            ]);
         if command == "restore" {
-            invocation.arg("--into").arg(&destination);
+            invocation.arg("--output").arg(&destination);
         }
         let output = invocation.output()?;
         assert!(!output.status.success());
@@ -487,10 +490,10 @@ fn path_str(path: &Path) -> eyre::Result<&str> {
 }
 
 #[test]
-fn wallet_profiles_supply_omitted_retention_and_round_trip_printed_config() -> eyre::Result<()> {
+fn wallet_presets_supply_omitted_retention_and_round_trip_printed_config() -> eyre::Result<()> {
     let directory = tempdir()?;
     let config_path = directory.path().join("projector.toml");
-    for (profile, full_blocks) in [
+    for (preset, full_blocks) in [
         ("wallet", None),
         ("wallet", Some("true")),
         ("explorer", None),
@@ -500,7 +503,7 @@ fn wallet_profiles_supply_omitted_retention_and_round_trip_printed_config() -> e
             command
                 .env_clear()
                 .args(["--print-config", "--network", "zcash-regtest"])
-                .env("ZINDER_DEPLOYMENT__PROFILE", profile);
+                .env("ZINDER_DEPLOYMENT__PRESET", preset);
             if let Some(full_blocks) = full_blocks {
                 command.env("ZINDER_STORAGE__FULL_BLOCKS", full_blocks);
             }
@@ -509,7 +512,7 @@ fn wallet_profiles_supply_omitted_retention_and_round_trip_printed_config() -> e
         let output = initial().output()?;
         assert!(output.status.success(), "{output:?}");
         let rendered = String::from_utf8(output.stdout)?;
-        assert!(rendered.contains(&format!("[deployment]\nprofile = \"{profile}\"")));
+        assert!(rendered.contains(&format!("[deployment]\npreset = \"{preset}\"")));
         if full_blocks == Some("true") {
             assert!(rendered.contains("full_blocks = true"), "{rendered}");
         }
@@ -652,7 +655,7 @@ fn data_dir_and_inline_bearer_tokens_work() -> eyre::Result<()> {
 }
 
 #[test]
-fn projector_tolerates_shared_storage_and_wallet_profile() -> eyre::Result<()> {
+fn projector_tolerates_shared_storage_and_wallet_preset() -> eyre::Result<()> {
     let scratch = tempdir()?;
     let custom_dir = scratch.path().join("projector-root");
     let shared_toleration = projector_command()
@@ -661,12 +664,12 @@ fn projector_tolerates_shared_storage_and_wallet_profile() -> eyre::Result<()> {
         .env("ZINDER_STORAGE__DATA_DIR", &custom_dir)
         .env("ZINDER_STORAGE__PATH", custom_dir.join("canonical"))
         .env("ZINDER_WALLET__SECONDARY_PATH", custom_dir.join("wsec"))
-        .env("ZINDER_DEPLOYMENT__PROFILE", "wallet")
+        .env("ZINDER_DEPLOYMENT__PRESET", "wallet")
         .output()?;
     assert!(shared_toleration.status.success(), "{shared_toleration:?}");
     let shared_stdout = String::from_utf8(shared_toleration.stdout)?;
     assert!(
-        shared_stdout.contains("profile = \"wallet\""),
+        shared_stdout.contains("preset = \"wallet\""),
         "{shared_stdout}"
     );
     assert!(

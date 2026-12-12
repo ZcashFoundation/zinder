@@ -1,4 +1,4 @@
-//! Reusable runtime entrypoints and CLI parsing for `zinder-compat-lightwalletd`.
+//! Reusable runtime entrypoints and CLI parsing for `zinder-lightwalletd`.
 
 mod config;
 mod light_wallet_serving;
@@ -13,11 +13,6 @@ use std::{ffi::OsString, net::SocketAddr, path::PathBuf, process::ExitCode, sync
 use clap::{Parser, Subcommand};
 use tokio_util::sync::CancellationToken;
 use zinder_core::wire::encode_zinder_native_chain_name;
-use zinder_query::{
-    AdmittedIngestControl, CanonicalReader as _, ForwardedReadConfigSection, ForwardedReadLimit,
-    OrderedBroadcaster, WalletServingPairConfig, WalletServingPairPublisher, WalletServingQuery,
-    WalletServingReadiness, spawn_wallet_ingest_control_readiness_probe,
-};
 use zinder_runtime::{
     ChainEventWake, MergedConfig, OpsHealthcheckArgs, OpsServerError, Readiness, RoleCommand,
     RoleProcess, RuntimeService, StartupPhase, SupervisedRuntime,
@@ -25,6 +20,11 @@ use zinder_runtime::{
     spawn_ops_endpoint_for,
 };
 use zinder_source::{DEFAULT_NODE_HEALTH_POLL_INTERVAL_MS, NodeTarget, ZebraJsonRpcSource};
+use zinder_wallet_query::{
+    AdmittedIngestControl, CanonicalReader as _, ForwardedReadConfigSection, ForwardedReadLimit,
+    OrderedBroadcaster, WalletServingPairConfig, WalletServingPairPublisher, WalletServingQuery,
+    WalletServingReadiness, spawn_wallet_ingest_control_readiness_probe,
+};
 
 use crate::{
     IngestControlMempoolSurface, LightwalletdGrpcAdapter, LightwalletdPing, NodeTipWitness,
@@ -33,7 +33,7 @@ use crate::{
 };
 
 pub use config::{
-    CompatServing, LightwalletdConfig, LightwalletdConfigError, LightwalletdConfigOverrides,
+    LightwalletdConfig, LightwalletdConfigError, LightwalletdConfigOverrides, LightwalletdServing,
     PublicRoutes, lightwalletd_config_toml, load_lightwalletd_config,
     load_lightwalletd_config_from_merged, load_lightwalletd_config_with_env,
     resolve_lightwalletd_config_from_raw,
@@ -41,9 +41,9 @@ pub use config::{
 pub use light_wallet_serving::LightWalletServingError;
 use supervision::{LightWalletServingTasks, WalletServingTasks};
 
-/// Command-line interface for the `zinder-compat-lightwalletd` gRPC server.
+/// Command-line interface for the `zinder-lightwalletd` gRPC server.
 #[derive(Parser)]
-#[command(name = "zinder-compat-lightwalletd")]
+#[command(name = "zinder-lightwalletd")]
 #[command(about = "Zinder lightwalletd-compatible gRPC server")]
 #[command(version)]
 pub struct Cli {
@@ -56,17 +56,14 @@ pub struct Cli {
     /// Network name, such as zcash-regtest.
     #[arg(long)]
     pub network: Option<String>,
-    /// Compatibility serving mode: wallet or light-wallet.
-    #[arg(long)]
-    pub serving: Option<CompatServing>,
     /// Canonical primary path replicated only through an immutable secondary.
-    #[arg(long = "canonical-primary-path")]
+    #[arg(long = "canonical-path")]
     pub canonical_primary_path: Option<PathBuf>,
     /// Root for the canonical secondary generations used by this process.
     #[arg(long = "canonical-secondary-root")]
     pub canonical_secondary_root: Option<PathBuf>,
     /// Wallet primary path replicated only through an immutable secondary.
-    #[arg(long = "wallet-primary-path")]
+    #[arg(long = "wallet-path")]
     pub wallet_primary_path: Option<PathBuf>,
     /// Root containing this process's two wallet secondary generations.
     #[arg(long = "wallet-secondary-root")]
@@ -101,7 +98,7 @@ pub struct Cli {
     pub command: Option<Command>,
 }
 
-/// Subcommands supported by `zinder-compat-lightwalletd`.
+/// Subcommands supported by `zinder-lightwalletd`.
 #[derive(Subcommand)]
 pub enum Command {
     /// Probe the operational endpoint once and exit 0 only when it answers
@@ -116,7 +113,7 @@ impl RoleProcess for CompatLightwalletdRole {
     type Subcommand = ();
     type Error = LightwalletdConfigError;
 
-    const SERVICE: RuntimeService = RuntimeService::CompatLightwalletd;
+    const SERVICE: RuntimeService = RuntimeService::Lightwalletd;
 
     fn classify(mut cli: Cli) -> RoleCommand<Cli> {
         if let Some(Command::Healthcheck(args)) = cli.command.take() {
@@ -160,13 +157,13 @@ async fn run_lightwalletd(cli: Cli, merged: MergedConfig) -> Result<(), Lightwal
     }
     if lightwalletd_config.ops_listen_addr.is_some() {
         install_metrics_recorder_for_service(
-            RuntimeService::CompatLightwalletd,
+            RuntimeService::Lightwalletd,
             env!("CARGO_PKG_VERSION"),
             encode_zinder_native_chain_name(lightwalletd_config.network),
         )
         .map_err(OpsServerError::from)?;
     }
-    let runtime = SupervisedRuntime::new(RuntimeService::CompatLightwalletd)
+    let runtime = SupervisedRuntime::new(RuntimeService::Lightwalletd)
         .with_grpc_drain_timeout(lightwalletd_config.grpc_drain_timeout)
         .with_grpc_close_timeout(lightwalletd_config.grpc_close_timeout);
     let readiness = Readiness::default();
@@ -180,16 +177,16 @@ async fn execute_lightwalletd(
     handle_signals: bool,
 ) -> Result<(), LightwalletdConfigError> {
     tracing::info!(
-        target: "zinder::compat_lightwalletd",
-        event = "compat_config_resolved",
+        target: "zinder::lightwalletd",
+        event = "lightwalletd_config_resolved",
         requested_serving = lightwalletd_config.serving.as_str(),
         "resolved compatibility serving configuration"
     );
     match lightwalletd_config.serving {
-        CompatServing::Wallet => {
+        LightwalletdServing::Wallet => {
             execute_wallet(lightwalletd_config, runtime, readiness, handle_signals).await
         }
-        CompatServing::LightWallet => {
+        LightwalletdServing::LightWallet => {
             execute_light_wallet(lightwalletd_config, runtime, readiness, handle_signals).await
         }
     }
@@ -278,7 +275,7 @@ async fn execute_wallet(
                 .secondary_replica_lag_threshold_chain_epochs,
             // No lightwalletd response exposes an epoch, so only a running
             // request reads by one again.
-            epoch_pin_retention: zinder_query::EpochPinRetention::default().request_scoped(),
+            epoch_pin_retention: zinder_wallet_query::EpochPinRetention::default().request_scoped(),
             serving_pair_staleness_ceiling: lightwalletd_config
                 .storage
                 .serving_pair_staleness_ceiling,
@@ -330,7 +327,7 @@ async fn execute_wallet(
         .with_ping(configured_ping(&lightwalletd_config, &cancel))
         .with_response_compression(lightwalletd_config.response_compression);
     let ops_handle = spawn_ops_endpoint_for(
-        RuntimeService::CompatLightwalletd,
+        RuntimeService::Lightwalletd,
         lightwalletd_config.ops_listen_addr,
         env!("CARGO_PKG_VERSION"),
         encode_zinder_native_chain_name(lightwalletd_config.network),
@@ -367,12 +364,12 @@ async fn execute_wallet(
     let serving_pair_publisher_handle = serving_pair_publisher
         .with_chain_event_wake(chain_event_wake)
         .spawn(cancel.clone(), runtime.serving_drained());
-    metrics::gauge!("zinder_compat_serving_info", "serving" => "wallet").set(1.0);
+    metrics::gauge!("zinder_lightwalletd_serving_info", "serving" => "wallet").set(1.0);
     let grpc_adapter = with_ingest_mempool(grpc_adapter, &ingest_control, tip_change_watcher);
 
     tracing::info!(
-        target: "zinder::compat_lightwalletd",
-        event = "compat_started",
+        target: "zinder::lightwalletd",
+        event = "lightwalletd_started",
         serving = "wallet",
         network = encode_zinder_native_chain_name(lightwalletd_config.network),
         %listen_addr,
@@ -423,8 +420,8 @@ async fn execute_wallet(
         .await;
 
     tracing::info!(
-        target: "zinder::compat_lightwalletd",
-        event = "compat_stopped",
+        target: "zinder::lightwalletd",
+        event = "lightwalletd_stopped",
         serving = "wallet",
         "lightwalletd-compatible gRPC server stopped"
     );
@@ -534,7 +531,7 @@ async fn execute_light_wallet(
     let (node_tip_witness, node_tip_witness_handle) =
         spawn_configured_node_tip_witness(&lightwalletd_config, &cancel);
     let ops_handle = spawn_ops_endpoint_for(
-        RuntimeService::CompatLightwalletd,
+        RuntimeService::Lightwalletd,
         lightwalletd_config.ops_listen_addr,
         env!("CARGO_PKG_VERSION"),
         encode_zinder_native_chain_name(lightwalletd_config.network),
@@ -596,10 +593,10 @@ async fn execute_light_wallet(
         operations: ops_handle,
     }
     .supervised();
-    metrics::gauge!("zinder_compat_serving_info", "serving" => lightwalletd_config.serving.as_str()).set(1.0);
+    metrics::gauge!("zinder_lightwalletd_serving_info", "serving" => lightwalletd_config.serving.as_str()).set(1.0);
     tracing::info!(
-        target: "zinder::compat_lightwalletd",
-        event = "compat_started",
+        target: "zinder::lightwalletd",
+        event = "lightwalletd_started",
         serving = lightwalletd_config.serving.as_str(),
         network = encode_zinder_native_chain_name(lightwalletd_config.network),
         %listen_addr,
@@ -622,8 +619,8 @@ async fn execute_light_wallet(
         .supervise(server, tasks, || serving_readiness.publish_shutting_down())
         .await;
     tracing::info!(
-        target: "zinder::compat_lightwalletd",
-        event = "compat_stopped",
+        target: "zinder::lightwalletd",
+        event = "lightwalletd_stopped",
         serving = lightwalletd_config.serving.as_str(),
         "lightwalletd-compatible gRPC server stopped"
     );
@@ -638,7 +635,7 @@ fn build_node_broadcast(
 ) -> Result<Option<OrderedBroadcaster<ZebraJsonRpcSource>>, LightwalletdConfigError> {
     let Some(node_target) = node_target else {
         tracing::info!(
-            target: "zinder::compat_lightwalletd",
+            target: "zinder::lightwalletd",
             event = "transaction_broadcast_disabled",
             "transaction broadcast disabled because [node] is not configured"
         );
@@ -647,7 +644,7 @@ fn build_node_broadcast(
     let nodes = OrderedBroadcaster::connect(node_target, node_fallbacks)
         .map_err(|source| LightwalletdConfigError::Source(Box::new(source)))?;
     tracing::info!(
-        target: "zinder::compat_lightwalletd",
+        target: "zinder::lightwalletd",
         event = "transaction_broadcast_enabled",
         endpoint_count = nodes.endpoint_count(),
         "transaction broadcast enabled through each node endpoint once it passes first-contact verification"
@@ -659,7 +656,6 @@ impl From<Cli> for LightwalletdConfigOverrides {
     fn from(cli: Cli) -> Self {
         Self {
             network: cli.network,
-            serving: cli.serving,
             canonical_primary_path: cli.canonical_primary_path,
             canonical_secondary_root: cli.canonical_secondary_root,
             wallet_primary_path: cli.wallet_primary_path,

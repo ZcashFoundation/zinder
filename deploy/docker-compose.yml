@@ -6,7 +6,7 @@
 # observability networks.
 #
 # Select a deployment preset (`wallet`, `light-wallet`, or `explorer`) in your
-# `zinder.env` via `ZINDER_DEPLOYMENT__PROFILE` (default: `wallet`).
+# `zinder.env` via `ZINDER_DEPLOYMENT__PRESET` (default: `wallet`).
 #
 # DEPLOY_VERSION=vX.Y.Z pulls the signed release image of that tag; use the
 # Compose file from the same tag. Without it, `up -d --build` builds from
@@ -139,8 +139,8 @@ services:
       ZINDER_INGEST_CONTROL__ADDR: http://127.0.0.1:9100
       ZINDER_INGEST_CONTROL__BEARER_TOKEN_PATH: /var/run/zinder-control/ingest.token
       ZINDER_OPS__LISTEN_ADDR: "[::]:9108"
-      ZINDER_COMPAT__LISTEN_ADDR: "[::]:9067"
-      ZINDER_QUERY__LISTEN_ADDR: "[::]:9102"
+      ZINDER_LIGHTWALLETD__LISTEN_ADDR: "[::]:9067"
+      ZINDER_WALLET_QUERY__LISTEN_ADDR: "[::]:9102"
       ZINDER_EXPLORER__LISTEN_ADDR: "[::]:9068"
       ZINDER_CIPHERSCAN__LISTEN_ADDR: "[::]:9070"
       ZINDER_SECURITY__ALLOW_PUBLIC_BIND: "true"

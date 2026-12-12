@@ -53,14 +53,14 @@ use zinder_proto::{
     },
     wire::TransactionAbsence,
 };
-use zinder_query::{
-    AdmittedIngestControl, WALLET_INGEST_CONTROL_REQUEST_TIMEOUT, wallet_ingest_control_request,
-};
 use zinder_runtime::{AuthenticatedChannel, ChainEventWake, ChainTipVisibilityStage};
 use zinder_store::{
     EventStreamStartPosition, StreamCursorTokenV1, event_stream_start_message,
     mempool_entry_from_message, mempool_event_envelope_from_message,
     stream_cursor_from_message_bytes,
+};
+use zinder_wallet_query::{
+    AdmittedIngestControl, WALLET_INGEST_CONTROL_REQUEST_TIMEOUT, wallet_ingest_control_request,
 };
 
 use super::surface::{
@@ -219,7 +219,7 @@ impl MempoolSurface for IngestControlMempoolSurface {
             .bounded("event stream", async {
                 let mut client = self.ingest_control_client();
                 client
-                    .mempool_events(zinder_query::wallet_mempool_events_request(
+                    .mempool_events(zinder_wallet_query::wallet_mempool_events_request(
                         wallet::MempoolEventsRequest {
                             start: Some(event_stream_start_message(&start)),
                         },
@@ -336,7 +336,7 @@ fn mempool_surface_error_from_status(
         return MempoolSurfaceError::UnsupportedEncoding { reason };
     }
     tracing::debug!(
-        target: "zinder::compat_lightwalletd",
+        target: "zinder::lightwalletd",
         event = "mempool_surface_rpc_failed",
         operation,
         code = ?status.code(),
@@ -371,7 +371,7 @@ fn mempool_transaction_miss(
         )),
         Err(metadata_error) => {
             tracing::debug!(
-                target: "zinder::compat_lightwalletd",
+                target: "zinder::lightwalletd",
                 event = "mempool_transaction_absence_invalid",
                 error = %metadata_error,
                 "upstream mempool lookup returned malformed transaction absence metadata"
@@ -490,7 +490,7 @@ async fn run_ingest_control_tip_change_session(
         Ok(response) => response,
         Err(error) => {
             tracing::debug!(
-                target: "zinder::compat_lightwalletd",
+                target: "zinder::lightwalletd",
                 event = "tip_change_publisher_subscribe_failed",
                 error = %error,
                 "tip-change publisher visible-chain-events subscription failed; will retry"
@@ -524,7 +524,7 @@ async fn run_ingest_control_tip_change_session(
             }
             Err(error) => {
                 tracing::debug!(
-                    target: "zinder::compat_lightwalletd",
+                    target: "zinder::lightwalletd",
                     event = "tip_change_publisher_stream_error",
                     error = %error,
                     "tip-change publisher visible-chain-events stream errored; will reconnect"

@@ -16,14 +16,14 @@ use zinder_postgres::{
     PostgresStoreError, PostgresWriterFenceStatus, PostgresWriterUpgradePark,
 };
 use zinder_proto::v1::explorer::explorer_query_server::SERVICE_NAME;
-use zinder_query::{
-    CanonicalReader, PostgresCanonicalReader, ServedCanonicalReader, build_postgres_pool_config,
-    build_segment_blob_store,
-};
 use zinder_runtime::{
     ComposedReadiness, ConfigError, OpsServerError, Readiness, ReadinessCause, ReadinessInput,
     ReadinessState, RuntimeService, StartupPhase, SupervisedRuntime, SupervisedTasks,
     install_metrics_recorder_for_service, spawn_ops_endpoint_for,
+};
+use zinder_wallet_query::{
+    CanonicalReader, PostgresCanonicalReader, ServedCanonicalReader, build_postgres_pool_config,
+    build_segment_blob_store,
 };
 
 use super::{

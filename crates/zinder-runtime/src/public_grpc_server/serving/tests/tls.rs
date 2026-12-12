@@ -13,26 +13,28 @@ use super::*;
 use crate::public_grpc_server::tls::{
     HTTP1_ALPN, HTTP2_ALPN, MAX_PENDING_TLS_HANDSHAKES, TLS_HANDSHAKE_TIMEOUT,
 };
-use crate::{ClientAddressSource, GrpcProxyProtocol, PublicGrpcTls, QueryTlsSection, SecretInput};
+use crate::{
+    ClientAddressSource, GrpcProxyProtocol, PublicGrpcTls, SecretInput, WalletQueryTlsSection,
+};
 
 fn leaf() -> Result<CertifiedKey<rcgen::KeyPair>> {
     Ok(generate_simple_self_signed(vec!["127.0.0.1".to_owned()])?)
 }
 
-fn inline_identity(certified: &CertifiedKey<KeyPair>) -> Result<QueryTlsSection> {
-    Ok(QueryTlsSection {
+fn inline_identity(certified: &CertifiedKey<KeyPair>) -> Result<WalletQueryTlsSection> {
+    Ok(WalletQueryTlsSection {
         cert_pem: Some(SecretInput::new(certified.cert.pem()).map_err(|error| eyre!(error))?),
         key_pem: Some(
             SecretInput::new(certified.signing_key.serialize_pem())
                 .map_err(|error| eyre!(error))?,
         ),
-        ..QueryTlsSection::default()
+        ..WalletQueryTlsSection::default()
     })
 }
 
 pub(super) fn inline_tls(certified: &CertifiedKey<KeyPair>) -> Result<PublicGrpcTls> {
     Ok(PublicGrpcTls::resolve(
-        "query",
+        "wallet_query",
         inline_identity(certified)?,
         ClientAddressSource::Connection,
     )?)
@@ -219,14 +221,14 @@ async fn tls_reload_rejects_a_mismatch_and_keeps_an_open_stream_through_renewal(
     let cert = dir.path().join("server.pem");
     let key = dir.path().join("server.key");
     write_identity(&cert, &key, &existing)?;
-    let section = QueryTlsSection {
+    let section = WalletQueryTlsSection {
         cert_path: Some(cert.clone()),
         key_path: Some(key.clone()),
-        ..QueryTlsSection::default()
+        ..WalletQueryTlsSection::default()
     };
     let mut server = serve(Bounds {
         tls: Some(PublicGrpcTls::resolve(
-            "query",
+            "wallet_query",
             section,
             ClientAddressSource::Connection,
         )?),
@@ -279,13 +281,13 @@ fn client_issuer(name: &str) -> Result<CertifiedIssuer<'static, KeyPair>> {
 }
 
 fn serve_with_client_ca(identity: &CertifiedKey<KeyPair>, ca_path: &Path) -> Result<TestServer> {
-    let section = QueryTlsSection {
+    let section = WalletQueryTlsSection {
         client_ca_path: Some(ca_path.to_owned()),
         ..inline_identity(identity)?
     };
     serve(Bounds {
         tls: Some(PublicGrpcTls::resolve(
-            "query",
+            "wallet_query",
             section,
             ClientAddressSource::Connection,
         )?),
@@ -385,7 +387,7 @@ async fn tls_reload_logs_malformed_client_ca_and_keeps_previous_trust() -> Resul
             .is_ok_and(|contents| contents.contains("grpc_tls_reload_failed"))
     })
     .await?;
-    assert!(fs::read_to_string(log.path())?.contains("query.tls.client_ca_path"));
+    assert!(fs::read_to_string(log.path())?.contains("wallet_query.tls.client_ca_path"));
     within_wait_limit(authenticate_on_new_connection(&trusted_client)).await??;
     assert!(
         within_wait_limit(authenticate_on_new_connection(&untrusted_client))
@@ -459,11 +461,11 @@ async fn sighup_reloads_identity_before_the_periodic_check() -> Result<()> {
     let key = dir.path().join("server.key");
     write_identity(&cert, &key, &existing)?;
     let settings = PublicGrpcTls::resolve(
-        "query",
-        QueryTlsSection {
+        "wallet_query",
+        WalletQueryTlsSection {
             cert_path: Some(cert.clone()),
             key_path: Some(key.clone()),
-            ..QueryTlsSection::default()
+            ..WalletQueryTlsSection::default()
         },
         ClientAddressSource::Connection,
     )?;

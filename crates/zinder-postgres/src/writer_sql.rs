@@ -6,8 +6,8 @@ use zinder_core::{
     BlockHash, BlockHeight, CanonicalBlockFactsSequenceDigest, SerializedBytesDigest,
     TransactionBlobArtifact, decode_canonical_block_replay,
 };
-use zinder_segments::RawBlockTransactionSlice;
-use zinder_segments::shielded::encode_default_shielded_block_with_options;
+use zinder_segment_format::RawBlockTransactionSlice;
+use zinder_segment_format::shielded::encode_default_shielded_block_with_options;
 use zinder_store::{
     ArtifactFamily, CanonicalBuildBlock, CanonicalBuildSubtreeRoot, RawBlobRetention,
     decode_compact_block_artifact, encode_compact_block_artifact,

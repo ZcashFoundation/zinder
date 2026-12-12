@@ -22,7 +22,7 @@ Fresh construction also needs more than one block per call. A round trip per blo
    - enforce both limits; and
    - return typed errors for unavailable blocks, incoherent observations, protocol mismatches, and oversized responses.
 7. **The JSON-RPC adapter fetches a segment as one batch.** It sends one height-keyed `getblock` request per block in a single batch and skips a separate hash lookup, because the decoded block carries its own hash and parent hash. Zakura refuses batches above 1,000 entries, so ingest refuses a segment size above 1,000 at configuration load. The writer adapts the segment size below that limit from observed response sizes.
-8. **A source kind is supported only when a runtime wires it.** Ingest selects `zebra-json-rpc` (default) or `zebra-indexer-grpc` (`ZebraIndexerBlockSource`, paired with the JSON-RPC control plane and requiring `node.indexer_grpc_addr` plus any configured `node_fallbacks.<N>.indexer_grpc_addr`). When configured, the indexer gRPC endpoint also carries streaming mempool updates.
+8. **A source kind is supported only when a runtime wires it.** Ingest selects `json-rpc` (default) or `indexer-grpc` (`ZebraIndexerBlockSource`, paired with the JSON-RPC control plane and requiring `node.indexer_grpc_addr` plus any configured `node_fallbacks.<N>.indexer_grpc_addr`). When configured, the indexer gRPC endpoint also carries streaming mempool updates.
 
 9. **An existing READY canonical store can follow a pruned validator.** The store must already be verified and admitted, under any composition, lean or `--full-blocks`. The `reorg_safety_margin` is the store's effective reorg window, including a window the writer raised. The recovery floor is computed from the store's settled tip and first retained height.
 
@@ -73,6 +73,7 @@ Verified snapshot bootstrap uses the configured `NodeSource` to attest the chain
 
 ## Revision history
 
+- 2026-12-12. Ingest selects the block source by protocol with `ingest.block_source`. Node fetches are source batches. Settled segments are storage units.
 - 2026-12-11. Decision 4 advances the decoder stack to `zebra-chain` 19.0.0 and the `librustzcash` `-pre.1` cohort (`zcash_primitives =0.32.0-pre.1`), picking up `ZTxAuthTransH_v7` authorizing digests and all-uppercase Bech32/Bech32m address decoding.
 
 - 2026-12-11. Decision 4 decodes every transaction version through `zebra-chain` 18.0.0 and its librustzcash pre-release stack, replacing the second version 7 backend and its pre-release containment rules.

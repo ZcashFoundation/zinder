@@ -57,7 +57,7 @@ fn run_subcommand_accepts_every_role() -> eyre::Result<()> {
         "ingest",
         "projector",
         "materializer",
-        "query",
+        "wallet-query",
         "lightwalletd",
         "explorer",
         "cipherscan",
@@ -88,7 +88,7 @@ fn role_startup_distinguishes_config_sources_from_observability_settings() -> ey
         "ingest",
         "projector",
         "materializer",
-        "query",
+        "wallet-query",
         "lightwalletd",
         "explorer",
         "cipherscan",
@@ -121,7 +121,7 @@ fn role_startup_distinguishes_config_sources_from_observability_settings() -> ey
         let path = config
             .to_str()
             .ok_or_else(|| eyre::eyre!("non-UTF-8 config path"))?;
-        let output = zinder_command(&["run", "query", "--config", path]).output()?;
+        let output = zinder_command(&["run", "wallet-query", "--config", path]).output()?;
         assert!(!output.status.success());
         let stderr = String::from_utf8(output.stderr)?;
         assert!(stderr.contains(diagnostic), "{stderr}");
@@ -143,7 +143,7 @@ fn config_validate_and_print_cover_all_presets_with_redaction() -> eyre::Result<
             "[ingest_control]\nbearer_token = \"secret-control-token\"\n",
             "checkpoint_bearer_token = \"secret-checkpoint-token\"\n\n",
             "[observability]\notlp_endpoint = \"http://private-collector.internal:4317\"\n",
-            "sampling_rate = 0.25\n"
+            "trace_sampling_rate = 0.25\n"
         ),
         storage_root.display()
     );
@@ -164,7 +164,7 @@ fn config_validate_and_print_cover_all_presets_with_redaction() -> eyre::Result<
         );
 
         let printed = zinder_command(&["config", "print", "--preset", preset, "--config", cfg_str])
-            .env("ZINDER_OBSERVABILITY__SAMPLING_RATE", "0.5")
+            .env("ZINDER_OBSERVABILITY__TRACE_SAMPLING_RATE", "0.5")
             .output()?;
         assert!(
             printed.status.success(),
@@ -191,7 +191,7 @@ fn config_validate_and_print_cover_all_presets_with_redaction() -> eyre::Result<
             Some("[REDACTED]")
         );
         assert_eq!(
-            config["observability"]["sampling_rate"]
+            config["observability"]["trace_sampling_rate"]
                 .as_float()
                 .map(f64::to_bits),
             Some(0.5_f64.to_bits())
@@ -231,7 +231,7 @@ fn light_wallet_serve_print_config_renders_the_response_pools() -> eyre::Result<
         "--print-config",
     ])
     .env(
-        "ZINDER_COMPAT__FORWARDED_UTXO_RESPONSE_MAX_CONCURRENT",
+        "ZINDER_LIGHTWALLETD__FORWARDED_UTXO_RESPONSE_MAX_CONCURRENT",
         "1024",
     )
     .output()?;
@@ -282,7 +282,7 @@ fn serve_and_index_print_config_follow_preset_precedence() -> eyre::Result<()> {
         cfg_str,
         "--print-config",
     ])
-    .env("ZINDER_DEPLOYMENT__PROFILE", "light-wallet")
+    .env("ZINDER_DEPLOYMENT__PRESET", "light-wallet")
     .output()?;
     assert!(
         serve_out.status.success(),
@@ -290,7 +290,7 @@ fn serve_and_index_print_config_follow_preset_precedence() -> eyre::Result<()> {
         String::from_utf8_lossy(&serve_out.stderr)
     );
     let serve_toml = String::from_utf8_lossy(&serve_out.stdout);
-    assert!(serve_toml.contains("profile = \"wallet\""), "{serve_toml}");
+    assert!(serve_toml.contains("preset = \"wallet\""), "{serve_toml}");
     assert!(serve_toml.contains("full_blocks = true"), "{serve_toml}");
     assert!(serve_toml.contains(dir_str), "{serve_toml}");
 
@@ -311,10 +311,7 @@ fn serve_and_index_print_config_follow_preset_precedence() -> eyre::Result<()> {
         String::from_utf8_lossy(&index_out.stderr)
     );
     let index_toml = String::from_utf8_lossy(&index_out.stdout);
-    assert!(
-        index_toml.contains("profile = \"explorer\""),
-        "{index_toml}"
-    );
+    assert!(index_toml.contains("preset = \"explorer\""), "{index_toml}");
     assert!(
         index_toml.contains("[storage.materialized_views.rocksdb]"),
         "{index_toml}"
@@ -420,7 +417,10 @@ fn explorer_print_config_preserves_cors_origins_and_redacts_urls() -> eyre::Resu
         ],
     ] {
         let output = zinder_command(&args)
-            .env("ZINDER_QUERY__CORS_ORIGINS", "https://wallet.example")
+            .env(
+                "ZINDER_WALLET_QUERY__CORS_ORIGINS",
+                "https://wallet.example",
+            )
             .output()?;
         assert!(
             output.status.success(),
@@ -448,7 +448,7 @@ fn explorer_print_config_preserves_cors_origins_and_redacts_urls() -> eyre::Resu
         assert!(stdout.contains("[REDACTED]"), "{stdout}");
         let printed: toml::Table = toml::from_str(&stdout)?;
         for (role, origin) in [
-            ("query", "https://wallet.example"),
+            ("wallet_query", "https://wallet.example"),
             ("explorer", "https://explorer.example"),
         ] {
             assert_eq!(
@@ -506,11 +506,14 @@ fn combined_explorer_rejects_a_query_listener_requiring_proxy_protocol() -> eyre
         "--config",
         config,
     ])
-    .env("ZINDER_QUERY__PROXY_PROTOCOL_TRUSTED_CIDRS", allowlist)
+    .env(
+        "ZINDER_WALLET_QUERY__PROXY_PROTOCOL_TRUSTED_CIDRS",
+        allowlist,
+    )
     .output()?;
     std::fs::write(
         config,
-        format!("{base}\n[query]\nproxy_protocol_trusted_cidrs = \"{allowlist}\"\n"),
+        format!("{base}\n[wallet_query]\nproxy_protocol_trusted_cidrs = \"{allowlist}\"\n"),
     )?;
     let file_rejected = zinder_command(&[
         "config", "validate", "--preset", "explorer", "--config", config,
@@ -524,7 +527,7 @@ fn combined_explorer_rejects_a_query_listener_requiring_proxy_protocol() -> eyre
             "{stderr}"
         );
         assert!(
-            stderr.contains("ZINDER_QUERY__PROXY_PROTOCOL_TRUSTED_CIDRS"),
+            stderr.contains("ZINDER_WALLET_QUERY__PROXY_PROTOCOL_TRUSTED_CIDRS"),
             "{stderr}"
         );
         assert!(!stderr.contains(allowlist));
@@ -702,7 +705,7 @@ fn supervision_plan_splits_secrets_redacts_debug_and_rejects_printed_redacted() 
 {
     use secrecy::ExposeSecret;
     use zinder::{
-        cli::{ConfigScopeArgs, Preset},
+        cli::{ConfigScopeArgs, DeploymentPreset},
         config::{ConfigScope, prepare_supervision_plan_with_env},
     };
 
@@ -716,14 +719,14 @@ fn supervision_plan_splits_secrets_redacts_debug_and_rejects_printed_redacted() 
                 "[node]\njson_rpc_addr = \"http://rpcu:rpcpass-secret@127.0.0.1:18232/?tok=nodeq\"\n",
                 "[node.auth]\nmethod = \"basic\"\nusername = \"rpcu\"\npassword = \"pw-secret\"\n",
                 "[ingest_control]\nbearer_token = \"ic-secret\"\ncheckpoint_bearer_token = \"cp-secret\"\n",
-                "[query]\nproxy_protocol_trusted_cidrs = \"10.0.0.0/8\"\n",
+                "[wallet_query]\nproxy_protocol_trusted_cidrs = \"10.0.0.0/8\"\n",
                 "[observability]\notlp_endpoint = \"https://private-collector.internal:4317\"\n",
             ),
             sandbox.path().display()
         ),
     )?;
     let scope = ConfigScope::serve(ConfigScopeArgs {
-        preset: Some(Preset::Wallet),
+        preset: Some(DeploymentPreset::Wallet),
         readers_only: false,
         full_blocks: false,
         data_dir: None,
@@ -733,7 +736,7 @@ fn supervision_plan_splits_secrets_redacts_debug_and_rejects_printed_redacted() 
     let ingest_spec = plan
         .roles
         .iter()
-        .find(|spec| spec.role == zinder::cli::ServiceRole::Ingest)
+        .find(|spec| spec.role == zinder::cli::RuntimeService::Ingest)
         .ok_or_else(|| eyre::eyre!("missing ingest role"))?;
     let debug_text = format!("{ingest_spec:?}");
     for secret_needle in [
@@ -756,13 +759,13 @@ fn supervision_plan_splits_secrets_redacts_debug_and_rejects_printed_redacted() 
     let query_spec = plan
         .roles
         .iter()
-        .find(|spec| spec.role == zinder::cli::ServiceRole::Query)
+        .find(|spec| spec.role == zinder::cli::RuntimeService::WalletQuery)
         .ok_or_else(|| eyre::eyre!("missing query role"))?;
     assert!(!query_spec.non_secret_toml.contains("10.0.0.0/8"));
     assert_eq!(
         query_spec
             .secret_env
-            .get("ZINDER_QUERY__PROXY_PROTOCOL_TRUSTED_CIDRS")
+            .get("ZINDER_WALLET_QUERY__PROXY_PROTOCOL_TRUSTED_CIDRS")
             .map(ExposeSecret::expose_secret),
         Some("10.0.0.0/8")
     );
@@ -848,7 +851,7 @@ fn assert_reader_strips_indexer_tls(reader: &zinder::config::RoleLaunchSpec) -> 
 fn reader_launch_specs_strip_primary_and_fallback_indexer_tls_and_endpoint() -> eyre::Result<()> {
     use secrecy::ExposeSecret;
     use zinder::{
-        cli::{ConfigScopeArgs, Preset, ServiceRole},
+        cli::{ConfigScopeArgs, DeploymentPreset, RuntimeService},
         config::{ConfigScope, prepare_supervision_plan_with_env},
     };
 
@@ -873,7 +876,7 @@ fn reader_launch_specs_strip_primary_and_fallback_indexer_tls_and_endpoint() -> 
         ),
     )?;
     let scope = ConfigScope::serve(ConfigScopeArgs {
-        preset: Some(Preset::Explorer),
+        preset: Some(DeploymentPreset::Explorer),
         readers_only: false,
         full_blocks: false,
         data_dir: None,
@@ -884,7 +887,7 @@ fn reader_launch_specs_strip_primary_and_fallback_indexer_tls_and_endpoint() -> 
     let ingest = plan
         .roles
         .iter()
-        .find(|spec| spec.role == ServiceRole::Ingest)
+        .find(|spec| spec.role == RuntimeService::Ingest)
         .ok_or_else(|| eyre::eyre!("missing ingest role"))?;
     let secret_str = |key: &str| ingest.secret_env.get(key).map(ExposeSecret::expose_secret);
     assert_eq!(
@@ -902,9 +905,9 @@ fn reader_launch_specs_strip_primary_and_fallback_indexer_tls_and_endpoint() -> 
     assert!(ingest.non_secret_toml.contains("fb-client.crt"));
 
     for role in [
-        ServiceRole::Query,
-        ServiceRole::Lightwalletd,
-        ServiceRole::Explorer,
+        RuntimeService::WalletQuery,
+        RuntimeService::Lightwalletd,
+        RuntimeService::Explorer,
     ] {
         let reader = plan
             .roles
@@ -1001,23 +1004,23 @@ fn public_bind_requires_tls_or_opt_in_and_ops_stays_plaintext() -> eyre::Result<
     let identity = rcgen::generate_simple_self_signed(vec!["wallet.example".to_owned()])?;
     let mut command = tls_config_command("print", "wallet");
     command
-        .env("ZINDER_QUERY__LISTEN_ADDR", "[::]:9102")
-        .env("ZINDER_COMPAT__LISTEN_ADDR", "0.0.0.0:9067");
+        .env("ZINDER_WALLET_QUERY__LISTEN_ADDR", "[::]:9102")
+        .env("ZINDER_LIGHTWALLETD__LISTEN_ADDR", "0.0.0.0:9067");
     let refused = command.output()?;
     assert!(!refused.status.success());
     let stderr = String::from_utf8_lossy(&refused.stderr);
-    assert!(stderr.contains("query.listen_addr"), "{stderr}");
-    assert!(stderr.contains("[query.tls]"), "{stderr}");
+    assert!(stderr.contains("wallet_query.listen_addr"), "{stderr}");
+    assert!(stderr.contains("[wallet_query.tls]"), "{stderr}");
 
     command
-        .env("ZINDER_QUERY__TLS__CERT_PEM", identity.cert.pem())
+        .env("ZINDER_WALLET_QUERY__TLS__CERT_PEM", identity.cert.pem())
         .env(
-            "ZINDER_QUERY__TLS__KEY_PEM",
+            "ZINDER_WALLET_QUERY__TLS__KEY_PEM",
             identity.signing_key.serialize_pem(),
         )
-        .env("ZINDER_COMPAT__TLS__CERT_PEM", identity.cert.pem())
+        .env("ZINDER_LIGHTWALLETD__TLS__CERT_PEM", identity.cert.pem())
         .env(
-            "ZINDER_COMPAT__TLS__KEY_PEM",
+            "ZINDER_LIGHTWALLETD__TLS__KEY_PEM",
             identity.signing_key.serialize_pem(),
         );
     let enabled = command.output()?;
@@ -1030,7 +1033,7 @@ fn public_bind_requires_tls_or_opt_in_and_ops_stays_plaintext() -> eyre::Result<
     assert!(!printed.contains("BEGIN CERTIFICATE"));
     assert!(!printed.contains("BEGIN PRIVATE KEY"));
     let config: toml::Table = toml::from_str(&printed)?;
-    for section in ["query", "compat"] {
+    for section in ["wallet_query", "lightwalletd"] {
         assert_eq!(
             config[section]["tls"]["cert_pem"].as_str(),
             Some("[REDACTED]")
@@ -1068,40 +1071,40 @@ fn tls_startup_errors_name_the_offending_field() -> eyre::Result<()> {
     let cases: &[(&[(&str, &str)], &str)] = &[
         (
             &[("CERT_PATH", &missing), ("KEY_PEM", &key)],
-            "query.tls.cert_path",
+            "wallet_query.tls.cert_path",
         ),
         (
             &[("CERT_PATH", &not_pem), ("KEY_PEM", &key)],
-            "query.tls.cert_path",
+            "wallet_query.tls.cert_path",
         ),
         (
             &[("CERT_PEM", &cert), ("KEY_PATH", &not_pem)],
-            "query.tls.key_path",
+            "wallet_query.tls.key_path",
         ),
         (
             &[("CERT_PEM", &cert), ("KEY_PATH", &missing)],
-            "query.tls.key_path",
+            "wallet_query.tls.key_path",
         ),
-        (&[("CERT_PEM", &cert)], "query.tls.key_path"),
-        (&[("KEY_PEM", &key)], "query.tls.cert_path"),
+        (&[("CERT_PEM", &cert)], "wallet_query.tls.key_path"),
+        (&[("KEY_PEM", &key)], "wallet_query.tls.cert_path"),
         (
             &[
                 ("CERT_PEM", &cert),
                 ("CERT_PATH", &missing),
                 ("KEY_PEM", &key),
             ],
-            "query.tls.cert_pem",
+            "wallet_query.tls.cert_pem",
         ),
         (
             &[
                 ("CERT_PEM", &cert),
                 ("KEY_PEM", "-----BEGIN malformed-secret-line"),
             ],
-            "query.tls.key_pem: malformed PEM",
+            "wallet_query.tls.key_pem: malformed PEM",
         ),
         (
             &[("CERT_PEM", &cert), ("KEY_PEM", &mismatched)],
-            "query.tls.key_pem",
+            "wallet_query.tls.key_pem",
         ),
         (
             &[
@@ -1109,13 +1112,13 @@ fn tls_startup_errors_name_the_offending_field() -> eyre::Result<()> {
                 ("KEY_PEM", &key),
                 ("CLIENT_CA_PATH", &not_pem),
             ],
-            "query.tls.client_ca_path",
+            "wallet_query.tls.client_ca_path",
         ),
     ];
     for (fields, expected) in cases {
         let mut command = tls_config_command("validate", "wallet");
         for (name, value) in *fields {
-            command.env(format!("ZINDER_QUERY__TLS__{name}"), value);
+            command.env(format!("ZINDER_WALLET_QUERY__TLS__{name}"), value);
         }
         let output = command.output()?;
         assert!(!output.status.success(), "accepted invalid {expected}");
@@ -1132,17 +1135,23 @@ fn tls_rejects_forwarded_addresses_and_reserves_client_cas_for_query() -> eyre::
     let cert = identity.cert.pem();
     let key = identity.signing_key.serialize_pem();
     let refused = tls_config_command("validate", "wallet")
-        .env("ZINDER_QUERY__TLS__CERT_PEM", &cert)
-        .env("ZINDER_QUERY__TLS__KEY_PEM", &key)
-        .env("ZINDER_QUERY__TRUST_PROXY_CLIENT_ADDRESS", "true")
+        .env("ZINDER_WALLET_QUERY__TLS__CERT_PEM", &cert)
+        .env("ZINDER_WALLET_QUERY__TLS__KEY_PEM", &key)
+        .env("ZINDER_WALLET_QUERY__TRUST_CLIENT_ADDRESS_HEADER", "true")
         .output()?;
     assert!(!refused.status.success());
-    assert!(String::from_utf8_lossy(&refused.stderr).contains("query.trust_proxy_client_address"));
+    assert!(
+        String::from_utf8_lossy(&refused.stderr)
+            .contains("wallet_query.trust_client_address_header")
+    );
     let refused = tls_config_command("validate", "wallet")
-        .env("ZINDER_COMPAT__TLS__CLIENT_CA_PEM", cert)
+        .env("ZINDER_LIGHTWALLETD__TLS__CLIENT_CA_PEM", cert)
         .output()?;
     assert!(!refused.status.success());
-    assert!(String::from_utf8_lossy(&refused.stderr).contains("ZINDER_COMPAT__TLS__CLIENT_CA_PEM"));
+    assert!(
+        String::from_utf8_lossy(&refused.stderr)
+            .contains("ZINDER_LIGHTWALLETD__TLS__CLIENT_CA_PEM")
+    );
     Ok(())
 }
 
@@ -1152,9 +1161,9 @@ fn explorer_preset_requires_explicit_upstreams_for_tls_listeners() -> eyre::Resu
     let mut command = tls_config_command("validate", "explorer");
     command
         .env("ZINDER_EXPLORER__LISTEN_ADDR", "[::]:9068")
-        .env("ZINDER_QUERY__TLS__CERT_PEM", identity.cert.pem())
+        .env("ZINDER_WALLET_QUERY__TLS__CERT_PEM", identity.cert.pem())
         .env(
-            "ZINDER_QUERY__TLS__KEY_PEM",
+            "ZINDER_WALLET_QUERY__TLS__KEY_PEM",
             identity.signing_key.serialize_pem(),
         )
         .env("ZINDER_EXPLORER__TLS__CERT_PEM", identity.cert.pem())
@@ -1206,21 +1215,21 @@ fn combined_explorer_preset_rejects_query_mtls_with_explicit_upstreams() -> eyre
     let ca_pem = identity.cert.pem();
     let cases = [
         (
-            "ZINDER_QUERY__TLS__CLIENT_CA_PATH",
+            "ZINDER_WALLET_QUERY__TLS__CLIENT_CA_PATH",
             ca_path.to_string_lossy(),
-            "query.tls.client_ca_path",
+            "wallet_query.tls.client_ca_path",
         ),
         (
-            "ZINDER_QUERY__TLS__CLIENT_CA_PEM",
+            "ZINDER_WALLET_QUERY__TLS__CLIENT_CA_PEM",
             std::borrow::Cow::Borrowed(&ca_pem),
-            "query.tls.client_ca_pem",
+            "wallet_query.tls.client_ca_pem",
         ),
     ];
     for (key, value, field) in cases {
         let output = tls_config_command("validate", "explorer")
-            .env("ZINDER_QUERY__TLS__CERT_PEM", identity.cert.pem())
+            .env("ZINDER_WALLET_QUERY__TLS__CERT_PEM", identity.cert.pem())
             .env(
-                "ZINDER_QUERY__TLS__KEY_PEM",
+                "ZINDER_WALLET_QUERY__TLS__KEY_PEM",
                 identity.signing_key.serialize_pem(),
             )
             .env(
@@ -1269,7 +1278,7 @@ fn postgres_test_base_env() -> Vec<(String, String)> {
         ),
         (
             "ZINDER_STORAGE__SEGMENT_STORE__BUCKET".to_owned(),
-            "zinder-segments".to_owned(),
+            "zinder-segment-format".to_owned(),
         ),
         (
             "ZINDER_STORAGE__SEGMENT_STORE__ACCESS_KEY_ID".to_owned(),
@@ -1286,7 +1295,7 @@ fn postgres_test_base_env() -> Vec<(String, String)> {
 fn postgres_engine_presets_scrub_writer_secrets() -> eyre::Result<()> {
     use secrecy::ExposeSecret;
     use zinder::{
-        cli::{ConfigScopeArgs, Preset, ServiceRole},
+        cli::{ConfigScopeArgs, DeploymentPreset, RuntimeService},
         config::{ConfigScope, prepare_supervision_plan_with_env},
     };
     use zinder_runtime::StorageEngine;
@@ -1297,7 +1306,7 @@ fn postgres_engine_presets_scrub_writer_secrets() -> eyre::Result<()> {
         "postgres://writer:write-secret@127.0.0.1:5432/zinder".to_owned(),
     ));
     let index_scope = ConfigScope::index(ConfigScopeArgs {
-        preset: Some(Preset::LightWallet),
+        preset: Some(DeploymentPreset::LightWallet),
         readers_only: false,
         full_blocks: false,
         data_dir: None,
@@ -1306,7 +1315,7 @@ fn postgres_engine_presets_scrub_writer_secrets() -> eyre::Result<()> {
     let index_plan = prepare_supervision_plan_with_env(&index_scope, index_env)?;
     assert_eq!(index_plan.storage_engine, StorageEngine::Postgres);
     assert_eq!(index_plan.roles.len(), 1);
-    assert_eq!(index_plan.roles[0].role, ServiceRole::Ingest);
+    assert_eq!(index_plan.roles[0].role, RuntimeService::Ingest);
     assert_eq!(
         index_plan.roles[0]
             .secret_env
@@ -1326,8 +1335,8 @@ fn postgres_engine_presets_scrub_writer_secrets() -> eyre::Result<()> {
         "8000".to_owned(),
     ));
     for (preset, expected_role) in [
-        (Preset::LightWallet, ServiceRole::Lightwalletd),
-        (Preset::Explorer, ServiceRole::Explorer),
+        (DeploymentPreset::LightWallet, RuntimeService::Lightwalletd),
+        (DeploymentPreset::Explorer, RuntimeService::Explorer),
     ] {
         let serve_scope = ConfigScope::serve(ConfigScopeArgs {
             preset: Some(preset),
@@ -1364,7 +1373,7 @@ fn postgres_engine_presets_scrub_writer_secrets() -> eyre::Result<()> {
 #[test]
 fn postgres_engine_rejects_combined_serve_and_wallet_preset() {
     use zinder::{
-        cli::{ConfigScopeArgs, Preset},
+        cli::{ConfigScopeArgs, DeploymentPreset},
         config::{ConfigScope, prepare_supervision_plan_with_env},
     };
 
@@ -1374,7 +1383,7 @@ fn postgres_engine_rejects_combined_serve_and_wallet_preset() {
         "postgres://writer:write-secret@127.0.0.1:5432/zinder".to_owned(),
     ));
     let combined_scope = ConfigScope::serve(ConfigScopeArgs {
-        preset: Some(Preset::LightWallet),
+        preset: Some(DeploymentPreset::LightWallet),
         readers_only: false,
         full_blocks: false,
         data_dir: None,
@@ -1386,7 +1395,7 @@ fn postgres_engine_rejects_combined_serve_and_wallet_preset() {
     assert!(combined_err.contains("readers-only"), "{combined_err}");
 
     let wallet_scope = ConfigScope::index(ConfigScopeArgs {
-        preset: Some(Preset::Wallet),
+        preset: Some(DeploymentPreset::Wallet),
         readers_only: false,
         full_blocks: false,
         data_dir: None,

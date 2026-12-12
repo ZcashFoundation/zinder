@@ -19,7 +19,7 @@ use zinder_store::{CanonicalStoreError, RocksDbCanonicalStore, is_missing_table_
 use zinder_wallet_rocksdb::{RocksDbWalletError, RocksDbWalletSecondary};
 
 use crate::{
-    cli::ServiceRole,
+    cli::RuntimeService,
     config::{RoleLaunchSpec, SupervisionPlan},
     ops::{
         ChildReadyz, ChildReadyzPayload, RoleOpsSnapshot, SharedOpsState, StartupStage,
@@ -142,7 +142,7 @@ pub async fn run_supervision(plan: SupervisionPlan) -> Result<(), SupervisorErro
         .collect();
     let shared_ops = SharedOpsState::new(
         plan.mode_label(),
-        plan.profile.as_str(),
+        plan.preset.as_str(),
         zinder_core::wire::encode_zinder_native_chain_name(plan.network),
         initial_snaps,
     );
@@ -307,7 +307,9 @@ fn tls_reload_signal(plan: &SupervisionPlan) -> std::io::Result<TlsReloadSignal>
     use tokio::signal::unix::{SignalKind, signal};
     if plan.roles.iter().any(|spec| {
         let config = &spec.validation_config;
-        config.query.tls.is_some() || config.compat.tls.is_some() || config.explorer.tls.is_some()
+        config.wallet_query.tls.is_some()
+            || config.lightwalletd.tls.is_some()
+            || config.explorer.tls.is_some()
     }) {
         signal(SignalKind::hangup()).map(Some)
     } else {
@@ -349,12 +351,12 @@ async fn wait_for_tls_reload(_: &mut TlsReloadSignal) {
 fn role_has_file_tls(spec: &RoleLaunchSpec) -> bool {
     let config = &spec.validation_config;
     config
-        .query
+        .wallet_query
         .tls
         .as_ref()
-        .is_some_and(zinder_runtime::QueryTlsSection::has_files)
+        .is_some_and(zinder_runtime::WalletQueryTlsSection::has_files)
         || config
-            .compat
+            .lightwalletd
             .tls
             .as_ref()
             .is_some_and(zinder_runtime::PublicGrpcTlsSection::has_files)
@@ -436,7 +438,7 @@ async fn wait_for_postgres_store_ready(
             "missing postgres reader pool config for readers-only startup",
         ))
     })?;
-    let pool_config = zinder_query::build_postgres_pool_config(pool_settings);
+    let pool_config = zinder_wallet_query::build_postgres_pool_config(pool_settings);
     wait_for_postgres_probe(&pool_config, plan.network, cancel).await
 }
 
@@ -520,17 +522,18 @@ fn can_retry_store_probe(error: &SupervisorError) -> bool {
     )
 }
 
-fn startup_gate_after(role: ServiceRole, plan: &SupervisionPlan) -> StartupGate {
+fn startup_gate_after(role: RuntimeService, plan: &SupervisionPlan) -> StartupGate {
     match role {
-        ServiceRole::Ingest => plan
-            .ingest_control_addr
-            .map_or(StartupGate::None, |control_addr| {
-                StartupGate::CanonicalPrimaryAndControl {
-                    canonical_path: plan.canonical_path.clone(),
-                    control_addr: loopback_connect_addr(control_addr),
-                }
-            }),
-        ServiceRole::Projector => {
+        RuntimeService::Ingest => {
+            plan.ingest_control_addr
+                .map_or(StartupGate::None, |control_addr| {
+                    StartupGate::CanonicalPrimaryAndControl {
+                        canonical_path: plan.canonical_path.clone(),
+                        control_addr: loopback_connect_addr(control_addr),
+                    }
+                })
+        }
+        RuntimeService::Projector => {
             plan.wallet_path
                 .clone()
                 .map_or(StartupGate::None, |wallet_path| {
@@ -540,13 +543,13 @@ fn startup_gate_after(role: ServiceRole, plan: &SupervisionPlan) -> StartupGate 
                     }
                 })
         }
-        ServiceRole::Query => {
+        RuntimeService::WalletQuery => {
             plan.query_listen_addr
                 .map_or(StartupGate::None, |addr| StartupGate::TcpEndpoint {
                     addr: loopback_connect_addr(addr),
                 })
         }
-        ServiceRole::Explorer => {
+        RuntimeService::Explorer => {
             plan.explorer_listen_addr
                 .map_or(StartupGate::None, |addr| StartupGate::TcpEndpoint {
                     addr: loopback_connect_addr(addr),
@@ -554,16 +557,16 @@ fn startup_gate_after(role: ServiceRole, plan: &SupervisionPlan) -> StartupGate 
         }
         // Nothing waits for the materializer: the Explorer attaches its views
         // once they exist.
-        ServiceRole::Materializer | ServiceRole::Lightwalletd | ServiceRole::Cipherscan => {
-            StartupGate::None
-        }
+        RuntimeService::Materializer
+        | RuntimeService::Lightwalletd
+        | RuntimeService::Cipherscan => StartupGate::None,
     }
 }
 
 /// Roles whose unexpected exit the supervisor drops instead of draining the
 /// group, because no other role depends on them.
-const fn role_is_optional(role: ServiceRole) -> bool {
-    matches!(role, ServiceRole::Materializer)
+const fn role_is_optional(role: RuntimeService) -> bool {
+    matches!(role, RuntimeService::Materializer)
 }
 
 async fn wait_for_gate(
@@ -737,7 +740,7 @@ async fn poll_children_and_publish(
 async fn refresh_child_snapshot(entry: &mut ManagedChild) {
     let serves_wallet_chain = matches!(
         entry.spec.role,
-        ServiceRole::Query | ServiceRole::Lightwalletd
+        RuntimeService::WalletQuery | RuntimeService::Lightwalletd
     );
     let (readyz, served_chain) = tokio::join!(fetch_child_readyz(entry.ops_addr), async {
         if serves_wallet_chain {
@@ -786,16 +789,16 @@ async fn refresh_child_snapshot(entry: &mut ManagedChild) {
 }
 
 fn compute_startup_stage(managed: &[ManagedChild]) -> StartupStage {
-    let role_ready = |kind: ServiceRole| -> bool {
+    let role_ready = |kind: RuntimeService| -> bool {
         managed
             .iter()
             .find(|entry| entry.spec.role == kind)
             .is_none_or(|entry| entry.snapshot.ready)
     };
-    if !role_ready(ServiceRole::Ingest) {
+    if !role_ready(RuntimeService::Ingest) {
         return StartupStage::BootstrappingCanonical;
     }
-    if !role_ready(ServiceRole::Projector) {
+    if !role_ready(RuntimeService::Projector) {
         return StartupStage::CatchingUpWalletProjection;
     }
     if managed
@@ -912,7 +915,7 @@ mod tests {
     }
 
     /// A required child the supervisor polls at `ops_addr`, with no process.
-    fn polled_child(role: ServiceRole, ops_addr: SocketAddr) -> ManagedChild {
+    fn polled_child(role: RuntimeService, ops_addr: SocketAddr) -> ManagedChild {
         ManagedChild {
             spec: RoleLaunchSpec {
                 role,
@@ -966,7 +969,7 @@ mod tests {
         let query = zinder_runtime::spawn_ops_endpoint(
             query_addr,
             zinder_runtime::OpsServer {
-                service_name: "zinder-query",
+                service_name: "zinder-wallet-query",
                 service_version: env!("CARGO_PKG_VERSION"),
                 network_name: "zcash-regtest",
                 advertised_capabilities: std::sync::Arc::from([]),
@@ -974,7 +977,7 @@ mod tests {
             readiness,
         )
         .await?;
-        let mut managed = vec![polled_child(ServiceRole::Query, query_addr)];
+        let mut managed = vec![polled_child(RuntimeService::WalletQuery, query_addr)];
 
         let (status, body) = aggregate_readyz(&mut managed).await?;
         query.shutdown().await?;
@@ -1005,7 +1008,7 @@ mod tests {
             );
             axum::serve(listener, router).await
         });
-        let mut managed = vec![polled_child(ServiceRole::Ingest, child_addr)];
+        let mut managed = vec![polled_child(RuntimeService::Ingest, child_addr)];
 
         let (status, body) = aggregate_readyz(&mut managed).await?;
         child.abort();
@@ -1021,7 +1024,7 @@ mod tests {
         Ok(())
     }
 
-    fn managed_child(role: ServiceRole, script: &str) -> std::io::Result<ManagedChild> {
+    fn managed_child(role: RuntimeService, script: &str) -> std::io::Result<ManagedChild> {
         let process = tokio::process::Command::new("sh")
             .arg("-c")
             .arg(script)
@@ -1036,13 +1039,13 @@ mod tests {
                 role,
                 non_secret_toml: String::new(),
                 secret_env: std::collections::BTreeMap::new(),
-                required_for_readyz: role != ServiceRole::Materializer,
+                required_for_readyz: role != RuntimeService::Materializer,
                 validation_config: zinder_runtime::ZinderConfig::default(),
             },
             config_file: PathBuf::new(),
             ops_addr,
             process: Some(process),
-            snapshot: RoleOpsSnapshot::starting(role, role != ServiceRole::Materializer, None),
+            snapshot: RoleOpsSnapshot::starting(role, role != RuntimeService::Materializer, None),
             #[cfg(target_os = "linux")]
             isolated_process_group: false,
         })
@@ -1061,8 +1064,8 @@ mod tests {
     async fn a_materializer_exit_is_dropped_while_the_wallet_roles_keep_running()
     -> Result<(), Box<dyn std::error::Error>> {
         let mut managed = vec![
-            managed_child(ServiceRole::Materializer, "exit 3")?,
-            managed_child(ServiceRole::Projector, "sleep 30")?,
+            managed_child(RuntimeService::Materializer, "exit 3")?,
+            managed_child(RuntimeService::Projector, "sleep 30")?,
         ];
         let shared = shared_ops(&managed);
         let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
@@ -1093,15 +1096,15 @@ mod tests {
     #[tokio::test]
     async fn a_wallet_role_exit_still_drains_the_group() -> Result<(), Box<dyn std::error::Error>> {
         let mut managed = vec![
-            managed_child(ServiceRole::Materializer, "sleep 30")?,
-            managed_child(ServiceRole::Projector, "exit 4")?,
+            managed_child(RuntimeService::Materializer, "sleep 30")?,
+            managed_child(RuntimeService::Projector, "exit 4")?,
         ];
         let shared = shared_ops(&managed);
         let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
         loop {
             match poll_children_and_publish(&mut managed, &shared).await {
                 Err(SupervisorError::ChildExited { role, .. }) => {
-                    assert_eq!(role, ServiceRole::Projector.label());
+                    assert_eq!(role, RuntimeService::Projector.label());
                     return Ok(());
                 }
                 Err(error) => return Err(error.into()),
@@ -1115,14 +1118,14 @@ mod tests {
 
     #[test]
     fn only_the_materializer_leaves_the_group_running_when_it_exits() {
-        assert!(role_is_optional(ServiceRole::Materializer));
+        assert!(role_is_optional(RuntimeService::Materializer));
         for role in [
-            ServiceRole::Ingest,
-            ServiceRole::Projector,
-            ServiceRole::Query,
-            ServiceRole::Lightwalletd,
-            ServiceRole::Explorer,
-            ServiceRole::Cipherscan,
+            RuntimeService::Ingest,
+            RuntimeService::Projector,
+            RuntimeService::WalletQuery,
+            RuntimeService::Lightwalletd,
+            RuntimeService::Explorer,
+            RuntimeService::Cipherscan,
         ] {
             assert!(
                 !role_is_optional(role),
@@ -1135,12 +1138,15 @@ mod tests {
     /// Plans `zinder serve --preset wallet` on a Regtest data directory
     /// under `sandbox`.
     fn wallet_serve_plan(sandbox: &Path) -> eyre::Result<SupervisionPlan> {
-        serve_plan(sandbox, crate::cli::Preset::Wallet)
+        serve_plan(sandbox, crate::cli::DeploymentPreset::Wallet)
     }
 
     /// Plans `zinder serve --preset <preset>` on a Regtest data directory
     /// under `sandbox`.
-    fn serve_plan(sandbox: &Path, preset: crate::cli::Preset) -> eyre::Result<SupervisionPlan> {
+    fn serve_plan(
+        sandbox: &Path,
+        preset: crate::cli::DeploymentPreset,
+    ) -> eyre::Result<SupervisionPlan> {
         let config_path = sandbox.join("zinder.toml");
         std::fs::write(
             &config_path,
@@ -1211,9 +1217,12 @@ mod tests {
         let sandbox = TempDir::new()?;
         let plan = wallet_serve_plan(sandbox.path())?;
         publish_ready_wallet(planned_wallet_path(&plan)?)?;
-        let mut managed = [polled_child(ServiceRole::Projector, free_loopback_addr()?)];
+        let mut managed = [polled_child(
+            RuntimeService::Projector,
+            free_loopback_addr()?,
+        )];
         let shared = shared_ops(&managed);
-        let gate = startup_gate_after(ServiceRole::Projector, &plan);
+        let gate = startup_gate_after(RuntimeService::Projector, &plan);
 
         tokio::time::timeout(
             Duration::from_secs(5),
@@ -1233,7 +1242,7 @@ mod tests {
         let sandbox = TempDir::new()?;
         let plan = wallet_serve_plan(sandbox.path())?;
         let wallet_path = planned_wallet_path(&plan)?;
-        let gate = startup_gate_after(ServiceRole::Projector, &plan);
+        let gate = startup_gate_after(RuntimeService::Projector, &plan);
         assert!(!gate_satisfied(&gate).await?);
 
         let ready_path = sandbox.path().join("ready-wallet");
@@ -1269,7 +1278,7 @@ mod tests {
         std::fs::write(wallet_path.join("CURRENT"), "MANIFEST-000001\n")?;
         assert!(RocksDbWalletSecondary::primary_is_ready(wallet_path, plan.network).is_err());
 
-        let gate = startup_gate_after(ServiceRole::Projector, &plan);
+        let gate = startup_gate_after(RuntimeService::Projector, &plan);
         assert!(!gate_satisfied(&gate).await?);
         assert_eq!(gate.poll_interval(), STORE_POLL_INTERVAL);
         Ok(())
@@ -1281,18 +1290,21 @@ mod tests {
     #[test]
     fn only_the_explorer_waits_for_the_query_listener() -> eyre::Result<()> {
         let sandbox = TempDir::new()?;
-        let plan = serve_plan(sandbox.path(), crate::cli::Preset::Explorer)?;
+        let plan = serve_plan(sandbox.path(), crate::cli::DeploymentPreset::Explorer)?;
         let mut waits_for_a_listener = false;
         let mut checked = 0;
         for spec in &plan.roles {
-            if matches!(spec.role, ServiceRole::Query | ServiceRole::Lightwalletd) {
+            if matches!(
+                spec.role,
+                RuntimeService::WalletQuery | RuntimeService::Lightwalletd
+            ) {
                 assert!(
                     !waits_for_a_listener,
                     "{} waits for a listener",
                     spec.role.label()
                 );
                 checked += 1;
-            } else if spec.role == ServiceRole::Explorer {
+            } else if spec.role == RuntimeService::Explorer {
                 assert!(
                     waits_for_a_listener,
                     "the Explorer starts before Query listens"

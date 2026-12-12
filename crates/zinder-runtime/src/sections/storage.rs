@@ -942,8 +942,8 @@ mod tests {
         let root = std::path::Path::new("/mnt/zinder");
         assert_eq!(derive_canonical_path(root), root.join("canonical"));
         assert_eq!(
-            derive_canonical_secondary_path(root, "query"),
-            root.join("canonical-secondary/query")
+            derive_canonical_secondary_path(root, "wallet-query"),
+            root.join("canonical-secondary/wallet-query")
         );
         assert_eq!(derive_wallet_path(root), root.join("wallet"));
         assert_eq!(

@@ -233,7 +233,7 @@ async fn capture_segments(
             segment_write_seconds,
             segment_seconds = segment_started.elapsed().as_secs_f64(),
             prepare_concurrency = config.prepare_concurrency.get(),
-            "captured source segment"
+            "captured source batch"
         );
         segments.push(descriptor);
         segment_index = segment_index.saturating_add(1);

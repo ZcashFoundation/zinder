@@ -18,12 +18,12 @@ use zinder_proto::compat::lightwalletd::{
     GetAddressUtxosArg, compact_tx_streamer_client::CompactTxStreamerClient,
     compact_tx_streamer_server::CompactTxStreamer as _,
 };
-use zinder_query::{ForwardedReadConfig, ForwardedReadLimit, ForwardedResponseKind};
 use zinder_runtime::{
     ClientAddressSource, DEFAULT_GRPC_SEND_STALL_TIMEOUT, GrpcReceiveLimits,
     public_grpc_server_with,
 };
 use zinder_testkit::{ChainFixture, RpcReply, method};
+use zinder_wallet_query::{ForwardedReadConfig, ForwardedReadLimit, ForwardedResponseKind};
 
 use super::{
     ADDRESS, Fixture, balance_request, one_upgrade_per_height, populated_utxo_fixture_with,

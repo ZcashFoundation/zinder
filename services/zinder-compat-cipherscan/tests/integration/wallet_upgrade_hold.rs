@@ -216,7 +216,7 @@ async fn the_adapter_forwards_tip_reads_while_its_first_probe_is_pending() -> Re
     let report = readiness.report();
     assert!(report.is_ready);
     assert!(report.degraded.iter().any(|dependency| {
-        dependency.input == ReadinessInput::WalletQueryTip
+        dependency.dependency == ReadinessInput::WalletQueryTip
             && dependency.cause == ReadinessCause::CanonicalTipUnconfirmed
     }));
     stopping.cancel();

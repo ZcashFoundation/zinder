@@ -18,7 +18,7 @@ use crate::canonical_store::settled_segments::file_container::{
     finish_temp_segment, parent_directory, seal_header_and_trailer,
 };
 
-use zinder_segments::supplement::{
+use zinder_segment_format::supplement::{
     format::{
         CHUNK_INDEX_ENTRY_LEN, DecodedChunkIndexEntry, DecodedRowIndexEntry, HEADER_LEN,
         ROW_INDEX_ENTRY_LEN, SupplementSegmentHeaderFields, ZSTD_COMPRESSION_LEVEL,

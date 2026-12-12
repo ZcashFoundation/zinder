@@ -150,9 +150,9 @@ pub(super) struct BlockTimings {
     /// One production follow iteration: fixture source reads, settlement
     /// selection, block preparation, subtree roots, commit, and readiness.
     pub(super) canonical_follow_step: f64,
-    /// `zinder_ingest_canonical_live_prepare_seconds` recorded by that iteration.
+    /// `zinder_ingest_canonical_following_prepare_seconds` recorded by that iteration.
     pub(super) canonical_prepare: f64,
-    /// `zinder_ingest_canonical_live_commit_seconds` recorded by that iteration.
+    /// `zinder_ingest_canonical_following_commit_seconds` recorded by that iteration.
     pub(super) canonical_commit: f64,
     /// Canonical secondary catch-up to the new writer fence.
     pub(super) canonical_secondary_catch_up: f64,

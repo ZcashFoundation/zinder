@@ -60,10 +60,10 @@ pub struct Cli {
     #[arg(long)]
     pub network: Option<String>,
     /// Canonical primary path. The view store lives in its `materialized-views` child.
-    #[arg(long = "storage-path")]
+    #[arg(long = "canonical-path")]
     pub storage_path: Option<PathBuf>,
     /// Process-owned canonical secondary metadata path.
-    #[arg(long = "secondary-path")]
+    #[arg(long = "canonical-secondary-path")]
     pub secondary_path: Option<PathBuf>,
     /// Canonical writer `IngestControl` endpoint, such as `http://127.0.0.1:9100`.
     #[arg(long = "ingest-control-addr")]

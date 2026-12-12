@@ -59,7 +59,7 @@ impl TestListener {
 /// start the drain while readiness still admits traffic.
 async fn serve(initial: ReadinessState) -> Result<TestListener> {
     let readiness = Readiness::new(initial);
-    let runtime = SupervisedRuntime::new(RuntimeService::Query);
+    let runtime = SupervisedRuntime::new(RuntimeService::WalletQuery);
     let gated = tonic_reflection::server::Builder::configure()
         .register_encoded_file_descriptor_set(zinder_proto::ZINDER_V1_FILE_DESCRIPTOR_SET)
         .build_v1alpha()?;

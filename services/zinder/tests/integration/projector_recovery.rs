@@ -145,13 +145,19 @@ async fn assert_state_bundle_format_and_topology_are_pinned(
         rewritten[field] = replacement;
         fs::write(&manifest_path, serde_json::to_vec(&rewritten)?)?;
         for operation in ["verify", "restore"] {
-            let mut command = projector(root);
+            let mut command = backup(root);
             command
-                .args([operation, "--network", "zcash-regtest", "--sha256", pin])
-                .arg("--archive")
+                .args([
+                    operation,
+                    "--network",
+                    "zcash-regtest",
+                    "--manifest-sha256",
+                    pin,
+                ])
+                .arg("--input")
                 .arg(archive);
             if operation == "restore" {
-                command.arg("--into").arg(&destination);
+                command.arg("--output").arg(&destination);
             }
             let output = timeout(WAIT, command.output()).await??;
             assert_eq!(output.status.code(), Some(1), "{operation} {field}");
@@ -208,6 +214,15 @@ fn write_projector_config(
     Ok(())
 }
 
+fn backup(root: &Path) -> Command {
+    let mut command = Command::from(crate::common::backup_command());
+    command
+        .current_dir(root)
+        .env("TOKIO_WORKER_THREADS", "2")
+        .kill_on_drop(true);
+    command
+}
+
 fn projector(root: &Path) -> Command {
     let mut command = crate::common::zinder_role_tokio_command("projector");
     command
@@ -237,29 +252,29 @@ async fn capture_with_owner(
         Ok::<(), eyre::Report>(())
     })
     .await??;
-    let backup = || {
-        let mut command = projector(root);
+    let capture = || {
+        let mut command = backup(root);
         command
             .env("ZINDER_NODE__JSON_RPC_ADDR", "http://127.0.0.1:18232")
-            .env("ZINDER_WALLET_SERVING__LIGHTWALLETD", "true")
+            .env("ZINDER_LIGHTWALLETD__GRPC_WEB", "true")
             .args([
                 "--config",
                 "projector.toml",
-                "backup",
+                "create",
                 "--copy-workers",
                 "3",
-                "--archive",
+                "--output",
             ])
             .arg(archive);
         command
     };
-    assert_insufficient_sort_memory(backup()).await?;
+    assert_insufficient_sort_memory(capture()).await?;
     assert!(!archive.exists());
-    let pin = receipt(&mut backup()).await?;
+    let pin = receipt(&mut capture()).await?;
     let manifest = fs::read(archive.join(RECOVERY_ARCHIVE_MANIFEST_FILE_NAME))?;
     assert_eq!(pin, hex::encode(Sha256::digest(manifest)));
-    assert_insufficient_sort_memory(backup()).await?;
-    assert_eq!(receipt(&mut backup()).await?, pin);
+    assert_insufficient_sort_memory(capture()).await?;
+    assert_eq!(receipt(&mut capture()).await?, pin);
     owner.kill().await?;
     fs::remove_dir_all(root.join("staging"))?;
     fs::remove_file(root.join("projector.toml"))?;
@@ -270,19 +285,19 @@ async fn verify_and_restore_offline(root: &Path, archive: &Path, pin: &str) -> R
     let destination = root.join("restored");
     for (operation, into) in [("verify", None), ("restore", Some(&destination))] {
         let command = |digest: &str| {
-            let mut command = projector(root);
+            let mut command = backup(root);
             command
                 .args([
                     operation,
                     "--network",
                     "zcash-regtest",
-                    "--sha256",
+                    "--manifest-sha256",
                     digest,
-                    "--archive",
+                    "--input",
                 ])
                 .arg(archive);
             if let Some(path) = into {
-                command.args(["--copy-workers", "3", "--into"]).arg(path);
+                command.args(["--copy-workers", "3", "--output"]).arg(path);
             }
             command
         };

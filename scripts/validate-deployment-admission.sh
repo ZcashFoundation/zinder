@@ -36,8 +36,8 @@ compose_contract=""
 
 if [[ "${1:-}" == --role-launchers ]]; then
   [[ $# -eq 2 ]] || usage
-  for role in lightwalletd cipherscan; do
-    unit="$2/deploy/systemd/native/zinder-native-compat-$role.service"
+  for role in wallet-query lightwalletd cipherscan; do
+    unit="$2/deploy/systemd/native/zinder-native-$role.service"
     if ! grep -Fxq "ExecStart=/usr/local/bin/zinder run $role" "$unit"; then
       echo "deployment admission rejected: $unit must start zinder run $role" >&2
       exit 1
@@ -168,7 +168,7 @@ if [[ -n "$ci_pr_workflow" ]]; then
     in_step { print }
   ' "$ci_pr_workflow")"
   if ! grep -Eq '^          ZINDER_TEST_POSTGRES_DATABASE_URL: postgresql://[^[:space:]]+@127\.0\.0\.1:5432/' <<< "$query_pin_step" \
-    || ! grep -Fxq "        run: archived-nextest run --profile=ci-postgres --ignore-default-filter --run-ignored=all -E 'package(=zinder-query) & test(=light_wallet::tests::postgres_tree_state_cache_refuses_reorged_pin_before_slot_refresh)'" <<< "$query_pin_step"; then
+    || ! grep -Fxq "        run: archived-nextest run --profile=ci-postgres --ignore-default-filter --run-ignored=all -E 'package(=zinder-wallet-query) & test(=light_wallet::tests::postgres_tree_state_cache_refuses_reorged_pin_before_slot_refresh)'" <<< "$query_pin_step"; then
     echo "CI admission rejected: PostgreSQL query cache pin regression must run with a database and bypass the profile filter" >&2
     exit 1
   fi
@@ -212,8 +212,8 @@ if [[ -n "$compose_contract" ]]; then
     def allowed_profile($value):
       ($value == "light-wallet" or $value == "wallet" or $value == "explorer");
     def profile_matches($index_env; $serve_env):
-      (($index_env.ZINDER_DEPLOYMENT__PROFILE // null) as $ip
-       | ($serve_env.ZINDER_DEPLOYMENT__PROFILE // null) as $sp
+      (($index_env.ZINDER_DEPLOYMENT__PRESET // null) as $ip
+       | ($serve_env.ZINDER_DEPLOYMENT__PRESET // null) as $sp
        | ($ip == $sp) and ($ip == null or allowed_profile($ip)));
     def clean_runtime_env($env):
       (($env // {}) | keys | all((startswith("DEPLOY_") | not) and . != "ZINDER_PRESET"));
@@ -227,7 +227,7 @@ if [[ -n "$compose_contract" ]]; then
     and ([
         "zinder-ingest",
         "zinder-projector",
-        "zinder-query",
+        "zinder-wallet-query",
         "zinder-compat-lightwalletd",
         "zinder-explorer",
         "zinder-history-publisher"
@@ -240,7 +240,7 @@ if [[ -n "$compose_contract" ]]; then
       ))
     and all($services[];
       ((.environment // {}) | keys | all(
-        (startswith("ZINDER_COMPAT__SHIELDED_HISTORY__") | not)
+        (startswith("ZINDER_LIGHTWALLETD__SHIELDED_HISTORY__") | not)
         and (startswith("ZINDER_HISTORY_PUBLISHER__") | not)
       )))
     and ($services["state-init"].user == "0:0")
@@ -295,12 +295,12 @@ if [[ -n "$compose_contract" ]]; then
     and ($services["zinder-serve"].environment.ZINDER_INGEST_CONTROL__BEARER_TOKEN_PATH == "/var/run/zinder-control/ingest.token")
     and (($services["zinder-serve"].environment // {}) | keys | all(startswith("ZINDER_INGEST_CONTROL__CHECKPOINT_BEARER_TOKEN") | not))
     and (($services["zinder-serve"].environment // {}) | keys | all(startswith("ZINDER_PROJECTOR_CONTROL__") | not))
-    and (($services["zinder-serve"].environment // {}) | has("ZINDER_INGEST__SOURCE") | not)
+    and (($services["zinder-serve"].environment // {}) | has("ZINDER_INGEST__BLOCK_SOURCE") | not)
     and (($services["zinder-serve"].environment // {}) | keys | all(startswith("ZINDER_NODE__INDEXER_TLS__") | not))
     and (($services["zinder-serve"].environment // {}) | keys | all(test("^ZINDER_NODE_FALLBACKS__.*__INDEXER_TLS__") | not))
     and ($services["zinder-serve"].environment.ZINDER_OPS__LISTEN_ADDR == "[::]:9108")
-    and ($services["zinder-serve"].environment.ZINDER_COMPAT__LISTEN_ADDR == "[::]:9067")
-    and ($services["zinder-serve"].environment.ZINDER_QUERY__LISTEN_ADDR == "[::]:9102")
+    and ($services["zinder-serve"].environment.ZINDER_LIGHTWALLETD__LISTEN_ADDR == "[::]:9067")
+    and ($services["zinder-serve"].environment.ZINDER_WALLET_QUERY__LISTEN_ADDR == "[::]:9102")
     and ($services["zinder-serve"].environment.ZINDER_EXPLORER__LISTEN_ADDR == "[::]:9068")
     and ($services["zinder-serve"].environment.ZINDER_CIPHERSCAN__LISTEN_ADDR == "[::]:9070")
     and ($services["zinder-serve"].environment.ZINDER_SECURITY__ALLOW_PUBLIC_BIND == "true")

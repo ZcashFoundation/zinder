@@ -1,4 +1,4 @@
-//! Compact-block range streaming through the canonical reader `zinder-query`
+//! Compact-block range streaming through the canonical reader `zinder-wallet-query`
 //! serves from.
 //!
 //! Streams one contiguous ascending range from a start height to the READY tip
@@ -22,8 +22,8 @@ use zinder_bench::{
     },
 };
 use zinder_core::{BlockHeight, BlockHeightRange, UnixTimestampMillis};
-use zinder_query::{CanonicalReader, RocksDbCanonicalReader, read_on_blocking_thread};
 use zinder_store::{CanonicalStoreReadyEvidence, RawBlobRetention};
+use zinder_wallet_query::{CanonicalReader, RocksDbCanonicalReader, read_on_blocking_thread};
 
 mod read_store;
 
@@ -230,7 +230,7 @@ fn nonzero(count: u32, flag: &str) -> Result<NonZeroU32, BenchError> {
 }
 
 /// One streaming reader sharing the process-wide canonical reader, as
-/// concurrent `zinder-query` requests do.
+/// concurrent `zinder-wallet-query` requests do.
 struct RocksDbRangeChunkReader {
     reader: Arc<RocksDbCanonicalReader>,
 }

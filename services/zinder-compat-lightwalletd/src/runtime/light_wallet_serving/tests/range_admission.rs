@@ -16,11 +16,11 @@ use zinder_core::Network;
 use zinder_proto::compat::lightwalletd::{
     self, compact_tx_streamer_client::CompactTxStreamerClient,
 };
-use zinder_query::RocksDbCanonicalReader;
 use zinder_runtime::{
     ClientAddressSource, CorsOrigins, GrpcRangeAdmission, RangeAdmissionPolicy, Readiness,
     ReadinessState, WalletRpcMetricsLayer,
 };
+use zinder_wallet_query::RocksDbCanonicalReader;
 
 use crate::{
     CanonicalReaderSlot,
@@ -42,7 +42,7 @@ async fn a_wallet_over_its_range_quota_does_not_interrupt_independent_wallets() 
     let adapter = light_wallet_adapter_for_test(CanonicalReaderSlot::new(Arc::new(
         RocksDbCanonicalReader::new(canonical)?,
     )))?;
-    let runtime = SupervisedRuntime::new(RuntimeService::CompatLightwalletd);
+    let runtime = SupervisedRuntime::new(RuntimeService::Lightwalletd);
     let readiness = Readiness::new(ReadinessState::ready(Some(4)));
     let range = lightwalletd::BlockRange {
         start: Some(lightwalletd::BlockId {
@@ -128,7 +128,7 @@ fn one_range_per_client() -> eyre::Result<RangeAdmissionPolicy> {
         max_streams_per_client: NonZeroU32::MIN,
         ..GrpcRangeAdmission::default()
     }
-    .resolve("compat", ClientAddressSource::Connection, None)?)
+    .resolve("lightwalletd", ClientAddressSource::Connection, None)?)
 }
 
 fn quota_limited_range(

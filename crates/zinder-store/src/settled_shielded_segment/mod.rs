@@ -1,7 +1,7 @@
 //! Store-owned settled shielded history segment adapter (`ZSHRNG02`).
 //!
 //! Portable codecs, byte-interval planning, and wire projections live in
-//! [`zinder_segments::shielded`]; this module binds local regular files, Linux
+//! [`zinder_segment_format::shielded`]; this module binds local regular files, Linux
 //! `fs-verity` measurements, scan drop-behind advice, and [`PositionalByteSource`]
 //! streaming I/O.
 
@@ -24,7 +24,7 @@ use crate::{
 };
 
 #[cfg(test)]
-pub(crate) use zinder_segments::shielded::{
+pub(crate) use zinder_segment_format::shielded::{
     format::{self, ShieldedSegmentHeaderFields},
     wire_projection,
 };
@@ -34,11 +34,11 @@ pub(crate) fn validate_entries(
     slab_len: u32,
     header: &ShieldedSegmentHeader,
 ) -> Result<Vec<format::CompactShieldedRow>, SettledShieldedSegmentError> {
-    zinder_segments::shielded::index::validate_entries(entries, slab_len, header)
+    zinder_segment_format::shielded::index::validate_entries(entries, slab_len, header)
         .map_err(Into::into)
 }
-pub use zinder_segments::shielded::ShieldedProjectionSelection;
-pub(crate) use zinder_segments::shielded::{
+pub use zinder_segment_format::shielded::ShieldedProjectionSelection;
+pub(crate) use zinder_segment_format::shielded::{
     BoundedShieldedRangePlan, DEFAULT_SETTLED_SHIELDED_SEGMENT_MAX_SLAB_BYTES,
     MAX_SHIELDED_SLAB_BYTES, PoolPresenceMask, SETTLED_SHIELDED_SEGMENT_MAX_PAYLOAD_BYTES,
     SHIELDED_FRAME_PREFIX_LEN, SHIELDED_HEADER_LEN, SHIELDED_ROW_INDEX_ENTRY_LEN,
@@ -49,7 +49,7 @@ pub(crate) use zinder_segments::shielded::{
     wire_projection::synthesize_empty_nullifier_payload,
 };
 #[cfg(test)]
-pub(crate) use zinder_segments::shielded::{
+pub(crate) use zinder_segment_format::shielded::{
     SEGMENT_FLAG_RESERVED_SHIFTED_EPK, is_passthrough_shielded_block_wire,
 };
 
@@ -59,7 +59,7 @@ pub(crate) fn project_shielded_block_wire(
     selection: ShieldedProjectionSelection,
     out: &mut Vec<u8>,
 ) -> Result<(), SettledShieldedSegmentError> {
-    zinder_segments::shielded::project_shielded_block_wire(raw_payload, selection, out)
+    zinder_segment_format::shielded::project_shielded_block_wire(raw_payload, selection, out)
         .map_err(Into::into)
 }
 
@@ -69,7 +69,7 @@ pub(crate) fn project_shielded_block_wire_with_scratch(
     out: &mut Vec<u8>,
     tx_scratch: &mut Vec<u8>,
 ) -> Result<(), SettledShieldedSegmentError> {
-    zinder_segments::shielded::project_shielded_block_wire_with_scratch(
+    zinder_segment_format::shielded::project_shielded_block_wire_with_scratch(
         raw_payload,
         selection,
         out,
@@ -86,13 +86,13 @@ pub use writer::SettledShieldedSegmentWriter;
 /// Fixed 128-byte header of one `ZSHRNG02` settled shielded segment.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(transparent)]
-pub(crate) struct ShieldedSegmentHeader(pub(crate) zinder_segments::ShieldedSegmentHeader);
+pub(crate) struct ShieldedSegmentHeader(pub(crate) zinder_segment_format::ShieldedSegmentHeader);
 
 impl ShieldedSegmentHeader {
     pub(crate) fn new(
-        fields: zinder_segments::shielded::format::ShieldedSegmentHeaderFields,
+        fields: zinder_segment_format::shielded::format::ShieldedSegmentHeaderFields,
     ) -> Result<Self, SettledShieldedSegmentError> {
-        zinder_segments::ShieldedSegmentHeader::new(fields)
+        zinder_segment_format::ShieldedSegmentHeader::new(fields)
             .map(Self)
             .map_err(Into::into)
     }
@@ -102,23 +102,27 @@ impl ShieldedSegmentHeader {
         expected: &ShieldedSegmentIdentity,
         total_len: u64,
     ) -> Result<Self, SettledShieldedSegmentError> {
-        zinder_segments::ShieldedSegmentHeader::decode(bytes, &expected.as_portable(), total_len)
-            .map(Self)
-            .map_err(Into::into)
+        zinder_segment_format::ShieldedSegmentHeader::decode(
+            bytes,
+            &expected.as_portable(),
+            total_len,
+        )
+        .map(Self)
+        .map_err(Into::into)
     }
 
     #[cfg(test)]
     pub(crate) fn decode_unchecked(
         bytes: &[u8; HEADER_LEN],
     ) -> Result<Self, SettledShieldedSegmentError> {
-        zinder_segments::ShieldedSegmentHeader::decode_unchecked(bytes)
+        zinder_segment_format::ShieldedSegmentHeader::decode_unchecked(bytes)
             .map(Self)
             .map_err(Into::into)
     }
 }
 
 impl Deref for ShieldedSegmentHeader {
-    type Target = zinder_segments::ShieldedSegmentHeader;
+    type Target = zinder_segment_format::ShieldedSegmentHeader;
 
     fn deref(&self) -> &Self::Target {
         &self.0
@@ -177,23 +181,23 @@ pub enum SettledShieldedSegmentError {
     Cancelled,
 }
 
-impl From<zinder_segments::SettledShieldedSegmentError> for SettledShieldedSegmentError {
+impl From<zinder_segment_format::SettledShieldedSegmentError> for SettledShieldedSegmentError {
     #[allow(
         clippy::wildcard_enum_match_arm,
-        reason = "Portable SettledShieldedSegmentError in zinder-segments is #[non_exhaustive]."
+        reason = "Portable SettledShieldedSegmentError in zinder-segment-format is #[non_exhaustive]."
     )]
-    fn from(error: zinder_segments::SettledShieldedSegmentError) -> Self {
+    fn from(error: zinder_segment_format::SettledShieldedSegmentError) -> Self {
         match error {
-            zinder_segments::SettledShieldedSegmentError::InvalidFormat(reason) => {
+            zinder_segment_format::SettledShieldedSegmentError::InvalidFormat(reason) => {
                 Self::InvalidFormat(reason)
             }
-            zinder_segments::SettledShieldedSegmentError::ChainLinkage(reason) => {
+            zinder_segment_format::SettledShieldedSegmentError::ChainLinkage(reason) => {
                 Self::ChainLinkage(reason)
             }
-            zinder_segments::SettledShieldedSegmentError::PayloadIntegrity(reason) => {
+            zinder_segment_format::SettledShieldedSegmentError::PayloadIntegrity(reason) => {
                 Self::PayloadIntegrity(reason)
             }
-            zinder_segments::SettledShieldedSegmentError::PayloadLimitExceeded {
+            zinder_segment_format::SettledShieldedSegmentError::PayloadLimitExceeded {
                 block_height,
                 payload_bytes,
                 max_bytes,
@@ -202,7 +206,7 @@ impl From<zinder_segments::SettledShieldedSegmentError> for SettledShieldedSegme
                 payload_bytes,
                 max_bytes,
             },
-            zinder_segments::SettledShieldedSegmentError::HeightOutOfRange {
+            zinder_segment_format::SettledShieldedSegmentError::HeightOutOfRange {
                 height,
                 start,
                 end,
@@ -262,10 +266,10 @@ impl ShieldedSegmentIdentity {
         }
     }
 
-    /// Returns the portable [`zinder_segments::ShieldedSegmentIdentity`] projection.
+    /// Returns the portable [`zinder_segment_format::ShieldedSegmentIdentity`] projection.
     #[must_use]
-    pub const fn as_portable(self) -> zinder_segments::ShieldedSegmentIdentity {
-        zinder_segments::ShieldedSegmentIdentity {
+    pub const fn as_portable(self) -> zinder_segment_format::ShieldedSegmentIdentity {
+        zinder_segment_format::ShieldedSegmentIdentity {
             network: self.network,
             artifact_schema_version: self.artifact_schema_version,
             start_height: self.start_height,
@@ -278,7 +282,7 @@ impl ShieldedSegmentIdentity {
     /// Reattaches host `fs_verity_sha256` metadata to a portable identity.
     #[must_use]
     pub const fn from_portable(
-        portable: zinder_segments::ShieldedSegmentIdentity,
+        portable: zinder_segment_format::ShieldedSegmentIdentity,
         fs_verity_sha256: Option<[u8; 32]>,
     ) -> Self {
         Self {

@@ -8,7 +8,7 @@ members = [
     "crates/zinder-rocksdb-bulk-load",
     "crates/zinder-runtime",
     "crates/zinder-segment-store",
-    "crates/zinder-segments",
+    "crates/zinder-segment-format",
     "crates/zinder-source",
     "crates/zinder-store",
     "crates/zinder-testkit",
@@ -22,7 +22,7 @@ members = [
     "services/zinder-ingest",
     "services/zinder-materializer",
     "services/zinder-projector",
-    "services/zinder-query",
+    "services/zinder-wallet-query",
     "tools/zinder-proto-codegen",
 ]
 resolver = "3"
@@ -156,10 +156,10 @@ zinder-materializer = { path = "services/zinder-materializer" }
 zinder-postgres = { path = "crates/zinder-postgres" }
 zinder-projector = { path = "services/zinder-projector" }
 zinder-proto = { version = "0.40.0", path = "crates/zinder-proto" }
-zinder-query = { path = "services/zinder-query" }
+zinder-wallet-query = { path = "services/zinder-wallet-query" }
 zinder-runtime = { path = "crates/zinder-runtime" }
 zinder-segment-store = { path = "crates/zinder-segment-store" }
-zinder-segments = { version = "0.40.0", path = "crates/zinder-segments" }
+zinder-segment-format = { version = "0.40.0", path = "crates/zinder-segment-format" }
 zinder-source = { path = "crates/zinder-source" }
 zinder-store = { path = "crates/zinder-store" }
 zinder-testkit = { path = "crates/zinder-testkit" }

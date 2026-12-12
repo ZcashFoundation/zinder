@@ -1,7 +1,7 @@
 //! Store-owned settled raw block body segment adapter (`ZSBLKB01`).
 //!
 //! Portable codecs, transaction slice verification, and sans-I/O read planning
-//! live in [`zinder_segments::raw_block`]; this module binds local regular
+//! live in [`zinder_segment_format::raw_block`]; this module binds local regular
 //! files, Linux `fs-verity` measurements, scan drop-behind advice, and
 //! [`PositionalByteSource`] streaming I/O.
 
@@ -24,8 +24,8 @@ use crate::{
 };
 
 #[cfg(test)]
-pub(crate) use zinder_segments::raw_block::format::{self, RawBlockSegmentHeaderFields};
-pub(crate) use zinder_segments::raw_block::{
+pub(crate) use zinder_segment_format::raw_block::format::{self, RawBlockSegmentHeaderFields};
+pub(crate) use zinder_segment_format::raw_block::{
     DEFAULT_SETTLED_RAW_BLOCK_SEGMENT_MAX_SLAB_BYTES, MAX_RAW_COMPRESSED_PAYLOAD_BYTES,
     MAX_RAW_SEGMENT_TX_ENTRIES, MAX_RAW_SLAB_BYTES, RAW_FRAME_PREFIX_LEN, RAW_HEADER_LEN,
     RAW_ROW_INDEX_ENTRY_LEN, RAW_TRAILER_LEN, RAW_TX_SLICE_ENTRY_LEN, RawBlockCodec,
@@ -42,13 +42,13 @@ pub use writer::SettledRawBlockSegmentWriter;
 /// Fixed `128`-byte header of one `ZSBLKB01` settled raw block segment.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(transparent)]
-pub(crate) struct RawBlockSegmentHeader(pub(crate) zinder_segments::RawBlockSegmentHeader);
+pub(crate) struct RawBlockSegmentHeader(pub(crate) zinder_segment_format::RawBlockSegmentHeader);
 
 impl RawBlockSegmentHeader {
     pub(crate) fn new(
-        fields: zinder_segments::raw_block::format::RawBlockSegmentHeaderFields,
+        fields: zinder_segment_format::raw_block::format::RawBlockSegmentHeaderFields,
     ) -> Result<Self, SettledRawBlockSegmentError> {
-        zinder_segments::RawBlockSegmentHeader::new(fields)
+        zinder_segment_format::RawBlockSegmentHeader::new(fields)
             .map(Self)
             .map_err(Into::into)
     }
@@ -58,14 +58,18 @@ impl RawBlockSegmentHeader {
         expected: &RawBlockSegmentIdentity,
         total_len: u64,
     ) -> Result<Self, SettledRawBlockSegmentError> {
-        zinder_segments::RawBlockSegmentHeader::decode(bytes, &expected.as_portable(), total_len)
-            .map(Self)
-            .map_err(Into::into)
+        zinder_segment_format::RawBlockSegmentHeader::decode(
+            bytes,
+            &expected.as_portable(),
+            total_len,
+        )
+        .map(Self)
+        .map_err(Into::into)
     }
 }
 
 impl Deref for RawBlockSegmentHeader {
-    type Target = zinder_segments::RawBlockSegmentHeader;
+    type Target = zinder_segment_format::RawBlockSegmentHeader;
 
     fn deref(&self) -> &Self::Target {
         &self.0
@@ -135,23 +139,23 @@ pub enum SettledRawBlockSegmentError {
     },
 }
 
-impl From<zinder_segments::SettledRawBlockSegmentError> for SettledRawBlockSegmentError {
+impl From<zinder_segment_format::SettledRawBlockSegmentError> for SettledRawBlockSegmentError {
     #[allow(
         clippy::wildcard_enum_match_arm,
-        reason = "Portable SettledRawBlockSegmentError in zinder-segments is #[non_exhaustive]."
+        reason = "Portable SettledRawBlockSegmentError in zinder-segment-format is #[non_exhaustive]."
     )]
-    fn from(error: zinder_segments::SettledRawBlockSegmentError) -> Self {
+    fn from(error: zinder_segment_format::SettledRawBlockSegmentError) -> Self {
         match error {
-            zinder_segments::SettledRawBlockSegmentError::InvalidFormat(reason) => {
+            zinder_segment_format::SettledRawBlockSegmentError::InvalidFormat(reason) => {
                 Self::InvalidFormat(reason)
             }
-            zinder_segments::SettledRawBlockSegmentError::ChainLinkage(reason) => {
+            zinder_segment_format::SettledRawBlockSegmentError::ChainLinkage(reason) => {
                 Self::ChainLinkage(reason)
             }
-            zinder_segments::SettledRawBlockSegmentError::PayloadIntegrity(reason) => {
+            zinder_segment_format::SettledRawBlockSegmentError::PayloadIntegrity(reason) => {
                 Self::PayloadIntegrity(reason)
             }
-            zinder_segments::SettledRawBlockSegmentError::PayloadLimitExceeded {
+            zinder_segment_format::SettledRawBlockSegmentError::PayloadLimitExceeded {
                 block_height,
                 payload_bytes,
                 max_bytes,
@@ -160,12 +164,12 @@ impl From<zinder_segments::SettledRawBlockSegmentError> for SettledRawBlockSegme
                 payload_bytes,
                 max_bytes,
             },
-            zinder_segments::SettledRawBlockSegmentError::HeightOutOfRange {
+            zinder_segment_format::SettledRawBlockSegmentError::HeightOutOfRange {
                 height,
                 start,
                 end,
             } => Self::HeightOutOfRange { height, start, end },
-            zinder_segments::SettledRawBlockSegmentError::TransactionIndexOutOfRange {
+            zinder_segment_format::SettledRawBlockSegmentError::TransactionIndexOutOfRange {
                 height,
                 tx_index,
                 tx_count,
@@ -230,10 +234,10 @@ impl RawBlockSegmentIdentity {
         }
     }
 
-    /// Returns the portable [`zinder_segments::RawBlockSegmentIdentity`] projection.
+    /// Returns the portable [`zinder_segment_format::RawBlockSegmentIdentity`] projection.
     #[must_use]
-    pub const fn as_portable(self) -> zinder_segments::RawBlockSegmentIdentity {
-        zinder_segments::RawBlockSegmentIdentity {
+    pub const fn as_portable(self) -> zinder_segment_format::RawBlockSegmentIdentity {
+        zinder_segment_format::RawBlockSegmentIdentity {
             network: self.network,
             codec: self.codec,
             start_height: self.start_height,
@@ -246,7 +250,7 @@ impl RawBlockSegmentIdentity {
     /// Reattaches host `fs_verity_sha256` metadata to a portable identity.
     #[must_use]
     pub const fn from_portable(
-        portable: zinder_segments::RawBlockSegmentIdentity,
+        portable: zinder_segment_format::RawBlockSegmentIdentity,
         fs_verity_sha256: Option<[u8; 32]>,
     ) -> Self {
         Self {

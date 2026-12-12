@@ -36,7 +36,6 @@ use zinder_core::{
     BlockHeight, BroadcastAccepted, BroadcastRejected, Network, RawTransactionBytes,
     TransactionBroadcastOutcome, TransactionId, UnixTimestampMillis,
 };
-use zinder_query::{OrderedBroadcaster, WalletQueryApi as _, WalletServingQuery};
 use zinder_source::{
     JsonRpcMempoolSource, JsonRpcMempoolSourceOptions, MempoolSource, MempoolSourceEvent,
     NodeSource, TransactionBroadcaster, UpstreamTransactionLookup, ZebraJsonRpcSource,
@@ -48,6 +47,7 @@ use zinder_testkit::{
     TRANSPARENT_BROADCAST_TEST_SEED, TransparentTestKey, ZIP317_FEE_ONE_IN_ONE_OUT_ZATS,
     local_network_from_activations,
 };
+use zinder_wallet_query::{OrderedBroadcaster, WalletQueryApi as _, WalletServingQuery};
 
 use crate::common::{
     LiveServingPair, fetch_live_network_upgrade_activations, live_serving_pair,

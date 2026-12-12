@@ -30,14 +30,14 @@ use zinder_compat_lightwalletd::{
 };
 use zinder_core::{BlockHeight, Network};
 use zinder_proto::compat::lightwalletd;
-use zinder_query::{
-    RocksDbCanonicalReader, RocksDbWalletReader, WalletServingPairSlot, WalletServingQuery,
-    WalletServingReadPair,
-};
 use zinder_runtime::{
     ClientAddressSource, GrpcRangeAdmission, WalletRpcMetricsLayer, public_grpc_server,
 };
 use zinder_testkit::{ChainFixture, WalletServingStoreFixture, sample_regtest_upgrade_activations};
+use zinder_wallet_query::{
+    RocksDbCanonicalReader, RocksDbWalletReader, WalletServingPairSlot, WalletServingQuery,
+    WalletServingReadPair,
+};
 
 const SERVICE: &str = "cash.z.wallet.sdk.rpc.CompactTxStreamer";
 const TIP: u32 = 1_200;
@@ -177,7 +177,7 @@ impl GatewayFacingServer {
         let range_admission = toml::from_str::<GrpcRangeAdmission>(
             "client_key = \"connection\"\ntrusted_aggregator_cidrs = \"127.0.0.0/8\"",
         )?
-        .resolve("compat", ClientAddressSource::Connection, None)?;
+        .resolve("lightwalletd", ClientAddressSource::Connection, None)?;
         let shutdown = CancellationToken::new();
         let stop = shutdown.clone();
         let (address_sender, address_receiver) = std::sync::mpsc::channel();

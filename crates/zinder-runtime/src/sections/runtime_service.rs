@@ -6,37 +6,51 @@ use std::fmt;
 ///
 /// Adding a service requires a variant, which in turn forces its default
 /// addresses and metrics label to be chosen explicitly. The string
-/// returned by [`Self::binary_name`] is stable across releases and is used as
+/// returned by [`Self::service_name`] is stable across releases and is used as
 /// the `service` Prometheus label.
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, clap::ValueEnum)]
 pub enum RuntimeService {
-    /// `zinder-ingest`: writer plane.
+    /// Build and follow the canonical chain.
     Ingest,
-    /// `zinder-projector`: wallet projection writer.
+    /// Build and follow the wallet projection.
     Projector,
-    /// `zinder-query`: native wallet query reader.
-    Query,
-    /// `zinder-compat-lightwalletd`: lightwalletd-protocol compatibility reader.
-    CompatLightwalletd,
-    /// `zinder-compat-cipherscan`: Cipherscan REST compat reader.
-    CompatCipherscan,
-    /// `zinder-explorer`: explorer-plane materialized-view reader.
+    /// Serve the native `WalletQuery` API.
+    WalletQuery,
+    /// Serve the lightwalletd protocol.
+    Lightwalletd,
+    /// Serve the Cipherscan REST and WebSocket API.
+    Cipherscan,
+    /// Serve the native `ExplorerQuery` API.
     Explorer,
-    /// `zinder-materializer`: materialized-view writer.
+    /// Build Explorer materialized views.
     Materializer,
 }
 
 impl RuntimeService {
-    /// Canonical binary name used in metrics labels, log targets, and
+    /// Role name used by `zinder run`, supervisor status, and metrics.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Ingest => "ingest",
+            Self::Projector => "projector",
+            Self::Materializer => "materializer",
+            Self::WalletQuery => "wallet-query",
+            Self::Lightwalletd => "lightwalletd",
+            Self::Explorer => "explorer",
+            Self::Cipherscan => "cipherscan",
+        }
+    }
+
+    /// Canonical service ID used in metrics labels, log targets, and
     /// docs. Stable across releases.
     #[must_use]
-    pub const fn binary_name(self) -> &'static str {
+    pub const fn service_name(self) -> &'static str {
         match self {
             Self::Ingest => "zinder-ingest",
             Self::Projector => "zinder-projector",
-            Self::Query => "zinder-query",
-            Self::CompatLightwalletd => "zinder-compat-lightwalletd",
-            Self::CompatCipherscan => "zinder-compat-cipherscan",
+            Self::WalletQuery => "zinder-wallet-query",
+            Self::Lightwalletd => "zinder-lightwalletd",
+            Self::Cipherscan => "zinder-cipherscan",
             Self::Explorer => "zinder-explorer",
             Self::Materializer => "zinder-materializer",
         }
@@ -45,26 +59,30 @@ impl RuntimeService {
 
 impl fmt::Display for RuntimeService {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(self.binary_name())
+        formatter.write_str(self.service_name())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use clap::ValueEnum;
 
     #[test]
-    fn binary_name_matches_display() {
-        for service in [
-            RuntimeService::Ingest,
-            RuntimeService::Projector,
-            RuntimeService::Query,
-            RuntimeService::CompatLightwalletd,
-            RuntimeService::CompatCipherscan,
-            RuntimeService::Explorer,
-            RuntimeService::Materializer,
-        ] {
-            assert_eq!(service.binary_name(), service.to_string());
+    fn service_name_matches_display() {
+        for service in RuntimeService::value_variants() {
+            assert_eq!(
+                service
+                    .to_possible_value()
+                    .as_ref()
+                    .map(clap::builder::PossibleValue::get_name),
+                Some(service.label())
+            );
+            assert_eq!(
+                service.service_name(),
+                format!("zinder-{}", service.label())
+            );
+            assert_eq!(service.service_name(), service.to_string());
         }
     }
 }

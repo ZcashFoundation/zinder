@@ -34,7 +34,7 @@ url.workspace = true
 zinder-core.workspace = true
 zinder-proto.workspace = true
 zinder-segment-store.workspace = true
-zinder-segments.workspace = true
+zinder-segment-format.workspace = true
 zinder-store.workspace = true
 
 [dev-dependencies]

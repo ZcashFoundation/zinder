@@ -47,7 +47,7 @@ class FixtureConfiguration(unittest.TestCase):
                          "ipam": {"config": [{"subnet": subnet}]}}}, "volumes": {},
                          "services": {"node": {"volumes": [f"{path}/zebra.toml:/etc/zebrad/zebrad.toml:ro"]},
                          "zinder-projector": {"environment": {"ZINDER_NETWORK__NAME": "regtest"}},
-                         "zinder-query": {"image": "stable", "environment": {"ZINDER_NETWORK__NAME": "regtest"},
+                         "zinder-wallet-query": {"image": "stable", "environment": {"ZINDER_NETWORK__NAME": "regtest"},
                                           "volumes": [{"type": "bind", "source": str(path / "query.toml"),
                                                        "target": "/etc/zinder/config.toml"}]}}}
                 for section in ("networks", "services"):
@@ -60,8 +60,8 @@ class FixtureConfiguration(unittest.TestCase):
             second, model = fixture("second", "172.23.0.0/24", "owner-two")
             expected = M["fixture_configuration"](first)
             self.assertEqual(M["fixture_configuration"](second), expected)
-            for target, key, setting in ((model["services"]["zinder-query"], "image", "other-image"),
-                                         (model["services"]["zinder-query"]["environment"], "ZINDER_NETWORK__NAME", "other"),
+            for target, key, setting in ((model["services"]["zinder-wallet-query"], "image", "other-image"),
+                                         (model["services"]["zinder-wallet-query"]["environment"], "ZINDER_NETWORK__NAME", "other"),
                                          (model["networks"]["node"]["ipam"]["config"][0], "subnet", "172.23.0.0/25")):
                 with self.subTest(key=key):
                     initial = target[key]

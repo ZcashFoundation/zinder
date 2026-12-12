@@ -19,7 +19,7 @@ use zinder_core::{
     CanonicalBlockFactsSequenceDigestVersion, CompactBlockArtifact, Network,
     decode_canonical_block_replay,
 };
-use zinder_segments::{
+use zinder_segment_format::{
     BlockSupplementRecord, ByteRange, HeightOrder, RawBlockCodec, RawBlockRowIndexSlice,
     RawBlockSegmentHeader, RawBlockSegmentIdentity, SettledRawBlockSegmentIndex,
     SettledShieldedSegmentIndex, SettledSupplementSegmentIndex, ShieldedFetchedSlab,

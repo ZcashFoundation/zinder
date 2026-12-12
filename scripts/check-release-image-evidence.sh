@@ -48,7 +48,7 @@ repository_root="$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)"
 # only internal service crates permitted in its Cargo metadata.
 case "$service_name" in
   zinder)
-    image_runtime_packages='["zinder","zinder-ingest","zinder-projector","zinder-query","zinder-compat-lightwalletd","zinder-explorer","zinder-compat-cipherscan"]'
+    image_runtime_packages='["zinder","zinder-ingest","zinder-projector","zinder-wallet-query","zinder-compat-lightwalletd","zinder-explorer","zinder-compat-cipherscan"]'
     ;;
   *)
     image_runtime_packages="$(jq -c -n --arg service "$service_name" '[$service]')"
@@ -138,7 +138,7 @@ check_child_sbom() {
         (.name as $name
           | (
             (
-              ["zinder", "zinder-ingest", "zinder-projector", "zinder-query", "zinder-compat-lightwalletd", "zinder-explorer", "zinder-compat-cipherscan"]
+              ["zinder", "zinder-ingest", "zinder-projector", "zinder-wallet-query", "zinder-compat-lightwalletd", "zinder-explorer", "zinder-compat-cipherscan"]
               - $image_runtime_packages
             )
             | index($name)

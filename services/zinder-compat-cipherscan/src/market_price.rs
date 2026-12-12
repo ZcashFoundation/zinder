@@ -176,10 +176,7 @@ impl MarketPriceClient {
         let historical_endpoint_template = historical_endpoint_template.into();
         validate_historical_endpoint_template(&historical_endpoint_template)?;
         let client = Client::builder()
-            .user_agent(concat!(
-                "zinder-compat-cipherscan/",
-                env!("CARGO_PKG_VERSION")
-            ))
+            .user_agent(concat!("zinder-cipherscan/", env!("CARGO_PKG_VERSION")))
             .connect_timeout(CONNECT_TIMEOUT)
             .timeout(REQUEST_TIMEOUT)
             .build()?;

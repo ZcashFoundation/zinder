@@ -19,11 +19,6 @@ use zinder_core::{
 use zinder_proto::compat::lightwalletd::{
     self, PoolType, compact_tx_streamer_server::SERVICE_NAME,
 };
-use zinder_query::{
-    CanonicalReader as _, DEFAULT_TREE_STATE_REPLAY_WAIT,
-    DEFAULT_TREE_STATE_REPLAY_WAITERS_PER_SLOT, EncodedCompactBlockLookup, ForwardedReadLimit,
-    RocksDbCanonicalReader, StorageReadError,
-};
 use zinder_source::{NodeAuth, ZebraJsonRpcSource};
 use zinder_store::{
     CompactBlockSpliceSelection, EncodedCompactBlockOutput, EncodedCompactBlockRangeRequest,
@@ -32,6 +27,11 @@ use zinder_store::{
 use zinder_testkit::{
     CanonicalBaseline, CanonicalWriterFixture, ChainFixture, JsonRpcTestServer, RpcReply, method,
     sample_regtest_upgrade_activations,
+};
+use zinder_wallet_query::{
+    CanonicalReader as _, DEFAULT_TREE_STATE_REPLAY_WAIT,
+    DEFAULT_TREE_STATE_REPLAY_WAITERS_PER_SLOT, EncodedCompactBlockLookup, ForwardedReadLimit,
+    RocksDbCanonicalReader, StorageReadError,
 };
 
 use super::{
@@ -294,7 +294,7 @@ async fn assert_mismatched_unary_not_found(endpoints: &mut ParityEndpoints, heig
 async fn start_parity_endpoints(
     store: &ReaderFixture,
     chain: &ChainFixture,
-    recorder: &EpochPinRecorder<zinder_query::WalletServingQuery<()>>,
+    recorder: &EpochPinRecorder<zinder_wallet_query::WalletServingQuery<()>>,
 ) -> eyre::Result<ParityEndpoints> {
     let tip = fixture_block(chain, BlockHeight::new(8))?;
     let tip_hash = tip.hash;

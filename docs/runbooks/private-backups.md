@@ -18,7 +18,7 @@ Run `zinder backup create` from the same build as the running projector, using i
 ```bash
 set -euo pipefail
 archive=/srv/zinder-backups/wallet-20261120
-receipt=$(zinder backup create --archive "$archive")
+receipt=$(zinder backup create --output "$archive")
 ```
 
 Inside Compose (`deploy/docker-compose.yml`), `zinder-index` already sets `ZINDER_PROJECTOR_CONTROL__LISTEN_ADDR=127.0.0.1:9101`, `ZINDER_PROJECTOR_CONTROL__BEARER_TOKEN_PATH=/var/run/zinder-checkpoint/checkpoint.token` (matching ingest's checkpoint capability), and `ZINDER_STORAGE__DATA_DIR=/var/lib/zinder` (which derives `/var/lib/zinder/checkpoints`); mount `/srv/zinder-backups` writable by UID `10001` onto `zinder-index` and pass the deployment's full Compose `--env-file` and `-f` arguments. In a single-volume container (`zinder serve`), configure matching `ZINDER_PROJECTOR_CONTROL__LISTEN_ADDR`, `ZINDER_PROJECTOR_CONTROL__BEARER_TOKEN_PATH` (matching `ZINDER_INGEST_CONTROL__CHECKPOINT_BEARER_TOKEN_PATH`), and `ZINDER_PROJECTOR_CONTROL__CHECKPOINT_STAGING_ROOT` (`/var/lib/zinder/checkpoints`) at container startup rather than relying on an auto-generated internal token that an external `exec` invocation cannot read:
@@ -29,10 +29,10 @@ archive=/srv/zinder-backups/wallet-20261120
 receipt=$(docker compose --env-file /etc/zinder/deploy.env \
   -f deploy/docker-compose.yml -f /etc/zinder/docker-compose.override.yml \
   exec -T -u 10001:10001 \
-  zinder-index zinder backup create --archive "$archive")
+  zinder-index zinder backup create --output "$archive")
 ```
 
-Capture waits up to 1 hour by default. Use `--capture-timeout-seconds` to allow more time. To recover the receipt after a timeout, retry with the same `--archive` name. Put checkpoint staging on the same filesystem as the stores so RocksDB can hard-link checkpoint files. Staging on another filesystem can require space for a full copy. The archive filesystem needs room for both stores and the wallet validation scratch.
+Capture waits up to 1 hour by default. Use `--capture-timeout-seconds` to allow more time. To recover the receipt after a timeout, retry with the same `--output` name. Put checkpoint staging on the same filesystem as the stores so RocksDB can hard-link checkpoint files. Staging on another filesystem can require space for a full copy. The archive filesystem needs room for both stores and the wallet validation scratch.
 
 ### Publish the private archive off-host
 
@@ -66,9 +66,9 @@ set -euo pipefail
 archive=/srv/zinder-backups/wallet-20261120
 network=zcash-testnet
 pin=$(cat /etc/zinder/backup-pins/wallet-20261120.sha256)
-zinder backup verify --network "$network" --archive "$archive" --sha256 "$pin"
-zinder backup restore --network "$network" --archive "$archive" --sha256 "$pin" \
-  --into /srv/zinder/replacement
+zinder backup verify --network "$network" --input "$archive" --manifest-sha256 "$pin"
+zinder backup restore --network "$network" --input "$archive" --manifest-sha256 "$pin" \
+  --output /srv/zinder/replacement
 ```
 
 If transfer stops, resume or repeat it with your transfer client and verify against the saved pin. If restore stops before publication, retry with the same paths. The retry discards its reserved incomplete workspace. When the destination already exists, preserve it and inspect the prior attempt before choosing a fresh path.
@@ -107,20 +107,20 @@ Prepare a quiesced READY canonical store whose visible and settled tips name the
 
 ```bash
 zinder snapshot export \
-  --output-dir /srv/zinder-snapshots/mainnet-3592192 \
-  --signing-key /etc/zinder/snapshot-publisher.pk8
+  --output /srv/zinder-snapshots/mainnet-3592192 \
+  --signing-key-path /etc/zinder/snapshot-publisher.pk8
 ```
 
-- `--signing-key` takes a DER-encoded Ed25519 PKCS#8 key and writes `manifest.v1.json`, `manifest.v1.sig`, and `canonical-rocksdb/`.
+- `--signing-key-path` takes a DER-encoded Ed25519 PKCS#8 key and writes `manifest.v1.json`, `manifest.v1.sig`, and `canonical-rocksdb/`.
 - Export clears projection build leases and mempool events and replaces the publisher's `cursor_auth_key` in the copy.
 
 ### Bootstrap a new writer (receiver)
 
-Point the receiving writer (`ZINDER_*` or `--config`) at an absent or empty `storage.path` and your own configured `NodeSource` validator (`--source` accepts a local directory or an `http://` / `https://` base URL without credentials, query, or fragment):
+Point the receiving writer (`ZINDER_*` or `--config`) at an absent or empty `storage.path` and your own configured `NodeSource` validator (`--input` accepts a local directory or an `http://` / `https://` base URL without credentials, query, or fragment):
 
 ```bash
 zinder snapshot import \
-  --source https://snapshots.example.org/mainnet-3592192 \
+  --input https://snapshots.example.org/mainnet-3592192 \
   --public-key "$PUBLISHER_PUBKEY_HEX"
 ```
 

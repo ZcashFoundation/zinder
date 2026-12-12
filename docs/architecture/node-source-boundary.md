@@ -22,14 +22,14 @@ own refusal messages.
 
 | Type | Role | Selected when |
 | --- | --- | --- |
-| `ZebraJsonRpcSource` | Blocks, block batches, tip, tree states, subtree roots, value pools, health, broadcast, transparent-address lookups | Default (`ingest.source = "zebra-json-rpc"`); always provides the control plane |
-| `ZebraIndexerBlockSource` | Binary unary `GetBlock` raw-block reads paired with the JSON-RPC control plane | `ingest.source = "zebra-indexer-grpc"` with `node.indexer_grpc_addr` set |
+| `ZebraJsonRpcSource` | Blocks, block batches, tip, tree states, subtree roots, value pools, health, broadcast, transparent-address lookups | Default (`ingest.block_source = "json-rpc"`); always provides the control plane |
+| `ZebraIndexerBlockSource` | Binary unary `GetBlock` raw-block reads paired with the JSON-RPC control plane | `ingest.block_source = "indexer-grpc"` with `node.indexer_grpc_addr` set |
 | `ZebraIndexerMempoolSource` | Streaming mempool events | `node.indexer_grpc_addr` is set |
 | `JsonRpcMempoolSource` | Polling mempool | No indexer endpoint is set |
 | `ZebraIndexerChainTipSource` | Tip notifications over indexer gRPC | Library only; no runtime selects it |
 
 JSON-RPC is always required. Setting `node.indexer_grpc_addr` switches mempool
-updates to streaming and allows `ingest.source = "zebra-indexer-grpc"` to fetch
+updates to streaming and allows `ingest.block_source = "indexer-grpc"` to fetch
 raw blocks as binary protobuf payloads instead of JSON-RPC hex strings.
 Point the indexer and JSON-RPC endpoints at the same node. Only after snapshot
 certification does the streaming source retry a missing transaction announced
@@ -40,7 +40,7 @@ can open another HTTP connection. `ZebraJsonRpcSource` therefore admits its
 calls through `node.max_concurrent_requests` slots, shared by every clone of
 the source. A call waits for a slot for at most its own timeout. A
 `sendrawtransaction` call counts that wait against its timeout,
-`node.broadcast_timeout_secs` or else `node.request_timeout_secs`, so a queued
+`node.broadcast_timeout_seconds` or else `node.request_timeout_seconds`, so a queued
 broadcast never runs longer than one timeout. Readiness probes use one slot of
 their own: the tip and `getblockchaininfo` reads, and in lightwalletd serving
 the node verification the probe runs first. Every node verification a reader
@@ -75,7 +75,7 @@ command, not an observation. A runtime built without one returns
 
 `ZebraJsonRpcSource` fetches blocks for construction as one JSON-RPC batch.
 Zakura refuses more than 1,000 entries per batch, so ingest rejects
-`ingest.construction.source_segment_max_blocks` above 1,000. When a batch
+`ingest.construction.source_batch_max_blocks` above 1,000. When a batch
 response exceeds `node.max_response_bytes`, or the node answers the batch with
 a single error, the source splits the height range in half and retries each
 half. It logs `source_chain_segment_split`.
@@ -394,7 +394,7 @@ without the method is `NodeCapabilityMissing` for `standard_fee`.
 | Method | Fields |
 | --- | --- |
 | `none` (default) | None |
-| `cookie` | `node.auth.path` (a cookie file) or `node.auth.cookie` (inline), not both |
+| `cookie` | `node.auth.cookie_path` (a cookie file) or `node.auth.cookie` (inline), not both |
 | `basic` | `node.auth.username` and `node.auth.password` |
 
 With `cookie` or `basic`, a field of the other method fails configuration.
@@ -427,7 +427,7 @@ the consumer rebuilds its snapshot from the new endpoint.
 
 - Ingest switches its chain reads between endpoints. See
   [Chain ingestion](chain-ingestion.md#node-endpoint-failover).
-- `zinder-query` and wallet-mode compatibility use the list only to broadcast
+- `zinder-wallet-query` and wallet-mode compatibility use the list only to broadcast
   and, in compatibility, to read the recommended fee with `getstandardfee`.
   They try the active endpoint first and move to the next verified one. They
   read only the JSON-RPC and `[node.health]` fields.
@@ -469,7 +469,7 @@ cadence if shorter, and falls back to `getblockchaininfo` in the same poll when
 it fails. A node that accepts connections but never answers therefore cannot
 stall a caller. Without `[node.health].addr`, readiness comes from JSON-RPC
 observations. Both JSON-RPC paths apply `verification_progress_floor` and
-`estimated_gap_floor_blocks` from the active node's health settings.
+`max_estimated_gap_blocks` from the active node's health settings.
 
 Ingest starts its periodic readiness probe when the primary node has a health
 address. Setting only the fallback floors changes how JSON-RPC observations

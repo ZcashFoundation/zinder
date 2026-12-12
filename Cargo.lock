@@ -6432,12 +6432,12 @@ dependencies = [
  "zinder-postgres",
  "zinder-projector",
  "zinder-proto",
- "zinder-query",
  "zinder-runtime",
  "zinder-source",
  "zinder-store",
  "zinder-testkit",
  "zinder-wallet-projection",
+ "zinder-wallet-query",
  "zinder-wallet-rocksdb",
 ]
 
@@ -6478,15 +6478,15 @@ dependencies = [
  "zinder-ingest",
  "zinder-materialized-views",
  "zinder-proto",
- "zinder-query",
  "zinder-rocksdb-bulk-load",
  "zinder-runtime",
+ "zinder-segment-format",
  "zinder-segment-store",
- "zinder-segments",
  "zinder-source",
  "zinder-store",
  "zinder-testkit",
  "zinder-wallet-projection",
+ "zinder-wallet-query",
  "zinder-wallet-rocksdb",
 ]
 
@@ -6524,11 +6524,11 @@ dependencies = [
  "zinder-compat-lightwalletd",
  "zinder-core",
  "zinder-proto",
- "zinder-query",
  "zinder-runtime",
  "zinder-source",
  "zinder-store",
  "zinder-testkit",
+ "zinder-wallet-query",
 ]
 
 [[package]]
@@ -6561,11 +6561,11 @@ dependencies = [
  "zinder-materialized-views",
  "zinder-materializer",
  "zinder-proto",
- "zinder-query",
  "zinder-runtime",
  "zinder-source",
  "zinder-store",
  "zinder-testkit",
+ "zinder-wallet-query",
 ]
 
 [[package]]
@@ -6620,13 +6620,13 @@ dependencies = [
  "zinder-ingest",
  "zinder-postgres",
  "zinder-proto",
- "zinder-query",
  "zinder-runtime",
  "zinder-segment-store",
  "zinder-source",
  "zinder-store",
  "zinder-testkit",
  "zinder-wallet-projection",
+ "zinder-wallet-query",
  "zinder-wallet-rocksdb",
 ]
 
@@ -6688,12 +6688,12 @@ dependencies = [
  "zinder-materializer",
  "zinder-postgres",
  "zinder-proto",
- "zinder-query",
  "zinder-runtime",
  "zinder-segment-store",
  "zinder-source",
  "zinder-store",
  "zinder-testkit",
+ "zinder-wallet-query",
  "zinder-wallet-rocksdb",
 ]
 
@@ -6737,13 +6737,13 @@ dependencies = [
  "zinder-core",
  "zinder-postgres",
  "zinder-proto",
- "zinder-query",
  "zinder-runtime",
  "zinder-segment-store",
  "zinder-source",
  "zinder-store",
  "zinder-testkit",
  "zinder-wallet-projection",
+ "zinder-wallet-query",
  "zinder-wallet-rocksdb",
 ]
 
@@ -6830,8 +6830,8 @@ dependencies = [
  "url",
  "zinder-core",
  "zinder-proto",
+ "zinder-segment-format",
  "zinder-segment-store",
- "zinder-segments",
  "zinder-store",
  "zinder-testkit",
 ]
@@ -6893,49 +6893,6 @@ name = "zinder-proto-codegen"
 version = "0.40.0"
 dependencies = [
  "tonic-prost-build",
-]
-
-[[package]]
-name = "zinder-query"
-version = "0.40.0"
-dependencies = [
- "arc-swap",
- "async-trait",
- "clap",
- "eyre",
- "futures-util",
- "hex",
- "http-body-util",
- "metrics",
- "metrics-exporter-prometheus",
- "parking_lot 0.13.0",
- "prost",
- "reqwest",
- "rust-rocksdb",
- "serde_json",
- "tempfile",
- "thiserror 2.0.21",
- "tokio",
- "tokio-stream",
- "tokio-util",
- "toml",
- "tonic",
- "tonic-health",
- "tonic-reflection",
- "tonic-types",
- "tracing",
- "tracing-subscriber",
- "zebra-chain",
- "zinder-core",
- "zinder-postgres",
- "zinder-proto",
- "zinder-runtime",
- "zinder-segment-store",
- "zinder-source",
- "zinder-store",
- "zinder-testkit",
- "zinder-wallet-projection",
- "zinder-wallet-rocksdb",
 ]
 
 [[package]]
@@ -7020,6 +6977,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "zinder-segment-format"
+version = "0.40.0"
+dependencies = [
+ "bytes",
+ "eyre",
+ "hex",
+ "hmac",
+ "prost",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "subtle",
+ "thiserror 2.0.21",
+ "zinder-core",
+ "zinder-proto",
+ "zstd",
+]
+
+[[package]]
 name = "zinder-segment-store"
 version = "0.40.0"
 dependencies = [
@@ -7044,25 +7020,6 @@ dependencies = [
  "tower",
  "tracing",
  "url",
-]
-
-[[package]]
-name = "zinder-segments"
-version = "0.40.0"
-dependencies = [
- "bytes",
- "eyre",
- "hex",
- "hmac",
- "prost",
- "serde",
- "serde_json",
- "sha2 0.11.3",
- "subtle",
- "thiserror 2.0.21",
- "zinder-core",
- "zinder-proto",
- "zstd",
 ]
 
 [[package]]
@@ -7145,7 +7102,7 @@ dependencies = [
  "zinder-core",
  "zinder-proto",
  "zinder-rocksdb-bulk-load",
- "zinder-segments",
+ "zinder-segment-format",
  "zinder-testkit",
  "zstd",
 ]
@@ -7210,6 +7167,49 @@ dependencies = [
  "hex",
  "thiserror 2.0.21",
  "zinder-core",
+]
+
+[[package]]
+name = "zinder-wallet-query"
+version = "0.40.0"
+dependencies = [
+ "arc-swap",
+ "async-trait",
+ "clap",
+ "eyre",
+ "futures-util",
+ "hex",
+ "http-body-util",
+ "metrics",
+ "metrics-exporter-prometheus",
+ "parking_lot 0.13.0",
+ "prost",
+ "reqwest",
+ "rust-rocksdb",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-stream",
+ "tokio-util",
+ "toml",
+ "tonic",
+ "tonic-health",
+ "tonic-reflection",
+ "tonic-types",
+ "tracing",
+ "tracing-subscriber",
+ "zebra-chain",
+ "zinder-core",
+ "zinder-postgres",
+ "zinder-proto",
+ "zinder-runtime",
+ "zinder-segment-store",
+ "zinder-source",
+ "zinder-store",
+ "zinder-testkit",
+ "zinder-wallet-projection",
+ "zinder-wallet-rocksdb",
 ]
 
 [[package]]

@@ -15,14 +15,14 @@ use zinder_proto::{
     LIGHTWALLETD_COMPAT_FILE_DESCRIPTOR_SET,
     compat::lightwalletd::{self, compact_tx_streamer_client::CompactTxStreamerClient},
 };
-use zinder_query::{
-    RocksDbCanonicalReader, RocksDbWalletReader, WalletServingPairSlot, WalletServingQuery,
-    WalletServingReadPair,
-};
 use zinder_runtime::{MAX_DECODING_MESSAGE_BYTES, RepeatedElementEncoding};
 use zinder_testkit::{
     ChainFixture, RepeatedRequestField, WalletServingStoreFixture, repeated_request_fields,
     sample_regtest_upgrade_activations,
+};
+use zinder_wallet_query::{
+    RocksDbCanonicalReader, RocksDbWalletReader, WalletServingPairSlot, WalletServingQuery,
+    WalletServingReadPair,
 };
 
 const COMPACT_TX_STREAMER: &str = "cash.z.wallet.sdk.rpc.CompactTxStreamer";
@@ -76,7 +76,8 @@ async fn a_balance_request_of_empty_addresses_is_refused_before_decoding() -> Re
 async fn a_balance_request_just_over_the_handler_cap_reaches_the_handler() -> Result<()> {
     let mut client = spawn_compat_server().await?;
     let over_handler_cap =
-        usize::try_from(zinder_query::MAX_TRANSPARENT_ADDRESS_BALANCE_ADDRESSES)?.saturating_add(1);
+        usize::try_from(zinder_wallet_query::MAX_TRANSPARENT_ADDRESS_BALANCE_ADDRESSES)?
+            .saturating_add(1);
 
     let refusal = client
         .get_taddress_balance(lightwalletd::AddressList {

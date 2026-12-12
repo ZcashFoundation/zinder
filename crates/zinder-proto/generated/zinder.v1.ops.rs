@@ -12,7 +12,7 @@ pub struct ServerInfo {
     #[prost(string, tag = "1")]
     pub network: ::prost::alloc::string::String,
     /// Service name. Stable diagnostic identifier such as `zinder-ingest`,
-    /// `zinder-query`, `zinder-compat-lightwalletd`, `zinder-explorer`.
+    /// `zinder-wallet-query`, `zinder-lightwalletd`, `zinder-explorer`.
     #[prost(string, tag = "2")]
     pub service_name: ::prost::alloc::string::String,
     /// Service semantic version sourced from `CARGO_PKG_VERSION`.

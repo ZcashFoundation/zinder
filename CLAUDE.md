@@ -17,7 +17,9 @@ Zinder is a service-oriented Zcash indexer. Architecture, vocabulary, and bounda
 
 ## Unified Binary & Release Packaging
 
-`services/zinder` provides the unified `zinder` CLI (`zinder serve`, `zinder index`, `zinder run <role>`, `zinder snapshot`, `zinder backup`, `zinder config <print|validate>`, and `zinder healthcheck`). Release packaging emits one archive binary (`bin/zinder`) and one distroless OCI image (`ghcr.io/zcashfoundation/zinder`, `USER 10001:10001`). Runtime presets are `light-wallet`, `wallet` (default), and `explorer` (with optional `--full-blocks` / `storage.full_blocks = true`). Individual role crates (`zinder-ingest`, `zinder-projector`, `zinder-materializer`, `zinder-query`, `zinder-compat-lightwalletd`, `zinder-explorer`, `zinder-compat-cipherscan`) remain as libraries invoked via `zinder run <role>`. Deployment uses zero-TOML `ZINDER_*` environment variables (`[storage].data_dir` path derivation, inline `*_PEM` TLS), with optional `--config` TOML files tolerating sibling service sections.
+`services/zinder` provides the unified `zinder` CLI (`zinder serve`, `zinder index`, `zinder run <role>`, `zinder snapshot`, `zinder backup`, `zinder config <print|validate>`, and `zinder healthcheck`). Release packaging emits one archive binary (`bin/zinder`) and one distroless OCI image (`ghcr.io/zcashfoundation/zinder`, `USER 10001:10001`). Runtime presets are `light-wallet`, `wallet` (default), and `explorer` (with optional `--full-blocks` / `storage.full_blocks = true`). Individual role crates (`zinder-ingest`, `zinder-projector`, `zinder-materializer`, `zinder-wallet-query`, `zinder-compat-lightwalletd`, `zinder-explorer`, `zinder-compat-cipherscan`) remain as libraries invoked via `zinder run <role>`. Deployment uses zero-TOML `ZINDER_*` environment variables (`[storage].data_dir` path derivation, inline `*_PEM` TLS), with optional `--config` TOML files tolerating sibling service sections.
+
+The `zinder-segment-format` crate owns settled segment codecs and authentication. The `zinder-segment-store` crate owns filesystem, object store, and HTTP range access. The service IDs for the adapter crates are `zinder-lightwalletd` and `zinder-cipherscan`.
 
 Before changing public types, storage layouts, protocol bytes, or service boundaries, read the relevant doc above and amend it in the same change.
 
@@ -80,7 +82,7 @@ cargo mutants \
   --file crates/zinder-source/src/decode/error.rs \
   --file crates/zinder-source/src/decode/v7_refusal.rs \
   --file crates/zinder-store/src/canonical_store/encoded_compact_range.rs \
-  --file crates/zinder-segments/src/shielded/wire_projection.rs \
+  --file crates/zinder-segment-format/src/shielded/wire_projection.rs \
   --file services/zinder-ingest/src/artifact_builder.rs \
   --file services/zinder-ingest/src/writer/upgrade_park.rs \
   --file crates/zinder-rocksdb-bulk-load/src/bulk_load/variable_value_sort.rs \
@@ -180,7 +182,7 @@ Regtest:
 
 ```bash
 ZINDER_TEST_LIVE=1 \
-  ZINDER_NETWORK=zcash-regtest \
+  ZINDER_NETWORK__NAME=zcash-regtest \
   ZINDER_NODE__JSON_RPC_ADDR=http://127.0.0.1:29232 \
   ZINDER_NODE__INDEXER_GRPC_ADDR=http://127.0.0.1:39155 \
   ZINDER_NODE__AUTH__METHOD=basic \
@@ -202,7 +204,7 @@ Testnet (Z3 stack with cookie auth):
 # Z3's container name and matches the pattern in z3/docs/integrations/.
 cookie=$(docker run --rm -v z3-testnet-cookie:/auth:ro alpine cat /auth/.cookie)
 ZINDER_TEST_LIVE=1 \
-  ZINDER_NETWORK=zcash-testnet \
+  ZINDER_NETWORK__NAME=zcash-testnet \
   ZINDER_NODE__JSON_RPC_ADDR=http://127.0.0.1:18232 \
   ZINDER_NODE__INDEXER_GRPC_ADDR=http://127.0.0.1:18155 \
   ZINDER_NODE__AUTH__METHOD=basic \
@@ -232,7 +234,7 @@ Mainnet (Z3 stack):
 ```bash
 cookie=$(docker run --rm -v z3-mainnet-cookie:/auth:ro alpine cat /auth/.cookie)
 ZINDER_TEST_LIVE=1 \
-  ZINDER_NETWORK=zcash-mainnet \
+  ZINDER_NETWORK__NAME=zcash-mainnet \
   ZINDER_NODE__JSON_RPC_ADDR=http://127.0.0.1:8232 \
   ZINDER_NODE__AUTH__METHOD=basic \
   ZINDER_NODE__AUTH__USERNAME=${cookie%%:*} \

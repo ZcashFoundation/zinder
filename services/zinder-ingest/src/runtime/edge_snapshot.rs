@@ -47,10 +47,10 @@ pub enum SnapshotCommand {
 pub struct ExportArgs {
     /// Destination directory for the signed bundle.
     #[arg(long)]
-    pub output_dir: PathBuf,
+    pub output: PathBuf,
     /// File containing the DER-encoded Ed25519 PKCS#8 signing key.
     #[arg(long)]
-    pub signing_key: PathBuf,
+    pub signing_key_path: PathBuf,
 }
 
 /// CLI arguments for bootstrapping a canonical store from a signed edge snapshot.
@@ -58,7 +58,7 @@ pub struct ExportArgs {
 pub struct BootstrapArgs {
     /// Local bundle directory or HTTP(S) base URL.
     #[arg(long)]
-    pub source: String,
+    pub input: String,
     /// Trusted raw Ed25519 public key as 64 hexadecimal characters. Repeatable.
     #[arg(long, required = true, value_parser = parse_public_key)]
     pub public_key: Vec<[u8; 32]>,
@@ -121,8 +121,8 @@ pub async fn run(
             .into(),
         );
     }
-    validate_indexer_endpoint(runtime.node_source, "node", &runtime.node)?;
-    let validator = ingest_node_endpoint_for_target(runtime.node_source, &runtime.node)?;
+    validate_indexer_endpoint(runtime.block_source, "node", &runtime.node)?;
+    let validator = ingest_node_endpoint_for_target(runtime.block_source, &runtime.node)?;
     let activations = validator.fetch_network_upgrade_activations().await?;
     if activations.network() != runtime.node.network {
         return Err(SnapshotCommandError::Refused("validator network mismatch"));
@@ -148,7 +148,7 @@ pub async fn run(
                 policy,
                 store_config.resource_budget,
             )?;
-            export_edge_snapshot(&mut store, &args.output_dir, &args.signing_key)?;
+            export_edge_snapshot(&mut store, &args.output, &args.signing_key_path)?;
         }
         SnapshotCommand::Import(args) => {
             bootstrap(
@@ -334,15 +334,15 @@ async fn prepare_source(
     target: &Path,
     config: &EdgeSnapshotStoreConfig<'_>,
 ) -> Result<(EdgeSnapshotDestination, PathBuf), SnapshotCommandError> {
-    let remote = args.source.starts_with("http://") || args.source.starts_with("https://");
+    let remote = args.input.starts_with("http://") || args.input.starts_with("https://");
     let destination = EdgeSnapshotDestination::reserve(target, remote)?;
     let source = if let Some(directory) = destination.download_path() {
         let bundle = directory.join("bundle");
         fs::create_dir(&bundle)?;
-        download_bundle(&args.source, &bundle, &args.public_key, config).await?;
+        download_bundle(&args.input, &bundle, &args.public_key, config).await?;
         bundle
     } else {
-        PathBuf::from(&args.source)
+        PathBuf::from(&args.input)
     };
     Ok((destination, source))
 }

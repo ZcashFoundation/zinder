@@ -66,7 +66,7 @@ pub(crate) fn public_status(network: Network, readiness: &Readiness) -> PublicSt
     PublicStatus::new(
         readiness.clone(),
         OpsServer {
-            service_name: RuntimeService::CompatLightwalletd.binary_name(),
+            service_name: RuntimeService::Lightwalletd.service_name(),
             service_version: env!("CARGO_PKG_VERSION"),
             network_name: encode_zinder_native_chain_name(network),
             advertised_capabilities: Arc::from([]),

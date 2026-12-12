@@ -4,7 +4,7 @@ Pick the section that matches what you are doing. Each page states at the top wh
 
 ## Start & Evaluate
 
-- [Features and roadmap](features.md): why choose Zinder, reliability and verification guarantees, deployment profiles, packaging options, and what is supported today versus planned.
+- [Features and roadmap](features.md): why choose Zinder, reliability and verification guarantees, deployment presets, packaging options, and what is supported today versus planned.
 - [Use cases](use-cases.md): consumer integration patterns for light wallets, browser wallets, native backends, payment trackers, faucets, explorers, and wallet SDK tests.
 - [Indexer comparison](reference/indexer-comparison.md): Zinder beside Zebra, Zakura, ztreamer, Zingod, and Go lightwalletd, feature by feature.
 - [How Zinder works](architecture/overview.md): the runtimes, the stores, and how a block becomes a wallet response.
@@ -47,7 +47,7 @@ Start with [Integration surfaces](reference/integration-surfaces.md) for protoco
 
 ### Architecture and design decisions
 
-- [Service operations](architecture/service-operations.md): startup phases, shutdown, security boundary, recovery, and runtime images.
+- [Service operations](architecture/service-operations.md): startup stages, shutdown, security boundary, recovery, and runtime images.
 - [Chain ingestion](architecture/chain-ingestion.md): canonical commit pipeline, reorgs, and node failover.
 - [Node source boundary](architecture/node-source-boundary.md): how `zinder-source` talks to Zebra and Zakura.
 - [Storage backend](architecture/storage-backend.md): RocksDB primaries, secondaries, and bounded memory.

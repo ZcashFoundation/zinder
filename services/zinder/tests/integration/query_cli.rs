@@ -4,37 +4,37 @@ use std::process::Command;
 
 use tempfile::TempDir;
 
-fn zinder_query_command() -> Command {
+fn zinder_wallet_query_command() -> Command {
     let mut command = Command::new(zinder_testkit::bin_exe!("zinder"));
-    command.args(["run", "query"]);
+    command.args(["run", "wallet-query"]);
     command
 }
 
 #[test]
 fn version_reports_the_product_version() -> eyre::Result<()> {
-    let output = zinder_query_command().arg("--version").output()?;
+    let output = zinder_wallet_query_command().arg("--version").output()?;
 
     assert!(output.status.success(), "{output:?}");
     assert_eq!(
         String::from_utf8(output.stdout)?,
-        format!("zinder-query {}\n", env!("CARGO_PKG_VERSION"))
+        format!("zinder-wallet-query {}\n", env!("CARGO_PKG_VERSION"))
     );
 
     Ok(())
 }
 
 fn query_command(temporary: &TempDir, canonical_secondary_root: &std::path::Path) -> Command {
-    let mut command = zinder_query_command();
+    let mut command = zinder_wallet_query_command();
     command.args([
         "--print-config",
         "--network",
         "zcash-regtest",
-        "--canonical-primary-path",
+        "--canonical-path",
     ]);
     command.arg(temporary.path().join("canonical-primary"));
     command.arg("--canonical-secondary-root");
     command.arg(canonical_secondary_root);
-    command.arg("--wallet-primary-path");
+    command.arg("--wallet-path");
     command.arg(temporary.path().join("wallet-primary"));
     command.arg("--wallet-secondary-root");
     command.arg(temporary.path().join("wallet-secondary"));
@@ -78,14 +78,14 @@ fn print_config_uses_native_ports_and_dedicated_secondary_roots() -> eyre::Resul
 #[test]
 fn print_config_accepts_a_query_without_a_node() -> eyre::Result<()> {
     let temporary = TempDir::new()?;
-    let mut command = zinder_query_command();
+    let mut command = zinder_wallet_query_command();
     command
         .args(["--print-config", "--network", "zcash-regtest"])
-        .arg("--canonical-primary-path")
+        .arg("--canonical-path")
         .arg(temporary.path().join("canonical-primary"))
         .arg("--canonical-secondary-root")
         .arg(temporary.path().join("canonical-secondary"))
-        .arg("--wallet-primary-path")
+        .arg("--wallet-path")
         .arg(temporary.path().join("wallet-primary"))
         .arg("--wallet-secondary-root")
         .arg(temporary.path().join("wallet-secondary"))
@@ -100,7 +100,7 @@ fn print_config_accepts_a_query_without_a_node() -> eyre::Result<()> {
     assert!(!stdout.contains("[node]"), "{stdout}");
     assert!(!stdout.contains("json_rpc_addr"), "{stdout}");
     let lean = command
-        .env("ZINDER_DEPLOYMENT__PROFILE", "wallet")
+        .env("ZINDER_DEPLOYMENT__PRESET", "wallet")
         .output()?;
     assert!(!lean.status.success(), "{lean:?}");
     assert!(String::from_utf8(lean.stderr)?.contains("requires [node]"));
@@ -115,17 +115,17 @@ fn node_settings_without_an_address_are_rejected() -> eyre::Result<()> {
     let config_path = temporary.path().join("query-node.toml");
     std::fs::write(
         &config_path,
-        "[node]\nrequest_timeout_secs = 30\nbroadcast_timeout_secs = 7\n",
+        "[node]\nrequest_timeout_seconds = 30\nbroadcast_timeout_seconds = 7\n",
     )?;
     let base = || {
-        let mut command = crate::common::zinder_role_command("query");
+        let mut command = crate::common::zinder_role_command("wallet-query");
         command
             .args(["--print-config", "--network", "zcash-regtest"])
-            .arg("--canonical-primary-path")
+            .arg("--canonical-path")
             .arg(temporary.path().join("canonical-primary"))
             .arg("--canonical-secondary-root")
             .arg(temporary.path().join("canonical-secondary"))
-            .arg("--wallet-primary-path")
+            .arg("--wallet-path")
             .arg(temporary.path().join("wallet-primary"))
             .arg("--wallet-secondary-root")
             .arg(temporary.path().join("wallet-secondary"))
@@ -136,7 +136,7 @@ fn node_settings_without_an_address_are_rejected() -> eyre::Result<()> {
     let from_file = base().arg("--config").arg(&config_path).output()?;
     let from_environment = base()
         .env("ZINDER_NODE__AUTH__METHOD", "cookie")
-        .env("ZINDER_NODE__AUTH__PATH", "/var/run/auth/.cookie")
+        .env("ZINDER_NODE__AUTH__COOKIE_PATH", "/var/run/auth/.cookie")
         .output()?;
 
     for output in [from_file, from_environment] {
@@ -219,7 +219,7 @@ fn print_config_resolves_epoch_pin_retention_within_supported_bounds() -> eyre::
     let temporary = TempDir::new()?;
     let secondary = temporary.path().join("canonical-secondary");
     let render = |seconds: Option<&str>| {
-        const RETENTION_ENV: &str = "ZINDER_QUERY__EPOCH_PIN_RETENTION_SECONDS";
+        const RETENTION_ENV: &str = "ZINDER_WALLET_QUERY__EPOCH_PIN_RETENTION_SECONDS";
         let mut command = query_command(&temporary, &secondary);
         command.env_remove(RETENTION_ENV);
         if let Some(seconds) = seconds {
@@ -245,7 +245,7 @@ fn print_config_resolves_epoch_pin_retention_within_supported_bounds() -> eyre::
         assert!(!output.status.success(), "{output:?}");
         let stderr = String::from_utf8(output.stderr)?;
         assert!(
-            stderr.contains("query.epoch_pin_retention_seconds must be in 60..=300"),
+            stderr.contains("wallet_query.epoch_pin_retention_seconds must be in 60..=300"),
             "{stderr}"
         );
     }
@@ -260,9 +260,9 @@ fn tree_state_replay_wait_defaults_to_two_seconds_and_is_bounded() -> eyre::Resu
     let secondary = temporary.path().join("canonical-secondary");
     let rendered = |wait_ms: Option<&str>| -> eyre::Result<std::process::Output> {
         let mut command = query_command(&temporary, &secondary);
-        command.env_remove("ZINDER_QUERY__TREE_STATE_REPLAY_WAIT_MS");
+        command.env_remove("ZINDER_WALLET_QUERY__TREE_STATE_REPLAY_WAIT_MS");
         if let Some(wait_ms) = wait_ms {
-            command.env("ZINDER_QUERY__TREE_STATE_REPLAY_WAIT_MS", wait_ms);
+            command.env("ZINDER_WALLET_QUERY__TREE_STATE_REPLAY_WAIT_MS", wait_ms);
         }
         Ok(command.output()?)
     };
@@ -284,7 +284,7 @@ fn tree_state_replay_wait_defaults_to_two_seconds_and_is_bounded() -> eyre::Resu
     assert!(!too_long.status.success(), "{too_long:?}");
     let stderr = String::from_utf8(too_long.stderr)?;
     assert!(
-        stderr.contains("query.tree_state_replay_wait_ms must not exceed 5000"),
+        stderr.contains("wallet_query.tree_state_replay_wait_ms must not exceed 5000"),
         "{stderr}"
     );
     Ok(())
@@ -298,9 +298,12 @@ fn tree_state_replay_waiters_per_slot_default_to_64_and_are_bounded() -> eyre::R
     let secondary = temporary.path().join("canonical-secondary");
     let rendered = |waiters: Option<&str>| -> eyre::Result<std::process::Output> {
         let mut command = query_command(&temporary, &secondary);
-        command.env_remove("ZINDER_QUERY__TREE_STATE_REPLAY_WAITERS_PER_SLOT");
+        command.env_remove("ZINDER_WALLET_QUERY__TREE_STATE_REPLAY_WAITERS_PER_SLOT");
         if let Some(waiters) = waiters {
-            command.env("ZINDER_QUERY__TREE_STATE_REPLAY_WAITERS_PER_SLOT", waiters);
+            command.env(
+                "ZINDER_WALLET_QUERY__TREE_STATE_REPLAY_WAITERS_PER_SLOT",
+                waiters,
+            );
         }
         Ok(command.output()?)
     };
@@ -323,7 +326,7 @@ fn tree_state_replay_waiters_per_slot_default_to_64_and_are_bounded() -> eyre::R
         assert!(!output.status.success(), "{output:?}");
         let stderr = String::from_utf8(output.stderr)?;
         assert!(
-            stderr.contains("query.tree_state_replay_waiters_per_slot must be in 1..=256"),
+            stderr.contains("wallet_query.tree_state_replay_waiters_per_slot must be in 1..=256"),
             "{stderr}"
         );
     }
@@ -369,10 +372,10 @@ fn forwarded_read_settings_default_and_are_bounded() -> eyre::Result<()> {
     let rendered = |variable: &str, value: Option<&str>| -> eyre::Result<std::process::Output> {
         let mut command = query_command(&temporary, &secondary);
         for (suffix, ..) in SETTINGS {
-            command.env_remove(format!("ZINDER_QUERY__{suffix}"));
+            command.env_remove(format!("ZINDER_WALLET_QUERY__{suffix}"));
         }
         if let Some(value) = value {
-            command.env(format!("ZINDER_QUERY__{variable}"), value);
+            command.env(format!("ZINDER_WALLET_QUERY__{variable}"), value);
         }
         Ok(command.output()?)
     };
@@ -387,17 +390,17 @@ fn forwarded_read_settings_default_and_are_bounded() -> eyre::Result<()> {
         assert!(!output.status.success(), "{output:?}");
         let stderr = String::from_utf8(output.stderr)?;
         assert!(
-            stderr.contains(&format!("query.{key} must be in")),
+            stderr.contains(&format!("wallet_query.{key} must be in")),
             "{stderr}"
         );
     }
     Ok(())
 }
 
-fn assert_profile_policy_rejections(
+fn assert_preset_policy_rejections(
     temporary: &TempDir,
     secondary: &std::path::Path,
-    profile: &str,
+    preset: &str,
     full_blocks: Option<&str>,
 ) -> eyre::Result<()> {
     let conflicting_policy = if full_blocks == Some("true") {
@@ -407,7 +410,7 @@ fn assert_profile_policy_rejections(
     };
     let mut conflict_command = query_command(temporary, secondary);
     conflict_command
-        .env("ZINDER_DEPLOYMENT__PROFILE", profile)
+        .env("ZINDER_DEPLOYMENT__PRESET", preset)
         .env("ZINDER_STORAGE__RAW_BLOB_POLICY", conflicting_policy);
     if let Some(full_blocks) = full_blocks {
         conflict_command.env("ZINDER_STORAGE__FULL_BLOCKS", full_blocks);
@@ -418,7 +421,7 @@ fn assert_profile_policy_rejections(
 
     let mut invalid_command = query_command(temporary, secondary);
     invalid_command
-        .env("ZINDER_DEPLOYMENT__PROFILE", profile)
+        .env("ZINDER_DEPLOYMENT__PRESET", preset)
         .env("ZINDER_STORAGE__RAW_BLOB_POLICY", "invalid");
     if let Some(full_blocks) = full_blocks {
         invalid_command.env("ZINDER_STORAGE__FULL_BLOCKS", full_blocks);
@@ -435,16 +438,16 @@ fn assert_profile_policy_rejections(
 }
 
 #[test]
-fn wallet_profiles_render_without_injected_retention() -> eyre::Result<()> {
+fn wallet_presets_render_without_injected_retention() -> eyre::Result<()> {
     let temporary = TempDir::new()?;
     let secondary = temporary.path().join("canonical-secondary");
-    for (profile, full_blocks) in [
+    for (preset, full_blocks) in [
         ("wallet", None),
         ("wallet", Some("true")),
         ("explorer", None),
     ] {
         let mut command = query_command(&temporary, &secondary);
-        command.env("ZINDER_DEPLOYMENT__PROFILE", profile);
+        command.env("ZINDER_DEPLOYMENT__PRESET", preset);
         if let Some(full_blocks) = full_blocks {
             command.env("ZINDER_STORAGE__FULL_BLOCKS", full_blocks);
         }
@@ -452,22 +455,21 @@ fn wallet_profiles_render_without_injected_retention() -> eyre::Result<()> {
         assert!(output.status.success(), "{output:?}");
         let stdout = String::from_utf8(output.stdout)?;
         assert!(
-            stdout.contains(&format!("profile = \"{profile}\"")),
+            stdout.contains(&format!("preset = \"{preset}\"")),
             "{stdout}"
         );
         if full_blocks == Some("true") {
             assert!(stdout.contains("full_blocks = true"), "{stdout}");
         }
         assert!(!stdout.contains("raw_blob_policy ="), "{stdout}");
-        assert_profile_policy_rejections(&temporary, &secondary, profile, full_blocks)?;
+        assert_preset_policy_rejections(&temporary, &secondary, preset, full_blocks)?;
     }
 
     let root = temporary.path().join("derived-root");
-    let derived = crate::common::zinder_role_command("query")
+    let derived = crate::common::zinder_role_command("wallet-query")
         .args(["--print-config", "--network", "zcash-regtest"])
         .env("ZINDER_STORAGE__DATA_DIR", &root)
         .env("ZINDER_INGEST_CONTROL__BEARER_TOKEN", "query-inline-token")
-        .env("ZINDER_COMPAT__SERVING", "wallet")
         .output()?;
     assert!(derived.status.success(), "{derived:?}");
     let derived_stdout = String::from_utf8(derived.stdout)?;
@@ -478,7 +480,7 @@ fn wallet_profiles_render_without_injected_retention() -> eyre::Result<()> {
     assert!(
         derived_stdout.contains(&format!(
             "secondary_path = \"{}\"",
-            root.join("canonical-secondary/query").display()
+            root.join("canonical-secondary/wallet-query").display()
         )),
         "{derived_stdout}"
     );
@@ -489,7 +491,7 @@ fn wallet_profiles_render_without_injected_retention() -> eyre::Result<()> {
     assert!(
         derived_stdout.contains(&format!(
             "secondary_path = \"{}\"",
-            root.join("wallet-secondary/query").display()
+            root.join("wallet-secondary/wallet-query").display()
         )),
         "{derived_stdout}"
     );
@@ -505,7 +507,7 @@ fn wallet_profiles_render_without_injected_retention() -> eyre::Result<()> {
 }
 
 #[tokio::test]
-async fn wallet_profiles_refuse_checkpointed_canonical_history() -> eyre::Result<()> {
+async fn wallet_presets_refuse_checkpointed_canonical_history() -> eyre::Result<()> {
     use std::time::Duration;
 
     use zinder_core::{BlockHeight, Network};
@@ -518,7 +520,7 @@ async fn wallet_profiles_refuse_checkpointed_canonical_history() -> eyre::Result
     let network = Network::ZcashRegtest;
     let control = IngestControlFixture::spawn(network).await?;
     let activations = sample_regtest_upgrade_activations();
-    for (profile, full_blocks, retention) in [
+    for (preset, full_blocks, retention) in [
         ("wallet", None, RawBlobRetention::None),
         ("wallet", Some("true"), RawBlobRetention::All),
         ("explorer", Some("true"), RawBlobRetention::All),
@@ -533,9 +535,9 @@ async fn wallet_profiles_refuse_checkpointed_canonical_history() -> eyre::Result
             .reorg_policy()
             .reorg_window_blocks();
         let directory = tempfile::tempdir()?;
-        let mut command = crate::common::zinder_role_tokio_command("query");
+        let mut command = crate::common::zinder_role_tokio_command("wallet-query");
         command
-            .env("ZINDER_DEPLOYMENT__PROFILE", profile)
+            .env("ZINDER_DEPLOYMENT__PRESET", preset)
             .env("ZINDER_NETWORK__NAME", "zcash-regtest")
             .env("ZINDER_STORAGE__PATH", writer.canonical_primary_path())
             .env(
@@ -550,7 +552,7 @@ async fn wallet_profiles_refuse_checkpointed_canonical_history() -> eyre::Result
             .env("ZINDER_INGEST_CONTROL__ADDR", control.endpoint())
             .env("ZINDER_NODE__JSON_RPC_ADDR", "http://127.0.0.1:1")
             .env(
-                "ZINDER_QUERY__REORG_WINDOW_BLOCKS",
+                "ZINDER_WALLET_QUERY__REORG_WINDOW_BLOCKS",
                 reorg_window.to_string(),
             )
             .kill_on_drop(true);
@@ -558,11 +560,11 @@ async fn wallet_profiles_refuse_checkpointed_canonical_history() -> eyre::Result
             command.env("ZINDER_STORAGE__FULL_BLOCKS", full_blocks);
         }
         let output = tokio::time::timeout(Duration::from_secs(10), command.output()).await??;
-        assert!(!output.status.success(), "{profile} unexpectedly started");
+        assert!(!output.status.success(), "{preset} unexpectedly started");
         let stderr = String::from_utf8(output.stderr)?;
         assert!(
             stderr.contains("lacks required BlockHistory coverage"),
-            "{profile} failed for a different reason: {stderr}",
+            "{preset} failed for a different reason: {stderr}",
         );
     }
     control.shutdown().await?;
@@ -571,7 +573,7 @@ async fn wallet_profiles_refuse_checkpointed_canonical_history() -> eyre::Result
 
 #[test]
 fn omitted_paths_default_from_data_dir_and_partial_explicit_paths_fail() -> eyre::Result<()> {
-    let default_output = crate::common::zinder_role_command("query")
+    let default_output = crate::common::zinder_role_command("wallet-query")
         .args(["--print-config", "--network", "zcash-regtest"])
         .output()?;
     assert!(default_output.status.success(), "{default_output:?}");
@@ -581,7 +583,7 @@ fn omitted_paths_default_from_data_dir_and_partial_explicit_paths_fail() -> eyre
         "{stdout}"
     );
     assert!(
-        stdout.contains("secondary_path = \"/var/lib/zinder/canonical-secondary/query\""),
+        stdout.contains("secondary_path = \"/var/lib/zinder/canonical-secondary/wallet-query\""),
         "{stdout}"
     );
     assert!(
@@ -589,12 +591,12 @@ fn omitted_paths_default_from_data_dir_and_partial_explicit_paths_fail() -> eyre
         "{stdout}"
     );
     assert!(
-        stdout.contains("secondary_path = \"/var/lib/zinder/wallet-secondary/query\""),
+        stdout.contains("secondary_path = \"/var/lib/zinder/wallet-secondary/wallet-query\""),
         "{stdout}"
     );
 
     let temporary = TempDir::new()?;
-    let partial_output = crate::common::zinder_role_command("query")
+    let partial_output = crate::common::zinder_role_command("wallet-query")
         .args(["--print-config", "--network", "zcash-regtest"])
         .arg("--canonical-secondary-root")
         .arg(temporary.path().join("canon-sec"))

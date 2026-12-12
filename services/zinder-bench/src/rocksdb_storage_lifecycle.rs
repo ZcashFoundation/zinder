@@ -63,7 +63,7 @@ use zinder_wallet_rocksdb::{
 const DEFAULT_REQUEST_TIMEOUT_SECONDS: u64 = 30;
 const DEFAULT_MAX_RESPONSE_BYTES: u64 = 64 * 1024 * 1024;
 const DEFAULT_SUPPORTED_REORG_DEPTH: u32 = zinder_store::DEFAULT_REORG_WINDOW_BLOCKS;
-const NODE_SOURCE_FAMILY: &str = "zebra-json-rpc";
+const NODE_SOURCE_FAMILY: &str = "json-rpc";
 const FIXTURE_SOURCE_FAMILY: &str = "canonical-fixture";
 
 // These ceilings intentionally describe the measured production build, not a
@@ -102,10 +102,10 @@ pub(crate) struct RocksDbStorageLifecycleArgs {
     #[arg(long)]
     network: String,
     /// Zebra JSON-RPC base URL.
-    #[arg(long = "json-rpc-addr", required_unless_present = "fixture")]
+    #[arg(long = "node-json-rpc-addr", required_unless_present = "fixture")]
     json_rpc_addr: Option<String>,
     /// Optional node cookie file path.
-    #[arg(long = "node-auth-cookie", conflicts_with = "fixture")]
+    #[arg(long = "node-auth-cookie-path", conflicts_with = "fixture")]
     node_auth_cookie: Option<PathBuf>,
     /// Captured fixture starting at height 1, with its canonical replay plan,
     /// to build from instead of a node; the fixture tip is the build tip.
@@ -124,10 +124,10 @@ pub(crate) struct RocksDbStorageLifecycleArgs {
     #[arg(long, default_value = "none", value_parser = crate::rocksdb_wallet_rebuild::parse_raw_blob_retention)]
     raw_blob_retention: RawBlobRetention,
     /// Per-request source timeout in seconds.
-    #[arg(long = "request-timeout-secs", default_value_t = DEFAULT_REQUEST_TIMEOUT_SECONDS)]
+    #[arg(long = "node-request-timeout-seconds", default_value_t = DEFAULT_REQUEST_TIMEOUT_SECONDS)]
     request_timeout_seconds: u64,
     /// Maximum accepted source response body.
-    #[arg(long, default_value_t = DEFAULT_MAX_RESPONSE_BYTES)]
+    #[arg(long = "node-max-response-bytes", default_value_t = DEFAULT_MAX_RESPONSE_BYTES)]
     max_response_bytes: u64,
     /// Number of exact-tip wallet undo rows retained for reorg handling.
     #[arg(long, default_value_t = DEFAULT_SUPPORTED_REORG_DEPTH)]
@@ -264,7 +264,7 @@ async fn discover_node_source(
 ) -> Result<DiscoveredLifecycleSource<ZebraJsonRpcSource>, BenchError> {
     let started = Instant::now();
     let json_rpc_addr = args.json_rpc_addr.clone().ok_or_else(|| {
-        BenchError::invalid_argument("--json-rpc-addr is required without --fixture")
+        BenchError::invalid_argument("--node-json-rpc-addr is required without --fixture")
     })?;
     let node_auth = args
         .node_auth_cookie
@@ -612,11 +612,11 @@ async fn run_discovered_lifecycle<S: NodeSource + Clone>(
         resource_limits: StorageLifecycleResourceLimits {
             request_timeout_seconds: validated.request_timeout.as_secs(),
             max_response_bytes: validated.pipeline_limits.max_response_bytes.get(),
-            source_segment_target_response_bytes: validated
+            source_batch_target_response_bytes: validated
                 .pipeline_limits
-                .source_segment_target_response_bytes
+                .source_batch_target_response_bytes
                 .get(),
-            source_segment_max_blocks: validated.pipeline_limits.source_segment_max_blocks.get(),
+            source_batch_max_blocks: validated.pipeline_limits.source_batch_max_blocks.get(),
             source_fetch_max_in_flight_requests: validated
                 .pipeline_limits
                 .source_fetch_max_in_flight_requests
@@ -748,7 +748,7 @@ impl RocksDbStorageLifecycleArgs {
             ));
         }
         let max_response_bytes =
-            require_nonzero_u64(self.max_response_bytes, "max-response-bytes")?;
+            require_nonzero_u64(self.max_response_bytes, "node-max-response-bytes")?;
         let memory_limit_bytes =
             require_nonzero_u64(self.memory_limit_bytes, "memory-limit-bytes")?;
         let pipeline_limits = CanonicalPipelineLimits::resolve(
@@ -764,7 +764,8 @@ impl RocksDbStorageLifecycleArgs {
             fixed_tip_height: self.tip_height.map(BlockHeight::new),
             raw_blob_retention: self.raw_blob_retention,
             request_timeout: Duration::from_secs(
-                require_nonzero_u64(self.request_timeout_seconds, "request-timeout-secs")?.get(),
+                require_nonzero_u64(self.request_timeout_seconds, "node-request-timeout-seconds")?
+                    .get(),
             ),
             pipeline_limits,
             supported_reorg_depth: self.supported_reorg_depth,
@@ -1124,7 +1125,7 @@ mod tests {
             "test",
             "--network",
             "zcash-testnet",
-            "--json-rpc-addr",
+            "--node-json-rpc-addr",
             "http://zebra:18232",
             "--canonical-store",
             "canonical",
@@ -1143,9 +1144,9 @@ mod tests {
         argv.extend([
             "--tip-height",
             "42",
-            "--request-timeout-secs",
+            "--node-request-timeout-seconds",
             "60",
-            "--max-response-bytes",
+            "--node-max-response-bytes",
             "67108864",
             "--supported-reorg-depth",
             "100",
@@ -1161,14 +1162,11 @@ mod tests {
         assert_eq!(
             validated
                 .pipeline_limits
-                .source_segment_target_response_bytes
+                .source_batch_target_response_bytes
                 .get(),
             32 * 1024 * 1024
         );
-        assert_eq!(
-            validated.pipeline_limits.source_segment_max_blocks.get(),
-            64
-        );
+        assert_eq!(validated.pipeline_limits.source_batch_max_blocks.get(), 64);
         assert_eq!(
             validated
                 .pipeline_limits
@@ -1234,9 +1232,9 @@ mod tests {
             zinder_store::RawBlobRetention::All
         );
         for conflicting in [
-            ["--json-rpc-addr", "http://zebra:18232"],
+            ["--node-json-rpc-addr", "http://zebra:18232"],
             ["--tip-height", "42"],
-            ["--node-auth-cookie", "/cookie"],
+            ["--node-auth-cookie-path", "/cookie"],
         ] {
             assert!(TestCli::try_parse_from(fixture_argv(&conflicting)).is_err());
         }

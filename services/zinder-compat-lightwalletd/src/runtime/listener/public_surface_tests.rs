@@ -24,10 +24,6 @@ use tonic_reflection::pb::v1::{
 };
 use zinder_core::{Network, wire::encode_zinder_native_chain_name};
 use zinder_proto::compat::lightwalletd;
-use zinder_query::{
-    RocksDbCanonicalReader, RocksDbWalletReader, WalletServingPairSlot, WalletServingQuery,
-    WalletServingReadPair,
-};
 use zinder_runtime::{
     ClientAddressSource, CorsOrigins, GrpcProxyProtocol, OpsEndpointHandle, RangeAdmissionPolicy,
     Readiness, ReadinessState, RuntimeService, SupervisedRuntime, set_wallet_rpc_log_sampling_rate,
@@ -36,6 +32,10 @@ use zinder_runtime::{
 use zinder_testkit::{
     CapturedEvent, ChainFixture, LogCapture, WalletServingStoreFixture,
     sample_regtest_upgrade_activations,
+};
+use zinder_wallet_query::{
+    RocksDbCanonicalReader, RocksDbWalletReader, WalletServingPairSlot, WalletServingQuery,
+    WalletServingReadPair,
 };
 
 use super::{BrowserListener, SERVICE_NAME, public_status, serve_listener};
@@ -75,7 +75,7 @@ impl PublicListener {
                 Arc::new(RocksDbWalletReader::new(wallet)),
             )?),
         ));
-        let runtime = SupervisedRuntime::new(RuntimeService::CompatLightwalletd);
+        let runtime = SupervisedRuntime::new(RuntimeService::Lightwalletd);
         let readiness = Readiness::new(ReadinessState::ready(Some(TIP)));
         let incoming = TcpListener::bind("127.0.0.1:0").await?;
         let address = incoming.local_addr()?;
@@ -222,7 +222,7 @@ async fn get_json(
 async fn operational_endpoint(readiness: &Readiness) -> Result<(SocketAddr, OpsEndpointHandle)> {
     let address = StdTcpListener::bind((Ipv4Addr::LOCALHOST, 0))?.local_addr()?;
     let handle = spawn_ops_endpoint_for(
-        RuntimeService::CompatLightwalletd,
+        RuntimeService::Lightwalletd,
         Some(address),
         env!("CARGO_PKG_VERSION"),
         encode_zinder_native_chain_name(NETWORK),
@@ -240,7 +240,7 @@ async fn public_status_matches_the_operational_status_over_http1_and_http2() -> 
     let (ops_address, _ops) = operational_endpoint(&listener.readiness).await?;
     let operational = get_json(&h1_client(), &format!("http://{ops_address}/status")).await?;
     ensure!(
-        operational["service"] == "zinder-compat-lightwalletd" && operational["status"] == "ready",
+        operational["service"] == "zinder-lightwalletd" && operational["status"] == "ready",
         "{operational}"
     );
     for (protocol, client) in http_clients() {

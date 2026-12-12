@@ -10,7 +10,7 @@ use eyre::Result;
 use tokio_stream::StreamExt as _;
 use tonic::Request;
 use zinder_proto::compat::lightwalletd::compact_tx_streamer_server::CompactTxStreamer as _;
-use zinder_query::{ForwardedReadConfig, ForwardedReadLimit, WalletQueryApi as _};
+use zinder_wallet_query::{ForwardedReadConfig, ForwardedReadLimit, WalletQueryApi as _};
 
 use crate::integration::transparent_wallet_history_pipeline::{
     AsyncZebraNode, NodeBehavior, build_lean_adapter, build_multi_block_cold_fixture,

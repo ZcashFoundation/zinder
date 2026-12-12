@@ -1,6 +1,6 @@
 # Use cases
 
-This page maps each Zcash consumer pattern to the Zinder surface and deployment pieces it needs. For capability details, reliability guarantees, and deployment profiles, see [Features and roadmap](features.md).
+This page maps each Zcash consumer pattern to the Zinder surface and deployment pieces it needs. For capability details, reliability guarantees, and deployment presets, see [Features and roadmap](features.md).
 
 In every pattern, Zinder serves public chain data from your configured node. Keys, trial decryption, shielded balances, transaction building, and signing stay in your application.
 
@@ -8,22 +8,22 @@ In every pattern, Zinder serves public chain data from your configured node. Key
 
 | Consumer | Zinder surface | Enabled by default | Pattern summary |
 | --- | --- | --- | --- |
-| Light wallet | `CompactTxStreamer` on `zinder-compat-lightwalletd` | Yes | Existing lightwalletd client with no protocol changes |
-| Private light wallet | `CompactTxStreamer` on `zinder-compat-lightwalletd` behind a third-party OHTTP gateway | No (gateway operator) | ZODL wallets over `zodl-ohttp`; not yet qualified |
-| Browser wallet or dashboard | gRPC-Web on `zinder-compat-lightwalletd`, `zinder-query`, or `zinder-explorer` | Yes (CORS via `cors_origins`) | Browser SDK (e.g., WebZjs) or generated gRPC-Web client over the same HTTPS endpoint |
-| Native wallet or backend | `WalletQuery` on `zinder-query`, or `zinder-client` | Yes | Multi-call epoch-pinned reads, typed retry policy, opt-in read retries, capability checks |
+| Light wallet | `CompactTxStreamer` on `zinder-lightwalletd` | Yes | Existing lightwalletd client with no protocol changes |
+| Private light wallet | `CompactTxStreamer` on `zinder-lightwalletd` behind a third-party OHTTP gateway | No (gateway operator) | ZODL wallets over `zodl-ohttp`; not yet qualified |
+| Browser wallet or dashboard | gRPC-Web on `zinder-lightwalletd`, `zinder-wallet-query`, or `zinder-explorer` | Yes (CORS via `cors_origins`) | Browser SDK (e.g., WebZjs) or generated gRPC-Web client over the same HTTPS endpoint |
+| Native wallet or backend | `WalletQuery` on `zinder-wallet-query`, or `zinder-client` | Yes | Multi-call epoch-pinned reads, typed retry policy, opt-in read retries, capability checks |
 | Mobile wallet wake-up | `zinder-client` companion over `ChainEvents` | Planned | Coalesced public tip wake-ups for the wallet operator's push gateway |
-| Payment or deposit tracker | `ChainEvents` + transparent queries on `zinder-query` | Yes | Resumable reorg-aware cursor + outpoint spend checks |
-| Faucet or transaction sender | `BroadcastTransaction` + `Transaction` on `zinder-query` | Yes | Typed broadcast verdicts with multi-node failover |
-| Block explorer | `ExplorerQuery` on `zinder-explorer` (plus optional `zinder-compat-cipherscan`) | Optional (`--preset explorer`) | Block, transaction, transparent address, search, and mempool queries, plus fee, flow, and ranking analytics |
+| Payment or deposit tracker | `ChainEvents` + transparent queries on `zinder-wallet-query` | Yes | Resumable reorg-aware cursor + outpoint spend checks |
+| Faucet or transaction sender | `BroadcastTransaction` + `Transaction` on `zinder-wallet-query` | Yes | Typed broadcast verdicts with multi-node failover |
+| Block explorer | `ExplorerQuery` on `zinder-explorer` (plus optional `zinder-cipherscan`) | Optional (`--preset explorer`) | Block, transaction, transparent address, search, and mempool queries, plus fee, flow, and ranking analytics |
 | Multi-product operator | All of the above | Explorer optional | Several products sharing one canonical index |
 | Wallet SDK CI | `zinder dev darkside` | Separate dev command | Scripted compact sync, reorgs, and broadcasts over gRPC or gRPC-Web with no node |
 
 ## Light wallets
 
-Point an existing `CompactTxStreamer` wallet or SDK at `zinder-compat-lightwalletd`. No client code change is required.
+Point an existing `CompactTxStreamer` wallet or SDK at `zinder-lightwalletd`. No client code change is required.
 
-- Choose the `wallet` preset for local transparent indexes or `light-wallet` for a smaller shielded-focused footprint ([Features and roadmap](features.md#deployment-profiles)).
+- Choose the `wallet` preset for local transparent indexes or `light-wallet` for a smaller shielded-focused footprint ([Features and roadmap](features.md#deployment-presets)).
 - `Ping` stays disabled unless explicitly enabled for load testing, and `GetAddressUtxos` and transparent address history enforce Zinder-specific limits. See [Lightwalletd compatibility](reference/lightwalletd-compatibility.md).
 - A named wallet release is supported once it passes end-to-end certification for the target network.
 - To run a private endpoint for your own wallet, start the [personal-node Compose bundle](runbooks/deploying.md#personal-node-compose), which includes an archive Zebra node.
@@ -32,11 +32,11 @@ Point an existing `CompactTxStreamer` wallet or SDK at `zinder-compat-lightwalle
 
 ## Browser wallets
 
-Point a browser SDK such as WebZjs at the same HTTPS URL native light wallets use, after adding your wallet's origin to `compat.cors_origins` on `zinder-compat-lightwalletd` ([Exposing over TLS](runbooks/exposing-over-tls.md#enable-browser-wallets)).
+Point a browser SDK such as WebZjs at the same HTTPS URL native light wallets use, after adding your wallet's origin to `lightwalletd.cors_origins` on `zinder-lightwalletd` ([Exposing over TLS](runbooks/exposing-over-tls.md#enable-browser-wallets)).
 
 - Use a `wallet` or `light-wallet` endpoint so subtree roots and tree states are available alongside compact blocks.
 - Prefer binary gRPC-Web (`application/grpc-web+proto`) for block ranges to avoid base64 payload expansion, and use `GetTaddressBalance` for unary transparent balances. See [Browser wallets](reference/integration-surfaces.md#browser-wallets).
-- New browser wallets and dashboards can call `WalletQuery` or `ExplorerQuery` over gRPC-Web on the `zinder-query` and `zinder-explorer` listeners. See [Browser clients for the native APIs](reference/integration-surfaces.md#browser-clients-for-the-native-apis).
+- New browser wallets and dashboards can call `WalletQuery` or `ExplorerQuery` over gRPC-Web on the `zinder-wallet-query` and `zinder-explorer` listeners. See [Browser clients for the native APIs](reference/integration-surfaces.md#browser-clients-for-the-native-apis).
 
 ## Native wallets and backends
 
@@ -79,13 +79,13 @@ Block templates and mined-block submission stay on the node; miners and mining f
 
 ## Block explorers
 
-Run with `--preset explorer` (or set `deployment.profile = "explorer"`) to start `zinder-materializer`, `zinder-explorer`, and `zinder-compat-cipherscan` alongside the wallet plane. The Explorer answers block, transaction, transparent address, search, and mempool queries, plus fee, flow, and ranking analytics.
+Run with `--preset explorer` (or set `deployment.preset = "explorer"`) to start `zinder-materializer`, `zinder-explorer`, and `zinder-cipherscan` alongside the wallet plane. The Explorer answers block, transaction, transparent address, search, and mempool queries, plus fee, flow, and ranking analytics.
 
 - Displaced-block queries read the canonical store. Block, analytics, and history methods read the materializer's views, and search and mempool methods read `WalletQuery` ([Query families](architecture/explorer-plane.md#query-families)).
 - A view-backed method is available only once its views have caught up. Check the capabilities in `ExplorerQuery.ServerInfo` before calling it.
 - Explorer views live in a separate, rebuildable store and never block wallet serving.
 - Shielded addresses return a typed privacy refusal; the Explorer never scans shielded data.
-- `zinder-compat-cipherscan` fronts an unchanged Cipherscan UI ([Cipherscan adapter](architecture/cipherscan-adapter.md)).
+- `zinder-cipherscan` fronts an unchanged Cipherscan UI ([Cipherscan adapter](architecture/cipherscan-adapter.md)).
 
 See [Explorer plane](architecture/explorer-plane.md) for setup and method contracts.
 

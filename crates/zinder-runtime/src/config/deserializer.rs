@@ -264,51 +264,7 @@ fn format_unknown_field(field: &str, expected: &[&str], parent_path: &str) -> St
     } else {
         format!(" for key `{parent_path}`")
     };
-    let rename_hint = removed_key_replacement(parent_path, field)
-        .map_or_else(String::new, |keys| {
-            removed_key_hint(parent_path, field, keys)
-        });
-    format!("unknown field `{field}`, {expected_clause}{suffix}{rename_hint}")
-}
-
-fn removed_key_hint(parent_path: &str, field: &str, replacements: &[&str]) -> String {
-    let section = parent_path.to_ascii_uppercase();
-    let keys: Vec<String> = replacements
-        .iter()
-        .map(|key| format!("`{parent_path}.{key}`"))
-        .collect();
-    let variables: Vec<String> = replacements
-        .iter()
-        .map(|key| format!("`ZINDER_{section}__{}`", key.to_ascii_uppercase()))
-        .collect();
-    match (keys.as_slice(), variables.as_slice()) {
-        ([], []) => format!(
-            ". `{parent_path}.{field}` was removed; remove `{parent_path}.{field}` from TOML \
-             and `ZINDER_{section}__{}` from the environment",
-            field.to_ascii_uppercase()
-        ),
-        ([key], [variable]) => format!(
-            ". `{parent_path}.{field}` was renamed to {key}; set {key} in TOML or {variable} \
-             in the environment"
-        ),
-        _ => format!(
-            ". `{parent_path}.{field}` was replaced by {}; set them in TOML or {} in the \
-             environment",
-            keys.join(" and "),
-            variables.join(" and "),
-        ),
-    }
-}
-
-/// Keys that earlier releases accepted and the strict loader now rejects,
-/// as `(section, removed key, replacement keys)`.
-const REMOVED_KEYS: &[(&str, &str, &[&str])] = &[];
-
-fn removed_key_replacement(parent_path: &str, field: &str) -> Option<&'static [&'static str]> {
-    REMOVED_KEYS
-        .iter()
-        .find(|(section, removed, _)| *section == parent_path && *removed == field)
-        .map(|(_, _, replacements)| *replacements)
+    format!("unknown field `{field}`, {expected_clause}{suffix}")
 }
 
 fn format_expected_fields(expected: &[&str]) -> String {

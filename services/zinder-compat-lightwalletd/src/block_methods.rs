@@ -1726,7 +1726,7 @@ mod tests {
 
     fn reader_wait_stage(handle: &PrometheusHandle, suffix: &str) -> Option<f64> {
         let series = format!(
-            "zinder_compat_block_range_stage_duration_seconds_{suffix}{{stage=\"reader_wait\"}} "
+            "zinder_lightwalletd_block_range_stage_duration_seconds_{suffix}{{stage=\"reader_wait\"}} "
         );
         handle.render().lines().find_map(|line| {
             line.strip_prefix(series.as_str())?

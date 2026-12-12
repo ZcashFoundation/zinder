@@ -26,12 +26,14 @@ use zinder_proto::v1::{
     },
 };
 use zinder_proto::wire::CHAIN_EVENT_FAMILY_HEADER;
-use zinder_query::runtime::{QueryConfigError, QueryConfigOverrides, load_query_config_with_env};
 use zinder_runtime::{Readiness, expected_writer_fence};
 use zinder_store::{RocksDbCanonicalStore, RocksDbResourceBudget};
 use zinder_testkit::{
     CanonicalBaseline, CanonicalWriterFixture, ChainFixture, IngestControlFixtureService,
     grpc_web::encode_grpc_web_frame, sample_regtest_upgrade_activations,
+};
+use zinder_wallet_query::runtime::{
+    QueryConfigError, QueryConfigOverrides, load_query_config_with_env,
 };
 use zinder_wallet_rocksdb::{RocksDbWalletBuildOptions, build_wallet_from_canonical};
 
@@ -491,14 +493,14 @@ impl WalletFixture {
         cancel: &CancellationToken,
     ) -> Result<(NativeListener, JoinHandle<Result<(), QueryConfigError>>)> {
         let (name, setting) = if browser_enabled {
-            ("ZINDER_QUERY__CORS_ORIGINS", ALLOWED_ORIGIN)
+            ("ZINDER_WALLET_QUERY__CORS_ORIGINS", ALLOWED_ORIGIN)
         } else {
-            ("ZINDER_QUERY__GRPC_WEB", "false")
+            ("ZINDER_WALLET_QUERY__GRPC_WEB", "false")
         };
         let browser_transport = std::iter::once((name.to_owned(), setting.to_owned()));
         let response_compression = response_compression.map(|encodings| {
             (
-                "ZINDER_QUERY__RESPONSE_COMPRESSION".to_owned(),
+                "ZINDER_WALLET_QUERY__RESPONSE_COMPRESSION".to_owned(),
                 encodings.to_owned(),
             )
         });
@@ -540,7 +542,7 @@ impl WalletFixture {
         let task = start_native_listener(
             &listener,
             &readiness,
-            zinder_query::runtime::serve_supervised(
+            zinder_wallet_query::runtime::serve_supervised(
                 config,
                 readiness.clone(),
                 cancel.clone(),
@@ -785,9 +787,12 @@ async fn wallet_query_tls_requires_a_client_certificate_from_its_ca() -> Result<
     let _cancel_on_drop = cancel.clone().drop_guard();
     let (listener, task) = wallet
         .start_with_env(
-            listener_identity_env("QUERY", &server)
+            listener_identity_env("WALLET_QUERY", &server)
                 .into_iter()
-                .chain([("ZINDER_QUERY__TLS__CLIENT_CA_PEM".to_owned(), ca.pem())]),
+                .chain([(
+                    "ZINDER_WALLET_QUERY__TLS__CLIENT_CA_PEM".to_owned(),
+                    ca.pem(),
+                )]),
             &cancel,
         )
         .await?;
@@ -886,8 +891,8 @@ async fn tls_supervisor_reloads_files_and_keeps_plaintext_role_running() -> Resu
 
     let mut command = wallet_supervisor_command(&fixture, [query_addr, compat_addr])?;
     command
-        .env("ZINDER_COMPAT__TLS__CERT_PATH", &cert_path)
-        .env("ZINDER_COMPAT__TLS__KEY_PATH", &key_path);
+        .env("ZINDER_LIGHTWALLETD__TLS__CERT_PATH", &cert_path)
+        .env("ZINDER_LIGHTWALLETD__TLS__KEY_PATH", &key_path);
     drop(listeners);
     let child = command.spawn()?;
     let raw_pid = child.id().ok_or_eyre("missing Zinder supervisor PID")?;
@@ -1020,11 +1025,11 @@ fn wallet_supervisor_command(
             "ZINDER_INGEST_CONTROL__ADDR",
             format!("http://{}", fixture.control_addr),
         )
-        .env("ZINDER_QUERY__REORG_WINDOW_BLOCKS", &reorg_window)
-        .env("ZINDER_QUERY__LISTEN_ADDR", query_addr.to_string())
-        .env("ZINDER_COMPAT__REORG_WINDOW_BLOCKS", &reorg_window)
-        .env("ZINDER_COMPAT__LISTEN_ADDR", compat_addr.to_string())
-        .env("ZINDER_COMPAT__STALE_TIP_LIMIT_MS", "0")
+        .env("ZINDER_WALLET_QUERY__REORG_WINDOW_BLOCKS", &reorg_window)
+        .env("ZINDER_WALLET_QUERY__LISTEN_ADDR", query_addr.to_string())
+        .env("ZINDER_LIGHTWALLETD__REORG_WINDOW_BLOCKS", &reorg_window)
+        .env("ZINDER_LIGHTWALLETD__LISTEN_ADDR", compat_addr.to_string())
+        .env("ZINDER_LIGHTWALLETD__STALE_TIP_LIMIT_MS", "0")
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .kill_on_drop(true)
@@ -1077,7 +1082,7 @@ async fn tls_supervisor_sigkill_terminates_all_children() -> Result<()> {
     let [query_addr, compat_addr] = [listeners[0].local_addr()?, listeners[1].local_addr()?];
     let identity = rcgen::generate_simple_self_signed(vec!["127.0.0.1".to_owned()])?;
     let mut command = wallet_supervisor_command(&fixture, [query_addr, compat_addr])?;
-    command.envs(listener_identity_env("QUERY", &identity));
+    command.envs(listener_identity_env("WALLET_QUERY", &identity));
 
     drop(listeners);
     let mut supervisor = command.spawn()?;

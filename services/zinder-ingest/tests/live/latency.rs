@@ -7,8 +7,8 @@ use eyre::{Result, eyre};
 use zinder_core::Network;
 use zinder_core::wire::encode_zinder_native_chain_name;
 use zinder_core::{BlockHeight, BlockHeightRange};
-use zinder_query::{OrderedBroadcaster, WalletQueryApi, WalletServingQuery};
 use zinder_testkit::live::{init, require_live_for};
+use zinder_wallet_query::{OrderedBroadcaster, WalletQueryApi, WalletServingQuery};
 
 use crate::common::{
     coinbase_transaction_id, fetch_live_network_upgrade_activations, fetch_live_tip_height,

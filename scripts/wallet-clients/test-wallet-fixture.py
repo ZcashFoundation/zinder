@@ -188,9 +188,9 @@ class FixtureTests(unittest.TestCase):
         for candidate, fixture, revision, ops, endpoint in (
                 (None, self.release, 'zinder_commit', 'compat_ops', 'lightwalletd'),
                 (self.candidate, self.overlay, 'source_commit', 'ops_endpoint', 'client_endpoint')):
-            health = {'service': 'zinder-compat-lightwalletd', 'network': 'zcash-regtest',
+            health = {'service': 'zinder-lightwalletd', 'network': 'zcash-regtest',
                       'git_commit': fixture[revision]}
-            for field, wrong in [('git_commit', 'f' * 40), ('network', 'zcash-testnet'), ('service', 'zinder-query')]:
+            for field, wrong in [('git_commit', 'f' * 40), ('network', 'zcash-testnet'), ('service', 'zinder-wallet-query')]:
                 with self.subTest(candidate=bool(candidate), field=field):
                     opener = Mock()
                     opener.open.return_value = io.BytesIO(json.dumps(dict(health, **{field: wrong})).encode())
@@ -369,6 +369,18 @@ class FixtureTests(unittest.TestCase):
         for key in ('--ready', '--candidate'):
             self.assertIn(key, case['steps']['bootstrap']['command'])
 
+    def test_native_expiry_counts_only_wallet_query_requests(self):
+        counts = runpy.run_path(str(SCRIPTS / 'native-expiry.py'))['native_counts']
+        opener = Mock()
+        opener.open.return_value = io.BytesIO(
+            b'zinder_wallet_rpc_requests_total{surface="wallet-query",method="CompactBlocksInRange",'
+            b'grpc_code="ok",error_class="none"} 3\n'
+            b'zinder_wallet_rpc_requests_total{surface="lightwalletd",method="GetBlockRange",'
+            b'grpc_code="ok",error_class="none"} 7\n'
+        )
+        with patch.dict(counts.__globals__, build_opener=Mock(return_value=opener)):
+            self.assertEqual(counts('http://127.0.0.1:11108'), {('CompactBlocksInRange', 'ok', 'none'): 3})
+
     def test_native_expiry_selects_unified_serve_or_legacy_query_container(self):
         lookup = runpy.run_path(str(SCRIPTS / 'native-expiry.py'))['owned_query_container_id']
         project = self.root / 'project'
@@ -382,7 +394,7 @@ class FixtureTests(unittest.TestCase):
 
         compose.reset_mock()
         self.assertEqual(lookup(compose, project, legacy), container_id)
-        compose.assert_called_once_with(project, 'ps', '-q', 'zinder-query')
+        compose.assert_called_once_with(project, 'ps', '-q', 'zinder-wallet-query')
 
         for bad_output in ('', 'short', 'g' * 64):
             with self.subTest(bad_output=bad_output):

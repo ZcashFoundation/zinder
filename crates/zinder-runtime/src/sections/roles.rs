@@ -5,12 +5,11 @@ use std::{
     path::PathBuf,
 };
 
-use clap::ValueEnum;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    CorsOrigins, GrpcRangeAdmission, PublicGrpcTlsSection, QueryTlsSection, RangeClientKey,
-    ResponseCompression,
+    CorsOrigins, GrpcRangeAdmission, PublicGrpcTlsSection, RangeClientKey, ResponseCompression,
+    WalletQueryTlsSection,
     config::{RedactedCidrs, RedactedUrl, SecretInput, Toggle},
 };
 
@@ -50,9 +49,9 @@ pub enum TreeStateSelectionName {
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct IngestSection {
-    /// Canonical source-adapter selector (`zebra-json-rpc` or `zebra-indexer-grpc`).
+    /// Canonical source-adapter selector (`json-rpc` or `indexer-grpc`).
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub source: Option<String>,
+    pub block_source: Option<String>,
     /// Reorg-window depth below the upstream tip for settlement.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reorg_window_blocks: Option<u32>,
@@ -92,7 +91,7 @@ impl IngestSection {
     /// Reports whether every field and subsection in `[ingest]` is unset.
     #[must_use]
     pub const fn is_empty(&self) -> bool {
-        self.source.is_none()
+        self.block_source.is_none()
             && self.reorg_window_blocks.is_none()
             && self.phase_classification.is_empty()
             && self.construction.is_empty()
@@ -209,12 +208,12 @@ impl IngestPhaseClassificationSection {
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct IngestConstructionSection {
-    /// Maximum blocks per source segment request.
+    /// Maximum blocks per source batch request.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub source_segment_max_blocks: Option<u32>,
-    /// Target byte size per source segment response.
+    pub source_batch_max_blocks: Option<u32>,
+    /// Target byte size per source batch response.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub source_segment_target_response_bytes: Option<u64>,
+    pub source_batch_target_response_bytes: Option<u64>,
     /// Maximum concurrent in-flight source fetch requests.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub source_fetch_max_in_flight_requests: Option<u32>,
@@ -236,8 +235,8 @@ impl IngestConstructionSection {
     /// Reports whether every field is unset.
     #[must_use]
     pub const fn is_empty(&self) -> bool {
-        self.source_segment_max_blocks.is_none()
-            && self.source_segment_target_response_bytes.is_none()
+        self.source_batch_max_blocks.is_none()
+            && self.source_batch_target_response_bytes.is_none()
             && self.source_fetch_max_in_flight_requests.is_none()
             && self.source_fetch_max_in_flight_bytes.is_none()
             && self.block_prepare_concurrency.is_none()
@@ -377,16 +376,16 @@ impl ProjectorFollowSection {
     }
 }
 
-/// Raw `[query]` configuration section.
+/// Raw `[wallet_query]` configuration section.
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(default, deny_unknown_fields)]
-pub struct QuerySection {
+pub struct WalletQuerySection {
     /// Socket address on which `WalletQuery` serves gRPC.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub listen_addr: Option<String>,
     /// Opt-in PEM TLS for the public gRPC listener.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub tls: Option<QueryTlsSection>,
+    pub tls: Option<WalletQueryTlsSection>,
     /// Whether the listener accepts gRPC-Web framing (default `true`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub grpc_web: Option<bool>,
@@ -425,7 +424,7 @@ pub struct QuerySection {
     pub forwarded_transaction_cache_bytes: Option<u64>,
     /// Whether HTTP proxy headers supply the client address for admission.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub trust_proxy_client_address: Option<bool>,
+    pub trust_client_address_header: Option<bool>,
     /// Trusted PROXY-protocol v1/v2 source CIDR allowlist (`"none"` to disable).
     #[serde(default, skip_serializing_if = "RedactedCidrs::is_defaulted")]
     pub proxy_protocol_trusted_cidrs: RedactedCidrs,
@@ -450,8 +449,8 @@ struct QueryRangeAdmission {
     trusted_aggregator_cidrs: RedactedCidrs,
 }
 
-impl QuerySection {
-    /// Reports whether every field in `[query]` equals its omitted default.
+impl WalletQuerySection {
+    /// Reports whether every field in `[wallet_query]` equals its omitted default.
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.listen_addr.is_none()
@@ -468,25 +467,23 @@ impl QuerySection {
             && self.forwarded_read_wait_ms.is_none()
             && self.forwarded_read_waiters_per_slot.is_none()
             && self.forwarded_transaction_cache_bytes.is_none()
-            && self.trust_proxy_client_address.is_none()
+            && self.trust_client_address_header.is_none()
             && self.proxy_protocol_trusted_cidrs.is_defaulted()
             && self.range_admission.is_default()
     }
 }
 
-/// Serving contract mode selectable on `zinder-compat-lightwalletd`.
-#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize, ValueEnum)]
-#[serde(rename_all = "kebab-case")]
-pub enum CompatServing {
+/// Serving mode derived from the deployment preset.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LightwalletdServing {
     /// Full wallet-compatible serving over an admitted canonical and wallet pair.
-    #[default]
     Wallet,
     /// Canonical wallet reads with node-backed transparent methods.
     LightWallet,
 }
 
-impl CompatServing {
-    /// Returns the kebab-case configuration representation of this serving mode.
+impl LightwalletdServing {
+    /// Returns the metric label for this serving mode.
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -496,10 +493,10 @@ impl CompatServing {
     }
 }
 
-/// Raw `[compat]` configuration section.
+/// Raw `[lightwalletd]` configuration section.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(default, deny_unknown_fields)]
-pub struct CompatSection {
+pub struct LightwalletdSection {
     /// Socket address on which `CompactTxStreamer` serves gRPC / gRPC-Web.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub listen_addr: Option<String>,
@@ -584,12 +581,9 @@ pub struct CompatSection {
     /// Explicit acknowledgment required to enable `Ping` when enabled.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ping_very_insecure: Option<bool>,
-    /// Serving contract mode (`wallet` or `light-wallet`).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub serving: Option<CompatServing>,
     /// Whether HTTP proxy headers supply the client address for admission.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub trust_proxy_client_address: Option<bool>,
+    pub trust_client_address_header: Option<bool>,
     /// Trusted PROXY-protocol v1/v2 source CIDR allowlist (`"none"` to disable).
     #[serde(default, skip_serializing_if = "RedactedCidrs::is_defaulted")]
     pub proxy_protocol_trusted_cidrs: RedactedCidrs,
@@ -611,7 +605,7 @@ struct CompatRangeAdmission {
     trusted_aggregator_cidrs: RedactedCidrs,
 }
 
-impl Default for CompatSection {
+impl Default for LightwalletdSection {
     fn default() -> Self {
         Self {
             listen_addr: None,
@@ -642,16 +636,15 @@ impl Default for CompatSection {
             tip_wait_max_waiters: None,
             donation_address: None,
             ping_very_insecure: None,
-            serving: None,
-            trust_proxy_client_address: None,
+            trust_client_address_header: None,
             proxy_protocol_trusted_cidrs: RedactedCidrs::default(),
             range_admission: GrpcRangeAdmission::compat_default(),
         }
     }
 }
 
-impl CompatSection {
-    /// Reports whether every field in `[compat]` equals its omitted default.
+impl LightwalletdSection {
+    /// Reports whether every field in `[lightwalletd]` equals its omitted default.
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.listen_addr.is_none()
@@ -682,8 +675,7 @@ impl CompatSection {
             && self.tip_wait_max_waiters.is_none()
             && self.donation_address.is_none()
             && self.ping_very_insecure.is_none()
-            && self.serving.is_none()
-            && self.trust_proxy_client_address.is_none()
+            && self.trust_client_address_header.is_none()
             && self.proxy_protocol_trusted_cidrs.is_defaulted()
             && self.range_admission == GrpcRangeAdmission::compat_default()
     }
@@ -719,7 +711,7 @@ pub struct ExplorerSection {
     pub wallet_query_endpoint: Toggle<RedactedUrl>,
     /// Whether HTTP proxy headers supply the client address for admission.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub trust_proxy_client_address: Option<bool>,
+    pub trust_client_address_header: Option<bool>,
 }
 
 impl ExplorerSection {
@@ -734,7 +726,7 @@ impl ExplorerSection {
             && self.bearer_token_path.is_none()
             && self.bearer_token.is_none()
             && self.wallet_query_endpoint.is_defaulted()
-            && self.trust_proxy_client_address.is_none()
+            && self.trust_client_address_header.is_none()
     }
 }
 

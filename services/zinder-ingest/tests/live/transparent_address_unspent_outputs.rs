@@ -20,9 +20,9 @@ use eyre::{Result, eyre};
 use tokio_stream::StreamExt as _;
 use zinder_core::TransparentLockHash;
 use zinder_core::{BlockHeight, Network};
-use zinder_query::{WalletQueryApi, WalletServingQuery};
 use zinder_testkit::live::{init, require_live_for};
 use zinder_testkit::{TRANSPARENT_BROADCAST_TEST_SEED, TransparentTestKey};
+use zinder_wallet_query::{WalletQueryApi, WalletServingQuery};
 
 use crate::common::{
     fetch_live_network_upgrade_activations, fetch_live_tip_height, live_serving_pair,

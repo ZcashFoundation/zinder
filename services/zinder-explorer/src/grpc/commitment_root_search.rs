@@ -17,8 +17,8 @@ use zinder_proto::v1::explorer::{
     CommitmentRootMatch, CommitmentRootSearchCoverage, CommitmentRootSearchDisplacedCoverage,
     CommitmentRootSearchRequest, CommitmentRootSearchResponse, ShieldedProtocol,
 };
-use zinder_query::CanonicalReader;
 use zinder_store::chain_epoch_message;
+use zinder_wallet_query::CanonicalReader;
 
 use super::canonical_read::{ExplorerCanonicalSource, internal_storage_error};
 use super::clamp_max_entries;
@@ -764,14 +764,15 @@ mod tests {
         async fn block_header_at(
             &self,
             height: BlockHeight,
-        ) -> Result<Option<BlockHeaderArtifact>, zinder_query::StorageReadError> {
+        ) -> Result<Option<BlockHeaderArtifact>, zinder_wallet_query::StorageReadError> {
             self.inner.block_header_at(height).await
         }
 
         async fn block_headers_at(
             &self,
             heights: &[BlockHeight],
-        ) -> Result<Vec<Option<BlockHeaderArtifact>>, zinder_query::StorageReadError> {
+        ) -> Result<Vec<Option<BlockHeaderArtifact>>, zinder_wallet_query::StorageReadError>
+        {
             let callback = self.on_first_header_batch.lock().take();
             if let Some(trigger) = callback {
                 trigger();
@@ -782,21 +783,21 @@ mod tests {
         async fn block_hash_lookup(
             &self,
             block_hash: BlockHash,
-        ) -> Result<zinder_store::BlockHashLookup, zinder_query::StorageReadError> {
+        ) -> Result<zinder_store::BlockHashLookup, zinder_wallet_query::StorageReadError> {
             self.inner.block_hash_lookup(block_hash).await
         }
 
         async fn block_header_by_hash(
             &self,
             block_hash: BlockHash,
-        ) -> Result<Option<BlockHeaderArtifact>, zinder_query::StorageReadError> {
+        ) -> Result<Option<BlockHeaderArtifact>, zinder_wallet_query::StorageReadError> {
             self.inner.block_header_by_hash(block_hash).await
         }
 
         async fn compact_block_by_hash(
             &self,
             block_hash: BlockHash,
-        ) -> Result<Option<zinder_core::CompactBlockArtifact>, zinder_query::StorageReadError>
+        ) -> Result<Option<zinder_core::CompactBlockArtifact>, zinder_wallet_query::StorageReadError>
         {
             self.inner.compact_block_by_hash(block_hash).await
         }
@@ -804,7 +805,7 @@ mod tests {
         async fn compact_block_at(
             &self,
             height: BlockHeight,
-        ) -> Result<Option<zinder_core::CompactBlockArtifact>, zinder_query::StorageReadError>
+        ) -> Result<Option<zinder_core::CompactBlockArtifact>, zinder_wallet_query::StorageReadError>
         {
             self.inner.compact_block_at(height).await
         }
@@ -812,7 +813,7 @@ mod tests {
         async fn compact_blocks_in_range(
             &self,
             height_range: zinder_core::BlockHeightRange,
-        ) -> Result<Vec<zinder_core::CompactBlockArtifact>, zinder_query::StorageReadError>
+        ) -> Result<Vec<zinder_core::CompactBlockArtifact>, zinder_wallet_query::StorageReadError>
         {
             self.inner.compact_blocks_in_range(height_range).await
         }
@@ -822,7 +823,7 @@ mod tests {
             height_range: zinder_core::BlockHeightRange,
             order: zinder_store::HeightOrder,
             max_bytes: usize,
-        ) -> Result<Vec<zinder_core::CompactBlockArtifact>, zinder_query::StorageReadError>
+        ) -> Result<Vec<zinder_core::CompactBlockArtifact>, zinder_wallet_query::StorageReadError>
         {
             self.inner
                 .compact_blocks_in_range_up_to(height_range, order, max_bytes)
@@ -832,7 +833,7 @@ mod tests {
         async fn block_blob_at(
             &self,
             height: BlockHeight,
-        ) -> Result<Option<zinder_core::BlockBlobArtifact>, zinder_query::StorageReadError>
+        ) -> Result<Option<zinder_core::BlockBlobArtifact>, zinder_wallet_query::StorageReadError>
         {
             self.inner.block_blob_at(height).await
         }
@@ -840,23 +841,28 @@ mod tests {
         async fn block_blobs_in_range(
             &self,
             height_range: zinder_core::BlockHeightRange,
-        ) -> Result<Vec<Option<zinder_core::BlockBlobArtifact>>, zinder_query::StorageReadError>
-        {
+        ) -> Result<
+            Vec<Option<zinder_core::BlockBlobArtifact>>,
+            zinder_wallet_query::StorageReadError,
+        > {
             self.inner.block_blobs_in_range(height_range).await
         }
 
         async fn mined_transaction(
             &self,
             transaction_id: zinder_core::TransactionId,
-        ) -> Result<Option<zinder_query::IndexedTransaction>, zinder_query::StorageReadError>
-        {
+        ) -> Result<
+            Option<zinder_wallet_query::IndexedTransaction>,
+            zinder_wallet_query::StorageReadError,
+        > {
             self.inner.mined_transaction(transaction_id).await
         }
 
         async fn tree_state_checkpoint_at_or_before(
             &self,
             height: BlockHeight,
-        ) -> Result<Option<zinder_store::ServedTreeState>, zinder_query::StorageReadError> {
+        ) -> Result<Option<zinder_store::ServedTreeState>, zinder_wallet_query::StorageReadError>
+        {
             self.inner.tree_state_checkpoint_at_or_before(height).await
         }
 
@@ -864,7 +870,8 @@ mod tests {
             &self,
             height: BlockHeight,
             cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
-        ) -> Result<Option<zinder_store::TreeStateLookup>, zinder_query::StorageReadError> {
+        ) -> Result<Option<zinder_store::TreeStateLookup>, zinder_wallet_query::StorageReadError>
+        {
             self.inner.tree_state_lookup(height, cancel).await
         }
 
@@ -872,15 +879,18 @@ mod tests {
             &self,
             replay: zinder_store::TreeStateReplay,
             cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
-        ) -> Result<Option<zinder_store::TreeStateReplayOutcome>, zinder_query::StorageReadError>
-        {
+        ) -> Result<
+            Option<zinder_store::TreeStateReplayOutcome>,
+            zinder_wallet_query::StorageReadError,
+        > {
             self.inner.replay_tree_state(replay, cancel).await
         }
 
         async fn subtree_roots(
             &self,
             subtree_range: zinder_core::SubtreeRootRange,
-        ) -> Result<Vec<zinder_core::SubtreeRootArtifact>, zinder_query::StorageReadError> {
+        ) -> Result<Vec<zinder_core::SubtreeRootArtifact>, zinder_wallet_query::StorageReadError>
+        {
             self.inner.subtree_roots(subtree_range).await
         }
 
@@ -889,7 +899,8 @@ mod tests {
             from_cursor: Option<zinder_store::StreamCursorTokenV1>,
             family: zinder_store::ChainEventStreamFamily,
             max_events: NonZeroU32,
-        ) -> Result<Vec<zinder_store::ChainEventEnvelope>, zinder_query::StorageReadError> {
+        ) -> Result<Vec<zinder_store::ChainEventEnvelope>, zinder_wallet_query::StorageReadError>
+        {
             self.inner
                 .wallet_chain_event_history(from_cursor, family, max_events)
                 .await
@@ -899,7 +910,8 @@ mod tests {
             &self,
             start: zinder_store::EventStreamStartPosition,
             requested_family: zinder_store::ChainEventStreamFamily,
-        ) -> Result<zinder_store::ChainEventStreamResume, zinder_query::StorageReadError> {
+        ) -> Result<zinder_store::ChainEventStreamResume, zinder_wallet_query::StorageReadError>
+        {
             self.inner
                 .resolve_wallet_chain_event_stream_start(start, requested_family)
                 .await
@@ -1065,8 +1077,9 @@ mod tests {
             writer.canonical_primary_path(),
             &work_dir.path().join("stale"),
         )?;
-        let stale_reader: Arc<dyn CanonicalReader> =
-            Arc::new(zinder_query::RocksDbCanonicalReader::new(stale_secondary)?);
+        let stale_reader: Arc<dyn CanonicalReader> = Arc::new(
+            zinder_wallet_query::RocksDbCanonicalReader::new(stale_secondary)?,
+        );
         let epoch1 = stale_reader.chain_epoch();
 
         let target_root = FinalNoteCommitmentRoot::from_bytes([0xAB; 32]);

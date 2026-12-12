@@ -22,15 +22,15 @@ use zinder_proto::v1::wallet::{
     self, MempoolEventsRequest, MempoolSnapshotRequest, mempool_event_envelope,
     wallet_query_client::WalletQueryClient,
 };
-use zinder_query::{
-    AdmittedIngestControl, RocksDbCanonicalReader, RocksDbWalletReader, WalletEndpointMetadata,
-    WalletQueryGrpcAdapter, WalletServingPairSlot, WalletServingQuery, WalletServingReadPair,
-};
 use zinder_runtime::{ComposedReadiness, Readiness};
 use zinder_source::{MempoolSourceEntry, decode::decode_transaction};
 use zinder_store::{EventStreamStartPosition, RocksDbCanonicalStore, event_stream_start_message};
 use zinder_testkit::{
     MockMempoolSource, MockMempoolSourceControl, Nu8RegtestChain, WalletServingStoreFixture,
+};
+use zinder_wallet_query::{
+    AdmittedIngestControl, RocksDbCanonicalReader, RocksDbWalletReader, WalletEndpointMetadata,
+    WalletQueryGrpcAdapter, WalletServingPairSlot, WalletServingQuery, WalletServingReadPair,
 };
 
 use super::canonical_follow::{
@@ -307,7 +307,7 @@ where
     F: FnOnce(WalletQueryClient<tonic::transport::Channel>, MockMempoolSourceControl) -> Fut + Send,
     Fut: Future<Output = TestOutcome<()>> + Send,
 {
-    let (node_source, activations, store, temporary) = follower_fixture_at_its_node_tip()
+    let (block_source, activations, store, temporary) = follower_fixture_at_its_node_tip()
         .await
         .map_err(|err| eyre!("{err}"))?;
     let canonical_path = temporary.path().join("canonical");
@@ -325,7 +325,7 @@ where
         Arc::new(RocksDbWalletReader::new(wallet_reader)),
     )?));
     Box::pin(run_wallet_grpc_stack(
-        &node_source,
+        &block_source,
         &activations,
         reopened,
         slot,
@@ -348,7 +348,7 @@ fn open_ready_canonical(
 }
 
 async fn run_wallet_grpc_stack<F, Fut>(
-    node_source: &RecordingParseableSource,
+    block_source: &RecordingParseableSource,
     activations: &Arc<NetworkUpgradeActivations>,
     store: RocksDbCanonicalStore,
     slot: WalletServingPairSlot,
@@ -363,7 +363,7 @@ where
     let cancel = CancellationToken::new();
     let readiness = ComposedReadiness::new(Readiness::default(), &[]);
     let follower =
-        follower_with_default_request_timeout(node_source, activations, &readiness, &cancel);
+        follower_with_default_request_timeout(block_source, activations, &readiness, &cancel);
     let (writer, commands) = canonical_control_channel();
     let owner = LiveMempoolOwner::default();
     let (mempool_source, feed) = MockMempoolSource::streaming();
@@ -372,7 +372,7 @@ where
         network,
         writer.clone(),
         owner.clone(),
-        Arc::new(node_source.clone()),
+        Arc::new(block_source.clone()),
         readiness.clone(),
     );
     let ingest_listener = TcpListener::bind("127.0.0.1:0").await?;

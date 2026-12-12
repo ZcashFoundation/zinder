@@ -26,7 +26,7 @@ use zinder_ingest::{
     CommitmentTreeSizes, PositionedCanonicalBlock, PreparedCanonicalBlock, RawBlobPolicy,
     position_canonical_block, prepare_canonical_block,
 };
-use zinder_segments::RawBlockTransactionSlice;
+use zinder_segment_format::RawBlockTransactionSlice;
 use zinder_source::{
     NodeSource, SourceBlock, SourceChainCursor, SourceChainSegmentLimits, SourceChainUpdate,
 };

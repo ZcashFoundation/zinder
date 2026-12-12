@@ -44,9 +44,9 @@ impl GrpcProxyProtocol {
         trusted_cidrs: Option<&str>,
         client_address: ClientAddressSource,
     ) -> Result<Self, ConfigError> {
-        if trusted_cidrs.is_some() && client_address.trust_proxy_client_address() {
+        if trusted_cidrs.is_some() && client_address.trust_client_address_header() {
             return Err(ConfigError::invalid(
-                "proxy_protocol_trusted_cidrs cannot be combined with trust_proxy_client_address",
+                "proxy_protocol_trusted_cidrs cannot be combined with trust_client_address_header",
             ));
         }
         TrustedNetworks::parse("proxy_protocol_trusted_cidrs", trusted_cidrs).map(Self)

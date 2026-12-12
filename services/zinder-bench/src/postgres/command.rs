@@ -1374,7 +1374,7 @@ mod tests {
 
         for (pointer, replacement) in [
             ("/report_format_version", serde_json::json!(1)),
-            ("/source/family", serde_json::json!("zebra-json-rpc")),
+            ("/source/family", serde_json::json!("json-rpc")),
             (
                 "/source/fixture_manifest_sha256",
                 serde_json::json!("44".repeat(32)),

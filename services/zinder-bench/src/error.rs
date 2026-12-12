@@ -154,7 +154,7 @@ pub enum BenchError {
         /// What failed.
         reason: String,
     },
-    /// A read through the canonical reader that `zinder-query` serves from
+    /// A read through the canonical reader that `zinder-wallet-query` serves from
     /// failed.
     #[error("canonical reader read failed: {reason}")]
     CanonicalRead {

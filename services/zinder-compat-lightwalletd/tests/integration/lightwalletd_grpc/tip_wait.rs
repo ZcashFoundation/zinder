@@ -34,18 +34,18 @@ use zinder_core::{
 };
 use zinder_proto::compat::lightwalletd::{self, compact_tx_streamer_server::CompactTxStreamer};
 use zinder_proto::wire::TransactionAbsence;
-use zinder_query::{
-    CanonicalReader as _, DEFAULT_TREE_STATE_REPLAY_WAIT,
-    DEFAULT_TREE_STATE_REPLAY_WAITERS_PER_SLOT, EpochPinRetention, ForwardedReadLimit,
-    OrderedBroadcaster, RocksDbCanonicalReader, RocksDbWalletReader, WalletServingPairSlot,
-    WalletServingPairUpdater, WalletServingQuery, WalletServingReadPair,
-};
 use zinder_source::{NodeAuth, ZebraJsonRpcSource};
 use zinder_store::RawBlobRetention;
 use zinder_testkit::{
     CanonicalBaseline, CanonicalWriterFixture, ChainFixture, FixtureTransactionRows,
     IngestControlFixture, RpcReply, WalletServingStoreFixture, method,
     sample_regtest_upgrade_activations,
+};
+use zinder_wallet_query::{
+    CanonicalReader as _, DEFAULT_TREE_STATE_REPLAY_WAIT,
+    DEFAULT_TREE_STATE_REPLAY_WAITERS_PER_SLOT, EpochPinRetention, ForwardedReadLimit,
+    OrderedBroadcaster, RocksDbCanonicalReader, RocksDbWalletReader, WalletServingPairSlot,
+    WalletServingPairUpdater, WalletServingQuery, WalletServingReadPair,
 };
 
 const LAGGING_TIP: u32 = 8;
@@ -227,7 +227,7 @@ impl Mode for LightWallet {
             node,
             DEFAULT_TREE_STATE_REPLAY_WAIT,
             DEFAULT_TREE_STATE_REPLAY_WAITERS_PER_SLOT,
-            zinder_query::ForwardedReadLimit::default(),
+            zinder_wallet_query::ForwardedReadLimit::default(),
         )
         .with_tip_wait(tip_wait))
     }
@@ -850,7 +850,7 @@ async fn recover_after_lean_publication(
     tokio::select! {
         replies = &mut lookups => return Err(eyre!("lookups completed before publication: {replies:?}")),
         seen = tokio::time::timeout(Duration::from_secs(2), async {
-            while !metrics.render().contains("zinder_compat_tip_waiters 2\n") {
+            while !metrics.render().contains("zinder_lightwalletd_tip_waiters 2\n") {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
         }) => seen?,
@@ -860,7 +860,7 @@ async fn recover_after_lean_publication(
     assert!(
         !metrics
             .render()
-            .contains("zinder_compat_get_transaction_epoch_miss_total")
+            .contains("zinder_lightwalletd_get_transaction_epoch_miss_total")
     );
     let status = |reply: Result<_, Status>| reply.err().ok_or_else(|| eyre!("expected a refusal"));
     Ok([status(wallet_reply)?, status(light_wallet_reply)?])

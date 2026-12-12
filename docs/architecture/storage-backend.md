@@ -40,7 +40,7 @@ changes its default.
 (`Canonical Schema v4`). Callers use domain operations; column family names and
 keys stay internal to `zinder-store`, while the pure sans-I/O segment codecs
 (`ZSHRNG02`, `ZSTSUP01`, `ZSBLKB01`), byte-interval planners, SHA-256
-authenticators, and portable `SegmentCatalog` live in `zinder-segments`.
+authenticators, and portable `SegmentCatalog` live in `zinder-segment-format`.
 
 Schema v4 separates compact hot indexes and unsealed recent blocks (in RocksDB)
 from immutable settled block payloads stored in external aligned segment files
@@ -142,7 +142,7 @@ construction and following.
 
 Pure sans-I/O segment codecs, `ByteRange` interval planners, page-level
 SHA-256 authenticators, and the portable `SegmentCatalog` reside in
-`zinder-segments` (with `zstd` gated behind a host feature so `ZSHRNG02`,
+`zinder-segment-format` (with `zstd` gated behind a host feature so `ZSHRNG02`,
 `ZSBLKB01`, `SegmentCatalog`, and `ZSTSUP01` index planning compile on
 `wasm32-unknown-unknown` without C dependencies or `fs-verity`). `zinder-store`
 owns the RocksDB `settled_segment_index`, file descriptor management, `pread`
@@ -486,7 +486,7 @@ by catching up. A secondary:
 
 ### How readers pin a consistent view
 
-`zinder-query` and `zinder-compat-lightwalletd` in wallet mode each keep
+`zinder-wallet-query` and `zinder-lightwalletd` in wallet mode each keep
 canonical and wallet secondaries in pairs. To publish a new pair, the reader
 catches both up, then checks that they share the network and reorg window,
 that the wallet was built from this canonical store, and that both have reached
@@ -494,7 +494,7 @@ the same canonical chain event. Only then do new requests switch to the pair. A
 request keeps the pair it started on until it finishes.
 
 A reader tries to publish every `storage.secondary_catchup_interval_ms`.
-`zinder-compat-lightwalletd`, in both serving modes, also tries as soon as its
+`zinder-lightwalletd`, in both serving modes, also tries as soon as its
 `IngestControl.VisibleChainEvents` subscription receives a newer chain event,
 and the interval remains its fallback. The event only starts the catch-up; the
 same checks admit the new view
@@ -534,8 +534,8 @@ publishing the transition.
 
 ## Read interfaces
 
-`zinder-query` and `zinder-compat-lightwalletd` read stored data only through
-two asynchronous interfaces in `zinder-query`: `CanonicalReader` for canonical
+`zinder-wallet-query` and `zinder-lightwalletd` read stored data only through
+two asynchronous interfaces in `zinder-wallet-query`: `CanonicalReader` for canonical
 data and `WalletProjectionReader` for the wallet projection. Each reader holds
 one admitted fence and never moves it. Its accessors return what it admitted,
 such as the network, the network-upgrade schedule, the event fence, the chain
@@ -586,7 +586,7 @@ rebuild ends, even when its request is cancelled.
 A read that returns no value fails with `StorageReadError`. `QueryError`
 converts each variant without changing the public outcome. A storage failure
 becomes `QueryError::CanonicalStore` or `QueryError::WalletStore`, after the
-interface that failed, so the `error_class` of the `zinder_query_request_*`
+interface that failed, so the `error_class` of the `zinder_wallet_query_request_*`
 metrics stays `canonical_store` or `wallet_store`:
 
 | `StorageReadError` | Meaning | Reason on the wire |
@@ -599,7 +599,7 @@ metrics stays `canonical_store` or `wallet_store`:
 | `ReadTaskFailed` | The task running the read panicked or was shut down | `BLOCKING_TASK_FAILED` |
 | `Unavailable` | Storage failed to answer | `STORAGE_UNAVAILABLE` |
 
-A conformance suite in `services/zinder-query/tests/integration/read_conformance/`
+A conformance suite in `services/zinder-wallet-query/tests/integration/read_conformance/`
 defines how every implementation answers, including bounded pages, range
 ends, proven absence, a reader that keeps its fence while the writer moves,
 and reorg replacement. It is written only against the interfaces and a

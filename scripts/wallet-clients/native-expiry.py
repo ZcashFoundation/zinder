@@ -30,7 +30,7 @@ def require(condition, message):
 
 
 def query_service_name(ready):
-    return 'zinder-serve' if 'serve' in ready.get('health', {}) else 'zinder-query'
+    return 'zinder-serve' if 'serve' in ready.get('health', {}) else 'zinder-wallet-query'
 
 
 def owned_query_container_id(compose_fn, project, ready):
@@ -46,7 +46,7 @@ def native_counts(ops_url):
             if not line.startswith(b'zinder_wallet_rpc_requests_total{'):
                 continue
             labels = dict(re.findall(r'(\w+)="([^"]*)"', line.decode()))
-            if labels.get('surface') == 'wallet_query':
+            if labels.get('surface') == 'wallet-query':
                 counts[labels['method'], labels['grpc_code'], labels['error_class']] += int(float(line.rsplit(None, 1)[1]))
     return counts
 

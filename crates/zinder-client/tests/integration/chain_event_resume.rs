@@ -9,13 +9,13 @@ use zinder_client::{
     ChainEventEnvelope, ChainEventStream, ChainEventStreamFamily, ChainIndex, EventStreamStart,
     Network, RemoteChainIndex, RemoteOpenOptions, TransactionId,
 };
-use zinder_query::{
-    AdmittedIngestControl, RocksDbCanonicalReader, RocksDbWalletReader, WalletEndpointMetadata,
-    WalletQueryGrpcAdapter, WalletServingPairSlot, WalletServingQuery, WalletServingReadPair,
-};
 use zinder_testkit::{
     CanonicalBaseline, CanonicalWriterFixture, ChainFixture, FixtureTransactionRows,
     IngestControlFixture, WalletServingStoreFixture, sample_regtest_upgrade_activations,
+};
+use zinder_wallet_query::{
+    AdmittedIngestControl, RocksDbCanonicalReader, RocksDbWalletReader, WalletEndpointMetadata,
+    WalletQueryGrpcAdapter, WalletServingPairSlot, WalletServingQuery, WalletServingReadPair,
 };
 
 use super::remote_chain_index::spawn_wallet_query;

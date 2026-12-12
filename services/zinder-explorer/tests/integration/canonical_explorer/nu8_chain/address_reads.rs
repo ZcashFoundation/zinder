@@ -14,12 +14,12 @@ use zinder_proto::v1::wallet::{
     transparent_unspent_outputs_chunk, wallet_query_client::WalletQueryClient,
 };
 use zinder_proto::wire::transparent_unspent_output_from_message;
-use zinder_query::{
-    RocksDbCanonicalReader, RocksDbWalletReader, WalletServingPairSlot, WalletServingReadPair,
-};
 use zinder_runtime::{AuthenticatedChannel, connect_zinder_grpc};
 use zinder_source::{TransparentReceiver, parse_transparent_receiver};
 use zinder_testkit::{Nu8AddressAnswer, Nu8ChainState, Nu8RegtestChain};
+use zinder_wallet_query::{
+    RocksDbCanonicalReader, RocksDbWalletReader, WalletServingPairSlot, WalletServingReadPair,
+};
 
 use super::{Network, lookup, publish_nu8_chain, serve_wallet_slot_with_traffic_readiness};
 

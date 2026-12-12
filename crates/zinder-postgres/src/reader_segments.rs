@@ -15,15 +15,14 @@ use zinder_core::{
     TransactionLocation,
 };
 use zinder_proto::compat::lightwalletd::{CompactBlock, EncodedBlock};
-use zinder_segment_store::{SegmentBlobKey, SegmentBlobStore};
-use zinder_segments::raw_block::RAW_HEADER_LEN;
-use zinder_segments::shielded::SHIELDED_HEADER_LEN;
-use zinder_segments::shielded::wire_projection::is_passthrough_shielded_block_wire;
-use zinder_segments::supplement::{
+use zinder_segment_format::raw_block::RAW_HEADER_LEN;
+use zinder_segment_format::shielded::SHIELDED_HEADER_LEN;
+use zinder_segment_format::shielded::wire_projection::is_passthrough_shielded_block_wire;
+use zinder_segment_format::supplement::{
     SUPPLEMENT_HEADER_LEN, SpliceChunkRowsParams, SpliceScratch, finish_encoded_frame,
     splice_chunk_rows_ordered, transparent_supplement_from_compact,
 };
-use zinder_segments::{
+use zinder_segment_format::{
     ByteRange, IndexPageIntegrity, RawBlockRowIndexSlice, RawBlockSegmentHeader,
     RawBlockSegmentIdentity, RawBlockTxTableSlice, SettledRawBlockSegmentIndex,
     SettledShieldedSegmentIndex, SettledSupplementSegmentIndex, ShieldedFetchedSlab,
@@ -33,6 +32,7 @@ use zinder_segments::{
     project_shielded_block_wire, reconstruct_canonical_block_facts,
     reconstruct_compact_block_artifact,
 };
+use zinder_segment_store::{SegmentBlobKey, SegmentBlobStore};
 use zinder_store::{
     ArtifactFamily, CompactBlockSpliceSelection, EncodedCompactBlockLink,
     EncodedCompactBlockOutput, EncodedCompactBlockPayload, EncodedCompactBlockRange,
@@ -178,8 +178,9 @@ impl<V> ResidentIndex<V> {
 impl ResidentIndex<SettledShieldedSegmentIndex> {
     fn verified_for_plan(
         &self,
-        plan: &zinder_segments::ShieldedRangePlan,
-    ) -> Result<Option<zinder_segments::VerifiedShieldedIndexSlice<'_>>, PostgresStoreError> {
+        plan: &zinder_segment_format::ShieldedRangePlan,
+    ) -> Result<Option<zinder_segment_format::VerifiedShieldedIndexSlice<'_>>, PostgresStoreError>
+    {
         plan.needed_index_byte_range()
             .map(|range| {
                 let bytes = self.slice(range, ArtifactFamily::CompactBlock)?;
@@ -354,7 +355,7 @@ impl SegmentIndexCache {
                     decoded.set_frame_check_timer(Arc::new(SettledShieldedFrameCheckMetrics::new(
                         SettledSegmentIntegrity::ResidentPages,
                     )));
-                    Ok::<_, zinder_segments::SettledShieldedSegmentError>(ResidentIndex {
+                    Ok::<_, zinder_segment_format::SettledShieldedSegmentError>(ResidentIndex {
                         decoded_bytes: decoded.compact_rows_heap_bytes(),
                         decoded,
                         raw: idx_bytes,
@@ -410,7 +411,7 @@ impl SegmentIndexCache {
                         total_len,
                         IndexPageIntegrity::ExternallyAuthenticated,
                     )?;
-                    Ok::<_, zinder_segments::SettledSupplementSegmentError>(ResidentIndex {
+                    Ok::<_, zinder_segment_format::SettledSupplementSegmentError>(ResidentIndex {
                         decoded_bytes: decoded.decoded_tables_heap_bytes(),
                         decoded,
                         raw: idx_bytes,
@@ -478,7 +479,7 @@ impl SegmentIndexCache {
                         &identity,
                         pin.byte_len,
                     )?;
-                    Ok::<_, zinder_segments::SettledRawBlockSegmentError>(ResidentIndex {
+                    Ok::<_, zinder_segment_format::SettledRawBlockSegmentError>(ResidentIndex {
                         decoded_bytes: decoded.decoded_tables_heap_bytes(),
                         decoded,
                         raw: idx_bytes,
@@ -883,7 +884,7 @@ pub(crate) async fn read_settled_commitments(
     let ranges: Vec<_> = plan
         .steps()
         .iter()
-        .filter_map(zinder_segments::ShieldedReadStep::slab_byte_range)
+        .filter_map(zinder_segment_format::ShieldedReadStep::slab_byte_range)
         .collect();
     let runs = fetch_coalesced_ranges(
         (target.cache, target.blob_store),
@@ -909,12 +910,12 @@ pub(crate) async fn read_settled_commitments(
 
 fn decode_shielded_payloads(
     index: &ResidentIndex<SettledShieldedSegmentIndex>,
-    plan: &zinder_segments::ShieldedRangePlan,
+    plan: &zinder_segment_format::ShieldedRangePlan,
     runs: &CoalescedRuns,
 ) -> Result<Vec<Bytes>, PostgresStoreError> {
     let sh_verified = index.verified_for_plan(plan)?;
 
-    let mut acc = zinder_segments::shielded::index::ShieldedBlocksAccumulator::with_capacity(
+    let mut acc = zinder_segment_format::shielded::index::ShieldedBlocksAccumulator::with_capacity(
         plan.block_count(),
     );
     let mut scratch = ShieldedReadScratch::default();
@@ -981,12 +982,12 @@ pub(crate) async fn read_settled_compact_blocks_section(
     let sh_ranges: Vec<_> = sh_plan
         .steps()
         .iter()
-        .filter_map(zinder_segments::ShieldedReadStep::slab_byte_range)
+        .filter_map(zinder_segment_format::ShieldedReadStep::slab_byte_range)
         .collect();
     let sup_ranges: Vec<_> = sup_plan
         .chunks()
         .iter()
-        .map(zinder_segments::SupplementChunkReadStep::compressed_range)
+        .map(zinder_segment_format::SupplementChunkReadStep::compressed_range)
         .collect();
     let (sh_runs, sup_runs) = tokio::try_join!(
         fetch_coalesced_ranges(
@@ -1027,10 +1028,10 @@ pub(crate) async fn read_settled_compact_blocks_section(
 
 struct CompactBlockDecodeInputs {
     sh_idx: Arc<ResidentIndex<SettledShieldedSegmentIndex>>,
-    sh_plan: zinder_segments::ShieldedRangePlan,
+    sh_plan: zinder_segment_format::ShieldedRangePlan,
     sh_runs: CoalescedRuns,
     sup_idx: Arc<ResidentIndex<SettledSupplementSegmentIndex>>,
-    sup_plan: zinder_segments::SupplementRangePlan,
+    sup_plan: zinder_segment_format::SupplementRangePlan,
     sup_runs: CoalescedRuns,
 }
 
@@ -1130,7 +1131,7 @@ pub(crate) struct PlannedEncodedSection<'a> {
     request: EncodedCompactBlockRangeRequest,
     splice_selection: CompactBlockSpliceSelection,
     sh_idx: Arc<ResidentIndex<SettledShieldedSegmentIndex>>,
-    bounded: zinder_segments::BoundedShieldedRangePlan,
+    bounded: zinder_segment_format::BoundedShieldedRangePlan,
 }
 
 impl<'a> PlannedEncodedSection<'a> {
@@ -1285,7 +1286,7 @@ async fn read_settled_encoded_section_with_splice(
 
 async fn prepare_splice_context(
     target: SegmentReadTarget<'_>,
-    bounded: &zinder_segments::BoundedShieldedRangePlan,
+    bounded: &zinder_segment_format::BoundedShieldedRangePlan,
     want_supplement: bool,
     splice_selection: CompactBlockSpliceSelection,
     enforce_wire_fee_limit: bool,
@@ -1330,7 +1331,7 @@ async fn prepare_splice_context(
     let sup_ranges: Vec<_> = splice_plan
         .chunks()
         .iter()
-        .filter_map(zinder_segments::SupplementSpliceChunkStep::compressed_range)
+        .filter_map(zinder_segment_format::SupplementSpliceChunkStep::compressed_range)
         .collect();
     let sup_runs = fetch_coalesced_ranges(
         (target.cache, target.blob_store),
@@ -1345,13 +1346,13 @@ async fn prepare_splice_context(
 
 async fn fetch_shielded_bounded_runs(
     target: SegmentReadTarget<'_>,
-    bounded: &zinder_segments::BoundedShieldedRangePlan,
+    bounded: &zinder_segment_format::BoundedShieldedRangePlan,
 ) -> Result<CoalescedRuns, PostgresStoreError> {
     let sh_ranges: Vec<_> = bounded
         .plan
         .steps()
         .iter()
-        .filter_map(zinder_segments::ShieldedReadStep::slab_byte_range)
+        .filter_map(zinder_segment_format::ShieldedReadStep::slab_byte_range)
         .collect();
     fetch_coalesced_ranges(
         (target.cache, target.blob_store),
@@ -1366,7 +1367,7 @@ async fn fetch_shielded_bounded_runs(
 fn resolve_bounded_edge_links(
     target: SegmentReadTarget<'_>,
     sh_idx: &ResidentIndex<SettledShieldedSegmentIndex>,
-    bounded: &zinder_segments::BoundedShieldedRangePlan,
+    bounded: &zinder_segment_format::BoundedShieldedRangePlan,
 ) -> Result<(EncodedCompactBlockLink, EncodedCompactBlockLink), PostgresStoreError> {
     let low_hash = resolve_hash_in_segment(target, sh_idx, bounded.lowest_height)?;
     let high_hash = resolve_hash_in_segment(target, sh_idx, bounded.highest_height)?;
@@ -1417,14 +1418,14 @@ fn resolve_hash_in_segment(
 
 type SpliceContext = (
     Arc<ResidentIndex<SettledSupplementSegmentIndex>>,
-    zinder_segments::SupplementSplicePlan,
+    zinder_segment_format::SupplementSplicePlan,
     CoalescedRuns,
     CompactBlockSpliceSelection,
 );
 
 struct BoundedBlocksDecodeInputs {
     sh_idx: Arc<ResidentIndex<SettledShieldedSegmentIndex>>,
-    bounded: zinder_segments::BoundedShieldedRangePlan,
+    bounded: zinder_segment_format::BoundedShieldedRangePlan,
     sh_runs: CoalescedRuns,
     selection: ShieldedProjectionSelection,
     order: HeightOrder,
@@ -1462,14 +1463,14 @@ fn decode_shielded_bounded_blocks(
         inputs.order
     };
     let mut scratch = ShieldedReadScratch::default();
-    let mut acc = zinder_segments::shielded::index::ShieldedBlocksAccumulator::with_capacity(
+    let mut acc = zinder_segment_format::shielded::index::ShieldedBlocksAccumulator::with_capacity(
         inputs.bounded.kept_blocks,
     );
-    let steps: Box<dyn Iterator<Item = &zinder_segments::ShieldedReadStep>> = match effective_order
-    {
-        HeightOrder::Ascending => Box::new(inputs.bounded.plan.steps().iter()),
-        HeightOrder::Descending => Box::new(inputs.bounded.plan.steps().iter().rev()),
-    };
+    let steps: Box<dyn Iterator<Item = &zinder_segment_format::ShieldedReadStep>> =
+        match effective_order {
+            HeightOrder::Ascending => Box::new(inputs.bounded.plan.steps().iter()),
+            HeightOrder::Descending => Box::new(inputs.bounded.plan.steps().iter().rev()),
+        };
     for step in steps {
         let (slab, backing_bytes) = inputs.sh_runs.shared_slab(step.slab_byte_range())?;
         inputs
@@ -1511,7 +1512,7 @@ fn splice_transparent_bounded_blocks(
     let header = sup_idx.header();
     let mut out = Vec::with_capacity(kept_blocks);
     let mut splice_scratch = SpliceScratch::default();
-    let chunk_steps: Box<dyn Iterator<Item = &zinder_segments::SupplementSpliceChunkStep>> =
+    let chunk_steps: Box<dyn Iterator<Item = &zinder_segment_format::SupplementSpliceChunkStep>> =
         match order {
             HeightOrder::Ascending => Box::new(splice_plan.chunks().iter()),
             HeightOrder::Descending => Box::new(splice_plan.chunks().iter().rev()),
@@ -1530,7 +1531,7 @@ fn splice_transparent_bounded_blocks(
             })
             .transpose()?;
         let mut emit =
-            |block: EncodedBlock| -> Result<(), zinder_segments::SettledSupplementSegmentError> {
+            |block: EncodedBlock| -> Result<(), zinder_segment_format::SettledSupplementSegmentError> {
                 out.push(block);
                 Ok(())
             };
@@ -1576,7 +1577,7 @@ pub(crate) async fn read_settled_replay_facts_section(
     let sup_ranges: Vec<_> = sup_plan
         .chunks()
         .iter()
-        .map(zinder_segments::SupplementChunkReadStep::compressed_range)
+        .map(zinder_segment_format::SupplementChunkReadStep::compressed_range)
         .collect();
     let sup_runs = fetch_coalesced_ranges(
         (target.cache, target.blob_store),
@@ -1935,7 +1936,7 @@ pub(crate) fn encode_live_compact_block(
                         "projected compact block frame missing length prefix",
                     )
                 })?;
-            return zinder_segments::splice_compact_block_wire(
+            return zinder_segment_format::splice_compact_block_wire(
                 unframed,
                 &transparent,
                 CompactBlockSpliceSelection::RANGE_WITH_TRANSPARENT,
@@ -1957,7 +1958,7 @@ fn frame_or_splice_unframed_proto(
     if include_transparent {
         let transparent = transparent_supplement_from_compact(cb);
         if !transparent.is_empty() {
-            return zinder_segments::splice_compact_block_wire(
+            return zinder_segment_format::splice_compact_block_wire(
                 unframed_proto,
                 &transparent,
                 CompactBlockSpliceSelection::RANGE_WITH_TRANSPARENT,
@@ -1993,10 +1994,10 @@ mod tests {
     };
     use zinder_proto::compat::lightwalletd::EncodedBlock;
     use zinder_proto::wire::decode_projected_block_nullifiers;
+    use zinder_segment_format::shielded::encode_default_shielded_block_with_options;
+    use zinder_segment_format::supplement::transparent_supplement_from_compact;
+    use zinder_segment_format::{ShieldedProjectionSelection, splice_compact_block_wire};
     use zinder_segment_store::FsSegmentBlobStore;
-    use zinder_segments::shielded::encode_default_shielded_block_with_options;
-    use zinder_segments::supplement::transparent_supplement_from_compact;
-    use zinder_segments::{ShieldedProjectionSelection, splice_compact_block_wire};
     use zinder_store::{
         CompactBlockSpliceSelection, EncodedCompactBlockOutput, EncodedCompactBlockPayload,
         EncodedCompactBlockRangeRequest, HeightOrder, RawBlobRetention,

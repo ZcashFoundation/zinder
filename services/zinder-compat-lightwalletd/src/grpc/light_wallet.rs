@@ -31,13 +31,6 @@ use zinder_core::{
     wire::{decode_internal_transaction_id, encode_internal_transaction_id},
 };
 use zinder_proto::{compat::lightwalletd, status_for_reason, v1::ops::ErrorReason};
-use zinder_query::{
-    ArtifactKey, CanonicalReader, FORWARDED_HISTORY_DEADLINE, ForwardedReadKind,
-    ForwardedReadLimit, ForwardedReadRefused, ForwardedResponseKind, ForwardedResponsePermit,
-    ForwardedTransactionError, LightWalletNodeQuery, MAX_TRANSPARENT_ADDRESS_BALANCE_ADDRESSES,
-    MinedTransactionDigest, QueryError, ServedCanonicalReader, StorageReadError, SubtreeRoots,
-    VerifiedNodeTarget, read_on_blocking_thread, status_from_query_error,
-};
 use zinder_runtime::RetryPushback;
 use zinder_source::{
     SourceError, SourceTransparentUnspentOutput, SourceTransparentUtxoPage,
@@ -45,6 +38,13 @@ use zinder_source::{
     ZebraJsonRpcSource,
 };
 use zinder_store::{ArtifactFamily, BlockHashLookup};
+use zinder_wallet_query::{
+    ArtifactKey, CanonicalReader, FORWARDED_HISTORY_DEADLINE, ForwardedReadKind,
+    ForwardedReadLimit, ForwardedReadRefused, ForwardedResponseKind, ForwardedResponsePermit,
+    ForwardedTransactionError, LightWalletNodeQuery, MAX_TRANSPARENT_ADDRESS_BALANCE_ADDRESSES,
+    MinedTransactionDigest, QueryError, ServedCanonicalReader, StorageReadError, SubtreeRoots,
+    VerifiedNodeTarget, read_on_blocking_thread, status_from_query_error,
+};
 
 use super::{
     AddressUtxoResponseBudget, CanonicalTransactionMiss, CanonicalTransactionRead, CompatBackend,
@@ -162,7 +162,7 @@ impl LightwalletdGrpcAdapter<NodeBackedLightWallet> {
     #[must_use]
     pub fn spawn_node_readiness_probe(
         &self,
-        readiness: zinder_query::WalletServingReadiness,
+        readiness: zinder_wallet_query::WalletServingReadiness,
         interval: Duration,
         cancel: tokio_util::sync::CancellationToken,
     ) -> tokio::task::JoinHandle<()> {
@@ -981,7 +981,7 @@ impl NodeAddressHistory {
             async move {
                 let _permit = permit;
                 tracing::trace!(
-                    target: "zinder::compat_lightwalletd",
+                    target: "zinder::lightwalletd",
                     "queued forwarded address history evidence"
                 );
                 history_transaction_evidence(&reader, served, &ids).await
@@ -1432,7 +1432,7 @@ mod tests {
     fn a_utxo_body_at_the_row_cap_stays_within_its_documented_bytes()
     -> Result<(), Box<dyn std::error::Error>> {
         use prost::Message as _;
-        use zinder_query::MAX_FORWARDED_UTXO_RESPONSE_BYTES;
+        use zinder_wallet_query::MAX_FORWARDED_UTXO_RESPONSE_BYTES;
 
         let rows = u32_to_usize(crate::DEFAULT_MAX_LIGHTWALLETD_ADDRESS_UTXOS.get());
         let address = zebra_chain::transparent::Address::from_pub_key_hash(

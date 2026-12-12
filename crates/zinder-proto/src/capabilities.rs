@@ -575,7 +575,7 @@ pub const INGEST_WRITER_PHASE_V1: &str = "ingest.writer.phase_v1";
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum CapabilitySurface {
-    /// Served by `zinder-query` on `WalletQuery`.
+    /// Served by `zinder-wallet-query` on `WalletQuery`.
     Wallet,
     /// Served by `zinder-explorer` on `ExplorerQuery`.
     Explorer,

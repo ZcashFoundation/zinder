@@ -2225,7 +2225,7 @@ pub(super) async fn follower_fixture_at_its_node_tip() -> Result<
 }
 
 /// A follower that bounds each node request by the default
-/// `node.request_timeout_secs`.
+/// `node.request_timeout_seconds`.
 pub(super) fn follower_with_default_request_timeout<'a>(
     source: &'a RecordingParseableSource,
     activations: &Arc<NetworkUpgradeActivations>,

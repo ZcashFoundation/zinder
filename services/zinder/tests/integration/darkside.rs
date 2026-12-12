@@ -939,10 +939,11 @@ async fn darkside_bounds_listener_lifetime_and_refuses_implicit_remote_access() 
         .await?;
     assert!(!refused.status.success());
     assert!(String::from_utf8(refused.stderr)?.contains("--allow-non-loopback"));
-    let zero = command().args(["--timeout-secs", "0"]).output().await?;
+    let zero = command().args(["--timeout-seconds", "0"]).output().await?;
     assert!(!zero.status.success());
 
-    let mut process = TestProcess::start(&["--timeout-secs", "2", "--reject-broadcasts"]).await?;
+    let mut process =
+        TestProcess::start(&["--timeout-seconds", "2", "--reject-broadcasts"]).await?;
     let (mut control, mut wallet) = process.clients().await?;
     control.reset(metadata(100)).await?;
     stage_blocks(&mut control, 100, 1, 1).await?;

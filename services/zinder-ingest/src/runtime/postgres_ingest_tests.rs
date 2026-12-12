@@ -1921,7 +1921,7 @@ fn postgres_ingest_fixture(
     let schema = format!("zpg_ingest_{}_{label}", std::process::id());
     let url = std::env::var("ZINDER_TEST_POSTGRES_DATABASE_URL")?;
     let env = [
-        ("ZINDER_DEPLOYMENT__PROFILE", "light-wallet".to_owned()),
+        ("ZINDER_DEPLOYMENT__PRESET", "light-wallet".to_owned()),
         ("ZINDER_NETWORK__NAME", "zcash-regtest".to_owned()),
         ("ZINDER_NODE__JSON_RPC_ADDR", server.url()),
         ("ZINDER_STORAGE__ENGINE", "postgres".to_owned()),

@@ -13,11 +13,11 @@ use tokio::sync::watch;
 use tonic::Status;
 use zinder_core::{ChainEpoch, CompactBlockArtifact, NetworkUpgradeActivations};
 use zinder_proto::compat::lightwalletd::EncodedBlock;
-use zinder_query::{
+use zinder_store::{ArtifactFamily, CompactBlockSpliceSelection, EncodedCompactBlockRangeRequest};
+use zinder_wallet_query::{
     ArtifactKey, CanonicalReader, EncodedCompactBlockLookup, IntoArcServedReader, QueryError,
     ServedCanonicalReader, StorageReadError, read_on_blocking_thread, status_from_query_error,
 };
-use zinder_store::{ArtifactFamily, CompactBlockSpliceSelection, EncodedCompactBlockRangeRequest};
 
 use crate::block_methods::{
     ChunkRead, ChunkReadFailure, ChunkReadOutcome, ChunkView, CompactBlockReads,
@@ -511,8 +511,8 @@ pub(crate) fn light_wallet_adapter_for_test(
     Ok(crate::LightwalletdGrpcAdapter::for_light_wallet(
         slot,
         node,
-        zinder_query::DEFAULT_TREE_STATE_REPLAY_WAIT,
-        zinder_query::DEFAULT_TREE_STATE_REPLAY_WAITERS_PER_SLOT,
-        zinder_query::ForwardedReadLimit::default(),
+        zinder_wallet_query::DEFAULT_TREE_STATE_REPLAY_WAIT,
+        zinder_wallet_query::DEFAULT_TREE_STATE_REPLAY_WAITERS_PER_SLOT,
+        zinder_wallet_query::ForwardedReadLimit::default(),
     ))
 }

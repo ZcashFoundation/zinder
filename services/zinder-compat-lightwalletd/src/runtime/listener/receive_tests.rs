@@ -20,13 +20,13 @@ use zinder_core::Network;
 use zinder_proto::compat::lightwalletd::{
     self, compact_tx_streamer_server::CompactTxStreamerServer,
 };
-use zinder_query::RocksDbCanonicalReader;
 use zinder_runtime::{
     ClientAddressSource, CorsOrigins, GrpcRangeAdmission, GrpcReceiveLimitLayer, GrpcReceiveLimits,
     MAX_UNCAPPED_ENUM_LIST_ELEMENTS, RangeAdmissionPolicy, RepeatedFieldGuard,
     WalletRpcMetricsLayer, grpc_web_transport_layer,
 };
 use zinder_testkit::{ChainFixture, WalletServingStoreFixture, sample_regtest_upgrade_activations};
+use zinder_wallet_query::RocksDbCanonicalReader;
 
 use crate::{
     COMPACT_TX_STREAMER_FIELD_LIMITS, CanonicalReaderSlot, LightwalletdGrpcAdapter,
@@ -334,7 +334,7 @@ async fn browser_range_refusals_preserve_status_pushback_and_rpc_counts() -> Res
         (
             WalletRpcMetricsLayer::WalletQuery,
             "/zinder.v1.wallet.WalletQuery/CompactBlocksInRange",
-            "wallet_query",
+            "wallet-query",
             "CompactBlocksInRange",
             "BLOCK_RANGE_ADMISSION_REFUSED",
         ),
@@ -353,7 +353,7 @@ async fn browser_range_refusals_preserve_status_pushback_and_rpc_counts() -> Res
                         ..GrpcRangeAdmission::default()
                     }
                     .resolve(
-                        "compat",
+                        "lightwalletd",
                         ClientAddressSource::Connection,
                         None,
                     )?,
@@ -383,7 +383,7 @@ async fn browser_range_refusals_preserve_status_pushback_and_rpc_counts() -> Res
             let exposition = handle.render();
             for sample in [
                 format!(
-                    r#"zinder_grpc_block_range_admission_refusals_total{{surface="{surface_label}",reason="client_quota"}} 1"#
+                    r#"zinder_wallet_rpc_block_range_admission_refusals_total{{surface="{surface_label}",reason="client_quota"}} 1"#
                 ),
                 format!(
                     r#"zinder_wallet_rpc_requests_total{{surface="{surface_label}",method="{method}",grpc_code="unavailable",error_class="{error_class}"}} 1"#
@@ -431,7 +431,7 @@ fn assert_range_refusal_details(
 #[tokio::test]
 async fn wallet_rpc_in_wallet_mode_counts_one_lightwalletd_range_across_query_reads() -> Result<()>
 {
-    use zinder_query::{
+    use zinder_wallet_query::{
         RocksDbWalletReader, WalletServingPairSlot, WalletServingQuery, WalletServingReadPair,
     };
 

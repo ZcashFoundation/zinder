@@ -19,8 +19,8 @@ use zinder_proto::v1::{
     },
     wallet,
 };
-use zinder_query::{CanonicalReader, RocksDbLockedCanonicalReader, StorageReadError};
 use zinder_store::{CanonicalStoreError, RocksDbCanonicalSecondary};
+use zinder_wallet_query::{CanonicalReader, RocksDbLockedCanonicalReader, StorageReadError};
 
 use super::error::ExplorerError;
 use super::post_quantum_parts::{

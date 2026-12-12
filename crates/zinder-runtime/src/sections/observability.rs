@@ -17,7 +17,7 @@ pub struct ObservabilityConfig {
     )]
     pub(crate) otlp_endpoint: Option<Uri>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) sampling_rate: Option<f64>,
+    pub(crate) trace_sampling_rate: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) wallet_rpc_log_sampling_rate: Option<f64>,
 }
@@ -30,7 +30,7 @@ impl std::fmt::Debug for ObservabilityConfig {
                 "otlp_endpoint",
                 &self.otlp_endpoint.as_ref().map(|_| "[REDACTED]"),
             )
-            .field("sampling_rate", &self.sampling_rate)
+            .field("trace_sampling_rate", &self.trace_sampling_rate)
             .field(
                 "wallet_rpc_log_sampling_rate",
                 &self.wallet_rpc_log_sampling_rate,
@@ -44,7 +44,7 @@ impl ObservabilityConfig {
     #[must_use]
     pub const fn is_empty(&self) -> bool {
         self.otlp_endpoint.is_none()
-            && self.sampling_rate.is_none()
+            && self.trace_sampling_rate.is_none()
             && self.wallet_rpc_log_sampling_rate.is_none()
     }
 
@@ -69,7 +69,7 @@ fn redact_endpoint<S: Serializer>(_: &Option<Uri>, serializer: S) -> Result<S::O
 #[serde(default, deny_unknown_fields)]
 struct ObservabilitySection {
     otlp_endpoint: Toggle<String>,
-    sampling_rate: Option<f64>,
+    trace_sampling_rate: Option<f64>,
     wallet_rpc_log_sampling_rate: Option<f64>,
 }
 
@@ -82,10 +82,10 @@ impl TryFrom<ObservabilitySection> for ObservabilityConfig {
             Toggle::Enabled(endpoint) => Some(parse_collector_endpoint(endpoint.trim())?),
         };
         if section
-            .sampling_rate
+            .trace_sampling_rate
             .is_some_and(|rate| !(0.0..=1.0).contains(&rate))
         {
-            return Err("observability.sampling_rate must be between 0 and 1");
+            return Err("observability.trace_sampling_rate must be between 0 and 1");
         }
         if section
             .wallet_rpc_log_sampling_rate
@@ -93,12 +93,12 @@ impl TryFrom<ObservabilitySection> for ObservabilityConfig {
         {
             return Err("observability.wallet_rpc_log_sampling_rate must be between 0 and 1");
         }
-        let sampling_rate = section
-            .sampling_rate
+        let trace_sampling_rate = section
+            .trace_sampling_rate
             .or_else(|| otlp_endpoint.as_ref().map(|_| DEFAULT_SAMPLING_RATE));
         Ok(Self {
             otlp_endpoint,
-            sampling_rate,
+            trace_sampling_rate,
             wallet_rpc_log_sampling_rate: section.wallet_rpc_log_sampling_rate,
         })
     }

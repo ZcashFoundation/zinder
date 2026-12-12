@@ -26,14 +26,14 @@ use zinder_proto::compat::lightwalletd::{
     self, CompactBlock, PoolType, compact_tx_streamer_client::CompactTxStreamerClient,
     compact_tx_streamer_server::SERVICE_NAME,
 };
-use zinder_query::{
-    RocksDbCanonicalReader, RocksDbWalletReader, WalletServingPairSlot, WalletServingQuery,
-    WalletServingReadPair,
-};
 use zinder_store::RawBlobRetention;
 use zinder_testkit::{
     CanonicalBaseline, CanonicalWriterFixture, ChainFixture, FixtureBlock, FixtureTransactionRows,
     WalletServingStoreFixture, sample_regtest_upgrade_activations,
+};
+use zinder_wallet_query::{
+    RocksDbCanonicalReader, RocksDbWalletReader, WalletServingPairSlot, WalletServingQuery,
+    WalletServingReadPair,
 };
 
 use super::{

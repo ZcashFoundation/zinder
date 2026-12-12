@@ -13,7 +13,7 @@ use thiserror::Error;
 use zinder_core::BlockHeight;
 pub use zinder_runtime::IngestCoverage;
 use zinder_runtime::{
-    ConfigError, ConfigLoader, DEFAULT_ALLOW_PUBLIC_BIND, DeploymentProfile, DeploymentSection,
+    ConfigError, ConfigLoader, DEFAULT_ALLOW_PUBLIC_BIND, DeploymentPreset, DeploymentSection,
     IngestConstructionSection, IngestControlSection, IngestFollowSection, IngestMempoolSection,
     IngestPhaseClassificationSection, IngestRunOverridesSection, IngestSection,
     IngestTreeStateDensificationSection, IngestTreeStateVerificationSection, NetworkSection,
@@ -35,15 +35,15 @@ use zinder_source::{
 use zinder_store::TreeStateCheckpointSelection;
 
 use crate::{
-    CanonicalConstructionSettings, CanonicalFollowSettings, CanonicalPipelineLimits,
-    CanonicalRunOverrides, DEFAULT_RECONCILIATION_BATCH_TARGET_RAW_TRANSACTION_BYTES,
+    BlockSourceKind, CanonicalConstructionSettings, CanonicalFollowSettings,
+    CanonicalPipelineLimits, CanonicalRunOverrides,
+    DEFAULT_RECONCILIATION_BATCH_TARGET_RAW_TRANSACTION_BYTES,
     DEFAULT_TIP_FOLLOW_LAG_THRESHOLD_BLOCKS, DEFAULT_TREE_STATE_COMMITMENT_BUDGET, IngestError,
-    IngestRuntimeConfig, MempoolIngestSettings, NodeSourceKind, PhaseClassificationConfig,
-    RawBlobPolicy, TreeStateDensificationConfig, TreeStateVerificationConfig,
-    container_memory_budget_bytes,
+    IngestRuntimeConfig, MempoolIngestSettings, PhaseClassificationConfig, RawBlobPolicy,
+    TreeStateDensificationConfig, TreeStateVerificationConfig, container_memory_budget_bytes,
 };
 
-use super::cli::parse::{parse_node_source, parse_poll_interval_ms, parse_reorg_window_blocks};
+use super::cli::parse::{parse_block_source, parse_poll_interval_ms, parse_reorg_window_blocks};
 
 const DEFAULT_REORG_WINDOW_BLOCKS: u32 = zinder_store::DEFAULT_REORG_WINDOW_BLOCKS;
 
@@ -54,7 +54,7 @@ const DEFAULT_RAW_BLOB_POLICY: RawBlobPolicy = RawBlobPolicy::None;
 /// run (no subcommand and the `probe` subcommand both consume this).
 #[derive(Debug)]
 pub struct IngestCommandConfig {
-    profile: Option<DeploymentProfile>,
+    preset: Option<DeploymentPreset>,
     /// Configured `storage.data_dir`, when set.
     pub storage_data_dir: Option<PathBuf>,
     /// Configured `storage.full_blocks` override, when set.
@@ -98,30 +98,30 @@ pub struct IngestCommandConfig {
 pub struct IngestConfigOverrides {
     /// Override for `network.name`.
     pub network: Option<String>,
-    /// Override for `ingest.source`.
-    pub node_source: Option<String>,
+    /// Override for `ingest.block_source`.
+    pub block_source: Option<String>,
     /// Override for `node.json_rpc_addr`.
     pub json_rpc_addr: Option<String>,
     /// Override for `node.auth.method`.
     pub node_auth_method: Option<String>,
     /// Override for `node.auth.username`.
     pub node_auth_username: Option<String>,
-    /// Override for `node.auth.path`.
-    pub node_auth_path: Option<PathBuf>,
+    /// Override for `node.auth.cookie_path`.
+    pub node_auth_cookie_path: Option<PathBuf>,
     /// Override for `storage.path`.
     pub storage_path: Option<PathBuf>,
-    /// Override for `node.request_timeout_secs`.
-    pub request_timeout_secs: Option<u64>,
+    /// Override for `node.request_timeout_seconds`.
+    pub request_timeout_seconds: Option<u64>,
     /// Override for `node.max_response_bytes`.
     pub max_response_bytes: Option<u64>,
     /// Override for `ingest.reorg_window_blocks`.
     pub reorg_window_blocks: Option<u32>,
     /// Override for `ingest.phase_classification.catchup_threshold_blocks`.
     pub catchup_threshold_blocks: Option<u32>,
-    /// Override for `ingest.construction.source_segment_max_blocks`.
-    pub source_segment_max_blocks: Option<u32>,
-    /// Override for `ingest.construction.source_segment_target_response_bytes`.
-    pub source_segment_target_response_bytes: Option<u64>,
+    /// Override for `ingest.construction.source_batch_max_blocks`.
+    pub source_batch_max_blocks: Option<u32>,
+    /// Override for `ingest.construction.source_batch_target_response_bytes`.
+    pub source_batch_target_response_bytes: Option<u64>,
     /// Override for `ingest.construction.source_fetch_max_in_flight_requests`.
     pub source_fetch_max_in_flight_requests: Option<u32>,
     /// Override for `ingest.construction.source_fetch_max_in_flight_bytes`.
@@ -217,13 +217,16 @@ fn load_ingest_config_from_loader(
         .with_ops_section(RuntimeService::Ingest)?
         .with_security_section()?
         .with_override_if("network.name", overrides.network)?
-        .with_override_if("ingest.source", overrides.node_source)?
+        .with_override_if("ingest.block_source", overrides.block_source)?
         .with_override_if("node.json_rpc_addr", overrides.json_rpc_addr)?
         .with_override_if("node.auth.method", overrides.node_auth_method)?
         .with_override_if("node.auth.username", overrides.node_auth_username)?
-        .with_override_path_if("node.auth.path", overrides.node_auth_path)?
+        .with_override_path_if("node.auth.cookie_path", overrides.node_auth_cookie_path)?
         .with_override_path_if("storage.path", overrides.storage_path)?
-        .with_override_if("node.request_timeout_secs", overrides.request_timeout_secs)?
+        .with_override_if(
+            "node.request_timeout_seconds",
+            overrides.request_timeout_seconds,
+        )?
         .with_override_if("node.max_response_bytes", overrides.max_response_bytes)?
         .with_override_if("ingest.reorg_window_blocks", overrides.reorg_window_blocks)?
         .with_override_if(
@@ -231,12 +234,12 @@ fn load_ingest_config_from_loader(
             overrides.catchup_threshold_blocks,
         )?
         .with_override_if(
-            "ingest.construction.source_segment_max_blocks",
-            overrides.source_segment_max_blocks,
+            "ingest.construction.source_batch_max_blocks",
+            overrides.source_batch_max_blocks,
         )?
         .with_override_if(
-            "ingest.construction.source_segment_target_response_bytes",
-            overrides.source_segment_target_response_bytes,
+            "ingest.construction.source_batch_target_response_bytes",
+            overrides.source_batch_target_response_bytes,
         )?
         .with_override_if(
             "ingest.construction.source_fetch_max_in_flight_requests",
@@ -308,7 +311,7 @@ pub fn redacted_ingest_config_toml(
         TreeStateCheckpointSelection::EveryBlock | _ => (TreeStateSelectionName::EveryBlock, None),
     };
     let toml_config = ZinderConfig {
-        deployment: DeploymentSection::from_resolved(config.profile),
+        deployment: DeploymentSection::from_resolved(config.preset),
         network: NetworkSection::from_network(runtime_config.node.network),
         ops: OpsSection::from_resolved(config.ops_listen_addr),
         observability: config.observability.clone(),
@@ -321,7 +324,7 @@ pub fn redacted_ingest_config_toml(
                 .then(|| runtime_config.storage_path.clone()),
             full_blocks: config.storage_full_blocks,
             raw_blob_policy: config
-                .profile
+                .preset
                 .is_none()
                 .then_some(runtime_config.raw_blob_policy.to_retention()),
             canonical: if runtime_config.storage_engine == StorageEngine::Rocksdb {
@@ -353,7 +356,7 @@ pub fn redacted_ingest_config_toml(
             ..StorageSection::default()
         },
         ingest: IngestSection {
-            source: Some(node_source_name(runtime_config.node_source).to_owned()),
+            block_source: Some(block_source_name(runtime_config.block_source).to_owned()),
             reorg_window_blocks: Some(runtime_config.reorg_window_blocks),
             phase_classification: IngestPhaseClassificationSection {
                 catchup_threshold_blocks: Some(
@@ -361,18 +364,18 @@ pub fn redacted_ingest_config_toml(
                 ),
             },
             construction: IngestConstructionSection {
-                source_segment_max_blocks: Some(
+                source_batch_max_blocks: Some(
                     runtime_config
                         .construction
                         .pipeline_limits
-                        .source_segment_max_blocks
+                        .source_batch_max_blocks
                         .get(),
                 ),
-                source_segment_target_response_bytes: Some(
+                source_batch_target_response_bytes: Some(
                     runtime_config
                         .construction
                         .pipeline_limits
-                        .source_segment_target_response_bytes
+                        .source_batch_target_response_bytes
                         .get(),
                 ),
                 source_fetch_max_in_flight_requests: Some(
@@ -447,7 +450,7 @@ pub fn redacted_ingest_config_toml(
                     .run_overrides
                     .checkpoint_height
                     .map(BlockHeight::value),
-                coverage: config.profile.is_none().then_some(config.coverage),
+                coverage: config.preset.is_none().then_some(config.coverage),
             },
             tree_state_densification: if runtime_config.storage_engine == StorageEngine::Postgres {
                 IngestTreeStateDensificationSection::default()
@@ -486,10 +489,10 @@ pub fn redacted_ingest_config_toml(
     Ok(rendered)
 }
 
-const fn node_source_name(node_source: NodeSourceKind) -> &'static str {
-    match node_source {
-        NodeSourceKind::ZebraJsonRpc => "zebra-json-rpc",
-        NodeSourceKind::ZebraIndexerGrpc => "zebra-indexer-grpc",
+const fn block_source_name(block_source: BlockSourceKind) -> &'static str {
+    match block_source {
+        BlockSourceKind::JsonRpc => "json-rpc",
+        BlockSourceKind::IndexerGrpc => "indexer-grpc",
     }
 }
 
@@ -561,32 +564,32 @@ fn detected_logical_core_count() -> Option<NonZeroU32> {
         .and_then(|cpus| NonZeroU32::new(u32::try_from(cpus.get()).unwrap_or(u32::MAX)))
 }
 
-fn validate_node_source_targets(
-    node_source: NodeSourceKind,
+fn validate_block_source_targets(
+    block_source: BlockSourceKind,
     primary: &NodeTarget,
     fallbacks: &[NodeTarget],
 ) -> Result<(), ConfigError> {
-    validate_node_source_target(node_source, "node", primary)?;
+    validate_block_source_target(block_source, "node", primary)?;
     for (index, fallback) in fallbacks.iter().enumerate() {
         let section = format!("node_fallbacks.{}", index + 1);
-        validate_node_source_target(node_source, &section, fallback)?;
+        validate_block_source_target(block_source, &section, fallback)?;
     }
     Ok(())
 }
 
-fn validate_node_source_target(
-    node_source: NodeSourceKind,
+fn validate_block_source_target(
+    block_source: BlockSourceKind,
     section: &str,
     target: &NodeTarget,
 ) -> Result<(), ConfigError> {
-    match node_source {
-        NodeSourceKind::ZebraJsonRpc => Ok(()),
-        NodeSourceKind::ZebraIndexerGrpc => {
+    match block_source {
+        BlockSourceKind::JsonRpc => Ok(()),
+        BlockSourceKind::IndexerGrpc => {
             if ZebraIndexerSourceTarget::from_node_target(target).is_some() {
                 Ok(())
             } else {
                 Err(ConfigError::invalid(format!(
-                    "ingest.source = \"zebra-indexer-grpc\" requires {section}.indexer_grpc_addr"
+                    "ingest.block_source = \"indexer-grpc\" requires {section}.indexer_grpc_addr"
                 )))
             }
         }
@@ -603,13 +606,13 @@ pub fn resolve_ingest_config_from_raw(
     mut config: ZinderConfig,
 ) -> Result<IngestCommandConfig, IngestConfigError> {
     let storage_engine = config.storage.engine.unwrap_or_default();
-    apply_deployment_profile(&mut config)?;
+    apply_deployment_preset(&mut config)?;
     if storage_engine == StorageEngine::Postgres
-        && let Some(profile @ DeploymentProfile::Wallet) = config.deployment.profile
+        && let Some(preset @ DeploymentPreset::Wallet) = config.deployment.preset
     {
         return Err(ConfigError::invalid(format!(
-            "storage.engine = \"postgres\" does not support deployment.profile = \"{}\"; select `light-wallet` or `explorer`",
-            profile.as_str(),
+            "storage.engine = \"postgres\" does not support deployment.preset = \"{}\"; select `light-wallet` or `explorer`",
+            preset.as_str(),
         ))
         .into());
     }
@@ -622,7 +625,7 @@ pub fn resolve_ingest_config_from_raw(
     let coverage = config.ingest.run_overrides.coverage.unwrap_or_default();
     let tree_state_densification = resolve_densification_for_storage(
         storage_engine,
-        config.deployment.profile,
+        config.deployment.preset,
         coverage,
         config.ingest.tree_state_densification,
     )?;
@@ -640,13 +643,13 @@ pub fn resolve_ingest_config_from_raw(
         resolved_pipeline_limits =
             resolved_pipeline_limits.with_checkpoint_hashing(detected_logical_cores);
     }
-    let node_source_text = config
+    let block_source_text = config
         .ingest
-        .source
+        .block_source
         .clone()
-        .unwrap_or_else(|| node_source_name(NodeSourceKind::ZebraJsonRpc).to_owned());
-    let node_source = parse_node_source(&node_source_text)?;
-    validate_node_source_targets(node_source, &node_target, &node_fallbacks)?;
+        .unwrap_or_else(|| block_source_name(BlockSourceKind::JsonRpc).to_owned());
+    let block_source = parse_block_source(&block_source_text)?;
+    validate_block_source_targets(block_source, &node_target, &node_fallbacks)?;
     let configured_raw_blob_policy = config.storage.raw_blob_policy.map(RawBlobPolicy::from);
     let storage_data_dir = validate_optional_data_dir(config.storage.data_dir)?;
     let storage_full_blocks = config.storage.full_blocks;
@@ -699,11 +702,11 @@ pub fn resolve_ingest_config_from_raw(
         "ingest.mempool.reconciliation_batch_target_raw_transaction_bytes",
     )?;
 
-    let source_segment_max_blocks = optional_nonzero_u32_config(
-        config.ingest.construction.source_segment_max_blocks,
-        "ingest.construction.source_segment_max_blocks",
+    let source_batch_max_blocks = optional_nonzero_u32_config(
+        config.ingest.construction.source_batch_max_blocks,
+        "ingest.construction.source_batch_max_blocks",
     )?
-    .unwrap_or(resolved_pipeline_limits.source_segment_max_blocks);
+    .unwrap_or(resolved_pipeline_limits.source_batch_max_blocks);
     let block_prepare_concurrency = optional_nonzero_u32_config(
         config.ingest.construction.block_prepare_concurrency,
         "ingest.construction.block_prepare_concurrency",
@@ -717,16 +720,16 @@ pub fn resolve_ingest_config_from_raw(
         "ingest.construction.block_prepare_memory_watermark_bytes",
     )?
     .unwrap_or(resolved_pipeline_limits.block_prepare_memory_watermark_bytes);
-    let source_segment_target_response_bytes = optional_nonzero_u64_config(
+    let source_batch_target_response_bytes = optional_nonzero_u64_config(
         config
             .ingest
             .construction
-            .source_segment_target_response_bytes,
-        "ingest.construction.source_segment_target_response_bytes",
+            .source_batch_target_response_bytes,
+        "ingest.construction.source_batch_target_response_bytes",
     )?
     .unwrap_or_else(|| {
         resolved_pipeline_limits
-            .source_segment_target_response_bytes
+            .source_batch_target_response_bytes
             .min(smallest_node_response_bytes)
     });
     let source_fetch_max_in_flight_requests = optional_nonzero_u32_config(
@@ -749,8 +752,8 @@ pub fn resolve_ingest_config_from_raw(
     .unwrap_or(resolved_pipeline_limits.tree_hashing_workers);
     let pipeline_limits = CanonicalPipelineLimits {
         max_response_bytes: largest_node_response_bytes,
-        source_segment_target_response_bytes,
-        source_segment_max_blocks,
+        source_batch_target_response_bytes,
+        source_batch_max_blocks,
         source_fetch_max_in_flight_requests,
         source_fetch_max_in_flight_bytes,
         block_prepare_concurrency,
@@ -788,7 +791,7 @@ pub fn resolve_ingest_config_from_raw(
     })?;
 
     let raw_blob_policy = resolve_raw_blob_policy(
-        config.deployment.profile,
+        config.deployment.preset,
         storage_full_blocks,
         configured_raw_blob_policy,
     )?;
@@ -879,7 +882,7 @@ pub fn resolve_ingest_config_from_raw(
     let runtime_config = IngestRuntimeConfig {
         node: node_target,
         node_fallbacks,
-        node_source,
+        block_source,
         storage_path,
         canonical_rocksdb_budget,
         storage_engine,
@@ -907,7 +910,7 @@ pub fn resolve_ingest_config_from_raw(
     };
 
     Ok(IngestCommandConfig {
-        profile: config.deployment.profile,
+        preset: config.deployment.preset,
         storage_data_dir,
         storage_full_blocks,
         storage_postgres,
@@ -950,7 +953,7 @@ fn resolve_tree_state_verification(
 impl IngestCommandConfig {
     pub(super) fn construction_checkpoint_selection(&self) -> Option<TreeStateCheckpointSelection> {
         if self.runtime_config.storage_engine == StorageEngine::Postgres
-            && self.profile == Some(DeploymentProfile::LightWallet)
+            && self.preset == Some(DeploymentPreset::LightWallet)
         {
             Some(TreeStateCheckpointSelection::EveryBlock)
         } else {
@@ -961,7 +964,7 @@ impl IngestCommandConfig {
 
 fn resolve_densification_for_storage(
     storage_engine: StorageEngine,
-    profile: Option<DeploymentProfile>,
+    preset: Option<DeploymentPreset>,
     coverage: IngestCoverage,
     mut section: IngestTreeStateDensificationSection,
 ) -> Result<TreeStateDensificationConfig, ConfigError> {
@@ -977,7 +980,7 @@ fn resolve_densification_for_storage(
         }
         section.enabled = Some(false);
     } else if coverage == IngestCoverage::WalletServing
-        && profile != Some(DeploymentProfile::Explorer)
+        && preset != Some(DeploymentPreset::Explorer)
     {
         section.during_construction.get_or_insert(true);
     }
@@ -1042,11 +1045,11 @@ fn guard_ingest_control_bearer_token(
     Ok(())
 }
 
-fn apply_deployment_profile(config: &mut ZinderConfig) -> Result<(), ConfigError> {
-    let Some(profile) = config.deployment.profile else {
+fn apply_deployment_preset(config: &mut ZinderConfig) -> Result<(), ConfigError> {
+    let Some(preset) = config.deployment.preset else {
         return Ok(());
     };
-    let retention = profile
+    let retention = preset
         .resolve_raw_blob_retention(config.storage.full_blocks, config.storage.raw_blob_policy)
         .map_err(|error| {
             let message = error.to_string();
@@ -1063,8 +1066,8 @@ fn apply_deployment_profile(config: &mut ZinderConfig) -> Result<(), ConfigError
         .is_some_and(|coverage| coverage != IngestCoverage::WalletServing);
     if conflicting_coverage {
         return Err(ConfigError::invalid(format!(
-            "deployment.profile = \"{}\" requires wallet-serving coverage. To select this profile, remove conflicting ingest.run_overrides.coverage",
-            profile.as_str(),
+            "deployment.preset = \"{}\" requires wallet-serving coverage. To select this preset, remove conflicting ingest.run_overrides.coverage",
+            preset.as_str(),
         )));
     }
     config.ingest.run_overrides.coverage = Some(IngestCoverage::WalletServing);
@@ -1073,11 +1076,11 @@ fn apply_deployment_profile(config: &mut ZinderConfig) -> Result<(), ConfigError
 }
 
 fn resolve_raw_blob_policy(
-    profile: Option<DeploymentProfile>,
+    preset: Option<DeploymentPreset>,
     full_blocks: Option<bool>,
     configured_policy: Option<RawBlobPolicy>,
 ) -> Result<RawBlobPolicy, ConfigError> {
-    if profile.is_some() {
+    if preset.is_some() {
         return Ok(configured_policy.unwrap_or(DEFAULT_RAW_BLOB_POLICY));
     }
     let resolved_retention = resolve_manual_raw_blob_retention(
@@ -1251,20 +1254,22 @@ mod tests {
     }
 
     #[test]
-    fn parse_node_source_accepts_zebra_json_rpc_and_zebra_indexer_grpc() {
+    fn parse_block_source_accepts_only_json_rpc_and_indexer_grpc() {
         assert_eq!(
-            parse_node_source("zebra-json-rpc").ok(),
-            Some(NodeSourceKind::ZebraJsonRpc)
+            parse_block_source("json-rpc").ok(),
+            Some(BlockSourceKind::JsonRpc)
         );
         assert_eq!(
-            parse_node_source("zebra-indexer-grpc").ok(),
-            Some(NodeSourceKind::ZebraIndexerGrpc)
+            parse_block_source("indexer-grpc").ok(),
+            Some(BlockSourceKind::IndexerGrpc)
         );
-        assert!(parse_node_source("unsupported-source").is_err());
+        for retired in ["unsupported-source", "zebra-json-rpc", "zebra-indexer-grpc"] {
+            assert!(parse_block_source(retired).is_err());
+        }
     }
 
     #[test]
-    fn validate_node_source_targets_requires_indexer_grpc_addr_on_primary_and_fallbacks()
+    fn validate_block_source_targets_requires_indexer_grpc_addr_on_primary_and_fallbacks()
     -> Result<(), Box<dyn std::error::Error>> {
         let rpc_only_section: NodeSection =
             toml::from_str("json_rpc_addr = \"http://127.0.0.1:8232\"")?;
@@ -1278,12 +1283,11 @@ mod tests {
             NodeTarget::resolve(zinder_core::Network::ZcashRegtest, with_indexer_section)?;
 
         assert!(
-            validate_node_source_targets(NodeSourceKind::ZebraJsonRpc, &rpc_only_target, &[])
-                .is_ok()
+            validate_block_source_targets(BlockSourceKind::JsonRpc, &rpc_only_target, &[]).is_ok()
         );
 
         let missing_primary =
-            validate_node_source_targets(NodeSourceKind::ZebraIndexerGrpc, &rpc_only_target, &[])
+            validate_block_source_targets(BlockSourceKind::IndexerGrpc, &rpc_only_target, &[])
                 .err()
                 .map_or_default(|error| error.to_string());
         assert!(
@@ -1291,8 +1295,8 @@ mod tests {
             "{missing_primary}"
         );
 
-        let missing_fallback = validate_node_source_targets(
-            NodeSourceKind::ZebraIndexerGrpc,
+        let missing_fallback = validate_block_source_targets(
+            BlockSourceKind::IndexerGrpc,
             &with_indexer_target,
             &[rpc_only_target],
         )
@@ -1304,8 +1308,8 @@ mod tests {
         );
 
         assert!(
-            validate_node_source_targets(
-                NodeSourceKind::ZebraIndexerGrpc,
+            validate_block_source_targets(
+                BlockSourceKind::IndexerGrpc,
                 &with_indexer_target,
                 std::slice::from_ref(&with_indexer_target),
             )
@@ -1315,7 +1319,7 @@ mod tests {
     }
 
     #[test]
-    fn validate_node_source_targets_rejects_invalid_indexer_tls_combination()
+    fn validate_block_source_targets_rejects_invalid_indexer_tls_combination()
     -> Result<(), Box<dyn std::error::Error>> {
         let invalid_tls_section: NodeSection = toml::from_str(
             "json_rpc_addr = \"http://127.0.0.1:8232\"\n\
@@ -1363,7 +1367,7 @@ mod tests {
             ),
             (
                 "ZINDER_STORAGE__SEGMENT_STORE__BUCKET".to_owned(),
-                "zinder-segments".to_owned(),
+                "zinder-segment-format".to_owned(),
             ),
             (
                 "ZINDER_STORAGE__SEGMENT_STORE__ACCESS_KEY_ID".to_owned(),
@@ -1380,7 +1384,7 @@ mod tests {
     fn postgres_storage_resolves_light_wallet_redacts_secrets_and_rejects_unsupported()
     -> Result<(), Box<dyn std::error::Error>> {
         let env = postgres_ingest_env().into_iter().chain([(
-            "ZINDER_DEPLOYMENT__PROFILE".to_owned(),
+            "ZINDER_DEPLOYMENT__PRESET".to_owned(),
             "light-wallet".to_owned(),
         )]);
         let loaded = load_ingest_config_with_env(None, IngestConfigOverrides::default(), env)?;
@@ -1421,11 +1425,11 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error>> {
         for (key, configured, expected) in [
             (
-                "ZINDER_DEPLOYMENT__PROFILE",
+                "ZINDER_DEPLOYMENT__PRESET",
                 "light-wallet",
                 Some(TreeStateCheckpointSelection::EveryBlock),
             ),
-            ("ZINDER_DEPLOYMENT__PROFILE", "explorer", None),
+            ("ZINDER_DEPLOYMENT__PRESET", "explorer", None),
             ("ZINDER_INGEST__RUN_OVERRIDES__COVERAGE", "explicit", None),
             (
                 "ZINDER_INGEST__RUN_OVERRIDES__COVERAGE",
@@ -1452,7 +1456,7 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error>> {
         let light_wallet = || {
             postgres_ingest_env().into_iter().chain([(
-                "ZINDER_DEPLOYMENT__PROFILE".to_owned(),
+                "ZINDER_DEPLOYMENT__PRESET".to_owned(),
                 "light-wallet".to_owned(),
             )])
         };
@@ -1491,9 +1495,9 @@ mod tests {
     }
 
     #[test]
-    fn postgres_storage_rejects_wallet_profile() {
+    fn postgres_storage_rejects_wallet_preset() {
         let wallet_env = [
-            ("ZINDER_DEPLOYMENT__PROFILE".to_owned(), "wallet".to_owned()),
+            ("ZINDER_DEPLOYMENT__PRESET".to_owned(), "wallet".to_owned()),
             (
                 "ZINDER_NETWORK__NAME".to_owned(),
                 "zcash-testnet".to_owned(),

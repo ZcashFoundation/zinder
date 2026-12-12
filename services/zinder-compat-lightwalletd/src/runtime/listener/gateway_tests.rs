@@ -30,16 +30,16 @@ use zinder_core::{
     MempoolObservation, Network, RawTransactionBytes, TransactionId, UnixTimestampMillis,
 };
 use zinder_proto::compat::lightwalletd;
-use zinder_query::{
-    RocksDbCanonicalReader, RocksDbWalletReader, WalletServingPairSlot, WalletServingQuery,
-    WalletServingReadPair,
-};
 use zinder_runtime::{
     ClientAddressSource, CorsOrigins, GrpcProxyProtocol, GrpcRangeAdmission, RangeAdmissionPolicy,
     Readiness, ReadinessState, RuntimeService, SupervisedRuntime,
 };
 use zinder_store::{CURRENT_ARTIFACT_SCHEMA_VERSION, MempoolEventEnvelope};
 use zinder_testkit::{ChainFixture, WalletServingStoreFixture, sample_regtest_upgrade_activations};
+use zinder_wallet_query::{
+    RocksDbCanonicalReader, RocksDbWalletReader, WalletServingPairSlot, WalletServingQuery,
+    WalletServingReadPair,
+};
 
 use super::{BrowserListener, SERVICE_NAME, serve_listener};
 use crate::{
@@ -71,7 +71,7 @@ fn gateway_admission(trusted_aggregator_cidrs: &str) -> Result<RangeAdmissionPol
         "max_streams_per_client = 4\nclient_key = \"connection\"\n\
          trusted_aggregator_cidrs = \"{trusted_aggregator_cidrs}\""
     ))?;
-    Ok(section.resolve("compat", ClientAddressSource::Connection, None)?)
+    Ok(section.resolve("lightwalletd", ClientAddressSource::Connection, None)?)
 }
 
 struct GatewayFixture {
@@ -103,7 +103,7 @@ impl GatewayFixture {
         let adapter = LightwalletdGrpcAdapter::new(query)
             .with_mempool_surface(Arc::new(PendingMempool::new()?))
             .with_tip_change_watcher(Arc::new(MinedBlocks(observed_tips)));
-        let runtime = SupervisedRuntime::new(RuntimeService::CompatLightwalletd);
+        let runtime = SupervisedRuntime::new(RuntimeService::Lightwalletd);
         let readiness = Readiness::new(ReadinessState::ready(Some(TIP)));
         let incoming = TcpListener::bind("127.0.0.1:0").await?;
         let address = incoming.local_addr()?;

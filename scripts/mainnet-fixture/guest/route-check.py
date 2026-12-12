@@ -229,8 +229,8 @@ def refusal(args, trusted_key):
         if wrong.read_bytes() == Path(trusted_key).read_bytes():
             raise ProbeError('generated the trusted key by chance')
         log = work / 'reader.log'
-        env = [f'ZINDER_COMPAT__SHIELDED_HISTORY__PUBLISHER_KEY={wrong}',
-               f'ZINDER_COMPAT__LISTEN_ADDR=127.0.0.1:{free_port()}', f'ZINDER_OPS__LISTEN_ADDR=127.0.0.1:{free_port()}',
+        env = [f'ZINDER_LIGHTWALLETD__SHIELDED_HISTORY__PUBLISHER_KEY={wrong}',
+               f'ZINDER_LIGHTWALLETD__LISTEN_ADDR=127.0.0.1:{free_port()}', f'ZINDER_OPS__LISTEN_ADDR=127.0.0.1:{free_port()}',
                f'ZINDER_STORAGE__SECONDARY_PATH={work}/canonical-secondary',
                f'ZINDER_WALLET__SECONDARY_PATH={work}/wallet-secondary']
         reader_cmd = ([args.refusal_binary, 'run', 'lightwalletd']

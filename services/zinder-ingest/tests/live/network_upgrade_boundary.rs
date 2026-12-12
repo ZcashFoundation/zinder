@@ -32,8 +32,8 @@ use eyre::{Result, eyre};
 use zinder_core::{
     BlockHeight, ConsensusBranchId, MinedTransaction, Network, NetworkUpgradeActivations, TxStatus,
 };
-use zinder_query::{TransactionStatus, WalletQueryApi, WalletServingQuery};
 use zinder_testkit::live::{init, require_live_for};
+use zinder_wallet_query::{TransactionStatus, WalletQueryApi, WalletServingQuery};
 
 use crate::common::{
     coinbase_transaction_id, fetch_live_network_upgrade_activations, fetch_live_tip_height,

@@ -1,18 +1,18 @@
 //! Shared per-RPC duration and outcome metric helpers.
 //!
-//! Every Zinder service that serves gRPC (`zinder-query`, `zinder-explorer`,
-//! `zinder-ingest`, `zinder-query`) emits the same metric shape
+//! Every Zinder service that serves gRPC (`zinder-wallet-query`, `zinder-explorer`,
+//! `zinder-ingest`, `zinder-wallet-query`) emits the same metric shape
 //! per request: a duration histogram and a total counter, each labelled with
 //! `operation`, `status` (`ok|error`), and `error_class`. The two metric
 //! names share a service-specific prefix (`zinder_explorer_request_*`,
-//! `zinder_query_request_*`, ...). Service binaries call
+//! `zinder_wallet_query_request_*`, ...). Service binaries call
 //! [`describe_rpc_metrics`] once at startup and [`record_rpc_request`] from
 //! every handler.
 //!
 //! The helper is service-agnostic: callers map their own error type to a
 //! short `error_class` label, since each plane has its own vocabulary
 //! (tonic [`Code`](tonic::Code) names for explorer-style proxy services,
-//! typed domain-error variants for `zinder-query`'s `WalletQueryApi` reads).
+//! typed domain-error variants for `zinder-wallet-query`'s `WalletQueryApi` reads).
 
 use std::time::Duration;
 
@@ -97,7 +97,7 @@ impl RpcMetricNames {
     /// Builds the metric pair for the named service.
     ///
     /// Pass the canonical prefix (for example `"zinder_explorer"` or
-    /// `"zinder_query"`); the helper appends `_request_duration_seconds`
+    /// `"zinder_wallet_query"`); the helper appends `_request_duration_seconds`
     /// and `_request_total` to produce the two metric names. The prefix is
     /// fixed at construction time so the metric registry deduplicates
     /// consistently.

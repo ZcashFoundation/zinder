@@ -76,20 +76,20 @@ impl From<crate::segment_verity::SegmentVerityError> for SettledSegmentsError {
     }
 }
 
-impl From<zinder_segments::SettledShieldedSegmentError> for SettledSegmentsError {
-    fn from(error: zinder_segments::SettledShieldedSegmentError) -> Self {
+impl From<zinder_segment_format::SettledShieldedSegmentError> for SettledSegmentsError {
+    fn from(error: zinder_segment_format::SettledShieldedSegmentError) -> Self {
         Self::Shielded(error.into())
     }
 }
 
-impl From<zinder_segments::SettledSupplementSegmentError> for SettledSegmentsError {
-    fn from(error: zinder_segments::SettledSupplementSegmentError) -> Self {
+impl From<zinder_segment_format::SettledSupplementSegmentError> for SettledSegmentsError {
+    fn from(error: zinder_segment_format::SettledSupplementSegmentError) -> Self {
         Self::Supplement(error.into())
     }
 }
 
-impl From<zinder_segments::SettledRawBlockSegmentError> for SettledSegmentsError {
-    fn from(error: zinder_segments::SettledRawBlockSegmentError) -> Self {
+impl From<zinder_segment_format::SettledRawBlockSegmentError> for SettledSegmentsError {
+    fn from(error: zinder_segment_format::SettledRawBlockSegmentError) -> Self {
         Self::RawBlock(error.into())
     }
 }

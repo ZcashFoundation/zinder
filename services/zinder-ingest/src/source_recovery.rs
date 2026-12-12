@@ -172,7 +172,7 @@ pub(crate) fn decide_recovery(
             }
         }
         IngestError::CanonicalStore(_)
-        | IngestError::UnknownNodeSource { .. }
+        | IngestError::UnknownBlockSource { .. }
         | IngestError::CanonicalBlockConstruction(_)
         | IngestError::BlockingTaskFailed { .. }
         | IngestError::SourceSegmentFetchTaskStopped { .. } => SourceRecoveryDecision::Exit,

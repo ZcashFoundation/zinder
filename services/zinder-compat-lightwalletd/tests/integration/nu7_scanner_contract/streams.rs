@@ -10,8 +10,8 @@ use zinder_core::{
 use zinder_proto::compat::lightwalletd::{
     self, PoolType, compact_tx_streamer_server::CompactTxStreamer as _,
 };
-use zinder_query::WalletQueryApi;
 use zinder_testkit::ChainFixture;
+use zinder_wallet_query::WalletQueryApi;
 
 use super::{
     fixture::{

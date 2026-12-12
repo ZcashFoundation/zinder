@@ -296,6 +296,7 @@ impl ConfigTree {
         for (env_key, raw) in entries {
             let original_name = format!("ZINDER_{env_key}");
             let (segments, config_key) = parse_env_segments(&env_key, &original_name)?;
+            reject_removed_key(&config_key, Some(&original_name))?;
             if let Some(prior_name) = seen_paths.get(&config_key)
                 && prior_name != &original_name
             {
@@ -334,6 +335,123 @@ fn toml_parse_reason(raw_toml: &str, error: &toml::de::Error) -> String {
     let line = before.matches('\n').count() + 1;
     let column = before[line_start..].chars().count() + 1;
     format!("{message} at line {line}, column {column}")
+}
+
+/// Check the original path before merging layers. A removed scalar can otherwise
+/// collide with a table, and Serde stops at the first unknown section.
+const REMOVED_KEYS: &[(&str, &str)] = &[
+    ("network", "network.name"),
+    ("deployment.profile", "deployment.preset"),
+    ("lightwalletd.serving", "deployment.preset"),
+    ("node.auth.path", "node.auth.cookie_path"),
+    ("node.request_timeout_secs", "node.request_timeout_seconds"),
+    (
+        "node.broadcast_timeout_secs",
+        "node.broadcast_timeout_seconds",
+    ),
+    (
+        "node.health.estimated_gap_floor_blocks",
+        "node.health.max_estimated_gap_blocks",
+    ),
+    ("ingest.source", "ingest.block_source"),
+    (
+        "ingest.construction.source_segment_max_blocks",
+        "ingest.construction.source_batch_max_blocks",
+    ),
+    (
+        "ingest.construction.source_segment_target_response_bytes",
+        "ingest.construction.source_batch_target_response_bytes",
+    ),
+    (
+        "observability.sampling_rate",
+        "observability.trace_sampling_rate",
+    ),
+    (
+        "lightwalletd.trust_proxy_client_address",
+        "lightwalletd.trust_client_address_header",
+    ),
+    (
+        "wallet_query.trust_proxy_client_address",
+        "wallet_query.trust_client_address_header",
+    ),
+    (
+        "explorer.trust_proxy_client_address",
+        "explorer.trust_client_address_header",
+    ),
+    (
+        "retention.chain_event_retention_hours",
+        "retention.chain_event_hours",
+    ),
+    (
+        "retention.chain_event_retention_check_interval_ms",
+        "retention.chain_event_check_interval_ms",
+    ),
+    (
+        "retention.mempool_mined_retention_minutes",
+        "retention.mempool_mined_minutes",
+    ),
+    (
+        "retention.mempool_invalidated_retention_hours",
+        "retention.mempool_invalidated_hours",
+    ),
+    (
+        "retention.mempool_event_retention_check_interval_ms",
+        "retention.mempool_event_check_interval_ms",
+    ),
+    (
+        "retention.mempool_event_retention_max_events_per_step",
+        "retention.mempool_event_max_events_per_step",
+    ),
+    (
+        "retention.mempool_event_retention_max_encoded_bytes_per_step",
+        "retention.mempool_event_max_encoded_bytes_per_step",
+    ),
+];
+
+fn replacement_key(path: &str) -> Option<String> {
+    if let Some((position, field)) = path
+        .strip_prefix("node_fallbacks.")
+        .and_then(|tail| tail.split_once('.'))
+    {
+        return replacement_key(&format!("node.{field}"))
+            .map(|new| new.replacen("node.", &format!("node_fallbacks.{position}."), 1));
+    }
+    for (old, new) in [("compat", "lightwalletd"), ("query", "wallet_query")] {
+        if path == old {
+            return Some(new.to_owned());
+        }
+        if let Some(field) = path
+            .strip_prefix(old)
+            .and_then(|tail| tail.strip_prefix('.'))
+        {
+            let renamed = format!("{new}.{field}");
+            return Some(replacement_key(&renamed).unwrap_or(renamed));
+        }
+    }
+    REMOVED_KEYS
+        .iter()
+        .find_map(|&(old, new)| (path == old).then(|| new.to_owned()))
+}
+
+fn reject_removed_key(path: &str, variable: Option<&str>) -> Result<(), ConfigError> {
+    let Some(new) = replacement_key(path) else {
+        return Ok(());
+    };
+    let env = format!("ZINDER_{}", new.replace('.', "__").to_ascii_uppercase());
+    if let Some(name) = variable {
+        return Err(ConfigError::RejectedEnvVar {
+            original_name: name.to_owned(),
+            rejected_key: path.to_owned(),
+            suggested_name: Some(env),
+            detail: Some(format!("Use `{new}` in TOML.").into_boxed_str()),
+        });
+    }
+    Err(ConfigError::Deserialize {
+        path: Some(path.to_owned()),
+        reason: format!(
+            "unknown field `{path}`, use `{new}` in TOML or `{env}` in the environment"
+        ),
+    })
 }
 
 fn parse_env_segments(
@@ -433,6 +551,10 @@ fn merge_toml_table(
         } else {
             format!("{prefix}.{key}")
         };
+        if !matches!(&toml_entry, toml::Value::Table(table) if !table.is_empty() || key == "network")
+        {
+            reject_removed_key(&entry_path, None)?;
+        }
         if let toml::Value::Table(subtable) = toml_entry {
             let nested = match target.get_mut(&key) {
                 Some(ConfigNode::Table(existing)) => existing,

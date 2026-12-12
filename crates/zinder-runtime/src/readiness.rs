@@ -569,7 +569,7 @@ impl ReadinessCause {
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct ReadinessDependency {
     /// Dependency the cause describes.
-    pub input: ReadinessInput,
+    pub dependency: ReadinessInput,
     /// Latest cause the dependency's owner published.
     ///
     /// The JSON key is `dependency_cause`, so a `/readyz` parser that takes
@@ -879,9 +879,9 @@ impl Readiness {
             version: server.service_version,
             git_commit: crate::BUILD_GIT_COMMIT,
             network: server.network_name,
-            cause: cause.metric_label(),
-            mode: None,
-            preset: None,
+            state: crate::OpsState::Role {
+                cause: cause.metric_label(),
+            },
             served_chain: crate::ServedChainStatus {
                 served_visible_tip_height: guard.served_tip_heights.map(|(visible, _)| visible),
                 served_settled_tip_height: guard.served_tip_heights.map(|(_, settled)| settled),
@@ -1805,7 +1805,7 @@ impl From<&ReadinessCause> for Option<ops_proto::ReadinessCauseDetail> {
 impl From<&ReadinessDependency> for ops_proto::ReadinessDependency {
     fn from(dependency: &ReadinessDependency) -> Self {
         Self {
-            input: dependency.input.wire_label().to_owned(),
+            input: dependency.dependency.wire_label().to_owned(),
             cause: ops_proto::ReadinessCause::from(&dependency.cause) as i32,
             detail: Option::<ops_proto::ReadinessCauseDetail>::from(&dependency.cause),
         }
@@ -2938,7 +2938,7 @@ mod tests {
         assert_eq!(
             rendered["degraded"],
             serde_json::json!([{
-                "input": "node_source",
+                "dependency": "node_source",
                 "dependency_cause": {"node_unavailable": {
                     "failure_class": "node_unreachable",
                     "last_reason": "connection refused",

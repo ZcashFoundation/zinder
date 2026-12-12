@@ -27,12 +27,12 @@ holds the settings. Add them to the runtime env file of the process that
 serves the compatibility listener: the `DEPLOY_ZINDER_ENV` file for Docker
 Compose, or the environment file of a native or Kubernetes deployment.
 
-1. Set `ZINDER_COMPAT__LISTEN_ADDR` to a private address that only the gateway
+1. Set `ZINDER_LIGHTWALLETD__LISTEN_ADDR` to a private address that only the gateway
    reaches. A private bind needs no `security.allow_public_bind`.
 
    In Compose, the `environment` block of `zinder-serve` in the base file
    sets the listener address and takes precedence over the env file, so leave
-   `ZINDER_COMPAT__LISTEN_ADDR` out of your env file. The base file publishes the
+   `ZINDER_LIGHTWALLETD__LISTEN_ADDR` out of your env file. The base file publishes the
    listener on host loopback only. Also publish port `9067` on the host's
    private address with an override file, which keeps the loopback port.
    `zinder-index` owns the ports, because `zinder-serve` shares its network
@@ -44,19 +44,19 @@ Compose, or the environment file of a native or Kubernetes deployment.
        ports:
          - "10.0.0.10:9067:9067" # the host's private address
    ```
-2. Set `ZINDER_COMPAT__RANGE_ADMISSION__TRUSTED_AGGREGATOR_CIDRS` to the
+2. Set `ZINDER_LIGHTWALLETD__RANGE_ADMISSION__TRUSTED_AGGREGATOR_CIDRS` to the
    gateway hosts' addresses, one `/32` or `/128` per host. Never include a
    proxy that also carries wallets directly. Every wallet behind that proxy
    would skip its own range quota.
-3. Leave `ZINDER_COMPAT__TLS__*` unset and keep
-   `ZINDER_COMPAT__TRUST_PROXY_CLIENT_ADDRESS=false`. Wallet TLS ends at the
+3. Leave `ZINDER_LIGHTWALLETD__TLS__*` unset and keep
+   `ZINDER_LIGHTWALLETD__TRUST_CLIENT_ADDRESS_HEADER=false`. Wallet TLS ends at the
    relay and the gateway, and the gateway sends no client address. Zinder
    refuses to start with the trusted-aggregator setting combined with either
    one.
 4. Recreate the services that read the changed files. In Compose, run
    `docker compose up -d` with the same `--env-file` and `-f` arguments,
    including the override file. `zinder config print` then shows
-   `trusted_aggregator_cidrs = "[REDACTED]"` under `[compat.range_admission]`.
+   `trusted_aggregator_cidrs = "[REDACTED]"` under `[lightwalletd.range_admission]`.
 
 ## Pool gateway connections only with the trusted-aggregator setting
 
@@ -67,7 +67,7 @@ with `--config` and a host file passed with `--host-config`, each with a
 call. With `lwd_connection_pool = true` in the host file, it sends every
 wallet's calls over a few pooled connections instead.
 
-Zinder allows each client connection `compat.range_admission.max_streams_per_client`
+Zinder allows each client connection `lightwalletd.range_admission.max_streams_per_client`
 open `GetBlockRange` and `GetBlockRangeNullifiers` calls, as
 [Wallet block-range admission](../reference/configuration.md#wallet-block-range-admission)
 describes. One restoring Slipstream wallet opens six through a gateway. A
@@ -76,7 +76,7 @@ together.
 
 The trusted-aggregator setting lifts that per-client limit for the gateway.
 Its range calls then count only against the process-wide stream limit,
-`compat.max_concurrent_block_range_streams`. The relay in front of the gateway
+`lightwalletd.max_concurrent_block_range_streams`. The relay in front of the gateway
 owns per-wallet limits. Do not set `lwd_connection_pool = true` unless the
 setting names the gateway, or `max_streams_per_client` covers every wallet one
 pooled connection carries.
@@ -87,7 +87,7 @@ pooled connection carries.
 backend's target: answer or refuse a unary call within 10 seconds, send each
 stream message within 20 seconds of the last, and end a stream within 80
 seconds. `zodl-ohttp` enforces those bounds by default, through
-`lwd_unary_timeout_secs`, `lwd_stream_idle_secs`, and `lwd_timeout_secs`.
+`lwd_unary_timeout_seconds`, `lwd_stream_idle_secs`, and `lwd_timeout_seconds`.
 Some methods have timers of their own there. `SendTransaction` keeps the
 80-second total, `GetMempoolStream` follows the gateway's long-poll settings,
 and transparent-address methods get 80 seconds for their first answer. Zinder
@@ -98,7 +98,7 @@ honors the `grpc-timeout` the gateway forwards from the wallet.
   describes. A call that runs out of that time, such as a stalled
   `GetTransaction` mempool lookup, returns `UNAVAILABLE` with retry pushback
   before the gateway's 10-second deadline.
-- The profile pins `ZINDER_COMPAT__FORWARDED_READ_WAIT_MS` at its 8,000 ms
+- The profile pins `ZINDER_LIGHTWALLETD__FORWARDED_READ_WAIT_MS` at its 8,000 ms
   default. A forwarded read that finds every node-call slot taken is refused
   with `UNAVAILABLE` inside the unary budget.
 - A block-range request sends its response headers within the 3-second tip
@@ -140,7 +140,7 @@ read_routes = [
 ]
 ```
 
-`Ping` is refused with `FAILED_PRECONDITION` unless `compat.ping_very_insecure`
+`Ping` is refused with `FAILED_PRECONDITION` unless `lightwalletd.ping_very_insecure`
 is set.
 
 ## Leave response compression off
@@ -149,7 +149,7 @@ Response compression is unusable on this path. The gateway asks for
 `identity` responses and decodes only uncompressed ones, and ZODL Android
 fails any call whose response names another encoding. Zinder compresses only
 for a client that lists an encoding, so it never compresses for the gateway.
-The profile keeps `compat.response_compression` at `none`, which spends no
+The profile keeps `lightwalletd.response_compression` at `none`, which spends no
 CPU on it.
 
 ## Size the listener for the gateway
@@ -168,8 +168,8 @@ over several readers, follow
 
 | Gateway calls | Zinder limit | Fit with defaults |
 | --- | --- | --- |
-| Every `GetBlockRange` and `GetBlockRangeNullifiers`, short or long | `compat.max_concurrent_block_range_streams`: 100 streams, then 300 waiting up to 10 seconds | A gateway at 128 can open more than 100 ranges, and the rest wait for a slot. Raise the limit when waits or `wait_timeout` refusals rise |
-| Reads Zinder forwards to the node: transaction bodies the store omits and, in light-wallet serving, transparent-address lookups | `compat.forwarded_read_max_concurrent`: 32 node calls, at most 24 for transaction bodies, 8 for UTXO and balance lookups, and 16 for history | A read past its kind's cap waits up to the profile's 8 seconds, then gets `UNAVAILABLE`. Raise the limit within the node's capacity when refusals rise |
+| Every `GetBlockRange` and `GetBlockRangeNullifiers`, short or long | `lightwalletd.max_concurrent_block_range_streams`: 100 streams, then 300 waiting up to 10 seconds | A gateway at 128 can open more than 100 ranges, and the rest wait for a slot. Raise the limit when waits or `wait_timeout` refusals rise |
+| Reads Zinder forwards to the node: transaction bodies the store omits and, in light-wallet serving, transparent-address lookups | `lightwalletd.forwarded_read_max_concurrent`: 32 node calls, at most 24 for transaction bodies, 8 for UTXO and balance lookups, and 16 for history | A read past its kind's cap waits up to the profile's 8 seconds, then gets `UNAVAILABLE`. Raise the limit within the node's capacity when refusals rise |
 | All of `max_inflight_lwd` | 32 receive slots per process for requests whose message is over 16 KiB and still arriving; smaller requests share a 32 MiB decode budget instead | Gateway reads are far smaller and take no slot, and the budget covers well over 1,000 of them at once. Only broadcasts of transactions over 16 KiB share the 32 slots |
 
 The `perf::ohttp_gateway_capacity` test in `zinder-compat-lightwalletd`
@@ -183,11 +183,11 @@ to record the numbers on your own hardware.
 
 ## Check the listener
 
-- `zinder_grpc_block_range_admission_refusals_total{reason="client_quota"}`
+- `zinder_wallet_rpc_block_range_admission_refusals_total{reason="client_quota"}`
   stays at zero while the gateway syncs wallets. A rising count means the
   trusted-aggregator setting does not match the gateway's address.
 - `zinder_grpc_request_receive_refusals_total` and
-  `zinder_compat_block_range_stream_refusals_total` show the process-wide
+  `zinder_lightwalletd_block_range_stream_refusals_total` show the process-wide
   limits refusing calls. Lower the gateway's in-flight limits or raise the
   Zinder stream limit, as the table above describes.
 

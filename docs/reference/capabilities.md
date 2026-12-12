@@ -36,7 +36,7 @@ For example, `wallet.read.compact_block_range_v2` gates
   withholds `wallet.read.transaction_bytes_v2`, yet `Transaction` still
   carries the bodies that node returns and fails with
   `TRANSACTION_BODY_UNAVAILABLE` for one it does not. That capability is
-  also the only one that can change while `zinder-query` runs, so read it
+  also the only one that can change while `zinder-wallet-query` runs, so read it
   from `ServerInfo`, which reports it per request, rather than caching it.
   `wallet.read.transaction_bytes_v1` is advertised only by a store that
   retains every body, together with `_v2`.
@@ -53,13 +53,13 @@ For example, `wallet.read.compact_block_range_v2` gates
 | Native wallet client | `WalletQuery.ServerInfo`, in `info.common.capabilities` |
 | Rust SDK (`zinder-client`) | `ChainIndex::server_info()`, in `ServerInfo.capabilities` |
 | Explorer client | `ExplorerQuery.ServerInfo`, in `info.common.capabilities` |
-| Operator or dashboard | The `capabilities` field of `/healthz` on the operational endpoint. The Explorer and `zinder-query` report their startup snapshot here; use `ServerInfo` for current capabilities |
+| Operator or dashboard | The `capabilities` field of `/healthz` on the operational endpoint. The Explorer and `zinder-wallet-query` report their startup snapshot here; use `ServerInfo` for current capabilities |
 | Lightwalletd client | None. `CompactTxStreamer` has no capability strings; see [Lightwalletd compatibility](lightwalletd-compatibility.md). |
 
 The same `ServerInfo` also carries `contract_revision`, which increases when
 the meaning of an existing wire surface changes. A client can require a
-minimum revision as well as specific capabilities. `zinder-query` and
-`zinder-compat-lightwalletd` admit ingest control only at their own contract
+minimum revision as well as specific capabilities. `zinder-wallet-query` and
+`zinder-lightwalletd` admit ingest control only at their own contract
 revision, so the runtimes of one deployment must share a revision; see
 [Upgrading the node](../runbooks/upgrading-the-node.md#before-you-start).
 
@@ -196,7 +196,7 @@ explorer.migration.denominations_v1
 
 ## Wallet capabilities
 
-`zinder-query` derives its wallet capability set once, after it admits its
+`zinder-wallet-query` derives its wallet capability set once, after it admits its
 storage and its ingest control connection, and keeps it for the life of the
 process, with one exception: on a store without transaction bodies,
 `wallet.read.transaction_bytes_v2` follows its node's current standing and
@@ -206,7 +206,7 @@ dependencies determine the set.
 primary may retain additional blobs, and capabilities reflect the primary's
 persisted retention.
 
-"Always" below means every `zinder-query` that starts advertises it.
+"Always" below means every `zinder-wallet-query` that starts advertises it.
 A `CompactBlocksInRange` request that asks for a descending range or a
 pool filter fails with `ENDPOINT_CAPABILITY_UNAVAILABLE` on a server that
 does not advertise `wallet.read.compact_block_range_v3`.
@@ -243,7 +243,7 @@ does not advertise `wallet.read.compact_block_range_v3`.
 | `wallet.events.chain_v1` | `ChainEvents` | Always |
 | `wallet.snapshot.mempool_v4` | `MempoolSnapshot` | Ingest control serves mempool snapshots |
 | `wallet.events.mempool_v3` | `MempoolEvents` | Ingest control serves mempool events |
-| `wallet.read.chain_value_pools_at_tip_v1` | `ChainValuePoolsAtTip` | Never; `zinder-query` does not serve it |
+| `wallet.read.chain_value_pools_at_tip_v1` | `ChainValuePoolsAtTip` | Never; `zinder-wallet-query` does not serve it |
 | `wallet.address.transparent_unspent_outputs_v2` | `TransparentAddressUnspentOutputs` | Always |
 | `wallet.address.transparent_unspent_output_tx_index_v1` | `tx_index_in_block` on `TransparentAddressUnspentOutputs` and `TransparentAddressesUnspentOutputs` outputs | Always |
 | `wallet.address.transparent_history_v2` | `TransparentAddressTxIdsInRange` | Always |
@@ -298,7 +298,7 @@ for `storage.path` is open.
 | `explorer.mempool.summary_v1` | `MempoolSummary` | Wallet query |
 | `explorer.mempool.snapshot_v1` | `MempoolSnapshot` | Wallet query |
 | `explorer.mempool.activity_v1` | `MempoolActivity` | Wallet query |
-| `explorer.value_pool.summary_v1` | `ValuePoolSummary` | Unadvertised. Requires the wallet query to advertise `wallet.read.chain_value_pools_at_tip_v1`, which `zinder-query` never does |
+| `explorer.value_pool.summary_v1` | `ValuePoolSummary` | Unadvertised. Requires the wallet query to advertise `wallet.read.chain_value_pools_at_tip_v1`, which `zinder-wallet-query` never does |
 | `explorer.network_upgrade.status_v1` | `NetworkUpgradeStatus` | Wallet query |
 | `explorer.chain.reorg_history_v1` | `ChainReorgHistory` | Views |
 | `explorer.chain.displaced_block_history_v1` | `DisplacedBlockHistory` | Canonical store |
@@ -356,11 +356,11 @@ explorer method returns.
 
 The deployment preset decides which runtimes start, so it decides which
 capability strings a server can advertise.
-See [Features](../features.md#deployment-profiles) for what each preset stores.
+See [Features](../features.md#deployment-presets) for what each preset stores.
 
 | Preset | Advertised strings |
 | --- | --- |
-| `light-wallet` | None. It runs no `zinder-query` and no `zinder-explorer`, and `CompactTxStreamer` has no capability strings. |
+| `light-wallet` | None. It runs no `zinder-wallet-query` and no `zinder-explorer`, and `CompactTxStreamer` has no capability strings. |
 | `wallet` | The wallet strings in [Wallet capabilities](#wallet-capabilities), under the conditions in that table. |
 | `explorer` | The wallet strings, plus the explorer strings whose conditions in [Explorer capabilities](#explorer-capabilities) hold. |
 

@@ -33,15 +33,15 @@ use zinder_client::{
 use zinder_proto::status_with_reason;
 use zinder_proto::v1::{ops, wallet};
 use zinder_proto::wire::TransactionAbsence;
-use zinder_query::{
-    AdmittedIngestControl, ArtifactKey, QueryError, RocksDbCanonicalReader, RocksDbWalletReader,
-    WalletEndpointMetadata, WalletQueryGrpcAdapter, WalletServingPairSlot, WalletServingQuery,
-    WalletServingReadPair, status_from_query_error,
-};
 use zinder_store::ArtifactFamily;
 use zinder_testkit::{
     ChainFixture, FixtureTransactionRows, IngestControlFixture, WalletServingStoreFixture,
     sample_regtest_upgrade_activations,
+};
+use zinder_wallet_query::{
+    AdmittedIngestControl, ArtifactKey, QueryError, RocksDbCanonicalReader, RocksDbWalletReader,
+    WalletEndpointMetadata, WalletQueryGrpcAdapter, WalletServingPairSlot, WalletServingQuery,
+    WalletServingReadPair, status_from_query_error,
 };
 
 const TRANSACTION_ID: TransactionId = TransactionId::from_bytes([0x5a; 32]);
@@ -179,7 +179,7 @@ async fn storage_and_chain_failures_are_never_an_absence() -> eyre::Result<()> {
         ErrorDetails::with_resource_info(
             zinder_core::artifact_family::CHAIN_EPOCH,
             "chain_epoch:3",
-            "zinder-query",
+            "zinder-wallet-query",
             "the requested chain epoch is not retained",
         ),
     );

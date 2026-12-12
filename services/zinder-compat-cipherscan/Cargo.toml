@@ -42,7 +42,7 @@ zinder-explorer = { path = "../zinder-explorer" }
 zinder-ingest.workspace = true
 zinder-materializer.workspace = true
 zinder-materialized-views.workspace = true
-zinder-query.workspace = true
+zinder-wallet-query.workspace = true
 zinder-store.workspace = true
 zinder-testkit.workspace = true
 

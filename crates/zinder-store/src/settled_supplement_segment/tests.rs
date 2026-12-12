@@ -3023,7 +3023,7 @@ fn decoded_record_rejects_conflicting_tag1_and_tag2_fees() -> TestOutcome {
     tampered[positions[1]..positions[1] + 8].copy_from_slice(&conflicting_fee.to_be_bytes());
     assert!(matches!(
         decode_block_record(&tampered, env, row_flags),
-        Err(zinder_segments::SettledSupplementSegmentError::PayloadIntegrity(_))
+        Err(zinder_segment_format::SettledSupplementSegmentError::PayloadIntegrity(_))
     ));
     Ok(())
 }

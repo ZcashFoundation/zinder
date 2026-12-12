@@ -1,0 +1,37 @@
+kind: changed
+body: |-
+    Update launch commands, TOML, environment variables, and monitoring rules together. Removed names have no aliases. The store format is unchanged.
+
+      | Before | Use now |
+      | --- | --- |
+      | `run query`, `[query]`, `ZINDER_QUERY__*` | `run wallet-query`, `[wallet_query]`, `ZINDER_WALLET_QUERY__*` |
+      | `[compat]`, `ZINDER_COMPAT__*` | `[lightwalletd]`, `ZINDER_LIGHTWALLETD__*` |
+      | `deployment.profile`, `compat.serving` | Set `deployment.preset` once, or use `ZINDER_DEPLOYMENT__PRESET` |
+      | `ZINDER_NETWORK` | `ZINDER_NETWORK__NAME` |
+      | `ingest.source`, `--node-source`, `zebra-json-rpc`, `zebra-indexer-grpc` | `ingest.block_source`, `--block-source`, `json-rpc`, `indexer-grpc` |
+      | `node.auth.path`, `--node-auth-path`, `node.*_timeout_secs` | `node.auth.cookie_path`, `--node-auth-cookie-path`, `node.*_timeout_seconds` |
+      | `node.health.estimated_gap_floor_blocks` | `node.health.max_estimated_gap_blocks` |
+      | `observability.sampling_rate`, `trust_proxy_client_address` | `observability.trace_sampling_rate`, `trust_client_address_header` |
+      | `retention.chain_event_retention_hours` and other repeated retention keys | Drop the inner `retention_`, as in `retention.chain_event_hours` |
+      | `--storage-path`, `--canonical-primary-path`, `--wallet-primary-path` | `--canonical-path` for the first two, `--wallet-path` for the third |
+      | Explorer and materializer `--secondary-path` | `--canonical-secondary-path` |
+      | `--json-rpc-addr`, `--request-timeout-secs`, `--max-response-bytes` | `--node-json-rpc-addr`, `--node-request-timeout-seconds`, `--node-max-response-bytes` |
+      | `run projector backup`, `verify`, `restore` | `backup create`, `backup verify`, `backup restore` |
+      | `--output-dir`, `--archive`, `--source`, `--into` | `--output` for destinations and `--input` for artifacts to read |
+      | Backup `--projector-control-listen-addr`, `--sha256`, snapshot `--signing-key` | `--projector-control-addr`, `--manifest-sha256`, `--signing-key-path` |
+      | Supervisor `mode`, `phase` and `cause` | `command` and `stage`. Writer progress still uses `phase` |
+      | `zinder_startup_phase_duration_seconds`, `phase` and `phase_state` in startup logs | `zinder_startup_stage_duration_seconds`, `stage` and `stage_state` |
+      | `ZinderCompatBlockRangeRefusals` | `ZinderLightwalletdBlockRangeRefusals` |
+      | Readiness JSON and metric label `input` | `dependency`. Filter the replica lag gauge by `cause` |
+      | `zinder-query`, `zinder-compat-lightwalletd`, `zinder-compat-cipherscan` service IDs | `zinder-wallet-query`, `zinder-lightwalletd`, `zinder-cipherscan` |
+      | `zinder_query_*`, `zinder_compat_*`, `zinder_ingest_canonical_live_*` | `zinder_wallet_query_*`, `zinder_lightwalletd_*`, `zinder_ingest_canonical_following_*` |
+      | `source_segment_*` in ingest settings and metrics | `source_batch_*` |
+      | `zinder_grpc_block_range_admission_refusals_total` with `surface="wallet_query"` | `zinder_wallet_rpc_block_range_admission_refusals_total` with `surface="wallet-query"` |
+      | `compat_*`, `cipherscan_adapter_*`, `zinder_grpc_startup_dial_timed_out` events | `lightwalletd_*`, `cipherscan_*`, `grpc_startup_dial_timed_out` |
+
+      Run `zinder config validate --config wallet.toml` with your deployment file before restarting.
+time: 2026-12-12T10:28:12.925494022Z
+custom:
+    Bump: major
+    PR: "1136"
+    Upgrade: compatible

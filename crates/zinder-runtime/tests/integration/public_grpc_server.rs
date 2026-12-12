@@ -149,7 +149,7 @@ async fn serve_with_limits(
 ) -> Result<TestServer> {
     let tls = identity
         .map(|identity| {
-            let section = zinder_runtime::QueryTlsSection {
+            let section = zinder_runtime::WalletQueryTlsSection {
                 cert_pem: Some(
                     zinder_runtime::SecretInput::new(identity.cert.pem())
                         .map_err(|error| eyre!(error))?,
@@ -158,10 +158,10 @@ async fn serve_with_limits(
                     zinder_runtime::SecretInput::new(identity.signing_key.serialize_pem())
                         .map_err(|error| eyre!(error))?,
                 ),
-                ..zinder_runtime::QueryTlsSection::default()
+                ..zinder_runtime::WalletQueryTlsSection::default()
             };
             Ok::<_, eyre::Report>(zinder_runtime::PublicGrpcTls::resolve(
-                "query",
+                "wallet_query",
                 section,
                 client_address,
             )?)
@@ -1527,7 +1527,7 @@ async fn one_client_behind_a_trusted_proxy_cannot_lock_other_clients_out() -> Re
 
 #[tokio::test]
 async fn a_supervised_wallet_listener_tells_clients_behind_a_trusted_proxy_apart() -> Result<()> {
-    let runtime = SupervisedRuntime::new(RuntimeService::Query);
+    let runtime = SupervisedRuntime::new(RuntimeService::WalletQuery);
     let readiness = Readiness::new(ReadinessState::ready(Some(1)));
     let stand_in_wallet_service = tonic_reflection::server::Builder::configure()
         .register_encoded_file_descriptor_set(zinder_proto::ZINDER_V1_FILE_DESCRIPTOR_SET)

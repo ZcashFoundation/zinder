@@ -42,14 +42,14 @@ services:
         condition: service_healthy
     command: ["serve"]
     environment:
-      ZINDER_DEPLOYMENT__PROFILE: ${ZINDER_DEPLOYMENT__PROFILE:-light-wallet}
+      ZINDER_DEPLOYMENT__PRESET: ${ZINDER_DEPLOYMENT__PRESET:-light-wallet}
       ZINDER_NETWORK__NAME: ${ZINDER_NETWORK__NAME:-zcash-mainnet}
       ZINDER_NODE__JSON_RPC_ADDR: ${ZINDER_NODE__JSON_RPC_ADDR:-http://zebra:8232}
       ZINDER_NODE__AUTH__METHOD: cookie
-      ZINDER_NODE__AUTH__PATH: /var/run/zebra-auth/.cookie
+      ZINDER_NODE__AUTH__COOKIE_PATH: /var/run/zebra-auth/.cookie
       ZINDER_STORAGE__DATA_DIR: /var/lib/zinder
       ZINDER_SECURITY__ALLOW_PUBLIC_BIND: "true"
-      ZINDER_COMPAT__LISTEN_ADDR: "[::]:9067"
+      ZINDER_LIGHTWALLETD__LISTEN_ADDR: "[::]:9067"
       ZINDER_OPS__LISTEN_ADDR: "[::]:9108"
     volumes:
       - zinder-data:/var/lib/zinder

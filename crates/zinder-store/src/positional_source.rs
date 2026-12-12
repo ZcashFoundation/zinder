@@ -12,7 +12,7 @@ use std::{
 
 use bytes::Bytes;
 use parking_lot::Mutex;
-pub use zinder_segments::ByteRange;
+pub use zinder_segment_format::ByteRange;
 
 type DiscardScanPages<S> = fn(&S, u64, NonZeroU64);
 

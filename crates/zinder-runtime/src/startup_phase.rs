@@ -1,8 +1,8 @@
-//! Structured startup-phase vocabulary.
+//! Structured startup-stage vocabulary.
 //!
-//! Each runtime reports its applicable [startup phases](../../../docs/architecture/service-operations.md#startup-phases).
-//! [`StartupPhase`] names the phases and [`StartupPhaseGuard`] emits one
-//! structured tracing event when a phase begins and one when it ends. The
+//! Each runtime reports its applicable [startup stages](../../../docs/architecture/service-operations.md#startup-stages).
+//! [`StartupPhase`] names the stages and [`StartupPhaseGuard`] emits one
+//! structured tracing event when a stage begins and one when it ends. The
 //! exit event carries an explicit `outcome` (`ok`, `failed`, or `aborted`)
 //! so a stuck or crashing startup is visible from a `PaaS` log viewer without
 //! `ssh`.
@@ -11,22 +11,22 @@
 //! use zinder_runtime::StartupPhase;
 //! # fn open_storage() -> std::io::Result<()> { Ok(()) }
 //!
-//! let phase = StartupPhase::OpenStorage.start();
+//! let stage = StartupPhase::OpenStorage.start();
 //! match open_storage() {
-//!     Ok(()) => phase.complete(),
-//!     Err(error) => phase.fail(&error),
+//!     Ok(()) => stage.complete(),
+//!     Err(error) => stage.fail(&error),
 //! }
 //! ```
 //!
 //! Drop-without-`complete`-or-`fail` emits `outcome="aborted"` so a panic
-//! inside a phase produces a deterministic signal instead of a silent gap.
+//! inside a stage produces a deterministic signal instead of a silent gap.
 
 use std::fmt::{self, Display};
 use std::time::Instant;
 
 use serde::Serialize;
 
-/// Shared vocabulary for the startup phases a Zinder service performs.
+/// Shared vocabulary for the startup stages a Zinder service performs.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 #[non_exhaustive]
 #[serde(rename_all = "snake_case")]
@@ -39,7 +39,7 @@ pub enum StartupPhase {
     CheckSchema,
     /// Establish the upstream node connection and probe capabilities.
     ///
-    /// Only the canonical writer enters this phase. Readers start without
+    /// Only the canonical writer enters this stage. Readers start without
     /// contacting a node and verify their broadcast endpoint in the
     /// background instead.
     ConnectNode,
@@ -54,7 +54,7 @@ pub enum StartupPhase {
 }
 
 impl StartupPhase {
-    /// Stable diagnostic name used in `phase=<name>` log fields.
+    /// Stable diagnostic name used in `stage=<name>` log fields.
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -69,20 +69,20 @@ impl StartupPhase {
         }
     }
 
-    /// Begins a phase: emits a `phase_state="entry"` tracing event and
+    /// Begins a stage: emits a `stage_state="entry"` tracing event and
     /// returns a guard that emits the corresponding `exit` event.
     #[must_use = "the returned guard must be completed or failed; dropping it emits an aborted outcome"]
     pub fn start(self) -> StartupPhaseGuard {
         tracing::info!(
             target: "zinder::startup",
-            phase = self.as_str(),
-            phase_state = "entry",
-            "startup phase entered"
+            stage = self.as_str(),
+            stage_state = "entry",
+            "startup stage entered"
         );
         StartupPhaseGuard {
-            phase: self,
+            stage: self,
             started_at: Instant::now(),
-            outcome: PhaseOutcome::Pending,
+            outcome: StageOutcome::Pending,
         }
     }
 }
@@ -93,9 +93,9 @@ impl Display for StartupPhase {
     }
 }
 
-/// Exit outcome of a startup phase.
+/// Exit outcome of a startup stage.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum PhaseOutcome {
+enum StageOutcome {
     /// Phase is in progress; the guard has not been completed or failed.
     Pending,
     /// Phase completed successfully.
@@ -109,26 +109,26 @@ enum PhaseOutcome {
 #[derive(Debug)]
 #[must_use = "the guard must be completed or failed; dropping it emits an aborted outcome"]
 pub struct StartupPhaseGuard {
-    phase: StartupPhase,
+    stage: StartupPhase,
     started_at: Instant,
-    outcome: PhaseOutcome,
+    outcome: StageOutcome,
 }
 
 impl StartupPhaseGuard {
-    /// Records a successful phase exit. Consumes the guard so the same phase
+    /// Records a successful stage exit. Consumes the guard so the same stage
     /// cannot be closed twice.
     pub fn complete(mut self) {
-        self.outcome = PhaseOutcome::Ok;
+        self.outcome = StageOutcome::Ok;
         self.emit_exit("ok", None::<&str>);
     }
 
-    /// Records a failed phase exit, attaching `error` as the `reason` field.
-    /// Consumes the guard so the same phase cannot be closed twice.
+    /// Records a failed stage exit, attaching `error` as the `reason` field.
+    /// Consumes the guard so the same stage cannot be closed twice.
     pub fn fail<E>(mut self, error: &E)
     where
         E: Display + ?Sized,
     {
-        self.outcome = PhaseOutcome::Failed;
+        self.outcome = StageOutcome::Failed;
         let reason = error.to_string();
         self.emit_exit("failed", Some(reason.as_str()));
     }
@@ -139,26 +139,26 @@ impl StartupPhaseGuard {
         if let Some(reason) = reason {
             tracing::info!(
                 target: "zinder::startup",
-                phase = self.phase.as_str(),
-                phase_state = "exit",
+                stage = self.stage.as_str(),
+                stage_state = "exit",
                 outcome,
                 elapsed_ms,
                 reason,
-                "startup phase exited"
+                "startup stage exited"
             );
         } else {
             tracing::info!(
                 target: "zinder::startup",
-                phase = self.phase.as_str(),
-                phase_state = "exit",
+                stage = self.stage.as_str(),
+                stage_state = "exit",
                 outcome,
                 elapsed_ms,
-                "startup phase exited"
+                "startup stage exited"
             );
         }
         metrics::histogram!(
-            "zinder_startup_phase_duration_seconds",
-            "phase" => self.phase.as_str(),
+            "zinder_startup_stage_duration_seconds",
+            "stage" => self.stage.as_str(),
             "outcome" => outcome,
         )
         .record(elapsed);
@@ -167,7 +167,7 @@ impl StartupPhaseGuard {
 
 impl Drop for StartupPhaseGuard {
     fn drop(&mut self) {
-        if matches!(self.outcome, PhaseOutcome::Pending) {
+        if matches!(self.outcome, StageOutcome::Pending) {
             self.emit_exit("aborted", None);
         }
     }
@@ -178,7 +178,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn as_str_returns_canonical_phase_names() {
+    fn as_str_returns_canonical_stage_names() {
         assert_eq!(StartupPhase::LoadConfig.as_str(), "load_config");
         assert_eq!(StartupPhase::OpenStorage.as_str(), "open_storage");
         assert_eq!(StartupPhase::CheckSchema.as_str(), "check_schema");

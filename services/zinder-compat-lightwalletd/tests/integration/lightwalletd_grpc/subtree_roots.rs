@@ -9,13 +9,13 @@ use zinder_core::{
     SubtreeRootRange, TransactionId, wire::encode_rpc_block_hash_bytes,
 };
 use zinder_proto::compat::lightwalletd::{self, compact_tx_streamer_server::CompactTxStreamer};
-use zinder_query::{
-    EpochPinRetention, QueryError, RocksDbCanonicalReader, RocksDbWalletReader, WalletQueryApi,
-    WalletServingPairSlot, WalletServingQuery, WalletServingReadPair,
-};
 use zinder_testkit::{
     CanonicalWriterFixture, ChainFixture, FIXTURE_NOTE_COMMITMENT, FixtureTransactionRows,
     WalletServingStoreFixture,
+};
+use zinder_wallet_query::{
+    EpochPinRetention, QueryError, RocksDbCanonicalReader, RocksDbWalletReader, WalletQueryApi,
+    WalletServingPairSlot, WalletServingQuery, WalletServingReadPair,
 };
 
 use super::{

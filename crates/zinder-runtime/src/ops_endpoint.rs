@@ -32,7 +32,7 @@ const OPS_MAX_CONNECTIONS: usize = 64;
 /// Service identity surfaced by `/metrics` for build-time labeling.
 #[derive(Clone, Debug)]
 pub struct OpsServer {
-    /// Service name (`zinder-ingest`, `zinder-query`, ...).
+    /// Service name (`zinder-ingest`, `zinder-wallet-query`, ...).
     pub service_name: &'static str,
     /// Service version, typically `env!("CARGO_PKG_VERSION")`.
     pub service_version: &'static str,
@@ -170,7 +170,7 @@ pub async fn spawn_ops_endpoint_for(
     spawn_ops_endpoint(
         listen_addr,
         OpsServer {
-            service_name: service.binary_name(),
+            service_name: service.service_name(),
             service_version,
             network_name,
             advertised_capabilities,
@@ -361,17 +361,32 @@ pub struct OpsStatus {
     pub git_commit: &'static str,
     /// Canonical network name.
     pub network: &'static str,
-    /// Closed readiness cause or supervisor startup-stage label.
-    pub cause: &'static str,
-    /// Supervisor execution mode, when supervising a preset.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub mode: Option<&'static str>,
-    /// Supervisor preset, when supervising a preset.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub preset: Option<&'static str>,
+    /// Readiness of this role or progress of its supervisor.
+    #[serde(flatten)]
+    pub state: OpsState,
     /// Public chain observations, omitted until a serving reader publishes an epoch.
     #[serde(flatten)]
     pub served_chain: ServedChainStatus,
+}
+
+/// A role reports its readiness cause. A supervisor reports progress across roles.
+#[derive(Clone, Copy, Debug, Serialize)]
+#[serde(untagged)]
+pub enum OpsState {
+    /// A single role.
+    Role {
+        /// Closed readiness cause.
+        cause: &'static str,
+    },
+    /// A coordinated deployment.
+    Supervisor {
+        /// Running command.
+        command: &'static str,
+        /// Selected deployment preset.
+        preset: &'static str,
+        /// Current startup or readiness stage.
+        stage: &'static str,
+    },
 }
 
 /// Heights and age from one published serving epoch.
@@ -497,19 +512,7 @@ fn record_readiness_metrics(state: &MetricsState) {
         .set(if *cause == active_cause { 1.0 } else { 0.0 });
     }
 
-    for dependency in state.readiness.dependencies() {
-        let dependency_cause = dependency.cause.metric_label();
-        for cause in crate::ReadinessCause::ALL_METRIC_LABELS {
-            metrics::gauge!(
-                "zinder_readiness_dependency_state",
-                "service" => state.service_name,
-                "network" => state.network_name,
-                "input" => dependency.input.wire_label(),
-                "cause" => *cause
-            )
-            .set(if *cause == dependency_cause { 1.0 } else { 0.0 });
-        }
-    }
+    record_dependency_metrics(state);
     if let Some(served_epoch_age_seconds) = report.served_epoch_age_seconds {
         metrics::gauge!(
             "zinder_readiness_served_epoch_age_seconds",
@@ -552,12 +555,32 @@ fn record_readiness_metrics(state: &MetricsState) {
             .map_or(0.0, |hold| f64::from(hold.height)),
     );
 
-    metrics::gauge!(
-        "zinder_readiness_replica_lag_chain_epochs",
-        "service" => state.service_name,
-        "network" => state.network_name
-    )
-    .set(readiness_replica_lag_chain_epochs(&report.cause));
+    let lag = readiness_replica_lag_chain_epochs(&report.cause);
+    for cause in ["replica_lagging", "serving_pair_stale"] {
+        metrics::gauge!(
+            "zinder_readiness_replica_lag_chain_epochs",
+            "service" => state.service_name,
+            "network" => state.network_name,
+            "cause" => cause
+        )
+        .set(if cause == active_cause { lag } else { 0.0 });
+    }
+}
+
+fn record_dependency_metrics(state: &MetricsState) {
+    for entry in state.readiness.dependencies() {
+        let dependency_cause = entry.cause.metric_label();
+        for cause in crate::ReadinessCause::ALL_METRIC_LABELS {
+            metrics::gauge!(
+                "zinder_readiness_dependency_state",
+                "service" => state.service_name,
+                "network" => state.network_name,
+                "dependency" => entry.dependency.wire_label(),
+                "cause" => *cause
+            )
+            .set(if *cause == dependency_cause { 1.0 } else { 0.0 });
+        }
+    }
 }
 
 fn readiness_sync_lag_blocks(cause: &crate::ReadinessCause) -> f64 {

@@ -35,8 +35,8 @@ class CanonicalStorageDefaults(unittest.TestCase):
     def test_ingest_explorer_and_projector_share_the_canonical_store(self):
         ingest = run_role_storage_config(
             "ingest",
-            "--node-source", "zebra-json-rpc",
-            "--json-rpc-addr", "http://127.0.0.1:18232",
+            "--block-source", "json-rpc",
+            "--node-json-rpc-addr", "http://127.0.0.1:18232",
         )
         explorer = run_role_storage_config("explorer")
         projector = run_role_storage_config("projector")

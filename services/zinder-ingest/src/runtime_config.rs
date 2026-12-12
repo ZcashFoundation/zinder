@@ -12,7 +12,7 @@ use zinder_core::BlockHeight;
 use zinder_runtime::{ComposedReadiness, IngestPhase};
 use zinder_source::{MempoolSourceAdmissionLimits, NodeTarget};
 
-use crate::{CanonicalPipelineLimits, NodeSourceKind, RawBlobPolicy};
+use crate::{BlockSourceKind, CanonicalPipelineLimits, RawBlobPolicy};
 
 const BACKGROUND_WORK_PHASE_POLL_INTERVAL: Duration = Duration::from_secs(1);
 
@@ -71,8 +71,8 @@ pub struct IngestRuntimeConfig {
     /// Resolved `[node_fallbacks.N]` endpoints, positions 1 and up in order.
     /// The canonical follower switches to one when the active endpoint fails.
     pub node_fallbacks: Vec<NodeTarget>,
-    /// Upstream node source adapter selector.
-    pub node_source: NodeSourceKind,
+    /// Upstream block source adapter selector.
+    pub block_source: BlockSourceKind,
     /// Local canonical store path.
     pub storage_path: PathBuf,
     /// Bounded `RocksDB` resource budget for the canonical store.
@@ -101,7 +101,7 @@ pub struct IngestRuntimeConfig {
 }
 
 impl IngestRuntimeConfig {
-    /// Longest `request_timeout_secs` of any endpoint in the ordered node
+    /// Longest `request_timeout_seconds` of any endpoint in the ordered node
     /// list.
     ///
     /// The canonical writer bounds each node call by it. Every endpoint's

@@ -885,8 +885,9 @@ mod tests {
 
     #[test]
     fn non_best_chain_block_maps_only_not_found_status_to_block_absence() {
-        let not_found =
-            zinder_query::status_from_query_error(&zinder_query::QueryError::BlockNotInBestChain);
+        let not_found = zinder_wallet_query::status_from_query_error(
+            &zinder_wallet_query::QueryError::BlockNotInBestChain,
+        );
         let unavailable = tonic::Status::with_error_details(
             Code::Unavailable,
             "block lookup is unavailable",
@@ -914,8 +915,8 @@ mod tests {
 
     #[test]
     fn expired_chain_event_cursor_round_trips_with_replay_recovery() {
-        let status = zinder_query::status_from_query_error(
-            &zinder_query::QueryError::ChainEventCursorExpired {
+        let status = zinder_wallet_query::status_from_query_error(
+            &zinder_wallet_query::QueryError::ChainEventCursorExpired {
                 event_sequence: 4,
                 oldest_retained_sequence: 9,
             },
@@ -957,8 +958,8 @@ mod tests {
 
     #[test]
     fn subtree_root_range_limit_is_a_client_error() {
-        let status = zinder_query::status_from_query_error(
-            &zinder_query::QueryError::SubtreeRootRangeTooLarge {
+        let status = zinder_wallet_query::status_from_query_error(
+            &zinder_wallet_query::QueryError::SubtreeRootRangeTooLarge {
                 requested: zinder_core::MAX_SUBTREE_ROOTS_PER_REQUEST.saturating_add(1),
                 maximum: zinder_core::MAX_SUBTREE_ROOTS_PER_REQUEST,
             },

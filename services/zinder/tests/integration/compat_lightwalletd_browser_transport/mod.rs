@@ -456,11 +456,12 @@ impl CompatProcess {
             &config,
             format!(
                 "[network]\nname = \"zcash-regtest\"\n[storage]\npath = \"{canonical}\"\n\
-                 secondary_path = \"{}\"\nraw_blob_policy = \"{retention}\"\n{wallet_config}\n\
+                 secondary_path = \"{}\"\nfull_blocks = {}\n{wallet_config}\n\
                  [ops]\nlisten_addr = \"127.0.0.1:0\"\n[ingest_control]\naddr = \"http://{control_addr}\"\n\
-                 [compat]\nserving = \"{serving}\"\nlisten_addr = \"127.0.0.1:0\"\n\
+                 [deployment]\npreset = \"{serving}\"\n[lightwalletd]\nlisten_addr = \"127.0.0.1:0\"\n\
                  reorg_window_blocks = 100\nstale_tip_limit_ms = 0\n{origin_setting}\n{compat_settings}\n",
                 reader.display(),
+                retention == RawBlobRetention::All,
             ),
         )?;
         let (addr, child) = start_listener(&config, &storage.path().join("compat.log"))
@@ -548,7 +549,7 @@ async fn start_listener(config: &Path, log: &Path) -> Result<(SocketAddr, tokio:
                     .lines()
                     .find(|line| {
                         line.split_whitespace()
-                            .any(|field| field == r#"event="compat_started""#)
+                            .any(|field| field == r#"event="lightwalletd_started""#)
                     })
                     .and_then(|line| {
                         line.split_whitespace()

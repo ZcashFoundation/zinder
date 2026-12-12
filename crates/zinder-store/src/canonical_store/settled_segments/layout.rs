@@ -13,7 +13,7 @@ use zinder_core::{
     },
 };
 
-use zinder_segments::catalog::{self as segment_catalog, SegmentCatalogError, SegmentKind};
+use zinder_segment_format::catalog::{self as segment_catalog, SegmentCatalogError, SegmentKind};
 
 use crate::{
     settled_raw_block_segment::{RawBlockCodec, RawBlockSegmentIdentity},
@@ -24,7 +24,7 @@ use crate::{
 use super::super::CanonicalSequenceCheckpoint;
 use super::{ByteReader, SettledSegmentsError, VerifiedDir};
 
-pub use zinder_segments::catalog::{
+pub use zinder_segment_format::catalog::{
     RAW_BLOCK_SEGMENT_DIR, SEGMENTS_DIR_NAME, SEGMENTS_MANIFEST_FILE_NAME, SHIELDED_SEGMENT_DIR,
     SUPPLEMENT_SEGMENT_DIR, validate_settled_segment_filename,
 };

@@ -17,11 +17,11 @@ services:
       TMPDIR: /var/lib/zinder-live
       ZINDER_TEST_LIVE: "1"
       ZINDER_TEST_CANONICAL_BLOCK_COUNT: ${ZINDER_TEST_CANONICAL_BLOCK_COUNT:-1000}
-      ZINDER_NETWORK: ${ZINDER_NETWORK:-zcash-testnet}
+      ZINDER_NETWORK__NAME: ${ZINDER_NETWORK__NAME:-zcash-testnet}
       ZINDER_NODE__JSON_RPC_ADDR: ${ZINDER_NODE__JSON_RPC_ADDR:-http://zebra:18232}
       ZINDER_NODE__AUTH__METHOD: cookie
-      ZINDER_NODE__AUTH__PATH: /var/run/auth/.cookie
-      ZINDER_NODE__REQUEST_TIMEOUT_SECS: ${ZINDER_NODE__REQUEST_TIMEOUT_SECS:-30}
+      ZINDER_NODE__AUTH__COOKIE_PATH: /var/run/auth/.cookie
+      ZINDER_NODE__REQUEST_TIMEOUT_SECONDS: ${ZINDER_NODE__REQUEST_TIMEOUT_SECONDS:-30}
       ZINDER_NODE__MAX_RESPONSE_BYTES: ${ZINDER_NODE__MAX_RESPONSE_BYTES:-67108864}
     command:
       - live::canonical_construction::canonical_blocks_load_requested_range_from_fixed_checkpoint

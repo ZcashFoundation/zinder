@@ -837,7 +837,7 @@ async fn startup_dial_warnings_redact_endpoint_credentials() -> TestResult {
 
     assert!(matches!(outcome, Ok(None)), "got {outcome:?}");
     assert!(
-        logged.contains("zinder_grpc_startup_dial_timed_out"),
+        logged.contains("grpc_startup_dial_timed_out"),
         "the timed-out dial must be logged: {logged}"
     );
     assert!(

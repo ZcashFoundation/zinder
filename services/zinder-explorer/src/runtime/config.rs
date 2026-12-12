@@ -256,8 +256,8 @@ pub fn explorer_config_toml(config: &ExplorerConfig) -> Result<String, ExplorerC
                     .as_deref()
                     .map(RedactedUrl::from_redacted_display),
             ),
-            trust_proxy_client_address: Some(
-                config.client_address_source.trust_proxy_client_address(),
+            trust_client_address_header: Some(
+                config.client_address_source.trust_client_address_header(),
             ),
         },
         ..ZinderConfig::default()
@@ -367,8 +367,8 @@ fn resolve_listener_tls(
     listen_addr: SocketAddr,
     allow_public_bind: bool,
 ) -> Result<(ClientAddressSource, Option<PublicGrpcTls>), ConfigError> {
-    let client_address_source = ClientAddressSource::from_trust_proxy_client_address(
-        section.trust_proxy_client_address.unwrap_or(false),
+    let client_address_source = ClientAddressSource::from_trust_client_address_header(
+        section.trust_client_address_header.unwrap_or(false),
     );
     let tls = section
         .tls
@@ -514,7 +514,7 @@ mod tests {
             ),
             (
                 "ZINDER_STORAGE__SEGMENT_STORE__BUCKET".to_owned(),
-                "zinder-segments".to_owned(),
+                "zinder-segment-format".to_owned(),
             ),
             (
                 "ZINDER_STORAGE__SEGMENT_STORE__ACCESS_KEY_ID".to_owned(),

@@ -14,14 +14,14 @@ use zinder_client::{
     TransparentOutPoint, TransparentUnspentOutput,
 };
 use zinder_core::{CompactBlockArtifact, CompactTransparentOutput};
-use zinder_query::{
-    AdmittedIngestControl, OrderedBroadcaster, RocksDbCanonicalReader, RocksDbWalletReader,
-    WalletEndpointMetadata, WalletQueryGrpcAdapter, WalletServingPairSlot, WalletServingQuery,
-    WalletServingReadPair,
-};
 use zinder_testkit::{
     ChainFixture, IngestControlFixture, MockTransactionBroadcaster, WalletServingStoreFixture,
     sample_regtest_upgrade_activations, with_note_commitments,
+};
+use zinder_wallet_query::{
+    AdmittedIngestControl, OrderedBroadcaster, RocksDbCanonicalReader, RocksDbWalletReader,
+    WalletEndpointMetadata, WalletQueryGrpcAdapter, WalletServingPairSlot, WalletServingQuery,
+    WalletServingReadPair,
 };
 
 use super::remote_chain_index::spawn_wallet_query;

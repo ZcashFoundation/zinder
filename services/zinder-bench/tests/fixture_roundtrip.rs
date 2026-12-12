@@ -796,11 +796,11 @@ async fn segment_and_manifest_round_trip_preserves_blocks() -> Result<()> {
 #[tokio::test(start_paused = true)]
 async fn fixture_source_delays_each_segment_response_by_the_configured_duration() -> Result<()> {
     let fixture = write_repeated_payload_fixture()?;
-    let source_segment_delay = Duration::from_millis(250);
+    let source_batch_delay = Duration::from_millis(250);
     let source = FixtureNodeSource::open_with_segment_delay(
         fixture.directory.path(),
         &fixture.manifest,
-        source_segment_delay,
+        source_batch_delay,
     )?;
     let one_block_payload_bytes = raw_block_hex_length(REGTEST_BLOCK_603)?;
     let segment_limits = SourceChainSegmentLimits::new(

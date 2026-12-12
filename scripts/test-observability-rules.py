@@ -10,7 +10,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 CONFIG = "/etc/prometheus/prometheus.yml"
 COMPOSE_ROLES = ["zinder-index", "zinder-serve"]
-SMOKE_ROLES = ["zinder-ingest", "zinder-projector", "zinder-query", "zinder-compat-lightwalletd"]
+SMOKE_ROLES = ["zinder-ingest", "zinder-projector", "zinder-wallet-query", "zinder-lightwalletd"]
 
 
 def output(*args):
@@ -24,7 +24,7 @@ def promql_labels(labels):
 def rule_test(rule_files, targets, panel):
     target = next(
         labels
-        for service in ("zinder-serve", "zinder-query", "zinder-compat-lightwalletd")
+        for service in ("zinder-serve", "zinder-wallet-query", "zinder-lightwalletd")
         for labels in targets
         if labels["service"] == service
     )
@@ -66,6 +66,22 @@ def rule_test(rule_files, targets, panel):
         tests.append({"interval": "15s", "input_series": removed,
                       "promql_expr_test": [check for check in checks
                                            if check["eval_time"] in ("2m", "150s")]})
+    for cause in ("replica_lagging", "serving_pair_stale"):
+        labels = {"service": "zinder-wallet-query", "cause": cause}
+        tests.append({
+            "interval": "15s",
+            "input_series": [{
+                "series": "zinder_readiness_replica_lag_chain_epochs" + promql_labels(labels),
+                "values": "3+0x9",
+            }],
+            "promql_expr_test": [{
+                "expr": 'ALERTS{alertname="ZinderReplicaLag",alertstate="firing"}',
+                "eval_time": "135s",
+                "exp_samples": [{"labels": "ALERTS" + promql_labels(
+                    labels | {"alertname": "ZinderReplicaLag", "alertstate": "firing",
+                              "severity": "warning"}), "value": 1}],
+            }],
+        })
     return {"rule_files": rule_files, "evaluation_interval": "15s",
             "group_eval_order": ["zinder-compose-targets", "zinder-smoke-targets", "zinder-readiness"],
             "tests": tests}

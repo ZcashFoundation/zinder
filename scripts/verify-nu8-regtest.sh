@@ -37,7 +37,7 @@
 #                                   ephemeral range of 32768 to 60999, so
 #                                   the script's own outgoing connections
 #                                   cannot hold them)
-#   VERIFY_NU8_TIMEOUT_SECS         longest wait for Zinder to reach a node
+#   VERIFY_NU8_TIMEOUT_SECONDS         longest wait for Zinder to reach a node
 #                                   tip or mempool state (default: 180)
 #   VERIFY_NU8_POSTGRES             1 (default) runs the PostgreSQL
 #                                   light-wallet composition; 0 skips it
@@ -58,7 +58,7 @@ rpc_addr="${ZINDER_NODE__JSON_RPC_ADDR:?set ZINDER_NODE__JSON_RPC_ADDR to the NU
 zinder_bin="${VERIFY_NU8_ZINDER_BIN:-$repo_root/target/debug/zinder}"
 work="${VERIFY_NU8_WORK_DIR:-$repo_root/.tmp/verify-nu8-regtest}"
 port_base="${VERIFY_NU8_PORT_BASE:-31400}"
-timeout_secs="${VERIFY_NU8_TIMEOUT_SECS:-180}"
+timeout_seconds="${VERIFY_NU8_TIMEOUT_SECONDS:-180}"
 postgres_wanted="${VERIFY_NU8_POSTGRES:-1}"
 postgres_image="${VERIFY_NU8_POSTGRES_IMAGE:-postgres:17.6-alpine}"
 proto="$repo_root/crates/zinder-proto/proto"
@@ -108,7 +108,7 @@ curl_auth=()
 case "${ZINDER_NODE__AUTH__METHOD:-none}" in
   none) ;;
   basic) curl_auth=(-u "${ZINDER_NODE__AUTH__USERNAME:?}:${ZINDER_NODE__AUTH__PASSWORD:?}") ;;
-  cookie) curl_auth=(-u "$(cat "${ZINDER_NODE__AUTH__PATH:?}")") ;;
+  cookie) curl_auth=(-u "$(cat "${ZINDER_NODE__AUTH__COOKIE_PATH:?}")") ;;
   *) echo >&2 "unsupported ZINDER_NODE__AUTH__METHOD"; exit 2 ;;
 esac
 
@@ -422,28 +422,28 @@ abort() {
 # Waits until WalletQuery, CompactTxStreamer, and ExplorerQuery all serve the
 # block HASH at HEIGHT as the tip, and the Explorer serves no block above it.
 wait_for_tip() {
-  local height=$1 hash=$2 deadline=$((SECONDS + timeout_secs))
-  local wallet_tip="" lightwalletd_tip="" explorer_tip="" want_lightwalletd
+  local height=$1 hash=$2 deadline=$((SECONDS + timeout_seconds))
+  local wallet_tip="" compat_tip="" explorer_tip="" want_lightwalletd
   want_lightwalletd="$height $(hex_to_base64 rev "$hash")"
   while (( SECONDS < deadline )); do
     kill -0 "$zinder_pid" 2>/dev/null || { echo >&2 "zinder exited; see $work/zinder.log"; return 1; }
     wallet_tip=$(wallet VisibleTipBlock '{}' 2>/dev/null \
       | jq -r '"\(.visibleTipBlock.height) \(.visibleTipBlock.blockHash)"') || wallet_tip=""
-    lightwalletd_tip=$(lightwalletd GetLatestBlock '{}' 2>/dev/null | jq -r '"\(.height) \(.hash)"') \
-      || lightwalletd_tip=""
+    compat_tip=$(lightwalletd GetLatestBlock '{}' 2>/dev/null | jq -r '"\(.height) \(.hash)"') \
+      || compat_tip=""
     explorer_tip=$(explorer BlockDetail "{\"block_height\":$height}" 2>/dev/null | jq -r .summary.blockHash) \
       || explorer_tip=""
     if explorer BlockDetail "{\"block_height\":$((height + 1))}" >/dev/null 2>&1; then
       explorer_tip="$explorer_tip, and a block at $((height + 1))"
     fi
-    if [[ "$wallet_tip" == "$height $hash" && "$lightwalletd_tip" == "$want_lightwalletd" \
+    if [[ "$wallet_tip" == "$height $hash" && "$compat_tip" == "$want_lightwalletd" \
       && "$explorer_tip" == "$hash" ]]; then
       return 0
     fi
     sleep 1
   done
-  echo >&2 "Zinder did not serve tip $height $hash within ${timeout_secs}s:" \
-    "WalletQuery=[$wallet_tip] CompactTxStreamer=[$lightwalletd_tip] ExplorerQuery=[$explorer_tip]"
+  echo >&2 "Zinder did not serve tip $height $hash within ${timeout_seconds}s:" \
+    "WalletQuery=[$wallet_tip] CompactTxStreamer=[$compat_tip] ExplorerQuery=[$explorer_tip]"
   return 1
 }
 
@@ -451,7 +451,7 @@ wait_for_tip() {
 # HEIGHT as its tip. A composition that falls behind is reported once under
 # ID and left out of later checks.
 wait_for_postgres_tip() {
-  local id=$1 height=$2 hash=$3 want served="" deadline=$((SECONDS + timeout_secs))
+  local id=$1 height=$2 hash=$3 want served="" deadline=$((SECONDS + timeout_seconds))
   [[ -n "$postgres_active" ]] || return 1
   want="$height $(hex_to_base64 rev "$hash")"
   while (( SECONDS < deadline )); do
@@ -491,7 +491,7 @@ readiness_problem() {
   jq -r '(.roles // []) as $roles
     | if .status == "ready"
         and all($roles[]; (.ready or (.required | not)) and .cause != "upgrade_not_decodable") then empty
-      else "readiness: \(.status) in \(.phase); " + ([$roles[] | "\(.role)=\(.state)/\(.cause // "none")"] | join(", "))
+      else "readiness: \(.status) in \(.stage); " + ([$roles[] | "\(.role)=\(.state)/\(.cause // "none")"] | join(", "))
       end' <<<"$ready" 2>/dev/null || echo "an unreadable /readyz answer: $(head -c 300 <<<"$ready")"
 }
 
@@ -514,9 +514,9 @@ start_zinder() {
     ZINDER_INGEST_CONTROL__ADDR="http://127.0.0.1:$ingest_port"
     ZINDER_INGEST_CONTROL__BEARER_TOKEN="$ingest_control_token"
     ZINDER_INGEST_CONTROL__CHECKPOINT_BEARER_TOKEN="$checkpoint_token"
-    ZINDER_COMPAT__LISTEN_ADDR="127.0.0.1:$compat_port"
-    ZINDER_COMPAT__STALE_TIP_LIMIT_MS=0
-    ZINDER_QUERY__LISTEN_ADDR="127.0.0.1:$query_port"
+    ZINDER_LIGHTWALLETD__LISTEN_ADDR="127.0.0.1:$compat_port"
+    ZINDER_LIGHTWALLETD__STALE_TIP_LIMIT_MS=0
+    ZINDER_WALLET_QUERY__LISTEN_ADDR="127.0.0.1:$query_port"
     ZINDER_EXPLORER__LISTEN_ADDR="127.0.0.1:$explorer_port"
     ZINDER_EXPLORER__WALLET_QUERY_ENDPOINT="http://127.0.0.1:$query_port"
     ZINDER_CIPHERSCAN__LISTEN_ADDR="127.0.0.1:$cipherscan_port"
@@ -572,7 +572,7 @@ start_postgres_composition() {
     "$zinder_bin" index --preset light-wallet --data-dir "$work/pg-index" >"$work/pg-index.log" 2>&1 &
   pg_writer_pid=$!
   env "${common[@]}" ZINDER_STORAGE__POSTGRES__READ_URL="$url" \
-    ZINDER_COMPAT__LISTEN_ADDR="127.0.0.1:$pg_compat_port" ZINDER_COMPAT__STALE_TIP_LIMIT_MS=0 \
+    ZINDER_LIGHTWALLETD__LISTEN_ADDR="127.0.0.1:$pg_compat_port" ZINDER_LIGHTWALLETD__STALE_TIP_LIMIT_MS=0 \
     ZINDER_OPS__LISTEN_ADDR="127.0.0.1:$pg_reader_ops_port" \
     "$zinder_bin" serve --readers-only --preset light-wallet --data-dir "$work/pg-serve" \
     >"$work/pg-serve.log" 2>&1 &
@@ -959,7 +959,7 @@ check_addresses() {
       mismatch "$id" "$label $address: a node address read failed, so its checks did not run"
       continue
     fi
-    deadline=$((SECONDS + timeout_secs))
+    deadline=$((SECONDS + timeout_seconds))
     while :; do
       zinder_address "$record" "$tip" >"$dir/zinder.json" 2>>"$work/grpc-errors.log" \
         && [[ -s "$dir/zinder.json" ]] || echo '{}' >"$dir/zinder.json"
@@ -976,7 +976,7 @@ check_addresses() {
     jq -c --slurpfile n "$dir/node.json" --slurpfile z "$dir/zinder.json" '{record: ., node: $n[0], zinder: $z[0]}' \
       <<<"$record" >>"$dir/addresses.jsonl"
     if [[ -n "$stale" ]]; then
-      mismatch "$id" "$label $address: $stale after ${timeout_secs}s: $(head -c 2000 "$dir/zinder.json")"
+      mismatch "$id" "$label $address: $stale after ${timeout_seconds}s: $(head -c 2000 "$dir/zinder.json")"
       continue
     fi
     lines=$(compared "$label $address" jq -r --slurpfile n "$dir/node.json" --slurpfile z "$dir/zinder.json" \
@@ -1060,10 +1060,10 @@ check_spend_status() {
 
 # Prints {txid, detail} for TXID, where detail holds the post-quantum outputs
 # that ExplorerQuery.TransactionDetail lists, read again until it answers at
-# the node's tip with every spent_by known or timeout_secs pass. When no read
+# the node's tip with every spent_by known or timeout_seconds pass. When no read
 # does, detail holds only why the last read did not count.
 post_quantum_detail() {
-  local txid=$1 answer reason deadline=$((SECONDS + timeout_secs)) tip hash
+  local txid=$1 answer reason deadline=$((SECONDS + timeout_seconds)) tip hash
   while :; do
     read -r tip hash <<<"$(node_tip)"
     answer=$(explorer TransactionDetail "{\"transaction_id\":\"$txid\"}" 2>>"$work/grpc-errors.log") \
@@ -1076,7 +1076,7 @@ post_quantum_detail() {
         else empty end' <<<"$answer") || reason="answered with something other than JSON"
     [[ -n "$reason" ]] || break
     if (( SECONDS >= deadline )); then
-      answer=$(jq -nc --arg r "$reason after ${timeout_secs}s" '{unanswered: $r}')
+      answer=$(jq -nc --arg r "$reason after ${timeout_seconds}s" '{unanswered: $r}')
       break
     fi
     sleep 1
@@ -1096,14 +1096,14 @@ outpoint_spend_statuses() {
 
 # outpoint_spend_status_batch FILE FIRST LAST prints the entries for outpoints
 # FIRST to LAST of FILE from one request, read again until it answers at the
-# node's tip or timeout_secs pass. An outpoint the answer leaves out gets {}.
+# node's tip or timeout_seconds pass. An outpoint the answer leaves out gets {}.
 # When no read answers at the node's tip, each outpoint gets only the tip the
 # last read answered at, so every one of them is reported.
 outpoint_spend_status_batch() {
   local file=$1 first=$2 last=$3 request answer deadline tip hash at_tip=false
   request=$(jq -c --argjson f "$first" --argjson l "$last" \
     '{outpoints: [.[$f:$l + 1][] | {transaction_id: .txid, output_index: .n}]}' "$file")
-  deadline=$((SECONDS + timeout_secs))
+  deadline=$((SECONDS + timeout_seconds))
   while :; do
     read -r tip hash <<<"$(node_tip)"
     answer=$(wallet TransparentOutpointSpendStatus "$request" 2>>"$work/grpc-errors.log") || answer='{}'
@@ -1469,7 +1469,7 @@ mempool_listing() {
 # CompactTxStreamer.GetMempoolTx; or until none of the three mempool surfaces
 # lists any of them (`absent`).
 wait_for_mempool() {
-  local want=$1 file=$2 deadline=$((SECONDS + timeout_secs)) listing=$work/mempool-listing.json
+  local want=$1 file=$2 deadline=$((SECONDS + timeout_seconds)) listing=$work/mempool-listing.json
   while (( SECONDS < deadline )); do
     rm -f "$listing"
     if mempool_listing "$listing" 2>/dev/null && jq -se --arg want "$want" --slurpfile m "$listing" '
@@ -1484,7 +1484,7 @@ wait_for_mempool() {
     fi
     sleep 1
   done
-  echo >&2 "mempool surfaces after ${timeout_secs}s: $(cat "$listing" 2>/dev/null || echo unavailable)"
+  echo >&2 "mempool surfaces after ${timeout_seconds}s: $(cat "$listing" 2>/dev/null || echo unavailable)"
   return 1
 }
 
@@ -1666,7 +1666,7 @@ check_e8() {
     passed E8
     check_mempool_surfaces "$mempool"
   else
-    mismatch E8 "the mempool surfaces did not list every resubmitted transaction within ${timeout_secs}s"
+    mismatch E8 "the mempool surfaces did not list every resubmitted transaction within ${timeout_seconds}s"
   fi
 
   rpc generate '[1]' >/dev/null
@@ -1678,7 +1678,7 @@ check_e8() {
   fi
   passed E8
   if wait_for_mempool absent "$work/resubmitted.jsonl"; then passed E8; else
-    mismatch E8 "a mempool surface still lists a mined transaction after ${timeout_secs}s"; fi
+    mismatch E8 "a mempool surface still lists a mined transaction after ${timeout_seconds}s"; fi
   lines=$(mined_again_mismatches "$tip" "$hash" "$mined")
   tally E8 "$(jq -s length "$work/resubmitted.jsonl")" "$lines"
   [[ -z "$postgres_active" ]] || wait_for_postgres_tip E8 "$tip" "$hash" || true
@@ -1995,7 +1995,7 @@ breakdown_at_tip() {
 
 # Reads /api/supply/transparent-breakdown into DIR until it answers at TIP or
 # DEADLINE passes. Prints `gap` when it answers that no wallet endpoint serves
-# chain value pools, which `zinder-query` never does.
+# chain value pools, which `zinder-wallet-query` never does.
 await_breakdown() {
   local dir=$1 tip=$2 deadline=$3
   while :; do
@@ -2028,7 +2028,7 @@ check_cipherscan_supply() {
   fi
   funded=$(jq -s '[.[] | select(.balance > 0)] | length' "$dir/node-balances.jsonl")
   pool=$(rpc getblockchaininfo | jq '[.valuePools[] | select(.id == "transparent")][0].chainValueZat')
-  deadline=$((SECONDS + timeout_secs))
+  deadline=$((SECONDS + timeout_seconds))
   if [[ "$(await_breakdown "$dir" "$tip" "$deadline")" == gap ]]; then
     documented_gap E14 "/api/supply/transparent-breakdown answers 502 because no wallet endpoint in this composition serves wallet.read.chain_value_pools_at_tip_v1"
     while :; do

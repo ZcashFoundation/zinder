@@ -135,9 +135,6 @@ pub enum Command {
     /// Probe the operational endpoint once and exit 0 only when it answers
     /// HTTP 200. Reads only `[ops] listen_addr` from the `--config` file.
     Healthcheck(OpsHealthcheckArgs),
-    /// Coherent wallet backup, verification, and restore operations.
-    #[command(flatten)]
-    Recovery(recovery::RecoveryCommand),
 }
 
 impl From<Cli> for ProjectorConfigOverrides {
@@ -163,26 +160,22 @@ struct ProjectorRole;
 
 impl RoleProcess for ProjectorRole {
     type Cli = Cli;
-    type Subcommand = recovery::RecoveryCommand;
+    type Subcommand = ();
     type Error = ProjectorError;
 
     const SERVICE: RuntimeService = RuntimeService::Projector;
 
-    fn classify(mut cli: Cli) -> RoleCommand<Cli, recovery::RecoveryCommand> {
+    fn classify(mut cli: Cli) -> RoleCommand<Cli, ()> {
         match cli.command.take() {
             Some(Command::Healthcheck(args)) => RoleCommand::Healthcheck {
                 args,
                 config_path: cli.config_path,
             },
-            Some(Command::Recovery(subcommand)) if !cli.print_config => {
-                RoleCommand::Subcommand { cli, subcommand }
-            }
             _ if cli.print_config => RoleCommand::PrintConfig(cli),
             None => {
                 let config_path = cli.config_path.clone();
                 RoleCommand::Serve { cli, config_path }
             }
-            Some(Command::Recovery(_)) => RoleCommand::PrintConfig(cli),
         }
     }
 
@@ -190,14 +183,6 @@ impl RoleProcess for ProjectorRole {
         let config_path = cli.config_path.clone();
         config::load_projector_config(config_path, cli.into())
             .and_then(|resolved| config::projector_config_toml(&resolved))
-    }
-
-    async fn run_subcommand(
-        binary_name: &str,
-        cli: Cli,
-        subcommand: recovery::RecoveryCommand,
-    ) -> ExitCode {
-        subcommand.run(binary_name, cli).await
     }
 
     async fn serve(cli: Cli, merged: MergedConfig) -> Result<(), ProjectorError> {
@@ -2385,7 +2370,7 @@ mod tests {
             Ok(listener) => listener,
             Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
                 // Some sandboxed host runners deny every socket operation.
-                // The unrestricted Linux CI profile exercises this boundary.
+                // The unrestricted Linux CI preset exercises this boundary.
                 return Ok(());
             }
             Err(error) => return Err(error.into()),
@@ -2412,8 +2397,8 @@ mod tests {
         ));
         let reason = error.to_string();
         assert!(
-            capture.any(|event| event.field("phase") == Some("start_api")
-                && event.field("phase_state") == Some("exit")
+            capture.any(|event| event.field("stage") == Some("start_api")
+                && event.field("stage_state") == Some("exit")
                 && event.field("outcome") == Some("failed")
                 && event.field("reason") == Some(reason.as_str()))
         );
@@ -3515,16 +3500,16 @@ mod tests {
     }
 
     #[test]
-    fn full_blocks_profiles_reject_canonical_store_without_block_blobs()
+    fn full_blocks_presets_reject_canonical_store_without_block_blobs()
     -> Result<(), Box<dyn std::error::Error>> {
         let temporary = TempDir::new()?;
         let canonical_path = temporary.path().join("canonical");
         let reorg_policy = CanonicalReorgPolicy::new(3)?;
         let _canonical = publish_test_canonical_store(&canonical_path, reorg_policy)?;
 
-        for profile in ["wallet", "explorer"] {
-            let secondary_path = temporary.path().join(format!("secondary-{profile}"));
-            let wallet_path = temporary.path().join(format!("wallet-{profile}"));
+        for preset in ["wallet", "explorer"] {
+            let secondary_path = temporary.path().join(format!("secondary-{preset}"));
+            let wallet_path = temporary.path().join(format!("wallet-{preset}"));
             let cfg = super::config::load_projector_config_with_env(
                 None,
                 super::config::ProjectorConfigOverrides {
@@ -3536,7 +3521,7 @@ mod tests {
                     ..Default::default()
                 },
                 [
-                    ("ZINDER_DEPLOYMENT__PROFILE".to_owned(), profile.to_owned()),
+                    ("ZINDER_DEPLOYMENT__PRESET".to_owned(), preset.to_owned()),
                     ("ZINDER_STORAGE__FULL_BLOCKS".to_owned(), "true".to_owned()),
                 ],
             )?;
@@ -3548,7 +3533,7 @@ mod tests {
                 super::open_canonical_secondary(&cfg, reorg_policy, &CancellationToken::new())
             else {
                 return Err(format!(
-                    "profile {profile} with full_blocks = true must reject store without block blobs"
+                    "preset {preset} with full_blocks = true must reject store without block blobs"
                 )
                 .into());
             };

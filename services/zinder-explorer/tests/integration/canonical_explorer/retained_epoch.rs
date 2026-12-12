@@ -33,10 +33,6 @@ use zinder_proto::v1::ingest::{
     ingest_control_server::IngestControlServer,
 };
 use zinder_proto::v1::ops::ErrorReason;
-use zinder_query::{
-    AdmittedIngestControl, EpochPinRetention, WalletServingPairConfig, WalletServingPairPublisher,
-    WalletServingPairTeardownError, WalletServingReadiness,
-};
 use zinder_runtime::{AuthenticatedChannel, Readiness, ReadinessState};
 use zinder_store::{
     CanonicalEventHistoryRequest, CanonicalStoreRequirements, RawBlobRetention,
@@ -44,6 +40,10 @@ use zinder_store::{
 };
 use zinder_testkit::{
     IngestControlFixture, IngestControlFixtureService, sample_regtest_upgrade_activations,
+};
+use zinder_wallet_query::{
+    AdmittedIngestControl, EpochPinRetention, WalletServingPairConfig, WalletServingPairPublisher,
+    WalletServingPairTeardownError, WalletServingReadiness,
 };
 use zinder_wallet_rocksdb::{
     RocksDbWalletBuildOptions, RocksDbWalletBuildOutcome, build_wallet_from_canonical,
