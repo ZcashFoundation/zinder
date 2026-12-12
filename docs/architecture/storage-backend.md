@@ -616,10 +616,17 @@ sibling's `migration_journal` key in `default` advances in the same synced
 batch as each transformation. The source stays read-only. An offline
 checkpoint shares immutable tables and settled segments by hard link.
 
-After cold admission and a sequence digest comparison, the runner syncs
-and renames one pointer file and syncs its directory. Generation zero is
-the original directory. Runtime opens resolve the logical path through
-that pointer. The previous generation remains until `zinder migrate prune`.
+Before publishing a sibling, the runner cold-opens it and scans every
+retained block, including settled history. It checks the resulting sequence
+digest against READY and the original generation. Both `zinder migrate verify`
+and `zinder migrate prune` perform the full scan on the active generation.
+Allow time to read the entire history.
+
+To publish, the runner syncs and renames one pointer file and syncs its
+directory. Generation zero is the original directory. Runtime opens resolve
+the logical path through that pointer. The previous generation remains
+until `zinder migrate prune`. If pruning stops early, run it again to finish
+removing the superseded files.
 Only a contiguous chain of registered adjacent steps permits a migration.
 A gap requires a rebuild. The baseline has an empty RocksDB registry.
 

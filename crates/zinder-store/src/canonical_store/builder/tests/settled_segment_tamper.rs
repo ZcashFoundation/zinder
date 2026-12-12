@@ -310,3 +310,31 @@ fn migration_links_sealed_segments_and_preserves_rollback() -> TestResult {
     }
     Ok(())
 }
+
+#[test]
+fn migration_will_not_prune_after_a_settled_header_changes() -> TestResult {
+    use crate::{RocksDbMigration, canonical_store::migration::test_migration};
+    let temp = TempDir::new()?;
+    let root = temp.path().join("canonical");
+    drop(published_sealed_store(&root)?);
+    test_migration(&root, RocksDbMigration::Apply)?;
+    let store = open_ready_sealed_store(&root)??;
+    let db = &store.bounded_open.db;
+    let family = db
+        .cf_handle(BLOCK_HEADER_COLUMN_FAMILY)
+        .ok_or("missing header family")?;
+    let key = encode_block_position(BlockHeight::new(2));
+    let mut header = db.get_cf(&family, key)?.ok_or("missing settled header")?;
+    header[0] ^= 1;
+    db.put_cf(&family, key, header)?;
+    drop(family);
+    drop(store);
+    assert!(test_migration(&root, RocksDbMigration::Verify).is_err());
+    assert!(test_migration(&root, RocksDbMigration::Prune).is_err());
+    assert_eq!(
+        test_migration(&root, RocksDbMigration::Status)?.retained_generations,
+        1
+    );
+    assert!(root.join("CURRENT").is_file());
+    Ok(())
+}

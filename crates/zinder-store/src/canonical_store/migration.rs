@@ -17,7 +17,8 @@ use super::{
     },
     control::{DecodedStoreControl, decode_store_control},
     rocksdb::{
-        STORE_CONTROL_KEY, canonical_column_family_descriptors, open_canonical_admission_probe,
+        CheckpointVerification, STORE_CONTROL_KEY, canonical_column_family_descriptors,
+        open_canonical_admission_probe,
     },
     settled_segments::{
         snapshot::snapshot_pinned_segments, store_access::read_all_settled_segment_entries,
@@ -37,7 +38,7 @@ pub enum RocksDbMigration {
     Status,
     /// Apply every adjacent step up to the binary's schema.
     Apply,
-    /// Verify READY publication and all immutable segments from a cold open.
+    /// Verify READY publication, immutable segments, and the full replay digest from a cold open.
     Verify,
     /// Discard the unpublished generation, leaving the active store intact.
     Abort,
@@ -134,11 +135,12 @@ fn verify(path: &Path, version: u16) -> Result<[u8; 32], Error> {
     }
     let stored = control(path, &opened.db)?;
     drop(opened);
-    let evidence = RocksDbCanonicalStore::cold_admit_recovery_checkpoint(
+    let evidence = RocksDbCanonicalStore::cold_admit_checkpoint(
         path,
         stored.network,
         stored.build_plan.raw_blob_retention(),
         stored.effective_reorg_policy(),
+        CheckpointVerification::FullReplay,
     )?;
     Ok(evidence.ready_evidence.visible_sequence_digest)
 }
@@ -451,7 +453,8 @@ fn remove_tree(path: &Path) -> Result<(), Error> {
 
 fn prune(path: &Path) -> Result<(), Error> {
     // The logical root can also contain independently owned materialized views.
-    if path.join("CURRENT").is_file() {
+    // A previous destroy may have removed CURRENT before the last table or WAL.
+    if path.try_exists().map_err(io_at(path))? {
         DB::destroy(&Options::default(), path).map_err(rocks)?;
     }
     remove_tree(&path.join(crate::SEGMENTS_DIR_NAME))?;

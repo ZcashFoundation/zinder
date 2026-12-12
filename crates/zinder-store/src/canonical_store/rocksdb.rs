@@ -209,6 +209,13 @@ pub(super) const CHAIN_EVENT_COLUMN_FAMILY: &str = "chain_event";
 pub(super) const MEMPOOL_EVENT_COLUMN_FAMILY: &str = "mempool_event";
 pub(super) const DISPLACED_BLOCK_FACTS_COLUMN_FAMILY: &str = "displaced_block_facts";
 
+/// Migration and pruning need a digest independent of the stored replay checkpoint.
+#[derive(Clone, Copy)]
+pub(super) enum CheckpointVerification {
+    Publication,
+    FullReplay,
+}
+
 #[derive(Clone)]
 pub(super) struct CanonicalStoreAdmissionExpectation {
     network: Network,
@@ -879,6 +886,22 @@ impl RocksDbCanonicalStore {
         retention: RawBlobRetention,
         reorg_policy: super::CanonicalReorgPolicy,
     ) -> Result<CanonicalOwnerCheckpointEvidence, CanonicalStoreError> {
+        Self::cold_admit_checkpoint(
+            target,
+            network,
+            retention,
+            reorg_policy,
+            CheckpointVerification::Publication,
+        )
+    }
+
+    pub(super) fn cold_admit_checkpoint(
+        target: &Path,
+        network: Network,
+        retention: RawBlobRetention,
+        reorg_policy: super::CanonicalReorgPolicy,
+        verification: CheckpointVerification,
+    ) -> Result<CanonicalOwnerCheckpointEvidence, CanonicalStoreError> {
         let budget = RocksDbResourceBudget::read_only_probe_defaults();
         let opened = open_canonical_admission_probe(target, budget)?;
         let expectation = CanonicalStoreAdmissionExpectation::adopting_writer_schedule(
@@ -906,6 +929,10 @@ impl RocksDbCanonicalStore {
             sealed_segments: Some(&sealed_segments),
         };
         validate_ready_publication(ctx, &control.build_plan, reorg_policy, &ready_evidence)?;
+        if matches!(verification, CheckpointVerification::FullReplay) {
+            // Exhaustion checks the recomputed count, tip, and sequence digest against READY.
+            CanonicalReplayScan::new(ctx, &ready_evidence)?.try_for_each(|row| row.map(drop))?;
+        }
         let activation_schedule = read_admitted_schedule(&opened.db, target, &control)?;
         Ok(CanonicalOwnerCheckpointEvidence {
             database_identity,

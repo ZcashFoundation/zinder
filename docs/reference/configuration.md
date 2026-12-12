@@ -40,9 +40,9 @@ cutover. Stop writers and readers before applying a change.
 | `status` | Report the active schema, target, and retained generation count. Add `--json` for a support bundle including the pending phase. |
 | `plan` | Inspect the upgrade path without writing. The baseline ships with no conversion steps. |
 | `apply` | Build or resume a sibling, verify it, and switch generations. An absent store stays absent for the writer to create. A current store needs no changes. |
-| `verify` | Reopen the selected store read-only and check READY evidence, the manifest, and settled segments. |
+| `verify` | Reopen the selected store read-only, check READY evidence and the manifest, and scan all retained blocks to verify the sequence digest. |
 | `abort` | Discard an unfinished sibling. After publication, the new generation stays selected. |
-| `prune` | Check the selected store and remove retained canonical generations. This ends local rollback. |
+| `prune` | Run the same full scan as `verify` and remove retained canonical generations. This ends local rollback. Run `prune` again after an interruption. |
 
 | Action | PostgreSQL behavior |
 | --- | --- |
@@ -56,7 +56,9 @@ cutover. Stop writers and readers before applying a change.
 If the store fails admission, `zinder migrate status --json` writes one
 object with `status` set to `refused`, a null `schema_version`, and a `reason`
 such as `REBUILD_REQUIRED`. It still exits nonzero. Capture stdout separately
-from the diagnostic on stderr.
+from the diagnostic on stderr. For RocksDB, `PATH_UNAVAILABLE` means Zinder
+could not read the store path or select a valid active generation. Check
+the `.active` file and the selected generation's `CURRENT` before restarting.
 
 Set `storage.engine = "postgres"` and supply the schema owner's
 `storage.postgres.migrate_url` only to this command.
