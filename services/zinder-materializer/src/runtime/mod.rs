@@ -1147,6 +1147,67 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn missing_published_views_refuse_writers_and_readers_until_restored() -> eyre::Result<()> {
+        use zinder_materialized_views::{
+            MaterializedViewRead, MaterializedViewStore, MaterializedViewStoreError,
+            MaterializedViewStoreOptions, REORG_INCIDENTS_COLUMN_FAMILY,
+        };
+        use zinder_store::{CanonicalReorgPolicy, RocksDbResourceBudget};
+
+        let temp = tempfile::tempdir()?;
+        let root = legacy_view_root(temp.path())?;
+        let policy = CanonicalReorgPolicy::new(3)?;
+        let budget = RocksDbResourceBudget::for_local_tests();
+        let prepare = || super::prepare_view_store(temp.path(), budget, policy);
+        let (writer, rebuild) = prepare()?;
+        let rebuild = rebuild.ok_or_else(|| eyre::eyre!("missing reservation"))?;
+        let selected = rebuild.staging_path().to_owned();
+        writer.put_consumer(REORG_INCIDENTS_COLUMN_FAMILY, b"saved", b"incident")?;
+        drop(writer);
+        rebuild.publish()?;
+
+        let metadata = temp.path().join("reader");
+        let open_reader = || {
+            MaterializedViewStore::open_explorer_views_secondary(
+                &root,
+                &metadata,
+                MaterializedViewStoreOptions {
+                    rocksdb_resource_budget: budget,
+                    ..Default::default()
+                },
+            )
+        };
+        let hidden = temp.path().join("hidden");
+        for missing in [&selected, &selected.join("CURRENT")] {
+            std::fs::rename(missing, &hidden)?;
+            for error in [
+                prepare().err(),
+                MaterializedViewStore::exists_at_path(&root).err(),
+                open_reader().err(),
+            ] {
+                let Some(MaterializedViewStoreError::Generation(error)) = error else {
+                    return Err(eyre::eyre!("missing generation was not refused"));
+                };
+                assert!(error.to_string().contains("STORAGE_UNAVAILABLE"), "{error}");
+                assert!(error.to_string().contains("CURRENT"), "{error}");
+            }
+            assert!(!missing.try_exists()?);
+            assert!(!metadata.try_exists()?);
+            std::fs::rename(&hidden, missing)?;
+        }
+        let (_writer, rebuild) = prepare()?;
+        assert!(rebuild.is_none());
+        let reader = open_reader()?;
+        assert_eq!(
+            reader
+                .get_consumer(REORG_INCIDENTS_COLUMN_FAMILY, b"saved")?
+                .as_deref(),
+            Some(b"incident".as_slice())
+        );
+        Ok(())
+    }
+
     #[tokio::test]
     async fn incompatible_views_wait_for_replay_before_readers_switch()
     -> Result<(), Box<dyn std::error::Error>> {

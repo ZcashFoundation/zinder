@@ -3638,6 +3638,84 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn missing_published_wallet_refuses_writers_and_readers_until_restored()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use zinder_store::DerivedStoreRebuild;
+        use zinder_wallet_rocksdb::{RocksDbWalletError, RocksDbWalletSecondary};
+
+        let temp = TempDir::new()?;
+        let root = temp.path().join("wallet");
+        let policy = CanonicalReorgPolicy::new(3)?;
+        let config = test_projector_config(
+            temp.path().join("canonical"),
+            temp.path().join("secondary"),
+            root.clone(),
+        )?;
+        let _canonical = publish_test_canonical_store(&config.canonical_path, policy)?;
+        let cancel = CancellationToken::new();
+        let canonical = super::open_canonical_secondary(&config, policy, &cancel)?
+            .ok_or("missing canonical")?;
+        let (canonical, wallet) = super::construct_wallet(&config, canonical, &cancel)
+            .await?
+            .ok_or("cancelled")?;
+        drop(wallet);
+        let rebuild = DerivedStoreRebuild::begin(&root, &root)?;
+        let mut staging = config.clone();
+        staging.wallet_path = rebuild.staging_path().to_owned();
+        let (_, new_wallet) = super::construct_wallet(&staging, canonical, &cancel)
+            .await?
+            .ok_or("cancelled")?;
+        let expected = new_wallet.ready_evidence().clone();
+        drop(new_wallet);
+        rebuild.publish()?;
+
+        let metadata = temp.path().join("reader");
+        let open_reader = || {
+            RocksDbWalletSecondary::open_ready(
+                &root,
+                &metadata,
+                config.network,
+                RocksDbResourceBudget::for_local_tests(),
+            )
+        };
+        let selected = &staging.wallet_path;
+        let hidden = temp.path().join("hidden");
+        for missing in [selected, &selected.join("CURRENT")] {
+            std::fs::rename(missing, &hidden)?;
+            let Err(super::ProjectorError::WalletStore(error)) =
+                super::prepare_wallet(&config, policy)
+            else {
+                return Err("missing wallet was not refused".into());
+            };
+            for error in [
+                Some(error),
+                RocksDbWalletSecondary::primary_is_ready(&root, config.network).err(),
+                open_reader().err(),
+            ] {
+                let Some(RocksDbWalletError::PathUnavailable { source, .. }) = error else {
+                    return Err("expected a wallet path refusal".into());
+                };
+                assert!(
+                    source.to_string().contains("STORAGE_UNAVAILABLE"),
+                    "{source}"
+                );
+                assert!(source.to_string().contains("CURRENT"), "{source}");
+            }
+            assert!(!missing.try_exists()?);
+            assert!(!metadata.try_exists()?);
+            std::fs::rename(&hidden, missing)?;
+        }
+        let startup = super::prepare_wallet(&config, policy)?;
+        assert!(startup.rebuild.is_none());
+        assert_eq!(
+            startup.resume.ok_or("wallet not resumed")?.ready_evidence(),
+            &expected
+        );
+        assert_eq!(open_reader()?.ready_evidence(), &expected);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn pruning_waits_for_wallet_secondaries_to_close()
     -> Result<(), Box<dyn std::error::Error>> {
         use zinder_store::DerivedStoreRebuild;
