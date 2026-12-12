@@ -4052,6 +4052,14 @@ async fn migration_checks_the_ledger_even_with_a_current_header() -> Result<()> 
     assert_eq!(migration_status(env.write_pool_config()).await?, Some(1));
     assert_eq!(
         env.count_query(&format!(
+            "SELECT COUNT(instance_id) FROM {}.canonical_writer_fence",
+            env.schema_name
+        ))
+        .await?,
+        1
+    );
+    assert_eq!(
+        env.count_query(&format!(
             "SELECT COUNT(*) FROM {}.schema_migrations",
             env.schema_name
         ))
