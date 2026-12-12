@@ -200,7 +200,7 @@ presplit deterministically):
   of separate transaction and block blob copies.
 
 `SettledSegmentReaderCache` holds a thread-safe bounded-LRU lazy cache (default
-`1,024` entries) keyed by `(start_height, SettledSegmentKind)` with miss
+`1,024` segments per cache) keyed by `(start_height, SettledSegmentKind)` with miss
 singleflight deduplication. Opening `ZSHRNG02` never touches `ZSTSUP01` or
 `ZSBLKB01`, and opening `ZSTSUP01` never touches `ZSBLKB01`.
 
@@ -517,6 +517,21 @@ the publisher alternates between two canonical secondaries. See [Block range met
 All generations in one process share one block cache per store. The configured
 `block_cache_bytes` therefore bounds the process, not each generation. Each
 generation keeps its own table cache and memtables.
+
+On Unix, canonical generations opened with the same secondary resources can
+reuse the settled segment readers still in the cache. A read opens a reader
+only if the cache lacks one for that stride and module, for example after
+sealing, eviction, or the first request for a previously unread stride.
+Each cache holds up to 1,024 segments. Older caches stay alive until their
+generations close.
+
+Each generation checks that every admitted file is a regular file without
+following symlinks and samples the memory budget again. Sharing requires the
+same store key, path, directory device and inode, memory budget, and full
+identity of every previously measured stride, including evicted and unread
+strides. A replacement directory at the same path gets a new cache. Other
+platforms cannot verify directory identity and use a separate cache for each
+generation. Only a successful admission can update the shared cache.
 
 Each secondary replays the primary's write-ahead log into its own memtables.
 It can release those memtables after catch-up sees that the primary has flushed

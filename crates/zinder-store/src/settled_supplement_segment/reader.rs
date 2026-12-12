@@ -279,6 +279,8 @@ pub struct SettledSupplementSegmentReader<S = File> {
     source: SegmentSource<S>,
     index: SettledSupplementSegmentIndex,
     cache_id: Arc<()>,
+    #[cfg(test)]
+    chunk_decodes: std::sync::atomic::AtomicUsize,
 }
 
 impl SettledSupplementSegmentReader<File> {
@@ -356,6 +358,13 @@ impl<S: PositionalByteSource> SettledSupplementSegmentReader<S> {
         self.index.heap_metadata_bytes()
     }
 
+    /// Returns how many chunks this reader has read from its source, which
+    /// excludes chunks served from the decoded chunk cache.
+    #[cfg(test)]
+    pub(crate) fn chunk_decodes(&self) -> usize {
+        self.chunk_decodes.load(Ordering::Acquire)
+    }
+
     fn from_admitted(
         admitted: AdmittedSegmentContainer<S>,
         expected: &SupplementSegmentIdentity,
@@ -379,6 +388,8 @@ impl<S: PositionalByteSource> SettledSupplementSegmentReader<S> {
             source,
             index,
             cache_id: Arc::new(()),
+            #[cfg(test)]
+            chunk_decodes: std::sync::atomic::AtomicUsize::new(0),
         };
         if options.verify_full_payload {
             reader.verify_full_payload_with_raw(&header_bytes, &indexes_and_trailer)?;
@@ -765,6 +776,8 @@ impl<S: PositionalByteSource> SettledSupplementSegmentReader<S> {
                 .map_err(Into::into);
         }
         let range = step.compressed_range();
+        #[cfg(test)]
+        self.chunk_decodes.fetch_add(1, Ordering::AcqRel);
         let compressed = read_range_or_latch(&self.source, range, || {
             self.index.mark_chunk_invalid(chunk_idx);
         })?;

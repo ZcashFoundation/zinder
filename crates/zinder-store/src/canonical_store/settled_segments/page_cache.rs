@@ -1,6 +1,8 @@
 //! Page-cache policy for the settled corpus admitted by one canonical open.
 
-use std::num::NonZeroU64;
+use std::{num::NonZeroU64, sync::Arc};
+
+use zinder_core::BlockHeight;
 
 use crate::StoreRole;
 
@@ -11,10 +13,12 @@ use super::{
     },
 };
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Default)]
 pub(in crate::canonical_store) struct SettledSegmentPageCache {
     corpus_bytes: u64,
     memory_budget: Option<NonZeroU64>,
+    /// A stride stays pinned even when none of its readers are resident.
+    measured: Arc<[SettledSegmentIndexEntry]>,
 }
 
 impl SettledSegmentPageCache {
@@ -26,22 +30,59 @@ impl SettledSegmentPageCache {
         Ok(Self {
             corpus_bytes: corpus_bytes(root, entries)?,
             memory_budget,
+            measured: entries.into(),
         })
     }
 
+    /// Counts the strides of `entries` past the ones already counted, so
+    /// readers sharing this corpus can each report the same growth.
     pub(super) fn with_new_entries(
         self,
         root: &VerifiedDir,
         entries: &[SettledSegmentIndexEntry],
     ) -> Result<Self, SettledSegmentsError> {
+        let through = self.measured_through();
+        let unmeasured = entries.partition_point(|entry| {
+            through.is_some_and(|height| entry.end_block.height <= height)
+        });
+        // A stride another generation already counted still needs this
+        // generation's inventory check, and must carry the pin it was counted
+        // with; only its bytes are not counted twice.
+        let (counted, entries) = entries.split_at(unmeasured);
+        corpus_bytes(root, counted)?;
+        if let Some(conflict) = counted.iter().find(|entry| !self.contains(entry)) {
+            return Err(SettledSegmentsError::ChainLinkage(format!(
+                "settled segment at start_height {} does not match the counted corpus",
+                conflict.start_height.value()
+            )));
+        }
+        if entries.is_empty() {
+            return Ok(self);
+        }
         let added = corpus_bytes(root, entries)?;
         Ok(Self {
             corpus_bytes: add_bytes(self.corpus_bytes, added)?,
+            measured: self.measured.iter().chain(entries).cloned().collect(),
             ..self
         })
     }
 
-    fn constrained_budget(self) -> Option<NonZeroU64> {
+    pub(super) fn measured_through(&self) -> Option<BlockHeight> {
+        self.measured.last().map(|entry| entry.end_block.height)
+    }
+
+    pub(super) fn extends(&self, previous: &Self) -> bool {
+        self.memory_budget == previous.memory_budget
+            && self.measured.starts_with(&previous.measured)
+    }
+
+    pub(super) fn contains(&self, pin: &SettledSegmentIndexEntry) -> bool {
+        self.measured
+            .binary_search_by_key(&pin.start_height, |entry| entry.start_height)
+            .is_ok_and(|position| self.measured[position] == *pin)
+    }
+
+    fn constrained_budget(&self) -> Option<NonZeroU64> {
         self.memory_budget
             .filter(|budget| budget.get() < self.corpus_bytes)
     }
@@ -50,7 +91,7 @@ impl SettledSegmentPageCache {
         clippy::cast_precision_loss,
         reason = "Prometheus gauges use f64 samples"
     )]
-    pub(super) fn record_admission(self, role: StoreRole, warn_if_constrained: bool) {
+    pub(super) fn record_admission(&self, role: StoreRole, warn_if_constrained: bool) {
         let store_role = role.as_str();
         let corpus_bytes = self.corpus_bytes;
         let budget_bytes = self
@@ -74,7 +115,7 @@ impl SettledSegmentPageCache {
         }
     }
 
-    pub(super) fn constrained(self) -> bool {
+    pub(super) fn constrained(&self) -> bool {
         self.constrained_budget().is_some()
     }
 }
@@ -137,6 +178,7 @@ fn scan_cache_is_constrained_only_when_the_corpus_exceeds_a_finite_budget() {
         let page_cache = SettledSegmentPageCache {
             corpus_bytes: 1024,
             memory_budget: budget,
+            measured: Arc::default(),
         };
         assert_eq!(page_cache.constrained(), expected);
     }

@@ -4,12 +4,12 @@
 use std::{collections::HashMap, fmt, io, num::NonZeroU64, path::Path, sync::Arc};
 
 use parking_lot::{Condvar, Mutex, RwLock};
-use zinder_core::{BlockHeight, BlockId};
+use zinder_core::BlockHeight;
 
 use crate::{
     StoreRole, container_memory_budget_bytes,
     settled_raw_block_segment::{
-        RawBlockSegmentIdentity, SettledRawBlockSegmentError, SettledRawBlockSegmentOpenOptions,
+        SettledRawBlockSegmentError, SettledRawBlockSegmentOpenOptions,
         SettledRawBlockSegmentReader,
     },
     settled_segment_metrics::{
@@ -17,20 +17,18 @@ use crate::{
     },
     settled_shielded_segment::{
         SettledShieldedSegmentError, SettledShieldedSegmentOpenOptions,
-        SettledShieldedSegmentReader, ShieldedSegmentIdentity,
+        SettledShieldedSegmentReader,
     },
     settled_supplement_segment::{
         SettledSupplementSegmentError, SettledSupplementSegmentOpenOptions,
-        SettledSupplementSegmentReader, SupplementSegmentIdentity,
+        SettledSupplementSegmentReader,
     },
 };
 
-use super::super::CanonicalSequenceCheckpoint;
 use super::{
     SettledSegmentsError, VerifiedDir,
     layout::{
-        SEGMENTS_DIR_NAME, SettledSegmentIndexEntry, SettledSegmentKind, SettledSegmentModules,
-        format_segment_filename,
+        SEGMENTS_DIR_NAME, SettledSegmentIndexEntry, SettledSegmentKind, format_segment_filename,
     },
     page_cache::SettledSegmentPageCache,
     verification_record::{FileStamp, PayloadVouchers},
@@ -38,6 +36,96 @@ use super::{
 
 /// Default shared bounded-LRU segment reader capacity (`1,024` segments).
 pub(crate) const DEFAULT_SETTLED_SEGMENT_READER_CACHE_CAPACITY: usize = 1_024;
+
+/// The settled segment reader cache that the canonical secondaries opened
+/// with one [`crate::SharedSecondaryResources`] read through.
+///
+/// A serving process opens a secondary generation for each new pair, and
+/// generations of one store admit the same immutable settled strides, so one
+/// cache lets a new generation read through the readers its predecessors
+/// opened instead of opening and authenticating them again. A generation that
+/// admits another store, memory budget, or settled prefix starts a new
+/// cache. Older generations keep their cache until they close.
+#[derive(Clone, Default)]
+pub(crate) struct SharedSettledSegmentReaders {
+    current: Arc<Mutex<Option<SharedReaderCache>>>,
+}
+
+struct SharedReaderCache {
+    store_key: [u8; 32],
+    cache: Arc<SettledSegmentReaderCache>,
+}
+
+impl SharedSettledSegmentReaders {
+    /// Commits a private candidate only after all admission checks succeed.
+    pub(in crate::canonical_store) fn commit(
+        &self,
+        store_key: &[u8; 32],
+        candidate: &mut Arc<SettledSegmentReaderCache>,
+        role: StoreRole,
+        warn_if_constrained: bool,
+    ) {
+        let mut current = self.current.lock();
+        if let Some(shared) = current.as_ref() {
+            let measured = candidate.inner.lock().page_cache.clone();
+            let mut inner = shared.cache.inner.lock();
+            let same_store = shared.store_key == *store_key
+                && shared.cache.root_dir.still_opens(&candidate.root_dir);
+            if same_store && inner.page_cache.measured_through() > measured.measured_through() {
+                // A slower generation keeps its own cache and cannot roll back
+                // the shared slot or its gauges. Another store always takes
+                // the slot, so a retired store's readers are not kept alive.
+                return;
+            }
+            if same_store
+                && measured.extends(&inner.page_cache)
+                && inner
+                    .slots
+                    .values()
+                    .all(|slot| measured.contains(&slot.pin))
+                && inner
+                    .inflight
+                    .values()
+                    .all(|load| measured.contains(&load.pin))
+            {
+                SettledSegmentReaderCache::adopt_corpus_locked(
+                    &mut inner,
+                    &shared.cache.metrics,
+                    measured,
+                );
+                shared.cache.replace_payload_vouchers(std::mem::take(
+                    &mut *candidate.payload_vouchers.write(),
+                ));
+                inner.page_cache.record_admission(role, warn_if_constrained);
+                drop(inner);
+                *candidate = Arc::clone(&shared.cache);
+                return;
+            }
+        }
+        candidate.record_corpus_admission_transition(role, warn_if_constrained);
+        *current = Some(SharedReaderCache {
+            store_key: *store_key,
+            cache: Arc::clone(candidate),
+        });
+    }
+
+    #[cfg(test)]
+    pub(super) fn admit(
+        &self,
+        store_root: &Path,
+        store_key: &[u8; 32],
+        entries: &[SettledSegmentIndexEntry],
+    ) -> Result<Arc<SettledSegmentReaderCache>, SettledSegmentsError> {
+        let mut candidate = SettledSegmentReaderCache::with_admitted_corpus(store_root, entries)?;
+        self.commit(
+            store_key,
+            &mut candidate,
+            StoreRole::CanonicalSecondary,
+            true,
+        );
+        Ok(candidate)
+    }
+}
 
 /// Bundle of shared authenticated readers for one settled segment stride.
 #[cfg(test)]
@@ -63,30 +151,7 @@ impl fmt::Debug for CachedSettledSegmentReaders {
     }
 }
 
-#[derive(Clone, Eq, PartialEq)]
-struct CacheIdentityPin {
-    start_height: BlockHeight,
-    end_block: BlockId,
-    modules: SettledSegmentModules,
-    shielded_identity: ShieldedSegmentIdentity,
-    supplement_identity: Option<SupplementSegmentIdentity>,
-    raw_block_identity: Option<RawBlockSegmentIdentity>,
-    end_sequence_checkpoint: CanonicalSequenceCheckpoint,
-}
-
-impl CacheIdentityPin {
-    fn from_entry(entry: &SettledSegmentIndexEntry) -> Self {
-        Self {
-            start_height: entry.start_height,
-            end_block: entry.end_block,
-            modules: entry.modules,
-            shielded_identity: entry.shielded_identity,
-            supplement_identity: entry.supplement_identity,
-            raw_block_identity: entry.raw_block_identity,
-            end_sequence_checkpoint: entry.end_sequence_checkpoint,
-        }
-    }
-}
+type CacheIdentityPin = SettledSegmentIndexEntry;
 
 #[derive(Clone)]
 enum LoadedModuleReader {
@@ -478,29 +543,19 @@ enum MissAcquisition {
 pub(crate) struct SupplementOpenClaim<'a> {
     leader: InflightLeaderGuard<'a>,
     entry: &'a SettledSegmentIndexEntry,
-    expected_pin: CacheIdentityPin,
 }
 
 impl SupplementOpenClaim<'_> {
     /// Opens the claimed reader, caches it, and hands it to every caller
     /// waiting on the claim.
     pub(crate) fn open(self) -> Result<Arc<SettledSupplementSegmentReader>, SettledSegmentsError> {
-        let Self {
-            mut leader,
-            entry,
-            expected_pin,
-        } = self;
+        let Self { mut leader, entry } = self;
         let cache = leader.cache;
         let inflight = Arc::clone(&leader.inflight);
         // The open below publishes the outcome to the waiters itself.
         leader.active = false;
         drop(leader);
-        match cache.execute_leader_open(
-            entry,
-            SettledSegmentKind::Supplement,
-            &expected_pin,
-            &inflight,
-        )? {
+        match cache.execute_leader_open(entry, SettledSegmentKind::Supplement, &inflight)? {
             LoadedModuleReader::Supplement(reader) => Ok(reader),
             LoadedModuleReader::Shielded(_) | LoadedModuleReader::RawBlock(_) => {
                 Err(SettledSegmentsError::ChainLinkage(
@@ -625,15 +680,17 @@ impl SettledSegmentReaderCache {
         role: StoreRole,
         warn_if_constrained: bool,
     ) {
-        let page_cache = self.inner.lock().page_cache;
-        page_cache.record_admission(role, warn_if_constrained);
+        // Recorded under the lock, so a concurrent corpus growth cannot
+        // publish its newer measurement before this one.
+        let inner = self.inner.lock();
+        inner.page_cache.record_admission(role, warn_if_constrained);
     }
 
     pub(in crate::canonical_store) fn prepare_corpus_growth(
         &self,
         entries: &[SettledSegmentIndexEntry],
     ) -> Result<SettledSegmentPageCache, SettledSegmentsError> {
-        let page_cache = self.inner.lock().page_cache;
+        let page_cache = self.inner.lock().page_cache.clone();
         page_cache.with_new_entries(&self.root_dir, entries)
     }
 
@@ -643,15 +700,36 @@ impl SettledSegmentReaderCache {
         role: StoreRole,
     ) {
         let mut inner = self.inner.lock();
+        let changed = Self::adopt_corpus_locked(&mut inner, &self.metrics, page_cache);
+        // Records the measurement the cache keeps, not `page_cache`, which an
+        // older growth may have lost to a newer one. Recorded under the lock,
+        // so the gauges never step back to an older measurement.
+        inner.page_cache.record_admission(role, changed);
+    }
+
+    /// Adopts `page_cache` unless this cache already counts a longer corpus,
+    /// returning whether the scan policy changed.
+    fn adopt_corpus_locked(
+        inner: &mut LruReaderState,
+        metrics: &CacheMetrics,
+        page_cache: SettledSegmentPageCache,
+    ) -> bool {
+        if page_cache.measured_through() < inner.page_cache.measured_through() {
+            return false;
+        }
         let changed = inner.page_cache.constrained() != page_cache.constrained();
         inner.page_cache = page_cache;
         if changed {
             inner.generation = inner.generation.wrapping_add(1);
-            inner.clear_resident_readers(&self.metrics);
+            inner.clear_resident_readers(metrics);
             inner.inflight.clear();
         }
-        drop(inner);
-        page_cache.record_admission(role, changed);
+        changed
+    }
+
+    #[cfg(all(test, unix))]
+    pub(in crate::canonical_store) fn measured_through(&self) -> Option<BlockHeight> {
+        self.inner.lock().page_cache.measured_through()
     }
 
     pub(in crate::canonical_store) fn constrained(&self) -> bool {
@@ -730,8 +808,7 @@ impl SettledSegmentReaderCache {
             return Ok(None);
         }
         let kind = SettledSegmentKind::Supplement;
-        let expected_pin = CacheIdentityPin::from_entry(entry);
-        match self.lookup_or_claim_miss(entry.start_height, kind, &expected_pin)? {
+        match self.lookup_or_claim_miss(entry.start_height, kind, entry)? {
             MissAcquisition::Lead(inflight) => {
                 self.metrics.for_kind(kind).misses.increment(1);
                 Ok(Some(SupplementOpenClaim {
@@ -745,7 +822,6 @@ impl SettledSegmentReaderCache {
                         active: true,
                     },
                     entry,
-                    expected_pin,
                 }))
             }
             MissAcquisition::Hit(_) | MissAcquisition::Wait(_) => Ok(None),
@@ -897,12 +973,11 @@ impl SettledSegmentReaderCache {
         raw_block: Option<Arc<SettledRawBlockSegmentReader>>,
     ) -> Result<(), SettledSegmentsError> {
         entry.validate()?;
-        let expected_pin = CacheIdentityPin::from_entry(entry);
         let mut guard = self.inner.lock();
         self.insert_module_into_slot(
             &mut guard,
             entry.start_height,
-            &expected_pin,
+            entry,
             LoadedModuleReader::Shielded(shielded),
         )
         .map_err(|failure| failure.to_error())?;
@@ -910,7 +985,7 @@ impl SettledSegmentReaderCache {
             self.insert_module_into_slot(
                 &mut guard,
                 entry.start_height,
-                &expected_pin,
+                entry,
                 LoadedModuleReader::Supplement(sup_reader),
             )
             .map_err(|failure| failure.to_error())?;
@@ -919,7 +994,7 @@ impl SettledSegmentReaderCache {
             self.insert_module_into_slot(
                 &mut guard,
                 entry.start_height,
-                &expected_pin,
+                entry,
                 LoadedModuleReader::RawBlock(raw_reader),
             )
             .map_err(|failure| failure.to_error())?;
@@ -931,12 +1006,11 @@ impl SettledSegmentReaderCache {
         &self,
         entry: &SettledSegmentIndexEntry,
     ) -> Result<(), SettledSegmentsError> {
-        let expected_pin = CacheIdentityPin::from_entry(entry);
         let guard = self.inner.lock();
         let mismatch = guard
             .slots
             .get(&entry.start_height)
-            .is_some_and(|slot| slot.pin != expected_pin);
+            .is_some_and(|slot| slot.pin != *entry);
         drop(guard);
         if mismatch {
             return Err(SettledSegmentsError::ChainLinkage(format!(
@@ -953,8 +1027,7 @@ impl SettledSegmentReaderCache {
         kind: SettledSegmentKind,
     ) -> Result<LoadedModuleReader, SettledSegmentsError> {
         entry.validate()?;
-        let expected_pin = CacheIdentityPin::from_entry(entry);
-        let acquisition = self.lookup_or_claim_miss(entry.start_height, kind, &expected_pin)?;
+        let acquisition = self.lookup_or_claim_miss(entry.start_height, kind, entry)?;
         let metrics = self.metrics.for_kind(kind);
         if matches!(acquisition, MissAcquisition::Hit(_)) {
             metrics.hits.increment(1);
@@ -978,9 +1051,7 @@ impl SettledSegmentReaderCache {
                 drop(state_guard);
                 outcome
             }
-            MissAcquisition::Lead(inflight) => {
-                self.execute_leader_open(entry, kind, &expected_pin, &inflight)
-            }
+            MissAcquisition::Lead(inflight) => self.execute_leader_open(entry, kind, &inflight),
         }
     }
 
@@ -1027,7 +1098,6 @@ impl SettledSegmentReaderCache {
         &self,
         entry: &SettledSegmentIndexEntry,
         kind: SettledSegmentKind,
-        expected_pin: &CacheIdentityPin,
         inflight: &Arc<InflightLoad>,
     ) -> Result<LoadedModuleReader, SettledSegmentsError> {
         let key = InflightKey {
@@ -1051,7 +1121,7 @@ impl SettledSegmentReaderCache {
         let open_started = std::time::Instant::now();
         let loaded = open_single_module(self, entry, kind)
             .map_err(|err| CachedOpenFailure::from_error(&err));
-        let final_result = self.commit_leader_outcome(key, expected_pin, inflight, loaded);
+        let final_result = self.commit_leader_outcome(key, entry, inflight, loaded);
         if let Ok(reader) = &final_result {
             let elapsed = open_started.elapsed();
             self.metrics

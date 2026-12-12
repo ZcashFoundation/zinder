@@ -278,6 +278,25 @@ impl VerifiedDir {
         &self.display_path
     }
 
+    /// True only when both handles prove the same directory identity at
+    /// the same path. Non-Unix handles cannot establish that identity.
+    pub(super) fn still_opens(&self, current: &Self) -> bool {
+        if self.display_path != current.display_path {
+            return false;
+        }
+        #[cfg(unix)]
+        {
+            matches!(
+                (rustix::fs::fstat(&self.fd), rustix::fs::fstat(&current.fd)),
+                (Ok(opened), Ok(now)) if opened.st_dev == now.st_dev && opened.st_ino == now.st_ino
+            )
+        }
+        #[cfg(not(unix))]
+        {
+            false
+        }
+    }
+
     pub(super) fn try_clone(&self) -> Result<Self, SettledSegmentsError> {
         #[cfg(unix)]
         {

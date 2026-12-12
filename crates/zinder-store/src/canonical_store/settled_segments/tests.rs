@@ -52,7 +52,10 @@ use super::super::live_tail::{
 };
 use super::{
     SettledSegmentsError, VerifiedDir,
-    cache::{DEFAULT_SETTLED_SEGMENT_READER_CACHE_CAPACITY, SettledSegmentReaderCache},
+    cache::{
+        DEFAULT_SETTLED_SEGMENT_READER_CACHE_CAPACITY, SettledSegmentReaderCache,
+        SharedSettledSegmentReaders,
+    },
     layout::{
         CanonicalSegmentsManifest, SEGMENTS_DIR_NAME, SEGMENTS_MANIFEST_FILE_NAME,
         SEGMENTS_STAGING_DIR_NAME, SETTLED_SEGMENT_INDEX_FORMAT_V1, SettledSegmentFilePaths,
@@ -1426,6 +1429,283 @@ fn reader_cache_enforces_lru_eviction_and_identity_checks() -> TestResult {
     assert!(!cache.evict(entry_2.start_height));
     cache.clear();
     assert!(cache.is_empty());
+    Ok(())
+}
+
+#[test]
+fn shared_readers_pin_even_unopened_strides() -> TestResult {
+    let dir = TempDir::new()?;
+    let entries = seal_multi_test_strides(dir.path(), 2, 4, SettledSegmentModules::default())?;
+    let shared = SharedSettledSegmentReaders::default();
+    let key = [1; 32];
+    let first = shared.admit(dir.path(), &key, &entries)?;
+    let mut changed = entries.clone();
+    let checkpoint = entries[0].end_sequence_checkpoint;
+    changed[0].end_sequence_checkpoint = CanonicalSequenceCheckpoint::from_admitted_parts(
+        checkpoint.through(),
+        checkpoint.retained_block_count(),
+        checkpoint.sequence_digest(),
+        checkpoint.logical_replay_bytes() + 1,
+    );
+    let second = shared.admit(dir.path(), &key, &changed)?;
+    assert!(!Arc::ptr_eq(&first, &second));
+    for (cache, entry) in [(&first, &entries[0]), (&second, &changed[0])] {
+        let reader = cache.get_or_open_shielded(entry)?;
+        let range = BlockHeightRange::inclusive(entry.start_height, entry.end_block.height);
+        assert_eq!(
+            reader
+                .read_default_range(range, HeightOrder::Ascending)?
+                .len(),
+            4
+        );
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn a_shorter_unread_corpus_keeps_the_longer_cache_in_the_shared_slot() -> TestResult {
+    let dir = TempDir::new()?;
+    let entries = seal_multi_test_strides(dir.path(), 2, 4, SettledSegmentModules::default())?;
+    let shared = SharedSettledSegmentReaders::default();
+    let key = [1; 32];
+    let first = shared.admit(dir.path(), &key, &entries)?;
+    let shorter = shared.admit(dir.path(), &key, &entries[..1])?;
+    assert!(!Arc::ptr_eq(&first, &shorter));
+    assert!(Arc::ptr_eq(
+        &first,
+        &shared.admit(dir.path(), &key, &entries)?
+    ));
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn a_shorter_corpus_of_another_store_takes_the_shared_slot() -> TestResult {
+    let dir = TempDir::new()?;
+    let entries = seal_multi_test_strides(dir.path(), 2, 4, SettledSegmentModules::default())?;
+    let shared = SharedSettledSegmentReaders::default();
+    shared.admit(dir.path(), &[1; 32], &entries)?;
+    let rebuilt = shared.admit(dir.path(), &[2; 32], &entries[..1])?;
+    assert!(Arc::ptr_eq(
+        &rebuilt,
+        &shared.admit(dir.path(), &[2; 32], &entries[..1])?
+    ));
+    Ok(())
+}
+
+#[test]
+fn corpus_growth_rechecks_strides_another_generation_counted() -> TestResult {
+    let dir = TempDir::new()?;
+    let entries = seal_multi_test_strides(dir.path(), 2, 4, SettledSegmentModules::default())?;
+    let cache = SettledSegmentReaderCache::with_admitted_corpus(dir.path(), &entries)?;
+    cache.prepare_corpus_growth(&entries[1..])?;
+
+    let mut changed = entries[1].clone();
+    changed.shielded_identity.sha256[0] ^= 0x01;
+    assert!(matches!(
+        cache.prepare_corpus_growth(std::slice::from_ref(&changed)),
+        Err(SettledSegmentsError::ChainLinkage(_))
+    ));
+
+    fs::remove_file(SettledSegmentFilePaths::for_entry(dir.path(), &entries[1])?.shielded)?;
+    assert!(matches!(
+        cache.prepare_corpus_growth(&entries[1..]),
+        Err(SettledSegmentsError::InvalidLayout(_))
+    ));
+    Ok(())
+}
+
+#[test]
+fn shared_readers_resample_the_budget_in_both_directions() -> TestResult {
+    let dir = TempDir::new()?;
+    let entries = seal_multi_test_strides(dir.path(), 1, 4, SettledSegmentModules::default())?;
+    let shared = SharedSettledSegmentReaders::default();
+    let admit = |budget| -> Result<_, SettledSegmentsError> {
+        let mut cache =
+            SettledSegmentReaderCache::with_corpus_budget(dir.path(), &entries, budget)?;
+        shared.commit(
+            &[1; 32],
+            &mut cache,
+            crate::StoreRole::CanonicalSecondary,
+            true,
+        );
+        Ok(cache)
+    };
+    let initial = admit(None)?;
+    let constrained = admit(NonZeroU64::new(1))?;
+    let restored = admit(None)?;
+    assert!(!initial.constrained());
+    assert!(constrained.constrained());
+    assert!(!restored.constrained());
+    assert!(!Arc::ptr_eq(&initial, &constrained));
+    assert!(!Arc::ptr_eq(&constrained, &restored));
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn shared_readers_serve_a_generation_only_the_strides_it_admits() -> TestResult {
+    let dir = TempDir::new()?;
+    let modules = SettledSegmentModules {
+        supplement: true,
+        raw_bodies: true,
+    };
+    let config =
+        SettledSegmentSealerConfig::new(Network::ZcashRegtest, TEST_SCHEMA_VERSION, modules)
+            .with_segment_blocks(4);
+    let mut sealer = SettledSegmentSealer::new(dir.path(), config, None)?;
+    let entry_1 = push_synthetic_range(&mut sealer, 1..=4, true)?.ok_or("entry 1")?;
+    let entry_2 = push_synthetic_range(&mut sealer, 5..=8, true)?.ok_or("entry 2")?;
+    let both = [entry_1.clone(), entry_2.clone()];
+    let shared = SharedSettledSegmentReaders::default();
+    let store_key = [1_u8; 32];
+
+    let first = shared.admit(dir.path(), &store_key, std::slice::from_ref(&entry_1))?;
+    let reader = first.get_or_open_shielded(&entry_1)?;
+    // A later generation of the same store that admits more strides reads
+    // through the readers the first one opened.
+    let grown = shared.admit(dir.path(), &store_key, &both)?;
+    assert!(Arc::ptr_eq(&first, &grown));
+    assert!(Arc::ptr_eq(&reader, &grown.get_or_open_shielded(&entry_1)?));
+    assert_eq!(grown.open_count(SettledSegmentKind::Shielded), 1);
+
+    // A replaced stride gets a new cache, so its old reader is never served for it.
+    let mut replaced = entry_1.clone();
+    replaced.shielded_identity.sha256[0] ^= 0x01;
+    let after_replace =
+        shared.admit(dir.path(), &store_key, &[replaced.clone(), entry_2.clone()])?;
+    assert!(!Arc::ptr_eq(&first, &after_replace));
+    assert!(!after_replace.contains_module(entry_1.start_height, SettledSegmentKind::Shielded));
+    assert!(after_replace.get_or_open_shielded(&replaced).is_err());
+    // The generation that admitted the old stride keeps its reader.
+    assert!(Arc::ptr_eq(&reader, &first.get_or_open_shielded(&entry_1)?));
+
+    // A removed stride also gets a new cache.
+    let current = shared.admit(dir.path(), &store_key, &both)?;
+    current.get_or_open_shielded(&entry_2)?;
+    let after_remove = shared.admit(dir.path(), &store_key, std::slice::from_ref(&entry_1))?;
+    assert!(!Arc::ptr_eq(&current, &after_remove));
+    assert!(!after_remove.contains_module(entry_2.start_height, SettledSegmentKind::Shielded));
+
+    // Another store at the same path gets a new cache.
+    let other_store = shared.admit(dir.path(), &[2_u8; 32], std::slice::from_ref(&entry_1))?;
+    assert!(!Arc::ptr_eq(&after_remove, &other_store));
+    Ok(())
+}
+
+#[test]
+fn an_older_corpus_growth_admitted_last_keeps_the_newer_gauges() -> TestResult {
+    let dir = TempDir::new()?;
+    let entries = seal_multi_test_strides(
+        dir.path(),
+        3,
+        4,
+        SettledSegmentModules {
+            supplement: true,
+            raw_bodies: true,
+        },
+    )?;
+    let mut corpus_bytes = 0;
+    for entry in &entries {
+        let paths = SettledSegmentFilePaths::for_entry(dir.path(), entry)?;
+        for path in [Some(paths.shielded), paths.supplement, paths.raw_block]
+            .into_iter()
+            .flatten()
+        {
+            corpus_bytes += fs::metadata(path)?.len();
+        }
+    }
+    let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+    let _recorder = metrics::set_default_local_recorder(&recorder);
+    let cache = SettledSegmentReaderCache::with_corpus_budget(
+        dir.path(),
+        &entries[..1],
+        NonZeroU64::new(1),
+    )?;
+    // Two generations prepare growth from the same corpus, and the one that
+    // saw fewer strides is admitted last.
+    let older = cache.prepare_corpus_growth(&entries[1..2])?;
+    let newer = cache.prepare_corpus_growth(&entries[1..])?;
+    cache.admit_corpus_growth(newer, crate::StoreRole::CanonicalSecondary);
+    cache.admit_corpus_growth(older, crate::StoreRole::CanonicalSecondary);
+    let metrics = recorder.handle().render();
+    for metric in ["corpus_bytes", "corpus_to_budget_ratio"] {
+        let expected = format!(
+            "zinder_store_settled_segment_{metric}{{store_role=\"canonical_secondary\"}} {corpus_bytes}"
+        );
+        assert!(
+            metrics.lines().any(|line| line == expected),
+            "missing {expected} in {metrics}"
+        );
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn shared_readers_do_not_serve_a_store_replaced_at_the_same_path() -> TestResult {
+    fn copy_tree(from: &Path, to: &Path) -> io::Result<()> {
+        fs::create_dir(to)?;
+        for child in fs::read_dir(from)? {
+            let child = child?;
+            let target = to.join(child.file_name());
+            if child.file_type()?.is_dir() {
+                copy_tree(&child.path(), &target)?;
+            } else {
+                fs::copy(child.path(), target)?;
+            }
+        }
+        Ok(())
+    }
+
+    let dir = TempDir::new()?;
+    let source = dir.path().join("source");
+    let primary = dir.path().join("primary");
+    fs::create_dir(&source)?;
+    let entries = seal_multi_test_strides(
+        &source,
+        2,
+        4,
+        SettledSegmentModules {
+            supplement: true,
+            raw_bodies: true,
+        },
+    )?;
+    let [entry_1, entry_2] = entries.as_slice() else {
+        return Err("expected two strides".into());
+    };
+    // The store first holds only the first stride.
+    copy_tree(&source, &primary)?;
+    let paths_2 = SettledSegmentFilePaths::for_entry(&primary, entry_2)?;
+    for path in [
+        Some(paths_2.shielded),
+        paths_2.supplement,
+        paths_2.raw_block,
+    ]
+    .into_iter()
+    .flatten()
+    {
+        fs::remove_file(path)?;
+    }
+    let shared = SharedSettledSegmentReaders::default();
+    let store_key = [1_u8; 32];
+    let first = shared.admit(&primary, &store_key, std::slice::from_ref(entry_1))?;
+    let reader = first.get_or_open_shielded(entry_1)?;
+
+    // A copy that keeps the store key, and so the same strides and key,
+    // replaces it at the same path and adds the second stride.
+    fs::rename(&primary, dir.path().join("retired"))?;
+    copy_tree(&source, &primary)?;
+    let replaced = shared.admit(&primary, &store_key, &entries)?;
+    assert!(!Arc::ptr_eq(&first, &replaced));
+    assert!(!Arc::ptr_eq(
+        &reader,
+        &replaced.get_or_open_shielded(entry_1)?
+    ));
+    replaced.get_or_open_shielded(entry_2)?;
+    // The generation on the old store keeps its reader.
+    assert!(Arc::ptr_eq(&reader, &first.get_or_open_shielded(entry_1)?));
     Ok(())
 }
 
