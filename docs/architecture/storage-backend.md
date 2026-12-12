@@ -774,8 +774,28 @@ The `zinder index` writer holds its lease for 30 seconds. While it waits for
 its node, it renews the lease every 10 seconds. This covers each node
 request, the wait at the tip, and the backoff after a failed request. A node
 request can therefore take longer than the lease. Each commit also renews the
-lease in its own transaction. If a renewal or a commit finds that the lease
-expired or that a newer term holds it, the writer stops.
+lease in its own transaction. A renewal or commit under an expired or
+superseded term fails and stops the writer.
+
+The fence identifies a writer slot by `owner_id`. By default each process
+chooses a random name. With `storage.postgres.writer_id` set, a replacement
+process can reclaim the same slot before the lease expires. A different slot
+must wait for release or expiry. Each takeover advances the lease term.
+The previous process cannot renew, write, or release the replacement's leases.
+
+Before its first claim, the writer generates its `instance_id` UUID and reads
+the slot's current term and UUID, or records that the slot is empty. The
+first claim and any retry can take the slot only if that observation still
+matches or the row already carries the writer's UUID. A disconnect before
+the write returns or after it commits cannot let a retry displace a
+replacement. After a confirmed claim, only the matching UUID permits
+recovery, even after expiry.
+
+If the database connection fails or a writer read exceeds its client deadline,
+ingest retries in process with a one-second delay. Ingest reopens the
+published tip under a new term and recertifies the mempool, so it can observe
+a commit whose acknowledgement was lost. If construction never published a
+ready store, ingest starts construction again.
 
 On orderly shutdown or when ingest reaches its target height, the writer stops
 the mempool worker and attempts to release both leases within three seconds,

@@ -12,6 +12,7 @@ use tokio_util::sync::CancellationToken;
 use zinder_runtime::ComposedReadiness;
 use zinder_source::ZebraJsonRpcSource;
 
+mod lease_recovery;
 mod nu8_chain;
 mod tree_state_verification;
 
@@ -310,19 +311,7 @@ impl SlowNodeFollower {
             Self::REQUEST_TIMEOUT,
         )?);
         fixture.nodes = zinder_source::NodeSet::new(endpoint, []).0;
-        let delayed_upgrades = zinder_testkit::sample_regtest_upgrade_activations()
-            .activations()
-            .iter()
-            .cloned()
-            .map(|mut upgrade| {
-                upgrade.activation_height = BlockHeight::new(1_000);
-                upgrade
-            })
-            .collect();
-        let activations = Arc::new(zinder_core::NetworkUpgradeActivations::new(
-            zinder_core::Network::ZcashRegtest,
-            delayed_upgrades,
-        )?);
+        let activations = Self::activations()?;
         let config = fixture_writer_config(&fixture)?;
         let reorg = zinder_store::CanonicalReorgPolicy::new(
             fixture.command_config.runtime_config.reorg_window_blocks,
@@ -343,6 +332,24 @@ impl SlowNodeFollower {
             next_tip,
             checkpoint_read,
         })
+    }
+
+    fn activations() -> eyre::Result<Arc<zinder_core::NetworkUpgradeActivations>> {
+        use zinder_core::BlockHeight;
+
+        let delayed_upgrades = zinder_testkit::sample_regtest_upgrade_activations()
+            .activations()
+            .iter()
+            .cloned()
+            .map(|mut upgrade| {
+                upgrade.activation_height = BlockHeight::new(1_000);
+                upgrade
+            })
+            .collect();
+        Ok(Arc::new(zinder_core::NetworkUpgradeActivations::new(
+            zinder_core::Network::ZcashRegtest,
+            delayed_upgrades,
+        )?))
     }
 
     /// Opens the store as the fixture's owner with a [`SHORT_WRITER_LEASE`].
@@ -922,12 +929,13 @@ async fn postgres_ingest_keeps_tip_refusal_while_rechecking_a_decodable_hold() -
 }
 
 async fn record_earlier_writer_hold(
-    mut config: zinder_postgres::PostgresWriterConfig,
+    config: zinder_postgres::PostgresWriterConfig,
     reorg: zinder_store::CanonicalReorgPolicy,
     activations: &zinder_core::NetworkUpgradeActivations,
     hold: zinder_postgres::PostgresWriterUpgradePark,
 ) -> eyre::Result<()> {
-    config.owner_id = "earlier-build".to_owned();
+    let config =
+        zinder_postgres::PostgresWriterConfig::new(config.pool, config.blob_store, "earlier-build");
     let writer = zinder_postgres::PostgresCanonicalWriter::open_ready(
         config,
         activations.network(),
@@ -1181,8 +1189,11 @@ async fn open_successor_writer(
     reorg: zinder_store::CanonicalReorgPolicy,
     activations: &zinder_core::NetworkUpgradeActivations,
 ) -> eyre::Result<zinder_postgres::PostgresCanonicalWriter> {
-    let mut successor = fixture_config;
-    successor.owner_id = "fixture-successor".to_owned();
+    let successor = zinder_postgres::PostgresWriterConfig::new(
+        fixture_config.pool,
+        fixture_config.blob_store,
+        "fixture-successor",
+    );
     Ok(zinder_postgres::PostgresCanonicalWriter::open_ready(
         successor,
         activations.network(),
@@ -1834,7 +1845,7 @@ struct PostgresIngestFixture {
     nodes: zinder_source::NodeSet<super::IngestNodeEndpoint>,
     node_failover: Option<crate::NodeFailover>,
     cancel: CancellationToken,
-    _temporary: tempfile::TempDir,
+    temporary: tempfile::TempDir,
     server: zinder_testkit::JsonRpcTestServer,
 }
 
@@ -1863,32 +1874,46 @@ impl PostgresIngestFixture {
         activations: Arc<zinder_core::NetworkUpgradeActivations>,
         (readiness, cancel): (&ComposedReadiness, &CancellationToken),
     ) -> eyre::Result<()> {
-        use crate::writer::postgres_writer::{PostgresRunParams, run_postgres_ingest};
-
-        let mut writer_config =
-            super::canonical_writer_config(&self.command_config, Arc::clone(&activations));
-        writer_config
-            .follow
-            .node_failover
-            .clone_from(&self.node_failover);
-        let (outcome, monitor) = Box::pin(run_postgres_ingest(PostgresRunParams {
-            command_config: &self.command_config,
+        run_fixture_writer(
+            &self.command_config,
             nodes,
             activations,
-            writer_config,
-            readiness,
-            cancel,
-            endpoint_monitor: None,
-            verification: (
-                crate::HistoricalWorkGate::new(readiness.clone()),
-                crate::CanonicalStoreDamageSignal::default(),
-            ),
-        }))
-        .await;
-        outcome?;
-        assert!(monitor.is_none());
-        Ok(())
+            self.node_failover.clone(),
+            (readiness, cancel),
+        )
+        .await
     }
+}
+
+async fn run_fixture_writer(
+    command_config: &super::IngestCommandConfig,
+    nodes: &zinder_source::NodeSet<super::IngestNodeEndpoint>,
+    activations: Arc<zinder_core::NetworkUpgradeActivations>,
+    node_failover: Option<crate::NodeFailover>,
+    (readiness, cancel): (&ComposedReadiness, &CancellationToken),
+) -> eyre::Result<()> {
+    use crate::writer::postgres_writer::{PostgresRunParams, run_postgres_ingest};
+
+    let mut writer_config =
+        super::canonical_writer_config(command_config, Arc::clone(&activations));
+    writer_config.follow.node_failover = node_failover;
+    let (outcome, monitor) = Box::pin(run_postgres_ingest(PostgresRunParams {
+        command_config,
+        nodes,
+        activations,
+        writer_config,
+        readiness,
+        cancel,
+        endpoint_monitor: None,
+        verification: (
+            crate::HistoricalWorkGate::new(readiness.clone()),
+            crate::CanonicalStoreDamageSignal::default(),
+        ),
+    }))
+    .await;
+    outcome?;
+    assert!(monitor.is_none());
+    Ok(())
 }
 
 fn postgres_ingest_test_context(target: Option<u32>) -> eyre::Result<PostgresIngestFixture> {
@@ -1919,11 +1944,35 @@ fn postgres_ingest_fixture(
 ) -> eyre::Result<PostgresIngestFixture> {
     let temporary = tempfile::tempdir()?;
     let schema = format!("zpg_ingest_{}_{label}", std::process::id());
+    let config = fixture_ingest_config(
+        target,
+        server.url(),
+        schema,
+        temporary.path().display().to_string(),
+        None,
+    )?;
+    Ok(PostgresIngestFixture {
+        command_config: config,
+        nodes: json_rpc_nodes(&server)?,
+        node_failover: None,
+        cancel,
+        temporary,
+        server,
+    })
+}
+
+fn fixture_ingest_config(
+    target: Option<u32>,
+    node_url: String,
+    schema: String,
+    store_path: String,
+    writer_id: Option<&str>,
+) -> eyre::Result<super::IngestCommandConfig> {
     let url = std::env::var("ZINDER_TEST_POSTGRES_DATABASE_URL")?;
     let env = [
         ("ZINDER_DEPLOYMENT__PROFILE", "light-wallet".to_owned()),
         ("ZINDER_NETWORK__NAME", "zcash-regtest".to_owned()),
-        ("ZINDER_NODE__JSON_RPC_ADDR", server.url()),
+        ("ZINDER_NODE__JSON_RPC_ADDR", node_url),
         ("ZINDER_STORAGE__ENGINE", "postgres".to_owned()),
         ("ZINDER_STORAGE__POSTGRES__WRITE_URL", url),
         ("ZINDER_STORAGE__POSTGRES__SCHEMA", schema),
@@ -1935,28 +1984,22 @@ fn postgres_ingest_fixture(
             "ZINDER_INGEST__TREE_STATE_VERIFICATION__ENABLED",
             "false".to_owned(),
         ),
-        (
-            "ZINDER_STORAGE__SEGMENT_STORE__PATH",
-            temporary.path().display().to_string(),
-        ),
+        ("ZINDER_STORAGE__SEGMENT_STORE__PATH", store_path),
     ]
     .map(|(key, setting)| (key.to_owned(), setting));
-    let config = super::config::load_ingest_config_with_env(
+    Ok(super::config::load_ingest_config_with_env(
         None,
         super::IngestConfigOverrides {
             target_height: target,
             ..Default::default()
         },
-        env,
-    )?;
-    Ok(PostgresIngestFixture {
-        command_config: config,
-        nodes: json_rpc_nodes(&server)?,
-        node_failover: None,
-        cancel,
-        _temporary: temporary,
-        server,
-    })
+        env.into_iter().chain(writer_id.map(|id| {
+            (
+                "ZINDER_STORAGE__POSTGRES__WRITER_ID".to_owned(),
+                id.to_owned(),
+            )
+        })),
+    )?)
 }
 
 fn json_rpc_nodes(

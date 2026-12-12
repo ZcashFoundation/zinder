@@ -1,116 +1,15 @@
-use std::io;
-
-use parking_lot::Mutex;
-use tokio::{
-    io::{AsyncReadExt as _, AsyncWriteExt as _},
-    net::{TcpListener, TcpStream, tcp},
-    sync::oneshot,
-    task::{JoinHandle, JoinSet},
-};
 use zinder_postgres::PostgresFeeCommitFence;
+use zinder_testkit::postgres::CommitProxy;
 
 use super::*;
-
-pub(super) struct CommitProxy {
-    address: std::net::SocketAddr,
-    intercept: Arc<Mutex<Option<oneshot::Sender<()>>>>,
-    relay: JoinHandle<io::Result<()>>,
-}
-
-impl CommitProxy {
-    pub(super) async fn start(upstream: &url::Url) -> Result<Self> {
-        let host = upstream
-            .host_str()
-            .ok_or_else(|| eyre!("missing postgres host"))?;
-        let upstream = (host.to_owned(), upstream.port().unwrap_or(5432));
-        let listener = TcpListener::bind("127.0.0.1:0").await?;
-        let address = listener.local_addr()?;
-        let intercept = Arc::new(Mutex::new(None));
-        let intercepted_commit = Arc::clone(&intercept);
-        let relay = tokio::spawn(async move {
-            let mut connections = JoinSet::new();
-            loop {
-                tokio::select! {
-                    accepted = listener.accept() => {
-                        let (client, _) = accepted?;
-                        let endpoint = upstream.clone();
-                        let intercept = Arc::clone(&intercepted_commit);
-                        connections.spawn(async move {
-                            let upstream = TcpStream::connect(endpoint).await?;
-                            let (mut client_read, client_write) = client.into_split();
-                            let (upstream_read, mut upstream_write) = upstream.into_split();
-                            tokio::select! {
-                                copied = tokio::io::copy(&mut client_read, &mut upstream_write) => copied.map(|_| ()),
-                                relayed = relay_responses(upstream_read, client_write, &intercept) => relayed,
-                            }
-                        });
-                    }
-                    _ = connections.join_next(), if !connections.is_empty() => {}
-                }
-            }
-        });
-        Ok(Self {
-            address,
-            intercept,
-            relay,
-        })
-    }
-
-    pub(super) fn withhold_next_commit_response(&self) -> oneshot::Receiver<()> {
-        let (seen_commit, received) = oneshot::channel();
-        *self.intercept.lock() = Some(seen_commit);
-        received
-    }
-
-    pub(super) fn writer_url(&self, mut upstream: url::Url) -> Result<SecretString> {
-        upstream
-            .set_ip_host(self.address.ip())
-            .map_err(|()| eyre!("could not set proxy host"))?;
-        upstream
-            .set_port(Some(self.address.port()))
-            .map_err(|()| eyre!("could not set proxy port"))?;
-        Ok(SecretString::from(upstream.to_string()))
-    }
-}
-
-impl Drop for CommitProxy {
-    fn drop(&mut self) {
-        self.relay.abort();
-    }
-}
-
-async fn relay_responses(
-    mut upstream: tcp::OwnedReadHalf,
-    mut client: tcp::OwnedWriteHalf,
-    intercept: &Mutex<Option<oneshot::Sender<()>>>,
-) -> io::Result<()> {
-    loop {
-        let tag = upstream.read_u8().await?;
-        let length = upstream.read_u32().await?;
-        let payload_length = length.checked_sub(4).ok_or(io::ErrorKind::InvalidData)?;
-        let mut payload = vec![0; usize::try_from(payload_length).map_err(io::Error::other)?];
-        upstream.read_exact(&mut payload).await?;
-        if tag == b'C' && payload == b"COMMIT\0" {
-            let seen_commit = intercept.lock().take();
-            if let Some(seen_commit) = seen_commit {
-                let _ = seen_commit.send(());
-                return std::future::pending().await;
-            }
-        }
-        client.write_u8(tag).await?;
-        client.write_u32(length).await?;
-        client.write_all(&payload).await?;
-    }
-}
 
 #[tokio::test]
 #[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
 async fn withheld_standard_fee_commit_response_requires_fencing_before_activation() -> Result<()> {
     let env = PostgresTestEnv::setup("fee_commit").await?;
-    let upstream = url::Url::parse(env.write_url.expose_secret())?;
-    let proxy = CommitProxy::start(&upstream).await?;
+    let proxy = CommitProxy::start(&env.write_url).await?;
     let mut config = env.writer_config("fee-test", 2, Duration::from_secs(60));
-    config.pool.database_url = proxy.writer_url(upstream)?;
+    config.pool.database_url = proxy.writer_url();
     config.pool.ssl_mode = PostgresSslMode::Disable;
     let writer = build_fee_test_writer_with_config(config).await?;
     let fence = Arc::new(PostgresFeeCommitFence::default());

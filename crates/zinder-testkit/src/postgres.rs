@@ -1,4 +1,8 @@
-//! Cleanup for fixtures in disposable PostgreSQL databases.
+//! Connection faults and cleanup for disposable PostgreSQL fixtures.
+
+mod commit_proxy;
+
+pub use commit_proxy::CommitProxy;
 
 use std::time::Duration;
 

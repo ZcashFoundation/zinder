@@ -1,7 +1,9 @@
 //! A connection that stops answering fails a tree-state verification read or
 //! record write at its deadline instead of holding the pass.
 
-use super::{fee_commit_proxy::CommitProxy, *};
+use zinder_testkit::postgres::CommitProxy;
+
+use super::*;
 
 /// Statement timeout of the stalled writer, which bounds each wait below.
 const STATEMENT_TIMEOUT: Duration = Duration::from_secs(1);
@@ -65,10 +67,9 @@ async fn stalled_writer(
     label: &str,
 ) -> Result<(PostgresTestEnv, CommitProxy, PostgresCanonicalWriter)> {
     let env = PostgresTestEnv::setup(label).await?;
-    let upstream = url::Url::parse(env.write_url.expose_secret())?;
-    let proxy = CommitProxy::start(&upstream).await?;
+    let proxy = CommitProxy::start(&env.write_url).await?;
     let mut config = env.writer_config("tsv-test", 2, Duration::from_secs(60));
-    config.pool.database_url = proxy.writer_url(upstream)?;
+    config.pool.database_url = proxy.writer_url();
     config.pool.ssl_mode = PostgresSslMode::Disable;
     config.pool.statement_timeout = STATEMENT_TIMEOUT;
     let writer = build_fee_test_writer_with_config(config).await?;

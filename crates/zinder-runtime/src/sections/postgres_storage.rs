@@ -166,6 +166,9 @@ pub struct PostgresStorageSection {
     /// File path containing the read-write PostgreSQL URL. Mutually exclusive with `write_url` and rejected in `--readers-only`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub write_url_path: Option<PathBuf>,
+    /// Stable identifier for one ingest writer slot across restarts.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub writer_id: Option<String>,
     /// PostgreSQL schema owning `zinder` canonical tables. Defaults to `zinder_canonical`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub schema: Option<String>,
@@ -197,6 +200,7 @@ impl PostgresStorageSection {
             && self.read_url_path.is_none()
             && self.write_url.is_none()
             && self.write_url_path.is_none()
+            && self.writer_id.is_none()
             && self.schema.is_none()
             && self.ssl_mode.is_none()
             && self.ssl_root_cert_pem.is_none()
@@ -230,6 +234,7 @@ impl PostgresStorageSection {
             ..Self::default()
         };
         if is_writer {
+            rendered.writer_id.clone_from(&source.writer_id);
             if let Some(path) = source.write_url_path.clone() {
                 rendered.write_url_path = Some(path);
             } else {
@@ -427,6 +432,13 @@ pub enum ResolvedSegmentStoreSettings {
 pub fn resolve_postgres_writer_storage(
     section: &PostgresStorageSection,
 ) -> Result<ResolvedPostgresPoolSettings, ConfigError> {
+    if let Some(id) = &section.writer_id
+        && (id.is_empty() || id.trim() != id || id.contains(char::is_control))
+    {
+        return Err(ConfigError::invalid(
+            "storage.postgres.writer_id must be nonempty and contain no control characters or surrounding whitespace",
+        ));
+    }
     let database_url = resolve_required_secret(
         section.write_url.as_ref(),
         section.write_url_path.as_deref(),

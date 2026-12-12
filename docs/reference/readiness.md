@@ -307,6 +307,7 @@ snapshot for up to 30 seconds while it loads the next one.
 | Cause | When |
 | --- | --- |
 | `starting` | Until startup finishes. With `node.health.addr` set, also until the first successful health probe. |
+| `storage_unavailable` | Ingest is [reconnecting to PostgreSQL](../runbooks/deploying.md#stateless-readers-on-postgresql). It retries in the same process. |
 | `syncing` | During fresh construction, while trailing the node, when the certified mempool snapshot trails the tip for 30 seconds, or when a replacement has waited 30 seconds for certification. |
 | `node_unavailable` | The active node fails. During following, ingest keeps its state and retries. During construction, see the failover conditions below. |
 | `upstream_not_ready` | The `[node.health]` probe reports the node not synchronized. |

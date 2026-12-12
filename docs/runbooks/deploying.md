@@ -55,6 +55,19 @@ With `storage.engine = "postgres"` (`ZINDER_STORAGE__ENGINE=postgres`), readers 
 - **Settled-segment store:** immutable settled segments in S3-compatible object storage, such as Cloudflare R2 (`ZINDER_STORAGE__SEGMENT_STORE__*`). The writer uploads each segment before it commits the segment's catalog row, and readers verify every segment against that row.
 - **Node:** the writer follows an archive node. Readers also need `ZINDER_NODE__JSON_RPC_ADDR`, because `light-wallet` readers send transactions and forward transparent address reads to the node.
 
+To restart the writer immediately after an unclean stop, set
+`ZINDER_STORAGE__POSTGRES__WRITER_ID=index-0` on `zinder index` and keep
+that name across replacements. Give independent writers distinct names.
+A process that starts with the same name can take the lease from a running
+writer. Without a configured name, a restart may need to wait up to 30
+seconds for the previous lease to expire.
+
+If ingest logs `postgres_writer_reconnecting`, check connectivity to the
+write endpoint. Leave ingest running while PostgreSQL recovers. Check that
+`/readyz` recovers and that the visible tip advances when the node publishes
+another block. If ingest exits with a lost fence, check for a competing
+writer before restarting it. See [PostgreSQL engine](../architecture/storage-backend.md#postgresql-engine).
+
 The topology supports the `light-wallet` preset. Under the `explorer` preset it runs only `zinder-explorer` for canonical `ExplorerQuery` reads, without materialized views or Cipherscan. Zinder refuses the `wallet` preset on `postgres`, because the wallet projection runs only on `rocksdb`. Use `rocksdb` for the `wallet` preset and for the full `explorer` preset.
 
 A reader can face a managed load balancer without a reverse proxy beside it. Bind `compat.listen_addr` to the platform's container port, which needs `security.allow_public_bind = true`, and have the platform send cleartext HTTP/2 to it (on Cloud Run, name the container port `h2c`). Set `compat.public_status = true` to serve `GET /status` on that port, `compat.grpc_reflection = false` to keep the schema undiscoverable, `compat.trust_proxy_client_address = true` when the load balancer replaces the `x-zinder-client-address` header, and `observability.wallet_rpc_log_sampling_rate` to log each call's gRPC outcome. [Public status and reflection](../reference/configuration.md#public-status-and-reflection) and [Wallet RPC logs](../reference/configuration.md#wallet-rpc-logs) describe them.

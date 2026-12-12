@@ -380,9 +380,8 @@ impl PostgresClientPool {
                                 self.inner.connect_timeout
                             ),
                         })?
-                        .map_err(|err| PostgresStoreError::Connect {
-                            operation: "connecting postgres unix socket",
-                            detail: err.to_string(),
+                        .map_err(|err| {
+                            PostgresStoreError::sql("connecting postgres unix socket", &err)
                         })?;
                 let connection_task = tokio::spawn(async move {
                     if let Err(err) = connection.await {
@@ -775,9 +774,8 @@ async fn connect_pg_over_tcp(
                     operation: "authenticating postgres cleartext connection",
                     detail: format!("handshake timed out after {connect_timeout:?}"),
                 })?
-                .map_err(|err| PostgresStoreError::Connect {
-                    operation: "authenticating postgres cleartext connection",
-                    detail: err.to_string(),
+                .map_err(|err| {
+                    PostgresStoreError::sql("authenticating postgres cleartext connection", &err)
                 })?;
         let connection_task = spawn_connection_driver(connection);
         return Ok(PooledClient {
@@ -803,9 +801,8 @@ async fn connect_pg_over_tcp(
                 operation: "authenticating postgres TLS connection",
                 detail: format!("handshake timed out after {connect_timeout:?}"),
             })?
-            .map_err(|err| PostgresStoreError::Connect {
-                operation: "authenticating postgres TLS connection",
-                detail: err.to_string(),
+            .map_err(|err| {
+                PostgresStoreError::sql("authenticating postgres TLS connection", &err)
             })?;
     let connection_task = spawn_connection_driver(connection);
     Ok(PooledClient {
