@@ -247,7 +247,10 @@ CREATE TABLE @schema@.canonical_standard_fee (
     observed_at TIMESTAMPTZ NOT NULL
 );
 
-REVOKE CREATE ON SCHEMA @schema@ FROM PUBLIC, zinder_writer, zinder_reader;
+-- The owner's default privileges can otherwise add rights to the runtime grants.
+REVOKE ALL ON SCHEMA @schema@ FROM PUBLIC, zinder_writer, zinder_reader;
+REVOKE ALL ON ALL TABLES IN SCHEMA @schema@ FROM PUBLIC, zinder_writer, zinder_reader;
+REVOKE ALL ON ALL SEQUENCES IN SCHEMA @schema@ FROM PUBLIC, zinder_writer, zinder_reader;
 GRANT USAGE ON SCHEMA @schema@ TO zinder_writer, zinder_reader;
 GRANT SELECT ON ALL TABLES IN SCHEMA @schema@ TO zinder_writer, zinder_reader;
 GRANT INSERT, UPDATE, DELETE ON
