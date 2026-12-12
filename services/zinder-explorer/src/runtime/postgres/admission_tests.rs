@@ -18,15 +18,14 @@ use super::*;
 #[tokio::test]
 #[ignore = "requires a disposable PostgreSQL database"]
 async fn startup_reports_the_hold_even_when_the_writer_lease_has_expired() -> eyre::Result<()> {
-    let (report, park, has_reader) = with_runtime_database(async |mut url| {
+    let (report, park, has_reader) = with_runtime_database(async |db| {
         let schema = "zpg_explorer_expired_lease";
-        let pool = PostgresPoolConfig::new(url.as_str().to_owned().into(), schema);
+        let pool = PostgresPoolConfig::new(db.url.as_str().to_owned().into(), schema);
         zinder_postgres::apply_migrations(pool.clone()).await?;
         let segments = tempfile::tempdir()?;
         let blobs: Arc<dyn SegmentBlobStore> = Arc::new(FsSegmentBlobStore::open(segments.path())?);
-        url.query_pairs_mut()
-            .append_pair("options", "-crole=zinder_reader");
-        let reader = PostgresPoolConfig::new(url.as_str().to_owned().into(), schema);
+        let login = db.login("zinder_reader").await?;
+        let reader = PostgresPoolConfig::new(login.as_str().to_owned().into(), schema);
         observe_initial_catch_up(pool, reader, blobs).await
     })
     .await?;
@@ -40,22 +39,16 @@ async fn startup_reports_the_hold_even_when_the_writer_lease_has_expired() -> ey
 #[tokio::test]
 #[ignore = "requires a disposable PostgreSQL database"]
 async fn migration_journal_blocks_explorer_until_it_clears() -> eyre::Result<()> {
-    with_runtime_database(async |mut url| {
+    with_runtime_database(async |db| {
         let schema = "zpg_explorer_migration";
-        let pool = PostgresPoolConfig::new(url.as_str().to_owned().into(), schema);
+        let pool = PostgresPoolConfig::new(db.url.as_str().to_owned().into(), schema);
         zinder_postgres::apply_migrations(pool.clone()).await?;
         let segments = tempfile::tempdir()?;
         let blobs: Arc<dyn SegmentBlobStore> = Arc::new(FsSegmentBlobStore::open(segments.path())?);
-        let (client, connection) =
-            tokio_postgres::connect(url.as_str(), tokio_postgres::NoTls).await?;
-        let driver = tokio::spawn(connection);
         let _writer = build_store(&pool, &blobs).await?;
-        url.query_pairs_mut()
-            .append_pair("options", "-crole=zinder_reader");
-        let reader = PostgresPoolConfig::new(url.as_str().to_owned().into(), schema);
-        let outcome = check_migration(&client, reader, blobs).await;
-        driver.abort();
-        outcome
+        let login = db.login("zinder_reader").await?;
+        let reader = PostgresPoolConfig::new(login.as_str().to_owned().into(), schema);
+        check_migration(&db.admin, reader, blobs).await
     })
     .await
 }
