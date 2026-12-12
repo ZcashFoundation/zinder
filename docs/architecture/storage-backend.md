@@ -708,8 +708,10 @@ before publication, `apply` repeats verification and `abort` removes the
 marker before releasing the source. Normal opens refuse a marked source
 with `MIGRATION_IN_PROGRESS` even if the pointer disappears.
 
-Generation zero is the original directory. Existing aliases resolve to
-the same physical root and pointer. Writers recheck the selection after
+Generation zero is the original directory. Each open or migration resolves
+the configured path once. Retargeting a symlink affects subsequent opens.
+An attached reader follows the original physical root and its pointer.
+Writers recheck the selection after
 acquiring the primary lock and before repairing segments. Readers recheck
 after attaching. If the selection changed, both drop the old handle and
 retry against the new generation, including its compatibility floor.
