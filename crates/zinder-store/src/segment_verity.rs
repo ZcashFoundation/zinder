@@ -135,6 +135,10 @@ pub(crate) fn measure(file: &File) -> io::Result<Option<[u8; 32]>> {
     use composefs_ioctls::fsverity::{MeasureVerityError, fs_ioc_measure_verity};
     use rustix::fs::{AtFlags, StatxAttributes, StatxFlags, statx};
 
+    #[cfg(test)]
+    if let Some(digest) = simulated::measured(file)? {
+        return Ok(Some(digest));
+    }
     if !native_verity_filesystem(file)?
         || !statx(file, c"", AtFlags::EMPTY_PATH, StatxFlags::empty()).is_ok_and(|stat| {
             stat.stx_attributes_mask.contains(StatxAttributes::VERITY)
@@ -156,6 +160,50 @@ pub(crate) fn measure(file: &File) -> io::Result<Option<[u8; 32]>> {
                 io::Error::new(io::ErrorKind::InvalidData, error)
             }
         })
+}
+
+/// Kernel `fs-verity` measurements that tests stand in for on filesystems
+/// without `fs-verity`.
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) mod simulated {
+    use std::{fs::File, io, os::unix::fs::MetadataExt as _};
+
+    use parking_lot::Mutex;
+
+    static MEASURED: Mutex<Vec<(u64, u64, [u8; 32])>> = Mutex::new(Vec::new());
+
+    /// Makes [`super::measure`] report `digest` for `file`, keyed by device
+    /// and inode, until the guard drops.
+    pub(crate) struct SimulatedVerity {
+        dev: u64,
+        ino: u64,
+    }
+
+    impl SimulatedVerity {
+        pub(crate) fn new(file: &File, digest: [u8; 32]) -> io::Result<Self> {
+            let metadata = file.metadata()?;
+            let (dev, ino) = (metadata.dev(), metadata.ino());
+            MEASURED.lock().push((dev, ino, digest));
+            Ok(Self { dev, ino })
+        }
+    }
+
+    impl Drop for SimulatedVerity {
+        fn drop(&mut self) {
+            MEASURED
+                .lock()
+                .retain(|&(dev, ino, _)| (dev, ino) != (self.dev, self.ino));
+        }
+    }
+
+    pub(super) fn measured(file: &File) -> io::Result<Option<[u8; 32]>> {
+        let metadata = file.metadata()?;
+        Ok(MEASURED
+            .lock()
+            .iter()
+            .find(|&&(dev, ino, _)| (dev, ino) == (metadata.dev(), metadata.ino()))
+            .map(|&(_, _, digest)| digest))
+    }
 }
 
 /// Returns `Ok(None)` for `fs-verity` measurement on non-Linux hosts.
