@@ -3677,6 +3677,7 @@ mod tests {
         let (_, new_wallet) = super::construct_wallet(&config, canonical, &cancel)
             .await?
             .ok_or("cancelled")?;
+        let expected = new_wallet.ready_evidence().clone();
         drop(new_wallet);
         rebuild.publish()?;
         let prune = || {
@@ -3688,12 +3689,22 @@ mod tests {
         assert!(prune().is_err());
         assert!(root.join("CURRENT").exists());
         drop(reader);
+        #[cfg(unix)]
+        let original = std::fs::File::open(&alias)?;
         assert_eq!(prune()?, 1);
         #[cfg(unix)]
-        assert!(RocksDbWalletSecondary::primary_is_ready(
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            assert_eq!(original.metadata()?.ino(), alias.metadata()?.ino());
+            assert!(!alias.with_extension("active").try_exists()?);
+        }
+        let reopened = RocksDbWalletSecondary::open_ready(
             &alias,
-            config.network
-        )?);
+            temporary.path().join("reopened"),
+            config.network,
+            RocksDbResourceBudget::for_local_tests(),
+        )?;
+        assert_eq!(reopened.ready_evidence(), &expected);
         assert!(!root.join("CURRENT").exists());
         assert!(RocksDbWalletSecondary::primary_is_ready(
             &root,
