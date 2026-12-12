@@ -424,6 +424,11 @@ pub enum ReadinessCause {
     /// again until the block decodes or the node no longer serves it. Readers
     /// keep admitting traffic but refuse calls that answer with the chain tip.
     UpgradeNotDecodable = 23,
+    /// Store header admission.
+    MigrationRequired = 24,
+    RebuildRequired = 25,
+    StoreNewerThanBinary = 26,
+    MigrationInProgress = 27,
 }
 impl ReadinessCause {
     /// String value of the enum field names used in the ProtoBuf definition.
@@ -459,6 +464,10 @@ impl ReadinessCause {
                 "READINESS_CAUSE_NODE_RETAINED_HISTORY_INSUFFICIENT"
             }
             Self::UpgradeNotDecodable => "READINESS_CAUSE_UPGRADE_NOT_DECODABLE",
+            Self::MigrationRequired => "READINESS_CAUSE_MIGRATION_REQUIRED",
+            Self::RebuildRequired => "READINESS_CAUSE_REBUILD_REQUIRED",
+            Self::StoreNewerThanBinary => "READINESS_CAUSE_STORE_NEWER_THAN_BINARY",
+            Self::MigrationInProgress => "READINESS_CAUSE_MIGRATION_IN_PROGRESS",
         }
     }
     /// Creates an enum from field names used in the ProtoBuf definition.
@@ -499,6 +508,10 @@ impl ReadinessCause {
                 Some(Self::NodeRetainedHistoryInsufficient)
             }
             "READINESS_CAUSE_UPGRADE_NOT_DECODABLE" => Some(Self::UpgradeNotDecodable),
+            "READINESS_CAUSE_MIGRATION_REQUIRED" => Some(Self::MigrationRequired),
+            "READINESS_CAUSE_REBUILD_REQUIRED" => Some(Self::RebuildRequired),
+            "READINESS_CAUSE_STORE_NEWER_THAN_BINARY" => Some(Self::StoreNewerThanBinary),
+            "READINESS_CAUSE_MIGRATION_IN_PROGRESS" => Some(Self::MigrationInProgress),
             _ => None,
         }
     }
@@ -689,6 +702,11 @@ pub enum ErrorReason {
     /// submitting the transaction. Resending it after the grpc-retry-pushback-ms
     /// delay is safe.
     ServedViewChanged = 62,
+    /// Store header admission.
+    MigrationRequired = 63,
+    RebuildRequired = 64,
+    StoreNewerThanBinary = 65,
+    MigrationInProgress = 66,
 }
 impl ErrorReason {
     /// String value of the enum field names used in the ProtoBuf definition.
@@ -760,6 +778,10 @@ impl ErrorReason {
             Self::BlockRangeAdmissionRefused => "BLOCK_RANGE_ADMISSION_REFUSED",
             Self::TransactionBodyUnavailable => "TRANSACTION_BODY_UNAVAILABLE",
             Self::ServedViewChanged => "SERVED_VIEW_CHANGED",
+            Self::MigrationRequired => "MIGRATION_REQUIRED",
+            Self::RebuildRequired => "REBUILD_REQUIRED",
+            Self::StoreNewerThanBinary => "STORE_NEWER_THAN_BINARY",
+            Self::MigrationInProgress => "MIGRATION_IN_PROGRESS",
         }
     }
     /// Creates an enum from field names used in the ProtoBuf definition.
@@ -836,6 +858,10 @@ impl ErrorReason {
             "BLOCK_RANGE_ADMISSION_REFUSED" => Some(Self::BlockRangeAdmissionRefused),
             "TRANSACTION_BODY_UNAVAILABLE" => Some(Self::TransactionBodyUnavailable),
             "SERVED_VIEW_CHANGED" => Some(Self::ServedViewChanged),
+            "MIGRATION_REQUIRED" => Some(Self::MigrationRequired),
+            "REBUILD_REQUIRED" => Some(Self::RebuildRequired),
+            "STORE_NEWER_THAN_BINARY" => Some(Self::StoreNewerThanBinary),
+            "MIGRATION_IN_PROGRESS" => Some(Self::MigrationInProgress),
             _ => None,
         }
     }

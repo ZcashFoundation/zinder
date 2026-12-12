@@ -435,7 +435,7 @@ mod tests {
         });
         assert_eq!(
             hex::encode(script_commitment.display_digest()),
-            "c8028657b8d439fa068314aecf766247560cebd81bb939d0a8d42deec815a251"
+            "260ec145ecc0283a36ebb8f2a4d3eac80267fbb33fea43715e6c9fdc7514d88c"
         );
         let mut post_quantum_commitment = TransparentUtxoSetCommitment::empty();
         post_quantum_commitment.insert(&UtxoSetCommitmentElement {
@@ -451,7 +451,7 @@ mod tests {
         });
         assert_eq!(
             hex::encode(post_quantum_commitment.display_digest()),
-            "d37a40fbffec4045703239181940ad4b5c3ddbfdb401a7f6ef548dd610cdf87f"
+            "9f279dc6c33d0255b015b7260b3b56fea745a3a75c818898efa3bf08273a95a1"
         );
     }
 

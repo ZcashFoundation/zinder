@@ -115,8 +115,8 @@ pub use wallet_serving_pair::{
 };
 pub use wallet_serving_pair_publisher::{
     WalletServingConvergence, WalletServingPairConfig, WalletServingPairError,
-    WalletServingPairPublisher, WalletServingPairTeardownError, WalletServingReadiness,
-    spawn_wallet_ingest_control_readiness_probe,
+    WalletServingPairPublisher, WalletServingPairPublisherError, WalletServingReadiness,
+    spawn_wallet_ingest_control_readiness_probe, wait_for_reader_store_admission,
 };
 pub use wallet_serving_query::WalletServingQuery;
 pub use zinder_store::{

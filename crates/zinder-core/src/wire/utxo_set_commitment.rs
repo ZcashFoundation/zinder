@@ -42,7 +42,7 @@ pub const UTXO_SET_COMMITMENT_PERSONAL: [u8; 16] = *b"ZinderUtxoRoot_2";
 /// Encoding version embedded in every commitment element preimage.
 ///
 /// A new value is a new snapshot scheme, not a reinterpretation of this one.
-pub const UTXO_SET_COMMITMENT_ENCODING_VERSION: u8 = 2;
+pub const UTXO_SET_COMMITMENT_ENCODING_VERSION: u8 = 1;
 
 /// Lock tag of a script output in a commitment element preimage.
 const SCRIPT_LOCK_TAG: u8 = 0x00;
@@ -196,7 +196,7 @@ mod tests {
         let preimage = encode_utxo_set_commitment_element(&element);
         let expected = hex::decode(concat!(
             "01000000",
-            "02",
+            "01",
             "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
             "02000000",
             "50c3000000000000",
@@ -226,7 +226,7 @@ mod tests {
         let preimage = encode_utxo_set_commitment_element(&element);
         let expected = hex::decode(concat!(
             "03000000",
-            "02",
+            "01",
             "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
             "02000000",
             "8096980000000000",

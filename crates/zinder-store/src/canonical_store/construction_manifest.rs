@@ -15,8 +15,7 @@ use std::{
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use zinder_core::{
-    BlockHeight, BlockId, CanonicalBlockFactsDigestVersion, CanonicalBlockReplayFormatVersion,
-    CommitmentTreeCheckpoint, CommitmentTreeFrontier, ShieldedProtocol,
+    BlockHeight, BlockId, CommitmentTreeCheckpoint, CommitmentTreeFrontier, ShieldedProtocol,
 };
 use zinder_rocksdb_bulk_load::{
     OrderedKeyValueEvidence, OrderedKeyValueEvidenceAccumulator, SstFileEvidence,
@@ -31,9 +30,9 @@ use super::{
 
 /// Fixed sidecar name copied with every owner-created canonical checkpoint.
 pub(super) const CANONICAL_CONSTRUCTION_MANIFEST_FILE_NAME: &str =
-    "canonical-construction-manifest.v2.json";
+    "canonical-construction-manifest.v1.json";
 /// Exact immutable construction-manifest format accepted by this release.
-pub const CANONICAL_CONSTRUCTION_MANIFEST_FORMAT_VERSION: u16 = 2;
+pub const CANONICAL_CONSTRUCTION_MANIFEST_FORMAT_VERSION: u16 = 1;
 const MAX_CONSTRUCTION_MANIFEST_BYTES: u64 = 64 * 1024 * 1024;
 const CONSTRUCTION_MANIFEST_DIGEST_DOMAIN: &[u8] =
     b"zinder.canonical.construction-manifest.file.v2\0";
@@ -515,10 +514,6 @@ impl PersistedConstructionManifest {
         }
         if self.block_evidence.block_count == 0
             || self.block_evidence.sequence_digest_version != 1
-            || self.block_evidence.block_digest_version
-                != CanonicalBlockFactsDigestVersion::CURRENT.value()
-            || self.block_evidence.replay_format_version
-                != CanonicalBlockReplayFormatVersion::CURRENT.value()
             || self.subtree_evidence.sequence_digest_version
                 != super::subtree_load::SUBTREE_ROOT_SEQUENCE_DIGEST_VERSION
         {
@@ -753,8 +748,6 @@ struct PersistedBlockEvidence {
     live_tail_raw_block_count: u64,
     logical_replay_bytes: u64,
     logical_bytes: u64,
-    replay_format_version: u32,
-    block_digest_version: u16,
     sequence_digest_version: u16,
     sequence_digest: [u8; 32],
     source_checkpoint_sha256: [u8; 32],
@@ -770,8 +763,6 @@ impl PersistedBlockEvidence {
             live_tail_raw_block_count: evidence.live_tail_raw_block_count,
             logical_replay_bytes: evidence.logical_replay_bytes,
             logical_bytes: evidence.logical_bytes,
-            replay_format_version: evidence.replay_format_version.value(),
-            block_digest_version: evidence.block_digest_version.value(),
             sequence_digest_version: evidence.sequence_digest_version.value(),
             sequence_digest: evidence.sequence_digest.as_bytes(),
             source_checkpoint_sha256: [0; 32],

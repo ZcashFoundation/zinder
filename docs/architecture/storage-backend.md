@@ -7,8 +7,8 @@ contributors and for operators who size or recover a deployment.
 
 Each store has one writer process, which opens it as the RocksDB primary.
 Every other process opens it read-only as a RocksDB secondary on the same
-filesystem. Stores never upgrade themselves in place: a store whose identity
-or layout does not match the binary is refused, and you rebuild it.
+filesystem. [Schema admission](#schema-admission) checks compatibility before
+opening any store for use. Rebuild all pre-1.0 stores on fresh paths.
 [ADR-0004](../adrs/0004-storage-and-deployment-topologies.md) records the
 two topologies: `rocksdb` on one host, and `postgres`, which keeps the
 canonical catalog (`canonical_settled_segment`), live tail, and active mempool
@@ -36,19 +36,19 @@ changes its default.
 
 `RocksDbCanonicalStore` is the writer's handle, and
 `RocksDbCanonicalSecondary` is a reader's handle. The store's identity is
-`canonical`, and `CANONICAL_STORE_SCHEMA_VERSION = 4` versions its layout
-(`Canonical Schema v4`). Callers use domain operations; column family names and
+`canonical`, and `CANONICAL_STORE_SCHEMA_VERSION = 1` versions its layout
+(`Canonical Schema v1`). Callers use domain operations; column family names and
 keys stay internal to `zinder-store`, while the pure sans-I/O segment codecs
 (`ZSHRNG02`, `ZSTSUP01`, `ZSBLKB01`), byte-interval planners, SHA-256
 authenticators, and portable `SegmentCatalog` live in `zinder-segments`.
 
-Schema v4 separates compact hot indexes and unsealed recent blocks (in RocksDB)
+Schema v1 separates compact hot indexes and unsealed recent blocks (in RocksDB)
 from immutable settled block payloads stored in external aligned segment files
 under `<store_root>/segments/`:
 
 | Column family | Contents |
 | --- | --- |
-| `default` | Store control (`store_control`: identity, schema `v4`, network, activation binding, retention, reorg window, manifest binding, READY evidence, cursor auth key) |
+| `default` | `store_header`, optional `migration_journal`, and `store_control` (network, activation binding, retention, reorg window, manifest binding, READY evidence, cursor auth key) |
 | `block_header` | Fixed `184`-byte header (including `32`-byte `commitment_bytes`) keyed by height BE |
 | `block_hash_index` | `4`-byte height BE keyed by `32`-byte block hash |
 | `transaction_location` | `72`-byte location and serialized-transaction SHA-256 digest keyed by `32`-byte txid |
@@ -76,18 +76,18 @@ facts on them and refuses a present but empty list pair.
 At `READY` publication, fresh construction stages SSTs for the seven bulk
 families (`block_hash_index`, `block_header`, `live_tail_block`,
 `live_tail_raw_block`, `settled_segment_index`, `transaction_location`,
-`tree_state_checkpoint`), verifies `canonical-construction-manifest.v2.json`
-(`CANONICAL_CONSTRUCTION_MANIFEST_FORMAT_VERSION = 2`), and verifies zero
+`tree_state_checkpoint`), verifies `canonical-construction-manifest.v1.json`
+(`CANONICAL_CONSTRUCTION_MANIFEST_FORMAT_VERSION = 1`), and verifies zero
 initial rows across the four post-publication families (`chain_epoch`,
 `chain_event`, `mempool_event`, `displaced_block_facts`).
 
-Canonical Schema v4 retains the `72`-byte value for each `32`-byte transaction
+Canonical Schema v1 retains the `72`-byte value for each `32`-byte transaction
 ID in `transaction_location`: `4`-byte big-endian block height, `32`-byte block
 hash, `4`-byte big-endian transaction index, and the `32`-byte SHA-256 digest of
 the exact serialized transaction bytes. A location lookup returns this digest
 even when `storage.raw_blob_policy = "none"`.
 
-Replay format 3 carries each block's `CanonicalBlockFacts`, including the
+Replay format 1 carries each block's `CanonicalBlockFacts`, including the
 serialized sizes of transparent inputs and outputs used to
 [count logical actions](explorer-plane.md#fees). It carries a version 7
 transaction's explicit fee, optional ZIP 233 NSM removal amount, post-quantum
@@ -95,9 +95,9 @@ inputs and outputs, and lockbox deposits. The encoder and decoder reject
 payloads that put version 7 facts on other transaction versions. Each
 transparent size is zero when the corresponding count is zero. Otherwise the
 minimum is 41 bytes per input and 9 bytes per output. Replay readers require
-format 3.
+format 1.
 
-Facts digest version 3 hashes the transparent sizes and encodes each
+Facts digest version 1 hashes the transparent sizes and encodes each
 version 7 field, including any ZIP 233 NSM removal amount, under its own tag
 when present. For each output it hashes the value, index, and lock. A script
 lock contributes the script bytes directly. Readers reject other digest
@@ -114,7 +114,7 @@ RocksDB applies these codecs per data column family:
 
 A control record binds the store to its network, raw-blob retention
 (`none` or `all`), reorg window,
-network-upgrade activation schedule, `canonical-construction-manifest.v2.json`
+network-upgrade activation schedule, `canonical-construction-manifest.v1.json`
 digest, and current chain event. Admission checks all of them, as described under
 [schema admission](#schema-admission).
 
@@ -126,7 +126,7 @@ renamed into `segments/{shielded,supplement,raw_block}/`, with parent directorie
 synced), and one RocksDB `WriteBatch` then inserts `settled_segment_index`,
 deletes the newly sealed `live_tail_block` and `live_tail_raw_block` rows, and
 advances indexes, chain epoch, chain event, and sequence digest together before
-updating `segments-manifest.json` (`CANONICAL_SEGMENTS_MANIFEST_SCHEMA_VERSION = 2`).
+updating `segments-manifest.json`.
 Because `live_tail_block` holds only unsealed heights above `sealed_tip` — at most
 `4,095` settled-but-unsealed blocks (up to `settled_tip`) plus the live reorg
 suffix through the visible tip (at most `reorg_window_blocks + 4,095` physical rows
@@ -178,7 +178,7 @@ presplit deterministically):
   `index_sha256` reader opening and sans-I/O `ByteRange` planning. Tag `2`
   stores a version 7 transaction's explicit fee, and its per-transaction
   extension `0x0002` holds that transaction's post-quantum inputs and lockbox
-  deposits. The supplement and live tail use version 2 for explicit
+  deposits. The supplement and live tail use version 1 for explicit
   transparent facts. The shared transaction-version kind uses 7 for version 7
   and 8 for unsupported versions. Each explicit transparent output starts with a 4-byte
   output index and an 8-byte value, both big-endian. The lock encoding starts with a
@@ -354,8 +354,7 @@ or differs in height, block hash, index, or digest.
 
 The wallet store holds transparent address data. Shielded data, such as
 compact blocks and tree states, stays in the canonical store. The wallet store
-is versioned by `WALLET_ROCKSDB_SCHEMA_VERSION` (`WALLET_PROJECTION_SCHEMA_VERSION = 5`) for its layout and
-`WALLET_PROJECTION_VALUE_ENCODING_VERSION` (`4`) for its row values; older schemas fail closed on open and require a fresh wallet rebuild. Its control
+uses `WALLET_PROJECTION_SCHEMA_VERSION = 1` for its layout. Its control
 record holds one of two states. `BUILDING` names the canonical target of an
 unpublished build. `READY` binds the store to one canonical source identity and
 records the chain event it has reached and a digest of its rows.
@@ -401,9 +400,7 @@ including `BlockHashByHeight = 7`): 1,024 little-endian 16-bit lanes, summed
 modulo 2^16. The row digest is the 32-byte BLAKE2b-256 hash of it. Each row
 contributes 2,048 bytes derived from its preimage. The preimage is the
 domain `zinder:wallet-projection:row:v1\0`, the accumulator version
-`WALLET_PROJECTION_ACCUMULATOR_VERSION` (1), the value encoding version
-`WALLET_PROJECTION_VALUE_ENCODING_VERSION` (4), the
-family tag, and the key and value, each prefixed with its 32-bit big-endian
+`WALLET_PROJECTION_ACCUMULATOR_VERSION` (1), the family tag, and the key and value, each prefixed with its 32-bit big-endian
 length. An unkeyed 44-byte BLAKE2b hash of the preimage with the
 personalization `ZinderWProjRoot1` supplies a ChaCha12 key (32 bytes) and
 nonce (12 bytes). The first 2,048 keystream bytes are the row's lanes, and
@@ -466,7 +463,7 @@ store, after a failed write, on every rollback, and on every reconciliation.
 
 `MaterializedViewStore` holds explorer view rows, consumer cursors, coverage,
 and schema metadata, separate from the canonical and wallet stores.
-`MATERIALIZED_VIEW_STORE_FORMAT_VERSION` versions the container, and each
+`MATERIALIZED_VIEW_STORE_FORMAT_VERSION = 1` versions the container, and each
 consumer versions its own rows through `MaterializedViewConsumerSchema`.
 `zinder-explorer` reads it as a secondary. See the
 [materialized-view plane](materialized-view-plane.md).
@@ -653,26 +650,66 @@ the [metrics reference](../reference/metrics.md) lists them.
 
 ## Schema admission
 
-Every open validates the store before it returns a handle. Existing canonical and materialized-view stores use a bounded
-read-only probe before a primary opens for writes. Their secondaries validate
-through the bounded secondary handle. The open fails without changing anything when any of these
-differ from what the process expects:
+Every writer, reader, and readiness probe checks the same three fields before
+checking column families, application tables, or row encodings. The header
+shape is fixed across releases. Fresh stores start at schema 1 with a
+compatibility floor of 1.
 
-- the store identity or layout version (`CANONICAL_STORE_SCHEMA_VERSION = 4`);
-- the canonical replay format (`3`) and facts digest (`3`), which canonical
-  READY evidence records. The wallet store's control record binds them as
-  `REQUIRED_CANONICAL_REPLAY_FORMAT_VERSION` and
-  `REQUIRED_CANONICAL_FACTS_DIGEST_VERSION`, which `zinder-wallet-projection`
-  takes from the current `zinder-core` versions;
+| Store | Identity | Header location |
+| --- | --- | --- |
+| RocksDB canonical | `canonical` | `store_header` in `default` |
+| PostgreSQL canonical | `canonical` | `store_metadata`, row `id = 1` |
+| RocksDB wallet | `wallet` | `store_header` in `default` |
+| RocksDB view container | `materialized-views` | `store_header` in `default` |
+
+RocksDB stores the identity bytes followed by `schema_version` and
+`compat_floor` as two big-endian unsigned 16-bit integers. A fresh store
+writes the header and its initial control record or manifest in one batch.
+PostgreSQL uses `store_identity`, `schema_version`, and `compat_floor`.
+Its `canonical_identity` identifies a particular generation of the store.
+
+A migration journal blocks normal opens even if the header would otherwise
+admit the binary. In RocksDB the `migration_journal` key in `default` is
+present. In PostgreSQL the `migration_journal` column is non-null.
+
+For a matching identity, the binary's schema `B` must fall within the
+inclusive range `compat_floor <= B <= schema_version`. For example, a
+schema 1 binary can open a schema 2 store while the floor remains 1.
+Opening that store leaves its header at schema 2.
+
+| Refusal | Operator action |
+| --- | --- |
+| `MIGRATION_IN_PROGRESS` | Wait for the migration owner to finish or abort the migration. |
+| `REBUILD_REQUIRED` | Rebuild a pre-1.0 store, a store with a missing or invalid header, a store with the wrong identity, or an obsolete derived store on a fresh path. |
+| `STORE_NEWER_THAN_BINARY` | Use a binary that meets the compatibility floor. |
+| `MIGRATION_REQUIRED` | Migrate the older canonical store before starting the newer binary. |
+
+A refused open leaves the store unchanged. When a required store has a
+migration journal, the supervisor and readers keep the operational endpoint
+up and retry admission. Both `/readyz` and `zinder healthcheck --ready`
+report `MIGRATION_IN_PROGRESS` until the journal clears. Any other header
+refusal at startup or refresh stops the process with a nonzero exit status
+and the stable reason. The
+[error vocabulary](../reference/error-vocabulary.md#failed_precondition)
+lists the corresponding client errors.
+
+Wallet stores, state bundles, and edge snapshots bind to `canonical` and
+`CANONICAL_REPLAY_CONTRACT_VERSION = 1`. A physical canonical layout change
+that preserves replay semantics and the sequence digest leaves these bindings
+valid. The state bundle, edge snapshot, and recovery archive each use container
+version 1. Record and segment tags select decoders within an admitted layout.
+
+After header admission, the process checks the store's remaining requirements.
+
 - the network;
 - the required retained data (`CanonicalStoreRequirements`) and its historical floor for a canonical reader;
-- the exact `raw_blob_policy` (`none` or `all`) for a writer or recovery checkpoint (a store with any other policy or schema version fails closed);
+- the exact `raw_blob_policy` (`none` or `all`) for a writer or recovery checkpoint;
 - the network-upgrade activations at or below the visible tip;
 - the reorg window;
 - for the wallet store, the canonical source it was built from.
 
-Canonical Schema v4 requires all 12 data column families plus `default` listed
-above, `canonical-construction-manifest.v2.json`, and `segments-manifest.json`
+Canonical Schema v1 requires all 12 data column families plus `default` listed
+above, `canonical-construction-manifest.v1.json`, and `segments-manifest.json`
 together with every `settled_segment_index`-referenced external segment file
 (`ZSHRNG02`, plus `ZSTSUP01` and `ZSBLKB01` according to the admitted
 modules). The construction manifest must bind the same raw-blob retention and
@@ -681,7 +718,7 @@ inventory, including zero-row checks on post-publication families (`chain_epoch`
 `chain_event`, `mempool_event`, `displaced_block_facts`) and on
 `live_tail_raw_block` when `raw_blob_policy = "none"`.
 
-The v2 manifest records the construction `tree_state_checkpoint_policy` as
+The v1 manifest records the construction `tree_state_checkpoint_policy` as
 `cadence-and-tip`, `every-block`, or `commitment-budget` with its resolved
 budget. Admission requires this field and authenticates the original
 manifest bytes. Background densification can add checkpoint rows without
@@ -716,12 +753,6 @@ records future revisions. See [ADR-0008](../adrs/0008-consensus-parameters-from-
 
 The recorded reorg window can grow but never shrink; see
 [Chain ingestion](chain-ingestion.md#reorgs-and-the-reorg-window).
-
-Each format has its own version constant. Compare a version only with earlier
-values of the same constant.
-
-When a store fails admission, build a fresh store. A materialized-view store with the wrong format returns
-`SchemaMismatch` and is left on disk unchanged.
 
 ## Checkpoints
 
@@ -770,14 +801,19 @@ sealed tip advances. It reloads the catalog on an epoch regression or a
 discontinuity at the append boundary within the admitted generation. Compact
 ranges strictly below the newest cached segment plan from that catalog.
 
-A reader stays bound to its admitted store generation and cursor key. A
-confirmed ready replacement generation or cursor key rotation permanently
-refuses further reads and refreshes through that reader. The serving
-process exits with an admission error and the supervisor or deployment
-platform restarts it. Lightwalletd serves operational probes and reports
-syncing while it waits for a building store to become ready. Lightwalletd
-and Explorer exit during admission if the configured schema has no
-`store_metadata` relation.
+Each PostgreSQL refresh admits the header in the same transaction before
+reading the segment catalog, writer fence, or readiness and generation fields.
+During a migration, Explorer withdraws its snapshot, and both Explorer and
+lightwalletd report `MIGRATION_IN_PROGRESS` on `/readyz`. Reads can resume
+after the journal clears and a refresh admits the store again.
+
+An incompatible header permanently revokes the reader and all its snapshots.
+A confirmed ready replacement generation or cursor key rotation also revokes
+them and causes the serving process to exit with an admission error. The
+supervisor or deployment platform restarts it. Lightwalletd serves operational
+probes and reports syncing while it waits for a building store to become ready.
+Lightwalletd and Explorer exit during admission if the configured schema has
+no `store_metadata` relation.
 
 Send fresh admissions to the primary or to a physical standby that has
 replayed the primary's latest rebuild. An endpoint that alternates between
@@ -825,10 +861,15 @@ cancelled while it waited on one, the builder refuses further batches and
 publication. Chunk boundaries, segment bytes, and catalog rows
 match staged sealing.
 
-Construction truncates the canonical tables and resets
-the build metadata in one transaction, with a five-second lock timeout and a
-two-minute statement timeout for the reset. Under the writer fence, the
-reset checks the stored network, schema version, and READY flag before it
+A writer can initialize an empty namespace or a complete set of empty
+pre-created tables. If a populated schema has lost its `store_metadata`
+row, admission returns `REBUILD_REQUIRED` before acquiring the writer lease.
+
+Construction acquires the writer lease, truncates the canonical tables, and
+resets the build metadata in one transaction. A readiness probe sees the first
+lease and header together. The reset uses a five-second lock timeout and a
+two-minute statement timeout. Under the writer fence, the
+reset checks the header, stored network, and READY flag before it
 changes any rows. A separate writer role needs the `TRUNCATE` privilege on
 those tables, which the reset checks before issuing the command. Construction
 batch writes and overlapping seal catalog commits use `synchronous_commit = off`.

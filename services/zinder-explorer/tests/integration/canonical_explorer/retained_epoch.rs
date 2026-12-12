@@ -35,7 +35,7 @@ use zinder_proto::v1::ingest::{
 use zinder_proto::v1::ops::ErrorReason;
 use zinder_query::{
     AdmittedIngestControl, EpochPinRetention, WalletServingPairConfig, WalletServingPairPublisher,
-    WalletServingPairTeardownError, WalletServingReadiness,
+    WalletServingPairPublisherError, WalletServingReadiness,
 };
 use zinder_runtime::{AuthenticatedChannel, Readiness, ReadinessState};
 use zinder_store::{
@@ -198,7 +198,7 @@ struct TwoServingEpochs {
     explorer_server: ServerHandle,
     wallet_server: ServerHandle,
     writer_status_server: ServerHandle,
-    publisher: JoinHandle<std::result::Result<(), WalletServingPairTeardownError>>,
+    publisher: JoinHandle<std::result::Result<(), WalletServingPairPublisherError>>,
     publisher_cancel: CancellationToken,
     serving_drained: CancellationToken,
     _ingest_control: IngestControlFixture,

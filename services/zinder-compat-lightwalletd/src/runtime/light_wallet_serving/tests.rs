@@ -53,7 +53,7 @@ type TestLightWalletAdapter = LightwalletdGrpcAdapter<NodeBackedLightWallet>;
 
 impl LightWalletPublisher {
     async fn refresh(&mut self) {
-        self.refresh_once(&CancellationToken::new()).await;
+        assert!(self.refresh_once(&CancellationToken::new()).await.is_ok());
     }
 
     /// Bootstraps with a shutdown signal that never fires.
@@ -388,6 +388,63 @@ fn readiness_follows_the_published_generation_and_shutdown_is_irreversible() {
     assert_eq!(runtime.report().cause, ReadinessCause::ShuttingDown);
     readiness.publish_storage(ReadinessState::ready(Some(11)));
     assert_eq!(runtime.report().cause, ReadinessCause::ShuttingDown);
+}
+
+#[tokio::test]
+async fn light_wallet_bootstrap_waits_for_a_journal_then_refuses_a_missing_header()
+-> Result<(), Box<dyn std::error::Error>> {
+    let temporary = tempfile::tempdir()?;
+    let config = light_wallet_serving_config(
+        &temporary,
+        Duration::from_millis(10),
+        Duration::from_secs(5),
+    )?;
+    let path = &config.canonical_primary_path;
+    let (primary, _) = lifecycle_store(path, &lifecycle_activations())?;
+    let control = MutableCanonicalControl::new(lifecycle_writer_status(&primary));
+    let (endpoint, shutdown, server) = serve_control(&control).await?;
+    drop(primary);
+    let options = rust_rocksdb::Options::default();
+    let families = rust_rocksdb::DB::list_cf(&options, path)?;
+    let db = rust_rocksdb::DB::open_cf(&options, path, &families)?;
+    db.put(zinder_store::MIGRATION_JOURNAL_KEY, b"")?;
+    let readiness = LightWalletServingReadiness::new(Readiness::default());
+    let opening = LightWalletPublisher::bootstrap_without_shutdown(
+        config,
+        readiness.clone(),
+        &endpoint,
+        None,
+    );
+    tokio::pin!(opening);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while readiness.runtime().report().cause != ReadinessCause::MigrationInProgress {
+            tokio::select! {
+                _ = &mut opening => return Err("bootstrap stopped during migration"),
+                () = tokio::time::sleep(Duration::from_millis(1)) => {}
+            }
+        }
+        Ok(())
+    })
+    .await??;
+    db.delete(zinder_store::STORE_HEADER_KEY)?;
+    db.delete(zinder_store::MIGRATION_JOURNAL_KEY)?;
+    drop(db);
+    let outcome = tokio::time::timeout(Duration::from_secs(5), opening).await?;
+    assert!(matches!(
+        outcome,
+        Err(LightWalletServingError::Storage(
+            zinder_store::CanonicalStoreError::Header(
+                zinder_store::StoreAdmissionError::RebuildRequired
+            )
+        ))
+    ));
+    assert_eq!(
+        readiness.runtime().report().cause,
+        ReadinessCause::RebuildRequired
+    );
+    let _ = shutdown.send(());
+    server.await??;
+    Ok(())
 }
 
 /// Bootstrap publishes nothing until the writer attests the schedule the
@@ -1844,7 +1901,7 @@ fn cancelled_convergence_waits_for_the_blocking_pool_to_close_its_candidate()
             let mut refresh = std::pin::pin!(harness.publisher.refresh_once(&shutdown));
             tokio::select! {
                 () = harness.control.stalled_read.notified() => {}
-                () = &mut refresh => return Err("refresh ended before the candidate's writer read".into()),
+                _ = &mut refresh => return Err("refresh ended before the candidate's writer read".into()),
             }
             let held = BlockingGate::hold().await?;
             shutdown.cancel();
@@ -1853,7 +1910,7 @@ fn cancelled_convergence_waits_for_the_blocking_pool_to_close_its_candidate()
                 "the refresh must wait for the held blocking thread to close its candidate"
             );
             held.release().await?;
-            refresh.await;
+            assert!(refresh.await.is_ok());
         }
         harness.stop().await
     })

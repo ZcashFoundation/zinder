@@ -117,8 +117,8 @@ pub struct SupervisionPlan {
     pub network: Network,
     /// Canonical storage engine backend.
     pub storage_engine: StorageEngine,
-    /// Reader PostgreSQL pool configuration used by `wait_for_reader_stores` on `Postgres`.
-    pub postgres_reader_pool: Option<ResolvedPostgresPoolSettings>,
+    /// PostgreSQL connection settings for the startup admission probe.
+    pub postgres_probe_pool: Option<ResolvedPostgresPoolSettings>,
     /// Supervisor operational HTTP listen address, or `None` when disabled.
     pub ops_listen_addr: Option<SocketAddr>,
     /// Whether `storage.full_blocks` was enabled globally.

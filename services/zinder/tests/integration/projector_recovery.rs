@@ -112,7 +112,7 @@ async fn backup_receipt_verifies_and_restores_the_owner_checkpoint_offline() -> 
     verify_and_restore_offline(root, &archive, &pin).await
 }
 
-/// A fresh bundle carries format 2 and topology `rocksdb`.
+/// A fresh bundle carries format 1 and topology `rocksdb`.
 ///
 /// Rewriting either field in place is refused by both offline operations with
 /// the matching manifest error, before any payload is copied. The outer
@@ -126,14 +126,14 @@ async fn assert_state_bundle_format_and_topology_are_pinned(
     let manifest_path = archive.join(STATE_BUNDLE_MANIFEST_FILE_NAME);
     let original = fs::read(&manifest_path)?;
     let fresh: serde_json::Value = serde_json::from_slice(&original)?;
-    assert_eq!(fresh["format_version"], 2);
+    assert_eq!(fresh["format_version"], 1);
     assert_eq!(fresh["format_version"], STATE_BUNDLE_FORMAT_VERSION);
     assert_eq!(fresh["topology"], "rocksdb");
     assert_eq!(fresh["topology"], STATE_BUNDLE_TOPOLOGY);
 
     let destination = root.join("refused-restore");
     let cases = [
-        ("format_version", json!(1), "format version must be 2"),
+        ("format_version", json!(2), "format version must be 1"),
         (
             "topology",
             json!("rocksdb-single-host"),

@@ -116,7 +116,7 @@ A cursor position is progress, not proof of completeness. Views that make comple
 
 ## Schema versions
 
-`MATERIALIZED_VIEW_STORE_FORMAT_VERSION` versions the shared container: manifest layout, cursor encoding, the transition record, the replay-stop marker, and metadata families. Each consumer versions its own rows. A store in any other container format fails admission and must be rebuilt on a fresh path. The transition record also carries its own version, and replay stops on a record version it does not implement.
+`MATERIALIZED_VIEW_STORE_FORMAT_VERSION` versions the shared container: manifest layout, cursor encoding, the transition record, the replay-stop marker, and metadata families. Each consumer versions its own rows. The [store header](storage-backend.md#schema-admission) admits compatible container versions before the manifest is read. The container and all bundled consumer schemas start at version 1. The transition record also carries its own version, and replay stops on a record version it does not implement.
 
 A primary decides that a path is fresh only while it holds the RocksDB lock, so a store another writer created after an unlocked probe is validated, never relabelled. A path whose column families cannot be listed fails to open; it is never treated as fresh.
 
@@ -124,7 +124,7 @@ A fresh store records its complete manifest at creation. Every later open, prima
 
 - A recorded consumer outside the bundled set fails with `ConsumerNotDeclared`.
 - A store that records only part of the bundled set fails with `ExplorerViewManifestRequiresFreshStore`.
-- A container or consumer version difference fails with a schema mismatch.
+- A consumer version difference fails with a schema mismatch.
 
 No service deletes or migrates a view store. After a release that adds, removes, or changes a view, rebuild the views on a fresh path; [Add the Explorer](../runbooks/deploying-on-a-vm.md#add-the-explorer) gives the procedure.
 

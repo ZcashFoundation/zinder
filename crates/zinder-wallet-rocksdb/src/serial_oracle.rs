@@ -852,7 +852,7 @@ mod tests {
                     .unwrap_or_else(|error| unreachable!("valid ordering digest: {error}"))
                     .as_bytes()
             ),
-            "bcf2d860692c967840110ead2ef0ea9a6d6e09b41f024cd6365370b73b587c58"
+            "d1c9537cddc8d06b71ae3945ac1fd59e38b8e9ce8caa2b4fd39c797cd3b85b7e"
         );
     }
 

@@ -242,7 +242,6 @@ impl RocksDbCanonicalSecondary {
                 operation: "initial canonical secondary catch-up",
                 source,
             })?;
-        validate_exact_column_families(&primary_path, &mut bounded_open.db.cf_names())?;
         admission.mark(AdmissionPhase::Open);
         let opened_control =
             validate_open_store_control(&bounded_open.db, &primary_path, expectation)?;
@@ -607,7 +606,6 @@ impl RocksDbCanonicalSecondary {
                 operation: "canonical secondary catch-up",
                 source,
             })?;
-        validate_exact_column_families(self.primary_path(), &mut self.bounded_open.db.cf_names())?;
         let opened_control = validate_open_store_control(
             &self.bounded_open.db,
             self.primary_path(),
@@ -1094,6 +1092,16 @@ fn require_exact_primary_column_family_metadata(
             format!("canonical column-family metadata discovery failed: {source}"),
         )
     })?;
+    let probe = crate::open_bounded_rocksdb_read_only_probe(
+        primary_path,
+        &["default"],
+        RocksDbResourceBudget::read_only_probe_defaults(),
+    )
+    .map_err(|source| CanonicalStoreError::RocksDbOperation {
+        operation: "probe canonical header",
+        source,
+    })?;
+    super::rocksdb::admit_header(&probe.db)?;
     validate_exact_column_families(primary_path, &mut observed)
 }
 

@@ -666,7 +666,7 @@ async fn a_changed_commitment_budget_rescans_and_records_progress_under_the_new_
     let harness = Harness::new()?;
     let manifest_path = harness
         .primary_path()?
-        .join("canonical-construction-manifest.v2.json");
+        .join("canonical-construction-manifest.v1.json");
     let construction_manifest = std::fs::read(&manifest_path)?;
     let construction_digest = harness.manifest_sha256()?;
     let budget = |commitments| {

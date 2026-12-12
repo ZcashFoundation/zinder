@@ -23,9 +23,8 @@ use zinder_wallet_projection::{
 use crate::{
     RocksDbWalletError, RocksDbWalletStore,
     store::{
-        WALLET_DATA_COLUMN_FAMILIES, decode_only_control, ready_evidence_from_control,
-        require_exact_column_families, require_exact_open_column_families,
-        wallet_column_family_descriptors,
+        WALLET_DATA_COLUMN_FAMILIES, admit_control, ready_evidence_from_control,
+        require_exact_column_families, wallet_column_family_descriptors,
     },
 };
 
@@ -131,8 +130,7 @@ impl RocksDbWalletSecondary {
             .map_err(|source| {
                 RocksDbWalletError::rocksdb("initial wallet secondary catch-up", source)
             })?;
-        require_exact_open_column_families(&bounded_open.db)?;
-        let control = decode_only_control(&bounded_open)?;
+        let control = admit_control(&bounded_open)?;
         let ready_evidence =
             ready_evidence_from_control(&control, &primary_path, expected_network)?;
         let block_hash_cache = super::store::BlockHashChunkCache::for_bounded_open(&bounded_open);
@@ -160,8 +158,7 @@ impl RocksDbWalletSecondary {
             .db
             .try_catch_up_with_primary()
             .map_err(|source| RocksDbWalletError::rocksdb("wallet secondary catch-up", source))?;
-        require_exact_open_column_families(&self.store.bounded_open.db)?;
-        let control = decode_only_control(&self.store.bounded_open)?;
+        let control = admit_control(&self.store.bounded_open)?;
         let ready_evidence =
             ready_evidence_from_control(&control, &self.primary_path, self.expected_network)?;
         // The projector raises the depth in place when the canonical window
@@ -355,7 +352,7 @@ fn probe_published_primary(path: &Path, network: Network) -> Result<bool, RocksD
             wallet_column_family_descriptors,
         )
         .map_err(|source| RocksDbWalletError::rocksdb("wallet readiness probe", source))?;
-        decode_only_control(&opened)
+        admit_control(&opened)
     };
     let control = match probe() {
         // Recovery can discard a BUILDING primary between the existence check and the open.

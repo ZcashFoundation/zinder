@@ -4595,9 +4595,9 @@ fn version_7_only_tlvs_on_an_earlier_transaction_fail_decoding() -> TestOutcome 
     let header = SegmentHeader::decode_unchecked(bytes[..HEADER_LEN].try_into()?)?;
     let row_bytes = bytes[HEADER_LEN..usize::try_from(header.chunk_index_offset())?].to_vec();
 
-    // Explicit transparent facts version 2: no inputs and one post-quantum
+    // Explicit transparent facts version 1: no inputs and one post-quantum
     // output.
-    let mut post_quantum_output = vec![2];
+    let mut post_quantum_output = vec![1];
     post_quantum_output.extend_from_slice(&0_u32.to_be_bytes());
     post_quantum_output.extend_from_slice(&1_u32.to_be_bytes());
     post_quantum_output.extend_from_slice(&0_u32.to_be_bytes());
@@ -4638,7 +4638,7 @@ fn version_7_only_tlvs_on_an_earlier_transaction_fail_decoding() -> TestOutcome 
 }
 
 fn build_valid_explicit_tlv_payload() -> Vec<u8> {
-    let mut payload = vec![2];
+    let mut payload = vec![1];
     payload.extend_from_slice(&1_u32.to_be_bytes());
     payload.extend_from_slice(&0_u32.to_be_bytes());
     payload.extend_from_slice(&encode_internal_transaction_id(
@@ -4766,7 +4766,7 @@ fn assert_explicit_tlv_rejections(
         tlvs: &'a [(u16, &'a [u8])],
     }
 
-    for bad_ver in [0_u8, 1, 3] {
+    for bad_ver in [0_u8, 2, 3] {
         let mut bad = valid_tlv.to_vec();
         bad[0] = bad_ver;
         let row = replace_single_tx_ext_tlvs(base_row, &[(0x0001, &bad)])?;
@@ -4794,8 +4794,8 @@ fn assert_explicit_tlv_rejections(
         Err(SettledSupplementSegmentError::PayloadIntegrity(_))
     ));
 
-    let bad_inputs_count = [2_u8, 0xFF, 0xFF, 0xFF, 0xFF, 0, 0, 0, 0];
-    let bad_outputs_count = [2_u8, 0, 0, 0, 0, 0x00, 0x01, 0x86, 0xA0, 0, 0];
+    let bad_inputs_count = [1_u8, 0xFF, 0xFF, 0xFF, 0xFF, 0, 0, 0, 0];
+    let bad_outputs_count = [1_u8, 0, 0, 0, 0, 0x00, 0x01, 0x86, 0xA0, 0, 0];
     let bad_cases = [
         ExtTlvRejectionCase {
             label: "in_count",

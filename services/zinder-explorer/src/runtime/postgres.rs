@@ -357,6 +357,12 @@ async fn refresh_slot_once(
             );
             Err(error)
         }
+        Err(error @ PostgresStoreError::Header(refusal)) => {
+            state.clear_slot(slot);
+            state.last_active_lease_at = None;
+            composed_readiness.publish_input(ReadinessInput::CanonicalCatchup, refusal.into());
+            Err(error)
+        }
         Err(error @ PostgresStoreError::AdmissionRefused { .. }) => {
             composed_readiness.publish_input(
                 ReadinessInput::CanonicalCatchup,
@@ -629,4 +635,4 @@ mod tests {
 }
 
 #[cfg(test)]
-mod expired_lease_tests;
+mod admission_tests;

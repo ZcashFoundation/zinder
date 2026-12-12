@@ -43,7 +43,7 @@ pub const TRANSACTION_HISTORY_CONSUMER_NAME: MaterializedViewConsumerName =
 pub const TRANSACTION_HISTORY_SCHEMA: MaterializedViewConsumerSchema =
     MaterializedViewConsumerSchema::new(
         TRANSACTION_HISTORY_CONSUMER_NAME,
-        2,
+        1,
         &[TRANSACTION_HISTORY_COLUMN_FAMILY],
     );
 

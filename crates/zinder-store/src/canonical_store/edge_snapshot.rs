@@ -27,7 +27,7 @@ use zinder_core::{
 use crate::RocksDbResourceBudget;
 
 use super::{
-    CANONICAL_STORE_SCHEMA_VERSION, CanonicalReorgPolicy, CanonicalStoreError, RawBlobRetention,
+    CANONICAL_STORE_IDENTITY, CanonicalReorgPolicy, CanonicalStoreError, RawBlobRetention,
     RocksDbCanonicalStore,
     block_replay::read_persisted_replay,
     construction_manifest::CANONICAL_CONSTRUCTION_MANIFEST_FILE_NAME,
@@ -102,7 +102,8 @@ struct SnapshotFile {
 #[derive(Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 struct ManifestAnchors {
-    canonical_schema_version: u16,
+    canonical_identity: String,
+    replay_contract_version: u16,
     network_id: u32,
     genesis_hash: [u8; 32],
     activation_fingerprint: [u8; 32],
@@ -214,7 +215,9 @@ impl EdgeSnapshotManifest {
 
     fn validate_inventory(&self) -> Result<(), EdgeSnapshotError> {
         if self.format != FORMAT
-            || self.anchors.canonical_schema_version != CANONICAL_STORE_SCHEMA_VERSION
+            || self.anchors.canonical_identity != CANONICAL_STORE_IDENTITY
+            || self.anchors.replay_contract_version
+                != zinder_core::CANONICAL_REPLAY_CONTRACT_VERSION
         {
             return Err(refused("unsupported snapshot format"));
         }
@@ -387,7 +390,8 @@ impl EdgeSnapshotAttestation {
             .ok_or_else(|| refused("missing admitted schedule"))?;
         let frontiers = frontiers(&self.checkpoint);
         Ok(ManifestAnchors {
-            canonical_schema_version: CANONICAL_STORE_SCHEMA_VERSION,
+            canonical_identity: CANONICAL_STORE_IDENTITY.to_owned(),
+            replay_contract_version: zinder_core::CANONICAL_REPLAY_CONTRACT_VERSION,
             network_id: store.network().id(),
             genesis_hash: store.network().genesis_hash().as_bytes(),
             activation_fingerprint: schedule.activations_fingerprint().as_bytes(),

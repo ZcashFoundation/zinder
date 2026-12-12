@@ -37,7 +37,7 @@ const EXT_TAG_OPTIONAL_MASK: u16 = 0x8000;
 const EXT_TAG_EXPLICIT_TRANSPARENT_FACTS: u16 = 0x0001;
 const EXT_TAG_VERSION_7_FACTS: u16 = 0x0002;
 /// Explicit transparent facts whose outputs each carry a lock kind.
-const EXPLICIT_TRANSPARENT_FACTS_VERSION: u8 = 2;
+const EXPLICIT_TRANSPARENT_FACTS_VERSION: u8 = 1;
 const VERSION_7_FACTS_VERSION_V1: u8 = 1;
 const OUTPUT_LOCK_SCRIPT: u8 = 0;
 const OUTPUT_LOCK_POST_QUANTUM: u8 = 1;

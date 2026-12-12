@@ -326,11 +326,7 @@ fn assert_manifest_rejections(
     let manifest_path = bad_dir.path().join(SEGMENTS_MANIFEST_FILE_NAME);
     write_segments_manifest_atomic(bad_dir.path(), manifest)?;
     let json_text = fs::read_to_string(&manifest_path)?;
-    let with_unknown = json_text.replacen(
-        "\"schema_version\": 2,",
-        "\"schema_version\": 2,\n  \"extra_unknown\": true,",
-        1,
-    );
+    let with_unknown = json_text.replacen('{', "{\"extra_unknown\":true,", 1);
     fs::write(&manifest_path, with_unknown)?;
     assert!(read_segments_manifest(bad_dir.path()).is_err());
 

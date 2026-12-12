@@ -37,7 +37,7 @@ pub const RECENT_TRANSACTIONS_CONSUMER_NAME: MaterializedViewConsumerName =
 pub const RECENT_TRANSACTIONS_SCHEMA: MaterializedViewConsumerSchema =
     MaterializedViewConsumerSchema::new(
         RECENT_TRANSACTIONS_CONSUMER_NAME,
-        2,
+        1,
         &[RECENT_TRANSACTIONS_COLUMN_FAMILY],
     );
 

@@ -13,7 +13,7 @@ use parking_lot::Mutex;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use zinder_runtime::{ComposedReadiness, Readiness, ReadinessCause, ReadinessInput};
-use zinder_store::CanonicalStoreError;
+use zinder_store::{CanonicalStoreError, StoreAdmissionError};
 
 use super::{ExplorerConfig, ExplorerConfigError, ensure_secondary_directory};
 use zinder_materialized_views::{
@@ -207,7 +207,10 @@ pub(super) fn spawn_secondary_catchup_task<Canonical, Views, ViewsAttached>(
     readiness: ComposedReadiness,
     interval: Duration,
     cancel: CancellationToken,
-) -> (JoinHandle<()>, CatchUpWorkerThreads)
+) -> (
+    JoinHandle<Result<(), StoreAdmissionError>>,
+    CatchUpWorkerThreads,
+)
 where
     Canonical: Fn() -> Result<(), MaterializedViewStoreError> + Send + Sync + 'static,
     Views: Fn() -> Option<Result<(), MaterializedViewStoreError>> + Send + Sync + 'static,
@@ -220,7 +223,7 @@ where
     } = views;
     let canonical_loop = canonical.map(|catch_up| {
         let readiness = readiness.clone();
-        spawn_catch_up_loop(
+        catch_up_loop(
             catch_up,
             "canonical-catch-up",
             CatchUpCadence {
@@ -228,17 +231,10 @@ where
                 cancel: cancel.clone(),
                 workers: workers.clone(),
             },
-            move |report| {
-                if let CatchUpReport::Finished(outcome) = report {
-                    readiness.publish_input(
-                        ReadinessInput::CanonicalCatchup,
-                        catch_up_cause(outcome, "canonical_secondary_catchup_failed"),
-                    );
-                }
-            },
+            move |report| publish_canonical_catchup(&readiness, report),
         )
     });
-    let views_loop = spawn_catch_up_loop(
+    let views_loop = catch_up_loop(
         views,
         "view-catch-up",
         CatchUpCadence {
@@ -262,9 +258,9 @@ where
                             ReadinessCause::StorageUnavailable,
                         );
                     }
-                    return;
+                    return Ok(());
                 }
-                CatchUpReport::Finished(Ok(None)) => return,
+                CatchUpReport::Finished(Ok(None)) => return Ok(()),
                 CatchUpReport::Finished(Ok(Some(outcome))) => Ok(outcome),
                 CatchUpReport::Finished(Err(stopped)) => Err(stopped),
             };
@@ -272,15 +268,42 @@ where
                 ReadinessInput::MaterializedViewCatchup,
                 catch_up_cause(outcome, "materialized_view_secondary_catchup_failed"),
             );
+            Ok(())
         },
     );
     let task = tokio::spawn(async move {
         if let Some(canonical_loop) = canonical_loop {
-            drop(canonical_loop.await);
+            tokio::try_join!(canonical_loop, views_loop)?;
+        } else {
+            views_loop.await?;
         }
-        drop(views_loop.await);
+        Ok(())
     });
     (task, workers)
+}
+
+fn publish_canonical_catchup(
+    readiness: &ComposedReadiness,
+    report: CatchUpReport<Result<(), MaterializedViewStoreError>>,
+) -> Result<(), StoreAdmissionError> {
+    if let CatchUpReport::Finished(outcome) = report {
+        if let Ok(Err(MaterializedViewStoreError::CanonicalSecondary {
+            source: CanonicalStoreError::Header(refusal),
+            ..
+        })) = &outcome
+        {
+            readiness.publish_input(ReadinessInput::CanonicalCatchup, (*refusal).into());
+            if !refusal.is_retryable() {
+                return Err(*refusal);
+            }
+        } else {
+            readiness.publish_input(
+                ReadinessInput::CanonicalCatchup,
+                catch_up_cause(outcome, "canonical_secondary_catchup_failed"),
+            );
+        }
+    }
+    Ok(())
 }
 
 /// The view store's refresh: `catch_up` attaches or catches up the store,
@@ -365,16 +388,16 @@ impl CatchUpWorkerThreads {
 /// after `SIGTERM`. Cancellation ends the loop even while a call is in flight.
 /// The worker then exits once its call returns, releasing what `catch_up`
 /// holds, and a call that never returns ends with the process.
-fn spawn_catch_up_loop<CatchUp, Outcome, Publish>(
+async fn catch_up_loop<CatchUp, Outcome, Publish>(
     catch_up: CatchUp,
     name: &'static str,
     cadence: CatchUpCadence,
     mut publish: Publish,
-) -> JoinHandle<()>
+) -> Result<(), StoreAdmissionError>
 where
     CatchUp: Fn() -> Outcome + Send + Sync + 'static,
     Outcome: Send + 'static,
-    Publish: FnMut(CatchUpReport<Outcome>) + Send + 'static,
+    Publish: FnMut(CatchUpReport<Outcome>) -> Result<(), StoreAdmissionError> + Send + 'static,
 {
     let catch_up = Arc::new(catch_up);
     let CatchUpCadence {
@@ -382,57 +405,55 @@ where
         cancel,
         workers,
     } = cadence;
-    tokio::spawn(async move {
-        let mut interval = tokio::time::interval(interval);
-        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        let mut worker: Option<CatchUpWorker<Outcome>> = None;
-        loop {
-            tokio::select! {
-                _ = interval.tick() => {}
-                () = cancel.cancelled() => break,
-            }
-            let reply = worker
-                .take()
-                .map_or_else(
-                    || CatchUpWorker::spawn(Arc::clone(&catch_up), name, &workers),
-                    Ok,
-                )
-                .and_then(|running| {
-                    let reply = running.request()?;
-                    worker = Some(running);
-                    Ok(reply)
-                });
-            let Ok(mut reply) = reply else {
-                publish(CatchUpReport::Finished(Err(CatchUpWorkerStopped)));
-                continue;
-            };
-            // Past the settle bound the call counts as stalled; the loop keeps
-            // waiting on the same call rather than starting another.
-            let mut settle =
-                std::pin::pin!(tokio::time::sleep(MATERIALIZED_VIEW_CATCH_UP_SETTLE_WAIT));
-            let mut stalled = false;
-            let outcome = loop {
-                tokio::select! {
-                    outcome = &mut reply => break Some(outcome),
-                    () = &mut settle, if !stalled => {
-                        stalled = true;
-                        publish(CatchUpReport::Stalled);
-                    }
-                    () = cancel.cancelled() => break None,
-                }
-            };
-            let Some(outcome) = outcome else {
-                break;
-            };
-            if outcome.is_err() {
-                // The worker's call panicked; the next tick starts another.
-                worker = None;
-            }
-            publish(CatchUpReport::Finished(
-                outcome.map_err(|_| CatchUpWorkerStopped),
-            ));
+    let mut interval = tokio::time::interval(interval);
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut worker: Option<CatchUpWorker<Outcome>> = None;
+    loop {
+        tokio::select! {
+            _ = interval.tick() => {}
+            () = cancel.cancelled() => break,
         }
-    })
+        let reply = worker
+            .take()
+            .map_or_else(
+                || CatchUpWorker::spawn(Arc::clone(&catch_up), name, &workers),
+                Ok,
+            )
+            .and_then(|running| {
+                let reply = running.request()?;
+                worker = Some(running);
+                Ok(reply)
+            });
+        let Ok(mut reply) = reply else {
+            publish(CatchUpReport::Finished(Err(CatchUpWorkerStopped)))?;
+            continue;
+        };
+        // Past the settle bound the call counts as stalled; the loop keeps
+        // waiting on the same call rather than starting another.
+        let mut settle = std::pin::pin!(tokio::time::sleep(MATERIALIZED_VIEW_CATCH_UP_SETTLE_WAIT));
+        let mut stalled = false;
+        let outcome = loop {
+            tokio::select! {
+                outcome = &mut reply => break Some(outcome),
+                () = &mut settle, if !stalled => {
+                    stalled = true;
+                    publish(CatchUpReport::Stalled)?;
+                }
+                () = cancel.cancelled() => break None,
+            }
+        };
+        let Some(outcome) = outcome else {
+            break;
+        };
+        if outcome.is_err() {
+            // The worker's call panicked; the next tick starts another.
+            worker = None;
+        }
+        publish(CatchUpReport::Finished(
+            outcome.map_err(|_| CatchUpWorkerStopped),
+        ))?;
+    }
+    Ok(())
 }
 
 /// What one catch-up call reports to its loop's publisher.
@@ -517,11 +538,18 @@ fn catch_up_cause(
     }
 }
 
-const fn catch_up_failure_cause(error: &MaterializedViewStoreError) -> ReadinessCause {
+fn catch_up_failure_cause(error: &MaterializedViewStoreError) -> ReadinessCause {
+    if let MaterializedViewStoreError::Header(refusal)
+    | MaterializedViewStoreError::CanonicalSecondary {
+        source: CanonicalStoreError::Header(refusal),
+        ..
+    } = error
+    {
+        return (*refusal).into();
+    }
     if matches!(
         error,
-        MaterializedViewStoreError::SchemaMismatch { .. }
-            | MaterializedViewStoreError::ConsumerSchemaMismatch { .. }
+        MaterializedViewStoreError::ConsumerSchemaMismatch { .. }
             | MaterializedViewStoreError::ConsumerNotDeclared { .. }
             | MaterializedViewStoreError::ColumnFamilyIdentityMismatch { .. }
             | MaterializedViewStoreError::CanonicalSecondary {

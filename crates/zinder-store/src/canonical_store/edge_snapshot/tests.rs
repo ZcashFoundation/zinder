@@ -157,7 +157,8 @@ fn signature_and_paths_are_strict() -> TestResult {
     let mut manifest = EdgeSnapshotManifest {
         format: FORMAT.into(),
         anchors: ManifestAnchors {
-            canonical_schema_version: CANONICAL_STORE_SCHEMA_VERSION,
+            canonical_identity: CANONICAL_STORE_IDENTITY.to_owned(),
+            replay_contract_version: zinder_core::CANONICAL_REPLAY_CONTRACT_VERSION,
             network_id: Network::ZcashRegtest.id(),
             genesis_hash: Network::ZcashRegtest.genesis_hash().as_bytes(),
             activation_fingerprint: [0; 32],
@@ -181,6 +182,9 @@ fn signature_and_paths_are_strict() -> TestResult {
         })
         .collect(),
     };
+    manifest.anchors.replay_contract_version += 1;
+    assert!(manifest.validate_inventory().is_err());
+    manifest.anchors.replay_contract_version = zinder_core::CANONICAL_REPLAY_CONTRACT_VERSION;
     let bytes = serde_json::to_vec(&manifest)?;
     let signature = publisher.sign(&signature_message(&bytes));
     EdgeSnapshotManifest::verify(&bytes, signature.as_ref(), &[key])?;

@@ -191,4 +191,10 @@ enum ErrorReason {
   // submitting the transaction. Resending it after the grpc-retry-pushback-ms
   // delay is safe.
   SERVED_VIEW_CHANGED = 62;
+
+  // Store header admission.
+  MIGRATION_REQUIRED = 63;
+  REBUILD_REQUIRED = 64;
+  STORE_NEWER_THAN_BINARY = 65;
+  MIGRATION_IN_PROGRESS = 66;
 }

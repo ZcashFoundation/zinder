@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 use tokio_postgres::Transaction;
 use tokio_postgres::types::Type;
 use zinder_core::{
-    ArtifactSchemaVersion, BlockHash, BlockHeight, BlockId, CanonicalBlockFactsSequenceDigest,
+    BlockHash, BlockHeight, BlockId, CanonicalBlockFactsSequenceDigest,
     CanonicalBlockFactsSequenceDigestBuilder, CanonicalBlockFactsSequenceDigestVersion, ChainEpoch,
     ChainEpochId, ChainTipMetadata, Network, NetworkUpgradeActivations, ShieldedProtocol,
     StandardFee, UnixTimestampMillis, decode_canonical_block_replay,
@@ -46,7 +46,6 @@ mod construction_seal;
 
 use construction_seal::{ConstructionLease, ConstructionStageTimers, InFlightSeal, MemorySealJob};
 
-const CURRENT_ARTIFACT_SCHEMA: ArtifactSchemaVersion = ArtifactSchemaVersion::new(1);
 const DEFAULT_LEASE_TTL: Duration = Duration::from_secs(30);
 const MAX_LIVE_TAIL_PRUNE_BATCH: i64 = 256;
 const FAST_LIVE_TAIL_PRUNE: Duration = Duration::from_millis(250);
@@ -278,27 +277,17 @@ impl PostgresCanonicalBuilder {
     ) -> Result<Self, PostgresStoreError> {
         let pool = PostgresClientPool::new_async(config.pool).await?;
         ensure_schema_initialized(&pool).await?;
-        let lease_term = acquire_writer_fence(&pool, &config.owner_id, config.lease_ttl).await?;
-        let reset = reset_for_fresh_construction(
+        let lease_term = reset_for_fresh_construction(
             &pool,
             &FreshConstructionInit {
                 owner_id: &config.owner_id,
-                lease_term,
                 lease_ttl: config.lease_ttl,
                 plan: &build_plan,
                 segment_blocks: config.segment_blocks,
                 cursor_auth_key,
             },
         )
-        .await;
-        if let Err(error) = reset {
-            if let Err(release_error) =
-                release_writer_fence(&pool, &config.owner_id, lease_term).await
-            {
-                tracing::warn!(%release_error, "could not release PostgreSQL writer lease after reset failure");
-            }
-            return Err(error);
-        }
+        .await?;
         let heartbeat = Some(spawn_lease_heartbeat(
             pool.clone(),
             config.owner_id.clone(),
@@ -817,7 +806,7 @@ impl PostgresCanonicalBuilder {
             visible_tip_hash: visible_tip.hash,
             settled_tip_height: settled_tip.height,
             settled_tip_hash: settled_tip.hash,
-            artifact_schema_version: CURRENT_ARTIFACT_SCHEMA,
+            artifact_schema_version: zinder_store::CURRENT_ARTIFACT_SCHEMA_VERSION,
             tip_metadata: tip_meta,
             created_at,
         };
@@ -1006,7 +995,11 @@ impl PostgresCanonicalWriter {
         observed_activations: &NetworkUpgradeActivations,
     ) -> Result<Self, PostgresStoreError> {
         let pool = PostgresClientPool::new_async(config.pool).await?;
-        ensure_schema_initialized(&pool).await?;
+        if !ensure_schema_initialized(&pool).await? {
+            return Err(PostgresStoreError::StoreNotReady {
+                schema: pool.schema_name().to_owned(),
+            });
+        }
         let lease_term = acquire_writer_fence(&pool, &config.owner_id, config.lease_ttl).await?;
         let outcome = async {
             let mut writer = load_ready_writer(ReadyWriterOpenParams {
@@ -1394,7 +1387,7 @@ impl PostgresCanonicalWriter {
             visible_tip_hash: prepared.block_hash,
             settled_tip_height: commit.settled_tip.height,
             settled_tip_hash: commit.settled_tip.hash,
-            artifact_schema_version: CURRENT_ARTIFACT_SCHEMA,
+            artifact_schema_version: zinder_store::CURRENT_ARTIFACT_SCHEMA_VERSION,
             tip_metadata: commit.block.tip_metadata,
             created_at: commit.created_at,
         };
@@ -1822,7 +1815,7 @@ impl PostgresCanonicalWriter {
             visible_tip_hash: last_rep.block_hash,
             settled_tip_height: self.visible_epoch.settled_tip_height,
             settled_tip_hash: self.visible_epoch.settled_tip_hash,
-            artifact_schema_version: CURRENT_ARTIFACT_SCHEMA,
+            artifact_schema_version: zinder_store::CURRENT_ARTIFACT_SCHEMA_VERSION,
             tip_metadata: last_blk.tip_metadata,
             created_at,
         };
@@ -2385,10 +2378,24 @@ async fn acquire_writer_fence(
 ) -> Result<u64, PostgresStoreError> {
     let schema = validate_schema_name(pool.schema_name())?.to_owned();
     let owner_owned = owner_id.to_owned();
+    pool.with_write_transaction("acquiring canonical_writer_fence lease", move |txn| {
+        Box::pin(async move {
+            let term = acquire_writer_fence_txn(&txn, &schema, &owner_owned, lease_ttl).await?;
+            Ok((txn, term))
+        })
+    })
+    .await
+}
+
+async fn acquire_writer_fence_txn(
+    txn: &Transaction<'_>,
+    schema: &str,
+    owner_id: &str,
+    lease_ttl: Duration,
+) -> Result<u64, PostgresStoreError> {
     let ttl_secs = lease_ttl.as_secs_f64().max(1.0);
-    pool.with_write_transaction("acquiring canonical_writer_fence lease", move |txn| Box::pin(async move {
-        let sql = format!(
-            "INSERT INTO {schema}.canonical_writer_fence (id, owner_id, lease_term, lease_expires_at, fenced_at) \
+    let sql = format!(
+        "INSERT INTO {schema}.canonical_writer_fence (id, owner_id, lease_term, lease_expires_at, fenced_at) \
              VALUES (1, $1, 1, clock_timestamp() + make_interval(secs => $2), clock_timestamp()) \
              ON CONFLICT (id) DO UPDATE SET \
                  lease_term = {schema}.canonical_writer_fence.lease_term + 1, \
@@ -2398,19 +2405,16 @@ async fn acquire_writer_fence(
              WHERE {schema}.canonical_writer_fence.owner_id = EXCLUDED.owner_id \
                 OR {schema}.canonical_writer_fence.lease_expires_at < clock_timestamp() \
              RETURNING lease_term"
-        );
-        let row = txn
-            .query_typed_opt(&sql, &[(&owner_owned, Type::TEXT), (&ttl_secs, Type::FLOAT8)])
-            .await
-            .map_err(|err| PostgresStoreError::sql("acquiring writer fence", &err))?
-            .ok_or_else(|| PostgresStoreError::WriterFenceLost {
-                expected_term: 0,
-                reason: "canonical writer fence is currently held by another owner".to_owned(),
-            })?;
-        let term = i64_to_u64(row.get(0), ArtifactFamily::BlockHeader, "lease_term")?;
-        Ok((txn, term))
-    }))
-    .await
+    );
+    let row = txn
+        .query_typed_opt(&sql, &[(&owner_id, Type::TEXT), (&ttl_secs, Type::FLOAT8)])
+        .await
+        .map_err(|err| PostgresStoreError::sql("acquiring writer fence", &err))?
+        .ok_or_else(|| PostgresStoreError::WriterFenceLost {
+            expected_term: 0,
+            reason: "canonical writer fence is currently held by another owner".to_owned(),
+        })?;
+    i64_to_u64(row.get(0), ArtifactFamily::BlockHeader, "lease_term")
 }
 
 pub(crate) async fn verify_and_renew_fence_txn(
@@ -2764,7 +2768,6 @@ async fn prune_live_tail_batch(
 
 struct FreshConstructionInit<'a> {
     owner_id: &'a str,
-    lease_term: u64,
     lease_ttl: Duration,
     plan: &'a CanonicalStoreBuildPlan,
     segment_blocks: u32,
@@ -2774,10 +2777,9 @@ struct FreshConstructionInit<'a> {
 async fn reset_for_fresh_construction(
     pool: &PostgresClientPool,
     init: &FreshConstructionInit<'_>,
-) -> Result<(), PostgresStoreError> {
+) -> Result<u64, PostgresStoreError> {
     let schema = pool.schema_name().to_owned();
     let owner_owned = init.owner_id.to_owned();
-    let lease_term = init.lease_term;
     let lease_ttl = init.lease_ttl;
     let net_name =
         zinder_core::wire::encode_zinder_native_chain_name(init.plan.network()).to_owned();
@@ -2798,11 +2800,11 @@ async fn reset_for_fresh_construction(
 
     pool.with_write_transaction("initializing store_metadata for construction", move |txn| {
         Box::pin(async move {
-            verify_and_renew_fence_txn(
+            // The first committed lease must be visible together with its header.
+            let lease_term = acquire_writer_fence_txn(
                 &txn,
                 &schema,
                 &owner_owned,
-                lease_term,
                 CONSTRUCTION_RESET_TIMEOUT.saturating_add(lease_ttl),
             )
             .await?;
@@ -2842,7 +2844,7 @@ async fn reset_for_fresh_construction(
             )
             .await?;
             verify_and_renew_fence_txn(&txn, &schema, &owner_owned, lease_term, lease_ttl).await?;
-            Ok((txn, ()))
+            Ok((txn, lease_term))
         })
     })
     .await
@@ -2868,15 +2870,15 @@ async fn check_construction_reset(
     expected_network: &str,
 ) -> Result<(), PostgresStoreError> {
     let identity = txn.query_typed_opt(
-        &format!("SELECT ready, network, schema_version FROM {schema}.store_metadata WHERE id = 1 FOR UPDATE"),
+        &format!("SELECT ready, network, schema_version, store_identity, compat_floor, migration_journal IS NOT NULL AS migrating FROM {schema}.store_metadata WHERE id = 1 FOR UPDATE"),
         &[],
     ).await.map_err(|err| PostgresStoreError::sql("locking canonical store identity for construction", &err))?;
     if let Some(row) = identity {
+        crate::schema::admit_header(&row)?;
         let network: &str = row.get(1);
-        let schema_version: i32 = row.get(2);
-        if network != expected_network || schema_version != CANONICAL_SCHEMA_FORMAT_VERSION {
+        if network != expected_network {
             return Err(PostgresStoreError::admission(format!(
-                "schema '{schema}' has network '{network}' and version {schema_version}, expected '{expected_network}' and version {CANONICAL_SCHEMA_FORMAT_VERSION}"
+                "schema '{schema}' has network '{network}', expected '{expected_network}'"
             )));
         }
         if row.get(0) {
@@ -2884,6 +2886,13 @@ async fn check_construction_reset(
                 schema: schema.to_owned(),
             });
         }
+    } else if txn
+        .query_typed_one(&crate::schema::application_rows_sql(schema), &[])
+        .await
+        .map_err(|err| PostgresStoreError::sql("checking for canonical rows before reset", &err))?
+        .get(0)
+    {
+        return Err(zinder_store::StoreAdmissionError::RebuildRequired.into());
     }
 
     let missing = txn
@@ -2956,7 +2965,7 @@ async fn upsert_initial_metadata_txn(
              1,'canonical:' || pg_catalog.gen_random_uuid()::TEXT,$1,$2,$3,$4,$5,$6,$7,$8,$9,$10,1,$11,$12,NULL,$13,FALSE,0,0,$14,0,$15,$9,0,0,$14,$16,0,$17,1,0 \
          ) ON CONFLICT (id) DO UPDATE SET \
              canonical_identity = EXCLUDED.canonical_identity, \
-             schema_version = EXCLUDED.schema_version, network = EXCLUDED.network, \
+             network = EXCLUDED.network, \
              raw_blob_retention = EXCLUDED.raw_blob_retention, \
              reorg_window_blocks = EXCLUDED.reorg_window_blocks, \
              history_first_height = EXCLUDED.history_first_height, \
@@ -2972,7 +2981,7 @@ async fn upsert_initial_metadata_txn(
     txn.execute_typed(
         &meta_sql,
         &[
-            (&CANONICAL_SCHEMA_FORMAT_VERSION, Type::INT4),
+            (&i32::from(CANONICAL_SCHEMA_FORMAT_VERSION), Type::INT4),
             (&row.net_name, Type::TEXT),
             (&row.ret_str, Type::TEXT),
             (&row.reorg_i32, Type::INT4),
@@ -3107,7 +3116,7 @@ async fn load_ready_writer(
                         visible_tip_hash, visible_tip_commitment_sizes, visible_tip_frontiers, \
                         visible_event_sequence, settled_tip_height, settled_tip_hash, \
                         sequence_digest_version, sequence_block_count, sequence_digest, \
-                        oldest_retained_event_sequence, epoch_created_at_ms \
+                        oldest_retained_event_sequence, epoch_created_at_ms, store_identity, compat_floor, migration_journal IS NOT NULL AS migrating \
                  FROM {schema}.store_metadata WHERE id = 1"
             ),
             &[],
@@ -3192,12 +3201,7 @@ async fn admit_ready_metadata_policy(
             schema: schema.to_owned(),
         });
     }
-    let schema_ver: i32 = row.get(0);
-    if schema_ver != CANONICAL_SCHEMA_FORMAT_VERSION {
-        return Err(PostgresStoreError::admission(format!(
-            "unsupported schema_version {schema_ver}"
-        )));
-    }
+    crate::schema::admit_header(row)?;
     let stored_network = zinder_core::wire::decode_zinder_native_chain_name(row.get::<_, &str>(1))
         .map_err(|err| PostgresStoreError::admission(err.to_string()))?;
     if stored_network != params.expected_network {
@@ -3415,7 +3419,7 @@ fn decode_ready_epoch(
         visible_tip_hash,
         settled_tip_height,
         settled_tip_hash,
-        artifact_schema_version: CURRENT_ARTIFACT_SCHEMA,
+        artifact_schema_version: zinder_store::CURRENT_ARTIFACT_SCHEMA_VERSION,
         tip_metadata,
         created_at: UnixTimestampMillis::new(created_ms),
     })

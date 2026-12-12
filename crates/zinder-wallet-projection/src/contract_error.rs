@@ -47,23 +47,9 @@ pub enum WalletProjectionContractError {
         /// Durable list whose ordering was invalid.
         field: &'static str,
     },
-    /// A durable record does not begin with the wallet store identity.
-    #[error("{field} does not begin with the wallet store identity \"wallet\"")]
-    DurableIdentityMismatch {
-        /// Durable contract being decoded.
-        field: &'static str,
-    },
-    /// A wallet store was written under a projection schema this release does not read.
-    #[error(
-        "wallet store uses projection schema version {encoded}, and this release reads only \
-         version {supported}; rebuild the wallet store from the canonical store"
-    )]
-    UnsupportedWalletProjectionSchemaVersion {
-        /// Schema version the store records.
-        encoded: u64,
-        /// The only schema version this release reads.
-        supported: u16,
-    },
+    /// The projection belongs to a different canonical lineage.
+    #[error("wallet control has an incompatible canonical identity, rebuild the wallet store")]
+    CanonicalIdentityMismatch,
     /// A wallet store was built against a canonical store contract version
     /// other than the one canonical stores carry.
     #[error(

@@ -101,13 +101,23 @@ enum ConvergenceFailure {
 }
 
 impl ConvergenceFailure {
+    fn header_refusal(&self) -> Option<zinder_store::StoreAdmissionError> {
+        if let Self::Storage(LightWalletServingError::Storage(CanonicalStoreError::Header(
+            refusal,
+        ))) = self
+        {
+            Some(*refusal)
+        } else {
+            None
+        }
+    }
+
     /// Returns whether the failure describes only the candidate or the
     /// writer-status RPC, so bootstrap tries the first generation again.
     ///
     /// Lag, a writer-status outage, and a candidate that opened, caught up,
     /// or admitted its reader while compaction deleted a table file it had
-    /// just listed qualify. A diverged fence and every store refusal other
-    /// than a missing table file stay final.
+    /// just listed qualify. Header refusals follow store admission policy.
     fn is_transient(&self) -> bool {
         match self {
             Self::WriterStatusTransport(_) | Self::WriterAhead => true,
@@ -166,6 +176,27 @@ impl ConvergenceFailure {
         }
     }
 
+    fn log_bootstrap_wait(&self, waiting_on: &mut Option<&'static str>) {
+        let error_class = self.class();
+        if waiting_on.replace(error_class) == Some(error_class) {
+            tracing::debug!(
+                target: "zinder::compat_lightwalletd",
+                event = "light_wallet_serving_bootstrap_waiting",
+                error_class,
+                error = %self,
+                "first light-wallet generation is still waiting"
+            );
+        } else {
+            tracing::info!(
+                target: "zinder::compat_lightwalletd",
+                event = "light_wallet_serving_bootstrap_waiting",
+                error_class,
+                error = %self,
+                "first light-wallet generation is waiting for admission"
+            );
+        }
+    }
+
     /// The error a bootstrap that ends on this failure returns.
     fn into_bootstrap_error(self) -> LightWalletServingError {
         match self {
@@ -200,6 +231,18 @@ impl LightWalletServingReadiness {
 
     pub(crate) fn publish_storage(&self, storage: ReadinessState) {
         self.inputs.canonical_admission().publish_admission(storage);
+    }
+
+    pub(crate) fn report_header_refusal(
+        &self,
+        refusal: zinder_store::StoreAdmissionError,
+    ) -> Result<(), zinder_store::StoreAdmissionError> {
+        self.publish_storage(ReadinessState::not_ready(refusal.into()));
+        if refusal.is_retryable() {
+            Ok(())
+        } else {
+            Err(refusal)
+        }
     }
 
     fn begin_refresh(&self, attestation: &mut WriterAttestation, reader: &RocksDbCanonicalReader) {
@@ -398,12 +441,16 @@ impl LightWalletPublisher {
                 }
                 let deadline = self.writer_attestation.stale_deadline();
                 let admission = self.readiness.inputs.canonical_admission().clone();
-                refresh_within_stale_deadline(
+                if let Err(error) = refresh_within_stale_deadline(
                     deadline,
                     &admission,
                     Box::pin(self.refresh_once(&cancel)),
                 )
-                .await;
+                .await
+                {
+                    tear_down_on_blocking_thread(self).await?;
+                    return Err(error);
+                }
                 if cancel.is_cancelled() {
                     break;
                 }
@@ -419,13 +466,16 @@ impl LightWalletPublisher {
         clippy::too_many_lines,
         reason = "Replacement admission keeps writer attestation, generation leasing, and readiness transitions together."
     )]
-    async fn refresh_once(&mut self, shutdown: &CancellationToken) {
+    async fn refresh_once(
+        &mut self,
+        shutdown: &CancellationToken,
+    ) -> Result<(), LightWalletServingError> {
         let active = Arc::clone(&self.active);
         self.readiness
             .begin_refresh(&mut self.writer_attestation, &active);
         let status = tokio::select! {
             biased;
-            () = shutdown.cancelled() => return,
+            () = shutdown.cancelled() => return Ok(()),
             status = self.writer_status.fetch() => status,
         };
         let status = match status {
@@ -440,7 +490,7 @@ impl LightWalletPublisher {
                         active.event_fence().visible_tip().height.value(),
                     );
                 }
-                return;
+                return Ok(());
             }
         };
         // A parked writer keeps attesting its frozen fence; the reader stays
@@ -450,7 +500,7 @@ impl LightWalletPublisher {
             Some(active.event_fence().visible_tip().height.value()),
         ) {
             self.readiness.publish_storage(refusal);
-            return;
+            return Ok(());
         }
         let behind = match classify_canonical_writer_fence(
             &status,
@@ -462,7 +512,7 @@ impl LightWalletPublisher {
                     ReadinessCause::SchemaMismatch,
                     active.event_fence().visible_tip().height.value(),
                 );
-                return;
+                return Ok(());
             }
             CanonicalFenceRelation::Matches => None,
             CanonicalFenceRelation::SecondaryBehind(behind) => Some(behind),
@@ -478,13 +528,13 @@ impl LightWalletPublisher {
             self.readiness.confirm_attestation();
             self.readiness
                 .publish_storage(ReadinessState::ready(visible_height));
-            return;
+            return Ok(());
         }
         if let Some(retry_at) = self.stored_set_retry_at {
             self.readiness
                 .publish_storage(ReadinessState::not_ready(ReadinessCause::SchemaMismatch));
             if Instant::now() < retry_at {
-                return;
+                return Ok(());
             }
         } else if let Some(behind) = behind.filter(|_| accepts_active_schedule) {
             if lag <= self.config.lag_threshold {
@@ -517,11 +567,11 @@ impl LightWalletPublisher {
                 Ok(Ok(secondary)) => secondary,
                 Ok(Err(reader)) => {
                     self.retired = Some(Arc::new(reader));
-                    return;
+                    return Ok(());
                 }
                 Err(retired) => {
                     self.retired = Some(retired);
-                    return;
+                    return Ok(());
                 }
             };
             if let Err(error) = tokio::task::spawn_blocking(move || drop(retired)).await {
@@ -549,15 +599,25 @@ impl LightWalletPublisher {
             shutdown,
         )
         .await;
+        if let Err(failure) = &converged
+            && let Some(refusal) = failure.header_refusal()
+        {
+            return self
+                .readiness
+                .report_header_refusal(refusal)
+                .map_err(|error| {
+                    LightWalletServingError::Storage(CanonicalStoreError::Header(error))
+                });
+        }
         // A halt or store damage a status read during convergence reported
         // outlasts the failure that ended it.
         if let (Err(_), Some(halt)) = (&converged, self.writer_attestation.remembered_halt()) {
             self.readiness.publish_storage(halt);
-            return;
+            return Ok(());
         }
         let (candidate, attesting_status) = match converged {
             Ok(Some(converged)) => converged,
-            Ok(None) => return,
+            Ok(None) => return Ok(()),
             Err(ConvergenceFailure::WriterStatusTransport(_)) => {
                 let cause = self.writer_attestation.stale_allowance().map_or(
                     ReadinessCause::WriterStatusUnavailable,
@@ -567,7 +627,7 @@ impl LightWalletPublisher {
                     },
                 );
                 self.record_failure(cause, active.event_fence().visible_tip().height.value());
-                return;
+                return Ok(());
             }
             Err(ConvergenceFailure::WriterAhead) => {
                 let cause = self.writer_attestation.stale_allowance().map_or(
@@ -580,21 +640,21 @@ impl LightWalletPublisher {
                     },
                 );
                 self.record_failure(cause, active.event_fence().visible_tip().height.value());
-                return;
+                return Ok(());
             }
             Err(ConvergenceFailure::WriterFenceDiverged) => {
                 self.record_failure(
                     ReadinessCause::SchemaMismatch,
                     active.event_fence().visible_tip().height.value(),
                 );
-                return;
+                return Ok(());
             }
             Err(ConvergenceFailure::Storage(_)) => {
                 self.record_failure(
                     ReadinessCause::StorageUnavailable,
                     active.event_fence().visible_tip().height.value(),
                 );
-                return;
+                return Ok(());
             }
         };
         let stored_set = active.secondary().stored_set();
@@ -602,10 +662,16 @@ impl LightWalletPublisher {
         let admitted = admit_generation(candidate, Some(stored_set)).await;
         if shutdown.is_cancelled() {
             close_unpublished_generation(admitted.ok()).await;
-            return;
+            return Ok(());
         }
         let reader = match admitted {
             Ok(reader) => reader,
+            Err(LightWalletServingError::Storage(CanonicalStoreError::Header(refusal))) => {
+                self.readiness
+                    .report_header_refusal(refusal)
+                    .map_err(CanonicalStoreError::Header)?;
+                return Ok(());
+            }
             Err(error) => {
                 if stored_set_changed {
                     self.writer_attestation.withdraw_allowance();
@@ -618,7 +684,7 @@ impl LightWalletPublisher {
                 };
                 tracing::warn!(%error, "refusing light-wallet replacement generation");
                 self.record_failure(cause, active.event_fence().visible_tip().height.value());
-                return;
+                return Ok(());
             }
         };
         self.stored_set_retry_at = None;
@@ -643,6 +709,7 @@ impl LightWalletPublisher {
         self.readiness.publish_storage(
             refusal.unwrap_or_else(|| ReadinessState::ready(Some(visible_height))),
         );
+        Ok(())
     }
 
     /// Publishes shared cache usage, cumulative tickers, and once per throttle
@@ -722,8 +789,8 @@ impl LightWalletPublisher {
 /// reports why the reader is not serving yet. A store whose reorg window is
 /// still smaller than the reader's retries only until the writer first
 /// answers writer status, because the writer raises the window before it
-/// answers. Every other failure, such as a different network, a schema
-/// mismatch, or a diverged fence, ends bootstrap at once.
+/// answers. A migration journal also delays admission. A different network,
+/// an incompatible header, or a diverged fence ends bootstrap at once.
 ///
 /// Returns `None` once `shutdown` is cancelled, after closing any candidate
 /// or admitted reader on a blocking thread.
@@ -771,39 +838,27 @@ async fn admit_first_generation(
             }
             Err(failure) => failure,
         };
-        let waits_out = tokio::select! {
-            biased;
-            () = shutdown.cancelled() => return Ok(None),
-            waits_out = bootstrap_waits_out(writer_status, &failure) => waits_out,
-        };
-        if !waits_out {
-            return Err(failure.into_bootstrap_error());
-        }
-        // A writer last seen parked keeps its halt while bootstrap waits.
-        readiness.publish_storage(
-            attestation
-                .remembered_halt()
-                .unwrap_or_else(|| failure.bootstrap_readiness(config.lag_threshold)),
-        );
-        let error_class = failure.class();
-        if waiting_on == Some(error_class) {
-            tracing::debug!(
-                target: "zinder::compat_lightwalletd",
-                event = "light_wallet_serving_bootstrap_waiting",
-                error_class,
-                error = %failure,
-                "first light-wallet generation is still waiting"
-            );
+        if let Some(refusal) = failure.header_refusal() {
+            readiness
+                .report_header_refusal(refusal)
+                .map_err(CanonicalStoreError::Header)?;
         } else {
-            tracing::info!(
-                target: "zinder::compat_lightwalletd",
-                event = "light_wallet_serving_bootstrap_waiting",
-                error_class,
-                error = %failure,
-                "first light-wallet generation is waiting for the canonical writer"
+            let waits_out = tokio::select! {
+                biased;
+                () = shutdown.cancelled() => return Ok(None),
+                waits_out = bootstrap_waits_out(writer_status, &failure) => waits_out,
+            };
+            if !waits_out {
+                return Err(failure.into_bootstrap_error());
+            }
+            // A writer last seen parked keeps its halt while bootstrap waits.
+            readiness.publish_storage(
+                attestation
+                    .remembered_halt()
+                    .unwrap_or_else(|| failure.bootstrap_readiness(config.lag_threshold)),
             );
-            waiting_on = Some(error_class);
         }
+        failure.log_bootstrap_wait(&mut waiting_on);
         tokio::select! {
             () = shutdown.cancelled() => return Ok(None),
             () = tokio::time::sleep(config.catchup_interval) => {}

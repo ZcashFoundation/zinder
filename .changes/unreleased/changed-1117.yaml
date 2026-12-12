@@ -1,0 +1,7 @@
+kind: changed
+body: Zinder refuses pre-1.0 stores and backups. Stop Zinder, rebuild the RocksDB or PostgreSQL canonical store and any wallet projections and Explorer views on fresh paths, and capture new backups and snapshots once the stores are ready. Plan for downtime during the rebuild and keep the previous stores together for rollback with the previous release.
+time: 2026-12-12T05:54:24.915655254Z
+custom:
+    Bump: major
+    PR: "1117"
+    Upgrade: canonical-rebuild

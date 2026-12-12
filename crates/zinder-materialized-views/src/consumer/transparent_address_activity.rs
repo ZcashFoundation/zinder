@@ -72,7 +72,7 @@ pub const TRANSPARENT_ADDRESS_ACTIVITY_CONSUMER_NAME: MaterializedViewConsumerNa
 pub const TRANSPARENT_ADDRESS_ACTIVITY_SCHEMA: MaterializedViewConsumerSchema =
     MaterializedViewConsumerSchema::new(
         TRANSPARENT_ADDRESS_ACTIVITY_CONSUMER_NAME,
-        2,
+        1,
         TRANSPARENT_ADDRESS_ACTIVITY_COLUMN_FAMILIES,
     )
     .with_height_undo_index(TRANSPARENT_ADDRESS_ACTIVITY_INDEX_COLUMN_FAMILY);

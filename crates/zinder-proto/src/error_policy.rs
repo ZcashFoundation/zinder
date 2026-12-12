@@ -99,6 +99,10 @@ pub const fn reason_policy(reason: ErrorReason) -> ReasonPolicy {
         | ErrorReason::SnapshotPageCursorExpired
         | ErrorReason::ChainEpochPinUnavailable
         | ErrorReason::SchemaMismatch
+        | ErrorReason::MigrationRequired
+        | ErrorReason::RebuildRequired
+        | ErrorReason::StoreNewerThanBinary
+        | ErrorReason::MigrationInProgress
         | ErrorReason::SchemaTooNew
         | ErrorReason::ReorgWindowExceeded
         | ErrorReason::ChainEpochConflict

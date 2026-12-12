@@ -54,6 +54,42 @@ fn process_gauge(metrics: &str, name: &str) -> Result<f64> {
 }
 
 #[tokio::test]
+async fn ops_reports_a_journal_before_admission_publishes_capabilities() -> Result<()> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let listen_addr = listener.local_addr()?;
+    drop(listener);
+    let handle = spawn_ops_endpoint(
+        listen_addr,
+        OpsServer {
+            service_name: "zinder-test",
+            service_version: "0.0.0",
+            network_name: "zcash-regtest",
+            advertised_capabilities: Arc::from([]),
+        },
+        Readiness::new(ReadinessState::not_ready(
+            ReadinessCause::MigrationInProgress,
+        )),
+    )
+    .await?;
+    let (status, body) = get_json(listen_addr, "/readyz").await?;
+    assert_eq!(status, 503);
+    assert_eq!(body["reason"], "MIGRATION_IN_PROGRESS");
+    assert_eq!(
+        get_json(listen_addr, "/healthz").await?.1["capabilities"],
+        serde_json::json!([])
+    );
+    let capability = zinder_proto::capabilities::WALLET_READ_VISIBLE_TIP_BLOCK_V1;
+    handle.publish_startup_capabilities(&[capability]);
+    handle.publish_startup_capabilities(&[]);
+    assert_eq!(
+        get_json(listen_addr, "/healthz").await?.1["capabilities"],
+        serde_json::json!([capability])
+    );
+    handle.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
 #[allow(
     clippy::too_many_lines,
     reason = "end-to-end test covers healthz, readyz, and metrics in a single fixture"

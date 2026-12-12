@@ -29,8 +29,11 @@ readiness on their gRPC listeners, as [gRPC health](#grpc-health) describes.
 
 `/healthz` returns `status` (`alive`), `service`, `version`, `git_commit`,
 `network`, and `capabilities`, the capability strings the runtime advertises.
-The Explorer and `zinder-query` snapshot these at startup; `zinder-query`
-takes its snapshot after its first sample of the node that supplies omitted
+While a store header blocks admission, the role also reports the same
+`reason` as `/readyz`. Liveness remains HTTP 200 during a migration.
+Explorer and `zinder-query` report an empty list until they publish their
+startup capability snapshot. `zinder-query` takes its snapshot after its
+first sample of the node that supplies omitted
 transaction bodies. Query `ServerInfo` for current
 [capabilities](capabilities.md#how-a-client-discovers-capabilities).
 A local build reports `git_commit` as `unknown`.
@@ -40,6 +43,7 @@ A local build reports `git_commit` as `unknown`.
 | Field | Meaning |
 | --- | --- |
 | `status` | `ready` or `not_ready`. |
+| `reason` | During a store admission refusal, the stable [error reason](error-vocabulary.md#failed_precondition) that `zinder healthcheck --ready` reports. |
 | `cause` | The runtime's own readiness cause, a string or an object with detail. |
 | `phase` | Ingest only: `bulk_catchup` or `following_tip`. |
 | `current_height`, `target_height` | The height the runtime serves or has written, and the height it is moving toward. |
@@ -255,6 +259,10 @@ admit traffic. `upgrade_not_decodable` still refuses the
 | `node_retained_history_insufficient` | Refused | Ingest follows an existing store from a pruned node whose retained block bodies start above the store's recovery floor, whose prune horizon it cannot verify, or that stops reporting its storage mode. Ingest commits no chain updates from that node. Detail: `required_recovery_floor` and, when the node reported a usable horizon, `earliest_retained_height`. | Point ingest at an archive node, or at a pruned node that retains bodies from `required_recovery_floor`. Ingest resumes on its own once a sample finds the floor covered. |
 | `upstream_not_ready` | Refused | The node answers but is not synchronized. Detail: node heights, verification progress, and the health source and reason. | Wait for the node to sync. |
 | `storage_unavailable` | Refused | A required store cannot be opened or read. | Check the volume, free space, and permissions. If the store is damaged, rebuild it; see [Recovery](../architecture/service-operations.md#recovery). After an in-place canonical store replacement, restart the reader; see [Canonical store replacement](#canonical-store-replacement). |
+| `migration_required` | Refused | The canonical schema is too old for this binary. | Migrate the canonical store. |
+| `rebuild_required` | Refused | A header is absent or incompatible, or a derived store is obsolete. | Rebuild the affected store on a fresh path. |
+| `store_newer_than_binary` | Refused | The store requires a newer binary. | Use a binary that supports the compatibility floor. |
+| `migration_in_progress` | Refused | A migration journal is present. | Wait for the migration owner to finish or abort. |
 | `canonical_store_damaged` | Refused | Ingest found a stored row of the canonical store that fails verification. Ingest and the store's wallet-serving readers report it. Detail: `height`, absent when ingest cannot read its verification record, and, when one pool's frontier failed, `pool`. | Rebuild the canonical store; see [Recovery](../architecture/service-operations.md#recovery). Restarting does not help: ingest reports the recorded damage again until it checks it. |
 | `schema_mismatch` | Refused | A store's identity or schema differs from what the binary expects. | Run a binary that matches the store, or rebuild the store. See [Recovery](../architecture/service-operations.md#recovery). After an in-place canonical store replacement, restart the reader; see [Canonical store replacement](#canonical-store-replacement). |
 | `reorg_window_exceeded` | Refused | Ingest refused a reorg deeper than its reorg window and stopped following. Detail: `depth`, `configured`, and `covered`. | Look for a replaced, resynced, or misbehaving node. Confirm the correct chain, then rebuild the stores; see [Recovery](../architecture/service-operations.md#recovery). Restarting ingest parks it again. |

@@ -347,7 +347,7 @@ async fn build_fee_test_writer_with_config(
     Ok(writer)
 }
 
-async fn wait_for_fee_test_blocker(lock: &Transaction<'_>, pid: i32) -> Result<()> {
+async fn wait_for_blocked_statement(lock: &Transaction<'_>, pid: i32) -> Result<()> {
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             let waiting: bool = lock.query_one(
@@ -394,7 +394,7 @@ async fn cancelling_a_blocked_standard_fee_publication_leaves_the_writer_pool_us
         tokio::pin!(publication);
         tokio::select! {
             outcome = &mut publication => return Err(eyre!("publication did not block: {outcome:?}")),
-            blocked = wait_for_fee_test_blocker(&lock, pid) => blocked?,
+            blocked = wait_for_blocked_statement(&lock, pid) => blocked?,
         }
     }
     tokio::time::timeout(Duration::from_secs(5), writer.renew_lease()).await??;
@@ -445,7 +445,7 @@ async fn endpoint_switch_rolls_back_a_standard_fee_publication_blocked_in_sql() 
     tokio::pin!(publication);
     tokio::select! {
         outcome = &mut publication => return Err(eyre!("publication did not block: {outcome:?}")),
-        blocked = wait_for_fee_test_blocker(&lock, pid) => blocked?,
+        blocked = wait_for_blocked_statement(&lock, pid) => blocked?,
     }
 
     switch.send_replace(1);
@@ -486,7 +486,7 @@ async fn standard_fee_can_age_out_while_publication_waits_for_pool_checkout() ->
     tokio::pin!(renewal);
     tokio::select! {
         outcome = &mut renewal => return Err(eyre!("lease renewal did not block: {outcome:?}")),
-        blocked = wait_for_fee_test_blocker(&lock, pid) => blocked?,
+        blocked = wait_for_blocked_statement(&lock, pid) => blocked?,
     }
 
     let observation_started_at = Instant::now()
@@ -3745,14 +3745,288 @@ async fn reader_refresh_requires_readmission_after_store_rebuilds() -> Result<()
 
 #[tokio::test]
 #[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
-async fn previous_canonical_schema_is_refused_without_acquiring_the_writer_lease() -> Result<()> {
+async fn incompatible_header_revokes_captured_snapshots() -> Result<()> {
+    let env = PostgresTestEnv::setup("header_revoked").await?;
+    let _writer = rebuild_catalog_fixture(&env, 4, 21, 2, CURSOR_AUTH_KEY).await?;
+    let (reader, opening, _) =
+        PostgresCanonicalReader::open(env.reader_config(Network::ZcashRegtest, false)).await?;
+    assert_historical_range_hash(&opening, 21).await?;
+    env.count_query(
+        "WITH changed AS (UPDATE {schema}.store_metadata SET schema_version = 2, compat_floor = 2 RETURNING id)
+         SELECT COUNT(*) FROM changed",
+    ).await?;
+    assert!(matches!(
+        reader.refresh_snapshot().await,
+        Err(PostgresStoreError::Header(
+            zinder_store::StoreAdmissionError::StoreNewerThanBinary
+        ))
+    ));
+    assert!(matches!(
+        opening.block_headers_at(&[]).await,
+        Err(PostgresStoreError::Header(
+            zinder_store::StoreAdmissionError::StoreNewerThanBinary
+        ))
+    ));
+    env.count_query(
+        "WITH changed AS (UPDATE {schema}.store_metadata SET compat_floor = 1 RETURNING id)
+         SELECT COUNT(*) FROM changed",
+    )
+    .await?;
+    assert!(matches!(
+        opening.validate_pin().await,
+        Err(PostgresStoreError::Header(
+            zinder_store::StoreAdmissionError::StoreNewerThanBinary
+        ))
+    ));
+    assert!(matches!(
+        reader.refresh_snapshot().await,
+        Err(PostgresStoreError::Header(
+            zinder_store::StoreAdmissionError::StoreNewerThanBinary
+        ))
+    ));
+    env.cleanup().await
+}
+
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn first_construction_publishes_the_writer_fence_and_header_together() -> Result<()> {
+    let env = PostgresTestEnv::setup("initial_header").await?;
+    let (mut client, connection) =
+        tokio_postgres::connect(env.write_url.expose_secret(), NoTls).await?;
+    let driver = tokio::spawn(connection);
+    client
+        .batch_execute(&zinder_postgres::render_schema_ddl(&env.schema_name))
+        .await?;
+    let lock = client.transaction().await?;
+    // Pause the reset after acquiring the lease but before writing store_metadata.
+    lock.batch_execute(&format!(
+        "LOCK TABLE {}.mempool_writer_state IN SHARE MODE",
+        env.schema_name
+    ))
+    .await?;
+    let pid = lock.query_one("SELECT pg_backend_pid()", &[]).await?.get(0);
+    let network = Network::ZcashRegtest;
+    let writer = {
+        let construction = rebuild_catalog_fixture(&env, 4, 21, 2, CURSOR_AUTH_KEY);
+        tokio::pin!(construction);
+        tokio::select! {
+            _ = &mut construction => return Err(eyre!("construction did not wait for the table lock")),
+            blocked = wait_for_blocked_statement(&lock, pid) => blocked?,
+        }
+        assert!(!probe_ready_store(&env.read_pool_config(), network).await?);
+        assert_eq!(
+            env.count_query("SELECT COUNT(*) FROM {schema}.canonical_writer_fence")
+                .await?,
+            0
+        );
+        lock.commit().await?;
+        construction.await?
+    };
+    assert!(probe_ready_store(&env.read_pool_config(), network).await?);
+    writer.release_lease().await?;
+    driver.abort();
+    env.cleanup().await
+}
+
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn missing_header_cannot_reset_a_populated_store() -> Result<()> {
+    let env = PostgresTestEnv::setup("missing_header").await?;
+    let (client, connection) =
+        tokio_postgres::connect(env.write_url.expose_secret(), NoTls).await?;
+    let driver = tokio::spawn(connection);
+    client
+        .batch_execute(&zinder_postgres::render_schema_ddl(&env.schema_name))
+        .await?;
+    drop(client);
+    driver.await??;
+    let network = Network::ZcashRegtest;
+    assert!(!probe_ready_store(&env.read_pool_config(), network).await?);
+    let writer = rebuild_catalog_fixture(&env, 4, 21, 2, CURSOR_AUTH_KEY).await?;
+    writer.release_lease().await?;
+    assert_eq!(
+        env.count_query(
+            "WITH removed AS (DELETE FROM {schema}.store_metadata RETURNING id)
+         SELECT COUNT(*) FROM removed",
+        )
+        .await?,
+        1
+    );
+    let rebuild = rebuild_catalog_fixture(&env, 2, 22, 2, CURSOR_AUTH_KEY).await;
+    assert!(matches!(
+        rebuild
+            .as_ref()
+            .err()
+            .and_then(|error| error.downcast_ref::<PostgresStoreError>()),
+        Some(PostgresStoreError::Header(
+            zinder_store::StoreAdmissionError::RebuildRequired
+        ))
+    ));
+    assert!(matches!(
+        probe_ready_store(&env.read_pool_config(), network).await,
+        Err(PostgresStoreError::Header(
+            zinder_store::StoreAdmissionError::RebuildRequired
+        ))
+    ));
+    assert_eq!(
+        env.count_query(
+            "SELECT COUNT(*) FROM {schema}.canonical_writer_fence WHERE lease_term = 1"
+        )
+        .await?,
+        1
+    );
+    assert_eq!(
+        env.count_query("SELECT COUNT(*) FROM {schema}.block_header")
+            .await?,
+        4
+    );
+    assert_eq!(
+        env.count_query("SELECT COUNT(*) FROM {schema}.store_metadata")
+            .await?,
+        0
+    );
+    env.count_query(
+        "WITH removed AS (DELETE FROM {schema}.canonical_writer_fence RETURNING id)
+         SELECT COUNT(*) FROM removed",
+    )
+    .await?;
+    assert!(matches!(
+        PostgresCanonicalReader::open(env.reader_config(network, false)).await,
+        Err(PostgresStoreError::Header(
+            zinder_store::StoreAdmissionError::RebuildRequired
+        ))
+    ));
+    env.cleanup().await
+}
+
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn refresh_admits_the_header_before_readiness_and_application_tables() -> Result<()> {
+    let env = PostgresTestEnv::setup("refresh_header").await?;
+    let _writer = rebuild_catalog_fixture(&env, 4, 21, 2, CURSOR_AUTH_KEY).await?;
+    let (reader, opening, _) =
+        PostgresCanonicalReader::open(env.reader_config(Network::ZcashRegtest, false)).await?;
+    let (client, connection) =
+        tokio_postgres::connect(env.write_url.expose_secret(), NoTls).await?;
+    let driver = tokio::spawn(connection);
+    let schema = &env.schema_name;
+    client
+        .batch_execute(&format!(
+            "UPDATE {schema}.store_metadata SET migration_journal = ''::bytea, ready = FALSE"
+        ))
+        .await?;
+    assert!(matches!(
+        reader.refresh_snapshot().await,
+        Err(PostgresStoreError::Header(
+            zinder_store::StoreAdmissionError::MigrationInProgress
+        ))
+    ));
+    assert!(matches!(
+        opening.validate_pin().await,
+        Err(PostgresStoreError::Header(
+            zinder_store::StoreAdmissionError::MigrationInProgress
+        ))
+    ));
+    client
+        .batch_execute(&format!(
+            "ALTER TABLE {schema}.settled_segment_catalog RENAME TO migrating_catalog"
+        ))
+        .await?;
+    assert!(matches!(
+        reader.refresh_snapshot().await,
+        Err(PostgresStoreError::Header(
+            zinder_store::StoreAdmissionError::MigrationInProgress
+        ))
+    ));
+    client
+        .batch_execute(&format!(
+            "ALTER TABLE {schema}.migrating_catalog RENAME TO settled_segment_catalog;
+         UPDATE {schema}.store_metadata SET migration_journal = NULL, ready = TRUE"
+        ))
+        .await?;
+    let (resumed, _) = reader.refresh_snapshot().await?;
+    assert_historical_range_hash(&resumed, 21).await?;
+    drop(client);
+    driver.await??;
+    env.cleanup().await
+}
+
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn pre_header_metadata_is_refused_before_any_application_table_is_read() -> Result<()> {
+    let env = PostgresTestEnv::setup("pre_header").await?;
+    let (client, connection) =
+        tokio_postgres::connect(env.write_url.expose_secret(), NoTls).await?;
+    let driver = tokio::spawn(connection);
+    client
+        .batch_execute(&format!(
+            "CREATE SCHEMA {schema};
+         CREATE TABLE {schema}.store_metadata (id SMALLINT PRIMARY KEY, schema_version INT4);
+         INSERT INTO {schema}.store_metadata VALUES (1, 1)",
+            schema = env.schema_name,
+        ))
+        .await?;
+    drop(client);
+    driver.await??;
+    let network = Network::ZcashRegtest;
+    assert!(matches!(
+        probe_ready_store(&env.read_pool_config(), network).await,
+        Err(PostgresStoreError::Header(
+            zinder_store::StoreAdmissionError::RebuildRequired
+        ))
+    ));
+    assert!(matches!(
+        PostgresCanonicalReader::open(env.reader_config(network, false)).await,
+        Err(PostgresStoreError::Header(
+            zinder_store::StoreAdmissionError::RebuildRequired
+        ))
+    ));
+    env.cleanup().await
+}
+
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn compatible_newer_header_admits_until_a_journal_appears() -> Result<()> {
+    let env = PostgresTestEnv::setup("journal").await?;
+    let _writer = rebuild_catalog_fixture(&env, 4, 21, 2, CURSOR_AUTH_KEY).await?;
+    let network = Network::ZcashRegtest;
+    env.count_query(
+        "WITH changed AS (UPDATE {schema}.store_metadata SET schema_version = 2 RETURNING id)
+         SELECT COUNT(*) FROM changed",
+    )
+    .await?;
+    assert!(probe_ready_store(&env.read_pool_config(), network).await?);
+    PostgresCanonicalReader::open(env.reader_config(network, false)).await?;
+    env.count_query(
+        "WITH changed AS (UPDATE {schema}.store_metadata SET migration_journal = ''::bytea RETURNING id)
+         SELECT COUNT(*) FROM changed",
+    ).await?;
+    assert!(matches!(
+        probe_ready_store(&env.read_pool_config(), network).await,
+        Err(PostgresStoreError::Header(
+            zinder_store::StoreAdmissionError::MigrationInProgress
+        ))
+    ));
+    assert!(matches!(
+        PostgresCanonicalReader::open(env.reader_config(network, false)).await,
+        Err(PostgresStoreError::Header(
+            zinder_store::StoreAdmissionError::MigrationInProgress
+        ))
+    ));
+    env.cleanup().await
+}
+
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn incompatible_canonical_header_is_refused_without_acquiring_the_writer_lease() -> Result<()>
+{
     let env = PostgresTestEnv::setup("schema_version").await?;
     let activations = sample_regtest_upgrade_activations();
     let network = activations.network();
     let _writer = rebuild_catalog_fixture(&env, 4, 21, 2, CURSOR_AUTH_KEY).await?;
     assert_eq!(
         env.count_query(
-            "WITH older AS (UPDATE {schema}.store_metadata SET schema_version = 1 RETURNING id)
+            "WITH older AS (UPDATE {schema}.store_metadata SET schema_version = 2, compat_floor = 2 RETURNING id)
              SELECT COUNT(*) FROM older",
         )
         .await?,
@@ -3760,7 +4034,9 @@ async fn previous_canonical_schema_is_refused_without_acquiring_the_writer_lease
     );
     assert!(matches!(
         PostgresCanonicalReader::open(env.reader_config(network, false)).await,
-        Err(PostgresStoreError::AdmissionRefused { .. })
+        Err(PostgresStoreError::Header(
+            zinder_store::StoreAdmissionError::StoreNewerThanBinary
+        ))
     ));
     assert!(matches!(
         PostgresCanonicalWriter::open_ready(
@@ -3771,7 +4047,9 @@ async fn previous_canonical_schema_is_refused_without_acquiring_the_writer_lease
             &activations,
         )
         .await,
-        Err(PostgresStoreError::AdmissionRefused { .. })
+        Err(PostgresStoreError::Header(
+            zinder_store::StoreAdmissionError::StoreNewerThanBinary
+        ))
     ));
     assert_eq!(
         env.count_query(

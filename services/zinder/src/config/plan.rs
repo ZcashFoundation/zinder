@@ -36,7 +36,7 @@ struct DerivedWiring {
     profile: DeploymentProfile,
     network: Network,
     storage_engine: StorageEngine,
-    postgres_reader_pool: Option<ResolvedPostgresPoolSettings>,
+    postgres_probe_pool: Option<ResolvedPostgresPoolSettings>,
     ops_listen_addr: Option<SocketAddr>,
     full_blocks: bool,
     effective_data_dir: Option<PathBuf>,
@@ -93,7 +93,7 @@ pub(super) fn build_supervision_plan(
         profile,
         network: wiring.network,
         storage_engine: wiring.storage_engine,
-        postgres_reader_pool: wiring.postgres_reader_pool,
+        postgres_probe_pool: wiring.postgres_probe_pool,
         ops_listen_addr: wiring.ops_listen_addr,
         full_blocks: wiring.full_blocks,
         canonical_path: wiring.canonical_path,
@@ -244,7 +244,7 @@ fn active_roles_for(
 }
 
 struct StorageControlWiring {
-    postgres_reader_pool: Option<ResolvedPostgresPoolSettings>,
+    postgres_probe_pool: Option<ResolvedPostgresPoolSettings>,
     canonical_path: PathBuf,
     wallet_path: Option<PathBuf>,
     secondary_base: Option<PathBuf>,
@@ -263,11 +263,14 @@ fn derive_storage_control_wiring(
     co_supervised: bool,
 ) -> Result<StorageControlWiring, UnifiedConfigError> {
     if base.storage.engine.unwrap_or_default() == StorageEngine::Postgres {
-        let postgres_reader_pool = (scope.mode == SupervisorMode::Serve)
-            .then(|| resolve_postgres_reader_storage(&base.storage.postgres))
-            .transpose()?;
+        let postgres_probe_pool = Some(match scope.mode {
+            SupervisorMode::Serve => resolve_postgres_reader_storage(&base.storage.postgres)?,
+            SupervisorMode::Index => {
+                zinder_runtime::resolve_postgres_writer_storage(&base.storage.postgres)?
+            }
+        });
         return Ok(StorageControlWiring {
-            postgres_reader_pool,
+            postgres_probe_pool,
             canonical_path: PathBuf::new(),
             wallet_path: None,
             secondary_base: None,
@@ -287,7 +290,7 @@ fn derive_storage_control_wiring(
     let (generated_read_token, generated_checkpoint_token) =
         generate_internal_tokens(base, co_supervised)?;
     Ok(StorageControlWiring {
-        postgres_reader_pool: None,
+        postgres_probe_pool: None,
         canonical_path,
         wallet_path,
         secondary_base,
@@ -337,7 +340,7 @@ fn derive_wiring(
         profile,
         network,
         storage_engine,
-        postgres_reader_pool: sc.postgres_reader_pool,
+        postgres_probe_pool: sc.postgres_probe_pool,
         ops_listen_addr,
         full_blocks,
         effective_data_dir,

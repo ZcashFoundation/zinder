@@ -1,4 +1,4 @@
-//! Exact version-2 wallet projection query rows and durable byte layouts.
+//! Exact wallet projection query rows and durable byte layouts.
 
 use zinder_core::wire::UtxoSetCommitmentElement;
 use zinder_core::{
@@ -55,7 +55,7 @@ impl WalletTransactionPosition {
     }
 }
 
-/// Height-only position persisted inside compact version-2 output rows.
+/// Height-only position persisted inside compact output rows.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct WalletStoredTransactionPosition {
     /// Transaction identifier.
@@ -190,7 +190,7 @@ impl WalletUnspentOutput {
         })
     }
 
-    /// Decodes one version-2 `transparent_unspent_output` row and hydrates its
+    /// Decodes one `transparent_unspent_output` row and hydrates its
     /// creation block hash.
     pub fn decode_value_with_block_hash(
         key: WalletOutpointKey,
@@ -696,13 +696,13 @@ impl WalletAddressTransaction {
         }
     }
 
-    /// Encodes the version-2 `transparent_address_transaction` value (`txid`).
+    /// Encodes the `transparent_address_transaction` value (`txid`).
     #[must_use]
     pub fn encode_value(self) -> [u8; ADDRESS_TRANSACTION_VALUE_LEN] {
         self.transaction_id.as_bytes()
     }
 
-    /// Decodes one stored version-2 `transparent_address_transaction` value (`txid`).
+    /// Decodes one stored `transparent_address_transaction` value (`txid`).
     pub fn decode_stored_value(
         _key: WalletAddressTransactionKey,
         encoded: &[u8],
@@ -728,7 +728,7 @@ impl WalletAddressTransaction {
 /// One bounded page of current outputs ordered by creation position and outpoint.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct WalletAddressUnspentOutputsPage {
-    /// Current outputs in durable version-2 address-index order.
+    /// Current outputs in durable address-index order.
     pub outputs: Vec<WalletUnspentOutput>,
     /// Exclusive continuation key to pass as `after` for the next page.
     pub next_page_after: Option<WalletAddressUnspentOutputKey>,
@@ -737,7 +737,7 @@ pub struct WalletAddressUnspentOutputsPage {
 /// One bounded page of address history ordered by block height and transaction index.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct WalletAddressTransactionHistoryPage {
-    /// Address-touching transactions in durable version-2 history order.
+    /// Address-touching transactions in durable history order.
     pub transactions: Vec<WalletAddressTransaction>,
     /// Exclusive continuation key to pass as `after` for the next page.
     pub next_page_after: Option<WalletAddressTransactionKey>,
@@ -806,7 +806,7 @@ impl WalletReorgUndo {
         self.block.height.value().to_be_bytes()
     }
 
-    /// Encodes the exact version-3 undo value.
+    /// Encodes the exact undo value.
     pub fn encode_value(&self) -> Result<Vec<u8>, WalletProjectionContractError> {
         self.validate_source_sequence_bounds()?;
         validate_strict_key_order(&self.created_outpoints, "reorg_undo created outpoint list")?;
@@ -850,7 +850,7 @@ impl WalletReorgUndo {
         Ok(bytes)
     }
 
-    /// Decodes one exact version-3 reorg-undo row.
+    /// Decodes one exact reorg-undo row.
     pub fn decode(key: &[u8], encoded: &[u8]) -> Result<Self, WalletProjectionContractError> {
         let height = BlockHeight::new(u32::from_be_bytes(fixed_array::<4>(key, "reorg_undo key")?));
         if encoded.len() < REORG_UNDO_FIXED_VALUE_LEN {
@@ -1448,7 +1448,7 @@ mod tests {
     }
 
     #[test]
-    fn outpoint_and_address_keys_have_exact_version_three_bytes() {
+    fn outpoint_and_address_keys_have_exact_bytes() {
         let output = sample_unspent_output();
         let expected_address_hex = hex::encode(output.lock_hash().as_bytes());
         assert_eq!(
@@ -1512,7 +1512,7 @@ mod tests {
     }
 
     #[test]
-    fn address_transaction_balance_block_hash_and_undo_have_exact_version_three_bytes() {
+    fn address_transaction_balance_block_hash_and_undo_have_exact_bytes() {
         let address = TransparentLockHash::from_bytes([0x22; 32]);
         let address_transaction_key =
             WalletAddressTransactionKey::new(address, BlockHeight::new(0x0a0b_0c0d), 0x1112_1314);
@@ -1653,8 +1653,7 @@ mod tests {
     }
 
     #[test]
-    fn address_and_undo_rows_round_trip_exact_version_three_bytes()
-    -> Result<(), WalletProjectionContractError> {
+    fn address_and_undo_rows_round_trip_exact_bytes() -> Result<(), WalletProjectionContractError> {
         let unspent_output = sample_unspent_output();
         let outpoint_key = WalletOutpointKey::new(unspent_output.outpoint);
         let addr_out_key = WalletAddressUnspentOutputKey::new(&unspent_output);

@@ -2910,7 +2910,7 @@ fn decode_spend_trailer(
         encoded
             .try_into()
             .map_err(|_| RocksDbWalletError::AdmissionChanged {
-                reason: "spend staging value is not the exact version-2 44-byte trailer",
+                reason: "spend staging value is not the exact 44-byte trailer",
             })?;
     let mut transaction_id = [0; 32];
     transaction_id.copy_from_slice(&encoded[..32]);

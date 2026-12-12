@@ -100,7 +100,6 @@ impl TryFrom<&CanonicalOwnerCheckpointEvidence> for CanonicalAdmission {
             construction_manifest_version: ready.construction_manifest_version,
             construction_manifest_sha256: ready.construction_manifest_sha256,
             store_identity: evidence.store_identity.to_owned(),
-            schema_version: evidence.schema_version,
             network: evidence.build_plan.network(),
             build_plan: CanonicalBuildPlanAdmission::from(evidence.build_plan.clone()),
             first_retained_block: ready.first_retained_block,
@@ -108,8 +107,6 @@ impl TryFrom<&CanonicalOwnerCheckpointEvidence> for CanonicalAdmission {
             visible_epoch: ready.visible_epoch.value(),
             visible_event_sequence: ready.visible_event_sequence,
             visible_block_count: ready.visible_block_count,
-            block_digest_version: ready.block_digest_version.value(),
-            replay_format_version: ready.replay_format_version.value(),
             visible_sequence_digest:
                 CanonicalBlockFactsSequenceDigest::from_admitted_checkpoint_parts(
                     ready.sequence_digest_version,

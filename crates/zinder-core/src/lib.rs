@@ -58,7 +58,8 @@ pub use canonical_block_facts::{
     UnsupportedCanonicalBlockFactsSequenceDigestVersion,
 };
 pub use canonical_block_replay::{
-    CanonicalBlockReplayDecodeError, CanonicalBlockReplayEncodeError, CanonicalBlockReplayEnvelope,
+    CANONICAL_REPLAY_CONTRACT_VERSION, CANONICAL_STORE_IDENTITY, CanonicalBlockReplayDecodeError,
+    CanonicalBlockReplayEncodeError, CanonicalBlockReplayEnvelope,
     CanonicalBlockReplayFormatVersion, UnsupportedCanonicalBlockReplayFormatVersion,
     ValidatedCanonicalBlockReplay, decode_canonical_block_replay, encode_canonical_block_replay,
 };

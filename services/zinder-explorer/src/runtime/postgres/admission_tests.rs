@@ -39,14 +39,81 @@ async fn startup_reports_the_hold_even_when_the_writer_lease_has_expired() -> ey
     Ok(())
 }
 
-async fn observe_initial_catch_up(
-    pool: PostgresPoolConfig,
-    blobs: Arc<dyn SegmentBlobStore>,
-) -> eyre::Result<(
-    zinder_runtime::ReadinessReport,
-    PostgresWriterUpgradePark,
-    bool,
-)> {
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database"]
+async fn migration_journal_blocks_explorer_until_it_clears() -> eyre::Result<()> {
+    let url = std::env::var("ZINDER_TEST_POSTGRES_DATABASE_URL")?;
+    let schema = format!("zpg_explorer_migration_{}", std::process::id());
+    let pool = PostgresPoolConfig::new(url.clone().into(), &schema);
+    let segments = tempfile::tempdir()?;
+    let blobs: Arc<dyn SegmentBlobStore> = Arc::new(FsSegmentBlobStore::open(segments.path())?);
+    let (client, connection) = tokio_postgres::connect(&url, tokio_postgres::NoTls).await?;
+    let driver = tokio::spawn(connection);
+    let _writer = build_store(&pool, &blobs).await?;
+    let network = sample_regtest_upgrade_activations().network();
+    let state = Arc::new(Mutex::new(PostgresSlotState {
+        config: PostgresReaderConfig::new(pool, blobs, network),
+        reader: None,
+        last_epoch_key: None,
+        last_active_lease_at: None,
+        staleness_ceiling: Duration::from_secs(30),
+    }));
+    let slot = Arc::new(ArcSwapOption::empty());
+    let readiness = Readiness::default();
+    let composed = ComposedReadiness::new(readiness.clone(), &[ReadinessInput::CanonicalCatchup]);
+    composed.publish_admission(ReadinessState::ready(None));
+
+    for _ in 0..2 {
+        client
+            .batch_execute(&format!(
+                "UPDATE {schema}.store_metadata SET migration_journal = ''::bytea"
+            ))
+            .await?;
+        let refusal = refresh_slot_once(&slot, &state, &composed)
+            .await
+            .err()
+            .ok_or_else(|| eyre::eyre!("journal admitted"))?;
+        assert!(!refusal.is_fatal_for_reader());
+        assert!(!readiness.report().is_ready);
+        assert_eq!(
+            readiness.report().cause,
+            ReadinessCause::MigrationInProgress
+        );
+        assert!(slot.load().is_none());
+
+        client
+            .batch_execute(&format!(
+                "UPDATE {schema}.store_metadata SET migration_journal = NULL"
+            ))
+            .await?;
+        refresh_slot_once(&slot, &state, &composed).await?;
+        assert!(readiness.report().is_ready);
+        assert!(slot.load().is_some());
+    }
+    client
+        .batch_execute(&format!(
+            "UPDATE {schema}.store_metadata SET schema_version = 2, compat_floor = 2"
+        ))
+        .await?;
+    let refusal = refresh_slot_once(&slot, &state, &composed)
+        .await
+        .err()
+        .ok_or_else(|| eyre::eyre!("incompatible store admitted"))?;
+    assert!(refusal.is_fatal_for_reader());
+    assert_eq!(
+        readiness.report().cause,
+        ReadinessCause::StoreNewerThanBinary
+    );
+    assert!(slot.load().is_none());
+    drop_test_schema(&client, &schema).await?;
+    driver.abort();
+    Ok(())
+}
+
+async fn build_store(
+    pool: &PostgresPoolConfig,
+    blobs: &Arc<dyn SegmentBlobStore>,
+) -> eyre::Result<zinder_postgres::PostgresCanonicalWriter> {
     let schedule = sample_regtest_upgrade_activations();
     let network = schedule.network();
     let chain = ChainFixture::new(network).extend_blocks(1);
@@ -91,12 +158,25 @@ async fn observe_initial_catch_up(
         RawBlobRetention::None,
         CanonicalReorgPolicy::new(1)?,
     )?;
-    let config = PostgresWriterConfig::new(pool.clone(), Arc::clone(&blobs), "writer");
+    let config = PostgresWriterConfig::new(pool.clone(), Arc::clone(blobs), "writer");
     let mut builder = PostgresCanonicalBuilder::begin_construction(config, plan, [42; 32]).await?;
     builder.bulk_load_blocks(vec![prepared], Vec::new()).await?;
     let (writer, _) = builder
         .finish_baseline(tip, UnixTimestampMillis::new(1), &schedule)
         .await?;
+    Ok(writer)
+}
+
+async fn observe_initial_catch_up(
+    pool: PostgresPoolConfig,
+    blobs: Arc<dyn SegmentBlobStore>,
+) -> eyre::Result<(
+    zinder_runtime::ReadinessReport,
+    PostgresWriterUpgradePark,
+    bool,
+)> {
+    let network = sample_regtest_upgrade_activations().network();
+    let writer = build_store(&pool, &blobs).await?;
     let park = PostgresWriterUpgradePark {
         height: BlockHeight::new(2),
         consensus_branch_id: ConsensusBranchId::new(0xFFFF_FFF0),

@@ -537,10 +537,6 @@ pub struct StorageLifecycleContractSummary {
     pub wallet_store_identity: &'static str,
     /// Wallet physical schema version.
     pub wallet_store_schema_version: u16,
-    /// Wallet materialized-view schema version.
-    pub wallet_projection_schema_version: u16,
-    /// Wallet row-value encoding version.
-    pub wallet_value_encoding_version: u16,
 }
 
 /// Canonical publication checks included in the lifecycle measurement.
@@ -3265,13 +3261,10 @@ impl RocksDbStorageLifecycleReport {
         if self.contracts.canonical_store_identity != zinder_store::CANONICAL_STORE_IDENTITY
             || self.contracts.canonical_store_schema_version
                 != zinder_store::CANONICAL_STORE_SCHEMA_VERSION
-            || self.contracts.wallet_store_identity != "wallet"
+            || self.contracts.wallet_store_identity.as_bytes()
+                != zinder_wallet_projection::WALLET_PROJECTION_STORE_IDENTITY
             || self.contracts.wallet_store_schema_version
-                != zinder_wallet_rocksdb::WALLET_ROCKSDB_SCHEMA_VERSION
-            || self.contracts.wallet_projection_schema_version
                 != zinder_wallet_projection::WALLET_PROJECTION_SCHEMA_VERSION
-            || self.contracts.wallet_value_encoding_version
-                != zinder_wallet_projection::WALLET_PROJECTION_VALUE_ENCODING_VERSION
         {
             return Err(BenchError::report_format(
                 "storage lifecycle report does not carry the current fixed storage contracts",
@@ -3867,11 +3860,8 @@ mod tests {
                 canonical_store_identity: zinder_store::CANONICAL_STORE_IDENTITY,
                 canonical_store_schema_version: zinder_store::CANONICAL_STORE_SCHEMA_VERSION,
                 wallet_store_identity: "wallet",
-                wallet_store_schema_version: zinder_wallet_rocksdb::WALLET_ROCKSDB_SCHEMA_VERSION,
-                wallet_projection_schema_version:
+                wallet_store_schema_version:
                     zinder_wallet_projection::WALLET_PROJECTION_SCHEMA_VERSION,
-                wallet_value_encoding_version:
-                    zinder_wallet_projection::WALLET_PROJECTION_VALUE_ENCODING_VERSION,
             },
             resource_limits: super::StorageLifecycleResourceLimits {
                 request_timeout_seconds: 30,

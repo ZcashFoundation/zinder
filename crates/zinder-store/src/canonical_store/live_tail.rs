@@ -2805,7 +2805,7 @@ mod tests {
             sup_meta.transactions[0].explicit_transparent_facts.as_ref(),
         )?;
         assert_eq!(raw_explicit[0], 1);
-        assert_eq!(raw_explicit[1], 2);
+        assert_eq!(raw_explicit[1], 1);
         let mut cursor = ByteReader::new(&raw_explicit);
         let roundtrip: Option<ExplicitTransparentFacts> =
             decode_explicit_transparent_facts(&mut cursor, false)?;
@@ -2813,7 +2813,7 @@ mod tests {
             roundtrip,
             sup_meta.transactions[0].explicit_transparent_facts
         );
-        raw_explicit[1] = 1;
+        raw_explicit[1] = 2;
         let mut bad_cursor = ByteReader::new(&raw_explicit);
         assert!(decode_explicit_transparent_facts(&mut bad_cursor, false).is_err());
 
@@ -2893,7 +2893,7 @@ mod tests {
             &mut raw_explicit,
             transaction.explicit_transparent_facts.as_ref(),
         )?;
-        assert_eq!(raw_explicit.get(1), Some(&2));
+        assert_eq!(raw_explicit.get(1), Some(&1));
         let mut cursor = ByteReader::new(&raw_explicit);
         assert_eq!(
             decode_explicit_transparent_facts(&mut cursor, true)?,

@@ -255,9 +255,7 @@ async fn start_children(
     shared_ops: &SharedOpsState,
     cancel: &CancellationToken,
 ) -> Result<(), SupervisorError> {
-    if plan.readers_only {
-        wait_for_reader_stores(plan, shared_ops, cancel).await?;
-    }
+    wait_for_store_admission(plan, shared_ops, cancel).await?;
 
     for idx in 0..managed.len() {
         if cancel.is_cancelled() {
@@ -396,53 +394,91 @@ fn child_pid(child: &tokio::process::Child) -> Option<rustix::process::Pid> {
         .and_then(rustix::process::Pid::from_raw)
 }
 
-async fn wait_for_reader_stores(
+async fn wait_for_store_admission(
     plan: &SupervisionPlan,
     shared_ops: &SharedOpsState,
     cancel: &CancellationToken,
 ) -> Result<(), SupervisorError> {
+    let ops = plan.ops_listen_addr.map(|_| shared_ops);
     if plan.storage_engine == zinder_runtime::StorageEngine::Postgres {
-        return wait_for_postgres_store_ready(plan, cancel).await;
+        return wait_for_postgres_store_ready(plan, ops, cancel).await;
     }
     let canonical_path = plan.canonical_path.clone();
-    wait_for_store_ready(cancel, move || {
-        Ok(RocksDbCanonicalStore::read_ready_summary(&canonical_path)?.is_some())
+    let require_ready = plan.readers_only;
+    wait_for_store_ready(cancel, ops, move || {
+        if !require_ready && !canonical_path.join("CURRENT").try_exists()? {
+            return Ok(true);
+        }
+        Ok(RocksDbCanonicalStore::read_ready_summary(&canonical_path)?.is_some() || !require_ready)
     })
     .await?;
 
     if let Some(wallet_path) = &plan.wallet_path
         && !cancel.is_cancelled()
     {
-        shared_ops.set_stage(StartupStage::CatchingUpWalletProjection);
+        if require_ready {
+            shared_ops.set_stage(StartupStage::CatchingUpWalletProjection);
+        }
         let wallet_path = wallet_path.clone();
         let network = plan.network;
-        wait_for_store_ready(cancel, move || {
-            Ok(RocksDbWalletSecondary::primary_is_ready(
-                &wallet_path,
-                network,
-            )?)
+        wait_for_store_ready(cancel, ops, move || {
+            Ok(RocksDbWalletSecondary::primary_is_ready(&wallet_path, network)? || !require_ready)
         })
         .await?;
     }
     Ok(())
 }
 
+// Keep the operations endpoint live while a store is fenced. A successful
+// probe clears the reason even when a reader still awaits READY publication.
+fn report_store_probe(
+    ops: Option<&SharedOpsState>,
+    probe: Result<bool, SupervisorError>,
+) -> Result<bool, SupervisorError> {
+    match &probe {
+        Err(
+            SupervisorError::CanonicalStoreProbe(CanonicalStoreError::Header(refusal))
+            | SupervisorError::WalletStoreProbe(RocksDbWalletError::Header(refusal))
+            | SupervisorError::PostgresStoreProbe(zinder_postgres::PostgresStoreError::Header(
+                refusal,
+            )),
+        ) => {
+            if let Some(ops) = ops {
+                ops.set_store_refusal(Some(*refusal));
+            }
+            if refusal.is_retryable() {
+                return Ok(false);
+            }
+        }
+        Ok(_) => {
+            if let Some(ops) = ops {
+                ops.set_store_refusal(None);
+            }
+        }
+        Err(_) => {}
+    }
+    probe
+}
+
 async fn wait_for_postgres_store_ready(
     plan: &SupervisionPlan,
+    ops: Option<&SharedOpsState>,
     cancel: &CancellationToken,
 ) -> Result<(), SupervisorError> {
-    let pool_settings = plan.postgres_reader_pool.as_ref().ok_or_else(|| {
+    let pool_settings = plan.postgres_probe_pool.as_ref().ok_or_else(|| {
         SupervisorError::Setup(io::Error::other(
-            "missing postgres reader pool config for readers-only startup",
+            "missing postgres pool config for startup admission",
         ))
     })?;
     let pool_config = zinder_query::build_postgres_pool_config(pool_settings);
-    wait_for_postgres_probe(&pool_config, plan.network, cancel).await
+    wait_for_postgres_probe(&pool_config, plan.network, plan.readers_only, ops, cancel).await
 }
 
 async fn wait_for_postgres_probe(
     pool_config: &zinder_postgres::PostgresPoolConfig,
     network: zinder_core::Network,
+    require_ready: bool,
+    ops: Option<&SharedOpsState>,
     cancel: &CancellationToken,
 ) -> Result<(), SupervisorError> {
     loop {
@@ -451,21 +487,25 @@ async fn wait_for_postgres_probe(
             () = cancel.cancelled() => return Ok(()),
             probe = zinder_postgres::probe_ready_store(pool_config, network) => probe,
         };
-        match probe {
-            Ok(true) => return Ok(()),
-            Ok(false) => {}
+        let admitted = match probe {
+            Ok(ready) => Ok(ready || !require_ready),
             Err(
                 error @ (zinder_postgres::PostgresStoreError::Config { .. }
                 | zinder_postgres::PostgresStoreError::Tls { .. }
+                | zinder_postgres::PostgresStoreError::Header(_)
                 | zinder_postgres::PostgresStoreError::AdmissionRefused { .. }),
-            ) => return Err(SupervisorError::PostgresStoreProbe(error)),
+            ) => Err(SupervisorError::PostgresStoreProbe(error)),
             Err(error) => {
                 tracing::debug!(
                     target: "zinder::supervisor",
                     %error,
                     "transient PostgreSQL readiness probe error; retrying"
                 );
+                Ok(false)
             }
+        };
+        if report_store_probe(ops, admitted)? {
+            return Ok(());
         }
         tokio::select! {
             biased;
@@ -477,12 +517,13 @@ async fn wait_for_postgres_probe(
 
 async fn wait_for_store_ready(
     cancel: &CancellationToken,
+    ops: Option<&SharedOpsState>,
     probe: impl Fn() -> Result<bool, SupervisorError> + Clone + Send + 'static,
 ) -> Result<(), SupervisorError> {
     let wait = async move {
         let mut consecutive_errors = 0;
         loop {
-            match tokio::task::spawn_blocking(probe.clone()).await? {
+            match report_store_probe(ops, tokio::task::spawn_blocking(probe.clone()).await?) {
                 Ok(true) => return Ok(()),
                 Ok(false) => consecutive_errors = 0,
                 Err(error)
@@ -769,8 +810,10 @@ async fn refresh_child_snapshot(entry: &mut ManagedChild) {
     if !entry.snapshot.capabilities_loaded
         && let Some(capabilities) = fetch_child_capabilities(entry.ops_addr).await
     {
+        // A role that opens operations before store admission answers with an
+        // empty list until admission publishes its snapshot; keep refetching.
+        entry.snapshot.capabilities_loaded = is_ready || !capabilities.is_empty();
         entry.snapshot.capabilities = capabilities;
-        entry.snapshot.capabilities_loaded = true;
     }
     entry.snapshot.ready = is_ready;
     entry.snapshot.state = if is_ready {
@@ -779,6 +822,7 @@ async fn refresh_child_snapshot(entry: &mut ManagedChild) {
         "not_ready".to_owned()
     };
     entry.snapshot.cause = payload.cause;
+    entry.snapshot.reason = payload.reason;
     entry.snapshot.phase = payload.phase;
     entry.snapshot.current_height = payload.current_height;
     entry.snapshot.target_height = payload.target_height;
@@ -860,12 +904,40 @@ mod tests {
 
     use super::*;
 
+    #[test]
+    fn startup_probe_policy_is_independent_of_the_backend_and_ops_listener() {
+        use zinder_store::StoreAdmissionError;
+        for refusal in [
+            StoreAdmissionError::MigrationInProgress,
+            StoreAdmissionError::RebuildRequired,
+            StoreAdmissionError::StoreNewerThanBinary,
+            StoreAdmissionError::MigrationRequired,
+        ] {
+            for error in [
+                SupervisorError::CanonicalStoreProbe(CanonicalStoreError::Header(refusal)),
+                SupervisorError::WalletStoreProbe(RocksDbWalletError::Header(refusal)),
+                SupervisorError::PostgresStoreProbe(zinder_postgres::PostgresStoreError::Header(
+                    refusal,
+                )),
+            ] {
+                let probe = report_store_probe(None, Err(error));
+                if refusal.is_retryable() {
+                    assert!(matches!(probe, Ok(false)));
+                } else {
+                    assert!(
+                        probe.is_err_and(|error| error.to_string().contains(&refusal.to_string()))
+                    );
+                }
+            }
+        }
+    }
+
     #[tokio::test]
     async fn readers_retry_transient_canonical_probe_errors_within_budget() {
         for failures in [1, STORE_PROBE_ATTEMPTS] {
             let attempts = Arc::new(AtomicU8::new(0));
             let probe_attempts = Arc::clone(&attempts);
-            let outcome = wait_for_store_ready(&CancellationToken::new(), move || {
+            let outcome = wait_for_store_ready(&CancellationToken::new(), None, move || {
                 let attempt = probe_attempts.fetch_add(1, Ordering::Relaxed);
                 if attempt < failures {
                     return Err(CanonicalStoreError::PathUnavailable {
@@ -896,7 +968,13 @@ mod tests {
         pool.ssl_mode = zinder_postgres::PostgresSslMode::Disable;
         pool.connect_timeout = Duration::from_secs(30);
         let cancel = CancellationToken::new();
-        let startup = wait_for_postgres_probe(&pool, zinder_core::Network::ZcashRegtest, &cancel);
+        let startup = wait_for_postgres_probe(
+            &pool,
+            zinder_core::Network::ZcashRegtest,
+            true,
+            None,
+            &cancel,
+        );
         let interrupt = async {
             let (socket, _) = listener.accept().await?;
             cancel.cancel();
