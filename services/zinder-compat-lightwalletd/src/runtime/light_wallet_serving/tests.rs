@@ -550,6 +550,51 @@ async fn shutdown_ends_a_bootstrap_waiting_on_writer_status()
     Ok(())
 }
 
+/// Shutdown ends a bootstrap still dialing the writer-status endpoint.
+///
+/// The peer accepts TCP but never sends its HTTP/2 settings, so the dial
+/// would run to its connect timeout. Bootstrap must return without a
+/// publisher as soon as shutdown fires, not report a writer-status error.
+#[tokio::test(flavor = "multi_thread")]
+async fn shutdown_ends_a_bootstrap_dialing_writer_status() -> Result<(), Box<dyn std::error::Error>>
+{
+    let temporary = tempfile::tempdir()?;
+    let config =
+        light_wallet_serving_config(&temporary, Duration::from_millis(1), Duration::from_mins(1))?;
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let endpoint = format!("http://{}", listener.local_addr()?);
+    let accepted = Arc::new(tokio::sync::Notify::new());
+    let silent_peer = tokio::spawn({
+        let accepted = Arc::clone(&accepted);
+        async move {
+            // Hold the accepted connection open without ever answering.
+            if let Ok((_silent_connection, _)) = listener.accept().await {
+                accepted.notify_one();
+                std::future::pending::<()>().await;
+            }
+        }
+    });
+    let readiness = LightWalletServingReadiness::new(Readiness::default());
+    let cancel = CancellationToken::new();
+    let bootstrap = tokio::spawn({
+        let readiness = readiness.clone();
+        let cancel = cancel.clone();
+        async move {
+            LightWalletPublisher::bootstrap(config, readiness, &endpoint, None, &cancel)
+                .await
+                .map(|bootstrapped| bootstrapped.is_some())
+        }
+    });
+
+    tokio::time::timeout(Duration::from_secs(10), accepted.notified()).await?;
+    cancel.cancel();
+    let published = tokio::time::timeout(Duration::from_secs(1), bootstrap).await???;
+    assert!(!published, "bootstrap published after shutdown");
+    assert!(!readiness.runtime().report().is_ready);
+    silent_peer.abort();
+    Ok(())
+}
+
 /// Bootstrap waits for a secondary the writer is ahead of.
 ///
 /// The writer here attests a fence its store does not show the reader yet.
