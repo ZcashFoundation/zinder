@@ -324,7 +324,7 @@ fn migration_refuses_a_changed_settled_nonce_in_the_unpublished_sibling() -> Tes
     };
     let temp = TempDir::new()?;
     let root = temp.path().join("canonical");
-    drop(published_sealed_store(&root)?);
+    let before = published_sealed_store(&root)?.ready_evidence();
     process_crash::run_crash_child(
         "canonical_store::builder::tests::migration::migration_crash_child",
         &root,
@@ -362,9 +362,12 @@ fn migration_refuses_a_changed_settled_nonce_in_the_unpublished_sibling() -> Tes
         "{failure}"
     );
     assert!(generation::ActiveSet::read(&root)? == selected);
+    assert!(target.join("CURRENT").is_file());
     test_migration(&root, RocksDbMigration::Abort)?;
+    assert!(!target.try_exists()?);
     assert_eq!(RocksDbCanonicalStore::active_path(&root)?, root);
     RocksDbCanonicalStore::migrate(&root, Network::ZcashTestnet, RocksDbMigration::Verify)?;
+    assert_eq!(open_ready_sealed_store(&root)??.ready_evidence(), before);
     Ok(())
 }
 

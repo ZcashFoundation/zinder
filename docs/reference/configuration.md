@@ -27,13 +27,15 @@ The unified `ghcr.io/zcashfoundation/zinder` OCI image runs `zinder serve` (or `
 
 ## Storage migrations
 
-Run `zinder migrate <action> [--config FILE]` with the same storage settings
-as the writer. It needs no node connection. The command exits nonzero on
-refusal. It never converts a pre-1.0 store.
+Run `zinder migrate <action> [--config FILE]` with the writer's storage
+settings and `network.name` (`ZINDER_NETWORK__NAME`). It needs no node
+connection. Every action exits nonzero if the recorded network differs.
+This protects rollback generations and PostgreSQL schemas from changes
+intended for another network. Migration 1 leaves an empty PostgreSQL schema
+unbound until the writer first constructs the store. The command never
+converts a pre-1.0 store.
 
-For RocksDB, supply the writer's `network.name` (`ZINDER_NETWORK__NAME`).
-Every action checks the stored network before changing a generation or
-removing a rollback copy. Use the writer's logical `storage.path` or the canonical path under
+For RocksDB, use the writer's logical `storage.path` or the canonical path under
 `--data-dir` or `storage.data_dir`. Keep the logical path unchanged after
 cutover. RocksDB startup never runs a conversion. On `MIGRATION_REQUIRED`,
 stop writers and readers before applying the change explicitly.

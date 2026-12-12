@@ -15,25 +15,25 @@ pub(super) async fn run(args: MigrateArgs) -> Result<(), String> {
     let engine = config.storage.engine.unwrap_or_default();
     let invalid_config =
         |error| report_failure(args.action, Some(engine), "CONFIGURATION_INVALID", error);
+    let network = config.network.resolve().map_err(invalid_config)?;
     if engine == StorageEngine::Rocksdb {
         let data_dir = zinder_runtime::validate_optional_data_dir(
             args.data_dir.or_else(|| config.storage.data_dir.clone()),
         )
         .map_err(invalid_config)?;
         let root = crate::config::resolve_canonical_primary(&config.storage, data_dir.as_deref());
-        let network = config.network.resolve().map_err(invalid_config)?;
         return migrate_rocksdb(root, network, args.action).await;
     }
     let settings =
         resolve_postgres_migration_storage(&config.storage.postgres).map_err(invalid_config)?;
     let pool = zinder_query::build_postgres_pool_config(&settings);
     if matches!(args.action, MigrationAction::Apply) {
-        zinder_postgres::apply_migrations(pool.clone())
+        zinder_postgres::apply_migrations(pool.clone(), network)
             .await
             .map_err(|error| error.to_string())?;
     }
     let target = zinder_postgres::CANONICAL_SCHEMA_FORMAT_VERSION;
-    let version = zinder_postgres::migration_status(pool)
+    let version = zinder_postgres::migration_status(pool, network)
         .await
         .map_err(|error| {
             use zinder_postgres::PostgresStoreError;
