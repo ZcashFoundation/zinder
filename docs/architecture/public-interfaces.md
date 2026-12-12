@@ -56,7 +56,8 @@ are optional explorer aggregates. Use `canonical`, `wallet projection`, and
 | `LockboxDeposit` | Value a version 7 coinbase deposits into one lockbox, by lockbox ID. | `zinder-core` |
 | `ChainEvent` | A durable canonical append or replacement. | `zinder-store`, `zinder-client` |
 | `MempoolEvent` | A live-pool change: added, invalidated, or mined. | `zinder-store`, `zinder-client` |
-| `transaction_fee_zat` | The paid fee: what a transaction paid, from its transparent input and output values and its shielded value balances. The only paid-fee derivation; [Fees](explorer-plane.md#fees) describes both fees. | `zinder-core` |
+| `CanonicalTransactionFacts::fee_facts()` | [Canonical fee facts](storage-backend.md#canonical-fee-facts) for one transaction. `CanonicalFeeFacts::pool_deltas()` returns the signed change for each `TransactionValuePool`. Each unavailable value is `None`. | `zinder-core` |
+| `transaction_fee_zat` | The paid fee: what a transaction paid, from its stated fee or its transparent values, shielded balances, and burn. The only paid-fee derivation; [Fees](explorer-plane.md#fees) describes both fees. | `zinder-core` |
 | `zip317_conventional_fee_zat` | The conventional fee: the ZIP 317 fee a wallet should attach to a transaction of that shape, priced for its network and height. The only conventional-fee derivation. | `zinder-core` |
 
 Native services advertise network contract revision 18. Store admission checks

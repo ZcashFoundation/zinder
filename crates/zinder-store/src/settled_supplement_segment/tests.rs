@@ -3546,6 +3546,40 @@ fn zip317_logical_actions(meta: &CanonicalBlockSupplement) -> Vec<u32> {
 }
 
 #[test]
+fn tag2_preserves_full_width_fees_without_a_compact_frame_and_refuses_drift() -> TestOutcome {
+    let dir = TempDir::new()?;
+    let height = BlockHeight::new(610);
+    let mut facts = zip317_regression_facts(height);
+    let tx = &mut facts.transactions[1];
+    tx.public_facts.version = TransactionVersion::V7;
+    tx.public_facts.unsupported_sections.clear();
+    tx.public_facts.explicit_fee_zat = Some(u64::from(u32::MAX) + 1);
+    tx.public_facts.zip233_amount_zat = Some(100);
+    let expected = tx.fee_facts();
+    assert_eq!(expected.logical_actions, Some(5));
+    assert_eq!(expected.paid_fee_zat, Some(u64::from(u32::MAX) + 1));
+    assert_eq!(expected.burned_zat, Some(100));
+
+    let meta = CanonicalBlockSupplement::from_canonical_facts(&facts, None)?;
+    let reader =
+        write_canonical_metadata_segment(&dir.path().join("fees.zstsup01"), &facts, &meta)?;
+    let mut record = reader.read_block(height)?;
+    let restored = reconstruct_canonical_block_facts(facts.block_header.clone(), &record)?;
+    assert_eq!(restored.transactions[1].fee_facts(), expected);
+    let stored = &mut record
+        .canonical_metadata
+        .as_mut()
+        .ok_or("missing Tag 2")?
+        .transactions[1];
+    stored.encoded_fee_facts.clear();
+    assert!(matches!(
+        reconstruct_canonical_block_facts(facts.block_header, &record),
+        Err(SettledSupplementSegmentError::PayloadIntegrity(_))
+    ));
+    Ok(())
+}
+
+#[test]
 fn tag2_round_trips_the_transparent_sizes_behind_zip317_logical_actions() -> TestOutcome {
     let dir = TempDir::new()?;
     let height = BlockHeight::new(610);
@@ -4035,7 +4069,7 @@ fn expected_public_facts_len(facts: &TransactionPublicFacts) -> usize {
         + facts.unsupported_sections.len()
 }
 
-fn expected_legacy_tag2_payload_len(canonical: &CanonicalBlockSupplement) -> usize {
+fn expected_tag2_payload_len(canonical: &CanonicalBlockSupplement) -> usize {
     let mut total = 32 + 4 + 2;
     for tx in &canonical.transactions {
         let anchors_count = usize::from(tx.shielded_anchors.orchard.is_some())
@@ -4049,6 +4083,8 @@ fn expected_legacy_tag2_payload_len(canonical: &CanonicalBlockSupplement) -> usi
             + 32
             + (3 + anchors_count * 32)
             + (2 + fee_burn_count * 8)
+            + 4
+            + tx.encoded_fee_facts.len()
             + 2;
     }
     total
@@ -4075,10 +4111,7 @@ fn assert_tag2_zero_extra_bytes(
         encoded[tag2_hdr_off + 5..tag2_hdr_off + 9].try_into()?,
     ))?;
     assert_eq!(encoded.len(), tag2_hdr_off + 9 + tag2_payload_len);
-    assert_eq!(
-        tag2_payload_len,
-        expected_legacy_tag2_payload_len(canonical)
-    );
+    assert_eq!(tag2_payload_len, expected_tag2_payload_len(canonical));
     if !canonical.transactions.is_empty() {
         assert_eq!(&encoded[encoded.len() - 4..], &[0_u8, 0, 0, 0]);
     }

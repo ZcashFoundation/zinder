@@ -106,9 +106,13 @@ one response to carry the raw transaction, its outputs, and their spend records.
 
 ## Fees
 
+Sealing a block preserves its [canonical fee facts](storage-backend.md#canonical-fee-facts).
+The materializer resolves previous outputs from the same chain in both live
+replay and a rebuild. No fee calculation uses the block subsidy.
+
 The Explorer reports two different fees. A field holds one or the other, never both.
 
-- **Paid fee.** The fee a transaction paid: its transparent input values, plus its Sprout, Sapling, Orchard, and Ironwood value balances, minus its transparent output values. A transaction without transparent inputs needs no previous-output value, so its paid fee is known from its own bytes. Otherwise it is known once every transparent input's previous output is resolved, for every privacy shape. A version 7 transaction states its fee, so its paid fee is that stated value, known from its own bytes whatever its inputs. A surface that does not resolve previous outputs reports the paid fee only when it needs none. A coinbase has none, and a transaction whose version or sections Zinder does not model, or whose facts list a null previous output, has an unknown paid fee. Fields named `paid_fee_zat` and `paid_fees_collected_zat` hold it, and `CompactTx.fee` holds it in [compact blocks](../reference/lightwalletd-compatibility.md#compacttxfee).
+- **Paid fee.** The fee a transaction paid: its transparent input values, plus its Sprout, Sapling, Orchard, and Ironwood value balances, minus its transparent output values and any burn. A transaction without transparent inputs needs no previous-output value, so its paid fee is known from its own bytes. Otherwise it is known once every transparent input's previous output is resolved, for every privacy shape. A version 7 transaction states its fee, so its paid fee is that stated value, known from its own bytes whatever its inputs. The stated fee already excludes the burn. A surface that does not resolve previous outputs reports the paid fee only when it needs none. A coinbase has none, and a transaction whose version or sections Zinder does not model, or whose facts list a null previous output, has an unknown paid fee. Fields named `paid_fee_zat` and `paid_fees_collected_zat` hold it, and `CompactTx.fee` holds it in [compact blocks](../reference/lightwalletd-compatibility.md#compacttxfee).
 - **Conventional fee.** The [ZIP 317](https://zips.z.cash/zip-0317) fee a wallet should attach to a transaction of that shape: the marginal fee times the larger of 2 and the transaction's logical actions. It is not what the transaction paid. Fields named `zip317_conventional_fee_zat`, the `FeeSummary` and `ConventionalFeeDistribution` results, and, despite its name, `BlockSummary.fees_collected_zat` hold it.
 
 A transaction's logical actions are the sum of these parts:
@@ -121,6 +125,15 @@ A transaction's logical actions are the sum of these parts:
 The transparent part follows [ZIP 317](https://zips.z.cash/zip-0317). Zinder divides the total serialized size of the transparent inputs by 150 bytes and the total serialized size of the transparent outputs by 34 bytes, rounds each quotient up, and takes the larger. An input's serialized size covers its outpoint, its length-prefixed script, and its sequence number. An output's serialized size covers its value and its length-prefixed script. A post-quantum input in a version 7 transaction also counts its 2-byte `sighashInfo`. It takes 42 bytes plus its length-prefixed script. A post-quantum output takes 42 bytes.
 
 For example, one 148-byte P2PKH input and two 34-byte P2PKH outputs are 2 logical actions. Seventeen 32-byte P2SH outputs take 544 bytes, which is 16 logical actions. The component counts on the wire carry no serialized sizes. Answers that carry component counts report the count in a `logical_actions` field beside them. You can reproduce the count from the transaction's bytes.
+
+A paid total is absent if any contributing fee is unknown. A conventional
+total in `BlockSummary`, `FeeSummary`, or `OverviewFeeSummary` covers the
+transactions Zinder could price. If any are missing, `known_fee_subset`
+marks the sum as a **known-subset total** and
+`known_fee_subset.unknown_transaction_count` reports how many transactions
+were excluded. In that case the minimum and maximum also describe the known
+fees. An absent marker means the total is exact. Coinbase transactions never
+contribute, so a coinbase-only block has a conventional fee total of zero.
 
 The marginal fee depends on the network and the height. [ZIP 2009](https://zips.z.cash/zip-2009), as ZIP 317 Revision 2, lowers it from 5,000 to 1,000 zatoshis per logical action at `FEE_REDUCTION_HEIGHT`:
 

@@ -19,7 +19,7 @@ use zinder_core::{
 use zinder_proto::capabilities::{
     EXPLORER_BLOCK_ACTIVITY_DISTRIBUTION_V1, EXPLORER_BLOCK_DETAIL_V1, EXPLORER_BLOCK_SUMMARY_V1,
 };
-use zinder_proto::v1::explorer::{BlockSummary, BlockSummaryRecord};
+use zinder_proto::v1::explorer::{BlockSummary, BlockSummaryRecord, KnownFeeSubset};
 
 use crate::consumer::{
     BlockCommitContext, BlockKeyedConsumer, MaterializedViewConsumerCtx,
@@ -148,6 +148,9 @@ fn build_block_summary_record(
         previous_block_hash: encode_rpc_block_hash_hex(block.previous_hash),
         total_size_bytes: block.size_bytes,
         fees_collected_zat: aggregates.zip317_conventional_fees_collected_zat,
+        known_fee_subset: (aggregates.unknown_fee_count > 0).then_some(KnownFeeSubset {
+            unknown_transaction_count: aggregates.unknown_fee_count,
+        }),
         paid_fees_collected_zat: None,
         coinbase_reward_zat: aggregates.coinbase_reward_zat,
         sapling_output_count: aggregates.sapling_output_count,
@@ -182,6 +185,7 @@ struct BlockFactsAggregate {
     ironwood_action_count: u32,
     zip317_conventional_fees_collected_zat: u64,
     fee_transaction_count: u32,
+    unknown_fee_count: u32,
     min_zip317_conventional_fee_zat: Option<u64>,
     max_zip317_conventional_fee_zat: Option<u64>,
 }
@@ -236,6 +240,7 @@ fn accumulate_transaction_facts(
     let Some(conventional_fee_zat) =
         zip317_conventional_fee_zat(public_facts, schedule.network, schedule.height)
     else {
+        aggregate.unknown_fee_count = aggregate.unknown_fee_count.saturating_add(1);
         return;
     };
     aggregate.fee_transaction_count = aggregate.fee_transaction_count.saturating_add(1);
@@ -293,6 +298,8 @@ mod tests {
         decode_canonical_block_replay, encode_canonical_block_replay,
     };
 
+    use zinder_proto::v1::explorer::KnownFeeSubset;
+
     use super::project_block_summary_record_from_commit_context;
     use crate::consumer::{BlockCommitContext, BlockCommitInput, TransparentSpendFacts};
 
@@ -324,6 +331,28 @@ mod tests {
             )),
             Some((3, 60_000, 625_000_000, 6, 2, 1))
         );
+    }
+
+    #[test]
+    fn missing_actions_label_the_total_as_a_known_subset() -> eyre::Result<()> {
+        let mut facts = representative_block_facts();
+        facts.transactions[1].public_facts.unsupported_sections =
+            vec![zinder_core::UnsupportedSection::FutureShieldedProtocol];
+        let record =
+            project_block_summary_record_from_commit_context(&block_commit_context_from(&facts));
+        assert_eq!(record.fee_transaction_count, 1);
+        let summary = record.summary.ok_or_else(|| eyre::eyre!("missing block"))?;
+        assert_eq!(
+            summary.known_fee_subset,
+            Some(KnownFeeSubset {
+                unknown_transaction_count: 1
+            })
+        );
+        assert_eq!(
+            summary.fees_collected_zat,
+            record.min_zip317_conventional_fee_zat
+        );
+        Ok(())
     }
 
     #[test]

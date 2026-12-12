@@ -20,6 +20,7 @@ use zinder_materialized_views::{BLOCK_SUMMARY_COLUMN_FAMILY, MaterializedViewSto
 use zinder_proto::capabilities::EXPLORER_FEE_SUMMARY_V1;
 use zinder_proto::v1::explorer::{
     BlockSummaryRecord, ExplorerFreshness, FeeSummaryRequest, FeeSummaryResponse,
+    OverviewFeeSummary,
 };
 use zinder_proto::v1::wallet::wallet_query_client::WalletQueryClient;
 use zinder_runtime::AuthenticatedChannel;
@@ -83,20 +84,11 @@ fn validate_range(start_height: u32, end_height: u32) -> Result<(), Status> {
     Ok(())
 }
 
-#[derive(Clone, Copy, Default)]
-struct FeeAggregate {
-    block_count: u32,
-    transaction_count: u32,
-    total_fee_zat: u64,
-    min_fee_zat: Option<u64>,
-    max_fee_zat: Option<u64>,
-}
-
 fn aggregate_block_summaries(
     materialized_view_store: &MaterializedViewStore,
     start_height: u32,
     end_height: u32,
-) -> Result<FeeAggregate, Status> {
+) -> Result<OverviewFeeSummary, Status> {
     let start_key = encode_height_key_ascending(BlockHeight::new(start_height));
     let end_key = encode_height_key_ascending(BlockHeight::new(end_height));
     let entries = materialized_view_store
@@ -108,48 +100,107 @@ fn aggregate_block_summaries(
         )
         .map_err(|error| ExplorerError::internal(error.to_string()))?;
 
-    let mut aggregate = FeeAggregate::default();
+    let mut aggregate = OverviewFeeSummary::default();
     for (_, payload) in entries {
         let record = BlockSummaryRecord::decode(payload.as_slice()).map_err(|error| {
             ExplorerError::internal(format!("BlockSummaryRecord decode failed: {error}"))
         })?;
-        let summary = record
-            .summary
-            .ok_or_else(|| ExplorerError::internal("BlockSummaryRecord.summary missing"))?;
-        aggregate.block_count = aggregate.block_count.saturating_add(1);
-        aggregate.transaction_count = aggregate
-            .transaction_count
-            .saturating_add(record.fee_transaction_count);
-        aggregate.total_fee_zat = aggregate
-            .total_fee_zat
-            .saturating_add(summary.fees_collected_zat);
-        if record.fee_transaction_count > 0 {
-            aggregate.min_fee_zat = Some(
-                aggregate
-                    .min_fee_zat
-                    .map_or(record.min_zip317_conventional_fee_zat, |prior| {
-                        prior.min(record.min_zip317_conventional_fee_zat)
-                    }),
-            );
-            aggregate.max_fee_zat = Some(
-                aggregate
-                    .max_fee_zat
-                    .map_or(record.max_zip317_conventional_fee_zat, |prior| {
-                        prior.max(record.max_zip317_conventional_fee_zat)
-                    }),
-            );
-        }
+        add_block_fees(&mut aggregate, &record)?;
     }
     Ok(aggregate)
 }
 
-fn build_response(aggregate: FeeAggregate, freshness: ExplorerFreshness) -> FeeSummaryResponse {
+fn add_block_fees(
+    aggregate: &mut OverviewFeeSummary,
+    record: &BlockSummaryRecord,
+) -> Result<(), Status> {
+    let summary = record
+        .summary
+        .as_ref()
+        .ok_or_else(|| ExplorerError::internal("BlockSummaryRecord.summary missing"))?;
+    aggregate.block_count += 1;
+    aggregate.total_zip317_conventional_fee_zat = aggregate
+        .total_zip317_conventional_fee_zat
+        .checked_add(summary.fees_collected_zat)
+        .ok_or_else(|| ExplorerError::internal("conventional fee total overflow"))?;
+    if let Some(subset) = summary.known_fee_subset {
+        let count = &mut aggregate
+            .known_fee_subset
+            .get_or_insert_default()
+            .unknown_transaction_count;
+        *count = count
+            .checked_add(subset.unknown_transaction_count)
+            .ok_or_else(|| ExplorerError::internal("unknown fee count overflow"))?;
+    }
+    if record.fee_transaction_count > 0 {
+        let low = record.min_zip317_conventional_fee_zat;
+        aggregate.min_zip317_conventional_fee_zat = if aggregate.transaction_count == 0 {
+            low
+        } else {
+            low.min(aggregate.min_zip317_conventional_fee_zat)
+        };
+        aggregate.max_zip317_conventional_fee_zat = aggregate
+            .max_zip317_conventional_fee_zat
+            .max(record.max_zip317_conventional_fee_zat);
+        aggregate.transaction_count = aggregate
+            .transaction_count
+            .saturating_add(record.fee_transaction_count);
+    }
+    Ok(())
+}
+
+pub(super) fn aggregate_fees(records: &[BlockSummaryRecord]) -> Result<OverviewFeeSummary, Status> {
+    let mut aggregate = OverviewFeeSummary::default();
+    for record in records {
+        add_block_fees(&mut aggregate, record)?;
+    }
+    Ok(aggregate)
+}
+
+fn build_response(
+    aggregate: OverviewFeeSummary,
+    freshness: ExplorerFreshness,
+) -> FeeSummaryResponse {
     FeeSummaryResponse {
         freshness: Some(freshness),
         block_count: aggregate.block_count,
         transaction_count: aggregate.transaction_count,
-        total_zip317_conventional_fee_zat: aggregate.total_fee_zat,
-        min_zip317_conventional_fee_zat: aggregate.min_fee_zat.unwrap_or(0),
-        max_zip317_conventional_fee_zat: aggregate.max_fee_zat.unwrap_or(0),
+        known_fee_subset: aggregate.known_fee_subset,
+        total_zip317_conventional_fee_zat: aggregate.total_zip317_conventional_fee_zat,
+        min_zip317_conventional_fee_zat: aggregate.min_zip317_conventional_fee_zat,
+        max_zip317_conventional_fee_zat: aggregate.max_zip317_conventional_fee_zat,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use zinder_proto::v1::explorer::BlockSummary;
+
+    #[test]
+    fn range_and_overview_label_a_known_subset_and_count_all_missing_fees() -> Result<(), Status> {
+        use zinder_proto::v1::explorer::KnownFeeSubset;
+
+        let record = |fees_collected_zat, unknown_transaction_count| BlockSummaryRecord {
+            summary: Some(BlockSummary {
+                fees_collected_zat,
+                known_fee_subset: (unknown_transaction_count > 0).then_some(KnownFeeSubset {
+                    unknown_transaction_count,
+                }),
+                ..BlockSummary::default()
+            }),
+            ..BlockSummaryRecord::default()
+        };
+        let aggregate = aggregate_fees(&[record(2, 1), record(0, 3), record(3, 0)])?;
+        assert_eq!(aggregate.total_zip317_conventional_fee_zat, 5);
+        let expected = Some(KnownFeeSubset {
+            unknown_transaction_count: 4,
+        });
+        assert_eq!(aggregate.known_fee_subset, expected);
+        let range = build_response(aggregate, ExplorerFreshness::default());
+        assert_eq!(range.known_fee_subset, expected);
+        assert_eq!(aggregate_fees(&[record(0, 0)])?.known_fee_subset, None);
+        assert!(aggregate_fees(&[record(u64::MAX, 0), record(1, 0)]).is_err());
+        Ok(())
     }
 }

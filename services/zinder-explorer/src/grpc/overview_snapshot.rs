@@ -90,7 +90,7 @@ pub(crate) async fn query_overview_snapshot(
         read_block_summary_records(materialized_view_store, anchor.tip_height, &limits)?;
     let recent_blocks =
         collect_recent_blocks(&block_records, limits.recent_blocks, anchor.tip_height);
-    let fee_summary = aggregate_fee_summary(&block_records, limits.fee_summary_blocks);
+    let fee_summary = aggregate_fee_summary(&block_records, limits.fee_summary_blocks)?;
     let tip_block_time_unix_seconds = recent_blocks
         .first()
         .map_or(0, |summary| summary.block_time_unix_seconds);
@@ -246,39 +246,12 @@ fn collect_recent_blocks(
     summaries
 }
 
-fn aggregate_fee_summary(records: &[BlockSummaryRecord], limit: u32) -> OverviewFeeSummary {
+fn aggregate_fee_summary(
+    records: &[BlockSummaryRecord],
+    limit: u32,
+) -> Result<OverviewFeeSummary, Status> {
     let cap = usize::try_from(limit).unwrap_or(MAX_FEE_SUMMARY_BLOCK_COUNT as usize);
-    let mut block_count: u32 = 0;
-    let mut transaction_count: u32 = 0;
-    let mut total_fee_zat: u64 = 0;
-    let mut min_fee_zat: Option<u64> = None;
-    let mut max_fee_zat: Option<u64> = None;
-    for record in records.iter().rev().take(cap) {
-        block_count = block_count.saturating_add(1);
-        transaction_count = transaction_count.saturating_add(record.fee_transaction_count);
-        if let Some(summary) = &record.summary {
-            total_fee_zat = total_fee_zat.saturating_add(summary.fees_collected_zat);
-        }
-        if record.fee_transaction_count > 0 {
-            min_fee_zat = Some(
-                min_fee_zat.map_or(record.min_zip317_conventional_fee_zat, |prior| {
-                    prior.min(record.min_zip317_conventional_fee_zat)
-                }),
-            );
-            max_fee_zat = Some(
-                max_fee_zat.map_or(record.max_zip317_conventional_fee_zat, |prior| {
-                    prior.max(record.max_zip317_conventional_fee_zat)
-                }),
-            );
-        }
-    }
-    OverviewFeeSummary {
-        block_count,
-        transaction_count,
-        total_zip317_conventional_fee_zat: total_fee_zat,
-        min_zip317_conventional_fee_zat: min_fee_zat.unwrap_or(0),
-        max_zip317_conventional_fee_zat: max_fee_zat.unwrap_or(0),
-    }
+    super::fee_summary::aggregate_fees(&records[records.len().saturating_sub(cap)..])
 }
 
 /// Reads the newest transactions at or below `through_height`, the reported

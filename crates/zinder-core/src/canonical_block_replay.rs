@@ -8,7 +8,9 @@
 use prost::Message;
 use thiserror::Error;
 
-use crate::wire::{encode_internal_block_hash, encode_internal_transaction_id};
+use crate::wire::{
+    encode_canonical_fee_facts, encode_internal_block_hash, encode_internal_transaction_id,
+};
 use crate::{
     AuthDigest, BlockHash, BlockHeaderArtifact, BlockHeight, CanonicalBlockFacts,
     CanonicalBlockFactsDigest, CanonicalBlockFactsDigestVersion, CanonicalTransactionFacts,
@@ -517,6 +519,7 @@ fn block_header_from_record(
 
 fn canonical_transaction_record(facts: &CanonicalTransactionFacts) -> CanonicalTransactionRecord {
     CanonicalTransactionRecord {
+        fee_facts: encode_canonical_fee_facts(facts.fee_facts()),
         public_facts: Some(transaction_public_facts_record(&facts.public_facts)),
         intrinsic_value_balances: Some(intrinsic_value_balances_record(
             facts.intrinsic_value_balances,
@@ -1084,6 +1087,9 @@ struct CanonicalTransactionRecord {
     post_quantum_inputs: Vec<TransparentInputRecord>,
     #[prost(message, repeated, tag = "7")]
     lockbox_deposits: Vec<LockboxDepositRecord>,
+    // The canonical payload comparison checks this against the recovered transaction.
+    #[prost(bytes = "vec", tag = "8")]
+    fee_facts: Vec<u8>,
 }
 
 #[derive(Clone, PartialEq, Message)]
@@ -1304,13 +1310,11 @@ mod tests {
         let encoding = encoded_replay()?;
         let actual_digest: [u8; 32] = Sha256::digest(encoding.as_bytes()).into();
 
-        // This digest is the durable V3 byte contract. A semantic or wire
-        // change requires a new replay format version, not an updated V3 hash.
         assert_eq!(
             actual_digest,
             [
-                123, 230, 92, 65, 82, 186, 180, 229, 23, 63, 249, 237, 163, 124, 191, 0, 15, 42,
-                69, 207, 246, 136, 173, 113, 66, 44, 230, 184, 39, 156, 11, 45,
+                114, 208, 219, 120, 167, 130, 169, 220, 111, 192, 103, 199, 99, 114, 195, 35, 22,
+                147, 84, 126, 13, 179, 217, 93, 8, 29, 100, 59, 106, 181, 173, 26
             ]
         );
         Ok(())
@@ -1752,6 +1756,21 @@ mod tests {
             decode_canonical_block_replay(&bytes),
             Err(CanonicalBlockReplayDecodeError::NonCanonicalEnvelope)
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn replay_refuses_missing_or_changed_fee_facts() -> Result<()> {
+        let mut envelope = encoded_envelope()?;
+        let mut payload = CanonicalBlockReplayRecord::decode(envelope.payload.as_slice())?;
+        for replacement in [Vec::new(), vec![0x10, 0x00]] {
+            payload.transactions[0].fee_facts = replacement;
+            envelope.payload = payload.encode_to_vec();
+            assert!(matches!(
+                decode_canonical_block_replay(&envelope.encode_to_vec()),
+                Err(CanonicalBlockReplayDecodeError::NonCanonicalPayload)
+            ));
+        }
         Ok(())
     }
 

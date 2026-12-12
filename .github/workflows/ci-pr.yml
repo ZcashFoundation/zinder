@@ -804,6 +804,9 @@ jobs:
             --file crates/zinder-core/src/wire/transaction_fee.rs \
             --file crates/zinder-core/src/transaction_fee.rs \
             --file crates/zinder-core/src/transaction_public_facts.rs \
+            --file crates/zinder-core/src/canonical_block_facts.rs \
+            --file crates/zinder-segments/src/supplement/section.rs \
+            --file crates/zinder-store/src/canonical_store/live_tail.rs \
             --file crates/zinder-core/src/canonical_block_replay.rs \
             --file crates/zinder-source/src/source_block.rs \
             --file crates/zinder-source/src/decode/block.rs \
@@ -836,7 +839,9 @@ jobs:
             --re 'decode/(block|transaction)\.rs:.*\b(parse_block|bytes_consumed|verify_transaction_merkle_root|transaction_identifiers|witnessed_transaction_identifiers|transaction_component_counts|serialized_size|compact_transaction_data|compact_sapling_outputs|compact_orchard_actions|compact_note_ciphertext_prefix|read_transaction|transparent_sizes|stated_fee_zat|zip233_amount_zat|transparent_inputs|post_quantum_inputs|transparent_outputs|lockbox_deposits)\b' \
             --re 'decode/v7_refusal\.rs:.*\b(classify_v7_refusal|v7_refusal|v7_envelope_refusal|read_v7_outer_envelope|read_v7_bundle_map|undecoded_v7_bundle|validates_with_defined_post_quantum_outputs)\b|decode/error\.rs:.*\b(admits_transaction_version|decodes_consensus_branch)\b' \
             --re 'transaction_public_facts\.rs:.*\b(logical_actions|transparent_sizes_fit_counts)\b|canonical_block_replay\.rs:.*\bcheck_format_facts\b' \
-            --re 'transaction_fee\.rs:.*\b(derive_lightwalletd_compact_fee|transaction_fee_zat|TransactionFeeBasis::new|TransactionFeeBasis::fee_zat|PendingTransactionFee::fee_zat|reads_value_flow|settled_fee_zat|zip317_fee_reduction_height|zip317_marginal_fee_zat|zip317_fee_for_logical_actions_zat|zip317_conventional_fee_zat)\b|artifact_builder\.rs:.*\bcompact_transactions\b' \
+            --re 'canonical_block_facts\.rs:.*\bencode_canonical_transaction_facts\b|supplement/section\.rs:.*\b(reconstruct_tx_facts|transaction_supplement_from_facts|encode_tag2_tx|decode_tag2_tx)\b' \
+            --re 'live_tail\.rs:.*\b(encode_canonical_tx_supplement|decode_canonical_tx_supplement|scan_canonical_tx_supplement_for_wide_fee|encoded_canonical_tx_sup_len)\b' \
+            --re 'transaction_fee\.rs:.*\b(fee_facts|encode_canonical_fee_facts|shielded_balances|pool_deltas|zip317_logical_actions|derive_lightwalletd_compact_fee|transaction_fee_zat|TransactionFeeBasis::new|TransactionFeeBasis::fee_zat|PendingTransactionFee::fee_zat|reads_value_flow|settled_fee_zat|zip317_fee_reduction_height|zip317_marginal_fee_zat|zip317_fee_for_logical_actions_zat|zip317_conventional_fee_zat)\b|artifact_builder\.rs:.*\bcompact_transactions\b' \
             --re 'upgrade_park\.rs:.*\b(first_undecodable_activation|UpgradeSchedules::boundary|newer_protocol_refusal|classify_preparation_failure|corroborate|UndecodableUpgrade::detail|UndecodableUpgrade::named_by_schedule|UpgradePark::bound|UpgradePark::replacement_bound|lower_boundary|release_unless_scheduled|release_after_commit)\b' \
             --re 'lthash16\.rs:.*\bexpand_lthash16_element\b' \
             --re 'transparent_lock_hash\.rs:.*\b(of_script_pub_key|of_post_quantum|of_address|transparent_address_text_kind|from_lookup_error|classify_long_script_text)\b' \

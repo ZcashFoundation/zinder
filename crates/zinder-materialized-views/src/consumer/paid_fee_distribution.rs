@@ -106,8 +106,8 @@ pub struct PaidFeeDistribution {
 /// Exact paid-fee facts for one canonical block contribution.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct PaidFeeBlockTotal {
-    /// Sum of every proven positive miner-collected transaction fee.
-    pub paid_fee_zat: u64,
+    /// Sum of all paid fees, absent if any non-coinbase fee is unknown.
+    pub paid_fee_zat: Option<u64>,
     /// Non-coinbase transactions whose exact fee is unknown.
     pub unavailable_transaction_count: u64,
 }
@@ -213,7 +213,9 @@ impl PaidFeeDistributionConsumer {
             return Ok(None);
         };
         Ok(Some(PaidFeeBlockTotal {
-            paid_fee_zat: contribution.total_fee_zat()?,
+            paid_fee_zat: (contribution.unavailable_transaction_count == 0)
+                .then(|| contribution.total_fee_zat())
+                .transpose()?,
             unavailable_transaction_count: contribution.unavailable_transaction_count,
         }))
     }
@@ -960,6 +962,18 @@ mod tests {
             ],
         )?;
 
+        assert_eq!(
+            PaidFeeDistributionConsumer::block_total(
+                &store,
+                20,
+                BlockHeight::new(101),
+                block_hash(2)
+            )?,
+            Some(PaidFeeBlockTotal {
+                paid_fee_zat: None,
+                unavailable_transaction_count: 1,
+            })
+        );
         let distribution =
             PaidFeeDistributionConsumer::distribution_in_time_range(&store, 11, SECONDS_PER_DAY)?;
         assert_eq!(distribution.days.len(), 1);
@@ -1077,7 +1091,7 @@ mod tests {
         assert_eq!(
             captured_block,
             Some(PaidFeeBlockTotal {
-                paid_fee_zat: 10_000,
+                paid_fee_zat: Some(10_000),
                 unavailable_transaction_count: 0,
             })
         );

@@ -362,6 +362,86 @@ async fn the_historical_backfills_write_the_rows_root_bearing_contexts_write()
 }
 
 #[tokio::test]
+async fn transaction_fee_rows_match_after_sealing_and_rebuilding() -> Result<(), Box<dyn Error>> {
+    use zinder_materialized_views::{TRANSACTION_FEES_SCHEMA, TransactionFeesConsumer};
+    use zinder_store::DEFAULT_SETTLED_SEGMENT_BLOCKS;
+
+    let activations = sample_regtest_upgrade_activations();
+    let height = BlockHeight::new(DEFAULT_SETTLED_SEGMENT_BLOCKS);
+    let mut blocks = chain_through(height.value() - 1, 0, &|_| Ok(Vec::new()))?;
+    let origin = blocks
+        .get(&BlockHeight::new(1))
+        .ok_or("missing first block")?;
+    let input = TransparentOutPoint::new(coinbase_transaction_id(origin)?, 0);
+    let expected_fee = coinbase_output_value_zat(origin)?
+        .checked_sub(SPEND_OUTPUT_VALUE_ZAT)
+        .ok_or("spend exceeds its previous output")?;
+    let mut harness = CanonicalHarness::publish_chain(blocks.clone(), &activations).await?;
+    let consumers = &[TRANSPARENT_OUTPOINT_SPEND_SCHEMA, TRANSACTION_FEES_SCHEMA];
+    let following_dir = TempDir::new()?;
+    let following = open_view_store(following_dir.path(), consumers)?;
+    let tailer = harness.tailer(&following, "fee-follower")?;
+    tailer.catch_up()?;
+
+    let parent = blocks.last_key_value().ok_or("missing parent")?.1.hash;
+    let spend = chained_source_block(
+        height,
+        parent,
+        0,
+        vec![Arc::new(spending_transaction(input)?)],
+    )?;
+    blocks.insert(height, spend);
+    harness.follow_to(blocks.clone(), &activations).await?;
+    tailer.catch_up()?;
+    let live = harness
+        .secondary()
+        .block_replay_facts_at(height)?
+        .ok_or("missing live block")?;
+    let segment = harness.temporary.path().join(format!(
+        "canonical/segments/supplement/0000000001-{:010}.zstsup01",
+        height.value()
+    ));
+    assert!(!segment.exists());
+    let transaction = live.transactions.get(1).ok_or("missing spend")?;
+    let fee = transaction.fee_facts();
+    assert_eq!(fee.paid_fee_zat, None);
+    assert_eq!(fee.burned_zat, Some(0));
+    let row = TransactionFeesConsumer::read_fees_record(
+        &following,
+        transaction.public_facts.transaction_id,
+    )?
+    .ok_or("missing live fee row")?;
+    assert_eq!(Some(row.logical_actions), fee.logical_actions);
+    assert_eq!(row.paid_fee_zat, Some(expected_fee));
+
+    for next in height.value() + 1..=height.value() + REORG_WINDOW_BLOCKS {
+        let parent = blocks.last_key_value().ok_or("missing parent")?.1.hash;
+        let next = BlockHeight::new(next);
+        blocks.insert(next, chained_source_block(next, parent, 0, Vec::new())?);
+    }
+    harness.follow_to(blocks, &activations).await?;
+    tailer.catch_up()?;
+    assert!(segment.is_file());
+    let settled = harness
+        .secondary()
+        .block_replay_facts_at(height)?
+        .ok_or("missing settled block")?;
+    assert_eq!(settled, live);
+    assert_eq!(settled.transactions[1].fee_facts(), fee);
+    let rebuilt_dir = TempDir::new()?;
+    let rebuilt = open_view_store(rebuilt_dir.path(), consumers)?;
+    harness.tailer(&rebuilt, "fee-rebuild")?.catch_up()?;
+    for &family in TRANSACTION_FEES_SCHEMA.column_families {
+        assert_eq!(
+            view_rows(&following, family)?,
+            view_rows(&rebuilt, family)?,
+            "{family}"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn cross_block_transparent_spends_resolve_from_the_producing_block()
 -> Result<(), Box<dyn Error>> {
     let harness = CanonicalHarness::genesis_complete().await?;
@@ -1241,11 +1321,18 @@ fn write_backfill_batches(
 /// fixture chain, whose shielded transactions carry synthetic value balances
 /// the fee views reject.
 fn open_root_and_ranking_view_store(path: &Path) -> Result<MaterializedViewStore, Box<dyn Error>> {
+    open_view_store(path, ROOT_AND_RANKING_CONSUMERS)
+}
+
+fn open_view_store(
+    path: &Path,
+    consumers: &'static [MaterializedViewConsumerSchema],
+) -> Result<MaterializedViewStore, Box<dyn Error>> {
     Ok(MaterializedViewStore::open(
         path,
         MaterializedViewStoreOptions {
             sync_writes: false,
-            consumers: ROOT_AND_RANKING_CONSUMERS,
+            consumers,
             rocksdb_resource_budget: RocksDbResourceBudget::for_local_tests(),
             reorg_policy: None,
         },

@@ -914,6 +914,7 @@ fn seed_block_summary(
             previous_block_hash: encode_rpc_block_hash_hex(fixture_block.parent_hash),
             total_size_bytes: u64::try_from(fixture_block.raw_block_bytes.len())?,
             fees_collected_zat: 0,
+            known_fee_subset: None,
             paid_fees_collected_zat: None,
             coinbase_reward_zat: 0,
             sapling_output_count: 0,

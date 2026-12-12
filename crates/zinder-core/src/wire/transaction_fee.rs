@@ -1,10 +1,12 @@
-use crate::{CanonicalTransactionFacts, TransactionFeeBasis};
+use prost::Message;
+
+use crate::{CanonicalFeeFacts, CanonicalTransactionFacts};
 
 /// Derives the lightwalletd `CompactTx.fee` for a transaction in a block
 /// being indexed.
 ///
 /// Indexing has no previous outputs, so the fee is known only where
-/// [`TransactionFeeBasis::new`] needs no previous-output value. That is a
+/// [`crate::TransactionFeeBasis::new`] needs no previous-output value. That is a
 /// version 7 transaction that is not a coinbase, which states its fee whatever
 /// inputs it spends, and an earlier transaction without transparent inputs,
 /// whose fee the vendored `compact_formats.proto` defines as the shielded
@@ -23,23 +25,47 @@ use crate::{CanonicalTransactionFacts, TransactionFeeBasis};
 /// fees the protocol says a server can provide.
 #[must_use]
 pub fn derive_lightwalletd_compact_fee(transaction: &CanonicalTransactionFacts) -> Option<u32> {
-    let TransactionFeeBasis::Known { fee_zat } = TransactionFeeBasis::new(
-        &transaction.public_facts,
-        Some(transaction.intrinsic_value_balances),
-        transaction
-            .transparent_inputs
-            .iter()
-            .map(|input| input.spent_outpoint),
-        transaction
-            .transparent_outputs
-            .iter()
-            .map(|output| output.value_zat),
-    )
-    .ok()?
-    else {
-        return None;
-    };
-    u32::try_from(fee_zat).ok()
+    u32::try_from(transaction.fee_facts().paid_fee_zat?).ok()
+}
+
+#[derive(Clone, PartialEq, Message)]
+struct FeeRecord {
+    #[prost(uint32, optional, tag = "1")]
+    logical_actions: Option<u32>,
+    #[prost(uint64, optional, tag = "2")]
+    paid_fee_zat: Option<u64>,
+    #[prost(uint64, optional, tag = "3")]
+    burned_zat: Option<u64>,
+    #[prost(message, repeated, tag = "4")]
+    pool_deltas: Vec<PoolDeltaRecord>,
+}
+
+#[derive(Clone, Copy, PartialEq, Message)]
+struct PoolDeltaRecord {
+    #[prost(uint32, tag = "1")]
+    pool: u32,
+    #[prost(sint64, optional, tag = "2")]
+    delta_zat: Option<i64>,
+}
+
+/// Encodes the fee facts in canonical pool order. Replay and supplement
+/// readers compare the bytes with the facts derived from the transaction,
+/// including every presence bit and pool identifier.
+#[must_use]
+pub fn encode_canonical_fee_facts(facts: CanonicalFeeFacts) -> Vec<u8> {
+    FeeRecord {
+        logical_actions: facts.logical_actions,
+        paid_fee_zat: facts.paid_fee_zat,
+        burned_zat: facts.burned_zat,
+        pool_deltas: facts
+            .pool_deltas()
+            .map(|(pool, delta_zat)| PoolDeltaRecord {
+                pool: u32::from(pool as u8),
+                delta_zat,
+            })
+            .collect(),
+    }
+    .encode_to_vec()
 }
 
 #[cfg(test)]
@@ -103,6 +129,83 @@ mod tests {
             post_quantum_inputs: Vec::new(),
             lockbox_deposits: Vec::new(),
         }
+    }
+
+    #[test]
+    fn canonical_fees_keep_wide_amounts_and_pool_directions() {
+        use crate::TransactionValuePool::{Ironwood, Orchard, Sapling, Sprout, Transparent};
+
+        let wide = i64::from(u32::MAX) + 1;
+        let mut tx = transaction(
+            TransactionIntrinsicValueBalances::new(-8, wide, 28, 0),
+            0,
+            &[20],
+            false,
+        );
+        tx.public_facts.counts.transparent_output_size_bytes = 35;
+        let facts = tx.fee_facts();
+        assert_eq!(facts.logical_actions, Some(2));
+        assert_eq!(facts.paid_fee_zat, Some(u64::from(u32::MAX) + 1));
+        assert_eq!(derive_lightwalletd_compact_fee(&tx), None);
+        assert_eq!(facts.burned_zat, Some(0));
+        assert_eq!(
+            facts.pool_deltas().collect::<Vec<_>>(),
+            [
+                (Transparent, Some(20)),
+                (Sprout, Some(8)),
+                (Sapling, Some(-wide)),
+                (Orchard, Some(-28)),
+                (Ironwood, Some(0))
+            ]
+        );
+    }
+
+    #[test]
+    fn fee_facts_distinguish_zero_unknown_and_unresolved_inputs() -> eyre::Result<()> {
+        let mut tx = transaction(TransactionIntrinsicValueBalances::default(), 1, &[], false);
+        tx.public_facts.counts.transparent_input_size_bytes = 151;
+        let pending = tx.fee_facts();
+        assert_eq!(pending.logical_actions, Some(2));
+        assert_eq!(pending.paid_fee_zat, None);
+        assert_eq!(pending.burned_zat, Some(0));
+        assert_eq!(
+            pending.pool_deltas().next(),
+            Some((crate::TransactionValuePool::Transparent, None))
+        );
+        tx.public_facts.version = TransactionVersion::V7;
+        tx.public_facts.explicit_fee_zat = Some(0);
+        tx.public_facts.zip233_amount_zat = Some(100);
+        let encoded = encode_canonical_fee_facts(tx.fee_facts());
+        let record = FeeRecord::decode(encoded.as_slice())?;
+        assert_eq!(record.logical_actions, Some(2));
+        assert_eq!(record.paid_fee_zat, Some(0));
+        assert_eq!(record.burned_zat, Some(100));
+        assert_eq!(
+            record
+                .pool_deltas
+                .iter()
+                .map(|delta| (delta.pool, delta.delta_zat))
+                .collect::<Vec<_>>(),
+            [
+                (1, None),
+                (2, Some(0)),
+                (3, Some(0)),
+                (4, Some(0)),
+                (5, Some(0))
+            ]
+        );
+
+        tx.public_facts.version = TransactionVersion::V5;
+        tx.public_facts.explicit_fee_zat = None;
+        tx.public_facts.zip233_amount_zat = None;
+        tx.public_facts.unsupported_sections =
+            vec![crate::UnsupportedSection::FutureShieldedProtocol];
+        let unknown = tx.fee_facts();
+        assert_eq!(unknown.logical_actions, None);
+        assert_eq!(unknown.paid_fee_zat, None);
+        assert_eq!(unknown.burned_zat, None);
+        assert!(unknown.pool_deltas().all(|(_, delta)| delta.is_none()));
+        Ok(())
     }
 
     #[test]

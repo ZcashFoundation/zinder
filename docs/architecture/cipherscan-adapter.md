@@ -111,6 +111,13 @@ Status is what each route family does against the current Explorer runtime when 
 
 For `zip317-conventional` and `unavailable`, `zinderUnavailable` says why `fee` is not the paid fee. `/api/tx/shielded` rows keep Cipherscan's own shape: `fee` is the paid fee with `feeSource` `paid`, or `null` for both, and `zip317ConventionalFee` carries the conventional fee.
 
+Block lists, block detail, and recent blocks use the same `feeSource` labels
+for `total_fees` or `fees`. Only complete totals qualify. When any paid fee is
+unknown, the adapter can show a complete conventional total. When neither total
+is available, the field is `null` and `feeSource` is `unavailable`. The network
+fee response also returns `null` for a conventional total that covers only
+a known subset. Mining aggregates require a complete fee total for each block.
+
 ## Post-quantum transparent coins
 
 A version 7 transaction can create and spend post-quantum transparent coins. In each array, post-quantum rows follow the script rows and carry `post_quantum: true`.
