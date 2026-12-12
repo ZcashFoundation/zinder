@@ -877,7 +877,7 @@ class StackConfig(Workspace):
         done = self.stack('/srv/fixture data/catalog')
         self.assertEqual(done.returncode, 0, done.stderr)
         config = tomllib.loads((self.tmp / 'etc/zfx/fixture/compat.toml').read_text())
-        self.assertEqual(config['compat']['shielded_history'],
+        self.assertEqual(config['lightwalletd']['shielded_history'],
                          {'directory': '/srv/fixture data/catalog', 'publisher_key': '/srv/fixture data/publisher.pub',
                           'require_fs_verity': True})
 
