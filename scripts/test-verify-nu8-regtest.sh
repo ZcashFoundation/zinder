@@ -1831,7 +1831,7 @@ grep -q '^abort: Zinder serves upgrade schedule \[\] but the node reports' <<<"$
 tip_outcome() {
   local mode=$1
   (
-    timeout_secs=1 zinder_pid=$$
+    timeout_secs=${2:-1} zinder_pid=$$
     wallet() { [[ "$mode" != unanswered ]] || return 1; echo '{"visibleTipBlock": {"height": 3, "blockHash": "0a0b"}}'; }
     lightwalletd() { [[ "$mode" != unanswered ]] || return 1; echo '{"height": "3", "hash": "Cwo="}'; }
     explorer() {
@@ -1845,6 +1845,8 @@ tip_outcome() {
   )
 }
 [[ "$(tip_outcome served)" == reached ]] || fail "the tip wait did not accept a served tip: $(tip_outcome served)"
+[[ "$(tip_outcome served 0)" == reached ]] \
+  || fail "the tip wait expired before its first probe: $(tip_outcome served 0)"
 [[ "$(tip_outcome unanswered)" == "Zinder did not serve tip 3 0a0b within 1s: WalletQuery=[] CompactTxStreamer=[] ExplorerQuery=[]" ]] \
   || fail "the tip wait accepted services that do not answer: $(tip_outcome unanswered)"
 grep -q 'ExplorerQuery=\[0a0b, and a block at 4\]$' <<<"$(tip_outcome ahead)" \
