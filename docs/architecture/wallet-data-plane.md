@@ -262,6 +262,8 @@ A single rebuild in dense history can exceed the default 2-second wait. Retry a 
 
 `NetworkUpgradeActivations` returns the consensus branch id, name, and activation height of each network upgrade, in ascending height order. This is the schedule ingest admitted from its node, served with the current epoch. Wallets compare it with their own consensus parameters before they open or migrate wallet state. [ADR-0008](../adrs/0008-consensus-parameters-from-the-node.md) explains where the schedule comes from.
 
+From contract revision 20 the response also carries `chain_view` at field tag 2, read from the same serving pair as the list, so a client decides whether each upgrade is active or pending against that epoch's visible tip without a second, unpinned request near an activation height. `zinder-client` returns both from `ChainIndex::network_upgrade_schedule`; a server before revision 20 omits the view, and the client reports no epoch. A writer can admit a schedule revision without moving the chain epoch, as a restart can, so two responses with the same epoch can carry different lists. Compare the list itself to detect a schedule change, not the epoch.
+
 ## Transactions and status
 
 `Transaction(transaction_id, at_epoch_id)` returns where a transaction is, as a `TransactionLocation` with one of two arms:

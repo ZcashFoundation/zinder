@@ -138,6 +138,10 @@ impl LogCapture {
     fn install_inner(target_filter: Option<String>) -> Self {
         let capture = Self::build(target_filter);
         let guard = tracing::dispatcher::set_default(&capture.dispatch);
+        // Interest a callsite cached while no capture was installed, as
+        // another test thread can do, would hide its events from this
+        // capture, so recompute interest now that this subscriber is live.
+        tracing::callsite::rebuild_interest_cache();
         Self {
             _subscriber_guard: Some(guard),
             ..capture

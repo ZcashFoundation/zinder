@@ -51,8 +51,8 @@ use crate::{
     ChainEventEnvelope, ChainEventStream, ChainEventStreamFamily, ChainIndex, ChainRangeReverted,
     CompactRangeQuery, EventStreamStart, IndexStream, IndexerError, MempoolEvent,
     MempoolEventCursor, MempoolEventEnvelope, MempoolEventStream, MempoolSnapshotCursor,
-    MempoolSnapshotRequest, MempoolSnapshotView, NodeServerInfo, RetryPolicy, ServerInfo,
-    TransparentAddressTransactionChunk, TransparentAddressTxIdsQuery,
+    MempoolSnapshotRequest, MempoolSnapshotView, NetworkUpgradeSchedule, NodeServerInfo,
+    RetryPolicy, ServerInfo, TransparentAddressTransactionChunk, TransparentAddressTxIdsQuery,
     TransparentAddressTxIdsStream, TransparentAddressUnspentOutputsQuery,
     TransparentAddressUnspentOutputsStream, TransparentHistoryCursor,
     TransparentOutpointSpendStatuses, TransparentUnspentOutputChunk,
@@ -1072,6 +1072,10 @@ impl ChainIndex for RemoteChainIndex {
     }
 
     async fn network_upgrade_activations(&self) -> Result<NetworkUpgradeActivations, IndexerError> {
+        Ok(self.network_upgrade_schedule().await?.activations)
+    }
+
+    async fn network_upgrade_schedule(&self) -> Result<NetworkUpgradeSchedule, IndexerError> {
         const REQUIRED: &[Capability] = &[Capability::NetworkUpgradeActivations];
         let admitted = self.require_capabilities_channel(REQUIRED).await?;
 
@@ -1085,7 +1089,7 @@ impl ChainIndex for RemoteChainIndex {
             .await
             .map_err(|failure| self.map_slot_rpc_failure(failure))?;
 
-        network_upgrade_activations_from_message(self.network, response.into_inner())
+        network_upgrade_schedule_from_message(self.network, response.into_inner())
     }
 
     async fn visible_tip_block(
@@ -2144,6 +2148,24 @@ fn server_info_from_message(
     })
 }
 
+/// Decodes a `NetworkUpgradeActivations` response with its chain view, which
+/// a server before contract revision 20, including a released revision 19
+/// server, omits.
+fn network_upgrade_schedule_from_message(
+    network: Network,
+    mut response: wallet::NetworkUpgradeActivationsResponse,
+) -> Result<NetworkUpgradeSchedule, IndexerError> {
+    let chain_epoch = response
+        .chain_view
+        .take()
+        .map(|chain_view| chain_epoch_from_chain_view_with_network(network, Some(chain_view)))
+        .transpose()?;
+    Ok(NetworkUpgradeSchedule {
+        activations: network_upgrade_activations_from_message(network, response)?,
+        chain_epoch,
+    })
+}
+
 fn network_upgrade_activations_from_message(
     network: Network,
     response: wallet::NetworkUpgradeActivationsResponse,
@@ -2174,6 +2196,40 @@ fn network_upgrade_activations_from_message(
 #[cfg(test)]
 mod network_upgrade_activation_tests {
     use super::*;
+
+    /// A revision 19 server omits the chain view, which decodes as no epoch;
+    /// a chain view for another network is refused.
+    #[test]
+    fn schedule_epoch_is_absent_from_a_revision_19_response() -> Result<(), IndexerError> {
+        let activation = wallet::NetworkUpgradeActivation {
+            consensus_branch_id: 0x7719_0ad9,
+            name: "NU7".to_owned(),
+            activation_height: 3,
+        };
+        let revision_19 = wallet::NetworkUpgradeActivationsResponse {
+            activations: vec![activation.clone()],
+            chain_view: None,
+        };
+        let schedule = network_upgrade_schedule_from_message(Network::ZcashRegtest, revision_19)?;
+        assert_eq!(schedule.chain_epoch, None);
+        assert_eq!(schedule.activations.activations().len(), 1);
+
+        let foreign_view = wallet::NetworkUpgradeActivationsResponse {
+            activations: vec![activation],
+            chain_view: Some(wallet::ChainView {
+                chain_epoch: Some(wallet::ChainEpoch {
+                    network_name: "zcash-mainnet".to_owned(),
+                    ..wallet::ChainEpoch::default()
+                }),
+                ..wallet::ChainView::default()
+            }),
+        };
+        assert!(matches!(
+            network_upgrade_schedule_from_message(Network::ZcashRegtest, foreign_view),
+            Err(IndexerError::NetworkMismatch { .. } | IndexerError::MalformedResponse { .. })
+        ));
+        Ok(())
+    }
 
     #[test]
     fn exact_network_upgrade_capability_preflight_accepts_only_advertised_capability() {
@@ -2207,6 +2263,7 @@ mod network_upgrade_activation_tests {
     #[test]
     fn duplicate_branch_ids_are_rejected_as_malformed_responses() -> Result<(), &'static str> {
         let response = wallet::NetworkUpgradeActivationsResponse {
+            chain_view: None,
             activations: vec![
                 wallet::NetworkUpgradeActivation {
                     consensus_branch_id: 0x5ba8_1b19,
@@ -2238,6 +2295,7 @@ mod network_upgrade_activation_tests {
     #[test]
     fn whitespace_only_names_are_rejected_as_malformed_responses() -> Result<(), &'static str> {
         let response = wallet::NetworkUpgradeActivationsResponse {
+            chain_view: None,
             activations: vec![wallet::NetworkUpgradeActivation {
                 consensus_branch_id: 0x5ba8_1b19,
                 name: " \t".to_owned(),

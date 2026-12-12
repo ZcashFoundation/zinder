@@ -1050,7 +1050,7 @@ where
             self.query_api
                 .network_upgrade_activations()
                 .await
-                .map(|activations| build_network_upgrade_activations_response(&activations)),
+                .map(|served| build_network_upgrade_activations_response(&served)),
         )
     }
 }

@@ -57,6 +57,7 @@ fn ingest_writer_phase_is_always_on() {
 )]
 fn assert_wallet_chain_index_methods_compile<T: ChainIndex>() {
     let _ = T::network_upgrade_activations;
+    let _ = T::network_upgrade_schedule;
     let _ = T::visible_tip_block;
     let _ = T::settled_tip_block;
     let _ = T::block_id_by_selector;

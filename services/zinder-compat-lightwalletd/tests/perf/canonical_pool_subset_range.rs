@@ -19,9 +19,8 @@ use zinder_core::{
     BlockHeight, BlockHeightRange, BlockId, BlockSelector, ChainEpoch, ChainEpochId,
     CompactBlockArtifact, CompactChainMetadata, CompactSaplingOutput, CompactSaplingSpend,
     CompactShieldedAction, CompactTransaction, CompactTransactionData, Network,
-    NetworkUpgradeActivations, RawTransactionBytes, StandardFee, SubtreeRootRange,
-    TransactionBroadcastOutcome, TransactionId, TransparentAddressBalance, TransparentLockHash,
-    TransparentOutPoint,
+    RawTransactionBytes, StandardFee, SubtreeRootRange, TransactionBroadcastOutcome, TransactionId,
+    TransparentAddressBalance, TransparentLockHash, TransparentOutPoint,
 };
 use zinder_proto::compat::lightwalletd::{
     self, PoolType, compact_tx_streamer_client::CompactTxStreamerClient,
@@ -87,6 +86,12 @@ impl WalletQueryApi for CanonicalFallbackQuery {
         self.inner.current_chain_epoch()
     }
 
+    fn current_network_upgrade_activations(
+        &self,
+    ) -> Option<zinder_core::NetworkUpgradeActivations> {
+        self.inner.current_network_upgrade_activations()
+    }
+
     fn native_endpoint_capabilities(&self) -> &NativeWalletEndpointCapabilities {
         self.inner.native_endpoint_capabilities()
     }
@@ -95,7 +100,9 @@ impl WalletQueryApi for CanonicalFallbackQuery {
         self.inner.upstream_node_capabilities()
     }
 
-    async fn network_upgrade_activations(&self) -> Result<NetworkUpgradeActivations, QueryError> {
+    async fn network_upgrade_activations(
+        &self,
+    ) -> Result<zinder_core::NetworkUpgradeActivationsAtEpoch, QueryError> {
         self.inner.network_upgrade_activations().await
     }
 

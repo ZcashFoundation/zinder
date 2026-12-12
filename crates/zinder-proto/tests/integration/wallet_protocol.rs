@@ -948,10 +948,45 @@ fn network_upgrade_activations_round_trip_through_prost() -> eyre::Result<()> {
             name: "NU6".to_owned(),
             activation_height: 2,
         }],
+        chain_view: Some(synthetic_chain_view()),
     };
     let decoded = round_trip(&response)?;
 
     assert_eq!(decoded, response);
+    Ok(())
+}
+
+/// Revision 20 carries the chain view at tag 2, because tag 1 already held
+/// the activation list.
+///
+/// A response from a server before revision 20, such as a released revision
+/// 19 server, has no chain view and still decodes, with the view absent.
+#[test]
+fn network_upgrade_activations_chain_view_is_field_two() -> eyre::Result<()> {
+    let with_view = wallet::NetworkUpgradeActivationsResponse {
+        activations: Vec::new(),
+        chain_view: Some(synthetic_chain_view()),
+    };
+    let encoded = with_view.encode_to_vec();
+    assert_eq!(
+        encoded.first(),
+        Some(&0x12),
+        "chain_view is length-delimited field 2"
+    );
+    assert_eq!(round_trip(&with_view)?, with_view);
+
+    let revision_19 = wallet::NetworkUpgradeActivationsResponse {
+        activations: vec![wallet::NetworkUpgradeActivation {
+            consensus_branch_id: 0x7719_0ad9,
+            name: "NU7".to_owned(),
+            activation_height: 3_543_405,
+        }],
+        chain_view: None,
+    };
+    let decoded = round_trip(&revision_19)?;
+    assert_eq!(decoded.chain_view, None);
+    assert_eq!(decoded.activations, revision_19.activations);
+    assert_eq!(zinder_proto::CONTRACT_REVISION, 20);
     Ok(())
 }
 
@@ -1060,7 +1095,7 @@ fn wide_compact_blocks_in_range_request_round_trips_through_prost() -> eyre::Res
         };
         assert_eq!(round_trip(&request)?, request);
     }
-    assert_eq!(zinder_proto::CONTRACT_REVISION, 19);
+    assert_eq!(zinder_proto::CONTRACT_REVISION, 20);
     assert_eq!(bounded, 1_000);
     Ok(())
 }
@@ -1191,7 +1226,7 @@ fn transparent_unspent_output_tx_index_in_block_keeps_presence() -> eyre::Result
         absent.len() + 2,
         "an explicit position 0 is encoded as field 8, not dropped as a default"
     );
-    assert_eq!(zinder_proto::CONTRACT_REVISION, 19);
+    assert_eq!(zinder_proto::CONTRACT_REVISION, 20);
     Ok(())
 }
 

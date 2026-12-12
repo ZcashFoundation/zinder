@@ -32,10 +32,10 @@ pub use chain_index::{
     ChainEventStreamFamily, ChainIndex, ChainRangeReverted, ChainSnapshot, CompactRangeQuery,
     EventStreamStart, IndexStream, MempoolEvent, MempoolEventCursor, MempoolEventEnvelope,
     MempoolEventStream, MempoolSnapshotCursor, MempoolSnapshotRequest, MempoolSnapshotView,
-    OwnedChainSnapshot, TransparentAddressTransactionChunk, TransparentAddressTxIdsQuery,
-    TransparentAddressTxIdsStream, TransparentAddressUnspentOutputsQuery,
-    TransparentAddressUnspentOutputsStream, TransparentHistoryCursor,
-    TransparentOutpointSpendStatuses, TransparentUnspentOutputChunk,
+    NetworkUpgradeSchedule, OwnedChainSnapshot, TransparentAddressTransactionChunk,
+    TransparentAddressTxIdsQuery, TransparentAddressTxIdsStream,
+    TransparentAddressUnspentOutputsQuery, TransparentAddressUnspentOutputsStream,
+    TransparentHistoryCursor, TransparentOutpointSpendStatuses, TransparentUnspentOutputChunk,
 };
 #[cfg(feature = "remote")]
 pub use compact_block_sync::SyncedCompactBlock;

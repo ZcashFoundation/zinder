@@ -326,6 +326,25 @@ pub struct TransparentAddressTransactionChunk {
 /// [`ChainIndex::transparent_address_tx_ids_in_range`].
 pub type TransparentAddressTxIdsStream = IndexStream<TransparentAddressTransactionChunk>;
 
+/// A served network-upgrade activation table and the chain epoch it was read
+/// at.
+///
+/// Returned by [`ChainIndex::network_upgrade_schedule`]. Decide whether each
+/// upgrade is active or pending by comparing its activation height with
+/// `chain_epoch`'s visible tip, so both facts come from one view.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct NetworkUpgradeSchedule {
+    /// The writer-admitted activation table.
+    pub activations: NetworkUpgradeActivations,
+    /// Chain epoch of the serving view the table was read from.
+    ///
+    /// `None` when the server predates contract revision 20 and does not
+    /// report it, as released revision 19 servers (v0.39.0 and v0.40.0) and
+    /// earlier do; read the epoch separately then, which can straddle an
+    /// activation height.
+    pub chain_epoch: Option<ChainEpoch>,
+}
+
 /// One streamed unspent transparent output.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct TransparentUnspentOutputChunk {
@@ -830,6 +849,36 @@ pub trait ChainIndex: Send + Sync + 'static {
     /// # let _ = activations; Ok(()) }
     /// ```
     async fn network_upgrade_activations(&self) -> Result<NetworkUpgradeActivations, IndexerError>;
+
+    /// Returns the network-upgrade activation table together with the chain
+    /// epoch it was read at, from one call.
+    ///
+    /// A server at contract revision 20 or later reports the epoch of the
+    /// serving view the table came from, so a caller can decide whether each
+    /// upgrade is active or pending without a second, unpinned request.
+    /// Released revision 19 servers (v0.39.0 and v0.40.0) and earlier omit
+    /// it, and the schedule then carries no epoch. The default implementation
+    /// returns [`Self::network_upgrade_activations`] with no epoch.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// # use zinder_client::{ChainIndex, IndexerError};
+    /// # async fn demo<T: ChainIndex>(client: &T) -> Result<(), IndexerError> {
+    /// let schedule = client.network_upgrade_schedule().await?;
+    /// if let Some(epoch) = schedule.chain_epoch {
+    ///     for upgrade in schedule.activations.activations() {
+    ///         let _active = upgrade.activation_height <= epoch.visible_tip_height;
+    ///     }
+    /// }
+    /// # Ok(()) }
+    /// ```
+    async fn network_upgrade_schedule(&self) -> Result<NetworkUpgradeSchedule, IndexerError> {
+        Ok(NetworkUpgradeSchedule {
+            activations: self.network_upgrade_activations().await?,
+            chain_epoch: None,
+        })
+    }
 
     /// Captures a borrowed canonical-chain view pinned to the current epoch.
     ///

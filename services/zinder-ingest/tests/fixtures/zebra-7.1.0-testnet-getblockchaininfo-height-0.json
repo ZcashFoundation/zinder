@@ -1,0 +1,124 @@
+{
+  "provenance": "Captured on 2026-12-02T02:04:52Z from Zebra 7.1.0 (docker.io/zfnd/zebra:7.1.0@sha256:4f9536c8061e407f9f2ec81b7e0dd2f1762f81deec316abb1530dca8796a33ba, zebrad 7.1.0+git.534549f) on an isolated Testnet node at height 0, with no network access. To re-record, write this zebrad.toml: [network] network = \"Testnet\", initial_mainnet_peers = [], initial_testnet_peers = [], listen_addr = \"127.0.0.1:18233\"; [rpc] listen_addr = \"127.0.0.1:18232\", enable_cookie_auth = false; [state] cache_dir = \"/var/cache/zebrad-cache\". Start it with `docker run -d --name zebra-testnet --network none -v \"$PWD/zebrad.toml:/etc/zebrad/zebrad.toml:ro\" -v \"$PWD/cache:/var/cache/zebrad-cache\" -e CONFIG_FILE_PATH=/etc/zebrad/zebrad.toml docker.io/zfnd/zebra:7.1.0@sha256:4f9536c8061e407f9f2ec81b7e0dd2f1762f81deec316abb1530dca8796a33ba`, then run `docker exec zebra-testnet curl -s -H 'content-type: application/json' -d '{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"getblockchaininfo\",\"params\":[]}' http://127.0.0.1:18232` and store its output, pretty-printed with key order kept, as `response`. The node reports its compiled upgrade table before it syncs any block, so a later recording differs only in fields that report chain state, not in `upgrades`.",
+  "response": {
+    "jsonrpc": "2.0",
+    "id": 1,
+    "result": {
+      "chain": "test",
+      "blocks": 0,
+      "headers": 0,
+      "difficulty": 1.0633803683869723e+37,
+      "verificationprogress": 0.0,
+      "chainwork": 0,
+      "pruned": false,
+      "size_on_disk": 0,
+      "commitments": 0,
+      "bestblockhash": "05a60a92d99d85997cce3b87616c089f6124d7342af37106edc76126334a2c38",
+      "estimatedheight": 0,
+      "chainSupply": {
+        "chainValue": 0.0,
+        "chainValueZat": 0,
+        "monitored": false
+      },
+      "valuePools": [
+        {
+          "id": "transparent",
+          "chainValue": 0.0,
+          "chainValueZat": 0,
+          "monitored": false
+        },
+        {
+          "id": "sprout",
+          "chainValue": 0.0,
+          "chainValueZat": 0,
+          "monitored": false
+        },
+        {
+          "id": "sapling",
+          "chainValue": 0.0,
+          "chainValueZat": 0,
+          "monitored": false
+        },
+        {
+          "id": "orchard",
+          "chainValue": 0.0,
+          "chainValueZat": 0,
+          "monitored": false
+        },
+        {
+          "id": "lockbox",
+          "chainValue": 0.0,
+          "chainValueZat": 0,
+          "monitored": false
+        },
+        {
+          "id": "ironwood",
+          "chainValue": 0.0,
+          "chainValueZat": 0,
+          "monitored": false
+        }
+      ],
+      "upgrades": {
+        "5ba81b19": {
+          "name": "Overwinter",
+          "activationheight": 207500,
+          "status": "pending"
+        },
+        "76b809bb": {
+          "name": "Sapling",
+          "activationheight": 280000,
+          "status": "pending"
+        },
+        "2bb40e60": {
+          "name": "Blossom",
+          "activationheight": 584000,
+          "status": "pending"
+        },
+        "f5b9230b": {
+          "name": "Heartwood",
+          "activationheight": 903800,
+          "status": "pending"
+        },
+        "e9ff75a6": {
+          "name": "Canopy",
+          "activationheight": 1028500,
+          "status": "pending"
+        },
+        "c2d6d0b4": {
+          "name": "NU5",
+          "activationheight": 1842420,
+          "status": "pending"
+        },
+        "c8e71055": {
+          "name": "NU6",
+          "activationheight": 2976000,
+          "status": "pending"
+        },
+        "4dec4df0": {
+          "name": "NU6.1",
+          "activationheight": 3536500,
+          "status": "pending"
+        },
+        "5437f330": {
+          "name": "NU6.2",
+          "activationheight": 4052000,
+          "status": "pending"
+        },
+        "37a5165b": {
+          "name": "NU6.3",
+          "activationheight": 4134000,
+          "status": "pending"
+        },
+        "77190ad9": {
+          "name": "NU7",
+          "activationheight": 4465026,
+          "status": "pending"
+        }
+      },
+      "consensus": {
+        "chaintip": "00000000",
+        "nextblock": "00000000"
+      }
+    }
+  }
+}

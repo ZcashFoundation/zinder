@@ -687,8 +687,14 @@ where
         &self,
         _view: &WalletView,
     ) -> Result<NetworkUpgradeActivations, Status> {
+        // The reply exposes no epoch, so the table is read without keeping
+        // its pair for epoch pins.
+        if let Some(activations) = self.current_network_upgrade_activations() {
+            return Ok(activations);
+        }
         self.network_upgrade_activations()
             .await
+            .map(|served| served.activations)
             .map_err(|error| status_from_query_error(&error))
     }
 
@@ -1051,11 +1057,18 @@ where
     }
 
     async fn require_post_quantum_schedule(&self) -> Result<(), Status> {
-        let activations = self
-            .query_api
-            .network_upgrade_activations()
-            .await
-            .map_err(|error| status_from_query_error(&error))?;
+        // The check exposes no epoch, so the table is read without keeping its
+        // pair for epoch pins.
+        let activations = match self.query_api.current_network_upgrade_activations() {
+            Some(activations) => activations,
+            None => {
+                self.query_api
+                    .network_upgrade_activations()
+                    .await
+                    .map_err(|error| status_from_query_error(&error))?
+                    .activations
+            }
+        };
         if crate::block_methods::schedules_post_quantum_transparent(&activations) {
             Ok(())
         } else {

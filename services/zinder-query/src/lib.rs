@@ -17,11 +17,11 @@ use tokio::sync::mpsc;
 use zinder_core::{
     BlockBlobArtifact, BlockHeader, BlockHeight, BlockHeightRange, BlockId, BlockSelector,
     ChainEpoch, ChainEpochId, ChainEpochPin, CompactBlockArtifact, CompactBlockNullifiers,
-    CompactPool, MAX_SUBTREE_ROOTS_PER_REQUEST, NetworkUpgradeActivations, RawTransactionBytes,
-    ShieldedProtocol, StandardFee, SubtreeRootArtifact, SubtreeRootIndex, SubtreeRootRange,
-    TransactionBroadcastOutcome, TransactionId, TransparentAddressBalance,
-    TransparentAddressTxIndexArtifact, TransparentLockHash, TransparentOutPoint,
-    TransparentOutpointSpendStatus, TxStatus,
+    CompactPool, MAX_SUBTREE_ROOTS_PER_REQUEST, NetworkUpgradeActivations,
+    NetworkUpgradeActivationsAtEpoch, RawTransactionBytes, ShieldedProtocol, StandardFee,
+    SubtreeRootArtifact, SubtreeRootIndex, SubtreeRootRange, TransactionBroadcastOutcome,
+    TransactionId, TransparentAddressBalance, TransparentAddressTxIndexArtifact,
+    TransparentLockHash, TransparentOutPoint, TransparentOutpointSpendStatus, TxStatus,
 };
 use zinder_proto::compat::lightwalletd::EncodedBlock;
 use zinder_source::SourceError;
@@ -186,6 +186,17 @@ pub trait WalletQueryApi: Send + Sync + 'static {
             .map(|chain_epoch| chain_epoch.id)
     }
 
+    /// Returns the network-upgrade activation table of the serving data
+    /// current now, without keeping that data readable for epoch pins.
+    ///
+    /// A read that exposes no epoch, such as a lightwalletd `GetLightdInfo`
+    /// poll, reads the table this way. `None` means the query has no such
+    /// read, and the caller reads the table through
+    /// [`Self::network_upgrade_activations`].
+    fn current_network_upgrade_activations(&self) -> Option<NetworkUpgradeActivations> {
+        None
+    }
+
     /// Returns the immutable structural capability set derived when this query
     /// was composed and admitted.
     fn native_endpoint_capabilities(&self) -> &NativeWalletEndpointCapabilities;
@@ -203,8 +214,16 @@ pub trait WalletQueryApi: Send + Sync + 'static {
     }
 
     /// Returns the network-upgrade activation table the canonical writer
-    /// admitted with the current serving pair.
-    async fn network_upgrade_activations(&self) -> Result<NetworkUpgradeActivations, QueryError>;
+    /// admitted with the current serving pair, and that pair's chain epoch.
+    ///
+    /// Both are read from one serving pair, so the epoch is the one the table
+    /// was served with, even across a writer-admitted schedule revision. The
+    /// caller may expose the epoch, so the pair stays readable for epoch pins
+    /// after it is replaced. A read that exposes no epoch uses
+    /// [`Self::current_network_upgrade_activations`] instead.
+    async fn network_upgrade_activations(
+        &self,
+    ) -> Result<NetworkUpgradeActivationsAtEpoch, QueryError>;
 
     /// Reads the visible-tip block identity.
     async fn visible_tip_block(
