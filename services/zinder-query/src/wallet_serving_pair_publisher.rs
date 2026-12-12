@@ -2201,7 +2201,6 @@ impl<T: ?Sized> GenerationLease<T> {
 /// canonical writer at the service boundary immediately before publication.
 struct CanonicalWriterStatusClient {
     client: zinder_runtime::CanonicalWriterStatusClient,
-    answered: bool,
 }
 
 impl CanonicalWriterStatusClient {
@@ -2213,13 +2212,12 @@ impl CanonicalWriterStatusClient {
         Self {
             client: zinder_runtime::CanonicalWriterStatusClient::from_channel(channel)
                 .with_request_timeout(crate::WALLET_INGEST_CONTROL_REQUEST_TIMEOUT),
-            answered: false,
         }
     }
 
     /// Returns whether the writer has answered any writer-status read.
     const fn has_answered(&self) -> bool {
-        self.answered
+        self.client.has_answered()
     }
 
     async fn fetch(&mut self) -> Result<CanonicalWriterStatusResponse, WalletServingPairError> {
@@ -2229,7 +2227,6 @@ impl CanonicalWriterStatusClient {
             .fetch()
             .await
             .map_err(WalletServingPairError::WriterStatusRpc);
-        self.answered |= outcome.is_ok();
         metrics::histogram!(
             "zinder_wallet_serving_writer_status_duration_seconds",
             "status" => if outcome.is_ok() { "ok" } else { "error" }
