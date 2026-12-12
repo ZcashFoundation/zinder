@@ -121,6 +121,7 @@ wallet.snapshot.mempool_v1
 wallet.events.mempool_v1
 wallet.read.chain_value_pools_at_tip_v1
 wallet.address.transparent_unspent_outputs_v1
+wallet.address.transparent_unspent_output_tx_index_v1
 wallet.address.transparent_history_v1
 wallet.read.transparent_outpoint_spend_status_v1
 explorer.server_info_v1
@@ -213,6 +214,7 @@ persisted retention.
 | `wallet.events.mempool_v1` | `MempoolEvents` | Ingest control serves mempool events |
 | `wallet.read.chain_value_pools_at_tip_v1` | `ChainValuePoolsAtTip` | Never; `zinder-query` does not serve it |
 | `wallet.address.transparent_unspent_outputs_v1` | `TransparentAddressUnspentOutputs` | Always |
+| `wallet.address.transparent_unspent_output_tx_index_v1` | `tx_index_in_block` on `TransparentAddressUnspentOutputs` and `TransparentAddressesUnspentOutputs` outputs | Always |
 | `wallet.address.transparent_history_v1` | `TransparentAddressTxIdsInRange` | Always |
 | `wallet.read.transparent_outpoint_spend_status_v1` | `TransparentOutpointSpendStatus` | Always |
 
