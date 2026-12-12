@@ -2817,6 +2817,10 @@ async fn writer_cannot_initialize_an_empty_schema_even_when_it_owns_it() -> Resu
         matches!(attempt, Err(PostgresStoreError::AdmissionRefused { reason })
         if reason.contains("migrate apply"))
     );
+    assert!(
+        matches!(probe_ready_store(&pool, Network::ZcashRegtest).await, Err(PostgresStoreError::AdmissionRefused { reason })
+        if reason.contains("migrate apply"))
+    );
     assert_eq!(zinder_postgres::migration_status(pool).await?, None);
     assert!(
         zinder_postgres::check_runtime_role(env.write_pool_config())
@@ -4298,35 +4302,107 @@ async fn migration_checks_the_ledger_even_with_a_current_header() -> Result<()> 
 #[tokio::test]
 #[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
 async fn migration_separates_runtime_roles_and_refuses_create_grants() -> Result<()> {
-    let env = PostgresTestEnv::setup("privileges").await?;
+    check_runtime_database("privileges", check_runtime_grants).await
+}
+
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn runtime_refuses_a_schema_owner_after_revoking_create() -> Result<()> {
+    check_runtime_database("owner", async |env, url| {
+        let (admin, connection) = tokio_postgres::connect(url.as_str(), NoTls).await?;
+        let driver = tokio::spawn(connection);
+        let schema = &env.schema_name;
+        let owner = format!("{schema}_owner");
+        admin
+            .batch_execute(&format!(
+                "CREATE ROLE {owner};
+                 GRANT zinder_writer TO {owner};
+                 ALTER SCHEMA {schema} OWNER TO {owner};
+                 REVOKE CREATE ON SCHEMA {schema} FROM {owner}"
+            ))
+            .await?;
+        let refused = runtime_refuses_owner(url, schema, &owner).await;
+        driver.abort();
+        refused
+    })
+    .await
+}
+
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn runtime_refuses_membership_in_a_relation_owner_without_inheritance() -> Result<()> {
+    check_runtime_database("member", async |env, url| {
+        let (admin, connection) = tokio_postgres::connect(url.as_str(), NoTls).await?;
+        let driver = tokio::spawn(connection);
+        let schema = &env.schema_name;
+        let owner = format!("{schema}_owner");
+        let member = format!("{schema}_member");
+        admin.batch_execute(&format!(
+            "CREATE ROLE {owner};
+             CREATE ROLE {member} LOGIN;
+             GRANT zinder_reader TO {member};
+             GRANT {owner} TO {member} WITH INHERIT FALSE, SET TRUE;
+             ALTER TABLE {schema}.block_header OWNER TO {owner}"
+        )).await?;
+        let membership = admin.query_one(
+            "SELECT pg_has_role($1::name, $2::name, 'MEMBER'), pg_has_role($1::name, $2::name, 'USAGE')",
+            &[&member, &owner],
+        ).await?;
+        assert!(membership.get::<_, bool>(0));
+        assert!(!membership.get::<_, bool>(1));
+        let refused = runtime_refuses_owner(url, schema, &member).await;
+        driver.abort();
+        refused
+    }).await
+}
+
+async fn runtime_refuses_owner(mut url: url::Url, schema: &str, role: &str) -> Result<()> {
+    url.query_pairs_mut()
+        .append_pair("options", &format!("-crole={role}"));
+    let pool = PostgresPoolConfig::new(url.as_str().to_owned().into(), schema);
+    let error = zinder_postgres::check_runtime_role(pool)
+        .await
+        .err()
+        .ok_or_else(|| eyre!("accepted role with ownership rights"))?;
+    assert!(error.is_fatal_for_reader());
+    assert!(error.is_fatal_for_writer());
+    assert!(
+        matches!(error, PostgresStoreError::AdmissionRefused { reason } if reason.contains("owner"))
+    );
+    Ok(())
+}
+
+async fn check_runtime_database(
+    label: &str,
+    check: impl AsyncFnOnce(&PostgresTestEnv, url::Url) -> Result<()>,
+) -> Result<()> {
+    let env = PostgresTestEnv::setup(label).await?;
     let (admin, connection) = tokio_postgres::connect(env.write_url.expose_secret(), NoTls).await?;
     let driver = tokio::spawn(connection);
-    let database = format!("zpg_privileges_{}", std::process::id());
+    let prefix = &env.schema_name;
+    let outcome = zinder_testkit::postgres::with_runtime_database(async |url| {
+        let pool = PostgresPoolConfig::new(url.as_str().to_owned().into(), &env.schema_name);
+        zinder_postgres::apply_migrations(pool).await?;
+        check(&env, url).await
+    })
+    .await;
     admin
-        .batch_execute(&format!("CREATE DATABASE {database}"))
-        .await?;
-    let mut url = url::Url::parse(env.write_url.expose_secret())?;
-    url.set_path(&database);
-    let outcome = check_runtime_grants(&env, url, &database).await;
-    admin
-        .batch_execute(&format!("DROP DATABASE {database} WITH (FORCE)"))
+        .batch_execute(&format!(
+            "DROP ROLE IF EXISTS {prefix}_member, {prefix}_owner"
+        ))
         .await?;
     driver.abort();
     env.cleanup().await?;
     outcome
 }
 
-async fn check_runtime_grants(env: &PostgresTestEnv, url: url::Url, database: &str) -> Result<()> {
+async fn check_runtime_grants(env: &PostgresTestEnv, url: url::Url) -> Result<()> {
     use zinder_postgres::check_runtime_role;
     let (admin, connection) = tokio_postgres::connect(url.as_str(), NoTls).await?;
     let driver = tokio::spawn(connection);
     let schema = &env.schema_name;
     let pool = PostgresPoolConfig::new(url.as_str().to_owned().into(), schema);
-    zinder_postgres::apply_migrations(pool.clone()).await?;
     assert!(check_runtime_role(pool).await.is_err());
-    admin
-        .batch_execute(&format!("REVOKE TEMP ON DATABASE {database} FROM PUBLIC"))
-        .await?;
     for role in ["zinder_writer", "zinder_reader"] {
         let mut runtime = url.clone();
         runtime

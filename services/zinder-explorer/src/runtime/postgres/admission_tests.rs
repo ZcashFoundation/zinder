@@ -10,7 +10,7 @@ use zinder_store::{
     CanonicalBuildBlock, CanonicalReorgPolicy, CanonicalStoreBuildPlan, RawBlobRetention,
 };
 use zinder_testkit::{
-    ChainFixture, postgres::drop_test_schema, sample_regtest_upgrade_activations,
+    ChainFixture, postgres::with_runtime_database, sample_regtest_upgrade_activations,
 };
 
 use super::*;
@@ -18,21 +18,18 @@ use super::*;
 #[tokio::test]
 #[ignore = "requires a disposable PostgreSQL database"]
 async fn startup_reports_the_hold_even_when_the_writer_lease_has_expired() -> eyre::Result<()> {
-    let url = std::env::var("ZINDER_TEST_POSTGRES_DATABASE_URL")?;
-    let schema = format!("zpg_explorer_expired_lease_{}", std::process::id());
-    let pool = PostgresPoolConfig::new(url.clone().into(), &schema);
-    zinder_postgres::apply_migrations(pool.clone()).await?;
-    let segments = tempfile::tempdir()?;
-    let blobs: Arc<dyn SegmentBlobStore> = Arc::new(FsSegmentBlobStore::open(segments.path())?);
-    let (client, connection) = tokio_postgres::connect(&url, tokio_postgres::NoTls).await?;
-    let driver = tokio::spawn(connection);
-
-    let startup = observe_initial_catch_up(pool, blobs).await;
-    let cleanup = drop_test_schema(&client, &schema).await;
-    driver.abort();
-    let (report, park, has_reader) = startup?;
-    cleanup?;
-
+    let (report, park, has_reader) = with_runtime_database(async |mut url| {
+        let schema = "zpg_explorer_expired_lease";
+        let pool = PostgresPoolConfig::new(url.as_str().to_owned().into(), schema);
+        zinder_postgres::apply_migrations(pool.clone()).await?;
+        let segments = tempfile::tempdir()?;
+        let blobs: Arc<dyn SegmentBlobStore> = Arc::new(FsSegmentBlobStore::open(segments.path())?);
+        url.query_pairs_mut()
+            .append_pair("options", "-crole=zinder_reader");
+        let reader = PostgresPoolConfig::new(url.as_str().to_owned().into(), schema);
+        observe_initial_catch_up(pool, reader, blobs).await
+    })
+    .await?;
     assert!(!has_reader);
     assert!(!report.is_ready);
     assert_eq!(report.cause, ReadinessCause::WriterStatusUnavailable);
@@ -43,15 +40,32 @@ async fn startup_reports_the_hold_even_when_the_writer_lease_has_expired() -> ey
 #[tokio::test]
 #[ignore = "requires a disposable PostgreSQL database"]
 async fn migration_journal_blocks_explorer_until_it_clears() -> eyre::Result<()> {
-    let url = std::env::var("ZINDER_TEST_POSTGRES_DATABASE_URL")?;
-    let schema = format!("zpg_explorer_migration_{}", std::process::id());
-    let pool = PostgresPoolConfig::new(url.clone().into(), &schema);
-    zinder_postgres::apply_migrations(pool.clone()).await?;
-    let segments = tempfile::tempdir()?;
-    let blobs: Arc<dyn SegmentBlobStore> = Arc::new(FsSegmentBlobStore::open(segments.path())?);
-    let (client, connection) = tokio_postgres::connect(&url, tokio_postgres::NoTls).await?;
-    let driver = tokio::spawn(connection);
-    let _writer = build_store(&pool, &blobs).await?;
+    with_runtime_database(async |mut url| {
+        let schema = "zpg_explorer_migration";
+        let pool = PostgresPoolConfig::new(url.as_str().to_owned().into(), schema);
+        zinder_postgres::apply_migrations(pool.clone()).await?;
+        let segments = tempfile::tempdir()?;
+        let blobs: Arc<dyn SegmentBlobStore> = Arc::new(FsSegmentBlobStore::open(segments.path())?);
+        let (client, connection) =
+            tokio_postgres::connect(url.as_str(), tokio_postgres::NoTls).await?;
+        let driver = tokio::spawn(connection);
+        let _writer = build_store(&pool, &blobs).await?;
+        url.query_pairs_mut()
+            .append_pair("options", "-crole=zinder_reader");
+        let reader = PostgresPoolConfig::new(url.as_str().to_owned().into(), schema);
+        let outcome = check_migration(&client, reader, blobs).await;
+        driver.abort();
+        outcome
+    })
+    .await
+}
+
+async fn check_migration(
+    client: &tokio_postgres::Client,
+    pool: PostgresPoolConfig,
+    blobs: Arc<dyn SegmentBlobStore>,
+) -> eyre::Result<()> {
+    let schema = pool.schema_name.clone();
     let network = sample_regtest_upgrade_activations().network();
     let state = Arc::new(Mutex::new(PostgresSlotState {
         config: PostgresReaderConfig::new(pool, blobs, network),
@@ -107,8 +121,6 @@ async fn migration_journal_blocks_explorer_until_it_clears() -> eyre::Result<()>
         ReadinessCause::StoreNewerThanBinary
     );
     assert!(slot.load().is_none());
-    drop_test_schema(&client, &schema).await?;
-    driver.abort();
     Ok(())
 }
 
@@ -170,6 +182,7 @@ async fn build_store(
 }
 
 async fn observe_initial_catch_up(
+    writer_pool: PostgresPoolConfig,
     pool: PostgresPoolConfig,
     blobs: Arc<dyn SegmentBlobStore>,
 ) -> eyre::Result<(
@@ -178,7 +191,7 @@ async fn observe_initial_catch_up(
     bool,
 )> {
     let network = sample_regtest_upgrade_activations().network();
-    let writer = build_store(&pool, &blobs).await?;
+    let writer = build_store(&writer_pool, &blobs).await?;
     let park = PostgresWriterUpgradePark {
         height: BlockHeight::new(2),
         consensus_branch_id: ConsensusBranchId::new(0xFFFF_FFF0),

@@ -29,10 +29,18 @@ pub(super) async fn run(args: MigrateArgs) -> Result<(), String> {
             .await
             .map_err(|error| error.to_string())?;
     }
+    let target = zinder_postgres::CANONICAL_SCHEMA_FORMAT_VERSION;
     let version = zinder_postgres::migration_status(pool)
         .await
-        .map_err(|error| error.to_string())?;
-    let target = zinder_postgres::CANONICAL_SCHEMA_FORMAT_VERSION;
+        .map_err(|error| {
+            if let zinder_postgres::PostgresStoreError::Header(refusal) = &error {
+                report_refusal(args.action, engine, target, header_reason(*refusal));
+            } else if let zinder_postgres::PostgresStoreError::AdmissionRefused { reason } = &error
+            {
+                report_refusal(args.action, engine, target, reason);
+            }
+            error.to_string()
+        })?;
     let status = if version.is_some() {
         "current"
     } else {
@@ -107,4 +115,23 @@ async fn migrate_rocksdb(root: std::path::PathBuf, action: MigrationAction) -> R
         );
     }
     Ok(())
+}
+
+fn header_reason(refusal: zinder_store::StoreAdmissionError) -> &'static str {
+    zinder_runtime::ReadinessCause::from(refusal)
+        .store_admission_reason()
+        .map_or("SCHEMA_MISMATCH", |reason| reason.as_str_name())
+}
+
+#[allow(clippy::print_stdout, reason = "migration reports are CLI output")]
+fn report_refusal(action: MigrationAction, engine: StorageEngine, target: u16, reason: &str) {
+    if matches!(action, MigrationAction::Status { json: true }) {
+        println!(
+            "{}",
+            serde_json::json!({
+                "engine": engine.as_str(), "status": "refused", "schema_version": null,
+                "target_version": target, "reason": reason,
+            })
+        );
+    }
 }

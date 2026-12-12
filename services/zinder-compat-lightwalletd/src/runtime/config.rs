@@ -358,7 +358,7 @@ fn load_raw_config_from_loader(
             "compat.ping_very_insecure",
             overrides.ping_very_insecure.then_some(true),
         )?
-        .load()
+        .load_runtime()
 }
 
 /// Renders the effective lightwalletd compat configuration in the accepted TOML shape.
