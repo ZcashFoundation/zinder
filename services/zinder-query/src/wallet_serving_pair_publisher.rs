@@ -35,7 +35,7 @@
 use std::{
     borrow::Cow,
     num::{NonZeroU8, NonZeroU32},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{Arc, Weak},
     time::Duration,
 };
@@ -872,6 +872,40 @@ impl WalletServingPairError {
         } else {
             None
         }
+    }
+}
+
+/// Checks the required primaries before contacting a writer that may be offline
+/// for migration. The secondary opens still enforce READY and the serving fence.
+pub async fn wait_for_reader_store_admission(
+    storage: &zinder_runtime::ResolvedCanonicalSecondaryStorage,
+    wallet_primary: Option<&Path>,
+    network: Network,
+    readiness: &Readiness,
+) -> Result<(), WalletServingPairError> {
+    loop {
+        let canonical = storage.path.clone();
+        let wallet = wallet_primary.map(Path::to_owned);
+        let probe = tokio::task::spawn_blocking(move || {
+            zinder_store::RocksDbCanonicalStore::read_ready_summary(canonical)?;
+            if let Some(wallet) = wallet {
+                RocksDbWalletSecondary::primary_is_ready(wallet, network)?;
+            }
+            Ok::<_, WalletServingPairError>(())
+        })
+        .await?;
+        let Err(error) = probe else {
+            readiness.set(ReadinessState::starting());
+            return Ok(());
+        };
+        let Some(refusal) = error.header_refusal() else {
+            return Err(error);
+        };
+        readiness.set(ReadinessState::not_ready(refusal.into()));
+        if !refusal.is_retryable() {
+            return Err(error);
+        }
+        tokio::time::sleep(storage.secondary_catchup_interval).await;
     }
 }
 

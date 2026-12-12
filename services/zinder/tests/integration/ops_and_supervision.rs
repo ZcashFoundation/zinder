@@ -244,6 +244,83 @@ async fn stop_supervisor(child: &mut std::process::Child) -> eyre::Result<()> {
 }
 
 #[tokio::test]
+async fn direct_readers_report_migration_while_ingest_is_offline() -> eyre::Result<()> {
+    let sandbox = TempDir::new()?;
+    let canonical = publish_canonical_fixture()?;
+    let migrating = sandbox.path().join("migrating");
+    let wallet_path = sandbox.path().join("wallet");
+    let primary = zinder_store::open_bounded_rocksdb(
+        zinder_store::RocksDbOpenRole::Primary { path: &migrating },
+        RocksDbResourceBudget::for_local_tests(),
+        |_, _| Vec::new(),
+    )?;
+    let offline = format!("http://{}", allocate_free_port()?);
+    for (role, serving, store, wallet) in [
+        ("query", "wallet", migrating.as_path(), Some(&wallet_path)),
+        (
+            "compat-lightwalletd",
+            "wallet",
+            canonical.canonical_primary_path(),
+            Some(&migrating),
+        ),
+        ("compat-lightwalletd", "light-wallet", &migrating, None),
+    ] {
+        primary.db.put(zinder_store::MIGRATION_JOURNAL_KEY, b"")?;
+        let ops = allocate_free_port()?;
+        let mut command = clean_zinder_command(&["run", role]);
+        command
+            .env("ZINDER_NETWORK__NAME", "zcash-regtest")
+            .env("ZINDER_INGEST_CONTROL__ADDR", &offline)
+            .env("ZINDER_NODE__JSON_RPC_ADDR", &offline)
+            .env("ZINDER_OPS__LISTEN_ADDR", ops.to_string())
+            .env("ZINDER_STORAGE__PATH", store)
+            .env(
+                "ZINDER_STORAGE__SECONDARY_PATH",
+                sandbox.path().join("secondary"),
+            )
+            .env("ZINDER_COMPAT__SERVING", serving);
+        if let Some(wallet) = wallet {
+            command.env("ZINDER_WALLET__PATH", wallet).env(
+                "ZINDER_WALLET__SECONDARY_PATH",
+                sandbox.path().join("wallet-secondary"),
+            );
+        }
+        let mut child = command
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        let outcome = async {
+            poll_until(&mut child, "migration admission", || async {
+                let Ok((200, body)) = http_get(ops, "/healthz").await else {
+                    return false;
+                };
+                serde_json::from_str::<serde_json::Value>(&body)
+                    .is_ok_and(|health| health["reason"] == "MIGRATION_IN_PROGRESS")
+            })
+            .await?;
+            let (code, body) = http_get(ops, "/readyz").await?;
+            eyre::ensure!(
+                code == 503 && body.contains("MIGRATION_IN_PROGRESS"),
+                "{body}"
+            );
+            if role == "query" {
+                primary.db.delete(zinder_store::MIGRATION_JOURNAL_KEY)?;
+                wait_for_rebuild_refusal(&mut child).await
+            } else {
+                stop_supervisor(&mut child).await
+            }
+        }
+        .await;
+        if outcome.is_err() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        outcome?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn readiness_waits_for_a_journal_then_exits_on_a_pre_header_store() -> eyre::Result<()> {
     let sandbox = TempDir::new()?;
     let ops_addr = allocate_free_port()?;
@@ -265,28 +342,32 @@ async fn readiness_waits_for_a_journal_then_exits_on_a_pre_header_store() -> eyr
         assert!(String::from_utf8(check.stderr)?.contains("MIGRATION_IN_PROGRESS"));
         db.delete(zinder_store::MIGRATION_JOURNAL_KEY)?;
         drop(db);
-        let status = tokio::time::timeout(Duration::from_secs(10), async {
-            loop {
-                if let Some(status) = child.try_wait()? {
-                    return Ok::<_, std::io::Error>(status);
-                }
-                tokio::time::sleep(Duration::from_millis(50)).await;
-            }
-        })
-        .await??;
-        assert!(!status.success());
-        let mut stderr = String::new();
-        if let Some(mut pipe) = child.stderr.take() {
-            pipe.read_to_string(&mut stderr)?;
-        }
-        assert!(stderr.contains("REBUILD_REQUIRED"), "{stderr}");
-        Ok(())
+        wait_for_rebuild_refusal(&mut child).await
     }
     .await;
     if outcome.is_err() {
         let _ = child.kill();
     }
     outcome
+}
+
+async fn wait_for_rebuild_refusal(child: &mut std::process::Child) -> eyre::Result<()> {
+    let status = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if let Some(status) = child.try_wait()? {
+                return Ok::<_, std::io::Error>(status);
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await??;
+    assert!(!status.success());
+    let mut stderr = String::new();
+    if let Some(mut pipe) = child.stderr.take() {
+        pipe.read_to_string(&mut stderr)?;
+    }
+    assert!(stderr.contains("REBUILD_REQUIRED"), "{stderr}");
+    Ok(())
 }
 
 #[tokio::test]
@@ -529,7 +610,7 @@ where
             if let Some(mut pipe) = child.stderr.take() {
                 pipe.read_to_string(&mut stderr)?;
             }
-            eyre::bail!("the Explorer exited while waiting for {what} ({status}): {stderr}");
+            eyre::bail!("role exited while waiting for {what} ({status}): {stderr}");
         }
         if condition().await {
             return Ok(());
