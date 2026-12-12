@@ -425,7 +425,9 @@ wait_for_tip() {
   local height=$1 hash=$2 deadline=$((SECONDS + timeout_secs))
   local wallet_tip="" lightwalletd_tip="" explorer_tip="" want_lightwalletd
   want_lightwalletd="$height $(hex_to_base64 rev "$hash")"
-  while (( SECONDS < deadline )); do
+  # Probe before checking the deadline: SECONDS counts whole seconds, so a
+  # short timeout can expire before the first probe runs.
+  while :; do
     kill -0 "$zinder_pid" 2>/dev/null || { echo >&2 "zinder exited; see $work/zinder.log"; return 1; }
     wallet_tip=$(wallet VisibleTipBlock '{}' 2>/dev/null \
       | jq -r '"\(.visibleTipBlock.height) \(.visibleTipBlock.blockHash)"') || wallet_tip=""
@@ -440,6 +442,7 @@ wait_for_tip() {
       && "$explorer_tip" == "$hash" ]]; then
       return 0
     fi
+    (( SECONDS < deadline )) || break
     sleep 1
   done
   echo >&2 "Zinder did not serve tip $height $hash within ${timeout_secs}s:" \
