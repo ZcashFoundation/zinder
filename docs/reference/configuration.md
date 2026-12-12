@@ -12,7 +12,7 @@ Most settings have working defaults. A wallet-serving deployment of `zinder-inge
 | `network.name` | all | `zcash-mainnet`, `zcash-testnet`, or `zcash-regtest` |
 | `node.json_rpc_addr` | ingest; query and compat to broadcast and serve lean-mode transaction bytes | JSON-RPC URL of a Zebra or Zakura node. Building a store needs an archive node; a pruned node can follow an existing store. See [The node sections](#the-node-sections). |
 | `node.auth.method` | wherever `[node]` is set | `cookie`, with a cookie file in `node.auth.path`; or `basic`, with `node.auth.username` and `node.auth.password` |
-| `ingest.source` | ingest | `"zebra-json-rpc"` (default) or `"zebra-indexer-grpc"` (binary block fetch; requires `node.indexer_grpc_addr`) |
+| `ingest.source` | ingest | `"zebra-json-rpc"` (default) or `"zebra-indexer-grpc"` (binary block fetch; requires `node.indexer_grpc_addr`). See [Block fetch and mempool streaming](#block-fetch-and-mempool-streaming). |
 | `storage.path` | ingest, projector, query, compat, explorer | Canonical store directory |
 | `wallet.path` | projector, query, compat | Wallet store directory |
 | `storage.secondary_path`, `wallet.secondary_path` | projector, query, compat, explorer | A directory for each process, never shared (`wallet.secondary_path` applies to `query` and `compat`) |
@@ -121,6 +121,21 @@ For first-sync failover, configure archive standbys that report `pruned: false` 
 json_rpc_addr = "http://zebra:8232"
 max_concurrent_requests = 32
 ```
+
+### Block fetch and mempool streaming
+
+`ingest.source` selects only how ingest fetches blocks. `node.indexer_grpc_addr` works on its own: with it set, ingest streams mempool events over indexer gRPC whichever source fetches blocks, and without it ingest polls the mempool over JSON-RPC. To stream the mempool and keep the default JSON-RPC block fetch, set only the address:
+
+```toml
+[node]
+json_rpc_addr = "http://zebra:8232"
+indexer_grpc_addr = "http://zebra:8155"
+```
+
+`zebra-indexer-grpc` sends one unary `GetBlock` per block, so it needs a node whose indexer listener sets `TCP_NODELAY` on the connections it accepts. Without it, each response waits for the client's delayed ACK, and a store build over indexer gRPC takes far longer than over `zebra-json-rpc`. Keep `zebra-json-rpc` on these releases:
+
+- Zebra 7.2.0 and earlier. Zebra 7.3.0 sets `TCP_NODELAY` on its indexer and lightwalletd gRPC listeners ([zebra#12666](https://github.com/ZcashFoundation/zebra/pull/12666)).
+- Zakura 1.9.1. Zakura sets it on its indexer listener from 1.9.2 ([zakura#2846](https://github.com/zakura-core/zakura/pull/2846)).
 
 ## Trace export
 
@@ -240,7 +255,7 @@ See [Tree-state densification](../architecture/chain-ingestion.md#tree-state-den
 | `ZINDER_PROJECTOR_CONTROL__CHECKPOINT_STAGING_ROOT` | zinder-projector | Optional | `projector_control.checkpoint_staging_root` | Shared candidate root whose realpath must match ingest_control.checkpoint_staging_root (defaults to `<storage.data_dir>/checkpoints` when `storage.data_dir` is set, or `/var/lib/zinder/checkpoints`). The projector sends only a SHA-256 root binding to canonical control, never a path. |
 | `ZINDER_STORAGE__PATH` | zinder-ingest, zinder-projector, zinder-materializer, zinder-query, zinder-compat-lightwalletd, zinder-explorer | Optional | `storage.path` | Canonical RocksDB store directory. Defaults to `<storage.data_dir>/canonical` or `/var/lib/zinder/canonical`; query and lightwalletd require it when explicit storage paths omit it. Ingest writes the primary store here; the materializer writes and Explorer reads the materialized-view store in the `materialized-views` subdirectory of this directory; projector, the materializer, query, lightwalletd, and Explorer open the canonical store as a secondary. |
 | `ZINDER_STORAGE__SECONDARY_PATH` | zinder-projector, zinder-materializer, zinder-query, zinder-compat-lightwalletd, zinder-explorer | Optional | `storage.secondary_path` | Process-unique RocksDB secondary metadata directory. With `storage.data_dir` set, defaults to `<data_dir>/canonical-secondary/<service>` (`<service>` is `projector`, `materializer`, `query`, or `compat-lightwalletd`), or `<data_dir>/explorer` for Explorer. Without it, query and lightwalletd default to `/var/lib/zinder/canonical-secondary/<service>` when all storage paths are omitted and require it when explicit storage paths omit it; projector defaults to `/var/lib/zinder/projector/canonical-secondary`, the materializer to `/var/lib/zinder/canonical-secondary/materializer`, and Explorer to `/var/lib/zinder/explorer/secondary`. Explorer creates the directory, including missing parents, once a canonical store exists. Under `zinder serve` and `zinder index`, a set value is a base directory and each role uses its own subdirectory of it. With `storage.path` set and this unset, the roles use subdirectories of `.secondaries` beside `storage.path`. Never share this path across reader processes. |
-| `ZINDER_STORAGE__INITIAL_CATCHUP_TIMEOUT_MS` | zinder-query, zinder-compat-lightwalletd | Optional | `storage.initial_catchup_timeout_ms` | Longest one startup convergence round runs. A wallet-serving reader that has not published its first serving pair starts another round and waits without listening, while a light-wallet reader exits. Defaults to 30000. |
+| `ZINDER_STORAGE__INITIAL_CATCHUP_TIMEOUT_MS` | zinder-query, zinder-compat-lightwalletd | Optional | `storage.initial_catchup_timeout_ms` | Longest one startup convergence round runs. A wallet-serving reader that has not published its first serving pair, or a light-wallet reader that has not published its first generation, starts another round and waits without listening. Defaults to 30000. |
 | `ZINDER_STORAGE__SECONDARY_CATCHUP_INTERVAL_MS` | zinder-query, zinder-compat-lightwalletd | Optional | `storage.secondary_catchup_interval_ms` | Cadence of RocksDB secondary catchup or PostgreSQL lightwalletd tip refresh ticks in milliseconds. A RocksDB `zinder-compat-lightwalletd` reader also catches up as soon as ingest control announces a commit, so for it the tick is the fallback. Defaults to 1000 for RocksDB and 250 for PostgreSQL. Must be greater than zero. |
 | `ZINDER_STORAGE__SECONDARY_REPLICA_LAG_THRESHOLD_CHAIN_EPOCHS` | zinder-query, zinder-compat-lightwalletd | Optional | `storage.secondary_replica_lag_threshold_chain_epochs` | Chain epochs the secondary may trail the primary before `/readyz` reports replica lag. Defaults to 4. |
 | `ZINDER_STORAGE__SERVING_PAIR_STALENESS_CEILING_MS` | zinder-query, zinder-compat-lightwalletd, zinder-explorer | Optional | `storage.serving_pair_staleness_ceiling_ms` | For RocksDB wallet readers and PostgreSQL Explorer, the longest the reader admits traffic after the last writer attestation. RocksDB wallet readers refresh at least every half ceiling. For PostgreSQL light-wallet serving, an expired writer lease at or beyond this ceiling reports degraded writer status while committed reads remain ready. Defaults to 300000 milliseconds. Must be greater than zero. |

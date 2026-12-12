@@ -15,6 +15,7 @@ use crate::{AuthenticatedChannel, BearerToken, BearerTokenConnectError, connect_
 pub struct CanonicalWriterStatusClient {
     client: CanonicalControlClient<AuthenticatedChannel>,
     request_timeout: Option<Duration>,
+    answered: bool,
 }
 
 impl CanonicalWriterStatusClient {
@@ -34,6 +35,7 @@ impl CanonicalWriterStatusClient {
         Self {
             client: CanonicalControlClient::new(channel),
             request_timeout: None,
+            answered: false,
         }
     }
 
@@ -44,15 +46,30 @@ impl CanonicalWriterStatusClient {
         self
     }
 
+    /// Returns whether the writer has answered any [`Self::fetch`] through
+    /// this client.
+    ///
+    /// The canonical writer answers writer status only once it has finished
+    /// reopening its store, including any raise of the recorded reorg window,
+    /// so a reader that started alongside it treats an admission refusal it
+    /// sees after the first answer as final.
+    #[must_use]
+    pub const fn has_answered(&self) -> bool {
+        self.answered
+    }
+
     /// Reads the canonical writer's current status and fence.
     pub async fn fetch(&mut self) -> Result<CanonicalWriterStatusResponse, tonic::Status> {
         let mut request = tonic::Request::new(CanonicalWriterStatusRequest {});
         if let Some(timeout) = self.request_timeout {
             request.set_timeout(timeout);
         }
-        self.client
+        let outcome = self
+            .client
             .writer_status(request)
             .await
-            .map(tonic::Response::into_inner)
+            .map(tonic::Response::into_inner);
+        self.answered |= outcome.is_ok();
+        outcome
     }
 }

@@ -535,6 +535,57 @@ async fn missing_block_summary_only_degrades_the_affected_overview_window() -> R
     Ok(())
 }
 
+/// `OverviewSnapshot` takes its tip time from the anchored tip's header, not
+/// from the newest view row, when the views trail the wallet tip.
+///
+/// The wallet query serves blocks 1 and 2, and the views hold only block 1,
+/// so the newest canonical recent block is older than the tip.
+#[tokio::test]
+async fn overview_snapshot_reads_tip_time_from_the_tip_header_while_views_lag() -> Result<()> {
+    let chain_fixture = ChainFixture::new(Network::ZcashRegtest).extend_blocks(2);
+    let tip_block = chain_fixture
+        .block_at(BlockHeight::new(2))
+        .ok_or_else(|| eyre!("fixture tip block missing"))?;
+    let (_store_fixture, wallet_addr, wallet_handle) =
+        spawn_wallet_query_server(&chain_fixture).await?;
+    let seeded_materialized_view_store =
+        seeded_block_summary_materialized_view_store(&chain_fixture)?;
+    let (mut client, explorer_handle) =
+        spawn_explorer_query_server(seeded_materialized_view_store.secondary_store, wallet_addr)
+            .await?;
+
+    let overview = client
+        .overview_snapshot(OverviewSnapshotRequest::default())
+        .await?
+        .into_inner();
+    let visible_tip = freshness_visible_tip(
+        overview
+            .freshness
+            .as_ref()
+            .ok_or_else(|| eyre!("overview response missing freshness"))?,
+    )?;
+
+    assert_eq!(visible_tip.height, 2);
+    assert_eq!(overview.recent_blocks.len(), 1);
+    assert_eq!(overview.recent_blocks[0].block_height, 1);
+    assert!(overview.recent_blocks[0].is_canonical);
+    assert_eq!(overview.recent_blocks[0].confirmations, 2);
+    assert_eq!(
+        overview.tip_block_time_unix_seconds,
+        i64::from(tip_block.block_time_seconds)
+    );
+    assert_ne!(
+        overview.tip_block_time_unix_seconds,
+        overview.recent_blocks[0].block_time_unix_seconds
+    );
+
+    explorer_handle.abort();
+    let _ = explorer_handle.await;
+    wallet_handle.abort();
+    let _ = wallet_handle.await;
+    Ok(())
+}
+
 /// The upstream-observation probe surfaces the cached `UpstreamHealthSnapshot`
 /// on every `ExplorerFreshness` once the probe has fired.
 ///

@@ -276,7 +276,9 @@ async fn execute_wallet(
             replica_lag_threshold_chain_epochs: lightwalletd_config
                 .storage
                 .secondary_replica_lag_threshold_chain_epochs,
-            epoch_pin_retention: zinder_query::EpochPinRetention::default(),
+            // No lightwalletd response exposes an epoch, so only a running
+            // request reads by one again.
+            epoch_pin_retention: zinder_query::EpochPinRetention::default().request_scoped(),
             serving_pair_staleness_ceiling: lightwalletd_config
                 .storage
                 .serving_pair_staleness_ceiling,
@@ -477,12 +479,18 @@ async fn execute_light_wallet(
     })?;
     let source = ZebraJsonRpcSource::from_node_target(target)
         .map_err(|error| LightwalletdConfigError::Source(Box::new(error)))?;
-    let ingest = AdmittedIngestControl::connect(
-        &lightwalletd_config.ingest_control_addr,
-        lightwalletd_config.ingest_control_bearer_token.as_ref(),
-        lightwalletd_config.network,
-    )
-    .await?;
+    // The first generation can wait for the canonical writer without a
+    // deadline, so startup stops on a terminating signal too.
+    let _signal_handle = handle_signals.then(|| runtime.request_shutdown_on_terminating_signal());
+    let startup_cancel = runtime.shutdown_requested();
+    let ingest = tokio::select! {
+        outcome = AdmittedIngestControl::connect(
+            &lightwalletd_config.ingest_control_addr,
+            lightwalletd_config.ingest_control_bearer_token.as_ref(),
+            lightwalletd_config.network,
+        ) => outcome?,
+        () = startup_cancel.cancelled() => return Ok(()),
+    };
     let poll_interval = target.health.as_ref().map_or_else(
         || std::time::Duration::from_millis(DEFAULT_NODE_HEALTH_POLL_INTERVAL_MS),
         |health| health.poll_interval,
@@ -491,7 +499,7 @@ async fn execute_light_wallet(
         light_wallet_serving::LightWalletServingReadiness::new(readiness.clone());
     let start_api_phase = StartupPhase::StartApi.start();
     let open_storage_phase = StartupPhase::OpenStorage.start();
-    let (publisher, slot) = light_wallet_serving::LightWalletPublisher::bootstrap(
+    let bootstrap = Box::pin(light_wallet_serving::LightWalletPublisher::bootstrap(
         light_wallet_serving::LightWalletServingConfig {
             canonical_primary_path: lightwalletd_config.storage.path.clone(),
             canonical_secondary_root: lightwalletd_config.storage.secondary_path.clone(),
@@ -508,11 +516,17 @@ async fn execute_light_wallet(
                 .secondary_replica_lag_threshold_chain_epochs,
         },
         serving_readiness.clone(),
-        &lightwalletd_config.ingest_control_addr,
-        lightwalletd_config.ingest_control_bearer_token.as_ref(),
-    )
+        zinder_runtime::CanonicalWriterStatusClient::from_channel(ingest.channel()),
+        &startup_cancel,
+    ))
     .await
     .map_err(LightwalletdConfigError::LightWalletServing)?;
+    // Bootstrap closes any candidate it opened before it reports shutdown.
+    let Some((publisher, slot)) = bootstrap else {
+        open_storage_phase.complete();
+        start_api_phase.complete();
+        return Ok(());
+    };
     let visible_height = Some(slot.capture().event_fence().visible_tip().height.value());
     open_storage_phase.complete();
     let (incoming, listen_addr) = listener::bind(lightwalletd_config.listen_addr)?;
@@ -528,7 +542,6 @@ async fn execute_light_wallet(
         Arc::from([]),
     )
     .await?;
-    let _signal_handle = handle_signals.then(|| runtime.request_shutdown_on_terminating_signal());
     let forwarded_reads = ForwardedReadLimit::new(lightwalletd_config.forwarded_reads);
     let adapter = LightwalletdGrpcAdapter::for_light_wallet(
         slot,
