@@ -662,6 +662,9 @@ fn scrub_shared_infrastructure_sections(
 }
 
 fn scrub_storage_subfields(role: ServiceRole, role_cfg: &mut ZinderConfig) {
+    if role != ServiceRole::Ingest {
+        role_cfg.storage.postgres.writer_id = None;
+    }
     match role {
         ServiceRole::Ingest => {
             role_cfg.storage.secondary_path = None;

@@ -189,36 +189,75 @@ pub(crate) struct PostgresRunParams<'a> {
 }
 
 pub(crate) async fn run_postgres_ingest(
-    params: PostgresRunParams<'_>,
+    mut params: PostgresRunParams<'_>,
 ) -> (Result<(), CanonicalWriterError>, Option<JoinHandle<()>>) {
     let pg_writer_cfg = match resolve_postgres_writer_config(params.command_config) {
         Ok(cfg) => cfg,
         Err(error) => return (Err(error), None),
     };
-    let admission = admit_or_construct_postgres_writer(
-        params.nodes,
-        &params.activations,
-        &params.writer_config,
-        pg_writer_cfg,
-        (params.readiness, params.cancel),
-    )
-    .await;
-    let mut writer = match admission {
-        Ok(writer) => writer,
-        Err(CanonicalWriterError::Cancelled) => return (Ok(()), None),
-        Err(error) => return (Err(error), None),
-    };
-    let mut params = params;
-    let monitor_handle = params.endpoint_monitor.take().map(|monitor| {
-        spawn_node_endpoint_monitor(
-            monitor,
-            Arc::new(writer.activation_schedule().activations().clone()),
-            params.cancel.clone(),
+    let mut monitor_handle = None;
+    let outcome = loop {
+        let admission = admit_or_construct_postgres_writer(
+            params.nodes,
+            &params.activations,
+            &params.writer_config,
+            pg_writer_cfg.clone(),
+            (params.readiness, params.cancel),
         )
-    });
-    let outcome = Box::pin(run_postgres_live_loop(&mut writer, params)).await;
-    release_postgres_writer(writer).await;
+        .await;
+        let error = match admission {
+            Ok(mut writer) => {
+                if let Some(monitor) = params.endpoint_monitor.take() {
+                    monitor_handle = Some(spawn_node_endpoint_monitor(
+                        monitor,
+                        Arc::new(writer.activation_schedule().activations().clone()),
+                        params.cancel.clone(),
+                    ));
+                }
+                // A disconnected commit may already be durable. Reopen from the
+                // published epoch before following again, without yielding the slot.
+                match Box::pin(run_postgres_live_loop(&mut writer, &params)).await {
+                    Err(error) if connection_failed(&error) => error,
+                    outcome => {
+                        release_postgres_writer(writer).await;
+                        break outcome;
+                    }
+                }
+            }
+            Err(CanonicalWriterError::Cancelled) => break Ok(()),
+            Err(error) if connection_failed(&error) => error,
+            Err(error) => break Err(error),
+        };
+        if params
+            .cancel
+            .run_until_cancelled(wait_for_postgres(&error, params.readiness))
+            .await
+            .is_none()
+        {
+            break Ok(());
+        }
+    };
     (outcome, monitor_handle)
+}
+
+pub(crate) fn connection_failed(error: &CanonicalWriterError) -> bool {
+    matches!(error,
+        CanonicalWriterError::PostgresStore(source)
+        | CanonicalWriterError::Follow(CanonicalFollowError::PostgresStore(source))
+        if source.is_connection_failure())
+}
+
+pub(crate) async fn wait_for_postgres(error: &CanonicalWriterError, readiness: &ComposedReadiness) {
+    readiness.publish_admission(ReadinessState::not_ready(
+        zinder_runtime::ReadinessCause::StorageUnavailable,
+    ));
+    tracing::warn!(
+        target: "zinder::ingest",
+        event = "postgres_writer_reconnecting",
+        %error,
+        "PostgreSQL connection lost, retrying in one second"
+    );
+    tokio::time::sleep(Duration::from_secs(1)).await;
 }
 
 async fn release_postgres_writer(writer: PostgresCanonicalWriter) {
@@ -246,21 +285,28 @@ fn resolve_postgres_writer_config(
         })?;
     let blob_store = build_writable_segment_blob_store(seg_settings)?;
     let pool_cfg = build_postgres_pool_config(pg_settings);
+    let owner_id = match &command_config.storage_postgres.writer_id {
+        Some(id) => id.clone(),
+        None => random_writer_id()?,
+    };
+    Ok(PostgresWriterConfig::new(pool_cfg, blob_store, owner_id))
+}
+
+fn random_writer_id() -> Result<String, PostgresStoreError> {
     let mut random_suffix = [0_u8; 16];
     getrandom::fill(&mut random_suffix).map_err(|source| PostgresStoreError::Config {
         reason: format!("failed to generate postgres writer owner_id: {source}"),
     })?;
-    let owner_id = format!(
+    Ok(format!(
         "zinder-ingest-{}-{}",
         std::process::id(),
         hex::encode(random_suffix)
-    );
-    Ok(PostgresWriterConfig::new(pool_cfg, blob_store, owner_id))
+    ))
 }
 
 async fn run_postgres_live_loop(
     writer: &mut PostgresCanonicalWriter,
-    params: PostgresRunParams<'_>,
+    params: &PostgresRunParams<'_>,
 ) -> Result<(), CanonicalWriterError> {
     let mempool_writer = writer.open_mempool_writer().await?;
     let commit_fence = params
@@ -289,8 +335,8 @@ async fn run_postgres_live_loop(
         epoch_rx.clone(),
         mempool_cancel.clone(),
     )));
-    let verification = spawn_tree_state_verification(writer, &params);
-    let mut follow_cfg = params.writer_config.follow;
+    let verification = spawn_tree_state_verification(writer, params);
+    let mut follow_cfg = params.writer_config.follow.clone();
     follow_cfg.mempool_ready_gate = Some(mempool_ready_gate);
     let fees = refresh_postgres_standard_fees(
         fee_publisher,
@@ -316,14 +362,14 @@ async fn run_postgres_live_loop(
         } } => {
             mempool_cancel.cancel();
             let _ = mempool_handle.await;
-            outcome
+            Ok(outcome)
         }
         mempool_exit = &mut mempool_handle => {
-            finish_early_mempool_exit(mempool_exit, params.cancel)?
+            finish_early_mempool_exit(mempool_exit, params.cancel)
         }
     };
     stop_tree_state_verification(verification).await;
-    match follow_outcome {
+    match follow_outcome? {
         Ok(()) | Err(CanonicalFollowError::Cancelled) => Ok(()),
         Err(error) => Err(CanonicalWriterError::from(error)),
     }
@@ -1969,6 +2015,12 @@ pub(crate) async fn run_postgres_mempool_worker(
     Ok(())
 }
 
+// A fresh source snapshot alone cannot recover a lost database connection.
+// Let the canonical writer reopen both leases and read back any unacknowledged commit.
+fn stop_mempool_worker(error: &PostgresStoreError) -> bool {
+    error.is_fatal_for_writer() || error.is_connection_failure()
+}
+
 /// Awaits `wait` while renewing the mempool lease on each `heartbeat` tick.
 ///
 /// The worker waits here between source generations, when the node may be
@@ -1989,7 +2041,7 @@ async fn renew_mempool_lease_while<T>(
             _ = heartbeat.tick() => {
                 if let Err(error) = mempool_writer.refresh_heartbeat().await {
                     tracing::warn!(target: "zinder::ingest", event = "postgres_mempool_heartbeat_failed", %error, "mempool heartbeat failed");
-                    if error.is_fatal_for_writer() {
+                    if stop_mempool_worker(&error) {
                         return Err(error);
                     }
                 }
@@ -2104,7 +2156,7 @@ async fn drive_postgres_mempool_generation(
                 if let Err(error) = mempool_writer.refresh_heartbeat().await {
                     tracing::warn!(target: "zinder::ingest", event = "postgres_mempool_heartbeat_failed", %error, "mempool heartbeat failed");
                     ready_signal.withdraw_certification();
-                    if error.is_fatal_for_writer() {
+                    if stop_mempool_worker(&error) {
                         return Err(error);
                     }
                     return Ok(MempoolGenerationEnd::Reconnect);
@@ -2248,7 +2300,7 @@ async fn complete_postgres_mempool_snapshot(
     {
         tracing::warn!(target: "zinder::ingest", event = "postgres_mempool_snapshot_failed", %error, "mempool snapshot persist failed");
         ready_signal.withdraw_certification();
-        if error.is_fatal_for_writer() {
+        if stop_mempool_worker(&error) {
             return Err(error);
         }
         return Ok(Some(MempoolGenerationEnd::Reconnect));
@@ -2300,7 +2352,7 @@ async fn apply_pg_mempool_delta(
     {
         tracing::warn!(target: "zinder::ingest", event = "postgres_mempool_delta_failed", %error, "mempool delta persist failed");
         ready_signal.withdraw_certification();
-        if error.is_fatal_for_writer() {
+        if stop_mempool_worker(&error) {
             return Err(error);
         }
         return Ok(Some(MempoolGenerationEnd::Reconnect));

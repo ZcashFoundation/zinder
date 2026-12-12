@@ -1,6 +1,7 @@
 //! Typed errors and URL credential redaction for `zinder-postgres`.
 
 use thiserror::Error;
+use tokio_postgres::error::SqlState;
 use url::Url;
 use zinder_core::{BlockHeight, ShieldedProtocol};
 use zinder_segment_store::SegmentBlobError;
@@ -296,8 +297,29 @@ impl PostgresStoreError {
     }
 
     pub(crate) fn sql(operation: &'static str, error: &tokio_postgres::Error) -> Self {
+        if error.is_closed()
+            || std::error::Error::source(error)
+                .and_then(<dyn std::error::Error>::downcast_ref::<std::io::Error>)
+                .is_some_and(|source| {
+                    matches!(
+                        source.kind(),
+                        std::io::ErrorKind::ConnectionReset
+                            | std::io::ErrorKind::ConnectionAborted
+                            | std::io::ErrorKind::ConnectionRefused
+                            | std::io::ErrorKind::BrokenPipe
+                            | std::io::ErrorKind::UnexpectedEof
+                            | std::io::ErrorKind::TimedOut
+                            | std::io::ErrorKind::NotConnected
+                    )
+                })
+        {
+            return Self::Connect {
+                operation,
+                detail: error.to_string(),
+            };
+        }
         if let Some(db_error) = error.as_db_error()
-            && db_error.code() == &tokio_postgres::error::SqlState::T_R_SERIALIZATION_FAILURE
+            && db_error.code() == &SqlState::T_R_SERIALIZATION_FAILURE
         {
             let mut detail = db_error.message().to_owned();
             if let Some(context) = db_error.detail() {
@@ -312,6 +334,29 @@ impl PostgresStoreError {
             code,
             detail: error.to_string(),
         }
+    }
+
+    /// Whether a new connection can recover a disconnected writer. SQL errors
+    /// unrelated to connection loss, including authentication refusals, fail closed.
+    #[must_use]
+    pub fn is_connection_failure(&self) -> bool {
+        let Self::Sql {
+            code: Some(code), ..
+        } = self
+        else {
+            return matches!(self, Self::Connect { .. });
+        };
+        matches!(
+            SqlState::from_code(code),
+            SqlState::CONNECTION_EXCEPTION
+                | SqlState::CONNECTION_DOES_NOT_EXIST
+                | SqlState::CONNECTION_FAILURE
+                | SqlState::SQLCLIENT_UNABLE_TO_ESTABLISH_SQLCONNECTION
+                | SqlState::TRANSACTION_RESOLUTION_UNKNOWN
+                | SqlState::ADMIN_SHUTDOWN
+                | SqlState::CRASH_SHUTDOWN
+                | SqlState::CANNOT_CONNECT_NOW
+        )
     }
 
     /// Returns whether this error is non-recoverable for a stateless reader runtime.
@@ -337,5 +382,31 @@ impl PostgresStoreError {
                 | Self::WriterFenceLost { .. }
                 | Self::ArtifactCorrupt { .. }
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn writer_reconnects_only_for_connection_failures() {
+        let sql = |code: &str| PostgresStoreError::Sql {
+            operation: "opening writer",
+            code: Some(code.to_owned()),
+            detail: String::new(),
+        };
+        assert!(sql("08006").is_connection_failure());
+        assert!(sql("57P03").is_connection_failure());
+        assert!(!sql("28P01").is_connection_failure());
+        assert!(!sql("42P01").is_connection_failure());
+        assert!(!sql("57014").is_connection_failure());
+        assert!(
+            !PostgresStoreError::WriterFenceLost {
+                expected_term: 1,
+                reason: "preempted".to_owned(),
+            }
+            .is_connection_failure()
+        );
     }
 }

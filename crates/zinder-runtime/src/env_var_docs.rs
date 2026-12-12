@@ -2269,6 +2269,16 @@ const POSTGRES_AND_SEGMENT_STORE_DOCS: &[EnvVarDoc] = &[
                       and rejected in `--readers-only` mode.",
     },
     EnvVarDoc {
+        name: "ZINDER_STORAGE__POSTGRES__WRITER_ID",
+        toml_path: "storage.postgres.writer_id",
+        used_by: &["zinder-ingest"],
+        requirement: Requirement::Optional,
+        sensitive: false,
+        description: "Stable slot name for one writer across restarts. A new process with the same \
+                      name takes over immediately. Omit for a random ID per process. Use a nonempty \
+                      name without control characters or surrounding whitespace.",
+    },
+    EnvVarDoc {
         name: "ZINDER_STORAGE__POSTGRES__SCHEMA",
         toml_path: "storage.postgres.schema",
         used_by: &[

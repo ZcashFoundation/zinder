@@ -1417,6 +1417,43 @@ mod tests {
     }
 
     #[test]
+    fn postgres_writer_id_round_trips_and_rejects_ambiguous_names() -> eyre::Result<()> {
+        let load = |id: &str| {
+            let env = postgres_ingest_env().into_iter().chain([
+                (
+                    "ZINDER_DEPLOYMENT__PROFILE".to_owned(),
+                    "light-wallet".to_owned(),
+                ),
+                (
+                    "ZINDER_STORAGE__POSTGRES__WRITER_ID".to_owned(),
+                    id.to_owned(),
+                ),
+            ]);
+            load_ingest_config_with_env(None, IngestConfigOverrides::default(), env)
+        };
+        let config = load("index-0")?;
+        assert_eq!(
+            config.storage_postgres.writer_id.as_deref(),
+            Some("index-0")
+        );
+        let rendered = redacted_ingest_config_toml(&config)?;
+        let parsed: toml::Value = toml::from_str(&rendered)?;
+        assert_eq!(
+            parsed["storage"]["postgres"]["writer_id"].as_str(),
+            Some("index-0")
+        );
+        let from_file: ZinderConfig = toml::from_str("[storage.postgres]\nwriter_id = 'index-0'")?;
+        assert_eq!(
+            from_file.storage.postgres.writer_id,
+            config.storage_postgres.writer_id
+        );
+        for invalid in ["", " ", " index-0", "index-0 ", "a\nb"] {
+            assert!(load(invalid).is_err(), "{invalid:?}");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn postgres_checkpoint_selection_is_scoped_to_the_light_wallet_preset()
     -> Result<(), Box<dyn std::error::Error>> {
         for (key, configured, expected) in [

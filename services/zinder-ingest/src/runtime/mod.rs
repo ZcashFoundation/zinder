@@ -352,13 +352,19 @@ async fn execute_ingest(
     let (nodes, node_switch) = connect_node_set(&command_config.runtime_config)?;
     connect_node_phase.complete();
     let check_schema_phase = StartupPhase::CheckSchema.start();
-    let (network_upgrade_activations, node_failover) = admit_node_endpoints(
-        &command_config,
-        nodes.clone(),
-        node_switch,
-        &writer_readiness,
-    )
-    .await?;
+    let Some(admission) = termination
+        .run_until_cancelled(admit_node_endpoints(
+            &command_config,
+            nodes.clone(),
+            node_switch,
+            &writer_readiness,
+        ))
+        .await
+    else {
+        shutdown_ops_endpoint(ops_handle).await?;
+        return Ok(());
+    };
+    let (network_upgrade_activations, node_failover) = admission?;
     check_schema_phase.complete();
     let (node_failover, node_endpoint_monitor) = node_failover.unzip();
 
@@ -1282,7 +1288,16 @@ async fn admit_node_endpoints(
     readiness: &ComposedReadiness,
 ) -> Result<(Arc<NetworkUpgradeActivations>, AdmittedNodeFailover), IngestConfigError> {
     let node = &command_config.runtime_config.node;
-    let store = read_node_admission_store_summary(&command_config.runtime_config).await?;
+    let store = loop {
+        match read_node_admission_store_summary(&command_config.runtime_config).await {
+            Err(IngestConfigError::CanonicalWriter(error))
+                if crate::writer::postgres_writer::connection_failed(&error) =>
+            {
+                crate::writer::postgres_writer::wait_for_postgres(&error, readiness).await;
+            }
+            outcome => break outcome?,
+        }
+    };
     if !nodes.has_fallbacks() {
         ensure_node_capabilities(
             &nodes,

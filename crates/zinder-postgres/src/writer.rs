@@ -1,6 +1,9 @@
 //! Fenced PostgreSQL canonical builder (`PostgresCanonicalBuilder`) and live writer (`PostgresCanonicalWriter`).
 
-use std::time::{Duration, Instant};
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use tokio_postgres::Transaction;
 use tokio_postgres::types::Type;
@@ -82,8 +85,9 @@ pub struct PostgresWriterConfig {
     pub pool: PostgresPoolConfig,
     /// Shared immutable blob store (`S3`/`R2` or `Fs`) receiving settled `.zseg` blobs.
     pub blob_store: std::sync::Arc<dyn SegmentBlobStore>,
-    /// Unique identifier for this writer instance stored in `canonical_writer_fence`.
-    pub owner_id: String,
+    /// Writer slot stored in `canonical_writer_fence`.
+    owner_id: String,
+    instance_id: Arc<tokio::sync::Mutex<Option<String>>>,
     /// Lease duration renewed with `clock_timestamp()` on every transaction.
     pub lease_ttl: Duration,
     /// Target number of blocks per settled segment bundle.
@@ -93,7 +97,10 @@ pub struct PostgresWriterConfig {
 }
 
 impl PostgresWriterConfig {
-    /// Constructs default writer config for `pool`, `blob_store`, and `owner_id`.
+    /// Starts a writer instance for the slot named by `owner_id`.
+    ///
+    /// A new instance can reclaim the slot immediately. Clones reconnect only
+    /// while the same instance still owns the slot, even after lease expiry.
     #[must_use]
     pub fn new(
         pool: PostgresPoolConfig,
@@ -104,10 +111,19 @@ impl PostgresWriterConfig {
             pool,
             blob_store,
             owner_id: owner_id.into(),
+            instance_id: Arc::default(),
             lease_ttl: DEFAULT_LEASE_TTL,
             segment_blocks: DEFAULT_SETTLED_SEGMENT_BLOCKS,
             max_segment_bytes: DEFAULT_MAX_SETTLED_SEGMENT_BYTES,
         }
+    }
+
+    async fn acquire(&self) -> Result<(PostgresClientPool, u64), PostgresStoreError> {
+        let pool = PostgresClientPool::new_async(self.pool.clone()).await?;
+        ensure_schema_initialized(&pool).await?;
+        let term =
+            acquire_writer_fence(&pool, &self.owner_id, self.lease_ttl, &self.instance_id).await?;
+        Ok((pool, term))
     }
 }
 
@@ -276,9 +292,7 @@ impl PostgresCanonicalBuilder {
         build_plan: CanonicalStoreBuildPlan,
         cursor_auth_key: [u8; 32],
     ) -> Result<Self, PostgresStoreError> {
-        let pool = PostgresClientPool::new_async(config.pool).await?;
-        ensure_schema_initialized(&pool).await?;
-        let lease_term = acquire_writer_fence(&pool, &config.owner_id, config.lease_ttl).await?;
+        let (pool, lease_term) = config.acquire().await?;
         let reset = reset_for_fresh_construction(
             &pool,
             &FreshConstructionInit {
@@ -1005,9 +1019,7 @@ impl PostgresCanonicalWriter {
         expected_reorg_policy: CanonicalReorgPolicy,
         observed_activations: &NetworkUpgradeActivations,
     ) -> Result<Self, PostgresStoreError> {
-        let pool = PostgresClientPool::new_async(config.pool).await?;
-        ensure_schema_initialized(&pool).await?;
-        let lease_term = acquire_writer_fence(&pool, &config.owner_id, config.lease_ttl).await?;
+        let (pool, lease_term) = config.acquire().await?;
         let outcome = async {
             let mut writer = load_ready_writer(ReadyWriterOpenParams {
                 pool: pool.clone(),
@@ -2382,35 +2394,72 @@ async fn acquire_writer_fence(
     pool: &PostgresClientPool,
     owner_id: &str,
     lease_ttl: Duration,
+    instance_id: &tokio::sync::Mutex<Option<String>>,
 ) -> Result<u64, PostgresStoreError> {
     let schema = validate_schema_name(pool.schema_name())?.to_owned();
-    let owner_owned = owner_id.to_owned();
+    let owner = owner_id.to_owned();
     let ttl_secs = lease_ttl.as_secs_f64().max(1.0);
-    pool.with_write_transaction("acquiring canonical_writer_fence lease", move |txn| Box::pin(async move {
-        let sql = format!(
-            "INSERT INTO {schema}.canonical_writer_fence (id, owner_id, lease_term, lease_expires_at, fenced_at) \
-             VALUES (1, $1, 1, clock_timestamp() + make_interval(secs => $2), clock_timestamp()) \
-             ON CONFLICT (id) DO UPDATE SET \
-                 lease_term = {schema}.canonical_writer_fence.lease_term + 1, \
-                 owner_id = EXCLUDED.owner_id, \
-                 lease_expires_at = clock_timestamp() + make_interval(secs => $2), \
-                 fenced_at = clock_timestamp() \
-             WHERE {schema}.canonical_writer_fence.owner_id = EXCLUDED.owner_id \
-                OR {schema}.canonical_writer_fence.lease_expires_at < clock_timestamp() \
-             RETURNING lease_term"
-        );
-        let row = txn
-            .query_typed_opt(&sql, &[(&owner_owned, Type::TEXT), (&ttl_secs, Type::FLOAT8)])
-            .await
-            .map_err(|err| PostgresStoreError::sql("acquiring writer fence", &err))?
-            .ok_or_else(|| PostgresStoreError::WriterFenceLost {
-                expected_term: 0,
-                reason: "canonical writer fence is currently held by another owner".to_owned(),
-            })?;
-        let term = i64_to_u64(row.get(0), ArtifactFamily::BlockHeader, "lease_term")?;
-        Ok((txn, term))
-    }))
-    .await
+    // A reconnect must never take the slot back from a newer process, even
+    // when an earlier reconnect committed but its acknowledgement was lost.
+    let mut instance = instance_id.lock().await;
+    let previous = instance.clone();
+    let (term, acquired) = pool
+        .with_write_transaction("acquiring canonical_writer_fence lease", move |txn| {
+            Box::pin(async move {
+                let row = if let Some(id) = &previous {
+                    txn.query_typed_opt(
+                        &format!(
+                            "UPDATE {schema}.canonical_writer_fence
+                             SET lease_term = lease_term + 1,
+                                 lease_expires_at = clock_timestamp() + make_interval(secs => $2),
+                                 fenced_at = clock_timestamp()
+                             WHERE id = 1 AND owner_id = $1 AND instance_id = $3::text::uuid
+                             RETURNING lease_term, instance_id::text"
+                        ),
+                        &[
+                            (&owner, Type::TEXT),
+                            (&ttl_secs, Type::FLOAT8),
+                            (id, Type::TEXT),
+                        ],
+                    )
+                    .await
+                } else {
+                    txn.query_typed_opt(
+                        &format!(
+                            "INSERT INTO {schema}.canonical_writer_fence AS fence
+                                 (id, owner_id, lease_term, lease_expires_at)
+                             VALUES (1, $1, 1, clock_timestamp() + make_interval(secs => $2))
+                             ON CONFLICT (id) DO UPDATE SET
+                                 lease_term = fence.lease_term + 1,
+                                 owner_id = EXCLUDED.owner_id, instance_id = EXCLUDED.instance_id,
+                                 lease_expires_at = clock_timestamp() + make_interval(secs => $2),
+                                 fenced_at = clock_timestamp()
+                             WHERE fence.owner_id = EXCLUDED.owner_id
+                                OR fence.lease_expires_at < clock_timestamp()
+                             RETURNING lease_term, instance_id::text"
+                        ),
+                        &[(&owner, Type::TEXT), (&ttl_secs, Type::FLOAT8)],
+                    )
+                    .await
+                }
+                .map_err(|err| PostgresStoreError::sql("acquiring writer fence", &err))?
+                .ok_or_else(|| PostgresStoreError::WriterFenceLost {
+                    expected_term: 0,
+                    reason: if previous.is_some() {
+                        "another writer instance took over during recovery"
+                    } else {
+                        "canonical writer fence is currently held by another owner"
+                    }
+                    .to_owned(),
+                })?;
+                let term = i64_to_u64(row.get(0), ArtifactFamily::BlockHeader, "lease_term")?;
+                Ok((txn, (term, row.get::<_, String>(1))))
+            })
+        })
+        .await?;
+    *instance = Some(acquired);
+    drop(instance);
+    Ok(term)
 }
 
 pub(crate) async fn verify_and_renew_fence_txn(
@@ -3657,7 +3706,13 @@ mod tests {
             let (client, connection) = tokio_postgres::connect(&url, tokio_postgres::NoTls).await?;
             let driver = tokio::spawn(connection);
             ensure_schema_initialized(&pool).await?;
-            let term = acquire_writer_fence(&pool, "pruner", Duration::from_secs(30)).await?;
+            let term = acquire_writer_fence(
+                &pool,
+                "pruner",
+                Duration::from_secs(30),
+                &tokio::sync::Mutex::default(),
+            )
+            .await?;
             client
                 .batch_execute(&format!(
                     "INSERT INTO {schema}.live_tail_block
