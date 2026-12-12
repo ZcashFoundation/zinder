@@ -1297,6 +1297,89 @@ fn strip_verity_by_replace(path: &Path, flip_last_byte: bool) -> TestResult {
     Ok(())
 }
 
+/// A kernel-verified read skips the first-read payload digest only for a file
+/// an admission vouched for, and admission refuses a pinned file whose
+/// payload disagrees with its own index.
+#[cfg(target_os = "linux")]
+#[test]
+fn kernel_verified_reads_skip_the_payload_digest_only_for_vouched_files() -> TestResult {
+    use std::io::Write as _;
+
+    use super::verification_record::FileStamp;
+
+    let dir = TempDir::new()?;
+    let modules = SettledSegmentModules {
+        supplement: false,
+        raw_bodies: false,
+    };
+    let mut entry = seal_test_stride(dir.path(), 1..=4, 4, modules, None)?;
+    let path = SettledSegmentFilePaths::for_entry(dir.path(), &entry)?.shielded;
+    let mut bytes = fs::read(&path)?;
+    // Height 2's Sapling ciphertext: an interior row that boundary checks do
+    // not read, in bytes that wire validation does not interpret.
+    let ciphertext = [5_u8; 52];
+    let at = bytes
+        .windows(ciphertext.len())
+        .position(|window| window == ciphertext)
+        .ok_or("missing height 2 ciphertext")?;
+    bytes[at + 10] ^= 0xff;
+    let trailer_at = bytes.len() - 32;
+    let trailer: [u8; 32] = Sha256::digest(&bytes[..trailer_at]).into();
+    bytes[trailer_at..].copy_from_slice(&trailer);
+    let mut index_digest = Sha256::new();
+    index_digest.update(&bytes[..128]);
+    index_digest.update(&bytes[trailer_at - 4 * 80..]);
+    let mut verity = fs_verity::new_dyn(fs_verity::InnerHashAlgorithm::Sha256);
+    verity.write_all(&bytes)?;
+    let pin: [u8; 32] = verity.finalize().as_ref().try_into()?;
+    entry.shielded_identity.sha256 = trailer;
+    entry.shielded_identity.index_sha256 = index_digest.finalize().into();
+    entry.shielded_identity.fs_verity_sha256 = Some(pin);
+    let replaced = path.with_extension("replaced");
+    fs::write(&replaced, &bytes)?;
+    fs::rename(&replaced, &path)?;
+    let height_2 = BlockHeightRange::inclusive(BlockHeight::new(2), BlockHeight::new(2));
+
+    let portable = SettledSegmentReaderCache::new(dir.path(), 4, false)?;
+    assert!(matches!(
+        portable
+            .get_or_open_shielded(&entry)?
+            .read_default_range(height_2, HeightOrder::Ascending),
+        Err(SettledShieldedSegmentError::PayloadIntegrity(_))
+    ));
+
+    let file = fs::File::open(&path)?;
+    let _verity = crate::segment_verity::simulated::SimulatedVerity::new(&file, pin)?;
+    let unvouched = SettledSegmentReaderCache::new(dir.path(), 4, false)?;
+    let reader = unvouched.get_or_open_shielded(&entry)?;
+    assert!(reader.kernel_verified());
+    assert!(matches!(
+        reader.read_default_range(height_2, HeightOrder::Ascending),
+        Err(SettledShieldedSegmentError::PayloadIntegrity(_))
+    ));
+
+    let vouched = SettledSegmentReaderCache::new(dir.path(), 4, false)?;
+    let stamp = FileStamp::of(&file).ok_or("the segment file has no stamp")?;
+    vouched.vouch_for_payloads(&entry, stamp);
+    assert_eq!(
+        vouched
+            .get_or_open_shielded(&entry)?
+            .read_default_range(height_2, HeightOrder::Ascending)?
+            .len(),
+        1
+    );
+    let refusal = verify_pinned_segments(dir.path(), &[entry], false)
+        .err()
+        .ok_or("admission accepted a payload its index does not digest")?;
+    assert!(
+        refusal
+            .to_string()
+            .contains("streamed slab frame disagrees with row index"),
+        "{refusal}"
+    );
+    Ok(())
+}
+
 #[test]
 fn reader_cache_enforces_lru_eviction_and_identity_checks() -> TestResult {
     let dir = TempDir::new()?;
