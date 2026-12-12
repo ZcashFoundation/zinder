@@ -20,9 +20,10 @@ use zinder_source::{DEFAULT_NODE_HEALTH_POLL_INTERVAL_MS, ZebraJsonRpcSource};
 
 use self::listener::{QueryListener, serve_listener};
 use crate::{
-    AdmittedIngestControl, ForwardedReadLimit, OrderedBroadcaster, WalletEndpointMetadata,
-    WalletQueryApi, WalletQueryGrpcAdapter, WalletServingPairConfig, WalletServingPairPublisher,
-    WalletServingQuery, WalletServingReadiness, spawn_wallet_ingest_control_readiness_probe,
+    AdmittedIngestControl, ForwardedReadConfigSection, ForwardedReadLimit, OrderedBroadcaster,
+    WalletEndpointMetadata, WalletQueryApi, WalletQueryGrpcAdapter, WalletServingPairConfig,
+    WalletServingPairPublisher, WalletServingQuery, WalletServingReadiness,
+    spawn_wallet_ingest_control_readiness_probe,
 };
 
 pub use config::{
@@ -171,12 +172,11 @@ pub async fn serve_supervised(
     query_config.ops_listen_addr = None;
     let runtime = SupervisedRuntime::new(RuntimeService::Query);
     let shutdown = runtime.shutdown_request();
-    let cancel_token = cancel.clone();
     let cancel_bridge = tokio::spawn(async move {
-        cancel_token.cancelled().await;
+        cancel.cancelled().await;
         shutdown.request();
     });
-    let outcome = serve_query(query_config, runtime, readiness, cancel, Some(listener)).await;
+    let outcome = serve_query(query_config, runtime, readiness, Some(listener)).await;
     cancel_bridge.abort();
     outcome
 }
@@ -199,8 +199,7 @@ async fn run_query(cli: Cli, merged: MergedConfig) -> Result<(), QueryConfigErro
 
     let runtime = SupervisedRuntime::new(RuntimeService::Query);
     let _signal_handle = runtime.request_shutdown_on_terminating_signal();
-    let cancel = runtime.stopping();
-    serve_query(query_config, runtime, Readiness::default(), cancel, None).await
+    serve_query(query_config, runtime, Readiness::default(), None).await
 }
 
 #[allow(
@@ -211,9 +210,9 @@ async fn serve_query(
     query_config: QueryConfig,
     runtime: SupervisedRuntime,
     readiness: Readiness,
-    startup_cancel: CancellationToken,
     listener: Option<TcpListener>,
 ) -> Result<(), QueryConfigError> {
+    let startup_cancel = runtime.shutdown_requested();
     let serving_readiness = WalletServingReadiness::new(readiness.clone());
     let admit_ingest_control_phase = StartupPhase::AdmitIngestControl.start();
     let ingest_control = tokio::select! {
@@ -278,10 +277,11 @@ async fn serve_query(
         .value();
     open_storage_phase.complete();
 
+    let forwarded_reads = ForwardedReadLimit::new(query_config.forwarded_reads);
     let query =
         WalletServingQuery::from_admitted_native_serving_pair(pair_slot, ingest_control.clone())
             .with_node_broadcast(node_broadcast)
-            .with_verified_cold_transactions(ForwardedReadLimit::new(query_config.forwarded_reads))
+            .with_verified_cold_transactions(forwarded_reads.clone())
             .with_tree_state_replay_wait(query_config.tree_state_replay_wait)
             .with_tree_state_replay_waiters_per_slot(
                 query_config.tree_state_replay_waiters_per_slot,
@@ -346,6 +346,11 @@ async fn serve_query(
         &QueryListener::new(&query_config),
         &readiness,
     )?;
+    let (forwarded_read_warnings, _stop_forwarded_read_warnings) = forwarded_reads
+        .spawn_refusal_warnings(
+            ForwardedReadConfigSection::Query,
+            &runtime.serving_drained(),
+        );
 
     tracing::info!(
         target: "zinder::query",
@@ -363,6 +368,7 @@ async fn serve_query(
             SupervisedTasks::new()
                 .with_fallible("serving-pair publisher", publisher_handle)
                 .with("node-readiness probe", node_readiness_handle)
+                .with("forwarded-read refusal warnings", forwarded_read_warnings)
                 .with(
                     "ingest-control readiness probe",
                     ingest_control_readiness_handle,

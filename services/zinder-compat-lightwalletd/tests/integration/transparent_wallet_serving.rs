@@ -4,6 +4,7 @@
 )]
 
 mod post_quantum;
+mod retention;
 
 use std::{
     collections::HashSet,
@@ -1563,6 +1564,14 @@ async fn serve_utxo_writer_status(
     Ok((control, endpoint, task))
 }
 
+fn take_pair(store: &mut WalletServingStoreFixture) -> eyre::Result<Arc<WalletServingReadPair>> {
+    let (canonical, wallet) = store.take_readers()?;
+    Ok(Arc::new(WalletServingReadPair::new(
+        Arc::new(RocksDbCanonicalReader::new(canonical)?),
+        Arc::new(RocksDbWalletReader::new(wallet)),
+    )?))
+}
+
 fn utxo_pair_config(
     writer: &CanonicalWriterFixture,
     directory: &std::path::Path,
@@ -1584,7 +1593,7 @@ fn utxo_pair_config(
         convergence_attempts: NonZeroU8::MIN.saturating_add(3),
         replica_lag_threshold_chain_epochs: 4,
         serving_pair_staleness_ceiling: Duration::from_secs(30),
-        epoch_pin_retention: EpochPinRetention::default(),
+        epoch_pin_retention: EpochPinRetention::default().request_scoped(),
     })
 }
 

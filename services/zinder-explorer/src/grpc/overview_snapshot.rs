@@ -277,6 +277,7 @@ async fn epoch_tip_block_time(
                 selector: Some(block_selector::Selector::Hash(tip_hash.clone())),
             }),
             at_epoch_id: Some(chain_epoch.chain_epoch_id),
+            at_visible_tip: None,
         })),
     )
     .await??

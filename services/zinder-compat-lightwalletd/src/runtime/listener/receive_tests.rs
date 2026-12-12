@@ -39,6 +39,9 @@ const WALLET_ORIGIN: &str = "https://wallet.example";
 const TEXT: &str = "application/grpc-web-text+proto";
 const ENCODINGS: [&str; 2] = ["application/grpc-web+proto", TEXT];
 const DECODE_LIMIT: usize = 2048;
+/// Below [`DECODE_LIMIT`], so a message the decoder accepts can still need a
+/// receive slot.
+const SLOT_FREE_MESSAGE_BYTES: usize = 512;
 const RECEIVE_TIMEOUT: Duration = Duration::from_secs(2);
 
 fn reader() -> Result<WalletServingStoreFixture> {
@@ -60,7 +63,8 @@ fn service(
     let service = CompactTxStreamerServer::new(adapter).max_decoding_message_size(DECODE_LIMIT);
     let guard = RepeatedFieldGuard::new(service, COMPACT_TX_STREAMER_FIELD_LIMITS);
     let receive = GrpcReceiveLimitLayer::new(
-        GrpcReceiveLimits::new(NonZeroUsize::MIN, RECEIVE_TIMEOUT),
+        GrpcReceiveLimits::new(NonZeroUsize::MIN, RECEIVE_TIMEOUT)
+            .with_slot_free_message_bytes(SLOT_FREE_MESSAGE_BYTES),
         ClientAddressSource::Connection,
     );
     let origins: CorsOrigins = toml::Value::String(WALLET_ORIGIN.to_owned()).try_into()?;
@@ -227,10 +231,14 @@ async fn stalled_browser_receives_refuse_excess_calls_until_the_receive_deadline
     let mut reader = reader()?;
     let service = service(&mut reader)?;
     for encoding in ENCODINGS {
+        // A prefix declaring a 1,024-byte message, above the slot-free
+        // allowance, and its first byte. Six bytes are one whole base64 group
+        // pair, so gRPC-Web text decodes them without waiting for more.
+        let declared = [0, 0, 0, 4, 0, b'x'];
         let prefix = if encoding == TEXT {
-            Bytes::from_static(b"A")
+            Bytes::from(STANDARD.encode(declared))
         } else {
-            Bytes::from_static(&[0])
+            Bytes::copy_from_slice(&declared)
         };
         let stream =
             tokio_stream::once(Ok::<_, Status>(Frame::data(prefix))).chain(tokio_stream::pending());
@@ -247,13 +255,15 @@ async fn stalled_browser_receives_refuse_excess_calls_until_the_receive_deadline
                 .is_pending()
         );
 
+        // A message over the slot-free allowance needs the slot the stalled
+        // call holds, so the same client is refused it.
+        let over_allowance = lightwalletd::BlockId {
+            height: 1,
+            hash: vec![0; SLOT_FREE_MESSAGE_BYTES],
+        };
         let response = service
             .clone()
-            .oneshot(message_request(
-                "GetLatestBlock",
-                encoding,
-                &lightwalletd::ChainSpec {},
-            )?)
+            .oneshot(message_request("GetBlock", encoding, &over_allowance)?)
             .await?;
         assert_response_error(response, encoding, Code::Unavailable).await?;
         tokio::time::advance(RECEIVE_TIMEOUT).await;

@@ -3,7 +3,9 @@
 //! Each gRPC message on the wire is a 1-byte compression flag, a 4-byte
 //! big-endian length, and that many bytes. A client stream counts as active
 //! only when a whole message arrives, so a client that drips bytes without
-//! completing a message still goes idle.
+//! completing a message still goes idle. A request takes a receive slot only
+//! once a prefix declares a message that could cost more to decode than the
+//! listener receives without one.
 
 const PREFIX_BYTES: usize = 5;
 
@@ -13,6 +15,8 @@ pub(super) struct MessageBoundaries {
     prefix: [u8; PREFIX_BYTES],
     prefix_received: usize,
     payload_remaining: usize,
+    largest_declared_length: usize,
+    declared_compressed: bool,
 }
 
 impl MessageBoundaries {
@@ -35,13 +39,31 @@ impl MessageBoundaries {
             chunk = rest;
             if self.prefix_received == PREFIX_BYTES {
                 self.prefix_received = 0;
-                let [_, length @ ..] = self.prefix;
+                let [compression, length @ ..] = self.prefix;
                 self.payload_remaining =
                     usize::try_from(u32::from_be_bytes(length)).unwrap_or(usize::MAX);
+                self.declared_compressed |= compression != 0;
+                self.largest_declared_length =
+                    self.largest_declared_length.max(self.payload_remaining);
                 completed = completed.saturating_add(u32::from(self.payload_remaining == 0));
             }
         }
         completed
+    }
+
+    /// The largest message length any complete prefix so far has declared,
+    /// or zero before the first prefix completes.
+    ///
+    /// For a compressed message this is the compressed length, which does
+    /// not bound the decoded size; see [`Self::declared_compressed`].
+    pub(super) const fn largest_declared_length(&self) -> usize {
+        self.largest_declared_length
+    }
+
+    /// Whether any complete prefix so far has declared a compressed message,
+    /// which may expand up to the decoding limit.
+    pub(super) const fn declared_compressed(&self) -> bool {
+        self.declared_compressed
     }
 }
 
@@ -96,6 +118,38 @@ mod tests {
         assert_eq!(boundaries.completed_messages(tail), 2);
         assert_eq!(boundaries.completed_messages(&[0, 0, 0]), 0);
         Ok(())
+    }
+
+    #[test]
+    fn the_declared_length_is_known_only_once_its_prefix_completes() -> Result<()> {
+        let framed = message(&[7; 300])?;
+        let mut boundaries = MessageBoundaries::default();
+        boundaries.completed_messages(&framed[..4]);
+        assert_eq!(boundaries.largest_declared_length(), 0);
+        boundaries.completed_messages(&framed[4..5]);
+        assert_eq!(boundaries.largest_declared_length(), 300);
+        Ok(())
+    }
+
+    #[test]
+    fn the_largest_declared_length_survives_a_smaller_message_after_it() -> Result<()> {
+        let mut stream = message(&[1; 40])?;
+        stream.extend(message(b"x")?);
+        let mut boundaries = MessageBoundaries::default();
+        assert_eq!(boundaries.completed_messages(&stream), 2);
+        assert_eq!(boundaries.largest_declared_length(), 40);
+        Ok(())
+    }
+
+    #[test]
+    fn a_compressed_message_is_flagged_apart_from_its_length() {
+        let mut boundaries = MessageBoundaries::default();
+        boundaries.completed_messages(&[0, 0, 0, 0, 9]);
+        assert!(!boundaries.declared_compressed());
+        boundaries.completed_messages(&[0; 9]);
+        boundaries.completed_messages(&[1, 0, 0, 0, 3]);
+        assert!(boundaries.declared_compressed());
+        assert_eq!(boundaries.largest_declared_length(), 9);
     }
 
     #[test]

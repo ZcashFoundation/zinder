@@ -42,13 +42,17 @@ format_upgrade_class_line() {
       printf '%s\n' \
         '**Upgrade class:** `additive-schema` — Reversible by redeploying the previous release against the same store and schema.'
       ;;
-    projection-layout)
+    store-migration)
       printf '%s\n' \
-        '**Upgrade class:** `projection-layout` — Requires a fresh rebuild of the affected projection; see release entries below for affected projections and rollback steps.'
+        '**Upgrade class:** `store-migration` — Run `zinder migrate`. If the compatibility floor rises past the previous binary, restore the pre-migration generation or backup to roll back.'
       ;;
-    canonical-layout)
+    projection-rebuild)
       printf '%s\n' \
-        '**Upgrade class:** `canonical-layout` — Requires a fresh rebuild of the canonical store and dependent projections; see release entries below for layout changes and rollback steps.'
+        '**Upgrade class:** `projection-rebuild` — Affected projections rebuild from canonical data. See the entries below for any required migrations and rollback steps.'
+      ;;
+    canonical-rebuild)
+      printf '%s\n' \
+        '**Upgrade class:** `canonical-rebuild` — Rebuild the canonical store and dependent projections. Keep the previous stores or a matching backup for rollback.'
       ;;
     *)
       fail "unknown Upgrade class: $upgrade_class"
@@ -99,8 +103,9 @@ unreleased_dir = os.path.join(repository_root, ".changes", "unreleased")
 PRECEDENCE = {
     "compatible": 0,
     "additive-schema": 1,
-    "projection-layout": 2,
-    "canonical-layout": 3,
+    "store-migration": 2,
+    "projection-rebuild": 3,
+    "canonical-rebuild": 4,
 }
 ALLOWED_LIST = ", ".join(PRECEDENCE.keys())
 PROJECTION_NAME_RE = re.compile(
@@ -234,16 +239,16 @@ for filename in expected_files:
         )
         sys.exit(1)
 
-    if upgrade_value == "projection-layout":
+    if upgrade_value == "projection-rebuild":
         if not PROJECTION_NAME_RE.search(body_text):
             print(
-                f"{filename}: projection-layout fragment must name an affected projection (wallet, explorer, or materialized-view) in body",
+                f"{filename}: projection-rebuild fragment must name an affected projection (wallet, explorer, or materialized-view) in body",
                 file=sys.stderr,
             )
             sys.exit(1)
         if not REBUILD_ROLLBACK_RE.search(body_text):
             print(
-                f"{filename}: projection-layout fragment must include rebuild or rollback guidance in body",
+                f"{filename}: projection-rebuild fragment must include rebuild or rollback guidance in body",
                 file=sys.stderr,
             )
             sys.exit(1)
@@ -265,22 +270,31 @@ inspect_release_section() {
   local changelog_path="$1"
   local section_heading="$2"
   local requires_upgrade_class="$3"
+  local stable_version="$4"
   local inspected
 
   if ! inspected="$(
-    python3 - "$changelog_path" "$section_heading" "$requires_upgrade_class" 2>&1 <<'PY'
+    python3 - "$changelog_path" "$section_heading" "$requires_upgrade_class" "$stable_version" 2>&1 <<'PY'
 import re
 import sys
 
-changelog_path, section_heading, requires_flag = sys.argv[1:4]
+changelog_path, section_heading, requires_flag, stable_version = sys.argv[1:5]
 requires_upgrade_class = requires_flag == "true"
 
 CANONICAL_LINES = {
     "compatible": "**Upgrade class:** `compatible` — Reversible by redeploying the previous release against the same store and schema.",
     "additive-schema": "**Upgrade class:** `additive-schema` — Reversible by redeploying the previous release against the same store and schema.",
-    "projection-layout": "**Upgrade class:** `projection-layout` — Requires a fresh rebuild of the affected projection; see release entries below for affected projections and rollback steps.",
-    "canonical-layout": "**Upgrade class:** `canonical-layout` — Requires a fresh rebuild of the canonical store and dependent projections; see release entries below for layout changes and rollback steps.",
+    "store-migration": "**Upgrade class:** `store-migration` — Run `zinder migrate`. If the compatibility floor rises past the previous binary, restore the pre-migration generation or backup to roll back.",
+    "projection-rebuild": "**Upgrade class:** `projection-rebuild` — Affected projections rebuild from canonical data. See the entries below for any required migrations and rollback steps.",
+    "canonical-rebuild": "**Upgrade class:** `canonical-rebuild` — Rebuild the canonical store and dependent projections. Keep the previous stores or a matching backup for rollback.",
 }
+
+# Published release sections keep their original, immutable class statements.
+if (0, 28, 0) <= tuple(map(int, stable_version.split("."))) <= (0, 38, 0):
+    CANONICAL_LINES.update({
+        "projection-layout": "**Upgrade class:** `projection-layout` — Requires a fresh rebuild of the affected projection; see release entries below for affected projections and rollback steps.",
+        "canonical-layout": "**Upgrade class:** `canonical-layout` — Requires a fresh rebuild of the canonical store and dependent projections; see release entries below for layout changes and rollback steps.",
+    })
 UPGRADE_LINE_RE = re.compile(r"^\s*(?:\*\*)?upgrade class(?:\*\*)?\s*:", re.IGNORECASE)
 CANONICAL_SHAPE_RE = re.compile(r"^\*\*Upgrade class:\*\* `([^`]+)` — .+$")
 
@@ -483,7 +497,8 @@ validate_release() {
     inspect_release_section \
       "$repository_root/CHANGELOG.md" \
       "$section_heading" \
-      "$requires_upgrade_class"
+      "$requires_upgrade_class" \
+      "$stable_version"
   )"
 
   if [[ "$release_version" != "$stable_version" ]]; then

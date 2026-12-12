@@ -38,7 +38,7 @@ use std::{
     pin::Pin,
     sync::{
         Arc,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     task::{Context, Poll},
     time::{Duration, Instant},
@@ -46,7 +46,6 @@ use std::{
 
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 use tokio_stream::Stream;
-use tokio_util::sync::CancellationToken;
 use tonic::Status;
 use tracing::Instrument as _;
 use zinder_core::{
@@ -271,6 +270,11 @@ pub(crate) enum BlockRangeStage {
     /// the chunks after the first have this stage, because the first chunk
     /// is part of the response itself.
     Send,
+    /// Waiting for one of the process's 16 encoded range reader permits
+    /// before the chunk is read. Only chunks read as encoded frames take a
+    /// permit, so this stage counts those chunks. A first chunk that finds a
+    /// permit free takes it without waiting and records zero.
+    ReaderWait,
 }
 
 impl BlockRangeStage {
@@ -279,12 +283,18 @@ impl BlockRangeStage {
             Self::Read => "read",
             Self::Convert => "convert",
             Self::Send => "send",
+            Self::ReaderWait => "reader_wait",
         }
+    }
+
+    /// The histogram this stage records in.
+    fn histogram(self) -> metrics::Histogram {
+        metrics::histogram!(STAGE_DURATION_HISTOGRAM, "stage" => self.label())
     }
 
     /// Records that one chunk spent `elapsed` in this stage.
     pub(crate) fn record(self, elapsed: Duration) {
-        metrics::histogram!(STAGE_DURATION_HISTOGRAM, "stage" => self.label()).record(elapsed);
+        self.histogram().record(elapsed);
     }
 
     /// Awaits `stage_work` and records how long it took.
@@ -313,6 +323,9 @@ impl BlockRangeStage {
 #[derive(Clone, Debug)]
 pub(crate) struct BlockRangeStreamLimit {
     encoded_range_reads: Arc<Semaphore>,
+    /// The `reader_wait` stage histogram, bound once so a chunk records its
+    /// wait without a registry lookup.
+    reader_wait: metrics::Histogram,
     slots: Arc<Semaphore>,
     waiters: Arc<AtomicUsize>,
     max_streams: NonZeroU32,
@@ -333,16 +346,28 @@ impl BlockRangeStreamLimit {
         )
     }
 
+    /// Takes a free encoded range reader permit without waiting or yielding,
+    /// and records a zero `reader_wait`.
     pub(crate) fn try_encoded_range_read_permit(&self) -> Option<OwnedSemaphorePermit> {
-        self.encoded_range_reads.clone().try_acquire_owned().ok()
+        let permit = self.encoded_range_reads.clone().try_acquire_owned().ok()?;
+        self.reader_wait.record(Duration::ZERO);
+        Some(permit)
     }
 
+    /// Takes every free encoded range reader permit without recording any.
+    #[cfg(test)]
+    pub(crate) fn hold_free_encoded_range_read_permits(&self) -> Vec<OwnedSemaphorePermit> {
+        std::iter::from_fn(|| self.encoded_range_reads.clone().try_acquire_owned().ok()).collect()
+    }
+
+    /// Waits for an encoded range reader permit and records the wait as the
+    /// `reader_wait` stage.
     pub(crate) async fn encoded_range_read_permit(&self) -> Result<OwnedSemaphorePermit, Status> {
-        self.encoded_range_reads
-            .clone()
-            .acquire_owned()
-            .await
-            .map_err(|_| Status::unavailable("encoded range reader closed"))
+        let started_at = Instant::now();
+        let permit = self.encoded_range_reads.clone().acquire_owned().await;
+        let waited = started_at.elapsed();
+        self.reader_wait.record(waited);
+        permit.map_err(|_| Status::unavailable("encoded range reader closed"))
     }
 
     /// Creates a limit that admits at most `max_streams` streams at once and
@@ -358,6 +383,7 @@ impl BlockRangeStreamLimit {
         register_refusal_counter();
         Self {
             encoded_range_reads: Arc::new(Semaphore::new(ENCODED_RANGE_READERS)),
+            reader_wait: BlockRangeStage::ReaderWait.histogram(),
             slots: Arc::new(Semaphore::new(permits)),
             waiters: Arc::new(AtomicUsize::new(0)),
             max_streams,
@@ -700,11 +726,11 @@ impl BlockRangeStreamSlot {
         Reader: Future<Output = ()> + Send + 'static,
     {
         let (next_chunk, next_chunks) = mpsc::channel(1);
-        let cancel = CancellationToken::new();
+        let cancel = Arc::new(AtomicBool::new(false));
         tokio::spawn(
             reader(BlockRangeSink {
                 next_chunk,
-                cancel: cancel.clone(),
+                cancel: Arc::clone(&cancel),
                 _stream_slot: self.clone(),
             })
             .instrument(tracing::Span::current()),
@@ -736,15 +762,15 @@ impl BlockRangeStreamSlot {
 #[derive(Debug)]
 pub(crate) struct BlockRangeSink<Message> {
     next_chunk: mpsc::Sender<Vec<Message>>,
-    cancel: CancellationToken,
+    cancel: Arc<AtomicBool>,
     _stream_slot: BlockRangeStreamSlot,
 }
 
 impl<Message> BlockRangeSink<Message> {
-    /// Returns a cooperative cancellation token signaled when the client drops
+    /// Returns a cooperative cancellation flag set when the client drops
     /// the response stream.
-    pub(crate) fn cancellation(&self) -> CancellationToken {
-        self.cancel.clone()
+    pub(crate) fn cancellation(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.cancel)
     }
     /// Waits until the response has room for one more chunk and returns
     /// that room.
@@ -843,13 +869,13 @@ struct ChunkedMessages<Message> {
     current: Option<ChunkIter<Message>>,
     /// The chunks the stream's reader hands on, at most one ahead.
     next_chunks: mpsc::Receiver<Vec<Message>>,
-    /// Cooperative cancellation token signaled when this stream drops.
-    cancel: CancellationToken,
+    /// Cooperative cancellation flag set when this stream drops.
+    cancel: Arc<AtomicBool>,
 }
 
 impl<Message> Drop for ChunkedMessages<Message> {
     fn drop(&mut self) {
-        self.cancel.cancel();
+        self.cancel.store(true, Ordering::Release);
     }
 }
 
@@ -2168,7 +2194,7 @@ mod tests {
         let mut chunked_messages = ChunkedMessages {
             current: Some(super::ChunkIter::new(first_messages.clone())),
             next_chunks,
-            cancel: super::CancellationToken::new(),
+            cancel: Arc::default(),
         };
 
         let mut sent = Vec::new();

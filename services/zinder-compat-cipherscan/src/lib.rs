@@ -929,7 +929,7 @@ impl CipherscanRestAdapter {
                 let mut wallet_client = adapter.wallet_client();
                 async move {
                     wallet_client
-                        .visible_tip_block(VisibleTipBlockRequest { at_epoch_id: None })
+                        .visible_tip_block(VisibleTipBlockRequest::default())
                         .await
                         .map(drop)
                 }
@@ -1821,6 +1821,7 @@ impl CipherscanRestAdapter {
                 .transaction(TransactionRequest {
                     transaction_id: entry.transaction_id.clone(),
                     at_epoch_id: Some(read_fence.chain_epoch_id),
+                    at_visible_tip: None,
                 })
                 .await?
                 .into_inner();
@@ -1864,6 +1865,7 @@ impl CipherscanRestAdapter {
             .transaction(TransactionRequest {
                 transaction_id: transaction_id.to_owned(),
                 at_epoch_id: None,
+                at_visible_tip: None,
             })
             .await
         else {
@@ -2221,7 +2223,7 @@ impl CipherscanRestAdapter {
     ) -> Result<(wallet::BlockId, Option<u64>), CipherscanRestError> {
         let visible_tip_block_response = self
             .wallet_client()
-            .visible_tip_block(VisibleTipBlockRequest { at_epoch_id: None })
+            .visible_tip_block(VisibleTipBlockRequest::default())
             .await?
             .into_inner();
         let at_epoch_id = visible_tip_block_response
@@ -2240,7 +2242,7 @@ impl CipherscanRestAdapter {
     ) -> Result<VisibleTipCommitmentTreeSizes, CipherscanRestError> {
         let visible_tip_block_response = self
             .wallet_client()
-            .visible_tip_block(VisibleTipBlockRequest { at_epoch_id: None })
+            .visible_tip_block(VisibleTipBlockRequest::default())
             .await?
             .into_inner();
         let tip = visible_tip_block_response.visible_tip_block.ok_or(
@@ -3010,6 +3012,7 @@ async fn cipherscan_block_detail_json(
                 )),
             }),
             at_epoch_id: Some(chain_epoch_id),
+            at_visible_tip: None,
         })
         .await?
         .into_inner()
@@ -3077,6 +3080,7 @@ impl CipherscanRestAdapter {
             .transaction(TransactionRequest {
                 transaction_id: transaction_id.to_owned(),
                 at_epoch_id: Some(at_epoch_id),
+                at_visible_tip: None,
             })
             .await?
             .into_inner();
@@ -3537,6 +3541,7 @@ async fn raw_transaction(
         .transaction(TransactionRequest {
             transaction_id: transaction_id.clone(),
             at_epoch_id: None,
+            at_visible_tip: None,
         })
         .await?
         .into_inner();
@@ -3609,6 +3614,7 @@ async fn verbose_transaction(
         .transaction(TransactionRequest {
             transaction_id: transaction_id.clone(),
             at_epoch_id: None,
+            at_visible_tip: None,
         })
         .await
     {
@@ -3653,6 +3659,7 @@ async fn raw_transactions_batch(
             .transaction(TransactionRequest {
                 transaction_id: transaction_id.clone(),
                 at_epoch_id: None,
+                at_visible_tip: None,
             })
             .await;
 
@@ -4454,7 +4461,7 @@ async fn fork_monitor(
 ) -> Result<Response, CipherscanRestError> {
     let mut wallet_client = adapter.wallet_client();
     let visible_tip_block = wallet_client
-        .visible_tip_block(VisibleTipBlockRequest { at_epoch_id: None })
+        .visible_tip_block(VisibleTipBlockRequest::default())
         .await?
         .into_inner()
         .visible_tip_block
@@ -4462,7 +4469,7 @@ async fn fork_monitor(
             "visible_tip_block",
         ))?;
     let settled_tip_height = wallet_client
-        .settled_tip_block(SettledTipBlockRequest { at_epoch_id: None })
+        .settled_tip_block(SettledTipBlockRequest::default())
         .await?
         .into_inner()
         .settled_tip_block
@@ -5905,6 +5912,7 @@ async fn fetch_value_pool_stats_anchor(
                 selector: Some(wallet::block_selector::Selector::Height(source_tip.height)),
             }),
             at_epoch_id: Some(at_epoch_id),
+            at_visible_tip: None,
         })
         .await?
         .into_inner()
@@ -7247,6 +7255,7 @@ async fn canonical_block_hash_at_height(
                 selector: Some(wallet::block_selector::Selector::Height(height)),
             }),
             at_epoch_id: None,
+            at_visible_tip: None,
         })
         .await
     {

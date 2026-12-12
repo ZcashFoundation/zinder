@@ -220,13 +220,12 @@ You see `zinder_materialized_view_replay_stopped{reason}` at 1 on the materializ
 
 ## Upgrade, restart, and roll back
 
-Every release declares an `**Upgrade class:**` line at the top of its release notes. A release's class describes compatibility against the release before it. When you skip releases, read the class of every release up to and including the target. Apply the most disruptive class (`compatible < additive-schema < projection-layout < canonical-layout`). Rebuild every projection (`wallet`, `explorer`, or `materialized-view`) that any of those releases names. If any of them is `canonical-layout`, follow its canonical rebuild steps instead. The classes mean:
+Every release declares an `**Upgrade class:**` line at the top of its release notes. A release's class describes compatibility against the release before it. When you skip releases, read the notes of every release up to and including the target, and complete the upgrade steps of each one in release order: a skipped release can require a migration or a rebuild that a later release does not repeat. The [upgrade classes](../../.changes/README.md#upgrade-classes) define each class and its rollback contract.
 
-- **`compatible` and `additive-schema`:** Upgrade in place against existing stores and schemas (provided no skipped intervening release has a higher class). Roll back by redeploying the previous release against the same store and schema.
-- **`projection-layout`:** Rebuild the affected projection(s) named across the release (and any skipped intervening releases) in fresh empty paths ([Schema admission](../architecture/storage-backend.md#schema-admission)).
-- **`canonical-layout`:** Rebuild the canonical store and dependent projections in fresh empty paths ([Schema admission](../architecture/storage-backend.md#schema-admission)). If the release notes say an existing store opens in place, back it up first: the new release can write data the earlier release refuses, so rolling back needs that backup or a rebuild.
+- **`compatible`:** Upgrade in place against the existing stores. Roll back by redeploying the previous release against the same stores.
+- **Any other class:** Follow the upgrade and rollback steps in that release's notes before you start the new runtimes. They name the affected stores or projections and any command to run. Back up or keep the previous stores until the new release is serving.
 
-Single-volume `rocksdb` hosts restart every runtime at each release, whatever the class. For layout changes on `rocksdb`, keeping old and new store paths side by side for rollback is optional (~2x disk until you delete the old path); fallback rollback otherwise requires restoring a matching backup or snapshot ([Backups and Edge Snapshots](private-backups.md)) or rebuilding from empty in a clean path with the previous release.
+Releases up to v0.38.0 use the earlier classes `projection-layout` and `canonical-layout`, which mean a rebuild from scratch of the named projection or of the canonical store in fresh empty paths ([Schema admission](../architecture/storage-backend.md#schema-admission)). Single-volume `rocksdb` hosts restart every runtime at each release, whatever the class.
 
 1. Fetch tags, check out the release, and update `DEPLOY_VERSION` in `/etc/zinder/deploy.env`:
 
@@ -245,7 +244,7 @@ Single-volume `rocksdb` hosts restart every runtime at each release, whatever th
 
 3. If the checked-out unit changed, reinstall `/opt/zinder/deploy/systemd/zinder.service` and reload systemd (`sudo cp /opt/zinder/deploy/systemd/zinder.service /etc/systemd/system/zinder.service && sudo systemctl daemon-reload`), keeping any `/etc/systemd/system/zinder.service.d/` drop-in aligned with your `/etc/zinder/docker-compose.override.yml`. Then restart `sudo systemctl restart zinder` (or restart `zinder-index` then `zinder-serve` cleanly; readers stop serving 5 minutes after `zinder-index` stops).
 
-To roll back across releases on `rocksdb`, check every release you step back over. If all of them are `compatible` or `additive-schema`, redeploy the earlier release against the existing store. If any is `projection-layout` or `canonical-layout`, start the earlier release against a store path you kept, restore a matching backup or snapshot, or rebuild the affected stores from empty in clean paths.
+To roll back across releases on `rocksdb`, check every release you step back over. If all of them are `compatible`, redeploy the earlier release against the existing store. Otherwise follow the rollback steps in each release's notes, newest first, or start the earlier release against a store path you kept, restore a matching backup or snapshot, or rebuild the affected stores from empty in clean paths.
 
 ## Inspect a runtime container
 

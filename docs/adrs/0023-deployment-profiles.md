@@ -42,7 +42,13 @@ A name for a deployment shape must not become a second source of truth. Capabili
 
 8. **Shifted-key hints are outside the canonical stored set.** The optional rebuildable sidecar in [ADR-0014](0014-consumer-neutral-wallet-data-plane.md) decision 10 adds no default storage cost to any preset. Production implementation remains gated on independent client safety, a measured end-to-end mobile win, and a committed consumer.
 
-9. **Light-client proofs are an opt-in canonical stored-set module.** `storage.light_client_proofs` defaults to off. The minimal `light-wallet` stored set stays small and the default `CompactBlock.header` stays empty. After G1 freezes the format (decision 10), the module keeps reversible and settled ZIP 221 Merkle mountain range nodes and `hashAuthDataRoot`. When `full_blocks` is enabled, read 1,487-byte consensus headers from `ZSBLKB01` or `live_tail_raw_block`. Persist separate Equihash solutions only when `full_blocks` is disabled. The native-first release boundary is in [ADR-0014](0014-consumer-neutral-wallet-data-plane.md) decision 11. This module is ratified and pending implementation.
+9. **Light-client proofs are an opt-in canonical stored-set module.** `storage.light_client_proofs` defaults to off. The minimal `light-wallet` stored set stays small, and the default `CompactBlock.header` stays empty. When the module is on, the canonical store keeps:
+
+   - every [ZIP 221](https://zips.z.cash/zip-0221) history-tree node of each network upgrade from Heartwood activation on, for settled and reversible heights, with the node version that upgrade uses;
+   - each block's `hashAuthDataRoot` from NU5 activation on; and
+   - each block's Equihash solution, only when `full_blocks` is off. With `full_blocks` on, consensus headers are read from `ZSBLKB01` or `live_tail_raw_block`.
+
+   A consensus header is 1,487 bytes on Mainnet and Testnet, which use Equihash (200, 9), and 177 bytes on Regtest, which uses Equihash (48, 5). A reorg replaces every stored node above the fork point in the same commit that replaces the blocks. The module covers both the RocksDB and PostgreSQL canonical stores, so a deployment can serve proofs from either. The native release boundary is in [ADR-0014](0014-consumer-neutral-wallet-data-plane.md) decision 11. This module is ratified and pending implementation.
 
 10. **Qualify Schema v2 before depending on the settled format.** The canonical Schema v2 code cutover shipped in `v0.28.0`. Mainnet rebuild and consumer qualification remain tracked in [#384](https://github.com/ZcashFoundation/zinder/issues/384).
 
@@ -55,7 +61,7 @@ A name for a deployment shape must not become a second source of truth. Capabili
 
 - Decision 1, one setting that coordinates writer and readers: judgment. The writer's retention, the reader's serving mode, and the reader's minimum data must agree, and one setting turns a mismatch into a startup failure.
 - Decision 2, no profile name in the store: judgment. Its cost is that a writer that should store less needs a new store. A need to tell apart two stores that hold the same data by the profile that built them reopens it.
-- Decision 3, the light-wallet footprint: measured. On Mainnet at height ~3.59M, a cold-certified canonical store built from empty with `light-wallet` settings, empty raw-blob storage, and every-block tree-state checkpoints is about 31 GB. Settled history lives in unified `ZSHRNG02`/`ZSTSUP01` settled segments ([#364](https://github.com/ZcashFoundation/zinder/issues/364)).
+- Decision 3, the light-wallet footprint: measured. When [#364](https://github.com/ZcashFoundation/zinder/issues/364) measured it at Mainnet height ~3.59M, a cold-certified canonical store built from empty with `light-wallet` settings, empty raw-blob storage, and every-block tree-state checkpoints was about 31 GB. [Mainnet disk](../runbooks/deploying.md#mainnet-disk) gives current sizes. Settled history lives in unified `ZSHRNG02`/`ZSTSUP01` settled segments ([#364](https://github.com/ZcashFoundation/zinder/issues/364)).
 - Decision 4, transparent address lookup forwarding in the light-wallet composition: judgment on measured cost. On Regtest, a wallet workload with a busy transparent address had a p95 of 13,281 ms with forwarding against 355 ms on the wallet deployment, a 140-row address history made 287 node calls, and four concurrent histories completed 6 of 24; shielded scanning with transaction enhancement stayed within tens of milliseconds of the wallet deployment ([#378](https://github.com/ZcashFoundation/zinder/issues/378)). Mainnet forwarding load is not measured. A Mainnet result in [#378](https://github.com/ZcashFoundation/zinder/issues/378) that misses its gates for shielded scanning reopens it.
 - Decision 4, verification of forwarded answers: measured, as [ADR-0003](0003-epoch-bound-reads-and-storage-roles.md) decision 7 records ([#480](https://github.com/ZcashFoundation/zinder/issues/480), [#481](https://github.com/ZcashFoundation/zinder/pull/481)).
 - Decision 5, the location and digest of every mined transaction: measured. Node bytes that differ from the recorded digest fail with `DATA_LOSS`, and the wrong-bytes and wrong-block tests fail with their guards disabled ([#481](https://github.com/ZcashFoundation/zinder/pull/481)).
@@ -86,6 +92,7 @@ A name for a deployment shape must not become a second source of truth. Capabili
 
 ## Revision history
 
+- 2026-12-11. Decision 9 stores every history-tree node with its per-upgrade version, states header sizes per network, replaces nodes on reorg, and covers the PostgreSQL canonical store.
 - 2026-12-01. Retired the deprecated `deployment.profile = "wallet-archive"` alias; full-block wallet deployments use `deployment.profile = "wallet"` with `storage.full_blocks = true` (`--full-blocks`).
 - 2026-11-29. Decision 6 records that `deployment.profile` still accepts `wallet-archive` as an alias for `wallet` with `--full-blocks`, and that `--preset` does not; Decision 3 and the Consequences give Canonical Schema v2 Mainnet sizes.
 - 2026-11-29. Decision 7 describes pruned following as implemented.

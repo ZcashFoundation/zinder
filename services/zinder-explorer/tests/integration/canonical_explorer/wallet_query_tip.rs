@@ -314,7 +314,7 @@ async fn spawn_follower(
             let mut wallet = WalletQueryClient::new(wallet_channel.clone());
             async move {
                 wallet
-                    .visible_tip_block(VisibleTipBlockRequest { at_epoch_id: None })
+                    .visible_tip_block(VisibleTipBlockRequest::default())
                     .await
                     .map(drop)
             }

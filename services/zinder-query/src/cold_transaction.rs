@@ -43,20 +43,26 @@ impl ColdTransactionSource {
     /// passes verification against the schedule and tip `reader` serves,
     /// then reports archive storage.
     ///
-    /// Every call goes through the node's verification view and never takes
-    /// a forwarded-read slot, so foreground reads that hold every slot cannot
-    /// make a healthy archive look unverified. Any answer short of a verified
-    /// archive, a failed call included, clears the flag, so the evidence
-    /// never outlives the node's last answer.
-    pub(crate) async fn refresh_archive_evidence(&self, reader: &dyn CanonicalReader) -> bool {
-        use zinder_source::BroadcastNodeProbe as _;
+    /// The returned future holds no part of `reader`, so a caller can release
+    /// the reader before the node calls. Every call goes through the node's
+    /// verification view and never takes a forwarded-read slot, so foreground
+    /// reads that hold every slot cannot make a healthy archive look
+    /// unverified. Any answer short of a verified archive, a failed call
+    /// included, clears the flag, so the evidence never outlives the node's
+    /// last answer.
+    pub(crate) fn refresh_archive_evidence(
+        &self,
+        reader: &dyn CanonicalReader,
+    ) -> impl std::future::Future<Output = bool> + Send + '_ {
+        let target = VerificationTarget::from_canonical(reader, ScheduleAgreement::ServedChain);
+        async move {
+            use zinder_source::BroadcastNodeProbe as _;
 
-        let probe = self
-            .node
-            .verification_view()
-            .unwrap_or_else(|| self.node.clone());
-        let verified =
-            match VerificationTarget::from_canonical(reader, ScheduleAgreement::ServedChain) {
+            let probe = self
+                .node
+                .verification_view()
+                .unwrap_or_else(|| self.node.clone());
+            let verified = match target {
                 Ok(target) => {
                     self.verification
                         .verify_schedule_and_capabilities(&self.node, &target)
@@ -71,21 +77,40 @@ impl ColdTransactionSource {
                 }
                 Err(_) => false,
             };
-        let archive = verified
-            && matches!(
-                zinder_source::NodeSource::fetch_storage_mode(&probe).await,
-                Ok(zinder_source::NodeStorageMode::Archive)
-            );
-        let previous = self.archive_evidence.swap(archive, Ordering::AcqRel);
-        if previous != archive {
-            tracing::info!(
-                target: "zinder::query",
-                event = "forwarded_transaction_bytes_evidence_changed",
-                archive,
-                "the node that supplies omitted transaction bodies changed its archive standing; wallet.read.transaction_bytes_v2 follows it"
-            );
+            let archive = verified
+                && matches!(
+                    zinder_source::NodeSource::fetch_storage_mode(&probe).await,
+                    Ok(zinder_source::NodeStorageMode::Archive)
+                );
+            let previous = self.archive_evidence.swap(archive, Ordering::AcqRel);
+            if previous != archive {
+                tracing::info!(
+                    target: "zinder::query",
+                    event = "forwarded_transaction_bytes_evidence_changed",
+                    archive,
+                    "the node that supplies omitted transaction bodies changed its archive standing; wallet.read.transaction_bytes_v2 follows it"
+                );
+            }
+            archive
         }
-        archive
+    }
+
+    /// Checks the node's schedule again whenever the kept check for the pair
+    /// `slot` serves ages, so mined-byte reads rarely wait on the node for
+    /// it. It never returns.
+    pub(crate) async fn keep_schedule_fresh(
+        &self,
+        slot: &crate::WalletServingPairSlot,
+    ) -> std::convert::Infallible {
+        self.verification
+            .keep_schedule_fresh(&self.node, || {
+                VerificationTarget::from_canonical(
+                    slot.capture_ephemeral().canonical(),
+                    ScheduleAgreement::ServedChain,
+                )
+                .ok()
+            })
+            .await
     }
 
     /// Returns the cached verified bytes of `mined` without contacting the node.

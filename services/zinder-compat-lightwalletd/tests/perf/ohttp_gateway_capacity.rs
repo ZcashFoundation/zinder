@@ -35,8 +35,7 @@ use zinder_query::{
     WalletServingReadPair,
 };
 use zinder_runtime::{
-    ClientAddressSource, DEFAULT_GRPC_RECEIVE_SLOTS, GrpcRangeAdmission, WalletRpcMetricsLayer,
-    public_grpc_server,
+    ClientAddressSource, GrpcRangeAdmission, WalletRpcMetricsLayer, public_grpc_server,
 };
 use zinder_testkit::{ChainFixture, WalletServingStoreFixture, sample_regtest_upgrade_activations};
 
@@ -76,7 +75,7 @@ enum CallClass {
     Heavy,
 }
 
-/// The receive limit's refusal, the only refusal the profile expects.
+/// The receive limit's refusal, which the profile counts and fails on.
 const RECEIVE_LIMIT_REFUSAL: &str =
     "server is receiving too many requests at once; retry with backoff";
 
@@ -397,12 +396,11 @@ async fn gateway_shaped_load_stays_inside_the_gateway_deadlines() -> Result<()> 
             }
             receipt.push_str(&summary);
             receipt.push('\n');
-            if in_flight <= DEFAULT_GRPC_RECEIVE_SLOTS.get() {
-                ensure!(
-                    report.refusals() == (0, 0),
-                    "calls in flight within the receive slots were refused: {summary}"
-                );
-            }
+            ensure!(
+                report.refusals() == (0, 0),
+                "the receive limit refused gateway calls, which all fit the slot-free \
+                 allowance: {summary}"
+            );
             ensure!(
                 report.percentile(CallClass::Light, 0.99) < GATEWAY_UNARY_DEADLINE,
                 "unary p99 passed the gateway's unary deadline: {summary}"

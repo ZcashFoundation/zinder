@@ -1,5 +1,5 @@
 use std::{
-    num::{NonZeroU32, NonZeroUsize},
+    num::NonZeroU32,
     sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
@@ -20,8 +20,8 @@ use zinder_proto::compat::lightwalletd::{
 };
 use zinder_query::{ForwardedReadConfig, ForwardedReadLimit, ForwardedResponseKind};
 use zinder_runtime::{
-    ClientAddressSource, DEFAULT_GRPC_RECEIVE_TIMEOUT, DEFAULT_GRPC_SEND_STALL_TIMEOUT,
-    GrpcReceiveLimits, public_grpc_server_with,
+    ClientAddressSource, DEFAULT_GRPC_SEND_STALL_TIMEOUT, GrpcReceiveLimits,
+    public_grpc_server_with,
 };
 use zinder_testkit::{ChainFixture, RpcReply, method};
 
@@ -36,14 +36,15 @@ const CONCURRENT_UTXO_CALLS: usize = SIMULATED_WALLETS * STREAMS_PER_WALLET;
 const CLIENT_CHANNELS: usize = 32;
 const DEFAULT_UTXO_NODE_SLOT_CAP: usize = 8;
 
-struct ActiveRpcCounter {
+/// Counts node calls in flight and the most ever in flight at once.
+pub(super) struct ActiveRpcCounter {
     active: AtomicUsize,
     peak: AtomicUsize,
     total: AtomicUsize,
 }
 
 impl ActiveRpcCounter {
-    const fn new() -> Self {
+    pub(super) const fn new() -> Self {
         Self {
             active: AtomicUsize::new(0),
             peak: AtomicUsize::new(0),
@@ -51,23 +52,23 @@ impl ActiveRpcCounter {
         }
     }
 
-    fn enter(self: &Arc<Self>) -> ActiveRpcGuard {
+    pub(super) fn enter(self: &Arc<Self>) -> ActiveRpcGuard {
         let now_active = self.active.fetch_add(1, Ordering::SeqCst) + 1;
         self.peak.fetch_max(now_active, Ordering::SeqCst);
         self.total.fetch_add(1, Ordering::SeqCst);
         ActiveRpcGuard(Arc::clone(self))
     }
 
-    fn peak(&self) -> usize {
+    pub(super) fn peak(&self) -> usize {
         self.peak.load(Ordering::SeqCst)
     }
 
-    fn active(&self) -> usize {
+    pub(super) fn active(&self) -> usize {
         self.active.load(Ordering::SeqCst)
     }
 }
 
-struct ActiveRpcGuard(Arc<ActiveRpcCounter>);
+pub(super) struct ActiveRpcGuard(Arc<ActiveRpcCounter>);
 
 impl Drop for ActiveRpcGuard {
     fn drop(&mut self) {
@@ -149,7 +150,7 @@ fn burst_fixture() -> Result<(Fixture, Arc<ActiveRpcCounter>)> {
     Ok((fixture, counter))
 }
 
-async fn connect_channels(
+pub(super) async fn connect_channels(
     endpoint: &str,
     count: usize,
 ) -> Result<Vec<CompactTxStreamerClient<Channel>>> {
@@ -259,12 +260,10 @@ async fn vizor_burst_of_512_utxo_streams_completes_without_unavailable_and_caps_
     let (fixture, counter) = burst_fixture()?;
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let endpoint = format!("http://{}", listener.local_addr()?);
-    // Widen per-IP gRPC receive slots from 32 to 512 so 256 barrier-synchronized
-    // loopback tasks test ForwardedReadLimit admission rather than per-IP throttling.
-    let receive_slots =
-        NonZeroUsize::new(CONCURRENT_UTXO_CALLS).ok_or_else(|| eyre!("zero burst size"))?;
+    // The default receive limits: UTXO requests fit the slot-free allowance,
+    // so the burst reaches ForwardedReadLimit admission without receive slots.
     let server = public_grpc_server_with(
-        GrpcReceiveLimits::new(receive_slots, DEFAULT_GRPC_RECEIVE_TIMEOUT),
+        GrpcReceiveLimits::default(),
         DEFAULT_GRPC_SEND_STALL_TIMEOUT,
         ClientAddressSource::Connection,
     )

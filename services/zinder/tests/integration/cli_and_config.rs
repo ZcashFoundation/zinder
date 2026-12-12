@@ -244,7 +244,7 @@ fn light_wallet_serve_print_config_renders_the_response_pools() -> eyre::Result<
         "forwarded_utxo_response_max_concurrent = 1024",
         "forwarded_utxo_response_max_waiters = 1024",
         "forwarded_history_stream_max_concurrent = 32",
-        "forwarded_history_stream_max_waiters = 128",
+        "forwarded_history_stream_max_waiters = 1024",
     ] {
         assert!(
             light_wallet_toml.contains(rendered),

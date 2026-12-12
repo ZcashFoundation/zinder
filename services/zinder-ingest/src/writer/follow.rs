@@ -6,7 +6,7 @@ use std::{
     future::Future,
     num::{NonZeroU32, NonZeroU64},
     sync::Arc,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use thiserror::Error;
@@ -19,7 +19,8 @@ use zinder_core::{
 };
 use zinder_proto::v1::ops::ReorgWindowExceededDetail;
 use zinder_runtime::{
-    ComposedReadiness, FollowWaitReason, IngestPhase, ReadinessCause, ReadinessState,
+    ChainTipVisibilityStage, ComposedReadiness, FollowWaitReason, IngestPhase, ReadinessCause,
+    ReadinessState,
 };
 use zinder_source::{NodeSource, SourceBlock, SourceError};
 use zinder_store::{
@@ -318,11 +319,12 @@ where
         &self,
         store: RocksDbCanonicalStore,
         append: CanonicalLiveAppend,
-        observed_tip: BlockId,
+        (observed_tip, tip_polled_at): (BlockId, Instant),
     ) -> Result<RocksDbCanonicalStore, CanonicalFollowError> {
         let commit_started = std::time::Instant::now();
         let (store, fence) =
             store.commit_live_append(append, self.network_upgrade_activations.as_ref())?;
+        ChainTipVisibilityStage::WriterCommit.record(tip_polled_at.elapsed());
         metrics::counter!("zinder_ingest_canonical_live_appends_total").increment(1);
         metrics::histogram!("zinder_ingest_canonical_live_commit_seconds")
             .record(commit_started.elapsed().as_secs_f64());
@@ -349,12 +351,13 @@ where
         store: RocksDbCanonicalStore,
         replacement: CanonicalLiveReplacement,
         common_parent: BlockId,
-        observed_tip: BlockId,
+        (observed_tip, tip_polled_at): (BlockId, Instant),
     ) -> Result<RocksDbCanonicalStore, CanonicalFollowError> {
         let commit_started = std::time::Instant::now();
         let previous_tip = store.event_fence().visible_tip();
         let (store, fence) = store
             .commit_live_replacement(replacement, self.network_upgrade_activations.as_ref())?;
+        ChainTipVisibilityStage::WriterCommit.record(tip_polled_at.elapsed());
         metrics::counter!("zinder_ingest_canonical_live_replacements_total").increment(1);
         metrics::histogram!("zinder_ingest_canonical_live_replacement_commit_seconds")
             .record(commit_started.elapsed().as_secs_f64());
@@ -984,10 +987,11 @@ where
             FollowIteration::Append {
                 append,
                 observed_tip,
+                tip_polled_at,
             } => {
                 // The appended block's parent was the visible tip, so the
                 // committed store extends the node's branch.
-                store = follower.commit_append(store, *append, observed_tip)?;
+                store = follower.commit_append(store, *append, (observed_tip, tip_polled_at))?;
                 status.tip_confirmation = TipConfirmation::Confirmed;
                 status
                     .upgrade_park
@@ -997,12 +1001,13 @@ where
                 replacement,
                 common_parent,
                 observed_tip,
+                tip_polled_at,
             } => {
                 store = follower.commit_replacement(
                     store,
                     *replacement,
                     common_parent,
-                    observed_tip,
+                    (observed_tip, tip_polled_at),
                 )?;
                 status.tip_confirmation = TipConfirmation::Confirmed;
                 status
@@ -1450,11 +1455,15 @@ enum FollowIteration {
     Append {
         append: Box<CanonicalLiveAppend>,
         observed_tip: BlockId,
+        /// When the node tip poll that found the block started.
+        tip_polled_at: Instant,
     },
     Replacement {
         replacement: Box<CanonicalLiveReplacement>,
         common_parent: BlockId,
         observed_tip: BlockId,
+        /// When the node tip poll that found the replacement started.
+        tip_polled_at: Instant,
     },
 }
 
@@ -1478,6 +1487,7 @@ where
     let boundary = follower.upgrade_schedules.boundary();
     let replacement_boundary = upgrade_park.replacement_bound(boundary);
     let anchor = store.append_anchor()?;
+    let tip_polled_at = Instant::now();
     let observed_tip = source_request(config.request_timeout, cancel, source.tip_id()).await?;
     let local_tip = anchor.event_fence().visible_tip();
     if local_tip != observed_tip {
@@ -1493,7 +1503,7 @@ where
             store,
             follower,
             anchor,
-            observed_tip,
+            (observed_tip, tip_polled_at),
             (boundary, replacement_boundary),
         )
         .await;
@@ -1508,7 +1518,7 @@ where
             config.clone(),
             cancel,
             anchor,
-            (observed_tip, None, replacement_boundary),
+            (observed_tip, tip_polled_at, None, replacement_boundary),
         )
         .await;
     }
@@ -1530,7 +1540,7 @@ where
             store,
             follower,
             anchor,
-            observed_tip,
+            (observed_tip, tip_polled_at),
             (boundary, replacement_boundary),
         )
         .await;
@@ -1551,7 +1561,12 @@ where
             config.clone(),
             cancel,
             anchor,
-            (observed_tip, Some(source_block), replacement_boundary),
+            (
+                observed_tip,
+                tip_polled_at,
+                Some(source_block),
+                replacement_boundary,
+            ),
         )
         .await;
     }
@@ -1603,6 +1618,7 @@ where
             UnixTimestampMillis::now(),
         )),
         observed_tip,
+        tip_polled_at,
     })
 }
 
@@ -1616,7 +1632,7 @@ async fn hold_at_upgrade<Source>(
     store: &RocksDbCanonicalStore,
     follower: &CanonicalFollower<'_, Source>,
     anchor: CanonicalAppendAnchor,
-    observed_tip: BlockId,
+    (observed_tip, tip_polled_at): (BlockId, Instant),
     (boundary, replacement_boundary): (UndecodableActivation, Option<UndecodableActivation>),
 ) -> Result<FollowIteration, CanonicalFollowError>
 where
@@ -1651,7 +1667,7 @@ where
         follower.config.clone(),
         follower.cancel,
         anchor,
-        (observed_tip, None, replacement_boundary),
+        (observed_tip, tip_polled_at, None, replacement_boundary),
     )
     .await
 }
@@ -1673,8 +1689,9 @@ async fn prepare_replacement_iteration<Source>(
     config: CanonicalFollowConfig,
     cancel: &CancellationToken,
     anchor: CanonicalAppendAnchor,
-    (observed_tip, prefetched_source_block, boundary): (
+    (observed_tip, tip_polled_at, prefetched_source_block, boundary): (
         BlockId,
+        Instant,
         Option<SourceBlock>,
         Option<UndecodableActivation>,
     ),
@@ -1920,6 +1937,7 @@ where
         )),
         common_parent,
         observed_tip,
+        tip_polled_at,
     })
 }
 
@@ -2665,7 +2683,7 @@ mod tests {
         let (status_reply, mut status) = oneshot::channel();
         commands
             .send(CanonicalControlCommand::WriterStatus {
-                reply: status_reply,
+                reply: status_reply.into(),
             })
             .await?;
 

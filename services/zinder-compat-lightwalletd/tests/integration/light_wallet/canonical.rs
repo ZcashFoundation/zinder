@@ -1252,7 +1252,8 @@ async fn cold_and_expired_discovery_timeouts_are_shared_until_a_fresh_request() 
 }
 
 #[tokio::test]
-async fn a_changed_fence_during_the_node_tip_check_refuses_the_broadcast() -> Result<()> {
+async fn a_changed_fence_during_the_node_tip_check_verifies_the_new_view_and_sends_once()
+-> Result<()> {
     let chain = ChainFixture::new(Network::ZcashRegtest).extend_blocks(2);
     let schedule = super::one_upgrade_per_height()?;
     let mut initial =
@@ -1265,7 +1266,8 @@ async fn a_changed_fence_during_the_node_tip_check_refuses_the_broadcast() -> Re
 }
 
 #[tokio::test]
-async fn a_changed_schedule_during_the_node_tip_check_refuses_the_broadcast() -> Result<()> {
+async fn a_changed_schedule_during_the_node_tip_check_verifies_the_new_view_and_sends_once()
+-> Result<()> {
     let chain = ChainFixture::new(Network::ZcashRegtest).extend_blocks(2);
     let schedule = super::one_upgrade_per_height()?;
     let mut upgrades = schedule.activations().to_vec();
@@ -1307,14 +1309,29 @@ async fn check_publication_during_tip_lookup(
     assert_eq!(revision(&initial) == revision(&replacement), !same_fence);
     let old_tip = initial.event_fence().visible_tip();
     let new_tip = replacement.event_fence().visible_tip();
-    let slot = super::CanonicalReaderSlot::new(initial);
+    let slot = super::CanonicalReaderSlot::new(initial.clone());
     let publisher = slot.clone();
+    // The first request settles on the replacement. The second crosses a
+    // publication at each of its three tip checks.
+    let publications = parking_lot::Mutex::new(
+        [
+            replacement.clone(),
+            replacement.clone(),
+            initial.clone(),
+            replacement,
+            initial,
+        ]
+        .into_iter(),
+    );
     let node = super::verifiable_node(
         schedule,
         old_tip.hash,
         [
             method("getblockhash").reply_with(move |params| {
-                drop(publisher.publish(Arc::clone(&replacement)));
+                let publication = publications.lock().next();
+                if let Some(reader) = publication {
+                    drop(publisher.publish(reader));
+                }
                 let tip = if params == &json!([old_tip.height.value()]) {
                     old_tip
                 } else {
@@ -1338,29 +1355,55 @@ async fn check_publication_during_tip_lookup(
         super::DEFAULT_TREE_STATE_REPLAY_WAITERS_PER_SLOT,
         zinder_query::ForwardedReadLimit::default(),
     );
+    assert_publication_outcomes(&adapter, &node, old_tip.height, new_tip.height).await
+}
+
+async fn assert_publication_outcomes(
+    adapter: &LightwalletdGrpcAdapter<super::NodeBackedLightWallet>,
+    node: &JsonRpcTestServer,
+    old_height: BlockHeight,
+    new_height: BlockHeight,
+) -> Result<()> {
     let capture = zinder_testkit::LogCapture::install_for_target("zinder::wallet_serving");
-    node_unavailable(
-        &adapter
-            .send_transaction(send())
-            .await
-            .err()
-            .ok_or_else(|| eyre!("broadcast crossed a changed publication"))?,
-    );
-    assert!(node.requests_for("sendrawtransaction")?.is_empty());
-    assert!(
-        capture.any(
-            |event| event.field("event") == Some("broadcast_endpoint_failed")
-                && event.field("stage") == Some("verification")
-                && event
-                    .field("error")
-                    .is_some_and(|error| error.contains("changed during node verification"))
-        ),
-        "a refused broadcast logs its verification failure: {:?}",
-        capture.events()
-    );
     adapter.send_transaction(send()).await?;
+    // The first verification checked the old tip while the new view was
+    // published, so the broadcast verified the new view before sending.
+    assert_eq!(
+        node.requests_for("getblockhash")?
+            .iter()
+            .map(|request| request.params.clone())
+            .collect::<Vec<_>>(),
+        [json!([old_height.value()]), json!([new_height.value()])],
+    );
     assert_eq!(node.requests_for("sendrawtransaction")?.len(), 1);
     assert_eq!(node.requests_for("rpc.discover")?.len(), 2);
+    assert!(
+        !capture.any(|event| event.field("event") == Some("broadcast_endpoint_failed")),
+        "a broadcast that crossed a publication logged a node failure: {:?}",
+        capture.events()
+    );
+    let refused = adapter
+        .send_transaction(send())
+        .await
+        .err()
+        .ok_or_else(|| eyre!("repeated publications must refuse before send"))?;
+    assert_eq!(refused.code(), Code::Unavailable);
+    assert_eq!(
+        refused
+            .get_details_error_info()
+            .map(|detail| detail.reason)
+            .as_deref(),
+        Some("SERVED_VIEW_CHANGED")
+    );
+    assert_eq!(
+        refused
+            .metadata()
+            .get("grpc-retry-pushback-ms")
+            .and_then(|delay| delay.to_str().ok()),
+        Some("250")
+    );
+    assert_eq!(node.requests_for("getblockhash")?.len(), 5);
+    assert_eq!(node.requests_for("sendrawtransaction")?.len(), 1);
     Ok(())
 }
 

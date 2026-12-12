@@ -1,6 +1,7 @@
 //! Immutable, exact-fence read pairs for wallet serving.
 
 use std::{
+    collections::{HashMap, hash_map::Entry},
     fmt, io,
     sync::{
         Arc, Weak,
@@ -18,7 +19,8 @@ use tokio::{
 };
 use tokio_util::sync::{CancellationToken, WaitForCancellationFuture};
 use zinder_core::{
-    BlockHeight, BlockId, ChainEpoch, ChainEpochId, Network, NetworkUpgradeActivations,
+    BlockHeight, BlockId, ChainEpoch, ChainEpochId, ChainEpochPin, Network,
+    NetworkUpgradeActivations,
 };
 use zinder_store::{
     CanonicalActivationSchedule, CanonicalEventFence, RawBlobRetention, ServedTreeState,
@@ -452,8 +454,15 @@ fn pair_admission_query_error(error: &WalletServingAdmissionError) -> QueryError
 const MISSING_TABLE_FILE_REPLACEMENT_WAIT: Duration = Duration::from_secs(5);
 
 /// Duration for which a replaced serving pair remains available to epoch pins.
+///
+/// By default the window alone bounds retention, because a client that
+/// received an epoch in a response can pin it at any time in the window.
+/// [`Self::request_scoped`] also ends it once no request holds the epoch.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct EpochPinRetention(u64);
+pub struct EpochPinRetention {
+    seconds: u64,
+    request_scoped: bool,
+}
 
 impl EpochPinRetention {
     /// Minimum retention, in seconds.
@@ -465,26 +474,109 @@ impl EpochPinRetention {
     #[must_use]
     pub const fn from_seconds(seconds: u64) -> Option<Self> {
         if seconds >= Self::MIN_SECONDS && seconds <= Self::MAX_SECONDS {
-            Some(Self(seconds))
+            Some(Self {
+                seconds,
+                request_scoped: false,
+            })
         } else {
             None
+        }
+    }
+
+    /// Keeps a replaced pair readable for pins only while a request holds
+    /// its epoch through a [`ChainEpochHold`], and never past the window.
+    ///
+    /// Use it for a reader none of whose responses expose an epoch, such as
+    /// lightwalletd compatibility. There no client can pin an epoch, so only
+    /// the request that captured it reads by it again, and a replaced pair
+    /// that no running request holds frees its generation at once.
+    #[must_use]
+    pub const fn request_scoped(self) -> Self {
+        Self {
+            seconds: self.seconds,
+            request_scoped: true,
         }
     }
 
     /// Returns the retention window in seconds.
     #[must_use]
     pub const fn seconds(self) -> u64 {
-        self.0
+        self.seconds
+    }
+
+    /// Reports whether retention ends once no request holds the epoch.
+    #[must_use]
+    pub const fn is_request_scoped(self) -> bool {
+        self.request_scoped
     }
 
     pub(crate) const fn duration(self) -> Duration {
-        Duration::from_secs(self.0)
+        Duration::from_secs(self.seconds)
     }
 }
 
 impl Default for EpochPinRetention {
     fn default() -> Self {
-        Self(Self::MIN_SECONDS)
+        Self {
+            seconds: Self::MIN_SECONDS,
+            request_scoped: false,
+        }
+    }
+}
+
+/// Keeps one chain epoch readable for pins while a request reads by it.
+///
+/// A reader with [`EpochPinRetention::request_scoped`] retention retains a
+/// replaced pair only while a hold on its epoch lives, and never past the
+/// retention window. Any other reader returns an empty hold, because its
+/// window alone bounds retention. Dropping the hold ends it; the publisher
+/// releases the pair at its next refresh.
+#[must_use = "the epoch stays readable for the request's pins only while the hold lives"]
+#[derive(Debug, Default)]
+pub struct ChainEpochHold {
+    _held: Option<HeldEpoch>,
+}
+
+#[derive(Debug)]
+struct HeldEpoch {
+    holds: Arc<EpochHolds>,
+    chain_epoch_id: ChainEpochId,
+}
+
+impl Drop for HeldEpoch {
+    fn drop(&mut self) {
+        self.holds.release(self.chain_epoch_id);
+    }
+}
+
+/// Live holds per epoch, shared by every clone of one slot.
+#[derive(Debug, Default)]
+struct EpochHolds(Mutex<HashMap<ChainEpochId, usize>>);
+
+impl EpochHolds {
+    fn hold(self: &Arc<Self>, chain_epoch_id: ChainEpochId) -> ChainEpochHold {
+        *self.0.lock().entry(chain_epoch_id).or_insert(0) += 1;
+        ChainEpochHold {
+            _held: Some(HeldEpoch {
+                holds: Arc::clone(self),
+                chain_epoch_id,
+            }),
+        }
+    }
+
+    fn release(&self, chain_epoch_id: ChainEpochId) {
+        let mut holds = self.0.lock();
+        if let Entry::Occupied(mut count) = holds.entry(chain_epoch_id) {
+            if *count.get() > 1 {
+                *count.get_mut() -= 1;
+            } else {
+                count.remove();
+            }
+        }
+    }
+
+    fn is_held(&self, chain_epoch_id: ChainEpochId) -> bool {
+        self.0.lock().contains_key(&chain_epoch_id)
     }
 }
 
@@ -589,12 +681,16 @@ impl WalletServingPairUpdater {
 /// answering reads pinned to its chain epoch for the configured retention
 /// window after replacement, however many pairs are published meanwhile. A replaced pair that
 /// no request exposed is released at once, because no pin can name it.
+/// With [`EpochPinRetention::request_scoped`] retention, a replaced pair is
+/// kept only while a [`ChainEpochHold`] on its epoch lives, and still never
+/// past the window.
 #[derive(Clone)]
 pub struct WalletServingPairSlot {
     published: Arc<ArcSwap<PublishedPairs>>,
     initial_network: Network,
     initial_raw_blob_retention: RawBlobRetention,
     epoch_pin_retention: EpochPinRetention,
+    holds: Arc<EpochHolds>,
     pub(crate) signals: Arc<SlotSignals>,
     /// Orders the first observation of a pair against its replacement.
     ///
@@ -664,6 +760,30 @@ impl PublishedPairs {
     }
 }
 
+impl PublishedPairs {
+    /// Returns the id of the pair a pin names at `now`: the current pair,
+    /// else the newest retained pair inside its window without a missing
+    /// table file. With `chain_epoch_id`, only the pair at that epoch
+    /// qualifies.
+    fn chain_epoch_id_for_pin(
+        &self,
+        pin: ChainEpochPin,
+        chain_epoch_id: Option<ChainEpochId>,
+        now: Instant,
+        retention: EpochPinRetention,
+    ) -> Option<ChainEpochId> {
+        let readable_retained = self.retained.iter().filter(|retained| {
+            retained.is_within_window(now, retention) && !retained.pair.has_missing_table_file()
+        });
+        std::iter::once(self.current.chain_epoch())
+            .chain(readable_retained.map(|retained| retained.pair.chain_epoch()))
+            .find(|chain_epoch| {
+                pin.names(chain_epoch) && chain_epoch_id.is_none_or(|id| id == chain_epoch.id)
+            })
+            .map(|chain_epoch| chain_epoch.id)
+    }
+}
+
 impl fmt::Debug for WalletServingPairSlot {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         let published = self.published.load();
@@ -709,6 +829,7 @@ impl WalletServingPairSlot {
             initial_network,
             initial_raw_blob_retention,
             epoch_pin_retention,
+            holds: Arc::default(),
             published: Arc::new(ArcSwap::from_pointee(PublishedPairs {
                 current: initial_pair,
                 retained: Vec::new(),
@@ -740,6 +861,37 @@ impl WalletServingPairSlot {
         let published = self.published.load();
         published.current.mark_observed_for_epoch_pin();
         Arc::clone(&published.current)
+    }
+
+    /// Captures the pair as [`Self::capture`] does, for a request that reads
+    /// again by its epoch, and holds that epoch for the request.
+    ///
+    /// With [`EpochPinRetention::request_scoped`] retention, the replaced
+    /// pair stays readable for pins while the returned hold lives, within the
+    /// window. Otherwise the hold is empty and the window alone keeps it.
+    pub(crate) fn capture_held(&self) -> (Arc<WalletServingReadPair>, ChainEpochHold) {
+        if !self.epoch_pin_retention.is_request_scoped() {
+            return (self.capture(), ChainEpochHold::default());
+        }
+        // Under the lock no publication runs, so the hold names the current
+        // pair's epoch and the publication that replaces it sees the hold.
+        let _observation = self.observation.lock();
+        let published = self.published.load();
+        published.current.mark_observed_for_epoch_pin();
+        let hold = self
+            .holds
+            .hold(published.current.canonical_fence().chain_epoch_id());
+        (Arc::clone(&published.current), hold)
+    }
+
+    /// Reports whether `retained` still answers pins at `now`: inside its
+    /// window, and, with request-scoped retention, held by a request.
+    fn keeps(&self, retained: &RetainedPair, now: Instant) -> bool {
+        retained.is_within_window(now, self.epoch_pin_retention)
+            && (!self.epoch_pin_retention.is_request_scoped()
+                || self
+                    .holds
+                    .is_held(retained.pair.canonical_fence().chain_epoch_id()))
     }
 
     /// Captures the current pair for a read whose response exposes no chain
@@ -781,6 +933,25 @@ impl WalletServingPairSlot {
         std::ptr::eq(
             candidate.as_ptr(),
             Arc::as_ptr(&self.published.load().current),
+        )
+    }
+
+    /// Returns the id of the current or retained epoch whose visible tip
+    /// `pin` names, without keeping any pair readable.
+    ///
+    /// Two epochs share a visible tip only when a reorg restores an earlier
+    /// tip. They hold the same chain, so the current or newest one answers.
+    #[must_use]
+    pub(crate) fn chain_epoch_id_for_pin(
+        &self,
+        pin: ChainEpochPin,
+        chain_epoch_id: Option<ChainEpochId>,
+    ) -> Option<ChainEpochId> {
+        self.published.load().chain_epoch_id_for_pin(
+            pin,
+            chain_epoch_id,
+            Instant::now(),
+            self.epoch_pin_retention,
         )
     }
 
@@ -903,14 +1074,16 @@ impl WalletServingPairSlot {
     /// Returns the pairs that leave the slot: the replaced pair when no
     /// request observed it, retained pairs at `pair`'s epoch, which `pair` now
     /// answers, retained pairs whose retention window ended at `replaced_at`,
-    /// and pairs missing a table file. A schedule revision or a
+    /// and pairs missing a table file. With request-scoped retention, a pair
+    /// whose epoch no request holds leaves too. A schedule revision or a
     /// replacement for a pair missing a table file republishes the current
     /// epoch, so the pair it replaces leaves at once instead of keeping a
     /// generation that no pin can reach. The republished pair inherits the
     /// observation of the pairs it replaces, because a client that received
-    /// the epoch may still pin it. Every other observed pair stays until its
-    /// window ends. Only the publisher writes the slot, so the load and store
-    /// below cannot race another publication.
+    /// the epoch may still pin it, and holds name the epoch, so they keep the
+    /// republished pair. Every other observed pair stays until its window
+    /// ends. Only the publisher writes the slot, so the load and store below
+    /// cannot race another publication.
     pub(crate) fn publish(
         &self,
         pair: Arc<WalletServingReadPair>,
@@ -938,7 +1111,7 @@ impl WalletServingPairSlot {
             retained.pair.canonical_fence().chain_epoch_id() == chain_epoch_id
                 || retained.pair.has_missing_table_file()
                 || !retained.pair.is_observed_for_epoch_pin()
-                || !retained.is_within_window(replaced_at, self.epoch_pin_retention)
+                || !self.keeps(retained, replaced_at)
         });
         if released.iter().any(|released| {
             released.pair.canonical_fence().chain_epoch_id() == chain_epoch_id
@@ -955,13 +1128,13 @@ impl WalletServingPairSlot {
         released.into_iter().map(|released| released.pair).collect()
     }
 
-    /// Releases retained pairs whose window has ended and those missing a table file.
+    /// Releases retained pairs whose window has ended, those missing a table
+    /// file, and, with request-scoped retention, those no request holds.
     pub(crate) fn release_expired(&self, now: Instant) -> Vec<Arc<WalletServingReadPair>> {
         let previous = self.published.load_full();
         let (retained, expired): (Vec<_>, Vec<_>) =
             previous.retained.iter().cloned().partition(|retained| {
-                retained.is_within_window(now, self.epoch_pin_retention)
-                    && !retained.pair.has_missing_table_file()
+                self.keeps(retained, now) && !retained.pair.has_missing_table_file()
             });
         if expired.is_empty() {
             return Vec::new();
@@ -1080,11 +1253,13 @@ mod tests {
     use std::sync::Arc;
 
     use tokio::time::Instant;
-    use zinder_core::{BlockHeight, Network, NetworkUpgradeActivations};
+    use zinder_core::{
+        BlockHash, BlockHeight, ChainEpochPin, Network, NetworkUpgradeActivations, TransactionId,
+    };
     use zinder_store::RawBlobRetention;
     use zinder_testkit::{
-        CanonicalBaseline, CanonicalWriterFixture, ChainFixture, WalletServingStoreFixture,
-        sample_regtest_upgrade_activations,
+        CanonicalBaseline, CanonicalWriterFixture, ChainFixture, FixtureTransactionRows,
+        WalletServingStoreFixture, sample_regtest_upgrade_activations,
     };
 
     use super::{
@@ -1217,6 +1392,226 @@ mod tests {
             slot.capture_at(Some(matching.chain_epoch().id))
                 .chain_epoch(),
             later.chain_epoch()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn visible_tip_pins_resolve_retained_epochs_and_refuse_another_stores_chain()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let activations = sample_regtest_upgrade_activations();
+        let chain = ChainFixture::new(Network::ZcashRegtest)
+            .with_raw_blob_retention(RawBlobRetention::None)
+            .extend_blocks(4);
+        let mut writer = CanonicalWriterFixture::publish(
+            &CanonicalBaseline::new(&chain).through(BlockHeight::new(2)),
+            &activations,
+        )?;
+        let (_s1, initial) = serving_pair_from_writer(&mut writer)?;
+        writer.append_live_block(&chain)?;
+        let (_s2, current) = serving_pair_from_writer(&mut writer)?;
+
+        // A store built later through height 3 numbers its first epoch as
+        // the initial one, at another visible tip.
+        let mut other_writer = CanonicalWriterFixture::publish(
+            &CanonicalBaseline::new(&chain).through(BlockHeight::new(3)),
+            &activations,
+        )?;
+        let (_s3, other_store) = serving_pair_from_writer(&mut other_writer)?;
+        assert_eq!(other_store.chain_epoch().id, initial.chain_epoch().id);
+
+        let (slot, updater) =
+            WalletServingPairSlot::with_updater(Arc::clone(&initial), EpochPinRetention::default());
+        let _observed_initial = slot.capture();
+        assert!(updater.publish(Arc::clone(&current))?.is_empty());
+
+        assert_eq!(
+            slot.chain_epoch_id_for_pin(current.chain_epoch().pin(), None),
+            Some(current.chain_epoch().id)
+        );
+        assert_eq!(
+            slot.chain_epoch_id_for_pin(initial.chain_epoch().pin(), None),
+            Some(initial.chain_epoch().id)
+        );
+        // The other store's epoch 1 has a tip at height 3, which this slot's
+        // epoch 2 also has, so its pin resolves to that same chain here.
+        assert_eq!(
+            slot.chain_epoch_id_for_pin(other_store.chain_epoch().pin(), None),
+            Some(current.chain_epoch().id)
+        );
+        let initial_tip = initial.chain_epoch();
+        let other_chain = ChainEpochPin::new(
+            initial_tip.visible_tip_height,
+            BlockHash::from_bytes([0xee; 32]),
+        );
+        assert_eq!(slot.chain_epoch_id_for_pin(other_chain, None), None);
+
+        let _evicted = updater.evict_retained();
+        assert_eq!(slot.chain_epoch_id_for_pin(initial_tip.pin(), None), None);
+        Ok(())
+    }
+
+    /// Request-scoped retention keeps a replaced pair only while a hold on
+    /// its epoch lives, never past the window, and treats an observation
+    /// without a hold as no reason to retain.
+    #[test]
+    fn request_scoped_retention_keeps_a_replaced_pair_only_while_a_hold_lives()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let activations = sample_regtest_upgrade_activations();
+        let chain = ChainFixture::new(Network::ZcashRegtest)
+            .with_raw_blob_retention(RawBlobRetention::None)
+            .extend_blocks(6);
+        let mut writer = CanonicalWriterFixture::publish(
+            &CanonicalBaseline::new(&chain).through(BlockHeight::new(2)),
+            &activations,
+        )?;
+        let mut served = Vec::new();
+        for _ in 0..4 {
+            served.push(serving_pair_from_writer(&mut writer)?);
+            writer.append_live_block(&chain)?;
+        }
+        let pairs: Vec<_> = served.iter().map(|(_, pair)| Arc::clone(pair)).collect();
+        let retention = EpochPinRetention::default().request_scoped();
+        assert!(retention.is_request_scoped());
+        assert_eq!(retention.seconds(), EpochPinRetention::MIN_SECONDS);
+        let (slot, updater) = WalletServingPairSlot::with_updater(Arc::clone(&pairs[0]), retention);
+        let epoch = |index: usize| pairs[index].chain_epoch().id;
+        let t0 = Instant::now();
+
+        // A held epoch answers its pins after it is replaced.
+        let (captured, hold) = slot.capture_held();
+        assert!(Arc::ptr_eq(&captured, &pairs[0]));
+        drop(captured);
+        assert!(updater.publish_at(Arc::clone(&pairs[1]), t0)?.is_empty());
+        assert!(Arc::ptr_eq(&slot.capture_at(Some(epoch(0))), &pairs[0]));
+
+        // Once the hold ends, the next release frees the pair and its pin
+        // gets the current pair, which the caller's epoch check refuses.
+        drop(hold);
+        let released = slot.release_expired(t0);
+        assert_eq!(released.len(), 1);
+        assert!(Arc::ptr_eq(&released[0], &pairs[0]));
+        assert!(Arc::ptr_eq(&slot.capture_at(Some(epoch(0))), &pairs[1]));
+
+        // An observation without a hold retains nothing.
+        drop(slot.capture());
+        let released = updater.publish_at(Arc::clone(&pairs[2]), t0)?;
+        assert_eq!(released.len(), 1);
+        assert!(Arc::ptr_eq(&released[0], &pairs[1]));
+        assert_eq!(slot.retained_pair_count(), 0);
+
+        // A hold never keeps a pair past the window.
+        let (_captured, _hold) = slot.capture_held();
+        assert!(updater.publish_at(Arc::clone(&pairs[3]), t0)?.is_empty());
+        assert_eq!(slot.retained_pair_count(), 1);
+        assert!(slot.release_expired(t0).is_empty());
+        let released = slot.release_expired(t0 + retention.duration());
+        assert_eq!(released.len(), 1);
+        assert!(Arc::ptr_eq(&released[0], &pairs[2]));
+        Ok(())
+    }
+
+    /// Without request scope a hold is empty, and the window alone keeps an
+    /// observed pair, as for a client that received its epoch.
+    #[test]
+    fn a_hold_changes_nothing_without_request_scoped_retention()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let activations = sample_regtest_upgrade_activations();
+        let chain = ChainFixture::new(Network::ZcashRegtest)
+            .with_raw_blob_retention(RawBlobRetention::None)
+            .extend_blocks(4);
+        let mut writer = CanonicalWriterFixture::publish(
+            &CanonicalBaseline::new(&chain).through(BlockHeight::new(2)),
+            &activations,
+        )?;
+        let (_s1, initial) = serving_pair_from_writer(&mut writer)?;
+        writer.append_live_block(&chain)?;
+        let (_s2, replacement) = serving_pair_from_writer(&mut writer)?;
+        let retention = EpochPinRetention::default();
+        assert!(!retention.is_request_scoped());
+        let (slot, updater) = WalletServingPairSlot::with_updater(Arc::clone(&initial), retention);
+        let t0 = Instant::now();
+
+        drop(slot.capture_held());
+        assert!(updater.publish_at(Arc::clone(&replacement), t0)?.is_empty());
+        assert!(slot.release_expired(t0).is_empty());
+        assert!(Arc::ptr_eq(
+            &slot.capture_at(Some(initial.chain_epoch().id)),
+            &initial
+        ));
+        Ok(())
+    }
+
+    fn with_coinbase(
+        chain: ChainFixture,
+        height: u32,
+        marker: u8,
+    ) -> Result<ChainFixture, Box<dyn std::error::Error>> {
+        let block = chain
+            .block_at(BlockHeight::new(height))
+            .ok_or("the fixture chain has no block at the coinbase height")?;
+        let (block_height, block_hash) = (block.height, block.hash);
+        let mut transaction_id = [marker; 32];
+        transaction_id[..4].copy_from_slice(&height.to_le_bytes());
+        Ok(
+            chain.with_transaction_rows(FixtureTransactionRows::coinbase(
+                TransactionId::from_bytes(transaction_id),
+                block_height,
+                block_hash,
+                [marker],
+            )),
+        )
+    }
+
+    #[test]
+    fn both_pins_resolve_the_named_retained_epoch_after_a_reorg_restores_its_tip()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let activations = sample_regtest_upgrade_activations();
+        let chain = ChainFixture::new(Network::ZcashRegtest)
+            .with_raw_blob_retention(RawBlobRetention::None)
+            .extend_blocks(3);
+        let chain = with_coinbase(chain, 3, 0x31)?;
+        let fork = with_coinbase(
+            chain.fork_at(BlockHeight::new(3))?.extend_blocks(1),
+            3,
+            0x32,
+        )?;
+        let mut writer = CanonicalWriterFixture::publish(
+            &CanonicalBaseline::new(&chain).with_settled_tip(BlockHeight::new(2)),
+            &activations,
+        )?;
+        let (_s1, original) = serving_pair_from_writer(&mut writer)?;
+        writer.replace_live_blocks(&fork, BlockHeight::new(3))?;
+        let (_s2, reorged) = serving_pair_from_writer(&mut writer)?;
+        writer.replace_live_blocks(&chain, BlockHeight::new(3))?;
+        let (_s3, restored) = serving_pair_from_writer(&mut writer)?;
+        let (slot, updater) = WalletServingPairSlot::with_updater(
+            Arc::clone(&original),
+            EpochPinRetention::default(),
+        );
+        let _observed_original = slot.capture();
+        assert!(updater.publish(Arc::clone(&reorged))?.is_empty());
+        let _observed_reorged = slot.capture();
+        assert!(updater.publish(Arc::clone(&restored))?.is_empty());
+
+        let (original, reorged, restored) = (
+            original.chain_epoch(),
+            reorged.chain_epoch(),
+            restored.chain_epoch(),
+        );
+        assert_eq!(original.pin(), restored.pin());
+        assert_ne!(original.id, restored.id);
+        assert_eq!(
+            slot.chain_epoch_id_for_pin(original.pin(), None),
+            Some(restored.id)
+        );
+        assert_eq!(
+            slot.chain_epoch_id_for_pin(original.pin(), Some(original.id)),
+            Some(original.id)
+        );
+        assert_eq!(
+            slot.chain_epoch_id_for_pin(original.pin(), Some(reorged.id)),
+            None
         );
         Ok(())
     }
