@@ -288,11 +288,10 @@ impl Runner<'_> {
             RocksDbMigration::Apply => self.apply(set, source, db, stored)?,
             RocksDbMigration::Prune => {
                 self.verify(source, stored.schema_version)?;
-                for id in set.retained.drain(..) {
-                    let old = generation::path(root, id).map_err(io_at(root))?;
-                    prune(&old)?;
+                for &id in &set.retained {
+                    prune(&generation::path(root, id).map_err(io_at(root))?, id)?;
                 }
-                set.persist(root).map_err(io_at(root))?;
+                set.finish_prune(root).map_err(io_at(root))?;
             }
             RocksDbMigration::Status | RocksDbMigration::Verify => {}
         }
@@ -475,13 +474,17 @@ fn remove_tree(path: &Path) -> Result<(), Error> {
     Ok(())
 }
 
-fn prune(path: &Path) -> Result<(), Error> {
-    // The logical root can also contain independently owned materialized views.
-    // A previous destroy may have removed CURRENT before the last table or WAL.
+fn prune(path: &Path, id: u64) -> Result<(), Error> {
     if !path.try_exists().map_err(io_at(path))? {
         return Ok(());
     }
-    let _retired = generation::lock_retired(path).map_err(io_at(path))?;
+    let directory = generation::lock_retired(path).map_err(io_at(path))?;
+    if id != 0 {
+        return fs::remove_dir_all(path).map_err(io_at(path));
+    }
+
+    // The logical root can also contain independently owned materialized views.
+    // A previous destroy may have removed CURRENT before the last table or WAL.
     DB::destroy(&Options::default(), path).map_err(rocks)?;
     remove_tree(&path.join(crate::SEGMENTS_DIR_NAME))?;
     for name in [
@@ -493,10 +496,15 @@ fn prune(path: &Path) -> Result<(), Error> {
             fs::remove_file(&file).map_err(io_at(&file))?;
         }
     }
-    if path.is_dir() && fs::read_dir(path).map_err(io_at(path))?.next().is_none() {
-        fs::remove_dir(path).map_err(io_at(path))?;
+    if !path.try_exists().map_err(io_at(path))? {
+        return Ok(());
     }
-    Ok(())
+    let mut remaining = fs::read_dir(path).map_err(io_at(path))?;
+    if remaining.next().transpose().map_err(io_at(path))?.is_none() {
+        fs::remove_dir(path).map_err(io_at(path))
+    } else {
+        directory.sync_all().map_err(io_at(path))
+    }
 }
 
 #[cfg(test)]

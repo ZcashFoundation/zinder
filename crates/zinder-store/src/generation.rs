@@ -43,6 +43,12 @@ fn sibling(root: &Path, suffix: &str) -> io::Result<PathBuf> {
     Ok(root.with_file_name(name))
 }
 
+fn parent(root: &Path) -> &Path {
+    root.parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+}
+
 pub(crate) fn path(root: &Path, id: u64) -> io::Result<PathBuf> {
     if id == 0 {
         return Ok(root.to_owned());
@@ -88,7 +94,8 @@ impl ActiveSet {
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Self::default()),
             Err(error) => return Err(error),
         };
-        let set: Self = serde_json::from_slice(&bytes)?;
+        let set: Self = serde_json::from_slice(&bytes)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
         if set.retained.contains(&set.current)
             || set.rebuild.is_some_and(|id| {
                 id == 0
@@ -111,15 +118,19 @@ impl ActiveSet {
 
     pub(crate) fn persist(&self, root: &Path) -> io::Result<()> {
         let pointer = sibling(root, ".active")?;
-        let parent = pointer
-            .parent()
-            .filter(|dir| !dir.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
+        let parent = parent(&pointer);
         let mut file = NamedTempFile::new_in(parent)?;
         file.write_all(&serde_json::to_vec(self)?)?;
         file.as_file().sync_all()?;
         file.persist(&pointer)?;
         File::open(parent)?.sync_all()
+    }
+
+    pub(crate) fn finish_prune(mut self, root: &Path) -> io::Result<()> {
+        // Make removals durable before the pointer loses the IDs needed for a retry.
+        File::open(parent(root))?.sync_all()?;
+        self.retained.clear();
+        self.persist(root)
     }
 
     pub(crate) fn publish(mut self, root: &Path, id: u64) -> io::Result<()> {
@@ -206,7 +217,7 @@ impl DerivedStoreRebuild {
             return Ok(0);
         }
         let _lock = Self::writer_lock(root)?;
-        let mut selected = ActiveSet::read(root)?;
+        let selected = ActiveSet::read(root)?;
         let active = path(root, selected.current)?;
         if selected.rebuild.is_some()
             || selected.migration.is_some()
@@ -216,17 +227,20 @@ impl DerivedStoreRebuild {
             return Err(io::Error::other("expected a published derived generation"));
         }
         let count = selected.retained.len();
-        for id in selected.retained.drain(..) {
+        for &id in &selected.retained {
             let retired = path(root, id)?;
             if !retired.try_exists()? {
                 continue;
             }
-            let _retired = lock_retired(&retired)?;
+            let directory = lock_retired(&retired)?;
             // Destroy only RocksDB's files, never unrelated operator files.
             rust_rocksdb::DB::destroy(&rust_rocksdb::Options::default(), &retired)
                 .map_err(io::Error::other)?;
+            if retired.try_exists()? {
+                directory.sync_all()?;
+            }
         }
-        selected.persist(root)?;
+        selected.finish_prune(root)?;
         Ok(count)
     }
 
