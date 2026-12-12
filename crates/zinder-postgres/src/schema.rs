@@ -380,9 +380,9 @@ pub async fn check_runtime_role(
             "runtime role can create objects or assume ownership rights. Remove CREATE, TEMP, role administration, and membership in database, schema, or relation owner roles",
         ));
     }
-    if privileges.get::<_, bool>("can_access_host") {
+    if privileges.get::<_, bool>("has_predefined_role") {
         return Err(PostgresStoreError::admission(
-            "runtime role can access server files or execute programs on the PostgreSQL host. Remove server file and program role memberships",
+            "runtime login belongs to a predefined PostgreSQL role. Remove direct and indirect pg_* role memberships",
         ));
     }
     if privileges.get::<_, bool>("excess_data_privileges") {

@@ -480,7 +480,9 @@ PostgreSQL resolves operators or migration SQL. A stalled connection
 causes the runtime to retry until PostgreSQL responds or the process shuts down.
 A login with ownership, object creation rights, or data privileges beyond
 its [runtime role](../runbooks/deploying.md#stateless-readers-on-postgresql)
-fails startup immediately. Use a separate read-only login for `read_url`.
+fails startup immediately. The same applies to direct or indirect membership
+in any predefined PostgreSQL role (`pg_*`). Use a separate read-only login
+for `read_url`.
 
 `zinder migrate apply` uses this timeout plus one second for the whole
 PostgreSQL transaction, including connection checkout, lock waits, and
