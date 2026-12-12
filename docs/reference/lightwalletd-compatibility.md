@@ -682,7 +682,7 @@ A pool list containing only unrecognized numeric values yields an empty stream. 
 
 `GetMempoolStream` sends every current mempool transaction, then each new one, at height 0, and each transaction id at most once per stream, as lightwalletd does.
 
-- The stream ends with `OK` when ingest publishes the committed tip change, including a change already observed while the stream was starting. This notification is independent of the reader's one-second secondary catch-up poll. Clients reconnect, as with lightwalletd.
+- The stream ends with `OK` when ingest publishes the committed tip change, including a change already observed while the stream was starting. The stream does not wait for the reader to publish the new tip; the same notification starts the reader's catch-up. Clients reconnect, as with lightwalletd.
 - If the tip-change signal itself closes, for example during shutdown, the stream ends with `UNAVAILABLE`, so a client does not mistake it for a new block.
 - One stream sends at most 100,000 distinct transactions between tip changes. The next new one ends it with `UNAVAILABLE`.
 

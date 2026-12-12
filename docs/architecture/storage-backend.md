@@ -457,6 +457,13 @@ that the wallet was built from this canonical store, and that both have reached
 the same canonical chain event. Only then do new requests switch to the pair. A
 request keeps the pair it started on until it finishes.
 
+A reader tries to publish every `storage.secondary_catchup_interval_ms`.
+`zinder-compat-lightwalletd`, in both serving modes, also tries as soon as its
+`IngestControl.VisibleChainEvents` subscription receives a newer chain event,
+and the interval remains its fallback. The event only starts the catch-up; the
+same checks admit the new view
+([ADR-0003](../adrs/0003-epoch-bound-reads-and-storage-roles.md) decision 4).
+
 The reader rotates through four generation slots. The current pair holds one.
 The others hold the next candidate, replaced pairs, or pairs still in use by
 in-flight requests. A slot is reused only once no pair and no storage read in
