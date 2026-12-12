@@ -1484,3 +1484,28 @@ fn migrate_status_reports_rocksdb_admission_refusals_as_json() -> eyre::Result<(
     assert_eq!(status["target_version"], 1);
     Ok(())
 }
+
+#[test]
+fn migrate_status_reports_unreadable_active_generations_as_json() -> eyre::Result<()> {
+    for contents in [
+        "malformed",
+        r#"{"current":2,"retained":[0],"migration":null}"#,
+    ] {
+        let dir = TempDir::new()?;
+        let root = zinder_runtime::derive_canonical_path(dir.path());
+        let mut pointer = root.into_os_string();
+        pointer.push(".active");
+        std::fs::write(&pointer, contents)?;
+        let output = zinder_command(&["migrate", "status", "--json", "--data-dir"])
+            .arg(dir.path())
+            .output()?;
+        assert!(!output.status.success());
+        let status: serde_json::Value = serde_json::from_slice(&output.stdout)?;
+        assert_eq!(status["engine"], "rocksdb");
+        assert_eq!(status["status"], "refused");
+        assert_eq!(status["reason"], "PATH_UNAVAILABLE");
+        assert!(status["schema_version"].is_null());
+        assert_eq!(std::fs::read_to_string(&pointer)?, contents);
+    }
+    Ok(())
+}

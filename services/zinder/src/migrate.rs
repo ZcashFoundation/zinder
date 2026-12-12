@@ -99,7 +99,7 @@ fn report_refusal(action: MigrationAction, engine: StorageEngine, target: u16, r
 
 #[allow(clippy::print_stdout, reason = "migration reports are CLI output")]
 async fn migrate_rocksdb(root: std::path::PathBuf, action: MigrationAction) -> Result<(), String> {
-    use zinder_store::{RocksDbCanonicalStore, RocksDbMigration};
+    use zinder_store::{CanonicalStoreError, RocksDbCanonicalStore, RocksDbMigration};
 
     let operation = match action {
         MigrationAction::Status { .. } | MigrationAction::Plan => RocksDbMigration::Status,
@@ -114,19 +114,16 @@ async fn migrate_rocksdb(root: std::path::PathBuf, action: MigrationAction) -> R
             .map_err(|error| error.to_string())?
             .map_err(|error| {
                 let target = zinder_store::CANONICAL_STORE_SCHEMA_VERSION;
-                if let zinder_store::CanonicalStoreError::Header(refusal) = &error {
-                    report_refusal(
-                        action,
-                        StorageEngine::Rocksdb,
-                        target,
-                        header_reason(*refusal),
-                    );
-                } else if let zinder_store::CanonicalStoreError::AdmissionRefused {
-                    reason, ..
-                } = &error
-                {
-                    report_refusal(action, StorageEngine::Rocksdb, target, reason);
-                }
+                let reason = if let CanonicalStoreError::Header(refusal) = &error {
+                    header_reason(*refusal)
+                } else if let CanonicalStoreError::AdmissionRefused { reason, .. } = &error {
+                    reason.as_str()
+                } else if matches!(error, CanonicalStoreError::PathUnavailable { .. }) {
+                    "PATH_UNAVAILABLE"
+                } else {
+                    return error.to_string();
+                };
+                report_refusal(action, StorageEngine::Rocksdb, target, reason);
                 error.to_string()
             })?;
     if matches!(action, MigrationAction::Status { json: true }) {

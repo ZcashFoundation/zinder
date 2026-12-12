@@ -74,7 +74,8 @@ across the cluster, so use them only within one trust boundary.
 3. Start the writer and readers without the owner URL. `zinder index`,
    `zinder serve`, and `zinder run <role>` refuse PostgreSQL connections with
    object creation, temporary object, or role administration privileges.
-   Keep runtime logins separate from owners of the schema and its relations.
+   Keep runtime logins separate from owners of the database, every non-system
+   schema in it, and every relation in the Zinder schema.
    Zinder checks the login, the active role, and every role the login can
    assume with `SET ROLE`. A startup role override still permits `RESET ROLE`.
    Check membership in owner roles even with `INHERIT FALSE`. Revoking

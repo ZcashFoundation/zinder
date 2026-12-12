@@ -92,3 +92,56 @@ fn migration_abort_preserves_the_original_until_cutover() -> TestResult {
     }
     Ok(())
 }
+
+#[test]
+fn migration_refuses_missing_replay_below_the_settled_checkpoint() -> TestResult {
+    let temp = TempDir::new()?;
+    let root = temp.path().join("canonical");
+    let store = published_loaded_store(&root, BlockHeight::new(8))?;
+    let db = &store.bounded_open.db;
+    let family = db
+        .cf_handle(LIVE_TAIL_BLOCK_COLUMN_FAMILY)
+        .ok_or("missing replay family")?;
+    let height = BlockHeight::new(2);
+    db.delete_cf(&family, encode_block_position(height))?;
+    drop(family);
+    drop(store);
+    assert!(matches!(
+        test_migration(&root, RocksDbMigration::Verify),
+        Err(CanonicalStoreError::MissingLiveTailReplay { height: missing }) if missing == height
+    ));
+    assert!(matches!(
+        test_migration(&root, RocksDbMigration::Apply),
+        Err(CanonicalStoreError::MissingLiveTailReplay { height: missing }) if missing == height
+    ));
+    test_migration(&root, RocksDbMigration::Abort)?;
+    assert_eq!(RocksDbCanonicalStore::active_path(&root)?, root);
+    Ok(())
+}
+
+#[test]
+fn migration_prune_resumes_without_a_retained_current_file() -> TestResult {
+    let temp = TempDir::new()?;
+    let root = temp.path().join("canonical");
+    drop(published_loaded_store(&root, BlockHeight::new(3))?);
+    test_migration(&root, RocksDbMigration::Apply)?;
+    let view = root.join("views");
+    std::fs::create_dir(&view)?;
+    let independent = view.join("example");
+    std::fs::write(&independent, b"preserve")?;
+    std::fs::remove_file(root.join("CURRENT"))?;
+    let files = std::fs::read_dir(&root)?.collect::<Result<Vec<_>, _>>()?;
+    assert!(
+        files
+            .iter()
+            .any(|entry| entry.path().extension().is_some_and(|ext| ext == "sst"))
+    );
+    assert_eq!(
+        test_migration(&root, RocksDbMigration::Prune)?.retained_generations,
+        0
+    );
+    assert_eq!(std::fs::read(&independent)?, b"preserve");
+    assert!(std::fs::read_dir(&root)?.all(|entry| entry.is_ok_and(|entry| entry.path() == view)));
+    test_migration(&root, RocksDbMigration::Verify)?;
+    Ok(())
+}

@@ -249,7 +249,11 @@ async fn run_probe(
 ) -> Result<(), IngestConfigError> {
     let command_config = config::load_ingest_config(config_path, overrides)?;
     let runtime_config = command_config.runtime_config;
-    admit_postgres_writer(&runtime_config).await?;
+    if let Some(pool) = postgres_writer_pool(&runtime_config) {
+        zinder_postgres::check_runtime_role(pool)
+            .await
+            .map_err(crate::CanonicalWriterError::from)?;
+    }
     validate_indexer_endpoint(runtime_config.node_source, "node", &runtime_config.node)?;
     let source = ingest_node_endpoint_for_target(runtime_config.node_source, &runtime_config.node)?;
     let activations =
@@ -297,16 +301,13 @@ async fn run_probe(
     Ok(())
 }
 
-async fn admit_postgres_writer(
+fn postgres_writer_pool(
     config: &crate::IngestRuntimeConfig,
-) -> Result<(), IngestConfigError> {
-    if let Some(settings) = &config.postgres_writer {
-        let pool = crate::writer::postgres_writer::build_postgres_pool_config(settings);
-        zinder_postgres::check_runtime_role(pool)
-            .await
-            .map_err(crate::CanonicalWriterError::from)?;
-    }
-    Ok(())
+) -> Option<zinder_postgres::PostgresPoolConfig> {
+    config
+        .postgres_writer
+        .as_ref()
+        .map(crate::writer::postgres_writer::build_postgres_pool_config)
 }
 
 async fn run_ingest(
@@ -355,7 +356,16 @@ async fn execute_ingest(
     termination: CancellationToken,
     ops_handle: Option<OpsEndpointHandle>,
 ) -> Result<(), IngestConfigError> {
-    admit_postgres_writer(&command_config.runtime_config).await?;
+    if let Some(pool) = postgres_writer_pool(&command_config.runtime_config) {
+        let Some(admission) = termination
+            .run_until_cancelled(zinder_postgres::wait_for_runtime_role(&pool))
+            .await
+        else {
+            shutdown_ops_endpoint(ops_handle).await?;
+            return Ok(());
+        };
+        admission.map_err(crate::CanonicalWriterError::from)?;
+    }
     let writer_readiness = writer_readiness_for(
         readiness.clone(),
         command_config.runtime_config.node.health.as_ref(),
