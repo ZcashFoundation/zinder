@@ -63,7 +63,7 @@ The loader enforces these rules:
 - `RUST_LOG` sets the log filter and has no TOML field. Unset or blank means `info`. A value that does not parse fails startup.
 - Every binary directly accepts both `*_path` and inline (`*_pem`, `bearer_token`) credentials natively, and derives unset canonical/wallet/explorer storage paths from `storage.data_dir` (defaulting to `/var/lib/zinder` when neither `storage.data_dir` nor explicit storage paths are overridden). See [single-volume deployment](../runbooks/deploying-single-volume.md).
 
-### Renamed keys
+### Unknown and removed keys
 
 The loader rejects unknown keys in TOML and the environment. When a key has a registered replacement, the error names the new key and its environment variable.
 
