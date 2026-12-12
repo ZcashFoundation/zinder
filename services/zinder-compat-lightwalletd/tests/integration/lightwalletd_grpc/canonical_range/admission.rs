@@ -67,7 +67,7 @@ async fn next_read(reads: &mut mpsc::UnboundedReceiver<GatedChunkRead>) -> Resul
     reads.recv().await.ok_or_else(|| eyre!("read gate closed"))
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "current_thread")]
 async fn canonical_encoded_reads_keep_fifo_order_and_capacity_across_cancellation() -> Result<()> {
     let chain = wallet_chain(10_000)?;
     let store = ReaderFixture::new(writer(&chain)?.into_serving_store_fixture()?)?;
@@ -112,7 +112,9 @@ async fn check_read_admission(
     drop(cancelled);
 
     let (call, blocked) = running.pop().ok_or_else(|| eyre!("no active read"))?;
+    assert!(!blocked.is_cancelled());
     drop(call);
+    assert!(blocked.is_cancelled());
     assert!(poll_once(&mut admission).is_pending());
     assert!(blocked.release.send(()).is_ok());
     admission.await;
@@ -140,7 +142,9 @@ async fn check_read_admission(
     assert_eq!((later.range.start.value(), later.range.end.value()), (2, 3));
     let mut after_disconnect = adapter.get_encoded_block_range(gated_range(1, 1));
     let mut admission = queue(&mut after_disconnect);
+    assert!(!later.is_cancelled());
     drop(stream);
+    assert!(later.is_cancelled());
     assert!(poll_once(&mut admission).is_pending());
     assert!(later.release.send(()).is_ok());
     admission.await;
