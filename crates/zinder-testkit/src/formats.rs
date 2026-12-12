@@ -184,6 +184,7 @@ pub fn vector(store: &str, version: u16, file: &str, encoded: &[u8]) -> Result<V
     );
     let path = fixtures(version).join(file);
     if writing() {
+        fs::create_dir_all(fixtures(version))?;
         fs::write(&path, encoded)?;
     }
     let golden = fs::read(&path)?;
@@ -194,11 +195,17 @@ pub fn vector(store: &str, version: u16, file: &str, encoded: &[u8]) -> Result<V
     Ok(golden)
 }
 
+/// Restores the v1 source used by migration and recovery tests.
+pub fn v1_checkpoint(name: &str, fresh: &Path, destination: &Path) -> Result<()> {
+    checkpoint(name, 1, fresh, destination)
+}
+
 /// Unpacks an immutable physical checkpoint into a new directory. During initial
 /// capture only, a missing seed is taken from the supplied production checkpoint.
-pub fn v1_checkpoint(name: &str, fresh: &Path, destination: &Path) -> Result<()> {
-    let path = fixtures(1).join(format!("{name}.zst"));
+pub fn checkpoint(name: &str, version: u16, fresh: &Path, destination: &Path) -> Result<()> {
+    let path = fixtures(version).join(format!("{name}.zst"));
     if writing() && !path.try_exists()? {
+        fs::create_dir_all(fixtures(version))?;
         let mut files = BTreeMap::new();
         capture_files(fresh, fresh, &mut files)?;
         if name == "canonical" {
@@ -208,12 +215,15 @@ pub fn v1_checkpoint(name: &str, fresh: &Path, destination: &Path) -> Result<()>
         let bytes = serde_json::to_vec(&files)?;
         fs::write(&path, zstd::encode_all(bytes.as_slice(), 12)?)?;
     }
-    restore_v1_checkpoint(name, destination)
+    restore_checkpoint(&path, destination)
 }
 
 /// Restores a frozen v1 checkpoint without consulting the current writer.
 pub fn restore_v1_checkpoint(name: &str, destination: &Path) -> Result<()> {
-    let path = fixtures(1).join(format!("{name}.zst"));
+    restore_checkpoint(&fixtures(1).join(format!("{name}.zst")), destination)
+}
+
+fn restore_checkpoint(path: &Path, destination: &Path) -> Result<()> {
     let files: BTreeMap<String, String> =
         serde_json::from_reader(zstd::Decoder::new(fs::File::open(path)?)?)?;
     fs::create_dir(destination)?;
@@ -259,40 +269,71 @@ fn capture_files(
 
 /// Counts and hashes every family in bytewise key order, requiring at least one encoded row.
 pub fn family_digests(path: &Path) -> Result<BTreeMap<String, (u64, String)>> {
+    partitioned_family_digests(path, |_, _| None)
+}
+
+/// Separates independently versioned rows in shared families while checking
+/// that every physical family has at least one row.
+pub fn partitioned_family_digests(
+    path: &Path,
+    partition: impl Fn(&str, &[u8]) -> Option<String>,
+) -> Result<BTreeMap<String, (u64, String)>> {
     let names = DB::list_cf(&Options::default(), path)?;
     let opened = open_bounded_rocksdb_read_only_probe(
         path,
         &names,
         RocksDbResourceBudget::for_local_tests(),
     )?;
-    let mut families = BTreeMap::new();
+    let mut families = BTreeMap::<String, (u64, Sha256)>::new();
     for name in names {
         let family = opened
             .db
             .cf_handle(&name)
             .ok_or_else(|| eyre!("missing family {name}"))?;
-        let mut hash = Sha256::new();
-        let mut count = 0;
+        let mut populated = false;
         for row in opened.db.iterator_cf(&family, IteratorMode::Start) {
             let (key, stored) = row?;
+            populated = true;
+            let group = partition(&name, &key).unwrap_or_else(|| name.clone());
+            let (count, hash) = families.entry(group).or_default();
             for part in [key.as_ref(), stored.as_ref()] {
                 hash.update(u64::try_from(part.len())?.to_be_bytes());
                 hash.update(part);
             }
-            count += 1;
+            *count += 1;
         }
         ensure!(
-            count > 0,
+            populated,
             "{}: empty column family {name}, add a fixture row through its writer",
             path.display()
         );
-        families.insert(name, (count, hex::encode(hash.finalize())));
     }
-    Ok(families)
+    Ok(families
+        .into_iter()
+        .map(|(name, (count, hash))| (name, (count, hex::encode(hash.finalize()))))
+        .collect())
 }
 
 #[test]
 fn formats_lock_covers_all_fixtures_and_migrations() -> Result<()> {
+    use std::collections::BTreeSet;
+    use zinder_materialized_views::MaterializedViewStore;
+
+    let lock: BTreeMap<String, serde_json::Value> =
+        serde_json::from_slice(&fs::read("../../formats.lock")?)?;
+    let locked: BTreeSet<_> = lock
+        .keys()
+        .filter_map(|key| key.strip_prefix("view:"))
+        .collect();
+    let bundled: BTreeSet<_> = MaterializedViewStore::bundled_consumers()
+        .iter()
+        .map(|schema| schema.name.as_str())
+        .collect();
+    assert_eq!(
+        locked, bundled,
+        "formats.lock must match the bundled view schemas"
+    );
+
     let checked = std::process::Command::new("python3")
         .arg("../../scripts/check-formats.py")
         .status()?;

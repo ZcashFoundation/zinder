@@ -1,186 +1,18 @@
 {
-  "block_production_time": [
-    2,
-    "796ae2354b2bd9522a2d06628f26008ba987b17c5d422c3c3f1e21991cbce91d"
-  ],
-  "block_production_time_coverage": [
-    1,
-    "000e3d5c5ad9db8fef4191739403b8d3b77af2153fe7f31295275ac90d08a321"
-  ],
-  "block_production_time_index": [
-    2,
-    "0cb773e425f479a88fa42e5c64849bfe55266addbc5500c01913c9ade0c3fcf9"
-  ],
-  "block_summary": [
-    2,
-    "34f658a3849a5e8978180bb92a5300acb470e93f970915e4136ce8ea74e685c0"
-  ],
   "chain_event_cursor": [
     16,
     "8a1dd05c0cce995341e7649e80c314d6e14116fd376ef748260c921db9695dad"
   ],
-  "commitment_root_search": [
-    4,
-    "7665ad61b6bb6ecb7ad60891209ca9ad256bb5eaac802afb42e3705539db50f9"
-  ],
-  "commitment_root_search_coverage": [
-    1,
-    "8f18394843bc48d50c70fa0755b6c56e3ab7a5205ece494ca0817844b5c80fc4"
-  ],
-  "commitment_root_search_index": [
-    2,
-    "56515a7075cbc46fafc124390b09f2112cf3848820e30028c821dfd635074a21"
-  ],
   "consumer_metadata": [
-    24,
-    "f913748f3f34e6e75d3e0dec6547c2ab058a6af6cd73e45d34e4b713168168ad"
-  ],
-  "conventional_fee_distribution": [
-    2,
-    "1be2756e9dc336af341549c4df0a1266d19894bae66a27e20e0a5a63dc2c49aa"
-  ],
-  "conventional_fee_distribution_coverage": [
-    1,
-    "bc382b36274f44cb901eee3070bd7808bcf5520db05801c473ed2b445ef8f704"
-  ],
-  "conventional_fee_distribution_day": [
-    2,
-    "bceee343633621000c65da670d3b868ae84cb3bd05effee0fc1a2360eaa1ddf1"
-  ],
-  "conventional_fee_distribution_index": [
-    2,
-    "0cb773e425f479a88fa42e5c64849bfe55266addbc5500c01913c9ade0c3fcf9"
+    6,
+    "8c1693edba7fe5c39e24a46e55bec693a5101b5133cc5eea52e5a3294c585866"
   ],
   "default": [
     1,
     "c8b1c00006e493dceaebbd229e329ef717ab3a9cc9d52731fb04595071aacb29"
   ],
-  "ironwood_migration_pool_totals": [
-    2,
-    "7b05d7a4d2c8a02cea1bc4664b2bc6ca2a4cfb2c497926a54860eace1f67c8c7"
-  ],
-  "ironwood_migrations": [
-    1,
-    "30771b0be05f8a4cb71c7084ac0a0d959f31dc08f7e57b373a731f1f85b935bc"
-  ],
-  "mempool_event_counts": [
-    1,
-    "ff534ee2ef07c96aa44105c1d5604720549036864bcba1f35760fe07d4511b94"
-  ],
   "mempool_event_cursor": [
     1,
     "168ad3b6fd75299235e01a793baabeebfd02d577e26dd680cb30058a5ad7cee5"
-  ],
-  "paid_fee_distribution": [
-    2,
-    "43777d62478213da70eb32f5aa179e658316584869ca56f23d161f9fd1a4c087"
-  ],
-  "paid_fee_distribution_coverage": [
-    1,
-    "bc382b36274f44cb901eee3070bd7808bcf5520db05801c473ed2b445ef8f704"
-  ],
-  "paid_fee_distribution_day": [
-    2,
-    "075bb81cd243eae49d98f2b2c2798b2f5e6418e2a98ed7f78ef521233fcbc08a"
-  ],
-  "paid_fee_distribution_index": [
-    2,
-    "0cb773e425f479a88fa42e5c64849bfe55266addbc5500c01913c9ade0c3fcf9"
-  ],
-  "recent_transactions": [
-    4,
-    "7db33b3c44fc51809a6bcc9936d19ba71bc7d4f1efd563ccc7e7e9a645976160"
-  ],
-  "reorg_incidents": [
-    1,
-    "5c9a70162b8431109aa3705022f368f1a1c1ba6da3e95f5b67f44c424590ddbb"
-  ],
-  "transaction_component_summary": [
-    2,
-    "1f3b926596f1ee792c13f4259168a01f1c50342b106711c9a1ebed5fdd85c712"
-  ],
-  "transaction_component_summary_coverage": [
-    1,
-    "bc382b36274f44cb901eee3070bd7808bcf5520db05801c473ed2b445ef8f704"
-  ],
-  "transaction_component_summary_day": [
-    2,
-    "5dd7cbee1f60d2dcf13a49a7ec61dae7fe054c3e35a070b14b5c6a6615709893"
-  ],
-  "transaction_component_summary_index": [
-    2,
-    "0cb773e425f479a88fa42e5c64849bfe55266addbc5500c01913c9ade0c3fcf9"
-  ],
-  "transaction_fees": [
-    2,
-    "32dda5431653dbfac37765c6e8582c9f3762af23c6139be25e2014d56fddf6cf"
-  ],
-  "transaction_fees_index": [
-    2,
-    "c7b86ba2d03c5b8c0a07ac787a83b582d8ce219d0f3b911d75f3a2d0c8b5177e"
-  ],
-  "transaction_history": [
-    4,
-    "8a0141d5977a29ea8a2fb7a88151fc98fe96a0a0aed1e5eda44b097b3e7573a3"
-  ],
-  "transparent_address_activity": [
-    4,
-    "4f15e0f39e3dcab69be0659809822aa63efd4578c84c65569ec7a15e0b3bdfcb"
-  ],
-  "transparent_address_activity_index": [
-    2,
-    "b44f9f9dcb78e26d2ac191735c3f2a7b4577de1eef009db2c27a50f84b38eed4"
-  ],
-  "transparent_address_deltas": [
-    5,
-    "1fa71ba81e848b564e6cc605441c16e79a95cde5a2dc95bf10041f2a3aff9c51"
-  ],
-  "transparent_address_deltas_index": [
-    2,
-    "af90e76831c67b68ea4e1a39cdc46d573e2dacb6264697092592ba204e958952"
-  ],
-  "transparent_address_ranking_index": [
-    3,
-    "9363b6c08b658bc209b476385cd78a149adf6c500a835c70bd4aa48655554f74"
-  ],
-  "transparent_address_ranking_metadata": [
-    1,
-    "4dc3e5e66b6ae96ce14ebb9be0529c31b5ee446fc8db8390f36cd2e7b9855a0b"
-  ],
-  "transparent_address_ranking_summary": [
-    3,
-    "753c857611119a74dcb369c5deef0f400556445f5e1b3c77186d124900bf9594"
-  ],
-  "transparent_address_ranking_undo": [
-    1,
-    "44db3856a911591d64d4bc5cdd65da7e356e82720d0db7e14fbc95daf4102583"
-  ],
-  "transparent_outpoint_spend": [
-    1,
-    "0c0e4c41bc2e7444cf1055fee8db5e8a97cb9a226cedf958d429df95a450be8d"
-  ],
-  "transparent_outpoint_spend_index": [
-    2,
-    "a365e5b65f14c2e9ed30306781654c5694a0730ad897f5b3400ebf0aaf83a0e3"
-  ],
-  "value_pool_balance_history": [
-    1,
-    "554d2ed79fbd3c32141c7e325635b968569c1644afd9af1c73a856c21bc805cc"
-  ],
-  "value_pool_balance_history_metadata": [
-    3,
-    "6f9eb1951925817fcdb627f4cf84bae04e31bbedb6df0de185ed8da31af1fb29"
-  ],
-  "value_pool_flow_history": [
-    1,
-    "e2be95b529d7115dc3b5e1a69f189b9137eed89d4ebd822188935884914fa62f"
-  ],
-  "value_pool_flow_history_coverage": [
-    3,
-    "045409c7bfc34c190c74e49a5b692269b5dc1f70ec9509bb526d68da944465f9"
-  ],
-  "value_pool_flow_history_index": [
-    2,
-    "44652f34c1ef245f19d9f0bfdb807c652e70acdda9fad7c9b03d49263abc640c"
   ]
 }

@@ -1288,6 +1288,71 @@ fn golden_views() -> TestResult<ReplayStore> {
     Ok(replay)
 }
 
+type ViewDigests = BTreeMap<String, (u64, String)>;
+
+fn view_digests(path: &std::path::Path) -> eyre::Result<ViewDigests> {
+    use zinder_materialized_views::MaterializedViewStoreTable;
+
+    zinder_testkit::formats::partitioned_family_digests(path, |family, key| {
+        if family != MaterializedViewStoreTable::ConsumerMetadata.column_family_name() {
+            return None;
+        }
+        let name = key.strip_prefix(b"\x00\x03consumer_schema:")?;
+        Some(format!("manifest:{}", std::str::from_utf8(name).ok()?))
+    })
+}
+
+fn check_view_vectors(mut fresh: ViewDigests, frozen: &ViewDigests) -> eyre::Result<()> {
+    use zinder_materialized_views::MATERIALIZED_VIEW_STORE_FORMAT_VERSION;
+    use zinder_testkit::formats;
+
+    for schema in MaterializedViewStore::bundled_consumers() {
+        let name = schema.name.as_str();
+        let manifest = format!("manifest:{name}");
+        let mut owned = ViewDigests::new();
+        for family in schema
+            .column_families
+            .iter()
+            .copied()
+            .chain([manifest.as_str()])
+        {
+            let digest = fresh
+                .remove(family)
+                .ok_or_else(|| eyre::eyre!("view:{name}: missing {family}"))?;
+            owned.insert(family.to_owned(), digest);
+        }
+        formats::vector(
+            &format!("view:{name}"),
+            schema.schema_version,
+            &format!("view-{name}.json"),
+            &serde_json::to_vec_pretty(&owned)?,
+        )?;
+        if schema.schema_version == 1 || frozen.get(&manifest) == owned.get(&manifest) {
+            for (family, digest) in owned {
+                assert_eq!(
+                    frozen.get(&family),
+                    Some(&digest),
+                    "view:{name}: checkpoint differs for {family}"
+                );
+            }
+        }
+    }
+    formats::vector(
+        "views",
+        MATERIALIZED_VIEW_STORE_FORMAT_VERSION,
+        "views.json",
+        &serde_json::to_vec_pretty(&fresh)?,
+    )?;
+    for (family, digest) in fresh {
+        assert_eq!(
+            frozen.get(&family),
+            Some(&digest),
+            "views: checkpoint differs for {family}"
+        );
+    }
+    Ok(())
+}
+
 #[test]
 fn golden_format_view_container() -> eyre::Result<()> {
     use zinder_materialized_views::MATERIALIZED_VIEW_STORE_FORMAT_VERSION;
@@ -1298,28 +1363,22 @@ fn golden_format_view_container() -> eyre::Result<()> {
     let fresh = root.path().join("fresh");
     rebuilt.store.create_checkpoint(&fresh)?;
     let golden = root.path().join("views");
-    formats::v1_checkpoint("views", &fresh, &golden)?;
-    let rows = formats::family_digests(&fresh)?;
-    formats::vector(
+    formats::checkpoint(
         "views",
         MATERIALIZED_VIEW_STORE_FORMAT_VERSION,
-        "views.json",
-        &serde_json::to_vec_pretty(&rows)?,
-    )?;
-    assert_eq!(
-        formats::family_digests(&golden)?,
-        rows,
-        "views: v1 differs from rebuilt container"
-    );
-    let reopened = MaterializedViewStore::open_explorer_views(
+        &fresh,
         &golden,
-        MaterializedViewStoreOptions {
-            sync_writes: false,
-            consumers: MaterializedViewStore::bundled_consumers(),
-            rocksdb_resource_budget: RocksDbResourceBudget::for_local_tests(),
-            reorg_policy: Some(CanonicalReorgPolicy::new(FIXTURE_REORG_WINDOW_BLOCKS)?),
-        },
     )?;
+    check_view_vectors(view_digests(&fresh)?, &view_digests(&golden)?)?;
+    let options = MaterializedViewStoreOptions {
+        sync_writes: false,
+        consumers: MaterializedViewStore::bundled_consumers(),
+        rocksdb_resource_budget: RocksDbResourceBudget::for_local_tests(),
+        reorg_policy: Some(CanonicalReorgPolicy::new(FIXTURE_REORG_WINDOW_BLOCKS)?),
+    };
+    // Only the materializer can reset a stale consumer in the frozen checkpoint.
+    MaterializedViewStore::repair_explorer_views(&golden, options)?;
+    let reopened = MaterializedViewStore::open_explorer_views(&golden, options)?;
     assert!(reopened.has_explorer_view_manifest());
     Ok(())
 }
