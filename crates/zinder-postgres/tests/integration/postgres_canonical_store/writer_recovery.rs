@@ -152,3 +152,59 @@ async fn a_rolled_back_first_claim_can_retry_against_the_preceding_term() -> Res
     driver.abort();
     env.cleanup().await
 }
+
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn disconnect_before_returning_cannot_displace_a_replacement() -> Result<()> {
+    for vacant in [false, true] {
+        check_pre_returning_disconnect(vacant).await?;
+    }
+    Ok(())
+}
+
+async fn check_pre_returning_disconnect(vacant: bool) -> Result<()> {
+    let env = PostgresTestEnv::setup("claim_sent").await?;
+    let reorg = CanonicalReorgPolicy::new(10)?;
+    let initial = build_fee_test_writer(&env).await?;
+    let schema = &env.schema_name;
+    let (client, connection) =
+        tokio_postgres::connect(env.write_url.expose_secret(), NoTls).await?;
+    let driver = tokio::spawn(connection);
+    let initial_term = if vacant {
+        client
+            .batch_execute(&format!("DELETE FROM {schema}.canonical_writer_fence"))
+            .await?;
+        0
+    } else {
+        initial.lease_term()
+    };
+    client
+        .batch_execute(&format!(
+            "CREATE FUNCTION {schema}.disconnect() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN
+             PERFORM pg_terminate_backend(pg_backend_pid());
+             RETURN NEW;
+         END $$;
+         CREATE TRIGGER disconnect BEFORE INSERT OR UPDATE ON {schema}.canonical_writer_fence
+             FOR EACH ROW EXECUTE FUNCTION {schema}.disconnect();"
+        ))
+        .await?;
+    let new_config = || env.writer_config("fee-test", 2, Duration::from_secs(60));
+    let original = new_config();
+    let failure = open(original.clone(), reorg).await;
+    assert!(failure.is_err_and(|error| error.is_connection_failure()));
+    client
+        .batch_execute(&format!(
+            "DROP TRIGGER disconnect ON {schema}.canonical_writer_fence"
+        ))
+        .await?;
+    let replacement = open(new_config(), reorg).await?;
+    assert_eq!(replacement.lease_term(), initial_term + 1);
+    assert!(matches!(
+        open(original, reorg).await,
+        Err(PostgresStoreError::WriterFenceLost { .. })
+    ));
+    replacement.renew_lease().await?;
+    driver.abort();
+    env.cleanup().await
+}
