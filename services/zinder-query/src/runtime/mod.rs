@@ -213,9 +213,29 @@ async fn serve_query(
     listener: Option<TcpListener>,
 ) -> Result<(), QueryConfigError> {
     let startup_cancel = runtime.shutdown_requested();
+    let mut ops_handle = spawn_ops_endpoint_for(
+        RuntimeService::Query,
+        query_config.ops_listen_addr,
+        env!("CARGO_PKG_VERSION"),
+        encode_zinder_native_chain_name(query_config.network),
+        readiness.clone(),
+        Arc::from([]),
+    )
+    .await?;
+    tokio::select! {
+        error = zinder_runtime::OpsEndpointHandle::startup_failure(ops_handle.as_mut()) => return Err(error.into()),
+        () = startup_cancel.cancelled() => return Ok(()),
+        admission = crate::wait_for_reader_store_admission(
+            &query_config.storage,
+            Some(&query_config.wallet_primary_path),
+            query_config.network,
+            &readiness,
+        ) => admission?,
+    }
     let serving_readiness = WalletServingReadiness::new(readiness.clone());
     let admit_ingest_control_phase = StartupPhase::AdmitIngestControl.start();
     let ingest_control = tokio::select! {
+        error = zinder_runtime::OpsEndpointHandle::startup_failure(ops_handle.as_mut()) => return Err(error.into()),
         outcome = AdmittedIngestControl::connect(
             &query_config.ingest_control_addr,
             query_config.ingest_control_bearer_token.as_ref(),
@@ -238,15 +258,6 @@ async fn serve_query(
     let node_broadcast =
         build_node_broadcast(query_config.node.as_ref(), &query_config.node_fallbacks)?;
 
-    let mut ops_handle = spawn_ops_endpoint_for(
-        RuntimeService::Query,
-        query_config.ops_listen_addr,
-        env!("CARGO_PKG_VERSION"),
-        encode_zinder_native_chain_name(query_config.network),
-        readiness.clone(),
-        Arc::from([]),
-    )
-    .await?;
     let open_storage_phase = StartupPhase::OpenStorage.start();
     let pair_config = WalletServingPairConfig {
         canonical_primary_path: query_config.storage.path.clone(),

@@ -314,8 +314,10 @@ fn build_router(
         metrics,
     };
     let status = PublicStatus::new(readiness.clone(), server.clone());
+    let healthz_readiness = readiness.clone();
     let healthz_body = HealthzBody {
         status: "alive",
+        reason: None,
         service: server.service_name,
         version: server.service_version,
         git_commit: BUILD_GIT_COMMIT,
@@ -337,6 +339,11 @@ fn build_router(
             "/healthz",
             get(move || {
                 let mut body = healthz_body.clone();
+                body.reason = healthz_readiness
+                    .report()
+                    .cause
+                    .store_admission_reason()
+                    .map(|reason| reason.as_str_name());
                 body.capabilities = capabilities.get().cloned().unwrap_or_default();
                 async move { (StatusCode::OK, Json(body)) }
             }),
@@ -444,6 +451,8 @@ struct MetricsState {
 #[derive(Clone, Serialize)]
 struct HealthzBody {
     status: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reason: Option<&'static str>,
     service: &'static str,
     version: &'static str,
     git_commit: &'static str,
