@@ -8,6 +8,20 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 
+## [0.40.0] - 2026-12-12
+
+**Upgrade class:** `compatible` — Reversible by redeploying the previous release against the same store and schema.
+
+### Added
+
+- The zinder-ingest writer and every canonical store reader now record how long their store admission spent opening RocksDB, checking store control, admitting settled segments, and checking the READY publication, in the zinder_store_canonical_admission_phase_duration_seconds histogram and the canonical_store_admission_timed log event. The wallet_serving_pair_publisher_generation_opened event also reports canonical_open_ms and wallet_open_ms, so operators can see which store slows a wallet reader's startup. ([#1141](https://github.com/ZcashFoundation/zinder/pull/1141))
+
+### Changed
+
+- A lightwalletd `GetBlock` for a settled height whose segment files are not open in the reader cache now opens the shielded and supplement readers at the same time and asks the kernel to read ahead the index, slab, and chunk bytes the block needs. A cold read waits for about three dependent disk reads instead of six, which roughly halves its latency on local disks and on disks with a 1 ms read latency. Verification is unchanged. On a cold read the `shielded_reader` and `supplement_reader` phases of `zinder_store_settled_unary_read_phase_duration_seconds` overlap, so the phases can sum to more than the read took. ([#1140](https://github.com/ZcashFoundation/zinder/pull/1140))
+- On hosts where kernel `fs-verity` protects settled segment files, the first read of a shielded row no longer hashes its payload when an admission already checked that file's payloads. The primary relies on its own admission. A secondary, such as the query runtime, relies on the segments the primary's segment verification record lists, so it still hashes a segment sealed since the primary's last admission. Admission now checks every shielded payload digest on these hosts as well, so signed snapshot bootstrap, checkpoint and recovery admission, and the primary's rolling rescan each take one more SHA-256 pass over the shielded payloads they scan. The segment verification record moves to format version 2, so the first reopen after the upgrade rescans every settled segment, and until then secondaries hash every first read. Page-digest stores, PostgreSQL, and HTTP segment sources still check the digest on every read. ([#1142](https://github.com/ZcashFoundation/zinder/pull/1142))
+
+
 ## [0.39.0] - 2026-12-12
 
 **Upgrade class:** `compatible` — Reversible by redeploying the previous release against the same store and schema.

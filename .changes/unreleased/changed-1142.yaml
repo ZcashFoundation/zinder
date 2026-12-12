@@ -1,7 +1,0 @@
-kind: changed
-body: On hosts where kernel `fs-verity` protects settled segment files, the first read of a shielded row no longer hashes its payload when an admission already checked that file's payloads. The primary relies on its own admission. A secondary, such as the query runtime, relies on the segments the primary's segment verification record lists, so it still hashes a segment sealed since the primary's last admission. Admission now checks every shielded payload digest on these hosts as well, so signed snapshot bootstrap, checkpoint and recovery admission, and the primary's rolling rescan each take one more SHA-256 pass over the shielded payloads they scan. The segment verification record moves to format version 2, so the first reopen after the upgrade rescans every settled segment, and until then secondaries hash every first read. Page-digest stores, PostgreSQL, and HTTP segment sources still check the digest on every read.
-time: 2026-12-12T11:40:30.651397021Z
-custom:
-    Bump: patch
-    PR: "1142"
-    Upgrade: compatible
