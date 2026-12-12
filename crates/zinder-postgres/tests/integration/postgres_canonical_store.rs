@@ -4876,7 +4876,7 @@ async fn runtime_role_admission_uses_the_catalog_despite_the_login_search_path()
                  GRANT {intermediary} TO {member} WITH INHERIT FALSE, SET FALSE"
             ))
             .await?;
-        assert_predefined_role_refused(&pool, PostgresRuntimeRole::Reader, "pg_monitor").await?;
+        assert_privileged_role_refused(&pool, PostgresRuntimeRole::Reader, "pg_monitor").await?;
         db.admin
             .batch_execute(&format!("REVOKE pg_monitor FROM {intermediary}"))
             .await?;
@@ -5021,7 +5021,7 @@ async fn runtime_refuses_create_reachable_only_through_set_role() -> Result<()> 
 
 #[tokio::test]
 #[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
-async fn runtime_refuses_predefined_roles_for_readers_and_writers() -> Result<()> {
+async fn runtime_refuses_privileged_roles_for_readers_and_writers() -> Result<()> {
     check_runtime_database("server_access", async |env, db| {
         for (group, role, membership) in [
             (
@@ -5049,11 +5049,34 @@ async fn runtime_refuses_predefined_roles_for_readers_and_writers() -> Result<()
                 db.admin
                     .batch_execute(&format!("GRANT {elevated} TO {name} WITH {membership}"))
                     .await?;
-                assert_predefined_role_refused(&pool, role, elevated).await?;
+                assert_privileged_role_refused(&pool, role, elevated).await?;
                 db.admin
                     .batch_execute(&format!("REVOKE {elevated} FROM {name}"))
                     .await?;
                 zinder_postgres::check_runtime_role(pool.clone(), role).await?;
+            }
+
+            let intermediary = db.fresh_role_name();
+            let indirect = db.fresh_role_name();
+            db.admin
+                .batch_execute(&format!(
+                    "CREATE ROLE {intermediary} NOLOGIN;
+                     CREATE ROLE {indirect} NOLOGIN;
+                     GRANT {indirect} TO {intermediary};
+                     GRANT {intermediary} TO {name} WITH {membership}"
+                ))
+                .await?;
+            for principal in [name, indirect.as_str()] {
+                for attribute in ["REPLICATION", "BYPASSRLS"] {
+                    db.admin
+                        .batch_execute(&format!("ALTER ROLE {principal} {attribute}"))
+                        .await?;
+                    assert_privileged_role_refused(&pool, role, attribute).await?;
+                    db.admin
+                        .batch_execute(&format!("ALTER ROLE {principal} NO{attribute}"))
+                        .await?;
+                    zinder_postgres::check_runtime_role(pool.clone(), role).await?;
+                }
             }
         }
         Ok(())
@@ -5091,7 +5114,7 @@ async fn runtime_refuses_admin_membership_without_inherit_or_set() -> Result<()>
     .await
 }
 
-async fn assert_predefined_role_refused(
+async fn assert_privileged_role_refused(
     pool: &PostgresPoolConfig,
     role: PostgresRuntimeRole,
     elevated: &str,
@@ -5099,11 +5122,16 @@ async fn assert_predefined_role_refused(
     let error = zinder_postgres::check_runtime_role(pool.clone(), role)
         .await
         .err()
-        .ok_or_else(|| eyre!("admitted {elevated} membership for {role:?}"))?;
+        .ok_or_else(|| eyre!("admitted {elevated} for {role:?}"))?;
     assert!(error.is_fatal_for_reader() && error.is_fatal_for_writer());
+    let expected = if elevated.starts_with("pg_") {
+        "predefined PostgreSQL role"
+    } else {
+        elevated
+    };
     assert!(
         matches!(error, PostgresStoreError::AdmissionRefused { reason }
-        if reason.contains("predefined PostgreSQL role"))
+        if reason.contains(expected))
     );
     Ok(())
 }
