@@ -216,7 +216,8 @@ impl RocksDbCanonicalSecondary {
             .validate()
             .map_err(|reason| CanonicalStoreError::InvalidResourceBudget { reason })?;
         let root = primary_path;
-        let generation = super::RocksDbCanonicalStore::active_generation(root)?;
+        let generations = super::RocksDbCanonicalStore::admitted_generations(root)?;
+        let generation = generations.current;
         let selected = crate::generation::path(root, generation).map_err(|source| {
             CanonicalStoreError::PathUnavailable {
                 path: root.to_owned(),
@@ -230,10 +231,16 @@ impl RocksDbCanonicalSecondary {
                 source,
             }
         })?;
-        if secondary_path == primary_path {
+        if generations
+            .contains_directory(root, secondary_path)
+            .map_err(|source| CanonicalStoreError::PathUnavailable {
+                path: secondary_path.to_owned(),
+                source,
+            })?
+        {
             return Err(CanonicalStoreError::admission(
                 &primary_path,
-                "secondary metadata path must differ from the canonical primary path",
+                "secondary metadata path must differ from the logical primary and every active or retained generation",
             ));
         }
         require_exact_primary_column_family_metadata(&primary_path)?;
