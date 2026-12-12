@@ -302,6 +302,12 @@ fn ready_admission_records_its_segment_verification_and_refuses_a_later_rewrite(
     let temporary = TempDir::new()?;
     let store_path = temporary.path().join("canonical");
     drop(published_sealed_store(&store_path)?);
+    // A file sealed with fs-verity cannot be opened for writing, so each
+    // segment becomes an identical plain file before the record stamps it.
+    for (kind, _) in SEGMENT_FORMATS {
+        let segment = sealed_segment_file(&store_path, kind)?;
+        replace_file(&segment, &fs::read(&segment)?)?;
+    }
     let record = store_path.join(
         crate::canonical_store::settled_segments::verification_record::SEGMENT_VERIFICATION_RECORD_FILE_NAME,
     );

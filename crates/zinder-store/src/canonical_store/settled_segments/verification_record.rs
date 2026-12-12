@@ -11,7 +11,7 @@
 //! of a large store.
 //!
 //! After an admission that succeeds, the primary records, for each stride,
-//! the digest of its pinned index entry and the device, inode, length, and
+//! the digest of its pinned index entry and the inode, length, and
 //! modification time of each of its files. A later admission skips the
 //! payload stream for a stride only when its pinned entry and every one of
 //! its files still match that record. Any rewrite, replacement, truncation,
@@ -21,9 +21,22 @@
 //! recorded corpus, so that every unchanged file is streamed again within
 //! that many admissions.
 //!
+//! The stamp leaves out the device ID. A store restored from a block-level
+//! volume snapshot, or a volume attached under another device number, keeps
+//! every inode, length, modification time, and byte, so it is the same
+//! verified corpus under a new device ID. A copy made file by file gets new
+//! inodes and streams again. The inode change time is left out too, because
+//! a recursive ownership or mode change on mount moves it on every file
+//! without changing any byte.
+//!
 //! The record is only an optimization: a record that is missing, unreadable,
-//! of another version, or written for another database streams everything,
-//! as before. Reads never rely on it. Without kernel `fs-verity` every served
+//! of another version, written for another database, or whose admission
+//! counters are inconsistent streams everything, as before. Admission removes
+//! the record, durably, before it lets the record skip any stride, and
+//! streams everything when it cannot. Only the admission that succeeds writes
+//! the next record, so a record that a failed replacement would leave behind
+//! cannot make later admissions repeat the same rolling share. Reads never
+//! rely on it. Without kernel `fs-verity` every served
 //! segment read verifies the payload it returns against the authenticated
 //! index, and with it the kernel verifies every page it reads.
 
@@ -66,21 +79,52 @@ pub(crate) fn verify_primary_segments_into_cache(
     entries: &[SettledSegmentIndexEntry],
     cache: &SettledSegmentReaderCache,
 ) -> Result<PrimarySegmentAdmission, SettledSegmentsError> {
+    verify_primary_segments_with_record_io(
+        store_root,
+        database_identity,
+        entries,
+        cache,
+        RecordIo::FILESYSTEM,
+    )
+}
+
+/// How admission removes and writes the record. Tests inject failures here.
+#[derive(Clone, Copy)]
+pub(super) struct RecordIo {
+    pub(super) remove: fn(&VerifiedDir) -> Result<(), SettledSegmentsError>,
+    pub(super) write:
+        fn(&SegmentVerificationRecord, &VerifiedDir) -> Result<(), SettledSegmentsError>,
+}
+
+impl RecordIo {
+    pub(super) const FILESYSTEM: Self = Self {
+        remove: SegmentVerificationRecord::remove,
+        write: SegmentVerificationRecord::write,
+    };
+}
+
+pub(super) fn verify_primary_segments_with_record_io(
+    store_root: &Path,
+    database_identity: &[u8],
+    entries: &[SettledSegmentIndexEntry],
+    cache: &SettledSegmentReaderCache,
+    record_io: RecordIo,
+) -> Result<PrimarySegmentAdmission, SettledSegmentsError> {
     let root_dir = VerifiedDir::open_existing(store_root, &[])?;
     let plan = SegmentScanPlan::from_record(
-        SegmentVerificationRecord::read(&root_dir, database_identity),
+        take_record(&root_dir, database_identity, record_io.remove),
         entries,
     );
     let outcomes =
         verify_pinned_segments_into_cache_with_plan(store_root, entries, false, cache, &plan)?;
     let record =
         SegmentVerificationRecord::after_admission(database_identity, entries, &outcomes, &plan);
-    if let Err(error) = record.write(&root_dir) {
+    if let Err(error) = (record_io.write)(&record, &root_dir) {
         tracing::warn!(
             target: "zinder::store",
             event = "segment_verification_record_not_written",
             %error,
-            "could not record the settled segment verification, so the next admission streams more segments"
+            "could not record the settled segment verification, so the next admission streams every segment"
         );
     }
     let admission = PrimarySegmentAdmission {
@@ -103,6 +147,34 @@ pub(crate) fn verify_primary_segments_into_cache(
     Ok(admission)
 }
 
+/// Reads the record and removes it from the store root before admission
+/// relies on it.
+///
+/// Only the admission that succeeds writes the next record. A record left
+/// on disk while admission skips strides would, if that admission could not
+/// replace it, make the next admission pick the same rolling share again.
+/// So a record that cannot be removed vouches for nothing, and admission
+/// streams every segment.
+fn take_record(
+    root_dir: &VerifiedDir,
+    database_identity: &[u8],
+    remove: fn(&VerifiedDir) -> Result<(), SettledSegmentsError>,
+) -> Option<SegmentVerificationRecord> {
+    let record = SegmentVerificationRecord::read(root_dir, database_identity)?;
+    match remove(root_dir) {
+        Ok(()) => Some(record),
+        Err(error) => {
+            tracing::warn!(
+                target: "zinder::store",
+                event = "segment_verification_record_not_removed",
+                %error,
+                "could not remove the settled segment verification record before relying on it, so admission streams every segment"
+            );
+            None
+        }
+    }
+}
+
 /// File name of the record in the canonical store root.
 pub(crate) const SEGMENT_VERIFICATION_RECORD_FILE_NAME: &str = "segments-verification-record.json";
 
@@ -114,10 +186,13 @@ const RECORD_FORMAT_VERSION: u32 = 1;
 const MAX_RECORD_BYTES: usize = 64 * 1024 * 1024;
 
 /// Identity of one opened segment file as the filesystem reports it.
+///
+/// It holds only what a block-level copy of the volume preserves, so a
+/// restored snapshot keeps its record. See the module documentation for why
+/// the device ID and the inode change time are left out.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub(crate) struct FileStamp {
     len: u64,
-    dev: u64,
     ino: u64,
     mtime_secs: i64,
     mtime_nanos: i64,
@@ -133,7 +208,6 @@ impl FileStamp {
         let metadata = file.metadata().ok()?;
         Some(Self {
             len: metadata.len(),
-            dev: metadata.dev(),
             ino: metadata.ino(),
             mtime_secs: metadata.mtime(),
             mtime_nanos: metadata.mtime_nsec(),
@@ -343,7 +417,40 @@ impl SegmentVerificationRecord {
             log_unusable_record("record belongs to another database");
             return None;
         }
+        if !record.has_consistent_admission_counters() {
+            log_unusable_record("record counts admissions inconsistently");
+            return None;
+        }
         Some(record)
+    }
+
+    /// Returns whether every stride was last streamed in an admission the
+    /// record counts, and the count can still advance.
+    ///
+    /// A stride that claims a later admission than the record counts would
+    /// sort after every other candidate and could escape the rolling
+    /// re-verification for far more than [`ROLLING_REVERIFICATION_DIVISOR`]
+    /// admissions.
+    fn has_consistent_admission_counters(&self) -> bool {
+        self.admissions < u64::MAX
+            && self
+                .strides
+                .iter()
+                .all(|stride| stride.verified_in_admission <= self.admissions)
+    }
+
+    /// Removes the record from `store_root`, if there is one, and syncs the
+    /// directory so that the removal survives a crash.
+    fn remove(store_root: &VerifiedDir) -> Result<(), SettledSegmentsError> {
+        match store_root.unlink_file(SEGMENT_VERIFICATION_RECORD_FILE_NAME) {
+            Err(SettledSegmentsError::Io(error))
+                if error.kind() == std::io::ErrorKind::NotFound =>
+            {
+                Ok(())
+            }
+            Err(error) => Err(error),
+            Ok(()) => store_root.sync(),
+        }
     }
 
     /// Replaces the record in `store_root` atomically.

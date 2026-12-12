@@ -226,18 +226,25 @@ digests).
 
 The canonical primary records each admission that succeeds in
 `segments-verification-record.json` in the store root: per stride, the
-SHA-256 of its pinned index entry and the device, inode, length, and
-modification time of each of its files. When the primary reopens, a stride
-whose pinned entry and files all still match skips the full-payload scans and
-the `ZSTSUP01`/`ZSBLKB01` range cross-check; every other check above still
-runs for it. Any rewrite, replacement, or truncation of a file, or a changed
-pin, streams the stride again and a mismatch still refuses the store. Each
-reopen also streams the 1/32 of recorded strides verified the most admissions
-ago, so every unchanged file is streamed again within 32 reopens. A missing,
-unreadable, or foreign record streams everything. Reads never rely on the
-record: without kernel `fs-verity` every settled read verifies the payload it
-returns against the authenticated index. Cold checkpoint admission and cold
-certification ignore the record and always stream.
+SHA-256 of its pinned index entry and the inode, length, and modification
+time of each of its files. When the primary reopens, a stride whose pinned
+entry and files all still match skips the full-payload scans and the
+`ZSTSUP01`/`ZSBLKB01` range cross-check; every other check above still runs
+for it. Any rewrite, replacement, or truncation of a file, or a changed pin,
+streams the stride again and a mismatch still refuses the store. Each reopen
+also streams the 1/32 of recorded strides verified the most admissions ago, so
+every unchanged file is streamed again within 32 reopens. The stamp leaves out
+the device ID and the inode change time, so a store restored from a
+block-level volume snapshot, or a recursive ownership change on mount, keeps
+the record; a file-by-file copy gets new inodes and streams again. A missing,
+unreadable, or foreign record, or one whose admission counters are
+inconsistent, streams everything. Admission removes the record before it
+relies on it and streams everything when it cannot, and only an admission
+that succeeds writes the next one, so a record that cannot be replaced never
+makes later reopens repeat the same rolling share. Reads never rely on the record: without kernel `fs-verity`
+every settled read verifies the payload it returns against the authenticated
+index. Cold checkpoint admission and cold certification ignore the record and
+always stream.
 
 ### Canonical read path
 
