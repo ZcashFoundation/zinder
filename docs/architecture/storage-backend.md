@@ -640,8 +640,9 @@ The previous generation remains until `zinder migrate prune`. Every
 secondary holds a shared lock on its generation directory. Pruning needs
 an exclusive lock on each retired directory. It removes generated sibling
 directories recursively, even if an earlier attempt already removed
-`CURRENT`. In the original directory it removes only canonical store files
-so independent views survive. It syncs the parent directory before dropping
+`CURRENT`. It keeps the original directory for ingest progress records,
+removing only canonical store files so independent views survive. It
+syncs the parent directory before dropping
 retired IDs from the pointer. Stop any remaining readers and retry after
 an interruption or a busy directory.
 Only a contiguous chain of registered adjacent steps permits a migration.

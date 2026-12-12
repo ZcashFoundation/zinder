@@ -68,13 +68,7 @@ fn migration_resumes_at_every_durable_boundary() -> TestResult {
             test_migration(&root, RocksDbMigration::Apply)?.retained_generations,
             1
         );
-        let reopened = RocksDbCanonicalStore::open_ready(
-            &root,
-            &crate::canonical_store::test_network_upgrade_activations(Network::ZcashTestnet)?,
-            RawBlobRetention::None,
-            CanonicalReorgPolicy::new(100)?,
-            RocksDbResourceBudget::for_local_tests(),
-        )?;
+        let reopened = reopen_migrated_store(&root)?;
         assert_eq!(
             reopened.ready_evidence().visible_sequence_digest,
             before.visible_sequence_digest
@@ -241,13 +235,7 @@ fn migration_keeps_the_original_when_a_sibling_fails_resumed_verification() -> T
     assert!(!target.exists());
     assert_eq!(RocksDbCanonicalStore::active_path(&root)?, root);
     RocksDbCanonicalStore::migrate(&root, Network::ZcashTestnet, RocksDbMigration::Verify)?;
-    let original = RocksDbCanonicalStore::open_ready(
-        &root,
-        &crate::canonical_store::test_network_upgrade_activations(Network::ZcashTestnet)?,
-        RawBlobRetention::None,
-        CanonicalReorgPolicy::new(100)?,
-        RocksDbResourceBudget::for_local_tests(),
-    )?;
+    let original = reopen_migrated_store(&root)?;
     assert_eq!(original.ready_evidence(), before);
     Ok(())
 }
@@ -311,13 +299,7 @@ fn migration_resumes_after_the_batch_that_raises_the_floor_and_clears_the_cursor
     selected.publish(&root, original)?;
     assert_eq!(RocksDbCanonicalStore::active_path(&root)?, root);
     RocksDbCanonicalStore::migrate(&root, Network::ZcashTestnet, RocksDbMigration::Verify)?;
-    let restored = RocksDbCanonicalStore::open_ready(
-        &root,
-        &crate::canonical_store::test_network_upgrade_activations(Network::ZcashTestnet)?,
-        RawBlobRetention::None,
-        CanonicalReorgPolicy::new(100)?,
-        RocksDbResourceBudget::for_local_tests(),
-    )?;
+    let restored = reopen_migrated_store(&root)?;
     assert_eq!(restored.ready_evidence(), before);
     Ok(())
 }
@@ -406,5 +388,120 @@ fn migration_retry_never_accepts_the_old_generation_after_a_floor_raise() -> Tes
             ))
         ));
     }
+    Ok(())
+}
+
+fn reopen_migrated_store(root: &Path) -> Result<RocksDbCanonicalStore, Box<dyn std::error::Error>> {
+    Ok(RocksDbCanonicalStore::open_ready(
+        root,
+        &testnet_activations()?,
+        RawBlobRetention::None,
+        CanonicalReorgPolicy::new(100)?,
+        RocksDbResourceBudget::for_local_tests(),
+    )?)
+}
+
+#[test]
+fn migration_prune_preserves_the_logical_directory_for_ingest_after_restart() -> TestResult {
+    let temp = TempDir::new()?;
+    let root = temp.path().join("canonical");
+    let before = published_loaded_store(&root, BlockHeight::new(3))?.ready_evidence();
+    test_migration(&root, RocksDbMigration::Apply)?;
+    test_migration(&root, RocksDbMigration::Prune)?;
+    let writer = reopen_migrated_store(&root)?;
+    assert_eq!(
+        writer.ready_evidence().visible_sequence_digest,
+        before.visible_sequence_digest
+    );
+    assert!(std::fs::read_dir(&root)?.next().is_none());
+    let record = root.join("tree-state-densification-watermark.json");
+    let staged = record.with_extension("json.tmp");
+    std::fs::write(&staged, b"{}")?;
+    std::fs::rename(staged, record)?;
+    Ok(())
+}
+
+fn run_migration_process(root: &Path, test: &str) -> TestResult {
+    let (_, module) = module_path!()
+        .split_once("::")
+        .ok_or("missing test module")?;
+    let output = std::process::Command::new(std::env::current_exe()?)
+        .current_dir(root)
+        .env("ZINDER_MIGRATION_TEST_CHILD", "1")
+        .args(["--exact", &format!("{module}::{test}"), "--nocapture"])
+        .output()?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && stdout.contains("1 passed"),
+        "{stdout}\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    Ok(())
+}
+
+#[test]
+fn migration_opens_current_and_parent_directory_paths() -> TestResult {
+    if std::env::var_os("ZINDER_MIGRATION_TEST_CHILD").is_some() {
+        let root = Path::new(".");
+        let before = reopen_migrated_store(root)?.ready_evidence();
+        assert_eq!(
+            test_migration(root, RocksDbMigration::Status)?.schema_version,
+            Some(1)
+        );
+        test_migration(root, RocksDbMigration::Apply)?;
+        std::fs::create_dir("canonical")?;
+        for alias in [root, Path::new("canonical/..")] {
+            assert_eq!(
+                test_migration(alias, RocksDbMigration::Status)?.schema_version,
+                Some(2)
+            );
+            assert_eq!(
+                reopen_migrated_store(alias)?
+                    .ready_evidence()
+                    .visible_sequence_digest,
+                before.visible_sequence_digest
+            );
+        }
+        return Ok(());
+    }
+    let temp = TempDir::new()?;
+    let root = temp.path().join("canonical");
+    drop(published_loaded_store(&root, BlockHeight::new(3))?);
+    run_migration_process(&root, "migration_opens_current_and_parent_directory_paths")?;
+    assert_eq!(
+        test_migration(&root, RocksDbMigration::Status)?.schema_version,
+        Some(2)
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn migration_excludes_a_writer_in_another_process() -> TestResult {
+    if std::env::var_os("ZINDER_MIGRATION_TEST_CHILD").is_some() {
+        let root = std::env::current_dir()?;
+        for action in [RocksDbMigration::Apply, RocksDbMigration::Prune] {
+            let err = test_migration(&root, action)
+                .err()
+                .ok_or("migration ignored the writer")?;
+            assert!(
+                matches!(&err, CanonicalStoreError::AdmissionRefused { reason, .. }
+                if reason.contains("stop the writer")),
+                "{err}"
+            );
+        }
+        return Ok(());
+    }
+    let temp = TempDir::new()?;
+    let root = temp.path().join("canonical");
+    let writer = published_loaded_store(&root, BlockHeight::new(3))?;
+    let before = writer.ready_evidence();
+    let sequence = writer.bounded_open.db.latest_sequence_number();
+    run_migration_process(&root, "migration_excludes_a_writer_in_another_process")?;
+    assert!(!temp.path().join("canonical.active").try_exists()?);
+    assert_eq!(writer.bounded_open.db.latest_sequence_number(), sequence);
+    drop(writer);
+    assert_eq!(reopen_migrated_store(&root)?.ready_evidence(), before);
+    test_migration(&root, RocksDbMigration::Apply)?;
     Ok(())
 }
