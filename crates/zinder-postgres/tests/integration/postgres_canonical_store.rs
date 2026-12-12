@@ -4489,6 +4489,36 @@ async fn runtime_refuses_create_reachable_only_through_set_role() -> Result<()> 
     }).await
 }
 
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn runtime_refuses_admin_membership_without_inherit_or_set() -> Result<()> {
+    check_runtime_database("admin_member", async |env, db| {
+        let login = db.login("zinder_reader").await?;
+        let creator = db.login("zinder_reader").await?;
+        let role = creator.username();
+        let member = login.username();
+        let schema = &env.schema_name;
+        db.admin
+            .batch_execute(&format!(
+                "GRANT {role} TO {member} WITH ADMIN TRUE, INHERIT FALSE, SET FALSE;
+             GRANT CREATE ON SCHEMA {schema} TO {role}"
+            ))
+            .await?;
+        let row = db
+            .admin
+            .query_one(
+                "SELECT has_schema_privilege($1::name, $2::text, 'CREATE'),
+                    pg_has_role($1::name, $3::name, 'SET')",
+                &[&member, &schema, &role],
+            )
+            .await?;
+        assert!(!row.get::<_, bool>(0));
+        assert!(!row.get::<_, bool>(1));
+        runtime_refuses_login(&login, schema).await
+    })
+    .await
+}
+
 async fn runtime_refuses_login(url: &url::Url, schema: &str) -> Result<()> {
     let pool = PostgresPoolConfig::new(url.as_str().to_owned().into(), schema);
     let error = zinder_postgres::check_runtime_role(pool)
