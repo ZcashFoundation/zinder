@@ -38,7 +38,7 @@ pub fn regtest_writer() -> Result<CanonicalWriterFixture> {
         .ok_or_else(|| eyre!("missing credit block"))?;
     let credit = TransparentUnspentOutput::new(
         TransparentTestKey::from_seed(&[42; 32])?.address_script_bytes(),
-        TransparentOutPoint::new(TransactionId::from_bytes([1; 32]), 0),
+        TransparentOutPoint::new(TransactionId::from_bytes([1; 32]), 1),
         50_000,
         credit_block.height,
         credit_block.hash,
@@ -58,12 +58,15 @@ pub fn regtest_writer() -> Result<CanonicalWriterFixture> {
         [2; 16],
     );
     let replacement = spending_branch(&chain, &credit)?;
-    let history = with_subtrees(
-        chain
-            .with_transaction_rows(funding)
-            .with_address_output_index(credit)
-            .with_transaction_rows(displaced),
-    )?;
+    // Output indexes must be contiguous. Spending 1 and retaining 2 exposes
+    // byte-order changes in both spent and unspent keys.
+    let mut history = chain.with_transaction_rows(funding);
+    for index in 0..=2 {
+        let mut output = credit.clone();
+        output.outpoint.output_index = index;
+        history = history.with_address_output_index(output);
+    }
+    let history = with_subtrees(history.with_transaction_rows(displaced))?;
     let mut baseline = CanonicalBaseline::new(&history)
         .through(BlockHeight::new(SETTLED + 1))
         .with_history_floor(BlockHeight::new(SETTLED - 1))
