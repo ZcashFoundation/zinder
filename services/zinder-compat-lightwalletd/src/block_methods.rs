@@ -17,13 +17,15 @@
 
 use std::{
     num::NonZeroU32,
-    sync::{Arc, atomic::AtomicBool},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 
 use prost::Message as _;
 use tokio::sync::OwnedSemaphorePermit;
-use tokio_util::sync::CancellationToken;
 use tonic::{Code, Status};
 use zinder_core::{
     BlockHash, BlockHeight, BlockHeightRange, ChainEpoch, CompactBlockArtifact,
@@ -75,14 +77,14 @@ pub(crate) struct ChunkRead<View> {
     /// The view the read answers at.
     pub(crate) view: ChunkView<View>,
     /// Cooperative cancellation signal triggered when the caller drops the response.
-    pub(crate) cancel: CancellationToken,
+    pub(crate) cancel: Arc<AtomicBool>,
 }
 
-struct CancelOnDrop(CancellationToken);
+struct CancelOnDrop(Arc<AtomicBool>);
 
 impl Drop for CancelOnDrop {
     fn drop(&mut self) {
-        self.0.cancel();
+        self.0.store(true, Ordering::Release);
     }
 }
 
@@ -763,8 +765,8 @@ async fn stream_range<Reads: CompactBlockReads, Source: RangeSource<Reads>>(
         .and_then(|chunk| conversion.encoded_range_read_limit(chunk, None));
     let (view, read_permit) = first_chunk_view(reads, block_range.end, encoded_limit).await?;
     let max_bytes = chunk_budget(encoded_limit, BLOCK_RANGE_FIRST_CHUNK_MAX_BYTES);
-    let first_cancel = CancellationToken::new();
-    let _cancel_on_drop = CancelOnDrop(first_cancel.clone());
+    let first_cancel = Arc::new(AtomicBool::new(false));
+    let _cancel_on_drop = CancelOnDrop(Arc::clone(&first_cancel));
     let first_read = read_first_chunk(
         reads.clone(),
         view,
@@ -1152,7 +1154,7 @@ async fn read_first_chunk<Reads: CompactBlockReads, Source: RangeSource<Reads>>(
     reads: Reads,
     view: Reads::View,
     mut chunks: BlockRangeChunks,
-    (conversion, max_bytes, cancel): (Source, usize, CancellationToken),
+    (conversion, max_bytes, cancel): (Source, usize, Arc<AtomicBool>),
 ) -> Result<(ChunkMessages<Source::Message>, LaterChunks), Status> {
     let Some(chunk) = chunks.next_chunk() else {
         return Ok((Vec::new(), None));
@@ -1246,7 +1248,7 @@ async fn stream_later_chunks<Reads: CompactBlockReads, Source: RangeSource<Reads
             chunk,
             chunks,
             continuity,
-            (conversion.clone(), max_bytes, cancel.clone()),
+            (conversion.clone(), max_bytes, Arc::clone(&cancel)),
         )
         .await;
         if let Err(status) = &outcome
@@ -1259,7 +1261,7 @@ async fn stream_later_chunks<Reads: CompactBlockReads, Source: RangeSource<Reads
                 checked,
                 only_checked,
                 continuity,
-                (conversion.clone(), max_bytes, cancel.clone()),
+                (conversion.clone(), max_bytes, Arc::clone(&cancel)),
             )
             .await;
         }
@@ -1291,7 +1293,7 @@ async fn read_later_chunk<Reads: CompactBlockReads, Source: RangeSource<Reads>>(
     chunk: BlockHeightRange,
     mut chunks: BlockRangeChunks,
     mut continuity: BlockRangeContinuity,
-    (conversion, max_bytes, cancel): (Source, usize, CancellationToken),
+    (conversion, max_bytes, cancel): (Source, usize, Arc<AtomicBool>),
 ) -> Result<
     (
         BlockRangeChunks,

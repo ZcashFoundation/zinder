@@ -23,7 +23,10 @@ that boundary. The publisher keeps its own store and credentials.
 `zinder-edge-snapshot.v1` contains:
 
 - `manifest.v1.json`, a UTF-8 JSON object with `format`, `anchors`, and `files`.
-  Anchors carry the canonical schema version, network ID, genesis hash,
+  For 1.x, anchors bind the canonical identity and replay contract version
+  under [ADR-0004](0004-storage-and-deployment-topologies.md) decision 9.
+  The receiver also checks the physical store header before admission.
+  Anchors also carry the network ID, genesis hash,
   v1 activation-table fingerprint, raw blob retention,
   reorg window, first retained block and snapshot block identities, and three
   tree entries in Sapling, Orchard, and Ironwood order. Each active tree entry
@@ -38,7 +41,7 @@ that boundary. The publisher keeps its own store and credentials.
   bytes on disk. The receiver checks the signature against at least one
   operator-configured raw 32-byte public key.
 - `canonical-rocksdb/`, the RocksDB checkpoint, canonical construction
-  manifest (`canonical-construction-manifest.v2.json`), pinned external
+  manifest, pinned external
   settled segment manifest (`segments-manifest.json`), and settled segment
   files (`segments/{shielded,supplement,raw_block}/`) required for READY
   admission. Export clears projection build leases and durable mempool events,
@@ -96,7 +99,7 @@ for the accuracy of historical rows outside those checks.
 The shipped `zinder-edge-snapshot.v1` path above retrieves whole files. The
 ratified distribution contract uses one public, versioned catalog and
 content-addressed object layout on static HTTPS. Published objects are
-immutable Schema v2 settled segments (`ZSHRNG02`, `ZSTSUP01`, `ZSBLKB01`).
+immutable settled segments (`ZSHRNG02`, `ZSTSUP01`, `ZSBLKB01`).
 Within the versioned layout, the catalog and objects have immutable
 addresses derived from their SHA-256 digests. Each segment entry binds
 its format, height interval, byte length, and whole-segment SHA-256 digest.
@@ -110,8 +113,9 @@ can verify those slices without fetching the entire object.
 
 The catalog is a public distribution contract separate from the store's
 internal `segments-manifest.json`. Track the RocksDB checkpoint and indexes
-separately per `(network, schema_version, stored_set)`. Regional seed hosts
-reuse the same pool and run their own single writer under
+separately by network, canonical identity, replay contract version, and
+stored set. Regional seed hosts reuse the same pool and run their own
+single writer under
 [ADR-0004](0004-storage-and-deployment-topologies.md).
 [#478](https://github.com/ZcashFoundation/zinder/issues/478) and
 [#714](https://github.com/ZcashFoundation/zinder/issues/714).
@@ -188,6 +192,9 @@ its validator. Run `zinder-ingest bootstrap-from-snapshot --source BUNDLE
 
 ## Evidence
 
+- Snapshot identity is a judgment. A physical rewrite can preserve all
+  replay inputs. A checkpoint that passes admission but replays different
+  facts under the same binding reopens this decision.
 - Writer attestation: Judgment. Publisher signatures authenticate bytes,
   and an admitted validator attests to consensus anchors before publication.
   A signed bundle that passes these checks with an incorrect attested anchor
@@ -233,6 +240,8 @@ its validator. Run `zinder-ingest bootstrap-from-snapshot --source BUNDLE
   without a separate revocation system.
 
 ## Revision history
+
+- 2026-12-12. Snapshot anchors and catalog tracks use the 1.x canonical replay binding.
 
 - 2026-11-28. Added the ratified shared HTTPS segment pool, resumable transfers, and signed availability for regional bootstrap and wallet downloads.
 - 2026-11-27. Removed `canonical workload` from `ManifestAnchors` and documented `segments-manifest.json` / `segments/` within `canonical-rocksdb/` for Canonical Schema v2.
