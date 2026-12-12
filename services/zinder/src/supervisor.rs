@@ -439,8 +439,7 @@ fn report_store_probe(
     ops: Option<&SharedOpsState>,
     probe: Result<bool, SupervisorError>,
 ) -> Result<bool, SupervisorError> {
-    let Some(ops) = ops else { return probe };
-    match probe {
+    match &probe {
         Err(
             SupervisorError::CanonicalStoreProbe(CanonicalStoreError::Header(refusal))
             | SupervisorError::WalletStoreProbe(RocksDbWalletError::Header(refusal))
@@ -448,15 +447,21 @@ fn report_store_probe(
                 refusal,
             )),
         ) => {
-            ops.set_store_refusal(Some(refusal));
-            Ok(false)
+            if let Some(ops) = ops {
+                ops.set_store_refusal(Some(*refusal));
+            }
+            if refusal.is_retryable() {
+                return Ok(false);
+            }
         }
-        Ok(ready) => {
-            ops.set_store_refusal(None);
-            Ok(ready)
+        Ok(_) => {
+            if let Some(ops) = ops {
+                ops.set_store_refusal(None);
+            }
         }
-        Err(error) => Err(error),
+        Err(_) => {}
     }
+    probe
 }
 
 async fn wait_for_postgres_store_ready(
@@ -491,12 +496,12 @@ async fn wait_for_postgres_probe(
         };
         let admitted = match probe {
             Ok(ready) => Ok(ready || !require_ready),
-            Err(
-                error @ (zinder_postgres::PostgresStoreError::Config { .. }
-                | zinder_postgres::PostgresStoreError::Tls { .. }
-                | zinder_postgres::PostgresStoreError::Header(_)
-                | zinder_postgres::PostgresStoreError::AdmissionRefused { .. }),
-            ) => Err(SupervisorError::PostgresStoreProbe(error)),
+            Err(error)
+                if error.is_fatal_for_reader()
+                    || matches!(error, zinder_postgres::PostgresStoreError::Header(_)) =>
+            {
+                Err(SupervisorError::PostgresStoreProbe(error))
+            }
             Err(error) => {
                 tracing::debug!(
                     target: "zinder::supervisor",
@@ -617,7 +622,7 @@ async fn wait_for_gate(
 ) -> Result<(), SupervisorError> {
     while !cancel.is_cancelled() {
         poll_children_and_publish(managed, shared_ops).await?;
-        if gate_satisfied(gate).await? {
+        if report_store_probe(Some(shared_ops), gate_satisfied(gate).await)? {
             return Ok(());
         }
         tokio::select! {
@@ -905,6 +910,60 @@ mod tests {
     use axum::http::StatusCode;
 
     use super::*;
+
+    #[test]
+    fn startup_probe_policy_is_independent_of_the_backend_and_ops_listener() {
+        use zinder_store::StoreAdmissionError;
+        for refusal in [
+            StoreAdmissionError::MigrationInProgress,
+            StoreAdmissionError::RebuildRequired,
+            StoreAdmissionError::StoreNewerThanBinary,
+            StoreAdmissionError::MigrationRequired,
+        ] {
+            for error in [
+                SupervisorError::CanonicalStoreProbe(CanonicalStoreError::Header(refusal)),
+                SupervisorError::WalletStoreProbe(RocksDbWalletError::Header(refusal)),
+                SupervisorError::PostgresStoreProbe(zinder_postgres::PostgresStoreError::Header(
+                    refusal,
+                )),
+            ] {
+                let probe = report_store_probe(None, Err(error));
+                if refusal.is_retryable() {
+                    assert!(matches!(probe, Ok(false)));
+                } else {
+                    assert!(
+                        probe.is_err_and(|error| error.to_string().contains(&refusal.to_string()))
+                    );
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn canonical_startup_gate_waits_for_a_pending_generation() -> eyre::Result<()> {
+        let sandbox = TempDir::new()?;
+        let root = sandbox.path().join("canonical");
+        std::fs::create_dir(&root)?;
+        std::fs::write(root.join("CURRENT"), "MANIFEST-000001\n")?;
+        let pointer = sandbox.path().join("canonical.active");
+        std::fs::write(
+            &pointer,
+            r#"{"current":0,"retained":[],"migration":{"target":1,"version":2,"phase":"prepare"}}"#,
+        )?;
+        let control = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let gate = StartupGate::CanonicalPrimaryAndControl {
+            canonical_path: root,
+            control_addr: control.local_addr()?,
+        };
+        let shared = shared_ops(&[]);
+        let cancel = CancellationToken::new();
+        let waiting = wait_for_gate(&mut [], &gate, &shared, &cancel);
+        tokio::pin!(waiting);
+        assert!(futures_util::poll!(&mut waiting).is_pending());
+        std::fs::remove_file(pointer)?;
+        tokio::time::timeout(Duration::from_secs(5), waiting).await??;
+        Ok(())
+    }
 
     #[tokio::test]
     async fn readers_retry_transient_canonical_probe_errors_within_budget() {

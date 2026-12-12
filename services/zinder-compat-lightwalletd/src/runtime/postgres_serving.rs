@@ -22,8 +22,7 @@ use zinder_store::RawBlobRetention;
 
 use super::{
     LightwalletdConfig, LightwalletdConfigError, configured_ping, configured_tip_wait,
-    light_wallet_serving::{LightWalletServingError, LightWalletServingReadiness},
-    listener,
+    light_wallet_serving::LightWalletServingReadiness, listener,
 };
 use crate::{
     CanonicalReaderSlot, LightwalletdGrpcAdapter, NodeTipWitness, WatchTipChangeWatcher,
@@ -60,12 +59,7 @@ pub(super) async fn run_postgres_canonical(
     let (pg_reader, initial_snapshot, initial_fence) = tokio::select! {
         () = cancel.cancelled() => return Ok(()),
         opened = opening => opened?,
-        stopped = wait_for_ops_endpoint(ops_handle.as_mut()) => {
-            stopped?;
-            return Err(LightwalletdConfigError::LightWalletServing(
-                LightWalletServingError::Runtime("operations endpoint stopped during startup".to_owned()),
-            ));
-        }
+        error = zinder_runtime::OpsEndpointHandle::startup_failure(ops_handle.as_mut()) => return Err(error.into()),
     };
     let last_active_lease_at = initial_fence.lease_active.then(Instant::now);
     let initial_epoch = initial_snapshot.chain_epoch();
@@ -237,15 +231,6 @@ fn node_poll_interval(config: &LightwalletdConfig) -> Duration {
         )
 }
 
-async fn wait_for_ops_endpoint(
-    endpoint: Option<&mut zinder_runtime::OpsEndpointHandle>,
-) -> Result<(), zinder_runtime::OpsServerError> {
-    match endpoint {
-        Some(endpoint) => endpoint.wait().await,
-        None => std::future::pending().await,
-    }
-}
-
 async fn open_initial_postgres_reader(
     config: &LightwalletdConfig,
     serving_readiness: &LightWalletServingReadiness,
@@ -270,6 +255,7 @@ async fn open_initial_postgres_reader(
             field: "storage.segment_store.backend",
         })?;
     let pool_cfg = build_postgres_pool_config(pg_settings);
+    zinder_postgres::check_runtime_role(pool_cfg.clone()).await?;
     let blob_store = build_segment_blob_store(seg_settings)?;
     let mut reader_cfg = PostgresReaderConfig::new(pool_cfg, blob_store, config.network);
     reader_cfg.min_reorg_window_blocks = config.canonical_reorg_policy.reorg_window_blocks();
@@ -304,10 +290,15 @@ async fn wait_for_ready_store(
                     first_wait = false;
                 }
                 serving_readiness.publish_storage(ReadinessState::syncing(None, None, None));
-                tokio::time::sleep(OPEN_RETRY_INTERVAL).await;
+            }
+            Err(PostgresStoreError::Header(refusal)) => {
+                serving_readiness
+                    .report_header_refusal(refusal)
+                    .map_err(PostgresStoreError::Header)?;
             }
             Err(error) => return Err(LightwalletdConfigError::PostgresStore(error)),
         }
+        tokio::time::sleep(OPEN_RETRY_INTERVAL).await;
     }
 }
 
@@ -403,7 +394,9 @@ fn spawn_postgres_refresh_task(
                     serving_readiness.publish_storage(ReadinessState::syncing(None, None, None));
                 }
                 Err(PostgresStoreError::Header(refusal)) => {
-                    serving_readiness.publish_storage(ReadinessState::not_ready(refusal.into()));
+                    serving_readiness
+                        .report_header_refusal(refusal)
+                        .map_err(PostgresStoreError::Header)?;
                 }
                 Err(error) if error.is_fatal_for_reader() => {
                     serving_readiness
@@ -703,6 +696,148 @@ mod tests {
         assert!(matches!(floor.advance(reorg), Ok(true)));
         assert!(floor.advance(published).is_err());
         assert_eq!(floor.0, reorg);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a disposable PostgreSQL database"]
+    async fn postgres_startup_reports_a_journal_and_retries_until_it_clears() -> eyre::Result<()> {
+        let segments = tempfile::tempdir()?;
+        let (config, client, driver) = admission_fixture("startup", segments.path()).await?;
+        let schema = &config.pool.schema_name;
+        client
+            .batch_execute(&format!(
+                "UPDATE {schema}.store_metadata SET migration_journal = ''::bytea, ready = FALSE"
+            ))
+            .await?;
+        let starting = LightWalletServingReadiness::new(Readiness::default());
+        let wait = wait_for_ready_store(&config, &starting);
+        tokio::pin!(wait);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                tokio::select! {
+                    opened = &mut wait => return Err(eyre::eyre!("startup completed early: {:?}", opened.err())),
+                    () = tokio::time::sleep(Duration::from_millis(5)) => {
+                        let report = starting.runtime().report();
+                        if report.cause == ReadinessCause::MigrationInProgress {
+                            assert!(!report.is_ready);
+                            return Ok(());
+                        }
+                    }
+                }
+            }
+        }).await??;
+        client
+            .batch_execute(&format!(
+                "UPDATE {schema}.store_metadata SET migration_journal = NULL, ready = TRUE"
+            ))
+            .await?;
+        let (_, snapshot, _) = tokio::time::timeout(Duration::from_secs(5), wait).await??;
+        snapshot.validate_pin().await?;
+        client
+            .batch_execute(&format!(
+                "UPDATE {schema}.store_metadata SET schema_version = 2, compat_floor = 2"
+            ))
+            .await?;
+        let refused = tokio::time::timeout(
+            Duration::from_secs(5),
+            wait_for_ready_store(&config, &starting),
+        )
+        .await?;
+        assert!(matches!(
+            refused,
+            Err(LightwalletdConfigError::PostgresStore(
+                PostgresStoreError::Header(zinder_store::StoreAdmissionError::StoreNewerThanBinary)
+            ))
+        ));
+        assert_eq!(
+            starting.runtime().report().cause,
+            ReadinessCause::StoreNewerThanBinary
+        );
+        zinder_testkit::postgres::drop_test_schema(&client, schema).await?;
+        driver.abort();
+        Ok(())
+    }
+
+    async fn admission_fixture(
+        name: &str,
+        segments: &std::path::Path,
+    ) -> eyre::Result<(
+        PostgresReaderConfig,
+        tokio_postgres::Client,
+        JoinHandle<Result<(), tokio_postgres::Error>>,
+    )> {
+        let url = std::env::var("ZINDER_TEST_POSTGRES_DATABASE_URL")?;
+        let schema = format!("zpg_slot_{name}_{}", std::process::id());
+        let pool = zinder_postgres::PostgresPoolConfig::new(url.clone().into(), &schema);
+        zinder_postgres::apply_migrations(pool.clone()).await?;
+        let blobs: Arc<dyn zinder_segment_store::SegmentBlobStore> =
+            Arc::new(zinder_segment_store::FsSegmentBlobStore::open(segments)?);
+        let writer =
+            zinder_postgres::PostgresWriterConfig::new(pool.clone(), Arc::clone(&blobs), name);
+        let schedule = zinder_testkit::sample_regtest_upgrade_activations();
+        build_slot_store(writer, &schedule).await?;
+        let (client, conn) = tokio_postgres::connect(&url, tokio_postgres::NoTls).await?;
+        Ok((
+            PostgresReaderConfig::new(pool, blobs, schedule.network()),
+            client,
+            tokio::spawn(conn),
+        ))
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a disposable PostgreSQL database"]
+    async fn postgres_refresh_retries_a_journal_but_exits_on_an_incompatible_header()
+    -> eyre::Result<()> {
+        let segments = tempfile::tempdir()?;
+        let (config, client, driver) = admission_fixture("refresh", segments.path()).await?;
+        let schema = &config.pool.schema_name;
+        let readiness = LightWalletServingReadiness::new(Readiness::default());
+        let (reader, opening, fence) = wait_for_ready_store(&config, &readiness).await?;
+        client
+            .batch_execute(&format!(
+                "UPDATE {schema}.store_metadata SET migration_journal = ''::bytea"
+            ))
+            .await?;
+        let epoch = opening.chain_epoch();
+        let slot = CanonicalReaderSlot::new(Arc::new(PostgresCanonicalReader::new(opening)));
+        let (tip_tx, _) = watch::channel(epoch.id.value());
+        let mut task = spawn_postgres_refresh_task(
+            reader,
+            slot,
+            readiness.clone(),
+            tip_tx,
+            RefreshTaskParams {
+                epoch_floor: EpochFloor(epoch),
+                last_active_lease_at: fence.lease_active.then(Instant::now),
+                catchup_interval: Duration::from_millis(5),
+                staleness_ceiling: Duration::from_secs(30),
+                cancel: CancellationToken::new(),
+            },
+        );
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while readiness.runtime().report().cause != ReadinessCause::MigrationInProgress {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await?;
+        assert!(!task.is_finished());
+        client.batch_execute(&format!(
+            "UPDATE {schema}.store_metadata SET migration_journal = NULL, schema_version = 2, compat_floor = 2"
+        )).await?;
+        let stopped = tokio::time::timeout(Duration::from_secs(5), &mut task).await??;
+        assert!(matches!(
+            stopped,
+            Err(LightwalletdConfigError::PostgresStore(
+                PostgresStoreError::Header(zinder_store::StoreAdmissionError::StoreNewerThanBinary)
+            ))
+        ));
+        assert_eq!(
+            readiness.runtime().report().cause,
+            ReadinessCause::StoreNewerThanBinary
+        );
+        zinder_testkit::postgres::drop_test_schema(&client, schema).await?;
+        driver.abort();
+        Ok(())
     }
 
     #[tokio::test]

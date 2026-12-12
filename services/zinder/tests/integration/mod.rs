@@ -8,6 +8,7 @@ mod darkside;
 mod explorer_cli;
 mod ingest_cli;
 mod ops_and_supervision;
+mod postgres;
 mod projector_cli;
 mod projector_recovery;
 mod query_cli;

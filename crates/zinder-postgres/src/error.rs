@@ -321,17 +321,13 @@ impl PostgresStoreError {
     /// Returns whether this error is non-recoverable for a stateless reader runtime.
     #[must_use]
     pub const fn is_fatal_for_reader(&self) -> bool {
-        use zinder_store::StoreAdmissionError;
-
+        if let Self::Header(refusal) = self {
+            return !refusal.is_retryable();
+        }
         matches!(
             self,
             Self::Config { .. }
                 | Self::Tls { .. }
-                | Self::Header(
-                    StoreAdmissionError::MigrationRequired
-                        | StoreAdmissionError::RebuildRequired
-                        | StoreAdmissionError::StoreNewerThanBinary
-                )
                 | Self::AdmissionRefused { .. }
                 | Self::ArtifactCorrupt { .. }
         )

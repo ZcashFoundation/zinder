@@ -641,6 +641,17 @@ impl ConfigLoader {
         Ok(self)
     }
 
+    /// Loads a supervisor or role configuration without accepting migration credentials.
+    pub fn load_runtime(self) -> Result<ZinderConfig, ConfigError> {
+        let config: ZinderConfig = self.load()?;
+        if config.storage.postgres.migrate_url.is_some() {
+            return Err(ConfigError::invalid(
+                "storage.postgres.migrate_url is reserved for zinder migrate",
+            ));
+        }
+        Ok(config)
+    }
+
     /// Builds the merged configuration and deserializes it as `T`.
     ///
     /// When deserialization fails and the failure can be attributed to an

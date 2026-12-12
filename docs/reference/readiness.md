@@ -29,8 +29,9 @@ readiness on their gRPC listeners, as [gRPC health](#grpc-health) describes.
 
 `/healthz` returns `status` (`alive`), `service`, `version`, `git_commit`,
 `network`, and `capabilities`, the capability strings the runtime advertises.
-The Explorer and `zinder-query` snapshot these at startup; `zinder-query`
-takes its snapshot after its first sample of the node that supplies omitted
+Explorer and `zinder-query` report an empty list until they publish their
+startup capability snapshot. `zinder-query` takes its snapshot after its
+first sample of the node that supplies omitted
 transaction bodies. Query `ServerInfo` for current
 [capabilities](capabilities.md#how-a-client-discovers-capabilities).
 A local build reports `git_commit` as `unknown`.

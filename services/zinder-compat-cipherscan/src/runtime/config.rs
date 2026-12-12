@@ -179,7 +179,7 @@ fn load_cipherscan_config_from_loader(
             overrides.historical_price_endpoint_template,
         )?
         .with_override_path_if("cipherscan.bearer_token_path", overrides.bearer_token_path)?
-        .load()?;
+        .load_runtime()?;
     resolve_cipherscan_config_from_raw(raw)
 }
 

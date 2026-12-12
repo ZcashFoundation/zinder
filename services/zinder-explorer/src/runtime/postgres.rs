@@ -424,6 +424,7 @@ async fn read_or_open_snapshot(
     if let Some(reader) = state.reader.as_ref() {
         return reader.refresh_snapshot().await;
     }
+    zinder_postgres::check_runtime_role(state.config.pool.clone()).await?;
     let (reader, snapshot, fence) = PgCanonicalReader::open(state.config.clone()).await?;
     state.reader = Some(reader);
     Ok((snapshot, fence))

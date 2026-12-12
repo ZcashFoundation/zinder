@@ -156,6 +156,14 @@ validate_compose_open_file_limits() {
 
 if [[ -n "$ci_pr_workflow" ]]; then
   [[ -r "$ci_pr_workflow" ]] || usage
+  postgres_driver_step="$(awk '
+    /^      - name: / { in_step = ($0 == "      - name: Test (PostgreSQL 18 driver)") }
+    in_step { print }
+  ' "$ci_pr_workflow")"
+  if ! grep -Fxq '        run: archived-nextest run --profile=ci-postgres --run-ignored=all' <<< "$postgres_driver_step"; then
+    echo "CI admission rejected: the PostgreSQL driver gate must run the CLI role and migration tests" >&2
+    exit 1
+  fi
   query_pin_step="$(awk '
     /^      - name: / { in_step = ($0 == "      - name: Test (PostgreSQL 18 query cache pin)") }
     in_step { print }
