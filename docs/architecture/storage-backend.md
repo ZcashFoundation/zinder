@@ -767,6 +767,10 @@ rebuild lock and starts a fresh build. Readers resolve only the selected
 directory. A pending migration or a compatibility floor above the running
 version blocks the open and preserves both directories.
 
+While waiting for replay, the materializer monitors the tailer. If the
+tailer exits unexpectedly, the materializer cancels and joins its workers
+and exits with an error. A restart can reuse the unpublished reservation.
+
 Wallet and view secondaries pin their physical directory and check the
 logical pointer before and after catch-up. A cutover returns
 `STORE_GENERATION_CHANGED`. On retry the wallet reader checks the new
