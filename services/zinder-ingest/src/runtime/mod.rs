@@ -589,6 +589,8 @@ fn spawn_canonical_control_tasks(
     let densification_enabled = command_config.tree_state_densification.enabled;
     if let Some(listen_addr) = command_config.ingest_control_listen_addr {
         let (canonical_control_handle, canonical_control_commands) = canonical_control_channel();
+        let canonical_control_handle =
+            canonical_control_handle.with_store_damage(store_damage.clone());
         let densification_writer = densification_enabled.then(|| canonical_control_handle.clone());
         let mempool = command_config.runtime_config.mempool;
         let mempool_owner =
@@ -633,7 +635,7 @@ fn spawn_canonical_control_tasks(
         let node_source: Arc<dyn NodeSource> = Arc::new(nodes.clone());
         let ingest_adapter = CanonicalIngestControlGrpcAdapter::new(
             command_config.runtime_config.node.network,
-            canonical_control_handle.with_store_damage(store_damage.clone()),
+            canonical_control_handle,
             mempool_owner,
             node_source,
             writer_readiness.clone(),

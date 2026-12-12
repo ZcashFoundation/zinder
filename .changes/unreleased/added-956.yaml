@@ -1,7 +1,0 @@
-kind: added
-body: 'Native `WalletQuery.Transaction` accepts `status_only` on the request. A located transaction is then answered with its mined height, block hash, position, and chain context without `raw_transaction_bytes`, and never fails with `TRANSACTION_BODY_UNAVAILABLE`, so a status watcher on a store that follows a pruned node gets an answer instead of retrying. Requests without `status_only` are answered as before. Servers advertise `wallet.read.transaction_status_v1`, and `zinder-client` adds `ChainIndex::transaction_status` and the matching `ChainSnapshot` and `OwnedChainSnapshot` methods, which return `FailedPrecondition` when the endpoint does not advertise the capability. Upgrade zinder-ingest together with zinder-query and wallet-mode zinder-compat-lightwalletd.'
-time: 2026-12-02T02:01:24Z
-custom:
-    Bump: minor
-    PR: "956"
-    Upgrade: compatible

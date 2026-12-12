@@ -30,10 +30,10 @@ use zinder_core::{
 };
 use zinder_ingest::{
     CanonicalConstructionConfig, CanonicalControlCommand, CanonicalControlHandle,
-    CanonicalFollowConfig, CanonicalFollower, CheckpointComponent, CommitmentTreeSizes,
-    PositionedCanonicalBlock, RawBlobPolicy, RetainedRawBlobs, canonical_control_channel,
-    follow_canonical_tip, follow_canonical_tip_with_control, load_fresh_canonical,
-    position_canonical_block, prepare_canonical_block,
+    CanonicalFollowConfig, CanonicalFollower, CanonicalStoreDamageSignal, CheckpointComponent,
+    CommitmentTreeSizes, PositionedCanonicalBlock, RawBlobPolicy, RetainedRawBlobs,
+    canonical_control_channel, follow_canonical_tip, follow_canonical_tip_with_control,
+    load_fresh_canonical, position_canonical_block, prepare_canonical_block,
 };
 use zinder_proto::v1::ingest::{CanonicalEventPageRequest, WriterStatusResponse};
 use zinder_runtime::{
@@ -2261,6 +2261,7 @@ async fn timed_writer_status(
     let (reply, response) = oneshot::channel();
     commands
         .send(CanonicalControlCommand::WriterStatus {
+            store_damage: CanonicalStoreDamageSignal::default(),
             reply: reply.into(),
         })
         .await?;
@@ -4585,6 +4586,7 @@ async fn wait_for_confirmed_at_tip_status(
         let (reply, outcome) = oneshot::channel();
         command_sender
             .send(CanonicalControlCommand::WriterStatus {
+                store_damage: CanonicalStoreDamageSignal::default(),
                 reply: reply.into(),
             })
             .await?;
@@ -4711,6 +4713,7 @@ async fn sustained_concurrent_reads_do_not_starve_at_tip_poll_or_shutdown()
             let (reply, outcome) = oneshot::channel();
             if reader_sender
                 .send(CanonicalControlCommand::WriterStatus {
+                    store_damage: CanonicalStoreDamageSignal::default(),
                     reply: reply.into(),
                 })
                 .await

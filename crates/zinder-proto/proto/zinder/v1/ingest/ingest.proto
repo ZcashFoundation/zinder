@@ -60,9 +60,10 @@ message WriterStatusResponse {
   // never below that target, so a report the probe kept from before an outage
   // never names an older tip. `upstream_tip` is absent while the writer's node
   // admission reports the node unavailable, even after a shutdown drain
-  // starts, or before it observes a node tip. Absent when the writer
-  // has not committed a chain epoch yet, or while a parked writer can no
-  // longer read its epoch.
+  // starts, or before it observes a node tip. The chain view is absent
+  // before the first commit or when a parked writer cannot read its epoch.
+  // If the epoch read fails while store damage is reported, the writer
+  // omits the view and still sends `fence` and `canonical_store_damaged`.
   optional zinder.v1.chain.ChainView chain_view = 1;
 
   // Stable public network name, such as "zcash-regtest". Carried outside

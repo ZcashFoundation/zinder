@@ -435,17 +435,13 @@ impl CanonicalControlHandle {
     /// instead of queueing another. The follower answers that read after the
     /// caller started, so the answer is as fresh as one to a read of its own.
     pub async fn writer_status(&self) -> Result<WriterStatusResponse, Status> {
-        let mut status = self
-            .coalesced_read(&self.queued_reads.writer_status, |reply| {
-                CanonicalControlCommand::WriterStatus { reply }
-            })
-            .await?;
-        // Damage reported before the owner answered must be visible to readers.
-        status.canonical_store_damaged = self
-            .store_damage
-            .current()
-            .map(CanonicalStoreDamage::detail);
-        Ok(status)
+        self.coalesced_read(&self.queued_reads.writer_status, |reply| {
+            CanonicalControlCommand::WriterStatus {
+                store_damage: self.store_damage.clone(),
+                reply,
+            }
+        })
+        .await
     }
 
     /// Reads the exact current epoch from the follower-owned primary.
@@ -661,7 +657,7 @@ impl CanonicalControlHandle {
     async fn coalesced_read<ResponseMessage>(
         &self,
         slot: &SharedRead<ResponseMessage>,
-        make_command: fn(CanonicalProbeReply<ResponseMessage>) -> CanonicalControlCommand,
+        make_command: impl FnOnce(CanonicalProbeReply<ResponseMessage>) -> CanonicalControlCommand,
     ) -> Result<ResponseMessage, Status>
     where
         ResponseMessage: Clone + Send + Sync + 'static,
@@ -686,7 +682,7 @@ impl CanonicalControlHandle {
 
     fn queue_shared_read<ResponseMessage>(
         &self,
-        make_command: fn(CanonicalProbeReply<ResponseMessage>) -> CanonicalControlCommand,
+        make_command: impl FnOnce(CanonicalProbeReply<ResponseMessage>) -> CanonicalControlCommand,
     ) -> QueuedRead<ResponseMessage>
     where
         ResponseMessage: Clone + Send + Sync + 'static,
@@ -769,6 +765,8 @@ pub fn canonical_control_channel() -> (
 pub enum CanonicalControlCommand {
     /// Return the current authenticated writer fence and retained floor.
     WriterStatus {
+        /// Shared report sampled after the owner reads the epoch.
+        store_damage: CanonicalStoreDamageSignal,
         /// One-shot response delivered by the primary-owning follower.
         reply: CanonicalProbeReply<WriterStatusResponse>,
     },
@@ -1053,8 +1051,14 @@ pub(crate) fn answer_canonical_control_read(
     status_context: WriterStatusContext,
 ) -> CanonicalControlRead {
     match command {
-        CanonicalControlCommand::WriterStatus { reply } => {
-            send_control_response(reply.seal(), writer_status_response(store, status_context));
+        CanonicalControlCommand::WriterStatus {
+            store_damage,
+            reply,
+        } => {
+            send_control_response(
+                reply.seal(),
+                writer_status_response(store, status_context, store.chain_epoch(), &store_damage),
+            );
         }
         CanonicalControlCommand::ChainEpoch { reply } => {
             send_control_response(reply.seal(), chain_epoch_response(store));
@@ -1157,7 +1161,10 @@ pub(crate) fn apply_parked_canonical_control_command(
     halt: ParkedWriterHalt,
 ) {
     match command {
-        CanonicalControlCommand::WriterStatus { reply } => {
+        CanonicalControlCommand::WriterStatus {
+            store_damage,
+            reply,
+        } => {
             send_control_response(
                 reply.seal(),
                 writer_status_response(
@@ -1166,6 +1173,8 @@ pub(crate) fn apply_parked_canonical_control_command(
                         tip_confirmation: TipConfirmation::Unconfirmed,
                         upgrade_hold: halt.upgrade_hold,
                     },
+                    store.chain_epoch(),
+                    &store_damage,
                 )
                 .map(|mut status| {
                     status.reorg_window_exceeded = Some(halt.detail);
@@ -1457,17 +1466,22 @@ impl CanonicalControl for CanonicalControlGrpcAdapter {
 fn writer_status_response(
     store: &RocksDbCanonicalStore,
     status_context: WriterStatusContext,
+    epoch: Result<ChainEpoch, CanonicalStoreError>,
+    store_damage: &CanonicalStoreDamageSignal,
 ) -> Result<WriterStatusResponse, Status> {
     let retention_floor = store
         .canonical_event_retention_floor()
         .map_err(|error| map_store_error(&error))?;
+    let damage = store_damage.current();
+    let chain_view = match epoch {
+        Ok(epoch) => Some(zinder_store::chain_view_message(epoch)),
+        // Readers need the fence and damage report to refuse traffic immediately.
+        Err(_) if damage.is_some() => None,
+        Err(error) => return Err(map_store_error(&error)),
+    };
     Ok(WriterStatusResponse {
         network_name: encode_zinder_native_chain_name(store.network()).to_owned(),
-        chain_view: Some(zinder_store::chain_view_message(
-            store
-                .chain_epoch()
-                .map_err(|error| map_store_error(&error))?,
-        )),
+        chain_view,
         fence: Some(writer_fence_message(store)),
         oldest_retained_event_sequence: retention_floor,
         network_upgrade_schedule: store
@@ -1475,7 +1489,7 @@ fn writer_status_response(
             .map(network_upgrade_schedule_message),
         reorg_window_exceeded: None,
         tip_unconfirmed: status_context.tip_confirmation == TipConfirmation::Unconfirmed,
-        canonical_store_damaged: None,
+        canonical_store_damaged: damage.map(CanonicalStoreDamage::detail),
         upgrade_not_decodable: status_context.upgrade_hold,
         ..Default::default()
     })
@@ -2026,7 +2040,7 @@ pub(crate) mod test_support {
         assert_eq!(commands.len(), 2);
         let mut answered = 0;
         while let Ok(command) = commands.try_recv() {
-            if let CanonicalControlCommand::WriterStatus { reply } = command {
+            if let CanonicalControlCommand::WriterStatus { reply, .. } = command {
                 reply
                     .seal()
                     .send(Ok(WriterStatusResponse {
@@ -2048,7 +2062,8 @@ pub(crate) mod test_support {
             let handle = handle.clone();
             async move { handle.writer_status().await }
         });
-        let Some(CanonicalControlCommand::WriterStatus { reply }) = commands.recv().await else {
+        let Some(CanonicalControlCommand::WriterStatus { reply, .. }) = commands.recv().await
+        else {
             return Err("expected a fresh status read".into());
         };
         reply
@@ -2078,7 +2093,7 @@ pub(crate) mod test_support {
             async move {
                 let mut answer = 0_u64;
                 while let Some(command) = commands.recv().await {
-                    let CanonicalControlCommand::WriterStatus { reply } = command else {
+                    let CanonicalControlCommand::WriterStatus { reply, .. } = command else {
                         continue;
                     };
                     answer += 1;
@@ -2183,7 +2198,7 @@ pub(crate) mod test_support {
         tokio::pin!(first, epoch);
         assert!(futures_util::poll!(&mut first).is_pending());
         assert!(futures_util::poll!(&mut epoch).is_pending());
-        let CanonicalControlCommand::WriterStatus { reply } = commands.try_recv()? else {
+        let CanonicalControlCommand::WriterStatus { reply, .. } = commands.try_recv()? else {
             return Err("expected status".into());
         };
         let status_reply = reply.seal();
@@ -2196,7 +2211,7 @@ pub(crate) mod test_support {
         tokio::pin!(late, late_epoch);
         assert!(futures_util::poll!(&mut late).is_pending());
         assert!(futures_util::poll!(&mut late_epoch).is_pending());
-        let CanonicalControlCommand::WriterStatus { reply } = commands.try_recv()? else {
+        let CanonicalControlCommand::WriterStatus { reply, .. } = commands.try_recv()? else {
             return Err("expected fresh status".into());
         };
         let _ = reply.seal().send(Ok(WriterStatusResponse::default()));
@@ -2520,7 +2535,39 @@ pub(crate) mod test_support {
 
         assert_eq!(damaged.canonical_store_damaged, Some(damage.detail()));
         assert_eq!(damaged.fence, attested.fence);
+        assert_eq!(damaged.chain_view, attested.chain_view);
         command_task.abort();
+        Ok(())
+    }
+
+    #[test]
+    fn writer_status_preserves_damage_and_fence_when_the_epoch_read_fails()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temporary = tempfile::TempDir::new()?;
+        let store = published_fixture_store(&temporary.path().join("canonical"))?;
+        let damage = CanonicalStoreDamageSignal::default();
+        let status = || {
+            writer_status_response(
+                &store,
+                WriterStatusContext::CONFIRMED,
+                store.chain_epoch_at(zinder_core::ChainEpochId::new(u64::MAX)),
+                &damage,
+            )
+        };
+
+        let error = status()
+            .err()
+            .ok_or("healthy writer hid an epoch read failure")?;
+        assert_eq!(error.code(), tonic::Code::FailedPrecondition);
+
+        damage.report(CanonicalStoreDamage::UNKNOWN);
+        let damaged = status()?;
+        assert_eq!(damaged.chain_view, None);
+        assert_eq!(damaged.fence, Some(writer_fence_message(&store)));
+        assert_eq!(
+            damaged.canonical_store_damaged,
+            Some(CanonicalStoreDamage::UNKNOWN.detail())
+        );
         Ok(())
     }
 
