@@ -83,10 +83,13 @@ async fn probe_schema(
     txn: &Transaction<'_>,
     schema: &str,
 ) -> Result<HeaderProbe, PostgresStoreError> {
+    // Namespace dependencies cover schema objects such as collations, operators,
+    // and text search configurations. Pinned system relations can lack a dependency.
     let shape = txn.query_typed_one(
         "SELECT EXISTS (SELECT FROM pg_class WHERE relnamespace = to_regnamespace($1))
-             OR EXISTS (SELECT FROM pg_proc WHERE pronamespace = to_regnamespace($1))
-             OR EXISTS (SELECT FROM pg_type WHERE typnamespace = to_regnamespace($1)),
+             OR EXISTS (SELECT FROM pg_depend
+                        WHERE refclassid = 'pg_namespace'::regclass
+                          AND refobjid = to_regnamespace($1)),
              (SELECT count(*) FROM pg_attribute
               WHERE attrelid = to_regclass($1 || '.store_metadata') AND NOT attisdropped
                 AND attname IN ('id','store_identity','schema_version','compat_floor','migration_journal')),
