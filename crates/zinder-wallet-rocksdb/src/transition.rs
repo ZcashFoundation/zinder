@@ -6063,6 +6063,42 @@ mod tests {
     }
 
     #[test]
+    fn wallet_secondary_pins_retired_generation_until_reopened()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut fixture = HotAddressReorg::publish(HotAddressBranch::SameTransactions)?;
+        let root = fixture.temporary.path().join("wallet");
+        let mut reader = crate::RocksDbWalletSecondary::open_ready(
+            &root,
+            fixture.temporary.path().join("wallet-secondary"),
+            Network::ZcashRegtest,
+            RocksDbResourceBudget::for_local_tests(),
+        )?;
+        let rebuild = zinder_store::DerivedStoreRebuild::begin(&root, &root)?;
+        rust_rocksdb::checkpoint::Checkpoint::new(&fixture.wallet.bounded_open.db)?
+            .create_checkpoint(rebuild.staging_path())?;
+        let source =
+            WalletCanonicalSourceIdentity::from_ready_evidence(fixture.wallet.ready_evidence());
+        fixture.wallet = RocksDbWalletStore::open_ready(
+            rebuild.staging_path(),
+            Network::ZcashRegtest,
+            source,
+            RocksDbResourceBudget::for_local_tests(),
+        )?;
+        rebuild.publish()?;
+        fixture.apply_reorg(test_transition_logical_byte_limit().get())??;
+        assert!(matches!(
+            reader.try_catch_up(),
+            Err(RocksDbWalletError::GenerationChanged)
+        ));
+        let prune = || zinder_store::DerivedStoreRebuild::prune(&root, |_| Ok(true));
+        assert!(prune().is_err());
+        assert!(reader.try_catch_up()?.advanced());
+        assert_eq!(reader.ready_evidence(), fixture.wallet.ready_evidence());
+        assert_eq!(prune()?, 1);
+        Ok(())
+    }
+
+    #[test]
     fn reorg_and_secondary_catchup_invalidate_cached_block_hashes()
     -> Result<(), Box<dyn std::error::Error>> {
         let mut fixture = HotAddressReorg::publish(HotAddressBranch::SameTransactions)?;

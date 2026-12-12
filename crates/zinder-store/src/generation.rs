@@ -187,6 +187,91 @@ impl ActiveSet {
     }
 }
 
+/// A secondary's pinned physical generation and the logical root it follows.
+/// The directory lock outlives the database and blocks retirement during reads.
+pub struct SecondaryGeneration {
+    root: PathBuf,
+    id: u64,
+    primary: PathBuf,
+    _pin: File,
+    metadata: Option<tempfile::TempDir>,
+}
+
+impl SecondaryGeneration {
+    pub(crate) fn pinned(root: &Path, id: u64, primary: PathBuf, pin: File) -> Self {
+        Self {
+            root: root.to_owned(),
+            id,
+            primary,
+            _pin: pin,
+            metadata: None,
+        }
+    }
+
+    /// Pins the selected wallet or view store. Replacement readers need their
+    /// own metadata while in-flight requests still own the previous database.
+    pub fn open_derived(root: &Path, secondary: &Path) -> io::Result<Self> {
+        let set = ActiveSet::read(root)?;
+        if set.migration.is_some() || set.contains_directory(root, secondary)? {
+            return Err(io::Error::other(
+                "invalid derived secondary selection or metadata directory",
+            ));
+        }
+        let primary = path(root, set.current)?;
+        let lock = pin(&primary)?;
+        let mut generation = Self::pinned(root, set.current, primary, lock);
+        if set.current != 0 {
+            if !secondary.is_dir() {
+                fs::create_dir(secondary)?;
+            }
+            generation.metadata = Some(
+                tempfile::Builder::new()
+                    .prefix("secondary-")
+                    .tempdir_in(secondary)?,
+            );
+        }
+        Ok(generation)
+    }
+
+    /// Logical path to resolve again after a generation change.
+    #[must_use]
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    /// The physical database protected by this reader.
+    #[must_use]
+    pub fn primary_path(&self) -> &Path {
+        &self.primary
+    }
+
+    /// Metadata directory reserved for this attachment.
+    #[must_use]
+    pub fn secondary_path<'a>(&'a self, original: &'a Path) -> &'a Path {
+        self.metadata
+            .as_ref()
+            .map_or(original, tempfile::TempDir::path)
+    }
+
+    /// Whether this wallet or view reader can still serve after a catch-up.
+    pub fn is_current(&self) -> io::Result<bool> {
+        self.check_selection(|root| {
+            let set = ActiveSet::read(root)?;
+            if set.migration.is_some() {
+                return Err(io::Error::other("migration pending on derived path"));
+            }
+            Ok(set.current)
+        })
+    }
+
+    pub(crate) fn check_selection<E>(
+        &self,
+        resolve: impl FnOnce(&Path) -> Result<u64, E>,
+    ) -> Result<bool, E> {
+        Ok(resolve(&self.root)? == self.id)
+    }
+}
+
 /// Exclusive staging area for rebuilding a wallet or view container from canonical history.
 ///
 /// Readers keep resolving the original generation until its owner has verified
@@ -255,11 +340,6 @@ impl DerivedStoreRebuild {
         Ok(lock)
     }
 
-    /// Pins the directory of a resolved derived store until its reader closes.
-    pub fn pin(path: &Path) -> io::Result<File> {
-        pin(path)
-    }
-
     /// Reclaims superseded derived databases. A busy reader leaves the
     /// generation listed for a later retry. The active database is untouched.
     /// The caller verifies the selected wallet or view store under the same
@@ -290,6 +370,10 @@ impl DerivedStoreRebuild {
                 .map_err(io::Error::other)?;
             if retired.try_exists()? {
                 directory.sync_all()?;
+            } else if id == 0 {
+                // Keep a configured symlink resolvable after DestroyDB removes its target.
+                fs::create_dir(&retired)?;
+                File::open(&retired)?.sync_all()?;
             }
         }
         selected.finish_prune(root)?;

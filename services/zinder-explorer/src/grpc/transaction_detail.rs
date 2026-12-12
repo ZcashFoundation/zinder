@@ -437,7 +437,9 @@ fn resolve_fee_record(
     if !mined || transaction.facts.is_coinbase {
         return Ok(None);
     }
-    let Some(materialized_view_store) = materialized_view_store else {
+    let Some(materialized_view_store) = materialized_view_store.filter(|store| {
+        store.has_consumer(zinder_materialized_views::TRANSACTION_FEES_CONSUMER_NAME)
+    }) else {
         return Ok(None);
     };
 
@@ -480,7 +482,9 @@ fn resolve_transparent_output_spends(
     }
 
     // Without the views the spends are unknown, which the response names.
-    let Some(materialized_view_store) = materialized_view_store else {
+    let Some(materialized_view_store) = materialized_view_store
+        .filter(|store| store.has_consumer(TRANSPARENT_OUTPOINT_SPEND_CONSUMER_NAME))
+    else {
         return Ok(None);
     };
     resolve_materialized_transparent_output_spends(

@@ -747,6 +747,15 @@ interrupted initialization, the writer discards only that sibling under the
 rebuild lock and starts a fresh build. Readers resolve only the selected
 directory. A pending migration or a compatibility floor above the running
 version blocks the open and preserves both directories.
+
+Wallet and view secondaries pin their physical directory and check the
+logical pointer before and after catch-up. A cutover returns
+`STORE_GENERATION_CHANGED`. On retry the wallet reader checks the new
+READY evidence against its last admitted event sequence and reorg depth.
+Explorer withdraws the retired views, retries attachment on the next
+refresh, and discards view answers that span the change. In-flight reads
+keep the old directory pinned until they release their handles.
+
 The previous directory remains available after publication. Wallet construction
 pauses at a build checkpoint when the wallet volume falls below
 `projector.min_free_bytes` (10 GiB by default). It resumes when the volume
@@ -755,7 +764,9 @@ the replacement, temporary sort files, and writes between checkpoints.
 
 After accepting the new stores, stop all roles and run `zinder migrate prune`
 with the writer's network and paths. It verifies canonical history before
-removing retained canonical, wallet, and view generations. Derived secondaries
+removing retained canonical, wallet, and view generations. View retirement
+also requires an exact manifest, a replay checkpoint, and no pending repair,
+partial transition, or terminal stop in the selected store. Derived secondaries
 hold shared directory locks for their lifetime. Pruning requires an exclusive
 lock on each retired directory and refuses an active rebuild. The command can
 remove earlier generations before encountering a busy directory. Close the

@@ -1019,6 +1019,9 @@ impl MaterializedViewTailer {
             });
         }
         if !block_is_canonical(canonical, recorded.surviving_tip)? {
+            if self.materialized_view_store.restart_displaced_repair()? {
+                return Ok(());
+            }
             self.stop_replay(MaterializedViewReplayStop::TransitionReplaced)?;
             return Err(MaterializerError::InterruptedTransitionReplaced {
                 surviving_tip_height: recorded.surviving_tip.height,
@@ -1358,7 +1361,7 @@ impl MaterializedViewTailer {
             let effective_limits = pass.evaluate();
             if effective_limits.state.is_paused()
                 || pass.budget.is_cancelled()
-                || (!first_page && pass.waits_for_ranking_build(self, canonical))
+                || (!first_page && self.yield_between_pages(canonical, pass))
             {
                 return Ok(TransitionOutcome::Yielded);
             }
@@ -1405,6 +1408,17 @@ impl MaterializedViewTailer {
             first_page = false;
         }
         Ok(TransitionOutcome::Completed)
+    }
+
+    // Yield the canonical guard between repair pages so live views can
+    // follow new blocks before the next page.
+    fn yield_between_pages(
+        &self,
+        canonical: &RocksDbCanonicalSecondary,
+        pass: &ReplayPass,
+    ) -> bool {
+        self.materialized_view_store.is_repairing_views()
+            || pass.waits_for_ranking_build(self, canonical)
     }
 
     /// Completes a transition with no heights left in one metadata-only
@@ -1769,19 +1783,13 @@ impl MaterializedViewTailer {
         &self,
         canonical: &RocksDbCanonicalSecondary,
     ) -> Result<bool, MaterializerError> {
-        if self.materialized_view_store.repair_pending()
-            || self.materialized_view_store.replay_stop()?.is_some()
-        {
-            return Ok(false);
-        }
         let epoch = canonical.chain_epoch()?;
         Ok(self
             .materialized_view_store
-            .consumer_state(TRANSPARENT_OUTPOINT_SPEND_CONSUMER_NAME)?
-            .is_some_and(|state| {
-                state.tip_height == epoch.visible_tip_height
-                    && state.tip_hash == epoch.visible_tip_hash
-            }))
+            .replay_complete_at(BlockId::new(
+                epoch.visible_tip_height,
+                epoch.visible_tip_hash,
+            ))?)
     }
 }
 

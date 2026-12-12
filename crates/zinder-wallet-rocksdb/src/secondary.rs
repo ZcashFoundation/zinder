@@ -1,7 +1,6 @@
 //! Process-local secondary access to an admitted wallet projection.
 
 use std::{
-    fs,
     num::NonZeroU16,
     path::{Path, PathBuf},
 };
@@ -64,9 +63,11 @@ impl WalletSecondaryCatchupOutcome {
 /// source separately, and publish the immutable reader behind a new pair.
 pub struct RocksDbWalletSecondary {
     store: RocksDbWalletStore,
-    _generation: std::fs::File,
-    primary_path: PathBuf,
+    generation: zinder_store::SecondaryGeneration,
+    secondary_path: PathBuf,
+    resources: RocksDbOpenResources,
     expected_network: Network,
+    reopen_pending: bool,
 }
 
 impl RocksDbWalletSecondary {
@@ -104,31 +105,21 @@ impl RocksDbWalletSecondary {
         resources
             .validate()
             .map_err(|reason| RocksDbWalletError::InvalidResourceBudget { reason })?;
-        let selected = crate::store::active_wallet_path(primary_path.as_ref())?;
-        let primary_path =
-            fs::canonicalize(selected).map_err(|source| RocksDbWalletError::PathUnavailable {
-                path: primary_path.as_ref().to_path_buf(),
+        let root = primary_path.as_ref();
+        let secondary_path = secondary_path.as_ref();
+        let generation = zinder_store::SecondaryGeneration::open_derived(root, secondary_path)
+            .map_err(|source| RocksDbWalletError::PathUnavailable {
+                path: root.to_owned(),
                 source,
             })?;
-        let secondary_path = secondary_path.as_ref();
-        if secondary_path == primary_path.as_path() {
-            return Err(RocksDbWalletError::AdmissionChanged {
-                reason: "secondary metadata path must differ from the wallet primary path",
-            });
-        }
-        let pin = zinder_store::DerivedStoreRebuild::pin(&primary_path).map_err(|source| {
-            RocksDbWalletError::PathUnavailable {
-                path: primary_path.clone(),
-                source,
-            }
-        })?;
-        require_exact_column_families(&primary_path)?;
+        let primary_path = generation.primary_path();
+        require_exact_column_families(primary_path)?;
         let bounded_open = open_bounded_rocksdb(
             RocksDbOpenRole::Secondary {
-                primary_path: &primary_path,
-                secondary_path,
+                primary_path,
+                secondary_path: generation.secondary_path(secondary_path),
             },
-            resources,
+            resources.clone(),
             wallet_column_family_descriptors,
         )
         .map_err(|source| RocksDbWalletError::rocksdb("open wallet secondary", source))?;
@@ -139,11 +130,10 @@ impl RocksDbWalletSecondary {
                 RocksDbWalletError::rocksdb("initial wallet secondary catch-up", source)
             })?;
         let control = admit_control(&bounded_open)?;
-        let ready_evidence =
-            ready_evidence_from_control(&control, &primary_path, expected_network)?;
+        let ready_evidence = ready_evidence_from_control(&control, primary_path, expected_network)?;
         let block_hash_cache = super::store::BlockHashChunkCache::for_bounded_open(&bounded_open);
-        Ok(Self {
-            _generation: pin,
+        let mut reader = Self {
+            generation,
             store: RocksDbWalletStore {
                 bounded_open,
                 control,
@@ -152,32 +142,86 @@ impl RocksDbWalletSecondary {
                 verified_undo_suffix_generation: None,
                 last_transition_footprint: None,
             },
-            primary_path,
+            secondary_path: secondary_path.to_owned(),
+            resources,
             expected_network,
-        })
+            reopen_pending: false,
+        };
+        reader.check_generation()?;
+        Ok(reader)
+    }
+
+    fn check_generation(&mut self) -> Result<(), RocksDbWalletError> {
+        if self
+            .generation
+            .is_current()
+            .map_err(|source| RocksDbWalletError::PathUnavailable {
+                path: self.generation.root().to_owned(),
+                source,
+            })?
+        {
+            return Ok(());
+        }
+        self.reopen_pending = true;
+        Err(RocksDbWalletError::GenerationChanged)
     }
 
     /// Catches up this inactive secondary and authenticates its new READY
     /// control. A source regression or same-sequence replacement is refused.
     pub fn try_catch_up(&mut self) -> Result<WalletSecondaryCatchupOutcome, RocksDbWalletError> {
-        let before =
-            WalletCanonicalSourceIdentity::from_ready_evidence(self.store.ready_evidence());
+        if self.reopen_pending {
+            let fresh = Self::open_ready(
+                self.generation.root(),
+                &self.secondary_path,
+                self.expected_network,
+                self.resources.clone(),
+            )?;
+            let outcome = self.validate_successor(
+                fresh.store.control.supported_reorg_depth,
+                fresh.ready_evidence(),
+            )?;
+            *self = fresh;
+            return Ok(outcome);
+        }
+        self.check_generation()?;
         self.store
             .bounded_open
             .db
             .try_catch_up_with_primary()
             .map_err(|source| RocksDbWalletError::rocksdb("wallet secondary catch-up", source))?;
         let control = admit_control(&self.store.bounded_open)?;
-        let ready_evidence =
-            ready_evidence_from_control(&control, &self.primary_path, self.expected_network)?;
+        let ready_evidence = ready_evidence_from_control(
+            &control,
+            self.generation.primary_path(),
+            self.expected_network,
+        )?;
+        let outcome = self.validate_successor(control.supported_reorg_depth, &ready_evidence)?;
+        self.check_generation()?;
+        self.store.control = control;
+        self.store.ready_evidence = ready_evidence;
+        if outcome.advanced() {
+            self.store
+                .block_hash_cache
+                .invalidate_from(outcome.before.settled_tip().height);
+        }
+        Ok(outcome)
+    }
+
+    fn validate_successor(
+        &self,
+        depth: u32,
+        ready_evidence: &WalletProjectionReadyEvidence,
+    ) -> Result<WalletSecondaryCatchupOutcome, RocksDbWalletError> {
+        let before =
+            WalletCanonicalSourceIdentity::from_ready_evidence(self.store.ready_evidence());
         // The projector raises the depth in place when the canonical window
         // is raised; it never lowers it.
-        if control.supported_reorg_depth < self.store.control.supported_reorg_depth {
+        if depth < self.store.control.supported_reorg_depth {
             return Err(RocksDbWalletError::AdmissionChanged {
                 reason: "wallet supported reorg depth regressed during secondary catch-up",
             });
         }
-        let after = WalletCanonicalSourceIdentity::from_ready_evidence(&ready_evidence);
+        let after = WalletCanonicalSourceIdentity::from_ready_evidence(ready_evidence);
         let before_sequence = before.source_position().event_sequence;
         let after_sequence = after.source_position().event_sequence;
         if after_sequence < before_sequence {
@@ -186,18 +230,11 @@ impl RocksDbWalletSecondary {
             });
         }
         if after_sequence == before_sequence
-            && (after != before || ready_evidence != *self.store.ready_evidence())
+            && (after != before || ready_evidence != self.store.ready_evidence())
         {
             return Err(RocksDbWalletError::AdmissionChanged {
                 reason: "wallet READY publication changed without advancing its event sequence",
             });
-        }
-        self.store.control = control;
-        self.store.ready_evidence = ready_evidence;
-        if after != before {
-            self.store
-                .block_hash_cache
-                .invalidate_from(before.settled_tip().height);
         }
         Ok(WalletSecondaryCatchupOutcome { before, after })
     }
