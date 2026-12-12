@@ -2348,6 +2348,7 @@ async fn displaced_repair_page_restarts_without_stopping_shared_replay()
 #[tokio::test]
 async fn stale_replay_gate_cannot_publish_or_prune_while_a_transition_is_partial()
 -> Result<(), Box<dyn Error>> {
+    use zinder_materialized_views::TRANSPARENT_OUTPOINT_SPEND_CONSUMER_NAME;
     use zinder_store::DerivedStoreRebuild;
     let mut harness = CanonicalHarness::baseline().await?;
     harness.follow_to_tip().await?;
@@ -2364,27 +2365,46 @@ async fn stale_replay_gate_cannot_publish_or_prune_while_a_transition_is_partial
         },
     )?;
     harness.tailer(&writer).catch_up()?;
-    assert!(writer.replay_complete_at(block_id(&harness.blocks, CHAIN_TIP_HEIGHT)?)?);
+    let epoch = harness.canonical.read().chain_epoch()?;
+    assert!(writer.replay_complete_at(&epoch)?);
     assert!(MaterializedViewStore::ready_for_prune(&staging)?);
+    // A reorg can return to the same block in a later epoch. Only the epoch
+    // distinguishes these two checkpoints after the ready notification.
+    let checkpoint = writer
+        .consumer_state(TRANSPARENT_OUTPOINT_SPEND_CONSUMER_NAME)?
+        .ok_or("missing replay checkpoint")?;
+    let mut stale = checkpoint;
+    stale.chain_epoch_id = zinder_core::ChainEpochId::new(1);
+    assert_ne!(stale.chain_epoch_id, checkpoint.chain_epoch_id);
+    writer.put_consumer_state(TRANSPARENT_OUTPOINT_SPEND_CONSUMER_NAME, stale)?;
+    let rebuild = writer
+        .try_publish_rebuild(rebuild, &epoch)?
+        .ok_or("published a stale epoch with the same tip")?;
+    assert_eq!(DerivedStoreRebuild::active_path(&root)?, root);
+    assert!(!writer.replay_complete_at(&epoch)?);
+    writer.put_consumer_state(TRANSPARENT_OUTPOINT_SPEND_CONSUMER_NAME, checkpoint)?;
+    assert!(writer.replay_complete_at(&epoch)?);
     harness.replace_tip().await?;
     harness.write_first_page_of_next_transition(&writer, |_| {})?;
     let partial = writer
         .chain_event_transition()?
         .ok_or("missing transition")?;
+    let replacement = harness.canonical.read().chain_epoch()?;
+    let partial_epoch = zinder_core::ChainEpoch {
+        visible_tip_height: partial.surviving_tip.height,
+        visible_tip_hash: partial.surviving_tip.hash,
+        ..replacement
+    };
     assert!(!MaterializedViewStore::ready_for_prune(&staging)?);
     let rebuild = writer
-        .try_publish_rebuild(rebuild, partial.surviving_tip)?
+        .try_publish_rebuild(rebuild, &partial_epoch)?
         .ok_or("published a partial transition")?;
     assert_eq!(DerivedStoreRebuild::active_path(&root)?, root);
     harness.tailer(&writer).catch_up()?;
     let rebuild = writer
-        .try_publish_rebuild(rebuild, partial.surviving_tip)?
+        .try_publish_rebuild(rebuild, &partial_epoch)?
         .ok_or("published against a stale fence")?;
-    assert!(
-        writer
-            .try_publish_rebuild(rebuild, block_id(&harness.blocks, REPLACEMENT_TIP_HEIGHT)?)?
-            .is_none()
-    );
+    assert!(writer.try_publish_rebuild(rebuild, &replacement)?.is_none());
     assert_eq!(DerivedStoreRebuild::active_path(&root)?, staging);
     assert!(MaterializedViewStore::ready_for_prune(&staging)?);
     writer.record_replay_stop(MaterializedViewReplayStop::TransitionReplaced)?;

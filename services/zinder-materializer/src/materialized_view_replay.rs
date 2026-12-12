@@ -1776,20 +1776,15 @@ impl MaterializedViewTailer {
         drop(canonical);
     }
 
-    /// Returns whether block replay covers the visible tip, compared by block
-    /// identity so a same-height reorg keeps historical work closed until
-    /// replay applies it.
+    /// Keeps historical work closed until replay reaches the admitted epoch.
     fn replay_caught_up(
         &self,
         canonical: &RocksDbCanonicalSecondary,
     ) -> Result<bool, MaterializerError> {
-        let epoch = canonical.chain_epoch()?;
-        Ok(self
-            .materialized_view_store
-            .replay_complete_at(BlockId::new(
-                epoch.visible_tip_height,
-                epoch.visible_tip_hash,
-            ))?)
+        Ok(canonical.has_admitted_view()
+            && self
+                .materialized_view_store
+                .replay_complete_at(&canonical.chain_epoch()?)?)
     }
 }
 
