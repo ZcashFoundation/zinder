@@ -227,10 +227,22 @@ impl ActiveSet {
     }
 
     pub(crate) fn read(root: &Path) -> io::Result<Self> {
+        Ok(Self::published(root)?.map_or_default(|(set, _)| set))
+    }
+
+    fn published(root: &Path) -> io::Result<Option<(Self, PathBuf)>> {
         let pointer = sibling(root, ".active")?;
         let bytes = match fs::read(&pointer) {
             Ok(bytes) => bytes,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Self::default()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                if pointer.is_symlink() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("dangling active store pointer {}", pointer.display()),
+                    ));
+                }
+                return Ok(None);
+            }
             Err(error) => return Err(error),
         };
         let set: Self = serde_json::from_slice(&bytes)
@@ -245,14 +257,52 @@ impl ActiveSet {
             || set.migration.is_some_and(|job| {
                 job.target == 0 || job.target == set.current || set.retained.contains(&job.target)
             })
-            || !path(root, set.current)?.join("CURRENT").is_file()
         {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "invalid active store generation",
             ));
         }
-        Ok(set)
+        // The journal reserves an unpublished sibling, never the selected
+        // directory. Only the reserved path may still need initialization.
+        let selected = path(root, set.current)?;
+        let current = selected.join("CURRENT");
+        if !current.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "active store pointer {} selects a missing or inaccessible RocksDB file {}",
+                    pointer.display(),
+                    current.display()
+                ),
+            ));
+        }
+        Ok(Some((set, selected)))
+    }
+
+    fn select_derived(root: &Path) -> io::Result<(Self, PathBuf)> {
+        let reason = zinder_proto::v1::ops::ErrorReason::StorageUnavailable.as_str_name();
+        let Some((set, selected)) = Self::published(root)
+            .map_err(|error| io::Error::new(error.kind(), format!("{reason}: {error}")))?
+        else {
+            return Ok((Self::default(), root.to_owned()));
+        };
+        if set.migration.is_some() {
+            return Err(io::Error::other(
+                "canonical migration pending on derived path",
+            ));
+        }
+        let current = selected.join("CURRENT");
+        File::open(&current).map_err(|error| {
+            io::Error::new(
+                error.kind(),
+                format!(
+                    "{reason}: cannot read selected generation {}: {error}",
+                    current.display()
+                ),
+            )
+        })?;
+        Ok((set, selected))
     }
 
     pub(crate) fn persist(&self, root: &Path) -> io::Result<()> {
@@ -305,13 +355,12 @@ impl SecondaryGeneration {
     /// own metadata while in-flight requests still own the previous database.
     pub fn open_derived(root: &Path, secondary: &Path) -> io::Result<Self> {
         let root = &derived_root(root)?;
-        let set = ActiveSet::read(root)?;
-        if set.migration.is_some() || set.rejects_secondary_path(root, secondary)? {
+        let (set, primary) = ActiveSet::select_derived(root)?;
+        if set.rejects_secondary_path(root, secondary)? {
             return Err(io::Error::other(
-                "invalid derived secondary selection or metadata directory",
+                "invalid derived secondary metadata directory",
             ));
         }
-        let primary = path(root, set.current)?;
         let lock = pin(&primary)?;
         let mut generation = Self::pinned(root, set.current, primary, lock);
         if set.current != 0 {
@@ -380,17 +429,14 @@ pub struct DerivedStoreRebuild {
 impl DerivedStoreRebuild {
     /// Resolves the selected generation without creating any files.
     ///
+    /// Only a store with no pointer can start at a fresh path. A published
+    /// generation must have a readable `CURRENT` file, even during a rebuild.
     /// The configured directory must share its parent's mount so a replacement
     /// and its active pointer stay on the same volume as generation zero.
     pub fn active_path(root: &Path) -> io::Result<PathBuf> {
         let root = &derived_root(root)?;
-        let set = ActiveSet::read(root)?;
-        if set.migration.is_some() {
-            return Err(io::Error::other(
-                "canonical migration pending on derived path",
-            ));
-        }
-        path(root, set.current)
+        let (_, selected) = ActiveSet::select_derived(root)?;
+        Ok(selected)
     }
 
     /// Reserves a sibling only if the generation refused by admission is still selected.
@@ -650,6 +696,81 @@ mod tests {
             other.canonicalize()?
         );
         assert!(!other.with_extension("active").try_exists()?);
+        Ok(())
+    }
+
+    #[test]
+    fn selected_generation_requires_a_readable_current_even_during_another_rebuild()
+    -> io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().join("wallet");
+        assert_eq!(DerivedStoreRebuild::active_path(&root)?, root);
+        fs::create_dir(&root)?;
+        fs::write(root.join("CURRENT"), "old")?;
+        let rebuild = DerivedStoreRebuild::begin(&root, &root)?;
+        let active = rebuild.staging_path().to_owned();
+        assert!(!active.try_exists()?);
+        assert_eq!(DerivedStoreRebuild::active_path(&root)?, root);
+        fs::create_dir(&active)?;
+        let current = active.join("CURRENT");
+        fs::write(&current, "new")?;
+        rebuild.publish()?;
+
+        let next = DerivedStoreRebuild::begin(&root, &active)?;
+        let pointer = root.with_extension("active");
+        let before = fs::read(&pointer)?;
+        let reader = temp.path().join("reader");
+        let unavailable = || -> io::Result<()> {
+            let error = DerivedStoreRebuild::active_path(&root)
+                .err()
+                .ok_or_else(|| io::Error::other("accepted damaged generation"))?;
+            assert!(error.to_string().contains("STORAGE_UNAVAILABLE"), "{error}");
+            assert!(
+                error.to_string().contains(&*current.to_string_lossy()),
+                "{error}"
+            );
+            assert!(SecondaryGeneration::open_derived(&root, &reader).is_err());
+            assert!(!reader.try_exists()?);
+            assert!(!next.staging_path().try_exists()?);
+            assert_eq!(fs::read(&pointer)?, before);
+            assert_eq!(fs::read(root.join("CURRENT"))?, b"old");
+            Ok(())
+        };
+        let hidden = temp.path().join("hidden");
+        fs::rename(&active, &hidden)?;
+        unavailable()?;
+        assert!(!active.try_exists()?);
+        fs::rename(&hidden, &active)?;
+        fs::rename(&current, &hidden)?;
+        unavailable()?;
+        assert!(!current.try_exists()?);
+        fs::rename(&hidden, &current)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let original = current.metadata()?.permissions();
+            fs::set_permissions(&current, fs::Permissions::from_mode(0o000))?;
+            if File::open(&current).is_err() {
+                unavailable()?;
+            }
+            fs::set_permissions(&current, original)?;
+        }
+        assert_eq!(DerivedStoreRebuild::active_path(&root)?, active);
+        assert_eq!(
+            SecondaryGeneration::open_derived(&root, &reader)?.primary_path(),
+            active
+        );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_dangling_active_pointer_cannot_authorize_initial_construction() -> io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().join("views");
+        std::os::unix::fs::symlink("missing", root.with_extension("active"))?;
+        assert!(DerivedStoreRebuild::active_path(&root).is_err());
+        assert!(!root.try_exists()?);
         Ok(())
     }
 

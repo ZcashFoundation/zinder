@@ -753,6 +753,14 @@ The store refuses a path at a mount root before selecting a generation or
 reserving a rebuild. Linux also checks bind mounts on the same filesystem.
 Symlinks are checked at their resolved target.
 
+Only an absent pointer permits first construction at generation zero.
+After publication, wallet and view writers and readers report
+`STORAGE_UNAVAILABLE` if the selected directory or its RocksDB `CURRENT`
+file is missing or unreadable. Restore the selected generation or correct
+its mount and permissions. Startup leaves the pointer and rollback copies
+intact. A pending rebuild may create its reserved staging directory while
+the pointer continues to select the previous generation.
+
 On `REBUILD_REQUIRED`, the writer reserves the
 staging name under an exclusive lock and persists it across restarts. A
 projector moves an unpublished `BUILDING` wallet out of the way before
