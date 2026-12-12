@@ -1,6 +1,8 @@
 //! PostgreSQL canonical schema definition (`postgres-canonical-v1`) and least-privilege setup.
 
+use tokio_postgres::Transaction;
 use tokio_postgres::types::Type;
+use zinder_store::StoreAdmissionError;
 
 use crate::PostgresStoreError;
 use crate::connection::PostgresClientPool;
@@ -15,11 +17,10 @@ const POSTGRES_HEADER: zinder_store::StoreHeader = zinder_store::StoreHeader {
 };
 
 pub(crate) fn admit_header(row: &tokio_postgres::Row) -> Result<(), PostgresStoreError> {
-    let invalid = |_| zinder_store::StoreAdmissionError::RebuildRequired;
+    let invalid = |_| StoreAdmissionError::RebuildRequired;
     let version = |name: &str| {
         let recorded_version = row.try_get::<_, i32>(name).map_err(invalid)?;
-        u16::try_from(recorded_version)
-            .map_err(|_| zinder_store::StoreAdmissionError::RebuildRequired)
+        u16::try_from(recorded_version).map_err(|_| StoreAdmissionError::RebuildRequired)
     };
     POSTGRES_HEADER.admit(
         row.try_get::<_, &str>("store_identity")
@@ -32,33 +33,113 @@ pub(crate) fn admit_header(row: &tokio_postgres::Row) -> Result<(), PostgresStor
     Ok(())
 }
 
-/// Only a namespace with no relations can be initialized. A metadata table
-/// without the frozen fields belongs to a different storage lineage.
-pub(crate) async fn probe_header(pool: &PostgresClientPool) -> Result<bool, PostgresStoreError> {
-    let schema = validate_schema_name(pool.schema_name())?;
-    let shape = pool.query_typed_opt(
-        "locating the canonical header",
+fn header_sql(schema: &str) -> String {
+    format!("SELECT store_identity, schema_version, compat_floor, migration_journal IS NOT NULL AS migrating
+             FROM {schema}.store_metadata WHERE id = 1")
+}
+
+pub(crate) async fn admit_transaction_header(
+    txn: &Transaction<'_>,
+    schema: &str,
+) -> Result<(), PostgresStoreError> {
+    let header = read_header(txn, schema)
+        .await?
+        .ok_or(StoreAdmissionError::RebuildRequired)?;
+    admit_header(&header)
+}
+
+async fn read_header(
+    txn: &Transaction<'_>,
+    schema: &str,
+) -> Result<Option<tokio_postgres::Row>, PostgresStoreError> {
+    txn.query_typed_opt(&header_sql(schema), &[])
+        .await
+        .map_err(|err| PostgresStoreError::sql("admitting the canonical header", &err))
+}
+
+pub(crate) enum HeaderProbe {
+    MissingSchema,
+    EmptyTables,
+    Admitted,
+}
+
+/// A missing header is safe only before the first construction.
+pub(crate) async fn probe_header(
+    pool: &PostgresClientPool,
+) -> Result<HeaderProbe, PostgresStoreError> {
+    let schema = validate_schema_name(pool.schema_name())?.to_owned();
+    // A concurrent first construction may publish the header between queries.
+    pool.with_read_transaction("probing the canonical header", move |txn| {
+        Box::pin(async move {
+            let probe = probe_schema(&txn, &schema).await?;
+            Ok((txn, probe))
+        })
+    })
+    .await
+}
+
+async fn probe_schema(
+    txn: &Transaction<'_>,
+    schema: &str,
+) -> Result<HeaderProbe, PostgresStoreError> {
+    let shape = txn.query_typed_one(
         "SELECT EXISTS (SELECT 1 FROM pg_class WHERE relnamespace = to_regnamespace($1)),
                 (SELECT count(*) FROM pg_attribute
                  WHERE attrelid = to_regclass($1 || '.store_metadata') AND NOT attisdropped
-                   AND attname IN ('store_identity', 'schema_version', 'compat_floor', 'migration_journal'))",
+                   AND attname IN ('id', 'store_identity', 'schema_version', 'compat_floor', 'migration_journal'))",
         &[(&schema, Type::TEXT)],
-    ).await?.ok_or_else(|| PostgresStoreError::admission("missing schema probe"))?;
+    ).await.map_err(|err| PostgresStoreError::sql("locating the canonical header", &err))?;
     if !shape.get::<_, bool>(0) {
-        return Ok(false);
+        return Ok(HeaderProbe::MissingSchema);
     }
-    if shape.get::<_, i64>(1) != 4 {
-        return Err(zinder_store::StoreAdmissionError::RebuildRequired.into());
+    if shape.get::<_, i64>(1) != 5 {
+        return Err(StoreAdmissionError::RebuildRequired.into());
     }
-    if let Some(row) = pool.query_typed_opt(
-        "admitting the canonical header",
-        &format!("SELECT store_identity, schema_version, compat_floor, migration_journal IS NOT NULL AS migrating
-                  FROM {schema}.store_metadata WHERE id = 1"),
-        &[],
-    ).await? {
+    if let Some(row) = read_header(txn, schema).await? {
         admit_header(&row)?;
+        return Ok(HeaderProbe::Admitted);
     }
-    Ok(true)
+
+    // Only the complete, empty schema provisioned by an administrator can
+    // lack a header. An empty metadata table alone does not establish this.
+    let tables = txn
+        .query_typed(
+            "SELECT relname::text FROM pg_class WHERE relnamespace = to_regnamespace($1)
+         AND relkind IN ('r', 'p', 'f', 'm')",
+            &[(&schema, Type::TEXT)],
+        )
+        .await
+        .map_err(|err| PostgresStoreError::sql("identifying pre-created canonical tables", &err))?;
+    if tables.len() != REQUIRED_TABLES.len()
+        || tables
+            .iter()
+            .any(|row| !REQUIRED_TABLES.contains(&row.get(0)))
+    {
+        return Err(StoreAdmissionError::RebuildRequired.into());
+    }
+    let sql = format!(
+        "SELECT EXISTS (SELECT 1 FROM {schema}.canonical_writer_fence) OR ({})",
+        application_rows_sql(schema)
+    );
+    let populated = txn
+        .query_typed_one(&sql, &[])
+        .await
+        .map_err(|err| PostgresStoreError::sql("checking for existing canonical rows", &err))?;
+    if populated.get(0) {
+        return Err(StoreAdmissionError::RebuildRequired.into());
+    }
+    Ok(HeaderProbe::EmptyTables)
+}
+
+/// The reset transaction already owns the writer fence when it rechecks for data.
+pub(crate) fn application_rows_sql(schema: &str) -> String {
+    let rows = REQUIRED_TABLES
+        .iter()
+        .filter(|table| **table != "canonical_writer_fence")
+        .map(|table| format!("SELECT 1 FROM {schema}.{table}"))
+        .collect::<Vec<_>>()
+        .join(" UNION ALL ");
+    format!("SELECT EXISTS ({rows})")
 }
 
 const REQUIRED_TABLES: &[&str] = &[
@@ -100,16 +181,21 @@ pub fn validate_schema_name(raw: &str) -> Result<&str, PostgresStoreError> {
     Ok(raw)
 }
 
-/// Verifies all `postgres-canonical-v1` tables exist or creates them when absent.
+/// Ensures the canonical tables exist and returns whether a header was admitted.
 ///
 /// Pre-provisioned least-privilege schemas owned by a separate role (where the
 /// writer lacks `CREATE` privileges) pass via `to_regclass` probes without running DDL.
 pub(crate) async fn ensure_schema_initialized(
     pool: &PostgresClientPool,
-) -> Result<(), PostgresStoreError> {
+) -> Result<bool, PostgresStoreError> {
     let schema = validate_schema_name(pool.schema_name())?;
-    if probe_header(pool).await? {
-        return verify_required_tables_present(pool, schema).await;
+    match probe_header(pool).await? {
+        HeaderProbe::Admitted => {
+            verify_required_tables_present(pool, schema).await?;
+            return Ok(true);
+        }
+        HeaderProbe::EmptyTables => return Ok(false),
+        HeaderProbe::MissingSchema => {}
     }
 
     let schema_exists: bool = pool
@@ -127,7 +213,8 @@ pub(crate) async fn ensure_schema_initialized(
         render_schema_ddl(schema)
     };
     pool.batch_execute("initializing postgres canonical schema DDL", &ddl)
-        .await
+        .await?;
+    Ok(false)
 }
 
 async fn verify_required_tables_present(

@@ -76,7 +76,10 @@ impl PostgresMempoolReader {
     pub async fn open(config: PostgresMempoolReaderConfig) -> Result<Self, PostgresStoreError> {
         let pool = PostgresClientPool::new_async(config.pool).await?;
         let _ = validate_schema_name(pool.schema_name())?;
-        if !crate::schema::probe_header(&pool).await? {
+        if !matches!(
+            crate::schema::probe_header(&pool).await?,
+            crate::schema::HeaderProbe::Admitted
+        ) {
             return Err(PostgresStoreError::StoreNotReady {
                 schema: pool.schema_name().to_owned(),
             });

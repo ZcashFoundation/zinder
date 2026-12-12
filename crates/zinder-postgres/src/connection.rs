@@ -14,6 +14,7 @@ use tokio::task::JoinHandle;
 use tokio::time::Instant;
 use tokio_postgres::types::{ToSql, Type};
 use tokio_postgres::{Client, IsolationLevel, NoTls, Row, Transaction};
+use zinder_store::StoreAdmissionError;
 
 use crate::tls::{MakeRustlsConnect, PreparedPostgresEndpoint, prepare_postgres_endpoint};
 use crate::{PostgresSslMode, PostgresStoreError};
@@ -114,6 +115,17 @@ pub(crate) struct PostgresClientPool {
     inner: Arc<PoolInner>,
 }
 
+enum ReaderRefusal {
+    Header(StoreAdmissionError),
+    Admission(String),
+}
+
+#[derive(Clone, Copy)]
+enum ReadPurpose {
+    Snapshot,
+    Admission,
+}
+
 struct PoolInner {
     schema_name: String,
     prepared: PreparedPostgresEndpoint,
@@ -123,7 +135,8 @@ struct PoolInner {
     statement_timeout: Duration,
     use_unnamed_reads: AtomicBool,
     warned_on_read_budget_fallback: AtomicBool,
-    admission_refusal: OnceLock<String>,
+    admission_refusal: OnceLock<ReaderRefusal>,
+    migration_in_progress: AtomicBool,
     permits: Arc<Semaphore>,
     idle: Mutex<Vec<PooledClient>>,
 }
@@ -217,6 +230,7 @@ impl PostgresClientPool {
                 use_unnamed_reads: AtomicBool::new(true),
                 warned_on_read_budget_fallback: AtomicBool::new(false),
                 admission_refusal: OnceLock::new(),
+                migration_in_progress: AtomicBool::new(false),
                 permits: Arc::new(Semaphore::new(usize::from(config.max_connections.get()))),
                 idle: Mutex::new(Vec::new()),
             }),
@@ -235,6 +249,7 @@ impl PostgresClientPool {
                 use_unnamed_reads: AtomicBool::new(true),
                 warned_on_read_budget_fallback: AtomicBool::new(false),
                 admission_refusal: OnceLock::new(),
+                migration_in_progress: AtomicBool::new(false),
                 permits: Arc::new(Semaphore::new(1)),
                 idle: Mutex::new(Vec::new()),
             }),
@@ -463,7 +478,19 @@ impl PostgresClientPool {
         operation: &'static str,
         body: impl for<'a> FnOnce(Transaction<'a>) -> PgTxnFuture<'a, Output> + Clone + Send,
     ) -> Result<Output, PostgresStoreError> {
-        self.retry_read(operation, move |deadline| {
+        self.retry_read(operation, ReadPurpose::Snapshot, move |deadline| {
+            Box::pin(self.with_transaction(operation, Some(deadline), body.clone()))
+        })
+        .await
+    }
+
+    /// Only admission may retry while a migration blocks snapshot reads.
+    pub(crate) async fn with_admission_transaction<Output: Send>(
+        &self,
+        operation: &'static str,
+        body: impl for<'a> FnOnce(Transaction<'a>) -> PgTxnFuture<'a, Output> + Clone + Send,
+    ) -> Result<Output, PostgresStoreError> {
+        self.retry_read(operation, ReadPurpose::Admission, move |deadline| {
             Box::pin(self.with_transaction(operation, Some(deadline), body.clone()))
         })
         .await
@@ -598,25 +625,59 @@ impl PostgresClientPool {
 
     pub(crate) fn latch_admission_refusal(&self, error: &PostgresStoreError) {
         if let PostgresStoreError::AdmissionRefused { reason } = error {
-            let _ = self.inner.admission_refusal.get_or_init(|| reason.clone());
+            let _ = self
+                .inner
+                .admission_refusal
+                .set(ReaderRefusal::Admission(reason.clone()));
+        } else if let PostgresStoreError::Header(refusal) = error {
+            if *refusal == StoreAdmissionError::MigrationInProgress {
+                self.inner
+                    .migration_in_progress
+                    .store(true, Ordering::Release);
+            } else {
+                let _ = self
+                    .inner
+                    .admission_refusal
+                    .set(ReaderRefusal::Header(*refusal));
+            }
         }
     }
 
+    pub(crate) fn resume_after_admission(&self) {
+        self.inner
+            .migration_in_progress
+            .store(false, Ordering::Release);
+    }
+
     pub(crate) fn check_admission(&self) -> Result<(), PostgresStoreError> {
-        self.inner.admission_refusal.get().map_or(Ok(()), |reason| {
-            Err(PostgresStoreError::admission(reason.clone()))
-        })
+        self.check_read(ReadPurpose::Snapshot)
+    }
+
+    fn check_read(&self, purpose: ReadPurpose) -> Result<(), PostgresStoreError> {
+        match self.inner.admission_refusal.get() {
+            Some(ReaderRefusal::Admission(reason)) => {
+                Err(PostgresStoreError::admission(reason.clone()))
+            }
+            Some(ReaderRefusal::Header(refusal)) => Err((*refusal).into()),
+            None if matches!(purpose, ReadPurpose::Snapshot)
+                && self.inner.migration_in_progress.load(Ordering::Acquire) =>
+            {
+                Err(StoreAdmissionError::MigrationInProgress.into())
+            }
+            None => Ok(()),
+        }
     }
 
     async fn retry_read<Output: Send, Attempt>(
         &self,
         operation: &'static str,
+        purpose: ReadPurpose,
         mut attempt: impl FnMut(ReadDeadline) -> Attempt + Send,
     ) -> Result<Output, PostgresStoreError>
     where
         Attempt: Future<Output = Result<Output, PostgresStoreError>> + Send,
     {
-        self.check_admission()?;
+        self.check_read(purpose)?;
         let deadline = ReadDeadline {
             started: Instant::now(),
             budget: self.inner.statement_timeout,
@@ -637,11 +698,11 @@ impl PostgresClientPool {
             if deadline.remaining(operation).is_err() {
                 return Err(failure);
             }
-            self.check_admission()?;
+            self.check_read(purpose)?;
             attempt(deadline).await
         })
         .await;
-        self.check_admission()?;
+        self.check_read(purpose)?;
         outcome.map_err(|_| PostgresStoreError::ReadDeadlineElapsed { operation })?
     }
 
@@ -653,7 +714,7 @@ impl PostgresClientPool {
         statement: &str,
         params: &[(&(dyn ToSql + Sync), Type)],
     ) -> Result<Vec<Row>, PostgresStoreError> {
-        self.retry_read(operation, |deadline| {
+        self.retry_read(operation, ReadPurpose::Snapshot, |deadline| {
             self.read_typed_once(operation, statement, params, deadline)
         })
         .await
@@ -845,7 +906,7 @@ mod tests {
         let pool = PostgresClientPool::new(config)?;
         let mut attempts = 0;
         let outcome = pool
-            .retry_read("test retry budget", |_| {
+            .retry_read("test retry budget", ReadPurpose::Snapshot, |_| {
                 attempts += 1;
                 std::future::ready(Err::<(), _>(PostgresStoreError::SerializationFailure {
                     operation: "test retry budget",
