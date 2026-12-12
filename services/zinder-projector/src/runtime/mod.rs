@@ -451,6 +451,12 @@ async fn construct_wallet(
         row_count = wallet_row_count(report.row_counts),
         projection_digest = %display_digest(&report.projection_digest.as_bytes()),
         build_seconds = report.phase_durations.total.as_secs_f64(),
+        outpoint_sort_peak_temporary_file_bytes = report.outpoint_sort.peak_temporary_file_bytes,
+        address_index_sort_peak_temporary_file_bytes =
+            report.address_index_sort.peak_temporary_file_bytes,
+        address_transaction_sort_peak_temporary_file_bytes =
+            report.address_transaction_sort.peak_temporary_file_bytes,
+        peak_temporary_file_bytes = report.peak_temporary_file_bytes(),
         "wallet projection constructed, cold-validated, and entering continuous following"
     );
     Ok(Some((canonical, wallet)))
