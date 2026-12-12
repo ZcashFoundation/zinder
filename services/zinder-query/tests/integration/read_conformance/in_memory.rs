@@ -547,27 +547,14 @@ impl CanonicalReader for InMemoryCanonicalReader {
         &self,
         transaction_id: TransactionId,
     ) -> Result<Option<IndexedTransaction>, StorageReadError> {
-        let Some(transaction) = self.snapshot.transactions.get(&transaction_id) else {
-            if self
-                .snapshot
-                .history_bounds
-                .intentionally_excludes(BlockHeight::new(1))
-            {
-                return Err(StorageReadError::CanonicalHistoryUnavailable {
-                    first_available_height: self.snapshot.history_bounds.first_available_height(),
-                });
-            }
-            return Ok(None);
-        };
-        Ok(Some(IndexedTransaction {
-            location: transaction.location,
-            block_header: self
-                .snapshot
-                .blocks
-                .get(&transaction.location.block_height.value())
-                .map(|block| block.header.clone()),
-            transaction_blob: self.retained_blob(transaction),
-        }))
+        self.lookup_transaction(transaction_id, true)
+    }
+
+    async fn mined_transaction_without_body(
+        &self,
+        transaction_id: TransactionId,
+    ) -> Result<Option<IndexedTransaction>, StorageReadError> {
+        self.lookup_transaction(transaction_id, false)
     }
 
     async fn mined_transactions(
@@ -760,6 +747,38 @@ impl CanonicalReader for InMemoryCanonicalReader {
 }
 
 impl InMemoryCanonicalReader {
+    fn lookup_transaction(
+        &self,
+        transaction_id: TransactionId,
+        include_body: bool,
+    ) -> Result<Option<IndexedTransaction>, StorageReadError> {
+        let Some(transaction) = self.snapshot.transactions.get(&transaction_id) else {
+            if self
+                .snapshot
+                .history_bounds
+                .intentionally_excludes(BlockHeight::new(1))
+            {
+                return Err(StorageReadError::CanonicalHistoryUnavailable {
+                    first_available_height: self.snapshot.history_bounds.first_available_height(),
+                });
+            }
+            return Ok(None);
+        };
+        Ok(Some(IndexedTransaction {
+            location: transaction.location,
+            block_header: self
+                .snapshot
+                .blocks
+                .get(&transaction.location.block_height.value())
+                .map(|block| block.header.clone()),
+            transaction_blob: if include_body {
+                self.retained_blob(transaction)
+            } else {
+                None
+            },
+        }))
+    }
+
     fn retained_blob(&self, transaction: &StoredTransaction) -> Option<TransactionBlobArtifact> {
         self.snapshot
             .raw_blob_retention

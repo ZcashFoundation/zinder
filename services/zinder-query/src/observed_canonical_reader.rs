@@ -316,6 +316,15 @@ impl CanonicalReader for ObservedCanonicalReader {
         reader.mined_transaction(transaction_id).await
     }
 
+    async fn mined_transaction_without_body(
+        &self,
+        transaction_id: TransactionId,
+    ) -> Result<Option<IndexedTransaction>, StorageReadError> {
+        self.count()
+            .mined_transaction_without_body(transaction_id)
+            .await
+    }
+
     async fn mined_transactions(
         &self,
         transaction_ids: &[TransactionId],

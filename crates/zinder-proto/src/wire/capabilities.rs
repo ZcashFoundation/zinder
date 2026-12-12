@@ -118,6 +118,10 @@ pub const WALLET_READ_SUBTREE_ROOTS_IRONWOOD_V1: &str = "wallet.read.subtree_roo
 /// [`WALLET_READ_TRANSACTION_BYTES_V1`]. Mempool entries carry tagged output
 /// lock hashes.
 pub const WALLET_READ_TRANSACTION_BY_ID_V1: &str = "wallet.read.transaction_by_id_v1";
+/// `status_only` on `WalletQuery.Transaction` returns the mined location
+/// and chain context without reading the body. Mempool and absence answers
+/// are unchanged.
+pub const WALLET_READ_TRANSACTION_STATUS_V1: &str = "wallet.read.transaction_status_v1";
 /// Field capability saying every mined transaction's `raw_transaction_bytes`
 /// is available now on the mined arm of `WalletQuery.Transaction`.
 ///
@@ -880,6 +884,12 @@ pub const CAPABILITIES: &[CapabilitySpec] = &[
         WALLET_READ_TRANSACTION_BY_ID_V1,
         CapabilitySurface::Wallet,
         Some("zinder.v1.wallet.WalletQuery.Transaction"),
+        AdvertisePolicy::AlwaysOn,
+    ),
+    CapabilitySpec::new(
+        WALLET_READ_TRANSACTION_STATUS_V1,
+        CapabilitySurface::Wallet,
+        None,
         AdvertisePolicy::AlwaysOn,
     ),
     CapabilitySpec::new(
