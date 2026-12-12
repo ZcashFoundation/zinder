@@ -511,6 +511,21 @@ fn prune(path: &Path, id: u64) -> Result<(), Error> {
 }
 
 #[cfg(test)]
+pub(super) fn migrate_snapshot_fixture(root: &Path, network: Network) -> Result<(), Error> {
+    let migrate = |action| {
+        if CANONICAL_HEADER.schema_version == 1 {
+            test_runner(root, network, false).run(action)
+        } else {
+            RocksDbCanonicalStore::migrate(root, network, action)
+        }
+    };
+    let installed = migrate(RocksDbMigration::Apply)?;
+    assert_eq!(installed.schema_version, Some(installed.target_version));
+    migrate(RocksDbMigration::Verify)?;
+    Ok(())
+}
+
+#[cfg(test)]
 pub(super) fn test_migration(
     root: &Path,
     action: RocksDbMigration,
