@@ -336,7 +336,7 @@ impl PostgresStoreError {
         }
     }
 
-    /// Whether a new connection can recover a disconnected writer. SQL errors
+    /// Whether a new connection can recover a disconnected or stalled writer. SQL errors
     /// unrelated to connection loss, including authentication refusals, fail closed.
     #[must_use]
     pub fn is_connection_failure(&self) -> bool {
@@ -344,7 +344,10 @@ impl PostgresStoreError {
             code: Some(code), ..
         } = self
         else {
-            return matches!(self, Self::Connect { .. });
+            return matches!(
+                self,
+                Self::Connect { .. } | Self::ReadDeadlineElapsed { .. }
+            );
         };
         matches!(
             SqlState::from_code(code),
@@ -401,6 +404,13 @@ mod tests {
         assert!(!sql("28P01").is_connection_failure());
         assert!(!sql("42P01").is_connection_failure());
         assert!(!sql("57014").is_connection_failure());
+        assert!(!PostgresStoreError::admission("wrong network").is_connection_failure());
+        assert!(
+            !PostgresStoreError::WriteDeadlineElapsed {
+                operation: "publishing standard fees",
+            }
+            .is_connection_failure()
+        );
         assert!(
             !PostgresStoreError::WriterFenceLost {
                 expected_term: 1,

@@ -784,8 +784,9 @@ must wait for release or expiry. Each takeover advances the lease term and
 assigns a new `instance_id` UUID. The previous process cannot renew, write,
 or release the replacement's leases.
 
-When the database connection fails, ingest retries in process with a
-one-second delay. A writer that already acquired the fence can reacquire it
+If the database connection fails or a writer read exceeds its client deadline,
+ingest retries in process with a one-second delay. A writer that already
+acquired the fence can reacquire it
 only if its instance UUID still matches, even after expiry. This prevents
 a disconnected writer from displacing its replacement. Ingest reopens the
 published tip under a new term and recertifies the mempool, so it can observe
