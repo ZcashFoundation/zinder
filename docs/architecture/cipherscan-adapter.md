@@ -44,8 +44,8 @@ A route whose data belongs to a sidecar answers with `degraded: true` and an `un
 
 When the canonical writer holds below the first block of a network upgrade this release cannot decode ([Chain ingestion](chain-ingestion.md#blocks-this-release-cannot-decode)), the adapter reports `upgrade_not_decodable` ([Readiness](../reference/readiness.md#cipherscan-adapter)). A route whose answer depends on the chain tip returns HTTP 503 with code `upgrade_not_decodable` instead of `upstream_unavailable`:
 
-- Routes that report the visible tip: `/api/info`, `/api/blockchain-info`, `/api/blocks`, `/api/blocks/list`, `/api/network/blocks/recent`, `/api/network/halving`, `/api/network/mining-metrics`, `/api/mining/rewards`, `/api/network/fees`, `/api/network/protocol-stats`, `/api/circulating-supply`, `/api/crosslink/fork-monitor`, `/api/migration/overview`, and `/api/analytics/usage-clock`.
-- Routes that report value pools at the tip: `/api/supply`, `/api/supply/transparent-breakdown`, `/api/network/stats`, `/api/network/emission`, `/api/pools/overview`, and `/api/privacy-stats`.
+- Routes that report the visible tip: `/api/info`, `/api/blockchain-info`, `/api/blocks`, `/api/blocks/list`, `/api/network/blocks/recent`, `/api/network/halving`, `/api/network/mining-metrics`, `/api/mining/rewards`, `/api/network/fees`, `/api/network/protocol-stats`, `/api/circulating-supply`, `/api/crosslink/fork-monitor`, and `/api/analytics/usage-clock`.
+- Routes that report value pools at the tip: `/api/supply`, `/api/supply/transparent-breakdown`, `/api/network/stats`, `/api/network/emission`, `/api/pools/overview`, `/api/privacy-stats`, and `/api/migration/overview`.
 - The mempool: `/api/mempool`, and `/api/mempool/tx/{id}` for a transaction the served chain does not hold.
 - The transaction routes, `/api/tx/{id}` and its verbose, raw, and linkability variants, and `/api/scan/orchard`, for a transaction the served chain does not hold. A mined transaction keeps serving.
 

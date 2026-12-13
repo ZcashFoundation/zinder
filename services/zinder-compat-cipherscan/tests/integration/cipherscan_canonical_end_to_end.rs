@@ -1551,6 +1551,12 @@ async fn assert_cipherscan_analytics_and_uncles(
 ) -> Result<()> {
     let network_stats = get_json(client, &format!("{base}/api/network/stats")).await?;
     assert_eq!(network_stats["success"], json!(true));
+    let migration_overview = get_json(client, &format!("{base}/api/migration/overview")).await?;
+    assert_eq!(migration_overview["success"], json!(true));
+    assert_eq!(
+        migration_overview["tipHeight"],
+        network_stats["blockchain"]["height"]
+    );
 
     let fee_dist = get_json(
         client,
