@@ -604,7 +604,8 @@ A background pass reads the store through its own canonical secondary. It
 resolves runs of up to 1,024 blocks above the recorded heights, starting at
 the first retained block, and the writer commits each run through its command
 queue between live commits. A run also ends after the block that brings its
-transactions to 64 MiB, so dense blocks make shorter runs. The writer serves
+transactions to 64 MiB, so dense blocks make shorter runs, and each run reads
+only the blocks the previous run's size per block says fit. The writer serves
 that queue even without `ingest_control.listen_addr`. The pass finds each
 spent output in the run itself, then among the unspent outputs earlier runs
 created, and last in the block that created it. It keeps up to 1,600,000

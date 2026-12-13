@@ -152,8 +152,21 @@ fn recorded_spent_outputs(
     heights: &[BlockHeight],
 ) -> TestResult<Vec<Option<BlockSpentOutputs>>> {
     let recorded = store.block_spent_outputs_at_heights(heights)?;
+    let values = store.block_spent_output_values_at_heights(heights)?;
     assert_eq!(recorded.len(), heights.len());
-    for (height, block_spent) in heights.iter().zip(&recorded) {
+    assert_eq!(values.len(), heights.len());
+    for ((height, block_spent), block_values) in heights.iter().zip(&recorded).zip(values) {
+        assert_eq!(
+            block_values.map(|block_values| (block_values.block, block_values.values_zat)),
+            block_spent.as_ref().map(|block_spent| (
+                block_spent.block,
+                block_spent
+                    .spent_outputs
+                    .iter()
+                    .map(|spent| spent.value_zat)
+                    .collect::<Vec<_>>()
+            ))
+        );
         if let Some(block_spent) = block_spent {
             let block = chain
                 .blocks

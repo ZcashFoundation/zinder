@@ -693,6 +693,19 @@ macro_rules! impl_canonical_typed_reads {
                 super::spent_outputs::read_block_spent_outputs_at_heights(self, heights)
             }
 
+            /// Reads the values of the outputs recorded for each block at
+            /// `heights`, in request order, without decoding their scripts.
+            ///
+            /// Heights read and fail as
+            /// [`block_spent_outputs_at_heights`](Self::block_spent_outputs_at_heights)
+            /// reads them.
+            pub fn block_spent_output_values_at_heights(
+                &self,
+                heights: &[BlockHeight],
+            ) -> Result<Vec<Option<zinder_core::BlockSpentOutputValues>>, CanonicalStoreError> {
+                super::spent_outputs::read_block_spent_output_values_at_heights(self, heights)
+            }
+
             /// Resolves the outputs the blocks in `range` spend without
             /// recording them.
             ///

@@ -98,8 +98,8 @@ pub use network_upgrade_activations::{
     UnsupportedNetworkUpgradeActivationsFingerprintVersion,
 };
 pub use spent_output::{
-    BlockSpentOutputs, ResolvedBlockFacts, ResolvedTransactionFacts, SpentOutput,
-    SpentOutputAlignmentError, block_spent_outpoints,
+    BlockSpentOutputValues, BlockSpentOutputs, ResolvedBlockFacts, ResolvedTransactionFacts,
+    SpentOutput, SpentOutputAlignmentError, block_spent_outpoints,
 };
 pub use subtree_root::{
     CompletedSubtreeRoot, MAX_SUBTREE_ROOTS_PER_REQUEST, SUBTREE_LEAF_COUNT, ShieldedProtocol,

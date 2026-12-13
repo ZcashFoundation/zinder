@@ -45,6 +45,16 @@ pub struct BlockSpentOutputs {
     pub spent_outputs: Vec<SpentOutput>,
 }
 
+/// The values of the outputs one block's inputs spend, in the order
+/// [`block_spent_outpoints`] lists the block's outpoints.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BlockSpentOutputValues {
+    /// The spending block.
+    pub block: BlockId,
+    /// The value of each output the block spends, in zatoshis.
+    pub values_zat: Vec<u64>,
+}
+
 /// Returns every outpoint `block` spends, in the order a block's spent-output
 /// record lists them, with the kind of input that spends it.
 ///
