@@ -1,6 +1,13 @@
 #!/usr/local/bin/python3
-"""Run the Mainnet PIR replica or check it with public test records."""
+"""Operate the Mainnet private query server.
 
+  check    Check CPU, memory, storage, and configuration offline.
+  start    Sync published data and serve encrypted queries.
+  ready    Check whether all five products can serve queries.
+  probe    Run encrypted lookups against public test records.
+"""
+
+import argparse
 import json
 import os
 import shutil
@@ -60,7 +67,10 @@ def fetch(connection, path):
 
 
 def ready():
-    status, report = fetch(HTTPConnection("127.0.0.1", 18081, timeout=3), "/ready")
+    try:
+        status, report = fetch(HTTPConnection("127.0.0.1", 18081, timeout=3), "/ready")
+    except ConnectionRefusedError:
+        sys.exit("PIR waiting for the query server to start. Check docker compose logs pir if this persists")
     products = report["products"]
     failed = sorted(name for name, product in products.items() if product.get("phase") == "failed")
     if failed:
@@ -94,8 +104,6 @@ def enhance_shards(publisher):
 def run(action):
     if action == "ready":
         return ready()
-    if action not in ("check", "start", "probe"):
-        sys.exit("Usage: pir-replica check | start | ready | probe")
     address = socket.gethostbyname(socket.gethostname())
     if action == "probe":
         products = ",".join(sorted(PRODUCTS))
@@ -117,7 +125,10 @@ def run(action):
 
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("action", choices=("check", "start", "ready", "probe"))
+    args = parser.parse_args()
     try:
-        run(sys.argv[1] if len(sys.argv) == 2 else None)
+        run(args.action)
     except (OSError, HTTPException, LookupError, TypeError, ValueError, AttributeError, subprocess.CalledProcessError) as error:
-        sys.exit(f"PIR {sys.argv[1]} failed. {error}")
+        sys.exit(f"PIR {args.action} failed. {error}")

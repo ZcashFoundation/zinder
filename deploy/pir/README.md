@@ -53,12 +53,17 @@ docker compose exec pir du -sh /srv/wallet-pir-query
 docker compose logs --tail 20 pir
 ```
 
-The first command names the products still loading and exits nonzero
-until all five are ready. A cold start can take hours. The publisher may
+The first command reports whether the server has started and names the
+products still loading. It exits zero once all five are ready. A cold
+start can take hours. The publisher may
 replace data during a download, producing a temporary `404` in the logs.
 The replica retries and reuses verified files. Let it continue while the
 cache grows. A failed product needs investigation. Check disk space,
 publisher access, and the reported failure before restarting.
+
+The pairing check has a ten-second deadline. It can report `timeout` for a
+product that is still starting while reporting valid coverage for another.
+Use `pir-replica ready` to distinguish this from a network problem.
 
 ## Verify the wallet endpoint
 

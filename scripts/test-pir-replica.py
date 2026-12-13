@@ -75,6 +75,12 @@ class PirReplica(unittest.TestCase):
             ])
 
     @patch.object(replica, "HTTPConnection")
+    def test_readiness_during_startup_names_the_listener(self, management):
+        management.return_value.request.side_effect = ConnectionRefusedError()
+        with self.assertRaisesRegex(SystemExit, "waiting for the query server to start"):
+            replica.run("ready")
+
+    @patch.object(replica, "HTTPConnection")
     def test_readiness_requires_every_product_running_and_ready(self, management):
         running = {"phase": "running", "ready": True}
         products = dict.fromkeys(PRODUCTS, running)
