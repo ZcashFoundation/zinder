@@ -235,6 +235,46 @@ async fn a_snapshot_whose_lease_lapses_while_it_waits_commits_nothing() -> Resul
     env.cleanup().await
 }
 
+/// A write that starts after its lease lapsed fails before it changes rows,
+/// even when it would change nothing.
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn a_write_after_the_lease_lapsed_reports_the_lost_fence() -> Result<()> {
+    let env = PostgresTestEnv::setup("mempool_lapsed_before_write").await?;
+    let mut store = MembershipStore::open(&env).await?;
+    store.replace_snapshot(&[1]).await?;
+    env.count_query(
+        "WITH lapsed AS (UPDATE {schema}.mempool_writer_state \
+         SET heartbeat_expires_at = clock_timestamp() - interval '1 second' \
+         WHERE id = 1 RETURNING 1) SELECT count(*) FROM lapsed",
+    )
+    .await?;
+    let at = UnixTimestampMillis::new(1_700_000_002_000);
+    let unchanged = PostgresMempoolDelta {
+        added: vec![(store.entry(1)?, at)],
+        invalidated: Vec::new(),
+        mined: Vec::new(),
+    };
+
+    let delta = store.mempool.apply_delta(&unchanged, 100).await;
+    let snapshot = store.replace_snapshot(&[1, 2]).await;
+
+    assert!(
+        matches!(delta, Err(PostgresStoreError::WriterFenceLost { .. })),
+        "{delta:?}"
+    );
+    assert!(
+        matches!(
+            snapshot
+                .as_ref()
+                .map_err(|error| error.downcast_ref::<PostgresStoreError>()),
+            Err(Some(PostgresStoreError::WriterFenceLost { .. }))
+        ),
+        "{snapshot:?}"
+    );
+    env.cleanup().await
+}
+
 #[derive(Clone, Copy)]
 enum MempoolWrite {
     Delta,
