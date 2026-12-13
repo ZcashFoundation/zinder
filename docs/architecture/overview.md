@@ -221,9 +221,11 @@ Answer these questions in order. The first "yes" decides.
   target-specific ones included:
   - published crates depend only on published crates;
   - core code never depends on an integration;
-  - an integration depends only on core crates, on `zinder-query`'s serving
-    API, and on its own product's crates;
-  - only `zinder` composes roles or names a role crate's `runtime` module;
+  - an integration depends only on published and core crates, on
+    `zinder-query`'s serving API, and on its own product's crates;
+  - only `zinder` composes roles or names a role crate's `runtime` module,
+    and no package renames, aliases, or glob-imports a role crate to hide
+    that name;
   - nothing depends on a tool outside its tests.
 
   `scripts/check-dependency-boundary.py` holds the tier table and enforces

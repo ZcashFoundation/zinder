@@ -91,6 +91,3 @@ require_public_edge() {
 require_public_edge zinder-proto zinder-core
 require_public_edge zinder-client zinder-core
 require_public_edge zinder-client zinder-proto
-
-python3 -B "$repository_root/scripts/check-dependency-boundary.py" --metadata <(printf '%s' "$metadata") \
-  || fail "a dependency edge crosses the plugin boundary"

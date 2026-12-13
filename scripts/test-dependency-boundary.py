@@ -114,6 +114,24 @@ class WorkspaceGraph(unittest.TestCase):
             "rule 3: zinder-explorer -> zinder",
         )
 
+    def test_no_package_renames_a_service_dependency(self):
+        metadata = copy.deepcopy(METADATA)
+        package(metadata, "zinder-compat-cipherscan")["dependencies"].append(
+            {"name": "zinder-query", "kind": None, "rename": "query"}
+        )
+        self.assert_rejected(
+            metadata, "rule 4: zinder-compat-cipherscan renames its dependency on zinder-query"
+        )
+
+    def test_path_dependency_outside_the_workspace_is_rejected(self):
+        metadata = copy.deepcopy(METADATA)
+        package(metadata, "zinder-store")["dependencies"].append(
+            {"name": "private-store", "kind": None, "path": "/elsewhere/private-store"}
+        )
+        self.assert_rejected(
+            metadata, "zinder-store has a path dependency on private-store outside the workspace"
+        )
+
     def test_nothing_depends_on_a_tool(self):
         self.assert_rejected(
             with_edge("zinder-query", "zinder-testkit"),
@@ -193,16 +211,23 @@ class RoleStartup(unittest.TestCase):
                             runtime::run_process_from_args,
                         };
                     """,
+                    "src/alias.rs": "use zinder_query as query;",
+                    "src/glob.rs": "use zinder_query::*;",
                     "src/serving_tests.rs": "use zinder_query::runtime::QueryConfig;",
                     "src/grpc/tests/mod.rs": "use zinder_query::runtime::QueryConfig;",
                     "tests/acceptance.rs": "use zinder_query::runtime::run_process_from_args;",
                 },
+                "zinder-bench": {"src/main.rs": "use zinder_query::runtime::run_process_from_args;"},
             })
             roles = boundary.role_crates(workspace)
             self.assertEqual(roles, {"zinder-query"})
             self.assertEqual(
                 boundary.check_runtime_references(workspace, roles),
-                ["rule 4: services/zinder-explorer/src/lib.rs names zinder_query::runtime"],
+                [
+                    "rule 4: services/zinder-explorer/src/alias.rs aliases zinder_query",
+                    "rule 4: services/zinder-explorer/src/glob.rs glob-imports zinder_query",
+                    "rule 4: services/zinder-explorer/src/lib.rs names zinder_query::runtime",
+                ],
             )
 
 

@@ -7,12 +7,13 @@ tests may reach anything.
 
 1. A published crate depends only on published crates.
 2. A core crate or core service never depends on a bundled integration.
-3. A bundled integration depends only on core crates, on `zinder-query`'s
-   serving API, and on its own product's crates.
+3. A bundled integration depends only on published and core crates, on
+   `zinder-query`'s serving API, and on its own product's crates.
 4. Only the composition root `zinder` composes roles. Core crates and core
-   services depend on no role crate and not on `zinder`, and no package's
-   production source names another role crate's `runtime` module, where its
-   startup entry point lives.
+   services depend on no service and not on `zinder`, no package renames a
+   dependency on a service, and no package's production source names another
+   role crate's `runtime` module, where its startup entry point lives, or
+   aliases or glob-imports a role crate.
 5. Tools may depend on anything, and nothing depends on a tool.
 
 Each package's tier fixes the directories it may live in, and every role the
@@ -85,8 +86,11 @@ PATH_EXCEPTIONS = {
 # The serving API every integration may use (rule 3).
 SERVING_API = "zinder-query"
 COMPOSITION_ROOT = "zinder"
-ROLE_ENTRY_POINT = re.compile(r"\b(zinder_[a-z_]+)::runtime::run_process_from_args\b")
-RUNTIME_REFERENCE = re.compile(r"\b(zinder_[a-z_]+)\s*::\s*(?:\{[^;]*?\b)?runtime\b", re.S)
+ROLE_ENTRY_POINT = re.compile(r"\b(zinder_[a-z0-9_]+)::runtime::run_process_from_args\b")
+RUNTIME_REFERENCE = re.compile(r"\b(zinder_[a-z0-9_]+)\s*::\s*(?:\{[^;]*?\b)?runtime\b", re.S)
+# An alias or glob import would let a later `runtime` path escape the scan.
+CRATE_ALIAS = re.compile(r"\b(zinder_[a-z0-9_]+)\s+as\b")
+CRATE_GLOB = re.compile(r"\b(zinder_[a-z0-9_]+)\s*::\s*\*")
 SKIPPED_DIRECTORIES = {"target", ".git", ".tmp"}
 
 
@@ -100,13 +104,29 @@ class Workspace:
         names = {package["name"] for package in packages}
         self.directories = {}
         self.edges = {}
+        self.renamed = {}
+        self.outside_paths = {}
         for package in packages:
+            name = package["name"]
             manifest = Path(package["manifest_path"])
-            self.directories[package["name"]] = manifest.parent
-            self.edges[package["name"]] = sorted({
-                dependency["name"]
+            self.directories[name] = manifest.parent
+            production = [
+                dependency
                 for dependency in package["dependencies"]
-                if dependency.get("kind") in (None, "build") and dependency["name"] in names
+                if dependency.get("kind") in (None, "build")
+            ]
+            self.edges[name] = sorted({
+                dependency["name"] for dependency in production if dependency["name"] in names
+            })
+            self.renamed[name] = sorted({
+                dependency["name"]
+                for dependency in production
+                if dependency.get("rename") and dependency["name"] in names
+            })
+            self.outside_paths[name] = sorted({
+                dependency["name"]
+                for dependency in production
+                if dependency.get("path") and dependency["name"] not in names
             })
 
     def relative_directory(self, name):
@@ -134,6 +154,8 @@ def product(name):
 def role_crates(workspace):
     """Packages whose startup entry point the composition root calls."""
     crates = set()
+    if COMPOSITION_ROOT not in workspace.directories:
+        return crates
     source = workspace.directories[COMPOSITION_ROOT] / "src"
     for path in rust_files(source):
         for module in ROLE_ENTRY_POINT.findall(path.read_text(encoding="utf-8")):
@@ -172,13 +194,19 @@ def check_classification(workspace, roles):
         elif directory.parts[0] not in TIER_ROOTS[tier(name)]:
             roots = ", ".join(f"{root}/" for root in TIER_ROOTS[tier(name)])
             errors.append(f"{name} is in tier {tier(name)} but sits at {directory}, outside {roots}")
+        for dependency in workspace.outside_paths[name]:
+            errors.append(f"{name} has a path dependency on {dependency} outside the workspace")
     for name in sorted(set(PACKAGES) - set(workspace.directories)):
         errors.append(f"{name} has a tier but is not a workspace package")
+    for name in sorted(PACKAGES):
+        if tier(name) == INTEGRATION and product(name) is None:
+            errors.append(f"integration {name} names no product")
     for name in sorted(roles):
         if name not in PACKAGES or tier(name) not in (CORE_SERVICE, INTEGRATION):
             errors.append(f"role crate {name} must be a core-service or integration package")
-    if not roles:
-        errors.append(f"found no role entry point that {COMPOSITION_ROOT} calls")
+    for name in sorted(PACKAGES):
+        if tier(name) == CORE_SERVICE and name not in roles:
+            errors.append(f"{COMPOSITION_ROOT} does not start core service {name} as a role")
     return errors
 
 
@@ -204,29 +232,40 @@ def check_edges(workspace, roles):
             report(1, name, reached - published)
         if tier(name) in (PUBLISHED, CORE, CORE_SERVICE):
             report(2, name, reached & integrations)
-            report(4, name, reached & ((roles - integrations) | {COMPOSITION_ROOT}))
+            report(4, name, reached & (services - integrations))
         if tier(name) == INTEGRATION:
             own = {other for other in integrations if product(other) == product(name)}
             report(3, name, reached & ((integrations | services) - own - {SERVING_API}))
+        for dependency in workspace.renamed[name]:
+            if dependency in services:
+                errors.append(f"rule 4: {name} renames its dependency on {dependency}")
     return errors
 
 
 def check_runtime_references(workspace, roles):
-    """Rule 4: only the composition root names another role's runtime module."""
+    """Rule 4: only the composition root names another role's runtime module.
+
+    Tools are exempt, as they are from the dependency rules.
+    """
     errors = []
     for name in sorted(workspace.directories):
-        if name == COMPOSITION_ROOT:
+        if name == COMPOSITION_ROOT or tier(name) == TOOL:
             continue
         own_module = name.replace("-", "_")
         directory = workspace.directories[name]
         for path in rust_files(directory):
             if is_test_source(path, directory):
                 continue
-            for module in RUNTIME_REFERENCE.findall(path.read_text(encoding="utf-8")):
-                if module != own_module and module.replace("_", "-") in roles:
-                    errors.append(
-                        f"rule 4: {path.relative_to(workspace.root)} names {module}::runtime"
-                    )
+            text = path.read_text(encoding="utf-8")
+            relative = path.relative_to(workspace.root)
+            for pattern, finding in (
+                (RUNTIME_REFERENCE, "names {}::runtime"),
+                (CRATE_ALIAS, "aliases {}"),
+                (CRATE_GLOB, "glob-imports {}"),
+            ):
+                for module in pattern.findall(text):
+                    if module != own_module and module.replace("_", "-") in roles:
+                        errors.append(f"rule 4: {relative} {finding.format(module)}")
     return errors
 
 
