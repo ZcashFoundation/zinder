@@ -1637,8 +1637,8 @@ async fn dependency_probe_reports_a_missing_broadcast_capability_and_a_divergent
     for missing_capability in [true, false] {
         tokio::time::timeout(Duration::from_secs(3), async {
             loop {
+                // A failed observation admits traffic with the node degraded.
                 let report = runtime.report();
-                assert!(report.is_ready);
                 if report.degraded.iter().any(|row| {
                     row.input == ReadinessInput::NodeSource
                         && (if missing_capability {
@@ -1647,6 +1647,7 @@ async fn dependency_probe_reports_a_missing_broadcast_capability_and_a_divergent
                             matches!(&row.cause, ReadinessCause::NodeUnavailable(detail) if detail.last_reason.contains("another block at the served tip"))
                         })
                 }) {
+                    assert!(report.is_ready);
                     break;
                 }
                 tokio::task::yield_now().await;

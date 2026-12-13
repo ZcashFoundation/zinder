@@ -100,6 +100,8 @@ struct Composition {
     admission: ReadinessState,
     inputs: BTreeMap<ReadinessInput, ReadinessCause>,
     dependency_inputs: BTreeSet<ReadinessInput>,
+    /// Dependency inputs that refuse traffic while they report `starting`.
+    startup_held_inputs: BTreeSet<ReadinessInput>,
     writer_upgrade_park: Option<UpgradeNotDecodableDetail>,
 }
 
@@ -170,11 +172,27 @@ impl ComposedReadiness {
                     .map(|input| (*input, ReadinessCause::Starting))
                     .collect(),
                 dependency_inputs,
+                startup_held_inputs: BTreeSet::new(),
                 writer_upgrade_park: None,
             })),
         };
         composed.publish_with(|_| {});
         composed
+    }
+
+    /// Refuses traffic while the dependency `input` still reports `starting`.
+    ///
+    /// For a dependency whose first observation prepares what traffic needs,
+    /// such as the node connection behind node-backed reads. The first cause
+    /// the dependency publishes releases the hold, so one that fails at
+    /// startup degrades the runtime as a later failure would instead of
+    /// keeping it out of traffic.
+    #[must_use]
+    pub fn holding_traffic_while_starting(self, input: ReadinessInput) -> Self {
+        self.publish_with(|composition| {
+            composition.startup_held_inputs.insert(input);
+        });
+        self
     }
 
     /// Returns the projected handle served by `/readyz` and gRPC traffic gates.
@@ -387,6 +405,13 @@ impl ComposedReadiness {
 }
 
 impl Composition {
+    /// Whether `input`, reporting `cause`, closes the traffic gate.
+    fn gates_traffic(&self, input: ReadinessInput, cause: &ReadinessCause) -> bool {
+        let held = !self.dependency_inputs.contains(&input)
+            || (*cause == ReadinessCause::Starting && self.startup_held_inputs.contains(&input));
+        held && !cause.permits_traffic()
+    }
+
     /// Replaces the admission with the terminal `admission`, keeping the last
     /// ingest phase when `admission` carries none.
     fn park(&mut self, admission: ReadinessState) {
@@ -415,9 +440,7 @@ fn project(composition: &Composition) -> ReadinessState {
         composition
             .inputs
             .iter()
-            .find(|(input, cause)| {
-                !composition.dependency_inputs.contains(input) && !cause.permits_traffic()
-            })
+            .find(|(input, cause)| composition.gates_traffic(**input, cause))
             .map(|(_, cause)| cause.clone())
     };
     if let Some(cause) = overriding_cause {
@@ -685,6 +708,7 @@ mod tests {
                 admission,
                 inputs: inputs.into_iter().collect(),
                 dependency_inputs: BTreeSet::new(),
+                startup_held_inputs: BTreeSet::new(),
                 writer_upgrade_park: None,
             };
             assert_eq!(project(&composition).cause, expected, "case: {name}");
@@ -798,6 +822,7 @@ mod tests {
                     ReadinessInput::NodeSource,
                     ReadinessInput::IngestControl,
                 ]),
+                startup_held_inputs: BTreeSet::new(),
                 writer_upgrade_park: None,
             };
             assert_eq!(project(&composition).cause, expected, "case: {name}");
@@ -879,6 +904,37 @@ mod tests {
     }
 
     #[test]
+    fn a_held_dependency_refuses_traffic_until_its_first_cause() {
+        let runtime = Readiness::default();
+        let composed = ComposedReadiness::with_dependency_inputs(
+            runtime.clone(),
+            &[ReadinessInput::NodeSource, ReadinessInput::IngestControl],
+        )
+        .holding_traffic_while_starting(ReadinessInput::NodeSource);
+        composed.publish_admission(ReadinessState::ready(Some(5)));
+        let warming = runtime.report();
+        assert!(!warming.is_ready);
+        assert_eq!(warming.cause, ReadinessCause::Starting);
+        assert_eq!(warming.degraded.len(), 2);
+
+        // A failed first observation releases the hold and degrades instead.
+        composed.publish_input(ReadinessInput::NodeSource, node_unavailable());
+        let degraded = runtime.report();
+        assert!(degraded.is_ready);
+        assert_eq!(degraded.current_height, Some(5));
+        assert_eq!(
+            degraded.degraded.first(),
+            Some(&ReadinessDependency {
+                input: ReadinessInput::NodeSource,
+                cause: node_unavailable(),
+            })
+        );
+
+        composed.publish_input(ReadinessInput::NodeSource, ReadinessCause::Ready);
+        assert!(runtime.report().is_ready);
+    }
+
+    #[test]
     fn projection_keeps_admission_heights_and_clears_target_on_override() {
         let ready_admission = ReadinessState::ready_with_target(Some(10), Some(12));
         let mut composition = Composition {
@@ -887,6 +943,7 @@ mod tests {
             admission: ready_admission.clone(),
             inputs: BTreeMap::from([(ReadinessInput::NodeSource, ReadinessCause::Ready)]),
             dependency_inputs: BTreeSet::new(),
+            startup_held_inputs: BTreeSet::new(),
             writer_upgrade_park: None,
         };
         assert_eq!(project(&composition), ready_admission);

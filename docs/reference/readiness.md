@@ -403,7 +403,9 @@ transition stays `ready` and reports the stop in
 `zinder-query` and `zinder-compat-lightwalletd` in wallet mode serve from a
 published pair of read-only store copies: one canonical and one wallet.
 Before publishing a pair, the reader checks it against the writer's private
-status RPC. The pair alone decides readiness. The reasons are recorded in
+status RPC. The pair decides readiness once the reader has observed its node
+at startup, as [Warming the node at startup](#warming-the-node-at-startup)
+describes. The reasons are recorded in
 [ADR-0016](../adrs/0016-wallet-serving-readiness.md).
 
 Checkpoint coverage is independent of READY and is reported by
@@ -413,6 +415,7 @@ deployments. [Ingest metrics](metrics.md#following-the-chain)
 
 | Cause | When |
 | --- | --- |
+| `starting` | Before the first pair is published, and until the node probe's first observation ends. |
 | `ready` | The published pair matches what the writer attests. |
 | `serving_pair_stale` | A refresh fails for a transient reason, such as lag, a status-RPC outage, or a store file compacted away. Traffic continues until `storage.serving_pair_staleness_ceiling_ms` (5 minutes by default) passes since the last attestation. The reader refreshes at least every half ceiling, even if `storage.secondary_catchup_interval_ms` is longer, so a writer that answers attests it again first. Traffic stops when the ceiling passes, even while a status read is still waiting for the writer. |
 | `writer_status_unavailable`, `replica_lagging` | The ceiling passed. A stale view that trailed the writer reports `replica_lagging`; otherwise `writer_status_unavailable` holds until a refresh's own cause takes over. Traffic stops. |
@@ -440,6 +443,8 @@ calls fail with `UNAVAILABLE`, `SERVICE_NOT_READY`, and the cause in
 ### Reader dependency health
 
 The readiness report lists reader dependency failures under `degraded`.
+The `node_source` input also holds a starting reader out of traffic, as
+[Warming the node at startup](#warming-the-node-at-startup) describes.
 
 | Input | Used by | When degraded |
 | --- | --- | --- |
@@ -458,11 +463,35 @@ certification.
 See [Node source boundary](../architecture/node-source-boundary.md#capabilities)
 for endpoint verification.
 
+#### Warming the node at startup
+
+A wallet-serving or light-wallet reader with a node configured reports
+`starting` until its node probe's first observation ends, even after its
+store is admitted. The observation opens the node connection and runs the
+node verification that node-backed calls reuse, so the first
+`GetTransaction`, `SendTransaction`, and other forwarded calls after the
+reader reports ready do not wait for that setup. Without the wait, those calls
+can run out of their budget on a new instance and fail with `UNAVAILABLE`.
+A lightwalletd unary call gets at most 9 seconds.
+
+- A first observation that succeeds admits traffic with the node warm.
+- A first observation that fails also admits traffic, with `node_source`
+  under `degraded`, because stored reads do not need the node. The wait then
+  lasts at most one probe round, which `node.request_timeout_secs` bounds for
+  each node call.
+- A reader without a configured node does not wait.
+
+The wait applies only at startup. Later probe results change `degraded`, not
+the traffic gate.
+
 ### Light-wallet compatibility readers
 
 With `storage.engine = "rocksdb"`, light-wallet readiness follows the
 published canonical generation and its writer attestation. At admission, the
 reader checks the writer's canonical fence and admitted upgrade schedule.
+
+Both storage engines also wait for the node probe's first observation, as
+[Warming the node at startup](#warming-the-node-at-startup) describes.
 
 With `storage.engine = "postgres"`, the light-wallet reader serves an admitted
 committed canonical snapshot. After a known writer lease expires, it reports
@@ -619,7 +648,7 @@ unreachable.
 | `zinder-ingest` | `node_unavailable` | Its private control API, including writer status. | Committing blocks. The chain tip stops advancing. |
 | `zinder-projector` | `ready` | Its last wallet state. | Nothing new to apply. |
 | `zinder-query`, wallet-mode compatibility | `ready` while writer attestation holds, with configured `node_source` under `degraded` | Stored blocks, retained transactions, pending and absent transaction lookups, transparent address queries, tree states, and subtree roots. Native query also serves chain events and server info. | Broadcasts and wallet-mode `GetStandardFee` fail with `UNAVAILABLE` and `NODE_UNAVAILABLE`. |
-| Light-wallet compatibility | Ready while the canonical view is admitted, with `node_source` under `degraded` after the node probe fails | Local block ranges, tree states, subtree roots, retained transaction bodies, cached verified transaction bodies, and `GetTransaction` answers for pending and absent transactions. | Calls that need the forwarding node fail with `UNAVAILABLE`, including broadcast. A history stream can fail after delivering rows. See the [method contracts](lightwalletd-compatibility.md#method-behavior). |
+| Light-wallet compatibility | Ready while the canonical view is admitted, with `node_source` under `degraded` after the node probe fails. A reader that starts during the outage waits for its first failed probe before it reports ready. | Local block ranges, tree states, subtree roots, retained transaction bodies, cached verified transaction bodies, and `GetTransaction` answers for pending and absent transactions. | Calls that need the forwarding node fail with `UNAVAILABLE`, including broadcast. A history stream can fail after delivering rows. See the [method contracts](lightwalletd-compatibility.md#method-behavior). |
 | `zinder-explorer` | `ready` | Canonical methods and stored views. | Observing the node's tip for `ExplorerFreshness`. |
 
 An all-in-one `zinder serve` without `--readers-only` supervises ingest as a

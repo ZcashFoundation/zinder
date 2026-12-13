@@ -193,12 +193,23 @@ impl WalletServingReadiness {
     /// Starts the composition native query and lightwalletd compatibility
     /// serve paths use: the storage admission unadmitted, and the node source
     /// and ingest control as dependencies not yet observed.
+    ///
+    /// Traffic waits for the node probe's first observation, which opens the
+    /// node connection and runs the verification node-backed requests reuse,
+    /// so the first wallet requests do not pay that cost after the instance
+    /// reports ready. A failed first observation releases the wait and
+    /// reports the node under `degraded`, because stored reads do not need
+    /// the node.
     #[must_use]
     pub fn new(runtime: Readiness) -> Self {
-        Self::with_dependencies(
+        let mut readiness = Self::with_dependencies(
             runtime,
             &[ReadinessInput::NodeSource, ReadinessInput::IngestControl],
-        )
+        );
+        readiness.composed = readiness
+            .composed
+            .holding_traffic_while_starting(ReadinessInput::NodeSource);
+        readiness
     }
 
     fn with_dependencies(runtime: Readiness, dependency_inputs: &[ReadinessInput]) -> Self {
@@ -2678,11 +2689,18 @@ mod tests {
             zinder_runtime::ReadinessCause::Starting
         ));
 
+        // The pair waits for the node probe's first observation.
         readiness.publish_pair_state(zinder_runtime::ReadinessState::ready(visible_height));
-        assert!(runtime.report().is_ready);
+        assert!(matches!(
+            runtime.report().cause,
+            zinder_runtime::ReadinessCause::Starting
+        ));
         assert_eq!(degraded_inputs(&runtime), [NodeSource, IngestControl]);
 
+        // A first observation that fails still admits traffic, degraded.
         readiness.publish_node_source_cause(node_failure.clone());
+        assert!(runtime.report().is_ready);
+        assert_eq!(degraded_inputs(&runtime), [NodeSource, IngestControl]);
         readiness
             .publish_ingest_control_cause(zinder_runtime::ReadinessCause::IngestControlUnavailable);
         readiness.publish_pair_state(zinder_runtime::ReadinessState::ready(visible_height));
@@ -6327,22 +6345,31 @@ mod tests {
                 .await
         });
         let mut wallet_client = WalletQueryClient::connect(wallet_endpoint.clone()).await?;
-        // The published pair alone admits traffic: the node and ingest-control
-        // probes have not reported yet, so both dependencies are degraded.
+        // The published pair waits for the node probe's first observation.
+        let (warming_status, warming_readyz) = fetch_operations_json(ops_address, "/readyz")?;
+        assert_eq!(warming_status, 503);
+        assert_eq!(warming_readyz["cause"], "starting");
+        assert!(
+            wallet_client
+                .visible_tip_block(wallet::VisibleTipBlockRequest::default())
+                .await
+                .is_err()
+        );
+        // Then the pair alone admits traffic: the ingest-control probe has not
+        // reported yet, so that dependency is degraded.
+        serving_readiness.publish_node_source_cause(zinder_runtime::ReadinessCause::Ready);
         let (pending_status, pending_readyz) = fetch_operations_json(ops_address, "/readyz")?;
         assert_eq!(pending_status, 200);
         assert_eq!(pending_readyz["cause"], "ready");
         assert_eq!(
             pending_readyz["degraded"],
             serde_json::json!([
-                {"input": "node_source", "dependency_cause": "starting"},
                 {"input": "ingest_control", "dependency_cause": "starting"},
             ])
         );
         wallet_client
             .visible_tip_block(wallet::VisibleTipBlockRequest::default())
             .await?;
-        serving_readiness.publish_node_source_cause(zinder_runtime::ReadinessCause::Ready);
         let ingest_control_probe_cancel = CancellationToken::new();
         let ingest_control_probe = spawn_wallet_ingest_control_readiness_probe(
             admitted_ingest_control,
