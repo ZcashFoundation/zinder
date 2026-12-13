@@ -951,14 +951,7 @@ pub(crate) async fn read_settled_compact_blocks_section(
     target: SegmentReadTarget<'_>,
     section: BlockHeightRange,
 ) -> Result<Vec<CompactBlock>, PostgresStoreError> {
-    let (sh_idx, sup_idx) = tokio::try_join!(
-        target
-            .cache
-            .shielded_index(target.blob_store, target.network, target.desc),
-        target
-            .cache
-            .supplement_index(target.blob_store, target.network, target.desc),
-    )?;
+    let (sh_idx, sup_idx) = load_compact_block_indexes(target).await?;
     let sh_plan = sh_idx
         .plan_block_range_with_wire_fee_check(
             section,
@@ -968,8 +961,80 @@ pub(crate) async fn read_settled_compact_blocks_section(
         .map_err(|err| {
             PostgresStoreError::corrupt(ArtifactFamily::CompactBlock, err.to_string())
         })?;
+    read_planned_compact_blocks(target, (sh_idx, sup_idx), sh_plan, section).await
+}
+
+/// The blocks of one settled section that fit a byte-bounded page.
+pub(crate) struct BoundedSettledCompactBlocks {
+    /// The kept blocks in ascending height order.
+    pub(crate) blocks: Vec<CompactBlock>,
+    /// The encoded `CompactBlock` bytes the kept blocks take.
+    pub(crate) encoded_bytes: usize,
+    /// Whether the budget kept every block of the section.
+    pub(crate) complete: bool,
+}
+
+/// Decodes the blocks of `section` that fit `budget`, from the end `order`
+/// names.
+///
+/// The segment index records each block's encoded size, so the read fetches
+/// and decodes only the kept blocks. Returns `None` when no block fits.
+pub(crate) async fn read_settled_compact_blocks_bounded(
+    target: SegmentReadTarget<'_>,
+    section: BlockHeightRange,
+    order: HeightOrder,
+    budget: ShieldedRangeByteBudget,
+) -> Result<Option<BoundedSettledCompactBlocks>, PostgresStoreError> {
+    let (sh_idx, sup_idx) = load_compact_block_indexes(target).await?;
+    let Some(bounded) = sh_idx
+        .plan_bounded_block_range(
+            section,
+            order,
+            budget,
+            ShieldedProjectionSelection::DEFAULT_SHIELDED,
+        )
+        .map_err(|err| {
+            PostgresStoreError::corrupt(ArtifactFamily::CompactBlock, err.to_string())
+        })?
+    else {
+        return Ok(None);
+    };
+    let kept = BlockHeightRange::inclusive(bounded.lowest_height, bounded.highest_height);
+    let blocks = read_planned_compact_blocks(target, (sh_idx, sup_idx), bounded.plan, kept).await?;
+    Ok(Some(BoundedSettledCompactBlocks {
+        blocks,
+        encoded_bytes: bounded.kept_native_bytes,
+        complete: kept.start == section.start && kept.end == section.end,
+    }))
+}
+
+type CompactBlockIndexes = (
+    Arc<ResidentIndex<SettledShieldedSegmentIndex>>,
+    Arc<ResidentIndex<SettledSupplementSegmentIndex>>,
+);
+
+async fn load_compact_block_indexes(
+    target: SegmentReadTarget<'_>,
+) -> Result<CompactBlockIndexes, PostgresStoreError> {
+    tokio::try_join!(
+        target
+            .cache
+            .shielded_index(target.blob_store, target.network, target.desc),
+        target
+            .cache
+            .supplement_index(target.blob_store, target.network, target.desc),
+    )
+}
+
+/// Fetches and decodes the blocks `sh_plan` covers, which span `range`.
+async fn read_planned_compact_blocks(
+    target: SegmentReadTarget<'_>,
+    (sh_idx, sup_idx): CompactBlockIndexes,
+    sh_plan: zinder_segments::ShieldedRangePlan,
+    range: BlockHeightRange,
+) -> Result<Vec<CompactBlock>, PostgresStoreError> {
     let sup_plan = sup_idx
-        .plan_block_range(section.start, section.end)
+        .plan_block_range(range.start, range.end)
         .map_err(|err| {
             PostgresStoreError::corrupt(ArtifactFamily::CompactBlock, err.to_string())
         })?;

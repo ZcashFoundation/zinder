@@ -36,6 +36,7 @@ use zinder_store::{
     EncodedCompactBlockPayload, EncodedCompactBlockRange, EncodedCompactBlockRangeRequest,
     EventStreamStartPosition, HeightOrder, RawBlobRetention, ShieldedProjectionSelection,
     SnapshotPageCursorAnchor, StreamCursorTokenV1, TreeStateLookup, TreeStateReplayOutcome,
+    encode_compact_block_artifact,
 };
 use zinder_testkit::sample_regtest_upgrade_activations;
 
@@ -3610,7 +3611,8 @@ async fn assert_buffered_settled_state(
 }
 
 /// A byte-bounded compact page reads only the segments holding the blocks
-/// it keeps, from the end its order names.
+/// it keeps, from the end its order names, and a page its kept blocks fill
+/// never opens the next segment.
 #[tokio::test]
 #[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
 async fn a_bounded_compact_page_reads_only_the_segments_it_keeps() -> Result<()> {
@@ -3643,12 +3645,44 @@ async fn a_bounded_compact_page_reads_only_the_segments_it_keeps() -> Result<()>
             "{order:?}"
         );
     }
+    // A one-block section whose block fills the budget exactly, or exceeds
+    // it alone, closes the page before the next segment opens.
+    for (order, range, refused_segments, kept_height) in [
+        (HeightOrder::Ascending, heights(2, 6), 0b0110, 2),
+        (HeightOrder::Descending, heights(1, 5), 0b0011, 5),
+    ] {
+        store.refused.store(0, Ordering::SeqCst);
+        let kept = snap
+            .compact_blocks_in_range(heights(kept_height, kept_height))
+            .await?;
+        let exact_bytes = kept
+            .iter()
+            .map(|block| encode_compact_block_artifact(block).len())
+            .sum();
+        store.refused.store(refused_segments, Ordering::SeqCst);
+        for max_bytes in [1, exact_bytes] {
+            let page = snap
+                .compact_blocks_in_range_up_to(range, order, max_bytes)
+                .await?;
+            assert_eq!(
+                page.iter()
+                    .map(|block| block.height().value())
+                    .collect::<Vec<_>>(),
+                [kept_height],
+                "{order:?} within {max_bytes} bytes"
+            );
+        }
+    }
     store.refused.store(0, Ordering::SeqCst);
     let whole = snap
         .compact_blocks_in_range_up_to(range, HeightOrder::Descending, usize::MAX)
         .await?;
     assert!(whole.iter().map(|block| block.height().value()).eq(1..=6));
     Ok(())
+}
+
+const fn heights(start: u32, end: u32) -> BlockHeightRange {
+    BlockHeightRange::inclusive(BlockHeight::new(start), BlockHeight::new(end))
 }
 
 /// Delegates to a real blob store but refuses reads of the segments whose
