@@ -14,9 +14,7 @@
         "cache_limit_bytes": 8589934592,
         "download_budget_bytes": 8589934592,
         "publisher_origin": "https://enhance-pir.valargroup.dev",
-        "shards": [
-          0
-        ],
+        "shards": [0, 1, 2, 3, 4, 5],
         "trusted_ca": null
       }
     }

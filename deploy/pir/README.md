@@ -41,9 +41,9 @@ docker compose up -d
 ```
 
 The check validates the host and server configuration without downloading
-wallet data. Startup discovers the current Enhance shards and checks the
-configuration again. The service listens on `127.0.0.1:8090` on the host.
-Only the container can reach its management listener.
+wallet data. Startup repeats the check. The service listens on
+`127.0.0.1:8090` on the host. Only the container can reach its management
+listener.
 
 Check progress from `deploy/pir`.
 
@@ -55,11 +55,17 @@ docker compose logs --tail 20 pir
 
 The first command reports whether the server has started and names the
 products still loading. It exits zero once all five are ready. A cold
-start can take hours. The publisher may
-replace data during a download, producing a temporary `404` in the logs.
+start can take hours. The publisher may replace data during a download,
+producing a temporary `404` in the logs.
 The replica retries and reuses verified files. Let it continue while the
 cache grows. A failed product needs investigation. Check disk space,
 publisher access, and the reported failure before restarting.
+
+The replica follows new Enhance shards automatically. It reserves IDs 0
+through 5 and loads only published shards. Subject to its memory budget,
+one worker can serve five shards while any shard is growing, or six when
+all are sealed. If the publication exceeds that limit, use a provider
+with multiple workers.
 
 The pairing check has a ten-second deadline. It can report `timeout` for a
 product that is still starting while reporting valid coverage for another.
@@ -119,10 +125,10 @@ zinder pir check --lightwalletd https://sync.example.org --server https://pir.ex
 
 ## Restart or roll back
 
-`docker compose restart pir` refreshes shard assignments and reuses the
-data volume. After changing the pinned build or configuration, use
-`docker compose up -d --build` and repeat both checks. Allow pending
-downloads and writes to finish during shutdown.
+`docker compose restart pir` reuses the data volume. After changing the
+pinned build or configuration, use `docker compose up -d --build` and
+repeat both checks. Compose waits for pending downloads and writes to
+finish during shutdown. This can take a long time during initial sync.
 
 To take the endpoint out of service, first restore the previous private
 server in the wallet. Keep private queries enabled. Then run

@@ -22,11 +22,6 @@ def respond(connection, body, status=200):
     response.read.return_value = json.dumps(body).encode()
 
 
-def manifest(ids, network="main", pool="ironwood"):
-    coverage = {"shards": [{"id": i} for i in ids]}
-    return {"current": {"manifest": {"network": network, "pool": pool, "coverage": coverage}}}
-
-
 class PirReplica(unittest.TestCase):
     def test_preflight_leaves_space_for_a_cold_copy_and_for_the_host(self):
         cpu = "avx avx2 bmi1 bmi2 f16c fma abm movbe xsave pclmulqdq"
@@ -104,16 +99,12 @@ class PirReplica(unittest.TestCase):
             with self.assertRaises(SystemExit):
                 replica.run("ready")
 
-    @patch.object(replica, "HTTPSConnection")
-    def test_rejects_unavailable_or_invalid_enhance_coverage(self, origin):
-        for data in (manifest([0], network="test"), manifest([0], pool="orchard"),
-                     manifest([]), manifest([0, 0]), manifest([0, 2]), manifest([False])):
-            with self.subTest(data=data), self.assertRaises(SystemExit):
-                respond(origin, data)
-                replica.enhance_shards("https://publisher.example.org")
-        respond(origin, manifest([0]), 503)
-        with self.assertRaises(SystemExit):
-            replica.enhance_shards("https://publisher.example.org")
+    def test_assignment_covers_every_slot_of_the_combined_worker(self):
+        config = json.loads(SCRIPT.with_name("query-server.json").read_text())
+        settings = config["enhance"]["settings"]
+        self.assertEqual(settings["role"], "combined")
+        self.assertEqual(settings["sealed_shards"], 6)
+        self.assertEqual(settings["synchronization"]["shards"], list(range(6)))
 
     def test_configuration_keeps_all_products_and_management_private(self):
         config = json.loads(SCRIPT.with_name("query-server.json").read_text())
@@ -125,8 +116,8 @@ class PirReplica(unittest.TestCase):
         self.assertNotIn("archive_upstream", history)
         self.assertGreaterEqual(history["bootstrap_max_bytes"], 96 * replica.GIB)
 
-    @patch.object(replica, "HTTPSConnection")
-    def test_check_is_offline_and_each_start_discovers_the_current_shards(self, origin):
+    @patch.object(replica, "HTTPConnection")
+    def test_start_uses_the_same_configuration_as_the_offline_check(self, connection):
         config = json.loads(SCRIPT.with_name("query-server.json").read_text())
         with (
             patch.object(replica, "check_host"),
@@ -137,24 +128,20 @@ class PirReplica(unittest.TestCase):
             patch.object(replica.os, "execv") as launch,
         ):
             replica.run("check")
-            origin.assert_not_called()
             launch.assert_not_called()
             check.assert_called_once()
             config["public_listen"] = "172.24.0.2:8090"
             self.assertEqual(json.loads(write.call_args.args[0]), config)
-            for ids in ([0, 1], [0, 1, 2]):
-                respond(origin, manifest(ids))
-                replica.run("start")
-                origin.assert_called_with("enhance-pir.valargroup.dev", timeout=30)
-                origin.return_value.request.assert_called_with("GET", "/provider/enhance/v1/current")
-                config["enhance"]["settings"]["synchronization"]["shards"] = ids
-                self.assertEqual(json.loads(write.call_args.args[0]), config)
-                self.assertEqual(check.call_args.args[0], [*launch.call_args.args[1], "--check"])
+            replica.run("start")
+            self.assertEqual(write.call_count, 2)
+            self.assertEqual(json.loads(write.call_args.args[0]), config)
+            self.assertEqual(check.call_args.args[0], [*launch.call_args.args[1], "--check"])
+            connection.assert_not_called()
             check.return_value = 1
             with self.assertRaises(SystemExit):
                 replica.run("start")
-            self.assertEqual(check.call_count, 4)
-            self.assertEqual(launch.call_count, 2)
+            self.assertEqual(check.call_count, 3)
+            launch.assert_called_once()
 
 
 if __name__ == "__main__":

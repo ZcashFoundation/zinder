@@ -15,7 +15,7 @@ import socket
 import subprocess
 import sys
 from contextlib import closing
-from http.client import HTTPConnection, HTTPException, HTTPSConnection
+from http.client import HTTPConnection, HTTPException
 from pathlib import Path
 
 STATE = Path("/srv/wallet-pir-query")
@@ -54,21 +54,21 @@ def check_host():
         sys.exit(f"PIR needs writable {STATE} on a 500 GB filesystem with at least {free_gib} GiB free")
 
 
-def fetch(connection, path):
-    with closing(connection):
-        connection.request("GET", path)
+def readiness_report():
+    with closing(HTTPConnection("127.0.0.1", 18081, timeout=3)) as connection:
+        connection.request("GET", "/ready")
         response = connection.getresponse()
         if response.status not in (200, 503):
-            sys.exit(f"{path} returned HTTP {response.status}")
+            sys.exit(f"/ready returned HTTP {response.status}")
         body = response.read(METADATA_LIMIT + 1)
         if len(body) > METADATA_LIMIT:
-            sys.exit(f"{path} response exceeds 2 MiB")
+            sys.exit("/ready response exceeds 2 MiB")
         return response.status, json.loads(body)
 
 
 def ready():
     try:
-        status, report = fetch(HTTPConnection("127.0.0.1", 18081, timeout=3), "/ready")
+        status, report = readiness_report()
     except ConnectionRefusedError:
         sys.exit("PIR waiting for the query server to start. Check docker compose logs pir if this persists")
     products = report["products"]
@@ -84,23 +84,6 @@ def ready():
     print("All five PIR products are ready")
 
 
-def enhance_shards(publisher):
-    if not publisher.startswith("https://"):
-        sys.exit("The Enhance publisher requires HTTPS")
-    origin = HTTPSConnection(publisher.removeprefix("https://"), timeout=30)
-    status, report = fetch(origin, "/provider/enhance/v1/current")
-    if status != 200:
-        sys.exit("Mainnet Enhance publication unavailable")
-    # This assigns shards only. The server verifies the publication and obtains its lease.
-    manifest = report["current"]["manifest"]
-    if manifest["network"] != "main" or manifest["pool"] != "ironwood":
-        sys.exit("Expected the Mainnet Ironwood Enhance publication")
-    shards = [s["id"] for s in manifest["coverage"]["shards"]]
-    if not shards or any(type(value) is not int or value != i for i, value in enumerate(shards)):
-        sys.exit("Invalid Enhance shard assignment")
-    return shards
-
-
 def run(action):
     if action == "ready":
         return ready()
@@ -112,9 +95,6 @@ def run(action):
     check_host()
     config = json.loads(Path("/opt/pir/query-server.json").read_text())
     config["public_listen"] = f"{address}:8090"
-    if action == "start":
-        sync = config["enhance"]["settings"]["synchronization"]
-        sync["shards"] = enhance_shards(sync["publisher_origin"])
     path = Path("/tmp/query-server.json")
     path.write_text(json.dumps(config))
     command = [SERVER, "--config", str(path)]
