@@ -308,7 +308,7 @@ impl HydratedRange {
                     block_height: header.height,
                     block_hash: header.block_hash,
                     value_zat: spent.value_zat,
-                    lock_hash: spent.lock_hash(),
+                    lock_hash: spent.lock_hash,
                     created_height: spent.created_height,
                 }));
             transactions.push(facts);
