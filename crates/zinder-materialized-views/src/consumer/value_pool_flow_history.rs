@@ -566,7 +566,7 @@ fn boundary_flow_zat(
     transparent_credit_zat: i64,
 ) -> Result<i64, ValuePoolFlowHistoryConsumerError> {
     let shielded_net = checked_net_balance(balances)?;
-    if shielded_net < 0 {
+    if shielded_net <= 0 {
         return Ok(shielded_net);
     }
     // A withdrawal that the fee and any NSM removal absorb credits nothing, so

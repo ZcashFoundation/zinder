@@ -4,9 +4,10 @@ use rust_rocksdb::WriteBatch;
 use tempfile::tempdir;
 use zinder_core::{
     BlockHash, BlockHeight, LockTime, PrivacyShape, TransactionComponentCounts,
-    TransactionFactsArtifact, TransactionId, TransactionIntrinsicValueBalances,
-    TransactionLocation, TransactionPublicFacts, TransactionVersion, TransparentInputFact,
-    TransparentLockHash, TransparentOutPoint, TransparentOutputFact, TransparentSpendFact,
+    TransactionFactsArtifact, TransactionFeeError, TransactionId,
+    TransactionIntrinsicValueBalances, TransactionLocation, TransactionPublicFacts,
+    TransactionVersion, TransparentInputFact, TransparentLockHash, TransparentOutPoint,
+    TransparentOutputFact, TransparentSpendFact,
 };
 use zinder_materialized_views::{
     BlockCommitContext, BlockCommitInput, BlockKeyedConsumer, MaterializedViewConsumerCtx,
@@ -701,16 +702,15 @@ fn flows_with_transparent_inputs_use_the_values_those_inputs_spend() -> TestResu
     Ok(())
 }
 
-#[test]
-fn unresolved_input_value_fails_an_earlier_version_flow_before_any_rows_are_written() -> TestResult
-{
+/// Applies `flow` at height 10 and checks that it fails with an error
+/// `expected` accepts before writing any row.
+fn assert_flow_fails_before_writing(
+    flow: Flow,
+    spends: Spends,
+    expected: impl Fn(&ValuePoolFlowHistoryConsumerError) -> bool,
+) -> TestResult {
     let (_tempdir, store) = open_store()?;
-    let flow = Flow::v5(
-        TransactionIntrinsicValueBalances::new(0, 500_000, 0, 0),
-        &[1_000_000],
-        &[1_490_000],
-    );
-    let block = flow_block(10, 100, &[flow], Spends::Offline);
+    let block = flow_block(10, 100, &[flow], spends);
     let mut consumer = ValuePoolFlowHistoryConsumer::new();
     let mut batch = WriteBatch::default();
     let mut ctx = MaterializedViewConsumerCtx {
@@ -721,17 +721,55 @@ fn unresolved_input_value_fails_an_earlier_version_flow_before_any_rows_are_writ
     let error = consumer
         .apply_block(&block, &mut ctx)
         .err()
-        .ok_or("an unresolved input value must fail the block")?;
-    assert!(matches!(
-        error.downcast_ref::<ValuePoolFlowHistoryConsumerError>(),
-        Some(ValuePoolFlowHistoryConsumerError::UnknownFee { height: 10, .. })
-    ));
+        .ok_or("the flow must fail the block")?;
+    assert!(
+        error
+            .downcast_ref::<ValuePoolFlowHistoryConsumerError>()
+            .is_some_and(expected),
+        "{error}"
+    );
     store.write_batch(&batch)?;
     assert_eq!(
         store.consumer_row_count(VALUE_POOL_FLOW_HISTORY_COLUMN_FAMILY)?,
         0
     );
     Ok(())
+}
+
+#[test]
+fn unresolved_input_value_fails_an_earlier_version_flow_before_any_rows_are_written() -> TestResult
+{
+    let flow = Flow::v5(
+        TransactionIntrinsicValueBalances::new(0, 500_000, 0, 0),
+        &[1_000_000],
+        &[1_490_000],
+    );
+    assert_flow_fails_before_writing(flow, Spends::Offline, |error| {
+        matches!(
+            error,
+            ValuePoolFlowHistoryConsumerError::UnknownFee { height: 10, .. }
+        )
+    })
+}
+
+#[test]
+fn a_negative_fee_fails_the_flow_before_any_rows_are_written() -> TestResult {
+    // The outputs exceed the 1,000,000 spent and the 500,000 withdrawn.
+    let flow = Flow::v5(
+        TransactionIntrinsicValueBalances::new(0, 500_000, 0, 0),
+        &[1_000_000],
+        &[2_000_000],
+    );
+    assert_flow_fails_before_writing(flow, Spends::Resolved, |error| {
+        matches!(
+            error,
+            ValuePoolFlowHistoryConsumerError::InvalidFee {
+                height: 10,
+                source: TransactionFeeError::NegativeFee { .. },
+                ..
+            }
+        )
+    })
 }
 
 #[test]
