@@ -4,7 +4,7 @@
 use super::{fee_commit_proxy::CommitProxy, *};
 
 /// Statement timeout of the stalled writer, which bounds each wait below.
-const STATEMENT_TIMEOUT: Duration = Duration::from_secs(1);
+pub(super) const STATEMENT_TIMEOUT: Duration = Duration::from_secs(1);
 
 #[tokio::test]
 #[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
@@ -61,7 +61,7 @@ async fn a_verification_record_whose_commit_response_never_arrives_fails_at_its_
 
 /// A READY store whose writer connects through a proxy that can withhold a
 /// commit response.
-async fn stalled_writer(
+pub(super) async fn stalled_writer(
     label: &str,
 ) -> Result<(PostgresTestEnv, CommitProxy, PostgresCanonicalWriter)> {
     let env = PostgresTestEnv::setup(label).await?;

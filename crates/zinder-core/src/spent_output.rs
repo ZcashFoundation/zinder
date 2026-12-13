@@ -4,7 +4,8 @@
 //! canonical store records, for every block, the output each input spends, so
 //! a reader gets input values, scripts, and post-quantum locks without
 //! resolving them again. [`block_spent_outpoints`] fixes the order of that
-//! record, and [`ResolvedBlockFacts::new`] pairs a record with its block.
+//! record, and [`ResolvedBlockFacts::new`] pairs a block with the value, lock
+//! hash, and creating height of each output it spends.
 
 use crate::{
     BlockHeaderArtifact, BlockHeight, BlockId, CanonicalBlockFacts, CanonicalTransactionFacts,
@@ -33,6 +34,30 @@ impl SpentOutput {
     pub fn lock_hash(&self) -> TransparentLockHash {
         self.lock.lock_hash()
     }
+
+    /// Returns the spent output with its lock reduced to the lock hash.
+    #[must_use]
+    pub fn hashed(&self) -> HashedSpentOutput {
+        HashedSpentOutput {
+            value_zat: self.value_zat,
+            lock_hash: self.lock_hash(),
+            created_height: self.created_height,
+        }
+    }
+}
+
+/// The previous output one input spends, with its lock reduced to the lock
+/// hash transparent address indexes key on.
+///
+/// It has a fixed size, so a reader that needs no script holds none.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct HashedSpentOutput {
+    /// Value of the spent output in zatoshis.
+    pub value_zat: u64,
+    /// Lock hash of the spent output's script or post-quantum lock.
+    pub lock_hash: TransparentLockHash,
+    /// Height of the block that mined the spent output.
+    pub created_height: BlockHeight,
 }
 
 /// The outputs one block's inputs spend, in the order
@@ -139,9 +164,9 @@ pub struct ResolvedTransactionFacts {
     pub facts: CanonicalTransactionFacts,
     /// The output each of `facts.transparent_inputs` spends, in input order.
     /// Empty for a coinbase.
-    pub transparent_spent_outputs: Vec<SpentOutput>,
+    pub transparent_spent_outputs: Vec<HashedSpentOutput>,
     /// The output each of `facts.post_quantum_inputs` spends, in input order.
-    pub post_quantum_spent_outputs: Vec<SpentOutput>,
+    pub post_quantum_spent_outputs: Vec<HashedSpentOutput>,
 }
 
 impl ResolvedTransactionFacts {
@@ -181,7 +206,8 @@ impl ResolvedTransactionFacts {
     }
 }
 
-/// One block's canonical facts with the output every input spends.
+/// One block's canonical facts with the value, lock hash, and creating
+/// height of the output every input spends.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ResolvedBlockFacts {
     /// The block's header facts.
@@ -191,7 +217,8 @@ pub struct ResolvedBlockFacts {
 }
 
 impl ResolvedBlockFacts {
-    /// Pairs `block` with the record of the outputs it spends.
+    /// Pairs `block` with the outputs it spends, which the record of block
+    /// `recorded` lists in the order of [`block_spent_outpoints`].
     ///
     /// # Errors
     ///
@@ -200,16 +227,16 @@ impl ResolvedBlockFacts {
     /// when it lists a different number of outputs than the block spends.
     pub fn new(
         block: CanonicalBlockFacts,
-        spent_outputs: BlockSpentOutputs,
+        recorded: BlockId,
+        spent_outputs: Vec<HashedSpentOutput>,
     ) -> Result<Self, SpentOutputAlignmentError> {
         let block_id = BlockId::new(block.block_header.height, block.block_header.block_hash);
-        if spent_outputs.block != block_id {
+        if recorded != block_id {
             return Err(SpentOutputAlignmentError::BlockMismatch {
-                recorded: spent_outputs.block,
+                recorded,
                 block: block_id,
             });
         }
-        let spent_outputs = spent_outputs.spent_outputs;
         let spent = block_spent_outpoints(&block).count();
         if spent != spent_outputs.len() {
             return Err(SpentOutputAlignmentError::CountMismatch {

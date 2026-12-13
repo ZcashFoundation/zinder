@@ -1,7 +1,13 @@
 //! The spent-output record on a published store: resolution, run sizes,
 //! commits, reads, and replacement.
 
-use std::path::Path;
+use std::{
+    path::Path,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
 
 use tempfile::TempDir;
 use zinder_core::{
@@ -274,8 +280,33 @@ fn a_recorded_chain_reads_back_every_spent_output() -> TestResult {
             .into_iter()
             .flat_map(|transaction| transaction.transparent_spent_outputs)
             .collect::<Vec<_>>();
-        assert_eq!(spent, expected_spends(value), "height {value}");
+        let expected = expected_spends(value)
+            .iter()
+            .map(SpentOutput::hashed)
+            .collect::<Vec<_>>();
+        assert_eq!(spent, expected, "height {value}");
     }
+    Ok(())
+}
+
+/// A resolver whose stop signal is set ends its run after the block it is
+/// reading, and the shorter run commits like any other.
+#[test]
+fn a_stopped_resolver_ends_its_run_after_one_block() -> TestResult {
+    let temporary = TempDir::new()?;
+    let store = chain_store(&temporary)?;
+    let stop = Arc::new(AtomicBool::new(true));
+    let mut resolver = SpentOutputResolver::new(0).with_stop_signal(Arc::clone(&stop));
+    let stopped = store.resolve_spent_outputs(&mut resolver, range(1, 4))?;
+    assert_eq!(stopped.records().len(), 1);
+    store.commit_spent_outputs(&stopped)?;
+    assert_eq!(store.spent_outputs_recorded_through()?, Some(height(1)));
+
+    stop.store(false, Ordering::Relaxed);
+    let rest = store.resolve_spent_outputs(&mut resolver, range(2, 4))?;
+    assert_eq!(rest.records().len(), 3);
+    store.commit_spent_outputs(&rest)?;
+    assert_eq!(store.spent_outputs_recorded_through()?, Some(height(4)));
     Ok(())
 }
 

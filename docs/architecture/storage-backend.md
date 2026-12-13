@@ -144,8 +144,11 @@ the budget reaches.
 
 `RocksDbCanonicalStore` and `RocksDbCanonicalSecondary` read the record with
 `resolved_block_facts_in_range` and `visit_resolved_block_facts_in_range`,
-which pair each block's facts with its record. They check the row's block
-hash and entry count against the block, fail with
+which pair each block's facts with the value, lock hash, and creating height
+of every output it spends. They hash each script inside the chunk that holds
+it, so a block holds one chunk at a time and never its scripts, and read at
+most eight settled blocks ahead of the block they hand over. They check the
+row's block hash and entry count against the block, fail with
 `SpentOutputBelowRetainedFloor` on an entry below the retained history, and
 fail with `SpentOutputsNotRecorded` above the recorded heights. The
 `block_spent_outputs_at_heights`, `block_spent_outputs_within_budget`, and

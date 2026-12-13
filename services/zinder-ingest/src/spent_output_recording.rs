@@ -11,9 +11,18 @@
 //! run that no longer extends the recorded heights on the chain it holds, as
 //! after a reorg replaced a block the run read, and the pass resolves again
 //! from the recorded heights. The pass runs only while historical work may
-//! run.
+//! run, and cancellation ends it between runs, ends the run it is resolving
+//! after the block being read, and abandons a commit it is waiting for.
 
-use std::{future::Future, path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    future::Future,
+    path::PathBuf,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
 
 use parking_lot::Mutex;
 use thiserror::Error;
@@ -225,15 +234,17 @@ async fn record_spent_outputs<Source: RunSource>(
         cache_max_outputs,
         "spent-output recording started"
     );
+    let stop = Arc::new(AtomicBool::new(false));
     let pass = Arc::new(Mutex::new(RecordingPass {
         source,
-        resolver: SpentOutputResolver::new(cache_max_outputs),
+        resolver: SpentOutputResolver::new(cache_max_outputs).with_stop_signal(Arc::clone(&stop)),
     }));
     loop {
         if wait_until_historical_work_or_cancelled(gate, cancel).await {
             return;
         }
-        let pause = match record_next_run(&pass, writer).await {
+        let pause = match record_next_run(&pass, writer, (cancel, &stop)).await {
+            Ok(StepOutcome::Cancelled) => return,
             Ok(StepOutcome::Recorded) => continue,
             Ok(StepOutcome::CaughtUp) => CAUGHT_UP_POLL_INTERVAL,
             Err(SpentOutputRunWriteError::Refused { reason }) => {
@@ -268,6 +279,7 @@ async fn record_spent_outputs<Source: RunSource>(
 enum StepOutcome {
     Recorded,
     CaughtUp,
+    Cancelled,
 }
 
 /// The view of the store the pass reads and the outputs it remembers between
@@ -405,16 +417,30 @@ fn set_recorded_height(height: BlockHeight) {
     metrics::gauge!("zinder_ingest_spent_outputs_recorded_height").set(f64::from(height.value()));
 }
 
+/// Resolves and commits the next run, returning
+/// [`StepOutcome::Cancelled`] as soon as `cancel` fires.
+///
+/// Cancellation during resolution sets `stop`, so the blocking resolution
+/// ends after the block it is reading instead of finishing the run.
+/// Cancellation during a commit leaves the commit whole: the writer applies
+/// a queued run in one batch, and PostgreSQL rolls back a transaction whose
+/// connection closes before COMMIT.
 async fn record_next_run<Source: RunSource>(
     pass: &Arc<Mutex<RecordingPass<Source>>>,
     writer: &impl SpentOutputRunWriter,
+    (cancel, stop): (&CancellationToken, &AtomicBool),
 ) -> Result<StepOutcome, SpentOutputRunWriteError> {
     let resolving = Arc::clone(pass);
-    let resolved = tokio::task::spawn_blocking(move || resolving.lock().resolve_next_run())
-        .await
-        .map_err(|error| SpentOutputRunWriteError::Unavailable {
+    let resolve = tokio::task::spawn_blocking(move || resolving.lock().resolve_next_run());
+    let resolved = tokio::select! {
+        resolved = resolve => resolved.map_err(|error| SpentOutputRunWriteError::Unavailable {
             reason: error.to_string(),
-        })?;
+        })?,
+        () = cancel.cancelled() => {
+            stop.store(true, Ordering::Relaxed);
+            return Ok(StepOutcome::Cancelled);
+        }
+    };
     let (next, cached_outputs) = resolved;
     #[allow(
         clippy::cast_precision_loss,
@@ -433,7 +459,11 @@ async fn record_next_run<Source: RunSource>(
     };
     let counts = run.resolution_counts();
     let row_bytes = u64::try_from(run.row_bytes()).unwrap_or(u64::MAX);
-    let Some(commit) = writer.commit_spent_outputs(run).await? else {
+    let committed = tokio::select! {
+        committed = writer.commit_spent_outputs(run) => committed?,
+        () = cancel.cancelled() => return Ok(StepOutcome::Cancelled),
+    };
+    let Some(commit) = committed else {
         return Ok(StepOutcome::CaughtUp);
     };
     for (source, resolved) in [

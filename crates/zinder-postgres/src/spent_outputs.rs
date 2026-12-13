@@ -22,8 +22,8 @@ use zinder_core::{
     TransactionLocation,
 };
 use zinder_store::{
-    CanonicalStoreError, SpentOutputBlockVisitor, SpentOutputCommit, SpentOutputRecordRow,
-    SpentOutputRun, SpentOutputSource,
+    CanonicalStoreError, SPENT_OUTPUT_READ_BATCH_BLOCKS, SpentOutputBlockVisitor,
+    SpentOutputCommit, SpentOutputRecordRow, SpentOutputRun, SpentOutputSource,
 };
 
 use crate::{
@@ -31,11 +31,19 @@ use crate::{
     writer::verify_and_renew_fence_txn,
 };
 
-/// Blocks one replay read of a resolver takes, which bounds the facts a
-/// read holds before the resolver keeps or drops them.
-const REPLAY_READ_BLOCKS: usize = 32;
+/// Blocks one read of the blocks a run spends from takes, which bounds the
+/// facts a read holds before the resolver keeps or drops them.
+const CREATING_BLOCK_READ_BLOCKS: usize = 32;
 
 const COMMIT_OPERATION: &str = "committing spent-output records";
+
+/// Statements a commit runs, counting COMMIT: the fence update, the two
+/// reads that check the run, the two inserts, and COMMIT.
+const COMMIT_STATEMENTS: u32 = 6;
+
+/// Time past the commit's statement timeouts in which its response must
+/// arrive.
+const COMMIT_RESPONSE_GRACE: Duration = Duration::from_secs(1);
 
 /// Which script chunks a record read takes.
 #[derive(Clone, Copy, Debug)]
@@ -232,12 +240,18 @@ impl PostgresSpentOutputWriter {
     /// [`SpentOutputRun::check_commit`] checks it. Otherwise nothing is
     /// written. An empty run writes nothing.
     ///
+    /// Every statement and COMMIT may take the pool's statement timeout. A
+    /// commit whose response has not arrived by then fails instead of
+    /// holding the caller, and its outcome is unknown until the recorded
+    /// heights are read again.
+    ///
     /// # Errors
     ///
     /// Fails with [`PostgresStoreError::SpentOutputRecord`] holding
     /// [`CanonicalStoreError::SpentOutputCommitRefused`] when the run does not
     /// fit the store, with [`PostgresStoreError::WriterFenceLost`] when the
-    /// writer lost its lease, and with SQL errors.
+    /// writer lost its lease, with [`PostgresStoreError::WriteDeadlineElapsed`]
+    /// when the response does not arrive in time, and with SQL errors.
     pub async fn commit_spent_outputs(
         &self,
         run: &SpentOutputRun,
@@ -250,7 +264,13 @@ impl PostgresSpentOutputWriter {
         let owner_id = self.owner_id.clone();
         let (term, ttl) = (self.lease_term, self.lease_ttl);
         let rows_written = run.records().len();
-        self.pool
+        let deadline = self
+            .pool
+            .statement_timeout()
+            .saturating_mul(COMMIT_STATEMENTS)
+            .saturating_add(COMMIT_RESPONSE_GRACE);
+        let commit = self
+            .pool
             .with_write_transaction(COMMIT_OPERATION, move |txn| {
                 Box::pin(async move {
                     verify_and_renew_fence_txn(&txn, &schema, &owner_id, term, ttl).await?;
@@ -258,8 +278,14 @@ impl PostgresSpentOutputWriter {
                     insert_run(&txn, &schema, &run).await?;
                     Ok((txn, ()))
                 })
-            })
-            .await?;
+            });
+        // Dropping the transaction at the deadline discards its connection,
+        // so a commit never lands on a connection the pool reuses.
+        tokio::time::timeout(deadline, commit).await.map_err(|_| {
+            PostgresStoreError::WriteDeadlineElapsed {
+                operation: COMMIT_OPERATION,
+            }
+        })??;
         Ok(Some(SpentOutputCommit {
             recorded_through: last.height,
             rows_written,
@@ -407,7 +433,8 @@ impl SpentOutputSource for PostgresSpentOutputSource<'_> {
         visit: &mut dyn FnMut(CanonicalBlockFacts) -> ControlFlow<()>,
     ) -> Result<(), PostgresStoreError> {
         let heights = range.into_iter().collect::<Vec<_>>();
-        for batch in heights.chunks(REPLAY_READ_BLOCKS) {
+        let batch_blocks = usize::try_from(SPENT_OUTPUT_READ_BATCH_BLOCKS).unwrap_or(1);
+        for batch in heights.chunks(batch_blocks) {
             for (height, facts) in batch.iter().zip(self.replay_facts(batch)?) {
                 let facts = facts.ok_or(PostgresStoreError::ArtifactUnavailable {
                     family: zinder_store::ArtifactFamily::CompactBlock,
@@ -435,7 +462,7 @@ impl SpentOutputSource for PostgresSpentOutputSource<'_> {
         visit: &mut SpentOutputBlockVisitor<'_>,
     ) -> Result<(), PostgresStoreError> {
         let mut index = 0;
-        for batch in heights.chunks(REPLAY_READ_BLOCKS) {
+        for batch in heights.chunks(CREATING_BLOCK_READ_BLOCKS) {
             for facts in self.replay_facts(batch)? {
                 visit(index, facts.as_ref())?;
                 index += 1;

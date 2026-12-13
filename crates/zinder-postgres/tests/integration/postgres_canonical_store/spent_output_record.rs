@@ -5,9 +5,15 @@
 use zinder_postgres::{
     PostgresCanonicalSnapshot, PostgresSpentOutputSource, PostgresSpentOutputWriter,
 };
-use zinder_store::{CanonicalStoreError, SpentOutputCommit, SpentOutputResolver, SpentOutputRun};
+use zinder_store::{
+    CanonicalStoreError, SpentOutputCommit, SpentOutputResolver, SpentOutputRun,
+    next_spent_output_run_range,
+};
 
-use super::*;
+use super::{
+    stalled_tree_state_verification::{STATEMENT_TIMEOUT, stalled_writer},
+    *,
+};
 
 /// Resolves the run over `start..=end` from `snapshot` on a blocking thread,
 /// as the ingest recording pass does.
@@ -244,5 +250,41 @@ async fn the_record_extends_only_the_stored_chain_and_a_replacement_deletes_it()
     drop(after);
     drop(before);
     drop(reader);
+    env.cleanup().await
+}
+
+/// A commit whose response never arrives fails at its client deadline
+/// instead of holding the recording pass.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn a_commit_whose_response_never_arrives_fails_at_its_deadline() -> Result<()> {
+    let (env, proxy, writer) = stalled_writer("spent_output_stalled_commit").await?;
+    let network = sample_regtest_upgrade_activations().network();
+    let (reader, snapshot, _) =
+        PostgresCanonicalReader::open(env.reader_config(network, false)).await?;
+    let range = next_spent_output_run_range(
+        None,
+        snapshot.history_bounds().first_available_height(),
+        snapshot.chain_epoch().visible_tip_height,
+    )
+    .ok_or_else(|| eyre!("the store has no block to record"))?;
+    let run = resolve(&snapshot, (range.start.value(), range.end.value())).await?;
+
+    let mut withheld = proxy.withhold_next_commit_response();
+    let commit = writer.spent_output_writer();
+    let outcome =
+        tokio::time::timeout(STATEMENT_TIMEOUT * 12, commit.commit_spent_outputs(&run)).await?;
+
+    assert!(withheld.try_recv().is_ok(), "the commit must reach COMMIT");
+    assert!(
+        matches!(
+            outcome,
+            Err(PostgresStoreError::WriteDeadlineElapsed { .. })
+        ),
+        "{outcome:?}"
+    );
+    drop(snapshot);
+    drop(reader);
+    drop(writer);
     env.cleanup().await
 }

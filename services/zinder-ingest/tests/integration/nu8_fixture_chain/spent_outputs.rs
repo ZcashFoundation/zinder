@@ -199,12 +199,14 @@ fn assert_resolved_facts_match(
                     .transparent_spent_outputs
                     .iter()
                     .chain(&transaction.post_quantum_spent_outputs)
-                    .cloned()
+                    .copied()
             })
             .collect::<Vec<_>>();
         assert_eq!(
-            Some(&spent),
-            expected.get(&height),
+            Some(spent),
+            expected
+                .get(&height)
+                .map(|outputs| outputs.iter().map(SpentOutput::hashed).collect()),
             "height {}",
             height.value()
         );
@@ -651,31 +653,87 @@ impl SpentOutputRunWriter for PrimaryWriter {
     }
 }
 
+/// Never answers a commit, as a writer that stopped responding does, and
+/// notes that a commit reached it.
+struct StalledWriter {
+    reached: Arc<tokio::sync::Notify>,
+}
+
+impl SpentOutputRunWriter for StalledWriter {
+    fn commit_spent_outputs(
+        &self,
+        _run: SpentOutputRun,
+    ) -> impl std::future::Future<
+        Output = Result<Option<SpentOutputCommit>, SpentOutputRunWriteError>,
+    > + Send {
+        self.reached.notify_one();
+        std::future::pending()
+    }
+}
+
+/// The context of a recording pass over the published store at
+/// `directory/canonical`, with historical work admitted.
+fn recording_context<Writer>(
+    chain: &Nu8Chain,
+    directory: &Path,
+    writer: Writer,
+) -> TestResult<SpentOutputRecordingContext<Writer>> {
+    let readiness = ComposedReadiness::new(Readiness::default(), &[]);
+    readiness.update_admission(|admission| admission.phase = Some(IngestPhase::FollowingTip));
+    Ok(SpentOutputRecordingContext {
+        canonical_primary_path: directory.join("canonical"),
+        secondary_path: directory.join("recording-secondary"),
+        network_upgrade_activations: Arc::clone(&chain.activations),
+        raw_blob_retention: RawBlobRetention::None,
+        reorg_policy: CanonicalReorgPolicy::new(3)?,
+        resource_budget: RocksDbResourceBudget::for_local_tests(),
+        writer,
+        gate: HistoricalWorkGate::new(readiness),
+        cache_max_outputs: DEFAULT_SPENT_OUTPUT_CACHE_MAX_OUTPUTS,
+    })
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancelling_the_recording_pass_abandons_a_commit_in_flight() -> TestResult {
+    let chain = Nu8Chain::load()?;
+    let tip = chain.tip_height()?;
+    let temporary = tempdir()?;
+    let (_store, _source) = chain
+        .published_store(tip, &temporary.path().join("canonical"))
+        .await?;
+    let reached = Arc::new(tokio::sync::Notify::new());
+    let writer = StalledWriter {
+        reached: Arc::clone(&reached),
+    };
+    let cancel = CancellationToken::new();
+    let task = spawn_spent_output_recording_task(
+        recording_context(&chain, temporary.path(), writer)?,
+        cancel.clone(),
+    );
+    tokio::time::timeout(PASS_DEADLINE, reached.notified()).await?;
+    cancel.cancel();
+    tokio::time::timeout(Duration::from_secs(5), task).await??;
+    Ok(())
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_recording_pass_records_every_visible_block_through_its_writer() -> TestResult {
     let chain = Nu8Chain::load()?;
     let tip = chain.tip_height()?;
     let temporary = tempdir()?;
-    let store_path = temporary.path().join("canonical");
-    let (store, _source) = chain.published_store(tip, &store_path).await?;
+    let (store, _source) = chain
+        .published_store(tip, &temporary.path().join("canonical"))
+        .await?;
     let store = Arc::new(parking_lot::Mutex::new(store));
-    let readiness = ComposedReadiness::new(Readiness::default(), &[]);
-    readiness.update_admission(|admission| admission.phase = Some(IngestPhase::FollowingTip));
     let cancel = CancellationToken::new();
     let task = spawn_spent_output_recording_task(
-        SpentOutputRecordingContext {
-            canonical_primary_path: store_path,
-            secondary_path: temporary.path().join("recording-secondary"),
-            network_upgrade_activations: Arc::clone(&chain.activations),
-            raw_blob_retention: RawBlobRetention::None,
-            reorg_policy: CanonicalReorgPolicy::new(3)?,
-            resource_budget: RocksDbResourceBudget::for_local_tests(),
-            writer: PrimaryWriter {
+        recording_context(
+            &chain,
+            temporary.path(),
+            PrimaryWriter {
                 store: Arc::clone(&store),
             },
-            gate: HistoricalWorkGate::new(readiness),
-            cache_max_outputs: DEFAULT_SPENT_OUTPUT_CACHE_MAX_OUTPUTS,
-        },
+        )?,
         cancel.clone(),
     );
     let deadline = tokio::time::Instant::now() + PASS_DEADLINE;
@@ -847,7 +905,13 @@ async fn a_block_that_spends_an_output_it_created_records_and_reads_that_spend()
         .flat_map(|block| &block.transactions)
         .flat_map(|transaction| transaction.transparent_spent_outputs.clone())
         .collect::<Vec<_>>();
-    assert_eq!(resolved_spends, spends_at_tip);
+    assert_eq!(
+        resolved_spends,
+        spends_at_tip
+            .iter()
+            .map(SpentOutput::hashed)
+            .collect::<Vec<_>>()
+    );
     Ok(())
 }
 

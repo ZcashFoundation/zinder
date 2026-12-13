@@ -29,15 +29,16 @@
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     ops::ControlFlow,
+    sync::atomic::{AtomicBool, Ordering},
 };
 
 use rust_rocksdb::{BoundColumnFamily, DB, DBPinnableSlice, WriteBatch};
 use std::sync::Arc;
 use zinder_core::{
     BlockHash, BlockHeight, BlockHeightRange, BlockId, BlockSpentOutputValues, BlockSpentOutputs,
-    BlockSpentOutputsWithinBudget, CanonicalBlockFacts, ResolvedBlockFacts, SpentOutput,
-    SpentOutputWithinBudget, TransactionId, TransactionLocation, TransparentLock,
-    TransparentOutPoint, TransparentOutputFact, block_spent_outpoints,
+    BlockSpentOutputsWithinBudget, CanonicalBlockFacts, HashedSpentOutput, ResolvedBlockFacts,
+    SpentOutput, SpentOutputWithinBudget, TransactionId, TransactionLocation, TransparentLock,
+    TransparentLockHash, TransparentOutPoint, TransparentOutputFact, block_spent_outpoints,
     wire::decode_height_key_ascending,
 };
 
@@ -90,6 +91,13 @@ pub const DEFAULT_SPENT_OUTPUT_RUN_MAX_BYTES: u64 = 64 * 1024 * 1024;
 /// A batch holds the outputs it found until then, so this bounds them apart
 /// from the run size, except for one block that spends more.
 const RESOLVE_BATCH_INPUTS: usize = 4_096;
+
+/// Blocks a spent-output read reconstructs ahead of the block it handles.
+///
+/// A run stops reading after the block that reaches its size, and a
+/// resolved-facts read hands over one block at a time, so a short read-ahead
+/// bounds the facts they hold and discard, whatever the blocks' size.
+pub const SPENT_OUTPUT_READ_BATCH_BLOCKS: u32 = 8;
 
 /// First height a store retains when its history is complete from genesis.
 const GENESIS_COMPLETE_FIRST_HEIGHT: BlockHeight = BlockHeight::new(1);
@@ -163,7 +171,9 @@ impl<S: CanonicalServingRead> SpentOutputSource for ServingSource<'_, S> {
         visit: &mut dyn FnMut(CanonicalBlockFacts) -> ControlFlow<()>,
     ) -> Result<(), CanonicalStoreError> {
         let ready = self.0.serving_ready_evidence();
-        for replay in CanonicalReplayRangeScan::new(self.0.serving_context(), &ready, range)? {
+        let scan = CanonicalReplayRangeScan::new(self.0.serving_context(), &ready, range)?
+            .with_settled_batch_blocks(SPENT_OUTPUT_READ_BATCH_BLOCKS);
+        for replay in scan {
             if visit(replay?.into_facts()).is_break() {
                 break;
             }
@@ -214,6 +224,7 @@ pub struct SpentOutputResolver {
     script_bytes: usize,
     kept_per_height: BTreeMap<BlockHeight, KeptAtHeight>,
     walked_through: Option<BlockId>,
+    stop: Option<Arc<AtomicBool>>,
 }
 
 /// The outputs a resolver keeps that one height created.
@@ -240,7 +251,25 @@ impl SpentOutputResolver {
             script_bytes: 0,
             kept_per_height: BTreeMap::new(),
             walked_through: None,
+            stop: None,
         }
+    }
+
+    /// Ends each run early once `stop` is set: after the block the run is
+    /// reading, or before the next batch of inputs it resolves.
+    ///
+    /// The shorter run is a prefix of its range that commits like any other,
+    /// so a caller that shuts down need not wait for a whole run.
+    #[must_use]
+    pub fn with_stop_signal(mut self, stop: Arc<AtomicBool>) -> Self {
+        self.stop = Some(stop);
+        self
+    }
+
+    fn stop_requested(&self) -> bool {
+        self.stop
+            .as_ref()
+            .is_some_and(|stop| stop.load(Ordering::Relaxed))
     }
 
     /// Ends each run after the block that brings the serialized size of the
@@ -571,10 +600,12 @@ fn resolve_spent_output_run<S: SpentOutputSource>(
     let mut blocks = Vec::new();
     let mut transaction_bytes = 0_u64;
     let max_run_bytes = resolver.max_run_bytes;
-    source.visit_blocks_in_range(resolver.planned_range(range), &mut |block| {
+    let planned = resolver.planned_range(range);
+    let stopping = &*resolver;
+    source.visit_blocks_in_range(planned, &mut |block| {
         transaction_bytes = transaction_bytes.saturating_add(block_transaction_bytes(&block));
         blocks.push(block);
-        if transaction_bytes >= max_run_bytes {
+        if transaction_bytes >= max_run_bytes || stopping.stop_requested() {
             ControlFlow::Break(())
         } else {
             ControlFlow::Continue(())
@@ -653,6 +684,9 @@ fn encode_run_records<E: From<CanonicalStoreError>>(
     let mut run_bytes = 0_u64;
     let mut rest = blocks;
     while !rest.is_empty() {
+        if !records.is_empty() && resolver.stop_requested() {
+            break;
+        }
         let (batch, after) = rest.split_at(resolve_batch_len(rest).clamp(1, rest.len()));
         rest = after;
         let found = find_spent_outputs(resolver, &created, batch, read_missing, counts)?;
@@ -1118,18 +1152,60 @@ fn take_array<const LEN: usize>(cursor: &mut &[u8]) -> Result<[u8; LEN], &'stati
     Ok(bytes)
 }
 
-/// Returns the lock of each of `row`'s entries, taking scripts from the
-/// chunks `chunk_at` returns by index while the scripts so far fit
-/// `max_script_bytes`.
+/// A recorded lock as a read finds it: a script borrowed from its chunk, or
+/// a post-quantum lock.
+#[derive(Clone, Copy)]
+enum LockView<'chunk> {
+    Script(&'chunk [u8]),
+    PostQuantum {
+        format: u8,
+        scheme: u8,
+        commitment: &'chunk [u8; 32],
+    },
+}
+
+/// Copies a found lock out of its chunk.
+fn owned_lock(view: LockView<'_>) -> TransparentLock {
+    match view {
+        LockView::Script(script) => TransparentLock::script(script),
+        LockView::PostQuantum {
+            format,
+            scheme,
+            commitment,
+        } => TransparentLock::PostQuantum {
+            format,
+            scheme,
+            commitment: *commitment,
+        },
+    }
+}
+
+/// Hashes a found lock where it lies.
+fn lock_hash(view: LockView<'_>) -> TransparentLockHash {
+    match view {
+        LockView::Script(script) => TransparentLockHash::of_script_pub_key(script),
+        LockView::PostQuantum {
+            format,
+            scheme,
+            commitment,
+        } => TransparentLockHash::of_post_quantum(format, scheme, commitment),
+    }
+}
+
+/// Returns what `view` makes of the lock of each of `row`'s entries, taking
+/// scripts from the chunks `chunk_at` returns by index while the scripts so
+/// far fit `max_script_bytes`.
 ///
-/// From the first script that does not fit, every script reads as `None`,
-/// and no later chunk is read. Post-quantum locks always read, and an entry
-/// below the retained history reads as `None`.
-fn locate_locks<C: AsRef<[u8]>>(
+/// A read holds one chunk at a time. From the first script that does not
+/// fit, every script reads as `None`, and no later chunk is read.
+/// Post-quantum locks always read, and an entry below the retained history
+/// reads as `None`.
+fn locate_locks<C: AsRef<[u8]>, T>(
     row: &DecodedRow,
     max_script_bytes: u64,
     mut chunk_at: impl FnMut(u32) -> Result<Option<C>, CanonicalStoreError>,
-) -> Result<Vec<Option<TransparentLock>>, CanonicalStoreError> {
+    mut view: impl FnMut(LockView<'_>) -> T,
+) -> Result<Vec<Option<T>>, CanonicalStoreError> {
     let invalid = |reason: &str| CanonicalStoreError::SpentOutputRecordInvalid {
         height: row.block.height,
         reason: reason.to_owned(),
@@ -1146,11 +1222,11 @@ fn locate_locks<C: AsRef<[u8]>>(
                 format,
                 scheme,
                 commitment,
-            }) => Some(TransparentLock::PostQuantum {
+            }) => Some(view(LockView::PostQuantum {
                 format: *format,
                 scheme: *scheme,
-                commitment: *commitment,
-            }),
+                commitment,
+            })),
             Some(RecordedLock::Script { len }) => {
                 let (index, offset) = cursor.place(*len);
                 if budget_ended || *len as u64 > remaining {
@@ -1171,7 +1247,7 @@ fn locate_locks<C: AsRef<[u8]>>(
                             .ok_or_else(|| invalid("a script chunk ends inside a script"))?,
                         None => return Err(invalid("a script chunk is missing")),
                     };
-                    Some(TransparentLock::script(script))
+                    Some(view(LockView::Script(script)))
                 }
             }
         };
@@ -1335,23 +1411,24 @@ pub(super) fn recorded_script_chunk_keys(
 }
 
 /// Pairs a row checked against `block` with the block's outpoints and the
-/// entries' locks, failing on an output created below the retained history.
+/// entries' lock hashes, failing on an output created below the retained
+/// history.
 fn resolved_outputs(
     block: &CanonicalBlockFacts,
     row: DecodedRow,
-    locks: Vec<Option<TransparentLock>>,
-) -> Result<Vec<SpentOutput>, CanonicalStoreError> {
+    lock_hashes: Vec<Option<TransparentLockHash>>,
+) -> Result<Vec<HashedSpentOutput>, CanonicalStoreError> {
     let height = row.block.height;
     row.entries
         .into_iter()
-        .zip(locks)
+        .zip(lock_hashes)
         .zip(block_spent_outpoints(block))
-        .map(|((entry, lock), (outpoint, _))| {
+        .map(|((entry, lock_hash), (outpoint, _))| {
             entry
-                .zip(lock)
-                .map(|(entry, lock)| SpentOutput {
+                .zip(lock_hash)
+                .map(|(entry, lock_hash)| HashedSpentOutput {
                     value_zat: entry.value_zat,
-                    lock,
+                    lock_hash,
                     created_height: entry.created_height,
                 })
                 .ok_or(CanonicalStoreError::SpentOutputBelowRetainedFloor { height, outpoint })
@@ -1380,7 +1457,9 @@ pub(super) fn visit_resolved_block_facts_in_range<E: From<CanonicalStoreError>>(
     mut visitor: impl FnMut(ResolvedBlockFacts) -> Result<(), E>,
 ) -> Result<(), E> {
     let ready = store.serving_ready_evidence();
-    for replay in CanonicalReplayRangeScan::new(store.serving_context(), &ready, range)? {
+    let scan = CanonicalReplayRangeScan::new(store.serving_context(), &ready, range)?
+        .with_settled_batch_blocks(SPENT_OUTPUT_READ_BATCH_BLOCKS);
+    for replay in scan {
         let block = replay?.into_facts();
         let height = block.block_header.height;
         let row = read_rows(store, &[height])?
@@ -1400,12 +1479,17 @@ fn resolve_block(
     let height = block.block_header.height;
     check_row_spends(&block, &row)?;
     let chunks = ScriptChunkReader::open(store)?;
-    let locks = locate_locks(&row, u64::MAX, |index| chunks.chunk(height, index))?;
-    let spent = BlockSpentOutputs {
-        block: row.block,
-        spent_outputs: resolved_outputs(&block, row, locks)?,
-    };
-    ResolvedBlockFacts::new(block, spent).map_err(|error| {
+    // Each script is hashed in the chunk that holds it, so a block that
+    // spends many long scripts holds one chunk at a time, never all of them.
+    let lock_hashes = locate_locks(
+        &row,
+        u64::MAX,
+        |index| chunks.chunk(height, index),
+        lock_hash,
+    )?;
+    let recorded = row.block;
+    let spent_outputs = resolved_outputs(&block, row, lock_hashes)?;
+    ResolvedBlockFacts::new(block, recorded, spent_outputs).map_err(|error| {
         CanonicalStoreError::SpentOutputRecordInvalid {
             height,
             reason: error.to_string(),
@@ -1638,7 +1722,7 @@ impl SpentOutputRecordRow {
         self,
         chunk_at: impl FnMut(u32) -> Result<Option<C>, CanonicalStoreError>,
     ) -> Result<BlockSpentOutputs, CanonicalStoreError> {
-        let locks = locate_locks(&self.0, u64::MAX, chunk_at)?;
+        let locks = locate_locks(&self.0, u64::MAX, chunk_at, owned_lock)?;
         let spent_outputs = self
             .0
             .entries
@@ -1671,7 +1755,7 @@ impl SpentOutputRecordRow {
         max_script_bytes: u64,
         chunk_at: impl FnMut(u32) -> Result<Option<C>, CanonicalStoreError>,
     ) -> Result<BlockSpentOutputsWithinBudget, CanonicalStoreError> {
-        let locks = locate_locks(&self.0, max_script_bytes, chunk_at)?;
+        let locks = locate_locks(&self.0, max_script_bytes, chunk_at, owned_lock)?;
         let spent_outputs = self
             .0
             .entries
@@ -1910,12 +1994,17 @@ mod tests {
     ) -> Result<ReadBack, CanonicalStoreError> {
         let decoded = decode_row(BlockHeight::new(10), row)?;
         let mut reads = Vec::new();
-        let locks = locate_locks(&decoded, max_script_bytes, |index| {
-            reads.push(index);
-            Ok(usize::try_from(index)
-                .ok()
-                .and_then(|index| chunks.get(index)))
-        })?;
+        let locks = locate_locks(
+            &decoded,
+            max_script_bytes,
+            |index| {
+                reads.push(index);
+                Ok(usize::try_from(index)
+                    .ok()
+                    .and_then(|index| chunks.get(index)))
+            },
+            owned_lock,
+        )?;
         // The chunks a budget reaches are the leading chunks the read takes.
         let within = SpentOutputRecordRow::decode(BlockHeight::new(10), row)?
             .script_chunks_within(max_script_bytes);

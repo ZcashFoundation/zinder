@@ -133,9 +133,10 @@ pub use served_tree_state::ServedTreeState;
 pub use settled_segments::DEFAULT_SETTLED_SEGMENT_BLOCKS;
 pub use spent_outputs::{
     DEFAULT_SPENT_OUTPUT_CACHE_MAX_OUTPUTS, DEFAULT_SPENT_OUTPUT_RUN_MAX_BYTES,
-    EncodedSpentOutputRecord, MAX_SPENT_OUTPUT_RUN_BLOCKS, SpentOutputBlockVisitor,
-    SpentOutputCommit, SpentOutputRecordRow, SpentOutputResolutionCounts, SpentOutputResolver,
-    SpentOutputRun, SpentOutputSource, next_spent_output_run_range, spent_output_run_start,
+    EncodedSpentOutputRecord, MAX_SPENT_OUTPUT_RUN_BLOCKS, SPENT_OUTPUT_READ_BATCH_BLOCKS,
+    SpentOutputBlockVisitor, SpentOutputCommit, SpentOutputRecordRow, SpentOutputResolutionCounts,
+    SpentOutputResolver, SpentOutputRun, SpentOutputSource, next_spent_output_run_range,
+    spent_output_run_start,
 };
 pub use subtree_load::{
     CanonicalBuildSubtreeRoot, CanonicalSubtreeRootLoadCoverage, CanonicalSubtreeRootLoadEvidence,
