@@ -104,8 +104,8 @@ the release claiming precision it does not have for native libraries.
     `@zcashfoundation/zinder-client` on npm using that protobuf module
     over gRPC-Web. The pending UniFFI and TypeScript wrapper rollout
     ([#704](https://github.com/ZcashFoundation/zinder/issues/704)) waits for
-    [#571](https://github.com/ZcashFoundation/zinder/issues/571) to stabilize
-    `sync_compact_blocks`.
+    the `FollowBlocks` stream of
+    [ADR-0027](0027-plugin-architecture.md) decision 7 to stabilize.
 
 11. **Rust SDK crates share the workspace MSRV.** `zinder-core`,
     `zinder-proto`, and `zinder-client` keep Rust 1.100 as their minimum
@@ -151,7 +151,7 @@ The release procedure and how operators verify a download are in
   and target schema under the same release signature. A supported upgrade
   that needs a separately installed converter reopens this choice.
 - Decision 10: Judgment. The versioned wire contract gives wrappers a shared
-  compatibility baseline. Waiting for `sync_compact_blocks` gives them a
+  compatibility baseline. Waiting for `FollowBlocks` gives them a
   common recovery contract. Reopen if a committed consumer demonstrates a
   distribution requirement the pinned contract cannot meet.
 - Decision 12: Judgment. Pre-release validation needs a `main` or branch
@@ -223,6 +223,7 @@ The release procedure and how operators verify a download are in
 
 ## Revision history
 
+- 2026-12-13. Decision 10 has the UniFFI and TypeScript wrappers wait for the `FollowBlocks` stream of [ADR-0027](0027-plugin-architecture.md), which replaces `sync_compact_blocks`.
 - 2026-12-13. Decision 6 requires exact-commit CI, SDK, and node results before publication approval.
 
 - 2026-12-12. Decision 2 binds 1.x migrations and upgrade classes to the released binary.
