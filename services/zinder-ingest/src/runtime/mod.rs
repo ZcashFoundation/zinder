@@ -1117,6 +1117,7 @@ fn canonical_writer_config(
 ///
 /// Returns the subscription task when that node's indexer endpoint is
 /// configured. Without the endpoint the follow poll alone finds new tips.
+/// The PostgreSQL writer keeps its own poll and does not use the wake.
 fn start_source_tip_wake(
     node: &NodeTarget,
     follow: &mut CanonicalFollowConfig,

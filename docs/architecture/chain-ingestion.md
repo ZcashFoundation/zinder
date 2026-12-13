@@ -120,8 +120,8 @@ restarts unfinished builds. See [Initial sync](../runbooks/initial-sync.md#resta
 ## Continuous following
 
 The follower polls the node's tip every `ingest.follow.poll_interval_ms`
-(1,000 ms by default). When the primary node's `node.indexer_grpc_addr` is
-set, ingest also subscribes to that node's `ChainTipChange` stream, and each
+(1,000 ms by default). With the RocksDB storage engine, when the primary
+node's `node.indexer_grpc_addr` is set, ingest also subscribes to that node's `ChainTipChange` stream, and each
 notification ends the wait at once, so a new block is observed as soon as the
 node accepts it. The notification only starts the observation: the follower
 reads the tip and the block from the node as on a poll. While the stream is

@@ -6,6 +6,7 @@ mod public_error_enums;
 mod transparent_receiver;
 mod transport_invariants;
 mod zebra_indexer_block;
+mod zebra_indexer_chain_tip;
 mod zebra_indexer_tls;
 mod zebra_json_rpc;
 mod zebra_json_rpc_batches;

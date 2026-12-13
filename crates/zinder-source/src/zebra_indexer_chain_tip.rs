@@ -115,9 +115,17 @@ impl ZebraIndexerChainTipSource {
 
         let (sender, receiver) = mpsc::channel(self.options.notification_channel_capacity);
 
+        // The pump also ends when the caller drops the returned stream, so
+        // a dropped subscription closes its RPC instead of waiting for the
+        // node's next notification.
         tokio::spawn(async move {
             loop {
-                match wire_stream.message().await {
+                let wire_outcome = tokio::select! {
+                    biased;
+                    () = sender.closed() => return,
+                    wire_outcome = wire_stream.message() => wire_outcome,
+                };
+                match wire_outcome {
                     Ok(Some(wire_message)) => {
                         let outcome = decode_chain_tip_message(&wire_message);
                         if sender.send(outcome).await.is_err() {
