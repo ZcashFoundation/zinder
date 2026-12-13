@@ -16,9 +16,9 @@ use std::{
 use zinder_core::{
     BlockFinalNoteCommitmentRoots, BlockHash, BlockHeaderArtifact, BlockHeight, BlockHeightRange,
     CanonicalTransactionFacts, CommitmentTreeAccumulator, CompactBlock, Network,
-    NetworkUpgradeActivations, ResolvedBlockFacts, ResolvedTransactionFacts,
-    TransactionFactsArtifact, TransactionId, TransactionIntrinsicValueBalances,
-    TransactionLocation, TransparentOutPoint, TransparentSpendFact, ValidatedCanonicalBlockReplay,
+    NetworkUpgradeActivations, ResolvedBlockFacts, TransactionFactsArtifact, TransactionId,
+    TransactionIntrinsicValueBalances, TransactionLocation, TransparentLockHash,
+    TransparentOutPoint, TransparentSpendFact,
 };
 use zinder_materialized_views::{
     BlockCommitContext, BlockCommitInput, TransactionIntrinsicValueBalanceFacts,
@@ -141,7 +141,7 @@ impl<'canonical> CanonicalBlockContextReader<'canonical> {
         &mut self,
         range: BlockHeightRange,
     ) -> Result<Vec<BlockCommitContext>, MaterializerError> {
-        let blocks = self.read_blocks(range)?;
+        let HydratedRange { blocks, spends } = self.read_blocks(range)?;
         if blocks.is_empty() {
             return Ok(Vec::new());
         }
@@ -152,7 +152,7 @@ impl<'canonical> CanonicalBlockContextReader<'canonical> {
             None => HashMap::new(),
         };
         let transparent_spends = if self.resolves_spends {
-            TransparentSpendFacts::from_map(Arc::new(self.transparent_spends(&blocks)?))
+            TransparentSpendFacts::from_map(Arc::new(self.transparent_spends(&blocks, spends)?))
         } else {
             TransparentSpendFacts::Offline
         };
@@ -172,124 +172,152 @@ impl<'canonical> CanonicalBlockContextReader<'canonical> {
         Ok(contexts)
     }
 
-    fn read_blocks(
-        &self,
-        range: BlockHeightRange,
-    ) -> Result<Vec<ResolvedBlockFacts>, MaterializerError> {
+    /// Reads `range`, reducing each block's recorded spends to what the views
+    /// read as soon as the block is read, so a range never holds the scripts
+    /// its inputs spend.
+    fn read_blocks(&self, range: BlockHeightRange) -> Result<HydratedRange, MaterializerError> {
+        let mut hydrated = HydratedRange::default();
         if self.resolves_spends {
-            return Ok(self.secondary.resolved_block_facts_in_range(range)?);
+            self.secondary
+                .visit_resolved_block_facts_in_range(range, |block| {
+                    hydrated.push_resolved(block)
+                })?;
+            return Ok(hydrated);
         }
-        self.secondary
-            .scan_canonical_replay_range(range)?
-            .map(|replay| {
-                let block = replay.map(ValidatedCanonicalBlockReplay::into_facts)?;
-                Ok(ResolvedBlockFacts {
-                    block_header: block.block_header,
-                    transactions: block
-                        .transactions
-                        .into_iter()
-                        .map(|facts| ResolvedTransactionFacts {
-                            facts,
-                            transparent_spent_outputs: Vec::new(),
-                            post_quantum_spent_outputs: Vec::new(),
-                        })
-                        .collect(),
-                })
-            })
-            .collect()
+        for replay in self.secondary.scan_canonical_replay_range(range)? {
+            let block = replay?.into_facts();
+            hydrated.blocks.push(HydratedBlock {
+                block_header: block.block_header,
+                transactions: block.transactions,
+            });
+        }
+        Ok(hydrated)
     }
 
-    /// Builds the spend fact of every input in `blocks` from the recorded
-    /// output it spends.
+    /// Builds the spend fact of every recorded spend.
     ///
     /// The record names each spent output's producing height. The producing
     /// block's hash comes from the hydrated range or, below it, from one
     /// batched header read.
     fn transparent_spends(
         &self,
-        blocks: &[ResolvedBlockFacts],
+        blocks: &[HydratedBlock],
+        spends: Vec<RecordedSpend>,
     ) -> Result<HashMap<TransparentOutPoint, TransparentSpendFact>, MaterializerError> {
-        let producing_hashes = self.producing_block_hashes(blocks)?;
-        let mut spends = HashMap::new();
-        for block in blocks {
-            let header = &block.block_header;
-            for (index, transaction) in block.transactions.iter().enumerate() {
-                let tx_index_in_block = u32::try_from(index).map_err(|_| {
-                    MaterializerError::TransactionIndexOverflow {
-                        height: header.height,
-                    }
-                })?;
-                let facts = &transaction.facts;
-                let spending_transaction_id = facts.public_facts.transaction_id;
-                let inputs = facts
-                    .transparent_inputs
-                    .iter()
-                    .zip(&transaction.transparent_spent_outputs)
-                    .chain(
-                        facts
-                            .post_quantum_inputs
-                            .iter()
-                            .zip(&transaction.post_quantum_spent_outputs),
-                    );
-                for (input, spent) in inputs {
-                    let outpoint = input.spent_outpoint;
-                    let spent_block_hash = producing_hashes
-                        .get(&spent.created_height)
-                        .copied()
-                        .ok_or_else(|| {
-                            prevout_unresolved(outpoint, "producing block header is not retained")
-                        })?;
-                    spends.insert(
-                        outpoint,
-                        TransparentSpendFact::new(
-                            outpoint,
-                            input.input_index,
-                            spending_transaction_id,
-                            tx_index_in_block,
-                            header.height,
-                            header.block_hash,
-                            spent.value_zat,
-                            spent.lock_hash(),
-                            spent.created_height,
-                            spent_block_hash,
-                        ),
-                    );
-                }
-            }
-        }
-        Ok(spends)
-    }
-
-    fn producing_block_hashes(
-        &self,
-        blocks: &[ResolvedBlockFacts],
-    ) -> Result<HashMap<BlockHeight, BlockHash>, MaterializerError> {
-        let mut hashes = blocks
+        let mut producing_hashes = blocks
             .iter()
             .map(|block| (block.block_header.height, block.block_header.block_hash))
             .collect::<HashMap<_, _>>();
-        let below_range = blocks
+        let below_range = spends
             .iter()
-            .flat_map(|block| &block.transactions)
-            .flat_map(|transaction| {
-                transaction
-                    .transparent_spent_outputs
-                    .iter()
-                    .chain(&transaction.post_quantum_spent_outputs)
-            })
-            .map(|spent| spent.created_height)
-            .filter(|height| !hashes.contains_key(height))
+            .map(|spend| spend.created_height)
+            .filter(|height| !producing_hashes.contains_key(height))
             .collect::<BTreeSet<_>>()
             .into_iter()
             .collect::<Vec<_>>();
         let headers = self.secondary.block_headers_at(&below_range)?;
-        hashes.extend(
+        producing_hashes.extend(
             below_range
                 .into_iter()
                 .zip(headers)
                 .filter_map(|(height, header)| header.map(|header| (height, header.block_hash))),
         );
-        Ok(hashes)
+        spends
+            .into_iter()
+            .map(|spend| {
+                let spent_block_hash = producing_hashes
+                    .get(&spend.created_height)
+                    .copied()
+                    .ok_or_else(|| {
+                        prevout_unresolved(spend.outpoint, "producing block header is not retained")
+                    })?;
+                Ok((
+                    spend.outpoint,
+                    TransparentSpendFact::new(
+                        spend.outpoint,
+                        spend.input_index,
+                        spend.spending_transaction_id,
+                        spend.tx_index_in_block,
+                        spend.block_height,
+                        spend.block_hash,
+                        spend.value_zat,
+                        spend.lock_hash,
+                        spend.created_height,
+                        spent_block_hash,
+                    ),
+                ))
+            })
+            .collect()
+    }
+}
+
+/// A hydrated block without the outputs its inputs spend.
+struct HydratedBlock {
+    block_header: BlockHeaderArtifact,
+    transactions: Vec<CanonicalTransactionFacts>,
+}
+
+/// One input's recorded spend, keeping the spent output's value and lock
+/// hash instead of its script.
+struct RecordedSpend {
+    outpoint: TransparentOutPoint,
+    input_index: u32,
+    spending_transaction_id: TransactionId,
+    tx_index_in_block: u32,
+    block_height: BlockHeight,
+    block_hash: BlockHash,
+    value_zat: u64,
+    lock_hash: TransparentLockHash,
+    created_height: BlockHeight,
+}
+
+/// The blocks of one range and the recorded spends of their inputs.
+#[derive(Default)]
+struct HydratedRange {
+    blocks: Vec<HydratedBlock>,
+    spends: Vec<RecordedSpend>,
+}
+
+impl HydratedRange {
+    fn push_resolved(&mut self, block: ResolvedBlockFacts) -> Result<(), MaterializerError> {
+        let header = block.block_header;
+        let mut transactions = Vec::with_capacity(block.transactions.len());
+        for (index, transaction) in block.transactions.into_iter().enumerate() {
+            let tx_index_in_block =
+                u32::try_from(index).map_err(|_| MaterializerError::TransactionIndexOverflow {
+                    height: header.height,
+                })?;
+            let facts = transaction.facts;
+            let spending_transaction_id = facts.public_facts.transaction_id;
+            let inputs = facts
+                .transparent_inputs
+                .iter()
+                .zip(&transaction.transparent_spent_outputs)
+                .chain(
+                    facts
+                        .post_quantum_inputs
+                        .iter()
+                        .zip(&transaction.post_quantum_spent_outputs),
+                );
+            self.spends
+                .extend(inputs.map(|(input, spent)| RecordedSpend {
+                    outpoint: input.spent_outpoint,
+                    input_index: input.input_index,
+                    spending_transaction_id,
+                    tx_index_in_block,
+                    block_height: header.height,
+                    block_hash: header.block_hash,
+                    value_zat: spent.value_zat,
+                    lock_hash: spent.lock_hash(),
+                    created_height: spent.created_height,
+                }));
+            transactions.push(facts);
+        }
+        self.blocks.push(HydratedBlock {
+            block_header: header,
+            transactions,
+        });
+        Ok(())
     }
 }
 
@@ -437,15 +465,15 @@ const fn prevout_unresolved(
 }
 
 fn intrinsic_value_balances(
-    blocks: &[ResolvedBlockFacts],
+    blocks: &[HydratedBlock],
 ) -> HashMap<TransactionId, TransactionIntrinsicValueBalances> {
     blocks
         .iter()
         .flat_map(|block| block.transactions.iter())
         .map(|transaction| {
             (
-                transaction.facts.public_facts.transaction_id,
-                transaction.facts.intrinsic_value_balances,
+                transaction.public_facts.transaction_id,
+                transaction.intrinsic_value_balances,
             )
         })
         .collect()
@@ -453,20 +481,13 @@ fn intrinsic_value_balances(
 
 fn block_commit_context(
     network: Network,
-    block: ResolvedBlockFacts,
+    block: HydratedBlock,
     final_note_commitment_roots: Option<BlockFinalNoteCommitmentRoots>,
     transparent_spends: TransparentSpendFacts,
     intrinsic_value_balances: &Arc<HashMap<TransactionId, TransactionIntrinsicValueBalances>>,
 ) -> Result<BlockCommitContext, MaterializerError> {
     let block_header = block.block_header;
-    let transactions = transaction_facts(
-        &block_header,
-        block
-            .transactions
-            .into_iter()
-            .map(|transaction| transaction.facts)
-            .collect(),
-    )?;
+    let transactions = transaction_facts(&block_header, block.transactions)?;
     Ok(BlockCommitContext::new(
         BlockCommitInput {
             network,
