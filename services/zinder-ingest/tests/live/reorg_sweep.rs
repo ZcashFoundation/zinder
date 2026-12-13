@@ -98,6 +98,7 @@ async fn canonical_writer_publishes_visible_reorg_for_invalidated_zebra_suffix()
             max_replacement_bytes: zinder_ingest::DEFAULT_MAX_REPLACEMENT_BYTES,
             node_failover: None,
             retained_history_check_interval: None,
+            source_tip_wake: None,
         },
     };
     let (canonical, commands) = canonical_control_channel();

@@ -799,6 +799,7 @@ impl StartedFailover {
                 max_replacement_bytes: zinder_ingest::DEFAULT_MAX_REPLACEMENT_BYTES,
                 node_failover: Some(self.failover.clone()),
                 retained_history_check_interval: None,
+                source_tip_wake: None,
             },
             &self.composed,
             &self.cancel,
@@ -826,6 +827,7 @@ impl StartedFailover {
                 max_replacement_bytes: zinder_ingest::DEFAULT_MAX_REPLACEMENT_BYTES,
                 node_failover: Some(self.failover.clone()),
                 retained_history_check_interval: Some(interval),
+                source_tip_wake: None,
             },
             &self.composed,
             &self.cancel,
@@ -2930,6 +2932,7 @@ async fn follower_holds_while_the_pruned_horizon_is_above_the_recovery_floor() -
             max_replacement_bytes: zinder_ingest::DEFAULT_MAX_REPLACEMENT_BYTES,
             node_failover: None,
             retained_history_check_interval: Some(Duration::from_millis(20)),
+            source_tip_wake: None,
         },
         &composed,
         &cancel,
@@ -3018,6 +3021,7 @@ async fn follower_holds_when_the_node_reports_no_verifiable_horizon() -> TestRes
                 max_replacement_bytes: zinder_ingest::DEFAULT_MAX_REPLACEMENT_BYTES,
                 node_failover: None,
                 retained_history_check_interval: Some(Duration::from_millis(20)),
+                source_tip_wake: None,
             },
             &composed,
             &cancel,
@@ -3115,6 +3119,7 @@ fn checking_follow_config(target_height: u32, interval: Duration) -> CanonicalFo
         max_replacement_bytes: zinder_ingest::DEFAULT_MAX_REPLACEMENT_BYTES,
         node_failover: None,
         retained_history_check_interval: Some(interval),
+        source_tip_wake: None,
     }
 }
 

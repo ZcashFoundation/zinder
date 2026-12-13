@@ -16,6 +16,7 @@ mod retained_history;
 pub mod runtime;
 mod runtime_config;
 mod source_recovery;
+mod source_tip_wake;
 mod spent_output_recording;
 mod subtree_verification;
 mod tree_state_densification;
@@ -54,6 +55,10 @@ pub use runtime_config::{
     CanonicalConstructionSettings, CanonicalFollowSettings, CanonicalRunOverrides,
     DEFAULT_TIP_FOLLOW_LAG_THRESHOLD_BLOCKS, HistoricalWorkGate, IngestRuntimeConfig,
     MempoolIngestSettings, PhaseClassificationConfig,
+};
+pub use source_tip_wake::{
+    SOURCE_TIP_RESUBSCRIBE_MAX_BACKOFF, SOURCE_TIP_RESUBSCRIBE_MIN_BACKOFF,
+    SourceTipResubscribeBackoff, SourceTipWake, spawn_source_tip_subscription,
 };
 pub use spent_output_recording::{
     SpentOutputRecordingContext, SpentOutputRunWriteError, SpentOutputRunWriter,

@@ -5,7 +5,8 @@
 //! as a typed [`ChainTipNotification`]. A follower can consume the subscriber
 //! as a push-based wake-up signal that replaces the `poll_interval_ms` cadence
 //! with near-zero-latency reactions to new tip blocks. The canonical writer
-//! in `zinder-ingest` does not subscribe; it polls the source tip.
+//! in `zinder-ingest` subscribes to wake its follower and keeps polling the
+//! source tip as the fallback.
 //!
 //! The adapter does *not* hydrate the block bytes from the stream. Block
 //! fetching stays on the existing JSON-RPC path because the per-block

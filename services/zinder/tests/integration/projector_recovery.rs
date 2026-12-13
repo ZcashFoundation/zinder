@@ -91,6 +91,7 @@ async fn backup_receipt_verifies_and_restores_the_owner_checkpoint_offline() -> 
             mempool_ready_gate: None,
             node_failover: None,
             retained_history_check_interval: None,
+            source_tip_wake: None,
         },
         &readiness,
         &cancel,

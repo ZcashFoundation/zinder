@@ -647,6 +647,7 @@ fn single_append_follow_config(target_height: BlockHeight) -> CanonicalFollowCon
         max_replacement_bytes: DEFAULT_MAX_REPLACEMENT_BYTES,
         node_failover: None,
         retained_history_check_interval: None,
+        source_tip_wake: None,
     }
 }
 

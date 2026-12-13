@@ -1671,6 +1671,7 @@ impl CanonicalHarness {
                 max_replacement_bytes: zinder_ingest::DEFAULT_MAX_REPLACEMENT_BYTES,
                 node_failover: None,
                 retained_history_check_interval: None,
+                source_tip_wake: None,
             },
             &readiness,
             &cancel,

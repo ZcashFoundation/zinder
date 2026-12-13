@@ -1471,6 +1471,7 @@ mod tests {
                 max_replacement_bytes: crate::DEFAULT_MAX_REPLACEMENT_BYTES,
                 node_failover: None,
                 retained_history_check_interval: None,
+                source_tip_wake: None,
             },
         }
     }
@@ -1656,6 +1657,7 @@ mod tests {
                 max_replacement_bytes: crate::DEFAULT_MAX_REPLACEMENT_BYTES,
                 node_failover: None,
                 retained_history_check_interval: None,
+                source_tip_wake: None,
             },
         };
         let plan = resolve_build_plan(
@@ -1738,6 +1740,7 @@ mod tests {
                     max_replacement_bytes: crate::DEFAULT_MAX_REPLACEMENT_BYTES,
                     node_failover: None,
                     retained_history_check_interval: None,
+                    source_tip_wake: None,
                 },
             };
             let readiness =
@@ -1818,6 +1821,7 @@ mod tests {
                 max_replacement_bytes: crate::DEFAULT_MAX_REPLACEMENT_BYTES,
                 node_failover: None,
                 retained_history_check_interval: None,
+                source_tip_wake: None,
             },
         };
         let readiness =
@@ -1876,6 +1880,7 @@ mod tests {
                 max_replacement_bytes: crate::DEFAULT_MAX_REPLACEMENT_BYTES,
                 node_failover: None,
                 retained_history_check_interval: None,
+                source_tip_wake: None,
             },
         };
         let readiness =

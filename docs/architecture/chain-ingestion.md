@@ -120,7 +120,15 @@ restarts unfinished builds. See [Initial sync](../runbooks/initial-sync.md#resta
 ## Continuous following
 
 The follower polls the node's tip every `ingest.follow.poll_interval_ms`
-(1,000 ms by default):
+(1,000 ms by default). When the primary node's `node.indexer_grpc_addr` is
+set, ingest also subscribes to that node's `ChainTipChange` stream, and each
+notification ends the wait at once, so a new block is observed as soon as the
+node accepts it. The notification only starts the observation: the follower
+reads the tip and the block from the node as on a poll. While the stream is
+down, ingest subscribes again with a backoff from 1 to 30 seconds, and the
+poll alone finds new tips. With [node fallbacks](#node-endpoint-failover) the stream
+follows the primary node, so a follower switched to a fallback relies on the
+poll. On each observation:
 
 - When the next block connects to the store's tip, ingest appends it.
 - When the node's chain differs within the reorg window, ingest replaces the
