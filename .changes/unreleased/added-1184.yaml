@@ -1,0 +1,7 @@
+kind: added
+body: The wallet projector records the wall time of each step of continuous following, converging on the writer, reading the event page, planning, and applying a transition, in `zinder_projector_following_stage_duration_seconds{stage}`.
+time: 2026-12-13T08:23:39Z
+custom:
+    Bump: minor
+    PR: "1184"
+    Upgrade: compatible
