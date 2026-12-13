@@ -20,8 +20,11 @@ use tonic::{Code, Request, Response, Status};
 use tonic_types::StatusExt as _;
 use zinder_core::{
     BlockHeight, BlockId,
-    explorer_reasons::{MEMPOOL_EVENT_COUNTS_NOT_INDEXED, WALLET_QUERY_CAPABILITY_NOT_SUPPORTED},
-    wire::{encode_height_key_ascending, encode_rpc_block_hash_hex},
+    explorer_reasons::{
+        MEMPOOL_EVENT_COUNTS_NOT_INDEXED, VALUE_POOLS_AT_ANOTHER_TIP,
+        WALLET_QUERY_CAPABILITY_NOT_SUPPORTED,
+    },
+    wire::{decode_rpc_block_hash_hex, encode_height_key_ascending, encode_rpc_block_hash_hex},
 };
 use zinder_materialized_views::MaterializedViewRead;
 use zinder_materialized_views::{
@@ -109,7 +112,7 @@ pub(crate) async fn query_overview_snapshot(
     let mempool_events =
         read_mempool_event_counts(materialized_view_store, limits.mempool_window_seconds)?;
     let mempool = aggregate_mempool_summary(wallet_client).await?;
-    let available_value_pools = read_value_pools(wallet_client).await?;
+    let value_pools = read_value_pools(wallet_client, epoch_tip).await?;
     let mut freshness = fenced_view_freshness(
         materialized_view_store,
         EXPLORER_OVERVIEW_SNAPSHOT_V1,
@@ -131,15 +134,24 @@ pub(crate) async fn query_overview_snapshot(
             human_reason: MEMPOOL_EVENT_COUNTS_NOT_INDEXED.to_owned(),
         });
     }
-    let value_pools = if let Some(value_pools) = available_value_pools {
-        value_pools
-    } else {
-        freshness
-            .unavailable
-            .push(build_wallet_capability_unavailable_field(
-                OVERVIEW_VALUE_POOLS_FIELD_PATH,
-            ));
-        Vec::new()
+    let value_pools = match value_pools {
+        OverviewValuePools::AtSnapshotTip(value_pools) => value_pools,
+        OverviewValuePools::Unsupported => {
+            freshness
+                .unavailable
+                .push(build_wallet_capability_unavailable_field(
+                    OVERVIEW_VALUE_POOLS_FIELD_PATH,
+                ));
+            Vec::new()
+        }
+        OverviewValuePools::AtAnotherTip => {
+            freshness.unavailable.push(UnavailableField {
+                field_path: OVERVIEW_VALUE_POOLS_FIELD_PATH.to_owned(),
+                reason: UnavailableReason::UnavailableStale as i32,
+                human_reason: VALUE_POOLS_AT_ANOTHER_TIP.to_owned(),
+            });
+            Vec::new()
+        }
     };
     let freshness = attach_upstream_observation(upstream_observation_cache, freshness).await;
     Ok(Response::new(OverviewSnapshotResponse {
@@ -424,28 +436,59 @@ async fn aggregate_mempool_summary(
     }))
 }
 
+/// Value pools for the overview, which describes one tip.
+#[derive(Debug, PartialEq)]
+enum OverviewValuePools {
+    /// The node reported these pools at the snapshot's tip.
+    AtSnapshotTip(Vec<wallet::ChainValuePool>),
+    /// The wallet query does not serve value pools.
+    Unsupported,
+    /// The node reported its pools at another tip, such as when it is ahead
+    /// of the wallet reader or advanced after the snapshot was anchored.
+    AtAnotherTip,
+}
+
 async fn read_value_pools(
     wallet_client: &mut WalletQueryClient<AuthenticatedChannel>,
-) -> Result<Option<Vec<wallet::ChainValuePool>>, Status> {
-    // Value pools are optional in the Overview bundle. An absent capability
-    // is distinguished from an observed empty pool list by
-    // `ExplorerFreshness.unavailable`.
+    snapshot_tip: BlockId,
+) -> Result<OverviewValuePools, Status> {
     match within_wallet_query_deadline(
         "ChainValuePoolsAtTip",
         wallet_client.chain_value_pools_at_tip(Request::new(ChainValuePoolsAtTipRequest {})),
     )
     .await?
     {
-        Ok(response) => Ok(Some(response.into_inner().pools)),
+        Ok(response) => value_pools_at_snapshot_tip(response.into_inner(), snapshot_tip),
         Err(status)
             if is_endpoint_capability_unavailable(
                 &status,
                 WALLET_READ_CHAIN_VALUE_POOLS_AT_TIP_V1,
             ) =>
         {
-            Ok(None)
+            Ok(OverviewValuePools::Unsupported)
         }
         Err(status) => Err(status),
+    }
+}
+
+/// Keeps the pools only when the node reported them at `snapshot_tip`, by
+/// height and hash.
+fn value_pools_at_snapshot_tip(
+    response: wallet::ChainValuePoolsAtTipResponse,
+    snapshot_tip: BlockId,
+) -> Result<OverviewValuePools, Status> {
+    let source_tip = response.source_tip.as_ref().ok_or_else(|| {
+        ExplorerError::internal("ChainValuePoolsAtTipResponse.source_tip missing")
+    })?;
+    let source_hash = decode_rpc_block_hash_hex(&source_tip.hash).map_err(|error| {
+        ExplorerError::internal(format!(
+            "ChainValuePoolsAtTipResponse.source_tip hash is invalid: {error}"
+        ))
+    })?;
+    if BlockId::new(BlockHeight::new(source_tip.height), source_hash) == snapshot_tip {
+        Ok(OverviewValuePools::AtSnapshotTip(response.pools))
+    } else {
+        Ok(OverviewValuePools::AtAnotherTip)
     }
 }
 
@@ -845,5 +888,75 @@ mod tests {
             &status,
             WALLET_SNAPSHOT_MEMPOOL_V4
         ));
+    }
+
+    fn value_pools_reported_at(tip: BlockId) -> wallet::ChainValuePoolsAtTipResponse {
+        wallet::ChainValuePoolsAtTipResponse {
+            chain_view: None,
+            pools: vec![wallet::ChainValuePool {
+                id: "sapling".to_owned(),
+                monitored: true,
+                chain_value_zat: Some(42),
+            }],
+            source_tip: Some(wallet::BlockTip {
+                height: tip.height.value(),
+                hash: encode_rpc_block_hash_hex(tip.hash),
+            }),
+        }
+    }
+
+    #[test]
+    fn value_pools_at_the_snapshot_tip_are_served() -> Result<(), Status> {
+        let response = value_pools_reported_at(block(5, 0));
+        let pools = response.pools.clone();
+        assert_eq!(
+            value_pools_at_snapshot_tip(response, block(5, 0))?,
+            OverviewValuePools::AtSnapshotTip(pools)
+        );
+        Ok(())
+    }
+
+    /// A node ahead of the wallet reader reports pools the snapshot's tip
+    /// does not hold yet.
+    #[test]
+    fn value_pools_from_a_node_ahead_of_the_snapshot_are_withheld() -> Result<(), Status> {
+        assert_eq!(
+            value_pools_at_snapshot_tip(value_pools_reported_at(block(6, 0)), block(5, 0))?,
+            OverviewValuePools::AtAnotherTip
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn value_pools_without_a_source_tip_are_refused() {
+        let mut response = value_pools_reported_at(block(5, 0));
+        response.source_tip = None;
+        assert_eq!(
+            value_pools_at_snapshot_tip(response, block(5, 0)).map_err(|status| status.code()),
+            Err(Code::Internal)
+        );
+    }
+
+    #[test]
+    fn value_pools_with_an_invalid_source_tip_hash_are_refused() {
+        let mut response = value_pools_reported_at(block(5, 0));
+        if let Some(source_tip) = response.source_tip.as_mut() {
+            source_tip.hash = "not-a-hash".to_owned();
+        }
+        assert_eq!(
+            value_pools_at_snapshot_tip(response, block(5, 0)).map_err(|status| status.code()),
+            Err(Code::Internal)
+        );
+    }
+
+    /// A node on another branch at the same height reports another chain's
+    /// pools.
+    #[test]
+    fn value_pools_at_the_snapshot_height_on_another_branch_are_withheld() -> Result<(), Status> {
+        assert_eq!(
+            value_pools_at_snapshot_tip(value_pools_reported_at(block(5, 1)), block(5, 0))?,
+            OverviewValuePools::AtAnotherTip
+        );
+        Ok(())
     }
 }

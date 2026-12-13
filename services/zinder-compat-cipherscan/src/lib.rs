@@ -6444,13 +6444,13 @@ async fn pool_turnstile() -> Response {
 async fn migration_overview(
     State(adapter): State<CipherscanRestAdapter>,
 ) -> Result<Response, CipherscanRestError> {
-    let tip_height = adapter.fetch_tip_height().await?;
-    let analytics_state = adapter.fetch_migration_analytics().await?;
     let value_pool_summary = adapter
         .explorer_client()
         .value_pool_summary(ValuePoolSummaryRequest {})
         .await?
         .into_inner();
+    let (_, tip_height, _) = fetch_value_pool_stats_anchor(&adapter, &value_pool_summary).await?;
+    let analytics_state = adapter.fetch_migration_analytics().await?;
 
     Ok(json_response(
         StatusCode::OK,

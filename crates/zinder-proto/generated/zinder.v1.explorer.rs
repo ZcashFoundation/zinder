@@ -3385,7 +3385,11 @@ pub struct OverviewSnapshotResponse {
     /// shape change. When the wallet query structurally lacks
     /// `wallet.read.chain_value_pools_at_tip_v1`, this list is empty and
     /// `freshness.unavailable` contains the field path `value_pools`, which
-    /// distinguishes unavailable data from an observed empty list.
+    /// distinguishes unavailable data from an observed empty list. The pools
+    /// come from the writer's node, which can be ahead of the wallet reader:
+    /// when the node reports them at a tip whose height or hash differs from
+    /// the snapshot's, this list is empty and `freshness.unavailable` lists
+    /// `value_pools` with `UNAVAILABLE_STALE`.
     #[prost(message, repeated, tag = "6")]
     pub value_pools: ::prost::alloc::vec::Vec<super::wallet::ChainValuePool>,
     /// Top-K block summaries ending at the snapshot's tip, ordered by
@@ -3494,7 +3498,8 @@ pub enum UnavailableReason {
     UnavailableUpstreamNotSupported = 3,
     /// The derived index does not yet contain this entity.
     UnavailableNotIndexed = 4,
-    /// Derived index is too far behind canonical to answer this view.
+    /// Derived index is too far behind canonical to answer this view, or the
+    /// source reported the field at a different tip than the response's.
     UnavailableStale = 5,
     /// The transaction includes sections the parser cannot decode.
     UnavailableParserVersionUnsupported = 6,

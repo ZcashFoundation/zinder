@@ -26,7 +26,7 @@ When a page needs a reusable chain fact that the native APIs cannot supply, the 
 
 ## How failures reach Cipherscan
 
-`zinder-explorer` serves the canonical-backed explorer methods (`BlockProductionSeries`, `BlockProductionInTimeRange`, `BlockTransactions`, `CommitmentRootSearch`, `DisplacedBlockHistory`, and `DisplacedBlockDetail`), plus `intrinsic_value_balances` and `explorer.transaction.history_v2` once its canonical secondary and view coverage match the canonical tip ([Explorer plane](explorer-plane.md)). `PaidFeeDistribution`, `ValuePoolBalanceHistory`, and `MempoolEventCounts` are not advertised. Routes that call `ValuePoolSummary` without checking a capability first, such as `/api/supply`, `/api/supply/transparent-breakdown`, `/api/network/stats`, and `/api/migration/overview`, answer 502 `upstream_error` against `zinder-query`, because it does not serve chain value pools ([Explorer capabilities](../reference/capabilities.md#explorer-capabilities)). When a route's required capability is unadvertised or the canonical/view coverage is not ready yet, it responds in one of three ways:
+`zinder-explorer` serves the canonical-backed explorer methods (`BlockProductionSeries`, `BlockProductionInTimeRange`, `BlockTransactions`, `CommitmentRootSearch`, `DisplacedBlockHistory`, and `DisplacedBlockDetail`), plus `intrinsic_value_balances` and `explorer.transaction.history_v2` once its canonical secondary and view coverage match the canonical tip ([Explorer plane](explorer-plane.md)). `PaidFeeDistribution`, `ValuePoolBalanceHistory`, and `MempoolEventCounts` are not advertised. Routes that call `ValuePoolSummary` without checking a capability first, such as `/api/supply`, `/api/supply/transparent-breakdown`, `/api/network/stats`, and `/api/migration/overview`, answer 502 `upstream_error` when the wallet query does not serve chain value pools, which happens when the writer's node does not report them ([Explorer capabilities](../reference/capabilities.md#explorer-capabilities)). When a route's required capability is unadvertised or the canonical/view coverage is not ready yet, it responds in one of three ways:
 
 - If the adapter calls the method directly, a native `FAILED_PRECONDITION` becomes HTTP 502 with code `upstream_error`. The one exception is a pending transaction whose format this Zinder build cannot decode, described under [Pending transactions](#pending-transactions).
 - If the adapter checks the capability first, it returns HTTP 503 with code `upstream_field_unavailable`.
@@ -44,8 +44,8 @@ A route whose data belongs to a sidecar answers with `degraded: true` and an `un
 
 When the canonical writer holds below the first block of a network upgrade this release cannot decode ([Chain ingestion](chain-ingestion.md#blocks-this-release-cannot-decode)), the adapter reports `upgrade_not_decodable` ([Readiness](../reference/readiness.md#cipherscan-adapter)). A route whose answer depends on the chain tip returns HTTP 503 with code `upgrade_not_decodable` instead of `upstream_unavailable`:
 
-- Routes that report the visible tip: `/api/info`, `/api/blockchain-info`, `/api/blocks`, `/api/blocks/list`, `/api/network/blocks/recent`, `/api/network/halving`, `/api/network/mining-metrics`, `/api/mining/rewards`, `/api/network/fees`, `/api/network/protocol-stats`, `/api/circulating-supply`, `/api/crosslink/fork-monitor`, `/api/migration/overview`, and `/api/analytics/usage-clock`.
-- Routes that report value pools at the tip: `/api/supply`, `/api/supply/transparent-breakdown`, `/api/network/stats`, `/api/network/emission`, `/api/pools/overview`, and `/api/privacy-stats`.
+- Routes that report the visible tip: `/api/info`, `/api/blockchain-info`, `/api/blocks`, `/api/blocks/list`, `/api/network/blocks/recent`, `/api/network/halving`, `/api/network/mining-metrics`, `/api/mining/rewards`, `/api/network/fees`, `/api/network/protocol-stats`, `/api/circulating-supply`, `/api/crosslink/fork-monitor`, and `/api/analytics/usage-clock`.
+- Routes that report value pools at the tip: `/api/supply`, `/api/supply/transparent-breakdown`, `/api/network/stats`, `/api/network/emission`, `/api/pools/overview`, `/api/privacy-stats`, and `/api/migration/overview`.
 - The mempool: `/api/mempool`, and `/api/mempool/tx/{id}` for a transaction the served chain does not hold.
 - The transaction routes, `/api/tx/{id}` and its verbose, raw, and linkability variants, and `/api/scan/orchard`, for a transaction the served chain does not hold. A mined transaction keeps serving.
 
@@ -70,10 +70,10 @@ Status is what each route family does against the current Explorer runtime when 
 | Root WebSocket | Works (`mempool_tx`, `mempool_removed`, `new_block`, and `privacy_stats` frames). See [Realtime WebSocket](#realtime-websocket) | `WalletQuery.ChainEvents`, `WalletQuery.MempoolEvents`, `BlockProductionSeries` |
 | `/api/address/:address`, `/api/rich-list` | Works | `TransparentAddressActivity`, `TransparentAddressRanking` |
 | `/api/labels`, `/api/label/:address` | Unavailable: needs a label sidecar | None |
-| `/api/supply`, `/api/supply/transparent-breakdown` | Requires a wallet endpoint that serves chain value pools. Against `zinder-query` alone it answers 502 `upstream_error` | `ValuePoolSummary`, `TransparentAddressRanking` |
+| `/api/supply`, `/api/supply/transparent-breakdown` | Works when the wallet query serves chain value pools; otherwise 502 `upstream_error` | `ValuePoolSummary`, `TransparentAddressRanking` |
 | `/api/circulating-supply`, `/api/network/halving` | Works | Visible tip height and local consensus rules |
 | `/api/network/emission`, `/api/pools/overview`, `/api/network/pool-history` | 503 while the Explorer omits `explorer.value_pool.balance_history_v1` | `ValuePoolSummary`, `ValuePoolBalanceHistory` |
-| `/api/network/stats` | Needs chain value pools: 502 `upstream_error` against `zinder-query` | `ValuePoolSummary`, `BlockProductionSeries` |
+| `/api/network/stats` | Works when the wallet query serves chain value pools; otherwise 502 `upstream_error` | `ValuePoolSummary`, `BlockProductionSeries` |
 | `/api/network/fees` | Works. The fee tiers use the [marginal fee](explorer-plane.md#fees) for the block after the summarized range | `FeeSummary` |
 | `/api/network/fee-distribution` | Degraded to conventional fees, because `PaidFeeDistribution` is never advertised | `ConventionalFeeDistribution` |
 | `/api/shielded/list`, `/api/pools/flows` | Works | `ValuePoolFlowHistory`, `ValuePoolFlowSummary` |
@@ -82,7 +82,7 @@ Status is what each route family does against the current Explorer runtime when 
 | `/api/mining/pool-ranking`, `/api/mining/hashrate-share`, `/api/mining/miner-behavior`, `/api/mining/zodl-leaderboard` | Degraded: needs a sidecar | None |
 | `/api/network/protocol-stats`, `/api/stats/shielded-count`, `/api/stats/shielded-daily`, `/api/analytics/usage-clock`, `/api/analytics/anonymity-set`, `/api/analytics/shielding-distribution` | Works once the underlying views have coverage | `TransactionComponentSummary`, `BlockActivityDistribution`, `WalletQuery.NetworkUpgradeActivations`, value-pool methods |
 | `/api/blend-check`, `/api/blend-check/split`, `/api/privacy/common-amounts`, `/api/tx/:txid/linkability` | Works once coverage is complete. Results are heuristics, not identity or safety claims | Value-pool flow summaries, `TransactionDetail` |
-| `/api/privacy-stats` | Needs chain value pools, then works once the underlying views have coverage: 502 `upstream_error` against `zinder-query` | `ValuePoolSummary`, `ValuePoolBalanceHistory`, `TransactionComponentSummary` |
+| `/api/privacy-stats` | Works when the wallet query serves chain value pools and the underlying views have coverage; without chain value pools, 502 `upstream_error` | `ValuePoolSummary`, `ValuePoolBalanceHistory`, `TransactionComponentSummary` |
 | Other `/api/privacy/*` routes: risks, linkage edges, batch risks, clusters, graph, patterns, and `/api/privacy/recommended-swap-amounts` | Degraded: needs a sidecar | None |
 | `/api/privacy/shield/:txid/batch` | 404 with `degraded: true`: batch-pattern detection needs a sidecar | None |
 | `/api/pools/turnstile` | 503 "rebuilding" response, as Cipherscan returns | None |
@@ -95,7 +95,7 @@ Status is what each route family does against the current Explorer runtime when 
 | `/api/crosslink/fork-monitor`, `/api/crosslink/fork-monitor/check` (POST) | Degraded: canonical hashes only, with no external comparison | `WalletQuery.BlockIdBySelector` |
 | `/api/crosslink/divergence-history`, `/api/crosslink/bootstrap-info`, `/api/uncles/nodes`, `/api/network/peers`, `/api/network/nodes*`, `/api/network/node-history` | Degraded: needs crawler, fork-monitor, or Crosslink data | None |
 | `/api/uncle/report` (POST), `/api/crosslink/fork-monitor/report` (POST), `/api/crosslink/fork-monitor/report/:node` (DELETE), `/api/crosslink`, other `/api/crosslink/*`, `/api/finalizers*`, `/api/finalizer/:pubkey*` | Unavailable: needs a registry, fork-monitor, or Crosslink consensus sidecar | None |
-| `/api/migration/overview` | Needs chain value pools: 502 `upstream_error` against `zinder-query` | `ValuePoolSummary`, `TransactionHistory` |
+| `/api/migration/overview` | Works when the wallet query serves chain value pools; otherwise 502 `upstream_error` | `ValuePoolSummary`, `TransactionHistory` |
 | `/api/migration/cohorts`, `/api/migration/denominations` | Works once transaction history covers the canonical tip with intrinsic value balances | `TransactionHistory` |
 | `/api/lightwalletd/scan` | 404: not implemented. Compact-block scans belong to `zinder-compat-lightwalletd` | None |
 | `/api/network/chain-size-history` | Degraded: needs operational telemetry | None |
@@ -159,7 +159,7 @@ Both routes return HTTP 501 for an [opaque mempool entry](wallet-data-plane.md#o
 The root WebSocket is live only. A new connection receives frames from the moment it connects and gets no replay of earlier blocks or mempool events.
 
 - `new_block` follows each committed range. After a reorg, the adapter sends `new_block` for the replacement range only and sends no frame that removes the displaced blocks.
-- `privacy_stats` follows each committed range when the privacy statistics route can answer. Against `zinder-query` alone it is skipped.
+- `privacy_stats` follows each committed range when the privacy statistics route can answer, and is skipped otherwise.
 - `mempool_tx` and `mempool_removed` follow the wallet mempool event stream. A removal frame carries the reason, `mined` or `invalidated`. An [opaque mempool entry](wallet-data-plane.md#opaque-mempool-entries) sends no `mempool_tx` frame, but its removal still sends `mempool_removed`.
 
 The adapter closes a connection with code 1013 when the client takes more than 5 seconds to accept a frame or falls behind the event buffer, and when the adapter loses its event source. It closes with code 1001 when the adapter shuts down. When the client closes first, the adapter echoes the client's close code and reason before it ends the connection.

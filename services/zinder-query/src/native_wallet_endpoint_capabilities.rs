@@ -173,6 +173,9 @@ impl NativeWalletEndpointCapabilities {
                     && ingest_control.supports(capabilities::INGEST_CONTROL_MEMPOOL_SNAPSHOT_V4))
                 || (capability == capabilities::WALLET_EVENTS_MEMPOOL_V3
                     && ingest_control.supports(capabilities::INGEST_CONTROL_MEMPOOL_EVENTS_V3))
+                || (capability == capabilities::WALLET_READ_CHAIN_VALUE_POOLS_AT_TIP_V1
+                    && ingest_control
+                        .supports(capabilities::INGEST_CONTROL_CHAIN_VALUE_POOLS_AT_TIP_V1))
         })
     }
 

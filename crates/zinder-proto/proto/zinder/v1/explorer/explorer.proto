@@ -82,7 +82,8 @@ enum UnavailableReason {
   // The derived index does not yet contain this entity.
   UNAVAILABLE_NOT_INDEXED = 4;
 
-  // Derived index is too far behind canonical to answer this view.
+  // Derived index is too far behind canonical to answer this view, or the
+  // source reported the field at a different tip than the response's.
   UNAVAILABLE_STALE = 5;
 
   // The transaction includes sections the parser cannot decode.
@@ -3090,7 +3091,11 @@ message OverviewSnapshotResponse {
   // shape change. When the wallet query structurally lacks
   // `wallet.read.chain_value_pools_at_tip_v1`, this list is empty and
   // `freshness.unavailable` contains the field path `value_pools`, which
-  // distinguishes unavailable data from an observed empty list.
+  // distinguishes unavailable data from an observed empty list. The pools
+  // come from the writer's node, which can be ahead of the wallet reader:
+  // when the node reports them at a tip whose height or hash differs from
+  // the snapshot's, this list is empty and `freshness.unavailable` lists
+  // `value_pools` with `UNAVAILABLE_STALE`.
   repeated zinder.v1.wallet.ChainValuePool value_pools = 6;
 
   // Top-K block summaries ending at the snapshot's tip, ordered by

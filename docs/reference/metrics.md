@@ -509,7 +509,7 @@ success and otherwise the error's snake-case name, such as
 `chain_epoch_pin_unavailable`. A storage failure is `canonical_store` or
 `wallet_store`, after the store that failed. A streaming read records once, when the stream
 is established. The native gRPC adapter also records `chain_events` and the
-mempool proxies, with the gRPC code name as `error_class`.
+mempool and `chain_value_pools_at_tip` proxies, with the gRPC code name as `error_class`.
 
 ### Forwarded reads
 

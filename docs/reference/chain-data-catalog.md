@@ -32,8 +32,8 @@ The "Stored in" column names where the data lives. `zinder-ingest` writes the ca
 | Transaction history and recent transactions | Materialized views | `ExplorerQuery.TransactionHistory`, `RecentTransactions`, `TransactionComponentSummary` | |
 | Fees | Materialized views | `ExplorerQuery.FeeSummary`, `ConventionalFeeDistribution` | ZIP-317 conventional fees; `PaidFeeDistribution` is not advertised |
 | Value-pool balances and flows | Materialized views | `ExplorerQuery.ValuePoolFlowHistory`, `ValuePoolFlowEventsInRange`, `ValuePoolFlowSummary`, `ValuePoolFlowAmountThresholdSummary`, `ValuePoolFlowRoundedAmountSummary`, and `ValuePoolBalanceHistory` | `ValuePoolBalanceHistory` is not advertised |
-| Value-pool totals at the node's tip | Not stored | None | `WalletQuery.ChainValuePoolsAtTip` is not advertised. `ExplorerQuery.ValuePoolSummary` reads it, so both fail with `ENDPOINT_CAPABILITY_UNAVAILABLE` |
-| Dashboard overview | Materialized views, canonical, and ingest's mempool view | `ExplorerQuery.OverviewSnapshot` | One response anchored on one tip. Its value pools are absent; see the value-pool totals row |
+| Value-pool totals at the node's tip | Not stored; read from the writer's node on each request | `WalletQuery.ChainValuePoolsAtTip`, `ExplorerQuery.ValuePoolSummary` | Advertised when the writer's node reports value pools ([Capabilities](capabilities.md#wallet-capabilities)) |
+| Dashboard overview | Materialized views, canonical, and ingest's mempool view | `ExplorerQuery.OverviewSnapshot` | One response anchored on one tip. Its value pools follow the value-pool totals row |
 | Orchard-to-Ironwood migration | Materialized views | `ExplorerQuery.MigrationOverview`, `MigrationCohorts`, `MigrationDenominations` | |
 | Broadcast outcomes | Not stored | `WalletQuery.BroadcastTransaction`; lightwalletd `SendTransaction` | Forwarded to the node |
 

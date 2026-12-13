@@ -69,6 +69,13 @@ pub const WALLET_QUERY_CAPABILITY_NOT_SUPPORTED: &str =
 /// reader are one block apart at the tip.
 pub const TRANSPARENT_OUTPUT_SPEND_STATUS_NOT_INDEXED: &str = "Transparent output spend status is unknown because the spend index does not cover this chain epoch.";
 
+/// Value pools the node reported at a tip other than the response's.
+///
+/// Used with `UnavailableReason::UNAVAILABLE_STALE` when the writer's node
+/// is ahead of the wallet reader, or advanced after the response was
+/// anchored, so its pools do not describe the response's tip.
+pub const VALUE_POOLS_AT_ANOTHER_TIP: &str = "Value pools are unavailable because the node reported them at a different tip than this response.";
+
 /// No mempool event counts were recorded for the requested window.
 pub const MEMPOOL_EVENT_COUNTS_NOT_INDEXED: &str =
     "Mempool event counts are unavailable because this window has no indexed event counts.";

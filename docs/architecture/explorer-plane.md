@@ -51,7 +51,7 @@ Plan disk, build time, and memory for the Explorer. [Deploying Zinder](../runboo
 
 - The canonical store at `storage.path`, opened read-only as a RocksDB secondary under `<storage.secondary_path>/canonical` and caught up continuously on `storage.secondary_catchup_interval` whenever the canonical primary is READY.
 - The view store at `<storage.path>/materialized-views`, opened as a RocksDB secondary under `<storage.secondary_path>/materialized-views` and caught up on the same cadence.
-- `WalletQuery` on `zinder-query`, for transaction status, tips, the mempool, and the network-upgrade table. Each wallet read is pinned to one chain epoch, the consistent chain snapshot the wallet reader serves ([Wallet data plane](wallet-data-plane.md)).
+- `WalletQuery` on `zinder-query`, for transaction status, tips, the mempool, chain value pools, and the network-upgrade table. Each wallet read is pinned to one chain epoch, the consistent chain snapshot the wallet reader serves ([Wallet data plane](wallet-data-plane.md)).
 - Optionally, the node in `[node]`, polled in the background for the upstream tip. It never supplies a chain fact.
 
 The Explorer opens its canonical secondary at startup and never waits for view work to serve: its refresh task attaches the view store once the materializer has recorded the store's manifest, and retries every five seconds while it cannot admit one. Views built after the Explorer started therefore attach without a restart. The canonical secondary is opened only at startup, so an Explorer started while the canonical primary is still constructing must be restarted after the primary reaches `READY` to advertise canonical-backed capabilities. A view store whose recorded views differ from the bundled set is refused with `materialized_view_store_refused`, and the Explorer keeps serving its canonical methods until rebuilt views appear. Rebuild the views on a fresh path as [Add the Explorer](../runbooks/deploying-on-a-vm.md#add-the-explorer) describes. A store attaches once per process: replacing an attached store needs a restart, which the rebuild procedure includes.
@@ -80,14 +80,14 @@ In the table, "canonical" means the canonical secondary store, "views" means the
 | `ConventionalFeeDistribution` | Exact conventional-fee frequencies by UTC day over a time range | Views and wallet, with coverage |
 | `PaidFeeDistribution` | Per-UTC-day miner-collected fee frequencies | Unadvertised (`DEPENDENCY_NOT_CONFIGURED`). The materializer builds the `paid_fee_distribution` view, but the Explorer does not serve it; Cipherscan falls back to `ConventionalFeeDistribution` |
 | `TransactionComponentSummary` | Transparent, Sapling, Orchard, Ironwood, and Sprout component totals by UTC day | Views and wallet, with coverage |
-| `ValuePoolSummary` | The pool totals the node reports in `getblockchaininfo`, bound to one tip | Wallet. Unadvertised with `zinder-query`; see [Methods that return no data](#methods-that-return-no-data) |
+| `ValuePoolSummary` | The pool totals the node reports in `getblockchaininfo`, bound to one tip | Wallet, when it serves chain value pools; see [Methods that return no data](#methods-that-return-no-data) |
 | `ValuePoolFlowHistory`, `ValuePoolFlowEventsInRange`, `ValuePoolFlowSummary`, `ValuePoolFlowAmountThresholdSummary`, `ValuePoolFlowRoundedAmountSummary` | Per-transaction value moving into or out of the shielded pools, and aggregates by time, amount threshold, or rounded amount | Views and wallet. Summaries fail above 500,000 scanned events |
 | `ValuePoolBalanceHistory` | Pool balances at UTC-day boundaries | Views and wallet. Unadvertised; see [Methods that return no data](#methods-that-return-no-data) |
 | `NetworkUpgradeStatus` | The network-upgrade table ingest admitted, with the current tip and active upgrade | Wallet |
 | `ChainReorgHistory` | Observed reorgs from the reorg-incident view | Views. Up to 1,024 events per request |
 | `DisplacedBlockHistory`, `DisplacedBlockDetail` | Archived non-canonical blocks displaced by reorgs and their current canonical counterparts | Canonical. History pages up to 4,096 blocks |
 | `MigrationOverview`, `MigrationCohorts`, `MigrationDenominations` | Orchard-to-Ironwood migration totals, cohorts by shared anchor, and amount bins | Views and wallet. Cohort and denomination ranges up to 4,096 blocks |
-| `OverviewSnapshot` | One dashboard bundle: tip time, mempool, fee summary, recent blocks, and recent transactions, anchored on one tip. Value pools are absent with `zinder-query` | Views and wallet |
+| `OverviewSnapshot` | One dashboard bundle: tip time, mempool, fee summary, recent blocks, and recent transactions, anchored on one tip. Value pools are absent when the wallet does not serve them or the node reports them at another tip | Views and wallet |
 
 ## Transaction detail
 
@@ -261,6 +261,6 @@ The Explorer serves `/healthz`, `/readyz`, and `/metrics` on its ops listener, `
 | `MempoolEventCounts` | No runtime indexes mempool event counts. A direct call for a window with no indexed counts fails with `NOT_FOUND` and `ARTIFACT_UNAVAILABLE`. |
 | `OverviewSnapshot.mempool_events` | Absent for a window with no indexed counts. `freshness.unavailable` lists `mempool_events` with `UNAVAILABLE_NOT_INDEXED`. |
 | `ValuePoolBalanceHistory` | No runtime writes balance history. A direct call returns no points and reports incomplete coverage. |
-| `ValuePoolSummary` | `zinder-query` does not serve `ChainValuePoolsAtTip`. A direct call fails with `FAILED_PRECONDITION` and `ENDPOINT_CAPABILITY_UNAVAILABLE`. |
-| `OverviewSnapshot.value_pools` | Always empty with `zinder-query`. `freshness.unavailable` lists `value_pools` with `UNAVAILABLE_UPSTREAM_NOT_SUPPORTED`. |
+| `ValuePoolSummary` | Unadvertised when the wallet query does not advertise `wallet.read.chain_value_pools_at_tip_v1`. A direct call then fails with `FAILED_PRECONDITION` and `ENDPOINT_CAPABILITY_UNAVAILABLE`. |
+| `OverviewSnapshot.value_pools` | Empty when the wallet query does not advertise `wallet.read.chain_value_pools_at_tip_v1`. `freshness.unavailable` then lists `value_pools` with `UNAVAILABLE_UPSTREAM_NOT_SUPPORTED`. Also empty when the writer's node reports its pools at a tip whose height or hash differs from the snapshot's, such as when the node is ahead of the wallet reader. `freshness.unavailable` then lists `value_pools` with `UNAVAILABLE_STALE`. |
 | Previous-output scripts on mined `TransactionDetail` inputs | Never returned. |

@@ -279,7 +279,7 @@ See the [native method availability](../reference/capabilities.md#wallet-capabil
 | `TransparentAddressTxIdsInRange` | One transparent address, post-quantum lookup string, or lock hash, inclusive height bounds, a page limit, and an optional cursor. The cursor can link resumed calls, and the request has no explicit epoch field. Use your own indexer or scan locally. |
 | `TransparentOutpointSpendStatus` | Exact transaction IDs and output indices, co-queried outpoints, and any epoch pin. Use your own indexer or track spends locally. |
 | `BroadcastTransaction` | Full serialized transaction and submission time, as with `SendTransaction`. Use your own node to avoid third-party origination disclosure. |
-| `ChainValuePoolsAtTip` | The release endpoint refuses this method as unavailable. The request carries no wallet-specific selector. |
+| `ChainValuePoolsAtTip` | General read with no wallet-specific selector. |
 
 [Oblivious HTTP (OHTTP)](https://www.rfc-editor.org/rfc/rfc9458.html#section-6)
 can separate client addressing at a relay from request contents at a gateway

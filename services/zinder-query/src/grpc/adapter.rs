@@ -359,7 +359,7 @@ impl<QueryApi: WalletQueryApi> WalletQueryGrpcAdapter<QueryApi> {
 }
 
 /// The writer's ingest-control client a composed query proxies live mempool
-/// reads through, when the composition includes one.
+/// and chain value-pool reads through, when the composition includes one.
 trait IngestControlClientAccess {
     fn ingest_control_client(&self) -> Option<AuthenticatedIngestControlClient>;
 }
@@ -923,12 +923,20 @@ where
 
     async fn chain_value_pools_at_tip(
         &self,
-        _request: Request<wallet::ChainValuePoolsAtTipRequest>,
+        request: Request<wallet::ChainValuePoolsAtTipRequest>,
     ) -> Result<Response<wallet::ChainValuePoolsAtTipResponse>, Status> {
         self.require_endpoint_capability(capabilities::WALLET_READ_CHAIN_VALUE_POOLS_AT_TIP_V1)?;
-        Err(query_status(QueryError::EndpointCapabilityUnavailable {
-            capability: capabilities::WALLET_READ_CHAIN_VALUE_POOLS_AT_TIP_V1,
-        }))
+        let started_at = Instant::now();
+        let outcome = async {
+            let mut client = self.ingest_control_client()?;
+            client
+                .chain_value_pools_at_tip(wallet_ingest_control_request(request.into_inner()))
+                .await
+                .map_err(typed_ingest_control_status)
+        }
+        .await;
+        record_proxy_outcome("chain_value_pools_at_tip", started_at, &outcome);
+        outcome
     }
 
     async fn transparent_address_unspent_outputs(

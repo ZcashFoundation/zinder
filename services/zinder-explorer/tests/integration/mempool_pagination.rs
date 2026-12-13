@@ -19,6 +19,7 @@ use tonic_types::StatusExt as _;
 use zebra_chain::{serialization::ZcashDeserialize as _, transaction::Transaction};
 use zinder_core::{
     BlockHeight, Network, NetworkUpgradeActivations,
+    explorer_reasons::VALUE_POOLS_AT_ANOTHER_TIP,
     wire::{
         encode_rpc_block_hash_hex, encode_rpc_transaction_id_hex, encode_zinder_native_chain_name,
     },
@@ -34,7 +35,8 @@ use zinder_proto::{
         explorer::{
             BlockSummariesInRangeRequest, BlockSummary, BlockSummaryRecord, MempoolActivityRequest,
             MempoolSnapshotRequest, MempoolSummaryRequest, OverviewSnapshotRequest,
-            RecentTransactionsRequest, explorer_query_client::ExplorerQueryClient,
+            OverviewSnapshotResponse, RecentTransactionsRequest, UnavailableReason,
+            explorer_query_client::ExplorerQueryClient,
         },
         ops::{ErrorReason, UpgradeNotDecodableDetail},
         wallet::{
@@ -45,6 +47,7 @@ use zinder_proto::{
             wallet_query_server::{WalletQuery, WalletQueryServer},
         },
     },
+    wire::OVERVIEW_VALUE_POOLS_FIELD_PATH,
 };
 use zinder_runtime::{
     ComposedReadiness, Readiness, ReadinessCause, ReadinessState, not_ready_status,
@@ -600,6 +603,9 @@ pub(super) struct ScriptedWalletQuery {
     /// The block the canonical writer behind this wallet plane cannot
     /// decode, so its tip answers refuse.
     holds_at: Option<UpgradeNotDecodableDetail>,
+    /// The tip `ChainValuePoolsAtTip` reports its pools at, when the
+    /// writer's node is not at `reported_tip`.
+    value_pools_tip: Option<wallet::BlockTip>,
 }
 
 impl ScriptedWalletQuery {
@@ -615,6 +621,7 @@ impl ScriptedWalletQuery {
             reported_tip: test_block_tip(),
             stalls_epoch_pins: false,
             holds_at: None,
+            value_pools_tip: None,
         }
     }
 
@@ -632,6 +639,7 @@ impl ScriptedWalletQuery {
             reported_tip: test_block_tip(),
             stalls_epoch_pins: false,
             holds_at: None,
+            value_pools_tip: None,
         }
     }
 
@@ -646,6 +654,7 @@ impl ScriptedWalletQuery {
             reported_tip: test_block_tip(),
             stalls_epoch_pins: false,
             holds_at: None,
+            value_pools_tip: None,
         }
     }
 
@@ -664,6 +673,7 @@ impl ScriptedWalletQuery {
             reported_tip: test_block_tip(),
             stalls_epoch_pins: false,
             holds_at: None,
+            value_pools_tip: None,
         }
     }
 
@@ -675,6 +685,7 @@ impl ScriptedWalletQuery {
             reported_tip: test_block_tip(),
             stalls_epoch_pins: false,
             holds_at: None,
+            value_pools_tip: None,
         }
     }
 
@@ -686,6 +697,7 @@ impl ScriptedWalletQuery {
             reported_tip: test_block_tip(),
             stalls_epoch_pins: false,
             holds_at: None,
+            value_pools_tip: None,
         }
     }
 
@@ -700,6 +712,13 @@ impl ScriptedWalletQuery {
     /// the fixture's block 1.
     pub(super) fn reporting_tip(mut self, tip: wallet::BlockTip) -> Self {
         self.reported_tip = tip;
+        self
+    }
+
+    /// Reports value pools at `tip`, as a writer's node ahead of this
+    /// wallet reader does.
+    fn reporting_value_pools_at(mut self, tip: wallet::BlockTip) -> Self {
+        self.value_pools_tip = Some(tip);
         self
     }
 
@@ -753,6 +772,7 @@ impl ScriptedWalletQuery {
             reported_tip: test_block_tip(),
             stalls_epoch_pins: false,
             holds_at: None,
+            value_pools_tip: None,
         }
     }
 
@@ -764,6 +784,7 @@ impl ScriptedWalletQuery {
             reported_tip: test_block_tip(),
             stalls_epoch_pins: false,
             holds_at: None,
+            value_pools_tip: None,
         }
     }
 }
@@ -1043,8 +1064,12 @@ impl WalletQuery for ScriptedWalletQuery {
         self.refuse_while_held()?;
         Ok(Response::new(ChainValuePoolsAtTipResponse {
             chain_view: Some(test_chain_view(1)),
-            pools: Vec::new(),
-            source_tip: Some(test_block_tip()),
+            pools: test_value_pools(),
+            source_tip: Some(
+                self.value_pools_tip
+                    .clone()
+                    .unwrap_or_else(|| self.reported_tip.clone()),
+            ),
         }))
     }
 
@@ -1823,6 +1848,76 @@ async fn a_replay_write_during_the_overview_wallet_await_refuses_the_overview() 
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn overview_serves_value_pools_the_node_reported_at_its_tip() -> Result<()> {
+    let chain_fixture = ChainFixture::new(Network::ZcashRegtest).extend_blocks(1);
+    let (tempdir, secondary) = open_seeded_materialized_view_store(&chain_fixture)?;
+    let wallet = overview_wallet()?;
+    let (mut client, guard) = spawn_explorer_over_views(wallet, tempdir, secondary).await?;
+
+    let overview = client
+        .overview_snapshot(OverviewSnapshotRequest::default())
+        .await;
+    guard.shutdown().await;
+    let overview = overview?.into_inner();
+
+    assert_eq!(overview.value_pools, test_value_pools());
+    assert_eq!(
+        value_pools_unavailable_reasons(&overview),
+        Vec::<(i32, &str)>::new()
+    );
+    Ok(())
+}
+
+/// The writer's node is a block ahead of this wallet reader, so its pools
+/// describe a tip the overview does not.
+#[tokio::test(flavor = "multi_thread")]
+async fn overview_withholds_value_pools_the_node_reported_at_a_later_tip() -> Result<()> {
+    let chain_fixture = ChainFixture::new(Network::ZcashRegtest).extend_blocks(1);
+    let (tempdir, secondary) = open_seeded_materialized_view_store(&chain_fixture)?;
+    let wallet = overview_wallet()?.reporting_value_pools_at(wallet::BlockTip {
+        height: 2,
+        hash: "22".repeat(32),
+    });
+    let (mut client, guard) = spawn_explorer_over_views(wallet, tempdir, secondary).await?;
+
+    let overview = client
+        .overview_snapshot(OverviewSnapshotRequest::default())
+        .await;
+    guard.shutdown().await;
+    let overview = overview?.into_inner();
+
+    assert_eq!(overview.value_pools, Vec::<wallet::ChainValuePool>::new());
+    assert_eq!(
+        value_pools_unavailable_reasons(&overview),
+        vec![(
+            UnavailableReason::UnavailableStale as i32,
+            VALUE_POOLS_AT_ANOTHER_TIP
+        )]
+    );
+    Ok(())
+}
+
+/// A wallet query with a one-entry mempool page at each of three pages.
+fn overview_wallet() -> Result<ScriptedWalletQuery> {
+    let activations = NetworkUpgradeActivations::empty(Network::ZcashRegtest);
+    Ok(ScriptedWalletQuery::three_page_snapshot(
+        build_wallet_entries(0, 1, 1_750_000_000_000, &activations)?,
+        build_wallet_entries(1, 1, 1_750_000_100_000, &activations)?,
+        build_wallet_entries(2, 1, 1_750_000_200_000, &activations)?,
+    ))
+}
+
+fn value_pools_unavailable_reasons(overview: &OverviewSnapshotResponse) -> Vec<(i32, &str)> {
+    overview
+        .freshness
+        .iter()
+        .flat_map(|freshness| &freshness.unavailable)
+        .filter(|field| field.field_path == OVERVIEW_VALUE_POOLS_FIELD_PATH)
+        .map(|field| (field.reason, field.human_reason.as_str()))
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_replay_write_during_the_recent_transactions_tip_call_refuses_the_page() -> Result<()> {
     let chain_fixture = ChainFixture::new(Network::ZcashRegtest).extend_blocks(1);
     let (tempdir, secondary) = open_seeded_materialized_view_store(&chain_fixture)?;
@@ -2369,6 +2464,14 @@ fn test_chain_view(epoch_id: u64) -> wallet::ChainView {
         }),
         ..Default::default()
     }
+}
+
+fn test_value_pools() -> Vec<wallet::ChainValuePool> {
+    vec![wallet::ChainValuePool {
+        id: "orchard".to_owned(),
+        monitored: true,
+        chain_value_zat: Some(1_250_000),
+    }]
 }
 
 fn test_block_tip() -> wallet::BlockTip {

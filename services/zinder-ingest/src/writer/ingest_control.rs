@@ -624,7 +624,9 @@ fn chain_value_pools_response(
 )]
 fn status_from_source_error(error: &SourceError) -> Status {
     match error {
-        SourceError::NodeUnavailable { reason } => Status::unavailable(reason.clone()),
+        SourceError::NodeUnavailable { reason } => {
+            status_for_reason(ops::ErrorReason::NodeUnavailable, reason.clone())
+        }
         SourceError::NodeRateLimited { .. } => RetryPushback::Backoff.apply(status_for_reason(
             ops::ErrorReason::NodeRateLimited,
             error.to_string(),
@@ -1410,6 +1412,41 @@ mod tests {
             .to_str()?
             .parse::<i32>()?;
         assert!((500..=1500).contains(&delay_ms));
+        fixture.shutdown().await
+    }
+
+    /// An unavailable node reaches the client as `UNAVAILABLE` with
+    /// `NODE_UNAVAILABLE`, so a query forwarding the read does not blame
+    /// ingest control.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn unavailable_node_value_pool_read_carries_its_reason()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let fixture = shared_control_fixture().await?;
+        let source = MockNodeSource::empty()
+            .with_storage_mode(zinder_source::NodeStorageMode::Archive)
+            .with_capabilities(NodeCapabilities::new([NodeCapability::ChainValuePools])?);
+        source.set_fault(Some(MockNodeFault::unavailable("node is restarting")));
+        let adapter = CanonicalIngestControlGrpcAdapter::new(
+            zinder_core::Network::ZcashTestnet,
+            fixture.canonical.clone(),
+            fixture.mempool.clone(),
+            Arc::new(source),
+            ComposedReadiness::new(Readiness::default(), &[]),
+        );
+
+        let status = IngestControl::chain_value_pools_at_tip(
+            &adapter,
+            Request::new(zinder_proto::v1::wallet::ChainValuePoolsAtTipRequest {}),
+        )
+        .await
+        .err()
+        .ok_or("an unavailable node must fail the value-pool read")?;
+
+        assert_eq!(status.code(), Code::Unavailable);
+        let error_info = tonic_types::StatusExt::get_details_error_info(&status)
+            .ok_or("the refusal omitted ErrorInfo")?;
+        assert_eq!(error_info.domain, zinder_proto::ZINDER_ERROR_DOMAIN);
+        assert_eq!(error_info.reason, "NODE_UNAVAILABLE");
         fixture.shutdown().await
     }
 
