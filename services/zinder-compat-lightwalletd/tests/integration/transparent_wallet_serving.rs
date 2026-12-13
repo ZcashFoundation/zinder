@@ -26,7 +26,8 @@ use zebra_chain::{
     parameters::NetworkKind as ZebraNetworkKind, transparent::Address as ZebraTransparentAddress,
 };
 use zinder_compat_lightwalletd::{
-    LightwalletdAdmissionError, LightwalletdGrpcAdapter, LightwalletdResponseLimits,
+    DEFAULT_MAX_LIGHTWALLETD_ADDRESS_UTXOS, LightwalletdAdmissionError, LightwalletdGrpcAdapter,
+    LightwalletdResponseLimits,
 };
 use zinder_core::{
     BlockBlobArtifact, BlockHeaderArtifact, BlockHeight, BlockHeightRange, CompactBlockArtifact,
@@ -1263,8 +1264,16 @@ async fn wallet_utxo_pages_continue_past_the_response_row_limit() -> eyre::Resul
 #[tokio::test]
 async fn wallet_stream_with_zero_limit_returns_every_output_above_unary_limits() -> eyre::Result<()>
 {
-    const HEIGHTS: u32 = 200;
+    // A unary reply holds at most `DEFAULT_MAX_LIGHTWALLETD_ADDRESS_UTXOS`
+    // entries and 16 MiB of encoded entries (the crate-private
+    // `ADDRESS_UTXO_RESPONSE_MAX_BYTES`). Each entry here encodes to about
+    // 105 bytes, so 165,000 outputs cross both limits with about 3% to spare.
+    const UNARY_REPLY_MAX_BYTES: usize = 16 * 1024 * 1024;
+    const HEIGHTS: u32 = 165;
     const OUTPUTS_PER_HEIGHT: u32 = 1_000;
+    const {
+        assert!(HEIGHTS * OUTPUTS_PER_HEIGHT > DEFAULT_MAX_LIGHTWALLETD_ADDRESS_UTXOS.get());
+    }
     let (chain, address) = utxos_at_each_height(HEIGHTS, OUTPUTS_PER_HEIGHT)?;
     let mut fixture =
         WalletServingStoreFixture::from_chain(&chain, &sample_regtest_upgrade_activations())?;
@@ -1295,7 +1304,10 @@ async fn wallet_stream_with_zero_limit_returns_every_output_above_unary_limits()
             }
         }
         assert!(outputs.message().await?.is_none());
-        assert!(encoded_bytes > 16 * 1024 * 1024, "{encoded_bytes} bytes");
+        assert!(
+            encoded_bytes > UNARY_REPLY_MAX_BYTES,
+            "{encoded_bytes} bytes"
+        );
 
         let refusal = client
             .get_address_utxos(request)
