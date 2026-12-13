@@ -40,7 +40,7 @@ use super::{
     Network, TEST_REORG_WINDOW, serve_wallet_slot_with_traffic_readiness, spawn_explorer_server,
 };
 
-use crate::integration::nu8_store::build_nu8_canonical;
+use zinder_testkit::nu8_serving_store::build_nu8_canonical;
 
 mod address_reads;
 mod view_reads;

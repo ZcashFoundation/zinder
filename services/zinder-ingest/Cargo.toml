@@ -68,6 +68,6 @@ zcash_transparent.workspace = true
 zebra-chain.workspace = true
 zinder-client.workspace = true
 zinder-query.workspace = true
-zinder-testkit.workspace = true
+zinder-testkit = { workspace = true, features = ["construction-fixture"] }
 zinder-wallet-projection.workspace = true
 zinder-wallet-rocksdb.workspace = true

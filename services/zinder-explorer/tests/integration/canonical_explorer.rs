@@ -77,7 +77,7 @@ use zinder_testkit::{
 };
 
 mod ahead_views;
-use super::nu8_store::build_tailer;
+use zinder_testkit::nu8_serving_store::build_tailer;
 
 mod nu8_chain;
 mod retained_epoch;

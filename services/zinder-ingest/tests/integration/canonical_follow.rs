@@ -54,7 +54,7 @@ use zinder_testkit::{
     frontier_of_size, recompute_block_merkle_root, sample_regtest_upgrade_activations,
 };
 
-use crate::common::construction_fixture::{
+use zinder_testkit::construction_fixture::{
     chained_source_block, pool_commitments, shielded_transactions,
 };
 
