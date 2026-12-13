@@ -333,6 +333,105 @@ jobs:
         if: failure()
         run: docker logs ${{ matrix.container }} 2>&1 | tail -n 100 || true
 
+  # Neither certified node runs an NU8 chain, so this job runs the Zebra
+  # release candidate that speaks the draft NU8 encoding the decoder pin reads.
+  # It loads the NU8 chain fixture, runs every outcome of
+  # scripts/verify-nu8-regtest.sh against the Zinder built from this commit,
+  # and then the live NU8 ingest tests on the chain the verifier leaves behind.
+  # It runs whenever the regtest legs above run: the verifier drives ingest,
+  # storage, and every serving surface, so any Rust change can break it.
+  nu8-regtest:
+    name: live regtest (zebra, NU8 verifier)
+    if: |
+      github.event_name == 'pull_request' || github.event_name == 'push'
+        || github.event_name == 'workflow_dispatch' && inputs.network == 'zcash-regtest'
+        || (github.event_name == 'schedule' && github.event.schedule == '17 2 * * *')
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      ZINDER_NODE__JSON_RPC_ADDR: http://127.0.0.1:39232
+      ZINDER_NODE__INDEXER_GRPC_ADDR: http://127.0.0.1:39155
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install Rust
+        uses: ./.github/actions/setup-rust
+        with:
+          cache-key: test
+          tools: cargo-nextest grpcurl
+
+      # One build produces target/debug/zinder, the fixture example the
+      # loader runs, and the live NU8 ingest tests, while the node starts.
+      - name: Start compiling Zinder and the NU8 tests
+        run: |
+          nohup bash -c '
+            cargo nextest run --locked -p zinder -p zinder-ingest -p zinder-testkit \
+              --profile=ci-live --no-run
+            echo "$?" > "$RUNNER_TEMP/nu8-build.status"
+          ' > "$RUNNER_TEMP/nu8-build.log" 2>&1 < /dev/null &
+
+      # deploy/zebra/regtest-nu8.toml puts every upgrade at the fixture's
+      # height. Cookie auth is off, and the loader mines with `generate`, which
+      # needs a miner address.
+      - name: Start Zebra on Regtest through NU8
+        run: |
+          docker run -d --name zebra-nu8-regtest \
+            -p 127.0.0.1:39232:39232 -p 127.0.0.1:39155:8155 \
+            -v "${GITHUB_WORKSPACE}/deploy/zebra/regtest-nu8.toml:/etc/zebrad/zebrad.toml:ro" \
+            -e CONFIG_FILE_PATH=/etc/zebrad/zebrad.toml \
+            -e ZEBRA_RPC__LISTEN_ADDR=0.0.0.0:39232 \
+            -e ZEBRA_RPC__INDEXER_LISTEN_ADDR=0.0.0.0:8155 \
+            -e ZEBRA_RPC__ENABLE_COOKIE_AUTH=false \
+            -e ZEBRA_MINING__MINER_ADDRESS=tmDpFafuBHKGUYmuwLsrxWJrwcnSyzEEtYx \
+            docker.io/zfnd/zebra:8.0.0-rc.1@sha256:804e56dc0380867ddd740e43789a72013762e74b765e9cfe293045527c538a10
+
+      - name: Wait for Zinder and the NU8 tests to compile
+        timeout-minutes: 40
+        run: |
+          for _ in $(seq 1 480); do
+            [[ -f "$RUNNER_TEMP/nu8-build.status" ]] && break
+            sleep 5
+          done
+          cat "$RUNNER_TEMP/nu8-build.log"
+          if [[ ! -f "$RUNNER_TEMP/nu8-build.status" ]]; then
+            echo "::error::Zinder and the NU8 tests did not finish compiling within 40 minutes"
+            exit 1
+          fi
+          exit "$(cat "$RUNNER_TEMP/nu8-build.status")"
+
+      - name: Load the NU8 chain fixture
+        env:
+          NU8_FIXTURE_TRANSACTIONS_BIN: target/debug/examples/print_nu8_fixture_transactions
+        run: scripts/load-nu8-regtest-chain.sh "${ZINDER_NODE__JSON_RPC_ADDR}"
+
+      - name: Run the NU8 Regtest verifier
+        timeout-minutes: 30
+        env:
+          VERIFY_NU8_WORK_DIR: ${{ runner.temp }}/verify-nu8-regtest
+        run: scripts/verify-nu8-regtest.sh
+
+      - name: Run the live NU8 ingest tests
+        env:
+          ZINDER_TEST_LIVE: "1"
+          ZINDER_NETWORK: zcash-regtest
+        run: |
+          cargo nextest run --locked -p zinder -p zinder-ingest -p zinder-testkit \
+            --profile=ci-live --run-ignored=all -E 'test(/^live::nu8_chain::/)'
+
+      - name: Upload the verifier logs on failure
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: verify-nu8-regtest
+          path: ${{ runner.temp }}/verify-nu8-regtest/
+          if-no-files-found: ignore
+          retention-days: 7
+
+      - name: Dump node logs on failure
+        if: failure()
+        run: docker logs zebra-nu8-regtest 2>&1 | tail -n 100 || true
+
   testnet:
     name: live testnet
     if: |

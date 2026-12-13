@@ -35,6 +35,7 @@ NODES = SHARED + (
     "scripts/test-light-wallet-qualification.sh", "scripts/generate-live-indexer-tls.sh",
     "scripts/validate-cbb-interop-report.sh", "scripts/install-ci-tool.sh",
     ".github/ci-tools.lock", "scripts/check-release-qualification.py",
+    "scripts/load-nu8-regtest-chain.sh", "scripts/verify-nu8-regtest.sh",
 )
 DARKSIDE = (
     "Cargo.lock", "rust-toolchain.toml", "crates/zinder-proto/**",

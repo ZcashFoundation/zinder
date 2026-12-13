@@ -147,6 +147,8 @@ class Selection(unittest.TestCase):
         for path, expected in (
             ("deploy/Dockerfile", {"rust", "packaging"}),
             ("deploy/zebra/regtest.toml", {"rust", "nodes"}),
+            ("scripts/verify-nu8-regtest.sh", {"rust", "nodes"}),
+            ("scripts/load-nu8-regtest-chain.sh", {"rust", "nodes"}),
             ("docs/architecture/wallet.md", set()),
             ("docs/runbooks/testing.md", {"rust"}),
             ("README.md", {"packaging"}),

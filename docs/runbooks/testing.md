@@ -288,7 +288,7 @@ exercises it.
 | --- | --- | --- |
 | `ci-pr` | Every pull request, pushes to `main`, and weekly | The Rust jobs below, `dependency hygiene` (changelog, runbook, alignment, and release-policy scripts, `cargo deny`, and `cargo machete`), and the vendored protocols. `ci gate` passes only when all of them do. Coverage and mutation run weekly and by default on manual runs. Set `extended=false` for core CI alone. |
 | `protocol-contracts` | Pull requests and `main` pushes that touch the protocol | Checked-in generated code, standalone API archive verification, capability coverage, and the protobuf compatibility checks that [Protobuf breaking changes](#protobuf-breaking-changes) describes |
-| `live-tests` | Node-facing PRs, pushes to `main` changing `CHANGELOG.md`, nightly Regtest, weekly Testnet, and manual runs | Tests Zebra and Zakura on Regtest, including native systemd on Zebra |
+| `live-tests` | Node-facing PRs, pushes to `main` changing `CHANGELOG.md`, nightly Regtest, weekly Testnet, and manual runs | Tests Zebra and Zakura on Regtest, including native systemd on Zebra, and runs the [NU8 Regtest verification](#nu8-regtest-verification) on the Zebra release candidate |
 | `parity-compat` | The same PRs and changelog pushes, nightly, and manual runs | Builds Zinder and the benchmark tool, the nextest client archive, and the pinned CBB client in parallel. Three Regtest scenarios share the outputs. |
 | `darkside-macos` | Changes to the Darkside CLI, gRPC-Web fixtures, protocol crate, lockfile, or build tools, and manual runs | Exercises the CLI with native gRPC and gRPC-Web on Apple Silicon |
 | `binary-archives` | Selected PRs, manual runs, and build inputs on `main` | Builds and checks four archives on PRs and manual runs. PRs also package the two native Linux binaries into images and compare their bytes. Main pushes only warm missing caches. |
@@ -765,35 +765,51 @@ migration.
 
 ### NU8 Regtest verification
 
-Use a Zakura Regtest node that schedules NU8 to check Zinder against the
-node's answers. [The verifier](../../scripts/verify-nu8-regtest.sh) checks
-served RPCs and routes. The live `zinder-ingest` tests compare the directly
-stored canonical facts and inspect the affected block range on each reorg
-branch. Run these checks separately from the certified lanes. The live
+Neither certified node runs an NU8 chain, so the NU8 checks use the Zebra
+release candidate that speaks the draft NU8 encoding Zinder decodes.
+[The verifier](../../scripts/verify-nu8-regtest.sh) checks served RPCs and
+routes. The live `zinder-ingest` tests compare the directly stored canonical
+facts and inspect the affected block range on each reorg branch. The live
 tests skip nodes that do not schedule NU8. The PR gate runs the
 node-independent `integration::nu8_comparison` regression tests.
 
-**1. Start the node.** Use a Zakura build with NU8 enabled. The `provenance`
-of `services/zinder-ingest/tests/fixtures/zakura-nu8-regtest-chain.json` names
-the commit and features. Give the node the fixture's `activation_heights`;
-post-quantum coins activate with NU8, and the node refuses a configuration
-that still sets the removed `pq_activation_height`. Turn off cookie auth,
-bind JSON-RPC and the indexer to loopback, and start it with empty state.
+The `live regtest (zebra, NU8 verifier)` job in `live-tests` runs steps 1 to
+4 with the Zinder built from the commit. It runs with the other Regtest jobs:
+on node-facing pull requests, nightly, on release changelog pushes, and on
+manual Regtest runs. Node-facing changes include every Rust change, the NU8
+chain fixture, and the NU8 scripts. The verifier drives ingest, storage, and
+every serving surface, so a narrower path filter would miss changes that
+break it. On failure the job uploads the verifier's scratch directory as the
+`verify-nu8-regtest` artifact.
 
-**2. Load the fixture chain.** Submit the fixture's blocks in height order.
-Each request goes to `curl` on standard input, because the block with the
-20-of-20 post-quantum multisig spend is too long for one command-line
-argument:
+**1. Start the node.** [`deploy/zebra/regtest-nu8.toml`](../../deploy/zebra/regtest-nu8.toml)
+schedules every upgrade at the height of the NU8 chain fixture,
+`services/zinder-ingest/tests/fixtures/zakura-nu8-regtest-chain.json`. Start
+the node with empty state, cookie auth off, and a miner address:
 
 ```bash
-rpc=http://127.0.0.1:48232
-jq -c '.blocks[] | select(.height > 0)
-    | {jsonrpc: "2.0", id: 1, method: "submitblock", params: [.raw_block_hex]}' \
-  services/zinder-ingest/tests/fixtures/zakura-nu8-regtest-chain.json |
-  while read -r request; do
-    curl -sS -H 'content-type: application/json' --data-binary @- "$rpc" <<<"$request" |
-      jq -e '.error == null and .result == null' >/dev/null || { echo >&2 "submitblock failed"; exit 1; }
-  done
+docker run -d --name zebra-nu8-regtest \
+  -p 127.0.0.1:48232:48232 -p 127.0.0.1:48230:8155 \
+  -v "$PWD/deploy/zebra/regtest-nu8.toml:/etc/zebrad/zebrad.toml:ro" \
+  -e CONFIG_FILE_PATH=/etc/zebrad/zebrad.toml \
+  -e ZEBRA_RPC__LISTEN_ADDR=0.0.0.0:48232 \
+  -e ZEBRA_RPC__INDEXER_LISTEN_ADDR=0.0.0.0:8155 \
+  -e ZEBRA_RPC__ENABLE_COOKIE_AUTH=false \
+  -e ZEBRA_MINING__MINER_ADDRESS=tmDpFafuBHKGUYmuwLsrxWJrwcnSyzEEtYx \
+  docker.io/zfnd/zebra:8.0.0-rc.1@sha256:804e56dc0380867ddd740e43789a72013762e74b765e9cfe293045527c538a10
+```
+
+**2. Load the fixture chain.** [The loader](../../scripts/load-nu8-regtest-chain.sh)
+refuses a node whose schedule or consensus branch IDs differ from the
+fixture's. It submits the fixture's blocks below NU8. From NU8 onward, the
+fixture's block headers commit to an older version 7 authorizing digest, so
+the node refuses those blocks. The loader sends each block's transactions to
+the node instead and mines one block with `generate`. Every transaction keeps
+its original height, and the coinbase transactions from NU8 onward are the
+node's own:
+
+```bash
+scripts/load-nu8-regtest-chain.sh http://127.0.0.1:48232
 ```
 
 **3. Run the script.** It needs `curl`, `jq`, `xxd`, `python3`, `grpcurl`
@@ -822,9 +838,6 @@ breakdown needs a wallet endpoint that serves chain value pools, which
 cargo build -p zinder
 ZINDER_NODE__JSON_RPC_ADDR=http://127.0.0.1:48232 \
   ZINDER_NODE__INDEXER_GRPC_ADDR=http://127.0.0.1:48230 \
-  ZINDER_NODE__AUTH__METHOD=basic \
-  ZINDER_NODE__AUTH__USERNAME=zakura \
-  ZINDER_NODE__AUTH__PASSWORD=zakura \
   scripts/verify-nu8-regtest.sh
 ```
 
@@ -848,16 +861,14 @@ ZINDER_TEST_LIVE=1 \
   ZINDER_NETWORK=zcash-regtest \
   ZINDER_NODE__JSON_RPC_ADDR=http://127.0.0.1:48232 \
   ZINDER_NODE__INDEXER_GRPC_ADDR=http://127.0.0.1:48230 \
-  ZINDER_NODE__AUTH__METHOD=basic \
-  ZINDER_NODE__AUTH__USERNAME=zakura \
-  ZINDER_NODE__AUTH__PASSWORD=zakura \
   cargo nextest run -p zinder-ingest --profile=ci-live --run-ignored=all \
     -E 'test(/^live::nu8_chain::/)'
 ```
 
 **5. Reload before running the script again.** The script invalidates,
 replaces, and mines blocks, and its reorg checks expect a chain without side
-branches. Stop the node, delete its state, and repeat steps 1 and 2.
+branches. Remove the container with `docker rm -f zebra-nu8-regtest`, which
+deletes its state, and repeat steps 1 and 2.
 
 ### Mempool send-to-visibility measurement
 

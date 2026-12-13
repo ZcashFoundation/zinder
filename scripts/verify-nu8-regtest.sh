@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Verifies a Zinder build against a running Zakura NU8 Regtest node.
+# Verifies a Zinder build against a running NU8 Regtest node, such as the one
+# scripts/load-nu8-regtest-chain.sh loads.
 #
 # The script starts `zinder serve --preset explorer --full-blocks` from an
 # empty data directory while the node sits below its NU8 activation, lets
@@ -2158,7 +2159,7 @@ check_e16() {
 }
 
 not_run[E9]="run the Zebra 7.3.0 and Zakura 1.9.1 live suites in the Testing runbook"
-not_run[E10]="covered offline; a Zakura NU8 node schedules no upgrade this build cannot decode"
+not_run[E10]="covered offline; the NU8 Regtest node schedules no upgrade this build cannot decode"
 checkpoint_count=0
 last_checkpoint=""
 reorganized_spend_count=0
