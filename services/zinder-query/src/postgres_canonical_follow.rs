@@ -62,9 +62,9 @@ pub type OpenedPostgresCanonical = (
 /// Builds the configuration a serving role opens a `PostgreSQL` canonical
 /// store with.
 ///
-/// The reader admits only a store whose reorg window covers
-/// `reorg_policy` and that holds the data and history `requirements` name,
-/// as a `RocksDB` reader admits a store.
+/// The reader admits only a store that holds the data and history
+/// `requirements` name, as a `RocksDB` reader admits a store.
+/// [`open_postgres_canonical`] checks the reorg window.
 ///
 /// # Errors
 ///
@@ -74,7 +74,6 @@ pub fn postgres_reader_config(
     network: Network,
     postgres: &ResolvedPostgresPoolSettings,
     segment_store: &ResolvedSegmentStoreSettings,
-    reorg_policy: CanonicalReorgPolicy,
     requirements: &CanonicalStoreRequirements,
 ) -> Result<PostgresReaderConfig, SegmentBlobError> {
     let mut reader_config = PostgresReaderConfig::new(
@@ -82,7 +81,6 @@ pub fn postgres_reader_config(
         build_segment_blob_store(segment_store)?,
         network,
     );
-    reader_config.min_reorg_window_blocks = reorg_policy.reorg_window_blocks();
     reader_config.require_raw_blobs = requirements.requires(CanonicalStoredData::TransactionBodies)
         || requirements.requires(CanonicalStoredData::BlockBodies);
     reader_config.required_history_from = requirements.first_required_height();
@@ -97,20 +95,25 @@ pub fn postgres_reader_config(
 /// constructing it, the role reports syncing storage and the open is
 /// retried, as it is when `PostgreSQL` gives no answer within the read
 /// deadline. A store built for another network or schema version is refused
-/// at once.
+/// at once. The stored window must match `reorg_policy` exactly. A refresh
+/// that observes a window change refuses further reads.
 ///
 /// # Errors
 ///
 /// Returns the store error that refuses this reader for any other reason.
 pub async fn open_postgres_canonical(
     reader_config: &PostgresReaderConfig,
+    reorg_policy: CanonicalReorgPolicy,
     readiness: &WalletServingReadiness,
 ) -> Result<OpenedPostgresCanonical, PostgresStoreError> {
     let mut first_wait = true;
     loop {
         let opened =
             match probe_ready_store(&reader_config.pool, reader_config.expected_network).await {
-                Ok(true) => Some(PgCanonicalReader::open(reader_config.clone()).await),
+                Ok(true) => Some(
+                    PgCanonicalReader::open_with_reorg_policy(reader_config.clone(), reorg_policy)
+                        .await,
+                ),
                 Ok(false) => None,
                 Err(error) => Some(Err(error)),
             };

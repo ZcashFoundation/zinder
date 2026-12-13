@@ -45,6 +45,7 @@ mod chain_event_retention;
 mod fee_commit_proxy;
 mod memory_seal_parity;
 mod mempool_membership;
+mod reorg_window_admission;
 mod replay_facts_batch;
 mod replica_admission;
 mod spent_output_record;
@@ -343,7 +344,15 @@ async fn build_fee_test_writer(env: &PostgresTestEnv) -> Result<PostgresCanonica
 }
 
 async fn build_fee_test_writer_with_config(
+    config: PostgresWriterConfig,
+) -> Result<PostgresCanonicalWriter> {
+    build_test_writer(config, CanonicalReorgPolicy::new(10)?).await
+}
+
+/// Builds a two-block store that holds `reorg_policy`'s window.
+async fn build_test_writer(
     mut config: PostgresWriterConfig,
+    reorg_policy: CanonicalReorgPolicy,
 ) -> Result<PostgresCanonicalWriter> {
     let activations = sample_regtest_upgrade_activations();
     let blocks = build_synthetic_chain(activations.network(), 2, 1, false)?;
@@ -353,7 +362,7 @@ async fn build_fee_test_writer_with_config(
         0,
         tip,
         RawBlobRetention::None,
-        CanonicalReorgPolicy::new(10)?,
+        reorg_policy,
     )?;
     config.pool.max_connections = NonZeroU16::MIN;
     let mut builder =
@@ -4603,6 +4612,7 @@ async fn reader_refresh_requires_readmission_after_store_rebuilds() -> Result<()
     driver.abort();
     if let Ok(standby_url) = std::env::var("ZINDER_TEST_POSTGRES_STANDBY_DATABASE_URL") {
         replica_admission::verify_lagging_replica(&env, &standby_url).await?;
+        replica_admission::verify_standby_reorg_window_raise(&env, &standby_url).await?;
     }
     env.cleanup().await
 }
