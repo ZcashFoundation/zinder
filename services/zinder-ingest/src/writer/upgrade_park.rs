@@ -95,6 +95,17 @@ struct NodeUpgradeTable {
     next_read: tokio::time::Instant,
 }
 
+/// What a due read of the node's upgrade table found.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum NodeTableRead {
+    /// No read was due.
+    NotDue,
+    /// The node answered, with a table or without one.
+    Answered,
+    /// The read failed and the table read before is kept.
+    Failed,
+}
+
 impl UpgradeSchedules {
     /// Holds against `admitted` and, from its first read, the node's table,
     /// which is due at once.
@@ -139,27 +150,32 @@ impl UpgradeSchedules {
         interval: Duration,
         source: &Source,
         (request_timeout, cancel): (Duration, &CancellationToken),
-    ) where
+    ) -> NodeTableRead
+    where
         Source: NodeSource + ?Sized,
     {
         {
             let mut node = self.node.lock();
             let now = tokio::time::Instant::now();
             if now < node.next_read {
-                return;
+                return NodeTableRead::NotDue;
             }
             node.next_read = now + interval;
         }
-        if let Err(error) = self
+        match self
             .read_node_table(source, (request_timeout, cancel))
             .await
         {
-            tracing::debug!(
-                target: "zinder::ingest",
-                event = "node_upgrade_table_read_failed",
-                %error,
-                "kept the node's upgrade table read before"
-            );
+            Ok(_) => NodeTableRead::Answered,
+            Err(error) => {
+                tracing::debug!(
+                    target: "zinder::ingest",
+                    event = "node_upgrade_table_read_failed",
+                    %error,
+                    "kept the node's upgrade table read before"
+                );
+                NodeTableRead::Failed
+            }
         }
     }
 
@@ -1001,6 +1017,36 @@ mod tests {
                 (UNKNOWN_BRANCH, 6),
             ])?),
             Some(activation(6, UNKNOWN_BRANCH))
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_due_table_read_reports_whether_the_node_answered() -> Result<(), String> {
+        use zinder_testkit::mock_node_source::{MockNodeFault, MockNodeSource};
+
+        let schedules = UpgradeSchedules::new(Arc::new(activations(&[(SAPLING_BRANCH, 1)])?));
+        let cancel = CancellationToken::new();
+        let node = MockNodeSource::empty();
+        let timeout = (Duration::from_secs(5), &cancel);
+        assert_eq!(
+            schedules
+                .read_node_table_if_due(Duration::ZERO, &node, timeout)
+                .await,
+            NodeTableRead::Answered
+        );
+        node.set_fault(Some(MockNodeFault::unavailable("connection refused")));
+        assert_eq!(
+            schedules
+                .read_node_table_if_due(Duration::from_hours(1), &node, timeout)
+                .await,
+            NodeTableRead::Failed
+        );
+        assert_eq!(
+            schedules
+                .read_node_table_if_due(Duration::from_hours(1), &node, timeout)
+                .await,
+            NodeTableRead::NotDue
         );
         Ok(())
     }

@@ -1,5 +1,5 @@
 kind: changed
-body: With a retained-history check configured, a commit from an archive node reuses the node's last passing storage answer, sent less than one `[node.health].poll_interval` ago, instead of reading `getblockchaininfo` again; a switch, a failed read, or a hold clears it, and a pruned node is still sampled before every commit.
+body: With a retained-history check configured, a commit from an archive node reuses the node's last passing storage answer, sent less than one `[node.health].poll_interval` ago, instead of reading `getblockchaininfo` again; a switch, a failed read, a failed upgrade-table read, or a hold clears it, and a pruned node is still sampled before every commit.
 time: 2026-12-13T09:54:09Z
 custom:
     Bump: patch

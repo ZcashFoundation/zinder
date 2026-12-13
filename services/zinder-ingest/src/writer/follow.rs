@@ -50,8 +50,8 @@ use crate::{
         apply_parked_canonical_control_command,
     },
     writer::upgrade_park::{
-        DEFAULT_UPGRADE_PARK_RECHECK_INTERVAL, UndecodableActivation, UndecodableUpgrade,
-        UpgradePark, UpgradeSchedules, classify_preparation_failure,
+        DEFAULT_UPGRADE_PARK_RECHECK_INTERVAL, NodeTableRead, UndecodableActivation,
+        UndecodableUpgrade, UpgradePark, UpgradeSchedules, classify_preparation_failure,
     },
 };
 
@@ -1324,6 +1324,23 @@ enum RetainedHistoryGate {
     Due,
 }
 
+/// The retained-history gate of an iteration whose upgrade-table read ended
+/// as `table_read`.
+///
+/// The follower recovers from that read's failure without a source error, so
+/// the failure alone would leave a commit resting on an archive answer sent
+/// before it. A failed read makes the check due at once instead, so the
+/// iteration samples the node before it reads anything else.
+fn retained_history_gate_after_table_read(
+    gate: RetainedHistoryGate,
+    table_read: NodeTableRead,
+) -> RetainedHistoryGate {
+    match table_read {
+        NodeTableRead::Failed => RetainedHistoryGate::Due,
+        NodeTableRead::NotDue | NodeTableRead::Answered => gate,
+    }
+}
+
 /// One answer of the node's storage mode against the store's floor.
 struct RetainedHistorySample {
     /// What keeps the writer from following, when anything does.
@@ -1397,7 +1414,7 @@ async fn prepare_follow_iteration<Source>(
 where
     Source: NodeSource,
 {
-    follower
+    let table_read = follower
         .upgrade_schedules
         .read_node_table_if_due(
             DEFAULT_UPGRADE_PARK_RECHECK_INTERVAL,
@@ -1405,6 +1422,7 @@ where
             (follower.config.request_timeout, follower.cancel),
         )
         .await;
+    let gate = retained_history_gate_after_table_read(gate, table_read);
     if gate == RetainedHistoryGate::NotDue {
         return Ok((
             read_or_park_follow_iteration(store, follower, upgrade_park).await?,
@@ -2671,6 +2689,25 @@ mod tests {
             check.passed(&passing(true));
             check.require_now();
             assert!(!check.archive_covers_commit());
+        }
+
+        #[test]
+        fn a_failed_table_read_makes_the_check_due() {
+            use super::super::{
+                NodeTableRead, RetainedHistoryGate, retained_history_gate_after_table_read,
+            };
+            assert_eq!(
+                retained_history_gate_after_table_read(
+                    RetainedHistoryGate::NotDue,
+                    NodeTableRead::Failed
+                ),
+                RetainedHistoryGate::Due
+            );
+            for read in [NodeTableRead::NotDue, NodeTableRead::Answered] {
+                for gate in [RetainedHistoryGate::NotDue, RetainedHistoryGate::Due] {
+                    assert_eq!(retained_history_gate_after_table_read(gate, read), gate);
+                }
+            }
         }
 
         #[tokio::test(start_paused = true)]
