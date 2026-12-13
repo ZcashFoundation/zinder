@@ -62,10 +62,17 @@ native contract, although it holds every fact they read.
    plugins are lightwalletd compatibility, Cipherscan, and the Explorer. A
    plugin starts as an external one and becomes bundled only when it needs
    internal reads or freshness that public endpoints cannot give under
-   measured load, and this repository then maintains it. A bundled plugin is
-   one crate and one row of the role table, and the launch plan decides what
-   its exit takes down ([ADR-0015](0015-wallet-runtime-composition.md)
-   decision 12). There is no plugin SDK and no dynamic loading.
+   measured load, and this repository then maintains it. Each bundled role is
+   one row of the role table, and the launch plan decides what its exit takes
+   down ([ADR-0015](0015-wallet-runtime-composition.md) decision 12). There is
+   no plugin SDK and no dynamic loading. Bundled plugin crates live under
+   `plugins/`, and the dependency graph keeps these boundaries:
+   - core crates and core services never depend on a plugin;
+   - a plugin depends on core crates, on the shared serving API of
+     `zinder-query`, and on its own product's crates, never on another plugin
+     or another service;
+   - published crates depend only on published crates;
+   - only `zinder` composes roles and starts the query role.
 3. **Zinder hosts no third-party code.** Zinder does not supervise
    third-party executables. The repository ships systemd, Compose, and
    Kubernetes examples that run an external plugin beside Zinder instead.
@@ -114,8 +121,10 @@ native contract, although it holds every fact they read.
    where a wallet projection exists
    ([ADR-0004](0004-storage-and-deployment-topologies.md) decisions 3 and 8).
 7. **The server resolves forks in one follow stream.**
-   `ChainIndex.FollowBlocks` takes an opaque checkpoint and a family, either
-   Visible or Settled, and streams these steps:
+   `ChainIndex.FollowBlocks` takes a start and a family. The start is a block
+   height for a plugin with no saved progress, or the opaque checkpoint it
+   saved last. The family is either Visible or Settled. The stream yields
+   these steps:
    - `Apply { block, checkpoint }`;
    - `Rewind { fork_point, checkpoint }`, where `fork_point` is the exact
      common ancestor of the plugin's branch and the writer's branch;
@@ -128,7 +137,7 @@ native contract, although it holds every fact they read.
    ([ADR-0013](0013-chain-event-streams.md) decision 3). When no trusted point
    remains, the stream ends with the typed `ResnapshotRequired` error, and
    the plugin rebuilds from a snapshot. In Rust, `follow_blocks` takes the
-   saved checkpoint and the family and returns a `Stream` of the
+   start and the family and returns a `Stream` of the
    `#[non_exhaustive]` `FollowStep` enum. The
    plugin stores each step's checkpoint in the same transaction as its own
    write. No plugin trait or framework sits on top: the stream is the API.
@@ -168,9 +177,10 @@ native contract, although it holds every fact they read.
    and settled availability rule as the exact fee facts of
    [#816](https://github.com/ZcashFoundation/zinder/issues/816). The same
    record serves those fee facts, `BlockFactsInRange`, and the Explorer
-   materializer, whose own previous-output cache it replaces. A range whose
-   spent outputs fall below the retained floor fails completeness before any
-   checkpoint advances.
+   materializer, whose own previous-output cache it replaces
+   ([ADR-0020](0020-materialized-views.md) decision 2). When a block in the
+   range spends an output whose producing block lies below the retained
+   floor, the range fails completeness before any checkpoint advances.
 10. **Coverage is stated in discovery and in each read.**
     - Discovery states the data classes the deployment supports and its
       policy: retention, full-block storage, and which classes each method
@@ -222,9 +232,10 @@ native contract, although it holds every fact they read.
     - replace the store;
     - withdraw a capability.
 
-    A container recipe for Zinder on Regtest covers end-to-end runs. Before a
-    crate release, the proof plugins build against packaged crate archives in
-    a local registry, and after it against the released crates.
+    A container recipe for Zinder on Regtest covers end-to-end runs. The
+    plugins in [Canonical call sites](#canonical-call-sites) build against
+    packaged crate archives in a local registry before each crate release, and
+    against the released crates after it.
 15. **Explorer data has a typed handle.** Explorer responses carry the same
     freshness and coverage types as `ChainIndex`. `zinder-client` provides an
     `ExplorerIndex` handle with pin and paging handling. Until it exists, the
@@ -236,17 +247,38 @@ native contract, although it holds every fact they read.
     | --- | --- |
     | Wire service `WalletQuery` | `zinder.v1.chain.ChainIndex` and `zinder.v1.wallet.WalletIndex` (decision 6) |
     | `CompactBlockArtifact` | `CompactBlock` |
-    | `sync_compact_blocks` and error-based rewinds | `follow_blocks` over `FollowBlocks` (decision 7) |
+    | `sync_compact_blocks`, `SyncedCompactBlock`, and error-based rewinds | `follow_blocks` over `FollowBlocks` and its `FollowStep` (decision 7) |
+    | `ChainView.indexed_tip` and `IndexedTip` | `materialized_tip` and `MaterializedTip`, the Explorer view replay ceiling |
+    | `ChainEpochPin` | `VisibleTipPin`, because it pins a visible tip, not an epoch ID |
+    | `ServerInfo.service_name` as a package name | The service name from the role table |
     | No equivalent | `BlockFactsInRange` (decision 9), `confirm_current` (decision 13), the `zinder-client` `testing` feature (decision 14), and `ExplorerIndex` (decision 15) |
 
-    The renames break RPC paths, generated clients, Rust imports and matches,
-    and stored sync checkpoints. Backward compatibility is not kept.
+    `TransparentOutpointSpentBy` keeps its name. The renames break RPC paths,
+    generated clients, Rust imports and matches, and stored sync checkpoints.
+    Backward compatibility is not kept.
+
+    A role names the protocol or job it runs, and a preset names a
+    deployment:
+    - The roles are `ingest`, `wallet-projector`, `query`, `lightwalletd`,
+      `cipherscan`, `explorer-query`, and `explorer-materializer`. The `query`
+      role serves both `ChainIndex` and `WalletIndex`.
+    - Each configuration section takes its role's name. The `[compat]`
+      section and the `compat-*` names are removed.
+    - The presets are `light-wallet`, `wallet`, and `explorer`, chosen with
+      `deployment.preset` or `--preset`.
+    - No alias keeps an old name. Removed configuration keys are reported as
+      removed.
+    - The packages are `zinder-ingest`, `zinder-wallet-projector`, and
+      `zinder-query` under `services/`; `zinder-lightwalletd`,
+      `zinder-cipherscan`, `zinder-explorer-query`, and
+      `zinder-explorer-views` under `plugins/`; and `zinder-bench` and
+      `zinder-proto-codegen` under `tools/`. The `explorer-materializer`
+      role's entry point is in `zinder-explorer-views`.
 
 ### Canonical call sites
 
-These are the call sites of the three proof plugins, written before the
-protocol changes. They show the intended shape of the plugin API and have not
-been compiled. The names that decision 16 fixes are decided. Other
+These are the call sites of three representative plugins. They show the
+intended shape of the plugin API and have not been compiled. The names that decision 16 fixes are decided. Other
 identifiers, such as the plugin's own storage types and the variants of
 returned enums, are illustrative.
 
@@ -262,7 +294,7 @@ async fn count_blocks_per_day(options: Options, db: &mut Db) -> Result<(), Plugi
         RemoteChainIndex::connect_and_preflight(options, &[Capability::FollowBlocks]).await?;
     loop {
         let mut steps = index
-            .follow_blocks(db.checkpoint()?, FollowFamily::Visible)
+            .follow_blocks(db.follow_start()?, FollowFamily::Visible)
             .await?;
         while let Some(step) = steps.next().await {
             match step {
@@ -418,7 +450,7 @@ async fn publish_pir_dataset(options: Options, out: &mut Dataset) -> Result<(), 
   blocks per minute. Every plugin would pay that cost again. The Mainnet size
   and throughput of the persisted family are acceptance criteria of
   [#1201](https://github.com/ZcashFoundation/zinder/issues/1201). A size or
-  throughput that the slice cannot rework to an acceptable level reopens it.
+  throughput that cannot be reworked to an acceptable level reopens it.
 - Decision 10, `sealed_tip` outside the epoch: judgment. The epoch is chain
   identity, a fixed-size row copied into every pin and response, and sealing
   is physical storage state.
@@ -437,6 +469,12 @@ async fn publish_pir_dataset(options: Options, out: &mut Dataset) -> Result<(), 
 - Decision 15, the Explorer handle: judgment. Cipherscan already uses the
   generated `ExplorerQuery` client, and without a handle each Explorer
   consumer repeats pin and paging handling.
+- Decision 16, the names: judgment. Zinder has no deployment or consumer that
+  needs the old names, so each rename ships without an alias. A storage term
+  such as "artifact" or an epoch ID that a type does not hold misleads a
+  plugin author reading the types, and a role named after a preset hides the
+  protocol it serves. A name that a committed consumer cannot adopt reopens
+  that name.
 
 ## Consequences
 
@@ -450,7 +488,8 @@ async fn publish_pir_dataset(options: Options, out: &mut Dataset) -> Result<(), 
 - Each follow stream holds a long-lived server stream on a reader, and the
   reader relays writer freshness to it.
 - The canonical store gains a derived spent-output family. Its storage and
-  write cost on Mainnet are measured in the slice that adds it.
+  write cost on Mainnet are acceptance criteria of
+  [#1201](https://github.com/ZcashFoundation/zinder/issues/1201).
 - PostgreSQL deployments serve native `ChainIndex`. `WalletIndex` stays on
   RocksDB until a PostgreSQL wallet projection exists.
 - Operators deploy and supervise external plugins themselves, starting from
