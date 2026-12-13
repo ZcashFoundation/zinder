@@ -213,4 +213,19 @@ Answer these questions in order. The first "yes" decides.
   live in the `wire` modules of `zinder-core` and `zinder-proto`, and tests
   reject duplicates. See
   [wire conventions](public-interfaces.md#wire-conventions).
+- **Dependencies follow tiers.** Every workspace package is published, core,
+  a core service (ingest, projector, query), a bundled integration (lightwalletd,
+  Cipherscan, or Explorer with its views and materializer), the `zinder`
+  composition root, or a tool (`zinder-bench`, `zinder-proto-codegen`,
+  `zinder-testkit`). Across normal and build dependencies, optional and
+  target-specific ones included:
+  - published crates depend only on published crates;
+  - core code never depends on an integration;
+  - an integration depends only on core crates, on `zinder-query`'s serving
+    API, and on its own product's crates;
+  - only `zinder` composes roles or names a role crate's `runtime` module;
+  - nothing depends on a tool outside its tests.
+
+  `scripts/check-dependency-boundary.py` holds the tier table and enforces
+  these rules.
 - **Explorer state is never required for wallet serving.**

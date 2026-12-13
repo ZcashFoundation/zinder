@@ -462,6 +462,9 @@ jobs:
       - name: Test CI tool installer
         run: scripts/test-install-ci-tool.sh
 
+      - name: Test dependency boundary policy
+        run: python3 -B scripts/test-dependency-boundary.py
+
       - name: Lint runbook shell blocks
         run: |
           scripts/test-runbook-lint.sh
