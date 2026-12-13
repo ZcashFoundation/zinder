@@ -56,8 +56,10 @@ this one, or [ADR-0019](0019-explorer-plane.md) for Explorer paging.
    materializer has recorded its manifest, retrying while it cannot admit
    one; view catch-ups run apart from canonical ones. A view fault never makes the
    Explorer unready: its readiness follows only what its canonical methods
-   read, so the views cannot take an aggregated readiness probe, or the
-   wallet listeners behind it, out of rotation. Isolation beyond that depends
+   read, so the views never take the Explorer out of rotation. Beside
+   `zinder-query`, the Explorer's readiness does not hold a unified
+   supervisor's `/readyz` at all ([ADR-0015](0015-wallet-runtime-composition.md)
+   decision 12). Isolation beyond that depends
    on the deployment layout. As a
    separate service, such as a native systemd unit or its own container, the
    materializer's crash and restart are its own, and a canonical writer
@@ -543,7 +545,7 @@ observes in this layer.
 
 ## Revision history
 
-- 2026-12-13. Decision 1 limits the group drain to the exits of ingest, the projector, and the wallet readers, following ADR-0015 decision 12 ([#1196](https://github.com/ZcashFoundation/zinder/issues/1196)).
+- 2026-12-13. Decision 1 limits the group drain to the exits of ingest, the projector, and the wallet readers, and keeps the Explorer beside `zinder-query` out of the supervisor's `/readyz`, following ADR-0015 decision 12 ([#1196](https://github.com/ZcashFoundation/zinder/issues/1196)).
 
 - 2026-12-12. Decision 5 scopes 1.x rebuilds to the changed views unless the container changes.
 

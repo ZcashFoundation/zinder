@@ -700,9 +700,6 @@ async fn poll_children_and_publish(
             Ok(Some(status)) => {
                 mark_exited(&mut entry.snapshot, status);
                 if entry.spec.failure_scope == FailureScope::Role {
-                    // Its routes leave with it, so the supervisor stops
-                    // advertising its capabilities.
-                    entry.snapshot.capabilities.clear();
                     tracing::error!(
                         target: "zinder::supervisor",
                         role = entry.spec.role.label(),
@@ -795,6 +792,8 @@ fn mark_exited(snapshot: &mut RoleOpsSnapshot, status: ExitStatus) {
     snapshot.current_height = None;
     snapshot.target_height = None;
     snapshot.served_chain = None;
+    // Its routes leave with it, so the supervisor stops advertising them.
+    snapshot.capabilities.clear();
     snapshot.detail = Some(format!("exited with {status}"));
 }
 
@@ -1577,6 +1576,7 @@ mod tests {
             .ok_or_else(|| eyre::eyre!("the explorer preset plans the Explorer"))?;
         let mut managed = [managed_child(ServiceRole::Explorer, "exit 3")?];
         managed[0].spec = spec.clone();
+        managed[0].snapshot.required = spec.failure_scope.required_for_readyz();
         assert_eq!(managed[0].spec.failure_scope, FailureScope::Role);
         let gate = StartupGate::after(ServiceRole::Explorer, &plan);
         assert!(matches!(gate, StartupGate::TcpEndpoint { .. }));
