@@ -990,13 +990,14 @@ impl PostgresFollowState {
         &mut self,
         writer: &mut PostgresCanonicalWriter,
         nodes: &NodeSet<IngestNodeEndpoint>,
+        observed_tip: Option<BlockId>,
         (config, cancel): (&crate::CanonicalFollowConfig, &CancellationToken),
     ) -> Result<(), CanonicalFollowError> {
         renew_lease_while(
             async {
                 self.upgrade_schedules
                     .read_node_table_if_due(
-                        DEFAULT_UPGRADE_PARK_RECHECK_INTERVAL,
+                        (DEFAULT_UPGRADE_PARK_RECHECK_INTERVAL, observed_tip),
                         nodes,
                         config.node_failover.as_ref(),
                         (config.request_timeout, cancel),
@@ -1009,53 +1010,44 @@ impl PostgresFollowState {
             &mut self.last_lease_renewal,
         )
         .await?;
-        adopt_pending_postgres_upgrade_schedule(writer, self, config.node_failover.as_ref()).await
+        let _ =
+            adopt_pending_postgres_upgrade_schedule(writer, self, config.node_failover.as_ref())
+                .await?;
+        Ok(())
     }
 
     /// Forces an immediate node-table read and attempts runtime admission when
     /// any block in `blocks` carries a consensus branch that differs from the
-    /// admitted schedule, returning the latest admitted schedule.
-    async fn ensure_schedule_for_blocks<'a>(
+    /// admitted schedule. Propagates source failures and returns `true` if a
+    /// new schedule was admitted so the caller discards and re-prepares the
+    /// blocks under the newly admitted table.
+    async fn require_schedule_for_blocks<'a>(
         &mut self,
         writer: &mut PostgresCanonicalWriter,
         nodes: &NodeSet<IngestNodeEndpoint>,
-        (config, cancel): (&crate::CanonicalFollowConfig, &CancellationToken),
+        (observed_tip, config, cancel): (
+            BlockId,
+            &crate::CanonicalFollowConfig,
+            &CancellationToken,
+        ),
         mut blocks: impl Iterator<Item = &'a zinder_core::CanonicalBlockFacts>,
-    ) -> Result<Arc<NetworkUpgradeActivations>, CanonicalFollowError> {
+    ) -> Result<bool, CanonicalFollowError> {
         let admitted = self.upgrade_schedules.admitted();
-        if blocks.any(|facts| {
+        if !blocks.any(|facts| {
             crate::writer::upgrade_park::block_branch_differs_from_admitted(
                 facts,
                 admitted.as_ref(),
             )
         }) {
-            self.refresh_upgrade_schedule_now(writer, nodes, (config, cancel))
-                .await?;
+            return Ok(false);
         }
-        Ok(Arc::clone(self.upgrade_schedules.admitted()))
-    }
-
-    /// Forces an immediate node-table read and attempts runtime admission
-    /// before committing a block whose consensus branch differs from the
-    /// admitted schedule.
-    async fn refresh_upgrade_schedule_now(
-        &mut self,
-        writer: &mut PostgresCanonicalWriter,
-        nodes: &NodeSet<IngestNodeEndpoint>,
-        (config, cancel): (&crate::CanonicalFollowConfig, &CancellationToken),
-    ) -> Result<(), CanonicalFollowError> {
         renew_lease_while(
-            async {
-                self.upgrade_schedules
-                    .refresh_node_table_now(
-                        DEFAULT_UPGRADE_PARK_RECHECK_INTERVAL,
-                        nodes,
-                        config.node_failover.as_ref(),
-                        (config.request_timeout, cancel),
-                    )
-                    .await;
-                Ok(())
-            },
+            self.upgrade_schedules.require_node_table_refresh(
+                (DEFAULT_UPGRADE_PARK_RECHECK_INTERVAL, Some(observed_tip)),
+                nodes,
+                config.node_failover.as_ref(),
+                (config.request_timeout, cancel),
+            ),
             || writer.renew_lease(),
             self.lease_renew_interval,
             &mut self.last_lease_renewal,
@@ -1097,9 +1089,6 @@ pub(crate) async fn follow_postgres_writer(
             writer.renew_lease(),
         )
         .await?;
-        state
-            .refresh_upgrade_schedule(writer, nodes, (&config, cancel))
-            .await?;
         state.tip_evidence.observe();
         let tip_read = renew_lease_while(
             source_request(config.request_timeout, cancel, nodes.tip_id()),
@@ -1125,6 +1114,9 @@ pub(crate) async fn follow_postgres_writer(
             }
             Err(other) => return Err(other),
         };
+        state
+            .refresh_upgrade_schedule(writer, nodes, Some(observed_tip), (&config, cancel))
+            .await?;
         let stepped = step_or_park_postgres_follow_iteration(
             writer,
             nodes,
@@ -1168,16 +1160,16 @@ async fn adopt_pending_postgres_upgrade_schedule(
     writer: &mut PostgresCanonicalWriter,
     state: &mut PostgresFollowState,
     node_failover: Option<&crate::NodeFailover>,
-) -> Result<(), CanonicalFollowError> {
+) -> Result<bool, CanonicalFollowError> {
     if node_failover.is_some_and(|failover| failover.active_position() != 0) {
-        return Ok(());
+        return Ok(false);
     }
     let visible_tip_height = writer.event_fence().visible_tip().height;
     let Some(candidate) = state
         .upgrade_schedules
         .pending_admission(visible_tip_height)
     else {
-        return Ok(());
+        return Ok(false);
     };
     let previous_revision = writer.activation_schedule().revision();
     // The admission transaction renews the lease before committing metadata,
@@ -1202,7 +1194,7 @@ async fn adopt_pending_postgres_upgrade_schedule(
             if let Some(failover) = node_failover {
                 failover.observe_admitted_activations(candidate);
             }
-            Ok(())
+            Ok(true)
         }
         Err(PostgresStoreError::NetworkUpgradeScheduleConflict {
             admitted_revision,
@@ -1213,7 +1205,7 @@ async fn adopt_pending_postgres_upgrade_schedule(
                 admitted_revision,
                 canonical_tip_height,
             );
-            Ok(())
+            Ok(false)
         }
         Err(error) => Err(error.into()),
     }
@@ -1655,6 +1647,7 @@ async fn follow_postgres_replacement(
             state.last_lease_renewal = TokioInstant::now();
             Ok(PostgresStep::TipConfirmed)
         }
+        PostgresReplacement::ScheduleAdopted => Ok(PostgresStep::TipConfirmed),
         PostgresReplacement::ForkAtOrAbove(boundary) => Ok(PostgresStep::Held {
             upgrade: UndecodableUpgrade::scheduled(boundary),
             tip_unconfirmed: true,
@@ -1777,14 +1770,19 @@ async fn commit_postgres_live_append(
     )
     .await?;
     let settled_tip = resolve_append_settled_tip(writer, next_height, source_block.hash).await?;
-    let commit_activations = state
-        .ensure_schedule_for_blocks(
+    if state
+        .require_schedule_for_blocks(
             writer,
             nodes,
-            (config, cancel),
+            (observed_tip, config, cancel),
             std::iter::once(&prepared.block.facts),
         )
-        .await?;
+        .await?
+    {
+        // A newer schedule was admitted mid-step; return without committing so
+        // the next iteration re-prepares the block under the admitted table.
+        return Ok(());
+    }
     track_postgres_append_renewal(
         &mut state.last_lease_renewal,
         Box::pin(writer.commit_live_append(
@@ -1794,7 +1792,7 @@ async fn commit_postgres_live_append(
                 settled_tip,
                 created_at: UnixTimestampMillis::now(),
             },
-            commit_activations.as_ref(),
+            activations,
         )),
     )
     .await?;
@@ -1885,6 +1883,9 @@ async fn resolve_append_settled_tip(
 enum PostgresReplacement {
     /// The replacement committed; the new tip's tree-state checkpoint.
     Committed(CommitmentTreeCheckpoint),
+    /// A revised activation schedule was admitted before commit; discard the
+    /// prepared suffix so the next iteration re-prepares under the new table.
+    ScheduleAdopted,
     /// The fork lies at or above an undecodable activation, so nothing the
     /// node serves can replace the visible tip.
     ForkAtOrAbove(UndecodableActivation),
@@ -1971,13 +1972,16 @@ async fn apply_postgres_replacement(
         last_renewal,
     )
     .await?;
-    commit_postgres_replacement_pairs(
+    if commit_postgres_replacement_pairs(
         writer,
         nodes,
         (config, cancel, state),
-        (first_replaced_height, pairs),
+        (observed_tip, first_replaced_height, pairs),
     )
-    .await?;
+    .await?
+    {
+        return Ok(PostgresReplacement::ScheduleAdopted);
+    }
     Ok(PostgresReplacement::Committed(final_cp))
 }
 
@@ -1989,22 +1993,27 @@ async fn commit_postgres_replacement_pairs(
         &CancellationToken,
         &mut PostgresFollowState,
     ),
-    (first_replaced_height, pairs): (
+    (observed_tip, first_replaced_height, pairs): (
+        BlockId,
         BlockHeight,
         Vec<(
             zinder_store::CanonicalBuildBlock,
             Vec<zinder_store::CanonicalBuildSubtreeRoot>,
         )>,
     ),
-) -> Result<(), CanonicalFollowError> {
-    let commit_activations = state
-        .ensure_schedule_for_blocks(
+) -> Result<bool, CanonicalFollowError> {
+    if state
+        .require_schedule_for_blocks(
             writer,
             nodes,
-            (config, cancel),
+            (observed_tip, config, cancel),
             pairs.iter().map(|(block, _)| &block.facts),
         )
-        .await?;
+        .await?
+    {
+        return Ok(true);
+    }
+    let commit_activations = Arc::clone(state.upgrade_schedules.admitted());
     writer
         .commit_live_replacement(
             first_replaced_height,
@@ -2013,7 +2022,7 @@ async fn commit_postgres_replacement_pairs(
             UnixTimestampMillis::now(),
         )
         .await?;
-    Ok(())
+    Ok(false)
 }
 
 async fn discover_postgres_fork(

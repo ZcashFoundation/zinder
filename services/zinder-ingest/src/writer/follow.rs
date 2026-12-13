@@ -683,7 +683,7 @@ pub async fn follow_canonical_tip<Source>(
 where
     Source: NodeSource,
 {
-    follow_canonical_tip_controlled(store, follower, None).await
+    Box::pin(follow_canonical_tip_controlled(store, follower, None)).await
 }
 
 /// Follows while servicing bounded commands against the same primary handle.
@@ -702,7 +702,12 @@ pub async fn follow_canonical_tip_with_control<Source>(
 where
     Source: NodeSource,
 {
-    follow_canonical_tip_controlled(store, follower, Some(control_commands)).await
+    Box::pin(follow_canonical_tip_controlled(
+        store,
+        follower,
+        Some(control_commands),
+    ))
+    .await
 }
 
 #[expect(
@@ -828,34 +833,109 @@ where
             record_fence_metrics(&store, visible_tip);
             return Ok(store);
         }
-        // Refresh the node's upgrade table and admit any future-only revision
-        // before reading or decoding blocks in this iteration.
-        control
+        let retained_history_gate = retained_history
+            .as_ref()
+            .map_or(RetainedHistoryGate::NotDue, RetainedHistoryCheck::gate);
+        let due_sample = if retained_history_gate == RetainedHistoryGate::NotDue {
+            None
+        } else {
+            let settled_tip = store.append_anchor()?.settled_tip();
+            let Some(sampled) = control
+                .serve_reads_until(
+                    &store,
+                    status.context(),
+                    Box::pin(await_follow_preparation_or_mempool_change(
+                        retained_history_sample(&store, &follower, settled_tip),
+                        &mut mempool_hydration_changes,
+                        follower.readiness,
+                        store.event_fence().visible_tip(),
+                    )),
+                )
+                .await
+            else {
+                continue;
+            };
+            let sample = match sampled {
+                Ok(sample) => sample,
+                Err(CanonicalFollowError::Source(source_error)) => {
+                    recover_from_source_failure!(source_error);
+                }
+                Err(CanonicalFollowError::Cancelled) => return Ok(store),
+                Err(error) => return Err(error),
+            };
+            if let Some(shortfall) = sample.shortfall {
+                if let Some(check) = retained_history.as_mut() {
+                    check.hold(shortfall, follower.readiness, &store);
+                    let interval = check.interval;
+                    if follower
+                        .wait_while_holding(&mut store, &mut control, status.context(), interval)
+                        .await
+                    {
+                        return Ok(store);
+                    }
+                }
+                continue;
+            }
+            Some(sample)
+        };
+        let tip_polled_at = Instant::now();
+        let Some(tip_read) = control
             .serve_reads_until(
                 &store,
                 status.context(),
-                follower.upgrade_schedules.read_node_table_if_due(
-                    DEFAULT_UPGRADE_PARK_RECHECK_INTERVAL,
-                    follower.source,
-                    follower.config.node_failover.as_ref(),
-                    (follower.config.request_timeout, follower.cancel),
-                ),
+                Box::pin(await_follow_preparation_or_mempool_change(
+                    source_request(
+                        follower.config.request_timeout,
+                        follower.cancel,
+                        follower.source.tip_id(),
+                    ),
+                    &mut mempool_hydration_changes,
+                    follower.readiness,
+                    store.event_fence().visible_tip(),
+                )),
             )
-            .await;
+            .await
+        else {
+            continue;
+        };
+        let observed_tip = match tip_read {
+            Ok(tip) => tip,
+            Err(CanonicalFollowError::Source(source_error)) => {
+                recover_from_source_failure!(source_error);
+            }
+            Err(CanonicalFollowError::Cancelled) => return Ok(store),
+            Err(error) => return Err(error),
+        };
+        // Refresh the node's upgrade table whenever the periodic timer is due
+        // or the node's tip changed, and admit any future-only revision before
+        // reading or decoding blocks or checkpoints for `observed_tip`.
+        Box::pin(control.serve_reads_until(
+            &store,
+            status.context(),
+            follower.upgrade_schedules.read_node_table_if_due(
+                (DEFAULT_UPGRADE_PARK_RECHECK_INTERVAL, Some(observed_tip)),
+                follower.source,
+                follower.config.node_failover.as_ref(),
+                (follower.config.request_timeout, follower.cancel),
+            ),
+        ))
+        .await;
         if follower.cancel.is_cancelled() {
             return Ok(store);
         }
         let _ = adopt_pending_upgrade_schedule(&mut store, &mut follower)?;
 
-        let retained_history_gate = retained_history
-            .as_ref()
-            .map_or(RetainedHistoryGate::NotDue, RetainedHistoryCheck::gate);
         let Some(prepared) = control
             .serve_reads_until(
                 &store,
                 || status.context(),
                 Box::pin(await_follow_preparation_or_mempool_change(
-                    prepare_follow_iteration(&store, &follower, retained_history_gate, &status),
+                    read_or_park_follow_iteration(
+                        &store,
+                        &follower,
+                        &status,
+                        (observed_tip, tip_polled_at),
+                    ),
                     &mut mempool_hydration_changes,
                     follower.readiness,
                     store.event_fence().visible_tip(),
@@ -892,7 +972,6 @@ where
             Err(CanonicalFollowError::Cancelled) => return Ok(store),
             Err(error) => return Err(error),
         };
-        let (prepared, due_sample) = prepared;
         if let (Some(check), Some(sample)) = (retained_history.as_mut(), due_sample) {
             check.passed(&sample);
         }
@@ -973,22 +1052,29 @@ where
             return Ok(store);
         }
         // If a prepared block carries a consensus branch that differs from the
-        // admitted schedule, force an immediate primary-table refresh before
-        // committing so a newly-announced upgrade is admitted while the tip is
-        // still below its activation height.
+        // admitted schedule (for instance because the pre-preparation refresh
+        // failed transiently), require a successful primary-table refresh
+        // before committing so we never advance the fence under a stale table.
         if prepared.branch_differs_from_admitted() {
-            control
-                .serve_reads_until(
-                    &store,
-                    status.context(),
-                    follower.upgrade_schedules.refresh_node_table_now(
-                        DEFAULT_UPGRADE_PARK_RECHECK_INTERVAL,
-                        follower.source,
-                        follower.config.node_failover.as_ref(),
-                        (follower.config.request_timeout, follower.cancel),
-                    ),
-                )
-                .await;
+            match Box::pin(control.serve_reads_until(
+                &store,
+                status.context(),
+                follower.upgrade_schedules.require_node_table_refresh(
+                    (DEFAULT_UPGRADE_PARK_RECHECK_INTERVAL, Some(observed_tip)),
+                    follower.source,
+                    follower.config.node_failover.as_ref(),
+                    (follower.config.request_timeout, follower.cancel),
+                ),
+            ))
+            .await
+            {
+                Ok(()) => {}
+                Err(CanonicalFollowError::Source(source_error)) => {
+                    recover_from_source_failure!(source_error);
+                }
+                Err(CanonicalFollowError::Cancelled) => return Ok(store),
+                Err(error) => return Err(error),
+            }
             if follower.cancel.is_cancelled() {
                 return Ok(store);
             }
@@ -1457,38 +1543,6 @@ where
     })
 }
 
-/// Prepares one follow iteration under the retained-history `gate`.
-///
-/// A due check runs before any other read, so a node short of the floor is
-/// not read from, and when it passes, the sample comes back with the
-/// iteration.
-/// The check right before an append or replacement commits runs in the
-/// follow loop, after the control drain.
-async fn prepare_follow_iteration<Source>(
-    store: &RocksDbCanonicalStore,
-    follower: &CanonicalFollower<'_, Source>,
-    gate: RetainedHistoryGate,
-    status: &FollowStatus,
-) -> Result<(FollowIteration, Option<RetainedHistorySample>), CanonicalFollowError>
-where
-    Source: NodeSource,
-{
-    if gate == RetainedHistoryGate::NotDue {
-        return Ok((
-            read_or_park_follow_iteration(store, follower, status).await?,
-            None,
-        ));
-    }
-    let settled_tip = store.append_anchor()?.settled_tip();
-    let sample = retained_history_sample(store, follower, settled_tip).await?;
-    if let Some(shortfall) = sample.shortfall {
-        return Ok((FollowIteration::RetainedHistoryShortfall(shortfall), None));
-    }
-    Ok((
-        read_or_park_follow_iteration(store, follower, status).await?,
-        Some(sample),
-    ))
-}
 
 /// Admits the node's latest activation table into the canonical store when it
 /// differs from the admitted schedule and is a future-only revision from
@@ -1572,12 +1626,21 @@ async fn read_or_park_follow_iteration<Source>(
     store: &RocksDbCanonicalStore,
     follower: &CanonicalFollower<'_, Source>,
     status: &FollowStatus,
+    tip_observation: (BlockId, Instant),
 ) -> Result<FollowIteration, CanonicalFollowError>
 where
     Source: NodeSource,
 {
     let mut tip_evidence = TipConfirmation::Unconfirmed;
-    let error = match read_follow_iteration(store, follower, status, &mut tip_evidence).await {
+    let error = match read_follow_iteration(
+        store,
+        follower,
+        status,
+        tip_observation,
+        &mut tip_evidence,
+    )
+    .await
+    {
         Ok(iteration) => return Ok(iteration),
         Err(error) => error,
     };
@@ -1657,6 +1720,7 @@ async fn read_follow_iteration<Source>(
     store: &RocksDbCanonicalStore,
     follower: &CanonicalFollower<'_, Source>,
     status: &FollowStatus,
+    (observed_tip, tip_polled_at): (BlockId, Instant),
     tip_evidence: &mut TipConfirmation,
 ) -> Result<FollowIteration, CanonicalFollowError>
 where
@@ -1669,8 +1733,6 @@ where
     let boundary = follower.upgrade_schedules.boundary();
     let replacement_boundary = status.upgrade_park.replacement_bound(boundary);
     let anchor = store.append_anchor()?;
-    let tip_polled_at = Instant::now();
-    let observed_tip = source_request(config.request_timeout, cancel, source.tip_id()).await?;
     let local_tip = anchor.event_fence().visible_tip();
     if local_tip != observed_tip {
         update_follow_wait(
