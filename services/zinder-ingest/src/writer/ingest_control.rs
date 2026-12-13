@@ -402,8 +402,11 @@ fn spawn_visible_chain_event_stream_rereading_after(
                 .await
             {
                 Ok(page) if page.events.is_empty() => {
+                    // The page's own fence, not the subscription's current
+                    // head: a commit made after the page was read but before
+                    // this task resumed must end the wait at once.
+                    let read_through = page.writer.fence.chain_event_sequence();
                     let mut event_head = page.event_head;
-                    let read_through = event_head.current_head_sequence();
                     tokio::select! {
                         () = tokio::time::sleep(idle_reread) => {}
                         () = async {
@@ -1057,6 +1060,66 @@ mod tests {
         let event = tokio::time::timeout(Duration::from_secs(5), events.next())
             .await
             .map_err(|_| "the idle stream waited for its re-read")?
+            .ok_or("the stream ended")??;
+        assert_eq!(event.event_sequence, published_sequence + 1);
+
+        drop(events);
+        owner.abort();
+        let _ = owner.await;
+        Ok(())
+    }
+
+    /// A commit made after the owner answered the stream's empty page, but
+    /// before the stream resumed, is sent at once too.
+    #[tokio::test]
+    async fn a_commit_between_an_empty_page_and_the_wait_is_sent_without_waiting_for_the_reread()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let chain =
+            zinder_testkit::ChainFixture::new(zinder_core::Network::ZcashRegtest).extend_blocks(4);
+        let activations = zinder_testkit::sample_regtest_upgrade_activations();
+        let mut writer = zinder_testkit::CanonicalWriterFixture::publish(
+            &zinder_testkit::CanonicalBaseline::new(&chain).through(BlockHeight::new(3)),
+            &activations,
+        )?;
+        let published_sequence = writer
+            .canonical_primary()?
+            .event_fence()
+            .chain_event_sequence();
+        let (canonical, mut commands) = canonical_control_channel();
+        let owner = tokio::spawn(async move {
+            let mut appended = false;
+            while let Some(command) = commands.recv().await {
+                let event_page = matches!(
+                    command,
+                    crate::writer::control::CanonicalControlCommand::IngestEventPage { .. }
+                );
+                let _read = crate::writer::control::answer_canonical_control_read(
+                    writer.canonical_primary()?,
+                    command,
+                    crate::writer::control::WriterStatusContext::CONFIRMED,
+                );
+                // On this single-threaded runtime the stream task cannot run
+                // before the append, so the commit lands between the reply
+                // and the stream's wait.
+                if event_page && !appended {
+                    writer.append_live_block(&chain)?;
+                    appended = true;
+                }
+            }
+            Ok::<(), eyre::Report>(())
+        });
+        let after_cursor = CanonicalEventCursor::at(published_sequence)?
+            .as_bytes()
+            .to_vec();
+        let mut events = spawn_visible_chain_event_stream_rereading_after(
+            canonical,
+            Some(after_cursor),
+            Duration::from_hours(1),
+        );
+
+        let event = tokio::time::timeout(Duration::from_secs(5), events.next())
+            .await
+            .map_err(|_| "the stream waited for its re-read")?
             .ok_or("the stream ended")??;
         assert_eq!(event.event_sequence, published_sequence + 1);
 
