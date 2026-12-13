@@ -583,9 +583,9 @@ async fn run_continuous_wallet_following(
             Ok(RetainedEventPageValidation::Events(events)) => events,
             Err(error) => return Err(rebuild_required_for_expired_cursor(error)),
         };
-        let plan_started = Instant::now();
-        let transition = plan_next_wallet_transition(canonical.get()?, &retained_events)?;
-        record_following_stage(FollowingStage::Plan, plan_started);
+        let transition = timed_following_step(FollowingStage::Plan, || {
+            plan_next_wallet_transition(canonical.get()?, &retained_events)
+        })?;
         let reconciled_source = match timed_following_stage(
             FollowingStage::Apply,
             apply_wallet_transition_with_recovery(
@@ -1366,6 +1366,15 @@ impl FollowingStage {
 fn record_following_stage(stage: FollowingStage, started: Instant) {
     metrics::histogram!(FOLLOWING_STAGE_DURATION_METRIC, "stage" => stage.as_str())
         .record(started.elapsed());
+}
+
+/// Runs `step` and records its wall time as `stage`, whatever it returns,
+/// like [`timed_following_stage`] for a step that does not wait.
+fn timed_following_step<T>(stage: FollowingStage, step: impl FnOnce() -> T) -> T {
+    let started = Instant::now();
+    let output = step();
+    record_following_stage(stage, started);
+    output
 }
 
 /// Awaits `step` and records its wall time as `stage`, whatever it returns,
@@ -2373,7 +2382,7 @@ mod tests {
         plan_next_wallet_transition, reconciliation_ranges, record_following_stage,
         record_transition_step, report_writer_fence_lag, require_bounded_reconciliation_replay,
         resulting_epoch_for_transition, secondary_holds_unapplied_events, timed_following_stage,
-        validate_one_retained_event_page, wallet_source_identity_from_fence,
+        timed_following_step, validate_one_retained_event_page, wallet_source_identity_from_fence,
     };
     use zinder_proto::v1::ingest::{
         CanonicalEventBlockRange, CanonicalEventPageResponse, CanonicalRetainedEventKind,
@@ -2562,6 +2571,23 @@ mod tests {
                 "zinder_projector_following_stage_duration_seconds_count{stage=\"event_page\"} 1"
             ),
             "missing the failed step in {rendered}"
+        );
+    }
+
+    #[test]
+    fn a_timed_following_step_records_a_plan_that_fails() {
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let output: Result<(), &str> = metrics::with_local_recorder(&recorder, || {
+            timed_following_step(FollowingStage::Plan, || Err("invalid event page"))
+        });
+        assert_eq!(output, Err("invalid event page"));
+        let rendered = handle.render();
+        assert!(
+            rendered.contains(
+                "zinder_projector_following_stage_duration_seconds_count{stage=\"plan\"} 1"
+            ),
+            "missing the failed plan in {rendered}"
         );
     }
 
