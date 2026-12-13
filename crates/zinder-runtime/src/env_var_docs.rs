@@ -981,9 +981,11 @@ const QUERY_COMPAT_DOCS: &[EnvVarDoc] = &[
         sensitive: false,
         description: "Exact canonical replacement-depth identity expected by native query. Must \
                       be greater than zero and match the canonical writer. On PostgreSQL storage \
-                      it is the smallest window the reader admits, `ServerInfo` reports the \
-                      writer's window, and under the `light-wallet` profile it defaults to \
-                      `compat.reorg_window_blocks`. Defaults to 1000.",
+                      it is the smallest window the reader admits, and `ServerInfo` reports the \
+                      writer's window. Defaults to 1000, except that `zinder serve` with the \
+                      `light-wallet` profile defaults it to `compat.reorg_window_blocks`. A \
+                      standalone `zinder run query` does not inherit that value and refuses a \
+                      PostgreSQL store whose window is smaller than its own.",
     },
     EnvVarDoc {
         name: "ZINDER_QUERY__PAIR_CONVERGENCE_ATTEMPTS",
