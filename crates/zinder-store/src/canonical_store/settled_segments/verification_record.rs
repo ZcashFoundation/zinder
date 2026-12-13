@@ -581,7 +581,7 @@ impl SegmentVerificationRecord {
         for (entry, outcome) in entries.iter().zip(outcomes) {
             match outcome.payloads {
                 StridePayloads::Recorded(admission) => {
-                    record.push(entry, outcome.stamps, admission)
+                    record.push(entry, outcome.stamps, admission);
                 }
                 StridePayloads::Streamed => record.record_streamed(entry, outcome.stamps),
                 StridePayloads::Deferred => deferred.push(DeferredStride {
@@ -593,6 +593,10 @@ impl SegmentVerificationRecord {
             expected_prev_hash = Some(entry.end_block.hash);
         }
         (record, deferred)
+    }
+
+    pub(super) fn verified_strides(&self) -> usize {
+        self.strides.len()
     }
 
     pub(super) fn record_streamed(

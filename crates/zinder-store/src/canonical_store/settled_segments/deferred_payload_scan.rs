@@ -5,19 +5,24 @@
 //! from overwriting a newer writer's record.
 
 use std::{
-    sync::Arc,
+    ops::ControlFlow,
+    sync::{
+        Arc,
+        mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError},
+    },
     thread::JoinHandle,
     time::{Duration, Instant},
 };
 
-use parking_lot::{Condvar, Mutex};
 use zinder_core::BlockHash;
+
+use crate::SettledShieldedSegmentError;
 
 use super::{
     SettledSegmentsError,
     cache::SettledSegmentReaderCache,
     layout::SettledSegmentIndexEntry,
-    snapshot::DeferredStrideVerifier,
+    snapshot::StrideVerifier,
     verification_record::{RecordIo, SegmentVerificationRecord, StrideFileStamps},
 };
 
@@ -129,7 +134,7 @@ pub(crate) struct DeferredPayloadScan {
     strides: Vec<DeferredStride>,
     record_io: RecordIo,
     #[cfg(all(test, target_os = "linux"))]
-    pub(super) pause_on_first_stride: Option<std::sync::mpsc::Sender<()>>,
+    pub(super) pause_on_frame: Option<(usize, Sender<()>)>,
 }
 
 impl DeferredPayloadScan {
@@ -145,51 +150,36 @@ impl DeferredPayloadScan {
             strides,
             record_io,
             #[cfg(all(test, target_os = "linux"))]
-            pause_on_first_stride: None,
+            pause_on_frame: None,
         }
     }
 
     /// Starts the scan on its own thread. Dropping the returned handle stops it.
     pub(crate) fn spawn(self) -> Result<DeferredPayloadScanHandle, SettledSegmentsError> {
-        let stop = Arc::new(StopSignal::default());
-        let thread_stop = Arc::clone(&stop);
+        let (running, stop) = mpsc::channel();
         let dispatch = tracing::dispatcher::get_default(Clone::clone);
         let thread = std::thread::Builder::new()
             .name("zinder-vouch".to_owned())
             .spawn(move || {
-                tracing::dispatcher::with_default(&dispatch, || self.run(&thread_stop));
+                tracing::dispatcher::with_default(&dispatch, || self.run(&stop));
             })?;
         Ok(DeferredPayloadScanHandle {
-            stop,
-            thread: Some(thread),
+            worker: Some((running, thread)),
         })
     }
 
-    fn run(mut self, stop: &StopSignal) {
+    fn run(mut self, stop: &Receiver<()>) {
         let started = Instant::now();
-        let _gauge = DeferredStrideGauge::start(self.strides.len());
-        tracing::info!(
-            target: "zinder::store",
-            event = "settled_segment_payload_verification_started",
-            strides = self.strides.len(),
-            "streaming the payloads of settled segments admitted before their first full verification"
-        );
         let mut tally = ScanTally::default();
-        match self.scan(stop, &mut tally) {
-            Ok(()) => {
-                self.write_record();
-                self.record_failure(&mut tally, true);
-            }
-            Err(error) => {
-                // Without its directories no stride can be verified; the next
-                // admission reports why.
-                tracing::error!(
-                    target: "zinder::store",
-                    event = "settled_segment_payload_verification_failed",
-                    %error,
-                    "could not open the settled segment directories to verify deferred payloads"
-                );
-            }
+        if let Err(error) = self.scan(stop, &mut tally) {
+            tracing::error!(
+                target: "zinder::store",
+                event = "settled_segment_payload_verification_not_started",
+                strides = self.strides.len(),
+                %error,
+                "could not open the settled segment directories to verify deferred payloads"
+            );
+            return;
         }
         tracing::info!(
             target: "zinder::store",
@@ -204,28 +194,43 @@ impl DeferredPayloadScan {
 
     fn scan(
         &mut self,
-        stop: &StopSignal,
+        stop: &Receiver<()>,
         tally: &mut ScanTally,
     ) -> Result<(), SettledSegmentsError> {
-        let verifier = DeferredStrideVerifier::open(&self.strides, &self.cache)?;
-        let pacer = ScanPacer::new(stop);
-        let pace = |bytes| pacer.consumed(bytes);
+        let verifier = StrideVerifier::for_deferred(&self.strides, &self.cache)?;
+        let _gauge = DeferredStrideGauge::start(self.strides.len());
+        tracing::info!(
+            target: "zinder::store",
+            event = "settled_segment_payload_verification_started",
+            strides = self.strides.len(),
+            "streaming the payloads of settled segments admitted before their first full verification"
+        );
+        let mut pacer = ScanPacer::new(stop);
         let mut last_write = Instant::now();
+        let mut saved = self.record.verified_strides();
         for stride in &self.strides {
-            if stop.raised() {
+            if pacer.stopped() {
                 break;
             }
-            #[cfg(all(test, target_os = "linux"))]
-            if let Some(started) = self.pause_on_first_stride.take() {
-                let _ = started.send(());
-                stop.changed
-                    .wait_while(&mut stop.raised.lock(), |raised| !*raised);
-            }
-            match verifier.verify(stride, &pace) {
+            let mut pace = |bytes| {
+                #[cfg(all(test, target_os = "linux"))]
+                if let Some((remaining, started)) = &mut self.pause_on_frame {
+                    *remaining -= 1;
+                    if *remaining == 0 {
+                        let _ = started.send(());
+                        let _ = stop.recv();
+                    }
+                }
+                pacer.consumed(bytes)
+            };
+            match verifier.verify_deferred(stride, &mut pace) {
                 Ok(stamps) => {
                     self.record.record_streamed(&stride.entry, stamps);
                     tally.vouched += 1;
                     metrics::counter!(DEFERRED_SCANS_METRIC, "outcome" => "vouched").increment(1);
+                }
+                Err(SettledSegmentsError::Shielded(SettledShieldedSegmentError::Cancelled)) => {
+                    break;
                 }
                 Err(error) => {
                     tracing::error!(
@@ -240,13 +245,15 @@ impl DeferredPayloadScan {
                     metrics::counter!(DEFERRED_SCANS_METRIC, "outcome" => "failed").increment(1);
                 }
             }
-            metrics::gauge!(DEFERRED_STRIDES_METRIC).decrement(1.0);
+            set_deferred_stride_gauge(self.strides.len() - tally.vouched - tally.failed);
             self.record_failure(tally, false);
             if last_write.elapsed() >= RECORD_WRITE_INTERVAL {
-                self.write_record();
+                self.write_progress(&mut saved);
                 last_write = Instant::now();
             }
         }
+        self.write_progress(&mut saved);
+        self.record_failure(tally, true);
         Ok(())
     }
 
@@ -277,14 +284,18 @@ impl DeferredPayloadScan {
         }
     }
 
-    fn write_record(&self) {
-        if let Err(error) = (self.record_io.write)(&self.record, self.cache.root_dir()) {
-            tracing::warn!(
+    fn write_progress(&self, saved: &mut usize) {
+        if *saved == self.record.verified_strides() {
+            return;
+        }
+        match (self.record_io.write)(&self.record, self.cache.root_dir()) {
+            Ok(()) => *saved = self.record.verified_strides(),
+            Err(error) => tracing::warn!(
                 target: "zinder::store",
                 event = "segment_verification_record_not_written",
                 %error,
                 "could not record deferred settled segment verification, so the next admission defers those strides again"
-            );
+            ),
         }
     }
 }
@@ -320,60 +331,56 @@ impl Drop for DeferredStrideGauge {
 ///
 /// The pause lasts at least three times as long as reading the chunk took,
 /// and long enough that the scan stays under [`MAX_SCAN_BYTES_PER_SECOND`].
-/// Once the scan is asked to stop, it reads the rest of its stride without
-/// pausing.
 struct ScanPacer<'a> {
-    stop: &'a StopSignal,
-    chunk: Mutex<PacedChunk>,
-}
-
-struct PacedChunk {
+    stop: &'a Receiver<()>,
     started: Instant,
     bytes: u64,
 }
 
 impl<'a> ScanPacer<'a> {
-    fn new(stop: &'a StopSignal) -> Self {
+    fn new(stop: &'a Receiver<()>) -> Self {
         Self {
             stop,
-            chunk: Mutex::new(PacedChunk {
-                started: Instant::now(),
-                bytes: 0,
-            }),
+            started: Instant::now(),
+            bytes: 0,
         }
     }
 
-    fn consumed(&self, bytes: u64) {
-        let mut chunk = self.chunk.lock();
-        chunk.bytes = chunk.bytes.saturating_add(bytes);
-        if chunk.bytes < SCAN_CHUNK_BYTES {
-            return;
+    fn stopped(&self) -> bool {
+        self.stop.try_recv() != Err(TryRecvError::Empty)
+    }
+
+    fn consumed(&mut self, bytes: u64) -> ControlFlow<()> {
+        if self.stopped() {
+            return ControlFlow::Break(());
         }
-        let busy = chunk.started.elapsed();
-        let at_max_rate = Duration::from_micros(
-            chunk.bytes.saturating_mul(1_000_000) / MAX_SCAN_BYTES_PER_SECOND,
-        );
-        self.stop
-            .wait((busy * PAUSE_PER_BUSY).max(at_max_rate.saturating_sub(busy)));
-        *chunk = PacedChunk {
-            started: Instant::now(),
-            bytes: 0,
-        };
+        self.bytes = self.bytes.saturating_add(bytes);
+        if self.bytes < SCAN_CHUNK_BYTES {
+            return ControlFlow::Continue(());
+        }
+        let busy = self.started.elapsed();
+        let at_max_rate =
+            Duration::from_micros(self.bytes.saturating_mul(1_000_000) / MAX_SCAN_BYTES_PER_SECOND);
+        let pause = (busy * PAUSE_PER_BUSY).max(at_max_rate.saturating_sub(busy));
+        if self.stop.recv_timeout(pause) != Err(RecvTimeoutError::Timeout) {
+            return ControlFlow::Break(());
+        }
+        self.started = Instant::now();
+        self.bytes = 0;
+        ControlFlow::Continue(())
     }
 }
 
-/// A running background scan, stopped and joined when dropped.
+/// Dropping the sole sender cancels the scan, including any pacing wait.
 #[derive(Debug)]
 pub(crate) struct DeferredPayloadScanHandle {
-    stop: Arc<StopSignal>,
-    thread: Option<JoinHandle<()>>,
+    worker: Option<(Sender<()>, JoinHandle<()>)>,
 }
 
 impl DeferredPayloadScanHandle {
-    /// Waits for the scan to finish every stride.
     #[cfg(all(test, target_os = "linux"))]
     pub(crate) fn finish(mut self) {
-        if let Some(thread) = self.thread.take() {
+        if let Some((_running, thread)) = self.worker.take() {
             join_scan(thread);
         }
     }
@@ -381,8 +388,8 @@ impl DeferredPayloadScanHandle {
 
 impl Drop for DeferredPayloadScanHandle {
     fn drop(&mut self) {
-        self.stop.raise();
-        if let Some(thread) = self.thread.take() {
+        if let Some((running, thread)) = self.worker.take() {
+            drop(running);
             join_scan(thread);
         }
     }
@@ -395,31 +402,5 @@ fn join_scan(thread: JoinHandle<()>) {
             event = "settled_segment_payload_verification_panicked",
             "the background scan of deferred settled segment payloads panicked; the strides it had not recorded stay unvouched and the next start defers them again"
         );
-    }
-}
-
-#[derive(Debug, Default)]
-struct StopSignal {
-    raised: Mutex<bool>,
-    changed: Condvar,
-}
-
-impl StopSignal {
-    fn raise(&self) {
-        *self.raised.lock() = true;
-        self.changed.notify_all();
-    }
-
-    fn raised(&self) -> bool {
-        *self.raised.lock()
-    }
-
-    /// Waits up to `timeout`, returning whether the signal was raised.
-    fn wait(&self, timeout: Duration) -> bool {
-        let mut raised = self.raised.lock();
-        if !*raised {
-            let _ = self.changed.wait_for(&mut raised, timeout);
-        }
-        *raised
     }
 }

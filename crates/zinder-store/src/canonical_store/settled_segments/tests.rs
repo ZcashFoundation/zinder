@@ -5141,6 +5141,23 @@ fn the_record_keeps_the_v0_40_layout() -> TestResult {
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn a_failed_scan_without_progress_leaves_the_record_untouched() -> TestResult {
+    use super::verification_record::record_file_stamp;
+
+    let root = TempDir::new()?;
+    let damage = RepinnedDamage::seal(root.path())?;
+    let entries = std::slice::from_ref(damage.victim());
+    let cache = SettledSegmentReaderCache::with_admitted_corpus(root.path(), entries)?;
+    let (_, scan) = admit_deferring(entries, &cache)?;
+    let before = record_file_stamp(root.path()).ok_or("missing admission record")?;
+    scan.ok_or("admission deferred no scan")?.spawn()?.finish();
+    assert!(scan_failure_marked(root.path()));
+    assert_eq!(record_file_stamp(root.path()), Some(before));
+    Ok(())
+}
+
 #[cfg(unix)]
 #[test]
 fn secondaries_cache_a_record_stamp_only_after_reading_the_file() -> TestResult {
@@ -5159,31 +5176,76 @@ fn secondaries_cache_a_record_stamp_only_after_reading_the_file() -> TestResult 
     Ok(())
 }
 
-/// Dropping the handle finishes the current stride and stops before the next.
 #[cfg(target_os = "linux")]
 #[test]
-fn dropping_the_background_scan_stops_it() -> TestResult {
+fn a_scan_that_cannot_open_its_directories_reports_no_completed_work() -> TestResult {
     let root = TempDir::new()?;
-    let entries = seal_multi_test_strides(root.path(), 2, 4, all_modules())?;
+    let entries = seal_multi_test_strides(root.path(), 1, 4, all_modules())?;
     let _verity = simulate_kernel_verity(root.path(), &entries)?;
-
-    let capture = zinder_testkit::LogCapture::install_for_target("zinder::store");
     let cache = SettledSegmentReaderCache::with_admitted_corpus(root.path(), &entries)?;
     let (_, scan) = admit_deferring(&entries, &cache)?;
-    let mut scan = scan.ok_or("admission deferred no scan")?;
-    let (started, in_progress) = std::sync::mpsc::channel();
-    scan.pause_on_first_stride = Some(started);
-    let handle = scan.spawn()?;
-    in_progress.recv_timeout(Duration::from_secs(5))?;
-    drop(handle);
+    let capture = zinder_testkit::LogCapture::install_for_target("zinder::store");
+    fs::rename(segments_root_dir(root.path()), root.path().join("offline"))?;
+    scan.ok_or("admission deferred no scan")?.spawn()?.finish();
+    assert!(capture.any(|event| {
+        event.field("event") == Some("settled_segment_payload_verification_not_started")
+            && event.field("strides") == Some("1")
+    }));
+    assert!(!capture.any(|event| {
+        event.field("event") == Some("settled_segment_payload_verification_finished")
+    }));
+    assert_eq!(recorded_stride_count(root.path())?, 0);
+    assert!(!scan_failure_marked(root.path()));
+    Ok(())
+}
 
-    assert_eq!(recorded_stride_count(root.path())?, 1);
-    let finished = capture
-        .events()
-        .into_iter()
-        .find(|event| event.field("event") == Some("settled_segment_payload_verification_finished"))
-        .ok_or("the scan did not finish when its handle dropped")?;
-    assert_eq!(finished.field("vouched"), Some("1"));
-    assert_eq!(finished.field("remaining"), Some("1"));
+#[cfg(target_os = "linux")]
+#[test]
+fn dropping_the_background_scan_preserves_only_completed_strides() -> TestResult {
+    use super::verification_record::record_file_stamp;
+
+    for (frame, completed) in [(1, 0), (5, 1)] {
+        let root = TempDir::new()?;
+        let entries = seal_multi_test_strides(root.path(), 2, 4, all_modules())?;
+        let _verity = simulate_kernel_verity(root.path(), &entries)?;
+        let capture = zinder_testkit::LogCapture::install_for_target("zinder::store");
+        let cache = SettledSegmentReaderCache::with_admitted_corpus(root.path(), &entries)?;
+        let (_, scan) = admit_deferring(&entries, &cache)?;
+        let before = record_file_stamp(root.path());
+        let mut scan = scan.ok_or("admission deferred no scan")?;
+        let (started, in_progress) = std::sync::mpsc::channel();
+        scan.pause_on_frame = Some((frame, started));
+        let handle = scan.spawn()?;
+        in_progress.recv_timeout(Duration::from_secs(5))?;
+        drop(handle);
+
+        assert!(!scan_failure_marked(root.path()));
+        assert_eq!(recorded_stride_count(root.path())?, completed);
+        if completed == 0 {
+            assert_eq!(record_file_stamp(root.path()), before);
+        }
+        let finished = capture
+            .events()
+            .into_iter()
+            .find(|event| {
+                event.field("event") == Some("settled_segment_payload_verification_finished")
+            })
+            .ok_or("the scan did not finish when its handle dropped")?;
+        assert_eq!(
+            finished.field("vouched"),
+            Some(completed.to_string().as_str())
+        );
+        assert_eq!(finished.field("failed"), Some("0"));
+        assert_eq!(
+            finished.field("remaining"),
+            Some((2 - completed).to_string().as_str())
+        );
+        let (next, scan) = admit_deferring(&entries, &cache)?;
+        assert_eq!((next.rolling, next.deferred), (completed, 2 - completed));
+        scan.ok_or("interrupted stride was not retried")?
+            .spawn()?
+            .finish();
+        assert_eq!(recorded_stride_count(root.path())?, 2);
+    }
     Ok(())
 }

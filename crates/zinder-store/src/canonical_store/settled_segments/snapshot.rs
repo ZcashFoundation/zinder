@@ -4,6 +4,7 @@
 use std::{
     fs::File,
     io::{self, Read as _, Write as _},
+    ops::ControlFlow,
     path::Path,
     sync::{
         Arc,
@@ -182,83 +183,72 @@ fn verify_pinned_segments_internal(
     if entries.is_empty() {
         return Ok(Vec::new());
     }
-    let dirs = open_verification_dirs(root_dir, entries.iter())?;
+    let verifier = StrideVerifier {
+        dirs: open_verification_dirs(root_dir, entries.iter())?,
+        require_fs_verity,
+        cache,
+    };
     let worker_count = std::thread::available_parallelism()
         .map_or(1, std::num::NonZeroUsize::get)
         .min(entries.len())
         .min(MAX_VERIFY_WORKERS);
-    let checks = EntryChecks {
-        require_fs_verity,
-        cache,
-        plan,
-        cross_checked: None,
-        pace: None,
-    };
     if worker_count <= 1 {
         let mut expected_prev_hash: Option<BlockHash> = None;
         let mut outcomes = Vec::with_capacity(entries.len());
         for entry in entries {
             outcomes.push(verify_single_entry_files(
-                &dirs,
+                &verifier,
                 entry,
                 expected_prev_hash,
-                checks,
+                VerificationPass::Admission(plan),
             )?);
             expected_prev_hash = Some(entry.end_block.hash);
         }
         return Ok(outcomes);
     }
-    verify_entries_parallel(&dirs, entries, worker_count, checks)
+    verify_entries_parallel(&verifier, entries, worker_count, plan)
 }
 
-/// Checks every entry of one admission shares.
-#[derive(Clone, Copy)]
-struct EntryChecks<'a> {
+enum VerificationPass<'a> {
+    Admission(&'a SegmentScanPlan),
+    Deferred {
+        cross_checked: &'a StrideFileStamps,
+        pace: &'a mut dyn FnMut(u64) -> ControlFlow<()>,
+    },
+}
+
+pub(super) struct StrideVerifier<'a> {
+    dirs: VerificationDirs,
     require_fs_verity: bool,
     cache: Option<&'a SettledSegmentReaderCache>,
-    plan: &'a SegmentScanPlan,
-    /// Stamps of files whose raw blocks an earlier pass of this process
-    /// already cross-checked against their supplement.
-    cross_checked: Option<&'a StrideFileStamps>,
-    /// Called with the length of each streamed shielded frame.
-    pace: Option<&'a (dyn Fn(u64) + Sync)>,
 }
 
-/// Streams the payloads of the strides an admission deferred, one stride at
-/// a time, and admits each into the reader cache once it passes.
-pub(super) struct DeferredStrideVerifier<'a> {
-    dirs: VerificationDirs,
-    cache: &'a SettledSegmentReaderCache,
-}
-
-impl<'a> DeferredStrideVerifier<'a> {
-    pub(super) fn open(
+impl<'a> StrideVerifier<'a> {
+    pub(super) fn for_deferred(
         strides: &[DeferredStride],
         cache: &'a SettledSegmentReaderCache,
     ) -> Result<Self, SettledSegmentsError> {
         let dirs =
             open_verification_dirs(cache.root_dir(), strides.iter().map(|stride| &stride.entry))?;
-        Ok(Self { dirs, cache })
+        Ok(Self {
+            dirs,
+            require_fs_verity: false,
+            cache: Some(cache),
+        })
     }
 
-    /// Verifies `stride` as an admission that streams every payload does,
-    /// then admits and vouches for its payloads, returning the stamps of the
-    /// files it verified. `pace` receives the length of each streamed frame.
-    pub(super) fn verify(
+    pub(super) fn verify_deferred(
         &self,
         stride: &DeferredStride,
-        pace: &(dyn Fn(u64) + Sync),
+        pace: &mut dyn FnMut(u64) -> ControlFlow<()>,
     ) -> Result<StrideFileStamps, SettledSegmentsError> {
         verify_single_entry_files(
-            &self.dirs,
+            self,
             &stride.entry,
             stride.expected_prev_hash,
-            EntryChecks {
-                require_fs_verity: false,
-                cache: Some(self.cache),
-                plan: &SegmentScanPlan::scan_all(),
-                cross_checked: Some(&stride.stamps),
-                pace: Some(pace),
+            VerificationPass::Deferred {
+                cross_checked: &stride.stamps,
+                pace,
             },
         )
         .map(|outcome| outcome.stamps)
@@ -266,10 +256,10 @@ impl<'a> DeferredStrideVerifier<'a> {
 }
 
 fn verify_entries_parallel(
-    dirs: &VerificationDirs,
+    verifier: &StrideVerifier<'_>,
     entries: &[SettledSegmentIndexEntry],
     worker_count: usize,
-    checks: EntryChecks<'_>,
+    plan: &SegmentScanPlan,
 ) -> Result<Vec<StrideVerification>, SettledSegmentsError> {
     let next_idx = AtomicUsize::new(0);
     let failed = AtomicBool::new(false);
@@ -286,7 +276,12 @@ fn verify_entries_parallel(
                     };
                     let expected_prev_hash =
                         idx.checked_sub(1).map(|prev| entries[prev].end_block.hash);
-                    match verify_single_entry_files(dirs, entry, expected_prev_hash, checks) {
+                    match verify_single_entry_files(
+                        verifier,
+                        entry,
+                        expected_prev_hash,
+                        VerificationPass::Admission(plan),
+                    ) {
                         Ok(outcome) => outcomes.lock()[idx] = Some(outcome),
                         Err(err) => {
                             failed.store(true, Ordering::Release);
@@ -749,36 +744,36 @@ struct ShieldedEntryContext<'a> {
 }
 
 fn verify_single_entry_files(
-    dirs: &VerificationDirs,
+    verifier: &StrideVerifier<'_>,
     entry: &SettledSegmentIndexEntry,
     expected_prev_hash: Option<BlockHash>,
-    checks: EntryChecks<'_>,
+    pass: VerificationPass<'_>,
 ) -> Result<StrideVerification, SettledSegmentsError> {
-    let EntryChecks {
-        require_fs_verity,
-        cache,
-        plan,
-        cross_checked,
-        pace,
-    } = checks;
-    let constrained = cache.is_some_and(SettledSegmentReaderCache::constrained);
     let (readers, stamps) = open_entry_readers(
         entry,
-        open_entry_files(dirs, entry)?,
-        require_fs_verity,
-        constrained,
+        open_entry_files(&verifier.dirs, entry)?,
+        verifier.require_fs_verity,
+        verifier
+            .cache
+            .is_some_and(SettledSegmentReaderCache::constrained),
     )?;
-    let payloads = plan.payload_scan(entry, &stamps, readers.kernel_verified());
-    let scan_payloads = payloads == StridePayloads::Streamed;
     let shielded_reader = &readers.shielded;
-    // Kernel-verified reads skip the first-read payload digest, so a scan
-    // checks every payload digest even when `fs-verity` protects the file.
-    if scan_payloads {
-        match pace {
-            Some(pace) => shielded_reader.verify_full_payload_paced(pace)?,
-            None => shielded_reader.verify_full_payload()?,
+    let (payloads, cross_check) = match pass {
+        VerificationPass::Admission(plan) => {
+            let payloads = plan.payload_scan(entry, &stamps, readers.kernel_verified());
+            if payloads == StridePayloads::Streamed {
+                shielded_reader.verify_full_payload()?;
+            }
+            (payloads, !matches!(payloads, StridePayloads::Recorded(_)))
         }
-    }
+        VerificationPass::Deferred {
+            cross_checked,
+            pace,
+        } => {
+            shielded_reader.verify_full_payload_paced(pace)?;
+            (StridePayloads::Streamed, !cross_checked.same_files(&stamps))
+        }
+    };
     let first_prev_hash = shielded_reader.first_previous_block_hash()?;
     let shielded_hashes = shielded_reader.read_all_block_hashes()?;
     let first_shielded = read_authenticated_shielded_block(
@@ -795,9 +790,8 @@ fn verify_single_entry_files(
         first_prev_hash,
         first_shielded: &first_shielded,
         last_shielded: last_shielded.as_ref(),
-        scan_payloads,
-        cross_check: !matches!(payloads, StridePayloads::Recorded(_))
-            && !cross_checked.is_some_and(|checked| checked.same_files(&stamps)),
+        scan_payloads: payloads == StridePayloads::Streamed,
+        cross_check,
     };
     if let (Some(sup_reader), Some(sup_id)) = (&readers.supplement, &entry.supplement_identity) {
         verify_supplement_linkage(&ctx, sup_reader, sup_id)?;
@@ -806,7 +800,7 @@ fn verify_single_entry_files(
         verify_raw_block_linkage(&ctx, raw_reader, raw_id, readers.supplement.as_ref())?;
     }
 
-    if let Some(target_cache) = cache {
+    if let Some(target_cache) = verifier.cache {
         let EntryReaders {
             mut shielded,
             supplement,

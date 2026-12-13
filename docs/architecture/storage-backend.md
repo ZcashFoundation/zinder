@@ -270,9 +270,10 @@ digest on first use unless the primary already verified the file in full.
 The primary tracks verified files in its reader cache. A secondary loads the
 primary's verification record at open and refreshes it on catch-up when the
 record changes or the corpus grows. If it cannot read the primary's database
-identity, it keeps first-read checks and retries on a later catch-up. A new
-reader can skip these checks only if the pinned entry and the shielded
-file's inode, length, and modification time match. A secondary reader opened
+identity or verification record, it keeps first-read checks and retries on
+a later catch-up. A new reader can skip these checks only if the pinned
+entry and the shielded file's inode, length, and modification time match.
+A secondary reader opened
 before verification keeps its first-read checks for its lifetime, even when
 later generations share it.
 
@@ -326,15 +327,19 @@ ages would defeat the rolling verification bound.
 After the writer accepts the store and checks retained history, one
 `zinder-vouch` thread scans deferred strides in height order. For each
 16 MiB of payloads, it pauses for at least three times the read and
-verification time and targets an average of at most 64 MiB/s. It records
-only fully verified strides, writing progress at intervals of at least five
-seconds and once more on exit. On shutdown the writer wakes the thread,
-lets it finish its current stride without further pauses, and joins it
-before releasing the RocksDB lock.
+verification time and targets an average of at most 64 MiB/s. It saves new
+progress at most once every five seconds and flushes any remaining progress
+on exit. Only fully verified strides enter the record.
+
+On shutdown the writer wakes the worker if it is waiting. The worker checks
+for shutdown after each shielded frame. An interrupted stride stays out of
+the record for a later start to retry. The writer joins the worker before
+releasing the RocksDB lock.
 
 Only recorded strides enter the 32-admission rotation. Repeated short runs
-can postpone the first full scan indefinitely. If the thread cannot start,
-the writer logs `settled_segment_payload_verification_not_started` and
+can postpone the first full scan indefinitely. If the worker cannot start
+or open the segment directories, the writer logs
+`settled_segment_payload_verification_not_started` and
 continues serving. Unverified strides retain first-read digest checks and
 remain eligible for a later scan.
 
