@@ -1,0 +1,7 @@
+kind: fixed
+body: '`zinder-client` compact-block sync now checks the last block of each call when the call ends. A last block from another fork ends the stream with `CompactBlockSyncRewindRequired` and a checkpoint at the highest delivered block still on the chain, keeping the call''s earlier blocks. Before, the next sync blamed it and, below settlement, returned `CompactBlockSyncBasisChanged` with no rewind point.'
+time: 2026-12-13T07:58:05Z
+custom:
+    Bump: patch
+    PR: "1183"
+    Upgrade: compatible
