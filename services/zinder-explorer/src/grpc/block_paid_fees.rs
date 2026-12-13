@@ -80,8 +80,11 @@ impl FeeHydrationBudget {
         );
     }
 
+    /// Charges a block's fee inputs. An exhausted parent-replay budget does
+    /// not refuse them, because a recorded block resolves its inputs without
+    /// replaying parents.
     fn reserve_block_inputs(&mut self, block_index: usize, inputs: &BlockFeeInputs) -> bool {
-        if self.inputs_exhausted || self.parents_exhausted {
+        if self.inputs_exhausted {
             self.record_exhaustion(block_index);
             return false;
         }
@@ -979,6 +982,28 @@ mod tests {
     enum SpentOutputRecord {
         Absent,
         Recorded,
+        /// Every block but the tip is recorded, as while recording trails it.
+        BelowTip,
+    }
+
+    fn record_spent_outputs_below_tip(
+        writer: &zinder_testkit::CanonicalWriterFixture,
+        tip: BlockHeight,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let primary = writer.canonical_primary()?;
+        let mut resolver = zinder_store::SpentOutputResolver::default();
+        while let Some(range) = primary.next_unrecorded_spent_output_range()? {
+            let Some(end) = tip.value().checked_sub(1).map(BlockHeight::new) else {
+                break;
+            };
+            if range.start > end {
+                break;
+            }
+            let range = zinder_core::BlockHeightRange::inclusive(range.start, range.end.min(end));
+            let run = primary.resolve_spent_outputs(&mut resolver, range)?;
+            primary.commit_spent_outputs(&run)?;
+        }
+        Ok(())
     }
 
     fn build_fee_fixture(
@@ -1039,8 +1064,15 @@ mod tests {
             &zinder_testkit::CanonicalBaseline::new(&chain),
             &sample_regtest_upgrade_activations(),
         )?;
-        if record == SpentOutputRecord::Recorded {
-            writer.record_spent_outputs()?;
+        match record {
+            SpentOutputRecord::Absent => {}
+            SpentOutputRecord::Recorded => {
+                writer.record_spent_outputs()?;
+            }
+            SpentOutputRecord::BelowTip => {
+                let tip = blocks.last().ok_or("the fixture has no blocks")?.height;
+                record_spent_outputs_below_tip(&writer, tip)?;
+            }
         }
         let mut store_fixture = writer.into_serving_store_fixture()?;
         let (canonical_reader, _wallet_reader) = store_fixture.take_readers()?;
@@ -1167,6 +1199,35 @@ mod tests {
             paid_fees,
             vec![Some(0), Some(10_000), Some(5_000), Some(3_000)]
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn recorded_blocks_resolve_after_an_unrecorded_block_exhausts_parent_replays()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let fixture = build_fee_fixture(SpentOutputRecord::BelowTip)?;
+        let mut matched: Vec<_> = [fixture.headers[3], fixture.headers[2], fixture.headers[1]]
+            .into_iter()
+            .map(|(height, hash, bits)| (height, hash, bits, empty_summary(height)))
+            .collect();
+        let mut budget = FeeHydrationBudget {
+            subbatch_blocks: 1,
+            remaining_parent_replays: 0,
+            ..FeeHydrationBudget::default()
+        };
+        hydrate_coinbase_and_paid_fees_with_budget(
+            &fixture.canonical_store,
+            fixture.epoch,
+            &mut matched,
+            &mut budget,
+        )
+        .await?;
+        let paid_fees: Vec<_> = matched
+            .into_iter()
+            .map(|(_, _, _, summary)| summary.paid_fees_collected_zat)
+            .collect();
+        assert_eq!(paid_fees, vec![None, Some(5_000), Some(10_000)]);
+        assert_eq!(budget.first_exhausted_index, Some(0));
         Ok(())
     }
 
