@@ -418,12 +418,13 @@ impl ReplayStores {
     }
 
     /// Applies `reorg` the way `zinder-projector` applies one retained event,
-    /// returning the wallet transition's own outcome.
+    /// returning the wallet transition's own outcome and how long the log
+    /// sync after an admitted transition took.
     pub(super) fn apply_retained_reorg(
         &mut self,
         reorg: &RetainedReorg,
         max_logical_bytes: NonZeroU64,
-    ) -> Result<Result<(), RocksDbWalletError>, BenchError> {
+    ) -> Result<(Result<(), RocksDbWalletError>, Duration), BenchError> {
         let replay_rows = self
             .secondary
             .scan_canonical_replay_range(reorg.event.committed_range())?;
@@ -436,10 +437,11 @@ impl ReplayStores {
             replay_rows,
             || false,
         );
+        let sync_started = Instant::now();
         if outcome.is_ok() {
             self.wallet.sync_published_transitions()?;
         }
-        Ok(outcome)
+        Ok((outcome, sync_started.elapsed()))
     }
 
     /// Applies the one-block append that follows the applied reorg.

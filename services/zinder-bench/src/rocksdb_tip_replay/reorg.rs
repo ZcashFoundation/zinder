@@ -478,7 +478,7 @@ fn apply_wallet_reorg(
     let tickers_before = stores.wallet_tickers();
     let memory = MemoryProbe::start();
     let transition_started = Instant::now();
-    let outcome =
+    let (outcome, log_sync) =
         stores.apply_retained_reorg(&reorg, plan.settings.max_transition_logical_bytes)?;
     let elapsed = transition_started.elapsed();
     let memory = memory.finish();
@@ -504,7 +504,7 @@ fn apply_wallet_reorg(
                     plan.settings.max_transition_logical_bytes.get(),
                     elapsed,
                     memory,
-                    footprint,
+                    (footprint, log_sync),
                     WalletRecord::from(&finished.wallet),
                 ),
                 Some(IoModes::from(&finished.io_modes)),
@@ -776,6 +776,7 @@ struct FootprintReport {
     batch_records: u64,
     batch_bytes: u64,
     durable_point_reads: u64,
+    /// The batch write and the log sync after it.
     write_seconds: f64,
     /// `elapsed_seconds` less the write: planning and building the batch.
     plan_seconds: f64,
@@ -786,9 +787,10 @@ impl WalletTransitionReport {
         limit_bytes: u64,
         elapsed: Duration,
         memory: MemoryObservation,
-        footprint: WalletTransitionFootprint,
+        (footprint, log_sync): (WalletTransitionFootprint, Duration),
         final_wallet: WalletRecord,
     ) -> Self {
+        let write = footprint.write_duration + log_sync;
         Self {
             limit_bytes,
             outcome: TransitionOutcome::Admitted,
@@ -800,10 +802,8 @@ impl WalletTransitionReport {
                 batch_records: footprint.batch_records,
                 batch_bytes: footprint.batch_bytes,
                 durable_point_reads: footprint.durable_point_reads,
-                write_seconds: footprint.write_duration.as_secs_f64(),
-                plan_seconds: elapsed
-                    .saturating_sub(footprint.write_duration)
-                    .as_secs_f64(),
+                write_seconds: write.as_secs_f64(),
+                plan_seconds: elapsed.saturating_sub(write).as_secs_f64(),
             }),
             elapsed_seconds: elapsed.as_secs_f64(),
             memory,
