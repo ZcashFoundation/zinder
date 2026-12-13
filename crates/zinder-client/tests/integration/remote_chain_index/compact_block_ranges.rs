@@ -194,6 +194,10 @@ enum CallFailure {
     /// Sends a matching header, a block from another fork at the call's
     /// first height, and then that height again.
     RepeatsWrongForkBlock,
+    /// Sends a matching header and the requested blocks, but ends the call
+    /// with a block from another fork whose parent is the canonical block
+    /// before it.
+    EndsOnWrongForkBlock,
 }
 
 impl RangeEndpoint {
@@ -582,7 +586,9 @@ impl ServerStreamingService<wallet::CompactBlocksInRangeRequest> for RangeEndpoi
             }
             None
             | Some(
-                CallFailure::FailsAfterFirstBlock(..) | CallFailure::FailsAfterFirstBlockReason(_),
+                CallFailure::FailsAfterFirstBlock(..)
+                | CallFailure::FailsAfterFirstBlockReason(_)
+                | CallFailure::EndsOnWrongForkBlock,
             ) => chain_view(&self.chain, epoch),
         };
         ready(Ok(Response::new(self.chunks(
@@ -635,6 +641,11 @@ impl RangeEndpoint {
             .chain
             .retire_after
             .filter(|height| epoch == EPOCH_ID && (start..=end).contains(height));
+        let wrong_fork_end = matches!(
+            self.failure,
+            Some((height, CallFailure::EndsOnWrongForkBlock)) if height == start
+        )
+        .then_some(end);
         let heights: Vec<u32> = if start <= end {
             (start..=retirement.unwrap_or(end)).collect()
         } else {
@@ -646,11 +657,13 @@ impl RangeEndpoint {
             )),
         };
         let mut chunks = std::iter::once(header)
-            .chain(
-                heights
-                    .into_iter()
-                    .map(|height| block_chunk(&self.chain, epoch, height)),
-            )
+            .chain(heights.into_iter().map(|height| {
+                if wrong_fork_end == Some(height) {
+                    wrong_fork_chunk(&self.chain, epoch, height)
+                } else {
+                    block_chunk(&self.chain, epoch, height)
+                }
+            }))
             .map(Ok)
             .collect::<Vec<_>>();
         if retirement.is_some() {
@@ -2134,5 +2147,70 @@ async fn compact_block_sync_rejects_a_checkpoint_from_another_network_before_rea
         zinder_client::RetryPolicy::ClientError
     );
     assert_eq!(recorded(&mut requests), Vec::<RecordedRange>::new());
+    Ok(())
+}
+
+#[tokio::test]
+async fn compact_block_sync_rewinds_a_wrong_fork_block_that_ends_its_call() -> Result<()> {
+    // Below settlement, the next sync used to report a changed serving basis
+    // with no rewind point.
+    assert_end_of_call_rewind(1_001).await?;
+    // At the visible tip, the next sync used to take the blame.
+    assert_end_of_call_rewind(VISIBLE_TIP).await
+}
+
+/// Syncs a range whose only call ends on a wrong-fork block with a
+/// canonical parent, rolls that block back, and resumes.
+async fn assert_end_of_call_rewind(end: u32) -> Result<()> {
+    let first = end - 10;
+    let (index, mut requests) =
+        RangeEndpoint::spawn(true, Some((first, CallFailure::EndsOnWrongForkBlock))).await?;
+    let range = BlockHeightRange::inclusive(BlockHeight::new(first), BlockHeight::new(end));
+    let mut sync = index.sync_compact_blocks(range, None);
+    let mut applied = Vec::new();
+    let error = loop {
+        match sync
+            .next()
+            .await
+            .ok_or_eyre("the call ended on a wrong-fork block without an error")?
+        {
+            Ok(synced) => applied.push(synced),
+            Err(error) => break error,
+        }
+    };
+    let chain = TestChain::default();
+    let wrong = zinder_client::BlockId::new(
+        BlockHeight::new(end),
+        zinder_core::wire::decode_rpc_block_hash_hex(&wrong_fork_hash(end))?,
+    );
+    assert_eq!(
+        applied.last().map(|synced| synced.checkpoint.block()),
+        Some(wrong)
+    );
+    assert_eq!(error.retry_policy(), RetryPolicy::RewindLocalState);
+    let IndexerError::CompactBlockSyncRewindRequired {
+        last_applied,
+        rewind_to: Some(rewind_to),
+    } = error
+    else {
+        eyre::bail!("expected a rewind to the wrong block's parent, got {error:?}");
+    };
+    assert_eq!(last_applied, wrong);
+    assert_eq!(rewind_to.block(), chain.block_id(end - 1, EPOCH_ID)?);
+    assert_eq!(rewind_to.range_start(), range.start);
+    assert!(sync.next().await.is_none());
+    assert_eq!(recorded(&mut requests), [(first, end, Some(EPOCH_ID))]);
+
+    // The blocks the same call delivered below the wrong one stay applied.
+    applied.retain(|synced| synced.block.height() <= rewind_to.block().height);
+    assert_eq!(applied.len(), 10);
+    let resumed: Vec<_> = index
+        .sync_compact_blocks(range, Some(*rewind_to))
+        .try_collect()
+        .await?;
+    applied.extend(resumed);
+    assert_eq!(applied.len(), 11);
+    assert_chain(&chain, &applied, first)?;
+    assert_eq!(recorded(&mut requests), [(end, end, Some(EPOCH_ID))]);
     Ok(())
 }

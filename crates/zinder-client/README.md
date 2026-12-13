@@ -96,6 +96,12 @@ before the range. If the error carries no checkpoint, establish a trusted
 starting state before opening another range. The method's example rolls back
 and retries a verified rewind once before surfacing a repeated error.
 
+The SDK also checks the last block of each call when the call ends, because no
+later block of that call links to it. If that block is on another fork, even
+below settlement, the stream ends with `CompactBlockSyncRewindRequired` for
+that block. Its checkpoint keeps the call's earlier blocks that are still on
+the chain. Poll the stream until it ends so the check runs.
+
 On `CompactBlockSyncRangeInvalid`, discard the offending call's changes and
 restore the returned checkpoint. This applies even below settlement if the
 call broke the stream contract. If there is no checkpoint, restore the state

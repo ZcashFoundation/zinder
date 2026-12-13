@@ -60,6 +60,14 @@ impl RemoteChainIndex {
     /// survives. If the checkpoint is absent, find a trusted starting state
     /// before opening another range.
     ///
+    /// When a call ends, the SDK checks its last block against that call's
+    /// epoch, because no later block of the call links to it. A last block
+    /// from another fork ends the stream with
+    /// [`IndexerError::CompactBlockSyncRewindRequired`] naming that block.
+    /// The returned checkpoint keeps the call's earlier blocks that are still
+    /// on the chain, even below settlement. Poll the stream until it ends, so
+    /// this check runs before the next sync.
+    ///
     /// [`IndexerError::CompactBlockSyncTargetNotVisible`] and
     /// [`IndexerError::CompactBlockSyncSettlementPending`] leave progress saved.
     /// Retry with backoff when the reader is behind. If the applied
@@ -239,7 +247,9 @@ impl CompactBlockSync {
                 failure.map_error(|error| call_error(error, pin, active.opened_from.as_ref()))
             })?
             else {
-                self.active = None;
+                let opened_from = self.active.take().and_then(|call| call.opened_from);
+                Self::verify_call_end(&self.index, self.checkpoint.as_ref(), opened_from, epoch)
+                    .await?;
                 continue;
             };
             let checkpoint = self.delivered_checkpoint(
@@ -253,6 +263,36 @@ impl CompactBlockSync {
                 chain_epoch: epoch,
             }));
         }
+    }
+
+    /// Verifies the last block a cleanly ended call delivered against the
+    /// call's pinned epoch.
+    ///
+    /// Each block extends the one before it, so a canonical last block
+    /// vouches for the whole call. A last block from another fork has no
+    /// later block in the call to catch it, so the call that delivered it
+    /// takes the blame here: the wallet rolls back to the highest delivered
+    /// block still on the chain and keeps the call's earlier blocks.
+    async fn verify_call_end(
+        index: &RemoteChainIndex,
+        delivered: Option<&CompactBlockSyncCheckpoint>,
+        opened_from: Option<CompactBlockSyncCheckpoint>,
+        epoch: ChainEpoch,
+    ) -> Result<(), IndexerError> {
+        let opened_at = opened_from.map(|checkpoint| checkpoint.block());
+        let Some(delivered) = delivered else {
+            return Ok(());
+        };
+        let applied = delivered.block();
+        if opened_at == Some(applied) || Self::is_canonical(index, applied, epoch).await? {
+            return Ok(());
+        }
+        let rewind = Self::verified_rewind(index, delivered, epoch, opened_at).await?;
+        Err(IndexerError::CompactBlockSyncRewindRequired {
+            last_applied: applied,
+            rewind_to: rewind
+                .map(|block| Box::new(delivered.rewound_to(block, delivered.settled_tip()))),
+        })
     }
 
     fn delivered_checkpoint(
@@ -408,7 +448,7 @@ impl CompactBlockSync {
             return Err(basis_changed());
         }
 
-        let rewind = Self::verified_rewind(index, checkpoint, epoch, protected).await?;
+        let rewind = Self::verified_rewind(index, checkpoint, epoch, Some(protected)).await?;
         Err(IndexerError::CompactBlockSyncRewindRequired {
             last_applied: applied,
             rewind_to: rewind.map(|block| Box::new(checkpoint.rewound_to(block, observed))),
@@ -417,29 +457,35 @@ impl CompactBlockSync {
 
     /// Finds the highest verified canonical block at or below the displaced
     /// last applied block: an applied block from the checkpoint's locator,
-    /// the settled anchor, or the block before the range.
+    /// the `verified` anchor, or the block before the range.
+    ///
+    /// `verified` is an applied block already known to be canonical, such as
+    /// the settled anchor or the position a call opened from. The search
+    /// looks only above it.
     async fn verified_rewind(
         index: &RemoteChainIndex,
         checkpoint: &CompactBlockSyncCheckpoint,
         epoch: ChainEpoch,
-        protected: BlockId,
+        verified: Option<BlockId>,
     ) -> Result<Option<BlockId>, IndexerError> {
         let first = checkpoint.range_start();
         let above_anchor: Vec<BlockId> = checkpoint
             .applied_ancestors()
             .iter()
             .copied()
-            .take_while(|ancestor| ancestor.height > protected.height)
+            .take_while(|ancestor| verified.is_none_or(|anchor| ancestor.height > anchor.height))
             .collect();
         if let Some(recorded) = Self::highest_canonical(index, &above_anchor, epoch).await? {
             return Ok(Some(recorded));
         }
-        if protected.height >= first {
-            return Ok(Some(protected));
+        if let Some(anchor) = verified
+            && anchor.height >= first
+        {
+            return Ok(Some(anchor));
         }
         if let Some(parent) = checkpoint.range_parent()
             && parent.height.next() == Some(first)
-            && (parent == protected || Self::is_canonical(index, parent, epoch).await?)
+            && (verified == Some(parent) || Self::is_canonical(index, parent, epoch).await?)
         {
             return Ok(Some(parent));
         }
