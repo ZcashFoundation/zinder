@@ -165,6 +165,45 @@ pub struct WalletTransitionFootprint {
     pub durable_point_reads: u64,
     /// Time the synchronous batch write took.
     pub write_duration: Duration,
+    /// Time from the start of the transition until its write batch was
+    /// built: admission, rollback, replay, and settlement planning, including
+    /// [`Self::replay_read_duration`].
+    pub plan_duration: Duration,
+    /// Part of [`Self::plan_duration`] spent waiting on the canonical replay
+    /// rows the caller supplied.
+    pub replay_read_duration: Duration,
+    /// Time the control read that re-admits the store right before the write
+    /// took.
+    pub admission_duration: Duration,
+    /// Time the control read that confirms the published control after the
+    /// write took.
+    pub readback_duration: Duration,
+}
+
+/// Replay rows that add the time spent producing each row to a total.
+struct TimedReplayRows<I> {
+    rows: I,
+    elapsed: Duration,
+}
+
+impl<I: Iterator> TimedReplayRows<I> {
+    fn new(rows: impl IntoIterator<IntoIter = I>) -> Self {
+        Self {
+            rows: rows.into_iter(),
+            elapsed: Duration::ZERO,
+        }
+    }
+}
+
+impl<I: Iterator> Iterator for TimedReplayRows<I> {
+    type Item = I::Item;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let started = Instant::now();
+        let row = self.rows.next();
+        self.elapsed += started.elapsed();
+        row
+    }
 }
 
 impl RocksDbWalletStore {
@@ -229,6 +268,7 @@ impl RocksDbWalletStore {
         I: IntoIterator<Item = Result<ValidatedCanonicalBlockReplay, CanonicalStoreError>>,
         Cancel: FnOnce() -> bool,
     {
+        let planning_started = Instant::now();
         self.require_current_ready_control()?;
         let max_logical_bytes = validate_transition_logical_byte_limit(max_logical_bytes)?;
         let observed_source =
@@ -270,7 +310,8 @@ impl RocksDbWalletStore {
             }
         }
 
-        planner.apply_replay_range(event.committed_range(), replay_rows)?;
+        let mut replay_rows = TimedReplayRows::new(replay_rows);
+        planner.apply_replay_range(event.committed_range(), &mut replay_rows)?;
         if planner.current_tip != resulting_fence.visible_tip() {
             return Err(RocksDbWalletError::ProjectionTransitionRejected {
                 reason: "applied replay tip differs from the resulting canonical fence",
@@ -293,6 +334,10 @@ impl RocksDbWalletStore {
         )?;
         self.publish_planned_transition(
             planner.into_publication(source_position)?,
+            PlanningTime {
+                started: planning_started,
+                replay_read: replay_rows.elapsed,
+            },
             cancelled_before_write,
         )
     }
@@ -370,6 +415,7 @@ impl RocksDbWalletStore {
         I: IntoIterator<Item = Result<ValidatedCanonicalBlockReplay, CanonicalStoreError>>,
         Cancel: FnOnce() -> bool,
     {
+        let planning_started = Instant::now();
         self.require_current_ready_control()?;
         let max_logical_bytes = validate_transition_logical_byte_limit(max_logical_bytes)?;
         let observed_source =
@@ -400,7 +446,8 @@ impl RocksDbWalletStore {
             });
         }
         validate_incremental_replay_range(replay_range)?;
-        planner.apply_replay_range(replay_range, replay_rows)?;
+        let mut replay_rows = TimedReplayRows::new(replay_rows);
+        planner.apply_replay_range(replay_range, &mut replay_rows)?;
         if planner.current_tip != target_fence.visible_tip() {
             return Err(RocksDbWalletError::ProjectionTransitionRejected {
                 reason: "reconciled replay tip differs from the target canonical fence",
@@ -430,6 +477,10 @@ impl RocksDbWalletStore {
         )?;
         self.publish_planned_transition(
             planner.into_publication(source_position)?,
+            PlanningTime {
+                started: planning_started,
+                replay_read: replay_rows.elapsed,
+            },
             cancelled_before_write,
         )
     }
@@ -437,6 +488,7 @@ impl RocksDbWalletStore {
     fn publish_planned_transition<Cancel>(
         &mut self,
         publication: PlannedPublication,
+        planning: PlanningTime,
         cancelled_before_write: Cancel,
     ) -> Result<(), RocksDbWalletError>
     where
@@ -471,10 +523,13 @@ impl RocksDbWalletStore {
             zinder_wallet_projection::WALLET_STORE_CONTROL_KEY,
             &encoded_control,
         )?;
+        let plan_duration = planning.started.elapsed();
 
         // Re-admit immediately before publication so a sequential second
         // handle cannot overwrite a newer READY control it did not observe.
+        let admission_started = Instant::now();
         self.require_current_ready_control()?;
+        let admission_duration = admission_started.elapsed();
         if cancelled_before_write() {
             return Err(RocksDbWalletError::ProjectionTransitionCancelled);
         }
@@ -498,7 +553,9 @@ impl RocksDbWalletStore {
         self.block_hash_cache
             .invalidate_from(self.ready_evidence.settled_tip.height);
         self.ready_evidence = ready_evidence;
+        let readback_started = Instant::now();
         let persisted = decode_only_control(&self.bounded_open)?;
+        let readback_duration = readback_started.elapsed();
         if persisted != self.control {
             return Err(RocksDbWalletError::AdmissionChanged {
                 reason: "READY control differs after atomic wallet transition",
@@ -512,6 +569,10 @@ impl RocksDbWalletStore {
             batch_bytes: u64::try_from(batch.size_in_bytes()).unwrap_or(u64::MAX),
             durable_point_reads,
             write_duration,
+            plan_duration,
+            replay_read_duration: planning.replay_read,
+            admission_duration,
+            readback_duration,
         });
         Ok(())
     }
@@ -1342,6 +1403,14 @@ type OverlayKey = (&'static str, Vec<u8>);
 type PlannedRows = BTreeMap<OverlayKey, Option<Vec<u8>>>;
 
 /// A finished plan, ready to publish.
+/// When a transition started planning, and how much of that time went to
+/// its canonical replay rows.
+#[derive(Clone, Copy)]
+struct PlanningTime {
+    started: Instant,
+    replay_read: Duration,
+}
+
 struct PlannedPublication {
     rows: PlannedRows,
     ready_evidence: WalletProjectionReadyEvidence,
@@ -5070,6 +5139,10 @@ mod tests {
                 .last_transition_footprint()
                 .ok_or("a published append records its footprint")?;
             assert_eq!(footprint.durable_point_reads, keys_read, "height {height}");
+            assert!(
+                footprint.plan_duration >= footprint.replay_read_duration,
+                "height {height}: planning includes its replay reads"
+            );
             observed.push((
                 height,
                 AppendWork {

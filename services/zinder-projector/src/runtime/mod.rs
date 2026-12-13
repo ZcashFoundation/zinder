@@ -8,8 +8,13 @@ mod projector_control;
 pub mod recovery;
 
 use std::{
-    ffi::OsString, net::SocketAddr, num::NonZeroU32, path::PathBuf, process::ExitCode, sync::Arc,
-    time::Duration,
+    ffi::OsString,
+    net::SocketAddr,
+    num::NonZeroU32,
+    path::PathBuf,
+    process::ExitCode,
+    sync::Arc,
+    time::{Duration, Instant},
 };
 
 use clap::{Parser, Subcommand};
@@ -32,9 +37,9 @@ use zinder_runtime::{
 };
 use zinder_store::{
     CanonicalActivationSchedule, CanonicalEventCursor, CanonicalEventFence,
-    CanonicalEventHistoryRequest, CanonicalReorgPolicy, CanonicalRetainedEvent,
-    CanonicalStoreError, CanonicalStoreReadyEvidence, RocksDbCanonicalSecondary,
-    SharedSecondaryResources,
+    CanonicalEventHistoryRequest, CanonicalReorgPolicy, CanonicalReplayRangeScan,
+    CanonicalRetainedEvent, CanonicalStoreError, CanonicalStoreReadyEvidence,
+    RocksDbCanonicalSecondary, SharedSecondaryResources,
 };
 use zinder_wallet_projection::{WalletCanonicalSourceIdentity, WalletProjectionSourcePosition};
 use zinder_wallet_rocksdb::{
@@ -525,13 +530,16 @@ async fn run_continuous_wallet_following(
         let wallet_source =
             WalletCanonicalSourceIdentity::from_ready_evidence(wallet.ready_evidence());
         let wallet_event_sequence = wallet_source.source_position().event_sequence;
-        let Some(writer_fence) = converge_on_writer_fence(
-            &mut canonical,
-            &mut canonical_control,
-            &mut following_readiness,
-            Some(wallet_event_sequence),
-            &cancel,
-            config.fence_convergence_timeout,
+        let Some(writer_fence) = timed_following_stage(
+            FollowingStage::Converge,
+            converge_on_writer_fence(
+                &mut canonical,
+                &mut canonical_control,
+                &mut following_readiness,
+                Some(wallet_event_sequence),
+                &cancel,
+                config.fence_convergence_timeout,
+            ),
         )
         .await?
         else {
@@ -571,11 +579,14 @@ async fn run_continuous_wallet_following(
             wallet_source.source_position().tip.height.value(),
             writer_fence.writer_tip_height(),
         );
-        let retained_events = match fetch_retained_event_page_to_target(
-            &mut canonical_control,
-            canonical.get()?,
-            wallet_source,
-            target_fence,
+        let retained_events = match timed_following_stage(
+            FollowingStage::EventPage,
+            fetch_retained_event_page_to_target(
+                &mut canonical_control,
+                canonical.get()?,
+                wallet_source,
+                target_fence,
+            ),
         )
         .await
         {
@@ -588,15 +599,20 @@ async fn run_continuous_wallet_following(
             Ok(RetainedEventPageValidation::Events(events)) => events,
             Err(error) => return Err(rebuild_required_for_expired_cursor(error)),
         };
-        let transition = plan_next_wallet_transition(canonical.get()?, &retained_events)?;
-        let reconciled_source = match apply_wallet_transition_with_recovery(
-            &mut wallet,
-            &mut canonical,
-            &mut canonical_control,
-            wallet_source,
-            transition,
-            config,
-            &cancel,
+        let transition = timed_following_step(FollowingStage::Plan, || {
+            plan_next_wallet_transition(canonical.get()?, &retained_events)
+        })?;
+        let reconciled_source = match timed_following_stage(
+            FollowingStage::Apply,
+            apply_wallet_transition_with_recovery(
+                &mut wallet,
+                &mut canonical,
+                &mut canonical_control,
+                wallet_source,
+                transition,
+                config,
+                &cancel,
+            ),
         )
         .await?
         {
@@ -1258,12 +1274,12 @@ fn apply_next_wallet_transition(
         resulting_epoch_for_transition(canonical, transition)?;
     let expected_result =
         wallet_source_identity_from_fence(transition_fence, resulting_settled_tip);
-    let transition_result = match transition {
+    let (transition_result, replay_open) = match transition {
         NextWalletTransition::ApplyOne(event) => {
             let replay_range = event.committed_range();
             require_bounded_reconciliation_replay(replay_range)?;
-            let replay_rows = canonical.scan_canonical_replay_range(replay_range)?;
-            wallet.apply_canonical_event_range_cancellable(
+            let (replay_rows, replay_open) = open_timed_replay_scan(canonical, replay_range)?;
+            let applied = wallet.apply_canonical_event_range_cancellable(
                 wallet_source,
                 *event,
                 transition_fence,
@@ -1271,7 +1287,8 @@ fn apply_next_wallet_transition(
                 max_logical_bytes,
                 replay_rows,
                 || cancel.is_cancelled(),
-            )
+            );
+            (applied, replay_open)
         }
         NextWalletTransition::ReconcileOverwritten { events, .. } => {
             let common_ancestor = discover_common_ancestor(
@@ -1286,8 +1303,8 @@ fn apply_next_wallet_transition(
                 transition_fence.visible_tip(),
             )?;
             require_bounded_reconciliation_replay(replay_range)?;
-            let replay_rows = canonical.scan_canonical_replay_range(replay_range)?;
-            wallet.reconcile_canonical_event_sequence_cancellable(
+            let (replay_rows, replay_open) = open_timed_replay_scan(canonical, replay_range)?;
+            let reconciled = wallet.reconcile_canonical_event_sequence_cancellable(
                 wallet_source,
                 events,
                 transition_fence,
@@ -1297,11 +1314,12 @@ fn apply_next_wallet_transition(
                 max_logical_bytes,
                 replay_rows,
                 || cancel.is_cancelled(),
-            )
+            );
+            (reconciled, replay_open)
         }
     };
     match transition_result {
-        Ok(()) => wallet.record_resource_gauges(),
+        Ok(()) => record_applied_transition(wallet, replay_open),
         Err(zinder_wallet_rocksdb::RocksDbWalletError::ProjectionTransitionCancelled)
             if cancel.is_cancelled() =>
         {
@@ -1331,6 +1349,141 @@ fn apply_next_wallet_transition(
         source: observed,
         committed_at,
     }))
+}
+
+/// Histogram of the wall time of each step of continuous wallet following.
+const FOLLOWING_STAGE_DURATION_METRIC: &str = "zinder_projector_following_stage_duration_seconds";
+
+/// One step of a continuous-following iteration.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum FollowingStage {
+    /// Converging the canonical secondary on the writer's fence, including
+    /// its writer status read and catch-up rounds.
+    Converge,
+    /// Reading and validating the retained event page past the wallet.
+    EventPage,
+    /// Planning the next wallet transition from the page.
+    Plan,
+    /// Applying and verifying a planned transition.
+    Apply,
+}
+
+impl FollowingStage {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Converge => "converge",
+            Self::EventPage => "event_page",
+            Self::Plan => "plan",
+            Self::Apply => "apply",
+        }
+    }
+}
+
+fn record_following_stage(stage: FollowingStage, started: Instant) {
+    metrics::histogram!(FOLLOWING_STAGE_DURATION_METRIC, "stage" => stage.as_str())
+        .record(started.elapsed());
+}
+
+/// Runs `step` and records its wall time as `stage`, whatever it returns,
+/// like [`timed_following_stage`] for a step that does not wait.
+fn timed_following_step<T>(stage: FollowingStage, step: impl FnOnce() -> T) -> T {
+    let started = Instant::now();
+    let output = step();
+    record_following_stage(stage, started);
+    output
+}
+
+/// Awaits `step` and records its wall time as `stage`, whatever it returns,
+/// so retries, refusals, and errors count toward the stage too.
+async fn timed_following_stage<F: std::future::Future>(
+    stage: FollowingStage,
+    step: F,
+) -> F::Output {
+    let started = Instant::now();
+    let output = step.await;
+    record_following_stage(stage, started);
+    output
+}
+
+/// Histogram of the wall time of each step of one applied wallet transition.
+const TRANSITION_STEP_DURATION_METRIC: &str =
+    "zinder_projector_wallet_transition_step_duration_seconds";
+
+/// Histogram of the durable point reads one applied wallet transition made.
+const TRANSITION_POINT_READS_METRIC: &str = "zinder_projector_wallet_transition_point_reads";
+
+/// One step inside an applied wallet transition.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum TransitionStep {
+    /// Opening the canonical replay scan for the transition's range.
+    ReplayOpen,
+    /// Planning the transition, from its start until its write batch is
+    /// built, waiting on replay rows included.
+    Plan,
+    /// The part of planning spent waiting on canonical replay rows.
+    ReplayRead,
+    /// Re-reading the wallet control right before the write.
+    Admission,
+    /// The synchronous write of the batch.
+    Write,
+    /// Reading the published control back after the write.
+    Readback,
+    /// Sampling the wallet store's resource gauges after the transition.
+    ResourceGauges,
+}
+
+impl TransitionStep {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::ReplayOpen => "replay_open",
+            Self::Plan => "plan",
+            Self::ReplayRead => "replay_read",
+            Self::Admission => "admission",
+            Self::Write => "write",
+            Self::Readback => "readback",
+            Self::ResourceGauges => "resource_gauges",
+        }
+    }
+}
+
+/// Opens the canonical replay scan of `range` and returns how long the open
+/// took, which is recorded only once the transition is applied.
+fn open_timed_replay_scan(
+    canonical: &RocksDbCanonicalSecondary,
+    range: BlockHeightRange,
+) -> Result<(CanonicalReplayRangeScan<'_>, Duration), CanonicalStoreError> {
+    let started = Instant::now();
+    let rows = canonical.scan_canonical_replay_range(range)?;
+    Ok((rows, started.elapsed()))
+}
+
+/// Records the steps of the transition `wallet` just applied, its replay
+/// open included, then samples its resource gauges, timing that too.
+fn record_applied_transition(wallet: &RocksDbWalletFollowingStore, replay_open: Duration) {
+    record_transition_step(TransitionStep::ReplayOpen, replay_open);
+    if let Some(footprint) = wallet.last_transition_footprint() {
+        record_transition_footprint(&footprint);
+    }
+    let started = Instant::now();
+    wallet.record_resource_gauges();
+    record_transition_step(TransitionStep::ResourceGauges, started.elapsed());
+}
+
+fn record_transition_step(step: TransitionStep, elapsed: Duration) {
+    metrics::histogram!(TRANSITION_STEP_DURATION_METRIC, "step" => step.as_str()).record(elapsed);
+}
+
+fn record_transition_footprint(footprint: &zinder_wallet_rocksdb::WalletTransitionFootprint) {
+    record_transition_step(TransitionStep::Plan, footprint.plan_duration);
+    record_transition_step(TransitionStep::ReplayRead, footprint.replay_read_duration);
+    record_transition_step(TransitionStep::Admission, footprint.admission_duration);
+    record_transition_step(TransitionStep::Write, footprint.write_duration);
+    record_transition_step(TransitionStep::Readback, footprint.readback_duration);
+    #[allow(
+        clippy::cast_precision_loss,
+        reason = "a histogram of point reads needs no precision beyond 2^53"
+    )]
+    metrics::histogram!(TRANSITION_POINT_READS_METRIC).record(footprint.durable_point_reads as f64);
 }
 
 /// The settled tip and creation time of the epoch a transition results in.
@@ -2238,14 +2391,14 @@ mod tests {
     use super::{
         CANONICAL_CONTROL_EVENT_PAGE_EVENTS, CanonicalBlockFactsSequenceDigest,
         CanonicalFenceConvergencePolicy, CanonicalFenceLag, CanonicalFenceProbe,
-        FollowingConvergence, FollowingFenceProbe, FollowingReadiness, NextWalletTransition,
-        ProjectorControlTasks, ProjectorError, RetainedEventPageValidation,
-        WalletCanonicalSourceIdentity, WalletProjectionSourcePosition,
+        FollowingConvergence, FollowingFenceProbe, FollowingReadiness, FollowingStage,
+        NextWalletTransition, ProjectorControlTasks, ProjectorError, RetainedEventPageValidation,
+        TransitionStep, WalletCanonicalSourceIdentity, WalletProjectionSourcePosition,
         converge_without_deadline_exit, encode_zinder_native_chain_name, expected_writer_fence,
-        plan_next_wallet_transition, reconciliation_ranges, report_writer_fence_lag,
-        require_bounded_reconciliation_replay, resulting_epoch_for_transition,
-        secondary_holds_unapplied_events, validate_one_retained_event_page,
-        wallet_source_identity_from_fence,
+        plan_next_wallet_transition, reconciliation_ranges, record_following_stage,
+        record_transition_step, report_writer_fence_lag, require_bounded_reconciliation_replay,
+        resulting_epoch_for_transition, secondary_holds_unapplied_events, timed_following_stage,
+        timed_following_step, validate_one_retained_event_page, wallet_source_identity_from_fence,
     };
     use zinder_proto::v1::ingest::{
         CanonicalEventBlockRange, CanonicalEventPageResponse, CanonicalRetainedEventKind,
@@ -2392,6 +2545,97 @@ mod tests {
             block_one_id,
         );
         Ok(())
+    }
+
+    /// Each following step records its wall time under its own `stage`.
+    #[test]
+    fn following_stages_record_their_wall_time_by_stage() {
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        metrics::with_local_recorder(&recorder, || {
+            for stage in [
+                FollowingStage::Converge,
+                FollowingStage::EventPage,
+                FollowingStage::Plan,
+                FollowingStage::Apply,
+            ] {
+                record_following_stage(stage, std::time::Instant::now());
+            }
+        });
+        let rendered = handle.render();
+        for stage in ["converge", "event_page", "plan", "apply"] {
+            assert!(
+                rendered.contains(&format!(
+                    "zinder_projector_following_stage_duration_seconds_count{{stage=\"{stage}\"}} 1"
+                )),
+                "missing {stage} in {rendered}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_timed_following_stage_records_a_step_that_fails() {
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let _guard = metrics::set_default_local_recorder(&recorder);
+        let output: Result<(), &str> =
+            timed_following_stage(FollowingStage::EventPage, async { Err("reconverge") }).await;
+        assert_eq!(output, Err("reconverge"));
+        let rendered = handle.render();
+        assert!(
+            rendered.contains(
+                "zinder_projector_following_stage_duration_seconds_count{stage=\"event_page\"} 1"
+            ),
+            "missing the failed step in {rendered}"
+        );
+    }
+
+    #[test]
+    fn a_timed_following_step_records_a_plan_that_fails() {
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let output: Result<(), &str> = metrics::with_local_recorder(&recorder, || {
+            timed_following_step(FollowingStage::Plan, || Err("invalid event page"))
+        });
+        assert_eq!(output, Err("invalid event page"));
+        let rendered = handle.render();
+        assert!(
+            rendered.contains(
+                "zinder_projector_following_stage_duration_seconds_count{stage=\"plan\"} 1"
+            ),
+            "missing the failed plan in {rendered}"
+        );
+    }
+
+    #[test]
+    fn transition_steps_record_their_wall_time_by_step() {
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let steps = [
+            TransitionStep::ReplayOpen,
+            TransitionStep::Plan,
+            TransitionStep::ReplayRead,
+            TransitionStep::Admission,
+            TransitionStep::Write,
+            TransitionStep::Readback,
+            TransitionStep::ResourceGauges,
+        ];
+        metrics::with_local_recorder(&recorder, || {
+            for step in steps {
+                record_transition_step(step, std::time::Duration::from_millis(1));
+            }
+        });
+        let rendered = handle.render();
+        for step in steps {
+            assert!(
+                rendered.contains(&format!(
+                    "zinder_projector_wallet_transition_step_duration_seconds_count{{step=\"{}\"}} 1",
+                    step.as_str()
+                )),
+                "missing {} in {rendered}",
+                step.as_str()
+            );
+        }
     }
 
     #[tokio::test]
