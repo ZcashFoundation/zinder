@@ -130,8 +130,8 @@ fn rewinding_before_coverage_replaces_the_outputs_used_by_later_spends() -> Resu
     let path = dir.path().join("publisher.sqlite");
     let mut db = journal::open(Some(&path))?;
     let original = chain_with_spend(10)?;
-    let state = State::default().advance(&mut db, changes(&original, 0, 0)?)?;
-    let state = state.advance(&mut db, changes(&original, 10, 0)?)?;
+    let state = State::default().advance(&mut db, changes(&original, 0, 0)?, false)?;
+    let state = state.advance(&mut db, changes(&original, 10, 0)?, false)?;
     let replacement = |previous| {
         chain_with_edits(previous, |height, txs| {
             if height == 10 {
@@ -140,13 +140,13 @@ fn rewinding_before_coverage_replaces_the_outputs_used_by_later_spends() -> Resu
         })
     };
     let stale = state
-        .advance(&mut db, changes(&replacement(10)?, 9, 0)?)
+        .advance(&mut db, changes(&replacement(10)?, 9, 0)?, false)
         .err()
         .context("spent an output from the replaced block")?;
     assert_eq!(stale.to_string(), "missing previous output");
 
     let branch = replacement(110)?;
-    let state = State::restore(&db)?.advance(&mut db, changes(&branch, 9, 0)?)?;
+    let state = State::restore(&db)?.advance(&mut db, changes(&branch, 9, 0)?, false)?;
     let fresh = Records::load(&branch, Default::default())?;
     assert_eq!(state.records.display, fresh.display);
     assert_eq!(
