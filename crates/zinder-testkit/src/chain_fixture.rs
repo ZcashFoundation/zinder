@@ -10,7 +10,7 @@
 //! Fixture artifacts are *not* parseable by `zebra_chain`; they exist for
 //! tests that bypass the artifact builder (validating storage, query, or
 //! protocol surfaces). Tests that exercise `derive_*_artifact` should pull
-//! real Zcash bytes from `services/zinder-ingest/tests/fixtures/`.
+//! real Zcash bytes from `crates/zinder-testkit/fixtures/`.
 
 use zinder_core::{
     BlockBlobArtifact, BlockHash, BlockHeaderArtifact, BlockHeight, BlockId,

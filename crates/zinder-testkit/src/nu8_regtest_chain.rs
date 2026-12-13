@@ -36,8 +36,7 @@ use zinder_source::{
     decode::{decode_block, decode_block_without_merkle_check, transaction_merkle_root},
 };
 
-const NU8_CHAIN_FIXTURE: &str =
-    include_str!("../../../services/zinder-ingest/tests/fixtures/zakura-nu8-regtest-chain.json");
+const NU8_CHAIN_FIXTURE: &str = include_str!("../fixtures/zakura-nu8-regtest-chain.json");
 
 /// Height at which the fixture chain activates NU8 and post-quantum
 /// transparent coins.

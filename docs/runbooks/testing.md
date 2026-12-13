@@ -83,6 +83,7 @@ Run these in addition to the default gate when your change touches the area.
 | --- | --- |
 | `zinder-core`, `zinder-proto`, `zinder-client`, their manifests, or generated protocol files | `scripts/verify-sdk-packages.sh` |
 | A crate's dependencies or a new workspace package | `python3 -B scripts/test-dependency-boundary.py` |
+| A path a Rust file includes or reads, or `scripts/check-crate-file-boundary.py` | `python3 -B scripts/test-crate-file-boundary.py` |
 | The PostgreSQL benchmark path or its driver dependencies | The [PostgreSQL gate](#postgresql-gate) |
 | Storage commit paths, parsers, or the canonical live commit, replacement, or event lifecycle | The [heavy probes](#heavy-probes) |
 | Node-facing code | The [live tests](#live-tests) on Regtest |
@@ -277,10 +278,16 @@ them, so they must not depend on build-machine paths:
 - Resolve the source tree from the run-time `CARGO_MANIFEST_DIR`. A scan must
   fail when the tree is missing or nearly empty, never pass as clean.
 - Put a fixture that tests in more than one crate share in `zinder-testkit`.
-  When it drives a service's production code, gate it behind a testkit
+  Captured blocks live in `crates/zinder-testkit/fixtures/`, and tests read
+  them through the constants in `zinder_testkit::block_fixtures`. When a
+  fixture drives a service's production code, gate it behind a testkit
   feature, such as `construction-fixture` or `nu8-serving-store`, and enable
-  that feature on the consumer's `zinder-testkit` dev-dependency. A test never
-  includes another crate's file through `#[path]`.
+  that feature on the consumer's `zinder-testkit` dev-dependency.
+- Never include or read another crate's file by path, whether through
+  `#[path]`, `include_str!`, or a path joined to `CARGO_MANIFEST_DIR`.
+  `scripts/check-crate-file-boundary.py` rejects such a path in any Rust file.
+  Workspace files outside every crate, such as `docs/` and `deploy/`, stay
+  readable.
 
 Process-crash tests kill a real writer at a named point inside a commit, then
 reopen the store and assert it holds exactly one complete batch. To cover a
@@ -804,7 +811,7 @@ break it. On failure the job uploads the verifier's scratch directory as the
 
 **1. Start the node.** [`deploy/zebra/regtest-nu8.toml`](../../deploy/zebra/regtest-nu8.toml)
 schedules every upgrade at the height of the NU8 chain fixture,
-`services/zinder-ingest/tests/fixtures/zakura-nu8-regtest-chain.json`. Start
+`crates/zinder-testkit/fixtures/zakura-nu8-regtest-chain.json`. Start
 the node with empty state, cookie auth off, and a miner address:
 
 ```bash

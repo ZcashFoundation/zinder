@@ -465,6 +465,9 @@ jobs:
       - name: Test dependency boundary policy
         run: python3 -B scripts/test-dependency-boundary.py
 
+      - name: Test crate file boundary policy
+        run: python3 -B scripts/test-crate-file-boundary.py
+
       - name: Lint runbook shell blocks
         run: |
           scripts/test-runbook-lint.sh

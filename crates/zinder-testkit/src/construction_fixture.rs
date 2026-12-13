@@ -69,7 +69,7 @@ pub fn fixture_source_block_from(network: Network, fixture_json: &str) -> Result
 pub fn fixture_source_block() -> Result<SourceBlock> {
     fixture_source_block_from(
         Network::ZcashRegtest,
-        include_str!("../../../services/zinder-ingest/tests/fixtures/z3-regtest-block-1.json"),
+        crate::block_fixtures::Z3_REGTEST_BLOCK_1,
     )
 }
 
@@ -81,9 +81,7 @@ pub fn fixture_source_block() -> Result<SourceBlock> {
 pub fn fixture_sapling_source_block() -> Result<SourceBlock> {
     fixture_source_block_from(
         Network::ZcashTestnet,
-        include_str!(
-            "../../../services/zinder-ingest/tests/fixtures/zcash-testnet-sapling-block-1842432.json"
-        ),
+        crate::block_fixtures::ZCASH_TESTNET_SAPLING_BLOCK_1842432,
     )
 }
 
@@ -95,9 +93,7 @@ pub fn fixture_sapling_source_block() -> Result<SourceBlock> {
 pub fn fixture_orchard_source_block() -> Result<SourceBlock> {
     fixture_source_block_from(
         Network::ZcashTestnet,
-        include_str!(
-            "../../../services/zinder-ingest/tests/fixtures/zcash-testnet-orchard-block-1842462.json"
-        ),
+        crate::block_fixtures::ZCASH_TESTNET_ORCHARD_BLOCK_1842462,
     )
 }
 

@@ -2510,7 +2510,7 @@ mod tests {
         height: zinder_core::BlockHeight,
     ) -> Result<super::PreparedCanonicalBlock, Box<dyn std::error::Error>> {
         let fixture: serde_json::Value =
-            serde_json::from_str(include_str!("../../tests/fixtures/z3-regtest-block-1.json"))?;
+            serde_json::from_str(zinder_testkit::block_fixtures::Z3_REGTEST_BLOCK_1)?;
         let raw_hex = fixture
             .get("raw_block_hex")
             .and_then(serde_json::Value::as_str)

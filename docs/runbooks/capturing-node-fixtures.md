@@ -4,7 +4,7 @@ Maintainers use this procedure to record the Zakura Regtest blocks that
 Zinder's integration tests decode, for example after the certified Zakura
 release changes. CI only reads the checked-in fixtures.
 
-The capture writes three fixtures to `services/zinder-ingest/tests/fixtures/`.
+The capture writes three fixtures to `crates/zinder-testkit/fixtures/`.
 Each block holds a shielding spend built with a real Halo2 proof:
 
 | Fixture | Consensus branch | Transactions besides the coinbase |
@@ -108,7 +108,7 @@ same draft. The
 lists the version group and refusal rules.
 
 1. Regenerate
-   `services/zinder-ingest/tests/fixtures/zakura-nu8-regtest-chain.json`.
+   `crates/zinder-testkit/fixtures/zakura-nu8-regtest-chain.json`.
    Record the node revision, features, and activation heights in its
    provenance. Capture raw blocks and decoded node answers with script and
    post-quantum funding and spends, a mined ZIP 233 NSM transaction (bundle

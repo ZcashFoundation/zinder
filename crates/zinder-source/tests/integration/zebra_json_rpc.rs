@@ -2677,10 +2677,8 @@ async fn fetch_block_value_pool_balances_requires_verbose_value_pools() -> eyre:
 }
 
 fn fixture_block() -> eyre::Result<Value> {
-    serde_json::from_str(include_str!(
-        "../../../../services/zinder-ingest/tests/fixtures/z3-regtest-block-1.json"
-    ))
-    .map_err(|error| eyre!("failed to parse fixture block: {error}"))
+    serde_json::from_str(zinder_testkit::block_fixtures::Z3_REGTEST_BLOCK_1)
+        .map_err(|error| eyre!("failed to parse fixture block: {error}"))
 }
 
 fn string_field<'fixture>(

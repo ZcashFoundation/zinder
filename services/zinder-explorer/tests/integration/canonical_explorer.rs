@@ -334,9 +334,8 @@ fn make_sprout_spend_spec(
     let (prev_txid, prev_vout) = outpoint;
     let (output_zat, recipient_hash) = output;
     let (vpub_old, vpub_new) = vpub_balances;
-    let fixture: serde_json::Value = serde_json::from_str(include_str!(
-        "../../../zinder-ingest/tests/fixtures/zcash-mainnet-sprout-block-396.json"
-    ))?;
+    let fixture: serde_json::Value =
+        serde_json::from_str(zinder_testkit::block_fixtures::ZCASH_MAINNET_SPROUT_BLOCK_396)?;
     let raw_block = hex::decode(
         fixture
             .get("raw_block_hex")

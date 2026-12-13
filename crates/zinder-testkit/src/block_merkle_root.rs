@@ -109,9 +109,8 @@ mod tests {
 
     #[test]
     fn recomputing_an_untouched_block_keeps_its_bytes() -> Result<()> {
-        let fixture: Value = serde_json::from_str(include_str!(
-            "../../../services/zinder-ingest/tests/fixtures/zcash-mainnet-sapling-spend-block-419202.json"
-        ))?;
+        let fixture: Value =
+            serde_json::from_str(crate::block_fixtures::ZCASH_MAINNET_SAPLING_SPEND_BLOCK_419202)?;
         let raw_block_bytes = hex::decode(
             fixture
                 .get("raw_block_hex")
