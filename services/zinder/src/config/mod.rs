@@ -92,9 +92,10 @@ pub struct RoleLaunchSpec {
     pub non_secret_toml: String,
     /// Secret `ZINDER_*` environment pairs scoped to this role.
     pub secret_env: BTreeMap<String, SecretString>,
-    /// What the role's failure takes down in this plan, which also decides
-    /// whether the supervisor's `/readyz` waits for it.
+    /// What the role's failure takes down in this plan.
     pub failure_scope: FailureScope,
+    /// Whether the supervisor's `/readyz` waits for the role in this plan.
+    pub required_for_readyz: bool,
     pub(crate) validation_config: ZinderConfig,
 }
 
@@ -107,6 +108,7 @@ impl fmt::Debug for RoleLaunchSpec {
             .field("non_secret_toml", &self.non_secret_toml)
             .field("secret_env_keys", &secret_keys)
             .field("failure_scope", &self.failure_scope)
+            .field("required_for_readyz", &self.required_for_readyz)
             .finish_non_exhaustive()
     }
 }

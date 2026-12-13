@@ -108,10 +108,12 @@ When running under the unified `zinder serve` (default `:9108`) or `zinder index
 - `/healthz`: returns HTTP 200 immediately with `{"status":"alive","service":"zinder","mode":...,"preset":...,"version":...,"git_commit":...,"network":...,"capabilities":[...]}` so container liveness and startup probes succeed while initial sync runs. `capabilities` is the sorted union of the strings the supervised roles advertise, and is empty until a role answers.
 - `/readyz`: aggregates every supervised role into `{"status":"ready"|"not_ready","mode":...,"preset":...,"network":...,"phase":"bootstrapping_canonical"|"catching_up_wallet_projection"|"waiting_for_serving_listeners"|"ready"|"shutting_down"|"failed","roles":[...]}` and returns HTTP 200 only once every required role answers its own `/readyz` with HTTP 200. When a required role reports heights, `current_height` is the lowest of them and `target_height` the highest.
 
-  Each `roles` entry has `role`, `required`, `state` (`starting`, `ready`, `not_ready`, `exited`, or `stopped`), and `ready`. It adds `cause` exactly as the role's `/readyz` reports it, detail included, and `phase`, `current_height`, and `target_height` when the role reports them. `detail` carries the exit status once the role has exited, or the parse error when the role answers with a body the supervisor cannot read; the role's HTTP status still decides its `ready`.
+  Each `roles` entry has `role`, `required`, `state` (`starting`, `ready`, `not_ready`, `restarting`, `exited`, or `stopped`), `ready`, and `restarts`, the number of times the supervisor has restarted the role. It adds `cause` exactly as the role's `/readyz` reports it, detail included, and `phase`, `current_height`, and `target_height` when the role reports them. `last_exit` describes how the role last stopped, such as `exited with exit status: 3`, and stays after a restart. `detail` carries the exit status once the role has exited, or the parse error when the role answers with a body the supervisor cannot read; the role's HTTP status still decides its `ready`.
 
-  `required` is true for every role whose exit drains every role. A role that fails alone, such as `zinder-explorer` or `zinder-compat-cipherscan` beside `zinder-query`, or `zinder-materializer` anywhere, reports `required: false`, so its faults never hold `/readyz`. When it exits, its entry reports `state: "exited"`, and `/healthz` stops advertising its capabilities. Any other exit drains every role and reports `phase: "failed"`. [Core and bundled roles](../architecture/overview.md#core-and-bundled-roles) describes which roles fail alone.
-- `/metrics`: exports `zinder_supervisor_ready` and `zinder_supervisor_role_ready` alongside scraped child role metrics.
+  A role that fails alone, such as `zinder-explorer` or `zinder-compat-cipherscan` beside `zinder-query`, or `zinder-materializer` anywhere, is restarted by the supervisor. While it waits for the restart, its entry reports `state: "restarting"` and `restart_attempt`, the number of the restart within the current row of failures, and `/healthz` stops advertising its capabilities. Once it stops restarting, its entry reports `state: "exited"`, and `detail` names its last exit and the number of restarts in a row. [Core and bundled roles](../architecture/overview.md#core-and-bundled-roles) describes which roles fail alone and the restart delays.
+
+  `required` is true for every role whose exit drains every role, and for `zinder-compat-lightwalletd` wherever it runs. Other roles report `required: false`, so their faults never hold `/readyz`. While a required role restarts, `/readyz` returns HTTP 503; when it stops restarting, the supervisor drains every role. Any exit that drains every role reports `phase: "failed"`.
+- `/metrics`: exports `zinder_supervisor_ready`, `zinder_supervisor_role_ready`, `zinder_supervisor_role_restarts_total`, and `zinder_supervisor_role_last_exit_code` alongside scraped child role metrics.
 
 ## Container healthcheck
 
@@ -396,9 +398,10 @@ record and in metrics, not as a readiness cause.
 
 A materializer that cannot open the view store, or that finds a canonical store
 whose history does not start at height 1, exits with an error. A unified
-supervisor (`zinder index` or `zinder serve`) drops the exited materializer
-without stopping the other roles, and its `/readyz` never requires the
-materializer. A materializer whose block replay stopped on an interrupted
+supervisor (`zinder index` or `zinder serve`) restarts the exited
+materializer without stopping the other roles, and its `/readyz` never
+requires the materializer. A materializer that keeps failing stays down after
+5 restarts in a row. A materializer whose block replay stopped on an interrupted
 transition stays `ready` and reports the stop in
 `zinder_materialized_view_replay_stopped`.
 
