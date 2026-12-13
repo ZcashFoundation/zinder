@@ -271,7 +271,10 @@ admit traffic. `upgrade_not_decodable` still refuses the
 | `shutting_down` | Refused | The runtime is stopping. | Nothing. |
 
 The refusing causes of a wallet-serving reader's node or ingest-control
-dependency appear under `degraded` and leave the reader ready. Readiness
+dependency appear under `degraded` and leave the reader ready. The one
+exception is a configured node that has not yet been observed, which keeps
+the reader in `starting` as
+[Warming the node at startup](#warming-the-node-at-startup) describes. Readiness
 detail never carries raw node responses, credentials, file paths, or
 transaction IDs.
 
@@ -284,14 +287,15 @@ A runtime with more than one readiness input picks one cause in this order:
    causes the failures that follow it.
 3. The runtime's own state (storage, serving pair, or writer) when it refuses
    traffic.
-4. A required input that refuses traffic: node source, then ingest control,
-   then canonical catch-up, then the tip confirmation of a composed
-   `WalletQuery`.
+4. A required input that refuses traffic, or a wallet-serving reader's node
+   source that is still `starting`: node source, then ingest control, then
+   canonical catch-up, then the tip confirmation of a composed `WalletQuery`.
 5. Otherwise the runtime's own state, including a warning that admits
    traffic. On a reader whose writer reports `upgrade_not_decodable`, that
    cause replaces a state that admits traffic.
 
-A dependency input never supplies the cause, except for step 2.
+A dependency input never supplies the cause, except for step 2 and a
+wallet-serving reader's node source at startup in step 4.
 
 A writer that finds damage in its store while it is parked on a reorg keeps
 reporting `reorg_window_exceeded`, and so do its readers: the halt's typed
@@ -480,6 +484,8 @@ A lightwalletd unary call gets at most 9 seconds.
   lasts at most one probe round, which `node.request_timeout_secs` bounds for
   each node call.
 - A reader without a configured node does not wait.
+- A light-wallet probe that cannot finish because the served chain view keeps
+  changing retries within 2 seconds instead of waiting a full poll interval.
 
 The wait applies only at startup. Later probe results change `degraded`, not
 the traffic gate.
@@ -647,7 +653,7 @@ unreachable.
 | --- | --- | --- | --- |
 | `zinder-ingest` | `node_unavailable` | Its private control API, including writer status. | Committing blocks. The chain tip stops advancing. |
 | `zinder-projector` | `ready` | Its last wallet state. | Nothing new to apply. |
-| `zinder-query`, wallet-mode compatibility | `ready` while writer attestation holds, with configured `node_source` under `degraded` | Stored blocks, retained transactions, pending and absent transaction lookups, transparent address queries, tree states, and subtree roots. Native query also serves chain events and server info. | Broadcasts and wallet-mode `GetStandardFee` fail with `UNAVAILABLE` and `NODE_UNAVAILABLE`. |
+| `zinder-query`, wallet-mode compatibility | `ready` while writer attestation holds, with configured `node_source` under `degraded`. A reader that starts during the outage waits for its first failed probe before it reports ready. | Stored blocks, retained transactions, pending and absent transaction lookups, transparent address queries, tree states, and subtree roots. Native query also serves chain events and server info. | Broadcasts and wallet-mode `GetStandardFee` fail with `UNAVAILABLE` and `NODE_UNAVAILABLE`. |
 | Light-wallet compatibility | Ready while the canonical view is admitted, with `node_source` under `degraded` after the node probe fails. A reader that starts during the outage waits for its first failed probe before it reports ready. | Local block ranges, tree states, subtree roots, retained transaction bodies, cached verified transaction bodies, and `GetTransaction` answers for pending and absent transactions. | Calls that need the forwarding node fail with `UNAVAILABLE`, including broadcast. A history stream can fail after delivering rows. See the [method contracts](lightwalletd-compatibility.md#method-behavior). |
 | `zinder-explorer` | `ready` | Canonical methods and stored views. | Observing the node's tip for `ExplorerFreshness`. |
 
@@ -693,5 +699,6 @@ RocksDB readers stop serving in these cases:
   does.
 
 A RocksDB reader that restarts during a node outage serves local data once its
-pair or canonical generation converges and the writer attests it. Readers can
+pair or canonical generation converges, the writer attests it, and, with a node
+configured, its first node probe fails. Readers can
 open their local stores without contacting their configured node.

@@ -1144,7 +1144,7 @@ async fn assert_degraded_node_readiness(
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             let report = reqwest::get(format!("http://{address}/readyz")).await?;
-            assert_eq!(report.status(), reqwest::StatusCode::OK);
+            let status = report.status();
             let body: Value = serde_json::from_str(&report.text().await?)?;
             if body["degraded"].as_array().is_some_and(|rows| {
                 rows.iter().any(|row| {
@@ -1152,6 +1152,8 @@ async fn assert_degraded_node_readiness(
                         && row["dependency_cause"]["node_unavailable"].is_object()
                 })
             }) {
+                // A failed observation admits traffic with the node degraded.
+                assert_eq!(status, reqwest::StatusCode::OK);
                 break;
             }
             tokio::time::sleep(interval).await;

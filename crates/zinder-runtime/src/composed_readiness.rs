@@ -77,12 +77,14 @@ impl ReadinessInput {
 /// canonical-writer readiness and carries the reported heights. An input is
 /// either required, so its refusing cause closes the traffic gate, or a
 /// dependency, declared with [`Self::with_dependency_inputs`], whose refusing
-/// cause is reported as degraded while the runtime keeps serving.
+/// cause is reported as degraded while the runtime keeps serving. A dependency
+/// passed to [`Self::holding_traffic_while_starting`] refuses traffic like a
+/// required input until its first cause other than `starting`.
 ///
 /// Precedence is fixed: shutdown first, then any input, required or
 /// dependency, reporting a canonical writer's `reorg_window_exceeded` halt,
-/// then a refusing admission state, then refusing required inputs in
-/// [`ReadinessInput`] declaration order. Otherwise the admission state,
+/// then a refusing admission state, then refusing required inputs and held
+/// starting dependencies in [`ReadinessInput`] declaration order. Otherwise the admission state,
 /// including a warning that still admits traffic, is the projection, unless
 /// a reader recorded a writer held at an undecodable upgrade with
 /// [`Self::publish_writer_upgrade_park`], whose `upgrade_not_decodable`
@@ -124,7 +126,9 @@ impl ComposedReadiness {
     /// [`ReadinessReport::degraded`](crate::ReadinessReport::degraded)
     /// instead. A canonical writer's `reorg_window_exceeded` halt is the
     /// exception, because it is the cause of the admission failures that
-    /// follow it, and it refuses traffic from any input.
+    /// follow it, and it refuses traffic from any input. A dependency can also
+    /// refuse traffic until its first observation with
+    /// [`Self::holding_traffic_while_starting`].
     #[must_use]
     pub fn with_dependency_inputs(
         runtime: Readiness,
@@ -184,9 +188,9 @@ impl ComposedReadiness {
     ///
     /// For a dependency whose first observation prepares what traffic needs,
     /// such as the node connection behind node-backed reads. The first cause
-    /// the dependency publishes releases the hold, so one that fails at
-    /// startup degrades the runtime as a later failure would instead of
-    /// keeping it out of traffic.
+    /// the dependency publishes other than `starting` releases the hold for
+    /// the rest of the process, so one that fails at startup degrades the
+    /// runtime as a later failure would instead of keeping it out of traffic.
     #[must_use]
     pub fn holding_traffic_while_starting(self, input: ReadinessInput) -> Self {
         self.publish_with(|composition| {
@@ -291,9 +295,7 @@ impl ComposedReadiness {
 
     /// Replaces one input's latest cause.
     pub fn publish_input(&self, input: ReadinessInput, cause: ReadinessCause) {
-        self.publish_with(|composition| {
-            composition.inputs.insert(input, cause);
-        });
+        self.publish_with(|composition| composition.record_input(input, cause));
     }
 
     /// Irreversibly drains readiness before graceful task and server shutdown.
@@ -365,7 +367,7 @@ impl ComposedReadiness {
         park: Option<UpgradeNotDecodableDetail>,
     ) {
         self.publish_with(|composition| {
-            composition.inputs.insert(input, cause);
+            composition.record_input(input, cause);
             composition.writer_upgrade_park = park;
         });
     }
@@ -405,6 +407,15 @@ impl ComposedReadiness {
 }
 
 impl Composition {
+    /// Records `input`'s latest cause; any cause other than `starting` ends
+    /// its startup hold for good.
+    fn record_input(&mut self, input: ReadinessInput, cause: ReadinessCause) {
+        if cause != ReadinessCause::Starting {
+            self.startup_held_inputs.remove(&input);
+        }
+        self.inputs.insert(input, cause);
+    }
+
     /// Whether `input`, reporting `cause`, closes the traffic gate.
     fn gates_traffic(&self, input: ReadinessInput, cause: &ReadinessCause) -> bool {
         let held = !self.dependency_inputs.contains(&input)
@@ -931,6 +942,10 @@ mod tests {
         );
 
         composed.publish_input(ReadinessInput::NodeSource, ReadinessCause::Ready);
+        assert!(runtime.report().is_ready);
+
+        // The hold applies only at startup.
+        composed.publish_input(ReadinessInput::NodeSource, ReadinessCause::Starting);
         assert!(runtime.report().is_ready);
     }
 

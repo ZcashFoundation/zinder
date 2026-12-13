@@ -685,6 +685,7 @@ impl crate::LightWalletNodeQuery {
     ) -> JoinHandle<()> {
         tokio::spawn(async move {
             let mut outage = None;
+            let mut observed = false;
             let mut verified = false;
             // Verification and observation use the readiness-probe slot, so
             // forwarded calls holding every shared slot cannot fail readiness.
@@ -704,12 +705,20 @@ impl crate::LightWalletNodeQuery {
                     // A served view that changed during every verification says
                     // nothing about the node, so readiness keeps its last cause.
                     if let Some(observation) = node_observation(observation) {
+                        observed = true;
                         verified = observation.is_ok();
                         publish_wallet_node_observation(&readiness, observation, &mut outage);
                     }
+                    // Readiness waits for the first observation, so retry an
+                    // inconclusive one sooner than the poll interval.
+                    let pause = if observed {
+                        interval
+                    } else {
+                        interval.min(STALE_VERIFICATION_RETRY)
+                    };
                     tokio::select! {
                         () = cancel.cancelled() => break,
-                        () = self.refresh_identity_until(verified, tokio::time::sleep(interval)) => {}
+                        () = self.refresh_identity_until(verified, tokio::time::sleep(pause)) => {}
                     }
                 }
             };

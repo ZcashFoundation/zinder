@@ -1486,7 +1486,7 @@ mod tests {
 
     #[tokio::test]
     async fn writer_unavailable_past_ceiling_degrades_without_withdrawing_storage() {
-        let readiness = LightWalletServingReadiness::with_node_observed(Readiness::default());
+        let readiness = LightWalletServingReadiness::new(Readiness::default());
         readiness
             .dependencies()
             .canonical_admission()
@@ -1562,7 +1562,7 @@ mod tests {
     /// A park recorded with an unconfirmed tip refuses traffic instead.
     #[tokio::test]
     async fn a_recorded_upgrade_park_becomes_the_reader_cause_until_the_writer_clears_it() {
-        let readiness = LightWalletServingReadiness::with_node_observed(Readiness::default());
+        let readiness = LightWalletServingReadiness::new(Readiness::default());
         readiness
             .dependencies()
             .canonical_admission()
@@ -1632,7 +1632,7 @@ mod tests {
     /// the writer clears the record.
     #[tokio::test]
     async fn recorded_canonical_store_damage_refuses_traffic_until_the_writer_clears_it() {
-        let readiness = LightWalletServingReadiness::with_node_observed(Readiness::default());
+        let readiness = LightWalletServingReadiness::new(Readiness::default());
         readiness
             .dependencies()
             .canonical_admission()
