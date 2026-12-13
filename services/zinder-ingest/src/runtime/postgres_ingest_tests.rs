@@ -1320,6 +1320,72 @@ async fn postgres_mempool_worker_keeps_its_lease_through_a_node_outage() -> eyre
     harness.finish().await
 }
 
+/// The mempool worker keeps its lease alive while one of its writes waits on
+/// the database for longer than the lease.
+///
+/// Readers keep serving the certified mempool during the wait, and the write
+/// commits under the same lease term once the database lets it continue.
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn postgres_mempool_worker_keeps_its_lease_while_a_write_waits() -> eyre::Result<()> {
+    let mut harness =
+        PostgresMempoolHarness::start("mempool_slow_write", Some(SHORT_WRITER_LEASE)).await?;
+    harness.certify_generation().await?;
+    let lease = harness.mempool_lease().await?;
+    let anchor = harness.latest_sequence().await?;
+
+    let table_lock = harness.lock_mempool_transactions().await?;
+    let entry = synthetic_mempool_source_entry(1)?;
+    harness.source.push_added(entry.clone())?;
+    tokio::time::sleep(SHORT_WRITER_LEASE * 2).await;
+    let during_wait = harness.latest_sequence().await;
+    drop(table_lock);
+    assert_eq!(during_wait?, anchor);
+
+    harness.wait_until_live(entry.transaction_id).await?;
+    harness.ensure_worker_running().await?;
+    assert_eq!(harness.mempool_lease().await?, lease);
+    harness.finish().await
+}
+
+/// A mempool write that waits past both the lease and the statement timeout
+/// fails without costing the worker its lease.
+///
+/// The worker withdraws certification, reopens the node's mempool under the
+/// same lease term, and writes again.
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn postgres_mempool_worker_keeps_its_lease_when_a_waiting_write_times_out() -> eyre::Result<()>
+{
+    let mut harness = PostgresMempoolHarness::start_with("mempool_timed_out_write", |config| {
+        config.lease_ttl = SHORT_WRITER_LEASE;
+        config.pool.statement_timeout = SHORT_WRITER_LEASE * 2;
+    })
+    .await?;
+    harness.certify_generation().await?;
+    let lease = harness.mempool_lease().await?;
+
+    let table_lock = harness.lock_mempool_transactions().await?;
+    harness
+        .source
+        .push_added(synthetic_mempool_source_entry(1)?)?;
+    tokio::time::sleep(SHORT_WRITER_LEASE * 3).await;
+    drop(table_lock);
+
+    let reopened = harness.wait_for_generation(2).await;
+    harness.ensure_worker_running().await?;
+    reopened?;
+    let certified = harness.certify_generation().await;
+    harness.ensure_worker_running().await?;
+    certified?;
+    let entry = synthetic_mempool_source_entry(2)?;
+    harness.source.push_added(entry.clone())?;
+    harness.wait_until_live(entry.transaction_id).await?;
+    harness.ensure_worker_running().await?;
+    assert_eq!(harness.mempool_lease().await?, lease);
+    harness.finish().await
+}
+
 /// A worker whose leases pass to another writer stops with a lost fence,
 /// even while its node is down.
 #[tokio::test]
@@ -1613,13 +1679,25 @@ impl PostgresMempoolHarness {
     /// Starts a worker whose writer holds leases of `lease_ttl`, or the
     /// default duration.
     async fn start(label: &str, lease_ttl: Option<Duration>) -> eyre::Result<Self> {
+        Self::start_with(label, |config| {
+            if let Some(lease_ttl) = lease_ttl {
+                config.lease_ttl = lease_ttl;
+            }
+        })
+        .await
+    }
+
+    /// Starts a worker whose writer uses the fixture settings as `configure`
+    /// changes them.
+    async fn start_with(
+        label: &str,
+        configure: impl FnOnce(&mut zinder_postgres::PostgresWriterConfig),
+    ) -> eyre::Result<Self> {
         let server = zinder_testkit::JsonRpcTestServer::start([])?;
         let fixture = postgres_ingest_fixture(None, label, CancellationToken::new(), server)?;
         let activations = zinder_testkit::sample_regtest_upgrade_activations();
         let mut config = fixture_writer_config(&fixture)?;
-        if let Some(lease_ttl) = lease_ttl {
-            config.lease_ttl = lease_ttl;
-        }
+        configure(&mut config);
         let reorg = zinder_store::CanonicalReorgPolicy::new(
             fixture.command_config.runtime_config.reorg_window_blocks,
         )?;
@@ -1723,6 +1801,26 @@ impl PostgresMempoolHarness {
         Ok((row.try_get(0)?, row.try_get(1)?))
     }
 
+    /// Holds an `EXCLUSIVE` lock on `mempool_tx` until the returned client
+    /// drops, so mempool writes wait while plain reads proceed.
+    async fn lock_mempool_transactions(&self) -> eyre::Result<HeldTableLock> {
+        let pool = &self.config.pool;
+        let (client, connection) =
+            tokio_postgres::connect(pool.database_url.expose_secret(), tokio_postgres::NoTls)
+                .await?;
+        let driver = tokio::spawn(connection);
+        client
+            .batch_execute(&format!(
+                "BEGIN; LOCK TABLE {}.mempool_tx IN EXCLUSIVE MODE",
+                pool.schema_name
+            ))
+            .await?;
+        Ok(HeldTableLock {
+            _client: client,
+            driver,
+        })
+    }
+
     /// Waits until the store lists `transaction_id` as live.
     async fn wait_until_live(
         &self,
@@ -1805,6 +1903,18 @@ impl PostgresMempoolHarness {
         self.writer.release_lease().await?;
         drop(self.reader);
         drop_fixture_schema(&self.config.pool).await
+    }
+}
+
+/// A table lock that a separate PostgreSQL session holds until this value drops.
+struct HeldTableLock {
+    _client: tokio_postgres::Client,
+    driver: tokio::task::JoinHandle<Result<(), tokio_postgres::Error>>,
+}
+
+impl Drop for HeldTableLock {
+    fn drop(&mut self) {
+        self.driver.abort();
     }
 }
 

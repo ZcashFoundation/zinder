@@ -857,6 +857,16 @@ request can therefore take longer than the lease. Each commit also renews the
 lease in its own transaction. If a renewal or a commit finds that the lease
 expired or that a newer term holds it, the writer stops.
 
+The mempool worker holds a separate mempool lease for the same 30 seconds
+and renews it every 10 seconds. Renewals continue while the worker waits for
+its node, between source generations, and while it writes a source event to
+PostgreSQL. A mempool write checks the lease in its final statement, just
+before it commits, so a renewal never waits for a running write. A write that
+waits on the database for longer than the lease therefore keeps the lease,
+and readers keep serving the certified mempool meanwhile. A renewal succeeds
+only while its term holds an unexpired lease. If a renewal or a write finds
+that the lease expired or that a newer term holds it, ingest stops.
+
 On orderly shutdown or when ingest reaches its target height, the writer stops
 the mempool worker and attempts to release both leases within three seconds,
 which outlasts the server-side timeout of an abandoned cleanup delete.

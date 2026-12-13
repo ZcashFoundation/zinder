@@ -21,9 +21,9 @@ use zinder_core::{
 };
 use zinder_postgres::{
     LiveAppendCommit, PostgresCanonicalBuilder, PostgresCanonicalReader, PostgresCanonicalWriter,
-    PostgresMempoolDelta, PostgresMempoolRemoval, PostgresMempoolWriter, PostgresPoolConfig,
-    PostgresReaderConfig, PostgresSslMode, PostgresStandardFeePublisher, PostgresStoreError,
-    PostgresWriterConfig, PostgresWriterUpgradePark, probe_ready_store,
+    PostgresMempoolDelta, PostgresMempoolHeartbeat, PostgresMempoolRemoval, PostgresMempoolWriter,
+    PostgresPoolConfig, PostgresReaderConfig, PostgresSslMode, PostgresStandardFeePublisher,
+    PostgresStoreError, PostgresWriterConfig, PostgresWriterUpgradePark, probe_ready_store,
 };
 use zinder_runtime::{
     ComposedReadiness, IngestPhase, PostgresSslModeSetting, ReadinessState,
@@ -1898,6 +1898,7 @@ pub(crate) async fn run_postgres_mempool_worker(
 ) -> Result<(), PostgresStoreError> {
     // One heartbeat outlives every source generation, so the lease stays
     // renewed while the node is unavailable between them.
+    let lease = mempool_writer.heartbeat();
     let mut heartbeat = tokio::time::interval(lease_renewal_cadence(mempool_writer.lease_ttl()));
     heartbeat.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let mut last_tip_restart = None;
@@ -1906,7 +1907,7 @@ pub(crate) async fn run_postgres_mempool_worker(
         let observed_endpoint = ready_signal.observe_node_endpoint();
         let Some(subscription) = renew_mempool_lease_while(
             source.events_with_tip_updates(epoch_rx.clone()),
-            &mempool_writer,
+            &lease,
             &mut heartbeat,
             &cancel,
         )
@@ -1920,7 +1921,7 @@ pub(crate) async fn run_postgres_mempool_worker(
                 ready_signal.withdraw_certification();
                 tracing::warn!(target: "zinder::ingest", event = "postgres_mempool_subscribe_failed", %error, "mempool subscribe failed");
                 let backoff = tokio::time::sleep(MEMPOOL_RECONNECT_BACKOFF);
-                if renew_mempool_lease_while(backoff, &mempool_writer, &mut heartbeat, &cancel)
+                if renew_mempool_lease_while(backoff, &lease, &mut heartbeat, &cancel)
                     .await?
                     .is_none()
                 {
@@ -1931,7 +1932,7 @@ pub(crate) async fn run_postgres_mempool_worker(
         };
         let generation = drive_postgres_mempool_generation(
             &mut stream,
-            &mut mempool_writer,
+            (&mut mempool_writer, &lease),
             (&ready_signal, observed_endpoint),
             &mut heartbeat,
             (&epoch_rx, &cancel, &mut tip_transition),
@@ -1954,14 +1955,9 @@ pub(crate) async fn run_postgres_mempool_worker(
             MempoolGenerationEnd::HydrationFailed { retry_after } => retry_after,
         };
         if !delay.is_zero()
-            && renew_mempool_lease_while(
-                tokio::time::sleep(delay),
-                &mempool_writer,
-                &mut heartbeat,
-                &cancel,
-            )
-            .await?
-            .is_none()
+            && renew_mempool_lease_while(tokio::time::sleep(delay), &lease, &mut heartbeat, &cancel)
+                .await?
+                .is_none()
         {
             return Ok(());
         }
@@ -1972,30 +1968,34 @@ pub(crate) async fn run_postgres_mempool_worker(
 /// Awaits `wait` while renewing the mempool lease on each `heartbeat` tick.
 ///
 /// The worker waits here between source generations, when the node may be
-/// unavailable. Its certification is already withdrawn, so a renewal that
-/// fails without losing the lease only waits for the next tick. Returns `None`
-/// once `cancel` fires.
+/// unavailable, and while it writes a source event. A renewal runs beside
+/// `wait` rather than pausing it. A write locks the lease row only in its
+/// final, fenced statement, so a renewal waits at most for that write's commit.
+/// A renewal that fails without losing the lease only waits for the next
+/// tick: between generations certification is already withdrawn, and a write
+/// fences the lease itself. Returns `None` once `cancel` fires.
 async fn renew_mempool_lease_while<T>(
     wait: impl Future<Output = T>,
-    mempool_writer: &PostgresMempoolWriter,
+    lease: &PostgresMempoolHeartbeat,
     heartbeat: &mut Interval,
     cancel: &CancellationToken,
 ) -> Result<Option<T>, PostgresStoreError> {
-    tokio::pin!(wait);
-    loop {
-        tokio::select! {
-            biased;
-            () = cancel.cancelled() => return Ok(None),
-            _ = heartbeat.tick() => {
-                if let Err(error) = mempool_writer.refresh_heartbeat().await {
-                    tracing::warn!(target: "zinder::ingest", event = "postgres_mempool_heartbeat_failed", %error, "mempool heartbeat failed");
-                    if error.is_fatal_for_writer() {
-                        return Err(error);
-                    }
+    let renewals = async {
+        loop {
+            heartbeat.tick().await;
+            if let Err(error) = lease.refresh().await {
+                tracing::warn!(target: "zinder::ingest", event = "postgres_mempool_heartbeat_failed", %error, "mempool heartbeat failed");
+                if error.is_fatal_for_writer() {
+                    return error;
                 }
             }
-            output = &mut wait => return Ok(Some(output)),
         }
+    };
+    tokio::select! {
+        biased;
+        () = cancel.cancelled() => Ok(None),
+        error = renewals => Err(error),
+        output = wait => Ok(Some(output)),
     }
 }
 
@@ -2082,7 +2082,7 @@ impl StagedPostgresMempool {
 
 async fn drive_postgres_mempool_generation(
     stream: &mut MempoolSourceEventStream,
-    mempool_writer: &mut PostgresMempoolWriter,
+    (mempool_writer, lease): (&mut PostgresMempoolWriter, &PostgresMempoolHeartbeat),
     (ready_signal, observed_endpoint): (&MempoolReadySignal, crate::ObservedNodeEndpoint),
     heartbeat: &mut Interval,
     (epoch_rx, cancel, tip_transition): (
@@ -2101,7 +2101,7 @@ async fn drive_postgres_mempool_generation(
             () = cancel.cancelled() => return Ok(MempoolGenerationEnd::Reconnect),
             () = &mut deactivated => return Ok(MempoolGenerationEnd::Reconnect),
             _ = heartbeat.tick() => {
-                if let Err(error) = mempool_writer.refresh_heartbeat().await {
+                if let Err(error) = lease.refresh().await {
                     tracing::warn!(target: "zinder::ingest", event = "postgres_mempool_heartbeat_failed", %error, "mempool heartbeat failed");
                     ready_signal.withdraw_certification();
                     if error.is_fatal_for_writer() {
@@ -2119,15 +2119,23 @@ async fn drive_postgres_mempool_generation(
                     Some(Ok(MempoolSourceEvent::InitialSnapshotComplete { .. }))
                 );
                 let current_epoch = *epoch_rx.borrow();
-                if let Some(end) = handle_postgres_mempool_event(
-                    next_ev,
-                    mempool_writer,
-                    ready_signal,
-                    &observed_endpoint,
-                    (current_epoch, &mut hydrated, &mut staged),
+                let handled = renew_mempool_lease_while(
+                    Box::pin(handle_postgres_mempool_event(
+                        next_ev,
+                        mempool_writer,
+                        ready_signal,
+                        &observed_endpoint,
+                        (current_epoch, &mut hydrated, &mut staged),
+                    )),
+                    lease,
+                    heartbeat,
+                    cancel,
                 )
-                .await?
-                {
+                .await?;
+                let Some(handled) = handled else {
+                    return Ok(MempoolGenerationEnd::Reconnect);
+                };
+                if let Some(end) = handled? {
                     return Ok(end);
                 }
                 if completes_snapshot && let Some(started) = tip_transition.take() {
