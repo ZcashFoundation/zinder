@@ -18,8 +18,10 @@ Use a dedicated Linux x86-64-v3 host with PCLMULQDQ, Docker Engine,
 Compose v2 with BuildKit, and cgroup v2. Plan for at least 16 vCPUs,
 128 GiB of RAM, and a 500 GB filesystem for Docker. The container gets
 16 CPUs and 112 GiB of memory with swap disabled. Leave at least 12 GiB
-for the host. A fresh data volume needs at least 126 GiB free. Leave
-room for the image build and for old and new publications to overlap.
+for the host. A fresh data volume needs at least 126 GiB free. On a
+restart, the check credits cached data towards the first 106 GiB and
+always reserves 20 GiB free. Leave room for the image build and for
+old and new publications to overlap.
 
 The [Dockerfile](Dockerfile) builds the
 [pinned server and probes](https://github.com/valargroup/wallet-pir/tree/de86a1c50b9d9dce6f2283f82ab2a18252182ce2)
@@ -38,8 +40,8 @@ docker compose run --build --rm --no-deps pir check
 docker compose up -d
 ```
 
-The check validates the host and server configuration without starting a
-download. Startup discovers the current Enhance shards and checks the
+The check validates the host and server configuration without downloading
+wallet data. Startup discovers the current Enhance shards and checks the
 configuration again. The service listens on `127.0.0.1:8090` on the host.
 Only the container can reach its management listener.
 

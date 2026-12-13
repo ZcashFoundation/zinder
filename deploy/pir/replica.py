@@ -17,6 +17,8 @@ PROBE = "/opt/pir/probe/pir-probe"
 PRODUCTS = {"enhance", "status", "transparent_history", "transaction_details", "receiver"}
 GIB = 1024**3
 METADATA_LIMIT = 2 * 1024**2
+MIN_FREE_GIB = 20
+COLD_VOLUME_GIB = 106
 
 
 def check_host():
@@ -36,9 +38,11 @@ def check_host():
     if limit == "max" or int(limit) < 92 * GIB or total < int(limit) + 12 * GIB:
         sys.exit("PIR needs a memory limit of at least 92 GiB and 12 GiB outside that limit")
     disk = shutil.disk_usage(STATE)
-    print(f"{STATE} has {disk.free // GIB} GiB free on a {disk.total // 10**9} GB filesystem", flush=True)
-    # Reserve the measured 106 GiB cold footprint only when starting from scratch.
-    free_gib = 20 if any(STATE.iterdir()) else 106 + 20
+    # A partial download can leave several revisions linked to the same objects.
+    # du counts each object once, even when it appears in multiple revisions.
+    cached = int(subprocess.check_output(["du", "-sk", STATE]).split()[0]) // 1024**2
+    free_gib = MIN_FREE_GIB + max(0, COLD_VOLUME_GIB - cached)
+    print(f"{STATE} has {cached} GiB cached and {disk.free // GIB} GiB free", flush=True)
     if disk.total < 500_000_000_000 or disk.free < free_gib * GIB or not os.access(STATE, os.W_OK):
         sys.exit(f"PIR needs writable {STATE} on a 500 GB filesystem with at least {free_gib} GiB free")
 
@@ -115,5 +119,5 @@ def run(action):
 if __name__ == "__main__":
     try:
         run(sys.argv[1] if len(sys.argv) == 2 else None)
-    except (OSError, HTTPException, LookupError, TypeError, ValueError, AttributeError) as error:
+    except (OSError, HTTPException, LookupError, TypeError, ValueError, AttributeError, subprocess.CalledProcessError) as error:
         sys.exit(f"PIR {sys.argv[1]} failed. {error}")

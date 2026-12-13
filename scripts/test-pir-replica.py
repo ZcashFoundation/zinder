@@ -38,7 +38,7 @@ class PirReplica(unittest.TestCase):
         with (
             patch.object(Path, "read_text", lambda path: host[path.name]),
             patch.object(Path, "exists", return_value=True),
-            patch.object(Path, "iterdir", return_value=[]) as contents,
+            patch.object(replica.subprocess, "check_output", return_value=b"0 /data") as usage,
             patch.object(replica.os, "sched_getaffinity", return_value=range(16)),
             patch.object(replica.os, "access", return_value=True),
             patch.object(replica.shutil, "disk_usage", return_value=disk),
@@ -56,7 +56,10 @@ class PirReplica(unittest.TestCase):
             disk.free = 20 * replica.GIB
             with self.assertRaisesRegex(SystemExit, "126 GiB"):
                 replica.check_host()
-            contents.return_value = [replica.STATE / "history"]
+            usage.return_value = b"52428800 /data"
+            with self.assertRaisesRegex(SystemExit, "76 GiB"):
+                replica.check_host()
+            usage.return_value = b"111149056 /data"
             replica.check_host()
             disk.free -= 1
             with self.assertRaisesRegex(SystemExit, "20 GiB"):
