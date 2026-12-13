@@ -45,10 +45,10 @@ protocol. [#708](https://github.com/ZcashFoundation/zinder/issues/708).
   consume immutable exports within its serving budget.
 - Decision 2: Judgment. Coverage must avoid reorg-driven shard
   replacement. Nothing at or below the settled tip can be replaced, so the
-  settled tip gives the same guarantee as the sealed tip. The settled tip
-  trails the visible tip by the reorg window, 1,000 blocks by default,
-  while a sealed segment spans up to 4,096 blocks, about 28 hours at
-  25-second blocks. Compact blocks omit the full ciphertext needed for
+  settled tip gives the same guarantee as the sealed tip. The visible tip
+  runs at most the reorg window, 1,000 blocks by default, above the
+  settled tip, while a sealed segment spans up to 4,096 blocks, about 28
+  hours at 25-second blocks. Compact blocks omit the full ciphertext needed for
   encrypted memos. Reopen coverage if a committed consumer demonstrates a
   requirement for private lookups above `settled_tip` and can safely
   handle shard replacement.
@@ -59,8 +59,8 @@ protocol. [#708](https://github.com/ZcashFoundation/zinder/issues/708).
 ## Consequences
 
 - The PIR operator owns dataset builds, resource provisioning, and
-  publication. A wallet must account for the dataset's height, which
-  trails the chain tip by at least the reorg window.
+  publication. A wallet must account for the dataset's height, which is
+  at or below the settled tip Zinder reported when the dataset was built.
 - The scheme, shard format, and implementation remain open.
 
 ## Alternatives rejected

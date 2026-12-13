@@ -137,8 +137,9 @@ native contract, although it holds every fact they read.
    The server resolves every fork against the writer's view. The Settled
    family never rewinds, as for chain events
    ([ADR-0013](0013-chain-event-streams.md) decision 3). When no trusted point
-   remains, the stream ends with the typed `ResnapshotRequired` error, and
-   the plugin rebuilds from a snapshot. In Rust, `follow_blocks` takes the
+   remains, the server refuses with the typed `ResnapshotRequired` error,
+   either when the stream opens or as its last item, and the plugin rebuilds
+   from a snapshot. In Rust, `follow_blocks` takes the
    start and the family and returns a `Stream` of the
    `#[non_exhaustive]` `FollowStep` enum. The
    plugin stores each step's checkpoint in the same transaction as its own
@@ -159,6 +160,16 @@ native contract, although it holds every fact they read.
    RocksDB reader relays the attestation it reads from ingest control, and a
    PostgreSQL writer persists it in the database for its readers. A reader's
    own readiness is never reported as freshness.
+
+   Each persisted writer observation records the time it was observed. Once
+   an observation is older than two follow idle intervals, a reader reports
+   `Unknown` instead of the stored state, `Current` included, on every view
+   and every `Idle` step. The reader measures the age with the store's clock
+   where the store has one, such as PostgreSQL's `now()` read in the same
+   query. Otherwise it compares its own clock with the time the writer
+   recorded. A follow stream sends an `Idle` step every idle interval, so the
+   first `Idle` step after the bound passes reports a stalled writer as
+   `Unknown`.
    [ADR-0016](0016-wallet-serving-readiness.md) decision 8 applies the same
    vouching rule to native responses.
 9. **Block facts come from spent outputs persisted at write time.**
@@ -209,7 +220,9 @@ native contract, although it holds every fact they read.
     and a cursor is valid only on the store that issued it. After a store
     replacement or a cursor expiry, the plugin rebuilds from a paired snapshot
     or a verified replay. It never resumes silently from the earliest retained
-    event. An empty page still advances the plugin's resumable progress.
+    event. The server can refuse an expired cursor or one from a replaced
+    store when the stream opens or as a later stream item, and the plugin
+    takes the same rebuild path for both. An empty page still advances the plugin's resumable progress.
 12. **Clients check capabilities at connect.**
     `connect_and_preflight(required)` connects, reads discovery, and returns
     every missing capability and any `contract_revision` mismatch as one
@@ -299,9 +312,17 @@ async fn count_blocks_per_day(options: Options, db: &mut Db) -> Result<(), Plugi
     let index =
         RemoteChainIndex::connect_and_preflight(options, &[Capability::FollowBlocks]).await?;
     loop {
-        let mut steps = index
+        let opened = index
             .follow_blocks(db.follow_start()?, FollowFamily::Visible)
-            .await?;
+            .await;
+        let mut steps = match opened {
+            Ok(steps) => steps,
+            Err(IndexerError::ResnapshotRequired { .. }) => {
+                db.reset()?;
+                continue;
+            }
+            Err(error) => return Err(error.into()),
+        };
         while let Some(step) = steps.next().await {
             match step {
                 Ok(FollowStep::Apply { block, checkpoint }) => {
@@ -356,14 +377,21 @@ async fn follow_address_activity(options: Options, db: &mut Db) -> Result<(), Pl
                 point.resume_cursor()
             }
         };
-        let mut events = index
+        let opened = index
             .chain_events(EventStreamStart::AfterCursor(cursor))
-            .await?;
+            .await;
+        let mut events = match opened {
+            Ok(events) => events,
+            Err(error) if requires_rebuild(&error) => {
+                db.reset()?;
+                continue;
+            }
+            Err(error) => return Err(error.into()),
+        };
         while let Some(event) = events.next().await {
             match event {
                 Ok(envelope) => db.apply_and_save_cursor(&envelope).await?,
-                Err(IndexerError::ChainEventCursorExpired { .. })
-                | Err(IndexerError::StoreReplaced { .. }) => {
+                Err(error) if requires_rebuild(&error) => {
                     db.reset()?;
                     break;
                 }
@@ -371,6 +399,13 @@ async fn follow_address_activity(options: Options, db: &mut Db) -> Result<(), Pl
             }
         }
     }
+}
+
+fn requires_rebuild(error: &IndexerError) -> bool {
+    matches!(
+        error,
+        IndexerError::ChainEventCursorExpired { .. } | IndexerError::StoreReplaced { .. }
+    )
 }
 ```
 
@@ -448,7 +483,12 @@ async fn publish_pir_dataset(options: Options, out: &mut Dataset) -> Result<(), 
   publishes the node's tip and its own observations on its private chain
   view, and native responses leave the field empty
   ([#874](https://github.com/ZcashFoundation/zinder/issues/874)). A reader's
-  readiness cannot tell a quiet chain from a stalled one.
+  readiness cannot tell a quiet chain from a stalled one. The stale bound of
+  two idle intervals is also a judgment: a relayed or persisted attestation
+  stops changing when the writer stops, so without an age bound a reader
+  would keep reporting the last state, `Current` included. Two intervals
+  tolerate one late observation. A writer whose observations routinely
+  arrive later than that reopens the bound.
 - Decision 9, spent outputs persisted per block: measured.
   [#180](https://github.com/ZcashFoundation/zinder/issues/180) measured
   read-time resolution, one random read of a producing block per transparent
