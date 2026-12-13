@@ -993,6 +993,10 @@ of cleanup time remains. Eight consecutive full deletes taking at most
 Compact point and range reads use the overlap when it contains every requested
 height in the newest segment. Older heights and incomplete overlaps use the
 immutable segments. A read that crosses the boundary visits each height once.
+A range read keeps consecutive heights from its starting end and checks each
+parent link across segments and the live tail. Until its byte budget is spent,
+it looks at the next height, so a block missing inside retained history fails
+the read as store damage before it returns any block past that height.
 
 The reader appends newly sealed descriptors to its cached catalog when the
 sealed tip advances. It reloads the catalog on an epoch regression or a

@@ -538,6 +538,7 @@ fn block_on<F: Future>(future: F) -> F::Output {
 }
 
 mod chain_index_mempool;
+mod compact_block_ranges;
 mod cursor_history;
 mod live_pages;
 mod served_runtime;

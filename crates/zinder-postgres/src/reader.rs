@@ -41,6 +41,9 @@ use crate::encoding::{
     slice_to_opt_array32, u32_to_i32, u64_to_i64,
 };
 use crate::mempool::PostgresMempoolReader;
+use crate::range_continuity::{
+    RangeContinuity, compact_block_link, leading_height, missing_live_compact_block,
+};
 use crate::reader_archive::{
     ArchiveReadIdentity, DisplacedRootPageQuery, WalletChainEventHistoryQuery,
     read_displaced_block_archive_coverage, read_displaced_block_by_hash,
@@ -916,6 +919,10 @@ impl PostgresCanonicalSnapshot {
     }
 
     /// Reads all lossless `CompactBlock` rows in `range`.
+    ///
+    /// A range outside retained history fails as
+    /// [`Self::compact_blocks_in_range_up_to`] describes, and so does a
+    /// height missing inside it.
     pub async fn compact_blocks_in_range(
         &self,
         range: BlockHeightRange,
@@ -925,6 +932,11 @@ impl PostgresCanonicalSnapshot {
     }
 
     /// Reads lossless `CompactBlock` rows in `range` in `order` bounded by `max_bytes`.
+    ///
+    /// The page fills in request order and returns linked blocks in ascending
+    /// order. An unretained height fails with [`PostgresStoreError::ArtifactUnavailable`].
+    /// Within the page, a missing live row fails with [`PostgresStoreError::PublicationRefused`].
+    /// A hole in the settled catalog or a broken link fails with [`PostgresStoreError::ArtifactCorrupt`].
     pub async fn compact_blocks_in_range_up_to(
         &self,
         range: BlockHeightRange,
@@ -981,7 +993,7 @@ impl PostgresCanonicalSnapshot {
         );
         // The live tail lies above every settled height, so a descending page
         // reads it first.
-        let mut page = BoundedCompactPage::new(max_bytes);
+        let mut page = BoundedCompactPage::new(range, order, max_bytes, settled_read_end);
         if order == HeightOrder::Descending
             && let Some(live) = live_range
             && let Some(missing) = self.admit_live_compact_rows(&mut page, live, order).await?
@@ -995,7 +1007,7 @@ impl PostgresCanonicalSnapshot {
         {
             return Ok(Err(missing));
         }
-        Ok(Ok(page.into_ascending(order)))
+        page.into_ascending(order).map(Ok)
     }
 
     /// Reads the live-tail rows of `live` that fit `page`, in `order`, and
@@ -1012,9 +1024,10 @@ impl PostgresCanonicalSnapshot {
         live: BlockHeightRange,
         order: HeightOrder,
     ) -> Result<Option<BlockHeight>, PostgresStoreError> {
-        if page.is_closed() {
+        if page.full {
             return Ok(None);
         }
+        page.continuity.require_next(leading_height(order, live))?;
         let (direction, first, step) = match order {
             HeightOrder::Ascending => ("ASC", "$3", "+"),
             HeightOrder::Descending => ("DESC", "$4", "-"),
@@ -1057,32 +1070,29 @@ impl PostgresCanonicalSnapshot {
             )
             .await?;
         let family = ArtifactFamily::CompactBlock;
-        let mut expected = match order {
-            HeightOrder::Ascending => Some(live.start),
-            HeightOrder::Descending => Some(live.end),
-        };
         for row in &rows {
             let Some(height) = row.get::<_, Option<i64>>("height") else {
                 continue;
             };
             let height = BlockHeight::new(i64_to_u32(height, family, "height")?);
-            if Some(height) != expected {
-                return Ok(Some(expected.unwrap_or(height)));
+            if let Some(expected) = page.continuity.expected()
+                && height != expected
+            {
+                return Ok(Some(expected));
             }
             let Some(encoded) = row.get::<_, Option<&[u8]>>("compact_block_bytes") else {
                 // The next block exists but does not fit.
                 page.full = true;
                 return Ok(None);
             };
-            if !page.admit_encoded(encoded)? {
+            if !page.admit_live(height, encoded)? {
                 return Ok(None);
             }
-            expected = match order {
-                HeightOrder::Ascending => height.next(),
-                HeightOrder::Descending => height.value().checked_sub(1).map(BlockHeight::new),
-            };
         }
-        Ok(expected.filter(|height| live.start <= *height && *height <= live.end))
+        Ok(page
+            .continuity
+            .expected()
+            .filter(|height| live.start <= *height && *height <= live.end))
     }
 
     /// Fails with [`PostgresStoreError::ArtifactUnavailable`] naming the
@@ -1144,6 +1154,11 @@ impl PostgresCanonicalSnapshot {
     }
 
     /// Reads bounded canonical wire-encoded blocks or batched frames across settled segments and live tail.
+    ///
+    /// Returns `Ok(None)` when `request.range` is empty. Otherwise the read
+    /// checks retained history, missing heights, and linkage as
+    /// [`Self::compact_blocks_in_range_up_to`] does, so it never returns a
+    /// block past a missing height.
     pub async fn encoded_compact_block_range_up_to(
         &self,
         request: EncodedCompactBlockRangeRequest,
@@ -1168,7 +1183,7 @@ impl PostgresCanonicalSnapshot {
             live_rows: &live_rows,
             cancel,
         };
-        let mut acc = EncodedRangeAccumulator::new(request);
+        let mut acc = EncodedRangeAccumulator::new(request, settled_read_end);
         let stream = async {
             match request.order {
                 HeightOrder::Ascending => {
@@ -4318,27 +4333,14 @@ async fn admit_settled_compact_sections(
     (descriptors, settled): (&[SettledSegmentDescriptor], BlockHeightRange),
     order: HeightOrder,
 ) -> Result<(), PostgresStoreError> {
-    let mut expected = Some(match order {
-        HeightOrder::Ascending => settled.start,
-        HeightOrder::Descending => settled.end,
-    });
     for (desc, section) in settled_sections(descriptors, settled.start, settled.end, order) {
         // A page whose kept blocks take its whole budget never opens another
         // segment, so an unreadable segment past the page cannot fail it.
-        if page.is_closed() {
+        if page.full {
             break;
         }
-        let (first, after) = match order {
-            HeightOrder::Ascending => (section.start, section.end.next()),
-            HeightOrder::Descending => (
-                section.end,
-                section.start.value().checked_sub(1).map(BlockHeight::new),
-            ),
-        };
-        if Some(first) != expected {
-            return Err(missing_settled_compact_block(expected.unwrap_or(first)));
-        }
-        expected = after;
+        page.continuity
+            .require_next(leading_height(order, section))?;
         let Some(mut kept) = read_settled_compact_blocks_bounded(
             SegmentReadTarget {
                 cache: &shared.index_cache,
@@ -4358,16 +4360,14 @@ async fn admit_settled_compact_sections(
         if order == HeightOrder::Descending {
             kept.blocks.reverse();
         }
-        page.admit_sized(kept.blocks, kept.encoded_bytes);
-        if !kept.complete {
+        page.admit_settled(kept.range, kept.blocks)?;
+        page.used = page.used.saturating_add(kept.encoded_bytes);
+        if kept.range != section || page.used >= page.max_bytes {
             page.full = true;
             break;
         }
     }
-    match expected.filter(|height| settled.start <= *height && *height <= settled.end) {
-        Some(missing) if !page.is_closed() => Err(missing_settled_compact_block(missing)),
-        _ => Ok(()),
-    }
+    Ok(())
 }
 
 /// Refuses a schema without the store's metadata relation.
@@ -4430,26 +4430,6 @@ fn require_stored_history(
     Ok(())
 }
 
-fn missing_live_compact_block(height: BlockHeight) -> PostgresStoreError {
-    PostgresStoreError::corrupt(
-        ArtifactFamily::CompactBlock,
-        format!(
-            "live tail compact block {} is absent below the pinned tip",
-            height.value()
-        ),
-    )
-}
-
-fn missing_settled_compact_block(height: BlockHeight) -> PostgresStoreError {
-    PostgresStoreError::corrupt(
-        ArtifactFamily::CompactBlock,
-        format!(
-            "settled compact block {} is in no settled segment below the sealed tip",
-            height.value()
-        ),
-    )
-}
-
 /// Clips `[start, settled_end]` to each settled segment, in the order a page
 /// walks them.
 fn settled_sections(
@@ -4482,6 +4462,7 @@ fn settled_sections(
 /// The first block is kept whatever its size; each later block is kept while
 /// the page stays within `max_bytes`.
 struct BoundedCompactPage {
+    continuity: RangeContinuity,
     max_bytes: usize,
     used: usize,
     full: bool,
@@ -4489,19 +4470,19 @@ struct BoundedCompactPage {
 }
 
 impl BoundedCompactPage {
-    const fn new(max_bytes: usize) -> Self {
+    const fn new(
+        range: BlockHeightRange,
+        order: HeightOrder,
+        max_bytes: usize,
+        settled_read_end: BlockHeight,
+    ) -> Self {
         Self {
+            continuity: RangeContinuity::new(range, order, settled_read_end),
             max_bytes,
             used: 0,
             full: false,
             kept: Vec::new(),
         }
-    }
-
-    /// Whether the page reads no further block: one did not fit, or the kept
-    /// blocks take the whole budget.
-    const fn is_closed(&self) -> bool {
-        self.full || (!self.kept.is_empty() && self.used >= self.max_bytes)
     }
 
     /// The budget left for a settled section.
@@ -4513,39 +4494,67 @@ impl BoundedCompactPage {
         }
     }
 
-    /// Keeps `blocks`, in page order, that a settled read sized against
-    /// [`Self::settled_budget`].
-    fn admit_sized(&mut self, blocks: Vec<CompactBlock>, encoded_bytes: usize) {
-        self.used = self.used.saturating_add(encoded_bytes);
-        self.kept.extend(blocks);
-    }
-
     /// The bytes the page can still take.
     const fn remaining_bytes(&self) -> usize {
         self.max_bytes.saturating_sub(self.used)
     }
 
-    /// Decodes and keeps one stored encoded block if it fits, returning
-    /// whether the page can take more.
-    fn admit_encoded(&mut self, encoded: &[u8]) -> Result<bool, PostgresStoreError> {
-        if !self.kept.is_empty() && self.used.saturating_add(encoded.len()) > self.max_bytes {
+    fn admit_settled(
+        &mut self,
+        piece: BlockHeightRange,
+        blocks: Vec<CompactBlock>,
+    ) -> Result<(), PostgresStoreError> {
+        if blocks.len() != piece.into_iter().len() {
+            return Err(PostgresStoreError::corrupt(
+                ArtifactFamily::CompactBlock,
+                "settled compact block count differs from the requested span",
+            ));
+        }
+        for block in blocks {
+            self.keep(block)?;
+        }
+        Ok(())
+    }
+
+    fn admit_live(
+        &mut self,
+        height: BlockHeight,
+        bytes: &[u8],
+    ) -> Result<bool, PostgresStoreError> {
+        self.continuity.require_next(height)?;
+        let used = self.used.saturating_add(bytes.len());
+        if !self.kept.is_empty() && used > self.max_bytes {
             self.full = true;
             return Ok(false);
         }
-        let block = decode_compact_block_artifact(encoded).map_err(|err| {
+        let block = decode_compact_block_artifact(bytes).map_err(|err| {
             PostgresStoreError::corrupt(ArtifactFamily::CompactBlock, err.to_string())
         })?;
-        self.used = self.used.saturating_add(encoded.len());
+        self.keep(block)?;
+        self.used = used;
+        self.full = used >= self.max_bytes;
+        Ok(!self.full)
+    }
+
+    fn keep(&mut self, block: CompactBlock) -> Result<(), PostgresStoreError> {
+        let link = compact_block_link(&block);
+        self.continuity.push(link, link)?;
         self.kept.push(block);
-        Ok(!self.is_closed())
+        Ok(())
     }
 
     /// Returns the kept blocks in ascending height order.
-    fn into_ascending(mut self, order: HeightOrder) -> Vec<CompactBlock> {
+    fn into_ascending(
+        mut self,
+        order: HeightOrder,
+    ) -> Result<Vec<CompactBlock>, PostgresStoreError> {
+        if !self.full {
+            self.continuity.require_complete()?;
+        }
         if order == HeightOrder::Descending {
             self.kept.reverse();
         }
-        self.kept
+        Ok(self.kept)
     }
 }
 
@@ -4574,15 +4583,15 @@ async fn stream_encoded_ascending(
     {
         return Ok(());
     }
-    for (_, cb_bytes, proto_bytes, _) in plan.live_rows {
+    for (height, cb_bytes, proto_bytes, _) in plan.live_rows {
         if plan.cancel.is_some_and(|f| f.load(Ordering::Relaxed)) {
             return Err(PostgresStoreError::Cancelled);
         }
-        if !acc.push_live_tail_row(cb_bytes, proto_bytes)? {
-            break;
+        if !acc.push_live_tail_row(*height, cb_bytes, proto_bytes)? {
+            return Ok(());
         }
     }
-    Ok(())
+    acc.require_reached_end()
 }
 
 async fn stream_encoded_descending(
@@ -4590,21 +4599,24 @@ async fn stream_encoded_descending(
     plan: &EncodedStreamPlan<'_>,
     acc: &mut EncodedRangeAccumulator,
 ) -> Result<(), PostgresStoreError> {
-    for (_, cb_bytes, proto_bytes, _) in plan.live_rows.iter().rev() {
+    for (height, cb_bytes, proto_bytes, _) in plan.live_rows.iter().rev() {
         if plan.cancel.is_some_and(|f| f.load(Ordering::Relaxed)) {
             return Err(PostgresStoreError::Cancelled);
         }
-        if !acc.push_live_tail_row(cb_bytes, proto_bytes)? {
+        if !acc.push_live_tail_row(*height, cb_bytes, proto_bytes)? {
             return Ok(());
         }
     }
-    let _done = Box::pin(stream_settled_sections(
+    if Box::pin(stream_settled_sections(
         shared,
         plan,
         plan.descriptors.iter().rev(),
         acc,
     ))
-    .await?;
+    .await?
+    {
+        acc.require_reached_end()?;
+    }
     Ok(())
 }
 
@@ -4653,7 +4665,7 @@ async fn stream_settled_sections<'a>(
     let Some((target, range)) = sections.next() else {
         return Ok(true);
     };
-    if acc.is_budget_spent() {
+    if !acc.reaches(range)? {
         return Ok(false);
     }
     let splice = CompactBlockSpliceSelection::range(
@@ -4697,10 +4709,10 @@ async fn stream_settled_sections<'a>(
             Ok::<_, PostgresStoreError>(next_section.await)
         };
         let (complete, following) = tokio::try_join!(append, prefetch)?;
-        if !complete || next.is_none() {
+        let (true, Some((_, next_range))) = (complete, next) else {
             return Ok(complete);
-        }
-        let Some((planned, fetched)) = following? else {
+        };
+        let (true, Some((planned, fetched))) = (acc.reaches(next_range)?, following?) else {
             return Ok(false);
         };
         section = planned;
@@ -5441,5 +5453,201 @@ mod tests {
         let roots = page(2, 1_024, 2, 4).decode(stored(&[2, 3]))?;
         assert_eq!(served_indices(&roots), [2, 3]);
         Ok(())
+    }
+
+    const EMPTY_TREES: zinder_core::CompactChainMetadata = zinder_core::CompactChainMetadata {
+        sapling_commitment_tree_size: 0,
+        orchard_commitment_tree_size: 0,
+        ironwood_commitment_tree_size: 0,
+    };
+
+    fn fixture_hash(height: u32) -> BlockHash {
+        let mut bytes = [0x5c; 32];
+        bytes[..4].copy_from_slice(&height.to_le_bytes());
+        BlockHash::from_bytes(bytes)
+    }
+
+    /// Returns empty blocks at `heights`, each stored at its own height and
+    /// linked to the block one height below.
+    fn linked_blocks(heights: &[u32]) -> Vec<(BlockHeight, CompactBlock)> {
+        heights
+            .iter()
+            .map(|&height| {
+                let block = CompactBlock::empty(
+                    BlockId::new(BlockHeight::new(height), fixture_hash(height)),
+                    fixture_hash(height.saturating_sub(1)),
+                    height,
+                    EMPTY_TREES,
+                );
+                (BlockHeight::new(height), block)
+            })
+            .collect()
+    }
+
+    /// Returns the heights a decoded read of `start..=end` keeps from
+    /// `stored`.
+    fn kept_heights(
+        stored: Vec<(BlockHeight, CompactBlock)>,
+        (start, end): (u32, u32),
+        order: HeightOrder,
+        max_bytes: usize,
+    ) -> Result<Vec<u32>, PostgresStoreError> {
+        let range = BlockHeightRange::inclusive(BlockHeight::new(start), BlockHeight::new(end));
+        let mut stored = stored;
+        if order == HeightOrder::Descending {
+            stored.reverse();
+        }
+        let mut page = BoundedCompactPage::new(range, order, max_bytes, BlockHeight::new(0));
+        for (height, block) in stored {
+            if !page.admit_live(height, &zinder_store::encode_compact_block_artifact(&block))? {
+                break;
+            }
+        }
+        Ok(page
+            .into_ascending(order)?
+            .iter()
+            .map(|block| block.height().value())
+            .collect())
+    }
+
+    fn is_absent_at(read: Result<Vec<u32>, PostgresStoreError>, height: u32) -> bool {
+        matches!(
+            read,
+            Err(PostgresStoreError::PublicationRefused { reason })
+                if reason == format!("compact block at height {height} is absent")
+        )
+    }
+
+    const BOTH_ORDERS: [HeightOrder; 2] = [HeightOrder::Ascending, HeightOrder::Descending];
+
+    #[test]
+    fn contiguous_range_reads_keep_ascending_blocks_from_the_starting_end()
+    -> Result<(), PostgresStoreError> {
+        for order in BOTH_ORDERS {
+            assert_eq!(
+                kept_heights(linked_blocks(&[2, 3, 4]), (2, 4), order, usize::MAX)?,
+                [2, 3, 4]
+            );
+        }
+        let first_only = |order| kept_heights(linked_blocks(&[2, 3, 4]), (2, 4), order, 1);
+        assert_eq!(first_only(HeightOrder::Ascending)?, [2]);
+        assert_eq!(first_only(HeightOrder::Descending)?, [4]);
+        Ok(())
+    }
+
+    #[test]
+    fn a_missing_height_fails_the_range_read_that_reaches_it() {
+        for order in BOTH_ORDERS {
+            for (stored, missing) in [(&[3, 4], 2), (&[2, 4], 3), (&[2, 3], 4)] {
+                assert!(
+                    is_absent_at(
+                        kept_heights(linked_blocks(stored), (2, 4), order, usize::MAX),
+                        missing
+                    ),
+                    "{order:?} read of {stored:?} must name {missing}"
+                );
+            }
+            assert!(is_absent_at(
+                kept_heights(Vec::new(), (3, 3), order, usize::MAX),
+                3
+            ));
+        }
+    }
+
+    #[test]
+    fn a_gap_past_the_spent_budget_leaves_the_earlier_page_intact() -> Result<(), PostgresStoreError>
+    {
+        assert_eq!(
+            kept_heights(linked_blocks(&[2, 3, 5]), (2, 5), HeightOrder::Ascending, 1)?,
+            [2]
+        );
+        assert_eq!(
+            kept_heights(
+                linked_blocks(&[2, 4, 5]),
+                (2, 5),
+                HeightOrder::Descending,
+                1
+            )?,
+            [5]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_wrong_height_or_count_in_a_settled_piece_is_corrupt() {
+        let range = BlockHeightRange::inclusive(BlockHeight::new(2), BlockHeight::new(4));
+        for order in BOTH_ORDERS {
+            for heights in [&[2, 4, 4][..], &[2, 2, 4], &[2, 3]] {
+                let mut blocks: Vec<_> = linked_blocks(heights)
+                    .into_iter()
+                    .map(|(_, block)| block)
+                    .collect();
+                if order == HeightOrder::Descending {
+                    blocks.reverse();
+                }
+                let mut page = BoundedCompactPage::new(range, order, usize::MAX, range.end);
+                assert!(matches!(
+                    page.admit_settled(range, blocks),
+                    Err(PostgresStoreError::ArtifactCorrupt {
+                        family: ArtifactFamily::CompactBlock,
+                        ..
+                    })
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn a_live_gap_or_budget_stop_precedes_decoding_the_next_block() -> Result<(), PostgresStoreError>
+    {
+        let range = BlockHeightRange::inclusive(BlockHeight::new(2), BlockHeight::new(4));
+        for order in BOTH_ORDERS {
+            let first = leading_height(order, range);
+            let block = &linked_blocks(&[first.value()])[0].1;
+            let bytes = zinder_store::encode_compact_block_artifact(block);
+            let mut page =
+                BoundedCompactPage::new(range, order, bytes.len() + 1, BlockHeight::new(0));
+            assert!(page.admit_live(first, &bytes)?);
+            let far = if first == range.start {
+                range.end
+            } else {
+                range.start
+            };
+            assert!(matches!(
+                page.admit_live(far, &[0xff; 2]),
+                Err(PostgresStoreError::PublicationRefused { reason }) if reason == "compact block at height 3 is absent"
+            ));
+            let mut page =
+                BoundedCompactPage::new(range, order, bytes.len() + 1, BlockHeight::new(0));
+            assert!(page.admit_live(first, &bytes)?);
+            assert!(!page.admit_live(BlockHeight::new(3), &[0xff; 2])?);
+            assert_eq!(page.into_ascending(order)?, std::slice::from_ref(block));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_block_that_does_not_link_is_corrupt() {
+        let mut wrong_parent = linked_blocks(&[2, 3, 4]);
+        wrong_parent[1].1 = CompactBlock::empty(
+            BlockId::new(BlockHeight::new(3), fixture_hash(3)),
+            fixture_hash(9),
+            3,
+            EMPTY_TREES,
+        );
+        // The block stored at height 3 is block 4.
+        let mut wrong_height = linked_blocks(&[2, 4, 4]);
+        wrong_height[1].0 = BlockHeight::new(3);
+        for stored in [wrong_parent, wrong_height] {
+            for order in BOTH_ORDERS {
+                assert!(matches!(
+                    kept_heights(stored.clone(), (2, 4), order, usize::MAX),
+                    Err(PostgresStoreError::ArtifactCorrupt {
+                        family: ArtifactFamily::CompactBlock,
+                        ..
+                    })
+                ));
+            }
+        }
     }
 }
