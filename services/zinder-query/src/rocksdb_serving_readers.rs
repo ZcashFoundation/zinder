@@ -21,11 +21,11 @@ use parking_lot::RwLock;
 use tokio::sync::OnceCell;
 use zinder_core::{
     BlockBlobArtifact, BlockFinalNoteCommitmentRoots, BlockHash, BlockHeaderArtifact, BlockHeight,
-    BlockHeightRange, BlockId, BlockSpentOutputs, CanonicalBlockFacts, CanonicalHistoryBounds,
-    ChainEpoch, ChainEpochId, CompactBlock, DisplacedBlock, DisplacedBlockArchiveCoverage,
-    FinalNoteCommitmentRoot, Network, NetworkUpgradeActivations, SubtreeRootArtifact,
-    SubtreeRootRange, TransactionId, TransactionLocation, TransparentLockHash, TransparentOutPoint,
-    TransparentOutpointSpendStatus,
+    BlockHeightRange, BlockId, BlockSpentOutputValues, BlockSpentOutputs, CanonicalBlockFacts,
+    CanonicalHistoryBounds, ChainEpoch, ChainEpochId, CompactBlock, DisplacedBlock,
+    DisplacedBlockArchiveCoverage, FinalNoteCommitmentRoot, Network, NetworkUpgradeActivations,
+    SubtreeRootArtifact, SubtreeRootRange, TransactionId, TransactionLocation, TransparentLockHash,
+    TransparentOutPoint, TransparentOutpointSpendStatus,
 };
 use zinder_store::{
     ArtifactFamily, BlockHashLookup, CanonicalActivationSchedule, CanonicalEventFence,
@@ -517,23 +517,27 @@ fn stream_locked_replay_facts(
     });
 }
 
-/// Reads the spent-output record of each block at `heights`, reading a block
-/// that spends an output below the retained history as `None` rather than
-/// failing the whole batch.
-fn read_complete_spent_outputs(
+/// Reads a spent-output record of each block at `heights` with `read`,
+/// reading a block that spends an output below the retained history as
+/// `None` rather than failing the whole batch.
+fn read_complete_spent_outputs<R>(
     secondary: &RocksDbCanonicalSecondary,
     heights: &[BlockHeight],
-) -> Result<Vec<Option<BlockSpentOutputs>>, CanonicalStoreError> {
-    match secondary.block_spent_outputs_at_heights(heights) {
+    read: impl Fn(
+        &RocksDbCanonicalSecondary,
+        &[BlockHeight],
+    ) -> Result<Vec<Option<R>>, CanonicalStoreError>,
+) -> Result<Vec<Option<R>>, CanonicalStoreError> {
+    match read(secondary, heights) {
         Err(CanonicalStoreError::SpentOutputBelowRetainedFloor { .. }) => heights
             .iter()
-            .map(|height| {
-                match secondary.block_spent_outputs_at_heights(std::slice::from_ref(height)) {
+            .map(
+                |height| match read(secondary, std::slice::from_ref(height)) {
                     Ok(mut records) => Ok(records.pop().flatten()),
                     Err(CanonicalStoreError::SpentOutputBelowRetainedFloor { .. }) => Ok(None),
                     Err(error) => Err(error),
-                }
-            })
+                },
+            )
             .collect(),
         records => records,
     }
@@ -897,8 +901,32 @@ macro_rules! impl_rocksdb_canonical_reader_ops {
                 return Ok(Vec::new());
             }
             let heights = heights.to_vec();
-            self.read(move |secondary| read_complete_spent_outputs(secondary, &heights))
-                .await
+            self.read(move |secondary| {
+                read_complete_spent_outputs(
+                    secondary,
+                    &heights,
+                    RocksDbCanonicalSecondary::block_spent_outputs_at_heights,
+                )
+            })
+            .await
+        }
+
+        async fn block_spent_output_values_at_heights(
+            &self,
+            heights: &[BlockHeight],
+        ) -> Result<Vec<Option<BlockSpentOutputValues>>, StorageReadError> {
+            if heights.is_empty() {
+                return Ok(Vec::new());
+            }
+            let heights = heights.to_vec();
+            self.read(move |secondary| {
+                read_complete_spent_outputs(
+                    secondary,
+                    &heights,
+                    RocksDbCanonicalSecondary::block_spent_output_values_at_heights,
+                )
+            })
+            .await
         }
 
         async fn stored_final_note_commitment_roots_in_range(

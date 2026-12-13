@@ -28,11 +28,11 @@ use async_trait::async_trait;
 use thiserror::Error;
 use zinder_core::{
     BlockBlobArtifact, BlockFinalNoteCommitmentRoots, BlockHash, BlockHeaderArtifact, BlockHeight,
-    BlockHeightRange, BlockId, BlockSpentOutputs, CanonicalBlockFacts, CanonicalHistoryBounds,
-    ChainEpoch, ChainEpochId, CompactBlock, DisplacedBlock, DisplacedBlockArchiveCoverage,
-    FinalNoteCommitmentRoot, Network, NetworkUpgradeActivations, StandardFee, SubtreeRootArtifact,
-    SubtreeRootRange, TransactionBlobArtifact, TransactionId, TransactionLocation,
-    TransparentLockHash, TransparentOutPoint, TransparentOutpointSpendStatus,
+    BlockHeightRange, BlockId, BlockSpentOutputValues, BlockSpentOutputs, CanonicalBlockFacts,
+    CanonicalHistoryBounds, ChainEpoch, ChainEpochId, CompactBlock, DisplacedBlock,
+    DisplacedBlockArchiveCoverage, FinalNoteCommitmentRoot, Network, NetworkUpgradeActivations,
+    StandardFee, SubtreeRootArtifact, SubtreeRootRange, TransactionBlobArtifact, TransactionId,
+    TransactionLocation, TransparentLockHash, TransparentOutPoint, TransparentOutpointSpendStatus,
 };
 use zinder_proto::compat::lightwalletd::EncodedBlock;
 use zinder_store::{
@@ -456,6 +456,18 @@ pub trait CanonicalReader: Send + Sync + 'static {
         &self,
         heights: &[BlockHeight],
     ) -> Result<Vec<Option<BlockSpentOutputs>>, StorageReadError> {
+        Ok(vec![None; heights.len()])
+    }
+
+    /// Reads the values of the outputs recorded for each block at `heights`,
+    /// in request order, without their scripts.
+    ///
+    /// A block reads as `None` whenever
+    /// [`Self::block_spent_outputs_at_heights`] reads it as `None`.
+    async fn block_spent_output_values_at_heights(
+        &self,
+        heights: &[BlockHeight],
+    ) -> Result<Vec<Option<BlockSpentOutputValues>>, StorageReadError> {
         Ok(vec![None; heights.len()])
     }
 
