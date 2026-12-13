@@ -1,0 +1,7 @@
+kind: fixed
+body: PostgreSQL ingest keeps its mempool lease while a mempool write waits on the database for longer than the lease. Readers keep serving the certified mempool during the wait, and a write that reaches its statement timeout no longer stops ingest. Upgrade or roll back by restarting with the desired binary on the same store. No migration or extra downtime is required.
+time: 2026-12-13T15:54:23.912575115Z
+custom:
+    Bump: patch
+    PR: "1227"
+    Upgrade: compatible
