@@ -117,7 +117,7 @@ Clients reach `<service>.railway.internal:9067` and `:9102` over Railway private
 
 ## What a fresh sync looks like
 
-While building on empty `/var/lib/zinder`, `/healthz` answers HTTP 200 and `/readyz` reports `{"status":"not_ready","phase":"bootstrapping_canonical",...}` -> `"catching_up_wallet_projection"` -> `"waiting_for_serving_listeners"` -> `"ready"`. Under `explorer`, `ready` does not wait for the views: the Explorer attaches them once the materializer records the view store's manifest. Poll `:9108/readyz` (or exec `zinder healthcheck --ready`) to inspect per-role progress. See [Initial sync](initial-sync.md) for construction mechanics.
+While building on empty `/var/lib/zinder`, `/healthz` answers HTTP 200 and `/readyz` reports `{"status":"not_ready","phase":"bootstrapping_canonical",...}` -> `"catching_up_wallet_projection"` -> `"waiting_for_serving_listeners"` -> `"ready"`. Under `explorer`, `ready` waits for neither the views nor the Explorer and Cipherscan listeners. The Explorer attaches the views once the materializer records the view store's manifest. Poll `:9108/readyz` (or exec `zinder healthcheck --ready`) to inspect per-role progress. See [Initial sync](initial-sync.md) for construction mechanics.
 
 ## Private backups
 
@@ -125,14 +125,14 @@ See [Backups and Edge Snapshots](private-backups.md) for coherent `zinder backup
 
 ## Failure handling
 
-`zinder serve` binds `/healthz` at T=0, monitors child processes and `/readyz`, and drains children for up to 20 seconds on `SIGTERM`. When a core role, or the deployment's only reader, exits unexpectedly, the supervisor **fails fast**: it drains the other roles and exits non-zero, so Railway or Kubernetes restarts the container cleanly.
+`zinder serve` binds `/healthz` at T=0, monitors child processes and `/readyz`, and drains children for up to 20 seconds on `SIGTERM`. When a core role, `zinder-compat-lightwalletd`, or the deployment's only reader exits unexpectedly, the supervisor **fails fast**: it drains the other roles and exits non-zero, so Railway or Kubernetes restarts the container cleanly.
 
-A bundled role that exits beside `zinder-query` fails alone ([Core and bundled roles](../architecture/overview.md#core-and-bundled-roles)). This covers `zinder-compat-lightwalletd` in the `wallet` and `explorer` presets, and `zinder-explorer`, `zinder-compat-cipherscan`, and `zinder-materializer` in the `explorer` preset. Its listener closes, the other roles keep serving, and `/readyz` stays ready, so the platform does not restart the container. Alert on `zinder_supervisor_role_ready` for every role whose port the platform routes to.
+In the `explorer` preset, `zinder-explorer`, `zinder-compat-cipherscan`, and `zinder-materializer` fail alone ([Core and bundled roles](../architecture/overview.md#core-and-bundled-roles)). When one exits, the other roles keep serving and `/readyz` stays ready, so the platform does not restart the container. An exited Explorer or Cipherscan closes its listener, and an exited materializer stops updating the views. `/readyz` never waits for these roles, so alert on `zinder_supervisor_role_ready` for each of them whose port the platform routes to.
 
 | Symptom | Cause | Container behavior | Action |
 | --- | --- | --- | --- |
-| A core role or the only reader exits | Crash, invalid config, or `schema_mismatch` / `node_capability_missing` | Fail-fast drains siblings and exits non-zero | Inspect failing role log (`child role ... exited`). |
-| A bundled role exits beside `zinder-query` | Crash, invalid config, or a schema mismatch in that role | Its listener closes; the other roles keep serving and `/readyz` lists it as `exited` | Inspect its log (`supervised role exited`), fix the cause, and restart the container to start it again. |
+| A core role, lightwalletd compatibility, or the only reader exits | Crash, invalid config, or `schema_mismatch` / `node_capability_missing` | Fail-fast drains siblings and exits non-zero | Inspect failing role log (`child role ... exited`). |
+| Explorer, Cipherscan, or the materializer exits in the `explorer` preset | Crash, invalid config, or a schema mismatch in that role | The other roles keep serving, and `/readyz` lists it as `exited` | Inspect its log (`supervised role exited`), fix the cause, and restart the container to start it again. |
 | Ingest cannot reach node | Node outage | Readers keep serving stored data while ingest retries; `/readyz` reports `not_ready` on ingest / `degraded` on readers | Restore node (a restart cannot open ingest until a node answers). |
 | Ingest reports `upstream_not_ready` | Node syncing | Keeps serving stored data indefinitely | Wait for node. |
 | Readers refuse with `REORG_WINDOW_EXCEEDED` | Reorg deeper than `ZINDER_INGEST__REORG_WINDOW_BLOCKS` (default 1000) | Stays up serving typed refusal | Verify node chain, then rebuild on empty paths. |

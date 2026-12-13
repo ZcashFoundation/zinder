@@ -178,7 +178,7 @@ pub async fn run_supervision(plan: SupervisionPlan) -> Result<(), SupervisorErro
             let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), *port);
             RoleOpsSnapshot::starting(
                 spec.role,
-                spec.role.definition().gates_readiness,
+                spec.failure_scope.required_for_readyz(),
                 Some(addr),
             )
         })
@@ -253,7 +253,7 @@ fn prepare_managed_children(
         let ops_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), *port);
         let snapshot = RoleOpsSnapshot::starting(
             spec.role,
-            spec.role.definition().gates_readiness,
+            spec.failure_scope.required_for_readyz(),
             Some(ops_addr),
         );
         children.push(ManagedChild {
@@ -698,15 +698,11 @@ async fn poll_children_and_publish(
         };
         match child.try_wait() {
             Ok(Some(status)) => {
-                "exited".clone_into(&mut entry.snapshot.state);
-                entry.snapshot.ready = false;
-                entry.snapshot.served_chain = None;
-                entry.snapshot.detail = Some(format!("exited with {status}"));
+                mark_exited(&mut entry.snapshot, status);
                 if entry.spec.failure_scope == FailureScope::Role {
                     // Its routes leave with it, so the supervisor stops
-                    // advertising its capabilities and waiting for it.
+                    // advertising its capabilities.
                     entry.snapshot.capabilities.clear();
-                    entry.snapshot.required = false;
                     tracing::error!(
                         target: "zinder::supervisor",
                         role = entry.spec.role.label(),
@@ -790,6 +786,18 @@ async fn refresh_child_snapshot(entry: &mut ManagedChild) {
     entry.snapshot.detail = detail;
 }
 
+/// Replaces what an exited role last reported with its exit status.
+fn mark_exited(snapshot: &mut RoleOpsSnapshot, status: ExitStatus) {
+    "exited".clone_into(&mut snapshot.state);
+    snapshot.ready = false;
+    snapshot.cause = None;
+    snapshot.phase = None;
+    snapshot.current_height = None;
+    snapshot.target_height = None;
+    snapshot.served_chain = None;
+    snapshot.detail = Some(format!("exited with {status}"));
+}
+
 fn compute_startup_stage(managed: &[ManagedChild]) -> StartupStage {
     // The role table's order decides which stage wins when several roles
     // that name one are not ready yet.
@@ -797,7 +805,9 @@ fn compute_startup_stage(managed: &[ManagedChild]) -> StartupStage {
         let stage = role.definition().startup_stage?;
         managed
             .iter()
-            .any(|entry| entry.spec.role == role && !entry.snapshot.ready)
+            .any(|entry| {
+                entry.spec.role == role && entry.snapshot.required && !entry.snapshot.ready
+            })
             .then_some(stage)
     });
     if let Some(stage) = pending_stage {
@@ -1048,7 +1058,7 @@ mod tests {
             config_file: PathBuf::new(),
             ops_addr,
             process: Some(process),
-            snapshot: RoleOpsSnapshot::starting(role, role.definition().gates_readiness, None),
+            snapshot: RoleOpsSnapshot::starting(role, failure_scope.required_for_readyz(), None),
             #[cfg(target_os = "linux")]
             isolated_process_group: false,
         })
@@ -1334,7 +1344,7 @@ mod tests {
             process: Some(process),
             snapshot: RoleOpsSnapshot::starting(
                 spec.role,
-                spec.role.definition().gates_readiness,
+                spec.failure_scope.required_for_readyz(),
                 Some(ops_addr),
             ),
             #[cfg(target_os = "linux")]
@@ -1403,12 +1413,14 @@ mod tests {
     /// Killing the Explorer or Cipherscan in the `RocksDB` `explorer` preset
     /// leaves the wallet ready.
     ///
-    /// The supervisor's `/readyz` waits for both roles while they run. An
-    /// exit withdraws only that role's routes and readiness: every other role
-    /// keeps running and the supervisor's `/readyz` stays ready.
+    /// Neither role holds the supervisor's `/readyz`. An exit withdraws only
+    /// that role's routes: every other role keeps running and advertising
+    /// its capabilities, and the supervisor's `/readyz` stays ready.
     #[tokio::test]
     async fn killing_the_explorer_or_cipherscan_leaves_the_wallet_ready() -> eyre::Result<()> {
-        use zinder_proto::capabilities::EXPLORER_SERVER_INFO_V1;
+        use zinder_proto::capabilities::{
+            EXPLORER_SERVER_INFO_V1, WALLET_READ_VISIBLE_TIP_BLOCK_V1,
+        };
 
         let sandbox = TempDir::new()?;
         let plan = serve_plan(sandbox.path(), crate::cli::Preset::Explorer)?;
@@ -1419,7 +1431,7 @@ mod tests {
                 let capabilities: &[&'static str] = if spec.role == killed {
                     &[EXPLORER_SERVER_INFO_V1]
                 } else {
-                    &[]
+                    &[WALLET_READ_VISIBLE_TIP_BLOCK_V1]
                 };
                 let (child, endpoint) = running_role(spec, capabilities).await?;
                 managed.push(child);
@@ -1429,7 +1441,7 @@ mod tests {
             poll_children_and_publish(&mut managed, &shared).await?;
             let (status, readyz) = supervisor_get(&shared, "/readyz").await?;
             assert_eq!(status, StatusCode::OK, "{readyz}");
-            assert_eq!(readyz_role(&readyz, killed)?["required"], true, "{readyz}");
+            assert_eq!(readyz_role(&readyz, killed)?["required"], false, "{readyz}");
             assert!(advertises(
                 &supervisor_get(&shared, "/healthz").await?.1,
                 EXPLORER_SERVER_INFO_V1
@@ -1444,13 +1456,15 @@ mod tests {
             let killed_role = readyz_role(&readyz, killed)?;
             assert_eq!(killed_role["state"], "exited", "{readyz}");
             assert_eq!(killed_role["required"], false, "{readyz}");
+            let healthz = supervisor_get(&shared, "/healthz").await?.1;
             assert!(
-                !advertises(
-                    &supervisor_get(&shared, "/healthz").await?.1,
-                    EXPLORER_SERVER_INFO_V1
-                ),
+                !advertises(&healthz, EXPLORER_SERVER_INFO_V1),
                 "the killed {} still advertises its capability",
                 killed.label()
+            );
+            assert!(
+                advertises(&healthz, WALLET_READ_VISIBLE_TIP_BLOCK_V1),
+                "{healthz}"
             );
             for entry in &mut managed {
                 if entry.spec.role != killed {

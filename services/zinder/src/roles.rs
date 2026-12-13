@@ -1,10 +1,10 @@
 //! The role table: every role `zinder` can launch, and everything the CLI,
 //! the supervisor, and the aggregated readiness read about it.
 //!
-//! [`ServiceRole::definition`] holds one row per role. A role's exit policy
-//! and readiness requirement are not fixed in its row:
-//! [`ServiceRole::failure_scope`] derives them from the roles launched beside
-//! it.
+//! [`ServiceRole::definition`] holds one row per role. What a role's exit
+//! takes down, and whether the supervisor's `/readyz` waits for it, also
+//! depend on the roles launched beside it: [`ServiceRole::failure_scope`]
+//! resolves the row's [`ExitPolicy`] against the launch plan.
 
 use std::{ffi::OsString, future::Future, pin::Pin, process::ExitCode};
 
@@ -40,8 +40,7 @@ pub enum RoleTier {
     /// relies on.
     Core,
     /// An integration compiled into `zinder` that serves one product's
-    /// protocol from Zinder's stores. Beside a core reader, its failure
-    /// withdraws only its own routes.
+    /// protocol or views from Zinder's stores.
     Bundled,
 }
 
@@ -74,14 +73,38 @@ pub enum StartupGateRule {
     ExplorerQueryListening,
 }
 
+/// What a role's exit takes down, before a launch plan resolves it into a
+/// [`FailureScope`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ExitPolicy {
+    /// The exit stops the deployment wherever the role runs.
+    StopDeployment,
+    /// The exit withdraws only the role's own routes wherever it runs.
+    FailAlone,
+    /// The exit withdraws only the role's own routes while a core reader
+    /// serves beside it. Without one, the role is the deployment's only
+    /// reader, and its exit stops the deployment.
+    FailAloneBesideCoreReader,
+}
+
 /// What a role's exit takes down in one launch plan.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum FailureScope {
-    /// The deployment: the role's exit stops every role.
+    /// The deployment: the role's exit stops every role, and the
+    /// supervisor's `/readyz` waits for the role.
     Deployment,
-    /// The role alone: its exit withdraws its routes and removes it from the
-    /// supervisor's `/readyz`, and the other roles keep running.
+    /// The role alone: its exit withdraws only its own routes, and the other
+    /// roles keep running. The supervisor's `/readyz` never waits for the
+    /// role, so its faults never take the other roles out of rotation.
     Role,
+}
+
+impl FailureScope {
+    /// Whether the supervisor's `/readyz` waits for a role with this scope.
+    #[must_use]
+    pub const fn required_for_readyz(self) -> bool {
+        matches!(self, Self::Deployment)
+    }
 }
 
 /// The running role a [`RoleDefinition::entry_point`] returns.
@@ -110,14 +133,19 @@ pub struct RoleDefinition {
     pub startup_gate: StartupGateRule,
     /// Stage the supervisor's `/readyz` reports while the role is not ready.
     pub startup_stage: Option<StartupStage>,
-    /// Whether the supervisor's `/readyz` waits for the role while it runs.
-    pub gates_readiness: bool,
+    /// What the role's exit takes down.
+    pub exit_policy: ExitPolicy,
     /// Whether the role reports the wallet chain it serves.
     pub reports_served_chain: bool,
 }
 
 impl ServiceRole {
     /// Every role, in the order `zinder run --help` lists them.
+    ///
+    /// The order also sets precedence. The supervisor's `/readyz` reports the
+    /// startup stage of the first role in this order that is not ready, and
+    /// its `/status` reports the served chain of the first role in this order
+    /// that has one.
     pub const ALL: [Self; 7] = [
         Self::Ingest,
         Self::Projector,
@@ -151,7 +179,7 @@ impl ServiceRole {
                 },
                 startup_gate: StartupGateRule::CanonicalWriterListening,
                 startup_stage: Some(StartupStage::BootstrappingCanonical),
-                gates_readiness: true,
+                exit_policy: ExitPolicy::StopDeployment,
                 reports_served_chain: false,
             },
             Self::Projector => RoleDefinition {
@@ -169,7 +197,7 @@ impl ServiceRole {
                 },
                 startup_gate: StartupGateRule::WalletPrimaryReady,
                 startup_stage: Some(StartupStage::CatchingUpWalletProjection),
-                gates_readiness: true,
+                exit_policy: ExitPolicy::StopDeployment,
                 reports_served_chain: false,
             },
             Self::Materializer => RoleDefinition {
@@ -189,8 +217,9 @@ impl ServiceRole {
                 // its views once they exist.
                 startup_gate: StartupGateRule::None,
                 startup_stage: None,
-                // The views are optional, so wallet roles serve without them.
-                gates_readiness: false,
+                // The views are optional: the Explorer serves its canonical
+                // methods without them.
+                exit_policy: ExitPolicy::FailAlone,
                 reports_served_chain: false,
             },
             Self::Query => RoleDefinition {
@@ -208,7 +237,7 @@ impl ServiceRole {
                 },
                 startup_gate: StartupGateRule::WalletQueryListening,
                 startup_stage: None,
-                gates_readiness: true,
+                exit_policy: ExitPolicy::StopDeployment,
                 reports_served_chain: true,
             },
             Self::CompatLightwalletd => RoleDefinition {
@@ -226,7 +255,9 @@ impl ServiceRole {
                 },
                 startup_gate: StartupGateRule::None,
                 startup_stage: None,
-                gates_readiness: true,
+                // Most wallets reach Zinder through this protocol, so an exit
+                // restarts the deployment instead of leaving the listener closed.
+                exit_policy: ExitPolicy::StopDeployment,
                 reports_served_chain: true,
             },
             Self::Explorer => RoleDefinition {
@@ -244,7 +275,7 @@ impl ServiceRole {
                 },
                 startup_gate: StartupGateRule::ExplorerQueryListening,
                 startup_stage: None,
-                gates_readiness: true,
+                exit_policy: ExitPolicy::FailAloneBesideCoreReader,
                 reports_served_chain: false,
             },
             Self::CompatCipherscan => RoleDefinition {
@@ -262,7 +293,7 @@ impl ServiceRole {
                 },
                 startup_gate: StartupGateRule::None,
                 startup_stage: None,
-                gates_readiness: true,
+                exit_policy: ExitPolicy::FailAloneBesideCoreReader,
                 reports_served_chain: false,
             },
         }
@@ -280,26 +311,20 @@ impl ServiceRole {
         self.definition().service.name
     }
 
-    /// Derives what this role's failure takes down when the plan launches
-    /// it beside `launched`, which may include the role itself.
-    ///
-    /// A core role's failure stops the deployment. A bundled role's failure
-    /// withdraws only its own routes, unless the role is a reader and the
-    /// plan launches no core reader: then it is the deployment's only reader
-    /// and its failure stops the deployment.
+    /// Resolves this role's [`ExitPolicy`] when the plan launches it beside
+    /// `launched`, which may include the role itself.
     #[must_use]
     pub fn failure_scope(self, launched: &[Self]) -> FailureScope {
-        let row = self.definition();
         let core_reader_launched = launched.iter().any(|role| {
-            let other = role.definition();
-            other.tier == RoleTier::Core && other.kind == RoleKind::Reader
+            let row = role.definition();
+            row.tier == RoleTier::Core && row.kind == RoleKind::Reader
         });
-        match (row.tier, row.kind) {
-            (RoleTier::Bundled, RoleKind::Reader) if !core_reader_launched => {
+        match self.definition().exit_policy {
+            ExitPolicy::FailAlone => FailureScope::Role,
+            ExitPolicy::FailAloneBesideCoreReader if core_reader_launched => FailureScope::Role,
+            ExitPolicy::StopDeployment | ExitPolicy::FailAloneBesideCoreReader => {
                 FailureScope::Deployment
             }
-            (RoleTier::Bundled, RoleKind::Reader | RoleKind::Writer) => FailureScope::Role,
-            (RoleTier::Core, RoleKind::Reader | RoleKind::Writer) => FailureScope::Deployment,
         }
     }
 }
@@ -382,7 +407,6 @@ mod tests {
         ];
         for role in [
             ServiceRole::Materializer,
-            ServiceRole::CompatLightwalletd,
             ServiceRole::Explorer,
             ServiceRole::CompatCipherscan,
         ] {
@@ -396,16 +420,45 @@ mod tests {
     }
 
     #[test]
+    fn lightwalletd_compatibility_stops_the_deployment_in_every_preset() {
+        for launched in [
+            &[ServiceRole::Ingest, ServiceRole::CompatLightwalletd][..],
+            &[
+                ServiceRole::Ingest,
+                ServiceRole::Projector,
+                ServiceRole::Query,
+                ServiceRole::CompatLightwalletd,
+            ][..],
+            &[ServiceRole::CompatLightwalletd][..],
+        ] {
+            assert_eq!(
+                ServiceRole::CompatLightwalletd.failure_scope(launched),
+                FailureScope::Deployment,
+                "{launched:?}"
+            );
+        }
+    }
+
+    #[test]
     fn a_bundled_reader_without_a_core_reader_stops_the_deployment() {
         assert_eq!(
             ServiceRole::Explorer.failure_scope(&[ServiceRole::Explorer]),
             FailureScope::Deployment
         );
         assert_eq!(
-            ServiceRole::CompatLightwalletd
-                .failure_scope(&[ServiceRole::Ingest, ServiceRole::CompatLightwalletd]),
+            ServiceRole::CompatCipherscan
+                .failure_scope(&[ServiceRole::Explorer, ServiceRole::CompatCipherscan]),
             FailureScope::Deployment
         );
+    }
+
+    #[test]
+    fn table_order_sets_stage_and_served_chain_precedence() {
+        let position = |role| ServiceRole::ALL.iter().position(|&listed| listed == role);
+        // Ingest's bootstrapping stage outranks the projector's catch-up.
+        assert!(position(ServiceRole::Ingest) < position(ServiceRole::Projector));
+        // Native query's served chain outranks the compatibility reader's.
+        assert!(position(ServiceRole::Query) < position(ServiceRole::CompatLightwalletd));
     }
 
     #[test]

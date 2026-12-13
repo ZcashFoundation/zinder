@@ -110,7 +110,7 @@ When running under the unified `zinder serve` (default `:9108`) or `zinder index
 
   Each `roles` entry has `role`, `required`, `state` (`starting`, `ready`, `not_ready`, `exited`, or `stopped`), and `ready`. It adds `cause` exactly as the role's `/readyz` reports it, detail included, and `phase`, `current_height`, and `target_height` when the role reports them. `detail` carries the exit status once the role has exited, or the parse error when the role answers with a body the supervisor cannot read; the role's HTTP status still decides its `ready`.
 
-  `required` is true for every role except `zinder-materializer`. A role that fails alone, such as a bundled role beside `zinder-query`, stops being required when it exits: its entry reports `state: "exited"` and `required: false`, and `/healthz` stops advertising its capabilities. Any other exit drains every role and reports `phase: "failed"`. [Core and bundled roles](../architecture/overview.md#core-and-bundled-roles) describes which exits fail alone.
+  `required` is true for every role whose exit drains every role. A role that fails alone, such as `zinder-explorer` or `zinder-compat-cipherscan` beside `zinder-query`, or `zinder-materializer` anywhere, reports `required: false`, so its faults never hold `/readyz`. When it exits, its entry reports `state: "exited"`, and `/healthz` stops advertising its capabilities. Any other exit drains every role and reports `phase: "failed"`. [Core and bundled roles](../architecture/overview.md#core-and-bundled-roles) describes which roles fail alone.
 - `/metrics`: exports `zinder_supervisor_ready` and `zinder_supervisor_role_ready` alongside scraped child role metrics.
 
 ## Container healthcheck

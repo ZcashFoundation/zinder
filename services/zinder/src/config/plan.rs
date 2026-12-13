@@ -764,7 +764,7 @@ fn apply_secondary_storage_paths(
         && let Some(base) = &wiring.secondary_base
     {
         let derived = match role {
-            ServiceRole::Projector => base.join("projector"),
+            ServiceRole::Projector => base.join(role_slug),
             ServiceRole::Materializer => derive_canonical_secondary_path(base, role_slug),
             ServiceRole::Explorer => derive_explorer_secondary_path(base),
             ServiceRole::Query | ServiceRole::CompatLightwalletd => {
@@ -776,14 +776,16 @@ fn apply_secondary_storage_paths(
     }
 }
 
-const fn reader_role_slug(role: ServiceRole) -> Option<&'static str> {
+/// Names the directory of the role's own secondary store. Ingest holds the
+/// primary, and Cipherscan opens no store.
+fn reader_role_slug(role: ServiceRole) -> Option<&'static str> {
     match role {
-        ServiceRole::Projector => Some("projector"),
-        ServiceRole::Materializer => Some("materializer"),
-        ServiceRole::Query => Some("query"),
-        ServiceRole::CompatLightwalletd => Some("compat-lightwalletd"),
-        ServiceRole::Explorer => Some("explorer"),
         ServiceRole::Ingest | ServiceRole::CompatCipherscan => None,
+        ServiceRole::Projector
+        | ServiceRole::Materializer
+        | ServiceRole::Query
+        | ServiceRole::CompatLightwalletd
+        | ServiceRole::Explorer => Some(role.label()),
     }
 }
 
