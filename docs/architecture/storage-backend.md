@@ -617,13 +617,17 @@ metrics stays `canonical_store` or `wallet_store`:
 A conformance suite in `services/zinder-query/tests/integration/read_conformance/`
 defines how every implementation answers, including bounded pages, range
 ends, proven absence, a reader that keeps its fence while the writer moves,
-and reorg replacement. It is written only against the interfaces and a
-harness that stores a chain the testkit describes. An engine runs it by
-implementing the harness and instantiating the canonical and wallet cases,
-which run separately. The `RocksDB` harness runs both in the default test
-tiers, and a canonical reader that holds its chain in memory runs the
-canonical cases, which shows the canonical interface can be implemented
-without `RocksDB`.
+and reorg replacement. Its chain event cases fix how the visible and settled
+[chain event streams](chain-events.md) start, page, resume on another reader,
+hold or advance settlement across a reorg, and refuse pruned cursors. It is
+written only against the interfaces and a harness that stores a chain the
+testkit describes. An engine runs it by implementing the harness and
+instantiating the canonical, chain event, and wallet cases, which run
+separately. The `RocksDB` harness runs all three in the default test tiers. A
+canonical reader that holds its chain in memory runs the canonical and chain
+event cases, which shows the canonical interface can be implemented without
+`RocksDB`. The PostgreSQL reader runs the chain event cases in the
+[PostgreSQL gate](../runbooks/testing.md#postgresql-gate).
 
 ## Resource bounds
 

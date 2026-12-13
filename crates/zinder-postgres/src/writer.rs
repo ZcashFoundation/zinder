@@ -674,6 +674,25 @@ impl PostgresCanonicalBuilder {
         Ok(())
     }
 
+    /// Requires the baseline's settled tip to be a loaded block within the
+    /// reorg window below `visible_tip`.
+    async fn validate_baseline_settled_tip(
+        &self,
+        visible_tip: BlockId,
+        settled_tip: BlockId,
+    ) -> Result<(), PostgresStoreError> {
+        validate_settled_tip_bounds(
+            visible_tip.height,
+            settled_tip,
+            self.build_plan.history_bounds().first_available_height(),
+            self.reorg_policy,
+        )?;
+        require_canonical_settled_hash(
+            settled_tip,
+            read_block_hash_at_height(&self.pool, settled_tip.height).await?,
+        )
+    }
+
     /// Joins the running memory seal, then seals the staged blocks through `settled_tip`.
     async fn seal_through_settled_tip(
         &mut self,
@@ -728,12 +747,8 @@ impl PostgresCanonicalBuilder {
                 ),
             });
         }
-        validate_settled_tip_bounds(
-            visible_tip.height,
-            settled_tip,
-            self.build_plan.history_bounds().first_available_height(),
-            self.reorg_policy,
-        )?;
+        self.validate_baseline_settled_tip(visible_tip, settled_tip)
+            .await?;
         self.seal_through_settled_tip(settled_tip.height).await?;
 
         let (visible_epoch, journal, schedule, schedule_json) = self.prepare_baseline_epoch(
@@ -1134,22 +1149,7 @@ impl PostgresCanonicalWriter {
         &self,
         height: BlockHeight,
     ) -> Result<Option<BlockHash>, PostgresStoreError> {
-        let schema = self.pool.schema_name();
-        let h_i64 = i64::from(height.value());
-        let sql = format!("SELECT block_hash FROM {schema}.block_header WHERE height = $1");
-        let Some(row) = self
-            .pool
-            .query_typed_opt(
-                "reading block_header hash by height",
-                &sql,
-                &[(&h_i64, Type::INT8)],
-            )
-            .await?
-        else {
-            return Ok(None);
-        };
-        let hash_bytes = slice_to_array32(row.get(0), ArtifactFamily::BlockHeader, "block_hash")?;
-        Ok(Some(BlockHash::from_bytes(hash_bytes)))
+        read_block_hash_at_height(&self.pool, height).await
     }
 
     /// Reads the newest persisted [`zinder_core::CommitmentTreeCheckpoint`] at or below `height`.
@@ -1388,6 +1388,14 @@ impl PostgresCanonicalWriter {
             LiveTailEncoding::Encode,
         )?;
         self.validate_live_append_target(&prepared, commit.settled_tip)?;
+        let canonical_settled_hash = if commit.settled_tip.height == prepared.height {
+            Some(prepared.block_hash)
+        } else if commit.settled_tip.height == self.visible_epoch.settled_tip_height {
+            Some(self.visible_epoch.settled_tip_hash)
+        } else {
+            self.block_hash_at_height(commit.settled_tip.height).await?
+        };
+        require_canonical_settled_hash(commit.settled_tip, canonical_settled_hash)?;
 
         let sealed_outcome = self
             .seal_appended_settlement(&prepared, commit.settled_tip)
@@ -3062,19 +3070,21 @@ fn validate_block_linkage(
     Ok(())
 }
 
+/// Requires the settled tip to be a retained block no more than the reorg
+/// window below the visible tip, as `RocksDB` does, so every Settled cursor
+/// anchors on a stored block.
 fn validate_settled_tip_bounds(
     visible_height: BlockHeight,
     settled_tip: BlockId,
     first_height: BlockHeight,
     reorg_policy: CanonicalReorgPolicy,
 ) -> Result<(), PostgresStoreError> {
-    let min_settled = first_height.value().saturating_sub(1);
-    if settled_tip.height.value() < min_settled || settled_tip.height > visible_height {
+    if settled_tip.height < first_height || settled_tip.height > visible_height {
         return Err(PostgresStoreError::InvalidRequest {
             reason: format!(
-                "settled_tip {} outside valid range [{}..={}]",
+                "settled_tip {} outside retained history [{}..={}]",
                 settled_tip.height.value(),
-                min_settled,
+                first_height.value(),
                 visible_height.value()
             ),
         });
@@ -3089,6 +3099,44 @@ fn validate_settled_tip_bounds(
         });
     }
     Ok(())
+}
+
+async fn read_block_hash_at_height(
+    pool: &PostgresClientPool,
+    height: BlockHeight,
+) -> Result<Option<BlockHash>, PostgresStoreError> {
+    let schema = pool.schema_name();
+    let h_i64 = i64::from(height.value());
+    let sql = format!("SELECT block_hash FROM {schema}.block_header WHERE height = $1");
+    let Some(row) = pool
+        .query_typed_opt(
+            "reading block_header hash by height",
+            &sql,
+            &[(&h_i64, Type::INT8)],
+        )
+        .await?
+    else {
+        return Ok(None);
+    };
+    let hash_bytes = slice_to_array32(row.get(0), ArtifactFamily::BlockHeader, "block_hash")?;
+    Ok(Some(BlockHash::from_bytes(hash_bytes)))
+}
+
+/// Requires `settled_tip` to name `canonical_hash`, the block stored at its
+/// height.
+fn require_canonical_settled_hash(
+    settled_tip: BlockId,
+    canonical_hash: Option<BlockHash>,
+) -> Result<(), PostgresStoreError> {
+    if canonical_hash == Some(settled_tip.hash) {
+        return Ok(());
+    }
+    Err(PostgresStoreError::InvalidRequest {
+        reason: format!(
+            "settled_tip {} is not the canonical block at its height",
+            settled_tip.height.value()
+        ),
+    })
 }
 
 struct ReadyWriterOpenParams {

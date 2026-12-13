@@ -25,9 +25,9 @@ use zinder_testkit::{
 use super::ReaderHarness;
 
 /// Blocks of the chain most cases publish.
-const TIP: u32 = 5;
+pub(super) const TIP: u32 = 5;
 /// Pages read here are far below any engine's page bound.
-const MANY_EVENTS: NonZeroU32 = NonZeroU32::MIN.saturating_add(99);
+pub(super) const MANY_EVENTS: NonZeroU32 = NonZeroU32::MIN.saturating_add(99);
 
 pub(crate) async fn admitted_identity_matches_the_published_fence<H: ReaderHarness>()
 -> eyre::Result<()> {
@@ -1014,7 +1014,7 @@ const MINED_HEIGHT: u32 = 3;
 const MINED_BYTES: &[u8] = b"conformance-mined-transaction";
 
 /// A [`TIP`]-block chain that retains `raw_blob_retention`.
-fn chain(raw_blob_retention: RawBlobRetention) -> ChainFixture {
+pub(super) fn chain(raw_blob_retention: RawBlobRetention) -> ChainFixture {
     ChainFixture::new(Network::ZcashRegtest)
         .with_raw_blob_retention(raw_blob_retention)
         .extend_blocks(TIP)
@@ -1046,7 +1046,7 @@ fn chain_with_mined_transaction(
 }
 
 /// Mines a coinbase in each block of `heights`.
-fn with_coinbases(
+pub(super) fn with_coinbases(
     mut chain: ChainFixture,
     heights: std::ops::RangeInclusive<u32>,
 ) -> eyre::Result<ChainFixture> {
@@ -1083,7 +1083,7 @@ fn appended<H: ReaderHarness>(appended: u32) -> eyre::Result<(H, ChainFixture)> 
     Ok((harness, chain))
 }
 
-fn committed_range(event: &ChainEventEnvelope) -> eyre::Result<BlockHeightRange> {
+pub(super) fn committed_range(event: &ChainEventEnvelope) -> eyre::Result<BlockHeightRange> {
     let ChainEvent::ChainCommitted { committed } = &event.event else {
         return Err(eyre!("expected a commit, got {:?}", event.event));
     };
@@ -1123,7 +1123,7 @@ fn fixture_block(chain: &ChainFixture, height: u32) -> eyre::Result<FixtureBlock
         .ok_or_else(|| eyre!("the fixture has no block at height {height}"))
 }
 
-fn block_id(chain: &ChainFixture, height: u32) -> eyre::Result<BlockId> {
+pub(super) fn block_id(chain: &ChainFixture, height: u32) -> eyre::Result<BlockId> {
     let block = fixture_block(chain, height)?;
     Ok(BlockId::new(block.height, block.hash))
 }
@@ -1143,7 +1143,7 @@ fn heights(blocks: &[CompactBlockArtifact]) -> Vec<u32> {
     blocks.iter().map(|block| block.height().value()).collect()
 }
 
-const fn range(start: u32, end: u32) -> BlockHeightRange {
+pub(super) const fn range(start: u32, end: u32) -> BlockHeightRange {
     BlockHeightRange::inclusive(BlockHeight::new(start), BlockHeight::new(end))
 }
 

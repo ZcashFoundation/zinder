@@ -20,7 +20,7 @@ use zinder_testkit::{
 };
 
 use super::{
-    ReaderHarness, WalletReaderHarness, canonical_reader_conformance,
+    ReaderHarness, WalletReaderHarness, canonical_reader_conformance, chain_event_conformance,
     stateless_serving_conformance, wallet_reader_conformance,
 };
 
@@ -223,6 +223,10 @@ impl WalletReaderHarness for RocksDbReaderHarness {
 
 mod canonical_cases {
     super::canonical_reader_conformance!(super::RocksDbReaderHarness);
+}
+
+mod chain_event_cases {
+    super::chain_event_conformance!(super::RocksDbReaderHarness);
 }
 
 mod wallet_cases {

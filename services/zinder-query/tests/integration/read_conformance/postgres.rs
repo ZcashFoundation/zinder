@@ -1,0 +1,234 @@
+//! The chain event conformance cases run against the `PostgreSQL` reader.
+//!
+//! Each harness keeps its store in its own schema of the database that
+//! `ZINDER_TEST_POSTGRES_DATABASE_URL` names, and drops the schema when it is
+//! dropped, so a reader it opens must not outlive it.
+
+use std::{
+    future::Future,
+    sync::{
+        Arc,
+        atomic::{AtomicU32, Ordering},
+    },
+};
+
+use eyre::eyre;
+use tempfile::TempDir;
+use tokio::runtime::{Handle, RuntimeFlavor};
+use zinder_core::{BlockHeight, BlockHeightRange, BlockId, NetworkUpgradeActivations};
+use zinder_postgres::{
+    LiveAppendCommit, PostgresCanonicalBuilder, PostgresCanonicalWriter, PostgresPoolConfig,
+    PostgresReaderConfig, PostgresSslMode, PostgresWriterConfig,
+};
+use zinder_query::PostgresCanonicalReader;
+use zinder_segment_store::{FsSegmentBlobStore, SegmentBlobStore};
+use zinder_testkit::{
+    CanonicalBaseline, ChainFixture, canonical_live_blocks, postgres::drop_test_schema,
+};
+
+use super::{ReaderHarness, chain_event_conformance};
+
+const DATABASE_URL_VARIABLE: &str = "ZINDER_TEST_POSTGRES_DATABASE_URL";
+const CURSOR_AUTH_KEY: [u8; 32] = [0x42; 32];
+
+/// Numbers the schemas of one test process.
+static NEXT_SCHEMA: AtomicU32 = AtomicU32::new(0);
+
+/// A `PostgreSQL` canonical writer, with each reader admitted afresh beside
+/// it.
+pub(crate) struct PostgresReaderHarness {
+    writer: PostgresCanonicalWriter,
+    activations: NetworkUpgradeActivations,
+    blob_store: Arc<dyn SegmentBlobStore>,
+    _segments: TempDir,
+    // Declared last, so the writer's connections close before the schema is
+    // dropped.
+    schema: TestSchema,
+}
+
+impl ReaderHarness for PostgresReaderHarness {
+    type Canonical = PostgresCanonicalReader;
+
+    fn publish(
+        baseline: &CanonicalBaseline<'_>,
+        activations: &NetworkUpgradeActivations,
+    ) -> eyre::Result<Self> {
+        let inputs = baseline.writer_inputs(activations)?;
+        let schema = TestSchema::create()?;
+        let segments = TempDir::new()?;
+        let blob_store: Arc<dyn SegmentBlobStore> =
+            Arc::new(FsSegmentBlobStore::open(segments.path())?);
+        let config = PostgresWriterConfig::new(
+            schema.pool_config(),
+            Arc::clone(&blob_store),
+            "read-conformance",
+        );
+        let writer = block_on(async {
+            let mut builder = PostgresCanonicalBuilder::begin_construction(
+                config,
+                inputs.build_plan,
+                CURSOR_AUTH_KEY,
+            )
+            .await?;
+            builder
+                .bulk_load_blocks(inputs.blocks, inputs.subtree_roots)
+                .await?;
+            builder
+                .confirm_source_tip_checkpoint(&inputs.tip_checkpoint)
+                .await?;
+            let (writer, _) = builder
+                .finish_baseline(inputs.settled_tip, inputs.created_at, activations)
+                .await?;
+            Ok::<_, zinder_postgres::PostgresStoreError>(writer)
+        })?;
+        Ok(Self {
+            writer,
+            activations: activations.clone(),
+            blob_store,
+            _segments: segments,
+            schema,
+        })
+    }
+
+    fn append_live_block(
+        &mut self,
+        chain: &ChainFixture,
+        settled_tip: BlockId,
+    ) -> eyre::Result<()> {
+        let height = self
+            .writer
+            .event_fence()
+            .visible_tip()
+            .height
+            .next()
+            .ok_or_else(|| eyre!("the visible tip height cannot advance"))?;
+        let live = canonical_live_blocks(
+            chain,
+            BlockHeightRange::inclusive(height, height),
+            &self.activations,
+        )?
+        .pop()
+        .ok_or_else(|| eyre!("the appended range holds its block"))?;
+        block_on(self.writer.commit_live_append(
+            LiveAppendCommit {
+                block: live.block,
+                subtree_roots: live.subtree_roots,
+                settled_tip,
+                created_at: live.created_at,
+            },
+            &self.activations,
+        ))?;
+        Ok(())
+    }
+
+    fn replace_live_blocks(
+        &mut self,
+        replacement_chain: &ChainFixture,
+        first_replaced_height: BlockHeight,
+    ) -> eyre::Result<()> {
+        let tip_height = replacement_chain
+            .tip_height()
+            .ok_or_else(|| eyre!("a replacement chain has blocks"))?;
+        let blocks = canonical_live_blocks(
+            replacement_chain,
+            BlockHeightRange::inclusive(first_replaced_height, tip_height),
+            &self.activations,
+        )?;
+        let created_at = blocks
+            .last()
+            .map(|live| live.created_at)
+            .ok_or_else(|| eyre!("a replacement holds at least one block"))?;
+        let replacement = blocks
+            .into_iter()
+            .map(|live| (live.block, live.subtree_roots))
+            .collect();
+        block_on(self.writer.commit_live_replacement(
+            first_replaced_height,
+            replacement,
+            &self.activations,
+            created_at,
+        ))?;
+        Ok(())
+    }
+
+    fn prune_chain_events_before(&mut self, oldest_retained_sequence: u64) -> eyre::Result<()> {
+        block_on(self.writer.prune_events_before(oldest_retained_sequence))?;
+        Ok(())
+    }
+
+    fn canonical_reader(&mut self) -> eyre::Result<PostgresCanonicalReader> {
+        let config = PostgresReaderConfig::new(
+            self.schema.pool_config(),
+            Arc::clone(&self.blob_store),
+            self.activations.network(),
+        );
+        let (_, snapshot, _) = block_on(zinder_postgres::PostgresCanonicalReader::open(config))?;
+        Ok(PostgresCanonicalReader::new(snapshot))
+    }
+}
+
+/// One harness's schema, dropped with it.
+struct TestSchema {
+    database_url: String,
+    name: String,
+}
+
+impl TestSchema {
+    /// Names an empty schema of the test database, dropping one a crashed
+    /// process left under the same name.
+    fn create() -> eyre::Result<Self> {
+        let database_url = std::env::var(DATABASE_URL_VARIABLE)
+            .map_err(|_| eyre!("{DATABASE_URL_VARIABLE} must name a disposable database"))?;
+        let schema = Self {
+            database_url,
+            name: format!(
+                "zpg_conformance_{}_{}",
+                std::process::id(),
+                NEXT_SCHEMA.fetch_add(1, Ordering::Relaxed)
+            ),
+        };
+        block_on(schema.drop_schema())?;
+        Ok(schema)
+    }
+
+    fn pool_config(&self) -> PostgresPoolConfig {
+        let mut pool = PostgresPoolConfig::new(self.database_url.clone().into(), &self.name);
+        pool.ssl_mode = PostgresSslMode::Prefer;
+        pool
+    }
+
+    async fn drop_schema(&self) -> eyre::Result<()> {
+        let (client, connection) =
+            tokio_postgres::connect(&self.database_url, tokio_postgres::NoTls).await?;
+        let driver = tokio::spawn(connection);
+        let dropped = drop_test_schema(&client, &self.name).await;
+        drop(client);
+        driver.abort();
+        Ok(dropped?)
+    }
+}
+
+impl Drop for TestSchema {
+    fn drop(&mut self) {
+        // Blocking needs a multi-threaded runtime; the database is disposable,
+        // so cleanup is best effort.
+        let Ok(runtime) = Handle::try_current() else {
+            return;
+        };
+        if runtime.runtime_flavor() == RuntimeFlavor::MultiThread {
+            let _ = tokio::task::block_in_place(|| runtime.block_on(self.drop_schema()));
+        }
+    }
+}
+
+/// Runs `future` to completion from a synchronous harness method.
+fn block_on<F: Future>(future: F) -> F::Output {
+    tokio::task::block_in_place(|| Handle::current().block_on(future))
+}
+
+mod chain_event_cases {
+    super::chain_event_conformance!(
+        #[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+        super::PostgresReaderHarness
+    );
+}

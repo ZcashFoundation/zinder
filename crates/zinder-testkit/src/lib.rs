@@ -102,7 +102,10 @@ pub use block_fixtures::{BLOCK_FIXTURES, fixture_block_bytes};
 pub use block_merkle_root::{
     child_block_with_coinbase_height, recompute_block_merkle_root, regtest_genesis_block_bytes,
 };
-pub use canonical_writer_fixture::{CanonicalBaseline, CanonicalWriterFixture};
+pub use canonical_writer_fixture::{
+    CanonicalBaseline, CanonicalBaselineInputs, CanonicalLiveBlock, CanonicalWriterFixture,
+    canonical_live_blocks,
+};
 pub use chain_fixture::{
     ChainFixture, FixtureBlock, FixtureTransactionRows, build_fixture_transaction_rows,
     encode_fixture_block_replay, encode_fixture_block_replay_with_raw_block,

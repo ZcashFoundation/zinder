@@ -382,7 +382,6 @@ impl PostgresCanonicalReader {
             chain_epoch: init.fence_status.epoch,
             event_fence: init.fence_status.fence,
             activation_schedule: init.fence_status.activation_schedule.clone(),
-            oldest_retained_event_sequence: init.oldest_retained_event_sequence,
         };
         snapshot.prewarm_segment_indexes(init.sealed_tip);
         Ok((Self { shared }, snapshot, init.fence_status))
@@ -454,7 +453,6 @@ impl PostgresCanonicalReader {
             chain_epoch: state.fence_status.epoch,
             event_fence: state.fence_status.fence,
             activation_schedule: state.fence_status.activation_schedule.clone(),
-            oldest_retained_event_sequence: state.oldest_retained_event_sequence,
         };
         snapshot.prewarm_segment_indexes(state.sealed_tip);
         Ok((snapshot, state.fence_status))
@@ -487,7 +485,6 @@ pub struct PostgresCanonicalSnapshot {
     chain_epoch: ChainEpoch,
     event_fence: CanonicalEventFence,
     activation_schedule: Option<CanonicalActivationSchedule>,
-    oldest_retained_event_sequence: u64,
 }
 
 impl PostgresCanonicalSnapshot {
@@ -1889,7 +1886,6 @@ impl PostgresCanonicalSnapshot {
         let schema = self.schema().to_owned();
         let pin = self.snapshot_pin();
         let identity = self.archive_identity();
-        let floor = self.oldest_retained_event_sequence;
         self.shared
             .pool
             .with_read_transaction("reading wallet chain event history", move |txn| {
@@ -1900,7 +1896,6 @@ impl PostgresCanonicalSnapshot {
                         &schema,
                         &identity,
                         WalletChainEventHistoryQuery {
-                            oldest_retained_sequence: floor,
                             from_cursor,
                             family,
                             max_events,
@@ -2472,7 +2467,6 @@ struct AdmittedStoreState {
     history_predecessor: CommitmentTreeCheckpoint,
     history_predecessor_digest: [u8; 32],
     cursor_auth_key: [u8; 32],
-    oldest_retained_event_sequence: u64,
     fence_status: PostgresWriterFenceStatus,
     verification: ObservedVerification,
 }
@@ -2757,7 +2751,6 @@ struct DecodedAdmittedMetadata {
     history_predecessor: CommitmentTreeCheckpoint,
     history_predecessor_digest: [u8; 32],
     cursor_auth_key: [u8; 32],
-    oldest_retained_event_sequence: u64,
     metadata_updated_age_ms: u64,
     activation_schedule: Option<CanonicalActivationSchedule>,
     visible_event_sequence: u64,
@@ -2842,11 +2835,6 @@ fn decode_admitted_metadata_row(
         ArtifactFamily::BlockHeader,
         "visible_event_sequence",
     )?;
-    let oldest_retained_event_sequence = i64_to_u64(
-        row.get(18),
-        ArtifactFamily::BlockHeader,
-        "oldest_retained_event_sequence",
-    )?;
     let updated_age_f64: f64 = row.get(20);
     #[allow(
         clippy::cast_possible_truncation,
@@ -2863,7 +2851,6 @@ fn decode_admitted_metadata_row(
         history_predecessor,
         history_predecessor_digest,
         cursor_auth_key,
-        oldest_retained_event_sequence,
         metadata_updated_age_ms,
         activation_schedule,
         visible_event_sequence,
@@ -3009,7 +2996,6 @@ fn build_admitted_store_state(
         history_predecessor: meta.history_predecessor,
         history_predecessor_digest: meta.history_predecessor_digest,
         cursor_auth_key: meta.cursor_auth_key,
-        oldest_retained_event_sequence: meta.oldest_retained_event_sequence,
         fence_status: PostgresWriterFenceStatus {
             epoch: meta.epoch,
             fence,
