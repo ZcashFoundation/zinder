@@ -340,6 +340,8 @@ impl PostgresStoreError {
                             | std::io::ErrorKind::UnexpectedEof
                             | std::io::ErrorKind::TimedOut
                             | std::io::ErrorKind::NotConnected
+                            // A restarting server removes its Unix socket until it listens again.
+                            | std::io::ErrorKind::NotFound
                     )
                 })
         {
@@ -450,5 +452,18 @@ mod tests {
             }
             .is_connection_failure()
         );
+    }
+
+    #[tokio::test]
+    async fn a_missing_unix_socket_is_a_connection_failure() -> Result<(), String> {
+        let missing = std::env::temp_dir().join("zinder-missing-postgres-socket-directory");
+        let config = format!("host={} user=zinder dbname=zinder", missing.display());
+        let Err(error) = tokio_postgres::connect(&config, tokio_postgres::NoTls).await else {
+            return Err("connected to a socket that does not exist".to_owned());
+        };
+        let classified = PostgresStoreError::sql("opening writer", &error);
+        assert!(classified.is_connection_failure(), "{classified}");
+        assert!(!classified.is_fatal_for_writer(), "{classified}");
+        Ok(())
     }
 }
