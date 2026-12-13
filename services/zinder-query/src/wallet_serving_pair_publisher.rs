@@ -106,6 +106,13 @@ pub(crate) const RELEASED_PAIR_READ_LIMIT: Duration = Duration::from_secs(30);
 /// follows the previous one within about the window plus the read limit.
 const SECONDARY_GENERATION_COUNT: usize = 4;
 const CONVERGENCE_RETRY_DELAY_CAP: Duration = Duration::from_millis(100);
+/// Delay before the first convergence retry, which doubles up to the
+/// catch-up interval, capped at [`CONVERGENCE_RETRY_DELAY_CAP`].
+///
+/// A refresh started by a chain event usually finds the projector a few
+/// milliseconds behind the commit, so short first retries publish the commit
+/// once it is projected instead of a whole retry delay later.
+const CONVERGENCE_FIRST_RETRY_DELAY: Duration = Duration::from_millis(2);
 const STORED_SET_RETRY_DELAY: Duration = Duration::from_secs(30);
 const READINESS_REASON_MAX_BYTES: usize = 256;
 
@@ -1659,16 +1666,7 @@ impl WalletServingPairPublisher {
         &mut self,
         generation: usize,
     ) -> Result<(), WalletServingPairError> {
-        let retry_delay = self
-            .config
-            .catchup_interval
-            .min(CONVERGENCE_RETRY_DELAY_CAP);
-        let policy = CanonicalFenceConvergencePolicy {
-            timeout: self.config.convergence_timeout,
-            max_attempts: Some(NonZeroU32::from(self.config.convergence_attempts)),
-            initial_delay: retry_delay,
-            max_delay: retry_delay,
-        };
+        let policy = pair_convergence_policy(&self.config);
         let network = self.config.network;
         let mut probe = CandidatePairFenceProbe {
             publisher: self,
@@ -2412,6 +2410,21 @@ fn record_replica_lag(lag_chain_epochs: u64) {
     metrics::gauge!("zinder_wallet_serving_pair_publisher_replica_lag_chain_epochs").set(lag);
 }
 
+/// Rounds and delays of one pair convergence.
+///
+/// The delay between rounds starts at [`CONVERGENCE_FIRST_RETRY_DELAY`] and
+/// doubles up to the catch-up interval, capped at
+/// [`CONVERGENCE_RETRY_DELAY_CAP`].
+fn pair_convergence_policy(config: &WalletServingPairConfig) -> CanonicalFenceConvergencePolicy {
+    let retry_delay = config.catchup_interval.min(CONVERGENCE_RETRY_DELAY_CAP);
+    CanonicalFenceConvergencePolicy {
+        timeout: config.convergence_timeout,
+        max_attempts: Some(NonZeroU32::from(config.convergence_attempts)),
+        initial_delay: retry_delay.min(CONVERGENCE_FIRST_RETRY_DELAY),
+        max_delay: retry_delay,
+    }
+}
+
 /// Returns whether a failure describes only the candidate or the status RPC.
 ///
 /// A refresh then leaves the published pair exactly as the writer last
@@ -2593,13 +2606,14 @@ mod tests {
     };
 
     use super::{
-        CandidatePreparationCounts, CanonicalFenceRelation, CanonicalWriterStatusClient,
-        IngestControlObserver, RETAINED_PAIR_WINDOW, SECONDARY_GENERATION_COUNT,
-        SecondaryGenerationState, WalletNodeProbe, WalletServingConvergence,
-        WalletServingPairConfig, WalletServingPairError, WalletServingPairPublisher,
-        WalletServingPairSlot, WalletServingReadiness, candidate_epoch_read_failure,
-        candidate_failure_is_transient, classify_canonical_writer_fence, classify_pair_admission,
-        error_with_sources, missing_table_file_reported, refresh_failure_is_routine_lag,
+        CONVERGENCE_RETRY_DELAY_CAP, CandidatePreparationCounts, CanonicalFenceRelation,
+        CanonicalWriterStatusClient, IngestControlObserver, RETAINED_PAIR_WINDOW,
+        SECONDARY_GENERATION_COUNT, SecondaryGenerationState, WalletNodeProbe,
+        WalletServingConvergence, WalletServingPairConfig, WalletServingPairError,
+        WalletServingPairPublisher, WalletServingPairSlot, WalletServingReadiness,
+        candidate_epoch_read_failure, candidate_failure_is_transient,
+        classify_canonical_writer_fence, classify_pair_admission, error_with_sources,
+        missing_table_file_reported, pair_convergence_policy, refresh_failure_is_routine_lag,
         refresh_failure_not_ready_cause, spawn_wallet_ingest_control_readiness_probe,
         spawn_wallet_node_probe, wallet_source_writer_fence,
     };
@@ -7698,6 +7712,43 @@ mod tests {
         );
         drop(slot);
         primaries.shutdown().await
+    }
+
+    /// A pair convergence retries after 2 ms first and doubles the delay up
+    /// to the catch-up interval, capped at 100 ms, so a commit the projector
+    /// applies a few milliseconds after its event is published then.
+    #[test]
+    fn pair_convergence_retries_soon_then_backs_off_to_the_catch_up_interval()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temporary = TempDir::new()?;
+        let mut config = WalletServingPairConfig {
+            catchup_interval: Duration::from_hours(1),
+            ..wallet_serving_pair_config(
+                temporary.path().join("canonical"),
+                temporary.path().join("canonical-secondaries"),
+                temporary.path().join("wallet"),
+                temporary.path().join("wallet-secondaries"),
+            )?
+        };
+        let policy = pair_convergence_policy(&config);
+        assert_eq!(policy.initial_delay, Duration::from_millis(2));
+        assert_eq!(policy.max_delay, CONVERGENCE_RETRY_DELAY_CAP);
+        assert_eq!(policy.timeout, config.convergence_timeout);
+        assert_eq!(
+            policy.max_attempts,
+            Some(NonZeroU32::from(config.convergence_attempts))
+        );
+
+        config.catchup_interval = Duration::from_millis(50);
+        let policy = pair_convergence_policy(&config);
+        assert_eq!(policy.initial_delay, Duration::from_millis(2));
+        assert_eq!(policy.max_delay, Duration::from_millis(50));
+
+        config.catchup_interval = Duration::from_millis(1);
+        let policy = pair_convergence_policy(&config);
+        assert_eq!(policy.initial_delay, Duration::from_millis(1));
+        assert_eq!(policy.max_delay, Duration::from_millis(1));
+        Ok(())
     }
 
     /// A chain-event source that closes leaves the publisher on its

@@ -499,6 +499,10 @@ A reader tries to publish every `storage.secondary_catchup_interval_ms`.
 and the interval remains its fallback. The event only starts the catch-up; the
 same checks admit the new view
 ([ADR-0003](../adrs/0003-epoch-bound-reads-and-storage-roles.md) decision 4).
+A wallet-serving reader woken by the event usually finds the projector a few
+milliseconds behind it. It retries the pair after 2 ms, doubling the delay up
+to the catch-up interval and at most 100 ms, until both secondaries reach the
+same event or `pair_convergence_attempts` run out.
 
 The reader rotates through four generation slots. The current pair holds one.
 The others hold the next candidate, replaced pairs, or pairs still in use by
