@@ -22,6 +22,7 @@ async fn a_resume_across_a_prune_expires_or_delivers_contiguous_events() -> Resu
     }
     let (reader, admitted, _) =
         PostgresCanonicalReader::open(env.reader_config(activations.network(), false)).await?;
+    let mut cursors = Vec::new();
     for family in [
         ChainEventStreamFamily::Visible,
         ChainEventStreamFamily::Settled,
@@ -30,30 +31,24 @@ async fn a_resume_across_a_prune_expires_or_delivers_contiguous_events() -> Resu
             .wallet_chain_event_history(None, family, MANY_EVENTS)
             .await?;
         assert_eq!(event_sequences(&history), vec![1, 2, 3, 4], "{family:?}");
+        let cursor = history
+            .first()
+            .map(|event| event.cursor.clone())
+            .ok_or_else(|| eyre!("the baseline event must be retained"))?;
+        cursors.push((family, cursor));
     }
-    let visible = admitted
-        .wallet_chain_event_history(None, ChainEventStreamFamily::Visible, MANY_EVENTS)
-        .await?;
-    let cursor = visible
-        .first()
-        .map(|event| event.cursor.clone())
-        .ok_or_else(|| eyre!("the baseline event must be retained"))?;
 
     writer.prune_events_before(3).await?;
 
-    let resumed = admitted
-        .wallet_chain_event_history(
-            Some(cursor.clone()),
-            ChainEventStreamFamily::Visible,
-            MANY_EVENTS,
-        )
-        .await;
-    assert_expired_or_contiguous(resumed, 1, 3)?;
     let (refreshed, _) = reader.refresh_snapshot().await?;
-    let resumed = refreshed
-        .wallet_chain_event_history(Some(cursor), ChainEventStreamFamily::Visible, MANY_EVENTS)
-        .await;
-    assert_expired_or_contiguous(resumed, 1, 3)?;
+    for (family, cursor) in cursors {
+        for snapshot in [&admitted, &refreshed] {
+            let resumed = snapshot
+                .wallet_chain_event_history(Some(cursor.clone()), family, MANY_EVENTS)
+                .await;
+            assert_expired_or_contiguous(resumed, 1, 3)?;
+        }
+    }
     assert_eq!(
         refreshed.chain_epoch().id,
         admitted.chain_epoch().id,

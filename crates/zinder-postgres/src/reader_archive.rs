@@ -10,10 +10,10 @@ use zinder_core::{
     DisplacedRootCandidate, FinalNoteCommitmentRoot, Network, TransactionId, UnixTimestampMillis,
 };
 use zinder_store::{
-    ArchivedDisplacedBlockSummary, ArtifactFamily, ChainEpochCommitted, ChainEvent,
-    ChainEventCursorAnchor, ChainEventCursorPayload, ChainEventEnvelope, ChainEventLocator,
-    ChainEventStreamFamily, ChainEventStreamResume, ChainRangeReverted, DisplacedBlockCursor,
-    DisplacedBlockSummaryPage, DisplacedFinalRootPage, DisplacedRootCursor,
+    ArchivedDisplacedBlockSummary, ArtifactFamily, CHAIN_EVENT_LOCATOR_MAX, ChainEpochCommitted,
+    ChainEvent, ChainEventCursorAnchor, ChainEventCursorPayload, ChainEventEnvelope,
+    ChainEventLocator, ChainEventStreamFamily, ChainEventStreamResume, ChainRangeReverted,
+    DisplacedBlockCursor, DisplacedBlockSummaryPage, DisplacedFinalRootPage, DisplacedRootCursor,
     EventStreamStartPosition, StreamCursorTokenV1,
 };
 
@@ -580,7 +580,6 @@ pub(crate) async fn read_wallet_chain_event_history_txn(
                 start_seq: oldest_retained_sequence,
                 family: query.family,
                 max_events: query.max_events,
-                after_cursor: None,
             },
         )
         .await;
@@ -620,10 +619,6 @@ pub(crate) async fn read_wallet_chain_event_history_txn(
                 start_seq,
                 family: payload.family,
                 max_events: query.max_events,
-                after_cursor: Some(CursorPosition {
-                    event_sequence: payload.event_sequence,
-                    oldest_retained_sequence,
-                }),
             },
         )
         .await;
@@ -694,14 +689,6 @@ struct RetainedEventsWindow {
     start_seq: u64,
     family: ChainEventStreamFamily,
     max_events: NonZeroU32,
-    after_cursor: Option<CursorPosition>,
-}
-
-/// The cursor a page resumes after, and the retention floor read with it.
-#[derive(Clone, Copy)]
-struct CursorPosition {
-    event_sequence: u64,
-    oldest_retained_sequence: u64,
 }
 
 /// One retained `chain_event` row.
@@ -739,8 +726,11 @@ async fn read_retained_events(
                 txn,
                 schema,
                 window.start_seq,
-                batch_end(window.start_seq, window.max_events, identity),
-                window.after_cursor,
+                batch_end(
+                    window.start_seq,
+                    u64::from(window.max_events.get()),
+                    identity,
+                ),
             )
             .await?;
             let ctx = crate::encoding::ChainEventDecodeContext {
@@ -759,26 +749,29 @@ async fn read_retained_events(
     }
 }
 
-/// Returns the last sequence of a batch of at most `max_events` rows from
+/// Fewest rows a Settled page reads per query while it skips transitions
+/// that hold the settled tip.
+const SETTLED_SCAN_BATCH_ROWS: u64 = 256;
+
+/// Returns the last sequence of a batch of at most `batch_rows` rows from
 /// `start_seq`, within the snapshot's fence.
-fn batch_end(start_seq: u64, max_events: NonZeroU32, identity: &ArchiveReadIdentity) -> u64 {
+fn batch_end(start_seq: u64, batch_rows: u64, identity: &ArchiveReadIdentity) -> u64 {
     identity
         .visible_event_sequence
-        .min(start_seq.saturating_add(u64::from(max_events.get()) - 1))
+        .min(start_seq.saturating_add(batch_rows.max(1) - 1))
 }
 
 /// Reads the rows from `start_seq` through `end_seq` and requires every
 /// sequence to be present.
 ///
-/// Retention removes only a prefix, so a page never skips a row: a missing
-/// first row expires the cursor the page resumes after, and any other gap is
-/// corruption.
+/// A prune deletes rows and raises the retention floor in one transaction,
+/// and the page reads the floor in its own, so a page that starts at or
+/// above the floor finds every row unless the store is damaged.
 async fn read_contiguous_event_rows(
     txn: &Transaction<'_>,
     schema: &str,
     start_seq: u64,
     end_seq: u64,
-    after_cursor: Option<CursorPosition>,
 ) -> Result<Vec<Row>, PostgresStoreError> {
     let start_i64 = u64_to_i64(start_seq, "chain event start sequence")?;
     let end_i64 = u64_to_i64(end_seq, "chain event end sequence")?;
@@ -799,30 +792,12 @@ async fn read_contiguous_event_rows(
         expected_sequence += 1;
     }
     if expected_sequence <= end_seq {
-        return Err(missing_event_error(
-            after_cursor,
-            expected_sequence == start_seq,
-            expected_sequence,
+        return Err(PostgresStoreError::corrupt(
+            ArtifactFamily::BlockHeader,
+            format!("retained chain event history lacks event {expected_sequence}"),
         ));
     }
     Ok(rows)
-}
-
-fn missing_event_error(
-    after_cursor: Option<CursorPosition>,
-    missing_first: bool,
-    event_sequence: u64,
-) -> PostgresStoreError {
-    match after_cursor {
-        Some(cursor) if missing_first => PostgresStoreError::EventCursorExpired {
-            event_sequence: cursor.event_sequence,
-            oldest_retained_sequence: cursor.oldest_retained_sequence,
-        },
-        _ => PostgresStoreError::corrupt(
-            ArtifactFamily::BlockHeader,
-            format!("retained chain event history lacks event {event_sequence}"),
-        ),
-    }
 }
 
 /// Projects contiguous rows onto the Settled family, as `RocksDB` does.
@@ -841,14 +816,10 @@ async fn settled_envelopes(
     let mut commits = Vec::new();
     let mut previous_settled_tip = None;
     let mut batch_start = window.start_seq;
-    // Only the first batch can find its first row pruned; the repeatable-read
-    // transaction makes any later gap corruption.
-    let mut after_cursor = window.after_cursor;
+    let batch_rows = u64::from(window.max_events.get()).max(SETTLED_SCAN_BATCH_ROWS);
     while commits.len() < max_events && batch_start <= identity.visible_event_sequence {
-        let end_seq = batch_end(batch_start, window.max_events, identity);
-        let rows =
-            read_contiguous_event_rows(txn, schema, batch_start, end_seq, after_cursor.take())
-                .await?;
+        let end_seq = batch_end(batch_start, batch_rows, identity);
+        let rows = read_contiguous_event_rows(txn, schema, batch_start, end_seq).await?;
         for row in &rows {
             let row = RetainedEventRow::decode(row)?;
             if row.event_sequence == window.start_seq {
@@ -1075,15 +1046,16 @@ async fn canonical_locators(
         .collect()
 }
 
-/// Locator heights from `tip` downward, each gap twice the last, above genesis.
+/// Locator heights from `tip` downward, each gap twice the last, above
+/// genesis, as `RocksDB` mints them.
 fn locator_heights(tip: BlockHeight) -> impl Iterator<Item = BlockHeight> {
-    (0..16)
-        .filter_map(move |idx| {
-            tip.value()
-                .checked_sub(1_u32.checked_shl(idx).map_or(0, |offset| offset - 1))
-        })
-        .filter(|&height| height >= 1)
-        .map(BlockHeight::new)
+    std::iter::successors(Some((tip.value(), 1_u32)), |&(height, step)| {
+        (height > 1).then(|| (height.saturating_sub(step), step.saturating_mul(2)))
+    })
+    .take(CHAIN_EVENT_LOCATOR_MAX)
+    .map(|(height, _)| height)
+    .filter(|&height| height >= 1)
+    .map(BlockHeight::new)
 }
 
 struct ReorgSynthesisInput<'a> {
@@ -1225,4 +1197,30 @@ async fn read_reverted_epoch_row(
         tip_metadata: frontiers.tip_metadata(),
         created_at: UnixTimestampMillis::new(created_ms),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use zinder_core::BlockHeight;
+    use zinder_store::CHAIN_EVENT_LOCATOR_MAX;
+
+    use super::locator_heights;
+
+    fn heights(tip: u32) -> Vec<u32> {
+        locator_heights(BlockHeight::new(tip))
+            .map(BlockHeight::value)
+            .collect()
+    }
+
+    #[test]
+    fn locators_double_their_gaps_down_to_height_one() {
+        assert_eq!(heights(10), [10, 9, 7, 3]);
+        assert_eq!(heights(8), [8, 7, 5, 1]);
+        assert_eq!(heights(1), [1]);
+    }
+
+    #[test]
+    fn locators_hold_at_most_the_cursor_maximum() {
+        assert_eq!(heights(u32::MAX).len(), CHAIN_EVENT_LOCATOR_MAX);
+    }
 }

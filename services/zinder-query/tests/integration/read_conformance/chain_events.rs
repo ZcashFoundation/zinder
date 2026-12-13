@@ -184,6 +184,7 @@ pub(crate) async fn settlement_advancing_over_a_reorg_commits_the_replacement_bl
             ChainEventStreamFamily::Visible,
         )
         .await?;
+    let settled_before = history(&before, None, ChainEventStreamFamily::Settled).await?;
 
     harness.replace_live_blocks(&replacement_chain, BlockHeight::new(replaced_height))?;
     harness.append_live_block(&advancing_chain, block_id(&replacement_chain, TIP)?)?;
@@ -204,11 +205,16 @@ pub(crate) async fn settlement_advancing_over_a_reorg_commits_the_replacement_bl
     assert_eq!(advance.event_sequence, 3);
     assert_eq!(advance.chain_epoch, after.chain_epoch());
     assert_settled_ranges(&settled_events, &after)?;
-    // The settled tail anchors on a block the reorg kept, so it resumes.
-    assert_eq!(
-        history(&after, settled_tail.cursor, settled_tail.family).await?,
-        std::slice::from_ref(advance)
-    );
+    // Settled cursors anchor on blocks the reorg kept, so the baseline event
+    // and its cursor are unchanged, and cursors issued before the reorg
+    // resume.
+    assert_eq!(settled_before.as_slice(), std::slice::from_ref(baseline));
+    for cursor in [settled_tail.cursor, Some(baseline.cursor.clone())] {
+        assert_eq!(
+            history(&after, cursor, ChainEventStreamFamily::Settled).await?,
+            std::slice::from_ref(advance)
+        );
+    }
     assert!(
         history(
             &after,
