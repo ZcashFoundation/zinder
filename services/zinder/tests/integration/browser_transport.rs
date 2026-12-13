@@ -978,13 +978,16 @@ async fn plaintext_supervisor_and_readers_exit_on_process_group_sighup() -> Resu
     observed
 }
 
-/// Binds two loopback ports without listening on them, so no other socket can
-/// take a port before the `zinder` subprocess binds it.
+/// Binds two loopback ports without listening on them, so ephemeral port
+/// selection cannot hand either port to another socket before the `zinder`
+/// subprocess binds it.
 ///
 /// Linux lets the subprocess's `SO_REUSEADDR` listener share the port with a
-/// bound socket that is not listening, and ephemeral port selection skips it.
-/// Other systems refuse that shared bind, so callers there release the
-/// reservations before spawning.
+/// bound socket that is not listening. A socket that explicitly binds the same
+/// port with `SO_REUSEADDR` can still win, so this narrows the race to such
+/// callers; removing it needs `zinder serve` to bind port 0 and report the
+/// bound address. Other systems refuse the shared bind, so callers there
+/// release the reservations before spawning.
 #[cfg(unix)]
 fn reserve_loopback_ports() -> Result<([tokio::net::TcpSocket; 2], [SocketAddr; 2])> {
     let reserve = || -> Result<tokio::net::TcpSocket> {
