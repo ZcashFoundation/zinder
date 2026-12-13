@@ -1508,6 +1508,7 @@ mod tests {
         },
         settled_segments::{
             layout::SettledSegmentFilePaths,
+            replace_segment_file,
             sealer::{SettledSegmentBlockInput, SettledSegmentSealer, SettledSegmentSealerConfig},
         },
         stored_set::CANONICAL_DATA_COLUMN_FAMILIES,
@@ -2325,6 +2326,10 @@ mod tests {
         seed_segment_and_live_tail_db(dir.path(), &db, stored_all, 4)?;
         let entries = read_all_settled_segment_entries(&db)?;
         let first = entries.first().ok_or("expected a settled segment")?;
+        let paths = SettledSegmentFilePaths::for_entry(dir.path(), first)?;
+        for path in std::iter::once(paths.shielded).chain(paths.supplement) {
+            replace_segment_file(&path, &std::fs::read(&path)?)?;
+        }
         let recorder = PrometheusBuilder::new()
             .set_buckets_for_metric(Matcher::Suffix("_duration_seconds".to_owned()), &[1.0])?
             .build_recorder();

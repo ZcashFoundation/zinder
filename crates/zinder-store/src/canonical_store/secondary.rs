@@ -47,7 +47,7 @@ use super::{
         cache::SettledSegmentReaderCache,
         layout::SettledSegmentIndexEntry,
         store_access::{self, SegmentStoreContext},
-        verification_record::PayloadVouchers,
+        verification_record::{PayloadVouchers, record_file_stamp},
     },
     stored_set::{CANONICAL_DATA_COLUMN_FAMILIES, validate_exact_column_families},
 };
@@ -659,19 +659,31 @@ impl RocksDbCanonicalSecondary {
             return Err(error);
         }
         self.ready_evidence = ready_evidence;
+        let grew = corpus_growth.is_some();
         if let Some((entries, growth)) = updated_sealed_segments.zip(corpus_growth) {
             self.read_caches.settled.admit_corpus_growth(growth, role);
-            self.read_caches
-                .settled
-                .replace_payload_vouchers(recorded_payload_vouchers(self.primary_path()));
             self.sealed_segment_ends = segment_ends(&entries);
             self.sealed_segments = entries;
         }
+        self.refresh_payload_vouchers(grew);
         self.activation_schedule = activation_schedule;
         Ok(CanonicalSecondaryCatchupOutcome {
             before,
             after: self.event_fence(),
         })
+    }
+
+    /// Rereads the primary's verification record when the corpus grew or the
+    /// record changed. The primary rewrites the record after each admission
+    /// and as its background scan vouches for strides, independently of the
+    /// corpus.
+    fn refresh_payload_vouchers(&self, corpus_grew: bool) {
+        let settled = &self.read_caches.settled;
+        if corpus_grew
+            || settled.payload_vouchers_record_stamp() != record_file_stamp(self.primary_path())
+        {
+            settled.replace_payload_vouchers(recorded_payload_vouchers(self.primary_path()));
+        }
     }
 
     fn authenticate_catch_up_tail(
@@ -1156,18 +1168,17 @@ const MAX_ROCKSDB_IDENTITY_BYTES: usize = 4 * 1024;
 /// The payload vouchers of the primary's verification record, or none when
 /// the database identity the record is bound to cannot be read.
 fn recorded_payload_vouchers(primary_path: &Path) -> PayloadVouchers {
-    match read_primary_database_identity(primary_path) {
-        Ok(database_identity) => PayloadVouchers::recorded(primary_path, &database_identity),
-        Err(error) => {
+    let database_identity = read_primary_database_identity(primary_path)
+        .inspect_err(|error| {
             tracing::warn!(
                 target: "zinder::store",
                 event = "segment_verification_record_ignored",
                 reason = %error,
                 "could not read the database identity, so the settled segment verification record vouches for no segment"
             );
-            PayloadVouchers::default()
-        }
-    }
+        })
+        .ok();
+    PayloadVouchers::recorded(primary_path, database_identity.as_deref())
 }
 
 /// Reads the identity the primary reports from `DB::get_db_identity`.

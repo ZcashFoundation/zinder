@@ -2,6 +2,7 @@
 //! canonical store settled segments (`ZSHRNG02`, `ZSTSUP01`, and `ZSBLKB01`).
 
 pub(crate) mod cache;
+pub(crate) mod deferred_payload_scan;
 pub(crate) mod file_container;
 pub(crate) mod layout;
 pub(super) mod page_cache;
@@ -27,6 +28,15 @@ use crate::{
     settled_shielded_segment::SettledShieldedSegmentError,
     settled_supplement_segment::SettledSupplementSegmentError,
 };
+
+/// Sealed files are immutable on fs-verity. Replacing the directory entry
+/// also preserves the original bytes in hard-linked snapshots.
+#[cfg(test)]
+pub(super) fn replace_segment_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let replacement = path.with_extension("replacement");
+    fs::write(&replacement, bytes)?;
+    fs::rename(replacement, path)
+}
 
 /// Errors returned by canonical settled segment lifecycle operations.
 #[derive(Debug, Error)]

@@ -722,3 +722,120 @@ fn export_refuses_source_overlapping_staging_path() -> TestResult {
     let _ = fixture.take_canonical_primary();
     Ok(())
 }
+
+/// A source store whose blocks 1 through 4096 are sealed into one stride,
+/// opened after its segment files became plain, writable copies.
+///
+/// The build seals only strides that end a reorg window below the tip, and
+/// an export needs a tip aligned to 4096 blocks.
+#[cfg(target_os = "linux")]
+fn sealed_source() -> TestResult<(CanonicalWriterFixture, RocksDbCanonicalStore, Vec<PathBuf>)> {
+    let activations =
+        crate::canonical_store::test_network_upgrade_activations(Network::ZcashTestnet)?;
+    let chain = ChainFixture::new(Network::ZcashTestnet).extend_blocks(8192);
+    let mut fixture =
+        CanonicalWriterFixture::publish(&CanonicalBaseline::new(&chain), &activations)
+            .map_err(|error| error.to_string())?;
+    let external = fixture
+        .take_canonical_primary()
+        .map_err(|error| error.to_string())?;
+    let reorg_policy = CanonicalReorgPolicy::new(external.reorg_policy().reorg_window_blocks())?;
+    drop(external);
+    let segments = segment_files(
+        &fixture
+            .canonical_primary_path()
+            .join(crate::SEGMENTS_DIR_NAME),
+    )?;
+    for segment in &segments {
+        crate::canonical_store::settled_segments::replace_segment_file(
+            segment,
+            &fs::read(segment)?,
+        )?;
+    }
+    let store = RocksDbCanonicalStore::open_ready(
+        fixture.canonical_primary_path(),
+        &activations,
+        RawBlobRetention::None,
+        reorg_policy,
+        RocksDbResourceBudget::for_local_tests(),
+    )?;
+    Ok((fixture, store, segments))
+}
+
+#[cfg(target_os = "linux")]
+fn segment_files(dir: &Path) -> TestResult<Vec<PathBuf>> {
+    let mut files = Vec::new();
+    for entry in fs::read_dir(dir)? {
+        let path = entry?.path();
+        if path.is_dir() {
+            files.extend(segment_files(&path)?);
+        } else if fs::read(&path)?.starts_with(b"ZS") {
+            files.push(path);
+        }
+    }
+    Ok(files)
+}
+
+/// An export signs only payloads its working copy streamed.
+///
+/// The working copy is a fresh checkpoint without the source's verification
+/// record. Its kernel-verified shielded file here disagrees with its own row
+/// index under the pin of its sealed bytes, which only a payload stream
+/// detects.
+#[cfg(target_os = "linux")]
+#[test]
+fn export_refuses_a_kernel_verified_stride_whose_payload_disagrees_with_its_index() -> TestResult {
+    use std::{io::Write as _, os::unix::fs::FileExt as _};
+
+    use crate::segment_verity::simulated::SimulatedVerity;
+
+    let root = tempfile::tempdir()?;
+    let (_fixture, mut source, segments) = sealed_source()?;
+    let signing_key = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new())
+        .map_err(|_| "key generation failed")?;
+    let key_file = root.path().join("signer.der");
+    fs::write(&key_file, signing_key.as_ref())?;
+    export_edge_snapshot(&mut source, &root.path().join("intact"), &key_file)?;
+
+    let mut verity = Vec::new();
+    for segment in &segments {
+        let mut tree = fs_verity::new_dyn(fs_verity::InnerHashAlgorithm::Sha256);
+        tree.write_all(&fs::read(segment)?)?;
+        let pin: [u8; 32] = tree.finalize().as_ref().try_into()?;
+        verity.push(SimulatedVerity::new(&fs::File::open(segment)?, pin)?);
+    }
+    let shielded = segments
+        .iter()
+        .find(|segment| fs::read(segment).is_ok_and(|bytes| bytes.starts_with(b"ZSHRNG02")))
+        .ok_or("the source sealed no shielded segment")?;
+    // An interior block's payload, between the header's slab and row index
+    // offsets, which admission reads only when it streams the stride.
+    let bytes = fs::read(shielded)?;
+    let offset = |at: usize| -> TestResult<u64> {
+        Ok(u64::from_be_bytes(
+            bytes
+                .get(at..at + 8)
+                .ok_or("truncated header")?
+                .try_into()?,
+        ))
+    };
+    let (slab, index) = (offset(88)?, offset(96)?);
+    let at = slab + (index - slab) / 2;
+    let byte = bytes.get(usize::try_from(at)?).ok_or("empty slab")? ^ 0xff;
+    let modified = fs::metadata(shielded)?.modified()?;
+    let file = fs::OpenOptions::new().write(true).open(shielded)?;
+    file.write_all_at(&[byte], at)?;
+    file.set_modified(modified)?;
+    file.sync_all()?;
+
+    let refused = export_edge_snapshot(&mut source, &root.path().join("damaged"), &key_file);
+    assert!(
+        refused
+            .as_ref()
+            .is_err_and(|error| error.to_string().contains("settled shielded segment")),
+        "the export signed an unverified payload: {refused:?}"
+    );
+    assert!(!root.path().join("damaged").exists());
+    drop(verity);
+    Ok(())
+}

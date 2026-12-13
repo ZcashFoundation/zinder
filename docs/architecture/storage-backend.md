@@ -260,25 +260,21 @@ presplit deterministically):
 singleflight deduplication. Opening `ZSHRNG02` never touches `ZSTSUP01` or
 `ZSBLKB01`, and opening `ZSTSUP01` never touches `ZSBLKB01`.
 
-Every `ZSHRNG02` read checks each frame's length against the row index, and a
-row's first read also validates the `CompactBlock` wire fields (height, block
-hash, previous block hash, time, and pool presence) against the index. Without
-kernel `fs-verity`, and for PostgreSQL resident pages, every read checks the
-payload's SHA-256 digest. With kernel `fs-verity`, only a row's first read
-checks it, and only when no admission vouched for the file. An admission
-vouches for a file when both of these hold:
+Every `ZSHRNG02` read checks the frame length against the row index. The
+first read of a row also checks the `CompactBlock` height, block hash,
+previous block hash, time, and pool presence against the index. PostgreSQL
+readers and file readers without kernel `fs-verity` check the payload's
+SHA-256 digest on every read. With `fs-verity`, a reader checks each row's
+digest on first use unless the primary already verified the file in full.
 
-- The admission streamed every payload of the file through its digest, or
-  found the file in the record of an earlier admission that did.
-- The file still has the pinned index entry and the inode, length, and
-  modification time it had then.
-
-The primary trusts the strides its own admission verified. A secondary has no
-admission of its own, so it trusts only the strides the primary's verification
-record lists, and it rereads the record when it opens and whenever its settled
-corpus grows. No admission has vouched for a stride sealed after the primary's
-last admission, so every reader checks its payload digests on first read until
-an admission records it.
+The primary tracks verified files in its reader cache. A secondary loads the
+primary's verification record at open and refreshes it on catch-up when the
+record changes or the corpus grows. If it cannot read the primary's database
+identity, it keeps first-read checks and retries on a later catch-up. A new
+reader can skip these checks only if the pinned entry and the shielded
+file's inode, length, and modification time match. A secondary reader opened
+before verification keeps its first-read checks for its lifetime, even when
+later generations share it.
 
 Supplement readers reuse a Zstd decompressor on each reader thread. They share
 an LRU that retains up to 4 MiB of decompressed chunk payloads across the
@@ -287,40 +283,71 @@ caching it. Reads continue to authenticate row-index bytes and verify the
 requested row payload. Explicit full-payload verification reads the source
 directly.
 
-During cold store admission (`verify_pinned_segments_into_cache`), storage
-admission checks `kernel_verified()` on each pinned `ZSHRNG02`, `ZSTSUP01`, and
-`ZSBLKB01` segment reader. `O(index)` describes opening and index
-authentication for an individual segment reader rather than total cold store
-admission. Admission streams every `ZSHRNG02` payload through its digest. When
-kernel `fs-verity` verification confirms a file digest, it skips the
-`ZSTSUP01` and `ZSBLKB01` full-payload scans. Without kernel `fs-verity` it
-runs full-payload verification for all three segment formats. Cold admission
-also verifies cross-stride and cross-module linkage across pinned segments (boundary block checks and, when both
-`ZSTSUP01` and `ZSBLKB01` are present, `verify_raw_against_supplement_range`,
-which reads and decodes every `ZSTSUP01` chunk to cross-check raw-block
-digests).
+#### Admission and background verification
 
-The RocksDB canonical primary records the SHA-256 of each pinned index entry
-and each file's inode, length, and modification time in
-`segments-verification-record.json` in the store root. On reopen, a changed
-pin or file stamp forces a full scan of that stride. Matching strides can
-skip the payload scan and the `ZSTSUP01`/`ZSBLKB01` range cross-check.
-All other checks still run. The stamp omits device ID and inode change time
-so block-level restores and ownership changes can reuse the record.
+Opening one segment reader authenticates its index in `O(index)`. Store
+admission also checks boundary blocks and links between strides and modules.
+For an unrecorded stride with both `ZSTSUP01` and `ZSBLKB01`, admission
+decodes every supplement chunk and cross-checks the raw-block digests before
+it returns. Each supplement or raw-block file without kernel `fs-verity`
+also needs a full payload scan.
 
-Each reopen also scans the oldest 1/32 of the recorded strides, rounded up.
-Damage that preserves the inode, length, and modification time can escape
-detection until that stride's next scan, within 32 successful reopens.
-Served reads still refuse such damage: without kernel `fs-verity` they check
-every payload digest, and with it the kernel refuses any page that differs
-from the pinned file. Cold checkpoint admission and certification ignore the
-record and always stream the payloads.
+The RocksDB primary stores the SHA-256 of each verified stride's pinned
+index entry and each file's inode, length, and modification time in
+`segments-verification-record.json` in the store root. The record omits the
+device ID and inode change time so block-level restores and ownership
+changes can reuse it. A changed pin or file stamp invalidates that stride.
+A missing, unreadable, foreign, older-format, or inconsistent record
+invalidates all entries.
 
-A missing, unreadable, foreign, older-format, or inconsistent record forces
-a full scan, and secondaries then check every payload digest on first read.
-If replacement fails, the primary removes the stale record so the next
-admission scans every stride. Admission fails if removal fails or the
-primary cannot sync the directory after invalidation.
+The primary decides when to scan the shielded payloads (`ZSHRNG02`) for
+each stride.
+
+- On every reopen it scans the oldest 1/32 of recorded strides, rounded up.
+  Other matching strides skip the payload scan and the raw-block cross-check.
+  Damage that preserves file stamps can escape detection for up to 32
+  successful admissions. Served reads still check the payload digest or
+  rely on the kernel to reject pages that differ from the pinned file.
+- Only the canonical writer can defer an unrecorded stride's shielded
+  payload scan, and only when Linux `fs-verity` authenticates every file in
+  the stride. This lets the writer start serving after an upgrade or restore
+  without first reading all shielded payloads. If any file lacks kernel
+  verification, the writer scans the stride before readiness.
+- `RocksDbCanonicalStore::open_ready` scans unrecorded strides synchronously
+  for the ingest probe, edge snapshot export, and bootstrap. Export signs a
+  fresh checkpoint without the source's record, so it scans every stride
+  before signing. Cold checkpoint admission and certification ignore the
+  record and always scan all strides.
+
+If admission cannot replace the record, it removes the stale file. Failure
+to remove it or sync the directory stops admission, since reusing old scan
+ages would defeat the rolling verification bound.
+
+After the writer accepts the store and checks retained history, one
+`zinder-vouch` thread scans deferred strides in height order. For each
+16 MiB of payloads, it pauses for at least three times the read and
+verification time and targets an average of at most 64 MiB/s. It records
+only fully verified strides, writing progress at intervals of at least five
+seconds and once more on exit. On shutdown the writer wakes the thread,
+lets it finish its current stride without further pauses, and joins it
+before releasing the RocksDB lock.
+
+Only recorded strides enter the 32-admission rotation. Repeated short runs
+can postpone the first full scan indefinitely. If the thread cannot start,
+the writer logs `settled_segment_payload_verification_not_started` and
+continues serving. Unverified strides retain first-read digest checks and
+remain eligible for a later scan.
+
+If a stride fails verification, the writer logs
+`settled_segment_payload_verification_failed`, leaves the stride out of the
+record, and keeps first-read checks in force. It creates an empty
+`segments-verification-failed` file in the store root. While the marker
+exists, admission scans every unrecorded stride synchronously and refuses
+the store if verification still fails. A successful admission clears the
+marker. If creation fails, the worker logs
+`settled_segment_payload_verification_failure_not_recorded` and retries
+after each later stride and at exit. Without a persisted marker, the next
+start can defer the stride again.
 
 ### Canonical read path
 

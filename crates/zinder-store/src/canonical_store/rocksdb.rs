@@ -43,6 +43,7 @@ use super::{
     replay_tail::AuthenticatedReplayTail,
     settled_segments::{
         cache::SettledSegmentReaderCache,
+        deferred_payload_scan::{DeferredPayloadScan, DeferredPayloadVerification},
         layout::SettledSegmentIndexEntry,
         sealer::{cleanup_stale_staging_files, cleanup_unreferenced_segment_files},
         snapshot::snapshot_pinned_segments,
@@ -50,7 +51,7 @@ use super::{
             SegmentStoreContext, read_all_settled_segment_entries, segment_modules_for_stored_set,
             sync_segments_manifest_from_db, verify_cold_segments_and_manifest,
         },
-        verification_record::verify_primary_segments_into_cache,
+        verification_record::{UnvouchedPayloads, verify_primary_segments_into_cache},
     },
     stored_set::{CANONICAL_DATA_COLUMN_FAMILIES, validate_exact_column_families},
 };
@@ -327,6 +328,9 @@ impl CanonicalStoreAdmissionExpectation {
 /// Construction is owned exclusively by [`super::RocksDbCanonicalBuilder`].
 /// This serving type cannot represent or reopen an unpublished BUILDING store.
 pub struct RocksDbCanonicalStore {
+    /// Background scan of the settled segments this admission deferred,
+    /// started by [`Self::accept_admission`] and stopped when the store drops.
+    deferred_payload_scan: DeferredPayloadVerification,
     pub(super) bounded_open: BoundedRocksDbOpen,
     pub(super) build_plan: super::CanonicalStoreBuildPlan,
     pub(super) cursor_auth_key: [u8; 32],
@@ -360,6 +364,15 @@ pub struct RocksDbCanonicalStore {
     unrecorded_admission: Option<AdmissionPhaseTimer>,
 }
 
+impl Drop for RocksDbCanonicalStore {
+    /// Stops the background payload scan and waits for its last record write
+    /// before the fields drop, so `RocksDB` still holds the primary lock
+    /// while the scan writes the record.
+    fn drop(&mut self) {
+        self.deferred_payload_scan.stop();
+    }
+}
+
 impl RocksDbCanonicalStore {
     #[allow(
         clippy::too_many_arguments,
@@ -379,6 +392,7 @@ impl RocksDbCanonicalStore {
         let stored_set = build_plan.admitted_stored_set(manifest_details.subtree_root_coverage);
         segment_cache.record_corpus_admission(StoreRole::CanonicalPrimary);
         Self {
+            deferred_payload_scan: DeferredPayloadVerification::Idle,
             bounded_open,
             build_plan,
             cursor_auth_key,
@@ -418,6 +432,10 @@ impl RocksDbCanonicalStore {
     /// raw-blob retention, canonical reorg policy, source range,
     /// construction manifest identity, and readiness evidence before opening a
     /// writer that cannot create data families.
+    ///
+    /// It streams the payloads of every settled segment its verification
+    /// record does not vouch for before it returns, so a caller that exports,
+    /// copies, or inspects the store acts only on verified payloads.
     pub fn open_ready(
         path: impl AsRef<Path>,
         expected_network_upgrade_activations: &NetworkUpgradeActivations,
@@ -431,8 +449,12 @@ impl RocksDbCanonicalStore {
             StoredDataAdmission::Exact(expected_raw_blob_retention),
             expected_reorg_policy,
         );
-        let (mut store, admission) =
-            Self::open_ready_with_expectation(path, &expectation, resource_budget)?;
+        let (mut store, admission) = Self::open_ready_with_expectation(
+            path,
+            &expectation,
+            resource_budget,
+            UnvouchedPayloads::Stream,
+        )?;
         store.unrecorded_admission = Some(admission);
         Ok(store)
     }
@@ -444,6 +466,12 @@ impl RocksDbCanonicalStore {
     /// A raise is a monotonic store revision: the settled tip does not move,
     /// so the replaceable suffix grows to the new window as blocks arrive.
     /// A smaller window than the persisted effective one is refused.
+    ///
+    /// Unlike [`Self::open_ready`], it admits settled segments the
+    /// verification record does not vouch for without streaming their
+    /// payloads when kernel `fs-verity` verifies every one of their files.
+    /// [`Self::accept_admission`] starts the background scan. Until it
+    /// verifies a stride, reads check each row's digest on first use.
     pub fn open_ready_with_network_upgrade_schedule(
         path: impl AsRef<Path>,
         observed_activations: &NetworkUpgradeActivations,
@@ -458,8 +486,12 @@ impl RocksDbCanonicalStore {
         )
         .allowing_schedule_update()
         .allowing_reorg_policy_raise();
-        let (mut store, mut admission) =
-            Self::open_ready_with_expectation(path.as_ref(), &expectation, resource_budget)?;
+        let (mut store, mut admission) = Self::open_ready_with_expectation(
+            path.as_ref(),
+            &expectation,
+            resource_budget,
+            UnvouchedPayloads::DeferKernelVerified,
+        )?;
         store.admit_network_upgrade_schedule(observed_activations)?;
         store.raise_reorg_policy(reorg_policy)?;
         admission.mark(AdmissionPhase::Control);
@@ -467,21 +499,32 @@ impl RocksDbCanonicalStore {
         Ok(store)
     }
 
-    /// Records how long this handle's admission took, under the
-    /// `canonical_primary` store role, as the `canonical_store_admission_timed`
-    /// event and the `zinder_store_canonical_admission_phase_duration_seconds`
-    /// histogram.
+    /// Accepts this handle as the canonical writer's store.
     ///
-    /// The canonical writer calls this once it accepts the store, so a store
-    /// that it refuses for its own requirements, or that a caller opens only to
-    /// inspect, records nothing. Time since the open, including the writer's
-    /// own checks, counts toward the `control` phase. Only the first call
-    /// records.
-    pub fn record_admission_timing(&mut self) {
+    /// It records how long admission took, under the `canonical_primary`
+    /// store role, as the `canonical_store_admission_timed` event and the
+    /// `zinder_store_canonical_admission_phase_duration_seconds` histogram.
+    /// Time since the open, including the writer's own checks, counts toward
+    /// the `control` phase. It then starts the background scan of the settled
+    /// segments [`Self::open_ready_with_network_upgrade_schedule`] admitted
+    /// without streaming their payloads.
+    ///
+    /// The canonical writer calls this once its own requirements accept the
+    /// store, so a store it refuses, or that a caller opens only to inspect,
+    /// records nothing and starts no scan. Only the first call has effect.
+    pub fn accept_admission(&mut self) {
         if let Some(mut admission) = self.unrecorded_admission.take() {
             admission.mark(AdmissionPhase::Control);
             admission.record(StoreRole::CanonicalPrimary, self.sealed_segments.len());
         }
+        self.deferred_payload_scan.start(&self.segment_cache);
+    }
+
+    /// Waits for the background scan [`Self::accept_admission`] started to
+    /// finish every stride.
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn finish_deferred_payload_scan(&mut self) {
+        self.deferred_payload_scan.finish();
     }
 
     /// Durably records `reorg_policy` as the effective window when it raises
@@ -674,12 +717,13 @@ impl RocksDbCanonicalStore {
         path: &Path,
         expectation: &CanonicalStoreAdmissionExpectation,
         resource_budget: RocksDbResourceBudget,
+        unvouched: UnvouchedPayloads,
     ) -> Result<(Self, AdmissionPhaseTimer), CanonicalStoreError> {
         let (store, admission) = Self::open_ready_with_mode(
             path,
             expectation,
             resource_budget,
-            PrimarySegmentOpenMode::HealPrimary,
+            PrimarySegmentOpenMode::HealPrimary(unvouched),
         )?;
         store
             .segment_cache
@@ -734,19 +778,25 @@ impl RocksDbCanonicalStore {
         let build_plan = opened_control.build_plan;
         let stored_set = build_plan.admitted_stored_set(manifest_details.subtree_root_coverage);
         admission.mark(AdmissionPhase::Control);
-        let (sealed_segments, segment_cache) = match mode {
-            PrimarySegmentOpenMode::HealPrimary => cleanup_primary_segments_and_build_cache(
-                &store_path,
-                &bounded_open.db,
-                build_plan.network(),
-                stored_set,
-            )?,
-            PrimarySegmentOpenMode::VerifyImmutableCold => verify_cold_segments_and_manifest(
-                &store_path,
-                &bounded_open.db,
-                build_plan.network(),
-                stored_set,
-            )?,
+        let (sealed_segments, segment_cache, deferred_payload_scan) = match mode {
+            PrimarySegmentOpenMode::HealPrimary(unvouched) => {
+                cleanup_primary_segments_and_build_cache(
+                    &store_path,
+                    &bounded_open.db,
+                    build_plan.network(),
+                    stored_set,
+                    unvouched,
+                )?
+            }
+            PrimarySegmentOpenMode::VerifyImmutableCold => {
+                let (entries, cache) = verify_cold_segments_and_manifest(
+                    &store_path,
+                    &bounded_open.db,
+                    build_plan.network(),
+                    stored_set,
+                )?;
+                (entries, cache, None)
+            }
         };
         admission.mark(AdmissionPhase::SettledSegments);
         let ctx = SegmentStoreContext {
@@ -760,6 +810,7 @@ impl RocksDbCanonicalStore {
         let initial_mempool_event_sequence = read_initial_mempool_event_sequence(&bounded_open.db)?;
         admission.mark(AdmissionPhase::Control);
         let store = Self {
+            deferred_payload_scan: DeferredPayloadVerification::pending(deferred_payload_scan),
             bounded_open,
             build_plan,
             cursor_auth_key: opened_control.cursor_auth_key,
@@ -906,7 +957,7 @@ impl RocksDbCanonicalStore {
             build_plan: cold_checkpoint.build_plan.clone(),
             ready_evidence: cold_checkpoint.ready_evidence,
             reorg_policy: cold_checkpoint.reorg_policy(),
-            activation_schedule: cold_checkpoint.activation_schedule,
+            activation_schedule: cold_checkpoint.activation_schedule.clone(),
         })
     }
 
@@ -1299,7 +1350,7 @@ impl CanonicalColumnFamilyOptions {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum PrimarySegmentOpenMode {
-    HealPrimary,
+    HealPrimary(UnvouchedPayloads),
     VerifyImmutableCold,
 }
 
@@ -1337,18 +1388,21 @@ fn verify_opened_primary_control(
     Ok(opened_control)
 }
 
+/// Settled segments a primary admitted, their reader cache, and the payloads
+/// left to the background scan.
+type AdmittedPrimarySegments = (
+    Vec<SettledSegmentIndexEntry>,
+    Arc<SettledSegmentReaderCache>,
+    Option<DeferredPayloadScan>,
+);
+
 fn cleanup_primary_segments_and_build_cache(
     store_path: &Path,
     db: &DB,
     network: Network,
     stored_set: super::CanonicalStoredSet,
-) -> Result<
-    (
-        Vec<SettledSegmentIndexEntry>,
-        Arc<SettledSegmentReaderCache>,
-    ),
-    CanonicalStoreError,
-> {
+    unvouched: UnvouchedPayloads,
+) -> Result<AdmittedPrimarySegments, CanonicalStoreError> {
     cleanup_stale_staging_files(store_path)?;
     let entries = read_all_settled_segment_entries(db)?;
     let expected_modules = segment_modules_for_stored_set(stored_set);
@@ -1373,9 +1427,15 @@ fn cleanup_primary_segments_and_build_cache(
                 operation: "segment admission database identity read",
                 source,
             })?;
-    verify_primary_segments_into_cache(store_path, &database_identity, &entries, &cache)?;
+    let (_, deferred) = verify_primary_segments_into_cache(
+        store_path,
+        &database_identity,
+        &entries,
+        &cache,
+        unvouched,
+    )?;
     let _ = sync_segments_manifest_from_db(db, network)?;
-    Ok((entries, cache))
+    Ok((entries, cache, deferred))
 }
 
 fn canonical_data_options(block_cache: &Cache, resource_budget: RocksDbResourceBudget) -> Options {

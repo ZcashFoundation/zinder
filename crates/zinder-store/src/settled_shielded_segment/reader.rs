@@ -388,7 +388,7 @@ impl<S: PositionalByteSource> SettledShieldedSegmentReader<S> {
         )?;
         let reader = Self { source, index };
         if options.verify_full_payload {
-            reader.verify_full_payload_with_raw(&header_bytes, &index_and_trailer)?;
+            reader.verify_full_payload_with_raw(&header_bytes, &index_and_trailer, &|_| {})?;
         }
         Ok(reader)
     }
@@ -401,11 +401,20 @@ impl<S: PositionalByteSource> SettledShieldedSegmentReader<S> {
     ///
     /// Returns [`SettledShieldedSegmentError`] on I/O failure or any body/wire mismatch.
     pub fn verify_full_payload(&self) -> Result<(), SettledShieldedSegmentError> {
+        self.verify_full_payload_paced(&|_| {})
+    }
+
+    /// Like [`Self::verify_full_payload`], calling `pace` with the length of
+    /// each streamed frame so the caller can spread the reads over time.
+    pub(crate) fn verify_full_payload_paced(
+        &self,
+        pace: &dyn Fn(u64),
+    ) -> Result<(), SettledShieldedSegmentError> {
         let (header_bytes, index_and_trailer) = verify_opened_full_payload::<
             ShieldedSegmentContainer,
             S,
         >(&self.source, &self.index.identity())?;
-        self.verify_full_payload_with_raw(&header_bytes, &index_and_trailer)
+        self.verify_full_payload_with_raw(&header_bytes, &index_and_trailer, pace)
     }
 
     fn one_pass_drop_behind(&self) -> Option<ScanDropBehind<'_, S>> {
@@ -416,6 +425,7 @@ impl<S: PositionalByteSource> SettledShieldedSegmentReader<S> {
         &self,
         header_bytes: &[u8; HEADER_LEN],
         index_and_trailer: &[u8],
+        pace: &dyn Fn(u64),
     ) -> Result<(), SettledShieldedSegmentError> {
         let raw_index_len = self.index.block_count() * ROW_INDEX_ENTRY_LEN;
         if index_and_trailer.len() != raw_index_len + TRAILER_LEN {
@@ -439,7 +449,10 @@ impl<S: PositionalByteSource> SettledShieldedSegmentReader<S> {
             &self.index,
             raw_index,
             &mut whole_digest,
-            self.one_pass_drop_behind(),
+            ConsumedFrames {
+                drop_behind: self.one_pass_drop_behind(),
+                pace,
+            },
         )?;
         whole_digest.update(raw_index);
         verify_whole_segment_sha256(
@@ -1023,12 +1036,27 @@ impl<S: PositionalByteSource> SettledShieldedSegmentReader<S> {
     }
 }
 
+/// What a full-payload stream does with each frame it has verified.
+struct ConsumedFrames<'a, S> {
+    drop_behind: Option<ScanDropBehind<'a, S>>,
+    pace: &'a dyn Fn(u64),
+}
+
+impl<S> ConsumedFrames<'_, S> {
+    fn consumed(&mut self, frame: ByteRange) {
+        if let Some(scan) = &mut self.drop_behind {
+            scan.consumed(frame);
+        }
+        (self.pace)(frame.len as u64);
+    }
+}
+
 fn verify_all_slab_frames<S: PositionalByteSource>(
     source: &SegmentSource<S>,
     index: &SettledShieldedSegmentIndex,
     raw_index: &[u8],
     whole_digest: &mut Sha256,
-    mut drop_behind: Option<ScanDropBehind<'_, S>>,
+    mut consumed: ConsumedFrames<'_, S>,
 ) -> Result<(), SettledShieldedSegmentError> {
     let mut reader =
         BufferedSourceSpan::new(source, index.slab_offset(), u64::from(index.slab_len()));
@@ -1078,12 +1106,10 @@ fn verify_all_slab_frames<S: PositionalByteSource>(
             return Err(err.into());
         }
         index.mark_row_valid(idx);
-        if let Some(scan) = &mut drop_behind {
-            scan.consumed(ByteRange::new(
-                index.slab_offset() + u64::from(rel_offset),
-                frame_len,
-            ));
-        }
+        consumed.consumed(ByteRange::new(
+            index.slab_offset() + u64::from(rel_offset),
+            frame_len,
+        ));
         prev_hash_wire = block_hash_wire;
     }
     if reader.unfetched_len() != 0 {

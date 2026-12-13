@@ -32,6 +32,7 @@ use crate::{
 use super::{
     EntryKind, SettledSegmentsError, VerifiedDir,
     cache::SettledSegmentReaderCache,
+    deferred_payload_scan::DeferredStride,
     file_container::staged_file_dev_ino,
     layout::{
         CanonicalSegmentsManifest, SEGMENTS_DIR_NAME, SEGMENTS_STAGING_DIR_NAME,
@@ -39,7 +40,9 @@ use super::{
         read_segments_manifest, segment_file_path, validate_contiguous_index_entries,
         write_segments_manifest_atomic_in_dir,
     },
-    verification_record::{SegmentScanPlan, StrideFileStamps, StrideVerification},
+    verification_record::{
+        PayloadScan, SegmentScanPlan, StrideFileStamps, StridePayloads, StrideVerification,
+    },
 };
 
 const COPY_CHUNK_BYTES: usize = 64 * 1024;
@@ -155,7 +158,8 @@ pub(crate) fn verify_pinned_segments_into_cache(
 ///
 /// Every other check runs for every stride: header, index, and pin
 /// authentication, block hashes, boundary blocks, and stride and module
-/// linkage.
+/// linkage. A stride whose payloads it defers still gets the raw-block
+/// cross-check against its supplement.
 pub(crate) fn verify_pinned_segments_into_cache_with_plan(
     store_root: &Path,
     entries: &[SettledSegmentIndexEntry],
@@ -188,6 +192,8 @@ fn verify_pinned_segments_internal(
         require_fs_verity,
         cache,
         plan,
+        cross_checked: None,
+        pace: None,
     };
     if worker_count <= 1 {
         let mut expected_prev_hash: Option<BlockHash> = None;
@@ -212,6 +218,57 @@ struct EntryChecks<'a> {
     require_fs_verity: bool,
     cache: Option<&'a SettledSegmentReaderCache>,
     plan: &'a SegmentScanPlan,
+    /// Stamps of files whose raw blocks an earlier pass of this process
+    /// already cross-checked against their supplement.
+    cross_checked: Option<&'a StrideFileStamps>,
+    /// Called with the length of each streamed shielded frame.
+    pace: Option<&'a (dyn Fn(u64) + Sync)>,
+}
+
+/// Streams the payloads of the strides an admission deferred, one stride at
+/// a time, and admits each into the reader cache once it passes.
+pub(super) struct DeferredStrideVerifier<'a> {
+    dirs: VerificationDirs,
+    cache: &'a SettledSegmentReaderCache,
+}
+
+impl<'a> DeferredStrideVerifier<'a> {
+    /// Opens the segment directories of `store_root` that `strides` use.
+    pub(super) fn open(
+        store_root: &Path,
+        strides: &[DeferredStride],
+        cache: &'a SettledSegmentReaderCache,
+    ) -> Result<Self, SettledSegmentsError> {
+        let root_dir = VerifiedDir::open_existing(store_root, &[])?;
+        let segments_dir = root_dir.open_child_dir_existing(SEGMENTS_DIR_NAME)?;
+        let entries: Vec<SettledSegmentIndexEntry> =
+            strides.iter().map(|stride| stride.entry.clone()).collect();
+        let dirs = open_verification_dirs(&segments_dir, &entries)?;
+        Ok(Self { dirs, cache })
+    }
+
+    /// Verifies `stride` as an admission that streams every payload does,
+    /// then admits and vouches for its payloads, returning the stamps of the
+    /// files it verified. `pace` receives the length of each streamed frame.
+    pub(super) fn verify(
+        &self,
+        stride: &DeferredStride,
+        pace: &(dyn Fn(u64) + Sync),
+    ) -> Result<StrideFileStamps, SettledSegmentsError> {
+        verify_single_entry_files(
+            &self.dirs,
+            &stride.entry,
+            stride.expected_prev_hash,
+            EntryChecks {
+                require_fs_verity: false,
+                cache: Some(self.cache),
+                plan: &SegmentScanPlan::scan_all(),
+                cross_checked: Some(&stride.stamps),
+                pace: Some(pace),
+            },
+        )
+        .map(|outcome| outcome.stamps)
+    }
 }
 
 fn verify_entries_parallel(
@@ -690,11 +747,10 @@ struct ShieldedEntryContext<'a> {
     first_prev_hash: BlockHash,
     first_shielded: &'a AuthenticatedShieldedBoundary,
     last_shielded: Option<&'a AuthenticatedShieldedBoundary>,
-    require_fs_verity: bool,
-    constrained: bool,
-    /// Whether this admission streams the stride's payloads and cross-checks
-    /// every supplement chunk against the raw blocks.
+    /// Whether this admission streams the stride's payloads.
     scan_payloads: bool,
+    /// Whether it cross-checks every supplement chunk against the raw blocks.
+    cross_check: bool,
 }
 
 fn verify_single_entry_files(
@@ -707,38 +763,40 @@ fn verify_single_entry_files(
         require_fs_verity,
         cache,
         plan,
+        cross_checked,
+        pace,
     } = checks;
-    let EntryFiles {
-        shielded: shielded_file,
-        supplement: sup_file,
-        raw_block: raw_file,
-        stamps,
-    } = open_entry_files(dirs, entry)?;
-    let scan_payloads = plan.scans_payloads(entry, &stamps);
     let constrained = cache.is_some_and(SettledSegmentReaderCache::constrained);
-    let mut shielded_reader = SettledShieldedSegmentReader::open_file_with_scan_policy(
-        shielded_file,
-        &entry.shielded_identity,
-        SettledShieldedSegmentOpenOptions {
-            require_fs_verity,
-            verify_full_payload: false,
-        },
+    let (readers, stamps) = open_entry_readers(
+        entry,
+        open_entry_files(dirs, entry)?,
+        require_fs_verity,
         constrained,
     )?;
+    let payloads = match plan.payload_scan(entry, &stamps) {
+        PayloadScan::Recorded => StridePayloads::Recorded,
+        PayloadScan::Deferrable if readers.kernel_verified() => StridePayloads::Deferred,
+        PayloadScan::Required | PayloadScan::Deferrable => StridePayloads::Streamed,
+    };
+    let scan_payloads = payloads == StridePayloads::Streamed;
+    let shielded_reader = &readers.shielded;
     // Kernel-verified reads skip the first-read payload digest, so a scan
     // checks every payload digest even when `fs-verity` protects the file.
     if scan_payloads {
-        shielded_reader.verify_full_payload()?;
+        match pace {
+            Some(pace) => shielded_reader.verify_full_payload_paced(pace)?,
+            None => shielded_reader.verify_full_payload()?,
+        }
     }
     let first_prev_hash = shielded_reader.first_previous_block_hash()?;
     let shielded_hashes = shielded_reader.read_all_block_hashes()?;
     let first_shielded = read_authenticated_shielded_block(
-        &shielded_reader,
+        shielded_reader,
         entry.start_height,
         entry.supplement_identity.is_some(),
     )?;
     check_stride_first_linkage(entry, first_prev_hash, &first_shielded, expected_prev_hash)?;
-    let last_shielded = read_trailing_shielded_block(&shielded_reader, entry)?;
+    let last_shielded = read_trailing_shielded_block(shielded_reader, entry)?;
 
     let ctx = ShieldedEntryContext {
         entry,
@@ -746,45 +804,118 @@ fn verify_single_entry_files(
         first_prev_hash,
         first_shielded: &first_shielded,
         last_shielded: last_shielded.as_ref(),
-        require_fs_verity,
-        constrained,
         scan_payloads,
+        cross_check: payloads != StridePayloads::Recorded
+            && !cross_checked.is_some_and(|checked| checked.same_files(&stamps)),
     };
-    let sup_reader =
-        if let (Some(sup_file), Some(sup_id)) = (sup_file, entry.supplement_identity.as_ref()) {
-            Some(verify_supplement_linkage(&ctx, sup_file, sup_id)?)
-        } else {
-            None
-        };
-
-    let raw_reader =
-        if let (Some(raw_file), Some(raw_id)) = (raw_file, entry.raw_block_identity.as_ref()) {
-            Some(verify_raw_block_linkage(
-                &ctx,
-                raw_file,
-                raw_id,
-                sup_reader.as_ref(),
-            )?)
-        } else {
-            None
-        };
+    if let (Some(sup_reader), Some(sup_id)) = (&readers.supplement, &entry.supplement_identity) {
+        verify_supplement_linkage(&ctx, sup_reader, sup_id)?;
+    }
+    if let (Some(raw_reader), Some(raw_id)) = (&readers.raw_block, &entry.raw_block_identity) {
+        verify_raw_block_linkage(&ctx, raw_reader, raw_id, readers.supplement.as_ref())?;
+    }
 
     if let Some(target_cache) = cache {
-        shielded_reader.admit_payloads();
+        let EntryReaders {
+            mut shielded,
+            supplement,
+            raw_block,
+        } = readers;
+        // A deferred stride's reads keep the first-read payload digest until
+        // the background scan streams it.
+        if payloads != StridePayloads::Deferred {
+            shielded.admit_payloads();
+        }
         target_cache.insert_verified_readers(
             entry,
-            Arc::new(shielded_reader),
-            sup_reader.map(Arc::new),
-            raw_reader.map(Arc::new),
+            Arc::new(shielded),
+            supplement.map(Arc::new),
+            raw_block.map(Arc::new),
         )?;
-        if let Some(stamp) = stamps.shielded() {
+        if payloads != StridePayloads::Deferred
+            && let Some(stamp) = stamps.shielded()
+        {
             target_cache.vouch_for_payloads(entry, stamp);
         }
     }
-    Ok(StrideVerification {
-        stamps,
-        payloads_scanned: scan_payloads,
-    })
+    Ok(StrideVerification { stamps, payloads })
+}
+
+/// The opened readers of one stride, before any payload or linkage check.
+struct EntryReaders {
+    shielded: SettledShieldedSegmentReader,
+    supplement: Option<SettledSupplementSegmentReader>,
+    raw_block: Option<SettledRawBlockSegmentReader>,
+}
+
+impl EntryReaders {
+    /// Whether kernel `fs-verity` verifies every file of the stride.
+    fn kernel_verified(&self) -> bool {
+        self.shielded.kernel_verified()
+            && self
+                .supplement
+                .as_ref()
+                .is_none_or(SettledSupplementSegmentReader::kernel_verified)
+            && self
+                .raw_block
+                .as_ref()
+                .is_none_or(SettledRawBlockSegmentReader::kernel_verified)
+    }
+}
+
+/// Opens the readers of `entry` over `files`, returning them with the files'
+/// stamps.
+fn open_entry_readers(
+    entry: &SettledSegmentIndexEntry,
+    files: EntryFiles,
+    require_fs_verity: bool,
+    constrained: bool,
+) -> Result<(EntryReaders, StrideFileStamps), SettledSegmentsError> {
+    let shielded = SettledShieldedSegmentReader::open_file_with_scan_policy(
+        files.shielded,
+        &entry.shielded_identity,
+        SettledShieldedSegmentOpenOptions {
+            require_fs_verity,
+            verify_full_payload: false,
+        },
+        constrained,
+    )?;
+    let supplement = match (files.supplement, entry.supplement_identity.as_ref()) {
+        (Some(file), Some(identity)) => {
+            Some(SettledSupplementSegmentReader::open_file_with_scan_policy(
+                file,
+                identity,
+                SettledSupplementSegmentOpenOptions {
+                    require_fs_verity,
+                    verify_full_payload: false,
+                },
+                constrained,
+            )?)
+        }
+        _ => None,
+    };
+    let raw_block = match (files.raw_block, entry.raw_block_identity.as_ref()) {
+        (Some(file), Some(identity)) => {
+            Some(SettledRawBlockSegmentReader::open_file_with_scan_policy(
+                file,
+                identity,
+                SettledRawBlockSegmentOpenOptions {
+                    require_fs_verity,
+                    verify_full_payload: false,
+                },
+                constrained,
+            )?)
+        }
+        _ => None,
+    };
+    Ok((
+        EntryReaders {
+            shielded,
+            supplement,
+            raw_block,
+        },
+        files.stamps,
+    ))
 }
 
 /// The opened files of one stride and their stamps.
@@ -941,19 +1072,9 @@ fn read_authenticated_shielded_block(
 
 fn verify_supplement_linkage(
     ctx: &ShieldedEntryContext<'_>,
-    sup_file: File,
+    reader: &SettledSupplementSegmentReader,
     sup_id: &crate::settled_supplement_segment::SupplementSegmentIdentity,
-) -> Result<SettledSupplementSegmentReader, SettledSegmentsError> {
-    let constrained = ctx.constrained;
-    let reader = SettledSupplementSegmentReader::open_file_with_scan_policy(
-        sup_file,
-        sup_id,
-        SettledSupplementSegmentOpenOptions {
-            require_fs_verity: ctx.require_fs_verity,
-            verify_full_payload: false,
-        },
-        constrained,
-    )?;
+) -> Result<(), SettledSegmentsError> {
     if ctx.scan_payloads && !reader.kernel_verified() {
         reader.verify_full_payload()?;
     }
@@ -983,25 +1104,15 @@ fn verify_supplement_linkage(
     if let Some(trailing) = ctx.last_shielded {
         reader.reconstruct_block(sup_id.end_block.height, &trailing.payload)?;
     }
-    Ok(reader)
+    Ok(())
 }
 
 fn verify_raw_block_linkage(
     ctx: &ShieldedEntryContext<'_>,
-    raw_file: File,
+    raw_reader: &SettledRawBlockSegmentReader,
     raw_id: &crate::settled_raw_block_segment::RawBlockSegmentIdentity,
     sup_reader: Option<&SettledSupplementSegmentReader>,
-) -> Result<SettledRawBlockSegmentReader, SettledSegmentsError> {
-    let constrained = ctx.constrained;
-    let raw_reader = SettledRawBlockSegmentReader::open_file_with_scan_policy(
-        raw_file,
-        raw_id,
-        SettledRawBlockSegmentOpenOptions {
-            require_fs_verity: ctx.require_fs_verity,
-            verify_full_payload: false,
-        },
-        constrained,
-    )?;
+) -> Result<(), SettledSegmentsError> {
     if ctx.scan_payloads && !raw_reader.kernel_verified() {
         raw_reader.verify_full_payload()?;
     }
@@ -1029,19 +1140,19 @@ fn verify_raw_block_linkage(
         }
     }
 
-    verify_raw_boundary_digests(&raw_reader, raw_id, &raw_rows)?;
+    verify_raw_boundary_digests(raw_reader, raw_id, &raw_rows)?;
     if let Some(sup) = sup_reader
-        && ctx.scan_payloads
+        && ctx.cross_check
     {
         verify_raw_against_supplement_range(
             sup,
-            &raw_reader,
+            raw_reader,
             ctx.entry.start_height,
             ctx.entry.end_block.height,
             &raw_rows,
         )?;
     }
-    Ok(raw_reader)
+    Ok(())
 }
 
 fn verify_raw_boundary_digests(

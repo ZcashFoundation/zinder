@@ -752,6 +752,12 @@ impl SettledSegmentReaderCache {
         *self.payload_vouchers.write() = vouchers;
     }
 
+    /// Stamp of the verification record file the vouchers were last read
+    /// from.
+    pub(in crate::canonical_store) fn payload_vouchers_record_stamp(&self) -> Option<FileStamp> {
+        self.payload_vouchers.read().record_stamp()
+    }
+
     /// Returns the configured maximum number of open segments held in the cache.
     #[cfg(test)]
     #[must_use]
