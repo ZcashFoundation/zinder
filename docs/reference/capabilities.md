@@ -343,7 +343,6 @@ These explorer capabilities are defined on the wire but a Zinder deployment neve
 - `explorer.fee.paid_distribution_v1`
 - `explorer.value_pool.balance_history_v1`
 - `explorer.mempool.event_counts_v1`
-- `explorer.value_pool.summary_v1`
 
 `explorer.search_v2`, `explorer.transparent_address.activity_v3`,
 `explorer.transparent_address.deltas_v2`, `explorer.transparent_address.ranking_v2`,

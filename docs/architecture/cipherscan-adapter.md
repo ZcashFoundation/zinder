@@ -159,7 +159,7 @@ Both routes return HTTP 501 for an [opaque mempool entry](wallet-data-plane.md#o
 The root WebSocket is live only. A new connection receives frames from the moment it connects and gets no replay of earlier blocks or mempool events.
 
 - `new_block` follows each committed range. After a reorg, the adapter sends `new_block` for the replacement range only and sends no frame that removes the displaced blocks.
-- `privacy_stats` follows each committed range when the privacy statistics route can answer. Against `zinder-query` alone it is skipped.
+- `privacy_stats` follows each committed range when the privacy statistics route can answer, and is skipped otherwise.
 - `mempool_tx` and `mempool_removed` follow the wallet mempool event stream. A removal frame carries the reason, `mined` or `invalidated`. An [opaque mempool entry](wallet-data-plane.md#opaque-mempool-entries) sends no `mempool_tx` frame, but its removal still sends `mempool_removed`.
 
 The adapter closes a connection with code 1013 when the client takes more than 5 seconds to accept a frame or falls behind the event buffer, and when the adapter loses its event source. It closes with code 1001 when the adapter shuts down. When the client closes first, the adapter echoes the client's close code and reason before it ends the connection.
