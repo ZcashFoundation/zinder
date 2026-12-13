@@ -12,9 +12,7 @@ use std::sync::Arc;
 use tokio_postgres::types::Type;
 use tokio_postgres::{Client, IsolationLevel, Transaction};
 use zinder_core::wire::decode_internal_block_hash;
-use zinder_core::{
-    BlockHash, BlockHeight, BlockHeightRange, BlockId, CompactBlockArtifact, Network,
-};
+use zinder_core::{BlockHash, BlockHeight, BlockHeightRange, BlockId, CompactBlock, Network};
 use zinder_segments::{
     BlockSupplementRecord, ByteRange, HeightOrder, SettledShieldedSegmentIndex,
     SettledSupplementSegmentIndex, ShieldedFetchedSlab, ShieldedIndexSlice,
@@ -210,7 +208,7 @@ fn decode_settled_sections(
     store: &dyn SegmentBlobStore,
     network: Network,
     sections: Vec<SettledSectionWork>,
-) -> Result<(Vec<CompactBlockArtifact>, u64), BenchError> {
+) -> Result<(Vec<CompactBlock>, u64), BenchError> {
     let header_bytes = u64::try_from(SEGMENT_HEADER_LEN.saturating_mul(2)).unwrap_or(u64::MAX);
     let mut fetched_bytes = 0_u64;
     let mut blocks = Vec::new();

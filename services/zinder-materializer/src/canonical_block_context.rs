@@ -23,9 +23,9 @@ use std::{
 
 use zinder_core::{
     BlockFinalNoteCommitmentRoots, BlockHash, BlockHeaderArtifact, BlockHeight, BlockHeightRange,
-    CanonicalBlockFacts, CanonicalTransactionFacts, CommitmentTreeAccumulator,
-    CompactBlockArtifact, Network, NetworkUpgradeActivations, TransactionFactsArtifact,
-    TransactionId, TransactionIntrinsicValueBalances, TransactionLocation, TransparentInputFact,
+    CanonicalBlockFacts, CanonicalTransactionFacts, CommitmentTreeAccumulator, CompactBlock,
+    Network, NetworkUpgradeActivations, TransactionFactsArtifact, TransactionId,
+    TransactionIntrinsicValueBalances, TransactionLocation, TransparentInputFact,
     TransparentInputKind, TransparentLockHash, TransparentOutPoint, TransparentOutputFact,
     TransparentSpendFact, ValidatedCanonicalBlockReplay,
 };
@@ -573,7 +573,7 @@ fn seeded_accumulator(
 
 fn append_compact_block(
     accumulator: &mut CommitmentTreeAccumulator,
-    compact_block: &CompactBlockArtifact,
+    compact_block: &CompactBlock,
 ) -> Result<(), MaterializerError> {
     let height = compact_block.height();
     let commitments = BlockCommitments::from_compact_block(compact_block);
@@ -595,7 +595,7 @@ struct BlockCommitments {
 }
 
 impl BlockCommitments {
-    fn from_compact_block(compact_block: &CompactBlockArtifact) -> Self {
+    fn from_compact_block(compact_block: &CompactBlock) -> Self {
         let mut commitments = Self::default();
         for transaction in compact_block.transactions() {
             commitments.sapling.extend(

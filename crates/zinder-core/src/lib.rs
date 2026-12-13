@@ -1,7 +1,7 @@
 //! Core Zinder domain values shared across storage and service boundaries.
 //!
 //! This crate intentionally owns chain vocabulary such as [`ChainEpoch`],
-//! [`BlockHeaderArtifact`], and [`CompactBlockArtifact`] without depending on a
+//! [`BlockHeaderArtifact`], and [`CompactBlock`] without depending on a
 //! storage engine, node client, or wallet protocol crate.
 
 #[cfg(not(any(target_pointer_width = "32", target_pointer_width = "64")))]
@@ -44,8 +44,8 @@ pub use utxo_set_commitment::{
 };
 
 pub use block_artifact::{
-    BlockBlobArtifact, BlockHeaderArtifact, BlockTransactionIndexArtifact, CompactBlockArtifact,
-    CompactBlockArtifactError, CompactBlockArtifactParts, CompactChainMetadata, CompactTransaction,
+    BlockBlobArtifact, BlockHeaderArtifact, BlockTransactionIndexArtifact, CompactBlock,
+    CompactBlockError, CompactBlockParts, CompactChainMetadata, CompactTransaction,
 };
 pub use block_header::BlockHeader;
 pub use block_id::{BlockId, BlockSelector};

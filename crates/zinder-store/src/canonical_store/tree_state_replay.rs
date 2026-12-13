@@ -13,7 +13,7 @@
 use zinder_core::{
     BlockHeight, BlockHeightRange, BlockId, ChainEpochId, ChainTipMetadata,
     CommitmentTreeAccumulator, CommitmentTreeAccumulatorError, CommitmentTreeCheckpoint,
-    CompactBlockArtifact, NetworkUpgradeActivations,
+    CompactBlock, NetworkUpgradeActivations,
 };
 
 use super::{
@@ -397,10 +397,7 @@ impl ReplayedTrees {
     /// Appends the note commitments of the compact block above the tip.
     ///
     /// The block must extend the tip and reach the tree sizes it records.
-    fn append_block(
-        &mut self,
-        compact_block: &CompactBlockArtifact,
-    ) -> Result<(), CanonicalStoreError> {
+    fn append_block(&mut self, compact_block: &CompactBlock) -> Result<(), CanonicalStoreError> {
         let height = compact_block.height();
         if compact_block.previous_block_hash() != self.tip.hash {
             return Err(CanonicalStoreError::publication(format!(
@@ -483,7 +480,7 @@ impl ReplayedTrees {
 }
 
 /// Returns the tree sizes `compact_block` records after its commitments.
-pub(super) fn recorded_tree_sizes(compact_block: &CompactBlockArtifact) -> ChainTipMetadata {
+pub(super) fn recorded_tree_sizes(compact_block: &CompactBlock) -> ChainTipMetadata {
     let recorded = compact_block.chain_metadata();
     ChainTipMetadata::new(
         recorded.sapling_commitment_tree_size,
@@ -496,7 +493,7 @@ pub(super) fn recorded_tree_sizes(compact_block: &CompactBlockArtifact) -> Chain
 /// order.
 pub(super) fn append_compact_block_commitments(
     accumulator: &mut CommitmentTreeAccumulator,
-    compact_block: &CompactBlockArtifact,
+    compact_block: &CompactBlock,
 ) -> Result<(), CommitmentTreeAccumulatorError> {
     let mut sapling = Vec::new();
     let mut orchard = Vec::new();

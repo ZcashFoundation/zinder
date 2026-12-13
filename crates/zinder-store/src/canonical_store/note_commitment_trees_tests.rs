@@ -9,7 +9,7 @@
 
 use zinder_core::{
     BlockId, ChainTipMetadata, CommitmentTreeAccumulator, CommitmentTreeCheckpoint,
-    CommitmentTreeFrontiers, CompactBlockArtifact, CompactChainMetadata, CompactSaplingOutput,
+    CommitmentTreeFrontiers, CompactBlock, CompactChainMetadata, CompactSaplingOutput,
     CompactShieldedAction, CompactTransaction, CompactTransactionData, NetworkUpgradeActivations,
     ShieldedProtocol,
 };
@@ -89,7 +89,7 @@ impl NoteCommitmentTrees {
             }]
         };
         let sizes = self.accumulator.tip_metadata();
-        block.compact_block = CompactBlockArtifact::new(
+        block.compact_block = CompactBlock::new(
             BlockId::new(height, header.block_hash),
             header.parent_hash,
             height.value(),

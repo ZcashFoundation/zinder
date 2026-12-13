@@ -2,7 +2,7 @@
 
 use futures_util::{StreamExt as _, stream};
 use zinder_core::{
-    BlockHeight, BlockHeightRange, BlockId, BlockSelector, ChainEpoch, CompactBlockArtifact,
+    BlockHeight, BlockHeightRange, BlockId, BlockSelector, ChainEpoch, CompactBlock,
 };
 
 use crate::{
@@ -16,7 +16,7 @@ use crate::{
 #[derive(Debug)]
 pub struct SyncedCompactBlock {
     /// The next compact block to apply.
-    pub block: CompactBlockArtifact,
+    pub block: CompactBlock,
     /// Resume position to persist atomically with the applied block.
     pub checkpoint: CompactBlockSyncCheckpoint,
     /// Opening epoch that binds the range. A wide stream may serve settled
@@ -153,7 +153,7 @@ struct PinnedCompactRange {
 
 struct ActiveCompactCall {
     opened_from: Option<CompactBlockSyncCheckpoint>,
-    blocks: CompactRangeStream<(BlockId, CompactBlockArtifact)>,
+    blocks: CompactRangeStream<(BlockId, CompactBlock)>,
 }
 
 /// Additional refreshes permitted without delivering another block.
@@ -257,7 +257,7 @@ impl CompactBlockSync {
 
     fn delivered_checkpoint(
         &self,
-        block: &CompactBlockArtifact,
+        block: &CompactBlock,
         settled_tip: BlockId,
     ) -> CompactBlockSyncCheckpoint {
         let parent = block

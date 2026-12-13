@@ -46,7 +46,7 @@ use zinder_client::{
     TransparentLockHash, TransparentOutPoint, TransparentUnspentOutput,
 };
 use zinder_core::{
-    CommitmentTreeFrontiers, CompactBlockArtifact, CompactChainMetadata, SUBTREE_LEAF_COUNT,
+    CommitmentTreeFrontiers, CompactBlock, CompactChainMetadata, SUBTREE_LEAF_COUNT,
     SubtreeRootHash, TransparentSpendFact,
 };
 use zinder_query::{
@@ -253,7 +253,7 @@ fn with_completed_subtrees(
     let tip_height = tip_of(&chain)?.height;
     for height in ironwood_height.value()..=tip_height.value() {
         let block = block_at(&chain, height)?;
-        chain = chain.with_compact_block_artifact(CompactBlockArtifact::empty(
+        chain = chain.with_compact_block_artifact(CompactBlock::empty(
             BlockId::new(block.height, block.hash),
             block.parent_hash,
             block.block_time_seconds,

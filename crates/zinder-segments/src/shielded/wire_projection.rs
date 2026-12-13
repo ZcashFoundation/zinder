@@ -5,7 +5,7 @@ use prost::{
     encoding::{WireType, decode_key, decode_varint, encode_key, encode_varint},
 };
 use zinder_core::{
-    BlockHeight, CompactBlockArtifact, CompactShieldedAction,
+    BlockHeight, CompactBlock, CompactShieldedAction,
     wire::{encode_internal_block_hash, encode_internal_transaction_id},
 };
 use zinder_proto::compat::lightwalletd;
@@ -62,7 +62,7 @@ pub struct EncodedShieldedBlock {
     pub has_unrepresentable_wire_fee: bool,
 }
 
-/// Encodes one canonical [`CompactBlockArtifact`] into the `Slab 0`
+/// Encodes one canonical [`CompactBlock`] into the `Slab 0`
 /// `DEFAULT_RANGE` protobuf payload, tracking wide fees when supplement-backed.
 ///
 /// # Errors
@@ -72,7 +72,7 @@ pub struct EncodedShieldedBlock {
 /// [`SettledShieldedSegmentError::PayloadLimitExceeded`] if the encoded block
 /// exceeds [`SETTLED_SHIELDED_SEGMENT_MAX_PAYLOAD_BYTES`].
 pub fn encode_default_shielded_block_with_options(
-    block: &CompactBlockArtifact,
+    block: &CompactBlock,
     allow_wide_fee_in_supplement: bool,
 ) -> Result<EncodedShieldedBlock, SettledShieldedSegmentError> {
     let mut presence = PoolPresenceMask::EMPTY;

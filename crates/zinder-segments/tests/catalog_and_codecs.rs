@@ -6,7 +6,7 @@ use prost::Message as _;
 use sha2::{Digest as _, Sha256};
 use zinder_core::{
     BlockHash, BlockHeight, BlockHeightRange, BlockId, CanonicalBlockFactsSequenceDigest,
-    CanonicalBlockFactsSequenceDigestVersion, CompactBlockArtifact, CompactChainMetadata,
+    CanonicalBlockFactsSequenceDigestVersion, CompactBlock, CompactChainMetadata,
     CompactShieldedAction, CompactTransaction, CompactTransactionData, CompactTransparentOutput,
     Network, TransactionId, wire::encode_internal_block_hash,
 };
@@ -65,7 +65,7 @@ fn det_txid(tag: u8) -> TransactionId {
     TransactionId::from_bytes([tag; 32])
 }
 
-fn make_shielded_and_transparent_block(height_num: u32) -> Result<CompactBlockArtifact> {
+fn make_shielded_and_transparent_block(height_num: u32) -> Result<CompactBlock> {
     let height = BlockHeight::new(height_num);
     let action = CompactShieldedAction {
         nullifier: [0xAA; 32],
@@ -86,7 +86,7 @@ fn make_shielded_and_transparent_block(height_num: u32) -> Result<CompactBlockAr
             ..Default::default()
         },
     };
-    Ok(CompactBlockArtifact::new(
+    Ok(CompactBlock::new(
         BlockId::new(height, det_block_hash(height_num)),
         det_block_hash(height_num - 1),
         1_700_000_000 + height_num,
@@ -145,7 +145,7 @@ fn finalize_segment(
 
 fn build_shielded_segment(
     network: Network,
-    blocks: &[CompactBlockArtifact],
+    blocks: &[CompactBlock],
 ) -> Result<(BuiltSegmentFixture, ShieldedSegmentIdentity)> {
     let first = blocks
         .first()
@@ -199,7 +199,7 @@ fn build_shielded_segment(
 
 fn build_uncompressed_supplement_segment(
     network: Network,
-    blocks: &[CompactBlockArtifact],
+    blocks: &[CompactBlock],
 ) -> Result<(BuiltSegmentFixture, SupplementSegmentIdentity)> {
     let first = blocks
         .first()
@@ -275,7 +275,7 @@ fn build_uncompressed_supplement_segment(
 
 fn build_uncompressed_raw_segment(
     network: Network,
-    blocks: &[CompactBlockArtifact],
+    blocks: &[CompactBlock],
 ) -> Result<(BuiltSegmentFixture, RawBlockSegmentIdentity, Vec<Vec<u8>>)> {
     let first = blocks
         .first()
@@ -393,9 +393,7 @@ fn make_checkpoint(
     }
 }
 
-fn build_two_entry_catalog(
-    network: Network,
-) -> Result<(SegmentCatalog, Vec<CompactBlockArtifact>)> {
+fn build_two_entry_catalog(network: Network) -> Result<(SegmentCatalog, Vec<CompactBlock>)> {
     let b1 = make_shielded_and_transparent_block(1)?;
     let b2 = make_shielded_and_transparent_block(2)?;
     let b3 = make_shielded_and_transparent_block(3)?;
@@ -1426,7 +1424,7 @@ fn catalog_rejects_disagreeing_companion_prev_hashes_and_bad_chunk_layouts() -> 
 
 #[test]
 fn wrong_page_coverage_does_not_latch_row_invalid_across_all_readers() -> Result<()> {
-    let blocks: Vec<CompactBlockArtifact> = (1_u32..=65)
+    let blocks: Vec<CompactBlock> = (1_u32..=65)
         .map(make_shielded_and_transparent_block)
         .collect::<Result<_>>()?;
     let h1 = BlockHeight::new(1);
@@ -1437,7 +1435,7 @@ fn wrong_page_coverage_does_not_latch_row_invalid_across_all_readers() -> Result
 }
 
 fn assert_raw_wrong_page_non_latching(
-    blocks: &[CompactBlockArtifact],
+    blocks: &[CompactBlock],
     h1: BlockHeight,
     h65: BlockHeight,
 ) -> Result<()> {
@@ -1468,7 +1466,7 @@ fn assert_raw_wrong_page_non_latching(
 }
 
 fn assert_supplement_wrong_page_non_latching(
-    blocks: &[CompactBlockArtifact],
+    blocks: &[CompactBlock],
     h1: BlockHeight,
     h65: BlockHeight,
 ) -> Result<()> {
@@ -1500,7 +1498,7 @@ fn assert_supplement_wrong_page_non_latching(
 }
 
 fn assert_shielded_wrong_page_non_latching(
-    blocks: &[CompactBlockArtifact],
+    blocks: &[CompactBlock],
     h1: BlockHeight,
     h65: BlockHeight,
 ) -> Result<()> {

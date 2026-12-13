@@ -3532,7 +3532,7 @@ fn boundary_build_block(
         })
         .transpose()?;
     Ok(crate::CanonicalBuildBlock {
-        compact_block: zinder_core::CompactBlockArtifact::new(
+        compact_block: zinder_core::CompactBlock::new(
             BlockId::new(height, BlockHash::from_bytes(block_hash)),
             BlockHash::from_bytes(parent_hash),
             1_750_000_000 + height_num,

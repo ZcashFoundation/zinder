@@ -11,10 +11,10 @@ use prost::Message as _;
 use zinder_core::wire::decode_internal_block_hash;
 use zinder_core::{
     BlockBlobArtifact, BlockHash, BlockHeaderArtifact, BlockHeight, BlockHeightRange, BlockId,
-    CanonicalBlockFacts, ChainTipMetadata, CompactBlockArtifact, Network, TransactionBlobArtifact,
+    CanonicalBlockFacts, ChainTipMetadata, CompactBlock, Network, TransactionBlobArtifact,
     TransactionLocation,
 };
-use zinder_proto::compat::lightwalletd::{CompactBlock, EncodedBlock};
+use zinder_proto::compat::lightwalletd::{CompactBlock as LwdCompactBlock, EncodedBlock};
 use zinder_segment_store::{SegmentBlobKey, SegmentBlobStore};
 use zinder_segments::raw_block::RAW_HEADER_LEN;
 use zinder_segments::shielded::SHIELDED_HEADER_LEN;
@@ -817,7 +817,7 @@ pub(crate) struct ReplayBlockCommitments {
 impl ReplayBlockCommitments {
     pub(crate) fn from_shielded_payload(payload: &[u8]) -> Result<Self, PostgresStoreError> {
         let corrupt = |reason| PostgresStoreError::corrupt(ArtifactFamily::CompactBlock, reason);
-        let block = CompactBlock::decode(payload).map_err(|err| corrupt(err.to_string()))?;
+        let block = LwdCompactBlock::decode(payload).map_err(|err| corrupt(err.to_string()))?;
         let height = u32::try_from(block.height).map_err(|err| corrupt(err.to_string()))?;
         let hash =
             decode_internal_block_hash(&block.hash).map_err(|err| corrupt(err.to_string()))?;
@@ -946,11 +946,11 @@ fn decode_shielded_payloads(
     Ok(payloads)
 }
 
-/// Decodes `CompactBlockArtifact` entries for `section` within one settled segment span.
+/// Decodes `CompactBlock` entries for `section` within one settled segment span.
 pub(crate) async fn read_settled_compact_blocks_section(
     target: SegmentReadTarget<'_>,
     section: BlockHeightRange,
-) -> Result<Vec<CompactBlockArtifact>, PostgresStoreError> {
+) -> Result<Vec<CompactBlock>, PostgresStoreError> {
     let (sh_idx, sup_idx) = tokio::try_join!(
         target
             .cache
@@ -1036,7 +1036,7 @@ struct CompactBlockDecodeInputs {
 
 fn decode_compact_blocks_sync(
     inputs: &CompactBlockDecodeInputs,
-) -> Result<Vec<CompactBlockArtifact>, PostgresStoreError> {
+) -> Result<Vec<CompactBlock>, PostgresStoreError> {
     let payloads = decode_shielded_payloads(&inputs.sh_idx, &inputs.sh_plan, &inputs.sh_runs)?;
 
     let sup_rows_bytes = inputs.sup_idx.slice(
@@ -1894,7 +1894,7 @@ impl EncodedRangeAccumulator {
 
 /// Produces one gRPC-framed `EncodedBlock` from stored live-tail bytes matching projection/splice options.
 pub(crate) fn encode_live_compact_block(
-    cb: &CompactBlockArtifact,
+    cb: &CompactBlock,
     compact_block_proto: &[u8],
     selection: ShieldedProjectionSelection,
     include_transparent: bool,
@@ -1950,7 +1950,7 @@ pub(crate) fn encode_live_compact_block(
 }
 
 fn frame_or_splice_unframed_proto(
-    cb: &CompactBlockArtifact,
+    cb: &CompactBlock,
     unframed_proto: &[u8],
     include_transparent: bool,
 ) -> Result<EncodedBlock, PostgresStoreError> {
@@ -1984,7 +1984,7 @@ mod tests {
     use zinder_core::{
         BlockHeaderArtifact, BlockHeight, BlockHeightRange, BlockId, CanonicalBlockFacts,
         CanonicalBlockFactsDigestVersion, CanonicalBlockFactsSequenceDigestBuilder,
-        CanonicalBlockFactsSequenceDigestVersion, CanonicalTransactionFacts, CompactBlockArtifact,
+        CanonicalBlockFactsSequenceDigestVersion, CanonicalTransactionFacts, CompactBlock,
         CompactChainMetadata, CompactSaplingOutput, CompactSaplingSpend, CompactShieldedAction,
         CompactTransaction, CompactTransactionData, CompactTransparentOutput, LockTime, Network,
         PrivacyShape, SerializedBytesDigest, TransactionComponentCounts, TransactionId,
@@ -2127,7 +2127,7 @@ mod tests {
     fn shielded_block_fixture(
         height_num: u32,
         include_transparent: bool,
-    ) -> TestOutcome<(CompactBlockArtifact, CanonicalBlockFacts)> {
+    ) -> TestOutcome<(CompactBlock, CanonicalBlockFacts)> {
         let height = BlockHeight::new(height_num);
         let block_hash = hash_with_tag(height_num);
         let parent_hash = if height_num == 1 {
@@ -2184,7 +2184,7 @@ mod tests {
             },
         });
 
-        let compact = CompactBlockArtifact::new(
+        let compact = CompactBlock::new(
             BlockId::new(height, block_hash),
             parent_hash,
             1_700_000_000 + height_num,
@@ -2199,7 +2199,7 @@ mod tests {
         Ok((compact, facts))
     }
 
-    fn build_facts_for_compact(compact: &CompactBlockArtifact) -> CanonicalBlockFacts {
+    fn build_facts_for_compact(compact: &CompactBlock) -> CanonicalBlockFacts {
         let tx_facts = compact
             .transactions()
             .iter()
@@ -2310,7 +2310,7 @@ mod tests {
 
     async fn seal_fixture_segment(
         blob_store: &std::sync::Arc<dyn zinder_segment_store::SegmentBlobStore>,
-        fixtures: Vec<(CompactBlockArtifact, CanonicalBlockFacts)>,
+        fixtures: Vec<(CompactBlock, CanonicalBlockFacts)>,
     ) -> TestOutcome<SettledSegmentDescriptor> {
         let initial_seq = CanonicalBlockFactsSequenceDigestBuilder::new(
             CanonicalBlockFactsSequenceDigestVersion::V1,

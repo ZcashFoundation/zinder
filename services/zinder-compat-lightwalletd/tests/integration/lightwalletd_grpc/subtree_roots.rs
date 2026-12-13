@@ -4,7 +4,7 @@ use eyre::eyre;
 use tonic::{Code, Request};
 use zinder_compat_lightwalletd::LightwalletdGrpcAdapter;
 use zinder_core::{
-    BlockId, CompactBlockArtifact, CompactChainMetadata, CompactSaplingOutput, CompactTransaction,
+    BlockId, CompactBlock, CompactChainMetadata, CompactSaplingOutput, CompactTransaction,
     CompactTransactionData, SUBTREE_LEAF_COUNT, ShieldedProtocol, SubtreeRootIndex,
     SubtreeRootRange, TransactionId, wire::encode_rpc_block_hash_bytes,
 };
@@ -189,7 +189,7 @@ fn extend_with_sapling_commitment(chain: ChainFixture) -> eyre::Result<ChainFixt
         block.hash,
         b"subtree-completing-coinbase".to_vec(),
     );
-    let compact = CompactBlockArtifact::new(
+    let compact = CompactBlock::new(
         BlockId::new(block.height, block.hash),
         block.parent_hash,
         block.block_time_seconds,
@@ -233,7 +233,7 @@ fn extend_without_commitments(
         .blocks()
         .last()
         .ok_or_else(|| eyre!("missing appended block"))?;
-    let compact = CompactBlockArtifact::empty(
+    let compact = CompactBlock::empty(
         BlockId::new(block.height, block.hash),
         block.parent_hash,
         block.block_time_seconds,
@@ -246,6 +246,6 @@ fn tip_metadata(chain: &ChainFixture) -> eyre::Result<CompactChainMetadata> {
     chain
         .compact_block_artifacts()
         .last()
-        .map(CompactBlockArtifact::chain_metadata)
+        .map(CompactBlock::chain_metadata)
         .ok_or_else(|| eyre!("missing compact tip"))
 }

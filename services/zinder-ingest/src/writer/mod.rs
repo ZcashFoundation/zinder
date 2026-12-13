@@ -854,10 +854,9 @@ mod tests {
         BlockHash, BlockHeaderArtifact, BlockHeight, BlockId, CanonicalBlockFacts,
         CanonicalBlockFactsDigestVersion, CanonicalBlockReplayFormatVersion, ChainTipMetadata,
         CommitmentTreeCheckpoint, CommitmentTreeFrontier, CommitmentTreeFrontiers,
-        CommitmentTreeFrontiersError, CompactBlockArtifact, CompactChainMetadata,
-        ConsensusBranchId, Network, NetworkUpgradeActivation, NetworkUpgradeActivations,
-        SerializedBytesDigest, ShieldedProtocol, UnixTimestampMillis,
-        encode_canonical_block_replay,
+        CommitmentTreeFrontiersError, CompactBlock, CompactChainMetadata, ConsensusBranchId,
+        Network, NetworkUpgradeActivation, NetworkUpgradeActivations, SerializedBytesDigest,
+        ShieldedProtocol, UnixTimestampMillis, encode_canonical_block_replay,
     };
     use zinder_source::{
         NodeCapabilities, NodeSource, SourceBlock, SourceBlockHeader, SourceError,
@@ -1555,7 +1554,7 @@ mod tests {
             })
             .transpose()?;
         Ok(CanonicalBuildBlock {
-            compact_block: CompactBlockArtifact::empty(
+            compact_block: CompactBlock::empty(
                 BlockId::new(height, facts.block_header.block_hash),
                 facts.block_header.parent_hash,
                 height.value(),

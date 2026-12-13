@@ -24,7 +24,7 @@ use zinder_compat_lightwalletd::{
     BLOCK_RANGE_FIRST_CHUNK_MAX_BYTES, CanonicalReaderSlot, LightwalletdGrpcAdapter,
 };
 use zinder_core::{
-    BlockHeight, BlockHeightRange, BlockId, CompactBlockArtifact, CompactChainMetadata,
+    BlockHeight, BlockHeightRange, BlockId, CompactBlock, CompactChainMetadata,
     CompactSaplingOutput, CompactSaplingSpend, CompactShieldedAction, CompactTransaction,
     CompactTransactionData, CompactTransparentInput, CompactTransparentOutput, Network,
     TransactionId, wire::encode_internal_block_hash,
@@ -139,7 +139,7 @@ fn wallet_chain(spend_count: usize) -> eyre::Result<ChainFixture> {
         b"canonical range wallet lookup",
     );
     rows.facts.public_facts.counts.sapling_spend_count = u32::try_from(spend_count)?;
-    let compact = CompactBlockArtifact::new(
+    let compact = CompactBlock::new(
         BlockId::new(block.height, block.hash),
         block.parent_hash,
         block.block_time_seconds,
@@ -760,7 +760,7 @@ fn dense_history() -> eyre::Result<ChainFixture> {
             [number],
         );
         rows.facts.public_facts.counts.sapling_spend_count = 2048;
-        let compact = CompactBlockArtifact::new(
+        let compact = CompactBlock::new(
             BlockId::new(block.height, block.hash),
             block.parent_hash,
             block.block_time_seconds,
@@ -1155,7 +1155,7 @@ fn grpc_subset_blocks(mut chain: ChainFixture) -> eyre::Result<ChainFixture> {
         } else {
             blk.parent_hash
         };
-        let compact = CompactBlockArtifact::new(
+        let compact = CompactBlock::new(
             BlockId::new(blk.height, blk.hash),
             parent_hash,
             blk.block_time_seconds,

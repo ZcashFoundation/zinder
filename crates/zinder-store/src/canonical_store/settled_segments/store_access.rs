@@ -10,8 +10,8 @@ use rust_rocksdb::{BoundColumnFamily, DB, DBPinnableSlice, Direction, IteratorMo
 use zinder_core::{
     BlockBlobArtifact, BlockHeaderArtifact, BlockHeight, BlockHeightRange, BlockId,
     CanonicalBlockFacts, CanonicalBlockFactsDigestVersion, CanonicalBlockReplayFormatVersion,
-    ChainTipMetadata, CompactBlockArtifact, Network, SerializedBytesDigest,
-    TransactionBlobArtifact, ValidatedCanonicalBlockReplay, encode_canonical_block_replay,
+    ChainTipMetadata, CompactBlock, Network, SerializedBytesDigest, TransactionBlobArtifact,
+    ValidatedCanonicalBlockReplay, encode_canonical_block_replay,
     wire::{decode_height_key_ascending, decode_internal_block_hash, encode_height_key_ascending},
 };
 
@@ -782,7 +782,7 @@ pub(in crate::canonical_store) fn read_replay_step_split(
 fn read_compact_block_from_segment(
     readers: &SegmentReplayReaders,
     height: BlockHeight,
-) -> Result<CompactBlockArtifact, CanonicalStoreError> {
+) -> Result<CompactBlock, CanonicalStoreError> {
     let range = BlockHeightRange::inclusive(height, height);
     let encoded_blocks = if readers.supplement.is_some() {
         readers
@@ -828,7 +828,7 @@ fn reconstruct_compact_from_shielded(
     readers: &SegmentReplayReaders,
     height: BlockHeight,
     shielded_payload: &[u8],
-) -> Result<CompactBlockArtifact, CanonicalStoreError> {
+) -> Result<CompactBlock, CanonicalStoreError> {
     if let Some(sup_reader) = &readers.supplement
         && segment_needs_supplement(sup_reader, height)?
     {
@@ -847,11 +847,11 @@ fn reconstruct_compact_from_shielded(
     })
 }
 
-/// Reads and reconstructs one [`CompactBlockArtifact`] across settled segments and `live_tail_block`.
+/// Reads and reconstructs one [`CompactBlock`] across settled segments and `live_tail_block`.
 pub(in crate::canonical_store) fn read_compact_block_split(
     ctx: SegmentStoreContext<'_>,
     height: BlockHeight,
-) -> Result<Option<CompactBlockArtifact>, CanonicalStoreError> {
+) -> Result<Option<CompactBlock>, CanonicalStoreError> {
     read_compact_block_split_with_options(ctx, height, &verified_read_options())
 }
 
@@ -859,7 +859,7 @@ fn read_compact_block_split_with_options(
     ctx: SegmentStoreContext<'_>,
     height: BlockHeight,
     read_options: &ReadOptions,
-) -> Result<Option<CompactBlockArtifact>, CanonicalStoreError> {
+) -> Result<Option<CompactBlock>, CanonicalStoreError> {
     if let Some(entry) = resolve_settled_segment_for_height(ctx.db, ctx.sealed_segments, height)? {
         let readers = open_replay_segment_readers(ctx.db, ctx.segment_cache, &entry)?;
         return Ok(Some(read_compact_block_from_segment(&readers, height)?));
@@ -876,7 +876,7 @@ fn read_compact_block_split_with_options(
 pub(in crate::canonical_store) fn reconstruct_segment_compact_range(
     readers: &SegmentReplayReaders,
     range: BlockHeightRange,
-) -> Result<Vec<CompactBlockArtifact>, CanonicalStoreError> {
+) -> Result<Vec<CompactBlock>, CanonicalStoreError> {
     if range.start > range.end {
         return Ok(Vec::new());
     }
@@ -928,7 +928,7 @@ fn reconstruct_range_with_optional_supplement(
     range: BlockHeightRange,
     encoded_blocks: &[zinder_proto::compat::lightwalletd::EncodedBlock],
     empty_sup: &BlockSupplementRecord,
-) -> Result<Vec<CompactBlockArtifact>, CanonicalStoreError> {
+) -> Result<Vec<CompactBlock>, CanonicalStoreError> {
     let mut needs = Vec::with_capacity(encoded_blocks.len());
     for height in range {
         needs.push(segment_needs_supplement(sup_reader, height)?);
@@ -1615,7 +1615,7 @@ mod tests {
         block_hash: BlockHash,
         parent_hash: BlockHash,
         compact_txs: Vec<zinder_core::CompactTransaction>,
-    ) -> Result<(CompactBlockArtifact, ChainTipMetadata), Box<dyn std::error::Error>> {
+    ) -> Result<(CompactBlock, ChainTipMetadata), Box<dyn std::error::Error>> {
         let height = BlockHeight::new(height_num);
         let tip_metadata = ChainTipMetadata::new(height_num, height_num * 2, height_num * 3);
         let compact_meta = zinder_core::CompactChainMetadata {
@@ -1623,7 +1623,7 @@ mod tests {
             orchard_commitment_tree_size: tip_metadata.orchard_commitment_tree_size,
             ironwood_commitment_tree_size: tip_metadata.ironwood_commitment_tree_size,
         };
-        let compact_block = CompactBlockArtifact::new(
+        let compact_block = CompactBlock::new(
             BlockId::new(height, block_hash),
             parent_hash,
             1_700_000_000 + height_num,
@@ -3070,7 +3070,7 @@ mod tests {
                     transaction
                 })
                 .collect();
-            let compact_block = CompactBlockArtifact::new(
+            let compact_block = CompactBlock::new(
                 BlockId::new(compact.height(), compact.block_hash()),
                 compact.previous_block_hash(),
                 compact.time(),

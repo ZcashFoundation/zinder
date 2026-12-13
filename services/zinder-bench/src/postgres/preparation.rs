@@ -19,7 +19,7 @@ use zinder_core::{
     BlockHash, BlockHeight, CanonicalBlockFactsDigest, CanonicalBlockFactsDigestVersion,
     CanonicalBlockFactsSequenceDigest, CanonicalBlockFactsSequenceDigestBuilder,
     CanonicalBlockFactsSequenceDigestVersion, ChainTipMetadata, CommitmentTreeAccumulator,
-    CommitmentTreeFrontiers, CompactBlockArtifact, CompletedSubtreeRoot, Network,
+    CommitmentTreeFrontiers, CompactBlock, CompletedSubtreeRoot, Network,
     NetworkUpgradeActivations, ShieldedProtocol, SubtreeRootArtifact,
 };
 use zinder_ingest::{
@@ -957,7 +957,7 @@ struct BlockCommitments {
     ironwood: Vec<[u8; 32]>,
 }
 
-fn block_commitments(compact_block: &CompactBlockArtifact) -> BlockCommitments {
+fn block_commitments(compact_block: &CompactBlock) -> BlockCommitments {
     let mut commitments = BlockCommitments {
         sapling: Vec::new(),
         orchard: Vec::new(),

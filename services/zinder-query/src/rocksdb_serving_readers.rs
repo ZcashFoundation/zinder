@@ -22,8 +22,8 @@ use tokio::sync::OnceCell;
 use zinder_core::{
     BlockBlobArtifact, BlockFinalNoteCommitmentRoots, BlockHash, BlockHeaderArtifact, BlockHeight,
     BlockHeightRange, CanonicalBlockFacts, CanonicalHistoryBounds, ChainEpoch, ChainEpochId,
-    CompactBlockArtifact, DisplacedBlock, DisplacedBlockArchiveCoverage, FinalNoteCommitmentRoot,
-    Network, NetworkUpgradeActivations, SubtreeRootArtifact, SubtreeRootRange, TransactionId,
+    CompactBlock, DisplacedBlock, DisplacedBlockArchiveCoverage, FinalNoteCommitmentRoot, Network,
+    NetworkUpgradeActivations, SubtreeRootArtifact, SubtreeRootRange, TransactionId,
     TransactionLocation, TransparentLockHash, TransparentOutPoint, TransparentOutpointSpendStatus,
 };
 use zinder_store::{
@@ -584,7 +584,7 @@ macro_rules! impl_rocksdb_canonical_reader_ops {
         async fn compact_block_by_hash(
             &self,
             block_hash: BlockHash,
-        ) -> Result<Option<CompactBlockArtifact>, StorageReadError> {
+        ) -> Result<Option<CompactBlock>, StorageReadError> {
             self.read(
                 move |secondary| match secondary.block_hash_lookup(block_hash)? {
                     BlockHashLookup::Resolved(block_id) => secondary
@@ -603,7 +603,7 @@ macro_rules! impl_rocksdb_canonical_reader_ops {
         async fn compact_block_at(
             &self,
             height: BlockHeight,
-        ) -> Result<Option<CompactBlockArtifact>, StorageReadError> {
+        ) -> Result<Option<CompactBlock>, StorageReadError> {
             self.read(move |secondary| secondary.compact_block_at(height))
                 .await
         }
@@ -649,7 +649,7 @@ macro_rules! impl_rocksdb_canonical_reader_ops {
         async fn compact_blocks_in_range(
             &self,
             range: BlockHeightRange,
-        ) -> Result<Vec<CompactBlockArtifact>, StorageReadError> {
+        ) -> Result<Vec<CompactBlock>, StorageReadError> {
             self.read(move |secondary| secondary.compact_blocks_in_range(range))
                 .await
         }
@@ -659,7 +659,7 @@ macro_rules! impl_rocksdb_canonical_reader_ops {
             range: BlockHeightRange,
             order: HeightOrder,
             max_bytes: usize,
-        ) -> Result<Vec<CompactBlockArtifact>, StorageReadError> {
+        ) -> Result<Vec<CompactBlock>, StorageReadError> {
             self.read(move |secondary| {
                 secondary.compact_blocks_in_range_up_to(range, order, max_bytes)
             })

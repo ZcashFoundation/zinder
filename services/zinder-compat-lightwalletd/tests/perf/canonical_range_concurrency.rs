@@ -15,7 +15,7 @@ use tokio_util::sync::CancellationToken;
 use tonic::transport::{Channel, Endpoint as TonicEndpoint};
 use zinder_compat_lightwalletd::LightwalletdGrpcAdapter;
 use zinder_core::{
-    BlockHeight, BlockId, CompactBlockArtifact, CompactChainMetadata, CompactSaplingSpend,
+    BlockHeight, BlockId, CompactBlock, CompactChainMetadata, CompactSaplingSpend,
     CompactTransaction, CompactTransactionData, Network, TransactionId,
 };
 use zinder_proto::compat::lightwalletd::{
@@ -107,7 +107,7 @@ fn build_mixed_chain() -> Result<ChainFixture> {
         let mut rows =
             FixtureTransactionRows::from_raw_transaction(txid, height, block.hash, 0, [seed]);
         rows.facts.public_facts.counts.sapling_spend_count = u32::try_from(spends)?;
-        let compact = CompactBlockArtifact::new(
+        let compact = CompactBlock::new(
             BlockId::new(height, block.hash),
             block.parent_hash,
             block.block_time_seconds,

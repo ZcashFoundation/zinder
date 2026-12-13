@@ -744,11 +744,10 @@ mod tests {
     use zinder_core::{
         BlockHash, BlockHeaderArtifact, BlockHeight, BlockId, CanonicalBlockFacts,
         CanonicalBlockFactsDigestVersion, CanonicalBlockReplayFormatVersion, ChainTipMetadata,
-        CommitmentTreeCheckpoint, CommitmentTreeFrontier, CommitmentTreeFrontiers,
-        CompactBlockArtifact, CompactChainMetadata, FinalNoteCommitmentRoot, Network,
-        SUBTREE_LEAF_COUNT, SerializedBytesDigest, ShieldedProtocol, SubtreeRootArtifact,
-        SubtreeRootHash, SubtreeRootIndex, SubtreeRootRange, UnixTimestampMillis,
-        encode_canonical_block_replay,
+        CommitmentTreeCheckpoint, CommitmentTreeFrontier, CommitmentTreeFrontiers, CompactBlock,
+        CompactChainMetadata, FinalNoteCommitmentRoot, Network, SUBTREE_LEAF_COUNT,
+        SerializedBytesDigest, ShieldedProtocol, SubtreeRootArtifact, SubtreeRootHash,
+        SubtreeRootIndex, SubtreeRootRange, UnixTimestampMillis, encode_canonical_block_replay,
     };
 
     use super::{
@@ -1470,7 +1469,7 @@ mod tests {
             CanonicalBlockFactsDigestVersion::CURRENT,
         )?;
         Ok(CanonicalBuildBlock {
-            compact_block: CompactBlockArtifact::empty(
+            compact_block: CompactBlock::empty(
                 block_id,
                 parent_hash,
                 block_id.height.value(),

@@ -3,7 +3,7 @@
 use std::ops::Range;
 
 use sha2::{Digest as _, Sha256};
-use zinder_core::{BlockHash, BlockHeaderArtifact, BlockHeight, CompactBlockArtifact};
+use zinder_core::{BlockHash, BlockHeaderArtifact, BlockHeight, CompactBlock};
 
 use crate::{ByteRange, IndexPageIntegrity};
 
@@ -1327,7 +1327,7 @@ pub fn verify_header_identity(
     Ok(())
 }
 
-/// Verifies a reconstructed [`CompactBlockArtifact`] against its `ZSTSUP01` envelope identity.
+/// Verifies a reconstructed [`CompactBlock`] against its `ZSTSUP01` envelope identity.
 ///
 /// # Errors
 ///
@@ -1336,7 +1336,7 @@ pub fn verify_header_identity(
 pub fn verify_reconstructed_identity(
     expected: BlockEnvelopeIdentity,
     expected_height: BlockHeight,
-    reconstructed: &CompactBlockArtifact,
+    reconstructed: &CompactBlock,
 ) -> Result<(), SettledSupplementSegmentError> {
     let expected_hash = block_hash_wire_to_domain(&expected.block_hash_wire)?;
     let expected_prev_hash = block_hash_wire_to_domain(&expected.prev_hash_wire)?;

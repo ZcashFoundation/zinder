@@ -1,7 +1,7 @@
 use zinder_core::{
     BlockHeight, BlockId, CanonicalBlockFacts, CanonicalBlockFactsDigestVersion,
     CanonicalBlockReplayFormatVersion, ChainTipMetadata, CommitmentTreeCheckpoint,
-    CommitmentTreeFrontiers, CompactBlockArtifact, ConsensusBranchId, SerializedBytesDigest,
+    CommitmentTreeFrontiers, CompactBlock, ConsensusBranchId, SerializedBytesDigest,
     UnixTimestampMillis, encode_canonical_block_replay,
 };
 use zinder_postgres::{PostgresCanonicalBuilder, PostgresPoolConfig, PostgresWriterConfig};
@@ -68,7 +68,7 @@ async fn observe_initial_catch_up(
             CanonicalBlockReplayFormatVersion::CURRENT,
             CanonicalBlockFactsDigestVersion::CURRENT,
         )?,
-        compact_block: CompactBlockArtifact::empty(
+        compact_block: CompactBlock::empty(
             tip,
             facts.block_header.parent_hash,
             block.block_time_seconds,

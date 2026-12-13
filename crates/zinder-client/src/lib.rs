@@ -52,7 +52,7 @@ pub use zinder_core::{
     BlockHeightRange, BlockId, BlockSelector, BroadcastAccepted, BroadcastDuplicate,
     BroadcastInvalidEncoding, BroadcastQueued, BroadcastRejected, BroadcastRejectionReason,
     BroadcastUnknown, ChainEpoch, ChainEpochId, ChainEpochPin, ChainValuePool, ChainValuePools,
-    ChainValuePoolsAtTip, CompactBlockArtifact, CompactBlockNullifiers, CompactPool,
+    ChainValuePoolsAtTip, CompactBlock, CompactBlockNullifiers, CompactPool,
     CompactTransactionNullifiers, ConsensusBranchId, DecodedMempoolTransaction,
     MAX_OUTPOINTS_PER_SPEND_STATUS_REQUEST, MAX_SUBTREE_ROOTS_PER_REQUEST,
     MAX_TRANSPARENT_ADDRESSES_PER_BATCH, MempoolEntry, MempoolEvictionReason, MinedTransaction,

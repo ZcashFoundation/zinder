@@ -11,7 +11,7 @@ use std::{
 };
 
 use tonic::Status;
-use zinder_core::{BlockHeightRange, ChainEpoch, CompactBlockArtifact};
+use zinder_core::{BlockHeightRange, ChainEpoch, CompactBlock};
 use zinder_proto::compat::lightwalletd::{EncodedBlock, EncodedBlockBatcher, EncodedBlockFrame};
 use zinder_store::{
     EncodedCompactBlockLink, EncodedCompactBlockOutput, EncodedCompactBlockPayload,
@@ -27,7 +27,7 @@ use crate::compact_block_messages::CompactBlockShape;
 
 enum EncodedChunkPayload {
     Direct(EncodedCompactBlockRange),
-    Fallback(Vec<CompactBlockArtifact>),
+    Fallback(Vec<CompactBlock>),
 }
 
 /// Chunk yielded by [`EncodedRangeRead`] or [`EncodedFrameRangeRead`].
@@ -52,8 +52,8 @@ impl EncodedRangeChunk {
         }
     }
 
-    fn fallback(blocks: Vec<CompactBlockArtifact>) -> Self {
-        let link = |block: &CompactBlockArtifact| EncodedCompactBlockLink {
+    fn fallback(blocks: Vec<CompactBlock>) -> Self {
+        let link = |block: &CompactBlock| EncodedCompactBlockLink {
             height: block.height(),
             block_hash: block.block_hash(),
             previous_block_hash: block.previous_block_hash(),

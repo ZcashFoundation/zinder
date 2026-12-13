@@ -13,7 +13,7 @@ use zinder_core::{
     BlockHash, BlockHeaderArtifact, BlockHeight, BlockHeightRange, BlockId, CanonicalBlockFacts,
     CanonicalBlockFactsDigestVersion, CanonicalBlockFactsSequenceDigest,
     CanonicalBlockReplayFormatVersion, CanonicalTransactionFacts, ChainTipMetadata,
-    CommitmentTreeCheckpoint, CommitmentTreeFrontiers, CompactBlockArtifact, CompactChainMetadata,
+    CommitmentTreeCheckpoint, CommitmentTreeFrontiers, CompactBlock, CompactChainMetadata,
     ConsensusBranchId, LockTime, Network, NetworkUpgradeActivation, NetworkUpgradeActivations,
     PrivacyShape, SerializedBytesDigest, TransactionBlobArtifact, TransactionComponentCounts,
     TransactionId, TransactionIntrinsicValueBalances, TransactionLocation, TransactionPublicFacts,
@@ -2208,7 +2208,7 @@ fn canonical_build_block_inner(
     let height = facts.block_header.height;
     let block_hash = facts.block_header.block_hash;
     let parent_hash = facts.block_header.parent_hash;
-    let compact_block = CompactBlockArtifact::empty(
+    let compact_block = CompactBlock::empty(
         BlockId::new(height, block_hash),
         parent_hash,
         u32::try_from(facts.block_header.block_time).unwrap_or(u32::MAX),

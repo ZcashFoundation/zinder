@@ -3615,9 +3615,9 @@ mod tests {
         reorg_window: u32,
     ) -> Result<zinder_store::RocksDbCanonicalStore, Box<dyn Error>> {
         use zinder_core::{
-            ChainTipMetadata, CommitmentTreeCheckpoint, CommitmentTreeFrontiers,
-            CompactBlockArtifact, CompactChainMetadata, ConsensusBranchId,
-            NetworkUpgradeActivation, NetworkUpgradeActivations, UnixTimestampMillis,
+            ChainTipMetadata, CommitmentTreeCheckpoint, CommitmentTreeFrontiers, CompactBlock,
+            CompactChainMetadata, ConsensusBranchId, NetworkUpgradeActivation,
+            NetworkUpgradeActivations, UnixTimestampMillis,
         };
         use zinder_store::{
             CanonicalBaselinePublication, CanonicalBuildBlock, CanonicalReorgPolicy,
@@ -3674,7 +3674,7 @@ mod tests {
             let block_hash = facts.block_header.block_hash;
             let parent_hash = facts.block_header.parent_hash;
             let is_tip = index + 1 == total;
-            let compact_block = CompactBlockArtifact::empty(
+            let compact_block = CompactBlock::empty(
                 BlockId::new(height, block_hash),
                 parent_hash,
                 u32::try_from(facts.block_header.block_time).unwrap_or(u32::MAX),

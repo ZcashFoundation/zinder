@@ -15,7 +15,7 @@ use sha2::{Digest as _, Sha256};
 use tempfile::{NamedTempFile, TempDir};
 use zinder_core::{
     AuthDigest, BlockHash, BlockHeaderArtifact, BlockHeight, BlockHeightRange, BlockId,
-    CanonicalBlockFacts, CanonicalTransactionFacts, CompactBlockArtifact, CompactChainMetadata,
+    CanonicalBlockFacts, CanonicalTransactionFacts, CompactBlock, CompactChainMetadata,
     CompactSaplingOutput, CompactSaplingSpend, CompactShieldedAction, CompactTransaction,
     CompactTransactionData, CompactTransparentInput, CompactTransparentOutput, ConsensusBranchId,
     LockTime, Network, PrivacyShape, SerializedBytesDigest, TransactionComponentCounts,
@@ -732,7 +732,7 @@ fn sealer_rejects_gaps_wrong_parents_and_missing_raw_bodies() -> TestResult {
     let mut wrong_parent = build_block_fixture(2);
     let wrong_hash = BlockHash::from_bytes([0xfe; 32]);
     let parts = wrong_parent.compact_block.into_parts();
-    wrong_parent.compact_block = CompactBlockArtifact::new(
+    wrong_parent.compact_block = CompactBlock::new(
         parts.block_id,
         wrong_hash,
         parts.time,
@@ -827,7 +827,7 @@ fn sealer_rejects_compact_tx_alignment_even_without_supplement() -> TestResult {
     let parts = bad_idx_input.compact_block.into_parts();
     let mut shifted_txs = parts.transactions;
     shifted_txs[1].index = 99;
-    bad_idx_input.compact_block = CompactBlockArtifact::new(
+    bad_idx_input.compact_block = CompactBlock::new(
         parts.block_id,
         parts.previous_block_hash,
         parts.time,
@@ -1120,7 +1120,7 @@ fn assert_mixed_stride_fork_rejection(
     let fork_hash4 = BlockHash::from_bytes([0xef; 32]);
     let mut fork_b4 = build_block_input(4, true);
     let parts4 = fork_b4.compact_block.into_parts();
-    fork_b4.compact_block = CompactBlockArtifact::new(
+    fork_b4.compact_block = CompactBlock::new(
         BlockId::new(BlockHeight::new(4), fork_hash4),
         parts4.previous_block_hash,
         parts4.time,
@@ -1132,7 +1132,7 @@ fn assert_mixed_stride_fork_rejection(
 
     let mut fork_b5 = build_block_input(5, true);
     let parts5 = fork_b5.compact_block.into_parts();
-    fork_b5.compact_block = CompactBlockArtifact::new(
+    fork_b5.compact_block = CompactBlock::new(
         parts5.block_id,
         fork_hash4,
         parts5.time,
@@ -1164,7 +1164,7 @@ fn assert_cross_module_fork_rejection(
     let alt_prev = BlockHash::from_bytes([0xaa; 32]);
     let mut alt_b5 = build_block_input(5, true);
     let parts5 = alt_b5.compact_block.into_parts();
-    alt_b5.compact_block = CompactBlockArtifact::new(
+    alt_b5.compact_block = CompactBlock::new(
         parts5.block_id,
         alt_prev,
         parts5.time,
@@ -1226,7 +1226,7 @@ fn assert_raw_digest_cross_module_rejection(
     block5.canonical_facts.transactions[0].serialized_bytes_digest =
         SerializedBytesDigest::from_serialized_bytes(&new_raw_bytes[..10]);
     let parts5 = block5.compact_block.into_parts();
-    block5.compact_block = CompactBlockArtifact::new(
+    block5.compact_block = CompactBlock::new(
         parts5.block_id,
         parts5.previous_block_hash,
         parts5.time,
@@ -1729,7 +1729,7 @@ fn assert_cache_identity_rejections(
 }
 
 struct SyntheticBlockFixture {
-    compact_block: CompactBlockArtifact,
+    compact_block: CompactBlock,
     canonical_facts: CanonicalBlockFacts,
     raw_block: LiveTailRawBlock,
     tx0_raw: Vec<u8>,
@@ -1813,11 +1813,8 @@ fn build_block_fixture(height: u32) -> SyntheticBlockFixture {
         ironwood_commitment_tree_size: 30 + height,
     };
     let block_id = BlockId::new(BlockHeight::new(height), block_hash);
-    let compact_block =
-        CompactBlockArtifact::new(block_id, prev_hash, block_time, compact_txs, metadata)
-            .unwrap_or_else(|_| {
-                CompactBlockArtifact::empty(block_id, prev_hash, block_time, metadata)
-            });
+    let compact_block = CompactBlock::new(block_id, prev_hash, block_time, compact_txs, metadata)
+        .unwrap_or_else(|_| CompactBlock::empty(block_id, prev_hash, block_time, metadata));
 
     let tx_facts = vec![
         build_tx_facts(tx0_id, &tx0_raw, height, true),
@@ -2079,7 +2076,7 @@ fn build_componentless_and_wide_fee_input(
             transparent_outputs: Vec::new(),
         },
     });
-    block_input.compact_block = CompactBlockArtifact::new(
+    block_input.compact_block = CompactBlock::new(
         parts.block_id,
         parts.previous_block_hash,
         parts.time,
@@ -2361,7 +2358,7 @@ fn encode_default_shielded_payload_validates_omitted_wide_fees_in_strict_mode() 
         ),
     ];
     for (height, tx_scan) in cases {
-        let block = CompactBlockArtifact::new(
+        let block = CompactBlock::new(
             BlockId::new(BlockHeight::new(height), BlockHash::from_bytes([0x41; 32])),
             BlockHash::from_bytes([0x40; 32]),
             1_700_000_000 + height,
@@ -2739,7 +2736,7 @@ fn live_tail_predicted_encoded_len_matches_actual_with_and_without_transparent_i
     let fixture_with_inputs = build_block_fixture(1);
     let mut parts_with_inputs = fixture_with_inputs.compact_block.into_parts();
     parts_with_inputs.transactions.truncate(1);
-    let compact_with_inputs = CompactBlockArtifact::new(
+    let compact_with_inputs = CompactBlock::new(
         parts_with_inputs.block_id,
         parts_with_inputs.previous_block_hash,
         parts_with_inputs.time,
@@ -2776,7 +2773,7 @@ fn live_tail_predicted_encoded_len_matches_actual_with_and_without_transparent_i
         .pop()
         .ok_or("missing second tx in fixture")?;
     tx_without_inputs.index = 0;
-    let compact_without_inputs = CompactBlockArtifact::new(
+    let compact_without_inputs = CompactBlock::new(
         parts_without_inputs.block_id,
         parts_without_inputs.previous_block_hash,
         parts_without_inputs.time,
@@ -2898,7 +2895,7 @@ fn build_padded_block_input(
     if let Some(first_out) = txs[0].data.transparent_outputs.first_mut() {
         first_out.script_pub_key = pattern;
     }
-    input.compact_block = CompactBlockArtifact::new(
+    input.compact_block = CompactBlock::new(
         parts.block_id,
         parts.previous_block_hash,
         parts.time,
@@ -3778,7 +3775,7 @@ fn seal_dense_scan_segment(
             .public_facts
             .counts
             .orchard_action_count = 128;
-        block.compact_block = CompactBlockArtifact::new(
+        block.compact_block = CompactBlock::new(
             parts.block_id,
             parts.previous_block_hash,
             parts.time,

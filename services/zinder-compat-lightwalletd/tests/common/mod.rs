@@ -135,7 +135,7 @@ macro_rules! delegate_wallet_query_api {
                 &self,
                 height: zinder_core::BlockHeight,
                 at_epoch_id: Option<zinder_core::ChainEpochId>,
-            ) -> Result<zinder_query::CompactBlock, zinder_query::QueryError> {
+            ) -> Result<zinder_query::CompactBlockAtEpoch, zinder_query::QueryError> {
                 self.$field.compact_block_at(height, at_epoch_id).await
             }
 

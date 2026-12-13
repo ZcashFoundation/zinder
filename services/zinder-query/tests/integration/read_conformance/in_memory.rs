@@ -19,7 +19,7 @@ use zinder_core::{
     BlockBlobArtifact, BlockHash, BlockHeaderArtifact, BlockHeight, BlockHeightRange, BlockId,
     CanonicalBlockFactsSequenceDigest, CanonicalBlockFactsSequenceDigestVersion,
     CanonicalHistoryBounds, ChainEpoch, ChainEpochId, ChainTipMetadata, CommitmentTreeAccumulator,
-    CommitmentTreeCheckpoint, CommitmentTreeFrontiers, CompactBlockArtifact, Network,
+    CommitmentTreeCheckpoint, CommitmentTreeFrontiers, CompactBlock, Network,
     NetworkUpgradeActivations, NetworkUpgradeActivationsFingerprintVersion, ShieldedProtocol,
     SubtreeRootArtifact, SubtreeRootRange, TransactionBlobArtifact, TransactionId,
     TransactionLocation, UnixTimestampMillis,
@@ -75,7 +75,7 @@ struct Snapshot {
 #[derive(Clone)]
 struct StoredBlock {
     header: BlockHeaderArtifact,
-    compact_block: CompactBlockArtifact,
+    compact_block: CompactBlock,
     blob: BlockBlobArtifact,
 }
 
@@ -457,7 +457,7 @@ impl CanonicalReader for InMemoryCanonicalReader {
     async fn compact_block_by_hash(
         &self,
         block_hash: BlockHash,
-    ) -> Result<Option<CompactBlockArtifact>, StorageReadError> {
+    ) -> Result<Option<CompactBlock>, StorageReadError> {
         Ok(self
             .snapshot
             .block_by_hash(block_hash)
@@ -467,7 +467,7 @@ impl CanonicalReader for InMemoryCanonicalReader {
     async fn compact_block_at(
         &self,
         height: BlockHeight,
-    ) -> Result<Option<CompactBlockArtifact>, StorageReadError> {
+    ) -> Result<Option<CompactBlock>, StorageReadError> {
         Ok(self
             .snapshot
             .blocks
@@ -478,7 +478,7 @@ impl CanonicalReader for InMemoryCanonicalReader {
     async fn compact_blocks_in_range(
         &self,
         range: BlockHeightRange,
-    ) -> Result<Vec<CompactBlockArtifact>, StorageReadError> {
+    ) -> Result<Vec<CompactBlock>, StorageReadError> {
         (range.start.value()..=range.end.value())
             .map(|height| {
                 self.snapshot
@@ -498,7 +498,7 @@ impl CanonicalReader for InMemoryCanonicalReader {
         range: BlockHeightRange,
         order: HeightOrder,
         max_bytes: usize,
-    ) -> Result<Vec<CompactBlockArtifact>, StorageReadError> {
+    ) -> Result<Vec<CompactBlock>, StorageReadError> {
         let mut blocks = self.compact_blocks_in_range(range).await?;
         if matches!(order, HeightOrder::Descending) {
             blocks.reverse();
@@ -513,7 +513,7 @@ impl CanonicalReader for InMemoryCanonicalReader {
             kept_bytes = kept_bytes.saturating_add(block_bytes);
             kept.push(block);
         }
-        kept.sort_by_key(CompactBlockArtifact::height);
+        kept.sort_by_key(CompactBlock::height);
         Ok(kept)
     }
 
@@ -828,7 +828,7 @@ fn replay_tree<'block>(
     seed: &CommitmentTreeCheckpoint,
     height: BlockHeight,
     activations: &NetworkUpgradeActivations,
-    block_at: impl Fn(BlockHeight) -> Option<&'block CompactBlockArtifact>,
+    block_at: impl Fn(BlockHeight) -> Option<&'block CompactBlock>,
 ) -> Result<CommitmentTreeCheckpoint, Box<dyn StdError + Send + Sync>> {
     let mut accumulator = CommitmentTreeAccumulator::from_validated_frontiers(
         seed.block_id.height,

@@ -1,7 +1,7 @@
 use prost::Message as _;
 use zinder_core::{CompactSaplingOutput, CompactShieldedAction, CompactTransaction};
 use zinder_postgres::{PostgresCanonicalSnapshot, PreparedTreeState};
-use zinder_proto::compat::lightwalletd::CompactBlock;
+use zinder_proto::compat::lightwalletd::CompactBlock as LwdCompactBlock;
 use zinder_store::ServedTreeState;
 
 use super::*;
@@ -45,7 +45,7 @@ fn commitment_block(
             ephemeral_key: [0; 32],
             ciphertext: [0; 52],
         };
-        block.compact_block = CompactBlockArtifact::new(
+        block.compact_block = CompactBlock::new(
             block_id,
             parent,
             time,
@@ -172,7 +172,7 @@ async fn assert_replay_rejects_damaged_history(
             &[],
         )
         .await?;
-    let original = CompactBlock::decode(row.get::<_, &[u8]>(0))?;
+    let original = LwdCompactBlock::decode(row.get::<_, &[u8]>(0))?;
     assert_eq!(original.vtx[0].actions.len(), 1);
     assert_eq!(original.vtx[0].ironwood_actions.len(), 1);
     let mut without_orchard = original.clone();

@@ -9,7 +9,7 @@ use std::{
 use sha2::{Digest as _, Sha256};
 use tempfile::NamedTempFile;
 use zinder_core::{
-    BlockHash, BlockId, CanonicalBlockFacts, CompactBlockArtifact, wire::encode_internal_block_hash,
+    BlockHash, BlockId, CanonicalBlockFacts, CompactBlock, wire::encode_internal_block_hash,
 };
 use zstd::bulk::Compressor;
 
@@ -177,7 +177,7 @@ impl SettledSupplementSegmentWriter {
     /// with `block`, linkage fails, payload size exceeds `16 MiB`, or writing fails.
     pub fn push(
         &mut self,
-        block: &CompactBlockArtifact,
+        block: &CompactBlock,
         canonical_facts: Option<&CanonicalBlockFacts>,
     ) -> Result<(), SettledSupplementSegmentError> {
         let canonical_metadata = match canonical_facts {
@@ -512,7 +512,7 @@ fn writer_poisoned() -> SettledSupplementSegmentError {
 }
 
 fn check_canonical_facts_header(
-    block: &CompactBlockArtifact,
+    block: &CompactBlock,
     facts: &CanonicalBlockFacts,
 ) -> Result<(), SettledSupplementSegmentError> {
     if facts.block_header.height != block.height()
@@ -521,7 +521,7 @@ fn check_canonical_facts_header(
         || facts.block_header.block_time != i64::from(block.time())
     {
         return Err(SettledSupplementSegmentError::ChainLinkage(format!(
-            "canonical block facts header for height {} disagrees with CompactBlockArtifact",
+            "canonical block facts header for height {} disagrees with CompactBlock",
             block.height().value()
         )));
     }

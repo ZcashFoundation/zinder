@@ -34,7 +34,7 @@ use zinder_wallet_projection::{
 
 use crate::{
     AdmittedIngestControl, ArtifactKey, BlockHeaderAtEpoch, BlockIdAtEpoch,
-    COMPACT_BLOCK_STREAM_SUB_READ_BYTES, ChainEpochHold, ChainEvents, CompactBlock,
+    COMPACT_BLOCK_STREAM_SUB_READ_BYTES, ChainEpochHold, ChainEvents, CompactBlockAtEpoch,
     CompactBlockRange, CompactBlockStream, DEFAULT_MAX_COMPACT_BLOCK_RANGE,
     DEFAULT_MAX_FULL_BLOCK_RANGE, FULL_BLOCK_STREAM_CHANNEL_CAPACITY,
     FULL_BLOCK_STREAM_SUB_READ_BLOCKS, FullBlock, FullBlockStream, IndexedTransaction,
@@ -1428,7 +1428,7 @@ where
         &self,
         height: BlockHeight,
         at_epoch_id: Option<ChainEpochId>,
-    ) -> Result<CompactBlock, QueryError> {
+    ) -> Result<CompactBlockAtEpoch, QueryError> {
         serving_read::run(
             "compact_block_at",
             self.pin(at_epoch_id),
@@ -1440,7 +1440,7 @@ where
                     .await
                     .map_err(QueryError::canonical_read)?
                     .ok_or_else(|| artifact_unavailable(ArtifactFamily::CompactBlock, height))?;
-                Ok(CompactBlock {
+                Ok(CompactBlockAtEpoch {
                     chain_epoch,
                     compact_block,
                 })
@@ -3648,7 +3648,7 @@ mod compact_block_stream_tests {
         adapter: WalletQueryGrpcAdapter<NativeQuery>,
         pair: Arc<WalletServingReadPair>,
         reader: Arc<crate::observed_canonical_reader::ObservedCanonicalReader>,
-        blocks: Vec<zinder_core::CompactBlockArtifact>,
+        blocks: Vec<zinder_core::CompactBlock>,
         _store: WalletServingStoreFixture,
         _ingest: IngestControlFixture,
     }
@@ -3671,7 +3671,7 @@ mod compact_block_stream_tests {
                         action.nullifier[0] = nullifier_tag;
                     }
                 }
-                chain = chain.with_compact_block_artifact(zinder_core::CompactBlockArtifact::new(
+                chain = chain.with_compact_block_artifact(zinder_core::CompactBlock::new(
                     block.block_id,
                     block.previous_block_hash,
                     block.time,
@@ -3724,7 +3724,7 @@ mod compact_block_stream_tests {
             start.abs_diff(end) as usize + 1 + usize::from(start.max(end) > settled_tip)
         }
 
-        fn expected_blocks(&self, start: u32, end: u32) -> Vec<&zinder_core::CompactBlockArtifact> {
+        fn expected_blocks(&self, start: u32, end: u32) -> Vec<&zinder_core::CompactBlock> {
             let mut blocks: Vec<_> = self
                 .blocks
                 .iter()
@@ -3813,7 +3813,7 @@ mod compact_block_stream_tests {
 
     fn assert_orchard_projection(
         block: wallet::CompactBlockNullifiers,
-        expected: &zinder_core::CompactBlockArtifact,
+        expected: &zinder_core::CompactBlock,
     ) -> Result<(), Box<dyn Error>> {
         let block = zinder_proto::wire::compact_block_nullifiers_from_message(block)?;
         assert_eq!(block.height, expected.height());

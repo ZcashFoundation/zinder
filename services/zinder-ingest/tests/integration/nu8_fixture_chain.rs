@@ -7,7 +7,7 @@ use std::{collections::BTreeMap, error::Error, path::Path, sync::Arc};
 use tempfile::tempdir;
 use tokio_util::sync::CancellationToken;
 use zinder_core::{
-    BlockHeight, BlockId, CanonicalBlockFacts, CanonicalTransactionFacts, CompactBlockArtifact,
+    BlockHeight, BlockId, CanonicalBlockFacts, CanonicalTransactionFacts, CompactBlock,
     ConsensusBranchId, Network, NetworkUpgradeActivation, NetworkUpgradeActivations,
     TransactionVersion, TransparentInputFact, TransparentLock, TransparentOutPoint,
     wire::encode_rpc_transaction_id_hex,
@@ -106,10 +106,7 @@ fn stored_facts(store: &RocksDbCanonicalStore) -> TestResult<BTreeMap<u32, Canon
     Ok(stored)
 }
 
-fn served_compact_block(
-    store: &RocksDbCanonicalStore,
-    height: u32,
-) -> TestResult<CompactBlockArtifact> {
+fn served_compact_block(store: &RocksDbCanonicalStore, height: u32) -> TestResult<CompactBlock> {
     Ok(store
         .compact_block_at(BlockHeight::new(height))?
         .ok_or_else(|| format!("no compact block is served at height {height}"))?)
@@ -246,7 +243,7 @@ fn node_post_quantum_inputs(
 /// A transaction whose transparent parts are all post-quantum has nothing a
 /// compact transaction carries, so it is not served.
 fn assert_served_outputs_are_scripts(
-    served: &CompactBlockArtifact,
+    served: &CompactBlock,
     stored_transaction: &CanonicalTransactionFacts,
     oracle: &Nu8TransactionOracle,
 ) {

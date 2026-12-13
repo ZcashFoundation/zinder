@@ -9429,7 +9429,7 @@ mod tests {
                 CanonicalBlockReplayFormatVersion::CURRENT,
                 CanonicalBlockFactsDigestVersion::CURRENT,
             )?,
-            compact_block: zinder_core::CompactBlockArtifact::empty(
+            compact_block: zinder_core::CompactBlock::empty(
                 BlockId::new(height, block_hash),
                 parent_hash,
                 height.value(),

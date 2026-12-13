@@ -10,13 +10,13 @@ use zinder_core::wire::{
 };
 use zinder_core::{
     ArtifactSchemaVersion, AuthDigest, BlockHash, BlockHeight, BlockId, ChainEpoch, ChainEpochId,
-    ChainEpochPin, ChainTipMetadata, CompactBlockArtifact, CompactBlockNullifiers,
-    CompactChainMetadata, CompactPool, CompactSaplingOutput, CompactSaplingSpend,
-    CompactShieldedAction, CompactTransaction, CompactTransactionData,
-    CompactTransactionNullifiers, CompactTransparentInput, CompactTransparentOutput, MempoolEntry,
-    MempoolObservation, MempoolTransactionData, PostQuantumOutput, PostQuantumTransparentFacts,
-    RawTransactionBytes, StandardFee, TransactionId, TransparentInputKind, TransparentLock,
-    TransparentLockHash, TransparentMempoolOutput, TransparentMempoolSpend, TransparentOutPoint,
+    ChainEpochPin, ChainTipMetadata, CompactBlock, CompactBlockNullifiers, CompactChainMetadata,
+    CompactPool, CompactSaplingOutput, CompactSaplingSpend, CompactShieldedAction,
+    CompactTransaction, CompactTransactionData, CompactTransactionNullifiers,
+    CompactTransparentInput, CompactTransparentOutput, MempoolEntry, MempoolObservation,
+    MempoolTransactionData, PostQuantumOutput, PostQuantumTransparentFacts, RawTransactionBytes,
+    StandardFee, TransactionId, TransparentInputKind, TransparentLock, TransparentLockHash,
+    TransparentMempoolOutput, TransparentMempoolSpend, TransparentOutPoint,
     TransparentOutpointSpendStatus, TransparentUnspentOutput, UnixTimestampMillis,
 };
 
@@ -110,7 +110,7 @@ impl WalletWireDecodeError {
 
 /// Encodes one structured compact block.
 #[must_use]
-pub fn compact_block_message(block: &CompactBlockArtifact) -> wallet::CompactBlock {
+pub fn compact_block_message(block: &CompactBlock) -> wallet::CompactBlock {
     compact_block_message_for_pools(block, &[])
 }
 
@@ -119,7 +119,7 @@ pub fn compact_block_message(block: &CompactBlockArtifact) -> wallet::CompactBlo
 /// The block identity and commitment-tree sizes describe the full block.
 #[must_use]
 pub fn compact_block_message_for_pools(
-    block: &CompactBlockArtifact,
+    block: &CompactBlock,
     pools: &[CompactPool],
 ) -> wallet::CompactBlock {
     wallet::CompactBlock {
@@ -161,14 +161,14 @@ pub fn compact_block_message_for_pools(
 
 /// Encodes one compact block as its public wire value.
 #[must_use]
-pub fn encode_compact_block(block: &CompactBlockArtifact) -> Vec<u8> {
+pub fn encode_compact_block(block: &CompactBlock) -> Vec<u8> {
     compact_block_message(block).encode_to_vec()
 }
 
 /// Decodes and validates one structured compact block.
 pub fn compact_block_from_message(
     message: wallet::CompactBlock,
-) -> Result<CompactBlockArtifact, WalletWireDecodeError> {
+) -> Result<CompactBlock, WalletWireDecodeError> {
     let metadata = message
         .chain_metadata
         .ok_or(WalletWireDecodeError::MissingField {
@@ -196,7 +196,7 @@ pub fn compact_block_from_message(
         BlockHeight::new(message.height),
         decode_block_hash("compact_block.block_hash", &message.block_hash)?,
     );
-    CompactBlockArtifact::new(
+    CompactBlock::new(
         block_id,
         decode_block_hash(
             "compact_block.previous_block_hash",
@@ -214,7 +214,7 @@ pub fn compact_block_from_message(
 }
 
 /// Decodes one encoded structured compact block.
-pub fn decode_compact_block(encoded: &[u8]) -> Result<CompactBlockArtifact, WalletWireDecodeError> {
+pub fn decode_compact_block(encoded: &[u8]) -> Result<CompactBlock, WalletWireDecodeError> {
     compact_block_from_message(wallet::CompactBlock::decode(encoded).map_err(|_| {
         WalletWireDecodeError::MalformedMessage {
             field: "compact_block",

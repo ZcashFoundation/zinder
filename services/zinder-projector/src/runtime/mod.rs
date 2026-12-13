@@ -2381,9 +2381,9 @@ mod tests {
         CanonicalBlockFacts, CanonicalBlockFactsDigestVersion,
         CanonicalBlockFactsSequenceDigestVersion, CanonicalBlockReplayFormatVersion,
         CanonicalTransactionFacts, ChainEpochId, ChainTipMetadata, CommitmentTreeCheckpoint,
-        CommitmentTreeFrontier, CommitmentTreeFrontiers, CompactBlockArtifact,
-        CompactChainMetadata, LockTime, Network, PrivacyShape, SerializedBytesDigest,
-        ShieldedProtocol, TransactionBlobArtifact, TransactionComponentCounts, TransactionId,
+        CommitmentTreeFrontier, CommitmentTreeFrontiers, CompactBlock, CompactChainMetadata,
+        LockTime, Network, PrivacyShape, SerializedBytesDigest, ShieldedProtocol,
+        TransactionBlobArtifact, TransactionComponentCounts, TransactionId,
         TransactionIntrinsicValueBalances, TransactionLocation, TransactionPublicFacts,
         TransactionVersion, UnixTimestampMillis, UnsupportedSection, encode_canonical_block_replay,
     };
@@ -3462,7 +3462,7 @@ mod tests {
         Ok(CanonicalBuildBlock {
             facts,
             replay_envelope,
-            compact_block: CompactBlockArtifact::empty(
+            compact_block: CompactBlock::empty(
                 BlockId::new(height, block_hash),
                 parent_hash,
                 height.value(),

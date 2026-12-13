@@ -17,14 +17,14 @@ use tonic_web::GrpcWebLayer;
 use tower::{ServiceBuilder, ServiceExt as _};
 use zinder_compat_lightwalletd::LightwalletdGrpcAdapter;
 use zinder_core::{
-    BlockHeight, BlockId, CompactBlockArtifact, CompactChainMetadata, CompactSaplingOutput,
+    BlockHeight, BlockId, CompactBlock, CompactChainMetadata, CompactSaplingOutput,
     CompactSaplingSpend, CompactShieldedAction, CompactTransaction, CompactTransactionData,
     CompactTransparentInput, CompactTransparentOutput, Network, TransactionId,
     wire::encode_height_key_ascending,
 };
 use zinder_proto::compat::lightwalletd::{
-    self, CompactBlock, PoolType, compact_tx_streamer_client::CompactTxStreamerClient,
-    compact_tx_streamer_server::SERVICE_NAME,
+    self, CompactBlock as LwdCompactBlock, PoolType,
+    compact_tx_streamer_client::CompactTxStreamerClient, compact_tx_streamer_server::SERVICE_NAME,
 };
 use zinder_query::{
     RocksDbCanonicalReader, RocksDbWalletReader, WalletServingPairSlot, WalletServingQuery,
@@ -125,7 +125,7 @@ fn attach_boundary_block(
             u32::try_from(tx.data.orchard_actions.len())?;
         chain = chain.with_transaction_rows(rows);
     }
-    let compact = CompactBlockArtifact::new(
+    let compact = CompactBlock::new(
         BlockId::new(blk.height, blk.hash),
         blk.parent_hash,
         blk.block_time_seconds,
@@ -227,9 +227,9 @@ fn assert_decoded_chain(encoded: &[Vec<u8>], first: u64, last: u64) -> Result<()
     };
     ensure!(encoded.len() == expected_heights.len());
     let descending = first > last;
-    let mut prior: Option<CompactBlock> = None;
+    let mut prior: Option<LwdCompactBlock> = None;
     for (bytes, expected_height) in encoded.iter().zip(expected_heights) {
-        let block = CompactBlock::decode(bytes.as_slice())?;
+        let block = LwdCompactBlock::decode(bytes.as_slice())?;
         assert_eq!(block.height, expected_height);
         if let Some(prev) = prior {
             if descending {

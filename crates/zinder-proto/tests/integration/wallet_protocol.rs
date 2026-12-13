@@ -154,9 +154,7 @@ fn compact_block_round_trips_through_prost() -> eyre::Result<()> {
 
 #[test]
 fn mixed_pool_projection_keeps_consensus_indexes_and_full_tree_sizes() -> eyre::Result<()> {
-    use zinder_core::{
-        CompactBlockArtifact, CompactChainMetadata, CompactPool, CompactTransaction,
-    };
+    use zinder_core::{CompactBlock, CompactChainMetadata, CompactPool, CompactTransaction};
     use zinder_proto::wire::{
         compact_block_from_message, compact_block_message, compact_block_message_for_pools,
     };
@@ -193,7 +191,7 @@ fn mixed_pool_projection_keeps_consensus_indexes_and_full_tree_sizes() -> eyre::
         orchard_commitment_tree_size: 13,
         ironwood_commitment_tree_size: 21,
     };
-    let block = CompactBlockArtifact::new(
+    let block = CompactBlock::new(
         BlockId::new(BlockHeight::new(42), BlockHash::from_bytes([6; 32])),
         BlockHash::from_bytes([7; 32]),
         123,

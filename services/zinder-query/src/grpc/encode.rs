@@ -10,14 +10,14 @@ use zinder_source::{
 };
 
 use crate::{
-    BlockHeaderAtEpoch, BlockIdAtEpoch, ChainEvents, CompactBlock, FullBlock,
+    BlockHeaderAtEpoch, BlockIdAtEpoch, ChainEvents, CompactBlockAtEpoch, FullBlock,
     NativeWalletEndpointCapabilities, QueryError, SettledTipBlock, SubtreeRoots, TransactionStatus,
     TransparentOutpointSpendStatuses, TreeState, UpstreamNodeCapabilities, VisibleTipBlock,
 };
 use zinder_core::{
     BlockBlobArtifact, BlockHeight, BroadcastAccepted, BroadcastDuplicate,
     BroadcastInvalidEncoding, BroadcastQueued, BroadcastRejected, BroadcastRejectionReason,
-    BroadcastUnknown, ChainEpoch, CompactBlockArtifact, MinedTransactionChainContext, Network,
+    BroadcastUnknown, ChainEpoch, CompactBlock, MinedTransactionChainContext, Network,
     NetworkUpgradeActivations, ShieldedProtocol, SubtreeRootArtifact, TransactionBroadcastOutcome,
     TransactionLocation, TransparentAddressTxIndexArtifact, TransparentLock, TransparentLockHash,
     TransparentOutPoint, TransparentUnspentOutput, TxStatus,
@@ -285,7 +285,7 @@ pub fn compact_blocks_in_range_header(
 /// Builds one `CompactBlocksInRange` item chunk.
 #[must_use]
 pub fn compact_blocks_in_range_item(
-    compact_block: &CompactBlockArtifact,
+    compact_block: &CompactBlock,
 ) -> wallet::CompactBlocksInRangeChunk {
     wallet::CompactBlocksInRangeChunk {
         body: Some(wallet::compact_blocks_in_range_chunk::Body::Item(
@@ -376,7 +376,7 @@ pub(super) fn build_block_header_response(
 }
 
 pub(super) fn build_compact_block_response(
-    compact_block: &CompactBlock,
+    compact_block: &CompactBlockAtEpoch,
 ) -> wallet::CompactBlockResponse {
     wallet::CompactBlockResponse {
         chain_view: Some(build_chain_view_message(compact_block.chain_epoch)),
@@ -632,7 +632,7 @@ fn build_block_id_message(
     }
 }
 
-fn build_compact_block_message(compact_block: &CompactBlockArtifact) -> wallet::CompactBlock {
+fn build_compact_block_message(compact_block: &CompactBlock) -> wallet::CompactBlock {
     compact_block_message(compact_block)
 }
 

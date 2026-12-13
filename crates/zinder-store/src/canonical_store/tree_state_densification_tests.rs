@@ -8,7 +8,7 @@
 
 use tempfile::TempDir;
 use zinder_core::{
-    BlockHash, BlockHeight, CommitmentTreeCheckpoint, CompactBlockArtifact, Network,
+    BlockHash, BlockHeight, CommitmentTreeCheckpoint, CompactBlock, Network,
     NetworkUpgradeActivations,
 };
 
@@ -851,7 +851,7 @@ fn break_parent_link(store: &RocksDbCanonicalStore, height: BlockHeight) -> Test
     let original = store
         .compact_block_at(height)?
         .ok_or("compact block is absent")?;
-    let damaged = CompactBlockArtifact::new(
+    let damaged = CompactBlock::new(
         zinder_core::BlockId::new(height, original.block_hash()),
         BlockHash::from_bytes([0xee; 32]),
         original.time(),

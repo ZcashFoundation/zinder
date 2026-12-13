@@ -32,7 +32,7 @@ use zinder_core::{
     BlockId, CanonicalBlockFacts, CanonicalBlockFactsDigestVersion,
     CanonicalBlockReplayFormatVersion, CanonicalTransactionFacts, ChainEpoch, ChainTipMetadata,
     CommitmentTreeAccumulator, CommitmentTreeCheckpoint, CommitmentTreeFrontier,
-    CommitmentTreeFrontiers, CompactBlockArtifact, CompactChainMetadata, CompactSaplingOutput,
+    CommitmentTreeFrontiers, CompactBlock, CompactChainMetadata, CompactSaplingOutput,
     CompactShieldedAction, CompactTransaction, CompactTransactionData, LockTime, Network,
     NetworkUpgradeActivations, PrivacyShape, SerializedBytesDigest, ShieldedProtocol,
     TransactionBlobArtifact, TransactionComponentCounts, TransactionFactsArtifact, TransactionId,
@@ -831,7 +831,7 @@ fn assemble_block(
     let block_id = BlockId::new(height, block_hash);
     let block_time_u32 = u32::try_from(blueprint.block_time)?;
     let committed = accumulate_commitments(&blueprint, activations, accumulator)?;
-    let compact_block = CompactBlockArtifact::new(
+    let compact_block = CompactBlock::new(
         block_id,
         parent_hash,
         block_time_u32,

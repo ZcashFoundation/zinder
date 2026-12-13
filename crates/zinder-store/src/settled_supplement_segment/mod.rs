@@ -1,7 +1,7 @@
 //! Store-owned settled supplement history segment adapter (`ZSTSUP01`).
 //!
 //! Portable codecs, chunk/row index verification, wire splicing, and
-//! [`CompactBlockArtifact`](zinder_core::CompactBlockArtifact) reconstruction
+//! [`CompactBlock`](zinder_core::CompactBlock) reconstruction
 //! live in [`zinder_segments::supplement`]; this module binds local regular
 //! files, Linux `fs-verity` measurements, scan drop-behind advice, thread-local
 //! Zstd decompression/chunk caching, and [`PositionalByteSource`] streaming I/O.
@@ -57,7 +57,7 @@ pub(crate) fn reconstruct_canonical_block_facts(
 pub(crate) fn reconstruct_compact_block_artifact(
     shielded_payload: &[u8],
     supplement: &BlockSupplementRecord,
-) -> Result<zinder_core::CompactBlockArtifact, SettledSupplementSegmentError> {
+) -> Result<zinder_core::CompactBlock, SettledSupplementSegmentError> {
     zinder_segments::supplement::reconstruct_compact_block_artifact(shielded_payload, supplement)
         .map_err(Into::into)
 }

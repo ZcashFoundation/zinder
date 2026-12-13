@@ -1,4 +1,4 @@
-//! Byte-level wire splice and lossless [`CompactBlockArtifact`] reconstruction.
+//! Byte-level wire splice and lossless [`CompactBlock`] reconstruction.
 
 use std::ops::Range;
 
@@ -8,7 +8,7 @@ use prost::{
     encoding::{WireType, decode_key, decode_varint, encode_key, encode_varint},
 };
 use zinder_core::{
-    BlockHeight, BlockId, CompactBlockArtifact, CompactChainMetadata, CompactSaplingOutput,
+    BlockHeight, BlockId, CompactBlock, CompactChainMetadata, CompactSaplingOutput,
     CompactSaplingSpend, CompactShieldedAction, CompactTransaction, CompactTransactionData,
     wire::{
         decode_internal_block_hash, decode_internal_transaction_id, encode_internal_transaction_id,
@@ -319,7 +319,7 @@ pub fn splice_chunk_rows_ordered<P: AsRef<[u8]>>(
 /// its `ZSTSUP01` Tag-1 transparent supplement into one gRPC-framed [`EncodedBlock`].
 ///
 /// The emitted `vtx` entries are strictly ordered by ascending `CompactTx.index`
-/// and are byte-identical to `prost` encoding of [`CompactBlockArtifact`].
+/// and are byte-identical to `prost` encoding of [`CompactBlock`].
 ///
 /// # Errors
 ///
@@ -960,7 +960,7 @@ fn validate_transparent_supplement_wire_fees(
     Ok(())
 }
 
-/// Losslessly reconstructs a [`CompactBlockArtifact`] from a `ZSHRNG02` `Slab 0`
+/// Losslessly reconstructs a [`CompactBlock`] from a `ZSHRNG02` `Slab 0`
 /// `CompactBlock` protobuf payload and its decoded `ZSTSUP01` [`BlockSupplementRecord`].
 ///
 /// # Errors
@@ -970,7 +970,7 @@ fn validate_transparent_supplement_wire_fees(
 pub fn reconstruct_compact_block_artifact(
     shielded_payload: &[u8],
     supplement: &BlockSupplementRecord,
-) -> Result<CompactBlockArtifact, SettledSupplementSegmentError> {
+) -> Result<CompactBlock, SettledSupplementSegmentError> {
     validate_shielded_block_wire(shielded_payload)?;
     let proto_block = lightwalletd::CompactBlock::decode(shielded_payload).map_err(|err| {
         SettledSupplementSegmentError::PayloadIntegrity(format!(
@@ -980,7 +980,7 @@ pub fn reconstruct_compact_block_artifact(
     reconstruct_compact_block_from_proto(&proto_block, supplement)
 }
 
-/// Losslessly reconstructs a [`CompactBlockArtifact`] from an already-validated and
+/// Losslessly reconstructs a [`CompactBlock`] from an already-validated and
 /// decoded `CompactBlock` protobuf message paired with its [`BlockSupplementRecord`].
 ///
 /// # Errors
@@ -990,7 +990,7 @@ pub fn reconstruct_compact_block_artifact(
 pub fn reconstruct_compact_block_from_proto(
     proto_block: &lightwalletd::CompactBlock,
     supplement: &BlockSupplementRecord,
-) -> Result<CompactBlockArtifact, SettledSupplementSegmentError> {
+) -> Result<CompactBlock, SettledSupplementSegmentError> {
     validate_transparent_supplement_order(&supplement.transparent_transactions)?;
     validate_canonical_order(supplement.canonical_metadata.as_ref())?;
     let height = u32::try_from(proto_block.height).map_err(|_| {
@@ -1014,7 +1014,7 @@ pub fn reconstruct_compact_block_from_proto(
         &supplement.transparent_transactions,
         supplement.canonical_metadata.as_ref(),
     )?;
-    CompactBlockArtifact::new(
+    CompactBlock::new(
         BlockId::new(BlockHeight::new(height), block_hash),
         prev_hash,
         proto_block.time,
@@ -1027,7 +1027,7 @@ pub fn reconstruct_compact_block_from_proto(
     )
     .map_err(|err| {
         SettledSupplementSegmentError::PayloadIntegrity(format!(
-            "reconstructed CompactBlockArtifact transaction order invalid: {err}"
+            "reconstructed CompactBlock transaction order invalid: {err}"
         ))
     })
 }

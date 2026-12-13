@@ -13,7 +13,7 @@ use zinder_client::{
     RemoteChainIndex, RemoteOpenOptions, StandardFee, TransactionId, TransparentLockHash,
     TransparentOutPoint, TransparentUnspentOutput,
 };
-use zinder_core::{CompactBlockArtifact, CompactTransparentOutput};
+use zinder_core::{CompactBlock, CompactTransparentOutput};
 use zinder_query::{
     AdmittedIngestControl, OrderedBroadcaster, RocksDbCanonicalReader, RocksDbWalletReader,
     WalletEndpointMetadata, WalletQueryGrpcAdapter, WalletServingPairSlot, WalletServingQuery,
@@ -180,9 +180,9 @@ fn assert_orchard_nullifiers(blocks: &[CompactBlockNullifiers], chain: &ChainFix
     );
 }
 
-fn assert_selected_pool(blocks: &[CompactBlockArtifact], pool: CompactPool) {
+fn assert_selected_pool(blocks: &[CompactBlock], pool: CompactPool) {
     let mut observed = 0;
-    for transaction in blocks.iter().flat_map(CompactBlockArtifact::transactions) {
+    for transaction in blocks.iter().flat_map(CompactBlock::transactions) {
         let present = [
             (
                 CompactPool::Sapling,
@@ -245,7 +245,7 @@ fn with_transparent_scan_output(chain: ChainFixture) -> Result<ChainFixture> {
     );
     Ok(chain
         .with_address_output_index(output)
-        .with_compact_block_artifact(CompactBlockArtifact::new(
+        .with_compact_block_artifact(CompactBlock::new(
             BlockId::new(block.height(), block.block_hash()),
             block.previous_block_hash(),
             block.time(),

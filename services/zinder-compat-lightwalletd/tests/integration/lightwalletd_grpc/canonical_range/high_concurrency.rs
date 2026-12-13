@@ -9,7 +9,7 @@ use tonic::{
 };
 use zinder_compat_lightwalletd::{CanonicalReaderSlot, LightwalletdGrpcAdapter};
 use zinder_core::{
-    BlockHeight, BlockId, CompactBlockArtifact, CompactChainMetadata, CompactSaplingSpend,
+    BlockHeight, BlockId, CompactBlock, CompactChainMetadata, CompactSaplingSpend,
     CompactTransaction, CompactTransactionData, TransactionId,
 };
 use zinder_proto::compat::lightwalletd::compact_tx_streamer_client::CompactTxStreamerClient;
@@ -50,7 +50,7 @@ fn build_chain_with_spends(total: u32, spends_at: fn(u32) -> usize) -> Result<Ch
         let mut rows =
             FixtureTransactionRows::from_raw_transaction(txid, height, block.hash, 0, [seed]);
         rows.facts.public_facts.counts.sapling_spend_count = u32::try_from(spends)?;
-        let compact = CompactBlockArtifact::new(
+        let compact = CompactBlock::new(
             BlockId::new(height, block.hash),
             block.parent_hash,
             block.block_time_seconds,

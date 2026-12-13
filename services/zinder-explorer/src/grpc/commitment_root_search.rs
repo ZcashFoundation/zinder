@@ -796,24 +796,21 @@ mod tests {
         async fn compact_block_by_hash(
             &self,
             block_hash: BlockHash,
-        ) -> Result<Option<zinder_core::CompactBlockArtifact>, zinder_query::StorageReadError>
-        {
+        ) -> Result<Option<zinder_core::CompactBlock>, zinder_query::StorageReadError> {
             self.inner.compact_block_by_hash(block_hash).await
         }
 
         async fn compact_block_at(
             &self,
             height: BlockHeight,
-        ) -> Result<Option<zinder_core::CompactBlockArtifact>, zinder_query::StorageReadError>
-        {
+        ) -> Result<Option<zinder_core::CompactBlock>, zinder_query::StorageReadError> {
             self.inner.compact_block_at(height).await
         }
 
         async fn compact_blocks_in_range(
             &self,
             height_range: zinder_core::BlockHeightRange,
-        ) -> Result<Vec<zinder_core::CompactBlockArtifact>, zinder_query::StorageReadError>
-        {
+        ) -> Result<Vec<zinder_core::CompactBlock>, zinder_query::StorageReadError> {
             self.inner.compact_blocks_in_range(height_range).await
         }
 
@@ -822,8 +819,7 @@ mod tests {
             height_range: zinder_core::BlockHeightRange,
             order: zinder_store::HeightOrder,
             max_bytes: usize,
-        ) -> Result<Vec<zinder_core::CompactBlockArtifact>, zinder_query::StorageReadError>
-        {
+        ) -> Result<Vec<zinder_core::CompactBlock>, zinder_query::StorageReadError> {
             self.inner
                 .compact_blocks_in_range_up_to(height_range, order, max_bytes)
                 .await

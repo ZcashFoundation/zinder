@@ -12,7 +12,7 @@ use zinder_core::{
     BlockBlobArtifact, BlockHash, BlockHeaderArtifact, BlockHeight, BlockHeightRange, BlockId,
     CanonicalBlockFacts, CanonicalBlockFactsDigestVersion, CanonicalBlockReplayFormatVersion,
     ChainTipMetadata, CommitmentTreeAccumulator, CommitmentTreeCheckpoint, CommitmentTreeFrontiers,
-    CompactBlockArtifact, CompactChainMetadata, CompactSaplingSpend, CompactTransaction,
+    CompactBlock, CompactChainMetadata, CompactSaplingSpend, CompactTransaction,
     CompactTransactionData, ConsensusBranchId, LockTime, MempoolEntry, MempoolEvictionReason,
     MempoolObservation, Network, NetworkUpgradeActivations, PrivacyShape, RawTransactionBytes,
     SerializedBytesDigest, ShieldedProtocol, StandardFee, TransactionBlobArtifact,
@@ -225,7 +225,7 @@ fn build_synthetic_block(
         CanonicalBlockFactsDigestVersion::CURRENT,
     )?;
     let block_time = height_val.saturating_add(1_700_000_000);
-    let compact_block = CompactBlockArtifact::empty(
+    let compact_block = CompactBlock::empty(
         BlockId::new(height, block_hash),
         parent_hash,
         block_time,
@@ -3672,7 +3672,7 @@ async fn build_prefetch_baseline(env: &PostgresTestEnv) -> Result<(Network, Vec<
     for block in &mut blocks {
         let compact = &block.compact_block;
         let txid = make_tx_id(compact.height().value(), 21);
-        block.compact_block = CompactBlockArtifact::new(
+        block.compact_block = CompactBlock::new(
             BlockId::new(compact.height(), compact.block_hash()),
             compact.previous_block_hash(),
             compact.time(),

@@ -30,7 +30,7 @@ use zinder_compat_lightwalletd::{
     LightwalletdResponseLimits,
 };
 use zinder_core::{
-    BlockBlobArtifact, BlockHeaderArtifact, BlockHeight, BlockHeightRange, CompactBlockArtifact,
+    BlockBlobArtifact, BlockHeaderArtifact, BlockHeight, BlockHeightRange, CompactBlock,
     ConsensusBranchId, Network, NetworkUpgradeActivation, NetworkUpgradeActivations,
     SubtreeRootArtifact, SubtreeRootRange, TransactionId, TransparentLockHash, TransparentOutPoint,
     TransparentOutpointSpendStatus, TransparentOutputFact, TransparentUnspentOutput,
@@ -2780,7 +2780,7 @@ impl CanonicalReader for InstrumentedCanonicalReader {
     async fn compact_block_by_hash(
         &self,
         block_hash: zinder_core::BlockHash,
-    ) -> Result<Option<CompactBlockArtifact>, StorageReadError> {
+    ) -> Result<Option<CompactBlock>, StorageReadError> {
         self.canonical_reader
             .compact_block_by_hash(block_hash)
             .await
@@ -2789,14 +2789,14 @@ impl CanonicalReader for InstrumentedCanonicalReader {
     async fn compact_block_at(
         &self,
         height: BlockHeight,
-    ) -> Result<Option<CompactBlockArtifact>, StorageReadError> {
+    ) -> Result<Option<CompactBlock>, StorageReadError> {
         self.canonical_reader.compact_block_at(height).await
     }
 
     async fn compact_blocks_in_range(
         &self,
         range: BlockHeightRange,
-    ) -> Result<Vec<CompactBlockArtifact>, StorageReadError> {
+    ) -> Result<Vec<CompactBlock>, StorageReadError> {
         self.canonical_reader.compact_blocks_in_range(range).await
     }
 
@@ -2805,7 +2805,7 @@ impl CanonicalReader for InstrumentedCanonicalReader {
         range: BlockHeightRange,
         order: zinder_store::HeightOrder,
         max_bytes: usize,
-    ) -> Result<Vec<CompactBlockArtifact>, StorageReadError> {
+    ) -> Result<Vec<CompactBlock>, StorageReadError> {
         self.canonical_reader
             .compact_blocks_in_range_up_to(range, order, max_bytes)
             .await
