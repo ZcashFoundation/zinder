@@ -2337,7 +2337,9 @@ const POSTGRES_AND_SEGMENT_STORE_DOCS: &[EnvVarDoc] = &[
         requirement: Requirement::Optional,
         sensitive: false,
         description: "Maximum pooled PostgreSQL connections per process. Must be greater than \
-                      zero. Defaults to 8.",
+                      zero. Defaults to 8. `zinder-ingest` also opens up to three connections \
+                      outside this pool: one each for mempool lease renewal, tree-state \
+                      verification, and standard-fee recovery.",
     },
     EnvVarDoc {
         name: "ZINDER_STORAGE__POSTGRES__CONNECT_TIMEOUT_MS",

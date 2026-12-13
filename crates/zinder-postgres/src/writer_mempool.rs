@@ -93,6 +93,8 @@ impl PostgresMempoolRemoval {
 #[derive(Clone, Debug)]
 pub struct PostgresMempoolWriter {
     pool: PostgresClientPool,
+    /// One connection, outside `pool`, that [`PostgresMempoolHeartbeat`] handles share.
+    heartbeat_pool: PostgresClientPool,
     network: Network,
     writer_identity: String,
     writer_term: u64,
@@ -175,6 +177,7 @@ impl PostgresMempoolWriter {
             .await?;
 
         Ok(Self {
+            heartbeat_pool: pool.isolated_write_pool(),
             pool,
             network,
             writer_identity,
@@ -410,12 +413,12 @@ impl PostgresMempoolWriter {
 
     /// Returns a handle that renews this writer's heartbeat and cannot write mempool rows.
     ///
-    /// The handle renews the lease while a write of this writer is in flight. It
-    /// holds a connection of its own, so it renews even when the write holds
-    /// every connection of the writer's pool.
+    /// The handle renews the lease while a write of this writer is in flight.
+    /// Every handle of a writer shares one connection outside the writer's pool,
+    /// so it renews even when the write holds every pooled connection.
     #[must_use]
     pub fn heartbeat(&self) -> PostgresMempoolHeartbeat {
-        self.heartbeat_on(self.pool.isolated_write_pool())
+        self.heartbeat_on(self.heartbeat_pool.clone())
     }
 
     /// Renews the mempool writer heartbeat TTL via DB `clock_timestamp()`.
