@@ -643,11 +643,16 @@ impl PostgresCanonicalSnapshot {
         zinder_store::StreamTokenAuthenticator::new(self.shared.cursor_auth_key)
     }
 
-    /// Reads an admitted historical [`ChainEpoch`] by `epoch_id` if still retained.
+    /// Reads a retained [`ChainEpoch`] by `epoch_id`, answering `None` for an
+    /// epoch above this snapshot's pinned epoch.
     pub async fn chain_epoch_at(
         &self,
         epoch_id: ChainEpochId,
     ) -> Result<Option<ChainEpoch>, PostgresStoreError> {
+        if epoch_id > self.chain_epoch.id {
+            self.validate_pin().await?;
+            return Ok(None);
+        }
         let schema = self.schema();
         let eid = u64_to_i64(epoch_id.value(), "epoch_id")?;
         let sql = format!(

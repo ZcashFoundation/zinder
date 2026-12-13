@@ -80,6 +80,7 @@ struct Snapshot {
     history_bounds: CanonicalHistoryBounds,
     fence: CanonicalEventFence,
     chain_epoch: ChainEpoch,
+    epochs: BTreeMap<ChainEpochId, ChainEpoch>,
     blocks: BTreeMap<u32, StoredBlock>,
     displaced: HashSet<BlockHash>,
     transactions: HashMap<TransactionId, StoredTransaction>,
@@ -173,6 +174,7 @@ impl ReaderHarness for InMemoryReaderHarness {
             history_bounds,
             fence: fence_at(1, block_id(chain, tip)?, visible_block_count),
             chain_epoch: epoch_at(1, chain.network(), &blocks, block_id(chain, settled)?)?,
+            epochs: BTreeMap::new(),
             blocks,
             displaced: HashSet::new(),
             transactions: HashMap::new(),
@@ -369,6 +371,7 @@ impl Snapshot {
     }
 
     fn record(&mut self, event: ChainEvent, newly_settled: Option<BlockHeightRange>) {
+        self.epochs.insert(self.chain_epoch.id, self.chain_epoch);
         self.events.push(RecordedEvent {
             event_sequence: self.fence.chain_event_sequence(),
             chain_epoch: self.chain_epoch,
@@ -441,6 +444,13 @@ impl CanonicalReader for InMemoryCanonicalReader {
 
     fn chain_epoch(&self) -> ChainEpoch {
         self.snapshot.chain_epoch
+    }
+
+    async fn chain_epoch_at(
+        &self,
+        epoch_id: ChainEpochId,
+    ) -> Result<Option<ChainEpoch>, StorageReadError> {
+        Ok(self.snapshot.epochs.get(&epoch_id).copied())
     }
 
     fn history_bounds(&self) -> CanonicalHistoryBounds {

@@ -136,6 +136,8 @@ macro_rules! canonical_reader_conformance {
             a_replay_reads_its_own_seed_not_one_built_outside_it,
             subtree_roots_answer_the_completed_range,
             a_subtree_root_below_retained_history_is_unavailable,
+            chain_epoch_lookups_stop_at_the_reader_fence,
+            a_reorg_keeps_displaced_epochs_and_hides_later_ones,
             a_reader_keeps_its_fence_while_the_writer_appends,
             a_reorg_replaces_blocks_only_for_readers_opened_after_it,
         );

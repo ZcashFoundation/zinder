@@ -97,7 +97,9 @@ pub trait CanonicalReader: Send + Sync + 'static {
     }
 
     /// Reads the retained historical chain epoch matching `epoch_id`, or
-    /// `Ok(None)` when the epoch is older than retained history or absent.
+    /// `Ok(None)` when the epoch is older than retained history, absent, or
+    /// above [`Self::chain_epoch`]. A reader never answers an epoch its
+    /// writer committed after the reader's fence.
     async fn chain_epoch_at(
         &self,
         _epoch_id: ChainEpochId,
