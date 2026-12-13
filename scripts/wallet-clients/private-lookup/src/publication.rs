@@ -238,7 +238,12 @@ impl State {
             "replacement crosses sealed PIR history"
         );
         self.chain.truncate(common);
-        self.records.truncate(common)?;
+        if common + 1 < dataset.first() {
+            // Rare rewinds into the uncovered prefix replay its few blocks.
+            self.records = Records::load(&self.chain, Default::default())?;
+        } else {
+            self.records.truncate(common)?;
+        }
         let tx = db.transaction()?;
         let read_from = blocks.first().map(|b| b.height().value());
         for block in blocks {

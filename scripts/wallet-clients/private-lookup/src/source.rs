@@ -213,7 +213,11 @@ impl Chain {
             }
         }
         let mut bodies = Bodies::new();
-        for block in &blocks {
+        let first = self.dataset.first();
+        for block in blocks
+            .iter()
+            .filter(|block| u64::from(block.height().value()) >= first)
+        {
             for tx in block.transactions().iter().filter(|tx| needs_body(tx)) {
                 let TxStatus::Mined(mined) = snapshot.transaction_by_id(tx.transaction_id).await?
                 else {

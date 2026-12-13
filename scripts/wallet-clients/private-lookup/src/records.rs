@@ -152,7 +152,11 @@ impl Records {
     }
 
     pub fn truncate(&mut self, height: u64) -> Result<()> {
-        let keep = (height + 1).saturating_sub(self.dataset.first()) as usize;
+        ensure!(
+            height + 1 >= self.dataset.first(),
+            "outputs before coverage have no undo events"
+        );
+        let keep = (height + 1 - self.dataset.first()) as usize;
         ensure!(
             keep <= self.history.len(),
             "cannot extend history by truncating it"
@@ -189,21 +193,26 @@ impl Records {
         bodies: &mut Bodies,
     ) -> Result<CompactBlockArtifact> {
         let height = block.height().value();
-        if u64::from(height) < self.dataset.first() {
-            return Ok(block);
+        // Blocks before coverage publish nothing, but later spends need their outputs.
+        let covered = u64::from(height) >= self.dataset.first();
+        if covered {
+            ensure!(
+                u64::from(height) == self.dataset.first() + self.history.len() as u64,
+                "gap in the transparent record stream"
+            );
+            // The feed omits payload-free transactions, so indexes can be sparse.
+            ensure!(
+                block
+                    .transactions()
+                    .first()
+                    .is_some_and(|tx| tx.index == 0 && !tx.data.transparent_outputs.is_empty()),
+                "missing transparent coinbase at {height}"
+            );
         }
-        ensure!(
-            u64::from(height) == self.dataset.first() + self.history.len() as u64,
-            "gap in the transparent record stream"
-        );
         let begin = self.display.len();
         let mut events = vec![];
-        ensure!(
-            !block.transactions().is_empty(),
-            "missing transparent coinbase at {height}"
-        );
         let mut block = block.into_parts();
-        for (position, tx) in block.transactions.iter_mut().enumerate() {
+        for tx in &mut block.transactions {
             let transaction_index = u16::try_from(tx.index)?;
             let txid = Txid(tx.transaction_id.as_bytes());
             let coinbase = tx.index == 0;
@@ -211,7 +220,6 @@ impl Records {
             let has_outputs = !tx.data.transparent_outputs.is_empty();
             ensure!(
                 !(coinbase && has_inputs)
-                    && position == usize::from(transaction_index)
                     && (shielded(&tx.data) || ((coinbase || has_inputs) && has_outputs)),
                 "incomplete transaction at {height}"
             );
@@ -268,6 +276,9 @@ impl Records {
                 ));
                 outputs.push(output);
             }
+            if !covered {
+                continue;
+            }
             let body = bodies.remove(&tx.transaction_id);
             if let Some((at, raw)) = body {
                 ensure!(at == block.block_id.height, "mismatched transaction height");
@@ -288,10 +299,12 @@ impl Records {
             }
             self.display.push(display_entry(tx, spent, outputs)?);
         }
-        self.history.push((u64::from(height), events));
-        self.counts
-            .push(height_counts(&SEAL, &self.display[begin..]));
-        self.ends.push(self.display.len());
+        if covered {
+            self.history.push((u64::from(height), events));
+            self.counts
+                .push(height_counts(&SEAL, &self.display[begin..]));
+            self.ends.push(self.display.len());
+        }
         Ok(CompactBlockArtifact::new(
             block.block_id,
             block.previous_block_hash,

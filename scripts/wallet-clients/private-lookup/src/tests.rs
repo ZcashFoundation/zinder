@@ -30,6 +30,13 @@ fn block(
 }
 
 fn chain_with_spend(previous: u8) -> Result<Chain> {
+    chain_with_edits(previous, |_, _| {})
+}
+
+fn chain_with_edits(
+    previous: u8,
+    mut edit: impl FnMut(u32, &mut Vec<CompactTransaction>),
+) -> Result<Chain> {
     let mut chain = Chain::default();
     let mut parent = Network::ZcashRegtest.genesis_hash();
     for height in 1..=12 {
@@ -62,6 +69,7 @@ fn chain_with_spend(previous: u8) -> Result<Chain> {
                 },
             });
         }
+        edit(height, &mut txs);
         let next = block(height, parent, txs)?;
         parent = next.block_hash();
         chain.append(next)?;
@@ -107,16 +115,90 @@ fn publisher_refuses_a_spend_without_its_creating_output() -> Result<()> {
         .err()
         .context("accepted a missing output")?;
     assert_eq!(missing.to_string(), "missing previous output");
-    let records = Records::load(&chain_with_spend(11)?, Default::default())?;
-    assert_eq!(records.history.len(), 2);
-    assert_eq!(records.display.len(), 3);
-    assert_eq!(records.display[2].fee, 2_000);
+    for previous in [10, 11] {
+        let records = Records::load(&chain_with_spend(previous)?, Default::default())?;
+        assert_eq!(records.history.len(), 2);
+        assert_eq!(records.display.len(), 3);
+        assert_eq!(records.display[2].fee, 2_000);
+        assert_eq!(
+            records.display[2].source,
+            records.display[0].outputs[0]
+                .context("missing receipt")?
+                .address
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn rewinding_before_coverage_replaces_the_outputs_used_by_later_spends() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("publisher.sqlite");
+    let mut db = journal::open(Some(&path))?;
+    let original = chain_with_spend(10)?;
+    let state = State::default().advance(&mut db, changes(&original, 0, 0)?)?;
+    let state = state.advance(&mut db, changes(&original, 10, 0)?)?;
+    let replacement = |previous| {
+        chain_with_edits(previous, |height, txs| {
+            if height == 10 {
+                txs[0].transaction_id = TransactionId::from_bytes([110; 32]);
+            }
+        })
+    };
+    let stale = state
+        .advance(&mut db, changes(&replacement(10)?, 9, 0)?)
+        .err()
+        .context("spent an output from the replaced block")?;
+    assert_eq!(stale.to_string(), "missing previous output");
+
+    let branch = replacement(110)?;
+    let state = State::restore(&db)?.advance(&mut db, changes(&branch, 9, 0)?)?;
+    let fresh = Records::load(&branch, Default::default())?;
+    assert_eq!(state.records.display, fresh.display);
     assert_eq!(
-        records.display[2].source,
-        records.display[0].outputs[0]
-            .context("missing receipt")?
-            .address
+        state
+            .published()
+            .context("missing replacement")?
+            .coverage
+            .records,
+        3
     );
+    drop(db);
+    let restarted = State::restore(&journal::open(Some(&path))?)?;
+    assert_eq!(restarted.records.display, fresh.display);
+    assert_eq!(restarted.chain.pin(), branch.pin());
+    Ok(())
+}
+
+#[test]
+fn sparse_transaction_indexes_keep_their_consensus_positions() -> Result<()> {
+    use zakura_pir_publisher::transparent::events::TransparentEvent;
+
+    let sparse = chain_with_edits(11, |height, txs| {
+        if height == 12 {
+            txs[1].index = 2;
+        }
+    })?;
+    let records = Records::load(&sparse, Default::default())?;
+    let positions: Vec<_> = records.history[1]
+        .1
+        .iter()
+        .map(|(_, event)| match event {
+            TransparentEvent::Receive(receive) => receive.transaction_index,
+            TransparentEvent::Spend(spent) => spent.transaction_index,
+        })
+        .collect();
+    assert_eq!(positions, [0, 2, 2]);
+
+    let filtered = chain_with_edits(11, |height, txs| {
+        if height == 12 {
+            txs.remove(0);
+        }
+    })?;
+    let missing = Records::load(&filtered, Default::default())
+        .err()
+        .context("accepted a filtered block")?;
+    assert_eq!(missing.to_string(), "missing transparent coinbase at 12");
     Ok(())
 }
 
