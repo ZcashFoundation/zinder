@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Exercise live Testnet publication rotation without network or Docker."""
+import json
 import subprocess
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import follow
 
@@ -14,10 +15,12 @@ def publication(generation, height):
 
 class VerifyTests(unittest.TestCase):
     def harness(self, infos, sync):
-        return Mock(previous={}, report={"superseded": [], "publications": []},
-                    publication=Mock(side_effect=infos),
-                    advance_scan=Mock(side_effect=lambda h: {"height": h, "hash": str(h), "blocks": 0}),
-                    request=Mock(return_value={"state": "ready", "publication": {"generation": 2}}), sync=sync)
+        runner = Mock(previous={}, report={"superseded": [], "publications": []},
+                      publication=Mock(side_effect=infos),
+                      advance_scan=Mock(side_effect=lambda h: {"height": h, "hash": str(h), "blocks": 0}),
+                      request=Mock(return_value={"state": "ready", "publication": {"generation": 2}}), sync=sync)
+        runner.rotated = lambda generation: follow.LiveTestnet.rotated(runner, generation)
+        return runner
 
     def test_stable_generation_error_propagates(self):
         info = publication(1, 100)
@@ -26,6 +29,7 @@ class VerifyTests(unittest.TestCase):
         with self.assertRaises(subprocess.CalledProcessError):
             follow.LiveTestnet.verify(runner, "stable", ["wallet"])
         runner.sync.assert_called_once()
+        runner.request.assert_called_once_with("status-live", None)
         self.assertFalse(runner.report["superseded"])
 
     def test_changed_generation_retries_new_height_and_records_old_attempt(self):
@@ -58,6 +62,34 @@ class VerifyTests(unittest.TestCase):
                              attempts=attempts)
                 with self.assertRaisesRegex(RuntimeError, "stale ledger"):
                     follow.check_wallet("wallet", {}, stale, old["publication"], "complete")
+
+    @patch.object(follow.time, "sleep")
+    def test_publication_retries_only_after_a_generation_change(self, _sleep):
+        old, new = publication(1, 100), publication(2, 101)
+        runner = self.harness([], None)
+        runner.process.poll.return_value = None
+        runner.log.read_text.side_effect = [json.dumps(p) + "\n" for p in (old, new)]
+        runner.request.side_effect = [
+            subprocess.CalledProcessError(1, "verify-live"),
+            {"state": "updating"},
+            {"state": "ready", "publication": new["publication"], "maps": {"history": []}},
+        ]
+        result = follow.LiveTestnet.publication(runner, None, follow.time.monotonic() + 10)
+        self.assertEqual(result["publication"], new["publication"])
+        self.assertEqual([c.args[0] for c in runner.request.call_args_list],
+                         ["verify-live", "status-live", "verify-live"])
+
+    def test_stable_manifest_validation_error_propagates(self):
+        info = publication(1, 100)
+        runner = self.harness([], None)
+        runner.process.poll.return_value = None
+        runner.log.read_text.return_value = json.dumps(info) + "\n"
+        failure = subprocess.CalledProcessError(1, "verify-live")
+        runner.request.side_effect = [failure, {"state": "ready", "publication": info["publication"]}]
+        with self.assertRaises(subprocess.CalledProcessError) as raised:
+            follow.LiveTestnet.publication(runner, None, follow.time.monotonic() + 10)
+        self.assertIs(raised.exception, failure)
+        self.assertEqual(runner.request.call_args_list[-1].args, ("status-live", None))
 
 
 if __name__ == "__main__":

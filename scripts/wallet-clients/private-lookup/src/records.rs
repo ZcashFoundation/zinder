@@ -31,8 +31,8 @@ pub(crate) fn needs_body(tx: &CompactTransaction) -> bool {
         && tx.data.fee_zat.is_none()
 }
 
-// A script-only display cannot describe a transaction funded entirely by
-// non-script coins, or a stated fee whose value flow needs invisible outputs.
+// Live compact blocks cannot distinguish ZIP 233 from unrepresented
+// post-quantum value flows. Keep their events and skip ambiguous displays.
 fn candidate(tx: &CompactTransaction, spent_zat: u64) -> Result<bool> {
     let scan = &tx.data;
     if shielded(scan) {
@@ -487,6 +487,7 @@ mod tests {
         };
         assert_eq!(spent.value - paid.value, 510_000);
         assert_eq!(mined.zip233_amount_zat(), Some(500_000));
+        assert!(!candidate(&tx, spent.value)?);
         assert_eq!(display_entry(&tx, vec![spent], vec![paid])?.fee, 10_000);
         Ok(())
     }

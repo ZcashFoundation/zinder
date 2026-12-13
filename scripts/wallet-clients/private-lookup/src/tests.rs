@@ -418,6 +418,7 @@ async fn in_flight_queries_keep_their_publication_during_replacement() -> Result
     );
     let ready = |routes, generation| {
         Status::Ready(Arc::new(Publication {
+            restored: false,
             pin: ChainEpochPin::new(
                 BlockHeight::new(12),
                 BlockHash::from_bytes([generation; 32]),
@@ -492,6 +493,7 @@ fn reopening_validates_the_journal_and_tables_before_serving() -> Result<()> {
     let mut db = journal::open(Some(&path))?;
     let restored = State::restore(&db)?;
     let saved = restored.published().context("missing restored data")?;
+    assert!(saved.restored);
     assert_eq!(saved.coverage.generation, 1);
     assert_eq!(saved.coverage.read_from, None);
     assert_eq!(saved.coverage.records, 3);
@@ -561,13 +563,17 @@ fn failed_publication_leaves_the_previous_tables_and_branch_intact() -> Result<(
     let old = State::restore(&db)?;
     assert_eq!(old.chain.tip(), 11);
     let new = old.advance(&mut db, changes(&full, 11, 0)?, Withhold::Nothing)?;
-    let view = &new.published().context("missing spend")?.coverage;
+    let published = new.published().context("missing spend")?;
+    assert!(!published.restored);
+    let view = &published.coverage;
     assert_eq!(
         (view.generation, view.read_from, view.records),
         (2, Some(12), 3)
     );
     let rewound = new.advance(&mut db, changes(&prefix, 11, 0)?, Withhold::Nothing)?;
-    let view = &rewound.published().context("missing rollback")?.coverage;
+    let published = rewound.published().context("missing rollback")?;
+    assert!(!published.restored);
+    let view = &published.coverage;
     assert_eq!(
         (view.generation, view.read_from, view.records),
         (3, None, 1)

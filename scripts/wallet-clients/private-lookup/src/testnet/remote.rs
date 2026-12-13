@@ -90,6 +90,22 @@ impl Remote {
     }
 
     async fn chunk(&mut self, start: u64, end: u64, publisher: bool) -> Result<Vec<CompactBlock>> {
+        // The channel timeout ends at the response headers. Include the
+        // final stream message even for a single anchor block.
+        timeout(
+            Duration::from_secs(90),
+            self.read_chunk(start, end, publisher),
+        )
+        .await
+        .context("Testnet block stream timed out")?
+    }
+
+    async fn read_chunk(
+        &mut self,
+        start: u64,
+        end: u64,
+        publisher: bool,
+    ) -> Result<Vec<CompactBlock>> {
         let mut pools = vec![PoolType::Sapling, PoolType::Orchard, PoolType::Ironwood];
         if publisher {
             pools.push(PoolType::Transparent);
@@ -134,9 +150,7 @@ impl Remote {
         let end = *heights.end();
         for first in heights.step_by(RANGE) {
             let last = (first + RANGE as u64 - 1).min(end);
-            let chunk =
-                timeout(Duration::from_secs(90), self.chunk(first, last, publisher)).await??;
-            for b in chunk {
+            for b in self.chunk(first, last, publisher).await? {
                 ensure!(b.prev_hash == parent, "broken Testnet link at {}", b.height);
                 parent = b.hash.as_slice().try_into()?;
                 range.push(b);

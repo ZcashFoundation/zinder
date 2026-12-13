@@ -105,6 +105,11 @@ class LiveTestnet:
                               '-v', f'{self.probe}:/probe:ro', '-v', f'{self.socket}:/pir:ro', *mounts,
                               '--entrypoint', '/probe', RUNTIME, action, data=json.dumps(data)))
 
+    def rotated(self, generation):
+        current = self.request('status-live', None)
+        return current['state'] == 'updating' or (
+            current['state'] == 'ready' and current['publication']['generation'] > generation)
+
     def publication(self, after, deadline):
         while time.monotonic() < deadline:
             require(self.process.poll() is None, 'Testnet publisher exited')
@@ -112,7 +117,13 @@ class LiveTestnet:
             if lines and lines[-1].endswith('\n'):
                 info = json.loads(lines[-1])
                 if after is None or info['publication']['height'] > after:
-                    verified = self.request('verify-live', self.previous)
+                    try:
+                        verified = self.request('verify-live', self.previous)
+                    except subprocess.CalledProcessError:
+                        if not self.rotated(info['publication']['generation']):
+                            raise
+                        time.sleep(1)
+                        continue
                     if verified['state'] == 'ready' and verified['publication'] == info['publication']:
                         self.previous = verified['maps']
                         return dict(info, maps=self.previous)
@@ -148,9 +159,7 @@ class LiveTestnet:
                 break
             except (subprocess.CalledProcessError, PublicationInterrupted):
                 # The publisher can rotate the map between history and display.
-                current = self.request('verify-live', self.previous)
-                if current['state'] != 'updating' and not (
-                        current['state'] == 'ready' and current['publication']['generation'] > published['generation']):
+                if not self.rotated(published['generation']):
                     raise
                 self.report['superseded'].append(dict(info, phase=phase, scan=scan))
         if info['restored']:

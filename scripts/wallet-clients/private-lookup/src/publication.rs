@@ -50,6 +50,7 @@ pub(crate) struct Coverage {
 
 pub(crate) struct Publication {
     pub pin: ChainEpochPin,
+    pub restored: bool,
     pub coverage: Coverage,
     pub routes: Router,
 }
@@ -120,6 +121,7 @@ impl Generation {
         let chain = build.chain;
         let published = Arc::new(Publication {
             pin: chain.pin().context("empty chain")?,
+            restored: matches!(build.packing, Packing::Restore(_)),
             coverage: Coverage {
                 generation,
                 height: chain.tip(),

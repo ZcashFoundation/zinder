@@ -50,16 +50,14 @@ async fn main() -> Result<()> {
     let action = std::env::args().nth(1).context("missing action")?;
     match action.as_str() {
         "wait" => wait_for_anchor(&attempts).await?,
-        "status" | "verify" | "verify-testnet" | "verify-live" => {
-            let dataset = if action == "verify-live" {
-                Dataset::LiveTestnet
-            } else if action == "verify-testnet" {
-                Dataset::Testnet
-            } else {
-                Dataset::Regtest
+        "status" | "status-live" | "verify" | "verify-testnet" | "verify-live" => {
+            let dataset = match action.as_str() {
+                "status-live" | "verify-live" => Dataset::LiveTestnet,
+                "verify-testnet" => Dataset::Testnet,
+                _ => Dataset::Regtest,
             };
-            tokio::task::spawn_blocking(move || status::inspect(dataset, action != "status"))
-                .await??
+            let verify = action.starts_with("verify");
+            tokio::task::spawn_blocking(move || status::inspect(dataset, verify)).await??
         }
         "publish-testnet" => serve_testnet("/capture".into()).await?,
         "publish" => serve_frozen(Withhold::Nothing).await?,

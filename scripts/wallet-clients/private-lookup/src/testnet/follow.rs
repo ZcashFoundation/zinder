@@ -171,8 +171,13 @@ impl Follower {
             }
             println!(
                 "{}",
-                json!({"publication":current.coverage,"restored":!updated,
-                "reads":std::mem::take(&mut remote.reads),"version":remote.info.version,"commit":remote.info.git_commit})
+                json!({
+                    "publication": current.coverage,
+                    "restored": current.restored,
+                    "reads": std::mem::take(&mut remote.reads),
+                    "version": remote.info.version,
+                    "commit": remote.info.git_commit,
+                })
             );
             *status.write() = Status::Ready(current.clone());
         }

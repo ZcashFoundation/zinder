@@ -2020,8 +2020,9 @@ one-block gap. If a publication changes during a query, the runner records
 the interrupted attempt under `superseded` and retries against the new tip.
 
 This covers six fixed scripts and their known events from the pinned parent
-at height 4,723,999 through observed tips. Some mixed transactions with
-post-quantum outputs provide history but have no display summary. A
+at height 4,723,999 through observed tips. Live recovery keeps script events
+when the compact values cannot distinguish a ZIP 233 removal from a
+post-quantum transfer. Those transactions have no display summary. A
 reorganization across sealed history makes publication unavailable. The
 check does not establish complete Testnet wallet coverage, Mainnet behavior,
 exact transaction-byte retrieval, or production operation.
