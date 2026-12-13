@@ -180,6 +180,11 @@ class WorkspaceGraph(unittest.TestCase):
             "outside services/",
         )
 
+    def test_a_package_at_the_workspace_root_is_misplaced(self):
+        metadata = copy.deepcopy(METADATA)
+        package(metadata, "zinder-store")["manifest_path"] = str(REPOSITORY / "Cargo.toml")
+        self.assert_rejected(metadata, "zinder-store is in tier core but sits at ., outside crates/")
+
     def test_every_package_has_a_tier(self):
         metadata = copy.deepcopy(METADATA)
         package(metadata, "zinder-store")["name"] = "zinder-unclassified"
@@ -243,6 +248,7 @@ class RoleStartup(unittest.TestCase):
                     "src/alias.rs": "use zinder_query as query;",
                     "src/braced_alias.rs": "use zinder_query::{WalletQueryApi, self as q};",
                     "src/braced_glob.rs": "use zinder_query::{WalletQueryApi, *};",
+                    "src/leading_glob.rs": "use zinder_query::{ *, WalletQueryApi };",
                     "src/glob.rs": "use zinder_query::*;",
                     "src/serving_tests.rs": "use zinder_query::runtime::QueryConfig;",
                     "src/grpc/tests/mod.rs": "use zinder_query::runtime::QueryConfig;",
@@ -259,6 +265,7 @@ class RoleStartup(unittest.TestCase):
                     "rule 4: services/zinder-explorer/src/braced_alias.rs aliases zinder_query",
                     "rule 4: services/zinder-explorer/src/braced_glob.rs glob-imports zinder_query",
                     "rule 4: services/zinder-explorer/src/glob.rs glob-imports zinder_query",
+                    "rule 4: services/zinder-explorer/src/leading_glob.rs glob-imports zinder_query",
                     "rule 4: services/zinder-explorer/src/lib.rs names zinder_query::runtime",
                 ],
             )

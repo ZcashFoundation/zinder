@@ -92,7 +92,7 @@ RUNTIME_REFERENCE = re.compile(r"\b(zinder_[a-z0-9_]+)\s*::\s*(?:\{[^;]*?\b)?run
 CRATE_ALIAS = re.compile(
     r"\b(zinder_[a-z0-9_]+)(?:\s+as\b|\s*::\s*\{[^;]*?\bself\s+as\b)", re.S
 )
-CRATE_GLOB = re.compile(r"\b(zinder_[a-z0-9_]+)\s*::\s*(?:\{[^;]*?[{,]\s*)?\*", re.S)
+CRATE_GLOB = re.compile(r"\b(zinder_[a-z0-9_]+)\s*::\s*(?:\{(?:[^;]*?[{,])?\s*)?\*", re.S)
 SKIPPED_DIRECTORIES = {"target", ".git", ".tmp"}
 
 
