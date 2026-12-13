@@ -39,8 +39,8 @@ characters. Each variant also receives a commit tag, `sha-<commit>` or
   Do not add a `CARGO_REGISTRY_TOKEN` secret; the workflow gets a short-lived
   token through OIDC.
 - Changie v1.26.0, GitHub CLI 2.94 or newer, and Cosign are installed.
-- Every change for the release has merged with its `.changes/unreleased/`
-  fragment, as [`.changes/README.md`](../../.changes/README.md) describes.
+- Each user-visible change has a [release note fragment](../../.changes/README.md).
+  For an urgent fix, you can [prepare a stable hotfix in one pull request](#prepare-a-stable-hotfix-in-one-pull-request).
 
 ## Validate main with an edge image
 
@@ -155,6 +155,11 @@ same `exp-*` tags.
 
 ## Prepare the release
 
+For a planned release, merge the changes first. Keep the preparation PR to
+first-party versions and generated notes. Review `Cargo.lock` for unexpected
+dependency updates. A change to a third-party package or dependency graph
+runs the full packaging, node, and Darkside checks.
+
 1. Ask Changie for the version that the pending fragments imply:
 
    ```console
@@ -190,6 +195,25 @@ same `exp-*` tags.
 4. Open a pull request with this change and check `No release note required`
    in its template. Merge it to `main` once the required checks pass.
 
+### Prepare a stable hotfix in one pull request
+
+1. Open the fix PR to get its number. Add the regression test and a
+   [fragment](../../.changes/README.md) with that number. Keep every pending
+   fragment on the current `main` branch intact.
+2. Follow steps 1 and 2 above. Run `cargo check --workspace --all-targets --all-features`
+   to refresh `Cargo.lock`. Commit the fix, tests, versions, lockfile, and
+   new fragment before batching. The release includes all pending changes,
+   so their combined impact determines the version and upgrade class.
+3. Run step 3 above. Make a separate final commit containing only the
+   generated `CHANGELOG.md` and `.changes/` changes. Select the fragment
+   checkbox in the PR. Keep both commits until CI validates the PR head.
+
+CI regenerates the notes from the final commit's parent and compares the
+entire result, including deleted fragments and superseded prereleases. If
+`main` advances, rebase the fix, check the version again, and regenerate
+the final commit. A fix that changes runtime code still runs the affected
+platform and node checks. After merge, tag the landed commit as usual.
+
 ### Upgrade class and rollback contract
 
 Every release section carries one `**Upgrade class:**` line derived from its
@@ -217,40 +241,45 @@ be green:
   `parity diff (regtest, zebra)`, and
   `parity diff (regtest, zakura)`
 
-Both workflows run nightly and on node-facing pull requests, so they may not
-have run on that commit. A manual run starts on a branch or tag, so start
-both while `main` still points at the release-preparation commit:
+A push to `main` that changes `CHANGELOG.md` starts both workflows alongside
+core CI. You can push the authorized release tag while those checks run.
+The tag builds start after identity validation. Before requesting approval,
+`verify release commit checks` waits for the latest qualifying runs and
+checks the five jobs above, `ci gate`, and `public SDK packages`. Each job must
+have succeeded on the tagged commit in the same attempt as its workflow.
+
+The check accepts pushes to `main` and explicit runs on `main` or the release
+tag in this repository. Scheduled runs, PR runs, and evidence from another
+commit cannot qualify. If a workflow failed or was cancelled, rerun **all
+jobs in that workflow**. For a missing run, dispatch only the missing
+workflow on the tag. The commands below assume `tag` is set as in the next
+section.
 
 ```console
-git switch main
-git pull --ff-only
-release_commit="$(git rev-parse HEAD)"
-git log -1 --oneline "$release_commit"
-gh workflow run live-tests.yml --ref main -f network=zcash-regtest
-gh workflow run parity-compat.yml --ref main
+gh workflow run live-tests.yml --ref "$tag" -f network=zcash-regtest
+gh workflow run parity-compat.yml --ref "$tag"
+gh workflow run ci-pr.yml --ref "$tag" -f extended=false
 ```
 
-Check that the log line shows the release-preparation commit. Then find the
-manual runs by commit, not by recency, and wait for each. `gh run watch
---exit-status` exits non-zero when any job fails:
-
-```console
-gh run list --workflow live-tests.yml --commit "$release_commit" --event workflow_dispatch --json databaseId,status,conclusion
-gh run list --workflow parity-compat.yml --commit "$release_commit" --event workflow_dispatch --json databaseId,status,conclusion
-gh run watch <databaseId> --exit-status
-```
-
-If `main` moved before the runs started, both lists stay empty. In that case,
-push the tag first, run both workflows with `--ref` set to the tag, and
-approve the release only after all four jobs pass on the tag's commit.
+If release qualification already failed, rerun the failed jobs in `release`
+after starting the missing checks. Successful binary comparisons remain
+usable while their artifacts are available.
 
 ## Tag and approve
 
-1. Create and push an annotated tag at the release commit:
+1. Identify the merged release commit and verify its version. If `main`
+   has advanced, set `release_commit` to the reviewed merge SHA. Push the
+   annotated tag when ready to start preparation. The tag is public and the
+   workflow handles one release at a time, so a pending approval can delay
+   a hotfix.
 
    ```console
-   git tag -a v0.28.0 -m "v0.28.0" "$release_commit"
-   git push origin v0.28.0
+   git fetch origin main
+   release_commit="$(git rev-parse origin/main)"
+   git log -1 --oneline "$release_commit"
+   tag=v0.28.0
+   git tag -a "$tag" -m "$tag" "$release_commit"
+   git push origin "$tag"
    ```
 
 2. The `release` workflow starts. Before it asks for approval, it runs these
@@ -264,9 +293,10 @@ approve the release only after all four jobs pass on the tag's commit.
      A stable tag must have no pending fragments. A prerelease tag must keep
      them and match their derived upgrade class in both `CHANGELOG.md` and
      `.changes/v<version>.md`.
-   - `build API release artifacts` and `verify public SDK packages`, which
-     also dry-runs the crate publication plan. Missing crate versions are
-     expected in that dry run.
+   - `build API release artifacts` builds the API bundle. `verify public SDK packages`
+     checks the publication plan against the current registry. Missing crate
+     versions are expected in that dry run. The hermetic package and consumer
+     checks come from core CI on the same commit.
    - Per platform, `compile release binaries` and
      `reproduce release binaries` build the archive twice in independent,
      uncached jobs. For each of the three Linux archives, the reproduction
@@ -277,16 +307,17 @@ approve the release only after all four jobs pass on the tag's commit.
      `--help` as UID 10001, and its `healthcheck` subcommand must exit 1
      against a port with no listener. `compare independent release builds`
      then requires identical archive and binary hashes.
+   - `verify release commit checks` confirms the [CI and node results](#confirm-both-node-runtimes)
+     after comparison. It has read-only access and names any missing workflow.
 
 3. GitHub requests approval for `publish public SDK crates`, the only job in
-   the `release` environment. Every later job depends on it. Before you
-   approve, check that:
+   the `release` environment. Every later job depends on it. Review these
+   results before approval.
 
-   - the run belongs to your tag, and its commit is the release commit;
-   - all four `compare independent release builds` jobs passed;
-   - the `verify public SDK packages` summary shows the plan you expect for
-     the three crates; and
-   - the four node jobs passed on that commit.
+   - The run belongs to your tag and the reviewed release commit.
+   - All four build comparisons and `verify release commit checks` passed.
+   - The `verify public SDK packages` summary shows the expected plan for
+     the three crates.
 
    Approve within 7 days of the tag push. The release notes, API artifacts,
    and binary archives that later jobs download expire after 7 days. If they
@@ -295,8 +326,9 @@ approve the release only after all four jobs pass on the tag's commit.
 4. After approval, the workflow publishes the missing SDK crates and checks
    them from the registry, packages and pushes the three Linux images from
    their compared archives, then signs and attests the default and portable
-   multi-platform indexes. It signs `SHA256SUMS` and publishes the GitHub
-   Release. After verifying a stable release, it moves `latest` and
+   multi-platform indexes in parallel. The default job attests the shared
+   ARM64 image once. Both jobs verify its attestation. The workflow signs
+   `SHA256SUMS` and publishes the GitHub Release. After verifying a stable release, it moves `latest` and
    `latest-portable` to their respective verified indexes.
 
 The workflow publishes one tag at a time and has no manual trigger. For a

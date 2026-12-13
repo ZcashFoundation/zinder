@@ -14,42 +14,11 @@ name: live-tests
 # CI secrets mirror the env-var schema: NODE_<NETWORK>_JSON_RPC_ADDR etc.
 
 on:
-  pull_request:
-    # Keep this list identical in live-tests.yml and parity-compat.yml. It
-    # covers every crate the live and parity tests exercise, the workspace
-    # manifest and lockfile that pin the consensus cohort, the node
-    # configurations, the mining and indexer TLS scripts, the CBB report
-    # validator, the CI tool installer and its lock (which pins cargo-nextest),
-    # the shared Rust setup action, and both workflows.
-    paths:
-      - "Cargo.toml"
-      - "Cargo.lock"
-      - "rust-toolchain.toml"
-      - ".config/nextest.toml"
-      - "crates/**"
-      - "services/zinder/**"
-      - "services/zinder-bench/**"
-      - "services/zinder-compat-cipherscan/**"
-      - "services/zinder-compat-lightwalletd/**"
-      - "services/zinder-explorer/**"
-      - "services/zinder-ingest/**"
-      - "services/zinder-projector/**"
-      - "services/zinder-query/**"
-      - "deploy/systemd/**"
-      - "deploy/zakura/**"
-      - "deploy/zebra/**"
-      - "scripts/build-release-binary-archive.sh"
-      - "scripts/release-binary-platform.sh"
-      - "scripts/test-native-systemd-regtest.sh"
-      - "scripts/mine-live-regtest.sh"
-      - "scripts/test-light-wallet-qualification.sh"
-      - "scripts/generate-live-indexer-tls.sh"
-      - "scripts/validate-cbb-interop-report.sh"
-      - "scripts/install-ci-tool.sh"
-      - ".github/ci-tools.lock"
-      - ".github/actions/setup-rust/**"
-      - ".github/workflows/live-tests.yml"
-      - ".github/workflows/parity-compat.yml"
+  workflow_call:
+  push:
+    branches: [main]
+    paths: ["CHANGELOG.md"]
+
   schedule:
     # Nightly regtest at 02:17 UTC.
     - cron: "17 2 * * *"
@@ -71,7 +40,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}
+  group: live-tests-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 # Swatinem/rust-cache hashes every CARGO_* and RUST* variable into its key.
@@ -87,7 +56,7 @@ jobs:
   regtest:
     name: live regtest (${{ matrix.node }}${{ matrix.burst && ', NU7 burst' || '' }})
     if: |
-      github.event_name == 'pull_request'
+      github.event_name == 'pull_request' || github.event_name == 'push'
         || github.event_name == 'workflow_dispatch' && inputs.network == 'zcash-regtest'
         || (github.event_name == 'schedule' && github.event.schedule == '17 2 * * *')
     runs-on: ubuntu-latest

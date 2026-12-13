@@ -14,48 +14,16 @@ on:
   schedule:
     - cron: "47 2 * * *"
   workflow_dispatch:
-  pull_request:
-    # Keep this list identical in live-tests.yml and parity-compat.yml. It
-    # covers every crate the live and parity tests exercise, the workspace
-    # manifest and lockfile that pin the consensus cohort, the node
-    # configurations, the mining and indexer TLS scripts, the CBB report
-    # validator, the CI tool installer and its lock (which pins cargo-nextest),
-    # the shared Rust setup action, and both workflows.
-    paths:
-      - "Cargo.toml"
-      - "Cargo.lock"
-      - "rust-toolchain.toml"
-      - ".config/nextest.toml"
-      - "crates/**"
-      - "services/zinder/**"
-      - "services/zinder-bench/**"
-      - "services/zinder-compat-cipherscan/**"
-      - "services/zinder-compat-lightwalletd/**"
-      - "services/zinder-explorer/**"
-      - "services/zinder-ingest/**"
-      - "services/zinder-projector/**"
-      - "services/zinder-query/**"
-      - "deploy/systemd/**"
-      - "deploy/zakura/**"
-      - "deploy/zebra/**"
-      - "scripts/build-release-binary-archive.sh"
-      - "scripts/release-binary-platform.sh"
-      - "scripts/test-native-systemd-regtest.sh"
-      - "scripts/mine-live-regtest.sh"
-      - "scripts/test-light-wallet-qualification.sh"
-      - "scripts/generate-live-indexer-tls.sh"
-      - "scripts/validate-cbb-interop-report.sh"
-      - "scripts/install-ci-tool.sh"
-      - ".github/ci-tools.lock"
-      - ".github/actions/setup-rust/**"
-      - ".github/workflows/live-tests.yml"
-      - ".github/workflows/parity-compat.yml"
+  workflow_call:
+  push:
+    branches: [main]
+    paths: ["CHANGELOG.md"]
 
 permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}
+  group: parity-compat-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 # Swatinem/rust-cache hashes every CARGO_* and RUST* variable into its key, so
@@ -78,8 +46,6 @@ env:
   REGTEST_NODE_RPC_URL: http://127.0.0.1:39232
 
 jobs:
-  # Compiles once for the Regtest legs: the release binaries, the compat
-  # acceptance tests as a nextest archive, and the pinned CBB client.
   build-parity:
     name: build parity binaries
     runs-on: ubuntu-latest
@@ -88,27 +54,69 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      # This job builds the release profile as well as the test profile, so it
-      # keeps its own cache, saved only from the default branch.
       - name: Install Rust
         uses: ./.github/actions/setup-rust
         with:
           cache-key: parity
           save-cache: ${{ github.ref == 'refs/heads/main' }}
-          tools: cargo-nextest
 
       - name: Build Zinder binaries
         run: cargo build --locked --release -p zinder -p zinder-bench
 
+      - name: Upload Zinder binaries
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: parity-zinder-binaries
+          path: |
+            target/release/zinder
+            target/release/zinder-bench
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+
+  build-parity-archive:
+    name: build parity test archive
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      # Reads ci-pr.yml's test cache and never saves, avoiding cache collisions
+      # with build-parity and ci-pr.
+      - name: Install Rust
+        uses: ./.github/actions/setup-rust
+        with:
+          cache-key: test
+          tools: cargo-nextest
+
       - name: Archive the live test client
         run: |
-          set -euo pipefail
-          mkdir -p "$RUNNER_TEMP/parity-binaries"
           cargo nextest archive --locked -p zinder-compat-lightwalletd --test acceptance \
-            --archive-file "$RUNNER_TEMP/parity-binaries/compat-acceptance.tar.zst" --zstd-level 1
-          cp target/release/zinder target/release/zinder-bench "$RUNNER_TEMP/parity-binaries/"
+            --archive-file "$RUNNER_TEMP/compat-acceptance.tar.zst" --zstd-level 1
 
-      # CBB generates its bindings at build time. Zinder uses checked-in bindings.
+      - name: Upload parity test archive
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: parity-nextest-archive
+          path: ${{ runner.temp }}/compat-acceptance.tar.zst
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+
+  build-parity-cbb:
+    name: build pinned CBB client
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install Rust
+        uses: ./.github/actions/setup-rust
+
+      # CBB generates its bindings at build time. Zinder uses checked-in bindings,
+      # so protoc is installed only on this runner.
       - name: Install protoc for the CBB client
         uses: arduino/setup-protoc@c65c819552d16ad3c9b72d9dfd5ba5237b9c906b # v3.0.0
         with:
@@ -117,24 +125,27 @@ jobs:
 
       - name: Build the pinned CBB client
         run: |
+          set -euo pipefail
           PROTOC="$(command -v protoc)" cargo install --locked \
             --git https://github.com/dismad/cbb \
             --rev a5a0899bac764cb330a442e777027a503a310197 \
             --root "$RUNNER_TEMP/cbb"
-          cp "$RUNNER_TEMP/cbb/bin/cbb" "$RUNNER_TEMP/parity-binaries/"
 
-      - name: Upload parity binaries
+      - name: Upload pinned CBB client
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: parity-binaries
-          path: ${{ runner.temp }}/parity-binaries/
+          name: parity-cbb-binary
+          path: ${{ runner.temp }}/cbb/bin/cbb
           if-no-files-found: error
           compression-level: 0
           retention-days: 1
 
   parity-regtest:
     name: parity diff (regtest, ${{ matrix.node }})
-    needs: build-parity
+    needs:
+      - build-parity
+      - build-parity-archive
+      - build-parity-cbb
     runs-on: ubuntu-latest
     timeout-minutes: 45
     strategy:
@@ -163,16 +174,16 @@ jobs:
       - name: Install cargo-nextest
         run: scripts/install-ci-tool.sh cargo-nextest
 
-      # Artifacts drop the executable bit, so restore it after the download.
-      - name: Download parity binaries
+      - name: Download parity binaries and test archive
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: parity-binaries
+          pattern: parity-*
+          merge-multiple: true
           path: target/release
 
+      # Artifacts drop the executable bit.
       - name: Install parity binaries
-        run: |
-          chmod +x target/release/zinder target/release/zinder-bench target/release/cbb
+        run: chmod +x target/release/zinder target/release/zinder-bench target/release/cbb
 
       # Zebra runs as a step rather than a service container because its
       # Regtest activation heights and funding streams come from a mounted

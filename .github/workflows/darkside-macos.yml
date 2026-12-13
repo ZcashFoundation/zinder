@@ -1,22 +1,14 @@
 name: darkside-macos
 
 on:
-  pull_request:
-    paths:
-      - .github/workflows/darkside-macos.yml
-      - Cargo.lock
-      - crates/zinder-proto/**
-      - crates/zinder-testkit/src/grpc_web.rs
-      - services/zinder/src/darkside/**
-      - services/zinder/src/cli.rs
-      - services/zinder/tests/integration/darkside.rs
+  workflow_call:
   workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  group: darkside-macos-${{ github.event.pull_request.number || github.run_id }}
   cancel-in-progress: true
 
 jobs:
@@ -32,5 +24,6 @@ jobs:
           CARGO_BUILD_JOBS: 5
           CARGO_PROFILE_DEV_DEBUG: line-tables-only
         run: |
-          export LIBCLANG_PATH="$(xcode-select -p)/Toolchains/XcodeDefault.xctoolchain/usr/lib"
+          LIBCLANG_PATH="$(xcode-select -p)/Toolchains/XcodeDefault.xctoolchain/usr/lib"
+          export LIBCLANG_PATH
           cargo test --locked -p zinder --test acceptance integration::darkside::

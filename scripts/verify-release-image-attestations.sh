@@ -63,8 +63,17 @@ common_attestation_args=(
 )
 "$gh_command" attestation verify "oci://${image}@${root_digest}" \
   "${common_attestation_args[@]}"
-for child_digest in "$amd64_digest" "$arm64_digest"; do
-  "$gh_command" attestation verify "oci://${image}@${child_digest}" \
+verify_sbom() {
+  "$gh_command" attestation verify "oci://${image}@$1" \
     "${common_attestation_args[@]}" \
     --predicate-type https://spdx.dev/Document/v2.3
+}
+
+verify_sbom "$amd64_digest"
+# The portable index can finish before the default job attests their shared child.
+attempts="${ZINDER_ARM64_ATTESTATION_ATTEMPTS:-1}"
+[[ "$attempts" =~ ^[1-9][0-9]?$ ]] || usage
+until verify_sbom "$arm64_digest"; do
+  (( --attempts > 0 )) || exit 1
+  sleep 5
 done

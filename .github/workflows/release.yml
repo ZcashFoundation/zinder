@@ -5,7 +5,8 @@ name: release
 # readiness, and two independent uncached binary builds per platform. The
 # reproduction also packages every release image from its archive without
 # pushing. The protected release environment is requested only after both
-# builds of every platform match byte for byte. Its one review gates crate
+# builds of every platform match byte for byte and the validated commit has
+# passed core CI, SDK packaging, and node checks. Its one review gates crate
 # publication, the first credentialed job, and every job that receives an OIDC
 # token or writes to a registry depends on it. Images package the proven
 # archive binaries without compiling again. Exact image tags and API assets are
@@ -123,7 +124,7 @@ jobs:
           retention-days: 7
 
       - name: Verify release topology
-        run: bash scripts/test-deployment-admission.sh
+        run: bash scripts/validate-deployment-admission.sh --release-workflow .github/workflows/release.yml
 
       - name: Resolve release images
         id: images
@@ -189,16 +190,8 @@ jobs:
         with:
           toolchain: 1.100.0
 
-      - name: Verify public SDK packages
-        id: package-readiness
-        continue-on-error: true
-        env:
-          PROTOC: /does/not/exist
-        run: scripts/verify-sdk-packages.sh
-
       - name: Check desired SDK release state
         id: cargo-release
-        continue-on-error: true
         uses: ZcashFoundation/cargo-release@f212e2569995d569baeb6cdeb7ed99b7602303a4 # v0.1.1
         with:
           phase: check
@@ -213,7 +206,6 @@ jobs:
         if: always()
         env:
           CARGO_RELEASE_RESULT: ${{ steps.cargo-release.outcome }}
-          PACKAGE_RESULT: ${{ steps.package-readiness.outcome }}
           PLAN: ${{ steps.cargo-release.outputs.plan }}
           REPORT: ${{ steps.cargo-release.outputs.report }}
         run: |
@@ -221,7 +213,6 @@ jobs:
             echo "## SDK release readiness"
             echo "| Validation | Result |"
             echo "| --- | --- |"
-            echo "| Hermetic packages | \`${PACKAGE_RESULT}\` |"
             echo "| Cargo Release | \`${CARGO_RELEASE_RESULT}\` |"
             if [[ -n "${PLAN}" ]]; then
               echo "### Plan"
@@ -236,17 +227,6 @@ jobs:
               echo '```'
             fi
           } >> "$GITHUB_STEP_SUMMARY"
-
-      - name: Require successful SDK release readiness
-        if: always()
-        env:
-          CARGO_RELEASE_RESULT: ${{ steps.cargo-release.outcome }}
-          PACKAGE_RESULT: ${{ steps.package-readiness.outcome }}
-        run: |
-          if [[ "$PACKAGE_RESULT" != success || "$CARGO_RELEASE_RESULT" != success ]]; then
-            echo "::error::Review each failed SDK readiness step and the job summary."
-            exit 1
-          fi
 
   compile:
     name: compile release binaries (${{ matrix.platform.name }})
@@ -577,6 +557,31 @@ jobs:
             awk '{ printf "| `%s` | `%s` |\n", $2, $1 }' dist/build/binaries.sha256
           } >> "$GITHUB_STEP_SUMMARY"
 
+  # The node workflows start on the main push. Check them after the binary
+  # comparisons so a runner waits only for work that outlasts the builds.
+  qualification:
+    name: verify release commit checks
+    needs:
+      - validate
+      - compare-binaries
+    permissions:
+      contents: read
+      actions: read
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - name: Checkout validated commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.validate.outputs.commit }}
+          persist-credentials: false
+
+      - name: Require core CI, SDK packages, and both node runtimes
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_COMMIT: ${{ needs.validate.outputs.commit }}
+        run: python3 -I scripts/check-release-qualification.py "$RELEASE_COMMIT"
+
   # Enable the wallet gate here after provisioning the pinned client bundle.
   # See scripts/release-wallet-roundtrip.md for the publication prerequisite.
   publish-sdk-crates:
@@ -586,6 +591,7 @@ jobs:
       - api-docs
       - sdk-packages
       - compare-binaries
+      - qualification
     environment: release
     permissions:
       contents: read
@@ -833,8 +839,6 @@ jobs:
     timeout-minutes: 10
     strategy:
       fail-fast: false
-      # Both variants attach SBOM attestations to the same arm64 manifest.
-      max-parallel: 1
       matrix:
         image: ${{ fromJSON(needs.validate.outputs.release_images) }}
         variant:
@@ -962,7 +966,10 @@ jobs:
           push-to-registry: true
           create-storage-record: false
 
+      # Both variants resolve the same ARM64 child. Only the default index
+      # writes its attestation, and both variants verify it.
       - name: Attest arm64 image SBOM
+        if: matrix.variant.suffix == ''
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
           subject-name: ${{ steps.evidence.outputs.image }}
@@ -987,6 +994,7 @@ jobs:
 
       - name: Verify image signature and attestations
         env:
+          ZINDER_ARM64_ATTESTATION_ATTEMPTS: ${{ matrix.variant.suffix == '-portable' && '36' || '1' }}
           AMD64_DIGEST: ${{ steps.evidence.outputs.amd64_digest }}
           ARM64_DIGEST: ${{ steps.evidence.outputs.arm64_digest }}
           BUILD_GIT_COMMIT: ${{ needs.validate.outputs.commit }}

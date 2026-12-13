@@ -286,19 +286,37 @@ exercises it.
 
 | Workflow | Runs on | What it checks |
 | --- | --- | --- |
-| `ci-pr` | Every pull request, pushes to `main`, and weekly | The Rust jobs below, `dependency hygiene` (changelog, runbook, alignment, and release-policy scripts, `cargo deny`, and `cargo machete`), and the vendored protocols. `ci gate` passes only when all of them do. Coverage and mutation run only on the weekly schedule or a manual run. |
+| `ci-pr` | Every pull request, pushes to `main`, and weekly | The Rust jobs below, `dependency hygiene` (changelog, runbook, alignment, and release-policy scripts, `cargo deny`, and `cargo machete`), and the vendored protocols. `ci gate` passes only when all of them do. Coverage and mutation run weekly and by default on manual runs. Set `extended=false` for core CI alone. |
 | `protocol-contracts` | Pull requests and `main` pushes that touch the protocol | Checked-in generated code, standalone API archive verification, capability coverage, and the protobuf compatibility checks that [Protobuf breaking changes](#protobuf-breaking-changes) describes |
-| `live-tests` | Node-facing pull requests, nightly Regtest, weekly Testnet, and manual Mainnet | The T3 suite against Zebra and Zakura on Regtest. The Zebra job also installs a release-shaped GNU/Linux archive and probes the native systemd services. |
-| `parity-compat` | Node-facing pull requests and nightly | Live parity against a reference lightwalletd and a pinned CBB light client, on both nodes, from binaries that `build parity binaries` compiles once |
-| `binary-archives` | Pull requests and `main` pushes that touch build inputs | Release binary archives for both platforms |
-| `build-images` | Pull requests and `main` pushes that touch images or deployment files | Deployment admission and runtime image smoke builds |
+| `live-tests` | Node-facing PRs, pushes to `main` changing `CHANGELOG.md`, nightly Regtest, weekly Testnet, and manual runs | Tests Zebra and Zakura on Regtest, including native systemd on Zebra |
+| `parity-compat` | The same PRs and changelog pushes, nightly, and manual runs | Builds Zinder and the benchmark tool, the nextest client archive, and the pinned CBB client in parallel. Three Regtest scenarios share the outputs. |
+| `darkside-macos` | Changes to the Darkside CLI, gRPC-Web fixtures, protocol crate, lockfile, or build tools, and manual runs | Exercises the CLI with native gRPC and gRPC-Web on Apple Silicon |
+| `binary-archives` | Selected PRs, manual runs, and build inputs on `main` | Builds and checks four archives on PRs and manual runs. PRs also package the two native Linux binaries into images and compare their bytes. Main pushes only warm missing caches. |
+| `build-images` | Docker and deployment inputs on PRs, build-base inputs on `main`, and manual runs | Exercises direct Dockerfile builds on PRs and manual runs. Main pushes only refresh the base layer. |
 | `edge-images` | Manual dispatch from a branch (`main` or feature branch) | Builds, smoke tests, and pushes `edge` / `edge-<commit>` from `main`, or isolated `exp-branch-<slug>-<ref-hash>` / `exp-sha-<ref-hash>-<commit>` images (and optional `zinder-bench`) from another branch, as [Releasing](releasing.md#validate-main-with-an-edge-image) describes |
 
-The `ci-pr` Rust jobs run in parallel:
+The `changes` job uses [the PR scope rules](../../scripts/ci-pr-scope.py)
+to select archive, node, and Darkside jobs from the complete merge diff.
+The `ci gate` check requires success for each selected job and rejects an
+unexpected skip, failure, or cancellation. The separate `build-images`
+and `protocol-contracts` workflows retain their own path filters.
+
+- A PR limited to first-party version changes and release notes skips these
+  four reusable workflows. CI compares the manifests and the full lockfile,
+  including dependency edges. Core Rust and SDK checks still run. The
+  [release commit](releasing.md#confirm-both-node-runtimes) gets its own node checks.
+- Changes confined to recognized Rust test files can skip packaging.
+  Fixtures, referenced source files, mixed changes, or an incomplete merge
+  comparison retain packaging coverage.
+- The two native Linux image checks run on the corresponding archive runner.
+  Each loads and exports the image, checks the user, CLI, health check, and
+  profiles, and starts the personal Compose deployment.
+
+The `ci-pr` jobs run in parallel where their inputs allow:
 
 | Job | What it runs |
 | --- | --- |
-| `changes` | Decides whether the Rust jobs run. They are skipped only when every file a pull request changes is under `.changes/`, `docs/adrs/`, or `docs/architecture/`, is `AGENTS.md` or `README.md`, or is a Markdown file under `scripts/wallet-clients/`. Anything else, including the runbooks, the reference pages, and `CLAUDE.md` that doc-contract tests read, runs them. |
+| `changes` | Decides whether the Rust jobs run. For a PR or a push to `main` whose first parent is the previous tip, they skip only when every changed file is under `.changes/`, `docs/adrs/`, or `docs/architecture/`, is `AGENTS.md` or `README.md`, or is a Markdown file under `scripts/wallet-clients/`. Anything else, including the runbooks, the reference pages, and `CLAUDE.md` that doc-contract tests read, runs them. |
 | `fmt` | `cargo fmt` and `git diff --check` |
 | `lint` | `cargo check`, the hermetic `zinder-proto` build, `cargo clippy`, and `cargo doc` |
 | `test build` | Builds the workspace tests once, uploads them as a `cargo nextest archive` with the wallet reader fixture, and checks the canonical storage defaults of the built runtimes |
@@ -310,10 +328,10 @@ The `ci-pr` Rust jobs run in parallel:
 All workflows follow these rules:
 
 - **A new push cancels the superseded run.** Every workflow groups pull
-  request runs by pull request and cancels the older one. Runs on `main`,
-  scheduled runs, and manual runs are never cancelled. `binary-archives` and
-  `build-images` queue them per branch, so two `main` runs never save the
-  same cache at once.
+  request runs by pull request and cancels the older one. Main CI and
+  release qualification run independently for each commit. `binary-archives`
+  and `build-images` serialize cache writers per branch. A newer pending
+  cache run can replace an older pending run.
 - **Every job has a timeout.** A hung job stops at its `timeout-minutes`.
 - **Tools come from checksum-pinned release assets.** No job compiles
   `cargo-nextest`, `cargo-deny`, `cargo-machete`, `cargo-llvm-cov`, or
@@ -335,30 +353,30 @@ All workflows follow these rules:
   therefore follow [Writing tests that CI can run](#writing-tests-that-ci-can-run).
 - **Rust caches are written from `main` only.** Every `Swatinem/rust-cache`
   step saves only when `github.ref` is `refs/heads/main`. The `ci-pr`
-  `test build` job saves the `test` key, which the `live-tests` jobs and
-  capability coverage only read. `lint`, `parity-compat`, and the other jobs
-  use their own keys. The action hashes every `CARGO_*` and `RUST*` variable
-  into the key, so `ci-pr`, `live-tests`, and `protocol-contracts` keep
+  `test build` job saves the `test` key. Live tests, capability coverage,
+  and the parity test archive only read it. The parity binaries use the
+  separate `parity` key. The action hashes every `CARGO_*` and `RUST*` variable
+  into the key, so all four workflows keep
   identical `CARGO_*` workflow-level variables, including
   `CARGO_PROFILE_DEV_DEBUG` and `CARGO_PROFILE_TEST_DEBUG` set to
   `line-tables-only`.
-- **Release builds restore third-party crates from `main`.** BuildKit does
+- **PR and edge builds restore third-party crates from `main`.** BuildKit does
   not export `RUN --mount=type=cache` directories with `--cache-to`, so the
   `buildkit-cargo-cache` composite action moves the Cargo registry, git, and
   target cache mounts of `deploy/Dockerfile` through the Actions cache. Its key
   covers the toolchain, the Dockerfile before the workspace copy, and the
   third-party `Cargo.lock` entries, so workspace-only changes reuse it, and a
-  prefix match seeds a build after a dependency bump. `binary-archives` saves
-  it from `main` without workspace artifacts, and both `binary-archives` and
-  `build-images` and `edge-images` restore it. `build-images` saves the `zinder-build-base` layer
+  prefix match seeds a build after a dependency bump. On `main`,
+  `binary-archives` checks the exact key before starting Buildx. Only a
+  miss builds the native Linux target and saves its third-party artifacts.
+  The portable x86-64 build restores into a separate target cache mount.
+  `build-images` saves the `zinder-build-base` layer
   cache once per platform from `main`, and `edge-images` reads it. The
   workflows that call `docker buildx build` directly run
   `crazy-max/ghaction-github-runtime` first, because the command reaches the
   Actions cache only through the `ACTIONS_*` variables it exports.
   `edge-images` builds through `docker/build-push-action`, which passes them
   itself. `release.yml` builds without either cache.
-- **Live and parity share one path filter.** Keep the `paths` lists in
-  `live-tests.yml` and `parity-compat.yml` identical.
 - **Live and parity Cargo commands use `--locked`**, so a stale lockfile fails
   the job.
 

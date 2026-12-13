@@ -5,6 +5,11 @@ check the exact `No release note required` declaration in the pull request
 template. Add a fragment for any change that affects operators, API consumers,
 deployment behavior, compatibility, security, or supported workflows.
 
+Keep the fragment at the PR head. A [stable hotfix PR](../docs/runbooks/releasing.md#prepare-a-stable-hotfix-in-one-pull-request)
+may batch it in a separate final commit. CI checks the fragment in the
+parent commit and reproduces the release notes from all pending fragments.
+Select the fragment checkbox for this case.
+
 Zinder uses Changie v1.26.0 to keep each pull request's note independent until
 release preparation. Install that version, then create a fragment from the
 repository root:

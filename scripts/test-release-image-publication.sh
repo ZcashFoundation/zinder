@@ -30,18 +30,21 @@ amd64_digest="sha256:$(printf amd64 | sha256sum | awk '{print $1}')"
 arm64_digest="sha256:$(printf arm64 | sha256sum | awk '{print $1}')"
 commit=0123456789abcdef0123456789abcdef01234567
 
-ZINDER_COMMAND_LOG="$command_log" \
-ZINDER_COSIGN="$fake_cosign" \
-ZINDER_GH="$fake_gh" \
-  "$repository_root/scripts/verify-release-image-attestations.sh" \
-    --image "$image" \
-    --root-digest "$root_digest" \
-    --amd64-digest "$amd64_digest" \
-    --arm64-digest "$arm64_digest" \
-    --repository example/zinder \
-    --workflow release.yml \
-    --tag v0.5.0-rc.4 \
-    --commit "$commit"
+verify_images() {
+  ZINDER_COMMAND_LOG="$command_log" \
+  ZINDER_COSIGN="$fake_cosign" \
+  ZINDER_GH="$fake_gh" \
+    "$repository_root/scripts/verify-release-image-attestations.sh" \
+      --image "$image" \
+      --root-digest "$root_digest" \
+      --amd64-digest "$amd64_digest" \
+      --arm64-digest "$arm64_digest" \
+      --repository example/zinder \
+      --workflow release.yml \
+      --tag v0.5.0-rc.4 \
+      --commit "$commit"
+}
+verify_images
 
 expected_identity="https://github.com/example/zinder/.github/workflows/release.yml@refs/tags/v0.5.0-rc.4"
 grep -Fq -- "<--cert-identity> <${expected_identity}>" "$command_log" \
@@ -55,6 +58,30 @@ if grep -Fq -- '<--signer-workflow>' "$command_log"; then
 fi
 [[ "$(grep -c '^gh <attestation> <verify>' "$command_log")" -eq 3 ]] \
   || fail "expected one provenance and two SBOM attestation verifications"
+
+# Only the shared ARM64 attestation can be pending on the other job.
+cat >> "$fake_gh" <<'EOF'
+if [[ "$3" == "$DELAYED_SUBJECT" ]]; then
+  [[ "$(grep -Fc "$3" "$ZINDER_COMMAND_LOG")" -gt "$MISSES" ]] || exit 1
+fi
+EOF
+printf '#!/bin/sh\nexit 0\n' > "$scratch/sleep"
+chmod +x "$scratch/sleep"
+(
+  export PATH="$scratch:$PATH" ZINDER_ARM64_ATTESTATION_ATTEMPTS=2
+  export DELAYED_SUBJECT="oci://$image@$arm64_digest"
+  : > "$command_log"
+  MISSES=1 verify_images || fail "the shared SBOM did not become available on retry"
+  [[ "$(grep -Fc "$DELAYED_SUBJECT" "$command_log")" == 2 ]] || fail "missing ARM64 retry"
+  : > "$command_log"
+  if MISSES=2 verify_images; then fail "missing ARM64 SBOM was accepted"; fi
+  [[ "$(grep -Fc "$DELAYED_SUBJECT" "$command_log")" == 2 ]] || fail "ARM64 retry limit ignored"
+  for digest in "$amd64_digest" "$root_digest"; do
+    : > "$command_log"
+    DELAYED_SUBJECT="oci://$image@$digest"
+    if MISSES=1 verify_images; then fail "retried an unshared digest"; fi
+  done
+)
 
 fake_docker="$scratch/docker"
 fake_docker_state="$scratch/docker-state"

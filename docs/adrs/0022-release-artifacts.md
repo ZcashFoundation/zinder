@@ -66,7 +66,12 @@ the release claiming precision it does not have for native libraries.
 6. **No credentials before approval.** Release builds run with a read-only
    token and no OIDC token. A protected `release` environment gates crate
    publication, signing, attestation, and every registry write of a release.
-   Decision 12 covers the only registry write outside a release.
+   Approval requires successful core CI, public SDK package checks, and
+   [node qualification](../runbooks/releasing.md#confirm-both-node-runtimes)
+   on the exact release commit. The tag workflow can reuse these results
+   from a main push or explicit dispatch. The independent builds in decision 3
+   still run under the tag. Decision 12 covers the only registry write outside
+   a release.
 7. **Every artifact carries provenance and an SBOM.** Each archive gets an
    SPDX 2.3 SBOM built from the dependency graph that `cargo-auditable`
    embeds, plus SLSA provenance and SBOM attestations. Each image platform
@@ -173,8 +178,8 @@ The release procedure and how operators verify a download are in
   operating instructions.
 - A binary that fails to build, reproduce, or package stops the whole
   release before any crate, image, or GitHub Release is published.
-- Approval is requested only after the slowest build finishes, so release
-  time includes two full builds before review.
+- Main checks can run alongside both clean builds. Approval waits for the
+  last required result, including any pending node checks.
 - Consumers can verify who built an artifact, not only its bytes. This is
   SLSA Build Level 2: the repository workflow is the build definition and is
   not an isolated builder, so Level 3 is not claimed. Provenance shows how an
@@ -217,6 +222,8 @@ The release procedure and how operators verify a download are in
   consumers install packaged artifacts without compiling Rust.
 
 ## Revision history
+
+- 2026-12-13. Decision 6 requires exact-commit CI, SDK, and node results before publication approval.
 
 - 2026-12-12. Decision 2 binds 1.x migrations and upgrade classes to the released binary.
 

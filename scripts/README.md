@@ -17,10 +17,15 @@ Every tracked script, harness, fixture helper, and policy asset under `scripts/`
 | [check-proto-breaking.sh](check-proto-breaking.sh) | Reports protobuf breaking changes between two contracts under the breaking rules of both |
 | [check-proto-break-approvals.sh](check-proto-break-approvals.sh) | Checks that each first-parent commit of a `main` push that breaks the protobuf contract or changes its breaking rules came from a pull request labeled `allow-proto-breaking` |
 | [check-published-proto-compatibility.sh](check-published-proto-compatibility.sh) | Checks protobuf compatibility against the most recently published release and latest stable release carrying the contract archive, reporting only breaks the pull request base does not already have |
+| [ci-pr-scope.py](ci-pr-scope.py) | Selects Rust jobs for PRs and main pushes, plus packaging, live, parity, and macOS Darkside checks for PRs |
+| [check-release-qualification.py](check-release-qualification.py) | Confirms successful CI, SDK, and node jobs for the exact release commit before approval |
 | [install-ci-tool.sh](install-ci-tool.sh) | Installs SHA-256 verified prebuilt CI tools pinned in `.github/ci-tools.lock` |
 | [regenerate-zinder-proto.sh](regenerate-zinder-proto.sh) | Regenerates (`--write`) or drift-checks (`--check`) `crates/zinder-proto/generated/` |
 | [runbook-lint.sh](runbook-lint.sh) | Lints documented test commands and `bash -n` syntax of fenced `bash` blocks in runbooks |
 | [test-canonical-storage-defaults.py](test-canonical-storage-defaults.py) | Tests canonical storage configuration defaults and `data_dir` path derivation |
+| [test-ci-pr-scope.py](test-ci-pr-scope.py) | Checks selection against merge commits, shallow checkouts, release preparation, and main pushes |
+| [test-release-qualification.py](test-release-qualification.py) | Tests release qualification with simulated workflow runs, attempts, and job results |
+| [test-runtime-images.sh](test-runtime-images.sh) | Builds and smoke-tests a native Linux image from source or a verified binary export, then checks personal Compose |
 | [test-changelog.sh](test-changelog.sh) | Self-tests changelog fragment validation and release prep scripts |
 | [test-deployment-admission.sh](test-deployment-admission.sh) | Self-tests deployment admission checks against passing and failing deployment fixtures |
 | [test-compat-lightwalletd-caddyfile.sh](test-compat-lightwalletd-caddyfile.sh) | Validates the reference Caddyfile and checks its TLS protocols, readiness gate, and upstream forwarding with Docker |
@@ -35,7 +40,7 @@ Every tracked script, harness, fixture helper, and policy asset under `scripts/`
 | [test-published-proto-compatibility.sh](test-published-proto-compatibility.sh) | Tests `check-published-proto-compatibility.sh` with Buf and a fake `gh` |
 | [test-runbook-lint.sh](test-runbook-lint.sh) | Tests Bash syntax checks for top-level fences and fences inside numbered steps |
 | [test-workflow-action-pins.sh](test-workflow-action-pins.sh) | Verifies every external GitHub Action under `.github/` is pinned to a full commit SHA |
-| [validate-changelog.sh](validate-changelog.sh) | Validates `.changes/unreleased/*.yaml` fragments or the exact PR no-note waiver |
+| [validate-changelog.sh](validate-changelog.sh) | Checks fragments, the PR waiver, generated hotfix notes, and release sections |
 | [validate-deployment-admission.sh](validate-deployment-admission.sh) | Static policy gate validating deployment classes and Compose, Kubernetes, Prometheus, and release-packaging contracts |
 | [verify-published-sdk.sh](verify-published-sdk.sh) | Smoke-tests published `zinder-core`, `zinder-proto`, and `zinder-client` crates |
 | [verify-sdk-packages.sh](verify-sdk-packages.sh) | Packages and offline-verifies workspace SDK crates via `cargo package` |
