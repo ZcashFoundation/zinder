@@ -732,7 +732,7 @@ fn supervision_plan_splits_secrets_redacts_debug_and_rejects_printed_redacted() 
     let ingest_spec = plan
         .roles
         .iter()
-        .find(|spec| spec.role == zinder::cli::ServiceRole::Ingest)
+        .find(|spec| spec.role == zinder::roles::ServiceRole::Ingest)
         .ok_or_else(|| eyre::eyre!("missing ingest role"))?;
     let debug_text = format!("{ingest_spec:?}");
     for secret_needle in [
@@ -755,7 +755,7 @@ fn supervision_plan_splits_secrets_redacts_debug_and_rejects_printed_redacted() 
     let query_spec = plan
         .roles
         .iter()
-        .find(|spec| spec.role == zinder::cli::ServiceRole::Query)
+        .find(|spec| spec.role == zinder::roles::ServiceRole::Query)
         .ok_or_else(|| eyre::eyre!("missing query role"))?;
     assert!(!query_spec.non_secret_toml.contains("10.0.0.0/8"));
     assert_eq!(
@@ -847,8 +847,9 @@ fn assert_reader_strips_indexer_tls(reader: &zinder::config::RoleLaunchSpec) -> 
 fn reader_launch_specs_strip_primary_and_fallback_indexer_tls_and_endpoint() -> eyre::Result<()> {
     use secrecy::ExposeSecret;
     use zinder::{
-        cli::{ConfigScopeArgs, Preset, ServiceRole},
+        cli::{ConfigScopeArgs, Preset},
         config::{ConfigScope, prepare_supervision_plan_with_env},
+        roles::ServiceRole,
     };
 
     let sandbox = TempDir::new()?;
@@ -1285,8 +1286,9 @@ fn postgres_test_base_env() -> Vec<(String, String)> {
 fn postgres_engine_presets_scrub_writer_secrets() -> eyre::Result<()> {
     use secrecy::ExposeSecret;
     use zinder::{
-        cli::{ConfigScopeArgs, Preset, ServiceRole},
+        cli::{ConfigScopeArgs, Preset},
         config::{ConfigScope, prepare_supervision_plan_with_env},
+        roles::ServiceRole,
     };
     use zinder_runtime::StorageEngine;
 

@@ -78,6 +78,7 @@ mod role_process;
 mod rpc_metrics;
 mod runtime_supervision;
 mod sections;
+mod service_identity;
 mod startup_phase;
 mod transport;
 mod upgrade_hold_stream;
@@ -194,7 +195,7 @@ pub use sections::{
     ProjectorFollowSection, ProjectorSection, QuerySection, ResolvedCanonicalSecondaryStorage,
     ResolvedIngestControlReader, ResolvedIngestControlWriter, ResolvedPostgresPoolSettings,
     ResolvedProjectorControl, ResolvedRetention, ResolvedSecondaryStorage,
-    ResolvedSegmentStoreSettings, RetentionSection, RocksDbResourceBudgetSection, RuntimeService,
+    ResolvedSegmentStoreSettings, RetentionSection, RocksDbResourceBudgetSection,
     S3AddressingStyleSetting, SecuritySection, SegmentStoreSection, StorageEngine,
     StorageRoleSection, StorageSection, TreeStateSelectionName, WalletSection,
     defaults as section_defaults, derive_canonical_path, derive_canonical_secondary_path,
@@ -210,6 +211,7 @@ pub use sections::{
     resolve_segment_store_settings, resolve_wallet_projection_reader_rocksdb_budget,
     resolve_wallet_projection_writer_rocksdb_budget, validate_optional_data_dir,
 };
+pub use service_identity::{INGEST_SERVICE_NAME, ServiceIdentity};
 pub use startup_phase::{StartupPhase, StartupPhaseGuard};
 pub use transport::{
     DEFAULT_ZINDER_GRPC_CONNECT_TIMEOUT, InvalidZinderGrpcEndpoint, LazyZinderGrpcChannel,

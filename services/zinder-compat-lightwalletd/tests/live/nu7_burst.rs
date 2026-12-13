@@ -42,7 +42,7 @@ use zinder_query::{
 };
 use zinder_runtime::{
     ClientAddressSource, CorsOrigins, GrpcProxyProtocol, RangeAdmissionPolicy, Readiness,
-    ReadinessState, RuntimeService, SupervisedRuntime,
+    ReadinessState, SupervisedRuntime,
 };
 use zinder_source::{NodeAuth, NodeSource as _, NodeTarget, ZebraJsonRpcSource};
 use zinder_store::{
@@ -446,7 +446,7 @@ impl ServingMode {
     {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let endpoint = Endpoint::from_shared(format!("http://{}", listener.local_addr()?))?;
-        let runtime = SupervisedRuntime::new(RuntimeService::CompatLightwalletd);
+        let runtime = SupervisedRuntime::new(crate::runtime::SERVICE.name);
         let readiness = Readiness::new(ReadinessState::ready(Some(height)));
         let settings = BrowserListener {
             grpc_web: false,

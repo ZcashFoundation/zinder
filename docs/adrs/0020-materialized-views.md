@@ -69,9 +69,11 @@ this one, or [ADR-0019](0019-explorer-plane.md) for Explorer paging.
    supervisor drops an exited materializer without stopping the other roles
    and never requires it for readiness. The materializer there makes itself
    the kernel's first out-of-memory victim and pauses replay as the
-   container nears its limit, which does not cap its memory. Any other
-   role's exit, ingest's included, still drains the whole group; that shared
-   exit boundary is a limit of the single-process-group presets.
+   container nears its limit, which does not cap its memory. A core role's
+   exit, ingest's included, still drains the whole group; that shared exit
+   boundary is a limit of the single-process-group presets, and
+   [ADR-0015](0015-wallet-runtime-composition.md) decision 12 gives the rule
+   for every role.
 2. **One block context per height for every view a batch dispatches.** The
    materializer loads each block's facts once per batch from the canonical read
    interfaces at its admitted fence and passes them to every block-derived
@@ -540,6 +542,8 @@ observes in this layer.
   saturate the volume that ingest and wallet serving share.
 
 ## Revision history
+
+- 2026-12-13. Decision 1 limits the group drain to core role exits, following ADR-0015 decision 12 ([#1196](https://github.com/ZcashFoundation/zinder/issues/1196)).
 
 - 2026-12-12. Decision 5 scopes 1.x rebuilds to the changed views unless the container changes.
 

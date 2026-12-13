@@ -52,7 +52,25 @@ The three stores hold different things:
   spent outputs, address history, and balances. It is derived entirely from the
   canonical store and can be rebuilt from it.
 - The **materialized-view store** holds optional explorer aggregates, built by
-  `zinder-materializer`. It is rebuildable and isolated from wallet storage, so it never blocks wallet data reads when run separately. Under `zinder serve --preset explorer`, Explorer and Cipherscan share the supervisor's `/readyz` and fail-fast exit boundary.
+  `zinder-materializer`. It is rebuildable and isolated from wallet storage, so it never blocks wallet data reads when run separately.
+
+### Core and bundled roles
+
+The roles form two tiers:
+
+- **Core roles** build and serve the wallet index: `zinder-ingest`, `zinder-projector`, and `zinder-query`.
+- **Bundled roles** adapt that index for other consumers: `zinder-compat-lightwalletd`, `zinder-explorer`, `zinder-compat-cipherscan`, and `zinder-materializer`, which builds the Explorer's views.
+
+The tier decides what a role's exit takes down under a unified supervisor (`zinder serve` or `zinder index`):
+
+- When a core role exits, the supervisor drains every role and exits non-zero, so the orchestrator restarts the deployment.
+- When a bundled role exits beside `zinder-query`, it fails alone. The supervisor withdraws its capabilities from `/healthz` and stops waiting for it on `/readyz`, and every other role keeps running. The supervisor does not restart it, so its listener stays closed until the deployment restarts.
+- The materializer always fails alone. The Explorer keeps serving its canonical methods without the views.
+- A bundled reader that runs without `zinder-query` is the deployment's only reader, so its exit drains every role like a core role's exit. This applies to `zinder-compat-lightwalletd` in the `light-wallet` preset and to `zinder serve` on PostgreSQL, which runs one reader.
+
+While they run, every role except the materializer holds the supervisor's `/readyz` until it reports ready ([Supervisor endpoint](../reference/readiness.md#supervisor-endpoint-zinder-serve--zinder-index)). In the `wallet` and `explorer` presets, `zinder-compat-lightwalletd` fails alone, so its exit closes `:9067` while `/readyz` stays ready. Watch `zinder_supervisor_role_ready` for each role whose port you route to.
+
+One table in `services/zinder/src/roles.rs` defines every role: its name, service name, tier, entry point, startup gate, and whether it holds `/readyz`. The supervisor derives each role's exit scope from that table and the roles the preset launches, so a new bundled role needs one row.
 
 ### Logical architecture & presets
 

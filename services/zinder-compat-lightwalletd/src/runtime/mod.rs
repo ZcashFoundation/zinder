@@ -19,8 +19,8 @@ use zinder_query::{
     WalletServingReadiness, spawn_wallet_ingest_control_readiness_probe,
 };
 use zinder_runtime::{
-    ChainEventWake, MergedConfig, OpsHealthcheckArgs, OpsServerError, Readiness, RoleCommand,
-    RoleProcess, RuntimeService, StartupPhase, SupervisedRuntime,
+    ChainEventWake, ErrorChain, MergedConfig, OpsHealthcheckArgs, OpsServerError, Readiness,
+    RoleCommand, RoleProcess, ServiceIdentity, StartupPhase, SupervisedRuntime,
     install_metrics_recorder_for_service, load_role_config, run_role_process,
     spawn_ops_endpoint_for,
 };
@@ -109,6 +109,22 @@ pub enum Command {
     Healthcheck(OpsHealthcheckArgs),
 }
 
+/// How the shared runtime names this service and reports its fatal failure.
+pub const SERVICE: ServiceIdentity = ServiceIdentity {
+    name: "zinder-compat-lightwalletd",
+    default_ops_listen_addr: "127.0.0.1:9107",
+    log_run_failure,
+};
+
+fn log_run_failure(error: &ErrorChain<'_>) {
+    tracing::error!(
+        target: "zinder::compat_lightwalletd",
+        event = "compat_run_failed",
+        error = %error,
+        "compat run failed"
+    );
+}
+
 struct CompatLightwalletdRole;
 
 impl RoleProcess for CompatLightwalletdRole {
@@ -116,7 +132,7 @@ impl RoleProcess for CompatLightwalletdRole {
     type Subcommand = ();
     type Error = LightwalletdConfigError;
 
-    const SERVICE: RuntimeService = RuntimeService::CompatLightwalletd;
+    const SERVICE: ServiceIdentity = SERVICE;
 
     fn classify(mut cli: Cli) -> RoleCommand<Cli> {
         if let Some(Command::Healthcheck(args)) = cli.command.take() {
@@ -160,13 +176,13 @@ async fn run_lightwalletd(cli: Cli, merged: MergedConfig) -> Result<(), Lightwal
     }
     if lightwalletd_config.ops_listen_addr.is_some() {
         install_metrics_recorder_for_service(
-            RuntimeService::CompatLightwalletd,
+            SERVICE.name,
             env!("CARGO_PKG_VERSION"),
             encode_zinder_native_chain_name(lightwalletd_config.network),
         )
         .map_err(OpsServerError::from)?;
     }
-    let runtime = SupervisedRuntime::new(RuntimeService::CompatLightwalletd)
+    let runtime = SupervisedRuntime::new(SERVICE.name)
         .with_grpc_drain_timeout(lightwalletd_config.grpc_drain_timeout)
         .with_grpc_close_timeout(lightwalletd_config.grpc_close_timeout);
     let readiness = Readiness::default();
@@ -330,7 +346,7 @@ async fn execute_wallet(
         .with_ping(configured_ping(&lightwalletd_config, &cancel))
         .with_response_compression(lightwalletd_config.response_compression);
     let ops_handle = spawn_ops_endpoint_for(
-        RuntimeService::CompatLightwalletd,
+        SERVICE.name,
         lightwalletd_config.ops_listen_addr,
         env!("CARGO_PKG_VERSION"),
         encode_zinder_native_chain_name(lightwalletd_config.network),
@@ -534,7 +550,7 @@ async fn execute_light_wallet(
     let (node_tip_witness, node_tip_witness_handle) =
         spawn_configured_node_tip_witness(&lightwalletd_config, &cancel);
     let ops_handle = spawn_ops_endpoint_for(
-        RuntimeService::CompatLightwalletd,
+        SERVICE.name,
         lightwalletd_config.ops_listen_addr,
         env!("CARGO_PKG_VERSION"),
         encode_zinder_native_chain_name(lightwalletd_config.network),

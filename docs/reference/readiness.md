@@ -109,6 +109,8 @@ When running under the unified `zinder serve` (default `:9108`) or `zinder index
 - `/readyz`: aggregates every supervised role into `{"status":"ready"|"not_ready","mode":...,"preset":...,"network":...,"phase":"bootstrapping_canonical"|"catching_up_wallet_projection"|"waiting_for_serving_listeners"|"ready"|"shutting_down"|"failed","roles":[...]}` and returns HTTP 200 only once every required role answers its own `/readyz` with HTTP 200. When a required role reports heights, `current_height` is the lowest of them and `target_height` the highest.
 
   Each `roles` entry has `role`, `required`, `state` (`starting`, `ready`, `not_ready`, `exited`, or `stopped`), and `ready`. It adds `cause` exactly as the role's `/readyz` reports it, detail included, and `phase`, `current_height`, and `target_height` when the role reports them. `detail` carries the exit status once the role has exited, or the parse error when the role answers with a body the supervisor cannot read; the role's HTTP status still decides its `ready`.
+
+  `required` is true for every role except `zinder-materializer`. A role that fails alone, such as a bundled role beside `zinder-query`, stops being required when it exits: its entry reports `state: "exited"` and `required: false`, and `/healthz` stops advertising its capabilities. Any other exit drains every role and reports `phase: "failed"`. [Core and bundled roles](../architecture/overview.md#core-and-bundled-roles) describes which exits fail alone.
 - `/metrics`: exports `zinder_supervisor_ready` and `zinder_supervisor_role_ready` alongside scraped child role metrics.
 
 ## Container healthcheck
@@ -655,7 +657,7 @@ RocksDB readers stop serving in these cases:
 - **Ingest stops.** Readers lose the writer's status RPC and keep serving for
   `storage.serving_pair_staleness_ceiling_ms`, 5 minutes by default. Then
   they report `writer_status_unavailable` and refuse traffic (and under
-  `zinder serve`, an unexpected child exit triggers fail-fast shutdown so the
+  `zinder serve`, an unexpected ingest exit drains every role so the
   orchestrator restarts cleanly).
 - **Ingest restarts while the node is down.** Ingest needs a node to start and
   to confirm its tip. Readers report `canonical_tip_unconfirmed` until it

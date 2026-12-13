@@ -20,6 +20,8 @@ use zinder_projector::{
 };
 use zinder_runtime::DeploymentProfile;
 
+use crate::roles::ServiceRole;
+
 /// Top-level command-line interface for the unified `zinder` runtime.
 #[derive(Debug, Parser)]
 #[command(name = "zinder")]
@@ -111,59 +113,6 @@ impl Preset {
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         self.deployment_profile().as_str()
-    }
-}
-
-/// Individual runtime role executable via `zinder run <role>`.
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, ValueEnum)]
-pub enum ServiceRole {
-    /// Canonical store writer and indexer (`zinder-ingest`).
-    Ingest,
-    /// Wallet projection writer (`zinder-projector`).
-    #[value(alias = "wallet-index")]
-    Projector,
-    /// Materialized-view writer for the Explorer (`zinder-materializer`).
-    Materializer,
-    /// Native `WalletQuery` `gRPC` reader (`zinder-query`).
-    #[value(alias = "wallet-grpc")]
-    Query,
-    /// Lightwalletd-compatible `gRPC` reader (`zinder-compat-lightwalletd`).
-    #[value(name = "compat-lightwalletd", alias = "lightwalletd")]
-    CompatLightwalletd,
-    /// Explorer materialized-view `gRPC` reader (`zinder-explorer`).
-    Explorer,
-    /// Cipherscan-compatible REST adapter (`zinder-compat-cipherscan`).
-    #[value(name = "compat-cipherscan", alias = "cipherscan")]
-    CompatCipherscan,
-}
-
-impl ServiceRole {
-    /// Returns the underlying service binary name passed to role entrypoints.
-    #[must_use]
-    pub const fn binary_name(self) -> &'static str {
-        match self {
-            Self::Ingest => "zinder-ingest",
-            Self::Projector => "zinder-projector",
-            Self::Materializer => "zinder-materializer",
-            Self::Query => "zinder-query",
-            Self::CompatLightwalletd => "zinder-compat-lightwalletd",
-            Self::Explorer => "zinder-explorer",
-            Self::CompatCipherscan => "zinder-compat-cipherscan",
-        }
-    }
-
-    /// Returns a concise role label for status payloads, logs, and diagnostics.
-    #[must_use]
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::Ingest => "ingest",
-            Self::Projector => "projector",
-            Self::Materializer => "materializer",
-            Self::Query => "query",
-            Self::CompatLightwalletd => "compat-lightwalletd",
-            Self::Explorer => "explorer",
-            Self::CompatCipherscan => "compat-cipherscan",
-        }
     }
 }
 

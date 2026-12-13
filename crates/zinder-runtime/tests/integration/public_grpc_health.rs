@@ -15,7 +15,7 @@ use tonic_reflection::pb::v1alpha::{
 };
 use zinder_runtime::{
     ClientAddressSource, OpsEndpointHandle, OpsServer, Readiness, ReadinessCause, ReadinessState,
-    RuntimeService, ShutdownRequest, SupervisedRuntime, SupervisedTasks, spawn_ops_endpoint,
+    ShutdownRequest, SupervisedRuntime, SupervisedTasks, spawn_ops_endpoint,
 };
 use zinder_testkit::{PublicListenerProbe, next_watch_status, watch_ends};
 
@@ -59,7 +59,7 @@ impl TestListener {
 /// start the drain while readiness still admits traffic.
 async fn serve(initial: ReadinessState) -> Result<TestListener> {
     let readiness = Readiness::new(initial);
-    let runtime = SupervisedRuntime::new(RuntimeService::Query);
+    let runtime = SupervisedRuntime::new("zinder-query");
     let gated = tonic_reflection::server::Builder::configure()
         .register_encoded_file_descriptor_set(zinder_proto::ZINDER_V1_FILE_DESCRIPTOR_SET)
         .build_v1alpha()?;

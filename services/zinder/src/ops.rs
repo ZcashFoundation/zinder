@@ -25,7 +25,7 @@ use zinder_runtime::{
     ServedChainStatus, install_metrics_recorder, serve_http,
 };
 
-use crate::cli::ServiceRole;
+use crate::roles::ServiceRole;
 
 const OPS_MAX_REQUEST_BODY_BYTES: usize = 4 * 1024;
 const OPS_MAX_CONNECTIONS: usize = 64;
@@ -229,8 +229,11 @@ impl SharedOpsState {
 
     fn public_status(&self) -> OpsStatus {
         let guard = self.inner.read();
-        let served_chain = [ServiceRole::Query, ServiceRole::CompatLightwalletd]
+        // The role table's order decides which reader's chain the
+        // supervisor reports when several report one.
+        let served_chain = ServiceRole::ALL
             .iter()
+            .filter(|role| role.definition().reports_served_chain)
             .find_map(|role| {
                 guard
                     .roles
@@ -534,7 +537,7 @@ async fn aggregate_prometheus_metrics(
     for &(role, addr) in targets {
         if let Ok((StatusCode::OK, body)) = http_get_localhost(addr, "/metrics").await {
             let _ = writeln!(output, "# child_role: {}", role.label());
-            append_prometheus_section(&mut output, &body, role.binary_name(), &mut seen_headers);
+            append_prometheus_section(&mut output, &body, role.service_name(), &mut seen_headers);
         }
     }
     output

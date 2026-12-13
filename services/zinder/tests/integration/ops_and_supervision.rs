@@ -11,8 +11,8 @@ use std::{
 use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use zinder::{
-    cli::ServiceRole,
     ops::{RoleOpsSnapshot, SharedOpsState, StartupStage, spawn_supervisor_ops},
+    roles::ServiceRole,
 };
 use zinder_core::Network;
 use zinder_materialized_views::{

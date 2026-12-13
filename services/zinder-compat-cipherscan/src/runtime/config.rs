@@ -7,7 +7,7 @@ use zinder_core::Network;
 use zinder_runtime::{
     BearerToken, BearerTokenConnectError, BearerTokenError, CipherscanSection, ConfigError,
     ConfigLoader, DEFAULT_ALLOW_PUBLIC_BIND, InvalidZinderGrpcEndpoint, NetworkSection, OpsSection,
-    OpsServerError, RedactedUrl, RuntimeService, SecretInput, SecuritySection, ZinderConfig,
+    OpsServerError, RedactedUrl, SecretInput, SecuritySection, ZinderConfig,
     guard_optional_serving_bind, guard_serving_bind, parse_socket_addr, resolve_allow_public_bind,
     resolve_ops_listen_addr, resolve_optional_bearer_token, validate_optional_path,
     validate_zinder_grpc_endpoint,
@@ -151,7 +151,7 @@ fn load_cipherscan_config_from_loader(
     overrides: CipherscanConfigOverrides,
 ) -> Result<CipherscanConfig, CipherscanConfigError> {
     let raw: ZinderConfig = loader
-        .with_ops_section(RuntimeService::CompatCipherscan)?
+        .with_ops_section(crate::runtime::SERVICE)?
         .with_security_section()?
         .with_override_if("network.name", overrides.network)?
         .with_override_if(

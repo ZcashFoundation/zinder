@@ -18,8 +18,9 @@ use zinder_runtime::{
 };
 
 use crate::{
-    cli::{Preset, ServiceRole},
+    cli::Preset,
     healthcheck::DEFAULT_SUPERVISOR_OPS_LISTEN_ADDR,
+    roles::{FailureScope, ServiceRole},
 };
 
 use super::{
@@ -84,8 +85,9 @@ pub(super) fn build_supervision_plan(
     )?;
 
     let mut roles = Vec::with_capacity(active_roles.len());
-    for role in active_roles {
-        roles.push(build_role_spec(role, &base_config, &wiring)?);
+    for &role in &active_roles {
+        let failure_scope = role.failure_scope(&active_roles);
+        roles.push(build_role_spec(role, failure_scope, &base_config, &wiring)?);
     }
 
     Ok(SupervisionPlan {
@@ -518,6 +520,7 @@ const fn loopback_target(addr: SocketAddr) -> SocketAddr {
 
 fn build_role_spec(
     role: ServiceRole,
+    failure_scope: FailureScope,
     base: &ZinderConfig,
     wiring: &DerivedWiring,
 ) -> Result<RoleLaunchSpec, UnifiedConfigError> {
@@ -534,9 +537,7 @@ fn build_role_spec(
         role,
         non_secret_toml,
         secret_env,
-        // The views are optional: the materializer's readiness never holds
-        // the supervisor's, so wallet roles serve without it.
-        required_for_readyz: role != ServiceRole::Materializer,
+        failure_scope,
         validation_config,
     })
 }

@@ -14,13 +14,13 @@ use zinder_runtime::{
     DEFAULT_ALLOW_PUBLIC_BIND, DeploymentProfile, DeploymentSection, GrpcProxyProtocol,
     IngestControlSection, NetworkSection, OpsSection, OpsServerError, PublicGrpcTls, QuerySection,
     RangeAdmissionPolicy, RedactedCidrs, ResolvedCanonicalSecondaryStorage,
-    ResolvedIngestControlReader, ResponseCompression, RuntimeService, SecuritySection,
-    StorageSection, WalletSection, ZinderConfig, derive_canonical_path,
-    derive_canonical_secondary_path, derive_wallet_path, derive_wallet_secondary_path,
-    guard_optional_serving_bind, guard_public_grpc_bind, parse_socket_addr, require_field,
-    resolve_allow_public_bind, resolve_canonical_secondary_storage, resolve_ingest_control_reader,
-    resolve_ops_listen_addr, resolve_wallet_projection_reader_rocksdb_budget,
-    section_defaults::DEFAULT_DATA_DIR, validate_optional_data_dir, validate_optional_path,
+    ResolvedIngestControlReader, ResponseCompression, SecuritySection, StorageSection,
+    WalletSection, ZinderConfig, derive_canonical_path, derive_canonical_secondary_path,
+    derive_wallet_path, derive_wallet_secondary_path, guard_optional_serving_bind,
+    guard_public_grpc_bind, parse_socket_addr, require_field, resolve_allow_public_bind,
+    resolve_canonical_secondary_storage, resolve_ingest_control_reader, resolve_ops_listen_addr,
+    resolve_wallet_projection_reader_rocksdb_budget, section_defaults::DEFAULT_DATA_DIR,
+    validate_optional_data_dir, validate_optional_path,
 };
 use zinder_source::{NodeFallbackSections, NodeSection, NodeTarget};
 use zinder_store::{
@@ -212,7 +212,7 @@ fn load_query_config_from_loader(
     overrides: QueryConfigOverrides,
 ) -> Result<QueryConfig, QueryConfigError> {
     let raw_config: ZinderConfig = loader
-        .with_ops_section(RuntimeService::Query)?
+        .with_ops_section(crate::runtime::SERVICE)?
         .with_security_section()?
         .with_override_if("network.name", overrides.network)?
         .with_override_path_if("storage.path", overrides.canonical_primary_path)?

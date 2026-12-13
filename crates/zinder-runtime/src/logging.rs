@@ -29,7 +29,7 @@ use tracing_subscriber::{
     util::SubscriberInitExt as _,
 };
 
-use crate::{ConfigLoader, MergedConfig, ObservabilityConfig, RuntimeService};
+use crate::{ConfigLoader, MergedConfig, ObservabilityConfig};
 
 const LOG_FILTER_ENV_VAR: &str = "RUST_LOG";
 const DEFAULT_LOG_FILTER: &str = "info";
@@ -108,7 +108,7 @@ pub fn install_tracing_subscriber() -> Result<(), TracingSubscriberError> {
 /// diagnostics for source loading versus `[observability]` validation and
 /// never echoing secret URLs or tokens.
 pub fn install_runtime_tracing_from_sources(
-    service: RuntimeService,
+    service_name: &'static str,
     config_path: Option<&Path>,
 ) -> Result<(RuntimeTracing, MergedConfig), TracingSubscriberError> {
     let env_filter = log_filter()?;
@@ -121,7 +121,7 @@ pub fn install_runtime_tracing_from_sources(
         .deserialize()
         .map_err(|_| TracingSubscriberError::ObservabilityConfig)?;
     set_wallet_rpc_log_sampling_rate(config.observability.wallet_rpc_log_sampling_rate());
-    let provider = trace_provider(service.binary_name(), &config.observability)?;
+    let provider = trace_provider(service_name, &config.observability)?;
     if let Some(provider) = provider.as_ref() {
         tracing_subscriber::registry()
             .with(
@@ -712,7 +712,7 @@ mod export_tests {
             ),
         )?;
         let (tracing, _merged) =
-            install_runtime_tracing_from_sources(RuntimeService::Query, Some(config_file.path()))?;
+            install_runtime_tracing_from_sources("zinder-query", Some(config_file.path()))?;
         let control_listener = TcpListener::bind("127.0.0.1:0").await?;
         let control_addr = control_listener.local_addr()?;
         let control = tokio::spawn(

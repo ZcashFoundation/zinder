@@ -19,13 +19,13 @@ use zinder_store::{CanonicalStoreError, RocksDbCanonicalStore, is_missing_table_
 use zinder_wallet_rocksdb::{RocksDbWalletError, RocksDbWalletSecondary};
 
 use crate::{
-    cli::ServiceRole,
     config::{RoleLaunchSpec, SupervisionPlan},
     ops::{
         ChildReadyz, ChildReadyzPayload, RoleOpsSnapshot, SharedOpsState, StartupStage,
         SupervisorOpsError, SupervisorOpsHandle, fetch_child_capabilities, fetch_child_readyz,
         fetch_child_served_chain, spawn_supervisor_ops,
     },
+    roles::{FailureScope, ServiceRole, StartupGateRule},
 };
 
 const STARTUP_POLL_INTERVAL: Duration = Duration::from_millis(100);
@@ -95,6 +95,14 @@ struct ManagedChild {
     isolated_process_group: bool,
 }
 
+impl ManagedChild {
+    /// Whether the role exited and the supervisor dropped it, which happens
+    /// only to a role whose failure is its own.
+    fn exited(&self) -> bool {
+        self.snapshot.state == "exited"
+    }
+}
+
 enum StartupGate {
     None,
     CanonicalPrimaryAndControl {
@@ -115,6 +123,37 @@ enum StartupGate {
 }
 
 impl StartupGate {
+    /// Resolves the gate the role table sets after `role` against the plan's
+    /// wiring. A gate the plan does not wire opens at once.
+    fn after(role: ServiceRole, plan: &SupervisionPlan) -> Self {
+        let listening = |addr: Option<SocketAddr>| {
+            addr.map_or(Self::None, |addr| Self::TcpEndpoint {
+                addr: loopback_connect_addr(addr),
+            })
+        };
+        match role.definition().startup_gate {
+            StartupGateRule::None => Self::None,
+            StartupGateRule::CanonicalWriterListening => {
+                plan.ingest_control_addr.map_or(Self::None, |control_addr| {
+                    Self::CanonicalPrimaryAndControl {
+                        canonical_path: plan.canonical_path.clone(),
+                        control_addr: loopback_connect_addr(control_addr),
+                    }
+                })
+            }
+            StartupGateRule::WalletPrimaryReady => {
+                plan.wallet_path.clone().map_or(Self::None, |wallet_path| {
+                    Self::WalletPrimaryReady {
+                        wallet_path,
+                        network: plan.network,
+                    }
+                })
+            }
+            StartupGateRule::WalletQueryListening => listening(plan.query_listen_addr),
+            StartupGateRule::ExplorerQueryListening => listening(plan.explorer_listen_addr),
+        }
+    }
+
     /// How often the supervisor checks this gate. A wallet store probe opens
     /// `RocksDB` read-only, so it runs at the store poll interval.
     const fn poll_interval(&self) -> Duration {
@@ -137,7 +176,11 @@ pub async fn run_supervision(plan: SupervisionPlan) -> Result<(), SupervisorErro
         .zip(&ops_ports)
         .map(|(spec, port)| {
             let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), *port);
-            RoleOpsSnapshot::starting(spec.role, spec.required_for_readyz, Some(addr))
+            RoleOpsSnapshot::starting(
+                spec.role,
+                spec.role.definition().gates_readiness,
+                Some(addr),
+            )
         })
         .collect();
     let shared_ops = SharedOpsState::new(
@@ -208,8 +251,11 @@ fn prepare_managed_children(
         let config_file = dir.join(format!("{}.toml", spec.role.label()));
         write_private_config(&config_file, &spec.non_secret_toml)?;
         let ops_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), *port);
-        let snapshot =
-            RoleOpsSnapshot::starting(spec.role, spec.required_for_readyz, Some(ops_addr));
+        let snapshot = RoleOpsSnapshot::starting(
+            spec.role,
+            spec.role.definition().gates_readiness,
+            Some(ops_addr),
+        );
         children.push(ManagedChild {
             spec: spec.clone(),
             config_file,
@@ -273,8 +319,8 @@ async fn start_children(
             ops_addr = %managed[idx].ops_addr,
             "spawned supervised role"
         );
-        let gate = startup_gate_after(role, plan);
-        wait_for_gate(managed, &gate, shared_ops, cancel).await?;
+        let gate = StartupGate::after(role, plan);
+        wait_for_gate(managed, idx, &gate, shared_ops, cancel).await?;
     }
 
     Ok(())
@@ -520,61 +566,19 @@ fn can_retry_store_probe(error: &SupervisorError) -> bool {
     )
 }
 
-fn startup_gate_after(role: ServiceRole, plan: &SupervisionPlan) -> StartupGate {
-    match role {
-        ServiceRole::Ingest => plan
-            .ingest_control_addr
-            .map_or(StartupGate::None, |control_addr| {
-                StartupGate::CanonicalPrimaryAndControl {
-                    canonical_path: plan.canonical_path.clone(),
-                    control_addr: loopback_connect_addr(control_addr),
-                }
-            }),
-        ServiceRole::Projector => {
-            plan.wallet_path
-                .clone()
-                .map_or(StartupGate::None, |wallet_path| {
-                    StartupGate::WalletPrimaryReady {
-                        wallet_path,
-                        network: plan.network,
-                    }
-                })
-        }
-        ServiceRole::Query => {
-            plan.query_listen_addr
-                .map_or(StartupGate::None, |addr| StartupGate::TcpEndpoint {
-                    addr: loopback_connect_addr(addr),
-                })
-        }
-        ServiceRole::Explorer => {
-            plan.explorer_listen_addr
-                .map_or(StartupGate::None, |addr| StartupGate::TcpEndpoint {
-                    addr: loopback_connect_addr(addr),
-                })
-        }
-        // Nothing waits for the materializer: the Explorer attaches its views
-        // once they exist.
-        ServiceRole::Materializer
-        | ServiceRole::CompatLightwalletd
-        | ServiceRole::CompatCipherscan => StartupGate::None,
-    }
-}
-
-/// Roles whose unexpected exit the supervisor drops instead of draining the
-/// group, because no other role depends on them.
-const fn role_is_optional(role: ServiceRole) -> bool {
-    matches!(role, ServiceRole::Materializer)
-}
-
+/// Waits until `gate`, set after the role at `owner`, opens. A role whose
+/// failure is its own can exit before its gate opens; the roles after it then
+/// start without it.
 async fn wait_for_gate(
     managed: &mut [ManagedChild],
+    owner: usize,
     gate: &StartupGate,
     shared_ops: &SharedOpsState,
     cancel: &CancellationToken,
 ) -> Result<(), SupervisorError> {
     while !cancel.is_cancelled() {
         poll_children_and_publish(managed, shared_ops).await?;
-        if gate_satisfied(gate).await? {
+        if managed.get(owner).is_some_and(ManagedChild::exited) || gate_satisfied(gate).await? {
             return Ok(());
         }
         tokio::select! {
@@ -698,12 +702,16 @@ async fn poll_children_and_publish(
                 entry.snapshot.ready = false;
                 entry.snapshot.served_chain = None;
                 entry.snapshot.detail = Some(format!("exited with {status}"));
-                if role_is_optional(entry.spec.role) {
+                if entry.spec.failure_scope == FailureScope::Role {
+                    // Its routes leave with it, so the supervisor stops
+                    // advertising its capabilities and waiting for it.
+                    entry.snapshot.capabilities.clear();
+                    entry.snapshot.required = false;
                     tracing::error!(
                         target: "zinder::supervisor",
                         role = entry.spec.role.label(),
                         status = %status,
-                        "supervised optional role exited; the other roles keep running"
+                        "supervised role exited; its routes are withdrawn and the other roles keep running"
                     );
                     entry.process = None;
                     continue;
@@ -735,10 +743,7 @@ async fn poll_children_and_publish(
 }
 
 async fn refresh_child_snapshot(entry: &mut ManagedChild) {
-    let serves_wallet_chain = matches!(
-        entry.spec.role,
-        ServiceRole::Query | ServiceRole::CompatLightwalletd
-    );
+    let serves_wallet_chain = entry.spec.role.definition().reports_served_chain;
     let (readyz, served_chain) = tokio::join!(fetch_child_readyz(entry.ops_addr), async {
         if serves_wallet_chain {
             fetch_child_served_chain(entry.ops_addr).await
@@ -786,21 +791,21 @@ async fn refresh_child_snapshot(entry: &mut ManagedChild) {
 }
 
 fn compute_startup_stage(managed: &[ManagedChild]) -> StartupStage {
-    let role_ready = |kind: ServiceRole| -> bool {
+    // The role table's order decides which stage wins when several roles
+    // that name one are not ready yet.
+    let pending_stage = ServiceRole::ALL.iter().find_map(|&role| {
+        let stage = role.definition().startup_stage?;
         managed
             .iter()
-            .find(|entry| entry.spec.role == kind)
-            .is_none_or(|entry| entry.snapshot.ready)
-    };
-    if !role_ready(ServiceRole::Ingest) {
-        return StartupStage::BootstrappingCanonical;
-    }
-    if !role_ready(ServiceRole::Projector) {
-        return StartupStage::CatchingUpWalletProjection;
+            .any(|entry| entry.spec.role == role && !entry.snapshot.ready)
+            .then_some(stage)
+    });
+    if let Some(stage) = pending_stage {
+        return stage;
     }
     if managed
         .iter()
-        .any(|entry| entry.spec.required_for_readyz && !entry.snapshot.ready)
+        .any(|entry| entry.snapshot.required && !entry.snapshot.ready)
     {
         return StartupStage::WaitingForServingListeners;
     }
@@ -918,7 +923,7 @@ mod tests {
                 role,
                 non_secret_toml: String::new(),
                 secret_env: std::collections::BTreeMap::new(),
-                required_for_readyz: true,
+                failure_scope: FailureScope::Deployment,
                 validation_config: zinder_runtime::ZinderConfig::default(),
             },
             config_file: PathBuf::new(),
@@ -1015,7 +1020,14 @@ mod tests {
         Ok(())
     }
 
+    /// A child running `script`, with the failure scope its role has in the
+    /// `explorer` preset's writer plan.
     fn managed_child(role: ServiceRole, script: &str) -> std::io::Result<ManagedChild> {
+        let failure_scope = role.failure_scope(&[
+            ServiceRole::Ingest,
+            ServiceRole::Materializer,
+            ServiceRole::Projector,
+        ]);
         let process = tokio::process::Command::new("sh")
             .arg("-c")
             .arg(script)
@@ -1030,13 +1042,13 @@ mod tests {
                 role,
                 non_secret_toml: String::new(),
                 secret_env: std::collections::BTreeMap::new(),
-                required_for_readyz: role != ServiceRole::Materializer,
+                failure_scope,
                 validation_config: zinder_runtime::ZinderConfig::default(),
             },
             config_file: PathBuf::new(),
             ops_addr,
             process: Some(process),
-            snapshot: RoleOpsSnapshot::starting(role, role != ServiceRole::Materializer, None),
+            snapshot: RoleOpsSnapshot::starting(role, role.definition().gates_readiness, None),
             #[cfg(target_os = "linux")]
             isolated_process_group: false,
         })
@@ -1104,25 +1116,6 @@ mod tests {
                 }
                 Ok(()) => tokio::time::sleep(Duration::from_millis(20)).await,
             }
-        }
-    }
-
-    #[test]
-    fn only_the_materializer_leaves_the_group_running_when_it_exits() {
-        assert!(role_is_optional(ServiceRole::Materializer));
-        for role in [
-            ServiceRole::Ingest,
-            ServiceRole::Projector,
-            ServiceRole::Query,
-            ServiceRole::CompatLightwalletd,
-            ServiceRole::Explorer,
-            ServiceRole::CompatCipherscan,
-        ] {
-            assert!(
-                !role_is_optional(role),
-                "{} must drain the group",
-                role.label()
-            );
         }
     }
 
@@ -1210,11 +1203,11 @@ mod tests {
             (Ipv4Addr::LOCALHOST, 0).into(),
         )];
         let shared = shared_ops(&managed);
-        let gate = startup_gate_after(ServiceRole::Projector, &plan);
+        let gate = StartupGate::after(ServiceRole::Projector, &plan);
 
         tokio::time::timeout(
             Duration::from_secs(5),
-            wait_for_gate(&mut managed, &gate, &shared, &CancellationToken::new()),
+            wait_for_gate(&mut managed, 0, &gate, &shared, &CancellationToken::new()),
         )
         .await
         .map_err(|_| eyre::eyre!("readers waited for the projector to report ready"))??;
@@ -1230,7 +1223,7 @@ mod tests {
         let sandbox = TempDir::new()?;
         let plan = wallet_serve_plan(sandbox.path())?;
         let wallet_path = planned_wallet_path(&plan)?;
-        let gate = startup_gate_after(ServiceRole::Projector, &plan);
+        let gate = StartupGate::after(ServiceRole::Projector, &plan);
         assert!(!gate_satisfied(&gate).await?);
 
         let ready_path = sandbox.path().join("ready-wallet");
@@ -1266,7 +1259,7 @@ mod tests {
         std::fs::write(wallet_path.join("CURRENT"), "MANIFEST-000001\n")?;
         assert!(RocksDbWalletSecondary::primary_is_ready(wallet_path, plan.network).is_err());
 
-        let gate = startup_gate_after(ServiceRole::Projector, &plan);
+        let gate = StartupGate::after(ServiceRole::Projector, &plan);
         assert!(!gate_satisfied(&gate).await?);
         assert_eq!(gate.poll_interval(), STORE_POLL_INTERVAL);
         Ok(())
@@ -1300,11 +1293,289 @@ mod tests {
                 checked += 1;
             }
             waits_for_a_listener |= matches!(
-                startup_gate_after(spec.role, &plan),
+                StartupGate::after(spec.role, &plan),
                 StartupGate::TcpEndpoint { .. }
             );
         }
         assert_eq!(checked, 3);
+        Ok(())
+    }
+
+    /// Starts a stand-in for `spec`'s role: a running process, and an ops
+    /// endpoint that reports ready and advertises `capabilities`.
+    async fn running_role(
+        spec: &RoleLaunchSpec,
+        capabilities: &[&'static str],
+    ) -> eyre::Result<(ManagedChild, zinder_runtime::OpsEndpointHandle)> {
+        let endpoint = zinder_runtime::spawn_ops_endpoint(
+            (Ipv4Addr::LOCALHOST, 0).into(),
+            zinder_runtime::OpsServer {
+                service_name: spec.role.service_name(),
+                service_version: env!("CARGO_PKG_VERSION"),
+                network_name: "zcash-regtest",
+                advertised_capabilities: Arc::from(capabilities),
+            },
+            zinder_runtime::Readiness::new(zinder_runtime::ReadinessState::ready(None)),
+        )
+        .await?;
+        let ops_addr = endpoint.local_addr()?;
+        let process = tokio::process::Command::new("sh")
+            .arg("-c")
+            .arg("sleep 30")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()?;
+        let child = ManagedChild {
+            spec: spec.clone(),
+            config_file: PathBuf::new(),
+            ops_addr,
+            process: Some(process),
+            snapshot: RoleOpsSnapshot::starting(
+                spec.role,
+                spec.role.definition().gates_readiness,
+                Some(ops_addr),
+            ),
+            #[cfg(target_os = "linux")]
+            isolated_process_group: false,
+        };
+        Ok((child, endpoint))
+    }
+
+    /// Answers `path` on the supervisor's operational endpoint over `shared`.
+    async fn supervisor_get(
+        shared: &SharedOpsState,
+        path: &str,
+    ) -> eyre::Result<(StatusCode, serde_json::Value)> {
+        let supervisor =
+            spawn_supervisor_ops((Ipv4Addr::LOCALHOST, 0).into(), shared.clone()).await?;
+        let (status, body) = crate::ops::http_get_localhost(supervisor.local_addr()?, path)
+            .await
+            .map_err(|error| eyre::eyre!(error))?;
+        supervisor.shutdown().await?;
+        Ok((status, serde_json::from_str(&body)?))
+    }
+
+    fn readyz_role(
+        readyz: &serde_json::Value,
+        role: ServiceRole,
+    ) -> eyre::Result<&serde_json::Value> {
+        readyz["roles"]
+            .as_array()
+            .and_then(|roles| roles.iter().find(|entry| entry["role"] == role.label()))
+            .ok_or_else(|| eyre::eyre!("{} is missing from /readyz", role.label()))
+    }
+
+    fn advertises(healthz: &serde_json::Value, capability: &str) -> bool {
+        healthz["capabilities"]
+            .as_array()
+            .is_some_and(|capabilities| capabilities.iter().any(|entry| entry == capability))
+    }
+
+    /// Kills the running `role` in `managed` and polls until the supervisor
+    /// drops it.
+    async fn kill_and_await_drop(
+        managed: &mut [ManagedChild],
+        shared: &SharedOpsState,
+        role: ServiceRole,
+    ) -> eyre::Result<()> {
+        let index = managed
+            .iter()
+            .position(|entry| entry.spec.role == role)
+            .ok_or_else(|| eyre::eyre!("{} is not planned", role.label()))?;
+        managed[index]
+            .process
+            .as_mut()
+            .ok_or_else(|| eyre::eyre!("{} is not running", role.label()))?
+            .start_kill()?;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while !managed[index].exited() {
+            poll_children_and_publish(managed, shared).await?;
+            if tokio::time::Instant::now() >= deadline {
+                return Err(eyre::eyre!("the {} exit was never observed", role.label()));
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        Ok(())
+    }
+
+    /// Killing the Explorer or Cipherscan in the `RocksDB` `explorer` preset
+    /// leaves the wallet ready.
+    ///
+    /// The supervisor's `/readyz` waits for both roles while they run. An
+    /// exit withdraws only that role's routes and readiness: every other role
+    /// keeps running and the supervisor's `/readyz` stays ready.
+    #[tokio::test]
+    async fn killing_the_explorer_or_cipherscan_leaves_the_wallet_ready() -> eyre::Result<()> {
+        use zinder_proto::capabilities::EXPLORER_SERVER_INFO_V1;
+
+        let sandbox = TempDir::new()?;
+        let plan = serve_plan(sandbox.path(), crate::cli::Preset::Explorer)?;
+        for killed in [ServiceRole::Explorer, ServiceRole::CompatCipherscan] {
+            let mut managed = Vec::new();
+            let mut endpoints = Vec::new();
+            for spec in &plan.roles {
+                let capabilities: &[&'static str] = if spec.role == killed {
+                    &[EXPLORER_SERVER_INFO_V1]
+                } else {
+                    &[]
+                };
+                let (child, endpoint) = running_role(spec, capabilities).await?;
+                managed.push(child);
+                endpoints.push(endpoint);
+            }
+            let shared = shared_ops(&managed);
+            poll_children_and_publish(&mut managed, &shared).await?;
+            let (status, readyz) = supervisor_get(&shared, "/readyz").await?;
+            assert_eq!(status, StatusCode::OK, "{readyz}");
+            assert_eq!(readyz_role(&readyz, killed)?["required"], true, "{readyz}");
+            assert!(advertises(
+                &supervisor_get(&shared, "/healthz").await?.1,
+                EXPLORER_SERVER_INFO_V1
+            ));
+
+            kill_and_await_drop(&mut managed, &shared, killed).await?;
+
+            let (status, readyz) = supervisor_get(&shared, "/readyz").await?;
+            assert_eq!(status, StatusCode::OK, "{readyz}");
+            assert_eq!(readyz["status"], "ready");
+            assert_eq!(readyz["phase"], "ready");
+            let killed_role = readyz_role(&readyz, killed)?;
+            assert_eq!(killed_role["state"], "exited", "{readyz}");
+            assert_eq!(killed_role["required"], false, "{readyz}");
+            assert!(
+                !advertises(
+                    &supervisor_get(&shared, "/healthz").await?.1,
+                    EXPLORER_SERVER_INFO_V1
+                ),
+                "the killed {} still advertises its capability",
+                killed.label()
+            );
+            for entry in &mut managed {
+                if entry.spec.role != killed {
+                    let process = entry
+                        .process
+                        .as_mut()
+                        .ok_or_else(|| eyre::eyre!("{} was dropped", entry.spec.role.label()))?;
+                    assert!(
+                        process.try_wait()?.is_none(),
+                        "{} stopped",
+                        entry.spec.role.label()
+                    );
+                }
+            }
+            for endpoint in endpoints {
+                endpoint.shutdown().await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The Explorer as the deployment's only PostgreSQL reader stops the
+    /// deployment when it exits, so the supervisor withdraws readiness.
+    #[tokio::test]
+    async fn the_explorer_as_the_only_postgres_reader_withdraws_readiness_when_it_exits()
+    -> eyre::Result<()> {
+        let scope = crate::config::ConfigScope::serve(crate::cli::ConfigScopeArgs {
+            preset: Some(crate::cli::Preset::Explorer),
+            readers_only: true,
+            full_blocks: false,
+            data_dir: None,
+            config_path: None,
+        });
+        let plan = crate::config::prepare_supervision_plan_with_env(
+            &scope,
+            [
+                ("ZINDER_NETWORK__NAME", "zcash-testnet"),
+                ("ZINDER_NODE__JSON_RPC_ADDR", "http://127.0.0.1:18232"),
+                ("ZINDER_STORAGE__ENGINE", "postgres"),
+                ("ZINDER_STORAGE__POSTGRES__SSL_MODE", "disable"),
+                (
+                    "ZINDER_STORAGE__POSTGRES__READ_URL",
+                    "postgres://reader:read-secret@127.0.0.1:6432/zinder",
+                ),
+                ("ZINDER_STORAGE__SEGMENT_STORE__BACKEND", "s3"),
+                (
+                    "ZINDER_STORAGE__SEGMENT_STORE__ENDPOINT",
+                    "https://r2.example.invalid",
+                ),
+                ("ZINDER_STORAGE__SEGMENT_STORE__BUCKET", "zinder-segments"),
+                ("ZINDER_STORAGE__SEGMENT_STORE__ACCESS_KEY_ID", "s3-key"),
+                (
+                    "ZINDER_STORAGE__SEGMENT_STORE__SECRET_ACCESS_KEY",
+                    "s3-secret",
+                ),
+            ]
+            .map(|(name, entry)| (name.to_owned(), entry.to_owned())),
+        )?;
+        let [spec] = plan.roles.as_slice() else {
+            return Err(eyre::eyre!("expected one role, planned {:?}", plan.roles));
+        };
+        assert_eq!(spec.role, ServiceRole::Explorer);
+        assert_eq!(spec.failure_scope, FailureScope::Deployment);
+
+        let (child, endpoint) = running_role(spec, &[]).await?;
+        let mut managed = vec![child];
+        let shared = shared_ops(&managed);
+        poll_children_and_publish(&mut managed, &shared).await?;
+        assert_eq!(supervisor_get(&shared, "/readyz").await?.0, StatusCode::OK);
+
+        managed[0]
+            .process
+            .as_mut()
+            .ok_or_else(|| eyre::eyre!("the Explorer is not running"))?
+            .start_kill()?;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            match poll_children_and_publish(&mut managed, &shared).await {
+                Err(SupervisorError::ChildExited { role, .. }) => {
+                    assert_eq!(role, ServiceRole::Explorer.label());
+                    break;
+                }
+                Err(error) => return Err(error.into()),
+                Ok(()) if tokio::time::Instant::now() >= deadline => {
+                    return Err(eyre::eyre!("the Explorer exit was never observed"));
+                }
+                Ok(()) => tokio::time::sleep(Duration::from_millis(20)).await,
+            }
+        }
+
+        let (status, readyz) = supervisor_get(&shared, "/readyz").await?;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{readyz}");
+        assert_eq!(readyz["status"], "not_ready");
+        assert_eq!(readyz["phase"], "failed");
+        endpoint.shutdown().await?;
+        Ok(())
+    }
+
+    /// A role whose failure is its own can exit before its gate opens; the
+    /// roles after it then start instead of waiting for it forever.
+    #[tokio::test]
+    async fn an_isolated_role_that_exits_before_its_gate_opens_releases_the_next_role()
+    -> eyre::Result<()> {
+        let sandbox = TempDir::new()?;
+        let plan = serve_plan(sandbox.path(), crate::cli::Preset::Explorer)?;
+        let spec = plan
+            .roles
+            .iter()
+            .find(|spec| spec.role == ServiceRole::Explorer)
+            .ok_or_else(|| eyre::eyre!("the explorer preset plans the Explorer"))?;
+        let mut managed = [managed_child(ServiceRole::Explorer, "exit 3")?];
+        managed[0].spec = spec.clone();
+        assert_eq!(managed[0].spec.failure_scope, FailureScope::Role);
+        let gate = StartupGate::after(ServiceRole::Explorer, &plan);
+        assert!(matches!(gate, StartupGate::TcpEndpoint { .. }));
+        let shared = shared_ops(&managed);
+
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            wait_for_gate(&mut managed, 0, &gate, &shared, &CancellationToken::new()),
+        )
+        .await
+        .map_err(|_| eyre::eyre!("the next role waited for an exited Explorer"))??;
+
+        assert!(managed[0].exited());
         Ok(())
     }
 }

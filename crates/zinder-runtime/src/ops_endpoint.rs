@@ -18,7 +18,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
     BUILD_GIT_COMMIT, HttpListenerLimits, MetricsHandle, MetricsInstallError, Readiness,
-    install_metrics_recorder, sections::RuntimeService, serve_http,
+    install_metrics_recorder, serve_http,
 };
 
 /// The operational routes are body-less `GET`s, so a small cap is ample.
@@ -154,21 +154,21 @@ impl Drop for OpsEndpointHandle {
     }
 }
 
-/// Spawns the operational HTTP server for a known runtime service when
-/// `listen_addr` is populated.
+/// Spawns the operational HTTP server for the service named `service_name`
+/// when `listen_addr` is populated.
 ///
 /// Returns `Ok(None)` when the operator opted out (empty string in
 /// `ops.listen_addr` resolves to `None` before this function is called).
 /// Otherwise binds the endpoint and returns the spawned handle, identical to
-/// [`spawn_ops_endpoint`] but with `service_name` filled in from the
-/// [`RuntimeService`] table so each binary cannot drift its own label.
+/// [`spawn_ops_endpoint`] with the remaining [`OpsServer`] fields supplied
+/// alongside the name.
 #[must_use = "drop the returned handle only on graceful shutdown"]
 #[allow(
     clippy::too_many_arguments,
     reason = "runtime service, listen address, version, network, readiness, and capability snapshot are all binding-time inputs; bundling them into a struct would only push the field count one layer out"
 )]
 pub async fn spawn_ops_endpoint_for(
-    service: RuntimeService,
+    service_name: &'static str,
     listen_addr: Option<SocketAddr>,
     service_version: &'static str,
     network_name: &'static str,
@@ -181,7 +181,7 @@ pub async fn spawn_ops_endpoint_for(
     spawn_ops_endpoint(
         listen_addr,
         OpsServer {
-            service_name: service.binary_name(),
+            service_name,
             service_version,
             network_name,
             advertised_capabilities,

@@ -13,8 +13,7 @@ use zinder_core::Network;
 use zinder_proto::v1::wallet::{self, wallet_query_client::WalletQueryClient};
 use zinder_query::{WalletEndpointMetadata, WalletQueryGrpcAdapter, WalletServingReadiness};
 use zinder_runtime::{
-    OpsEndpointHandle, OpsServer, Readiness, ReadinessState, RuntimeService, SupervisedRuntime,
-    SupervisedTasks,
+    OpsEndpointHandle, OpsServer, Readiness, ReadinessState, SupervisedRuntime, SupervisedTasks,
 };
 use zinder_testkit::{ChainFixture, PublicListenerProbe, next_watch_status, watch_ends};
 
@@ -35,7 +34,7 @@ async fn native_listener_health_follows_readyz_through_readiness_and_shutdown() 
             .await?;
     let readiness = Readiness::default();
     let serving_readiness = WalletServingReadiness::new(readiness.clone());
-    let runtime = SupervisedRuntime::new(RuntimeService::Query);
+    let runtime = SupervisedRuntime::new(zinder_query::runtime::SERVICE.name);
     let router = runtime.public_grpc_router(
         WalletQueryGrpcAdapter::new(wallet_query, WalletEndpointMetadata::default())
             .with_traffic_readiness(readiness.clone())
@@ -134,7 +133,7 @@ async fn supervisor_grpc_healthcheck_preserves_the_proxy_fallback_counter() -> R
             .await?;
     let readiness = Readiness::new(ReadinessState::ready(Some(1)));
     let (ops, _handle) = spawn_readyz(&readiness).await?;
-    let runtime = SupervisedRuntime::new(RuntimeService::Query);
+    let runtime = SupervisedRuntime::new(zinder_query::runtime::SERVICE.name);
     let router = runtime.public_grpc_router(
         WalletQueryGrpcAdapter::new(query, WalletEndpointMetadata::default())
             .with_traffic_readiness(readiness.clone())

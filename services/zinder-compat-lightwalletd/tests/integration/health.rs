@@ -19,8 +19,7 @@ use zinder_query::{
     WalletServingReadPair, WalletServingReadiness,
 };
 use zinder_runtime::{
-    OpsEndpointHandle, OpsServer, Readiness, ReadinessState, RuntimeService, SupervisedRuntime,
-    SupervisedTasks,
+    OpsEndpointHandle, OpsServer, Readiness, ReadinessState, SupervisedRuntime, SupervisedTasks,
 };
 use zinder_testkit::{
     ChainFixture, PublicListenerProbe, WalletServingStoreFixture, next_watch_status,
@@ -50,7 +49,7 @@ async fn wallet_mode_listener_health_follows_readyz_through_readiness_and_shutdo
     ));
     let readiness = Readiness::default();
     let serving_readiness = WalletServingReadiness::new(readiness.clone());
-    let runtime = SupervisedRuntime::new(RuntimeService::CompatLightwalletd);
+    let runtime = SupervisedRuntime::new(zinder_compat_lightwalletd::runtime::SERVICE.name);
     let router = runtime.public_grpc_router(
         LightwalletdGrpcAdapter::new(wallet_query).into_server(),
         zinder_proto::LIGHTWALLETD_COMPAT_FILE_DESCRIPTOR_SET,

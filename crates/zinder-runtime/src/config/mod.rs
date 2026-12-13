@@ -46,9 +46,7 @@ pub use self::{
     tree::ConfigValue,
 };
 use crate::auth::{BearerToken, BearerTokenError};
-use crate::sections::{
-    DEFAULT_ALLOW_PUBLIC_BIND, RuntimeService, defaults::default_ops_listen_addr,
-};
+use crate::{ServiceIdentity, sections::DEFAULT_ALLOW_PUBLIC_BIND};
 
 const ENV_PREFIX: &str = "ZINDER_";
 const TEST_ENV_PREFIXES: &[&str] = &["ZINDER_TEST_"];
@@ -562,7 +560,7 @@ impl ConfigLoader {
     /// environment.
     ///
     /// Strips `ZINDER_TEST_*` prefixes and filters known sibling-component
-    /// sections when scoped to a [`RuntimeService`], while preserving exact
+    /// sections when scoped to a service, while preserving exact
     /// env-var provenance for diagnostics.
     pub fn with_zinder_env(self) -> Result<Self, ConfigError> {
         self.with_zinder_env_from_map(std::env::vars())
@@ -591,8 +589,8 @@ impl ConfigLoader {
     /// override binds the loopback default for its service. Operators opt
     /// out by setting `ops.listen_addr = "none"` (or
     /// `ZINDER_OPS__LISTEN_ADDR=none`).
-    pub fn with_ops_section(self, service: RuntimeService) -> Result<Self, ConfigError> {
-        self.with_default("ops.listen_addr", default_ops_listen_addr(service))
+    pub fn with_ops_section(self, service: ServiceIdentity) -> Result<Self, ConfigError> {
+        self.with_default("ops.listen_addr", service.default_ops_listen_addr)
     }
 
     /// Wires the shared `[security]` section with the default public-bind
@@ -954,7 +952,7 @@ mod tests {
         .map_err(|err| ConfigError::invalid(err.to_string()))?;
 
         let loaded: ZinderConfig = ConfigLoader::new()
-            .with_ops_section(RuntimeService::CompatCipherscan)?
+            .with_ops_section(crate::service_identity::TEST_SERVICE)?
             .with_file(Some(toml_path))
             .with_zinder_env_from_map([
                 (
@@ -980,7 +978,7 @@ mod tests {
         assert!(loaded.explorer.wallet_query_endpoint.is_disabled());
 
         let disabled_ops: ZinderConfig = ConfigLoader::new()
-            .with_ops_section(RuntimeService::Ingest)?
+            .with_ops_section(crate::service_identity::TEST_SERVICE)?
             .with_zinder_env_from_map([("ZINDER_OPS__LISTEN_ADDR".to_owned(), "none".to_owned())])?
             .load()?;
         assert!(disabled_ops.ops.listen_addr.is_disabled());
@@ -995,7 +993,7 @@ mod tests {
             .map_err(|err| ConfigError::invalid(err.to_string()))?;
 
         let empty_ops = ConfigLoader::new()
-            .with_ops_section(RuntimeService::Ingest)?
+            .with_ops_section(crate::service_identity::TEST_SERVICE)?
             .with_zinder_env_from_map([("ZINDER_OPS__LISTEN_ADDR".to_owned(), String::new())])?
             .load::<ZinderConfig>();
         assert!(matches!(
@@ -1004,7 +1002,7 @@ mod tests {
         ));
 
         let typo = ConfigLoader::new()
-            .with_ops_section(RuntimeService::CompatCipherscan)?
+            .with_ops_section(crate::service_identity::TEST_SERVICE)?
             .with_file(Some(toml_path))
             .with_zinder_env_from_map([("ZINDER_INJEST__SOURCE".to_owned(), "x".to_owned())])?
             .load::<ZinderConfig>();
@@ -1019,7 +1017,7 @@ mod tests {
         ));
 
         let nested_env_typo = ConfigLoader::new()
-            .with_ops_section(RuntimeService::Ingest)?
+            .with_ops_section(crate::service_identity::TEST_SERVICE)?
             .with_zinder_env_from_map([(
                 "ZINDER_QUERY__LISTEN_ADRR".to_owned(),
                 "127.0.0.1:9102".to_owned(),
@@ -1042,13 +1040,13 @@ mod tests {
         )
         .map_err(|err| ConfigError::invalid(err.to_string()))?;
         let nested_toml_typo = ConfigLoader::new()
-            .with_ops_section(RuntimeService::Ingest)?
+            .with_ops_section(crate::service_identity::TEST_SERVICE)?
             .with_file(Some(nested_toml_typo_path))
             .load::<ZinderConfig>();
         assert!(nested_toml_typo.is_err());
 
         let shared_typo = ConfigLoader::new()
-            .with_ops_section(RuntimeService::Query)?
+            .with_ops_section(crate::service_identity::TEST_SERVICE)?
             .with_zinder_env_from_map([(
                 "ZINDER_WALLET__SECONDRY_PATH".to_owned(),
                 "/typo".to_owned(),
@@ -1251,7 +1249,7 @@ mod tests {
             let toml_path = dir.path().join("malformed.toml");
             std::fs::write(&toml_path, body)
                 .map_err(|err| ConfigError::invalid(err.to_string()))?;
-            let capture = zinder_testkit::LogCapture::install_for_target("zinder::ingest");
+            let capture = zinder_testkit::LogCapture::install_for_target("zinder::test_service");
 
             let Err(error) = ConfigLoader::new()
                 .with_file(Some(toml_path))
@@ -1259,7 +1257,7 @@ mod tests {
             else {
                 return Err(ConfigError::invalid("malformed TOML must not load"));
             };
-            let exit = crate::emit_runtime_error(RuntimeService::Ingest, &error);
+            let exit = crate::emit_runtime_error(crate::service_identity::TEST_SERVICE, &error);
 
             assert_eq!(exit, std::process::ExitCode::FAILURE);
 
@@ -1270,7 +1268,7 @@ mod tests {
             let logged = capture
                 .events()
                 .iter()
-                .find(|event| event.field("event") == Some("ingest_run_failed"))
+                .find(|event| event.field("event") == Some("test_service_run_failed"))
                 .and_then(|event| event.field("error").map(str::to_owned))
                 .ok_or_else(|| ConfigError::invalid("the fatal event must carry the error"))?;
             assert!(logged.starts_with("failed to parse TOML configuration file "));
@@ -1314,7 +1312,7 @@ mod tests {
             "[query]\nresponse_compression = [\"password=hunter2-secret\"]\n",
         )
         .map_err(|err| ConfigError::invalid(err.to_string()))?;
-        let capture = zinder_testkit::LogCapture::install_for_target("zinder::query");
+        let capture = zinder_testkit::LogCapture::install_for_target("zinder::test_service");
 
         let Err(error) = ConfigLoader::new()
             .with_file(Some(toml_path))
@@ -1324,7 +1322,7 @@ mod tests {
                 "an unsupported encoding must not load",
             ));
         };
-        let exit = crate::emit_runtime_error(RuntimeService::Query, &error);
+        let exit = crate::emit_runtime_error(crate::service_identity::TEST_SERVICE, &error);
 
         assert_eq!(exit, std::process::ExitCode::FAILURE);
         assert!(
@@ -1338,7 +1336,7 @@ mod tests {
         let logged = capture
             .events()
             .iter()
-            .find(|event| event.field("event") == Some("query_run_failed"))
+            .find(|event| event.field("event") == Some("test_service_run_failed"))
             .and_then(|event| event.field("error").map(str::to_owned))
             .ok_or_else(|| ConfigError::invalid("the fatal event must carry the error"))?;
         assert!(logged.contains("query.response_compression"), "{logged}");
@@ -1432,7 +1430,7 @@ mod tests {
 
         let loaded: ZinderConfig = merged
             .into_loader()
-            .with_ops_section(RuntimeService::Query)?
+            .with_ops_section(crate::service_identity::TEST_SERVICE)?
             .with_security_section()?
             .with_override_if("network.name", Some("zcash-regtest"))?
             .load()?;
@@ -1449,7 +1447,7 @@ mod tests {
             .merge_sources()?;
         let rejected = unknown_merged
             .into_loader()
-            .with_ops_section(RuntimeService::Query)?
+            .with_ops_section(crate::service_identity::TEST_SERVICE)?
             .with_security_section()?
             .load::<ZinderConfig>();
         assert!(matches!(

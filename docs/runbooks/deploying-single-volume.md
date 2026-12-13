@@ -125,11 +125,14 @@ See [Backups and Edge Snapshots](private-backups.md) for coherent `zinder backup
 
 ## Failure handling
 
-`zinder serve` binds `/healthz` at T=0, monitors child processes and `/readyz`, drains children for up to 20 seconds on `SIGTERM`, and **fails fast** (draining siblings and exiting non-zero) if any supervised role exits unexpectedly so Railway or Kubernetes restarts cleanly.
+`zinder serve` binds `/healthz` at T=0, monitors child processes and `/readyz`, and drains children for up to 20 seconds on `SIGTERM`. When a core role, or the deployment's only reader, exits unexpectedly, the supervisor **fails fast**: it drains the other roles and exits non-zero, so Railway or Kubernetes restarts the container cleanly.
+
+A bundled role that exits beside `zinder-query` fails alone ([Core and bundled roles](../architecture/overview.md#core-and-bundled-roles)). This covers `zinder-compat-lightwalletd` in the `wallet` and `explorer` presets, and `zinder-explorer`, `zinder-compat-cipherscan`, and `zinder-materializer` in the `explorer` preset. Its listener closes, the other roles keep serving, and `/readyz` stays ready, so the platform does not restart the container. Alert on `zinder_supervisor_role_ready` for every role whose port the platform routes to.
 
 | Symptom | Cause | Container behavior | Action |
 | --- | --- | --- | --- |
-| Process exits | Crash, invalid config, or `schema_mismatch` / `node_capability_missing` | Fail-fast drains siblings and exits non-zero | Inspect failing role log (`child role ... exited`). |
+| A core role or the only reader exits | Crash, invalid config, or `schema_mismatch` / `node_capability_missing` | Fail-fast drains siblings and exits non-zero | Inspect failing role log (`child role ... exited`). |
+| A bundled role exits beside `zinder-query` | Crash, invalid config, or a schema mismatch in that role | Its listener closes; the other roles keep serving and `/readyz` lists it as `exited` | Inspect its log (`supervised role exited`), fix the cause, and restart the container to start it again. |
 | Ingest cannot reach node | Node outage | Readers keep serving stored data while ingest retries; `/readyz` reports `not_ready` on ingest / `degraded` on readers | Restore node (a restart cannot open ingest until a node answers). |
 | Ingest reports `upstream_not_ready` | Node syncing | Keeps serving stored data indefinitely | Wait for node. |
 | Readers refuse with `REORG_WINDOW_EXCEEDED` | Reorg deeper than `ZINDER_INGEST__REORG_WINDOW_BLOCKS` (default 1000) | Stays up serving typed refusal | Verify node chain, then rebuild on empty paths. |
