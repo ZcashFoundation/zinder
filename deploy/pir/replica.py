@@ -3,7 +3,7 @@
 
   check    Check CPU, memory, storage, and configuration offline.
   start    Sync published data and serve encrypted queries.
-  ready    Check whether all five products can serve queries.
+  ready    Check all five products and show cache size while waiting.
   probe    Run encrypted lookups against public test records.
 """
 
@@ -28,6 +28,12 @@ MIN_FREE_GIB = 20
 COLD_VOLUME_GIB = 106
 
 
+def cached_mib():
+    # Each publication can link to existing objects. du counts each object once.
+    kib = subprocess.check_output(["du", "-sk", STATE], stderr=subprocess.DEVNULL)
+    return int(kib.split()[0]) // 1024
+
+
 def check_host():
     flags = Path("/proc/cpuinfo").read_text().partition("\n\n")[0]
     required = "avx avx2 bmi1 bmi2 f16c fma abm movbe xsave pclmulqdq"
@@ -45,9 +51,7 @@ def check_host():
     if limit == "max" or int(limit) < 92 * GIB or total < int(limit) + 12 * GIB:
         sys.exit("PIR needs a memory limit of at least 92 GiB and 12 GiB outside that limit")
     disk = shutil.disk_usage(STATE)
-    # A partial download can leave several revisions linked to the same objects.
-    # du counts each object once, even when it appears in multiple revisions.
-    cached = int(subprocess.check_output(["du", "-sk", STATE]).split()[0]) // 1024**2
+    cached = cached_mib() // 1024
     free_gib = MIN_FREE_GIB + max(0, COLD_VOLUME_GIB - cached)
     print(f"{STATE} has {cached} GiB cached and {disk.free // GIB} GiB free", flush=True)
     if disk.total < 500_000_000_000 or disk.free < free_gib * GIB or not os.access(STATE, os.W_OK):
@@ -80,7 +84,13 @@ def ready():
         if product.get("phase") == "running" and product.get("ready") is True:
             waiting.discard(name)
     if status != 200 or report["ready"] is not True or waiting:
-        sys.exit("PIR waiting for " + (", ".join(sorted(waiting)) or "the query server"))
+        message = "PIR waiting for " + (", ".join(sorted(waiting)) or "the query server")
+        try:
+            message += f". {cached_mib():,} MiB cached"
+        except (OSError, subprocess.CalledProcessError):
+            # A publication can retire files during the count.
+            pass
+        sys.exit(message)
     print("All five PIR products are ready")
 
 

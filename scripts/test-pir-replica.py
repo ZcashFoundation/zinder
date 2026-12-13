@@ -75,13 +75,15 @@ class PirReplica(unittest.TestCase):
         with self.assertRaisesRegex(SystemExit, "waiting for the query server to start"):
             replica.run("ready")
 
+    @patch.object(replica, "cached_mib", return_value=1250)
     @patch.object(replica, "HTTPConnection")
-    def test_readiness_requires_every_product_running_and_ready(self, management):
+    def test_readiness_requires_every_product_running_and_ready(self, management, cached):
         running = {"phase": "running", "ready": True}
         products = dict.fromkeys(PRODUCTS, running)
         respond(management, {"ready": True, "products": products})
         with patch("builtins.print"):
             replica.run("ready")
+        cached.assert_not_called()
         for name in PRODUCTS:
             for state in (None, dict(running, ready=False), dict(running, phase="failed")):
                 with self.subTest(product=name, state=state):
@@ -92,12 +94,17 @@ class PirReplica(unittest.TestCase):
                         changed[name] = state
                     respond(management, {"ready": True, "products": changed})
                     phase = "failed for" if state and state["phase"] == "failed" else "waiting for"
-                    with self.assertRaisesRegex(SystemExit, f"PIR {phase} {name}"):
+                    with self.assertRaisesRegex(SystemExit, f"PIR {phase} {name}") as failure:
                         replica.run("ready")
+                    self.assertEqual("1,250 MiB cached" in str(failure.exception), phase == "waiting for")
         for status, ready in ((503, True), (200, False)):
             respond(management, {"ready": ready, "products": products}, status)
             with self.assertRaises(SystemExit):
                 replica.run("ready")
+        cached.side_effect = replica.subprocess.CalledProcessError(1, ["du"])
+        respond(management, {"ready": False, "products": products}, 503)
+        with self.assertRaisesRegex(SystemExit, "PIR waiting for the query server$"):
+            replica.run("ready")
 
     def test_assignment_covers_every_slot_of_the_combined_worker(self):
         config = json.loads(SCRIPT.with_name("query-server.json").read_text())

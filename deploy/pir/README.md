@@ -30,36 +30,41 @@ package registry. At runtime, allow outbound HTTPS to the two publisher
 origins. The first download is large. Transparent history and transaction
 details alone accounted for about 82 GiB in December 2026.
 
+For the pairing check, use a Zinder build with `zinder pir check`. The
+replica image contains its own encrypted probe. It does not install
+Zinder on the host. You can run the pairing check on the replica host
+or from another machine once you have [set up HTTPS](#connect-a-wallet-over-https).
+
 ## Start the replica
 
-From the repository root, run the preflight check and start the service.
+From the repository root, start the service.
 
 ```bash
 cd deploy/pir
-docker compose run --build --rm --no-deps pir check
-docker compose up -d
+docker compose up -d --build
 ```
 
-The check validates the host and server configuration without downloading
-wallet data. Startup repeats the check. The service listens on
-`127.0.0.1:8090` on the host. Only the container can reach its management
-listener.
+The service checks the host and server configuration before downloading
+data. To run just those checks first, use
+`docker compose run --build --rm --no-deps pir check` from `deploy/pir`.
+The wallet endpoint listens on `127.0.0.1:8090` on the host. Only the
+container can reach the management listener.
 
 Check progress from `deploy/pir`.
 
 ```bash
 docker compose exec pir pir-replica ready
-docker compose exec pir du -sh /srv/wallet-pir-query
 docker compose logs --tail 20 pir
 ```
 
-The first command reports whether the server has started and names the
-products still loading. It exits zero once all five are ready. A cold
-start can take hours. The publisher may replace data during a download,
-producing a temporary `404` in the logs.
-The replica retries and reuses verified files. Let it continue while the
-cache grows. A failed product needs investigation. Check disk space,
-publisher access, and the reported failure before restarting.
+The first command names the products still loading and shows the cache
+size in MiB. It exits zero once all five are ready. A cold start can take
+hours. After the three-hour startup grace period, Docker may show
+`unhealthy` while the replica continues downloading. A publisher update
+can also cause a temporary `404` in the logs. The replica retries and reuses
+verified files. Let it continue while the cache grows. If a product fails
+or progress stops, check disk space, publisher access, and the logs
+before restarting.
 
 The replica follows new Enhance shards automatically. It reserves IDs 0
 through 5 and loads only published shards. Subject to its memory budget,
@@ -74,7 +79,8 @@ Use `pir-replica ready` to distinguish this from a network problem.
 ## Verify the wallet endpoint
 
 After the replica reports `All five PIR products are ready`, run both
-checks. Replace the sample sync URL with your Zinder lightwalletd origin.
+checks on the replica host. Replace the sample sync URL with your Zinder
+lightwalletd origin.
 
 ```bash
 docker compose exec pir pir-replica probe
