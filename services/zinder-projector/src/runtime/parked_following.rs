@@ -141,7 +141,10 @@ pub(super) async fn park_on_refused_transition(
         // A refused command falls through to lease renewal and the writer poll,
         // so a client that retries faster than the poll interval cannot starve
         // either.
-        if let Some(command) = control.next_command_or_poll(cancel).await? {
+        if let Some(command) = control
+            .next_command_or_poll(cancel, config.follow.poll_interval)
+            .await?
+        {
             refuse_parked_command(command, refused);
         }
         if cancel.is_cancelled() {

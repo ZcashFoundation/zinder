@@ -1742,6 +1742,19 @@ const TAIL_DOCS: &[EnvVarDoc] = &[
                       limit](../runbooks/deploying-single-volume.md#wallet-transition-exceeds-its-logical-byte-limit).",
     },
     EnvVarDoc {
+        name: "ZINDER_PROJECTOR__FOLLOW__POLL_INTERVAL_MS",
+        toml_path: "projector.follow.poll_interval_ms",
+        used_by: &["zinder-projector"],
+        requirement: Requirement::Optional,
+        sensitive: false,
+        description: "Milliseconds a caught-up wallet projector waits before it checks the \
+                      writer for a new commit again, and before it converges on the writer \
+                      again after a transition asked it to. A new block reaches the wallet \
+                      projection, and so the wallet readers, up to this long after the \
+                      writer commits it; each check reads the writer status once. Must be \
+                      greater than zero. Defaults to 250.",
+    },
+    EnvVarDoc {
         name: "ZINDER_INGEST__PHASE_CLASSIFICATION__CATCHUP_THRESHOLD_BLOCKS",
         toml_path: "ingest.phase_classification.catchup_threshold_blocks",
         used_by: &["zinder-ingest"],

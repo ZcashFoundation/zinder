@@ -56,8 +56,8 @@ use super::super::{
     RetainedEventPageValidation, WalletTransitionOutcome, apply_next_wallet_transition,
     canonical_writer_control::{CanonicalWriterControlClient, CanonicalWriterControlError},
     config::{
-        DEFAULT_PARKED_RETENTION_LEASE_DURATION, ProjectorBuildConfig, ProjectorConfig,
-        ProjectorError, ProjectorFollowConfig,
+        DEFAULT_FOLLOW_POLL_INTERVAL_MS, DEFAULT_PARKED_RETENTION_LEASE_DURATION,
+        ProjectorBuildConfig, ProjectorConfig, ProjectorError, ProjectorFollowConfig,
     },
     fetch_retained_event_page_to_target, plan_next_wallet_transition, recover_wallet_transition,
     reopen_secondary_until, run_continuous_wallet_following,
@@ -950,6 +950,7 @@ fn park_config(
         follow: ProjectorFollowConfig {
             max_transition_logical_bytes: NonZeroU64::new(TRANSITION_LIMIT_BYTES)
                 .ok_or("the test transition limit must be nonzero")?,
+            poll_interval: Duration::from_millis(DEFAULT_FOLLOW_POLL_INTERVAL_MS),
             parked_retention_lease_duration: DEFAULT_PARKED_RETENTION_LEASE_DURATION,
         },
         ingest_control_addr: canonical_control_endpoint.to_owned(),
