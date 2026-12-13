@@ -35,17 +35,17 @@ impl<Endpoint> NodeEndpointMonitor<Endpoint> {
 
 /// Spawns the standby monitor.
 ///
-/// A candidate qualifies only when its activation table equals
-/// `admitted_activations`, the schedule the canonical store admitted, because
-/// ingest does not admit another table while it runs.
+/// A candidate qualifies only when its activation table equals the canonical
+/// store's current admitted schedule, starting from `admitted_activations` and
+/// updating whenever the writer admits a revised schedule at runtime.
 ///
 /// Cancellation stops the monitor at once, even during a round that waits on
 /// an endpoint that does not answer. A round that ran before the follower
 /// published its fence leaves candidates pending, so the monitor evaluates
 /// again as soon as the fence appears instead of one interval later. A switch
-/// leaves the previous active endpoint pending, so it abandons the round in
-/// flight, or the wait for the next one, and the monitor evaluates every
-/// endpoint in its new role at once.
+/// or runtime schedule admission leaves standby endpoints pending, so it
+/// abandons the round in flight, or the wait for the next one, and evaluates
+/// every endpoint against the updated state at once.
 #[must_use = "drop the handle to detach the task or await it for symmetric shutdown"]
 pub fn spawn_node_endpoint_monitor<Endpoint>(
     monitor: NodeEndpointMonitor<Endpoint>,
@@ -60,19 +60,31 @@ where
         let interval = shared.policy.standby_evaluation_interval;
         let mut fence = shared.fence.subscribe();
         let mut switches = shared.nodes.subscribe_switches();
+        let mut schedule_updates = shared.admitted_activations.subscribe();
         loop {
             let round_fence = *fence.borrow_and_update();
+            let (round_schedule_generation, round_activations) = schedule_updates
+                .borrow_and_update()
+                .clone()
+                .unwrap_or_else(|| (0, Arc::clone(&admitted_activations)));
             switches.mark_unchanged();
             tokio::select! {
                 () = cancel.cancelled() => break,
-                () = evaluate_round(shared, &admitted_activations, round_fence) => {}
+                () = evaluate_round(
+                    shared,
+                    &round_activations,
+                    round_schedule_generation,
+                    round_fence,
+                ) => {}
                 () = endpoint_switched(&mut switches) => continue,
+                () = schedule_updated(&mut schedule_updates) => continue,
             }
             tokio::select! {
                 () = cancel.cancelled() => break,
                 () = tokio::time::sleep(interval) => {}
                 () = fence_published(&mut fence), if round_fence.is_none() => {}
                 () = endpoint_switched(&mut switches) => {}
+                () = schedule_updated(&mut schedule_updates) => {}
             }
         }
     })
@@ -88,6 +100,15 @@ async fn fence_published(fence: &mut watch::Receiver<Option<FenceTips>>) {
 /// Resolves on the next switch of the active endpoint.
 async fn endpoint_switched(switches: &mut watch::Receiver<usize>) {
     if switches.changed().await.is_err() {
+        std::future::pending::<()>().await;
+    }
+}
+
+/// Resolves when the writer admits a revised activation schedule at runtime.
+async fn schedule_updated(
+    schedule_updates: &mut watch::Receiver<Option<(u64, Arc<NetworkUpgradeActivations>)>>,
+) {
+    if schedule_updates.changed().await.is_err() {
         std::future::pending::<()>().await;
     }
 }
@@ -126,6 +147,7 @@ impl Observation {
 async fn evaluate_round<Endpoint>(
     shared: &FailoverShared<Endpoint>,
     admitted_activations: &NetworkUpgradeActivations,
+    observed_schedule_generation: u64,
     fence: Option<FenceTips>,
 ) where
     Endpoint: NodeSource,
@@ -155,7 +177,13 @@ async fn evaluate_round<Endpoint>(
         })
         .collect::<FuturesUnordered<_>>();
     while let Some((position, observation)) = observations.next().await {
-        if !apply_observation(shared, active_position, position, observation) {
+        if !apply_observation(
+            shared,
+            active_position,
+            observed_schedule_generation,
+            position,
+            observation,
+        ) {
             break;
         }
     }
@@ -180,11 +208,13 @@ where
     }
 }
 
-/// Records one observation, or returns `false` once a switch since the
-/// round started has made the round's observations meaningless.
+/// Records one observation, or returns `false` once a switch or runtime
+/// schedule admission since the round started has made the round's
+/// observations meaningless.
 fn apply_observation<Endpoint>(
     shared: &FailoverShared<Endpoint>,
     observed_active_position: usize,
+    observed_schedule_generation: u64,
     position: usize,
     observation: Observation,
 ) -> bool
@@ -192,9 +222,12 @@ where
     Endpoint: NodeSource,
 {
     let mut board = shared.board.lock();
-    // A switch changes every endpoint's role, so observations taken for the
-    // previous roles no longer describe them.
-    if shared.nodes.active_position() != observed_active_position {
+    // A switch changes every endpoint's role, and a runtime schedule admission
+    // changes the table standbys must match, so observations taken before
+    // either event no longer describe them.
+    if shared.nodes.active_position() != observed_active_position
+        || board.schedule_generation != observed_schedule_generation
+    {
         return false;
     }
     match observation {

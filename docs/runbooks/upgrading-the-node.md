@@ -28,7 +28,7 @@ Ingest admits network-upgrade table changes strictly above the store's tip (assi
 
 ## Verify the upgrade
 
-1. Confirm ingest logs `canonical_ready_store_reopened` (`network_upgrade_schedule_revision` increments if the table changed).
+1. Confirm ingest logs `canonical_ready_store_reopened` (after a restart) or `canonical_activation_schedule_admitted` (for an in-place node upgrade while ingest kept running), and that `network_upgrade_schedule_revision` incremented if the table changed.
 2. Confirm `NetworkUpgradeActivations` returns the new table (Mainnet port shown; Compose adds `+10000` Testnet, `+20000` Regtest):
 
    ```bash
@@ -40,11 +40,10 @@ Ingest admits network-upgrade table changes strictly above the store's tip (assi
 
 ## With fallback nodes
 
-Ingest admits a new table only at startup and fails over only to nodes advertising the exact admitted table (names included):
+Ingest admits a new table only from `[node]` (at startup or on its 30-second runtime refresh) and fails over only to nodes advertising the exact admitted table (names included):
 
-1. Upgrade standby `[node_fallbacks.N]` nodes first. Until ingest restarts, it logs `node_endpoint_skipped` (`schedule_conflict`) for upgraded standbys while continuing on the active node (`active_node.position` on `/readyz`).
-2. Upgrade the remaining nodes.
-3. Restart `zinder-ingest` while `[node]` is reachable so it admits the updated schedule; all nodes then qualify again.
+1. Upgrade standby `[node_fallbacks.N]` nodes first. Until `[node]` is upgraded, ingest logs `node_endpoint_skipped` (`schedule_conflict`) for upgraded standbys while continuing on the active node (`active_node.position` on `/readyz`).
+2. Upgrade `[node]`. Within 30 seconds of `[node]` advertising the future-only revision (or on the next `zinder-ingest` restart), ingest admits the updated schedule, logs `canonical_activation_schedule_admitted`, and re-evaluates standbys so all upgraded nodes qualify again.
 
 Readers keep broadcasting through verified nodes during the rollout; once an upgrade activates, broadcasts skip un-upgraded nodes until they are upgraded.
 

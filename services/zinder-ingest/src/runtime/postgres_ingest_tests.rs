@@ -449,6 +449,7 @@ impl SlowNodeFollower {
             follow,
             (
                 &self.activations,
+                None,
                 &readiness,
                 &self.fixture.cancel,
                 &epoch_tx,

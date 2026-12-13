@@ -92,6 +92,14 @@ pub(crate) struct UpgradeSchedules {
 #[derive(Debug)]
 struct NodeUpgradeTable {
     current: Option<Arc<NetworkUpgradeActivations>>,
+    /// Whether `current` was read from `[node]` (position 0) with no endpoint
+    /// switch during or after that read. Only a primary-sourced table may be
+    /// admitted at runtime (ADR-0008 decision 5).
+    from_primary: bool,
+    /// The last `(table, canonical_tip_height)` pair refused by runtime
+    /// admission. Keeping it avoids repeating a doomed write or warning on
+    /// every follow iteration while the tip stays at or above that height.
+    refused_admission: Option<(Arc<NetworkUpgradeActivations>, BlockHeight)>,
     next_read: tokio::time::Instant,
     /// Whether a read failed since the follower last took the failure.
     failed_read_untaken: bool,
@@ -116,10 +124,89 @@ impl UpgradeSchedules {
             admitted,
             node: Mutex::new(NodeUpgradeTable {
                 current: None,
+                from_primary: false,
+                refused_admission: None,
                 next_read: tokio::time::Instant::now(),
                 failed_read_untaken: false,
             }),
         }
+    }
+
+    /// Clears primary provenance for any cached node table and makes the next
+    /// node-table read due immediately after switching endpoints.
+    pub(crate) fn on_endpoint_switch(&self) {
+        let mut node = self.node.lock();
+        node.from_primary = false;
+        node.next_read = tokio::time::Instant::now();
+    }
+
+    /// The activation table the canonical writer has admitted.
+    pub(crate) fn admitted(&self) -> &Arc<NetworkUpgradeActivations> {
+        &self.admitted
+    }
+
+    /// Returns the node's latest activation table when it was read from
+    /// `[node]` (position 0), differs from the admitted table, and has not
+    /// already been refused at or below `visible_tip_height`.
+    pub(crate) fn pending_admission(
+        &self,
+        visible_tip_height: BlockHeight,
+    ) -> Option<Arc<NetworkUpgradeActivations>> {
+        let (current, already_refused) = {
+            let node = self.node.lock();
+            if !node.from_primary {
+                return None;
+            }
+            let current = Arc::clone(node.current.as_ref()?);
+            let already_refused = node.refused_admission.as_ref().is_some_and(|(table, tip)| {
+                table.as_ref() == current.as_ref() && visible_tip_height >= *tip
+            });
+            drop(node);
+            (current, already_refused)
+        };
+        if current.as_ref() == self.admitted.as_ref() || already_refused {
+            return None;
+        }
+        Some(current)
+    }
+
+    /// Records that `admitted` was persisted as a new schedule revision at
+    /// runtime and swaps it into the follower's admitted schedule.
+    pub(crate) fn record_admitted(
+        &mut self,
+        admitted: Arc<NetworkUpgradeActivations>,
+        previous_revision: u64,
+        new_revision: u64,
+        canonical_tip_height: BlockHeight,
+    ) {
+        self.admitted = admitted;
+        self.node.lock().refused_admission = None;
+        tracing::info!(
+            target: "zinder::ingest",
+            event = "canonical_activation_schedule_admitted",
+            previous_revision,
+            network_upgrade_schedule_revision = new_revision,
+            canonical_tip_height = canonical_tip_height.value(),
+            "admitted revised network-upgrade activation schedule at runtime"
+        );
+    }
+
+    /// Records that `table` could not be admitted because it differs from the
+    /// admitted schedule at or below `canonical_tip_height`.
+    pub(crate) fn record_admission_refused(
+        &self,
+        table: Arc<NetworkUpgradeActivations>,
+        admitted_revision: u64,
+        canonical_tip_height: BlockHeight,
+    ) {
+        self.node.lock().refused_admission = Some((table, canonical_tip_height));
+        tracing::warn!(
+            target: "zinder::ingest",
+            event = "canonical_activation_schedule_runtime_admission_refused",
+            admitted_revision,
+            canonical_tip_height = canonical_tip_height.value(),
+            "kept the admitted network-upgrade activation schedule because the node table differs at or below the canonical tip"
+        );
     }
 
     /// Whether a read of the node's table failed since the last call.
@@ -161,6 +248,7 @@ impl UpgradeSchedules {
         &self,
         interval: Duration,
         source: &Source,
+        node_failover: Option<&crate::NodeFailover>,
         (request_timeout, cancel): (Duration, &CancellationToken),
     ) -> NodeTableRead
     where
@@ -175,7 +263,7 @@ impl UpgradeSchedules {
             node.next_read = now + interval;
         }
         match self
-            .read_node_table(source, (request_timeout, cancel))
+            .read_node_table(source, node_failover, true, (request_timeout, cancel))
             .await
         {
             Ok(_) => NodeTableRead::Answered,
@@ -197,11 +285,15 @@ impl UpgradeSchedules {
     async fn read_node_table<Source>(
         &self,
         source: &Source,
+        node_failover: Option<&crate::NodeFailover>,
+        allow_primary_admission: bool,
         (request_timeout, cancel): (Duration, &CancellationToken),
     ) -> Result<Option<Arc<NetworkUpgradeActivations>>, CanonicalFollowError>
     where
         Source: NodeSource + ?Sized,
     {
+        let primary_before = allow_primary_admission
+            && node_failover.is_none_or(|failover| failover.active_position() == 0);
         let current = match source_request(
             request_timeout,
             cancel,
@@ -218,8 +310,13 @@ impl UpgradeSchedules {
         if current.network() != self.admitted.network() {
             return Ok(None);
         }
+        let primary_after = allow_primary_admission
+            && node_failover.is_none_or(|failover| failover.active_position() == 0);
         let current = Arc::new(current);
-        self.node.lock().current = Some(Arc::clone(&current));
+        let mut node = self.node.lock();
+        node.current = Some(Arc::clone(&current));
+        node.from_primary = primary_before && primary_after;
+        drop(node);
         Ok(Some(current))
     }
 }
@@ -322,7 +419,7 @@ where
         return Ok(upgrade);
     }
     let Some(current) = schedules
-        .read_node_table(source, (request_timeout, cancel))
+        .read_node_table(source, None, false, (request_timeout, cancel))
         .await?
     else {
         return Err(error);
@@ -1044,7 +1141,7 @@ mod tests {
         let timeout = (Duration::from_secs(5), &cancel);
         assert_eq!(
             schedules
-                .read_node_table_if_due(Duration::ZERO, &node, timeout)
+                .read_node_table_if_due(Duration::ZERO, &node, None, timeout)
                 .await,
             NodeTableRead::Answered
         );
@@ -1052,7 +1149,7 @@ mod tests {
         node.set_fault(Some(MockNodeFault::unavailable("connection refused")));
         assert_eq!(
             schedules
-                .read_node_table_if_due(Duration::from_hours(1), &node, timeout)
+                .read_node_table_if_due(Duration::from_hours(1), &node, None, timeout)
                 .await,
             NodeTableRead::Failed
         );
@@ -1063,7 +1160,7 @@ mod tests {
         assert!(!schedules.take_failed_read(), "a failure is taken once");
         assert_eq!(
             schedules
-                .read_node_table_if_due(Duration::from_hours(1), &node, timeout)
+                .read_node_table_if_due(Duration::from_hours(1), &node, None, timeout)
                 .await,
             NodeTableRead::NotDue
         );
@@ -1185,6 +1282,64 @@ mod tests {
             readiness.admission_state().cause,
             ReadinessCause::Syncing { .. }
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn runtime_admission_deduplicates_refused_tables_until_tip_reorgs_below_or_table_changes()
+    -> Result<(), String> {
+        let initial = Arc::new(activations(&[(SAPLING_BRANCH, 1)])?);
+        let revised = Arc::new(activations(&[(SAPLING_BRANCH, 1), (NU8_BRANCH, 10)])?);
+        let revised_later = Arc::new(activations(&[(SAPLING_BRANCH, 1), (NU8_BRANCH, 12)])?);
+        let mut schedules = UpgradeSchedules::new(Arc::clone(&initial));
+
+        assert_eq!(schedules.pending_admission(BlockHeight::new(5)), None);
+
+        {
+            let mut node = schedules.node.lock();
+            node.current = Some(Arc::clone(&initial));
+            node.from_primary = true;
+        }
+        assert_eq!(schedules.pending_admission(BlockHeight::new(5)), None);
+
+        {
+            let mut node = schedules.node.lock();
+            node.current = Some(Arc::clone(&revised));
+            node.from_primary = true;
+        }
+        assert_eq!(
+            schedules.pending_admission(BlockHeight::new(10)),
+            Some(Arc::clone(&revised))
+        );
+
+        // Switching endpoints clears primary provenance so a cached fallback
+        // table is never admitted even if the active position returns to 0.
+        schedules.on_endpoint_switch();
+        assert_eq!(schedules.pending_admission(BlockHeight::new(10)), None);
+        schedules.node.lock().from_primary = true;
+
+        schedules.record_admission_refused(Arc::clone(&revised), 1, BlockHeight::new(10));
+        assert_eq!(schedules.pending_admission(BlockHeight::new(10)), None);
+        assert_eq!(schedules.pending_admission(BlockHeight::new(11)), None);
+        // A reorg below the refused tip allows retrying the same table.
+        assert_eq!(
+            schedules.pending_admission(BlockHeight::new(9)),
+            Some(Arc::clone(&revised))
+        );
+        // A different table from the node is tried immediately even above the refused tip.
+        {
+            let mut node = schedules.node.lock();
+            node.current = Some(Arc::clone(&revised_later));
+            node.from_primary = true;
+        }
+        assert_eq!(
+            schedules.pending_admission(BlockHeight::new(11)),
+            Some(Arc::clone(&revised_later))
+        );
+
+        schedules.record_admitted(Arc::clone(&revised_later), 1, 2, BlockHeight::new(11));
+        assert_eq!(schedules.admitted().as_ref(), revised_later.as_ref());
+        assert_eq!(schedules.pending_admission(BlockHeight::new(11)), None);
         Ok(())
     }
 

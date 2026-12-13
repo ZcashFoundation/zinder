@@ -1,0 +1,7 @@
+kind: fixed
+body: "`zinder-ingest` now adopts future-only network-upgrade activation schedule revisions from `[node]` at runtime on both RocksDB and PostgreSQL follow loops, updating the standby monitor and background tree-state passes without a restart. Upgrading a node in place to announce a future network upgrade no longer leaves a running writer on a stale schedule across activation."
+time: 2026-12-13T22:28:00.000000000Z
+custom:
+    Bump: patch
+    PR: "1259"
+    Upgrade: compatible

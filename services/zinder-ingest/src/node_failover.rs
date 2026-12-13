@@ -292,10 +292,12 @@ impl NodeFailover {
                 .active()
                 .map_or_default(|active| ValuePoolCapabilities::of(active.capabilities)),
             fence: watch::Sender::new(None),
+            admitted_activations: watch::Sender::new(None),
             board: Mutex::new(FailoverBoard {
                 records,
                 evaluations_applied: 0,
                 failed_switch_after: None,
+                schedule_generation: 0,
             }),
         });
         shared.publish_active_position();
@@ -334,6 +336,10 @@ impl NodeFailover {
             settled_tip,
             required_recovery_floor,
         });
+    }
+
+    pub(crate) fn observe_admitted_activations(&self, activations: Arc<NetworkUpgradeActivations>) {
+        self.shared.observe_admitted_activations(activations);
     }
 
     pub(crate) fn observe_canonical_epoch(
@@ -413,6 +419,7 @@ trait EndpointSwitching: Send + Sync {
     fn active_position(&self) -> usize;
     fn endpoint_states(&self) -> Vec<NodeEndpointState>;
     fn observe_fence(&self, fence: FenceTips);
+    fn observe_admitted_activations(&self, activations: Arc<NetworkUpgradeActivations>);
     fn active_not_ready_for(&self) -> Option<Duration>;
     async fn switch_away(&self, failure_class: &'static str) -> Option<NodeEndpointSwitch>;
     async fn switch_for_build_tip(
@@ -480,6 +487,10 @@ struct FailoverShared<Endpoint> {
     /// The follower's fence, which candidates are compared with. `None`
     /// until the follower's first iteration publishes it.
     fence: watch::Sender<Option<FenceTips>>,
+    /// The canonical store's latest admitted activation schedule and its
+    /// board generation, updated when the writer admits a new revision at
+    /// runtime.
+    admitted_activations: watch::Sender<Option<(u64, Arc<NetworkUpgradeActivations>)>>,
     board: Mutex<FailoverBoard>,
 }
 
@@ -492,6 +503,10 @@ struct FailoverBoard {
     /// candidate, so a follower looping at its tip neither repeats the
     /// attempt nor logs it again.
     failed_switch_after: Option<u64>,
+    /// Incremented whenever the writer admits a revised activation schedule so
+    /// in-flight monitor observations taken against an older table are
+    /// discarded before touching the board.
+    schedule_generation: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -852,6 +867,33 @@ where
         });
     }
 
+    fn observe_admitted_activations(&self, activations: Arc<NetworkUpgradeActivations>) {
+        if self
+            .admitted_activations
+            .borrow()
+            .as_ref()
+            .is_some_and(|(_, existing)| existing.as_ref() == activations.as_ref())
+        {
+            return;
+        }
+        let active_position = self.nodes.active_position();
+        let generation = {
+            let mut board = self.board.lock();
+            board.schedule_generation = board.schedule_generation.wrapping_add(1);
+            board.failed_switch_after = None;
+            for (position, record) in board.records.iter_mut().enumerate() {
+                if position != active_position && record.excluded.is_none() {
+                    record.state = NodeEndpointState::Pending;
+                    record.evaluation = None;
+                }
+            }
+            record_state_metrics(&board.records);
+            board.schedule_generation
+        };
+        self.admitted_activations
+            .send_replace(Some((generation, activations)));
+    }
+
     fn active_not_ready_for(&self) -> Option<Duration> {
         let active_position = self.nodes.active_position();
         self.board
@@ -1041,10 +1083,12 @@ fn evaluated_standbys<Endpoint>(
         startup_retained_history: RetainedHistoryRequirement::RecoveryFloor(BlockHeight::new(1)),
         value_pool_capabilities: ValuePoolCapabilities::default(),
         fence: watch::Sender::new(fence),
+        admitted_activations: watch::Sender::new(None),
         board: Mutex::new(FailoverBoard {
             records,
             evaluations_applied: 1,
             failed_switch_after: None,
+            schedule_generation: 0,
         }),
     }
 }
@@ -1278,6 +1322,49 @@ mod tests {
 
         assert_eq!(before_fence.get(1), Some(&NodeEndpointState::Pending));
         assert_eq!(after_fence.get(1), Some(&NodeEndpointState::Standby));
+        Ok(())
+    }
+
+    /// Admitting a revised activation schedule at runtime clears stale standby
+    /// evaluations and re-evaluates standbys against the new table at once.
+    #[tokio::test(start_paused = true)]
+    async fn a_runtime_schedule_admission_re_evaluates_standbys_at_once()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let failover = Arc::new(failover_with_standbys(
+            ready_candidate(),
+            vec![ready_candidate()],
+            NodeFailoverPolicy::default(),
+        ));
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let monitor = spawn_monitor(&failover, &cancel);
+
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let before_update = failover.endpoint_states();
+
+        let initial = zinder_testkit::sample_regtest_upgrade_activations();
+        let mut revised_entries = initial.activations().to_vec();
+        revised_entries.push(zinder_core::NetworkUpgradeActivation {
+            branch_id: zinder_core::ConsensusBranchId::new(0x42E1_3092),
+            activation_height: BlockHeight::new(1_000),
+            name: "NU8".to_owned(),
+        });
+        let revised = Arc::new(NetworkUpgradeActivations::new(
+            initial.network(),
+            revised_entries,
+        )?);
+        failover.observe_admitted_activations(revised);
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let after_update = failover.endpoint_states();
+        cancel.cancel();
+        monitor.await?;
+
+        assert_eq!(before_update.get(1), Some(&NodeEndpointState::Standby));
+        assert_eq!(
+            after_update.get(1),
+            Some(&NodeEndpointState::Ineligible(IneligibleReason::Refused(
+                EndpointExclusion::ScheduleConflict,
+            )))
+        );
         Ok(())
     }
 

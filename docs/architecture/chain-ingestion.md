@@ -211,11 +211,16 @@ decode, one that neither of its
 [decoding libraries](node-source-boundary.md#decoding-blocks-and-transactions)
 knows. It never reads, prepares, or commits a block at or above that height.
 Ingest reads the node's table when it starts following and again every 30
-seconds, because a node can learn an upgrade after ingest started. The
-node's table only holds the writer and is never admitted while following
-([ADR-0008](../adrs/0008-consensus-parameters-from-the-node.md)). A failed
-read keeps the table read before, logs `node_upgrade_table_read_failed`, and
-never lifts a hold.
+seconds, because a node can learn an upgrade after ingest started. When
+`[node]` advertises a future-only revision above the store's visible tip,
+ingest admits it into the store as the next schedule revision, logs
+`canonical_activation_schedule_admitted`, updates the follower and standby
+monitor, and continues without a restart
+([ADR-0008](../adrs/0008-consensus-parameters-from-the-node.md)). A table that
+differs at or below the visible tip is not admitted at runtime; ingest logs
+`canonical_activation_schedule_runtime_admission_refused` and keeps its
+admitted schedule. A failed read keeps the table read before, logs
+`node_upgrade_table_read_failed`, and never lifts a hold.
 
 A decoder refusal is the second trigger, for an upgrade the tables ingest has
 read do not name yet. When the decoder refuses a block because it names a

@@ -54,6 +54,15 @@ pub struct RocksDbTreeStateVerifier {
     pub(super) secondary: RocksDbCanonicalSecondary,
 }
 
+impl RocksDbTreeStateVerifier {
+    /// Returns the writer-admitted network-upgrade activations observed on the
+    /// secondary, when present.
+    #[must_use]
+    pub const fn network_upgrade_activations(&self) -> Option<&NetworkUpgradeActivations> {
+        self.secondary.network_upgrade_activations()
+    }
+}
+
 /// What one bounded verification of stored tree-state checkpoints found.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct TreeStateCheckpointVerification {

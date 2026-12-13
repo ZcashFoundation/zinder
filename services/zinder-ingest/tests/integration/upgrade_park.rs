@@ -42,14 +42,14 @@ use super::canonical_follow::{
 /// A consensus branch no build knows.
 pub(super) const UNKNOWN_BRANCH: u32 = 0xFFFF_FFF0;
 /// The draft NU8 consensus branch, which this build decodes.
-const NU8_BRANCH: u32 = 0x42E1_3092;
+pub(super) const NU8_BRANCH: u32 = 0x42E1_3092;
 /// The header field of an overwintered version 7 transaction.
 const VERSION_7_HEADER: u32 = 0x8000_0007;
 /// The version 7 version group ID this build decodes.
 const DECODED_VERSION_7_GROUP: u32 = 0x8787_A320;
 /// The height of the first block the node builds under [`UNKNOWN_BRANCH`].
 const UPGRADE_HEIGHT: BlockHeight = BlockHeight::new(3);
-const RECHECK_INTERVAL: Duration = zinder_ingest::DEFAULT_UPGRADE_PARK_RECHECK_INTERVAL;
+pub(super) const RECHECK_INTERVAL: Duration = zinder_ingest::DEFAULT_UPGRADE_PARK_RECHECK_INTERVAL;
 const READINESS_DEADLINE: Duration = Duration::from_secs(10);
 
 /// A writer whose node's upgrade schedule activates a branch this build

@@ -229,6 +229,7 @@ where
         switch: &NodeEndpointSwitch,
         canonical_tip: BlockId,
     ) -> TipConfirmation {
+        self.upgrade_schedules.on_endpoint_switch();
         if let Some(mempool_ready_gate) = self.config.mempool_ready_gate.as_ref() {
             update_follow_wait(
                 self.readiness,
@@ -710,7 +711,7 @@ where
 )]
 async fn follow_canonical_tip_controlled<Source>(
     mut store: RocksDbCanonicalStore,
-    follower: CanonicalFollower<'_, Source>,
+    mut follower: CanonicalFollower<'_, Source>,
     control_commands: Option<mpsc::Receiver<CanonicalControlCommand>>,
 ) -> Result<RocksDbCanonicalStore, CanonicalFollowError>
 where
@@ -827,6 +828,24 @@ where
             record_fence_metrics(&store, visible_tip);
             return Ok(store);
         }
+        // Refresh the node's upgrade table and admit any future-only revision
+        // before reading or decoding blocks in this iteration.
+        control
+            .serve_reads_until(
+                &store,
+                status.context(),
+                follower.upgrade_schedules.read_node_table_if_due(
+                    DEFAULT_UPGRADE_PARK_RECHECK_INTERVAL,
+                    follower.source,
+                    follower.config.node_failover.as_ref(),
+                    (follower.config.request_timeout, follower.cancel),
+                ),
+            )
+            .await;
+        if follower.cancel.is_cancelled() {
+            return Ok(store);
+        }
+        let _ = adopt_pending_upgrade_schedule(&mut store, &mut follower)?;
 
         let retained_history_gate = retained_history
             .as_ref()
@@ -1428,15 +1447,6 @@ async fn prepare_follow_iteration<Source>(
 where
     Source: NodeSource,
 {
-    // A failed read is kept on the schedules for the follow loop.
-    follower
-        .upgrade_schedules
-        .read_node_table_if_due(
-            DEFAULT_UPGRADE_PARK_RECHECK_INTERVAL,
-            follower.source,
-            (follower.config.request_timeout, follower.cancel),
-        )
-        .await;
     if gate == RetainedHistoryGate::NotDue {
         return Ok((
             read_or_park_follow_iteration(store, follower, status).await?,
@@ -1452,6 +1462,70 @@ where
         read_or_park_follow_iteration(store, follower, status).await?,
         Some(sample),
     ))
+}
+
+/// Admits the node's latest activation table into the canonical store when it
+/// differs from the admitted schedule and is a future-only revision from
+/// `[node]`.
+///
+/// A conflict at or below the visible tip leaves the store unchanged and logs
+/// once per refused `(table, tip)` bound so a running writer can keep serving
+/// or holding on an undecodable fork. Any storage I/O failure still stops the
+/// writer.
+fn adopt_pending_upgrade_schedule<Source>(
+    store: &mut RocksDbCanonicalStore,
+    follower: &mut CanonicalFollower<'_, Source>,
+) -> Result<bool, CanonicalFollowError> {
+    if follower
+        .config
+        .node_failover
+        .as_ref()
+        .is_some_and(|failover| failover.active_position() != 0)
+    {
+        return Ok(false);
+    }
+    let visible_tip_height = store.event_fence().visible_tip().height;
+    let Some(candidate) = follower
+        .upgrade_schedules
+        .pending_admission(visible_tip_height)
+    else {
+        return Ok(false);
+    };
+    let previous_revision = store
+        .network_upgrade_schedule()
+        .map_or(0, zinder_store::CanonicalActivationSchedule::revision);
+    match store.admit_network_upgrade_schedule(candidate.as_ref()) {
+        Ok(()) => {
+            let new_revision = store.network_upgrade_schedule().map_or(
+                previous_revision,
+                zinder_store::CanonicalActivationSchedule::revision,
+            );
+            follower.network_upgrade_activations = Arc::clone(&candidate);
+            follower.upgrade_schedules.record_admitted(
+                Arc::clone(&candidate),
+                previous_revision,
+                new_revision,
+                visible_tip_height,
+            );
+            if let Some(failover) = follower.config.node_failover.as_ref() {
+                failover.observe_admitted_activations(candidate);
+            }
+            Ok(true)
+        }
+        Err(CanonicalStoreError::NetworkUpgradeScheduleConflict {
+            admitted_revision,
+            canonical_tip_height,
+            ..
+        }) => {
+            follower.upgrade_schedules.record_admission_refused(
+                candidate,
+                admitted_revision,
+                canonical_tip_height,
+            );
+            Ok(false)
+        }
+        Err(error) => Err(error.into()),
+    }
 }
 
 /// Reads one follow iteration, and turns a block refused for a network

@@ -212,8 +212,10 @@ pub struct TreeStateVerificationContext {
 
 /// What a pass over either storage engine needs besides its store.
 pub(crate) struct PassSettings {
-    /// Node-observed activations that decide which pools each row carries.
-    pub(crate) network_upgrade_activations: Arc<NetworkUpgradeActivations>,
+    /// Latest admitted network-upgrade activations that decide which pools
+    /// each row carries.
+    pub(crate) network_upgrade_activations:
+        tokio::sync::watch::Receiver<Arc<NetworkUpgradeActivations>>,
     /// Gate that admits historical work while the writer follows the tip,
     /// whose readiness the pass parks on store damage.
     pub(crate) gate: HistoricalWorkGate,
@@ -271,8 +273,10 @@ async fn run_tree_state_verification(
         verifier: Arc::new(Mutex::new(verifier)),
         watermark_file,
     };
+    let (_activations_tx, activations_rx) =
+        tokio::sync::watch::channel(context.network_upgrade_activations);
     let settings = PassSettings {
-        network_upgrade_activations: context.network_upgrade_activations,
+        network_upgrade_activations: activations_rx,
         gate: context.gate,
         store_damage: context.store_damage,
         config: context.config,
@@ -431,7 +435,11 @@ impl CheckpointStore for RocksDbCheckpointStore {
             verifier
                 .try_catch_up()
                 .map_err(StepFailure::before_any_row)?;
-            let checked = verifier.verify_tree_state_checkpoints(from, STEP_ROWS, &activations);
+            let active = verifier
+                .network_upgrade_activations()
+                .cloned()
+                .unwrap_or_else(|| (*activations).clone());
+            let checked = verifier.verify_tree_state_checkpoints(from, STEP_ROWS, &active);
             verifier.record_resource_gauges();
             drop(verifier);
             checked.map_err(|error| StepFailure {
@@ -454,7 +462,11 @@ impl CheckpointStore for RocksDbCheckpointStore {
         tokio::task::spawn_blocking(move || {
             let mut verifier = verifier.lock();
             verifier.try_catch_up()?;
-            let checked = verifier.verify_tree_state_checkpoint_at(height, &activations);
+            let active = verifier
+                .network_upgrade_activations()
+                .cloned()
+                .unwrap_or_else(|| (*activations).clone());
+            let checked = verifier.verify_tree_state_checkpoint_at(height, &active);
             verifier.record_resource_gauges();
             checked
         })
@@ -745,11 +757,8 @@ impl<Store: CheckpointStore> VerificationPass<Store> {
     /// Verifies the row stored at exactly `height`. A missing row is
     /// damage there, because the store never drops a settled row.
     async fn recheck_row(&self, height: BlockHeight) -> StepOutcome {
-        match self
-            .store
-            .verify_at(height, &self.settings.network_upgrade_activations)
-            .await
-        {
+        let activations = Arc::clone(&self.settings.network_upgrade_activations.borrow());
+        match self.store.verify_at(height, &activations).await {
             Ok(TreeStateCheckpointRowVerification::Intact) => StepOutcome::Progressed,
             Ok(TreeStateCheckpointRowVerification::Absent) => {
                 StepOutcome::Damaged(TreeStateCheckpointMismatch {
@@ -770,12 +779,10 @@ impl<Store: CheckpointStore> VerificationPass<Store> {
     /// Verifies up to [`STEP_ROWS`] rows and paces the pass by the rows read,
     /// including rows a step that fails verified before it failed.
     async fn step(&mut self, cancel: &CancellationToken) -> StepOutcome {
+        let activations = Arc::clone(&self.settings.network_upgrade_activations.borrow());
         let verification = match self
             .store
-            .verify_from(
-                self.progress.next_from,
-                &self.settings.network_upgrade_activations,
-            )
+            .verify_from(self.progress.next_from, &activations)
             .await
         {
             Ok(verification) => verification,

@@ -515,10 +515,12 @@ impl DensificationPass {
             let stride = *stride;
             tokio::task::spawn_blocking(move || {
                 let started_at = Instant::now();
-                let replay =
-                    secondary
-                        .read()
-                        .densify_tree_state_stride(stride, selection, &activations);
+                let secondary = secondary.read();
+                let active = secondary
+                    .network_upgrade_activations()
+                    .unwrap_or(&activations);
+                let replay = secondary.densify_tree_state_stride(stride, selection, active);
+                drop(secondary);
                 metrics::histogram!(
                     "zinder_ingest_tree_state_densification_stride_duration_seconds"
                 )

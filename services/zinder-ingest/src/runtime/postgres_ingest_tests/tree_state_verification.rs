@@ -298,10 +298,12 @@ impl VerifiedStore {
     ) -> eyre::Result<()> {
         let writer =
             open_successor_writer(self.config.clone(), self.reorg, &self.activations).await?;
+        let (_activations_tx, activations_rx) =
+            tokio::sync::watch::channel(Arc::clone(&self.activations));
         run_postgres_tree_state_verification(
             writer.tree_state_verifier(),
             PassSettings {
-                network_upgrade_activations: Arc::clone(&self.activations),
+                network_upgrade_activations: activations_rx,
                 gate: gate.clone(),
                 store_damage: store_damage.clone(),
                 config: fast_pass(),

@@ -12,11 +12,13 @@ use zinder_core::{
     TransactionVersion, TransparentInputFact, TransparentLock, TransparentOutPoint,
     wire::encode_rpc_transaction_id_hex,
 };
-use zinder_ingest::follow_canonical_tip;
+use zinder_ingest::{CanonicalFollowConfig, CanonicalFollower, follow_canonical_tip};
 use zinder_proto::v1::ops::UpgradeNotDecodableDetail;
 use zinder_runtime::{ComposedReadiness, Readiness, ReadinessCause};
 use zinder_source::SourceBlock;
-use zinder_store::RocksDbCanonicalStore;
+use zinder_store::{
+    CanonicalReorgPolicy, RawBlobRetention, RocksDbCanonicalStore, RocksDbResourceBudget,
+};
 use zinder_testkit::{
     NU8_ACTIVATION_HEIGHT, Nu8RegtestChain, Nu8TransactionOracle, coinbase_only_nu8_block,
 };
@@ -24,7 +26,7 @@ use zinder_testkit::{
 use super::canonical_follow::{
     RecordingParseableSource, SourceCall, publish_parseable_store, single_pass_follower,
 };
-use super::upgrade_park::{UNKNOWN_BRANCH, follower_to, report_once};
+use super::upgrade_park::{NU8_BRANCH, RECHECK_INTERVAL, UNKNOWN_BRANCH, follower_to, report_once};
 
 mod spent_outputs;
 mod wallet_follow;
@@ -74,6 +76,16 @@ impl Nu8Chain {
         tip_height: BlockHeight,
         store_path: &Path,
     ) -> TestResult<(RocksDbCanonicalStore, RecordingParseableSource)> {
+        self.published_store_with_activations(tip_height, Arc::clone(&self.activations), store_path)
+            .await
+    }
+
+    async fn published_store_with_activations(
+        &self,
+        tip_height: BlockHeight,
+        activations: Arc<NetworkUpgradeActivations>,
+        store_path: &Path,
+    ) -> TestResult<(RocksDbCanonicalStore, RecordingParseableSource)> {
         let blocks = self
             .blocks
             .range(..=tip_height)
@@ -81,14 +93,14 @@ impl Nu8Chain {
             .collect::<BTreeMap<_, _>>();
         let source = RecordingParseableSource::new(
             blocks.clone(),
-            Nu8RegtestChain::tree_state_checkpoints_for(&blocks, &self.activations)?,
+            Nu8RegtestChain::tree_state_checkpoints_for(&blocks, &activations)?,
             tip_height,
         );
         let settled_height = BlockHeight::new(tip_height.value() - REORG_WINDOW_BLOCKS);
         let store = publish_parseable_store(
             &source,
             &blocks,
-            Arc::clone(&self.activations),
+            activations,
             store_path,
             REORG_WINDOW_BLOCKS,
             settled_height,
@@ -621,6 +633,123 @@ async fn an_unknown_branch_above_nu8_holds_the_writer_before_reading_its_activat
     assert!(
         !source.calls().contains(&SourceCall::Block(unknown_height)),
         "a held writer never reads the block at the undecodable activation"
+    );
+    Ok(())
+}
+
+/// Builds a follower with a 1-second poll interval so paused virtual time
+/// advances across the 30-second upgrade-table recheck while waiting at tip.
+fn paused_time_follower<'a>(
+    source: &'a RecordingParseableSource,
+    activations: &Arc<NetworkUpgradeActivations>,
+    target_height: BlockHeight,
+    (readiness, cancel): (&'a ComposedReadiness, &'a CancellationToken),
+) -> CanonicalFollower<'a, RecordingParseableSource> {
+    CanonicalFollower::new(
+        source,
+        Arc::clone(activations),
+        CanonicalFollowConfig {
+            request_timeout: std::time::Duration::from_secs(5),
+            poll_interval: std::time::Duration::from_secs(1),
+            lag_threshold_blocks: 0,
+            target_height: Some(target_height),
+            event_retention_window: None,
+            event_retention_check_interval: std::time::Duration::from_secs(1),
+            mempool_ready_gate: None,
+            max_replacement_bytes: zinder_ingest::DEFAULT_MAX_REPLACEMENT_BYTES,
+            node_failover: None,
+            retained_history_check_interval: None,
+        },
+        readiness,
+        cancel,
+    )
+}
+
+/// A writer adopts a future-only NU8 schedule at runtime and crosses NU8.
+///
+/// Reopening the store afterwards under the revised schedule succeeds without
+/// a rebuild.
+#[tokio::test(start_paused = true)]
+async fn a_writer_adopts_a_newly_scheduled_nu8_at_runtime_and_commits_across_activation()
+-> TestResult {
+    let chain = Nu8Chain::load()?;
+    let tip = chain.tip_height()?;
+    let below = BlockHeight::new(NU8_ACTIVATION_HEIGHT.value() - 2);
+    let pre_nu8_entries = chain
+        .activations
+        .activations()
+        .iter()
+        .filter(|entry| entry.branch_id != ConsensusBranchId::new(NU8_BRANCH))
+        .cloned()
+        .collect::<Vec<_>>();
+    let pre_nu8 = Arc::new(NetworkUpgradeActivations::new(
+        chain.activations.network(),
+        pre_nu8_entries,
+    )?);
+    assert_eq!(pre_nu8.activation_height_by_name("NU8"), None);
+
+    let temporary = tempdir()?;
+    let store_path = temporary.path().join("canonical");
+    let (store, source) = chain
+        .published_store_with_activations(below, Arc::clone(&pre_nu8), &store_path)
+        .await?;
+    assert_eq!(
+        store
+            .network_upgrade_schedule()
+            .map(zinder_store::CanonicalActivationSchedule::revision),
+        Some(1)
+    );
+    source.serve_upgrade_schedule((*pre_nu8).clone());
+    source.clear_calls();
+
+    let readiness = ComposedReadiness::new(Readiness::default(), &[]);
+    let cancel = CancellationToken::new();
+    let follower = paused_time_follower(&source, &pre_nu8, tip, (&readiness, &cancel));
+    let full_checkpoints = chain.fixture.tree_state_checkpoints()?;
+    let drive = async {
+        let ready = report_once(&readiness, |cause| *cause == ReadinessCause::Ready).await?;
+        assert_eq!(ready.current_height, Some(below.value()));
+        source.serve_upgrade_schedule((*chain.activations).clone());
+        tokio::time::sleep(RECHECK_INTERVAL + std::time::Duration::from_secs(2)).await;
+        source.replace_chain(chain.blocks.clone(), full_checkpoints, tip);
+        Ok::<_, Box<dyn Error>>(())
+    };
+    let (driven, writer_exit) = tokio::join!(drive, follow_canonical_tip(store, follower));
+    driven?;
+    let store = writer_exit?;
+
+    let tip_block = chain.blocks.get(&tip).ok_or("missing tip block")?;
+    assert_eq!(
+        store.event_fence().visible_tip(),
+        BlockId::new(tip, tip_block.hash)
+    );
+    assert_eq!(readiness.writer_upgrade_park(), None);
+    let schedule = store
+        .network_upgrade_schedule()
+        .ok_or("store must carry an admitted activation schedule")?;
+    assert_eq!(schedule.revision(), 2);
+    assert_eq!(schedule.activations(), chain.activations.as_ref());
+
+    let stored = stored_facts(&store)?;
+    assert_stored_transaction_facts(&chain, &stored)?;
+    drop(store);
+
+    let reopened = RocksDbCanonicalStore::open_ready_with_network_upgrade_schedule(
+        &store_path,
+        chain.activations.as_ref(),
+        RawBlobRetention::None,
+        CanonicalReorgPolicy::new(REORG_WINDOW_BLOCKS)?,
+        RocksDbResourceBudget::for_local_tests(),
+    )?;
+    assert_eq!(
+        reopened.event_fence().visible_tip(),
+        BlockId::new(tip, tip_block.hash)
+    );
+    assert_eq!(
+        reopened
+            .network_upgrade_schedule()
+            .map(zinder_store::CanonicalActivationSchedule::revision),
+        Some(2)
     );
     Ok(())
 }
