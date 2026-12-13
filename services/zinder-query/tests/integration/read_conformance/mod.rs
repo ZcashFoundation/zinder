@@ -218,6 +218,7 @@ macro_rules! follow_blocks_conformance {
             an_equal_height_fork_rewinds_to_the_common_ancestor,
             a_shorter_winning_branch_rewinds_to_the_common_ancestor,
             a_restart_from_a_saved_checkpoint_rewinds_to_the_common_ancestor,
+            a_reorg_below_the_first_height_resumes_the_winning_branch_there,
             the_settled_family_applies_only_settled_blocks,
             a_quiet_stream_reports_the_writer_attestation_until_it_expires,
             a_checkpoint_another_store_issued_is_refused,

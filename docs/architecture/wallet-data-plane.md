@@ -247,7 +247,7 @@ To keep state in step with the chain rather than read one range, use [`FollowBlo
 | Step | Meaning |
 | --- | --- |
 | `Apply { block, checkpoint }` | The next compact block. It extends the last applied block. |
-| `Rewind { fork_point, checkpoint }` | A reorg replaced applied blocks. Undo every block above `fork_point`, the exact common ancestor of the applied branch and the chain. The new branch follows as `Apply` steps. |
+| `Rewind { fork_point, checkpoint }` | A reorg replaced applied blocks. Undo every block above `fork_point`, the exact common ancestor of the applied branch and the chain. The new branch follows as `Apply` steps, from the stream's first height when `fork_point` is below it. |
 | `Settle { settled_tip }` | Applied blocks at or below `settled_tip` are below the reorg window and will never be rewound. |
 | `Idle { freshness }` | No other step was due for 10 seconds. `freshness` is the writer's current [chain freshness](#chain-freshness). |
 
@@ -277,12 +277,14 @@ Every native `ChainView`, every chain event, and every `Idle` step of `FollowBlo
 
 | State | Writer condition |
 | --- | --- |
-| `CURRENT` | Ready, and the node has no block the writer has not committed. Only this state carries a confirmed block. |
-| `CATCHING_UP` | Committing, but the node reports blocks the writer has not committed, or the node is still syncing. |
-| `AWAITING_REPLACEMENT` | The writer's stored tip left the node's chain and the replacement branch is not committed yet. |
+| `CURRENT` | Ready, and the node has no block the writer has not committed. |
+| `CATCHING_UP` | Committing, but the node reports blocks the writer has not committed, or the node reports that it is still syncing from its peers. |
+| `AWAITING_REPLACEMENT` | The writer has not yet confirmed that its node still holds the stored tip, as after switching to a node whose chain diverged from it. |
 | `DISCONNECTED` | The writer cannot reach its node, or the node lacks a required capability. |
-| `PARKED` | The writer stopped committing and needs an operator, as after a reorg deeper than its window. |
+| `PARKED` | The writer stopped committing and needs an operator, as after a reorg deeper than its window or below an upgrade this build cannot decode. |
 | `UNKNOWN` | No writer observation, or one older than 20 seconds, twice the `Idle` interval. |
+
+Only `CURRENT` and `CATCHING_UP` carry the confirmed block. When conditions overlap, `PARKED` comes first, then `DISCONNECTED`, then `AWAITING_REPLACEMENT`. A node that only reports an old tip does not make the writer `CATCHING_UP`, because a quiet chain reports the same.
 
 Over `rocksdb` storage, the reader takes the attestation from the writer's ingest-control `WriterStatus`. Over `postgres` storage, the writer publishes it to the `writer_freshness` table every second while it holds the writer lease, and the reader measures its age with the database clock, so the two hosts' clocks do not need to agree. A `postgres` writer exits on a reorg deeper than its window instead of parking, so its readers report `UNKNOWN` once the last attestation expires. Native reads never refuse a stale tip; the client decides from the state.
 

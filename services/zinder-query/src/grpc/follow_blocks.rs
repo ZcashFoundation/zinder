@@ -436,11 +436,17 @@ where
         if block.height > chain_epoch.visible_tip_height {
             return Ok(false);
         }
-        let canonical = self
+        // A store that starts from a checkpoint holds no block below it, so
+        // the caller's block cannot be confirmed there.
+        match self
             .query_api
             .block_id_by_selector(BlockSelector::Height(block.height), Some(chain_epoch.id))
-            .await?;
-        Ok(canonical.block_id == block)
+            .await
+        {
+            Ok(canonical) => Ok(canonical.block_id == block),
+            Err(QueryError::BlockNotInBestChain) => Ok(false),
+            Err(error) => Err(error),
+        }
     }
 
     /// Appends an `Apply` step for each block above the caller's position, up

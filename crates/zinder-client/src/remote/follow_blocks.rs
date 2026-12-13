@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use futures_util::stream::try_unfold;
 use tonic::{Request, Streaming};
-use zinder_core::{BlockId, ChainFreshness};
+use zinder_core::{BlockId, ChainFreshness, CompactBlock};
 use zinder_proto::{
     v1::chain::{self, follow_blocks_step::Step},
     wire::decode_chain_freshness,
@@ -94,7 +94,11 @@ impl RemoteChainIndex {
             .map_err(|status| self.map_status_for_slot(admitted.slot(), status))?;
         let state = FollowState {
             wire: response.into_inner(),
-            progress: FollowProgress { family, last: None },
+            progress: FollowProgress {
+                family,
+                last: None,
+                after_rewind: false,
+            },
             index: self.clone(),
             slot: Arc::clone(admitted.slot()),
         };
@@ -133,6 +137,7 @@ struct FollowState {
 struct FollowProgress {
     family: FollowFamily,
     last: Option<BlockId>,
+    after_rewind: bool,
 }
 
 impl FollowProgress {
@@ -162,21 +167,31 @@ impl FollowProgress {
         }
     }
 
+    /// Whether `block` continues the stream: the block after the last one
+    /// links to it, and the first block after a rewind below the stream's
+    /// first height starts at that height, above the fork point.
+    fn continues_with(&self, block: &CompactBlock) -> bool {
+        let Some(last) = self.last else {
+            return true;
+        };
+        if last.height.next() == Some(block.height()) {
+            return block.previous_block_hash() == last.hash;
+        }
+        self.after_rewind && block.height() > last.height
+    }
+
     fn apply(&mut self, apply: chain::FollowBlocksApply) -> Result<FollowStep, IndexerError> {
         let block = compact_block_from_message(apply.block.ok_or_else(|| {
             IndexerError::malformed("follow_blocks_apply.block", "field is missing")
         })?)?;
-        if let Some(last) = self.last {
-            let extends_last = last.height.next() == Some(block.height())
-                && block.previous_block_hash() == last.hash;
-            if !extends_last {
-                return Err(IndexerError::malformed(
-                    "follow_blocks_apply.block",
-                    "block does not extend the last applied block",
-                ));
-            }
+        if !self.continues_with(&block) {
+            return Err(IndexerError::malformed(
+                "follow_blocks_apply.block",
+                "block does not extend the last applied block",
+            ));
         }
         self.last = Some(BlockId::new(block.height(), block.block_hash()));
+        self.after_rewind = false;
         Ok(FollowStep::Apply {
             block,
             checkpoint: checkpoint_from_message(
@@ -204,6 +219,7 @@ impl FollowProgress {
             ));
         }
         self.last = Some(fork_point);
+        self.after_rewind = true;
         Ok(FollowStep::Rewind {
             fork_point,
             checkpoint: checkpoint_from_message(
@@ -241,7 +257,7 @@ const fn follow_family_message(family: FollowFamily) -> chain::ChainEventStreamF
 
 #[cfg(test)]
 mod tests {
-    use zinder_core::{BlockHash, BlockHeight, CompactBlock, CompactChainMetadata};
+    use zinder_core::{BlockHash, BlockHeight, CompactChainMetadata};
     use zinder_proto::wire::{chain_freshness_message, compact_block_message};
 
     use super::*;
@@ -294,7 +310,11 @@ mod tests {
     }
 
     const fn progress(family: FollowFamily) -> FollowProgress {
-        FollowProgress { family, last: None }
+        FollowProgress {
+            family,
+            last: None,
+            after_rewind: false,
+        }
     }
 
     fn malformed_field(outcome: &Result<FollowStep, IndexerError>) -> Option<&'static str> {
@@ -340,6 +360,27 @@ mod tests {
             Some("follow_blocks_apply.block")
         );
         follow.accept(apply(6, 16, 5))?;
+        Ok(())
+    }
+
+    #[test]
+    fn a_rewind_below_the_first_height_resumes_at_that_height() -> Result<(), IndexerError> {
+        let mut follow = progress(FollowFamily::Visible);
+        follow.accept(apply(5, 5, 4))?;
+        follow.accept(apply(6, 6, 5))?;
+        follow.accept(rewind(2, 2))?;
+        assert_eq!(
+            malformed_field(&follow.accept(apply(3, 13, 12))),
+            Some("follow_blocks_apply.block"),
+            "the block right after the fork point still links to it"
+        );
+        follow.accept(apply(5, 15, 14))?;
+        assert_eq!(
+            malformed_field(&follow.accept(apply(7, 17, 16))),
+            Some("follow_blocks_apply.block"),
+            "only the first block after a rewind may start above the fork point"
+        );
+        follow.accept(apply(6, 16, 15))?;
         Ok(())
     }
 

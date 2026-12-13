@@ -86,7 +86,8 @@ pub enum FollowStep {
     },
     /// Undo every applied block above `fork_point`, the exact common
     /// ancestor of the applied branch and the server's chain. The blocks of
-    /// the server's branch follow as [`Self::Apply`] steps.
+    /// the server's branch follow as [`Self::Apply`] steps, starting at the
+    /// stream's first height when `fork_point` is below it.
     Rewind {
         /// Last block to keep.
         fork_point: BlockId,

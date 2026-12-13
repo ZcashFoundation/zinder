@@ -412,6 +412,36 @@ async fn follow_through_reorg<H: FollowHarness>(
     endpoint.shut_down().await
 }
 
+/// A caller that started above the fork point holds no block at or below
+/// it, so after the rewind the winning branch resumes at the caller's first
+/// height rather than right above the fork point.
+pub(crate) async fn a_reorg_below_the_first_height_resumes_the_winning_branch_there<
+    H: FollowHarness,
+>() -> eyre::Result<()> {
+    let chain = with_coinbases(
+        ChainFixture::new(Network::ZcashRegtest).extend_blocks(6),
+        SETTLED + 1..=6,
+    )?;
+    let winning = chain.fork_at(BlockHeight::new(3))?.extend_blocks(5);
+    let mut harness = H::publish(
+        &CanonicalBaseline::new(&chain).with_settled_tip(BlockHeight::new(SETTLED)),
+        &sample_regtest_upgrade_activations(),
+    )?;
+    let (mut endpoint, _writer) = harness.serve_follow(IDLE).await?;
+    let mut stream = endpoint
+        .follow(Start::FromHeight(5), chain::ChainEventStreamFamily::Visible)
+        .await?;
+    assert_eq!(next_batch(&mut stream).await?.steps, applies(&chain, 5, 6)?);
+
+    harness.replace_live_blocks(&winning, BlockHeight::new(3))?;
+    endpoint.publish(&mut harness)?;
+    let mut expected = vec![Seen::Rewind(block_id(&chain, 2)?)];
+    expected.extend(applies(&winning, 5, 7)?);
+    assert_eq!(next_batch(&mut stream).await?.steps, expected);
+    drop(stream);
+    endpoint.shut_down().await
+}
+
 pub(crate) async fn the_settled_family_applies_only_settled_blocks<H: FollowHarness>()
 -> eyre::Result<()> {
     let chain = ChainFixture::new(Network::ZcashRegtest).extend_blocks(6);

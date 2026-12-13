@@ -435,6 +435,9 @@ async fn publish_postgres_freshness(
             upstream_tip.as_ref().map_or_default(|upstream_tip| {
                 upstream_heights(upstream_tip.committed_height, upstream_tip.estimated_height)
             }),
+            // This writer leaves its tip unconfirmed only while it holds below
+            // an undecodable upgrade, which its admission reports as parked.
+            true,
         ) else {
             continue;
         };

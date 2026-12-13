@@ -137,6 +137,14 @@ impl CanonicalIngestControlGrpcAdapter {
     async fn current_chain_epoch(&self) -> Result<CanonicalWriterSnapshot, Status> {
         self.canonical.chain_epoch().await
     }
+
+    /// Reads the exact current epoch and whether the follower has confirmed
+    /// that its node still holds the epoch's visible tip.
+    async fn attested_chain_epoch(&self) -> Result<(ChainEpoch, bool), Status> {
+        let status = self.canonical.writer_status().await?;
+        let snapshot = self.current_chain_epoch().await?;
+        Ok((snapshot.chain_epoch, !status.tip_unconfirmed))
+    }
 }
 
 #[tonic::async_trait]
@@ -171,6 +179,7 @@ impl IngestControl for CanonicalIngestControlGrpcAdapter {
             return Ok(Response::new(writer_status_response(
                 self.network,
                 None,
+                true,
                 &readiness_report,
                 &self.readiness,
             )));
@@ -178,24 +187,25 @@ impl IngestControl for CanonicalIngestControlGrpcAdapter {
         // A parked writer reports its frozen fence while it still answers;
         // once its owner loop has stopped, readers still need the typed halt
         // rather than an unavailable control channel.
-        let chain_epoch = match CanonicalReadDeadline::from_request(&request)
-            .wait(self.current_chain_epoch())
+        let (chain_epoch, tip_confirmed) = match CanonicalReadDeadline::from_request(&request)
+            .wait(self.attested_chain_epoch())
             .await
         {
-            Ok(snapshot) => Some(snapshot.chain_epoch),
+            Ok((chain_epoch, tip_confirmed)) => (Some(chain_epoch), tip_confirmed),
             Err(_)
                 if matches!(
                     readiness_report.cause,
                     ReadinessCause::ReorgWindowExceeded { .. }
                 ) =>
             {
-                None
+                (None, true)
             }
             Err(status) => return Err(status),
         };
         Ok(Response::new(writer_status_response(
             self.network,
             chain_epoch,
+            tip_confirmed,
             &readiness_report,
             &self.readiness,
         )))
@@ -531,6 +541,7 @@ impl FollowedNode {
 fn writer_status_response(
     network: Network,
     chain_epoch: Option<ChainEpoch>,
+    tip_confirmed: bool,
     readiness_report: &ReadinessReport,
     readiness: &ComposedReadiness,
 ) -> WriterStatusResponse {
@@ -551,6 +562,7 @@ fn writer_status_response(
         upstream_tip.as_ref().map_or_default(|upstream_tip| {
             upstream_heights(upstream_tip.committed_height, upstream_tip.estimated_height)
         }),
+        tip_confirmed,
     )
     .map(|attestation| chain_freshness_message(&attestation.freshness()));
     let chain_view = chain_epoch.map(|chain_epoch| {

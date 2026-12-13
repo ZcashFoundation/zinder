@@ -45,6 +45,26 @@ pub const UPSTREAM_HEALTH_REASON_VERIFICATION_PROGRESS_BELOW_FLOOR: &str =
 /// `estimated_height - blocks > estimated_gap_floor_blocks`.
 pub const UPSTREAM_HEALTH_REASON_ESTIMATED_GAP_ABOVE_FLOOR: &str = "estimated_gap_above_floor";
 
+/// Returns whether a not-ready report from `source` with `reason` shows the
+/// node behind its peers.
+///
+/// Zebra's `/ready` reports `syncing` while its syncer still downloads blocks
+/// from peers, `insufficient peers` without enough of them, and `no tip`
+/// before it has a chain. Its other reasons, `tip_age=…` and `lag=…`, and both
+/// reasons of the JSON-RPC fallback derive the lag from how old the node's tip
+/// is, so a quiet chain raises them too, and they cannot tell a stopped chain
+/// from one that has produced no block.
+#[must_use]
+pub fn upstream_health_shows_node_behind_peers(source: &str, reason: &str) -> bool {
+    source == UPSTREAM_HEALTH_SOURCE_ZEBRA_READY_ENDPOINT
+        && [
+            UPSTREAM_HEALTH_REASON_SYNCING,
+            UPSTREAM_HEALTH_REASON_INSUFFICIENT_PEERS,
+            UPSTREAM_HEALTH_REASON_NO_TIP,
+        ]
+        .contains(&reason)
+}
+
 /// Snapshot of the upstream-sync probe at one observation moment.
 ///
 /// `ready_for_queries` is the single bit operators care about. The
