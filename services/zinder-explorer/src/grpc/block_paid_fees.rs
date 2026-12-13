@@ -21,6 +21,12 @@ const DEFAULT_FEE_HYDRATION_MAX_INPUTS: usize = 16_384;
 const DEFAULT_FEE_HYDRATION_MAX_BYTES: usize = 16 * 1024 * 1024;
 const DEFAULT_FEE_HYDRATION_MAX_PARENT_REPLAYS: usize = 256;
 const RESOLVED_PREVOUT_ENTRY_BYTES: usize = 64;
+/// Most spent-output entries one record read returns.
+///
+/// A read still covers a whole block that holds more. A record carries each
+/// spent output's script, which the fee budget does not charge, so reads stay
+/// small and keep only the values.
+const RECORD_READ_MAX_ENTRIES: usize = 1_024;
 
 /// Request-wide resource bounds for hydrating block paid fees across canonical sub-batches.
 ///
@@ -462,39 +468,59 @@ async fn read_recorded_prevouts(
         })
         .map(|(index, (_, (height, hash, _, _)))| (index, BlockId::new(*height, *hash)))
         .collect();
-    if pending.is_empty() {
-        return Ok(HashMap::new());
-    }
-    let heights: Vec<BlockHeight> = pending.iter().map(|(_, block)| block.height).collect();
-    let records = reader
-        .block_spent_outputs_at_heights(&heights)
-        .await
-        .map_err(internal_storage_error)?;
     let mut values = HashMap::new();
-    for ((index, block), record) in pending.into_iter().zip(records) {
-        let Some(record) = record else {
-            continue;
-        };
-        let (Some(outpoints), Some(Some(inputs))) =
-            (spent_outpoints.get(index), block_fee_inputs.get_mut(index))
-        else {
-            continue;
-        };
-        if record.block != block || record.spent_outputs.len() != outpoints.len() {
-            return Err(ExplorerError::unsatisfied_precondition(
-                "canonical spent-output record disagrees with its block",
-            )
-            .into());
+    let mut rest = pending.as_slice();
+    while !rest.is_empty() {
+        let (chunk, remaining) = rest.split_at(record_read_len(rest, spent_outpoints));
+        rest = remaining;
+        let heights: Vec<BlockHeight> = chunk.iter().map(|(_, block)| block.height).collect();
+        let records = reader
+            .block_spent_outputs_at_heights(&heights)
+            .await
+            .map_err(internal_storage_error)?;
+        for (&(index, block), record) in chunk.iter().zip(records) {
+            let Some(record) = record else {
+                continue;
+            };
+            let (Some(outpoints), Some(Some(inputs))) =
+                (spent_outpoints.get(index), block_fee_inputs.get_mut(index))
+            else {
+                continue;
+            };
+            if record.block != block || record.spent_outputs.len() != outpoints.len() {
+                return Err(ExplorerError::unsatisfied_precondition(
+                    "canonical spent-output record disagrees with its block",
+                )
+                .into());
+            }
+            values.extend(
+                outpoints
+                    .iter()
+                    .copied()
+                    .zip(record.spent_outputs.iter().map(|spent| spent.value_zat)),
+            );
+            inputs.external_outpoints.clear();
         }
-        values.extend(
-            outpoints
-                .iter()
-                .copied()
-                .zip(record.spent_outputs.iter().map(|spent| spent.value_zat)),
-        );
-        inputs.external_outpoints.clear();
     }
     Ok(values)
+}
+
+/// Returns how many leading `pending` blocks one record read covers: at least
+/// one, then as many as fit [`RECORD_READ_MAX_ENTRIES`].
+fn record_read_len(
+    pending: &[(usize, BlockId)],
+    spent_outpoints: &[Vec<TransparentOutPoint>],
+) -> usize {
+    let mut entries = 0_usize;
+    let mut len = 0;
+    for (index, _) in pending {
+        entries = entries.saturating_add(spent_outpoints.get(*index).map_or(0, Vec::len));
+        if len > 0 && entries > RECORD_READ_MAX_ENTRIES {
+            break;
+        }
+        len += 1;
+    }
+    len
 }
 
 async fn resolve_subbatch_external_prevouts(
@@ -718,6 +744,28 @@ mod tests {
             post_quantum_inputs: Vec::new(),
             lockbox_deposits: Vec::new(),
         }
+    }
+
+    #[test]
+    fn record_reads_hold_one_block_or_fit_the_entry_bound() {
+        let outpoint = TransparentOutPoint::new(TransactionId::from_bytes([0x52; 32]), 0);
+        let spent_outpoints = [600, 600, 400, 5_000, 1]
+            .map(|entries| vec![outpoint; entries])
+            .to_vec();
+        let pending = (0..spent_outpoints.len())
+            .map(|index| {
+                let height = BlockHeight::new(u32::try_from(index).unwrap_or(u32::MAX));
+                (index, BlockId::new(height, BlockHash::from_bytes([0; 32])))
+            })
+            .collect::<Vec<_>>();
+        let mut lens = Vec::new();
+        let mut rest = pending.as_slice();
+        while !rest.is_empty() {
+            let len = record_read_len(rest, &spent_outpoints);
+            lens.push(len);
+            rest = &rest[len..];
+        }
+        assert_eq!(lens, [1, 2, 1, 1]);
     }
 
     #[test]
