@@ -2214,6 +2214,12 @@ fn verified_dir_blocks_symlink_swap_outside_store() -> TestResult {
 
 #[test]
 fn snapshot_rejects_interior_block_raw_digest_mismatch() -> TestResult {
+    use super::{
+        deferred_payload_scan::DeferredStride,
+        snapshot::{StrideVerifier, verify_pinned_segments_into_cache_with_plan},
+        verification_record::SegmentScanPlan,
+    };
+
     let main_dir = TempDir::new()?;
     let alt_dir = TempDir::new()?;
     let modules = SettledSegmentModules {
@@ -2259,6 +2265,16 @@ fn snapshot_rejects_interior_block_raw_digest_mismatch() -> TestResult {
 
     let main_paths = SettledSegmentFilePaths::for_entry(main_dir.path(), &main_entry)?;
     let alt_paths = SettledSegmentFilePaths::for_entry(alt_dir.path(), &alt_entry)?;
+    let cache = SettledSegmentReaderCache::new(main_dir.path(), 1, false)?;
+    let stamps = verify_pinned_segments_into_cache_with_plan(
+        std::slice::from_ref(&main_entry),
+        false,
+        &cache,
+        &SegmentScanPlan::scan_all(),
+    )?
+    .pop()
+    .ok_or("missing verified stride")?
+    .stamps;
     replace_file_from(
         alt_paths.raw_block.as_ref().ok_or("missing alt raw")?,
         main_paths.raw_block.as_ref().ok_or("missing main raw")?,
@@ -2266,8 +2282,22 @@ fn snapshot_rejects_interior_block_raw_digest_mismatch() -> TestResult {
     let mut swapped_entry = main_entry;
     swapped_entry.raw_block_identity = alt_entry.raw_block_identity;
     assert!(matches!(
-        verify_pinned_segments(main_dir.path(), &[swapped_entry], false),
+        verify_pinned_segments(main_dir.path(), std::slice::from_ref(&swapped_entry), false),
         Err(SettledSegmentsError::Integrity(_))
+    ));
+
+    // Give the replacement its own valid pin so only the cross-check with
+    // the original supplement can detect the interior disagreement.
+    let stride = DeferredStride {
+        entry: swapped_entry,
+        expected_prev_hash: None,
+        stamps,
+    };
+    let verifier = StrideVerifier::for_deferred(std::slice::from_ref(&stride), &cache)?;
+    assert!(matches!(
+        verifier.verify_deferred(&stride, &mut |_| std::ops::ControlFlow::Continue(())),
+        Err(SettledSegmentsError::Integrity(message))
+            if message.contains("raw block digest at height 2 disagrees with ZSTSUP01")
     ));
     Ok(())
 }
@@ -4569,6 +4599,22 @@ fn a_failed_record_write_leaves_no_record() -> TestResult {
     let after_failure = admit_primary_segments(root.path(), &entries)?;
     assert_eq!(after_failure.streamed, 3);
     assert!(record_path(root.path()).is_file());
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn reusing_a_cross_check_requires_matching_stamps_for_every_file() -> TestResult {
+    use super::verification_record::StrideFileStamps;
+
+    let shielded = tempfile::tempfile()?;
+    let supplement = tempfile::tempfile()?;
+    let replacement = tempfile::tempfile()?;
+    let first = StrideFileStamps::of([&shielded, &supplement]);
+    assert!(first.same_files(&StrideFileStamps::of([&shielded, &supplement])));
+    assert!(!first.same_files(&StrideFileStamps::of([&shielded, &replacement])));
+    let missing = StrideFileStamps::default();
+    assert!(!missing.same_files(&missing));
     Ok(())
 }
 
