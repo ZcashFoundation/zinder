@@ -1511,6 +1511,41 @@ async fn parked_follower_preserves_retention_across_writer_pruning_and_resumes_a
     Ok(())
 }
 
+/// A parked follower whose poll interval is far longer than its retention
+/// lease still renews the lease and sees new commits, because it waits at
+/// most a quarter of the lease between checks.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn parked_follower_renews_its_lease_when_the_poll_interval_exceeds_the_lease() -> TestResult {
+    let Some(canonical_control_listener) = bind_loopback().await? else {
+        return Ok(());
+    };
+    let temporary = TempDir::new()?;
+    let chain = ParkFixture::build(temporary.path())?;
+    let control = RecordingCanonicalControl::new(chain.writer);
+    let server_cancel = CancellationToken::new();
+    let endpoint = spawn_canonical_control(
+        canonical_control_listener,
+        control.clone(),
+        server_cancel.clone(),
+    )?;
+
+    let mut config = park_config(temporary.path(), &endpoint, "127.0.0.1:0".parse()?)?;
+    config.projector_control.listen_addr = None;
+    config.follow.parked_retention_lease_duration = Duration::from_millis(400);
+    config.follow.poll_interval = Duration::from_hours(1);
+
+    Box::pin(run_parked_phase(
+        &config,
+        &control,
+        chain.secondary,
+        chain.wallet,
+    ))
+    .await?;
+    assert_eq!(control.calls.snapshot().releases, 0);
+    server_cancel.cancel();
+    Ok(())
+}
+
 struct SideBySideFollower {
     config: ProjectorConfig,
     secondary: RocksDbCanonicalSecondary,

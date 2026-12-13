@@ -1751,8 +1751,10 @@ const TAIL_DOCS: &[EnvVarDoc] = &[
                       writer for a new commit again, and before it converges on the writer \
                       again after a transition asked it to. A new block reaches the wallet \
                       projection, and so the wallet readers, up to this long after the \
-                      writer commits it; each check reads the writer status once. Must be \
-                      greater than zero. Defaults to 250.",
+                      writer commits it; each check reads the writer status once. A projector \
+                      parked at its wallet transition limit waits at most a quarter of its \
+                      retention lease between checks. Must be greater than zero. Defaults to \
+                      250.",
     },
     EnvVarDoc {
         name: "ZINDER_INGEST__PHASE_CLASSIFICATION__CATCHUP_THRESHOLD_BLOCKS",

@@ -137,14 +137,12 @@ pub(super) async fn park_on_refused_transition(
     let mut convergence_readiness = FollowingReadiness::for_wallet(&unserved, wallet_height);
     let mut planned_at_writer_sequence =
         Some(canonical.get()?.event_fence().chain_event_sequence());
+    let poll_interval = parked_poll_interval(config.follow.poll_interval, lease_duration);
     loop {
         // A refused command falls through to lease renewal and the writer poll,
         // so a client that retries faster than the poll interval cannot starve
         // either.
-        if let Some(command) = control
-            .next_command_or_poll(cancel, config.follow.poll_interval)
-            .await?
-        {
+        if let Some(command) = control.next_command_or_poll(cancel, poll_interval).await? {
             refuse_parked_command(command, refused);
         }
         if cancel.is_cancelled() {
@@ -283,6 +281,15 @@ async fn ensure_parked_retention_lease(
         }
         Err(error) => Err(error.into()),
     }
+}
+
+/// How long a parked follower waits between checks.
+///
+/// A lease is renewed once less than half of it remains. Waking at least four
+/// times per lease keeps a long poll interval from sleeping past that point
+/// and letting the writer prune the parked cursor.
+fn parked_poll_interval(poll_interval: Duration, lease_duration: Duration) -> Duration {
+    poll_interval.min(lease_duration / 4)
 }
 
 fn parked_lease_renewal_due(
