@@ -54,7 +54,8 @@ cargo mutants \
   --all-features \
   --cap-lints true \
   --jobs 3 \
-  --timeout 180 \
+  --minimum-test-timeout 180 \
+  --timeout-multiplier 2 \
   --shard "${MUTATION_SHARD:-0/1}" \
   --file crates/zinder-store/src/canonical_store/live_commit.rs \
   --file crates/zinder-store/src/canonical_store/live_replacement.rs \
