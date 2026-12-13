@@ -984,6 +984,70 @@ impl ForwardedReadLimit {
         fetch.await
     }
 
+    /// Starts reading the serialized bytes of `transaction_id` from `node`
+    /// before the caller knows where the served chain mines it.
+    ///
+    /// The read waits for a `kind` node-call slot until `deadline` and holds
+    /// it only while its one call runs. Its bytes are unverified: only
+    /// [`Self::mined_transaction_bytes_after_prefetch`] serves them, once they
+    /// match the committed digest. Dropping the prefetch cancels the read.
+    #[must_use]
+    pub fn prefetch_transaction_bytes(
+        &self,
+        node: &ZebraJsonRpcSource,
+        transaction_id: zinder_core::TransactionId,
+        kind: ForwardedReadKind,
+        deadline: Instant,
+    ) -> TransactionBytesPrefetch {
+        let limit = self.clone();
+        let node = node.clone();
+        TransactionBytesPrefetch {
+            kind,
+            deadline,
+            read: tokio::spawn(async move {
+                let slot = limit.node_call_slot(kind, deadline).await.ok()?;
+                let outcome = node.fetch_raw_transaction_bytes(transaction_id).await;
+                drop(slot);
+                outcome.ok().flatten()
+            }),
+        }
+    }
+
+    /// Returns [`Self::mined_transaction_bytes`] of `mined` for the kind and
+    /// deadline `prefetch` was started with, serving the bytes it read when
+    /// they match the digest ingest committed.
+    ///
+    /// Cached bytes, or a fetch of that kind already running for `mined`, are
+    /// used as before, and `prefetch` is then cancelled. Prefetched bytes that
+    /// fail, are absent, or differ from the digest are dropped, and the
+    /// verified fetch runs as it would without them.
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of [`Self::mined_transaction_bytes`].
+    pub async fn mined_transaction_bytes_after_prefetch(
+        &self,
+        node: &ZebraJsonRpcSource,
+        mined: MinedTransactionDigest,
+        prefetch: TransactionBytesPrefetch,
+    ) -> Result<Arc<[u8]>, ForwardedTransactionError> {
+        let (kind, deadline) = (prefetch.kind, prefetch.deadline);
+        let fetch = match self.inner.transactions.lookup(mined, kind, || {
+            let limit = self.clone();
+            let node = node.clone();
+            async move {
+                if let Some(bytes) = prefetch.matching(&mined).await {
+                    return Ok(bytes);
+                }
+                limit.fetch_verified(&node, mined, kind, deadline).await
+            }
+        }) {
+            transaction_bytes::Lookup::Cached(bytes) => return Ok(bytes),
+            transaction_bytes::Lookup::Fetch(fetch) => fetch,
+        };
+        fetch.await
+    }
+
     async fn fetch_verified(
         &self,
         node: &ZebraJsonRpcSource,
@@ -1050,6 +1114,34 @@ impl ForwardedReadLimit {
                 () = &mut notified => {}
             }
         }
+    }
+}
+
+/// A node read of a transaction's serialized bytes that started before the
+/// served chain's location and digest of the transaction were known.
+///
+/// Dropping it cancels the read and frees its node-call slot.
+#[derive(Debug)]
+pub struct TransactionBytesPrefetch {
+    kind: ForwardedReadKind,
+    deadline: Instant,
+    read: JoinHandle<Option<zinder_core::RawTransactionBytes>>,
+}
+
+impl TransactionBytesPrefetch {
+    /// Waits for the read and returns its bytes only when they match the
+    /// digest committed for `mined`.
+    async fn matching(mut self, mined: &MinedTransactionDigest) -> Option<Arc<[u8]>> {
+        let bytes = (&mut self.read).await.ok().flatten()?;
+        (zinder_core::SerializedBytesDigest::from_serialized_bytes(bytes.as_slice())
+            == mined.serialized_bytes_digest)
+            .then(|| Arc::from(bytes.as_slice()))
+    }
+}
+
+impl Drop for TransactionBytesPrefetch {
+    fn drop(&mut self) {
+        self.read.abort();
     }
 }
 
