@@ -8,6 +8,7 @@ use std::{
     ops::ControlFlow,
     sync::{
         Arc,
+        atomic::{AtomicUsize, Ordering},
         mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError},
     },
     thread::JoinHandle,
@@ -26,7 +27,7 @@ use super::{
     verification_record::{RecordIo, SegmentVerificationRecord, StrideFileStamps},
 };
 
-/// Gauge of strides whose payloads await the background scan.
+/// Strides a live writer deferred and has yet to verify successfully.
 const DEFERRED_STRIDES_METRIC: &str = "zinder_store_settled_segment_deferred_payload_strides";
 /// Counter of strides the background scan finished, by outcome.
 const DEFERRED_SCANS_METRIC: &str = "zinder_store_settled_segment_deferred_payload_scans_total";
@@ -53,79 +54,6 @@ pub(crate) struct DeferredStride {
     pub(crate) stamps: StrideFileStamps,
 }
 
-/// Sets the gauge of strides whose payloads await the background scan.
-fn set_deferred_stride_gauge(strides: usize) {
-    #[allow(
-        clippy::cast_precision_loss,
-        reason = "Stride counts stay far below 2^52."
-    )]
-    metrics::gauge!(DEFERRED_STRIDES_METRIC).set(strides as f64);
-}
-
-/// The background scan of the strides one primary admission deferred.
-///
-/// Each state holds at most one pointer, which keeps the canonical store,
-/// and the futures that hold it, small.
-#[derive(Debug, Default)]
-pub(crate) enum DeferredPayloadVerification {
-    /// No stride awaits the scan, or the scan could not start.
-    #[default]
-    Idle,
-    /// Deferred strides wait for the canonical writer to accept the store.
-    Pending(Box<DeferredPayloadScan>),
-    /// The scan runs on its own thread.
-    Running(Box<DeferredPayloadScanHandle>),
-}
-
-impl DeferredPayloadVerification {
-    pub(crate) fn pending(scan: Option<DeferredPayloadScan>) -> Self {
-        scan.map_or(Self::Idle, |scan| Self::Pending(Box::new(scan)))
-    }
-
-    /// Starts a pending scan, admitting each verified stride to the writer's cache.
-    ///
-    /// A scan that cannot start leaves its strides unvouched. Their reads
-    /// keep checking each payload digest and the next start defers them
-    /// again, so the store keeps serving.
-    pub(crate) fn start(&mut self) {
-        *self = match std::mem::take(self) {
-            Self::Idle => Self::Idle,
-            Self::Running(handle) => Self::Running(handle),
-            Self::Pending(scan) => {
-                let strides = scan.strides.len();
-                match (*scan).spawn() {
-                    Ok(handle) => Self::Running(Box::new(handle)),
-                    Err(error) => {
-                        tracing::error!(
-                            target: "zinder::store",
-                            event = "settled_segment_payload_verification_not_started",
-                            strides,
-                            %error,
-                            "could not start the background scan of deferred settled segment payloads; their reads keep checking every payload digest and the next start defers them again"
-                        );
-                        Self::Idle
-                    }
-                }
-            }
-        };
-    }
-
-    /// Stops a running scan and waits for its last record write.
-    pub(crate) fn stop(&mut self) {
-        if let Self::Running(handle) = std::mem::take(self) {
-            drop(handle);
-        }
-    }
-
-    /// Waits for a running scan to finish every stride.
-    #[cfg(all(test, target_os = "linux"))]
-    pub(crate) fn finish(&mut self) {
-        if let Self::Running(handle) = std::mem::take(self) {
-            (*handle).finish();
-        }
-    }
-}
-
 /// The strides one admission deferred and the record it wrote.
 #[derive(Debug)]
 pub(crate) struct DeferredPayloadScan {
@@ -133,12 +61,13 @@ pub(crate) struct DeferredPayloadScan {
     record: SegmentVerificationRecord,
     strides: Vec<DeferredStride>,
     record_io: RecordIo,
+    unverified: Arc<DeferredStrideGauge>,
     #[cfg(all(test, target_os = "linux"))]
     pub(super) pause_on_frame: Option<(usize, Sender<()>)>,
 }
 
 impl DeferredPayloadScan {
-    pub(super) const fn new(
+    pub(super) fn new(
         cache: Arc<SettledSegmentReaderCache>,
         record: SegmentVerificationRecord,
         strides: Vec<DeferredStride>,
@@ -147,6 +76,7 @@ impl DeferredPayloadScan {
         Self {
             cache,
             record,
+            unverified: Arc::new(DeferredStrideGauge::new(strides.len())),
             strides,
             record_io,
             #[cfg(all(test, target_os = "linux"))]
@@ -155,17 +85,31 @@ impl DeferredPayloadScan {
     }
 
     /// Starts the scan on its own thread. Dropping the returned handle stops it.
-    pub(crate) fn spawn(self) -> Result<DeferredPayloadScanHandle, SettledSegmentsError> {
+    pub(crate) fn start(self) -> DeferredPayloadScanHandle {
+        let unverified = Arc::clone(&self.unverified);
+        let strides = self.strides.len();
         let (running, stop) = mpsc::channel();
         let dispatch = tracing::dispatcher::get_default(Clone::clone);
-        let thread = std::thread::Builder::new()
+        let worker = std::thread::Builder::new()
             .name("zinder-vouch".to_owned())
             .spawn(move || {
                 tracing::dispatcher::with_default(&dispatch, || self.run(&stop));
-            })?;
-        Ok(DeferredPayloadScanHandle {
-            worker: Some((running, thread)),
-        })
+            })
+            .map(|thread| (running, thread))
+            .inspect_err(|error| {
+                tracing::error!(
+                    target: "zinder::store",
+                    event = "settled_segment_payload_verification_not_started",
+                    strides,
+                    %error,
+                    "could not start the background scan of deferred settled segment payloads"
+                );
+            })
+            .ok();
+        DeferredPayloadScanHandle {
+            worker,
+            _unverified: unverified,
+        }
     }
 
     fn run(mut self, stop: &Receiver<()>) {
@@ -198,7 +142,6 @@ impl DeferredPayloadScan {
         tally: &mut ScanTally,
     ) -> Result<(), SettledSegmentsError> {
         let verifier = StrideVerifier::for_deferred(&self.strides, &self.cache)?;
-        let _gauge = DeferredStrideGauge::start(self.strides.len());
         tracing::info!(
             target: "zinder::store",
             event = "settled_segment_payload_verification_started",
@@ -227,6 +170,7 @@ impl DeferredPayloadScan {
                 Ok(stamps) => {
                     self.record.record_streamed(&stride.entry, stamps);
                     tally.vouched += 1;
+                    self.unverified.verified_one();
                     metrics::counter!(DEFERRED_SCANS_METRIC, "outcome" => "vouched").increment(1);
                 }
                 Err(SettledSegmentsError::Shielded(SettledShieldedSegmentError::Cancelled)) => {
@@ -239,13 +183,12 @@ impl DeferredPayloadScan {
                         start_height = stride.entry.start_height.value(),
                         end_height = stride.entry.end_block.height.value(),
                         %error,
-                        "a settled segment failed its deferred payload verification; its reads check every payload digest, and the next start refuses the store unless it verifies"
+                        "a settled segment failed deferred verification and retains first-read digest checks"
                     );
                     tally.failed += 1;
                     metrics::counter!(DEFERRED_SCANS_METRIC, "outcome" => "failed").increment(1);
                 }
             }
-            set_deferred_stride_gauge(self.strides.len() - tally.vouched - tally.failed);
             self.record_failure(tally, false);
             if last_write.elapsed() >= RECORD_WRITE_INTERVAL {
                 self.write_progress(&mut saved);
@@ -265,19 +208,14 @@ impl DeferredPayloadScan {
         }
         match (self.record_io.mark_scan_failed)(self.cache.root_dir()) {
             Ok(()) => tally.failure_recorded = true,
-            Err(error) if last => tracing::error!(
-                target: "zinder::store",
-                event = "settled_segment_payload_verification_failure_not_recorded",
-                %error,
-                "could not record the failed deferred settled segment verification, so the next start may defer that segment again; its reads keep checking every payload digest"
-            ),
-            Err(error) if !tally.failure_reported => {
+            Err(error) if last || !tally.failure_reported => {
                 tally.failure_reported = true;
                 tracing::error!(
                     target: "zinder::store",
                     event = "settled_segment_payload_verification_failure_not_recorded",
+                    retrying = !last,
                     %error,
-                    "could not record the failed deferred settled segment verification yet; retrying after each segment"
+                    "could not save the verification failure marker, so the next start may defer this stride again"
                 );
             }
             Err(_) => {}
@@ -310,20 +248,41 @@ struct ScanTally {
     failure_reported: bool,
 }
 
-/// Holds the gauge of strides awaiting the scan while it runs and zeroes it
-/// when the scan thread exits, even by unwinding.
-struct DeferredStrideGauge;
+/// Count outstanding strides from admission through writer close, even if a
+/// scan cannot start or finishes with failed strides.
+#[derive(Debug)]
+struct DeferredStrideGauge {
+    gauge: metrics::Gauge,
+    remaining: AtomicUsize,
+}
 
 impl DeferredStrideGauge {
-    fn start(strides: usize) -> Self {
-        set_deferred_stride_gauge(strides);
-        Self
+    #[allow(
+        clippy::cast_precision_loss,
+        reason = "Stride counts are bounded by the 32-bit height space."
+    )]
+    fn count(strides: usize) -> f64 {
+        strides as f64
+    }
+
+    fn new(strides: usize) -> Self {
+        let gauge = metrics::gauge!(DEFERRED_STRIDES_METRIC);
+        gauge.increment(Self::count(strides));
+        Self {
+            gauge,
+            remaining: AtomicUsize::new(strides),
+        }
+    }
+
+    fn verified_one(&self) {
+        self.remaining.fetch_sub(1, Ordering::Relaxed);
+        self.gauge.decrement(1.0);
     }
 }
 
 impl Drop for DeferredStrideGauge {
     fn drop(&mut self) {
-        set_deferred_stride_gauge(0);
+        self.gauge.decrement(Self::count(*self.remaining.get_mut()));
     }
 }
 
@@ -375,11 +334,12 @@ impl<'a> ScanPacer<'a> {
 #[derive(Debug)]
 pub(crate) struct DeferredPayloadScanHandle {
     worker: Option<(Sender<()>, JoinHandle<()>)>,
+    _unverified: Arc<DeferredStrideGauge>,
 }
 
 impl DeferredPayloadScanHandle {
     #[cfg(all(test, target_os = "linux"))]
-    pub(crate) fn finish(mut self) {
+    pub(crate) fn finish(&mut self) {
         if let Some((_running, thread)) = self.worker.take() {
             join_scan(thread);
         }

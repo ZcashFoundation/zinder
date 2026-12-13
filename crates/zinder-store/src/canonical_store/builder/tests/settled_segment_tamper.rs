@@ -659,7 +659,18 @@ fn the_writer_scans_deferred_payloads_only_after_it_accepts_the_store() -> TestR
     );
 
     store.accept_admission();
+    store.accept_admission();
     store.finish_deferred_payload_scan();
+    assert_eq!(
+        capture
+            .events()
+            .iter()
+            .filter(|event| {
+                event.field("event") == Some("settled_segment_payload_verification_started")
+            })
+            .count(),
+        1
+    );
     assert!(capture.any(|event| {
         event.field("event") == Some("settled_segment_payload_verification_finished")
             && event.field("vouched") == Some("1")

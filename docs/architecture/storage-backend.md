@@ -340,9 +340,10 @@ releasing the RocksDB lock.
 Only recorded strides enter the 32-admission rotation. Repeated short runs
 can postpone the first full scan indefinitely. If the worker cannot start
 or open the segment directories, the writer logs
-`settled_segment_payload_verification_not_started` and
-continues serving. Unverified strides retain first-read digest checks and
-remain eligible for a later scan.
+`settled_segment_payload_verification_not_started` and continues serving.
+Unverified strides retain first-read digest checks and remain eligible for a
+later scan. The [deferred stride gauge](../reference/metrics.md#settled-segment-readers)
+counts them until verification succeeds or the writer closes.
 
 If a stride fails verification, the writer logs
 `settled_segment_payload_verification_failed`, leaves the stride out of the

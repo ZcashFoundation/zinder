@@ -4813,7 +4813,7 @@ fn the_writer_defers_a_sealed_stride_only_with_native_verity() -> TestResult {
     assert_eq!(scan.is_some(), protected);
     if let Some(scan) = scan {
         assert_eq!(recorded_stride_count(root.path())?, 0);
-        scan.spawn()?.finish();
+        scan.start().finish();
     }
     assert_eq!(recorded_stride_count(root.path())?, 1);
     Ok(())
@@ -4847,7 +4847,7 @@ fn a_writer_streams_the_whole_stride_if_any_file_lacks_kernel_verification() -> 
             first.start_height.value()
         );
         scan.ok_or("second stride was not deferred")?
-            .spawn()?
+            .start()
             .finish();
         let completed = recorded_verification(root.path())?;
         assert_eq!(recorded_stride_count(root.path())?, 2);
@@ -4881,7 +4881,7 @@ fn a_first_admission_defers_kernel_verified_payloads_to_a_recording_background_s
     );
     assert_eq!(recorded_stride_count(root.path())?, 0);
 
-    scan.ok_or("admission deferred no scan")?.spawn()?.finish();
+    scan.ok_or("admission deferred no scan")?.start().finish();
     assert_eq!(recorded_stride_count(root.path())?, 3);
     assert!(!scan_failure_marked(root.path()));
     assert!(capture.any(|event| {
@@ -4913,7 +4913,7 @@ fn a_deferred_scan_preserves_the_readers_and_lru_order_chosen_by_requests() -> T
     let supplement = cache
         .get_or_open_supplement(&entries[1])?
         .ok_or("missing supplement")?;
-    scan.ok_or("admission deferred no scan")?.spawn()?.finish();
+    scan.ok_or("admission deferred no scan")?.start().finish();
 
     assert_eq!(recorded_stride_count(root.path())?, 3);
     assert!(cache.contains_module(entries[0].start_height, SettledSegmentKind::Shielded));
@@ -4945,7 +4945,7 @@ fn a_deferred_scan_stays_with_the_admitted_store_after_a_rename() -> TestResult 
     let replacement = seal_multi_test_strides(&current, 2, 4, all_modules())?;
     admit_primary_segments(&current, &replacement)?;
     let original_record = fs::read(record_path(&current))?;
-    scan.ok_or("admission deferred no scan")?.spawn()?.finish();
+    scan.ok_or("admission deferred no scan")?.start().finish();
 
     assert_eq!(recorded_stride_count(&current)?, 2);
     assert_eq!(fs::read(record_path(&current))?, original_record);
@@ -5019,7 +5019,7 @@ fn a_failed_background_scan_is_recorded_and_refuses_the_next_admission() -> Test
         Err(SettledShieldedSegmentError::PayloadIntegrity(_))
     ));
 
-    scan.ok_or("admission deferred no scan")?.spawn()?.finish();
+    scan.ok_or("admission deferred no scan")?.start().finish();
     let victim_start = victim.start_height.value().to_string();
     assert!(capture.any(|event| {
         event.field("event") == Some("settled_segment_payload_verification_failed")
@@ -5081,7 +5081,7 @@ fn a_failed_background_scan_refuses_the_next_admission_without_a_record_write() 
     let cache = SettledSegmentReaderCache::with_admitted_corpus(root.path(), entries)?;
     let (first, scan) = admit_deferring_with_record_io(entries, &cache, full_disk)?;
     assert_eq!(first.deferred, 3);
-    scan.ok_or("admission deferred no scan")?.spawn()?.finish();
+    scan.ok_or("admission deferred no scan")?.start().finish();
     assert!(!record_path(root.path()).exists());
     assert!(scan_failure_marked(root.path()));
 
@@ -5119,7 +5119,7 @@ fn the_background_scan_retries_its_failure_marker() -> TestResult {
     let capture = zinder_testkit::LogCapture::install_for_target("zinder::store");
     let cache = SettledSegmentReaderCache::with_admitted_corpus(root.path(), entries)?;
     let (_, scan) = admit_deferring_with_record_io(entries, &cache, transient)?;
-    scan.ok_or("admission deferred no scan")?.spawn()?.finish();
+    scan.ok_or("admission deferred no scan")?.start().finish();
     assert_eq!(ATTEMPTS.load(Ordering::SeqCst), 2);
     assert!(scan_failure_marked(root.path()));
     assert_eq!(
@@ -5228,7 +5228,7 @@ fn a_failed_scan_without_progress_leaves_the_record_untouched() -> TestResult {
     let cache = SettledSegmentReaderCache::with_admitted_corpus(root.path(), entries)?;
     let (_, scan) = admit_deferring(entries, &cache)?;
     let before = record_file_stamp(root.path()).ok_or("missing admission record")?;
-    scan.ok_or("admission deferred no scan")?.spawn()?.finish();
+    scan.ok_or("admission deferred no scan")?.start().finish();
     assert!(scan_failure_marked(root.path()));
     assert_eq!(record_file_stamp(root.path()), Some(before));
     Ok(())
@@ -5254,6 +5254,37 @@ fn secondaries_cache_a_record_stamp_only_after_reading_the_file() -> TestResult 
 
 #[cfg(target_os = "linux")]
 #[test]
+fn unverified_strides_stay_visible_until_verified_or_the_store_closes() -> TestResult {
+    let root = TempDir::new()?;
+    let damage = RepinnedDamage::seal(root.path())?;
+    let cache = SettledSegmentReaderCache::with_admitted_corpus(root.path(), &damage.entries)?;
+    let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+    let rendered = recorder.handle();
+    let unverified = || {
+        rendered.render().lines().find_map(|line| {
+            line.strip_prefix("zinder_store_settled_segment_deferred_payload_strides ")?
+                .parse::<usize>()
+                .ok()
+        })
+    };
+    let (_, scan) =
+        metrics::with_local_recorder(&recorder, || admit_deferring(&damage.entries, &cache))?;
+    assert_eq!(unverified(), Some(3));
+    drop(scan);
+    assert_eq!(unverified(), Some(0));
+
+    let (_, scan) =
+        metrics::with_local_recorder(&recorder, || admit_deferring(&damage.entries, &cache))?;
+    let mut handle = scan.ok_or("admission deferred no scan")?.start();
+    handle.finish();
+    assert_eq!(unverified(), Some(1));
+    drop(handle);
+    assert_eq!(unverified(), Some(0));
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn a_scan_that_cannot_open_its_directories_reports_no_completed_work() -> TestResult {
     let root = TempDir::new()?;
     let entries = seal_multi_test_strides(root.path(), 1, 4, all_modules())?;
@@ -5262,7 +5293,7 @@ fn a_scan_that_cannot_open_its_directories_reports_no_completed_work() -> TestRe
     let (_, scan) = admit_deferring(&entries, &cache)?;
     let capture = zinder_testkit::LogCapture::install_for_target("zinder::store");
     fs::rename(segments_root_dir(root.path()), root.path().join("offline"))?;
-    scan.ok_or("admission deferred no scan")?.spawn()?.finish();
+    scan.ok_or("admission deferred no scan")?.start().finish();
     assert!(capture.any(|event| {
         event.field("event") == Some("settled_segment_payload_verification_not_started")
             && event.field("strides") == Some("1")
@@ -5291,7 +5322,7 @@ fn dropping_the_background_scan_preserves_only_completed_strides() -> TestResult
         let mut scan = scan.ok_or("admission deferred no scan")?;
         let (started, in_progress) = std::sync::mpsc::channel();
         scan.pause_on_frame = Some((frame, started));
-        let handle = scan.spawn()?;
+        let handle = scan.start();
         in_progress.recv_timeout(Duration::from_secs(5))?;
         drop(handle);
 
@@ -5319,7 +5350,7 @@ fn dropping_the_background_scan_preserves_only_completed_strides() -> TestResult
         let (next, scan) = admit_deferring(&entries, &cache)?;
         assert_eq!((next.rolling, next.deferred), (completed, 2 - completed));
         scan.ok_or("interrupted stride was not retried")?
-            .spawn()?
+            .start()
             .finish();
         assert_eq!(recorded_stride_count(root.path())?, 2);
     }

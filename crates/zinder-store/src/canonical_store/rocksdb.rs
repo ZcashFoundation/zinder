@@ -43,7 +43,7 @@ use super::{
     replay_tail::AuthenticatedReplayTail,
     settled_segments::{
         cache::SettledSegmentReaderCache,
-        deferred_payload_scan::{DeferredPayloadScan, DeferredPayloadVerification},
+        deferred_payload_scan::{DeferredPayloadScan, DeferredPayloadScanHandle},
         layout::SettledSegmentIndexEntry,
         sealer::{cleanup_stale_staging_files, cleanup_unreferenced_segment_files},
         snapshot::snapshot_pinned_segments,
@@ -323,14 +323,17 @@ impl CanonicalStoreAdmissionExpectation {
     }
 }
 
+/// Only the writer that accepts this open records its timing and starts its scan.
+struct PendingAdmission {
+    timing: AdmissionPhaseTimer,
+    scan: Option<DeferredPayloadScan>,
+}
+
 /// One admitted READY canonical `RocksDB` store.
 ///
 /// Construction is owned exclusively by [`super::RocksDbCanonicalBuilder`].
 /// This serving type cannot represent or reopen an unpublished BUILDING store.
 pub struct RocksDbCanonicalStore {
-    /// Background scan of the settled segments this admission deferred,
-    /// started by [`Self::accept_admission`] and stopped when the store drops.
-    deferred_payload_scan: DeferredPayloadVerification,
     pub(super) bounded_open: BoundedRocksDbOpen,
     pub(super) build_plan: super::CanonicalStoreBuildPlan,
     pub(super) cursor_auth_key: [u8; 32],
@@ -359,9 +362,8 @@ pub struct RocksDbCanonicalStore {
     pub(super) segment_cache: Arc<SettledSegmentReaderCache>,
     /// Contiguous ascending settled-segment entries cached in memory for `O(log N)` routing.
     pub(super) sealed_segments: Vec<SettledSegmentIndexEntry>,
-    /// Phase timing of this handle's admission, held until the writer accepts
-    /// the store and records it.
-    unrecorded_admission: Option<AdmissionPhaseTimer>,
+    pending_admission: Option<Box<PendingAdmission>>,
+    payload_scan: Option<DeferredPayloadScanHandle>,
 }
 
 impl Drop for RocksDbCanonicalStore {
@@ -369,7 +371,7 @@ impl Drop for RocksDbCanonicalStore {
     /// before the fields drop, so `RocksDB` still holds the primary lock
     /// while the scan writes the record.
     fn drop(&mut self) {
-        self.deferred_payload_scan.stop();
+        drop(self.payload_scan.take());
     }
 }
 
@@ -392,7 +394,6 @@ impl RocksDbCanonicalStore {
         let stored_set = build_plan.admitted_stored_set(manifest_details.subtree_root_coverage);
         segment_cache.record_corpus_admission(StoreRole::CanonicalPrimary);
         Self {
-            deferred_payload_scan: DeferredPayloadVerification::Idle,
             bounded_open,
             build_plan,
             cursor_auth_key,
@@ -409,7 +410,8 @@ impl RocksDbCanonicalStore {
             replay_tail,
             segment_cache,
             sealed_segments,
-            unrecorded_admission: None,
+            pending_admission: None,
+            payload_scan: None,
         }
     }
 
@@ -449,14 +451,12 @@ impl RocksDbCanonicalStore {
             StoredDataAdmission::Exact(expected_raw_blob_retention),
             expected_reorg_policy,
         );
-        let (mut store, admission) = Self::open_ready_with_expectation(
+        Self::open_ready_with_expectation(
             path,
             &expectation,
             resource_budget,
             UnvouchedPayloads::Stream,
-        )?;
-        store.unrecorded_admission = Some(admission);
-        Ok(store)
+        )
     }
 
     /// Opens the primary as the canonical writer, admits the node's current
@@ -486,7 +486,7 @@ impl RocksDbCanonicalStore {
         )
         .allowing_schedule_update()
         .allowing_reorg_policy_raise();
-        let (mut store, mut admission) = Self::open_ready_with_expectation(
+        let mut store = Self::open_ready_with_expectation(
             path.as_ref(),
             &expectation,
             resource_budget,
@@ -494,8 +494,6 @@ impl RocksDbCanonicalStore {
         )?;
         store.admit_network_upgrade_schedule(observed_activations)?;
         store.raise_reorg_policy(reorg_policy)?;
-        admission.mark(AdmissionPhase::Control);
-        store.unrecorded_admission = Some(admission);
         Ok(store)
     }
 
@@ -513,18 +511,23 @@ impl RocksDbCanonicalStore {
     /// store, so a store it refuses, or that a caller opens only to inspect,
     /// records nothing and starts no scan. Only the first call has effect.
     pub fn accept_admission(&mut self) {
-        if let Some(mut admission) = self.unrecorded_admission.take() {
-            admission.mark(AdmissionPhase::Control);
-            admission.record(StoreRole::CanonicalPrimary, self.sealed_segments.len());
-        }
-        self.deferred_payload_scan.start();
+        let Some(mut admission) = self.pending_admission.take() else {
+            return;
+        };
+        admission.timing.mark(AdmissionPhase::Control);
+        admission
+            .timing
+            .record(StoreRole::CanonicalPrimary, self.sealed_segments.len());
+        self.payload_scan = admission.scan.map(DeferredPayloadScan::start);
     }
 
     /// Waits for the background scan [`Self::accept_admission`] started to
     /// finish every stride.
     #[cfg(all(test, target_os = "linux"))]
     pub(crate) fn finish_deferred_payload_scan(&mut self) {
-        self.deferred_payload_scan.finish();
+        if let Some(scan) = &mut self.payload_scan {
+            scan.finish();
+        }
     }
 
     /// Durably records `reorg_policy` as the effective window when it raises
@@ -718,8 +721,8 @@ impl RocksDbCanonicalStore {
         expectation: &CanonicalStoreAdmissionExpectation,
         resource_budget: RocksDbResourceBudget,
         unvouched: UnvouchedPayloads,
-    ) -> Result<(Self, AdmissionPhaseTimer), CanonicalStoreError> {
-        let (store, admission) = Self::open_ready_with_mode(
+    ) -> Result<Self, CanonicalStoreError> {
+        let store = Self::open_ready_with_mode(
             path,
             expectation,
             resource_budget,
@@ -728,7 +731,7 @@ impl RocksDbCanonicalStore {
         store
             .segment_cache
             .record_corpus_admission(StoreRole::CanonicalPrimary);
-        Ok((store, admission))
+        Ok(store)
     }
 
     #[allow(
@@ -740,7 +743,7 @@ impl RocksDbCanonicalStore {
         expectation: &CanonicalStoreAdmissionExpectation,
         resource_budget: RocksDbResourceBudget,
         mode: PrimarySegmentOpenMode,
-    ) -> Result<(Self, AdmissionPhaseTimer), CanonicalStoreError> {
+    ) -> Result<Self, CanonicalStoreError> {
         let mut admission = AdmissionPhaseTimer::start();
         validate_resource_budget(resource_budget)?;
         let store_path = canonical_store_path(path)?;
@@ -809,8 +812,7 @@ impl RocksDbCanonicalStore {
         admission.mark(AdmissionPhase::ReadyPublication);
         let initial_mempool_event_sequence = read_initial_mempool_event_sequence(&bounded_open.db)?;
         admission.mark(AdmissionPhase::Control);
-        let store = Self {
-            deferred_payload_scan: DeferredPayloadVerification::pending(deferred_payload_scan),
+        Ok(Self {
             bounded_open,
             build_plan,
             cursor_auth_key: opened_control.cursor_auth_key,
@@ -827,9 +829,14 @@ impl RocksDbCanonicalStore {
             replay_tail,
             segment_cache,
             sealed_segments,
-            unrecorded_admission: None,
-        };
-        Ok((store, admission))
+            pending_admission: matches!(mode, PrimarySegmentOpenMode::HealPrimary(_)).then(|| {
+                Box::new(PendingAdmission {
+                    timing: admission,
+                    scan: deferred_payload_scan,
+                })
+            }),
+            payload_scan: None,
+        })
     }
 
     /// Creates and cold-admits one physical checkpoint from this canonical owner.
@@ -923,7 +930,7 @@ impl RocksDbCanonicalStore {
             &admission.build_plan,
             admission.reorg_policy,
         );
-        let (cold_checkpoint, _) = Self::open_ready_with_mode(
+        let cold_checkpoint = Self::open_ready_with_mode(
             target,
             &expectation,
             admission_resource_budget,
@@ -1019,7 +1026,7 @@ impl RocksDbCanonicalStore {
             &checkpoint.build_plan,
             checkpoint.reorg_policy,
         );
-        let (store, _) = Self::open_ready_with_mode(
+        let store = Self::open_ready_with_mode(
             target,
             &expectation,
             RocksDbResourceBudget::read_only_probe_defaults(),
