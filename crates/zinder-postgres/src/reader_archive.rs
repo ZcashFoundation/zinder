@@ -2,8 +2,8 @@
 
 use std::num::NonZeroU32;
 
-use tokio_postgres::Transaction;
 use tokio_postgres::types::Type;
+use tokio_postgres::{Row, Transaction};
 use zinder_core::{
     ArtifactSchemaVersion, BlockHash, BlockHeight, BlockHeightRange, BlockId, ChainEpoch,
     ChainEpochId, DisplacedBlock, DisplacedBlockArchiveCoverage, DisplacedRootArchiveCoverage,
@@ -557,7 +557,6 @@ pub(crate) async fn resolve_wallet_chain_event_stream_start_txn(
 }
 
 pub(crate) struct WalletChainEventHistoryQuery {
-    pub(crate) oldest_retained_sequence: u64,
     pub(crate) from_cursor: Option<StreamCursorTokenV1>,
     pub(crate) family: ChainEventStreamFamily,
     pub(crate) max_events: NonZeroU32,
@@ -569,15 +568,19 @@ pub(crate) async fn read_wallet_chain_event_history_txn(
     identity: &ArchiveReadIdentity,
     query: WalletChainEventHistoryQuery,
 ) -> Result<Vec<ChainEventEnvelope>, PostgresStoreError> {
+    // A prune can commit after the snapshot was admitted. Reading the floor in
+    // the page's repeatable-read transaction keeps it consistent with the rows.
+    let oldest_retained_sequence = read_retention_floor(txn, schema).await?;
     let Some(cursor) = query.from_cursor else {
         return read_retained_events(
             txn,
             schema,
             identity,
             RetainedEventsWindow {
-                start_seq: query.oldest_retained_sequence,
+                start_seq: oldest_retained_sequence,
                 family: query.family,
                 max_events: query.max_events,
+                after_cursor: None,
             },
         )
         .await;
@@ -605,10 +608,10 @@ pub(crate) async fn read_wallet_chain_event_history_txn(
     if payload.family == ChainEventStreamFamily::Settled && !tip_canonical {
         return Err(PostgresStoreError::EventCursorExpired {
             event_sequence: payload.event_sequence,
-            oldest_retained_sequence: query.oldest_retained_sequence,
+            oldest_retained_sequence,
         });
     }
-    if start_seq >= query.oldest_retained_sequence {
+    if start_seq >= oldest_retained_sequence {
         return read_retained_events(
             txn,
             schema,
@@ -617,6 +620,10 @@ pub(crate) async fn read_wallet_chain_event_history_txn(
                 start_seq,
                 family: payload.family,
                 max_events: query.max_events,
+                after_cursor: Some(CursorPosition {
+                    event_sequence: payload.event_sequence,
+                    oldest_retained_sequence,
+                }),
             },
         )
         .await;
@@ -624,17 +631,27 @@ pub(crate) async fn read_wallet_chain_event_history_txn(
     if payload.family == ChainEventStreamFamily::Settled || tip_canonical {
         return Err(PostgresStoreError::EventCursorExpired {
             event_sequence: payload.event_sequence,
-            oldest_retained_sequence: query.oldest_retained_sequence,
+            oldest_retained_sequence,
         });
     }
-    resolve_locator_reorg_txn(
-        txn,
-        schema,
-        identity,
-        &payload,
-        query.oldest_retained_sequence,
+    resolve_locator_reorg_txn(txn, schema, identity, &payload, oldest_retained_sequence).await
+}
+
+async fn read_retention_floor(
+    txn: &Transaction<'_>,
+    schema: &str,
+) -> Result<u64, PostgresStoreError> {
+    let sql =
+        format!("SELECT oldest_retained_event_sequence FROM {schema}.store_metadata WHERE id = 1");
+    let row = txn
+        .query_typed_one(&sql, &[])
+        .await
+        .map_err(|err| PostgresStoreError::sql("reading the chain event retention floor", &err))?;
+    i64_to_u64(
+        row.get(0),
+        ArtifactFamily::BlockHeader,
+        "oldest_retained_event_sequence",
     )
-    .await
 }
 
 async fn resolve_locator_reorg_txn(
@@ -677,6 +694,34 @@ struct RetainedEventsWindow {
     start_seq: u64,
     family: ChainEventStreamFamily,
     max_events: NonZeroU32,
+    after_cursor: Option<CursorPosition>,
+}
+
+/// The cursor a page resumes after, and the retention floor read with it.
+#[derive(Clone, Copy)]
+struct CursorPosition {
+    event_sequence: u64,
+    oldest_retained_sequence: u64,
+}
+
+/// One retained `chain_event` row.
+struct RetainedEventRow {
+    event_sequence: u64,
+    epoch_id: u64,
+    record: PersistedChainEventRecord,
+}
+
+impl RetainedEventRow {
+    fn decode(row: &Row) -> Result<Self, PostgresStoreError> {
+        let raw: &[u8] = row.get(2);
+        Ok(Self {
+            event_sequence: i64_to_u64(row.get(0), ArtifactFamily::BlockHeader, "event_sequence")?,
+            epoch_id: i64_to_u64(row.get(1), ArtifactFamily::BlockHeader, "epoch_id")?,
+            record: serde_json::from_slice(raw).map_err(|err| {
+                PostgresStoreError::corrupt(ArtifactFamily::BlockHeader, err.to_string())
+            })?,
+        })
+    }
 }
 
 async fn read_retained_events(
@@ -688,45 +733,206 @@ async fn read_retained_events(
     if window.start_seq > identity.visible_event_sequence {
         return Ok(Vec::new());
     }
-    let start_i64 = u64_to_i64(window.start_seq, "chain event start sequence")?;
-    let end_i64 = u64_to_i64(identity.visible_event_sequence, "chain event end sequence")?;
+    match window.family {
+        ChainEventStreamFamily::Visible => {
+            let rows = read_contiguous_event_rows(
+                txn,
+                schema,
+                window.start_seq,
+                batch_end(window.start_seq, window.max_events, identity),
+                window.after_cursor,
+            )
+            .await?;
+            let ctx = crate::encoding::ChainEventDecodeContext {
+                network: identity.network,
+                cursor_auth_key: identity.cursor_auth_key,
+                artifact_schema_version: identity.artifact_schema_version,
+            };
+            rows.iter()
+                .map(|row| {
+                    let row = RetainedEventRow::decode(row)?;
+                    row.record.to_visible_envelope(row.event_sequence, &ctx)
+                })
+                .collect()
+        }
+        ChainEventStreamFamily::Settled => settled_envelopes(txn, schema, identity, window).await,
+    }
+}
+
+/// Returns the last sequence of a batch of at most `max_events` rows from
+/// `start_seq`, within the snapshot's fence.
+fn batch_end(start_seq: u64, max_events: NonZeroU32, identity: &ArchiveReadIdentity) -> u64 {
+    identity
+        .visible_event_sequence
+        .min(start_seq.saturating_add(u64::from(max_events.get()) - 1))
+}
+
+/// Reads the rows from `start_seq` through `end_seq` and requires every
+/// sequence to be present.
+///
+/// Retention removes only a prefix, so a page never skips a row: a missing
+/// first row expires the cursor the page resumes after, and any other gap is
+/// corruption.
+async fn read_contiguous_event_rows(
+    txn: &Transaction<'_>,
+    schema: &str,
+    start_seq: u64,
+    end_seq: u64,
+    after_cursor: Option<CursorPosition>,
+) -> Result<Vec<Row>, PostgresStoreError> {
+    let start_i64 = u64_to_i64(start_seq, "chain event start sequence")?;
+    let end_i64 = u64_to_i64(end_seq, "chain event end sequence")?;
     let sql = format!(
-        "SELECT event_sequence, payload_bytes FROM {schema}.chain_event \
+        "SELECT event_sequence, epoch_id, payload_bytes FROM {schema}.chain_event \
          WHERE event_sequence BETWEEN $1 AND $2 ORDER BY event_sequence ASC"
     );
     let rows = txn
         .query_typed(&sql, &[(&start_i64, Type::INT8), (&end_i64, Type::INT8)])
         .await
         .map_err(|err| PostgresStoreError::sql("reading chain_event history rows", &err))?;
+    let mut expected_sequence = start_seq;
+    for row in &rows {
+        let event_sequence = i64_to_u64(row.get(0), ArtifactFamily::BlockHeader, "event_sequence")?;
+        if event_sequence != expected_sequence {
+            break;
+        }
+        expected_sequence += 1;
+    }
+    if expected_sequence <= end_seq {
+        return Err(missing_event_error(
+            after_cursor,
+            expected_sequence == start_seq,
+            expected_sequence,
+        ));
+    }
+    Ok(rows)
+}
 
-    let ctx = crate::encoding::ChainEventDecodeContext {
-        network: identity.network,
-        cursor_auth_key: identity.cursor_auth_key,
-        family: window.family,
-        artifact_schema_version: identity.artifact_schema_version,
-    };
-    let mut out = Vec::new();
-    for row in rows {
-        let seq = i64_to_u64(row.get(0), ArtifactFamily::BlockHeader, "event_sequence")?;
-        let raw: &[u8] = row.get(1);
-        let rec: PersistedChainEventRecord = serde_json::from_slice(raw).map_err(|err| {
-            PostgresStoreError::corrupt(ArtifactFamily::BlockHeader, err.to_string())
-        })?;
-        let env = rec.to_envelope(seq, &ctx)?;
-        let include = match window.family {
-            ChainEventStreamFamily::Visible => true,
-            ChainEventStreamFamily::Settled => {
-                matches!(env.event, ChainEvent::ChainCommitted { .. })
+fn missing_event_error(
+    after_cursor: Option<CursorPosition>,
+    missing_first: bool,
+    event_sequence: u64,
+) -> PostgresStoreError {
+    match after_cursor {
+        Some(cursor) if missing_first => PostgresStoreError::EventCursorExpired {
+            event_sequence: cursor.event_sequence,
+            oldest_retained_sequence: cursor.oldest_retained_sequence,
+        },
+        _ => PostgresStoreError::corrupt(
+            ArtifactFamily::BlockHeader,
+            format!("retained chain event history lacks event {event_sequence}"),
+        ),
+    }
+}
+
+/// Projects contiguous rows onto the Settled family, as `RocksDB` does.
+///
+/// Each transition that advances the settled tip commits the blocks above the
+/// previous epoch's settled tip through its own. Every other transition is
+/// skipped, so the page reads bounded batches until it fills or reaches the
+/// snapshot's fence.
+async fn settled_envelopes(
+    txn: &Transaction<'_>,
+    schema: &str,
+    identity: &ArchiveReadIdentity,
+    window: RetainedEventsWindow,
+) -> Result<Vec<ChainEventEnvelope>, PostgresStoreError> {
+    let max_events = window.max_events.get() as usize;
+    let mut commits = Vec::new();
+    let mut previous_settled_tip = None;
+    let mut batch_start = window.start_seq;
+    // Only the first batch can find its first row pruned; the repeatable-read
+    // transaction makes any later gap corruption.
+    let mut after_cursor = window.after_cursor;
+    while commits.len() < max_events && batch_start <= identity.visible_event_sequence {
+        let end_seq = batch_end(batch_start, window.max_events, identity);
+        let rows =
+            read_contiguous_event_rows(txn, schema, batch_start, end_seq, after_cursor.take())
+                .await?;
+        for row in &rows {
+            let row = RetainedEventRow::decode(row)?;
+            if row.event_sequence == window.start_seq {
+                previous_settled_tip = previous_settled_tip_before(txn, schema, &row).await?;
             }
-        };
-        if include {
-            out.push(env);
-            if out.len() == window.max_events.get() as usize {
-                break;
+            let commit = row.record.settled_commit(
+                previous_settled_tip,
+                identity.network,
+                identity.artifact_schema_version,
+            );
+            previous_settled_tip = Some(BlockHeight::new(row.record.settled_tip_height));
+            if let Some(committed) = commit {
+                commits.push((row.event_sequence, row.record.settled_tip(), committed));
+                if commits.len() == max_events {
+                    break;
+                }
             }
         }
+        batch_start = end_seq.saturating_add(1);
     }
-    Ok(out)
+    let tips: Vec<_> = commits.iter().map(|(_, tip, _)| *tip).collect();
+    let locators = canonical_locators(txn, schema, &tips).await?;
+    commits
+        .into_iter()
+        .zip(locators)
+        .map(|((event_sequence, _, committed), locator)| {
+            let cursor = authenticated_cursor(
+                identity,
+                ChainEventStreamFamily::Settled,
+                event_sequence,
+                &locator,
+            )?;
+            let chain_epoch = committed.chain_epoch;
+            Ok(ChainEventEnvelope::new(
+                cursor,
+                event_sequence,
+                chain_epoch,
+                chain_epoch.settled_tip_height,
+                ChainEvent::ChainCommitted { committed },
+            ))
+        })
+        .collect()
+}
+
+/// Returns the settled tip of the epoch before `row`'s transition, or `None`
+/// for the baseline, which has no previous epoch.
+///
+/// Each transition commits one epoch and one event together, so the previous
+/// epoch is the one the previous event committed.
+async fn previous_settled_tip_before(
+    txn: &Transaction<'_>,
+    schema: &str,
+    row: &RetainedEventRow,
+) -> Result<Option<BlockHeight>, PostgresStoreError> {
+    if row.event_sequence == 1 {
+        return Ok(None);
+    }
+    let previous_epoch = u64_to_i64(row.epoch_id.saturating_sub(1), "previous epoch_id")?;
+    let previous_sequence = u64_to_i64(row.event_sequence - 1, "previous event_sequence")?;
+    let sql = format!(
+        "SELECT settled_tip_height FROM {schema}.chain_epoch \
+         WHERE epoch_id = $1 AND event_sequence = $2"
+    );
+    let row = txn
+        .query_typed_opt(
+            &sql,
+            &[
+                (&previous_epoch, Type::INT8),
+                (&previous_sequence, Type::INT8),
+            ],
+        )
+        .await
+        .map_err(|err| PostgresStoreError::sql("reading the previous settled tip", &err))?
+        .ok_or_else(|| {
+            PostgresStoreError::corrupt(
+                ArtifactFamily::BlockHeader,
+                format!("chain event {previous_sequence} has no chain epoch"),
+            )
+        })?;
+    Ok(Some(BlockHeight::new(i64_to_u32(
+        row.get(0),
+        ArtifactFamily::BlockHeader,
+        "settled_tip_height",
+    )?)))
 }
 
 async fn anchor_is_canonical(
@@ -762,57 +968,122 @@ struct EventCursorMintTarget {
     event_sequence: u64,
 }
 
+/// Mints a cursor anchored at the tip `target.family` follows: the visible
+/// tip, or the settled tip for the Settled family.
 async fn mint_wallet_event_cursor(
     txn: &Transaction<'_>,
     schema: &str,
     identity: &ArchiveReadIdentity,
     target: EventCursorMintTarget,
 ) -> Result<StreamCursorTokenV1, PostgresStoreError> {
-    let tip_h = target.epoch.visible_tip_height.value();
-    let heights: Vec<i64> = (0..16)
-        .filter_map(|idx| tip_h.checked_sub(1_u32.checked_shl(idx).map_or(0, |off| off - 1)))
-        .filter(|&h| h >= 1)
-        .map(i64::from)
+    let tip = match target.family {
+        ChainEventStreamFamily::Visible => ChainEventCursorAnchor {
+            height: target.epoch.visible_tip_height,
+            hash: target.epoch.visible_tip_hash,
+        },
+        ChainEventStreamFamily::Settled => ChainEventCursorAnchor {
+            height: target.epoch.settled_tip_height,
+            hash: target.epoch.settled_tip_hash,
+        },
+    };
+    let locators = canonical_locators(txn, schema, &[tip]).await?;
+    let locator = locators.first().ok_or_else(|| {
+        PostgresStoreError::corrupt(ArtifactFamily::BlockHeader, "cursor locator is missing")
+    })?;
+    authenticated_cursor(identity, target.family, target.event_sequence, locator)
+}
+
+fn authenticated_cursor(
+    identity: &ArchiveReadIdentity,
+    family: ChainEventStreamFamily,
+    event_sequence: u64,
+    locator: &ChainEventLocator,
+) -> Result<StreamCursorTokenV1, PostgresStoreError> {
+    StreamCursorTokenV1::chain_event(
+        identity.network,
+        family,
+        event_sequence,
+        locator,
+        identity.cursor_auth_key,
+    )
+    .map_err(|err| PostgresStoreError::corrupt(ArtifactFamily::BlockHeader, err.to_string()))
+}
+
+/// Builds one locator per tip from the stored canonical blocks at and below
+/// it, in one query.
+///
+/// Each tip must be the stored block at its height. A settled tip can never
+/// be replaced, and the snapshot's visible tip is verified in the same
+/// transaction, so a mismatch means the store is damaged.
+async fn canonical_locators(
+    txn: &Transaction<'_>,
+    schema: &str,
+    tips: &[ChainEventCursorAnchor],
+) -> Result<Vec<ChainEventLocator>, PostgresStoreError> {
+    if tips.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut heights: Vec<i64> = tips
+        .iter()
+        .flat_map(|tip| locator_heights(tip.height))
+        .map(|height| i64::from(height.value()))
         .collect();
-    let sql = format!(
-        "SELECT height, block_hash FROM {schema}.block_header \
-         WHERE height = ANY($1) ORDER BY height DESC"
-    );
+    heights.sort_unstable();
+    heights.dedup();
+    let sql =
+        format!("SELECT height, block_hash FROM {schema}.block_header WHERE height = ANY($1)");
     let rows = txn
         .query_typed(&sql, &[(&heights, Type::INT8_ARRAY)])
         .await
-        .map_err(|err| PostgresStoreError::sql("building wallet event cursor locator", &err))?;
-    let mut anchors = Vec::with_capacity(rows.len().max(1));
+        .map_err(|err| PostgresStoreError::sql("building wallet event cursor locators", &err))?;
+    let mut stored = std::collections::BTreeMap::new();
     for row in rows {
-        let h = BlockHeight::new(i64_to_u32(
+        let height = BlockHeight::new(i64_to_u32(
             row.get(0),
             ArtifactFamily::BlockHeader,
             "height",
         )?);
-        let raw: &[u8] = row.get(1);
         let hash = BlockHash::from_bytes(slice_to_array32(
-            raw,
+            row.get(1),
             ArtifactFamily::BlockHeader,
             "block_hash",
         )?);
-        anchors.push(ChainEventCursorAnchor { height: h, hash });
+        stored.insert(height, hash);
     }
-    if anchors.is_empty() {
-        anchors.push(ChainEventCursorAnchor {
-            height: target.epoch.visible_tip_height,
-            hash: target.epoch.visible_tip_hash,
-        });
-    }
-    let locator = ChainEventLocator::new(anchors)
-        .map_err(|err| PostgresStoreError::corrupt(ArtifactFamily::BlockHeader, err.to_string()))?;
-    StreamCursorTokenV1::chain_event(
-        identity.network,
-        target.family,
-        target.event_sequence,
-        &locator,
-        identity.cursor_auth_key,
-    )
-    .map_err(|err| PostgresStoreError::corrupt(ArtifactFamily::BlockHeader, err.to_string()))
+    tips.iter()
+        .map(|tip| {
+            if stored.get(&tip.height) != Some(&tip.hash) {
+                return Err(PostgresStoreError::corrupt(
+                    ArtifactFamily::BlockHeader,
+                    format!(
+                        "cursor tip {} is not the stored block at its height",
+                        tip.height.value()
+                    ),
+                ));
+            }
+            let anchors = locator_heights(tip.height)
+                .filter_map(|height| {
+                    stored
+                        .get(&height)
+                        .map(|&hash| ChainEventCursorAnchor { height, hash })
+                })
+                .collect();
+            ChainEventLocator::new(anchors).map_err(|err| {
+                PostgresStoreError::corrupt(ArtifactFamily::BlockHeader, err.to_string())
+            })
+        })
+        .collect()
+}
+
+/// Locator heights from `tip` downward, each gap twice the last, above genesis.
+fn locator_heights(tip: BlockHeight) -> impl Iterator<Item = BlockHeight> {
+    (0..16)
+        .filter_map(move |idx| {
+            tip.value()
+                .checked_sub(1_u32.checked_shl(idx).map_or(0, |offset| offset - 1))
+        })
+        .filter(|&height| height >= 1)
+        .map(BlockHeight::new)
 }
 
 struct ReorgSynthesisInput<'a> {

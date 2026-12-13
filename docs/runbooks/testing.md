@@ -13,7 +13,7 @@ Tests are split into tiers by where they live. Each tier has a
 | --- | --- | --- | --- | --- |
 | T0 unit | `#[cfg(test)]` modules in `src/` | `ci` | Nothing | Every pull request |
 | T1 integration | `tests/integration/` | `ci` | Nothing | Every pull request |
-| T1 PostgreSQL | Selected tests in `zinder-bench`, `zinder-postgres`, `zinder-compat-lightwalletd`, and `zinder-ingest` | `ci-postgres` | A disposable PostgreSQL database | Every pull request |
+| T1 PostgreSQL | Selected tests in `zinder-bench`, `zinder-postgres`, `zinder-compat-lightwalletd`, `zinder-ingest`, and `zinder-query` | `ci-postgres` | A disposable PostgreSQL database | Every pull request |
 | T2 perf | `tests/perf/`, or a crate's `#[cfg(test)] mod perf` when the code it measures is private to the crate | `ci-perf` | Nothing | Every pull request |
 | T3 live | `tests/live/` | `ci-live` | A running node, and for some tests more endpoints | Nightly, on node-facing pull requests, and weekly on Testnet |
 | T4 parity | `tests/parity/` in `zinder-client` | `ci-parity` | Nothing; it uses fixtures | Every pull request |
@@ -126,7 +126,15 @@ four-package selection against PostgreSQL 18 directly. It also runs the
 `zinder-bench` and `zinder-postgres` selection through `PgBouncer` on
 PostgreSQL 18 and directly on PostgreSQL 17. A separate PostgreSQL 18
 invocation runs the `zinder-query` regression for tree-state cache reads
-after a reorg.
+after a reorg and the chain event cases of the
+[read conformance suite](../architecture/storage-backend.md#read-interfaces) against the
+PostgreSQL reader:
+
+```bash
+ZINDER_TEST_POSTGRES_DATABASE_URL='postgresql://zinder_bench:zinder_bench_local_only@127.0.0.1:55432/zinder_bench' \
+  cargo nextest run --profile=ci-postgres --ignore-default-filter --run-ignored=all \
+    -E 'package(=zinder-query) & (test(=light_wallet::tests::postgres_tree_state_cache_refuses_reorged_pin_before_slot_refresh) | test(/^integration::read_conformance::postgres::/))'
+```
 
 To exercise reader admission against a lagging replica, include
 `-p zinder-postgres` and set `ZINDER_TEST_POSTGRES_STANDBY_DATABASE_URL` to

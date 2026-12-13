@@ -6,24 +6,28 @@
 //! [`ReaderHarness`], which builds the stored chain a case describes and
 //! opens readers at its current fence. A storage engine runs the suite by
 //! implementing the harness and instantiating the cases with
-//! [`canonical_reader_conformance`] and [`wallet_reader_conformance`]; the
-//! canonical cases need no wallet reader.
+//! [`canonical_reader_conformance`], [`chain_event_conformance`], and
+//! [`wallet_reader_conformance`]; the canonical and chain event cases need no
+//! wallet reader.
 //!
 //! Chains come from the testkit's [`ChainFixture`] and [`CanonicalBaseline`],
 //! which describe blocks, transactions, and transparent outputs without
 //! naming an engine.
 //!
-//! The suite runs against the `RocksDB` readers and, for the canonical cases,
-//! against a reader that keeps its chain in memory and builds every value
-//! from that description, which shows a second engine can implement the
-//! canonical interface.
+//! The suite runs against the `RocksDB` readers and, for the canonical and
+//! chain event cases, against a reader that keeps its chain in memory and
+//! builds every value from that description, which shows a second engine can
+//! implement the canonical interface. The chain event cases also run against
+//! the `PostgreSQL` reader when a test database is configured.
 
 use zinder_core::{BlockHeight, BlockId, NetworkUpgradeActivations};
 use zinder_query::{CanonicalReader, WalletProjectionReader};
 use zinder_testkit::{CanonicalBaseline, ChainFixture};
 
 pub(crate) mod canonical;
+pub(crate) mod chain_events;
 mod in_memory;
+mod postgres;
 mod rocksdb;
 pub(crate) mod stateless_serving;
 pub(crate) mod wallet;
@@ -92,14 +96,37 @@ macro_rules! canonical_reader_conformance {
             a_replay_reads_its_own_seed_not_one_built_outside_it,
             subtree_roots_answer_the_completed_range,
             a_subtree_root_below_retained_history_is_unavailable,
+            a_reader_keeps_its_fence_while_the_writer_appends,
+            a_reorg_replaces_blocks_only_for_readers_opened_after_it,
+        );
+    };
+}
+
+/// Instantiates every visible and settled chain event case as a test against
+/// `$harness`, each ignored with `$reason` when given.
+macro_rules! chain_event_conformance {
+    ($(#[ignore = $reason:literal])? $harness:ty) => {
+        $crate::integration::read_conformance::conformance_cases!(
+            $(#[ignore = $reason])?
+            $harness,
+            canonical,
             chain_event_pages_are_bounded_and_resume_after_their_cursor,
             chain_event_starts_resolve_to_a_resume_position,
             the_settled_stream_commits_each_newly_settled_range,
             a_settled_cursor_resumes_with_the_default_family,
             pruned_and_malformed_chain_event_cursors_are_refused,
-            a_reader_keeps_its_fence_while_the_writer_appends,
-            a_reorg_replaces_blocks_only_for_readers_opened_after_it,
             a_reorg_is_served_as_a_visible_chain_event,
+        );
+        $crate::integration::read_conformance::conformance_cases!(
+            $(#[ignore = $reason])?
+            $harness,
+            chain_events,
+            the_settled_stream_begins_with_the_settled_baseline_prefix,
+            a_stationary_settled_tip_adds_no_settled_event,
+            settlement_advancing_over_a_reorg_commits_the_replacement_blocks,
+            pruning_keeps_settled_ranges_and_expires_older_cursors,
+            chain_event_cursors_resume_on_a_second_reader,
+            a_resume_across_a_prune_expires_or_delivers_contiguous_events,
         );
     };
 }
@@ -124,8 +151,17 @@ macro_rules! wallet_reader_conformance {
 }
 
 /// Declares one test per case of `$suite`, each calling the case with
-/// `$harness`.
+/// `$harness` and ignored with `$reason` when given.
 macro_rules! conformance_cases {
+    (#[ignore = $reason:literal] $harness:ty, $suite:ident, $($case:ident),+ $(,)?) => {
+        $(
+            #[tokio::test(flavor = "multi_thread")]
+            #[ignore = $reason]
+            async fn $case() -> eyre::Result<()> {
+                $crate::integration::read_conformance::$suite::$case::<$harness>().await
+            }
+        )+
+    };
     ($harness:ty, $suite:ident, $($case:ident),+ $(,)?) => {
         $(
             #[tokio::test(flavor = "multi_thread")]
@@ -152,6 +188,6 @@ macro_rules! stateless_serving_conformance {
 }
 
 pub(crate) use {
-    canonical_reader_conformance, conformance_cases, stateless_serving_conformance,
-    wallet_reader_conformance,
+    canonical_reader_conformance, chain_event_conformance, conformance_cases,
+    stateless_serving_conformance, wallet_reader_conformance,
 };

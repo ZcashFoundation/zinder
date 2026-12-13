@@ -34,7 +34,7 @@ use zinder_store::{
 };
 use zinder_testkit::{CanonicalBaseline, ChainFixture};
 
-use super::{ReaderHarness, canonical_reader_conformance};
+use super::{ReaderHarness, canonical_reader_conformance, chain_event_conformance};
 
 /// Bytes the engine counts for each stored compact block, plus one per
 /// transaction, when it bounds a range read by bytes.
@@ -1002,4 +1002,8 @@ fn decode_cursor(
 
 mod canonical_cases {
     super::canonical_reader_conformance!(super::InMemoryReaderHarness);
+}
+
+mod chain_event_cases {
+    super::chain_event_conformance!(super::InMemoryReaderHarness);
 }

@@ -39,6 +39,7 @@ use zinder_store::{
 };
 use zinder_testkit::sample_regtest_upgrade_activations;
 
+mod chain_event_retention;
 mod fee_commit_proxy;
 mod memory_seal_parity;
 mod mempool_membership;
