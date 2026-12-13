@@ -27,6 +27,7 @@ Operators run the unified `zinder` binary (`services/zinder`):
 - `zinder snapshot` and `zinder backup`: export and restore edge snapshots and private backups ([Backups and edge snapshots](../runbooks/private-backups.md)).
 - `zinder config <print|validate>`: prints or validates the effective configuration across the active roles.
 - `zinder healthcheck`: probes the `/healthz` or `/readyz` endpoint for container health checks ([Container healthcheck](../reference/readiness.md#container-healthcheck)).
+- `zinder pir check` compares an [independent PIR service](../runbooks/private-wallet-lookup.md) with a lightwalletd endpoint. It reads public coverage metadata without starting a serving role.
 - `zinder dev darkside`: runs a scriptable in-memory test server for wallet SDKs ([Run Darkside in wallet SDK CI](../runbooks/testing.md#run-darkside-in-wallet-sdk-ci)).
 
 Inside those presets, Zinder separates storage writes from reads cleanly. A deployment keeps the RocksDB stores its runtimes need on one host filesystem. Each store has exactly one writer, and every other runtime opens it read-only as a RocksDB secondary.

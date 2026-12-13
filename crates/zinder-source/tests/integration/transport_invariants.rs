@@ -19,8 +19,10 @@ const CORE_TRANSPORT_OWNERSHIP: &[&str] = &[
 ];
 
 /// Service-owned transports that call external product dependencies.
-const EXTERNAL_PRODUCT_HTTP_TRANSPORT_OWNERSHIP: &[&str] =
-    &["services/zinder-compat-cipherscan/src/market_price.rs"];
+const EXTERNAL_PRODUCT_HTTP_TRANSPORT_OWNERSHIP: &[&str] = &[
+    "services/zinder-compat-cipherscan/src/market_price.rs",
+    "services/zinder/src/http_origin.rs",
+];
 
 /// gRPC endpoint owners: the core transports, and the benchmark load client,
 /// which calls lightwalletd servers outside Zinder without keep-alive pings.

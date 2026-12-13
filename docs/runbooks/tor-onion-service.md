@@ -284,8 +284,9 @@ See the [native method availability](../reference/capabilities.md#wallet-capabil
 [Oblivious HTTP (OHTTP)](https://www.rfc-editor.org/rfc/rfc9458.html#section-6)
 can separate client addressing at a relay from request contents at a gateway
 when they do not collude. The gateway still sees selectors. Private
-information retrieval (PIR) can hide a selected record from an indexer if
-the wallet and server implement a compatible PIR protocol. Neither is
-provided by this profile. Self-hosting gives you control over the indexer.
+information retrieval (PIR) can hide a selected record from a
+[separate private query server](private-wallet-lookup.md). Configure
+that connection independently of this onion service. Self-hosting gives
+you control over the indexer.
 Third-party nodes can still see the requests Zinder forwards to them, and
 public chain data and network broadcast observations remain visible.

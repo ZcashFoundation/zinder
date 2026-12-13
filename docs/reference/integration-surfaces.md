@@ -25,6 +25,10 @@ Zinder serves two wallet protocols on separate endpoints. A client speaks one of
 | A server-side wallet | `zinder-client` plus a wallet library such as librustzcash | `zinder-query` | 9102 |
 | A wallet SDK test suite | `DarksideStreamer` plus `CompactTxStreamer` | `zinder dev darkside` | Not in Compose (`127.0.0.1:9067` by default) |
 
+A wallet that supports private information retrieval (PIR) can [select a
+private query server separately](../runbooks/private-wallet-lookup.md)
+and keep using `CompactTxStreamer` for sync.
+
 All four client ports (`9067`, `9068`, `9070`, `9102`) are published on host loopback by `deploy/docker-compose.yml` (`zinder-serve` listens on `[::]:9070` with `ZINDER_CIPHERSCAN__LISTEN_ADDR` and `ZINDER_SECURITY__ALLOW_PUBLIC_BIND=true`; set `ZINDER_DEPLOYMENT__PROFILE=explorer` in `zinder.env`, or pass `--preset explorer` on standalone CLI runs, to start Explorer and Cipherscan compat alongside wallet serving). Your operator may publish different ports. To test a wallet SDK against a scripted in-memory chain with no node, see [Run Darkside in wallet SDK CI](../runbooks/testing.md#run-darkside-in-wallet-sdk-ci).
 
 #### Generate bindings from a pinned release

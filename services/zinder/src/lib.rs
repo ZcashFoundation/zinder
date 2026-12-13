@@ -4,7 +4,9 @@ pub mod cli;
 pub mod config;
 mod darkside;
 pub mod healthcheck;
+mod http_origin;
 pub mod ops;
+mod pir;
 pub mod roles;
 pub mod supervisor;
 
@@ -24,6 +26,7 @@ pub async fn main_from_env() -> ExitCode {
 async fn dispatch_cli(cli: Cli) -> ExitCode {
     match cli.command {
         Command::Healthcheck(args) => healthcheck::run_healthcheck(&args),
+        Command::Pir(cli::PirCommand::Check(args)) => pir::check(&args).await,
         Command::Config(args) => run_config_command(args),
         Command::Run(args) => run_single_role(args).await,
         Command::Serve(args) => run_serve(args).await,

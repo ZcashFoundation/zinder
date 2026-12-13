@@ -35,6 +35,7 @@ fn subcommand_help_and_version_succeed() -> eyre::Result<()> {
         &["backup", "--help"],
         &["config", "--help"],
         &["healthcheck", "--help"],
+        &["pir", "check", "--help"],
         &["dev", "darkside", "--help"],
         &["snapshot", "export", "--help"],
         &["snapshot", "import", "--help"],
@@ -47,6 +48,35 @@ fn subcommand_help_and_version_succeed() -> eyre::Result<()> {
             args.join(" "),
             String::from_utf8_lossy(&output.stderr)
         );
+    }
+    Ok(())
+}
+
+#[test]
+fn pir_check_reports_invalid_origins_without_echoing_them() -> eyre::Result<()> {
+    for (flag, url, expected) in [
+        (
+            "--server",
+            "https://example.invalid/?key=private-marker",
+            "invalid_server",
+        ),
+        (
+            "--server",
+            "http://private-marker.example",
+            "invalid_server",
+        ),
+        (
+            "--lightwalletd",
+            "https://user:private-marker@example.invalid",
+            "invalid_lightwalletd",
+        ),
+    ] {
+        let output = zinder_command(&["pir", "check", flag, url, "--json"]).output()?;
+        assert_eq!(output.status.code(), Some(1));
+        assert_eq!(output.stderr, b"");
+        let report: serde_json::Value = serde_json::from_slice(&output.stdout)?;
+        assert_eq!(report["error"], expected);
+        assert!(!report.to_string().contains("private-marker"));
     }
     Ok(())
 }

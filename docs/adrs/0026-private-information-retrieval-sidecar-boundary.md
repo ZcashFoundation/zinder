@@ -20,7 +20,7 @@ protocol. [#708](https://github.com/ZcashFoundation/zinder/issues/708).
    registry contains Explorer views that the `explorer-materializer` role
    writes
    ([ADR-0020](0020-materialized-views.md)).
-2. **Cover the chain through the settled tip.** The exporter reads block
+2. **Export Zinder facts through the settled tip.** The exporter reads block
    facts through `BlockFactsInRange` up to `settled_tip`. It publishes a
    dataset only after `confirm_current` confirms the dataset's tip
    ([ADR-0027](0027-plugin-architecture.md) decision 13). Dataset coverage
@@ -32,11 +32,17 @@ protocol. [#708](https://github.com/ZcashFoundation/zinder/issues/708).
 3. **Defer the in-repo exporter and discover it out of band.** A concrete
    open-source Zcash PIR scheme and a committed wallet consumer must
    agree on shard record formats before exporter implementation.
-   Discovery stays out of band until Zinder serves or verifies PIR
-   metadata directly. Carry PIR inside
-   [OHTTP](0025-oblivious-http-gateway-boundary.md) or through
-   [Tor](https://github.com/ZcashFoundation/zinder/issues/706) when both
-   lookup and client IP unlinkability are required.
+   The wallet chooses its PIR origin independently of its sync endpoint.
+   When the client also needs IP unlinkability, route the private queries
+   through a compatible transport such as Tor. The lightwalletd
+   [OHTTP gateway](0025-oblivious-http-gateway-boundary.md) covers a
+   separate connection.
+4. **Compare independently published datasets on demand.** The operator
+   supplies both endpoints to [`zinder pir check`](../runbooks/private-wallet-lookup.md).
+   An external publisher can follow the live chain under its own reorg
+   policy. The command compares each public coverage range and terminal
+   hash with the selected sync service. This comparison does not register
+   an origin, authorize a dataset, or affect listener readiness.
 
 ## Evidence
 
@@ -55,13 +61,19 @@ protocol. [#708](https://github.com/ZcashFoundation/zinder/issues/708).
 - Decision 3: Judgment. A concrete scheme and wallet integration can
   establish record sizes and encoding. A qualified pairing that needs
   discovery inside the Zinder trust boundary would reopen discovery.
+- Decision 4: History and display have separate publication cycles. A
+  reachable server can be behind for either operation. A block replacement
+  can leave two tips at the same height with different hashes. Checking
+  both independently lets an operator detect either condition without
+  knowing a wallet's addresses.
 
 ## Consequences
 
 - The PIR operator owns dataset builds, resource provisioning, and
-  publication. A wallet must account for the dataset's height, which is
-  at or below the settled tip Zinder reported when the dataset was built.
-- The scheme, shard format, and implementation remain open.
+  publication. The settled limit applies to a Zinder exporter. A wallet
+  using another publisher checks its coverage against its own chain view.
+- The diagnostic recognizes specific public map versions. It cannot
+  establish record completeness or qualify a wallet's encrypted queries.
 
 ## Alternatives rejected
 
@@ -78,6 +90,8 @@ protocol. [#708](https://github.com/ZcashFoundation/zinder/issues/708).
 
 ## Revision history
 
+- 2026-12-13. Decision 4 separates checking a wallet-selected server from
+  exporting Zinder data. Decisions 2 and 3 clarify coverage and discovery.
 - 2026-12-13. Decision 2 extends dataset coverage from `sealed_tip` to
   `settled_tip`, read through `BlockFactsInRange` and published only after
   `confirm_current` ([ADR-0027](0027-plugin-architecture.md)). Sealed
