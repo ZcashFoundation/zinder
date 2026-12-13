@@ -57,9 +57,12 @@ async fn main() -> Result<()> {
         "publish" => serve_frozen(Withhold::Nothing).await?,
         "omit-receive" => serve_frozen(Withhold::FirstReceipt).await?,
         "omit-spend-display" => serve_frozen(Withhold::TipSpendDisplay).await?,
-        "sync" | "sync-frozen" => {
+        "sync" | "sync-relayed" | "sync-frozen" => {
             let frozen = action == "sync-frozen";
-            let chain = Chain::read(&attempts).await?;
+            let chain = match action.as_str() {
+                "sync-relayed" => Chain::relayed(&std::fs::read("/compact.grpc")?)?,
+                _ => Chain::read(&attempts).await?,
+            };
             let height = chain.tip();
             let hash = chain.hash(height);
             let audit = attempts.clone();

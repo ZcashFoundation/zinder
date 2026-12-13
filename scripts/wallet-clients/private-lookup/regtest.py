@@ -361,19 +361,24 @@ class Fixture:
         result['listener'].update({m: delta[m] for m in ORDINARY})
         return result
 
-    def sync(self, case, db, status, *, empty=False, frozen=None, display_txid=None):
+    def sync(self, case, db, status, *, empty=False, relayed=None, frozen=None, display_txid=None):
         wallet = self.directory.parent / db
         wallet.mkdir(mode=0o700, exist_ok=True)
         script = self.script if not empty else '76a914' + '77' * 20 + '88ac'
         watch = watch_input(script, self.txids, address=self.address, display_txid=display_txid)
         mounts = ['-v', f'{wallet}:/wallet']
-        action = 'sync'
+        if relayed:
+            mounts.extend(['-v', f'{relayed}:/compact.grpc:ro'])
+        action = 'sync-relayed' if relayed else 'sync'
         if frozen is not None:
             action = 'sync-frozen'
         result = self.observe(action, watch, *mounts)
         counts = result['listener']
-        require(counts.get('GetBlockRange', 0) > 0 and counts.get('GetLatestBlock') == 1,
-                f'{case}: missing compact sync')
+        if relayed:
+            require(not result['attempts']['grpc'], 'wallet retried a relayed read directly')
+        else:
+            require(counts.get('GetBlockRange', 0) > 0 and counts.get('GetLatestBlock') == 1,
+                    f'{case}: missing compact sync')
         require(not any(counts[m] for m in ORDINARY), f'{case}: unexpected wallet RPCs')
         require(all(result[k] == v for k, v in self.anchor.items()), f'{case}: wallet anchor mismatch')
         observed = result['wallet']
@@ -414,12 +419,33 @@ class Fixture:
             'balance': sum(u['satoshis'] for u in coins),
         }
 
+    def relay_restore(self, binaries, expected, display, *, case='relay_restore'):
+        import ohttp
+
+        before = self.counters()
+        compact, report = ohttp.capture(self, binaries)
+        after = self.counters()
+        delta = after - before
+        require(after >= before and delta['GetLatestBlock'] and delta['GetBlockRange']
+                and not any(delta[m] for m in ORDINARY), 'unexpected gateway RPCs')
+        report['listener'] = dict(delta)
+        report['listener'].update({m: delta[m] for m in ORDINARY})
+        self.report[{'relay_restore': 'ohttp', 'relay_archive': 'ohttp_archive',
+                     'relay_shielding': 'ohttp_shielding'}[case]] = report
+        archive = case == 'relay_archive'
+        restored, calls = self.sync(case, case, 'complete', relayed=compact,
+                                    display_txid=self.txids[0] if archive else None)
+        require(restored['state'] == expected and restored['display'] == display
+                and calls['history_queries'] > 0 and calls['display_queries'] == 2
+                and calls['archive_queries'] == (2 if archive else 0),
+                'restore from relayed compact blocks did not match the node')
+
     def mine_to(self, height):
         while (remaining := height - self.rpc('getblockcount')) > 0:
             n = min(remaining, 500)
             require(len(self.rpc('generatetoaddress', n, UNRELATED)) == n, 'incomplete mining batch')
 
-    def check_archives(self, funds, raw, spend_id, spent, display):
+    def check_archives(self, funds, raw, spend_id, spent, display, transport):
         self.stop_publisher()
         if spend_id not in self.rpc('getrawmempool'):
             try:
@@ -469,7 +495,10 @@ class Fixture:
             require(recovered['display'] == archived, f'{case}: archive disagrees with mined coinbase')
             require(calls['history_queries'] > 0 and calls['archive_queries'] == calls['display_queries'] == 2,
                     f'{case}: expected both lookups against the sealed display archive')
-    def check_shielding(self, funds):
+        if transport:
+            self.relay_restore(transport, expected, archived, case='relay_archive')
+
+    def check_shielding(self, funds, transport):
         coin = funds[1]
         height = ARCHIVE_TIP + 2
         raw = run(self.build / 'examples/sign_test_spend', self.node, 'ironwood',
@@ -505,7 +534,10 @@ class Fixture:
             require(recovered['state'] == expected and recovered['display'] == display
                     and calls['history_queries'] > 0 and calls['display_queries'] == 2,
                     f'{case}: shielding spend or fee disagrees with the mined transaction')
-    def run(self):
+        if transport:
+            self.relay_restore(transport, expected, display, case='relay_shielding')
+
+    def run(self, transport=None):
         self.address = run(self.build / 'examples/print_broadcast_test_address')
         funds = self.coins()
         require([u['height'] for u in funds] == [11, 12], 'expected two test coinbases')
@@ -566,6 +598,9 @@ class Fixture:
             require(current['state'] == expected and current['display'] == display
                     and calls['history_queries'] > 0 and calls['display_queries'] == 2,
                     f'{case}: expected private history, mined display, and one missing record')
+        if transport:
+            self.relay_restore(transport, expected, display)
+
         # The 10,000 coinbases alone meet the recent display privacy floor.
         with self.frozen(10000, 'omit-spend-display') as gap_count:
             gap, calls = self.sync('missing_spend_display', 'display-gap', 'complete', frozen=gap_count)
@@ -607,8 +642,8 @@ class Fixture:
                 'wallet did not resume at the last sealed boundary and restore both receipts')
         require(restored['display']['result'] == 'found' and calls['display_queries'] == 2,
                 'display query failed at the exact privacy floor')
-        self.check_archives(funds, raw, spend_id, spent, display)
-        self.check_shielding(funds)
+        self.check_archives(funds, raw, spend_id, spent, display, transport)
+        self.check_shielding(funds, transport)
         self.stop_publisher('SIGINT')
         _, calls = self.sync('offline', 'live', 'unavailable')
         require(calls['pir_get'] > 0, 'no attempt to reach the stopped service')
@@ -621,6 +656,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--build-publisher', action='store_true',
                         help='build only the independent Regtest publisher and print its path')
+    parser.add_argument('--ohttp', action='store_true', help='also restore from compact blocks fetched through a local OHTTP relay')
     parser.add_argument('--port-base', type=int, default=27400,
                         help='first port in the disposable fixture range (default %(default)s)')
     parser.add_argument('--output', type=Path, help='new report file, defaults to a unique file in .tmp/')
@@ -646,11 +682,15 @@ def main():
         args.revision, args.bin_dir = build_zinder()
         args.image = RUNTIME
     binaries = build()
+    transport = None
+    if args.ohttp:
+        import ohttp
+        transport = ohttp.build(SCRATCH)
     with tempfile.TemporaryDirectory(dir=SCRATCH) as path:
         fixture = Fixture(Path(path), binaries, args)
         try:
             fixture.start()
-            fixture.run()
+            fixture.run(transport)
         finally:
             fixture.close()
     with output.open('x') as out:

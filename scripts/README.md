@@ -204,6 +204,8 @@ to check transparent recovery, transaction display, publisher recovery, and
 reorg handling on a disposable chain. Add `--build-publisher` to build only
 the [standalone publisher](../docs/runbooks/testing.md#run-the-private-lookup-publisher-independently)
 and print its path.
+Add `--ohttp` to include compact sync through a local relay and gateway.
+PIR still uses the local publisher.
 
 ### Matrix orchestration, coverage & protocol harnesses (`scripts/wallet-clients/`)
 
