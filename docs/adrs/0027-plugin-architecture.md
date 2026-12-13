@@ -161,9 +161,9 @@ native contract, although it holds every fact they read.
    PostgreSQL writer persists it in the database for its readers. A reader's
    own readiness is never reported as freshness.
 
-   Each persisted writer observation records the time it was observed. Once
-   an observation is older than two follow idle intervals, a reader reports
-   `Unknown` instead of the stored state, `Current` included, on every view
+   Each writer observation, relayed or persisted, records the time it was
+   observed. Once an observation is older than two follow idle intervals, a
+   reader reports `Unknown` instead of the last state, `Current` included, on every view
    and every `Idle` step. The reader measures the age with the store's clock
    where the store has one, such as PostgreSQL's `now()` read in the same
    query. Otherwise it compares its own clock with the time the writer
