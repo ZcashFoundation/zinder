@@ -815,8 +815,9 @@ the capability names and contract revision each native service advertises,
 `ExplorerQuery.Search` for every compared address, the Cipherscan rich list
 and transparent supply breakdown against the node's balances and transparent
 pool, and the displaced-block archive against the blocks the node served. The
-breakdown needs a wallet endpoint that serves chain value pools, which
-`zinder serve` does not run, so the script reports it as a documented gap:
+breakdown needs a wallet endpoint that serves chain value pools. When the
+node does not report them, the script reports the breakdown as a documented
+gap:
 
 ```bash
 cargo build -p zinder

@@ -80,14 +80,14 @@ In the table, "canonical" means the canonical secondary store, "views" means the
 | `ConventionalFeeDistribution` | Exact conventional-fee frequencies by UTC day over a time range | Views and wallet, with coverage |
 | `PaidFeeDistribution` | Per-UTC-day miner-collected fee frequencies | Unadvertised (`DEPENDENCY_NOT_CONFIGURED`). The materializer builds the `paid_fee_distribution` view, but the Explorer does not serve it; Cipherscan falls back to `ConventionalFeeDistribution` |
 | `TransactionComponentSummary` | Transparent, Sapling, Orchard, Ironwood, and Sprout component totals by UTC day | Views and wallet, with coverage |
-| `ValuePoolSummary` | The pool totals the node reports in `getblockchaininfo`, bound to one tip | Wallet. Unadvertised with `zinder-query`; see [Methods that return no data](#methods-that-return-no-data) |
+| `ValuePoolSummary` | The pool totals the node reports in `getblockchaininfo`, bound to one tip | Wallet, when it serves chain value pools; see [Methods that return no data](#methods-that-return-no-data) |
 | `ValuePoolFlowHistory`, `ValuePoolFlowEventsInRange`, `ValuePoolFlowSummary`, `ValuePoolFlowAmountThresholdSummary`, `ValuePoolFlowRoundedAmountSummary` | Per-transaction value moving into or out of the shielded pools, and aggregates by time, amount threshold, or rounded amount | Views and wallet. Summaries fail above 500,000 scanned events |
 | `ValuePoolBalanceHistory` | Pool balances at UTC-day boundaries | Views and wallet. Unadvertised; see [Methods that return no data](#methods-that-return-no-data) |
 | `NetworkUpgradeStatus` | The network-upgrade table ingest admitted, with the current tip and active upgrade | Wallet |
 | `ChainReorgHistory` | Observed reorgs from the reorg-incident view | Views. Up to 1,024 events per request |
 | `DisplacedBlockHistory`, `DisplacedBlockDetail` | Archived non-canonical blocks displaced by reorgs and their current canonical counterparts | Canonical. History pages up to 4,096 blocks |
 | `MigrationOverview`, `MigrationCohorts`, `MigrationDenominations` | Orchard-to-Ironwood migration totals, cohorts by shared anchor, and amount bins | Views and wallet. Cohort and denomination ranges up to 4,096 blocks |
-| `OverviewSnapshot` | One dashboard bundle: tip time, mempool, fee summary, recent blocks, and recent transactions, anchored on one tip. Value pools are absent with `zinder-query` | Views and wallet |
+| `OverviewSnapshot` | One dashboard bundle: tip time, mempool, fee summary, recent blocks, and recent transactions, anchored on one tip. Value pools are absent when the wallet does not serve them | Views and wallet |
 
 ## Transaction detail
 
@@ -261,6 +261,6 @@ The Explorer serves `/healthz`, `/readyz`, and `/metrics` on its ops listener, `
 | `MempoolEventCounts` | No runtime indexes mempool event counts. A direct call for a window with no indexed counts fails with `NOT_FOUND` and `ARTIFACT_UNAVAILABLE`. |
 | `OverviewSnapshot.mempool_events` | Absent for a window with no indexed counts. `freshness.unavailable` lists `mempool_events` with `UNAVAILABLE_NOT_INDEXED`. |
 | `ValuePoolBalanceHistory` | No runtime writes balance history. A direct call returns no points and reports incomplete coverage. |
-| `ValuePoolSummary` | `zinder-query` does not serve `ChainValuePoolsAtTip`. A direct call fails with `FAILED_PRECONDITION` and `ENDPOINT_CAPABILITY_UNAVAILABLE`. |
-| `OverviewSnapshot.value_pools` | Always empty with `zinder-query`. `freshness.unavailable` lists `value_pools` with `UNAVAILABLE_UPSTREAM_NOT_SUPPORTED`. |
+| `ValuePoolSummary` | Unadvertised when the wallet query does not advertise `wallet.read.chain_value_pools_at_tip_v1`. A direct call then fails with `FAILED_PRECONDITION` and `ENDPOINT_CAPABILITY_UNAVAILABLE`. |
+| `OverviewSnapshot.value_pools` | Empty when the wallet query does not advertise `wallet.read.chain_value_pools_at_tip_v1`. `freshness.unavailable` then lists `value_pools` with `UNAVAILABLE_UPSTREAM_NOT_SUPPORTED`. |
 | Previous-output scripts on mined `TransactionDetail` inputs | Never returned. |

@@ -21,11 +21,13 @@ use zinder_core::{
     TransactionId,
 };
 use zinder_proto::capabilities::{
-    INGEST_CONTROL_MEMPOOL_EVENTS_V3, INGEST_CONTROL_MEMPOOL_SNAPSHOT_V4,
-    INGEST_CONTROL_MEMPOOL_TRANSACTION_V3, INGEST_CONTROL_SERVER_INFO_V1,
-    INGEST_CONTROL_WRITER_STATUS_V1, WALLET_BROADCAST_TRANSACTION_V1, WALLET_EVENTS_CHAIN_V1,
-    WALLET_EVENTS_MEMPOOL_V3, WALLET_READ_FULL_BLOCK_AT_V1, WALLET_READ_TRANSACTION_BY_ID_V3,
-    WALLET_READ_TRANSACTION_BYTES_V1, WALLET_READ_TRANSACTION_BYTES_V2, WALLET_SNAPSHOT_MEMPOOL_V4,
+    INGEST_CONTROL_CHAIN_VALUE_POOLS_AT_TIP_V1, INGEST_CONTROL_MEMPOOL_EVENTS_V3,
+    INGEST_CONTROL_MEMPOOL_SNAPSHOT_V4, INGEST_CONTROL_MEMPOOL_TRANSACTION_V3,
+    INGEST_CONTROL_SERVER_INFO_V1, INGEST_CONTROL_WRITER_STATUS_V1,
+    WALLET_BROADCAST_TRANSACTION_V1, WALLET_EVENTS_CHAIN_V1, WALLET_EVENTS_MEMPOOL_V3,
+    WALLET_READ_CHAIN_VALUE_POOLS_AT_TIP_V1, WALLET_READ_FULL_BLOCK_AT_V1,
+    WALLET_READ_TRANSACTION_BY_ID_V3, WALLET_READ_TRANSACTION_BYTES_V1,
+    WALLET_READ_TRANSACTION_BYTES_V2, WALLET_SNAPSHOT_MEMPOOL_V4,
 };
 use zinder_proto::v1::{
     ingest::{
@@ -158,7 +160,10 @@ async fn native_mempool_snapshot_forwards_a_writer_hydration_refusal_unchanged()
 async fn mempool_calls_fail_with_upstream_unreachable_once_ingest_control_stops() -> eyre::Result<()>
 {
     let (adapter, _store_fixture, cancel, server_task) =
-        native_serving_adapter_with_ingest_control(StaticIngestControl::new()).await?;
+        native_serving_adapter_with_ingest_control(
+            StaticIngestControl::new().with_chain_value_pools(Ok(chain_value_pools_response())),
+        )
+        .await?;
     cancel.cancel();
     server_task.await??;
 
@@ -200,6 +205,146 @@ async fn mempool_calls_fail_with_upstream_unreachable_once_ingest_control_stops(
 
     let unmined = transaction_status(&adapter, TransactionId::from_bytes([0x48; 32]), None).await?;
     assert_upstream_unreachable("Transaction", &unmined)?;
+
+    let value_pools = WalletQueryService::chain_value_pools_at_tip(
+        &adapter,
+        Request::new(wallet::ChainValuePoolsAtTipRequest {}),
+    )
+    .await
+    .err()
+    .ok_or_else(|| eyre!("value pools answered without ingest control"))?;
+    assert_upstream_unreachable("ChainValuePoolsAtTip", &value_pools)?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn chain_value_pools_at_tip_forwards_the_writer_answer() -> eyre::Result<()> {
+    let ingest_control =
+        StaticIngestControl::new().with_chain_value_pools(Ok(chain_value_pools_response()));
+    let (adapter, _store_fixture, cancel, server_task) =
+        native_serving_adapter_with_ingest_control(ingest_control.clone()).await?;
+
+    let server_info =
+        WalletQueryService::server_info(&adapter, Request::new(wallet::ServerInfoRequest {}))
+            .await?
+            .into_inner()
+            .info
+            .ok_or_else(|| eyre!("missing wallet ServerInfo"))?;
+    assert!(has_capability(
+        &server_info,
+        WALLET_READ_CHAIN_VALUE_POOLS_AT_TIP_V1
+    ));
+
+    let response = WalletQueryService::chain_value_pools_at_tip(
+        &adapter,
+        Request::new(wallet::ChainValuePoolsAtTipRequest {}),
+    )
+    .await?
+    .into_inner();
+    assert_eq!(response, chain_value_pools_response());
+    assert_eq!(ingest_control.chain_value_pools_call_count(), 1);
+
+    cancel.cancel();
+    server_task.await??;
+    Ok(())
+}
+
+/// A writer whose node is unavailable refuses with `NODE_UNAVAILABLE`, which
+/// query forwards instead of blaming an unreachable ingest control.
+#[tokio::test]
+async fn chain_value_pools_at_tip_forwards_a_typed_writer_refusal_unchanged() -> eyre::Result<()> {
+    let node_unavailable = zinder_proto::status_for_reason(
+        ops::ErrorReason::NodeUnavailable,
+        "upstream node is unavailable",
+    );
+    let (adapter, _store_fixture, cancel, server_task) =
+        native_serving_adapter_with_ingest_control(
+            StaticIngestControl::new().with_chain_value_pools(Err(node_unavailable)),
+        )
+        .await?;
+
+    let status = WalletQueryService::chain_value_pools_at_tip(
+        &adapter,
+        Request::new(wallet::ChainValuePoolsAtTipRequest {}),
+    )
+    .await
+    .err()
+    .ok_or_else(|| eyre!("a writer refusal must reach the caller"))?;
+    assert_eq!(status.code(), Code::Unavailable);
+    assert_eq!(
+        error_reason(&status),
+        Some(ops::ErrorReason::NodeUnavailable)
+    );
+
+    cancel.cancel();
+    server_task.await??;
+    Ok(())
+}
+
+/// Ingest control omits the capability when its node does not report value
+/// pools. Query then neither advertises the method nor contacts the writer.
+#[tokio::test]
+async fn chain_value_pools_at_tip_is_unadvertised_and_refused_without_writer_support()
+-> eyre::Result<()> {
+    let ingest_control = StaticIngestControl::new();
+    let (adapter, _store_fixture, cancel, server_task) =
+        native_serving_adapter_with_ingest_control(ingest_control.clone()).await?;
+
+    let server_info =
+        WalletQueryService::server_info(&adapter, Request::new(wallet::ServerInfoRequest {}))
+            .await?
+            .into_inner()
+            .info
+            .ok_or_else(|| eyre!("missing wallet ServerInfo"))?;
+    assert!(!has_capability(
+        &server_info,
+        WALLET_READ_CHAIN_VALUE_POOLS_AT_TIP_V1
+    ));
+    assert_chain_value_pools_capability_refusal(&adapter).await?;
+    assert_eq!(ingest_control.chain_value_pools_call_count(), 0);
+
+    cancel.cancel();
+    server_task.await??;
+    Ok(())
+}
+
+/// A storage-only query has no ingest control to forward through.
+#[tokio::test]
+async fn chain_value_pools_at_tip_is_unadvertised_and_refused_without_ingest_control()
+-> eyre::Result<()> {
+    let (query, _store_fixture) = crate::common::serving_query_over(
+        &ChainFixture::new(Network::ZcashRegtest).extend_blocks(1),
+    )?;
+    assert!(
+        !query
+            .native_endpoint_capabilities()
+            .contains(WALLET_READ_CHAIN_VALUE_POOLS_AT_TIP_V1)
+    );
+    let adapter = WalletQueryGrpcAdapter::new(query, WalletEndpointMetadata::default());
+    assert_chain_value_pools_capability_refusal(&adapter).await
+}
+
+async fn assert_chain_value_pools_capability_refusal(
+    adapter: &impl WalletQueryService,
+) -> eyre::Result<()> {
+    let status = WalletQueryService::chain_value_pools_at_tip(
+        adapter,
+        Request::new(wallet::ChainValuePoolsAtTipRequest {}),
+    )
+    .await
+    .err()
+    .ok_or_else(|| eyre!("an unadvertised value-pool read succeeded"))?;
+    assert_eq!(status.code(), Code::FailedPrecondition);
+    assert_eq!(
+        error_reason(&status),
+        Some(ops::ErrorReason::EndpointCapabilityUnavailable)
+    );
+    assert!(
+        status
+            .message()
+            .contains(WALLET_READ_CHAIN_VALUE_POOLS_AT_TIP_V1),
+        "the refusal names the capability: {status:?}"
+    );
     Ok(())
 }
 
@@ -1696,7 +1841,7 @@ async fn native_serving_pair_capabilities_and_calls_follow_raw_blob_retention() 
         (RawBlobRetention::All, RawBlobRetention::All),
         (RawBlobRetention::All, RawBlobRetention::None),
     ] {
-        assert_native_retention_case(retention, minimum).await?;
+        Box::pin(assert_native_retention_case(retention, minimum)).await?;
     }
     Ok(())
 }
@@ -2437,6 +2582,8 @@ struct StaticIngestControl {
     mempool_transaction_calls: Arc<AtomicUsize>,
     mempool_transaction_miss: Arc<parking_lot::Mutex<Option<Status>>>,
     mempool_events_establishment_stalled: bool,
+    chain_value_pools: Option<Result<wallet::ChainValuePoolsAtTipResponse, Status>>,
+    chain_value_pools_calls: Arc<AtomicUsize>,
 }
 
 impl StaticIngestControl {
@@ -2464,7 +2611,28 @@ impl StaticIngestControl {
             mempool_transaction_calls: Arc::new(AtomicUsize::new(0)),
             mempool_transaction_miss: Arc::new(parking_lot::Mutex::new(None)),
             mempool_events_establishment_stalled: false,
+            chain_value_pools: None,
+            chain_value_pools_calls: Arc::new(AtomicUsize::new(0)),
         }
+    }
+
+    /// Advertises `ChainValuePoolsAtTip` and answers it with `answer`, as a
+    /// writer whose node reports value pools does.
+    fn with_chain_value_pools(
+        mut self,
+        answer: Result<wallet::ChainValuePoolsAtTipResponse, Status>,
+    ) -> Self {
+        if let Some(server_info) = self.server_info.as_mut() {
+            server_info
+                .capabilities
+                .push(INGEST_CONTROL_CHAIN_VALUE_POOLS_AT_TIP_V1.to_owned());
+        }
+        self.chain_value_pools = Some(answer);
+        self
+    }
+
+    fn chain_value_pools_call_count(&self) -> usize {
+        self.chain_value_pools_calls.load(Ordering::SeqCst)
     }
 
     fn with_mempool_transaction_response(
@@ -2648,9 +2816,37 @@ impl IngestControl for StaticIngestControl {
         &self,
         _request: Request<wallet::ChainValuePoolsAtTipRequest>,
     ) -> Result<Response<wallet::ChainValuePoolsAtTipResponse>, Status> {
-        Err(Status::unimplemented(
-            "test scaffold does not stub ChainValuePoolsAtTip",
-        ))
+        self.chain_value_pools_calls.fetch_add(1, Ordering::SeqCst);
+        self.chain_value_pools.clone().map_or_else(
+            || {
+                Err(Status::unimplemented(
+                    "upstream node does not advertise chain_value_pools",
+                ))
+            },
+            |answer| answer.map(Response::new),
+        )
+    }
+}
+
+/// Value pools a writer reports at the node tip of [`test_chain_epoch`].
+fn chain_value_pools_response() -> wallet::ChainValuePoolsAtTipResponse {
+    let chain_epoch = test_chain_epoch();
+    wallet::ChainValuePoolsAtTipResponse {
+        source_tip: chain_epoch.visible_tip.clone(),
+        chain_view: Some(wallet::ChainView {
+            chain_epoch: Some(chain_epoch),
+            indexed_tip: None,
+            upstream_tip: None,
+            materialized_views: None,
+        }),
+        pools: [("transparent", 7_000), ("sapling", 11_000), ("lockbox", 0)]
+            .into_iter()
+            .map(|(id, chain_value_zat)| wallet::ChainValuePool {
+                id: id.to_owned(),
+                monitored: true,
+                chain_value_zat: Some(chain_value_zat),
+            })
+            .collect(),
     }
 }
 

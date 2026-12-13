@@ -145,7 +145,7 @@ The service advertises a method's capability string only when this deployment ca
 | `TransparentAddressBalances` | Confirmed balance across transparent addresses | Always |
 | `TransparentAddressTxIdsInRange` | Transaction ids that touch one transparent address | Always |
 | `TransparentOutpointSpendStatus` | Spend status of up to 1,024 outpoints | Always |
-| `ChainValuePoolsAtTip` | Chain value-pool totals | Never |
+| `ChainValuePoolsAtTip` | Chain value-pool totals at the node tip | Ingest control serves them |
 | `StandardFee` | Recommended marginal fee and estimator version | A `[node]` endpoint is configured |
 | `BroadcastTransaction` | Typed broadcast outcome | A `[node]` endpoint is configured |
 | `ServerInfo` | Network, contract revision, capabilities, broadcast node | Always, not gated |
@@ -428,7 +428,7 @@ Call `TransparentAddressBalances` with 1 to 256 selectors to sum confirmed unspe
 
 ## Value pools
 
-`ChainValuePoolsAtTip` is in the protocol but not advertised, because Zinder does not verify that its node returns the value-pool payload this method needs. A call fails with `FAILED_PRECONDITION` and `ENDPOINT_CAPABILITY_UNAVAILABLE` without contacting the node.
+`ChainValuePoolsAtTip` returns the value-pool totals the writer's node reports in `getblockchaininfo`. `source_tip` is the node tip those totals describe, and the chain view is the writer's latest epoch, which can be ahead of the epoch this replica serves. `zinder-query` forwards the call to ingest control, as it does mempool reads, and advertises it only when ingest control does ([Capabilities](../reference/capabilities.md)). Without that capability, a call fails with `FAILED_PRECONDITION` and `ENDPOINT_CAPABILITY_UNAVAILABLE` without contacting ingest control.
 
 ## Broadcast
 

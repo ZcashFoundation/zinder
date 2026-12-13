@@ -243,14 +243,15 @@ does not advertise `wallet.read.compact_block_range_v3`.
 | `wallet.events.chain_v1` | `ChainEvents` | Always |
 | `wallet.snapshot.mempool_v4` | `MempoolSnapshot` | Ingest control serves mempool snapshots |
 | `wallet.events.mempool_v3` | `MempoolEvents` | Ingest control serves mempool events |
-| `wallet.read.chain_value_pools_at_tip_v1` | `ChainValuePoolsAtTip` | Never; `zinder-query` does not serve it |
+| `wallet.read.chain_value_pools_at_tip_v1` | `ChainValuePoolsAtTip` | Ingest control serves chain value pools, which it does when its node lists `getblockchaininfo` ([Node source boundary](../architecture/node-source-boundary.md#capabilities)) |
 | `wallet.address.transparent_unspent_outputs_v2` | `TransparentAddressUnspentOutputs` | Always |
 | `wallet.address.transparent_unspent_output_tx_index_v1` | `tx_index_in_block` on `TransparentAddressUnspentOutputs` and `TransparentAddressesUnspentOutputs` outputs | Always |
 | `wallet.address.transparent_history_v2` | `TransparentAddressTxIdsInRange` | Always |
 | `wallet.read.transparent_outpoint_spend_status_v2` | `TransparentOutpointSpendStatus` | Always |
 
-`zinder-ingest` serves every mempool lookup, so the three
-ingest-control conditions hold in a normal deployment.
+`zinder-ingest` serves every mempool lookup, so the three mempool
+conditions hold in a normal deployment. The query reads which methods ingest
+control serves once, when it admits ingest control at startup.
 
 The four `wallet.address.*_v2` capabilities accept a post-quantum address
 as well as a script address, and their unspent outputs carry a post-quantum
@@ -298,7 +299,7 @@ for `storage.path` is open.
 | `explorer.mempool.summary_v1` | `MempoolSummary` | Wallet query |
 | `explorer.mempool.snapshot_v1` | `MempoolSnapshot` | Wallet query |
 | `explorer.mempool.activity_v1` | `MempoolActivity` | Wallet query |
-| `explorer.value_pool.summary_v1` | `ValuePoolSummary` | Unadvertised. Requires the wallet query to advertise `wallet.read.chain_value_pools_at_tip_v1`, which `zinder-query` never does |
+| `explorer.value_pool.summary_v1` | `ValuePoolSummary` | Wallet query that advertises `wallet.read.chain_value_pools_at_tip_v1` |
 | `explorer.network_upgrade.status_v1` | `NetworkUpgradeStatus` | Wallet query |
 | `explorer.chain.reorg_history_v1` | `ChainReorgHistory` | Views |
 | `explorer.chain.displaced_block_history_v1` | `DisplacedBlockHistory` | Canonical store |
