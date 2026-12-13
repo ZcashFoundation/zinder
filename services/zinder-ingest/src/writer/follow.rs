@@ -2291,7 +2291,7 @@ pub(crate) fn prepare_live_block(
         block_id,
         source_block.block_time_seconds,
         accumulator
-            .validated_frontiers()
+            .validated_frontiers_reusing(&source_checkpoint.frontiers)
             .map_err(|source| CanonicalFollowError::CommitmentTreeState { height, source })?,
     );
     if let Some(component) = differing_checkpoint_component(&derived_checkpoint, source_checkpoint)
