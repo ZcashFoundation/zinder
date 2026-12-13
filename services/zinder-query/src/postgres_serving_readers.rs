@@ -374,26 +374,15 @@ impl CanonicalReader for PostgresCanonicalReader {
         if transaction_ids.is_empty() {
             return Ok(Vec::new());
         }
-        if self.snapshot.history_bounds().first_available_height() == BlockHeight::new(1) {
-            let rows = self
-                .snapshot
-                .mined_transactions(transaction_ids)
-                .await
-                .map_err(map_postgres_store_error)?;
-            return Ok(rows
-                .into_iter()
-                .map(|row| row.map(into_indexed_transaction))
-                .collect());
-        }
-        let mut resolved = Vec::with_capacity(transaction_ids.len());
-        for &transaction_id in transaction_ids {
-            match self.mined_transaction(transaction_id).await {
-                Ok(entry) => resolved.push(entry),
-                Err(StorageReadError::CanonicalHistoryUnavailable { .. }) => resolved.push(None),
-                Err(error) => return Err(error),
-            }
-        }
-        Ok(resolved)
+        let rows = self
+            .snapshot
+            .mined_transactions_in_retained_history(transaction_ids)
+            .await
+            .map_err(map_postgres_store_error)?;
+        Ok(rows
+            .into_iter()
+            .map(|row| row.map(into_indexed_transaction))
+            .collect())
     }
 
     async fn tree_state_checkpoint_at_or_before(
@@ -455,22 +444,10 @@ impl CanonicalReader for PostgresCanonicalReader {
         if transaction_ids.is_empty() {
             return Ok(Vec::new());
         }
-        if self.snapshot.history_bounds().first_available_height() == BlockHeight::new(1) {
-            return self
-                .snapshot
-                .transaction_locations(transaction_ids)
-                .await
-                .map_err(map_postgres_store_error);
-        }
-        let mut locations = Vec::with_capacity(transaction_ids.len());
-        for &transaction_id in transaction_ids {
-            match self.mined_transaction_location(transaction_id).await {
-                Ok(entry) => locations.push(entry),
-                Err(StorageReadError::CanonicalHistoryUnavailable { .. }) => locations.push(None),
-                Err(error) => return Err(error),
-            }
-        }
-        Ok(locations)
+        self.snapshot
+            .transaction_locations_in_retained_history(transaction_ids)
+            .await
+            .map_err(map_postgres_store_error)
     }
 
     async fn block_replay_facts_at(

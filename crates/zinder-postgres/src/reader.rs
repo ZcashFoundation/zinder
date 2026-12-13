@@ -1065,41 +1065,41 @@ impl PostgresCanonicalSnapshot {
             .await
     }
 
-    /// Reads mined canonical locations, headers, and optional raw tx bytes for `transaction_ids`.
+    /// Reads mined canonical locations, headers, and optional raw tx bytes for
+    /// `transaction_ids`, one entry per requested ID in request order.
+    ///
+    /// `None` is a proven absence. A miss on a store whose retained history
+    /// starts after a checkpoint fails with
+    /// [`PostgresStoreError::CanonicalHistoryUnavailable`] instead.
     pub async fn mined_transactions(
         &self,
         transaction_ids: &[TransactionId],
     ) -> Result<Vec<Option<LocatedMinedTransaction>>, PostgresStoreError> {
-        self.shared.pool.check_admission()?;
-        if transaction_ids.is_empty() {
-            return Ok(Vec::new());
-        }
-        let first_h = self.history_bounds.first_available_height().value();
-        let raw_retention = self.raw_blob_retention;
-        let (map, segs) = self
-            .load_mined_transaction_rows(transaction_ids, TransactionBodyRead::Include)
-            .await?;
-        let mut results = Vec::with_capacity(transaction_ids.len());
-        for &txid in transaction_ids {
-            let Some(entry) = map.get(&txid) else {
-                if first_h > 1 {
-                    return Err(PostgresStoreError::CanonicalHistoryUnavailable {
-                        first_available_height: BlockHeight::new(first_h),
-                    });
-                }
-                results.push(None);
-                continue;
-            };
-            let tx_blob = self
-                .resolve_located_tx_blob(entry, &segs, raw_retention)
-                .await?;
-            results.push(Some(LocatedMinedTransaction {
-                location: entry.location,
-                block_header: entry.block_header.clone(),
-                transaction_blob: tx_blob,
-            }));
-        }
-        Ok(results)
+        self.read_mined_transactions(
+            transaction_ids,
+            TransactionBodyRead::Include,
+            TransactionMiss::RequireProvenAbsence,
+        )
+        .await
+    }
+
+    /// Reads mined canonical locations, headers, and optional raw tx bytes for
+    /// `transaction_ids`, answering `None` for each ID that retained history
+    /// does not mine.
+    ///
+    /// Answers as [`Self::mined_transactions`] does, except that a miss is
+    /// `None` even when retained history starts after a checkpoint, where the
+    /// transaction may be mined below the first retained height.
+    pub async fn mined_transactions_in_retained_history(
+        &self,
+        transaction_ids: &[TransactionId],
+    ) -> Result<Vec<Option<LocatedMinedTransaction>>, PostgresStoreError> {
+        self.read_mined_transactions(
+            transaction_ids,
+            TransactionBodyRead::Include,
+            TransactionMiss::AnswerNone,
+        )
+        .await
     }
 
     /// Reads mined canonical locations and headers for `transaction_ids`
@@ -1114,29 +1114,51 @@ impl PostgresCanonicalSnapshot {
         &self,
         transaction_ids: &[TransactionId],
     ) -> Result<Vec<Option<LocatedMinedTransaction>>, PostgresStoreError> {
+        self.read_mined_transactions(
+            transaction_ids,
+            TransactionBodyRead::Skip,
+            TransactionMiss::RequireProvenAbsence,
+        )
+        .await
+    }
+
+    async fn read_mined_transactions(
+        &self,
+        transaction_ids: &[TransactionId],
+        body_read: TransactionBodyRead,
+        miss: TransactionMiss,
+    ) -> Result<Vec<Option<LocatedMinedTransaction>>, PostgresStoreError> {
         self.shared.pool.check_admission()?;
         if transaction_ids.is_empty() {
             return Ok(Vec::new());
         }
-        let first_h = self.history_bounds.first_available_height().value();
-        let (map, _) = self
-            .load_mined_transaction_rows(transaction_ids, TransactionBodyRead::Skip)
+        let (found, segs) = self
+            .load_mined_transaction_rows(transaction_ids, body_read)
             .await?;
-        let mut results = Vec::with_capacity(transaction_ids.len());
-        for &txid in transaction_ids {
-            let Some(entry) = map.get(&txid) else {
-                if first_h > 1 {
-                    return Err(PostgresStoreError::CanonicalHistoryUnavailable {
-                        first_available_height: BlockHeight::new(first_h),
-                    });
-                }
+        let requested: Vec<Option<&ResolvedTxRow>> =
+            transaction_ids.iter().map(|id| found.get(id)).collect();
+        if miss == TransactionMiss::RequireProvenAbsence {
+            self.refuse_unproven_absence(&requested)?;
+        }
+        // The read transaction has ended, so settled body reads hold no
+        // pooled connection.
+        let mut results = Vec::with_capacity(requested.len());
+        for entry in requested {
+            let Some(entry) = entry else {
                 results.push(None);
                 continue;
+            };
+            let transaction_blob = match body_read {
+                TransactionBodyRead::Include => {
+                    self.resolve_located_tx_blob(entry, &segs, self.raw_blob_retention)
+                        .await?
+                }
+                TransactionBodyRead::Skip => None,
             };
             results.push(Some(LocatedMinedTransaction {
                 location: entry.location,
                 block_header: entry.block_header.clone(),
-                transaction_blob: None,
+                transaction_blob,
             }));
         }
         Ok(results)
@@ -1155,37 +1177,27 @@ impl PostgresCanonicalSnapshot {
     > {
         let schema = self.schema().to_owned();
         let pin = self.snapshot_pin();
-        let tip_i64 = i64::from(pin.tip.height.value());
         let raw_retention = self.raw_blob_retention;
-        let ids_raw: Vec<[u8; 32]> = transaction_ids
-            .iter()
-            .copied()
-            .map(TransactionId::as_bytes)
-            .collect();
+        let lookup = TransactionLocationLookup::new(
+            TransactionLocationRead::MinedTransactions,
+            body_read.mined_transaction_rows_sql(&schema),
+            transaction_ids,
+            pin.tip.height,
+        );
 
         self.shared
             .pool
             .with_read_transaction("querying mined transaction locations", move |txn| {
                 Box::pin(async move {
-                    verify_pinned_branch_in_txn(&txn, &schema, &pin).await?;
-                    let id_slices: Vec<&[u8]> = ids_raw.iter().map(AsRef::as_ref).collect();
-                    let sql = body_read.mined_transaction_rows_sql(&schema);
-                    count_transaction_location_query(TransactionLocationRead::MinedTransactions);
-                    let rows = txn
-                        .query_typed(
-                            &sql,
-                            &[(&id_slices, Type::BYTEA_ARRAY), (&tip_i64, Type::INT8)],
-                        )
-                        .await
-                        .map_err(|err| {
-                            PostgresStoreError::sql("querying transaction_location batch", &err)
-                        })?;
+                    let ((), rows) = tokio::try_join!(
+                        verify_pinned_branch_in_txn(&txn, &schema, &pin),
+                        lookup.rows(&txn, parse_resolved_tx_row),
+                    )?;
 
                     let mut map: HashMap<TransactionId, ResolvedTxRow> =
                         HashMap::with_capacity(rows.len());
                     let mut missing_settled_heights = Vec::new();
-                    for row in rows {
-                        let parsed = parse_resolved_tx_row(&row)?;
+                    for parsed in rows {
                         if body_read == TransactionBodyRead::Include
                             && raw_retention == RawBlobRetention::All
                             && parsed.live_raw_block.is_none()
@@ -1218,6 +1230,28 @@ impl PostgresCanonicalSnapshot {
                 })
             })
             .await
+    }
+
+    /// Fails a batch with a miss when retained history starts after a
+    /// checkpoint, because the missed transaction may be mined at a height the
+    /// store never retained.
+    fn refuse_unproven_absence<Found>(
+        &self,
+        answers: &[Option<Found>],
+    ) -> Result<(), PostgresStoreError> {
+        // Canonical history starts at height 1 because the genesis block is
+        // never indexed, so only a store that retains height 1 can turn a miss
+        // into an absence.
+        if self
+            .history_bounds
+            .intentionally_excludes(BlockHeight::new(1))
+            && answers.iter().any(Option::is_none)
+        {
+            return Err(PostgresStoreError::CanonicalHistoryUnavailable {
+                first_available_height: self.history_bounds.first_available_height(),
+            });
+        }
+        Ok(())
     }
 
     async fn resolve_located_tx_blob(
@@ -1548,24 +1582,30 @@ impl PostgresCanonicalSnapshot {
             .await
     }
 
-    /// Reads canonical transaction locations for `transaction_ids` preserving request order.
+    /// Reads canonical transaction locations for `transaction_ids`, one entry
+    /// per requested ID in request order.
+    ///
+    /// `None` is a proven absence. A miss on a store whose retained history
+    /// starts after a checkpoint fails with
+    /// [`PostgresStoreError::CanonicalHistoryUnavailable`] instead.
     pub async fn transaction_locations(
         &self,
         transaction_ids: &[TransactionId],
     ) -> Result<Vec<Option<TransactionLocation>>, PostgresStoreError> {
-        let located = self.stored_transaction_locations(transaction_ids).await?;
-        let first_available_height = self.history_bounds.first_available_height();
-        if first_available_height.value() > 1 && located.iter().any(Option::is_none) {
-            return Err(PostgresStoreError::CanonicalHistoryUnavailable {
-                first_available_height,
-            });
-        }
-        Ok(located)
+        let locations = self
+            .transaction_locations_in_retained_history(transaction_ids)
+            .await?;
+        self.refuse_unproven_absence(&locations)?;
+        Ok(locations)
     }
 
-    /// Reads the locations of `transaction_ids` at or below the snapshot's
-    /// tip, in request order, as `None` when no stored block holds one.
-    pub(crate) async fn stored_transaction_locations(
+    /// Reads canonical transaction locations for `transaction_ids`, answering
+    /// `None` for each ID that retained history does not mine.
+    ///
+    /// Answers as [`Self::transaction_locations`] does, except that a miss is
+    /// `None` even when retained history starts after a checkpoint, where the
+    /// transaction may be mined below the first retained height.
+    pub async fn transaction_locations_in_retained_history(
         &self,
         transaction_ids: &[TransactionId],
     ) -> Result<Vec<Option<TransactionLocation>>, PostgresStoreError> {
@@ -1575,44 +1615,37 @@ impl PostgresCanonicalSnapshot {
         }
         let schema = self.schema().to_owned();
         let pin = self.snapshot_pin();
-        let tip_i64 = i64::from(pin.tip.height.value());
-        let ids_raw: Vec<[u8; 32]> = transaction_ids
-            .iter()
-            .copied()
-            .map(TransactionId::as_bytes)
-            .collect();
+        let lookup = TransactionLocationLookup::new(
+            TransactionLocationRead::TransactionLocations,
+            format!(
+                "SELECT transaction_id, block_height, block_hash, tx_index, is_coinbase, serialized_digest \
+                 FROM {schema}.transaction_location \
+                 WHERE transaction_id = ANY($1) AND block_height <= $2"
+            ),
+            transaction_ids,
+            pin.tip.height,
+        );
 
-        let map: HashMap<TransactionId, TransactionLocation> = self
+        let located = self
             .shared
             .pool
-            .with_read_transaction("querying transaction_locations", move |txn| Box::pin(async move {
-                let slices: Vec<&[u8]> = ids_raw.iter().map(AsRef::as_ref).collect();
-                let sql = format!(
-                    "SELECT transaction_id, block_height, block_hash, tx_index, is_coinbase, serialized_digest \
-                     FROM {schema}.transaction_location \
-                     WHERE transaction_id = ANY($1) AND block_height <= $2"
-                );
-                let ((), rows) = tokio::try_join!(
-                    verify_pinned_branch_in_txn(&txn, &schema, &pin),
-                    async {
-                        count_transaction_location_query(TransactionLocationRead::TransactionLocations);
-                        txn.query_typed(&sql, &[(&slices, Type::BYTEA_ARRAY), (&tip_i64, Type::INT8)])
-                            .await
-                            .map_err(|err| PostgresStoreError::sql("querying transaction_locations", &err))
-                    },
-                )?;
-                let mut out = HashMap::with_capacity(rows.len());
-                for row in rows {
-                    let loc = parse_tx_location_row(&row)?;
-                    let _ = out.insert(loc.transaction_id, loc);
-                }
-                Ok((txn, out))
-            }))
+            .with_read_transaction("querying transaction_locations", move |txn| {
+                Box::pin(async move {
+                    let ((), rows) = tokio::try_join!(
+                        verify_pinned_branch_in_txn(&txn, &schema, &pin),
+                        lookup.rows(&txn, parse_tx_location_row),
+                    )?;
+                    let located: HashMap<TransactionId, TransactionLocation> = rows
+                        .into_iter()
+                        .map(|location| (location.transaction_id, location))
+                        .collect();
+                    Ok((txn, located))
+                })
+            })
             .await?;
-
         Ok(transaction_ids
             .iter()
-            .map(|txid| map.get(txid).copied())
+            .map(|id| located.get(id).copied())
             .collect())
     }
 
@@ -2387,14 +2420,101 @@ impl PostgresCanonicalSnapshot {
     }
 }
 
+/// Distinct transaction IDs one `transaction_location` lookup statement binds
+/// at most, so a large batch reads in bounded statements.
+const TRANSACTION_LOOKUP_STATEMENT_IDS: usize = 1_000;
+
+/// How a transaction batch read answers an ID that retained history does not
+/// mine.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum TransactionMiss {
+    /// Fail the read unless retained history starts at height 1, where a miss
+    /// proves an absence.
+    RequireProvenAbsence,
+    /// Answer `None`, leaving the caller to decide whether it proves an
+    /// absence.
+    AnswerNone,
+}
+
 /// The batch read that executes a `transaction_location` lookup statement.
 #[derive(Clone, Copy)]
 enum TransactionLocationRead {
-    /// [`PostgresCanonicalSnapshot::transaction_locations`].
+    /// [`PostgresCanonicalSnapshot::transaction_locations`] and its variant in
+    /// retained history.
     TransactionLocations,
-    /// [`PostgresCanonicalSnapshot::mined_transactions`] and its variant
-    /// without the body.
+    /// [`PostgresCanonicalSnapshot::mined_transactions`] and its variants
+    /// without the body and in retained history.
     MinedTransactions,
+}
+
+impl TransactionLocationRead {
+    /// Names the read in a SQL failure.
+    const fn operation(self) -> &'static str {
+        match self {
+            Self::TransactionLocations => "querying transaction_locations",
+            Self::MinedTransactions => "querying transaction_location batch",
+        }
+    }
+}
+
+/// One batch of `transaction_location` lookups inside a read transaction.
+#[derive(Clone)]
+struct TransactionLocationLookup {
+    read: TransactionLocationRead,
+    /// Selects the rows of the IDs bound to `$1` mined at or below the height
+    /// bound to `$2`.
+    sql: String,
+    /// The requested IDs, sorted and without repeats.
+    distinct_ids: Vec<[u8; 32]>,
+    tip_height: i64,
+}
+
+impl TransactionLocationLookup {
+    fn new(
+        read: TransactionLocationRead,
+        sql: String,
+        transaction_ids: &[TransactionId],
+        tip_height: BlockHeight,
+    ) -> Self {
+        let mut distinct_ids: Vec<[u8; 32]> = transaction_ids
+            .iter()
+            .copied()
+            .map(TransactionId::as_bytes)
+            .collect();
+        distinct_ids.sort_unstable();
+        distinct_ids.dedup();
+        Self {
+            read,
+            sql,
+            distinct_ids,
+            tip_height: i64::from(tip_height.value()),
+        }
+    }
+
+    /// Parses the row of every requested ID that `txn` locates, binding at
+    /// most [`TRANSACTION_LOOKUP_STATEMENT_IDS`] IDs per statement.
+    async fn rows<Found>(
+        &self,
+        txn: &Transaction<'_>,
+        parse: fn(&Row) -> Result<Found, PostgresStoreError>,
+    ) -> Result<Vec<Found>, PostgresStoreError> {
+        let mut found = Vec::new();
+        for chunk in self.distinct_ids.chunks(TRANSACTION_LOOKUP_STATEMENT_IDS) {
+            let ids: Vec<&[u8]> = chunk.iter().map(AsRef::as_ref).collect();
+            count_transaction_location_query(self.read);
+            let rows = txn
+                .query_typed(
+                    &self.sql,
+                    &[(&ids, Type::BYTEA_ARRAY), (&self.tip_height, Type::INT8)],
+                )
+                .await
+                .map_err(|err| PostgresStoreError::sql(self.read.operation(), &err))?;
+            for row in &rows {
+                found.push(parse(row)?);
+            }
+        }
+        Ok(found)
+    }
 }
 
 /// Counts one execution of a `transaction_location` lookup statement, so a

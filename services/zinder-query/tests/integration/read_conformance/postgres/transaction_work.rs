@@ -1,8 +1,10 @@
 //! How many `transaction_location` statements a transaction batch costs on
-//! the `PostgreSQL` reader.
+//! the `PostgreSQL` reader, and how a batch on checkpointed history fails.
 //!
-//! Each case first requires the `PostgreSQL` answers to equal the `RocksDB`
-//! answers for the same chain, then counts the statements that
+//! Each work case publishes the same chain with complete history or with
+//! history that starts after the checkpoint at block 2, so block 3 is the
+//! first retained block. It first requires the `PostgreSQL` answers to equal
+//! the `RocksDB` answers, then counts the statements that
 //! `zinder_postgres_transaction_location_queries_total` records while the
 //! batch runs. The counter is read from a recorder installed on the thread
 //! that polls the test's root future, which is where the reader executes its
@@ -13,48 +15,55 @@ use std::ops::RangeInclusive;
 use eyre::{ensure, eyre};
 use metrics_exporter_prometheus::PrometheusBuilder;
 use zinder_core::{BlockHeight, Network, TransactionId, TransactionLocation};
-use zinder_query::{CanonicalReader, IndexedTransaction, PostgresCanonicalReader};
-use zinder_store::RawBlobRetention;
+use zinder_query::{
+    CanonicalReader, IndexedTransaction, PostgresCanonicalReader, StorageReadError,
+};
+use zinder_store::{ArtifactFamily, RawBlobRetention};
 use zinder_testkit::{
     CanonicalBaseline, ChainFixture, FixtureTransactionRows, sample_regtest_upgrade_activations,
 };
 
-use super::super::{ReaderHarness, rocksdb::RocksDbReaderHarness};
+use super::super::{
+    ReaderHarness,
+    canonical::{MINED_HEIGHT, chain_with_mined_transaction, never_mined, with_coinbases},
+    rocksdb::RocksDbReaderHarness,
+};
 use super::PostgresReaderHarness;
 
 /// Blocks of the transaction work chain.
 const TIP: u32 = 36;
-/// Heights whose block mines one transaction, read as one batch.
-const MINED: RangeInclusive<u32> = 3..=34;
-/// Transactions in a batch of every mined height.
+/// Heights whose block mines one transaction.
+const MINED: RangeInclusive<u32> = 1..=34;
+/// The block a checkpointed store's history starts after.
+const CHECKPOINT: u32 = 2;
+/// Transactions mined after [`CHECKPOINT`], which both histories retain.
 const PRESENT: u64 = 32;
+/// Distinct IDs one statement binds at most.
+const STATEMENT_IDS: u32 = 1_000;
+/// Mining heights on both sides of the checkpoint, with repeats and an unmined ID (`None`).
+const MIXED: [Option<u32>; 9] = [
+    Some(34),
+    None,
+    Some(2),
+    Some(3),
+    Some(34),
+    Some(1),
+    None,
+    Some(2),
+    Some(17),
+];
 const COUNTER: &str = "zinder_postgres_transaction_location_queries_total";
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
 async fn a_full_history_batch_runs_one_location_statement_per_read() -> eyre::Result<()> {
-    let chain = transaction_work_chain()?;
-    let readers = PublishedReaders::publish(&CanonicalBaseline::new(&chain))?;
-    let ids = present_ids();
+    each_batch_runs_one_location_statement_per_read(History::Complete).await
+}
 
-    let (answers, work) = batched(&readers.postgres, &ids).await?;
-    readers.assert_rocksdb_answers(&ids, &answers).await?;
-    ensure!(
-        answers.locations.iter().all(Option::is_some),
-        "every mined transaction must be located"
-    );
-    assert_eq!(
-        work,
-        TransactionWork {
-            transaction_locations: 1,
-            mined_transactions: 1,
-        }
-    );
-
-    let (empty, work) = batched(&readers.postgres, &[]).await?;
-    assert_eq!(empty, BatchAnswers::default());
-    assert_eq!(work, TransactionWork::default());
-    Ok(())
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn a_checkpointed_batch_runs_one_location_statement_per_read() -> eyre::Result<()> {
+    each_batch_runs_one_location_statement_per_read(History::Checkpointed).await
 }
 
 /// Shows the counter detects a batch read one ID at a time.
@@ -62,32 +71,200 @@ async fn a_full_history_batch_runs_one_location_statement_per_read() -> eyre::Re
 #[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
 async fn reading_a_batch_one_id_at_a_time_counts_every_statement() -> eyre::Result<()> {
     let chain = transaction_work_chain()?;
-    let readers = PublishedReaders::publish(&CanonicalBaseline::new(&chain))?;
-    let ids = present_ids();
+    for history in [History::Complete, History::Checkpointed] {
+        let readers = PublishedReaders::publish(&history.baseline(&chain))?;
+        let ids = present_ids();
 
-    let (answers, work) = measured(async {
-        let mut answers = BatchAnswers::default();
-        for id in &ids {
-            let id = std::slice::from_ref(id);
-            answers
-                .locations
-                .append(&mut readers.postgres.transaction_locations(id).await?);
-            answers
-                .mined
-                .append(&mut readers.postgres.mined_transactions(id).await?);
-        }
-        Ok(answers)
-    })
-    .await?;
-    readers.assert_rocksdb_answers(&ids, &answers).await?;
+        let (answers, work) = measured(async {
+            let mut answers = BatchAnswers::default();
+            for id in &ids {
+                let id = std::slice::from_ref(id);
+                answers
+                    .locations
+                    .append(&mut readers.postgres.transaction_locations(id).await?);
+                answers
+                    .mined
+                    .append(&mut readers.postgres.mined_transactions(id).await?);
+            }
+            Ok(answers)
+        })
+        .await?;
+        readers.assert_rocksdb_answers(&ids, &answers).await?;
+        assert_eq!(work, TransactionWork::per_read(PRESENT), "{history:?}");
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn a_batch_binds_at_most_a_thousand_distinct_ids_per_statement() -> eyre::Result<()> {
+    let chain = transaction_work_chain()?;
+    let readers = PublishedReaders::publish(&History::Checkpointed.baseline(&chain))?;
+    let mut distinct: Vec<TransactionId> = MINED.map(mined_id).collect();
+    let filler = STATEMENT_IDS - u32::try_from(distinct.len())?;
+    distinct.extend((0..filler).map(absent_id));
+    let full = [distinct.as_slice(), distinct.as_slice()].concat();
+
+    let (answers, work) = batched(&readers.postgres, &full).await?;
+    readers.assert_rocksdb_answers(&full, &answers).await?;
+    assert_eq!(work, TransactionWork::per_read(1));
+
+    let over = [full.as_slice(), &[absent_id(filler)]].concat();
+    let (answers, work) = batched(&readers.postgres, &over).await?;
+    readers.assert_rocksdb_answers(&over, &answers).await?;
+    assert_eq!(work, TransactionWork::per_read(2));
+    Ok(())
+}
+
+/// A reorg below a reader's pinned tip fails its checkpointed batches
+/// instead of answering their misses as `None`.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn a_checkpointed_batch_on_an_invalidated_reader_fails() -> eyre::Result<()> {
+    let replaced = MINED.end() + 1;
+    // The writer archives each block a reorg displaces, which must start
+    // with a coinbase.
+    let chain = with_coinbases(transaction_work_chain()?, replaced..=TIP)?;
+    let replacement_chain = chain
+        .fork_at(BlockHeight::new(replaced))?
+        .extend_blocks(TIP - replaced + 1);
+    let mut harness = PostgresReaderHarness::publish(
+        &History::Checkpointed
+            .baseline(&chain)
+            .with_settled_tip(BlockHeight::new(replaced - 1)),
+        &sample_regtest_upgrade_activations(),
+    )?;
+    let reader = harness.canonical_reader()?;
+    let ids = mixed_ids();
+    let (answers, _) = batched(&reader, &ids).await?;
+    ensure!(
+        answers.locations.iter().any(Option::is_none),
+        "the batch must hold misses"
+    );
+
+    harness.replace_live_blocks(&replacement_chain, BlockHeight::new(replaced))?;
+    for outcome in [
+        reader.transaction_locations(&ids).await.map(drop),
+        reader.mined_transactions(&ids).await.map(drop),
+    ] {
+        ensure!(
+            matches!(outcome, Err(StorageReadError::ReaderInvalidated { .. })),
+            "expected an invalidated reader, got {outcome:?}"
+        );
+    }
+    Ok(())
+}
+
+/// A transaction body that cannot be read fails a checkpointed mined batch,
+/// while location and body-free reads, which never read it, still answer.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn an_unreadable_body_fails_a_checkpointed_mined_batch() -> eyre::Result<()> {
+    let (chain, mined) = chain_with_mined_transaction(RawBlobRetention::All)?;
+    let mut harness = PostgresReaderHarness::publish(
+        &CanonicalBaseline::new(&chain)
+            .with_history_floor(BlockHeight::new(1))
+            .with_settled_tip(BlockHeight::new(MINED_HEIGHT - 1)),
+        &sample_regtest_upgrade_activations(),
+    )?;
+    let reader = harness.canonical_reader()?;
+    let ids = [never_mined(), mined, mined];
+    let answers = reader.mined_transactions(&ids).await?;
+    let [None, Some(found), Some(again)] = answers.as_slice() else {
+        return Err(eyre!(
+            "expected a miss and the mined transaction twice, got {answers:?}"
+        ));
+    };
+    ensure!(
+        found.transaction_blob.is_some() && again == found,
+        "a retained body must be read for every repeat"
+    );
+    let location = found.location;
+    let without_body = IndexedTransaction {
+        transaction_blob: None,
+        ..found.clone()
+    };
+
+    harness.truncate_live_block(MINED_HEIGHT).await?;
+    match reader.mined_transactions(&ids).await {
+        Err(StorageReadError::ArtifactCorrupt {
+            family: ArtifactFamily::TransactionBlob,
+            ..
+        }) => {}
+        other => return Err(eyre!("expected the body read to fail, got {other:?}")),
+    }
     assert_eq!(
-        work,
-        TransactionWork {
-            transaction_locations: PRESENT,
-            mined_transactions: PRESENT,
-        }
+        reader.transaction_locations(&ids).await?,
+        vec![None, Some(location), Some(location)]
+    );
+    assert_eq!(
+        reader.mined_transaction_without_body(mined).await?,
+        Some(without_body)
     );
     Ok(())
+}
+
+/// Requires one statement per batch read of present IDs and of a mixed
+/// batch, and none for an empty batch, with the answers `RocksDB` gives.
+async fn each_batch_runs_one_location_statement_per_read(history: History) -> eyre::Result<()> {
+    let chain = transaction_work_chain()?;
+    let readers = PublishedReaders::publish(&history.baseline(&chain))?;
+
+    let ids = present_ids();
+    let (answers, work) = batched(&readers.postgres, &ids).await?;
+    readers.assert_rocksdb_answers(&ids, &answers).await?;
+    ensure!(
+        answers.locations.iter().all(Option::is_some),
+        "every retained transaction must be located"
+    );
+    assert_eq!(work, TransactionWork::per_read(1));
+
+    let ids = mixed_ids();
+    let (answers, work) = batched(&readers.postgres, &ids).await?;
+    readers.assert_rocksdb_answers(&ids, &answers).await?;
+    let located: Vec<Option<u32>> = answers
+        .locations
+        .iter()
+        .map(|location| location.map(|location| location.block_height.value()))
+        .collect();
+    let retained: Vec<Option<u32>> = MIXED
+        .into_iter()
+        .map(|mined| mined.filter(|&height| history.retains(height)))
+        .collect();
+    assert_eq!(located, retained);
+    assert_eq!(work, TransactionWork::per_read(1));
+
+    let (empty, work) = batched(&readers.postgres, &[]).await?;
+    assert_eq!(empty, BatchAnswers::default());
+    assert_eq!(work, TransactionWork::default());
+    Ok(())
+}
+
+/// The canonical history a store retains.
+#[derive(Clone, Copy, Debug)]
+enum History {
+    /// Every block from height 1.
+    Complete,
+    /// The blocks after [`CHECKPOINT`].
+    Checkpointed,
+}
+
+impl History {
+    fn baseline(self, chain: &ChainFixture) -> CanonicalBaseline<'_> {
+        let baseline = CanonicalBaseline::new(chain);
+        match self {
+            Self::Complete => baseline,
+            Self::Checkpointed => baseline.with_history_floor(BlockHeight::new(CHECKPOINT)),
+        }
+    }
+
+    /// Whether the store retains the block at `height`.
+    const fn retains(self, height: u32) -> bool {
+        match self {
+            Self::Complete => true,
+            Self::Checkpointed => height > CHECKPOINT,
+        }
+    }
 }
 
 /// The answers of both transaction batch reads, in request order.
@@ -102,6 +279,16 @@ struct BatchAnswers {
 struct TransactionWork {
     transaction_locations: u64,
     mined_transactions: u64,
+}
+
+impl TransactionWork {
+    /// `statements` for each of the two batch reads.
+    const fn per_read(statements: u64) -> Self {
+        Self {
+            transaction_locations: statements,
+            mined_transactions: statements,
+        }
+    }
 }
 
 /// The `PostgreSQL` and `RocksDB` readers of one published baseline.
@@ -136,6 +323,30 @@ impl PublishedReaders {
             mined: self.rocksdb.mined_transactions(ids).await?,
         };
         assert_eq!(postgres, &rocksdb);
+        Ok(())
+    }
+}
+
+impl PostgresReaderHarness {
+    /// Truncates the stored bytes of the live block at `height` to one byte,
+    /// so reading any transaction body from it fails.
+    async fn truncate_live_block(&self, height: u32) -> eyre::Result<()> {
+        let (client, connection) =
+            tokio_postgres::connect(&self.schema.database_url, tokio_postgres::NoTls).await?;
+        let driver = tokio::spawn(connection);
+        let updated = client
+            .execute(
+                &format!(
+                    "UPDATE \"{}\".live_tail_block SET raw_block_bytes = '\\x00'::bytea \
+                     WHERE height = $1",
+                    self.schema.name
+                ),
+                &[&i64::from(height)],
+            )
+            .await;
+        drop(client);
+        driver.abort();
+        ensure!(updated? == 1, "the live tail must hold block {height}");
         Ok(())
     }
 }
@@ -213,14 +424,29 @@ fn transaction_work_chain() -> eyre::Result<ChainFixture> {
     Ok(chain)
 }
 
-/// The transactions of every [`MINED`] height, in height order.
+/// The transactions mined after [`CHECKPOINT`], in height order.
 fn present_ids() -> Vec<TransactionId> {
-    MINED.map(mined_id).collect()
+    (CHECKPOINT + 1..=*MINED.end()).map(mined_id).collect()
+}
+
+/// The requests of [`MIXED`].
+fn mixed_ids() -> Vec<TransactionId> {
+    MIXED
+        .into_iter()
+        .map(|mined| mined.map_or_else(|| absent_id(0), mined_id))
+        .collect()
 }
 
 /// The transaction the block at `height` mines.
 fn mined_id(height: u32) -> TransactionId {
     let mut bytes = [0x7a; 32];
     bytes[..4].copy_from_slice(&height.to_le_bytes());
+    TransactionId::from_bytes(bytes)
+}
+
+/// A transaction no block mines, distinct for each `index`.
+fn absent_id(index: u32) -> TransactionId {
+    let mut bytes = [0x66; 32];
+    bytes[..4].copy_from_slice(&index.to_le_bytes());
     TransactionId::from_bytes(bytes)
 }

@@ -471,8 +471,10 @@ impl SpentOutputSource for PostgresSpentOutputSource<'_> {
         &self,
         transaction_ids: &[TransactionId],
     ) -> Result<Vec<Option<TransactionLocation>>, PostgresStoreError> {
-        self.runtime
-            .block_on(self.snapshot.stored_transaction_locations(transaction_ids))
+        self.runtime.block_on(
+            self.snapshot
+                .transaction_locations_in_retained_history(transaction_ids),
+        )
     }
 
     fn visit_blocks_at_heights(
