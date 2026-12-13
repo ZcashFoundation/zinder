@@ -144,6 +144,32 @@ class WorkspaceGraph(unittest.TestCase):
             metadata, "zinder-store has a path dependency on private-store outside the workspace"
         )
 
+    def test_outside_path_named_like_a_member_is_rejected(self):
+        metadata = copy.deepcopy(METADATA)
+        package(metadata, "zinder-store")["dependencies"].append({
+            "name": "zinder-client",
+            "rename": "client",
+            "kind": None,
+            "path": "/elsewhere/zinder-client",
+        })
+        self.assert_rejected(
+            metadata, "zinder-store has a path dependency on zinder-client outside the workspace"
+        )
+
+    def test_renamed_dependency_is_checked_by_package_name(self):
+        metadata = with_edge("zinder-store", "zinder-explorer")
+        package(metadata, "zinder-store")["dependencies"][-1]["rename"] = "views"
+        self.assert_rejected(metadata, "rule 2: zinder-store -> zinder-explorer")
+
+    def test_path_exception_needs_a_tier(self):
+        original = boundary.PATH_EXCEPTIONS.copy()
+        boundary.PATH_EXCEPTIONS["zinder-retired"] = "crates/zinder-retired"
+        try:
+            self.assert_rejected(METADATA, "zinder-retired has a path exception but no tier")
+        finally:
+            boundary.PATH_EXCEPTIONS.clear()
+            boundary.PATH_EXCEPTIONS.update(original)
+
     def test_nothing_depends_on_a_tool(self):
         self.assert_rejected(
             with_edge("zinder-query", "zinder-testkit"),

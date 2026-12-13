@@ -12,14 +12,18 @@ tests may reach anything.
 4. Only the composition root `zinder` composes roles: no other package
    except a tool depends on a core service or on `zinder`, apart from an
    integration's use of `zinder-query`'s serving API.
-5. Tools may depend on anything, and nothing depends on a tool.
+5. A tool may depend on any package, and no package depends on a tool.
 
 Each package's tier fixes the directories it may live in, and every role
 crate is a core service or an integration that lives under `services/`.
 
-This check reads only the dependency graph. That only `zinder` calls a
-role's startup entry point is enforced by keeping role startup crate-private
-(plan decision D5), not here.
+A path dependency must resolve to the workspace package of that name, so
+no edge leads through a crate outside the workspace.
+
+This check reads only the dependency graph. It does not restrict which
+package calls a role's startup entry point: integrations may depend on
+`zinder-query`, which exposes one. Making role startup crate-private (plan
+decision D5, a later change) closes that gap.
 """
 
 import argparse
@@ -107,26 +111,32 @@ class Workspace:
         self.root = Path(metadata["workspace_root"])
         members = set(metadata["workspace_members"])
         packages = [package for package in metadata["packages"] if package["id"] in members]
-        names = {package["name"] for package in packages}
-        self.directories = {}
+        self.directories = {
+            package["name"]: Path(package["manifest_path"]).parent for package in packages
+        }
         self.edges = {}
         self.outside_paths = {}
         for package in packages:
             name = package["name"]
-            self.directories[name] = Path(package["manifest_path"]).parent
             production = [
                 dependency
                 for dependency in package["dependencies"]
                 if dependency.get("kind") in (None, "build")
             ]
             self.edges[name] = sorted({
-                dependency["name"] for dependency in production if dependency["name"] in names
+                dependency["name"]
+                for dependency in production
+                if dependency["name"] in self.directories
             })
             self.outside_paths[name] = sorted({
                 dependency["name"]
                 for dependency in production
-                if dependency.get("path") and dependency["name"] not in names
+                if dependency.get("path") and not self.is_member_path(dependency)
             })
+
+    def is_member_path(self, dependency):
+        directory = self.directories.get(dependency["name"])
+        return directory is not None and Path(dependency["path"]).resolve() == directory.resolve()
 
     def relative_directory(self, name):
         return PurePosixPath(self.directories[name].relative_to(self.root).as_posix())
@@ -169,6 +179,8 @@ def check_classification(workspace):
             errors.append(f"{name} has a path dependency on {dependency} outside the workspace")
     for name in sorted(set(PACKAGES) - set(workspace.directories)):
         errors.append(f"{name} has a tier but is not a workspace package")
+    for name in sorted(set(PATH_EXCEPTIONS) - set(PACKAGES)):
+        errors.append(f"{name} has a path exception but no tier")
     for name in sorted(PACKAGES):
         if tier(name) == INTEGRATION and product(name) is None:
             errors.append(f"integration {name} names no product")

@@ -223,10 +223,11 @@ Answer these questions in order. The first "yes" decides.
   - core code never depends on an integration;
   - an integration depends only on published and core crates, on
     `zinder-query`'s serving API, and on its own product's crates;
-  - only `zinder` composes roles, so no other package depends on a core
-    service or on `zinder`, apart from an integration's use of
+  - only `zinder` composes roles, so no package other than a tool depends
+    on a core service or on `zinder`, apart from an integration's use of
     `zinder-query`;
-  - nothing depends on a tool outside its tests.
+  - a tool may depend on any package, and nothing depends on a tool outside
+    its tests.
 
   `scripts/check-dependency-boundary.py` holds the tier table and enforces
   these rules over the dependency graph. It does not read source code.
