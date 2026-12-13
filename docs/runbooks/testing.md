@@ -1871,8 +1871,9 @@ workspace and does not change the production coverage in
 
 Start the [disposable wallet Regtest fixture](#disposable-wallet-regtest-fixtures)
 and leave it running. Use an owned fixture with port base 42100 for these
-loopback addresses. The wallet query endpoint is `127.0.0.1:42102`, and the
-`zinder-index` operations endpoint is `127.0.0.1:42105`.
+loopback addresses. The publisher checks the writer's readiness and confirms
+the wallet endpoint's tip hash with the Regtest node. A replacement block at
+the same height keeps the publisher unavailable until both branches agree.
 
 Before running Cargo, prepare the pinned `zakura-pir-client` 0.0.1-rc7
 archive. The helper verifies its digest and changes only the test copy's
@@ -1885,7 +1886,7 @@ cargo run --locked \
   --manifest-path scripts/wallet-clients/private-lookup/Cargo.toml \
   --bin zinder-pir-regtest -- \
   --rpc 127.0.0.1:42102 --index-ops 127.0.0.1:42105 \
-  --state .tmp/regtest-publisher.sqlite3
+  --node-rpc 127.0.0.1:42132 --state .tmp/regtest-publisher.sqlite3
 ```
 
 The publisher reads compact blocks from Zinder, resolves spent outputs, and

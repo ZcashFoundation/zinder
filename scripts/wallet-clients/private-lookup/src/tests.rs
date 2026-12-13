@@ -234,6 +234,7 @@ async fn publisher_only_accepts_distinct_loopback_endpoints() -> Result<()> {
             serve(
                 rpc.parse()?,
                 "127.0.0.1:9105".parse()?,
+                "127.0.0.1:39232",
                 listen.parse()?,
                 None,
             ),
@@ -241,8 +242,11 @@ async fn publisher_only_accepts_distinct_loopback_endpoints() -> Result<()> {
         .await?;
         assert!(refused.is_err());
     }
-    assert!(WriterReadiness::new("0.0.0.0:9105".parse()?).is_err());
-    assert!(WriterReadiness::new("127.0.0.1:0".parse()?).is_err());
+    assert!(WriterReadiness::new("0.0.0.0:9105".parse()?, "node:39232").is_err());
+    assert!(WriterReadiness::new("127.0.0.1:0".parse()?, "node:39232").is_err());
+    for node in ["192.0.2.1:39232", "127.0.0.1:0", "node:1234"] {
+        assert!(WriterReadiness::new("127.0.0.1:9105".parse()?, node).is_err());
+    }
     Ok(())
 }
 

@@ -10,6 +10,9 @@ struct Args {
     /// Local zinder-index operations endpoint for writer readiness (IPv4 loopback).
     #[arg(long, value_name = "IP:PORT")]
     index_ops: SocketAddrV4,
+    /// Zebra RPC for the branch hash (IPv4 loopback or the fixture's node:39232).
+    #[arg(long, value_name = "HOST:PORT")]
+    node_rpc: String,
     /// Local HTTP listener for Regtest PIR queries and readiness.
     #[arg(long, value_name = "IP:PORT", default_value = zinder_private_wallet_regtest::PIR_ADDRESS)]
     listen: SocketAddrV4,
@@ -21,5 +24,12 @@ struct Args {
 #[tokio::main(worker_threads = 2)]
 async fn main() -> anyhow::Result<()> {
     let args = Args::parse();
-    zinder_private_wallet_regtest::serve(args.rpc, args.index_ops, args.listen, args.state).await
+    zinder_private_wallet_regtest::serve(
+        args.rpc,
+        args.index_ops,
+        &args.node_rpc,
+        args.listen,
+        args.state,
+    )
+    .await
 }

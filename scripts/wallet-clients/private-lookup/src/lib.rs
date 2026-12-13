@@ -135,7 +135,7 @@ impl Follower {
         if same.is_none() {
             *status.write() = Status::Updating;
         }
-        writer.check(pin.visible_tip_height).await?;
+        writer.check(pin).await?;
         if let Some(active) = same {
             if !matches!(*status.read(), Status::Ready(_)) {
                 println!("{}", serde_json::to_string(&active.coverage)?);
@@ -155,9 +155,8 @@ impl Follower {
             .context("no publication after update")?
             .clone();
         self.state = Some(state);
-        // Durable data is a rebuildable cache. Even on restart, never expose
-        // a generation until both sources confirm its branch.
-        writer.check(candidate.pin.visible_tip_height).await?;
+        // A restored generation needs the same branch checks as a fresh one.
+        writer.check(candidate.pin).await?;
         let current = timeout(TIP_TIMEOUT, index.current_epoch())
             .await
             .context("tip confirmation timed out")??;
@@ -206,6 +205,7 @@ async fn shutdown() -> std::io::Result<()> {
 pub async fn serve(
     rpc: SocketAddrV4,
     index_ops: SocketAddrV4,
+    node_rpc: &str,
     listen: SocketAddrV4,
     state: Option<PathBuf>,
 ) -> Result<()> {
@@ -218,7 +218,7 @@ pub async fn serve(
         "use separate addresses for WalletQuery, index ops, and PIR"
     );
     let index = source(rpc)?;
-    let writer = WriterReadiness::new(index_ops)?;
+    let writer = WriterReadiness::new(index_ops, node_rpc)?;
     let socket = TcpListener::bind(listen)
         .await
         .context("bind Regtest publisher")?;

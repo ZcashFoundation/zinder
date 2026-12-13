@@ -13,8 +13,10 @@ use zinder_client::{
     BlockHeight, BlockHeightRange, BlockSelector, ChainEpochPin, ChainSnapshot,
     CompactBlockArtifact, Network, RemoteChainIndex, TxStatus,
 };
+use zinder_source::{NodeAuth, ZebraJsonRpcSource};
 
 pub(crate) struct WriterReadiness {
+    node: ZebraJsonRpcSource,
     client: reqwest::Client,
     readiness: String,
 }
@@ -28,21 +30,35 @@ struct Readiness {
 }
 
 impl Readiness {
-    fn confirms(&self, height: BlockHeight) -> bool {
+    fn confirms(&self, pin: ChainEpochPin, node_hash: zinder_client::BlockHash) -> bool {
         self.mode == "index"
             && self.network == "zcash-regtest"
             && self.status == "ready"
-            && self.current_height == height.value()
+            && self.current_height == pin.visible_tip_height.value()
+            && node_hash == pin.visible_tip_hash
     }
 }
 
 impl WriterReadiness {
-    pub fn new(ops: SocketAddrV4) -> Result<Self> {
+    pub fn new(ops: SocketAddrV4, node_rpc: &str) -> Result<Self> {
+        ensure!(
+            node_rpc == "node:39232"
+                || node_rpc
+                    .parse::<SocketAddrV4>()
+                    .is_ok_and(|addr| addr.ip().is_loopback() && addr.port() != 0),
+            "use a loopback node address with a nonzero port or the fixture's node:39232"
+        );
         ensure!(
             ops.ip().is_loopback() && ops.port() != 0,
             "use a loopback index ops address with a nonzero port"
         );
         Ok(Self {
+            node: ZebraJsonRpcSource::new(
+                Network::ZcashRegtest,
+                format!("http://{node_rpc}"),
+                NodeAuth::None,
+                TIP_TIMEOUT,
+            )?,
             client: reqwest::Client::builder()
                 .no_proxy()
                 .redirect(reqwest::redirect::Policy::none())
@@ -52,14 +68,16 @@ impl WriterReadiness {
         })
     }
 
-    // WalletQuery can keep its last epoch while ingest waits for a replacement branch.
-    pub async fn check(&self, height: BlockHeight) -> Result<()> {
+    pub async fn check(&self, pin: ChainEpochPin) -> Result<()> {
         let response = self.client.get(&self.readiness).send().await?;
         ensure!(response.status() == 200, "Regtest index is not ready");
         let ready: Readiness = serde_json::from_slice(&response.bytes().await?)?;
+        // Writer readiness reports only height. WalletQuery may still expose
+        // the displaced block after a same-height reorganization.
+        let node_hash = self.node.fetch_block_hash(pin.visible_tip_height).await?;
         ensure!(
-            ready.confirms(height),
-            "expected a ready Regtest index at the wallet endpoint's height"
+            ready.confirms(pin, node_hash),
+            "Regtest writer, node, and wallet endpoint disagree on the published tip"
         );
         Ok(())
     }
@@ -246,22 +264,26 @@ mod tests {
 
     #[test]
     fn a_ready_reader_cannot_substitute_for_the_writer_at_the_same_height() {
-        let height = BlockHeight::new(100);
+        let hash = zinder_client::BlockHash::from_bytes([1; 32]);
+        let pin = ChainEpochPin::new(BlockHeight::new(100), hash);
         let mut response = Readiness {
             mode: "index".into(),
             network: "zcash-regtest".into(),
             status: "ready".into(),
             current_height: 100,
         };
-        assert!(response.confirms(height));
-        assert!(!response.confirms(BlockHeight::new(101)));
+        assert!(response.confirms(pin, hash));
+        assert!(!response.confirms(pin, zinder_client::BlockHash::from_bytes([2; 32])));
+        response.current_height = 101;
+        assert!(!response.confirms(pin, hash));
+        response.current_height = 100;
         response.mode = "serve".into();
-        assert!(!response.confirms(height));
+        assert!(!response.confirms(pin, hash));
         response.mode = "index".into();
         response.status = "not_ready".into();
-        assert!(!response.confirms(height));
+        assert!(!response.confirms(pin, hash));
         response.status = "ready".into();
         response.network = "zcash-testnet".into();
-        assert!(!response.confirms(height));
+        assert!(!response.confirms(pin, hash));
     }
 }

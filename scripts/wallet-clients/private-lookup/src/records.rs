@@ -97,18 +97,20 @@ fn display_entry(
     let coinbase = tx.index == 0;
     let has_shielded_components = shielded(&tx.data);
     let fee = if coinbase {
+        ensure!(
+            tx.data.fee_zat.unwrap_or_default() == 0,
+            "nonzero coinbase fee"
+        );
         0
-    } else if has_shielded_components {
-        tx.data.fee_zat.context("mixed transaction has no fee")?
+    } else if let Some(fee) = tx.data.fee_zat {
+        // ZIP 233 removes value separately from the stated fee.
+        fee
     } else {
+        ensure!(!has_shielded_components, "mixed transaction has no fee");
         total(&spent)?
             .checked_sub(total(&outputs)?)
             .context("outputs exceed spent value")?
     };
-    ensure!(
-        tx.data.fee_zat.is_none_or(|f| f == fee),
-        "inconsistent transaction fee"
-    );
     Ok(DisplayFacts {
         txid: Txid(tx.transaction_id.as_bytes()),
         coinbase,
@@ -304,6 +306,48 @@ impl Records {
 mod tests {
     use super::*;
     use zinder_source::decode::decode_block;
+
+    #[test]
+    fn transparent_display_excludes_zip233_removals_from_the_fee() -> Result<()> {
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../../services/zinder-ingest/tests/fixtures/zakura-nu8-regtest-chain.json"
+        ))?;
+        let wire = hex::decode(
+            fixture["blocks"][133]["raw_block_hex"]
+                .as_str()
+                .context("missing NU8 block")?,
+        )?;
+        let block = decode_block(&wire)?;
+        let mined = &block.transactions()[3];
+        let mut tx = CompactTransaction {
+            transaction_id: mined.transaction_id(),
+            index: 3,
+            data: mined.compact_transaction_data()?,
+        };
+        tx.data.fee_zat = mined.stated_fee_zat()?;
+        let previous = &fixture["blocks"][124]["transactions"][1];
+        let outpoint = &tx.data.transparent_inputs[0];
+        let txid = Txid(outpoint.previous_transaction_id.as_bytes());
+        assert_eq!(txid.to_display_hex(), previous["txid"]);
+        let input = &previous["vout"][outpoint.previous_output_index as usize];
+        let spent = DisplayOutput {
+            value: input["value_zat"].as_u64().context("missing spent value")?,
+            script: hex::decode(
+                input["script_hex"]
+                    .as_str()
+                    .context("missing spent script")?,
+            )?,
+        };
+        let output = &tx.data.transparent_outputs[0];
+        let paid = DisplayOutput {
+            value: output.value_zat,
+            script: output.script_pub_key.clone(),
+        };
+        assert_eq!(spent.value - paid.value, 510_000);
+        assert_eq!(mined.zip233_amount_zat(), Some(500_000));
+        assert_eq!(display_entry(&tx, vec![spent], vec![paid])?.fee, 10_000);
+        Ok(())
+    }
 
     #[test]
     fn fee_includes_sapling_and_orchard_balances_from_pinned_blocks() -> Result<()> {
