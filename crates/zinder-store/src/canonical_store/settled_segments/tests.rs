@@ -4166,6 +4166,26 @@ fn bulk_sealer_seals_multiple_strides_in_parallel_preserving_order() -> TestResu
 }
 
 #[test]
+fn bulk_sealer_joins_idle_workers_on_an_invalid_input_block() -> TestResult {
+    use super::sealer::BulkSegmentSealer;
+
+    let dir = TempDir::new()?;
+    let config = SettledSegmentSealerConfig::new(
+        Network::ZcashRegtest,
+        TEST_SCHEMA_VERSION,
+        SettledSegmentModules::default(),
+    );
+    let mut bulk = BulkSegmentSealer::new_with_worker_count(dir.path(), config, None, 2)?;
+    bulk.push_block(build_block_input(1, false))?;
+    assert!(matches!(
+        bulk.push_block(build_block_input(3, false)),
+        Err(SettledSegmentsError::ChainLinkage(reason)) if reason.contains("non-contiguous block 3")
+    ));
+    assert_eq!(bulk.worker_count(), 0);
+    Ok(())
+}
+
+#[test]
 fn bulk_sealer_propagates_earliest_stride_error_deterministically() -> TestResult {
     use super::{layout::format_segment_filename, sealer::BulkSegmentSealer};
 
