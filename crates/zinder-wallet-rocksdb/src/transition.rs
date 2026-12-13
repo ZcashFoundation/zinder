@@ -101,6 +101,29 @@ fn take_undo_row_work() -> UndoRowWorkCounts {
     UNDO_ROW_WORK.with(std::cell::Cell::take)
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Fails this thread's next transition log sync, for tests of the
+    /// failure path.
+    static FAIL_NEXT_TRANSITION_SYNC: std::cell::Cell<bool> = const {
+        std::cell::Cell::new(false)
+    };
+}
+
+/// Syncs the wallet's write-ahead log to the disk.
+fn sync_transition_log(bounded_open: &BoundedRocksDbOpen) -> Result<(), RocksDbWalletError> {
+    #[cfg(test)]
+    if FAIL_NEXT_TRANSITION_SYNC.with(|fail| fail.replace(false)) {
+        return Err(RocksDbWalletError::AdmissionChanged {
+            reason: "injected wallet transition log sync failure",
+        });
+    }
+    bounded_open
+        .db
+        .flush_wal(true)
+        .map_err(|source| RocksDbWalletError::rocksdb("sync wallet transition log", source))
+}
+
 #[cfg(not(test))]
 const fn durable_read_memo_room(unused_bytes: u64) -> u64 {
     unused_bytes
@@ -599,14 +622,11 @@ impl RocksDbWalletStore {
         if !self.transition_sync_pending {
             return Ok(());
         }
-        if let Err(source) = self.bounded_open.db.flush_wal(true) {
+        if let Err(error) = sync_transition_log(&self.bounded_open) {
             // What reached the disk is unknown, so the next transition reads
             // the whole undo suffix again.
             self.verified_undo_suffix_generation = None;
-            return Err(RocksDbWalletError::rocksdb(
-                "sync wallet transition log",
-                source,
-            ));
+            return Err(error);
         }
         self.transition_sync_pending = false;
         Ok(())
@@ -2801,6 +2821,8 @@ mod tests {
 
     #[cfg(unix)]
     use std::num::NonZeroU16;
+
+    use super::FAIL_NEXT_TRANSITION_SYNC;
 
     use rust_rocksdb::{
         Cache, ColumnFamilyDescriptor, DBCompressionType, FlushOptions, IteratorMode, Options,
@@ -5264,41 +5286,48 @@ mod tests {
         Ok(())
     }
 
-    /// A wallet that lost its unsynced transition follows back to the same state.
+    /// A wallet whose last transition is torn from its log follows back to the same state.
     ///
-    /// A host crash can lose the one unsynced transition. The wallet then
-    /// holds its last synced state, modelled here by a checkpoint taken before
-    /// that transition.
+    /// A host crash before the sync can leave the unsynced transition's log
+    /// record missing or cut short. Cutting the record in half, the store
+    /// reopens at the transition before it with complete READY evidence, and
+    /// following the canonical store from there ends where a cold build does.
     #[test]
-    fn a_wallet_that_lost_its_unsynced_transition_follows_to_the_same_state()
+    fn a_wallet_whose_unsynced_transition_was_torn_follows_to_the_same_state()
     -> Result<(), Box<dyn std::error::Error>> {
         let fixture = FollowedCoinbaseOnlyChain::follow()?;
         let mut wallet = fixture.wallet;
         wallet.sync_published_transitions()?;
         let root = fixture.temporary.path();
-        rust_rocksdb::checkpoint::Checkpoint::new(&wallet.bounded_open.db)?
-            .create_checkpoint(root.join("wallet-synced"))?;
         let _chain = fixture.chain.append_through(FOLLOWED_TIP + 2)?;
         let mut secondary = fixture.secondary;
         secondary.try_catch_up()?;
         apply_next_coinbase_only_event(&mut wallet, &secondary)?;
         assert!(wallet.transition_sync_pending);
+        let batch_bytes = wallet
+            .last_transition_footprint()
+            .ok_or("a published transition records its footprint")?
+            .batch_bytes;
         drop(wallet);
 
-        std::fs::rename(root.join("wallet"), root.join("wallet-applied"))?;
-        std::fs::rename(root.join("wallet-synced"), root.join("wallet"))?;
+        let log = newest_write_ahead_log(&root.join("wallet"))?;
+        let file = std::fs::OpenOptions::new().write(true).open(&log)?;
+        let length = file.metadata()?.len();
+        file.set_len(length - batch_bytes / 2)?;
+        file.sync_all()?;
+        drop(file);
+
         let mut reopened = open_coinbase_only_wallet(root)?;
         assert_eq!(
             reopened.ready_evidence().source_position.tip.height,
             BlockHeight::new(FOLLOWED_TIP),
-            "the reopened wallet holds only its synced transitions"
+            "the store reopens at the transition before the torn one"
         );
         while reopened.ready_evidence().source_position.tip.height
             < BlockHeight::new(FOLLOWED_TIP + 2)
         {
             apply_next_coinbase_only_event(&mut reopened, &secondary)?;
         }
-
         let cold = build_wallet_from_canonical(
             &secondary,
             root.join("wallet-cold"),
@@ -5308,6 +5337,71 @@ mod tests {
             },
         )?;
         assert_eq!(reopened.ready_evidence(), cold.store.ready_evidence());
+        Ok(())
+    }
+
+    /// The write-ahead log file with the highest number in `directory`.
+    fn newest_write_ahead_log(
+        directory: &Path,
+    ) -> Result<std::path::PathBuf, Box<dyn std::error::Error>> {
+        let mut logs = Vec::new();
+        for entry in std::fs::read_dir(directory)? {
+            let path = entry?.path();
+            if path.extension().is_some_and(|extension| extension == "log")
+                && let Some(number) = path
+                    .file_stem()
+                    .and_then(|stem| stem.to_str())
+                    .and_then(|stem| stem.parse::<u64>().ok())
+            {
+                logs.push((number, path));
+            }
+        }
+        logs.sort();
+        Ok(logs.pop().ok_or("the wallet holds no write-ahead log")?.1)
+    }
+
+    #[test]
+    fn a_failed_log_sync_blocks_the_next_transition_until_a_sync_succeeds()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let fixture = FollowedCoinbaseOnlyChain::follow()?;
+        let mut wallet = fixture.wallet;
+        wallet.sync_published_transitions()?;
+        let _chain = fixture.chain.append_through(FOLLOWED_TIP + 3)?;
+        let mut secondary = fixture.secondary;
+        secondary.try_catch_up()?;
+        apply_next_coinbase_only_event(&mut wallet, &secondary)?;
+        let published = wallet.ready_evidence().clone();
+
+        FAIL_NEXT_TRANSITION_SYNC.with(|fail| fail.set(true));
+        let refused = apply_next_coinbase_only_event(&mut wallet, &secondary);
+        assert!(
+            refused.as_ref().is_err_and(|error| error
+                .to_string()
+                .contains("injected wallet transition log sync failure")),
+            "the transition after a failed sync must not plan: {refused:?}"
+        );
+        assert_eq!(wallet.ready_evidence(), &published, "nothing was published");
+        assert!(
+            wallet.transition_sync_pending,
+            "the transition is still unsynced"
+        );
+        assert_eq!(
+            wallet.verified_undo_suffix_generation, None,
+            "a failed sync forgets the verified undo suffix"
+        );
+
+        wallet.sync_published_transitions()?;
+        assert!(!wallet.transition_sync_pending);
+        take_undo_row_work();
+        apply_next_coinbase_only_event(&mut wallet, &secondary)?;
+        assert!(
+            take_undo_row_work().full_decodes >= u64::from(COINBASE_ONLY_DEPTH),
+            "the transition after a failed sync reads the whole undo suffix"
+        );
+        assert_eq!(
+            wallet.ready_evidence().source_position.tip.height,
+            BlockHeight::new(FOLLOWED_TIP + 2)
+        );
         Ok(())
     }
 
