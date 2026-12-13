@@ -539,6 +539,66 @@ async fn replay_waits_for_the_spent_output_record_and_resumes_once_it_lands()
 }
 
 #[tokio::test]
+async fn a_record_ending_inside_a_transition_resumes_it_once_the_record_extends()
+-> Result<(), Box<dyn Error>> {
+    let mut harness = CanonicalHarness::genesis_complete_unrecorded().await?;
+    let directory = TempDir::new()?;
+    let view = open_root_and_ranking_view_store(directory.path())?;
+    let tailer = harness.tailer(&view, "replay-secondary")?;
+
+    let recorded_through = BlockHeight::new(SPENDING_BLOCK_HEIGHT - 1);
+    harness.record_spent_outputs_through(recorded_through)?;
+    tailer.catch_up()?;
+    let progress = view
+        .chain_event_transition()?
+        .ok_or("a record ending inside the transition must leave it in progress")?;
+    assert_eq!(progress.surviving_tip.height, recorded_through);
+    assert_eq!(
+        progress.next_height,
+        BlockHeight::new(SPENDING_BLOCK_HEIGHT)
+    );
+    assert!(!progress.reverted);
+    let applied = view
+        .consumer_state(TRANSPARENT_OUTPOINT_SPEND_CONSUMER_NAME)?
+        .ok_or("the recorded prefix must be applied")?;
+    assert_eq!(applied.tip_height, recorded_through);
+    let consumers: Vec<_> = view.chain_event_consumer_names().collect();
+    assert!(consumers.contains(&TRANSPARENT_OUTPOINT_SPEND_CONSUMER_NAME));
+    for &consumer in &consumers {
+        assert_eq!(
+            view.get_chain_event_cursor(consumer)?,
+            None,
+            "only the transition's last page advances the chain-event cursors"
+        );
+    }
+
+    harness.record_spent_outputs()?;
+    tailer.catch_up()?;
+    assert_eq!(view.chain_event_transition()?, None);
+    let state = view
+        .consumer_state(TRANSPARENT_OUTPOINT_SPEND_CONSUMER_NAME)?
+        .ok_or("the resumed transition must reach the tip")?;
+    assert_eq!(state.tip_height, BlockHeight::new(CHAIN_TIP_HEIGHT));
+    for &consumer in &consumers {
+        assert!(view.get_chain_event_cursor(consumer)?.is_some());
+    }
+
+    let rebuilt_directory = TempDir::new()?;
+    let rebuilt = open_root_and_ranking_view_store(rebuilt_directory.path())?;
+    harness.tailer(&rebuilt, "rebuilt-secondary")?.catch_up()?;
+    for schema in ROOT_AND_RANKING_CONSUMERS {
+        for &column_family in schema.column_families {
+            assert_eq!(
+                view_rows(&view, column_family)?,
+                view_rows(&rebuilt, column_family)?,
+                "{column_family} must match a replay over the complete record"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn materialized_view_hydration_requires_genesis_complete_history()
 -> Result<(), Box<dyn Error>> {
     let complete = CanonicalHarness::genesis_complete().await?;
@@ -1437,6 +1497,26 @@ impl CanonicalHarness {
             .as_ref()
             .ok_or("the canonical store must be open")?
             .record_spent_outputs_through_visible_tip(&mut SpentOutputResolver::default())?;
+        self.secondary.try_catch_up()?;
+        Ok(())
+    }
+
+    /// Records the outputs spent by blocks through `end` only, as a recording
+    /// pass that has not reached the tip leaves them.
+    fn record_spent_outputs_through(&mut self, end: BlockHeight) -> Result<(), Box<dyn Error>> {
+        let store = self
+            .store
+            .as_ref()
+            .ok_or("the canonical store must be open")?;
+        let mut resolver = SpentOutputResolver::default();
+        while let Some(range) = store.next_unrecorded_spent_output_range()? {
+            if range.start > end {
+                break;
+            }
+            let range = BlockHeightRange::inclusive(range.start, range.end.min(end));
+            let run = store.resolve_spent_outputs(&mut resolver, range)?;
+            store.commit_spent_outputs(&run)?;
+        }
         self.secondary.try_catch_up()?;
         Ok(())
     }
