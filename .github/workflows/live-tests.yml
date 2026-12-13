@@ -8,6 +8,9 @@ name: live-tests
 #     same schedule (deploy/zebra/regtest.toml, deploy/zakura/regtest.toml).
 #     The Zebra leg reads the indexer over plaintext and the Zakura leg over
 #     mutual TLS. Both legs must pass on a release commit.
+#   - the NU8 verifier runs whenever regtest does, against the Zebra
+#     8.0.0-rc.1 release candidate on the NU8 chain fixture's schedule
+#     (deploy/zebra/regtest-nu8.toml)
 #   - testnet runs weekly against a hosted testnet node
 #   - mainnet is workflow_dispatch-only until runner topology and trigger
 #     ownership are settled.
@@ -365,6 +368,8 @@ jobs:
       # loader runs, and the live NU8 ingest tests, while the node starts.
       - name: Start compiling Zinder and the NU8 tests
         run: |
+          # The inner shell expands its own variables.
+          # shellcheck disable=SC2016
           nohup bash -c '
             cargo nextest run --locked -p zinder -p zinder-ingest -p zinder-testkit \
               --profile=ci-live --no-run
@@ -401,6 +406,7 @@ jobs:
           exit "$(cat "$RUNNER_TEMP/nu8-build.status")"
 
       - name: Load the NU8 chain fixture
+        timeout-minutes: 5
         env:
           NU8_FIXTURE_TRANSACTIONS_BIN: target/debug/examples/print_nu8_fixture_transactions
         run: scripts/load-nu8-regtest-chain.sh "${ZINDER_NODE__JSON_RPC_ADDR}"
@@ -409,9 +415,11 @@ jobs:
         timeout-minutes: 30
         env:
           VERIFY_NU8_WORK_DIR: ${{ runner.temp }}/verify-nu8-regtest
+          VERIFY_NU8_POSTGRES_IMAGE: postgres:17.6-alpine@sha256:ef257d85f76e48da1c64832459b59fcaba1a4dac97bf5d7450c77753542eee94
         run: scripts/verify-nu8-regtest.sh
 
       - name: Run the live NU8 ingest tests
+        timeout-minutes: 15
         env:
           ZINDER_TEST_LIVE: "1"
           ZINDER_NETWORK: zcash-regtest

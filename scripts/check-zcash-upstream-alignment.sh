@@ -7,7 +7,8 @@ cd "$repository_root"
 # Each node runtime is pinned to one image, by digest, everywhere the live and
 # parity lanes or their reference docs name it. Zebra has two: the certified
 # runtime, and the release candidate that speaks the draft NU8 encoding this
-# build decodes, which only the NU8 Regtest lane and its configuration run.
+# build decodes. Only the NU8 Regtest job, its configuration, and the runbook
+# that describes both lanes name the release candidate.
 runtime_pin_files=(
   .github/workflows/live-tests.yml
   .github/workflows/parity-compat.yml
@@ -15,12 +16,21 @@ runtime_pin_files=(
   docs/runbooks/capturing-node-fixtures.md
   docs/runbooks/testing.md
 )
+certified_zebra_only_files=(
+  .github/workflows/parity-compat.yml
+  docs/reference/lightwalletd-compatibility.md
+  docs/runbooks/capturing-node-fixtures.md
+)
+both_zebra_files=(
+  .github/workflows/live-tests.yml
+  docs/runbooks/testing.md
+)
 zebra_image_pattern='(docker\.io/)?zfnd/zebra:[0-9A-Za-z._-]+(@sha256:[a-f0-9]{64})?'
 certified_zebra_image='docker.io/zfnd/zebra:7.3.0@sha256:c1c46dc115a080ac9c760da3d279038e5f108b58929c5c97c70c4a3a3ffc4d9e'
 nu8_zebra_image='docker.io/zfnd/zebra:8.0.0-rc.1@sha256:804e56dc0380867ddd740e43789a72013762e74b765e9cfe293045527c538a10'
 
-# Fails unless the images FILES name, matched by IMAGE_PATTERN, are exactly
-# EXPECTED, one image per line.
+# Fails unless the images FILES name together, matched by IMAGE_PATTERN, are
+# exactly EXPECTED, one image per line.
 require_runtime_pins() {
   local node_name="$1" image_pattern="$2" expected found
   expected="$(sort -u <<<"$3")"
@@ -32,19 +42,22 @@ require_runtime_pins() {
   fi
 }
 
-require_runtime_pins Zebra "$zebra_image_pattern" \
-  "$certified_zebra_image"$'\n'"$nu8_zebra_image" "${runtime_pin_files[@]}"
+# A file for the certified lanes may name no Zebra image, only the certified one.
+for file in "${certified_zebra_only_files[@]}"; do
+  if grep -qE "$zebra_image_pattern" "$file"; then
+    require_runtime_pins Zebra "$zebra_image_pattern" "$certified_zebra_image" "$file"
+  fi
+done
+for file in "${both_zebra_files[@]}"; do
+  require_runtime_pins Zebra "$zebra_image_pattern" \
+    "$certified_zebra_image"$'\n'"$nu8_zebra_image" "$file"
+done
+require_runtime_pins 'NU8 Regtest Zebra' "$zebra_image_pattern" "$nu8_zebra_image" \
+  deploy/zebra/regtest-nu8.toml
 require_runtime_pins Zakura \
   '(docker\.io/)?zakuracore/zakura:[0-9A-Za-z._-]+(@sha256:[a-f0-9]{64})?' \
   'docker.io/zakuracore/zakura:1.9.1@sha256:99e7b901dd61b0dc27fb2d418697a496f72a8a139d780540a738c3f4ce8553c6' \
   "${runtime_pin_files[@]}"
-require_runtime_pins 'NU8 Regtest Zebra' "$zebra_image_pattern" "$nu8_zebra_image" \
-  deploy/zebra/regtest-nu8.toml
-# The NU8 Regtest lane must run the pinned release candidate.
-if ! grep -qF "$nu8_zebra_image" .github/workflows/live-tests.yml; then
-  echo >&2 ".github/workflows/live-tests.yml must run the NU8 Regtest lane on $nu8_zebra_image"
-  exit 1
-fi
 
 workspace_tree="$(cargo tree --workspace --locked --prefix none)"
 zebra_tree="$(cargo tree -p zebra-chain --locked --prefix none)"

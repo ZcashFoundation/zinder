@@ -35,7 +35,7 @@ fixture="$repo_root/services/zinder-ingest/tests/fixtures/zakura-nu8-regtest-cha
 rpc_stdin() {
   local method="$1" response
   response="$(jq -c --arg method "$method" '{jsonrpc: "2.0", id: 1, method: $method, params: .}' \
-    | curl -sS -H 'content-type: application/json' --data-binary @- "$rpc_url")" || true
+    | curl -sS --max-time 120 -H 'content-type: application/json' --data-binary @- "$rpc_url")" || true
   if ! jq -e 'has("result") and .error == null' <<<"$response" >/dev/null 2>&1; then
     echo >&2 "node $method failed: ${response:-no response}"
     exit 1
@@ -50,7 +50,7 @@ rpc() {
 # Zebra answers RPC before it commits the genesis block, and getblockcount
 # fails until it does.
 for _ in $(seq 1 60); do
-  if curl -s -H 'content-type: application/json' \
+  if curl -s --max-time 5 -H 'content-type: application/json' \
     -d '{"jsonrpc":"2.0","id":1,"method":"getblockcount","params":[]}' "$rpc_url" \
     | jq -e '.result != null and .error == null' >/dev/null 2>&1; then
     break
@@ -58,7 +58,7 @@ for _ in $(seq 1 60); do
   sleep 2
 done
 tip="$(rpc getblockcount '[]')"
-if [[ "$tip" -ne 0 ]]; then
+if [[ "$tip" != 0 ]]; then
   echo >&2 "the node is at height $tip; start it with empty state"
   exit 1
 fi
@@ -77,8 +77,11 @@ fi
 nu8="$(jq -r '.activation_heights.NU8' "$fixture")"
 submitted=0
 while IFS= read -r block_hex; do
-  if [[ "$(rpc_stdin submitblock <<<"[\"$block_hex\"]")" != null ]]; then
-    echo >&2 "the node refused fixture block $((submitted + 1))"
+  # submitblock answers null on success and a reason, such as "rejected",
+  # when it refuses the block.
+  reply="$(rpc_stdin submitblock <<<"[\"$block_hex\"]")"
+  if [[ "$reply" != null ]]; then
+    echo >&2 "the node refused fixture block $((submitted + 1)): $reply"
     exit 1
   fi
   submitted=$((submitted + 1))
