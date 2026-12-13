@@ -3,7 +3,10 @@
 use anyhow::{Context, Result, ensure};
 use prost::Message;
 use zakura_pir_publisher::transparent::filter::BlockHash;
-use zinder_private_wallet_regtest::{MAX_TIP, START, dataset::Dataset};
+use zinder_private_wallet_regtest::{
+    MAX_TIP, START,
+    dataset::{Dataset, TESTNET_END, TESTNET_HASH},
+};
 use zinder_proto::compat::lightwalletd::{BlockId, BlockRange, ChainSpec, CompactBlock, PoolType};
 
 const RANGE: usize = 5_000;
@@ -66,6 +69,35 @@ impl Chain {
             blocks.push(frame(&mut wire)?);
         }
         Self::validate(Dataset::Regtest, tip, blocks)
+    }
+
+    pub fn testnet(mut wire: &[u8]) -> Result<Self> {
+        let dataset = Dataset::Testnet;
+        let mut blocks = Vec::new();
+        for _ in dataset.first()..=TESTNET_END {
+            blocks.push(CompactBlock::decode_length_delimited(&mut wire)?);
+        }
+        ensure!(wire.is_empty(), "unexpected blocks after Testnet anchor");
+        let tip = BlockId {
+            height: TESTNET_END,
+            hash: BlockHash::from_display_hex(TESTNET_HASH)?
+                .internal_bytes()
+                .to_vec(),
+        };
+        Self::validate(dataset, tip, blocks)
+    }
+
+    pub fn live(mut wire: &[u8]) -> Result<Self> {
+        let mut blocks = Vec::new();
+        while !wire.is_empty() {
+            blocks.push(CompactBlock::decode_length_delimited(&mut wire)?);
+        }
+        let last = blocks.last().context("missing live Testnet scan")?;
+        let tip = BlockId {
+            height: last.height,
+            hash: last.hash.clone(),
+        };
+        Self::validate(Dataset::LiveTestnet, tip, blocks)
     }
 
     fn validate(dataset: Dataset, tip: BlockId, blocks: Vec<CompactBlock>) -> Result<Self> {
@@ -147,6 +179,36 @@ mod tests {
                 ..Default::default()
             });
         assert!(Chain::validate(dataset, tip, blocks).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn testnet_wallet_checks_its_parent_and_rejects_transparent_data() -> Result<()> {
+        let dataset = Dataset::Testnet;
+        let (base, parent) = dataset.parent();
+        let tip = BlockId {
+            height: dataset.first(),
+            hash: vec![1; 32],
+        };
+        let mut block = CompactBlock {
+            height: tip.height,
+            hash: tip.hash.clone(),
+            prev_hash: BlockHash::from_display_hex(parent)?
+                .internal_bytes()
+                .to_vec(),
+            ..Default::default()
+        };
+        let chain = Chain::validate(dataset, tip.clone(), vec![block.clone()])?;
+        assert_eq!(chain.hash(base), parent);
+        assert_eq!(chain.tip(), tip.height);
+        block.prev_hash.reverse();
+        assert!(Chain::validate(dataset, tip.clone(), vec![block.clone()]).is_err());
+        block.prev_hash.reverse();
+        block.vtx.push(CompactTx {
+            vout: vec![Default::default()],
+            ..Default::default()
+        });
+        assert!(Chain::validate(dataset, tip, vec![block]).is_err());
         Ok(())
     }
 

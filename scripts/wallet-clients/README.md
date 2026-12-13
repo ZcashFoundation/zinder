@@ -14,6 +14,11 @@ To run the publisher by itself, see the [standalone publisher instructions](../.
 Add `--ohttp` to include compact sync through a local relay and gateway.
 PIR still uses the local publisher.
 
+Run the [fixed Testnet sample](../../docs/runbooks/testing.md#replay-a-fixed-public-testnet-range)
+or check two higher tips with `python3 scripts/wallet-clients/private-lookup/testnet.py --follow 2`.
+See the [live Testnet instructions](../../docs/runbooks/testing.md#follow-live-testnet-tips)
+for checkpoint behavior and coverage limits.
+
 For other engines, use the [Vizor build and replay](vizor.md), [Cake build and replay](cake-regtest.md), or [zcash-devtool build and replay](../../docs/runbooks/testing.md#gate-a-real-wallet-lifecycle).
 
 The [two-party payment campaign](zkool-payment.md) exercises Zkool in both address modes and Cake Wallet’s Zcash engine. Each signs payments against ordinary Zallet, receives a shielded payment, spends the new note, and reopens both ledgers.

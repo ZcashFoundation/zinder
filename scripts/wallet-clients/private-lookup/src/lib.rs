@@ -6,6 +6,11 @@ mod journal;
 mod publication;
 mod records;
 mod source;
+mod testnet;
+
+pub use testnet::capture::capture as capture_testnet;
+pub use testnet::follow::serve as follow_testnet;
+pub use testnet::scan::scan as scan_testnet;
 
 use anyhow::{Context, Result, ensure};
 use axum::{
@@ -252,6 +257,16 @@ pub async fn serve(
         outcome = follow => return outcome,
         outcome = shutdown() => outcome?,
     }
+    Ok(())
+}
+
+/// Serve the offline Testnet sample with the same history and display routes.
+pub async fn serve_testnet(path: PathBuf) -> Result<()> {
+    let publication = tokio::task::spawn_blocking(move || testnet::replay(&path)).await??;
+    let socket = TcpListener::bind(PIR_ADDRESS).await?;
+    println!("{}", serde_json::to_string(&publication.coverage)?);
+    let status = Arc::new(RwLock::new(Status::Ready(publication)));
+    axum::serve(socket, router(status)).await?;
     Ok(())
 }
 

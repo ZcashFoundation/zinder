@@ -10,7 +10,7 @@ use observer::Attempts;
 use serde_json::json;
 use std::time::Duration;
 use zakura_pir_client::transparent::engine::Anchor;
-use zinder_private_wallet_regtest::{Withhold, dataset::Dataset, serve_frozen};
+use zinder_private_wallet_regtest::{Withhold, dataset::Dataset, serve_frozen, serve_testnet};
 use zinder_proto::compat::lightwalletd::{ChainSpec, TxFilter};
 
 // Height-only readiness can still describe the displaced branch of a reorg.
@@ -50,17 +50,27 @@ async fn main() -> Result<()> {
     let action = std::env::args().nth(1).context("missing action")?;
     match action.as_str() {
         "wait" => wait_for_anchor(&attempts).await?,
-        "status" | "verify" => {
-            let verify = action == "verify";
-            tokio::task::spawn_blocking(move || status::inspect(Dataset::Regtest, verify)).await??
+        "status" | "verify" | "verify-testnet" | "verify-live" => {
+            let dataset = if action == "verify-live" {
+                Dataset::LiveTestnet
+            } else if action == "verify-testnet" {
+                Dataset::Testnet
+            } else {
+                Dataset::Regtest
+            };
+            tokio::task::spawn_blocking(move || status::inspect(dataset, action != "status"))
+                .await??
         }
+        "publish-testnet" => serve_testnet("/capture".into()).await?,
         "publish" => serve_frozen(Withhold::Nothing).await?,
         "omit-receive" => serve_frozen(Withhold::FirstReceipt).await?,
         "omit-spend-display" => serve_frozen(Withhold::TipSpendDisplay).await?,
-        "sync" | "sync-relayed" | "sync-frozen" => {
+        "sync" | "sync-relayed" | "sync-frozen" | "sync-testnet" | "sync-live" => {
             let frozen = action == "sync-frozen";
             let chain = match action.as_str() {
                 "sync-relayed" => Chain::relayed(&std::fs::read("/compact.grpc")?)?,
+                "sync-testnet" => Chain::testnet(&std::fs::read("/wallet.pb")?)?,
+                "sync-live" => Chain::live(&std::fs::read("/wallet.pb")?)?,
                 _ => Chain::read(&attempts).await?,
             };
             let height = chain.tip();

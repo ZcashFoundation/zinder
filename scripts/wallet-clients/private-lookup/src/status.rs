@@ -136,7 +136,7 @@ fn verify_manifests(
 }
 
 pub fn inspect(dataset: Dataset, verify: bool) -> Result<()> {
-    let client = crate::observer::http_client(Duration::from_secs(3))?;
+    let client = crate::observer::http_client(dataset, Duration::from_secs(3))?;
     let response = get(&client, "/readyz")?;
     let code = response.status().as_u16();
     let mut status: Value = serde_json::from_slice(&response.bytes()?)?;

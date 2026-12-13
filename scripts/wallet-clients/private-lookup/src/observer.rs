@@ -79,12 +79,17 @@ impl Interceptor for RpcAudit {
     }
 }
 
-pub fn http_client(timeout: Duration) -> Result<Client> {
-    Ok(Client::builder()
+pub fn http_client(dataset: Dataset, timeout: Duration) -> Result<Client> {
+    let builder = Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
-        .timeout(timeout)
-        .build()?)
+        .timeout(timeout);
+    let builder = if dataset == Dataset::LiveTestnet {
+        builder.unix_socket("/pir/lookup.sock")
+    } else {
+        builder
+    };
+    Ok(builder.build()?)
 }
 
 fn contains_marker(bytes: &[u8], marker: &[u8]) -> bool {
@@ -116,7 +121,7 @@ impl<'a> Exchange<'a> {
         frozen: bool,
     ) -> Result<Self> {
         ensure!(!markers.is_empty() && markers.iter().all(|m| m.len() >= 20));
-        let client = http_client(Duration::from_secs(30))?;
+        let client = http_client(dataset, Duration::from_secs(30))?;
         Ok(Self {
             client,
             attempts,

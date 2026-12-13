@@ -1968,6 +1968,64 @@ This checks local request routing with one operator. It does not establish
 public-network unlinkability, independent relay operation, retrieval of exact
 transaction bytes through PIR, or production performance.
 
+### Replay a fixed public Testnet range
+
+Run the first command to capture and replay the sample. The second runs
+the same checks from the verified cache. Neither spends funds.
+
+```bash
+python3 scripts/wallet-clients/private-lookup/testnet.py
+python3 scripts/wallet-clients/private-lookup/testnet.py --offline
+```
+
+The capture reads heights 1,834,507 through 1,844,506 from
+`testnet.lwd.zfnd.org:443` using system TLS roots. It checks 10,000 linked
+blocks, 307 mixed transactions, and 36 earlier transactions used to resolve
+inputs against pinned digests. The publisher and wallet run in separate
+containers. Only the publisher receives transparent block data. The wallet
+uses shielded compact blocks and a local PIR connection. The runner checks
+balances and transaction details for six scripts. A seventh spends an
+output created before the sample. The wallet must report that spend as
+unresolved and withhold the balance. The report is saved under `.tmp/`.
+
+The runner calls `prepare.py` before building. The first run needs access
+to the Testnet endpoint, Rust dependencies, and the pinned
+runtime image. `--offline` requires the verified capture, build dependencies,
+and image to be cached. This sample covers a fixed historical range. It does
+not prove complete Testnet recovery, Mainnet behavior, or retrieval of exact
+transaction bytes through PIR.
+
+### Follow live Testnet tips
+
+Run this command to check two higher Testnet tips after restarting the publisher.
+
+```bash
+python3 scripts/wallet-clients/private-lookup/testnet.py --follow 2
+```
+
+The host publisher and wallet scanner connect to
+`testnet.lwd.zfnd.org:443`. The wallet container has no network access and
+uses a local Unix socket for PIR. The publisher checkpoint remains in
+`.tmp/private-lookup-testnet-live/publisher.sqlite`. Only one run can use it
+at a time. Keep it to resume the same publication. A run without a checkpoint
+first tests a one-block gap, then catches up, checks an outage, and restarts
+from the checkpoint. Each run starts a fresh shielded wallet scan.
+
+After restart, `--follow 2` waits for two publications at higher heights.
+The wallet scan and publisher must agree on each block hash. Each requested
+new tip must arrive within 15 minutes. The report records publications,
+wallet scans, source reads, and outage results. Check
+`resumed_from_checkpoint` to see whether the run skipped the initial
+one-block gap. If a publication changes during a query, the runner records
+the interrupted attempt under `superseded` and retries against the new tip.
+
+This covers six fixed scripts and their known events from the pinned parent
+at height 4,723,999 through observed tips. Some mixed transactions with
+post-quantum outputs provide history but have no display summary. A
+reorganization across sealed history makes publication unavailable. The
+check does not establish complete Testnet wallet coverage, Mainnet behavior,
+exact transaction-byte retrieval, or production operation.
+
 ## Gate a real wallet lifecycle
 
 Start the disposable fixture for the wallet's activation schedule, then use the
