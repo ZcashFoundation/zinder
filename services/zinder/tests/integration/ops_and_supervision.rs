@@ -619,25 +619,7 @@ fn start_readers_only(
     preset: &str,
     ops_addr: SocketAddr,
 ) -> eyre::Result<std::process::Child> {
-    let sec_root = sandbox.join("secondary-root");
-    let unreachable_ctrl = allocate_free_port()?;
-    let unreachable_node = allocate_free_port()?;
-    let compat_addr = allocate_free_port()?;
-    let cfg_path = sandbox.join("readers-only.toml");
-    let canon_display = canonical_path.display();
-    let sec_display = sec_root.display();
-    std::fs::write(
-        &cfg_path,
-        format!(
-            "[network]\nname = \"zcash-regtest\"\n\n\
-             [ops]\nlisten_addr = \"{ops_addr}\"\n\n\
-             [node]\njson_rpc_addr = \"http://{unreachable_node}\"\n\n\
-             [storage]\npath = \"{canon_display}\"\nsecondary_path = \"{sec_display}\"\ninitial_catchup_timeout_ms = 200\n\n\
-             [ingest_control]\naddr = \"http://{unreachable_ctrl}\"\n\n\
-             [compat]\nlisten_addr = \"{compat_addr}\"\n"
-        ),
-    )?;
-
+    let cfg_path = write_readers_only_config(sandbox, canonical_path, ops_addr)?;
     let cfg_str = cfg_path.to_str().ok_or_else(|| eyre::eyre!("path"))?;
     let data_dir = sandbox
         .to_str()
@@ -659,4 +641,214 @@ fn start_readers_only(
     .spawn()?;
 
     Ok(child)
+}
+
+/// Writes a readers-only configuration whose node and ingest control are
+/// unreachable.
+fn write_readers_only_config(
+    sandbox: &Path,
+    canonical_path: &Path,
+    ops_addr: SocketAddr,
+) -> eyre::Result<std::path::PathBuf> {
+    let sec_root = sandbox.join("secondary-root");
+    let unreachable_ctrl = allocate_free_port()?;
+    let unreachable_node = allocate_free_port()?;
+    let compat_addr = allocate_free_port()?;
+    let cfg_path = sandbox.join("readers-only.toml");
+    let canon_display = canonical_path.display();
+    let sec_display = sec_root.display();
+    std::fs::write(
+        &cfg_path,
+        format!(
+            "[network]\nname = \"zcash-regtest\"\n\n\
+             [ops]\nlisten_addr = \"{ops_addr}\"\n\n\
+             [node]\njson_rpc_addr = \"http://{unreachable_node}\"\n\n\
+             [storage]\npath = \"{canon_display}\"\nsecondary_path = \"{sec_display}\"\ninitial_catchup_timeout_ms = 200\n\n\
+             [ingest_control]\naddr = \"http://{unreachable_ctrl}\"\n\n\
+             [compat]\nlisten_addr = \"{compat_addr}\"\n"
+        ),
+    )?;
+    Ok(cfg_path)
+}
+
+/// The process ID of the `role` process the supervisor at `supervisor` runs.
+#[cfg(target_os = "linux")]
+fn supervised_role_pid(supervisor: u32, role: &str) -> eyre::Result<Option<i32>> {
+    for proc_entry in std::fs::read_dir("/proc")? {
+        let path = proc_entry?.path();
+        let Some(pid) = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .and_then(|name| name.parse::<i32>().ok())
+        else {
+            continue;
+        };
+        let (Ok(cmdline), Ok(stat)) = (
+            std::fs::read(path.join("cmdline")),
+            std::fs::read_to_string(path.join("stat")),
+        ) else {
+            continue;
+        };
+        // The parent PID is the second field after the parenthesized name.
+        let parent = stat
+            .rsplit_once(')')
+            .and_then(|(_, rest)| rest.split_whitespace().nth(1))
+            .and_then(|field| field.parse::<u32>().ok());
+        let args: Vec<&[u8]> = cmdline.split(|byte| *byte == 0).collect();
+        if parent == Some(supervisor)
+            && args
+                .windows(2)
+                .any(|pair| pair[0] == b"run" && pair[1] == role.as_bytes())
+        {
+            return Ok(Some(pid));
+        }
+    }
+    Ok(None)
+}
+
+#[cfg(target_os = "linux")]
+async fn readyz_explorer(ops_addr: SocketAddr) -> Option<serde_json::Value> {
+    let (_, body) = http_get(ops_addr, "/readyz").await.ok()?;
+    let readiness: serde_json::Value = serde_json::from_str(&body).ok()?;
+    readiness["roles"]
+        .as_array()?
+        .iter()
+        .find(|entry| entry["role"] == ServiceRole::Explorer.label())
+        .cloned()
+}
+
+/// Starts `zinder serve --readers-only --preset explorer` over `canonical`,
+/// with a READY wallet store built from it and ingest control at
+/// `control_addr`.
+#[cfg(target_os = "linux")]
+fn start_explorer_readers(
+    sandbox: &Path,
+    canonical: &CanonicalWriterFixture,
+    control_addr: SocketAddr,
+    ops_addr: SocketAddr,
+    explorer_addr: SocketAddr,
+) -> eyre::Result<std::process::Child> {
+    let primary = canonical.canonical_primary()?;
+    let reorg_window = primary.reorg_policy().reorg_window_blocks();
+    drop(build_wallet_from_canonical(
+        primary,
+        sandbox.join("wallet"),
+        RocksDbWalletBuildOptions {
+            supported_reorg_depth: reorg_window,
+            ..RocksDbWalletBuildOptions::for_local_tests()
+        },
+    )?);
+    let config = write_readers_only_config(sandbox, canonical.canonical_primary_path(), ops_addr)?;
+    let child = clean_zinder_command(&[
+        "serve",
+        "--preset",
+        "explorer",
+        "--readers-only",
+        "--data-dir",
+        sandbox
+            .to_str()
+            .ok_or_else(|| eyre::eyre!("data dir path"))?,
+        "--config",
+        config.to_str().ok_or_else(|| eyre::eyre!("config path"))?,
+    ])
+    .env(
+        "ZINDER_INGEST_CONTROL__ADDR",
+        format!("http://{control_addr}"),
+    )
+    .env(
+        "ZINDER_QUERY__REORG_WINDOW_BLOCKS",
+        reorg_window.to_string(),
+    )
+    .env(
+        "ZINDER_COMPAT__REORG_WINDOW_BLOCKS",
+        reorg_window.to_string(),
+    )
+    .env(
+        "ZINDER_QUERY__LISTEN_ADDR",
+        allocate_free_port()?.to_string(),
+    )
+    .env("ZINDER_EXPLORER__LISTEN_ADDR", explorer_addr.to_string())
+    .env(
+        "ZINDER_CIPHERSCAN__LISTEN_ADDR",
+        allocate_free_port()?.to_string(),
+    )
+    .stdout(Stdio::null())
+    .stderr(Stdio::piped())
+    .spawn()?;
+    Ok(child)
+}
+
+/// A real Explorer that the supervisor runs beside `zinder-query` comes back
+/// after it is killed: its listener closes, the supervisor restarts it, and
+/// it serves again from its reopened store.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_killed_explorer_serves_again_after_the_supervisor_restarts_it() -> eyre::Result<()> {
+    let sandbox = TempDir::new()?;
+    let canonical = publish_canonical_fixture()?;
+    let primary = canonical.canonical_primary()?;
+    let (control_addr, control) =
+        super::browser_transport::spawn_control(primary, sandbox.path()).await?;
+    let ops_addr = allocate_free_port()?;
+    let explorer_addr = allocate_free_port()?;
+    let mut child = start_explorer_readers(
+        sandbox.path(),
+        &canonical,
+        control_addr,
+        ops_addr,
+        explorer_addr,
+    )?;
+    let outcome = async {
+        poll_until(&mut child, "the Explorer to serve", || async {
+            explorer_server_info(explorer_addr).await.is_some()
+        })
+        .await?;
+        let explorer = supervised_role_pid(child.id(), ServiceRole::Explorer.label())?
+            .ok_or_else(|| eyre::eyre!("the supervisor runs no Explorer process"))?;
+        rustix::process::kill_process(
+            rustix::process::Pid::from_raw(explorer)
+                .ok_or_else(|| eyre::eyre!("invalid Explorer PID"))?,
+            rustix::process::Signal::KILL,
+        )?;
+
+        // The first restart waits a second, so the closed listener is seen.
+        poll_until(
+            &mut child,
+            "the killed Explorer's listener to close",
+            || async { explorer_server_info(explorer_addr).await.is_none() },
+        )
+        .await?;
+
+        poll_until(&mut child, "the Explorer's restart", || async {
+            readyz_explorer(ops_addr)
+                .await
+                .is_some_and(|entry| entry["restarts"] == 1)
+        })
+        .await?;
+        poll_until(&mut child, "the restarted Explorer to serve", || async {
+            explorer_server_info(explorer_addr).await.is_some()
+        })
+        .await?;
+        let restarted = supervised_role_pid(child.id(), ServiceRole::Explorer.label())?;
+        eyre::ensure!(
+            restarted.is_some_and(|pid| pid != explorer),
+            "the Explorer answers from {restarted:?}, not a new process"
+        );
+        let entry = readyz_explorer(ops_addr)
+            .await
+            .ok_or_else(|| eyre::eyre!("/readyz lists no Explorer"))?;
+        eyre::ensure!(
+            entry["last_exit"]
+                .as_str()
+                .is_some_and(|exit| exit.contains("signal: 9")),
+            "unexpected last exit: {entry}"
+        );
+        stop_supervisor(&mut child).await
+    }
+    .await;
+    if outcome.is_err() {
+        let _ = child.kill();
+    }
+    control.abort();
+    outcome
 }
