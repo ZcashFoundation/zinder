@@ -5,7 +5,7 @@ use zinder_core::{
     CommitmentTreeAccumulator, CommitmentTreeCheckpoint, CommitmentTreeFrontiers, CompactBlock,
     CompactChainMetadata, CompactShieldedAction, CompactTransaction, CompactTransactionData,
     SerializedBytesDigest, UnixTimestampMillis, encode_canonical_block_replay,
-    wire::{decode_rpc_block_hash_hex, encode_rpc_block_hash_bytes},
+    wire::{decode_rpc_block_hash_hex, encode_internal_block_hash, encode_rpc_block_hash_bytes},
 };
 use zinder_postgres::{
     PostgresCanonicalBuilder, PostgresPoolConfig, PostgresReaderConfig, PostgresWriterConfig,
@@ -120,6 +120,82 @@ async fn postgres_tree_state_hash_lookup_distinguishes_reorg_from_damage() -> Re
         .err()
         .ok_or_else(|| eyre!("served tree state through a stale pin"))?;
     assert_reorg_status(&status)
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database"]
+async fn postgres_get_block_by_hash_reports_a_missing_compact_block() -> Result<()> {
+    let url = std::env::var("ZINDER_TEST_POSTGRES_DATABASE_URL")?;
+    let schema = format!("zpg_get_block_hash_{}", std::process::id());
+    let (client, connection) = tokio_postgres::connect(&url, NoTls).await?;
+    let driver = tokio::spawn(connection);
+    let segments = tempfile::tempdir()?;
+    let blobs: Arc<dyn SegmentBlobStore> = Arc::new(FsSegmentBlobStore::open(segments.path())?);
+    let pool = PostgresPoolConfig::new(url.into(), &schema);
+    let schedule = one_upgrade_per_height()?;
+    let config = PostgresWriterConfig::new(pool.clone(), Arc::clone(&blobs), "get-block-hash");
+    let chain = build_sparse_store(config, &schedule).await?;
+    let adapter = open_adapter(pool, blobs, schedule.network()).await?;
+    let deleted = client
+        .execute(
+            &format!("DELETE FROM {schema}.live_tail_block WHERE height = {TARGET_HEIGHT}"),
+            &[],
+        )
+        .await?;
+    assert_eq!(deleted, 1);
+    let outcome = assert_get_block_by_hash_outcomes(&chain, &adapter).await;
+    client
+        .batch_execute(&format!("DROP SCHEMA {schema} CASCADE"))
+        .await?;
+    driver.abort();
+    outcome
+}
+
+async fn assert_get_block_by_hash_outcomes(
+    chain: &ChainFixture,
+    adapter: &LightwalletdGrpcAdapter<NodeBackedLightWallet>,
+) -> Result<()> {
+    let damaged = chain
+        .block_at(BlockHeight::new(TARGET_HEIGHT))
+        .ok_or_else(|| eyre!("missing fixture block"))?
+        .hash;
+    let healthy = chain
+        .tip_hash()
+        .ok_or_else(|| eyre!("missing fixture tip"))?;
+    let request = |hash: BlockHash| {
+        Request::new(lightwalletd::BlockId {
+            height: 0,
+            hash: encode_internal_block_hash(hash).to_vec(),
+        })
+    };
+    adapter.get_block(request(healthy)).await?;
+    adapter.get_block_nullifiers(request(healthy)).await?;
+    for (block_hash, expected_reason) in [
+        (damaged, "ARTIFACT_UNAVAILABLE"),
+        (BlockHash::from_bytes([0x99; 32]), "BLOCK_NOT_IN_BEST_CHAIN"),
+    ] {
+        for (method, outcome) in [
+            ("GetBlock", adapter.get_block(request(block_hash)).await),
+            (
+                "GetBlockNullifiers",
+                adapter.get_block_nullifiers(request(block_hash)).await,
+            ),
+        ] {
+            let status = outcome
+                .err()
+                .ok_or_else(|| eyre!("{method} served a block for {expected_reason}"))?;
+            assert_eq!(status.code(), Code::NotFound, "{method}: {status}");
+            assert_eq!(
+                status
+                    .get_error_details()
+                    .error_info()
+                    .map(|detail| detail.reason.as_str()),
+                Some(expected_reason),
+                "{method}: {status}"
+            );
+        }
+    }
+    Ok(())
 }
 
 fn tree_state_request_by_hash(hash: BlockHash) -> Request<lightwalletd::BlockId> {
@@ -425,7 +501,7 @@ fn assert_storage_unavailable(
 async fn build_sparse_store(
     config: PostgresWriterConfig,
     schedule: &zinder_core::NetworkUpgradeActivations,
-) -> Result<()> {
+) -> Result<ChainFixture> {
     let network = schedule.network();
     let chain = ChainFixture::new(network).extend_blocks(TIP_HEIGHT);
     let blocks = sparse_blocks(&chain, schedule)?;
@@ -452,7 +528,7 @@ async fn build_sparse_store(
     builder
         .finish_baseline(settled_tip, UnixTimestampMillis::new(1), schedule)
         .await?;
-    Ok(())
+    Ok(chain)
 }
 
 fn sparse_blocks(
