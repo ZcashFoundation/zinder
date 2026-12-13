@@ -8,6 +8,7 @@ use axum::{
     response::{IntoResponse as _, Response},
     routing::get,
 };
+use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::{
@@ -44,7 +45,9 @@ pub struct OpsServer {
     /// dashboards and `curl` probes can branch without a gRPC round trip.
     /// The snapshot is fixed at startup: late-binding capabilities
     /// (those gated on a runtime upstream probe) appear here only when the
-    /// binary computed them before calling `spawn_ops_endpoint*`. Each
+    /// binary computed them before calling `spawn_ops_endpoint*`. A role
+    /// that binds its endpoint before it can derive them publishes them
+    /// later through [`OpsEndpointHandle::advertise_capabilities`]. Each
     /// capability string must come from
     /// `zinder_proto::capabilities`.
     pub advertised_capabilities: Arc<[&'static str]>,
@@ -95,7 +98,11 @@ pub struct OpsEndpointHandle {
     local_addr: Result<SocketAddr, std::io::ErrorKind>,
     cancel: CancellationToken,
     join: Option<JoinHandle<Result<(), OpsServerError>>>,
+    capabilities: HealthzCapabilities,
 }
+
+/// The capability list `/healthz` reports.
+type HealthzCapabilities = Arc<RwLock<Arc<[&'static str]>>>;
 
 impl OpsEndpointHandle {
     /// Returns the bound address, including the port assigned when binding to port zero.
@@ -127,6 +134,12 @@ impl OpsEndpointHandle {
         self.wait().await
     }
 
+    /// Replaces the capabilities `/healthz` reports, for a role that binds
+    /// its endpoint before it can derive them.
+    pub fn advertise_capabilities(&self, capabilities: Arc<[&'static str]>) {
+        *self.capabilities.write() = capabilities;
+    }
+
     /// A handle that tells whether the operational server's task has ended,
     /// or `None` once [`Self::wait`] has observed it end.
     pub(crate) fn server_task(&self) -> Option<AbortHandle> {
@@ -136,7 +149,7 @@ impl OpsEndpointHandle {
     /// A handle for `join`, a task that stands in for the operational server
     /// and stops once `cancel` is cancelled.
     #[cfg(test)]
-    pub(crate) const fn for_task(
+    pub(crate) fn for_task(
         cancel: CancellationToken,
         join: JoinHandle<Result<(), OpsServerError>>,
     ) -> Self {
@@ -144,6 +157,7 @@ impl OpsEndpointHandle {
             local_addr: Err(std::io::ErrorKind::NotConnected),
             cancel,
             join: Some(join),
+            capabilities: HealthzCapabilities::default(),
         }
     }
 }
@@ -209,14 +223,25 @@ pub async fn spawn_ops_endpoint(
     let metrics = install_metrics_recorder(&server)?;
     let cancel = CancellationToken::new();
     let cancel_for_task = cancel.clone();
+    let capabilities =
+        HealthzCapabilities::new(RwLock::new(Arc::clone(&server.advertised_capabilities)));
+    let served_capabilities = Arc::clone(&capabilities);
     let join = tokio::spawn(async move {
-        serve_ops_endpoint_on_listener(listener, server, readiness, cancel_for_task, metrics).await
+        serve_ops_endpoint_on_listener(
+            listener,
+            (server, served_capabilities),
+            readiness,
+            cancel_for_task,
+            metrics,
+        )
+        .await
     });
 
     Ok(OpsEndpointHandle {
         local_addr,
         cancel,
         join: Some(join),
+        capabilities,
     })
 }
 
@@ -232,7 +257,10 @@ pub async fn serve_ops_endpoint(
 ) -> Result<(), OpsServerError> {
     let listener = bind_ops_listener(listen_addr).await?;
     let metrics = install_metrics_recorder(&server)?;
-    serve_ops_endpoint_on_listener(listener, server, readiness, cancel, metrics).await
+    let capabilities =
+        HealthzCapabilities::new(RwLock::new(Arc::clone(&server.advertised_capabilities)));
+    serve_ops_endpoint_on_listener(listener, (server, capabilities), readiness, cancel, metrics)
+        .await
 }
 
 async fn bind_ops_listener(listen_addr: SocketAddr) -> Result<TcpListener, OpsServerError> {
@@ -246,7 +274,7 @@ async fn bind_ops_listener(listen_addr: SocketAddr) -> Result<TcpListener, OpsSe
 
 async fn serve_ops_endpoint_on_listener(
     listener: TcpListener,
-    server: OpsServer,
+    (server, capabilities): (OpsServer, HealthzCapabilities),
     readiness: Readiness,
     cancel: CancellationToken,
     metrics: MetricsHandle,
@@ -255,7 +283,7 @@ async fn serve_ops_endpoint_on_listener(
         |error| format!("unknown ({error})"),
         |listen_addr| listen_addr.to_string(),
     );
-    let app = build_router(&server, readiness, metrics);
+    let app = build_router(&server, capabilities, readiness, metrics);
 
     tracing::info!(
         target: "zinder::runtime",
@@ -280,7 +308,12 @@ async fn serve_ops_endpoint_on_listener(
     serve_result.map_err(|source| OpsServerError::Transport { source })
 }
 
-fn build_router(server: &OpsServer, readiness: Readiness, metrics: MetricsHandle) -> Router {
+fn build_router(
+    server: &OpsServer,
+    capabilities: HealthzCapabilities,
+    readiness: Readiness,
+    metrics: MetricsHandle,
+) -> Router {
     let metrics_state = MetricsState {
         service_name: server.service_name,
         service_version: server.service_version,
@@ -296,18 +329,21 @@ fn build_router(server: &OpsServer, readiness: Readiness, metrics: MetricsHandle
         version: server.service_version,
         git_commit: BUILD_GIT_COMMIT,
         network: server.network_name,
-        capabilities: server
-            .advertised_capabilities
-            .iter()
-            .map(|capability| (*capability).to_owned())
-            .collect(),
+        capabilities: Vec::new(),
     };
 
     Router::new()
         .route(
             "/healthz",
             get(move || {
-                let body = healthz_body.clone();
+                let body = HealthzBody {
+                    capabilities: capabilities
+                        .read()
+                        .iter()
+                        .map(|capability| (*capability).to_owned())
+                        .collect(),
+                    ..healthz_body.clone()
+                };
                 async move { (StatusCode::OK, Json(body)) }
             }),
         )

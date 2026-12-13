@@ -18,7 +18,10 @@ use std::{
 use eyre::eyre;
 use tempfile::TempDir;
 use tokio::runtime::{Handle, RuntimeFlavor};
-use zinder_core::{BlockHeight, BlockHeightRange, BlockId, NetworkUpgradeActivations};
+use zinder_core::{
+    BlockHeight, BlockHeightRange, BlockId, NetworkUpgradeActivations,
+    wire::encode_zinder_native_chain_name,
+};
 use zinder_postgres::{
     LiveAppendCommit, PostgresCanonicalBuilder, PostgresCanonicalSnapshot, PostgresCanonicalWriter,
     PostgresPoolConfig, PostgresReaderConfig, PostgresSpentOutputSource, PostgresSslMode,
@@ -50,7 +53,7 @@ pub(crate) struct PostgresReaderHarness {
     writer: PostgresCanonicalWriter,
     activations: NetworkUpgradeActivations,
     blob_store: Arc<dyn SegmentBlobStore>,
-    _segments: TempDir,
+    segments: TempDir,
     // Declared last, so the writer's connections close before the schema is
     // dropped.
     schema: TestSchema,
@@ -95,7 +98,7 @@ impl ReaderHarness for PostgresReaderHarness {
             writer,
             activations: activations.clone(),
             blob_store,
-            _segments: segments,
+            segments,
             schema,
         })
     }
@@ -209,6 +212,52 @@ impl PostgresReaderHarness {
     }
 }
 
+impl PostgresReaderHarness {
+    /// Runs `statement` against the store, with `{schema}` naming its schema,
+    /// and returns the number of rows it changed.
+    fn execute(&self, statement: &str) -> eyre::Result<u64> {
+        block_on(self.schema.execute(statement))
+    }
+
+    /// The environment of a light-wallet query that reads this store.
+    fn query_environment(&self) -> eyre::Result<Vec<(String, String)>> {
+        let segments = self
+            .segments
+            .path()
+            .to_str()
+            .ok_or_else(|| eyre!("the segment directory path is not UTF-8"))?;
+        Ok([
+            (
+                "ZINDER_NETWORK__NAME",
+                encode_zinder_native_chain_name(self.activations.network()),
+            ),
+            ("ZINDER_DEPLOYMENT__PROFILE", "light-wallet"),
+            ("ZINDER_STORAGE__ENGINE", "postgres"),
+            (
+                "ZINDER_STORAGE__POSTGRES__READ_URL",
+                &self.schema.database_url,
+            ),
+            ("ZINDER_STORAGE__POSTGRES__SCHEMA", &self.schema.name),
+            ("ZINDER_STORAGE__POSTGRES__SSL_MODE", "disable"),
+            ("ZINDER_STORAGE__SEGMENT_STORE__BACKEND", "fs"),
+            ("ZINDER_STORAGE__SEGMENT_STORE__PATH", segments),
+        ]
+        .into_iter()
+        .map(|(key, setting)| (key.to_owned(), setting.to_owned()))
+        .collect())
+    }
+
+    /// Admits `activations` as the store's network upgrade schedule.
+    fn admit_network_upgrade_schedule(
+        &mut self,
+        activations: &NetworkUpgradeActivations,
+    ) -> eyre::Result<()> {
+        block_on(self.writer.admit_network_upgrade_schedule(activations))?;
+        self.activations = activations.clone();
+        Ok(())
+    }
+}
+
 /// One harness's schema, dropped with it.
 struct TestSchema {
     database_url: String,
@@ -291,6 +340,18 @@ impl TestSchema {
         driver.abort();
         Ok(executed?)
     }
+
+    async fn execute(&self, statement: &str) -> eyre::Result<u64> {
+        let (client, connection) =
+            tokio_postgres::connect(&self.database_url, tokio_postgres::NoTls).await?;
+        let driver = tokio::spawn(connection);
+        let changed = client
+            .execute(&statement.replace("{schema}", &self.name), &[])
+            .await;
+        drop(client);
+        driver.abort();
+        Ok(changed?)
+    }
 }
 
 impl Drop for TestSchema {
@@ -310,6 +371,10 @@ impl Drop for TestSchema {
 fn block_on<F: Future>(future: F) -> F::Output {
     tokio::task::block_in_place(|| Handle::current().block_on(future))
 }
+
+mod live_pages;
+mod served_runtime;
+mod store_damage;
 
 mod chain_event_cases {
     super::chain_event_conformance!(

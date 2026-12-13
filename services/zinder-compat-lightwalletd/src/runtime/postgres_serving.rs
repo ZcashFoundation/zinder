@@ -4,7 +4,7 @@ use std::{future::Future, pin::Pin, sync::Arc, time::Duration};
 
 use tokio::{net::TcpListener, sync::watch, task::JoinHandle, time::Instant};
 use tokio_util::sync::{CancellationToken, DropGuard};
-use zinder_core::{ChainEpoch, wire::encode_zinder_native_chain_name};
+use zinder_core::wire::encode_zinder_native_chain_name;
 use zinder_postgres::{
     PostgresCanonicalReader as PgCanonicalReader, PostgresCanonicalSnapshot,
     PostgresWriterFenceStatus,
@@ -68,7 +68,7 @@ pub(super) async fn run_postgres_canonical(
     };
     let last_active_lease_at = initial_fence.lease_active.then(Instant::now);
     let initial_epoch = initial_snapshot.chain_epoch();
-    let pg_reader_view = Arc::new(PostgresCanonicalReader::new(initial_snapshot));
+    let pg_reader_view = Arc::new(PostgresCanonicalReader::new(initial_snapshot.clone()));
     let slot = CanonicalReaderSlot::new(ServedCanonicalReader::Postgres(pg_reader_view));
     serving_readiness
         .runtime()
@@ -91,7 +91,7 @@ pub(super) async fn run_postgres_canonical(
     let (server, tasks, _stop_forwarded_read_warnings) = build_server_and_tasks(
         &config,
         (&runtime, &readiness, &serving_readiness, incoming),
-        (slot, pg_reader, initial_epoch, last_active_lease_at),
+        (slot, pg_reader, initial_snapshot, last_active_lease_at),
         (source, poll_interval, tip_tx, tip_rx),
         (node_tip_witness, ops_handle, cancel),
     )?;
@@ -128,10 +128,10 @@ fn build_server_and_tasks(
         &LightWalletServingReadiness,
         TcpListener,
     ),
-    (slot, pg_reader, served_epoch, last_active_lease_at): (
+    (slot, pg_reader, served_snapshot, last_active_lease_at): (
         CanonicalReaderSlot,
         PgCanonicalReader,
-        ChainEpoch,
+        PostgresCanonicalSnapshot,
         Option<Instant>,
     ),
     (source, poll_interval, tip_tx, tip_rx): (
@@ -153,7 +153,7 @@ fn build_server_and_tasks(
         pg_reader,
         serving_readiness.dependencies(),
         PostgresCanonicalRefresh {
-            served_epoch,
+            served: served_snapshot,
             last_active_lease_at,
             catchup_interval: config.storage.secondary_catchup_interval,
             staleness_ceiling: config.storage.serving_pair_staleness_ceiling,
@@ -287,7 +287,13 @@ fn publish_to_slot(
         let epoch_id = snapshot.chain_epoch().id.value();
         let reader = Arc::new(PostgresCanonicalReader::new(snapshot));
         let _retired = slot.publish(ServedCanonicalReader::Postgres(reader));
-        tip_tx.send_replace(epoch_id);
+        // A snapshot republished for a changed setting keeps the tip, so
+        // tip watchers wake only for a new epoch.
+        tip_tx.send_if_modified(|served_epoch_id| {
+            let advanced = *served_epoch_id != epoch_id;
+            *served_epoch_id = epoch_id;
+            advanced
+        });
         Ok(())
     }
 }
@@ -341,7 +347,9 @@ fn log_postgres_compat_started(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use zinder_core::{BlockHash, BlockHeight, BlockId, ChainTipMetadata, UnixTimestampMillis};
+    use zinder_core::{
+        BlockHash, BlockHeight, BlockId, ChainEpoch, ChainTipMetadata, UnixTimestampMillis,
+    };
     use zinder_postgres::{PostgresReaderConfig, PostgresStoreError};
     use zinder_runtime::ReadinessCause;
     use zinder_store::{CanonicalEventFence, RawBlobRetention};
@@ -403,7 +411,7 @@ mod tests {
             reader,
             LightWalletServingReadiness::with_node_observed(Readiness::default()).dependencies(),
             PostgresCanonicalRefresh {
-                served_epoch: epoch,
+                served: opening.clone(),
                 last_active_lease_at: fence.lease_active.then(Instant::now),
                 catchup_interval: Duration::from_millis(5),
                 staleness_ceiling: Duration::from_secs(30),

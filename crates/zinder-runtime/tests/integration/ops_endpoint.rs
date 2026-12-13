@@ -474,6 +474,38 @@ async fn an_upgrade_hold_stays_reported_while_an_unconfirmed_tip_refuses_traffic
     Ok(())
 }
 
+/// A role that binds its endpoint before it can derive its capabilities
+/// reports none on `/healthz` until it advertises them.
+#[tokio::test]
+async fn healthz_reports_capabilities_advertised_after_the_endpoint_starts() -> Result<()> {
+    let handle = spawn_ops_endpoint(
+        "127.0.0.1:0".parse()?,
+        OpsServer {
+            service_name: "zinder-test",
+            service_version: "0.0.0",
+            network_name: "zcash-regtest",
+            advertised_capabilities: Arc::from([]),
+        },
+        Readiness::default(),
+    )
+    .await?;
+    let listen_addr = handle.local_addr()?;
+    let (_, before) = get_json(listen_addr, "/healthz").await?;
+    assert_eq!(before["capabilities"], serde_json::json!([]));
+
+    handle.advertise_capabilities(Arc::from([
+        zinder_proto::capabilities::CHAIN_READ_VISIBLE_TIP_BLOCK_V1,
+    ]));
+    let (status, after) = get_json(listen_addr, "/healthz").await?;
+    assert_eq!(status, 200);
+    assert_eq!(
+        after["capabilities"],
+        serde_json::json!([zinder_proto::capabilities::CHAIN_READ_VISIBLE_TIP_BLOCK_V1])
+    );
+    handle.shutdown().await?;
+    Ok(())
+}
+
 #[tokio::test]
 async fn spawn_ops_endpoint_fails_before_returning_when_port_is_occupied() -> Result<()> {
     let occupied_listener = TcpListener::bind("127.0.0.1:0").await?;

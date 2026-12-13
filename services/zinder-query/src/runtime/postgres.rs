@@ -8,15 +8,14 @@ use std::sync::Arc;
 
 use tokio::{net::TcpListener, time::Instant};
 use tokio_util::sync::CancellationToken;
-use zinder_core::ChainEpoch;
 use zinder_core::wire::encode_zinder_native_chain_name;
 use zinder_postgres::{
     PostgresCanonicalReader as PgCanonicalReader, PostgresCanonicalSnapshot,
     PostgresWriterFenceStatus,
 };
 use zinder_runtime::{
-    ConfigError, Readiness, StartupPhase, SupervisedRuntime, SupervisedTasks,
-    spawn_ops_endpoint_for,
+    ConfigError, OpsEndpointHandle, OpsServerError, Readiness, RuntimeSupervisionError,
+    StartupPhase, SupervisedRuntime, SupervisedTasks, spawn_ops_endpoint_for,
 };
 
 use super::{
@@ -41,13 +40,16 @@ pub(super) async fn serve_postgres_chain_index(
     let serving_readiness = WalletServingReadiness::new(readiness.clone());
     let node_broadcast =
         build_node_broadcast(query_config.node.as_ref(), &query_config.node_fallbacks)?;
-    let Some(OpenedChainIndexPair {
-        pg_reader,
-        fence,
-        served_epoch,
-        pair_slot,
-        pair_updater,
-    }) = open_chain_index_pair(&query_config, &serving_readiness, &runtime).await?
+    let Some((
+        ops_handle,
+        OpenedChainIndexPair {
+            pg_reader,
+            fence,
+            served,
+            pair_slot,
+            pair_updater,
+        },
+    )) = open_behind_operations(&query_config, (&readiness, &serving_readiness), &runtime).await?
     else {
         return Ok(());
     };
@@ -57,25 +59,21 @@ pub(super) async fn serve_postgres_chain_index(
         .with_tree_state_replay_wait(query_config.tree_state_replay_wait)
         .with_tree_state_replay_waiters_per_slot(query_config.tree_state_replay_waiters_per_slot);
     let start_api_phase = StartupPhase::StartApi.start();
-    let ops_handle = spawn_ops_endpoint_for(
-        SERVICE.name,
-        query_config.ops_listen_addr,
-        env!("CARGO_PKG_VERSION"),
-        encode_zinder_native_chain_name(query_config.network),
-        readiness.clone(),
-        query.native_endpoint_capabilities().shared_identifiers(),
-    )
-    .await?;
+    if let Some(ops_handle) = &ops_handle {
+        ops_handle
+            .advertise_capabilities(query.native_endpoint_capabilities().shared_identifiers());
+    }
     let cancel = runtime.stopping();
     let node_readiness_handle = query.spawn_node_readiness_probe(
         serving_readiness.clone(),
         node_poll_interval(&query_config),
         cancel.clone(),
     );
+    let visible_height = served.chain_epoch().visible_tip_height.value();
     let refresh_handle = spawn_postgres_canonical_refresh(
         pg_reader,
         serving_readiness.clone(),
-        chain_refresh(&query_config, served_epoch, &fence, cancel.clone()),
+        chain_refresh(&query_config, served, &fence, cancel.clone()),
         publish_to_slot(pair_updater),
     );
     let grpc_adapter = NativeIndexGrpcAdapter::new(query, endpoint_metadata(&query_config))
@@ -96,7 +94,7 @@ pub(super) async fn serve_postgres_chain_index(
         storage_engine = "postgres",
         network = encode_zinder_native_chain_name(query_config.network),
         listen_addr = %query_config.listen_addr,
-        visible_height = served_epoch.visible_tip_height.value(),
+        visible_height,
         "native ChainIndex gRPC server started against PostgreSQL + segment store"
     );
     start_api_phase.complete();
@@ -114,16 +112,52 @@ pub(super) async fn serve_postgres_chain_index(
     Ok(())
 }
 
+/// Binds the operational endpoint, then opens the store.
+///
+/// The writer can take hours to construct the store, so `/healthz` answers
+/// and `/readyz` reports the startup state while the reader waits. The
+/// endpoint advertises no capabilities until the first snapshot is served.
+async fn open_behind_operations(
+    query_config: &QueryConfig,
+    (readiness, serving_readiness): (&Readiness, &WalletServingReadiness),
+    runtime: &SupervisedRuntime,
+) -> Result<Option<(Option<OpsEndpointHandle>, OpenedChainIndexPair)>, QueryConfigError> {
+    let mut ops_handle = spawn_ops_endpoint_for(
+        SERVICE.name,
+        query_config.ops_listen_addr,
+        env!("CARGO_PKG_VERSION"),
+        encode_zinder_native_chain_name(query_config.network),
+        readiness.clone(),
+        Arc::from([]),
+    )
+    .await?;
+    let opened = tokio::select! {
+        opened = open_chain_index_pair(query_config, serving_readiness, runtime) => opened?,
+        stopped = operations_stopped(ops_handle.as_mut()) => {
+            stopped?;
+            return Err(RuntimeSupervisionError::TaskStopped { task: "operations endpoint" }.into());
+        }
+    };
+    Ok(opened.map(|pair| (ops_handle, pair)))
+}
+
+async fn operations_stopped(handle: Option<&mut OpsEndpointHandle>) -> Result<(), OpsServerError> {
+    match handle {
+        Some(handle) => handle.wait().await,
+        None => std::future::pending().await,
+    }
+}
+
 /// How the reader follows the store. It serves no mempool, so the writer's
 /// lease alone decides its writer dependency.
 fn chain_refresh(
     query_config: &QueryConfig,
-    served_epoch: ChainEpoch,
+    served: PostgresCanonicalSnapshot,
     fence: &PostgresWriterFenceStatus,
     cancel: CancellationToken,
 ) -> PostgresCanonicalRefresh {
     PostgresCanonicalRefresh {
-        served_epoch,
+        served,
         last_active_lease_at: fence.lease_active.then(Instant::now),
         catchup_interval: query_config.storage.secondary_catchup_interval,
         staleness_ceiling: query_config.storage.serving_pair_staleness_ceiling,
@@ -136,7 +170,7 @@ fn chain_refresh(
 struct OpenedChainIndexPair {
     pg_reader: PgCanonicalReader,
     fence: PostgresWriterFenceStatus,
-    served_epoch: ChainEpoch,
+    served: PostgresCanonicalSnapshot,
     pair_slot: WalletServingPairSlot,
     pair_updater: WalletServingPairUpdater,
 }
@@ -174,7 +208,7 @@ async fn open_chain_index_pair(
     };
     let served_epoch = snapshot.chain_epoch();
     let (pair_slot, pair_updater) = WalletServingPairSlot::with_updater(
-        canonical_only_pair(snapshot)?,
+        canonical_only_pair(snapshot.clone())?,
         query_config.epoch_pin_retention,
     );
     serving_readiness
@@ -191,7 +225,7 @@ async fn open_chain_index_pair(
     Ok(Some(OpenedChainIndexPair {
         pg_reader,
         fence,
-        served_epoch,
+        served: snapshot,
         pair_slot,
         pair_updater,
     }))

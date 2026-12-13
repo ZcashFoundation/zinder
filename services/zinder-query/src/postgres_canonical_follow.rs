@@ -22,7 +22,7 @@ use zinder_runtime::{
     ResolvedSegmentStoreSettings,
 };
 use zinder_segment_store::SegmentBlobError;
-use zinder_store::{CanonicalReorgPolicy, RawBlobRetention};
+use zinder_store::{CanonicalActivationSchedule, CanonicalReorgPolicy, RawBlobRetention};
 
 use crate::{
     QueryError, WalletServingPairUpdateError, WalletServingReadiness, build_postgres_pool_config,
@@ -117,10 +117,10 @@ pub async fn open_postgres_canonical(
 }
 
 /// How [`spawn_postgres_canonical_refresh`] follows the store.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct PostgresCanonicalRefresh {
-    /// Epoch of the snapshot the role serves when the refresh starts.
-    pub served_epoch: ChainEpoch,
+    /// The snapshot the role serves when the refresh starts.
+    pub served: PostgresCanonicalSnapshot,
     /// When the writer's lease was last observed active.
     pub last_active_lease_at: Option<Instant>,
     /// Pause before each snapshot refresh, capped at half the staleness
@@ -136,8 +136,12 @@ pub struct PostgresCanonicalRefresh {
     pub cancel: CancellationToken,
 }
 
-/// Refreshes the snapshot of `reader` until `refresh.cancel` fires, and hands
-/// each snapshot of a newer epoch to `publish`.
+/// Refreshes the snapshot of `reader` until `refresh.cancel` fires, and
+/// hands each changed snapshot to `publish`.
+///
+/// A snapshot changes when its epoch is newer, or when the writer raised the
+/// reorg window or admitted a newer network upgrade schedule within the
+/// served epoch.
 ///
 /// Storage readiness follows each refresh: a lagging or conflicting epoch,
 /// an unready store, and a writer whose lease has lapsed past the staleness
@@ -176,10 +180,18 @@ where
             match refreshed {
                 Ok((snapshot, fence)) => {
                     let epoch = snapshot.chain_epoch();
+                    let settings = ServedSettings::of(&snapshot);
                     match params.epoch_floor.advance(epoch) {
                         Ok(true) => {
+                            params.served_settings = settings;
                             publish(snapshot)?;
                             readiness.runtime_readiness().set_served_chain_epoch(&epoch);
+                        }
+                        // The writer admits a newer schedule or raises the
+                        // reorg window without committing a block.
+                        Ok(false) if settings != params.served_settings => {
+                            params.served_settings = settings;
+                            publish(snapshot)?;
                         }
                         Ok(false) => {}
                         Err(refusal) => {
@@ -252,6 +264,7 @@ fn publish_storage(readiness: &WalletServingReadiness, storage: ReadinessState) 
 
 struct RefreshTaskParams {
     epoch_floor: EpochFloor,
+    served_settings: ServedSettings,
     last_active_lease_at: Option<Instant>,
     catchup_interval: Duration,
     staleness_ceiling: Duration,
@@ -262,7 +275,8 @@ struct RefreshTaskParams {
 impl From<PostgresCanonicalRefresh> for RefreshTaskParams {
     fn from(refresh: PostgresCanonicalRefresh) -> Self {
         Self {
-            epoch_floor: EpochFloor(refresh.served_epoch),
+            epoch_floor: EpochFloor(refresh.served.chain_epoch()),
+            served_settings: ServedSettings::of(&refresh.served),
             last_active_lease_at: refresh.last_active_lease_at,
             catchup_interval: refresh.catchup_interval,
             staleness_ceiling: refresh.staleness_ceiling,
@@ -304,6 +318,23 @@ impl RefreshTaskParams {
                 None
             }
             outcome = work => Some(outcome),
+        }
+    }
+}
+
+/// The writer-admitted settings a served snapshot reports that can change
+/// within one epoch.
+#[derive(Debug, Eq, PartialEq)]
+struct ServedSettings {
+    reorg_window_blocks: u32,
+    activation_schedule: Option<CanonicalActivationSchedule>,
+}
+
+impl ServedSettings {
+    fn of(snapshot: &PostgresCanonicalSnapshot) -> Self {
+        Self {
+            reorg_window_blocks: snapshot.reorg_window_blocks(),
+            activation_schedule: snapshot.network_upgrade_schedule().cloned(),
         }
     }
 }

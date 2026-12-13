@@ -53,7 +53,7 @@ For example, `chain.read.compact_block_range_v2` gates
 | Native wallet client | `ChainIndex.ServerInfo`, in `info.common.capabilities` |
 | Rust SDK (`zinder-client`) | `ChainIndex::server_info()`, in `ServerInfo.capabilities` |
 | Explorer client | `ExplorerQuery.ServerInfo`, in `info.common.capabilities` |
-| Operator or dashboard | The `capabilities` field of `/healthz` on the operational endpoint. The Explorer and `zinder-query` report their startup snapshot here; use `ServerInfo` for current capabilities |
+| Operator or dashboard | The `capabilities` field of `/healthz` on the operational endpoint. The Explorer and `zinder-query` report their startup snapshot here. A `zinder-query` on PostgreSQL reports an empty list until it opens the store. Use `ServerInfo` for current capabilities |
 | Lightwalletd client | None. `CompactTxStreamer` has no capability strings; see [Lightwalletd compatibility](lightwalletd-compatibility.md). |
 
 The same `ServerInfo` also carries `contract_revision`, which increases when
