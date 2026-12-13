@@ -1,6 +1,7 @@
 //! Unified configuration loading, supervision planning, validation, and redacted rendering.
 
 mod plan;
+pub(crate) mod role_wiring;
 mod validate;
 
 use std::{collections::BTreeMap, fmt, net::SocketAddr, path::PathBuf};

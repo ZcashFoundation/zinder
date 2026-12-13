@@ -1,5 +1,6 @@
 //! The role table: every role `zinder` can launch, and everything the CLI,
-//! the supervisor, and the aggregated readiness read about it.
+//! the launch plan, the supervisor, and the aggregated readiness read about
+//! it.
 //!
 //! [`ServiceRole::definition`] holds one row per role. What a role's exit
 //! takes down, and whether the supervisor's `/readyz` waits for it, also
@@ -9,9 +10,15 @@
 use std::{ffi::OsString, future::Future, pin::Pin, process::ExitCode};
 
 use clap::{ValueEnum, builder::PossibleValue};
-use zinder_runtime::ServiceIdentity;
+use zinder_runtime::{ServiceIdentity, ZinderConfig};
 
-use crate::ops::StartupStage;
+use crate::{
+    config::{
+        UnifiedConfigError,
+        role_wiring::{self, RoleWiring},
+    },
+    ops::StartupStage,
+};
 
 /// A role `zinder` can launch, alone through `zinder run <role>` or
 /// supervised by `zinder serve` and `zinder index`.
@@ -107,6 +114,82 @@ impl FailureScope {
     }
 }
 
+/// A configuration section that belongs to roles rather than to the whole
+/// deployment.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RoleSection {
+    /// `[ingest]`.
+    Ingest,
+    /// `[retention]`.
+    Retention,
+    /// `[materializer]`.
+    Materializer,
+    /// `[projector]`.
+    Projector,
+    /// `[projector_control]`.
+    ProjectorControl,
+    /// `[query]`.
+    Query,
+    /// `[compat]`.
+    Compat,
+    /// `[explorer]`.
+    Explorer,
+    /// `[cipherscan]`.
+    Cipherscan,
+}
+
+impl RoleSection {
+    /// Every role section.
+    pub const ALL: [Self; 9] = [
+        Self::Ingest,
+        Self::Retention,
+        Self::Materializer,
+        Self::Projector,
+        Self::ProjectorControl,
+        Self::Query,
+        Self::Compat,
+        Self::Explorer,
+        Self::Cipherscan,
+    ];
+}
+
+/// A gRPC endpoint one role serves to the roles launched beside it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum InternalEndpoint {
+    /// The canonical writer's private `IngestControl` endpoint.
+    IngestControl,
+    /// Native `WalletQuery`.
+    WalletQuery,
+    /// `ExplorerQuery`.
+    ExplorerQuery,
+}
+
+/// Cuts a role's configuration from the shared one.
+pub(crate) type FitRoleConfig =
+    fn(&mut ZinderConfig, &RoleWiring) -> Result<(), UnifiedConfigError>;
+
+/// Resolves a role's configuration as the role does at startup and renders
+/// it as redacted TOML, or returns the role's error message.
+pub(crate) type ValidateRoleConfig = fn(ZinderConfig) -> Result<String, String>;
+
+/// How a launch plan configures a role.
+#[derive(Clone, Copy, Debug)]
+pub struct RoleConfig {
+    /// The role sections the role reads. The plan clears every other role
+    /// section from the role's configuration.
+    pub sections: &'static [RoleSection],
+    /// The endpoint the role serves to the roles launched beside it.
+    pub serves: Option<InternalEndpoint>,
+    /// The endpoints the role calls when the plan launches their servers
+    /// beside it.
+    pub calls: &'static [InternalEndpoint],
+    /// Drops the shared fields the role must not see and adds the plan's
+    /// wiring.
+    pub(crate) fit: FitRoleConfig,
+    /// Validates the configuration [`Self::fit`] produced.
+    pub(crate) validate: ValidateRoleConfig,
+}
+
 /// The running role a [`RoleDefinition::entry_point`] returns.
 pub type RoleRun = Pin<Box<dyn Future<Output = ExitCode> + Send>>;
 
@@ -137,6 +220,8 @@ pub struct RoleDefinition {
     pub exit_policy: ExitPolicy,
     /// Whether the role reports the wallet chain it serves.
     pub reports_served_chain: bool,
+    /// How a launch plan configures the role.
+    pub config: RoleConfig,
 }
 
 impl ServiceRole {
@@ -181,6 +266,18 @@ impl ServiceRole {
                 startup_stage: Some(StartupStage::BootstrappingCanonical),
                 exit_policy: ExitPolicy::StopDeployment,
                 reports_served_chain: false,
+                config: RoleConfig {
+                    sections: &[RoleSection::Ingest, RoleSection::Retention],
+                    serves: Some(InternalEndpoint::IngestControl),
+                    calls: &[],
+                    fit: role_wiring::ingest,
+                    validate: |raw| {
+                        let loaded = zinder_ingest::runtime::resolve_ingest_config_from_raw(raw)
+                            .map_err(|error| error.to_string())?;
+                        zinder_ingest::runtime::redacted_ingest_config_toml(&loaded)
+                            .map_err(|error| error.to_string())
+                    },
+                },
             },
             Self::Projector => RoleDefinition {
                 name: "projector",
@@ -199,6 +296,19 @@ impl ServiceRole {
                 startup_stage: Some(StartupStage::CatchingUpWalletProjection),
                 exit_policy: ExitPolicy::StopDeployment,
                 reports_served_chain: false,
+                config: RoleConfig {
+                    sections: &[RoleSection::Projector, RoleSection::ProjectorControl],
+                    serves: None,
+                    calls: &[InternalEndpoint::IngestControl],
+                    fit: role_wiring::projector,
+                    validate: |raw| {
+                        let loaded =
+                            zinder_projector::runtime::resolve_projector_config_from_raw(raw)
+                                .map_err(|error| error.to_string())?;
+                        zinder_projector::runtime::projector_config_toml(&loaded)
+                            .map_err(|error| error.to_string())
+                    },
+                },
             },
             Self::Materializer => RoleDefinition {
                 name: "materializer",
@@ -221,6 +331,19 @@ impl ServiceRole {
                 // methods without them.
                 exit_policy: ExitPolicy::FailAlone,
                 reports_served_chain: false,
+                config: RoleConfig {
+                    sections: &[RoleSection::Materializer, RoleSection::Retention],
+                    serves: None,
+                    calls: &[InternalEndpoint::IngestControl],
+                    fit: role_wiring::materializer,
+                    validate: |raw| {
+                        let loaded =
+                            zinder_materializer::runtime::resolve_materializer_config_from_raw(raw)
+                                .map_err(|error| error.to_string())?;
+                        zinder_materializer::runtime::materializer_config_toml(&loaded)
+                            .map_err(|error| error.to_string())
+                    },
+                },
             },
             Self::Query => RoleDefinition {
                 name: "query",
@@ -239,6 +362,18 @@ impl ServiceRole {
                 startup_stage: None,
                 exit_policy: ExitPolicy::StopDeployment,
                 reports_served_chain: true,
+                config: RoleConfig {
+                    sections: &[RoleSection::Query],
+                    serves: Some(InternalEndpoint::WalletQuery),
+                    calls: &[InternalEndpoint::IngestControl],
+                    fit: role_wiring::query,
+                    validate: |raw| {
+                        let loaded = zinder_query::runtime::resolve_query_config_from_raw(raw)
+                            .map_err(|error| error.to_string())?;
+                        zinder_query::runtime::query_config_toml(&loaded)
+                            .map_err(|error| error.to_string())
+                    },
+                },
             },
             Self::CompatLightwalletd => RoleDefinition {
                 name: "compat-lightwalletd",
@@ -259,6 +394,18 @@ impl ServiceRole {
                 // restarts the deployment instead of leaving the listener closed.
                 exit_policy: ExitPolicy::StopDeployment,
                 reports_served_chain: true,
+                config: RoleConfig {
+                    sections: &[RoleSection::Compat],
+                    serves: None,
+                    calls: &[InternalEndpoint::IngestControl],
+                    fit: role_wiring::compat_lightwalletd,
+                    validate: |raw| {
+                        let loaded = zinder_compat_lightwalletd::runtime::resolve_lightwalletd_config_from_raw(raw)
+                            .map_err(|error| error.to_string())?;
+                        zinder_compat_lightwalletd::runtime::lightwalletd_config_toml(&loaded)
+                            .map_err(|error| error.to_string())
+                    },
+                },
             },
             Self::Explorer => RoleDefinition {
                 name: "explorer",
@@ -277,25 +424,55 @@ impl ServiceRole {
                 startup_stage: None,
                 exit_policy: ExitPolicy::FailAloneBesideCoreReader,
                 reports_served_chain: false,
-            },
-            Self::CompatCipherscan => RoleDefinition {
-                name: "compat-cipherscan",
-                aliases: &["cipherscan"],
-                summary: "Cipherscan-compatible REST adapter",
-                service: zinder_compat_cipherscan::runtime::SERVICE,
-                tier: RoleTier::Bundled,
-                kind: RoleKind::Reader,
-                entry_point: |args| {
-                    Box::pin(zinder_compat_cipherscan::runtime::run_process_from_args(
-                        zinder_compat_cipherscan::runtime::SERVICE.name,
-                        args,
-                    ))
+                config: RoleConfig {
+                    sections: &[RoleSection::Explorer],
+                    serves: Some(InternalEndpoint::ExplorerQuery),
+                    calls: &[InternalEndpoint::WalletQuery],
+                    fit: role_wiring::explorer,
+                    validate: |raw| {
+                        let loaded =
+                            zinder_explorer::runtime::resolve_explorer_config_from_raw(raw)
+                                .map_err(|error| error.to_string())?;
+                        zinder_explorer::runtime::explorer_config_toml(&loaded)
+                            .map_err(|error| error.to_string())
+                    },
                 },
-                startup_gate: StartupGateRule::None,
-                startup_stage: None,
-                exit_policy: ExitPolicy::FailAloneBesideCoreReader,
-                reports_served_chain: false,
             },
+            Self::CompatCipherscan => {
+                RoleDefinition {
+                    name: "compat-cipherscan",
+                    aliases: &["cipherscan"],
+                    summary: "Cipherscan-compatible REST adapter",
+                    service: zinder_compat_cipherscan::runtime::SERVICE,
+                    tier: RoleTier::Bundled,
+                    kind: RoleKind::Reader,
+                    entry_point: |args| {
+                        Box::pin(zinder_compat_cipherscan::runtime::run_process_from_args(
+                            zinder_compat_cipherscan::runtime::SERVICE.name,
+                            args,
+                        ))
+                    },
+                    startup_gate: StartupGateRule::None,
+                    startup_stage: None,
+                    exit_policy: ExitPolicy::FailAloneBesideCoreReader,
+                    reports_served_chain: false,
+                    config: RoleConfig {
+                        sections: &[RoleSection::Cipherscan],
+                        serves: None,
+                        calls: &[
+                            InternalEndpoint::ExplorerQuery,
+                            InternalEndpoint::WalletQuery,
+                        ],
+                        fit: role_wiring::compat_cipherscan,
+                        validate: |raw| {
+                            let loaded = zinder_compat_cipherscan::runtime::resolve_cipherscan_config_from_raw(raw)
+                            .map_err(|error| error.to_string())?;
+                            zinder_compat_cipherscan::runtime::cipherscan_config_toml(&loaded)
+                                .map_err(|error| error.to_string())
+                        },
+                    },
+                }
+            }
         }
     }
 
@@ -367,6 +544,39 @@ mod tests {
                 "{} shares its default ops address",
                 row.name
             );
+        }
+    }
+
+    #[test]
+    fn every_role_section_is_read_by_a_role() {
+        for section in RoleSection::ALL {
+            assert!(
+                ServiceRole::ALL.iter().any(|role| role
+                    .definition()
+                    .config
+                    .sections
+                    .contains(&section)),
+                "no role reads {section:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn every_called_internal_endpoint_has_one_other_server() {
+        for role in ServiceRole::ALL {
+            for endpoint in role.definition().config.calls {
+                assert_ne!(
+                    role.definition().config.serves,
+                    Some(*endpoint),
+                    "{} calls its own {endpoint:?}",
+                    role.label()
+                );
+                let servers = ServiceRole::ALL
+                    .iter()
+                    .filter(|server| server.definition().config.serves == Some(*endpoint))
+                    .count();
+                assert_eq!(servers, 1, "{} calls {endpoint:?}", role.label());
+            }
         }
     }
 

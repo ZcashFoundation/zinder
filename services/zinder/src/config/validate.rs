@@ -1,22 +1,9 @@
 use toml::Value as TomlValue;
-use zinder_compat_cipherscan::runtime::{
-    cipherscan_config_toml, resolve_cipherscan_config_from_raw,
-};
-use zinder_compat_lightwalletd::runtime::{
-    lightwalletd_config_toml, resolve_lightwalletd_config_from_raw,
-};
-use zinder_explorer::runtime::{explorer_config_toml, resolve_explorer_config_from_raw};
-use zinder_ingest::runtime::{redacted_ingest_config_toml, resolve_ingest_config_from_raw};
-use zinder_materializer::runtime::{
-    materializer_config_toml, resolve_materializer_config_from_raw,
-};
-use zinder_projector::runtime::{projector_config_toml, resolve_projector_config_from_raw};
-use zinder_query::runtime::{query_config_toml, resolve_query_config_from_raw};
 use zinder_runtime::OpsSection;
 
 use crate::roles::ServiceRole;
 
-use super::{RoleLaunchSpec, SupervisionPlan, UnifiedConfigError};
+use super::{SupervisionPlan, UnifiedConfigError};
 
 /// Collected per-role redacted TOML outputs produced during validation.
 #[derive(Clone, Debug, Default)]
@@ -24,74 +11,18 @@ pub(crate) struct ValidatedRoleRenderings {
     pub(super) role_tomls: Vec<(ServiceRole, String)>,
 }
 
+/// Validates each role's configuration as the role does at startup.
 pub(super) fn validate_all_roles(
     plan: &SupervisionPlan,
 ) -> Result<ValidatedRoleRenderings, UnifiedConfigError> {
     let mut role_tomls = Vec::with_capacity(plan.roles.len());
-    let has_wallet_query_consumers = plan.roles.iter().any(|spec| {
-        matches!(
-            spec.role,
-            ServiceRole::Explorer | ServiceRole::CompatCipherscan
-        )
-    });
-
     for spec in &plan.roles {
-        let rendered = validate_single_role(spec, has_wallet_query_consumers)?;
+        let validate = spec.role.definition().config.validate;
+        let rendered = validate(spec.validation_config.clone())
+            .map_err(|detail| role_err(spec.role, &detail))?;
         role_tomls.push((spec.role, rendered));
     }
-
     Ok(ValidatedRoleRenderings { role_tomls })
-}
-
-fn validate_single_role(
-    spec: &RoleLaunchSpec,
-    has_wallet_query_consumers: bool,
-) -> Result<String, UnifiedConfigError> {
-    let role = spec.role;
-    let raw = spec.validation_config.clone();
-    match role {
-        ServiceRole::Ingest => {
-            let loaded = resolve_ingest_config_from_raw(raw)
-                .map_err(|err| role_err(role, &err.to_string()))?;
-            redacted_ingest_config_toml(&loaded).map_err(|err| role_err(role, &err.to_string()))
-        }
-        ServiceRole::Projector => {
-            let loaded = resolve_projector_config_from_raw(raw)
-                .map_err(|err| role_err(role, &err.to_string()))?;
-            projector_config_toml(&loaded).map_err(|err| role_err(role, &err.to_string()))
-        }
-        ServiceRole::Materializer => {
-            let loaded = resolve_materializer_config_from_raw(raw)
-                .map_err(|err| role_err(role, &err.to_string()))?;
-            materializer_config_toml(&loaded).map_err(|err| role_err(role, &err.to_string()))
-        }
-        ServiceRole::Query => {
-            let loaded = resolve_query_config_from_raw(raw)
-                .map_err(|err| role_err(role, &err.to_string()))?;
-            if has_wallet_query_consumers && loaded.proxy_protocol.is_enabled() {
-                return Err(role_err(
-                    role,
-                    "query.proxy_protocol_trusted_cidrs is incompatible with the combined explorer preset. Remove the query setting and unset ZINDER_QUERY__PROXY_PROTOCOL_TRUSTED_CIDRS, or run the roles separately with both wallet_query_endpoint settings pointing to a proxy that sends a PROXY preface.",
-                ));
-            }
-            query_config_toml(&loaded).map_err(|err| role_err(role, &err.to_string()))
-        }
-        ServiceRole::CompatLightwalletd => {
-            let loaded = resolve_lightwalletd_config_from_raw(raw)
-                .map_err(|err| role_err(role, &err.to_string()))?;
-            lightwalletd_config_toml(&loaded).map_err(|err| role_err(role, &err.to_string()))
-        }
-        ServiceRole::Explorer => {
-            let loaded = resolve_explorer_config_from_raw(raw)
-                .map_err(|err| role_err(role, &err.to_string()))?;
-            explorer_config_toml(&loaded).map_err(|err| role_err(role, &err.to_string()))
-        }
-        ServiceRole::CompatCipherscan => {
-            let loaded = resolve_cipherscan_config_from_raw(raw)
-                .map_err(|err| role_err(role, &err.to_string()))?;
-            cipherscan_config_toml(&loaded).map_err(|err| role_err(role, &err.to_string()))
-        }
-    }
 }
 
 fn role_err(role: ServiceRole, detail: &str) -> UnifiedConfigError {
