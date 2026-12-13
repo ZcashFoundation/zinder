@@ -72,15 +72,17 @@ fn record_height(raw: i64) -> Result<BlockHeight, PostgresStoreError> {
     })
 }
 
-/// Returns the highest recorded height, or `None` when nothing is recorded.
+/// Returns the highest recorded height at or below `visible_tip`, or `None`
+/// when none is recorded.
 pub(crate) async fn read_recorded_through(
     txn: &Transaction<'_>,
     schema: &str,
+    visible_tip: BlockHeight,
 ) -> Result<Option<BlockHeight>, PostgresStoreError> {
     let row = txn
         .query_typed_one(
-            &format!("SELECT max(height) FROM {schema}.block_spent_output"),
-            &[],
+            &format!("SELECT max(height) FROM {schema}.block_spent_output WHERE height <= $1"),
+            &[(&i64::from(visible_tip.value()), Type::INT8)],
         )
         .await
         .map_err(|err| PostgresStoreError::sql("reading recorded spent-output heights", &err))?;

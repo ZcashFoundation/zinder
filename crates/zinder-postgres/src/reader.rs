@@ -1624,12 +1624,15 @@ impl PostgresCanonicalSnapshot {
     ) -> Result<Option<BlockHeight>, PostgresStoreError> {
         self.shared.pool.check_admission()?;
         let schema = self.schema().to_owned();
+        let pin = self.snapshot_pin();
         self.shared
             .pool
             .with_read_transaction("reading recorded spent-output heights", move |txn| {
                 Box::pin(async move {
-                    let recorded =
-                        crate::spent_outputs::read_recorded_through(&txn, &schema).await?;
+                    let ((), recorded) = tokio::try_join!(
+                        verify_pinned_branch_in_txn(&txn, &schema, &pin),
+                        crate::spent_outputs::read_recorded_through(&txn, &schema, pin.tip.height),
+                    )?;
                     Ok((txn, recorded))
                 })
             })

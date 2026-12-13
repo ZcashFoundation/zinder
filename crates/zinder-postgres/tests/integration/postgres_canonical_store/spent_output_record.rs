@@ -2,7 +2,9 @@
 //! recorded heights with the stored blocks, and a replacement deletes the
 //! records of the heights it replaces.
 
-use zinder_postgres::{PostgresCanonicalSnapshot, PostgresSpentOutputSource};
+use zinder_postgres::{
+    PostgresCanonicalSnapshot, PostgresSpentOutputSource, PostgresSpentOutputWriter,
+};
 use zinder_store::{CanonicalStoreError, SpentOutputCommit, SpentOutputResolver, SpentOutputRun};
 
 use super::*;
@@ -86,6 +88,91 @@ async fn four_block_store(
     Ok((writer, hashes))
 }
 
+/// Records blocks 1 through 4 from `snapshot`, which retains them from block
+/// 1, after refusing a run that skips the first retained block.
+async fn record_blocks_1_through_4(
+    recorder: &PostgresSpentOutputWriter,
+    snapshot: &PostgresCanonicalSnapshot,
+    hashes: &[BlockHash],
+) -> Result<()> {
+    let skipping = resolve(snapshot, (2, 4)).await?;
+    assert!(
+        refused(&recorder.commit_spent_outputs(&skipping).await),
+        "a run must start at the first retained block"
+    );
+    let whole = resolve(snapshot, (1, 4)).await?;
+    let commit = recorder.commit_spent_outputs(&whole).await?;
+    assert_eq!(
+        commit.map(|commit| commit.recorded_through),
+        Some(BlockHeight::new(4))
+    );
+    assert!(
+        refused(&recorder.commit_spent_outputs(&whole).await),
+        "a recorded run does not commit again"
+    );
+    assert_eq!(
+        snapshot.spent_outputs_recorded_through().await?,
+        Some(BlockHeight::new(4))
+    );
+    assert_eq!(
+        recorded_blocks(snapshot, &[0, 1, 4, 5]).await?,
+        [None, Some(hashes[0]), Some(hashes[3]), None]
+    );
+    Ok(())
+}
+
+/// Replaces blocks 4 and 5 with a fork above `parent` and returns the fork's
+/// block hashes.
+async fn replace_blocks_4_and_5(
+    writer: &mut PostgresCanonicalWriter,
+    activations: &NetworkUpgradeActivations,
+    parent: BlockHash,
+) -> Result<[BlockHash; 2]> {
+    let fork_4 = build_synthetic_block(4, 9, parent, true)?;
+    let fork_5 = build_synthetic_block(5, 9, fork_4.facts.block_header.block_hash, true)?;
+    let fork_hashes = [
+        fork_4.facts.block_header.block_hash,
+        fork_5.facts.block_header.block_hash,
+    ];
+    writer
+        .commit_live_replacement(
+            BlockHeight::new(4),
+            vec![(fork_4, Vec::new()), (fork_5, Vec::new())],
+            activations,
+            UnixTimestampMillis::new(1_700_000_002_000),
+        )
+        .await?;
+    Ok(fork_hashes)
+}
+
+/// Appends block 6 above `parent`, records its spent outputs, and returns a
+/// snapshot of the new tip.
+async fn append_and_record_block_6(
+    writer: &mut PostgresCanonicalWriter,
+    reader: &PostgresCanonicalReader,
+    activations: &NetworkUpgradeActivations,
+    parent: BlockHash,
+    settled_tip: BlockId,
+) -> Result<PostgresCanonicalSnapshot> {
+    writer
+        .commit_live_append(
+            LiveAppendCommit {
+                block: build_synthetic_block(6, 9, parent, true)?,
+                subtree_roots: Vec::new(),
+                settled_tip,
+                created_at: UnixTimestampMillis::new(1_700_000_003_000),
+            },
+            activations,
+        )
+        .await?;
+    let (latest, _) = reader.refresh_snapshot().await?;
+    writer
+        .spent_output_writer()
+        .commit_spent_outputs(&resolve(&latest, (6, 6)).await?)
+        .await?;
+    Ok(latest)
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
 async fn the_record_extends_only_the_stored_chain_and_a_replacement_deletes_it() -> Result<()> {
@@ -101,49 +188,21 @@ async fn the_record_extends_only_the_stored_chain_and_a_replacement_deletes_it()
         BlockHeight::new(1)
     );
 
-    let skipping = resolve(&before, (2, 4)).await?;
-    assert!(
-        refused(&recorder.commit_spent_outputs(&skipping).await),
-        "a run must start at the first retained block"
-    );
-    let whole = resolve(&before, (1, 4)).await?;
-    let commit = recorder.commit_spent_outputs(&whole).await?;
-    assert_eq!(
-        commit.map(|commit| commit.recorded_through),
-        Some(BlockHeight::new(4))
-    );
-    assert!(
-        refused(&recorder.commit_spent_outputs(&whole).await),
-        "a recorded run does not commit again"
-    );
-    assert_eq!(
-        before.spent_outputs_recorded_through().await?,
-        Some(BlockHeight::new(4))
-    );
-    assert_eq!(
-        recorded_blocks(&before, &[0, 1, 4, 5]).await?,
-        [None, Some(hashes[0]), Some(hashes[3]), None]
-    );
+    record_blocks_1_through_4(&recorder, &before, &hashes).await?;
     let stale = resolve(&before, (4, 4)).await?;
 
-    let fork_4 = build_synthetic_block(4, 9, hashes[2], true)?;
-    let fork_5 = build_synthetic_block(5, 9, fork_4.facts.block_header.block_hash, true)?;
-    let fork_hashes = [
-        fork_4.facts.block_header.block_hash,
-        fork_5.facts.block_header.block_hash,
-    ];
-    writer
-        .commit_live_replacement(
-            BlockHeight::new(4),
-            vec![(fork_4, Vec::new()), (fork_5, Vec::new())],
-            &activations,
-            UnixTimestampMillis::new(1_700_000_002_000),
-        )
-        .await?;
+    let fork_hashes = replace_blocks_4_and_5(&mut writer, &activations, hashes[2]).await?;
     let (after, _) = reader.refresh_snapshot().await?;
     assert_eq!(
         after.spent_outputs_recorded_through().await?,
         Some(BlockHeight::new(3))
+    );
+    assert!(
+        matches!(
+            before.spent_outputs_recorded_through().await,
+            Err(PostgresStoreError::SnapshotInvalidated { .. })
+        ),
+        "a snapshot of the replaced branch does not read the recorded heights"
     );
     assert_eq!(
         recorded_blocks(&after, &[3, 4, 5]).await?,
@@ -162,11 +221,26 @@ async fn the_record_extends_only_the_stored_chain_and_a_replacement_deletes_it()
         fork_hashes.map(Some)
     );
 
+    let latest = append_and_record_block_6(
+        &mut writer,
+        &reader,
+        &activations,
+        fork_hashes[1],
+        BlockId::new(BlockHeight::new(2), hashes[1]),
+    )
+    .await?;
+    assert_eq!(
+        after.spent_outputs_recorded_through().await?,
+        Some(BlockHeight::new(5)),
+        "a snapshot reads no recorded height above its visible tip"
+    );
+
     writer.release_lease().await?;
     assert!(matches!(
         recorder.commit_spent_outputs(&replacement).await,
         Err(PostgresStoreError::WriterFenceLost { .. })
     ));
+    drop(latest);
     drop(after);
     drop(before);
     drop(reader);
