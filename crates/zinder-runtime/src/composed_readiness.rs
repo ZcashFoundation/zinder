@@ -194,7 +194,13 @@ impl ComposedReadiness {
     #[must_use]
     pub fn holding_traffic_while_starting(self, input: ReadinessInput) -> Self {
         self.publish_with(|composition| {
-            composition.startup_held_inputs.insert(input);
+            let cause = composition
+                .inputs
+                .entry(input)
+                .or_insert(ReadinessCause::Starting);
+            if *cause == ReadinessCause::Starting {
+                composition.startup_held_inputs.insert(input);
+            }
         });
         self
     }
@@ -946,6 +952,22 @@ mod tests {
 
         // The hold applies only at startup.
         composed.publish_input(ReadinessInput::NodeSource, ReadinessCause::Starting);
+        assert!(runtime.report().is_ready);
+    }
+
+    #[test]
+    fn a_held_dependency_refuses_traffic_before_its_first_publication() {
+        let runtime = Readiness::default();
+        let composed = ComposedReadiness::with_required_and_dependency_inputs(
+            runtime.clone(),
+            &[],
+            &[ReadinessInput::NodeSource],
+        )
+        .holding_traffic_while_starting(ReadinessInput::NodeSource);
+        composed.publish_admission(ReadinessState::ready(Some(5)));
+        assert_eq!(runtime.report().cause, ReadinessCause::Starting);
+
+        composed.publish_input(ReadinessInput::NodeSource, ReadinessCause::Ready);
         assert!(runtime.report().is_ready);
     }
 
