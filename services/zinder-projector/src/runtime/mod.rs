@@ -28,12 +28,13 @@ use zinder_core::{
 use zinder_proto::v1::ingest::{CreateStateBundleCaptureRequest, CreateStateBundleCaptureResponse};
 use zinder_runtime::{
     CanonicalFenceConvergence, CanonicalFenceConvergenceError, CanonicalFenceConvergencePolicy,
-    CanonicalFenceLag, CanonicalFenceProbe, CanonicalFenceRelation, ChainTipVisibilityStage,
-    ErrorChain, MergedConfig, OpsHealthcheckArgs, OpsServer, OpsServerError, Readiness,
-    ReadinessState, RoleCommand, RoleProcess, ServiceIdentity, StartupPhase, StartupPhaseGuard,
-    cancel_on_terminating_signal, classify_canonical_writer_fence, compare_canonical_writer_fences,
-    converge_on_canonical_writer_fence, expected_writer_fence, install_metrics_recorder,
-    run_role_process, spawn_ops_endpoint, writer_attests_network_upgrade_schedule,
+    CanonicalFenceLag, CanonicalFenceProbe, CanonicalFenceRelation, ChainEventWake,
+    ChainTipVisibilityStage, ErrorChain, MergedConfig, OpsHealthcheckArgs, OpsServer,
+    OpsServerError, Readiness, ReadinessState, RoleCommand, RoleProcess, ServiceIdentity,
+    StartupPhase, StartupPhaseGuard, cancel_on_terminating_signal, classify_canonical_writer_fence,
+    compare_canonical_writer_fences, converge_on_canonical_writer_fence, expected_writer_fence,
+    install_metrics_recorder, run_role_process, spawn_ops_endpoint,
+    writer_attests_network_upgrade_schedule,
 };
 use zinder_store::{
     CanonicalActivationSchedule, CanonicalEventCursor, CanonicalEventFence,
@@ -498,9 +499,10 @@ async fn run_continuous_wallet_following(
     canonical: RocksDbCanonicalSecondary,
     mut canonical_control: CanonicalWriterControlClient,
     mut wallet: RocksDbWalletFollowingStore,
-    mut control: ProjectorControlTasks,
+    control: ProjectorControlTasks,
 ) -> Result<(), ProjectorError> {
     let mut canonical = CanonicalSecondarySlot(Some(canonical));
+    let mut control = control.with_commit_wake(canonical_control.spawn_commit_wake(&cancel));
     let mut parked_lease = ParkedRetentionLeaseState::new(parked_following_lease_id(
         &wallet.database_identity()?,
         &config.wallet_path,
@@ -732,6 +734,8 @@ async fn clear_parked_retention_lease_after_advance(
 struct ProjectorControlTasks {
     commands: Option<mpsc::Receiver<ProjectorControlCommand>>,
     server: Option<tokio::task::JoinHandle<Result<(), tonic::transport::Error>>>,
+    /// Ends the wait for the next poll when the writer announces a commit.
+    commit_wake: ChainEventWake,
 }
 
 impl ProjectorControlTasks {
@@ -776,6 +780,7 @@ impl ProjectorControlTasks {
         Ok(Self {
             commands: Some(commands),
             server: Some(server),
+            commit_wake: ChainEventWake::none(),
         })
     }
 
@@ -785,7 +790,16 @@ impl ProjectorControlTasks {
         Self {
             commands: None,
             server: None,
+            commit_wake: ChainEventWake::none(),
         }
+    }
+
+    /// Ends each wait for the next follow poll as soon as `commit_wake`
+    /// announces a writer commit. The poll interval stays the fallback.
+    #[must_use]
+    fn with_commit_wake(mut self, commit_wake: ChainEventWake) -> Self {
+        self.commit_wake = commit_wake;
+        self
     }
 
     fn require_running(&self, cancel: &CancellationToken) -> Result<(), ProjectorError> {
@@ -806,7 +820,10 @@ impl ProjectorControlTasks {
         poll_interval: Duration,
     ) -> Result<Option<ProjectorControlCommand>, ProjectorError> {
         let (Some(commands), Some(server)) = (self.commands.as_mut(), self.server.as_mut()) else {
-            let _cancelled = wait_for_follow_poll(cancel, poll_interval).await;
+            tokio::select! {
+                _cancelled = wait_for_follow_poll(cancel, poll_interval) => {}
+                () = self.commit_wake.announced() => {}
+            }
             return Ok(None);
         };
         tokio::select! {
@@ -823,6 +840,7 @@ impl ProjectorControlTasks {
                 }
             },
             () = tokio::time::sleep(poll_interval) => Ok(None),
+            () = self.commit_wake.announced() => Ok(None),
         }
     }
 }
@@ -2397,7 +2415,7 @@ mod tests {
 
     use super::{
         CANONICAL_CONTROL_EVENT_PAGE_EVENTS, CanonicalBlockFactsSequenceDigest,
-        CanonicalFenceConvergencePolicy, CanonicalFenceLag, CanonicalFenceProbe,
+        CanonicalFenceConvergencePolicy, CanonicalFenceLag, CanonicalFenceProbe, ChainEventWake,
         FollowingConvergence, FollowingFenceProbe, FollowingReadiness, FollowingStage,
         NextWalletTransition, ProjectorControlTasks, ProjectorError, RetainedEventPageValidation,
         TransitionStep, WalletCanonicalSourceIdentity, WalletProjectionSourcePosition,
@@ -2643,6 +2661,43 @@ mod tests {
                 step.as_str()
             );
         }
+    }
+
+    /// A writer commit announced on the commit wake ends the wait for the
+    /// next follow poll at once.
+    #[tokio::test(start_paused = true)]
+    async fn an_announced_writer_commit_ends_the_follow_poll_wait_at_once()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (event_sequences, receiver) = tokio::sync::watch::channel(0_u64);
+        let mut control = ProjectorControlTasks::disabled()
+            .with_commit_wake(ChainEventWake::from_event_sequences(receiver));
+        let cancel = CancellationToken::new();
+        let poll_interval =
+            std::time::Duration::from_millis(super::config::DEFAULT_FOLLOW_POLL_INTERVAL_MS);
+        event_sequences.send_replace(1);
+
+        let started = tokio::time::Instant::now();
+        assert!(
+            control
+                .next_command_or_poll(&cancel, poll_interval)
+                .await?
+                .is_none()
+        );
+        assert_eq!(started.elapsed(), std::time::Duration::ZERO);
+
+        let started = tokio::time::Instant::now();
+        assert!(
+            control
+                .next_command_or_poll(&cancel, poll_interval)
+                .await?
+                .is_none()
+        );
+        assert_eq!(
+            started.elapsed(),
+            poll_interval,
+            "without a newer commit the wait lasts the poll interval"
+        );
+        Ok(())
     }
 
     #[tokio::test]

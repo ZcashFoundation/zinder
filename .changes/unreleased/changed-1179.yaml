@@ -1,0 +1,7 @@
+kind: changed
+body: The wallet projector subscribes to the writer's `VisibleChainEvents` stream and applies a new commit as soon as its event arrives, instead of on its next follow poll. The poll stays the fallback.
+time: 2026-12-13T07:27:17Z
+custom:
+    Bump: patch
+    PR: "1179"
+    Upgrade: compatible

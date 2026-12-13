@@ -43,7 +43,7 @@ metrics-exporter-prometheus.workspace = true
 parking_lot.workspace = true
 rust-rocksdb.workspace = true
 rustix = { workspace = true, features = ["process"] }
-tokio = { workspace = true, features = ["process"] }
+tokio = { workspace = true, features = ["process", "test-util"] }
 zinder-ingest.workspace = true
 zinder-source.workspace = true
 zinder-testkit.workspace = true
