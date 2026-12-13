@@ -9,10 +9,11 @@ use std::{
 use async_trait::async_trait;
 use zinder_core::{
     BlockBlobArtifact, BlockFinalNoteCommitmentRoots, BlockHash, BlockHeaderArtifact, BlockHeight,
-    BlockHeightRange, BlockId, BlockSpentOutputValues, BlockSpentOutputs, CanonicalBlockFacts,
-    CanonicalHistoryBounds, ChainEpoch, ChainEpochId, CompactBlock, DisplacedBlock,
-    DisplacedBlockArchiveCoverage, FinalNoteCommitmentRoot, Network, NetworkUpgradeActivations,
-    SubtreeRootArtifact, SubtreeRootRange, TransactionId, TransactionLocation,
+    BlockHeightRange, BlockId, BlockSpentOutputValues, BlockSpentOutputsWithinBudget,
+    CanonicalBlockFacts, CanonicalHistoryBounds, ChainEpoch, ChainEpochId, CompactBlock,
+    DisplacedBlock, DisplacedBlockArchiveCoverage, FinalNoteCommitmentRoot, Network,
+    NetworkUpgradeActivations, SubtreeRootArtifact, SubtreeRootRange, TransactionId,
+    TransactionLocation,
 };
 use zinder_store::{
     BlockHashLookup, CanonicalActivationSchedule, CanonicalEventFence, ChainEventEnvelope,
@@ -439,11 +440,16 @@ impl CanonicalReader for ServedCanonicalReader {
         delegate_served_reader!(self, stream_block_replay_facts_at_heights(heights))
     }
 
-    async fn block_spent_outputs_at_heights(
+    async fn block_spent_outputs_within_budget(
         &self,
-        heights: &[BlockHeight],
-    ) -> Result<Vec<Option<BlockSpentOutputs>>, StorageReadError> {
-        delegate_served_reader!(self, block_spent_outputs_at_heights(heights)).await
+        height: BlockHeight,
+        max_script_bytes: u64,
+    ) -> Result<Option<BlockSpentOutputsWithinBudget>, StorageReadError> {
+        delegate_served_reader!(
+            self,
+            block_spent_outputs_within_budget(height, max_script_bytes)
+        )
+        .await
     }
 
     async fn block_spent_output_values_at_heights(

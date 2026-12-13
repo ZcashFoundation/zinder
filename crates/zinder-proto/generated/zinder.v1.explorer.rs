@@ -446,9 +446,9 @@ pub struct BlockSummary {
     pub fees_collected_zat: u64,
     /// Sum of the fees the block's non-coinbase transactions paid, each their
     /// transparent input values plus shielded value balances minus transparent
-    /// output values. Absent when any transaction's fee is unknown, such as when
-    /// a previous output could not be resolved; consumers fall back to
-    /// `fees_collected_zat`.
+    /// output values. Absent when any transaction's fee is unknown, such as a
+    /// fee that needs a previous output's value before ingest has recorded the
+    /// outputs the block spends; consumers fall back to `fees_collected_zat`.
     #[prost(uint64, optional, tag = "8")]
     pub paid_fees_collected_zat: ::core::option::Option<u64>,
     /// Sum of transparent coinbase outputs, in zatoshis. Shielded coinbase
@@ -840,12 +840,12 @@ pub struct BlockTransaction {
     #[prost(message, repeated, tag = "4")]
     pub transparent_outputs: ::prost::alloc::vec::Vec<super::chain::TransparentOutput>,
     /// Transparent inputs in ascending input-index order. Each entry identifies
-    /// the spent outpoint and independently carries its retained value and
-    /// scriptPubKey when the parent transaction fact is available. A response
-    /// copies scriptPubKeys in block order while they fit in 32,000,000 bytes,
-    /// and an input whose script does not fit carries only its value. Missing
-    /// facts remain absent, never zero or an empty script. Address decoding
-    /// stays at the product edge.
+    /// the spent outpoint and carries the spent output's value and scriptPubKey
+    /// once ingest has recorded the outputs the block spends; until then both
+    /// are absent. A response copies scriptPubKeys in block order while they
+    /// fit in 32,000,000 bytes, and from the first script that does not fit,
+    /// inputs carry only their values. Missing facts remain absent, never zero
+    /// or an empty script. Address decoding stays at the product edge.
     #[prost(message, repeated, tag = "6")]
     pub transparent_inputs: ::prost::alloc::vec::Vec<TransparentInput>,
     /// Post-quantum outputs of a version 7 transaction, in output order, without

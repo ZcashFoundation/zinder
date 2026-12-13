@@ -1,12 +1,12 @@
 //! Shared paid-fee computation and bounded sub-batch hydration for canonical blocks.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 
 use tokio_stream::StreamExt as _;
 use tonic::Status;
 use zinder_core::{
     BlockHash, BlockHeight, BlockId, CanonicalTransactionFacts, ChainEpoch, PendingTransactionFee,
-    TransactionFeeBasis, TransactionId, TransparentOutPoint, block_spent_outpoints,
+    TransactionFeeBasis, TransparentOutPoint, block_spent_outpoints,
 };
 use zinder_proto::v1::explorer::{BlockSummary, CoinbaseTransactionSummary};
 use zinder_query::CanonicalReader;
@@ -19,7 +19,6 @@ use super::error::ExplorerError;
 const DEFAULT_FEE_HYDRATION_SUBBATCH_BLOCKS: usize = 64;
 const DEFAULT_FEE_HYDRATION_MAX_INPUTS: usize = 16_384;
 const DEFAULT_FEE_HYDRATION_MAX_BYTES: usize = 16 * 1024 * 1024;
-const DEFAULT_FEE_HYDRATION_MAX_PARENT_REPLAYS: usize = 256;
 const RESOLVED_PREVOUT_ENTRY_BYTES: usize = 64;
 /// Most spent-output entries one record read returns.
 ///
@@ -29,9 +28,9 @@ const RECORD_READ_MAX_ENTRIES: usize = 1_024;
 
 /// Request-wide resource bounds for hydrating block paid fees across canonical sub-batches.
 ///
-/// Bounding sub-batch size and cumulative input, byte, and parent-replay work keeps
-/// read-lock windows short for concurrent secondary catch-up and bounds peak memory
-/// when a 1,024-block production query spans many historical parent blocks.
+/// Bounding sub-batch size and cumulative input and byte work keeps read-lock
+/// windows short for concurrent secondary catch-up and bounds peak memory when
+/// a 1,024-block production query spends many transparent outputs.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct FeeHydrationBudget {
     /// Maximum number of requested blocks hydrated under a single read guard.
@@ -40,14 +39,11 @@ pub(crate) struct FeeHydrationBudget {
     pub(crate) remaining_inputs: usize,
     /// Approximate memory budget for retained fee inputs and external prevout maps.
     pub(crate) remaining_bytes: usize,
-    /// Maximum distinct historical parent block replays across the request.
-    pub(crate) remaining_parent_replays: usize,
     /// Stops subsequent sub-batches once the request fee budget is exhausted.
     pub(crate) stop_on_exhaustion: bool,
     /// First `matched` index whose paid-fee hydration exhausted a request budget.
     pub(crate) first_exhausted_index: Option<usize>,
     inputs_exhausted: bool,
-    parents_exhausted: bool,
 }
 
 impl Default for FeeHydrationBudget {
@@ -56,11 +52,9 @@ impl Default for FeeHydrationBudget {
             subbatch_blocks: DEFAULT_FEE_HYDRATION_SUBBATCH_BLOCKS,
             remaining_inputs: DEFAULT_FEE_HYDRATION_MAX_INPUTS,
             remaining_bytes: DEFAULT_FEE_HYDRATION_MAX_BYTES,
-            remaining_parent_replays: DEFAULT_FEE_HYDRATION_MAX_PARENT_REPLAYS,
             stop_on_exhaustion: false,
             first_exhausted_index: None,
             inputs_exhausted: false,
-            parents_exhausted: false,
         }
     }
 }
@@ -80,9 +74,8 @@ impl FeeHydrationBudget {
         );
     }
 
-    /// Charges a block's fee inputs. An exhausted parent-replay budget does
-    /// not refuse them, because a recorded block resolves its inputs without
-    /// replaying parents.
+    /// Charges a block's fee inputs, refusing them and every later block's
+    /// once the request's input or byte budget runs out.
     fn reserve_block_inputs(&mut self, block_index: usize, inputs: &BlockFeeInputs) -> bool {
         if self.inputs_exhausted {
             self.record_exhaustion(block_index);
@@ -98,20 +91,6 @@ impl FeeHydrationBudget {
         }
         self.remaining_inputs -= inputs.transparent_input_count;
         self.remaining_bytes -= estimated;
-        true
-    }
-
-    fn reserve_block_parents(&mut self, block_index: usize, additional_parents: usize) -> bool {
-        if self.parents_exhausted {
-            self.record_exhaustion(block_index);
-            return false;
-        }
-        if additional_parents > self.remaining_parent_replays {
-            self.parents_exhausted = true;
-            self.record_exhaustion(block_index);
-            return false;
-        }
-        self.remaining_parent_replays -= additional_parents;
         true
     }
 }
@@ -370,7 +349,7 @@ async fn hydrate_subbatch(
         coinbases: chunk_coinbases,
         offset,
     } = target;
-    let (reader, verified_epoch) = canonical_store
+    let (reader, _) = canonical_store
         .resolve_pinned_reader(Some(epoch.id.value()))
         .await?;
     let heights: Vec<BlockHeight> = chunk_matched
@@ -414,23 +393,13 @@ async fn hydrate_subbatch(
         idx += 1;
     }
 
-    let mut external_prevouts = read_recorded_prevouts(
+    let external_prevouts = read_recorded_prevouts(
         reader.as_ref(),
         chunk_matched,
         &record_needs,
-        &mut block_fee_inputs,
+        &block_fee_inputs,
     )
     .await?;
-    external_prevouts.extend(
-        resolve_subbatch_external_prevouts(
-            reader.as_ref(),
-            verified_epoch.visible_tip_height,
-            offset,
-            &mut block_fee_inputs,
-            budget,
-        )
-        .await?,
-    );
 
     for (((_, _, _, summary), fee_inputs), known_paid_fees) in chunk_matched
         .iter_mut()
@@ -445,8 +414,6 @@ async fn hydrate_subbatch(
     }
     Ok(())
 }
-
-type TxLocationMap = HashMap<TransactionId, (BlockHeight, BlockHash)>;
 
 /// The record entries one block's fee needs.
 #[derive(Clone, Debug, Default)]
@@ -480,14 +447,14 @@ impl RecordNeeds {
 /// Reads the spent-output record of each sub-batch block that spends an
 /// output from an earlier block, and returns the values the fees need.
 ///
-/// A block with a record needs no parent replay, so its external outpoints
-/// are cleared; a block without one keeps them for the bounded parent replay.
-/// The reads decode values only and keep those of the charged inputs.
+/// The reads decode values only and keep those of the charged inputs. A
+/// block that ingest has not recorded yet gets no values, so its paid fees
+/// stay unknown.
 async fn read_recorded_prevouts(
     reader: &dyn CanonicalReader,
     chunk_matched: &[(BlockHeight, BlockHash, u32, BlockSummary)],
     record_needs: &[RecordNeeds],
-    block_fee_inputs: &mut [Option<BlockFeeInputs>],
+    block_fee_inputs: &[Option<BlockFeeInputs>],
 ) -> Result<HashMap<TransparentOutPoint, u64>, Status> {
     let pending: Vec<(usize, BlockId)> = block_fee_inputs
         .iter()
@@ -511,12 +478,7 @@ async fn read_recorded_prevouts(
             .await
             .map_err(internal_storage_error)?;
         for (&(index, block), record) in chunk.iter().zip(records) {
-            let Some(record) = record else {
-                continue;
-            };
-            let (Some(needs), Some(Some(inputs))) =
-                (record_needs.get(index), block_fee_inputs.get_mut(index))
-            else {
+            let (Some(record), Some(needs)) = (record, record_needs.get(index)) else {
                 continue;
             };
             if record.block != block || record.values_zat.len() != needs.entries {
@@ -530,7 +492,6 @@ async fn read_recorded_prevouts(
                     .ok_or_else(record_disagrees)?;
                 values.insert(*outpoint, value_zat);
             }
-            inputs.external_outpoints.clear();
         }
     }
     Ok(values)
@@ -558,123 +519,6 @@ fn record_read_len(pending: &[(usize, BlockId)], record_needs: &[RecordNeeds]) -
     len
 }
 
-async fn resolve_subbatch_external_prevouts(
-    reader: &dyn CanonicalReader,
-    visible_tip_height: BlockHeight,
-    offset: usize,
-    block_fee_inputs: &mut [Option<BlockFeeInputs>],
-    budget: &mut FeeHydrationBudget,
-) -> Result<HashMap<TransparentOutPoint, u64>, Status> {
-    let tx_locations =
-        lookup_subbatch_tx_locations(reader, visible_tip_height, block_fee_inputs).await?;
-    let (selected_parents, selected_outpoints) =
-        select_subbatch_parent_replays(offset, block_fee_inputs, &tx_locations, budget);
-    if selected_parents.is_empty() {
-        return Ok(HashMap::new());
-    }
-    replay_selected_parent_blocks(reader, &selected_parents, &selected_outpoints).await
-}
-
-async fn lookup_subbatch_tx_locations(
-    reader: &dyn CanonicalReader,
-    visible_tip_height: BlockHeight,
-    block_fee_inputs: &[Option<BlockFeeInputs>],
-) -> Result<TxLocationMap, Status> {
-    let mut needed_txids = HashSet::new();
-    for fee_inputs in block_fee_inputs.iter().flatten() {
-        for outpoint in &fee_inputs.external_outpoints {
-            needed_txids.insert(outpoint.transaction_id);
-        }
-    }
-    if needed_txids.is_empty() {
-        return Ok(HashMap::new());
-    }
-    let txids: Vec<TransactionId> = needed_txids.into_iter().collect();
-    let locations = reader
-        .transaction_locations(&txids)
-        .await
-        .map_err(internal_storage_error)?;
-    let first_retained = reader.history_bounds().first_available_height();
-    let mut tx_locations = HashMap::with_capacity(txids.len());
-    for location in locations.into_iter().flatten() {
-        if location.block_height >= first_retained && location.block_height <= visible_tip_height {
-            tx_locations.insert(
-                location.transaction_id,
-                (location.block_height, location.block_hash),
-            );
-        }
-    }
-    Ok(tx_locations)
-}
-
-fn select_subbatch_parent_replays(
-    offset: usize,
-    block_fee_inputs: &mut [Option<BlockFeeInputs>],
-    tx_locations: &TxLocationMap,
-    budget: &mut FeeHydrationBudget,
-) -> (
-    BTreeMap<BlockHeight, BlockHash>,
-    HashSet<TransparentOutPoint>,
-) {
-    let mut selected_parents = BTreeMap::new();
-    let mut selected_outpoints = HashSet::new();
-    for (idx, maybe_inputs) in block_fee_inputs.iter_mut().enumerate() {
-        let Some(fee_inputs) = maybe_inputs
-            .as_ref()
-            .filter(|fee_inputs| !fee_inputs.external_outpoints.is_empty())
-        else {
-            continue;
-        };
-        let mut newly_needed_parents = BTreeMap::new();
-        for outpoint in &fee_inputs.external_outpoints {
-            if let Some(&(parent_height, parent_hash)) = tx_locations.get(&outpoint.transaction_id)
-                && !selected_parents.contains_key(&parent_height)
-            {
-                newly_needed_parents.insert(parent_height, parent_hash);
-            }
-        }
-        if budget.reserve_block_parents(offset + idx, newly_needed_parents.len()) {
-            selected_parents.extend(newly_needed_parents);
-            selected_outpoints.extend(fee_inputs.external_outpoints.iter().copied());
-        } else {
-            *maybe_inputs = None;
-        }
-    }
-    (selected_parents, selected_outpoints)
-}
-
-async fn replay_selected_parent_blocks(
-    reader: &dyn CanonicalReader,
-    parent_hashes_by_height: &BTreeMap<BlockHeight, BlockHash>,
-    needed_outpoints: &HashSet<TransparentOutPoint>,
-) -> Result<HashMap<TransparentOutPoint, u64>, Status> {
-    let parent_heights: Vec<BlockHeight> = parent_hashes_by_height.keys().copied().collect();
-    let mut resolved = HashMap::with_capacity(needed_outpoints.len().min(parent_heights.len() * 8));
-    let mut stream = reader.stream_block_replay_facts_at_heights(parent_heights);
-    while let Some(next_facts) = stream.next().await {
-        let (parent_height, maybe_facts) = next_facts.map_err(internal_storage_error)?;
-        let Some(facts) = maybe_facts else {
-            continue;
-        };
-        if parent_hashes_by_height.get(&parent_height) != Some(&facts.block_header.block_hash) {
-            return Err(ExplorerError::unsatisfied_precondition(
-                "canonical parent replay block hash disagrees with transaction location",
-            )
-            .into());
-        }
-        for transaction in facts.transactions {
-            let txid = transaction.public_facts.transaction_id;
-            for output in transaction.transparent_outputs {
-                let outpoint = TransparentOutPoint::new(txid, output.output_index);
-                if needed_outpoints.contains(&outpoint) {
-                    resolved.insert(outpoint, output.value_zat);
-                }
-            }
-        }
-    }
-    Ok(resolved)
-}
-
 #[cfg(test)]
 mod tests {
     #![allow(
@@ -687,9 +531,9 @@ mod tests {
     use parking_lot::RwLock;
     use zinder_core::{
         LockTime, Network, PrivacyShape, SerializedBytesDigest, TransactionComponentCounts,
-        TransactionIntrinsicValueBalances, TransactionLocation, TransactionPublicFacts,
-        TransactionVersion, TransparentInputFact, TransparentLockHash, TransparentOutPoint,
-        TransparentOutputFact, TransparentSpendFact, TransparentUnspentOutput,
+        TransactionId, TransactionIntrinsicValueBalances, TransactionLocation,
+        TransactionPublicFacts, TransactionVersion, TransparentInputFact, TransparentLockHash,
+        TransparentOutPoint, TransparentOutputFact, TransparentSpendFact, TransparentUnspentOutput,
     };
     use zinder_testkit::{
         ChainFixture, FixtureTransactionRows, WalletServingStoreFixture,
@@ -975,7 +819,7 @@ mod tests {
     }
 
     fn build_multi_block_fee_fixture() -> Result<MultiBlockFeeFixture, Box<dyn std::error::Error>> {
-        build_fee_fixture(SpentOutputRecord::Absent)
+        build_fee_fixture(SpentOutputRecord::Recorded)
     }
 
     #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1168,42 +1012,27 @@ mod tests {
         .await?;
         assert_eq!(byte_fees[0], Some(0));
         assert_eq!(byte_fees[3], None);
-
-        let parent_fees = hydrate_with_budget_for_test(
-            &fixture,
-            FeeHydrationBudget {
-                subbatch_blocks: 2,
-                remaining_parent_replays: 1,
-                ..FeeHydrationBudget::default()
-            },
-        )
-        .await?;
-        assert_eq!(parent_fees, vec![Some(0), Some(10_000), None, None]);
         Ok(())
     }
 
     #[tokio::test]
-    async fn recorded_spent_outputs_resolve_paid_fees_without_parent_replays()
+    async fn unrecorded_blocks_report_only_fees_that_need_no_previous_output()
     -> Result<(), Box<dyn std::error::Error>> {
-        let fixture = build_fee_fixture(SpentOutputRecord::Recorded)?;
+        let fixture = build_fee_fixture(SpentOutputRecord::Absent)?;
         let paid_fees = hydrate_with_budget_for_test(
             &fixture,
             FeeHydrationBudget {
                 subbatch_blocks: 2,
-                remaining_parent_replays: 0,
                 ..FeeHydrationBudget::default()
             },
         )
         .await?;
-        assert_eq!(
-            paid_fees,
-            vec![Some(0), Some(10_000), Some(5_000), Some(3_000)]
-        );
+        assert_eq!(paid_fees, vec![Some(0), None, None, None]);
         Ok(())
     }
 
     #[tokio::test]
-    async fn recorded_blocks_resolve_after_an_unrecorded_block_exhausts_parent_replays()
+    async fn recorded_blocks_resolve_after_an_unrecorded_block()
     -> Result<(), Box<dyn std::error::Error>> {
         let fixture = build_fee_fixture(SpentOutputRecord::BelowTip)?;
         let mut matched: Vec<_> = [fixture.headers[3], fixture.headers[2], fixture.headers[1]]
@@ -1212,7 +1041,6 @@ mod tests {
             .collect();
         let mut budget = FeeHydrationBudget {
             subbatch_blocks: 1,
-            remaining_parent_replays: 0,
             ..FeeHydrationBudget::default()
         };
         hydrate_coinbase_and_paid_fees_with_budget(
@@ -1227,7 +1055,7 @@ mod tests {
             .map(|(_, _, _, summary)| summary.paid_fees_collected_zat)
             .collect();
         assert_eq!(paid_fees, vec![None, Some(5_000), Some(10_000)]);
-        assert_eq!(budget.first_exhausted_index, Some(0));
+        assert_eq!(budget.first_exhausted_index, None);
         Ok(())
     }
 
@@ -1237,35 +1065,27 @@ mod tests {
         let fixture = build_multi_block_fee_fixture()?;
         // Block 3 needs a previous output from block 2; block 1 pays no fee
         // that needs one.
-        for budget in [
-            FeeHydrationBudget {
-                remaining_inputs: 0,
-                ..FeeHydrationBudget::default()
-            },
-            FeeHydrationBudget {
-                remaining_parent_replays: 0,
-                ..FeeHydrationBudget::default()
-            },
-        ] {
-            let mut matched: Vec<_> = [fixture.headers[2], fixture.headers[0]]
-                .into_iter()
-                .map(|(height, hash, bits)| (height, hash, bits, empty_summary(height)))
-                .collect();
-            let mut budget = budget;
-            hydrate_coinbase_and_paid_fees_with_budget(
-                &fixture.canonical_store,
-                fixture.epoch,
-                &mut matched,
-                &mut budget,
-            )
-            .await?;
-            let paid_fees: Vec<_> = matched
-                .into_iter()
-                .map(|(_, _, _, summary)| summary.paid_fees_collected_zat)
-                .collect();
-            assert_eq!(paid_fees, vec![None, Some(0)]);
-            assert_eq!(budget.first_exhausted_index, Some(0));
-        }
+        let mut matched: Vec<_> = [fixture.headers[2], fixture.headers[0]]
+            .into_iter()
+            .map(|(height, hash, bits)| (height, hash, bits, empty_summary(height)))
+            .collect();
+        let mut budget = FeeHydrationBudget {
+            remaining_inputs: 0,
+            ..FeeHydrationBudget::default()
+        };
+        hydrate_coinbase_and_paid_fees_with_budget(
+            &fixture.canonical_store,
+            fixture.epoch,
+            &mut matched,
+            &mut budget,
+        )
+        .await?;
+        let paid_fees: Vec<_> = matched
+            .into_iter()
+            .map(|(_, _, _, summary)| summary.paid_fees_collected_zat)
+            .collect();
+        assert_eq!(paid_fees, vec![None, Some(0)]);
+        assert_eq!(budget.first_exhausted_index, Some(0));
         Ok(())
     }
 
@@ -1281,7 +1101,7 @@ mod tests {
             .collect();
         let mut stop_budget = FeeHydrationBudget {
             subbatch_blocks: 1,
-            remaining_parent_replays: 1,
+            remaining_inputs: 1,
             stop_on_exhaustion: true,
             ..FeeHydrationBudget::default()
         };
@@ -1302,7 +1122,7 @@ mod tests {
             .collect();
         let mut order_budget = FeeHydrationBudget {
             subbatch_blocks: 4,
-            remaining_parent_replays: 1,
+            remaining_inputs: 1,
             stop_on_exhaustion: true,
             ..FeeHydrationBudget::default()
         };

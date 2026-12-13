@@ -1,14 +1,12 @@
 //! `ExplorerQuery.BlockTransactions` handler.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 
-use tokio_stream::StreamExt as _;
 use tonic::{Request, Response, Status};
 use zinder_core::{
     BlockFinalNoteCommitmentRoots as CoreFinalRoots, BlockHash, BlockHeight, BlockHeightRange,
     BlockId, CanonicalBlockFacts, CanonicalTransactionFacts, ChainEpoch, NetworkUpgradeActivations,
-    TransactionId, TransactionLocation, TransparentLock, TransparentOutPoint,
-    block_spent_outpoints,
+    TransparentLock, TransparentOutPoint, block_spent_outpoints,
     wire::{decode_rpc_block_hash_hex, encode_height_key_ascending, encode_rpc_transaction_id_hex},
 };
 use zinder_materialized_views::MaterializedViewRead;
@@ -36,16 +34,13 @@ use super::freshness::{
 use super::post_quantum_parts::{encode_post_quantum_inputs, encode_post_quantum_outputs};
 use super::transaction_detail::encode_public_facts;
 
-/// Bounded request-wide parent-block replay budget matching block-production fee hydration.
-const DEFAULT_MAX_PARENT_REPLAYS: usize = 256;
-/// Maximum distinct historical parent heights replayed under one canonical read guard.
-const PARENT_REPLAY_SUBBATCH_HEIGHTS: usize = 64;
-
 /// Most previous-output script bytes one `BlockTransactions` response copies.
 ///
 /// The block's own facts, which its size bounds, keep the other half of the
-/// encoding limit. An input whose script does not fit keeps only its value.
-const MAX_PREVOUT_SCRIPT_RESPONSE_BYTES: usize = MAX_EXPLORER_TRANSACTION_DETAIL_RESPONSE_BYTES / 2;
+/// encoding limit. Scripts are read in block order, and from the first one
+/// that does not fit, inputs keep only their values.
+const MAX_PREVOUT_SCRIPT_RESPONSE_BYTES: u64 =
+    (MAX_EXPLORER_TRANSACTION_DETAIL_RESPONSE_BYTES / 2) as u64;
 
 /// Resolved prevout amount and script for one non-coinbase input. The script
 /// is `None` for the post-quantum output a post-quantum input spends.
@@ -71,7 +66,7 @@ struct BlockTransactionsQuery<'scope> {
     at_epoch_id: Option<u64>,
     selector: &'scope ParsedBlockSelector,
     fallback_activations: Option<&'scope NetworkUpgradeActivations>,
-    max_parent_replays: usize,
+    max_prevout_script_bytes: u64,
 }
 
 struct InitialBlockTransactionsRead {
@@ -81,8 +76,6 @@ struct InitialBlockTransactionsRead {
     final_roots: Option<WireFinalRoots>,
     /// Every output the block spends, when its spent-output record exists.
     recorded_prevouts: Option<HashMap<TransparentOutPoint, ResolvedPrevout>>,
-    location_by_txid: HashMap<TransactionId, TransactionLocation>,
-    first_retained: BlockHeight,
 }
 
 struct BlockTransactionsOutcome {
@@ -103,7 +96,7 @@ pub(crate) async fn query_block_transactions(
         at_epoch_id: inner.at_epoch_id,
         selector: &selector,
         fallback_activations: context.network_upgrade_activations,
-        max_parent_replays: DEFAULT_MAX_PARENT_REPLAYS,
+        max_prevout_script_bytes: MAX_PREVOUT_SCRIPT_RESPONSE_BYTES,
     };
     let outcome = read_block_transactions_with_budget(
         context.canonical_store,
@@ -169,41 +162,16 @@ async fn read_block_transactions_with_budget(
         ExplorerError::internal(format!("materialized view read task failed: {error}"))
     })??;
 
-    let (prevouts, parent_budget_exhausted) =
-        if let Some(prevouts) = initial.recorded_prevouts.take() {
-            (prevouts, false)
-        } else {
-            let (intra_block_needed, external_by_height) = partition_needed_prevouts(
-                &initial.facts.transactions,
-                &initial.location_by_txid,
-                initial.height,
-                initial.epoch.visible_tip_height,
-                initial.first_retained,
-            );
-            resolve_block_prevouts_bounded(
-                canonical_store,
-                &initial,
-                intra_block_needed,
-                &external_by_height,
-                query.max_parent_replays,
-            )
-            .await?
-        };
-
-    summary.paid_fees_collected_zat = (!parent_budget_exhausted)
-        .then(|| {
-            BlockFeeInputs::from_transactions(&initial.facts.transactions).and_then(|fee_inputs| {
-                fee_inputs.compute_paid_fees(|outpoint| {
-                    prevouts.get(outpoint).map(|(amount_zat, _)| *amount_zat)
-                })
+    // A block above the recorded heights reports no previous output, so
+    // only fees that need none are known.
+    let prevouts = initial.recorded_prevouts.take().unwrap_or_default();
+    summary.paid_fees_collected_zat =
+        BlockFeeInputs::from_transactions(&initial.facts.transactions).and_then(|fee_inputs| {
+            fee_inputs.compute_paid_fees(|outpoint| {
+                prevouts.get(outpoint).map(|(amount_zat, _)| *amount_zat)
             })
-        })
-        .flatten();
-    let transactions = encode_block_transactions(
-        &initial.facts.transactions,
-        &prevouts,
-        MAX_PREVOUT_SCRIPT_RESPONSE_BYTES,
-    )?;
+        });
+    let transactions = encode_block_transactions(&initial.facts.transactions, &prevouts)?;
 
     Ok(BlockTransactionsOutcome {
         epoch: initial.epoch,
@@ -233,26 +201,9 @@ async fn read_initial_block_transactions(
         })?;
     let final_roots =
         read_block_final_roots(reader.as_ref(), height, query.fallback_activations).await?;
-    let recorded_prevouts = read_recorded_block_prevouts(reader.as_ref(), &facts).await?;
-    let parent_txids = if recorded_prevouts.is_some() {
-        Vec::new()
-    } else {
-        collect_unique_parent_txids(&facts.transactions)
-    };
-    let location_by_txid = if parent_txids.is_empty() {
-        HashMap::new()
-    } else {
-        let locations = reader
-            .transaction_locations(&parent_txids)
-            .await
-            .map_err(internal_storage_error)?;
-        parent_txids
-            .into_iter()
-            .zip(locations)
-            .filter_map(|(txid, maybe_loc)| maybe_loc.map(|loc| (txid, loc)))
-            .collect()
-    };
-    let first_retained = reader.history_bounds().first_available_height();
+    let recorded_prevouts =
+        read_recorded_block_prevouts(reader.as_ref(), &facts, query.max_prevout_script_bytes)
+            .await?;
 
     Ok(InitialBlockTransactionsRead {
         epoch,
@@ -260,24 +211,22 @@ async fn read_initial_block_transactions(
         facts,
         final_roots,
         recorded_prevouts,
-        location_by_txid,
-        first_retained,
     })
 }
 
-/// Reads every output `facts` spends from the block's spent-output record, or
-/// `None` when the reader holds no complete record for the block.
+/// Reads every output `facts` spends from the block's spent-output record,
+/// with scripts while they fit `max_script_bytes`, or `None` when the reader
+/// holds no complete record for the block.
 async fn read_recorded_block_prevouts(
     reader: &dyn CanonicalReader,
     facts: &CanonicalBlockFacts,
+    max_script_bytes: u64,
 ) -> Result<Option<HashMap<TransparentOutPoint, ResolvedPrevout>>, Status> {
     let header = &facts.block_header;
     let Some(record) = reader
-        .block_spent_outputs_at_heights(&[header.height])
+        .block_spent_outputs_within_budget(header.height, max_script_bytes)
         .await
         .map_err(internal_storage_error)?
-        .pop()
-        .flatten()
     else {
         return Ok(None);
     };
@@ -298,8 +247,8 @@ async fn read_recorded_block_prevouts(
             .zip(record.spent_outputs)
             .map(|(outpoint, spent)| {
                 let script_pub_key = match spent.lock {
-                    TransparentLock::Script { script_pub_key } => Some(script_pub_key),
-                    TransparentLock::PostQuantum { .. } => None,
+                    Some(TransparentLock::Script { script_pub_key }) => Some(script_pub_key),
+                    Some(TransparentLock::PostQuantum { .. }) | None => None,
                 };
                 (outpoint, (spent.value_zat, script_pub_key))
             })
@@ -388,161 +337,10 @@ async fn resolve_canonical_height(
     }
 }
 
-async fn resolve_block_prevouts_bounded(
-    canonical_store: &ExplorerCanonicalSource,
-    initial: &InitialBlockTransactionsRead,
-    intra_block_needed: Vec<NeededOutpoint>,
-    external_by_height: &ExternalOutpointsByHeight,
-    max_parent_replays: usize,
-) -> Result<(HashMap<TransparentOutPoint, ResolvedPrevout>, bool), Status> {
-    let mut external_heights: Vec<BlockHeight> = external_by_height.keys().copied().collect();
-    let parent_budget_exhausted = external_heights.len() > max_parent_replays;
-    external_heights.truncate(max_parent_replays);
-    let budgeted_external_outpoints: usize = external_heights
-        .iter()
-        .filter_map(|parent_height| external_by_height.get(parent_height).map(Vec::len))
-        .sum();
-    let mut resolved =
-        HashMap::with_capacity(intra_block_needed.len() + budgeted_external_outpoints);
-
-    for (block_hash, txid, tx_idx, out_idx) in intra_block_needed {
-        if initial.facts.block_header.block_hash == block_hash {
-            insert_prevout_from_facts(&initial.facts, txid, tx_idx, out_idx, &mut resolved);
-        }
-    }
-
-    for height_chunk in external_heights.chunks(PARENT_REPLAY_SUBBATCH_HEIGHTS) {
-        let (sub_reader, _) = canonical_store
-            .resolve_pinned_reader(Some(initial.epoch.id.value()))
-            .await?;
-        let mut stream = sub_reader.stream_block_replay_facts_at_heights(height_chunk.to_vec());
-        while let Some(next_facts) = stream.next().await {
-            let (parent_height, maybe_parent_facts) = next_facts.map_err(internal_storage_error)?;
-            let Some(parent_facts) = maybe_parent_facts else {
-                continue;
-            };
-            if let Some(height_outpoints) = external_by_height.get(&parent_height) {
-                for &(block_hash, txid, tx_idx, out_idx) in height_outpoints {
-                    if parent_facts.block_header.block_hash == block_hash {
-                        insert_prevout_from_facts(
-                            &parent_facts,
-                            txid,
-                            tx_idx,
-                            out_idx,
-                            &mut resolved,
-                        );
-                    }
-                }
-            }
-        }
-    }
-
-    Ok((resolved, parent_budget_exhausted))
-}
-
-type NeededOutpoint = (BlockHash, TransactionId, u32, u32);
-type ExternalOutpointsByHeight = BTreeMap<BlockHeight, Vec<NeededOutpoint>>;
-
-fn partition_needed_prevouts(
-    transactions: &[CanonicalTransactionFacts],
-    location_by_txid: &HashMap<TransactionId, zinder_core::TransactionLocation>,
-    current_height: BlockHeight,
-    visible_tip_height: BlockHeight,
-    first_retained: BlockHeight,
-) -> (Vec<NeededOutpoint>, ExternalOutpointsByHeight) {
-    let mut intra_block_needed = Vec::new();
-    let mut external_by_height: ExternalOutpointsByHeight = BTreeMap::new();
-    for tx in transactions {
-        for input in tx.transparent_inputs.iter().chain(&tx.post_quantum_inputs) {
-            if input.spent_outpoint.is_coinbase_sentinel() {
-                continue;
-            }
-            let Some(loc) = location_by_txid.get(&input.spent_outpoint.transaction_id) else {
-                continue;
-            };
-            if loc.block_height > visible_tip_height || loc.block_height < first_retained {
-                continue;
-            }
-            let entry = (
-                loc.block_hash,
-                loc.transaction_id,
-                loc.tx_index_in_block,
-                input.spent_outpoint.output_index,
-            );
-            if loc.block_height == current_height {
-                intra_block_needed.push(entry);
-            } else {
-                external_by_height
-                    .entry(loc.block_height)
-                    .or_default()
-                    .push(entry);
-            }
-        }
-    }
-    (intra_block_needed, external_by_height)
-}
-
-fn collect_unique_parent_txids(transactions: &[CanonicalTransactionFacts]) -> Vec<TransactionId> {
-    let mut txids = Vec::new();
-    for tx in transactions {
-        for input in tx.transparent_inputs.iter().chain(&tx.post_quantum_inputs) {
-            if !input.spent_outpoint.is_coinbase_sentinel() {
-                txids.push(input.spent_outpoint.transaction_id);
-            }
-        }
-    }
-    txids.sort_unstable_by_key(|txid| encode_rpc_transaction_id_hex(*txid));
-    txids.dedup();
-    txids
-}
-
-fn insert_prevout_from_facts(
-    parent_facts: &CanonicalBlockFacts,
-    txid: TransactionId,
-    tx_idx: u32,
-    out_idx: u32,
-    resolved: &mut HashMap<TransparentOutPoint, ResolvedPrevout>,
-) {
-    let tx_opt = usize::try_from(tx_idx)
-        .ok()
-        .and_then(|pos| parent_facts.transactions.get(pos))
-        .filter(|tx| tx.public_facts.transaction_id == txid)
-        .or_else(|| {
-            parent_facts
-                .transactions
-                .iter()
-                .find(|tx| tx.public_facts.transaction_id == txid)
-        });
-    let Some(parent_tx) = tx_opt else {
-        return;
-    };
-    let out_opt = usize::try_from(out_idx)
-        .ok()
-        .and_then(|pos| parent_tx.transparent_outputs.get(pos))
-        .filter(|out| out.output_index == out_idx)
-        .or_else(|| {
-            parent_tx
-                .transparent_outputs
-                .iter()
-                .find(|out| out.output_index == out_idx)
-        });
-    if let Some(output) = out_opt {
-        resolved.insert(
-            TransparentOutPoint::new(txid, out_idx),
-            (
-                output.value_zat,
-                output.script_pub_key().map(<[u8]>::to_vec),
-            ),
-        );
-    }
-}
-
 fn encode_block_transactions(
     transactions: &[CanonicalTransactionFacts],
     prevouts: &HashMap<TransparentOutPoint, ResolvedPrevout>,
-    max_prevout_script_bytes: usize,
 ) -> Result<Vec<BlockTransaction>, Status> {
-    let mut remaining_script_bytes = max_prevout_script_bytes;
     let mut rows = Vec::with_capacity(transactions.len());
     for (idx, tx) in transactions.iter().enumerate() {
         let transaction_index = u32::try_from(idx)
@@ -565,13 +363,6 @@ fn encode_block_transactions(
             .filter(|input| !input.spent_outpoint.is_coinbase_sentinel())
             .map(|input| {
                 let spent = prevouts.get(&input.spent_outpoint);
-                let script_pub_key = spent
-                    .and_then(|(_, script)| script.as_deref())
-                    .filter(|script| script.len() <= remaining_script_bytes)
-                    .map(<[u8]>::to_vec);
-                if let Some(script) = &script_pub_key {
-                    remaining_script_bytes -= script.len();
-                }
                 TransparentInput {
                     input_index: input.input_index,
                     spent_outpoint: Some(chain::OutPoint {
@@ -581,7 +372,7 @@ fn encode_block_transactions(
                         output_index: input.spent_outpoint.output_index,
                     }),
                     value_zat: spent.map(|(zat_amount, _)| *zat_amount),
-                    script_pub_key,
+                    script_pub_key: spent.and_then(|(_, script)| script.clone()),
                 }
             })
             .collect();
@@ -647,9 +438,10 @@ mod tests {
     use prost::Message as _;
     use tempfile::TempDir;
     use zinder_core::{
-        LockTime, Network, PrivacyShape, TransactionComponentCounts, TransactionLocation,
-        TransactionPublicFacts, TransactionVersion, TransparentLockHash, TransparentOutPoint,
-        TransparentSpendFact, TransparentUnspentOutput, wire::encode_rpc_block_hash_hex,
+        LockTime, Network, PrivacyShape, TransactionComponentCounts, TransactionId,
+        TransactionLocation, TransactionPublicFacts, TransactionVersion, TransparentLockHash,
+        TransparentOutPoint, TransparentSpendFact, TransparentUnspentOutput,
+        wire::encode_rpc_block_hash_hex,
     };
     use zinder_materialized_views::{
         BlockSummaryConsumer, MaterializedViewStore, MaterializedViewStoreOptions,
@@ -695,11 +487,6 @@ mod tests {
             explicit_fee_zat: None,
             zip233_amount_zat: None,
         }
-    }
-
-    fn build_many_parent_fixture()
-    -> Result<ManyParentTransactionsFixture, Box<dyn std::error::Error>> {
-        build_parent_fixture(false)
     }
 
     /// Builds a block whose four spends each name a different parent block,
@@ -842,75 +629,35 @@ mod tests {
         Ok((mv_dir, mv_store))
     }
 
-    #[tokio::test]
-    async fn many_parent_block_bounds_parent_replays_and_omits_unresolved_prevouts_and_paid_fees()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let fixture = build_many_parent_fixture()?;
+    /// Reads the fixture's target block with `max_prevout_script_bytes`.
+    async fn read_target_block(
+        fixture: &ManyParentTransactionsFixture,
+        max_prevout_script_bytes: u64,
+    ) -> Result<BlockTransactionsOutcome, Status> {
         let selector = ParsedBlockSelector::Height(fixture.target_height);
-
-        let bounded = read_block_transactions_with_budget(
+        read_block_transactions_with_budget(
             &fixture.canonical_store,
             &fixture.mv_store,
             &BlockTransactionsQuery {
                 at_epoch_id: None,
                 selector: &selector,
                 fallback_activations: None,
-                max_parent_replays: 2,
+                max_prevout_script_bytes,
             },
         )
-        .await?;
-        assert_eq!(bounded.summary.paid_fees_collected_zat, None);
-        assert_eq!(bounded.transactions.len(), 5);
-        assert_eq!(
-            bounded.transactions[1].transparent_inputs[0].value_zat,
-            Some(100_000)
-        );
-        assert!(
-            bounded.transactions[1].transparent_inputs[0]
-                .script_pub_key
-                .is_some()
-        );
-        assert_eq!(
-            bounded.transactions[2].transparent_inputs[0].value_zat,
-            Some(100_000)
-        );
-        assert!(
-            bounded.transactions[2].transparent_inputs[0]
-                .script_pub_key
-                .is_some()
-        );
-        assert_eq!(
-            bounded.transactions[3].transparent_inputs[0].value_zat,
-            None
-        );
-        assert_eq!(
-            bounded.transactions[3].transparent_inputs[0].script_pub_key,
-            None
-        );
-        assert_eq!(
-            bounded.transactions[4].transparent_inputs[0].value_zat,
-            None
-        );
-        assert_eq!(
-            bounded.transactions[4].transparent_inputs[0].script_pub_key,
-            None
-        );
+        .await
+    }
 
-        let unbounded = read_block_transactions_with_budget(
-            &fixture.canonical_store,
-            &fixture.mv_store,
-            &BlockTransactionsQuery {
-                at_epoch_id: None,
-                selector: &selector,
-                fallback_activations: None,
-                max_parent_replays: 4,
-            },
-        )
-        .await?;
-        assert_eq!(unbounded.summary.paid_fees_collected_zat, Some(20_000));
-        for tx_row in unbounded.transactions.iter().skip(1) {
-            assert_eq!(tx_row.transparent_inputs[0].value_zat, Some(100_000));
-            assert!(tx_row.transparent_inputs[0].script_pub_key.is_some());
+    #[tokio::test]
+    async fn a_block_above_the_recorded_heights_reports_no_prevouts_or_paid_fee()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let fixture = build_parent_fixture(false)?;
+        let outcome = read_target_block(&fixture, MAX_PREVOUT_SCRIPT_RESPONSE_BYTES).await?;
+        assert_eq!(outcome.summary.paid_fees_collected_zat, None);
+        assert_eq!(outcome.transactions.len(), 5);
+        for tx_row in outcome.transactions.iter().skip(1) {
+            assert_eq!(tx_row.transparent_inputs[0].value_zat, None);
+            assert_eq!(tx_row.transparent_inputs[0].script_pub_key, None);
         }
         Ok(())
     }
@@ -919,24 +666,10 @@ mod tests {
     async fn prevout_scripts_past_the_response_budget_keep_their_values()
     -> Result<(), Box<dyn std::error::Error>> {
         let fixture = build_parent_fixture(true)?;
-        let selector = ParsedBlockSelector::Height(fixture.target_height);
-        let initial = read_initial_block_transactions(
-            &fixture.canonical_store,
-            &BlockTransactionsQuery {
-                at_epoch_id: None,
-                selector: &selector,
-                fallback_activations: None,
-                max_parent_replays: 0,
-            },
-        )
-        .await?;
-        let prevouts = initial
-            .recorded_prevouts
-            .ok_or("the target block has a spent-output record")?;
-
         // Each spent script is 3 bytes, so a 7-byte budget copies two.
-        let rows = encode_block_transactions(&initial.facts.transactions, &prevouts, 7)?;
-        let inputs: Vec<&TransparentInput> = rows
+        let outcome = read_target_block(&fixture, 7).await?;
+        let inputs: Vec<&TransparentInput> = outcome
+            .transactions
             .iter()
             .skip(1)
             .flat_map(|row| &row.transparent_inputs)
@@ -955,26 +688,15 @@ mod tests {
                 .collect::<Vec<_>>(),
             [true, true, false, false]
         );
+        assert_eq!(outcome.summary.paid_fees_collected_zat, Some(20_000));
         Ok(())
     }
 
     #[tokio::test]
-    async fn recorded_spent_outputs_resolve_every_input_without_parent_replays()
-    -> Result<(), Box<dyn std::error::Error>> {
+    async fn recorded_spent_outputs_resolve_every_input() -> Result<(), Box<dyn std::error::Error>>
+    {
         let fixture = build_parent_fixture(true)?;
-        let selector = ParsedBlockSelector::Height(fixture.target_height);
-
-        let outcome = read_block_transactions_with_budget(
-            &fixture.canonical_store,
-            &fixture.mv_store,
-            &BlockTransactionsQuery {
-                at_epoch_id: None,
-                selector: &selector,
-                fallback_activations: None,
-                max_parent_replays: 0,
-            },
-        )
-        .await?;
+        let outcome = read_target_block(&fixture, MAX_PREVOUT_SCRIPT_RESPONSE_BYTES).await?;
         assert_eq!(outcome.summary.paid_fees_collected_zat, Some(20_000));
         for tx_row in outcome.transactions.iter().skip(1) {
             assert_eq!(tx_row.transparent_inputs[0].value_zat, Some(100_000));

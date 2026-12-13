@@ -28,11 +28,12 @@ use async_trait::async_trait;
 use thiserror::Error;
 use zinder_core::{
     BlockBlobArtifact, BlockFinalNoteCommitmentRoots, BlockHash, BlockHeaderArtifact, BlockHeight,
-    BlockHeightRange, BlockId, BlockSpentOutputValues, BlockSpentOutputs, CanonicalBlockFacts,
-    CanonicalHistoryBounds, ChainEpoch, ChainEpochId, CompactBlock, DisplacedBlock,
-    DisplacedBlockArchiveCoverage, FinalNoteCommitmentRoot, Network, NetworkUpgradeActivations,
-    StandardFee, SubtreeRootArtifact, SubtreeRootRange, TransactionBlobArtifact, TransactionId,
-    TransactionLocation, TransparentLockHash, TransparentOutPoint, TransparentOutpointSpendStatus,
+    BlockHeightRange, BlockId, BlockSpentOutputValues, BlockSpentOutputsWithinBudget,
+    CanonicalBlockFacts, CanonicalHistoryBounds, ChainEpoch, ChainEpochId, CompactBlock,
+    DisplacedBlock, DisplacedBlockArchiveCoverage, FinalNoteCommitmentRoot, Network,
+    NetworkUpgradeActivations, StandardFee, SubtreeRootArtifact, SubtreeRootRange,
+    TransactionBlobArtifact, TransactionId, TransactionLocation, TransparentLockHash,
+    TransparentOutPoint, TransparentOutpointSpendStatus,
 };
 use zinder_proto::compat::lightwalletd::EncodedBlock;
 use zinder_store::{
@@ -445,25 +446,28 @@ pub trait CanonicalReader: Send + Sync + 'static {
         ))
     }
 
-    /// Reads the recorded spent outputs of each block at `heights`, in request
-    /// order.
+    /// Reads the recorded spent outputs of the block at `height`, keeping
+    /// their scripts only while they fit `max_script_bytes`.
     ///
-    /// A block reads as `None` when the engine holds no complete record for
-    /// it: the record has not reached it yet, the block lies outside the
-    /// retained visible chain, or it spends an output created below the
-    /// retained history.
-    async fn block_spent_outputs_at_heights(
+    /// Scripts count against the budget in record order, and the first one
+    /// that does not fit ends it, as [`BlockSpentOutputsWithinBudget`]
+    /// describes. The block reads as `None` when the engine holds no complete
+    /// record for it: the record has not reached it yet, the block lies
+    /// outside the retained visible chain, or it spends an output created
+    /// below the retained history.
+    async fn block_spent_outputs_within_budget(
         &self,
-        heights: &[BlockHeight],
-    ) -> Result<Vec<Option<BlockSpentOutputs>>, StorageReadError> {
-        Ok(vec![None; heights.len()])
+        _height: BlockHeight,
+        _max_script_bytes: u64,
+    ) -> Result<Option<BlockSpentOutputsWithinBudget>, StorageReadError> {
+        Ok(None)
     }
 
     /// Reads the values of the outputs recorded for each block at `heights`,
     /// in request order, without their scripts.
     ///
     /// A block reads as `None` whenever
-    /// [`Self::block_spent_outputs_at_heights`] reads it as `None`.
+    /// [`Self::block_spent_outputs_within_budget`] reads it as `None`.
     async fn block_spent_output_values_at_heights(
         &self,
         heights: &[BlockHeight],

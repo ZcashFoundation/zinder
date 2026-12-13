@@ -14,10 +14,11 @@ use std::{
 use async_trait::async_trait;
 use zinder_core::{
     BlockBlobArtifact, BlockFinalNoteCommitmentRoots, BlockHash, BlockHeaderArtifact, BlockHeight,
-    BlockHeightRange, BlockId, CanonicalBlockFacts, CanonicalHistoryBounds, ChainEpoch,
-    ChainEpochId, CompactBlock, DisplacedBlock, DisplacedBlockArchiveCoverage,
-    FinalNoteCommitmentRoot, Network, NetworkUpgradeActivations, SubtreeRootArtifact,
-    SubtreeRootIndex, SubtreeRootRange, TransactionId, TransactionLocation,
+    BlockHeightRange, BlockId, BlockSpentOutputValues, BlockSpentOutputsWithinBudget,
+    CanonicalBlockFacts, CanonicalHistoryBounds, ChainEpoch, ChainEpochId, CompactBlock,
+    DisplacedBlock, DisplacedBlockArchiveCoverage, FinalNoteCommitmentRoot, Network,
+    NetworkUpgradeActivations, SubtreeRootArtifact, SubtreeRootIndex, SubtreeRootRange,
+    TransactionId, TransactionLocation,
 };
 use zinder_postgres::{
     PostgresCanonicalSnapshot, PostgresPoolConfig, PostgresSslMode, PostgresStoreError,
@@ -491,6 +492,30 @@ impl CanonicalReader for PostgresCanonicalReader {
         self.stream_replay_facts(heights)
     }
 
+    async fn block_spent_outputs_within_budget(
+        &self,
+        height: BlockHeight,
+        max_script_bytes: u64,
+    ) -> Result<Option<BlockSpentOutputsWithinBudget>, StorageReadError> {
+        self.snapshot
+            .block_spent_outputs_within_budget(height, max_script_bytes)
+            .await
+            .map_err(map_postgres_store_error)
+    }
+
+    async fn block_spent_output_values_at_heights(
+        &self,
+        heights: &[BlockHeight],
+    ) -> Result<Vec<Option<BlockSpentOutputValues>>, StorageReadError> {
+        if heights.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.snapshot
+            .block_spent_output_values_at_heights(heights)
+            .await
+            .map_err(map_postgres_store_error)
+    }
+
     async fn stored_final_note_commitment_roots_in_range(
         &self,
         range: BlockHeightRange,
@@ -707,6 +732,9 @@ pub fn map_postgres_store_error(error: PostgresStoreError) -> StorageReadError {
             StorageReadError::InvalidRequest { reason }
         }
         PostgresStoreError::Cancelled => StorageReadError::Cancelled,
+        PostgresStoreError::SpentOutputRecord { source } => {
+            crate::map_canonical_store_error(source)
+        }
         PostgresStoreError::SerializationFailure { .. }
         | PostgresStoreError::ReadDeadlineElapsed { .. }
         | PostgresStoreError::TreeStateUnavailable { .. } => StorageReadError::Unavailable {

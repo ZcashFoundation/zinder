@@ -1,5 +1,5 @@
-//! The chain event and coverage conformance cases run against the
-//! `PostgreSQL` reader.
+//! The chain event, coverage, and spent-output conformance cases run
+//! against the `PostgreSQL` reader.
 //!
 //! Each harness keeps its store in its own schema of the database that
 //! `ZINDER_TEST_POSTGRES_DATABASE_URL` names, and drops the schema when it is
@@ -20,8 +20,9 @@ use tempfile::TempDir;
 use tokio::runtime::{Handle, RuntimeFlavor};
 use zinder_core::{BlockHeight, BlockHeightRange, BlockId, NetworkUpgradeActivations};
 use zinder_postgres::{
-    LiveAppendCommit, PostgresCanonicalBuilder, PostgresCanonicalWriter, PostgresPoolConfig,
-    PostgresReaderConfig, PostgresSslMode, PostgresWriterConfig,
+    LiveAppendCommit, PostgresCanonicalBuilder, PostgresCanonicalSnapshot, PostgresCanonicalWriter,
+    PostgresPoolConfig, PostgresReaderConfig, PostgresSpentOutputSource, PostgresSslMode,
+    PostgresWriterConfig,
 };
 use zinder_query::PostgresCanonicalReader;
 use zinder_segment_store::{FsSegmentBlobStore, SegmentBlobStore};
@@ -29,8 +30,11 @@ use zinder_testkit::{
     CanonicalBaseline, ChainFixture, canonical_live_blocks, postgres::drop_test_schema,
 };
 
+use zinder_store::{SpentOutputResolver, next_spent_output_run_range};
+
 use super::{
     ReaderHarness, chain_event_conformance, coverage_conformance, sealed_segment_conformance,
+    spent_output_conformance, spent_outputs::SpentOutputHarness,
 };
 
 const DATABASE_URL_VARIABLE: &str = "ZINDER_TEST_POSTGRES_DATABASE_URL";
@@ -162,13 +166,45 @@ impl ReaderHarness for PostgresReaderHarness {
     }
 
     fn canonical_reader(&mut self) -> eyre::Result<PostgresCanonicalReader> {
+        Ok(PostgresCanonicalReader::new(self.snapshot()?))
+    }
+}
+
+impl SpentOutputHarness for PostgresReaderHarness {
+    /// Records runs as the ingest recording pass does: resolved on a
+    /// blocking thread from a snapshot, then committed under the writer's
+    /// fence.
+    fn record_spent_outputs(&mut self) -> eyre::Result<()> {
+        let snapshot = self.snapshot()?;
+        let spent_output_writer = self.writer.spent_output_writer();
+        let mut resolver = SpentOutputResolver::default();
+        while let Some(range) = next_spent_output_run_range(
+            block_on(snapshot.spent_outputs_recorded_through())?,
+            snapshot.history_bounds().first_available_height(),
+            snapshot.chain_epoch().visible_tip_height,
+        ) {
+            let run = tokio::task::block_in_place(|| {
+                resolver.resolve_run(
+                    &PostgresSpentOutputSource::new(&snapshot, Handle::current()),
+                    range,
+                )
+            })?;
+            block_on(spent_output_writer.commit_spent_outputs(&run))?;
+        }
+        Ok(())
+    }
+}
+
+impl PostgresReaderHarness {
+    /// Admits a snapshot at the current fence.
+    fn snapshot(&self) -> eyre::Result<PostgresCanonicalSnapshot> {
         let config = PostgresReaderConfig::new(
             self.schema.reader_pool_config()?,
             Arc::clone(&self.blob_store),
             self.activations.network(),
         );
         let (_, snapshot, _) = block_on(zinder_postgres::PostgresCanonicalReader::open(config))?;
-        Ok(PostgresCanonicalReader::new(snapshot))
+        Ok(snapshot)
     }
 }
 
@@ -287,6 +323,13 @@ mod coverage_cases {
         super::PostgresReaderHarness
     );
     super::sealed_segment_conformance!(
+        #[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+        super::PostgresReaderHarness
+    );
+}
+
+mod spent_output_cases {
+    super::spent_output_conformance!(
         #[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
         super::PostgresReaderHarness
     );
