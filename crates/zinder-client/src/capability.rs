@@ -6,7 +6,7 @@ use zinder_proto::capabilities::{
     CHAIN_READ_BLOCK_ID_BY_SELECTOR_V1, CHAIN_READ_CHAIN_VALUE_POOLS_AT_TIP_V1,
     CHAIN_READ_COMPACT_BLOCK_IRONWOOD_V2, CHAIN_READ_COMPACT_BLOCK_RANGE_V2,
     CHAIN_READ_COMPACT_BLOCK_RANGE_V3, CHAIN_READ_COMPACT_NULLIFIER_RANGE_V1,
-    CHAIN_READ_FULL_BLOCK_AT_V1, CHAIN_READ_FULL_BLOCK_RANGE_V1,
+    CHAIN_READ_DATA_COVERAGE_V1, CHAIN_READ_FULL_BLOCK_AT_V1, CHAIN_READ_FULL_BLOCK_RANGE_V1,
     CHAIN_READ_NETWORK_UPGRADE_ACTIVATIONS_V1, CHAIN_READ_SERVER_INFO_V2,
     CHAIN_READ_SETTLED_TIP_BLOCK_V1, CHAIN_READ_STANDARD_FEE_V1,
     CHAIN_READ_SUBTREE_ROOTS_IN_RANGE_V1, CHAIN_READ_SUBTREE_ROOTS_IRONWOOD_V1,
@@ -106,6 +106,9 @@ pub enum Capability {
     /// Epoch pins by visible tip, which every reader of the network can
     /// check. Pinned reads through [`crate::ChainEpochPin`] require it.
     VisibleTipPin,
+    /// Data coverage on every read and the coverage policy in `ServerInfo`.
+    /// [`crate::ChainSnapshot::coverage`] states coverage only with it.
+    DataCoverage,
     /// Shielded nullifiers over a bounded block range.
     CompactNullifierRange,
     /// Recommended marginal fee from a verified upstream node.
@@ -156,6 +159,7 @@ impl Capability {
             Self::CompactBlockScan => CHAIN_READ_COMPACT_BLOCK_RANGE_V3,
             Self::WideCompactBlockRange => CHAIN_READ_WIDE_COMPACT_BLOCK_RANGE_V1,
             Self::VisibleTipPin => CHAIN_READ_VISIBLE_TIP_PIN_V1,
+            Self::DataCoverage => CHAIN_READ_DATA_COVERAGE_V1,
             Self::CompactNullifierRange => CHAIN_READ_COMPACT_NULLIFIER_RANGE_V1,
             Self::StandardFee => CHAIN_READ_STANDARD_FEE_V1,
             Self::TransparentAddressBalances => WALLET_ADDRESS_TRANSPARENT_BALANCES_V2,
@@ -202,6 +206,7 @@ impl Capability {
             CHAIN_READ_COMPACT_BLOCK_RANGE_V3 => Self::CompactBlockScan,
             CHAIN_READ_WIDE_COMPACT_BLOCK_RANGE_V1 => Self::WideCompactBlockRange,
             CHAIN_READ_VISIBLE_TIP_PIN_V1 => Self::VisibleTipPin,
+            CHAIN_READ_DATA_COVERAGE_V1 => Self::DataCoverage,
             CHAIN_READ_COMPACT_NULLIFIER_RANGE_V1 => Self::CompactNullifierRange,
             CHAIN_READ_STANDARD_FEE_V1 => Self::StandardFee,
             WALLET_ADDRESS_TRANSPARENT_BALANCES_V2 => Self::TransparentAddressBalances,

@@ -39,7 +39,7 @@ use super::error::ExplorerError;
 use super::error::validate_time_range;
 use super::freshness::{
     UpstreamObservationCache, admitted_view_freshness, attach_upstream_observation,
-    indexed_tip_matches_chain_epoch,
+    materialized_tip_matches_chain_epoch,
 };
 
 const DEFAULT_HISTORY_PAGE_SIZE: u32 = 64;
@@ -187,7 +187,7 @@ pub(crate) async fn query_value_pool_flow_events_in_range(
         .await;
         let requested_range_complete =
             coverage_reaches_visible_tip(backfill_coverage, tail_coverage, visible_tip_height)
-                && indexed_tip_matches_chain_epoch(&freshness, &chain_epoch);
+                && materialized_tip_matches_chain_epoch(&freshness, &chain_epoch);
 
         return Ok(Response::new(ValuePoolFlowEventsInRangeResponse {
             freshness: Some(freshness),
@@ -1374,14 +1374,15 @@ mod tests {
     }
 
     #[test]
-    fn flow_event_range_completeness_requires_the_indexed_tip_identity() {
+    fn flow_event_range_completeness_requires_the_materialized_tip_identity() {
         let visible_tip = zinder_proto::v1::chain::BlockTip {
             height: 42,
             hash: "00".repeat(32),
         };
         let freshness = zinder_proto::v1::explorer::ExplorerFreshness {
             chain_view: Some(zinder_proto::v1::chain::ChainView {
-                indexed_tip: Some(zinder_proto::v1::chain::IndexedTip {
+                coverage: None,
+                materialized_tip: Some(zinder_proto::v1::chain::MaterializedTip {
                     tip: Some(visible_tip.clone()),
                     block_time_unix_seconds: 100,
                 }),
@@ -1393,7 +1394,10 @@ mod tests {
             visible_tip: Some(visible_tip.clone()),
             ..Default::default()
         };
-        assert!(indexed_tip_matches_chain_epoch(&freshness, &matching_epoch));
+        assert!(materialized_tip_matches_chain_epoch(
+            &freshness,
+            &matching_epoch
+        ));
 
         let displaced_epoch = zinder_proto::v1::chain::ChainEpoch {
             visible_tip: Some(zinder_proto::v1::chain::BlockTip {
@@ -1402,7 +1406,7 @@ mod tests {
             }),
             ..Default::default()
         };
-        assert!(!indexed_tip_matches_chain_epoch(
+        assert!(!materialized_tip_matches_chain_epoch(
             &freshness,
             &displaced_epoch
         ));

@@ -12,9 +12,9 @@ use zinder_core::wire::{
     encode_rpc_transaction_id_hex,
 };
 use zinder_core::{
-    BlockHeight, BlockHeightRange, BlockSelector, ChainEpoch, ChainEpochId, CompactPool,
-    MAX_TRANSPARENT_ADDRESSES_PER_BATCH, Network, RawTransactionBytes, ShieldedProtocol,
-    SubtreeRootIndex, SubtreeRootRange, TransactionId, TransparentLockHash,
+    BlockHeight, BlockHeightRange, BlockSelector, ChainCoverage, ChainEpoch, ChainEpochId,
+    CompactPool, MAX_TRANSPARENT_ADDRESSES_PER_BATCH, Network, RawTransactionBytes,
+    ShieldedProtocol, SubtreeRootIndex, SubtreeRootRange, TransactionId, TransparentLockHash,
 };
 use zinder_proto::{
     capabilities, status_for_reason, status_with_reason,
@@ -58,15 +58,15 @@ use super::compact_block_stream_limit::{
 };
 use super::encode::{
     WalletEndpointMetadata, address_lookup_to_lock_hash, build_block_header_response,
-    build_block_id_response, build_broadcast_transaction_response, build_chain_view_message,
-    build_compact_block_response, build_full_block_message, build_full_block_response,
+    build_block_id_response, build_broadcast_transaction_response, build_compact_block_response,
+    build_data_coverage_policy_message, build_full_block_message, build_full_block_response,
     build_network_upgrade_activations_response, build_node_capabilities_descriptor,
     build_settled_tip_block_response, build_subtree_roots_response,
     build_transaction_status_response, build_transparent_address_tx_ids_chunk,
     build_transparent_address_tx_ids_header, build_transparent_outpoint_spend_status_response,
     build_transparent_unspent_output_message, build_transparent_unspent_outputs_header,
     build_tree_state_response, build_visible_tip_block_response, build_wallet_server_info,
-    compact_blocks_in_range_header, compact_blocks_in_range_item,
+    chain_view_message, compact_blocks_in_range_header, compact_blocks_in_range_item,
 };
 use super::request_limits::MAX_COMPACT_RANGE_POOLS;
 use super::shutdown_stream::end_on_shutdown;
@@ -362,6 +362,7 @@ impl<QueryApi: WalletQueryApi> NativeIndexGrpcAdapter<QueryApi> {
         response: TransparentAddressUnspentOutputs,
     ) -> Response<TransparentUnspentOutputsStream> {
         let header = Ok(build_transparent_unspent_outputs_header(
+            self.coverage(&response.chain_epoch),
             response.chain_epoch,
         ));
         let outputs = response.map(|output| {
@@ -473,7 +474,7 @@ where
         );
         let response = slot.clone().hold_during(open).await.map_err(query_status)?;
         let header = stream::once(Ok(chain::CompactNullifiersInRangeChunk {
-            body: Some(Body::Header(build_chain_view_message(response.chain_epoch))),
+            body: Some(Body::Header(self.chain_view(response.chain_epoch))),
         }));
         let blocks = ReceiverStream::new(response.blocks).map(move |block| {
             let _stream_slot = &slot;
@@ -509,7 +510,9 @@ where
             self.query_api
                 .visible_tip_block(at_epoch_id)
                 .await
-                .map(build_visible_tip_block_response),
+                .map(|response| {
+                    build_visible_tip_block_response(self.coverage(&response.chain_epoch), response)
+                }),
         )
     }
 
@@ -524,7 +527,9 @@ where
             self.query_api
                 .settled_tip_block(at_epoch_id)
                 .await
-                .map(build_settled_tip_block_response),
+                .map(|response| {
+                    build_settled_tip_block_response(self.coverage(&response.chain_epoch), response)
+                }),
         )
     }
 
@@ -539,7 +544,12 @@ where
             self.query_api
                 .compact_block_at(BlockHeight::new(request.height), at_epoch_id)
                 .await
-                .map(|compact_block| build_compact_block_response(&compact_block)),
+                .map(|compact_block| {
+                    build_compact_block_response(
+                        self.coverage(&compact_block.chain_epoch),
+                        &compact_block,
+                    )
+                }),
         )
     }
 
@@ -554,7 +564,9 @@ where
             self.query_api
                 .full_block_at(BlockHeight::new(request.height), at_epoch_id)
                 .await
-                .map(build_full_block_response),
+                .map(|response| {
+                    build_full_block_response(self.coverage(&response.chain_epoch), response)
+                }),
         )
     }
 
@@ -570,7 +582,9 @@ where
             self.query_api
                 .block_id_by_selector(selector, at_epoch)
                 .await
-                .map(build_block_id_response),
+                .map(|response| {
+                    build_block_id_response(self.coverage(&response.chain_epoch), response)
+                }),
         )
     }
 
@@ -586,7 +600,9 @@ where
             self.query_api
                 .block_header_by_selector(selector, at_epoch)
                 .await
-                .map(|response| build_block_header_response(&response)),
+                .map(|response| {
+                    build_block_header_response(self.coverage(&response.chain_epoch), &response)
+                }),
         )
     }
 
@@ -614,7 +630,8 @@ where
                 let chain_epoch = status.chain_epoch;
                 // `None` is a proven canonical absence at `chain_epoch`.
                 if let Some(response) =
-                    build_transaction_status_response(status).map_err(query_status)?
+                    build_transaction_status_response(self.coverage(&chain_epoch), status)
+                        .map_err(query_status)?
                 {
                     return Ok(Response::new(response));
                 }
@@ -700,6 +717,7 @@ where
         }
         .map_err(query_status)?;
         let header = stream::once(Ok(compact_blocks_in_range_header(
+            self.coverage(&compact_block_stream.chain_epoch),
             compact_block_stream.chain_epoch,
         )));
         // The item closure keeps the slot while the client holds the stream,
@@ -740,7 +758,7 @@ where
             .full_blocks_in_range(block_range, at_epoch)
             .await
             .map_err(query_status)?;
-        let chain_view = build_chain_view_message(full_block_stream.chain_epoch);
+        let chain_view = self.chain_view(full_block_stream.chain_epoch);
         let full_block_chunks = ReceiverStream::new(full_block_stream.blocks).map(move |block| {
             block
                 .map(|block_blob| chain::FullBlocksInRangeChunk {
@@ -764,7 +782,9 @@ where
             self.query_api
                 .tree_state_at(BlockHeight::new(request.height), at_epoch_id)
                 .await
-                .and_then(|tree_state| build_tree_state_response(&tree_state)),
+                .and_then(|tree_state| {
+                    build_tree_state_response(self.coverage(&tree_state.chain_epoch), &tree_state)
+                }),
         )
     }
 
@@ -782,7 +802,9 @@ where
             self.query_api
                 .latest_tree_state_checkpoint(at_epoch_id)
                 .await
-                .and_then(|tree_state| build_tree_state_response(&tree_state)),
+                .and_then(|tree_state| {
+                    build_tree_state_response(self.coverage(&tree_state.chain_epoch), &tree_state)
+                }),
         )
     }
 
@@ -809,7 +831,12 @@ where
             self.query_api
                 .subtree_roots(subtree_root_range, at_epoch)
                 .await
-                .and_then(|subtree_roots| build_subtree_roots_response(&subtree_roots)),
+                .and_then(|subtree_roots| {
+                    build_subtree_roots_response(
+                        self.coverage(&subtree_roots.chain_epoch),
+                        &subtree_roots,
+                    )
+                }),
         )
     }
 
@@ -931,6 +958,13 @@ where
                 .map(str::to_owned)
                 .collect();
         }
+        // A replacement store can change retention, so the policy is read
+        // from the current serving data too.
+        server_info.data_coverage = self
+            .query_api
+            .data_coverage_policy()
+            .as_ref()
+            .map(build_data_coverage_policy_message);
         Ok(Response::new(chain::ServerInfoResponse {
             info: Some(server_info),
         }))
@@ -976,7 +1010,7 @@ where
             .await
             .map_err(query_status)?;
         Ok(Response::new(wallet::TransparentAddressBalancesResponse {
-            chain_view: Some(build_chain_view_message(balance.chain_epoch)),
+            chain_view: Some(self.chain_view(balance.chain_epoch)),
             confirmed_zat: balance.confirmed_zat,
             address_count: balance.address_count,
         }))
@@ -1042,6 +1076,7 @@ where
             .await
             .map_err(query_status)?;
         let header = Ok(build_transparent_address_tx_ids_header(
+            self.coverage(&response.chain_epoch),
             response.chain_epoch,
         ));
         let next_cursor_bytes = response
@@ -1084,7 +1119,11 @@ where
                 .transparent_outpoint_spend_status(outpoints.clone(), at_epoch_id)
                 .await
                 .map(|response| {
-                    build_transparent_outpoint_spend_status_response(&outpoints, response)
+                    build_transparent_outpoint_spend_status_response(
+                        self.coverage(&response.chain_epoch),
+                        &outpoints,
+                        response,
+                    )
                 }),
         )
     }
@@ -1224,6 +1263,18 @@ where
         .await;
         record_proxy_outcome(operation, started_at, &outcome);
         outcome
+    }
+}
+
+impl<QueryApi: WalletQueryApi> NativeIndexGrpcAdapter<QueryApi> {
+    /// Returns the coverage a response at `chain_epoch` states.
+    fn coverage(&self, chain_epoch: &ChainEpoch) -> Option<ChainCoverage> {
+        self.query_api.chain_coverage_at(chain_epoch)
+    }
+
+    /// Builds the chain view of a response at `chain_epoch`, with its coverage.
+    fn chain_view(&self, chain_epoch: ChainEpoch) -> chain::ChainView {
+        chain_view_message(chain_epoch, self.coverage(&chain_epoch))
     }
 }
 

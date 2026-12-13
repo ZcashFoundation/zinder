@@ -298,6 +298,7 @@ fn settled_tip_view(
 
 fn chain_view_reporting(chain: &TestChain, epoch: u64, tips: TestTips) -> chain::ChainView {
     chain::ChainView {
+        coverage: None,
         chain_epoch: Some(chain::ChainEpoch {
             chain_epoch_id: epoch,
             network_name: zinder_core::wire::encode_zinder_native_chain_name(Network::ZcashRegtest)
@@ -316,7 +317,7 @@ fn chain_view_reporting(chain: &TestChain, epoch: u64, tips: TestTips) -> chain:
             orchard_commitment_tree_size: 0,
             ironwood_commitment_tree_size: 0,
         }),
-        indexed_tip: None,
+        materialized_tip: None,
         upstream_tip: None,
         materialized_views: None,
     }

@@ -2,7 +2,7 @@
 /// One named chain height with the block hash at that height.
 ///
 /// Reused for every `{role}_tip` in the chain-view family (`visible_tip`,
-/// `settled_tip`, `indexed_tip`) so the height/hash pairing has one shape.
+/// `settled_tip`, `materialized_tip`) so the height/hash pairing has one shape.
 #[allow(clippy::all)]
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct BlockTip {
@@ -58,7 +58,7 @@ pub struct ChainEpoch {
 /// actually answer for.
 #[allow(clippy::all)]
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
-pub struct IndexedTip {
+pub struct MaterializedTip {
     /// Materialized block tip.
     #[prost(message, optional, tag = "1")]
     pub tip: ::core::option::Option<BlockTip>,
@@ -94,7 +94,7 @@ pub struct UpstreamTip {
 /// the materialized-view status into one shape so a consumer reads chain state the
 /// same way on every surface. See ADR-0019.
 #[allow(clippy::all)]
-#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+#[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ChainView {
     /// Chain epoch this response was produced from.
     #[prost(message, optional, tag = "1")]
@@ -103,7 +103,7 @@ pub struct ChainView {
     /// materialized-view store, and cold starts before the first materialized block, leave
     /// it unset. Absent means "unknown", never "at tip".
     #[prost(message, optional, tag = "2")]
-    pub indexed_tip: ::core::option::Option<IndexedTip>,
+    pub materialized_tip: ::core::option::Option<MaterializedTip>,
     /// Upstream node's view of the chain at response-construction time. Optional
     /// because the source-plane probe is async; an early response may fire before
     /// the first probe completes.
@@ -112,6 +112,83 @@ pub struct ChainView {
     /// Materialized-view status. Absent on responses without materialized views.
     #[prost(message, optional, tag = "4")]
     pub materialized_views: ::core::option::Option<MaterializedViewStatus>,
+    /// Data coverage behind this response, stated at `chain_epoch`. Absent means
+    /// the server does not state coverage for this response; a consumer then
+    /// treats every data class as not covered.
+    #[prost(message, optional, tag = "5")]
+    pub coverage: ::core::option::Option<ChainCoverage>,
+}
+/// Retention of one data class: every height from `first_height` through
+/// `chain_epoch.visible_tip` is covered.
+#[allow(clippy::all)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct DataClassCoverage {
+    /// Covered data class.
+    #[prost(enumeration = "DataClass", tag = "1")]
+    pub data_class: i32,
+    /// First covered height. At or above `ChainCoverage.history_floor_height`.
+    #[prost(uint32, tag = "2")]
+    pub first_height: u32,
+}
+/// Marker for a store that has sealed no settled segment at or below the
+/// response's settled tip.
+#[allow(clippy::all)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct NothingSealed {}
+/// Oldest retained event of one chain-event family.
+#[allow(clippy::all)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct ChainEventFloor {
+    /// Event family the floor applies to.
+    #[prost(enumeration = "ChainEventStreamFamily", tag = "1")]
+    pub family: i32,
+    /// Lowest `ChainEventEnvelope.event_sequence` the family still retains. A
+    /// cursor taken at sequence `s` resumes without a rebuild while `s + 1` is
+    /// at or above this floor.
+    #[prost(uint64, tag = "2")]
+    pub oldest_retained_event_sequence: u64,
+}
+/// Data coverage of one response, stated at its `ChainView.chain_epoch`.
+///
+/// Coverage is ordered `sealed_tip <= settled_tip <= visible_tip`, and every
+/// covered class is contiguous from its first height through the visible tip.
+/// A class missing from `classes` is not covered by this response. The event
+/// floors are those of the reader that answered, which can be newer than the
+/// response's chain epoch.
+#[allow(clippy::all)]
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ChainCoverage {
+    /// First height of retained canonical history: 1 for a store built from
+    /// genesis, or the height after the checkpoint a store was bootstrapped
+    /// from. No class is covered below it.
+    #[prost(uint32, tag = "1")]
+    pub history_floor_height: u32,
+    /// Covered data classes, each with its first covered height.
+    #[prost(message, repeated, tag = "2")]
+    pub classes: ::prost::alloc::vec::Vec<DataClassCoverage>,
+    /// Oldest retained event of each chain-event family the server serves.
+    #[prost(message, repeated, tag = "5")]
+    pub event_floors: ::prost::alloc::vec::Vec<ChainEventFloor>,
+    /// Physical sealing of settled history. Exactly one arm is set. A consumer
+    /// treats a coverage without one as malformed, and so as unknown.
+    #[prost(oneof = "chain_coverage::Sealing", tags = "3, 4")]
+    pub sealing: ::core::option::Option<chain_coverage::Sealing>,
+}
+/// Nested message and enum types in `ChainCoverage`.
+pub mod chain_coverage {
+    /// Physical sealing of settled history. Exactly one arm is set. A consumer
+    /// treats a coverage without one as malformed, and so as unknown.
+    #[allow(clippy::all)]
+    #[derive(Clone, PartialEq, Eq, Hash, ::prost::Oneof)]
+    pub enum Sealing {
+        /// Highest block whose settled segment is sealed, at or below
+        /// `chain_epoch.settled_tip`.
+        #[prost(message, tag = "3")]
+        SealedTip(super::BlockId),
+        /// No settled segment is sealed at or below `chain_epoch.settled_tip`.
+        #[prost(message, tag = "4")]
+        NothingSealed(super::NothingSealed),
+    }
 }
 /// Operator-facing materialized-view summary.
 ///
@@ -144,7 +221,7 @@ pub struct BlockId {
 }
 /// Visible-tip block identity response bound to one chain epoch.
 #[allow(clippy::all)]
-#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+#[derive(Clone, PartialEq, ::prost::Message)]
 pub struct VisibleTipBlockResponse {
     /// Cross-plane chain-state envelope for this response (ADR-0019, field tag 1).
     #[prost(message, optional, tag = "1")]
@@ -173,7 +250,7 @@ pub struct VisibleTipBlockRequest {
 /// Settled-tip block metadata response bound to one chain epoch. Returns the
 /// block at the chain epoch's settlement watermark.
 #[allow(clippy::all)]
-#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+#[derive(Clone, PartialEq, ::prost::Message)]
 pub struct SettledTipBlockResponse {
     /// Cross-plane chain-state envelope for this response (ADR-0019, field tag 1).
     #[prost(message, optional, tag = "1")]
@@ -249,7 +326,7 @@ pub struct BlockSelectorRequest {
 }
 /// Block-identity resolver response bound to one chain epoch.
 #[allow(clippy::all)]
-#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+#[derive(Clone, PartialEq, ::prost::Message)]
 pub struct BlockIdResponse {
     /// Cross-plane chain-state envelope for this response (ADR-0019, field tag 1).
     #[prost(message, optional, tag = "1")]
@@ -294,7 +371,7 @@ pub struct BlockHeader {
 }
 /// Block-header read response bound to one chain epoch.
 #[allow(clippy::all)]
-#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+#[derive(Clone, PartialEq, ::prost::Message)]
 pub struct BlockHeaderResponse {
     /// Cross-plane chain-state envelope for this response (ADR-0019, field tag 1).
     #[prost(message, optional, tag = "1")]
@@ -560,7 +637,7 @@ pub struct FullBlockRequest {
 }
 /// Single full block response bound to one chain epoch.
 #[allow(clippy::all)]
-#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+#[derive(Clone, PartialEq, ::prost::Message)]
 pub struct FullBlockResponse {
     /// Cross-plane chain-state envelope for this response (ADR-0019, field tag 1).
     #[prost(message, optional, tag = "1")]
@@ -594,7 +671,7 @@ pub struct FullBlocksInRangeRequest {
 }
 /// Streamed full block range chunk bound to one chain epoch.
 #[allow(clippy::all)]
-#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+#[derive(Clone, PartialEq, ::prost::Message)]
 pub struct FullBlocksInRangeChunk {
     /// Cross-plane chain-state envelope for this chunk (ADR-0019, field tag 1).
     #[prost(message, optional, tag = "1")]
@@ -927,7 +1004,7 @@ pub struct LatestTreeStateCheckpointRequest {
 }
 /// Checkpoint tree-state response bound to one chain epoch.
 #[allow(clippy::all)]
-#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+#[derive(Clone, PartialEq, ::prost::Message)]
 pub struct TreeStateResponse {
     /// Cross-plane chain-state envelope for this response (ADR-0019, field tag 1).
     #[prost(message, optional, tag = "1")]
@@ -1264,7 +1341,7 @@ pub struct ChainReorged {
 }
 /// Cursor-bound chain event envelope.
 #[allow(clippy::all)]
-#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+#[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ChainEventEnvelope {
     /// Opaque StreamCursorTokenV1 bytes for resuming strictly after this event.
     #[prost(bytes = "vec", tag = "1")]
@@ -1302,7 +1379,7 @@ pub mod chain_event_envelope {
 /// consumer's behavior (reorg depth, upstream-node capability snapshot, and
 /// canonical artifact schema version).
 #[allow(clippy::all)]
-#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+#[derive(Clone, PartialEq, ::prost::Message)]
 pub struct IndexServerInfo {
     /// Cross-service identity and capability descriptor.
     #[prost(message, optional, tag = "1")]
@@ -1319,6 +1396,39 @@ pub struct IndexServerInfo {
     /// verification, and when no node is configured.
     #[prost(message, optional, tag = "8")]
     pub node: ::core::option::Option<NodeCapabilitiesDescriptor>,
+    /// Static data coverage of the deployment. Absent when the server does not
+    /// state it. Each response states its moving coverage in
+    /// `ChainView.coverage`.
+    #[prost(message, optional, tag = "9")]
+    pub data_coverage: ::core::option::Option<DataCoveragePolicy>,
+}
+/// Data classes one method leaves out of the data it returns.
+#[allow(clippy::all)]
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct MethodOmission {
+    /// Capability string that names the method, such as
+    /// `chain.read.compact_block_range_v3`.
+    #[prost(string, tag = "1")]
+    pub capability: ::prost::alloc::string::String,
+    /// Classes the method's responses omit.
+    #[prost(enumeration = "DataClass", repeated, tag = "2")]
+    pub omitted_classes: ::prost::alloc::vec::Vec<i32>,
+}
+/// Static data coverage of a deployment, stated in discovery.
+#[allow(clippy::all)]
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct DataCoveragePolicy {
+    /// Data classes the deployment serves. `DATA_CLASS_FULL_BLOCKS` is present
+    /// only when it retains raw blocks and transaction bytes.
+    #[prost(enumeration = "DataClass", repeated, tag = "1")]
+    pub served_classes: ::prost::alloc::vec::Vec<i32>,
+    /// How much canonical history the deployment keeps.
+    #[prost(enumeration = "HistoryRetention", tag = "2")]
+    pub history_retention: i32,
+    /// Classes that methods otherwise carrying a class's data leave out, keyed
+    /// by the capability that names each method. Only served methods appear.
+    #[prost(message, repeated, tag = "3")]
+    pub method_omissions: ::prost::alloc::vec::Vec<MethodOmission>,
 }
 /// Broadcast node endpoint capability descriptor. Empty while no endpoint has
 /// passed first-contact verification, and when no node is configured.
@@ -1338,7 +1448,7 @@ pub struct NodeCapabilitiesDescriptor {
 pub struct ServerInfoRequest {}
 /// Server descriptor response.
 #[allow(clippy::all)]
-#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+#[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ServerInfoResponse {
     #[prost(message, optional, tag = "1")]
     pub info: ::core::option::Option<IndexServerInfo>,
@@ -1663,6 +1773,62 @@ pub struct ChainValuePoolsAtTipResponse {
     #[prost(message, optional, tag = "4")]
     pub source_tip: ::core::option::Option<BlockTip>,
 }
+/// A kind of chain data whose retention a response states.
+///
+/// A class names data, not a method. Discovery lists the classes a deployment
+/// serves, and each `ChainCoverage` states the heights it covers.
+#[allow(clippy::all)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum DataClass {
+    Unspecified = 0,
+    /// Block headers and block identities.
+    BlockHeaders = 1,
+    /// Compact blocks: shielded scan data and transparent script inputs and
+    /// outputs.
+    CompactBlocks = 2,
+    /// Raw blocks and the raw bytes of mined transactions. Served only by a
+    /// deployment that retains block and transaction blobs.
+    FullBlocks = 3,
+    /// Note commitment tree states and completed subtree roots.
+    TreeStates = 4,
+    /// Post-quantum inputs and outputs of version 7 transactions, block by
+    /// block. Compact blocks omit them.
+    PostQuantumData = 5,
+    /// Transparent and post-quantum address balances, unspent outputs, address
+    /// history, and outpoint spend status, served by `WalletIndex`.
+    TransparentAddressIndex = 6,
+}
+impl DataClass {
+    /// String value of the enum field names used in the ProtoBuf definition.
+    ///
+    /// The values are not transformed in any way and thus are considered stable
+    /// (if the ProtoBuf definition does not change) and safe for programmatic use.
+    pub fn as_str_name(&self) -> &'static str {
+        match self {
+            Self::Unspecified => "DATA_CLASS_UNSPECIFIED",
+            Self::BlockHeaders => "DATA_CLASS_BLOCK_HEADERS",
+            Self::CompactBlocks => "DATA_CLASS_COMPACT_BLOCKS",
+            Self::FullBlocks => "DATA_CLASS_FULL_BLOCKS",
+            Self::TreeStates => "DATA_CLASS_TREE_STATES",
+            Self::PostQuantumData => "DATA_CLASS_POST_QUANTUM_DATA",
+            Self::TransparentAddressIndex => "DATA_CLASS_TRANSPARENT_ADDRESS_INDEX",
+        }
+    }
+    /// Creates an enum from field names used in the ProtoBuf definition.
+    pub fn from_str_name(value: &str) -> ::core::option::Option<Self> {
+        match value {
+            "DATA_CLASS_UNSPECIFIED" => Some(Self::Unspecified),
+            "DATA_CLASS_BLOCK_HEADERS" => Some(Self::BlockHeaders),
+            "DATA_CLASS_COMPACT_BLOCKS" => Some(Self::CompactBlocks),
+            "DATA_CLASS_FULL_BLOCKS" => Some(Self::FullBlocks),
+            "DATA_CLASS_TREE_STATES" => Some(Self::TreeStates),
+            "DATA_CLASS_POST_QUANTUM_DATA" => Some(Self::PostQuantumData),
+            "DATA_CLASS_TRANSPARENT_ADDRESS_INDEX" => Some(Self::TransparentAddressIndex),
+            _ => None,
+        }
+    }
+}
 /// Materialized-view lifecycle. Separates healthy replay from stalled replay,
 /// which a block-count lag alone cannot express.
 #[allow(clippy::all)]
@@ -1880,6 +2046,40 @@ impl ChainEventStreamFamily {
         match value {
             "CHAIN_EVENT_STREAM_FAMILY_VISIBLE" => Some(Self::Visible),
             "CHAIN_EVENT_STREAM_FAMILY_SETTLED" => Some(Self::Settled),
+            _ => None,
+        }
+    }
+}
+/// How much canonical history a deployment keeps.
+#[allow(clippy::all)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum HistoryRetention {
+    Unspecified = 0,
+    /// Every block from height 1 through the visible tip.
+    FromGenesis = 1,
+    /// Every block after the checkpoint the store was bootstrapped from.
+    /// `ChainCoverage.history_floor_height` names the first one.
+    FromCheckpoint = 2,
+}
+impl HistoryRetention {
+    /// String value of the enum field names used in the ProtoBuf definition.
+    ///
+    /// The values are not transformed in any way and thus are considered stable
+    /// (if the ProtoBuf definition does not change) and safe for programmatic use.
+    pub fn as_str_name(&self) -> &'static str {
+        match self {
+            Self::Unspecified => "HISTORY_RETENTION_UNSPECIFIED",
+            Self::FromGenesis => "HISTORY_RETENTION_FROM_GENESIS",
+            Self::FromCheckpoint => "HISTORY_RETENTION_FROM_CHECKPOINT",
+        }
+    }
+    /// Creates an enum from field names used in the ProtoBuf definition.
+    pub fn from_str_name(value: &str) -> ::core::option::Option<Self> {
+        match value {
+            "HISTORY_RETENTION_UNSPECIFIED" => Some(Self::Unspecified),
+            "HISTORY_RETENTION_FROM_GENESIS" => Some(Self::FromGenesis),
+            "HISTORY_RETENTION_FROM_CHECKPOINT" => Some(Self::FromCheckpoint),
             _ => None,
         }
     }

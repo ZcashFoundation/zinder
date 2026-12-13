@@ -4,6 +4,7 @@
 )]
 
 mod compact_block_ranges;
+mod data_coverage;
 mod range_admission;
 mod range_rewind;
 mod snapshot_settlement_ceiling;
@@ -926,8 +927,9 @@ fn chain_event_message(
         cursor,
         event_sequence,
         chain_view: Some(chain::ChainView {
+            coverage: None,
             chain_epoch: Some(zinder_proto::wire::chain_epoch_message(chain_epoch)),
-            indexed_tip: None,
+            materialized_tip: None,
             upstream_tip: None,
             materialized_views: None,
         }),

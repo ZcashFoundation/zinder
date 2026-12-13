@@ -59,6 +59,7 @@ fn epoch_settled_at(settled: u32) -> Result<ChainEpoch> {
 
 fn chain_view(epoch: ChainEpoch) -> chain::ChainView {
     chain::ChainView {
+        coverage: None,
         chain_epoch: Some(chain_epoch_message(epoch)),
         ..Default::default()
     }

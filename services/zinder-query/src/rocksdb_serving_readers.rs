@@ -21,10 +21,11 @@ use parking_lot::RwLock;
 use tokio::sync::OnceCell;
 use zinder_core::{
     BlockBlobArtifact, BlockFinalNoteCommitmentRoots, BlockHash, BlockHeaderArtifact, BlockHeight,
-    BlockHeightRange, CanonicalBlockFacts, CanonicalHistoryBounds, ChainEpoch, ChainEpochId,
-    CompactBlock, DisplacedBlock, DisplacedBlockArchiveCoverage, FinalNoteCommitmentRoot, Network,
-    NetworkUpgradeActivations, SubtreeRootArtifact, SubtreeRootRange, TransactionId,
-    TransactionLocation, TransparentLockHash, TransparentOutPoint, TransparentOutpointSpendStatus,
+    BlockHeightRange, BlockId, CanonicalBlockFacts, CanonicalHistoryBounds, ChainEpoch,
+    ChainEpochId, CompactBlock, DisplacedBlock, DisplacedBlockArchiveCoverage,
+    FinalNoteCommitmentRoot, Network, NetworkUpgradeActivations, SubtreeRootArtifact,
+    SubtreeRootRange, TransactionId, TransactionLocation, TransparentLockHash, TransparentOutPoint,
+    TransparentOutpointSpendStatus,
 };
 use zinder_store::{
     ArtifactFamily, BlockHashLookup, CanonicalActivationSchedule, CanonicalEventFence,
@@ -64,16 +65,20 @@ pub struct RocksDbCanonicalReader {
 }
 
 /// State one reader generation shares with its clones.
-#[derive(Default)]
 struct GenerationState {
+    /// Last block of each settled segment sealed at admission, in height
+    /// order.
+    sealed_segment_ends: Arc<[BlockId]>,
+    /// Oldest chain event retained at admission.
+    oldest_retained_event_sequence: u64,
     latest_tree_state_checkpoint: OnceCell<Arc<CachedTreeState>>,
     #[cfg(test)]
     storage_reads: std::sync::atomic::AtomicUsize,
 }
 
 impl RocksDbCanonicalReader {
-    /// Admits `secondary` at its current fence, reading the chain epoch it
-    /// serves there on the calling thread.
+    /// Admits `secondary` at its current fence, reading the chain epoch and
+    /// event retention floor it serves there on the calling thread.
     ///
     /// The caller must not catch the secondary up while the reader holds it.
     /// Taking ownership of the handle, or of the only other `Arc` to it,
@@ -88,10 +93,19 @@ impl RocksDbCanonicalReader {
     ) -> Result<Self, StorageReadError> {
         let secondary = secondary.into();
         let chain_epoch = secondary.chain_epoch().map_err(canonical_read_error)?;
+        let oldest_retained_event_sequence = secondary
+            .canonical_event_retention_floor()
+            .map_err(canonical_read_error)?;
         Ok(Self {
+            generation: Arc::new(GenerationState {
+                sealed_segment_ends: secondary.sealed_segment_ends(),
+                oldest_retained_event_sequence,
+                latest_tree_state_checkpoint: OnceCell::new(),
+                #[cfg(test)]
+                storage_reads: std::sync::atomic::AtomicUsize::new(0),
+            }),
             secondary,
             chain_epoch,
-            generation: Arc::default(),
         })
     }
 
@@ -271,6 +285,8 @@ pub struct RocksDbLockedCanonicalReader {
     epoch_guard: LockedEpochGuard,
     history_bounds: CanonicalHistoryBounds,
     history_predecessor_digest: [u8; 32],
+    sealed_segment_ends: Arc<[BlockId]>,
+    oldest_retained_event_sequence: u64,
 }
 
 impl RocksDbLockedCanonicalReader {
@@ -291,6 +307,10 @@ impl RocksDbLockedCanonicalReader {
             epoch_guard: LockedEpochGuard::Exact(chain_epoch),
             history_bounds: guard.history_bounds(),
             history_predecessor_digest: guard.history_predecessor_digest(),
+            sealed_segment_ends: guard.sealed_segment_ends(),
+            oldest_retained_event_sequence: guard
+                .canonical_event_retention_floor()
+                .map_err(canonical_read_error)?,
             secondary,
         })
     }
@@ -1052,6 +1072,14 @@ impl_rocksdb_canonical_reader_ops!(RocksDbLockedCanonicalReader, {
     fn history_predecessor_digest(&self) -> Option<[u8; 32]> {
         Some(self.history_predecessor_digest)
     }
+
+    fn sealed_tip_at_or_below(&self, height: BlockHeight) -> Option<BlockId> {
+        sealed_tip_at_or_below(&self.sealed_segment_ends, height)
+    }
+
+    fn oldest_retained_event_sequence(&self) -> u64 {
+        self.oldest_retained_event_sequence
+    }
 });
 
 impl_rocksdb_canonical_reader_ops!(RocksDbCanonicalReader, {
@@ -1082,7 +1110,25 @@ impl_rocksdb_canonical_reader_ops!(RocksDbCanonicalReader, {
     fn history_predecessor_digest(&self) -> Option<[u8; 32]> {
         Some(self.secondary.history_predecessor_digest())
     }
+
+    fn sealed_tip_at_or_below(&self, height: BlockHeight) -> Option<BlockId> {
+        sealed_tip_at_or_below(&self.generation.sealed_segment_ends, height)
+    }
+
+    fn oldest_retained_event_sequence(&self) -> u64 {
+        self.generation.oldest_retained_event_sequence
+    }
 });
+
+/// Returns the highest of `sealed_segment_ends`, which are in height order,
+/// at or below `height`.
+fn sealed_tip_at_or_below(sealed_segment_ends: &[BlockId], height: BlockHeight) -> Option<BlockId> {
+    let ending_at_or_below = sealed_segment_ends.partition_point(|end| end.height <= height);
+    sealed_segment_ends
+        .get(..ending_at_or_below)?
+        .last()
+        .copied()
+}
 
 /// A [`WalletProjectionReader`] over one admitted `RocksDB` wallet secondary.
 ///

@@ -1,8 +1,11 @@
-//! The chain event conformance cases run against the `PostgreSQL` reader.
+//! The chain event and coverage conformance cases run against the
+//! `PostgreSQL` reader.
 //!
 //! Each harness keeps its store in its own schema of the database that
 //! `ZINDER_TEST_POSTGRES_DATABASE_URL` names, and drops the schema when it is
-//! dropped, so a reader it opens must not outlive it.
+//! dropped, so a reader it opens must not outlive it. Readers run as a role
+//! that may only use the schema and select from its tables, the privileges a
+//! production reader role holds.
 
 use std::{
     future::Future,
@@ -26,7 +29,9 @@ use zinder_testkit::{
     CanonicalBaseline, ChainFixture, canonical_live_blocks, postgres::drop_test_schema,
 };
 
-use super::{ReaderHarness, chain_event_conformance};
+use super::{
+    ReaderHarness, chain_event_conformance, coverage_conformance, sealed_segment_conformance,
+};
 
 const DATABASE_URL_VARIABLE: &str = "ZINDER_TEST_POSTGRES_DATABASE_URL";
 const CURSOR_AUTH_KEY: [u8; 32] = [0x42; 32];
@@ -158,7 +163,7 @@ impl ReaderHarness for PostgresReaderHarness {
 
     fn canonical_reader(&mut self) -> eyre::Result<PostgresCanonicalReader> {
         let config = PostgresReaderConfig::new(
-            self.schema.pool_config(),
+            self.schema.reader_pool_config()?,
             Arc::clone(&self.blob_store),
             self.activations.network(),
         );
@@ -197,14 +202,57 @@ impl TestSchema {
         pool
     }
 
+    /// Pool settings of a reader that holds only `USAGE` on the schema and
+    /// `SELECT` on the tables it has now.
+    fn reader_pool_config(&self) -> eyre::Result<PostgresPoolConfig> {
+        let role = self.reader_role();
+        block_on(self.execute(&format!(
+            "DO $$ BEGIN CREATE ROLE {role}; \
+             EXCEPTION WHEN duplicate_object THEN NULL; END $$; \
+             GRANT {role} TO CURRENT_USER; \
+             GRANT USAGE ON SCHEMA {schema} TO {role}; \
+             GRANT SELECT ON ALL TABLES IN SCHEMA {schema} TO {role};",
+            schema = self.name,
+        )))?;
+        let separator = if self.database_url.contains('?') {
+            '&'
+        } else {
+            '?'
+        };
+        let mut pool = PostgresPoolConfig::new(
+            format!("{}{separator}options=-crole%3D{role}", self.database_url).into(),
+            &self.name,
+        );
+        pool.ssl_mode = PostgresSslMode::Prefer;
+        Ok(pool)
+    }
+
+    fn reader_role(&self) -> String {
+        format!("{}_reader", self.name)
+    }
+
     async fn drop_schema(&self) -> eyre::Result<()> {
         let (client, connection) =
             tokio_postgres::connect(&self.database_url, tokio_postgres::NoTls).await?;
         let driver = tokio::spawn(connection);
         let dropped = drop_test_schema(&client, &self.name).await;
+        let role_dropped = client
+            .batch_execute(&format!("DROP ROLE IF EXISTS {}", self.reader_role()))
+            .await;
         drop(client);
         driver.abort();
-        Ok(dropped?)
+        dropped?;
+        Ok(role_dropped?)
+    }
+
+    async fn execute(&self, statements: &str) -> eyre::Result<()> {
+        let (client, connection) =
+            tokio_postgres::connect(&self.database_url, tokio_postgres::NoTls).await?;
+        let driver = tokio::spawn(connection);
+        let executed = client.batch_execute(statements).await;
+        drop(client);
+        driver.abort();
+        Ok(executed?)
     }
 }
 
@@ -228,6 +276,17 @@ fn block_on<F: Future>(future: F) -> F::Output {
 
 mod chain_event_cases {
     super::chain_event_conformance!(
+        #[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+        super::PostgresReaderHarness
+    );
+}
+
+mod coverage_cases {
+    super::coverage_conformance!(
+        #[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+        super::PostgresReaderHarness
+    );
+    super::sealed_segment_conformance!(
         #[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
         super::PostgresReaderHarness
     );

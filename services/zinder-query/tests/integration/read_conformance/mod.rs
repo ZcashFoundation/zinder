@@ -26,6 +26,7 @@ use zinder_testkit::{CanonicalBaseline, ChainFixture};
 
 pub(crate) mod canonical;
 pub(crate) mod chain_events;
+pub(crate) mod coverage;
 mod in_memory;
 mod postgres;
 mod rocksdb;
@@ -131,6 +132,34 @@ macro_rules! chain_event_conformance {
     };
 }
 
+/// Instantiates the coverage cases every engine answers alike as tests
+/// against `$harness`, each ignored with `$reason` when given.
+macro_rules! coverage_conformance {
+    ($(#[ignore = $reason:literal])? $harness:ty) => {
+        $crate::integration::read_conformance::conformance_cases!(
+            $(#[ignore = $reason])?
+            $harness,
+            coverage,
+            the_sealed_tip_is_a_settled_block_at_or_below_the_height,
+            the_event_floor_is_the_one_admitted_with_the_reader,
+        );
+    };
+}
+
+/// Instantiates the sealed-segment coverage case as a test against
+/// `$harness`, an engine that seals settled segments, ignored with
+/// `$reason` when given.
+macro_rules! sealed_segment_conformance {
+    ($(#[ignore = $reason:literal])? $harness:ty) => {
+        $crate::integration::read_conformance::conformance_cases!(
+            $(#[ignore = $reason])?
+            $harness,
+            coverage,
+            a_full_settled_segment_seals_its_last_block,
+        );
+    };
+}
+
 /// Instantiates every wallet conformance case as a test against
 /// `$harness`.
 macro_rules! wallet_reader_conformance {
@@ -188,6 +217,6 @@ macro_rules! stateless_serving_conformance {
 }
 
 pub(crate) use {
-    canonical_reader_conformance, chain_event_conformance, conformance_cases,
-    stateless_serving_conformance, wallet_reader_conformance,
+    canonical_reader_conformance, chain_event_conformance, conformance_cases, coverage_conformance,
+    sealed_segment_conformance, stateless_serving_conformance, wallet_reader_conformance,
 };

@@ -10,17 +10,19 @@ use zinder_source::{
 };
 
 use crate::{
-    BlockHeaderAtEpoch, BlockIdAtEpoch, ChainEvents, CompactBlockAtEpoch, FullBlock,
-    NativeWalletEndpointCapabilities, QueryError, SettledTipBlock, SubtreeRoots, TransactionStatus,
-    TransparentOutpointSpendStatuses, TreeState, UpstreamNodeCapabilities, VisibleTipBlock,
+    BlockHeaderAtEpoch, BlockIdAtEpoch, ChainEvents, CompactBlockAtEpoch, DataCoveragePolicy,
+    FullBlock, NativeWalletEndpointCapabilities, QueryError, SettledTipBlock, SubtreeRoots,
+    TransactionStatus, TransparentOutpointSpendStatuses, TreeState, UpstreamNodeCapabilities,
+    VisibleTipBlock,
 };
 use zinder_core::{
     BlockBlobArtifact, BlockHeight, BroadcastAccepted, BroadcastDuplicate,
     BroadcastInvalidEncoding, BroadcastQueued, BroadcastRejected, BroadcastRejectionReason,
-    BroadcastUnknown, ChainEpoch, CompactBlock, MinedTransactionChainContext, Network,
-    NetworkUpgradeActivations, ShieldedProtocol, SubtreeRootArtifact, TransactionBroadcastOutcome,
-    TransactionLocation, TransparentAddressTxIndexArtifact, TransparentLock, TransparentLockHash,
-    TransparentOutPoint, TransparentUnspentOutput, TxStatus,
+    BroadcastUnknown, ChainCoverage, ChainEpoch, CompactBlock, DataClass,
+    MinedTransactionChainContext, Network, NetworkUpgradeActivations, ShieldedProtocol,
+    SubtreeRootArtifact, TransactionBroadcastOutcome, TransactionLocation,
+    TransparentAddressTxIndexArtifact, TransparentLock, TransparentLockHash, TransparentOutPoint,
+    TransparentUnspentOutput, TxStatus,
     wire::{
         TransparentAddressError, TransparentAddressTextError, TransparentAddressTextKind,
         encode_rpc_block_hash_hex, encode_rpc_merkle_root_hex, encode_rpc_transaction_id_hex,
@@ -29,10 +31,24 @@ use zinder_core::{
 };
 use zinder_proto::v1::{chain, ops, wallet};
 use zinder_proto::wire::{
-    compact_block_message, mempool_entry_message, transparent_outpoint_spend_status_entry_message,
+    chain_coverage_message, compact_block_message, encode_data_class, encode_history_retention,
+    mempool_entry_message, transparent_outpoint_spend_status_entry_message,
     transparent_unspent_output_message,
 };
-pub(super) use zinder_store::chain_view_message as build_chain_view_message;
+use zinder_store::chain_view_message as build_chain_view_message;
+
+/// Builds the [`chain::ChainView`] of a response at `chain_epoch`, stating
+/// `coverage` when the query states it.
+#[must_use]
+pub(super) fn chain_view_message(
+    chain_epoch: ChainEpoch,
+    coverage: Option<ChainCoverage>,
+) -> chain::ChainView {
+    chain::ChainView {
+        coverage: coverage.as_ref().map(chain_coverage_message),
+        ..build_chain_view_message(chain_epoch)
+    }
+}
 use zinder_store::{ChainEventEncodeError, chain_event_envelope_message};
 
 /// Encodes the configured node's advertised network-upgrade schedule.
@@ -110,6 +126,31 @@ pub(super) fn build_wallet_server_info(
         schema_version: metadata.schema_version,
         reorg_window_blocks: metadata.reorg_window_blocks,
         node: Some(build_node_capabilities_descriptor(upstream)),
+        data_coverage: None,
+    }
+}
+
+/// Encodes the data coverage policy discovery states.
+pub(super) fn build_data_coverage_policy_message(
+    policy: &DataCoveragePolicy,
+) -> chain::DataCoveragePolicy {
+    let encode_classes = |classes: &[DataClass]| {
+        classes
+            .iter()
+            .map(|class| i32::from(encode_data_class(*class)))
+            .collect()
+    };
+    chain::DataCoveragePolicy {
+        served_classes: encode_classes(&policy.served_classes),
+        history_retention: encode_history_retention(policy.history_retention).into(),
+        method_omissions: policy
+            .method_omissions
+            .iter()
+            .map(|omission| chain::MethodOmission {
+                capability: omission.capability.to_owned(),
+                omitted_classes: encode_classes(&omission.omitted_classes),
+            })
+            .collect(),
     }
 }
 
@@ -130,11 +171,12 @@ pub(super) fn build_node_capabilities_descriptor(
 
 /// Encodes one spend-status entry per requested outpoint, in request order.
 pub(super) fn build_transparent_outpoint_spend_status_response(
+    coverage: Option<ChainCoverage>,
     outpoints: &[TransparentOutPoint],
     response: TransparentOutpointSpendStatuses,
 ) -> wallet::TransparentOutpointSpendStatusResponse {
     wallet::TransparentOutpointSpendStatusResponse {
-        chain_view: Some(build_chain_view_message(response.chain_epoch)),
+        chain_view: Some(chain_view_message(response.chain_epoch, coverage)),
         entries: outpoints
             .iter()
             .zip(response.statuses)
@@ -241,11 +283,12 @@ fn invalid_address(text: &str, wrong_network: bool, not_receivable: bool) -> Que
 /// whole tx-history stream.
 #[must_use]
 pub(super) fn build_transparent_address_tx_ids_header(
+    coverage: Option<ChainCoverage>,
     chain_epoch: ChainEpoch,
 ) -> wallet::TransparentAddressTxIdsChunk {
     wallet::TransparentAddressTxIdsChunk {
         body: Some(wallet::transparent_address_tx_ids_chunk::Body::Header(
-            build_chain_view_message(chain_epoch),
+            chain_view_message(chain_epoch, coverage),
         )),
     }
 }
@@ -272,10 +315,13 @@ pub(super) fn build_transparent_address_tx_ids_chunk(
 /// Builds the leading `CompactBlocksInRange` chunk carrying the chain epoch
 /// that answers the whole range.
 #[must_use]
-pub fn compact_blocks_in_range_header(chain_epoch: ChainEpoch) -> chain::CompactBlocksInRangeChunk {
+pub fn compact_blocks_in_range_header(
+    coverage: Option<ChainCoverage>,
+    chain_epoch: ChainEpoch,
+) -> chain::CompactBlocksInRangeChunk {
     chain::CompactBlocksInRangeChunk {
         body: Some(chain::compact_blocks_in_range_chunk::Body::Header(
-            build_chain_view_message(chain_epoch),
+            chain_view_message(chain_epoch, coverage),
         )),
     }
 }
@@ -296,11 +342,12 @@ pub fn compact_blocks_in_range_item(
 /// whole unspent-output stream.
 #[must_use]
 pub(super) fn build_transparent_unspent_outputs_header(
+    coverage: Option<ChainCoverage>,
     chain_epoch: ChainEpoch,
 ) -> wallet::TransparentUnspentOutputsChunk {
     wallet::TransparentUnspentOutputsChunk {
         body: Some(wallet::transparent_unspent_outputs_chunk::Body::Header(
-            build_chain_view_message(chain_epoch),
+            chain_view_message(chain_epoch, coverage),
         )),
     }
 }
@@ -318,10 +365,11 @@ pub(super) fn build_transparent_unspent_output_message(
 }
 
 pub(super) fn build_visible_tip_block_response(
+    coverage: Option<ChainCoverage>,
     visible_tip_block: VisibleTipBlock,
 ) -> chain::VisibleTipBlockResponse {
     chain::VisibleTipBlockResponse {
-        chain_view: Some(build_chain_view_message(visible_tip_block.chain_epoch)),
+        chain_view: Some(chain_view_message(visible_tip_block.chain_epoch, coverage)),
         visible_tip_block: Some(build_block_id_message(
             visible_tip_block.height,
             visible_tip_block.block_hash,
@@ -330,10 +378,11 @@ pub(super) fn build_visible_tip_block_response(
 }
 
 pub(super) fn build_settled_tip_block_response(
+    coverage: Option<ChainCoverage>,
     settled_tip_block: SettledTipBlock,
 ) -> chain::SettledTipBlockResponse {
     chain::SettledTipBlockResponse {
-        chain_view: Some(build_chain_view_message(settled_tip_block.chain_epoch)),
+        chain_view: Some(chain_view_message(settled_tip_block.chain_epoch, coverage)),
         settled_tip_block: Some(build_block_id_message(
             settled_tip_block.height,
             settled_tip_block.block_hash,
@@ -341,9 +390,12 @@ pub(super) fn build_settled_tip_block_response(
     }
 }
 
-pub(super) fn build_block_id_response(response: BlockIdAtEpoch) -> chain::BlockIdResponse {
+pub(super) fn build_block_id_response(
+    coverage: Option<ChainCoverage>,
+    response: BlockIdAtEpoch,
+) -> chain::BlockIdResponse {
     chain::BlockIdResponse {
-        chain_view: Some(build_chain_view_message(response.chain_epoch)),
+        chain_view: Some(chain_view_message(response.chain_epoch, coverage)),
         block_id: Some(build_block_id_message(
             response.block_id.height,
             response.block_id.hash,
@@ -352,11 +404,12 @@ pub(super) fn build_block_id_response(response: BlockIdAtEpoch) -> chain::BlockI
 }
 
 pub(super) fn build_block_header_response(
+    coverage: Option<ChainCoverage>,
     response: &BlockHeaderAtEpoch,
 ) -> chain::BlockHeaderResponse {
     let header = &response.block_header;
     chain::BlockHeaderResponse {
-        chain_view: Some(build_chain_view_message(response.chain_epoch)),
+        chain_view: Some(chain_view_message(response.chain_epoch, coverage)),
         block_header: Some(chain::BlockHeader {
             block_id: Some(build_block_id_message(
                 header.block_id.height,
@@ -374,17 +427,21 @@ pub(super) fn build_block_header_response(
 }
 
 pub(super) fn build_compact_block_response(
+    coverage: Option<ChainCoverage>,
     compact_block: &CompactBlockAtEpoch,
 ) -> chain::CompactBlockResponse {
     chain::CompactBlockResponse {
-        chain_view: Some(build_chain_view_message(compact_block.chain_epoch)),
+        chain_view: Some(chain_view_message(compact_block.chain_epoch, coverage)),
         compact_block: Some(build_compact_block_message(&compact_block.compact_block)),
     }
 }
 
-pub(super) fn build_full_block_response(full_block: FullBlock) -> chain::FullBlockResponse {
+pub(super) fn build_full_block_response(
+    coverage: Option<ChainCoverage>,
+    full_block: FullBlock,
+) -> chain::FullBlockResponse {
     chain::FullBlockResponse {
-        chain_view: Some(build_chain_view_message(full_block.chain_epoch)),
+        chain_view: Some(chain_view_message(full_block.chain_epoch, coverage)),
         full_block: Some(build_full_block_message(full_block.block_blob)),
     }
 }
@@ -400,6 +457,7 @@ pub(super) fn build_full_block_response(full_block: FullBlock) -> chain::FullBlo
     reason = "TxStatus is #[non_exhaustive]; new arms must be wired into the proto oneof in a deliberate change, not folded into a default branch."
 )]
 pub(super) fn build_transaction_status_response(
+    coverage: Option<ChainCoverage>,
     status: TransactionStatus,
 ) -> Result<Option<chain::TransactionStatusResponse>, QueryError> {
     let chain_epoch = status.chain_epoch;
@@ -424,7 +482,7 @@ pub(super) fn build_transaction_status_response(
         }
     };
     Ok(Some(chain::TransactionStatusResponse {
-        chain_view: Some(build_chain_view_message(chain_epoch)),
+        chain_view: Some(chain_view_message(chain_epoch, coverage)),
         location: Some(chain::TransactionLocation {
             location: Some(location),
         }),
@@ -453,11 +511,12 @@ fn build_mined_block_location_message(
 }
 
 pub(super) fn build_tree_state_response(
+    coverage: Option<ChainCoverage>,
     tree_state: &TreeState,
 ) -> Result<chain::TreeStateResponse, QueryError> {
     let payload_bytes = tree_state.encode_json_payload()?;
     Ok(chain::TreeStateResponse {
-        chain_view: Some(build_chain_view_message(tree_state.chain_epoch)),
+        chain_view: Some(chain_view_message(tree_state.chain_epoch, coverage)),
         height: tree_state.height.value(),
         block_hash: encode_rpc_block_hash_hex(tree_state.block_hash),
         payload_bytes,
@@ -466,10 +525,11 @@ pub(super) fn build_tree_state_response(
 }
 
 pub(super) fn build_subtree_roots_response(
+    coverage: Option<ChainCoverage>,
     subtree_roots: &SubtreeRoots,
 ) -> Result<chain::SubtreeRootsResponse, QueryError> {
     Ok(chain::SubtreeRootsResponse {
-        chain_view: Some(build_chain_view_message(subtree_roots.chain_epoch)),
+        chain_view: Some(chain_view_message(subtree_roots.chain_epoch, coverage)),
         shielded_protocol: native_shielded_protocol(subtree_roots.protocol)? as i32,
         start_index: subtree_roots.start_index.value(),
         subtree_roots: subtree_roots
@@ -592,14 +652,24 @@ fn build_broadcast_unknown_message(unknown: BroadcastUnknown) -> chain::Broadcas
     }
 }
 
+/// Encodes `chain_events`, each envelope's chain view stating the coverage
+/// `coverage_at` returns for its epoch.
 pub(super) fn build_chain_events_response(
     chain_events: &ChainEvents,
+    coverage_at: impl Fn(&ChainEpoch) -> Option<ChainCoverage>,
 ) -> Result<Vec<chain::ChainEventEnvelope>, QueryError> {
     chain_events
         .event_envelopes
         .iter()
         .map(|event_envelope| {
-            chain_event_envelope_message(event_envelope).map_err(map_chain_event_encode_error)
+            let mut message = chain_event_envelope_message(event_envelope)
+                .map_err(map_chain_event_encode_error)?;
+            if let Some(chain_view) = message.chain_view.as_mut() {
+                chain_view.coverage = coverage_at(&event_envelope.chain_epoch)
+                    .as_ref()
+                    .map(chain_coverage_message);
+            }
+            Ok(message)
         })
         .collect()
 }

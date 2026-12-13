@@ -363,6 +363,7 @@ impl IngestControl for IngestControlFixtureService {
 
 fn fixture_chain_view(network: Network) -> chain::ChainView {
     chain::ChainView {
+        coverage: None,
         chain_epoch: Some(chain::ChainEpoch {
             chain_epoch_id: 1,
             network_name: encode_zinder_native_chain_name(network).to_owned(),
@@ -380,7 +381,7 @@ fn fixture_chain_view(network: Network) -> chain::ChainView {
             orchard_commitment_tree_size: 0,
             ironwood_commitment_tree_size: 0,
         }),
-        indexed_tip: None,
+        materialized_tip: None,
         upstream_tip: None,
         materialized_views: None,
     }

@@ -757,6 +757,17 @@ mod tests {
             self.inner.history_bounds()
         }
 
+        fn sealed_tip_at_or_below(
+            &self,
+            height: zinder_core::BlockHeight,
+        ) -> Option<zinder_core::BlockId> {
+            self.inner.sealed_tip_at_or_below(height)
+        }
+
+        fn oldest_retained_event_sequence(&self) -> u64 {
+            self.inner.oldest_retained_event_sequence()
+        }
+
         fn history_predecessor_digest(&self) -> Option<[u8; 32]> {
             self.inner.history_predecessor_digest()
         }

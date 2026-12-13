@@ -8,7 +8,7 @@ use std::{
 use rust_rocksdb::{Cache, ColumnFamilyDescriptor, DB, Options};
 use tempfile::TempDir;
 use zinder_core::{
-    BlockHeight, BlockHeightRange, CanonicalBlockFacts, CanonicalHistoryBounds, Network,
+    BlockHeight, BlockHeightRange, BlockId, CanonicalBlockFacts, CanonicalHistoryBounds, Network,
     NetworkUpgradeActivations, NetworkUpgradeActivationsFingerprint,
 };
 
@@ -101,6 +101,7 @@ pub struct RocksDbCanonicalSecondary {
     pub(super) replay_tail: AuthenticatedReplayTail,
     read_caches: Box<SecondaryReadCaches>,
     pub(super) sealed_segments: Vec<SettledSegmentIndexEntry>,
+    sealed_segment_ends: Arc<[BlockId]>,
 }
 
 struct SecondaryOpenSettings {
@@ -331,6 +332,7 @@ impl RocksDbCanonicalSecondary {
                 settled: segment_cache,
                 live_tail: Some(live_tail_cache_for(&ready_evidence)),
             }),
+            sealed_segment_ends: segment_ends(&sealed_segments),
             sealed_segments,
         };
         Ok((secondary, admission))
@@ -662,6 +664,7 @@ impl RocksDbCanonicalSecondary {
             self.read_caches
                 .settled
                 .replace_payload_vouchers(recorded_payload_vouchers(self.primary_path()));
+            self.sealed_segment_ends = segment_ends(&entries);
             self.sealed_segments = entries;
         }
         self.activation_schedule = activation_schedule;
@@ -1091,6 +1094,16 @@ impl RocksDbCanonicalSecondary {
         )
     }
 
+    /// Returns the last block of every settled segment this secondary
+    /// admitted at its last catch-up, in height order.
+    ///
+    /// Sealed segments are immutable, so a caller can keep the list while it
+    /// serves the admitted fence.
+    #[must_use]
+    pub fn sealed_segment_ends(&self) -> Arc<[BlockId]> {
+        Arc::clone(&self.sealed_segment_ends)
+    }
+
     /// Returns this secondary's admitted inclusive retained-event floor.
     pub fn canonical_event_retention_floor(&self) -> Result<u64, CanonicalStoreError> {
         canonical_event_retention_floor_from_db(
@@ -1104,6 +1117,10 @@ impl RocksDbCanonicalSecondary {
     pub const fn io_mode(&self) -> RocksDbIoMode {
         self.bounded_open.io_mode
     }
+}
+
+fn segment_ends(entries: &[SettledSegmentIndexEntry]) -> Arc<[BlockId]> {
+    entries.iter().map(|entry| entry.end_block).collect()
 }
 
 fn live_tail_cache_for(evidence: &CanonicalStoreReadyEvidence) -> LiveTailShieldedCache {

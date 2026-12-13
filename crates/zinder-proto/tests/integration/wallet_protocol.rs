@@ -10,16 +10,19 @@ use zinder_core::wire::{
     encode_rpc_transaction_id_hex,
 };
 use zinder_core::{
-    AuthDigest, BlockHash, BlockHeight, BlockId, CompactSaplingOutput, CompactSaplingSpend,
-    CompactShieldedAction, CompactTransactionData, CompactTransparentInput,
-    CompactTransparentOutput, MempoolEntry, MempoolObservation, MempoolTransactionData,
-    PostQuantumOutput, PostQuantumTransparentFacts, RawTransactionBytes, TransactionId,
-    TransparentInputKind, TransparentLock, TransparentLockHash, TransparentOutPoint,
+    AuthDigest, BlockHash, BlockHeight, BlockId, ChainCoverage, CompactSaplingOutput,
+    CompactSaplingSpend, CompactShieldedAction, CompactTransactionData, CompactTransparentInput,
+    CompactTransparentOutput, DataClass, HistoryRetention, MempoolEntry, MempoolObservation,
+    MempoolTransactionData, PostQuantumOutput, PostQuantumTransparentFacts, RawTransactionBytes,
+    TransactionId, TransparentInputKind, TransparentLock, TransparentLockHash, TransparentOutPoint,
     TransparentOutpointSpendStatus, TransparentUnspentOutput, UnixTimestampMillis,
 };
+use zinder_proto::capabilities::CHAIN_READ_COMPACT_BLOCK_RANGE_V3;
 use zinder_proto::v1::{chain, ingest, ops, wallet};
 use zinder_proto::wire::{
-    WalletWireDecodeError, outpoint_message, transparent_outpoint_spend_status_entry_from_message,
+    WalletWireDecodeError, chain_coverage_from_message, chain_coverage_message, encode_data_class,
+    encode_history_retention, outpoint_message,
+    transparent_outpoint_spend_status_entry_from_message,
     transparent_outpoint_spend_status_entry_message, transparent_unspent_output_from_message,
     transparent_unspent_output_message,
 };
@@ -49,8 +52,9 @@ fn chain_epoch_round_trips_through_prost() -> eyre::Result<()> {
 #[test]
 fn chain_view_round_trips_through_prost() -> eyre::Result<()> {
     let chain_view = chain::ChainView {
+        coverage: None,
         chain_epoch: Some(synthetic_chain_epoch()),
-        indexed_tip: Some(chain::IndexedTip {
+        materialized_tip: Some(chain::MaterializedTip {
             tip: Some(chain::BlockTip {
                 height: 41,
                 hash: "33".repeat(32),
@@ -71,13 +75,13 @@ fn chain_view_round_trips_through_prost() -> eyre::Result<()> {
     let decoded = round_trip(&chain_view)?;
 
     assert!(decoded.chain_epoch.is_some());
-    let indexed_tip = decoded
-        .indexed_tip
-        .ok_or_else(|| eyre!("indexed_tip missing"))?;
+    let materialized_tip = decoded
+        .materialized_tip
+        .ok_or_else(|| eyre!("materialized_tip missing"))?;
     assert_eq!(
-        indexed_tip
+        materialized_tip
             .tip
-            .ok_or_else(|| eyre!("indexed tip missing"))?
+            .ok_or_else(|| eyre!("materialized tip missing"))?
             .height,
         41
     );
@@ -94,6 +98,54 @@ fn chain_view_round_trips_through_prost() -> eyre::Result<()> {
         41
     );
 
+    Ok(())
+}
+
+#[test]
+fn chain_coverage_round_trips_through_prost_and_its_domain_mapping() -> eyre::Result<()> {
+    let sealed_tip = BlockId::new(BlockHeight::new(4_096), BlockHash::from_bytes([0x44; 32]));
+    let coverage = ChainCoverage::new(BlockHeight::new(1), Some(sealed_tip))
+        .with_class(DataClass::CompactBlocks, BlockHeight::new(1))
+        .with_class(DataClass::PostQuantumData, BlockHeight::new(3_000))
+        .with_visible_event_floor(9)
+        .with_settled_event_floor(9);
+    let chain_view = chain::ChainView {
+        chain_epoch: Some(synthetic_chain_epoch()),
+        coverage: Some(chain_coverage_message(&coverage)),
+        ..chain::ChainView::default()
+    };
+    let decoded = round_trip(&chain_view)?
+        .coverage
+        .ok_or_else(|| eyre!("coverage missing"))?;
+
+    assert_eq!(chain_coverage_from_message(&decoded)?, coverage);
+    let nothing_sealed = ChainCoverage::new(BlockHeight::new(1), None);
+    assert_eq!(
+        chain_coverage_from_message(&round_trip(&chain_coverage_message(&nothing_sealed))?)?,
+        nothing_sealed
+    );
+    Ok(())
+}
+
+#[test]
+fn data_coverage_policy_round_trips_through_prost() -> eyre::Result<()> {
+    let policy = chain::DataCoveragePolicy {
+        served_classes: vec![
+            encode_data_class(DataClass::CompactBlocks) as i32,
+            encode_data_class(DataClass::FullBlocks) as i32,
+        ],
+        history_retention: encode_history_retention(HistoryRetention::FromCheckpoint) as i32,
+        method_omissions: vec![chain::MethodOmission {
+            capability: CHAIN_READ_COMPACT_BLOCK_RANGE_V3.to_owned(),
+            omitted_classes: vec![encode_data_class(DataClass::PostQuantumData) as i32],
+        }],
+    };
+    let decoded = round_trip(&chain::IndexServerInfo {
+        data_coverage: Some(policy.clone()),
+        ..chain::IndexServerInfo::default()
+    })?;
+
+    assert_eq!(decoded.data_coverage, Some(policy));
     Ok(())
 }
 
@@ -1751,8 +1803,9 @@ fn synthetic_chain_epoch() -> chain::ChainEpoch {
 
 fn synthetic_chain_view() -> chain::ChainView {
     chain::ChainView {
+        coverage: None,
         chain_epoch: Some(synthetic_chain_epoch()),
-        indexed_tip: None,
+        materialized_tip: None,
         upstream_tip: None,
         materialized_views: None,
     }
@@ -2082,8 +2135,9 @@ fn mempool_events_request_round_trips_start() -> eyre::Result<()> {
 fn mempool_snapshot_response_round_trips_events_resume_cursor() -> eyre::Result<()> {
     let response = chain::MempoolSnapshotResponse {
         chain_view: Some(chain::ChainView {
+            coverage: None,
             chain_epoch: Some(synthetic_chain_epoch()),
-            indexed_tip: None,
+            materialized_tip: None,
             upstream_tip: None,
             materialized_views: None,
         }),

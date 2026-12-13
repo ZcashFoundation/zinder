@@ -91,6 +91,7 @@ fn chain_view(epoch: u64) -> chain::ChainView {
         hash: hash_hex(epoch, height),
     };
     chain::ChainView {
+        coverage: None,
         chain_epoch: Some(chain::ChainEpoch {
             chain_epoch_id: epoch,
             network_name: zinder_core::wire::encode_zinder_native_chain_name(Network::ZcashRegtest)
@@ -107,7 +108,7 @@ fn chain_view(epoch: u64) -> chain::ChainView {
             orchard_commitment_tree_size: 0,
             ironwood_commitment_tree_size: 0,
         }),
-        indexed_tip: None,
+        materialized_tip: None,
         upstream_tip: None,
         materialized_views: None,
     }

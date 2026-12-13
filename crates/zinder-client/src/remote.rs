@@ -25,8 +25,8 @@ use zinder_core::{
     ArtifactSchemaVersion, BlockBlobArtifact, BlockHash, BlockHeader, BlockHeight,
     BlockHeightRange, BlockSelector, ChainEpoch, ChainEpochPin, ChainValuePool,
     ChainValuePoolsAtTip, CompactBlock, CompactBlockNullifiers, CompactPool, ConsensusBranchId,
-    MAX_OUTPOINTS_PER_SPEND_STATUS_REQUEST, MAX_TRANSPARENT_ADDRESSES_PER_BATCH, MempoolEntry,
-    MempoolEvictionReason, MinedTransaction, MinedTransactionChainContext, Network,
+    DataClass, MAX_OUTPOINTS_PER_SPEND_STATUS_REQUEST, MAX_TRANSPARENT_ADDRESSES_PER_BATCH,
+    MempoolEntry, MempoolEvictionReason, MinedTransaction, MinedTransactionChainContext, Network,
     NetworkUpgradeActivation, NetworkUpgradeActivations, RawTransactionBytes, ShieldedProtocol,
     StandardFee, SubtreeRootArtifact, SubtreeRootHash, SubtreeRootIndex, SubtreeRootRange,
     TransactionBroadcastOutcome, TransactionId, TransactionLocation, TransparentAddressBalance,
@@ -38,11 +38,13 @@ use zinder_proto::v1::{
     wallet::{self, wallet_index_client::WalletIndexClient},
 };
 use zinder_proto::wire::{
-    CHAIN_EVENT_FAMILY_HEADER, TransactionAbsence, WalletWireDecodeError, chain_epoch_from_message,
-    chain_epoch_pin_message, compact_block_from_message as compact_block_from_wire_message,
-    compact_block_nullifiers_from_message, compact_pool_message, mempool_entry_from_message,
-    outpoint_message, standard_fee_from_message,
-    transparent_outpoint_spend_status_entry_from_message, transparent_unspent_output_from_message,
+    CHAIN_EVENT_FAMILY_HEADER, TransactionAbsence, WalletWireDecodeError,
+    chain_coverage_from_message, chain_epoch_from_message, chain_epoch_pin_message,
+    compact_block_from_message as compact_block_from_wire_message,
+    compact_block_nullifiers_from_message, compact_pool_message, decode_data_class,
+    decode_history_retention, mempool_entry_from_message, outpoint_message,
+    standard_fee_from_message, transparent_outpoint_spend_status_entry_from_message,
+    transparent_unspent_output_from_message,
 };
 
 use crate::error::ZINDER_ERROR_DOMAIN;
@@ -52,13 +54,13 @@ use crate::tls::{self, TlsRoots};
 use crate::{
     BlockId, Capability, CapabilityDescriptor, ChainEpochCommitted, ChainEvent, ChainEventCursor,
     ChainEventEnvelope, ChainEventStream, ChainEventStreamFamily, ChainIndex, ChainRangeReverted,
-    CompactRangeQuery, EventStreamStart, IndexStream, IndexerError, MempoolEvent,
-    MempoolEventCursor, MempoolEventEnvelope, MempoolEventStream, MempoolSnapshotCursor,
-    MempoolSnapshotRequest, MempoolSnapshotView, NodeServerInfo, RetryPolicy, ServerInfo,
-    TransparentAddressTransactionChunk, TransparentAddressTxIdsQuery,
-    TransparentAddressTxIdsStream, TransparentAddressUnspentOutputsQuery,
-    TransparentAddressUnspentOutputsStream, TransparentHistoryCursor,
-    TransparentOutpointSpendStatuses, TransparentUnspentOutputChunk,
+    CompactRangeQuery, DataCoverage, DataCoveragePolicy, EventStreamStart, IndexStream,
+    IndexerError, MempoolEvent, MempoolEventCursor, MempoolEventEnvelope, MempoolEventStream,
+    MempoolSnapshotCursor, MempoolSnapshotRequest, MempoolSnapshotView, MethodOmission,
+    NodeServerInfo, RetryPolicy, ServerInfo, TransparentAddressTransactionChunk,
+    TransparentAddressTxIdsQuery, TransparentAddressTxIdsStream,
+    TransparentAddressUnspentOutputsQuery, TransparentAddressUnspentOutputsStream,
+    TransparentHistoryCursor, TransparentOutpointSpendStatuses, TransparentUnspentOutputChunk,
 };
 
 /// Options for opening a remote chain index over the native wallet gRPC API.
@@ -348,6 +350,17 @@ fn build_endpoint(uri: String) -> Result<Endpoint, IndexerError> {
 }
 
 impl RemoteChainIndex {
+    async fn visible_tip_chain_view(&self) -> Result<Option<chain::ChainView>, IndexerError> {
+        let (_slot, response) = self
+            .read_rpc(
+                chain::VisibleTipBlockRequest::default(),
+                async |mut client, request| client.chain.visible_tip_block(request).await,
+            )
+            .await
+            .map_err(|failure| self.map_slot_rpc_failure(failure))?;
+        Ok(response.into_inner().chain_view)
+    }
+
     /// Builds a remote-chain-index handle pointed at a native query endpoint.
     ///
     /// The first RPC establishes the connection.
@@ -1091,15 +1104,22 @@ impl RemoteChainIndex {
 #[async_trait]
 impl ChainIndex for RemoteChainIndex {
     async fn current_epoch(&self) -> Result<ChainEpoch, IndexerError> {
-        let (_slot, response) = self
-            .read_rpc(
-                chain::VisibleTipBlockRequest::default(),
-                async |mut client, request| client.chain.visible_tip_block(request).await,
-            )
-            .await
-            .map_err(|failure| self.map_slot_rpc_failure(failure))?;
+        let chain_view = self.visible_tip_chain_view().await?;
+        chain_epoch_from_chain_view_with_network(self.network, chain_view)
+    }
 
-        chain_epoch_from_chain_view_with_network(self.network, response.into_inner().chain_view)
+    async fn current_epoch_and_coverage(&self) -> Result<(ChainEpoch, DataCoverage), IndexerError> {
+        let chain_view = self.visible_tip_chain_view().await?;
+        let coverage = chain_view
+            .as_ref()
+            .and_then(|chain_view| chain_view.coverage.as_ref())
+            .and_then(|coverage| chain_coverage_from_message(coverage).ok());
+        let chain_epoch = chain_epoch_from_chain_view_with_network(self.network, chain_view)?;
+        let coverage = coverage.map_or_else(
+            || DataCoverage::unknown(&chain_epoch),
+            |coverage| DataCoverage::stated(&chain_epoch, coverage),
+        );
+        Ok((chain_epoch, coverage))
     }
 
     async fn network_upgrade_activations(&self) -> Result<NetworkUpgradeActivations, IndexerError> {
@@ -2227,7 +2247,36 @@ fn server_info_from_message(
             version: node.version,
             capabilities: node.capabilities,
         }),
+        data_coverage: wallet_info
+            .data_coverage
+            .map(|policy| data_coverage_policy_from_message(&policy)),
     })
+}
+
+fn data_coverage_policy_from_message(policy: &chain::DataCoveragePolicy) -> DataCoveragePolicy {
+    DataCoveragePolicy::new(
+        data_classes_from_message(&policy.served_classes),
+        decode_history_retention(policy.history_retention),
+        policy
+            .method_omissions
+            .iter()
+            .map(|omission| {
+                MethodOmission::new(
+                    Capability::from_wire_name(omission.capability.clone()),
+                    data_classes_from_message(&omission.omitted_classes),
+                )
+            })
+            .collect(),
+    )
+}
+
+/// Decodes data classes, skipping values this client does not know.
+fn data_classes_from_message(classes: &[i32]) -> Vec<DataClass> {
+    classes
+        .iter()
+        .copied()
+        .filter_map(decode_data_class)
+        .collect()
 }
 
 fn network_upgrade_activations_from_message(
@@ -4300,8 +4349,9 @@ mod tests {
 
     fn synthetic_chain_view(network: Network) -> chain::ChainView {
         chain::ChainView {
+            coverage: None,
             chain_epoch: Some(synthetic_chain_epoch(network)),
-            indexed_tip: None,
+            materialized_tip: None,
             upstream_tip: None,
             materialized_views: None,
         }
@@ -4468,6 +4518,7 @@ mod tests {
             cursor,
             event_sequence: sequence,
             chain_view: Some(chain::ChainView {
+                coverage: None,
                 chain_epoch: Some(epoch.clone()),
                 ..Default::default()
             }),
@@ -4504,8 +4555,9 @@ mod tests {
             cursor: vec![1],
             event_sequence: 7,
             chain_view: Some(chain::ChainView {
+                coverage: None,
                 chain_epoch: Some(committed_epoch.clone()),
-                indexed_tip: None,
+                materialized_tip: None,
                 upstream_tip: None,
                 materialized_views: None,
             }),
@@ -4870,8 +4922,9 @@ mod tests {
             hash: "44".repeat(32),
         });
         message.chain_view = Some(chain::ChainView {
+            coverage: None,
             chain_epoch: Some(chain_epoch.clone()),
-            indexed_tip: None,
+            materialized_tip: None,
             upstream_tip: None,
             materialized_views: None,
         });

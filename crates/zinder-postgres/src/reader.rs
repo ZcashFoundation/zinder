@@ -381,6 +381,7 @@ impl PostgresCanonicalReader {
             shared: Arc::clone(&shared),
             chain_epoch: init.fence_status.epoch,
             event_fence: init.fence_status.fence,
+            oldest_retained_event_sequence: init.oldest_retained_event_sequence,
             activation_schedule: init.fence_status.activation_schedule.clone(),
         };
         snapshot.prewarm_segment_indexes(init.sealed_tip);
@@ -452,6 +453,7 @@ impl PostgresCanonicalReader {
             shared: Arc::clone(&self.shared),
             chain_epoch: state.fence_status.epoch,
             event_fence: state.fence_status.fence,
+            oldest_retained_event_sequence: state.oldest_retained_event_sequence,
             activation_schedule: state.fence_status.activation_schedule.clone(),
         };
         snapshot.prewarm_segment_indexes(state.sealed_tip);
@@ -484,6 +486,7 @@ pub struct PostgresCanonicalSnapshot {
     history_predecessor_digest: [u8; 32],
     chain_epoch: ChainEpoch,
     event_fence: CanonicalEventFence,
+    oldest_retained_event_sequence: u64,
     activation_schedule: Option<CanonicalActivationSchedule>,
 }
 
@@ -516,6 +519,29 @@ impl PostgresCanonicalSnapshot {
     #[must_use]
     pub fn chain_epoch(&self) -> ChainEpoch {
         self.chain_epoch
+    }
+
+    /// Returns the oldest canonical event sequence the store retained when
+    /// this snapshot was admitted.
+    #[must_use]
+    pub fn oldest_retained_event_sequence(&self) -> u64 {
+        self.oldest_retained_event_sequence
+    }
+
+    /// Returns the last block of the highest catalogued settled segment that
+    /// ends at or below `height`, or `None` when none does.
+    ///
+    /// The catalog was read in the same transaction as the snapshot's epoch,
+    /// so it reflects the segments sealed at that admission.
+    #[must_use]
+    pub fn sealed_tip_at_or_below(&self, height: BlockHeight) -> Option<BlockId> {
+        let descriptors = &self.catalog.descriptors;
+        let ending_at_or_below =
+            descriptors.partition_point(|descriptor| descriptor.end_height <= height);
+        descriptors
+            .get(..ending_at_or_below)?
+            .last()
+            .map(|descriptor| BlockId::new(descriptor.end_height, descriptor.end_hash))
     }
 
     /// Reads the fee for this pinned tip while its publishing writer's lease
@@ -2459,6 +2485,7 @@ struct StoreAdmission {
 struct AdmittedStoreState {
     admission: Option<Arc<StoreAdmission>>,
     sealed_tip: i64,
+    oldest_retained_event_sequence: u64,
     catalog: Arc<SettledSegmentCatalog>,
     ready: bool,
     raw_blob_retention: RawBlobRetention,
@@ -2754,6 +2781,7 @@ struct DecodedAdmittedMetadata {
     metadata_updated_age_ms: u64,
     activation_schedule: Option<CanonicalActivationSchedule>,
     visible_event_sequence: u64,
+    oldest_retained_event_sequence: u64,
     sequence_digest: CanonicalBlockFactsSequenceDigest,
     epoch: ChainEpoch,
 }
@@ -2835,6 +2863,11 @@ fn decode_admitted_metadata_row(
         ArtifactFamily::BlockHeader,
         "visible_event_sequence",
     )?;
+    let oldest_retained_event_sequence = i64_to_u64(
+        row.get(18),
+        ArtifactFamily::BlockHeader,
+        "oldest_retained_event_sequence",
+    )?;
     let updated_age_f64: f64 = row.get(20);
     #[allow(
         clippy::cast_possible_truncation,
@@ -2854,6 +2887,7 @@ fn decode_admitted_metadata_row(
         metadata_updated_age_ms,
         activation_schedule,
         visible_event_sequence,
+        oldest_retained_event_sequence,
         sequence_digest,
         epoch,
     })
@@ -2988,6 +3022,7 @@ fn build_admitted_store_state(
     AdmittedStoreState {
         admission: None,
         sealed_tip,
+        oldest_retained_event_sequence: meta.oldest_retained_event_sequence,
         catalog: Arc::default(),
         ready: meta.ready,
         raw_blob_retention: meta.raw_blob_retention,

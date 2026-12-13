@@ -34,7 +34,9 @@ use zinder_store::{
 };
 use zinder_testkit::{CanonicalBaseline, ChainFixture};
 
-use super::{ReaderHarness, canonical_reader_conformance, chain_event_conformance};
+use super::{
+    ReaderHarness, canonical_reader_conformance, chain_event_conformance, coverage_conformance,
+};
 
 /// Bytes the engine counts for each stored compact block, plus one per
 /// transaction, when it bounds a range read by bytes.
@@ -415,6 +417,14 @@ impl CanonicalReader for InMemoryCanonicalReader {
 
     fn history_bounds(&self) -> CanonicalHistoryBounds {
         self.snapshot.history_bounds
+    }
+
+    fn sealed_tip_at_or_below(&self, _height: BlockHeight) -> Option<BlockId> {
+        None
+    }
+
+    fn oldest_retained_event_sequence(&self) -> u64 {
+        self.snapshot.oldest_retained_sequence
     }
 
     async fn block_header_at(
@@ -1006,4 +1016,8 @@ mod canonical_cases {
 
 mod chain_event_cases {
     super::chain_event_conformance!(super::InMemoryReaderHarness);
+}
+
+mod coverage_cases {
+    super::coverage_conformance!(super::InMemoryReaderHarness);
 }

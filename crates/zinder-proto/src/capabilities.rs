@@ -61,6 +61,14 @@ pub const CHAIN_READ_WIDE_COMPACT_BLOCK_RANGE_V1: &str = "chain.read.wide_compac
 /// reader. A server without this capability ignores the field and answers
 /// from its visible epoch.
 pub const CHAIN_READ_VISIBLE_TIP_PIN_V1: &str = "chain.read.visible_tip_pin_v1";
+/// Capability advertised when every `ChainView` a `ChainIndex` or
+/// `WalletIndex` read returns states its `coverage`, and `ServerInfo` states the
+/// deployment's `data_coverage` policy.
+///
+/// Coverage names the data classes a read covers from which height, the
+/// sealed tip, and the chain-event floors. A consumer treats a class missing
+/// from it, or a response without it, as not covered.
+pub const CHAIN_READ_DATA_COVERAGE_V1: &str = "chain.read.data_coverage_v1";
 /// Capability advertised for `ChainIndex.CompactNullifiersInRange`.
 pub const CHAIN_READ_COMPACT_NULLIFIER_RANGE_V1: &str = "chain.read.compact_nullifier_range_v1";
 /// Capability advertised for `ChainIndex.StandardFee`.
@@ -870,6 +878,12 @@ pub const CAPABILITIES: &[CapabilitySpec] = &[
     ),
     CapabilitySpec::new(
         CHAIN_READ_VISIBLE_TIP_PIN_V1,
+        CapabilitySurface::Chain,
+        None,
+        AdvertisePolicy::AlwaysOn,
+    ),
+    CapabilitySpec::new(
+        CHAIN_READ_DATA_COVERAGE_V1,
         CapabilitySurface::Chain,
         None,
         AdvertisePolicy::AlwaysOn,

@@ -34,6 +34,7 @@ use zinder_store::{
 mod broadcast_byte_budget;
 mod cold_transaction;
 mod compact_range_stream;
+mod data_coverage;
 mod forwarded_read;
 mod grpc;
 mod ingest_control;
@@ -58,6 +59,7 @@ mod wallet_serving_pair_publisher;
 mod wallet_serving_query;
 
 pub use broadcast_byte_budget::BROADCAST_BYTE_BUDGET;
+pub use data_coverage::{DataCoveragePolicy, MethodOmission};
 pub use forwarded_read::{
     DEFAULT_FORWARDED_HISTORY_STREAM_MAX_CONCURRENT, DEFAULT_FORWARDED_HISTORY_STREAM_MAX_WAITERS,
     DEFAULT_FORWARDED_READ_MAX_CONCURRENT, DEFAULT_FORWARDED_READ_WAIT,
@@ -685,6 +687,20 @@ pub trait WalletQueryApi: Send + Sync + 'static {
     /// Returns the retained canonical history bounds of the current serving
     /// view without observing or pinning it, when available synchronously.
     fn canonical_history_bounds(&self) -> Option<zinder_core::CanonicalHistoryBounds> {
+        None
+    }
+
+    /// Returns the data coverage a response at `chain_epoch` states.
+    ///
+    /// `None` means the query does not state coverage for it, and a consumer
+    /// treats every data class as not covered.
+    fn chain_coverage_at(&self, _chain_epoch: &ChainEpoch) -> Option<zinder_core::ChainCoverage> {
+        None
+    }
+
+    /// Returns the data coverage policy discovery states, or `None` when the
+    /// query does not state one.
+    fn data_coverage_policy(&self) -> Option<DataCoveragePolicy> {
         None
     }
 }

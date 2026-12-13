@@ -236,17 +236,17 @@ async fn explorer_query_serves_block_summary_from_secondary_materialized_view_st
         chain_view.chain_epoch.is_none(),
         "ServerInfo makes no snapshot-consistency claim",
     );
-    let indexed_tip = chain_view
-        .indexed_tip
+    let materialized_tip = chain_view
+        .materialized_tip
         .as_ref()
-        .and_then(|indexed_tip| indexed_tip.tip.as_ref())
-        .ok_or_else(|| eyre!("ServerInfo freshness missing indexed_tip"))?;
+        .and_then(|materialized_tip| materialized_tip.tip.as_ref())
+        .ok_or_else(|| eyre!("ServerInfo freshness missing materialized_tip"))?;
     let fixture_block = chain_fixture
         .block_at(BlockHeight::new(1))
         .ok_or_else(|| eyre!("fixture block missing"))?;
-    assert_eq!(indexed_tip.height, 1);
+    assert_eq!(materialized_tip.height, 1);
     assert_eq!(
-        indexed_tip.hash,
+        materialized_tip.hash,
         encode_rpc_block_hash_hex(fixture_block.hash)
     );
 

@@ -371,6 +371,7 @@ mod tests {
     fn writer_status(upstream_committed_height: Option<u32>) -> WriterStatusResponse {
         WriterStatusResponse {
             chain_view: Some(ChainView {
+                coverage: None,
                 upstream_tip: upstream_committed_height.map(|committed_height| UpstreamTip {
                     committed_height: Some(committed_height),
                     estimated_height: None,

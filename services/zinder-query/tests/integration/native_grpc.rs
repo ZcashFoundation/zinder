@@ -39,7 +39,7 @@ use zinder_proto::v1::{
     },
     ops, wallet,
 };
-use zinder_proto::wire::TransactionAbsence;
+use zinder_proto::wire::{TransactionAbsence, chain_coverage_from_message};
 use zinder_query::{
     AdmittedIngestControl, DEFAULT_MAX_COMPACT_BLOCK_RANGE, IngestControlAdmissionError,
     NativeIndexGrpcAdapter, OrderedBroadcaster, RocksDbCanonicalReader, RocksDbWalletReader,
@@ -1573,14 +1573,23 @@ async fn native_grpc_service_streams_chain_events_from_the_store() -> eyre::Resu
         .ok_or_else(|| eyre!("chain-events stream closed before first event"))??;
 
     assert_eq!(first_event.event_sequence, 1);
+    let chain_view = first_event
+        .chain_view
+        .ok_or_else(|| eyre!("missing chain view"))?;
     assert_eq!(
-        first_event
-            .chain_view
-            .and_then(|chain_view| chain_view.chain_epoch)
+        chain_view
+            .chain_epoch
             .ok_or_else(|| eyre!("missing chain epoch"))?
             .chain_epoch_id,
         1
     );
+    let coverage = chain_coverage_from_message(
+        &chain_view
+            .coverage
+            .ok_or_else(|| eyre!("the envelope states no coverage"))?,
+    )?;
+    assert_eq!(coverage.sealed_tip(), None);
+    assert_eq!(coverage.visible_event_floor(), Some(1));
     assert!(matches!(
         first_event.event,
         Some(chain::chain_event_envelope::Event::ChainCommitted(committed))
@@ -2718,6 +2727,7 @@ impl IngestControl for StaticIngestControl {
     ) -> Result<Response<WriterStatusResponse>, Status> {
         Ok(Response::new(WriterStatusResponse {
             chain_view: Some(chain::ChainView {
+                coverage: None,
                 chain_epoch: Some(chain::ChainEpoch {
                     chain_epoch_id: 11,
                     network_name: "zcash-regtest".to_owned(),
@@ -2735,7 +2745,7 @@ impl IngestControl for StaticIngestControl {
                     orchard_commitment_tree_size: 0,
                     ironwood_commitment_tree_size: 0,
                 }),
-                indexed_tip: None,
+                materialized_tip: None,
                 upstream_tip: None,
                 materialized_views: None,
             }),
@@ -2767,8 +2777,9 @@ impl IngestControl for StaticIngestControl {
         Ok(Response::new(chain::MempoolSnapshotResponse {
             source_tip: chain_epoch.visible_tip.clone(),
             chain_view: Some(chain::ChainView {
+                coverage: None,
                 chain_epoch: Some(chain_epoch),
-                indexed_tip: None,
+                materialized_tip: None,
                 upstream_tip: None,
                 materialized_views: None,
             }),
@@ -2830,8 +2841,9 @@ fn chain_value_pools_response() -> chain::ChainValuePoolsAtTipResponse {
     chain::ChainValuePoolsAtTipResponse {
         source_tip: chain_epoch.visible_tip.clone(),
         chain_view: Some(chain::ChainView {
+            coverage: None,
             chain_epoch: Some(chain_epoch),
-            indexed_tip: None,
+            materialized_tip: None,
             upstream_tip: None,
             materialized_views: None,
         }),
@@ -2853,8 +2865,9 @@ fn in_mempool_status_response(
 ) -> chain::TransactionStatusResponse {
     chain::TransactionStatusResponse {
         chain_view: Some(chain::ChainView {
+            coverage: None,
             chain_epoch: Some(test_chain_epoch()),
-            indexed_tip: None,
+            materialized_tip: None,
             upstream_tip: None,
             materialized_views: None,
         }),
@@ -3251,9 +3264,14 @@ fn assert_balance_batch(
 ) {
     assert_eq!(balance.address_count, 2);
     assert_eq!(balance.confirmed_zat, confirmed_zat);
+    let chain_view = balance.chain_view.as_ref();
     assert_eq!(
-        balance.chain_view,
-        Some(zinder_store::chain_view_message(epoch))
+        chain_view.and_then(|chain_view| chain_view.chain_epoch.as_ref()),
+        zinder_store::chain_view_message(epoch).chain_epoch.as_ref()
+    );
+    assert!(
+        chain_view.is_some_and(|chain_view| chain_view.coverage.is_some()),
+        "the balance states its coverage"
     );
 }
 

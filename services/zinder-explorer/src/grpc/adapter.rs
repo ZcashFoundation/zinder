@@ -103,7 +103,7 @@ use super::error::ExplorerError;
 use super::fee_summary::query_fee_summary;
 use super::freshness::{
     UpstreamObservationCache, ViewAdmission, attach_upstream_observation, build_explorer_freshness,
-    read_indexed_tip, read_materialized_view_status, set_view_status,
+    read_materialized_tip, read_materialized_view_status, set_view_status,
     spawn_upstream_observation_probe_task, view_admission, vouched_view_status,
     withhold_view_freshness,
 };
@@ -1814,7 +1814,7 @@ impl ExplorerQueryGrpcAdapter {
             .unwrap_or(false),
             None => false,
         };
-        let at_reported_tip = read_indexed_tip(store)
+        let at_reported_tip = read_materialized_tip(store)
             .ok()
             .flatten()
             .and_then(|indexed| indexed.tip)
