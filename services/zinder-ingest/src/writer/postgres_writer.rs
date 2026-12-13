@@ -947,6 +947,19 @@ struct PostgresFollowState {
     tip_evidence: PostgresTipEvidence,
 }
 
+/// Outcome of checking whether prepared blocks agree with the admitted
+/// activation schedule before committing.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum PostgresScheduleCheck {
+    /// Every block's explicit branch matches the admitted schedule.
+    Matches,
+    /// A revised schedule was admitted; discard and re-prepare under it.
+    Adopted,
+    /// A block still disagrees with the admitted schedule (e.g., on a fallback
+    /// endpoint or after a schedule conflict); hold without committing.
+    UnresolvedMismatch,
+}
+
 impl PostgresFollowState {
     async fn open(
         writer: &PostgresCanonicalWriter,
@@ -1018,9 +1031,9 @@ impl PostgresFollowState {
 
     /// Forces an immediate node-table read and attempts runtime admission when
     /// any block in `blocks` carries a consensus branch that differs from the
-    /// admitted schedule. Propagates source failures and returns `true` if a
-    /// new schedule was admitted so the caller discards and re-prepares the
-    /// blocks under the newly admitted table.
+    /// admitted schedule. Propagates source failures and distinguishes an
+    /// already-matching schedule from a newly adopted one or an unresolved
+    /// mismatch.
     async fn require_schedule_for_blocks<'a>(
         &mut self,
         writer: &mut PostgresCanonicalWriter,
@@ -1031,7 +1044,7 @@ impl PostgresFollowState {
             &CancellationToken,
         ),
         mut blocks: impl Iterator<Item = &'a zinder_core::CanonicalBlockFacts>,
-    ) -> Result<bool, CanonicalFollowError> {
+    ) -> Result<PostgresScheduleCheck, CanonicalFollowError> {
         let admitted = self.upgrade_schedules.admitted();
         if !blocks.any(|facts| {
             crate::writer::upgrade_park::block_branch_differs_from_admitted(
@@ -1039,7 +1052,7 @@ impl PostgresFollowState {
                 admitted.as_ref(),
             )
         }) {
-            return Ok(false);
+            return Ok(PostgresScheduleCheck::Matches);
         }
         renew_lease_while(
             self.upgrade_schedules.require_node_table_refresh(
@@ -1053,7 +1066,15 @@ impl PostgresFollowState {
             &mut self.last_lease_renewal,
         )
         .await?;
-        adopt_pending_postgres_upgrade_schedule(writer, self, config.node_failover.as_ref()).await
+        if adopt_pending_postgres_upgrade_schedule(writer, self, config.node_failover.as_ref())
+            .await?
+        {
+            Ok(PostgresScheduleCheck::Adopted)
+        } else if self.upgrade_schedules.has_unadmitted_node_table() {
+            Ok(PostgresScheduleCheck::UnresolvedMismatch)
+        } else {
+            Ok(PostgresScheduleCheck::Matches)
+        }
     }
 }
 
@@ -1770,7 +1791,7 @@ async fn commit_postgres_live_append(
     )
     .await?;
     let settled_tip = resolve_append_settled_tip(writer, next_height, source_block.hash).await?;
-    if state
+    match state
         .require_schedule_for_blocks(
             writer,
             nodes,
@@ -1779,9 +1800,17 @@ async fn commit_postgres_live_append(
         )
         .await?
     {
-        // A newer schedule was admitted mid-step; return without committing so
-        // the next iteration re-prepares the block under the admitted table.
-        return Ok(());
+        PostgresScheduleCheck::Matches => {}
+        PostgresScheduleCheck::Adopted => {
+            // A newer schedule was admitted mid-step; return without committing so
+            // the next iteration re-prepares the block under the admitted table.
+            return Ok(());
+        }
+        PostgresScheduleCheck::UnresolvedMismatch => {
+            wait_on_unresolved_postgres_schedule_mismatch(writer, state, observed_tip, cancel)
+                .await?;
+            return Ok(());
+        }
     }
     track_postgres_append_renewal(
         &mut state.last_lease_renewal,
@@ -2002,7 +2031,7 @@ async fn commit_postgres_replacement_pairs(
         )>,
     ),
 ) -> Result<bool, CanonicalFollowError> {
-    if state
+    match state
         .require_schedule_for_blocks(
             writer,
             nodes,
@@ -2011,7 +2040,13 @@ async fn commit_postgres_replacement_pairs(
         )
         .await?
     {
-        return Ok(true);
+        PostgresScheduleCheck::Matches => {}
+        PostgresScheduleCheck::Adopted => return Ok(true),
+        PostgresScheduleCheck::UnresolvedMismatch => {
+            wait_on_unresolved_postgres_schedule_mismatch(writer, state, observed_tip, cancel)
+                .await?;
+            return Ok(true);
+        }
     }
     let commit_activations = Arc::clone(state.upgrade_schedules.admitted());
     writer
@@ -2023,6 +2058,30 @@ async fn commit_postgres_replacement_pairs(
         )
         .await?;
     Ok(false)
+}
+
+async fn wait_on_unresolved_postgres_schedule_mismatch(
+    writer: &PostgresCanonicalWriter,
+    state: &mut PostgresFollowState,
+    observed_tip: BlockId,
+    cancel: &CancellationToken,
+) -> Result<(), CanonicalFollowError> {
+    tracing::warn!(
+        target: "zinder::ingest",
+        event = "canonical_activation_schedule_mismatch_waiting",
+        canonical_tip_height = writer.event_fence().visible_tip().height.value(),
+        observed_tip_height = observed_tip.height.value(),
+        "holding before commit because the next block carries a consensus branch that disagrees with the admitted schedule"
+    );
+    let _ = wait_postgres_tip_or_cancel(
+        || writer.renew_lease(),
+        DEFAULT_UPGRADE_PARK_RECHECK_INTERVAL,
+        state.lease_renew_interval,
+        &mut state.last_lease_renewal,
+        cancel,
+    )
+    .await?;
+    Ok(())
 }
 
 async fn discover_postgres_fork(

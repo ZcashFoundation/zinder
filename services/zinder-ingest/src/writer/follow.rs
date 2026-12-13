@@ -1042,10 +1042,6 @@ where
             | FollowIteration::Append { .. }
             | FollowIteration::Replacement { .. }) => iteration,
         };
-        // An outage ends only once an iteration's reads, the last sample
-        // included, all answered, so repeated failures of that sample count
-        // toward failover like any other read.
-        source_outage = None;
         // Shutdown between the last sample and the commit leaves the store
         // as it was.
         if follower.cancel.is_cancelled() {
@@ -1053,7 +1049,8 @@ where
         }
         // If a prepared block carries a consensus branch that differs from the
         // admitted schedule (for instance because the pre-preparation refresh
-        // failed transiently), require a successful primary-table refresh
+        // failed transiently, the active endpoint is a fallback, or admission
+        // conflicted), require a successful primary-table refresh and admission
         // before committing so we never advance the fence under a stale table.
         if prepared.branch_differs_from_admitted() {
             match Box::pin(control.serve_reads_until(
@@ -1079,9 +1076,36 @@ where
                 return Ok(store);
             }
             if adopt_pending_upgrade_schedule(&mut store, &mut follower)? {
+                source_outage = None;
+                continue;
+            }
+            if follower.upgrade_schedules.has_unadmitted_node_table() {
+                tracing::warn!(
+                    target: "zinder::ingest",
+                    event = "canonical_activation_schedule_mismatch_waiting",
+                    canonical_tip_height = store.event_fence().visible_tip().height.value(),
+                    observed_tip_height = observed_tip.height.value(),
+                    "holding before commit because the next block carries a consensus branch that disagrees with the admitted schedule"
+                );
+                source_outage = None;
+                if follower
+                    .wait_while_holding(
+                        &mut store,
+                        &mut control,
+                        status.context(),
+                        DEFAULT_UPGRADE_PARK_RECHECK_INTERVAL,
+                    )
+                    .await
+                {
+                    return Ok(store);
+                }
                 continue;
             }
         }
+        // An outage ends only once an iteration's reads, including the last
+        // sample and any required schedule refresh, all answered, so repeated
+        // failures count toward failover like any other read.
+        source_outage = None;
 
         match prepared {
             FollowIteration::RetainedHistoryShortfall(shortfall) => {
