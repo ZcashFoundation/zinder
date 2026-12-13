@@ -1582,6 +1582,24 @@ impl QueryError {
     /// a reorg replaced or lowered its pinned tip, which no later snapshot
     /// serves.
     pub(crate) fn postgres_pin_lost_to_reorg(&self) -> Option<ChainEpochId> {
+        let zinder_postgres::PostgresStoreError::SnapshotInvalidated { epoch_id, reason } =
+            self.postgres_snapshot_invalidation()?
+        else {
+            return None;
+        };
+        matches!(
+            reason,
+            zinder_postgres::PostgresSnapshotInvalidation::TipReplaced { .. }
+                | zinder_postgres::PostgresSnapshotInvalidation::TipLowered { .. }
+        )
+        .then(|| ChainEpochId::new(*epoch_id))
+    }
+
+    /// Returns the `PostgreSQL` store error behind a reader invalidated
+    /// because its snapshot no longer matches the store.
+    pub(crate) fn postgres_snapshot_invalidation(
+        &self,
+    ) -> Option<&zinder_postgres::PostgresStoreError> {
         let Self::CanonicalStore(StorageReadError::ReaderInvalidated { source }) = self else {
             return None;
         };
@@ -1596,16 +1614,14 @@ impl QueryError {
         } else {
             source
         };
-        let Some(zinder_postgres::PostgresStoreError::SnapshotInvalidated {
-            epoch_id,
-            reason:
-                zinder_postgres::PostgresSnapshotInvalidation::TipReplaced { .. }
-                | zinder_postgres::PostgresSnapshotInvalidation::TipLowered { .. },
-        }) = source.downcast_ref()
-        else {
-            return None;
-        };
-        Some(ChainEpochId::new(*epoch_id))
+        source
+            .downcast_ref::<zinder_postgres::PostgresStoreError>()
+            .filter(|error| {
+                matches!(
+                    error,
+                    zinder_postgres::PostgresStoreError::SnapshotInvalidated { .. }
+                )
+            })
     }
 
     fn from_storage_read(

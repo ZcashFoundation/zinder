@@ -1227,7 +1227,8 @@ impl WalletServingPairSlot {
     }
 
     /// Marks `pair` after a read through it failed with `error` because one
-    /// of its table files was deleted.
+    /// of its table files was deleted, or because a `PostgreSQL` reorg
+    /// invalidated its snapshot.
     ///
     /// The first report for a pair counts and logs it and wakes the publisher
     /// to replace it. Later reports change nothing: when no replacement can be
@@ -1244,14 +1245,24 @@ impl WalletServingPairSlot {
         if !pair.mark_table_file_missing() {
             return;
         }
-        metrics::counter!("zinder_wallet_serving_missing_table_file_pairs_total").increment(1);
-        tracing::warn!(
-            target: "zinder::wallet_serving",
-            event = "wallet_serving_pair_table_file_missing",
-            chain_epoch = pair.canonical_fence().chain_epoch_id().value(),
-            error = %error_with_sources(error),
-            "a read found a table file of the wallet-serving pair deleted by the writer's compaction; replacing the pair"
-        );
+        if error.postgres_snapshot_invalidation().is_some() {
+            tracing::info!(
+                target: "zinder::wallet_serving",
+                event = "wallet_serving_pair_snapshot_invalidated",
+                chain_epoch = pair.canonical_fence().chain_epoch_id().value(),
+                error = %error_with_sources(error),
+                "a PostgreSQL reorg invalidated the snapshot of the wallet-serving pair; replacing the pair"
+            );
+        } else {
+            metrics::counter!("zinder_wallet_serving_missing_table_file_pairs_total").increment(1);
+            tracing::warn!(
+                target: "zinder::wallet_serving",
+                event = "wallet_serving_pair_table_file_missing",
+                chain_epoch = pair.canonical_fence().chain_epoch_id().value(),
+                error = %error_with_sources(error),
+                "a read found a table file of the wallet-serving pair deleted by the writer's compaction; replacing the pair"
+            );
+        }
         self.signals.missing_table_file.notify_one();
     }
 
