@@ -1,5 +1,5 @@
 kind: fixed
-body: 'Explorer deployments now report value pools: Cipherscan''s /api/supply, /api/network/stats, and the other supply routes, ExplorerQuery.ValuePoolSummary, and OverviewSnapshot return the pools the writer''s node reports instead of failing. zinder-query serves WalletQuery.ChainValuePoolsAtTip through ingest control and advertises wallet.read.chain_value_pools_at_tip_v1 whenever ingest control does. A node failure on that read now reports NODE_UNAVAILABLE. Upgrade or roll back by restarting with the desired binaries; no migration is required.'
+body: 'Explorer deployments now report value pools: Cipherscan''s /api/supply, /api/network/stats, and the other supply routes, ExplorerQuery.ValuePoolSummary, and OverviewSnapshot return the pools the writer''s node reports instead of failing. zinder-query serves WalletQuery.ChainValuePoolsAtTip through ingest control and advertises wallet.read.chain_value_pools_at_tip_v1 whenever ingest control does. While the node''s tip differs from the snapshot''s, OverviewSnapshot leaves value_pools empty and lists it in freshness.unavailable with UNAVAILABLE_STALE. A node failure on that read now reports NODE_UNAVAILABLE. Upgrade or roll back by restarting with the desired binaries; no migration is required.'
 time: 2026-12-13T15:42:36.021205299Z
 custom:
     Bump: patch

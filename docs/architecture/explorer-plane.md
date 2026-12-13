@@ -87,7 +87,7 @@ In the table, "canonical" means the canonical secondary store, "views" means the
 | `ChainReorgHistory` | Observed reorgs from the reorg-incident view | Views. Up to 1,024 events per request |
 | `DisplacedBlockHistory`, `DisplacedBlockDetail` | Archived non-canonical blocks displaced by reorgs and their current canonical counterparts | Canonical. History pages up to 4,096 blocks |
 | `MigrationOverview`, `MigrationCohorts`, `MigrationDenominations` | Orchard-to-Ironwood migration totals, cohorts by shared anchor, and amount bins | Views and wallet. Cohort and denomination ranges up to 4,096 blocks |
-| `OverviewSnapshot` | One dashboard bundle: tip time, mempool, fee summary, recent blocks, and recent transactions, anchored on one tip. Value pools are absent when the wallet does not serve them | Views and wallet |
+| `OverviewSnapshot` | One dashboard bundle: tip time, mempool, fee summary, recent blocks, and recent transactions, anchored on one tip. Value pools are absent when the wallet does not serve them or the node reports them at another tip | Views and wallet |
 
 ## Transaction detail
 
@@ -262,5 +262,5 @@ The Explorer serves `/healthz`, `/readyz`, and `/metrics` on its ops listener, `
 | `OverviewSnapshot.mempool_events` | Absent for a window with no indexed counts. `freshness.unavailable` lists `mempool_events` with `UNAVAILABLE_NOT_INDEXED`. |
 | `ValuePoolBalanceHistory` | No runtime writes balance history. A direct call returns no points and reports incomplete coverage. |
 | `ValuePoolSummary` | Unadvertised when the wallet query does not advertise `wallet.read.chain_value_pools_at_tip_v1`. A direct call then fails with `FAILED_PRECONDITION` and `ENDPOINT_CAPABILITY_UNAVAILABLE`. |
-| `OverviewSnapshot.value_pools` | Empty when the wallet query does not advertise `wallet.read.chain_value_pools_at_tip_v1`. `freshness.unavailable` then lists `value_pools` with `UNAVAILABLE_UPSTREAM_NOT_SUPPORTED`. |
+| `OverviewSnapshot.value_pools` | Empty when the wallet query does not advertise `wallet.read.chain_value_pools_at_tip_v1`. `freshness.unavailable` then lists `value_pools` with `UNAVAILABLE_UPSTREAM_NOT_SUPPORTED`. Also empty when the writer's node reports its pools at a tip whose height or hash differs from the snapshot's, such as when the node is ahead of the wallet reader. `freshness.unavailable` then lists `value_pools` with `UNAVAILABLE_STALE`. |
 | Previous-output scripts on mined `TransactionDetail` inputs | Never returned. |
