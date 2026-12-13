@@ -54,8 +54,7 @@ use zinder_wallet_rocksdb::{RocksDbWalletBuildOptions, build_wallet_from_canonic
 
 use crate::common::regtest_activation_records;
 
-const REGTEST_BLOCK_1: &str =
-    include_str!("../../../zinder-ingest/tests/fixtures/z3-regtest-block-1.json");
+const REGTEST_BLOCK_1: &str = zinder_testkit::block_fixtures::Z3_REGTEST_BLOCK_1;
 /// Byte offsets inside the z3 Regtest block-1 fixture that let one captured
 /// block become a connected chain: the header's parent hash, and the
 /// coinbase script's `OP_N` height push.

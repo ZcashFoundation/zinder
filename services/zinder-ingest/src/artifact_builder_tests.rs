@@ -497,8 +497,7 @@ fn flipping_a_pre_version_5_transaction_byte_never_prepares() -> Result<(), Box<
 }
 
 fn regtest_fixture_block() -> Result<SourceBlock, Box<dyn Error>> {
-    let fixture: Value =
-        serde_json::from_str(include_str!("../tests/fixtures/z3-regtest-block-1.json"))?;
+    let fixture: Value = serde_json::from_str(zinder_testkit::block_fixtures::Z3_REGTEST_BLOCK_1)?;
     let raw_block_hex = fixture
         .get("raw_block_hex")
         .and_then(Value::as_str)

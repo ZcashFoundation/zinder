@@ -6,6 +6,7 @@ Every tracked script, harness, fixture helper, and policy asset under `scripts/`
 
 | File | Purpose |
 | --- | --- |
+| [check-crate-file-boundary.py](check-crate-file-boundary.py) | Runs `cargo check --workspace --all-targets --all-features` with JSON messages, reads each reported unit's dep-info, rejects any target that compiled or included another workspace crate's file, and fails when a target was not compiled normally and, with tests, under `cfg(test)` |
 | [check-dependency-boundary.py](check-dependency-boundary.py) | Rejects dependency edges that cross the plugin boundary |
 | [check-native-proto-closure.sh](check-native-proto-closure.sh) | Verifies the native `zinder-proto` descriptor closure has no missing or drifting imports |
 | [check-sdk-dependency-requirement.sh](check-sdk-dependency-requirement.sh) | Checks dependency requirements for publishable SDK crates |
@@ -32,6 +33,7 @@ Every tracked script, harness, fixture helper, and policy asset under `scripts/`
 | [test-compat-lightwalletd-caddyfile.sh](test-compat-lightwalletd-caddyfile.sh) | Validates the reference Caddyfile and checks its TLS protocols, readiness gate, and upstream forwarding with Docker |
 | [test-native-systemd-config.sh](test-native-systemd-config.sh) | Checks that the shipped native systemd configuration uses distinct loopback listeners |
 | [test-native-systemd-regtest.sh](test-native-systemd-regtest.sh) | Installs a GNU/Linux archive on a disposable systemd host and probes its services against the CI Regtest chain |
+| [test-crate-file-boundary.py](test-crate-file-boundary.py) | Builds a scratch workspace under `.tmp/` that includes another crate's files and checks that `check-crate-file-boundary.py` rejects each read |
 | [test-dependency-boundary.py](test-dependency-boundary.py) | Plants an edge that breaks each boundary rule and checks that `check-dependency-boundary.py` rejects it |
 | [test-install-ci-tool.sh](test-install-ci-tool.sh) | Self-tests `install-ci-tool.sh` checksum verification and download failures |
 | [test-lthash16-backends.sh](test-lthash16-backends.sh) | Verifies `lthash16` backend equivalence across feature flags |

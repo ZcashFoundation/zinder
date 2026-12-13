@@ -83,6 +83,7 @@ Run these in addition to the default gate when your change touches the area.
 | --- | --- |
 | `zinder-core`, `zinder-proto`, `zinder-client`, their manifests, or generated protocol files | `scripts/verify-sdk-packages.sh` |
 | A crate's dependencies or a new workspace package | `python3 -B scripts/test-dependency-boundary.py` |
+| A file a crate includes, or `scripts/check-crate-file-boundary.py` | `python3 -B scripts/check-crate-file-boundary.py`, and `python3 -B scripts/test-crate-file-boundary.py` |
 | The PostgreSQL benchmark path or its driver dependencies | The [PostgreSQL gate](#postgresql-gate) |
 | Storage commit paths, parsers, or the canonical live commit, replacement, or event lifecycle | The [heavy probes](#heavy-probes) |
 | Node-facing code | The [live tests](#live-tests) on Regtest |
@@ -277,10 +278,21 @@ them, so they must not depend on build-machine paths:
 - Resolve the source tree from the run-time `CARGO_MANIFEST_DIR`. A scan must
   fail when the tree is missing or nearly empty, never pass as clean.
 - Put a fixture that tests in more than one crate share in `zinder-testkit`.
-  When it drives a service's production code, gate it behind a testkit
+  Captured blocks live in `crates/zinder-testkit/fixtures/`, and tests read
+  them through the constants in `zinder_testkit::block_fixtures`. When a
+  fixture drives a service's production code, gate it behind a testkit
   feature, such as `construction-fixture` or `nu8-serving-store`, and enable
-  that feature on the consumer's `zinder-testkit` dev-dependency. A test never
-  includes another crate's file through `#[path]`.
+  that feature on the consumer's `zinder-testkit` dev-dependency.
+- Never include or read another crate's file by path, whether through
+  `#[path]`, `include_str!`, or a path joined to `CARGO_MANIFEST_DIR`.
+  In the `lint` job, `scripts/check-crate-file-boundary.py` repeats
+  `cargo check --workspace --all-targets --all-features` with JSON messages,
+  reads the dep-info rustc wrote for each unit Cargo reports, and rejects any
+  file it opened inside another crate. A target that the build did not
+  compile both normally and, when it has tests, under `cfg(test)` fails the
+  check. Workspace
+  files outside every crate, such as `docs/` and `deploy/`, stay readable.
+  Files read at run time are not in dep-info, so review those by hand.
 
 Process-crash tests kill a real writer at a named point inside a commit, then
 reopen the store and assert it holds exactly one complete batch. To cover a
@@ -338,7 +350,7 @@ The `ci-pr` jobs run in parallel where their inputs allow:
 | --- | --- |
 | `changes` | Decides whether the Rust jobs run. For a PR or a push to `main` whose first parent is the previous tip, they skip only when every changed file is under `.changes/`, `docs/adrs/`, or `docs/architecture/`, is `AGENTS.md` or `README.md`, or is a Markdown file under `scripts/wallet-clients/`. Anything else, including the runbooks, the reference pages, and `CLAUDE.md` that doc-contract tests read, runs them. |
 | `fmt` | `cargo fmt` and `git diff --check` |
-| `lint` | `cargo check`, the hermetic `zinder-proto` build, `cargo clippy`, and `cargo doc` |
+| `lint` | `cargo check`, the crate file boundary check, the hermetic `zinder-proto` build, `cargo clippy`, and `cargo doc` |
 | `test build` | Builds the workspace tests once, uploads them as a `cargo nextest archive` with the wallet reader fixture, and checks the canonical storage defaults of the built runtimes |
 | `test (shard N/4)` | The `ci` profile from the archive, split into four `hash` partitions |
 | `test tiers` | From the same archive: the nextest selector check, the paired wallet reader measurement, the ext4 protected-history tests, and the `ci-postgres`, `ci-parity`, and `ci-perf` profiles |
@@ -804,7 +816,7 @@ break it. On failure the job uploads the verifier's scratch directory as the
 
 **1. Start the node.** [`deploy/zebra/regtest-nu8.toml`](../../deploy/zebra/regtest-nu8.toml)
 schedules every upgrade at the height of the NU8 chain fixture,
-`services/zinder-ingest/tests/fixtures/zakura-nu8-regtest-chain.json`. Start
+`crates/zinder-testkit/fixtures/zakura-nu8-regtest-chain.json`. Start
 the node with empty state, cookie auth off, and a miner address:
 
 ```bash

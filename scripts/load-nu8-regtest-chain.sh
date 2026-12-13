@@ -8,7 +8,7 @@
 # address configured. The script refuses a node whose schedule or consensus
 # branch IDs differ from the fixture's.
 #
-# The fixture is services/zinder-ingest/tests/fixtures/zakura-nu8-regtest-chain.json.
+# The fixture is crates/zinder-testkit/fixtures/zakura-nu8-regtest-chain.json.
 # Its blocks below NU8 are submitted as they are. Its block headers from NU8
 # onward commit to an authorizing data root that predates the current version 7
 # authorizing digest, so a node refuses those blocks. Their transactions still
@@ -26,7 +26,7 @@ if [[ $# -ne 1 ]]; then
 fi
 rpc_url="$1"
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-fixture="$repo_root/services/zinder-ingest/tests/fixtures/zakura-nu8-regtest-chain.json"
+fixture="$repo_root/crates/zinder-testkit/fixtures/zakura-nu8-regtest-chain.json"
 
 # Prints the result of a JSON-RPC call whose parameters arrive on standard
 # input, or exits with the node's answer. Post-quantum transactions can exceed

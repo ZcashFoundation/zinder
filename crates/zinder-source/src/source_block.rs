@@ -253,9 +253,8 @@ mod tests {
     }
 
     fn fixture_raw_block_bytes() -> eyre::Result<Vec<u8>> {
-        let fixture: Value = serde_json::from_str(include_str!(
-            "../../../services/zinder-ingest/tests/fixtures/z3-regtest-block-1.json"
-        ))?;
+        let fixture: Value =
+            serde_json::from_str(zinder_testkit::block_fixtures::Z3_REGTEST_BLOCK_1)?;
         let raw_block_hex = fixture
             .get("raw_block_hex")
             .and_then(Value::as_str)

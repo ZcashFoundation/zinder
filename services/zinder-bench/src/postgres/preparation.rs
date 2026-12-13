@@ -1258,8 +1258,7 @@ mod tests {
     use zinder_core::Network;
     use zinder_testkit::{recompute_block_merkle_root, sample_regtest_upgrade_activations};
 
-    const REGTEST_BLOCK_1: &str =
-        include_str!("../../../zinder-ingest/tests/fixtures/z3-regtest-block-1.json");
+    const REGTEST_BLOCK_1: &str = zinder_testkit::block_fixtures::Z3_REGTEST_BLOCK_1;
     const SERIALIZED_HEADER_PARENT_OFFSET: usize = 4;
     const SERIALIZED_HEADER_PARENT_END: usize = SERIALIZED_HEADER_PARENT_OFFSET + 32;
     const COINBASE_HEIGHT_OPCODE_OFFSET: usize = 1_534;

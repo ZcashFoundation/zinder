@@ -17,18 +17,12 @@ use zinder_source::{
 const NU6_2_BRANCH_ID: u32 = 0x5437_f330;
 const NU6_3_BRANCH_ID: u32 = 0x37a5_165b;
 const NU7_BRANCH_ID: u32 = 0x7719_0ad9;
-const ZAKURA_ORCHARD_FIXTURE: &str = include_str!(
-    "../../../../services/zinder-ingest/tests/fixtures/zakura-1.8.6-regtest-orchard-block-111.json"
-);
-const ZAKURA_IRONWOOD_FIXTURE: &str = include_str!(
-    "../../../../services/zinder-ingest/tests/fixtures/zakura-1.8.6-regtest-ironwood-block-132.json"
-);
-const ZAKURA_NU7_FIXTURE: &str = include_str!(
-    "../../../../services/zinder-ingest/tests/fixtures/zakura-1.8.6-regtest-nu7-block-162.json"
-);
-const ZEBRA_7_NU7_FIXTURE: &str = include_str!(
-    "../../../../services/zinder-ingest/tests/fixtures/zebra-7.0.0-regtest-nu7-block-159.json"
-);
+const ZAKURA_ORCHARD_FIXTURE: &str =
+    zinder_testkit::block_fixtures::ZAKURA_REGTEST_ORCHARD_BLOCK_111;
+const ZAKURA_IRONWOOD_FIXTURE: &str =
+    zinder_testkit::block_fixtures::ZAKURA_REGTEST_IRONWOOD_BLOCK_132;
+const ZAKURA_NU7_FIXTURE: &str = zinder_testkit::block_fixtures::ZAKURA_REGTEST_NU7_BLOCK_162;
+const ZEBRA_7_NU7_FIXTURE: &str = zinder_testkit::block_fixtures::ZEBRA_REGTEST_NU7_BLOCK_159;
 
 /// A pre-NU6.3 Zakura 1.8.6 block with a version-5 transparent-to-Orchard
 /// shielding spend.

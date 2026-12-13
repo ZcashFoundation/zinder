@@ -187,7 +187,7 @@ fn fixture_block_builds_canonical_facts() -> Result<(), Box<dyn Error>> {
 fn canonical_block_facts_keep_transparent_state_block_local() -> Result<(), Box<dyn Error>> {
     let source_block = fixture_source_block_from(
         Network::ZcashRegtest,
-        include_str!("../fixtures/z3-regtest-ironwood-block-603.json"),
+        zinder_testkit::block_fixtures::Z3_REGTEST_IRONWOOD_BLOCK_603,
     )?;
     let PositionedCanonicalBlock { facts, .. } = build_positioned_block_for_test(&source_block)?;
     let transparent_input = facts
@@ -275,7 +275,7 @@ fn canonical_block_facts_digest_is_stable_and_content_sensitive() -> Result<(), 
 fn ironwood_canonical_block_facts_digest_matches_known_answer() -> Result<(), Box<dyn Error>> {
     let source_block = fixture_source_block_from(
         Network::ZcashRegtest,
-        include_str!("../fixtures/z3-regtest-ironwood-block-603.json"),
+        zinder_testkit::block_fixtures::Z3_REGTEST_IRONWOOD_BLOCK_603,
     )?;
     let block = build_positioned_block_for_test(&source_block)?;
     assert_transaction_bytes_match_parsed_source(&source_block, &block)?;
@@ -304,31 +304,31 @@ fn ironwood_canonical_block_facts_digest_matches_known_answer() -> Result<(), Bo
 const HISTORICAL_FIXTURES: [(Network, &str); 7] = [
     (
         Network::ZcashRegtest,
-        include_str!("../fixtures/z3-regtest-block-1.json"),
+        zinder_testkit::block_fixtures::Z3_REGTEST_BLOCK_1,
     ),
     (
         Network::ZcashRegtest,
-        include_str!("../fixtures/z3-regtest-ironwood-block-603.json"),
+        zinder_testkit::block_fixtures::Z3_REGTEST_IRONWOOD_BLOCK_603,
     ),
     (
         Network::ZcashTestnet,
-        include_str!("../fixtures/zcash-testnet-sapling-block-1842432.json"),
+        zinder_testkit::block_fixtures::ZCASH_TESTNET_SAPLING_BLOCK_1842432,
     ),
     (
         Network::ZcashTestnet,
-        include_str!("../fixtures/zcash-testnet-orchard-block-1842462.json"),
+        zinder_testkit::block_fixtures::ZCASH_TESTNET_ORCHARD_BLOCK_1842462,
     ),
     (
         Network::ZcashRegtest,
-        include_str!("../fixtures/zakura-1.8.6-regtest-orchard-block-111.json"),
+        zinder_testkit::block_fixtures::ZAKURA_REGTEST_ORCHARD_BLOCK_111,
     ),
     (
         Network::ZcashRegtest,
-        include_str!("../fixtures/zakura-1.8.6-regtest-ironwood-block-132.json"),
+        zinder_testkit::block_fixtures::ZAKURA_REGTEST_IRONWOOD_BLOCK_132,
     ),
     (
         Network::ZcashRegtest,
-        include_str!("../fixtures/zakura-1.8.6-regtest-nu7-block-162.json"),
+        zinder_testkit::block_fixtures::ZAKURA_REGTEST_NU7_BLOCK_162,
     ),
 ];
 
@@ -431,8 +431,8 @@ fn mainnet_sprout_and_sapling_spend_blocks_keep_known_facts_and_compact_block_by
         ],
     )?;
     let fixtures = [
-        include_str!("../fixtures/zcash-mainnet-sprout-block-396.json"),
-        include_str!("../fixtures/zcash-mainnet-sapling-spend-block-419202.json"),
+        zinder_testkit::block_fixtures::ZCASH_MAINNET_SPROUT_BLOCK_396,
+        zinder_testkit::block_fixtures::ZCASH_MAINNET_SAPLING_SPEND_BLOCK_419202,
     ];
     let mut observed = Vec::with_capacity(fixtures.len());
     for fixture_json in fixtures {
@@ -661,7 +661,7 @@ fn node_tree_sizes_around(
 #[test]
 fn zebra_7_nu7_block_prepares_canonical_facts() -> Result<(), Box<dyn Error>> {
     assert_captured_block_matches_node(&CapturedBlock {
-        fixture_json: include_str!("../fixtures/zebra-7.0.0-regtest-nu7-block-159.json"),
+        fixture_json: zinder_testkit::block_fixtures::ZEBRA_REGTEST_NU7_BLOCK_159,
         activations: regtest_activations(6, 140)?,
         version: zinder_core::TransactionVersion::V6,
         branch_id: 0x7719_0ad9,
@@ -674,7 +674,7 @@ fn zebra_7_nu7_block_prepares_canonical_facts() -> Result<(), Box<dyn Error>> {
 #[test]
 fn zakura_orchard_block_prepares_canonical_facts() -> Result<(), Box<dyn Error>> {
     assert_captured_block_matches_node(&CapturedBlock {
-        fixture_json: include_str!("../fixtures/zakura-1.8.6-regtest-orchard-block-111.json"),
+        fixture_json: zinder_testkit::block_fixtures::ZAKURA_REGTEST_ORCHARD_BLOCK_111,
         activations: regtest_activations(130, 160)?,
         version: zinder_core::TransactionVersion::V5,
         branch_id: 0x5437_f330,
@@ -687,7 +687,7 @@ fn zakura_orchard_block_prepares_canonical_facts() -> Result<(), Box<dyn Error>>
 #[test]
 fn zakura_ironwood_block_prepares_canonical_facts() -> Result<(), Box<dyn Error>> {
     assert_captured_block_matches_node(&CapturedBlock {
-        fixture_json: include_str!("../fixtures/zakura-1.8.6-regtest-ironwood-block-132.json"),
+        fixture_json: zinder_testkit::block_fixtures::ZAKURA_REGTEST_IRONWOOD_BLOCK_132,
         activations: regtest_activations(130, 160)?,
         version: zinder_core::TransactionVersion::V6,
         branch_id: 0x37a5_165b,
@@ -700,7 +700,7 @@ fn zakura_ironwood_block_prepares_canonical_facts() -> Result<(), Box<dyn Error>
 #[test]
 fn zakura_nu7_block_prepares_canonical_facts() -> Result<(), Box<dyn Error>> {
     assert_captured_block_matches_node(&CapturedBlock {
-        fixture_json: include_str!("../fixtures/zakura-1.8.6-regtest-nu7-block-162.json"),
+        fixture_json: zinder_testkit::block_fixtures::ZAKURA_REGTEST_NU7_BLOCK_162,
         activations: regtest_activations(130, 160)?,
         version: zinder_core::TransactionVersion::V6,
         branch_id: 0x7719_0ad9,
@@ -823,7 +823,7 @@ fn assert_coinbase_branch_id_uses_activation_table(
 fn testnet_sapling_block_compact_artifact_carries_sapling_outputs() -> Result<(), Box<dyn Error>> {
     let source_block = fixture_source_block_from(
         Network::ZcashTestnet,
-        include_str!("../fixtures/zcash-testnet-sapling-block-1842432.json"),
+        zinder_testkit::block_fixtures::ZCASH_TESTNET_SAPLING_BLOCK_1842432,
     )?;
     let compact_block = build_positioned_block_for_test(&source_block)?.compact_block;
     let chain_metadata = compact_block.chain_metadata();
@@ -859,7 +859,7 @@ fn testnet_sapling_block_compact_artifact_carries_sapling_outputs() -> Result<()
 fn testnet_orchard_block_compact_artifact_carries_orchard_actions() -> Result<(), Box<dyn Error>> {
     let source_block = fixture_source_block_from(
         Network::ZcashTestnet,
-        include_str!("../fixtures/zcash-testnet-orchard-block-1842462.json"),
+        zinder_testkit::block_fixtures::ZCASH_TESTNET_ORCHARD_BLOCK_1842462,
     )?;
     let compact_block = build_positioned_block_for_test(&source_block)?.compact_block;
     let chain_metadata = compact_block.chain_metadata();
@@ -894,7 +894,7 @@ fn regtest_ironwood_block_compact_artifact_carries_ironwood_actions() -> Result<
 {
     let source_block = fixture_source_block_from(
         Network::ZcashRegtest,
-        include_str!("../fixtures/z3-regtest-ironwood-block-603.json"),
+        zinder_testkit::block_fixtures::Z3_REGTEST_IRONWOOD_BLOCK_603,
     )?;
     let compact_block = build_positioned_block_for_test(&source_block)?.compact_block;
     let chain_metadata = compact_block.chain_metadata();
@@ -1128,21 +1128,21 @@ pub(super) use zinder_testkit::construction_fixture::{
 pub(super) fn fixture_ironwood_source_block() -> Result<SourceBlock, Box<dyn Error>> {
     Ok(fixture_source_block_from(
         Network::ZcashRegtest,
-        include_str!("../fixtures/z3-regtest-ironwood-block-603.json"),
+        zinder_testkit::block_fixtures::Z3_REGTEST_IRONWOOD_BLOCK_603,
     )?)
 }
 
 pub(super) fn fixture_zakura_orchard_source_block() -> Result<SourceBlock, Box<dyn Error>> {
     Ok(fixture_source_block_from(
         Network::ZcashRegtest,
-        include_str!("../fixtures/zakura-1.8.6-regtest-orchard-block-111.json"),
+        zinder_testkit::block_fixtures::ZAKURA_REGTEST_ORCHARD_BLOCK_111,
     )?)
 }
 
 pub(super) fn fixture_zakura_ironwood_source_block() -> Result<SourceBlock, Box<dyn Error>> {
     Ok(fixture_source_block_from(
         Network::ZcashRegtest,
-        include_str!("../fixtures/zakura-1.8.6-regtest-ironwood-block-132.json"),
+        zinder_testkit::block_fixtures::ZAKURA_REGTEST_IRONWOOD_BLOCK_132,
     )?)
 }
 

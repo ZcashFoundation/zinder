@@ -177,9 +177,8 @@ fn byte_entry_points_reject_trailing_and_truncated_bytes_for_every_version()
 
 #[test]
 fn sprout_joinsplit_balances_preserve_zebra_sign() -> Result<(), Box<dyn Error>> {
-    let fixture: serde_json::Value = serde_json::from_str(include_str!(
-        "../../../../services/zinder-ingest/tests/fixtures/zcash-mainnet-sprout-block-396.json"
-    ))?;
+    let fixture: serde_json::Value =
+        serde_json::from_str(zinder_testkit::block_fixtures::ZCASH_MAINNET_SPROUT_BLOCK_396)?;
     let raw_block = hex::decode(
         fixture
             .get("raw_block_hex")
