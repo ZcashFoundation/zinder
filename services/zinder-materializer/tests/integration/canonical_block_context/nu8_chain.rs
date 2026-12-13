@@ -41,8 +41,8 @@ fn funding_transaction(chain: &Nu8RegtestChain) -> Result<TransactionId, Box<dyn
         .transaction_id)
 }
 
-/// Reads `range` through a reader with no prevout cache, so every producer
-/// below the range comes from canonical history.
+/// Reads `range` with spends from the canonical spent-output record, so the
+/// hash of every producing block below the range comes from a header read.
 fn hydrate(
     harness: &CanonicalHarness,
     chain: &Nu8RegtestChain,

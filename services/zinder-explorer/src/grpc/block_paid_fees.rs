@@ -749,7 +749,7 @@ mod tests {
     #[test]
     fn record_reads_hold_one_block_or_fit_the_entry_bound() {
         let outpoint = TransparentOutPoint::new(TransactionId::from_bytes([0x52; 32]), 0);
-        let spent_outpoints = [600, 600, 400, 5_000, 1]
+        let spent_outpoints = [600, 600, 424, 5_000, 1, 1_024, 1]
             .map(|entries| vec![outpoint; entries])
             .to_vec();
         let pending = (0..spent_outpoints.len())
@@ -765,7 +765,7 @@ mod tests {
             lens.push(len);
             rest = &rest[len..];
         }
-        assert_eq!(lens, [1, 2, 1, 1]);
+        assert_eq!(lens, [1, 2, 1, 1, 1, 1]);
     }
 
     #[test]
