@@ -1616,6 +1616,89 @@ async fn assert_lightd_info_hides_unverified_node(
     Ok(())
 }
 
+/// A new reader whose node answers its first call slowly stays out of traffic
+/// until its node probe observes the node.
+///
+/// The first `GetTransaction` that reads mined bytes from the node and the
+/// first `SendTransaction` then reuse the warm connection and verification.
+#[tokio::test]
+async fn first_node_backed_calls_after_readiness_find_the_node_warm() -> Result<()> {
+    const FIRST_ANSWER_DELAY: Duration = Duration::from_millis(1_500);
+    let mined = TransactionId::from_bytes([0x55; 32]);
+    let upgrades = crate::common::verified_node::node_upgrades(&super::one_upgrade_per_height()?);
+    let (fixture, _) = mined_without_retention(mined, Duration::from_secs(10), |served| {
+        let discover = json!({"methods": [
+            {"name": "rpc.discover"}, {"name": "sendrawtransaction"}, {"name": "getstandardfee"},
+        ]});
+        [
+            method("rpc.discover").reply(RpcReply::delayed(
+                FIRST_ANSWER_DELAY,
+                RpcReply::result(discover),
+            )),
+            method("getblockchaininfo").reply_with(move |_| {
+                RpcReply::result(json!({"upgrades": upgrades, "blocks": served.height.value()}))
+            }),
+            method("getrawtransaction").reply_with(move |_| mined_reply(mined, served, "55")),
+            method("sendrawtransaction").reply_with(|_| RpcReply::result(json!("01".repeat(32)))),
+        ]
+    })?;
+    let readiness = Readiness::default();
+    let composed = WalletServingReadiness::new(readiness.clone());
+    composed
+        .canonical_admission()
+        .publish_admission(ReadinessState::ready(Some(1)));
+    assert_eq!(readiness.report().cause, ReadinessCause::Starting);
+
+    let cancel = CancellationToken::new();
+    let probe_started = tokio::time::Instant::now();
+    let probe = fixture.adapter.clone().spawn_node_readiness_probe(
+        composed,
+        Duration::from_secs(60),
+        cancel.clone(),
+    );
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !readiness.report().is_ready {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .map_err(|_| eyre!("reader never became ready"))?;
+    assert!(probe_started.elapsed() >= FIRST_ANSWER_DELAY);
+    assert!(
+        readiness
+            .report()
+            .degraded
+            .iter()
+            .all(|dependency| dependency.input != ReadinessInput::NodeSource)
+    );
+
+    let requests_started = tokio::time::Instant::now();
+    let reply = fixture
+        .adapter
+        .get_transaction(transaction(mined))
+        .await?
+        .into_inner();
+    assert_eq!((reply.height, reply.data), (1, vec![0x55]));
+    assert_eq!(
+        fixture
+            .adapter
+            .send_transaction(send())
+            .await?
+            .into_inner()
+            .error_code,
+        0
+    );
+    assert!(
+        requests_started.elapsed() < FIRST_ANSWER_DELAY,
+        "node-backed calls took {:?} after readiness",
+        requests_started.elapsed()
+    );
+    assert_eq!(fixture.node.requests_for("getrawtransaction")?.len(), 1);
+    cancel.cancel();
+    probe.await?;
+    Ok(())
+}
+
 #[tokio::test]
 async fn dependency_probe_reports_a_missing_broadcast_capability_and_a_divergent_tip() -> Result<()>
 {
@@ -1637,8 +1720,8 @@ async fn dependency_probe_reports_a_missing_broadcast_capability_and_a_divergent
     for missing_capability in [true, false] {
         tokio::time::timeout(Duration::from_secs(3), async {
             loop {
+                // A failed observation admits traffic with the node degraded.
                 let report = runtime.report();
-                assert!(report.is_ready);
                 if report.degraded.iter().any(|row| {
                     row.input == ReadinessInput::NodeSource
                         && (if missing_capability {
@@ -1647,6 +1730,7 @@ async fn dependency_probe_reports_a_missing_broadcast_capability_and_a_divergent
                             matches!(&row.cause, ReadinessCause::NodeUnavailable(detail) if detail.last_reason.contains("another block at the served tip"))
                         })
                 }) {
+                    assert!(report.is_ready);
                     break;
                 }
                 tokio::task::yield_now().await;

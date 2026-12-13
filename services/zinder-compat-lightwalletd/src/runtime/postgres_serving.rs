@@ -602,7 +602,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn postgres_catchup_sleep_and_stalled_refresh_degrade_at_attestation_deadline() {
-        let readiness = LightWalletServingReadiness::new(Readiness::default());
+        let readiness = LightWalletServingReadiness::with_node_observed(Readiness::default());
         let published = epoch(20, 100);
         for (refresh_delay, storage, expected_cause) in [
             (
@@ -725,7 +725,7 @@ mod tests {
             .batch_execute(&format!("UPDATE {schema}.store_metadata SET ready = FALSE"))
             .await?;
         let reader_cfg = PostgresReaderConfig::new(pool, blobs, schedule.network());
-        let starting = LightWalletServingReadiness::new(Readiness::default());
+        let starting = LightWalletServingReadiness::with_node_observed(Readiness::default());
         let wait = wait_for_ready_store(&reader_cfg, &starting);
         tokio::pin!(wait);
         tokio::time::timeout(Duration::from_secs(5), async {
@@ -757,7 +757,7 @@ mod tests {
         let task = spawn_postgres_refresh_task(
             reader,
             slot.clone(),
-            LightWalletServingReadiness::new(Readiness::default()),
+            LightWalletServingReadiness::with_node_observed(Readiness::default()),
             tip_tx,
             RefreshTaskParams {
                 epoch_floor: EpochFloor(epoch),
@@ -815,7 +815,7 @@ mod tests {
         let reader_cfg =
             PostgresReaderConfig::new(pool.clone(), Arc::clone(&blobs), schedule.network());
         assert!(matches!(
-            wait_for_ready_store(&reader_cfg, &LightWalletServingReadiness::new(Readiness::default())).await,
+            wait_for_ready_store(&reader_cfg, &LightWalletServingReadiness::with_node_observed(Readiness::default())).await,
             Err(LightwalletdConfigError::PostgresStore(PostgresStoreError::AdmissionRefused { reason }))
                 if reason.contains(&schema)
         ));
@@ -1688,7 +1688,7 @@ mod tests {
     /// previous admitting state in front of requests.
     #[tokio::test(start_paused = true)]
     async fn an_unconfirmed_hold_refuses_while_the_mempool_probe_is_pending() {
-        let readiness = LightWalletServingReadiness::new(Readiness::default());
+        let readiness = LightWalletServingReadiness::with_node_observed(Readiness::default());
         let epoch = epoch(20, 100);
         let mut fence = PostgresWriterFenceStatus {
             epoch,

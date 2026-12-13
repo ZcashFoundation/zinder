@@ -190,6 +190,18 @@ impl LightWalletServingReadiness {
         }
     }
 
+    /// Starts as [`Self::new`] does, with the node probe's first observation
+    /// already reported, for tests of the storage admission alone.
+    #[cfg(test)]
+    pub(crate) fn with_node_observed(runtime: Readiness) -> Self {
+        let readiness = Self::new(runtime);
+        readiness.inputs.canonical_admission().publish_input(
+            zinder_runtime::ReadinessInput::NodeSource,
+            ReadinessCause::Ready,
+        );
+        readiness
+    }
+
     pub(crate) fn dependencies(&self) -> zinder_query::WalletServingReadiness {
         self.inputs.clone()
     }

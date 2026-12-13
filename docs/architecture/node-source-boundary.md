@@ -477,6 +477,8 @@ are classified. A reader with a configured node polls it on either path.
 
 The node's readiness caps ingest's readiness. Readers use their node only to
 broadcast and, in wallet-mode compatibility, to read the recommended fee, so
-they report it as a degraded dependency and keep serving stored data. See
+they report it as a degraded dependency and keep serving stored data. At
+startup, a reader waits for its probe's first observation of the node before
+it takes traffic, which opens the connection node-backed calls reuse. See
 [Readiness](../reference/readiness.md) and
 [ADR-0016](../adrs/0016-wallet-serving-readiness.md).
