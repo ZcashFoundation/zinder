@@ -30,21 +30,18 @@ amd64_digest="sha256:$(printf amd64 | sha256sum | awk '{print $1}')"
 arm64_digest="sha256:$(printf arm64 | sha256sum | awk '{print $1}')"
 commit=0123456789abcdef0123456789abcdef01234567
 
-verify_images() {
-  ZINDER_COMMAND_LOG="$command_log" \
-  ZINDER_COSIGN="$fake_cosign" \
-  ZINDER_GH="$fake_gh" \
-    "$repository_root/scripts/verify-release-image-attestations.sh" \
-      --image "$image" \
-      --root-digest "$root_digest" \
-      --amd64-digest "$amd64_digest" \
-      --arm64-digest "$arm64_digest" \
-      --repository example/zinder \
-      --workflow release.yml \
-      --tag v0.5.0-rc.4 \
-      --commit "$commit"
-}
-verify_images
+ZINDER_COMMAND_LOG="$command_log" \
+ZINDER_COSIGN="$fake_cosign" \
+ZINDER_GH="$fake_gh" \
+  "$repository_root/scripts/verify-release-image-attestations.sh" \
+    --image "$image" \
+    --root-digest "$root_digest" \
+    --amd64-digest "$amd64_digest" \
+    --arm64-digest "$arm64_digest" \
+    --repository example/zinder \
+    --workflow release.yml \
+    --tag v0.5.0-rc.4 \
+    --commit "$commit"
 
 expected_identity="https://github.com/example/zinder/.github/workflows/release.yml@refs/tags/v0.5.0-rc.4"
 grep -Fq -- "<--cert-identity> <${expected_identity}>" "$command_log" \
@@ -58,30 +55,6 @@ if grep -Fq -- '<--signer-workflow>' "$command_log"; then
 fi
 [[ "$(grep -c '^gh <attestation> <verify>' "$command_log")" -eq 3 ]] \
   || fail "expected one provenance and two SBOM attestation verifications"
-
-# Only the shared ARM64 attestation can be pending on the other job.
-cat >> "$fake_gh" <<'EOF'
-if [[ "$3" == "$DELAYED_SUBJECT" ]]; then
-  [[ "$(grep -Fc "$3" "$ZINDER_COMMAND_LOG")" -gt "$MISSES" ]] || exit 1
-fi
-EOF
-printf '#!/bin/sh\nexit 0\n' > "$scratch/sleep"
-chmod +x "$scratch/sleep"
-(
-  export PATH="$scratch:$PATH" ZINDER_ARM64_ATTESTATION_ATTEMPTS=2
-  export DELAYED_SUBJECT="oci://$image@$arm64_digest"
-  : > "$command_log"
-  MISSES=1 verify_images || fail "the shared SBOM did not become available on retry"
-  [[ "$(grep -Fc "$DELAYED_SUBJECT" "$command_log")" == 2 ]] || fail "missing ARM64 retry"
-  : > "$command_log"
-  if MISSES=2 verify_images; then fail "missing ARM64 SBOM was accepted"; fi
-  [[ "$(grep -Fc "$DELAYED_SUBJECT" "$command_log")" == 2 ]] || fail "ARM64 retry limit ignored"
-  for digest in "$amd64_digest" "$root_digest"; do
-    : > "$command_log"
-    DELAYED_SUBJECT="oci://$image@$digest"
-    if MISSES=1 verify_images; then fail "retried an unshared digest"; fi
-  done
-)
 
 fake_docker="$scratch/docker"
 fake_docker_state="$scratch/docker-state"
@@ -163,3 +136,49 @@ cp "$commit_ref" "${commit_ref}-portable"
 if resolve_manifest "$build_portable_digest" --tag-suffix -portable 2>/dev/null; then
   fail "a portable commit tag pointing to the optimized index was accepted"
 fi
+
+awk '
+  /^      - name: Verify signed image manifests$/ { selected = 1; next }
+  selected && /^        run: \|/ { in_run = 1; next }
+  in_run && /^      - name:/ { exit }
+  in_run { sub(/^          /, ""); print }
+' "$repository_root/.github/workflows/release.yml" > "$scratch/verify-images.sh"
+(
+  cd "$scratch"
+  mkdir image-manifests
+  ln -s "$repository_root/scripts" scripts
+  export ZINDER_GH="$fake_gh" ZINDER_COSIGN="$fake_cosign" ZINDER_COMMAND_LOG="$command_log"
+  export GITHUB_REPOSITORY=example/zinder GITHUB_REPOSITORY_OWNER=Example RELEASE_IMAGES_JSON='["zinder"]'
+  export RELEASE_TAG="$release_tag" BUILD_GIT_COMMIT="$commit"
+  cp "${release_ref}-portable" image-manifests/zinder-portable.manifest.json
+  if bash verify-images.sh >/dev/null 2>&1; then
+    fail "a portable index without the default index was accepted"
+  fi
+
+  cp "$release_ref" image-manifests/zinder.manifest.json
+  : > "$command_log"
+  bash verify-images.sh
+  [[ "$(<verified-digests/zinder)" == "$root_digest" ]] || fail "wrong default digest"
+  [[ "$(<verified-digests/zinder-portable)" == "$portable_root_digest" ]] || fail "wrong portable digest"
+  for digest in "$root_digest" "$portable_root_digest" "$amd64_digest" "$portable_amd64_digest"; do
+    grep -Fq "oci://$image@$digest" "$command_log" || fail "missing verification for $digest"
+  done
+  [[ "$(grep -Fc "oci://$image@$arm64_digest" "$command_log")" == 2 ]] \
+    || fail "both indexes must verify the shared ARM64 attestation"
+
+  rm -- verified-digests/zinder-portable
+  manifest "$portable_root_digest" "$portable_amd64_digest" "$amd64_digest" > image-manifests/zinder-portable.manifest.json
+  if bash verify-images.sh >/dev/null 2>&1 || [[ -f verified-digests/zinder-portable ]]; then
+    fail "indexes with different ARM64 digests were accepted"
+  fi
+
+  cp "${release_ref}-portable" image-manifests/zinder-portable.manifest.json
+  cat >> "$fake_gh" <<'EOF'
+if [[ "$3" == "$MISSING_SBOM" ]]; then exit 1; fi
+EOF
+  rm -- verified-digests/zinder
+  if MISSING_SBOM="oci://$image@$arm64_digest" bash verify-images.sh >/dev/null 2>&1 \
+    || [[ -f verified-digests/zinder || -f verified-digests/zinder-portable ]]; then
+    fail "missing shared ARM64 attestation was accepted"
+  fi
+)

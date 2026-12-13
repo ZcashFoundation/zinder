@@ -327,9 +327,12 @@ usable while their artifacts are available.
    them from the registry, packages and pushes the three Linux images from
    their compared archives, then signs and attests the default and portable
    multi-platform indexes in parallel. The default job attests the shared
-   ARM64 image once. Both jobs verify its attestation. The workflow signs
-   `SHA256SUMS` and publishes the GitHub Release. After verifying a stable release, it moves `latest` and
-   `latest-portable` to their respective verified indexes.
+   ARM64 image once. After both jobs finish, the assembly job checks that
+   the indexes share the same ARM64 digest and verifies both signatures,
+   provenance records, and platform SBOM attestations. It uses the verified
+   digests for Compose and signs `SHA256SUMS`. After publishing and verifying
+   a stable release, the workflow moves `latest` and `latest-portable` to the
+   corresponding verified indexes.
 
 The workflow publishes one tag at a time and has no manual trigger. For a
 build-only smoke test that publishes nothing, run the `build-images` workflow

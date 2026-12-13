@@ -1038,13 +1038,6 @@ EOF
   merge_job="$(release_job_body merge)"
   verify_release_job="$(release_job_body verify-release)"
   promote_latest_job="$(release_job_body promote-latest)"
-  image_attestation_verification="$(
-    awk '
-      /scripts\/verify-release-image-attestations\.sh/ { in_call = 1 }
-      in_call { print }
-      in_call && /--commit / { exit }
-    ' <<< "$merge_job"
-  )"
   shell_invocation() {
     awk -v start="$1" '
       index($0, start) { in_call = 1 }
@@ -1052,6 +1045,8 @@ EOF
       in_call && !/\\$/ { exit }
     '
   }
+  image_verification_step="$(sed -n '/^      - name: Verify signed image manifests$/,/^      - name:/p' <<< "$assemble_release_job")"
+  image_attestation_verification="$(shell_invocation 'scripts/verify-release-image-attestations.sh' <<< "$image_verification_step")"
   image_push_invocation="$(shell_invocation 'scripts/package-release-images.sh push ' <<< "$image_job")"
   image_smoke_invocation="$(shell_invocation 'scripts/package-release-images.sh check ' <<< "$reproduction_job")"
   # These literals are workflow expressions and shell variables being inspected.
@@ -1131,6 +1126,19 @@ EOF
   arm64_attestation="$(sed -n '/^      - name: Attest arm64 image SBOM$/,/^      - name:/p' <<< "$merge_job")"
   if ! grep -Fxq "        if: matrix.variant.suffix == ''" <<< "$arm64_attestation"; then
     echo "release admission rejected: only the default image may write the shared ARM64 SBOM attestation" >&2
+    exit 1
+  fi
+  # shellcheck disable=SC2016
+  if grep -Fq 'scripts/verify-release-image-attestations.sh' <<< "$merge_job" \
+    || ! grep -Fq 'name: signed-manifest-${{ matrix.image }}${{ matrix.variant.suffix }}' <<< "$merge_job" \
+    || ! grep -Fq 'path: dist/image-evidence/${{ matrix.image }}${{ matrix.variant.suffix }}.manifest.json' <<< "$merge_job" \
+    || ! grep -Fq 'packages: read' <<< "$assemble_release_job" \
+    || ! grep -Fq 'pattern: signed-manifest-*' <<< "$assemble_release_job" \
+    || grep -Eq '^        (if|continue-on-error):' <<< "$image_verification_step" \
+    || ! grep -Fq "for suffix in '' -portable; do" <<< "$image_verification_step" \
+    || ! grep -Fq 'name: verified-image-digests' <<< "$assemble_release_job" \
+    || ! grep -Fq 'name: verified-image-digests' <<< "$promote_latest_job"; then
+    echo "release admission rejected: assembly must verify both signed manifests after the image jobs finish and pass verified digests to promotion" >&2
     exit 1
   fi
 

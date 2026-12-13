@@ -105,6 +105,28 @@ sed '/if: matrix.variant.suffix ==/d' "$repository_root/.github/workflows/releas
 expect_rejected_because "two simultaneous ARM64 attestations" "only the default image may write" \
   --release-workflow "$temporary_directory/racing-attestations.yml"
 
+release_workflow="$repository_root/.github/workflows/release.yml"
+sed '/^  assemble-and-sign:/,/^    permissions:/ { /^      - merge$/d; }' \
+  "$release_workflow" > "$temporary_directory/no-image-dependency.yml"
+expect_rejected_because "assembly before both images finish" "publishing job assemble-and-sign must depend on" \
+  --release-workflow "$temporary_directory/no-image-dependency.yml"
+
+sed '/^      - name: Upload signed image manifest$/i\      - run: scripts/verify-release-image-attestations.sh' \
+  "$release_workflow" > "$temporary_directory/early-image-verification.yml"
+expect_rejected_because "image verification racing the ARM64 writer" "assembly must verify both signed manifests" \
+  --release-workflow "$temporary_directory/early-image-verification.yml"
+
+sed '/^      - name: Verify signed image manifests$/a\        continue-on-error: true' \
+  "$release_workflow" > "$temporary_directory/optional-image-verification.yml"
+expect_rejected_because "optional image verification" "assembly must verify both signed manifests" \
+  --release-workflow "$temporary_directory/optional-image-verification.yml"
+
+for pattern in 'path: dist/image-evidence/' 'pattern: signed-manifest-*' 'name: verified-image-digests'; do
+  grep -Fv "$pattern" "$release_workflow" > "$temporary_directory/incomplete-image-evidence.yml"
+  expect_rejected_because "image handoff without $pattern" "assembly must verify both signed manifests" \
+    --release-workflow "$temporary_directory/incomplete-image-evidence.yml"
+done
+
 sed 's/ --ignore-default-filter --run-ignored=all / --run-ignored=all /' \
   "$ci_pr_workflow" > "$temporary_directory/filtered-ci-pr.yml"
 expect_rejected_because \
