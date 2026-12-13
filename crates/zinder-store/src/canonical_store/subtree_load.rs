@@ -262,8 +262,8 @@ pub(super) fn validate_persisted_subtree_root_family(
             {
                 return Err(CanonicalStoreError::SubtreeRootReadbackMismatch);
             }
-            digest.update(key.as_ref());
-            digest.update(encoded_root.as_ref());
+            digest.update(key);
+            digest.update(encoded_root);
             family_evidence.observe(key, encoded_root)?;
             subtree_root_count = subtree_root_count.checked_add(1).ok_or_else(|| {
                 CanonicalStoreError::subtree_root_sequence("subtree-root count exceeds u64::MAX")
