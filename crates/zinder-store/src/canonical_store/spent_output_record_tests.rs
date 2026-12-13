@@ -279,6 +279,39 @@ fn a_recorded_chain_reads_back_every_spent_output() -> TestResult {
     Ok(())
 }
 
+/// Visible heights above the recorded ones read as `None` without shifting
+/// which stored header a later recorded height is checked against.
+#[test]
+fn unrecorded_heights_before_recorded_ones_read_as_none() -> TestResult {
+    let temporary = TempDir::new()?;
+    let store = chain_store(&temporary)?;
+    let run = store.resolve_spent_outputs(&mut SpentOutputResolver::new(0), range(1, 4))?;
+    store.commit_spent_outputs(&run)?;
+    assert_eq!(store.spent_outputs_recorded_through()?, Some(height(4)));
+
+    let heights = [TIP, 5, 2, TIP + 1, 4].map(height);
+    let recorded = |value: u32| BlockSpentOutputs {
+        block: block_id(value, 0),
+        spent_outputs: expected_spends(value),
+    };
+    assert_eq!(
+        store.block_spent_outputs_at_heights(&heights)?,
+        [None, None, Some(recorded(2)), None, Some(recorded(4))]
+    );
+    let values = |value: u32| BlockSpentOutputValues {
+        block: block_id(value, 0),
+        values_zat: expected_spends(value)
+            .iter()
+            .map(|output| output.value_zat)
+            .collect(),
+    };
+    assert_eq!(
+        store.block_spent_output_values_at_heights(&heights)?,
+        [None, None, Some(values(2)), None, Some(values(4))]
+    );
+    Ok(())
+}
+
 #[test]
 fn a_script_budget_reads_long_scripts_only_while_they_fit() -> TestResult {
     let temporary = TempDir::new()?;
