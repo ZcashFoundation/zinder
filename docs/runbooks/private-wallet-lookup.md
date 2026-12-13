@@ -104,6 +104,14 @@ Use a controlled account before offering the pairing to users.
    queries and confirm that the wallet reports incomplete data without
    sending identifying RPCs. Verify recovery and ordinary sync separately.
 
+If the wallet still reports incomplete history at matching heights, keep
+the balance pending. A recovery test with `zakura-pir-client` 0.0.1-rc7
+found the expected receipt but reported `Stalled` because it retained
+unresolved spends from before the requested start height. Check the
+recovery range with the wallet maintainer. Share the client version, start
+and target heights, and counts of unresolved spends. Omit addresses,
+transaction IDs, and wallet files.
+
 To roll back, restore the previous private server and sync endpoint
 independently. Keep private queries enabled during an outage. A private
 status coverage error can pause wallet sync and require a decision in

@@ -96,6 +96,13 @@ answer the fixtures while lagging the chain. Treat a lagging result as
 pending and [check the reported heights](../../docs/runbooks/private-wallet-lookup.md#interpret-the-result).
 Neither check establishes wallet recovery or serving capacity.
 
+Repeat the checks as new blocks arrive. A product can become unavailable
+while the others keep answering. If a product repeatedly falls behind,
+compare its `end_height` and `lag_blocks` across several blocks. If the
+gap grows and the logs show repeated downloads of superseded publications,
+check latency and throughput to the publishers. Restarting the replica
+does not make the publisher's data arrive sooner.
+
 ## Connect a wallet over HTTPS
 
 Use a separate HTTPS origin with a wallet-trusted certificate. The
