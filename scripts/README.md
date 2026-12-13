@@ -6,7 +6,7 @@ Every tracked script, harness, fixture helper, and policy asset under `scripts/`
 
 | File | Purpose |
 | --- | --- |
-| [check-crate-file-boundary.py](check-crate-file-boundary.py) | Reads the rustc dep-info that `cargo check --workspace --all-targets --all-features` writes, rejects any target that compiled or included another workspace crate's file, and fails when a target has no current dep-info |
+| [check-crate-file-boundary.py](check-crate-file-boundary.py) | Reads the rustc dep-info that `cargo check --workspace --all-targets --all-features` writes, rejects any target that compiled or included another workspace crate's file, and fails when a target lacks current dep-info for its normal or `cfg(test)` compilation |
 | [check-dependency-boundary.py](check-dependency-boundary.py) | Rejects dependency edges that cross the plugin boundary |
 | [check-native-proto-closure.sh](check-native-proto-closure.sh) | Verifies the native `zinder-proto` descriptor closure has no missing or drifting imports |
 | [check-sdk-dependency-requirement.sh](check-sdk-dependency-requirement.sh) | Checks dependency requirements for publishable SDK crates |

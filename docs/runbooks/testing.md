@@ -289,7 +289,8 @@ them, so they must not depend on build-machine paths:
   `cargo check --workspace --all-targets --all-features`,
   `scripts/check-crate-file-boundary.py` reads the dep-info rustc wrote for
   every workspace target and rejects any file it opened inside another crate.
-  A target without current dep-info fails the check. Workspace
+  A target without current dep-info for each way that command compiles it,
+  normally and under `cfg(test)`, fails the check. Workspace
   files outside every crate, such as `docs/` and `deploy/`, stay readable.
   Files read at run time are not in dep-info, so review those by hand.
 

@@ -32,6 +32,7 @@ FILES = {
     "docs/page.md": "workspace page\n",
     "crates/b/fixtures/block one.json": "{}\n",
     "crates/b/fixtures/linked.json": "{}\n",
+    "crates/b/fixtures/unit-test.json": "{}\n",
     "crates/b/src/helper.rs": "pub const HELPER: u8 = 1;\n",
     # rustc resolves an inline module's `#[path]` from this directory.
     "crates/a/tests/inline/.keep": "",
@@ -44,6 +45,11 @@ FILES = {
         'pub const BLOCK: &str = include_str ! (/* fixture */ "../../b/fixtures/blo\\x63k one.json");\n'
         "/// Crate B's fixture through a link inside crate A.\n"
         'pub const LINKED: &str = include_str!("../fixtures/linked.json");\n'
+        "#[cfg(test)]\n"
+        "mod tests {\n"
+        "    /// Read only when the library compiles for its unit tests.\n"
+        '    pub const UNIT: &str = include_str!("../../b/fixtures/unit-test.json");\n'
+        "}\n"
     ),
     "crates/a/tests/acceptance.rs": (
         "mod inline {\n"
@@ -65,13 +71,18 @@ FILES = {
 EXPECTED = [
     "a target a reads crates/b/fixtures/block one.json, a file of b",
     "a target a reads crates/b/fixtures/linked.json, a file of b",
+    "a target a reads crates/b/fixtures/unit-test.json, a file of b",
     "a target acceptance reads crates/b/Cargo.toml, a file of b",
     "a target acceptance reads crates/b/src/helper.rs, a file of b",
     "a target borrowed compiles crates/b/tests/borrowed.rs, a file of b",
 ]
 
 
-NO_DEP_INFO = "has no current dep-info; run `cargo check --workspace --all-targets --all-features` first"
+def missing(target, compilation):
+    return (
+        f"{target} has no current dep-info for its {compilation} compilation; "
+        "run `cargo check --workspace --all-targets --all-features` first"
+    )
 
 
 class ScratchWorkspace(unittest.TestCase):
@@ -93,9 +104,9 @@ class ScratchWorkspace(unittest.TestCase):
         target = str(self.root / "target")
         self.environment = os.environ | {"CARGO_TARGET_DIR": target, "CARGO_BUILD_BUILD_DIR": target}
 
-    def cargo_check(self):
+    def cargo_check(self, *targets):
         subprocess.run(
-            ["cargo", "check", "--quiet", "--offline", "--all-targets"],
+            ["cargo", "check", "--quiet", "--offline", *(targets or ["--all-targets"])],
             cwd=self.root, env=self.environment, check=True,
         )
 
@@ -129,16 +140,34 @@ class ScratchWorkspace(unittest.TestCase):
         )
         self.assertEqual(
             self.boundary_check(),
-            (1, [f"a target a {NO_DEP_INFO}", f"a target acceptance {NO_DEP_INFO}"]),
+            (1, [
+                missing("a target a", "normal"),
+                missing("a target a", "test"),
+                missing("a target acceptance", "test"),
+            ]),
         )
         self.cargo_check()
         self.assertEqual(self.boundary_check(), (0, []))
 
+    def test_a_library_build_does_not_cover_test_compilations(self):
+        # The library's unit tests, integration tests, and the read under
+        # `cfg(test)` never compile, so the check cannot vouch for them.
+        self.cargo_check("--lib")
+        self.assertEqual(self.boundary_check(), (1, sorted([
+            "a target a reads crates/b/fixtures/block one.json, a file of b",
+            "a target a reads crates/b/fixtures/linked.json, a file of b",
+            "a target borrowed compiles crates/b/tests/borrowed.rs, a file of b",
+            missing("a target a", "test"),
+            missing("a target acceptance", "test"),
+            missing("b target b", "test"),
+            missing("b target borrowed", "test"),
+        ])))
+
     def test_fails_without_a_build(self):
         code, errors = self.boundary_check()
         self.assertEqual(code, 1)
-        self.assertIn(f"a target a {NO_DEP_INFO}", errors)
-        self.assertIn(f"b target b {NO_DEP_INFO}", errors)
+        self.assertIn(missing("a target a", "normal"), errors)
+        self.assertIn(missing("b target b", "test"), errors)
 
 
 if __name__ == "__main__":

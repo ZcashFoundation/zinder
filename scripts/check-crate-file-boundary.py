@@ -17,10 +17,14 @@ readable. Files under the target directory, such as build script output,
 and files outside the workspace, such as registry sources, are ignored.
 
 Run it after `cargo check --workspace --all-targets --all-features`. Every
-workspace target must have current dep-info: a dep-info file older than a
-workspace file it lists describes an earlier build, as Cargo itself would
-judge, and does not count. Files a test reads at run time are not in
-dep-info and are not checked.
+workspace target must have current dep-info for each way that command
+compiles it: normally, and with `cfg(test)` for a target with tests, since
+each compilation can open different files. Cargo's fingerprint directory
+beside the dep-info names the compilation; dep-info without one never
+counts, so a change to Cargo's build directory layout fails the check
+instead of passing it. A dep-info file older than a workspace file it lists
+describes an earlier build, as Cargo itself would judge, and does not count.
+Files a test reads at run time are not in dep-info and are not checked.
 """
 
 import argparse
@@ -44,6 +48,38 @@ def dependencies(dep_info):
     return paths
 
 
+NORMAL, TEST = "normal", "test"
+
+
+def compilations(target):
+    """How `cargo check --all-targets` compiles `target`."""
+    kinds = set(target["kind"])
+    if kinds & {"test", "bench"}:
+        return {TEST}
+    if "custom-build" in kinds:
+        return {NORMAL}
+    return {NORMAL, TEST} if target["test"] else {NORMAL}
+
+
+def compilation(dep_info):
+    """The compilation that wrote `dep_info`, or None when Cargo did not say.
+
+    Cargo keeps each unit's fingerprint beside its output directory and
+    prefixes the fingerprint of a `cfg(test)` compilation with `test-`.
+    """
+    fingerprint = dep_info.parent.parent / "fingerprint"
+    if not fingerprint.is_dir():
+        return None
+    names = [
+        path.name for path in fingerprint.iterdir()
+        if path.is_file() and path.suffix != ".json"
+        and not path.name.startswith(("dep-", "output-", "invoked."))
+    ]
+    if not names:
+        return None
+    return TEST if any(name.startswith("test-") for name in names) else NORMAL
+
+
 def is_within(path, directory):
     return path == directory or directory in path.parents
 
@@ -62,7 +98,8 @@ class Workspace:
             package["name"]: Path(package["manifest_path"]).resolve().parent
             for package in packages
         }
-        # Each target root, keyed by its file, with every target compiling it.
+        # Each target root, keyed by its file, with the targets compiling it
+        # and the compilations each one needs.
         self.targets = {}
         self.errors = []
         for package in packages:
@@ -75,7 +112,10 @@ class Workspace:
                         f"{self.relative(root)}, a file of {owner}"
                     )
                     continue
-                self.targets.setdefault(root, (package["name"], []))[1].append(target["name"])
+                entry = self.targets.setdefault(root, (package["name"], [], {}))
+                entry[1].append(target["name"])
+                for kind in compilations(target):
+                    entry[2].setdefault(kind, target["name"])
 
     def owner(self, path):
         """The member whose directory holds `path`, the deepest one first."""
@@ -129,8 +169,8 @@ def check(workspace):
         root = unit_root(workspace, paths)
         if root is None or not is_current(dep_info, paths):
             continue
-        covered.add(root)
-        package, targets = workspace.targets[root]
+        covered.add((root, compilation(dep_info)))
+        package, targets, _ = workspace.targets[root]
         for path in dict.fromkeys(paths):
             owner = path and workspace.owner(path)
             if owner not in (None, package):
@@ -138,12 +178,13 @@ def check(workspace):
                     f"{package} target {targets[0]} reads {workspace.relative(path)}, "
                     f"a file of {owner}"
                 )
-    for root, (package, targets) in workspace.targets.items():
-        if root not in covered:
-            errors.append(
-                f"{package} target {targets[0]} has no current dep-info; run "
-                "`cargo check --workspace --all-targets --all-features` first"
-            )
+    for root, (package, _, needed) in workspace.targets.items():
+        for kind, target in needed.items():
+            if (root, kind) not in covered:
+                errors.append(
+                    f"{package} target {target} has no current dep-info for its {kind} "
+                    "compilation; run `cargo check --workspace --all-targets --all-features` first"
+                )
     return sorted(set(errors))
 
 
