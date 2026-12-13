@@ -5127,26 +5127,31 @@ fn the_record_keeps_the_v0_40_layout() -> TestResult {
     Ok(())
 }
 
-/// Dropping the handle stops the background scan between strides.
+/// Dropping the handle finishes the current stride and stops before the next.
 #[cfg(target_os = "linux")]
 #[test]
 fn dropping_the_background_scan_stops_it() -> TestResult {
     let root = TempDir::new()?;
-    let entries = seal_multi_test_strides(root.path(), 32, 4, all_modules())?;
+    let entries = seal_multi_test_strides(root.path(), 2, 4, all_modules())?;
     let _verity = simulate_kernel_verity(root.path(), &entries)?;
 
     let capture = zinder_testkit::LogCapture::install_for_target("zinder::store");
     let cache = SettledSegmentReaderCache::with_admitted_corpus(root.path(), &entries)?;
     let (_, scan) = admit_deferring(root.path(), &entries, &cache)?;
-    drop(
-        scan.ok_or("admission deferred no scan")?
-            .spawn(Arc::clone(&cache))?,
-    );
+    let mut scan = scan.ok_or("admission deferred no scan")?;
+    let (started, in_progress) = std::sync::mpsc::channel();
+    scan.pause_on_first_stride = Some(started);
+    let handle = scan.spawn(cache)?;
+    in_progress.recv_timeout(Duration::from_secs(5))?;
+    drop(handle);
+
+    assert_eq!(recorded_stride_count(root.path())?, 1);
     let finished = capture
         .events()
         .into_iter()
         .find(|event| event.field("event") == Some("settled_segment_payload_verification_finished"))
         .ok_or("the scan did not finish when its handle dropped")?;
-    assert_ne!(finished.field("remaining"), Some("0"));
+    assert_eq!(finished.field("vouched"), Some("1"));
+    assert_eq!(finished.field("remaining"), Some("1"));
     Ok(())
 }

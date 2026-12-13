@@ -130,6 +130,8 @@ pub(crate) struct DeferredPayloadScan {
     record: SegmentVerificationRecord,
     strides: Vec<DeferredStride>,
     record_io: RecordIo,
+    #[cfg(all(test, target_os = "linux"))]
+    pub(super) pause_on_first_stride: Option<std::sync::mpsc::Sender<()>>,
 }
 
 impl DeferredPayloadScan {
@@ -144,6 +146,8 @@ impl DeferredPayloadScan {
             record,
             strides,
             record_io,
+            #[cfg(all(test, target_os = "linux"))]
+            pause_on_first_stride: None,
         }
     }
 
@@ -221,6 +225,12 @@ impl DeferredPayloadScan {
         for stride in &self.strides {
             if stop.raised() {
                 return;
+            }
+            #[cfg(all(test, target_os = "linux"))]
+            if let Some(started) = self.pause_on_first_stride.take() {
+                let _ = started.send(());
+                stop.changed
+                    .wait_while(&mut stop.raised.lock(), |raised| !*raised);
             }
             match verifier.verify(stride, &pace) {
                 Ok(stamps) => {
