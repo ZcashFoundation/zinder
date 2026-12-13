@@ -87,8 +87,9 @@ impl PostgresMempoolRemoval {
 
 /// Fenced writer handle updating `mempool_writer_state`, `mempool_tx`, and `mempool_event`.
 ///
-/// Each write checks the lease in its last statement before it commits, so a
-/// [`PostgresMempoolHeartbeat`] can renew the lease while the write runs.
+/// Each write checks the lease without locking it when it starts, and fences
+/// the lease in its last statement before it commits. A
+/// [`PostgresMempoolHeartbeat`] can therefore renew the lease while the write runs.
 #[derive(Clone, Debug)]
 pub struct PostgresMempoolWriter {
     pool: PostgresClientPool,
@@ -224,6 +225,13 @@ impl PostgresMempoolWriter {
             .pool
             .with_write_transaction("replacing postgres mempool snapshot", move |txn| {
                 Box::pin(async move {
+                    let lease = MempoolLeaseExpectation {
+                        owner_id: &owner_owned,
+                        term_i64,
+                        ttl_secs,
+                        expected_term,
+                    };
+                    check_mempool_lease_txn(&txn, &schema, &lease).await?;
                     let live = read_live_transaction_ids_txn(&txn, &schema, None).await?;
                     let changes = snapshot_changes(
                         encoder,
@@ -261,7 +269,7 @@ impl PostgresMempoolWriter {
                             PostgresStoreError::sql("advancing mempool_writer_state snapshot", &err)
                         })?;
                     if fenced == 0 {
-                        return Err(mempool_fence_lost(expected_term));
+                        return Err(mempool_fence_lost(lease.expected_term));
                     }
                     Ok((txn, changes))
                 })
@@ -331,6 +339,13 @@ impl PostgresMempoolWriter {
             .pool
             .with_write_transaction("applying postgres mempool delta", move |txn| {
                 Box::pin(async move {
+                    let lease = MempoolLeaseExpectation {
+                        owner_id: &owner_owned,
+                        term_i64,
+                        ttl_secs,
+                        expected_term,
+                    };
+                    check_mempool_lease_txn(&txn, &schema, &lease).await?;
                     let mentioned = delta.transaction_ids();
                     let live =
                         read_live_transaction_ids_txn(&txn, &schema, Some(&mentioned)).await?;
@@ -347,12 +362,6 @@ impl PostgresMempoolWriter {
                             .saturating_add(1)
                             .max(oldest_retained_sequence),
                         snapshot_epoch: snapshot_epoch + u64::from(!changes.removals.is_empty()),
-                    };
-                    let lease = MempoolLeaseExpectation {
-                        owner_id: &owner_owned,
-                        term_i64,
-                        ttl_secs,
-                        expected_term,
                     };
                     prune_and_advance_mempool_state_txn(
                         &txn,
@@ -841,6 +850,32 @@ async fn prune_and_advance_mempool_state_txn(
         .await
         .map_err(|err| PostgresStoreError::sql("updating mempool_writer_state sequence", &err))?;
     if fenced == 0 {
+        return Err(mempool_fence_lost(lease.expected_term));
+    }
+    Ok(())
+}
+
+/// Fails with a lost fence unless this term still holds an unexpired lease.
+///
+/// The check does not lock the lease row, so heartbeats keep renewing the
+/// lease while the write runs. The write's final statement fences it again.
+async fn check_mempool_lease_txn(
+    txn: &Transaction<'_>,
+    schema: &str,
+    lease: &MempoolLeaseExpectation<'_>,
+) -> Result<(), PostgresStoreError> {
+    let held = txn
+        .query_typed_opt(
+            &format!(
+                "SELECT 1 FROM {schema}.mempool_writer_state \
+                 WHERE id = 1 AND writer_identity = $1 AND writer_term = $2 \
+                   AND heartbeat_expires_at >= clock_timestamp()"
+            ),
+            &[(&lease.owner_id, Type::TEXT), (&lease.term_i64, Type::INT8)],
+        )
+        .await
+        .map_err(|err| PostgresStoreError::sql("checking mempool writer lease", &err))?;
+    if held.is_none() {
         return Err(mempool_fence_lost(lease.expected_term));
     }
     Ok(())

@@ -213,16 +213,38 @@ async fn a_delta_replaces_an_opaque_entry_it_now_decodes() -> Result<()> {
     env.cleanup().await
 }
 
-/// A write locks the lease row only in its final statement, so a heartbeat can
-/// renew the lease while the write waits on the database.
+/// A delta write does not lock the lease row until its final statement, so a
+/// heartbeat renews the lease while the write waits on the database.
 ///
 /// The final statement still fences the write: once the lease lapses during the
 /// write, the write commits nothing, and the stale term cannot renew the lease.
 #[tokio::test]
 #[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
-async fn a_write_whose_lease_lapses_while_it_waits_commits_nothing() -> Result<()> {
-    let env = PostgresTestEnv::setup("mempool_lapsed_write").await?;
-    let mut store = MembershipStore::open(&env).await?;
+async fn a_delta_whose_lease_lapses_while_it_waits_commits_nothing() -> Result<()> {
+    let env = PostgresTestEnv::setup("mempool_lapsed_delta").await?;
+    lapse_the_lease_during(&env, MempoolWrite::Delta).await?;
+    env.cleanup().await
+}
+
+/// A snapshot write is fenced like a delta write.
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn a_snapshot_whose_lease_lapses_while_it_waits_commits_nothing() -> Result<()> {
+    let env = PostgresTestEnv::setup("mempool_lapsed_snapshot").await?;
+    lapse_the_lease_during(&env, MempoolWrite::Snapshot).await?;
+    env.cleanup().await
+}
+
+#[derive(Clone, Copy)]
+enum MempoolWrite {
+    Delta,
+    Snapshot,
+}
+
+/// Lets the lease lapse while a write that adds a transaction waits on a lock,
+/// and checks that the write and the stale term both fail.
+async fn lapse_the_lease_during(env: &PostgresTestEnv, write: MempoolWrite) -> Result<()> {
+    let mut store = MembershipStore::open(env).await?;
     store.replace_snapshot(&[1]).await?;
     let heartbeat = store.mempool.heartbeat();
     let (locker, locker_connection) =
@@ -235,15 +257,24 @@ async fn a_write_whose_lease_lapses_while_it_waits_commits_nothing() -> Result<(
         ))
         .await?;
     let at = UnixTimestampMillis::new(1_700_000_002_000);
-    let delta = PostgresMempoolDelta {
-        added: vec![(store.entry(2)?, at)],
-        invalidated: Vec::new(),
-        mined: Vec::new(),
-    };
+    let (live, added, tip) = (store.entry(1)?, store.entry(2)?, store.tip());
 
-    let write = store.mempool.apply_delta(&delta, 100);
+    let mempool = &mut store.mempool;
+    let written = async {
+        match write {
+            MempoolWrite::Delta => {
+                let delta = PostgresMempoolDelta {
+                    added: vec![(added, at)],
+                    invalidated: Vec::new(),
+                    mined: Vec::new(),
+                };
+                mempool.apply_delta(&delta, 100).await
+            }
+            MempoolWrite::Snapshot => mempool.replace_snapshot(&[live, added], &[], at, tip).await,
+        }
+    };
     let lapse = async {
-        tokio::time::sleep(Duration::from_millis(300)).await;
+        wait_for_a_blocked_mempool_insert(env).await?;
         tokio::time::timeout(Duration::from_secs(5), heartbeat.refresh())
             .await
             .map_err(|_| eyre!("the heartbeat waited for the write"))??;
@@ -257,7 +288,7 @@ async fn a_write_whose_lease_lapses_while_it_waits_commits_nothing() -> Result<(
         locker.batch_execute("ROLLBACK").await?;
         Ok::<_, eyre::Report>(renewed)
     };
-    let (written, renewed) = tokio::join!(write, lapse);
+    let (written, renewed) = tokio::join!(written, lapse);
     locker_driver.abort();
 
     assert!(
@@ -269,17 +300,34 @@ async fn a_write_whose_lease_lapses_while_it_waits_commits_nothing() -> Result<(
         matches!(renewed, Err(PostgresStoreError::WriterFenceLost { .. })),
         "{renewed:?}"
     );
-    assert_eq!(
-        env.count_query("SELECT count(*) FROM {schema}.mempool_tx")
-            .await?,
-        1
-    );
-    assert_eq!(
-        env.count_query("SELECT count(*) FROM {schema}.mempool_event")
-            .await?,
-        1
-    );
-    env.cleanup().await
+    for table in ["mempool_tx", "mempool_event"] {
+        assert_eq!(
+            env.count_query(&format!("SELECT count(*) FROM {{schema}}.{table}"))
+                .await?,
+            1,
+            "{table}"
+        );
+    }
+    Ok(())
+}
+
+/// Waits until a session waits for a lock on `mempool_tx`.
+async fn wait_for_a_blocked_mempool_insert(env: &PostgresTestEnv) -> Result<()> {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while env
+            .count_query(
+                "SELECT count(*) FROM pg_locks \
+                 WHERE NOT granted AND relation = '{schema}.mempool_tx'::regclass",
+            )
+            .await?
+            == 0
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        Ok::<_, eyre::Report>(())
+    })
+    .await
+    .map_err(|_| eyre!("the write never waited on mempool_tx"))?
 }
 
 /// A certified mempool whose transactions are named by one-byte seeds.

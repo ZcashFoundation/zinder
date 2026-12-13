@@ -1375,6 +1375,7 @@ async fn postgres_mempool_worker_keeps_its_lease_when_a_waiting_write_times_out(
     let reopened = harness.wait_for_generation(2).await;
     harness.ensure_worker_running().await?;
     reopened?;
+    harness.assert_certification_withdrawn().await?;
     let certified = harness.certify_generation().await;
     harness.ensure_worker_running().await?;
     certified?;

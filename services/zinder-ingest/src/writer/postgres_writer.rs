@@ -1969,33 +1969,47 @@ pub(crate) async fn run_postgres_mempool_worker(
 ///
 /// The worker waits here between source generations, when the node may be
 /// unavailable, and while it writes a source event. A renewal runs beside
-/// `wait` rather than pausing it. A write locks the lease row only in its
-/// final, fenced statement, so a renewal waits at most for that write's commit.
-/// A renewal that fails without losing the lease only waits for the next
-/// tick: between generations certification is already withdrawn, and a write
-/// fences the lease itself. Returns `None` once `cancel` fires.
+/// `wait` rather than pausing it, because a write locks the lease row in its
+/// final statement and a renewal waits for that write to commit. A renewal
+/// that has started finishes even when `wait` completes first, so every tick
+/// renews the lease and a lost lease is never missed. A renewal that fails
+/// without losing the lease only waits for the next tick: between generations
+/// certification is already withdrawn, and a write checks the lease itself.
+/// Returns `None` once `cancel` fires.
 async fn renew_mempool_lease_while<T>(
     wait: impl Future<Output = T>,
     lease: &PostgresMempoolHeartbeat,
     heartbeat: &mut Interval,
     cancel: &CancellationToken,
 ) -> Result<Option<T>, PostgresStoreError> {
-    let renewals = async {
-        loop {
-            heartbeat.tick().await;
-            if let Err(error) = lease.refresh().await {
-                tracing::warn!(target: "zinder::ingest", event = "postgres_mempool_heartbeat_failed", %error, "mempool heartbeat failed");
-                if error.is_fatal_for_writer() {
-                    return error;
-                }
+    tokio::pin!(wait);
+    let mut finished = None;
+    loop {
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => return Ok(None),
+            _ = heartbeat.tick() => {}
+            output = &mut wait => return Ok(Some(output)),
+        }
+        let refresh = lease.refresh();
+        tokio::pin!(refresh);
+        let renewed = loop {
+            tokio::select! {
+                biased;
+                () = cancel.cancelled() => return Ok(None),
+                renewed = &mut refresh => break renewed,
+                output = &mut wait, if finished.is_none() => finished = Some(output),
+            }
+        };
+        if let Err(error) = renewed {
+            tracing::warn!(target: "zinder::ingest", event = "postgres_mempool_heartbeat_failed", %error, "mempool heartbeat failed");
+            if error.is_fatal_for_writer() {
+                return Err(error);
             }
         }
-    };
-    tokio::select! {
-        biased;
-        () = cancel.cancelled() => Ok(None),
-        error = renewals => Err(error),
-        output = wait => Ok(Some(output)),
+        if let Some(output) = finished {
+            return Ok(Some(output));
+        }
     }
 }
 

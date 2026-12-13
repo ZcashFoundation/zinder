@@ -450,11 +450,17 @@ impl PostgresClientPool {
         statement: &str,
         params: &[(&(dyn ToSql + Sync), Type)],
     ) -> Result<u64, PostgresStoreError> {
-        let conn = self.acquire().await?;
-        conn.client()?
+        let mut conn = self.acquire().await?;
+        // A caller that drops this future mid-statement must not return a
+        // connection that is still running the statement to the idle pool.
+        conn.mark_discard_on_drop(true);
+        let executed = conn
+            .client()?
             .execute_typed(statement, params)
             .await
-            .map_err(|err| PostgresStoreError::sql(operation, &err))
+            .map_err(|err| PostgresStoreError::sql(operation, &err));
+        conn.mark_discard_on_drop(false);
+        executed
     }
 
     /// Runs a repeatable read-only transaction and retries it once after a serialization failure.
