@@ -182,6 +182,11 @@ pub const CHAIN_READ_CHAIN_VALUE_POOLS_AT_TIP_V1: &str = "chain.read.chain_value
 pub const CHAIN_BROADCAST_TRANSACTION_V1: &str = "chain.broadcast.transaction_v1";
 /// Capability advertised for `ChainIndex.ChainEvents`.
 pub const CHAIN_EVENTS_CHAIN_V1: &str = "chain.events.chain_v1";
+/// Capability advertised for `ChainIndex.FollowBlocks`.
+///
+/// The stream resolves forks against the writer's chain and reports
+/// writer-attested freshness on its idle steps.
+pub const CHAIN_FOLLOW_BLOCKS_V1: &str = "chain.follow.blocks_v1";
 /// Capability advertised for `ChainIndex.MempoolSnapshot`.
 ///
 /// Snapshot entries can be opaque: a `MempoolEntry` without
@@ -1010,6 +1015,12 @@ pub const CAPABILITIES: &[CapabilitySpec] = &[
         AdvertisePolicy::RequiresChainEvents,
     ),
     CapabilitySpec::new(
+        CHAIN_FOLLOW_BLOCKS_V1,
+        CapabilitySurface::Chain,
+        Some("zinder.v1.chain.ChainIndex.FollowBlocks"),
+        AdvertisePolicy::AlwaysOn,
+    ),
+    CapabilitySpec::new(
         CHAIN_SNAPSHOT_MEMPOOL_V4,
         CapabilitySurface::Chain,
         Some("zinder.v1.chain.ChainIndex.MempoolSnapshot"),
@@ -1398,6 +1409,8 @@ pub enum Capability {
     Broadcast,
     /// Cursor-resumable chain-event stream (`chain.events.chain_v1`).
     ChainEvents,
+    /// Fork-resolving block follow stream (`chain.follow.blocks_v1`).
+    FollowBlocks,
     /// Tip-certified bounded mempool snapshot (`chain.snapshot.mempool_v4`).
     MempoolSnapshot,
     /// Replayable mempool-event stream (`chain.events.mempool_v3`).
@@ -1420,6 +1433,7 @@ impl Capability {
         match self {
             Self::Broadcast => CHAIN_BROADCAST_TRANSACTION_V1,
             Self::ChainEvents => CHAIN_EVENTS_CHAIN_V1,
+            Self::FollowBlocks => CHAIN_FOLLOW_BLOCKS_V1,
             Self::MempoolSnapshot => CHAIN_SNAPSHOT_MEMPOOL_V4,
             Self::MempoolEvents => CHAIN_EVENTS_MEMPOOL_V3,
             Self::ChainValuePools => CHAIN_READ_CHAIN_VALUE_POOLS_AT_TIP_V1,

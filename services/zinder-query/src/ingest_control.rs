@@ -1,12 +1,15 @@
 //! Authenticated ingest-control admission for the release wallet query.
 
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::Arc,
+    time::{Duration, SystemTime},
+};
 
 use thiserror::Error;
 use tonic::{Code, Request};
 use tonic_types::StatusExt as _;
 use zinder_core::{
-    ChainEpoch, Network,
+    ChainEpoch, ChainFreshness, Network,
     wire::{decode_rpc_block_hash_hex, encode_zinder_native_chain_name},
 };
 use zinder_proto::{
@@ -18,13 +21,14 @@ use zinder_proto::{
     },
     status_for_reason,
     v1::ingest::{
-        ServerInfoRequest, WriterStatusRequest, ingest_control_client::IngestControlClient,
+        ServerInfoRequest, WriterStatusRequest, WriterStatusResponse,
+        ingest_control_client::IngestControlClient,
     },
     v1::{
         chain,
         ops::{ErrorReason, ReorgWindowExceededDetail, UpstreamNotReadyDetail},
     },
-    wire::chain_epoch_from_message,
+    wire::{chain_epoch_from_message, decode_chain_freshness},
 };
 use zinder_runtime::{
     AuthenticatedChannel, BearerToken, BearerTokenConnectError, INGEST_SERVICE_NAME,
@@ -47,6 +51,9 @@ pub struct AdmittedIngestControl {
     channel: AuthenticatedChannel,
     capabilities: Arc<[String]>,
     network_name: &'static str,
+    /// The writer's latest freshness attestation, as its last `WriterStatus`
+    /// carried it, shared by every clone.
+    writer_freshness: Arc<parking_lot::Mutex<Option<ChainFreshness>>>,
 }
 
 impl std::fmt::Debug for AdmittedIngestControl {
@@ -111,7 +118,45 @@ impl AdmittedIngestControl {
             channel,
             capabilities: server_info.capabilities.into(),
             network_name: expected_network,
+            writer_freshness: Arc::default(),
         })
+    }
+
+    /// Returns the writer's latest freshness attestation with its age now,
+    /// measured by this reader's clock against the time the writer recorded.
+    ///
+    /// Before the first attestation arrives it returns
+    /// [`ChainFreshness::unknown`]. A writer clock ahead of this reader's
+    /// reads as an age of zero.
+    #[must_use]
+    pub fn writer_freshness(&self) -> ChainFreshness {
+        let Some(mut freshness) = *self.writer_freshness.lock() else {
+            return ChainFreshness::unknown();
+        };
+        freshness.age = freshness.observed_at.map(|observed_at| {
+            SystemTime::now()
+                .duration_since(observed_at)
+                .unwrap_or(Duration::ZERO)
+        });
+        freshness
+    }
+
+    /// Records the attestation a `WriterStatus` response carried. A response
+    /// without one, from a writer that has not observed its node yet, keeps
+    /// the last attestation, which ages on its own.
+    fn record_writer_freshness(&self, writer_status: &WriterStatusResponse) {
+        let Some(message) = writer_status.freshness.as_ref() else {
+            return;
+        };
+        match decode_chain_freshness(message) {
+            Ok(freshness) if freshness.observed_at.is_some() => {
+                *self.writer_freshness.lock() = Some(freshness);
+            }
+            Ok(_) => {}
+            Err(error) => {
+                tracing::debug!(%error, "ignored a malformed writer freshness attestation");
+            }
+        }
     }
 
     pub(crate) fn client(&self) -> IngestControlClient<AuthenticatedChannel> {
@@ -138,6 +183,7 @@ impl AdmittedIngestControl {
             .await
             .map_err(IngestControlHealthError::WriterStatusRpc)?
             .into_inner();
+        self.record_writer_freshness(&writer_status);
         let writer_epoch = validate_writer_status(&writer_status, self.network_name)?;
         let snapshot = match self
             .client()
@@ -833,6 +879,7 @@ mod tests {
             gap_blocks: Some(0),
             upstream_not_ready: None,
             reorg_window_exceeded: None,
+            freshness: None,
         }
     }
 

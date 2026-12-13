@@ -636,6 +636,78 @@ impl StreamCursorTokenV1 {
     }
 }
 
+/// Authenticates opaque tokens a store issues outside the cursor formats
+/// above, with the store's cursor key, so a token verifies only on the store
+/// that issued it.
+///
+/// Each token format names its own `domain`, so a token of one format never
+/// verifies as another.
+#[derive(Clone)]
+pub struct StreamTokenAuthenticator {
+    cursor_auth_key: [u8; 32],
+}
+
+impl std::fmt::Debug for StreamTokenAuthenticator {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("StreamTokenAuthenticator")
+            .finish_non_exhaustive()
+    }
+}
+
+impl StreamTokenAuthenticator {
+    /// Authenticates tokens with `cursor_auth_key`, the store's cursor key.
+    #[must_use]
+    pub const fn new(cursor_auth_key: [u8; 32]) -> Self {
+        Self { cursor_auth_key }
+    }
+
+    /// Returns the authentication tag of `body` in token format `domain`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StreamCursorError::InvalidAuthKey`] when the key cannot
+    /// initialize the MAC.
+    pub fn tag(&self, domain: &[u8], body: &[u8]) -> Result<[u8; AUTH_TAG_LEN], StreamCursorError> {
+        let mut mac = self.domain_mac(domain)?;
+        mac.update(body);
+        let digest = mac.finalize().into_bytes();
+        let mut auth_tag = [0; AUTH_TAG_LEN];
+        auth_tag.copy_from_slice(&digest);
+        Ok(auth_tag)
+    }
+
+    /// Verifies `auth_tag` over `body` in token format `domain`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StreamCursorError::InvalidAuthTag`] when the tag does not
+    /// match, so the token was not issued by this store in this format.
+    pub fn verify(
+        &self,
+        domain: &[u8],
+        body: &[u8],
+        auth_tag: &[u8],
+    ) -> Result<(), StreamCursorError> {
+        let mut mac = self.domain_mac(domain)?;
+        mac.update(body);
+        mac.verify_slice(auth_tag)
+            .map_err(|_| StreamCursorError::InvalidAuthTag)
+    }
+
+    fn domain_mac(&self, domain: &[u8]) -> Result<HmacSha256, StreamCursorError> {
+        let mut mac = cursor_mac(self.cursor_auth_key)?;
+        // The length prefix keeps one domain from extending into another.
+        mac.update(
+            &u64::try_from(domain.len())
+                .unwrap_or(u64::MAX)
+                .to_be_bytes(),
+        );
+        mac.update(domain);
+        Ok(mac)
+    }
+}
+
 fn compute_auth_tag(
     cursor_auth_key: [u8; 32],
     cursor_body: &[u8],

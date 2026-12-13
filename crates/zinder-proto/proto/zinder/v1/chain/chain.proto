@@ -83,6 +83,64 @@ message UpstreamTip {
   optional uint32 estimated_height = 2;
 }
 
+// What the writer last confirmed about its node, as relayed by a reader.
+//
+// A reader never reports its own readiness here. Once the writer's observation
+// is older than two follow idle intervals, the reader reports `UNKNOWN` instead
+// of the state the writer last recorded.
+enum ChainFreshnessState {
+  // Default scalar so an unset field does not read as a real state.
+  CHAIN_FRESHNESS_STATE_UNSPECIFIED = 0;
+
+  // The writer confirmed its canonical tip against its node and has no
+  // missing blocks to commit.
+  CHAIN_FRESHNESS_STATE_CURRENT = 1;
+
+  // The writer is reachable and committing, but its node reports blocks the
+  // writer has not committed yet.
+  CHAIN_FRESHNESS_STATE_CATCHING_UP = 2;
+
+  // The writer's stored tip is no longer on its node's chain and the writer
+  // has not committed the replacement branch yet.
+  CHAIN_FRESHNESS_STATE_AWAITING_REPLACEMENT = 3;
+
+  // The writer cannot reach its node or the node lacks a required
+  // capability.
+  CHAIN_FRESHNESS_STATE_DISCONNECTED = 4;
+
+  // The writer stopped committing on purpose, for example at a reorg deeper
+  // than its window or at an upgrade it cannot decode, and needs an operator.
+  CHAIN_FRESHNESS_STATE_PARKED = 5;
+
+  // No recent writer observation, or the writer is in a state that confirms
+  // nothing about the chain.
+  CHAIN_FRESHNESS_STATE_UNKNOWN = 6;
+}
+
+// Writer-attested freshness carried on every `ChainView` a `ChainIndex` or
+// `WalletIndex` response returns, and on every `FollowBlocks` idle step.
+message ChainFreshness {
+  // Freshness state. `UNKNOWN` when no observation is recent enough.
+  ChainFreshnessState state = 1;
+
+  // Time the writer made the observation, in Unix milliseconds by the
+  // writer's clock. Absent when no writer observation reached this reader.
+  optional uint64 observed_at_unix_millis = 2;
+
+  // Age of the observation when the server built this message, in
+  // milliseconds. PostgreSQL readers measure it with the database clock;
+  // RocksDB readers compare their own clock with `observed_at_unix_millis`.
+  // Absent with `observed_at_unix_millis`.
+  optional uint64 age_millis = 3;
+
+  // Canonical tip the writer confirmed against its node at the observation.
+  // Absent unless `state` is `CURRENT` or `CATCHING_UP`.
+  optional BlockId confirmed_block = 4;
+
+  // The node's committed and estimated heights at the observation.
+  optional UpstreamTip upstream_tip = 5;
+}
+
 // Cross-plane chain-state envelope carried at field tag 1 on every
 // `ChainIndex`, `WalletIndex`, `ExplorerQuery`, and `IngestControl` read
 // response.
@@ -111,6 +169,10 @@ message ChainView {
   // the server does not state coverage for this response; a consumer then
   // treats every data class as not covered.
   optional ChainCoverage coverage = 5;
+
+  // Writer-attested freshness. `ChainIndex` and `WalletIndex` responses set
+  // it; other services leave it absent.
+  optional ChainFreshness freshness = 6;
 }
 
 // A kind of chain data whose retention a response states.
@@ -1260,6 +1322,67 @@ message ChainEventEnvelope {
   }
 }
 
+// Request for `ChainIndex.FollowBlocks`.
+message FollowBlocksRequest {
+  // Where the follow starts. Exactly one is required.
+  oneof start {
+    // First height to deliver, for a follower with no saved progress.
+    uint32 from_height = 1;
+
+    // Opaque checkpoint from the last `apply` or `rewind` step the follower
+    // saved. Only the store that issued it accepts it.
+    bytes checkpoint = 2;
+  }
+
+  // Blocks to follow. `VISIBLE` delivers every visible block and rewinds on
+  // reorgs. `SETTLED` delivers blocks up to the settled tip and never
+  // rewinds. With `checkpoint`, it must match the family the checkpoint was
+  // issued for.
+  ChainEventStreamFamily family = 3;
+}
+
+// Apply one block on top of the follower's state.
+message FollowBlocksApply {
+  // The next block, whose parent is the follower's last applied block.
+  CompactBlock block = 1;
+
+  // Opaque checkpoint to save in the same transaction as the block's effects.
+  bytes checkpoint = 2;
+}
+
+// Remove every block above `fork_point` from the follower's state.
+message FollowBlocksRewind {
+  // The exact common ancestor of the follower's branch and the writer's
+  // branch. Below the follow's first height, the follower removes every
+  // block it applied.
+  BlockId fork_point = 1;
+
+  // Opaque checkpoint to save in the same transaction as the rewind.
+  bytes checkpoint = 2;
+}
+
+// The settled tip advanced. Blocks at or below it are never rewound.
+message FollowBlocksSettle {
+  // Highest settled block the follower has applied.
+  BlockId settled_tip = 1;
+}
+
+// No block arrived for one idle interval.
+message FollowBlocksIdle {
+  // Writer-attested freshness when the step was built.
+  ChainFreshness freshness = 1;
+}
+
+// One step of a `ChainIndex.FollowBlocks` stream.
+message FollowBlocksStep {
+  oneof step {
+    FollowBlocksApply apply = 1;
+    FollowBlocksRewind rewind = 2;
+    FollowBlocksSettle settle = 3;
+    FollowBlocksIdle idle = 4;
+  }
+}
+
 // Native index server descriptor returned by `ChainIndex.ServerInfo`.
 //
 // One descriptor covers both services on the listener. `common` carries the
@@ -1714,6 +1837,17 @@ service ChainIndex {
   // whose resolved family is Settled carries initial gRPC metadata
   // `zinder-chain-event-family: settled`, including when resuming from a cursor.
   rpc ChainEvents(ChainEventsRequest) returns (stream ChainEventEnvelope);
+
+  // Follow blocks from a height or a saved checkpoint, with forks resolved
+  // against the writer's chain. The stream applies blocks in order, rewinds
+  // to the exact common ancestor on a reorg, reports settlement, and sends an
+  // idle step with writer-attested freshness after each idle interval
+  // without a block. When no trusted point remains, the stream fails with
+  // FAILED_PRECONDITION and `RESNAPSHOT_REQUIRED`, at open or as its last
+  // item. A checkpoint issued by another store or for another network fails
+  // with INVALID_ARGUMENT and `FOLLOW_CHECKPOINT_INVALID`.
+  // Capability: `chain.follow.blocks_v1`.
+  rpc FollowBlocks(FollowBlocksRequest) returns (stream FollowBlocksStep);
 
   // Return a bounded snapshot of the live mempool index.
   rpc MempoolSnapshot(MempoolSnapshotRequest) returns (MempoolSnapshotResponse);

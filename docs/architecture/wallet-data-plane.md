@@ -20,7 +20,7 @@ A pinned read answers from an epoch with exactly that visible tip height and has
 
 The older `at_epoch_id` pin takes `chain_view.chain_epoch.chain_epoch_id`. That id counts epochs within one canonical store: every store numbers its first epoch 1 and adds one per commit, so another store, or the same store after a rebuild, can give the same id to a different chain. Use `at_epoch_id` only with one reader that shares its stores. A request that sends both pins reads the epoch its id names, if that epoch is current or retained and has the pinned visible tip, and otherwise fails with `CHAIN_EPOCH_PIN_UNAVAILABLE`. A reorg can restore an earlier visible tip in a newer epoch, and a request with only `at_visible_tip` then reads the newest epoch with that tip. On this page, a method's `at_epoch_id` parameter stands for either pin.
 
-The response reports the answering reader's epoch, including its own `chain_epoch_id` and settled tip. A reader configured with a different `reorg_window_blocks` reports a different settled tip for the same visible tip. `zinder-client` accepts that difference and keeps the lowest settled tip it saw for a pinned range: a `ChainSnapshot` range and `sync_compact_blocks` checkpoints and settlement cutoffs never report a settled tip above the one any answering reader reported. Two settled tips at the same height with different hashes cannot both be ancestors of the pinned visible tip, so the client rejects that response as malformed.
+The response reports the answering reader's epoch, including its own `chain_epoch_id` and settled tip. A reader configured with a different `reorg_window_blocks` reports a different settled tip for the same visible tip. `zinder-client` accepts that difference and keeps the lowest settled tip it saw for a pinned range: a `ChainSnapshot` range and its settlement cutoff never report a settled tip above the one any answering reader reported. Two settled tips at the same height with different hashes cannot both be ancestors of the pinned visible tip, so the client rejects that response as malformed.
 
 The settled tip is the height at or below which ingest never replaces a block. The gap between the visible and settled tips is the reorg window, reported as `reorg_window_blocks` in `ServerInfo` (1,000 blocks by default). Wallets scan to the visible tip and use the settled tip for decisions that must not be reversed.
 
@@ -172,6 +172,7 @@ The listener advertises a method's capability string only when this deployment c
 | `BlockHeaderBySelector` | Typed header at a height or hash | Always |
 | `CompactBlock`, `CompactBlocksInRange` | Compact blocks | Always |
 | `CompactNullifiersInRange` | Shielded nullifiers per block | Always |
+| `FollowBlocks` | Compact blocks, rewinds, and settlement from a height or checkpoint | Always |
 | `FullBlock`, `FullBlocksInRange` | Consensus-serialized blocks | Ingest retains block blobs (`storage.raw_blob_policy = "all"`) |
 | `TreeStateAtHeight`, `LatestTreeStateCheckpoint` | Sapling, Orchard, and Ironwood tree states | Always |
 | `SubtreeRoots` | Completed shielded subtree roots | Always |
@@ -237,7 +238,24 @@ Step 3 reads from one epoch whose chain contains the cutoff block, so the result
 
 The client learns an unpinned range's cutoff only when the range ends. To save progress durably while a range runs, pin it to a snapshot, whose settled tip is known before the first block, and verify the saved block against the chain before keeping state built on it after a restart.
 
-Use the [SDK's resumable range sync](../reference/integration-surfaces.md#beyond-the-quickstart) to refresh the epoch and check the last applied block by hash. If its hash still matches, the applied prefix remains on the refreshed chain. Otherwise, the SDK verifies a rewind position within or immediately before the requested range when one is available. The SDK reports the checkpoint from the start of a call that breaks the stream contract so the wallet can discard that call’s effects.
+To keep state in step with the chain rather than read one range, use [`FollowBlocks`](#follow-blocks), which resolves forks on the server.
+
+## Follow blocks
+
+`FollowBlocks(start, family)` keeps a consumer's state in step with the chain. `start` is the height of the first block to apply, or a checkpoint the stream issued earlier. The stream never ends on its own. It sends four kinds of steps:
+
+| Step | Meaning |
+| --- | --- |
+| `Apply { block, checkpoint }` | The next compact block. It extends the last applied block. |
+| `Rewind { fork_point, checkpoint }` | A reorg replaced applied blocks. Undo every block above `fork_point`, the exact common ancestor of the applied branch and the chain. The new branch follows as `Apply` steps. |
+| `Settle { settled_tip }` | Applied blocks at or below `settled_tip` are below the reorg window and will never be rewound. |
+| `Idle { freshness }` | No other step was due for 10 seconds. `freshness` is the writer's current [chain freshness](#chain-freshness). |
+
+Apply each step's effects and save its checkpoint in one transaction, then resume from that checkpoint after a restart or a dropped stream. The checkpoint is an opaque, versioned token that names the network, the family, and the last applied block. The store's cursor key authenticates it, so only the store that issued it accepts it. A checkpoint from another store, another network, or the other family fails with `INVALID_ARGUMENT` and `FOLLOW_CHECKPOINT_INVALID` before anything is sent.
+
+On every pass, the server checks the caller's last block against the current chain. A block still on the chain continues the stream above it. A block a reorg displaced is looked up in the displaced-block archive and walked back to the first ancestor still on the chain, which the `Rewind` names, so the same rewind arrives after a restart from a saved checkpoint as on a live stream. A block above this reader's visible tip, as after a failover to a lagging replica, waits until the reader reaches it. A block that is neither on the chain nor in the archive gets two more passes, for a reader that has not yet reached the epoch that issued it. When the archive no longer reaches the common ancestor, or those passes do not resolve the block, the stream fails with `FAILED_PRECONDITION` and `RESNAPSHOT_REQUIRED`, at open or as its last item, and the consumer rebuilds its state from a fresh snapshot.
+
+The `SETTLED` family sends only blocks at or below the settled tip and never rewinds. If a block it sent leaves the chain, it ends with `RESNAPSHOT_REQUIRED`. `zinder-client` exposes the stream as `RemoteChainIndex::follow_blocks`, which also fails with `IndexerError::MalformedResponse` when the server sends a block that does not extend the last one, a rewind that does not go below it, or a settled tip above it.
 
 ## Full blocks
 
@@ -252,6 +270,21 @@ Full blocks exist only when ingest writes raw block segments, which requires `st
 `BlockIdBySelector` resolves a height or a block hash against the best chain of the answering epoch. A hash that is unknown or belongs to a displaced block returns `NOT_FOUND` with `BLOCK_NOT_IN_BEST_CHAIN`. So does a height above the visible tip. A hash never resolves to the replacement block at the same height.
 
 `BlockHeaderBySelector` resolves a height or hash against the canonical best chain in the request's epoch. For the header fields and how to get the consensus-serialized header, see [Capabilities](../reference/capabilities.md#native-index-capabilities).
+
+## Chain freshness
+
+Every native `ChainView`, every chain event, and every `Idle` step of `FollowBlocks` carries the canonical writer's attestation as `ChainFreshness`, so a client can tell a quiet chain from a stalled index. It holds the time of the writer's last node observation, the age of that observation, the block the writer confirmed against its node, and the node's committed and estimated heights. Its state is one of:
+
+| State | Writer condition |
+| --- | --- |
+| `CURRENT` | Ready, and the node has no block the writer has not committed. Only this state carries a confirmed block. |
+| `CATCHING_UP` | Committing, but the node reports blocks the writer has not committed, or the node is still syncing. |
+| `AWAITING_REPLACEMENT` | The writer's stored tip left the node's chain and the replacement branch is not committed yet. |
+| `DISCONNECTED` | The writer cannot reach its node, or the node lacks a required capability. |
+| `PARKED` | The writer stopped committing and needs an operator, as after a reorg deeper than its window. |
+| `UNKNOWN` | No writer observation, or one older than 20 seconds, twice the `Idle` interval. |
+
+Over `rocksdb` storage, the reader takes the attestation from the writer's ingest-control `WriterStatus`. Over `postgres` storage, the writer publishes it to the `writer_freshness` table every second while it holds the writer lease, and the reader measures its age with the database clock, so the two hosts' clocks do not need to agree. A `postgres` writer exits on a reorg deeper than its window instead of parking, so its readers report `UNKNOWN` once the last attestation expires. Native reads never refuse a stale tip; the client decides from the state.
 
 ## Tree states and subtree roots
 

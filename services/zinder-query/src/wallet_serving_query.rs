@@ -527,6 +527,18 @@ impl<Broadcaster, NativeIngest> std::fmt::Debug for WalletServingQuery<Broadcast
     }
 }
 
+/// The served canonical reader's raw-blob retention, and whether it issues
+/// follow checkpoints.
+fn served_canonical_traits(serving_pair_slot: &WalletServingPairSlot) -> (RawBlobRetention, bool) {
+    serving_pair_slot.with_ephemeral(|pair| {
+        let canonical = pair.canonical();
+        (
+            canonical.raw_blob_retention(),
+            canonical.stream_token_authenticator().is_some(),
+        )
+    })
+}
+
 impl WalletServingQuery<()> {
     /// Builds a storage-only query over a swappable slot of already-admitted
     /// immutable pairs.
@@ -538,14 +550,11 @@ impl WalletServingQuery<()> {
     /// [`WalletServingQuery::with_node_broadcast`] installs a node endpoint.
     #[must_use]
     pub fn from_serving_pair_slot(serving_pair_slot: WalletServingPairSlot) -> Self {
-        let raw_blob_retention = serving_pair_slot
-            .capture_ephemeral()
-            .canonical()
-            .raw_blob_retention();
+        let (raw_blob_retention, issues_checkpoints) = served_canonical_traits(&serving_pair_slot);
         Self {
-            native_endpoint_capabilities: NativeWalletEndpointCapabilities::for_wallet_serving_pair(
-                raw_blob_retention,
-            ),
+            native_endpoint_capabilities:
+                NativeWalletEndpointCapabilities::for_wallet_serving_pair(raw_blob_retention)
+                    .with_follow_checkpoints(issues_checkpoints),
             serving_pair_slot,
             broadcaster: (),
             native_ingest: (),
@@ -573,14 +582,12 @@ impl WalletServingQuery<()> {
     /// [`WalletServingQuery::with_node_broadcast`] installs a node endpoint.
     #[must_use]
     pub fn chain_index_only(serving_pair_slot: WalletServingPairSlot) -> Self {
-        let raw_blob_retention = serving_pair_slot
-            .capture_ephemeral()
-            .canonical()
-            .raw_blob_retention();
+        let (raw_blob_retention, issues_checkpoints) = served_canonical_traits(&serving_pair_slot);
         Self {
             native_endpoint_capabilities: NativeWalletEndpointCapabilities::for_chain_index(
                 raw_blob_retention,
-            ),
+            )
+            .with_follow_checkpoints(issues_checkpoints),
             ..Self::from_serving_pair_slot(serving_pair_slot)
         }
     }
@@ -601,14 +608,12 @@ impl WalletServingQuery<(), PostgresLiveMempool> {
         serving_pair_slot: WalletServingPairSlot,
         mempool: PostgresLiveMempool,
     ) -> Self {
-        let raw_blob_retention = serving_pair_slot
-            .capture_ephemeral()
-            .canonical()
-            .raw_blob_retention();
+        let (raw_blob_retention, issues_checkpoints) = served_canonical_traits(&serving_pair_slot);
         let storage_only = WalletServingQuery::from_serving_pair_slot(serving_pair_slot);
         Self {
             native_endpoint_capabilities:
-                NativeWalletEndpointCapabilities::for_postgres_chain_index(raw_blob_retention),
+                NativeWalletEndpointCapabilities::for_postgres_chain_index(raw_blob_retention)
+                    .with_follow_checkpoints(issues_checkpoints),
             serving_pair_slot: storage_only.serving_pair_slot,
             broadcaster: (),
             native_ingest: mempool,
@@ -661,16 +666,14 @@ impl WalletServingQuery<(), AdmittedIngestControl> {
         serving_pair_slot: WalletServingPairSlot,
         ingest_control: AdmittedIngestControl,
     ) -> Self {
-        let raw_blob_retention = serving_pair_slot
-            .capture_ephemeral()
-            .canonical()
-            .raw_blob_retention();
+        let (raw_blob_retention, issues_checkpoints) = served_canonical_traits(&serving_pair_slot);
         Self {
             native_endpoint_capabilities:
                 NativeWalletEndpointCapabilities::for_admitted_native_wallet_query(
                     raw_blob_retention,
                     &ingest_control,
-                ),
+                )
+                .with_follow_checkpoints(issues_checkpoints),
             serving_pair_slot,
             broadcaster: (),
             native_ingest: ingest_control,
@@ -1504,6 +1507,28 @@ where
             .serving_pair_slot
             .with_ephemeral(|pair| pair.network_upgrade_activations().clone());
         serving_read::record("network_upgrade_activations", None, ready(Ok(activations))).await
+    }
+
+    fn stream_token_authenticator(&self) -> Option<zinder_store::StreamTokenAuthenticator> {
+        self.serving_pair_slot
+            .with_ephemeral(|pair| pair.canonical().stream_token_authenticator())
+    }
+
+    async fn displaced_block_by_hash(
+        &self,
+        block_hash: zinder_core::BlockHash,
+    ) -> Result<Option<zinder_core::DisplacedBlock>, QueryError> {
+        serving_read::run(
+            "displaced_block_by_hash",
+            self.ephemeral_pin(None),
+            move |pair| async move {
+                pair.canonical()
+                    .displaced_block_by_hash(block_hash)
+                    .await
+                    .map_err(QueryError::canonical_read)
+            },
+        )
+        .await
     }
 
     async fn visible_tip_block(
@@ -4036,8 +4061,16 @@ mod compact_block_stream_tests {
             })
         }
 
+        /// The range header's view, which carries no writer attestation here.
         fn expected_view(&self) -> chain::ChainView {
-            crate::data_coverage::served_chain_view_for_test(&self.pair, self.pair.chain_epoch())
+            let mut view = crate::data_coverage::served_chain_view_for_test(
+                &self.pair,
+                self.pair.chain_epoch(),
+            );
+            view.freshness = Some(zinder_proto::wire::chain_freshness_message(
+                &zinder_core::ChainFreshness::unknown(),
+            ));
+            view
         }
 
         /// One read per block, plus the read of the tail hashes when the range

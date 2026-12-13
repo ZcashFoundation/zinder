@@ -156,6 +156,13 @@ pub trait CanonicalReader: Send + Sync + 'static {
         None
     }
 
+    /// Returns the authenticator of opaque tokens this store issues, so a
+    /// token verifies only on the store that issued it, or `None` when the
+    /// reader cannot issue tokens.
+    fn stream_token_authenticator(&self) -> Option<zinder_store::StreamTokenAuthenticator> {
+        None
+    }
+
     /// Reads the canonical header at `height`, or `None` above the visible
     /// tip or below retained history.
     async fn block_header_at(

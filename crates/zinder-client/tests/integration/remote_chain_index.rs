@@ -933,6 +933,7 @@ fn chain_event_message(
             materialized_tip: None,
             upstream_tip: None,
             materialized_views: None,
+            freshness: None,
         }),
         event: Some(chain::chain_event_envelope::Event::ChainCommitted(
             chain::ChainCommitted {

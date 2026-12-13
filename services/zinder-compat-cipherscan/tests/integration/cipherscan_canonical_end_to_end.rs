@@ -148,6 +148,7 @@ impl ChainIndex for TestWalletQuery {
     type CompactBlocksInRangeStream =
         <InnerWalletAdapter as ChainIndex>::CompactBlocksInRangeStream;
     type FullBlocksInRangeStream = <InnerWalletAdapter as ChainIndex>::FullBlocksInRangeStream;
+    type FollowBlocksStream = <InnerWalletAdapter as ChainIndex>::FollowBlocksStream;
     type ChainEventsStream = ReceiverStream<std::result::Result<chain::ChainEventEnvelope, Status>>;
     type MempoolEventsStream =
         ReceiverStream<std::result::Result<chain::MempoolEventEnvelope, Status>>;
@@ -259,6 +260,13 @@ impl ChainIndex for TestWalletQuery {
         request: Request<chain::BroadcastTransactionRequest>,
     ) -> std::result::Result<Response<chain::BroadcastTransactionResponse>, Status> {
         self.inner.broadcast_transaction(request).await
+    }
+
+    async fn follow_blocks(
+        &self,
+        request: Request<chain::FollowBlocksRequest>,
+    ) -> std::result::Result<Response<Self::FollowBlocksStream>, Status> {
+        self.inner.follow_blocks(request).await
     }
 
     async fn chain_events(

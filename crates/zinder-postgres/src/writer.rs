@@ -1171,6 +1171,17 @@ impl PostgresCanonicalWriter {
         .await
     }
 
+    /// Returns a publisher of this writer's freshness attestation that shares
+    /// its pool and fence term.
+    #[must_use]
+    pub fn writer_freshness_publisher(&self) -> crate::PostgresWriterFreshnessPublisher {
+        crate::PostgresWriterFreshnessPublisher {
+            pool: self.pool.clone(),
+            owner_id: self.owner_id.clone(),
+            lease_term: self.lease_term,
+        }
+    }
+
     /// Returns a publisher that shares this writer's pool and fence term.
     #[must_use]
     pub fn standard_fee_publisher(

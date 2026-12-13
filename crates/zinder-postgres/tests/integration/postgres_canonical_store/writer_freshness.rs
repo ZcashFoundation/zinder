@@ -1,0 +1,175 @@
+//! The writer's freshness attestation under least-privilege roles.
+//!
+//! The writer publishes with read, insert, and update access to
+//! `writer_freshness`; a reader reads it with select access alone. The
+//! roles here hold the writer's and reader's grants with no other access to
+//! that table.
+
+use std::time::SystemTime;
+
+use zinder_core::{ChainEpoch, ChainFreshness, ChainFreshnessState, UpstreamHeights};
+
+use super::*;
+
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn the_writer_attestation_reaches_a_select_only_reader_while_its_lease_holds() -> Result<()> {
+    let env = PostgresTestEnv::setup("writer_freshness").await?;
+    let (builder, _reader, epoch) = open_mempool_store(&env, Duration::from_secs(60)).await?;
+    let released = builder.writer_freshness_publisher();
+    builder.release_lease().await?;
+    let roles = LeastPrivilegeRoles::create(&env).await?;
+    let outcome = check_attestation(&env, &roles, &released, epoch).await;
+    roles.drop_roles().await?;
+    outcome?;
+    env.cleanup().await
+}
+
+async fn check_attestation(
+    env: &PostgresTestEnv,
+    roles: &LeastPrivilegeRoles,
+    released: &PostgresWriterFreshnessPublisher,
+    epoch: ChainEpoch,
+) -> Result<()> {
+    let mut writer_config = env.writer_config("fresh-writer", 2, Duration::from_secs(60));
+    writer_config.pool.database_url = role_url(env, &roles.writer)?;
+    let writer = PostgresCanonicalWriter::open_ready(
+        writer_config,
+        epoch.network,
+        RawBlobRetention::None,
+        CanonicalReorgPolicy::new(10)?,
+        &sample_regtest_upgrade_activations(),
+    )
+    .await?;
+    let mut reader_config = env.reader_config(epoch.network, false);
+    reader_config.pool.database_url = role_url(env, &roles.reader)?;
+    let (reader, _, _) = PostgresCanonicalReader::open(reader_config).await?;
+    let mempool = reader.mempool_reader();
+    assert_eq!(mempool.writer_freshness().await?, None);
+
+    let tip = BlockId::new(epoch.visible_tip_height, epoch.visible_tip_hash);
+    let upstream = UpstreamHeights {
+        committed_height: Some(tip.height),
+        estimated_height: Some(tip.height),
+    };
+    let observed_age = Duration::from_millis(250);
+    let published = writer
+        .writer_freshness_publisher()
+        .publish(
+            &attestation(ChainFreshnessState::Current, Some(tip), upstream),
+            observed_age,
+        )
+        .await?;
+    assert!(published, "the lease holder publishes");
+    let read = mempool
+        .writer_freshness()
+        .await?
+        .ok_or_else(|| eyre!("the reader must see the writer's attestation"))?;
+    assert_eq!(read.state, ChainFreshnessState::Current);
+    assert_eq!(read.confirmed_block, Some(tip));
+    assert_eq!(read.upstream, upstream);
+    let age = read
+        .age
+        .ok_or_else(|| eyre!("a published attestation carries its age"))?;
+    assert!(
+        age >= observed_age && age < observed_age + Duration::from_secs(30),
+        "the database clock ages the attestation from its observation: {age:?}"
+    );
+
+    let refused = released
+        .publish(
+            &attestation(
+                ChainFreshnessState::Disconnected,
+                None,
+                UpstreamHeights::default(),
+            ),
+            Duration::ZERO,
+        )
+        .await?;
+    assert!(
+        !refused,
+        "a writer that released its lease must not publish"
+    );
+    let kept = mempool
+        .writer_freshness()
+        .await?
+        .ok_or_else(|| eyre!("the current writer's attestation stays readable"))?;
+    assert_eq!(kept.state, ChainFreshnessState::Current);
+    writer.release_lease().await?;
+    Ok(())
+}
+
+fn attestation(
+    state: ChainFreshnessState,
+    confirmed_block: Option<BlockId>,
+    upstream: UpstreamHeights,
+) -> ChainFreshness {
+    ChainFreshness::observed(
+        state,
+        SystemTime::now(),
+        Duration::ZERO,
+        confirmed_block,
+        upstream,
+    )
+}
+
+/// A writer role and a reader role, beside the superuser that built the store.
+///
+/// The writer holds the writer's table grants, with read, insert, and update
+/// access to `writer_freshness`; the reader holds select access.
+struct LeastPrivilegeRoles {
+    admin: tokio_postgres::Client,
+    driver: tokio::task::JoinHandle<std::result::Result<(), tokio_postgres::Error>>,
+    writer: String,
+    reader: String,
+}
+
+impl LeastPrivilegeRoles {
+    async fn create(env: &PostgresTestEnv) -> Result<Self> {
+        let (admin, connection) =
+            tokio_postgres::connect(env.write_url.expose_secret(), NoTls).await?;
+        let driver = tokio::spawn(connection);
+        let namespace = &env.schema_name;
+        let writer = format!("{namespace}_fresh_writer");
+        let reader = format!("{namespace}_fresh_reader");
+        admin
+            .batch_execute(&format!(
+                "DROP ROLE IF EXISTS {writer}; DROP ROLE IF EXISTS {reader};
+                 CREATE ROLE {writer}; CREATE ROLE {reader};
+                 GRANT USAGE ON SCHEMA {namespace} TO {writer}, {reader};
+                 GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA {namespace}
+                     TO {writer};
+                 REVOKE DELETE ON {namespace}.writer_freshness FROM {writer};
+                 GRANT SELECT ON ALL TABLES IN SCHEMA {namespace} TO {reader};"
+            ))
+            .await?;
+        Ok(Self {
+            admin,
+            driver,
+            writer,
+            reader,
+        })
+    }
+
+    async fn drop_roles(self) -> Result<()> {
+        self.admin
+            .batch_execute(&format!(
+                "DROP OWNED BY {writer}; DROP ROLE {writer};
+                 DROP OWNED BY {reader}; DROP ROLE {reader};",
+                writer = self.writer,
+                reader = self.reader
+            ))
+            .await?;
+        drop(self.admin);
+        self.driver.abort();
+        Ok(())
+    }
+}
+
+/// The store's direct URL, acting as `role`.
+fn role_url(env: &PostgresTestEnv, role: &str) -> Result<SecretString> {
+    let mut url = url::Url::parse(env.write_url.expose_secret())?;
+    url.query_pairs_mut()
+        .append_pair("options", &format!("-crole={role}"));
+    Ok(SecretString::from(url.to_string()))
+}

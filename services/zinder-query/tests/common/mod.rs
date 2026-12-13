@@ -13,11 +13,13 @@
 )]
 
 use std::sync::Arc;
-use zinder_core::Network;
+use zinder_core::{ChainFreshness, Network};
 
 use zinder_proto::v1::{
-    chain::chain_index_server::ChainIndexServer, wallet::wallet_index_server::WalletIndexServer,
+    chain::{self, chain_index_server::ChainIndexServer},
+    wallet::wallet_index_server::WalletIndexServer,
 };
+use zinder_proto::wire::chain_freshness_message;
 use zinder_query::{
     AdmittedIngestControl, NativeIndexServers, OrderedBroadcaster, RocksDbCanonicalReader,
     RocksDbWalletReader, WalletServingPairSlot, WalletServingQuery, WalletServingReadPair,
@@ -27,6 +29,12 @@ use zinder_testkit::{
     ChainFixture, IngestControlFixture, MockTransactionBroadcaster, WalletServingStoreFixture,
     sample_regtest_upgrade_activations,
 };
+
+/// `view` as a reader serves it while no writer attestation has arrived.
+pub fn with_unattested_freshness(mut view: chain::ChainView) -> chain::ChainView {
+    view.freshness = Some(chain_freshness_message(&ChainFreshness::unknown()));
+    view
+}
 
 /// Admits the standard in-process ingest-control identity for serving-query tests.
 pub async fn admitted_ingest_control_fixture()

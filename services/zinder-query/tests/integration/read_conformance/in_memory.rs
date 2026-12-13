@@ -15,6 +15,8 @@ use std::{
 
 use async_trait::async_trait;
 use eyre::{ensure, eyre};
+use tonic::{Code, transport::Server};
+use tonic_types::StatusExt as _;
 use zinder_core::{
     BlockBlobArtifact, BlockHash, BlockHeaderArtifact, BlockHeight, BlockHeightRange, BlockId,
     CanonicalBlockFactsSequenceDigest, CanonicalBlockFactsSequenceDigestVersion,
@@ -24,7 +26,12 @@ use zinder_core::{
     SubtreeRootArtifact, SubtreeRootRange, TransactionBlobArtifact, TransactionId,
     TransactionLocation, UnixTimestampMillis,
 };
+use zinder_proto::v1::chain::{ChainEventStreamFamily as WireFamily, follow_blocks_request::Start};
 use zinder_query::{ArtifactKey, CanonicalReader, IndexedTransaction, StorageReadError};
+use zinder_query::{
+    NativeIndexGrpcAdapter, WalletEndpointMetadata, WalletServingPairSlot, WalletServingQuery,
+};
+use zinder_store::StreamTokenAuthenticator;
 use zinder_store::{
     ArtifactFamily, BlockHashLookup, CURRENT_ARTIFACT_SCHEMA_VERSION, CanonicalActivationSchedule,
     CanonicalEventFence, ChainEpochCommitted, ChainEvent, ChainEventEnvelope,
@@ -32,11 +39,14 @@ use zinder_store::{
     HeightOrder, RawBlobRetention, ServedTreeState, StreamCursorTokenV1, TreeStateLookup,
     TreeStateReplay, TreeStateReplayOutcome,
 };
-use zinder_testkit::{CanonicalBaseline, ChainFixture};
+use zinder_testkit::{CanonicalBaseline, ChainFixture, sample_regtest_upgrade_activations};
 
 use super::{
     ReaderHarness, canonical_reader_conformance, chain_event_conformance, chain_index_conformance,
     coverage_conformance,
+    follow_blocks::{
+        FollowEndpoint, IDLE, canonical_only_pair, next_batch, pin_retention, stream_failure,
+    },
 };
 
 /// Bytes the engine counts for each stored compact block, plus one per
@@ -46,6 +56,8 @@ const BLOCK_BYTES: usize = 64;
 const CURSOR_MAGIC: &[u8; 4] = b"imc1";
 /// Length of a cursor: its magic, its family, and its event sequence.
 const CURSOR_LEN: usize = 13;
+/// Key of the follow checkpoints this engine issues.
+const FOLLOW_CHECKPOINT_KEY: [u8; 32] = [0x17; 32];
 
 /// A writer that keeps every canonical fence in memory, and the reader of the
 /// fence that is current when one opens.
@@ -412,6 +424,10 @@ impl CanonicalReader for InMemoryCanonicalReader {
 
     fn reorg_window_blocks(&self) -> Option<u32> {
         Some(self.snapshot.reorg_window_blocks)
+    }
+
+    fn stream_token_authenticator(&self) -> Option<StreamTokenAuthenticator> {
+        Some(StreamTokenAuthenticator::new(FOLLOW_CHECKPOINT_KEY))
     }
 
     fn event_fence(&self) -> CanonicalEventFence {
@@ -1015,6 +1031,49 @@ fn decode_cursor(
         .and_then(|bytes| <[u8; 8]>::try_from(bytes).ok())
         .ok_or_else(malformed)?;
     Ok((family, u64::from_be_bytes(sequence)))
+}
+
+/// A follow stream whose last block a reorg displaced ends asking for a
+/// fresh snapshot when the store keeps no displaced-block archive.
+///
+/// This engine keeps no archive, so the stream cannot find the common
+/// ancestor. It fails after the passes a lagging reader gets.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_displaced_block_without_an_archive_requires_a_fresh_snapshot() -> eyre::Result<()> {
+    let chain = ChainFixture::new(Network::ZcashRegtest).extend_blocks(4);
+    let winning = chain.fork_at(BlockHeight::new(3))?.extend_blocks(3);
+    let mut harness = InMemoryReaderHarness::publish(
+        &CanonicalBaseline::new(&chain).with_settled_tip(BlockHeight::new(1)),
+        &sample_regtest_upgrade_activations(),
+    )?;
+    let (slot, updater) =
+        WalletServingPairSlot::with_updater(canonical_only_pair(&mut harness)?, pin_retention());
+    let servers = NativeIndexGrpcAdapter::new(
+        WalletServingQuery::chain_index_only(slot),
+        WalletEndpointMetadata::default(),
+    )
+    .with_follow_idle_interval(IDLE)
+    .into_servers();
+    let mut endpoint =
+        FollowEndpoint::spawn(Server::builder().add_service(servers.chain), updater).await?;
+    let mut stream = endpoint
+        .follow(Start::FromHeight(1), WireFamily::Visible)
+        .await?;
+    ensure!(next_batch(&mut stream).await?.steps.len() == 5);
+
+    harness.replace_live_blocks(&winning, BlockHeight::new(3))?;
+    endpoint.publish(&mut harness)?;
+    let refusal = stream_failure(&mut stream).await?;
+    assert_eq!(refusal.code(), Code::FailedPrecondition, "{refusal:?}");
+    assert_eq!(
+        refusal
+            .get_details_error_info()
+            .map(|error_info| error_info.reason),
+        Some("RESNAPSHOT_REQUIRED".to_owned()),
+        "{refusal:?}"
+    );
+    drop(stream);
+    endpoint.shut_down().await
 }
 
 mod canonical_cases {

@@ -3,6 +3,7 @@
 pub(crate) mod construction;
 pub(crate) mod control;
 pub(crate) mod follow;
+pub(crate) mod freshness;
 pub(crate) mod ingest_control;
 pub(crate) mod postgres_writer;
 pub(crate) mod upgrade_park;

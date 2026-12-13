@@ -494,6 +494,7 @@ pub fn chain_view_message(chain_epoch: ChainEpoch) -> chain::ChainView {
         upstream_tip: None,
         materialized_views: None,
         coverage: None,
+        freshness: None,
     }
 }
 

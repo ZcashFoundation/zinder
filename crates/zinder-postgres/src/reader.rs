@@ -636,6 +636,13 @@ impl PostgresCanonicalSnapshot {
         Some(self.history_predecessor_digest)
     }
 
+    /// Returns the authenticator of opaque tokens this store issues, keyed by
+    /// its cursor key.
+    #[must_use]
+    pub fn stream_token_authenticator(&self) -> zinder_store::StreamTokenAuthenticator {
+        zinder_store::StreamTokenAuthenticator::new(self.shared.cursor_auth_key)
+    }
+
     /// Reads an admitted historical [`ChainEpoch`] by `epoch_id` if still retained.
     pub async fn chain_epoch_at(
         &self,

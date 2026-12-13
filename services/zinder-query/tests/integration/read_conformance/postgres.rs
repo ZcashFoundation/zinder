@@ -20,16 +20,22 @@ use std::{
 use eyre::{ensure, eyre};
 use tempfile::TempDir;
 use tokio::runtime::{Handle, RuntimeFlavor};
+use tokio_util::sync::CancellationToken;
+use tonic::transport::Server;
 use zinder_core::{
-    BlockHeight, BlockHeightRange, BlockId, Network, NetworkUpgradeActivations,
+    BlockHeight, BlockHeightRange, BlockId, ChainFreshness, Network, NetworkUpgradeActivations,
     wire::encode_zinder_native_chain_name,
 };
 use zinder_postgres::{
     LiveAppendCommit, PostgresCanonicalBuilder, PostgresCanonicalSnapshot, PostgresCanonicalWriter,
     PostgresMempoolReader, PostgresMempoolWriter, PostgresPoolConfig, PostgresReaderConfig,
     PostgresSpentOutputSource, PostgresSslMode, PostgresWriterConfig,
+    PostgresWriterFreshnessPublisher,
 };
-use zinder_query::PostgresCanonicalReader;
+use zinder_query::{
+    NativeIndexGrpcAdapter, PostgresCanonicalReader, PostgresLiveMempool, WalletEndpointMetadata,
+    WalletServingPairSlot, WalletServingQuery,
+};
 use zinder_segment_store::{FsSegmentBlobStore, SegmentBlobStore};
 use zinder_testkit::{
     CanonicalBaseline, ChainFixture, canonical_live_blocks, postgres::drop_test_schema,
@@ -39,14 +45,17 @@ use zinder_store::{SpentOutputResolver, next_spent_output_run_range};
 
 use super::{
     ReaderHarness, canonical_reader_conformance, chain_event_conformance, chain_index_conformance,
-    coverage_conformance, sealed_segment_conformance, spent_output_conformance,
+    coverage_conformance,
+    follow_blocks::{
+        FollowEndpoint, FollowHarness, WriterAttestation, canonical_only_pair, pin_retention,
+    },
+    follow_blocks_conformance, sealed_segment_conformance, spent_output_conformance,
     spent_outputs::SpentOutputHarness,
 };
 
 mod transaction_work;
 
 const DATABASE_URL_VARIABLE: &str = "ZINDER_TEST_POSTGRES_DATABASE_URL";
-const CURSOR_AUTH_KEY: [u8; 32] = [0x42; 32];
 
 /// Numbers the schemas of one test process.
 static NEXT_SCHEMA: AtomicU32 = AtomicU32::new(0);
@@ -277,7 +286,7 @@ impl UnbuiltStore {
             let mut builder = PostgresCanonicalBuilder::begin_construction(
                 config,
                 inputs.build_plan,
-                CURSOR_AUTH_KEY,
+                schema.cursor_auth_key(),
             )
             .await?;
             builder
@@ -331,10 +340,45 @@ fn query_environment(
     .collect())
 }
 
+impl WriterAttestation for PostgresWriterFreshnessPublisher {
+    async fn attest(&self, freshness: &ChainFreshness) -> eyre::Result<()> {
+        let published = self
+            .publish(freshness, freshness.age.unwrap_or_default())
+            .await?;
+        ensure!(published, "the writer's lease refused its attestation");
+        Ok(())
+    }
+}
+
+impl FollowHarness for PostgresReaderHarness {
+    type Writer = PostgresWriterFreshnessPublisher;
+
+    async fn serve_follow(
+        &mut self,
+        idle_interval: Duration,
+    ) -> eyre::Result<(FollowEndpoint, PostgresWriterFreshnessPublisher)> {
+        let (slot, updater) =
+            WalletServingPairSlot::with_updater(canonical_only_pair(self)?, pin_retention());
+        // The mempool poller stops when the query and its endpoint drop.
+        let (mempool, _poller) =
+            PostgresLiveMempool::spawn(self.mempool_reader()?, CancellationToken::new());
+        let servers = NativeIndexGrpcAdapter::new(
+            WalletServingQuery::postgres_chain_index(slot, mempool),
+            WalletEndpointMetadata::default(),
+        )
+        .with_follow_idle_interval(idle_interval)
+        .into_servers();
+        let endpoint =
+            FollowEndpoint::spawn(Server::builder().add_service(servers.chain), updater).await?;
+        Ok((endpoint, self.writer.writer_freshness_publisher()))
+    }
+}
+
 /// One harness's schema, dropped with it.
 struct TestSchema {
     database_url: String,
     name: String,
+    number: u32,
 }
 
 impl TestSchema {
@@ -343,16 +387,24 @@ impl TestSchema {
     fn create() -> eyre::Result<Self> {
         let database_url = std::env::var(DATABASE_URL_VARIABLE)
             .map_err(|_| eyre!("{DATABASE_URL_VARIABLE} must name a disposable database"))?;
+        let number = NEXT_SCHEMA.fetch_add(1, Ordering::Relaxed);
         let schema = Self {
             database_url,
-            name: format!(
-                "zpg_conformance_{}_{}",
-                std::process::id(),
-                NEXT_SCHEMA.fetch_add(1, Ordering::Relaxed)
-            ),
+            name: format!("zpg_conformance_{}_{number}", std::process::id()),
+            number,
         };
         block_on(schema.drop_schema())?;
         Ok(schema)
+    }
+
+    /// A cursor key no other schema of this process shares, so each store
+    /// authenticates only the tokens it issued, as a writer's random key
+    /// does.
+    fn cursor_auth_key(&self) -> [u8; 32] {
+        let mut key = [0x42; 32];
+        key[..4].copy_from_slice(&std::process::id().to_be_bytes());
+        key[4..8].copy_from_slice(&self.number.to_be_bytes());
+        key
     }
 
     fn pool_config(&self) -> PostgresPoolConfig {
@@ -521,6 +573,13 @@ mod canonical_cases {
 
 mod chain_index_cases {
     super::chain_index_conformance!(
+        #[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+        super::PostgresReaderHarness
+    );
+}
+
+mod follow_blocks_cases {
+    super::follow_blocks_conformance!(
         #[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
         super::PostgresReaderHarness
     );

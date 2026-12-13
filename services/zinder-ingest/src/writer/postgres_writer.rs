@@ -23,7 +23,8 @@ use zinder_postgres::{
     LiveAppendCommit, PostgresCanonicalBuilder, PostgresCanonicalReader, PostgresCanonicalWriter,
     PostgresMempoolDelta, PostgresMempoolHeartbeat, PostgresMempoolRemoval, PostgresMempoolWriter,
     PostgresPoolConfig, PostgresReaderConfig, PostgresSslMode, PostgresStandardFeePublisher,
-    PostgresStoreError, PostgresWriterConfig, PostgresWriterUpgradePark, probe_ready_store,
+    PostgresStoreError, PostgresWriterConfig, PostgresWriterFreshnessPublisher,
+    PostgresWriterUpgradePark, probe_ready_store,
 };
 use zinder_runtime::{
     ComposedReadiness, IngestPhase, PostgresSslModeSetting, ReadinessState,
@@ -70,6 +71,8 @@ use crate::{
             reorg_window_exceeded, require_nonempty_replacement, source_behind_settled_tip,
             source_block_bytes, source_request,
         },
+        freshness::{WriterAttestation, upstream_heights},
+        ingest_control::writer_upstream_tip,
         require_archive_construction_source, resolve_construction_range,
         upgrade_park::{
             DEFAULT_UPGRADE_PARK_RECHECK_INTERVAL, UndecodableActivation, UndecodableUpgrade,
@@ -82,6 +85,10 @@ use crate::{
 const MAX_POSTGRES_MEMPOOL_RETAINED_EVENTS: u64 = 16_384;
 const MEMPOOL_RECONNECT_BACKOFF: Duration = Duration::from_secs(1);
 const MEMPOOL_TIP_RESTART_MIN_INTERVAL: Duration = Duration::from_millis(100);
+/// Period between the writer's freshness publications. Readers report an
+/// attestation older than two follow idle intervals as unknown, so this
+/// stays well below that bound.
+const POSTGRES_FRESHNESS_CADENCE: Duration = Duration::from_secs(1);
 
 pub(crate) fn build_postgres_pool_config(
     settings: &ResolvedPostgresPoolSettings,
@@ -306,6 +313,11 @@ async fn run_postgres_live_loop(
     let recording = spawn_spent_output_recording(writer, &params)?;
     let mut follow_cfg = params.writer_config.follow;
     follow_cfg.mempool_ready_gate = Some(mempool_ready_gate);
+    let freshness = publish_postgres_freshness(
+        writer.writer_freshness_publisher(),
+        params.readiness,
+        epoch_rx.clone(),
+    );
     let fees = refresh_postgres_standard_fees(
         fee_publisher,
         params.nodes,
@@ -327,6 +339,7 @@ async fn run_postgres_live_loop(
         outcome = async { tokio::select! {
             outcome = follow => outcome,
             () = fees => Ok(()),
+            () = freshness => Ok(()),
         } } => {
             mempool_cancel.cancel();
             let _ = mempool_handle.await;
@@ -399,6 +412,49 @@ async fn stop_background_pass(
             %error,
             "ingest worker task did not shut down cleanly"
         );
+    }
+}
+
+/// Publishes the writer's freshness attestation for its readers once per
+/// cadence, so a running writer's attestation never ages past one cadence
+/// plus a database round trip.
+async fn publish_postgres_freshness(
+    publisher: PostgresWriterFreshnessPublisher,
+    readiness: &ComposedReadiness,
+    epochs: watch::Receiver<ChainEpoch>,
+) {
+    let mut cadence = tokio::time::interval(POSTGRES_FRESHNESS_CADENCE);
+    cadence.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    loop {
+        cadence.tick().await;
+        let chain_epoch = *epochs.borrow();
+        let upstream_tip = writer_upstream_tip(readiness, &readiness.runtime_readiness().report());
+        let Some(attestation) = WriterAttestation::observe(
+            readiness,
+            Some(chain_epoch),
+            upstream_tip.as_ref().map_or_default(|upstream_tip| {
+                upstream_heights(upstream_tip.committed_height, upstream_tip.estimated_height)
+            }),
+        ) else {
+            continue;
+        };
+        match publisher
+            .publish(&attestation.freshness(), attestation.age())
+            .await
+        {
+            Ok(true) => {}
+            Ok(false) => tracing::debug!(
+                target: "zinder::ingest",
+                event = "postgres_writer_freshness_not_published",
+                "this writer no longer holds a live lease, so it did not publish its freshness"
+            ),
+            Err(error) => tracing::warn!(
+                target: "zinder::ingest",
+                event = "postgres_writer_freshness_publish_failed",
+                %error,
+                "could not publish the postgres writer's freshness"
+            ),
+        }
     }
 }
 

@@ -12,5 +12,5 @@ pub use stream_cursor::{
     AddressOutputCursorPayload, CHAIN_EVENT_LOCATOR_MAX, ChainEventCursorAnchor,
     ChainEventCursorPayload, ChainEventLocator, ChainEventStreamFamily, MempoolEventCursorPayload,
     SNAPSHOT_PAGE_CURSOR_LEN, STREAM_CURSOR_TOKEN_V1_LEN, SnapshotPageCursorAnchor,
-    SnapshotPageCursorPayload, StreamCursorError, StreamCursorTokenV1,
+    SnapshotPageCursorPayload, StreamCursorError, StreamCursorTokenV1, StreamTokenAuthenticator,
 };

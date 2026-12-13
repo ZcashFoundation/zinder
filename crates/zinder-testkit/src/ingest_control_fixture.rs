@@ -126,6 +126,12 @@ impl IngestControlFixture {
         self.service.set_writer_phase(phase);
     }
 
+    /// Sets the freshness attestation `WriterStatus` carries, or clears it
+    /// with `None`.
+    pub fn set_freshness(&self, freshness: Option<chain::ChainFreshness>) {
+        self.service.set_freshness(freshness);
+    }
+
     /// Stops the fixture and waits for its server task.
     pub async fn shutdown(mut self) -> eyre::Result<()> {
         self.cancel.cancel();
@@ -153,6 +159,7 @@ pub struct IngestControlFixtureService {
     reorg_window_exceeded: Arc<Mutex<Option<ops::ReorgWindowExceededDetail>>>,
     upstream_not_ready: Arc<Mutex<Option<ops::UpstreamNotReadyDetail>>>,
     writer_phase: Arc<Mutex<WriterPhase>>,
+    freshness: Arc<Mutex<Option<chain::ChainFreshness>>>,
 }
 
 impl IngestControlFixtureService {
@@ -170,12 +177,20 @@ impl IngestControlFixtureService {
             reorg_window_exceeded: Arc::new(Mutex::new(None)),
             upstream_not_ready: Arc::new(Mutex::new(None)),
             writer_phase: Arc::new(Mutex::new(WriterPhase::FollowingTip)),
+            freshness: Arc::new(Mutex::new(None)),
         }
     }
 
     /// Sets the phase `WriterStatus` reports.
     pub fn set_writer_phase(&self, phase: WriterPhase) {
         *self.writer_phase.lock() = phase;
+    }
+
+    /// Sets the freshness attestation `WriterStatus` carries, or clears it
+    /// with `None`. The attestation is sent as set, so one whose observation
+    /// time stays put ages like a writer that stopped observing its node.
+    pub fn set_freshness(&self, freshness: Option<chain::ChainFreshness>) {
+        *self.freshness.lock() = freshness;
     }
 
     /// Controls whether both health RPCs succeed with coherent evidence.
@@ -278,6 +293,7 @@ impl IngestControl for IngestControlFixtureService {
             gap_blocks: reorg_window_exceeded.is_none().then_some(0),
             upstream_not_ready: self.upstream_not_ready.lock().clone(),
             reorg_window_exceeded,
+            freshness: self.freshness.lock().clone(),
         }))
     }
 
@@ -384,6 +400,7 @@ fn fixture_chain_view(network: Network) -> chain::ChainView {
         materialized_tip: None,
         upstream_tip: None,
         materialized_views: None,
+        freshness: None,
     }
 }
 

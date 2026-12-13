@@ -12,7 +12,7 @@ use std::pin::Pin;
 use async_trait::async_trait;
 use tokio_stream::{Stream, StreamExt as _};
 use tonic::{Response, Status};
-use zinder_core::{TransactionId, wire::encode_rpc_transaction_id_hex};
+use zinder_core::{ChainFreshness, TransactionId, wire::encode_rpc_transaction_id_hex};
 use zinder_proto::{
     status_for_reason,
     v1::{chain, ingest::MempoolTransactionRequest, ops::ErrorReason},
@@ -69,6 +69,12 @@ pub(super) trait WriterReads {
         &self,
         request: chain::ChainValuePoolsAtTipRequest,
     ) -> Result<chain::ChainValuePoolsAtTipResponse, Status>;
+
+    /// Reads the writer's latest freshness attestation, with its age now.
+    ///
+    /// A read that fails, or a composition without the writer, returns
+    /// [`ChainFreshness::unknown`]. The caller applies its own age bound.
+    async fn writer_freshness(&self) -> ChainFreshness;
 }
 
 #[async_trait]
@@ -140,6 +146,10 @@ where
             .map(Response::into_inner)
             .map_err(typed_ingest_control_status)
     }
+
+    async fn writer_freshness(&self) -> ChainFreshness {
+        self.admitted_native_ingest().writer_freshness()
+    }
 }
 
 #[async_trait]
@@ -173,6 +183,10 @@ where
         _request: chain::ChainValuePoolsAtTipRequest,
     ) -> Result<chain::ChainValuePoolsAtTipResponse, Status> {
         Err(no_writer())
+    }
+
+    async fn writer_freshness(&self) -> ChainFreshness {
+        ChainFreshness::unknown()
     }
 }
 
@@ -222,6 +236,10 @@ where
             .await
             .map(chain_value_pools_at_tip_message)
             .map_err(|error| status_from_query_error(&error))
+    }
+
+    async fn writer_freshness(&self) -> ChainFreshness {
+        self.postgres_live_mempool().writer_freshness().await
     }
 }
 

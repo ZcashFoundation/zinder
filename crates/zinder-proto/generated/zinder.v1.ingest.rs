@@ -69,6 +69,13 @@ pub struct WriterStatusResponse {
     pub reorg_window_exceeded: ::core::option::Option<
         super::ops::ReorgWindowExceededDetail,
     >,
+    /// The writer's freshness attestation: its state, the canonical tip it
+    /// confirmed against its node, the node's heights, and the time of the
+    /// observation by the writer's clock. A reader relays it on its own
+    /// `ChainView` responses and reports `UNKNOWN` once it ages past the
+    /// reader's bound. `age_millis` is unset here.
+    #[prost(message, optional, tag = "10")]
+    pub freshness: ::core::option::Option<super::chain::ChainFreshness>,
 }
 /// Private point lookup for one transaction in the writer's live mempool
 /// index. Transaction ids use canonical RPC byte order.

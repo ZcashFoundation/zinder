@@ -570,6 +570,9 @@ pub enum ErrorReason {
     SnapshotPageCursorInvalid = 44,
     BroadcastTransactionTooLarge = 46,
     SubtreeRootRangeTooLarge = 49,
+    /// A FollowBlocks checkpoint was not issued by this store for this network,
+    /// or is malformed. The follower keeps its state and checks its endpoint.
+    FollowCheckpointInvalid = 63,
     /// FAILED_PRECONDITION family.
     ChainEventCursorExpired = 12,
     MempoolEventCursorExpired = 13,
@@ -580,6 +583,10 @@ pub enum ErrorReason {
     ReorgWindowExceeded = 19,
     ChainEpochConflict = 20,
     ChainEpochNetworkMismatch = 21,
+    /// No trusted point remains to resume a FollowBlocks stream from, such as a
+    /// reorg whose displaced blocks are no longer archived. The follower
+    /// rebuilds its state from a snapshot.
+    ResnapshotRequired = 64,
     /// NOT_FOUND family.
     ArtifactUnavailable = 22,
     ChainEpochMissing = 23,
@@ -714,6 +721,7 @@ impl ErrorReason {
             Self::SnapshotPageCursorInvalid => "SNAPSHOT_PAGE_CURSOR_INVALID",
             Self::BroadcastTransactionTooLarge => "BROADCAST_TRANSACTION_TOO_LARGE",
             Self::SubtreeRootRangeTooLarge => "SUBTREE_ROOT_RANGE_TOO_LARGE",
+            Self::FollowCheckpointInvalid => "FOLLOW_CHECKPOINT_INVALID",
             Self::ChainEventCursorExpired => "CHAIN_EVENT_CURSOR_EXPIRED",
             Self::MempoolEventCursorExpired => "MEMPOOL_EVENT_CURSOR_EXPIRED",
             Self::SnapshotPageCursorExpired => "SNAPSHOT_PAGE_CURSOR_EXPIRED",
@@ -723,6 +731,7 @@ impl ErrorReason {
             Self::ReorgWindowExceeded => "REORG_WINDOW_EXCEEDED",
             Self::ChainEpochConflict => "CHAIN_EPOCH_CONFLICT",
             Self::ChainEpochNetworkMismatch => "CHAIN_EPOCH_NETWORK_MISMATCH",
+            Self::ResnapshotRequired => "RESNAPSHOT_REQUIRED",
             Self::ArtifactUnavailable => "ARTIFACT_UNAVAILABLE",
             Self::ChainEpochMissing => "CHAIN_EPOCH_MISSING",
             Self::BlockNotInBestChain => "BLOCK_NOT_IN_BEST_CHAIN",
@@ -784,6 +793,7 @@ impl ErrorReason {
             "SNAPSHOT_PAGE_CURSOR_INVALID" => Some(Self::SnapshotPageCursorInvalid),
             "BROADCAST_TRANSACTION_TOO_LARGE" => Some(Self::BroadcastTransactionTooLarge),
             "SUBTREE_ROOT_RANGE_TOO_LARGE" => Some(Self::SubtreeRootRangeTooLarge),
+            "FOLLOW_CHECKPOINT_INVALID" => Some(Self::FollowCheckpointInvalid),
             "CHAIN_EVENT_CURSOR_EXPIRED" => Some(Self::ChainEventCursorExpired),
             "MEMPOOL_EVENT_CURSOR_EXPIRED" => Some(Self::MempoolEventCursorExpired),
             "SNAPSHOT_PAGE_CURSOR_EXPIRED" => Some(Self::SnapshotPageCursorExpired),
@@ -793,6 +803,7 @@ impl ErrorReason {
             "REORG_WINDOW_EXCEEDED" => Some(Self::ReorgWindowExceeded),
             "CHAIN_EPOCH_CONFLICT" => Some(Self::ChainEpochConflict),
             "CHAIN_EPOCH_NETWORK_MISMATCH" => Some(Self::ChainEpochNetworkMismatch),
+            "RESNAPSHOT_REQUIRED" => Some(Self::ResnapshotRequired),
             "ARTIFACT_UNAVAILABLE" => Some(Self::ArtifactUnavailable),
             "CHAIN_EPOCH_MISSING" => Some(Self::ChainEpochMissing),
             "BLOCK_NOT_IN_BEST_CHAIN" => Some(Self::BlockNotInBestChain),

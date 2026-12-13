@@ -691,7 +691,7 @@ fn map_chain_event_encode_error(error: ChainEventEncodeError) -> QueryError {
     }
 }
 
-fn build_block_id_message(
+pub(super) fn build_block_id_message(
     height: BlockHeight,
     block_hash: zinder_core::BlockHash,
 ) -> chain::BlockId {

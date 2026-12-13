@@ -1015,6 +1015,13 @@ impl RocksDbCanonicalSecondary {
         event_fence_from_ready(&self.ready_evidence)
     }
 
+    /// Returns the authenticator of opaque tokens this store issues, keyed by
+    /// its cursor key.
+    #[must_use]
+    pub const fn stream_token_authenticator(&self) -> crate::StreamTokenAuthenticator {
+        crate::StreamTokenAuthenticator::new(self.cursor_auth_key)
+    }
+
     /// Scans and authenticates the canonical replay visible to this secondary.
     pub fn scan_canonical_replay(&self) -> Result<CanonicalReplayScan<'_>, CanonicalStoreError> {
         CanonicalReplayScan::new(self.segment_context(), &self.ready_evidence)

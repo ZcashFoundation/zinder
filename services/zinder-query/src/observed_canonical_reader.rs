@@ -240,6 +240,10 @@ impl CanonicalReader for ObservedCanonicalReader {
         self.inner.history_predecessor_digest()
     }
 
+    fn stream_token_authenticator(&self) -> Option<zinder_store::StreamTokenAuthenticator> {
+        self.inner.stream_token_authenticator()
+    }
+
     async fn block_header_at(
         &self,
         height: BlockHeight,

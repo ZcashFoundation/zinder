@@ -266,6 +266,10 @@ impl CanonicalReader for ServedCanonicalReader {
         delegate_served_reader!(self, oldest_retained_event_sequence())
     }
 
+    fn stream_token_authenticator(&self) -> Option<zinder_store::StreamTokenAuthenticator> {
+        delegate_served_reader!(self, stream_token_authenticator())
+    }
+
     async fn block_header_at(
         &self,
         height: BlockHeight,

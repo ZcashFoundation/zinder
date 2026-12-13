@@ -288,6 +288,7 @@ pub struct RocksDbLockedCanonicalReader {
     history_predecessor_digest: [u8; 32],
     sealed_segment_ends: Arc<[BlockId]>,
     oldest_retained_event_sequence: u64,
+    stream_token_authenticator: zinder_store::StreamTokenAuthenticator,
 }
 
 impl RocksDbLockedCanonicalReader {
@@ -313,6 +314,7 @@ impl RocksDbLockedCanonicalReader {
             oldest_retained_event_sequence: guard
                 .canonical_event_retention_floor()
                 .map_err(canonical_read_error)?,
+            stream_token_authenticator: guard.stream_token_authenticator(),
             secondary,
         })
     }
@@ -1109,6 +1111,10 @@ impl_rocksdb_canonical_reader_ops!(RocksDbLockedCanonicalReader, {
     fn oldest_retained_event_sequence(&self) -> u64 {
         self.oldest_retained_event_sequence
     }
+
+    fn stream_token_authenticator(&self) -> Option<zinder_store::StreamTokenAuthenticator> {
+        Some(self.stream_token_authenticator.clone())
+    }
 });
 
 impl_rocksdb_canonical_reader_ops!(RocksDbCanonicalReader, {
@@ -1150,6 +1156,10 @@ impl_rocksdb_canonical_reader_ops!(RocksDbCanonicalReader, {
 
     fn oldest_retained_event_sequence(&self) -> u64 {
         self.generation.oldest_retained_event_sequence
+    }
+
+    fn stream_token_authenticator(&self) -> Option<zinder_store::StreamTokenAuthenticator> {
+        Some(self.secondary.stream_token_authenticator())
     }
 });
 

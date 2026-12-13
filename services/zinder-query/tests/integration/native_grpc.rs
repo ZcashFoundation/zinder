@@ -59,7 +59,9 @@ use zinder_testkit::{
 /// exposing the implementation timeout as public API.
 const TEST_ADVANCE_PAST_INGEST_CONTROL_REQUEST_BOUND: Duration = Duration::from_mins(1);
 
-use crate::common::{native_serving_query_from, native_serving_query_over};
+use crate::common::{
+    native_serving_query_from, native_serving_query_over, with_unattested_freshness,
+};
 
 #[tokio::test]
 async fn ingest_control_admission_accepts_exact_runtime_identity_and_capabilities()
@@ -2797,12 +2799,14 @@ impl IngestControl for StaticIngestControl {
                 materialized_tip: None,
                 upstream_tip: None,
                 materialized_views: None,
+                freshness: None,
             }),
             network_name: "zcash-regtest".to_owned(),
             phase: WriterPhase::FollowingTip.into(),
             gap_blocks: Some(0),
             upstream_not_ready: None,
             reorg_window_exceeded: None,
+            freshness: None,
         }))
     }
 
@@ -2831,6 +2835,7 @@ impl IngestControl for StaticIngestControl {
                 materialized_tip: None,
                 upstream_tip: None,
                 materialized_views: None,
+                freshness: None,
             }),
             events_resume_cursor: Vec::new(),
             snapshot_age_millis: 0,
@@ -2889,13 +2894,14 @@ fn chain_value_pools_response() -> chain::ChainValuePoolsAtTipResponse {
     let chain_epoch = test_chain_epoch();
     chain::ChainValuePoolsAtTipResponse {
         source_tip: chain_epoch.visible_tip.clone(),
-        chain_view: Some(chain::ChainView {
+        chain_view: Some(with_unattested_freshness(chain::ChainView {
             coverage: None,
             chain_epoch: Some(chain_epoch),
             materialized_tip: None,
             upstream_tip: None,
             materialized_views: None,
-        }),
+            freshness: None,
+        })),
         pools: [("transparent", 7_000), ("sapling", 11_000), ("lockbox", 0)]
             .into_iter()
             .map(|(id, chain_value_zat)| chain::ChainValuePool {
@@ -2919,6 +2925,7 @@ fn in_mempool_status_response(
             materialized_tip: None,
             upstream_tip: None,
             materialized_views: None,
+            freshness: None,
         }),
         location: Some(chain::TransactionLocation {
             location: Some(chain::transaction_location::Location::InMempool(
@@ -3321,6 +3328,10 @@ fn assert_balance_batch(
     assert!(
         chain_view.is_some_and(|chain_view| chain_view.coverage.is_some()),
         "the balance states its coverage"
+    );
+    assert_eq!(
+        chain_view.and_then(|chain_view| chain_view.freshness.clone()),
+        with_unattested_freshness(zinder_store::chain_view_message(epoch)).freshness
     );
 }
 

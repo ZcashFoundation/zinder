@@ -63,9 +63,9 @@ than the wire disposition:
 | `RefreshMempoolSnapshot` | Discard the expired cursor and any partial snapshot. Start a new mempool snapshot and subscribe from its events resume cursor. |
 | `OperatorActionRequired` | Alert an operator. Do not retry until the deployment changes. |
 | `ClientError` | Fix the request. |
-| `RewindLocalState` | Save the checkpoint returned by `CompactBlockSyncRewindRequired` with rolled-back wallet state. If it is absent, establish a trusted starting state before reopening. For `CompactBlockSyncRangeInvalid`, restore the checkpoint from the start of the offending call (or the state before the range), then surface its cause. |
+| `Resnapshot` | Discard the state built from the follow stream, rebuild it from a fresh snapshot, and follow again from the snapshot's height. `IndexerError::ResnapshotRequired` reports it. |
 
-Compact-block sync reports visibility and settlement lag with `CompactBlockSyncTargetNotVisible` and `CompactBlockSyncSettlementPending`. Retry with backoff and preserve the saved checkpoint. `CompactBlockSyncBasisChanged` means the refreshed reader does not have the previously settled block. Preserve saved state and alert an operator. If the resumable sync runs out of epoch refreshes, resume with the saved checkpoint when the returned retry policy allows it. The SDK verifies that checkpoint on reopen.
+A `FollowBlocks` stream resolves forks on the server, so a reorg arrives as a `Rewind` step rather than an error. A stream that drops or fails with `RetryWithBackoff` resumes from the last checkpoint the caller saved. `RESNAPSHOT_REQUIRED` is the one error that discards followed state.
 
 ```rust
 use zinder_client::{IndexerError, RetryPolicy};
@@ -86,7 +86,7 @@ match error.retry_policy() {
     RetryPolicy::RestartFromEarliestRetained => resubscribe_from_earliest(),
     RetryPolicy::RefreshMempoolSnapshot => restart_mempool_snapshot(),
     RetryPolicy::ClientError => fix_request(),
-    RetryPolicy::RewindLocalState => rewind_wallet(error),
+    RetryPolicy::Resnapshot => rebuild_from_snapshot(),
     _ => alert_operator(),
 }
 ```
@@ -118,6 +118,7 @@ disposition and the Rust client's policy.
 | `ADDRESS_OUTPUT_CURSOR_INVALID` | The same, for address-output streams. |
 | `TRANSPARENT_HISTORY_CURSOR_INVALID` | The same, for transparent-history streams. |
 | `SNAPSHOT_PAGE_CURSOR_INVALID` | The same, for `MempoolSnapshot` page cursors. |
+| `FOLLOW_CHECKPOINT_INVALID` | A `FollowBlocks` checkpoint does not parse, has an unsupported version, was issued by another store or for another network, or names the other stream family. Nothing was applied. Start from a height or a checkpoint this store issued. `BadRequest` field: `checkpoint`. |
 | `INVALID_ADDRESS` | The address is empty, malformed, or for another network, or a `TransparentAddressChainEvents` request has no addresses or more than 256. |
 | `UNSUPPORTED_SHIELDED_PROTOCOL` | The wallet protocol does not support the requested shielded protocol. |
 | `BROADCAST_TRANSACTION_TOO_LARGE` | The raw transaction is larger than 2,000,000 bytes. |
@@ -134,6 +135,7 @@ with a `type` and `subject`.
 | Reason | Meaning |
 | --- | --- |
 | `CHAIN_EVENT_CURSOR_EXPIRED` | The cursor is older than retained chain events. Client policy: `RestartFromEarliestRetained`. |
+| `RESNAPSHOT_REQUIRED` | A `FollowBlocks` stream has no trusted point that reaches the caller's last block, for example after a reorg deeper than the displaced-block archive, or a settled block that left the chain. The stream fails with it at open or sends it as its last item, and no step was applied for it. Discard the followed state, rebuild it from a fresh snapshot, and follow again from the snapshot's height. Violation type `RESNAPSHOT_REQUIRED`, subject `checkpoint`. Client policy: `Resnapshot`. |
 | `MEMPOOL_EVENT_CURSOR_EXPIRED` | The event cursor is older than retained mempool events. The client reports `RefreshMempoolSnapshot`. |
 | `SNAPSHOT_PAGE_CURSOR_EXPIRED` | The snapshot page cursor is ahead of the writer’s applied events, or its pinned multi-page snapshot is no longer retained after the writer’s applied events moved on. Over PostgreSQL storage, it also means an entry was removed or replaced, or the writer started a new view, during the walk. The client reports `RefreshMempoolSnapshot`. |
 | `CHAIN_EPOCH_PIN_UNAVAILABLE` | The pinned epoch is no longer retained, or, for an `at_visible_tip` pin, no current or retained epoch of this reader has that visible tip height and hash. `ExplorerQuery` methods whose pin the wallet reader resolves return it for the same pins. `BlockTransactions` and the block-production methods return `EXPLORER_PRECONDITION_UNSATISFIED` instead ([Explorer epoch pins](../architecture/explorer-plane.md#epoch-pins)). A `TransparentAddressUnspentOutputs` or `FullBlocksInRange` stream can also end with it after sending items, when its serving pair is released or replaced; discard the partial result and read again at a newer epoch. A `CompactNullifiersInRange` stream ends with it after sending items when its epoch leaves retention; it sent only blocks of its header epoch, so resume it from the header's settled tip. A `CompactBlocksInRange` stream ends with it after sending items only when blocks above its header's settled tip changed, and its metadata then repeats that settled tip as `settled_tip_height` and `settled_tip_hash`. For either range, the settled tip is a settlement cutoff, not the last block sent: keep the sent blocks at or below it, discard the sent blocks above it, and read every requested height you did not keep at a newer epoch, as [Resume a range on one branch](../architecture/wallet-data-plane.md#resume-a-range-on-one-branch) describes. `zinder-client` reports a range that ends this way as `IndexerError::CompactRangeEpochUnavailable`. `MempoolSnapshot` and a mempool `Transaction` lookup return it while the writer's mempool has not yet caught up with a new tip ([Mempool](../architecture/wallet-data-plane.md#mempool)). Client policy: `RefreshChainEpoch`. |
