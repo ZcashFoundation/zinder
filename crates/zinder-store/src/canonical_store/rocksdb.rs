@@ -517,7 +517,7 @@ impl RocksDbCanonicalStore {
             admission.mark(AdmissionPhase::Control);
             admission.record(StoreRole::CanonicalPrimary, self.sealed_segments.len());
         }
-        self.deferred_payload_scan.start(&self.segment_cache);
+        self.deferred_payload_scan.start();
     }
 
     /// Waits for the background scan [`Self::accept_admission`] started to
@@ -1427,13 +1427,8 @@ fn cleanup_primary_segments_and_build_cache(
                 operation: "segment admission database identity read",
                 source,
             })?;
-    let (_, deferred) = verify_primary_segments_into_cache(
-        store_path,
-        &database_identity,
-        &entries,
-        &cache,
-        unvouched,
-    )?;
+    let (_, deferred) =
+        verify_primary_segments_into_cache(&database_identity, &entries, &cache, unvouched)?;
     let _ = sync_segments_manifest_from_db(db, network)?;
     Ok((entries, cache, deferred))
 }

@@ -627,6 +627,11 @@ impl SettledSegmentReaderCache {
         })
     }
 
+    /// Keep scans and record writes on the admitted directory if the store path changes.
+    pub(super) const fn root_dir(&self) -> &VerifiedDir {
+        &self.root_dir
+    }
+
     /// The single-block read phase histograms this cache's reads record.
     pub(crate) const fn unary_read_phases(&self) -> &UnaryReadPhaseMetrics {
         &self.unary_read_phases

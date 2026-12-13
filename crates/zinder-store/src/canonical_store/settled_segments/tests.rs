@@ -3194,7 +3194,7 @@ fn portable_cold_admission_discards_verified_payload_but_keeps_indexes_when_cons
     for budget in [NonZeroU64::new(1), None] {
         let cache = SettledSegmentReaderCache::with_corpus_budget(dir.path(), entries, budget)?;
         let admission = zinder_testkit::LogCapture::install_for_target("zinder::store");
-        super::snapshot::verify_pinned_segments_into_cache(dir.path(), entries, false, &cache)?;
+        super::snapshot::verify_pinned_segments_into_cache(entries, false, &cache)?;
         let readers = cache.get_or_open(&entry)?;
         let supplement = readers.supplement.ok_or("missing cached supplement")?;
         let raw = readers.raw_block.ok_or("missing cached raw blocks")?;
@@ -3280,7 +3280,7 @@ fn assert_corrupt_cold_payloads_are_rejected(
         fs::write(path, &bytes)?;
         let cache =
             SettledSegmentReaderCache::with_corpus_budget(root, entries, NonZeroU64::new(1))?;
-        let err = super::snapshot::verify_pinned_segments_into_cache(root, entries, false, &cache)
+        let err = super::snapshot::verify_pinned_segments_into_cache(entries, false, &cache)
             .err()
             .ok_or("cold verification accepted a corrupt payload")?;
         assert!(
@@ -4255,7 +4255,6 @@ fn admit_primary_segments(
 ) -> Result<super::verification_record::PrimarySegmentAdmission, SettledSegmentsError> {
     let cache = SettledSegmentReaderCache::with_admitted_corpus(root, entries)?;
     super::verification_record::verify_primary_segments_into_cache(
-        root,
         RECORD_TEST_DATABASE,
         entries,
         &cache,
@@ -4268,9 +4267,8 @@ fn admit_primary_segments(
 /// kernel-verified strides the record does not vouch for.
 #[cfg(target_os = "linux")]
 fn admit_deferring(
-    root: &Path,
     entries: &[SettledSegmentIndexEntry],
-    cache: &SettledSegmentReaderCache,
+    cache: &Arc<SettledSegmentReaderCache>,
 ) -> Result<
     (
         super::verification_record::PrimarySegmentAdmission,
@@ -4279,7 +4277,6 @@ fn admit_deferring(
     SettledSegmentsError,
 > {
     super::verification_record::verify_primary_segments_into_cache(
-        root,
         RECORD_TEST_DATABASE,
         entries,
         cache,
@@ -4344,7 +4341,6 @@ fn a_reopen_skips_the_payload_stream_of_strides_unchanged_since_a_recorded_verif
     // A record written for another database vouches for nothing.
     let cache = SettledSegmentReaderCache::with_admitted_corpus(root.path(), &entries)?;
     let (other, _) = super::verification_record::verify_primary_segments_into_cache(
-        root.path(),
         b"another-database",
         &entries,
         &cache,
@@ -4410,7 +4406,6 @@ fn damage_that_keeps_the_file_stamp_fails_its_reads_and_the_rolling_reverificati
     // it admits the store, but a read of the damaged block fails.
     let cache = SettledSegmentReaderCache::with_admitted_corpus(root.path(), &entries)?;
     let (third, _) = super::verification_record::verify_primary_segments_into_cache(
-        root.path(),
         RECORD_TEST_DATABASE,
         &entries,
         &cache,
@@ -4517,14 +4512,11 @@ fn admit_primary_segments_with_record_io(
 ) -> Result<super::verification_record::PrimarySegmentAdmission, SettledSegmentsError> {
     let cache = SettledSegmentReaderCache::with_admitted_corpus(root, entries)?;
     super::verification_record::verify_primary_segments_with_record_io(
-        root,
         RECORD_TEST_DATABASE,
         entries,
         &cache,
-        (
-            super::verification_record::UnvouchedPayloads::Stream,
-            record_io,
-        ),
+        super::verification_record::UnvouchedPayloads::Stream,
+        record_io,
     )
     .map(|(admission, _)| admission)
 }
@@ -4770,13 +4762,13 @@ fn the_writer_defers_a_sealed_stride_only_with_native_verity() -> TestResult {
         protected &= crate::segment_verity::measure(&fs::File::open(path)?)?.is_some();
     }
     let cache = SettledSegmentReaderCache::with_admitted_corpus(root.path(), &entries)?;
-    let (admission, scan) = admit_deferring(root.path(), &entries, &cache)?;
+    let (admission, scan) = admit_deferring(&entries, &cache)?;
     assert_eq!(admission.deferred, usize::from(protected));
     assert_eq!(admission.streamed, usize::from(!protected));
     assert_eq!(scan.is_some(), protected);
     if let Some(scan) = scan {
         assert_eq!(recorded_stride_count(root.path())?, 0);
-        scan.spawn(cache)?.finish();
+        scan.spawn()?.finish();
     }
     assert_eq!(recorded_stride_count(root.path())?, 1);
     Ok(())
@@ -4802,7 +4794,7 @@ fn a_writer_streams_the_whole_stride_if_any_file_lacks_kernel_verification() -> 
         )?;
         strip_verity_by_replace(&path, false)?;
         let cache = SettledSegmentReaderCache::with_admitted_corpus(root.path(), &entries)?;
-        let (admission, _scan) = admit_deferring(root.path(), &entries, &cache)?;
+        let (admission, _scan) = admit_deferring(&entries, &cache)?;
         assert_eq!((admission.streamed, admission.deferred), (1, 1), "{kind:?}");
         let record = recorded_verification(root.path())?;
         assert_eq!(
@@ -4827,16 +4819,14 @@ fn a_first_admission_defers_kernel_verified_payloads_to_a_recording_background_s
 
     let capture = zinder_testkit::LogCapture::install_for_target("zinder::store");
     let cache = SettledSegmentReaderCache::with_admitted_corpus(root.path(), &entries)?;
-    let (first, scan) = admit_deferring(root.path(), &entries, &cache)?;
+    let (first, scan) = admit_deferring(&entries, &cache)?;
     assert_eq!(
         (first.strides, first.streamed, first.rolling, first.deferred),
         (3, 0, 0, 3)
     );
     assert_eq!(recorded_stride_count(root.path())?, 0);
 
-    scan.ok_or("admission deferred no scan")?
-        .spawn(Arc::clone(&cache))?
-        .finish();
+    scan.ok_or("admission deferred no scan")?.spawn()?.finish();
     assert_eq!(recorded_stride_count(root.path())?, 3);
     assert!(!scan_failure_marked(root.path()));
     assert!(capture.any(|event| {
@@ -4850,6 +4840,31 @@ fn a_first_admission_defers_kernel_verified_payloads_to_a_recording_background_s
         (second.streamed, second.rolling, second.deferred),
         (1, 1, 0)
     );
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_deferred_scan_stays_with_the_admitted_store_after_a_rename() -> TestResult {
+    let parent = TempDir::new()?;
+    let current = parent.path().join("current");
+    let previous = parent.path().join("previous");
+    fs::create_dir(&current)?;
+    let entries = seal_multi_test_strides(&current, 1, 4, all_modules())?;
+    let _verity = simulate_kernel_verity(&current, &entries)?;
+    let cache = SettledSegmentReaderCache::with_admitted_corpus(&current, &entries)?;
+    let (_, scan) = admit_deferring(&entries, &cache)?;
+
+    fs::rename(&current, &previous)?;
+    fs::create_dir(&current)?;
+    let replacement = seal_multi_test_strides(&current, 2, 4, all_modules())?;
+    admit_primary_segments(&current, &replacement)?;
+    let original_record = fs::read(record_path(&current))?;
+    scan.ok_or("admission deferred no scan")?.spawn()?.finish();
+
+    assert_eq!(recorded_stride_count(&current)?, 2);
+    assert_eq!(fs::read(record_path(&current))?, original_record);
+    assert_eq!(recorded_stride_count(&previous)?, 1);
     Ok(())
 }
 
@@ -4908,7 +4923,7 @@ fn a_failed_background_scan_is_recorded_and_refuses_the_next_admission() -> Test
 
     let capture = zinder_testkit::LogCapture::install_for_target("zinder::store");
     let cache = SettledSegmentReaderCache::with_admitted_corpus(root.path(), entries)?;
-    let (first, scan) = admit_deferring(root.path(), entries, &cache)?;
+    let (first, scan) = admit_deferring(entries, &cache)?;
     assert_eq!((first.streamed, first.deferred), (0, 3));
     let damaged_height = BlockHeight::new(victim.start_height.value() + 1);
     assert!(matches!(
@@ -4919,9 +4934,7 @@ fn a_failed_background_scan_is_recorded_and_refuses_the_next_admission() -> Test
         Err(SettledShieldedSegmentError::PayloadIntegrity(_))
     ));
 
-    scan.ok_or("admission deferred no scan")?
-        .spawn(Arc::clone(&cache))?
-        .finish();
+    scan.ok_or("admission deferred no scan")?.spawn()?.finish();
     let victim_start = victim.start_height.value().to_string();
     assert!(capture.any(|event| {
         event.field("event") == Some("settled_segment_payload_verification_failed")
@@ -4934,7 +4947,7 @@ fn a_failed_background_scan_is_recorded_and_refuses_the_next_admission() -> Test
     // deferring it again, and refuses the store.
     let cache = SettledSegmentReaderCache::with_admitted_corpus(root.path(), entries)?;
     assert!(
-        admit_deferring(root.path(), entries, &cache).is_err(),
+        admit_deferring(entries, &cache).is_err(),
         "the next admission accepted a stride the background scan failed"
     );
     assert!(scan_failure_marked(root.path()));
@@ -4944,9 +4957,8 @@ fn a_failed_background_scan_is_recorded_and_refuses_the_next_admission() -> Test
 /// Admits `entries` as the canonical writer does, through `record_io`.
 #[cfg(target_os = "linux")]
 fn admit_deferring_with_record_io(
-    root: &Path,
     entries: &[SettledSegmentIndexEntry],
-    cache: &SettledSegmentReaderCache,
+    cache: &Arc<SettledSegmentReaderCache>,
     record_io: super::verification_record::RecordIo,
 ) -> Result<
     (
@@ -4956,14 +4968,11 @@ fn admit_deferring_with_record_io(
     SettledSegmentsError,
 > {
     super::verification_record::verify_primary_segments_with_record_io(
-        root,
         RECORD_TEST_DATABASE,
         entries,
         cache,
-        (
-            super::verification_record::UnvouchedPayloads::DeferKernelVerified,
-            record_io,
-        ),
+        super::verification_record::UnvouchedPayloads::DeferKernelVerified,
+        record_io,
     )
 }
 
@@ -4985,17 +4994,15 @@ fn a_failed_background_scan_refuses_the_next_admission_without_a_record_write() 
     };
 
     let cache = SettledSegmentReaderCache::with_admitted_corpus(root.path(), entries)?;
-    let (first, scan) = admit_deferring_with_record_io(root.path(), entries, &cache, full_disk)?;
+    let (first, scan) = admit_deferring_with_record_io(entries, &cache, full_disk)?;
     assert_eq!(first.deferred, 3);
-    scan.ok_or("admission deferred no scan")?
-        .spawn(Arc::clone(&cache))?
-        .finish();
+    scan.ok_or("admission deferred no scan")?.spawn()?.finish();
     assert!(!record_path(root.path()).exists());
     assert!(scan_failure_marked(root.path()));
 
     let cache = SettledSegmentReaderCache::with_admitted_corpus(root.path(), entries)?;
     assert!(
-        admit_deferring(root.path(), entries, &cache).is_err(),
+        admit_deferring(entries, &cache).is_err(),
         "the next admission deferred a stride the background scan failed"
     );
     Ok(())
@@ -5026,10 +5033,8 @@ fn the_background_scan_retries_its_failure_marker() -> TestResult {
 
     let capture = zinder_testkit::LogCapture::install_for_target("zinder::store");
     let cache = SettledSegmentReaderCache::with_admitted_corpus(root.path(), entries)?;
-    let (_, scan) = admit_deferring_with_record_io(root.path(), entries, &cache, transient)?;
-    scan.ok_or("admission deferred no scan")?
-        .spawn(Arc::clone(&cache))?
-        .finish();
+    let (_, scan) = admit_deferring_with_record_io(entries, &cache, transient)?;
+    scan.ok_or("admission deferred no scan")?.spawn()?.finish();
     assert_eq!(ATTEMPTS.load(Ordering::SeqCst), 2);
     assert!(scan_failure_marked(root.path()));
     assert_eq!(
@@ -5059,7 +5064,7 @@ fn a_successful_admission_clears_the_failure_marker() -> TestResult {
     )?;
 
     let cache = SettledSegmentReaderCache::with_admitted_corpus(root.path(), &entries)?;
-    let (admission, scan) = admit_deferring(root.path(), &entries, &cache)?;
+    let (admission, scan) = admit_deferring(&entries, &cache)?;
     assert_eq!((admission.streamed, admission.deferred), (3, 0));
     assert!(scan.is_none());
     assert!(!scan_failure_marked(root.path()));
@@ -5118,7 +5123,7 @@ fn the_record_keeps_the_v0_40_layout() -> TestResult {
 
     let _verity = simulate_kernel_verity(root.path(), &entries)?;
     let cache = SettledSegmentReaderCache::with_admitted_corpus(root.path(), &entries)?;
-    let (second, scan) = admit_deferring(root.path(), &entries, &cache)?;
+    let (second, scan) = admit_deferring(&entries, &cache)?;
     assert_eq!(
         (second.streamed, second.rolling, second.deferred),
         (1, 1, 0)
@@ -5137,11 +5142,11 @@ fn dropping_the_background_scan_stops_it() -> TestResult {
 
     let capture = zinder_testkit::LogCapture::install_for_target("zinder::store");
     let cache = SettledSegmentReaderCache::with_admitted_corpus(root.path(), &entries)?;
-    let (_, scan) = admit_deferring(root.path(), &entries, &cache)?;
+    let (_, scan) = admit_deferring(&entries, &cache)?;
     let mut scan = scan.ok_or("admission deferred no scan")?;
     let (started, in_progress) = std::sync::mpsc::channel();
     scan.pause_on_first_stride = Some(started);
-    let handle = scan.spawn(cache)?;
+    let handle = scan.spawn()?;
     in_progress.recv_timeout(Duration::from_secs(5))?;
     drop(handle);
 

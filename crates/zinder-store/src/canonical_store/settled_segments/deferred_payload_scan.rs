@@ -5,7 +5,6 @@
 //! from overwriting a newer writer's record.
 
 use std::{
-    path::PathBuf,
     sync::Arc,
     thread::JoinHandle,
     time::{Duration, Instant},
@@ -15,7 +14,7 @@ use parking_lot::{Condvar, Mutex};
 use zinder_core::BlockHash;
 
 use super::{
-    SettledSegmentsError, VerifiedDir,
+    SettledSegmentsError,
     cache::SettledSegmentReaderCache,
     layout::SettledSegmentIndexEntry,
     snapshot::DeferredStrideVerifier,
@@ -78,19 +77,18 @@ impl DeferredPayloadVerification {
         scan.map_or(Self::Idle, |scan| Self::Pending(Box::new(scan)))
     }
 
-    /// Starts a pending scan, admitting each stride it verifies into
-    /// `cache`.
+    /// Starts a pending scan, admitting each verified stride to the writer's cache.
     ///
     /// A scan that cannot start leaves its strides unvouched. Their reads
     /// keep checking each payload digest and the next start defers them
     /// again, so the store keeps serving.
-    pub(crate) fn start(&mut self, cache: &Arc<SettledSegmentReaderCache>) {
+    pub(crate) fn start(&mut self) {
         *self = match std::mem::take(self) {
             Self::Idle => Self::Idle,
             Self::Running(handle) => Self::Running(handle),
             Self::Pending(scan) => {
                 let strides = scan.strides.len();
-                match (*scan).spawn(Arc::clone(cache)) {
+                match (*scan).spawn() {
                     Ok(handle) => Self::Running(Box::new(handle)),
                     Err(error) => {
                         tracing::error!(
@@ -126,7 +124,7 @@ impl DeferredPayloadVerification {
 /// The strides one admission deferred and the record it wrote.
 #[derive(Debug)]
 pub(crate) struct DeferredPayloadScan {
-    store_root: PathBuf,
+    cache: Arc<SettledSegmentReaderCache>,
     record: SegmentVerificationRecord,
     strides: Vec<DeferredStride>,
     record_io: RecordIo,
@@ -136,13 +134,13 @@ pub(crate) struct DeferredPayloadScan {
 
 impl DeferredPayloadScan {
     pub(super) const fn new(
-        store_root: PathBuf,
+        cache: Arc<SettledSegmentReaderCache>,
         record: SegmentVerificationRecord,
         strides: Vec<DeferredStride>,
         record_io: RecordIo,
     ) -> Self {
         Self {
-            store_root,
+            cache,
             record,
             strides,
             record_io,
@@ -151,19 +149,15 @@ impl DeferredPayloadScan {
         }
     }
 
-    /// Starts the scan on its own thread, admitting each stride it verifies
-    /// into `cache`. Dropping the returned handle stops it.
-    pub(crate) fn spawn(
-        self,
-        cache: Arc<SettledSegmentReaderCache>,
-    ) -> Result<DeferredPayloadScanHandle, SettledSegmentsError> {
+    /// Starts the scan on its own thread. Dropping the returned handle stops it.
+    pub(crate) fn spawn(self) -> Result<DeferredPayloadScanHandle, SettledSegmentsError> {
         let stop = Arc::new(StopSignal::default());
         let thread_stop = Arc::clone(&stop);
         let dispatch = tracing::dispatcher::get_default(Clone::clone);
         let thread = std::thread::Builder::new()
             .name("zinder-vouch".to_owned())
             .spawn(move || {
-                tracing::dispatcher::with_default(&dispatch, || self.run(&cache, &thread_stop));
+                tracing::dispatcher::with_default(&dispatch, || self.run(&thread_stop));
             })?;
         Ok(DeferredPayloadScanHandle {
             stop,
@@ -171,7 +165,7 @@ impl DeferredPayloadScan {
         })
     }
 
-    fn run(mut self, cache: &SettledSegmentReaderCache, stop: &StopSignal) {
+    fn run(mut self, stop: &StopSignal) {
         let started = Instant::now();
         let _gauge = DeferredStrideGauge::start(self.strides.len());
         tracing::info!(
@@ -181,14 +175,10 @@ impl DeferredPayloadScan {
             "streaming the payloads of settled segments admitted before their first full verification"
         );
         let mut tally = ScanTally::default();
-        match VerifiedDir::open_existing(&self.store_root, &[]).and_then(|root_dir| {
-            DeferredStrideVerifier::open(&self.store_root, &self.strides, cache)
-                .map(|verifier| (root_dir, verifier))
-        }) {
-            Ok((root_dir, verifier)) => {
-                self.scan(&verifier, &root_dir, stop, &mut tally);
-                self.write_record(&root_dir);
-                self.record_failure(&root_dir, &mut tally, true);
+        match self.scan(stop, &mut tally) {
+            Ok(()) => {
+                self.write_record();
+                self.record_failure(&mut tally, true);
             }
             Err(error) => {
                 // Without its directories no stride can be verified; the next
@@ -214,17 +204,16 @@ impl DeferredPayloadScan {
 
     fn scan(
         &mut self,
-        verifier: &DeferredStrideVerifier<'_>,
-        root_dir: &VerifiedDir,
         stop: &StopSignal,
         tally: &mut ScanTally,
-    ) {
+    ) -> Result<(), SettledSegmentsError> {
+        let verifier = DeferredStrideVerifier::open(&self.strides, &self.cache)?;
         let pacer = ScanPacer::new(stop);
         let pace = |bytes| pacer.consumed(bytes);
         let mut last_write = Instant::now();
         for stride in &self.strides {
             if stop.raised() {
-                return;
+                break;
             }
             #[cfg(all(test, target_os = "linux"))]
             if let Some(started) = self.pause_on_first_stride.take() {
@@ -252,21 +241,22 @@ impl DeferredPayloadScan {
                 }
             }
             metrics::gauge!(DEFERRED_STRIDES_METRIC).decrement(1.0);
-            self.record_failure(root_dir, tally, false);
+            self.record_failure(tally, false);
             if last_write.elapsed() >= RECORD_WRITE_INTERVAL {
-                self.write_record(root_dir);
+                self.write_record();
                 last_write = Instant::now();
             }
         }
+        Ok(())
     }
 
     /// Creates the failed scan marker once a stride failed, retrying after
     /// each later stride until it succeeds. `last` marks the final attempt.
-    fn record_failure(&self, root_dir: &VerifiedDir, tally: &mut ScanTally, last: bool) {
+    fn record_failure(&self, tally: &mut ScanTally, last: bool) {
         if tally.failed == 0 || tally.failure_recorded {
             return;
         }
-        match (self.record_io.mark_scan_failed)(root_dir) {
+        match (self.record_io.mark_scan_failed)(self.cache.root_dir()) {
             Ok(()) => tally.failure_recorded = true,
             Err(error) if last => tracing::error!(
                 target: "zinder::store",
@@ -287,8 +277,8 @@ impl DeferredPayloadScan {
         }
     }
 
-    fn write_record(&self, root_dir: &VerifiedDir) {
-        if let Err(error) = (self.record_io.write)(&self.record, root_dir) {
+    fn write_record(&self) {
+        if let Err(error) = (self.record_io.write)(&self.record, self.cache.root_dir()) {
             tracing::warn!(
                 target: "zinder::store",
                 event = "segment_verification_record_not_written",

@@ -125,7 +125,7 @@ pub(crate) fn verify_pinned_segments(
     require_fs_verity: bool,
 ) -> Result<(), SettledSegmentsError> {
     verify_pinned_segments_internal(
-        store_root,
+        &VerifiedDir::open_existing(store_root, &[])?,
         entries,
         require_fs_verity,
         None,
@@ -137,16 +137,14 @@ pub(crate) fn verify_pinned_segments(
 /// Opens, authenticates, and populates `cache` with every verified reader opened
 /// for `entries` so subsequent cold replay avoids reopening segment files.
 pub(crate) fn verify_pinned_segments_into_cache(
-    store_root: &Path,
     entries: &[SettledSegmentIndexEntry],
     require_fs_verity: bool,
     cache: &SettledSegmentReaderCache,
 ) -> Result<(), SettledSegmentsError> {
-    verify_pinned_segments_internal(
-        store_root,
+    verify_pinned_segments_into_cache_with_plan(
         entries,
         require_fs_verity,
-        Some(cache),
+        cache,
         &SegmentScanPlan::scan_all(),
     )
     .map(drop)
@@ -160,30 +158,33 @@ pub(crate) fn verify_pinned_segments_into_cache(
 /// authentication, block hashes, boundary blocks, and stride and module
 /// linkage. A stride whose payloads it defers still gets the raw-block
 /// cross-check against its supplement.
-pub(crate) fn verify_pinned_segments_into_cache_with_plan(
-    store_root: &Path,
+pub(super) fn verify_pinned_segments_into_cache_with_plan(
     entries: &[SettledSegmentIndexEntry],
     require_fs_verity: bool,
     cache: &SettledSegmentReaderCache,
     plan: &SegmentScanPlan,
 ) -> Result<Vec<StrideVerification>, SettledSegmentsError> {
-    verify_pinned_segments_internal(store_root, entries, require_fs_verity, Some(cache), plan)
+    verify_pinned_segments_internal(
+        cache.root_dir(),
+        entries,
+        require_fs_verity,
+        Some(cache),
+        plan,
+    )
 }
 
 fn verify_pinned_segments_internal(
-    store_root: &Path,
+    root_dir: &VerifiedDir,
     entries: &[SettledSegmentIndexEntry],
     require_fs_verity: bool,
     cache: Option<&SettledSegmentReaderCache>,
     plan: &SegmentScanPlan,
 ) -> Result<Vec<StrideVerification>, SettledSegmentsError> {
     validate_contiguous_index_entries(entries)?;
-    let root_dir = VerifiedDir::open_existing(store_root, &[])?;
     if entries.is_empty() {
         return Ok(Vec::new());
     }
-    let segments_dir = root_dir.open_child_dir_existing(SEGMENTS_DIR_NAME)?;
-    let dirs = open_verification_dirs(&segments_dir, entries)?;
+    let dirs = open_verification_dirs(root_dir, entries.iter())?;
     let worker_count = std::thread::available_parallelism()
         .map_or(1, std::num::NonZeroUsize::get)
         .min(entries.len())
@@ -233,17 +234,12 @@ pub(super) struct DeferredStrideVerifier<'a> {
 }
 
 impl<'a> DeferredStrideVerifier<'a> {
-    /// Opens the segment directories of `store_root` that `strides` use.
     pub(super) fn open(
-        store_root: &Path,
         strides: &[DeferredStride],
         cache: &'a SettledSegmentReaderCache,
     ) -> Result<Self, SettledSegmentsError> {
-        let root_dir = VerifiedDir::open_existing(store_root, &[])?;
-        let segments_dir = root_dir.open_child_dir_existing(SEGMENTS_DIR_NAME)?;
-        let entries: Vec<SettledSegmentIndexEntry> =
-            strides.iter().map(|stride| stride.entry.clone()).collect();
-        let dirs = open_verification_dirs(&segments_dir, &entries)?;
+        let dirs =
+            open_verification_dirs(cache.root_dir(), strides.iter().map(|stride| &stride.entry))?;
         Ok(Self { dirs, cache })
     }
 
@@ -449,12 +445,13 @@ fn build_snapshot_context<'a, F>(
     })
 }
 
-fn open_verification_dirs(
-    segments_dir: &VerifiedDir,
-    entries: &[SettledSegmentIndexEntry],
+fn open_verification_dirs<'a>(
+    root_dir: &VerifiedDir,
+    mut entries: impl Iterator<Item = &'a SettledSegmentIndexEntry> + Clone,
 ) -> Result<VerificationDirs, SettledSegmentsError> {
-    let need_sup = entries.iter().any(|entry| entry.modules.supplement);
-    let need_raw = entries.iter().any(|entry| entry.modules.raw_bodies);
+    let segments_dir = root_dir.open_child_dir_existing(SEGMENTS_DIR_NAME)?;
+    let need_sup = entries.clone().any(|entry| entry.modules.supplement);
+    let need_raw = entries.any(|entry| entry.modules.raw_bodies);
     let shielded =
         segments_dir.open_child_dir_existing(SettledSegmentKind::Shielded.subdir_name())?;
     let supplement = need_sup

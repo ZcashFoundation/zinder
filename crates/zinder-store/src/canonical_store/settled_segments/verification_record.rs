@@ -46,6 +46,7 @@ use std::{
     collections::{HashMap, HashSet},
     fs::File,
     path::Path,
+    sync::Arc,
 };
 
 use serde::{Deserialize, Serialize};
@@ -84,9 +85,8 @@ pub(crate) enum UnvouchedPayloads {
     DeferKernelVerified,
 }
 
-/// Verifies and caches every pinned segment of the canonical primary at
-/// `store_root`, streaming the payloads of only the strides its verification
-/// record does not vouch for, then records the admission.
+/// Verifies the pinned segments under the cache's store root and records the
+/// admission, including the rolling checks of previously recorded strides.
 ///
 /// With [`UnvouchedPayloads::DeferKernelVerified`], kernel-verified strides
 /// the record does not vouch for are admitted without their payload stream
@@ -95,18 +95,17 @@ pub(crate) enum UnvouchedPayloads {
 /// If the primary cannot replace the record, it must durably remove it
 /// before admitting the store so the rolling scan cannot repeat forever.
 pub(crate) fn verify_primary_segments_into_cache(
-    store_root: &Path,
     database_identity: &[u8],
     entries: &[SettledSegmentIndexEntry],
-    cache: &SettledSegmentReaderCache,
+    cache: &Arc<SettledSegmentReaderCache>,
     unvouched: UnvouchedPayloads,
 ) -> Result<(PrimarySegmentAdmission, Option<DeferredPayloadScan>), SettledSegmentsError> {
     verify_primary_segments_with_record_io(
-        store_root,
         database_identity,
         entries,
         cache,
-        (unvouched, RecordIo::FILESYSTEM),
+        unvouched,
+        RecordIo::FILESYSTEM,
     )
 }
 
@@ -129,14 +128,14 @@ impl RecordIo {
 }
 
 pub(super) fn verify_primary_segments_with_record_io(
-    store_root: &Path,
     database_identity: &[u8],
     entries: &[SettledSegmentIndexEntry],
-    cache: &SettledSegmentReaderCache,
-    (unvouched, record_io): (UnvouchedPayloads, RecordIo),
+    cache: &Arc<SettledSegmentReaderCache>,
+    unvouched: UnvouchedPayloads,
+    record_io: RecordIo,
 ) -> Result<(PrimarySegmentAdmission, Option<DeferredPayloadScan>), SettledSegmentsError> {
-    let root_dir = VerifiedDir::open_existing(store_root, &[])?;
-    let scan_failed = payload_scan_failed(&root_dir);
+    let root_dir = cache.root_dir();
+    let scan_failed = payload_scan_failed(root_dir);
     if scan_failed {
         tracing::warn!(
             target: "zinder::store",
@@ -145,7 +144,7 @@ pub(super) fn verify_primary_segments_with_record_io(
         );
     }
     let plan = SegmentScanPlan::from_record(
-        SegmentVerificationRecord::read(&root_dir, database_identity),
+        SegmentVerificationRecord::read(root_dir, database_identity),
         entries,
         if scan_failed {
             UnvouchedPayloads::Stream
@@ -153,11 +152,10 @@ pub(super) fn verify_primary_segments_with_record_io(
             unvouched
         },
     );
-    let outcomes =
-        verify_pinned_segments_into_cache_with_plan(store_root, entries, false, cache, &plan)?;
+    let outcomes = verify_pinned_segments_into_cache_with_plan(entries, false, cache, &plan)?;
     let record =
         SegmentVerificationRecord::after_admission(database_identity, entries, &outcomes, &plan);
-    persist_admission(&root_dir, &record, record_io, scan_failed)?;
+    persist_admission(root_dir, &record, record_io, scan_failed)?;
     let deferred: Vec<DeferredStride> = entries
         .iter()
         .zip(&outcomes)
@@ -195,7 +193,7 @@ pub(super) fn verify_primary_segments_with_record_io(
         "verified settled segments; recorded strides skipped their payload stream and kernel-verified unrecorded strides wait for the background scan"
     );
     let scan = (!deferred.is_empty())
-        .then(|| DeferredPayloadScan::new(store_root.to_path_buf(), record, deferred, record_io));
+        .then(|| DeferredPayloadScan::new(Arc::clone(cache), record, deferred, record_io));
     Ok((admission, scan))
 }
 
