@@ -84,6 +84,41 @@ class PlantedWorkspace(unittest.TestCase):
             "outside crates/a",
         )
 
+    def test_include_relative_to_the_manifest_directory(self):
+        self.assert_rejected(
+            "crates/a/tests/integration/version.rs",
+            "fn f() {\n    let x = include_str!(concat!(\n"
+            '        env!("CARGO_MANIFEST_DIR"),\n        "/../b/fixtures/block.json"\n'
+            "    ));\n}\n",
+            "crates/a/tests/integration/version.rs:4 includes /../b/fixtures/block.json, "
+            "outside crates/a",
+        )
+
+    def test_include_with_brackets_and_cfg_attr_path(self):
+        self.assert_rejected(
+            "crates/a/src/lib.rs",
+            'const X: &str = include_str!["../../b/fixtures/block.json"];\n',
+            "crates/a/src/lib.rs:1 includes ../../b/fixtures/block.json, outside crates/a",
+        )
+        self.assert_rejected(
+            "crates/a/src/lib.rs",
+            '#[cfg_attr(test, path = "../../b/src/lib.rs")]\nmod shared;\n',
+            "crates/a/src/lib.rs:1 includes ../../b/src/lib.rs, outside crates/a",
+        )
+
+    def test_c_string_literals_keep_the_tokenizer_in_step(self):
+        source = (
+            'fn f() { g(c"", 0); }\nconst X: &str = include_str!("../../b/fixtures/block.json");\n'
+            'fn h() { g(cr#"a"b"#, 0); }\nconst Y: &str = include_str!("../../b/src/lib.rs");\n'
+        )
+        self.assertEqual(
+            self.errors("crates/a/src/lib.rs", source),
+            [
+                "crates/a/src/lib.rs:2 includes ../../b/fixtures/block.json, outside crates/a",
+                "crates/a/src/lib.rs:4 includes ../../b/src/lib.rs, outside crates/a",
+            ],
+        )
+
     def test_include_into_a_nested_member(self):
         self.assert_rejected(
             "crates/a/src/lib.rs",
@@ -119,6 +154,18 @@ class PlantedWorkspace(unittest.TestCase):
             [],
         )
 
+    def test_runtime_path_with_a_dot_prefix_or_manifest_slash(self):
+        self.assert_rejected(
+            "crates/a/tests/acceptance.rs",
+            'const SOURCE: &str = "./crates/b/src/lib.rs";\n',
+            "crates/a/tests/acceptance.rs:1 names ./crates/b/src/lib.rs, a path inside crates/b",
+        )
+        self.assert_rejected(
+            "crates/a/tests/acceptance.rs",
+            'const SOURCE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../b/src/lib.rs");\n',
+            "crates/a/tests/acceptance.rs:1 names /../b/src/lib.rs, a path inside crates/b",
+        )
+
     def test_scanner_entry_that_names_no_other_crate_is_stale(self):
         self.assertEqual(
             self.errors(
@@ -145,6 +192,8 @@ class PlantedWorkspace(unittest.TestCase):
             '/* outer /* "../../b/src/lib.rs" */ "crates/b/src/lib.rs" */',
             'const MESSAGE: &str = "see crates/b for details";',
             'const ESCAPED: &str = "quote \\" then ../../b/src/lib.rs";',
+            'const ABSOLUTE: &str = "/etc/zinder/zinder.toml";',
+            'const URL: &str = "https://example.com/crates/b/src/lib.rs";',
             "",
         ))
         self.write("crates/a/src/helper.rs", "")

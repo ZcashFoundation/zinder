@@ -640,12 +640,11 @@ async fn lightwallet_protocol_version_is_the_vendored_tag_and_parses_like_zingol
         .await?
         .into_inner()
         .lightwallet_protocol_version;
-    // Embedded at compile time, so a relocated nextest archive reads no file.
-    let vendored = include_str!(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../crates/zinder-proto/proto/compat/lightwalletd/VERSION"
-    ));
-    assert_eq!(reported, vendored.trim());
+    // `zinder-proto` checks this constant against the vendored `VERSION` file.
+    assert_eq!(
+        reported,
+        zinder_proto::compat::lightwalletd::LIGHTWALLETD_PROTOCOL_VERSION
+    );
 
     let version = zingolib_protocol_version(&reported)
         .ok_or_else(|| eyre!("zingolib cannot parse lightwalletProtocolVersion {reported:?}"))?;

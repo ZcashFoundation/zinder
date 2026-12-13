@@ -9,12 +9,15 @@ The check scans every `.rs` file of every workspace member, comments
 excluded, and resolves each path it names against the file's directory, the
 crate directory, and the workspace root:
 
-1. `#[path = "..."]`, `include!`, `include_str!`, and `include_bytes!` must
-   resolve inside the file's own crate.
+1. `#[path = "..."]`, `include!`, `include_str!`, and `include_bytes!`,
+   including the `concat!(env!("CARGO_MANIFEST_DIR"), "/...")` form, must
+   not resolve into another member or above the workspace root.
 2. Any other string literal that names a path inside another member, such
    as `"../../zinder-ingest/tests/fixtures/block.json"` joined to
    `CARGO_MANIFEST_DIR`, is rejected unless its file is a workspace policy
    scanner listed in `WORKSPACE_SCANNERS`.
+
+Paths assembled from several literals or at run time are not resolved.
 
 Files outside every member, such as `docs/`, `deploy/`, `scripts/`, and the
 root manifests, belong to the workspace and stay readable.
@@ -41,13 +44,20 @@ WORKSPACE_SCANNERS = {
     "tools/zinder-proto-codegen/src/main.rs",
 }
 
-INCLUDE_MACRO = re.compile(r"\b(include|include_str|include_bytes)!\s*\(\s*$")
-PATH_ATTRIBUTE = re.compile(r"#\s*\[\s*path\s*=\s*$")
+# An unfinished include macro call, optionally through
+# `concat!(env!("CARGO_MANIFEST_DIR"), ...)`, which makes the path
+# relative to the crate directory.
+INCLUDE_MACRO = re.compile(
+    r"\b(?:include|include_str|include_bytes)!\s*[(\[{]\s*"
+    r"(?:concat!\s*[(\[{]\s*"
+    r"(?P<manifest>env!\s*[(\[{]\s*\"CARGO_MANIFEST_DIR\"\s*[)\]}]\s*,\s*)?)?$"
+)
+PATH_ATTRIBUTE = re.compile(r"#\s*\[\s*(?:cfg_attr\s*\(.*,\s*)?path\s*=\s*$", re.DOTALL)
 
 
 # The tokens that start a comment, string, or character literal, and newlines.
 TOKEN = re.compile(
-    r"""//[^\n]*|/\*|(?<!\w)b?r(?P<hashes>#*)"|(?<!\w)b?"|\n"""
+    r"""//[^\n]*|/\*|(?<!\w)[bc]?r(?P<hashes>#*)"|(?<!\w)[bc]?"|\n"""
     r"""|'(?:\\(?:u\{[0-9a-fA-F]+\}|x[0-9a-fA-F]{2}|.)|[^\\'\n])'"""
 )
 STRING_BODY = re.compile(r'(?:[^"\\]|\\.)*', re.DOTALL)
@@ -93,8 +103,13 @@ def rust_string_literals(text):
 
 
 def compile_time_include(prefix):
+    """`"file"` or `"crate"` for the directory an include resolves against,
+    or None when `prefix` does not open an include."""
     stripped = prefix.rstrip()
-    return bool(INCLUDE_MACRO.search(stripped) or PATH_ATTRIBUTE.search(stripped))
+    include = INCLUDE_MACRO.search(stripped)
+    if include:
+        return "crate" if include.group("manifest") else "file"
+    return "file" if PATH_ATTRIBUTE.search(stripped) else None
 
 
 class Workspace:
@@ -136,7 +151,7 @@ def looks_like_path(literal):
     return (
         "/" in literal
         and "\n" not in literal
-        and not literal.startswith(("/", "http:", "https:"))
+        and not literal.startswith(("//", "http:", "https:"))
         and not any(char in literal for char in "{} \t")
     )
 
@@ -152,16 +167,21 @@ def check(workspace):
             if not looks_like_path(literal):
                 continue
             location = f"{relative}:{line}"
-            if compile_time_include(prefix):
-                target = resolve(directory, literal)
+            include = compile_time_include(prefix)
+            if include:
+                target = resolve(crate if include == "crate" else directory, literal.lstrip("/"))
                 owner = workspace.owner(target) if target else None
                 if target is None or owner not in (None, name):
                     errors.append(f"{location} includes {literal}, outside {crate}")
                 continue
-            for base in dict.fromkeys((directory, crate, "")):
-                if base == "" and literal.split("/", 1)[0] not in {"crates", "services", "tools"}:
-                    continue
-                target = resolve(base, literal)
+            # A leading slash continues `CARGO_MANIFEST_DIR`; any other path
+            # may be relative to the file, the crate, or the workspace root.
+            if literal.startswith("/"):
+                candidates = ((crate, literal.lstrip("/")),)
+            else:
+                candidates = ((base, literal) for base in dict.fromkeys((directory, crate, "")))
+            for base, path in candidates:
+                target = resolve(base, path)
                 owner = target and workspace.owner(target)
                 if owner is None or owner == name:
                     continue
