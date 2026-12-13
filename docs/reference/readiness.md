@@ -270,8 +270,8 @@ admit traffic. `upgrade_not_decodable` still refuses the
 | `cursor_at_risk` | Admitted | A materialized-view cursor has not advanced for `retention.cursor_at_risk_warning_hours`, so canonical event retention may expire it. Detail: `oldest_retained_age_hours` (hours the cursor has stalled), `retention_hours`. | Check the materializer. |
 | `shutting_down` | Refused | The runtime is stopping. | Nothing. |
 
-The refusing causes of a wallet-serving reader's node or ingest-control
-dependency appear under `degraded` and leave the reader ready. The one
+The refusing causes of a wallet-serving or light-wallet reader's node or
+ingest-control dependency appear under `degraded` and leave the reader ready. The one
 exception is a configured node that has not yet been observed, which keeps
 the reader in `starting` as
 [Warming the node at startup](#warming-the-node-at-startup) describes. Readiness
@@ -287,15 +287,15 @@ A runtime with more than one readiness input picks one cause in this order:
    causes the failures that follow it.
 3. The runtime's own state (storage, serving pair, or writer) when it refuses
    traffic.
-4. A required input that refuses traffic, or a wallet-serving reader's node
-   source that is still `starting`: node source, then ingest control, then
+4. A required input that refuses traffic, or the node source of a
+   wallet-serving or light-wallet reader that is still `starting`: node source, then ingest control, then
    canonical catch-up, then the tip confirmation of a composed `WalletQuery`.
 5. Otherwise the runtime's own state, including a warning that admits
    traffic. On a reader whose writer reports `upgrade_not_decodable`, that
    cause replaces a state that admits traffic.
 
 A dependency input never supplies the cause, except for step 2 and a
-wallet-serving reader's node source at startup in step 4.
+reader's node source at startup in step 4.
 
 A writer that finds damage in its store while it is parked on a reorg keeps
 reporting `reorg_window_exceeded`, and so do its readers: the halt's typed

@@ -30,7 +30,9 @@ use zinder_testkit::{
 };
 use zinder_wallet_rocksdb::{RocksDbWalletBuildOptions, build_wallet_from_canonical};
 
-use crate::common::{regtest_donation_address, zinder_role_tokio_command};
+use crate::common::{
+    compat_serves_wallet_traffic, regtest_donation_address, zinder_role_tokio_command,
+};
 
 const ADDRESS: &str = "tmDpFafuBHKGUYmuwLsrxWJrwcnSyzEEtYx";
 const FLOOR_HEIGHT: BlockHeight = BlockHeight::new(1);
@@ -441,7 +443,9 @@ async fn wait_for_compat(
         .timeout(Duration::from_secs(5));
     tokio::time::timeout(Duration::from_secs(15), async {
         loop {
-            if let Ok(channel) = endpoint.connect().await {
+            if let Ok(channel) = endpoint.connect().await
+                && compat_serves_wallet_traffic(channel.clone()).await
+            {
                 break Ok(CompactTxStreamerClient::new(channel));
             }
             if let Some(status) = child.try_wait()? {
