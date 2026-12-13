@@ -106,6 +106,27 @@ class PlantedWorkspace(unittest.TestCase):
             "crates/a/src/lib.rs:1 includes ../../b/src/lib.rs, outside crates/a",
         )
 
+    def test_multi_line_cfg_attr_and_manifest_include(self):
+        self.assertEqual(
+            self.errors(
+                "crates/a/src/lib.rs",
+                '#[cfg_attr(\n    test,\n    path = "../../../../outside.rs"\n)]\nmod shared;\n'
+                "const X: &str = include_str!(concat!(\n    env!(\n"
+                '        "CARGO_MANIFEST_DIR"\n    ),\n    "//../../../outside.json"\n));\n',
+            ),
+            [
+                "crates/a/src/lib.rs:3 includes ../../../../outside.rs, outside crates/a",
+                "crates/a/src/lib.rs:10 includes //../../../outside.json, outside crates/a",
+            ],
+        )
+
+    def test_absolute_include_is_outside_the_crate(self):
+        self.assert_rejected(
+            "crates/a/src/lib.rs",
+            'const X: &str = include_str!("/etc/zinder/zinder.toml");\n',
+            "crates/a/src/lib.rs:1 includes /etc/zinder/zinder.toml, outside crates/a",
+        )
+
     def test_c_string_literals_keep_the_tokenizer_in_step(self):
         source = (
             'fn f() { g(c"", 0); }\nconst X: &str = include_str!("../../b/fixtures/block.json");\n'
@@ -184,6 +205,7 @@ class PlantedWorkspace(unittest.TestCase):
             '#[path = "../fixtures/helper.rs"]',
             "mod helper;",
             'const OWN: &str = include_str!("../fixtures/block.json");',
+            'const MANIFEST: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/fixtures/block.json"));',
             'const DOCS: &str = include_str!("../../../docs/page.md");',
             'const QUOTE: char = \'"\';',
             "fn lifetime<'a>(text: &'a str) -> &'a str { text }",

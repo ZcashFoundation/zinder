@@ -17,7 +17,9 @@ crate directory, and the workspace root:
    `CARGO_MANIFEST_DIR`, is rejected unless its file is a workspace policy
    scanner listed in `WORKSPACE_SCANNERS`.
 
-Paths assembled from several literals or at run time are not resolved.
+Paths assembled from several literals or at run time are not resolved. A
+string with one leading slash counts as relative to the crate directory,
+which assumes no member is nested inside another.
 
 Files outside every member, such as `docs/`, `deploy/`, `scripts/`, and the
 root manifests, belong to the workspace and stay readable.
@@ -52,7 +54,12 @@ INCLUDE_MACRO = re.compile(
     r"(?:concat!\s*[(\[{]\s*"
     r"(?P<manifest>env!\s*[(\[{]\s*\"CARGO_MANIFEST_DIR\"\s*[)\]}]\s*,\s*)?)?$"
 )
-PATH_ATTRIBUTE = re.compile(r"#\s*\[\s*(?:cfg_attr\s*\(.*,\s*)?path\s*=\s*$", re.DOTALL)
+PATH_ATTRIBUTE = re.compile(r"#\s*\[\s*(?:cfg_attr\s*\([^\]]*,\s*)?path\s*=\s*$")
+# An include macro call or `cfg_attr` attribute still open at the end of a
+# line, so the next line's literal keeps it as its prefix.
+OPEN_INCLUDE = re.compile(
+    r"(?:\b(?:include|include_str|include_bytes)!\s*[(\[{][^;]*|#\s*\[\s*cfg_attr\s*\([^\]]*)$"
+)
 
 
 # The tokens that start a comment, string, or character literal, and newlines.
@@ -76,7 +83,7 @@ def rust_string_literals(text):
         kind, position = token.group(), token.end()
         if kind == "\n":
             line += 1
-            if not compile_time_include(text[line_start:token.start()]):
+            if not OPEN_INCLUDE.search(text[line_start:token.start()].rstrip()):
                 line_start = position
         elif kind == "/*":
             depth = 1
@@ -151,7 +158,7 @@ def looks_like_path(literal):
     return (
         "/" in literal
         and "\n" not in literal
-        and not literal.startswith(("//", "http:", "https:"))
+        and not literal.startswith(("http:", "https:"))
         and not any(char in literal for char in "{} \t")
     )
 
@@ -168,8 +175,12 @@ def check(workspace):
                 continue
             location = f"{relative}:{line}"
             include = compile_time_include(prefix)
+            if include == "crate":
+                target = resolve(crate, literal.lstrip("/"))
+            elif include == "file":
+                # A leading slash makes the path absolute.
+                target = None if literal.startswith("/") else resolve(directory, literal)
             if include:
-                target = resolve(crate if include == "crate" else directory, literal.lstrip("/"))
                 owner = workspace.owner(target) if target else None
                 if target is None or owner not in (None, name):
                     errors.append(f"{location} includes {literal}, outside {crate}")
