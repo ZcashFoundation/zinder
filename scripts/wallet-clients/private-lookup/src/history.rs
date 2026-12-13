@@ -10,6 +10,7 @@ use zakura_pir_client::transparent::testing::service::{GEOMETRY, InProcess, SEAL
 use zakura_pir_publisher::transparent::{
     MAX_PAGE_CHILDREN, ManifestLayout, ManifestOccupancy, ManifestSeal, SCHEMA, ShardManifest,
     TableGeometry, build_directory_shard,
+    events::TransparentEvent,
     filter::{RANGE_ENVELOPE_VERSION, RANGE_PROFILE_V2, ShardMap, ShardMapEntry, filter_hash},
     manifest::PublishedRevision,
     pages_table,
@@ -28,9 +29,16 @@ pub(crate) struct History {
 fn pack(build: &Build<'_>, part: &Part<'_>) -> Result<Packed> {
     let chain = build.chain;
     let end = part.end;
-    let blocks = build.records.history[(part.start - build.chain.dataset.first()) as usize
+    let mut blocks = build.records.history[(part.start - build.chain.dataset.first()) as usize
         ..=(end - build.chain.dataset.first()) as usize]
         .to_vec();
+    if build.omit && part.id == 0 {
+        // The negative fixture must leave the later spend unresolved.
+        let (_, events) = blocks.first_mut().context("missing receipt block")?;
+        events.retain(|(_, event)| {
+            !matches!(event, TransparentEvent::Receive(r) if r.output_index == 0 && r.coinbase)
+        });
+    }
     let geometry = GEOMETRY;
     let profile = RANGE_PROFILE_V2.name;
     let (built, children) = build_directory_shard(

@@ -444,7 +444,7 @@ fn reopening_validates_the_journal_and_tables_before_serving() -> Result<()> {
     let path = dir.path().join("publisher.sqlite");
     let chain = chain_with_spend(11)?;
     let mut db = journal::open(Some(&path))?;
-    State::default().advance(&mut db, changes(&chain, 0, 0)?)?;
+    State::default().advance(&mut db, changes(&chain, 0, 0)?, false)?;
     drop(db);
     let mut db = journal::open(Some(&path))?;
     let restored = State::restore(&db)?;
@@ -500,14 +500,14 @@ fn failed_publication_leaves_the_previous_tables_and_branch_intact() -> Result<(
     let full = chain_with_spend(11)?;
     let mut prefix = chain_with_spend(11)?;
     prefix.truncate(11);
-    let old = State::default().advance(&mut db, changes(&prefix, 0, 0)?)?;
+    let old = State::default().advance(&mut db, changes(&prefix, 0, 0)?, false)?;
     let (checkpoint, _) = journal::load(&db)?.context("missing checkpoint")?;
     db.execute_batch(
         "CREATE TEMP TRIGGER fail_commit BEFORE INSERT ON head
          BEGIN SELECT RAISE(ABORT, 'interrupted publication'); END;",
     )?;
     let failure = old
-        .advance(&mut db, changes(&full, 11, 0)?)
+        .advance(&mut db, changes(&full, 11, 0)?, false)
         .err()
         .context("commit should have failed")?;
     assert!(failure.to_string().contains("interrupted publication"));
@@ -517,19 +517,19 @@ fn failed_publication_leaves_the_previous_tables_and_branch_intact() -> Result<(
     assert_eq!(checkpoint, recovered);
     let old = State::restore(&db)?;
     assert_eq!(old.chain.tip(), 11);
-    let new = old.advance(&mut db, changes(&full, 11, 0)?)?;
+    let new = old.advance(&mut db, changes(&full, 11, 0)?, false)?;
     let view = &new.published().context("missing spend")?.coverage;
     assert_eq!(
         (view.generation, view.read_from, view.records),
         (2, Some(12), 3)
     );
-    let rewound = new.advance(&mut db, changes(&prefix, 11, 0)?)?;
+    let rewound = new.advance(&mut db, changes(&prefix, 11, 0)?, false)?;
     let view = &rewound.published().context("missing rollback")?.coverage;
     assert_eq!(
         (view.generation, view.read_from, view.records),
         (3, None, 1)
     );
-    let replayed = rewound.advance(&mut db, changes(&full, 11, 0)?)?;
+    let replayed = rewound.advance(&mut db, changes(&full, 11, 0)?, false)?;
     assert_eq!(
         replayed
             .published()
@@ -574,7 +574,7 @@ fn append_never_rewrites_archives_or_existing_blocks_and_rejects_a_deep_fork() -
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("publisher.sqlite");
     let mut db = journal::open(Some(&path))?;
-    let first = State::default().advance(&mut db, changes(&chain, 0, 20_010)?)?;
+    let first = State::default().advance(&mut db, changes(&chain, 0, 20_010)?, false)?;
     assert_eq!(first.sealed(), 20_010);
     let (initial, _) = journal::load(&db)?.context("missing initial checkpoint")?;
     drop(first);
@@ -590,7 +590,7 @@ fn append_never_rewrites_archives_or_existing_blocks_and_rejects_a_deep_fork() -
          WHEN old.height<=21010 BEGIN SELECT RAISE(ABORT, 'rewrote a shared block'); END;",
     )?;
     extend(&mut chain, 21_011)?;
-    let updated = first.advance(&mut db, changes(&chain, 21_010, 20_011)?)?;
+    let updated = first.advance(&mut db, changes(&chain, 21_010, 20_011)?, false)?;
     let view = &updated.published().context("missing update")?.coverage;
     assert_eq!((view.history.built, view.history.reused), (1, 4));
     assert_eq!((view.display.built, view.display.reused), (1, 2));
@@ -605,7 +605,7 @@ fn append_never_rewrites_archives_or_existing_blocks_and_rejects_a_deep_fork() -
         Ok(serde_json::from_slice(&bytes)?)
     };
     let mut fresh = journal::open(None)?;
-    State::default().advance(&mut fresh, changes(&chain, 0, 20_011)?)?;
+    State::default().advance(&mut fresh, changes(&chain, 0, 20_011)?, false)?;
     let rebuilt = journal::load(&fresh)?
         .context("missing fresh publication")?
         .0;
@@ -641,7 +641,7 @@ fn append_never_rewrites_archives_or_existing_blocks_and_rejects_a_deep_fork() -
         assert_eq!(updated_manifest, rebuilt_manifest);
     }
     let err = updated
-        .advance(&mut db, changes(&chain, 20_009, 20_011)?)
+        .advance(&mut db, changes(&chain, 20_009, 20_011)?, false)
         .err()
         .context("accepted a replacement below the seal")?;
     assert_eq!(err.to_string(), "replacement crosses sealed PIR history");

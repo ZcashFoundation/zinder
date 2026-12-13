@@ -1861,7 +1861,41 @@ Run the platform-selection and relay shutdown unit tests without Docker:
 python3 -m unittest scripts/test-regtest-fixture.py
 ```
 
-## Run the private lookup publisher independently
+## Test private transparent recovery and transaction display
+
+Run this Linux check from the repository root with Rust build prerequisites,
+Python 3.11.4 or later, Docker Compose, Bash, curl, jq, iproute2, and a local
+Docker daemon. The first run may download Rust dependencies and the pinned
+container images.
+
+```bash
+python3 scripts/wallet-clients/private-lookup/regtest.py
+```
+
+The runner starts an isolated Regtest node, the pinned Zinder image, the
+publisher, and a wallet process. It removes the fixture and wallet data at
+exit. Use `--port-base` if the default ports are busy. Use `--image` with a
+full `--revision` to check a candidate Zinder image. The runner calls the
+preparation helper before building.
+
+The wallet requests shielded compact blocks through lightwalletd and
+recovers transparent history and selected transaction details through the
+local private information retrieval (PIR) publisher. The check rejects
+ordinary address or transaction RPCs during private recovery. The report in
+`.tmp/` records expected ledger state, wallet attempts, publisher generations,
+and listener counts. Pass `--output` to choose a new report path.
+
+The check exercises the 10,000-record display floor, a spend that arrives
+while publication is one block behind, wallet catch-up, a fresh restore,
+publisher restart, source outage, and a replacement branch. It checks that
+incomplete or unavailable history does not expose a current balance and that
+recovered balances and selected display details match the Regtest node.
+
+This uses synthetic funds on a disposable Regtest chain. It checks the wallet
+engine and local publisher on the recorded image revision. It does not
+establish Testnet support, production operation, or complete wallet coverage.
+
+### Run the private lookup publisher independently
 
 Use this loopback service to test private information retrieval (PIR) for
 transparent history and transaction display. It follows the disposable

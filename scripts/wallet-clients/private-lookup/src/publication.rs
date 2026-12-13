@@ -59,6 +59,7 @@ pub(crate) struct Build<'a> {
     pub records: &'a Records,
     pub settled: u64,
     pub packing: Packing<'a>,
+    pub omit: bool,
 }
 
 pub(crate) struct Part<'a> {
@@ -199,6 +200,7 @@ impl State {
             records: &records,
             settled: head.settled,
             packing: Packing::Restore(db),
+            omit: false,
         };
         let current = Generation::assemble(build, head.generation, None, None)?;
         ensure!(
@@ -222,7 +224,7 @@ impl State {
 
     // Consume this branch. On any failure the caller reopens the last committed
     // state, so partial changes to the record index can never be reused.
-    pub fn advance(mut self, db: &mut Connection, changes: Changes) -> Result<Self> {
+    pub fn advance(mut self, db: &mut Connection, changes: Changes, omit: bool) -> Result<Self> {
         let Changes {
             common,
             blocks,
@@ -271,6 +273,7 @@ impl State {
             records: &self.records,
             settled,
             packing: Packing::Update(&tx),
+            omit,
         };
         let next = Generation::assemble(build, generation, read_from, self.current.as_ref())?;
         journal::commit(tx, &self.chain, common, &next.head(dataset, settled))?;

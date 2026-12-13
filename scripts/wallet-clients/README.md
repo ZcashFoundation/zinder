@@ -6,10 +6,11 @@ These are native engine checks. They do not qualify mobile applications, operati
 
 For Android and iOS app builds, follow the [signed wallet qualification procedure](mobile-qualification.md).
 
-To serve private transparent history and transaction display on a disposable
-Regtest chain, follow the [standalone publisher instructions](../../docs/runbooks/testing.md#run-the-private-lookup-publisher-independently).
-Run `python3 scripts/wallet-clients/private-lookup/prepare.py` from the
-repository root before using Cargo in the isolated test workspace.
+For private transparent recovery and transaction display, run the
+[isolated PIR Regtest check](../../docs/runbooks/testing.md#test-private-transparent-recovery-and-transaction-display).
+It uses a disposable chain and removes wallet data at exit. The wallet uses a
+local publisher and has no ordinary address or transaction RPC fallback.
+To run the publisher by itself, see the [standalone publisher instructions](../../docs/runbooks/testing.md#run-the-private-lookup-publisher-independently).
 
 For other engines, use the [Vizor build and replay](vizor.md), [Cake build and replay](cake-regtest.md), or [zcash-devtool build and replay](../../docs/runbooks/testing.md#gate-a-real-wallet-lifecycle).
 
