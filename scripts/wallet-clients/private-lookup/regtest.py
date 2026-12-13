@@ -138,7 +138,7 @@ class Fixture:
             'activation_schedule_sha256': ready['activation_schedule_sha256'],
             'probe_sha256': sha(binary.read_bytes()), 'cargo_lock_sha256': sha(lock),
             'publisher_sha256': sha(publisher.read_bytes()), 'publisher_rpc': '127.0.0.1:9102',
-            'publisher_index_ops': '127.0.0.1:9105',
+            'publisher_index_ops': '127.0.0.1:9105', 'publisher_node_rpc': 'node:39232',
             'client_archive_sha256': CLIENT_SHA256,
             'client_manifest_sha256': sha((SCRATCH / CLIENT / 'Cargo.toml').read_bytes()),
             'peer_count': 0, 'internal_networks': True, 'first_covered_height': 11,
@@ -184,7 +184,8 @@ class Fixture:
     def start_publisher(self):
         self.before_ranges = self.native_ranges()
         self.publisher = run(*self.service, '-d', self.runtime, '--rpc', '127.0.0.1:9102',
-                             '--index-ops', '127.0.0.1:9105', '--state', '/state/publisher.sqlite3')
+                             '--index-ops', '127.0.0.1:9105', '--node-rpc', 'node:39232',
+                             '--state', '/state/publisher.sqlite3')
         self.started = run('docker', 'inspect', '-f', '{{.State.StartedAt}}', self.publisher)
 
     def wait_publisher(self, state, old_maps=None):

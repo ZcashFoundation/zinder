@@ -87,6 +87,17 @@ pub fn http_client(timeout: Duration) -> Result<Client> {
         .build()?)
 }
 
+fn contains_marker(bytes: &[u8], marker: &[u8]) -> bool {
+    let hex = marker.len() >= 40 && marker.iter().all(u8::is_ascii_hexdigit);
+    bytes.windows(marker.len()).any(|window| {
+        if hex {
+            window.eq_ignore_ascii_case(marker)
+        } else {
+            window == marker
+        }
+    })
+}
+
 pub struct Exchange<'a> {
     client: Client,
     attempts: Attempts,
@@ -123,7 +134,7 @@ impl<'a> Exchange<'a> {
             && !self.markers.iter().any(|marker| {
                 [request.path.as_bytes(), request.body.as_slice()]
                     .iter()
-                    .any(|s| s.windows(marker.len()).any(|w| w == marker))
+                    .any(|bytes| contains_marker(bytes, marker))
             })
     }
 
@@ -239,13 +250,14 @@ mod tests {
     }
 
     #[test]
-    fn identifying_path_and_binary_body_are_rejected_before_http() -> Result<()> {
+    fn identifying_paths_and_bodies_are_rejected_before_http() -> Result<()> {
         let attempts = Attempts::default();
-        let marker = vec![0x47; 32];
+        let marker = vec![b'm'; 32];
+        let txid = hex::encode(&marker);
         let chain = StaticChain::default();
         let exchange = Exchange::new(
             attempts.clone(),
-            vec![marker.clone()],
+            vec![marker.clone(), txid.as_bytes().to_vec()],
             &chain,
             Dataset::Regtest,
             false,
@@ -259,10 +271,14 @@ mod tests {
             error_limit: 0,
         };
         assert_eq!(exchange.send(&request), Err(HttpFailure::Cancelled));
-        request.body.clear();
-        request.path.push_str(&"G".repeat(32));
+        request.body = "6d6D".repeat(16).into_bytes();
         assert_eq!(exchange.send(&request), Err(HttpFailure::Cancelled));
-        assert_eq!(attempts.counts().refused, 2);
+        request.body.clear();
+        request.path.push_str(&txid.to_uppercase());
+        assert_eq!(exchange.send(&request), Err(HttpFailure::Cancelled));
+        request.path = format!("/transparent/v1/txid/recent/{}", "m".repeat(32));
+        assert_eq!(exchange.send(&request), Err(HttpFailure::Cancelled));
+        assert_eq!(attempts.counts().refused, 4);
         Ok(())
     }
 }
