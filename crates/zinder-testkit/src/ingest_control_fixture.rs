@@ -162,6 +162,14 @@ impl IngestControlFixture {
             .store(unimplemented, Ordering::SeqCst);
     }
 
+    /// Controls whether `WalletProjectionFences` calls hang before they open
+    /// their stream, as from a writer that stopped answering.
+    pub fn set_wallet_projection_fences_stalled(&self, stalled: bool) {
+        self.service
+            .wallet_projection_fences_stalled
+            .store(stalled, Ordering::SeqCst);
+    }
+
     /// Controls whether `ReportWalletProjectionFence` calls hang without an
     /// answer, as from a writer that stopped answering.
     pub fn set_wallet_projection_fence_reports_stalled(&self, stalled: bool) {
@@ -228,6 +236,7 @@ pub struct IngestControlFixtureService {
     wallet_projection_fences: Arc<watch::Sender<Option<WalletProjectionFence>>>,
     wallet_projection_fence_reports_stalled: Arc<AtomicBool>,
     wallet_projection_fences_unimplemented: Arc<AtomicBool>,
+    wallet_projection_fences_stalled: Arc<AtomicBool>,
 }
 
 impl IngestControlFixtureService {
@@ -250,6 +259,7 @@ impl IngestControlFixtureService {
             wallet_projection_fences: Arc::new(watch::Sender::new(None)),
             wallet_projection_fence_reports_stalled: Arc::new(AtomicBool::new(false)),
             wallet_projection_fences_unimplemented: Arc::new(AtomicBool::new(false)),
+            wallet_projection_fences_stalled: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -352,6 +362,9 @@ impl IngestControl for IngestControlFixtureService {
             .load(Ordering::SeqCst)
         {
             return Err(Status::unimplemented("wallet projection fences"));
+        }
+        if self.wallet_projection_fences_stalled.load(Ordering::SeqCst) {
+            std::future::pending::<()>().await;
         }
         let fences = WatchStream::new(self.wallet_projection_fences.subscribe())
             .filter_map(|fence| fence.map(Ok));

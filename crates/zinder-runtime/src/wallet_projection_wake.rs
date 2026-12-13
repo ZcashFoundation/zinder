@@ -23,6 +23,10 @@ use crate::{AuthenticatedChannel, ChainEventWake};
 /// How long a reader waits before subscribing again after the stream fails.
 pub const WALLET_PROJECTION_WAKE_RECONNECT_BACKOFF: Duration = Duration::from_millis(500);
 
+/// Longest a subscription may take to open before the reader gives up on it
+/// and subscribes again. An open stream that stays idle is never expired.
+pub const WALLET_PROJECTION_WAKE_SUBSCRIBE_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// Subscribes to `IngestControl.WalletProjectionFences` on `channel` and
 /// returns a wake that announces each fence the writer relays, with the task
 /// that feeds it.
@@ -32,10 +36,26 @@ pub const WALLET_PROJECTION_WAKE_RECONNECT_BACKOFF: Duration = Duration::from_mi
 /// A writer that does not implement the RPC is not asked again, and the
 /// wake then never fires. The task ends only with `cancel`, so a supervisor
 /// can treat its early exit as a failure.
+///
+/// A subscription that does not open within
+/// [`WALLET_PROJECTION_WAKE_SUBSCRIBE_TIMEOUT`] counts as failed.
 #[must_use]
 pub fn spawn_wallet_projection_wake(
     channel: AuthenticatedChannel,
     reconnect_backoff: Duration,
+    cancel: CancellationToken,
+) -> (ChainEventWake, JoinHandle<()>) {
+    spawn_wallet_projection_wake_within(
+        channel,
+        (reconnect_backoff, WALLET_PROJECTION_WAKE_SUBSCRIBE_TIMEOUT),
+        cancel,
+    )
+}
+
+/// [`spawn_wallet_projection_wake`] with its subscribe timeout given.
+fn spawn_wallet_projection_wake_within(
+    channel: AuthenticatedChannel,
+    (reconnect_backoff, subscribe_timeout): (Duration, Duration),
     cancel: CancellationToken,
 ) -> (ChainEventWake, JoinHandle<()>) {
     let (sender, receiver) = watch::channel(0_u64);
@@ -43,7 +63,11 @@ pub fn spawn_wallet_projection_wake(
     let task = tokio::spawn(async move {
         loop {
             let session = cancel
-                .run_until_cancelled(run_wallet_projection_session(channel.clone(), &sender))
+                .run_until_cancelled(run_wallet_projection_session(
+                    channel.clone(),
+                    subscribe_timeout,
+                    &sender,
+                ))
                 .await;
             match session {
                 None => return,
@@ -75,13 +99,24 @@ enum SessionEnd {
 
 async fn run_wallet_projection_session(
     channel: AuthenticatedChannel,
+    subscribe_timeout: Duration,
     announced: &watch::Sender<u64>,
 ) -> SessionEnd {
     let mut client = IngestControlClient::new(channel);
-    let mut fences = match client
-        .wallet_projection_fences(Request::new(WalletProjectionFencesRequest {}))
-        .await
-    {
+    let subscription = tokio::time::timeout(
+        subscribe_timeout,
+        client.wallet_projection_fences(Request::new(WalletProjectionFencesRequest {})),
+    )
+    .await;
+    let Ok(subscription) = subscription else {
+        tracing::debug!(
+            target: "zinder::runtime",
+            event = "wallet_projection_wake_subscribe_timed_out",
+            "wallet projection fence subscription did not open in time; will retry"
+        );
+        return SessionEnd::Retry;
+    };
+    let mut fences = match subscription {
         Ok(response) => response.into_inner(),
         Err(status) if status.code() == Code::Unimplemented => {
             tracing::info!(
@@ -129,7 +164,7 @@ mod tests {
     use zinder_proto::v1::ingest::WalletProjectionFence;
     use zinder_testkit::IngestControlFixture;
 
-    use super::spawn_wallet_projection_wake;
+    use super::{spawn_wallet_projection_wake, spawn_wallet_projection_wake_within};
     use crate::connect_zinder_grpc;
 
     fn fence(event_sequence: u64) -> WalletProjectionFence {
@@ -192,6 +227,29 @@ mod tests {
         );
         cancel.cancel();
         tokio::time::timeout(Duration::from_secs(5), task).await??;
+        writer.shutdown().await
+    }
+
+    #[tokio::test]
+    async fn a_subscription_that_never_opens_is_retried() -> eyre::Result<()> {
+        let writer = IngestControlFixture::spawn(Network::ZcashRegtest).await?;
+        writer.set_wallet_projection_fences_stalled(true);
+        let channel = connect_zinder_grpc(writer.endpoint(), None).await?;
+        let cancel = CancellationToken::new();
+        let (mut wake, task) = spawn_wallet_projection_wake_within(
+            channel,
+            (Duration::from_millis(10), Duration::from_millis(100)),
+            cancel.clone(),
+        );
+
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        writer.set_wallet_projection_fences_stalled(false);
+        writer.report_wallet_projection_fence(fence(9));
+        tokio::time::timeout(Duration::from_secs(5), wake.announced())
+            .await
+            .map_err(|_| eyre::eyre!("a stalled subscription was never retried"))?;
+        cancel.cancel();
+        task.await?;
         writer.shutdown().await
     }
 }

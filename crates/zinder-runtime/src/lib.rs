@@ -223,7 +223,8 @@ pub use transport::{
 };
 pub use upgrade_hold_stream::end_chain_tip_stream_on_upgrade_hold;
 pub use wallet_projection_wake::{
-    WALLET_PROJECTION_WAKE_RECONNECT_BACKOFF, spawn_wallet_projection_wake,
+    WALLET_PROJECTION_WAKE_RECONNECT_BACKOFF, WALLET_PROJECTION_WAKE_SUBSCRIBE_TIMEOUT,
+    spawn_wallet_projection_wake,
 };
 pub use zinder_store::{
     CgroupMemorySnapshot, container_memory_budget_bytes, container_memory_snapshot,
