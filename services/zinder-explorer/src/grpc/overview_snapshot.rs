@@ -927,6 +927,28 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn value_pools_without_a_source_tip_are_refused() {
+        let mut response = value_pools_reported_at(block(5, 0));
+        response.source_tip = None;
+        assert_eq!(
+            value_pools_at_snapshot_tip(response, block(5, 0)).map_err(|status| status.code()),
+            Err(Code::Internal)
+        );
+    }
+
+    #[test]
+    fn value_pools_with_an_invalid_source_tip_hash_are_refused() {
+        let mut response = value_pools_reported_at(block(5, 0));
+        if let Some(source_tip) = response.source_tip.as_mut() {
+            source_tip.hash = "not-a-hash".to_owned();
+        }
+        assert_eq!(
+            value_pools_at_snapshot_tip(response, block(5, 0)).map_err(|status| status.code()),
+            Err(Code::Internal)
+        );
+    }
+
     /// A node on another branch at the same height reports another chain's
     /// pools.
     #[test]

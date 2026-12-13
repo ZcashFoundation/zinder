@@ -19,6 +19,7 @@ use tonic_types::StatusExt as _;
 use zebra_chain::{serialization::ZcashDeserialize as _, transaction::Transaction};
 use zinder_core::{
     BlockHeight, Network, NetworkUpgradeActivations,
+    explorer_reasons::VALUE_POOLS_AT_ANOTHER_TIP,
     wire::{
         encode_rpc_block_hash_hex, encode_rpc_transaction_id_hex, encode_zinder_native_chain_name,
     },
@@ -1862,7 +1863,7 @@ async fn overview_serves_value_pools_the_node_reported_at_its_tip() -> Result<()
     assert_eq!(overview.value_pools, test_value_pools());
     assert_eq!(
         value_pools_unavailable_reasons(&overview),
-        Vec::<i32>::new()
+        Vec::<(i32, &str)>::new()
     );
     Ok(())
 }
@@ -1888,7 +1889,10 @@ async fn overview_withholds_value_pools_the_node_reported_at_a_later_tip() -> Re
     assert_eq!(overview.value_pools, Vec::<wallet::ChainValuePool>::new());
     assert_eq!(
         value_pools_unavailable_reasons(&overview),
-        vec![UnavailableReason::UnavailableStale as i32]
+        vec![(
+            UnavailableReason::UnavailableStale as i32,
+            VALUE_POOLS_AT_ANOTHER_TIP
+        )]
     );
     Ok(())
 }
@@ -1903,13 +1907,13 @@ fn overview_wallet() -> Result<ScriptedWalletQuery> {
     ))
 }
 
-fn value_pools_unavailable_reasons(overview: &OverviewSnapshotResponse) -> Vec<i32> {
+fn value_pools_unavailable_reasons(overview: &OverviewSnapshotResponse) -> Vec<(i32, &str)> {
     overview
         .freshness
         .iter()
         .flat_map(|freshness| &freshness.unavailable)
         .filter(|field| field.field_path == OVERVIEW_VALUE_POOLS_FIELD_PATH)
-        .map(|field| field.reason)
+        .map(|field| (field.reason, field.human_reason.as_str()))
         .collect()
 }
 

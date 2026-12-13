@@ -1998,8 +1998,7 @@ breakdown_at_tip() {
 
 # Reads /api/supply/transparent-breakdown into DIR until it answers at TIP or
 # DEADLINE passes. Prints `gap` when it answers that no wallet endpoint serves
-# chain value pools, which `zinder-query` does when the writer's node does not
-# report them.
+# chain value pools, which happens when the writer's node does not report them.
 await_breakdown() {
   local dir=$1 tip=$2 deadline=$3
   while :; do
