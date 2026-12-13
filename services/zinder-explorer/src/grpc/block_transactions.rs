@@ -12,6 +12,7 @@ use zinder_core::{
 };
 use zinder_materialized_views::MaterializedViewRead;
 use zinder_materialized_views::{BLOCK_SUMMARY_COLUMN_FAMILY, MaterializedViewStore};
+use zinder_proto::MAX_EXPLORER_TRANSACTION_DETAIL_RESPONSE_BYTES;
 use zinder_proto::capabilities::EXPLORER_BLOCK_TRANSACTIONS_V2;
 use zinder_proto::v1::{
     chain,
@@ -38,6 +39,12 @@ use super::transaction_detail::encode_public_facts;
 const DEFAULT_MAX_PARENT_REPLAYS: usize = 256;
 /// Maximum distinct historical parent heights replayed under one canonical read guard.
 const PARENT_REPLAY_SUBBATCH_HEIGHTS: usize = 64;
+
+/// Most previous-output script bytes one `BlockTransactions` response copies.
+///
+/// The block's own facts, which its size bounds, keep the other half of the
+/// encoding limit. An input whose script does not fit keeps only its value.
+const MAX_PREVOUT_SCRIPT_RESPONSE_BYTES: usize = MAX_EXPLORER_TRANSACTION_DETAIL_RESPONSE_BYTES / 2;
 
 /// Resolved prevout amount and script for one non-coinbase input. The script
 /// is `None` for the post-quantum output a post-quantum input spends.
@@ -191,7 +198,11 @@ async fn read_block_transactions_with_budget(
             })
         })
         .flatten();
-    let transactions = encode_block_transactions(&initial.facts.transactions, &prevouts)?;
+    let transactions = encode_block_transactions(
+        &initial.facts.transactions,
+        &prevouts,
+        MAX_PREVOUT_SCRIPT_RESPONSE_BYTES,
+    )?;
 
     Ok(BlockTransactionsOutcome {
         epoch: initial.epoch,
@@ -525,7 +536,9 @@ fn insert_prevout_from_facts(
 fn encode_block_transactions(
     transactions: &[CanonicalTransactionFacts],
     prevouts: &HashMap<TransparentOutPoint, ResolvedPrevout>,
+    max_prevout_script_bytes: usize,
 ) -> Result<Vec<BlockTransaction>, Status> {
+    let mut remaining_script_bytes = max_prevout_script_bytes;
     let mut rows = Vec::with_capacity(transactions.len());
     for (idx, tx) in transactions.iter().enumerate() {
         let transaction_index = u32::try_from(idx)
@@ -548,6 +561,13 @@ fn encode_block_transactions(
             .filter(|input| !input.spent_outpoint.is_coinbase_sentinel())
             .map(|input| {
                 let spent = prevouts.get(&input.spent_outpoint);
+                let script_pub_key = spent
+                    .and_then(|(_, script)| script.as_deref())
+                    .filter(|script| script.len() <= remaining_script_bytes)
+                    .map(<[u8]>::to_vec);
+                if let Some(script) = &script_pub_key {
+                    remaining_script_bytes -= script.len();
+                }
                 TransparentInput {
                     input_index: input.input_index,
                     spent_outpoint: Some(chain::OutPoint {
@@ -557,7 +577,7 @@ fn encode_block_transactions(
                         output_index: input.spent_outpoint.output_index,
                     }),
                     value_zat: spent.map(|(zat_amount, _)| *zat_amount),
-                    script_pub_key: spent.and_then(|(_, script)| script.clone()),
+                    script_pub_key,
                 }
             })
             .collect();
@@ -888,6 +908,49 @@ mod tests {
             assert_eq!(tx_row.transparent_inputs[0].value_zat, Some(100_000));
             assert!(tx_row.transparent_inputs[0].script_pub_key.is_some());
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn prevout_scripts_past_the_response_budget_keep_their_values()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let fixture = build_parent_fixture(true)?;
+        let selector = ParsedBlockSelector::Height(fixture.target_height);
+        let initial = read_initial_block_transactions(
+            &fixture.canonical_store,
+            &BlockTransactionsQuery {
+                at_epoch_id: None,
+                selector: &selector,
+                fallback_activations: None,
+                max_parent_replays: 0,
+            },
+        )
+        .await?;
+        let prevouts = initial
+            .recorded_prevouts
+            .ok_or("the target block has a spent-output record")?;
+
+        // Each spent script is 3 bytes, so a 7-byte budget copies two.
+        let rows = encode_block_transactions(&initial.facts.transactions, &prevouts, 7)?;
+        let inputs: Vec<&TransparentInput> = rows
+            .iter()
+            .skip(1)
+            .flat_map(|row| &row.transparent_inputs)
+            .collect();
+        assert_eq!(
+            inputs
+                .iter()
+                .map(|input| input.value_zat)
+                .collect::<Vec<_>>(),
+            [Some(100_000); 4]
+        );
+        assert_eq!(
+            inputs
+                .iter()
+                .map(|input| input.script_pub_key.is_some())
+                .collect::<Vec<_>>(),
+            [true, true, false, false]
+        );
         Ok(())
     }
 

@@ -772,9 +772,11 @@ message BlockTransaction {
 
   // Transparent inputs in ascending input-index order. Each entry identifies
   // the spent outpoint and independently carries its retained value and
-  // scriptPubKey when the parent transaction fact is available. Missing parent
-  // facts remain absent, never zero or an empty script. Address decoding stays
-  // at the product edge.
+  // scriptPubKey when the parent transaction fact is available. A response
+  // copies scriptPubKeys in block order while they fit in 32,000,000 bytes,
+  // and an input whose script does not fit carries only its value. Missing
+  // facts remain absent, never zero or an empty script. Address decoding
+  // stays at the product edge.
   repeated TransparentInput transparent_inputs = 6;
 
   // Post-quantum outputs of a version 7 transaction, in output order, without
