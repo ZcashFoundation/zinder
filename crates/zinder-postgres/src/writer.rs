@@ -1009,7 +1009,7 @@ impl PostgresCanonicalWriter {
         ensure_schema_initialized(&pool).await?;
         let lease_term = acquire_writer_fence(&pool, &config.owner_id, config.lease_ttl).await?;
         let outcome = async {
-            let mut writer = load_ready_writer(ReadyWriterOpenParams {
+            let loaded = load_ready_writer(ReadyWriterOpenParams {
                 pool: pool.clone(),
                 blob_store: config.blob_store,
                 owner_id: config.owner_id.clone(),
@@ -1022,9 +1022,15 @@ impl PostgresCanonicalWriter {
                 expected_reorg: expected_reorg_policy,
             })
             .await?;
+            let mut writer = loaded.writer;
+            // A refused schedule must leave the store unchanged, so the
+            // window raise is persisted only after the schedule is admitted.
             writer
                 .admit_network_upgrade_schedule(observed_activations)
                 .await?;
+            if loaded.raises_reorg_window {
+                raise_reorg_window_blocks_txn(&writer).await?;
+            }
             Ok(writer)
         }
         .await;
@@ -3098,9 +3104,16 @@ struct ReadyWriterOpenParams {
     expected_reorg: CanonicalReorgPolicy,
 }
 
+/// A READY writer decoded under the requested reorg window, and whether that
+/// window raises the stored one, which the open has not persisted yet.
+struct LoadedReadyWriter {
+    writer: PostgresCanonicalWriter,
+    raises_reorg_window: bool,
+}
+
 async fn load_ready_writer(
     params: ReadyWriterOpenParams,
-) -> Result<PostgresCanonicalWriter, PostgresStoreError> {
+) -> Result<LoadedReadyWriter, PostgresStoreError> {
     let schema = params.pool.schema_name().to_owned();
     let row = params
         .pool
@@ -3123,7 +3136,7 @@ async fn load_ready_writer(
             schema: schema.clone(),
         })?;
 
-    let effective_reorg = admit_ready_metadata_policy(&params, &schema, &row).await?;
+    let raises_reorg_window = admit_ready_metadata_policy(&params, &schema, &row)?;
     let pred_h: i64 = row.get(4);
     let sealed_row = params
         .pool
@@ -3143,7 +3156,12 @@ async fn load_ready_writer(
         ArtifactFamily::CompactBlock,
         "sealed_tip_height",
     )?);
-    decode_ready_writer_from_row(params, effective_reorg, sealed_tip_height, &row)
+    let effective_reorg = params.expected_reorg;
+    let writer = decode_ready_writer_from_row(params, effective_reorg, sealed_tip_height, &row)?;
+    Ok(LoadedReadyWriter {
+        writer,
+        raises_reorg_window,
+    })
 }
 
 fn prepare_replacement_block_rows(
@@ -3188,11 +3206,13 @@ fn prepare_replacement_block_rows(
     Ok((prepared_blocks, all_roots))
 }
 
-async fn admit_ready_metadata_policy(
+/// Admits the stored metadata for `params` and reports whether the requested
+/// reorg window raises the stored one. It writes nothing.
+fn admit_ready_metadata_policy(
     params: &ReadyWriterOpenParams,
     schema: &str,
     row: &tokio_postgres::Row,
-) -> Result<CanonicalReorgPolicy, PostgresStoreError> {
+) -> Result<bool, PostgresStoreError> {
     if !row.get::<_, bool>(8) {
         return Err(PostgresStoreError::StoreNotReady {
             schema: schema.to_owned(),
@@ -3229,34 +3249,27 @@ async fn admit_ready_metadata_policy(
         .reorg_window_blocks()
         .cmp(&stored_reorg_u32)
     {
-        std::cmp::Ordering::Greater => {
-            raise_reorg_window_blocks_txn(
-                params,
-                schema,
-                params.expected_reorg.reorg_window_blocks(),
-            )
-            .await?;
-            Ok(params.expected_reorg)
-        }
+        std::cmp::Ordering::Greater => Ok(true),
         std::cmp::Ordering::Less => Err(PostgresStoreError::admission(format!(
             "configured reorg window {} < stored {stored_reorg_u32}",
             params.expected_reorg.reorg_window_blocks()
         ))),
-        std::cmp::Ordering::Equal => Ok(params.expected_reorg),
+        std::cmp::Ordering::Equal => Ok(false),
     }
 }
 
 async fn raise_reorg_window_blocks_txn(
-    params: &ReadyWriterOpenParams,
-    schema: &str,
-    raised_window: u32,
+    writer: &PostgresCanonicalWriter,
 ) -> Result<(), PostgresStoreError> {
-    let raised_i32 = u32_to_i32(raised_window, "reorg_window_blocks")?;
-    let schema_owned = schema.to_owned();
-    let owner_owned = params.owner_id.clone();
-    let lease_term = params.lease_term;
-    let lease_ttl = params.lease_ttl;
-    params
+    let raised_i32 = u32_to_i32(
+        writer.reorg_policy.reorg_window_blocks(),
+        "reorg_window_blocks",
+    )?;
+    let schema_owned = writer.pool.schema_name().to_owned();
+    let owner_owned = writer.owner_id.clone();
+    let lease_term = writer.lease_term;
+    let lease_ttl = writer.lease_ttl;
+    writer
         .pool
         .with_write_transaction("raising reorg_window_blocks", move |txn| {
             Box::pin(async move {

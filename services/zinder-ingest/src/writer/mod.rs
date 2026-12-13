@@ -1224,9 +1224,14 @@ mod tests {
                 .ok_or("published canonical store should reopen")?
                 .event_fence();
 
+            // The refused open requests a larger window, which it must not
+            // persist either.
             let error = open_existing_store(
                 &fork,
-                &checkpointed_writer_config(&store_path, &fork, store_tip),
+                &CanonicalWriterConfig {
+                    reorg_window_blocks: 1_000,
+                    ..checkpointed_writer_config(&store_path, &fork, store_tip)
+                },
             )
             .err()
             .ok_or("a fork activating NU8 at or below the store tip must be refused")?;
@@ -1247,6 +1252,7 @@ mod tests {
             let unchanged = open_existing_store(&public, &public_config)?
                 .ok_or("the refused store must remain available")?;
             assert_eq!(unchanged.event_fence(), fence_before);
+            assert_eq!(unchanged.reorg_policy(), CanonicalReorgPolicy::new(1)?);
             assert_eq!(unchanged.network_upgrade_activations(), Some(&public));
             assert_eq!(
                 unchanged

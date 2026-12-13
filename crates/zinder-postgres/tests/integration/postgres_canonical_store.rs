@@ -2074,11 +2074,12 @@ async fn ready_admission_refuses_a_fork_that_activates_an_upgrade_by_the_tip() -
         NetworkUpgradeActivations::new(network, entries)
     };
     let fork = fork_activating_at(tip.height)?;
+    // A refused open must not persist the larger window it requested either.
     let refused = PostgresCanonicalWriter::open_ready(
         env.writer_config("fork", 2, Duration::from_secs(60)),
         network,
         RawBlobRetention::None,
-        reorg,
+        CanonicalReorgPolicy::new(1_000)?,
         &fork,
     )
     .await;
@@ -2103,6 +2104,7 @@ async fn ready_admission_refuses_a_fork_that_activates_an_upgrade_by_the_tip() -
     )
     .await?;
     assert_eq!(reopened.event_fence(), fence);
+    assert_eq!(reopened.reorg_policy(), reorg);
     reopened.release_lease().await?;
     let schedule = admitted_schedule(&env, network).await?;
     assert_eq!(schedule.revision(), 1);
