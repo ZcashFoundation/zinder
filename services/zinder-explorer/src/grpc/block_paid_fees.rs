@@ -5,8 +5,8 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use tokio_stream::StreamExt as _;
 use tonic::Status;
 use zinder_core::{
-    BlockHash, BlockHeight, CanonicalTransactionFacts, ChainEpoch, PendingTransactionFee,
-    TransactionFeeBasis, TransactionId, TransparentOutPoint,
+    BlockHash, BlockHeight, BlockId, CanonicalTransactionFacts, ChainEpoch, PendingTransactionFee,
+    TransactionFeeBasis, TransactionId, TransparentOutPoint, block_spent_outpoints,
 };
 use zinder_proto::v1::explorer::{BlockSummary, CoinbaseTransactionSummary};
 use zinder_query::CanonicalReader;
@@ -371,6 +371,7 @@ async fn hydrate_subbatch(
         .collect();
     let mut block_fee_inputs: Vec<Option<BlockFeeInputs>> = Vec::with_capacity(chunk_matched.len());
     block_fee_inputs.resize_with(chunk_matched.len(), || None);
+    let mut spent_outpoints: Vec<Vec<TransparentOutPoint>> = vec![Vec::new(); chunk_matched.len()];
     let mut known_paid_fees: Vec<Option<u64>> = vec![None; chunk_matched.len()];
 
     let mut stream = reader.stream_block_replay_facts_at_heights(heights);
@@ -393,20 +394,34 @@ async fn hydrate_subbatch(
         chunk_coinbases[idx] = encode_coinbase_summary(&facts)?;
         match RetainedBlockFees::retain(&facts.transactions, offset + idx, budget) {
             Some(RetainedBlockFees::Total(paid_fees)) => known_paid_fees[idx] = paid_fees,
-            Some(RetainedBlockFees::Inputs(fee_inputs)) => block_fee_inputs[idx] = Some(fee_inputs),
+            Some(RetainedBlockFees::Inputs(fee_inputs)) => {
+                spent_outpoints[idx] = block_spent_outpoints(&facts)
+                    .map(|(outpoint, _)| outpoint)
+                    .collect();
+                block_fee_inputs[idx] = Some(fee_inputs);
+            }
             None => {}
         }
         idx += 1;
     }
 
-    let external_prevouts = resolve_subbatch_external_prevouts(
+    let mut external_prevouts = read_recorded_prevouts(
         reader.as_ref(),
-        verified_epoch.visible_tip_height,
-        offset,
+        chunk_matched,
+        &spent_outpoints,
         &mut block_fee_inputs,
-        budget,
     )
     .await?;
+    external_prevouts.extend(
+        resolve_subbatch_external_prevouts(
+            reader.as_ref(),
+            verified_epoch.visible_tip_height,
+            offset,
+            &mut block_fee_inputs,
+            budget,
+        )
+        .await?,
+    );
 
     for (((_, _, _, summary), fee_inputs), known_paid_fees) in chunk_matched
         .iter_mut()
@@ -423,6 +438,64 @@ async fn hydrate_subbatch(
 }
 
 type TxLocationMap = HashMap<TransactionId, (BlockHeight, BlockHash)>;
+
+/// Reads the spent-output record of each sub-batch block that spends an
+/// output from an earlier block, and returns the values the records hold.
+///
+/// `spent_outpoints` lists each block's outpoints in record order. A block
+/// with a record needs no parent replay, so its external outpoints are
+/// cleared; a block without one keeps them for the bounded parent replay.
+async fn read_recorded_prevouts(
+    reader: &dyn CanonicalReader,
+    chunk_matched: &[(BlockHeight, BlockHash, u32, BlockSummary)],
+    spent_outpoints: &[Vec<TransparentOutPoint>],
+    block_fee_inputs: &mut [Option<BlockFeeInputs>],
+) -> Result<HashMap<TransparentOutPoint, u64>, Status> {
+    let pending: Vec<(usize, BlockId)> = block_fee_inputs
+        .iter()
+        .zip(chunk_matched)
+        .enumerate()
+        .filter(|(_, (inputs, _))| {
+            inputs
+                .as_ref()
+                .is_some_and(|inputs| !inputs.external_outpoints.is_empty())
+        })
+        .map(|(index, (_, (height, hash, _, _)))| (index, BlockId::new(*height, *hash)))
+        .collect();
+    if pending.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let heights: Vec<BlockHeight> = pending.iter().map(|(_, block)| block.height).collect();
+    let records = reader
+        .block_spent_outputs_at_heights(&heights)
+        .await
+        .map_err(internal_storage_error)?;
+    let mut values = HashMap::new();
+    for ((index, block), record) in pending.into_iter().zip(records) {
+        let Some(record) = record else {
+            continue;
+        };
+        let (Some(outpoints), Some(Some(inputs))) =
+            (spent_outpoints.get(index), block_fee_inputs.get_mut(index))
+        else {
+            continue;
+        };
+        if record.block != block || record.spent_outputs.len() != outpoints.len() {
+            return Err(ExplorerError::unsatisfied_precondition(
+                "canonical spent-output record disagrees with its block",
+            )
+            .into());
+        }
+        values.extend(
+            outpoints
+                .iter()
+                .copied()
+                .zip(record.spent_outputs.iter().map(|spent| spent.value_zat)),
+        );
+        inputs.external_outpoints.clear();
+    }
+    Ok(values)
+}
 
 async fn resolve_subbatch_external_prevouts(
     reader: &dyn CanonicalReader,
@@ -788,6 +861,18 @@ mod tests {
     }
 
     fn build_multi_block_fee_fixture() -> Result<MultiBlockFeeFixture, Box<dyn std::error::Error>> {
+        build_fee_fixture(SpentOutputRecord::Absent)
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum SpentOutputRecord {
+        Absent,
+        Recorded,
+    }
+
+    fn build_fee_fixture(
+        record: SpentOutputRecord,
+    ) -> Result<MultiBlockFeeFixture, Box<dyn std::error::Error>> {
         let mut chain = ChainFixture::new(Network::ZcashRegtest).extend_blocks(4);
         let blocks = chain.blocks().to_vec();
         let cb1_txid = TransactionId::from_bytes([0x11; 32]);
@@ -839,8 +924,14 @@ mod tests {
             },
         );
 
-        let mut store_fixture =
-            WalletServingStoreFixture::from_chain(&chain, &sample_regtest_upgrade_activations())?;
+        let writer = zinder_testkit::CanonicalWriterFixture::publish(
+            &zinder_testkit::CanonicalBaseline::new(&chain),
+            &sample_regtest_upgrade_activations(),
+        )?;
+        if record == SpentOutputRecord::Recorded {
+            writer.record_spent_outputs()?;
+        }
+        let mut store_fixture = writer.into_serving_store_fixture()?;
         let (canonical_reader, _wallet_reader) = store_fixture.take_readers()?;
         let epoch = canonical_reader.chain_epoch()?;
         let headers = blocks
@@ -945,6 +1036,26 @@ mod tests {
         )
         .await?;
         assert_eq!(parent_fees, vec![Some(0), Some(10_000), None, None]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn recorded_spent_outputs_resolve_paid_fees_without_parent_replays()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let fixture = build_fee_fixture(SpentOutputRecord::Recorded)?;
+        let paid_fees = hydrate_with_budget_for_test(
+            &fixture,
+            FeeHydrationBudget {
+                subbatch_blocks: 2,
+                remaining_parent_replays: 0,
+                ..FeeHydrationBudget::default()
+            },
+        )
+        .await?;
+        assert_eq!(
+            paid_fees,
+            vec![Some(0), Some(10_000), Some(5_000), Some(3_000)]
+        );
         Ok(())
     }
 

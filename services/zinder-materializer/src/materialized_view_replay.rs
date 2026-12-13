@@ -52,10 +52,8 @@ use zinder_store::{
 };
 
 use crate::{
-    CanonicalBlockContextReader, MaterializedViewReplayConfig, MaterializerError, PrevoutCache,
-    canonical_block_context::{
-        DEFAULT_PREVOUT_CACHE_MAX_OUTPUTS, PREVOUT_CACHE_WARMUP_MIN_REMAINING_BLOCKS,
-    },
+    CanonicalBlockContextReader, MaterializedViewReplayConfig, MaterializerError,
+    canonical_block_context::spends_recorded_through,
     error::{error_class, outcome_status},
     replay_schedule::{ViewBackfillGate, nonzero_u32, sleep_or_cancel},
     require_genesis_complete_history,
@@ -716,54 +714,8 @@ pub struct MaterializedViewTailer {
     /// Stall duration after which a consumer cursor that has not advanced is
     /// reported through [`ReadinessCause::CursorAtRisk`].
     pub cursor_at_risk_warning: Duration,
-    /// Spent-output memory replay keeps between passes.
-    pub prevout_caches: ReplayPrevoutCaches,
     /// Free-space floor on the store volume, or `None` when the guard is off.
     pub volume_space_guard: Option<Arc<VolumeSpaceGuard>>,
-}
-
-/// Spent-output memory the tailer keeps between replay passes.
-///
-/// Replay and the transparent-address ranking build walk different heights, so
-/// each has its own [`PrevoutCache`]. A cache holds memory only while there is
-/// history to walk. Each empties while its walker is paused, which returns its
-/// memory under memory pressure, and is not warmed again afterwards. The
-/// replay cache also empties once replay reaches the canonical fence, and the
-/// ranking cache once no ranking build is pending.
-#[derive(Debug)]
-pub struct ReplayPrevoutCaches {
-    replay: Mutex<PrevoutCache>,
-    ranking_build: Mutex<PrevoutCache>,
-}
-
-impl ReplayPrevoutCaches {
-    /// Creates empty caches that each hold at most `max_outputs_per_cache`.
-    #[must_use]
-    pub fn new(max_outputs_per_cache: usize) -> Self {
-        Self {
-            replay: Mutex::new(
-                PrevoutCache::new(max_outputs_per_cache).with_metrics_label("replay"),
-            ),
-            ranking_build: Mutex::new(
-                PrevoutCache::new(max_outputs_per_cache).with_metrics_label("ranking_build"),
-            ),
-        }
-    }
-
-    fn release_replay(&self) {
-        self.replay.lock().release_for_pause();
-    }
-
-    fn release_ranking_build(&self) {
-        self.ranking_build.lock().release_for_pause();
-    }
-}
-
-impl Default for ReplayPrevoutCaches {
-    /// Caches sized to keep each hash table within about 375 MB.
-    fn default() -> Self {
-        Self::new(DEFAULT_PREVOUT_CACHE_MAX_OUTPUTS)
-    }
 }
 
 impl MaterializedViewTailer {
@@ -814,13 +766,7 @@ impl MaterializedViewTailer {
         let canonical = self.canonical.read();
         self.replay_event_only_consumers(&canonical, pass)?;
         self.join_transparent_address_ranking_at_genesis(&canonical)?;
-        self.replay_block_consumers(&canonical, pass)?;
-        if pass.budget.applied_state.is_paused() {
-            self.prevout_caches.release_replay();
-        } else if matches!(self.replay_caught_up(&canonical), Ok(true)) {
-            self.prevout_caches.replay.lock().clear();
-        }
-        Ok(())
+        self.replay_block_consumers(&canonical, pass)
     }
 
     /// Replays retained transitions into the block-keyed consumers, then
@@ -1195,11 +1141,8 @@ impl MaterializedViewTailer {
     /// records the post-batch state, and its first page commits the revert,
     /// so an interrupted transition resumes at its recorded next height and
     /// never reverts twice. Returns [`TransitionOutcome::Yielded`] when the
-    /// pass stops before the last page.
-    #[allow(
-        clippy::significant_drop_tightening,
-        reason = "the hydrator borrows the locked replay cache for every page of the range"
-    )]
+    /// pass stops before the last page, including when the next page's spent
+    /// outputs are not recorded yet.
     fn dispatch_committed_range(
         &self,
         canonical: &RocksDbCanonicalSecondary,
@@ -1217,23 +1160,7 @@ impl MaterializedViewTailer {
         if !resume.revert_pending && pass.waits_for_ranking_build(self, canonical) {
             return Ok(TransitionOutcome::Yielded);
         }
-        let mut prevouts = self.prevout_caches.replay.lock();
-        let mut hydrator = CanonicalBlockContextReader::with_prevout_cache(
-            canonical,
-            &self.activations,
-            &mut prevouts,
-        );
-        if !resume.revert_pending
-            && block_count(BlockHeightRange::inclusive(resume.start, committed.end))
-                >= PREVOUT_CACHE_WARMUP_MIN_REMAINING_BLOCKS
-            && let Some(below) = resume.start.value().checked_sub(1)
-            && !hydrator.warm_prevout_cache(BlockHeight::new(below), &mut || {
-                self.persist_status_when_due(canonical, pass);
-                pass.warm_up_window()
-            })?
-        {
-            return Ok(TransitionOutcome::Yielded);
-        }
+        let mut hydrator = CanonicalBlockContextReader::new(canonical, &self.activations);
         let mut next_height = resume.start;
         let mut first_page = true;
         while next_height <= committed.end {
@@ -1244,7 +1171,15 @@ impl MaterializedViewTailer {
             {
                 return Ok(TransitionOutcome::Yielded);
             }
-            let page = replay_page(next_height, committed.end, effective_limits.batch_blocks)?;
+            // Ingest records each block's spent outputs behind its commit, so
+            // a page ends at the record and a later pass hydrates the rest.
+            let Some(hydratable_end) = spends_recorded_through(canonical)?
+                .map(|recorded| recorded.min(committed.end))
+                .filter(|end| *end >= next_height)
+            else {
+                return Ok(TransitionOutcome::Yielded);
+            };
+            let page = replay_page(next_height, hydratable_end, effective_limits.batch_blocks)?;
             let hydrate_started_at = Instant::now();
             let contexts_outcome = hydrator.read_block_commit_contexts(page);
             record_materialized_view_replay_stage(
@@ -1876,14 +1811,6 @@ fn block_is_canonical(
     ))
 }
 
-/// Returns how many heights `range` spans, or zero for an empty range.
-const fn block_count(range: BlockHeightRange) -> u32 {
-    match range.end.value().checked_sub(range.start.value()) {
-        Some(distance) => distance.saturating_add(1),
-        None => 0,
-    }
-}
-
 fn replay_page(
     start: BlockHeight,
     end: BlockHeight,
@@ -2015,9 +1942,7 @@ async fn run_materialized_view_tailer(
     loop {
         let effective_limits = budget.evaluate_current();
         tailer.refresh_replay_status(&backfill_gate, effective_limits, poll_interval);
-        if effective_limits.state.is_paused() {
-            tailer.prevout_caches.release_replay();
-        } else {
+        if !effective_limits.state.is_paused() {
             budget = run_materialized_view_tailer_pass(&tailer, budget, &ranking_build).await;
         }
         if let Some(cursor_risk) = cursor_risk.as_mut() {
@@ -2268,14 +2193,6 @@ impl ReplayPass {
         }
     }
 
-    /// Records that a ranking build warm-up toward `target` left its cache at
-    /// `reached`.
-    fn record_ranking_build_warm_up(&self, target: BlockHeight, reached: BlockHeight) {
-        if let Some(progress) = &self.ranking_build {
-            progress.record_warm_up(target, reached);
-        }
-    }
-
     /// Returns whether replay leaves the next page to a ranking build that
     /// trails it, so the build can join the views instead of chasing them.
     ///
@@ -2314,17 +2231,6 @@ impl ReplayPass {
 
     fn yields(&mut self) -> bool {
         self.budget.is_cancelled() || self.evaluate().state.is_paused()
-    }
-
-    /// Returns how many heights the next prevout-cache warm-up window may
-    /// span, which is one replay page under the current limits, or `None`
-    /// when the pass yields.
-    fn warm_up_window(&mut self) -> Option<u32> {
-        if self.budget.is_cancelled() {
-            return None;
-        }
-        let limits = self.evaluate();
-        (!limits.state.is_paused()).then_some(limits.batch_blocks)
     }
 
     /// Throttles the in-pass status refresh so a from-genesis rebuild keeps the

@@ -9,8 +9,8 @@ use std::{
 use async_trait::async_trait;
 use zinder_core::{
     BlockBlobArtifact, BlockFinalNoteCommitmentRoots, BlockHash, BlockHeaderArtifact, BlockHeight,
-    BlockHeightRange, BlockId, CanonicalBlockFacts, CanonicalHistoryBounds, ChainEpoch,
-    ChainEpochId, CompactBlock, DisplacedBlock, DisplacedBlockArchiveCoverage,
+    BlockHeightRange, BlockId, BlockSpentOutputs, CanonicalBlockFacts, CanonicalHistoryBounds,
+    ChainEpoch, ChainEpochId, CompactBlock, DisplacedBlock, DisplacedBlockArchiveCoverage,
     FinalNoteCommitmentRoot, Network, NetworkUpgradeActivations, SubtreeRootArtifact,
     SubtreeRootRange, TransactionId, TransactionLocation,
 };
@@ -437,6 +437,13 @@ impl CanonicalReader for ServedCanonicalReader {
         heights: Vec<BlockHeight>,
     ) -> CanonicalReplayFactsStream<'_> {
         delegate_served_reader!(self, stream_block_replay_facts_at_heights(heights))
+    }
+
+    async fn block_spent_outputs_at_heights(
+        &self,
+        heights: &[BlockHeight],
+    ) -> Result<Vec<Option<BlockSpentOutputs>>, StorageReadError> {
+        delegate_served_reader!(self, block_spent_outputs_at_heights(heights)).await
     }
 
     async fn stored_final_note_commitment_roots_in_range(

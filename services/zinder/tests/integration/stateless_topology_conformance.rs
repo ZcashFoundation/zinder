@@ -28,9 +28,7 @@ use zinder_compat_lightwalletd::LightwalletdGrpcAdapter;
 use zinder_core::{BlockHeight, Network, TransactionId, wire::encode_zinder_native_chain_name};
 use zinder_explorer::{ExplorerQueryGrpcAdapter, ExplorerServerInfoSettings};
 use zinder_materialized_views::{MaterializedViewStore, MaterializedViewStoreOptions};
-use zinder_materializer::{
-    MaterializedViewReplayConfig, MaterializedViewTailer, ReplayPrevoutCaches,
-};
+use zinder_materializer::{MaterializedViewReplayConfig, MaterializedViewTailer};
 use zinder_proto::{
     compat::lightwalletd::{self, compact_tx_streamer_client::CompactTxStreamerClient},
     v1::{
@@ -115,8 +113,10 @@ pub(super) fn build_fixture_chain() -> eyre::Result<ChainFixture> {
 }
 
 pub(super) fn prepare_materialized_views(
-    canon_path: &Path,
+    writer: &CanonicalWriterFixture,
 ) -> eyre::Result<(TempDir, MaterializedViewStore)> {
+    writer.record_spent_outputs()?;
+    let canon_path = writer.canonical_primary_path();
     let activations = Arc::new(sample_regtest_upgrade_activations());
     let mv_tail_dir = TempDir::new()?;
     let canon_sec = RocksDbCanonicalSecondary::open_ready_adopting_writer_schedule(
@@ -136,7 +136,6 @@ pub(super) fn prepare_materialized_views(
         reorg_window_blocks: TEST_REORG_WINDOW,
         chain_event_retention_window: Some(Duration::from_hours(168)),
         cursor_at_risk_warning: Duration::from_hours(24),
-        prevout_caches: ReplayPrevoutCaches::default(),
         volume_space_guard: None,
     }
     .catch_up()?;
@@ -815,7 +814,7 @@ async fn two_stateless_reader_replicas_serve_consistent_grpc_grpc_web_explorer_a
     let mut writer =
         CanonicalWriterFixture::publish(&CanonicalBaseline::new(&chain), &activations)?;
     let canon_path = writer.canonical_primary_path().to_path_buf();
-    let (_mv_tail_dir, _mv_store) = prepare_materialized_views(&canon_path)?;
+    let (_mv_tail_dir, _mv_store) = prepare_materialized_views(&writer)?;
     let ingest_fixture = IngestControlFixture::spawn(Network::ZcashRegtest).await?;
     let cancel = CancellationToken::new();
 

@@ -38,7 +38,7 @@ use zinder_materialized_views::{
 };
 use zinder_materializer::{
     CanonicalBlockContextReader, MaterializedViewReplayConfig, MaterializedViewTailer,
-    MaterializerError, ReplayPrevoutCaches, TransparentAddressRankingBuildStep, VolumeSpaceGuard,
+    MaterializerError, TransparentAddressRankingBuildStep, VolumeSpaceGuard,
     spawn_materialized_view_tailer_task,
 };
 use zinder_proto::v1::chain::{MaterializedViewHealth, MaterializedViewStatus};
@@ -48,7 +48,7 @@ use zinder_store::{
     CanonicalBaselinePublication, CanonicalEventHistoryRequest, CanonicalReorgPolicy,
     CanonicalStoreBuildPlan, ChainEpochCommitted, ChainEvent, ChainRangeReverted,
     RocksDbCanonicalBuilder, RocksDbCanonicalSecondary, RocksDbCanonicalStore,
-    RocksDbResourceBudget,
+    RocksDbResourceBudget, SpentOutputResolver,
 };
 use zinder_testkit::{
     LogCapture, MockNodeSource, recompute_block_merkle_root, sample_regtest_upgrade_activations,
@@ -1597,6 +1597,7 @@ impl CanonicalHarness {
             UnixTimestampMillis::new(1_783_933_200_000),
         ))?;
         let store = validated.publish_baseline(publication)?;
+        store.record_spent_outputs_through_visible_tip(&mut SpentOutputResolver::default())?;
         let canonical = open_secondary(&store_path, temporary.path(), &activations, reorg_window)?;
         Ok(Self {
             blocks,
@@ -1618,7 +1619,6 @@ impl CanonicalHarness {
             reorg_window_blocks: self.reorg_window,
             chain_event_retention_window: Some(Duration::from_hours(168)),
             cursor_at_risk_warning: Duration::from_hours(24),
-            prevout_caches: ReplayPrevoutCaches::default(),
             volume_space_guard: None,
         }
     }
@@ -1675,7 +1675,9 @@ impl CanonicalHarness {
             &readiness,
             &cancel,
         );
-        self.store = Some(follow_canonical_tip(store, follower).await?);
+        let store = follow_canonical_tip(store, follower).await?;
+        store.record_spent_outputs_through_visible_tip(&mut SpentOutputResolver::default())?;
+        self.store = Some(store);
         Ok(())
     }
 

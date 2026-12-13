@@ -383,19 +383,11 @@ This series appears with or without fallbacks.
 | `zinder_materialized_view_write_bytes_total` | counter | `consumer`, `source` | Bytes written to the view store. |
 | `zinder_materialized_view_tailer_ticks_total` | counter | `status`, `error_class` | Iterations of the loop that follows new chain events. |
 | `zinder_materialized_view_tailer_tick_duration_seconds` | histogram | `status`, `error_class` | Duration of each iteration. |
-| `zinder_materialized_view_prevout_resolutions_total` | counter | `source`, `cache` | Spent outputs resolved, by where they were found: `range`, `cache`, or `canonical`. |
-| `zinder_materialized_view_prevout_block_reads_total` | counter | `cache` | Canonical blocks read to resolve spent outputs. |
-| `zinder_materialized_view_prevout_cache_outputs` | gauge | `cache` | Unspent outputs held by the `replay` or `ranking_build` cache. |
-| `zinder_materialized_view_prevout_cache_evicted_outputs_total` | counter | `cache` | Outputs evicted to stay within the cache bound. |
 | `zinder_materialized_view_transparent_address_ranking_build_pending` | gauge | | 1 while a transparent-address ranking build is pending. |
 | `zinder_materialized_view_transparent_address_ranking_build_height` | gauge | | Height the ranking build has applied. |
 | `zinder_materialized_view_transparent_address_ranking_build_target_height` | gauge | | Height the ranking build is moving toward. |
 | `zinder_materialized_view_replay_waiting_for_ranking_build` | gauge | | 1 while replay waits for the ranking build to catch up. |
 | `zinder_materialized_view_rocksdb_property` | gauge | `consumer`, `property`, `store_role` | RocksDB properties of the view store. |
-
-A `canonical` share of `zinder_materialized_view_prevout_resolutions_total`
-that stays high after warm-up, with a rising eviction count, means the cache
-is too small for the range being replayed.
 
 ### Process memory
 

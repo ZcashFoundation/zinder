@@ -13,7 +13,7 @@ use zinder_materialized_views::{
 };
 use zinder_proto::v1::explorer::PrevoutResolutionStatus;
 use zinder_source::parse_transparent_receiver;
-use zinder_store::RocksDbResourceBudget;
+use zinder_store::{CanonicalStoreError, RocksDbResourceBudget};
 
 use zinder_core::{
     BlockHeight, BlockHeightRange, Network, TransactionId, TransparentOutPoint,
@@ -159,34 +159,45 @@ fn assert_post_quantum_inputs_resolve(
     Ok(())
 }
 
-#[tokio::test]
-async fn a_post_quantum_input_naming_a_script_output_fails_hydration() -> Result<(), Box<dyn Error>>
-{
-    let chain = Nu8RegtestChain::load()?;
-    let funding = funding_transaction(&chain)?;
-    let forged = chain.with_renamed_outpoint(
-        POST_QUANTUM_SPEND_HEIGHT,
-        1,
-        TransparentOutPoint::new(funding, 1),
-        TransparentOutPoint::new(funding, 0),
-    )?;
-    let harness =
-        CanonicalHarness::publish_chain(forged.source_blocks().clone(), forged.activations())
-            .await?;
+/// Recording refuses `forged`, whose block at `spend_height` spends
+/// `outpoint` with the wrong kind of input, so no block from height 1 through
+/// the spend hydrates.
+async fn assert_forged_spend_is_never_recorded(
+    forged: &Nu8RegtestChain,
+    spend_height: BlockHeight,
+    outpoint: TransparentOutPoint,
+    reason_fragment: &str,
+) -> Result<(), Box<dyn Error>> {
+    let mut harness = CanonicalHarness::publish_chain_unrecorded(
+        forged.source_blocks().clone(),
+        forged.activations(),
+    )
+    .await?;
 
-    for first_height in [POST_QUANTUM_SPEND_HEIGHT, BlockHeight::new(1)] {
-        let range = BlockHeightRange::inclusive(first_height, POST_QUANTUM_SPEND_HEIGHT);
-        let error = hydrate(&harness, &forged, range)
+    let refusal = harness
+        .record_spent_outputs()
+        .err()
+        .ok_or("recording must refuse the forged spend")?;
+    assert!(
+        matches!(
+            refusal.downcast_ref::<CanonicalStoreError>(),
+            Some(CanonicalStoreError::SpentOutputUnresolved { outpoint: refused, reason })
+                if *refused == outpoint && reason.contains(reason_fragment)
+        ),
+        "{refusal:?}"
+    );
+    assert_eq!(harness.secondary().spent_outputs_recorded_through()?, None);
+    for first_height in [spend_height, BlockHeight::new(1)] {
+        let range = BlockHeightRange::inclusive(first_height, spend_height);
+        let error = hydrate(&harness, forged, range)
             .err()
-            .ok_or("hydration must refuse the forged spend")?;
+            .ok_or("hydration must refuse an unrecorded block")?;
         assert!(
             matches!(
                 &error,
-                MaterializerError::TransparentPrevoutUnresolved {
-                    transaction_id,
-                    output_index: 0,
-                    reason,
-                } if *transaction_id == funding && reason.contains("names a script output")
+                MaterializerError::CanonicalStore(CanonicalStoreError::SpentOutputsNotRecorded {
+                    height
+                }) if *height == first_height
             ),
             "{error:?}"
         );
@@ -195,7 +206,28 @@ async fn a_post_quantum_input_naming_a_script_output_fails_hydration() -> Result
 }
 
 #[tokio::test]
-async fn a_script_input_naming_a_post_quantum_coin_fails_hydration() -> Result<(), Box<dyn Error>> {
+async fn a_post_quantum_input_naming_a_script_output_is_never_recorded()
+-> Result<(), Box<dyn Error>> {
+    let chain = Nu8RegtestChain::load()?;
+    let funding = funding_transaction(&chain)?;
+    let forged = chain.with_renamed_outpoint(
+        POST_QUANTUM_SPEND_HEIGHT,
+        1,
+        TransparentOutPoint::new(funding, 1),
+        TransparentOutPoint::new(funding, 0),
+    )?;
+    assert_forged_spend_is_never_recorded(
+        &forged,
+        POST_QUANTUM_SPEND_HEIGHT,
+        TransparentOutPoint::new(funding, 0),
+        "names a script output",
+    )
+    .await
+}
+
+#[tokio::test]
+async fn a_script_input_naming_a_post_quantum_coin_is_never_recorded() -> Result<(), Box<dyn Error>>
+{
     let chain = Nu8RegtestChain::load()?;
     let funding = funding_transaction(&chain)?;
     let script_spend = decode_block(
@@ -220,28 +252,13 @@ async fn a_script_input_naming_a_post_quantum_coin_fails_hydration() -> Result<(
         spent,
         TransparentOutPoint::new(funding, 1),
     )?;
-    let harness =
-        CanonicalHarness::publish_chain(forged.source_blocks().clone(), forged.activations())
-            .await?;
-
-    for first_height in [SCRIPT_SPEND_HEIGHT, BlockHeight::new(1)] {
-        let range = BlockHeightRange::inclusive(first_height, SCRIPT_SPEND_HEIGHT);
-        let error = hydrate(&harness, &forged, range)
-            .err()
-            .ok_or("hydration must refuse the forged spend")?;
-        assert!(
-            matches!(
-                &error,
-                MaterializerError::TransparentPrevoutUnresolved {
-                    transaction_id,
-                    output_index: 1,
-                    reason,
-                } if *transaction_id == funding && reason.contains("post-quantum coin")
-            ),
-            "{error:?}"
-        );
-    }
-    Ok(())
+    assert_forged_spend_is_never_recorded(
+        &forged,
+        SCRIPT_SPEND_HEIGHT,
+        TransparentOutPoint::new(funding, 1),
+        "post-quantum coin",
+    )
+    .await
 }
 
 /// Explorer views replayed over the whole fixture chain match the node.

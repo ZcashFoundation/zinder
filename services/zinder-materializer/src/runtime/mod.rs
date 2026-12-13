@@ -23,10 +23,10 @@ use zinder_store::{
 
 use crate::{
     DEFAULT_MATERIALIZED_VIEW_TAILER_POLL_INTERVAL, MaterializedViewReplayConfig,
-    MaterializedViewTailer, MaterializerError, ReplayPrevoutCaches, SettledBackfillConfig,
-    SettledBackfillContext, ViewBackfillGate, VolumeSpaceGuard,
-    open_primary_materialized_view_store, require_genesis_complete_history,
-    seed_backfill_owned_consumer_cursors, spawn_conventional_fee_distribution_backfill_task,
+    MaterializedViewTailer, MaterializerError, SettledBackfillConfig, SettledBackfillContext,
+    ViewBackfillGate, VolumeSpaceGuard, open_primary_materialized_view_store,
+    require_genesis_complete_history, seed_backfill_owned_consumer_cursors,
+    spawn_conventional_fee_distribution_backfill_task,
     spawn_materialized_view_replay_budget_metrics_task, spawn_materialized_view_tailer_task,
     spawn_transaction_component_backfill_task, spawn_undo_index_pruning_task,
     spawn_writer_phase_observer, wait_for_view_work_admission,
@@ -322,7 +322,6 @@ async fn materialize(
             reorg_window_blocks: reorg_policy.reorg_window_blocks(),
             chain_event_retention_window: config.retention.chain_event_window(),
             cursor_at_risk_warning: config.retention.cursor_at_risk_warning(),
-            prevout_caches: ReplayPrevoutCaches::default(),
             volume_space_guard,
         },
         DEFAULT_MATERIALIZED_VIEW_TAILER_POLL_INTERVAL,

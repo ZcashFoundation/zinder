@@ -435,9 +435,8 @@ MemoryMax=4G
 ```
 
 The materializer's memory governor takes `MemoryHigh` as its budget and pauses
-replay before the limit. Size both from what the host can spare: the spend
-caches use up to about 375 MB each for replay and for a ranking build, and the
-view store's RocksDB caches come on top. After the first build, watch
+replay before the limit. Size both from what the host can spare: most of the
+materializer's memory is the view store's RocksDB caches. After the first build, watch
 `zinder_materialized_view_replay_memory_budget_bytes` and the unit's memory use
 and adjust.
 

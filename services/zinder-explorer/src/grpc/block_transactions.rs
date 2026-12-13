@@ -6,8 +6,8 @@ use tokio_stream::StreamExt as _;
 use tonic::{Request, Response, Status};
 use zinder_core::{
     BlockFinalNoteCommitmentRoots as CoreFinalRoots, BlockHash, BlockHeight, BlockHeightRange,
-    CanonicalBlockFacts, CanonicalTransactionFacts, ChainEpoch, NetworkUpgradeActivations,
-    TransactionId, TransactionLocation, TransparentOutPoint,
+    BlockId, CanonicalBlockFacts, CanonicalTransactionFacts, ChainEpoch, NetworkUpgradeActivations,
+    TransactionId, TransactionLocation, TransparentOutPoint, block_spent_outpoints,
     wire::{decode_rpc_block_hash_hex, encode_height_key_ascending, encode_rpc_transaction_id_hex},
 };
 use zinder_materialized_views::MaterializedViewRead;
@@ -71,6 +71,8 @@ struct InitialBlockTransactionsRead {
     height: BlockHeight,
     facts: CanonicalBlockFacts,
     final_roots: Option<WireFinalRoots>,
+    /// Every output the block spends, when its spent-output record exists.
+    recorded_prevouts: Option<HashMap<TransparentOutPoint, ResolvedPrevout>>,
     location_by_txid: HashMap<TransactionId, TransactionLocation>,
     first_retained: BlockHeight,
 }
@@ -146,7 +148,7 @@ async fn read_block_transactions_with_budget(
     mv_store: &MaterializedViewStore,
     query: &BlockTransactionsQuery<'_>,
 ) -> Result<BlockTransactionsOutcome, Status> {
-    let initial = read_initial_block_transactions(canonical_store, query).await?;
+    let mut initial = read_initial_block_transactions(canonical_store, query).await?;
     let mv_store_owned = mv_store.clone();
     let height = initial.height;
     let block_header = initial.facts.block_header.clone();
@@ -159,21 +161,26 @@ async fn read_block_transactions_with_budget(
         ExplorerError::internal(format!("materialized view read task failed: {error}"))
     })??;
 
-    let (intra_block_needed, external_by_height) = partition_needed_prevouts(
-        &initial.facts.transactions,
-        &initial.location_by_txid,
-        initial.height,
-        initial.epoch.visible_tip_height,
-        initial.first_retained,
-    );
-    let (prevouts, parent_budget_exhausted) = resolve_block_prevouts_bounded(
-        canonical_store,
-        &initial,
-        intra_block_needed,
-        &external_by_height,
-        query.max_parent_replays,
-    )
-    .await?;
+    let (prevouts, parent_budget_exhausted) =
+        if let Some(prevouts) = initial.recorded_prevouts.take() {
+            (prevouts, false)
+        } else {
+            let (intra_block_needed, external_by_height) = partition_needed_prevouts(
+                &initial.facts.transactions,
+                &initial.location_by_txid,
+                initial.height,
+                initial.epoch.visible_tip_height,
+                initial.first_retained,
+            );
+            resolve_block_prevouts_bounded(
+                canonical_store,
+                &initial,
+                intra_block_needed,
+                &external_by_height,
+                query.max_parent_replays,
+            )
+            .await?
+        };
 
     summary.paid_fees_collected_zat = (!parent_budget_exhausted)
         .then(|| {
@@ -214,7 +221,12 @@ async fn read_initial_block_transactions(
         })?;
     let final_roots =
         read_block_final_roots(reader.as_ref(), height, query.fallback_activations).await?;
-    let parent_txids = collect_unique_parent_txids(&facts.transactions);
+    let recorded_prevouts = read_recorded_block_prevouts(reader.as_ref(), &facts).await?;
+    let parent_txids = if recorded_prevouts.is_some() {
+        Vec::new()
+    } else {
+        collect_unique_parent_txids(&facts.transactions)
+    };
     let location_by_txid = if parent_txids.is_empty() {
         HashMap::new()
     } else {
@@ -235,9 +247,49 @@ async fn read_initial_block_transactions(
         height,
         facts,
         final_roots,
+        recorded_prevouts,
         location_by_txid,
         first_retained,
     })
+}
+
+/// Reads every output `facts` spends from the block's spent-output record, or
+/// `None` when the reader holds no complete record for the block.
+async fn read_recorded_block_prevouts(
+    reader: &dyn CanonicalReader,
+    facts: &CanonicalBlockFacts,
+) -> Result<Option<HashMap<TransparentOutPoint, ResolvedPrevout>>, Status> {
+    let header = &facts.block_header;
+    let Some(record) = reader
+        .block_spent_outputs_at_heights(&[header.height])
+        .await
+        .map_err(internal_storage_error)?
+        .pop()
+        .flatten()
+    else {
+        return Ok(None);
+    };
+    let outpoints: Vec<TransparentOutPoint> = block_spent_outpoints(facts)
+        .map(|(outpoint, _)| outpoint)
+        .collect();
+    if record.block != BlockId::new(header.height, header.block_hash)
+        || record.spent_outputs.len() != outpoints.len()
+    {
+        return Err(ExplorerError::unsatisfied_precondition(
+            "canonical spent-output record disagrees with its block",
+        )
+        .into());
+    }
+    Ok(Some(
+        outpoints
+            .into_iter()
+            .zip(record.spent_outputs)
+            .map(|(outpoint, spent)| {
+                let script_pub_key = spent.lock.script_pub_key().map(<[u8]>::to_vec);
+                (outpoint, (spent.value_zat, script_pub_key))
+            })
+            .collect(),
+    ))
 }
 
 fn read_validated_block_summary(
@@ -623,6 +675,14 @@ mod tests {
 
     fn build_many_parent_fixture()
     -> Result<ManyParentTransactionsFixture, Box<dyn std::error::Error>> {
+        build_parent_fixture(false)
+    }
+
+    /// Builds a block whose four spends each name a different parent block,
+    /// recording the outputs it spends when `record_spent_outputs` is set.
+    fn build_parent_fixture(
+        record_spent_outputs: bool,
+    ) -> Result<ManyParentTransactionsFixture, Box<dyn std::error::Error>> {
         let mut chain = ChainFixture::new(Network::ZcashRegtest).extend_blocks(5);
         let blocks = chain.blocks().to_vec();
         let script = vec![0x76, 0xa9, 0x14];
@@ -656,8 +716,14 @@ mod tests {
             )?;
         }
 
-        let mut store_guard =
-            WalletServingStoreFixture::from_chain(&chain, &sample_regtest_upgrade_activations())?;
+        let writer = zinder_testkit::CanonicalWriterFixture::publish(
+            &zinder_testkit::CanonicalBaseline::new(&chain),
+            &sample_regtest_upgrade_activations(),
+        )?;
+        if record_spent_outputs {
+            writer.record_spent_outputs()?;
+        }
+        let mut store_guard = writer.into_serving_store_fixture()?;
         let (canonical_reader, _wallet_reader) = store_guard.take_readers()?;
         let (mv_dir, mv_store) = open_test_summary_mv_store(target_block)?;
 
@@ -821,6 +887,34 @@ mod tests {
         for tx_row in unbounded.transactions.iter().skip(1) {
             assert_eq!(tx_row.transparent_inputs[0].value_zat, Some(100_000));
             assert!(tx_row.transparent_inputs[0].script_pub_key.is_some());
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn recorded_spent_outputs_resolve_every_input_without_parent_replays()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let fixture = build_parent_fixture(true)?;
+        let selector = ParsedBlockSelector::Height(fixture.target_height);
+
+        let outcome = read_block_transactions_with_budget(
+            &fixture.canonical_store,
+            &fixture.mv_store,
+            &BlockTransactionsQuery {
+                at_epoch_id: None,
+                selector: &selector,
+                fallback_activations: None,
+                max_parent_replays: 0,
+            },
+        )
+        .await?;
+        assert_eq!(outcome.summary.paid_fees_collected_zat, Some(20_000));
+        for tx_row in outcome.transactions.iter().skip(1) {
+            assert_eq!(tx_row.transparent_inputs[0].value_zat, Some(100_000));
+            assert_eq!(
+                tx_row.transparent_inputs[0].script_pub_key.as_deref(),
+                Some([0x76, 0xa9, 0x14].as_slice())
+            );
         }
         Ok(())
     }
