@@ -36,6 +36,7 @@ require_runtime_pins() {
   expected="$(sort -u <<<"$3")"
   shift 3
   found="$(grep -hEo "$image_pattern" "$@" | sort -u)" || true
+  found="${found:-none}"
   if [[ "$found" != "$expected" ]]; then
     echo >&2 "$node_name runtime pins in $* must be exactly: ${expected//$'\n'/ }; found: ${found//$'\n'/ }"
     exit 1
