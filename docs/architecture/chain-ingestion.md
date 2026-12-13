@@ -592,6 +592,35 @@ node's tree state. Densification compares existing checkpoints with replayed
 values only when a stride needs more checkpoints. A stride that already meets
 the selection passes the coverage check without that comparison.
 
+### Spent-output recording
+
+A live commit stays block-local: it never reads the outputs its block spends.
+A RocksDB writer records them afterwards in the canonical store's
+[spent-output family](storage-backend.md#spent-outputs), so readers get each
+input's value, script or post-quantum lock, and creating height without
+resolving it again.
+
+A background pass reads the store through its own canonical secondary. It
+resolves runs of up to 1,024 blocks above the recorded heights, starting at
+the first retained block, and the writer commits each run through its command
+queue between live commits. The writer serves that queue even without
+`ingest_control.listen_addr`. The pass finds each spent output in the run
+itself, then among the unspent outputs earlier runs created, and last in the
+block that created it. It keeps up to 1,600,000 unspent outputs, about
+260 MB, and drops those created at the oldest heights first, so the bound
+changes only how many creating blocks it reads, never a result. A store built
+from a checkpoint records a marker for an output created below its first
+retained block, and a read of a block that spends one fails.
+
+The pass runs while ingest follows the tip, as the tree-state passes do. After
+fresh construction it records the whole retained history once. The store
+refuses a run that does not extend the recorded heights with the blocks it
+holds, as after a reorg replaced a block the run read, and the pass then
+resolves again from the recorded heights. A reorg replacement deletes the rows
+of the heights it replaces in its own batch. The PostgreSQL writer records no
+spent outputs. Progress is reported by the `zinder_ingest_spent_output*`
+metrics in [Metrics](../reference/metrics.md).
+
 ## Node endpoint failover
 
 You can list fallback nodes after `[node]` as `[node_fallbacks.1]`,

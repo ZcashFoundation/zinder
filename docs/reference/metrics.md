@@ -233,7 +233,7 @@ no `reader_published` sample.
 | `zinder_ingest_source_request_duration_seconds` | histogram | `operation`, `status`, `error_class` | Duration of ingest's node requests. |
 | `zinder_ingest_source_retry_total` | counter | `operation` | Node requests retried within one call. |
 | `zinder_ingest_source_fetch_active` | gauge | `operation` | Node fetches in flight. |
-| `zinder_ingest_historical_work_gate_open` | gauge | | 1 when ingest follows the tip, so tree-state densification and tree-state verification may run. |
+| `zinder_ingest_historical_work_gate_open` | gauge | | 1 when ingest follows the tip, so tree-state densification, tree-state verification, and spent-output recording may run. |
 | `zinder_ingest_tree_state_densification_strides_total` | counter | `outcome` | Settled 100-block strides the densification pass finished: `densified` when the writer committed it, even with no rows left to add, or `integrity_failure` when its stored blocks or checkpoints are damaged or do not replay to each other. Any `integrity_failure` is store damage. The pass skips that stride and holds its recorded progress below it, so it examines the stride again after ingest restarts. |
 | `zinder_ingest_tree_state_densification_remaining_strides` | gauge | | Strides the pass has found in its current scan chunk and not finished yet. |
 | `zinder_ingest_tree_state_densification_watermark_height` | gauge | | Height through which the pass has recorded every settled stride as satisfying the selection. |
@@ -242,6 +242,13 @@ no `reader_published` sample.
 | `zinder_ingest_tree_state_densification_replayed_commitments_total` | counter | | Note commitments the pass appended while replaying strides. |
 | `zinder_ingest_tree_state_densification_stride_duration_seconds` | histogram | | Time to replay one stride. |
 | `zinder_ingest_tree_state_densification_retries_total` | counter | | Steps the pass retried after a store or writer error. |
+| `zinder_ingest_spent_outputs_recorded_height` | gauge | | Highest height whose spent outputs the store has recorded, read at each step of the recording pass. Every visible block from the first retained block through it has a record. |
+| `zinder_ingest_spent_output_resolutions_total` | counter | `source` | Distinct spent outputs the recording pass resolved: `run` when the resolved run created them, `cache` when an earlier run's kept outputs held them, `canonical` when the pass read the block that created them, or `below_retained_floor` when they were created below a checkpointed store's first retained block. |
+| `zinder_ingest_spent_output_creating_block_reads_total` | counter | | Creating blocks the recording pass read from canonical storage. |
+| `zinder_ingest_spent_output_recorded_bytes_total` | counter | | Encoded bytes of the spent-output rows the recording pass committed, before compression. |
+| `zinder_ingest_spent_output_cached_outputs` | gauge | | Unspent outputs the recording pass keeps between runs. |
+| `zinder_ingest_spent_output_runs_refused_total` | counter | | Runs the writer refused because they no longer extended the recorded heights on its chain, as after a reorg. The pass resolves them again. |
+| `zinder_ingest_spent_output_recording_retries_total` | counter | | Steps the recording pass retried after a store or writer error. |
 | `zinder_ingest_tree_state_verification_rows_total` | counter | | Stored tree-state checkpoint rows the verification pass checked and found intact. |
 | `zinder_ingest_tree_state_verification_mismatches_total` | counter | | Rows or table blocks that failed verification, including recorded damage a restart confirmed and a recorded row a restart found gone. Any increase is store damage: ingest reports `canonical_store_damaged` and the pass stops. |
 | `zinder_ingest_tree_state_verification_watermark_height` | gauge | | Height the current verification cycle continues from. It returns to 0 when a cycle ends. |
@@ -907,6 +914,8 @@ the full set.
 | `canonical_fresh_construction_ready` | ingest | The canonical baseline was published, installed, and cold-reopened. |
 | `wallet_projector_started`, `wallet_projection_ready_published` | projector | The projector entered runtime startup and later published its fresh wallet store as READY. |
 | `wallet_projection_construction_complete` | projector | A fresh wallet build finished cold validation and the projector reopened the store for following. Logged once per build. Fields include the tip `height`, `build_seconds`, each sorter's peak temporary sort-run bytes (`outpoint_sort_peak_temporary_file_bytes`, `address_index_sort_peak_temporary_file_bytes`, and `address_transaction_sort_peak_temporary_file_bytes`), and their sum, `peak_temporary_file_bytes`. The sorters need not peak at the same moment, so the sum is an upper bound on the temporary files held at once. It excludes the store files and SST files on the same volume. [Mainnet disk](../runbooks/deploying.md#mainnet-disk) uses it to size the volume. |
+| `spent_output_recording_started` | ingest | The spent-output recording pass opened its canonical secondary. The `cache_max_outputs` field holds its memory bound. |
+| `spent_output_run_refused`, `spent_output_recording_retry` | ingest | The writer refused a run that no longer extended the recorded heights, or a step failed on a store or writer error. The `reason` field holds why. |
 | `tree_state_densification_caught_up` | ingest | The pass confirmed a new coverage completion. When a restart verifies a completed watermark and finds only covered strides beyond it, the gauge returns to 1 without another completion event. Fields include the configured `selection`, the confirmed `through_height`, and the observed `settled_tip_height`. |
 | `canonical_writer_started` | ingest | The writer started. |
 | `canonical_ready_store_reopened` | ingest | An existing store was reopened. |

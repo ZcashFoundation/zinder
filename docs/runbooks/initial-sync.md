@@ -83,7 +83,7 @@ To rebuild:
 3. Start the writers. The projector builds a schema-5 wallet from the canonical store, as in the wallet construction phase above, and readers start once it is READY.
 4. Capture a new backup ([Backups and Edge Snapshots](private-backups.md)). A backup restores only with a release that reads its schema.
 
-To roll back across the canonical schema 3 to 4 upgrade, stop all Zinder
+To roll back across the canonical schema 4 to 5 upgrade, stop all Zinder
 processes and restore the earlier release's compatible canonical store and
 projections together. If you have no matching set, start the earlier release
 with fresh paths for the canonical store, wallet projection, and any Explorer

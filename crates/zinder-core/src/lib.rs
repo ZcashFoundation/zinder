@@ -26,6 +26,7 @@ pub mod explorer_search;
 mod lthash16;
 mod mempool;
 mod network_upgrade_activations;
+mod spent_output;
 mod subtree_root;
 mod transaction;
 mod transaction_fee;
@@ -95,6 +96,10 @@ pub use network_upgrade_activations::{
     NetworkUpgradeActivationsError, NetworkUpgradeActivationsFingerprint,
     NetworkUpgradeActivationsFingerprintVersion,
     UnsupportedNetworkUpgradeActivationsFingerprintVersion,
+};
+pub use spent_output::{
+    BlockSpentOutputs, ResolvedBlockFacts, ResolvedTransactionFacts, SpentOutput,
+    SpentOutputAlignmentError, block_spent_outpoints,
 };
 pub use subtree_root::{
     CompletedSubtreeRoot, MAX_SUBTREE_ROOTS_PER_REQUEST, SUBTREE_LEAF_COUNT, ShieldedProtocol,

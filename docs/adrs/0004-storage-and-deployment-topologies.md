@@ -123,6 +123,8 @@ The longest outages observed so far came from the Zcash node, not from storage. 
 
 - 2026-12-13. Decisions 3 and 8 name the split native services of [ADR-0027](0027-plugin-architecture.md): `ChainIndex` serves on both engines, gated by the shared conformance suite against RocksDB, and `WalletIndex` stays on `rocksdb` until a PostgreSQL wallet projection exists. This resolves decision 3's parity promise for the native wallet contract, which decision 8 limited to `rocksdb`.
 
+- 2026-12-13. RocksDB canonical schema version 5 adds the `block_spent_outputs` family, which records the outputs each block spends. Under decision 9, RocksDB refuses version 4 stores, and a deployment rebuilds its canonical, wallet, and materialized-view stores. The PostgreSQL canonical schema is unchanged.
+
 - 2026-12-12. Decision 2 bounds deferred payload verification on RocksDB primary reopen.
 
 - 2026-12-12. Decisions 2, 6, and 9 define schema admission, migration authority, and forward upgrades from the 1.0 beta.
