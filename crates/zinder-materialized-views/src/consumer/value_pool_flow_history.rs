@@ -2,11 +2,12 @@
 //!
 //! The primary key orders events newest-first by block time and then by the
 //! stable block-local coordinate `(height, transaction index)`. Values retain
-//! the transaction id, every signed intrinsic shielded-pool balance, and any
-//! ZIP 233 NSM removal amount so deshielding flows exclude NSM removals. The
-//! consumer deliberately stores no address or product-specific label.
+//! the transaction id, every signed intrinsic shielded-pool balance, and the
+//! transaction's net transparent credit, so a deshielding amount is the value
+//! that reached the transparent pool. The consumer deliberately stores no
+//! address or product-specific label.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use zinder_core::wire::{
     HEIGHT_KEY_LEN, IN_BLOCK_POSITION_KEY_LEN, decode_height_key_descending,
     decode_in_block_position, decode_internal_transaction_id, encode_height_key_ascending,
@@ -14,7 +15,11 @@ use zinder_core::wire::{
 };
 
 use rust_rocksdb::WriteBatch;
-use zinder_core::{BlockHeight, TransactionId, TransactionIntrinsicValueBalances};
+use zinder_core::{
+    BlockHeight, TransactionFactsArtifact, TransactionFeeError, TransactionId,
+    TransactionIntrinsicValueBalances, TransparentOutPoint, TransparentSpendFact,
+    transaction_fee_zat,
+};
 
 use crate::MaterializedViewRead;
 use crate::consumer::coverage_codec::{
@@ -44,21 +49,21 @@ pub const VALUE_POOL_FLOW_HISTORY_CONSUMER_NAME: MaterializedViewConsumerName =
     MaterializedViewConsumerName::from_static("value_pool_flow_history");
 /// Consumer-local schema.
 ///
-/// Schema v2 appends the 8-byte ZIP 233 NSM removal amount to each event value
-/// so deshielding flow amounts exclude value sent to NSM.
+/// Schema v3 ends each event value with the transaction's signed net
+/// transparent credit, so deshielding amounts exclude the fee as well as any
+/// ZIP 233 NSM removal.
 pub const VALUE_POOL_FLOW_HISTORY_SCHEMA: MaterializedViewConsumerSchema =
     MaterializedViewConsumerSchema::new(
         VALUE_POOL_FLOW_HISTORY_CONSUMER_NAME,
-        2,
+        3,
         VALUE_POOL_FLOW_HISTORY_COLUMN_FAMILIES,
     );
 
 const TIME_KEY_LEN: usize = 8;
 const TRANSACTION_ID_LEN: usize = 32;
 const POOL_COUNT: usize = 4;
-const ZIP233_AMOUNT_LEN: usize = size_of::<u64>();
-const EVENT_VALUE_LEN: usize =
-    TRANSACTION_ID_LEN + POOL_COUNT * size_of::<i64>() + ZIP233_AMOUNT_LEN;
+const TRANSPARENT_CREDIT_START: usize = TRANSACTION_ID_LEN + POOL_COUNT * size_of::<i64>();
+const EVENT_VALUE_LEN: usize = TRANSPARENT_CREDIT_START + size_of::<i64>();
 const COVERAGE: TimedCoverageSpec = TimedCoverageSpec {
     coverage_cf: VALUE_POOL_FLOW_HISTORY_COVERAGE_COLUMN_FAMILY,
     backfill_key: b"historical_v1",
@@ -77,7 +82,8 @@ pub const VALUE_POOL_FLOW_HISTORY_KEY_LEN: usize =
 pub enum ValuePoolFlowDirection {
     /// Negative aggregate shielded balance: transparent value enters shielding.
     Shield,
-    /// Positive aggregate shielded balance: shielded value exits to transparent value.
+    /// Positive net transparent credit: shielded value reaches the transparent
+    /// pool.
     Deshield,
 }
 
@@ -110,9 +116,13 @@ pub struct ValuePoolFlowEvent {
     pub transaction_index_in_block: u32,
     /// Signed transaction-intrinsic balances for every shielded pool.
     pub pool_balances: TransactionIntrinsicValueBalances,
-    /// Value removed to the ZIP 233 Network Sustainability Mechanism, in
-    /// zatoshis (`0` when absent).
-    pub zip233_amount_zat: u64,
+    /// Net value the transaction adds to the transparent pool, in zatoshis:
+    /// its transparent and post-quantum output values minus the values its
+    /// transparent and post-quantum inputs spend.
+    ///
+    /// It excludes the fee and any ZIP 233 NSM removal, and is negative when
+    /// the transaction draws value out of the transparent pool.
+    pub transparent_credit_zat: i64,
 }
 
 /// A persisted flow event together with its stable continuation position.
@@ -146,14 +156,14 @@ impl ValuePoolFlowEvent {
         self.transaction_index_in_block == 0
     }
 
-    /// Returns the signed net flow across the transparent/shielded boundary,
-    /// excluding value removed to the ZIP 233 NSM.
+    /// Returns the signed net flow across the transparent/shielded boundary.
     ///
-    /// Negative values represent transparent value entering shielded pools;
-    /// positive values represent shielded value exiting to the transparent
-    /// pool after excluding any ZIP 233 NSM removal.
+    /// A negative value is the value entering the shielded pools. A positive
+    /// value is the [net transparent credit](Self::transparent_credit_zat) of
+    /// a transaction that draws on the shielded pools: the value that reached
+    /// the transparent pool, after the fee and any ZIP 233 NSM removal.
     pub fn net_balance_zat(self) -> Result<i64, ValuePoolFlowHistoryConsumerError> {
-        checked_transparent_flow_balance(self.pool_balances, self.zip233_amount_zat)
+        boundary_flow_zat(self.pool_balances, self.transparent_credit_zat)
     }
 
     /// Returns the unsigned net flow amount in zatoshi.
@@ -284,7 +294,7 @@ impl ValuePoolFlowHistoryConsumer {
     ) -> Result<ValuePoolFlowEvent, ValuePoolFlowHistoryConsumerError> {
         let (block_time_unix_seconds, block_height, transaction_index_in_block) =
             decode_event_key(key)?;
-        let (pool_balances, zip233_amount_zat) = decode_event_value(payload)?;
+        let (pool_balances, transparent_credit_zat) = decode_event_value(payload)?;
         let event = ValuePoolFlowEvent {
             transaction_id: decode_internal_transaction_id(&payload[..TRANSACTION_ID_LEN])
                 .map_err(|_| ValuePoolFlowHistoryConsumerError::MalformedEventValue {
@@ -294,7 +304,7 @@ impl ValuePoolFlowHistoryConsumer {
             block_time_unix_seconds,
             transaction_index_in_block,
             pool_balances,
-            zip233_amount_zat,
+            transparent_credit_zat,
         };
         if event.net_balance_zat()? == 0 {
             return Err(ValuePoolFlowHistoryConsumerError::ZeroNetFlow);
@@ -421,6 +431,7 @@ impl BlockKeyedConsumer for ValuePoolFlowHistoryConsumer {
         ctx: &mut MaterializedViewConsumerCtx<'_>,
     ) -> Result<(), MaterializedViewConsumerError> {
         let intrinsic_balances = block.transaction_intrinsic_value_balances();
+        let transparent_spends = block.transparent_spends();
         let mut event_rows = Vec::new();
         for transaction in &block.transactions {
             if transaction.public_facts.is_coinbase {
@@ -441,8 +452,16 @@ impl BlockKeyedConsumer for ValuePoolFlowHistoryConsumer {
                         height: block.height.value(),
                     },
                 )?;
-            let zip233_amount_zat = transaction.public_facts.zip233_amount_zat.unwrap_or(0);
-            if checked_transparent_flow_balance(pool_balances, zip233_amount_zat)? == 0 {
+            if checked_net_balance(pool_balances)? == 0 {
+                continue;
+            }
+            let transparent_credit_zat = transparent_credit_zat(
+                transaction,
+                pool_balances,
+                transparent_spends.as_deref(),
+                block.height,
+            )?;
+            if boundary_flow_zat(pool_balances, transparent_credit_zat)? == 0 {
                 continue;
             }
             let key = encode_event_key(
@@ -452,7 +471,7 @@ impl BlockKeyedConsumer for ValuePoolFlowHistoryConsumer {
             );
             event_rows.push((
                 key,
-                encode_event_value(transaction_id, pool_balances, zip233_amount_zat),
+                encode_event_value(transaction_id, pool_balances, transparent_credit_zat),
             ));
         }
 
@@ -542,23 +561,66 @@ fn checked_net_balance(
     })
 }
 
-fn checked_transparent_flow_balance(
+fn boundary_flow_zat(
     balances: TransactionIntrinsicValueBalances,
-    zip233_amount_zat: u64,
+    transparent_credit_zat: i64,
 ) -> Result<i64, ValuePoolFlowHistoryConsumerError> {
     let shielded_net = checked_net_balance(balances)?;
-    // NSM only absorbs value (zip233_amount_zat >= 0), so a net shielding flow
-    // (shielded_net < 0) always originates entirely from transparent inputs.
-    if shielded_net <= 0 {
+    if shielded_net < 0 {
         return Ok(shielded_net);
     }
-    // For a net shielded withdrawal, exclude value diverted to NSM and clamp at
-    // zero so a withdrawal fully absorbed by NSM never flips to Shield.
-    let remaining = i128::from(shielded_net) - i128::from(zip233_amount_zat);
-    if remaining <= 0 {
-        return Ok(0);
-    }
-    i64::try_from(remaining).map_err(|_| ValuePoolFlowHistoryConsumerError::NetBalanceOverflow)
+    // A withdrawal that the fee and any NSM removal absorb credits nothing, so
+    // it never flips to a shielding flow.
+    Ok(transparent_credit_zat.max(0))
+}
+
+/// Returns the value a non-coinbase transaction adds to the transparent pool.
+///
+/// The net shielded value balance funds the transparent credit, the fee, and
+/// any ZIP 233 NSM removal, so the credit is that balance minus the other two.
+/// [`transaction_fee_zat`] reads a version 7 transaction's stated fee and
+/// derives an earlier version's fee from the values its inputs spend, which
+/// makes the credit their output values minus their input values.
+fn transparent_credit_zat(
+    transaction: &TransactionFactsArtifact,
+    balances: TransactionIntrinsicValueBalances,
+    transparent_spends: Option<&HashMap<TransparentOutPoint, TransparentSpendFact>>,
+    height: BlockHeight,
+) -> Result<i64, ValuePoolFlowHistoryConsumerError> {
+    let transaction_id = transaction.location.transaction_id;
+    let inputs = transaction
+        .transparent_inputs
+        .iter()
+        .chain(&transaction.post_quantum_inputs)
+        .map(|input| {
+            let spent_value_zat = transparent_spends
+                .and_then(|spends| spends.get(&input.spent_outpoint))
+                .map(|spend| spend.spent_value_zat);
+            (input.spent_outpoint, spent_value_zat)
+        });
+    let fee_zat = transaction_fee_zat(
+        &transaction.public_facts,
+        Some(balances),
+        inputs,
+        transaction
+            .transparent_outputs
+            .iter()
+            .map(|output| output.value_zat),
+    )
+    .map_err(|source| ValuePoolFlowHistoryConsumerError::InvalidFee {
+        transaction_id,
+        height: height.value(),
+        source,
+    })?
+    .ok_or_else(|| ValuePoolFlowHistoryConsumerError::UnknownFee {
+        transaction_id,
+        height: height.value(),
+    })?;
+    let zip233_amount_zat = transaction.public_facts.zip233_amount_zat.unwrap_or(0);
+    let credit_zat = i128::from(checked_net_balance(balances)?)
+        - i128::from(zip233_amount_zat)
+        - i128::from(fee_zat);
+    i64::try_from(credit_zat).map_err(|_| ValuePoolFlowHistoryConsumerError::NetBalanceOverflow)
 }
 
 fn encode_event_key(
@@ -610,7 +672,7 @@ fn decode_time_descending(key: &[u8]) -> Result<i64, ValuePoolFlowHistoryConsume
 fn encode_event_value(
     transaction_id: TransactionId,
     balances: TransactionIntrinsicValueBalances,
-    zip233_amount_zat: u64,
+    transparent_credit_zat: i64,
 ) -> [u8; EVENT_VALUE_LEN] {
     let mut payload = [0_u8; EVENT_VALUE_LEN];
     payload[..TRANSACTION_ID_LEN].copy_from_slice(&encode_internal_transaction_id(transaction_id));
@@ -626,15 +688,13 @@ fn encode_event_value(
         let start = TRANSACTION_ID_LEN + index * size_of::<i64>();
         payload[start..start + size_of::<i64>()].copy_from_slice(&balance.to_be_bytes());
     }
-    let zip233_start = TRANSACTION_ID_LEN + POOL_COUNT * size_of::<i64>();
-    payload[zip233_start..zip233_start + ZIP233_AMOUNT_LEN]
-        .copy_from_slice(&zip233_amount_zat.to_be_bytes());
+    payload[TRANSPARENT_CREDIT_START..].copy_from_slice(&transparent_credit_zat.to_be_bytes());
     payload
 }
 
 fn decode_event_value(
     payload: &[u8],
-) -> Result<(TransactionIntrinsicValueBalances, u64), ValuePoolFlowHistoryConsumerError> {
+) -> Result<(TransactionIntrinsicValueBalances, i64), ValuePoolFlowHistoryConsumerError> {
     if payload.len() != EVENT_VALUE_LEN {
         return Err(ValuePoolFlowHistoryConsumerError::MalformedEventValue {
             bytes: payload.len(),
@@ -650,17 +710,14 @@ fn decode_event_value(
             })?;
         *balance = i64::from_be_bytes(bytes);
     }
-    let zip233_start = TRANSACTION_ID_LEN + POOL_COUNT * size_of::<i64>();
-    let zip233_bytes: [u8; ZIP233_AMOUNT_LEN] = payload
-        [zip233_start..zip233_start + ZIP233_AMOUNT_LEN]
+    let credit_bytes: [u8; size_of::<i64>()] = payload[TRANSPARENT_CREDIT_START..]
         .try_into()
         .map_err(|_| ValuePoolFlowHistoryConsumerError::MalformedEventValue {
             bytes: payload.len(),
         })?;
-    let zip233_amount_zat = u64::from_be_bytes(zip233_bytes);
     Ok((
         TransactionIntrinsicValueBalances::new(balances[0], balances[1], balances[2], balances[3]),
-        zip233_amount_zat,
+        i64::from_be_bytes(credit_bytes),
     ))
 }
 
@@ -810,6 +867,27 @@ pub enum ValuePoolFlowHistoryConsumerError {
         /// Containing block height.
         height: u32,
     },
+    /// The facts cannot determine the fee of a transaction whose transparent
+    /// credit an event needs, as when an input's spent output is unresolved.
+    #[error(
+        "transaction {transaction_id:?} at height {height} has no derivable fee for its transparent credit"
+    )]
+    UnknownFee {
+        /// Transaction whose fee is unknown.
+        transaction_id: TransactionId,
+        /// Containing block height.
+        height: u32,
+    },
+    /// The transaction's facts give an impossible fee.
+    #[error("transaction {transaction_id:?} at height {height} has an invalid fee: {source}")]
+    InvalidFee {
+        /// Transaction whose facts give the fee.
+        transaction_id: TransactionId,
+        /// Containing block height.
+        height: u32,
+        /// Why the facts cannot be a fee.
+        source: TransactionFeeError,
+    },
     /// The four signed pool balances cannot be summed in `i64`.
     #[error("value-pool net balance overflow")]
     NetBalanceOverflow,
@@ -832,7 +910,7 @@ pub enum ValuePoolFlowHistoryConsumerError {
         /// Observed byte length.
         bytes: usize,
     },
-    /// Primary value bytes do not match schema v2.
+    /// Primary value bytes do not match schema v3.
     #[error("value-pool flow event value has invalid length {bytes}")]
     MalformedEventValue {
         /// Observed byte length.
@@ -895,62 +973,69 @@ mod tests {
     }
 
     #[test]
-    fn signed_balances_round_trip_and_classify_mixed_deshield_flow()
+    fn signed_balances_and_credit_round_trip_and_classify_mixed_deshield_flow()
     -> Result<(), ValuePoolFlowHistoryConsumerError> {
         let transaction_id = TransactionId::from_bytes([7; 32]);
         let balances = TransactionIntrinsicValueBalances::new(10, -3, 0, 0);
         let key = encode_event_key(123, BlockHeight::new(42), 5);
-        let payload = encode_event_value(transaction_id, balances, 0);
+        let payload = encode_event_value(transaction_id, balances, 4);
         let event = ValuePoolFlowHistoryConsumer::decode_event(&key, &payload)?;
 
         assert_eq!(event.transaction_id, transaction_id);
         assert_eq!(event.pool_balances, balances);
-        assert_eq!(event.zip233_amount_zat, 0);
-        assert_eq!(event.net_balance_zat()?, 7);
-        assert_eq!(event.amount_zat()?, 7);
+        assert_eq!(event.transparent_credit_zat, 4);
+        assert_eq!(event.net_balance_zat()?, 4);
+        assert_eq!(event.amount_zat()?, 4);
         assert_eq!(event.direction()?, ValuePoolFlowDirection::Deshield);
         assert_eq!(event.pool(), ValuePoolFlowPool::Mixed);
         Ok(())
     }
 
     #[test]
-    fn zip233_nsm_removal_reduces_deshield_without_changing_shield_or_pool_balances()
+    fn deshield_amount_is_the_transparent_credit_and_shield_amount_the_shielded_inflow()
     -> Result<(), ValuePoolFlowHistoryConsumerError> {
         let transaction_id = TransactionId::from_bytes([9; 32]);
-        let balances = TransactionIntrinsicValueBalances::new(0, 0, 0, 80_000);
-        let key = encode_event_key(200, BlockHeight::new(133), 2);
-        let payload = encode_event_value(transaction_id, balances, 800);
-        let event = ValuePoolFlowHistoryConsumer::decode_event(&key, &payload)?;
-
-        assert_eq!(event.pool_balances, balances);
-        assert_eq!(event.zip233_amount_zat, 800);
-        assert_eq!(event.net_balance_zat()?, 79_200);
-        assert_eq!(event.amount_zat()?, 79_200);
-        assert_eq!(event.direction()?, ValuePoolFlowDirection::Deshield);
-        assert_eq!(event.pool(), ValuePoolFlowPool::Ironwood);
-
-        let shielding = ValuePoolFlowEvent {
+        // 80,000 leaves Ironwood: 78,200 reaches the transparent pool, 800 goes
+        // to the NSM, and 1,000 pays the fee.
+        let deshielding = ValuePoolFlowEvent {
             transaction_id,
-            block_height: BlockHeight::new(134),
-            block_time_unix_seconds: 201,
-            transaction_index_in_block: 1,
+            block_height: BlockHeight::new(133),
+            block_time_unix_seconds: 200,
+            transaction_index_in_block: 2,
+            pool_balances: TransactionIntrinsicValueBalances::new(0, 0, 0, 80_000),
+            transparent_credit_zat: 78_200,
+        };
+        assert_eq!(deshielding.net_balance_zat()?, 78_200);
+        assert_eq!(deshielding.amount_zat()?, 78_200);
+        assert_eq!(deshielding.direction()?, ValuePoolFlowDirection::Deshield);
+        assert_eq!(deshielding.pool(), ValuePoolFlowPool::Ironwood);
+
+        // 100,000 enters Ironwood from transparent inputs that also pay the fee.
+        let shielding = ValuePoolFlowEvent {
             pool_balances: TransactionIntrinsicValueBalances::new(0, 0, 0, -100_000),
-            zip233_amount_zat: 800,
+            transparent_credit_zat: -101_000,
+            ..deshielding
         };
         assert_eq!(shielding.net_balance_zat()?, -100_000);
         assert_eq!(shielding.amount_zat()?, 100_000);
         assert_eq!(shielding.direction()?, ValuePoolFlowDirection::Shield);
 
+        // A withdrawal that the fee and NSM removal absorb credits nothing.
         let absorbed = ValuePoolFlowEvent {
-            pool_balances: TransactionIntrinsicValueBalances::new(0, 0, 0, 300),
-            zip233_amount_zat: 800,
-            ..shielding
+            pool_balances: TransactionIntrinsicValueBalances::new(0, 0, 0, 1_800),
+            transparent_credit_zat: 0,
+            ..deshielding
         };
         assert_eq!(absorbed.net_balance_zat()?, 0);
         assert!(matches!(
             absorbed.direction(),
             Err(ValuePoolFlowHistoryConsumerError::ZeroNetFlow)
         ));
+        let spends_transparent_value = ValuePoolFlowEvent {
+            transparent_credit_zat: -5_000,
+            ..absorbed
+        };
+        assert_eq!(spends_transparent_value.net_balance_zat()?, 0);
         Ok(())
     }
 
@@ -962,7 +1047,7 @@ mod tests {
             block_time_unix_seconds: 1,
             transaction_index_in_block: 0,
             pool_balances: TransactionIntrinsicValueBalances::new(5, -5, 0, 0),
-            zip233_amount_zat: 0,
+            transparent_credit_zat: 0,
         };
         assert!(matches!(
             zero.direction(),

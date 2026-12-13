@@ -1262,7 +1262,11 @@ mod tests {
             block_time_unix_seconds: time,
             transaction_index_in_block: 1,
             pool_balances: balances,
-            zip233_amount_zat: 0,
+            // A feeless flow: a withdrawal credits all of it to the transparent pool.
+            transparent_credit_zat: balances.sprout_zat
+                + balances.sapling_zat
+                + balances.orchard_zat
+                + balances.ironwood_zat,
         }
     }
 
@@ -1726,18 +1730,19 @@ mod tests {
     }
 
     #[test]
-    fn wire_mapping_and_summaries_exclude_zip233_nsm_while_preserving_pool_balances()
+    fn wire_mapping_and_summaries_report_the_transparent_credit_while_preserving_pool_balances()
     -> Result<(), Status> {
         let mut deshield = event(
             7_200,
             TransactionIntrinsicValueBalances::new(0, 0, 0, 80_000),
         );
-        deshield.zip233_amount_zat = 800;
+        // 800 goes to the NSM and 1,000 pays the fee.
+        deshield.transparent_credit_zat = 78_200;
 
         let wire = map_event(deshield)?;
         assert_eq!(wire.direction, ValuePoolFlowDirection::Deshield as i32);
         assert_eq!(wire.pool, ValuePoolFlowPool::Ironwood as i32);
-        assert_eq!(wire.amount_zat, 79_200);
+        assert_eq!(wire.amount_zat, 78_200);
         assert_eq!(
             wire.pool_balances,
             Some(
@@ -1753,7 +1758,7 @@ mod tests {
         let buckets = summarize_events(vec![deshield], PoolFilter(0), SummaryResolution::Hour)?;
         assert_eq!(buckets.len(), 1);
         assert_eq!(buckets[0].deshield_event_count, 1);
-        assert_eq!(buckets[0].deshield_amount_zat, 79_200);
+        assert_eq!(buckets[0].deshield_amount_zat, 78_200);
         Ok(())
     }
 }

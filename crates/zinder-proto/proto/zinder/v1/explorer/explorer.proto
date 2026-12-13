@@ -2251,7 +2251,7 @@ enum ValuePoolFlowDirection {
   VALUE_POOL_FLOW_DIRECTION_UNSPECIFIED = 0;
   // Transparent value enters one or more shielded pools.
   VALUE_POOL_FLOW_DIRECTION_SHIELD = 1;
-  // Shielded value exits to the transparent pool.
+  // Shielded value reaches the transparent pool.
   VALUE_POOL_FLOW_DIRECTION_DESHIELD = 2;
 }
 
@@ -2285,6 +2285,11 @@ message ValuePoolFlowEvent {
   uint32 transaction_index_in_block = 4;
   ValuePoolFlowDirection direction = 5;
   ValuePoolFlowPool pool = 6;
+  // Value that crossed the boundary, in zatoshis. For `SHIELD`, the value
+  // entering the shielded pools. For `DESHIELD`, the net transparent credit:
+  // the transaction's transparent and post-quantum output values minus the
+  // values its inputs spend, which excludes the fee and any ZIP 233 NSM
+  // removal.
   uint64 amount_zat = 7;
   // Signed transaction-intrinsic balances for every shielded pool.
   TransactionIntrinsicValueBalances pool_balances = 8;
