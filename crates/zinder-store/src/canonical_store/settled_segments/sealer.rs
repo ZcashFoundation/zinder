@@ -810,7 +810,8 @@ impl BulkSegmentSealer {
     ) -> Result<Vec<SettledSegmentIndexEntry>, SettledSegmentsError> {
         let mut emitted = Vec::new();
         self.poll_ready(&mut emitted)?;
-        let dispatch_tx = self.dispatch_tx.clone().ok_or_else(|| {
+        // Shutdown must drop the last sender before joining workers on either error path.
+        let dispatch_tx = self.dispatch_tx.as_ref().ok_or_else(|| {
             SettledSegmentsError::ChainLinkage(
                 "bulk segment sealer channel closed after failure or finish".to_owned(),
             )
