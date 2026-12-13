@@ -91,11 +91,65 @@ fn event_sequences(events: &[ChainEventEnvelope]) -> Vec<u64> {
     events.iter().map(|event| event.event_sequence).collect()
 }
 
-/// Publishes heights 1 through 3 settled through height 3.
-async fn settled_writer(
+/// Settled cursors anchor on the settled tip, so a writer refuses one that
+/// is not a retained canonical block, as `RocksDB` does.
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn settled_tips_must_name_retained_canonical_blocks() -> Result<()> {
+    let activations = sample_regtest_upgrade_activations();
+    let other_hash = BlockHash::from_bytes([0xee; 32]);
+    for (slug, settled_tip) in [
+        (
+            "settled_below_history",
+            BlockId::new(BlockHeight::new(0), activations.network().genesis_hash()),
+        ),
+        (
+            "settled_other_hash",
+            BlockId::new(BlockHeight::new(2), other_hash),
+        ),
+    ] {
+        let env = PostgresTestEnv::setup(slug).await?;
+        let (builder, _) = loaded_builder(&env, &activations).await?;
+        let refused = builder
+            .finish_baseline(settled_tip, UnixTimestampMillis::new(1), &activations)
+            .await
+            .err();
+        assert!(
+            matches!(refused, Some(PostgresStoreError::InvalidRequest { .. })),
+            "{slug}: {refused:?}"
+        );
+        env.cleanup().await?;
+    }
+
+    let env = PostgresTestEnv::setup("settled_append_hash").await?;
+    let mut writer = settled_writer(&env, &activations).await?;
+    let parent = writer.visible_epoch().visible_tip_hash;
+    let refused = writer
+        .commit_live_append(
+            LiveAppendCommit {
+                block: build_synthetic_block(4, 1, parent, false)?,
+                subtree_roots: Vec::new(),
+                settled_tip: BlockId::new(BlockHeight::new(4), other_hash),
+                created_at: UnixTimestampMillis::new(1_700_000_000_004),
+            },
+            &activations,
+        )
+        .await
+        .err();
+    assert!(
+        matches!(refused, Some(PostgresStoreError::InvalidRequest { .. })),
+        "{refused:?}"
+    );
+    append_settled(&mut writer, &activations, 4).await?;
+    env.cleanup().await
+}
+
+/// Starts a construction of heights 1 through 3 and loads them, returning
+/// the builder and the tip.
+async fn loaded_builder(
     env: &PostgresTestEnv,
     activations: &zinder_core::NetworkUpgradeActivations,
-) -> Result<PostgresCanonicalWriter> {
+) -> Result<(PostgresCanonicalBuilder, BlockId)> {
     let blocks = build_synthetic_chain(activations.network(), 3, 1, false)?;
     let tip = BlockId::new(BlockHeight::new(3), blocks[2].facts.block_header.block_hash);
     let plan = CanonicalStoreBuildPlan::complete(
@@ -112,6 +166,15 @@ async fn settled_writer(
     )
     .await?;
     builder.bulk_load_blocks(blocks, Vec::new()).await?;
+    Ok((builder, tip))
+}
+
+/// Publishes heights 1 through 3 settled through height 3.
+async fn settled_writer(
+    env: &PostgresTestEnv,
+    activations: &zinder_core::NetworkUpgradeActivations,
+) -> Result<PostgresCanonicalWriter> {
+    let (builder, tip) = loaded_builder(env, activations).await?;
     let (writer, _) = builder
         .finish_baseline(
             tip,
