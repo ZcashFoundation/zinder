@@ -86,33 +86,38 @@ pub(crate) fn data_coverage_policy(
     }
 }
 
-/// Returns the coverage of an endpoint reading `canonical` and advertising
-/// `capabilities` for a response at `chain_epoch`.
+/// Returns the coverage of an endpoint advertising `capabilities` for a
+/// response at `chain_epoch`.
 ///
-/// The pair can be newer than the response. Every block at or below a settled
-/// tip is final, so the pair's sealed segments up to the response's settled
-/// tip and its history floor hold for the response too. Its event floor is the
-/// newer one, which never claims an event the store no longer retains.
+/// `answering` is the reader that holds the response's epoch, current or
+/// retained, or the current reader when none does. It can be newer than the
+/// response. Every block at or below a settled tip is final, so its sealed
+/// segments up to the response's settled tip and its history floor hold for
+/// the response too. The event floor is the newer of `answering`'s and
+/// `current`'s, which never claims an event the store no longer retains.
 ///
-/// Returns `None`, so the response states no coverage, when the pair cannot
-/// vouch for the response's epoch: it serves another network, has not
+/// Returns `None`, so the response states no coverage, when `answering`
+/// cannot vouch for the response's epoch: it serves another network, has not
 /// admitted that epoch yet, names another chain at the same epoch or settled
-/// height, or is behind the response's visible tip, as after a reorg to a
-/// shorter branch.
+/// height, or is behind the response's tips, as after a reorg to a shorter
+/// branch once the response's epoch is no longer retained.
 pub(crate) fn chain_coverage_at(
-    canonical: &dyn CanonicalReader,
+    answering: &dyn CanonicalReader,
+    current: &dyn CanonicalReader,
     capabilities: &NativeWalletEndpointCapabilities,
     chain_epoch: &ChainEpoch,
 ) -> Option<ChainCoverage> {
-    if !vouches_for(&canonical.chain_epoch(), chain_epoch) {
+    if !vouches_for(&answering.chain_epoch(), chain_epoch) {
         return None;
     }
-    let history_floor = canonical.history_bounds().first_available_height();
-    let event_floor = canonical.oldest_retained_event_sequence();
-    let coverage = served_data_classes(canonical, capabilities).fold(
+    let history_floor = answering.history_bounds().first_available_height();
+    let event_floor = answering
+        .oldest_retained_event_sequence()
+        .max(current.oldest_retained_event_sequence());
+    let coverage = served_data_classes(answering, capabilities).fold(
         ChainCoverage::new(
             history_floor,
-            canonical.sealed_tip_at_or_below(chain_epoch.settled_tip_height),
+            answering.sealed_tip_at_or_below(chain_epoch.settled_tip_height),
         )
         .with_visible_event_floor(event_floor)
         .with_settled_event_floor(event_floor),
@@ -124,17 +129,27 @@ pub(crate) fn chain_coverage_at(
 /// Returns whether a reader at `served_epoch` can state coverage for a
 /// response at `chain_epoch`.
 ///
-/// Epoch ids grow with every commit to one store, so a reader at an older id
-/// has not admitted the response's epoch, and one at the same id or settled
-/// height with another tip hash reads another chain.
+/// Epoch ids grow with every commit to one store, and its settled tip never
+/// moves back. A reader at an older id or a lower tip has not admitted the
+/// response's epoch, and one at the same id with other tips, or at the same
+/// settled height with another hash, reads another chain.
 fn vouches_for(served_epoch: &ChainEpoch, chain_epoch: &ChainEpoch) -> bool {
-    let other_chain_at_same_epoch = served_epoch.id == chain_epoch.id
-        && served_epoch.visible_tip_hash != chain_epoch.visible_tip_hash;
+    let tips = |epoch: &ChainEpoch| {
+        (
+            epoch.visible_tip_height,
+            epoch.visible_tip_hash,
+            epoch.settled_tip_height,
+            epoch.settled_tip_hash,
+        )
+    };
+    let other_chain_at_same_epoch =
+        served_epoch.id == chain_epoch.id && tips(served_epoch) != tips(chain_epoch);
     let other_settled_chain = served_epoch.settled_tip_height == chain_epoch.settled_tip_height
         && served_epoch.settled_tip_hash != chain_epoch.settled_tip_hash;
     served_epoch.network == chain_epoch.network
         && served_epoch.id >= chain_epoch.id
         && served_epoch.visible_tip_height >= chain_epoch.visible_tip_height
+        && served_epoch.settled_tip_height >= chain_epoch.settled_tip_height
         && !other_chain_at_same_epoch
         && !other_settled_chain
 }
@@ -150,9 +165,14 @@ pub(crate) fn served_chain_view_for_test(
         pair.canonical().raw_blob_retention(),
     );
     zinder_proto::v1::chain::ChainView {
-        coverage: chain_coverage_at(pair.canonical(), &capabilities, &chain_epoch)
-            .as_ref()
-            .map(zinder_proto::wire::chain_coverage_message),
+        coverage: chain_coverage_at(
+            pair.canonical(),
+            pair.canonical(),
+            &capabilities,
+            &chain_epoch,
+        )
+        .as_ref()
+        .map(zinder_proto::wire::chain_coverage_message),
         ..zinder_store::chain_view_message(chain_epoch)
     }
 }
@@ -195,6 +215,10 @@ mod tests {
             !vouches_for(&served, &epoch(6, 13, 10)),
             "higher visible tip"
         );
+        assert!(
+            !vouches_for(&served, &epoch(6, 12, 11)),
+            "higher settled tip"
+        );
     }
 
     #[test]
@@ -202,6 +226,10 @@ mod tests {
         let served = epoch(7, 12, 10);
         let same_epoch_other_tip = ChainEpoch {
             visible_tip_hash: BlockHash::from_bytes([0xee; 32]),
+            ..served
+        };
+        let same_epoch_other_settled_tip = ChainEpoch {
+            settled_tip_height: BlockHeight::new(9),
             ..served
         };
         let same_settled_height_other_hash = ChainEpoch {
@@ -213,6 +241,7 @@ mod tests {
             ..served
         };
         assert!(!vouches_for(&served, &same_epoch_other_tip));
+        assert!(!vouches_for(&served, &same_epoch_other_settled_tip));
         assert!(!vouches_for(&served, &same_settled_height_other_hash));
         assert!(!vouches_for(&served, &other_network));
     }
