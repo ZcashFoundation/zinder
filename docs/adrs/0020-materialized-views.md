@@ -68,11 +68,12 @@ this one, or [ADR-0019](0019-explorer-plane.md) for Explorer paging.
    set none, and a separate service alone gives a separate cgroup, not a
    limit. Under a unified supervisor (`zinder index` or `zinder serve`) the
    roles share one process group and one container memory limit: the
-   supervisor drops an exited materializer without stopping the other roles
-   and never requires it for readiness. The materializer there makes itself
+   supervisor restarts an exited materializer without stopping the other
+   roles and never requires it for readiness. The materializer there makes itself
    the kernel's first out-of-memory victim and pauses replay as the
    container nears its limit, which does not cap its memory. An exit of
-   ingest, the projector, or a wallet reader still drains the whole group;
+   ingest, the projector, or `zinder-query`, or lightwalletd compatibility
+   that stops restarting, still drains the whole group;
    that shared exit boundary is a limit of the single-process-group presets, and
    [ADR-0015](0015-wallet-runtime-composition.md) decision 12 gives the rule
    for every role.
@@ -547,6 +548,7 @@ observes in this layer.
 
 - 2026-12-13. Decisions 1 and 10 name the `explorer-materializer` role and its `[explorer_materializer]` section ([ADR-0027](0027-plugin-architecture.md) decision 16).
 - 2026-12-13. Decision 2 reads spent outputs from the canonical record persisted per block ([ADR-0027](0027-plugin-architecture.md) decision 9), replacing the materializer's own cache and producing-block fallback.
+- 2026-12-13. Decision 1 has the unified supervisor restart an exited materializer with backoff, following ADR-0015 decision 12 ([#1233](https://github.com/ZcashFoundation/zinder/issues/1233)).
 - 2026-12-13. Decision 1 limits the group drain to the exits of ingest, the projector, and the wallet readers, and keeps the Explorer beside `zinder-query` out of the supervisor's `/readyz`, following ADR-0015 decision 12 ([#1196](https://github.com/ZcashFoundation/zinder/issues/1196)).
 
 - 2026-12-12. Decision 5 scopes 1.x rebuilds to the changed views unless the container changes.

@@ -95,7 +95,7 @@ Under the `explorer` preset, `zinder index` runs `zinder-materializer` in the
 same container and memory limit as ingest and the projector. At startup the
 materializer sets its own Linux `oom_score_adj` to 1000, so the kernel's
 out-of-memory killer picks it before any other process in that container;
-the supervisor then drops it and the other roles keep running. Raising the
+the supervisor then restarts it and the other roles keep running. Raising the
 score needs no privilege. Where the host forbids the write, such as a
 read-only `/proc`, the materializer logs `materializer_oom_score_unchanged`
 and keeps the kernel's default choice. The score does not cap the

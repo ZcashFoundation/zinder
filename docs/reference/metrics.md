@@ -15,8 +15,9 @@ Conventions:
   transaction ID, error text, or user input.
 - `service` and `network` labels appear only on `zinder_build_info` and the
   `zinder_readiness_*` and `zinder_materialized_view_identity_info` series, and
-  `network` alone also appears on `zinder_supervisor_ready` and
-  `zinder_supervisor_role_ready`. Your scrape configuration supplies the target
+  `network` alone also appears on `zinder_supervisor_ready`,
+  `zinder_supervisor_role_ready`, `zinder_supervisor_role_restarts_total`, and
+  `zinder_supervisor_role_last_exit_code`. Your scrape configuration supplies the target
   identity for the rest.
 - A histogram whose name ends in `_duration_seconds` exports Prometheus
   buckets, as do
@@ -129,6 +130,8 @@ Other signals that need attention when they keep rising:
 | `zinder_materialized_view_identity_info` | gauge | `service`, `network`, `identity` | 1 for each Explorer view store identity the runtime admitted. |
 | `zinder_supervisor_ready` | gauge | `mode`, `preset`, `network` | 1 when the `zinder serve` or `zinder index` supervisor's required roles are all ready. |
 | `zinder_supervisor_role_ready` | gauge | `role`, `network` | 1 when the supervised role reports ready on its loopback `/readyz`, 0 otherwise. |
+| `zinder_supervisor_role_restarts_total` | counter | `role`, `network` | Times the supervisor has restarted a role that fails alone. |
+| `zinder_supervisor_role_last_exit_code` | gauge | `role`, `network` | The status the role last stopped with: its exit code, or 128 plus the signal that ended it, such as 137 for `SIGKILL`. Absent until the role stops; a restart that fails to start the process leaves it unchanged. |
 | `zinder_startup_phase_duration_seconds` | histogram | `phase`, `outcome` | Duration of each [startup phase](../architecture/service-operations.md). |
 | `zinder_chain_tip_visibility_delay_seconds` | histogram | `stage` | How long a new tip took to reach one stage of becoming visible to wallets. See [Chain-tip visibility](#chain-tip-visibility). |
 

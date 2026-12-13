@@ -71,7 +71,8 @@ pub struct RoleOpsSnapshot {
     pub role: &'static str,
     /// Whether this role must report ready before `/readyz` returns HTTP 200.
     pub required: bool,
-    /// Current lifecycle state (`starting`, `ready`, `not_ready`, `exited`, `stopped`).
+    /// Current lifecycle state (`starting`, `ready`, `not_ready`,
+    /// `restarting`, `exited`, or `stopped`).
     pub state: String,
     /// Whether `/readyz` on this role returned HTTP 200 on the latest poll.
     pub ready: bool,
@@ -90,6 +91,17 @@ pub struct RoleOpsSnapshot {
     /// Diagnostic detail when exited or unavailable.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
+    /// How many times the supervisor has restarted the role.
+    pub restarts: u32,
+    /// The restart, counted within the current run of failures, that the
+    /// supervisor makes next while the role is `restarting`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub restart_attempt: Option<u32>,
+    /// How the role last stopped, kept after the supervisor restarts it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_exit: Option<String>,
+    #[serde(skip)]
+    pub(crate) last_exit_code: Option<i32>,
     #[serde(skip)]
     pub(crate) ops_addr: Option<SocketAddr>,
     #[serde(skip)]
@@ -116,6 +128,10 @@ impl RoleOpsSnapshot {
             current_height: None,
             target_height: None,
             detail: None,
+            restarts: 0,
+            restart_attempt: None,
+            last_exit: None,
+            last_exit_code: None,
             ops_addr,
             role_kind: role,
             capabilities: Vec::new(),
@@ -196,7 +212,7 @@ impl SharedOpsState {
             .roles
             .iter()
             .filter_map(|snapshot| {
-                (snapshot.state != "exited" && snapshot.state != "stopped")
+                matches!(snapshot.state.as_str(), "starting" | "ready" | "not_ready")
                     .then_some(snapshot.ops_addr.map(|addr| (snapshot.role_kind, addr)))
                     .flatten()
             })
@@ -518,6 +534,20 @@ async fn handle_metrics(State(state): State<SupervisorHttpState>) -> (StatusCode
             "network" => summary.network
         )
         .set(if role_snap.ready { 1.0 } else { 0.0 });
+        metrics::counter!(
+            "zinder_supervisor_role_restarts_total",
+            "role" => role_snap.role,
+            "network" => summary.network
+        )
+        .absolute(u64::from(role_snap.restarts));
+        if let Some(code) = role_snap.last_exit_code {
+            metrics::gauge!(
+                "zinder_supervisor_role_last_exit_code",
+                "role" => role_snap.role,
+                "network" => summary.network
+            )
+            .set(f64::from(code));
+        }
     }
 
     let local_metrics = state.metrics.render();

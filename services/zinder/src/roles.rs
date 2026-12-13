@@ -5,7 +5,8 @@
 //! [`ServiceRole::definition`] holds one row per role. What a role's exit
 //! takes down, and whether the supervisor's `/readyz` waits for it, also
 //! depend on the roles launched beside it: [`ServiceRole::failure_scope`]
-//! resolves the row's [`ExitPolicy`] against the launch plan.
+//! resolves the row's [`ExitPolicy`] against the launch plan, and
+//! [`ServiceRole::required_for_readyz`] its [`ReadinessRule`].
 
 use std::{ffi::OsString, future::Future, pin::Pin, process::ExitCode};
 
@@ -86,32 +87,35 @@ pub enum StartupGateRule {
 pub enum ExitPolicy {
     /// The exit stops the deployment wherever the role runs.
     StopDeployment,
-    /// The exit withdraws only the role's own routes wherever it runs.
-    FailAlone,
-    /// The exit withdraws only the role's own routes while a core reader
-    /// serves beside it. Without one, the role is the deployment's only
-    /// reader, and its exit stops the deployment.
-    FailAloneBesideCoreReader,
+    /// The supervisor restarts the role alone wherever it runs.
+    Restart,
+    /// The supervisor restarts the role alone while a core reader serves
+    /// beside it. Without one, the role is the deployment's only reader, and
+    /// its exit stops the deployment.
+    RestartBesideCoreReader,
 }
 
 /// What a role's exit takes down in one launch plan.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum FailureScope {
-    /// The deployment: the role's exit stops every role, and the
-    /// supervisor's `/readyz` waits for the role.
+    /// The deployment: the role's exit stops every role.
     Deployment,
-    /// The role alone: its exit withdraws only its own routes, and the other
-    /// roles keep running. The supervisor's `/readyz` never waits for the
-    /// role, so its faults never take the other roles out of rotation.
+    /// The role alone: its exit withdraws only its own routes while the
+    /// supervisor restarts it, and the other roles keep running.
     Role,
 }
 
-impl FailureScope {
-    /// Whether the supervisor's `/readyz` waits for a role with this scope.
-    #[must_use]
-    pub const fn required_for_readyz(self) -> bool {
-        matches!(self, Self::Deployment)
-    }
+/// When the supervisor's `/readyz` waits for a role.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ReadinessRule {
+    /// Only where the role's exit stops the deployment. A role that fails
+    /// alone never holds `/readyz`, so its faults never take the other roles
+    /// out of rotation.
+    FollowsFailureScope,
+    /// Wherever the role runs, including while the supervisor restarts it.
+    /// Deployments route the role's public port behind the supervisor's
+    /// `/readyz`, so the port must leave rotation while the role is down.
+    Always,
 }
 
 /// A configuration section that belongs to roles rather than to the whole
@@ -218,6 +222,8 @@ pub struct RoleDefinition {
     pub startup_stage: Option<StartupStage>,
     /// What the role's exit takes down.
     pub exit_policy: ExitPolicy,
+    /// When the supervisor's `/readyz` waits for the role.
+    pub readiness: ReadinessRule,
     /// Whether the role reports the wallet chain it serves.
     pub reports_served_chain: bool,
     /// How a launch plan configures the role.
@@ -265,6 +271,7 @@ impl ServiceRole {
                 startup_gate: StartupGateRule::CanonicalWriterListening,
                 startup_stage: Some(StartupStage::BootstrappingCanonical),
                 exit_policy: ExitPolicy::StopDeployment,
+                readiness: ReadinessRule::FollowsFailureScope,
                 reports_served_chain: false,
                 config: RoleConfig {
                     sections: &[RoleSection::Ingest, RoleSection::Retention],
@@ -295,6 +302,7 @@ impl ServiceRole {
                 startup_gate: StartupGateRule::WalletPrimaryReady,
                 startup_stage: Some(StartupStage::CatchingUpWalletProjection),
                 exit_policy: ExitPolicy::StopDeployment,
+                readiness: ReadinessRule::FollowsFailureScope,
                 reports_served_chain: false,
                 config: RoleConfig {
                     sections: &[RoleSection::Projector, RoleSection::ProjectorControl],
@@ -329,7 +337,8 @@ impl ServiceRole {
                 startup_stage: None,
                 // The views are optional: the Explorer serves its canonical
                 // methods without them.
-                exit_policy: ExitPolicy::FailAlone,
+                exit_policy: ExitPolicy::Restart,
+                readiness: ReadinessRule::FollowsFailureScope,
                 reports_served_chain: false,
                 config: RoleConfig {
                     sections: &[RoleSection::Materializer, RoleSection::Retention],
@@ -361,6 +370,7 @@ impl ServiceRole {
                 startup_gate: StartupGateRule::WalletQueryListening,
                 startup_stage: None,
                 exit_policy: ExitPolicy::StopDeployment,
+                readiness: ReadinessRule::FollowsFailureScope,
                 reports_served_chain: true,
                 config: RoleConfig {
                     sections: &[RoleSection::Query],
@@ -390,9 +400,12 @@ impl ServiceRole {
                 },
                 startup_gate: StartupGateRule::None,
                 startup_stage: None,
-                // Most wallets reach Zinder through this protocol, so an exit
-                // restarts the deployment instead of leaving the listener closed.
-                exit_policy: ExitPolicy::StopDeployment,
+                // Most wallets reach Zinder through this protocol, and
+                // deployments route its port behind the supervisor's
+                // `/readyz`. The deployment leaves rotation while the role
+                // restarts, and stops if the role stays down.
+                exit_policy: ExitPolicy::RestartBesideCoreReader,
+                readiness: ReadinessRule::Always,
                 reports_served_chain: true,
                 config: RoleConfig {
                     sections: &[RoleSection::Compat],
@@ -422,7 +435,8 @@ impl ServiceRole {
                 },
                 startup_gate: StartupGateRule::ExplorerQueryListening,
                 startup_stage: None,
-                exit_policy: ExitPolicy::FailAloneBesideCoreReader,
+                exit_policy: ExitPolicy::RestartBesideCoreReader,
+                readiness: ReadinessRule::FollowsFailureScope,
                 reports_served_chain: false,
                 config: RoleConfig {
                     sections: &[RoleSection::Explorer],
@@ -454,7 +468,8 @@ impl ServiceRole {
                     },
                     startup_gate: StartupGateRule::None,
                     startup_stage: None,
-                    exit_policy: ExitPolicy::FailAloneBesideCoreReader,
+                    exit_policy: ExitPolicy::RestartBesideCoreReader,
+                    readiness: ReadinessRule::FollowsFailureScope,
                     reports_served_chain: false,
                     config: RoleConfig {
                         sections: &[RoleSection::Cipherscan],
@@ -497,10 +512,22 @@ impl ServiceRole {
             row.tier == RoleTier::Core && row.kind == RoleKind::Reader
         });
         match self.definition().exit_policy {
-            ExitPolicy::FailAlone => FailureScope::Role,
-            ExitPolicy::FailAloneBesideCoreReader if core_reader_launched => FailureScope::Role,
-            ExitPolicy::StopDeployment | ExitPolicy::FailAloneBesideCoreReader => {
+            ExitPolicy::Restart => FailureScope::Role,
+            ExitPolicy::RestartBesideCoreReader if core_reader_launched => FailureScope::Role,
+            ExitPolicy::StopDeployment | ExitPolicy::RestartBesideCoreReader => {
                 FailureScope::Deployment
+            }
+        }
+    }
+
+    /// Whether the supervisor's `/readyz` waits for this role when the plan
+    /// launches it beside `launched`.
+    #[must_use]
+    pub fn required_for_readyz(self, launched: &[Self]) -> bool {
+        match self.definition().readiness {
+            ReadinessRule::Always => true,
+            ReadinessRule::FollowsFailureScope => {
+                self.failure_scope(launched) == FailureScope::Deployment
             }
         }
     }
@@ -626,19 +653,33 @@ mod tests {
                 "{}",
                 role.label()
             );
+            assert!(
+                !role.required_for_readyz(&explorer_preset),
+                "{}",
+                role.label()
+            );
         }
     }
 
     #[test]
-    fn lightwalletd_compatibility_stops_the_deployment_in_every_preset() {
+    fn lightwalletd_compatibility_restarts_beside_query_and_holds_readiness() {
+        let wallet_preset = [
+            ServiceRole::Ingest,
+            ServiceRole::Projector,
+            ServiceRole::Query,
+            ServiceRole::CompatLightwalletd,
+        ];
+        assert_eq!(
+            ServiceRole::CompatLightwalletd.failure_scope(&wallet_preset),
+            FailureScope::Role
+        );
+        assert!(ServiceRole::CompatLightwalletd.required_for_readyz(&wallet_preset));
+    }
+
+    #[test]
+    fn lightwalletd_compatibility_as_the_only_reader_stops_the_deployment() {
         for launched in [
             &[ServiceRole::Ingest, ServiceRole::CompatLightwalletd][..],
-            &[
-                ServiceRole::Ingest,
-                ServiceRole::Projector,
-                ServiceRole::Query,
-                ServiceRole::CompatLightwalletd,
-            ][..],
             &[ServiceRole::CompatLightwalletd][..],
         ] {
             assert_eq!(
@@ -646,6 +687,7 @@ mod tests {
                 FailureScope::Deployment,
                 "{launched:?}"
             );
+            assert!(ServiceRole::CompatLightwalletd.required_for_readyz(launched));
         }
     }
 

@@ -365,7 +365,7 @@ async fn wallet_browser_calls(listener: &NativeListener, http: &Client) -> Resul
     Ok(())
 }
 
-async fn spawn_control(
+pub(super) async fn spawn_control(
     primary: &RocksDbCanonicalStore,
     staging: &Path,
 ) -> Result<(SocketAddr, JoinHandle<Result<(), tonic::transport::Error>>)> {

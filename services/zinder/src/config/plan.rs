@@ -16,7 +16,7 @@ use zinder_runtime::{
 use crate::{
     cli::Preset,
     healthcheck::DEFAULT_SUPERVISOR_OPS_LISTEN_ADDR,
-    roles::{FailureScope, InternalEndpoint, RoleSection, ServiceRole},
+    roles::{InternalEndpoint, RoleSection, ServiceRole},
 };
 
 use super::{
@@ -60,8 +60,7 @@ pub(super) fn build_supervision_plan(
 
     let mut roles = Vec::with_capacity(active_roles.len());
     for &role in &active_roles {
-        let failure_scope = role.failure_scope(&active_roles);
-        roles.push(build_role_spec(role, failure_scope, &base_config, &wiring)?);
+        roles.push(build_role_spec(role, &active_roles, &base_config, &wiring)?);
     }
 
     Ok(SupervisionPlan {
@@ -504,7 +503,7 @@ fn resolve_explorer_endpoints(
 
 fn build_role_spec(
     role: ServiceRole,
-    failure_scope: FailureScope,
+    launched: &[ServiceRole],
     base: &ZinderConfig,
     wiring: &RoleWiring,
 ) -> Result<RoleLaunchSpec, UnifiedConfigError> {
@@ -522,7 +521,8 @@ fn build_role_spec(
         role,
         non_secret_toml,
         secret_env,
-        failure_scope,
+        failure_scope: role.failure_scope(launched),
+        required_for_readyz: role.required_for_readyz(launched),
         validation_config,
     })
 }
