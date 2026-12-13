@@ -1,0 +1,7 @@
+kind: fixed
+body: PostgreSQL readers now return UNAVAILABLE with STORAGE_UNAVAILABLE when a retained subtree root or its completing block header is missing. Requests for roots before retained history still return ARTIFACT_UNAVAILABLE. Upgrade or roll back by restarting the readers with the same store.
+time: 2026-12-13T23:34:53.05287069Z
+custom:
+    Bump: patch
+    PR: "1264"
+    Upgrade: compatible
