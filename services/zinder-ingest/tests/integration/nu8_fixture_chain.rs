@@ -17,7 +17,8 @@ use zinder_proto::v1::ops::UpgradeNotDecodableDetail;
 use zinder_runtime::{ComposedReadiness, Readiness, ReadinessCause};
 use zinder_source::SourceBlock;
 use zinder_store::{
-    CanonicalReorgPolicy, RawBlobRetention, RocksDbCanonicalStore, RocksDbResourceBudget,
+    CanonicalReorgPolicy, CanonicalStoreRequirements, RawBlobRetention, RocksDbCanonicalSecondary,
+    RocksDbCanonicalStore, RocksDbResourceBudget, RocksDbTreeStateVerifier,
 };
 use zinder_testkit::{
     NU8_ACTIVATION_HEIGHT, Nu8RegtestChain, Nu8TransactionOracle, coinbase_only_nu8_block,
@@ -665,6 +666,40 @@ fn paused_time_follower<'a>(
     )
 }
 
+/// Verifies that both `RocksDB` background-pass secondaries adopt the writer's
+/// revised schedule even when opened for the first time after crossing NU8.
+fn assert_delayed_background_secondaries_adopt_schedule(
+    store_path: &Path,
+    secondary_root: &Path,
+    expected: &NetworkUpgradeActivations,
+) -> TestResult {
+    let densifier_secondary = RocksDbCanonicalSecondary::open_ready_adopting_writer_schedule(
+        store_path,
+        secondary_root.join("densifier-secondary"),
+        expected.network(),
+        CanonicalStoreRequirements::for_blob_retention(RawBlobRetention::None),
+        CanonicalReorgPolicy::new(REORG_WINDOW_BLOCKS)?,
+        RocksDbResourceBudget::for_local_tests(),
+    )?;
+    assert_eq!(
+        densifier_secondary.network_upgrade_activations(),
+        Some(expected)
+    );
+    let verifier_secondary = RocksDbTreeStateVerifier::open_ready_adopting_writer_schedule(
+        store_path,
+        secondary_root.join("verifier-secondary"),
+        expected.network(),
+        RawBlobRetention::None,
+        CanonicalReorgPolicy::new(REORG_WINDOW_BLOCKS)?,
+        RocksDbResourceBudget::for_local_tests(),
+    )?;
+    assert_eq!(
+        verifier_secondary.network_upgrade_activations(),
+        Some(expected)
+    );
+    Ok(())
+}
+
 /// A writer adopts a future-only NU8 schedule at runtime and crosses NU8.
 ///
 /// Reopening the store afterwards under the revised schedule succeeds without
@@ -751,5 +786,9 @@ async fn a_writer_adopts_a_newly_scheduled_nu8_at_runtime_and_commits_across_act
             .map(zinder_store::CanonicalActivationSchedule::revision),
         Some(2)
     );
-    Ok(())
+    assert_delayed_background_secondaries_adopt_schedule(
+        &store_path,
+        temporary.path(),
+        chain.activations.as_ref(),
+    )
 }

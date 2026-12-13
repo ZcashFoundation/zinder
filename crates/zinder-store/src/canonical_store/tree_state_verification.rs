@@ -179,6 +179,42 @@ impl RocksDbTreeStateVerifier {
         })
     }
 
+    /// Opens a verification secondary adopting the canonical store's
+    /// writer-admitted network-upgrade schedule, and follows later revisions
+    /// on catch-up.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "secondary admission keeps both filesystem identities and every immutable canonical contract explicit"
+    )]
+    pub fn open_ready_adopting_writer_schedule(
+        primary_path: impl AsRef<Path>,
+        secondary_path: impl AsRef<Path>,
+        expected_network: zinder_core::Network,
+        expected_raw_blob_retention: RawBlobRetention,
+        expected_reorg_policy: CanonicalReorgPolicy,
+        resource_budget: RocksDbResourceBudget,
+    ) -> Result<Self, CanonicalStoreError> {
+        RocksDbCanonicalSecondary::open_ready_with_expectation(
+            primary_path.as_ref(),
+            secondary_path.as_ref(),
+            &CanonicalStoreAdmissionExpectation::adopting_writer_schedule(
+                expected_network,
+                StoredDataAdmission::Minimum(
+                    super::CanonicalStoreRequirements::for_blob_retention(
+                        expected_raw_blob_retention,
+                    ),
+                ),
+                expected_reorg_policy,
+            ),
+            resource_budget.into(),
+            canonical_verification_column_family_descriptors,
+        )
+        .map(|(mut secondary, admission)| {
+            secondary.commit_admission(StoreRole::TreeStateVerificationSecondary, &admission, true);
+            Self { secondary }
+        })
+    }
+
     /// Publishes this verifier's resource gauges independently of replay and serving readers.
     pub fn record_resource_gauges(&self) {
         self.secondary.bounded_open.record_resource_gauges(

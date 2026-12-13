@@ -757,43 +757,54 @@ impl<Store: CheckpointStore> VerificationPass<Store> {
     /// Verifies the row stored at exactly `height`. A missing row is
     /// damage there, because the store never drops a settled row.
     async fn recheck_row(&self, height: BlockHeight) -> StepOutcome {
-        let activations = Arc::clone(&self.settings.network_upgrade_activations.borrow());
-        match self.store.verify_at(height, &activations).await {
-            Ok(TreeStateCheckpointRowVerification::Intact) => StepOutcome::Progressed,
-            Ok(TreeStateCheckpointRowVerification::Absent) => {
-                StepOutcome::Damaged(TreeStateCheckpointMismatch {
-                    height,
-                    kind: TreeStateCheckpointMismatchKind::Row,
-                    pool: self.recorded_damage.and_then(|damage| damage.pool),
-                    reason: "the tree-state checkpoint recorded as damaged is no longer stored"
-                        .to_owned(),
-                })
+        loop {
+            let activations = Arc::clone(&self.settings.network_upgrade_activations.borrow());
+            let checked = self.store.verify_at(height, &activations).await;
+            if self.settings.network_upgrade_activations.borrow().as_ref() != activations.as_ref() {
+                continue;
             }
-            Ok(TreeStateCheckpointRowVerification::Mismatch(mismatch)) => {
-                StepOutcome::Damaged(mismatch)
-            }
-            Err(reason) => StepOutcome::Interrupted(reason),
+            return match checked {
+                Ok(TreeStateCheckpointRowVerification::Intact) => StepOutcome::Progressed,
+                Ok(TreeStateCheckpointRowVerification::Absent) => {
+                    StepOutcome::Damaged(TreeStateCheckpointMismatch {
+                        height,
+                        kind: TreeStateCheckpointMismatchKind::Row,
+                        pool: self.recorded_damage.and_then(|damage| damage.pool),
+                        reason: "the tree-state checkpoint recorded as damaged is no longer stored"
+                            .to_owned(),
+                    })
+                }
+                Ok(TreeStateCheckpointRowVerification::Mismatch(mismatch)) => {
+                    StepOutcome::Damaged(mismatch)
+                }
+                Err(reason) => StepOutcome::Interrupted(reason),
+            };
         }
     }
 
     /// Verifies up to [`STEP_ROWS`] rows and paces the pass by the rows read,
     /// including rows a step that fails verified before it failed.
     async fn step(&mut self, cancel: &CancellationToken) -> StepOutcome {
-        let activations = Arc::clone(&self.settings.network_upgrade_activations.borrow());
-        let verification = match self
-            .store
-            .verify_from(self.progress.next_from, &activations)
-            .await
-        {
-            Ok(verification) => verification,
-            Err(failure) => {
-                self.progress
-                    .advance(failure.verified_rows, failure.next_from);
-                if self.pace(failure.verified_rows, cancel).await {
-                    return StepOutcome::Cancelled;
+        let verification = loop {
+            let activations = Arc::clone(&self.settings.network_upgrade_activations.borrow());
+            let checked = self
+                .store
+                .verify_from(self.progress.next_from, &activations)
+                .await;
+            if self.settings.network_upgrade_activations.borrow().as_ref() != activations.as_ref() {
+                continue;
+            }
+            match checked {
+                Ok(verification) => break verification,
+                Err(failure) => {
+                    self.progress
+                        .advance(failure.verified_rows, failure.next_from);
+                    if self.pace(failure.verified_rows, cancel).await {
+                        return StepOutcome::Cancelled;
+                    }
+                    self.record_watermark(false).await;
+                    return StepOutcome::Interrupted(failure.reason);
                 }
-                self.record_watermark(false).await;
-                return StepOutcome::Interrupted(failure.reason);
             }
         };
         if let Some(mismatch) = verification.mismatch {
@@ -1222,6 +1233,140 @@ mod tests {
                 (BlockHeight::new(41), Some(damage))
             );
         }
+        Ok(())
+    }
+
+    struct DelayedScheduleStore {
+        expected: Arc<NetworkUpgradeActivations>,
+        tx: tokio::sync::watch::Sender<Arc<NetworkUpgradeActivations>>,
+    }
+
+    impl CheckpointStore for DelayedScheduleStore {
+        fn verify_from(
+            &self,
+            from: BlockHeight,
+            activations: &Arc<NetworkUpgradeActivations>,
+        ) -> impl Future<Output = Result<TreeStateCheckpointVerification, StepFailure>> {
+            if activations.as_ref() != self.expected.as_ref() {
+                self.tx.send_replace(Arc::clone(&self.expected));
+                return std::future::ready(Ok(TreeStateCheckpointVerification {
+                    verified_rows: 0,
+                    mismatch: Some(TreeStateCheckpointMismatch {
+                        height: from,
+                        kind: TreeStateCheckpointMismatchKind::Row,
+                        pool: Some(ShieldedProtocol::Orchard),
+                        reason: "stale schedule mismatch".to_owned(),
+                    }),
+                    next_from: from,
+                    reached_settled_tip: false,
+                }));
+            }
+            std::future::ready(Ok(TreeStateCheckpointVerification {
+                verified_rows: 1,
+                mismatch: None,
+                next_from: BlockHeight::new(from.value() + 1),
+                reached_settled_tip: true,
+            }))
+        }
+
+        fn verify_at(
+            &self,
+            height: BlockHeight,
+            activations: &Arc<NetworkUpgradeActivations>,
+        ) -> impl Future<Output = Result<TreeStateCheckpointRowVerification, String>> {
+            if activations.as_ref() != self.expected.as_ref() {
+                self.tx.send_replace(Arc::clone(&self.expected));
+                return std::future::ready(Ok(TreeStateCheckpointRowVerification::Mismatch(
+                    TreeStateCheckpointMismatch {
+                        height,
+                        kind: TreeStateCheckpointMismatchKind::Row,
+                        pool: Some(ShieldedProtocol::Orchard),
+                        reason: "stale schedule mismatch".to_owned(),
+                    },
+                )));
+            }
+            std::future::ready(Ok(TreeStateCheckpointRowVerification::Intact))
+        }
+
+        fn write_record(
+            &self,
+            _next_from: BlockHeight,
+            _damage: Option<CanonicalStoreDamage>,
+        ) -> impl Future<Output = Result<(), String>> {
+            std::future::ready(Ok(()))
+        }
+
+        fn record_location(&self) -> String {
+            "delayed-schedule-test".to_owned()
+        }
+    }
+
+    /// A schedule update arriving while a verification read is in flight
+    /// discards the stale mismatch and retries under the updated table for
+    /// both `step` and `recheck_row`.
+    #[tokio::test]
+    async fn a_schedule_update_during_verification_discards_stale_mismatches_and_retries()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let initial = Arc::new(zinder_core::NetworkUpgradeActivations::new(
+            zinder_core::Network::ZcashRegtest,
+            vec![zinder_core::NetworkUpgradeActivation {
+                branch_id: zinder_core::ConsensusBranchId::new(0x76B8_09BB),
+                activation_height: BlockHeight::new(1),
+                name: "Sapling".to_owned(),
+            }],
+        )?);
+        let revised = Arc::new(zinder_core::NetworkUpgradeActivations::new(
+            zinder_core::Network::ZcashRegtest,
+            vec![
+                zinder_core::NetworkUpgradeActivation {
+                    branch_id: zinder_core::ConsensusBranchId::new(0x76B8_09BB),
+                    activation_height: BlockHeight::new(1),
+                    name: "Sapling".to_owned(),
+                },
+                zinder_core::NetworkUpgradeActivation {
+                    branch_id: zinder_core::ConsensusBranchId::new(0xC2D6_D0B4),
+                    activation_height: BlockHeight::new(10),
+                    name: "NU5".to_owned(),
+                },
+            ],
+        )?);
+
+        let (tx, rx) = tokio::sync::watch::channel(Arc::clone(&initial));
+        let readiness =
+            zinder_runtime::ComposedReadiness::new(zinder_runtime::Readiness::default(), &[]);
+        let gate = HistoricalWorkGate::new(readiness);
+        let store_damage = CanonicalStoreDamageSignal::default();
+        let mut pass = VerificationPass::resume(
+            DelayedScheduleStore {
+                expected: Arc::clone(&revised),
+                tx: tx.clone(),
+            },
+            RecordedProgress::Absent,
+            PassSettings {
+                network_upgrade_activations: rx,
+                gate,
+                store_damage: store_damage.clone(),
+                config: TreeStateVerificationConfig {
+                    enabled: true,
+                    max_rows_per_second: NonZeroU32::new(1_000).unwrap_or(NonZeroU32::MIN),
+                },
+            },
+        );
+        let cancel = CancellationToken::new();
+        assert!(matches!(
+            pass.step(&cancel).await,
+            StepOutcome::CycleCompleted
+        ));
+        assert_eq!(store_damage.current(), None);
+
+        // Reset the watch to the stale schedule and verify `recheck_row` also
+        // discards the stale mismatch and retries with the updated table.
+        tx.send_replace(initial);
+        assert!(matches!(
+            pass.recheck_row(BlockHeight::new(10)).await,
+            StepOutcome::Progressed
+        ));
+        assert_eq!(store_damage.current(), None);
         Ok(())
     }
 }

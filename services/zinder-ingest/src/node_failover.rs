@@ -882,7 +882,13 @@ where
             board.schedule_generation = board.schedule_generation.wrapping_add(1);
             board.failed_switch_after = None;
             for (position, record) in board.records.iter_mut().enumerate() {
-                if position != active_position && record.excluded.is_none() {
+                if position == active_position {
+                    continue;
+                }
+                if record.excluded == Some(EndpointExclusion::ScheduleConflict) {
+                    record.excluded = None;
+                }
+                if record.excluded.is_none() {
                     record.state = NodeEndpointState::Pending;
                     record.evaluation = None;
                 }
@@ -1364,6 +1370,74 @@ mod tests {
             Some(&NodeEndpointState::Ineligible(IneligibleReason::Refused(
                 EndpointExclusion::ScheduleConflict,
             )))
+        );
+        Ok(())
+    }
+
+    /// A standby excluded at startup for `ScheduleConflict` becomes eligible
+    /// once the primary admits its table, while unrelated startup exclusions
+    /// stay excluded.
+    #[tokio::test(start_paused = true)]
+    async fn a_runtime_schedule_admission_clears_startup_schedule_conflict_exclusion_only()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let initial = zinder_testkit::sample_regtest_upgrade_activations();
+        let mut revised_entries = initial.activations().to_vec();
+        revised_entries.push(zinder_core::NetworkUpgradeActivation {
+            branch_id: zinder_core::ConsensusBranchId::new(0x42E1_3092),
+            activation_height: BlockHeight::new(1_000),
+            name: "NU8".to_owned(),
+        });
+        let revised = Arc::new(NetworkUpgradeActivations::new(
+            initial.network(),
+            revised_entries,
+        )?);
+        let upgraded_standby = ready_candidate();
+        upgraded_standby.set_activations((*revised).clone());
+        let failover = Arc::new(failover_with_standbys(
+            ready_candidate(),
+            vec![upgraded_standby, ready_candidate()],
+            NodeFailoverPolicy::default(),
+        ));
+        {
+            let mut board = failover.board.lock();
+            board.records[1].excluded = Some(EndpointExclusion::ScheduleConflict);
+            board.records[1].state =
+                NodeEndpointState::Excluded(EndpointExclusion::ScheduleConflict);
+            board.records[1].evaluation = None;
+            board.records[2].excluded = Some(EndpointExclusion::GenesisMismatch);
+            board.records[2].state =
+                NodeEndpointState::Excluded(EndpointExclusion::GenesisMismatch);
+            board.records[2].evaluation = None;
+        }
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let monitor = spawn_monitor(&failover, &cancel);
+
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let before_update = failover.endpoint_states();
+        failover.observe_admitted_activations(revised);
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let after_update = failover.endpoint_states();
+        cancel.cancel();
+        monitor.await?;
+
+        assert_eq!(
+            before_update.get(1),
+            Some(&NodeEndpointState::Excluded(
+                EndpointExclusion::ScheduleConflict,
+            ))
+        );
+        assert_eq!(
+            before_update.get(2),
+            Some(&NodeEndpointState::Excluded(
+                EndpointExclusion::GenesisMismatch,
+            ))
+        );
+        assert_eq!(after_update.get(1), Some(&NodeEndpointState::Standby));
+        assert_eq!(
+            after_update.get(2),
+            Some(&NodeEndpointState::Excluded(
+                EndpointExclusion::GenesisMismatch,
+            ))
         );
         Ok(())
     }

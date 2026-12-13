@@ -39,10 +39,10 @@ pub(crate) trait BackgroundSecondaryHandle: Sized + Send + 'static {
 
 impl BackgroundSecondaryHandle for RocksDbCanonicalSecondary {
     fn open_ready(opening: &SecondaryOpening) -> Result<Self, CanonicalStoreError> {
-        Self::open_ready(
+        Self::open_ready_adopting_writer_schedule(
             &opening.primary_path,
             &opening.secondary_path,
-            &opening.activations,
+            opening.activations.network(),
             CanonicalStoreRequirements::for_blob_retention(opening.raw_blob_retention),
             opening.reorg_policy,
             opening.resource_budget,
@@ -52,10 +52,10 @@ impl BackgroundSecondaryHandle for RocksDbCanonicalSecondary {
 
 impl BackgroundSecondaryHandle for RocksDbTreeStateVerifier {
     fn open_ready(opening: &SecondaryOpening) -> Result<Self, CanonicalStoreError> {
-        Self::open_ready(
+        Self::open_ready_adopting_writer_schedule(
             &opening.primary_path,
             &opening.secondary_path,
-            &opening.activations,
+            opening.activations.network(),
             opening.raw_blob_retention,
             opening.reorg_policy,
             opening.resource_budget,
