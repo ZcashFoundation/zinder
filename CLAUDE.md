@@ -121,19 +121,22 @@ Single-test execution under nextest: `cargo nextest run -p <crate> -E 'test(<tes
 The pull request workflows cancel a superseded run when the pull request gets a
 new push, give every job a timeout, and write Rust caches only from `main`.
 `ci-pr` builds the workspace tests once as a nextest archive, runs them in four
-shards and a tiers job, and reports one `ci gate` check. Its Rust jobs skip
-only pull requests that change nothing but prose no test reads.
+shards and a tiers job, and reports one `ci gate` check. That gate also covers
+the archive, live, parity, and macOS Darkside jobs selected by
+`scripts/ci-pr-scope.py`. Core Rust jobs skip only verified prose changes
+on PRs and pushes to `main` when no test reads the changed files.
 Tools such as `cargo-nextest`, `cargo-deny`, `cargo-machete`, `cargo-llvm-cov`,
 and `cargo-mutants` are never compiled from source in CI. `scripts/install-ci-tool.sh <name>`
 installs the prebuilt release asset pinned in `.github/ci-tools.lock` after
 verifying its sha256; change a tool's version, URL, and checksum together
 there. Every external action, including those in `.github/actions/`, is pinned
 to a full commit SHA. Keep the `CARGO_*` workflow-level variables identical in
-`ci-pr.yml`, `live-tests.yml`, and `protocol-contracts.yml`, because they share
+`ci-pr.yml`, `live-tests.yml`, `parity-compat.yml`, and `protocol-contracts.yml`,
+because they share
 the `test` `Swatinem/rust-cache` key and the action hashes `CARGO_*` and
-`RUST*` variables into it. Release image and archive builds restore
-third-party crates through `.github/actions/buildkit-cargo-cache`, which only
-`binary-archives` saves, from `main`; leave `release.yml` uncached. The
+`RUST*` variables into it. PR and edge builds restore third-party crates
+through `.github/actions/buildkit-cargo-cache`. Only `binary-archives` saves
+a missing key from `main`. Leave `release.yml` uncached. The
 [Testing Runbook](docs/runbooks/testing.md#continuous-integration) describes the
 full policy.
 
@@ -162,10 +165,11 @@ the pull request first, then add its fragment and push the follow-up commit. Do
 not guess a future pull request number.
 
 The required `dependency hygiene` CI job runs
-`scripts/validate-changelog.sh pr`. It accepts a changed fragment only when the
-file exists at the pull request head, validates all pending fragments with
-Changie, and otherwise requires the exact waiver line. Adding and then deleting
-a fragment does not satisfy the check.
+`scripts/validate-changelog.sh pr`. It validates all pending fragments with
+Changie. A changed fragment must exist at the PR head unless the
+[stable hotfix procedure](docs/runbooks/releasing.md#prepare-a-stable-hotfix-in-one-pull-request)
+reproduces the final commit from its parent, including the new fragment
+and every pending note on the current base. Simply deleting a fragment fails.
 
 Do not edit `CHANGELOG.md` for an ordinary pull request. Release preparation is
 the only workflow that batches fragments into the changelog; follow the

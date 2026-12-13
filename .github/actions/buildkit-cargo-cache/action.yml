@@ -1,16 +1,19 @@
 name: buildkit-cargo-cache
 description: >-
-  Restore or save the Cargo registry, git, and target cache mounts that
+  Check, restore, or save the Cargo registry, git, and target cache mounts that
   deploy/Dockerfile compiles release binaries in, through the GitHub Actions
-  cache. Run docker/setup-buildx-action first, because the mounts live in the
-  active Buildx builder.
+  cache. `lookup` checks exact cache availability without Docker; `restore` and
+  `save` require docker/setup-buildx-action first, because the mounts live in
+  the active Buildx builder.
 
 inputs:
   mode:
     description: >-
-      `restore` seeds the BuildKit cache mounts before a release build, from an
-      exact or prefix key match. `save` exports them after the build and saves
-      them, only on `refs/heads/main` and only when the exact key is new.
+      `lookup` checks whether the exact cache key already exists without
+      restoring it or touching Docker. `restore` seeds the BuildKit cache mounts
+      before a release build, from an exact or prefix key match. `save` exports
+      them after the build and saves them, only on `refs/heads/main` and only
+      when the exact key is new.
     required: true
   arch:
     description: Docker architecture of the build, `amd64` or `arm64`.
@@ -21,9 +24,15 @@ inputs:
     default: shared
 
 outputs:
+  cache-hit:
+    description: >-
+      `'true'` when `lookup`, `restore`, or `save` found an exact match for the
+      primary key.
+    value: ${{ steps.lookup.outputs.cache-hit || steps.restore.outputs.cache-hit }}
   cache-matched-key:
-    description: The key a restore seeded the mounts from, or empty on a miss.
-    value: ${{ steps.restore.outputs.cache-matched-key }}
+    description: >-
+      The key a `lookup`, `restore`, or `save` matched, or empty on a miss.
+    value: ${{ steps.restore.outputs.cache-matched-key || steps.lookup.outputs.cache-matched-key }}
 
 runs:
   using: composite
@@ -37,8 +46,8 @@ runs:
       run: |
         set -euo pipefail
         case "${CACHE_MODE}" in
-          restore|save) ;;
-          *) echo "::error::mode must be restore or save, got '${CACHE_MODE}'"; exit 1 ;;
+          lookup|restore|save) ;;
+          *) echo "::error::mode must be lookup, restore, or save, got '${CACHE_MODE}'"; exit 1 ;;
         esac
         case "${CACHE_ARCH}" in
           amd64|arm64) ;;
@@ -108,7 +117,7 @@ runs:
 
     - name: Look up the BuildKit Cargo cache
       id: lookup
-      if: inputs.mode == 'save' && github.ref == 'refs/heads/main'
+      if: inputs.mode == 'lookup' || (inputs.mode == 'save' && github.ref == 'refs/heads/main')
       uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: ${{ steps.key.outputs.directory }}

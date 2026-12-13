@@ -67,8 +67,9 @@ Keep transient scratch files, ad-hoc configs, scratch stores, fixtures, and Rust
 Use full Conventional Commits syntax for commits and pull request titles, for
 example `fix(store): reject invalid reorg replacement`. Every pull request must
 follow the [release-note instructions](CLAUDE.md#pull-request-release-notes) and
-provide either a present `.changes/unreleased/*.yaml` fragment or the exact
-no-note waiver. Pull requests should summarize behavior changes, list
+provide a `.changes/unreleased/*.yaml` fragment or the exact no-note waiver.
+Only a [validated stable hotfix](docs/runbooks/releasing.md#prepare-a-stable-hotfix-in-one-pull-request)
+may consume its own fragment in the final commit. Pull requests should summarize behavior changes, list
 validation commands run, link related docs or ADR updates, and call out any
 deferred production gap.
 
@@ -134,7 +135,7 @@ This section indexes rules that agents repeatedly missed while working in this r
 - **Make a transient condition converge instead of exiting the process.** A writer commit during fence confirmation, a node restart, or a new block may briefly change readiness but must not exit, and `zinder serve` starts wallet readers only after the stores are published (#97, #110, #172, #787). See [ADR-0016 decisions 2 and 9](docs/adrs/0016-wallet-serving-readiness.md#decision).
 - **Set `nofile` to at least 65536 on every Compose service and native systemd unit that opens RocksDB or settled segments.** Each cached settled-segment reader holds one open descriptor (#54, #615). Kubernetes has no per-pod rlimit field, so verify the node runtime default instead. See `zinder_store_settled_segment_cache_open_readers` in [Metrics](docs/reference/metrics.md) and `validate_compose_open_file_limits` in `scripts/validate-deployment-admission.sh`.
 - **When a fix depends on a manifest, Dockerfile, or workflow property, add a rule to `scripts/validate-deployment-admission.sh` and a rejecting case to `scripts/test-deployment-admission.sh` in the same change.** The Rust suite does not exercise deployment text (#513, #45, #47). See [scripts/README.md](scripts/README.md).
-- **Create a runtime directory with an earlier `mkdir -p` before `COPY --chmod`, and pin native build inputs the build host would otherwise supply.** BuildKit gives a directory it creates the file mode, which the PR image smoke now catches by exporting the image filesystem the way the release does (#174). jemalloc read the host's address width, so two builds differed (#233). See `export_image_root` in `.github/workflows/build-images.yml` and the jemalloc pin in [deploy/Dockerfile](deploy/Dockerfile).
+- **Create a runtime directory with an earlier `mkdir -p` before `COPY --chmod`, and pin native build inputs the build host would otherwise supply.** BuildKit gives a directory it creates the file mode, which the PR image smoke now catches by exporting the image filesystem the way the release does (#174). jemalloc read the host's address width, so two builds differed (#233). See [the image smoke test](scripts/test-runtime-images.sh) and the jemalloc pin in [deploy/Dockerfile](deploy/Dockerfile).
 
 ### Dependencies and upstream
 

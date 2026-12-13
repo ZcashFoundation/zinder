@@ -1,0 +1,7 @@
+kind: changed
+body: Maintainers can prepare a stable hotfix in one pull request. Release approval now requires successful CI, SDK, and node checks on the tagged commit and reuses matching results from main.
+time: 2026-12-13T10:32:40.146804862Z
+custom:
+    Bump: patch
+    PR: "1188"
+    Upgrade: compatible

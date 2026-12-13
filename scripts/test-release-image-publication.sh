@@ -136,3 +136,49 @@ cp "$commit_ref" "${commit_ref}-portable"
 if resolve_manifest "$build_portable_digest" --tag-suffix -portable 2>/dev/null; then
   fail "a portable commit tag pointing to the optimized index was accepted"
 fi
+
+awk '
+  /^      - name: Verify signed image manifests$/ { selected = 1; next }
+  selected && /^        run: \|/ { in_run = 1; next }
+  in_run && /^      - name:/ { exit }
+  in_run { sub(/^          /, ""); print }
+' "$repository_root/.github/workflows/release.yml" > "$scratch/verify-images.sh"
+(
+  cd "$scratch"
+  mkdir image-manifests
+  ln -s "$repository_root/scripts" scripts
+  export ZINDER_GH="$fake_gh" ZINDER_COSIGN="$fake_cosign" ZINDER_COMMAND_LOG="$command_log"
+  export GITHUB_REPOSITORY=example/zinder GITHUB_REPOSITORY_OWNER=Example RELEASE_IMAGES_JSON='["zinder"]'
+  export RELEASE_TAG="$release_tag" BUILD_GIT_COMMIT="$commit"
+  cp "${release_ref}-portable" image-manifests/zinder-portable.manifest.json
+  if bash verify-images.sh >/dev/null 2>&1; then
+    fail "a portable index without the default index was accepted"
+  fi
+
+  cp "$release_ref" image-manifests/zinder.manifest.json
+  : > "$command_log"
+  bash verify-images.sh
+  [[ "$(<verified-digests/zinder)" == "$root_digest" ]] || fail "wrong default digest"
+  [[ "$(<verified-digests/zinder-portable)" == "$portable_root_digest" ]] || fail "wrong portable digest"
+  for digest in "$root_digest" "$portable_root_digest" "$amd64_digest" "$portable_amd64_digest"; do
+    grep -Fq "oci://$image@$digest" "$command_log" || fail "missing verification for $digest"
+  done
+  [[ "$(grep -Fc "oci://$image@$arm64_digest" "$command_log")" == 2 ]] \
+    || fail "both indexes must verify the shared ARM64 attestation"
+
+  rm -- verified-digests/zinder-portable
+  manifest "$portable_root_digest" "$portable_amd64_digest" "$amd64_digest" > image-manifests/zinder-portable.manifest.json
+  if bash verify-images.sh >/dev/null 2>&1 || [[ -f verified-digests/zinder-portable ]]; then
+    fail "indexes with different ARM64 digests were accepted"
+  fi
+
+  cp "${release_ref}-portable" image-manifests/zinder-portable.manifest.json
+  cat >> "$fake_gh" <<'EOF'
+if [[ "$3" == "$MISSING_SBOM" ]]; then exit 1; fi
+EOF
+  rm -- verified-digests/zinder
+  if MISSING_SBOM="oci://$image@$arm64_digest" bash verify-images.sh >/dev/null 2>&1 \
+    || [[ -f verified-digests/zinder || -f verified-digests/zinder-portable ]]; then
+    fail "missing shared ARM64 attestation was accepted"
+  fi
+)

@@ -75,6 +75,58 @@ bash "$validator" \
   --release-images-catalog "$release_images_catalog"
 ci_pr_workflow="$repository_root/.github/workflows/ci-pr.yml"
 bash "$validator" --ci-pr-workflow "$ci_pr_workflow"
+for pattern in '      - sdk-packages' '      - dependencies' '      - binary-archives' \
+  '      - live-tests' '      - parity-compat' '      - darkside-macos' 'scripts/verify-sdk-packages.sh' 'scripts/test-deployment-admission.sh' \
+  'scripts/ci-pr-scope.py' 'uses: ./.github/workflows/binary-archives.yml' \
+  'uses: ./.github/workflows/live-tests.yml' 'uses: ./.github/workflows/parity-compat.yml' \
+  'uses: ./.github/workflows/darkside-macos.yml'; do
+  grep -Fv "$pattern" "$ci_pr_workflow" > "$temporary_directory/incomplete-ci.yml"
+  expect_rejected_because "core CI without $pattern" "CI admission rejected: retain SDK" \
+    --ci-pr-workflow "$temporary_directory/incomplete-ci.yml"
+done
+
+sed 's|run: bash scripts/validate-deployment-admission.sh|run: scripts/validate-deployment-admission.sh|' \
+  "$repository_root/.github/workflows/release.yml" > "$temporary_directory/no-topology-shell.yml"
+expect_rejected_because "non-executable topology validator" "invoke release topology validation with bash" \
+  --release-workflow "$temporary_directory/no-topology-shell.yml"
+
+for pattern in '      - qualification' '      actions: read' 'scripts/check-release-qualification.py'; do
+  grep -Fv "$pattern" "$repository_root/.github/workflows/release.yml" > "$temporary_directory/no-qualification.yml"
+  expect_rejected_because "approval without $pattern" "approval must require successful CI and node checks" \
+    --release-workflow "$temporary_directory/no-qualification.yml"
+done
+
+sed '/^  qualification:/a\    continue-on-error: true' \
+  "$repository_root/.github/workflows/release.yml" > "$temporary_directory/optional-qualification.yml"
+expect_rejected_because "nonblocking release qualification" "approval must require successful CI and node checks" \
+  --release-workflow "$temporary_directory/optional-qualification.yml"
+
+sed '/if: matrix.variant.suffix ==/d' "$repository_root/.github/workflows/release.yml" > "$temporary_directory/racing-attestations.yml"
+expect_rejected_because "two simultaneous ARM64 attestations" "only the default image may write" \
+  --release-workflow "$temporary_directory/racing-attestations.yml"
+
+release_workflow="$repository_root/.github/workflows/release.yml"
+sed '/^  assemble-and-sign:/,/^    permissions:/ { /^      - merge$/d; }' \
+  "$release_workflow" > "$temporary_directory/no-image-dependency.yml"
+expect_rejected_because "assembly before both images finish" "publishing job assemble-and-sign must depend on" \
+  --release-workflow "$temporary_directory/no-image-dependency.yml"
+
+sed '/^      - name: Upload signed image manifest$/i\      - run: scripts/verify-release-image-attestations.sh' \
+  "$release_workflow" > "$temporary_directory/early-image-verification.yml"
+expect_rejected_because "image verification racing the ARM64 writer" "assembly must verify both signed manifests" \
+  --release-workflow "$temporary_directory/early-image-verification.yml"
+
+sed '/^      - name: Verify signed image manifests$/a\        continue-on-error: true' \
+  "$release_workflow" > "$temporary_directory/optional-image-verification.yml"
+expect_rejected_because "optional image verification" "assembly must verify both signed manifests" \
+  --release-workflow "$temporary_directory/optional-image-verification.yml"
+
+for pattern in 'path: dist/image-evidence/' 'pattern: signed-manifest-*' 'name: verified-image-digests'; do
+  grep -Fv "$pattern" "$release_workflow" > "$temporary_directory/incomplete-image-evidence.yml"
+  expect_rejected_because "image handoff without $pattern" "assembly must verify both signed manifests" \
+    --release-workflow "$temporary_directory/incomplete-image-evidence.yml"
+done
+
 sed 's/ --ignore-default-filter --run-ignored=all / --run-ignored=all /' \
   "$ci_pr_workflow" > "$temporary_directory/filtered-ci-pr.yml"
 expect_rejected_because \
@@ -1533,90 +1585,32 @@ expect_rejected \
   "a release workflow that accepts self-hosted attestation identities" \
   --release-workflow "$latest_without_identity_workflow"
 
-catalogless_build_workflow="$temporary_directory/catalogless-build-images.yml"
-sed '/RELEASE_IMAGES_JSON: \${{ needs.verify.outputs.release_images }}/d' \
-  "$repository_root/.github/workflows/build-images.yml" \
-  > "$catalogless_build_workflow"
-expect_rejected \
-  "a pull-request image workflow bypassing the validated image catalog" \
-  --build-images-workflow "$catalogless_build_workflow"
+build_workflow="$repository_root/.github/workflows/build-images.yml"
+archive_workflow="$repository_root/.github/workflows/binary-archives.yml"
+smoke_script="$repository_root/scripts/test-runtime-images.sh"
+for pattern in 'needs: verify' 'scripts/test-runtime-images.sh' 'runner: ubuntu-24.04-arm'; do
+  grep -Fv "$pattern" "$build_workflow" > "$temporary_directory/incomplete-build.yml"
+  expect_rejected "an image workflow without $pattern" \
+    --build-images-workflow "$temporary_directory/incomplete-build.yml"
+done
 
-unverified_build_workflow="$temporary_directory/unverified-build-images.yml"
-sed '/^[[:space:]]*needs: verify$/d' \
-  "$repository_root/.github/workflows/build-images.yml" \
-  > "$unverified_build_workflow"
-expect_rejected \
-  "a pull-request image workflow bypassing deployment admission" \
-  --build-images-workflow "$unverified_build_workflow"
-
-volatile_provenance_build_workflow="$temporary_directory/volatile-provenance-build-images.yml"
 # shellcheck disable=SC2016
-sed 's/${SMOKE_BUILD_GIT_COMMIT}/${GITHUB_SHA}/' \
-  "$repository_root/.github/workflows/build-images.yml" \
-  > "$volatile_provenance_build_workflow"
-expect_rejected \
-  "a pull-request image workflow invalidating Cargo caches with each commit" \
-  --build-images-workflow "$volatile_provenance_build_workflow"
+for pattern in 'mode: lookup' 'steps.cache-lookup.outputs.cache-hit' 'scripts/test-runtime-images.sh'; do
+  grep -Fv "$pattern" "$archive_workflow" > "$temporary_directory/incomplete-archives.yml"
+  expect_rejected "an archive workflow without $pattern" \
+    --build-images-workflow "$build_workflow" --archive-workflow "$temporary_directory/incomplete-archives.yml"
+done
 
-helpless_build_workflow="$temporary_directory/helpless-build-images.yml"
 # shellcheck disable=SC2016
-sed '/docker run --rm "\${image_name}:\${PR_TAG}" --help/d' \
-  "$repository_root/.github/workflows/build-images.yml" \
-  > "$helpless_build_workflow"
-expect_rejected \
-  "a pull-request image workflow without runtime help smokes" \
-  --build-images-workflow "$helpless_build_workflow"
-
-no_darkside_build_workflow="$temporary_directory/no-darkside-build-images.yml"
-sed 's/dev darkside --help/help/g' \
-  "$repository_root/.github/workflows/build-images.yml" \
-  > "$no_darkside_build_workflow"
-expect_rejected \
-  "a pull-request image workflow without dev darkside help smoke" \
-  --build-images-workflow "$no_darkside_build_workflow"
-
-no_profile_validate_build_workflow="$temporary_directory/no-profile-validate-build-images.yml"
-# shellcheck disable=SC2016
-sed '/--env-file "\$profile_env"/s/config validate$/config validate --help/' \
-  "$repository_root/.github/workflows/build-images.yml" \
-  > "$no_profile_validate_build_workflow"
-expect_rejected \
-  "a pull-request image workflow without deployment-profile config validate smoke" \
-  --build-images-workflow "$no_profile_validate_build_workflow"
-
-no_unknown_key_build_workflow="$temporary_directory/no-unknown-key-build-images.yml"
-sed 's/ZINDER_UNKNOWN__SMOKE_KEY=1/ZINDER_NOOP=1/g' \
-  "$repository_root/.github/workflows/build-images.yml" \
-  > "$no_unknown_key_build_workflow"
-expect_rejected \
-  "a pull-request image workflow without unknown-key fail-closed smoke" \
-  --build-images-workflow "$no_unknown_key_build_workflow"
-
-unchecked_unknown_key_status_build_workflow="$temporary_directory/unchecked-unknown-key-status-build-images.yml"
-# shellcheck disable=SC2016
-sed '/\[\[ "\$unknown_key_status" -ne 1 \]\]/d' \
-  "$repository_root/.github/workflows/build-images.yml" \
-  > "$unchecked_unknown_key_status_build_workflow"
-expect_rejected \
-  "a pull-request image workflow that does not require exit code 1 for unknown config keys" \
-  --build-images-workflow "$unchecked_unknown_key_status_build_workflow"
-
-arm64less_build_workflow="$temporary_directory/arm64less-build-images.yml"
-sed '/^[[:space:]]*-[[:space:]]*name: arm64$/,/^[[:space:]]*runner: ubuntu-24.04-arm$/d' \
-  "$repository_root/.github/workflows/build-images.yml" \
-  > "$arm64less_build_workflow"
-expect_rejected \
-  "a pull-request image workflow without native arm64 coverage" \
-  --build-images-workflow "$arm64less_build_workflow"
-
-platformless_build_workflow="$temporary_directory/platformless-build-images.yml"
-# shellcheck disable=SC2016
-sed '/--platform "\$PLATFORM_REF"/d' \
-  "$repository_root/.github/workflows/build-images.yml" \
-  > "$platformless_build_workflow"
-expect_rejected \
-  "a pull-request image workflow that ignores its target platform" \
-  --build-images-workflow "$platformless_build_workflow"
+for pattern in 'deploy/release-images.json' 'ZINDER_BUILD_GIT_COMMIT=' '--platform "$platform"' \
+  'ZINDER_BINARIES_SOURCE=' '--build-context' 'type=local,dest=' 'cmp --' '10001:10001' \
+  '"$image_ref" --help' 'dev darkside --help' '--env-file "$profile_env"' \
+  'ZINDER_UNKNOWN__SMOKE_KEY=1' '[[ "$unknown_key_status" -ne 1 ]]' \
+  '[[ "$healthcheck_status" -ne 1 ]]' 'scripts/test-personal-compose.sh'; do
+  grep -Fv -- "$pattern" "$smoke_script" > "$temporary_directory/incomplete-smoke.sh"
+  expect_rejected "a runtime smoke test without $pattern" \
+    --build-images-workflow "$build_workflow" --runtime-smoke "$temporary_directory/incomplete-smoke.sh"
+done
 
 serveless_prometheus="$temporary_directory/serveless-prometheus.yml"
 sed '/targets: \["zinder-index:9108"\]/d' \
