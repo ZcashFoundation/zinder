@@ -23,7 +23,7 @@ use zinder_testkit::{PublicListenerProbe, next_watch_status, watch_ends};
 /// for a wallet service.
 const GATED_SERVICE: &str = "grpc.reflection.v1alpha.ServerReflection";
 const HEALTH_SERVICE: &str = "grpc.health.v1.Health";
-const DESCRIBED_WALLET_SERVICE: &str = "zinder.v1.wallet.WalletQuery";
+const DESCRIBED_CHAIN_SERVICE: &str = "zinder.v1.chain.ChainIndex";
 
 struct TestListener {
     readiness: Readiness,
@@ -192,10 +192,8 @@ async fn reflection_and_health_answer_while_the_wallet_service_is_refused() -> R
 
     let reflected = listener.probe.reflected_services().await?;
     assert!(
-        reflected
-            .iter()
-            .any(|name| name == DESCRIBED_WALLET_SERVICE),
-        "reflection did not describe {DESCRIBED_WALLET_SERVICE}: {reflected:?}"
+        reflected.iter().any(|name| name == DESCRIBED_CHAIN_SERVICE),
+        "reflection did not describe {DESCRIBED_CHAIN_SERVICE}: {reflected:?}"
     );
     assert!(
         reflected.iter().any(|name| name == HEALTH_SERVICE),

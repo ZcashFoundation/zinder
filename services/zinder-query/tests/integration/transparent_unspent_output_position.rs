@@ -17,9 +17,10 @@ use zinder_core::{
     TransparentUnspentOutput, wire::encode_rpc_transaction_id_hex,
 };
 use zinder_proto::capabilities::WALLET_ADDRESS_TRANSPARENT_UNSPENT_OUTPUT_TX_INDEX_V1;
-use zinder_proto::v1::wallet::{self, wallet_query_server::WalletQuery as WalletQueryService};
+use zinder_proto::v1::wallet;
+use zinder_proto::v1::wallet::wallet_index_server::WalletIndex as WalletIndexService;
 use zinder_query::{
-    AdmittedIngestControl, WalletEndpointMetadata, WalletQueryApi, WalletQueryGrpcAdapter,
+    AdmittedIngestControl, NativeIndexGrpcAdapter, WalletEndpointMetadata, WalletQueryApi,
     WalletServingQuery,
 };
 use zinder_testkit::{ChainFixture, FixtureTransactionRows};
@@ -119,7 +120,7 @@ async fn unspent_outputs_report_the_creating_transaction_position() -> eyre::Res
             .contains(WALLET_ADDRESS_TRANSPARENT_UNSPENT_OUTPUT_TX_INDEX_V1),
         "the native query must advertise {WALLET_ADDRESS_TRANSPARENT_UNSPENT_OUTPUT_TX_INDEX_V1}"
     );
-    let adapter = WalletQueryGrpcAdapter::new(query, WalletEndpointMetadata::default());
+    let adapter = NativeIndexGrpcAdapter::new(query, WalletEndpointMetadata::default());
 
     let single = single_address_positions(&adapter).await?;
     let batch = batch_positions(&adapter).await?;
@@ -151,8 +152,8 @@ fn address_lookup() -> wallet::AddressLookup {
     }
 }
 
-type NativeAdapter = WalletQueryGrpcAdapter<WalletServingQuery<(), AdmittedIngestControl>>;
-type OutputStream = <NativeAdapter as WalletQueryService>::TransparentAddressUnspentOutputsStream;
+type NativeAdapter = NativeIndexGrpcAdapter<WalletServingQuery<(), AdmittedIngestControl>>;
+type OutputStream = <NativeAdapter as WalletIndexService>::TransparentAddressUnspentOutputsStream;
 
 async fn single_address_positions(adapter: &NativeAdapter) -> eyre::Result<BTreeMap<String, u32>> {
     let stream = adapter

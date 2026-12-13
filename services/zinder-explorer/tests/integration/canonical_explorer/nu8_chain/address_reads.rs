@@ -11,7 +11,7 @@ use zinder_core::{BlockHeight, TransparentLock, TransparentOutPoint};
 use zinder_proto::v1::wallet::{
     TransparentAddressBalancesRequest, TransparentAddressTxIdsInRangeRequest,
     TransparentAddressUnspentOutputsRequest, transparent_address_tx_ids_chunk,
-    transparent_unspent_outputs_chunk, wallet_query_client::WalletQueryClient,
+    transparent_unspent_outputs_chunk, wallet_index_client::WalletIndexClient,
 };
 use zinder_proto::wire::transparent_unspent_output_from_message;
 use zinder_query::{
@@ -23,7 +23,7 @@ use zinder_testkit::{Nu8AddressAnswer, Nu8ChainState, Nu8RegtestChain};
 
 use super::{Network, lookup, publish_nu8_chain, serve_wallet_slot_with_traffic_readiness};
 
-type WalletClient = WalletQueryClient<AuthenticatedChannel>;
+type WalletClient = WalletIndexClient<AuthenticatedChannel>;
 
 /// Native address reads equal the node's for every captured address.
 ///
@@ -54,7 +54,7 @@ async fn native_address_reads_match_the_node_at_the_fixture_tip() -> Result<()> 
         serve_wallet_slot_with_traffic_readiness(WalletServingPairSlot::new(serving_pair), None)
             .await?;
     let endpoint = format!("http://{}", wallet_server.addr);
-    let mut client = WalletQueryClient::new(connect_zinder_grpc(&endpoint, None).await?);
+    let mut client = WalletIndexClient::new(connect_zinder_grpc(&endpoint, None).await?);
     let mut outcome = Ok(());
     for (address, answer) in &capture.answers {
         outcome = assert_reads_match_the_node(&mut client, address, answer, tip_height).await;

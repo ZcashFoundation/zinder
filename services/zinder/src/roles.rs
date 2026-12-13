@@ -31,7 +31,7 @@ pub enum ServiceRole {
     Projector,
     /// Materialized-view writer for the Explorer.
     Materializer,
-    /// Native `WalletQuery` reader.
+    /// Native `ChainIndex` and `WalletIndex` reader.
     Query,
     /// Lightwalletd-compatible reader.
     CompatLightwalletd,
@@ -73,7 +73,7 @@ pub enum StartupGateRule {
     /// The wallet projection primary is READY. A restart finds it READY at
     /// once, while a first build keeps the readers back until it publishes.
     WalletPrimaryReady,
-    /// `WalletQuery` accepts connections. Applies only when a later role in
+    /// The native query listener accepts connections. Applies only when a later role in
     /// the plan calls it.
     WalletQueryListening,
     /// `ExplorerQuery` accepts connections. Applies only when a later role in
@@ -162,7 +162,7 @@ impl RoleSection {
 pub enum InternalEndpoint {
     /// The canonical writer's private `IngestControl` endpoint.
     IngestControl,
-    /// Native `WalletQuery`.
+    /// The native index listener, serving `ChainIndex` and `WalletIndex`.
     WalletQuery,
     /// `ExplorerQuery`.
     ExplorerQuery,
@@ -357,7 +357,7 @@ impl ServiceRole {
             Self::Query => RoleDefinition {
                 name: "query",
                 aliases: &["wallet-grpc"],
-                summary: "Native `WalletQuery` gRPC reader",
+                summary: "Native `ChainIndex` and `WalletIndex` gRPC reader",
                 service: zinder_query::runtime::SERVICE,
                 tier: RoleTier::Core,
                 kind: RoleKind::Reader,

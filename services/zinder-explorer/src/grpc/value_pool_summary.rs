@@ -1,15 +1,14 @@
 //! `ExplorerQuery.ValuePoolSummary` handler.
 //!
-//! Composes directly from `WalletQuery.ChainValuePoolsAtTip`. The wallet
+//! Composes directly from `ChainIndex.ChainValuePoolsAtTip`. The wallet
 //! method is already source-backed through ingest-control, so the explorer
 //! handler only adds the standard freshness envelope.
 
 use tonic::{Request, Response, Status};
 use zinder_proto::capabilities::EXPLORER_VALUE_POOL_SUMMARY_V1;
+use zinder_proto::v1::chain::ChainValuePoolsAtTipRequest;
+use zinder_proto::v1::chain::chain_index_client::ChainIndexClient;
 use zinder_proto::v1::explorer::{ValuePoolSummaryRequest, ValuePoolSummaryResponse};
-use zinder_proto::v1::wallet::{
-    ChainValuePoolsAtTipRequest, wallet_query_client::WalletQueryClient,
-};
 use zinder_runtime::AuthenticatedChannel;
 
 use super::error::ExplorerError;
@@ -21,11 +20,11 @@ use zinder_materialized_views::MaterializedViewStore;
 /// Executes one `ExplorerQuery.ValuePoolSummary` request.
 pub(crate) async fn query_value_pool_summary(
     materialized_view_store: Option<&MaterializedViewStore>,
-    wallet_client: &mut WalletQueryClient<AuthenticatedChannel>,
+    chain_client: &mut ChainIndexClient<AuthenticatedChannel>,
     upstream_observation_cache: &UpstreamObservationCache,
     _request: Request<ValuePoolSummaryRequest>,
 ) -> Result<Response<ValuePoolSummaryResponse>, Status> {
-    let response = wallet_client
+    let response = chain_client
         .chain_value_pools_at_tip(Request::new(ChainValuePoolsAtTipRequest {}))
         .await?
         .into_inner();

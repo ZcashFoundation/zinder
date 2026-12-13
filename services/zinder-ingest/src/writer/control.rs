@@ -79,7 +79,7 @@ impl CanonicalReadDeadline {
     }
 
     pub(super) fn for_mempool_events(
-        request: &Request<zinder_proto::v1::wallet::MempoolEventsRequest>,
+        request: &Request<zinder_proto::v1::chain::MempoolEventsRequest>,
     ) -> Self {
         let open_timeout = request
             .metadata()

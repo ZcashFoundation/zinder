@@ -114,7 +114,7 @@ runs:
           -I crates/zinder-proto/proto \
           --python_out=python-proto \
           crates/zinder-proto/proto/zinder/v1/ops/server_info.proto \
-          crates/zinder-proto/proto/zinder/v1/wallet/wallet.proto
+          crates/zinder-proto/proto/zinder/v1/chain/chain.proto
 
     - name: Qualify the candidate on two fresh chains
       if: ${{ !cancelled() }}

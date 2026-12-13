@@ -28,8 +28,8 @@ use zinder_ingest::{
     run_canonical_writer_with_control,
 };
 use zinder_proto::v1::{
+    chain::{ChainEventEnvelope, chain_event_envelope},
     ingest::ingest_control_client::IngestControlClient,
-    wallet::{ChainEventEnvelope, chain_event_envelope},
 };
 use zinder_runtime::{ComposedReadiness, Readiness};
 use zinder_source::NodeSource;
@@ -239,7 +239,7 @@ async fn wait_for_visible_height(
 
 async fn wait_for_reorg(
     events: &mut tonic::Streaming<ChainEventEnvelope>,
-) -> Result<zinder_proto::v1::wallet::ChainReorged> {
+) -> Result<zinder_proto::v1::chain::ChainReorged> {
     let started = Instant::now();
     while started.elapsed() < OBSERVE_TIMEOUT {
         let remaining = OBSERVE_TIMEOUT.saturating_sub(started.elapsed());

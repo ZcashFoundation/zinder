@@ -10,11 +10,12 @@ use zinder_proto::capabilities::{CapabilitySurface, capabilities_for_surface};
 
 /// Deployment-wide capability strings the docs mirror.
 ///
-/// The doc marker blocks list the consumer-facing wallet and explorer
+/// The doc marker blocks list the consumer-facing chain, wallet, and explorer
 /// capabilities; the private `ingest.*` control surface is not part of the
 /// published capability list.
 fn documented_capabilities() -> BTreeSet<String> {
-    capabilities_for_surface(CapabilitySurface::Wallet)
+    capabilities_for_surface(CapabilitySurface::Chain)
+        .chain(capabilities_for_surface(CapabilitySurface::Wallet))
         .chain(capabilities_for_surface(CapabilitySurface::Explorer))
         .map(|spec| spec.string.to_owned())
         .collect()

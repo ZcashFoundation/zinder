@@ -34,15 +34,16 @@ use zinder_materializer::{
 use zinder_proto::{
     compat::lightwalletd::{self, compact_tx_streamer_client::CompactTxStreamerClient},
     v1::{
+        chain::VisibleTipBlockRequest,
+        chain::chain_index_client::ChainIndexClient,
         explorer::{
             BlockDetailRequest, BlockSummariesInRangeRequest, ServerInfoRequest,
             block_detail_request, explorer_query_client::ExplorerQueryClient,
         },
-        wallet::{VisibleTipBlockRequest, wallet_query_client::WalletQueryClient},
     },
 };
 use zinder_query::{
-    AdmittedIngestControl, WalletEndpointMetadata, WalletQueryGrpcAdapter, WalletServingPairSlot,
+    AdmittedIngestControl, NativeIndexGrpcAdapter, WalletEndpointMetadata, WalletServingPairSlot,
     WalletServingQuery, WalletServingReadPair,
 };
 use zinder_runtime::{
@@ -164,11 +165,11 @@ async fn spawn_wallet_and_compat(
     let wallet_addr = wallet_listener.local_addr()?;
     let wallet_shutdown = cancel.clone();
     let wallet_adapter =
-        WalletQueryGrpcAdapter::new(query.clone(), WalletEndpointMetadata::default());
+        NativeIndexGrpcAdapter::new(query.clone(), WalletEndpointMetadata::default());
     let wallet_task = tokio::spawn(async move {
         let _keep_fixture = store_fixture;
         Server::builder()
-            .add_service(wallet_adapter.into_server())
+            .add_routes(wallet_adapter.into_routes())
             .serve_with_incoming_shutdown(
                 TcpListenerStream::new(wallet_listener),
                 wallet_shutdown.cancelled_owned(),
@@ -766,7 +767,7 @@ async fn verify_cipherscan_runtime_explorer_outage(
 
     let wallet_channel =
         connect_zinder_grpc(&format!("http://{wallet_healthy_addr}"), None).await?;
-    let tip_response = WalletQueryClient::new(wallet_channel)
+    let tip_response = ChainIndexClient::new(wallet_channel)
         .visible_tip_block(VisibleTipBlockRequest::default())
         .await?;
     ensure!(

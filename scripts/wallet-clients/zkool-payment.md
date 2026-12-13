@@ -1,6 +1,6 @@
 # Pay and spend a received note with Zkool and Cake Wallet’s Zcash engine
 
-Use this campaign to check both sides of a payment against a selected Zinder release. It starts three independent, peer-isolated Regtest chains, one each for Zkool’s internal-enabled profile, Zkool’s external-only profile, and Cake’s software Zcash engine. Each pays an independently keyed ordinary Zallet and receives funds back. The engine under test uses lightwalletd. Zallet uses native WalletQuery on the same chain.
+Use this campaign to check both sides of a payment against a selected Zinder release. It starts three independent, peer-isolated Regtest chains, one each for Zkool’s internal-enabled profile, Zkool’s external-only profile, and Cake’s software Zcash engine. Each pays an independently keyed ordinary Zallet and receives funds back. The engine under test uses lightwalletd. Zallet uses native ChainIndex and WalletIndex on the same chain.
 
 ## Prepare the wallet builds
 

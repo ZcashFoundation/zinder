@@ -36,10 +36,10 @@ Inside those presets, Zinder separates storage writes from reads cleanly. A depl
 | `zinder-ingest` | Follows the node, builds the canonical index, handles reorgs, tracks the mempool, and serves a private control API | Canonical store | Node JSON-RPC, and optionally Indexer gRPC ([node source boundary](node-source-boundary.md)) | All |
 | `zinder-projector` | Builds and follows the wallet store from canonical chain events | Wallet store | Canonical store, ingest control | `wallet`, `explorer` |
 | `zinder-materializer` | Builds and follows the Explorer views from canonical blocks and chain events | Materialized-view store | Canonical store, ingest control for the writer's phase | `explorer` |
-| `zinder-query` | Serves the native `WalletQuery` gRPC protocol and broadcasts transactions | Nothing | Canonical and wallet stores, ingest control, node for broadcast | `wallet`, `explorer` |
+| `zinder-query` | Serves the native `ChainIndex` and `WalletIndex` gRPC services on one listener and broadcasts transactions | Nothing | Canonical and wallet stores, ingest control, node for broadcast | `wallet`, `explorer` |
 | `zinder-compat-lightwalletd` | Serves the lightwalletd `CompactTxStreamer` protocol | Nothing | Canonical store and ingest control (plus wallet store and optional node in `wallet`/`explorer`; node forwarding in `light-wallet`) | All |
-| `zinder-explorer` | Serves `ExplorerQuery` for block explorers | Nothing | Canonical secondary store, optional materialized-view store, optional `WalletQuery`, optional `[node]` for tip observation | `explorer` (or standalone) |
-| `zinder-compat-cipherscan` | Serves Cipherscan-compatible REST and WebSocket endpoints | Nothing | `ExplorerQuery` and `WalletQuery` | `explorer` (or standalone) |
+| `zinder-explorer` | Serves `ExplorerQuery` for block explorers | Nothing | Canonical secondary store, optional materialized-view store, optional `ChainIndex`, optional `[node]` for tip observation | `explorer` (or standalone) |
+| `zinder-compat-cipherscan` | Serves Cipherscan-compatible REST and WebSocket endpoints | Nothing | `ExplorerQuery` and `ChainIndex` | `explorer` (or standalone) |
 
 `zinder-query`, `zinder-compat-lightwalletd`, and `zinder-explorer` also serve gRPC-Web on the same listener, with CORS for configured [browser origins](../reference/configuration.md#browser-access).
 
@@ -84,7 +84,7 @@ flowchart LR
     Canonical -. explorer preset .-> Materializer["zinder-materializer"]
     Materializer --> Views[("Materialized Views RocksDB")]
     Projector --> Wallet[("Wallet RocksDB")]
-    Canonical --> Query["WalletQuery (:9102)"]
+    Canonical --> Query["ChainIndex + WalletIndex (:9102)"]
     Wallet --> Query
     Canonical --> Compat["CompactTxStreamer (:9067)"]
     Wallet -. wallet or explorer preset .-> Compat
@@ -204,7 +204,7 @@ Answer these questions in order. The first "yes" decides.
 5. **Is it an index that wallets need for correctness, such as a lookup by
    address?** Add it to the wallet projection (`zinder-wallet-projection` and
    `zinder-wallet-rocksdb`), with projector build and follow support, and
-   expose it through a `WalletQuery` method behind a capability.
+   expose it through a `WalletIndex` method behind a capability.
 6. **Is it an aggregate for explorers or analytics that can be rebuilt?** Add a
    `MaterializedViewConsumer` in `zinder-materialized-views`.
 7. **Is it another product's protocol shape?** Translate native facts in a

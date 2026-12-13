@@ -15,8 +15,8 @@ use zinder_client::{
 };
 use zinder_core::{CompactBlock, CompactTransparentOutput};
 use zinder_query::{
-    AdmittedIngestControl, OrderedBroadcaster, RocksDbCanonicalReader, RocksDbWalletReader,
-    WalletEndpointMetadata, WalletQueryGrpcAdapter, WalletServingPairSlot, WalletServingQuery,
+    AdmittedIngestControl, NativeIndexGrpcAdapter, OrderedBroadcaster, RocksDbCanonicalReader,
+    RocksDbWalletReader, WalletEndpointMetadata, WalletServingPairSlot, WalletServingQuery,
     WalletServingReadPair,
 };
 use zinder_testkit::{
@@ -36,7 +36,7 @@ async fn compact_scans_select_pools_across_settled_and_live_blocks() -> Result<(
     let mut store = WalletServingStoreFixture::from_chain_after_live_append(&chain, &activations)?;
     let (slot, control, _control_fixture) = serving_fixture(&mut store).await?;
     let query = WalletServingQuery::from_admitted_native_serving_pair(slot, control);
-    let endpoint = spawn_wallet_query(WalletQueryGrpcAdapter::new(
+    let endpoint = spawn_wallet_query(NativeIndexGrpcAdapter::new(
         query,
         WalletEndpointMetadata::default(),
     ))
@@ -100,7 +100,7 @@ async fn a_snapshot_streams_a_wide_range_across_settlement() -> Result<()> {
     )?
     .into_serving_store_fixture()?;
     let (slot, control, _control_fixture) = serving_fixture(&mut store).await?;
-    let endpoint = spawn_wallet_query(WalletQueryGrpcAdapter::new(
+    let endpoint = spawn_wallet_query(NativeIndexGrpcAdapter::new(
         WalletServingQuery::from_admitted_native_serving_pair(slot, control),
         WalletEndpointMetadata::default(),
     ))
@@ -275,7 +275,7 @@ async fn transparent_address_batch_answers_at_one_epoch_and_deduplicates() -> Re
         WalletServingStoreFixture::from_chain(&chain, &sample_regtest_upgrade_activations())?;
     let (slot, control, _control_fixture) = serving_fixture(&mut store).await?;
     let query = WalletServingQuery::from_admitted_native_serving_pair(slot, control);
-    let endpoint = spawn_wallet_query(WalletQueryGrpcAdapter::new(
+    let endpoint = spawn_wallet_query(NativeIndexGrpcAdapter::new(
         query,
         WalletEndpointMetadata::default(),
     ))
@@ -326,7 +326,7 @@ async fn standard_fee_uses_a_verified_fallback_and_requires_the_capability() -> 
     let mut store = WalletServingStoreFixture::from_chain(&chain, &activations)?;
     let (slot, control, _control_fixture) = serving_fixture(&mut store).await?;
     let query = WalletServingQuery::from_admitted_native_serving_pair(slot.clone(), control);
-    let endpoint = spawn_wallet_query(WalletQueryGrpcAdapter::new(
+    let endpoint = spawn_wallet_query(NativeIndexGrpcAdapter::new(
         query.clone(),
         WalletEndpointMetadata::default(),
     ))
@@ -362,7 +362,7 @@ async fn standard_fee_uses_a_verified_fallback_and_requires_the_capability() -> 
         (1, 1)
     );
     let query = query.with_node_broadcast(Some(nodes));
-    let endpoint = spawn_wallet_query(WalletQueryGrpcAdapter::new(
+    let endpoint = spawn_wallet_query(NativeIndexGrpcAdapter::new(
         query,
         WalletEndpointMetadata::default(),
     ))

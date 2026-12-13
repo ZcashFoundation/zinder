@@ -13,7 +13,7 @@ use zinder_core::{
     CompactTransactionData, MempoolEntry, MempoolEvictionReason, TransactionId,
     TransparentOutPoint, TransparentSpendEntry, UnixTimestampMillis,
 };
-use zinder_proto::v1::wallet;
+use zinder_proto::v1::chain;
 
 use crate::{
     ChainEpochCommitted, ChainEvent, ChainEventEnvelope, ChainEventStreamFamily,
@@ -43,17 +43,17 @@ pub enum ChainEventEncodeError {
 )]
 pub fn chain_event_envelope_message(
     event_envelope: &ChainEventEnvelope,
-) -> Result<wallet::ChainEventEnvelope, ChainEventEncodeError> {
+) -> Result<chain::ChainEventEnvelope, ChainEventEncodeError> {
     let event = match &event_envelope.event {
         ChainEvent::ChainCommitted { committed } => {
-            wallet::chain_event_envelope::Event::ChainCommitted(wallet::ChainCommitted {
+            chain::chain_event_envelope::Event::ChainCommitted(chain::ChainCommitted {
                 committed: Some(chain_epoch_committed_message(*committed)),
             })
         }
         ChainEvent::ChainReorged {
             reverted,
             committed,
-        } => wallet::chain_event_envelope::Event::ChainReorged(wallet::ChainReorged {
+        } => chain::chain_event_envelope::Event::ChainReorged(chain::ChainReorged {
             reverted: Some(chain_range_reverted_message(*reverted)),
             committed: Some(chain_epoch_committed_message(*committed)),
         }),
@@ -64,7 +64,7 @@ pub fn chain_event_envelope_message(
         }
     };
 
-    Ok(wallet::ChainEventEnvelope {
+    Ok(chain::ChainEventEnvelope {
         cursor: event_envelope.cursor.as_bytes().into(),
         event_sequence: event_envelope.event_sequence,
         chain_view: Some(chain_view_message(event_envelope.chain_epoch)),
@@ -72,16 +72,16 @@ pub fn chain_event_envelope_message(
     })
 }
 
-fn chain_epoch_committed_message(committed: ChainEpochCommitted) -> wallet::ChainEpochCommitted {
-    wallet::ChainEpochCommitted {
+fn chain_epoch_committed_message(committed: ChainEpochCommitted) -> chain::ChainEpochCommitted {
+    chain::ChainEpochCommitted {
         chain_epoch: Some(chain_epoch_message(committed.chain_epoch)),
         start_height: committed.block_range.start.value(),
         end_height: committed.block_range.end.value(),
     }
 }
 
-fn chain_range_reverted_message(reverted: ChainRangeReverted) -> wallet::ChainRangeReverted {
-    wallet::ChainRangeReverted {
+fn chain_range_reverted_message(reverted: ChainRangeReverted) -> chain::ChainRangeReverted {
+    chain::ChainRangeReverted {
         chain_epoch: Some(chain_epoch_message(reverted.chain_epoch)),
         start_height: reverted.block_range.start.value(),
         end_height: reverted.block_range.end.value(),
@@ -93,14 +93,14 @@ fn chain_range_reverted_message(reverted: ChainRangeReverted) -> wallet::ChainRa
 /// An opaque entry omits `compact_transaction_data` and carries no transparent
 /// outputs or spends.
 #[must_use]
-pub fn mempool_entry_message(entry: &MempoolEntry) -> wallet::MempoolEntry {
+pub fn mempool_entry_message(entry: &MempoolEntry) -> chain::MempoolEntry {
     zinder_proto::wire::mempool_entry_message(entry)
 }
 
 /// Encodes one structured compact block for the native wallet protocol.
 #[must_use]
-pub fn compact_block_message(block: &CompactBlock) -> wallet::CompactBlock {
-    wallet::CompactBlock {
+pub fn compact_block_message(block: &CompactBlock) -> chain::CompactBlock {
+    chain::CompactBlock {
         height: block.height().value(),
         block_hash: encode_rpc_block_hash_hex(block.block_hash()),
         previous_block_hash: encode_rpc_block_hash_hex(block.previous_block_hash()),
@@ -189,7 +189,7 @@ fn u64_field_len(num: u64) -> usize {
 
 /// Decodes and validates one native compact block from canonical storage or the wire.
 pub fn compact_block_from_message(
-    message: wallet::CompactBlock,
+    message: chain::CompactBlock,
 ) -> Result<CompactBlock, MempoolDecodeError> {
     zinder_proto::wire::compact_block_from_message(message).map_err(|error| {
         MempoolDecodeError::MalformedMessage {
@@ -200,24 +200,23 @@ pub fn compact_block_from_message(
 
 /// Decodes one canonical-storage compact block value.
 pub fn decode_compact_block_artifact(encoded: &[u8]) -> Result<CompactBlock, MempoolDecodeError> {
-    let message = wallet::CompactBlock::decode(encoded).map_err(|_| {
-        MempoolDecodeError::MalformedMessage {
+    let message =
+        chain::CompactBlock::decode(encoded).map_err(|_| MempoolDecodeError::MalformedMessage {
             field: "compact_block",
-        }
-    })?;
+        })?;
     compact_block_from_message(message)
 }
 
-fn compact_chain_metadata_message(metadata: CompactChainMetadata) -> wallet::CompactChainMetadata {
-    wallet::CompactChainMetadata {
+fn compact_chain_metadata_message(metadata: CompactChainMetadata) -> chain::CompactChainMetadata {
+    chain::CompactChainMetadata {
         sapling_commitment_tree_size: metadata.sapling_commitment_tree_size,
         orchard_commitment_tree_size: metadata.orchard_commitment_tree_size,
         ironwood_commitment_tree_size: metadata.ironwood_commitment_tree_size,
     }
 }
 
-fn compact_transaction_message(transaction: &CompactTransaction) -> wallet::CompactTransaction {
-    wallet::CompactTransaction {
+fn compact_transaction_message(transaction: &CompactTransaction) -> chain::CompactTransaction {
+    chain::CompactTransaction {
         index: transaction.index,
         transaction_id: encode_internal_transaction_id(transaction.transaction_id).to_vec(),
         data: Some(compact_transaction_data_message(&transaction.data)),
@@ -228,20 +227,20 @@ fn compact_transaction_message(transaction: &CompactTransaction) -> wallet::Comp
 #[must_use]
 pub(crate) fn compact_transaction_data_message(
     scan_data: &CompactTransactionData,
-) -> wallet::CompactTransactionData {
-    wallet::CompactTransactionData {
+) -> chain::CompactTransactionData {
+    chain::CompactTransactionData {
         fee_zat: scan_data.fee_zat,
         sapling_spends: scan_data
             .sapling_spends
             .iter()
-            .map(|spend| wallet::CompactSaplingSpend {
+            .map(|spend| chain::CompactSaplingSpend {
                 nullifier: spend.nullifier.to_vec(),
             })
             .collect(),
         sapling_outputs: scan_data
             .sapling_outputs
             .iter()
-            .map(|output| wallet::CompactSaplingOutput {
+            .map(|output| chain::CompactSaplingOutput {
                 commitment: output.commitment.to_vec(),
                 ephemeral_key: output.ephemeral_key.to_vec(),
                 ciphertext: output.ciphertext.to_vec(),
@@ -260,7 +259,7 @@ pub(crate) fn compact_transaction_data_message(
         transparent_inputs: scan_data
             .transparent_inputs
             .iter()
-            .map(|input| wallet::CompactTransparentInput {
+            .map(|input| chain::CompactTransparentInput {
                 previous_transaction_id: encode_internal_transaction_id(
                     input.previous_transaction_id,
                 )
@@ -271,7 +270,7 @@ pub(crate) fn compact_transaction_data_message(
         transparent_outputs: scan_data
             .transparent_outputs
             .iter()
-            .map(|output| wallet::CompactTransparentOutput {
+            .map(|output| chain::CompactTransparentOutput {
                 value_zat: output.value_zat,
                 script_pub_key: output.script_pub_key.clone(),
             })
@@ -279,10 +278,8 @@ pub(crate) fn compact_transaction_data_message(
     }
 }
 
-fn compact_shielded_action_message(
-    action: &CompactShieldedAction,
-) -> wallet::CompactShieldedAction {
-    wallet::CompactShieldedAction {
+fn compact_shielded_action_message(action: &CompactShieldedAction) -> chain::CompactShieldedAction {
+    chain::CompactShieldedAction {
         nullifier: action.nullifier.to_vec(),
         commitment: action.commitment.to_vec(),
         ephemeral_key: action.ephemeral_key.to_vec(),
@@ -297,17 +294,17 @@ fn compact_shielded_action_message(
 )]
 pub fn mempool_event_envelope_message(
     event_envelope: &MempoolEventEnvelope,
-) -> Result<wallet::MempoolEventEnvelope, ChainEventEncodeError> {
+) -> Result<chain::MempoolEventEnvelope, ChainEventEncodeError> {
     let event = match &event_envelope.event {
         MempoolEvent::Added { entry } => {
-            wallet::mempool_event_envelope::Event::Added(wallet::MempoolAddedEvent {
+            chain::mempool_event_envelope::Event::Added(chain::MempoolAddedEvent {
                 entry: Some(mempool_entry_message(entry)),
             })
         }
         MempoolEvent::Invalidated {
             transaction_id,
             reason,
-        } => wallet::mempool_event_envelope::Event::Invalidated(wallet::MempoolInvalidatedEvent {
+        } => chain::mempool_event_envelope::Event::Invalidated(chain::MempoolInvalidatedEvent {
             transaction_id: encode_rpc_transaction_id_hex(*transaction_id),
             reason: mempool_eviction_reason_message(*reason)?.into(),
         }),
@@ -315,7 +312,7 @@ pub fn mempool_event_envelope_message(
             transaction_id,
             mined_height,
             block_hash,
-        } => wallet::mempool_event_envelope::Event::Mined(wallet::MempoolMinedEvent {
+        } => chain::mempool_event_envelope::Event::Mined(chain::MempoolMinedEvent {
             transaction_id: encode_rpc_transaction_id_hex(*transaction_id),
             mined_height: mined_height.value(),
             block_hash: encode_rpc_block_hash_hex(*block_hash),
@@ -327,7 +324,7 @@ pub fn mempool_event_envelope_message(
         }
     };
 
-    Ok(wallet::MempoolEventEnvelope {
+    Ok(chain::MempoolEventEnvelope {
         cursor: event_envelope.cursor.as_bytes().into(),
         event_sequence: event_envelope.event_sequence,
         source_observed_unix_millis: event_envelope.source_observed_unix_millis,
@@ -340,8 +337,8 @@ pub fn mempool_event_envelope_message(
 /// Public so every wallet-plane outpoint-keyed RPC encodes through one
 /// canonical helper instead of re-deriving `(transaction_id, output_index)`.
 #[must_use]
-pub fn outpoint_message(outpoint: &TransparentOutPoint) -> wallet::OutPoint {
-    wallet::OutPoint {
+pub fn outpoint_message(outpoint: &TransparentOutPoint) -> chain::OutPoint {
+    chain::OutPoint {
         transaction_id: encode_rpc_transaction_id_hex(outpoint.transaction_id),
         output_index: outpoint.output_index,
     }
@@ -353,8 +350,8 @@ pub fn outpoint_message(outpoint: &TransparentOutPoint) -> wallet::OutPoint {
 /// one encoder so the outpoint, spending transaction id, input index, and
 /// spending-block hash all route through the shared wire helpers.
 #[must_use]
-pub fn transparent_spend_message(entry: &TransparentSpendEntry) -> wallet::TransparentSpend {
-    wallet::TransparentSpend {
+pub fn transparent_spend_message(entry: &TransparentSpendEntry) -> chain::TransparentSpend {
+    chain::TransparentSpend {
         spent_outpoint: Some(outpoint_message(&entry.spent_outpoint)),
         spending_transaction_id: encode_rpc_transaction_id_hex(entry.spending_transaction_id),
         input_index: entry.input_index,
@@ -381,14 +378,14 @@ pub fn stream_cursor_from_message_bytes(cursor_bytes: Vec<u8>) -> Option<StreamC
 
 /// Decodes the chain-event stream family carried by a request message.
 ///
-/// The wire field is the integer encoding of `wallet::ChainEventStreamFamily`.
+/// The wire field is the integer encoding of `chain::ChainEventStreamFamily`.
 /// Returns `None` for any unknown integer; callers map that to an
 /// `INVALID_ARGUMENT` diagnostic at the transport boundary.
 #[must_use]
 pub fn chain_event_stream_family_from_message(family: i32) -> Option<ChainEventStreamFamily> {
-    match wallet::ChainEventStreamFamily::try_from(family) {
-        Ok(wallet::ChainEventStreamFamily::Visible) => Some(ChainEventStreamFamily::Visible),
-        Ok(wallet::ChainEventStreamFamily::Settled) => Some(ChainEventStreamFamily::Settled),
+    match chain::ChainEventStreamFamily::try_from(family) {
+        Ok(chain::ChainEventStreamFamily::Visible) => Some(ChainEventStreamFamily::Visible),
+        Ok(chain::ChainEventStreamFamily::Settled) => Some(ChainEventStreamFamily::Settled),
         Err(_) => None,
     }
 }
@@ -400,17 +397,17 @@ pub fn chain_event_stream_family_from_message(family: i32) -> Option<ChainEventS
 /// `INVALID_ARGUMENT` at the transport boundary.
 #[must_use]
 pub fn event_stream_start_from_message(
-    start: Option<wallet::EventStreamStart>,
+    start: Option<chain::EventStreamStart>,
 ) -> Option<EventStreamStartPosition> {
     match start?.position? {
-        wallet::event_stream_start::Position::AfterCursor(cursor_bytes) => {
+        chain::event_stream_start::Position::AfterCursor(cursor_bytes) => {
             stream_cursor_from_message_bytes(cursor_bytes)
                 .map(EventStreamStartPosition::AfterCursor)
         }
-        wallet::event_stream_start::Position::EarliestRetained(_) => {
+        chain::event_stream_start::Position::EarliestRetained(_) => {
             Some(EventStreamStartPosition::EarliestRetained)
         }
-        wallet::event_stream_start::Position::LiveTail(_) => {
+        chain::event_stream_start::Position::LiveTail(_) => {
             Some(EventStreamStartPosition::LiveTail)
         }
     }
@@ -418,19 +415,19 @@ pub fn event_stream_start_from_message(
 
 /// Encodes a typed start position into the wire `EventStreamStart` message.
 #[must_use]
-pub fn event_stream_start_message(start: &EventStreamStartPosition) -> wallet::EventStreamStart {
+pub fn event_stream_start_message(start: &EventStreamStartPosition) -> chain::EventStreamStart {
     let position = match start {
         EventStreamStartPosition::AfterCursor(cursor) => {
-            wallet::event_stream_start::Position::AfterCursor(cursor.as_bytes().to_vec())
+            chain::event_stream_start::Position::AfterCursor(cursor.as_bytes().to_vec())
         }
         EventStreamStartPosition::EarliestRetained => {
-            wallet::event_stream_start::Position::EarliestRetained(wallet::EarliestRetained {})
+            chain::event_stream_start::Position::EarliestRetained(chain::EarliestRetained {})
         }
         EventStreamStartPosition::LiveTail => {
-            wallet::event_stream_start::Position::LiveTail(wallet::LiveTail {})
+            chain::event_stream_start::Position::LiveTail(chain::LiveTail {})
         }
     };
-    wallet::EventStreamStart {
+    chain::EventStreamStart {
         position: Some(position),
     }
 }
@@ -441,13 +438,13 @@ pub fn event_stream_start_message(start: &EventStreamStartPosition) -> wallet::E
 )]
 fn mempool_eviction_reason_message(
     reason: MempoolEvictionReason,
-) -> Result<wallet::MempoolEvictionReason, ChainEventEncodeError> {
+) -> Result<chain::MempoolEvictionReason, ChainEventEncodeError> {
     match reason {
-        MempoolEvictionReason::Conflict => Ok(wallet::MempoolEvictionReason::Conflict),
-        MempoolEvictionReason::Expired => Ok(wallet::MempoolEvictionReason::Expired),
-        MempoolEvictionReason::LowFee => Ok(wallet::MempoolEvictionReason::LowFee),
-        MempoolEvictionReason::NodeRejected => Ok(wallet::MempoolEvictionReason::NodeRejected),
-        MempoolEvictionReason::Unknown => Ok(wallet::MempoolEvictionReason::Unknown),
+        MempoolEvictionReason::Conflict => Ok(chain::MempoolEvictionReason::Conflict),
+        MempoolEvictionReason::Expired => Ok(chain::MempoolEvictionReason::Expired),
+        MempoolEvictionReason::LowFee => Ok(chain::MempoolEvictionReason::LowFee),
+        MempoolEvictionReason::NodeRejected => Ok(chain::MempoolEvictionReason::NodeRejected),
+        MempoolEvictionReason::Unknown => Ok(chain::MempoolEvictionReason::Unknown),
         _ => Err(ChainEventEncodeError::UnsupportedMempoolEvictionReason),
     }
 }
@@ -455,8 +452,8 @@ fn mempool_eviction_reason_message(
 /// Encodes one named chain tip (height plus RPC-form block hash) into the
 /// wallet protocol message.
 #[must_use]
-pub fn block_tip_message(height: BlockHeight, hash: BlockHash) -> wallet::BlockTip {
-    wallet::BlockTip {
+pub fn block_tip_message(height: BlockHeight, hash: BlockHash) -> chain::BlockTip {
+    chain::BlockTip {
         height: height.value(),
         hash: encode_rpc_block_hash_hex(hash),
     }
@@ -464,8 +461,8 @@ pub fn block_tip_message(height: BlockHeight, hash: BlockHash) -> wallet::BlockT
 
 /// Encodes chain-epoch metadata into the wallet protocol message.
 #[must_use]
-pub fn chain_epoch_message(chain_epoch: ChainEpoch) -> wallet::ChainEpoch {
-    wallet::ChainEpoch {
+pub fn chain_epoch_message(chain_epoch: ChainEpoch) -> chain::ChainEpoch {
+    chain::ChainEpoch {
         chain_epoch_id: chain_epoch.id.value(),
         network_name: encode_zinder_native_chain_name(chain_epoch.network).to_owned(),
         artifact_schema_version: u32::from(chain_epoch.artifact_schema_version.value()),
@@ -484,14 +481,14 @@ pub fn chain_epoch_message(chain_epoch: ChainEpoch) -> wallet::ChainEpoch {
     }
 }
 
-/// Wraps chain-epoch metadata in the cross-plane [`wallet::ChainView`] envelope.
+/// Wraps chain-epoch metadata in the cross-plane [`chain::ChainView`] envelope.
 ///
 /// Leaves the materialized-view axes (`indexed_tip`, `upstream_tip`, `materialized_views`)
 /// absent. The wallet plane owns the epoch; the explorer and ingest planes fill
 /// the remaining axes from their own state.
 #[must_use]
-pub fn chain_view_message(chain_epoch: ChainEpoch) -> wallet::ChainView {
-    wallet::ChainView {
+pub fn chain_view_message(chain_epoch: ChainEpoch) -> chain::ChainView {
+    chain::ChainView {
         chain_epoch: Some(chain_epoch_message(chain_epoch)),
         indexed_tip: None,
         upstream_tip: None,
@@ -580,13 +577,13 @@ impl MempoolDecodeError {
     }
 }
 
-/// Decodes a wallet-protocol [`wallet::ChainEpoch`] into the canonical type.
+/// Decodes a wallet-protocol [`chain::ChainEpoch`] into the canonical type.
 #[allow(
     clippy::needless_pass_by_value,
     reason = "ChainEpoch fields are all small POD; taking by value keeps caller ergonomics symmetric with the message constructor and avoids a borrow-vs-clone choice at every callsite."
 )]
 pub fn chain_epoch_from_message(
-    message: wallet::ChainEpoch,
+    message: chain::ChainEpoch,
 ) -> Result<ChainEpoch, MempoolDecodeError> {
     let network = decode_zinder_native_chain_name(&message.network_name)
         .ok()
@@ -633,9 +630,9 @@ pub fn chain_epoch_from_message(
     })
 }
 
-/// Decodes a wallet-protocol [`wallet::MempoolEntry`] into the canonical type.
+/// Decodes a wallet-protocol [`chain::MempoolEntry`] into the canonical type.
 pub fn mempool_entry_from_message(
-    message: wallet::MempoolEntry,
+    message: chain::MempoolEntry,
 ) -> Result<MempoolEntry, MempoolDecodeError> {
     zinder_proto::wire::mempool_entry_from_message(message).map_err(|error| {
         MempoolDecodeError::MalformedMessage {
@@ -644,15 +641,15 @@ pub fn mempool_entry_from_message(
     })
 }
 
-/// Decodes a wallet-protocol [`wallet::MempoolEventEnvelope`] into the canonical envelope.
+/// Decodes a wallet-protocol [`chain::MempoolEventEnvelope`] into the canonical envelope.
 pub fn mempool_event_envelope_from_message(
-    message: wallet::MempoolEventEnvelope,
+    message: chain::MempoolEventEnvelope,
 ) -> Result<MempoolEventEnvelope, MempoolDecodeError> {
     let event_message = message.event.ok_or(MempoolDecodeError::MissingField {
         field: "mempool_event_envelope.event",
     })?;
     let event = match event_message {
-        wallet::mempool_event_envelope::Event::Added(added) => {
+        chain::mempool_event_envelope::Event::Added(added) => {
             let entry_message = added.entry.ok_or(MempoolDecodeError::MissingField {
                 field: "mempool_event_envelope.added.entry",
             })?;
@@ -660,7 +657,7 @@ pub fn mempool_event_envelope_from_message(
                 entry: mempool_entry_from_message(entry_message)?,
             }
         }
-        wallet::mempool_event_envelope::Event::Invalidated(invalidated) => {
+        chain::mempool_event_envelope::Event::Invalidated(invalidated) => {
             MempoolEvent::Invalidated {
                 transaction_id: transaction_id_from_rpc_hex(
                     "mempool_event_envelope.invalidated.transaction_id",
@@ -672,7 +669,7 @@ pub fn mempool_event_envelope_from_message(
                 )?,
             }
         }
-        wallet::mempool_event_envelope::Event::Mined(mined) => MempoolEvent::Mined {
+        chain::mempool_event_envelope::Event::Mined(mined) => MempoolEvent::Mined {
             transaction_id: transaction_id_from_rpc_hex(
                 "mempool_event_envelope.mined.transaction_id",
                 &mined.transaction_id,
@@ -696,13 +693,13 @@ fn mempool_eviction_reason_from_message(
     field: &'static str,
     encoded: i32,
 ) -> Result<MempoolEvictionReason, MempoolDecodeError> {
-    match wallet::MempoolEvictionReason::try_from(encoded) {
-        Ok(wallet::MempoolEvictionReason::Conflict) => Ok(MempoolEvictionReason::Conflict),
-        Ok(wallet::MempoolEvictionReason::Expired) => Ok(MempoolEvictionReason::Expired),
-        Ok(wallet::MempoolEvictionReason::LowFee) => Ok(MempoolEvictionReason::LowFee),
-        Ok(wallet::MempoolEvictionReason::NodeRejected) => Ok(MempoolEvictionReason::NodeRejected),
-        Ok(wallet::MempoolEvictionReason::Unknown) => Ok(MempoolEvictionReason::Unknown),
-        Ok(wallet::MempoolEvictionReason::Unspecified) | Err(_) => {
+    match chain::MempoolEvictionReason::try_from(encoded) {
+        Ok(chain::MempoolEvictionReason::Conflict) => Ok(MempoolEvictionReason::Conflict),
+        Ok(chain::MempoolEvictionReason::Expired) => Ok(MempoolEvictionReason::Expired),
+        Ok(chain::MempoolEvictionReason::LowFee) => Ok(MempoolEvictionReason::LowFee),
+        Ok(chain::MempoolEvictionReason::NodeRejected) => Ok(MempoolEvictionReason::NodeRejected),
+        Ok(chain::MempoolEvictionReason::Unknown) => Ok(MempoolEvictionReason::Unknown),
+        Ok(chain::MempoolEvictionReason::Unspecified) | Err(_) => {
             Err(MempoolDecodeError::UnknownEvictionReason { field, encoded })
         }
     }

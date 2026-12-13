@@ -135,7 +135,7 @@ mod tests {
         let mut guarded = end_chain_tip_stream_on_upgrade_hold(
             open,
             Some(&readiness),
-            WalletRpcMetricsLayer::WalletQuery,
+            WalletRpcMetricsLayer::NativeIndex,
             "MempoolEvents",
         );
 
@@ -200,7 +200,7 @@ mod tests {
         end_chain_tip_stream_on_upgrade_hold(
             open,
             Some(readiness),
-            WalletRpcMetricsLayer::WalletQuery,
+            WalletRpcMetricsLayer::NativeIndex,
             "MempoolEvents",
         )
     }

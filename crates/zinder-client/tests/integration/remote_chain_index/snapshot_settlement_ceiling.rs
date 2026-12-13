@@ -29,10 +29,10 @@ use zinder_client::{
 use zinder_core::wire::encode_rpc_block_hash_hex;
 use zinder_proto::{
     capabilities::{
-        WALLET_READ_COMPACT_BLOCK_RANGE_V2, WALLET_READ_COMPACT_BLOCK_RANGE_V3,
-        WALLET_READ_COMPACT_NULLIFIER_RANGE_V1, WALLET_READ_VISIBLE_TIP_PIN_V1,
+        CHAIN_READ_COMPACT_BLOCK_RANGE_V2, CHAIN_READ_COMPACT_BLOCK_RANGE_V3,
+        CHAIN_READ_COMPACT_NULLIFIER_RANGE_V1, CHAIN_READ_VISIBLE_TIP_PIN_V1,
     },
-    v1::wallet,
+    v1::chain,
     wire::chain_epoch_message,
 };
 use zinder_testkit::ChainFixture;
@@ -57,8 +57,8 @@ fn epoch_settled_at(settled: u32) -> Result<ChainEpoch> {
     Ok(epoch)
 }
 
-fn chain_view(epoch: ChainEpoch) -> wallet::ChainView {
-    wallet::ChainView {
+fn chain_view(epoch: ChainEpoch) -> chain::ChainView {
+    chain::ChainView {
         chain_epoch: Some(chain_epoch_message(epoch)),
         ..Default::default()
     }
@@ -94,7 +94,7 @@ impl SameTipReplica {
 }
 
 impl NamedService for SameTipReplica {
-    const NAME: &'static str = wallet::wallet_query_server::SERVICE_NAME;
+    const NAME: &'static str = chain::chain_index_server::SERVICE_NAME;
 }
 
 impl Service<http::Request<Body>> for SameTipReplica {
@@ -111,49 +111,49 @@ impl Service<http::Request<Body>> for SameTipReplica {
         Box::pin(async move {
             let path = request.uri().path().to_owned();
             Ok(match path.as_str() {
-                "/zinder.v1.wallet.WalletQuery/ServerInfo" => {
+                "/zinder.v1.chain.ChainIndex/ServerInfo" => {
                     tonic::server::Grpc::new(tonic_prost::ProstCodec::default())
                         .unary(
                             WalletRevision::WithCapabilities(
                                 zinder_proto::CONTRACT_REVISION,
                                 &[
-                                    WALLET_READ_COMPACT_BLOCK_RANGE_V2,
-                                    WALLET_READ_COMPACT_BLOCK_RANGE_V3,
-                                    WALLET_READ_COMPACT_NULLIFIER_RANGE_V1,
-                                    WALLET_READ_VISIBLE_TIP_PIN_V1,
+                                    CHAIN_READ_COMPACT_BLOCK_RANGE_V2,
+                                    CHAIN_READ_COMPACT_BLOCK_RANGE_V3,
+                                    CHAIN_READ_COMPACT_NULLIFIER_RANGE_V1,
+                                    CHAIN_READ_VISIBLE_TIP_PIN_V1,
                                 ],
                             ),
                             request,
                         )
                         .await
                 }
-                "/zinder.v1.wallet.WalletQuery/VisibleTipBlock" => {
+                "/zinder.v1.chain.ChainIndex/VisibleTipBlock" => {
                     tonic::server::Grpc::new(tonic_prost::ProstCodec::default())
                         .unary(endpoint, request)
                         .await
                 }
-                "/zinder.v1.wallet.WalletQuery/CompactNullifiersInRange" => {
-                    let header = wallet::CompactNullifiersInRangeChunk {
-                        body: Some(wallet::compact_nullifiers_in_range_chunk::Body::Header(
+                "/zinder.v1.chain.ChainIndex/CompactNullifiersInRange" => {
+                    let header = chain::CompactNullifiersInRangeChunk {
+                        body: Some(chain::compact_nullifiers_in_range_chunk::Body::Header(
                             chain_view(endpoint.replica),
                         )),
                     };
                     tonic::server::Grpc::new(tonic_prost::ProstCodec::<
-                        wallet::CompactNullifiersInRangeChunk,
-                        wallet::CompactNullifiersInRangeRequest,
+                        chain::CompactNullifiersInRangeChunk,
+                        chain::CompactNullifiersInRangeRequest,
                     >::default())
                     .server_streaming(InterruptedAfter(header), request)
                     .await
                 }
                 _ => {
-                    let header = wallet::CompactBlocksInRangeChunk {
-                        body: Some(wallet::compact_blocks_in_range_chunk::Body::Header(
+                    let header = chain::CompactBlocksInRangeChunk {
+                        body: Some(chain::compact_blocks_in_range_chunk::Body::Header(
                             chain_view(endpoint.replica),
                         )),
                     };
                     tonic::server::Grpc::new(tonic_prost::ProstCodec::<
-                        wallet::CompactBlocksInRangeChunk,
-                        wallet::CompactBlocksInRangeRequest,
+                        chain::CompactBlocksInRangeChunk,
+                        chain::CompactBlocksInRangeRequest,
                     >::default())
                     .server_streaming(InterruptedAfter(header), request)
                     .await
@@ -163,14 +163,14 @@ impl Service<http::Request<Body>> for SameTipReplica {
     }
 }
 
-impl UnaryService<wallet::VisibleTipBlockRequest> for SameTipReplica {
-    type Response = wallet::VisibleTipBlockResponse;
+impl UnaryService<chain::VisibleTipBlockRequest> for SameTipReplica {
+    type Response = chain::VisibleTipBlockResponse;
     type Future = Ready<std::result::Result<Response<Self::Response>, Status>>;
 
-    fn call(&mut self, _: Request<wallet::VisibleTipBlockRequest>) -> Self::Future {
-        ready(Ok(Response::new(wallet::VisibleTipBlockResponse {
+    fn call(&mut self, _: Request<chain::VisibleTipBlockRequest>) -> Self::Future {
+        ready(Ok(Response::new(chain::VisibleTipBlockResponse {
             chain_view: Some(chain_view(self.snapshot)),
-            visible_tip_block: Some(wallet::BlockId {
+            visible_tip_block: Some(chain::BlockId {
                 height: self.snapshot.visible_tip_height.value(),
                 block_hash: encode_rpc_block_hash_hex(self.snapshot.visible_tip_hash),
             }),

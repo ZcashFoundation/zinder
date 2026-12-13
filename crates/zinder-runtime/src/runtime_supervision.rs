@@ -271,6 +271,56 @@ impl SupervisedRuntime {
         ResponseBody:
             http_body::Body<Data = bytes::Bytes, Error: Into<axum::BoxError>> + Send + 'static,
     {
+        self.public_grpc_router_with_companion_and_transport(
+            (application_service, None::<S>, descriptor_set),
+            client_address,
+            readiness,
+            transport,
+        )
+    }
+
+    /// Builds the supervised router for a listener that serves
+    /// `companion_service`, when present, beside `application_service`, for
+    /// example `WalletIndex` beside `ChainIndex`. Both services sit behind the
+    /// same traffic gate, health answers for both names, and reflection
+    /// describes both from `descriptor_set`. The transport adapter works as in
+    /// [`Self::public_grpc_router_with_transport`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when reflection cannot describe the application services.
+    pub fn public_grpc_router_with_companion_and_transport<S, C, L, T, ResponseBody>(
+        &self,
+        (application_service, companion_service, descriptor_set): (S, Option<C>, &'static [u8]),
+        client_address: ClientAddressSource,
+        readiness: &Readiness,
+        transport: impl FnOnce(crate::PublicGrpcServer) -> crate::PublicGrpcServer<L, T>,
+    ) -> Result<SupervisedGrpcRouter<L, T>, tonic_reflection::server::Error>
+    where
+        L: Clone,
+        S: Service<
+                http::Request<Body>,
+                Response = http::Response<ResponseBody>,
+                Error = Infallible,
+            > + NamedService
+            + Clone
+            + Send
+            + Sync
+            + 'static,
+        S::Future: Send + 'static,
+        C: Service<
+                http::Request<Body>,
+                Response = http::Response<ResponseBody>,
+                Error = Infallible,
+            > + NamedService
+            + Clone
+            + Send
+            + Sync
+            + 'static,
+        C::Future: Send + 'static,
+        ResponseBody:
+            http_body::Body<Data = bytes::Bytes, Error: Into<axum::BoxError>> + Send + 'static,
+    {
         let server = transport(crate::public_grpc_server::public_grpc_transport(
             self.grpc_send_stall_timeout,
         ))
@@ -282,7 +332,7 @@ impl SupervisedRuntime {
         ));
         supervised_router(
             server,
-            application_service,
+            (application_service, companion_service),
             descriptor_set,
             readiness,
             &self.stopping,

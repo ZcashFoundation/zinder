@@ -5,7 +5,7 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 
-use zinder_proto::capabilities::{self, CapabilitySurface, capabilities_for_surface};
+use zinder_proto::capabilities::{self, CAPABILITIES, CapabilitySpec, CapabilitySurface};
 use zinder_source::{NodeCapabilities, NodeCapability};
 use zinder_store::RawBlobRetention;
 
@@ -19,7 +19,7 @@ use crate::AdmittedIngestControl;
 /// admitted storage or upstream evidence.
 ///
 /// Every claim is fixed at composition except
-/// `wallet.read.transaction_bytes_v2` for a store without transaction bodies,
+/// `chain.read.transaction_bytes_v2` for a store without transaction bodies,
 /// which follows the current evidence that the node supplying those bodies
 /// is a verified archive.
 #[derive(Clone, Debug)]
@@ -62,7 +62,7 @@ impl NativeWalletEndpointCapabilities {
     #[must_use]
     pub fn contains(&self, capability: &str) -> bool {
         self.ordered.contains(&capability)
-            || (capability == capabilities::WALLET_READ_TRANSACTION_BYTES_V2
+            || (capability == capabilities::CHAIN_READ_TRANSACTION_BYTES_V2
                 && self.forwards_archive_transaction_bytes())
     }
 
@@ -92,7 +92,7 @@ impl NativeWalletEndpointCapabilities {
         if !self.forwards_archive_transaction_bytes() {
             return self.ordered.to_vec();
         }
-        capabilities_for_surface(CapabilitySurface::Wallet)
+        native_index_capabilities()
             .map(|spec| spec.string)
             .filter(|capability| self.contains(capability))
             .collect()
@@ -117,8 +117,8 @@ impl NativeWalletEndpointCapabilities {
             ..Self::from_predicate(|capability| {
                 matches!(
                     capability,
-                    capabilities::WALLET_BROADCAST_TRANSACTION_V1
-                        | capabilities::WALLET_READ_STANDARD_FEE_V1
+                    capabilities::CHAIN_BROADCAST_TRANSACTION_V1
+                        | capabilities::CHAIN_READ_STANDARD_FEE_V1
                 ) || self.ordered.contains(&capability)
             })
         }
@@ -138,10 +138,10 @@ impl NativeWalletEndpointCapabilities {
             ordered: Arc::clone(&self.ordered),
             forwarded_transaction_bytes: (self
                 .ordered
-                .contains(&capabilities::WALLET_READ_TRANSACTION_BY_ID_V3)
+                .contains(&capabilities::CHAIN_READ_TRANSACTION_BY_ID_V3)
                 && !self
                     .ordered
-                    .contains(&capabilities::WALLET_READ_TRANSACTION_BYTES_V2))
+                    .contains(&capabilities::CHAIN_READ_TRANSACTION_BYTES_V2))
             .then_some(archive_evidence),
         }
     }
@@ -160,20 +160,20 @@ impl NativeWalletEndpointCapabilities {
             Self::wallet_serving_pair_supports(capability, raw_blob_retention)
                 || (matches!(
                     capability,
-                    capabilities::WALLET_READ_TRANSACTION_BY_ID_V3
-                        | capabilities::WALLET_READ_TRANSACTION_STATUS_V1
+                    capabilities::CHAIN_READ_TRANSACTION_BY_ID_V3
+                        | capabilities::CHAIN_READ_TRANSACTION_STATUS_V1
                 ) && transaction_lookup_supported)
                 || (matches!(
                     capability,
-                    capabilities::WALLET_READ_TRANSACTION_BYTES_V1
-                        | capabilities::WALLET_READ_TRANSACTION_BYTES_V2
+                    capabilities::CHAIN_READ_TRANSACTION_BYTES_V1
+                        | capabilities::CHAIN_READ_TRANSACTION_BYTES_V2
                 ) && transaction_lookup_supported
                     && raw_blob_retention.retains_transaction_blobs())
-                || (capability == capabilities::WALLET_SNAPSHOT_MEMPOOL_V4
+                || (capability == capabilities::CHAIN_SNAPSHOT_MEMPOOL_V4
                     && ingest_control.supports(capabilities::INGEST_CONTROL_MEMPOOL_SNAPSHOT_V4))
-                || (capability == capabilities::WALLET_EVENTS_MEMPOOL_V3
+                || (capability == capabilities::CHAIN_EVENTS_MEMPOOL_V3
                     && ingest_control.supports(capabilities::INGEST_CONTROL_MEMPOOL_EVENTS_V3))
-                || (capability == capabilities::WALLET_READ_CHAIN_VALUE_POOLS_AT_TIP_V1
+                || (capability == capabilities::CHAIN_READ_CHAIN_VALUE_POOLS_AT_TIP_V1
                     && ingest_control
                         .supports(capabilities::INGEST_CONTROL_CHAIN_VALUE_POOLS_AT_TIP_V1))
         })
@@ -185,41 +185,42 @@ impl NativeWalletEndpointCapabilities {
     ) -> bool {
         let implemented_without_optional_evidence = matches!(
             capability,
-            capabilities::WALLET_READ_VISIBLE_TIP_BLOCK_V1
-                | capabilities::WALLET_READ_SETTLED_TIP_BLOCK_V1
-                | capabilities::WALLET_READ_BLOCK_ID_BY_SELECTOR_V1
-                | capabilities::WALLET_READ_BLOCK_HEADER_BY_SELECTOR_V1
-                | capabilities::WALLET_READ_COMPACT_BLOCK_AT_V2
-                | capabilities::WALLET_READ_COMPACT_BLOCK_RANGE_V2
-                | capabilities::WALLET_READ_COMPACT_BLOCK_RANGE_V3
-                | capabilities::WALLET_READ_WIDE_COMPACT_BLOCK_RANGE_V1
-                | capabilities::WALLET_READ_VISIBLE_TIP_PIN_V1
-                | capabilities::WALLET_READ_COMPACT_NULLIFIER_RANGE_V1
-                | capabilities::WALLET_READ_COMPACT_BLOCK_IRONWOOD_V2
-                | capabilities::WALLET_READ_TREE_STATE_AT_HEIGHT_V2
-                | capabilities::WALLET_READ_LATEST_TREE_STATE_CHECKPOINT_V2
-                | capabilities::WALLET_READ_SUBTREE_ROOTS_IN_RANGE_V1
-                | capabilities::WALLET_READ_SUBTREE_ROOTS_IRONWOOD_V1
-                | capabilities::WALLET_READ_SERVER_INFO_V2
-                | capabilities::WALLET_READ_NETWORK_UPGRADE_ACTIVATIONS_V1
-                | capabilities::WALLET_EVENTS_CHAIN_V1
+            capabilities::CHAIN_READ_VISIBLE_TIP_BLOCK_V1
+                | capabilities::CHAIN_READ_SETTLED_TIP_BLOCK_V1
+                | capabilities::CHAIN_READ_BLOCK_ID_BY_SELECTOR_V1
+                | capabilities::CHAIN_READ_BLOCK_HEADER_BY_SELECTOR_V1
+                | capabilities::CHAIN_READ_COMPACT_BLOCK_AT_V2
+                | capabilities::CHAIN_READ_COMPACT_BLOCK_RANGE_V2
+                | capabilities::CHAIN_READ_COMPACT_BLOCK_RANGE_V3
+                | capabilities::CHAIN_READ_WIDE_COMPACT_BLOCK_RANGE_V1
+                | capabilities::CHAIN_READ_VISIBLE_TIP_PIN_V1
+                | capabilities::CHAIN_READ_COMPACT_NULLIFIER_RANGE_V1
+                | capabilities::CHAIN_READ_COMPACT_BLOCK_IRONWOOD_V2
+                | capabilities::CHAIN_READ_TREE_STATE_AT_HEIGHT_V2
+                | capabilities::CHAIN_READ_LATEST_TREE_STATE_CHECKPOINT_V2
+                | capabilities::CHAIN_READ_SUBTREE_ROOTS_IN_RANGE_V1
+                | capabilities::CHAIN_READ_SUBTREE_ROOTS_IRONWOOD_V1
+                | capabilities::CHAIN_READ_SERVER_INFO_V2
+                | capabilities::CHAIN_READ_NETWORK_UPGRADE_ACTIVATIONS_V1
+                | capabilities::CHAIN_EVENTS_CHAIN_V1
                 | capabilities::WALLET_ADDRESS_TRANSPARENT_UNSPENT_OUTPUTS_V2
                 | capabilities::WALLET_ADDRESS_TRANSPARENT_UNSPENT_OUTPUT_TX_INDEX_V1
                 | capabilities::WALLET_ADDRESS_TRANSPARENT_BATCH_UNSPENT_OUTPUTS_V2
                 | capabilities::WALLET_ADDRESS_TRANSPARENT_BALANCES_V2
                 | capabilities::WALLET_ADDRESS_TRANSPARENT_HISTORY_V2
                 | capabilities::WALLET_READ_TRANSPARENT_OUTPOINT_SPEND_STATUS_V2
+                | capabilities::WALLET_EVENTS_TRANSPARENT_ADDRESS_CHAIN_V1
         );
         implemented_without_optional_evidence
             || (matches!(
                 capability,
-                capabilities::WALLET_READ_FULL_BLOCK_AT_V1
-                    | capabilities::WALLET_READ_FULL_BLOCK_RANGE_V1
+                capabilities::CHAIN_READ_FULL_BLOCK_AT_V1
+                    | capabilities::CHAIN_READ_FULL_BLOCK_RANGE_V1
             ) && raw_blob_retention.retains_block_blobs())
     }
 
     fn from_predicate(mut is_supported: impl FnMut(&str) -> bool) -> Self {
-        let ordered = capabilities_for_surface(CapabilitySurface::Wallet)
+        let ordered = native_index_capabilities()
             .map(|spec| spec.string)
             .filter(|capability| is_supported(capability))
             .collect::<Vec<_>>()
@@ -229,6 +230,17 @@ impl NativeWalletEndpointCapabilities {
             forwarded_transaction_bytes: None,
         }
     }
+}
+
+/// The `ChainIndex` and `WalletIndex` capability rows, which one native query
+/// listener advertises together, in registry order.
+fn native_index_capabilities() -> impl Iterator<Item = &'static CapabilitySpec> {
+    CAPABILITIES.iter().filter(|spec| {
+        matches!(
+            spec.surface,
+            CapabilitySurface::Chain | CapabilitySurface::Wallet
+        )
+    })
 }
 
 /// Diagnostic snapshot of the node endpoint a query broadcasts through,

@@ -37,13 +37,13 @@ pub struct CipherscanConfig {
     pub allow_public_bind: bool,
     /// `ExplorerQuery` gRPC endpoint URL.
     pub explorer_query_endpoint: String,
-    /// `WalletQuery` gRPC endpoint URL.
+    /// `ChainIndex` gRPC endpoint URL.
     pub wallet_query_endpoint: String,
     /// Market-price HTTP endpoints for ZEC/USD lookups.
     pub market_price_endpoints: CipherscanMarketPriceEndpoints,
     /// Path to the shared bearer token file, when configured via file.
     pub bearer_token_path: Option<PathBuf>,
-    /// Resolved bearer token presented to `ExplorerQuery` and `WalletQuery`.
+    /// Resolved bearer token presented to `ExplorerQuery` and `ChainIndex`.
     pub bearer_token: Option<BearerToken>,
 }
 

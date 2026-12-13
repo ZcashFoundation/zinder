@@ -14,9 +14,9 @@ use tonic::{Request, Status};
 use zinder_core::{
     BlockHeight, ConsensusBranchId, Network, NetworkUpgradeActivation, NetworkUpgradeActivations,
 };
-use zinder_proto::v1::wallet::{
+use zinder_proto::v1::chain::chain_index_client::ChainIndexClient;
+use zinder_proto::v1::chain::{
     NetworkUpgradeActivationsRequest, NetworkUpgradeActivationsResponse,
-    wallet_query_client::WalletQueryClient,
 };
 use zinder_runtime::AuthenticatedChannel;
 
@@ -68,17 +68,17 @@ impl NetworkUpgradeActivationsCache {
         }
     }
 
-    /// Returns the table, fetching it through `wallet_client` when none is
+    /// Returns the table, fetching it through `chain_client` when none is
     /// cached or the next refresh attempt is due.
     ///
     /// A failed refresh keeps serving the cached table until the next
     /// attempt. Without one, the failure is returned.
     pub(crate) async fn current(
         &self,
-        wallet_client: &mut WalletQueryClient<AuthenticatedChannel>,
+        chain_client: &mut ChainIndexClient<AuthenticatedChannel>,
     ) -> Result<Arc<NetworkUpgradeActivations>, Status> {
         let network = self.network;
-        self.current_or_fetch(|| fetch_network_upgrade_activations(wallet_client, network))
+        self.current_or_fetch(|| fetch_network_upgrade_activations(chain_client, network))
             .await
     }
 
@@ -189,7 +189,7 @@ where
         .await
         .unwrap_or_else(|_elapsed| {
             Err(ExplorerError::upstream_unreachable(format!(
-                "WalletQuery.NetworkUpgradeActivations did not answer within {} seconds",
+                "ChainIndex.NetworkUpgradeActivations did not answer within {} seconds",
                 FETCH_TIMEOUT.as_secs()
             ))
             .into())
@@ -197,10 +197,10 @@ where
 }
 
 async fn fetch_network_upgrade_activations(
-    wallet_client: &mut WalletQueryClient<AuthenticatedChannel>,
+    chain_client: &mut ChainIndexClient<AuthenticatedChannel>,
     network: Network,
 ) -> Result<NetworkUpgradeActivations, Status> {
-    let response = wallet_client
+    let response = chain_client
         .network_upgrade_activations(Request::new(NetworkUpgradeActivationsRequest {}))
         .await?
         .into_inner();
@@ -222,7 +222,7 @@ fn decode_network_upgrade_activations(
         .collect();
     NetworkUpgradeActivations::new(network, activations).map_err(|error| {
         ExplorerError::internal(format!(
-            "WalletQuery.NetworkUpgradeActivations returned an invalid table: {error}"
+            "ChainIndex.NetworkUpgradeActivations returned an invalid table: {error}"
         ))
         .into()
     })
@@ -233,7 +233,7 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use tokio::sync::oneshot;
-    use zinder_proto::v1::wallet;
+    use zinder_proto::v1::chain;
 
     use super::*;
 
@@ -241,7 +241,7 @@ mod tests {
         decode_network_upgrade_activations(
             Network::ZcashRegtest,
             NetworkUpgradeActivationsResponse {
-                activations: vec![wallet::NetworkUpgradeActivation {
+                activations: vec![chain::NetworkUpgradeActivation {
                     consensus_branch_id: 0x76b8_09bb,
                     name: "Sapling".to_owned(),
                     activation_height: sapling_height,
@@ -445,12 +445,12 @@ mod tests {
     fn decodes_the_wallet_query_table_for_the_explorer_network() -> Result<(), Status> {
         let response = NetworkUpgradeActivationsResponse {
             activations: vec![
-                wallet::NetworkUpgradeActivation {
+                chain::NetworkUpgradeActivation {
                     consensus_branch_id: 0x76b8_09bb,
                     name: "Sapling".to_owned(),
                     activation_height: 1,
                 },
-                wallet::NetworkUpgradeActivation {
+                chain::NetworkUpgradeActivation {
                     consensus_branch_id: 0xc2d6_d0b4,
                     name: "NU5".to_owned(),
                     activation_height: 2,
@@ -470,7 +470,7 @@ mod tests {
 
     #[test]
     fn refuses_a_table_with_a_duplicate_branch_id() {
-        let duplicate = wallet::NetworkUpgradeActivation {
+        let duplicate = chain::NetworkUpgradeActivation {
             consensus_branch_id: 0x76b8_09bb,
             name: "Sapling".to_owned(),
             activation_height: 1,

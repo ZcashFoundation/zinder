@@ -47,7 +47,7 @@ pub struct Cli {
     /// Zinder `ExplorerQuery` gRPC endpoint backing Cipherscan REST reads.
     #[arg(long = "explorer-query-endpoint")]
     pub explorer_query_endpoint: Option<String>,
-    /// Zinder `WalletQuery` gRPC endpoint backing Cipherscan REST reads and broadcast.
+    /// Zinder `ChainIndex` gRPC endpoint backing Cipherscan REST reads and broadcast.
     #[arg(long = "wallet-query-endpoint")]
     pub wallet_query_endpoint: Option<String>,
     /// External endpoint serving the current ZEC/USD market price.
@@ -198,7 +198,7 @@ async fn serve_adapter_with_ops(
     start_api_phase.complete();
     StartupPhase::Ready.start().complete();
     // The adapter stores nothing and forwards every call, so an unconfirmed
-    // tip that its `WalletQuery` reports degrades it without refusing traffic.
+    // tip that its `ChainIndex` reports degrades it without refusing traffic.
     let composed_readiness = ComposedReadiness::with_required_and_dependency_inputs(
         readiness,
         &[],
@@ -206,7 +206,7 @@ async fn serve_adapter_with_ops(
     );
     composed_readiness.publish_admission(ReadinessState::ready(None));
     // The adapter has no channel to the canonical writer, so it learns the
-    // writer's upgrade hold from the `WalletQuery` it calls.
+    // writer's upgrade hold from the `ChainIndex` it calls.
     let wallet_upgrade_hold =
         adapter.spawn_wallet_upgrade_hold_follower(composed_readiness.clone(), cancel.clone());
     log_adapter_started(&cipherscan_config);
@@ -358,7 +358,7 @@ mod tests {
         cancel.cancel();
 
         drain_readiness_on_cancel(cancel, composed.clone()).await;
-        // A late hold report from the WalletQuery follower keeps the drain.
+        // A late hold report from the ChainIndex follower keeps the drain.
         composed.publish_writer_upgrade_park(None);
 
         let report = readiness.report();

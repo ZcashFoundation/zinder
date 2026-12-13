@@ -11,11 +11,11 @@ use zinder_core::{
     TransactionId, TransparentInputFact, TransparentLock, TransparentOutPoint,
     TransparentOutputFact,
 };
+use zinder_proto::v1::chain;
 use zinder_proto::v1::explorer::{
     DisplacedBlockPostQuantumCoinbaseOutput as WireDisplacedPostQuantumOutput, PostQuantumInput,
     PostQuantumOutput,
 };
-use zinder_proto::v1::wallet;
 use zinder_proto::wire::{outpoint_message, post_quantum_lock_message};
 
 /// Encodes the post-quantum outputs among `outputs`, each with the spend
@@ -23,7 +23,7 @@ use zinder_proto::wire::{outpoint_message, post_quantum_lock_message};
 pub(super) fn encode_post_quantum_outputs(
     transaction_id: TransactionId,
     outputs: &[TransparentOutputFact],
-    spends: &HashMap<TransparentOutPoint, wallet::TransparentSpend>,
+    spends: &HashMap<TransparentOutPoint, chain::TransparentSpend>,
 ) -> Vec<PostQuantumOutput> {
     outputs
         .iter()

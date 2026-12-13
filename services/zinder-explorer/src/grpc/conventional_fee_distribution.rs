@@ -12,12 +12,12 @@ use zinder_materialized_views::{
     ConventionalFeeFrequency as ProjectedConventionalFeeFrequency, MaterializedViewStore,
 };
 use zinder_proto::capabilities::EXPLORER_CONVENTIONAL_FEE_DISTRIBUTION_V1;
+use zinder_proto::v1::chain::chain_index_client::ChainIndexClient;
 use zinder_proto::v1::explorer::{
     ConventionalFeeDistributionCoverage, ConventionalFeeDistributionDay,
     ConventionalFeeDistributionRequest, ConventionalFeeDistributionResponse,
     ConventionalFeeFrequency,
 };
-use zinder_proto::v1::wallet::wallet_query_client::WalletQueryClient;
 use zinder_runtime::AuthenticatedChannel;
 
 use super::chain_epoch::{resolve_chain_epoch, visible_tip_height};
@@ -30,7 +30,7 @@ use super::freshness::{
 /// Executes one `ExplorerQuery.ConventionalFeeDistribution` request.
 pub(crate) async fn query_conventional_fee_distribution(
     materialized_view_store: &MaterializedViewStore,
-    wallet_client: &mut WalletQueryClient<AuthenticatedChannel>,
+    chain_client: &mut ChainIndexClient<AuthenticatedChannel>,
     upstream_observation_cache: &UpstreamObservationCache,
     request: Request<ConventionalFeeDistributionRequest>,
 ) -> Result<Response<ConventionalFeeDistributionResponse>, Status> {
@@ -53,7 +53,7 @@ pub(crate) async fn query_conventional_fee_distribution(
                 "conventional-fee distribution has no materialized-view coverage",
             )
         })?;
-    let chain_epoch = resolve_chain_epoch(wallet_client, None).await?;
+    let chain_epoch = resolve_chain_epoch(chain_client, None).await?;
     let visible_tip_height = visible_tip_height(&chain_epoch)?;
     let freshness = attach_upstream_observation(
         upstream_observation_cache,
@@ -61,7 +61,7 @@ pub(crate) async fn query_conventional_fee_distribution(
             materialized_view_store,
             EXPLORER_CONVENTIONAL_FEE_DISTRIBUTION_V1,
             chain_epoch,
-            wallet_client,
+            chain_client,
         )
         .await?,
     )

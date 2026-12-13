@@ -13,7 +13,7 @@ use zinder_proto::capabilities::{
     EXPLORER_NETWORK_UPGRADE_STATUS_V1, EXPLORER_OVERVIEW_SNAPSHOT_V1,
     EXPLORER_TRANSPARENT_ADDRESS_DELTAS_V2,
 };
-use zinder_proto::v1::{explorer, wallet};
+use zinder_proto::v1::{chain, explorer};
 
 #[test]
 fn missing_overview_counts_round_trip_with_an_unavailable_field() -> eyre::Result<()> {
@@ -34,7 +34,7 @@ fn missing_overview_counts_round_trip_with_an_unavailable_field() -> eyre::Resul
 
 #[test]
 fn upstream_tip_round_trips_through_prost() -> eyre::Result<()> {
-    let upstream_tip = wallet::UpstreamTip {
+    let upstream_tip = chain::UpstreamTip {
         committed_height: Some(2_530_000),
         estimated_height: Some(2_544_375),
     };
@@ -47,7 +47,7 @@ fn upstream_tip_round_trips_through_prost() -> eyre::Result<()> {
 
 #[test]
 fn upstream_tip_optional_fields_default_to_none() -> eyre::Result<()> {
-    let upstream_tip = wallet::UpstreamTip::default();
+    let upstream_tip = chain::UpstreamTip::default();
     let decoded = round_trip(&upstream_tip)?;
 
     assert!(decoded.committed_height.is_none());
@@ -58,21 +58,21 @@ fn upstream_tip_optional_fields_default_to_none() -> eyre::Result<()> {
 #[test]
 fn explorer_freshness_carries_chain_view_with_every_axis() -> eyre::Result<()> {
     let freshness = explorer::ExplorerFreshness {
-        chain_view: Some(wallet::ChainView {
-            chain_epoch: Some(wallet::ChainEpoch::default()),
-            indexed_tip: Some(wallet::IndexedTip {
-                tip: Some(wallet::BlockTip {
+        chain_view: Some(chain::ChainView {
+            chain_epoch: Some(chain::ChainEpoch::default()),
+            indexed_tip: Some(chain::IndexedTip {
+                tip: Some(chain::BlockTip {
                     height: 2_529_999,
                     hash: "11".repeat(32),
                 }),
                 block_time_unix_seconds: 1_774_670_000,
             }),
-            upstream_tip: Some(wallet::UpstreamTip {
+            upstream_tip: Some(chain::UpstreamTip {
                 committed_height: Some(2_530_000),
                 estimated_height: Some(2_544_375),
             }),
-            materialized_views: Some(wallet::MaterializedViewStatus {
-                health: wallet::MaterializedViewHealth::CatchingUp as i32,
+            materialized_views: Some(chain::MaterializedViewStatus {
+                health: chain::MaterializedViewHealth::CatchingUp as i32,
                 indexed_height: 2_529_999,
                 lag_blocks: 1,
                 observed_at_millis: 1_774_670_400_000,
@@ -110,8 +110,8 @@ fn explorer_freshness_carries_chain_view_with_every_axis() -> eyre::Result<()> {
 #[test]
 fn explorer_freshness_absent_indexed_tip_means_unknown() -> eyre::Result<()> {
     let freshness = explorer::ExplorerFreshness {
-        chain_view: Some(wallet::ChainView {
-            chain_epoch: Some(wallet::ChainEpoch::default()),
+        chain_view: Some(chain::ChainView {
+            chain_epoch: Some(chain::ChainEpoch::default()),
             indexed_tip: None,
             upstream_tip: None,
             materialized_views: None,
@@ -153,7 +153,7 @@ fn block_production_series_round_trips_coverage_header_and_coinbase() -> eyre::R
             bits: 0x1c07_ffff,
             coinbase: Some(explorer::CoinbaseTransactionSummary {
                 transaction_id: "cd".repeat(32),
-                transparent_outputs: vec![wallet::TransparentOutput {
+                transparent_outputs: vec![chain::TransparentOutput {
                     value_zat: 137_500_000,
                     script_pub_key: vec![0x51],
                 }],
@@ -238,7 +238,7 @@ fn block_production_time_range_round_trips_request_coverage_and_read_fence() -> 
         read_fence: Some(explorer::BlockProductionTimeRangeReadFence {
             chain_epoch_id: 47,
             materialized_view_revision: 9,
-            materialized_view_tip: Some(wallet::BlockTip {
+            materialized_view_tip: Some(chain::BlockTip {
                 height: 2_530_000,
                 hash: "cd".repeat(32),
             }),
@@ -295,7 +295,7 @@ fn transaction_detail_response_embeds_shared_wallet_location() -> eyre::Result<(
         .location
         .and_then(|location| location.location)
         .ok_or_else(|| eyre!("location oneof missing"))?;
-    let wallet::transaction_location::Location::Mined(mined) = location else {
+    let chain::transaction_location::Location::Mined(mined) = location else {
         return Err(eyre!("expected mined arm"));
     };
     assert_eq!(
@@ -364,16 +364,16 @@ fn transaction_detail_response_fixture() -> explorer::TransactionDetailResponse 
     explorer::TransactionDetailResponse {
         freshness: None,
         facts: None,
-        location: Some(wallet::TransactionLocation {
-            location: Some(wallet::transaction_location::Location::Mined(
-                wallet::MinedTransaction {
-                    location: Some(wallet::MinedBlockLocation {
+        location: Some(chain::TransactionLocation {
+            location: Some(chain::transaction_location::Location::Mined(
+                chain::MinedTransaction {
+                    location: Some(chain::MinedBlockLocation {
                         transaction_id: "ab".repeat(32),
                         block_height: 99,
                         block_hash: "cd".repeat(32),
                         tx_index_in_block: 1,
                     }),
-                    chain_context: Some(wallet::MinedTransactionChainContext {
+                    chain_context: Some(chain::MinedTransactionChainContext {
                         consensus_branch_id: 0xc2d6_d0b4,
                         block_time: 1_774_670_000,
                         confirmations: 12,
@@ -386,7 +386,7 @@ fn transaction_detail_response_fixture() -> explorer::TransactionDetailResponse 
         prevout_resolution_status: 0,
         transparent_inputs: vec![explorer::TransparentInput {
             input_index: 0,
-            spent_outpoint: Some(wallet::OutPoint {
+            spent_outpoint: Some(chain::OutPoint {
                 transaction_id: "ef".repeat(32),
                 output_index: 2,
             }),
@@ -395,18 +395,18 @@ fn transaction_detail_response_fixture() -> explorer::TransactionDetailResponse 
         }],
         transparent_outputs: vec![explorer::TransparentOutput {
             output_index: 4,
-            output: Some(wallet::TransparentOutput {
+            output: Some(chain::TransparentOutput {
                 value_zat: 34_000,
                 script_pub_key: vec![0x51],
             }),
-            spent_by: Some(wallet::TransparentSpend {
-                spent_outpoint: Some(wallet::OutPoint {
+            spent_by: Some(chain::TransparentSpend {
+                spent_outpoint: Some(chain::OutPoint {
                     transaction_id: "ab".repeat(32),
                     output_index: 4,
                 }),
                 spending_transaction_id: "11".repeat(32),
                 input_index: 2,
-                spending_block: Some(wallet::BlockTip {
+                spending_block: Some(chain::BlockTip {
                     height: 101,
                     hash: "22".repeat(32),
                 }),
@@ -416,7 +416,7 @@ fn transaction_detail_response_fixture() -> explorer::TransactionDetailResponse 
         zip317_conventional_fee_zat: Some(15_000),
         post_quantum_inputs: vec![explorer::PostQuantumInput {
             input_index: 0,
-            spent_outpoint: Some(wallet::OutPoint {
+            spent_outpoint: Some(chain::OutPoint {
                 transaction_id: "ef".repeat(32),
                 output_index: 3,
             }),
@@ -425,7 +425,7 @@ fn transaction_detail_response_fixture() -> explorer::TransactionDetailResponse 
         post_quantum_outputs: vec![explorer::PostQuantumOutput {
             output_index: 5,
             value_zat: 66_000,
-            lock: Some(wallet::PostQuantumLock {
+            lock: Some(chain::PostQuantumLock {
                 format: 0,
                 scheme: 1,
                 commitment: vec![0x5a; 32],
@@ -498,7 +498,7 @@ fn block_transactions_response_preserves_optional_facts_and_transparent_rows() -
     assert!(decoded.transactions[1].public_facts.is_none());
     assert_eq!(
         decoded.transactions[1].transparent_outputs,
-        [] as [zinder_proto::v1::wallet::TransparentOutput; 0]
+        [] as [zinder_proto::v1::chain::TransparentOutput; 0]
     );
     assert_eq!(
         decoded.transactions[0].transparent_inputs[0]
@@ -560,13 +560,13 @@ fn block_transactions_response_fixture() -> explorer::BlockTransactionsResponse 
                     size_bytes: 120,
                     ..Default::default()
                 }),
-                transparent_outputs: vec![wallet::TransparentOutput {
+                transparent_outputs: vec![chain::TransparentOutput {
                     value_zat: 21_000,
                     script_pub_key: vec![0x51],
                 }],
                 transparent_inputs: vec![explorer::TransparentInput {
                     input_index: 0,
-                    spent_outpoint: Some(wallet::OutPoint {
+                    spent_outpoint: Some(chain::OutPoint {
                         transaction_id: "ef".repeat(32),
                         output_index: 7,
                     }),
@@ -1070,7 +1070,7 @@ fn search_candidates_round_trip_a_post_quantum_key() -> eyre::Result<()> {
         canonical_form: "turegtest1example".to_owned(),
         lock_hash: vec![0x5a; 32],
         is_p2pkh: false,
-        post_quantum: Some(wallet::PostQuantumLock {
+        post_quantum: Some(chain::PostQuantumLock {
             format: 0,
             scheme: 1,
             commitment: vec![0x33; 32],
@@ -1115,7 +1115,7 @@ fn displaced_blocks_round_trip_post_quantum_coinbase_outputs() -> eyre::Result<(
     let post_quantum_output = explorer::DisplacedBlockPostQuantumCoinbaseOutput {
         output_index: 1,
         value_zat: 9_000,
-        lock: Some(wallet::PostQuantumLock {
+        lock: Some(chain::PostQuantumLock {
             format: 0,
             scheme: 1,
             commitment: vec![0x5a; 32],

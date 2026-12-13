@@ -22,6 +22,8 @@
 //! - [`TappedConnection`] wraps a client's byte stream and tallies the `PING`
 //!   acknowledgements and `GOAWAY` frames the server sends, so a test can show
 //!   what a server did with a client's keepalive pings.
+//! - [`NativeIndexClients`] holds `ChainIndex` and `WalletIndex` clients over
+//!   one channel to a native query listener.
 //! - [`PublicListenerProbe`] checks a public wallet listener's gRPC health
 //!   against its runtime's `/readyz` and lists the services reflection
 //!   describes.
@@ -80,6 +82,7 @@ pub mod materialized_view_fixture;
 pub mod mock_mempool_source;
 pub mod mock_node_source;
 pub mod mock_transaction_broadcaster;
+pub mod native_index_clients;
 pub mod network_upgrade_fixtures;
 pub mod note_commitment_chain;
 pub mod nu8_regtest_chain;
@@ -131,6 +134,7 @@ pub use mock_mempool_source::{
 };
 pub use mock_node_source::{MockNodeFault, MockNodeSource};
 pub use mock_transaction_broadcaster::MockTransactionBroadcaster;
+pub use native_index_clients::NativeIndexClients;
 pub use network_upgrade_fixtures::{
     local_network_from_activations, sample_regtest_upgrade_activations,
 };

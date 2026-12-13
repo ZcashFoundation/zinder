@@ -69,7 +69,7 @@ fn service(
     );
     let origins: CorsOrigins = toml::Value::String(WALLET_ORIGIN.to_owned()).try_into()?;
     Ok(
-        grpc_web_transport_layer(true, &origins, SERVICE_NAME).layer(
+        grpc_web_transport_layer(true, &origins, &[SERVICE_NAME]).layer(
             wallet_layers(
                 RangeAdmissionPolicy::default(),
                 ClientAddressSource::Connection,
@@ -332,9 +332,9 @@ async fn browser_range_refusals_preserve_status_pushback_and_rpc_counts() -> Res
             "none",
         ),
         (
-            WalletRpcMetricsLayer::WalletQuery,
-            "/zinder.v1.wallet.WalletQuery/CompactBlocksInRange",
-            "wallet_query",
+            WalletRpcMetricsLayer::NativeIndex,
+            "/zinder.v1.chain.ChainIndex/CompactBlocksInRange",
+            "native_index",
             "CompactBlocksInRange",
             "BLOCK_RANGE_ADMISSION_REFUSED",
         ),
@@ -365,13 +365,13 @@ async fn browser_range_refusals_preserve_status_pushback_and_rpc_counts() -> Res
                     Ok::<_, Infallible>(Response::new(Body::new(body)))
                 }));
             let origins: CorsOrigins = toml::Value::String(WALLET_ORIGIN.to_owned()).try_into()?;
-            let service_name = match surface {
-                WalletRpcMetricsLayer::Lightwalletd => SERVICE_NAME,
-                WalletRpcMetricsLayer::WalletQuery => {
-                    zinder_proto::v1::wallet::wallet_query_server::SERVICE_NAME
+            let service_names: &'static [&'static str] = match surface {
+                WalletRpcMetricsLayer::Lightwalletd => &[SERVICE_NAME],
+                WalletRpcMetricsLayer::NativeIndex => {
+                    &[zinder_proto::v1::chain::chain_index_server::SERVICE_NAME]
                 }
             };
-            let web = grpc_web_transport_layer(true, &origins, service_name).layer(admission);
+            let web = grpc_web_transport_layer(true, &origins, service_names).layer(admission);
             let request = || browser_request(path, encoding, Body::empty());
             let held = web.clone().oneshot(request()?).await?;
             assert!(!held.body().is_end_stream());
@@ -417,7 +417,7 @@ fn assert_range_refusal_details(
     );
     match surface {
         WalletRpcMetricsLayer::Lightwalletd => assert!(status.get_details_error_info().is_none()),
-        WalletRpcMetricsLayer::WalletQuery => {
+        WalletRpcMetricsLayer::NativeIndex => {
             let error_info = status
                 .get_details_error_info()
                 .ok_or_eyre("missing native error info")?;
@@ -451,7 +451,7 @@ async fn wallet_rpc_in_wallet_mode_counts_one_lightwalletd_range_across_query_re
     let query =
         WalletServingQuery::from_serving_pair_slot(WalletServingPairSlot::new(Arc::new(pair)));
     let adapter = LightwalletdGrpcAdapter::from_admitted_compatibility_query(query)?.into_server();
-    let native = grpc_web_transport_layer(false, &CorsOrigins::default(), SERVICE_NAME).layer(
+    let native = grpc_web_transport_layer(false, &CorsOrigins::default(), &[SERVICE_NAME]).layer(
         wallet_layers(
             RangeAdmissionPolicy::default(),
             ClientAddressSource::Connection,

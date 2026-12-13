@@ -1,4 +1,5 @@
-//! Pre-decode bounds on the repeated fields of `WalletQuery` requests.
+//! Pre-decode bounds on the repeated fields of `ChainIndex` and `WalletIndex`
+//! requests.
 //!
 //! Each bound is twice the handler's own cap, so a request just over a cap
 //! still decodes and gets the handler's typed refusal; only element counts no
@@ -11,17 +12,22 @@ use super::chain_events::MAX_CHAIN_EVENTS_ADDRESS_FILTER;
 
 pub(super) const MAX_COMPACT_RANGE_POOLS: usize = 4;
 
-/// Repeated-field bounds for every `WalletQuery` request that carries a list,
+/// Repeated-field bounds for every `ChainIndex` request that carries a list,
 /// applied by [`zinder_runtime::RepeatedFieldGuard`].
-pub const WALLET_QUERY_FIELD_LIMITS: &[MethodFieldLimits] = &[
+pub const CHAIN_INDEX_FIELD_LIMITS: &[MethodFieldLimits] = &[
     MethodFieldLimits::new("CompactBlocksInRange", &POOL_TYPES_LIMIT),
     MethodFieldLimits::new("CompactNullifiersInRange", &POOL_TYPES_LIMIT),
+];
+
+/// Repeated-field bounds for every `WalletIndex` request that carries a list,
+/// applied by [`zinder_runtime::RepeatedFieldGuard`].
+pub const WALLET_INDEX_FIELD_LIMITS: &[MethodFieldLimits] = &[
     MethodFieldLimits::new("TransparentAddressBalances", &ADDRESSES_LIMIT),
     MethodFieldLimits::new("TransparentAddressesUnspentOutputs", &ADDRESSES_LIMIT),
     MethodFieldLimits::new(
-        "ChainEvents",
+        "TransparentAddressChainEvents",
         &[RepeatedFieldLimit::length_delimited(
-            "address_filter",
+            "addresses",
             &[3],
             2 * MAX_CHAIN_EVENTS_ADDRESS_FILTER,
         )],

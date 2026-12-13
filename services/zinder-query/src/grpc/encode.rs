@@ -27,7 +27,7 @@ use zinder_core::{
         transparent_address_text_kind,
     },
 };
-use zinder_proto::v1::{ops, wallet};
+use zinder_proto::v1::{chain, ops, wallet};
 use zinder_proto::wire::{
     compact_block_message, mempool_entry_message, transparent_outpoint_spend_status_entry_message,
     transparent_unspent_output_message,
@@ -38,12 +38,12 @@ use zinder_store::{ChainEventEncodeError, chain_event_envelope_message};
 /// Encodes the configured node's advertised network-upgrade schedule.
 pub(super) fn build_network_upgrade_activations_response(
     activations: &NetworkUpgradeActivations,
-) -> wallet::NetworkUpgradeActivationsResponse {
-    wallet::NetworkUpgradeActivationsResponse {
+) -> chain::NetworkUpgradeActivationsResponse {
+    chain::NetworkUpgradeActivationsResponse {
         activations: activations
             .activations()
             .iter()
-            .map(|activation| wallet::NetworkUpgradeActivation {
+            .map(|activation| chain::NetworkUpgradeActivation {
                 consensus_branch_id: activation.branch_id.value(),
                 name: activation.name.clone(),
                 activation_height: activation.activation_height.value(),
@@ -52,7 +52,7 @@ pub(super) fn build_network_upgrade_activations_response(
     }
 }
 
-/// Descriptive endpoint metadata used to build `WalletServerInfo`.
+/// Descriptive endpoint metadata used to build `IndexServerInfo`.
 ///
 /// Structural support is deliberately absent. The admitted query owns the
 /// immutable capability set used by both native and operational discovery.
@@ -86,7 +86,7 @@ impl Default for WalletEndpointMetadata {
     }
 }
 
-/// Builds the `WalletServerInfo` descriptor from admitted query evidence.
+/// Builds the `IndexServerInfo` descriptor from admitted query evidence.
 ///
 /// The capability set is passed through verbatim from the query that owns the
 /// concrete handlers. Metadata cannot add or suppress support.
@@ -95,17 +95,17 @@ pub(super) fn build_wallet_server_info(
     metadata: WalletEndpointMetadata,
     capabilities: &NativeWalletEndpointCapabilities,
     upstream: Option<&UpstreamNodeCapabilities>,
-) -> wallet::WalletServerInfo {
+) -> chain::IndexServerInfo {
     let common = ops::ServerInfo {
         network: metadata.network,
-        service_name: env!("CARGO_PKG_NAME").to_owned(),
+        service_name: crate::runtime::SERVICE.name.to_owned(),
         service_version: metadata.service_version,
         build_git_commit: metadata.build_git_commit,
         contract_revision: zinder_proto::CONTRACT_REVISION,
         capabilities: capabilities.iter().map(str::to_owned).collect(),
     };
 
-    wallet::WalletServerInfo {
+    chain::IndexServerInfo {
         common: Some(common),
         schema_version: metadata.schema_version,
         reorg_window_blocks: metadata.reorg_window_blocks,
@@ -115,13 +115,13 @@ pub(super) fn build_wallet_server_info(
 
 pub(super) fn build_node_capabilities_descriptor(
     upstream: Option<&UpstreamNodeCapabilities>,
-) -> wallet::NodeCapabilitiesDescriptor {
+) -> chain::NodeCapabilitiesDescriptor {
     upstream.map_or_else(
-        || wallet::NodeCapabilitiesDescriptor {
+        || chain::NodeCapabilitiesDescriptor {
             version: None,
             capabilities: Vec::new(),
         },
-        |capabilities| wallet::NodeCapabilitiesDescriptor {
+        |capabilities| chain::NodeCapabilitiesDescriptor {
             version: capabilities.version.clone(),
             capabilities: capabilities.names().map(str::to_owned).collect(),
         },
@@ -272,11 +272,9 @@ pub(super) fn build_transparent_address_tx_ids_chunk(
 /// Builds the leading `CompactBlocksInRange` chunk carrying the chain epoch
 /// that answers the whole range.
 #[must_use]
-pub fn compact_blocks_in_range_header(
-    chain_epoch: ChainEpoch,
-) -> wallet::CompactBlocksInRangeChunk {
-    wallet::CompactBlocksInRangeChunk {
-        body: Some(wallet::compact_blocks_in_range_chunk::Body::Header(
+pub fn compact_blocks_in_range_header(chain_epoch: ChainEpoch) -> chain::CompactBlocksInRangeChunk {
+    chain::CompactBlocksInRangeChunk {
+        body: Some(chain::compact_blocks_in_range_chunk::Body::Header(
             build_chain_view_message(chain_epoch),
         )),
     }
@@ -286,9 +284,9 @@ pub fn compact_blocks_in_range_header(
 #[must_use]
 pub fn compact_blocks_in_range_item(
     compact_block: &CompactBlock,
-) -> wallet::CompactBlocksInRangeChunk {
-    wallet::CompactBlocksInRangeChunk {
-        body: Some(wallet::compact_blocks_in_range_chunk::Body::Item(
+) -> chain::CompactBlocksInRangeChunk {
+    chain::CompactBlocksInRangeChunk {
+        body: Some(chain::compact_blocks_in_range_chunk::Body::Item(
             build_compact_block_message(compact_block),
         )),
     }
@@ -321,8 +319,8 @@ pub(super) fn build_transparent_unspent_output_message(
 
 pub(super) fn build_visible_tip_block_response(
     visible_tip_block: VisibleTipBlock,
-) -> wallet::VisibleTipBlockResponse {
-    wallet::VisibleTipBlockResponse {
+) -> chain::VisibleTipBlockResponse {
+    chain::VisibleTipBlockResponse {
         chain_view: Some(build_chain_view_message(visible_tip_block.chain_epoch)),
         visible_tip_block: Some(build_block_id_message(
             visible_tip_block.height,
@@ -333,8 +331,8 @@ pub(super) fn build_visible_tip_block_response(
 
 pub(super) fn build_settled_tip_block_response(
     settled_tip_block: SettledTipBlock,
-) -> wallet::SettledTipBlockResponse {
-    wallet::SettledTipBlockResponse {
+) -> chain::SettledTipBlockResponse {
+    chain::SettledTipBlockResponse {
         chain_view: Some(build_chain_view_message(settled_tip_block.chain_epoch)),
         settled_tip_block: Some(build_block_id_message(
             settled_tip_block.height,
@@ -343,8 +341,8 @@ pub(super) fn build_settled_tip_block_response(
     }
 }
 
-pub(super) fn build_block_id_response(response: BlockIdAtEpoch) -> wallet::BlockIdResponse {
-    wallet::BlockIdResponse {
+pub(super) fn build_block_id_response(response: BlockIdAtEpoch) -> chain::BlockIdResponse {
+    chain::BlockIdResponse {
         chain_view: Some(build_chain_view_message(response.chain_epoch)),
         block_id: Some(build_block_id_message(
             response.block_id.height,
@@ -355,11 +353,11 @@ pub(super) fn build_block_id_response(response: BlockIdAtEpoch) -> wallet::Block
 
 pub(super) fn build_block_header_response(
     response: &BlockHeaderAtEpoch,
-) -> wallet::BlockHeaderResponse {
+) -> chain::BlockHeaderResponse {
     let header = &response.block_header;
-    wallet::BlockHeaderResponse {
+    chain::BlockHeaderResponse {
         chain_view: Some(build_chain_view_message(response.chain_epoch)),
-        block_header: Some(wallet::BlockHeader {
+        block_header: Some(chain::BlockHeader {
             block_id: Some(build_block_id_message(
                 header.block_id.height,
                 header.block_id.hash,
@@ -377,15 +375,15 @@ pub(super) fn build_block_header_response(
 
 pub(super) fn build_compact_block_response(
     compact_block: &CompactBlockAtEpoch,
-) -> wallet::CompactBlockResponse {
-    wallet::CompactBlockResponse {
+) -> chain::CompactBlockResponse {
+    chain::CompactBlockResponse {
         chain_view: Some(build_chain_view_message(compact_block.chain_epoch)),
         compact_block: Some(build_compact_block_message(&compact_block.compact_block)),
     }
 }
 
-pub(super) fn build_full_block_response(full_block: FullBlock) -> wallet::FullBlockResponse {
-    wallet::FullBlockResponse {
+pub(super) fn build_full_block_response(full_block: FullBlock) -> chain::FullBlockResponse {
+    chain::FullBlockResponse {
         chain_view: Some(build_chain_view_message(full_block.chain_epoch)),
         full_block: Some(build_full_block_message(full_block.block_blob)),
     }
@@ -403,11 +401,11 @@ pub(super) fn build_full_block_response(full_block: FullBlock) -> wallet::FullBl
 )]
 pub(super) fn build_transaction_status_response(
     status: TransactionStatus,
-) -> Result<Option<wallet::TransactionStatusResponse>, QueryError> {
+) -> Result<Option<chain::TransactionStatusResponse>, QueryError> {
     let chain_epoch = status.chain_epoch;
     let location = match status.status {
         TxStatus::Mined(mined) => {
-            wallet::transaction_location::Location::Mined(wallet::MinedTransaction {
+            chain::transaction_location::Location::Mined(chain::MinedTransaction {
                 location: Some(build_mined_block_location_message(mined.location)),
                 chain_context: Some(build_mined_transaction_chain_context_message(
                     mined.chain_context,
@@ -416,7 +414,7 @@ pub(super) fn build_transaction_status_response(
             })
         }
         TxStatus::InMempool(entry) => {
-            wallet::transaction_location::Location::InMempool(mempool_entry_message(&entry))
+            chain::transaction_location::Location::InMempool(mempool_entry_message(&entry))
         }
         TxStatus::NotFound => return Ok(None),
         _ => {
@@ -425,9 +423,9 @@ pub(super) fn build_transaction_status_response(
             });
         }
     };
-    Ok(Some(wallet::TransactionStatusResponse {
+    Ok(Some(chain::TransactionStatusResponse {
         chain_view: Some(build_chain_view_message(chain_epoch)),
-        location: Some(wallet::TransactionLocation {
+        location: Some(chain::TransactionLocation {
             location: Some(location),
         }),
     }))
@@ -435,8 +433,8 @@ pub(super) fn build_transaction_status_response(
 
 fn build_mined_transaction_chain_context_message(
     chain_context: MinedTransactionChainContext,
-) -> wallet::MinedTransactionChainContext {
-    wallet::MinedTransactionChainContext {
+) -> chain::MinedTransactionChainContext {
+    chain::MinedTransactionChainContext {
         consensus_branch_id: chain_context.consensus_branch_id.value(),
         block_time: chain_context.block_time,
         confirmations: chain_context.confirmations,
@@ -445,8 +443,8 @@ fn build_mined_transaction_chain_context_message(
 
 fn build_mined_block_location_message(
     transaction: TransactionLocation,
-) -> wallet::MinedBlockLocation {
-    wallet::MinedBlockLocation {
+) -> chain::MinedBlockLocation {
+    chain::MinedBlockLocation {
         transaction_id: encode_rpc_transaction_id_hex(transaction.transaction_id),
         block_height: transaction.block_height.value(),
         block_hash: encode_rpc_block_hash_hex(transaction.block_hash),
@@ -456,9 +454,9 @@ fn build_mined_block_location_message(
 
 pub(super) fn build_tree_state_response(
     tree_state: &TreeState,
-) -> Result<wallet::TreeStateResponse, QueryError> {
+) -> Result<chain::TreeStateResponse, QueryError> {
     let payload_bytes = tree_state.encode_json_payload()?;
-    Ok(wallet::TreeStateResponse {
+    Ok(chain::TreeStateResponse {
         chain_view: Some(build_chain_view_message(tree_state.chain_epoch)),
         height: tree_state.height.value(),
         block_hash: encode_rpc_block_hash_hex(tree_state.block_hash),
@@ -469,8 +467,8 @@ pub(super) fn build_tree_state_response(
 
 pub(super) fn build_subtree_roots_response(
     subtree_roots: &SubtreeRoots,
-) -> Result<wallet::SubtreeRootsResponse, QueryError> {
-    Ok(wallet::SubtreeRootsResponse {
+) -> Result<chain::SubtreeRootsResponse, QueryError> {
+    Ok(chain::SubtreeRootsResponse {
         chain_view: Some(build_chain_view_message(subtree_roots.chain_epoch)),
         shielded_protocol: native_shielded_protocol(subtree_roots.protocol)? as i32,
         start_index: subtree_roots.start_index.value(),
@@ -484,8 +482,8 @@ pub(super) fn build_subtree_roots_response(
 
 pub(super) fn build_broadcast_transaction_response(
     broadcast_outcome: TransactionBroadcastOutcome,
-) -> Result<wallet::BroadcastTransactionResponse, QueryError> {
-    use wallet::broadcast_transaction_response::Outcome;
+) -> Result<chain::BroadcastTransactionResponse, QueryError> {
+    use chain::broadcast_transaction_response::Outcome;
 
     let outcome = match broadcast_outcome {
         TransactionBroadcastOutcome::Accepted(accepted) => {
@@ -513,19 +511,19 @@ pub(super) fn build_broadcast_transaction_response(
         }
     };
 
-    Ok(wallet::BroadcastTransactionResponse {
+    Ok(chain::BroadcastTransactionResponse {
         outcome: Some(outcome),
     })
 }
 
-fn build_broadcast_accepted_message(accepted: BroadcastAccepted) -> wallet::BroadcastAccepted {
-    wallet::BroadcastAccepted {
+fn build_broadcast_accepted_message(accepted: BroadcastAccepted) -> chain::BroadcastAccepted {
+    chain::BroadcastAccepted {
         transaction_id: encode_rpc_transaction_id_hex(accepted.transaction_id),
     }
 }
 
-fn build_broadcast_duplicate_message(duplicate: BroadcastDuplicate) -> wallet::BroadcastDuplicate {
-    wallet::BroadcastDuplicate {
+fn build_broadcast_duplicate_message(duplicate: BroadcastDuplicate) -> chain::BroadcastDuplicate {
+    chain::BroadcastDuplicate {
         error_code: duplicate.error_code,
         message: duplicate.message,
     }
@@ -533,8 +531,8 @@ fn build_broadcast_duplicate_message(duplicate: BroadcastDuplicate) -> wallet::B
 
 fn build_broadcast_invalid_encoding_message(
     invalid_encoding: BroadcastInvalidEncoding,
-) -> wallet::BroadcastInvalidEncoding {
-    wallet::BroadcastInvalidEncoding {
+) -> chain::BroadcastInvalidEncoding {
+    chain::BroadcastInvalidEncoding {
         error_code: invalid_encoding.error_code,
         message: invalid_encoding.message,
     }
@@ -542,16 +540,16 @@ fn build_broadcast_invalid_encoding_message(
 
 fn build_broadcast_rejected_message(
     rejected: BroadcastRejected,
-) -> Result<wallet::BroadcastRejected, QueryError> {
-    Ok(wallet::BroadcastRejected {
+) -> Result<chain::BroadcastRejected, QueryError> {
+    Ok(chain::BroadcastRejected {
         error_code: rejected.error_code,
         message: rejected.message,
         kind: broadcast_rejection_reason_to_message(rejected.kind)? as i32,
     })
 }
 
-fn build_broadcast_queued_message(queued: BroadcastQueued) -> wallet::BroadcastQueued {
-    wallet::BroadcastQueued {
+fn build_broadcast_queued_message(queued: BroadcastQueued) -> chain::BroadcastQueued {
+    chain::BroadcastQueued {
         message: queued.message,
     }
 }
@@ -562,33 +560,33 @@ fn build_broadcast_queued_message(queued: BroadcastQueued) -> wallet::BroadcastQ
 )]
 fn broadcast_rejection_reason_to_message(
     kind: BroadcastRejectionReason,
-) -> Result<wallet::BroadcastRejectionReason, QueryError> {
+) -> Result<chain::BroadcastRejectionReason, QueryError> {
     match kind {
         BroadcastRejectionReason::InvalidSignature => {
-            Ok(wallet::BroadcastRejectionReason::InvalidSignature)
+            Ok(chain::BroadcastRejectionReason::InvalidSignature)
         }
         BroadcastRejectionReason::BadExpiryHeight => {
-            Ok(wallet::BroadcastRejectionReason::BadExpiryHeight)
+            Ok(chain::BroadcastRejectionReason::BadExpiryHeight)
         }
         BroadcastRejectionReason::BadConsensusBranch => {
-            Ok(wallet::BroadcastRejectionReason::BadConsensusBranch)
+            Ok(chain::BroadcastRejectionReason::BadConsensusBranch)
         }
-        BroadcastRejectionReason::MempoolFull => Ok(wallet::BroadcastRejectionReason::MempoolFull),
+        BroadcastRejectionReason::MempoolFull => Ok(chain::BroadcastRejectionReason::MempoolFull),
         BroadcastRejectionReason::UnsupportedTransactionVersion => {
-            Ok(wallet::BroadcastRejectionReason::UnsupportedTransactionVersion)
+            Ok(chain::BroadcastRejectionReason::UnsupportedTransactionVersion)
         }
         BroadcastRejectionReason::ExceedsBlockActionLimit => {
-            Ok(wallet::BroadcastRejectionReason::ExceedsBlockActionLimit)
+            Ok(chain::BroadcastRejectionReason::ExceedsBlockActionLimit)
         }
-        BroadcastRejectionReason::Unknown => Ok(wallet::BroadcastRejectionReason::Unknown),
+        BroadcastRejectionReason::Unknown => Ok(chain::BroadcastRejectionReason::Unknown),
         _ => Err(QueryError::UnsupportedWalletEncoding {
             value_kind: "transaction broadcast rejection reason",
         }),
     }
 }
 
-fn build_broadcast_unknown_message(unknown: BroadcastUnknown) -> wallet::BroadcastUnknown {
-    wallet::BroadcastUnknown {
+fn build_broadcast_unknown_message(unknown: BroadcastUnknown) -> chain::BroadcastUnknown {
+    chain::BroadcastUnknown {
         error_code: unknown.error_code,
         message: unknown.message,
     }
@@ -596,7 +594,7 @@ fn build_broadcast_unknown_message(unknown: BroadcastUnknown) -> wallet::Broadca
 
 pub(super) fn build_chain_events_response(
     chain_events: &ChainEvents,
-) -> Result<Vec<wallet::ChainEventEnvelope>, QueryError> {
+) -> Result<Vec<chain::ChainEventEnvelope>, QueryError> {
     chain_events
         .event_envelopes
         .iter()
@@ -625,19 +623,19 @@ fn map_chain_event_encode_error(error: ChainEventEncodeError) -> QueryError {
 fn build_block_id_message(
     height: BlockHeight,
     block_hash: zinder_core::BlockHash,
-) -> wallet::BlockId {
-    wallet::BlockId {
+) -> chain::BlockId {
+    chain::BlockId {
         height: height.value(),
         block_hash: encode_rpc_block_hash_hex(block_hash),
     }
 }
 
-fn build_compact_block_message(compact_block: &CompactBlock) -> wallet::CompactBlock {
+fn build_compact_block_message(compact_block: &CompactBlock) -> chain::CompactBlock {
     compact_block_message(compact_block)
 }
 
-pub(super) fn build_full_block_message(block_blob: BlockBlobArtifact) -> wallet::FullBlock {
-    wallet::FullBlock {
+pub(super) fn build_full_block_message(block_blob: BlockBlobArtifact) -> chain::FullBlock {
+    chain::FullBlock {
         height: block_blob.height.value(),
         block_hash: encode_rpc_block_hash_hex(block_blob.block_hash),
         payload_bytes: block_blob.raw_block_bytes,
@@ -645,8 +643,8 @@ pub(super) fn build_full_block_message(block_blob: BlockBlobArtifact) -> wallet:
     }
 }
 
-fn build_subtree_root_message(subtree_root: &SubtreeRootArtifact) -> wallet::SubtreeRoot {
-    wallet::SubtreeRoot {
+fn build_subtree_root_message(subtree_root: &SubtreeRootArtifact) -> chain::SubtreeRoot {
+    chain::SubtreeRoot {
         subtree_index: subtree_root.subtree_index.value(),
         root_hash: subtree_root.root_hash.as_bytes().into(),
         completing_block_hash: encode_rpc_block_hash_hex(subtree_root.completing_block_hash),
@@ -660,11 +658,11 @@ fn build_subtree_root_message(subtree_root: &SubtreeRootArtifact) -> wallet::Sub
 )]
 fn native_shielded_protocol(
     protocol: ShieldedProtocol,
-) -> Result<wallet::ShieldedProtocol, QueryError> {
+) -> Result<chain::ShieldedProtocol, QueryError> {
     match protocol {
-        ShieldedProtocol::Sapling => Ok(wallet::ShieldedProtocol::Sapling),
-        ShieldedProtocol::Orchard => Ok(wallet::ShieldedProtocol::Orchard),
-        ShieldedProtocol::Ironwood => Ok(wallet::ShieldedProtocol::Ironwood),
+        ShieldedProtocol::Sapling => Ok(chain::ShieldedProtocol::Sapling),
+        ShieldedProtocol::Orchard => Ok(chain::ShieldedProtocol::Orchard),
+        ShieldedProtocol::Ironwood => Ok(chain::ShieldedProtocol::Ironwood),
         _ => Err(QueryError::UnsupportedShieldedProtocol { protocol }),
     }
 }

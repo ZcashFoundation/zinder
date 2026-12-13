@@ -1,6 +1,6 @@
 # Wallet data plane
 
-This page describes what the native `zinder.v1.wallet.WalletQuery` gRPC service returns and the rules a client can rely on: which reads agree with each other, how ranges and pages are bounded, and which errors to handle. It is for developers who build a wallet backend or SDK against `zinder-query`. Clients of the lightwalletd protocol use `zinder-compat-lightwalletd` instead, described in [Lightwalletd compatibility](../reference/lightwalletd-compatibility.md).
+This page describes what the native `zinder.v1.chain.ChainIndex` and `zinder.v1.wallet.WalletIndex` gRPC services return and the rules a client can rely on: which reads agree with each other, how ranges and pages are bounded, and which errors to handle. It is for developers who build a wallet backend or SDK against `zinder-query`. Clients of the lightwalletd protocol use `zinder-compat-lightwalletd` instead, described in [Lightwalletd compatibility](../reference/lightwalletd-compatibility.md).
 
 Zinder serves public chain data. Keys, trial decryption, note and account state, and transaction building stay in the wallet, as [Overview](overview.md) explains. The reasons for this API shape are recorded in [ADR-0014](../adrs/0014-consumer-neutral-wallet-data-plane.md) and [ADR-0015](../adrs/0015-wallet-runtime-composition.md). Capability strings are listed in [Capabilities](../reference/capabilities.md), and error reasons with their retry rules in [Error vocabulary](../reference/error-vocabulary.md).
 
@@ -16,7 +16,7 @@ To make several reads agree, pin them to one epoch:
 2. Copy `chain_view.chain_epoch.visible_tip` from that response.
 3. Send it as `at_visible_tip` on every later read in the same workflow.
 
-A pinned read answers from an epoch with exactly that visible tip height and hash, or fails with `CHAIN_EPOCH_PIN_UNAVAILABLE`. It never answers from a newer chain instead. A block hash commits to every block below it, so the pin names the same chain on every reader: a read that a load balancer sends to another replica, or that reaches a rebuilt store, answers from the same chain or fails. Servers that accept this pin advertise `wallet.read.visible_tip_pin_v1`. A server without it ignores `at_visible_tip` and answers unpinned, so `zinder-client` sends a pinned read, including each retry, only to a server that advertises the capability and otherwise fails with `IndexerError::FailedPrecondition`. A `ChainSnapshot` pins its reads this way.
+A pinned read answers from an epoch with exactly that visible tip height and hash, or fails with `CHAIN_EPOCH_PIN_UNAVAILABLE`. It never answers from a newer chain instead. A block hash commits to every block below it, so the pin names the same chain on every reader: a read that a load balancer sends to another replica, or that reaches a rebuilt store, answers from the same chain or fails. Servers that accept this pin advertise `chain.read.visible_tip_pin_v1`. A server without it ignores `at_visible_tip` and answers unpinned, so `zinder-client` sends a pinned read, including each retry, only to a server that advertises the capability and otherwise fails with `IndexerError::FailedPrecondition`. A `ChainSnapshot` pins its reads this way.
 
 The older `at_epoch_id` pin takes `chain_view.chain_epoch.chain_epoch_id`. That id counts epochs within one canonical store: every store numbers its first epoch 1 and adds one per commit, so another store, or the same store after a rebuild, can give the same id to a different chain. Use `at_epoch_id` only with one reader that shares its stores. A request that sends both pins reads the epoch its id names, if that epoch is current or retained and has the pinned visible tip, and otherwise fails with `CHAIN_EPOCH_PIN_UNAVAILABLE`. A reorg can restore an earlier visible tip in a newer epoch, and a request with only `at_visible_tip` then reads the newest epoch with that tip. On this page, a method's `at_epoch_id` parameter stands for either pin.
 
@@ -125,7 +125,11 @@ A spent-output row stores the spending transaction ID, block height, transaction
 
 ## Methods
 
-The service advertises a method's capability string only when this deployment can answer it. Call `ServerInfo` and check the capability before you rely on a method. A method that is not advertised fails with `FAILED_PRECONDITION` and `ENDPOINT_CAPABILITY_UNAVAILABLE` before it reads anything.
+One `zinder-query` listener serves two services. `ChainIndex` serves canonical chain reads, the mempool, broadcast, and discovery, and runs on every deployment that serves the native protocol. `WalletIndex` serves transparent-address reads from the wallet projection, and runs only where a wallet projection is served. Both share one listener, one `ChainIndex.ServerInfo` capability list, and one set of chain epochs, so a visible-tip pin taken from a `ChainIndex` response pins a `WalletIndex` read to the same chain, and the other way around. A pin that a reader cannot honor fails with `CHAIN_EPOCH_PIN_UNAVAILABLE`, whichever service received it. `zinder-client` reaches both through one `RemoteChainIndex` handle.
+
+The listener advertises a method's capability string only when this deployment can answer it. Call `ServerInfo` and check the capability before you rely on a method. A method that is not advertised fails with `FAILED_PRECONDITION` and `ENDPOINT_CAPABILITY_UNAVAILABLE` before it reads anything.
+
+`ChainIndex` methods:
 
 | Method | Returns | Advertised when |
 | --- | --- | --- |
@@ -141,20 +145,26 @@ The service advertises a method's capability string only when this deployment ca
 | `Transaction` | Mined or mempool status of one transaction | Always; mined bytes need retained full blocks or a `[node]` endpoint |
 | `ChainEvents` | Replayable chain events | Always |
 | `MempoolSnapshot`, `MempoolEvents` | Live mempool contents and changes | Always |
+| `ChainValuePoolsAtTip` | Chain value-pool totals at the node tip | Ingest control serves them |
+| `StandardFee` | Recommended marginal fee and estimator version | A `[node]` endpoint is configured |
+| `BroadcastTransaction` | Typed broadcast outcome | A `[node]` endpoint is configured |
+| `ServerInfo` | Network, contract revision, capabilities of both services, broadcast node | Always, not gated |
+
+`WalletIndex` methods:
+
+| Method | Returns | Advertised when |
+| --- | --- | --- |
 | `TransparentAddressUnspentOutputs`, `TransparentAddressesUnspentOutputs` | Unspent outputs of one or more transparent addresses | Always |
 | `TransparentAddressBalances` | Confirmed balance across transparent addresses | Always |
 | `TransparentAddressTxIdsInRange` | Transaction ids that touch one transparent address | Always |
 | `TransparentOutpointSpendStatus` | Spend status of up to 1,024 outpoints | Always |
-| `ChainValuePoolsAtTip` | Chain value-pool totals at the node tip | Ingest control serves them |
-| `StandardFee` | Recommended marginal fee and estimator version | A `[node]` endpoint is configured |
-| `BroadcastTransaction` | Typed broadcast outcome | A `[node]` endpoint is configured |
-| `ServerInfo` | Network, contract revision, capabilities, broadcast node | Always, not gated |
+| `TransparentAddressChainEvents` | Chain events filtered to blocks that touch 1 to 256 transparent addresses | Always |
 
 "Always" means in the release `zinder-query` binary, which requires ingest control and a wallet-serving store. `Transaction`, `MempoolSnapshot`, and `MempoolEvents` also need ingest control to serve mempool lookups, which a release `zinder-ingest` always does; [Capabilities](../reference/capabilities.md) lists each condition. Hashes in native messages are 64-character hex strings in RPC byte order. Compact transaction ids are 32 bytes in protocol byte order. [Public interfaces](public-interfaces.md#wire-conventions) owns these conventions.
 
 ## Compact blocks
 
-`CompactBlock(height, at_epoch_id)` returns one stored compact block. `CompactBlocksInRange(start_height, end_height, at_epoch_id)` streams every block from the first endpoint through the last: first one header message (`body.header`) with the `ChainView` that answers the whole range, then one `CompactBlock` per height (`body.item`). A server that advertises `wallet.read.wide_compact_block_range_v1` accepts any range inside retained history up to the visible tip, so one call can cover a whole first sync. The server reads about 2 MiB of stored blocks at a time and queues at most 16 blocks beyond that read, so a slow client does not make it hold the whole range. A range outside retained history or an unavailable epoch pin fails before the header. One process serves at most 100 compact-block and nullifier streams at once and refuses more with `RESOURCE_EXHAUSTED` and `COMPACT_BLOCK_STREAM_LIMIT_REACHED`; retry after the `grpc-retry-pushback-ms` delay. A stream keeps its place until it sends its last block or fails. A stream its client cancels or drops keeps its place until the read it has already started ends. A stream that keeps reading has no lifetime limit. At the default limit of four range calls per `connection` key, which includes the source port, 25 connections, even from one host, can hold all 100 places. The lightwalletd listener has its own admission. The public listener also applies per-client range admission to `CompactBlocksInRange`, `CompactNullifiersInRange`, and `FullBlocksInRange` together, and refuses an excess call with `UNAVAILABLE` and `BLOCK_RANGE_ADMISSION_REFUSED`; [Wallet block-range admission](../reference/configuration.md#wallet-block-range-admission) gives the defaults and settings.
+`CompactBlock(height, at_epoch_id)` returns one stored compact block. `CompactBlocksInRange(start_height, end_height, at_epoch_id)` streams every block from the first endpoint through the last: first one header message (`body.header`) with the `ChainView` that answers the whole range, then one `CompactBlock` per height (`body.item`). A server that advertises `chain.read.wide_compact_block_range_v1` accepts any range inside retained history up to the visible tip, so one call can cover a whole first sync. The server reads about 2 MiB of stored blocks at a time and queues at most 16 blocks beyond that read, so a slow client does not make it hold the whole range. A range outside retained history or an unavailable epoch pin fails before the header. One process serves at most 100 compact-block and nullifier streams at once and refuses more with `RESOURCE_EXHAUSTED` and `COMPACT_BLOCK_STREAM_LIMIT_REACHED`; retry after the `grpc-retry-pushback-ms` delay. A stream keeps its place until it sends its last block or fails. A stream its client cancels or drops keeps its place until the read it has already started ends. A stream that keeps reading has no lifetime limit. At the default limit of four range calls per `connection` key, which includes the source port, 25 connections, even from one host, can hold all 100 places. The lightwalletd listener has its own admission. The public listener also applies per-client range admission to `CompactBlocksInRange`, `CompactNullifiersInRange`, and `FullBlocksInRange` together, and refuses an excess call with `UNAVAILABLE` and `BLOCK_RANGE_ADMISSION_REFUSED`; [Wallet block-range admission](../reference/configuration.md#wallet-block-range-admission) gives the defaults and settings.
 
 The header epoch fixes the chain the stream sends, without the stream holding that epoch while it waits for its client. At or below the header's settled tip, ingest never replaces a block, so the server reads those heights from whichever epoch is current. When the stream opens, the server records the hash the header epoch holds at each requested height above the settled tip, at most one per block of the reorg window. A block above the settled tip is sent only when it matches that hash. The server checks a whole read of up to about 2 MiB at once: if a reorg has replaced any block in it, or the current chain no longer reaches the rest of the requested tail, it sends none of that read and ends the stream with `FAILED_PRECONDITION` and `CHAIN_EPOCH_PIN_UNAVAILABLE` after the blocks already sent. Blocks of that read that still match are therefore not sent. [ADR-0003](../adrs/0003-epoch-bound-reads-and-storage-roles.md) decision 8 records this contract.
 
@@ -164,7 +174,7 @@ Use `CompactNullifiersInRange` for spend detection without downloading note comm
 
 | Condition | Status and reason |
 | --- | --- |
-| Nullifier range wider than 1,000 blocks, or a compact-block range that wide on a server without `wallet.read.wide_compact_block_range_v1` | `INVALID_ARGUMENT`, `BLOCK_RANGE_TOO_LARGE` |
+| Nullifier range wider than 1,000 blocks, or a compact-block range that wide on a server without `chain.read.wide_compact_block_range_v1` | `INVALID_ARGUMENT`, `BLOCK_RANGE_TOO_LARGE` |
 | More than four pool entries, an unknown pool, or transparent selected for a nullifier scan | `INVALID_ARGUMENT` |
 | Height above the visible tip or below the retained history | `NOT_FOUND`, `ARTIFACT_UNAVAILABLE` naming the first missing height |
 | Block missing inside retained history | `UNAVAILABLE`, `STORAGE_UNAVAILABLE` (store damage) |
@@ -177,7 +187,7 @@ A compact transaction's `data.fee_zat` holds the fee in zatoshis when Zinder der
 
 A compact transaction's transparent inputs and outputs are script coins only. A version 7 transaction's post-quantum inputs and outputs are absent, and a transaction that moves only post-quantum coins is absent from its compact block. Native and lightwalletd compact blocks share this stored form, so both leave post-quantum coins out until a lightwallet protocol release defines fields for them ([Post-quantum addresses](../reference/lightwalletd-compatibility.md#post-quantum-addresses)). A wallet reads post-quantum coins through [transparent address data](#transparent-address-data).
 
-`zinder-client` validates the range stream. It fails with `IndexerError::MalformedResponse` when the server sends a block before the header, a second header, no header, a header for another network or another pinned epoch, a skipped, repeated, or extra height, a short stream, or a block above the header's visible tip. The client requires contract revision 18 or later and caches the initial validated `ServerInfo` descriptor for capability checks while keeping explicit `server_info()` calls live. For a compact-block range wider than 1,000 blocks, it requires `wallet.read.wide_compact_block_range_v1` and sends the range as one call, failing closed with `IndexerError::FailedPrecondition` if the endpoint does not advertise it. Use `ChainSnapshot::scan_compact_blocks` to select pools or scan descending, and `ChainSnapshot::scan_compact_nullifiers` for spends. The remote SDK checks the endpoint's exact capability before it requests either extension.
+`zinder-client` validates the range stream. It fails with `IndexerError::MalformedResponse` when the server sends a block before the header, a second header, no header, a header for another network or another pinned epoch, a skipped, repeated, or extra height, a short stream, or a block above the header's visible tip. The client requires contract revision 20 or later and caches the initial validated `ServerInfo` descriptor for capability checks while keeping explicit `server_info()` calls live. For a compact-block range wider than 1,000 blocks, it requires `chain.read.wide_compact_block_range_v1` and sends the range as one call, failing closed with `IndexerError::FailedPrecondition` if the endpoint does not advertise it. Use `ChainSnapshot::scan_compact_blocks` to select pools or scan descending, and `ChainSnapshot::scan_compact_nullifiers` for spends. The remote SDK checks the endpoint's exact capability before it requests either extension.
 
 ### Resume a range on one branch
 
@@ -207,7 +217,7 @@ Full blocks exist only when ingest writes raw block segments, which requires `st
 
 `BlockIdBySelector` resolves a height or a block hash against the best chain of the answering epoch. A hash that is unknown or belongs to a displaced block returns `NOT_FOUND` with `BLOCK_NOT_IN_BEST_CHAIN`. So does a height above the visible tip. A hash never resolves to the replacement block at the same height.
 
-`BlockHeaderBySelector` resolves a height or hash against the canonical best chain in the request's epoch. For the header fields and how to get the consensus-serialized header, see [Capabilities](../reference/capabilities.md#wallet-capabilities).
+`BlockHeaderBySelector` resolves a height or hash against the canonical best chain in the request's epoch. For the header fields and how to get the consensus-serialized header, see [Capabilities](../reference/capabilities.md#native-index-capabilities).
 
 ## Tree states and subtree roots
 
@@ -266,12 +276,12 @@ A single rebuild in dense history can exceed the default 2-second wait. Retry a 
 
 `Transaction(transaction_id, at_epoch_id)` returns where a transaction is, as a `TransactionLocation` with one of two arms:
 
-- `mined`: block height, hash, and position; `chain_context` with the consensus branch id, block time, and confirmations computed against the answering epoch's visible tip; and `raw_transaction_bytes`. The server reads retained full blocks or retrieves the exact bytes from the verified cold-byte source and checks them against the indexed digest. A located body the cold-byte source does not return fails the lookup with `TRANSACTION_BODY_UNAVAILABLE`. `wallet.read.transaction_bytes_v2` says every body is available now; see [Capabilities](../reference/capabilities.md#wallet-capabilities).
+- `mined`: block height, hash, and position; `chain_context` with the consensus branch id, block time, and confirmations computed against the answering epoch's visible tip; and `raw_transaction_bytes`. The server reads retained full blocks or retrieves the exact bytes from the verified cold-byte source and checks them against the indexed digest. A located body the cold-byte source does not return fails the lookup with `TRANSACTION_BODY_UNAVAILABLE`. `chain.read.transaction_bytes_v2` says every body is available now; see [Capabilities](../reference/capabilities.md#native-index-capabilities).
 - `in_mempool`: the live `MempoolEntry`, including raw bytes. The [opaque-entry rules](#opaque-mempool-entries) describe when decoded facts are available.
 
 Without an epoch pin, the server reads the canonical chain first. On a miss, it asks the writer's live mempool through ingest control, with a 15-second timeout. With a pin, the lookup locates the transaction in that epoch's canonical chain and skips the mempool. To learn whether a transaction is pending, make an unpinned lookup.
 
-A caller that needs only where a transaction is, such as a wallet asking whether a payment is mined, sets `status_only` on the request. The `mined` arm then carries the block location and `chain_context` without `raw_transaction_bytes`, the server never reads the body, and a located transaction is never answered with `TRANSACTION_BODY_UNAVAILABLE`, even on a store that follows a pruned node. Pinning, the mempool fall-through, and absence work as without it. Servers advertise `wallet.read.transaction_status_v1` from contract revision 19. A server without it ignores the field and reads the body, so `zinder-client`'s `transaction_status` checks the capability first and refuses with `FailedPrecondition` when it is missing. It also rejects a status-only answer that carries `raw_transaction_bytes` with `IndexerError::MalformedResponse`, because such a server ignored the selector or read the body. A request without `status_only` answers exactly as before.
+A caller that needs only where a transaction is, such as a wallet asking whether a payment is mined, sets `status_only` on the request. The `mined` arm then carries the block location and `chain_context` without `raw_transaction_bytes`, the server never reads the body, and a located transaction is never answered with `TRANSACTION_BODY_UNAVAILABLE`, even on a store that follows a pruned node. Pinning, the mempool fall-through, and absence work as without it. Servers advertise `chain.read.transaction_status_v1` from contract revision 19. A server without it ignores the field and reads the body, so `zinder-client`'s `transaction_status` checks the capability first and refuses with `FailedPrecondition` when it is missing. It also rejects a status-only answer that carries `raw_transaction_bytes` with `IndexerError::MalformedResponse`, because such a server ignored the selector or read the body. A request without `status_only` answers exactly as before.
 
 ### Absence
 
@@ -298,7 +308,7 @@ On a store whose history starts after a checkpoint, an unpinned lookup still rep
 
 ## Chain events
 
-`ChainEvents` streams commits and reorgs with resumable cursors, so a wallet learns about new blocks without polling. Start positions, families, the address filter, retention, and errors are in [Chain events](chain-events.md).
+`ChainEvents` streams commits and reorgs with resumable cursors, so a wallet learns about new blocks without polling. `WalletIndex.TransparentAddressChainEvents` streams the same events, skipping commits that touch none of the given transparent addresses. Start positions, families, the address filter, retention, and errors are in [Chain events](chain-events.md).
 
 ## Mempool
 
@@ -460,7 +470,7 @@ A node verdict is a successful response, not a gRPC error:
 | `EXCEEDS_BLOCK_ACTION_LIMIT` | The transaction alone exceeds a ZIP 218 per-block shielded action limit, so no block can include it. Split the payment. |
 | `UNKNOWN` | The node's message matched no known reason. A client that decodes an unrecognized value treats it the same way. |
 
-Without `[node]`, `wallet.broadcast.transaction_v1` is not advertised, and a broadcast fails with `FAILED_PRECONDITION` and `ENDPOINT_CAPABILITY_UNAVAILABLE`.
+Without `[node]`, `chain.broadcast.transaction_v1` is not advertised, and a broadcast fails with `FAILED_PRECONDITION` and `ENDPOINT_CAPABILITY_UNAVAILABLE`.
 
 `ServerInfo.node` describes the first verified endpoint in preference order and is empty until one is verified. It can change while the query runs, so read it from a fresh `ServerInfo`. [Node endpoint failover](chain-ingestion.md#node-endpoint-failover) covers endpoint selection.
 

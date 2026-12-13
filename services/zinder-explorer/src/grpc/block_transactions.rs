@@ -14,11 +14,11 @@ use zinder_materialized_views::MaterializedViewRead;
 use zinder_materialized_views::{BLOCK_SUMMARY_COLUMN_FAMILY, MaterializedViewStore};
 use zinder_proto::capabilities::EXPLORER_BLOCK_TRANSACTIONS_V2;
 use zinder_proto::v1::{
+    chain,
     explorer::{
         BlockDetailRequest, BlockFinalNoteCommitmentRoots as WireFinalRoots, BlockSummary,
         BlockTransaction, BlockTransactionsResponse, TransparentInput, block_detail_request,
     },
-    wallet,
 };
 use zinder_query::CanonicalReader;
 use zinder_store::{BlockHashLookup, chain_epoch_message};
@@ -484,7 +484,7 @@ fn encode_block_transactions(
             .transparent_outputs
             .iter()
             .filter_map(|output| {
-                Some(wallet::TransparentOutput {
+                Some(chain::TransparentOutput {
                     value_zat: output.value_zat,
                     script_pub_key: output.script_pub_key()?.to_vec(),
                 })
@@ -498,7 +498,7 @@ fn encode_block_transactions(
                 let spent = prevouts.get(&input.spent_outpoint);
                 TransparentInput {
                     input_index: input.input_index,
-                    spent_outpoint: Some(wallet::OutPoint {
+                    spent_outpoint: Some(chain::OutPoint {
                         transaction_id: encode_rpc_transaction_id_hex(
                             input.spent_outpoint.transaction_id,
                         ),

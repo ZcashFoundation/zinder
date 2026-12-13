@@ -154,7 +154,7 @@ impl PendingWalletSnapshot {
 }
 
 impl NamedService for PendingWalletSnapshot {
-    const NAME: &'static str = zinder_proto::v1::wallet::wallet_query_server::SERVICE_NAME;
+    const NAME: &'static str = zinder_proto::v1::chain::chain_index_server::SERVICE_NAME;
 }
 
 impl Service<http::Request<Body>> for PendingWalletSnapshot {
@@ -167,7 +167,7 @@ impl Service<http::Request<Body>> for PendingWalletSnapshot {
     }
 
     fn call(&mut self, request: http::Request<Body>) -> Self::Future {
-        if request.uri().path() == "/zinder.v1.wallet.WalletQuery/MempoolSnapshot" {
+        if request.uri().path() == "/zinder.v1.chain.ChainIndex/MempoolSnapshot" {
             self.requested.notify_one();
             Box::pin(std::future::pending())
         } else {

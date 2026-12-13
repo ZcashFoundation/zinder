@@ -11,8 +11,9 @@ client can see. The values themselves live in reference pages:
 ## Stability tiers at 1.0
 
 **Stable** interfaces preserve compatibility across 1.x releases. They include
-`zinder.v1.wallet`, `zinder.v1.ops`, lightwalletd compatibility on RocksDB and
-PostgreSQL, `wallet.*` capabilities, error reasons, the CLI (except `zinder dev`), configuration,
+`zinder.v1.chain`, `zinder.v1.wallet`, `zinder.v1.ops`, lightwalletd
+compatibility on RocksDB and PostgreSQL, `chain.*` and `wallet.*`
+capabilities, error reasons, the CLI (except `zinder dev`), configuration,
 `ZINDER_*` environment variables, and the published crates `zinder-core`,
 `zinder-proto`, and `zinder-client`. PostgreSQL supports the `light-wallet`
 preset at 1.0.
@@ -43,8 +44,8 @@ are optional explorer aggregates. Use `canonical`, `wallet projection`, and
 | `ChainEpochPin` | Names a chain epoch by its visible tip height and hash, so every reader of the network resolves it to the same chain. Native requests send it as `at_visible_tip`. The numeric epoch id names an epoch only within one canonical store. | `zinder-core` |
 | `visible_tip` | The best block in a chain epoch. | `ChainEpoch` |
 | `settled_tip` | The highest block buried at least `reorg_window_blocks` deep. | `ChainEpoch` |
-| `artifact_schema_version` | The durable artifact schema version of the serving binary, the version of the contract for compact blocks and scan data. It equals `schema_version` in `WalletServerInfo`; it is not the store layout version. Every served epoch carries it, including the first-seen epoch of a mempool entry. | `ChainEpoch` |
-| `ChainView` | Response envelope: a `ChainEpoch` plus optional `indexed_tip`, `upstream_tip`, and `materialized_views` status. | `zinder.v1.wallet` |
+| `artifact_schema_version` | The durable artifact schema version of the serving binary, the version of the contract for compact blocks and scan data. It equals `schema_version` in `IndexServerInfo`; it is not the store layout version. Every served epoch carries it, including the first-seen epoch of a mempool entry. | `ChainEpoch` |
+| `ChainView` | Response envelope: a `ChainEpoch` plus optional `indexed_tip`, `upstream_tip`, and `materialized_views` status. | `zinder.v1.chain` |
 | `CanonicalEventFence` | Proof of one writer position: chain epoch, event sequence, visible tip, and sequence digest. A reader compares fences to prove it sees exactly what the writer committed. | `zinder-store` |
 | `CanonicalWriterFence` | The wire form of the writer's fence, returned by `CanonicalControl.WriterStatus`. Writer and readers both encode it with `zinder_proto::wire::canonical_writer_fence_message`. | `zinder.v1.ingest` |
 | `CanonicalActivationSchedule` | The network-upgrade activation table the writer admitted, with its revision and admission tip. | `zinder-store` |
@@ -59,7 +60,7 @@ are optional explorer aggregates. Use `canonical`, `wallet projection`, and
 | `transaction_fee_zat` | The paid fee: what a transaction paid, from its transparent input and output values and its shielded value balances. The only paid-fee derivation; [Fees](explorer-plane.md#fees) describes both fees. | `zinder-core` |
 | `zip317_conventional_fee_zat` | The conventional fee: the ZIP 317 fee a wallet should attach to a transaction of that shape, priced for its network and height. The only conventional-fee derivation. | `zinder-core` |
 
-Native services advertise network contract revision 19. Store admission checks
+Native services advertise network contract revision 20. Store admission checks
 the on-disk persistence schema independently (`CANONICAL_STORE_SCHEMA_VERSION = 4`).
 The canonical replay format (`CanonicalBlockReplayFormatVersion`, currently 3)
 and the facts digest (`CanonicalBlockFactsDigestVersion`, currently 3) have
@@ -80,7 +81,7 @@ stores. Capture state bundles and recovery archives again after rebuilding.
 | `SupervisedRuntime` | The supervision that stops a wallet-serving runtime's gRPC listener and background tasks together, and ends the calls still open at its drain deadline. | `zinder-runtime` |
 | `WalletQueryApi` | The wallet read and broadcast trait that the gRPC adapters call. The deadline-bound transaction lookup distinguishes a canonical lookup expiring from a forwarded body read timing out. | `zinder-query` |
 | `WalletServingQuery` | The `WalletQueryApi` implementation over a replaceable serving pair. The native and lightwalletd-compatible runtimes share it. | `zinder-query` |
-| `TreeState` | A tree-state read bound to one chain epoch. It carries typed per-pool `finalState` frontier bytes, `None` for a pool not active at that height. Native gRPC encodes them as the `z_gettreestate`-shaped JSON payload. The lightwalletd adapter hex-encodes each pool and rejects `GetTreeState` before Sapling activation with `INVALID_ARGUMENT`, matching Go lightwalletd. Native WalletQuery reads still return inactive pools as `None`. | `zinder-query` |
+| `TreeState` | A tree-state read bound to one chain epoch. It carries typed per-pool `finalState` frontier bytes, `None` for a pool not active at that height. Native gRPC encodes them as the `z_gettreestate`-shaped JSON payload. The lightwalletd adapter hex-encodes each pool and rejects `GetTreeState` before Sapling activation with `INVALID_ARGUMENT`, matching Go lightwalletd. Native `ChainIndex` reads still return inactive pools as `None`. | `zinder-query` |
 | `NativeWalletEndpointCapabilities` | The immutable capability set a native query derives once storage and providers are admitted. | `zinder-query` |
 | `MaterializedViewConsumer` | An explorer view builder that applies retained chain events. | `zinder-materialized-views` |
 | `MaterializedViewStore` | The separate store for materialized-view rows, cursors, coverage, and schemas. | `zinder-materialized-views` |
@@ -157,7 +158,7 @@ above, and brevity.
 | `zinder-ingest` | Only canonical writer and owner of the live mempool |
 | `zinder-projector` | Only wallet projection writer |
 | `zinder-materializer` | Only materialized-view writer |
-| `zinder-query` | Native `WalletQuery` gRPC server |
+| `zinder-query` | Native `ChainIndex` and `WalletIndex` gRPC server |
 | `zinder-compat-lightwalletd` | Lightwalletd-compatible `CompactTxStreamer` server |
 | `zinder-explorer` | Optional `ExplorerQuery` server |
 | `zinder-compat-cipherscan` | Optional Cipherscan-compatible REST and WebSocket adapter |
@@ -225,7 +226,7 @@ listener's address source.
   dependency on storage or RocksDB crates.
 - Before discovery, the remote client checks the server's network, its
   `contract_revision` against `MIN_SUPPORTED_CONTRACT_REVISION`, and that it
-  advertises `wallet.read.network_upgrade_activations_v1`.
+  advertises `chain.read.network_upgrade_activations_v1`.
 - Network-upgrade activations live on `ChainIndex` itself, not on a
   snapshot.
 - A snapshot removes the epoch argument from every pinnable canonical read and
@@ -260,7 +261,8 @@ crates use their own types and convert at the service adapter.
 
 | Surface | Rust module | Services | Served by |
 | --- | --- | --- | --- |
-| Native wallet API | `zinder_proto::v1::wallet` | `WalletQuery` | `zinder-query` |
+| Native chain API | `zinder_proto::v1::chain` | `ChainIndex` | `zinder-query` |
+| Native wallet API | `zinder_proto::v1::wallet` | `WalletIndex` | `zinder-query` |
 | Native explorer API | `zinder_proto::v1::explorer` | `ExplorerQuery` | `zinder-explorer` |
 | Private control APIs | `zinder_proto::v1::ingest` | `CanonicalControl`, `ProjectorControl`, `IngestControl` | `zinder-ingest`, `zinder-projector` |
 | Shared operations messages | `zinder_proto::v1::ops` | `ServerInfo`, `ErrorReason`, readiness messages | Embedded in the surfaces above |
@@ -268,8 +270,12 @@ crates use their own types and convert at the service adapter.
 | Darkside test control | `zinder_proto::compat::lightwalletd` | `DarksideStreamer` | Standalone test servers |
 | Zebra indexer client | `zinder_proto::external::zebra_indexer_rpc` | `Indexer` (client only) | Called by `zinder-source` |
 
-- `WalletQuery` is the native contract for wallets and applications.
-  [Wallet data plane](wallet-data-plane.md) describes it.
+- `ChainIndex` and `WalletIndex` are the native contract for wallets and
+  applications. `ChainIndex` serves canonical chain reads, the mempool,
+  broadcast, and discovery on every storage engine. `WalletIndex` serves
+  transparent-address reads from the wallet projection. One listener serves
+  both, with one `ChainIndex.ServerInfo` and shared visible-tip pins.
+  [Wallet data plane](wallet-data-plane.md) describes them.
 - `ExplorerQuery` serves explorer, dashboard, and analytics shapes.
   [Explorer plane](explorer-plane.md) describes it.
 - The control APIs are private and must never be exposed to clients.

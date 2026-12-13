@@ -4,13 +4,13 @@ This page explains what `zinder-compat-cipherscan` does, where its responsibilit
 
 ## What it is
 
-Cipherscan is a Zcash block explorer with its own REST and WebSocket API. `zinder-compat-cipherscan` keeps Cipherscan's routes and JSON shapes and answers them from Zinder's native `ExplorerQuery` and `WalletQuery` services. Cipherscan can switch its API base URL to the adapter without frontend changes.
+Cipherscan is a Zcash block explorer with its own REST and WebSocket API. `zinder-compat-cipherscan` keeps Cipherscan's routes and JSON shapes and answers them from Zinder's native `ExplorerQuery` and `ChainIndex` services. Cipherscan can switch its API base URL to the adapter without frontend changes.
 
 ```text
 Cipherscan UI
     -> zinder-compat-cipherscan     REST and WebSocket routes, Cipherscan JSON
         -> ExplorerQuery            zinder-explorer
-        -> WalletQuery              zinder-query
+        -> ChainIndex               zinder-query
         -> market-price provider    CoinGecko by default
 ```
 
@@ -61,13 +61,13 @@ Status is what each route family does against the current Explorer runtime when 
 | --- | --- | --- |
 | `/api/info`, `/api/blockchain-info`, `/api/network/health` | Works | `VisibleTipBlock`, `ServerInfo`, readiness |
 | `/api/blocks`, `/api/blocks/list`, `/api/network/blocks/recent`, `/api/block/:heightOrHash` | Works (`BlockDetail` / `BlockTransactions` / `DisplacedBlockDetail` for orphaned hashes) | `BlockProductionSeries`, `BlockTransactions`, `DisplacedBlockDetail` |
-| `/api/tx/:txid`, `/api/tx/:txid/raw`, `/api/tx/raw/batch` (POST), `/api/tx/:txid/verbose` | Works for retained bytes and for [pending transactions](#pending-transactions). Verbose decoding is degraded. Output `spent` is `null` while the spend view does not cover the response epoch. See [Transaction fees](#transaction-fees) for `fee` and `feeSource` | `TransactionDetail`, `WalletQuery.Transaction` |
-| `/api/tx/broadcast` (POST) | Works | `WalletQuery.BroadcastTransaction` |
+| `/api/tx/:txid`, `/api/tx/:txid/raw`, `/api/tx/raw/batch` (POST), `/api/tx/:txid/verbose` | Works for retained bytes and for [pending transactions](#pending-transactions). Verbose decoding is degraded. Output `spent` is `null` while the spend view does not cover the response epoch. See [Transaction fees](#transaction-fees) for `fee` and `feeSource` | `TransactionDetail`, `ChainIndex.Transaction` |
+| `/api/tx/broadcast` (POST) | Works | `ChainIndex.BroadcastTransaction` |
 | `/api/transactions/list`, `/api/tx/shielded` | Works once transaction history covers the canonical tip (`explorer.transaction.history_v2`) | `TransactionHistory` |
-| `/api/scan/orchard` (POST) | Works under the same condition. Answers 503 with code `candidate_scan_unavailable` when transaction-history coverage does not include the requested range, such as a range above the indexed tip, when the range exceeds the bounded scan, or when a candidate lacks retained raw bytes | `TransactionHistory`, `WalletQuery.Transaction` |
+| `/api/scan/orchard` (POST) | Works under the same condition. Answers 503 with code `candidate_scan_unavailable` when transaction-history coverage does not include the requested range, such as a range above the indexed tip, when the range exceeds the bounded scan, or when a candidate lacks retained raw bytes | `TransactionHistory`, `ChainIndex.Transaction` |
 | `/api/search/anchor/:root` | Works, including retained displaced matches | `CommitmentRootSearch` |
-| `/api/mempool`, `/api/mempool/tx/:txid` | Works. See [Pending transactions](#pending-transactions) | `MempoolSnapshot`, `TransactionDetail`, `WalletQuery.Transaction` |
-| Root WebSocket | Works (`mempool_tx`, `mempool_removed`, `new_block`, and `privacy_stats` frames). See [Realtime WebSocket](#realtime-websocket) | `WalletQuery.ChainEvents`, `WalletQuery.MempoolEvents`, `BlockProductionSeries` |
+| `/api/mempool`, `/api/mempool/tx/:txid` | Works. See [Pending transactions](#pending-transactions) | `MempoolSnapshot`, `TransactionDetail`, `ChainIndex.Transaction` |
+| Root WebSocket | Works (`mempool_tx`, `mempool_removed`, `new_block`, and `privacy_stats` frames). See [Realtime WebSocket](#realtime-websocket) | `ChainIndex.ChainEvents`, `ChainIndex.MempoolEvents`, `BlockProductionSeries` |
 | `/api/address/:address`, `/api/rich-list` | Works | `TransparentAddressActivity`, `TransparentAddressRanking` |
 | `/api/labels`, `/api/label/:address` | Unavailable: needs a label sidecar | None |
 | `/api/supply`, `/api/supply/transparent-breakdown` | Works when the wallet query serves chain value pools; otherwise 502 `upstream_error` | `ValuePoolSummary`, `TransparentAddressRanking` |
@@ -80,7 +80,7 @@ Status is what each route family does against the current Explorer runtime when 
 | `/api/mining/rewards`, `/api/network/mining-metrics` | Works | `BlockProductionSeries` |
 | `/api/mining/pool-distribution` | Works once block production time view has coverage | `BlockProductionInTimeRange` |
 | `/api/mining/pool-ranking`, `/api/mining/hashrate-share`, `/api/mining/miner-behavior`, `/api/mining/zodl-leaderboard` | Degraded: needs a sidecar | None |
-| `/api/network/protocol-stats`, `/api/stats/shielded-count`, `/api/stats/shielded-daily`, `/api/analytics/usage-clock`, `/api/analytics/anonymity-set`, `/api/analytics/shielding-distribution` | Works once the underlying views have coverage | `TransactionComponentSummary`, `BlockActivityDistribution`, `WalletQuery.NetworkUpgradeActivations`, value-pool methods |
+| `/api/network/protocol-stats`, `/api/stats/shielded-count`, `/api/stats/shielded-daily`, `/api/analytics/usage-clock`, `/api/analytics/anonymity-set`, `/api/analytics/shielding-distribution` | Works once the underlying views have coverage | `TransactionComponentSummary`, `BlockActivityDistribution`, `ChainIndex.NetworkUpgradeActivations`, value-pool methods |
 | `/api/blend-check`, `/api/blend-check/split`, `/api/privacy/common-amounts`, `/api/tx/:txid/linkability` | Works once coverage is complete. Results are heuristics, not identity or safety claims | Value-pool flow summaries, `TransactionDetail` |
 | `/api/privacy-stats` | Works when the wallet query serves chain value pools and the underlying views have coverage; without chain value pools, 502 `upstream_error` | `ValuePoolSummary`, `ValuePoolBalanceHistory`, `TransactionComponentSummary` |
 | Other `/api/privacy/*` routes: risks, linkage edges, batch risks, clusters, graph, patterns, and `/api/privacy/recommended-swap-amounts` | Degraded: needs a sidecar | None |
@@ -91,8 +91,8 @@ Status is what each route family does against the current Explorer runtime when 
 | `/api/name/:name/events` | Degraded: empty history | None |
 | `/api/uncles/stats`, `/api/uncles/forks` | Degraded: observed reorgs without explicit external uncle counts | `ChainReorgHistory` |
 | `/api/uncles`, `/api/uncle/:hash` | Works | `DisplacedBlockHistory`, `DisplacedBlockDetail` |
-| `/api/crosslink/block-hash/:height` | Works. Answers 404 when the height has no canonical block | `WalletQuery.BlockIdBySelector` |
-| `/api/crosslink/fork-monitor`, `/api/crosslink/fork-monitor/check` (POST) | Degraded: canonical hashes only, with no external comparison | `WalletQuery.BlockIdBySelector` |
+| `/api/crosslink/block-hash/:height` | Works. Answers 404 when the height has no canonical block | `ChainIndex.BlockIdBySelector` |
+| `/api/crosslink/fork-monitor`, `/api/crosslink/fork-monitor/check` (POST) | Degraded: canonical hashes only, with no external comparison | `ChainIndex.BlockIdBySelector` |
 | `/api/crosslink/divergence-history`, `/api/crosslink/bootstrap-info`, `/api/uncles/nodes`, `/api/network/peers`, `/api/network/nodes*`, `/api/network/node-history` | Degraded: needs crawler, fork-monitor, or Crosslink data | None |
 | `/api/uncle/report` (POST), `/api/crosslink/fork-monitor/report` (POST), `/api/crosslink/fork-monitor/report/:node` (DELETE), `/api/crosslink`, other `/api/crosslink/*`, `/api/finalizers*`, `/api/finalizer/:pubkey*` | Unavailable: needs a registry, fork-monitor, or Crosslink consensus sidecar | None |
 | `/api/migration/overview` | Works when the wallet query serves chain value pools; otherwise 502 `upstream_error` | `ValuePoolSummary`, `TransactionHistory` |
@@ -173,7 +173,7 @@ It takes them from the `zebra-chain` release Zinder is built with. Mainnet and T
 - the node runs Regtest or a test network with its own activation heights, funding streams, or lockbox disbursements; or
 - the node release, such as a Zakura release, applies consensus or fee rules that this `zebra-chain` release does not.
 
-Routes that cover a duration never assume a fixed block time. `/api/analytics/usage-clock` converts its period to a height window with the target spacing of the upgrade active at each height. It reads the activation heights from the table the writer admitted, through `WalletQuery.NetworkUpgradeActivations`, and takes only each upgrade's target spacing from the pinned `zebra-chain` cohort, as [ADR-0008 decision 1](../adrs/0008-consensus-parameters-from-the-node.md#decision) assigns. A period that crosses NU7 therefore counts 75-second blocks before the node's NU7 height and 25-second blocks after it, NU8 included, on every network, Regtest included. An active upgrade the cohort has no spacing for fails the request instead of guessing. The window holds at most 20,000 blocks, the Explorer's `BlockActivityDistribution` limit. When that cap cuts the period short, the response sets `periodCapped`, reports the covered block time in `coveredSeconds` and `dateRange`, and names the cap in `unavailable`. The 8,064-block limit on `/api/scan/orchard` is a cost bound on the scanned height range, not a duration: `startHeight` and `endHeight` are both inclusive, so the widest accepted range holds exactly 8,064 blocks.
+Routes that cover a duration never assume a fixed block time. `/api/analytics/usage-clock` converts its period to a height window with the target spacing of the upgrade active at each height. It reads the activation heights from the table the writer admitted, through `ChainIndex.NetworkUpgradeActivations`, and takes only each upgrade's target spacing from the pinned `zebra-chain` cohort, as [ADR-0008 decision 1](../adrs/0008-consensus-parameters-from-the-node.md#decision) assigns. A period that crosses NU7 therefore counts 75-second blocks before the node's NU7 height and 25-second blocks after it, NU8 included, on every network, Regtest included. An active upgrade the cohort has no spacing for fails the request instead of guessing. The window holds at most 20,000 blocks, the Explorer's `BlockActivityDistribution` limit. When that cap cuts the period short, the response sets `periodCapped`, reports the covered block time in `coveredSeconds` and `dateRange`, and names the cap in `unavailable`. The 8,064-block limit on `/api/scan/orchard` is a cost bound on the scanned height range, not a duration: `startHeight` and `endHeight` are both inclusive, so the widest accepted range holds exactly 8,064 blocks.
 
 ### Chain supply from value pools
 

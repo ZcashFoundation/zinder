@@ -20,8 +20,8 @@ use zinder_source::{DEFAULT_NODE_HEALTH_POLL_INTERVAL_MS, ZebraJsonRpcSource};
 
 use self::listener::{QueryListener, serve_listener};
 use crate::{
-    AdmittedIngestControl, ForwardedReadConfigSection, ForwardedReadLimit, OrderedBroadcaster,
-    WalletEndpointMetadata, WalletQueryApi, WalletQueryGrpcAdapter, WalletServingPairConfig,
+    AdmittedIngestControl, ForwardedReadConfigSection, ForwardedReadLimit, NativeIndexGrpcAdapter,
+    OrderedBroadcaster, WalletEndpointMetadata, WalletQueryApi, WalletServingPairConfig,
     WalletServingPairPublisher, WalletServingQuery, WalletServingReadiness,
     spawn_wallet_ingest_control_readiness_probe,
 };
@@ -31,10 +31,10 @@ pub use config::{
     load_query_config_with_env, query_config_toml, resolve_query_config_from_raw,
 };
 
-/// Command-line interface for the native `WalletQuery` gRPC server.
+/// Command-line interface for the native `ChainIndex` and `WalletIndex` gRPC server.
 #[derive(Debug, Parser)]
 #[command(name = "zinder-query")]
-#[command(about = "Zinder native WalletQuery gRPC server")]
+#[command(about = "Zinder native ChainIndex and WalletIndex gRPC server")]
 #[command(version)]
 pub struct Cli {
     /// TOML configuration file loaded before environment variables and CLI overrides.
@@ -70,7 +70,7 @@ pub struct Cli {
     /// File containing the shared-secret bearer token used by `IngestControl`.
     #[arg(long = "ingest-control-token-path")]
     pub ingest_control_token_path: Option<PathBuf>,
-    /// Native `WalletQuery` gRPC listen address.
+    /// Native `ChainIndex` and `WalletIndex` gRPC listen address.
     #[arg(long = "listen-addr")]
     pub listen_addr: Option<SocketAddr>,
     /// Exact canonical replacement-depth identity expected from the writer.
@@ -165,7 +165,7 @@ where
     run_role_process::<QueryRole, _, _>(binary_name, args).await
 }
 
-/// Supervises the native `WalletQuery` server inside a parent runtime such as `zinder serve`.
+/// Supervises the native `ChainIndex` and `WalletIndex` server inside a parent runtime such as `zinder serve`.
 ///
 /// The caller provides a bound gRPC listener and owns the operational HTTP
 /// endpoint, metrics recorder, CPU checks, and terminating-signal handling. `readiness` receives readiness updates and
@@ -340,7 +340,7 @@ async fn serve_query(
             ),
         cancel.clone(),
     );
-    let grpc_adapter = WalletQueryGrpcAdapter::new(query, endpoint_metadata)
+    let grpc_adapter = NativeIndexGrpcAdapter::new(query, endpoint_metadata)
         .with_traffic_readiness(readiness.clone())
         .with_shutdown(cancel.clone())
         .with_response_compression(query_config.response_compression);
@@ -355,9 +355,10 @@ async fn serve_query(
         cancel.clone(),
     );
     let publisher_handle = pair_publisher.spawn(cancel, runtime.serving_drained());
+    let servers = grpc_adapter.into_servers();
     let server = serve_listener(
         &runtime,
-        grpc_adapter.into_server(),
+        (servers.chain, Some(servers.wallet)),
         listener,
         &QueryListener::new(&query_config),
         &readiness,
@@ -374,7 +375,7 @@ async fn serve_query(
         network = encode_zinder_native_chain_name(query_config.network),
         listen_addr = %query_config.listen_addr,
         visible_height,
-        "native WalletQuery gRPC server started"
+        "native ChainIndex and WalletIndex gRPC server started"
     );
     start_api_phase.complete();
     StartupPhase::Ready.start().complete();

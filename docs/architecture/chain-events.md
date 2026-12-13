@@ -1,7 +1,8 @@
 # Chain events
 
-This page describes the chain event stream that `WalletQuery.ChainEvents`
-serves: what each event says, how a client starts and resumes a stream, what
+This page describes the chain event stream that `ChainIndex.ChainEvents`
+serves, and its address-filtered form, `WalletIndex.TransparentAddressChainEvents`:
+what each event says, how a client starts and resumes a stream, what
 happens on a reorg, how long events are kept, and which errors a client must
 handle. It is for developers who build a wallet, indexer, or service that
 reacts to chain changes.
@@ -11,7 +12,8 @@ event in the same atomic write as the blocks. The event names the block range
 that was committed and, after a reorg, the range that was replaced. A client
 reads events in order and keeps an opaque cursor. After a disconnect, it sends
 the cursor back to recover changes since that position. A client fetches block
-data through the other `WalletQuery` methods. See [Wallet data plane](wallet-data-plane.md).
+data through the other `ChainIndex` and `WalletIndex` methods. See
+[Wallet data plane](wallet-data-plane.md).
 
 ## Event contents
 
@@ -121,10 +123,10 @@ recovery against the tip it then serves.
 
 Durable synthesized-reorg recovery across pruning was added in
 `contract_revision` 10, and the current `zinder-client` Rust SDK requires
-`contract_revision` 18 or later (`MIN_SUPPORTED_CONTRACT_REVISION = 18`). Before
-opening `ChainEvents`, `zinder-client` validates `ServerInfo` on the serving
-channel and rejects servers below revision 18 with `FailedPrecondition` before
-subscribing. If the revision lookup times out
+`contract_revision` 20 or later (`MIN_SUPPORTED_CONTRACT_REVISION = 20`). Before
+opening a chain event stream, `zinder-client` validates `ServerInfo` on the
+serving channel and rejects servers below revision 20 with `FailedPrecondition`
+before subscribing. If the revision lookup times out
 or `ServerInfo` is unavailable, the SDK returns `ServiceUnavailable`.
 Reconnect with your last saved cursor.
 
@@ -133,20 +135,23 @@ because a settled stream never carries a reorg.
 
 ## Filter by transparent address
 
-`ChainEventsRequest.address_filter` takes up to 256 transparent addresses for
-the request's network, each a P2PKH or P2SH address or a post-quantum lookup
-string. It is a hint to skip quiet blocks, not a per-address
-feed:
+`WalletIndex.TransparentAddressChainEvents` takes the same start position and
+family as `ChainEvents`, plus between 1 and 256 transparent-address
+selectors for the request's network, each a lock hash or address text as in
+the other `WalletIndex` methods. It reads the wallet projection's address index, so only deployments
+that serve `WalletIndex` offer it, and they advertise
+`wallet.events.transparent_address_chain_v1`. The filter is a hint to skip
+quiet blocks, not a per-address feed:
 
-- With an empty filter, the stream delivers every event.
-- With addresses, the stream delivers a `ChainCommitted` only when at least one
-  address has a transaction in the committed range.
+- The stream delivers a `ChainCommitted` only when at least one address has a
+  transaction in the committed range.
 - A `ChainReorged` always passes, because a client must invalidate cached data
   after any reorg.
 
 While your subscription is open, the server scans past every examined event,
 including a full page of quiet blocks. Delivered events keep their original
-cursors, so you can reconnect with a different filter. After a hint, read the
+cursors, so you can reconnect with a different filter, or resume the same
+position on unfiltered `ChainEvents`. After a hint, read the
 address again through the transparent address methods. Compact blocks leave out
 post-quantum inputs and outputs, so a wallet that rebuilds address state from
 them misses post-quantum coins.
@@ -173,12 +178,12 @@ slow client only falls behind, and its cursor can expire.
 | `INVALID_ARGUMENT`, `CHAIN_EVENT_CURSOR_INVALID` | The cursor fails authentication, belongs to another network, store, or family, or names a sequence outside the event history | Do not retry with this cursor. Restart from a known position. |
 | `FAILED_PRECONDITION`, `CHAIN_EVENT_CURSOR_EXPIRED` | The cursor is older than retention, or its chain cannot be matched to the current chain | Rebuild state, then start with `earliest_retained` or `live_tail`. The error detail names the oldest retained sequence. |
 | `FAILED_PRECONDITION`, `REORG_WINDOW_EXCEEDED` | Ingest found a reorg deeper than its window and stopped following | The server ends every open stream with this status. Reconnect after an operator resolves it. |
-| `INVALID_ARGUMENT`, `INVALID_ADDRESS` | An address filter entry is invalid, or the filter exceeds 256 addresses | Fix the request. |
+| `INVALID_ARGUMENT`, `INVALID_ADDRESS` | A `TransparentAddressChainEvents` address is invalid, or the request has no addresses or more than 256 | Fix the request. |
 
 The full list of reasons and retry rules is in
 [Error vocabulary](../reference/error-vocabulary.md). The cursor format is
 described in [ADR-0002](../adrs/0002-serialization-and-byte-order.md), and the
 design of the stream in [ADR-0013](../adrs/0013-chain-event-streams.md).
-Mempool changes have their own stream, `WalletQuery.MempoolEvents`, with the
+Mempool changes have their own stream, `ChainIndex.MempoolEvents`, with the
 same start positions. See
 [ADR-0012](../adrs/0012-mempool-topology-and-retention.md).

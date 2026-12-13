@@ -54,7 +54,7 @@ pub struct QueryConfig {
     pub ingest_control_bearer_token_path: Option<PathBuf>,
     /// Resolved bearer token presented to `IngestControl`.
     pub ingest_control_bearer_token: Option<BearerToken>,
-    /// Native `WalletQuery` gRPC listen address.
+    /// Native `ChainIndex` and `WalletIndex` gRPC listen address.
     pub listen_addr: SocketAddr,
     /// Validated TLS identity for the public gRPC listener.
     pub tls: Option<PublicGrpcTls>,
@@ -153,7 +153,7 @@ pub enum QueryConfigError {
     IngestControlAdmission(#[from] crate::IngestControlAdmissionError),
     /// Native query execution failed.
     #[error(transparent)]
-    WalletQuery(#[from] crate::QueryError),
+    Query(#[from] crate::QueryError),
     /// Upstream node source construction failed.
     #[error("node source initialization failed: {0}")]
     Source(Box<zinder_source::SourceError>),

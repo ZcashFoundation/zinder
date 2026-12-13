@@ -6,14 +6,14 @@
 use std::collections::BTreeSet;
 
 use zinder_proto::capabilities::{
-    AdvertisePolicy, CAPABILITIES, CapabilitySurface, EXPLORER_MEMPOOL_EVENT_COUNTS_V1,
+    AdvertisePolicy, CAPABILITIES, CHAIN_READ_FULL_BLOCK_AT_V1, CHAIN_READ_FULL_BLOCK_RANGE_V1,
+    CHAIN_READ_TRANSACTION_BY_ID_V3, CHAIN_READ_TRANSACTION_BYTES_V1,
+    CHAIN_READ_TRANSACTION_BYTES_V2, CapabilitySurface, EXPLORER_MEMPOOL_EVENT_COUNTS_V1,
     EXPLORER_PAID_FEE_DISTRIBUTION_V1, EXPLORER_VALUE_POOL_BALANCE_HISTORY_V1,
-    EXPLORER_VALUE_POOL_SUMMARY_V1, ExplorerReadiness, WALLET_READ_FULL_BLOCK_AT_V1,
-    WALLET_READ_FULL_BLOCK_RANGE_V1, WALLET_READ_TRANSACTION_BY_ID_V3,
-    WALLET_READ_TRANSACTION_BYTES_V1, WALLET_READ_TRANSACTION_BYTES_V2, capabilities_for_surface,
+    EXPLORER_VALUE_POOL_SUMMARY_V1, ExplorerReadiness, capabilities_for_surface,
 };
 
-use zinder_proto::v1::wallet::WalletServerInfo;
+use zinder_proto::v1::chain::IndexServerInfo;
 
 fn explorer_policy(capability: &str) -> Option<AdvertisePolicy> {
     capabilities_for_surface(CapabilitySurface::Explorer)
@@ -21,53 +21,79 @@ fn explorer_policy(capability: &str) -> Option<AdvertisePolicy> {
         .map(|spec| spec.policy)
 }
 
-fn wallet_policy(capability: &str) -> Option<AdvertisePolicy> {
-    capabilities_for_surface(CapabilitySurface::Wallet)
+fn chain_policy(capability: &str) -> Option<AdvertisePolicy> {
+    capabilities_for_surface(CapabilitySurface::Chain)
         .find(|spec| spec.string == capability)
         .map(|spec| spec.policy)
 }
 
 #[test]
-fn wallet_registry_preserves_table_order_and_unique_identifiers() {
-    let wallet_capabilities: Vec<&str> = capabilities_for_surface(CapabilitySurface::Wallet)
-        .map(|spec| spec.string)
-        .collect();
-    let registry_wallet_capabilities: Vec<&str> = CAPABILITIES
-        .iter()
-        .filter(|spec| spec.surface == CapabilitySurface::Wallet)
-        .map(|spec| spec.string)
-        .collect();
-    let unique_wallet_capabilities: BTreeSet<&str> = wallet_capabilities.iter().copied().collect();
+fn native_index_registries_preserve_table_order_and_unique_identifiers() {
+    for surface in [CapabilitySurface::Chain, CapabilitySurface::Wallet] {
+        let capabilities: Vec<&str> = capabilities_for_surface(surface)
+            .map(|spec| spec.string)
+            .collect();
+        let registry_capabilities: Vec<&str> = CAPABILITIES
+            .iter()
+            .filter(|spec| spec.surface == surface)
+            .map(|spec| spec.string)
+            .collect();
+        let unique_capabilities: BTreeSet<&str> = capabilities.iter().copied().collect();
 
-    assert_ne!(wallet_capabilities, [] as [&str; 0]);
-    assert_eq!(wallet_capabilities, registry_wallet_capabilities);
-    assert_eq!(
-        wallet_capabilities.len(),
-        unique_wallet_capabilities.len(),
-        "wallet capability identifiers must be unique"
-    );
+        assert_ne!(capabilities, [] as [&str; 0]);
+        assert_eq!(capabilities, registry_capabilities);
+        assert_eq!(
+            capabilities.len(),
+            unique_capabilities.len(),
+            "{surface:?} capability identifiers must be unique"
+        );
+    }
 }
 
 #[test]
-fn wallet_registry_records_requirements_without_resolving_runtime_support() {
+fn native_index_surfaces_follow_their_namespace_and_service() {
+    for spec in CAPABILITIES {
+        let (prefix, service) = match spec.surface {
+            CapabilitySurface::Chain => ("chain.", "zinder.v1.chain.ChainIndex."),
+            CapabilitySurface::Wallet => ("wallet.", "zinder.v1.wallet.WalletIndex."),
+            CapabilitySurface::Explorer | CapabilitySurface::Ingest | _ => continue,
+        };
+        assert!(
+            spec.string.starts_with(prefix),
+            "{} is on the {:?} surface",
+            spec.string,
+            spec.surface
+        );
+        if let Some(method) = spec.method {
+            assert!(
+                method.starts_with(service),
+                "{} gates {method}",
+                spec.string
+            );
+        }
+    }
+}
+
+#[test]
+fn chain_registry_records_requirements_without_resolving_runtime_support() {
     assert_eq!(
-        wallet_policy(WALLET_READ_FULL_BLOCK_AT_V1),
+        chain_policy(CHAIN_READ_FULL_BLOCK_AT_V1),
         Some(AdvertisePolicy::RequiresBlockBlobs)
     );
     assert_eq!(
-        wallet_policy(WALLET_READ_FULL_BLOCK_RANGE_V1),
+        chain_policy(CHAIN_READ_FULL_BLOCK_RANGE_V1),
         Some(AdvertisePolicy::RequiresBlockBlobs)
     );
     assert_eq!(
-        wallet_policy(WALLET_READ_TRANSACTION_BYTES_V1),
+        chain_policy(CHAIN_READ_TRANSACTION_BYTES_V1),
         Some(AdvertisePolicy::RequiresTransactionBlobs)
     );
     assert_eq!(
-        wallet_policy(WALLET_READ_TRANSACTION_BYTES_V2),
+        chain_policy(CHAIN_READ_TRANSACTION_BYTES_V2),
         Some(AdvertisePolicy::RequiresTransactionBodies)
     );
     assert_eq!(
-        wallet_policy(WALLET_READ_TRANSACTION_BY_ID_V3),
+        chain_policy(CHAIN_READ_TRANSACTION_BY_ID_V3),
         Some(AdvertisePolicy::AlwaysOn)
     );
 }
@@ -75,7 +101,7 @@ fn wallet_registry_records_requirements_without_resolving_runtime_support() {
 #[test]
 fn wallet_only_policies_do_not_satisfy_other_surfaces() {
     let readiness = ExplorerReadiness {
-        wallet_query_online: true,
+        chain_index_online: true,
         canonical_store_online: true,
         materialized_view_store_online: true,
         prevout_resolution_online: true,
@@ -90,9 +116,9 @@ fn wallet_only_policies_do_not_satisfy_other_surfaces() {
 }
 
 #[test]
-fn transaction_history_policies_require_typed_projection_readiness_and_wallet_query() {
+fn transaction_history_policies_require_typed_projection_readiness_and_chain_index() {
     let available = ExplorerReadiness {
-        wallet_query_online: true,
+        chain_index_online: true,
         transaction_history_available: true,
         ..ExplorerReadiness::default()
     };
@@ -105,7 +131,7 @@ fn transaction_history_policies_require_typed_projection_readiness_and_wallet_qu
     };
     assert!(AdvertisePolicy::RequiresCompleteTransactionHistory.explorer_satisfied(complete));
     let disconnected = ExplorerReadiness {
-        wallet_query_online: false,
+        chain_index_online: false,
         ..complete
     };
     assert!(!AdvertisePolicy::RequiresTransactionHistory.explorer_satisfied(disconnected));
@@ -115,11 +141,11 @@ fn transaction_history_policies_require_typed_projection_readiness_and_wallet_qu
 #[test]
 fn explorer_value_pool_and_mempool_count_policies_require_runtime_support() {
     let readiness = ExplorerReadiness {
-        wallet_query_online: true,
+        chain_index_online: true,
         materialized_view_store_online: true,
         ..ExplorerReadiness::default()
     };
-    let wallet = WalletServerInfo {
+    let chain_index = IndexServerInfo {
         common: Some(zinder_proto::v1::ops::ServerInfo {
             capabilities: vec![
                 zinder_proto::capabilities::Capability::ChainValuePools
@@ -136,9 +162,14 @@ fn explorer_value_pool_and_mempool_count_policies_require_runtime_support() {
         Some(summary)
     );
     assert!(!summary.explorer_satisfied(readiness));
-    assert!(!summary.explorer_satisfied_with_wallet(readiness, Some(&WalletServerInfo::default())));
-    assert!(summary.explorer_satisfied_with_wallet(readiness, Some(&wallet)));
-    assert!(!summary.explorer_satisfied_with_wallet(ExplorerReadiness::default(), Some(&wallet)));
+    assert!(
+        !summary.explorer_satisfied_with_chain_index(readiness, Some(&IndexServerInfo::default()))
+    );
+    assert!(summary.explorer_satisfied_with_chain_index(readiness, Some(&chain_index)));
+    assert!(
+        !summary
+            .explorer_satisfied_with_chain_index(ExplorerReadiness::default(), Some(&chain_index))
+    );
     for capability in [
         EXPLORER_PAID_FEE_DISTRIBUTION_V1,
         EXPLORER_MEMPOOL_EVENT_COUNTS_V1,
@@ -146,7 +177,10 @@ fn explorer_value_pool_and_mempool_count_policies_require_runtime_support() {
     ] {
         assert_eq!(explorer_policy(capability), Some(AdvertisePolicy::Unserved));
     }
-    assert!(!AdvertisePolicy::Unserved.explorer_satisfied_with_wallet(readiness, Some(&wallet)));
+    assert!(
+        !AdvertisePolicy::Unserved
+            .explorer_satisfied_with_chain_index(readiness, Some(&chain_index))
+    );
 }
 
 /// Retired capabilities.

@@ -131,7 +131,7 @@ impl RpcMetricNames {
 /// Call once per service at startup, after
 /// [`crate::install_metrics_recorder`] returns and before the gRPC server
 /// records its first request. `service_label` is the human-readable name of
-/// the RPC surface (`"ExplorerQuery"`, `"WalletQuery"`) used in the metric
+/// the RPC surface (`"ExplorerQuery"`, `"ChainIndex and WalletIndex"`) used in the metric
 /// description text.
 pub fn describe_rpc_metrics(metric_names: RpcMetricNames, service_label: &str) {
     metrics::describe_histogram!(

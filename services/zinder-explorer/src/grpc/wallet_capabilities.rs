@@ -4,7 +4,7 @@ use std::{sync::Arc, time::Duration};
 
 use tokio::{sync::Mutex, time::Instant};
 use tonic::Status;
-use zinder_proto::v1::wallet::WalletServerInfo;
+use zinder_proto::v1::chain::IndexServerInfo;
 
 /// The longest a `ServerInfo` waits for the wallet capability probe, and for
 /// its view admission.
@@ -18,12 +18,12 @@ pub(super) struct WalletCapabilityDiscovery {
 }
 
 struct WalletCapabilityProbe {
-    descriptor: Option<Arc<WalletServerInfo>>,
+    descriptor: Option<Arc<IndexServerInfo>>,
     refresh_at: Instant,
 }
 
 impl WalletCapabilityDiscovery {
-    pub(super) fn cached(&self) -> Option<Arc<WalletServerInfo>> {
+    pub(super) fn cached(&self) -> Option<Arc<IndexServerInfo>> {
         self.last_probe
             .try_lock()
             .ok()?
@@ -34,8 +34,8 @@ impl WalletCapabilityDiscovery {
 
     pub(super) async fn current(
         &self,
-        probe: impl Future<Output = Result<Option<WalletServerInfo>, Status>>,
-    ) -> Option<Arc<WalletServerInfo>> {
+        probe: impl Future<Output = Result<Option<IndexServerInfo>, Status>>,
+    ) -> Option<Arc<IndexServerInfo>> {
         // Share one dial and RPC when concurrent discovery requests arrive.
         let mut last = self.last_probe.lock().await;
         if let Some(cached) = &*last
@@ -80,7 +80,7 @@ mod tests {
             () = std::future::ready(()) => false,
         };
         assert!(!completed);
-        let successful_probe = || std::future::ready(Ok(Some(WalletServerInfo::default())));
+        let successful_probe = || std::future::ready(Ok(Some(IndexServerInfo::default())));
         assert!(discovery.current(successful_probe()).await.is_none());
         tokio::time::advance(RETRY_INTERVAL).await;
         assert!(discovery.current(successful_probe()).await.is_some());

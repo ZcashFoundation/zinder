@@ -14,7 +14,7 @@ Select the deployment profile (`ZINDER_DEPLOYMENT__PROFILE=light-wallet|wallet|e
 | --- | --- | --- | --- |
 | **`wallet`** *(recommended production default)* | `zinder-ingest`, `zinder-projector`, `zinder-query`, `zinder-compat-lightwalletd` | Canonical store plus wallet store | Local transparent index (`wallet` store); verified mined transaction bodies forwarded from your primary `[node]` and cached. |
 | **`light-wallet`** (`lightwalletd`) | `zinder-ingest`, `zinder-compat-lightwalletd` | Canonical store | No projector or `zinder-query`. Forwards transparent address reads and omitted transaction bodies to one archive node with transparent address indexes. |
-| **`explorer`** | Everything in `wallet`, plus `zinder-materializer` (Explorer views), `zinder-explorer`, and `zinder-compat-cipherscan` | The `wallet` footprint plus the Explorer view store | Canonical-only displaced-block RPCs (`DisplacedBlockHistory`, `DisplacedBlockDetail`) read `RocksDbCanonicalSecondary` once canonical ingest is READY; `BlockDetail`, block-production, `BlockTransactions`, `CommitmentRootSearch`, fee/flow/ranking analytics, and Cipherscan routes additionally require materializer catch-up/backfill coverage and/or `WalletQuery`. |
+| **`explorer`** | Everything in `wallet`, plus `zinder-materializer` (Explorer views), `zinder-explorer`, and `zinder-compat-cipherscan` | The `wallet` footprint plus the Explorer view store | Canonical-only displaced-block RPCs (`DisplacedBlockHistory`, `DisplacedBlockDetail`) read `RocksDbCanonicalSecondary` once canonical ingest is READY; `BlockDetail`, block-production, `BlockTransactions`, `CommitmentRootSearch`, fee/flow/ranking analytics, and Cipherscan routes additionally require materializer catch-up/backfill coverage and/or `ChainIndex`. |
 | **Add `--full-blocks`** (`storage.full_blocks = true`) | Combinable with any preset above | Adds single-copy full consensus block storage (`ZSBLKB01` + `live_tail_raw_block`) | Sets `raw_blob_policy = "all"` to retain full serialized blocks and indexed transaction slices locally (`FullBlocksInRange` + local tx bodies). |
 
 Raw block retention dominates the footprint, so plan storage for the `--full-blocks` setting before the first sync: changing retention on an existing canonical store requires a rebuild. `storage.raw_blob_policy` accepts `none` or `all`; enable `--full-blocks` (`storage.full_blocks = true`, which sets `raw_blob_policy = "all"`) to retain local raw transaction and block bytes. See [Deployment profiles](../reference/configuration.md#deployment-profiles) for setting conflicts and [ADR-0023](../adrs/0023-deployment-profiles.md) for the design contract.
@@ -204,7 +204,7 @@ In `deploy/docker-compose.yml`, `zinder-index` (`zinder index`) writes the canon
 | `zinder serve` ops | Supervisor `/healthz`, `/readyz`, `/metrics` | `9108` | Default ops listener for `zinder serve` |
 | `zinder index` ops | Writer supervisor `/healthz`, `/readyz`, `/metrics` | `9105` | Default ops listener for `zinder index` (and standalone `zinder-ingest`) |
 | `zinder-compat-lightwalletd` | lightwalletd `CompactTxStreamer` gRPC + gRPC-Web | `9067` | All presets |
-| `zinder-query` | Native `WalletQuery` gRPC | `9102` | `wallet` and `explorer` presets |
+| `zinder-query` | Native `ChainIndex` and `WalletIndex` gRPC | `9102` | `wallet` and `explorer` presets |
 | `zinder-explorer` | `ExplorerQuery` gRPC | `9068` | `explorer` preset |
 | `zinder-compat-cipherscan` | Cipherscan-compatible REST & WebSocket | `9070` | `explorer` preset |
 
@@ -275,7 +275,7 @@ This quickstart runs Zinder on Testnet beside a Zebra node from the [Z3 stack](h
 
    ```bash
    grpcurl -plaintext -d '{}' 127.0.0.1:19102 \
-     zinder.v1.wallet.WalletQuery/ServerInfo
+     zinder.v1.chain.ChainIndex/ServerInfo
    grpcurl -plaintext -d '{}' 127.0.0.1:19067 \
      cash.z.wallet.sdk.rpc.CompactTxStreamer/GetLightdInfo
    ```
@@ -309,7 +309,7 @@ A configuration can pass a smoke test and still fail a wallet's restore or first
 | Zingo (zingolib) | `wallet` with complete history | Calls `GetBlockRangeNullifiers` (`fetch.rs`) and starts a first sync from the block before the wallet birthday (`sync.rs`). Its sync is transparent-heavy. |
 | Edge | `wallet` | Reads UTXOs and `GetTaddressTxids` on its live path (`fetch.rs`). |
 | Zkool | `wallet`, plus `--full-blocks` for Ledger signing | Sends one `GetTaddressTxids` per address during gap-limit discovery and calls `GetTransaction` (`lwd.rs`, `transparent.rs`). |
-| Zallet | `wallet` with `--full-blocks` from the first build (hard requirement) | Scans full blocks through native `WalletQuery` (`steps.rs`), and its backend preflight refuses a store without them (`chain.rs`). |
+| Zallet | `wallet` with `--full-blocks` from the first build (hard requirement) | Scans full blocks through native `ChainIndex` (`steps.rs`), and its backend preflight refuses a store without them (`chain.rs`). |
 
 The file names point into each wallet's repository.
 

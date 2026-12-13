@@ -9,10 +9,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use tonic::{Request, Response, Status};
 use zinder_core::explorer_reasons::MEMPOOL_EVENT_COUNTS_NOT_INDEXED;
 use zinder_proto::capabilities::EXPLORER_MEMPOOL_EVENT_COUNTS_V1;
+use zinder_proto::v1::chain::chain_index_client::ChainIndexClient;
 use zinder_proto::v1::explorer::{
     MempoolEventCountsRequest, MempoolEventCountsResponse, OverviewMempoolEvents,
 };
-use zinder_proto::v1::wallet::wallet_query_client::WalletQueryClient;
 use zinder_runtime::AuthenticatedChannel;
 
 use super::chain_epoch::resolve_visible_tip;
@@ -37,7 +37,7 @@ const DEFAULT_WINDOW_SECONDS: u32 = 300;
 /// Executes one `MempoolEventCounts` request.
 pub(crate) async fn query_mempool_event_counts(
     materialized_view_store: &MaterializedViewStore,
-    wallet_client: impl Future<Output = Result<WalletQueryClient<AuthenticatedChannel>, Status>>,
+    chain_client: impl Future<Output = Result<ChainIndexClient<AuthenticatedChannel>, Status>>,
     upstream_observation_cache: &UpstreamObservationCache,
     request: Request<MempoolEventCountsRequest>,
 ) -> Result<Response<MempoolEventCountsResponse>, Status> {
@@ -46,7 +46,7 @@ pub(crate) async fn query_mempool_event_counts(
     let counts = read_mempool_event_counts(materialized_view_store, window_seconds)?
         .ok_or_else(|| ExplorerError::not_materialized(MEMPOOL_EVENT_COUNTS_NOT_INDEXED))?;
 
-    let mut client = wallet_client.await?;
+    let mut client = chain_client.await?;
     // The window ends at the mempool's present, which the wallet plane
     // refuses to answer while the canonical writer holds, so the counts keep
     // its tip refusal rather than read as an idle mempool.

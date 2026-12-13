@@ -14,10 +14,10 @@ use tonic::{Request, Response, Status};
 use zinder_core::wire::decode_rpc_transaction_id_hex;
 use zinder_core::{BlockHeight, TransactionId};
 use zinder_proto::capabilities::EXPLORER_TRANSACTION_RECENT_V1;
+use zinder_proto::v1::chain::chain_index_client::ChainIndexClient;
 use zinder_proto::v1::explorer::{
     RecentTransactionEntry, RecentTransactionsChunk, RecentTransactionsRequest,
 };
-use zinder_proto::v1::wallet::wallet_query_client::WalletQueryClient;
 use zinder_runtime::AuthenticatedChannel;
 
 use super::chain_epoch::resolve_chain_epoch;
@@ -52,7 +52,7 @@ pub(crate) type RecentTransactionsStream =
 )]
 pub(crate) async fn query_recent_transactions(
     materialized_view_store: &MaterializedViewStore,
-    wallet_client: &mut WalletQueryClient<AuthenticatedChannel>,
+    chain_client: &mut ChainIndexClient<AuthenticatedChannel>,
     upstream_observation_cache: &UpstreamObservationCache,
     request: Request<RecentTransactionsRequest>,
 ) -> Result<Response<RecentTransactionsStream>, Status> {
@@ -78,7 +78,7 @@ pub(crate) async fn query_recent_transactions(
     // Cursor rows are exclusive, so request one extra row to skip the
     // resume row without short-changing the page.
     let scan_cap = (max_entries as usize).saturating_add(usize::from(cursor_start.is_some()));
-    let chain_epoch = resolve_chain_epoch(wallet_client, None).await?;
+    let chain_epoch = resolve_chain_epoch(chain_client, None).await?;
     // Only rows at or below the reported tip are on the reported chain; the
     // keys run newest first, so the scan starts no higher than that tip.
     let fence_key = chain_epoch
@@ -122,7 +122,7 @@ pub(crate) async fn query_recent_transactions(
         materialized_view_store,
         EXPLORER_TRANSACTION_RECENT_V1,
         chain_epoch,
-        wallet_client,
+        chain_client,
     )
     .await?;
     let freshness = attach_upstream_observation(upstream_observation_cache, freshness).await;

@@ -186,7 +186,7 @@ async fn serve_and_supervise_postgres_explorer(
                 .with_grpc_web_transport(
                     explorer_config.grpc_web,
                     &explorer_config.cors_origins,
-                    SERVICE_NAME,
+                    &[SERVICE_NAME],
                 )
         },
     )?;

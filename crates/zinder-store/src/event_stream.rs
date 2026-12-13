@@ -11,7 +11,7 @@ use std::{collections::VecDeque, future::Future, time::Duration};
 
 use tokio::sync::mpsc;
 use tonic::Status;
-use zinder_proto::v1::wallet;
+use zinder_proto::v1::chain;
 
 use crate::StreamCursorTokenV1;
 
@@ -61,13 +61,13 @@ pub trait EventEnvelope {
     fn cursor_bytes(&self) -> &[u8];
 }
 
-impl EventEnvelope for wallet::ChainEventEnvelope {
+impl EventEnvelope for chain::ChainEventEnvelope {
     fn cursor_bytes(&self) -> &[u8] {
         &self.cursor
     }
 }
 
-impl EventEnvelope for wallet::MempoolEventEnvelope {
+impl EventEnvelope for chain::MempoolEventEnvelope {
     fn cursor_bytes(&self) -> &[u8] {
         &self.cursor
     }

@@ -10,8 +10,8 @@ use tokio::net::TcpListener;
 use tonic::Code;
 use tonic_health::pb::health_check_response::ServingStatus;
 use zinder_core::Network;
-use zinder_proto::v1::wallet::{self, wallet_query_client::WalletQueryClient};
-use zinder_query::{WalletEndpointMetadata, WalletQueryGrpcAdapter, WalletServingReadiness};
+use zinder_proto::v1::chain::{self, chain_index_client::ChainIndexClient};
+use zinder_query::{NativeIndexGrpcAdapter, WalletEndpointMetadata, WalletServingReadiness};
 use zinder_runtime::{
     OpsEndpointHandle, OpsServer, Readiness, ReadinessState, SupervisedRuntime, SupervisedTasks,
 };
@@ -19,7 +19,8 @@ use zinder_testkit::{ChainFixture, PublicListenerProbe, next_watch_status, watch
 
 use crate::common::native_serving_query_over;
 
-const WALLET_SERVICE: &str = "zinder.v1.wallet.WalletQuery";
+const CHAIN_SERVICE: &str = "zinder.v1.chain.ChainIndex";
+const WALLET_SERVICE: &str = "zinder.v1.wallet.WalletIndex";
 const HEALTH_SERVICE: &str = "grpc.health.v1.Health";
 
 /// The native listener's health follows `/readyz`.
@@ -35,13 +36,14 @@ async fn native_listener_health_follows_readyz_through_readiness_and_shutdown() 
     let readiness = Readiness::default();
     let serving_readiness = WalletServingReadiness::new(readiness.clone());
     let runtime = SupervisedRuntime::new(zinder_query::runtime::SERVICE.name);
-    let router = runtime.public_grpc_router(
-        WalletQueryGrpcAdapter::new(wallet_query, WalletEndpointMetadata::default())
-            .with_traffic_readiness(readiness.clone())
-            .into_server(),
-        zinder_proto::ZINDER_V1_FILE_DESCRIPTOR_SET,
+    let servers = NativeIndexGrpcAdapter::new(wallet_query, WalletEndpointMetadata::default())
+        .with_traffic_readiness(readiness.clone())
+        .into_servers();
+    let router = runtime.public_grpc_router_with_companion_and_transport(
+        crate::common::native_listener_services(servers),
         zinder_runtime::ClientAddressSource::Connection,
         &readiness,
+        std::convert::identity,
     )?;
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let listener_address = listener.local_addr()?;
@@ -55,7 +57,7 @@ async fn native_listener_health_follows_readyz_through_readiness_and_shutdown() 
     });
     let (ops_address, _readyz) = spawn_readyz(&readiness).await?;
     let probe = PublicListenerProbe::connect(listener_address, ops_address).await?;
-    let mut wallet_client = WalletQueryClient::new(probe.channel());
+    let mut chain_client = ChainIndexClient::new(probe.channel());
     let mut watch = probe.watch("").await?;
 
     assert_eq!(probe.agreed_status().await?, ServingStatus::NotServing);
@@ -63,8 +65,8 @@ async fn native_listener_health_follows_readyz_through_readiness_and_shutdown() 
         next_watch_status(&mut watch).await?,
         ServingStatus::NotServing
     );
-    let refused = wallet_client
-        .visible_tip_block(wallet::VisibleTipBlockRequest::default())
+    let refused = chain_client
+        .visible_tip_block(chain::VisibleTipBlockRequest::default())
         .await;
     let refusal = refused
         .err()
@@ -79,7 +81,9 @@ async fn native_listener_health_follows_readyz_through_readiness_and_shutdown() 
     assert!((500..=1500).contains(&delay));
     let reflected = probe.reflected_services().await?;
     assert!(
-        reflected.iter().any(|name| name == WALLET_SERVICE)
+        [CHAIN_SERVICE, WALLET_SERVICE]
+            .iter()
+            .all(|service| reflected.iter().any(|name| name == service))
             && reflected.iter().any(|name| name == HEALTH_SERVICE),
         "reflection did not describe the wallet and health services: {reflected:?}"
     );
@@ -92,10 +96,11 @@ async fn native_listener_health_follows_readyz_through_readiness_and_shutdown() 
 
     readiness.set(ReadinessState::ready(Some(1)));
     assert_eq!(probe.agreed_status().await?, ServingStatus::Serving);
+    assert_eq!(probe.check(CHAIN_SERVICE).await?, ServingStatus::Serving);
     assert_eq!(probe.check(WALLET_SERVICE).await?, ServingStatus::Serving);
     assert_eq!(next_watch_status(&mut watch).await?, ServingStatus::Serving);
-    wallet_client
-        .visible_tip_block(wallet::VisibleTipBlockRequest::default())
+    chain_client
+        .visible_tip_block(chain::VisibleTipBlockRequest::default())
         .await?;
 
     serving_readiness.publish_shutting_down();
@@ -134,13 +139,14 @@ async fn supervisor_grpc_healthcheck_preserves_the_proxy_fallback_counter() -> R
     let readiness = Readiness::new(ReadinessState::ready(Some(1)));
     let (ops, _handle) = spawn_readyz(&readiness).await?;
     let runtime = SupervisedRuntime::new(zinder_query::runtime::SERVICE.name);
-    let router = runtime.public_grpc_router(
-        WalletQueryGrpcAdapter::new(query, WalletEndpointMetadata::default())
-            .with_traffic_readiness(readiness.clone())
-            .into_server(),
-        zinder_proto::ZINDER_V1_FILE_DESCRIPTOR_SET,
+    let servers = NativeIndexGrpcAdapter::new(query, WalletEndpointMetadata::default())
+        .with_traffic_readiness(readiness.clone())
+        .into_servers();
+    let router = runtime.public_grpc_router_with_companion_and_transport(
+        crate::common::native_listener_services(servers),
         zinder_runtime::ClientAddressSource::ProxyHeader,
         &readiness,
+        std::convert::identity,
     )?;
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let addr = listener.local_addr()?;
@@ -155,9 +161,9 @@ async fn supervisor_grpc_healthcheck_preserves_the_proxy_fallback_counter() -> R
     .await;
     assert_eq!(probe, std::process::ExitCode::SUCCESS);
     let after_check = missing_proxy_header_count(ops).await?;
-    let mut wallet = WalletQueryClient::connect(format!("http://{addr}")).await?;
+    let mut wallet = ChainIndexClient::connect(format!("http://{addr}")).await?;
     wallet
-        .visible_tip_block(wallet::VisibleTipBlockRequest::default())
+        .visible_tip_block(chain::VisibleTipBlockRequest::default())
         .await?;
     let after_wallet = missing_proxy_header_count(ops).await?;
     assert_eq!(

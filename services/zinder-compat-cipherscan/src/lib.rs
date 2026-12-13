@@ -2,7 +2,7 @@
 //!
 //! This crate intentionally keeps Cipherscan's REST paths and JSON
 //! field names at the service edge. Reusable chain facts still come from
-//! `ExplorerQuery` and `WalletQuery`; missing product-neutral facts should
+//! `ExplorerQuery` and `ChainIndex`; missing product-neutral facts should
 //! become native Zinder surfaces instead of growing a Cipherscan-shaped core.
 
 mod blend_check;
@@ -80,6 +80,13 @@ use zinder_proto::capabilities::{
     EXPLORER_VALUE_POOL_FLOW_ROUNDED_AMOUNT_SUMMARY_V1, EXPLORER_VALUE_POOL_FLOW_SUMMARY_V1,
 };
 use zinder_proto::v1::{
+    chain::{
+        self, BlockSelectorRequest, BroadcastTransactionRequest, NetworkUpgradeActivationsRequest,
+        NetworkUpgradeActivationsResponse, SettledTipBlockRequest, TransactionRequest,
+        VisibleTipBlockRequest, broadcast_transaction_response, chain_event_envelope,
+        chain_index_client::ChainIndexClient, event_stream_start, mempool_event_envelope,
+        transaction_location,
+    },
     explorer::{
         self, BlockActivityDistributionRequest, BlockDetailRequest,
         BlockProductionInTimeRangeRequest, BlockProductionSeriesRequest, ChainReorgHistoryRequest,
@@ -101,13 +108,7 @@ use zinder_proto::v1::{
         ValuePoolFlowSummaryResolution, ValuePoolSummaryRequest, block_detail_request,
         explorer_query_client::ExplorerQueryClient, lock_time, transaction_history_request,
     },
-    wallet::{
-        self, AddressLookup, BlockSelectorRequest, BroadcastTransactionRequest,
-        NetworkUpgradeActivationsRequest, NetworkUpgradeActivationsResponse,
-        SettledTipBlockRequest, TransactionRequest, VisibleTipBlockRequest, address_lookup,
-        broadcast_transaction_response, chain_event_envelope, event_stream_start,
-        mempool_event_envelope, transaction_location, wallet_query_client::WalletQueryClient,
-    },
+    wallet::{AddressLookup, address_lookup},
 };
 use zinder_proto::wire::{TRANSPARENT_OUTPUT_SPENT_BY_FIELD_PATH, upgrade_not_decodable_refusal};
 use zinder_runtime::{
@@ -912,12 +913,12 @@ impl CipherscanRestAdapter {
             .max_decoding_message_size(MAX_EXPLORER_TRANSACTION_DETAIL_RESPONSE_BYTES)
     }
 
-    fn wallet_client(&self) -> WalletQueryClient<AuthenticatedChannel> {
-        WalletQueryClient::new(self.wallet_channel.clone())
+    fn chain_client(&self) -> ChainIndexClient<AuthenticatedChannel> {
+        ChainIndexClient::new(self.wallet_channel.clone())
     }
 
     /// Spawns the task that records on `readiness` whether the canonical
-    /// writer behind the adapter's `WalletQuery` holds below a block it
+    /// writer behind the adapter's `ChainIndex` holds below a block it
     /// cannot decode, until `cancel` is cancelled.
     ///
     /// See [`zinder_runtime::follow_wallet_upgrade_hold`].
@@ -933,9 +934,9 @@ impl CipherscanRestAdapter {
             WALLET_UPGRADE_HOLD_POLL_INTERVAL,
             cancel,
             move || {
-                let mut wallet_client = adapter.wallet_client();
+                let mut chain_client = adapter.chain_client();
                 async move {
-                    wallet_client
+                    chain_client
                         .visible_tip_block(VisibleTipBlockRequest::default())
                         .await
                         .map(drop)
@@ -1820,9 +1821,9 @@ impl CipherscanRestAdapter {
                 .ok_or(CipherscanRestError::MissingUpstreamField(
                     "transaction_history.read_fence",
                 ))?;
-        let mut wallet_client = self.wallet_client();
+        let mut chain_client = self.chain_client();
         for entry in &scan.entries {
-            let response = wallet_client
+            let response = chain_client
                 .transaction(TransactionRequest {
                     transaction_id: entry.transaction_id.clone(),
                     at_epoch_id: Some(read_fence.chain_epoch_id),
@@ -1867,7 +1868,7 @@ impl CipherscanRestAdapter {
             return Err(refusal.into());
         }
         let Ok(wallet_response) = self
-            .wallet_client()
+            .chain_client()
             .transaction(TransactionRequest {
                 transaction_id: transaction_id.to_owned(),
                 at_epoch_id: None,
@@ -2226,14 +2227,14 @@ impl CipherscanRestAdapter {
         &self,
     ) -> Result<NetworkUpgradeActivations, CipherscanRestError> {
         let response = self
-            .wallet_client()
+            .chain_client()
             .network_upgrade_activations(NetworkUpgradeActivationsRequest {})
             .await?
             .into_inner();
         network_upgrade_activations_from_response(self.network, response)
     }
 
-    async fn fetch_visible_tip_block(&self) -> Result<wallet::BlockId, CipherscanRestError> {
+    async fn fetch_visible_tip_block(&self) -> Result<chain::BlockId, CipherscanRestError> {
         self.fetch_visible_tip_block_context()
             .await
             .map(|(tip, _at_epoch_id)| tip)
@@ -2241,9 +2242,9 @@ impl CipherscanRestAdapter {
 
     async fn fetch_visible_tip_block_context(
         &self,
-    ) -> Result<(wallet::BlockId, Option<u64>), CipherscanRestError> {
+    ) -> Result<(chain::BlockId, Option<u64>), CipherscanRestError> {
         let visible_tip_block_response = self
-            .wallet_client()
+            .chain_client()
             .visible_tip_block(VisibleTipBlockRequest::default())
             .await?
             .into_inner();
@@ -2262,7 +2263,7 @@ impl CipherscanRestAdapter {
         &self,
     ) -> Result<VisibleTipCommitmentTreeSizes, CipherscanRestError> {
         let visible_tip_block_response = self
-            .wallet_client()
+            .chain_client()
             .visible_tip_block(VisibleTipBlockRequest::default())
             .await?
             .into_inner();
@@ -2344,7 +2345,7 @@ fn explorer_chain_epoch_id(freshness: Option<&explorer::ExplorerFreshness>) -> O
 
 fn explorer_visible_tip(
     freshness: Option<&explorer::ExplorerFreshness>,
-) -> Option<&wallet::BlockTip> {
+) -> Option<&chain::BlockTip> {
     freshness
         .and_then(|freshness| freshness.chain_view.as_ref())
         .and_then(|chain_view| chain_view.chain_epoch.as_ref())
@@ -2353,7 +2354,7 @@ fn explorer_visible_tip(
 
 fn explorer_settled_tip(
     freshness: Option<&explorer::ExplorerFreshness>,
-) -> Option<&wallet::BlockTip> {
+) -> Option<&chain::BlockTip> {
     freshness
         .and_then(|freshness| freshness.chain_view.as_ref())
         .and_then(|chain_view| chain_view.chain_epoch.as_ref())
@@ -3025,10 +3026,10 @@ async fn cipherscan_block_detail_json(
         .as_ref()
         .ok_or(CipherscanRestError::MissingUpstreamField("summary"))?;
     let header = adapter
-        .wallet_client()
+        .chain_client()
         .block_header_by_selector(BlockSelectorRequest {
-            selector: Some(wallet::BlockSelector {
-                selector: Some(wallet::block_selector::Selector::Height(
+            selector: Some(chain::BlockSelector {
+                selector: Some(chain::block_selector::Selector::Height(
                     summary.block_height,
                 )),
             }),
@@ -3097,7 +3098,7 @@ impl CipherscanRestAdapter {
         at_epoch_id: u64,
     ) -> Result<Option<CipherscanCoinbaseMinerFields>, CipherscanRestError> {
         let response = self
-            .wallet_client()
+            .chain_client()
             .transaction(TransactionRequest {
                 transaction_id: transaction_id.to_owned(),
                 at_epoch_id: Some(at_epoch_id),
@@ -3241,7 +3242,7 @@ fn cipherscan_block_transaction_rows(
 #[derive(Clone, Copy)]
 struct CipherscanBlockDetailResponseInput<'a> {
     summary: &'a explorer::BlockSummary,
-    header: &'a wallet::BlockHeader,
+    header: &'a chain::BlockHeader,
     header_fields: &'a CipherscanBlockHeaderFields,
     transaction_rows: &'a CipherscanBlockTransactionRows,
     miner_address: Option<&'a str>,
@@ -3527,7 +3528,7 @@ const POST_QUANTUM_OUTPUT_SPEND_FIELDS: OutputSpendFields = [
 fn validate_output_spend(
     facts: &explorer::TransactionPublicFacts,
     output_index: u32,
-    spend: Option<&wallet::TransparentSpend>,
+    spend: Option<&chain::TransparentSpend>,
     fields: &OutputSpendFields,
 ) -> Result<(), CipherscanRestError> {
     let [spend_field, outpoint_field, block_field, hash_field] = *fields;
@@ -3559,7 +3560,7 @@ async fn raw_transaction(
     Path(transaction_id): Path<String>,
 ) -> Result<Response, CipherscanRestError> {
     let response = adapter
-        .wallet_client()
+        .chain_client()
         .transaction(TransactionRequest {
             transaction_id: transaction_id.clone(),
             at_epoch_id: None,
@@ -3633,7 +3634,7 @@ async fn verbose_transaction(
     }
 
     let response = match adapter
-        .wallet_client()
+        .chain_client()
         .transaction(TransactionRequest {
             transaction_id: transaction_id.clone(),
             at_epoch_id: None,
@@ -3676,10 +3677,10 @@ async fn raw_transactions_batch(
     let total = txids.len();
     let mut transactions = Vec::new();
     let mut failed = Vec::new();
-    let mut wallet_client = adapter.wallet_client();
+    let mut chain_client = adapter.chain_client();
 
     for transaction_id in txids {
-        let response = wallet_client
+        let response = chain_client
             .transaction(TransactionRequest {
                 transaction_id: transaction_id.clone(),
                 at_epoch_id: None,
@@ -3744,7 +3745,7 @@ async fn broadcast_transaction(
     };
     let raw_transaction = hex::decode(raw_tx)?;
     let response = adapter
-        .wallet_client()
+        .chain_client()
         .broadcast_transaction(BroadcastTransactionRequest { raw_transaction })
         .await?
         .into_inner();
@@ -4484,8 +4485,8 @@ async fn crosslink_participation() -> Response {
 async fn fork_monitor(
     State(adapter): State<CipherscanRestAdapter>,
 ) -> Result<Response, CipherscanRestError> {
-    let mut wallet_client = adapter.wallet_client();
-    let visible_tip_block = wallet_client
+    let mut chain_client = adapter.chain_client();
+    let visible_tip_block = chain_client
         .visible_tip_block(VisibleTipBlockRequest::default())
         .await?
         .into_inner()
@@ -4493,7 +4494,7 @@ async fn fork_monitor(
         .ok_or(CipherscanRestError::MissingUpstreamField(
             "visible_tip_block",
         ))?;
-    let settled_tip_height = wallet_client
+    let settled_tip_height = chain_client
         .settled_tip_block(SettledTipBlockRequest::default())
         .await?
         .into_inner()
@@ -5113,7 +5114,7 @@ fn privacy_stats_json(
 
 fn validate_privacy_summary_tip(
     freshness: Option<&explorer::ExplorerFreshness>,
-    expected_tip: &wallet::BlockTip,
+    expected_tip: &chain::BlockTip,
     field: &'static str,
 ) -> Result<(), CipherscanRestError> {
     let tip =
@@ -5920,10 +5921,10 @@ async fn fetch_value_pool_stats_anchor(
     )?;
     let source_tip = verified_value_pool_source_tip(value_pool_summary)?;
     let block_header = adapter
-        .wallet_client()
+        .chain_client()
         .block_header_by_selector(BlockSelectorRequest {
-            selector: Some(wallet::BlockSelector {
-                selector: Some(wallet::block_selector::Selector::Height(source_tip.height)),
+            selector: Some(chain::BlockSelector {
+                selector: Some(chain::block_selector::Selector::Height(source_tip.height)),
             }),
             at_epoch_id: Some(at_epoch_id),
             at_visible_tip: None,
@@ -6005,8 +6006,8 @@ async fn network_health(
 ) -> Result<Response, CipherscanRestError> {
     let explorer = adapter.fetch_explorer_server_info().await?;
     let wallet = adapter
-        .wallet_client()
-        .server_info(wallet::ServerInfoRequest {})
+        .chain_client()
+        .server_info(chain::ServerInfoRequest {})
         .await?
         .into_inner();
     Ok(json_response(
@@ -6281,7 +6282,7 @@ fn transparent_script_type_summary(
     Ok(summary)
 }
 
-fn ranking_visible_tip(ranking: &TransparentAddressRankingResponse) -> Option<&wallet::BlockTip> {
+fn ranking_visible_tip(ranking: &TransparentAddressRankingResponse) -> Option<&chain::BlockTip> {
     explorer_visible_tip(ranking.freshness.as_ref())
 }
 
@@ -6730,14 +6731,13 @@ async fn relay_chain_events(adapter: CipherscanRestAdapter) {
     let mut resume_cursor = None;
 
     loop {
-        let mut wallet_client = adapter.wallet_client();
+        let mut chain_client = adapter.chain_client();
         let response = tokio::select! {
             () = adapter.realtime_cancel.cancelled() => return,
-            response = wallet_client.chain_events(wallet::ChainEventsRequest {
+            response = chain_client.chain_events(chain::ChainEventsRequest {
                 start: Some(realtime_event_stream_start(resume_cursor.as_deref())),
-                family: wallet::ChainEventStreamFamily::Visible as i32,
-                address_filter: Vec::new(),
-            }) => response,
+                family: chain::ChainEventStreamFamily::Visible as i32,
+                }) => response,
         };
         let mut event_stream = match response {
             Ok(response) => response.into_inner(),
@@ -6812,10 +6812,10 @@ async fn relay_mempool_events(adapter: CipherscanRestAdapter) {
     let mut resume_cursor = None;
 
     loop {
-        let mut wallet_client = adapter.wallet_client();
+        let mut chain_client = adapter.chain_client();
         let response = tokio::select! {
             () = adapter.realtime_cancel.cancelled() => return,
-            response = wallet_client.mempool_events(wallet::MempoolEventsRequest {
+            response = chain_client.mempool_events(chain::MempoolEventsRequest {
                 start: Some(realtime_event_stream_start(resume_cursor.as_deref())),
             }) => response,
         };
@@ -6882,12 +6882,12 @@ async fn wait_for_realtime_retry(realtime_cancel: &CancellationToken) -> bool {
     }
 }
 
-fn realtime_event_stream_start(after_cursor: Option<&[u8]>) -> wallet::EventStreamStart {
+fn realtime_event_stream_start(after_cursor: Option<&[u8]>) -> chain::EventStreamStart {
     let position = after_cursor.map_or_else(
-        || event_stream_start::Position::LiveTail(wallet::LiveTail {}),
+        || event_stream_start::Position::LiveTail(chain::LiveTail {}),
         |after_cursor| event_stream_start::Position::AfterCursor(after_cursor.to_vec()),
     );
-    wallet::EventStreamStart {
+    chain::EventStreamStart {
         position: Some(position),
     }
 }
@@ -6895,7 +6895,7 @@ fn realtime_event_stream_start(after_cursor: Option<&[u8]>) -> wallet::EventStre
 async fn publish_chain_event(
     adapter: &CipherscanRestAdapter,
     realtime_sender: &broadcast::Sender<CipherscanRealtimeDispatch>,
-    chain_event: &wallet::ChainEventEnvelope,
+    chain_event: &chain::ChainEventEnvelope,
 ) -> Result<(), CipherscanRestError> {
     let committed = match chain_event.event.as_ref() {
         Some(chain_event_envelope::Event::ChainCommitted(chain_committed)) => {
@@ -7127,7 +7127,7 @@ async fn publish_realtime_privacy_stats(
 fn publish_mempool_event(
     network: Network,
     realtime_sender: &broadcast::Sender<CipherscanRealtimeDispatch>,
-    mempool_event: &wallet::MempoolEventEnvelope,
+    mempool_event: &chain::MempoolEventEnvelope,
 ) -> Result<(), CipherscanRestError> {
     match mempool_event.event.as_ref() {
         Some(mempool_event_envelope::Event::Added(added)) => {
@@ -7173,7 +7173,7 @@ fn publish_mempool_event(
 
 fn parse_realtime_mempool_facts(
     network: Network,
-    entry: &wallet::MempoolEntry,
+    entry: &chain::MempoolEntry,
 ) -> Result<TransactionPublicFactSet, CipherscanRestError> {
     let activations = NetworkUpgradeActivations::empty(network);
     let fact_set = zinder_source::parse_transaction_public_fact_set(
@@ -7267,10 +7267,10 @@ async fn canonical_block_hash_at_height(
     height: u32,
 ) -> Result<Option<String>, CipherscanRestError> {
     let response = match adapter
-        .wallet_client()
+        .chain_client()
         .block_id_by_selector(BlockSelectorRequest {
-            selector: Some(wallet::BlockSelector {
-                selector: Some(wallet::block_selector::Selector::Height(height)),
+            selector: Some(chain::BlockSelector {
+                selector: Some(chain::block_selector::Selector::Height(height)),
             }),
             at_epoch_id: None,
             at_visible_tip: None,
@@ -7339,7 +7339,7 @@ fn sidecar_unavailable_response(error: &str, unavailable: &str) -> Response {
 struct CipherscanTransactionDetailJsonInput<'a> {
     network: Network,
     facts: &'a explorer::TransactionPublicFacts,
-    location: Option<&'a wallet::TransactionLocation>,
+    location: Option<&'a chain::TransactionLocation>,
     response: &'a explorer::TransactionDetailResponse,
     /// Whether the Explorer advertises `explorer.transaction.detail_v5`,
     /// without which `zip317_conventional_fee_zat` is not read.
@@ -7924,7 +7924,7 @@ fn cipherscan_ranked_address(
 }
 
 /// Whether a post-quantum lock has the one format a lookup string can name.
-fn has_lookup_string_format(lock: &wallet::PostQuantumLock) -> bool {
+fn has_lookup_string_format(lock: &chain::PostQuantumLock) -> bool {
     lock.format == u32::from(POST_QUANTUM_LOOKUP_FORMAT)
 }
 
@@ -7932,7 +7932,7 @@ fn has_lookup_string_format(lock: &wallet::PostQuantumLock) -> bool {
 /// lookup string cannot name.
 fn cipherscan_post_quantum_address(
     network: Network,
-    lock: &wallet::PostQuantumLock,
+    lock: &chain::PostQuantumLock,
 ) -> Option<String> {
     if !has_lookup_string_format(lock) {
         return None;
@@ -8636,7 +8636,7 @@ fn mempool_row(entry: &explorer::MempoolActivityEntry) -> Value {
 /// The output total sums the parsed transaction's outputs, post-quantum ones
 /// included, because the entry's own output list has no field for a
 /// post-quantum output.
-fn mempool_added_json(fact_set: &TransactionPublicFactSet, entry: &wallet::MempoolEntry) -> Value {
+fn mempool_added_json(fact_set: &TransactionPublicFactSet, entry: &chain::MempoolEntry) -> Value {
     let facts = &fact_set.public_facts;
     let counts = facts.counts;
     let transparent_output_total_zat = fact_set
@@ -8720,7 +8720,7 @@ const OPAQUE_MEMPOOL_TRANSACTION_UNAVAILABLE: &str = "Zinder keeps this pending 
 /// pending transaction that ingest keeps as an opaque entry.
 fn opaque_mempool_transaction_response(
     transaction_id: &str,
-    mempool: &wallet::MempoolEntry,
+    mempool: &chain::MempoolEntry,
 ) -> Response {
     json_response(
         StatusCode::NOT_IMPLEMENTED,
@@ -8752,7 +8752,7 @@ fn mempool_transaction_not_found_response() -> Response {
 fn mempool_transaction_json(
     network: Network,
     facts: &explorer::TransactionPublicFacts,
-    mempool: &wallet::MempoolEntry,
+    mempool: &chain::MempoolEntry,
     response: &explorer::TransactionDetailResponse,
 ) -> Value {
     let counts = facts.counts.as_ref();
@@ -10487,7 +10487,7 @@ fn upgrade_target_spacing_seconds(
         .ok_or_else(|| chain_economics_unavailable("target block spacing is out of range"))
 }
 
-/// Decodes `WalletQuery.NetworkUpgradeActivations` the way the Explorer does.
+/// Decodes `ChainIndex.NetworkUpgradeActivations` the way the Explorer does.
 fn network_upgrade_activations_from_response(
     network: Network,
     response: NetworkUpgradeActivationsResponse,
@@ -10503,7 +10503,7 @@ fn network_upgrade_activations_from_response(
         .collect();
     NetworkUpgradeActivations::new(network, activations).map_err(|error| {
         tonic::Status::data_loss(format!(
-            "WalletQuery.NetworkUpgradeActivations returned an invalid table: {error}"
+            "ChainIndex.NetworkUpgradeActivations returned an invalid table: {error}"
         ))
         .into()
     })
@@ -10941,8 +10941,8 @@ fn inclusive_height_count(start_height: u32, end_height: u32) -> u32 {
 }
 
 fn reorg_description(
-    reverted: Option<&wallet::ChainRangeReverted>,
-    committed: Option<&wallet::ChainEpochCommitted>,
+    reverted: Option<&chain::ChainRangeReverted>,
+    committed: Option<&chain::ChainEpochCommitted>,
 ) -> Value {
     let Some(reverted) = reverted else {
         return Value::Null;
@@ -12026,7 +12026,7 @@ fn emission_history_json_arrays(
 /// Returns `None` when a non-zero pool of unknown supply semantics leaves the
 /// current chain supply unavailable, and fails when a known pool is missing.
 fn emission_chain_supply_summary(
-    pools: &[wallet::ChainValuePool],
+    pools: &[chain::ChainValuePool],
 ) -> Result<Option<ChainSupplySummary>, CipherscanRestError> {
     match value_pool_chain_supply(pools)? {
         ValuePoolChainSupply::Known(chain_supply_zat) => {
@@ -12063,7 +12063,7 @@ fn emission_degraded_json(
 fn emission_json(
     subsidy_summary: &ChainSubsidySummary,
     supply_summary: Option<&ChainSupplySummary>,
-    current_tip: &wallet::BlockTip,
+    current_tip: &chain::BlockTip,
     history: &ValuePoolBalanceHistoryResponse,
     period: &str,
 ) -> Result<Value, CipherscanRestError> {
@@ -12898,7 +12898,7 @@ fn fee_distribution_fee_at_rank(
 
 fn value_pool_source_tip(
     summary: &explorer::ValuePoolSummaryResponse,
-) -> Result<&wallet::BlockTip, CipherscanRestError> {
+) -> Result<&chain::BlockTip, CipherscanRestError> {
     summary
         .source_tip
         .as_ref()
@@ -12909,7 +12909,7 @@ fn value_pool_source_tip(
 
 fn verified_value_pool_source_tip(
     summary: &explorer::ValuePoolSummaryResponse,
-) -> Result<&wallet::BlockTip, CipherscanRestError> {
+) -> Result<&chain::BlockTip, CipherscanRestError> {
     let source_tip = value_pool_source_tip(summary)?;
     let visible_tip = explorer_visible_tip(summary.freshness.as_ref()).ok_or(
         CipherscanRestError::MissingUpstreamField(
@@ -12925,8 +12925,8 @@ fn verified_value_pool_source_tip(
 }
 
 fn validate_block_header_tip(
-    block_header: &wallet::BlockHeader,
-    expected_tip: &wallet::BlockTip,
+    block_header: &chain::BlockHeader,
+    expected_tip: &chain::BlockTip,
 ) -> Result<(), CipherscanRestError> {
     let block_id =
         block_header
@@ -13440,7 +13440,7 @@ fn pool_delta_periods_json() -> Value {
     })
 }
 
-fn validate_value_pools(pools: &[wallet::ChainValuePool]) -> Result<(), CipherscanRestError> {
+fn validate_value_pools(pools: &[chain::ChainValuePool]) -> Result<(), CipherscanRestError> {
     let mut pool_ids = HashSet::new();
 
     for pool in pools {
@@ -13462,7 +13462,7 @@ fn validate_value_pools(pools: &[wallet::ChainValuePool]) -> Result<(), Ciphersc
     Ok(())
 }
 
-fn value_pool_zat(pools: &[wallet::ChainValuePool], id: &str) -> Option<i64> {
+fn value_pool_zat(pools: &[chain::ChainValuePool], id: &str) -> Option<i64> {
     pools
         .iter()
         .find(|pool| pool.id == id)
@@ -13470,7 +13470,7 @@ fn value_pool_zat(pools: &[wallet::ChainValuePool], id: &str) -> Option<i64> {
 }
 
 fn required_value_pool_zat(
-    pools: &[wallet::ChainValuePool],
+    pools: &[chain::ChainValuePool],
     id: &'static str,
 ) -> Result<i64, CipherscanRestError> {
     value_pool_zat(pools, id).ok_or(CipherscanRestError::MissingUpstreamField(
@@ -13537,7 +13537,7 @@ impl<Zat> ValuePoolChainSupply<Zat> {
 }
 
 fn value_pool_chain_supply(
-    pools: &[wallet::ChainValuePool],
+    pools: &[chain::ChainValuePool],
 ) -> Result<ValuePoolChainSupply<i64>, CipherscanRestError> {
     if !value_pools_are_complete(pools) {
         return Ok(ValuePoolChainSupply::MissingPoolValue);
@@ -13561,7 +13561,7 @@ fn value_pool_chain_supply(
     ))
 }
 
-fn value_pools_are_complete(pools: &[wallet::ChainValuePool]) -> bool {
+fn value_pools_are_complete(pools: &[chain::ChainValuePool]) -> bool {
     pools.iter().all(|pool| {
         pool.chain_value_zat.is_some()
             || (!CIPHERSCAN_VALUE_POOL_IDS.contains(&pool.id.as_str()) && !pool.monitored)
@@ -13574,7 +13574,7 @@ fn is_known_value_pool(id: &str) -> bool {
     CIPHERSCAN_VALUE_POOL_IDS.contains(&id) || OPTIONAL_CIPHERSCAN_VALUE_POOL_IDS.contains(&id)
 }
 
-fn has_unknown_nonzero_value_pool(pools: &[wallet::ChainValuePool]) -> bool {
+fn has_unknown_nonzero_value_pool(pools: &[chain::ChainValuePool]) -> bool {
     pools.iter().any(|pool| {
         !is_known_value_pool(&pool.id)
             && pool
@@ -14027,7 +14027,7 @@ fn calendar_date_start_unix_seconds(date: Date) -> i64 {
     date.midnight().assume_utc().unix_timestamp()
 }
 
-fn value_pool_row(pool: &wallet::ChainValuePool) -> Value {
+fn value_pool_row(pool: &chain::ChainValuePool) -> Value {
     json!({
         "id": pool.id,
         "chainValue": pool.chain_value_zat.map(zec_from_zatoshis),
@@ -14083,7 +14083,7 @@ fn private_address_response(address: &str) -> Option<Response> {
 
 fn address_activity_chain_epoch(
     activity: &explorer::TransparentAddressActivityResponse,
-) -> Result<&wallet::ChainEpoch, CipherscanRestError> {
+) -> Result<&chain::ChainEpoch, CipherscanRestError> {
     activity
         .freshness
         .as_ref()
@@ -14307,7 +14307,7 @@ fn other_transparent_addresses(
 fn address_activity_unavailable(
     summary: &explorer::TransparentAddressSummary,
     coverage: &explorer::TransparentAddressRankingCoverage,
-    chain_epoch: &wallet::ChainEpoch,
+    chain_epoch: &chain::ChainEpoch,
     is_zero_history: bool,
 ) -> Vec<&'static str> {
     let mut unavailable = Vec::new();
@@ -14673,7 +14673,7 @@ fn chain_info_json(height: u32) -> Value {
 
 fn network_health_json(
     explorer: &explorer::ServerInfoResponse,
-    wallet: &wallet::ServerInfoResponse,
+    wallet: &chain::ServerInfoResponse,
 ) -> Value {
     json!({
         "success": true,
@@ -14713,7 +14713,7 @@ fn explorer_supports_capability(
         })
 }
 
-fn blockchain_info_json(network: Network, tip: &wallet::BlockId) -> Value {
+fn blockchain_info_json(network: Network, tip: &chain::BlockId) -> Value {
     json!({
         "chain": encode_bip70_chain_name(network),
         "blocks": tip.height,
@@ -14740,7 +14740,7 @@ fn blockchain_info_json(network: Network, tip: &wallet::BlockId) -> Value {
     })
 }
 
-fn raw_transaction_bytes(location: Option<&wallet::TransactionLocation>) -> Option<&[u8]> {
+fn raw_transaction_bytes(location: Option<&chain::TransactionLocation>) -> Option<&[u8]> {
     match location.and_then(|location| location.location.as_ref()) {
         Some(transaction_location::Location::Mined(mined)) => {
             mined.raw_transaction_bytes.as_deref()
@@ -14753,28 +14753,26 @@ fn raw_transaction_bytes(location: Option<&wallet::TransactionLocation>) -> Opti
 }
 
 fn mined_location(
-    location: Option<&wallet::TransactionLocation>,
-) -> Option<&wallet::MinedTransaction> {
+    location: Option<&chain::TransactionLocation>,
+) -> Option<&chain::MinedTransaction> {
     match location.and_then(|location| location.location.as_ref()) {
         Some(transaction_location::Location::Mined(mined)) => Some(mined),
         Some(transaction_location::Location::InMempool(_)) | None => None,
     }
 }
 
-fn mempool_location(
-    location: Option<&wallet::TransactionLocation>,
-) -> Option<&wallet::MempoolEntry> {
+fn mempool_location(location: Option<&chain::TransactionLocation>) -> Option<&chain::MempoolEntry> {
     match location.and_then(|location| location.location.as_ref()) {
         Some(transaction_location::Location::InMempool(mempool)) => Some(mempool),
         Some(transaction_location::Location::Mined(_)) | None => None,
     }
 }
 
-const fn mempool_first_seen_unix_seconds(mempool: &wallet::MempoolEntry) -> u64 {
+const fn mempool_first_seen_unix_seconds(mempool: &chain::MempoolEntry) -> u64 {
     mempool.first_seen_unix_millis / 1_000
 }
 
-fn transaction_status(location: Option<&wallet::TransactionLocation>) -> &'static str {
+fn transaction_status(location: Option<&chain::TransactionLocation>) -> &'static str {
     match location.and_then(|location| location.location.as_ref()) {
         Some(transaction_location::Location::Mined(_)) => "mined",
         Some(transaction_location::Location::InMempool(_)) => "mempool",
@@ -15071,7 +15069,7 @@ struct CipherscanBlockHeaderFields {
 
 fn cipherscan_block_header_fields(
     network: Network,
-    header: &wallet::BlockHeader,
+    header: &chain::BlockHeader,
 ) -> Result<CipherscanBlockHeaderFields, CipherscanRestError> {
     let mut rpc_nonce = header.nonce.clone();
     rpc_nonce.reverse();
@@ -15315,7 +15313,7 @@ fn halving_json(subsidy_summary: &ChainSubsidySummary) -> Value {
 fn network_supply_json(
     chain_name: &str,
     active_upgrade: &str,
-    pools: &[wallet::ChainValuePool],
+    pools: &[chain::ChainValuePool],
 ) -> Result<Value, CipherscanRestError> {
     validate_value_pools(pools)?;
     if !value_pools_are_complete(pools) {
@@ -15716,8 +15714,8 @@ mod tests {
     const SAMPLE_BLOCK_HASH: &str =
         "00000000000000000000000000000000000000000000000000000000000000ab";
 
-    fn value_pool_test_source_tip(height: u32) -> wallet::BlockTip {
-        wallet::BlockTip {
+    fn value_pool_test_source_tip(height: u32) -> chain::BlockTip {
+        chain::BlockTip {
             height,
             hash: SAMPLE_BLOCK_HASH.to_owned(),
         }
@@ -16300,10 +16298,10 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error>> {
         let (realtime_sender, mut realtime_events) = broadcast::channel(4);
         let opaque_transaction_id = "ee".repeat(32);
-        let added = wallet::MempoolEventEnvelope {
+        let added = chain::MempoolEventEnvelope {
             event: Some(mempool_event_envelope::Event::Added(
-                wallet::MempoolAddedEvent {
-                    entry: Some(wallet::MempoolEntry {
+                chain::MempoolAddedEvent {
+                    entry: Some(chain::MempoolEntry {
                         transaction_id: opaque_transaction_id.clone(),
                         raw_transaction_bytes: vec![0xFF; 4],
                         compact_transaction_data: None,
@@ -16313,9 +16311,9 @@ mod tests {
             )),
             ..Default::default()
         };
-        let invalidated = wallet::MempoolEventEnvelope {
+        let invalidated = chain::MempoolEventEnvelope {
             event: Some(mempool_event_envelope::Event::Invalidated(
-                wallet::MempoolInvalidatedEvent {
+                chain::MempoolInvalidatedEvent {
                     transaction_id: opaque_transaction_id.clone(),
                     ..Default::default()
                 },
@@ -16344,11 +16342,11 @@ mod tests {
         let parsed_facts = zinder_source::decode::decode_transaction(&raw_transaction_bytes)?
             .public_facts(None, &activations)?;
         let transaction_id = encode_rpc_transaction_id_hex(parsed_facts.transaction_id);
-        let entry = wallet::MempoolEntry {
+        let entry = chain::MempoolEntry {
             transaction_id: transaction_id.clone(),
             raw_transaction_bytes,
             first_seen_unix_millis: 1_783_677_045_999,
-            transparent_outputs: vec![wallet::TransparentMempoolOutput {
+            transparent_outputs: vec![chain::TransparentMempoolOutput {
                 value_zat: 25_000,
                 ..Default::default()
             }],
@@ -16413,20 +16411,20 @@ mod tests {
             cursor: vec![1, 2, 3],
             chain_epoch_id: 7,
             chain_epoch_created_at_millis: 1_700_000_000_000,
-            visible_tip: Some(wallet::BlockTip {
+            visible_tip: Some(chain::BlockTip {
                 height: 101,
                 hash: SAMPLE_BLOCK_HASH.to_owned(),
             }),
-            settled_tip: Some(wallet::BlockTip {
+            settled_tip: Some(chain::BlockTip {
                 height: 95,
                 hash: SAMPLE_BLOCK_HASH.to_owned(),
             }),
-            reverted: Some(wallet::ChainRangeReverted {
+            reverted: Some(chain::ChainRangeReverted {
                 chain_epoch: None,
                 start_height: 98,
                 end_height: 100,
             }),
-            committed: Some(wallet::ChainEpochCommitted {
+            committed: Some(chain::ChainEpochCommitted {
                 chain_epoch: None,
                 start_height: 98,
                 end_height: 101,
@@ -16459,7 +16457,7 @@ mod tests {
             privacy_shape: explorer::PrivacyShape::Mixed as i32,
             ..Default::default()
         };
-        let mempool = wallet::MempoolEntry {
+        let mempool = chain::MempoolEntry {
             raw_transaction_bytes: vec![0, 1],
             first_seen_unix_millis: 1_700_000_000_000,
             ..Default::default()
@@ -16468,7 +16466,7 @@ mod tests {
             transparent_outputs: vec![
                 explorer::TransparentOutput {
                     output_index: 0,
-                    output: Some(wallet::TransparentOutput {
+                    output: Some(chain::TransparentOutput {
                         value_zat: 25_000_000,
                         script_pub_key,
                     }),
@@ -16476,7 +16474,7 @@ mod tests {
                 },
                 explorer::TransparentOutput {
                     output_index: 1,
-                    output: Some(wallet::TransparentOutput {
+                    output: Some(chain::TransparentOutput {
                         value_zat: 75_000_000,
                         script_pub_key: vec![0x51],
                     }),
@@ -16515,18 +16513,18 @@ mod tests {
 
     #[test]
     fn confirmed_transaction_location_rejects_mempool_transactions() {
-        let unconfirmed_location = wallet::TransactionLocation {
+        let unconfirmed_location = chain::TransactionLocation {
             location: Some(transaction_location::Location::InMempool(
-                wallet::MempoolEntry {
+                chain::MempoolEntry {
                     raw_transaction_bytes: vec![0, 1],
                     first_seen_unix_millis: 1_700_000_000_000,
                     ..Default::default()
                 },
             )),
         };
-        let confirmed_location = wallet::TransactionLocation {
+        let confirmed_location = chain::TransactionLocation {
             location: Some(transaction_location::Location::Mined(
-                wallet::MinedTransaction::default(),
+                chain::MinedTransaction::default(),
             )),
         };
 
@@ -16651,7 +16649,7 @@ mod tests {
             zip317_conventional_fee_zat: Some(10_000),
             transparent_inputs: vec![explorer::TransparentInput {
                 input_index: 0,
-                spent_outpoint: Some(wallet::OutPoint {
+                spent_outpoint: Some(chain::OutPoint {
                     transaction_id: "ab".repeat(32),
                     output_index: 4,
                 }),
@@ -16660,18 +16658,18 @@ mod tests {
             }],
             transparent_outputs: vec![explorer::TransparentOutput {
                 output_index: 0,
-                output: Some(wallet::TransparentOutput {
+                output: Some(chain::TransparentOutput {
                     value_zat: 125_000_000,
                     script_pub_key: script_pub_key.to_vec(),
                 }),
-                spent_by: Some(wallet::TransparentSpend {
-                    spent_outpoint: Some(wallet::OutPoint {
+                spent_by: Some(chain::TransparentSpend {
+                    spent_outpoint: Some(chain::OutPoint {
                         transaction_id: SAMPLE_TRANSACTION_ID.to_owned(),
                         output_index: 0,
                     }),
                     spending_transaction_id: "cd".repeat(32),
                     input_index: 1,
-                    spending_block: Some(wallet::BlockTip {
+                    spending_block: Some(chain::BlockTip {
                         height: 43,
                         hash: "ef".repeat(32),
                     }),
@@ -16810,7 +16808,7 @@ mod tests {
         let response = explorer::TransactionDetailResponse {
             transparent_inputs: vec![explorer::TransparentInput {
                 input_index: 0,
-                spent_outpoint: Some(wallet::OutPoint {
+                spent_outpoint: Some(chain::OutPoint {
                     transaction_id: "ab".repeat(32),
                     output_index: 4,
                 }),
@@ -17393,13 +17391,13 @@ mod tests {
                 }),
                 ..Default::default()
             }),
-            transparent_outputs: vec![wallet::TransparentOutput {
+            transparent_outputs: vec![chain::TransparentOutput {
                 value_zat: 137_500_000,
                 script_pub_key: script_pub_key.clone(),
             }],
             transparent_inputs: vec![explorer::TransparentInput {
                 input_index: 0,
-                spent_outpoint: Some(wallet::OutPoint {
+                spent_outpoint: Some(chain::OutPoint {
                     transaction_id: "ab".repeat(32),
                     output_index: 3,
                 }),
@@ -17460,7 +17458,7 @@ mod tests {
             }),
             transparent_inputs: vec![explorer::TransparentInput {
                 input_index: 0,
-                spent_outpoint: Some(wallet::OutPoint {
+                spent_outpoint: Some(chain::OutPoint {
                     transaction_id: "ab".repeat(32),
                     output_index: 3,
                 }),
@@ -17513,7 +17511,7 @@ mod tests {
             block_hash: SAMPLE_BLOCK_HASH.to_owned(),
             ..Default::default()
         };
-        let header = wallet::BlockHeader::default();
+        let header = chain::BlockHeader::default();
         let header_fields = CipherscanBlockHeaderFields {
             difficulty: 1.0,
             bits: "1f07ffff".to_owned(),
@@ -17556,7 +17554,7 @@ mod tests {
             block_hash: SAMPLE_BLOCK_HASH.to_owned(),
             ..Default::default()
         };
-        let header = wallet::BlockHeader::default();
+        let header = chain::BlockHeader::default();
         let header_fields = CipherscanBlockHeaderFields {
             difficulty: 1.0,
             bits: "1f07ffff".to_owned(),
@@ -17893,7 +17891,7 @@ mod tests {
     async fn broadcast_response_preserves_cipherscan_success_duplicate_and_queued_contracts()
     -> Result<(), Box<dyn std::error::Error>> {
         let accepted = broadcast_response(Some(broadcast_transaction_response::Outcome::Accepted(
-            wallet::BroadcastAccepted {
+            chain::BroadcastAccepted {
                 transaction_id: SAMPLE_TRANSACTION_ID.to_owned(),
             },
         )));
@@ -17903,7 +17901,7 @@ mod tests {
         assert_eq!(accepted_body["txid"], json!(SAMPLE_TRANSACTION_ID));
 
         let duplicate = broadcast_response(Some(
-            broadcast_transaction_response::Outcome::Duplicate(wallet::BroadcastDuplicate {
+            broadcast_transaction_response::Outcome::Duplicate(chain::BroadcastDuplicate {
                 error_code: Some(-27),
                 message: String::from("transaction already in block chain"),
             }),
@@ -17921,7 +17919,7 @@ mod tests {
         assert!(duplicate_body.get("txid").is_none());
 
         let queued = broadcast_response(Some(broadcast_transaction_response::Outcome::Queued(
-            wallet::BroadcastQueued {
+            chain::BroadcastQueued {
                 message: String::from("transaction is already queued"),
             },
         )));
@@ -17940,7 +17938,7 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error>> {
         let invalid = broadcast_response(Some(
             broadcast_transaction_response::Outcome::InvalidEncoding(
-                wallet::BroadcastInvalidEncoding {
+                chain::BroadcastInvalidEncoding {
                     error_code: Some(-22),
                     message: String::from("TX decode failed"),
                 },
@@ -17952,10 +17950,10 @@ mod tests {
         assert_eq!(invalid_body["reason"], json!("invalid_encoding"));
 
         let rejected = broadcast_response(Some(broadcast_transaction_response::Outcome::Rejected(
-            wallet::BroadcastRejected {
+            chain::BroadcastRejected {
                 error_code: Some(-26),
                 message: String::from("bad-txns"),
-                kind: wallet::BroadcastRejectionReason::InvalidSignature as i32,
+                kind: chain::BroadcastRejectionReason::InvalidSignature as i32,
             },
         )));
         let (rejected_status, rejected_body) = read_json_response(rejected).await?;
@@ -17963,11 +17961,11 @@ mod tests {
         assert_eq!(rejected_body["success"], json!(false));
         assert_eq!(
             rejected_body["reason"],
-            json!(wallet::BroadcastRejectionReason::InvalidSignature as i32),
+            json!(chain::BroadcastRejectionReason::InvalidSignature as i32),
         );
 
         let unknown = broadcast_response(Some(broadcast_transaction_response::Outcome::Unknown(
-            wallet::BroadcastUnknown {
+            chain::BroadcastUnknown {
                 error_code: Some(-1),
                 message: String::from("unclassified node response"),
             },
@@ -18687,7 +18685,7 @@ mod tests {
         let payout = |format, commitment| explorer::DisplacedBlockPostQuantumCoinbaseOutput {
             output_index: 0,
             value_zat: 625_000_000,
-            lock: Some(wallet::PostQuantumLock {
+            lock: Some(chain::PostQuantumLock {
                 format,
                 scheme: 1,
                 commitment,
@@ -18769,7 +18767,7 @@ mod tests {
     fn network_health_json_marks_the_zinder_query_plane_as_ready() {
         let health = network_health_json(
             &explorer::ServerInfoResponse::default(),
-            &wallet::ServerInfoResponse::default(),
+            &chain::ServerInfoResponse::default(),
         );
 
         assert_eq!(health["success"], json!(true));
@@ -18788,7 +18786,7 @@ mod tests {
 
     #[test]
     fn blockchain_info_json_preserves_getblockchaininfo_shape() {
-        let tip = wallet::BlockId {
+        let tip = chain::BlockId {
             height: 42,
             block_hash: SAMPLE_BLOCK_HASH.to_owned(),
         };
@@ -18860,7 +18858,7 @@ mod tests {
                 bits: 0x1f34_bb90,
                 coinbase: Some(explorer::CoinbaseTransactionSummary {
                     transaction_id: SAMPLE_TRANSACTION_ID.to_owned(),
-                    transparent_outputs: vec![wallet::TransparentOutput {
+                    transparent_outputs: vec![chain::TransparentOutput {
                         value_zat: 137_500_000,
                         script_pub_key,
                     }],
@@ -19009,7 +19007,7 @@ mod tests {
 
     #[test]
     fn block_header_fields_preserve_cipherscan_difficulty_encoding() {
-        let header = wallet::BlockHeader {
+        let header = chain::BlockHeader {
             bits: 0x1f34_bb90,
             nonce: vec![0x67, 0x00, 0x01],
             ..Default::default()
@@ -19575,10 +19573,10 @@ mod tests {
         ));
     }
 
-    fn address_activity_epoch(chain_epoch_id: u64, height: u32) -> wallet::ChainEpoch {
-        wallet::ChainEpoch {
+    fn address_activity_epoch(chain_epoch_id: u64, height: u32) -> chain::ChainEpoch {
+        chain::ChainEpoch {
             chain_epoch_id,
-            visible_tip: Some(wallet::BlockTip {
+            visible_tip: Some(chain::BlockTip {
                 height,
                 hash: SAMPLE_BLOCK_HASH.to_owned(),
             }),
@@ -19587,18 +19585,18 @@ mod tests {
     }
 
     fn address_activity_response(
-        chain_epoch: wallet::ChainEpoch,
+        chain_epoch: chain::ChainEpoch,
         summary: explorer::TransparentAddressSummary,
         entries: Vec<explorer::TransparentAddressActivityEntry>,
     ) -> explorer::TransparentAddressActivityResponse {
         let height = chain_epoch.visible_tip.as_ref().map_or(0, |tip| tip.height);
         explorer::TransparentAddressActivityResponse {
             freshness: Some(explorer::ExplorerFreshness {
-                chain_view: Some(wallet::ChainView {
+                chain_view: Some(chain::ChainView {
                     indexed_tip: chain_epoch
                         .visible_tip
                         .clone()
-                        .map(|tip| wallet::IndexedTip {
+                        .map(|tip| chain::IndexedTip {
                             tip: Some(tip),
                             block_time_unix_seconds: 0,
                         }),
@@ -19816,7 +19814,7 @@ mod tests {
     fn rich_list_shows_an_unnamed_post_quantum_key_without_an_address()
     -> Result<(), CipherscanRestError> {
         let mut ranking = complete_rich_list_ranking();
-        let unnamed = wallet::PostQuantumLock {
+        let unnamed = chain::PostQuantumLock {
             format: 1,
             ..post_quantum_lock()
         };
@@ -19839,13 +19837,13 @@ mod tests {
 
     fn rich_list_freshness(visible_tip_height: u32) -> explorer::ExplorerFreshness {
         explorer::ExplorerFreshness {
-            chain_view: Some(wallet::ChainView {
-                chain_epoch: Some(wallet::ChainEpoch {
-                    visible_tip: Some(wallet::BlockTip {
+            chain_view: Some(chain::ChainView {
+                chain_epoch: Some(chain::ChainEpoch {
+                    visible_tip: Some(chain::BlockTip {
                         height: visible_tip_height,
                         hash: SAMPLE_BLOCK_HASH.to_owned(),
                     }),
-                    settled_tip: Some(wallet::BlockTip {
+                    settled_tip: Some(chain::BlockTip {
                         height: visible_tip_height,
                         hash: SAMPLE_BLOCK_HASH.to_owned(),
                     }),
@@ -19939,7 +19937,7 @@ mod tests {
         let ranking = complete_rich_list_ranking();
         let value_pools = explorer::ValuePoolSummaryResponse {
             freshness: None,
-            pools: vec![wallet::ChainValuePool {
+            pools: vec![chain::ChainValuePool {
                 id: String::from("transparent"),
                 monitored: true,
                 chain_value_zat: Some(8_500_000_000_000_000),
@@ -20026,7 +20024,7 @@ mod tests {
         let ranking = complete_rich_list_ranking();
         let value_pools = explorer::ValuePoolSummaryResponse {
             freshness: None,
-            pools: vec![wallet::ChainValuePool {
+            pools: vec![chain::ChainValuePool {
                 id: String::from("transparent"),
                 monitored: true,
                 chain_value_zat: Some(7_999_999_999_999_999),
@@ -20060,7 +20058,7 @@ mod tests {
         let ranking = complete_rich_list_ranking();
         let value_pools = explorer::ValuePoolSummaryResponse {
             freshness: None,
-            pools: vec![wallet::ChainValuePool {
+            pools: vec![chain::ChainValuePool {
                 id: String::from("transparent"),
                 monitored: true,
                 chain_value_zat: None,
@@ -20090,7 +20088,7 @@ mod tests {
             ))
         ));
 
-        summary.source_tip = Some(wallet::BlockTip {
+        summary.source_tip = Some(chain::BlockTip {
             height: 200,
             hash: "ff".repeat(32),
         });
@@ -20109,12 +20107,12 @@ mod tests {
     fn transparent_supply_breakdown_rejects_mismatched_chain_tips() {
         let ranking = complete_rich_list_ranking();
         let value_pools = explorer::ValuePoolSummaryResponse {
-            pools: vec![wallet::ChainValuePool {
+            pools: vec![chain::ChainValuePool {
                 id: String::from("transparent"),
                 monitored: true,
                 chain_value_zat: Some(8_500_000_000_000_000),
             }],
-            source_tip: Some(wallet::BlockTip {
+            source_tip: Some(chain::BlockTip {
                 height: 200,
                 hash: "ff".repeat(32),
             }),
@@ -20132,8 +20130,8 @@ mod tests {
     #[test]
     fn block_header_tip_validation_rejects_same_height_reorg_hash() {
         let expected_tip = value_pool_test_source_tip(200);
-        let matching_header = wallet::BlockHeader {
-            block_id: Some(wallet::BlockId {
+        let matching_header = chain::BlockHeader {
+            block_id: Some(chain::BlockId {
                 height: 200,
                 block_hash: expected_tip.hash.clone(),
             }),
@@ -20141,8 +20139,8 @@ mod tests {
         };
         assert!(validate_block_header_tip(&matching_header, &expected_tip).is_ok());
 
-        let reorged_header = wallet::BlockHeader {
-            block_id: Some(wallet::BlockId {
+        let reorged_header = chain::BlockHeader {
+            block_id: Some(chain::BlockId {
                 height: 200,
                 block_hash: "ff".repeat(32),
             }),
@@ -20851,32 +20849,32 @@ mod tests {
         let summary = explorer::ValuePoolSummaryResponse {
             freshness: Some(rich_list_freshness(10)),
             pools: vec![
-                wallet::ChainValuePool {
+                chain::ChainValuePool {
                     id: String::from("transparent"),
                     monitored: true,
                     chain_value_zat: Some(1_000),
                 },
-                wallet::ChainValuePool {
+                chain::ChainValuePool {
                     id: String::from("sprout"),
                     monitored: true,
                     chain_value_zat: Some(20),
                 },
-                wallet::ChainValuePool {
+                chain::ChainValuePool {
                     id: String::from("sapling"),
                     monitored: true,
                     chain_value_zat: Some(30),
                 },
-                wallet::ChainValuePool {
+                chain::ChainValuePool {
                     id: String::from("orchard"),
                     monitored: true,
                     chain_value_zat: Some(40),
                 },
-                wallet::ChainValuePool {
+                chain::ChainValuePool {
                     id: String::from("ironwood"),
                     monitored: true,
                     chain_value_zat: Some(50),
                 },
-                wallet::ChainValuePool {
+                chain::ChainValuePool {
                     id: String::from("lockbox"),
                     monitored: true,
                     chain_value_zat: Some(60),
@@ -20979,32 +20977,32 @@ mod tests {
         let summary = explorer::ValuePoolSummaryResponse {
             freshness: Some(rich_list_freshness(10)),
             pools: vec![
-                wallet::ChainValuePool {
+                chain::ChainValuePool {
                     id: "transparent".to_owned(),
                     monitored: true,
                     chain_value_zat: Some(1_000),
                 },
-                wallet::ChainValuePool {
+                chain::ChainValuePool {
                     id: "sprout".to_owned(),
                     monitored: true,
                     chain_value_zat: Some(20),
                 },
-                wallet::ChainValuePool {
+                chain::ChainValuePool {
                     id: "sapling".to_owned(),
                     monitored: true,
                     chain_value_zat: Some(100),
                 },
-                wallet::ChainValuePool {
+                chain::ChainValuePool {
                     id: "orchard".to_owned(),
                     monitored: true,
                     chain_value_zat: Some(40),
                 },
-                wallet::ChainValuePool {
+                chain::ChainValuePool {
                     id: "ironwood".to_owned(),
                     monitored: true,
                     chain_value_zat: Some(50),
                 },
-                wallet::ChainValuePool {
+                chain::ChainValuePool {
                     id: "lockbox".to_owned(),
                     monitored: true,
                     chain_value_zat: Some(60),
@@ -21119,32 +21117,32 @@ mod tests {
         let summary = explorer::ValuePoolSummaryResponse {
             freshness: Some(rich_list_freshness(10)),
             pools: vec![
-                wallet::ChainValuePool {
+                chain::ChainValuePool {
                     id: String::from("transparent"),
                     monitored: true,
                     chain_value_zat: Some(0),
                 },
-                wallet::ChainValuePool {
+                chain::ChainValuePool {
                     id: String::from("sprout"),
                     monitored: true,
                     chain_value_zat: None,
                 },
-                wallet::ChainValuePool {
+                chain::ChainValuePool {
                     id: String::from("sapling"),
                     monitored: true,
                     chain_value_zat: Some(0),
                 },
-                wallet::ChainValuePool {
+                chain::ChainValuePool {
                     id: String::from("orchard"),
                     monitored: true,
                     chain_value_zat: Some(0),
                 },
-                wallet::ChainValuePool {
+                chain::ChainValuePool {
                     id: String::from("ironwood"),
                     monitored: true,
                     chain_value_zat: Some(0),
                 },
-                wallet::ChainValuePool {
+                chain::ChainValuePool {
                     id: String::from("lockbox"),
                     monitored: true,
                     chain_value_zat: Some(0),
@@ -21176,8 +21174,8 @@ mod tests {
         Ok(())
     }
 
-    fn value_pools_with_unknown_pool(unknown_pool_zat: i64) -> Vec<wallet::ChainValuePool> {
-        let known_pool = |id: &str, chain_value_zat: i64| wallet::ChainValuePool {
+    fn value_pools_with_unknown_pool(unknown_pool_zat: i64) -> Vec<chain::ChainValuePool> {
+        let known_pool = |id: &str, chain_value_zat: i64| chain::ChainValuePool {
             id: id.to_owned(),
             monitored: true,
             chain_value_zat: Some(chain_value_zat),
@@ -21340,12 +21338,12 @@ mod tests {
     /// FDLDF lockbox as a seventh.
     fn known_value_pools(
         fdldf_zat: Option<u64>,
-    ) -> Result<Vec<wallet::ChainValuePool>, CipherscanRestError> {
+    ) -> Result<Vec<chain::ChainValuePool>, CipherscanRestError> {
         KNOWN_POOL_VALUES_ZAT
             .into_iter()
             .chain(fdldf_zat.map(|fdldf_zat| ("fdldf", fdldf_zat)))
             .map(|(id, value_zat)| {
-                Ok(wallet::ChainValuePool {
+                Ok(chain::ChainValuePool {
                     id: id.to_owned(),
                     monitored: true,
                     chain_value_zat: Some(i64::try_from(value_zat).map_err(|_| {
@@ -21491,7 +21489,7 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error>> {
         let unvalued_sapling = value_pools_with_unknown_pool(200)
             .into_iter()
-            .map(|pool| wallet::ChainValuePool {
+            .map(|pool| chain::ChainValuePool {
                 chain_value_zat: if pool.id == "sapling" {
                     None
                 } else {
@@ -21608,37 +21606,37 @@ mod tests {
     #[test]
     fn network_supply_json_rejects_unvalued_monitored_unknown_pool() {
         let pools = vec![
-            wallet::ChainValuePool {
+            chain::ChainValuePool {
                 id: String::from("transparent"),
                 monitored: true,
                 chain_value_zat: Some(1_000),
             },
-            wallet::ChainValuePool {
+            chain::ChainValuePool {
                 id: String::from("sprout"),
                 monitored: true,
                 chain_value_zat: Some(0),
             },
-            wallet::ChainValuePool {
+            chain::ChainValuePool {
                 id: String::from("sapling"),
                 monitored: true,
                 chain_value_zat: Some(0),
             },
-            wallet::ChainValuePool {
+            chain::ChainValuePool {
                 id: String::from("orchard"),
                 monitored: true,
                 chain_value_zat: Some(0),
             },
-            wallet::ChainValuePool {
+            chain::ChainValuePool {
                 id: String::from("ironwood"),
                 monitored: true,
                 chain_value_zat: Some(0),
             },
-            wallet::ChainValuePool {
+            chain::ChainValuePool {
                 id: String::from("lockbox"),
                 monitored: true,
                 chain_value_zat: Some(0),
             },
-            wallet::ChainValuePool {
+            chain::ChainValuePool {
                 id: String::from("future-pool"),
                 monitored: true,
                 chain_value_zat: None,
@@ -21656,18 +21654,18 @@ mod tests {
     #[test]
     fn value_pool_validation_rejects_duplicate_ids_and_negative_values() {
         let duplicate_ids = vec![
-            wallet::ChainValuePool {
+            chain::ChainValuePool {
                 id: String::from("transparent"),
                 monitored: true,
                 chain_value_zat: Some(0),
             },
-            wallet::ChainValuePool {
+            chain::ChainValuePool {
                 id: String::from("transparent"),
                 monitored: true,
                 chain_value_zat: Some(1),
             },
         ];
-        let negative_value = vec![wallet::ChainValuePool {
+        let negative_value = vec![chain::ChainValuePool {
             id: String::from("transparent"),
             monitored: true,
             chain_value_zat: Some(-1),
@@ -21802,12 +21800,12 @@ mod tests {
         let summary = explorer::ValuePoolSummaryResponse {
             freshness: None,
             pools: vec![
-                wallet::ChainValuePool {
+                chain::ChainValuePool {
                     id: String::from("orchard"),
                     monitored: true,
                     chain_value_zat: Some(800),
                 },
-                wallet::ChainValuePool {
+                chain::ChainValuePool {
                     id: String::from("ironwood"),
                     monitored: true,
                     chain_value_zat: Some(200),
@@ -22205,14 +22203,14 @@ mod tests {
                     }),
                     ..Default::default()
                 }),
-                location: Some(wallet::TransactionLocation {
+                location: Some(chain::TransactionLocation {
                     location: Some(transaction_location::Location::Mined(
-                        wallet::MinedTransaction {
-                            location: Some(wallet::MinedBlockLocation {
+                        chain::MinedTransaction {
+                            location: Some(chain::MinedBlockLocation {
                                 block_height: 133,
                                 ..Default::default()
                             }),
-                            chain_context: Some(wallet::MinedTransactionChainContext {
+                            chain_context: Some(chain::MinedTransactionChainContext {
                                 block_time: 1_700_000_133,
                                 ..Default::default()
                             }),
@@ -22222,7 +22220,7 @@ mod tests {
                 }),
                 paid_fee_zat,
                 transparent_outputs: vec![explorer::TransparentOutput {
-                    output: Some(zinder_proto::v1::wallet::TransparentOutput {
+                    output: Some(zinder_proto::v1::chain::TransparentOutput {
                         value_zat: output_zat,
                         ..Default::default()
                     }),
@@ -22296,32 +22294,32 @@ mod tests {
         let value_pool_summary = explorer::ValuePoolSummaryResponse {
             freshness: Some(rich_list_freshness(200)),
             pools: vec![
-                wallet::ChainValuePool {
+                chain::ChainValuePool {
                     id: "transparent".to_owned(),
                     monitored: true,
                     chain_value_zat: Some(800_000_000),
                 },
-                wallet::ChainValuePool {
+                chain::ChainValuePool {
                     id: "sprout".to_owned(),
                     monitored: true,
                     chain_value_zat: Some(10_000_000),
                 },
-                wallet::ChainValuePool {
+                chain::ChainValuePool {
                     id: "sapling".to_owned(),
                     monitored: true,
                     chain_value_zat: Some(20_000_000),
                 },
-                wallet::ChainValuePool {
+                chain::ChainValuePool {
                     id: "orchard".to_owned(),
                     monitored: true,
                     chain_value_zat: Some(30_000_000),
                 },
-                wallet::ChainValuePool {
+                chain::ChainValuePool {
                     id: "ironwood".to_owned(),
                     monitored: true,
                     chain_value_zat: Some(0),
                 },
-                wallet::ChainValuePool {
+                chain::ChainValuePool {
                     id: "lockbox".to_owned(),
                     monitored: true,
                     chain_value_zat: Some(40_000_000),
@@ -22791,8 +22789,8 @@ mod tests {
     #[test]
     fn common_amounts_requires_complete_matching_native_context() {
         let response = |epoch_id| explorer::ExplorerFreshness {
-            chain_view: Some(wallet::ChainView {
-                chain_epoch: Some(wallet::ChainEpoch {
+            chain_view: Some(chain::ChainView {
+                chain_epoch: Some(chain::ChainEpoch {
                     chain_epoch_id: epoch_id,
                     ..Default::default()
                 }),
@@ -23453,7 +23451,7 @@ mod tests {
 
     #[test]
     fn value_pool_row_uses_cipherscan_supply_shape() {
-        let pool = wallet::ChainValuePool {
+        let pool = chain::ChainValuePool {
             id: "orchard".to_owned(),
             monitored: true,
             chain_value_zat: Some(123_456_789),
@@ -23469,7 +23467,7 @@ mod tests {
 
     #[test]
     fn value_pool_row_preserves_absent_pool_values() {
-        let pool = wallet::ChainValuePool {
+        let pool = chain::ChainValuePool {
             id: "future-pool".to_owned(),
             monitored: false,
             chain_value_zat: None,
@@ -23529,8 +23527,8 @@ mod tests {
             .collect()
     }
 
-    fn post_quantum_lock() -> wallet::PostQuantumLock {
-        wallet::PostQuantumLock {
+    fn post_quantum_lock() -> chain::PostQuantumLock {
+        chain::PostQuantumLock {
             format: 0,
             scheme: 1,
             commitment: vec![0x5a; 32],
@@ -23620,7 +23618,7 @@ mod tests {
         response.transparent_inputs.clear();
         response.post_quantum_inputs = vec![explorer::PostQuantumInput {
             input_index: 0,
-            spent_outpoint: Some(wallet::OutPoint {
+            spent_outpoint: Some(chain::OutPoint {
                 transaction_id: "ab".repeat(32),
                 output_index: 7,
             }),
@@ -23658,13 +23656,13 @@ mod tests {
             transaction_index: 1,
             transaction_id: SAMPLE_TRANSACTION_ID.to_owned(),
             public_facts: Some(version_7_facts(2, 2)),
-            transparent_outputs: vec![wallet::TransparentOutput {
+            transparent_outputs: vec![chain::TransparentOutput {
                 value_zat: 1_000,
                 script_pub_key: script_pub_key.clone(),
             }],
             transparent_inputs: vec![explorer::TransparentInput {
                 input_index: 0,
-                spent_outpoint: Some(wallet::OutPoint {
+                spent_outpoint: Some(chain::OutPoint {
                     transaction_id: "ab".repeat(32),
                     output_index: 0,
                 }),
@@ -23679,7 +23677,7 @@ mod tests {
             }],
             post_quantum_inputs: vec![explorer::PostQuantumInput {
                 input_index: 0,
-                spent_outpoint: Some(wallet::OutPoint {
+                spent_outpoint: Some(chain::OutPoint {
                     transaction_id: "ab".repeat(32),
                     output_index: 1,
                 }),
@@ -23716,7 +23714,7 @@ mod tests {
         explorer::PostQuantumOutput {
             output_index,
             value_zat: 700,
-            lock: Some(wallet::PostQuantumLock {
+            lock: Some(chain::PostQuantumLock {
                 format: 1,
                 ..post_quantum_lock()
             }),
@@ -23736,7 +23734,7 @@ mod tests {
         let mut response = canonical_spent_transaction_detail_response(&script_pub_key);
         response.post_quantum_outputs = vec![unnamed_post_quantum_output(1)];
         let facts = version_7_facts(1, 2);
-        let mempool = wallet::MempoolEntry {
+        let mempool = chain::MempoolEntry {
             raw_transaction_bytes: vec![0, 1],
             first_seen_unix_millis: 1_700_000_000_000,
             ..Default::default()
@@ -23745,7 +23743,7 @@ mod tests {
             transaction_index: 1,
             transaction_id: SAMPLE_TRANSACTION_ID.to_owned(),
             public_facts: Some(version_7_facts(0, 2)),
-            transparent_outputs: vec![wallet::TransparentOutput {
+            transparent_outputs: vec![chain::TransparentOutput {
                 value_zat: 1_000,
                 script_pub_key: script_pub_key.to_vec(),
             }],
@@ -23791,7 +23789,7 @@ mod tests {
         let mut detail = canonical_spent_transaction_detail_response(&[0x51]);
         detail.post_quantum_inputs = vec![explorer::PostQuantumInput {
             input_index: 0,
-            spent_outpoint: Some(wallet::OutPoint {
+            spent_outpoint: Some(chain::OutPoint {
                 transaction_id: "ab".repeat(32),
                 output_index: 1,
             }),

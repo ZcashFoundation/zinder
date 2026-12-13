@@ -49,7 +49,7 @@ the serving path answered.
    [target rules](../reference/metrics.md#signals-worth-alerting-on). Configure
    a receiver and exercise delivery to the on-call operator.
 5. Probe a safe read from the consumer network, for example
-   `WalletQuery.VisibleTipBlock` or lightwalletd `GetLatestBlock`. Where
+   `ChainIndex.VisibleTipBlock` or lightwalletd `GetLatestBlock`. Where
    Explorer is enabled, probe a block-detail read that traverses its wallet
    dependency. Record synthetic traffic separately at the caller. For each
    node, observe chain height, headers, peers, sync/verification progress,

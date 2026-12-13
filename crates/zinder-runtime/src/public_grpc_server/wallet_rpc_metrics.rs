@@ -20,7 +20,7 @@ use tower::{Layer, Service};
 use zinder_proto::{
     ZINDER_ERROR_DOMAIN,
     compat::lightwalletd,
-    v1::{ops::ErrorReason, wallet},
+    v1::{chain, ops::ErrorReason, wallet},
 };
 
 use crate::logging::{WalletRpcCompletion, log_wallet_rpc_completion, wallet_rpc_log_enabled};
@@ -43,8 +43,9 @@ pub(crate) const RANGE_DURATION: &str = "zinder_wallet_rpc_block_range_duration_
 /// outcomes. Place it inside transport translation, before admission.
 #[derive(Clone, Copy, Debug)]
 pub enum WalletRpcMetricsLayer {
-    /// The native `WalletQuery` service.
-    WalletQuery,
+    /// The native `ChainIndex` and `WalletIndex` services, which share one
+    /// listener.
+    NativeIndex,
     /// Either serving mode of the lightwalletd `CompactTxStreamer` service.
     Lightwalletd,
 }
@@ -58,76 +59,103 @@ enum RpcShape {
     CompactRangeWithHeader,
 }
 
+type MethodTable = &'static [(&'static str, RpcShape)];
+
+const CHAIN_INDEX_METHODS: MethodTable = {
+    use RpcShape::{BlockRange, CompactRangeWithHeader, Stream, Unary};
+    &[
+        ("VisibleTipBlock", Unary),
+        ("SettledTipBlock", Unary),
+        ("BlockIdBySelector", Unary),
+        ("BlockHeaderBySelector", Unary),
+        ("CompactBlock", Unary),
+        ("CompactBlocksInRange", CompactRangeWithHeader),
+        ("CompactNullifiersInRange", CompactRangeWithHeader),
+        ("StandardFee", Unary),
+        ("FullBlock", Unary),
+        ("FullBlocksInRange", BlockRange),
+        ("Transaction", Unary),
+        ("TreeStateAtHeight", Unary),
+        ("LatestTreeStateCheckpoint", Unary),
+        ("SubtreeRoots", Unary),
+        ("BroadcastTransaction", Unary),
+        ("ChainEvents", Stream),
+        ("MempoolSnapshot", Unary),
+        ("MempoolEvents", Stream),
+        ("ChainValuePoolsAtTip", Unary),
+        ("ServerInfo", Unary),
+        ("NetworkUpgradeActivations", Unary),
+    ]
+};
+
+const WALLET_INDEX_METHODS: MethodTable = {
+    use RpcShape::{Stream, Unary};
+    &[
+        ("TransparentAddressUnspentOutputs", Stream),
+        ("TransparentAddressBalances", Unary),
+        ("TransparentAddressesUnspentOutputs", Stream),
+        ("TransparentAddressTxIdsInRange", Stream),
+        ("TransparentOutpointSpendStatus", Unary),
+        ("TransparentAddressChainEvents", Stream),
+    ]
+};
+
+const LIGHTWALLETD_METHODS: MethodTable = {
+    use RpcShape::{BlockRange, Stream, Unary, Upload};
+    &[
+        ("GetLatestBlock", Unary),
+        ("GetBlock", Unary),
+        ("GetBlockNullifiers", Unary),
+        ("GetBlockRange", BlockRange),
+        ("GetBlockRangeNullifiers", BlockRange),
+        ("GetTransaction", Unary),
+        ("SendTransaction", Unary),
+        ("GetTaddressTxids", Stream),
+        ("GetTaddressTransactions", Stream),
+        ("GetTaddressBalance", Unary),
+        ("GetTaddressBalanceStream", Upload),
+        ("GetMempoolTx", Stream),
+        ("GetMempoolStream", Stream),
+        ("GetTreeState", Unary),
+        ("GetLatestTreeState", Unary),
+        ("GetSubtreeRoots", Stream),
+        ("GetAddressUtxos", Unary),
+        ("GetAddressUtxosStream", Stream),
+        ("GetLightdInfo", Unary),
+        ("GetStandardFee", Unary),
+        ("Ping", Unary),
+    ]
+};
+
 impl WalletRpcMetricsLayer {
     pub(super) fn label(self) -> &'static str {
         match self {
-            Self::WalletQuery => "wallet_query",
+            Self::NativeIndex => "native_index",
             Self::Lightwalletd => "lightwalletd",
         }
     }
 
-    fn service_name(self) -> &'static str {
+    /// The services this surface measures, each with its methods.
+    fn services(self) -> &'static [(&'static str, MethodTable)] {
         match self {
-            Self::WalletQuery => wallet::wallet_query_server::SERVICE_NAME,
-            Self::Lightwalletd => lightwalletd::compact_tx_streamer_server::SERVICE_NAME,
+            Self::NativeIndex => &[
+                (chain::chain_index_server::SERVICE_NAME, CHAIN_INDEX_METHODS),
+                (
+                    wallet::wallet_index_server::SERVICE_NAME,
+                    WALLET_INDEX_METHODS,
+                ),
+            ],
+            Self::Lightwalletd => &[(
+                lightwalletd::compact_tx_streamer_server::SERVICE_NAME,
+                LIGHTWALLETD_METHODS,
+            )],
         }
     }
 
-    fn methods(self) -> &'static [(&'static str, RpcShape)] {
-        use RpcShape::{BlockRange, CompactRangeWithHeader, Stream, Unary, Upload};
-        match self {
-            Self::WalletQuery => &[
-                ("VisibleTipBlock", Unary),
-                ("SettledTipBlock", Unary),
-                ("BlockIdBySelector", Unary),
-                ("BlockHeaderBySelector", Unary),
-                ("CompactBlock", Unary),
-                ("CompactBlocksInRange", CompactRangeWithHeader),
-                ("CompactNullifiersInRange", CompactRangeWithHeader),
-                ("StandardFee", Unary),
-                ("FullBlock", Unary),
-                ("FullBlocksInRange", BlockRange),
-                ("Transaction", Unary),
-                ("TreeStateAtHeight", Unary),
-                ("LatestTreeStateCheckpoint", Unary),
-                ("SubtreeRoots", Unary),
-                ("BroadcastTransaction", Unary),
-                ("ChainEvents", Stream),
-                ("MempoolSnapshot", Unary),
-                ("MempoolEvents", Stream),
-                ("TransparentAddressUnspentOutputs", Stream),
-                ("TransparentAddressBalances", Unary),
-                ("TransparentAddressesUnspentOutputs", Stream),
-                ("TransparentAddressTxIdsInRange", Stream),
-                ("TransparentOutpointSpendStatus", Unary),
-                ("ChainValuePoolsAtTip", Unary),
-                ("ServerInfo", Unary),
-                ("NetworkUpgradeActivations", Unary),
-            ],
-            Self::Lightwalletd => &[
-                ("GetLatestBlock", Unary),
-                ("GetBlock", Unary),
-                ("GetBlockNullifiers", Unary),
-                ("GetBlockRange", BlockRange),
-                ("GetBlockRangeNullifiers", BlockRange),
-                ("GetTransaction", Unary),
-                ("SendTransaction", Unary),
-                ("GetTaddressTxids", Stream),
-                ("GetTaddressTransactions", Stream),
-                ("GetTaddressBalance", Unary),
-                ("GetTaddressBalanceStream", Upload),
-                ("GetMempoolTx", Stream),
-                ("GetMempoolStream", Stream),
-                ("GetTreeState", Unary),
-                ("GetLatestTreeState", Unary),
-                ("GetSubtreeRoots", Stream),
-                ("GetAddressUtxos", Unary),
-                ("GetAddressUtxosStream", Stream),
-                ("GetLightdInfo", Unary),
-                ("GetStandardFee", Unary),
-                ("Ping", Unary),
-            ],
-        }
+    fn methods(self) -> impl Iterator<Item = (&'static str, RpcShape)> {
+        self.services()
+            .iter()
+            .flat_map(|(_, methods)| methods.iter().copied())
     }
 
     /// Adds per-client block-range admission to wallet RPC metrics. Use the
@@ -147,74 +175,12 @@ impl WalletRpcMetricsLayer {
     }
 
     fn method(self, path: &str) -> Option<(&'static str, RpcShape)> {
-        use RpcShape::{BlockRange, CompactRangeWithHeader, Stream, Unary, Upload};
         let (service, method) = path.strip_prefix('/')?.split_once('/')?;
-        if service != self.service_name() {
-            return None;
-        }
-        match self {
-            Self::WalletQuery => match method {
-                "VisibleTipBlock" => Some(("VisibleTipBlock", Unary)),
-                "SettledTipBlock" => Some(("SettledTipBlock", Unary)),
-                "BlockIdBySelector" => Some(("BlockIdBySelector", Unary)),
-                "BlockHeaderBySelector" => Some(("BlockHeaderBySelector", Unary)),
-                "CompactBlock" => Some(("CompactBlock", Unary)),
-                "CompactBlocksInRange" => Some(("CompactBlocksInRange", CompactRangeWithHeader)),
-                "CompactNullifiersInRange" => {
-                    Some(("CompactNullifiersInRange", CompactRangeWithHeader))
-                }
-                "StandardFee" => Some(("StandardFee", Unary)),
-                "FullBlock" => Some(("FullBlock", Unary)),
-                "FullBlocksInRange" => Some(("FullBlocksInRange", BlockRange)),
-                "Transaction" => Some(("Transaction", Unary)),
-                "TreeStateAtHeight" => Some(("TreeStateAtHeight", Unary)),
-                "LatestTreeStateCheckpoint" => Some(("LatestTreeStateCheckpoint", Unary)),
-                "SubtreeRoots" => Some(("SubtreeRoots", Unary)),
-                "BroadcastTransaction" => Some(("BroadcastTransaction", Unary)),
-                "ChainEvents" => Some(("ChainEvents", Stream)),
-                "MempoolSnapshot" => Some(("MempoolSnapshot", Unary)),
-                "MempoolEvents" => Some(("MempoolEvents", Stream)),
-                "TransparentAddressUnspentOutputs" => {
-                    Some(("TransparentAddressUnspentOutputs", Stream))
-                }
-                "TransparentAddressBalances" => Some(("TransparentAddressBalances", Unary)),
-                "TransparentAddressesUnspentOutputs" => {
-                    Some(("TransparentAddressesUnspentOutputs", Stream))
-                }
-                "TransparentAddressTxIdsInRange" => {
-                    Some(("TransparentAddressTxIdsInRange", Stream))
-                }
-                "TransparentOutpointSpendStatus" => Some(("TransparentOutpointSpendStatus", Unary)),
-                "ChainValuePoolsAtTip" => Some(("ChainValuePoolsAtTip", Unary)),
-                "ServerInfo" => Some(("ServerInfo", Unary)),
-                "NetworkUpgradeActivations" => Some(("NetworkUpgradeActivations", Unary)),
-                _ => None,
-            },
-            Self::Lightwalletd => match method {
-                "GetLatestBlock" => Some(("GetLatestBlock", Unary)),
-                "GetBlock" => Some(("GetBlock", Unary)),
-                "GetBlockNullifiers" => Some(("GetBlockNullifiers", Unary)),
-                "GetBlockRange" => Some(("GetBlockRange", BlockRange)),
-                "GetBlockRangeNullifiers" => Some(("GetBlockRangeNullifiers", BlockRange)),
-                "GetTransaction" => Some(("GetTransaction", Unary)),
-                "SendTransaction" => Some(("SendTransaction", Unary)),
-                "GetTaddressTxids" => Some(("GetTaddressTxids", Stream)),
-                "GetTaddressTransactions" => Some(("GetTaddressTransactions", Stream)),
-                "GetTaddressBalance" => Some(("GetTaddressBalance", Unary)),
-                "GetTaddressBalanceStream" => Some(("GetTaddressBalanceStream", Upload)),
-                "GetMempoolTx" => Some(("GetMempoolTx", Stream)),
-                "GetMempoolStream" => Some(("GetMempoolStream", Stream)),
-                "GetTreeState" => Some(("GetTreeState", Unary)),
-                "GetLatestTreeState" => Some(("GetLatestTreeState", Unary)),
-                "GetSubtreeRoots" => Some(("GetSubtreeRoots", Stream)),
-                "GetAddressUtxos" => Some(("GetAddressUtxos", Unary)),
-                "GetAddressUtxosStream" => Some(("GetAddressUtxosStream", Stream)),
-                "GetLightdInfo" => Some(("GetLightdInfo", Unary)),
-                "GetStandardFee" => Some(("GetStandardFee", Unary)),
-                "Ping" => Some(("Ping", Unary)),
-                _ => None,
-            },
-        }
+        let (_, methods) = self
+            .services()
+            .iter()
+            .find(|(served, _)| *served == service)?;
+        methods.iter().copied().find(|(name, _)| *name == method)
     }
 }
 
@@ -257,7 +223,7 @@ impl<S> Layer<S> for WalletRpcMetricsLayer {
             metrics::Unit::Seconds,
             "Time from opening a wallet block-range response body through its final status or cancellation."
         );
-        for &(method, shape) in self.methods() {
+        for (method, shape) in self.methods() {
             let labels = [("surface", self.label()), ("method", method)];
             metrics::counter!(READINESS_REFUSALS, &labels).increment(0);
             metrics::gauge!(IN_FLIGHT, &labels).increment(0);
@@ -471,7 +437,7 @@ impl WalletRpcMethod {
     /// the mempool, refuses in its handler through
     /// [`Readiness::admit_chain_tip_answer`](crate::Readiness::admit_chain_tip_answer).
     pub(crate) fn answers_with_chain_tip(self) -> bool {
-        let tip_methods: &[&str] = if self.surface == WalletRpcMetricsLayer::WalletQuery.label() {
+        let tip_methods: &[&str] = if self.surface == WalletRpcMetricsLayer::NativeIndex.label() {
             &["ChainValuePoolsAtTip", "MempoolSnapshot", "MempoolEvents"]
         } else if self.surface == WalletRpcMetricsLayer::Lightwalletd.label() {
             &[
@@ -826,7 +792,7 @@ mod tests {
     fn wallet_rpc_methods_and_stream_shapes_match_the_served_descriptors() -> Result<()> {
         for (surface, descriptors) in [
             (
-                WalletRpcMetricsLayer::WalletQuery,
+                WalletRpcMetricsLayer::NativeIndex,
                 zinder_proto::ZINDER_V1_FILE_DESCRIPTOR_SET,
             ),
             (
@@ -834,39 +800,46 @@ mod tests {
                 zinder_proto::LIGHTWALLETD_COMPAT_FILE_DESCRIPTOR_SET,
             ),
         ] {
-            let mut described = BTreeMap::new();
-            for file in FileDescriptorSet::decode(descriptors)?.file {
-                for service in &file.service {
-                    if format!("{}.{}", file.package(), service.name()) == surface.service_name() {
-                        for method in &service.method {
-                            described.insert(
-                                method.name().to_owned(),
-                                (method.client_streaming(), method.server_streaming()),
-                            );
+            let files = FileDescriptorSet::decode(descriptors)?.file;
+            for &(service_name, methods) in surface.services() {
+                let mut described = BTreeMap::new();
+                for file in &files {
+                    for service in &file.service {
+                        if format!("{}.{}", file.package(), service.name()) == service_name {
+                            for method in &service.method {
+                                described.insert(
+                                    method.name().to_owned(),
+                                    (method.client_streaming(), method.server_streaming()),
+                                );
+                            }
                         }
                     }
                 }
-            }
-            let measured = surface
-                .methods()
-                .iter()
-                .map(|(name, shape)| {
-                    (
-                        (*name).to_owned(),
+                let measured = methods
+                    .iter()
+                    .map(|(name, shape)| {
                         (
-                            *shape == RpcShape::Upload,
-                            !matches!(shape, RpcShape::Unary | RpcShape::Upload),
-                        ),
-                    )
-                })
-                .collect();
-            assert_eq!(described, measured);
-            assert_eq!(described.len(), surface.methods().len());
-            for &(method, shape) in surface.methods() {
-                let path = format!("/{}/{method}", surface.service_name());
-                assert_eq!(surface.method(&path), Some((method, shape)));
+                            (*name).to_owned(),
+                            (
+                                *shape == RpcShape::Upload,
+                                !matches!(shape, RpcShape::Unary | RpcShape::Upload),
+                            ),
+                        )
+                    })
+                    .collect();
+                assert_eq!(described, measured, "{service_name}");
+                assert_eq!(described.len(), methods.len());
+                for &(method, shape) in methods {
+                    let path = format!("/{service_name}/{method}");
+                    assert_eq!(surface.method(&path), Some((method, shape)));
+                }
             }
         }
+        assert_eq!(
+            WalletRpcMetricsLayer::NativeIndex
+                .method("/zinder.v1.chain.ChainIndex/TransparentAddressBalances"),
+            None
+        );
         Ok(())
     }
 
@@ -876,7 +849,7 @@ mod tests {
 
         for (surface, expected) in [
             (
-                WalletRpcMetricsLayer::WalletQuery,
+                WalletRpcMetricsLayer::NativeIndex,
                 BTreeSet::from(["ChainValuePoolsAtTip", "MempoolEvents", "MempoolSnapshot"]),
             ),
             (
@@ -891,8 +864,7 @@ mod tests {
         ] {
             let answering: BTreeSet<&str> = surface
                 .methods()
-                .iter()
-                .map(|(name, _)| *name)
+                .map(|(name, _)| name)
                 .filter(|name| {
                     WalletRpcMethod {
                         surface: surface.label(),
@@ -910,7 +882,7 @@ mod tests {
         use std::sync::atomic::{AtomicUsize, Ordering};
 
         let calls = AtomicUsize::new(0);
-        let service = WalletRpcMetricsLayer::WalletQuery
+        let service = WalletRpcMetricsLayer::NativeIndex
             .with_range_admission(
                 RangeAdmissionPolicy::default(),
                 ClientAddressSource::Connection,
@@ -922,7 +894,7 @@ mod tests {
         let request = |method| {
             Request::builder()
                 .method(method)
-                .uri("/zinder.v1.wallet.WalletQuery/CompactBlocksInRange")
+                .uri("/zinder.v1.chain.ChainIndex/CompactBlocksInRange")
                 .body(Body::empty())
         };
 

@@ -1044,7 +1044,7 @@ fn the_largest_broadcast_requests_fit_the_decoding_limit() {
         data: largest_transaction.clone(),
         height: u64::MAX,
     };
-    let native_broadcast = zinder_proto::v1::wallet::BroadcastTransactionRequest {
+    let native_broadcast = zinder_proto::v1::chain::BroadcastTransactionRequest {
         raw_transaction: largest_transaction,
     };
     assert!(lightwalletd_send.encoded_len() <= MAX_DECODING_MESSAGE_BYTES);

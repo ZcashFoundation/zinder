@@ -21,32 +21,35 @@ use zinder_core::{
     TransactionId,
 };
 use zinder_proto::capabilities::{
+    CHAIN_BROADCAST_TRANSACTION_V1, CHAIN_EVENTS_CHAIN_V1, CHAIN_EVENTS_MEMPOOL_V3,
+    CHAIN_READ_CHAIN_VALUE_POOLS_AT_TIP_V1, CHAIN_READ_FULL_BLOCK_AT_V1,
+    CHAIN_READ_TRANSACTION_BY_ID_V3, CHAIN_READ_TRANSACTION_BYTES_V1,
+    CHAIN_READ_TRANSACTION_BYTES_V2, CHAIN_SNAPSHOT_MEMPOOL_V4,
     INGEST_CONTROL_CHAIN_VALUE_POOLS_AT_TIP_V1, INGEST_CONTROL_MEMPOOL_EVENTS_V3,
     INGEST_CONTROL_MEMPOOL_SNAPSHOT_V4, INGEST_CONTROL_MEMPOOL_TRANSACTION_V3,
     INGEST_CONTROL_SERVER_INFO_V1, INGEST_CONTROL_WRITER_STATUS_V1,
-    WALLET_BROADCAST_TRANSACTION_V1, WALLET_EVENTS_CHAIN_V1, WALLET_EVENTS_MEMPOOL_V3,
-    WALLET_READ_CHAIN_VALUE_POOLS_AT_TIP_V1, WALLET_READ_FULL_BLOCK_AT_V1,
-    WALLET_READ_TRANSACTION_BY_ID_V3, WALLET_READ_TRANSACTION_BYTES_V1,
-    WALLET_READ_TRANSACTION_BYTES_V2, WALLET_SNAPSHOT_MEMPOOL_V4,
 };
+use zinder_proto::v1::chain::chain_index_server::ChainIndex as ChainIndexService;
+use zinder_proto::v1::wallet::wallet_index_server::WalletIndex as WalletIndexService;
 use zinder_proto::v1::{
+    chain,
     ingest::{
         self, MempoolTransactionRequest, WriterPhase, WriterStatusRequest, WriterStatusResponse,
         ingest_control_server::{IngestControl, IngestControlServer},
     },
-    ops,
-    wallet::{self, wallet_query_server::WalletQuery as WalletQueryService},
+    ops, wallet,
 };
 use zinder_proto::wire::TransactionAbsence;
 use zinder_query::{
     AdmittedIngestControl, DEFAULT_MAX_COMPACT_BLOCK_RANGE, IngestControlAdmissionError,
-    OrderedBroadcaster, RocksDbCanonicalReader, RocksDbWalletReader, WalletEndpointMetadata,
-    WalletQueryApi, WalletQueryGrpcAdapter, WalletServingPairSlot, WalletServingQuery,
+    NativeIndexGrpcAdapter, OrderedBroadcaster, RocksDbCanonicalReader, RocksDbWalletReader,
+    WalletEndpointMetadata, WalletQueryApi, WalletServingPairSlot, WalletServingQuery,
     WalletServingReadPair,
 };
 use zinder_store::{
     EventStreamStartPosition, RawBlobRetention, StreamCursorTokenV1, event_stream_start_message,
 };
+use zinder_testkit::NativeIndexClients;
 use zinder_testkit::{
     CanonicalBaseline, CanonicalWriterFixture, ChainFixture, FixtureTransactionRows,
     MockTransactionBroadcaster, WalletServingStoreFixture, sample_regtest_upgrade_activations,
@@ -88,9 +91,9 @@ async fn native_mempool_snapshot_forwards_typed_stale_status_unchanged() -> eyre
         )
         .await?;
 
-    let status = WalletQueryService::mempool_snapshot(
+    let status = ChainIndexService::mempool_snapshot(
         &adapter,
-        Request::new(wallet::MempoolSnapshotRequest {
+        Request::new(chain::MempoolSnapshotRequest {
             max_entries: 1,
             from_cursor: Vec::new(),
         }),
@@ -129,9 +132,9 @@ async fn native_mempool_snapshot_forwards_a_writer_hydration_refusal_unchanged()
         )
         .await?;
 
-    let status = WalletQueryService::mempool_snapshot(
+    let status = ChainIndexService::mempool_snapshot(
         &adapter,
-        Request::new(wallet::MempoolSnapshotRequest {
+        Request::new(chain::MempoolSnapshotRequest {
             max_entries: 1,
             from_cursor: Vec::new(),
         }),
@@ -182,9 +185,9 @@ async fn mempool_calls_fail_with_upstream_unreachable_once_ingest_control_stops(
         Ok(())
     };
 
-    let snapshot = WalletQueryService::mempool_snapshot(
+    let snapshot = ChainIndexService::mempool_snapshot(
         &adapter,
-        Request::new(wallet::MempoolSnapshotRequest {
+        Request::new(chain::MempoolSnapshotRequest {
             max_entries: 1,
             from_cursor: Vec::new(),
         }),
@@ -194,9 +197,9 @@ async fn mempool_calls_fail_with_upstream_unreachable_once_ingest_control_stops(
     .ok_or_else(|| eyre!("mempool snapshot succeeded without ingest control"))?;
     assert_upstream_unreachable("MempoolSnapshot", &snapshot)?;
 
-    let events = WalletQueryService::mempool_events(
+    let events = ChainIndexService::mempool_events(
         &adapter,
-        Request::new(wallet::MempoolEventsRequest { start: None }),
+        Request::new(chain::MempoolEventsRequest { start: None }),
     )
     .await
     .err()
@@ -206,9 +209,9 @@ async fn mempool_calls_fail_with_upstream_unreachable_once_ingest_control_stops(
     let unmined = transaction_status(&adapter, TransactionId::from_bytes([0x48; 32]), None).await?;
     assert_upstream_unreachable("Transaction", &unmined)?;
 
-    let value_pools = WalletQueryService::chain_value_pools_at_tip(
+    let value_pools = ChainIndexService::chain_value_pools_at_tip(
         &adapter,
-        Request::new(wallet::ChainValuePoolsAtTipRequest {}),
+        Request::new(chain::ChainValuePoolsAtTipRequest {}),
     )
     .await
     .err()
@@ -225,19 +228,19 @@ async fn chain_value_pools_at_tip_forwards_the_writer_answer() -> eyre::Result<(
         native_serving_adapter_with_ingest_control(ingest_control.clone()).await?;
 
     let server_info =
-        WalletQueryService::server_info(&adapter, Request::new(wallet::ServerInfoRequest {}))
+        ChainIndexService::server_info(&adapter, Request::new(chain::ServerInfoRequest {}))
             .await?
             .into_inner()
             .info
-            .ok_or_else(|| eyre!("missing wallet ServerInfo"))?;
+            .ok_or_else(|| eyre!("missing ServerInfo"))?;
     assert!(has_capability(
         &server_info,
-        WALLET_READ_CHAIN_VALUE_POOLS_AT_TIP_V1
+        CHAIN_READ_CHAIN_VALUE_POOLS_AT_TIP_V1
     ));
 
-    let response = WalletQueryService::chain_value_pools_at_tip(
+    let response = ChainIndexService::chain_value_pools_at_tip(
         &adapter,
-        Request::new(wallet::ChainValuePoolsAtTipRequest {}),
+        Request::new(chain::ChainValuePoolsAtTipRequest {}),
     )
     .await?
     .into_inner();
@@ -263,9 +266,9 @@ async fn chain_value_pools_at_tip_forwards_a_typed_writer_refusal_unchanged() ->
         )
         .await?;
 
-    let status = WalletQueryService::chain_value_pools_at_tip(
+    let status = ChainIndexService::chain_value_pools_at_tip(
         &adapter,
-        Request::new(wallet::ChainValuePoolsAtTipRequest {}),
+        Request::new(chain::ChainValuePoolsAtTipRequest {}),
     )
     .await
     .err()
@@ -291,14 +294,14 @@ async fn chain_value_pools_at_tip_is_unadvertised_and_refused_without_writer_sup
         native_serving_adapter_with_ingest_control(ingest_control.clone()).await?;
 
     let server_info =
-        WalletQueryService::server_info(&adapter, Request::new(wallet::ServerInfoRequest {}))
+        ChainIndexService::server_info(&adapter, Request::new(chain::ServerInfoRequest {}))
             .await?
             .into_inner()
             .info
-            .ok_or_else(|| eyre!("missing wallet ServerInfo"))?;
+            .ok_or_else(|| eyre!("missing ServerInfo"))?;
     assert!(!has_capability(
         &server_info,
-        WALLET_READ_CHAIN_VALUE_POOLS_AT_TIP_V1
+        CHAIN_READ_CHAIN_VALUE_POOLS_AT_TIP_V1
     ));
     assert_chain_value_pools_capability_refusal(&adapter).await?;
     assert_eq!(ingest_control.chain_value_pools_call_count(), 0);
@@ -318,18 +321,18 @@ async fn chain_value_pools_at_tip_is_unadvertised_and_refused_without_ingest_con
     assert!(
         !query
             .native_endpoint_capabilities()
-            .contains(WALLET_READ_CHAIN_VALUE_POOLS_AT_TIP_V1)
+            .contains(CHAIN_READ_CHAIN_VALUE_POOLS_AT_TIP_V1)
     );
-    let adapter = WalletQueryGrpcAdapter::new(query, WalletEndpointMetadata::default());
+    let adapter = NativeIndexGrpcAdapter::new(query, WalletEndpointMetadata::default());
     assert_chain_value_pools_capability_refusal(&adapter).await
 }
 
 async fn assert_chain_value_pools_capability_refusal(
-    adapter: &impl WalletQueryService,
+    adapter: &impl ChainIndexService,
 ) -> eyre::Result<()> {
-    let status = WalletQueryService::chain_value_pools_at_tip(
+    let status = ChainIndexService::chain_value_pools_at_tip(
         adapter,
-        Request::new(wallet::ChainValuePoolsAtTipRequest {}),
+        Request::new(chain::ChainValuePoolsAtTipRequest {}),
     )
     .await
     .err()
@@ -342,7 +345,7 @@ async fn assert_chain_value_pools_capability_refusal(
     assert!(
         status
             .message()
-            .contains(WALLET_READ_CHAIN_VALUE_POOLS_AT_TIP_V1),
+            .contains(CHAIN_READ_CHAIN_VALUE_POOLS_AT_TIP_V1),
         "the refusal names the capability: {status:?}"
     );
     Ok(())
@@ -543,7 +546,7 @@ async fn native_grpc_service_returns_wallet_reads_from_stored_artifacts() -> eyr
     let expected_compact_block = wallet_query
         .compact_block_at(zinder_core::BlockHeight::new(1), None)
         .await?;
-    let grpc_adapter = WalletQueryGrpcAdapter::new(wallet_query, WalletEndpointMetadata::default());
+    let grpc_adapter = NativeIndexGrpcAdapter::new(wallet_query, WalletEndpointMetadata::default());
     let grpc_responses = read_wallet_grpc_responses(&grpc_adapter).await?;
 
     assert_wallet_grpc_response_epochs(
@@ -591,7 +594,7 @@ async fn native_grpc_range_width_follows_the_wide_range_capability() -> eyre::Re
     let (grpc_adapter, _store_fixture, _ingest_control_fixture) = native_adapter().await?;
     let over_limit = DEFAULT_MAX_COMPACT_BLOCK_RANGE.get().saturating_add(1);
     let capabilities =
-        WalletQueryService::server_info(&grpc_adapter, Request::new(wallet::ServerInfoRequest {}))
+        ChainIndexService::server_info(&grpc_adapter, Request::new(chain::ServerInfoRequest {}))
             .await?
             .into_inner()
             .info
@@ -599,11 +602,11 @@ async fn native_grpc_range_width_follows_the_wide_range_capability() -> eyre::Re
             .ok_or_else(|| eyre!("missing server descriptor"))?
             .capabilities;
     assert!(capabilities.iter().any(|capability| capability
-        == zinder_proto::capabilities::WALLET_READ_WIDE_COMPACT_BLOCK_RANGE_V1));
+        == zinder_proto::capabilities::CHAIN_READ_WIDE_COMPACT_BLOCK_RANGE_V1));
 
-    let past_tip = match WalletQueryService::compact_blocks_in_range(
+    let past_tip = match ChainIndexService::compact_blocks_in_range(
         &grpc_adapter,
-        Request::new(wallet::CompactBlocksInRangeRequest {
+        Request::new(chain::CompactBlocksInRangeRequest {
             start_height: 1,
             end_height: over_limit,
             at_epoch_id: None,
@@ -629,9 +632,9 @@ async fn native_grpc_range_width_follows_the_wide_range_capability() -> eyre::Re
         )
     );
 
-    let too_wide = match WalletQueryService::compact_nullifiers_in_range(
+    let too_wide = match ChainIndexService::compact_nullifiers_in_range(
         &grpc_adapter,
-        Request::new(wallet::CompactNullifiersInRangeRequest {
+        Request::new(chain::CompactNullifiersInRangeRequest {
             start_height: 1,
             end_height: over_limit,
             at_epoch_id: None,
@@ -665,10 +668,10 @@ async fn native_grpc_service_rejects_oversized_subtree_root_range() -> eyre::Res
     let (grpc_adapter, _store_fixture, _ingest_control_fixture) = native_adapter().await?;
     let requested = MAX_SUBTREE_ROOTS_PER_REQUEST.saturating_add(1);
 
-    let status = match WalletQueryService::subtree_roots(
+    let status = match ChainIndexService::subtree_roots(
         &grpc_adapter,
-        Request::new(wallet::SubtreeRootsRequest {
-            shielded_protocol: wallet::ShieldedProtocol::Sapling as i32,
+        Request::new(chain::SubtreeRootsRequest {
+            shielded_protocol: chain::ShieldedProtocol::Sapling as i32,
             start_index: 0,
             max_entries: requested,
             at_epoch_id: None,
@@ -706,9 +709,9 @@ async fn native_grpc_service_rejects_oversized_subtree_root_range() -> eyre::Res
 async fn native_grpc_service_maps_missing_artifacts_to_not_found() -> eyre::Result<()> {
     let (grpc_adapter, _store_fixture, _ingest_control_fixture) = native_adapter().await?;
 
-    let tree_state_status = match WalletQueryService::tree_state_at_height(
+    let tree_state_status = match ChainIndexService::tree_state_at_height(
         &grpc_adapter,
-        Request::new(wallet::TreeStateAtHeightRequest {
+        Request::new(chain::TreeStateAtHeightRequest {
             height: 99,
             at_epoch_id: None,
             at_visible_tip: None,
@@ -719,9 +722,9 @@ async fn native_grpc_service_maps_missing_artifacts_to_not_found() -> eyre::Resu
         Ok(response) => return Err(eyre!("expected tree-state error, got {response:?}")),
         Err(status) => status,
     };
-    let missing_block_status = match WalletQueryService::compact_block(
+    let missing_block_status = match ChainIndexService::compact_block(
         &grpc_adapter,
-        Request::new(wallet::CompactBlockRequest {
+        Request::new(chain::CompactBlockRequest {
             height: 99,
             at_epoch_id: None,
             at_visible_tip: None,
@@ -744,14 +747,14 @@ async fn transaction_rejects_conflicting_pins_on_both_lookup_modes() -> eyre::Re
     let (adapter, _store, _ingest) = native_adapter().await?;
     let epoch = visible_chain_epoch(&adapter).await?;
     for status_only in [false, true] {
-        let failure = WalletQueryService::transaction(
+        let failure = ChainIndexService::transaction(
             &adapter,
-            Request::new(wallet::TransactionRequest {
+            Request::new(chain::TransactionRequest {
                 transaction_id: encode_rpc_transaction_id_hex(TransactionId::from_bytes(
                     [0x45; 32],
                 )),
                 at_epoch_id: Some(epoch.id.value() + 1),
-                at_visible_tip: Some(wallet::BlockTip {
+                at_visible_tip: Some(chain::BlockTip {
                     height: epoch.visible_tip_height.value(),
                     hash: encode_rpc_block_hash_hex(epoch.visible_tip_hash),
                 }),
@@ -882,9 +885,9 @@ async fn history_floor_miss_still_reports_a_pending_transaction() -> eyre::Resul
     let first_available_height = BlockHeight::new(3);
 
     // An unpinned lookup reports a pending transaction from the mempool.
-    let pending = WalletQueryService::transaction(
+    let pending = ChainIndexService::transaction(
         &adapter,
-        Request::new(wallet::TransactionRequest {
+        Request::new(chain::TransactionRequest {
             transaction_id: encode_rpc_transaction_id_hex(pending_transaction_id),
             at_epoch_id: None,
             at_visible_tip: None,
@@ -982,7 +985,7 @@ async fn lean_wallet_transaction_miss_answers_from_the_mempool_without_the_node(
         .with_node_broadcast(Some(OrderedBroadcaster::new(source, [])))
         .with_verified_cold_transactions(zinder_query::ForwardedReadLimit::default());
         assert!(query.has_verified_cold_tx_source());
-        let adapter = WalletQueryGrpcAdapter::new(query, WalletEndpointMetadata::default());
+        let adapter = NativeIndexGrpcAdapter::new(query, WalletEndpointMetadata::default());
         assert_miss_answers_from_the_mempool(&adapter, &mempool, chain_epoch, state).await?;
     }
     assert!(behind.requests()?.is_empty());
@@ -999,20 +1002,20 @@ const MISS_ABSENT: TransactionId = TransactionId::from_bytes([0x49; 32]);
 /// Asserts that `adapter` answers [`MISS_PENDING`] and [`MISS_ABSENT`] from
 /// the mempool at `chain_epoch`, and a pinned lookup from the canonical view.
 async fn assert_miss_answers_from_the_mempool<Q>(
-    adapter: &WalletQueryGrpcAdapter<Q>,
+    adapter: &NativeIndexGrpcAdapter<Q>,
     mempool: &StaticIngestControl,
     chain_epoch: ChainEpoch,
     state: &str,
 ) -> eyre::Result<()>
 where
-    WalletQueryGrpcAdapter<Q>: WalletQueryService,
+    NativeIndexGrpcAdapter<Q>: ChainIndexService + WalletIndexService,
 {
     let (pending, missing) = (MISS_PENDING, MISS_ABSENT);
     let calls = mempool.mempool_transaction_call_count();
 
-    let found = WalletQueryService::transaction(
+    let found = ChainIndexService::transaction(
         adapter,
-        Request::new(wallet::TransactionRequest {
+        Request::new(chain::TransactionRequest {
             transaction_id: encode_rpc_transaction_id_hex(pending),
             at_epoch_id: None,
             at_visible_tip: None,
@@ -1050,12 +1053,12 @@ where
         calls + 2,
         "{state}"
     );
-    let status_only = WalletQueryService::transaction(
+    let status_only = ChainIndexService::transaction(
         adapter,
-        Request::new(wallet::TransactionRequest {
+        Request::new(chain::TransactionRequest {
             transaction_id: encode_rpc_transaction_id_hex(pending),
             at_epoch_id: None,
-            at_visible_tip: Some(wallet::BlockTip {
+            at_visible_tip: Some(chain::BlockTip {
                 height: chain_epoch.visible_tip_height.value(),
                 hash: encode_rpc_block_hash_hex(chain_epoch.visible_tip_hash),
             }),
@@ -1128,17 +1131,17 @@ async fn lean_wallet_advertises_transaction_bytes_only_while_its_node_is_a_verif
     let advertised = |query: &WalletServingQuery<_, _>| {
         query
             .native_endpoint_capabilities()
-            .contains(WALLET_READ_TRANSACTION_BYTES_V2)
+            .contains(CHAIN_READ_TRANSACTION_BYTES_V2)
     };
-    let adapter = WalletQueryGrpcAdapter::new(query.clone(), WalletEndpointMetadata::default());
+    let adapter = NativeIndexGrpcAdapter::new(query.clone(), WalletEndpointMetadata::default());
     let served = || async {
         let info =
-            WalletQueryService::server_info(&adapter, Request::new(wallet::ServerInfoRequest {}))
+            ChainIndexService::server_info(&adapter, Request::new(chain::ServerInfoRequest {}))
                 .await?
                 .into_inner()
                 .info
                 .ok_or_else(|| eyre!("ServerInfo omitted its descriptor"))?;
-        Ok::<_, eyre::Report>(has_capability(&info, WALLET_READ_TRANSACTION_BYTES_V2))
+        Ok::<_, eyre::Report>(has_capability(&info, CHAIN_READ_TRANSACTION_BYTES_V2))
     };
 
     assert!(query.has_verified_cold_tx_source());
@@ -1150,7 +1153,7 @@ async fn lean_wallet_advertises_transaction_bytes_only_while_its_node_is_a_verif
     assert!(
         !query
             .native_endpoint_capabilities()
-            .contains(WALLET_READ_TRANSACTION_BYTES_V1),
+            .contains(CHAIN_READ_TRANSACTION_BYTES_V1),
         "a node-backed store advertised the lifetime promise"
     );
     for (pruned_storage, reason) in [
@@ -1277,7 +1280,7 @@ async fn lean_wallet_history_floor_miss_consults_the_mempool_without_the_node() 
     )
     .with_node_broadcast(Some(OrderedBroadcaster::new(source, [])))
     .with_verified_cold_transactions(zinder_query::ForwardedReadLimit::default());
-    let adapter = WalletQueryGrpcAdapter::new(query, WalletEndpointMetadata::default());
+    let adapter = NativeIndexGrpcAdapter::new(query, WalletEndpointMetadata::default());
     let unknown = TransactionId::from_bytes([0x4a; 32]);
     let chain_epoch_id = visible_chain_epoch(&adapter).await?.id;
 
@@ -1360,9 +1363,9 @@ async fn status_only_lookup_answers_a_located_transaction_without_its_body() -> 
     assert!(
         query
             .native_endpoint_capabilities()
-            .contains(zinder_proto::capabilities::WALLET_READ_TRANSACTION_STATUS_V1)
+            .contains(zinder_proto::capabilities::CHAIN_READ_TRANSACTION_STATUS_V1)
     );
-    let adapter = WalletQueryGrpcAdapter::new(query, WalletEndpointMetadata::default());
+    let adapter = NativeIndexGrpcAdapter::new(query, WalletEndpointMetadata::default());
 
     for at_epoch_id in [None, Some(chain_epoch.id)] {
         let full = transaction_status(&adapter, mined_id, at_epoch_id).await?;
@@ -1383,17 +1386,17 @@ async fn status_only_lookup_answers_a_located_transaction_without_its_body() -> 
 /// Asserts that a status-only lookup of `transaction_id` answers the mined
 /// arm at `block`, position 0, with chain context and without bytes.
 async fn assert_status_only_mined<Q>(
-    adapter: &WalletQueryGrpcAdapter<Q>,
+    adapter: &NativeIndexGrpcAdapter<Q>,
     transaction_id: TransactionId,
     at_epoch_id: Option<ChainEpochId>,
     block: &zinder_testkit::FixtureBlock,
 ) -> eyre::Result<()>
 where
-    WalletQueryGrpcAdapter<Q>: WalletQueryService,
+    NativeIndexGrpcAdapter<Q>: ChainIndexService + WalletIndexService,
 {
-    let response = WalletQueryService::transaction(
+    let response = ChainIndexService::transaction(
         adapter,
-        Request::new(wallet::TransactionRequest {
+        Request::new(chain::TransactionRequest {
             transaction_id: encode_rpc_transaction_id_hex(transaction_id),
             at_epoch_id: at_epoch_id.map(ChainEpochId::value),
             at_visible_tip: None,
@@ -1402,7 +1405,7 @@ where
     )
     .await?
     .into_inner();
-    let Some(wallet::transaction_location::Location::Mined(mined)) =
+    let Some(chain::transaction_location::Location::Mined(mined)) =
         response.location.and_then(|location| location.location)
     else {
         return Err(eyre!("a status-only lookup must answer the mined arm"));
@@ -1501,16 +1504,16 @@ fn assert_history_floor(status: &Status, first_available_height: BlockHeight) ->
 }
 
 async fn transaction_status<Q>(
-    adapter: &WalletQueryGrpcAdapter<Q>,
+    adapter: &NativeIndexGrpcAdapter<Q>,
     transaction_id: TransactionId,
     at_epoch_id: Option<ChainEpochId>,
 ) -> eyre::Result<Status>
 where
-    WalletQueryGrpcAdapter<Q>: WalletQueryService,
+    NativeIndexGrpcAdapter<Q>: ChainIndexService + WalletIndexService,
 {
-    match WalletQueryService::transaction(
+    match ChainIndexService::transaction(
         adapter,
-        Request::new(wallet::TransactionRequest {
+        Request::new(chain::TransactionRequest {
             transaction_id: encode_rpc_transaction_id_hex(transaction_id),
             at_epoch_id: at_epoch_id.map(ChainEpochId::value),
             at_visible_tip: None,
@@ -1526,13 +1529,13 @@ where
     }
 }
 
-async fn visible_chain_epoch<Q>(adapter: &WalletQueryGrpcAdapter<Q>) -> eyre::Result<ChainEpoch>
+async fn visible_chain_epoch<Q>(adapter: &NativeIndexGrpcAdapter<Q>) -> eyre::Result<ChainEpoch>
 where
-    WalletQueryGrpcAdapter<Q>: WalletQueryService,
+    NativeIndexGrpcAdapter<Q>: ChainIndexService + WalletIndexService,
 {
-    let chain_epoch = WalletQueryService::visible_tip_block(
+    let chain_epoch = ChainIndexService::visible_tip_block(
         adapter,
-        Request::new(wallet::VisibleTipBlockRequest::default()),
+        Request::new(chain::VisibleTipBlockRequest::default()),
     )
     .await?
     .into_inner()
@@ -1553,14 +1556,13 @@ fn error_reason(status: &Status) -> Option<ops::ErrorReason> {
 async fn native_grpc_service_streams_chain_events_from_the_store() -> eyre::Result<()> {
     let (grpc_adapter, _store_fixture, _ingest_control_fixture) = native_adapter().await?;
 
-    let mut event_stream = WalletQueryService::chain_events(
+    let mut event_stream = ChainIndexService::chain_events(
         &grpc_adapter,
-        Request::new(wallet::ChainEventsRequest {
+        Request::new(chain::ChainEventsRequest {
             start: Some(event_stream_start_message(
                 &EventStreamStartPosition::EarliestRetained,
             )),
-            family: wallet::ChainEventStreamFamily::Visible as i32,
-            address_filter: Vec::new(),
+            family: chain::ChainEventStreamFamily::Visible as i32,
         }),
     )
     .await?
@@ -1581,7 +1583,7 @@ async fn native_grpc_service_streams_chain_events_from_the_store() -> eyre::Resu
     );
     assert!(matches!(
         first_event.event,
-        Some(wallet::chain_event_envelope::Event::ChainCommitted(committed))
+        Some(chain::chain_event_envelope::Event::ChainCommitted(committed))
             if committed.committed.as_ref().is_some_and(|inner| {
                 inner.start_height == 1 && inner.end_height == 1
             })
@@ -1606,7 +1608,7 @@ async fn native_grpc_service_expires_pruned_chain_event_cursors() -> eyre::Resul
     writer.append_live_block(&chain)?;
     let (before_prune, _before_prune_store, _before_prune_ingest_control) =
         native_serving_query_from(writer.serving_store_fixture()?).await?;
-    let first_cursor = earliest_chain_event_cursor(&WalletQueryGrpcAdapter::new(
+    let first_cursor = earliest_chain_event_cursor(&NativeIndexGrpcAdapter::new(
         before_prune,
         WalletEndpointMetadata::default(),
     ))
@@ -1616,15 +1618,14 @@ async fn native_grpc_service_expires_pruned_chain_event_cursors() -> eyre::Resul
     assert_eq!(retention.oldest_retained_sequence, 3);
     let (after_prune, _after_prune_store, _after_prune_ingest_control) =
         native_serving_query_from(writer.serving_store_fixture()?).await?;
-    let grpc_adapter = WalletQueryGrpcAdapter::new(after_prune, WalletEndpointMetadata::default());
-    let request = Request::new(wallet::ChainEventsRequest {
+    let grpc_adapter = NativeIndexGrpcAdapter::new(after_prune, WalletEndpointMetadata::default());
+    let request = Request::new(chain::ChainEventsRequest {
         start: Some(event_stream_start_message(
             &EventStreamStartPosition::AfterCursor(StreamCursorTokenV1::from_bytes(first_cursor)),
         )),
-        family: wallet::ChainEventStreamFamily::Visible as i32,
-        address_filter: Vec::new(),
+        family: chain::ChainEventStreamFamily::Visible as i32,
     });
-    let status = match WalletQueryService::chain_events(&grpc_adapter, request).await {
+    let status = match ChainIndexService::chain_events(&grpc_adapter, request).await {
         Err(status) => status,
         Ok(response) => match response.into_inner().next().await {
             Some(Err(status)) => status,
@@ -1655,14 +1656,13 @@ async fn native_grpc_service_expires_pruned_chain_event_cursors() -> eyre::Resul
 
 /// Returns the cursor of the first event retained by the adapter's store.
 async fn earliest_chain_event_cursor(grpc_adapter: &NativeServingAdapter) -> eyre::Result<Vec<u8>> {
-    let mut event_stream = WalletQueryService::chain_events(
+    let mut event_stream = ChainIndexService::chain_events(
         grpc_adapter,
-        Request::new(wallet::ChainEventsRequest {
+        Request::new(chain::ChainEventsRequest {
             start: Some(event_stream_start_message(
                 &EventStreamStartPosition::EarliestRetained,
             )),
-            family: wallet::ChainEventStreamFamily::Visible as i32,
-            address_filter: Vec::new(),
+            family: chain::ChainEventStreamFamily::Visible as i32,
         }),
     )
     .await?
@@ -1679,13 +1679,12 @@ async fn earliest_chain_event_cursor(grpc_adapter: &NativeServingAdapter) -> eyr
 async fn native_grpc_service_rejects_unset_event_stream_start() -> eyre::Result<()> {
     let (grpc_adapter, _store_fixture, _ingest_control_fixture) = native_adapter().await?;
 
-    for start in [None, Some(wallet::EventStreamStart { position: None })] {
-        let status = match WalletQueryService::chain_events(
+    for start in [None, Some(chain::EventStreamStart { position: None })] {
+        let status = match ChainIndexService::chain_events(
             &grpc_adapter,
-            Request::new(wallet::ChainEventsRequest {
+            Request::new(chain::ChainEventsRequest {
                 start,
-                family: wallet::ChainEventStreamFamily::Visible as i32,
-                address_filter: Vec::new(),
+                family: chain::ChainEventStreamFamily::Visible as i32,
             }),
         )
         .await
@@ -1704,9 +1703,9 @@ async fn native_grpc_service_honors_request_epoch_pin() -> eyre::Result<()> {
     let (grpc_adapter, _store_fixture, _ingest_control_fixture) = native_adapter().await?;
     let current_epoch_id = 1;
 
-    let response = WalletQueryService::visible_tip_block(
+    let response = ChainIndexService::visible_tip_block(
         &grpc_adapter,
-        Request::new(wallet::VisibleTipBlockRequest {
+        Request::new(chain::VisibleTipBlockRequest {
             at_epoch_id: Some(current_epoch_id),
             at_visible_tip: None,
         }),
@@ -1724,9 +1723,9 @@ async fn native_grpc_service_honors_request_epoch_pin() -> eyre::Result<()> {
     assert_eq!(response_epoch.chain_epoch_id, current_epoch_id);
     assert_eq!(visible_tip_block.height, 1);
 
-    let unavailable = WalletQueryService::visible_tip_block(
+    let unavailable = ChainIndexService::visible_tip_block(
         &grpc_adapter,
-        Request::new(wallet::VisibleTipBlockRequest {
+        Request::new(chain::VisibleTipBlockRequest {
             at_epoch_id: Some(current_epoch_id + 1),
             at_visible_tip: None,
         }),
@@ -1744,15 +1743,15 @@ async fn native_grpc_service_resolves_a_visible_tip_pin_and_refuses_another_chai
 -> eyre::Result<()> {
     let (grpc_adapter, _store_fixture, _ingest_control_fixture) = native_adapter().await?;
     let current = visible_chain_epoch(&grpc_adapter).await?;
-    let pinned_tip = |hash| wallet::BlockTip {
+    let pinned_tip = |hash| chain::BlockTip {
         height: current.visible_tip_height.value(),
         hash,
     };
     let current_tip = pinned_tip(encode_rpc_block_hash_hex(current.visible_tip_hash));
 
-    let response = WalletQueryService::compact_block(
+    let response = ChainIndexService::compact_block(
         &grpc_adapter,
-        Request::new(wallet::CompactBlockRequest {
+        Request::new(chain::CompactBlockRequest {
             height: current.visible_tip_height.value(),
             at_epoch_id: None,
             at_visible_tip: Some(current_tip.clone()),
@@ -1768,9 +1767,9 @@ async fn native_grpc_service_resolves_a_visible_tip_pin_and_refuses_another_chai
     assert_eq!(response_epoch.visible_tip, Some(current_tip.clone()));
 
     // Both pins name the same epoch, so the read answers.
-    WalletQueryService::settled_tip_block(
+    ChainIndexService::settled_tip_block(
         &grpc_adapter,
-        Request::new(wallet::SettledTipBlockRequest {
+        Request::new(chain::SettledTipBlockRequest {
             at_epoch_id: Some(current.id.value()),
             at_visible_tip: Some(current_tip.clone()),
         }),
@@ -1782,9 +1781,9 @@ async fn native_grpc_service_resolves_a_visible_tip_pin_and_refuses_another_chai
     // with the same id would.
     let other_chain = pinned_tip(encode_rpc_block_hash_hex(BlockHash::from_bytes([0xee; 32])));
     for at_epoch_id in [None, Some(current.id.value())] {
-        let refused = WalletQueryService::settled_tip_block(
+        let refused = ChainIndexService::settled_tip_block(
             &grpc_adapter,
-            Request::new(wallet::SettledTipBlockRequest {
+            Request::new(chain::SettledTipBlockRequest {
                 at_epoch_id,
                 at_visible_tip: Some(other_chain.clone()),
             }),
@@ -1800,9 +1799,9 @@ async fn native_grpc_service_resolves_a_visible_tip_pin_and_refuses_another_chai
     }
 
     // A matching tip with another epoch id names two epochs, so it fails.
-    let mismatched_id = WalletQueryService::settled_tip_block(
+    let mismatched_id = ChainIndexService::settled_tip_block(
         &grpc_adapter,
-        Request::new(wallet::SettledTipBlockRequest {
+        Request::new(chain::SettledTipBlockRequest {
             at_epoch_id: Some(current.id.value() + 1),
             at_visible_tip: Some(current_tip),
         }),
@@ -1815,9 +1814,9 @@ async fn native_grpc_service_resolves_a_visible_tip_pin_and_refuses_another_chai
         Some(ops::ErrorReason::ChainEpochPinUnavailable)
     );
 
-    let malformed = WalletQueryService::settled_tip_block(
+    let malformed = ChainIndexService::settled_tip_block(
         &grpc_adapter,
-        Request::new(wallet::SettledTipBlockRequest {
+        Request::new(chain::SettledTipBlockRequest {
             at_epoch_id: None,
             at_visible_tip: Some(pinned_tip("not hex".to_owned())),
         }),
@@ -1920,36 +1919,36 @@ async fn assert_native_retention_case(
         WalletServingPairSlot::new(serving_pair),
         admitted_ingest_control,
     );
-    let grpc_adapter = WalletQueryGrpcAdapter::new(wallet_query, WalletEndpointMetadata::default());
+    let grpc_adapter = NativeIndexGrpcAdapter::new(wallet_query, WalletEndpointMetadata::default());
 
     let server_info =
-        WalletQueryService::server_info(&grpc_adapter, Request::new(wallet::ServerInfoRequest {}))
+        ChainIndexService::server_info(&grpc_adapter, Request::new(chain::ServerInfoRequest {}))
             .await?
             .into_inner()
             .info
             .ok_or_else(|| eyre!("native ServerInfo omitted its binding-time descriptor"))?;
     assert!(
-        has_capability(&server_info, WALLET_READ_TRANSACTION_BY_ID_V3),
+        has_capability(&server_info, CHAIN_READ_TRANSACTION_BY_ID_V3),
         "{raw_blob_retention} retention must admit typed canonical and live transaction lookup"
     );
-    for live_capability in [WALLET_SNAPSHOT_MEMPOOL_V4, WALLET_EVENTS_MEMPOOL_V3] {
+    for live_capability in [CHAIN_SNAPSHOT_MEMPOOL_V4, CHAIN_EVENTS_MEMPOOL_V3] {
         assert!(
             has_capability(&server_info, live_capability),
             "{raw_blob_retention} retention omitted admitted live capability {live_capability}"
         );
     }
     assert_eq!(
-        has_capability(&server_info, WALLET_READ_TRANSACTION_BYTES_V2),
+        has_capability(&server_info, CHAIN_READ_TRANSACTION_BYTES_V2),
         expect_transaction_bytes,
         "{raw_blob_retention} retention advertised incorrect mined transaction-byte support"
     );
     assert_eq!(
-        has_capability(&server_info, WALLET_READ_TRANSACTION_BYTES_V1),
+        has_capability(&server_info, CHAIN_READ_TRANSACTION_BYTES_V1),
         expect_transaction_bytes,
         "{raw_blob_retention} retention advertised incorrect lifetime transaction-byte support"
     );
     assert_eq!(
-        has_capability(&server_info, WALLET_READ_FULL_BLOCK_AT_V1),
+        has_capability(&server_info, CHAIN_READ_FULL_BLOCK_AT_V1),
         expect_full_blocks,
         "{raw_blob_retention} retention advertised incorrect full-block support"
     );
@@ -1957,14 +1956,14 @@ async fn assert_native_retention_case(
     assert_eq!(
         has_capability(
             &server_info,
-            zinder_proto::capabilities::WALLET_READ_FULL_BLOCK_RANGE_V1
+            zinder_proto::capabilities::CHAIN_READ_FULL_BLOCK_RANGE_V1
         ),
         expect_full_blocks,
     );
 
-    let mempool_snapshot = WalletQueryService::mempool_snapshot(
+    let mempool_snapshot = ChainIndexService::mempool_snapshot(
         &grpc_adapter,
-        Request::new(wallet::MempoolSnapshotRequest {
+        Request::new(chain::MempoolSnapshotRequest {
             max_entries: 1,
             from_cursor: Vec::new(),
         }),
@@ -1985,9 +1984,9 @@ async fn assert_native_retention_case(
         "{raw_blob_retention} retention changed the admitted ingest snapshot identity"
     );
 
-    let canonical_response = WalletQueryService::transaction(
+    let canonical_response = ChainIndexService::transaction(
         &grpc_adapter,
-        Request::new(wallet::TransactionRequest {
+        Request::new(chain::TransactionRequest {
             transaction_id: encode_rpc_transaction_id_hex(mined_transaction_id),
             at_epoch_id: None,
             at_visible_tip: None,
@@ -2007,7 +2006,7 @@ async fn assert_native_retention_case(
         .as_ref()
         .and_then(|location| location.location.as_ref())
     {
-        Some(wallet::transaction_location::Location::Mined(mined)) => mined,
+        Some(chain::transaction_location::Location::Mined(mined)) => mined,
         other => {
             return Err(eyre!(
                 "{raw_blob_retention} retention returned non-mined canonical location: {other:?}"
@@ -2053,9 +2052,9 @@ async fn assert_native_retention_case(
         "an unpinned canonical hit must not consult the live provider"
     );
 
-    let mempool_response = WalletQueryService::transaction(
+    let mempool_response = ChainIndexService::transaction(
         &grpc_adapter,
-        Request::new(wallet::TransactionRequest {
+        Request::new(chain::TransactionRequest {
             transaction_id: encode_rpc_transaction_id_hex(mempool_transaction_id),
             at_epoch_id: None,
             at_visible_tip: None,
@@ -2069,7 +2068,7 @@ async fn assert_native_retention_case(
         .as_ref()
         .and_then(|location| location.location.as_ref())
     {
-        Some(wallet::transaction_location::Location::InMempool(entry)) => entry,
+        Some(chain::transaction_location::Location::InMempool(entry)) => entry,
         other => {
             return Err(eyre!(
                 "{raw_blob_retention} retention returned non-mempool live location: {other:?}"
@@ -2090,9 +2089,9 @@ async fn assert_native_retention_case(
         "an unpinned canonical miss must consult the live provider exactly once"
     );
 
-    let Err(pinned_status) = WalletQueryService::transaction(
+    let Err(pinned_status) = ChainIndexService::transaction(
         &grpc_adapter,
-        Request::new(wallet::TransactionRequest {
+        Request::new(chain::TransactionRequest {
             transaction_id: encode_rpc_transaction_id_hex(mempool_transaction_id),
             at_epoch_id: Some(canonical_epoch_id),
             at_visible_tip: None,
@@ -2116,9 +2115,9 @@ async fn assert_native_retention_case(
         "a pinned canonical miss must not consult the live provider"
     );
 
-    let full_block_outcome = WalletQueryService::full_block(
+    let full_block_outcome = ChainIndexService::full_block(
         &grpc_adapter,
-        Request::new(wallet::FullBlockRequest {
+        Request::new(chain::FullBlockRequest {
             height: block.height.value(),
             at_epoch_id: Some(canonical_epoch_id),
             at_visible_tip: None,
@@ -2154,9 +2153,9 @@ async fn established_native_mempool_event_stream_outlives_the_unary_ingest_timeo
 -> eyre::Result<()> {
     let (adapter, _store_fixture, cancel, server_task) =
         native_serving_adapter_with_ingest_control(StaticIngestControl::new()).await?;
-    let mut events = WalletQueryService::mempool_events(
+    let mut events = ChainIndexService::mempool_events(
         &adapter,
-        Request::new(wallet::MempoolEventsRequest { start: None }),
+        Request::new(chain::MempoolEventsRequest { start: None }),
     )
     .await?
     .into_inner();
@@ -2198,9 +2197,9 @@ async fn an_open_native_mempool_event_stream_ends_with_the_refusal_once_a_hold_b
         native_serving_adapter_with_ingest_control(StaticIngestControl::new()).await?;
     let readiness = Readiness::new(ReadinessState::ready(Some(1)));
     let adapter = adapter.with_traffic_readiness(readiness.clone());
-    let mut events = WalletQueryService::mempool_events(
+    let mut events = ChainIndexService::mempool_events(
         &adapter,
-        Request::new(wallet::MempoolEventsRequest { start: None }),
+        Request::new(chain::MempoolEventsRequest { start: None }),
     )
     .await?
     .into_inner();
@@ -2240,9 +2239,9 @@ async fn stalled_native_mempool_event_stream_establishment_is_bounded() -> eyre:
         )
         .await?;
     let establishment = tokio::spawn(async move {
-        WalletQueryService::mempool_events(
+        ChainIndexService::mempool_events(
             &adapter,
-            Request::new(wallet::MempoolEventsRequest { start: None }),
+            Request::new(chain::MempoolEventsRequest { start: None }),
         )
         .await
     });
@@ -2270,27 +2269,24 @@ async fn stalled_native_mempool_event_stream_establishment_is_bounded() -> eyre:
 
 #[tokio::test]
 async fn native_grpc_service_uses_query_owned_capabilities() -> eyre::Result<()> {
-    use zinder_proto::capabilities::WALLET_READ_STANDARD_FEE_V1;
+    use zinder_proto::capabilities::CHAIN_READ_STANDARD_FEE_V1;
 
     let (read_only_adapter, _read_only_store, _read_only_ingest) = native_adapter().await?;
-    let read_only_info = WalletQueryService::server_info(
+    let read_only_info = ChainIndexService::server_info(
         &read_only_adapter,
-        Request::new(wallet::ServerInfoRequest {}),
+        Request::new(chain::ServerInfoRequest {}),
     )
     .await?
     .into_inner()
     .info
     .ok_or_else(|| eyre!("missing read-only info"))?;
 
-    assert!(has_capability(&read_only_info, WALLET_EVENTS_CHAIN_V1));
+    assert!(has_capability(&read_only_info, CHAIN_EVENTS_CHAIN_V1));
     assert!(!has_capability(
         &read_only_info,
-        WALLET_BROADCAST_TRANSACTION_V1
+        CHAIN_BROADCAST_TRANSACTION_V1
     ));
-    assert!(!has_capability(
-        &read_only_info,
-        WALLET_READ_STANDARD_FEE_V1
-    ));
+    assert!(!has_capability(&read_only_info, CHAIN_READ_STANDARD_FEE_V1));
     assert_standard_fee_refusal(
         &read_only_adapter,
         Code::FailedPrecondition,
@@ -2318,10 +2314,10 @@ async fn native_grpc_service_uses_query_owned_capabilities() -> eyre::Result<()>
         [],
     )));
     let broadcast_adapter =
-        WalletQueryGrpcAdapter::new(broadcast_query, WalletEndpointMetadata::default());
-    let broadcast_info = WalletQueryService::server_info(
+        NativeIndexGrpcAdapter::new(broadcast_query, WalletEndpointMetadata::default());
+    let broadcast_info = ChainIndexService::server_info(
         &broadcast_adapter,
-        Request::new(wallet::ServerInfoRequest {}),
+        Request::new(chain::ServerInfoRequest {}),
     )
     .await?
     .into_inner()
@@ -2329,15 +2325,15 @@ async fn native_grpc_service_uses_query_owned_capabilities() -> eyre::Result<()>
     .ok_or_else(|| eyre!("missing broadcast info"))?;
 
     assert!(
-        has_capability(&broadcast_info, WALLET_BROADCAST_TRANSACTION_V1),
+        has_capability(&broadcast_info, CHAIN_BROADCAST_TRANSACTION_V1),
         "a configured node advertises broadcast before its first contact"
     );
     assert_eq!(
         broadcast_info.node,
-        Some(wallet::NodeCapabilitiesDescriptor::default()),
+        Some(chain::NodeCapabilitiesDescriptor::default()),
         "an unverified node reports no capabilities"
     );
-    assert!(has_capability(&broadcast_info, WALLET_READ_STANDARD_FEE_V1));
+    assert!(has_capability(&broadcast_info, CHAIN_READ_STANDARD_FEE_V1));
     assert_standard_fee_refusal(
         &broadcast_adapter,
         Code::Unavailable,
@@ -2349,12 +2345,12 @@ async fn native_grpc_service_uses_query_owned_capabilities() -> eyre::Result<()>
 }
 
 async fn assert_standard_fee_refusal(
-    adapter: &impl WalletQueryService,
+    adapter: &impl ChainIndexService,
     code: Code,
     reason: ops::ErrorReason,
 ) -> eyre::Result<()> {
     let status =
-        WalletQueryService::standard_fee(adapter, Request::new(wallet::StandardFeeRequest {}))
+        ChainIndexService::standard_fee(adapter, Request::new(chain::StandardFeeRequest {}))
             .await
             .err()
             .ok_or_else(|| eyre!("expected native standard fee refusal"))?;
@@ -2379,7 +2375,7 @@ async fn native_balance_batch_refuses_unavailable_epoch_and_invalid_selector_cou
     let address = wallet::AddressLookup {
         selector: Some(wallet::address_lookup::Selector::LockHash(vec![0x51; 32])),
     };
-    let status = WalletQueryService::transparent_address_balances(
+    let status = WalletIndexService::transparent_address_balances(
         &adapter,
         Request::new(wallet::TransparentAddressBalancesRequest {
             addresses: vec![address.clone()],
@@ -2398,7 +2394,7 @@ async fn native_balance_batch_refuses_unavailable_epoch_and_invalid_selector_cou
         vec![address; zinder_core::MAX_TRANSPARENT_ADDRESSES_PER_BATCH + 1],
     ] {
         let count = addresses.len();
-        let status = WalletQueryService::transparent_address_balances(
+        let status = WalletIndexService::transparent_address_balances(
             &adapter,
             Request::new(wallet::TransparentAddressBalancesRequest {
                 addresses,
@@ -2416,26 +2412,26 @@ async fn native_balance_batch_refuses_unavailable_epoch_and_invalid_selector_cou
 }
 
 struct WalletGrpcResponses {
-    visible_tip_block: wallet::VisibleTipBlockResponse,
-    compact_block_range_header: wallet::ChainView,
-    compact_block_range: Vec<wallet::CompactBlock>,
-    latest_tree_state_checkpoint: wallet::TreeStateResponse,
-    subtree_roots: wallet::SubtreeRootsResponse,
-    network_upgrade_activations: wallet::NetworkUpgradeActivationsResponse,
+    visible_tip_block: chain::VisibleTipBlockResponse,
+    compact_block_range_header: chain::ChainView,
+    compact_block_range: Vec<chain::CompactBlock>,
+    latest_tree_state_checkpoint: chain::TreeStateResponse,
+    subtree_roots: chain::SubtreeRootsResponse,
+    network_upgrade_activations: chain::NetworkUpgradeActivationsResponse,
 }
 
 async fn read_wallet_grpc_responses(
     grpc_adapter: &NativeServingAdapter,
 ) -> Result<WalletGrpcResponses, tonic::Status> {
-    let visible_tip_block = WalletQueryService::visible_tip_block(
+    let visible_tip_block = ChainIndexService::visible_tip_block(
         grpc_adapter,
-        Request::new(wallet::VisibleTipBlockRequest::default()),
+        Request::new(chain::VisibleTipBlockRequest::default()),
     )
     .await?
     .into_inner();
-    let mut compact_block_stream = WalletQueryService::compact_blocks_in_range(
+    let mut compact_block_stream = ChainIndexService::compact_blocks_in_range(
         grpc_adapter,
-        Request::new(wallet::CompactBlocksInRangeRequest {
+        Request::new(chain::CompactBlocksInRangeRequest {
             start_height: 1,
             end_height: 1,
             at_epoch_id: None,
@@ -2452,10 +2448,10 @@ async fn read_wallet_grpc_responses(
             compact_block_chunk?.body,
             compact_block_range_header.is_some(),
         ) {
-            (Some(wallet::compact_blocks_in_range_chunk::Body::Header(header)), false) => {
+            (Some(chain::compact_blocks_in_range_chunk::Body::Header(header)), false) => {
                 compact_block_range_header = Some(header);
             }
-            (Some(wallet::compact_blocks_in_range_chunk::Body::Item(compact_block)), true) => {
+            (Some(chain::compact_blocks_in_range_chunk::Body::Item(compact_block)), true) => {
                 compact_block_range.push(compact_block);
             }
             (body, _) => {
@@ -2468,16 +2464,16 @@ async fn read_wallet_grpc_responses(
     let compact_block_range_header = compact_block_range_header.ok_or_else(|| {
         tonic::Status::internal("compact block range ended without its chain-view header")
     })?;
-    let latest_tree_state_checkpoint = WalletQueryService::latest_tree_state_checkpoint(
+    let latest_tree_state_checkpoint = ChainIndexService::latest_tree_state_checkpoint(
         grpc_adapter,
-        Request::new(wallet::LatestTreeStateCheckpointRequest::default()),
+        Request::new(chain::LatestTreeStateCheckpointRequest::default()),
     )
     .await?
     .into_inner();
-    let subtree_roots = WalletQueryService::subtree_roots(
+    let subtree_roots = ChainIndexService::subtree_roots(
         grpc_adapter,
-        Request::new(wallet::SubtreeRootsRequest {
-            shielded_protocol: wallet::ShieldedProtocol::Sapling as i32,
+        Request::new(chain::SubtreeRootsRequest {
+            shielded_protocol: chain::ShieldedProtocol::Sapling as i32,
             start_index: 0,
             max_entries: 1,
             at_epoch_id: None,
@@ -2486,9 +2482,9 @@ async fn read_wallet_grpc_responses(
     )
     .await?
     .into_inner();
-    let network_upgrade_activations = WalletQueryService::network_upgrade_activations(
+    let network_upgrade_activations = ChainIndexService::network_upgrade_activations(
         grpc_adapter,
-        Request::new(wallet::NetworkUpgradeActivationsRequest {}),
+        Request::new(chain::NetworkUpgradeActivationsRequest {}),
     )
     .await?
     .into_inner();
@@ -2523,33 +2519,33 @@ fn assert_wallet_grpc_response_epochs(responses: &WalletGrpcResponses, chain_epo
 }
 
 trait HasChainEpoch {
-    fn chain_epoch(&self) -> Option<&wallet::ChainEpoch>;
+    fn chain_epoch(&self) -> Option<&chain::ChainEpoch>;
 }
 
-impl HasChainEpoch for wallet::VisibleTipBlockResponse {
-    fn chain_epoch(&self) -> Option<&wallet::ChainEpoch> {
+impl HasChainEpoch for chain::VisibleTipBlockResponse {
+    fn chain_epoch(&self) -> Option<&chain::ChainEpoch> {
         self.chain_view
             .as_ref()
             .and_then(|chain_view| chain_view.chain_epoch.as_ref())
     }
 }
 
-impl HasChainEpoch for wallet::ChainView {
-    fn chain_epoch(&self) -> Option<&wallet::ChainEpoch> {
+impl HasChainEpoch for chain::ChainView {
+    fn chain_epoch(&self) -> Option<&chain::ChainEpoch> {
         self.chain_epoch.as_ref()
     }
 }
 
-impl HasChainEpoch for wallet::TreeStateResponse {
-    fn chain_epoch(&self) -> Option<&wallet::ChainEpoch> {
+impl HasChainEpoch for chain::TreeStateResponse {
+    fn chain_epoch(&self) -> Option<&chain::ChainEpoch> {
         self.chain_view
             .as_ref()
             .and_then(|chain_view| chain_view.chain_epoch.as_ref())
     }
 }
 
-impl HasChainEpoch for wallet::SubtreeRootsResponse {
-    fn chain_epoch(&self) -> Option<&wallet::ChainEpoch> {
+impl HasChainEpoch for chain::SubtreeRootsResponse {
+    fn chain_epoch(&self) -> Option<&chain::ChainEpoch> {
         self.chain_view
             .as_ref()
             .and_then(|chain_view| chain_view.chain_epoch.as_ref())
@@ -2562,7 +2558,7 @@ fn response_chain_epoch_id(response: &impl HasChainEpoch) -> u64 {
         .map_or(0, |chain_epoch| chain_epoch.chain_epoch_id)
 }
 
-fn has_capability(wallet_info: &wallet::WalletServerInfo, capability: &str) -> bool {
+fn has_capability(wallet_info: &chain::IndexServerInfo, capability: &str) -> bool {
     wallet_info.common.as_ref().is_some_and(|common| {
         common
             .capabilities
@@ -2572,17 +2568,17 @@ fn has_capability(wallet_info: &wallet::WalletServerInfo, capability: &str) -> b
 }
 
 type StaticVisibleChainEventsStream =
-    Pin<Box<dyn Stream<Item = Result<wallet::ChainEventEnvelope, Status>> + Send>>;
+    Pin<Box<dyn Stream<Item = Result<chain::ChainEventEnvelope, Status>> + Send>>;
 
 #[derive(Clone)]
 struct StaticIngestControl {
     server_info: Option<ops::ServerInfo>,
-    transaction: Option<wallet::TransactionStatusResponse>,
+    transaction: Option<chain::TransactionStatusResponse>,
     mempool_snapshot_status: Option<Status>,
     mempool_transaction_calls: Arc<AtomicUsize>,
     mempool_transaction_miss: Arc<parking_lot::Mutex<Option<Status>>>,
     mempool_events_establishment_stalled: bool,
-    chain_value_pools: Option<Result<wallet::ChainValuePoolsAtTipResponse, Status>>,
+    chain_value_pools: Option<Result<chain::ChainValuePoolsAtTipResponse, Status>>,
     chain_value_pools_calls: Arc<AtomicUsize>,
 }
 
@@ -2620,7 +2616,7 @@ impl StaticIngestControl {
     /// writer whose node reports value pools does.
     fn with_chain_value_pools(
         mut self,
-        answer: Result<wallet::ChainValuePoolsAtTipResponse, Status>,
+        answer: Result<chain::ChainValuePoolsAtTipResponse, Status>,
     ) -> Self {
         if let Some(server_info) = self.server_info.as_mut() {
             server_info
@@ -2637,7 +2633,7 @@ impl StaticIngestControl {
 
     fn with_mempool_transaction_response(
         mut self,
-        response: wallet::TransactionStatusResponse,
+        response: chain::TransactionStatusResponse,
     ) -> Self {
         self.transaction = Some(response);
         self
@@ -2702,7 +2698,7 @@ impl StaticIngestControl {
 impl IngestControl for StaticIngestControl {
     type VisibleChainEventsStream = StaticVisibleChainEventsStream;
     type MempoolEventsStream = std::pin::Pin<
-        Box<dyn tokio_stream::Stream<Item = Result<wallet::MempoolEventEnvelope, Status>> + Send>,
+        Box<dyn tokio_stream::Stream<Item = Result<chain::MempoolEventEnvelope, Status>> + Send>,
     >;
 
     async fn server_info(
@@ -2721,17 +2717,17 @@ impl IngestControl for StaticIngestControl {
         _request: Request<WriterStatusRequest>,
     ) -> Result<Response<WriterStatusResponse>, Status> {
         Ok(Response::new(WriterStatusResponse {
-            chain_view: Some(wallet::ChainView {
-                chain_epoch: Some(wallet::ChainEpoch {
+            chain_view: Some(chain::ChainView {
+                chain_epoch: Some(chain::ChainEpoch {
                     chain_epoch_id: 11,
                     network_name: "zcash-regtest".to_owned(),
                     artifact_schema_version: 1,
                     created_at_millis: 123,
-                    visible_tip: Some(wallet::BlockTip {
+                    visible_tip: Some(chain::BlockTip {
                         height: 5,
                         hash: "05".repeat(32),
                     }),
-                    settled_tip: Some(wallet::BlockTip {
+                    settled_tip: Some(chain::BlockTip {
                         height: 4,
                         hash: "04".repeat(32),
                     }),
@@ -2753,7 +2749,7 @@ impl IngestControl for StaticIngestControl {
 
     async fn visible_chain_events(
         &self,
-        _request: Request<wallet::EventStreamStart>,
+        _request: Request<chain::EventStreamStart>,
     ) -> Result<Response<Self::VisibleChainEventsStream>, Status> {
         Err(Status::unimplemented(
             "test scaffold does not stub VisibleChainEvents",
@@ -2762,15 +2758,15 @@ impl IngestControl for StaticIngestControl {
 
     async fn mempool_snapshot(
         &self,
-        _request: Request<wallet::MempoolSnapshotRequest>,
-    ) -> Result<Response<wallet::MempoolSnapshotResponse>, Status> {
+        _request: Request<chain::MempoolSnapshotRequest>,
+    ) -> Result<Response<chain::MempoolSnapshotResponse>, Status> {
         if let Some(status) = &self.mempool_snapshot_status {
             return Err(status.clone());
         }
         let chain_epoch = test_chain_epoch();
-        Ok(Response::new(wallet::MempoolSnapshotResponse {
+        Ok(Response::new(chain::MempoolSnapshotResponse {
             source_tip: chain_epoch.visible_tip.clone(),
-            chain_view: Some(wallet::ChainView {
+            chain_view: Some(chain::ChainView {
                 chain_epoch: Some(chain_epoch),
                 indexed_tip: None,
                 upstream_tip: None,
@@ -2786,7 +2782,7 @@ impl IngestControl for StaticIngestControl {
     async fn mempool_transaction(
         &self,
         request: Request<MempoolTransactionRequest>,
-    ) -> Result<Response<wallet::TransactionStatusResponse>, Status> {
+    ) -> Result<Response<chain::TransactionStatusResponse>, Status> {
         self.mempool_transaction_calls
             .fetch_add(1, Ordering::SeqCst);
         let requested_transaction_id = request.into_inner().transaction_id;
@@ -2804,7 +2800,7 @@ impl IngestControl for StaticIngestControl {
 
     async fn mempool_events(
         &self,
-        _request: Request<wallet::MempoolEventsRequest>,
+        _request: Request<chain::MempoolEventsRequest>,
     ) -> Result<Response<Self::MempoolEventsStream>, Status> {
         if self.mempool_events_establishment_stalled {
             return std::future::pending().await;
@@ -2814,8 +2810,8 @@ impl IngestControl for StaticIngestControl {
 
     async fn chain_value_pools_at_tip(
         &self,
-        _request: Request<wallet::ChainValuePoolsAtTipRequest>,
-    ) -> Result<Response<wallet::ChainValuePoolsAtTipResponse>, Status> {
+        _request: Request<chain::ChainValuePoolsAtTipRequest>,
+    ) -> Result<Response<chain::ChainValuePoolsAtTipResponse>, Status> {
         self.chain_value_pools_calls.fetch_add(1, Ordering::SeqCst);
         self.chain_value_pools.clone().map_or_else(
             || {
@@ -2829,11 +2825,11 @@ impl IngestControl for StaticIngestControl {
 }
 
 /// Value pools a writer reports at the node tip of [`test_chain_epoch`].
-fn chain_value_pools_response() -> wallet::ChainValuePoolsAtTipResponse {
+fn chain_value_pools_response() -> chain::ChainValuePoolsAtTipResponse {
     let chain_epoch = test_chain_epoch();
-    wallet::ChainValuePoolsAtTipResponse {
+    chain::ChainValuePoolsAtTipResponse {
         source_tip: chain_epoch.visible_tip.clone(),
-        chain_view: Some(wallet::ChainView {
+        chain_view: Some(chain::ChainView {
             chain_epoch: Some(chain_epoch),
             indexed_tip: None,
             upstream_tip: None,
@@ -2841,7 +2837,7 @@ fn chain_value_pools_response() -> wallet::ChainValuePoolsAtTipResponse {
         }),
         pools: [("transparent", 7_000), ("sapling", 11_000), ("lockbox", 0)]
             .into_iter()
-            .map(|(id, chain_value_zat)| wallet::ChainValuePool {
+            .map(|(id, chain_value_zat)| chain::ChainValuePool {
                 id: id.to_owned(),
                 monitored: true,
                 chain_value_zat: Some(chain_value_zat),
@@ -2854,21 +2850,21 @@ fn chain_value_pools_response() -> wallet::ChainValuePoolsAtTipResponse {
 fn in_mempool_status_response(
     transaction_id: TransactionId,
     raw_transaction_bytes: Vec<u8>,
-) -> wallet::TransactionStatusResponse {
-    wallet::TransactionStatusResponse {
-        chain_view: Some(wallet::ChainView {
+) -> chain::TransactionStatusResponse {
+    chain::TransactionStatusResponse {
+        chain_view: Some(chain::ChainView {
             chain_epoch: Some(test_chain_epoch()),
             indexed_tip: None,
             upstream_tip: None,
             materialized_views: None,
         }),
-        location: Some(wallet::TransactionLocation {
-            location: Some(wallet::transaction_location::Location::InMempool(
-                wallet::MempoolEntry {
+        location: Some(chain::TransactionLocation {
+            location: Some(chain::transaction_location::Location::InMempool(
+                chain::MempoolEntry {
                     transaction_id: encode_rpc_transaction_id_hex(transaction_id),
                     auth_digest: String::new(),
                     raw_transaction_bytes,
-                    compact_transaction_data: Some(wallet::CompactTransactionData::default()),
+                    compact_transaction_data: Some(chain::CompactTransactionData::default()),
                     first_seen_unix_millis: 1_700_000_000_000,
                     first_seen_chain_epoch: Some(test_chain_epoch()),
                     transparent_outputs: Vec::new(),
@@ -2880,24 +2876,24 @@ fn in_mempool_status_response(
 }
 
 /// Returns the transaction id of a pending-transaction response.
-fn in_mempool_transaction_id(response: &wallet::TransactionStatusResponse) -> Option<&str> {
+fn in_mempool_transaction_id(response: &chain::TransactionStatusResponse) -> Option<&str> {
     match response.location.as_ref()?.location.as_ref()? {
-        wallet::transaction_location::Location::InMempool(entry) => Some(&entry.transaction_id),
-        wallet::transaction_location::Location::Mined(_) => None,
+        chain::transaction_location::Location::InMempool(entry) => Some(&entry.transaction_id),
+        chain::transaction_location::Location::Mined(_) => None,
     }
 }
 
-fn test_chain_epoch() -> wallet::ChainEpoch {
-    wallet::ChainEpoch {
+fn test_chain_epoch() -> chain::ChainEpoch {
+    chain::ChainEpoch {
         chain_epoch_id: 11,
         network_name: "zcash-regtest".to_owned(),
         artifact_schema_version: 1,
         created_at_millis: 123,
-        visible_tip: Some(wallet::BlockTip {
+        visible_tip: Some(chain::BlockTip {
             height: 5,
             hash: "05".repeat(32),
         }),
-        settled_tip: Some(wallet::BlockTip {
+        settled_tip: Some(chain::BlockTip {
             height: 4,
             hash: "04".repeat(32),
         }),
@@ -2907,7 +2903,7 @@ fn test_chain_epoch() -> wallet::ChainEpoch {
     }
 }
 
-type NativeServingAdapter = WalletQueryGrpcAdapter<WalletServingQuery<(), AdmittedIngestControl>>;
+type NativeServingAdapter = NativeIndexGrpcAdapter<WalletServingQuery<(), AdmittedIngestControl>>;
 
 /// Native adapter over a one-block release pair, plus the fixtures that must
 /// outlive it.
@@ -2920,7 +2916,7 @@ async fn native_adapter() -> eyre::Result<(
         native_serving_query_over(&ChainFixture::new(Network::ZcashRegtest).extend_blocks(1))
             .await?;
     Ok((
-        WalletQueryGrpcAdapter::new(query, WalletEndpointMetadata::default()),
+        NativeIndexGrpcAdapter::new(query, WalletEndpointMetadata::default()),
         store_fixture,
         ingest_control_fixture,
     ))
@@ -2969,7 +2965,7 @@ async fn native_serving_adapter_over(
         admitted_ingest_control,
     );
     Ok((
-        WalletQueryGrpcAdapter::new(query, WalletEndpointMetadata::default()),
+        NativeIndexGrpcAdapter::new(query, WalletEndpointMetadata::default()),
         store_fixture,
         cancel,
         server_task,
@@ -3003,14 +2999,14 @@ async fn served_chain_epochs_report_the_server_info_artifact_schema_version() ->
     let (grpc_adapter, _store_fixture, _ingest_control_fixture) = native_adapter().await?;
 
     let server_info =
-        WalletQueryService::server_info(&grpc_adapter, Request::new(wallet::ServerInfoRequest {}))
+        ChainIndexService::server_info(&grpc_adapter, Request::new(chain::ServerInfoRequest {}))
             .await?
             .into_inner()
             .info
             .ok_or_else(|| eyre!("native ServerInfo omitted its descriptor"))?;
-    let served_epoch = WalletQueryService::visible_tip_block(
+    let served_epoch = ChainIndexService::visible_tip_block(
         &grpc_adapter,
-        Request::new(wallet::VisibleTipBlockRequest::default()),
+        Request::new(chain::VisibleTipBlockRequest::default()),
     )
     .await?
     .into_inner()
@@ -3047,19 +3043,18 @@ async fn mempool_snapshot_preserves_oversized_entry_error_reason_over_real_grpc(
     let wallet_shutdown = wallet_cancel.clone();
     let wallet_server = tokio::spawn(async move {
         Server::builder()
-            .add_service(grpc_adapter.into_server())
+            .add_routes(grpc_adapter.into_routes())
             .serve_with_incoming_shutdown(
                 TcpListenerStream::new(listener),
                 wallet_shutdown.cancelled_owned(),
             )
             .await
     });
-    let mut client =
-        wallet::wallet_query_client::WalletQueryClient::connect(format!("http://{listen_addr}"))
-            .await?;
+    let mut client = NativeIndexClients::connect(format!("http://{listen_addr}")).await?;
 
     let status = client
-        .mempool_snapshot(Request::new(wallet::MempoolSnapshotRequest {
+        .chain
+        .mempool_snapshot(Request::new(chain::MempoolSnapshotRequest {
             max_entries: 1_024,
             from_cursor: Vec::new(),
         }))
@@ -3122,6 +3117,7 @@ async fn native_balance_batch_deduplicates_selectors_at_a_retained_epoch() -> ey
 
     let old_epoch = slot.capture_ephemeral().chain_epoch();
     let current = client
+        .wallet
         .transparent_address_balances(balance_batch(None))
         .await?
         .into_inner();
@@ -3148,11 +3144,13 @@ async fn native_balance_batch_deduplicates_selectors_at_a_retained_epoch() -> ey
     let new_epoch = slot.capture_ephemeral().chain_epoch();
     assert_ne!(new_epoch.id, old_epoch.id);
     let current = client
+        .wallet
         .transparent_address_balances(balance_batch(None))
         .await?
         .into_inner();
     assert_balance_batch(&current, new_epoch, 39);
     let pinned = client
+        .wallet
         .transparent_address_balances(balance_batch(Some(old_epoch.id)))
         .await?
         .into_inner();
@@ -3288,12 +3286,12 @@ async fn serve_balance_query(
     slot: WalletServingPairSlot,
     cancel: CancellationToken,
 ) -> eyre::Result<(
-    wallet::wallet_query_client::WalletQueryClient<tonic::transport::Channel>,
+    NativeIndexClients<tonic::transport::Channel>,
     GrpcServerTask,
     zinder_testkit::IngestControlFixture,
 )> {
     let (ingest, ingest_fixture) = crate::common::admitted_ingest_control_fixture().await?;
-    let adapter = WalletQueryGrpcAdapter::new(
+    let adapter = NativeIndexGrpcAdapter::new(
         WalletServingQuery::from_admitted_native_serving_pair(slot, ingest),
         WalletEndpointMetadata::default(),
     );
@@ -3301,14 +3299,14 @@ async fn serve_balance_query(
     let endpoint = format!("http://{}", listener.local_addr()?);
     let server = tokio::spawn(
         Server::builder()
-            .add_service(adapter.into_server())
+            .add_routes(adapter.into_routes())
             .serve_with_incoming_shutdown(
                 TcpListenerStream::new(listener),
                 cancel.cancelled_owned(),
             ),
     );
     Ok((
-        wallet::wallet_query_client::WalletQueryClient::connect(endpoint).await?,
+        NativeIndexClients::connect(endpoint).await?,
         server,
         ingest_fixture,
     ))

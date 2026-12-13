@@ -12,12 +12,12 @@ use zinder_core::{
     wire::{decode_rpc_block_hash_hex, encode_rpc_block_hash_hex, encode_rpc_transaction_id_hex},
 };
 use zinder_proto::v1::{
+    chain,
     explorer::{
         BlockSummary, BlockSummaryRecord, CoinbaseTransactionSummary,
         DisplacedBlockCanonicalCounterpart, DisplacedBlockCoinbaseOutput,
         TransactionIntrinsicValueBalances as WireIntrinsicValueBalances,
     },
-    wallet,
 };
 use zinder_query::{CanonicalReader, RocksDbLockedCanonicalReader, StorageReadError};
 use zinder_store::{CanonicalStoreError, RocksDbCanonicalSecondary};
@@ -392,7 +392,7 @@ pub(crate) fn encode_coinbase_summary(
         .transparent_outputs
         .iter()
         .filter_map(|output| {
-            Some(wallet::TransparentOutput {
+            Some(chain::TransparentOutput {
                 value_zat: output.value_zat,
                 script_pub_key: output.script_pub_key()?.to_vec(),
             })

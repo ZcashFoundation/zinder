@@ -117,7 +117,7 @@ where
                 .with_proxy_protocol(listener.proxy_protocol.clone())
                 .with_public_status(listener.public_status.clone())
                 .with_reflection(listener.reflection)
-                .with_grpc_web_transport(listener.grpc_web, listener.cors_origins, SERVICE_NAME)
+                .with_grpc_web_transport(listener.grpc_web, listener.cors_origins, &[SERVICE_NAME])
                 .layer(wallet_layers(
                     listener.range_admission.clone(),
                     listener.client_address,

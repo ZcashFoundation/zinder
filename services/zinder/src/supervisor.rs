@@ -1677,7 +1677,7 @@ mod tests {
     async fn killing_the_explorer_or_cipherscan_leaves_the_wallet_ready_and_restarts_it()
     -> eyre::Result<()> {
         use zinder_proto::capabilities::{
-            EXPLORER_SERVER_INFO_V1, WALLET_READ_VISIBLE_TIP_BLOCK_V1,
+            CHAIN_READ_VISIBLE_TIP_BLOCK_V1, EXPLORER_SERVER_INFO_V1,
         };
 
         let sandbox = TempDir::new()?;
@@ -1690,7 +1690,7 @@ mod tests {
                 let capabilities: &[&'static str] = if spec.role == killed {
                     &[EXPLORER_SERVER_INFO_V1]
                 } else {
-                    &[WALLET_READ_VISIBLE_TIP_BLOCK_V1]
+                    &[CHAIN_READ_VISIBLE_TIP_BLOCK_V1]
                 };
                 let (child, endpoint) = running_role(spec, &program, capabilities).await?;
                 managed.push(child);
@@ -1730,7 +1730,7 @@ mod tests {
                 killed.label()
             );
             assert!(
-                advertises(&healthz, WALLET_READ_VISIBLE_TIP_BLOCK_V1),
+                advertises(&healthz, CHAIN_READ_VISIBLE_TIP_BLOCK_V1),
                 "{healthz}"
             );
             for entry in &mut managed {

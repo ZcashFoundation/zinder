@@ -13,26 +13,26 @@ use tonic_reflection::pb::v1::{
 };
 use zinder_core::Network;
 use zinder_proto::ZINDER_V1_FILE_DESCRIPTOR_SET;
-use zinder_query::{WalletEndpointMetadata, WalletQueryGrpcAdapter};
+use zinder_query::{NativeIndexGrpcAdapter, WalletEndpointMetadata};
 use zinder_testkit::ChainFixture;
 
 use crate::common::native_serving_query_over;
 
-const EXPECTED_SERVICE: &str = "zinder.v1.wallet.WalletQuery";
+const EXPECTED_SERVICES: [&str; 2] = ["zinder.v1.chain.ChainIndex", "zinder.v1.wallet.WalletIndex"];
 
 #[tokio::test]
-async fn server_reflection_lists_wallet_query_service() -> Result<()> {
+async fn server_reflection_lists_both_native_index_services() -> Result<()> {
     let (wallet_query, _store_fixture, _ingest_control_fixture) =
         native_serving_query_over(&ChainFixture::new(Network::ZcashRegtest).extend_blocks(1))
             .await?;
-    let adapter = WalletQueryGrpcAdapter::new(wallet_query, WalletEndpointMetadata::default());
+    let adapter = NativeIndexGrpcAdapter::new(wallet_query, WalletEndpointMetadata::default());
     let reflection_service = zinder_runtime::public_grpc_reflection(ZINDER_V1_FILE_DESCRIPTOR_SET)?;
 
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let server_addr = listener.local_addr()?;
     let _server_handle = tokio::spawn(async move {
         Server::builder()
-            .add_service(adapter.into_server())
+            .add_routes(adapter.into_routes())
             .add_service(reflection_service)
             .serve_with_incoming(TcpListenerStream::new(listener))
             .await
@@ -62,11 +62,13 @@ async fn server_reflection_lists_wallet_query_service() -> Result<()> {
         MessageResponse::ListServicesResponse(list) => list.service,
         other => return Err(eyre!("unexpected reflection response: {other:?}")),
     };
-    assert!(
-        advertised_services
-            .iter()
-            .any(|service| service.name == EXPECTED_SERVICE),
-        "reflection did not advertise {EXPECTED_SERVICE}: {advertised_services:?}",
-    );
+    for expected in EXPECTED_SERVICES {
+        assert!(
+            advertised_services
+                .iter()
+                .any(|service| service.name == expected),
+            "reflection did not advertise {expected}: {advertised_services:?}",
+        );
+    }
     Ok(())
 }

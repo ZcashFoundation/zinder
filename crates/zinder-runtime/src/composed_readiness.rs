@@ -50,7 +50,7 @@ pub enum ReadinessInput {
     CanonicalCatchup,
     /// Outcome of the latest materialized-view secondary catch-up.
     MaterializedViewCatchup,
-    /// Whether the `WalletQuery` a composing runtime calls confirms the
+    /// Whether the `ChainIndex` a composing runtime calls confirms the
     /// canonical tip it serves, as [`follow_wallet_upgrade_hold`] records it.
     WalletQueryTip,
 }
@@ -484,15 +484,15 @@ fn dependencies(composition: &Composition) -> Vec<ReadinessDependency> {
         .collect()
 }
 
-/// How often [`follow_wallet_upgrade_hold`] asks the composed `WalletQuery`
+/// How often [`follow_wallet_upgrade_hold`] asks the composed `ChainIndex`
 /// for its visible tip.
 pub const WALLET_UPGRADE_HOLD_POLL_INTERVAL: Duration = Duration::from_secs(5);
 
 /// Records on `readiness`, until `stopping` is cancelled, whether the
-/// canonical writer behind a `WalletQuery` this runtime composes holds below
+/// canonical writer behind a `ChainIndex` this runtime composes holds below
 /// a block it cannot decode.
 ///
-/// A runtime that reads its chain through another runtime's `WalletQuery`,
+/// A runtime that reads its chain through another runtime's `ChainIndex`,
 /// such as the Explorer or the Cipherscan adapter, learns the hold from the
 /// service it calls. Every `poll_interval`, `visible_tip` asks for the
 /// unpinned visible tip. A refusal with readiness cause
@@ -1070,7 +1070,7 @@ mod tests {
         assert_eq!(composed.writer_upgrade_park(), None);
     }
 
-    /// A composing runtime records the hold its `WalletQuery` refuses with,
+    /// A composing runtime records the hold its `ChainIndex` refuses with,
     /// including the refused transaction version, keeps it through an
     /// unrelated failure, and clears it on an answer.
     #[tokio::test(start_paused = true)]
@@ -1122,11 +1122,11 @@ mod tests {
         assert!(follower.await.is_ok());
     }
 
-    /// A runtime serving its own chain copy refuses while its `WalletQuery`
+    /// A runtime serving its own chain copy refuses while its `ChainIndex`
     /// reports the held writer's tip unconfirmed.
     ///
     /// It keeps the hold through that refusal and an unrelated failure, and
-    /// admits again once the `WalletQuery` confirms the tip. A runtime that
+    /// admits again once the `ChainIndex` confirms the tip. A runtime that
     /// forwards every call reports the same input as degraded.
     #[tokio::test(start_paused = true)]
     async fn an_unconfirmed_wallet_query_tip_refuses_until_the_wallet_query_confirms_it() {
@@ -1226,7 +1226,7 @@ mod tests {
                     if times_out {
                         std::future::pending().await
                     } else {
-                        Err(Status::unavailable("WalletQuery is unreachable"))
+                        Err(Status::unavailable("ChainIndex is unreachable"))
                     }
                 },
             ));
@@ -1245,7 +1245,7 @@ mod tests {
         }
     }
 
-    /// Follows a `WalletQuery` that gives `answers` from the last.
+    /// Follows a `ChainIndex` that gives `answers` from the last.
     fn spawn_scripted_follower(
         composed: ComposedReadiness,
         stopping: &CancellationToken,

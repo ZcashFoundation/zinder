@@ -101,7 +101,7 @@ fn reads_section(active_roles: &[ServiceRole], section: RoleSection) -> bool {
         .any(|role| role.definition().config.sections.contains(&section))
 }
 
-/// Refuses `WalletQuery` listener settings that the Explorer and Cipherscan
+/// Refuses native index listener settings that the Explorer and Cipherscan
 /// cannot satisfy when they call the listener the plan launches beside them.
 fn validate_combined_query_listener(
     config: &ZinderConfig,
@@ -117,7 +117,7 @@ fn validate_combined_query_listener(
         .is_some_and(|tls| tls.client_ca_path.is_some() || tls.client_ca_pem.is_some())
     {
         return Err(UnifiedConfigError::Invalid(
-            "query.tls.client_ca_path and query.tls.client_ca_pem are unsupported in the combined explorer preset.              Explorer and Cipherscan cannot present a TLS client certificate. Run the roles separately              and point their WalletQuery upstreams at a proxy that presents a client certificate."
+            "query.tls.client_ca_path and query.tls.client_ca_pem are unsupported in the combined explorer preset.              Explorer and Cipherscan cannot present a TLS client certificate. Run the roles separately              and point their ChainIndex upstreams at a proxy that presents a client certificate."
                 .to_owned(),
         ));
     }

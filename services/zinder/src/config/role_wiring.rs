@@ -146,7 +146,7 @@ pub(crate) fn materializer(
     call_ingest_control(&mut config.ingest_control, wiring, false)
 }
 
-/// The native `WalletQuery` reader.
+/// The native index reader, which serves `ChainIndex` and `WalletIndex`.
 pub(crate) fn query(
     config: &mut ZinderConfig,
     wiring: &RoleWiring,
@@ -167,7 +167,7 @@ pub(crate) fn compat_lightwalletd(
 }
 
 /// The `ExplorerQuery` reader: a canonical secondary, the view store, and
-/// the plan's `WalletQuery` listener.
+/// the plan's native index listener.
 pub(crate) fn explorer(
     config: &mut ZinderConfig,
     wiring: &RoleWiring,
@@ -205,7 +205,7 @@ pub(crate) fn explorer(
 }
 
 /// The Cipherscan adapter, which reads no store and reaches the chain only
-/// through the plan's `ExplorerQuery` and `WalletQuery` listeners.
+/// through the plan's `ExplorerQuery` and native index listeners.
 pub(crate) fn compat_cipherscan(
     config: &mut ZinderConfig,
     wiring: &RoleWiring,

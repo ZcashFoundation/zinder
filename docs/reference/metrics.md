@@ -433,9 +433,11 @@ for its single endpoint at `position="0"`.
 
 ### Wallet RPCs at the listener
 
-Native WalletQuery and both lightwalletd serving modes count each recognized
-wallet method once. Use `surface` (`wallet_query` or `lightwalletd`) and the
-protobuf `method` for caller traffic. A terminal `grpc_code` is the gRPC code
+The native `ChainIndex` and `WalletIndex` services and both lightwalletd
+serving modes count each recognized wallet method once. Use `surface`
+(`native_index` or `lightwalletd`) and the protobuf `method` for caller
+traffic. The native services share the `native_index` surface, and their
+method names do not overlap. A terminal `grpc_code` is the gRPC code
 in snake case. `error_class` is the typed Zinder wire reason when present and
 `none` otherwise. A dropped unfinished call counts as cancelled. Health,
 reflection, and unknown method paths are outside this denominator.
@@ -443,7 +445,7 @@ reflection, and unknown method paths are outside this denominator.
 | Metric | Type | Labels | Meaning |
 | --- | --- | --- | --- |
 | `zinder_wallet_rpc_requests_total` | counter | `surface`, `method`, `grpc_code`, `error_class` | Completed RPCs, including refusals and terminal stream errors. |
-| `zinder_grpc_block_range_admission_refusals_total` | counter | `surface`, `reason` | New block-range calls refused on `lightwalletd` or `wallet_query`. Reasons are `client_quota`, `client_capacity` when the client table is full, and `scheduling_delay` when adaptive shedding is active. |
+| `zinder_grpc_block_range_admission_refusals_total` | counter | `surface`, `reason` | New block-range calls refused on `lightwalletd` or `native_index`. Reasons are `client_quota`, `client_capacity` when the client table is full, and `scheduling_delay` when adaptive shedding is active. |
 | `zinder_wallet_rpc_readiness_refusals_total` | counter | `surface`, `method` | Requests refused by the readiness interceptor. Each recognized method starts at zero. A refusal also contributes one terminal RPC outcome. |
 | `zinder_wallet_rpc_duration_seconds` | histogram | same as completed RPCs | Seconds from listener arrival through completion or cancellation. |
 | `zinder_wallet_rpc_in_flight` | gauge | `surface`, `method` | Calls from arrival until their final outcome. |
@@ -470,7 +472,7 @@ after data or alone in the response headers.
 
 | Field | Meaning |
 | --- | --- |
-| `surface` | `wallet_query` or `lightwalletd`. |
+| `surface` | `native_index` or `lightwalletd`. |
 | `method` | The protobuf method, as in the metric's `method` label. Calls that name no wallet method record no metric and log `health_check` or `health_watch` for gRPC health, `reflection` for either reflection version, and `other` for any other path. |
 | `grpc_code` | The terminal gRPC code in snake case, as in the metric's `grpc_code` label. |
 | `error_class` | The typed Zinder wire reason, or `none`. |

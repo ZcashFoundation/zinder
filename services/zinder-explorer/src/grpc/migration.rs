@@ -23,12 +23,12 @@ use zinder_proto::capabilities::{
     EXPLORER_MIGRATION_COHORTS_V1, EXPLORER_MIGRATION_DENOMINATIONS_V1,
     EXPLORER_MIGRATION_OVERVIEW_V1,
 };
+use zinder_proto::v1::chain::chain_index_client::ChainIndexClient;
 use zinder_proto::v1::explorer::{
     MigrationCohort, MigrationCohortsRequest, MigrationCohortsResponse, MigrationDenominationBin,
     MigrationDenominationsRequest, MigrationDenominationsResponse, MigrationOverviewRequest,
     MigrationOverviewResponse,
 };
-use zinder_proto::v1::wallet::wallet_query_client::WalletQueryClient;
 use zinder_runtime::AuthenticatedChannel;
 
 use super::chain_epoch::resolve_chain_epoch;
@@ -54,7 +54,7 @@ const MAX_MIGRATION_ROWS_PER_REQUEST: usize = 65_536;
 /// Executes one `ExplorerQuery.MigrationOverview` request.
 pub(crate) async fn query_migration_overview(
     materialized_view_store: &MaterializedViewStore,
-    wallet_client: &mut WalletQueryClient<AuthenticatedChannel>,
+    chain_client: &mut ChainIndexClient<AuthenticatedChannel>,
     upstream_observation_cache: &UpstreamObservationCache,
     request: Request<MigrationOverviewRequest>,
 ) -> Result<Response<MigrationOverviewResponse>, Status> {
@@ -64,7 +64,7 @@ pub(crate) async fn query_migration_overview(
     {
         return Err(ExplorerError::invalid_request("end_height must be >= start_height").into());
     }
-    let chain_epoch = resolve_chain_epoch(wallet_client, None).await?;
+    let chain_epoch = resolve_chain_epoch(chain_client, None).await?;
     // A bounded range reads nothing above its fence; an unbounded one reads
     // through the views' tip.
     let (freshness, end_height) = match inner.end_height {
@@ -73,7 +73,7 @@ pub(crate) async fn query_migration_overview(
                 materialized_view_store,
                 EXPLORER_MIGRATION_OVERVIEW_V1,
                 chain_epoch,
-                wallet_client,
+                chain_client,
                 end,
             )
             .await?;
@@ -84,7 +84,7 @@ pub(crate) async fn query_migration_overview(
                 materialized_view_store,
                 EXPLORER_MIGRATION_OVERVIEW_V1,
                 chain_epoch,
-                wallet_client,
+                chain_client,
             )
             .await?,
             read_latest_pool_totals(materialized_view_store)?.map(|totals| totals.block_height),
@@ -114,18 +114,18 @@ pub(crate) async fn query_migration_overview(
 /// Executes one `ExplorerQuery.MigrationCohorts` request.
 pub(crate) async fn query_migration_cohorts(
     materialized_view_store: &MaterializedViewStore,
-    wallet_client: &mut WalletQueryClient<AuthenticatedChannel>,
+    chain_client: &mut ChainIndexClient<AuthenticatedChannel>,
     upstream_observation_cache: &UpstreamObservationCache,
     request: Request<MigrationCohortsRequest>,
 ) -> Result<Response<MigrationCohortsResponse>, Status> {
     let inner = request.into_inner();
     validate_span(inner.start_height, inner.end_height)?;
-    let chain_epoch = resolve_chain_epoch(wallet_client, inner.at_epoch_id).await?;
+    let chain_epoch = resolve_chain_epoch(chain_client, inner.at_epoch_id).await?;
     let fenced = view_freshness_through(
         materialized_view_store,
         EXPLORER_MIGRATION_COHORTS_V1,
         chain_epoch,
-        wallet_client,
+        chain_client,
         inner.end_height,
     )
     .await?;
@@ -149,18 +149,18 @@ pub(crate) async fn query_migration_cohorts(
 /// Executes one `ExplorerQuery.MigrationDenominations` request.
 pub(crate) async fn query_migration_denominations(
     materialized_view_store: &MaterializedViewStore,
-    wallet_client: &mut WalletQueryClient<AuthenticatedChannel>,
+    chain_client: &mut ChainIndexClient<AuthenticatedChannel>,
     upstream_observation_cache: &UpstreamObservationCache,
     request: Request<MigrationDenominationsRequest>,
 ) -> Result<Response<MigrationDenominationsResponse>, Status> {
     let inner = request.into_inner();
     validate_span(inner.start_height, inner.end_height)?;
-    let chain_epoch = resolve_chain_epoch(wallet_client, inner.at_epoch_id).await?;
+    let chain_epoch = resolve_chain_epoch(chain_client, inner.at_epoch_id).await?;
     let fenced = view_freshness_through(
         materialized_view_store,
         EXPLORER_MIGRATION_DENOMINATIONS_V1,
         chain_epoch,
-        wallet_client,
+        chain_client,
         inner.end_height,
     )
     .await?;

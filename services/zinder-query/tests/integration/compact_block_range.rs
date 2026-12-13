@@ -15,10 +15,11 @@ use zinder_core::{
     CompactBlock, CompactChainMetadata, MAX_SUBTREE_ROOTS_PER_REQUEST, Network, SUBTREE_LEAF_COUNT,
     ShieldedProtocol, SubtreeRootHash, SubtreeRootIndex, SubtreeRootRange,
 };
-use zinder_proto::v1::wallet::{self, wallet_query_server::WalletQuery as _};
+use zinder_proto::v1::chain;
+use zinder_proto::v1::chain::chain_index_server::ChainIndex as _;
 use zinder_query::{
-    ArtifactKey, DEFAULT_MAX_COMPACT_BLOCK_RANGE, QueryError, RocksDbCanonicalReader,
-    RocksDbWalletReader, WalletEndpointMetadata, WalletQueryApi, WalletQueryGrpcAdapter,
+    ArtifactKey, DEFAULT_MAX_COMPACT_BLOCK_RANGE, NativeIndexGrpcAdapter, QueryError,
+    RocksDbCanonicalReader, RocksDbWalletReader, WalletEndpointMetadata, WalletQueryApi,
     WalletServingPairSlot, WalletServingQuery, WalletServingReadPair,
     compact_blocks_in_range_header, compact_blocks_in_range_item,
 };
@@ -173,10 +174,10 @@ async fn assert_native_range_byte_budget(
 
 #[tokio::test]
 async fn native_compact_range_preserves_stream_items_and_message_size_limit() -> eyre::Result<()> {
+    use chain::{chain_index_client::ChainIndexClient, chain_index_server::ChainIndexServer};
     use tokio::net::TcpListener;
     use tokio_stream::wrappers::TcpListenerStream;
     use tonic::{Code, transport::Server};
-    use wallet::{wallet_query_client::WalletQueryClient, wallet_query_server::WalletQueryServer};
 
     let chain = native_range_fixture()?;
     let fixture = WalletServingStoreFixture::from_chain_after_live_append(
@@ -205,19 +206,19 @@ async fn native_compact_range_preserves_stream_items_and_message_size_limit() ->
     assert_native_range_byte_budget(&query, range, &blocks).await?;
     assert!(header.encoded_len() < live.encoded_len());
     assert!(settled.encoded_len() < live.encoded_len());
-    let adapter = WalletQueryGrpcAdapter::new(query, WalletEndpointMetadata::default());
+    let adapter = NativeIndexGrpcAdapter::new(query, WalletEndpointMetadata::default());
     for max_bytes in [live.encoded_len() - 1, live.encoded_len()] {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let endpoint = format!("http://{}", listener.local_addr()?);
         let server = Server::builder()
             .add_service(
-                WalletQueryServer::new(adapter.clone()).max_encoding_message_size(max_bytes),
+                ChainIndexServer::new(adapter.clone()).max_encoding_message_size(max_bytes),
             )
             .serve_with_incoming(TcpListenerStream::new(listener));
         let task = tokio::spawn(server);
-        let mut client = WalletQueryClient::connect(endpoint).await?;
+        let mut client = ChainIndexClient::connect(endpoint).await?;
         let mut stream = client
-            .compact_blocks_in_range(wallet::CompactBlocksInRangeRequest {
+            .compact_blocks_in_range(chain::CompactBlocksInRangeRequest {
                 start_height: 1,
                 end_height: 2,
                 at_epoch_id: Some(blocks.chain_epoch.id.value()),
@@ -311,7 +312,7 @@ async fn compact_block_range_stream_sends_one_header_then_blocks() -> eyre::Resu
                 .iter()
                 .map(compact_blocks_in_range_item),
         )
-        .map(|chunk| wallet::CompactBlocksInRangeChunk::decode(chunk.encode_to_vec().as_slice()))
+        .map(|chunk| chain::CompactBlocksInRangeChunk::decode(chunk.encode_to_vec().as_slice()))
         .collect::<Result<Vec<_>, _>>()?;
     let [header_chunk, item_chunk] = decoded_chunks.as_slice() else {
         return Err(eyre!(
@@ -319,11 +320,11 @@ async fn compact_block_range_stream_sends_one_header_then_blocks() -> eyre::Resu
             decoded_chunks.len()
         ));
     };
-    let Some(wallet::compact_blocks_in_range_chunk::Body::Header(header)) = &header_chunk.body
+    let Some(chain::compact_blocks_in_range_chunk::Body::Header(header)) = &header_chunk.body
     else {
         return Err(eyre!("first chunk is not the chain-view header"));
     };
-    let Some(wallet::compact_blocks_in_range_chunk::Body::Item(response_compact_block)) =
+    let Some(chain::compact_blocks_in_range_chunk::Body::Item(response_compact_block)) =
         &item_chunk.body
     else {
         return Err(eyre!("second chunk is not a compact block"));
@@ -389,11 +390,11 @@ async fn visible_tip_block_response_uses_native_wallet_proto_shape() -> eyre::Re
     let chain_epoch = wallet_query.visible_tip_block(None).await?.chain_epoch;
 
     let response = native_adapter(wallet_query)
-        .visible_tip_block(Request::new(wallet::VisibleTipBlockRequest::default()))
+        .visible_tip_block(Request::new(chain::VisibleTipBlockRequest::default()))
         .await?
         .into_inner();
     let encoded_response = response.encode_to_vec();
-    let decoded_response = wallet::VisibleTipBlockResponse::decode(encoded_response.as_slice())?;
+    let decoded_response = chain::VisibleTipBlockResponse::decode(encoded_response.as_slice())?;
     let response_chain_epoch = decoded_response
         .chain_view
         .as_ref()
@@ -428,7 +429,7 @@ async fn tree_state_checkpoint_response_uses_native_wallet_proto_shape() -> eyre
     let chain_epoch = wallet_query.visible_tip_block(None).await?.chain_epoch;
 
     let response = native_adapter(wallet_query)
-        .tree_state_at_height(Request::new(wallet::TreeStateAtHeightRequest {
+        .tree_state_at_height(Request::new(chain::TreeStateAtHeightRequest {
             height: 1,
             at_epoch_id: None,
             at_visible_tip: None,
@@ -436,7 +437,7 @@ async fn tree_state_checkpoint_response_uses_native_wallet_proto_shape() -> eyre
         .await?
         .into_inner();
     let encoded_response = response.encode_to_vec();
-    let decoded_response = wallet::TreeStateResponse::decode(encoded_response.as_slice())?;
+    let decoded_response = chain::TreeStateResponse::decode(encoded_response.as_slice())?;
     let response_chain_epoch = decoded_response
         .chain_view
         .as_ref()
@@ -467,12 +468,12 @@ async fn latest_tree_state_checkpoint_response_uses_tip_tree_state() -> eyre::Re
 
     let response = native_adapter(wallet_query)
         .latest_tree_state_checkpoint(Request::new(
-            wallet::LatestTreeStateCheckpointRequest::default(),
+            chain::LatestTreeStateCheckpointRequest::default(),
         ))
         .await?
         .into_inner();
     let encoded_response = response.encode_to_vec();
-    let decoded_response = wallet::TreeStateResponse::decode(encoded_response.as_slice())?;
+    let decoded_response = chain::TreeStateResponse::decode(encoded_response.as_slice())?;
 
     assert_eq!(decoded_response.height, tip.height.value());
     assert_eq!(
@@ -539,12 +540,12 @@ async fn subtree_roots_response_returns_valid_empty_range() -> eyre::Result<()> 
         .await?
         .into_inner();
     let encoded_response = response.encode_to_vec();
-    let decoded_response = wallet::SubtreeRootsResponse::decode(encoded_response.as_slice())?;
+    let decoded_response = chain::SubtreeRootsResponse::decode(encoded_response.as_slice())?;
 
     assert_eq!(decoded_response.start_index, 0);
     assert_eq!(
         decoded_response.subtree_roots,
-        [] as [zinder_proto::v1::wallet::SubtreeRoot; 0]
+        [] as [zinder_proto::v1::chain::SubtreeRoot; 0]
     );
 
     Ok(())
@@ -575,7 +576,7 @@ async fn subtree_roots_response_uses_native_wallet_proto_shape() -> eyre::Result
         .await?
         .into_inner();
     let encoded_response = response.encode_to_vec();
-    let decoded_response = wallet::SubtreeRootsResponse::decode(encoded_response.as_slice())?;
+    let decoded_response = chain::SubtreeRootsResponse::decode(encoded_response.as_slice())?;
     let response_chain_epoch = decoded_response
         .chain_view
         .as_ref()
@@ -593,7 +594,7 @@ async fn subtree_roots_response_uses_native_wallet_proto_shape() -> eyre::Result
     assert_eq!(response_chain_epoch.chain_epoch_id, chain_epoch.id.value());
     assert_eq!(
         decoded_response.shielded_protocol,
-        wallet::ShieldedProtocol::Sapling as i32
+        chain::ShieldedProtocol::Sapling as i32
     );
     assert_eq!(decoded_response.start_index, 0);
     assert_eq!(decoded_response.subtree_roots.len(), 1);
@@ -663,16 +664,16 @@ async fn subtree_roots_response_reports_unavailable_when_completed_root_is_missi
     Ok(())
 }
 
-fn native_adapter<Query>(query: Query) -> WalletQueryGrpcAdapter<Query>
+fn native_adapter<Query>(query: Query) -> NativeIndexGrpcAdapter<Query>
 where
     Query: WalletQueryApi,
 {
-    WalletQueryGrpcAdapter::new(query, WalletEndpointMetadata::default())
+    NativeIndexGrpcAdapter::new(query, WalletEndpointMetadata::default())
 }
 
-fn sapling_subtree_roots_request(max_entries: u32) -> Request<wallet::SubtreeRootsRequest> {
-    Request::new(wallet::SubtreeRootsRequest {
-        shielded_protocol: wallet::ShieldedProtocol::Sapling as i32,
+fn sapling_subtree_roots_request(max_entries: u32) -> Request<chain::SubtreeRootsRequest> {
+    Request::new(chain::SubtreeRootsRequest {
+        shielded_protocol: chain::ShieldedProtocol::Sapling as i32,
         start_index: 0,
         max_entries,
         at_epoch_id: None,
@@ -793,7 +794,7 @@ async fn serving_pair_compact_range_enforces_the_release_limit_before_storage() 
 async fn serving_pair_compact_range_outside_retained_history_is_artifact_unavailable()
 -> eyre::Result<()> {
     use tonic_types::StatusExt as _;
-    use zinder_proto::v1::wallet::wallet_query_server::WalletQuery as WalletQueryService;
+    use zinder_proto::v1::chain::chain_index_server::ChainIndex as ChainIndexService;
 
     let activations = Arc::new(sample_regtest_upgrade_activations());
     let chain = ChainFixture::new(Network::ZcashRegtest)
@@ -811,7 +812,7 @@ async fn serving_pair_compact_range_outside_retained_history_is_artifact_unavail
         WalletServingPairSlot::new(pair),
         ingest_control,
     );
-    let adapter = zinder_query::WalletQueryGrpcAdapter::new(
+    let adapter = zinder_query::NativeIndexGrpcAdapter::new(
         query.clone(),
         zinder_query::WalletEndpointMetadata::default(),
     );
@@ -849,9 +850,9 @@ async fn serving_pair_compact_range_outside_retained_history_is_artifact_unavail
             ));
         }
 
-        let Err(status) = WalletQueryService::compact_blocks_in_range(
+        let Err(status) = ChainIndexService::compact_blocks_in_range(
             &adapter,
-            tonic::Request::new(wallet::CompactBlocksInRangeRequest {
+            tonic::Request::new(chain::CompactBlocksInRangeRequest {
                 start_height,
                 end_height,
                 at_epoch_id: None,
@@ -957,11 +958,11 @@ async fn native_dense_range_compresses_only_when_the_listener_enables_it() -> ey
 
     let (query, _store, _ingest) =
         crate::common::native_serving_query_over(&dense_compact_block_chain()?).await?;
-    let adapter = zinder_query::WalletQueryGrpcAdapter::new(
+    let adapter = zinder_query::NativeIndexGrpcAdapter::new(
         query,
         zinder_query::WalletEndpointMetadata::default(),
     );
-    let message = wallet::CompactBlocksInRangeRequest {
+    let message = chain::CompactBlocksInRangeRequest {
         start_height: 2,
         end_height: 2,
         at_epoch_id: None,
@@ -981,10 +982,11 @@ async fn native_dense_range_compresses_only_when_the_listener_enables_it() -> ey
         let mut server = adapter
             .clone()
             .with_response_compression(compression)
-            .into_server();
+            .into_servers()
+            .chain;
         for accepted in [None, Some("identity"), Some("gzip"), Some("zstd")] {
             let mut request =
-                http::Request::post("/zinder.v1.wallet.WalletQuery/CompactBlocksInRange")
+                http::Request::post("/zinder.v1.chain.ChainIndex/CompactBlocksInRange")
                     .header("content-type", "application/grpc");
             if let Some(encoding) = accepted {
                 request = request.header("grpc-accept-encoding", encoding);
@@ -1029,20 +1031,18 @@ async fn native_dense_range_compresses_only_when_the_listener_enables_it() -> ey
 #[tokio::test]
 async fn native_wallet_clients_round_trip_compressed_calls_with_bounded_decoding()
 -> eyre::Result<()> {
+    use chain::chain_index_client::ChainIndexClient;
     use futures_util::TryStreamExt as _;
     use tokio_stream::wrappers::TcpListenerStream;
     use tonic::{Code, codec::CompressionEncoding, transport::Server};
-    use wallet::wallet_query_client::WalletQueryClient;
     use zinder_runtime::ResponseCompression;
 
     let (query, _store, _ingest) =
         crate::common::native_serving_query_over(&dense_compact_block_chain()?).await?;
-    let server = zinder_query::WalletQueryGrpcAdapter::new(
-        query,
-        zinder_query::WalletEndpointMetadata::default(),
-    )
-    .with_response_compression(ResponseCompression::DISABLED.with_gzip().with_zstd())
-    .into_server();
+    let server = NativeIndexGrpcAdapter::new(query, WalletEndpointMetadata::default())
+        .with_response_compression(ResponseCompression::DISABLED.with_gzip().with_zstd())
+        .into_servers()
+        .chain;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let address = listener.local_addr()?;
     let shutdown = tokio_util::sync::CancellationToken::new();
@@ -1054,15 +1054,15 @@ async fn native_wallet_clients_round_trip_compressed_calls_with_bounded_decoding
                 shutdown.clone().cancelled_owned(),
             ),
     );
-    let mut identity = WalletQueryClient::connect(format!("http://{address}")).await?;
-    let block_request = wallet::CompactBlockRequest {
+    let mut identity = ChainIndexClient::connect(format!("http://{address}")).await?;
+    let block_request = chain::CompactBlockRequest {
         height: 2,
         ..Default::default()
     };
-    let range_request = wallet::CompactBlocksInRangeRequest {
+    let range_request = chain::CompactBlocksInRangeRequest {
         start_height: 2,
         end_height: 1,
-        pool_types: vec![wallet::CompactPool::Sapling.into()],
+        pool_types: vec![chain::CompactPool::Sapling.into()],
         ..Default::default()
     };
     let expected_block = identity.compact_block(block_request.clone());
@@ -1096,7 +1096,7 @@ async fn native_wallet_clients_round_trip_compressed_calls_with_bounded_decoding
             .await?;
         assert_eq!(range, expected_range);
         let refusal = client
-            .broadcast_transaction(wallet::BroadcastTransactionRequest {
+            .broadcast_transaction(chain::BroadcastTransactionRequest {
                 raw_transaction: vec![0; zinder_runtime::MAX_DECODING_MESSAGE_BYTES + 1],
             })
             .await
@@ -1112,8 +1112,8 @@ async fn native_wallet_clients_round_trip_compressed_calls_with_bounded_decoding
     Ok(())
 }
 
-fn compact_range_heights(chunks: &[wallet::CompactBlocksInRangeChunk]) -> Vec<u32> {
-    use wallet::compact_blocks_in_range_chunk::Body;
+fn compact_range_heights(chunks: &[chain::CompactBlocksInRangeChunk]) -> Vec<u32> {
+    use chain::compact_blocks_in_range_chunk::Body;
 
     chunks
         .iter()
@@ -1125,18 +1125,18 @@ fn compact_range_heights(chunks: &[wallet::CompactBlocksInRangeChunk]) -> Vec<u3
 }
 
 async fn assert_nullifier_range_compression(
-    identity: &mut wallet::wallet_query_client::WalletQueryClient<tonic::transport::Channel>,
+    identity: &mut chain::chain_index_client::ChainIndexClient<tonic::transport::Channel>,
 ) -> eyre::Result<()> {
+    use chain::compact_nullifiers_in_range_chunk::Body;
     use futures_util::TryStreamExt as _;
     use tonic::codec::CompressionEncoding;
-    use wallet::compact_nullifiers_in_range_chunk::Body;
 
-    let request = wallet::CompactNullifiersInRangeRequest {
+    let request = chain::CompactNullifiersInRangeRequest {
         start_height: 2,
         end_height: 1,
         at_epoch_id: None,
         at_visible_tip: None,
-        pool_types: vec![wallet::CompactPool::Sapling.into()],
+        pool_types: vec![chain::CompactPool::Sapling.into()],
     };
     let expected_range = identity
         .compact_nullifiers_in_range(request.clone())
@@ -1182,7 +1182,7 @@ async fn assert_nullifier_range_compression(
 #[tokio::test]
 async fn native_compact_range_streams_past_the_bounded_width_in_one_call() -> eyre::Result<()> {
     use tokio_stream::StreamExt as _;
-    use zinder_proto::v1::wallet::wallet_query_server::WalletQuery as WalletQueryService;
+    use zinder_proto::v1::chain::chain_index_server::ChainIndex as ChainIndexService;
 
     let tip = DEFAULT_MAX_COMPACT_BLOCK_RANGE.get() + 5;
     let settled_tip = BlockHeight::new(tip - 3);
@@ -1194,14 +1194,14 @@ async fn native_compact_range_streams_past_the_bounded_width_in_one_call() -> ey
     .into_serving_store_fixture()?;
     let (query, _store_fixture, _ingest_control_fixture) =
         crate::common::native_serving_query_from(store_fixture).await?;
-    let adapter = zinder_query::WalletQueryGrpcAdapter::new(
+    let adapter = zinder_query::NativeIndexGrpcAdapter::new(
         query,
         zinder_query::WalletEndpointMetadata::default(),
     );
 
-    let mut chunks = WalletQueryService::compact_blocks_in_range(
+    let mut chunks = ChainIndexService::compact_blocks_in_range(
         &adapter,
-        tonic::Request::new(wallet::CompactBlocksInRangeRequest {
+        tonic::Request::new(chain::CompactBlocksInRangeRequest {
             start_height: 1,
             end_height: tip,
             at_epoch_id: None,
@@ -1211,7 +1211,7 @@ async fn native_compact_range_streams_past_the_bounded_width_in_one_call() -> ey
     )
     .await?
     .into_inner();
-    let Some(wallet::compact_blocks_in_range_chunk::Body::Header(header)) = chunks
+    let Some(chain::compact_blocks_in_range_chunk::Body::Header(header)) = chunks
         .next()
         .await
         .ok_or_else(|| eyre!("missing chain-view header"))??
@@ -1228,7 +1228,7 @@ async fn native_compact_range_streams_past_the_bounded_width_in_one_call() -> ey
     );
     let mut delivered = Vec::new();
     while let Some(chunk) = chunks.next().await {
-        let Some(wallet::compact_blocks_in_range_chunk::Body::Item(block)) = chunk?.body else {
+        let Some(chain::compact_blocks_in_range_chunk::Body::Item(block)) = chunk?.body else {
             return Err(eyre!("a chunk after the header is not a compact block"));
         };
         delivered.push((BlockHeight::new(block.height), block.block_hash));
@@ -1245,7 +1245,7 @@ async fn native_compact_range_streams_past_the_bounded_width_in_one_call() -> ey
 #[tokio::test]
 async fn native_compact_block_streams_are_refused_past_the_stream_limit() -> eyre::Result<()> {
     use tokio_stream::StreamExt as _;
-    use zinder_proto::v1::wallet::wallet_query_server::WalletQuery as WalletQueryService;
+    use zinder_proto::v1::chain::chain_index_server::ChainIndex as ChainIndexService;
 
     let activations = sample_regtest_upgrade_activations();
     let chain = ChainFixture::new(Network::ZcashRegtest).extend_blocks(3);
@@ -1257,7 +1257,7 @@ async fn native_compact_block_streams_are_refused_past_the_stream_limit() -> eyr
     )?);
     let (ingest_control, _ingest_control_fixture) =
         crate::common::admitted_ingest_control_fixture().await?;
-    let adapter = zinder_query::WalletQueryGrpcAdapter::new(
+    let adapter = zinder_query::NativeIndexGrpcAdapter::new(
         WalletServingQuery::from_admitted_native_serving_pair(
             WalletServingPairSlot::new(pair),
             ingest_control,
@@ -1266,7 +1266,7 @@ async fn native_compact_block_streams_are_refused_past_the_stream_limit() -> eyr
     )
     .with_max_concurrent_compact_block_streams(NonZeroU32::MIN);
     let request = || {
-        tonic::Request::new(wallet::CompactBlocksInRangeRequest {
+        tonic::Request::new(chain::CompactBlocksInRangeRequest {
             start_height: 1,
             end_height: 3,
             at_epoch_id: None,
@@ -1275,8 +1275,8 @@ async fn native_compact_block_streams_are_refused_past_the_stream_limit() -> eyr
         })
     };
 
-    let open = WalletQueryService::compact_blocks_in_range(&adapter, request()).await?;
-    let refused = WalletQueryService::compact_blocks_in_range(&adapter, request()).await;
+    let open = ChainIndexService::compact_blocks_in_range(&adapter, request()).await?;
+    let refused = ChainIndexService::compact_blocks_in_range(&adapter, request()).await;
     let refusal = refused
         .err()
         .ok_or_else(|| eyre::eyre!("the second stream was not refused"))?;
@@ -1297,11 +1297,11 @@ async fn native_compact_block_streams_are_refused_past_the_stream_limit() -> eyr
     assert_eq!(chunks.len(), 4, "one header and three blocks");
     assert!(matches!(
         chunks.first(),
-        Some(Ok(wallet::CompactBlocksInRangeChunk {
-            body: Some(wallet::compact_blocks_in_range_chunk::Body::Header(_))
+        Some(Ok(chain::CompactBlocksInRangeChunk {
+            body: Some(chain::compact_blocks_in_range_chunk::Body::Header(_))
         }))
     ));
-    let reopened = WalletQueryService::compact_blocks_in_range(&adapter, request()).await?;
+    let reopened = ChainIndexService::compact_blocks_in_range(&adapter, request()).await?;
     assert_eq!(reopened.into_inner().collect::<Vec<_>>().await.len(), 4);
     Ok(())
 }

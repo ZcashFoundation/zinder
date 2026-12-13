@@ -935,8 +935,8 @@ const QUERY_COMPAT_DOCS: &[EnvVarDoc] = &[
         used_by: &["zinder-query"],
         requirement: Requirement::Optional,
         sensitive: false,
-        description: "Listen address for the native WalletQuery gRPC endpoint. Defaults to \
-                      `127.0.0.1:9102`.",
+        description: "Listen address for the native gRPC endpoint that serves `ChainIndex` and \
+                      `WalletIndex`. Defaults to `127.0.0.1:9102`.",
     },
     EnvVarDoc {
         name: "ZINDER_QUERY__GRPC_WEB",
@@ -944,8 +944,8 @@ const QUERY_COMPAT_DOCS: &[EnvVarDoc] = &[
         used_by: &["zinder-query"],
         requirement: Requirement::Optional,
         sensitive: false,
-        description: "Whether the WalletQuery listener accepts gRPC-Web over HTTP/1.1 and HTTP/2 for \
-                      its own service and `grpc.health.v1.Health`. Defaults to `true`; set \
+        description: "Whether the native query listener accepts gRPC-Web over HTTP/1.1 and HTTP/2 for \
+                      its own services and `grpc.health.v1.Health`. Defaults to `true`; set \
                       `false` to serve native HTTP/2 gRPC only. See [Browser access](#browser-access).",
     },
     EnvVarDoc {
@@ -954,7 +954,7 @@ const QUERY_COMPAT_DOCS: &[EnvVarDoc] = &[
         used_by: &["zinder-query"],
         requirement: Requirement::Optional,
         sensitive: false,
-        description: "Browser origins granted CORS access to gRPC-Web on the WalletQuery listener. \
+        description: "Browser origins granted CORS access to gRPC-Web on the native query listener. \
                       Use comma-separated HTTP or HTTPS origins in the environment, or an array in \
                       TOML, or `*` alone for every origin. Omit or set to `\"none\"` (or `[]` in \
                       TOML) to grant no origin (the default); empty environment values are \
@@ -966,7 +966,7 @@ const QUERY_COMPAT_DOCS: &[EnvVarDoc] = &[
         used_by: &["zinder-query"],
         requirement: Requirement::Optional,
         sensitive: false,
-        description: "Response encodings the WalletQuery listener may send to clients that accept \
+        description: "Response encodings the native query listener may send to clients that accept \
                       them: `zstd`, `gzip`, or both. Use a comma-separated list in the \
                       environment, or an array in TOML. Omit or set to `\"none\"` (or `[]` in \
                       TOML) to send every response uncompressed (the default); empty environment \
@@ -1100,7 +1100,7 @@ const QUERY_COMPAT_DOCS: &[EnvVarDoc] = &[
         used_by: &["zinder-query"],
         requirement: Requirement::Optional,
         sensitive: false,
-        description: "Counts each WalletQuery request against the client connection that a \
+        description: "Counts each native query request against the client connection that a \
                       reverse proxy names in the `x-zinder-client-address` header, instead of \
                       the proxy's own connection, when the receive limit picks which client to \
                       refuse. Set it only when clients reach the listener solely through a \
@@ -2113,7 +2113,7 @@ const TAIL_DOCS: &[EnvVarDoc] = &[
         used_by: &["zinder-explorer"],
         requirement: Requirement::Optional,
         sensitive: false,
-        description: "WalletQuery gRPC endpoint backing the explorer's wallet-composed reads \
+        description: "`ChainIndex` gRPC endpoint backing the explorer's wallet-composed reads \
                       (transaction detail, block views, search, mempool activity). Omit or set to \
                       `\"none\"` to disable the explorer capabilities that compose canonical wallet \
                       reads; empty values are rejected.",
@@ -2143,7 +2143,7 @@ const TAIL_DOCS: &[EnvVarDoc] = &[
         used_by: &["zinder-compat-cipherscan"],
         requirement: Requirement::Optional,
         sensitive: false,
-        description: "WalletQuery gRPC endpoint the adapter reads chain and transaction data \
+        description: "`ChainIndex` gRPC endpoint the adapter reads chain and transaction data \
                       from. Defaults to http://127.0.0.1:9102.",
     },
     EnvVarDoc {
@@ -2170,7 +2170,7 @@ const TAIL_DOCS: &[EnvVarDoc] = &[
         used_by: &["zinder-compat-cipherscan"],
         requirement: Requirement::Optional,
         sensitive: false,
-        description: "Path to the shared-secret bearer token the adapter presents to both the ExplorerQuery and WalletQuery endpoints (ADR-0011). Mutually exclusive with `ZINDER_CIPHERSCAN__BEARER_TOKEN`. Unset sends no token.",
+        description: "Path to the shared-secret bearer token the adapter presents to both the ExplorerQuery and ChainIndex endpoints (ADR-0011). Mutually exclusive with `ZINDER_CIPHERSCAN__BEARER_TOKEN`. Unset sends no token.",
     },
     EnvVarDoc {
         name: "ZINDER_CIPHERSCAN__BEARER_TOKEN",
@@ -2178,7 +2178,7 @@ const TAIL_DOCS: &[EnvVarDoc] = &[
         used_by: &["zinder-compat-cipherscan"],
         requirement: Requirement::Optional,
         sensitive: true,
-        description: "Inline shared-secret bearer token the adapter presents to both the ExplorerQuery and WalletQuery endpoints (ADR-0011). Mutually exclusive with `ZINDER_CIPHERSCAN__BEARER_TOKEN_PATH`. Redacted in `--print-config` and structured logs.",
+        description: "Inline shared-secret bearer token the adapter presents to both the ExplorerQuery and ChainIndex endpoints (ADR-0011). Mutually exclusive with `ZINDER_CIPHERSCAN__BEARER_TOKEN_PATH`. Redacted in `--print-config` and structured logs.",
     },
 ];
 

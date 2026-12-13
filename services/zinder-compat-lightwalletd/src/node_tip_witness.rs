@@ -354,9 +354,9 @@ mod tests {
 
     use zinder_core::{BlockHeight, Network, wire::encode_zinder_native_chain_name};
     use zinder_proto::v1::{
+        chain::{ChainView, UpstreamTip},
         ingest::WriterStatusResponse,
         ops::{ReorgWindowExceededDetail, UpstreamNotReadyDetail},
-        wallet::{ChainView, UpstreamTip},
     };
 
     use zinder_runtime::DEFAULT_ZINDER_GRPC_CONNECT_TIMEOUT;

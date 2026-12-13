@@ -40,7 +40,7 @@ use zinder_materialized_views::{
     TRANSPARENT_OUTPOINT_SPEND_INDEX_COLUMN_FAMILY, VALUE_POOL_FLOW_HISTORY_CONSUMER_NAME,
     bundled_materialized_view_consumer_definitions,
 };
-use zinder_proto::v1::wallet::{MaterializedViewHealth, MaterializedViewStatus};
+use zinder_proto::v1::chain::{MaterializedViewHealth, MaterializedViewStatus};
 use zinder_runtime::{
     ComposedReadiness, IngestPhase, Readiness, ReadinessCause, RuntimeMemorySnapshot,
 };

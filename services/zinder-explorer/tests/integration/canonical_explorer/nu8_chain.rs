@@ -15,15 +15,16 @@ use zinder_core::{BlockHeight, TransparentLock, TransparentOutPoint};
 use zinder_explorer::{ExplorerQueryGrpcAdapter, ExplorerServerInfoSettings};
 use zinder_proto::v1::explorer::explorer_query_client::ExplorerQueryClient;
 use zinder_proto::v1::{
+    chain::{
+        LatestTreeStateCheckpointRequest, VisibleTipBlockRequest,
+        chain_index_client::ChainIndexClient,
+    },
     explorer::{
         SearchCandidate, SearchRequest, TransactionDetailRequest, TransactionDetailResponse,
         search_candidate,
     },
     ops::UpgradeNotDecodableDetail,
-    wallet::{
-        AddressLookup, LatestTreeStateCheckpointRequest, VisibleTipBlockRequest,
-        address_lookup::Selector, wallet_query_client::WalletQueryClient,
-    },
+    wallet::{AddressLookup, address_lookup::Selector},
 };
 use zinder_proto::wire::{outpoint_from_message, post_quantum_lock_message};
 use zinder_query::{
@@ -257,10 +258,10 @@ async fn wallet_and_transaction_detail_serve_every_nu8_block_without_a_false_val
     })
     .with_wallet_query_endpoint(wallet_endpoint.clone());
     let (explorer_server, mut client) = spawn_explorer_server(adapter).await?;
-    let mut wallet_client =
-        WalletQueryClient::new(connect_zinder_grpc(&wallet_endpoint, None).await?);
+    let mut chain_client =
+        ChainIndexClient::new(connect_zinder_grpc(&wallet_endpoint, None).await?);
 
-    let mut outcome = assert_tip_answers_serve(&mut wallet_client, tip_height).await;
+    let mut outcome = assert_tip_answers_serve(&mut chain_client, tip_height).await;
     for (height, oracle) in &transactions {
         if outcome.is_err() {
             break;
@@ -293,7 +294,7 @@ async fn wallet_and_transaction_detail_serve_every_nu8_block_without_a_false_val
             Some(tip_height),
         ));
         outcome =
-            assert_held_view_serves_nu8_details(&mut wallet_client, &mut client, &transactions)
+            assert_held_view_serves_nu8_details(&mut chain_client, &mut client, &transactions)
                 .await;
     }
     explorer_server.shutdown().await?;
@@ -304,10 +305,10 @@ async fn wallet_and_transaction_detail_serve_every_nu8_block_without_a_false_val
 /// Checks that the unpinned tip block and tree state, which an upgrade hold
 /// refuses, serve the fixture tip while no hold is active.
 async fn assert_tip_answers_serve(
-    wallet_client: &mut WalletQueryClient<zinder_runtime::AuthenticatedChannel>,
+    chain_client: &mut ChainIndexClient<zinder_runtime::AuthenticatedChannel>,
     tip_height: u32,
 ) -> Result<()> {
-    let tip = wallet_client
+    let tip = chain_client
         .visible_tip_block(VisibleTipBlockRequest::default())
         .await?
         .into_inner();
@@ -315,7 +316,7 @@ async fn assert_tip_answers_serve(
         tip.visible_tip_block.map(|block| block.height),
         Some(tip_height)
     );
-    let tree_state = wallet_client
+    let tree_state = chain_client
         .latest_tree_state_checkpoint(LatestTreeStateCheckpointRequest::default())
         .await?
         .into_inner();
@@ -324,11 +325,11 @@ async fn assert_tip_answers_serve(
 }
 
 async fn assert_held_view_serves_nu8_details(
-    wallet_client: &mut WalletQueryClient<zinder_runtime::AuthenticatedChannel>,
+    chain_client: &mut ChainIndexClient<zinder_runtime::AuthenticatedChannel>,
     client: &mut ExplorerQueryClient<zinder_runtime::AuthenticatedChannel>,
     transactions: &[(BlockHeight, &Nu8TransactionOracle)],
 ) -> Result<()> {
-    let refused = wallet_client
+    let refused = chain_client
         .visible_tip_block(VisibleTipBlockRequest::default())
         .await
         .err()

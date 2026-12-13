@@ -32,10 +32,11 @@ use tokio::net::TcpListener;
 use tokio_stream::{StreamExt as _, wrappers::TcpListenerStream};
 use tonic::transport::Server;
 use zinder_core::Network;
-use zinder_proto::v1::wallet::{self, wallet_query_client::WalletQueryClient};
+use zinder_proto::v1::chain;
+use zinder_proto::v1::chain::chain_index_client::ChainIndexClient;
 use zinder_query::{
-    AdmittedIngestControl, DEFAULT_MAX_COMPACT_BLOCK_RANGE, RocksDbCanonicalReader,
-    RocksDbWalletReader, WalletEndpointMetadata, WalletQueryGrpcAdapter, WalletServingPairSlot,
+    AdmittedIngestControl, DEFAULT_MAX_COMPACT_BLOCK_RANGE, NativeIndexGrpcAdapter,
+    RocksDbCanonicalReader, RocksDbWalletReader, WalletEndpointMetadata, WalletServingPairSlot,
     WalletServingQuery, WalletServingReadPair,
 };
 use zinder_testkit::{
@@ -43,7 +44,7 @@ use zinder_testkit::{
     sample_regtest_upgrade_activations, with_note_commitments,
 };
 
-type Client = WalletQueryClient<tonic::transport::Channel>;
+type Client = ChainIndexClient<tonic::transport::Channel>;
 
 #[tokio::main]
 async fn main() -> eyre::Result<()> {
@@ -55,7 +56,7 @@ async fn main() -> eyre::Result<()> {
     let served = ServedFixture::start(block_count).await?;
     let build_seconds = build_started.elapsed().as_secs_f64();
     let settled_tip = served.settled_tip;
-    let mut client = WalletQueryClient::connect(served.endpoint.clone()).await?;
+    let mut client = ChainIndexClient::connect(served.endpoint.clone()).await?;
 
     // One unrecorded wide read warms the block cache for both shapes.
     let epoch = read_range(&mut client, 1, block_count, None, &mut Received::default()).await?;
@@ -137,7 +138,7 @@ impl ServedFixture {
         let ingest = IngestControlFixture::spawn(Network::ZcashRegtest).await?;
         let ingest_control =
             AdmittedIngestControl::connect(ingest.endpoint(), None, Network::ZcashRegtest).await?;
-        let adapter = WalletQueryGrpcAdapter::new(
+        let adapter = NativeIndexGrpcAdapter::new(
             WalletServingQuery::from_admitted_native_serving_pair(
                 WalletServingPairSlot::new(pair),
                 ingest_control,
@@ -148,7 +149,7 @@ impl ServedFixture {
         let endpoint = format!("http://{}", listener.local_addr()?);
         tokio::spawn(
             Server::builder()
-                .add_service(adapter.into_server())
+                .add_routes(adapter.into_routes())
                 .serve_with_incoming(TcpListenerStream::new(listener)),
         );
         Ok(Self {
@@ -170,7 +171,7 @@ struct Received {
 }
 
 impl Received {
-    fn record(&mut self, block: &wallet::CompactBlock) {
+    fn record(&mut self, block: &chain::CompactBlock) {
         let encoded = prost::Message::encode_to_vec(block);
         self.blocks += 1;
         self.bytes += encoded.len();
@@ -206,7 +207,7 @@ async fn read_range(
     received: &mut Received,
 ) -> eyre::Result<u64> {
     let mut chunks = client
-        .compact_blocks_in_range(wallet::CompactBlocksInRangeRequest {
+        .compact_blocks_in_range(chain::CompactBlocksInRangeRequest {
             start_height: start,
             end_height: end,
             at_epoch_id,
@@ -218,10 +219,10 @@ async fn read_range(
     let mut epoch = None;
     while let Some(chunk) = chunks.next().await {
         match chunk?.body {
-            Some(wallet::compact_blocks_in_range_chunk::Body::Header(view)) => {
+            Some(chain::compact_blocks_in_range_chunk::Body::Header(view)) => {
                 epoch = view.chain_epoch.map(|epoch| epoch.chain_epoch_id);
             }
-            Some(wallet::compact_blocks_in_range_chunk::Body::Item(block)) => {
+            Some(chain::compact_blocks_in_range_chunk::Body::Item(block)) => {
                 received.record(&block);
             }
             None => return Err(eyre!("a chunk carried no body")),

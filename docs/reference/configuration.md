@@ -23,7 +23,7 @@ Most deployments need no TOML files at all and configure everything through `ZIN
 
 Every standalone listener binds to loopback by default. The [security boundary](../architecture/service-operations.md#security-boundary) explains which addresses `security.allow_public_bind` admits and when to use an edge proxy.
 
-The unified `ghcr.io/zcashfoundation/zinder` OCI image runs `zinder serve` (or `zinder index` in [deploy/docker-compose.yml](../../deploy/docker-compose.yml)) without a baked-in `/etc/zinder/config.toml`. Compose configures public container listeners on `[::]` with `ZINDER_SECURITY__ALLOW_PUBLIC_BIND=true` and publishes loopback host ports for `:9108` (`zinder serve` ops), `:9105` (`zinder index` ops), `:9102` (`WalletQuery`), `:9067` (`CompactTxStreamer`), `:9068` (`ExplorerQuery`, `explorer` preset), and `:9070` (Cipherscan REST, `explorer` preset), while `ingest_control.listen_addr` keeps its loopback default (see [Integration surfaces](integration-surfaces.md#endpoints)).
+The unified `ghcr.io/zcashfoundation/zinder` OCI image runs `zinder serve` (or `zinder index` in [deploy/docker-compose.yml](../../deploy/docker-compose.yml)) without a baked-in `/etc/zinder/config.toml`. Compose configures public container listeners on `[::]` with `ZINDER_SECURITY__ALLOW_PUBLIC_BIND=true` and publishes loopback host ports for `:9108` (`zinder serve` ops), `:9105` (`zinder index` ops), `:9102` (`ChainIndex` and `WalletIndex`), `:9067` (`CompactTxStreamer`), `:9068` (`ExplorerQuery`, `explorer` preset), and `:9070` (Cipherscan REST, `explorer` preset), while `ingest_control.listen_addr` keeps its loopback default (see [Integration surfaces](integration-surfaces.md#endpoints)).
 
 ## Deployment profiles
 
@@ -302,10 +302,10 @@ See [Tree-state densification](../architecture/chain-ingestion.md#tree-state-den
 | `ZINDER_STORAGE__SEGMENT_STORE__SECRET_ACCESS_KEY` | zinder-ingest, zinder-compat-lightwalletd, zinder-explorer | When `storage.segment_store.backend=s3` | `storage.segment_store.secret_access_key` | Inline S3 or Cloudflare R2 secret access key when `storage.segment_store.backend=s3`. Mutually exclusive with `ZINDER_STORAGE__SEGMENT_STORE__SECRET_ACCESS_KEY_PATH`. Redacted in `--print-config` and structured logs. (sensitive; redacted) |
 | `ZINDER_STORAGE__SEGMENT_STORE__SECRET_ACCESS_KEY_PATH` | zinder-ingest, zinder-compat-lightwalletd, zinder-explorer | When `storage.segment_store.backend=s3` | `storage.segment_store.secret_access_key_path` | Path to a file containing the S3 or Cloudflare R2 secret access key. Mutually exclusive with `ZINDER_STORAGE__SEGMENT_STORE__SECRET_ACCESS_KEY`. |
 | `ZINDER_STORAGE__SEGMENT_STORE__REQUEST_TIMEOUT_MS` | zinder-ingest, zinder-compat-lightwalletd, zinder-explorer | Optional | `storage.segment_store.request_timeout_ms` | Per-attempt HTTP request timeout in milliseconds when fetching or uploading settled segments. Defaults to 30000. |
-| `ZINDER_QUERY__LISTEN_ADDR` | zinder-query | Optional | `query.listen_addr` | Listen address for the native WalletQuery gRPC endpoint. Defaults to `127.0.0.1:9102`. |
-| `ZINDER_QUERY__GRPC_WEB` | zinder-query | Optional | `query.grpc_web` | Whether the WalletQuery listener accepts gRPC-Web over HTTP/1.1 and HTTP/2 for its own service and `grpc.health.v1.Health`. Defaults to `true`; set `false` to serve native HTTP/2 gRPC only. See [Browser access](#browser-access). |
-| `ZINDER_QUERY__CORS_ORIGINS` | zinder-query | Optional | `query.cors_origins` | Browser origins granted CORS access to gRPC-Web on the WalletQuery listener. Use comma-separated HTTP or HTTPS origins in the environment, or an array in TOML, or `*` alone for every origin. Omit or set to `"none"` (or `[]` in TOML) to grant no origin (the default); empty environment values are rejected. See [Browser access](#browser-access). |
-| `ZINDER_QUERY__RESPONSE_COMPRESSION` | zinder-query | Optional | `query.response_compression` | Response encodings the WalletQuery listener may send to clients that accept them: `zstd`, `gzip`, or both. Use a comma-separated list in the environment, or an array in TOML. Omit or set to `"none"` (or `[]` in TOML) to send every response uncompressed (the default); empty environment values are rejected. Compression costs server CPU on every response. See [Response compression](#response-compression). |
+| `ZINDER_QUERY__LISTEN_ADDR` | zinder-query | Optional | `query.listen_addr` | Listen address for the native gRPC endpoint that serves `ChainIndex` and `WalletIndex`. Defaults to `127.0.0.1:9102`. |
+| `ZINDER_QUERY__GRPC_WEB` | zinder-query | Optional | `query.grpc_web` | Whether the native query listener accepts gRPC-Web over HTTP/1.1 and HTTP/2 for its own services and `grpc.health.v1.Health`. Defaults to `true`; set `false` to serve native HTTP/2 gRPC only. See [Browser access](#browser-access). |
+| `ZINDER_QUERY__CORS_ORIGINS` | zinder-query | Optional | `query.cors_origins` | Browser origins granted CORS access to gRPC-Web on the native query listener. Use comma-separated HTTP or HTTPS origins in the environment, or an array in TOML, or `*` alone for every origin. Omit or set to `"none"` (or `[]` in TOML) to grant no origin (the default); empty environment values are rejected. See [Browser access](#browser-access). |
+| `ZINDER_QUERY__RESPONSE_COMPRESSION` | zinder-query | Optional | `query.response_compression` | Response encodings the native query listener may send to clients that accept them: `zstd`, `gzip`, or both. Use a comma-separated list in the environment, or an array in TOML. Omit or set to `"none"` (or `[]` in TOML) to send every response uncompressed (the default); empty environment values are rejected. Compression costs server CPU on every response. See [Response compression](#response-compression). |
 | `ZINDER_QUERY__REORG_WINDOW_BLOCKS` | zinder-query | Optional | `query.reorg_window_blocks` | Exact canonical replacement-depth identity expected by native query. Must be greater than zero and match the canonical writer. Defaults to 1000. |
 | `ZINDER_QUERY__PAIR_CONVERGENCE_ATTEMPTS` | zinder-query | Optional | `query.pair_convergence_attempts` | Maximum bounded attempts to converge and admit native query's canonical and wallet secondary pair. Must be in 1..=64; defaults to 12. |
 | `ZINDER_QUERY__EPOCH_PIN_RETENTION_SECONDS` | zinder-query | Optional | `query.epoch_pin_retention_seconds` | Seconds an exposed epoch can still answer pins after replacement. Must be in 60..=300. Defaults to 60. A longer window can delay publication when all four serving generation slots are occupied. |
@@ -319,7 +319,7 @@ See [Tree-state densification](../architecture/chain-ingestion.md#tree-state-den
 | `ZINDER_QUERY__RANGE_ADMISSION__MAX_STREAMS_PER_CLIENT` | zinder-query | Optional | `query.range_admission.max_streams_per_client` | Maximum concurrent block-range calls per client, including calls waiting to start. Must be greater than zero. Defaults to 4. |
 | `ZINDER_QUERY__RANGE_ADMISSION__CLIENT_KEY` | zinder-query | Optional | `query.range_admission.client_key` | Quota key for block-range calls. Use `connection` for IP and port, or `subnet` to group IPv4 /32 and IPv6 /64. Defaults to `connection`. |
 | `ZINDER_QUERY__RANGE_ADMISSION__MAX_SCHEDULING_DELAY_MS` | zinder-query | Optional | `query.range_admission.max_scheduling_delay_ms` | Scheduling delay in milliseconds that triggers refusal of new block-range calls. Must be greater than zero. Disabled when omitted. |
-| `ZINDER_QUERY__TRUST_PROXY_CLIENT_ADDRESS` | zinder-query | Optional | `query.trust_proxy_client_address` | Counts each WalletQuery request against the client connection that a reverse proxy names in the `x-zinder-client-address` header, instead of the proxy's own connection, when the receive limit picks which client to refuse. Set it only when clients reach the listener solely through a proxy that replaces the header. Defaults to false. |
+| `ZINDER_QUERY__TRUST_PROXY_CLIENT_ADDRESS` | zinder-query | Optional | `query.trust_proxy_client_address` | Counts each native query request against the client connection that a reverse proxy names in the `x-zinder-client-address` header, instead of the proxy's own connection, when the receive limit picks which client to refuse. Set it only when clients reach the listener solely through a proxy that replaces the header. Defaults to false. |
 | `ZINDER_COMPAT__LISTEN_ADDR` | zinder-compat-lightwalletd | Optional | `compat.listen_addr` | Listen address for the lightwalletd-compatible gRPC endpoint. Defaults to `127.0.0.1:9067`. |
 | `ZINDER_COMPAT__GRPC_CLOSE_TIMEOUT_MS` | zinder-compat-lightwalletd | Optional | `compat.grpc_close_timeout_ms` | Time for the lightwalletd listener to send final statuses and close connections after the drain timeout, in milliseconds. Defaults to 2000. Must be greater than zero. |
 | `ZINDER_COMPAT__GRPC_DRAIN_TIMEOUT_MS` | zinder-compat-lightwalletd | Optional | `compat.grpc_drain_timeout_ms` | Time for open lightwalletd gRPC calls to finish during shutdown, in milliseconds. Defaults to 10000. Must be greater than zero. |
@@ -417,14 +417,14 @@ See [Tree-state densification](../architecture/chain-ingestion.md#tree-state-den
 | `ZINDER_EXPLORER__CORS_ORIGINS` | zinder-explorer | Optional | `explorer.cors_origins` | Browser origins granted CORS access to gRPC-Web on the ExplorerQuery listener. Use comma-separated HTTP or HTTPS origins in the environment, or an array in TOML, or `*` alone for every origin. Omit or set to `"none"` (or `[]` in TOML) to grant no origin (the default); empty environment values are rejected. See [Browser access](#browser-access). |
 | `ZINDER_EXPLORER__RESPONSE_COMPRESSION` | zinder-explorer | Optional | `explorer.response_compression` | Response encodings the ExplorerQuery listener may send to clients that accept them: `zstd`, `gzip`, or both. Use a comma-separated list in the environment, or an array in TOML. Omit or set to `"none"` (or `[]` in TOML) to send every response uncompressed (the default); empty environment values are rejected. Compression costs server CPU on every response. See [Response compression](#response-compression). |
 | `ZINDER_EXPLORER__TRUST_PROXY_CLIENT_ADDRESS` | zinder-explorer | Optional | `explorer.trust_proxy_client_address` | Counts each ExplorerQuery request against the client connection that a reverse proxy names in the `x-zinder-client-address` header, instead of the proxy's own connection, when the receive limit picks which client to refuse. Set it only when clients reach the listener solely through a proxy that replaces the header. Defaults to false. |
-| `ZINDER_EXPLORER__WALLET_QUERY_ENDPOINT` | zinder-explorer | Optional | `explorer.wallet_query_endpoint` | WalletQuery gRPC endpoint backing the explorer's wallet-composed reads (transaction detail, block views, search, mempool activity). Omit or set to `"none"` to disable the explorer capabilities that compose canonical wallet reads; empty values are rejected. |
+| `ZINDER_EXPLORER__WALLET_QUERY_ENDPOINT` | zinder-explorer | Optional | `explorer.wallet_query_endpoint` | `ChainIndex` gRPC endpoint backing the explorer's wallet-composed reads (transaction detail, block views, search, mempool activity). Omit or set to `"none"` to disable the explorer capabilities that compose canonical wallet reads; empty values are rejected. |
 | `ZINDER_CIPHERSCAN__LISTEN_ADDR` | zinder-compat-cipherscan | Optional | `cipherscan.listen_addr` | Listen address for the Cipherscan-compatible REST endpoint. Defaults to 127.0.0.1:9070. A public or unspecified address needs `ZINDER_SECURITY__ALLOW_PUBLIC_BIND=true`. |
 | `ZINDER_CIPHERSCAN__EXPLORER_QUERY_ENDPOINT` | zinder-compat-cipherscan | Optional | `cipherscan.explorer_query_endpoint` | ExplorerQuery gRPC endpoint the adapter reads explorer views from. Defaults to http://127.0.0.1:9068. |
-| `ZINDER_CIPHERSCAN__WALLET_QUERY_ENDPOINT` | zinder-compat-cipherscan | Optional | `cipherscan.wallet_query_endpoint` | WalletQuery gRPC endpoint the adapter reads chain and transaction data from. Defaults to http://127.0.0.1:9102. |
+| `ZINDER_CIPHERSCAN__WALLET_QUERY_ENDPOINT` | zinder-compat-cipherscan | Optional | `cipherscan.wallet_query_endpoint` | `ChainIndex` gRPC endpoint the adapter reads chain and transaction data from. Defaults to http://127.0.0.1:9102. |
 | `ZINDER_CIPHERSCAN__CURRENT_PRICE_ENDPOINT` | zinder-compat-cipherscan | Optional | `cipherscan.current_price_endpoint` | HTTP or HTTPS URL of the external market-price provider queried for the current ZEC price. Defaults to the CoinGecko simple-price URL. |
 | `ZINDER_CIPHERSCAN__HISTORICAL_PRICE_ENDPOINT_TEMPLATE` | zinder-compat-cipherscan | Optional | `cipherscan.historical_price_endpoint_template` | URL template for historical market-price lookups; `{date}` is replaced with the requested date. Defaults to the CoinGecko history URL. |
-| `ZINDER_CIPHERSCAN__BEARER_TOKEN_PATH` | zinder-compat-cipherscan | Optional | `cipherscan.bearer_token_path` | Path to the shared-secret bearer token the adapter presents to both the ExplorerQuery and WalletQuery endpoints (ADR-0011). Mutually exclusive with `ZINDER_CIPHERSCAN__BEARER_TOKEN`. Unset sends no token. |
-| `ZINDER_CIPHERSCAN__BEARER_TOKEN` | zinder-compat-cipherscan | Optional | `cipherscan.bearer_token` | Inline shared-secret bearer token the adapter presents to both the ExplorerQuery and WalletQuery endpoints (ADR-0011). Mutually exclusive with `ZINDER_CIPHERSCAN__BEARER_TOKEN_PATH`. Redacted in `--print-config` and structured logs. (sensitive; redacted) |
+| `ZINDER_CIPHERSCAN__BEARER_TOKEN_PATH` | zinder-compat-cipherscan | Optional | `cipherscan.bearer_token_path` | Path to the shared-secret bearer token the adapter presents to both the ExplorerQuery and ChainIndex endpoints (ADR-0011). Mutually exclusive with `ZINDER_CIPHERSCAN__BEARER_TOKEN`. Unset sends no token. |
+| `ZINDER_CIPHERSCAN__BEARER_TOKEN` | zinder-compat-cipherscan | Optional | `cipherscan.bearer_token` | Inline shared-secret bearer token the adapter presents to both the ExplorerQuery and ChainIndex endpoints (ADR-0011). Mutually exclusive with `ZINDER_CIPHERSCAN__BEARER_TOKEN_PATH`. Redacted in `--print-config` and structured logs. (sensitive; redacted) |
 | `ZINDER_QUERY__TLS__CERT_PATH` | zinder-query | Optional | `query.tls.cert_path` | Path to the server PEM certificate chain, leaf first. Mutually exclusive with the inline certificate chain. |
 | `ZINDER_QUERY__TLS__CERT_PEM` | zinder-query | Optional | `query.tls.cert_pem` | Inline server PEM certificate chain, leaf first. Mutually exclusive with the certificate path. (sensitive; redacted) |
 | `ZINDER_QUERY__TLS__KEY_PATH` | zinder-query | Optional | `query.tls.key_path` | Path to the server PEM private key. Mutually exclusive with the inline key. |
@@ -474,7 +474,7 @@ accepts gRPC-Web framing, and which browser origins it grants CORS access.
 `query.grpc_web`, `compat.grpc_web`, and `explorer.grpc_web` default to
 `true`. An enabled listener accepts `application/grpc-web` and
 `application/grpc-web-text` requests over HTTP/1.1 and HTTP/2 for its own
-service (`WalletQuery`, `CompactTxStreamer`, or `ExplorerQuery`) and for
+services (`ChainIndex` and `WalletIndex`, `CompactTxStreamer`, or `ExplorerQuery`) and for
 `grpc.health.v1.Health`. Reflection stays on native HTTP/2 gRPC, and a
 gRPC-Web request for reflection or any other service receives HTTP 404. Set
 `grpc_web = false` to serve native HTTP/2 gRPC only: the listener refuses
@@ -526,7 +526,7 @@ services from the listener; a reflection call then receives `UNIMPLEMENTED`.
 
 ### Response compression
 
-By default, `WalletQuery`, `CompactTxStreamer`, and `ExplorerQuery` send every
+By default, `ChainIndex`, `WalletIndex`, `CompactTxStreamer`, and `ExplorerQuery` send every
 response uncompressed, even when a client lists `gzip` or `zstd` in
 `grpc-accept-encoding`. gRPC always allows an uncompressed response, so these
 clients keep working. Every listener accepts compressed requests either way.
@@ -554,7 +554,7 @@ through the lightwalletd-compatible listener measured:
 | `["zstd"]` | `zstd` | 540.0 B (+1.3%) | 20.2 µs (42×) | 99,000 |
 
 Leave response compression off on the lightwalletd-compatible and
-`WalletQuery` listeners, which serve compact-block ranges. The setting applies
+native query listeners, which serve compact-block ranges. The setting applies
 to every method of a listener, so enabling it for smaller unary responses also
 compresses every range sent to a client that accepts the encoding. The
 measurement covers only `GetBlockRange`; unary responses were not measured.
@@ -608,7 +608,7 @@ The combined explorer preset rejects `query.tls.client_ca_path` and
 `query.tls.client_ca_pem`. Explorer and Cipherscan cannot present a client
 certificate. To require query mTLS, run the roles separately and point their
 `wallet_query_endpoint` settings at a proxy that presents a client certificate
-to WalletQuery.
+to `zinder-query`.
 
 See [Exposing over TLS](../runbooks/exposing-over-tls.md) for setup and rotation.
 
@@ -642,7 +642,7 @@ A unary or server-streaming request whose message is 16 KiB or smaller takes no 
 
 A client is the connection a request arrives on. A proxy reaches Zinder over a few pooled connections, so behind one every client looks like the same few. Set `query.trust_proxy_client_address`, `compat.trust_proxy_client_address`, or `explorer.trust_proxy_client_address` to `true` when the listener is reachable only through a proxy that sets the `x-zinder-client-address` request header to the client connection's IP address and port, or to a bare IP address. Zinder then counts each request against that connection, or against that whole address when the header names only a bare IP, as a load balancer's `{client_ip_address}` does. A request that carries the header more than once, as a comma-separated list, or as anything that is neither one `ip:port` address nor one bare IP address, or that carries none, counts against the proxy's own connection instead, and `zinder_grpc_proxy_client_address_fallbacks_total` counts it. A loopback `grpc.health.v1.Health/Check` with no header uses its own connection for the receive limit and leaves the fallback counter unchanged. With the setting off, the default, Zinder ignores the header. [Exposing over TLS](../runbooks/exposing-over-tls.md#keep-wallets-apart-in-the-receive-limit) lists the proxy settings this depends on.
 
-For a TCP proxy in front of `WalletQuery` or the lightwalletd compatibility listener, set `query.proxy_protocol_trusted_cidrs` or `compat.proxy_protocol_trusted_cidrs` to enable PROXY protocol. The value is a comma-separated string of 1 to 64 CIDRs with nonzero prefixes. The listener checks the TCP peer against the allowlist before reading its preface and closes untrusted connections. A trusted peer has one second to send a valid preface, limited to 107 bytes for v1 and 4,096 bytes for v2. At most 128 connections per listener may await prefaces simultaneously. TCP4 and TCP6 prefaces supply the client IP and port. The v1 `UNKNOWN` and v2 `LOCAL`, `UNSPEC`, UDP, and UNIX forms use the TCP peer address. Effective configuration redacts the allowlist. Leave `trust_proxy_client_address` off for this listener.
+For a TCP proxy in front of the native query listener or the lightwalletd compatibility listener, set `query.proxy_protocol_trusted_cidrs` or `compat.proxy_protocol_trusted_cidrs` to enable PROXY protocol. The value is a comma-separated string of 1 to 64 CIDRs with nonzero prefixes. The listener checks the TCP peer against the allowlist before reading its preface and closes untrusted connections. A trusted peer has one second to send a valid preface, limited to 107 bytes for v1 and 4,096 bytes for v2. At most 128 connections per listener may await prefaces simultaneously. TCP4 and TCP6 prefaces supply the client IP and port. The v1 `UNKNOWN` and v2 `LOCAL`, `UNSPEC`, UDP, and UNIX forms use the TCP peer address. Effective configuration redacts the allowlist. Leave `trust_proxy_client_address` off for this listener.
 
 The combined explorer preset requires a query listener that accepts direct gRPC connections. Remove `query.proxy_protocol_trusted_cidrs` and unset `ZINDER_QUERY__PROXY_PROTOCOL_TRUSTED_CIDRS` to use this preset. To keep PROXY protocol enabled, run the roles separately and point `explorer.wallet_query_endpoint` and `cipherscan.wallet_query_endpoint` at a TCP proxy that sends the preface.
 
@@ -676,7 +676,7 @@ contract](https://docs.cloud.google.com/run/docs/container-contract#shutdown).
 
 ### Wallet block-range admission
 
-`compat.range_admission` covers `GetBlockRange` and `GetBlockRangeNullifiers` together. `query.range_admission` covers `CompactBlocksInRange`, `CompactNullifiersInRange`, and `FullBlocksInRange` together. The default per-client limit is 16 calls for lightwalletd and four for WalletQuery. Both limits count calls waiting to start and calls streaming a response. Vizor keeps one range and four prefetched ranges in flight on one connection. The lightwalletd default also accommodates up to 16 parallel Zkool ranges when the calls share an IP-based key. Keep the per-client cap below the shared stream limit to reserve capacity for other wallets. Each listener tracks up to 4,096 clients with open calls and removes entries as soon as their last call ends.
+`compat.range_admission` covers `GetBlockRange` and `GetBlockRangeNullifiers` together. `query.range_admission` covers `CompactBlocksInRange`, `CompactNullifiersInRange`, and `FullBlocksInRange` together. The default per-client limit is 16 calls for lightwalletd and four for the native query listener. Both limits count calls waiting to start and calls streaming a response. Vizor keeps one range and four prefetched ranges in flight on one connection. The lightwalletd default also accommodates up to 16 parallel Zkool ranges when the calls share an IP-based key. Keep the per-client cap below the shared stream limit to reserve capacity for other wallets. Each listener tracks up to 4,096 clients with open calls and removes entries as soon as their last call ends.
 
 The `connection` key groups calls by source IP and port. When a trusted proxy forwards only a bare client IP without a port, `connection` falls back to grouping every call from that IP into one quota, so separate per-connection quotas need the source port. The `subnet` key groups calls by IPv4 address or IPv6 /64, across ports and connections. For onion service traffic, `subnet` puts every wallet forwarded from the onion service's loopback address into one `max_streams_per_client` quota. It also puts wallets behind the same Tor exit or NAT into one quota. Use `connection` for onion and Tor-exit traffic. See [ADR-0007, decision 10](../adrs/0007-node-failure-recovery-and-transport-policy.md#decision) for the client identity decision.
 
@@ -694,10 +694,10 @@ A field that its handler also caps gets a bound of twice the cap. A request just
 
 | Service | Method | Field | Bound | Handler cap |
 | --- | --- | --- | --- | --- |
-| `WalletQuery` | `ChainEvents` | `address_filter` | 512 | 256 |
-| `WalletQuery` | `TransparentOutpointSpendStatus` | `outpoints` | 2,048 | 1,024 |
-| `WalletQuery` | `CompactBlocksInRange`, `CompactNullifiersInRange` | `pool_types` | 8 | 4 |
-| `WalletQuery` | `TransparentAddressBalances`, `TransparentAddressesUnspentOutputs` | `addresses` | 512 | 256 |
+| `ChainIndex` | `CompactBlocksInRange`, `CompactNullifiersInRange` | `pool_types` | 8 | 4 |
+| `WalletIndex` | `TransparentAddressChainEvents` | `addresses` | 512 | 256 |
+| `WalletIndex` | `TransparentOutpointSpendStatus` | `outpoints` | 2,048 | 1,024 |
+| `WalletIndex` | `TransparentAddressBalances`, `TransparentAddressesUnspentOutputs` | `addresses` | 512 | 256 |
 | `ExplorerQuery` | `ValuePoolFlowHistory` | `filter.directions`, `filter.pools` | 1,000 each | none |
 | `ExplorerQuery` | `ValuePoolFlowEventsInRange` | `directions`, `pools` | 1,000 each | none |
 | `ExplorerQuery` | `ValuePoolFlowSummary`, `ValuePoolFlowRoundedAmountSummary` | `pools` | 1,000 | none |
@@ -705,20 +705,20 @@ A field that its handler also caps gets a bound of twice the cap. A request just
 | `ExplorerQuery` | `ValuePoolFlowAmountThresholdSummary` | `minimum_amounts_zat` | 64 | 32 |
 | `ExplorerQuery` | `TransactionHistory` | `filter.privacy_shapes`, `filter.contains_any_protocol` | 1,000 each | none |
 
-[Lightwalletd compatibility](lightwalletd-compatibility.md) lists the `CompactTxStreamer` bounds. Each adapter keeps its table in `WALLET_QUERY_FIELD_LIMITS`, `EXPLORER_QUERY_FIELD_LIMITS`, or `COMPACT_TX_STREAMER_FIELD_LIMITS`. A test compares each table with the service descriptor, so a new repeated request field fails the tests until it has a bound.
+[Lightwalletd compatibility](lightwalletd-compatibility.md) lists the `CompactTxStreamer` bounds. Each service keeps its table in `CHAIN_INDEX_FIELD_LIMITS`, `WALLET_INDEX_FIELD_LIMITS`, `EXPLORER_QUERY_FIELD_LIMITS`, or `COMPACT_TX_STREAMER_FIELD_LIMITS`. A test compares each table with the service descriptor, so a new repeated request field fails the tests until it has a bound.
 
 ### Per-request caps
 
 | Request | Cap | Refusal |
 | --- | --- | --- |
-| `WalletQuery.CompactNullifiersInRange` or `FullBlocksInRange` range | 1,000 blocks; `CompactBlocksInRange` has no width cap below the visible tip | `BLOCK_RANGE_TOO_LARGE` |
-| `WalletQuery.SubtreeRoots` `max_entries` | 1,024 | `SUBTREE_ROOT_RANGE_TOO_LARGE` |
-| `WalletQuery.TransparentOutpointSpendStatus` | 1 to 1,024 outpoints | `TRANSPARENT_OUTPOINT_COUNT_OUT_OF_RANGE` |
-| `WalletQuery.ChainEvents` `address_filter` | 256 addresses | `INVALID_ADDRESS` |
+| `ChainIndex.CompactNullifiersInRange` or `FullBlocksInRange` range | 1,000 blocks; `CompactBlocksInRange` has no width cap below the visible tip | `BLOCK_RANGE_TOO_LARGE` |
+| `ChainIndex.SubtreeRoots` `max_entries` | 1,024 | `SUBTREE_ROOT_RANGE_TOO_LARGE` |
+| `WalletIndex.TransparentOutpointSpendStatus` | 1 to 1,024 outpoints | `TRANSPARENT_OUTPOINT_COUNT_OUT_OF_RANGE` |
+| `WalletIndex.TransparentAddressChainEvents` `addresses` | 1 to 256 addresses | `INVALID_ADDRESS` |
 | Transparent balance, lightwalletd only | 256 distinct addresses | `TRANSPARENT_BALANCE_ADDRESS_COUNT_EXCEEDED`; an empty list is a plain `INVALID_ARGUMENT` |
 | Raw transaction for broadcast | 2,000,000 bytes | `BROADCAST_TRANSACTION_TOO_LARGE` |
 | Transaction bytes being broadcast at once, per process | 16 MiB | `BROADCAST_BUDGET_EXHAUSTED` |
-| Open `WalletQuery.CompactBlocksInRange` and `CompactNullifiersInRange` streams, per process | 100 | `COMPACT_BLOCK_STREAM_LIMIT_REACHED` |
+| Open `ChainIndex.CompactBlocksInRange` and `CompactNullifiersInRange` streams, per process | 100 | `COMPACT_BLOCK_STREAM_LIMIT_REACHED` |
 | Tree states rebuilt at once for heights without a stored checkpoint | One hashing slot per CPU. Native query waits up to 2 s by default (`query.tree_state_replay_wait_ms`). Native query and lightwalletd allow 64 waiting places per hashing slot by default (`query.tree_state_replay_waiters_per_slot` and `compat.tree_state_replay_waiters_per_slot`, 1 to 256). See [RPC wait budgets](lightwalletd-compatibility.md#rpc-wait-budgets) for lightwalletd admission and deadlines | `TREE_STATE_REPLAY_LIMIT_REACHED` natively, or `UNAVAILABLE` without an error reason in lightwalletd `GetTreeState` |
 | Node calls that forwarded wallet reads run at once, per process | 32 by default (`query.forwarded_read_max_concurrent`, `compat.forwarded_read_max_concurrent`, 1 to 256), split into a reserved floor and cap per kind; a read waits up to 10 s in native query and 8 s in lightwalletd by default (`forwarded_read_wait_ms`) with 64 waiting per slot of its kind's cap by default (`forwarded_read_waiters_per_slot`, 1 to 256) | `FORWARDED_READ_LIMIT_REACHED` natively; `UNAVAILABLE` with no reason in lightwalletd |
 | Forwarded unspent-output responses and address-history streams open at once, per process | 64 unspent-output responses with 1,024 waiting places (`compat.forwarded_utxo_response_max_concurrent`, 1 to 2,048, and `compat.forwarded_utxo_response_max_waiters`, 0 to 2,048) and 32 address-history streams with 1,024 waiting places (`compat.forwarded_history_stream_max_concurrent`, 1 to 1,024, and `compat.forwarded_history_stream_max_waiters`, 0 to 2,048), with the same wait. See [Response pools](lightwalletd-compatibility.md#response-pools) for sizing | `UNAVAILABLE` |
