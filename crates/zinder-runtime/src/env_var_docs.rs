@@ -1749,9 +1749,10 @@ const TAIL_DOCS: &[EnvVarDoc] = &[
         sensitive: false,
         description: "Milliseconds a caught-up wallet projector waits before it checks the \
                       writer for a new commit again, and before it converges on the writer \
-                      again after a transition asked it to. A new block reaches the wallet \
-                      projection, and so the wallet readers, up to this long after the \
-                      writer commits it; each check reads the writer status once. A projector \
+                      again after a transition asked it to. A caught-up projector can start \
+                      applying a new block up to this long after the writer commits it, and \
+                      wallet readers publish the block only after it is applied; each check \
+                      reads the writer status once. A projector \
                       parked at its wallet transition limit waits at most a quarter of its \
                       retention lease between checks. Must be greater than zero. Defaults to \
                       250.",
