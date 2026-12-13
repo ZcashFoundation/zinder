@@ -872,11 +872,7 @@ async fn tls_supervisor_reloads_files_and_keeps_plaintext_role_running() -> Resu
         .extend_blocks(2)
         .with_raw_blob_retention(zinder_store::RawBlobRetention::All);
     let fixture = WalletFixture::new(&chain).await?;
-    let listeners = [
-        TcpListener::bind("127.0.0.1:0").await?,
-        TcpListener::bind("127.0.0.1:0").await?,
-    ];
-    let [query_addr, compat_addr] = [listeners[0].local_addr()?, listeners[1].local_addr()?];
+    let (reservations, [query_addr, compat_addr]) = reserve_loopback_ports()?;
     let first = rcgen::generate_simple_self_signed(vec!["127.0.0.1".to_owned()])?;
     let renewed = rcgen::generate_simple_self_signed(vec!["127.0.0.1".to_owned()])?;
     let cert_path = fixture.storage.path().join("compat.pem");
@@ -888,7 +884,8 @@ async fn tls_supervisor_reloads_files_and_keeps_plaintext_role_running() -> Resu
     command
         .env("ZINDER_COMPAT__TLS__CERT_PATH", &cert_path)
         .env("ZINDER_COMPAT__TLS__KEY_PATH", &key_path);
-    drop(listeners);
+    #[cfg(not(target_os = "linux"))]
+    drop(reservations);
     let child = command.spawn()?;
     let raw_pid = child.id().ok_or_eyre("missing Zinder supervisor PID")?;
     let pid = rustix::process::Pid::from_raw(i32::try_from(raw_pid)?)
@@ -909,6 +906,8 @@ async fn tls_supervisor_reloads_files_and_keeps_plaintext_role_running() -> Resu
         Ok::<(), eyre::Report>(())
     })
     .await;
+    #[cfg(target_os = "linux")]
+    drop(reservations);
     let _ = rustix::process::kill_process(pid, rustix::process::Signal::TERM);
     let output = tokio::time::timeout(WAIT, child.wait_with_output()).await??;
     observed
@@ -932,13 +931,10 @@ async fn plaintext_supervisor_and_readers_exit_on_process_group_sighup() -> Resu
         .extend_blocks(2)
         .with_raw_blob_retention(zinder_store::RawBlobRetention::All);
     let fixture = WalletFixture::new(&chain).await?;
-    let listeners = [
-        TcpListener::bind("127.0.0.1:0").await?,
-        TcpListener::bind("127.0.0.1:0").await?,
-    ];
-    let addresses = [listeners[0].local_addr()?, listeners[1].local_addr()?];
+    let (reservations, addresses) = reserve_loopback_ports()?;
     let mut command = wallet_supervisor_command(&fixture, addresses)?;
-    drop(listeners);
+    #[cfg(not(target_os = "linux"))]
+    drop(reservations);
     let mut child = command.spawn()?;
     let raw_pid = child.id().ok_or_eyre("missing Zinder supervisor PID")?;
     let pid = rustix::process::Pid::from_raw(i32::try_from(raw_pid)?)
@@ -971,6 +967,8 @@ async fn plaintext_supervisor_and_readers_exit_on_process_group_sighup() -> Resu
         Ok::<(), eyre::Report>(())
     }
     .await;
+    #[cfg(target_os = "linux")]
+    drop(reservations);
 
     if observed.is_err() {
         let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
@@ -978,6 +976,26 @@ async fn plaintext_supervisor_and_readers_exit_on_process_group_sighup() -> Resu
         return observed.wrap_err_with(|| String::from_utf8_lossy(&output.stderr).into_owned());
     }
     observed
+}
+
+/// Binds two loopback ports without listening on them, so no other socket can
+/// take a port before the `zinder` subprocess binds it.
+///
+/// Linux lets the subprocess's `SO_REUSEADDR` listener share the port with a
+/// bound socket that is not listening, and ephemeral port selection skips it.
+/// Other systems refuse that shared bind, so callers there release the
+/// reservations before spawning.
+#[cfg(unix)]
+fn reserve_loopback_ports() -> Result<([tokio::net::TcpSocket; 2], [SocketAddr; 2])> {
+    let reserve = || -> Result<tokio::net::TcpSocket> {
+        let socket = tokio::net::TcpSocket::new_v4()?;
+        socket.set_reuseaddr(true)?;
+        socket.bind(SocketAddr::from(([127, 0, 0, 1], 0)))?;
+        Ok(socket)
+    };
+    let sockets = [reserve()?, reserve()?];
+    let addresses = [sockets[0].local_addr()?, sockets[1].local_addr()?];
+    Ok((sockets, addresses))
 }
 
 #[cfg(unix)]
