@@ -22,7 +22,7 @@ use zinder_runtime::{
     ChainTipVisibilityStage, ComposedReadiness, FollowWaitReason, IngestPhase, ReadinessCause,
     ReadinessState,
 };
-use zinder_source::{NodeSource, SourceBlock, SourceError};
+use zinder_source::{NodeSource, NodeStorageMode, SourceBlock, SourceError};
 use zinder_store::{
     CanonicalAppendAnchor, CanonicalBuildBlock, CanonicalBuildSubtreeRoot,
     CanonicalEventRetentionStepBudget, CanonicalLiveAppend, CanonicalLiveReplacement,
@@ -88,10 +88,12 @@ pub struct CanonicalFollowConfig {
     /// read, whenever this interval has passed since the last sample (a wait
     /// at the tip ends for it, and work already in flight finishes first),
     /// and right before every append or replacement commits, after the
-    /// queued control writes run, so every commit costs one storage-mode
-    /// read. It commits no chain updates while the node's retained block
-    /// bodies do not reach the store's recovery floor. `None` skips the
-    /// check, for sources that report no storage mode.
+    /// queued control writes run. A commit reuses an archive answer sent
+    /// less than this interval ago instead, until a switch or failed read;
+    /// a pruned node is sampled before every commit. It commits no chain
+    /// updates while the node's retained block bodies do not reach the
+    /// store's recovery floor. `None` skips the check, for sources that
+    /// report no storage mode.
     pub retained_history_check_interval: Option<Duration>,
 }
 
@@ -848,8 +850,8 @@ where
             Err(error) => return Err(error),
         };
         let (prepared, due_sample) = prepared;
-        if let (Some(check), Some(sampled_at)) = (retained_history.as_mut(), due_sample) {
-            check.passed(sampled_at);
+        if let (Some(check), Some(sample)) = (retained_history.as_mut(), due_sample) {
+            check.passed(&sample);
         }
         status.upgrade_park.release_unless_scheduled(
             &follower.upgrade_schedules,
@@ -871,7 +873,9 @@ where
         // an owner checkpoint, runs between the node's answer and the commit.
         let prepared = match prepared {
             iteration @ (FollowIteration::Append { .. } | FollowIteration::Replacement { .. })
-                if retained_history.is_some() =>
+                if retained_history
+                    .as_ref()
+                    .is_some_and(|check| !check.archive_covers_commit()) =>
             {
                 let settled_tip = store.append_anchor()?.settled_tip();
                 match control
@@ -886,12 +890,13 @@ where
                         shortfall: Some(shortfall),
                         ..
                     }) => FollowIteration::RetainedHistoryShortfall(shortfall),
-                    Ok(RetainedHistorySample {
-                        shortfall: None,
-                        sampled_at,
-                    }) => {
+                    Ok(
+                        sample @ RetainedHistorySample {
+                            shortfall: None, ..
+                        },
+                    ) => {
                         if let Some(check) = retained_history.as_mut() {
-                            check.passed(sampled_at);
+                            check.passed(&sample);
                         }
                         iteration
                     }
@@ -1203,14 +1208,17 @@ fn store_recovery_floor(store: &RocksDbCanonicalStore, settled_tip: BlockId) -> 
 ///
 /// A node can prune past the store's recovery floor after it was admitted,
 /// so the follower checks it again on a cadence, after every switch, and
-/// before every commit, and commits no chain updates while a shortfall
-/// holds. The hold is not terminal: a
+/// before every commit of a pruned node, and commits no chain updates while
+/// a shortfall holds. The hold is not terminal: a
 /// later check that finds the floor covered, for example after the operator
 /// replaces the node, resumes following.
 struct RetainedHistoryCheck {
     interval: Duration,
     next_check: tokio::time::Instant,
     holding: Option<RetainedHistoryShortfall>,
+    /// When the last passing sample that found an archive node was sent,
+    /// until a switch, a failed read, or a hold clears it.
+    archive_sampled_at: Option<tokio::time::Instant>,
 }
 
 impl RetainedHistoryCheck {
@@ -1219,6 +1227,7 @@ impl RetainedHistoryCheck {
             interval,
             next_check: tokio::time::Instant::now(),
             holding: None,
+            archive_sampled_at: None,
         }
     }
 
@@ -1232,11 +1241,28 @@ impl RetainedHistoryCheck {
 
     fn require_now(&mut self) {
         self.next_check = tokio::time::Instant::now();
+        self.archive_sampled_at = None;
+    }
+
+    /// Whether a commit may rest on the last sample instead of a new one.
+    ///
+    /// Only an archive answer sent less than one interval ago qualifies. A
+    /// node's archive or pruned storage is fixed while it runs, so it can
+    /// only start pruning after a restart, which the follower sees as failed
+    /// reads, and those clear the answer. A pruned node's horizon moves as it
+    /// prunes, so each of its commits samples again.
+    fn archive_covers_commit(&self) -> bool {
+        self.holding.is_none()
+            && self
+                .archive_sampled_at
+                .is_some_and(|sampled_at| tokio::time::Instant::now() < sampled_at + self.interval)
     }
 
     /// Records a sample that found the floor covered; the next due check
     /// comes one interval after the sample was sent.
-    fn passed(&mut self, sampled_at: tokio::time::Instant) {
+    fn passed(&mut self, sample: &RetainedHistorySample) {
+        let sampled_at = sample.sampled_at;
+        self.archive_sampled_at = sample.archive.then_some(sampled_at);
         if let Some(shortfall) = self.holding.take() {
             tracing::info!(
                 target: "zinder::ingest",
@@ -1284,6 +1310,7 @@ impl RetainedHistoryCheck {
         }
         self.holding = Some(shortfall);
         self.next_check = tokio::time::Instant::now();
+        self.archive_sampled_at = None;
     }
 }
 
@@ -1303,6 +1330,8 @@ struct RetainedHistorySample {
     shortfall: Option<RetainedHistoryShortfall>,
     /// When the storage-mode read was sent.
     sampled_at: tokio::time::Instant,
+    /// Whether the node reported archive storage.
+    archive: bool,
 }
 
 /// Reads the node's storage mode and returns the shortfall that keeps the
@@ -1328,6 +1357,7 @@ where
     )
     .await?;
     let required_recovery_floor = store_recovery_floor(store, settled_tip);
+    let archive = storage_mode == NodeStorageMode::Archive;
     let shortfall = match RetainedHistoryRequirement::RecoveryFloor(required_recovery_floor)
         .verdict(storage_mode)
     {
@@ -1347,14 +1377,15 @@ where
     Ok(RetainedHistorySample {
         shortfall,
         sampled_at,
+        archive,
     })
 }
 
 /// Prepares one follow iteration under the retained-history `gate`.
 ///
 /// A due check runs before any other read, so a node short of the floor is
-/// not read from, and when it passes, the time it was sent comes back with
-/// the iteration.
+/// not read from, and when it passes, the sample comes back with the
+/// iteration.
 /// The check right before an append or replacement commits runs in the
 /// follow loop, after the control drain.
 async fn prepare_follow_iteration<Source>(
@@ -1362,7 +1393,7 @@ async fn prepare_follow_iteration<Source>(
     follower: &CanonicalFollower<'_, Source>,
     gate: RetainedHistoryGate,
     upgrade_park: &UpgradePark,
-) -> Result<(FollowIteration, Option<tokio::time::Instant>), CanonicalFollowError>
+) -> Result<(FollowIteration, Option<RetainedHistorySample>), CanonicalFollowError>
 where
     Source: NodeSource,
 {
@@ -1387,7 +1418,7 @@ where
     }
     Ok((
         read_or_park_follow_iteration(store, follower, upgrade_park).await?,
-        Some(sample.sampled_at),
+        Some(sample),
     ))
 }
 
@@ -2599,6 +2630,63 @@ fn record_fence_metrics(store: &RocksDbCanonicalStore, observed_tip: BlockId) {
 
 #[cfg(test)]
 mod tests {
+    mod retained_history_check {
+        use std::time::Duration;
+
+        use zinder_core::BlockHeight;
+
+        use super::super::{RetainedHistoryCheck, RetainedHistorySample, RetainedHistoryShortfall};
+
+        fn passing(archive: bool) -> RetainedHistorySample {
+            RetainedHistorySample {
+                shortfall: None,
+                sampled_at: tokio::time::Instant::now(),
+                archive,
+            }
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn an_archive_answer_covers_commits_for_one_interval() {
+            let mut check = RetainedHistoryCheck::due_now(Duration::from_secs(30));
+            assert!(!check.archive_covers_commit(), "no answer yet");
+            check.passed(&passing(true));
+            assert!(check.archive_covers_commit());
+            tokio::time::advance(Duration::from_secs(29)).await;
+            assert!(check.archive_covers_commit());
+            tokio::time::advance(Duration::from_secs(1)).await;
+            assert!(!check.archive_covers_commit(), "the interval has passed");
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn a_pruned_answer_never_covers_a_commit() {
+            let mut check = RetainedHistoryCheck::due_now(Duration::from_secs(30));
+            check.passed(&passing(true));
+            check.passed(&passing(false));
+            assert!(!check.archive_covers_commit());
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn a_switch_or_failed_read_clears_the_archive_answer() {
+            let mut check = RetainedHistoryCheck::due_now(Duration::from_secs(30));
+            check.passed(&passing(true));
+            check.require_now();
+            assert!(!check.archive_covers_commit());
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn a_holding_check_covers_no_commit() {
+            let mut check = RetainedHistoryCheck::due_now(Duration::from_secs(30));
+            check.passed(&passing(true));
+            check.holding = Some(RetainedHistoryShortfall::StorageModeUnreported {
+                required_recovery_floor: BlockHeight::new(1),
+            });
+            assert!(
+                !check.archive_covers_commit(),
+                "a holding check never covers a commit"
+            );
+        }
+    }
+
     use std::{num::NonZeroU32, time::Duration};
 
     use tokio_util::sync::CancellationToken;

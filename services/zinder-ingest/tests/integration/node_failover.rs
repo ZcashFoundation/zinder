@@ -3776,3 +3776,51 @@ fn archive_capabilities_withheld(capabilities: NodeCapabilities) -> TestResult<N
         |capability| *capability != NodeCapability::HistoricalBlockBodies,
     ))?)
 }
+
+/// Follows the long store from 8 to 10 from `node` with a one-hour
+/// retained-history interval and returns how many storage-mode reads it took.
+async fn storage_reads_following_two_blocks(node: &FailoverEndpoint) -> TestResult<usize> {
+    let PublishedStore {
+        blocks,
+        store,
+        _directory,
+    } = published_long_store().await?;
+    let readiness = ComposedReadiness::new(Readiness::default(), &[]);
+    let cancel = CancellationToken::new();
+    let follower = CanonicalFollower::new(
+        node,
+        Arc::new(sample_regtest_upgrade_activations()),
+        checking_follow_config(10, Duration::from_hours(1)),
+        &readiness,
+        &cancel,
+    );
+    let store = tokio::time::timeout(
+        Duration::from_secs(30),
+        follow_canonical_tip(store, follower),
+    )
+    .await??;
+    assert_eq!(store.event_fence().visible_tip(), block_id(&blocks, 10)?);
+    Ok(node.storage_reads.load(Ordering::SeqCst))
+}
+
+/// A commit from an archive node reuses the archive answer of the last
+/// sample, so following two blocks within one interval reads the storage
+/// mode once.
+#[tokio::test]
+async fn archive_node_commits_reuse_the_last_archive_answer() -> TestResult {
+    let PublishedStore { blocks, .. } = published_long_store().await?;
+    let node = FailoverEndpoint::serving(&blocks, 10)?;
+    assert_eq!(storage_reads_following_two_blocks(&node).await?, 1);
+    Ok(())
+}
+
+/// A pruned node's horizon moves as it prunes, so each of its commits still
+/// samples: the first due check, then one sample before each of blocks 9
+/// and 10.
+#[tokio::test]
+async fn pruned_node_commits_each_sample_again() -> TestResult {
+    let PublishedStore { blocks, .. } = published_long_store().await?;
+    let node = pruned_endpoint_to(&blocks, 10, pruned_from(LONG_STORE_RECOVERY_FLOOR))?;
+    assert_eq!(storage_reads_following_two_blocks(&node).await?, 3);
+    Ok(())
+}
