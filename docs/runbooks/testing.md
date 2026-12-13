@@ -261,6 +261,11 @@ them, so they must not depend on build-machine paths:
   run time.
 - Resolve the source tree from the run-time `CARGO_MANIFEST_DIR`. A scan must
   fail when the tree is missing or nearly empty, never pass as clean.
+- Put a fixture that tests in more than one crate share in `zinder-testkit`.
+  When it drives a service's production code, gate it behind a testkit
+  feature, such as `construction-fixture` or `nu8-serving-store`, and enable
+  that feature on the consumer's `zinder-testkit` dev-dependency. A test never
+  includes another crate's file through `#[path]`.
 
 Process-crash tests kill a real writer at a named point inside a commit, then
 reopen the store and assert it holds exactly one complete batch. To cover a

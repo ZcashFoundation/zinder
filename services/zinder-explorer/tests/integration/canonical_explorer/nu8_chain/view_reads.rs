@@ -38,7 +38,7 @@ use super::super::{
 };
 use super::{Network, assert_detail_matches_the_node, lookup, nu8_transactions};
 
-use crate::integration::nu8_store::{build_nu8_canonical, materialize_views};
+use zinder_testkit::nu8_serving_store::{build_nu8_canonical, materialize_views};
 
 type ExplorerClient = ExplorerQueryClient<AuthenticatedChannel>;
 

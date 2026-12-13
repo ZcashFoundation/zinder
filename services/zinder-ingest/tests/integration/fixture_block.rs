@@ -40,8 +40,10 @@ use zinder_testkit::{
     sample_regtest_upgrade_activations,
 };
 
+use zinder_testkit::construction_fixture::chained_source_block;
+
 use crate::common::construction_fixture::{
-    MultiBlockConstructionSource, chained_source_block, multi_block_writer_config,
+    MultiBlockConstructionSource, multi_block_writer_config,
 };
 
 /// Runs the production two-stage pipeline against an empty offset.
@@ -1118,30 +1120,30 @@ fn compact_block_builder_rejects_source_identity_mismatch() -> Result<(), Box<dy
     Ok(())
 }
 
-pub(super) use crate::common::construction_fixture::{
+pub(super) use zinder_testkit::construction_fixture::{
     fixture_orchard_source_block, fixture_sapling_source_block, fixture_source_block,
     fixture_source_block_from,
 };
 
 pub(super) fn fixture_ironwood_source_block() -> Result<SourceBlock, Box<dyn Error>> {
-    fixture_source_block_from(
+    Ok(fixture_source_block_from(
         Network::ZcashRegtest,
         include_str!("../fixtures/z3-regtest-ironwood-block-603.json"),
-    )
+    )?)
 }
 
 pub(super) fn fixture_zakura_orchard_source_block() -> Result<SourceBlock, Box<dyn Error>> {
-    fixture_source_block_from(
+    Ok(fixture_source_block_from(
         Network::ZcashRegtest,
         include_str!("../fixtures/zakura-1.8.6-regtest-orchard-block-111.json"),
-    )
+    )?)
 }
 
 pub(super) fn fixture_zakura_ironwood_source_block() -> Result<SourceBlock, Box<dyn Error>> {
-    fixture_source_block_from(
+    Ok(fixture_source_block_from(
         Network::ZcashRegtest,
         include_str!("../fixtures/zakura-1.8.6-regtest-ironwood-block-132.json"),
-    )
+    )?)
 }
 
 fn changed_block_hash(hash: BlockHash) -> BlockHash {

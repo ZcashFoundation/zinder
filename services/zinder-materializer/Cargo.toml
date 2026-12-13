@@ -32,21 +32,16 @@ zinder-store.workspace = true
 rustix.workspace = true
 
 [dev-dependencies]
-async-trait.workspace = true
 eyre.workspace = true
-hex.workspace = true
 metrics-exporter-prometheus.workspace = true
 rust-rocksdb.workspace = true
-serde_json.workspace = true
 sha2.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["macros", "process", "rt", "rt-multi-thread", "sync", "test-util", "time"] }
-zcash_primitives.workspace = true
-zcash_transparent.workspace = true
 zebra-chain.workspace = true
 zinder-ingest.workspace = true
 zinder-source.workspace = true
-zinder-testkit.workspace = true
+zinder-testkit = { workspace = true, features = ["construction-fixture"] }
 
 [lints]
 workspace = true

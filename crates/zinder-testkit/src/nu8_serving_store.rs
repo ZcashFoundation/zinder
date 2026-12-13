@@ -1,4 +1,9 @@
 //! Canonical construction and view replay for the NU8 serving fixtures.
+//!
+//! Explorer and Cipherscan serve the [`Nu8RegtestChain`] from a canonical
+//! store built through production construction and from every bundled view
+//! the tailer replays from it. This module needs the `nu8-serving-store`
+//! feature.
 
 use std::{
     path::{Path, PathBuf},
@@ -6,6 +11,7 @@ use std::{
     time::Duration,
 };
 
+use crate::{MockNodeSource, Nu8RegtestChain, open_test_materialized_view_store_for_canonical};
 use eyre::{Result, eyre};
 use parking_lot::RwLock;
 use tempfile::TempDir;
@@ -20,13 +26,14 @@ use zinder_store::{
     CanonicalStoreRequirements, RawBlobRetention, RocksDbCanonicalBuilder,
     RocksDbCanonicalSecondary, RocksDbCanonicalStore, RocksDbResourceBudget,
 };
-use zinder_testkit::{
-    MockNodeSource, Nu8RegtestChain, open_test_materialized_view_store_for_canonical,
-};
 
 /// Builds and publishes the canonical store from every fixture block through
 /// production construction, returning the directory that holds it.
-pub(crate) async fn build_nu8_canonical(
+///
+/// # Errors
+///
+/// Returns an error when construction or baseline publication fails.
+pub async fn build_nu8_canonical(
     chain: &Nu8RegtestChain,
     reorg_window_blocks: u32,
 ) -> Result<(TempDir, PathBuf, RocksDbCanonicalStore)> {
@@ -69,7 +76,11 @@ pub(crate) async fn build_nu8_canonical(
 
 /// Builds every bundled view from the published canonical store, as the
 /// tailer of a fresh deployment does.
-pub(crate) fn materialize_views(
+///
+/// # Errors
+///
+/// Returns an error when a store does not open or replay fails.
+pub fn materialize_views(
     store_path: &Path,
     secondaries: &Path,
     activations: &NetworkUpgradeActivations,
@@ -94,7 +105,9 @@ pub(crate) fn materialize_views(
     Ok(())
 }
 
-pub(crate) fn build_tailer(
+/// Builds a view tailer over `canonical` with the default replay settings.
+#[must_use]
+pub fn build_tailer(
     canonical: Arc<RwLock<RocksDbCanonicalSecondary>>,
     materialized_view_store: MaterializedViewStore,
     activations: Arc<NetworkUpgradeActivations>,

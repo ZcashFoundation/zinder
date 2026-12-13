@@ -29,7 +29,7 @@ use super::{
     TEST_REORG_WINDOW, WalletGrpc, get_json, open_e2e_secondaries, spawn_cipherscan_http,
     spawn_explorer_grpc, spawn_wallet_grpc,
 };
-use crate::integration::nu8_store::{build_nu8_canonical, materialize_views};
+use zinder_testkit::nu8_serving_store::{build_nu8_canonical, materialize_views};
 
 /// Cipherscan serving the NU8 chain through the native Explorer and wallet.
 struct Nu8Cipherscan {

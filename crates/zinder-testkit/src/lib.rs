@@ -33,6 +33,18 @@
 //!   [`zinder_source::TransactionBroadcaster`] with configurable per-call
 //!   outcomes and a recording mode that captures calls for later inspection.
 //!
+//! # Features
+//!
+//! Fixtures that drive a service's production code sit behind a feature, so
+//! a consumer compiles only the services it asks for:
+//!
+//! - `construction-fixture` enables `construction_fixture`: captured and
+//!   synthetic Regtest blocks whose note commitments come from the ingest
+//!   artifact builder.
+//! - `nu8-serving-store` enables `nu8_serving_store`: the NU8 Regtest
+//!   canonical store built through production construction, and the bundled
+//!   views the tailer replays from it.
+//!
 //! # DX
 //!
 //! The crate is `publish = false` and exists purely to give tests a shared
@@ -56,6 +68,8 @@ pub mod canonical_writer_fixture;
 pub mod chain_fixture;
 pub mod client_address_privacy;
 pub mod commitment_tree_fixtures;
+#[cfg(feature = "construction-fixture")]
+pub mod construction_fixture;
 pub mod grpc_web;
 pub mod http2_frame_tap;
 pub mod ingest_control_fixture;
@@ -69,6 +83,8 @@ pub mod mock_transaction_broadcaster;
 pub mod network_upgrade_fixtures;
 pub mod note_commitment_chain;
 pub mod nu8_regtest_chain;
+#[cfg(feature = "nu8-serving-store")]
+pub mod nu8_serving_store;
 pub mod ops_healthcheck;
 pub mod orchard_test_key;
 pub mod postgres;

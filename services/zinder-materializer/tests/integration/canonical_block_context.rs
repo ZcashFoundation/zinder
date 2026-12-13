@@ -61,7 +61,7 @@ use super::fixture_block::{fixture_orchard_source_block, fixture_sapling_source_
 use super::materialized_view_replay::{
     clear_transparent_address_ranking, transparent_address_ranking, view_rows, view_store,
 };
-use crate::common::construction_fixture::{
+use zinder_testkit::construction_fixture::{
     chained_source_block, pool_commitments, shielded_transactions,
 };
 
@@ -821,10 +821,10 @@ fn shielded_chain_through(
 ) -> Result<BTreeMap<BlockHeight, SourceBlock>, Box<dyn Error>> {
     chain_through(tip_height, 0, &|height| {
         if height == 5 {
-            return shielded_transactions(&fixture_sapling_source_block()?);
+            return Ok(shielded_transactions(&fixture_sapling_source_block()?)?);
         }
         if height == 4 {
-            return shielded_transactions(&fixture_orchard_source_block()?);
+            return Ok(shielded_transactions(&fixture_orchard_source_block()?)?);
         }
         Ok(Vec::new())
     })
@@ -1809,10 +1809,10 @@ fn chain_through(
 
 fn shielded_transactions_at(height: u32) -> Result<Vec<Arc<ZebraTransaction>>, Box<dyn Error>> {
     if height == SAPLING_BLOCK_HEIGHT {
-        return shielded_transactions(&fixture_sapling_source_block()?);
+        return Ok(shielded_transactions(&fixture_sapling_source_block()?)?);
     }
     if height == ORCHARD_BLOCK_HEIGHT {
-        return shielded_transactions(&fixture_orchard_source_block()?);
+        return Ok(shielded_transactions(&fixture_orchard_source_block()?)?);
     }
     Ok(Vec::new())
 }
