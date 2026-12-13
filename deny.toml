@@ -31,6 +31,8 @@ exceptions = [
     { allow = ["BSD-2-Clause"], name = "zstd-sys" },
     # Zcash script parser transitively uses `bounded-vec`.
     { allow = ["CC0-1.0"], name = "bounded-vec" },
+    # The isolated Regtest wallet matches scripts with these PIR filters.
+    { allow = ["CC0-1.0"], name = "zakura-filters", version = "=0.0.1-rc1" },
     # Zcash transparent parsing transitively uses RustCrypto secp256k1 crates.
     { allow = ["CC0-1.0"], name = "secp256k1" },
     { allow = ["CC0-1.0"], name = "secp256k1-sys" },

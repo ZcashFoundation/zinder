@@ -6,6 +6,11 @@ These are native engine checks. They do not qualify mobile applications, operati
 
 For Android and iOS app builds, follow the [signed wallet qualification procedure](mobile-qualification.md).
 
+To serve private transparent history and transaction display on a disposable
+Regtest chain, follow the [standalone publisher instructions](../../docs/runbooks/testing.md#run-the-private-lookup-publisher-independently).
+Run `python3 scripts/wallet-clients/private-lookup/prepare.py` from the
+repository root before using Cargo in the isolated test workspace.
+
 For other engines, use the [Vizor build and replay](vizor.md), [Cake build and replay](cake-regtest.md), or [zcash-devtool build and replay](../../docs/runbooks/testing.md#gate-a-real-wallet-lifecycle).
 
 The [two-party payment campaign](zkool-payment.md) exercises Zkool in both address modes and Cake Wallet’s Zcash engine. Each signs payments against ordinary Zallet, receives a shielded payment, spends the new note, and reopens both ledgers.

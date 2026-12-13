@@ -1,0 +1,363 @@
+use crate::{dataset::Dataset, display::SEAL, source::Chain};
+use anyhow::{Context, Result, ensure};
+use std::collections::BTreeMap;
+use zakura_pir_publisher::transparent::{
+    Block,
+    display::{HeightCounts, height_counts},
+    events::{ReceiveEvent, SpendEvent, TransparentEvent, Txid},
+    filter::ScriptBytes,
+    txid::{DisplayEntry, DisplayFacts, DisplayOutput},
+};
+use zinder_client::{BlockHeight, CompactBlockArtifact, Network, TransactionId};
+use zinder_core::{
+    CompactTransaction, CompactTransactionData, NetworkUpgradeActivations, transaction_fee_zat,
+};
+use zinder_source::decode::decode_transaction;
+
+/// Bodies for the public block range, fetched by the publisher before any wallet request.
+pub(crate) type Bodies = BTreeMap<TransactionId, (BlockHeight, Vec<u8>)>;
+
+fn shielded(scan: &CompactTransactionData) -> bool {
+    !(scan.sapling_spends.is_empty()
+        && scan.sapling_outputs.is_empty()
+        && scan.orchard_actions.is_empty()
+        && scan.ironwood_actions.is_empty())
+}
+
+pub(crate) fn needs_body(tx: &CompactTransaction) -> bool {
+    tx.index != 0
+        && shielded(&tx.data)
+        && !(tx.data.transparent_inputs.is_empty() && tx.data.transparent_outputs.is_empty())
+        && tx.data.fee_zat.is_none()
+}
+
+fn mined_fee(
+    tx: &CompactTransaction,
+    height: BlockHeight,
+    network: Network,
+    raw: &[u8],
+    spent: &[DisplayOutput],
+) -> Result<Option<u64>> {
+    let decoded = decode_transaction(raw)?;
+    let mut compact = decoded.compact_transaction_data()?;
+    compact.fee_zat = tx.data.fee_zat;
+    ensure!(
+        decoded.transaction_id() == tx.transaction_id && compact == tx.data,
+        "mined transaction disagrees with the compact block"
+    );
+    let pq = decoded.post_quantum_transparent_facts();
+    if !pq.outputs.is_empty() || !pq.spent_outpoints.is_empty() {
+        return Ok(None);
+    }
+    let facts =
+        decoded.public_fact_set(Some(height), &NetworkUpgradeActivations::empty(network))?;
+    ensure!(
+        !facts.public_facts.is_coinbase
+            && facts.post_quantum_inputs.is_empty()
+            && spent.len() == facts.transparent_inputs.len()
+            && tx.data.transparent_outputs.len() == facts.transparent_outputs.len(),
+        "incomplete transparent value flow"
+    );
+    transaction_fee_zat(
+        &facts.public_facts,
+        Some(facts.intrinsic_value_balances),
+        facts
+            .transparent_inputs
+            .iter()
+            .zip(spent)
+            .map(|(i, previous)| (i.spent_outpoint, Some(previous.value))),
+        tx.data.transparent_outputs.iter().map(|o| o.value_zat),
+    )?
+    .context("cannot determine the mined transaction fee")
+    .map(Some)
+}
+
+#[derive(Default)]
+pub(crate) struct Records {
+    dataset: Dataset,
+    outputs: BTreeMap<(Txid, u32), (DisplayOutput, bool)>,
+    pub counts: Vec<HeightCounts>,
+    ends: Vec<usize>,
+    pub history: Vec<Block>,
+    pub display: Vec<DisplayEntry>,
+}
+
+fn total(outputs: &[DisplayOutput]) -> Result<u64> {
+    outputs
+        .iter()
+        .try_fold(0_u64, |sum, output| sum.checked_add(output.value))
+        .context("transparent amount overflow")
+}
+
+fn display_entry(
+    tx: &CompactTransaction,
+    spent: Vec<DisplayOutput>,
+    outputs: Vec<DisplayOutput>,
+) -> Result<DisplayEntry> {
+    let coinbase = tx.index == 0;
+    let has_shielded_components = shielded(&tx.data);
+    let fee = if coinbase {
+        0
+    } else if has_shielded_components {
+        tx.data.fee_zat.context("mixed transaction has no fee")?
+    } else {
+        total(&spent)?
+            .checked_sub(total(&outputs)?)
+            .context("outputs exceed spent value")?
+    };
+    ensure!(
+        tx.data.fee_zat.is_none_or(|f| f == fee),
+        "inconsistent transaction fee"
+    );
+    Ok(DisplayFacts {
+        txid: Txid(tx.transaction_id.as_bytes()),
+        coinbase,
+        fee,
+        has_shielded_components,
+        spent,
+        outputs,
+    }
+    .entry()?)
+}
+
+impl Records {
+    pub fn new(dataset: Dataset) -> Self {
+        Self {
+            dataset,
+            ..Default::default()
+        }
+    }
+
+    pub fn load(chain: &Chain, mut bodies: Bodies) -> Result<Self> {
+        let mut records = Self::new(chain.dataset);
+        for block in chain.after(chain.dataset.parent().0) {
+            records.append(block.clone(), &mut bodies)?;
+        }
+        ensure!(bodies.is_empty(), "unmatched transaction bodies");
+        Ok(records)
+    }
+
+    fn offset(&self, first: u64) -> usize {
+        if first == self.dataset.first() {
+            0
+        } else {
+            self.ends[(first - self.dataset.first() - 1) as usize]
+        }
+    }
+
+    pub fn entries(&self, start: u64, end: u64) -> &[DisplayEntry] {
+        &self.display[self.offset(start)..self.offset(end + 1)]
+    }
+
+    pub fn truncate(&mut self, height: u64) -> Result<()> {
+        let keep = (height + 1).saturating_sub(self.dataset.first()) as usize;
+        ensure!(
+            keep <= self.history.len(),
+            "cannot extend history by truncating it"
+        );
+        // Undo in reverse order so a spend in the creating block is undone
+        // before the output itself disappears.
+        for (_, events) in self.history.drain(keep..).rev() {
+            for (_, event) in events.into_iter().rev() {
+                match event {
+                    TransparentEvent::Receive(r) => {
+                        self.outputs
+                            .remove(&(r.txid, r.output_index))
+                            .context("missing rolled-back receipt")?;
+                    }
+                    TransparentEvent::Spend(s) => {
+                        self.outputs
+                            .get_mut(&(s.spent_txid, s.spent_output_index))
+                            .context("missing rolled-back spend")?
+                            .1 = false;
+                    }
+                }
+            }
+        }
+        self.counts.truncate(keep);
+        self.ends.truncate(keep);
+        self.display
+            .truncate(self.ends.last().copied().unwrap_or_default());
+        Ok(())
+    }
+
+    pub fn append(
+        &mut self,
+        block: CompactBlockArtifact,
+        bodies: &mut Bodies,
+    ) -> Result<CompactBlockArtifact> {
+        let height = block.height().value();
+        if u64::from(height) < self.dataset.first() {
+            return Ok(block);
+        }
+        ensure!(
+            u64::from(height) == self.dataset.first() + self.history.len() as u64,
+            "gap in the transparent record stream"
+        );
+        let begin = self.display.len();
+        let mut events = vec![];
+        ensure!(
+            !block.transactions().is_empty(),
+            "missing transparent coinbase at {height}"
+        );
+        let mut block = block.into_parts();
+        for (position, tx) in block.transactions.iter_mut().enumerate() {
+            let transaction_index = u16::try_from(tx.index)?;
+            let txid = Txid(tx.transaction_id.as_bytes());
+            let coinbase = tx.index == 0;
+            let has_inputs = !tx.data.transparent_inputs.is_empty();
+            let has_outputs = !tx.data.transparent_outputs.is_empty();
+            ensure!(
+                !(coinbase && has_inputs)
+                    && position == usize::from(transaction_index)
+                    && (shielded(&tx.data) || ((coinbase || has_inputs) && has_outputs)),
+                "incomplete transaction at {height}"
+            );
+            if !has_inputs && !has_outputs {
+                continue;
+            }
+            let mut spent = vec![];
+            let mut outputs = vec![];
+            for (i, input) in tx.data.transparent_inputs.iter().enumerate() {
+                let spent_txid = Txid(input.previous_transaction_id.as_bytes());
+                let spent_output_index = input.previous_output_index;
+                let (previous, used) = self
+                    .outputs
+                    .get_mut(&(spent_txid, spent_output_index))
+                    .context("missing previous output")?;
+                ensure!(!*used, "duplicate transparent spend");
+                *used = true;
+                events.push((
+                    ScriptBytes::new(previous.script.clone()),
+                    TransparentEvent::Spend(SpendEvent {
+                        height,
+                        transaction_index,
+                        spending_txid: txid,
+                        spent_txid,
+                        spent_output_index,
+                        input_index: u32::try_from(i)?,
+                        metadata: None,
+                    }),
+                ));
+                spent.push(previous.clone());
+            }
+            for (i, out) in tx.data.transparent_outputs.iter().enumerate() {
+                let output_index = u32::try_from(i)?;
+                let output = DisplayOutput {
+                    value: out.value_zat,
+                    script: out.script_pub_key.clone(),
+                };
+                ensure!(
+                    self.outputs
+                        .insert((txid, output_index), (output.clone(), false))
+                        .is_none()
+                );
+                events.push((
+                    ScriptBytes::new(output.script.clone()),
+                    TransparentEvent::Receive(ReceiveEvent {
+                        height,
+                        transaction_index,
+                        txid,
+                        output_index,
+                        value: out.value_zat,
+                        coinbase,
+                        metadata: None,
+                    }),
+                ));
+                outputs.push(output);
+            }
+            let body = bodies.remove(&tx.transaction_id);
+            if let Some((at, raw)) = body {
+                ensure!(at == block.block_id.height, "mismatched transaction height");
+                let fee = mined_fee(
+                    tx,
+                    block.block_id.height,
+                    self.dataset.network(),
+                    &raw,
+                    &spent,
+                )?
+                .context("unsupported post-quantum payment")?;
+                ensure!(
+                    tx.data.fee_zat.is_none_or(|f| f == fee),
+                    "inconsistent mined fee"
+                );
+                // Persist the verified fee with the compact record. Restart needs no body lookup.
+                tx.data.fee_zat = Some(fee);
+            }
+            self.display.push(display_entry(tx, spent, outputs)?);
+        }
+        self.history.push((u64::from(height), events));
+        self.counts
+            .push(height_counts(&SEAL, &self.display[begin..]));
+        self.ends.push(self.display.len());
+        Ok(CompactBlockArtifact::new(
+            block.block_id,
+            block.previous_block_hash,
+            block.time,
+            block.transactions,
+            block.chain_metadata,
+        )?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use zinder_source::decode::decode_block;
+
+    #[test]
+    fn fee_includes_sapling_and_orchard_balances_from_pinned_blocks() -> Result<()> {
+        let fixtures = [
+            (
+                include_str!(
+                    "../../../../services/zinder-ingest/tests/fixtures/zcash-testnet-sapling-block-1842432.json"
+                ),
+                vec![250_000_000; 50],
+            ),
+            (
+                include_str!(
+                    "../../../../services/zinder-ingest/tests/fixtures/zcash-testnet-orchard-block-1842462.json"
+                ),
+                vec![250_028_000, 250_001_000],
+            ),
+        ];
+        for (fixture, values) in fixtures {
+            let fixture: serde_json::Value = serde_json::from_str(fixture)?;
+            let wire = hex::decode(
+                fixture["raw_block_hex"]
+                    .as_str()
+                    .context("missing block bytes")?,
+            )?;
+            let block = decode_block(&wire)?;
+            let height = block.coinbase_height().context("missing height")?;
+            let mined = &block.transactions()[1];
+            let raw = &wire[mined.byte_range()];
+            let mut tx = CompactTransaction {
+                transaction_id: mined.transaction_id(),
+                index: 1,
+                data: mined.compact_transaction_data()?,
+            };
+            let spent: Vec<_> = values
+                .into_iter()
+                .map(|value| DisplayOutput {
+                    value,
+                    script: vec![],
+                })
+                .collect();
+            let fee = |tx: &CompactTransaction, raw: &[u8], spent: &[DisplayOutput]| {
+                mined_fee(tx, height, Network::ZcashTestnet, raw, spent)
+            };
+            assert!(needs_body(&tx));
+            assert!(tx.data.transparent_outputs.is_empty());
+            assert_eq!(fee(&tx, raw, &spent)?, Some(1_000));
+            assert!(fee(&tx, &raw[..raw.len() - 1], &spent).is_err());
+            assert!(fee(&tx, raw, &spent[1..]).is_err());
+            tx.data.transparent_inputs[0].previous_output_index += 1;
+            assert!(fee(&tx, raw, &spent).is_err());
+            tx.data.transparent_inputs[0].previous_output_index -= 1;
+            tx.transaction_id = TransactionId::from_bytes([0; 32]);
+            assert!(fee(&tx, raw, &spent).is_err());
+        }
+        Ok(())
+    }
+}
