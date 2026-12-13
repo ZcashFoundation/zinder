@@ -468,7 +468,8 @@ impl SpentOutputRun {
     /// Fails with [`CanonicalStoreError::SpentOutputCommitRefused`] unless
     /// the run starts right above the recorded heights, or at the first
     /// retained block when none are recorded, ends at or below the visible
-    /// tip, and names the block the store holds at each height.
+    /// tip, covers consecutive heights, and names the block the store holds
+    /// at each height.
     pub fn check_commit(
         &self,
         first_retained: BlockHeight,
@@ -494,13 +495,21 @@ impl SpentOutputRun {
                 "the stored block hashes do not match the run's heights".to_owned(),
             ));
         }
+        let mut expected_height = Some(first.height);
         for (record, stored) in self.records.iter().zip(stored_block_hashes) {
+            if expected_height != Some(record.block.height) {
+                return Err(refused(format!(
+                    "the run skips or repeats a height at height {}",
+                    record.block.height.value()
+                )));
+            }
             if *stored != Some(record.block.hash) {
                 return Err(refused(format!(
                     "the run was resolved on another chain at height {}",
                     record.block.height.value()
                 )));
             }
+            expected_height = record.block.height.next();
         }
         Ok(())
     }
@@ -2324,6 +2333,28 @@ mod tests {
         ] {
             assert!(matches!(
                 refused,
+                Err(CanonicalStoreError::SpentOutputCommitRefused { .. })
+            ));
+        }
+        for (heights, stored) in [([5, 7], [hash(5), hash(7)]), ([5, 5], [hash(5), hash(5)])] {
+            let records = heights
+                .into_iter()
+                .map(|height| {
+                    encode_block_record(
+                        &spending_block(height, 10, &[]),
+                        &HashMap::new(),
+                        &mut counts,
+                    )
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            let gapped = SpentOutputRun { records, counts };
+            assert!(matches!(
+                gapped.check_commit(
+                    BlockHeight::new(1),
+                    Some(BlockHeight::new(4)),
+                    BlockHeight::new(9),
+                    &stored,
+                ),
                 Err(CanonicalStoreError::SpentOutputCommitRefused { .. })
             ));
         }
