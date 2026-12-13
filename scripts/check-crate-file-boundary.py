@@ -61,17 +61,31 @@ def compilations(target):
     return {NORMAL, TEST} if target["test"] else {NORMAL}
 
 
+def fingerprint_directories(dep_info):
+    """The fingerprint directories that may describe the unit of `dep_info`.
+
+    Cargo's build directory layout keeps it at `<package>/<hash>/fingerprint`
+    beside the unit's `out` directory. The older layout writes
+    `deps/<name>-<hash>.d` and keeps it at `.fingerprint/<package>-<hash>`.
+    """
+    yield dep_info.parent.parent / "fingerprint"
+    if dep_info.parent.name == "deps" and "-" in dep_info.stem:
+        unit_hash = dep_info.stem.rsplit("-", 1)[1]
+        fingerprints = dep_info.parent.parent / ".fingerprint"
+        if fingerprints.is_dir():
+            yield from fingerprints.glob(f"*-{unit_hash}")
+
+
 def compilation(dep_info):
     """The compilation that wrote `dep_info`, or None when Cargo did not say.
 
-    Cargo keeps each unit's fingerprint beside its output directory and
-    prefixes the fingerprint of a `cfg(test)` compilation with `test-`.
+    Cargo prefixes the fingerprint of a `cfg(test)` compilation with `test-`.
     """
-    fingerprint = dep_info.parent.parent / "fingerprint"
-    if not fingerprint.is_dir():
-        return None
     names = [
-        path.name for path in fingerprint.iterdir()
+        path.name
+        for fingerprint in fingerprint_directories(dep_info)
+        if fingerprint.is_dir()
+        for path in fingerprint.iterdir()
         if path.is_file() and path.suffix != ".json"
         and not path.name.startswith(("dep-", "output-", "invoked."))
     ]

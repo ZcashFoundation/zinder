@@ -6,6 +6,7 @@ own `[workspace]`, so it never becomes a member of the repository's
 workspace.
 """
 
+import importlib.util
 import os
 from pathlib import Path
 import shutil
@@ -34,6 +35,8 @@ FILES = {
     "crates/b/fixtures/linked.json": "{}\n",
     "crates/b/fixtures/unit-test.json": "{}\n",
     "crates/b/src/helper.rs": "pub const HELPER: u8 = 1;\n",
+    "crates/b/build.rs": "fn main() {}\n",
+    "crates/b/examples/demo.rs": "fn main() {}\n",
     # rustc resolves an inline module's `#[path]` from this directory.
     "crates/a/tests/inline/.keep": "",
     # Escapes, whitespace before the bang, a comment inside the call, and a
@@ -161,6 +164,7 @@ class ScratchWorkspace(unittest.TestCase):
             missing("a target acceptance", "test"),
             missing("b target b", "test"),
             missing("b target borrowed", "test"),
+            missing("b target demo", "normal"),
         ])))
 
     def test_fails_without_a_build(self):
@@ -168,6 +172,50 @@ class ScratchWorkspace(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn(missing("a target a", "normal"), errors)
         self.assertIn(missing("b target b", "test"), errors)
+
+
+def load_check():
+    specification = importlib.util.spec_from_file_location("crate_file_boundary", SCRIPT)
+    module = importlib.util.module_from_spec(specification)
+    specification.loader.exec_module(module)
+    return module
+
+
+class FingerprintLayouts(unittest.TestCase):
+    """Name a compilation from either of Cargo's build directory layouts."""
+
+    def setUp(self):
+        self.check = load_check()
+        self.root = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.root)
+
+    def unit(self, dep_info, fingerprint, name):
+        dep_info = self.root / dep_info
+        dep_info.parent.mkdir(parents=True, exist_ok=True)
+        dep_info.write_text("", encoding="utf-8")
+        fingerprint = self.root / fingerprint
+        fingerprint.mkdir(parents=True, exist_ok=True)
+        for file in (name, f"{name}.json", f"dep-{name}", "invoked.timestamp"):
+            (fingerprint / file).write_text("", encoding="utf-8")
+        return dep_info
+
+    def test_build_directory_layout(self):
+        normal = self.unit("build/a/1/out/a-1.d", "build/a/1/fingerprint", "lib-a")
+        test = self.unit("build/a/2/out/a-2.d", "build/a/2/fingerprint", "test-lib-a")
+        self.assertEqual(self.check.compilation(normal), self.check.NORMAL)
+        self.assertEqual(self.check.compilation(test), self.check.TEST)
+
+    def test_deps_layout(self):
+        normal = self.unit("deps/a-1.d", ".fingerprint/a-1", "lib-a")
+        test = self.unit("deps/acceptance-2.d", ".fingerprint/a-2", "test-integration-test-acceptance")
+        self.assertEqual(self.check.compilation(normal), self.check.NORMAL)
+        self.assertEqual(self.check.compilation(test), self.check.TEST)
+
+    def test_unknown_layout_names_no_compilation(self):
+        dep_info = self.root / "elsewhere/a-1.d"
+        dep_info.parent.mkdir(parents=True)
+        dep_info.write_text("", encoding="utf-8")
+        self.assertIsNone(self.check.compilation(dep_info))
 
 
 if __name__ == "__main__":
