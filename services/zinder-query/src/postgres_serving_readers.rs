@@ -419,10 +419,10 @@ impl CanonicalReader for PostgresCanonicalReader {
     async fn tree_state_lookup(
         &self,
         height: BlockHeight,
-        _cancel: Option<Arc<AtomicBool>>,
+        cancel: Option<Arc<AtomicBool>>,
     ) -> Result<Option<TreeStateLookup>, StorageReadError> {
         self.snapshot
-            .tree_state_lookup(height)
+            .tree_state_lookup(height, cancel.as_deref())
             .await
             .map_err(map_postgres_store_error)
     }
@@ -433,7 +433,7 @@ impl CanonicalReader for PostgresCanonicalReader {
         cancel: Option<Arc<AtomicBool>>,
     ) -> Result<Option<TreeStateReplayOutcome>, StorageReadError> {
         self.snapshot
-            .replay_tree_state(&replay, cancel.as_deref())
+            .replay_tree_state(&replay, cancel)
             .await
             .map_err(map_postgres_store_error)
     }

@@ -2,7 +2,7 @@ use prost::Message as _;
 use zinder_core::{CompactSaplingOutput, CompactShieldedAction, CompactTransaction};
 use zinder_postgres::{PostgresCanonicalSnapshot, PreparedTreeState};
 use zinder_proto::compat::lightwalletd::CompactBlock as LwdCompactBlock;
-use zinder_store::ServedTreeState;
+use zinder_store::{ServedTreeState, TreeStateReplay};
 
 use super::*;
 
@@ -154,8 +154,129 @@ async fn sparse_tree_state_checks_commitments_across_settled_and_live_rows() -> 
             Some(frontier.final_state_bytes())
         );
     }
+    assert_tree_state_reads_honor_cancellation(&snapshot).await?;
+    assert_lookup_cancelled_while_waiting_stops_before_its_seed(&env, &snapshot).await?;
     assert_replay_rejects_damaged_history(&env, &snapshot).await?;
     env.cleanup().await
+}
+
+/// Reads sparse height 102, stored height 103, and height 104 above the tip.
+async fn assert_tree_state_reads_honor_cancellation(
+    snapshot: &PostgresCanonicalSnapshot,
+) -> Result<()> {
+    let unset = Arc::new(AtomicBool::new(false));
+    for cancel in [None, Some(unset.as_ref())] {
+        assert!(matches!(
+            snapshot
+                .tree_state_lookup(BlockHeight::new(102), cancel)
+                .await?,
+            Some(TreeStateLookup::Replay(_))
+        ));
+        assert!(matches!(
+            snapshot
+                .tree_state_lookup(BlockHeight::new(103), cancel)
+                .await?,
+            Some(TreeStateLookup::Stored(_))
+        ));
+        assert!(
+            snapshot
+                .tree_state_lookup(BlockHeight::new(104), cancel)
+                .await?
+                .is_none()
+        );
+    }
+    let Some(TreeStateLookup::Replay(sparse)) = snapshot
+        .tree_state_lookup(BlockHeight::new(102), None)
+        .await?
+    else {
+        return Err(eyre!("expected replay at 102"));
+    };
+    let stored = TreeStateReplay::new(sparse.seed().clone(), BlockHeight::new(103))
+        .ok_or_else(|| eyre!("invalid replay at 103"))?;
+    for cancel in [None, Some(Arc::clone(&unset))] {
+        assert!(matches!(
+            snapshot.replay_tree_state(&sparse, cancel.clone()).await?,
+            Some(TreeStateReplayOutcome::Replayed { .. })
+        ));
+        assert!(matches!(
+            snapshot.replay_tree_state(&stored, cancel).await?,
+            Some(TreeStateReplayOutcome::Stored(_))
+        ));
+    }
+
+    let cancelled = Arc::new(AtomicBool::new(true));
+    for height in [102, 103, 104] {
+        let lookup = snapshot
+            .tree_state_lookup(BlockHeight::new(height), Some(cancelled.as_ref()))
+            .await;
+        assert!(
+            matches!(lookup, Err(PostgresStoreError::Cancelled)),
+            "{height}: {lookup:?}"
+        );
+    }
+    for replay in [&sparse, &stored] {
+        let outcome = snapshot
+            .replay_tree_state(replay, Some(Arc::clone(&cancelled)))
+            .await;
+        assert!(
+            matches!(outcome, Err(PostgresStoreError::Cancelled)),
+            "{outcome:?}"
+        );
+    }
+    Ok(())
+}
+
+/// Cancels a lookup while its checkpoint read waits on a table lock, then checks
+/// that the read finishes on its connection and the pool still serves.
+async fn assert_lookup_cancelled_while_waiting_stops_before_its_seed(
+    env: &PostgresTestEnv,
+    snapshot: &PostgresCanonicalSnapshot,
+) -> Result<()> {
+    let (locker, connection) =
+        tokio_postgres::connect(env.write_url.expose_secret(), NoTls).await?;
+    let driver = tokio::spawn(connection);
+    locker
+        .batch_execute(&format!(
+            "BEGIN; LOCK TABLE {}.tree_state_checkpoint IN ACCESS EXCLUSIVE MODE",
+            env.schema_name
+        ))
+        .await?;
+    let cancel = AtomicBool::new(false);
+    let lookup = snapshot.tree_state_lookup(BlockHeight::new(102), Some(&cancel));
+    let release = async {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while env
+                .count_query(
+                    "SELECT count(*) FROM pg_locks \
+                     WHERE NOT granted AND relation = '{schema}.tree_state_checkpoint'::regclass",
+                )
+                .await?
+                == 0
+            {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            Ok::<_, eyre::Report>(())
+        })
+        .await
+        .map_err(|_| eyre!("the lookup never waited on tree_state_checkpoint"))??;
+        cancel.store(true, Ordering::SeqCst);
+        locker.batch_execute("ROLLBACK").await?;
+        Ok::<_, eyre::Report>(())
+    };
+    let (lookup, released) = tokio::join!(lookup, release);
+    driver.abort();
+    released?;
+    assert!(
+        matches!(lookup, Err(PostgresStoreError::Cancelled)),
+        "{lookup:?}"
+    );
+    assert!(matches!(
+        snapshot
+            .tree_state_lookup(BlockHeight::new(102), None)
+            .await?,
+        Some(TreeStateLookup::Replay(_))
+    ));
+    Ok(())
 }
 
 async fn assert_replay_rejects_damaged_history(

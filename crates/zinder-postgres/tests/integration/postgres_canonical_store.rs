@@ -2960,7 +2960,7 @@ async fn assert_none_tx_digests_and_early_tree(
         .ok_or_else(|| eyre!("missing genesis predecessor tree state"))?;
     assert_eq!(zero_state.block_id().hash, genesis_hash);
     let lookup = snap
-        .tree_state_lookup(BlockHeight::new(3))
+        .tree_state_lookup(BlockHeight::new(3), None)
         .await?
         .ok_or_else(|| eyre!("missing tree_state_lookup(3)"))?;
     let TreeStateLookup::Replay(replay) = lookup else {
