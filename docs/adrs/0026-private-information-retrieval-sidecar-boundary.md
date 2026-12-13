@@ -14,10 +14,11 @@ protocol. [#708](https://github.com/ZcashFoundation/zinder/issues/708).
 1. **Keep PIR outside Zinder runtimes.** A future standalone, read-only PIR
    service and exporter own shard generation and serving. The exporter is an
    external plugin ([ADR-0027](0027-plugin-architecture.md)). `bin/zinder`,
-   `zinder-query`, `zinder-compat-lightwalletd`, and `zinder-ingest` carry
+   `zinder-query`, `zinder-lightwalletd`, and `zinder-ingest` carry
    zero PIR serving state, lattice or RLWE cryptography, or GPU runtimes.
-   The exporter stays outside `zinder-materialized-views`, whose closed
-   registry contains Explorer views owned by `zinder-materializer`
+   The exporter stays outside `zinder-explorer-views`, whose closed
+   registry contains Explorer views that the `explorer-materializer` role
+   writes
    ([ADR-0020](0020-materialized-views.md)).
 2. **Cover the chain through the settled tip.** The exporter reads block
    facts through `BlockFactsInRange` up to `settled_tip`. It publishes a

@@ -72,7 +72,9 @@ native contract, although it holds every fact they read.
      `zinder-query`, and on its own product's crates, never on another plugin
      or another service;
    - published crates depend only on published crates;
-   - only `zinder` composes roles and starts the query role.
+   - only `zinder` composes roles and starts the query role;
+   - a tool under `tools/` may depend on any crate, and nothing depends on a
+     tool.
 3. **Zinder hosts no third-party code.** Zinder does not supervise
    third-party executables. The repository ships systemd, Compose, and
    Kubernetes examples that run an external plugin beside Zinder instead.
@@ -262,14 +264,18 @@ native contract, although it holds every fact they read.
     - The roles are `ingest`, `wallet-projector`, `query`, `lightwalletd`,
       `cipherscan`, `explorer-query`, and `explorer-materializer`. The `query`
       role serves both `ChainIndex` and `WalletIndex`.
-    - Each configuration section takes its role's name. The `[compat]`
-      section and the `compat-*` names are removed.
+    - Each configuration section and `ZINDER_*` prefix takes its role's
+      name, with an underscore for each hyphen, such as `[wallet_projector]`
+      and `ZINDER_WALLET_PROJECTOR__*`
+      ([ADR-0021](0021-shared-configuration-sections.md) decision 1). The
+      `[compat]` section and the `compat-*` names are removed.
     - The presets are `light-wallet`, `wallet`, and `explorer`, chosen with
-      `deployment.preset` or `--preset`.
+      `deployment.preset` or `--preset`
+      ([ADR-0023](0023-deployment-profiles.md) decision 1).
     - No alias keeps an old name. Removed configuration keys are reported as
       removed.
-    - The packages are `zinder-ingest`, `zinder-wallet-projector`, and
-      `zinder-query` under `services/`; `zinder-lightwalletd`,
+    - The packages are `zinder`, `zinder-ingest`,
+      `zinder-wallet-projector`, and `zinder-query` under `services/`; `zinder-lightwalletd`,
       `zinder-cipherscan`, `zinder-explorer-query`, and
       `zinder-explorer-views` under `plugins/`; and `zinder-bench` and
       `zinder-proto-codegen` under `tools/`. The `explorer-materializer`

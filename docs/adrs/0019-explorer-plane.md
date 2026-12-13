@@ -23,8 +23,8 @@ cannot prove that every block in a wall-clock interval was included.
 
 ## Decision
 
-1. **The Explorer is its own optional runtime enabled cleanly by the `explorer` preset.** `zinder-explorer` serves `ExplorerQuery` (and pairs with `zinder-compat-cipherscan` when `zinder serve --preset explorer` runs). Its role, `[explorer]` config section, `ZINDER_EXPLORER__*` variables, `explorer.*` capabilities, and `zinder_explorer_*` metrics share one name. The reusable view library keeps `MaterializedView*` names, because it describes a pattern rather than this product ([ADR-0020](0020-materialized-views.md)).
-2. **Canonical data is the only authority.** `zinder-explorer` reads core block, transaction, commitment-root, and displaced-block facts directly from its read-only canonical secondary (`RocksDbCanonicalSecondary`), composes wallet reads through `WalletQuery`, and reads optional materialized views, written by `zinder-materializer` in the deployments [ADR-0023](0023-deployment-profiles.md) composes, for search, fee distributions, value-pool flows, and rankings. Its own node use is limited to parsing transaction bytes. Its freshness comes from the writer's attestation, not from its own node observation. It never follows the chain itself and never falls back to the node when a canonical fact is missing. A view that needs a new fact extends the node and canonical boundaries first.
+1. **The Explorer is its own optional runtime enabled cleanly by the `explorer` preset.** The `explorer-query` role serves `ExplorerQuery` from the `zinder-explorer-query` package, and pairs with the `cipherscan` role when `zinder serve --preset explorer` runs. The `explorer-materializer` role writes the views, and its entry point is in the `zinder-explorer-views` package ([ADR-0020](0020-materialized-views.md)). Each role's configuration section and `ZINDER_*` variables take the role's name ([ADR-0027](0027-plugin-architecture.md) decision 16), and the `explorer.*` capabilities keep the product name. The view types keep `MaterializedView*` names, because they describe a pattern rather than this product.
+2. **Canonical data is the only authority.** The `explorer-query` role reads core block, transaction, commitment-root, and displaced-block facts directly from its read-only canonical secondary (`RocksDbCanonicalSecondary`), composes wallet reads through `WalletIndex`, and reads optional materialized views, written by the `explorer-materializer` role in the deployments [ADR-0023](0023-deployment-profiles.md) composes, for search, fee distributions, value-pool flows, and rankings. Its own node use is limited to parsing transaction bytes. Its freshness comes from the writer's attestation, not from its own node observation. It never follows the chain itself and never falls back to the node when a canonical fact is missing. A view that needs a new fact extends the node and canonical boundaries first.
 3. **Every response states its freshness on independent axes.** A shared
    `ChainView` carries the chain epoch, the views' materialized tip, view
    replay health, and the same writer-attested `ChainFreshness` and coverage
@@ -68,6 +68,7 @@ Methods, capabilities, and response fields are described in
 
 ## Evidence
 
+- Decision 1, role and package names: judgment. The Explorer runs two roles with different failure scopes, so each needs its own name in the role table. The views have no user other than the Explorer, so they share its package, while their types keep the pattern's name. A second product that needs the view pattern reopens the package name.
 - Decisions 2 and 3, writer-attested freshness: judgment. The writer
   observes the node and confirms the tip it commits, so its attestation tells
   a quiet chain from a stalled one. A separate node observation by the
@@ -93,8 +94,8 @@ Methods, capabilities, and response fields are described in
 
 - **Let the Explorer read the node for missing facts.** Its answers would
   mix chain views and stop being reproducible from canonical data.
-- **Name the view library after the Explorer.** Other consumers of the
-  pattern would inherit a product name they do not own.
+- **Name the view types after the Explorer.** Another consumer of the
+  pattern would inherit a product name it does not own.
 - **A single height or lag number for freshness.** It cannot distinguish
   canonical visibility, node progress, and view coverage, or tell absent
   from zero.
@@ -108,5 +109,6 @@ Methods, capabilities, and response fields are described in
 
 ## Revision history
 
+- 2026-12-13. Decisions 1 and 2 name the `explorer-query` and `explorer-materializer` roles, the `zinder-explorer-query` and `zinder-explorer-views` packages, and `WalletIndex`, following [ADR-0027](0027-plugin-architecture.md) decision 16.
 - 2026-12-13. Decisions 2 and 3 take Explorer freshness from the writer-attested `ChainFreshness` and coverage of [ADR-0027](0027-plugin-architecture.md) instead of the Explorer's own node observation, and name the materialized tip.
 - 2026-11-29. Decision 2 names `zinder-materializer` as the view writer and links its enablement to ADR-0023. Decision 6 states the continuation rule the Explorer implements and links the planned paging contract. The consequences scope rebuildability to block-derived views.
