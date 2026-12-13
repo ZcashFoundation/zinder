@@ -226,7 +226,7 @@ does not advertise `chain.read.compact_block_range_v3`.
 | `chain.read.compact_block_range_v3` | Descending ranges and pool filters on `CompactBlocksInRange` | Always |
 | `chain.read.wide_compact_block_range_v1` | Ranges wider than 1,000 blocks on `CompactBlocksInRange` | Always |
 | `chain.read.visible_tip_pin_v1` | `at_visible_tip` epoch pins on every pinnable method ([How reads stay consistent](../architecture/wallet-data-plane.md#how-reads-stay-consistent)) | Always |
-| `chain.read.data_coverage_v1` | `coverage` on every `ChainView` and the `data_coverage` policy on `ServerInfo` ([Data coverage](../architecture/wallet-data-plane.md#data-coverage)) | Always |
+| `chain.read.data_coverage_v1` | `coverage` on each `ChainView` whose epoch the answering reader can vouch for, and the `data_coverage` policy on `ServerInfo` ([Data coverage](../architecture/wallet-data-plane.md#data-coverage)) | Always |
 | `chain.read.compact_nullifier_range_v1` | `CompactNullifiersInRange` | Always |
 | `chain.read.standard_fee_v1` | `StandardFee` | With a configured upstream node; reads require verification |
 | `wallet.address.transparent_balances_v2` | `TransparentAddressBalances` | Always |

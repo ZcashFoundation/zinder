@@ -25,9 +25,10 @@ use zinder_proto::{
         wallet::{self, wallet_index_server},
     },
     wire::{
-        CHAIN_EVENT_FAMILY_HEADER, TransactionAbsence, chain_epoch_pin_from_message,
-        compact_block_message_for_pools, compact_block_nullifiers_message,
-        compact_pool_from_message, outpoint_from_message, standard_fee_message,
+        CHAIN_EVENT_FAMILY_HEADER, TransactionAbsence, chain_coverage_message,
+        chain_epoch_from_message, chain_epoch_pin_from_message, compact_block_message_for_pools,
+        compact_block_nullifiers_message, compact_pool_from_message, outpoint_from_message,
+        standard_fee_message,
     },
 };
 use zinder_runtime::{
@@ -648,7 +649,10 @@ where
                     query_status(error),
                 )
                 .await
-                .map(Response::new);
+                .map(|mut response| {
+                    self.state_coverage(response.chain_view.as_mut());
+                    Response::new(response)
+                });
             }
             Err(error) => return Err(query_status(error)),
         };
@@ -665,7 +669,10 @@ where
         let client = self.ingest_control_client()?;
         mempool_transaction_after_canonical_miss(client, transaction_id, chain_epoch)
             .await
-            .map(Response::new)
+            .map(|mut response| {
+                self.state_coverage(response.chain_view.as_mut());
+                Response::new(response)
+            })
     }
 
     #[allow(
@@ -873,10 +880,12 @@ where
         let started_at = Instant::now();
         let outcome = async {
             let mut client = self.ingest_control_client()?;
-            client
+            let mut response = client
                 .mempool_snapshot(wallet_ingest_control_request(request.into_inner()))
                 .await
-                .map_err(typed_ingest_control_status)
+                .map_err(typed_ingest_control_status)?;
+            self.state_coverage(response.get_mut().chain_view.as_mut());
+            Ok(response)
         }
         .await;
         record_proxy_outcome("mempool_snapshot", started_at, &outcome);
@@ -929,10 +938,12 @@ where
         let started_at = Instant::now();
         let outcome = async {
             let mut client = self.ingest_control_client()?;
-            client
+            let mut response = client
                 .chain_value_pools_at_tip(wallet_ingest_control_request(request.into_inner()))
                 .await
-                .map_err(typed_ingest_control_status)
+                .map_err(typed_ingest_control_status)?;
+            self.state_coverage(response.get_mut().chain_view.as_mut());
+            Ok(response)
         }
         .await;
         record_proxy_outcome("chain_value_pools_at_tip", started_at, &outcome);
@@ -1275,6 +1286,23 @@ impl<QueryApi: WalletQueryApi> NativeIndexGrpcAdapter<QueryApi> {
     /// Builds the chain view of a response at `chain_epoch`, with its coverage.
     fn chain_view(&self, chain_epoch: ChainEpoch) -> chain::ChainView {
         chain_view_message(chain_epoch, self.coverage(&chain_epoch))
+    }
+
+    /// States this reader's coverage on a chain view the writer answered with.
+    ///
+    /// The writer holds no reader state, so its views carry no coverage. The
+    /// view keeps none when its epoch is malformed or this reader cannot
+    /// vouch for it.
+    fn state_coverage(&self, chain_view: Option<&mut chain::ChainView>) {
+        if let Some(chain_view) = chain_view {
+            chain_view.coverage = chain_view
+                .chain_epoch
+                .clone()
+                .and_then(|chain_epoch| chain_epoch_from_message(chain_epoch).ok())
+                .and_then(|chain_epoch| self.coverage(&chain_epoch))
+                .as_ref()
+                .map(chain_coverage_message);
+        }
     }
 }
 

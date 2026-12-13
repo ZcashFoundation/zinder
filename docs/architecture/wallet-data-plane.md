@@ -132,7 +132,7 @@ The policy names the data classes the endpoint serves:
 | `POST_QUANTUM_DATA` | Post-quantum inputs and outputs of version 7 transactions | With full blocks |
 | `TRANSPARENT_ADDRESS_INDEX` | `WalletIndex` address balances, unspent outputs, history, and spend status | Where the endpoint serves `WalletIndex` |
 
-It also says whether history starts at genesis or at a checkpoint (`history_retention`), and lists the methods that leave a served class out of their responses (`method_omissions`). Compact block methods omit post-quantum data, so a client that needs it reads full blocks.
+It also says whether history starts at genesis or at a checkpoint (`history_retention`), and lists the methods that leave a data class out of their responses (`method_omissions`). Compact block methods omit post-quantum data, so a client that needs it reads full blocks.
 
 A response's coverage describes its own epoch:
 
@@ -141,7 +141,7 @@ A response's coverage describes its own epoch:
 - `sealed_tip` is the highest settled block stored in an immutable settled segment, or `nothing_sealed` when no block is. It is never above the settled tip. Settled blocks are sealed in segments of up to 4,096 blocks, so the sealed tip usually trails the settled tip. How far it trails depends on the storage engine: RocksDB segments end at multiples of 4,096, and PostgreSQL segments start after the last sealed block.
 - `event_floors` gives the oldest retained event of each chain event family. A cursor whose next event is below the floor has expired. Both families share one floor.
 
-Absent coverage means unknown, never complete. A server leaves it out when the reader that answered cannot vouch for the response's epoch, such as a reader whose current chain is shorter than the response's after a reorg. `zinder-client` reads it as `ChainSnapshot::coverage`, and treats coverage that contradicts its epoch, such as a sealed tip above the settled tip, as unknown. `DataCoverage::require` fails on unknown coverage, so a consumer that checks before reading never mistakes missing metadata for complete history:
+Absent coverage means unknown, never complete. A server leaves it out when the reader that answered cannot vouch for the response's epoch. That happens when the writer answers at an epoch the reader has not admitted yet, as mempool snapshots, value pools, and pending transactions can, or when the reader's current chain is shorter than the response's after a reorg. `zinder-client` reads it as `ChainSnapshot::coverage`, and treats coverage that contradicts its epoch, such as a sealed tip above the settled tip, as unknown. `DataCoverage::require` fails on unknown coverage, so a consumer that checks before reading never mistakes missing metadata for complete history:
 
 ```rust,ignore
 snapshot

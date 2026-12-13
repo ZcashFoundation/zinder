@@ -252,6 +252,51 @@ async fn chain_value_pools_at_tip_forwards_the_writer_answer() -> eyre::Result<(
     Ok(())
 }
 
+/// The writer's views carry no coverage. Query states its own on a writer
+/// answer at an epoch its reader has admitted, and none on a newer one.
+#[tokio::test]
+async fn writer_answers_state_coverage_only_at_an_admitted_epoch() -> eyre::Result<()> {
+    let ingest_control =
+        StaticIngestControl::new().with_chain_value_pools(Ok(chain_value_pools_response()));
+    let (adapter, _store_fixture, cancel, server_task) =
+        native_serving_adapter_with_ingest_control(ingest_control.clone()).await?;
+    let value_pools_view = || async {
+        ChainIndexService::chain_value_pools_at_tip(
+            &adapter,
+            Request::new(chain::ChainValuePoolsAtTipRequest {}),
+        )
+        .await
+        .map(|response| response.into_inner().chain_view)
+    };
+
+    let ahead_of_reader = value_pools_view()
+        .await?
+        .ok_or_else(|| eyre!("value pools answer omitted its chain view"))?;
+    assert_eq!(ahead_of_reader.coverage, None);
+
+    let reader_view = ChainIndexService::visible_tip_block(
+        &adapter,
+        Request::new(chain::VisibleTipBlockRequest::default()),
+    )
+    .await?
+    .into_inner()
+    .chain_view
+    .ok_or_else(|| eyre!("visible tip answer omitted its chain view"))?;
+    assert!(reader_view.coverage.is_some(), "{reader_view:?}");
+    ingest_control.set_chain_value_pools(Ok(chain::ChainValuePoolsAtTipResponse {
+        chain_view: Some(chain::ChainView {
+            coverage: None,
+            ..reader_view.clone()
+        }),
+        ..chain_value_pools_response()
+    }));
+    assert_eq!(value_pools_view().await?, Some(reader_view));
+
+    cancel.cancel();
+    server_task.await??;
+    Ok(())
+}
+
 /// A writer whose node is unavailable refuses with `NODE_UNAVAILABLE`, which
 /// query forwards instead of blaming an unreachable ingest control.
 #[tokio::test]
@@ -2587,9 +2632,11 @@ struct StaticIngestControl {
     mempool_transaction_calls: Arc<AtomicUsize>,
     mempool_transaction_miss: Arc<parking_lot::Mutex<Option<Status>>>,
     mempool_events_establishment_stalled: bool,
-    chain_value_pools: Option<Result<chain::ChainValuePoolsAtTipResponse, Status>>,
+    chain_value_pools: Arc<parking_lot::Mutex<Option<ChainValuePoolsAnswer>>>,
     chain_value_pools_calls: Arc<AtomicUsize>,
 }
+
+type ChainValuePoolsAnswer = Result<chain::ChainValuePoolsAtTipResponse, Status>;
 
 impl StaticIngestControl {
     fn new() -> Self {
@@ -2616,24 +2663,26 @@ impl StaticIngestControl {
             mempool_transaction_calls: Arc::new(AtomicUsize::new(0)),
             mempool_transaction_miss: Arc::new(parking_lot::Mutex::new(None)),
             mempool_events_establishment_stalled: false,
-            chain_value_pools: None,
+            chain_value_pools: Arc::new(parking_lot::Mutex::new(None)),
             chain_value_pools_calls: Arc::new(AtomicUsize::new(0)),
         }
     }
 
     /// Advertises `ChainValuePoolsAtTip` and answers it with `answer`, as a
     /// writer whose node reports value pools does.
-    fn with_chain_value_pools(
-        mut self,
-        answer: Result<chain::ChainValuePoolsAtTipResponse, Status>,
-    ) -> Self {
+    fn with_chain_value_pools(mut self, answer: ChainValuePoolsAnswer) -> Self {
         if let Some(server_info) = self.server_info.as_mut() {
             server_info
                 .capabilities
                 .push(INGEST_CONTROL_CHAIN_VALUE_POOLS_AT_TIP_V1.to_owned());
         }
-        self.chain_value_pools = Some(answer);
+        self.set_chain_value_pools(answer);
         self
+    }
+
+    /// Replaces the answer every later `ChainValuePoolsAtTip` call returns.
+    fn set_chain_value_pools(&self, answer: ChainValuePoolsAnswer) {
+        *self.chain_value_pools.lock() = Some(answer);
     }
 
     fn chain_value_pools_call_count(&self) -> usize {
@@ -2824,7 +2873,7 @@ impl IngestControl for StaticIngestControl {
         _request: Request<chain::ChainValuePoolsAtTipRequest>,
     ) -> Result<Response<chain::ChainValuePoolsAtTipResponse>, Status> {
         self.chain_value_pools_calls.fetch_add(1, Ordering::SeqCst);
-        self.chain_value_pools.clone().map_or_else(
+        self.chain_value_pools.lock().clone().map_or_else(
             || {
                 Err(Status::unimplemented(
                     "upstream node does not advertise chain_value_pools",

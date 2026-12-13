@@ -273,4 +273,32 @@ mod tests {
             Err(ChainCoverageWireError::RepeatedEntry)
         );
     }
+
+    #[test]
+    fn a_malformed_sealed_tip_and_repeated_event_floors_are_rejected() {
+        let sealed = BlockId::new(BlockHeight::new(4_096), BlockHash::from_bytes([7; 32]));
+        let mut malformed_tip =
+            chain_coverage_message(&ChainCoverage::new(BlockHeight::new(1), Some(sealed)));
+        if let Some(chain::chain_coverage::Sealing::SealedTip(block)) =
+            malformed_tip.sealing.as_mut()
+        {
+            block.block_hash = "07".to_owned();
+        }
+        assert_eq!(
+            chain_coverage_from_message(&malformed_tip),
+            Err(ChainCoverageWireError::MalformedSealedTip)
+        );
+
+        let mut repeated_floor = chain_coverage_message(
+            &ChainCoverage::new(BlockHeight::new(1), None).with_settled_event_floor(3),
+        );
+        repeated_floor.event_floors.push(chain::ChainEventFloor {
+            family: chain::ChainEventStreamFamily::Settled.into(),
+            oldest_retained_event_sequence: 4,
+        });
+        assert_eq!(
+            chain_coverage_from_message(&repeated_floor),
+            Err(ChainCoverageWireError::RepeatedEntry)
+        );
+    }
 }

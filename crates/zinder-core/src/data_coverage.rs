@@ -161,14 +161,18 @@ impl ChainCoverage {
 
     /// Checks that this coverage is consistent with `chain_epoch`.
     ///
-    /// Coverage is ordered `sealed_tip <= settled_tip <= visible_tip`, starts
-    /// at or above the history floor, and names no event floor at sequence 0,
-    /// because events are numbered from 1.
+    /// Coverage is ordered `sealed_tip <= settled_tip <= visible_tip` and
+    /// starts at or above the history floor. Neither the history floor nor an
+    /// event floor is 0: retained history starts at height 1 or later, and
+    /// events are numbered from 1.
     ///
     /// # Errors
     ///
     /// Returns [`ChainCoverageError`] naming the first violated rule.
     pub fn check_against(&self, chain_epoch: &ChainEpoch) -> Result<(), ChainCoverageError> {
+        if self.history_floor == BlockHeight::new(0) {
+            return Err(ChainCoverageError::HistoryFloorAtZero);
+        }
         if let Some(sealed_tip) = self.sealed_tip {
             let at_settled_tip = sealed_tip.height == chain_epoch.settled_tip_height
                 && sealed_tip.hash != chain_epoch.settled_tip_hash;
@@ -196,6 +200,9 @@ impl ChainCoverage {
 #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
 #[non_exhaustive]
 pub enum ChainCoverageError {
+    /// The history floor is height 0, below where retained history starts.
+    #[error("coverage history floor is height 0")]
+    HistoryFloorAtZero,
     /// The sealed tip is above the settled tip, or at its height with another
     /// hash.
     #[error("coverage sealed tip is not at or below the settled tip")]
@@ -287,6 +294,16 @@ mod tests {
                 .with_class(DataClass::BlockHeaders, BlockHeight::new(4))
                 .check_against(&epoch(10, 12)),
             Err(ChainCoverageError::ClassBelowHistoryFloor)
+        );
+    }
+
+    #[test]
+    fn coverage_rejects_a_history_floor_at_height_zero() {
+        assert_eq!(
+            ChainCoverage::new(BlockHeight::new(0), None)
+                .with_class(DataClass::CompactBlocks, BlockHeight::new(0))
+                .check_against(&epoch(10, 12)),
+            Err(ChainCoverageError::HistoryFloorAtZero)
         );
     }
 

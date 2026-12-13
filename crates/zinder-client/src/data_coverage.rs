@@ -126,11 +126,11 @@ pub struct DataCoveragePolicy {
     /// Where the endpoint's history starts, or `None` for a value this
     /// client does not know.
     pub history_retention: Option<HistoryRetention>,
-    /// Methods whose responses omit some served classes.
+    /// Methods whose responses leave out some data classes.
     pub method_omissions: Vec<MethodOmission>,
 }
 
-/// Served data classes that one method leaves out of its responses.
+/// Data classes that one method leaves out of its responses.
 #[derive(Clone, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub struct MethodOmission {
