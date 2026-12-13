@@ -235,6 +235,8 @@ struct FailoverEndpoint {
     /// drops its connection once ingest has read a block but before it
     /// commits.
     fail_storage_after_block_read: Arc<AtomicBool>,
+    /// Fails every upgrade-table read.
+    fail_activation_reads: Arc<AtomicBool>,
     /// Whether a block was read since the last storage-mode read.
     block_read_since_storage: Arc<AtomicBool>,
     /// Capability discovery first takes this many permits, so the endpoint
@@ -300,6 +302,7 @@ impl FailoverEndpoint {
             block_reads: Arc::new(Mutex::new(Vec::new())),
             storage_reads: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             fail_storage_after_block_read: Arc::new(AtomicBool::new(false)),
+            fail_activation_reads: Arc::new(AtomicBool::new(false)),
             block_read_since_storage: Arc::new(AtomicBool::new(false)),
             probe_waits_for: Arc::new(Mutex::new(None)),
             releases_after: Arc::new(Mutex::new(None)),
@@ -398,6 +401,11 @@ impl NodeSource for FailoverEndpoint {
         &self,
     ) -> Result<NetworkUpgradeActivations, SourceError> {
         self.answer().await?;
+        if self.fail_activation_reads.load(Ordering::SeqCst) {
+            return Err(SourceError::NodeUnavailable {
+                reason: "connection refused".to_owned(),
+            });
+        }
         Ok(self
             .advertised_activations
             .lock()
@@ -3780,6 +3788,16 @@ fn archive_capabilities_withheld(capabilities: NodeCapabilities) -> TestResult<N
 /// Follows the long store from 8 to 10 from `node` with a one-hour
 /// retained-history interval and returns how many storage-mode reads it took.
 async fn storage_reads_following_two_blocks(node: &FailoverEndpoint) -> TestResult<usize> {
+    storage_reads_following_two_blocks_checking(node, Some(Duration::from_hours(1))).await
+}
+
+/// Follows the long store from 8 to 10 from `node` with the retained-history
+/// interval `interval`, `None` for no check, and returns how many
+/// storage-mode reads it took.
+async fn storage_reads_following_two_blocks_checking(
+    node: &FailoverEndpoint,
+    interval: Option<Duration>,
+) -> TestResult<usize> {
     let PublishedStore {
         blocks,
         store,
@@ -3790,7 +3808,10 @@ async fn storage_reads_following_two_blocks(node: &FailoverEndpoint) -> TestResu
     let follower = CanonicalFollower::new(
         node,
         Arc::new(sample_regtest_upgrade_activations()),
-        checking_follow_config(10, Duration::from_hours(1)),
+        CanonicalFollowConfig {
+            retained_history_check_interval: interval,
+            ..checking_follow_config(10, Duration::from_hours(1))
+        },
         &readiness,
         &cancel,
     );
@@ -3822,5 +3843,33 @@ async fn pruned_node_commits_each_sample_again() -> TestResult {
     let PublishedStore { blocks, .. } = published_long_store().await?;
     let node = pruned_endpoint_to(&blocks, 10, pruned_from(LONG_STORE_RECOVERY_FLOOR))?;
     assert_eq!(storage_reads_following_two_blocks(&node).await?, 3);
+    Ok(())
+}
+
+/// A failed upgrade-table read retires the archive answer read before it.
+///
+/// The failure is a failed read of the node, so the commit after it samples
+/// again: the first due check, then the sample before block 9 that the
+/// failure forces. Block 10 reuses that fresh answer.
+#[tokio::test]
+async fn a_failed_upgrade_table_read_retires_the_archive_answer() -> TestResult {
+    let PublishedStore { blocks, .. } = published_long_store().await?;
+    let node = FailoverEndpoint::serving(&blocks, 10)?;
+    node.fail_activation_reads.store(true, Ordering::SeqCst);
+    assert_eq!(storage_reads_following_two_blocks(&node).await?, 2);
+    Ok(())
+}
+
+/// Without a retained-history check, a failed upgrade-table read samples
+/// nothing.
+#[tokio::test]
+async fn a_failed_upgrade_table_read_samples_nothing_without_a_check() -> TestResult {
+    let PublishedStore { blocks, .. } = published_long_store().await?;
+    let node = FailoverEndpoint::serving(&blocks, 10)?;
+    node.fail_activation_reads.store(true, Ordering::SeqCst);
+    assert_eq!(
+        storage_reads_following_two_blocks_checking(&node, None).await?,
+        0
+    );
     Ok(())
 }

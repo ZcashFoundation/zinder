@@ -93,6 +93,8 @@ pub(crate) struct UpgradeSchedules {
 struct NodeUpgradeTable {
     current: Option<Arc<NetworkUpgradeActivations>>,
     next_read: tokio::time::Instant,
+    /// Whether a read failed since the follower last took the failure.
+    failed_read_untaken: bool,
 }
 
 /// What a due read of the node's upgrade table found.
@@ -115,8 +117,18 @@ impl UpgradeSchedules {
             node: Mutex::new(NodeUpgradeTable {
                 current: None,
                 next_read: tokio::time::Instant::now(),
+                failed_read_untaken: false,
             }),
         }
+    }
+
+    /// Whether a read of the node's table failed since the last call.
+    ///
+    /// A failed read is only logged where it happens, and the iteration that
+    /// made it can be dropped before the follower sees it, so the failure is
+    /// kept here until the follower takes it.
+    pub(crate) fn take_failed_read(&self) -> bool {
+        std::mem::take(&mut self.node.lock().failed_read_untaken)
     }
 
     /// The lowest undecodable activation either table names.
@@ -174,6 +186,7 @@ impl UpgradeSchedules {
                     %error,
                     "kept the node's upgrade table read before"
                 );
+                self.node.lock().failed_read_untaken = true;
                 NodeTableRead::Failed
             }
         }
@@ -1022,7 +1035,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_due_table_read_reports_whether_the_node_answered() -> Result<(), String> {
+    async fn a_due_table_read_reports_and_keeps_its_failure() -> Result<(), String> {
         use zinder_testkit::mock_node_source::{MockNodeFault, MockNodeSource};
 
         let schedules = UpgradeSchedules::new(Arc::new(activations(&[(SAPLING_BRANCH, 1)])?));
@@ -1035,6 +1048,7 @@ mod tests {
                 .await,
             NodeTableRead::Answered
         );
+        assert!(!schedules.take_failed_read(), "an answer is no failure");
         node.set_fault(Some(MockNodeFault::unavailable("connection refused")));
         assert_eq!(
             schedules
@@ -1042,6 +1056,11 @@ mod tests {
                 .await,
             NodeTableRead::Failed
         );
+        assert!(
+            schedules.take_failed_read(),
+            "the failure is kept until taken"
+        );
+        assert!(!schedules.take_failed_read(), "a failure is taken once");
         assert_eq!(
             schedules
                 .read_node_table_if_due(Duration::from_hours(1), &node, timeout)
