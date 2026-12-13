@@ -11,7 +11,7 @@ tests may reach anything.
    `zinder-query`'s serving API, and on its own product's crates.
 4. Only the composition root `zinder` composes roles. Core crates and core
    services depend on no service and not on `zinder`, no package renames a
-   dependency on a service, and no package's production source names another
+   dependency on a service or integration, and no package's production source names another
    role crate's `runtime` module, where its startup entry point lives, or
    aliases or glob-imports a role crate.
 5. Tools may depend on anything, and nothing depends on a tool.
@@ -89,8 +89,10 @@ COMPOSITION_ROOT = "zinder"
 ROLE_ENTRY_POINT = re.compile(r"\b(zinder_[a-z0-9_]+)::runtime::run_process_from_args\b")
 RUNTIME_REFERENCE = re.compile(r"\b(zinder_[a-z0-9_]+)\s*::\s*(?:\{[^;]*?\b)?runtime\b", re.S)
 # An alias or glob import would let a later `runtime` path escape the scan.
-CRATE_ALIAS = re.compile(r"\b(zinder_[a-z0-9_]+)\s+as\b")
-CRATE_GLOB = re.compile(r"\b(zinder_[a-z0-9_]+)\s*::\s*\*")
+CRATE_ALIAS = re.compile(
+    r"\b(zinder_[a-z0-9_]+)(?:\s+as\b|\s*::\s*\{[^;]*?\bself\s+as\b)", re.S
+)
+CRATE_GLOB = re.compile(r"\b(zinder_[a-z0-9_]+)\s*::\s*(?:\{[^;]*?[{,]\s*)?\*", re.S)
 SKIPPED_DIRECTORIES = {"target", ".git", ".tmp"}
 
 
@@ -191,7 +193,7 @@ def check_classification(workspace, roles):
         if expected is not None:
             if directory != PurePosixPath(expected):
                 errors.append(f"{name} is at {directory}, expected {expected}")
-        elif directory.parts[0] not in TIER_ROOTS[tier(name)]:
+        elif not directory.parts or directory.parts[0] not in TIER_ROOTS[tier(name)]:
             roots = ", ".join(f"{root}/" for root in TIER_ROOTS[tier(name)])
             errors.append(f"{name} is in tier {tier(name)} but sits at {directory}, outside {roots}")
         for dependency in workspace.outside_paths[name]:
@@ -225,6 +227,9 @@ def check_edges(workspace, roles):
 
     for name in sorted(workspace.edges):
         report(5, name, set(workspace.edges[name]) & tools)
+        for dependency in workspace.renamed[name]:
+            if dependency in services | integrations:
+                errors.append(f"rule 4: {name} renames its dependency on {dependency}")
         if tier(name) in (TOOL, COMPOSITION):
             continue
         reached = workspace.closure(name)
@@ -236,9 +241,6 @@ def check_edges(workspace, roles):
         if tier(name) == INTEGRATION:
             own = {other for other in integrations if product(other) == product(name)}
             report(3, name, reached & ((integrations | services) - own - {SERVING_API}))
-        for dependency in workspace.renamed[name]:
-            if dependency in services:
-                errors.append(f"rule 4: {name} renames its dependency on {dependency}")
     return errors
 
 

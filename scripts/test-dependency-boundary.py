@@ -123,6 +123,35 @@ class WorkspaceGraph(unittest.TestCase):
             metadata, "rule 4: zinder-compat-cipherscan renames its dependency on zinder-query"
         )
 
+    def test_composition_root_does_not_rename_a_role(self):
+        metadata = copy.deepcopy(METADATA)
+        package(metadata, "zinder")["dependencies"].append(
+            {"name": "zinder-explorer", "kind": None, "rename": "explorer"}
+        )
+        self.assert_rejected(metadata, "rule 4: zinder renames its dependency on zinder-explorer")
+
+    def test_every_core_service_is_a_started_role(self):
+        metadata = copy.deepcopy(METADATA)
+        package(metadata, "zinder")["manifest_path"] = str(
+            REPOSITORY / "services" / "zinder-missing" / "Cargo.toml"
+        )
+        self.assert_rejected(metadata, "zinder does not start core service zinder-query as a role")
+
+    def test_integration_names_a_product(self):
+        tiers = dict(boundary.PACKAGES)
+        boundary.PACKAGES["zinder-compat-cipherscan"] = (boundary.INTEGRATION, None)
+        try:
+            self.assert_rejected(METADATA, "integration zinder-compat-cipherscan names no product")
+        finally:
+            boundary.PACKAGES.clear()
+            boundary.PACKAGES.update(tiers)
+
+    def test_a_tool_does_not_depend_on_another_tool(self):
+        self.assert_rejected(
+            with_edge("zinder-bench", "zinder-testkit"),
+            "rule 5: zinder-bench -> zinder-testkit",
+        )
+
     def test_path_dependency_outside_the_workspace_is_rejected(self):
         metadata = copy.deepcopy(METADATA)
         package(metadata, "zinder-store")["dependencies"].append(
@@ -212,6 +241,8 @@ class RoleStartup(unittest.TestCase):
                         };
                     """,
                     "src/alias.rs": "use zinder_query as query;",
+                    "src/braced_alias.rs": "use zinder_query::{WalletQueryApi, self as q};",
+                    "src/braced_glob.rs": "use zinder_query::{WalletQueryApi, *};",
                     "src/glob.rs": "use zinder_query::*;",
                     "src/serving_tests.rs": "use zinder_query::runtime::QueryConfig;",
                     "src/grpc/tests/mod.rs": "use zinder_query::runtime::QueryConfig;",
@@ -225,6 +256,8 @@ class RoleStartup(unittest.TestCase):
                 boundary.check_runtime_references(workspace, roles),
                 [
                     "rule 4: services/zinder-explorer/src/alias.rs aliases zinder_query",
+                    "rule 4: services/zinder-explorer/src/braced_alias.rs aliases zinder_query",
+                    "rule 4: services/zinder-explorer/src/braced_glob.rs glob-imports zinder_query",
                     "rule 4: services/zinder-explorer/src/glob.rs glob-imports zinder_query",
                     "rule 4: services/zinder-explorer/src/lib.rs names zinder_query::runtime",
                 ],
