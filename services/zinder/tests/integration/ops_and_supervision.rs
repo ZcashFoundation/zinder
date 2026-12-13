@@ -717,9 +717,11 @@ async fn readyz_explorer(ops_addr: SocketAddr) -> Option<serde_json::Value> {
         .cloned()
 }
 
-/// Starts `zinder serve --readers-only --preset explorer` over `canonical`,
-/// with a READY wallet store built from it and ingest control at
-/// `control_addr`.
+/// Starts `zinder serve --readers-only --preset explorer` over `canonical`.
+///
+/// It builds a READY wallet store from `canonical` and calls ingest control
+/// at `control_addr`. The supervisor leads its own process group, so
+/// [`kill_supervisor_group`] can stop its roles with it.
 #[cfg(target_os = "linux")]
 fn start_explorer_readers(
     sandbox: &Path,
@@ -728,6 +730,8 @@ fn start_explorer_readers(
     ops_addr: SocketAddr,
     explorer_addr: SocketAddr,
 ) -> eyre::Result<std::process::Child> {
+    use std::os::unix::process::CommandExt as _;
+
     let primary = canonical.canonical_primary()?;
     let reorg_window = primary.reorg_policy().reorg_window_blocks();
     drop(build_wallet_from_canonical(
@@ -774,8 +778,25 @@ fn start_explorer_readers(
     )
     .stdout(Stdio::null())
     .stderr(Stdio::piped())
+    .process_group(0)
     .spawn()?;
     Ok(child)
+}
+
+/// Kills a supervisor from [`start_explorer_readers`] with its roles.
+///
+/// It kills the whole process group, then reaps the supervisor. Killing only
+/// the supervisor would leave its roles running with their listeners and
+/// stores open.
+#[cfg(target_os = "linux")]
+fn kill_supervisor_group(child: &mut std::process::Child) {
+    if let Some(pid) = i32::try_from(child.id())
+        .ok()
+        .and_then(rustix::process::Pid::from_raw)
+    {
+        let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
+    }
+    let _ = child.wait();
 }
 
 /// A real Explorer that the supervisor runs beside `zinder-query` comes back
@@ -847,7 +868,7 @@ async fn a_killed_explorer_serves_again_after_the_supervisor_restarts_it() -> ey
     }
     .await;
     if outcome.is_err() {
-        let _ = child.kill();
+        kill_supervisor_group(&mut child);
     }
     control.abort();
     outcome
