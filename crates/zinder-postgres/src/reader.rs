@@ -1362,14 +1362,7 @@ impl PostgresCanonicalSnapshot {
                 Ok(Some(TreeStateReplayOutcome::Stored(state)))
             }
             Some(PreparedTreeState::Replay(prepared)) => {
-                check_read_cancellation(cancel.as_deref())?;
-                tokio::task::spawn_blocking(move || {
-                    prepared.reconstruct(cancel.as_deref()).map(Some)
-                })
-                .await
-                .map_err(|err| PostgresStoreError::SegmentCodec {
-                    reason: format!("tree state replay worker failed: {err}"),
-                })?
+                prepared.reconstruct_on_worker(cancel).await.map(Some)
             }
             None => Ok(None),
         }
@@ -4189,6 +4182,18 @@ pub struct PreparedTreeStateReplay {
 }
 
 impl PreparedTreeStateReplay {
+    async fn reconstruct_on_worker(
+        self: Box<Self>,
+        cancel: Option<Arc<AtomicBool>>,
+    ) -> Result<TreeStateReplayOutcome, PostgresStoreError> {
+        check_read_cancellation(cancel.as_deref())?;
+        tokio::task::spawn_blocking(move || self.reconstruct(cancel.as_deref()))
+            .await
+            .map_err(|err| PostgresStoreError::SegmentCodec {
+                reason: format!("tree state replay worker failed: {err}"),
+            })?
+    }
+
     /// Hashes the commitments on the calling thread without reading storage.
     ///
     /// # Errors
@@ -4314,6 +4319,48 @@ mod tests {
                 .iter()
                 .all(|section| section.end.value() - section.start.value() < 16)
         );
+    }
+
+    #[test]
+    fn replay_cancelled_after_dispatch_stops_on_the_hashing_worker() -> eyre::Result<()> {
+        let activations = zinder_testkit::sample_regtest_upgrade_activations();
+        let chain = zinder_testkit::ChainFixture::new(activations.network()).extend_blocks(1);
+        let prepare = || {
+            let header = chain.blocks()[0].block_header_artifact();
+            let seed = CommitmentTreeCheckpoint::new(
+                BlockId::new(BlockHeight::new(0), header.parent_hash),
+                0,
+                zinder_core::CommitmentTreeFrontiers::default(),
+            );
+            Box::new(PreparedTreeStateReplay {
+                seed: TreeStateSeed::Predecessor(Box::new(seed)),
+                blocks: vec![ReplayBlockCommitments {
+                    block: BlockId::new(header.height, header.block_hash),
+                    previous_hash: header.parent_hash,
+                    tree_sizes: zinder_core::ChainTipMetadata::empty(),
+                    sapling: Vec::new(),
+                    orchard: Vec::new(),
+                    ironwood: Vec::new(),
+                }],
+                activations: activations.clone(),
+                header,
+            })
+        };
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let on_start = Arc::clone(&cancelled);
+        // Only the hashing worker starts a thread on this runtime. Its start
+        // hook runs after the dispatch check and before the worker takes the job.
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .on_thread_start(move || on_start.store(true, Ordering::SeqCst))
+            .build()?;
+        assert!(!cancelled.load(Ordering::SeqCst));
+        let outcome = runtime.block_on(prepare().reconstruct_on_worker(Some(cancelled)));
+        assert!(matches!(outcome, Err(PostgresStoreError::Cancelled)));
+        assert!(matches!(
+            runtime.block_on(prepare().reconstruct_on_worker(None))?,
+            TreeStateReplayOutcome::Replayed { .. }
+        ));
+        Ok(())
     }
 
     #[test]
