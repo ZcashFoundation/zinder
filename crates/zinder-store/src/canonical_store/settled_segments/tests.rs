@@ -4854,6 +4854,36 @@ fn a_first_admission_defers_kernel_verified_payloads_to_a_recording_background_s
 
 #[cfg(target_os = "linux")]
 #[test]
+fn a_deferred_scan_preserves_the_readers_and_lru_order_chosen_by_requests() -> TestResult {
+    let root = TempDir::new()?;
+    let entries = seal_multi_test_strides(root.path(), 3, 4, all_modules())?;
+    let _verity = simulate_kernel_verity(root.path(), &entries)?;
+    let cache = Arc::new(SettledSegmentReaderCache::new(root.path(), 2, false)?);
+    let (_, scan) = admit_deferring(&entries, &cache)?;
+    for entry in &entries {
+        cache.evict(entry.start_height);
+    }
+    cache.get_or_open_shielded(&entries[0])?;
+    let supplement = cache
+        .get_or_open_supplement(&entries[1])?
+        .ok_or("missing supplement")?;
+    scan.ok_or("admission deferred no scan")?.spawn()?.finish();
+
+    assert_eq!(recorded_stride_count(root.path())?, 3);
+    assert!(cache.contains_module(entries[0].start_height, SettledSegmentKind::Shielded));
+    assert!(!cache.contains_module(entries[1].start_height, SettledSegmentKind::Shielded));
+    assert!(!cache.contains_start_height(entries[2].start_height));
+    cache.get_or_open_shielded(&entries[2])?;
+    assert!(!cache.contains_start_height(entries[0].start_height));
+    let resident = cache
+        .get_or_open_supplement(&entries[1])?
+        .ok_or("lost supplement")?;
+    assert!(Arc::ptr_eq(&supplement, &resident));
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn a_deferred_scan_stays_with_the_admitted_store_after_a_rename() -> TestResult {
     let parent = TempDir::new()?;
     let current = parent.path().join("current");

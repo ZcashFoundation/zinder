@@ -409,6 +409,16 @@ struct CachedSlot {
 }
 
 impl CachedSlot {
+    fn check_pin(&self, expected: &CacheIdentityPin) -> Result<(), SettledSegmentsError> {
+        if self.pin != *expected {
+            return Err(SettledSegmentsError::ChainLinkage(format!(
+                "cached segment at start_height {} does not match requested identity",
+                expected.start_height.value()
+            )));
+        }
+        Ok(())
+    }
+
     const fn empty(pin: CacheIdentityPin, last_used: u64) -> Self {
         Self {
             pin,
@@ -1013,21 +1023,31 @@ impl SettledSegmentReaderCache {
         Ok(())
     }
 
+    /// A sequential background scan must not evict readers or promote a
+    /// stride over one a request used more recently.
+    pub(super) fn refresh_resident_shielded(
+        &self,
+        entry: &SettledSegmentIndexEntry,
+        reader: SettledShieldedSegmentReader,
+    ) -> Result<(), SettledSegmentsError> {
+        if let Some(slot) = self.inner.lock().slots.get_mut(&entry.start_height) {
+            slot.check_pin(entry)?;
+            if slot.shielded.is_some() {
+                slot.set_module(
+                    LoadedModuleReader::Shielded(Arc::new(reader)),
+                    &self.metrics,
+                );
+            }
+        }
+        Ok(())
+    }
+
     fn verify_existing_slot_pin(
         &self,
         entry: &SettledSegmentIndexEntry,
     ) -> Result<(), SettledSegmentsError> {
-        let guard = self.inner.lock();
-        let mismatch = guard
-            .slots
-            .get(&entry.start_height)
-            .is_some_and(|slot| slot.pin != *entry);
-        drop(guard);
-        if mismatch {
-            return Err(SettledSegmentsError::ChainLinkage(format!(
-                "cached segment at start_height {} does not match requested identity",
-                entry.start_height.value()
-            )));
+        if let Some(slot) = self.inner.lock().slots.get(&entry.start_height) {
+            slot.check_pin(entry)?;
         }
         Ok(())
     }
@@ -1076,13 +1096,7 @@ impl SettledSegmentReaderCache {
         let mut guard = self.inner.lock();
         let state = &mut *guard;
         if let Some(slot) = state.slots.get_mut(&start_height) {
-            if slot.pin != *expected_pin {
-                drop(guard);
-                return Err(SettledSegmentsError::ChainLinkage(format!(
-                    "cached segment at start_height {} does not match requested identity",
-                    start_height.value()
-                )));
-            }
+            slot.check_pin(expected_pin)?;
             if let Some(reader) = slot.module(kind) {
                 state.access_clock = state.access_clock.wrapping_add(1);
                 slot.last_used = state.access_clock;

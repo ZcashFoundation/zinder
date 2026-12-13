@@ -747,7 +747,7 @@ fn verify_single_entry_files(
     verifier: &StrideVerifier<'_>,
     entry: &SettledSegmentIndexEntry,
     expected_prev_hash: Option<BlockHash>,
-    pass: VerificationPass<'_>,
+    mut pass: VerificationPass<'_>,
 ) -> Result<StrideVerification, SettledSegmentsError> {
     let (readers, stamps) = open_entry_readers(
         entry,
@@ -758,7 +758,7 @@ fn verify_single_entry_files(
             .is_some_and(SettledSegmentReaderCache::constrained),
     )?;
     let shielded_reader = &readers.shielded;
-    let (payloads, cross_check) = match pass {
+    let (payloads, cross_check) = match &mut pass {
         VerificationPass::Admission(plan) => {
             let payloads = plan.payload_scan(entry, &stamps, readers.kernel_verified());
             if payloads == StridePayloads::Streamed {
@@ -811,12 +811,17 @@ fn verify_single_entry_files(
         if payloads != StridePayloads::Deferred {
             shielded.admit_payloads();
         }
-        target_cache.insert_verified_readers(
-            entry,
-            Arc::new(shielded),
-            supplement.map(Arc::new),
-            raw_block.map(Arc::new),
-        )?;
+        match pass {
+            VerificationPass::Admission(_) => target_cache.insert_verified_readers(
+                entry,
+                Arc::new(shielded),
+                supplement.map(Arc::new),
+                raw_block.map(Arc::new),
+            )?,
+            VerificationPass::Deferred { .. } => {
+                target_cache.refresh_resident_shielded(entry, shielded)?;
+            }
+        }
         if payloads != StridePayloads::Deferred
             && let Some(stamp) = stamps.shielded()
         {

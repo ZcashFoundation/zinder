@@ -273,9 +273,8 @@ record changes or the corpus grows. If it cannot read the primary's database
 identity or verification record, it keeps first-read checks and retries on
 a later catch-up. A new reader can skip these checks only if the pinned
 entry and the shielded file's inode, length, and modification time match.
-A secondary reader opened
-before verification keeps its first-read checks for its lifetime, even when
-later generations share it.
+A secondary reader opened before verification keeps its first-read checks
+for its lifetime, even when later generations share it.
 
 Supplement readers reuse a Zstd decompressor on each reader thread. They share
 an LRU that retains up to 4 MiB of decompressed chunk payloads across the
@@ -329,7 +328,9 @@ After the writer accepts the store and checks retained history, one
 16 MiB of payloads, it pauses for at least three times the read and
 verification time and targets an average of at most 64 MiB/s. It saves new
 progress at most once every five seconds and flushes any remaining progress
-on exit. Only fully verified strides enter the record.
+on exit. Only fully verified strides enter the record. The scan refreshes
+resident shielded readers without evicting other readers or changing their
+order in the cache.
 
 On shutdown the writer wakes the worker if it is waiting. The worker checks
 for shutdown after each shielded frame. An interrupted stride stays out of
