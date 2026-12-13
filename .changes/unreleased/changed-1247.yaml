@@ -1,0 +1,7 @@
+kind: changed
+body: 'RocksDB canonical stores now record, for every block, the value, script or post-quantum lock, and creating height of each output its inputs spend, so readers get input values and fees without reading earlier blocks. Ingest fills the new `block_spent_outputs` family in the background while it follows the tip and reports progress in the `zinder_ingest_spent_output*` metrics. The RocksDB canonical schema moves from version 4 to 5, and this release refuses stores built by earlier releases: build a new RocksDB canonical store, then rebuild the wallet projection and the Explorer materialized views from it. Keep the previous stores to roll back to the previous release. PostgreSQL canonical stores are unchanged and record no spent outputs.'
+time: 2026-12-13T18:48:58.114243405Z
+custom:
+    Bump: minor
+    PR: "1247"
+    Upgrade: canonical-rebuild
