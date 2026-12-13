@@ -113,11 +113,8 @@ async fn native_listener_health_follows_readyz_through_readiness_and_shutdown() 
 }
 
 async fn spawn_readyz(readiness: &Readiness) -> Result<(SocketAddr, OpsEndpointHandle)> {
-    let reservation = std::net::TcpListener::bind("127.0.0.1:0")?;
-    let ops_address = reservation.local_addr()?;
-    drop(reservation);
     let handle = zinder_runtime::spawn_ops_endpoint(
-        ops_address,
+        "127.0.0.1:0".parse()?,
         OpsServer {
             service_name: "zinder-query",
             service_version: "0.0.0",
@@ -127,7 +124,7 @@ async fn spawn_readyz(readiness: &Readiness) -> Result<(SocketAddr, OpsEndpointH
         readiness.clone(),
     )
     .await?;
-    Ok((ops_address, handle))
+    Ok((handle.local_addr()?, handle))
 }
 
 #[tokio::test]

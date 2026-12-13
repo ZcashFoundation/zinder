@@ -56,12 +56,9 @@ async fn native_and_operations_surfaces_advertise_the_same_admitted_capabilities
             .ok_or_else(|| eyre::eyre!("ServerInfo omitted common metadata"))?
             .capabilities;
 
-    let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
-    let address = listener.local_addr()?;
-    drop(listener);
     let readiness = zinder_runtime::Readiness::new(zinder_runtime::ReadinessState::ready(Some(1)));
     let ops = zinder_runtime::spawn_ops_endpoint(
-        address,
+        "127.0.0.1:0".parse()?,
         zinder_runtime::OpsServer {
             service_name: "zinder-query-test",
             service_version: "0.0.0",
@@ -71,6 +68,7 @@ async fn native_and_operations_surfaces_advertise_the_same_admitted_capabilities
         readiness,
     )
     .await?;
+    let address = ops.local_addr()?;
     tokio::time::sleep(Duration::from_millis(100)).await;
     let healthz = tokio::task::spawn_blocking(move || fetch_healthz(address)).await??;
     ops.shutdown().await?;

@@ -83,8 +83,6 @@ async fn wait_for_healthz(addr: SocketAddr, child: &mut std::process::Child) -> 
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn t0_ops_and_healthcheck_track_readiness_transitions() -> eyre::Result<()> {
-    let ops_addr = allocate_free_port()?;
-    let ops_str = ops_addr.to_string();
     let shared = SharedOpsState::new(
         "serve",
         "wallet",
@@ -94,7 +92,9 @@ async fn t0_ops_and_healthcheck_track_readiness_transitions() -> eyre::Result<()
             RoleOpsSnapshot::starting(ServiceRole::Projector, true, None),
         ],
     );
-    let handle = spawn_supervisor_ops(ops_addr, shared.clone()).await?;
+    let handle = spawn_supervisor_ops((Ipv4Addr::LOCALHOST, 0).into(), shared.clone()).await?;
+    let ops_addr = handle.local_addr()?;
+    let ops_str = ops_addr.to_string();
 
     let (code, body) = http_get(ops_addr, "/status").await?;
     let status: serde_json::Value = serde_json::from_str(&body)?;

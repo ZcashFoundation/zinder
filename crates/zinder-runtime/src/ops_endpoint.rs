@@ -92,11 +92,21 @@ pub enum OpsServerError {
 /// Dropping the handle requests cancellation so later startup failures cannot
 /// orphan the endpoint, but only `wait` or `shutdown` can report task errors.
 pub struct OpsEndpointHandle {
+    local_addr: Result<SocketAddr, std::io::ErrorKind>,
     cancel: CancellationToken,
     join: Option<JoinHandle<Result<(), OpsServerError>>>,
 }
 
 impl OpsEndpointHandle {
+    /// Returns the bound address, including the port assigned when binding to port zero.
+    ///
+    /// # Errors
+    ///
+    /// Returns the OS error kind if the address lookup failed at startup.
+    pub fn local_addr(&self) -> std::io::Result<SocketAddr> {
+        self.local_addr.map_err(Into::into)
+    }
+
     /// Waits for the operational server task to exit.
     ///
     /// This method is cancellation-safe. A caller may select on it alongside
@@ -131,6 +141,7 @@ impl OpsEndpointHandle {
         join: JoinHandle<Result<(), OpsServerError>>,
     ) -> Self {
         Self {
+            local_addr: Err(std::io::ErrorKind::NotConnected),
             cancel,
             join: Some(join),
         }
@@ -183,10 +194,10 @@ pub async fn spawn_ops_endpoint_for(
 
 /// Binds and spawns the operational HTTP server on a tokio task.
 ///
-/// The returned handle proves that the listen address was reserved and the
-/// process-wide metrics recorder was installed successfully. Use this from
-/// binary `main` paths; for tests that need direct access to the future, call
-/// [`serve_ops_endpoint`] instead.
+/// The handle owns the listener and confirms that the process-wide metrics
+/// recorder is installed. To use an available port, bind to port zero and
+/// read [`OpsEndpointHandle::local_addr`]. Use [`serve_ops_endpoint`] to run the
+/// server on the calling task.
 #[must_use = "the returned handle owns the spawned task; drop only on graceful shutdown"]
 pub async fn spawn_ops_endpoint(
     listen_addr: SocketAddr,
@@ -194,6 +205,7 @@ pub async fn spawn_ops_endpoint(
     readiness: Readiness,
 ) -> Result<OpsEndpointHandle, OpsServerError> {
     let listener = bind_ops_listener(listen_addr).await?;
+    let local_addr = listener.local_addr().map_err(|error| error.kind());
     let metrics = install_metrics_recorder(&server)?;
     let cancel = CancellationToken::new();
     let cancel_for_task = cancel.clone();
@@ -202,6 +214,7 @@ pub async fn spawn_ops_endpoint(
     });
 
     Ok(OpsEndpointHandle {
+        local_addr,
         cancel,
         join: Some(join),
     })
@@ -656,10 +669,7 @@ mod tests {
                 source: std::io::Error::other("synthetic server failure"),
             })
         });
-        let mut handle = OpsEndpointHandle {
-            cancel: CancellationToken::new(),
-            join: Some(join),
-        };
+        let mut handle = OpsEndpointHandle::for_task(CancellationToken::new(), join);
 
         let error = handle
             .wait()
@@ -675,10 +685,7 @@ mod tests {
     async fn wait_surfaces_task_join_failure_once() -> Result<(), Box<dyn std::error::Error>> {
         let join = tokio::spawn(std::future::pending::<Result<(), OpsServerError>>());
         join.abort();
-        let mut handle = OpsEndpointHandle {
-            cancel: CancellationToken::new(),
-            join: Some(join),
-        };
+        let mut handle = OpsEndpointHandle::for_task(CancellationToken::new(), join);
 
         let error = handle
             .wait()
@@ -705,10 +712,7 @@ mod tests {
             let _ = stopped_tx.send(());
             Ok(())
         });
-        let handle = OpsEndpointHandle {
-            cancel,
-            join: Some(join),
-        };
+        let handle = OpsEndpointHandle::for_task(cancel, join);
 
         drop(handle);
 

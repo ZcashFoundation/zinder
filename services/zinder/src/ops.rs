@@ -304,11 +304,21 @@ pub enum SupervisorOpsError {
 
 /// Owned handle to the running T=0 supervisor operational HTTP server.
 pub struct SupervisorOpsHandle {
+    local_addr: Result<SocketAddr, std::io::ErrorKind>,
     cancel: CancellationToken,
     join: Option<JoinHandle<Result<(), SupervisorOpsError>>>,
 }
 
 impl SupervisorOpsHandle {
+    /// Returns the bound address, including the port assigned when binding to port zero.
+    ///
+    /// # Errors
+    ///
+    /// Returns the OS error kind if the address lookup failed at startup.
+    pub fn local_addr(&self) -> std::io::Result<SocketAddr> {
+        self.local_addr.map_err(Into::into)
+    }
+
     /// Requests shutdown of the operational HTTP server and awaits exit.
     pub async fn shutdown(mut self) -> Result<(), SupervisorOpsError> {
         self.cancel.cancel();
@@ -377,8 +387,10 @@ pub struct ChildReadyzPayload {
     pub target_height: Option<u32>,
 }
 
-/// Binds the operational HTTP listener immediately at T=0 and serves `/healthz`,
-/// `/readyz`, and `/metrics` in the background.
+/// Binds the supervisor’s operational HTTP listener at startup.
+///
+/// When binding to port zero, read the assigned address from
+/// [`SupervisorOpsHandle::local_addr`].
 pub async fn spawn_supervisor_ops(
     listen_addr: SocketAddr,
     shared: SharedOpsState,
@@ -390,6 +402,7 @@ pub async fn spawn_supervisor_ops(
                 listen_addr,
                 source,
             })?;
+    let local_addr = listener.local_addr().map_err(|error| error.kind());
     let server_descriptor = OpsServer {
         service_name: "zinder",
         service_version: env!("CARGO_PKG_VERSION"),
@@ -416,6 +429,7 @@ pub async fn spawn_supervisor_ops(
     let task_cancel = cancel.clone();
     let join = tokio::spawn(async move { serve_loop(listener, state, task_cancel).await });
     Ok(SupervisorOpsHandle {
+        local_addr,
         cancel,
         join: Some(join),
     })

@@ -59,16 +59,12 @@ fn process_gauge(metrics: &str, name: &str) -> Result<f64> {
     reason = "end-to-end test covers healthz, readyz, and metrics in a single fixture"
 )]
 async fn ops_endpoint_serves_health_readiness_and_metrics() -> Result<()> {
-    let listener = TcpListener::bind("127.0.0.1:0").await?;
-    let listen_addr: SocketAddr = listener.local_addr()?;
-    drop(listener);
-
     install_metrics_recorder_for_service(RuntimeService::Query, "0.0.0", "zcash-regtest")?;
     metrics::counter!("zinder_runtime_metrics_emitted_before_ops_spawn_total").increment(7);
 
     let readiness = Readiness::new(ReadinessState::ready(Some(7)));
     let server_handle = spawn_ops_endpoint(
-        listen_addr,
+        "127.0.0.1:0".parse()?,
         OpsServer {
             service_name: "zinder-test",
             service_version: "0.0.0",
@@ -80,6 +76,7 @@ async fn ops_endpoint_serves_health_readiness_and_metrics() -> Result<()> {
         readiness.clone(),
     )
     .await?;
+    let listen_addr = server_handle.local_addr()?;
 
     let (status, healthz_value) = get_json(listen_addr, "/healthz").await?;
     assert_eq!(status, 200);
@@ -211,10 +208,6 @@ async fn ops_endpoint_serves_health_readiness_and_metrics() -> Result<()> {
     reason = "one fixture covers the degraded /readyz body, its dependency metrics, and recovery"
 )]
 async fn readyz_admits_traffic_and_lists_degraded_dependencies() -> Result<()> {
-    let listener = TcpListener::bind("127.0.0.1:0").await?;
-    let listen_addr: SocketAddr = listener.local_addr()?;
-    drop(listener);
-
     install_metrics_recorder_for_service(RuntimeService::Query, "0.0.0", "zcash-regtest")?;
     let readiness = Readiness::default();
     let composed = ComposedReadiness::with_dependency_inputs(
@@ -236,7 +229,7 @@ async fn readyz_admits_traffic_and_lists_degraded_dependencies() -> Result<()> {
             .saturating_sub(120_000),
     ));
     let server_handle = spawn_ops_endpoint(
-        listen_addr,
+        "127.0.0.1:0".parse()?,
         OpsServer {
             service_name: "zinder-test",
             service_version: "0.0.0",
@@ -246,6 +239,7 @@ async fn readyz_admits_traffic_and_lists_degraded_dependencies() -> Result<()> {
         readiness.clone(),
     )
     .await?;
+    let listen_addr = server_handle.local_addr()?;
 
     let (status, readyz_value) = get_text(listen_addr, "/readyz").await?;
     assert_eq!(status, 200);
@@ -341,10 +335,6 @@ async fn readyz_admits_traffic_and_lists_degraded_dependencies() -> Result<()> {
 
 #[tokio::test]
 async fn writer_halt_through_a_dependency_refuses_traffic_without_a_degraded_entry() -> Result<()> {
-    let listener = TcpListener::bind("127.0.0.1:0").await?;
-    let listen_addr: SocketAddr = listener.local_addr()?;
-    drop(listener);
-
     install_metrics_recorder_for_service(RuntimeService::Query, "0.0.0", "zcash-regtest")?;
     let readiness = Readiness::default();
     let composed = ComposedReadiness::with_dependency_inputs(
@@ -358,7 +348,7 @@ async fn writer_halt_through_a_dependency_refuses_traffic_without_a_degraded_ent
         ReadinessState::reorg_window_exceeded(1_001, 1_000, Some(1_000), Some(7)).cause,
     );
     let server_handle = spawn_ops_endpoint(
-        listen_addr,
+        "127.0.0.1:0".parse()?,
         OpsServer {
             service_name: "zinder-test",
             service_version: "0.0.0",
@@ -368,6 +358,7 @@ async fn writer_halt_through_a_dependency_refuses_traffic_without_a_degraded_ent
         readiness.clone(),
     )
     .await?;
+    let listen_addr = server_handle.local_addr()?;
 
     let (status, readyz_value) = get_json(listen_addr, "/readyz").await?;
     assert_eq!(status, 503);
@@ -420,10 +411,6 @@ async fn writer_halt_through_a_dependency_refuses_traffic_without_a_degraded_ent
 /// `upgrade_not_decodable` as the cause.
 #[tokio::test]
 async fn an_upgrade_hold_stays_reported_while_an_unconfirmed_tip_refuses_traffic() -> Result<()> {
-    let listener = TcpListener::bind("127.0.0.1:0").await?;
-    let listen_addr: SocketAddr = listener.local_addr()?;
-    drop(listener);
-
     install_metrics_recorder_for_service(RuntimeService::Query, "0.0.0", "zcash-regtest")?;
     let readiness = Readiness::default();
     let composed = ComposedReadiness::new(readiness.clone(), &[]);
@@ -436,7 +423,7 @@ async fn an_upgrade_hold_stays_reported_while_an_unconfirmed_tip_refuses_traffic
         }),
     );
     let server_handle = spawn_ops_endpoint(
-        listen_addr,
+        "127.0.0.1:0".parse()?,
         OpsServer {
             service_name: "zinder-test",
             service_version: "0.0.0",
@@ -446,6 +433,7 @@ async fn an_upgrade_hold_stays_reported_while_an_unconfirmed_tip_refuses_traffic
         readiness.clone(),
     )
     .await?;
+    let listen_addr = server_handle.local_addr()?;
 
     let (status, readyz_value) = get_json(listen_addr, "/readyz").await?;
     assert_eq!(status, 503);
@@ -552,12 +540,9 @@ async fn status_reports_only_public_fields_and_served_epoch() -> Result<()> {
     use zinder_runtime::{ActiveNodeEndpoint, NodeUnavailableDetail};
     use zinder_testkit::ChainFixture;
 
-    let listener = TcpListener::bind("127.0.0.1:0").await?;
-    let listen_addr = listener.local_addr()?;
-    drop(listener);
     let readiness = Readiness::default();
     let server = spawn_ops_endpoint(
-        listen_addr,
+        "127.0.0.1:0".parse()?,
         OpsServer {
             service_name: "zinder-query",
             service_version: "0.0.0",
@@ -567,6 +552,7 @@ async fn status_reports_only_public_fields_and_served_epoch() -> Result<()> {
         readiness.clone(),
     )
     .await?;
+    let listen_addr = server.local_addr()?;
     let (code, starting) = get_json(listen_addr, "/status").await?;
     let mut expected = serde_json::json!({
         "status": "not_ready",
