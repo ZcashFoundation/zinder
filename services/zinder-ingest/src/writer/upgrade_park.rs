@@ -166,18 +166,6 @@ impl UpgradeSchedules {
         &self.admitted
     }
 
-    /// Whether the node's last-read upgrade table differs from the writer's
-    /// admitted schedule.
-    pub(crate) fn has_unadmitted_node_table(&self) -> bool {
-        let node = self.node.lock();
-        let differs = node
-            .current
-            .as_ref()
-            .is_some_and(|current| current.as_ref() != self.admitted.as_ref());
-        drop(node);
-        differs
-    }
-
     /// Returns the node's latest activation table when it was read from
     /// `[node]` (position 0), differs from the admitted table, and has not
     /// already been refused at or below `visible_tip_height`.
@@ -270,7 +258,7 @@ impl UpgradeSchedules {
     }
 
     /// Whether the writer read the node's table in this run.
-    fn knows_node_table(&self) -> bool {
+    pub(crate) fn knows_node_table(&self) -> bool {
         self.node.lock().current.is_some()
     }
 

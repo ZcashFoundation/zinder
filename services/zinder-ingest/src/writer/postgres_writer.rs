@@ -1070,7 +1070,7 @@ impl PostgresFollowState {
             .await?
         {
             Ok(PostgresScheduleCheck::Adopted)
-        } else if self.upgrade_schedules.has_unadmitted_node_table() {
+        } else if self.upgrade_schedules.knows_node_table() {
             Ok(PostgresScheduleCheck::UnresolvedMismatch)
         } else {
             Ok(PostgresScheduleCheck::Matches)
@@ -1280,6 +1280,10 @@ async fn maybe_prune_postgres_events(
 enum PostgresStep {
     /// The node confirmed the visible tip, or the writer committed its chain.
     TipConfirmed,
+    /// The step did not commit (e.g., a schedule revision was adopted or a
+    /// schedule mismatch held before commit), so retry without confirming the
+    /// existing tip or clearing a stored unconfirmed-tip park.
+    Retry,
     /// Shutdown began.
     Stopped,
     /// The writer holds below an upgrade this build cannot decode.
@@ -1337,6 +1341,7 @@ async fn step_or_park_postgres_follow_iteration(
             sync_stored_postgres_park(writer, state, false).await?;
             return Ok(true);
         }
+        PostgresStep::Retry => return Ok(true),
         PostgresStep::Stopped => return Ok(false),
         PostgresStep::Held {
             upgrade,
@@ -1473,7 +1478,7 @@ async fn step_postgres_follow_iteration(
         )
         .await;
     }
-    if let Err(error) = commit_postgres_live_append(
+    let error = match commit_postgres_live_append(
         writer,
         nodes,
         source_block,
@@ -1482,18 +1487,17 @@ async fn step_postgres_follow_iteration(
     )
     .await
     {
-        // The refused block's parent is the visible tip, so the node's best
-        // chain holds it.
-        return hold_on_postgres_refusal(
-            error,
-            false,
-            (writer, state),
-            nodes,
-            (config.request_timeout, cancel),
-        )
-        .await;
-    }
-    Ok(PostgresStep::TipConfirmed)
+        Ok(step) => return Ok(step),
+        Err(error) => error,
+    };
+    hold_on_postgres_refusal(
+        error,
+        false,
+        (writer, state),
+        nodes,
+        (config.request_timeout, cancel),
+    )
+    .await
 }
 
 /// Holds below the undecodable upgrade that `error`, a decoder refusal an
@@ -1641,7 +1645,7 @@ async fn follow_postgres_replacement(
         writer,
         nodes,
         config,
-        (activations, cancel, state),
+        (activations, readiness, cancel, state),
         (observed_tip, prefetched, boundary),
     )
     .await
@@ -1668,7 +1672,7 @@ async fn follow_postgres_replacement(
             state.last_lease_renewal = TokioInstant::now();
             Ok(PostgresStep::TipConfirmed)
         }
-        PostgresReplacement::ScheduleAdopted => Ok(PostgresStep::TipConfirmed),
+        PostgresReplacement::ScheduleAdopted => Ok(PostgresStep::Retry),
         PostgresReplacement::ForkAtOrAbove(boundary) => Ok(PostgresStep::Held {
             upgrade: UndecodableUpgrade::scheduled(boundary),
             tip_unconfirmed: true,
@@ -1756,7 +1760,7 @@ async fn commit_postgres_live_append(
         &CancellationToken,
         &watch::Sender<ChainEpoch>,
     ),
-) -> Result<(), CanonicalFollowError> {
+) -> Result<PostgresStep, CanonicalFollowError> {
     let next_height = source_block.height;
     let next_id = BlockId::new(next_height, source_block.hash);
     let source_checkpoint = renew_lease_while(
@@ -1804,12 +1808,17 @@ async fn commit_postgres_live_append(
         PostgresScheduleCheck::Adopted => {
             // A newer schedule was admitted mid-step; return without committing so
             // the next iteration re-prepares the block under the admitted table.
-            return Ok(());
+            return Ok(PostgresStep::Retry);
         }
         PostgresScheduleCheck::UnresolvedMismatch => {
-            wait_on_unresolved_postgres_schedule_mismatch(writer, state, observed_tip, cancel)
-                .await?;
-            return Ok(());
+            wait_on_unresolved_postgres_schedule_mismatch(
+                writer,
+                state,
+                (observed_tip, config, readiness),
+                cancel,
+            )
+            .await?;
+            return Ok(PostgresStep::Retry);
         }
     }
     track_postgres_append_renewal(
@@ -1829,7 +1838,7 @@ async fn commit_postgres_live_append(
     // The appended block's parent was the visible tip on the node's branch.
     state.tip_evidence.confirm();
     publish_postgres_follow_epoch(writer, Some(observed_tip), config, readiness, epoch_tx);
-    Ok(())
+    Ok(PostgresStep::TipConfirmed)
 }
 
 async fn track_postgres_append_renewal<T>(
@@ -1924,8 +1933,9 @@ async fn apply_postgres_replacement(
     writer: &mut PostgresCanonicalWriter,
     nodes: &NodeSet<IngestNodeEndpoint>,
     config: &crate::CanonicalFollowConfig,
-    (activations, cancel, state): (
+    (activations, readiness, cancel, state): (
         &NetworkUpgradeActivations,
+        &ComposedReadiness,
         &CancellationToken,
         &mut PostgresFollowState,
     ),
@@ -2004,7 +2014,7 @@ async fn apply_postgres_replacement(
     if commit_postgres_replacement_pairs(
         writer,
         nodes,
-        (config, cancel, state),
+        (config, readiness, cancel, state),
         (observed_tip, first_replaced_height, pairs),
     )
     .await?
@@ -2017,8 +2027,9 @@ async fn apply_postgres_replacement(
 async fn commit_postgres_replacement_pairs(
     writer: &mut PostgresCanonicalWriter,
     nodes: &NodeSet<IngestNodeEndpoint>,
-    (config, cancel, state): (
+    (config, readiness, cancel, state): (
         &crate::CanonicalFollowConfig,
+        &ComposedReadiness,
         &CancellationToken,
         &mut PostgresFollowState,
     ),
@@ -2043,8 +2054,13 @@ async fn commit_postgres_replacement_pairs(
         PostgresScheduleCheck::Matches => {}
         PostgresScheduleCheck::Adopted => return Ok(true),
         PostgresScheduleCheck::UnresolvedMismatch => {
-            wait_on_unresolved_postgres_schedule_mismatch(writer, state, observed_tip, cancel)
-                .await?;
+            wait_on_unresolved_postgres_schedule_mismatch(
+                writer,
+                state,
+                (observed_tip, config, readiness),
+                cancel,
+            )
+            .await?;
             return Ok(true);
         }
     }
@@ -2063,9 +2079,15 @@ async fn commit_postgres_replacement_pairs(
 async fn wait_on_unresolved_postgres_schedule_mismatch(
     writer: &PostgresCanonicalWriter,
     state: &mut PostgresFollowState,
-    observed_tip: BlockId,
+    (observed_tip, config, readiness): (BlockId, &crate::CanonicalFollowConfig, &ComposedReadiness),
     cancel: &CancellationToken,
 ) -> Result<(), CanonicalFollowError> {
+    readiness.publish_admission(follow_readiness(
+        writer.event_fence().visible_tip(),
+        Some(observed_tip),
+        config.lag_threshold_blocks,
+        config.mempool_ready_gate.as_ref(),
+    ));
     tracing::warn!(
         target: "zinder::ingest",
         event = "canonical_activation_schedule_mismatch_waiting",

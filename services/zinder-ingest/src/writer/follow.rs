@@ -1079,7 +1079,7 @@ where
                 source_outage = None;
                 continue;
             }
-            if follower.upgrade_schedules.has_unadmitted_node_table() {
+            if follower.upgrade_schedules.knows_node_table() {
                 tracing::warn!(
                     target: "zinder::ingest",
                     event = "canonical_activation_schedule_mismatch_waiting",
