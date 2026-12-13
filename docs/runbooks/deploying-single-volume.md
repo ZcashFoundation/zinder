@@ -138,7 +138,20 @@ Beside `zinder-query`, `zinder-compat-lightwalletd`, `zinder-explorer`, `zinder-
 | Ingest reports `upstream_not_ready` | Node syncing | Keeps serving stored data indefinitely | Wait for node. |
 | Readers refuse with `REORG_WINDOW_EXCEEDED` | Reorg deeper than `ZINDER_INGEST__REORG_WINDOW_BLOCKS` (default 1000) | Stays up serving typed refusal | Verify node chain, then rebuild on empty paths. |
 | Ingest/readers report `canonical_store_damaged` | Checkpoint row failed verification (`tree_state_verification_mismatch`) | Stays up; readers refuse with `SERVICE_NOT_READY` | Rebuild canonical store. |
+| Ingest logs `settled_segment_payload_verification_failed` | A background check failed | The writer can stay ready. Readers check unverified rows on first use. | [Check the affected stride and storage](#check-background-verification). |
 | Projector reports `wallet_transition_limit_exceeded` | Oversized atomic wallet transition | Stays up, parked | See [below](#wallet-transition-exceeds-its-logical-byte-limit). |
+
+### Check background verification
+
+After an upgrade or restore, ingest can become ready while it [verifies settled segments](../architecture/storage-backend.md#admission-and-background-verification). Watch the writer's [deferred stride count](../reference/metrics.md#settled-segment-readers) on `/metrics`. Let the scan finish while the count falls. Repeated restarts can keep interrupting the same stride.
+
+If the count stops falling or a check fails, look for these events in the ingest log.
+
+- `settled_segment_payload_verification_not_started` reports a thread or directory error. Correct it and restart the writer to retry.
+- `settled_segment_payload_verification_failed` identifies the affected height range. Save the error and check the volume for I/O errors. Leave `segments-verification-failed` in the canonical store so the next start checks unverified strides before serving.
+- `settled_segment_payload_verification_failure_not_recorded` means ingest could not save the marker. Check free space and write permissions. If the last attempt fails (`retrying=false`), a restart can defer the failed stride again.
+
+If the writer still refuses the data after you fix the storage problem, [restore a verified backup](private-backups.md#restore-on-an-empty-host) or rebuild on a fresh volume.
 
 ### Wallet transition exceeds its logical-byte limit
 

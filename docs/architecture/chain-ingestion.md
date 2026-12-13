@@ -183,10 +183,15 @@ without a rebuild.
 A node failure does not stop the writer. Ingest keeps its committed state,
 reports `node_unavailable` with the failure class, backs off, and resumes from
 its last commit. It logs `canonical_source_recovery` and counts retries in
-`zinder_ingest_canonical_source_recoveries_total`. Storage corruption, a schema
-mismatch, a reorg beyond the window, a block that fails to decode for a reason
-no network upgrade explains, and a broken internal invariant stop the writer
-instead.
+`zinder_ingest_canonical_source_recoveries_total`. The writer stops if the
+follower encounters storage corruption, a schema mismatch, a reorg beyond
+the window, a block that fails to decode for a reason no network upgrade
+explains, or a broken internal invariant.
+
+A [background payload scan](storage-backend.md#admission-and-background-verification)
+can fail while the writer continues following the chain. Readers still
+check unverified rows on first use. If the writer saves the failure marker,
+the next start must verify the unrecorded strides before serving.
 
 While it waits on the node, the follower still answers read-only control
 commands such as `WriterStatus` at once. Writes, such as mempool appends, queue
