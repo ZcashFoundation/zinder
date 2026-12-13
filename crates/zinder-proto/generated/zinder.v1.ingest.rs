@@ -463,6 +463,34 @@ pub struct ReadmitCanonicalOwnerCheckpointRequest {
     #[prost(bytes = "vec", tag = "4")]
     pub expected_database_identity: ::prost::alloc::vec::Vec<u8>,
 }
+/// The canonical fence a wallet projector's latest published transition
+/// reached. Readers use it only as a hint to catch their wallet secondary up
+/// sooner; they still authenticate every pair against the writer's status.
+#[allow(clippy::all)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct WalletProjectionFence {
+    #[prost(uint64, tag = "1")]
+    pub chain_epoch_id: u64,
+    #[prost(uint64, tag = "2")]
+    pub event_sequence: u64,
+    #[prost(uint32, tag = "3")]
+    pub visible_tip_height: u32,
+}
+/// Reports the fence a wallet projector's latest transition reached.
+#[allow(clippy::all)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct ReportWalletProjectionFenceRequest {
+    #[prost(message, optional, tag = "1")]
+    pub fence: ::core::option::Option<WalletProjectionFence>,
+}
+/// Acknowledges a reported wallet projection fence.
+#[allow(clippy::all)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct ReportWalletProjectionFenceResponse {}
+/// Opens a stream of reported wallet projection fences.
+#[allow(clippy::all)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct WalletProjectionFencesRequest {}
 /// Requests a coherent, capture-only checkpoint bundle from the wallet
 /// projection owner. `candidate_id` is opaque: it is never interpreted as a
 /// filesystem path by the service.
@@ -2054,6 +2082,72 @@ pub mod ingest_control_client {
                 );
             self.inner.unary(req, path, codec).await
         }
+        /// Records the fence the wallet projector's latest published transition
+        /// reached, so the writer can tell colocated readers through
+        /// WalletProjectionFences. The writer neither checks nor stores it.
+        pub async fn report_wallet_projection_fence(
+            &mut self,
+            request: impl tonic::IntoRequest<super::ReportWalletProjectionFenceRequest>,
+        ) -> std::result::Result<
+            tonic::Response<super::ReportWalletProjectionFenceResponse>,
+            tonic::Status,
+        > {
+            self.inner
+                .ready()
+                .await
+                .map_err(|e| {
+                    tonic::Status::unknown(
+                        format!("Service was not ready: {}", e.into()),
+                    )
+                })?;
+            let codec = tonic_prost::ProstCodec::default();
+            let path = http::uri::PathAndQuery::from_static(
+                "/zinder.v1.ingest.IngestControl/ReportWalletProjectionFence",
+            );
+            let mut req = request.into_request();
+            req.extensions_mut()
+                .insert(
+                    GrpcMethod::new(
+                        "zinder.v1.ingest.IngestControl",
+                        "ReportWalletProjectionFence",
+                    ),
+                );
+            self.inner.unary(req, path, codec).await
+        }
+        /// Streams the latest wallet projection fence the projector reported, first
+        /// the one already reported, if any, and then each newer report. Fences
+        /// reported faster than the stream is read are coalesced to the newest.
+        /// A reader uses each fence only to catch its wallet secondary up sooner
+        /// than its catch-up timer would.
+        pub async fn wallet_projection_fences(
+            &mut self,
+            request: impl tonic::IntoRequest<super::WalletProjectionFencesRequest>,
+        ) -> std::result::Result<
+            tonic::Response<tonic::codec::Streaming<super::WalletProjectionFence>>,
+            tonic::Status,
+        > {
+            self.inner
+                .ready()
+                .await
+                .map_err(|e| {
+                    tonic::Status::unknown(
+                        format!("Service was not ready: {}", e.into()),
+                    )
+                })?;
+            let codec = tonic_prost::ProstCodec::default();
+            let path = http::uri::PathAndQuery::from_static(
+                "/zinder.v1.ingest.IngestControl/WalletProjectionFences",
+            );
+            let mut req = request.into_request();
+            req.extensions_mut()
+                .insert(
+                    GrpcMethod::new(
+                        "zinder.v1.ingest.IngestControl",
+                        "WalletProjectionFences",
+                    ),
+                );
+            self.inner.server_streaming(req, path, codec).await
+        }
     }
 }
 /// Generated server implementations.
@@ -2160,6 +2254,34 @@ pub mod ingest_control_server {
             request: tonic::Request<super::super::chain::ChainValuePoolsAtTipRequest>,
         ) -> std::result::Result<
             tonic::Response<super::super::chain::ChainValuePoolsAtTipResponse>,
+            tonic::Status,
+        >;
+        /// Records the fence the wallet projector's latest published transition
+        /// reached, so the writer can tell colocated readers through
+        /// WalletProjectionFences. The writer neither checks nor stores it.
+        async fn report_wallet_projection_fence(
+            &self,
+            request: tonic::Request<super::ReportWalletProjectionFenceRequest>,
+        ) -> std::result::Result<
+            tonic::Response<super::ReportWalletProjectionFenceResponse>,
+            tonic::Status,
+        >;
+        /// Server streaming response type for the WalletProjectionFences method.
+        type WalletProjectionFencesStream: tonic::codegen::tokio_stream::Stream<
+                Item = std::result::Result<super::WalletProjectionFence, tonic::Status>,
+            >
+            + std::marker::Send
+            + 'static;
+        /// Streams the latest wallet projection fence the projector reported, first
+        /// the one already reported, if any, and then each newer report. Fences
+        /// reported faster than the stream is read are coalesced to the newest.
+        /// A reader uses each fence only to catch its wallet secondary up sooner
+        /// than its catch-up timer would.
+        async fn wallet_projection_fences(
+            &self,
+            request: tonic::Request<super::WalletProjectionFencesRequest>,
+        ) -> std::result::Result<
+            tonic::Response<Self::WalletProjectionFencesStream>,
             tonic::Status,
         >;
     }
@@ -2572,6 +2694,109 @@ pub mod ingest_control_server {
                                 max_encoding_message_size,
                             );
                         let res = grpc.unary(method, req).await;
+                        Ok(res)
+                    };
+                    Box::pin(fut)
+                }
+                "/zinder.v1.ingest.IngestControl/ReportWalletProjectionFence" => {
+                    #[allow(non_camel_case_types)]
+                    struct ReportWalletProjectionFenceSvc<T: IngestControl>(pub Arc<T>);
+                    impl<
+                        T: IngestControl,
+                    > tonic::server::UnaryService<
+                        super::ReportWalletProjectionFenceRequest,
+                    > for ReportWalletProjectionFenceSvc<T> {
+                        type Response = super::ReportWalletProjectionFenceResponse;
+                        type Future = BoxFuture<
+                            tonic::Response<Self::Response>,
+                            tonic::Status,
+                        >;
+                        fn call(
+                            &mut self,
+                            request: tonic::Request<
+                                super::ReportWalletProjectionFenceRequest,
+                            >,
+                        ) -> Self::Future {
+                            let inner = Arc::clone(&self.0);
+                            let fut = async move {
+                                <T as IngestControl>::report_wallet_projection_fence(
+                                        &inner,
+                                        request,
+                                    )
+                                    .await
+                            };
+                            Box::pin(fut)
+                        }
+                    }
+                    let accept_compression_encodings = self.accept_compression_encodings;
+                    let send_compression_encodings = self.send_compression_encodings;
+                    let max_decoding_message_size = self.max_decoding_message_size;
+                    let max_encoding_message_size = self.max_encoding_message_size;
+                    let inner = self.inner.clone();
+                    let fut = async move {
+                        let method = ReportWalletProjectionFenceSvc(inner);
+                        let codec = tonic_prost::ProstCodec::default();
+                        let mut grpc = tonic::server::Grpc::new(codec)
+                            .apply_compression_config(
+                                accept_compression_encodings,
+                                send_compression_encodings,
+                            )
+                            .apply_max_message_size_config(
+                                max_decoding_message_size,
+                                max_encoding_message_size,
+                            );
+                        let res = grpc.unary(method, req).await;
+                        Ok(res)
+                    };
+                    Box::pin(fut)
+                }
+                "/zinder.v1.ingest.IngestControl/WalletProjectionFences" => {
+                    #[allow(non_camel_case_types)]
+                    struct WalletProjectionFencesSvc<T: IngestControl>(pub Arc<T>);
+                    impl<
+                        T: IngestControl,
+                    > tonic::server::ServerStreamingService<
+                        super::WalletProjectionFencesRequest,
+                    > for WalletProjectionFencesSvc<T> {
+                        type Response = super::WalletProjectionFence;
+                        type ResponseStream = T::WalletProjectionFencesStream;
+                        type Future = BoxFuture<
+                            tonic::Response<Self::ResponseStream>,
+                            tonic::Status,
+                        >;
+                        fn call(
+                            &mut self,
+                            request: tonic::Request<super::WalletProjectionFencesRequest>,
+                        ) -> Self::Future {
+                            let inner = Arc::clone(&self.0);
+                            let fut = async move {
+                                <T as IngestControl>::wallet_projection_fences(
+                                        &inner,
+                                        request,
+                                    )
+                                    .await
+                            };
+                            Box::pin(fut)
+                        }
+                    }
+                    let accept_compression_encodings = self.accept_compression_encodings;
+                    let send_compression_encodings = self.send_compression_encodings;
+                    let max_decoding_message_size = self.max_decoding_message_size;
+                    let max_encoding_message_size = self.max_encoding_message_size;
+                    let inner = self.inner.clone();
+                    let fut = async move {
+                        let method = WalletProjectionFencesSvc(inner);
+                        let codec = tonic_prost::ProstCodec::default();
+                        let mut grpc = tonic::server::Grpc::new(codec)
+                            .apply_compression_config(
+                                accept_compression_encodings,
+                                send_compression_encodings,
+                            )
+                            .apply_max_message_size_config(
+                                max_decoding_message_size,
+                                max_encoding_message_size,
+                            );
+                        let res = grpc.server_streaming(method, req).await;
                         Ok(res)
                     };
                     Box::pin(fut)

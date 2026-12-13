@@ -11,7 +11,10 @@ use std::{num::NonZeroU32, pin::Pin, sync::Arc, time::Duration};
 
 use prost::Message as _;
 use tokio::sync::mpsc;
-use tokio_stream::{Stream, wrappers::ReceiverStream};
+use tokio_stream::{
+    Stream, StreamExt as _,
+    wrappers::{ReceiverStream, WatchStream},
+};
 use tonic::{Request, Response, Status, service::interceptor::InterceptedService};
 use zinder_core::{
     ChainEpoch, ChainValuePoolsAtTip, Network, TransactionId,
@@ -23,8 +26,10 @@ use zinder_proto::{
     v1::{
         chain,
         ingest::{
-            MempoolTransactionRequest, ServerInfoRequest, ServerInfoResponse, WriterPhase,
-            WriterStatusRequest, WriterStatusResponse,
+            MempoolTransactionRequest, ReportWalletProjectionFenceRequest,
+            ReportWalletProjectionFenceResponse, ServerInfoRequest, ServerInfoResponse,
+            WalletProjectionFence, WalletProjectionFencesRequest, WriterPhase, WriterStatusRequest,
+            WriterStatusResponse,
             ingest_control_server::{IngestControl, IngestControlServer},
         },
         ops,
@@ -51,6 +56,7 @@ use crate::{
 type IngestControlStream<Message> = Pin<Box<dyn Stream<Item = Result<Message, Status>> + Send>>;
 type VisibleChainEventsStream = IngestControlStream<chain::ChainEventEnvelope>;
 type MempoolEventsStream = IngestControlStream<chain::MempoolEventEnvelope>;
+type WalletProjectionFencesStream = IngestControlStream<WalletProjectionFence>;
 
 const DEFAULT_MEMPOOL_SNAPSHOT_PAGE_SIZE: u32 = 256;
 /// Hard response entry-count bound shared by the private writer control APIs.
@@ -172,6 +178,30 @@ fn confirms_epoch(
 impl IngestControl for CanonicalIngestControlGrpcAdapter {
     type VisibleChainEventsStream = VisibleChainEventsStream;
     type MempoolEventsStream = MempoolEventsStream;
+    type WalletProjectionFencesStream = WalletProjectionFencesStream;
+
+    async fn report_wallet_projection_fence(
+        &self,
+        request: Request<ReportWalletProjectionFenceRequest>,
+    ) -> Result<Response<ReportWalletProjectionFenceResponse>, Status> {
+        let fence = request
+            .into_inner()
+            .fence
+            .ok_or_else(|| Status::invalid_argument("fence is required"))?;
+        self.canonical.report_wallet_projection_fence(fence);
+        Ok(Response::new(ReportWalletProjectionFenceResponse {}))
+    }
+
+    async fn wallet_projection_fences(
+        &self,
+        _request: Request<WalletProjectionFencesRequest>,
+    ) -> Result<Response<Self::WalletProjectionFencesStream>, Status> {
+        // The watch yields the fence held now, then each newer one, and
+        // coalesces fences reported faster than the client reads.
+        let fences = WatchStream::new(self.canonical.subscribe_wallet_projection_fences())
+            .filter_map(|fence| fence.map(Ok));
+        Ok(Response::new(Box::pin(fences)))
+    }
 
     async fn server_info(
         &self,
@@ -2758,6 +2788,82 @@ mod tests {
             server_task,
             command_task,
         })
+    }
+
+    #[tokio::test]
+    async fn reported_wallet_projection_fences_reach_every_subscriber()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use zinder_proto::v1::ingest::{
+            ReportWalletProjectionFenceRequest, WalletProjectionFence,
+            WalletProjectionFencesRequest,
+        };
+        let mut fixture = shared_control_fixture().await?;
+        let fence = |event_sequence| WalletProjectionFence {
+            chain_epoch_id: event_sequence,
+            event_sequence,
+            visible_tip_height: 10,
+        };
+        let server_info = fixture
+            .ingest_client
+            .server_info(authenticated(ServerInfoRequest {}))
+            .await?
+            .into_inner()
+            .server_info
+            .ok_or("ingest server info was absent")?;
+        assert!(
+            server_info.capabilities.iter().any(|capability| capability
+                == zinder_proto::capabilities::INGEST_CONTROL_WALLET_PROJECTION_FENCES_V1),
+            "the wallet projection fence stream must be advertised"
+        );
+        let mut early = fixture
+            .ingest_client
+            .wallet_projection_fences(authenticated(WalletProjectionFencesRequest {}))
+            .await?
+            .into_inner();
+        assert!(
+            fixture
+                .ingest_client
+                .report_wallet_projection_fence(ReportWalletProjectionFenceRequest {
+                    fence: Some(fence(2)),
+                })
+                .await
+                .is_err_and(|status| status.code() == Code::Unauthenticated),
+            "a report needs the control bearer token"
+        );
+        fixture
+            .ingest_client
+            .report_wallet_projection_fence(authenticated(ReportWalletProjectionFenceRequest {
+                fence: Some(fence(2)),
+            }))
+            .await?;
+        assert_eq!(early.message().await?, Some(fence(2)));
+
+        // A later subscriber starts from the fence already reported.
+        let mut late = fixture
+            .ingest_client
+            .wallet_projection_fences(authenticated(WalletProjectionFencesRequest {}))
+            .await?
+            .into_inner();
+        assert_eq!(late.message().await?, Some(fence(2)));
+
+        // A repeated fence wakes no one; the next new one reaches both.
+        fixture.canonical.report_wallet_projection_fence(fence(2));
+        fixture.canonical.report_wallet_projection_fence(fence(3));
+        assert_eq!(early.message().await?, Some(fence(3)));
+        assert_eq!(late.message().await?, Some(fence(3)));
+        assert_eq!(
+            fixture
+                .ingest_client
+                .report_wallet_projection_fence(authenticated(ReportWalletProjectionFenceRequest {
+                    fence: None
+                }))
+                .await
+                .err()
+                .map(|status| status.code()),
+            Some(Code::InvalidArgument)
+        );
+        drop((early, late));
+        fixture.shutdown().await
     }
 
     async fn assert_control_authentication(

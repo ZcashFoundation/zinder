@@ -10,12 +10,15 @@ use zinder_proto::v1::ingest::{
     CanonicalProjectionBuildLeaseResponse, CanonicalWriterStatusResponse,
     CreateCanonicalOwnerCheckpointRequest, CreateCanonicalOwnerCheckpointResponse,
     ReadmitCanonicalOwnerCheckpointRequest, ReleaseCanonicalProjectionBuildLeaseRequest,
-    RenewCanonicalProjectionBuildLeaseRequest, canonical_control_client::CanonicalControlClient,
+    RenewCanonicalProjectionBuildLeaseRequest, ReportWalletProjectionFenceRequest,
+    WalletProjectionFence, canonical_control_client::CanonicalControlClient,
+    ingest_control_client::IngestControlClient,
 };
 use zinder_runtime::{
     AuthenticatedChannel, BearerToken, BearerTokenConnectError, CanonicalWriterStatusClient,
     ChainEventWake, bearer_metadata, connect_zinder_grpc_at_startup,
 };
+use zinder_wallet_projection::WalletCanonicalSourceIdentity;
 
 /// Computes a restart-stable canonical retention lease identity unique to this wallet store.
 pub(crate) fn parked_following_lease_id(
@@ -156,6 +159,7 @@ impl CanonicalRetentionLease {
 pub(crate) struct CanonicalWriterControlClient {
     channel: AuthenticatedChannel,
     client: CanonicalControlClient<AuthenticatedChannel>,
+    ingest_control: IngestControlClient<AuthenticatedChannel>,
     writer_status: CanonicalWriterStatusClient,
     checkpoint_bearer_token: Option<BearerToken>,
 }
@@ -194,6 +198,7 @@ impl CanonicalWriterControlClient {
     ) -> Self {
         Self {
             writer_status: CanonicalWriterStatusClient::from_channel(channel.clone()),
+            ingest_control: IngestControlClient::new(channel.clone()),
             client: CanonicalControlClient::new(channel.clone()),
             channel,
             checkpoint_bearer_token: checkpoint_bearer_token.cloned(),
@@ -224,6 +229,66 @@ impl CanonicalWriterControlClient {
             {}
         });
         wake
+    }
+
+    /// Starts telling the writer the fence of each wallet transition the
+    /// projector applies, through `IngestControl.ReportWalletProjectionFence`,
+    /// so the writer can wake colocated readers on it.
+    ///
+    /// Reports run on their own task and never hold up following: a report
+    /// still in flight when newer fences arrive is followed by the newest
+    /// one only. A writer that does not implement the RPC is not asked
+    /// again; any other failure is logged and the next fence is reported.
+    /// The task ends with `cancel` or when the returned reporter is dropped.
+    pub(crate) fn spawn_wallet_projection_fence_reports(
+        &self,
+        cancel: &CancellationToken,
+    ) -> WalletProjectionFenceReports {
+        let (sender, mut fences) = tokio::sync::watch::channel(None);
+        let mut client = self.ingest_control.clone();
+        let cancel = cancel.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    biased;
+                    () = cancel.cancelled() => return,
+                    changed = fences.changed() => {
+                        if changed.is_err() {
+                            return;
+                        }
+                    }
+                }
+                let fence = *fences.borrow_and_update();
+                let Some(fence) = fence else {
+                    continue;
+                };
+                match client
+                    .report_wallet_projection_fence(ReportWalletProjectionFenceRequest {
+                        fence: Some(fence),
+                    })
+                    .await
+                {
+                    Ok(_) => {}
+                    Err(status) if status.code() == tonic::Code::Unimplemented => {
+                        tracing::info!(
+                            target: "zinder::projector",
+                            event = "wallet_projection_fence_reports_unsupported",
+                            "the canonical writer does not relay wallet projection fences; readers catch up on their timer"
+                        );
+                        return;
+                    }
+                    Err(status) => {
+                        tracing::debug!(
+                            target: "zinder::projector",
+                            event = "wallet_projection_fence_report_failed",
+                            code = ?status.code(),
+                            "could not report a wallet projection fence"
+                        );
+                    }
+                }
+            }
+        });
+        WalletProjectionFenceReports { sender }
     }
 
     /// Reads the writer fence used to authenticate the canonical secondary.
@@ -550,6 +615,44 @@ mod tests {
         Ok(())
     }
 
+    #[tokio::test]
+    async fn applied_wallet_fences_reach_the_writer_and_coalesce_to_the_newest() -> eyre::Result<()>
+    {
+        use zinder_proto::v1::ingest::WalletProjectionFence;
+        let writer =
+            zinder_testkit::IngestControlFixture::spawn(zinder_core::Network::ZcashRegtest).await?;
+        let client = super::CanonicalWriterControlClient::connect(writer.endpoint(), None, None)
+            .await
+            .map_err(|error| eyre::eyre!("{error}"))?;
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let reports = client.spawn_wallet_projection_fence_reports(&cancel);
+        let fence = |event_sequence| WalletProjectionFence {
+            chain_epoch_id: event_sequence,
+            event_sequence,
+            visible_tip_height: 100,
+        };
+
+        let reported = writer.next_reported_wallet_projection_fence();
+        reports.report(fence(4));
+        assert_eq!(reported.await?, fence(4));
+
+        // Fences queued faster than they are reported end on the newest.
+        reports.report(fence(5));
+        reports.report(fence(6));
+        let newest = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                if writer.reported_wallet_projection_fence() == Some(fence(6)) {
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await;
+        assert!(newest.is_ok(), "the newest fence was never reported");
+        cancel.cancel();
+        writer.shutdown().await
+    }
+
     #[test]
     fn parked_following_lease_id_is_stable_across_path_spellings_and_isolated_per_wallet()
     -> Result<(), std::io::Error> {
@@ -640,5 +743,31 @@ mod tests {
                 generation,
             }),
         }
+    }
+}
+
+/// Hands the fence of each applied wallet transition to the task that
+/// reports it to the canonical writer.
+#[derive(Debug)]
+pub(crate) struct WalletProjectionFenceReports {
+    sender: tokio::sync::watch::Sender<Option<WalletProjectionFence>>,
+}
+
+impl WalletProjectionFenceReports {
+    /// Queues `fence` for reporting, replacing any fence not yet reported.
+    pub(crate) fn report(&self, fence: WalletProjectionFence) {
+        self.sender.send_replace(Some(fence));
+    }
+}
+
+/// The fence a wallet reached, given its source after a transition.
+pub(crate) fn wallet_projection_fence(
+    source: WalletCanonicalSourceIdentity,
+) -> WalletProjectionFence {
+    let position = source.source_position();
+    WalletProjectionFence {
+        chain_epoch_id: position.chain_epoch_id.value(),
+        event_sequence: position.event_sequence,
+        visible_tip_height: position.tip.height.value(),
     }
 }

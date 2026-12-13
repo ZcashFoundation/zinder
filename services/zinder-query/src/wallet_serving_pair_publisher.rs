@@ -948,6 +948,7 @@ pub struct WalletServingPairPublisher {
     visibility: ChainTipVisibilityObserver,
     /// Refreshes as soon as the writer announces a commit.
     chain_event_wake: ChainEventWake,
+    wallet_projection_wake: ChainEventWake,
     #[cfg(test)]
     candidate_preparations: CandidatePreparationCounts,
     #[cfg(test)]
@@ -1000,6 +1001,7 @@ impl WalletServingPairPublisher {
             observed_lag_chain_epochs: 0,
             visibility: ChainTipVisibilityStage::ReaderPublished.observe_from_now(),
             chain_event_wake: ChainEventWake::none(),
+            wallet_projection_wake: ChainEventWake::none(),
             #[cfg(test)]
             candidate_preparations: CandidatePreparationCounts::default(),
             #[cfg(test)]
@@ -1022,6 +1024,19 @@ impl WalletServingPairPublisher {
     #[must_use]
     pub fn with_chain_event_wake(mut self, wake: ChainEventWake) -> Self {
         self.chain_event_wake = wake;
+        self
+    }
+
+    /// Also refreshes, and retries a candidate's convergence at once, when
+    /// `wake` announces that the wallet projector published a transition.
+    ///
+    /// The candidate's wallet secondary can only reach the writer's fence
+    /// after that transition, so a convergence that waits on its backoff
+    /// delay instead retries as soon as the wallet advanced. The delay and
+    /// the catch-up tick stay the fallback.
+    #[must_use]
+    pub fn with_wallet_projection_wake(mut self, wake: ChainEventWake) -> Self {
+        self.wallet_projection_wake = wake;
         self
     }
 
@@ -1064,6 +1079,7 @@ impl WalletServingPairPublisher {
                     () = tokio::time::sleep(refresh_interval) => {}
                     () = missing_table_file_reported(signals.as_deref()) => {}
                     () = self.chain_event_wake.announced() => {}
+                    () = self.wallet_projection_wake.announced() => {}
                     () = self.writer_attestation.stale_deadline().passed() => {}
                 }
                 self.refresh_within_staleness_ceiling().await;
@@ -2357,6 +2373,13 @@ impl CanonicalFenceProbe for CandidatePairFenceProbe<'_> {
         &mut self,
     ) -> Result<CanonicalWriterStatusResponse, WalletServingPairError> {
         self.publisher.writer_status.fetch().await
+    }
+
+    /// A wallet projection transition the projector announces is the one the
+    /// candidate's wallet secondary waits for, so the next round need not
+    /// wait out its delay.
+    async fn retry_wake(&mut self) {
+        self.publisher.wallet_projection_wake.announced().await;
     }
 
     fn attests_writer_schedule(&self, status: &CanonicalWriterStatusResponse) -> bool {
@@ -7728,6 +7751,48 @@ mod tests {
         assert!(
             published_after_event,
             "the announced commit must be published"
+        );
+        drop(slot);
+        primaries.shutdown().await
+    }
+
+    /// A wallet transition the projector announces is published at once,
+    /// instead of on the next catch-up interval, even without a chain event.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_announced_wallet_transition_is_published_before_the_next_catch_up_interval()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut primaries = AdvancingPrimaries::start().await?;
+        let (publisher, slot) = primaries
+            .bootstrap_publisher_every(
+                zinder_runtime::Readiness::default(),
+                Duration::from_hours(1),
+            )
+            .await?;
+        let (wallet_transitions, received) = tokio::sync::watch::channel(0_u64);
+        let publisher_cancel = CancellationToken::new();
+        let drained = CancellationToken::new();
+        let publisher_task = publisher
+            .with_wallet_projection_wake(zinder_runtime::ChainEventWake::from_event_sequences(
+                received,
+            ))
+            .spawn(publisher_cancel.clone(), drained.clone());
+
+        let fence = primaries.append_block()?;
+        let published_without_wake =
+            published_within(&slot, fence, Duration::from_millis(300)).await;
+        wallet_transitions.send_replace(1);
+        let published_after_wake = published_within(&slot, fence, Duration::from_secs(10)).await;
+        publisher_cancel.cancel();
+        drained.cancel();
+        publisher_task.await??;
+
+        assert!(
+            !published_without_wake,
+            "without a wake the transition waits for the catch-up interval"
+        );
+        assert!(
+            published_after_wake,
+            "the announced wallet transition must be published"
         );
         drop(slot);
         primaries.shutdown().await
