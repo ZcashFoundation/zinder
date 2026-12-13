@@ -1,0 +1,7 @@
+kind: changed
+body: Explorer view replay and the transparent-address ranking build now read each input's spent output from the canonical spent-output record, and advance only through the heights ingest has recorded, so on a newly built store the views trail ingest's recording pass until it reaches the tip. On RocksDB, `BlockTransactions` and block-summary paid fees read the same record instead of replaying earlier blocks, so they report input values and fees beyond the per-request parent-replay budget; PostgreSQL keeps the bounded replay. The materializer no longer keeps a previous-output cache, and the `zinder_materialized_view_prevout_resolutions_total`, `zinder_materialized_view_prevout_block_reads_total`, `zinder_materialized_view_prevout_cache_outputs`, and `zinder_materialized_view_prevout_cache_evicted_outputs_total` metrics are removed. No migration is required.
+time: 2026-12-13T18:49:22.988943402Z
+custom:
+    Bump: minor
+    PR: "1248"
+    Upgrade: compatible
