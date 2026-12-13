@@ -628,7 +628,7 @@ impl SettledSegmentReaderCache {
     }
 
     /// Keep scans and record writes on the admitted directory if the store path changes.
-    pub(super) const fn root_dir(&self) -> &VerifiedDir {
+    pub(in crate::canonical_store) const fn root_dir(&self) -> &VerifiedDir {
         &self.root_dir
     }
 

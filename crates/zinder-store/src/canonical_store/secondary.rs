@@ -283,7 +283,7 @@ impl RocksDbCanonicalSecondary {
         }
         let segment_cache =
             SettledSegmentReaderCache::with_admitted_corpus(&primary_path, &sealed_segments)?;
-        segment_cache.replace_payload_vouchers(recorded_payload_vouchers(&primary_path));
+        segment_cache.replace_payload_vouchers(recorded_payload_vouchers(segment_cache.root_dir()));
         admission.mark(AdmissionPhase::SettledSegments);
         let ctx = SegmentStoreContext {
             db: &bounded_open.db,
@@ -682,7 +682,7 @@ impl RocksDbCanonicalSecondary {
         if corpus_grew
             || settled.payload_vouchers_record_stamp() != record_file_stamp(self.primary_path())
         {
-            settled.replace_payload_vouchers(recorded_payload_vouchers(self.primary_path()));
+            settled.replace_payload_vouchers(recorded_payload_vouchers(settled.root_dir()));
         }
     }
 
@@ -1167,30 +1167,30 @@ const MAX_ROCKSDB_IDENTITY_BYTES: usize = 4 * 1024;
 
 /// The payload vouchers of the primary's verification record, or none when
 /// the database identity the record is bound to cannot be read.
-fn recorded_payload_vouchers(primary_path: &Path) -> PayloadVouchers {
-    let database_identity = read_primary_database_identity(primary_path)
-        .inspect_err(|error| {
+fn recorded_payload_vouchers(root: &VerifiedDir) -> PayloadVouchers {
+    match read_primary_database_identity(root) {
+        Ok(identity) => PayloadVouchers::recorded(root, &identity),
+        Err(error) => {
             tracing::warn!(
                 target: "zinder::store",
                 event = "segment_verification_record_ignored",
                 reason = %error,
                 "could not read the database identity, so the settled segment verification record vouches for no segment"
             );
-        })
-        .ok();
-    PayloadVouchers::recorded(primary_path, database_identity.as_deref())
+            PayloadVouchers::default()
+        }
+    }
 }
 
 /// Reads the identity the primary reports from `DB::get_db_identity`.
 ///
 /// A secondary instance reports an empty identity, so this reads the file
 /// `RocksDB` itself reads for a read-only open.
-fn read_primary_database_identity(primary_path: &Path) -> Result<Vec<u8>, SettledSegmentsError> {
-    let mut identity = VerifiedDir::open_existing(primary_path, &[])?
-        .read_bounded_regular_file_nofollow(
-            ROCKSDB_IDENTITY_FILE_NAME,
-            MAX_ROCKSDB_IDENTITY_BYTES,
-        )?;
+fn read_primary_database_identity(root: &VerifiedDir) -> Result<Vec<u8>, SettledSegmentsError> {
+    let (mut identity, _) = root.read_bounded_regular_file_nofollow(
+        ROCKSDB_IDENTITY_FILE_NAME,
+        MAX_ROCKSDB_IDENTITY_BYTES,
+    )?;
     if identity.last() == Some(&b'\n') {
         identity.pop();
     }

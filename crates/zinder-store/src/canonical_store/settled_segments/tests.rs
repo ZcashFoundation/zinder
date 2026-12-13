@@ -5141,6 +5141,24 @@ fn the_record_keeps_the_v0_40_layout() -> TestResult {
     Ok(())
 }
 
+#[cfg(unix)]
+#[test]
+fn secondaries_cache_a_record_stamp_only_after_reading_the_file() -> TestResult {
+    use super::verification_record::{MAX_RECORD_BYTES, PayloadVouchers, record_file_stamp};
+
+    let root = TempDir::new()?;
+    let path = record_path(root.path());
+    let directory = VerifiedDir::open_existing(root.path(), &[])?;
+    let load = || PayloadVouchers::recorded(&directory, RECORD_TEST_DATABASE);
+    fs::File::create(&path)?.set_len(u64::try_from(MAX_RECORD_BYTES)? + 1)?;
+    assert!(record_file_stamp(root.path()).is_some());
+    assert_eq!(load().record_stamp(), None);
+
+    fs::write(&path, b"invalid JSON")?;
+    assert_eq!(load().record_stamp(), record_file_stamp(root.path()));
+    Ok(())
+}
+
 /// Dropping the handle finishes the current stride and stops before the next.
 #[cfg(target_os = "linux")]
 #[test]

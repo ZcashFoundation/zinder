@@ -143,8 +143,9 @@ pub(super) fn verify_primary_segments_with_record_io(
             "a background scan failed a settled segment, so admission streams every segment the record does not vouch for before the store is ready"
         );
     }
+    let (record, _) = SegmentVerificationRecord::read(root_dir, database_identity);
     let plan = SegmentScanPlan::from_record(
-        SegmentVerificationRecord::read(root_dir, database_identity),
+        record,
         entries,
         if scan_failed {
             UnvouchedPayloads::Stream
@@ -260,7 +261,7 @@ pub(crate) const ROLLING_REVERIFICATION_DIVISOR: usize = 32;
 /// Changes whenever a stride's scan starts checking more, so a record from
 /// an older scan cannot vouch for a stride the current scan would check.
 const RECORD_FORMAT_VERSION: u32 = 2;
-const MAX_RECORD_BYTES: usize = 64 * 1024 * 1024;
+pub(super) const MAX_RECORD_BYTES: usize = 64 * 1024 * 1024;
 
 /// The stamp of the verification record file in `store_root`, or `None`
 /// when there is none, so a reader can tell when the primary rewrote it.
@@ -393,19 +394,11 @@ impl PayloadVouchers {
 
     /// The vouchers of the verification record in `store_root` written for
     /// `database_identity`, or none when there is no usable record.
-    ///
-    /// `database_identity` is `None` when it could not be read. That vouches
-    /// for nothing and leaves the record stamp unset, so the next catch-up
-    /// tries again.
-    pub(crate) fn recorded(store_root: &Path, database_identity: Option<&[u8]>) -> Self {
-        let Some(database_identity) = database_identity else {
-            return Self::default();
-        };
-        let record_stamp = record_file_stamp(store_root);
-        let record = VerifiedDir::open_existing(store_root, &[])
-            .map_err(|error| log_unusable_record(&error.to_string()))
-            .ok()
-            .and_then(|root_dir| SegmentVerificationRecord::read(&root_dir, database_identity));
+    pub(in crate::canonical_store) fn recorded(
+        store_root: &VerifiedDir,
+        database_identity: &[u8],
+    ) -> Self {
+        let (record, record_stamp) = SegmentVerificationRecord::read(store_root, database_identity);
         let files = record.map_or_else(HashMap::new, |record| {
             record
                 .strides
@@ -626,27 +619,36 @@ impl SegmentVerificationRecord {
         }
     }
 
-    /// Reads the record in `store_root` written for `database_identity`.
-    ///
-    /// Returns `None` when there is no such record. A record that exists but
-    /// cannot be used is reported in the log and ignored.
-    fn read(store_root: &VerifiedDir, database_identity: &[u8]) -> Option<Self> {
-        let raw = match store_root.read_bounded_regular_file_nofollow(
+    /// Stamp the descriptor that supplied the bytes. A failed read leaves
+    /// the stamp unset so secondary catch-up can retry the same file.
+    fn read(
+        store_root: &VerifiedDir,
+        database_identity: &[u8],
+    ) -> (Option<Self>, Option<FileStamp>) {
+        let file = match store_root.read_bounded_regular_file_nofollow(
             SEGMENT_VERIFICATION_RECORD_FILE_NAME,
             MAX_RECORD_BYTES,
         ) {
-            Ok(raw) => raw,
+            Ok(file) => file,
             Err(SettledSegmentsError::Io(error))
                 if error.kind() == std::io::ErrorKind::NotFound =>
             {
-                return None;
+                return (None, None);
             }
             Err(error) => {
                 log_unusable_record(&error.to_string());
-                return None;
+                return (None, None);
             }
         };
-        let record: Self = match serde_json::from_slice(&raw) {
+        #[cfg(unix)]
+        let stamp = Some(FileStamp::of_metadata(&file.1));
+        #[cfg(not(unix))]
+        let stamp = None;
+        (Self::decode(&file.0, database_identity), stamp)
+    }
+
+    fn decode(raw: &[u8], database_identity: &[u8]) -> Option<Self> {
+        let record: Self = match serde_json::from_slice(raw) {
             Ok(record) => record,
             Err(error) => {
                 log_unusable_record(&error.to_string());

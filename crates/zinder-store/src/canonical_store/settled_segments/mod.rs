@@ -599,9 +599,10 @@ impl VerifiedDir {
         &self,
         name: &str,
         max_bytes: usize,
-    ) -> Result<Vec<u8>, SettledSegmentsError> {
+    ) -> Result<(Vec<u8>, fs::Metadata), SettledSegmentsError> {
         let mut file = self.open_regular_file_nofollow(name)?;
-        let file_len = file.metadata()?.len();
+        let metadata = file.metadata()?;
+        let file_len = metadata.len();
         let max_u64 = u64::try_from(max_bytes).unwrap_or(u64::MAX);
         if file_len > max_u64 {
             return Err(SettledSegmentsError::InvalidFormat(format!(
@@ -621,7 +622,7 @@ impl VerifiedDir {
                 self.display_path.join(name).display()
             )));
         }
-        Ok(buf)
+        Ok((buf, metadata))
     }
 
     pub(super) fn create_named_exclusive_rw(

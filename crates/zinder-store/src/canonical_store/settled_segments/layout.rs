@@ -553,7 +553,7 @@ pub(crate) fn read_segments_manifest(
     store_root: &Path,
 ) -> Result<CanonicalSegmentsManifest, SettledSegmentsError> {
     let root_dir = VerifiedDir::open_existing(store_root, &[])?;
-    let raw = root_dir.read_bounded_regular_file_nofollow(
+    let (raw, _) = root_dir.read_bounded_regular_file_nofollow(
         SEGMENTS_MANIFEST_FILE_NAME,
         MAX_SEGMENTS_MANIFEST_BYTES,
     )?;
