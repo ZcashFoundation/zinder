@@ -62,6 +62,10 @@ pub const MAX_MEMPOOL_SNAPSHOT_PAGE_SIZE: u32 = 1_024;
 /// transaction with its compact and transparent overlays.
 pub const MAX_MEMPOOL_SNAPSHOT_RESPONSE_BYTES: usize = 3_584 * 1_024;
 const CANONICAL_EVENT_PAGE_SIZE: NonZeroU32 = NonZeroU32::MIN.saturating_add(63);
+/// Longest an idle chain-event stream waits before it reads the event log again.
+///
+/// A commit wakes it at once; this re-read is the fallback for a commit the
+/// head subscription missed, for example across a store reopen.
 const EVENT_STREAM_IDLE_POLL_INTERVAL: Duration = Duration::from_millis(250);
 
 /// Version-1 adapter for query and compatibility clients that consume the
@@ -373,7 +377,21 @@ impl IngestControl for CanonicalIngestControlGrpcAdapter {
 
 fn spawn_visible_chain_event_stream(
     canonical: CanonicalControlHandle,
+    after_cursor: Option<Vec<u8>>,
+) -> VisibleChainEventsStream {
+    spawn_visible_chain_event_stream_rereading_after(
+        canonical,
+        after_cursor,
+        EVENT_STREAM_IDLE_POLL_INTERVAL,
+    )
+}
+
+/// Streams retained chain events after `after_cursor`. While idle, the
+/// stream waits for the next commit, or `idle_reread` at most.
+fn spawn_visible_chain_event_stream_rereading_after(
+    canonical: CanonicalControlHandle,
     mut after_cursor: Option<Vec<u8>>,
+    idle_reread: Duration,
 ) -> VisibleChainEventsStream {
     let (event_sender, event_receiver) = mpsc::channel(16);
     let visibility = ChainTipVisibilityStage::EventSent.observe_from_now();
@@ -384,8 +402,17 @@ fn spawn_visible_chain_event_stream(
                 .await
             {
                 Ok(page) if page.events.is_empty() => {
+                    let mut event_head = page.event_head;
+                    let read_through = event_head.current_head_sequence();
                     tokio::select! {
-                        () = tokio::time::sleep(EVENT_STREAM_IDLE_POLL_INTERVAL) => {}
+                        () = tokio::time::sleep(idle_reread) => {}
+                        () = async {
+                            // A subscription whose store handle is gone waits
+                            // for the re-read instead of spinning.
+                            if event_head.wait_for_advance_past(read_through).await.is_none() {
+                                std::future::pending::<()>().await;
+                            }
+                        } => {}
                         () = event_sender.closed() => return,
                     }
                 }
@@ -748,7 +775,7 @@ mod tests {
 
     use super::{
         CanonicalIngestControlGrpcAdapter, canonical_event_message, confirms_epoch,
-        spawn_visible_chain_event_stream,
+        spawn_visible_chain_event_stream, spawn_visible_chain_event_stream_rereading_after,
     };
 
     fn assert_reorg_halt(status: &tonic::Status) {
@@ -970,6 +997,72 @@ mod tests {
 
         drop(events);
         command_task.abort();
+        Ok(())
+    }
+
+    /// An idle chain-event stream sends a new commit's event at once, not on
+    /// its next re-read of the event log.
+    #[tokio::test]
+    async fn an_idle_chain_event_stream_sends_a_commit_without_waiting_for_its_reread()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let chain =
+            zinder_testkit::ChainFixture::new(zinder_core::Network::ZcashRegtest).extend_blocks(4);
+        let activations = zinder_testkit::sample_regtest_upgrade_activations();
+        let mut writer = zinder_testkit::CanonicalWriterFixture::publish(
+            &zinder_testkit::CanonicalBaseline::new(&chain).through(BlockHeight::new(3)),
+            &activations,
+        )?;
+        let published_sequence = writer
+            .canonical_primary()?
+            .event_fence()
+            .chain_event_sequence();
+        let (canonical, mut commands) = canonical_control_channel();
+        let (append, mut appends) = tokio::sync::mpsc::channel::<()>(1);
+        let owner = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    command = commands.recv() => {
+                        let Some(command) = command else {
+                            return Ok::<(), eyre::Report>(());
+                        };
+                        let store = writer.canonical_primary()?;
+                        let _read = crate::writer::control::answer_canonical_control_read(
+                            store,
+                            command,
+                            crate::writer::control::WriterStatusContext::CONFIRMED,
+                        );
+                    }
+                    Some(()) = appends.recv() => {
+                        writer.append_live_block(&chain)?;
+                    }
+                }
+            }
+        });
+        let after_cursor = CanonicalEventCursor::at(published_sequence)?
+            .as_bytes()
+            .to_vec();
+        let mut events = spawn_visible_chain_event_stream_rereading_after(
+            canonical,
+            Some(after_cursor),
+            Duration::from_hours(1),
+        );
+        // Let the stream read its empty page and start waiting.
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), events.next())
+                .await
+                .is_err()
+        );
+
+        append.send(()).await?;
+        let event = tokio::time::timeout(Duration::from_secs(5), events.next())
+            .await
+            .map_err(|_| "the idle stream waited for its re-read")?
+            .ok_or("the stream ended")??;
+        assert_eq!(event.event_sequence, published_sequence + 1);
+
+        drop(events);
+        owner.abort();
+        let _ = owner.await;
         Ok(())
     }
 

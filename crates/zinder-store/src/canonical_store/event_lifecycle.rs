@@ -402,7 +402,72 @@ pub struct CanonicalEventRetentionReport {
     pub lease_protected_anchor: Option<ProjectionBuildAnchor>,
 }
 
+/// Live subscription to the visible chain-event sequence of a primary
+/// canonical store.
+///
+/// The sequence advances after each append or replacement commits, so a
+/// reader of the event history can wait for the next commit instead of
+/// polling for it. The subscription ends when the store handle that issued
+/// it is dropped, for example when the writer reopens the store; the caller
+/// then reads the history again and subscribes on the new handle.
+#[derive(Clone, Debug)]
+pub struct CanonicalEventHeadSubscription {
+    head_sequence: tokio::sync::watch::Receiver<u64>,
+}
+
+/// Two subscriptions are equal when they watch the same store handle.
+impl PartialEq for CanonicalEventHeadSubscription {
+    fn eq(&self, other: &Self) -> bool {
+        self.head_sequence.same_channel(&other.head_sequence)
+    }
+}
+
+impl Eq for CanonicalEventHeadSubscription {}
+
+impl CanonicalEventHeadSubscription {
+    /// Returns the visible chain-event sequence this subscription last saw.
+    #[must_use]
+    pub fn current_head_sequence(&self) -> u64 {
+        *self.head_sequence.borrow()
+    }
+
+    /// Waits until the visible chain-event sequence exceeds `sequence`.
+    ///
+    /// Returns the new sequence, or `None` once the store handle that issued
+    /// the subscription is gone. Cancel-safe.
+    pub async fn wait_for_advance_past(&mut self, sequence: u64) -> Option<u64> {
+        self.head_sequence
+            .wait_for(|head| *head > sequence)
+            .await
+            .ok()
+            .map(|head| *head)
+    }
+}
+
 impl RocksDbCanonicalStore {
+    /// Subscribes to the visible chain-event sequence of this primary handle.
+    ///
+    /// Taken in the same call as an event-history read on this handle, the
+    /// subscription sees every commit after that read.
+    #[must_use]
+    pub fn subscribe_canonical_event_head(&self) -> CanonicalEventHeadSubscription {
+        CanonicalEventHeadSubscription {
+            head_sequence: self.canonical_event_head.subscribe(),
+        }
+    }
+
+    /// Publishes the visible chain-event sequence after a commit advanced it.
+    pub(super) fn announce_canonical_event_head(&self) {
+        let sequence = self.ready_evidence.visible_event_sequence;
+        self.canonical_event_head.send_if_modified(|head| {
+            let advanced = sequence > *head;
+            if advanced {
+                *head = sequence;
+            }
+            advanced
+        });
+    }
+
     /// Reads retained canonical events in exact sequence order.
     ///
     /// A supplied cursor resumes strictly after the persisted sequence it

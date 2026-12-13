@@ -106,8 +106,8 @@ pub use encoded_compact_range::{
     EncodedCompactBlockRange, EncodedCompactBlockRangeRequest,
 };
 pub use event_lifecycle::{
-    CanonicalEventCursor, CanonicalEventHistoryRequest, CanonicalEventKind,
-    CanonicalEventRetentionReport, CanonicalEventRetentionStepBudget,
+    CanonicalEventCursor, CanonicalEventHeadSubscription, CanonicalEventHistoryRequest,
+    CanonicalEventKind, CanonicalEventRetentionReport, CanonicalEventRetentionStepBudget,
     CanonicalEventRetentionStepOutcome, CanonicalEventRetentionStepStop, CanonicalRetainedEvent,
     DEFAULT_CANONICAL_EVENT_RETENTION_MAX_DELETED_EVENTS,
     DEFAULT_CANONICAL_EVENT_RETENTION_MAX_INSPECTED_EVENTS, ProjectionBuildAnchor,
