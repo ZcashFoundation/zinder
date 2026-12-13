@@ -930,10 +930,6 @@ mod tests {
         }
     }
 
-    fn free_loopback_addr() -> io::Result<SocketAddr> {
-        std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?.local_addr()
-    }
-
     /// Polls `managed`, then answers the supervisor's own `/readyz`.
     async fn aggregate_readyz(
         managed: &mut [ManagedChild],
@@ -946,9 +942,8 @@ mod tests {
             compute_startup_stage(managed),
             managed.iter().map(|entry| entry.snapshot.clone()).collect(),
         );
-        let supervisor_addr = free_loopback_addr()?;
-        let supervisor = spawn_supervisor_ops(supervisor_addr, shared).await?;
-        let (status, body) = crate::ops::http_get_localhost(supervisor_addr, "/readyz")
+        let supervisor = spawn_supervisor_ops((Ipv4Addr::LOCALHOST, 0).into(), shared).await?;
+        let (status, body) = crate::ops::http_get_localhost(supervisor.local_addr()?, "/readyz")
             .await
             .map_err(|error| eyre::eyre!(error))?;
         supervisor.shutdown().await?;
@@ -962,9 +957,8 @@ mod tests {
         let readiness = zinder_runtime::Readiness::new(
             zinder_runtime::ReadinessState::serving_pair_stale(2, 42, Some(109)),
         );
-        let query_addr = free_loopback_addr()?;
         let query = zinder_runtime::spawn_ops_endpoint(
-            query_addr,
+            (Ipv4Addr::LOCALHOST, 0).into(),
             zinder_runtime::OpsServer {
                 service_name: "zinder-query",
                 service_version: env!("CARGO_PKG_VERSION"),
@@ -974,7 +968,7 @@ mod tests {
             readiness,
         )
         .await?;
-        let mut managed = vec![polled_child(ServiceRole::Query, query_addr)];
+        let mut managed = vec![polled_child(ServiceRole::Query, query.local_addr()?)];
 
         let (status, body) = aggregate_readyz(&mut managed).await?;
         query.shutdown().await?;
@@ -1211,7 +1205,10 @@ mod tests {
         let sandbox = TempDir::new()?;
         let plan = wallet_serve_plan(sandbox.path())?;
         publish_ready_wallet(planned_wallet_path(&plan)?)?;
-        let mut managed = [polled_child(ServiceRole::Projector, free_loopback_addr()?)];
+        let mut managed = [polled_child(
+            ServiceRole::Projector,
+            (Ipv4Addr::LOCALHOST, 0).into(),
+        )];
         let shared = shared_ops(&managed);
         let gate = startup_gate_after(ServiceRole::Projector, &plan);
 

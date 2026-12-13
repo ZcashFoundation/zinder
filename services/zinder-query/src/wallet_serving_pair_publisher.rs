@@ -3945,11 +3945,8 @@ mod tests {
             Duration::from_millis(5),
             cancel.clone(),
         );
-        let ops_port_reservation = std::net::TcpListener::bind("127.0.0.1:0")?;
-        let ops_address = ops_port_reservation.local_addr()?;
-        drop(ops_port_reservation);
         let ops_handle = zinder_runtime::spawn_ops_endpoint(
-            ops_address,
+            "127.0.0.1:0".parse()?,
             zinder_runtime::OpsServer {
                 service_name: "zinder-query-test",
                 service_version: "0.0.0",
@@ -3959,6 +3956,7 @@ mod tests {
             runtime.clone(),
         )
         .await?;
+        let ops_address = ops_handle.local_addr()?;
         let wallet_listener = TcpListener::bind("127.0.0.1:0").await?;
         let wallet_endpoint = format!("http://{}", wallet_listener.local_addr()?);
         let grpc_adapter = WalletQueryGrpcAdapter::new(query, WalletEndpointMetadata::default());
@@ -6293,11 +6291,8 @@ mod tests {
         let reflection_service =
             zinder_runtime::public_grpc_reflection(zinder_proto::ZINDER_V1_FILE_DESCRIPTOR_SET)?;
         let advertised_capabilities = query.native_endpoint_capabilities().shared_identifiers();
-        let ops_port_reservation = std::net::TcpListener::bind("127.0.0.1:0")?;
-        let ops_address = ops_port_reservation.local_addr()?;
-        drop(ops_port_reservation);
         let ops_handle = zinder_runtime::spawn_ops_endpoint(
-            ops_address,
+            "127.0.0.1:0".parse()?,
             zinder_runtime::OpsServer {
                 service_name: "zinder-query-test",
                 service_version: "0.0.0",
@@ -6307,6 +6302,7 @@ mod tests {
             readiness.clone(),
         )
         .await?;
+        let ops_address = ops_handle.local_addr()?;
         let wallet_listener = TcpListener::bind("127.0.0.1:0").await?;
         let wallet_endpoint = format!("http://{}", wallet_listener.local_addr()?);
         let wallet_cancel = CancellationToken::new();

@@ -1,10 +1,9 @@
 use std::{
-    net::{IpAddr, Ipv4Addr, SocketAddr},
+    net::{Ipv4Addr, SocketAddr},
     sync::Arc,
 };
 
 use eyre::Result;
-use tokio::net::TcpListener;
 use zinder_runtime::{
     OPS_HEALTHCHECK_TIMEOUT, OpsHealthcheckError, OpsServer, Readiness, ReadinessState,
     probe_ops_endpoint, spawn_ops_endpoint,
@@ -24,12 +23,9 @@ async fn probe(addr: SocketAddr, path: &'static str) -> Result<Result<(), OpsHea
 /// the status codes the real endpoint serves.
 #[tokio::test]
 async fn healthcheck_follows_the_real_operational_endpoint() -> Result<()> {
-    let listener = TcpListener::bind((Ipv4Addr::UNSPECIFIED, 0)).await?;
-    let listen_addr = listener.local_addr()?;
-    drop(listener);
     let readiness = Readiness::default();
     let server_handle = spawn_ops_endpoint(
-        listen_addr,
+        (Ipv4Addr::UNSPECIFIED, 0).into(),
         OpsServer {
             service_name: "zinder-test",
             service_version: "0.0.0",
@@ -39,7 +35,8 @@ async fn healthcheck_follows_the_real_operational_endpoint() -> Result<()> {
         readiness.clone(),
     )
     .await?;
-    let unspecified = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), listen_addr.port());
+    let unspecified = server_handle.local_addr()?;
+    assert!(unspecified.ip().is_unspecified());
 
     probe(unspecified, "/healthz").await??;
     let not_ready = probe(unspecified, "/readyz").await?;

@@ -3,7 +3,7 @@
 //! `wallet_rpc_completed` log event.
 
 use std::{
-    net::{Ipv4Addr, SocketAddr, TcpListener as StdTcpListener},
+    net::{Ipv4Addr, SocketAddr},
     sync::Arc,
     time::Duration,
 };
@@ -220,10 +220,9 @@ async fn get_json(
 /// Starts the operational endpoint the runtime would serve beside the
 /// listener, on a free loopback port.
 async fn operational_endpoint(readiness: &Readiness) -> Result<(SocketAddr, OpsEndpointHandle)> {
-    let address = StdTcpListener::bind((Ipv4Addr::LOCALHOST, 0))?.local_addr()?;
     let handle = spawn_ops_endpoint_for(
         RuntimeService::CompatLightwalletd,
-        Some(address),
+        Some((Ipv4Addr::LOCALHOST, 0).into()),
         env!("CARGO_PKG_VERSION"),
         encode_zinder_native_chain_name(NETWORK),
         readiness.clone(),
@@ -231,7 +230,7 @@ async fn operational_endpoint(readiness: &Readiness) -> Result<(SocketAddr, OpsE
     )
     .await?
     .ok_or_eyre("the operational endpoint did not start")?;
-    Ok((address, handle))
+    Ok((handle.local_addr()?, handle))
 }
 
 #[tokio::test]

@@ -579,10 +579,9 @@ struct SupervisedCipherscan {
 async fn spawn_cipherscan_ops(
     readiness: Readiness,
 ) -> eyre::Result<(SocketAddr, OpsEndpointHandle)> {
-    let ops_addr = reserve_loopback_addr().await?;
     let ops_handle = spawn_ops_endpoint_for(
         RuntimeService::CompatCipherscan,
-        Some(ops_addr),
+        Some("127.0.0.1:0".parse()?),
         env!("CARGO_PKG_VERSION"),
         encode_zinder_native_chain_name(Network::ZcashRegtest),
         readiness,
@@ -590,7 +589,7 @@ async fn spawn_cipherscan_ops(
     )
     .await?
     .ok_or_else(|| eyre!("expected ops endpoint handle for Cipherscan conformance test"))?;
-    Ok((ops_addr, ops_handle))
+    Ok((ops_handle.local_addr()?, ops_handle))
 }
 
 async fn verify_cipherscan_startup_gate_fails_closed(
