@@ -127,6 +127,13 @@ for pattern in 'path: dist/image-evidence/' 'pattern: signed-manifest-*' 'name: 
     --release-workflow "$temporary_directory/incomplete-image-evidence.yml"
 done
 
+for line in '      - test-tiers' '      - test' '        run: scripts/test-nextest-selectors.sh' \
+  '        run: python3 -B scripts/test-read-conformance-selection.py'; do
+  grep -Fxv "$line" "$ci_pr_workflow" > "$temporary_directory/incomplete-reader-ci.yml"
+  expect_rejected_because "missing reader gate $line" "retain both reader test lanes" \
+    --ci-pr-workflow "$temporary_directory/incomplete-reader-ci.yml"
+done
+
 sed 's/ --ignore-default-filter --run-ignored=all / --run-ignored=all /' \
   "$ci_pr_workflow" > "$temporary_directory/filtered-ci-pr.yml"
 expect_rejected_because \

@@ -71,6 +71,22 @@ reuses the workspace test binaries. With `NEXTEST_ARCHIVE_FILE` set to a
 `cargo nextest archive` of this tree, it lists the archived tests instead and
 needs neither Cargo nor rustc.
 
+The same script checks the
+[read conformance suite](../architecture/storage-backend.md#read-interfaces)
+with `scripts/check-read-conformance-selection.py`. It lists each engine's
+lane with the selection arguments of the `ci-pr` step that runs it: the
+in-memory and `RocksDB` cases with the `test` shards, and the PostgreSQL cases,
+ignored ones included, with the PostgreSQL 18 driver step. It fails when an
+engine lacks a shared case another engine runs, when the canonical, chain
+event, or `ChainIndex` family is empty, when a lane omits or wrongly selects a
+case, or when the PostgreSQL step does not test PostgreSQL 18. The wallet
+and stateless serving families require a wallet projection and run on
+`RocksDB`. Driver-specific tests, such as the PostgreSQL mempool checks,
+live under their engine's directory. The inventory requires every such
+test module to register cases in its engine's lane. The script then confirms that the check fails on the same listings
+without one PostgreSQL case, or without the `zinder-query` tests in the
+PostgreSQL selection. Listing needs no database.
+
 The `dependency hygiene` CI job also runs script tests for release, deployment,
 storage-benchmark, and entrypoint policy. When you change one of those areas,
 run the matching `scripts/test-*.sh` locally.
@@ -84,6 +100,7 @@ Run these in addition to the default gate when your change touches the area.
 | `zinder-core`, `zinder-proto`, `zinder-client`, their manifests, or generated protocol files | `scripts/verify-sdk-packages.sh` |
 | A crate's dependencies or a new workspace package | `python3 -B scripts/test-dependency-boundary.py` |
 | A file a crate includes, or `scripts/check-crate-file-boundary.py` | `python3 -B scripts/check-crate-file-boundary.py`, and `python3 -B scripts/test-crate-file-boundary.py` |
+| A read conformance engine or family, a `ci-pr` test step, or `scripts/check-read-conformance-selection.py` | `python3 -B scripts/test-read-conformance-selection.py`, and `scripts/test-nextest-selectors.sh` |
 | The PostgreSQL benchmark path or its driver dependencies | The [PostgreSQL gate](#postgresql-gate) |
 | Storage commit paths, parsers, or the canonical live commit, replacement, or event lifecycle | The [heavy probes](#heavy-probes) |
 | Node-facing code | The [live tests](#live-tests) on Regtest |
@@ -361,7 +378,7 @@ The `ci-pr` jobs run in parallel where their inputs allow:
 | `lint` | `cargo check`, the crate file boundary check, the hermetic `zinder-proto` build, `cargo clippy`, and `cargo doc` |
 | `test build` | Builds the workspace tests once, uploads them as a `cargo nextest archive` with the wallet reader fixture, and checks the canonical storage defaults of the built runtimes |
 | `test (shard N/4)` | The `ci` profile from the archive, split into four `hash` partitions |
-| `test tiers` | From the same archive: the nextest selector check, the paired wallet reader measurement, the ext4 protected-history tests, and the `ci-postgres`, `ci-parity`, and `ci-perf` profiles |
+| `test tiers` | From the same archive: the nextest selector and read conformance lane checks, the paired wallet reader measurement, the ext4 protected-history tests, and the `ci-postgres`, `ci-parity`, and `ci-perf` profiles |
 | Pasta and LtHash16 parity | Assembly and portable backends, including the assembly-enabled Pasta guard, on x86-64 and AArch64 |
 | `public SDK packages` | The registry packages and an extracted consumer build |
 

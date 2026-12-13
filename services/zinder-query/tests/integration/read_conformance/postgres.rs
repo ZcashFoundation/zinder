@@ -44,12 +44,11 @@ use zinder_testkit::{
 use zinder_store::{SpentOutputResolver, next_spent_output_run_range};
 
 use super::{
-    ReaderHarness, canonical_reader_conformance, chain_event_conformance, chain_index_conformance,
-    coverage_conformance,
+    ReaderHarness, ReplacedFence,
     follow_blocks::{
         FollowEndpoint, FollowHarness, WriterAttestation, canonical_only_pair, pin_retention,
     },
-    follow_blocks_conformance, sealed_segment_conformance, spent_output_conformance,
+    follow_blocks_conformance, shared_reader_conformance, spent_output_conformance,
     spent_outputs::SpentOutputHarness,
     store_lineage_conformance,
 };
@@ -75,6 +74,10 @@ pub(crate) struct PostgresReaderHarness {
 
 impl ReaderHarness for PostgresReaderHarness {
     type Canonical = PostgresCanonicalReader;
+
+    // A reader confirms on every read that its pinned tip is still the stored
+    // best chain, so a reorg that replaces that tip invalidates it.
+    const REPLACED_FENCE: ReplacedFence = ReplacedFence::Invalidated;
 
     fn publish(
         baseline: &CanonicalBaseline<'_>,
@@ -541,26 +544,13 @@ mod served_runtime;
 mod stalled_open;
 mod store_damage;
 
-mod chain_event_cases {
-    super::chain_event_conformance!(
-        #[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
-        super::PostgresReaderHarness
-    );
-}
+shared_reader_conformance!(
+    #[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+    PostgresReaderHarness
+);
 
 mod store_lineage_cases {
     super::store_lineage_conformance!(
-        #[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
-        super::PostgresReaderHarness
-    );
-}
-
-mod coverage_cases {
-    super::coverage_conformance!(
-        #[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
-        super::PostgresReaderHarness
-    );
-    super::sealed_segment_conformance!(
         #[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
         super::PostgresReaderHarness
     );
@@ -573,15 +563,8 @@ mod spent_output_cases {
     );
 }
 
-mod canonical_cases {
-    super::canonical_reader_conformance!(
-        #[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
-        super::PostgresReaderHarness
-    );
-}
-
-mod chain_index_cases {
-    super::chain_index_conformance!(
+mod sealed_segment_cases {
+    crate::integration::read_conformance::sealed_segment_conformance!(
         #[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
         super::PostgresReaderHarness
     );

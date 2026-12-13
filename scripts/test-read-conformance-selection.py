@@ -1,0 +1,216 @@
+"""Check that `check-read-conformance-selection.py` rejects each way a shared
+read conformance case can go missing or reach the wrong CI job, and that it
+lists each lane with the arguments of the step that runs it."""
+
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+
+SCRIPT = Path(__file__).resolve().with_name("check-read-conformance-selection.py")
+WORKFLOW = SCRIPT.parent.parent / ".github" / "workflows" / "ci-pr.yml"
+PREFIX = "zinder-query::acceptance integration::read_conformance::"
+UNRELATED = "zinder-query::acceptance integration::light_wallet::serves_a_tip"
+SHARED = {
+    "canonical_cases": ["answers_ranges", "keeps_its_fence"],
+    "chain_event_cases": ["pages_events"],
+    "chain_index_cases": ["serves_a_pin"],
+}
+SCOPED = [
+    "rocksdb::wallet_cases::pages_outputs",
+    "rocksdb::stateless_serving_cases::continues_a_cursor",
+    "postgres::chain_index_mempool::serves_the_writer_mempool",
+    # A test directly in an engine's module checks that engine alone.
+    "rocksdb::admits_a_secondary",
+]
+POSTGRES_STEP = "      - name: Test (PostgreSQL 18 driver)"
+QUERY_PACKAGE = " | package(=zinder-query)"
+
+
+def suite():
+    """Returns the inventory and the two lane selections of a passing suite."""
+    names = [f"{engine}::{family}::{case}" for engine in ("in_memory", "rocksdb", "postgres")
+             for family, cases in SHARED.items() for case in cases] + SCOPED
+    lanes = {"ci": {name for name in names if not name.startswith("postgres::")}}
+    lanes["ci-postgres"] = set(names) - lanes["ci"]
+    return set(names), lanes
+
+
+class SelectionCheck(unittest.TestCase):
+    def setUp(self):
+        self.scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(self.scratch.cleanup)
+
+    def write(self, name, tests):
+        path = Path(self.scratch.name, name)
+        path.write_text("".join(f"{PREFIX}{test}\n" for test in sorted(tests)) + UNRELATED + "\n")
+        return str(path)
+
+    def check(self, inventory, lanes):
+        return subprocess.run(
+            ["python3", "-B", SCRIPT, "check", "--suite-root", self.scratch.name,
+             self.write("inventory", inventory),
+             self.write("ci", lanes["ci"]), self.write("ci-postgres", lanes["ci-postgres"])],
+            capture_output=True, text=True, check=False)
+
+    def assert_faults(self, inventory, lanes, *faults):
+        outcome = self.check(inventory, lanes)
+        self.assertEqual(outcome.returncode, 1, outcome.stderr)
+        self.assertEqual(outcome.stderr.splitlines(), list(faults))
+
+    def test_a_suite_every_engine_runs_in_its_lane_passes(self):
+        outcome = self.check(*suite())
+        self.assertEqual(outcome.returncode, 0, outcome.stderr)
+        self.assertIn("2 canonical_cases", outcome.stdout)
+
+    def test_a_case_removed_from_one_engine_fails(self):
+        inventory, lanes = suite()
+        removed = "postgres::canonical_cases::answers_ranges"
+        inventory.discard(removed)
+        lanes["ci-postgres"].discard(removed)
+        self.assert_faults(inventory, lanes, f"No test for {removed}")
+
+    def test_a_case_its_lane_omits_fails(self):
+        inventory, lanes = suite()
+        for lane, test in (("ci-postgres", "postgres::chain_index_cases::serves_a_pin"),
+                           ("ci", "in_memory::chain_event_cases::pages_events")):
+            with self.subTest(lane=lane):
+                selected = dict(lanes, **{lane: lanes[lane] - {test}})
+                self.assert_faults(inventory, selected, f"{lane} omits {test}")
+
+    def test_a_lane_that_filters_out_the_query_package_fails(self):
+        inventory, lanes = suite()
+        outcome = self.check(inventory, dict(lanes, **{"ci-postgres": set()}))
+        self.assertEqual(outcome.returncode, 1, outcome.stderr)
+        self.assertEqual(len(outcome.stderr.splitlines()), len(lanes["ci-postgres"]))
+        self.assertIn("ci-postgres omits postgres::canonical_cases::keeps_its_fence",
+                      outcome.stderr.splitlines())
+
+    def test_a_case_in_the_other_lane_fails(self):
+        inventory, lanes = suite()
+        misrouted = "rocksdb::canonical_cases::keeps_its_fence"
+        self.assert_faults(
+            inventory, {"ci": lanes["ci"] - {misrouted}, "ci-postgres": lanes["ci-postgres"] | {misrouted}},
+            f"ci omits {misrouted}", f"ci-postgres selects {misrouted}")
+
+    def test_an_empty_required_family_fails(self):
+        inventory, lanes = suite()
+        kept = {name for name in inventory if "::chain_index_cases::" not in name}
+        self.assert_faults(kept, {lane: selected & kept for lane, selected in lanes.items()},
+                           "No engine registers a chain_index_cases case")
+
+    def test_a_new_family_must_run_on_every_engine_or_be_scoped(self):
+        inventory, lanes = suite()
+        added = "rocksdb::damage_cases::refuses_a_gap"
+        self.assert_faults(inventory | {added}, dict(lanes, ci=lanes["ci"] | {added}),
+                           "No test for in_memory::damage_cases::refuses_a_gap",
+                           "No test for postgres::damage_cases::refuses_a_gap")
+
+    def test_driver_tests_have_to_be_registered_and_selected(self):
+        postgres = Path(self.scratch.name, "postgres")
+        postgres.mkdir()
+        (postgres / "query_counts.rs").write_text('#[tokio::test(flavor = "multi_thread")]\n')
+        (postgres / "fixture.rs").write_text("struct Fixture;\n")
+        inventory, lanes = suite()
+        self.assert_faults(inventory, lanes, "No engine registers a query_counts case")
+        case = "postgres::query_counts::batches_ids"
+        inventory.add(case)
+        self.assert_faults(inventory, lanes, f"ci-postgres omits {case}")
+        lanes["ci-postgres"].add(case)
+        outcome = self.check(inventory, lanes)
+        self.assertEqual(outcome.returncode, 0, outcome.stderr)
+
+    def test_scoped_families_stay_on_their_engines(self):
+        inventory, lanes = suite()
+        leaked = "in_memory::wallet_cases::pages_outputs"
+        self.assert_faults(inventory | {leaked}, dict(lanes, ci=lanes["ci"] | {leaked}),
+                           "in_memory registers wallet_cases, which runs only on rocksdb")
+        dropped = "rocksdb::wallet_cases::pages_outputs"
+        self.assert_faults(inventory - {dropped}, dict(lanes, ci=lanes["ci"] - {dropped}),
+                           "No engine registers a wallet_cases case")
+
+    def test_a_test_outside_any_engine_fails(self):
+        inventory, lanes = suite()
+        stray = "sqlite::canonical_cases::answers_ranges"
+        self.assert_faults(inventory | {stray}, lanes, f"{stray} belongs to no engine with a lane")
+
+    def test_unreadable_lists_fail(self):
+        inventory, lanes = suite()
+        outcome = self.check(set(), lanes)
+        self.assertEqual(outcome.returncode, 2, outcome.stderr)
+        repeated = Path(self.write("repeated", inventory))
+        repeated.write_text(repeated.read_text() * 2)
+        outcome = subprocess.run(
+            ["python3", "-B", SCRIPT, "check", repeated, self.write("ci", lanes["ci"]),
+             self.write("ci-postgres", lanes["ci-postgres"])],
+            capture_output=True, text=True, check=False)
+        self.assertEqual(outcome.returncode, 2, outcome.stderr)
+
+
+class LaneArguments(unittest.TestCase):
+    def setUp(self):
+        self.scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(self.scratch.cleanup)
+
+    def lane_args(self, lane, workflow=WORKFLOW):
+        return subprocess.run(["python3", "-B", SCRIPT, "lane-args", workflow, lane],
+                              capture_output=True, text=True, check=False)
+
+    def edited(self, old, new):
+        text = WORKFLOW.read_text()
+        self.assertEqual(text.count(old), 1, old)
+        path = Path(self.scratch.name, "ci-pr.yml")
+        path.write_text(text.replace(old, new))
+        return path
+
+    def postgres_step(self):
+        """Returns the PostgreSQL 18 driver step of the workflow."""
+        text = WORKFLOW.read_text()
+        start = text.index(POSTGRES_STEP)
+        return text[start:text.index("\n      - name:", start + 1)]
+
+    def test_the_shards_select_the_ci_profile(self):
+        outcome = self.lane_args("ci")
+        self.assertEqual(outcome.returncode, 0, outcome.stderr)
+        self.assertEqual(outcome.stdout.split("\0")[:-1], ["--profile=ci"])
+
+    def test_the_postgres_lane_runs_ignored_tests_of_the_query_package(self):
+        outcome = self.lane_args("ci-postgres")
+        self.assertEqual(outcome.returncode, 0, outcome.stderr)
+        words = outcome.stdout.split("\0")[:-1]
+        self.assertEqual(words[:3], ["--profile=ci-postgres", "--run-ignored=all", "-E"])
+        self.assertIn(QUERY_PACKAGE.strip(" |"), words[3])
+
+    def test_the_listing_follows_the_run_step(self):
+        step = self.postgres_step()
+        path = self.edited(step, step.replace(QUERY_PACKAGE, ""))
+        outcome = self.lane_args("ci-postgres", path)
+        self.assertEqual(outcome.returncode, 0, outcome.stderr)
+        self.assertNotIn("zinder-query", outcome.stdout)
+
+    def test_a_lane_it_cannot_list_fails(self):
+        step = self.postgres_step()
+        for edit, change in (
+            ("renamed", (POSTGRES_STEP, POSTGRES_STEP + " (renamed)")),
+            ("repeated", (step, step + step)),
+            ("skipped", ("        env:", "        if: false\n        env:")),
+            ("optional", ("        env:", "        continue-on-error: true\n        env:")),
+            ("no database", ("ZINDER_TEST_POSTGRES_DATABASE_URL:", "ZINDER_TEST_POSTGRES_UNUSED_URL:")),
+            ("PostgreSQL 17", ("@127.0.0.1:5432/zinder_bench\n", "@127.0.0.1:5433/zinder_bench\n")),
+            ("pooler", ("@127.0.0.1:5432/zinder_bench\n", "@127.0.0.1:6432/zinder_bench\n")),
+            ("variable", ("-E 'package(=zinder-bench)", "-E \"${FILTER}\" -E 'package(=zinder-bench)")),
+            ("run-only option", ("--run-ignored=all -E 'package(=zinder-bench)",
+                                 "--run-ignored=all --no-fail-fast -E 'package(=zinder-bench)")),
+        ):
+            with self.subTest(edit=edit):
+                old, new = change
+                if edit in {"renamed", "repeated"}:
+                    path = self.edited(old, new)
+                else:
+                    path = self.edited(step, step.replace(old, new))
+                outcome = self.lane_args("ci-postgres", path)
+                self.assertEqual(outcome.returncode, 2, outcome.stdout)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -472,6 +472,9 @@ jobs:
       - name: Test crate file boundary policy
         run: python3 -B scripts/test-crate-file-boundary.py
 
+      - name: Test read conformance selection policy
+        run: python3 -B scripts/test-read-conformance-selection.py
+
       - name: Lint runbook shell blocks
         run: |
           scripts/test-runbook-lint.sh

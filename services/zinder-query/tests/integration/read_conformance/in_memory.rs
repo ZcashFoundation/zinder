@@ -43,11 +43,11 @@ use zinder_store::{
 use zinder_testkit::{CanonicalBaseline, ChainFixture, sample_regtest_upgrade_activations};
 
 use super::{
-    ReaderHarness, canonical_reader_conformance, chain_event_conformance, chain_index_conformance,
-    coverage_conformance,
+    ReaderHarness, ReplacedFence,
     follow_blocks::{
         FollowEndpoint, IDLE, canonical_only_pair, next_batch, pin_retention, stream_failure,
     },
+    shared_reader_conformance,
 };
 
 /// Bytes the engine counts for each stored compact block, plus one per
@@ -112,6 +112,10 @@ struct RecordedEvent {
 
 impl ReaderHarness for InMemoryReaderHarness {
     type Canonical = InMemoryCanonicalReader;
+
+    // Each reader holds the snapshot it opened on, which a later fence never
+    // changes.
+    const REPLACED_FENCE: ReplacedFence = ReplacedFence::Kept;
 
     fn publish(
         baseline: &CanonicalBaseline<'_>,
@@ -1112,18 +1116,4 @@ async fn a_displaced_block_without_an_archive_requires_a_fresh_snapshot() -> eyr
     endpoint.shut_down().await
 }
 
-mod canonical_cases {
-    super::canonical_reader_conformance!(super::InMemoryReaderHarness);
-}
-
-mod chain_event_cases {
-    super::chain_event_conformance!(super::InMemoryReaderHarness);
-}
-
-mod coverage_cases {
-    super::coverage_conformance!(super::InMemoryReaderHarness);
-}
-
-mod chain_index_cases {
-    super::chain_index_conformance!(super::InMemoryReaderHarness);
-}
+shared_reader_conformance!(InMemoryReaderHarness);
