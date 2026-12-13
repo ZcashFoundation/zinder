@@ -143,6 +143,7 @@ impl RocksDbWalletSecondary {
                 ready_evidence,
                 block_hash_cache,
                 verified_undo_suffix_generation: None,
+                transition_sync_pending: false,
                 last_transition_footprint: None,
             },
             primary_path,

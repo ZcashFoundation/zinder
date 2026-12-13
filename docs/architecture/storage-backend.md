@@ -551,7 +551,15 @@ evidence.
 **Following.** The projector applies each canonical chain event as one atomic
 write batch that also advances the wallet's source position. A transition that
 would hold more than `projector.follow.max_transition_logical_bytes` is refused
-before it writes anything, and the wallet stays unchanged.
+before it writes anything, and the wallet stays unchanged. The batch is written
+without waiting for its write-ahead log to reach the disk, so wallet readers
+can see it at once; the projector syncs the log right after it records the
+transition, and every transition syncs an earlier one still pending before it
+plans, so at most one published transition is unsynced. A crash of the process
+keeps that transition. A crash of the host before the sync can lose it: the
+wallet then reopens at its last synced READY control, an earlier consistent
+state, and following replays the lost events from the canonical store, whose
+writes are synced, as for any wallet that trails the writer.
 
 **Reorgs.** `reorg_undo` rows cover exactly the unsettled blocks. Each row's
 starting digest equals the previous row's resulting digest. The projector

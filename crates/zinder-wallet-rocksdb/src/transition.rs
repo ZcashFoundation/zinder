@@ -3,7 +3,8 @@
 //! This module deliberately uses only exact `RocksDB` point reads while it
 //! plans a transition. All six row families, the full projection accumulator,
 //! the source cursor/digest, and READY control are then published in one
-//! synchronous write batch. A malformed event or replay therefore leaves the
+//! write batch, whose log sync waits until the caller or the next transition
+//! asks for it. A malformed event or replay therefore leaves the
 //! admitted wallet unchanged without falling back to a historical scan.
 
 use std::{
@@ -163,7 +164,7 @@ pub struct WalletTransitionFootprint {
     pub batch_bytes: u64,
     /// Point reads the plan made against the store.
     pub durable_point_reads: u64,
-    /// Time the synchronous batch write took.
+    /// Time the batch write took, without its log sync.
     pub write_duration: Duration,
     /// Time from the start of the transition until its write batch was
     /// built: admission, rollback, replay, and settlement planning, including
@@ -247,7 +248,7 @@ impl RocksDbWalletStore {
     /// Plans one canonical event and abandons it if cancellation arrives before its write.
     ///
     /// The cancellation callback runs only after all source, replay, row, and
-    /// accumulator checks have completed, immediately before the synchronous
+    /// accumulator checks have completed, immediately before the batch
     /// batch write. Returning `true` guarantees that no wallet bytes changed.
     #[allow(
         clippy::too_many_arguments,
@@ -268,6 +269,7 @@ impl RocksDbWalletStore {
         I: IntoIterator<Item = Result<ValidatedCanonicalBlockReplay, CanonicalStoreError>>,
         Cancel: FnOnce() -> bool,
     {
+        self.sync_published_transitions()?;
         let planning_started = Instant::now();
         self.require_current_ready_control()?;
         let max_logical_bytes = validate_transition_logical_byte_limit(max_logical_bytes)?;
@@ -355,7 +357,7 @@ impl RocksDbWalletStore {
     /// canonical rows.
     ///
     /// All rollback rows, replay rows, source cursor/digest, full projection
-    /// accumulator, and READY control are published in one synchronous batch.
+    /// accumulator, and READY control are published in one atomic batch.
     /// The replay range is independently capped at the canonical 4,096-block
     /// incremental limit and this method never scans wallet or canonical
     /// history beyond its explicit point reads and supplied replay iterator.
@@ -393,7 +395,7 @@ impl RocksDbWalletStore {
     /// Plans a direct reconciliation and abandons it before the atomic write on cancellation.
     ///
     /// The callback runs after every retained-event, undo, replay, digest, and
-    /// control-encoding check, immediately before the synchronous write.
+    /// control-encoding check, immediately before the batch write.
     #[allow(
         clippy::too_many_arguments,
         clippy::too_many_lines,
@@ -415,6 +417,7 @@ impl RocksDbWalletStore {
         I: IntoIterator<Item = Result<ValidatedCanonicalBlockReplay, CanonicalStoreError>>,
         Cancel: FnOnce() -> bool,
     {
+        self.sync_published_transitions()?;
         let planning_started = Instant::now();
         self.require_current_ready_control()?;
         let max_logical_bytes = validate_transition_logical_byte_limit(max_logical_bytes)?;
@@ -533,8 +536,11 @@ impl RocksDbWalletStore {
         if cancelled_before_write() {
             return Err(RocksDbWalletError::ProjectionTransitionCancelled);
         }
-        let mut write_options = WriteOptions::default();
-        write_options.set_sync(true);
+        // The batch is written without waiting for the write-ahead log to
+        // reach the disk, so readers can see it as soon as it is written. The
+        // caller syncs it with `sync_published_transitions`, and the next
+        // transition syncs it before planning if the caller did not.
+        let write_options = WriteOptions::default();
         // A failed or unconfirmed write leaves no verified suffix, so the next
         // transition reads the whole suffix again.
         self.verified_undo_suffix_generation = None;
@@ -547,6 +553,7 @@ impl RocksDbWalletStore {
                 RocksDbWalletError::rocksdb("atomic wallet projection transition", source)
             })?;
         let write_duration = write_started.elapsed();
+        self.transition_sync_pending = true;
         crash_point("wallet_projection.transition.after_atomic_write");
 
         self.control = next_control;
@@ -574,6 +581,34 @@ impl RocksDbWalletStore {
             admission_duration,
             readback_duration,
         });
+        Ok(())
+    }
+
+    /// Waits until the transitions this handle published are on the disk.
+    ///
+    /// A published transition is written to the write-ahead log without
+    /// waiting for the disk, so a crash of the process keeps it, but a crash
+    /// of the host before this sync can lose it. The store then reopens at
+    /// the last synced READY control, an earlier consistent state, and
+    /// following replays the lost transitions from the canonical store's
+    /// retained events, as for any wallet that trails the canonical writer.
+    /// Without a pending transition this does nothing. Every transition calls
+    /// it before it plans, so at most one published transition is ever
+    /// unsynced.
+    pub fn sync_published_transitions(&mut self) -> Result<(), RocksDbWalletError> {
+        if !self.transition_sync_pending {
+            return Ok(());
+        }
+        if let Err(source) = self.bounded_open.db.flush_wal(true) {
+            // What reached the disk is unknown, so the next transition reads
+            // the whole undo suffix again.
+            self.verified_undo_suffix_generation = None;
+            return Err(RocksDbWalletError::rocksdb(
+                "sync wallet transition log",
+                source,
+            ));
+        }
+        self.transition_sync_pending = false;
         Ok(())
     }
 
@@ -4898,6 +4933,7 @@ mod tests {
             control,
             block_hash_cache,
             verified_undo_suffix_generation: None,
+            transition_sync_pending: false,
             last_transition_footprint: None,
         })
     }
@@ -5178,6 +5214,101 @@ mod tests {
         assert_eq!(wallet.ready_evidence(), cold.store.ready_evidence());
         let (_, steady_state) = observed.last().ok_or("no append was observed")?;
         Ok(*steady_state)
+    }
+
+    fn wallet_log_syncs(wallet: &RocksDbWalletStore) -> u64 {
+        wallet
+            .bounded_open
+            .statistics
+            .get_ticker_count(Ticker::WalFileSynced)
+    }
+
+    #[test]
+    fn a_published_transition_syncs_its_log_when_asked_or_before_the_next_one()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let fixture = FollowedCoinbaseOnlyChain::follow()?;
+        let mut wallet = fixture.wallet;
+        wallet.sync_published_transitions()?;
+        let _chain = fixture.chain.append_through(FOLLOWED_TIP + 3)?;
+        let mut secondary = fixture.secondary;
+        secondary.try_catch_up()?;
+
+        let before = wallet_log_syncs(&wallet);
+        apply_next_coinbase_only_event(&mut wallet, &secondary)?;
+        assert!(wallet.transition_sync_pending);
+        assert_eq!(
+            wallet_log_syncs(&wallet),
+            before,
+            "the batch write does not wait for the log"
+        );
+        wallet.sync_published_transitions()?;
+        assert!(!wallet.transition_sync_pending);
+        assert_eq!(wallet_log_syncs(&wallet), before + 1);
+        wallet.sync_published_transitions()?;
+        assert_eq!(
+            wallet_log_syncs(&wallet),
+            before + 1,
+            "nothing pending syncs nothing"
+        );
+
+        // A transition the caller never syncs is synced by the next one
+        // before it plans, so at most one is ever pending.
+        apply_next_coinbase_only_event(&mut wallet, &secondary)?;
+        apply_next_coinbase_only_event(&mut wallet, &secondary)?;
+        assert_eq!(wallet_log_syncs(&wallet), before + 2);
+        assert!(wallet.transition_sync_pending);
+        assert_eq!(
+            wallet.ready_evidence().source_position.tip.height,
+            BlockHeight::new(FOLLOWED_TIP + 3)
+        );
+        Ok(())
+    }
+
+    /// A wallet that lost its unsynced transition follows back to the same state.
+    ///
+    /// A host crash can lose the one unsynced transition. The wallet then
+    /// holds its last synced state, modelled here by a checkpoint taken before
+    /// that transition.
+    #[test]
+    fn a_wallet_that_lost_its_unsynced_transition_follows_to_the_same_state()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let fixture = FollowedCoinbaseOnlyChain::follow()?;
+        let mut wallet = fixture.wallet;
+        wallet.sync_published_transitions()?;
+        let root = fixture.temporary.path();
+        rust_rocksdb::checkpoint::Checkpoint::new(&wallet.bounded_open.db)?
+            .create_checkpoint(root.join("wallet-synced"))?;
+        let _chain = fixture.chain.append_through(FOLLOWED_TIP + 2)?;
+        let mut secondary = fixture.secondary;
+        secondary.try_catch_up()?;
+        apply_next_coinbase_only_event(&mut wallet, &secondary)?;
+        assert!(wallet.transition_sync_pending);
+        drop(wallet);
+
+        std::fs::rename(root.join("wallet"), root.join("wallet-applied"))?;
+        std::fs::rename(root.join("wallet-synced"), root.join("wallet"))?;
+        let mut reopened = open_coinbase_only_wallet(root)?;
+        assert_eq!(
+            reopened.ready_evidence().source_position.tip.height,
+            BlockHeight::new(FOLLOWED_TIP),
+            "the reopened wallet holds only its synced transitions"
+        );
+        while reopened.ready_evidence().source_position.tip.height
+            < BlockHeight::new(FOLLOWED_TIP + 2)
+        {
+            apply_next_coinbase_only_event(&mut reopened, &secondary)?;
+        }
+
+        let cold = build_wallet_from_canonical(
+            &secondary,
+            root.join("wallet-cold"),
+            RocksDbWalletBuildOptions {
+                supported_reorg_depth: COINBASE_ONLY_DEPTH,
+                ..RocksDbWalletBuildOptions::for_local_tests()
+            },
+        )?;
+        assert_eq!(reopened.ready_evidence(), cold.store.ready_evidence());
+        Ok(())
     }
 
     #[test]
