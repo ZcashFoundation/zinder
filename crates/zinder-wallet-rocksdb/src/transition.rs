@@ -2777,12 +2777,12 @@ mod tests {
         CanonicalBlockFacts, CanonicalBlockFactsDigest, CanonicalBlockFactsDigestVersion,
         CanonicalBlockFactsSequenceDigest, CanonicalBlockFactsSequenceDigestVersion,
         CanonicalBlockReplayFormatVersion, CanonicalTransactionFacts, ChainTipMetadata,
-        CommitmentTreeAccumulator, CommitmentTreeCheckpoint, CommitmentTreeFrontiers,
-        CompactBlockArtifact, CompactChainMetadata, ConsensusBranchId, LockTime, Network,
-        NetworkUpgradeActivation, NetworkUpgradeActivations, PrivacyShape, SerializedBytesDigest,
-        TransactionComponentCounts, TransactionId, TransactionIntrinsicValueBalances,
-        TransactionPublicFacts, TransactionVersion, TransparentInputFact, TransparentInputKind,
-        TransparentLock, TransparentLockHash, TransparentOutPoint, TransparentOutputFact,
+        CommitmentTreeAccumulator, CommitmentTreeCheckpoint, CommitmentTreeFrontiers, CompactBlock,
+        CompactChainMetadata, ConsensusBranchId, LockTime, Network, NetworkUpgradeActivation,
+        NetworkUpgradeActivations, PrivacyShape, SerializedBytesDigest, TransactionComponentCounts,
+        TransactionId, TransactionIntrinsicValueBalances, TransactionPublicFacts,
+        TransactionVersion, TransparentInputFact, TransparentInputKind, TransparentLock,
+        TransparentLockHash, TransparentOutPoint, TransparentOutputFact,
         TransparentUtxoSetCommitment, UnixTimestampMillis, UnsupportedSection,
         encode_canonical_block_replay,
     };
@@ -3786,7 +3786,7 @@ mod tests {
             ),
             transactions,
         };
-        let compact_block = CompactBlockArtifact::empty(
+        let compact_block = CompactBlock::empty(
             BlockId::new(block_height, block_hash),
             BlockHash::from_bytes(parent_hash),
             height,

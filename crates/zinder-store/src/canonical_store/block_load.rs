@@ -14,7 +14,7 @@ use zinder_core::{
     CanonicalBlockFactsDigestVersion, CanonicalBlockFactsSequenceDigest,
     CanonicalBlockFactsSequenceDigestBuilder, CanonicalBlockFactsSequenceDigestVersion,
     CanonicalBlockReplayEnvelope, CanonicalBlockReplayFormatVersion, ChainTipMetadata,
-    CommitmentTreeCheckpoint, CommitmentTreeFrontiers, CompactBlockArtifact, Network,
+    CommitmentTreeCheckpoint, CommitmentTreeFrontiers, CompactBlock, Network,
     NetworkUpgradeActivations, SerializedBytesDigest, TransactionBlobArtifact, TransactionLocation,
 };
 use zinder_rocksdb_bulk_load::{
@@ -123,7 +123,7 @@ pub struct CanonicalBuildBlock {
     /// Stable version-1 recovery representation of `facts`.
     pub replay_envelope: CanonicalBlockReplayEnvelope,
     /// Wallet protocol bytes derived while the source block is already parsed.
-    pub compact_block: CompactBlockArtifact,
+    pub compact_block: CompactBlock,
     /// Commitment-tree positions after applying this block.
     pub tip_metadata: ChainTipMetadata,
     /// Typed commitment-tree state when required by the build's checkpoint coverage,

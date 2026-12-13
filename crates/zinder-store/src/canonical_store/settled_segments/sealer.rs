@@ -15,8 +15,8 @@ use parking_lot::Mutex;
 
 use zinder_core::{
     BlockHeight, BlockId, CanonicalBlockFacts, CanonicalBlockFactsSequenceDigestBuilder,
-    CanonicalBlockFactsSequenceDigestVersion, CanonicalBlockReplayFormatVersion,
-    CompactBlockArtifact, Network, encode_canonical_block_replay, wire::encode_internal_block_hash,
+    CanonicalBlockFactsSequenceDigestVersion, CanonicalBlockReplayFormatVersion, CompactBlock,
+    Network, encode_canonical_block_replay, wire::encode_internal_block_hash,
 };
 
 use crate::{
@@ -236,7 +236,7 @@ impl SettledSegmentSealerConfig {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct SettledSegmentBlockInput {
     /// Structured compact block artifact written into `ZSHRNG02`/`ZSTSUP01`.
-    pub(crate) compact_block: CompactBlockArtifact,
+    pub(crate) compact_block: CompactBlock,
     /// Canonical uncompressed native byte budget tracked in `ZSHRNG02` row index.
     pub(crate) native_bytes: usize,
     /// Full canonical block facts advancing `CanonicalSequenceCheckpoint` and Tag 2 metadata.
@@ -1391,7 +1391,7 @@ fn init_sequence_accumulator(
 }
 
 fn validate_compact_facts_alignment(
-    compact: &CompactBlockArtifact,
+    compact: &CompactBlock,
     facts: &CanonicalBlockFacts,
 ) -> Result<(), SettledSegmentsError> {
     let compact_txs = compact.transactions();

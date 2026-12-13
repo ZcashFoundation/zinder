@@ -3695,7 +3695,7 @@ fn range_parity_adapter() -> Result<TestLightWalletAdapter, Box<dyn std::error::
             };
             chain = chain.with_transaction_rows(rows);
         }
-        chain = chain.with_compact_block_artifact(zinder_core::CompactBlockArtifact::new(
+        chain = chain.with_compact_block_artifact(zinder_core::CompactBlock::new(
             BlockId::new(block.height, block.hash),
             parent_hash,
             block.block_time_seconds,
@@ -3830,7 +3830,7 @@ fn with_one_transaction_at(
     };
     Ok(chain
         .with_transaction_rows(rows)
-        .with_compact_block_artifact(zinder_core::CompactBlockArtifact::new(
+        .with_compact_block_artifact(zinder_core::CompactBlock::new(
             BlockId::new(block.height, block.hash),
             parent_hash,
             block.block_time_seconds,

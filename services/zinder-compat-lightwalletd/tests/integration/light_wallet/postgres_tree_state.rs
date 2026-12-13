@@ -2,10 +2,9 @@ use prost::Message as _;
 use tokio_postgres::NoTls;
 use zinder_core::{
     CanonicalBlockFacts, CanonicalBlockFactsDigestVersion, CanonicalBlockReplayFormatVersion,
-    CommitmentTreeAccumulator, CommitmentTreeCheckpoint, CommitmentTreeFrontiers,
-    CompactBlockArtifact, CompactChainMetadata, CompactShieldedAction, CompactTransaction,
-    CompactTransactionData, SerializedBytesDigest, UnixTimestampMillis,
-    encode_canonical_block_replay,
+    CommitmentTreeAccumulator, CommitmentTreeCheckpoint, CommitmentTreeFrontiers, CompactBlock,
+    CompactChainMetadata, CompactShieldedAction, CompactTransaction, CompactTransactionData,
+    SerializedBytesDigest, UnixTimestampMillis, encode_canonical_block_replay,
     wire::{decode_rpc_block_hash_hex, encode_rpc_block_hash_bytes},
 };
 use zinder_postgres::{
@@ -510,7 +509,7 @@ fn sparse_blocks(
             None
         };
         blocks.push(CanonicalBuildBlock {
-            compact_block: CompactBlockArtifact::new(
+            compact_block: CompactBlock::new(
                 id,
                 previous_hash,
                 fixture.block_time_seconds,

@@ -29,8 +29,8 @@ use thiserror::Error;
 use zinder_core::{
     BlockBlobArtifact, BlockFinalNoteCommitmentRoots, BlockHash, BlockHeaderArtifact, BlockHeight,
     BlockHeightRange, CanonicalBlockFacts, CanonicalHistoryBounds, ChainEpoch, ChainEpochId,
-    CompactBlockArtifact, DisplacedBlock, DisplacedBlockArchiveCoverage, FinalNoteCommitmentRoot,
-    Network, NetworkUpgradeActivations, StandardFee, SubtreeRootArtifact, SubtreeRootRange,
+    CompactBlock, DisplacedBlock, DisplacedBlockArchiveCoverage, FinalNoteCommitmentRoot, Network,
+    NetworkUpgradeActivations, StandardFee, SubtreeRootArtifact, SubtreeRootRange,
     TransactionBlobArtifact, TransactionId, TransactionLocation, TransparentLockHash,
     TransparentOutPoint, TransparentOutpointSpendStatus,
 };
@@ -198,14 +198,14 @@ pub trait CanonicalReader: Send + Sync + 'static {
     async fn compact_block_by_hash(
         &self,
         block_hash: BlockHash,
-    ) -> Result<Option<CompactBlockArtifact>, StorageReadError>;
+    ) -> Result<Option<CompactBlock>, StorageReadError>;
 
     /// Reads the compact block at `height`, or `None` above the visible tip
     /// or below retained history.
     async fn compact_block_at(
         &self,
         height: BlockHeight,
-    ) -> Result<Option<CompactBlockArtifact>, StorageReadError>;
+    ) -> Result<Option<CompactBlock>, StorageReadError>;
 
     /// Reads one wire-encoded unary compact block at `height` directly from canonical
     /// `ZSHRNG02` + `ZSTSUP01` or `live_tail_block` when supported.
@@ -236,7 +236,7 @@ pub trait CanonicalReader: Send + Sync + 'static {
     async fn compact_blocks_in_range(
         &self,
         range: BlockHeightRange,
-    ) -> Result<Vec<CompactBlockArtifact>, StorageReadError>;
+    ) -> Result<Vec<CompactBlock>, StorageReadError>;
 
     /// Reads compact blocks from the end of `range` that `order` visits
     /// first, until the next block would take their stored bytes past
@@ -252,7 +252,7 @@ pub trait CanonicalReader: Send + Sync + 'static {
         range: BlockHeightRange,
         order: HeightOrder,
         max_bytes: usize,
-    ) -> Result<Vec<CompactBlockArtifact>, StorageReadError>;
+    ) -> Result<Vec<CompactBlock>, StorageReadError>;
 
     /// Reads encoded compact-block wire payloads or pre-batched frames directly from canonical
     /// `ZSHRNG02` settled segments and `live_tail_block` up to `request.max_bytes`, keeping at

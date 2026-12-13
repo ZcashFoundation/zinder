@@ -1,9 +1,8 @@
 use std::{error::Error, num::NonZeroU32, sync::Arc};
 
 use zinder_core::{
-    BlockHeight, BlockId, CommitmentTreeFrontiers, CompactBlockArtifact, CompactChainMetadata,
-    Network, SUBTREE_LEAF_COUNT, ShieldedProtocol, SubtreeRootHash, SubtreeRootIndex,
-    SubtreeRootRange,
+    BlockHeight, BlockId, CommitmentTreeFrontiers, CompactBlock, CompactChainMetadata, Network,
+    SUBTREE_LEAF_COUNT, ShieldedProtocol, SubtreeRootHash, SubtreeRootIndex, SubtreeRootRange,
 };
 use zinder_store::CanonicalBuildSubtreeRoot;
 use zinder_testkit::{
@@ -79,7 +78,7 @@ fn writer_with_sapling_root(
     let chain = ChainFixture::new(Network::ZcashRegtest).extend_blocks(3);
     let mut rooted_chain = chain.clone();
     for block in chain.blocks() {
-        rooted_chain = rooted_chain.with_compact_block_artifact(CompactBlockArtifact::empty(
+        rooted_chain = rooted_chain.with_compact_block_artifact(CompactBlock::empty(
             BlockId::new(block.height, block.hash),
             if block.height == completing_height {
                 chain.network().genesis_hash()

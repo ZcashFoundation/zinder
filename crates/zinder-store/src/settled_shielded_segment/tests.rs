@@ -18,7 +18,7 @@ use prost::{
 use sha2::{Digest, Sha256};
 use tempfile::{NamedTempFile, TempDir};
 use zinder_core::{
-    BlockHash, BlockHeight, BlockHeightRange, BlockId, CompactBlockArtifact, CompactChainMetadata,
+    BlockHash, BlockHeight, BlockHeightRange, BlockId, CompactBlock, CompactChainMetadata,
     CompactSaplingOutput, CompactSaplingSpend, CompactShieldedAction, CompactTransaction,
     CompactTransactionData, CompactTransparentInput, CompactTransparentOutput, Network,
     TransactionId,
@@ -124,7 +124,7 @@ fn all_pools_fixture_tx() -> CompactTransaction {
     )
 }
 
-fn rich_fixture_block_2() -> Result<CompactBlockArtifact, zinder_core::CompactBlockArtifactError> {
+fn rich_fixture_block_2() -> Result<CompactBlock, zinder_core::CompactBlockError> {
     let transparent_coinbase = make_tx(
         0,
         10,
@@ -174,7 +174,7 @@ fn rich_fixture_block_2() -> Result<CompactBlockArtifact, zinder_core::CompactBl
             ..CompactTransactionData::default()
         },
     );
-    CompactBlockArtifact::new(
+    CompactBlock::new(
         BlockId::new(BlockHeight::new(2), block_hash(2)),
         block_hash(1),
         1_700_000_002,
@@ -194,9 +194,8 @@ fn rich_fixture_block_2() -> Result<CompactBlockArtifact, zinder_core::CompactBl
     )
 }
 
-fn trailing_fixture_blocks()
--> Result<Vec<CompactBlockArtifact>, zinder_core::CompactBlockArtifactError> {
-    let orchard_block_3 = CompactBlockArtifact::new(
+fn trailing_fixture_blocks() -> Result<Vec<CompactBlock>, zinder_core::CompactBlockError> {
+    let orchard_block_3 = CompactBlock::new(
         BlockId::new(BlockHeight::new(3), block_hash(3)),
         block_hash(2),
         1_700_000_003,
@@ -216,7 +215,7 @@ fn trailing_fixture_blocks()
         },
     )?;
 
-    let sapling_block_4 = CompactBlockArtifact::new(
+    let sapling_block_4 = CompactBlock::new(
         BlockId::new(BlockHeight::new(4), block_hash(4)),
         block_hash(3),
         1_700_000_004,
@@ -237,7 +236,7 @@ fn trailing_fixture_blocks()
         },
     )?;
 
-    let mixed_block_5 = CompactBlockArtifact::new(
+    let mixed_block_5 = CompactBlock::new(
         BlockId::new(BlockHeight::new(5), block_hash(5)),
         block_hash(4),
         u32::MAX,
@@ -259,7 +258,7 @@ fn trailing_fixture_blocks()
         },
     )?;
 
-    let empty_block_6 = CompactBlockArtifact::empty(
+    let empty_block_6 = CompactBlock::empty(
         BlockId::new(BlockHeight::new(6), block_hash(6)),
         block_hash(5),
         1_700_000_006,
@@ -278,9 +277,8 @@ fn trailing_fixture_blocks()
     ])
 }
 
-fn mixed_fixture_blocks()
--> Result<Vec<CompactBlockArtifact>, zinder_core::CompactBlockArtifactError> {
-    let empty_block_1 = CompactBlockArtifact::empty(
+fn mixed_fixture_blocks() -> Result<Vec<CompactBlock>, zinder_core::CompactBlockError> {
+    let empty_block_1 = CompactBlock::empty(
         BlockId::new(BlockHeight::new(1), block_hash(1)),
         block_hash(0),
         0,
@@ -322,7 +320,7 @@ fn reference_encode_actions(
 }
 
 fn reference_encode_block(
-    block: &CompactBlockArtifact,
+    block: &CompactBlock,
     selection: ShieldedProjectionSelection,
 ) -> TestOutcome<EncodedBlock> {
     let mut vtx = Vec::new();
@@ -402,7 +400,7 @@ fn reference_encode_block(
 fn write_segment(
     dir: &Path,
     name: &str,
-    blocks: &[CompactBlockArtifact],
+    blocks: &[CompactBlock],
 ) -> TestOutcome<(std::path::PathBuf, ShieldedSegmentIdentity)> {
     let target = dir.join(name);
     let staged = NamedTempFile::new_in(dir)?;
@@ -560,7 +558,7 @@ fn single_orchard_block(
     height_val: u32,
     seed: u8,
     action_count: usize,
-) -> TestOutcome<CompactBlockArtifact> {
+) -> TestOutcome<CompactBlock> {
     let tx = make_tx(
         0,
         seed,
@@ -569,7 +567,7 @@ fn single_orchard_block(
             ..CompactTransactionData::default()
         },
     );
-    Ok(CompactBlockArtifact::new(
+    Ok(CompactBlock::new(
         BlockId::new(BlockHeight::new(height_val), block_hash(height_val)),
         block_hash(height_val - 1),
         1_700_000_001,
@@ -646,7 +644,7 @@ fn writer_rejects_broken_parent_and_incomplete_finish() -> TestOutcome {
     )?;
     writer.push(&blocks[0], 128)?;
 
-    let bad_parent = CompactBlockArtifact::empty(
+    let bad_parent = CompactBlock::empty(
         BlockId::new(BlockHeight::new(2), block_hash(2)),
         block_hash(99),
         10,
@@ -1409,7 +1407,7 @@ fn post_admission_frame_and_digest_failures_latch_invalid_state() -> TestOutcome
 fn open_forged_pool_presence_segment(
     dir: &Path,
     name: &str,
-    blocks: &[CompactBlockArtifact],
+    blocks: &[CompactBlock],
     row_idx: usize,
     forged_mask: PoolPresenceMask,
 ) -> TestOutcome<SettledShieldedSegmentReader> {
@@ -1712,7 +1710,7 @@ fn passthrough_wire_check_matches_full_projection_and_rejects_corrupt_tags() -> 
 #[test]
 fn writer_push_with_supplement_marks_wide_fees_for_reconstruction_only() -> TestOutcome {
     let dir = TempDir::new()?;
-    let wide_block = CompactBlockArtifact::new(
+    let wide_block = CompactBlock::new(
         BlockId::new(BlockHeight::new(10), block_hash(10)),
         block_hash(9),
         1_700_000_010,
@@ -1784,7 +1782,7 @@ fn writer_push_with_supplement_marks_wide_fees_for_reconstruction_only() -> Test
 fn build_omitted_wide_fee_block(
     seed: u8,
     transparent_outputs: Vec<CompactTransparentOutput>,
-) -> Result<CompactBlockArtifact, Box<dyn std::error::Error + Send + Sync>> {
+) -> Result<CompactBlock, Box<dyn std::error::Error + Send + Sync>> {
     let h = u32::from(seed);
     let metadata = CompactChainMetadata {
         sapling_commitment_tree_size: 0,
@@ -1796,7 +1794,7 @@ fn build_omitted_wide_fee_block(
         transparent_outputs,
         ..CompactTransactionData::default()
     };
-    Ok(CompactBlockArtifact::new(
+    Ok(CompactBlock::new(
         BlockId::new(BlockHeight::new(h), block_hash(h)),
         block_hash(h - 1),
         1_700_000_000 + h,
@@ -1805,7 +1803,7 @@ fn build_omitted_wide_fee_block(
     )?)
 }
 
-fn single_block_span(blk: &CompactBlockArtifact) -> ShieldedSegmentIdentity {
+fn single_block_span(blk: &CompactBlock) -> ShieldedSegmentIdentity {
     ShieldedSegmentIdentity::span(
         TEST_NETWORK,
         TEST_SCHEMA,
@@ -2262,7 +2260,7 @@ fn assert_no_slab_reads(reads: &[ByteRange], index_offset: u64) {
     }
 }
 
-fn build_skip_slab_fixture() -> TestOutcome<Vec<CompactBlockArtifact>> {
+fn build_skip_slab_fixture() -> TestOutcome<Vec<CompactBlock>> {
     let empty_meta = CompactChainMetadata {
         sapling_commitment_tree_size: 10,
         orchard_commitment_tree_size: 20,
@@ -2270,14 +2268,14 @@ fn build_skip_slab_fixture() -> TestOutcome<Vec<CompactBlockArtifact>> {
     };
     let mut blocks = Vec::new();
     for h in 1..=3_u32 {
-        blocks.push(CompactBlockArtifact::empty(
+        blocks.push(CompactBlock::empty(
             BlockId::new(BlockHeight::new(h), block_hash(h)),
             block_hash(h - 1),
             1_700_000_000 + h,
             empty_meta,
         ));
     }
-    let sapling_block = CompactBlockArtifact::new(
+    let sapling_block = CompactBlock::new(
         BlockId::new(BlockHeight::new(4), block_hash(4)),
         block_hash(3),
         1_700_000_004,
@@ -2583,7 +2581,7 @@ fn sans_io_byte_range_roundtrip_without_file_io() -> TestOutcome {
     Ok(())
 }
 
-fn build_slab_and_large_row_corpus() -> TestOutcome<Vec<CompactBlockArtifact>> {
+fn build_slab_and_large_row_corpus() -> TestOutcome<Vec<CompactBlock>> {
     let meta = CompactChainMetadata {
         sapling_commitment_tree_size: 100,
         orchard_commitment_tree_size: 200,
@@ -2602,7 +2600,7 @@ fn build_slab_and_large_row_corpus() -> TestOutcome<Vec<CompactBlockArtifact>> {
                 ..CompactTransactionData::default()
             },
         );
-        blocks.push(CompactBlockArtifact::new(
+        blocks.push(CompactBlock::new(
             BlockId::new(BlockHeight::new(raw_height), block_hash(raw_height)),
             block_hash(raw_height - 1),
             1_700_000_000 + raw_height,
@@ -2711,7 +2709,7 @@ fn slab_target_512kib_and_large_row_isolation_and_repacking() -> TestOutcome {
 
 fn verify_streamed_batcher_order(
     reader: &SettledShieldedSegmentReader,
-    blocks: &[CompactBlockArtifact],
+    blocks: &[CompactBlock],
     full_range: BlockHeightRange,
     large_frame_len: usize,
     order: HeightOrder,
@@ -2841,7 +2839,7 @@ fn compact_4096_block_heap_metadata_budget() -> TestOutcome {
         let block = if raw_height % 4 == 0 {
             single_orchard_block(raw_height, u8::try_from(raw_height % 251)?, 1)?
         } else {
-            CompactBlockArtifact::empty(
+            CompactBlock::empty(
                 BlockId::new(BlockHeight::new(raw_height), block_hash(raw_height)),
                 block_hash(raw_height - 1),
                 1_700_000_000 + raw_height,
@@ -2961,10 +2959,10 @@ fn store_projection_wrappers_preserve_store_error_type_via_question_mark()
     Ok(())
 }
 
-fn empty_chain_blocks(count: u32) -> Vec<CompactBlockArtifact> {
+fn empty_chain_blocks(count: u32) -> Vec<CompactBlock> {
     (1..=count)
         .map(|height| {
-            CompactBlockArtifact::empty(
+            CompactBlock::empty(
                 BlockId::new(BlockHeight::new(height), block_hash(height)),
                 block_hash(height - 1),
                 1_700_000_000 + height,

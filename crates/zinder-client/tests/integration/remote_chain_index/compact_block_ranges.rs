@@ -672,7 +672,7 @@ fn recorded(requests: &mut mpsc::UnboundedReceiver<RecordedRange>) -> Vec<Record
     std::iter::from_fn(|| requests.try_recv().ok()).collect()
 }
 
-fn heights(blocks: &[zinder_core::CompactBlockArtifact]) -> Vec<u32> {
+fn heights(blocks: &[zinder_core::CompactBlock]) -> Vec<u32> {
     blocks.iter().map(|block| block.height().value()).collect()
 }
 

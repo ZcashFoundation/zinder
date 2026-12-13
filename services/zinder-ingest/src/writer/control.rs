@@ -1910,7 +1910,7 @@ pub(crate) mod test_support {
     use zinder_core::{
         BlockHash, BlockHeaderArtifact, BlockHeight, BlockId, CanonicalBlockFacts,
         CanonicalBlockFactsDigestVersion, CanonicalBlockReplayFormatVersion,
-        CanonicalTransactionFacts, ChainTipMetadata, CompactBlockArtifact, CompactChainMetadata,
+        CanonicalTransactionFacts, ChainTipMetadata, CompactBlock, CompactChainMetadata,
         CompactTransactionData, LockTime, MempoolEntry, MempoolEvictionReason, MempoolObservation,
         Network, PrivacyShape, RawTransactionBytes, SerializedBytesDigest,
         TransactionComponentCounts, TransactionId, TransactionIntrinsicValueBalances,
@@ -3698,7 +3698,7 @@ pub(crate) mod test_support {
             CanonicalBlockFactsDigestVersion::CURRENT,
         )?;
         Ok(CanonicalBuildBlock {
-            compact_block: CompactBlockArtifact::empty(
+            compact_block: CompactBlock::empty(
                 BlockId::new(height, facts.block_header.block_hash),
                 facts.block_header.parent_hash,
                 1,

@@ -8,7 +8,7 @@ use std::{
 
 use sha2::{Digest, Sha256};
 use tempfile::NamedTempFile;
-use zinder_core::{BlockHash, BlockId, CompactBlockArtifact, wire::encode_internal_block_hash};
+use zinder_core::{BlockHash, BlockId, CompactBlock, wire::encode_internal_block_hash};
 
 use crate::canonical_store::settled_segments::file_container::{
     FinalizedSegmentBody, SegmentContainerIdentity as _, StagedSegmentTarget, finish_owned_segment,
@@ -89,7 +89,7 @@ impl SettledShieldedSegmentWriter {
     /// fees exceeding `u32`, payload size overflows, or staged I/O failure.
     pub fn push(
         &mut self,
-        block: &CompactBlockArtifact,
+        block: &CompactBlock,
         native_bytes: usize,
     ) -> Result<(), SettledShieldedSegmentError> {
         self.push_inner(block, native_bytes, false)
@@ -108,7 +108,7 @@ impl SettledShieldedSegmentWriter {
     /// payload size overflows, or staged I/O failure.
     pub fn push_with_supplement(
         &mut self,
-        block: &CompactBlockArtifact,
+        block: &CompactBlock,
         native_bytes: usize,
     ) -> Result<(), SettledShieldedSegmentError> {
         self.push_inner(block, native_bytes, true)
@@ -116,7 +116,7 @@ impl SettledShieldedSegmentWriter {
 
     fn push_inner(
         &mut self,
-        block: &CompactBlockArtifact,
+        block: &CompactBlock,
         native_bytes: usize,
         allow_wide_fee_in_supplement: bool,
     ) -> Result<(), SettledShieldedSegmentError> {

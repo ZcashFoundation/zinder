@@ -16,21 +16,20 @@ use tokio_stream::{StreamExt as _, wrappers::TcpListenerStream};
 use tonic::transport::{Channel, Server};
 use zinder_compat_lightwalletd::LightwalletdGrpcAdapter;
 use zinder_core::{
-    BlockHeight, BlockHeightRange, BlockId, BlockSelector, ChainEpoch, ChainEpochId,
-    CompactBlockArtifact, CompactChainMetadata, CompactSaplingOutput, CompactSaplingSpend,
-    CompactShieldedAction, CompactTransaction, CompactTransactionData, Network,
-    NetworkUpgradeActivations, RawTransactionBytes, StandardFee, SubtreeRootRange,
-    TransactionBroadcastOutcome, TransactionId, TransparentAddressBalance, TransparentLockHash,
-    TransparentOutPoint,
+    BlockHeight, BlockHeightRange, BlockId, BlockSelector, ChainEpoch, ChainEpochId, CompactBlock,
+    CompactChainMetadata, CompactSaplingOutput, CompactSaplingSpend, CompactShieldedAction,
+    CompactTransaction, CompactTransactionData, Network, NetworkUpgradeActivations,
+    RawTransactionBytes, StandardFee, SubtreeRootRange, TransactionBroadcastOutcome, TransactionId,
+    TransparentAddressBalance, TransparentLockHash, TransparentOutPoint,
 };
 use zinder_proto::compat::lightwalletd::{
     self, PoolType, compact_tx_streamer_client::CompactTxStreamerClient,
 };
 use zinder_query::{
-    BlockHeaderAtEpoch, BlockIdAtEpoch, ChainEvents, CompactBlock, CompactBlockRange, FullBlock,
-    FullBlockStream, NativeWalletEndpointCapabilities, QueryError, RocksDbCanonicalReader,
-    RocksDbWalletReader, ServedTipSnapshot, SettledTipBlock, SubtreeRoots, TransactionStatus,
-    TransparentAddressTxIds, TransparentAddressTxIdsInRangeRequest,
+    BlockHeaderAtEpoch, BlockIdAtEpoch, ChainEvents, CompactBlockAtEpoch, CompactBlockRange,
+    FullBlock, FullBlockStream, NativeWalletEndpointCapabilities, QueryError,
+    RocksDbCanonicalReader, RocksDbWalletReader, ServedTipSnapshot, SettledTipBlock, SubtreeRoots,
+    TransactionStatus, TransparentAddressTxIds, TransparentAddressTxIdsInRangeRequest,
     TransparentAddressUnspentOutputs, TransparentAddressUnspentOutputsRequest,
     TransparentOutpointSpendStatuses, TreeState, UpstreamNodeCapabilities, VisibleTipBlock,
     WalletQueryApi, WalletServingPairSlot, WalletServingQuery, WalletServingReadPair,
@@ -139,7 +138,7 @@ impl WalletQueryApi for CanonicalFallbackQuery {
         &self,
         height: BlockHeight,
         at_epoch_id: Option<ChainEpochId>,
-    ) -> Result<CompactBlock, QueryError> {
+    ) -> Result<CompactBlockAtEpoch, QueryError> {
         self.canonical_blocks_read.fetch_add(1, Ordering::SeqCst);
         self.inner.compact_block_at(height, at_epoch_id).await
     }
@@ -401,7 +400,7 @@ fn build_perf_chain() -> eyre::Result<ChainFixture> {
         } else {
             blk.parent_hash
         };
-        chain = chain.with_compact_block_artifact(CompactBlockArtifact::new(
+        chain = chain.with_compact_block_artifact(CompactBlock::new(
             BlockId::new(blk.height, blk.hash),
             parent_hash,
             blk.block_time_seconds,

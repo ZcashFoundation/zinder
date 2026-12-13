@@ -367,7 +367,7 @@ fn postgres_tree_state_blocks(
     use zinder_core::{
         BlockId, CanonicalBlockFacts, CanonicalBlockFactsDigestVersion,
         CanonicalBlockReplayFormatVersion, CommitmentTreeAccumulator, CommitmentTreeCheckpoint,
-        CommitmentTreeFrontiers, CompactBlockArtifact, SerializedBytesDigest,
+        CommitmentTreeFrontiers, CompactBlock, SerializedBytesDigest,
         encode_canonical_block_replay,
     };
     let activations = sample_regtest_upgrade_activations();
@@ -395,7 +395,7 @@ fn postgres_tree_state_blocks(
         )?;
         trees.append_block_commitments(block.height, &[], &[], &[])?;
         blocks.push(zinder_store::CanonicalBuildBlock {
-            compact_block: CompactBlockArtifact::empty(
+            compact_block: CompactBlock::empty(
                 block_id,
                 facts.block_header.parent_hash,
                 block.block_time_seconds,

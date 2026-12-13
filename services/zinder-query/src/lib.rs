@@ -16,8 +16,8 @@ use thiserror::Error;
 use tokio::sync::mpsc;
 use zinder_core::{
     BlockBlobArtifact, BlockHeader, BlockHeight, BlockHeightRange, BlockId, BlockSelector,
-    ChainEpoch, ChainEpochId, ChainEpochPin, CompactBlockArtifact, CompactBlockNullifiers,
-    CompactPool, MAX_SUBTREE_ROOTS_PER_REQUEST, NetworkUpgradeActivations, RawTransactionBytes,
+    ChainEpoch, ChainEpochId, ChainEpochPin, CompactBlock, CompactBlockNullifiers, CompactPool,
+    MAX_SUBTREE_ROOTS_PER_REQUEST, NetworkUpgradeActivations, RawTransactionBytes,
     ShieldedProtocol, StandardFee, SubtreeRootArtifact, SubtreeRootIndex, SubtreeRootRange,
     TransactionBroadcastOutcome, TransactionId, TransparentAddressBalance,
     TransparentAddressTxIndexArtifact, TransparentLockHash, TransparentOutPoint,
@@ -275,7 +275,7 @@ pub trait WalletQueryApi: Send + Sync + 'static {
         &self,
         height: BlockHeight,
         at_epoch_id: Option<ChainEpochId>,
-    ) -> Result<CompactBlock, QueryError>;
+    ) -> Result<CompactBlockAtEpoch, QueryError>;
 
     /// Reads one pre-encoded lightwalletd compact-block wire payload at `height`
     /// directly from canonical `ZSHRNG02` + `ZSTSUP01` or `live_tail_block`, or
@@ -959,11 +959,11 @@ pub struct BlockHeaderAtEpoch {
 
 /// Single compact block response bound to one chain epoch.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct CompactBlock {
+pub struct CompactBlockAtEpoch {
     /// Chain epoch used to answer the query.
     pub chain_epoch: ChainEpoch,
     /// Compact block artifact at the requested height.
-    pub compact_block: CompactBlockArtifact,
+    pub compact_block: CompactBlock,
 }
 
 /// Pre-encoded single compact block wire payload bound to one chain epoch.
@@ -984,7 +984,7 @@ pub struct CompactBlockRange {
     /// or the part of it a byte-bounded read kept.
     pub block_range: BlockHeightRange,
     /// Compact block artifacts in ascending height order.
-    pub compact_blocks: Vec<CompactBlockArtifact>,
+    pub compact_blocks: Vec<CompactBlock>,
 }
 
 /// Full serialized block response bound to one chain epoch.
@@ -1019,7 +1019,7 @@ pub struct FullBlockStream {
 /// failure arrives as a terminal `Err` after the blocks already delivered,
 /// and dropping the receiver stops the backing producer.
 #[derive(Debug)]
-pub struct CompactBlockStream<Block = CompactBlockArtifact> {
+pub struct CompactBlockStream<Block = CompactBlock> {
     /// Chain epoch every delivered block is read under.
     pub chain_epoch: ChainEpoch,
     /// Compact blocks in the requested order, then optionally one terminal error.

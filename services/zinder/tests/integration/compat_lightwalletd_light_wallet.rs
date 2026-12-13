@@ -14,9 +14,9 @@ use tokio_util::sync::CancellationToken;
 use tonic::{Code, Request, transport::Channel};
 use tonic_types::StatusExt as _;
 use zinder_core::{
-    BlockHash, BlockHeight, BlockId, CommitmentTreeFrontiers, CompactBlockArtifact,
-    CompactChainMetadata, Network, NetworkUpgradeActivation, NetworkUpgradeActivations,
-    SUBTREE_LEAF_COUNT, ShieldedProtocol,
+    BlockHash, BlockHeight, BlockId, CommitmentTreeFrontiers, CompactBlock, CompactChainMetadata,
+    Network, NetworkUpgradeActivation, NetworkUpgradeActivations, SUBTREE_LEAF_COUNT,
+    ShieldedProtocol,
     wire::{encode_branch_id_hex, encode_rpc_block_hash_hex},
 };
 use zinder_proto::compat::lightwalletd::{
@@ -144,7 +144,7 @@ fn floor_with_completed_subtree_writer(
         .extend_blocks(2)
         .with_raw_blob_retention(retention);
     for block in chain.blocks().to_vec() {
-        chain = chain.with_compact_block_artifact(CompactBlockArtifact::empty(
+        chain = chain.with_compact_block_artifact(CompactBlock::empty(
             BlockId::new(block.height, block.hash),
             canonical_parent_hash(&block),
             block.block_time_seconds,

@@ -7,7 +7,7 @@ use async_trait::async_trait;
 use futures_core::Stream;
 use zinder_core::{
     BlockBlobArtifact, BlockHash, BlockHeader, BlockHeight, BlockHeightRange, BlockId,
-    BlockSelector, ChainEpoch, ChainEpochPin, ChainValuePoolsAtTip, CompactBlockArtifact,
+    BlockSelector, ChainEpoch, ChainEpochPin, ChainValuePoolsAtTip, CompactBlock,
     CompactBlockNullifiers, CompactPool, MempoolEntry, MempoolEvictionReason,
     NetworkUpgradeActivations, RawTransactionBytes, StandardFee, SubtreeRootArtifact,
     SubtreeRootRange, TransactionBroadcastOutcome, TransactionId, TransparentAddressBalance,
@@ -493,7 +493,7 @@ where
     pub async fn compact_block_at(
         &self,
         height: BlockHeight,
-    ) -> Result<CompactBlockArtifact, IndexerError> {
+    ) -> Result<CompactBlock, IndexerError> {
         self.index()
             .compact_block_at(height, Some(self.chain_epoch.pin()))
             .await
@@ -529,7 +529,7 @@ where
     pub async fn compact_blocks_in_range(
         &self,
         block_range: BlockHeightRange,
-    ) -> Result<IndexStream<CompactBlockArtifact>, IndexerError> {
+    ) -> Result<IndexStream<CompactBlock>, IndexerError> {
         let blocks = self
             .index()
             .compact_blocks_in_range(block_range, Some(self.chain_epoch.pin()))
@@ -623,7 +623,7 @@ where
     pub async fn scan_compact_blocks(
         &self,
         mut query: CompactRangeQuery,
-    ) -> Result<IndexStream<CompactBlockArtifact>, IndexerError> {
+    ) -> Result<IndexStream<CompactBlock>, IndexerError> {
         query.at_epoch = Some(self.chain_epoch.pin());
         let blocks = self.index().scan_compact_blocks(query).await?;
         Ok(self.below_settlement_ceiling(blocks))
@@ -943,7 +943,7 @@ pub trait ChainIndex: Send + Sync + 'static {
         &self,
         height: BlockHeight,
         at_epoch: Option<ChainEpochPin>,
-    ) -> Result<CompactBlockArtifact, IndexerError>;
+    ) -> Result<CompactBlock, IndexerError>;
 
     /// Streams compact block artifacts for an inclusive range.
     ///
@@ -1010,7 +1010,7 @@ pub trait ChainIndex: Send + Sync + 'static {
         &self,
         block_range: BlockHeightRange,
         at_epoch: Option<ChainEpochPin>,
-    ) -> Result<IndexStream<CompactBlockArtifact>, IndexerError>;
+    ) -> Result<IndexStream<CompactBlock>, IndexerError>;
 
     /// Reads one full serialized block.
     ///
@@ -1256,7 +1256,7 @@ pub trait ChainIndex: Send + Sync + 'static {
     async fn scan_compact_blocks(
         &self,
         query: CompactRangeQuery,
-    ) -> Result<IndexStream<CompactBlockArtifact>, IndexerError> {
+    ) -> Result<IndexStream<CompactBlock>, IndexerError> {
         if query.start_height <= query.end_height && query.pools.is_empty() {
             return self
                 .compact_blocks_in_range(
@@ -1744,7 +1744,7 @@ mod tests {
             &self,
             _height: BlockHeight,
             _at_epoch: Option<ChainEpochPin>,
-        ) -> Result<CompactBlockArtifact, IndexerError> {
+        ) -> Result<CompactBlock, IndexerError> {
             Self::unsupported()
         }
 
@@ -1752,7 +1752,7 @@ mod tests {
             &self,
             _block_range: BlockHeightRange,
             _at_epoch: Option<ChainEpochPin>,
-        ) -> Result<IndexStream<CompactBlockArtifact>, IndexerError> {
+        ) -> Result<IndexStream<CompactBlock>, IndexerError> {
             Self::unsupported()
         }
 

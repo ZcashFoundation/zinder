@@ -355,7 +355,7 @@ fn ready_admission_records_its_segment_verification_and_refuses_a_later_rewrite(
 fn first_secondary_read(
     store_path: &Path,
     secondary_path: PathBuf,
-) -> Result<Result<Vec<CompactBlockArtifact>, CanonicalStoreError>, Box<dyn std::error::Error>> {
+) -> Result<Result<Vec<CompactBlock>, CanonicalStoreError>, Box<dyn std::error::Error>> {
     let activations =
         crate::canonical_store::test_network_upgrade_activations(Network::ZcashTestnet)?;
     let secondary = crate::RocksDbCanonicalSecondary::open_ready(
@@ -375,9 +375,7 @@ fn first_secondary_read(
 }
 
 #[cfg(target_os = "linux")]
-fn refused_by_the_payload_digest(
-    outcome: &Result<Vec<CompactBlockArtifact>, CanonicalStoreError>,
-) -> bool {
+fn refused_by_the_payload_digest(outcome: &Result<Vec<CompactBlock>, CanonicalStoreError>) -> bool {
     matches!(
         outcome,
         Err(CanonicalStoreError::ArtifactCorrupt { reason, .. })

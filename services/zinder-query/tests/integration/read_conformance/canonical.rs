@@ -5,9 +5,9 @@ use std::num::NonZeroU32;
 use eyre::{ensure, eyre};
 use zinder_core::{
     BlockHash, BlockHeight, BlockHeightRange, BlockId, CommitmentTreeCheckpoint,
-    CommitmentTreeFrontier, CommitmentTreeFrontiers, CompactBlockArtifact, CompactChainMetadata,
-    Network, SUBTREE_LEAF_COUNT, ShieldedProtocol, SubtreeRootHash, SubtreeRootIndex,
-    SubtreeRootRange, TransactionId,
+    CommitmentTreeFrontier, CommitmentTreeFrontiers, CompactBlock, CompactChainMetadata, Network,
+    SUBTREE_LEAF_COUNT, ShieldedProtocol, SubtreeRootHash, SubtreeRootIndex, SubtreeRootRange,
+    TransactionId,
 };
 use zinder_query::{ArtifactKey, CanonicalReader, IndexedTransaction, StorageReadError};
 use zinder_store::{
@@ -413,7 +413,7 @@ pub(crate) async fn subtree_roots_answer_the_completed_range<H: ReaderHarness>()
     let chain = ChainFixture::new(Network::ZcashRegtest).extend_blocks(completing_height.value());
     let completing_block = fixture_block(&chain, completing_height.value())?;
     let chain = chain
-        .with_compact_block_artifact(CompactBlockArtifact::empty(
+        .with_compact_block_artifact(CompactBlock::empty(
             BlockId::new(completing_block.height, completing_block.hash),
             completing_block.parent_hash,
             completing_block.block_time_seconds,
@@ -522,7 +522,7 @@ fn chain_completing_subtrees(
     };
     for height in completing_height.value()..=completing_height.value().saturating_add(2) {
         let block = fixture_block(&chain, height)?;
-        chain = chain.with_compact_block_artifact(CompactBlockArtifact::empty(
+        chain = chain.with_compact_block_artifact(CompactBlock::empty(
             BlockId::new(block.height, block.hash),
             block.parent_hash,
             block.block_time_seconds,
@@ -1135,11 +1135,11 @@ fn chain_tip(chain: &ChainFixture) -> eyre::Result<u32> {
         .ok_or_else(|| eyre!("the fixture has no blocks"))
 }
 
-fn block_id_of(block: &CompactBlockArtifact) -> BlockId {
+fn block_id_of(block: &CompactBlock) -> BlockId {
     BlockId::new(block.height(), block.block_hash())
 }
 
-fn heights(blocks: &[CompactBlockArtifact]) -> Vec<u32> {
+fn heights(blocks: &[CompactBlock]) -> Vec<u32> {
     blocks.iter().map(|block| block.height().value()).collect()
 }
 

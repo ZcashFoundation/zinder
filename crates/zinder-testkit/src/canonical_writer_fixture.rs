@@ -23,9 +23,8 @@ use eyre::{Context as _, ensure, eyre};
 use tempfile::TempDir;
 use zinder_core::{
     BlockHeight, BlockHeightRange, BlockId, CanonicalBlockReplayEnvelope, ChainTipMetadata,
-    CommitmentTreeAccumulator, CommitmentTreeCheckpoint, CommitmentTreeFrontiers,
-    CompactBlockArtifact, NetworkUpgradeActivations, UnixTimestampMillis,
-    decode_canonical_block_replay,
+    CommitmentTreeAccumulator, CommitmentTreeCheckpoint, CommitmentTreeFrontiers, CompactBlock,
+    NetworkUpgradeActivations, UnixTimestampMillis, decode_canonical_block_replay,
 };
 use zinder_store::{
     CanonicalBaselinePublication, CanonicalBuildBlock, CanonicalBuildSubtreeRoot,
@@ -706,7 +705,7 @@ struct FixtureChainArtifacts {
     chain: ChainFixture,
     transaction_rows: Vec<FixtureTransactionRows>,
     replay_envelopes: Vec<CanonicalBlockReplayEnvelope>,
-    compact_blocks: Vec<CompactBlockArtifact>,
+    compact_blocks: Vec<CompactBlock>,
 }
 
 impl FixtureChainArtifacts {
@@ -736,7 +735,7 @@ impl FixtureChainArtifacts {
             .ok_or_else(|| eyre!("chain fixture has no block at height {}", height.value()))
     }
 
-    fn compact_block(&self, height: BlockHeight) -> eyre::Result<&CompactBlockArtifact> {
+    fn compact_block(&self, height: BlockHeight) -> eyre::Result<&CompactBlock> {
         let index = self.block_index(height)?;
         self.compact_blocks
             .get(index)
@@ -872,7 +871,7 @@ impl<'activations> FixtureCommitmentTrees<'activations> {
         &mut self,
         chain: &ChainFixture,
         height: BlockHeight,
-        compact_block: &CompactBlockArtifact,
+        compact_block: &CompactBlock,
     ) -> eyre::Result<ChainTipMetadata> {
         let declared = declared_tip_metadata(compact_block);
         if let Some(frontiers) = chain.commitment_tree_frontiers_at(height) {
@@ -902,7 +901,7 @@ impl<'activations> FixtureCommitmentTrees<'activations> {
         &mut self,
         chain: &ChainFixture,
         height: BlockHeight,
-        compact_block: &CompactBlockArtifact,
+        compact_block: &CompactBlock,
     ) -> eyre::Result<ChainTipMetadata> {
         ensure!(
             chain.commitment_tree_frontiers_at(height).is_none(),
@@ -962,7 +961,7 @@ impl<'activations> FixtureCommitmentTrees<'activations> {
     }
 }
 
-fn declared_tip_metadata(compact_block: &CompactBlockArtifact) -> ChainTipMetadata {
+fn declared_tip_metadata(compact_block: &CompactBlock) -> ChainTipMetadata {
     let metadata = compact_block.chain_metadata();
     ChainTipMetadata::new(
         metadata.sapling_commitment_tree_size,
@@ -980,7 +979,7 @@ struct CompactNoteCommitments {
 }
 
 impl CompactNoteCommitments {
-    fn of(compact_block: &CompactBlockArtifact) -> Self {
+    fn of(compact_block: &CompactBlock) -> Self {
         let mut commitments = Self::default();
         for transaction in compact_block.transactions() {
             for output in &transaction.data.sapling_outputs {

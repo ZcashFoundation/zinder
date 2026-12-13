@@ -8,7 +8,7 @@
 
 use serde::Serialize;
 use sha2::{Digest, Sha256};
-use zinder_core::{BlockHeight, BlockHeightRange, CompactBlockArtifact};
+use zinder_core::{BlockHeight, BlockHeightRange, CompactBlock};
 
 use crate::BenchError;
 
@@ -70,7 +70,7 @@ impl CompactBlockRangeOutputDigest {
     }
 
     /// Appends one block after checking that it continues the range.
-    pub fn push(&mut self, block: &CompactBlockArtifact) -> Result<(), BenchError> {
+    pub fn push(&mut self, block: &CompactBlock) -> Result<(), BenchError> {
         if block.height() != self.next_height {
             return Err(BenchError::report_format(format!(
                 "compact-block range returned height {} where {} was expected",
@@ -136,7 +136,7 @@ impl CompactBlockRangeOutputDigest {
         self.update(&count.to_be_bytes())
     }
 
-    fn update_block(&mut self, block: &CompactBlockArtifact) -> Result<(), BenchError> {
+    fn update_block(&mut self, block: &CompactBlock) -> Result<(), BenchError> {
         self.update(&block.height().value().to_be_bytes())?;
         self.update(&block.block_hash().as_bytes())?;
         self.update(&block.previous_block_hash().as_bytes())?;
@@ -207,7 +207,7 @@ impl CompactBlockRangeOutputDigest {
 /// `expected_block_count` is the number of rows the read must return, which is
 /// smaller than `range` for a byte-bounded read.
 pub fn compact_block_range_output(
-    blocks: &[CompactBlockArtifact],
+    blocks: &[CompactBlock],
     range: BlockHeightRange,
     expected_block_count: u32,
 ) -> Result<CompactBlockRangeOutputEvidence, BenchError> {
@@ -236,16 +236,15 @@ pub fn compact_block_range_output(
 #[cfg(test)]
 mod tests {
     use zinder_core::{
-        BlockHash, BlockHeight, BlockHeightRange, BlockId, CompactBlockArtifact,
-        CompactChainMetadata, CompactSaplingOutput, CompactSaplingSpend, CompactShieldedAction,
-        CompactTransaction, CompactTransactionData, CompactTransparentInput,
-        CompactTransparentOutput, TransactionId,
+        BlockHash, BlockHeight, BlockHeightRange, BlockId, CompactBlock, CompactChainMetadata,
+        CompactSaplingOutput, CompactSaplingSpend, CompactShieldedAction, CompactTransaction,
+        CompactTransactionData, CompactTransparentInput, CompactTransparentOutput, TransactionId,
     };
 
     use super::{CompactBlockRangeOutputDigest, compact_block_range_output};
 
-    fn empty_block(height: u32, hash_byte: u8, parent_byte: u8, time: u32) -> CompactBlockArtifact {
-        CompactBlockArtifact::empty(
+    fn empty_block(height: u32, hash_byte: u8, parent_byte: u8, time: u32) -> CompactBlock {
+        CompactBlock::empty(
             BlockId::new(
                 BlockHeight::new(height),
                 BlockHash::from_bytes([hash_byte; 32]),
@@ -327,10 +326,8 @@ mod tests {
         Ok(())
     }
 
-    fn structured_block(
-        script_byte: u8,
-    ) -> Result<CompactBlockArtifact, Box<dyn std::error::Error>> {
-        Ok(CompactBlockArtifact::new(
+    fn structured_block(script_byte: u8) -> Result<CompactBlock, Box<dyn std::error::Error>> {
+        Ok(CompactBlock::new(
             BlockId::new(BlockHeight::new(10), BlockHash::from_bytes([1; 32])),
             BlockHash::from_bytes([0; 32]),
             100,

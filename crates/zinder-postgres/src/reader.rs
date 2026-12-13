@@ -13,10 +13,10 @@ use zinder_core::{
     BlockHeaderArtifact, BlockHeight, BlockHeightRange, BlockId, CanonicalBlockFacts,
     CanonicalBlockFactsSequenceDigest, CanonicalBlockFactsSequenceDigestVersion,
     CanonicalHistoryBounds, ChainEpoch, ChainEpochId, CommitmentTreeAccumulator,
-    CommitmentTreeCheckpoint, CompactBlockArtifact, ConsensusBranchId,
-    DisplacedBlockArchiveCoverage, FinalNoteCommitmentRoot, Network, NetworkUpgradeActivations,
-    StandardFee, SubtreeRootArtifact, SubtreeRootHash, SubtreeRootIndex, SubtreeRootRange,
-    TransactionBlobArtifact, TransactionId, TransactionLocation, UnixTimestampMillis,
+    CommitmentTreeCheckpoint, CompactBlock, ConsensusBranchId, DisplacedBlockArchiveCoverage,
+    FinalNoteCommitmentRoot, Network, NetworkUpgradeActivations, StandardFee, SubtreeRootArtifact,
+    SubtreeRootHash, SubtreeRootIndex, SubtreeRootRange, TransactionBlobArtifact, TransactionId,
+    TransactionLocation, UnixTimestampMillis,
 };
 use zinder_proto::compat::lightwalletd::EncodedBlock;
 use zinder_segment_store::{SegmentBlobKey, SegmentBlobStore};
@@ -770,11 +770,11 @@ impl PostgresCanonicalSnapshot {
             .transpose()
     }
 
-    /// Reads one lossless `CompactBlockArtifact` at `height`.
+    /// Reads one lossless `CompactBlock` at `height`.
     pub async fn compact_block_at(
         &self,
         height: BlockHeight,
-    ) -> Result<Option<CompactBlockArtifact>, PostgresStoreError> {
+    ) -> Result<Option<CompactBlock>, PostgresStoreError> {
         self.shared.pool.check_admission()?;
         if !self.height_in_retained_window(height) {
             return Ok(None);
@@ -789,29 +789,29 @@ impl PostgresCanonicalSnapshot {
     pub async fn compact_block_by_hash(
         &self,
         block_hash: BlockHash,
-    ) -> Result<Option<CompactBlockArtifact>, PostgresStoreError> {
+    ) -> Result<Option<CompactBlock>, PostgresStoreError> {
         self.read_compact_point(CompactReadTarget::Hash(block_hash))
             .await?
             .into_lossless(&self.shared, true)
             .await
     }
 
-    /// Reads all lossless `CompactBlockArtifact` rows in `range`.
+    /// Reads all lossless `CompactBlock` rows in `range`.
     pub async fn compact_blocks_in_range(
         &self,
         range: BlockHeightRange,
-    ) -> Result<Vec<CompactBlockArtifact>, PostgresStoreError> {
+    ) -> Result<Vec<CompactBlock>, PostgresStoreError> {
         self.compact_blocks_in_range_up_to(range, HeightOrder::Ascending, usize::MAX)
             .await
     }
 
-    /// Reads lossless `CompactBlockArtifact` rows in `range` in `order` bounded by `max_bytes`.
+    /// Reads lossless `CompactBlock` rows in `range` in `order` bounded by `max_bytes`.
     pub async fn compact_blocks_in_range_up_to(
         &self,
         range: BlockHeightRange,
         order: HeightOrder,
         max_bytes: usize,
-    ) -> Result<Vec<CompactBlockArtifact>, PostgresStoreError> {
+    ) -> Result<Vec<CompactBlock>, PostgresStoreError> {
         self.shared.pool.check_admission()?;
         if range.start > range.end
             || range.start < self.history_bounds.first_available_height()
@@ -2288,7 +2288,7 @@ impl CompactPoint {
         self,
         shared: &PostgresCanonicalShared,
         require_resolved_artifact: bool,
-    ) -> Result<Option<CompactBlockArtifact>, PostgresStoreError> {
+    ) -> Result<Option<CompactBlock>, PostgresStoreError> {
         let (height, block) = match self {
             Self::Absent => return Ok(None),
             Self::Missing(height) => (height, None),
@@ -3461,7 +3461,7 @@ async fn load_headers_map_for_heights(
 async fn assemble_compact_blocks_up_to(
     shared: &Arc<PostgresCanonicalShared>,
     input: CompactBlockAssemblyInput,
-) -> Result<Vec<CompactBlockArtifact>, PostgresStoreError> {
+) -> Result<Vec<CompactBlock>, PostgresStoreError> {
     let mut blocks = Vec::new();
     let settled_end = input.range.end.min(input.settled_read_end);
     if input.range.start <= settled_end {

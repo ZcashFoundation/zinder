@@ -2230,7 +2230,7 @@ fn test_build_block(
     use zinder_core::{
         BlockHeaderArtifact, CanonicalBlockFacts, CanonicalBlockFactsDigestVersion,
         CanonicalBlockReplayFormatVersion, ChainTipMetadata, CommitmentTreeCheckpoint,
-        CommitmentTreeFrontiers, CompactBlockArtifact, CompactChainMetadata, SerializedBytesDigest,
+        CommitmentTreeFrontiers, CompactBlock, CompactChainMetadata, SerializedBytesDigest,
         encode_canonical_block_replay,
     };
 
@@ -2257,7 +2257,7 @@ fn test_build_block(
             CanonicalBlockFactsDigestVersion::CURRENT,
         )?,
         facts,
-        compact_block: CompactBlockArtifact::empty(
+        compact_block: CompactBlock::empty(
             block_id,
             parent,
             1,

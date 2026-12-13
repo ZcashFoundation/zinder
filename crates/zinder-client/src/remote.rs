@@ -24,9 +24,9 @@ use zinder_core::wire::{
 use zinder_core::{
     ArtifactSchemaVersion, BlockBlobArtifact, BlockHash, BlockHeader, BlockHeight,
     BlockHeightRange, BlockSelector, ChainEpoch, ChainEpochPin, ChainValuePool,
-    ChainValuePoolsAtTip, CompactBlockArtifact, CompactBlockNullifiers, CompactPool,
-    ConsensusBranchId, MAX_OUTPOINTS_PER_SPEND_STATUS_REQUEST, MAX_TRANSPARENT_ADDRESSES_PER_BATCH,
-    MempoolEntry, MempoolEvictionReason, MinedTransaction, MinedTransactionChainContext, Network,
+    ChainValuePoolsAtTip, CompactBlock, CompactBlockNullifiers, CompactPool, ConsensusBranchId,
+    MAX_OUTPOINTS_PER_SPEND_STATUS_REQUEST, MAX_TRANSPARENT_ADDRESSES_PER_BATCH, MempoolEntry,
+    MempoolEvictionReason, MinedTransaction, MinedTransactionChainContext, Network,
     NetworkUpgradeActivation, NetworkUpgradeActivations, RawTransactionBytes, ShieldedProtocol,
     StandardFee, SubtreeRootArtifact, SubtreeRootHash, SubtreeRootIndex, SubtreeRootRange,
     TransactionBroadcastOutcome, TransactionId, TransactionLocation, TransparentAddressBalance,
@@ -744,7 +744,7 @@ impl RemoteChainIndex {
         query: CompactRangeQuery,
         admitted: Option<&AdmittedChannel>,
         required_capabilities: &[Capability],
-    ) -> Result<IndexStream<CompactBlockArtifact>, IndexerError> {
+    ) -> Result<IndexStream<CompactBlock>, IndexerError> {
         let blocks = self
             .compact_block_range_call_with_retry_hint(query, None, admitted, required_capabilities)
             .await
@@ -769,7 +769,7 @@ impl RemoteChainIndex {
         settled_tip: Option<BlockId>,
         admitted: Option<&AdmittedChannel>,
         required_capabilities: &[Capability],
-    ) -> Result<CompactRangeStream<(BlockId, CompactBlockArtifact)>, CompactRangeFailure> {
+    ) -> Result<CompactRangeStream<(BlockId, CompactBlock)>, CompactRangeFailure> {
         let pinned_admission = if query.at_epoch.is_some() {
             let required = pinned_capabilities(required_capabilities, true);
             let admitted = match admitted {
@@ -1211,7 +1211,7 @@ impl ChainIndex for RemoteChainIndex {
         &self,
         height: BlockHeight,
         at_epoch: Option<ChainEpochPin>,
-    ) -> Result<CompactBlockArtifact, IndexerError> {
+    ) -> Result<CompactBlock, IndexerError> {
         let (_slot, response) = self
             .read_pinned_rpc(
                 at_epoch.is_some(),
@@ -1245,7 +1245,7 @@ impl ChainIndex for RemoteChainIndex {
         &self,
         block_range: BlockHeightRange,
         at_epoch: Option<ChainEpochPin>,
-    ) -> Result<IndexStream<CompactBlockArtifact>, IndexerError> {
+    ) -> Result<IndexStream<CompactBlock>, IndexerError> {
         if block_range.start > block_range.end {
             return Err(IndexerError::invalid_request(
                 "compact block range start exceeds end",
@@ -1261,7 +1261,7 @@ impl ChainIndex for RemoteChainIndex {
     async fn scan_compact_blocks(
         &self,
         query: CompactRangeQuery,
-    ) -> Result<IndexStream<CompactBlockArtifact>, IndexerError> {
+    ) -> Result<IndexStream<CompactBlock>, IndexerError> {
         let scan = query.start_height > query.end_height || !query.pools.is_empty();
         let wide = compact_range_needs_wide(query.start_height, query.end_height);
         let required: &'static [Capability] = match (scan, wide) {
@@ -2551,9 +2551,7 @@ fn wallet_decode_error_to_indexer_error(error: WalletWireDecodeError) -> Indexer
     IndexerError::malformed(error.field(), error.to_string())
 }
 
-fn compact_block_from_message(
-    message: wallet::CompactBlock,
-) -> Result<CompactBlockArtifact, IndexerError> {
+fn compact_block_from_message(message: wallet::CompactBlock) -> Result<CompactBlock, IndexerError> {
     compact_block_from_wire_message(message).map_err(wallet_decode_error_to_indexer_error)
 }
 
@@ -2791,7 +2789,7 @@ impl CompactBlockRangeStreamState {
     fn accept(
         &mut self,
         chunk: wallet::CompactBlocksInRangeChunk,
-    ) -> Result<Option<CompactBlockArtifact>, IndexerError> {
+    ) -> Result<Option<CompactBlock>, IndexerError> {
         match chunk.body.ok_or_else(|| {
             IndexerError::malformed("compact_blocks_in_range_chunk.body", "field is missing")
         })? {
@@ -2812,7 +2810,7 @@ impl CompactBlockRangeStreamState {
     fn accept_with_settled_tip(
         &mut self,
         chunk: wallet::CompactBlocksInRangeChunk,
-    ) -> Result<Option<(BlockId, CompactBlockArtifact)>, IndexerError> {
+    ) -> Result<Option<(BlockId, CompactBlock)>, IndexerError> {
         let Some(block) = self.accept(chunk)? else {
             return Ok(None);
         };

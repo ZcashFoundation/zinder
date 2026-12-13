@@ -35,7 +35,7 @@ use zinder_compat_lightwalletd::{
 use zinder_core::{
     BlockHash, BlockHeight, BlockHeightRange, BlockId, BlockSelector, BroadcastDuplicate,
     BroadcastInvalidEncoding, BroadcastRejected, BroadcastRejectionReason, BroadcastUnknown,
-    ChainEpochId, CommitmentTreeFrontiers, CompactBlockArtifact, CompactChainMetadata,
+    ChainEpochId, CommitmentTreeFrontiers, CompactBlock, CompactChainMetadata,
     CompactSaplingOutput, CompactSaplingSpend, CompactShieldedAction, CompactTransaction,
     CompactTransactionData, Network, NetworkUpgradeActivations, RawTransactionBytes,
     SUBTREE_LEAF_COUNT, ShieldedProtocol, StandardFee, SubtreeRootHash, SubtreeRootIndex,
@@ -53,9 +53,9 @@ use zinder_proto::compat::lightwalletd::{
 };
 
 use zinder_query::{
-    ArtifactKey, BlockHeaderAtEpoch, BlockIdAtEpoch, ChainEvents, CompactBlock, CompactBlockRange,
-    DEFAULT_MAX_COMPACT_BLOCK_RANGE, EpochPinRetention, FullBlock, FullBlockStream,
-    MAX_TRANSPARENT_ADDRESS_BALANCE_ADDRESSES, OrderedBroadcaster, QueryError,
+    ArtifactKey, BlockHeaderAtEpoch, BlockIdAtEpoch, ChainEvents, CompactBlockAtEpoch,
+    CompactBlockRange, DEFAULT_MAX_COMPACT_BLOCK_RANGE, EpochPinRetention, FullBlock,
+    FullBlockStream, MAX_TRANSPARENT_ADDRESS_BALANCE_ADDRESSES, OrderedBroadcaster, QueryError,
     RocksDbCanonicalReader, RocksDbWalletReader, ServedTreeStateHex, SettledTipBlock,
     StorageReadError, SubtreeRoots, TransactionStatus, TransparentAddressTxIds,
     TransparentAddressTxIdsInRangeRequest, TransparentAddressUnspentOutputs,
@@ -3143,7 +3143,7 @@ async fn get_block_nullifiers_retains_transparent_only_shells_unlike_range_nulli
             script_pub_key: vec![0x51],
         });
     shielded_tx.data.fee_zat = Some(10_000);
-    let compact = CompactBlockArtifact::new(
+    let compact = CompactBlock::new(
         BlockId::new(block.height, block.hash),
         canonical_parent_hash(&block),
         block.block_time_seconds,
@@ -3267,7 +3267,7 @@ fn nullifier_parity_store() -> eyre::Result<AcceptanceStore> {
         return Err(eyre!("expected a mixed transaction and a Sapling deposit"));
     };
     deposit.data.fee_zat = Some(10_000);
-    let compact = CompactBlockArtifact::new(
+    let compact = CompactBlock::new(
         BlockId::new(block.height, block.hash),
         canonical_parent_hash(&block),
         block.block_time_seconds,
@@ -3735,7 +3735,7 @@ impl SyntheticView {
         synthetic_block_hash(height, self.branch_at(height))
     }
 
-    fn compact_block_at(&self, height: BlockHeight) -> Result<CompactBlockArtifact, QueryError> {
+    fn compact_block_at(&self, height: BlockHeight) -> Result<CompactBlock, QueryError> {
         let parent_height = height.value().saturating_sub(1);
         let block_id = BlockId::new(height, self.block_hash_at(height.value()));
         let chain_metadata = CompactChainMetadata {
@@ -3744,7 +3744,7 @@ impl SyntheticView {
             ironwood_commitment_tree_size: 0,
         };
         if self.sapling_outputs_per_block == 0 {
-            return Ok(CompactBlockArtifact::empty(
+            return Ok(CompactBlock::empty(
                 block_id,
                 self.block_hash_at(parent_height),
                 0,
@@ -3767,7 +3767,7 @@ impl SyntheticView {
                 ..CompactTransactionData::default()
             },
         };
-        CompactBlockArtifact::new(
+        CompactBlock::new(
             block_id,
             self.block_hash_at(parent_height),
             0,
@@ -3793,7 +3793,7 @@ impl SyntheticView {
         block_range: BlockHeightRange,
         order: HeightOrder,
         max_bytes: usize,
-    ) -> Result<(BlockHeightRange, Vec<CompactBlockArtifact>), QueryError> {
+    ) -> Result<(BlockHeightRange, Vec<CompactBlock>), QueryError> {
         let requested = block_range.into_iter().len();
         let maximum = usize::try_from(DEFAULT_MAX_COMPACT_BLOCK_RANGE.get()).unwrap_or(usize::MAX);
         if requested > maximum {
@@ -3939,7 +3939,7 @@ impl<Inner: WalletQueryApi + Clone> WalletQueryApi for EpochPinRecorder<Inner> {
         &self,
         height: BlockHeight,
         at_epoch_id: Option<ChainEpochId>,
-    ) -> Result<CompactBlock, QueryError> {
+    ) -> Result<CompactBlockAtEpoch, QueryError> {
         self.record(at_epoch_id);
         self.inner.compact_block_at(height, at_epoch_id).await
     }
@@ -5682,7 +5682,7 @@ async fn get_subtree_roots_serves_non_empty_orchard_and_ironwood() -> eyre::Resu
     let chain = ChainFixture::new(Network::ZcashRegtest).extend_blocks(completing_height.value());
     let completing_block = fixture_block(&chain, completing_height)?;
     let chain = chain
-        .with_compact_block_artifact(CompactBlockArtifact::empty(
+        .with_compact_block_artifact(CompactBlock::empty(
             BlockId::new(completing_block.height, completing_block.hash),
             completing_block.parent_hash,
             completing_block.block_time_seconds,
@@ -5785,7 +5785,7 @@ fn writer_with_sapling_tree_size(
     let chain = ChainFixture::new(Network::ZcashRegtest).extend_blocks(completing_height.value());
     let completing_block = fixture_block(&chain, completing_height)?;
     let chain = chain
-        .with_compact_block_artifact(CompactBlockArtifact::empty(
+        .with_compact_block_artifact(CompactBlock::empty(
             BlockId::new(completing_block.height, completing_block.hash),
             completing_block.parent_hash,
             completing_block.block_time_seconds,
@@ -6637,7 +6637,7 @@ pub(super) fn floor_with_completed_subtree_writer(
         .extend_blocks(2)
         .with_raw_blob_retention(retention);
     for block in chain.blocks().to_vec() {
-        chain = chain.with_compact_block_artifact(CompactBlockArtifact::empty(
+        chain = chain.with_compact_block_artifact(CompactBlock::empty(
             BlockId::new(block.height, block.hash),
             canonical_parent_hash(&block),
             block.block_time_seconds,
@@ -6676,7 +6676,7 @@ fn first_block_above_floor_writer() -> eyre::Result<(CanonicalWriterFixture, Cha
         orchard_action_count: 1,
         ..TransactionComponentCounts::EMPTY
     };
-    let compact_block = CompactBlockArtifact::new(
+    let compact_block = CompactBlock::new(
         BlockId::new(retained_block.height, retained_block.hash),
         retained_block.parent_hash,
         retained_block.block_time_seconds,
@@ -6917,7 +6917,7 @@ where
 
     let mut chain_fixture = base_fixture;
     if has_explicit_compact_transactions {
-        chain_fixture = chain_fixture.with_compact_block_artifact(CompactBlockArtifact::new(
+        chain_fixture = chain_fixture.with_compact_block_artifact(CompactBlock::new(
             BlockId::new(acceptance_block.height, acceptance_block.hash),
             Network::ZcashRegtest.genesis_hash(),
             acceptance_block.block_time_seconds,
@@ -6945,7 +6945,7 @@ where
 fn acceptance_compact_block_artifact_at(
     block: &zinder_testkit::FixtureBlock,
     rows: &[FixtureTransactionRows],
-) -> eyre::Result<CompactBlockArtifact> {
+) -> eyre::Result<CompactBlock> {
     let mut sapling_outputs = 0_u32;
     let mut orchard_actions = 0_u32;
     let mut ironwood_actions = 0_u32;
@@ -7000,7 +7000,7 @@ fn acceptance_compact_block_artifact_at(
             },
         });
     }
-    Ok(CompactBlockArtifact::new(
+    Ok(CompactBlock::new(
         BlockId::new(block.height, block.hash),
         block.parent_hash,
         block.block_time_seconds,

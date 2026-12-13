@@ -998,21 +998,21 @@ impl CanonicalReader for TestHeaderReader {
     async fn compact_block_by_hash(
         &self,
         block_hash: BlockHash,
-    ) -> Result<Option<zinder_core::CompactBlockArtifact>, StorageReadError> {
+    ) -> Result<Option<zinder_core::CompactBlock>, StorageReadError> {
         self.inner.compact_block_by_hash(block_hash).await
     }
 
     async fn compact_block_at(
         &self,
         height: BlockHeight,
-    ) -> Result<Option<zinder_core::CompactBlockArtifact>, StorageReadError> {
+    ) -> Result<Option<zinder_core::CompactBlock>, StorageReadError> {
         self.inner.compact_block_at(height).await
     }
 
     async fn compact_blocks_in_range(
         &self,
         range: zinder_core::BlockHeightRange,
-    ) -> Result<Vec<zinder_core::CompactBlockArtifact>, StorageReadError> {
+    ) -> Result<Vec<zinder_core::CompactBlock>, StorageReadError> {
         self.inner.compact_blocks_in_range(range).await
     }
 
@@ -1021,7 +1021,7 @@ impl CanonicalReader for TestHeaderReader {
         range: zinder_core::BlockHeightRange,
         order: zinder_store::HeightOrder,
         max_bytes: usize,
-    ) -> Result<Vec<zinder_core::CompactBlockArtifact>, StorageReadError> {
+    ) -> Result<Vec<zinder_core::CompactBlock>, StorageReadError> {
         self.inner
             .compact_blocks_in_range_up_to(range, order, max_bytes)
             .await
@@ -1260,13 +1260,12 @@ fn checkpointed_chain_with_seed(
         } else {
             block.parent_hash
         };
-        configured =
-            configured.with_compact_block_artifact(zinder_core::CompactBlockArtifact::empty(
-                zinder_core::BlockId::new(block.height, block.hash),
-                parent_hash,
-                block.block_time_seconds,
-                meta,
-            ));
+        configured = configured.with_compact_block_artifact(zinder_core::CompactBlock::empty(
+            zinder_core::BlockId::new(block.height, block.hash),
+            parent_hash,
+            block.block_time_seconds,
+            meta,
+        ));
     }
     configured.with_commitment_tree_frontiers_at(BlockHeight::new(1), seed_frontiers)
 }

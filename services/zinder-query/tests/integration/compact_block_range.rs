@@ -12,8 +12,8 @@ use tonic::Request;
 use zinder_core::wire::{encode_rpc_block_hash_hex, encode_zinder_native_chain_name};
 use zinder_core::{
     BlockHash, BlockHeight, BlockHeightRange, BlockId, ChainEpochId, CommitmentTreeFrontiers,
-    CompactBlockArtifact, CompactChainMetadata, MAX_SUBTREE_ROOTS_PER_REQUEST, Network,
-    SUBTREE_LEAF_COUNT, ShieldedProtocol, SubtreeRootHash, SubtreeRootIndex, SubtreeRootRange,
+    CompactBlock, CompactChainMetadata, MAX_SUBTREE_ROOTS_PER_REQUEST, Network, SUBTREE_LEAF_COUNT,
+    ShieldedProtocol, SubtreeRootHash, SubtreeRootIndex, SubtreeRootRange,
 };
 use zinder_proto::v1::wallet::{self, wallet_query_server::WalletQuery as _};
 use zinder_query::{
@@ -124,7 +124,7 @@ fn native_range_fixture() -> eyre::Result<ChainFixture> {
             },
         });
     }
-    Ok(chain.with_compact_block_artifact(CompactBlockArtifact::new(
+    Ok(chain.with_compact_block_artifact(CompactBlock::new(
         BlockId::new(block.height, block.hash),
         block.parent_hash,
         block.block_time_seconds,
@@ -695,7 +695,7 @@ fn completed_sapling_subtree_chain(block_count: u32) -> eyre::Result<ChainFixtur
         } else {
             block.parent_hash
         };
-        chain = chain.with_compact_block_artifact(CompactBlockArtifact::empty(
+        chain = chain.with_compact_block_artifact(CompactBlock::empty(
             BlockId::new(block.height, block.hash),
             parent_hash,
             block.block_time_seconds,
@@ -885,9 +885,7 @@ async fn serving_pair_compact_range_outside_retained_history_is_artifact_unavail
     }
 }
 
-fn compact_block_identities(
-    compact_blocks: &[CompactBlockArtifact],
-) -> Vec<(BlockHeight, BlockHash)> {
+fn compact_block_identities(compact_blocks: &[CompactBlock]) -> Vec<(BlockHeight, BlockHash)> {
     compact_blocks
         .iter()
         .map(|compact_block| (compact_block.height(), compact_block.block_hash()))
@@ -923,7 +921,7 @@ fn dense_compact_block_chain() -> eyre::Result<ChainFixture> {
         [2],
     );
     rows.facts.public_facts.counts.sapling_spend_count = 2048;
-    let compact = CompactBlockArtifact::new(
+    let compact = CompactBlock::new(
         BlockId::new(height, block.hash),
         block.parent_hash,
         block.block_time_seconds,

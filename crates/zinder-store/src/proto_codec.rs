@@ -9,7 +9,7 @@ use zinder_core::wire::{
 };
 use zinder_core::{
     ArtifactSchemaVersion, BlockHash, BlockHeight, ChainEpoch, ChainEpochId, ChainTipMetadata,
-    CompactBlockArtifact, CompactChainMetadata, CompactShieldedAction, CompactTransaction,
+    CompactBlock, CompactChainMetadata, CompactShieldedAction, CompactTransaction,
     CompactTransactionData, MempoolEntry, MempoolEvictionReason, TransactionId,
     TransparentOutPoint, TransparentSpendEntry, UnixTimestampMillis,
 };
@@ -99,7 +99,7 @@ pub fn mempool_entry_message(entry: &MempoolEntry) -> wallet::MempoolEntry {
 
 /// Encodes one structured compact block for the native wallet protocol.
 #[must_use]
-pub fn compact_block_message(block: &CompactBlockArtifact) -> wallet::CompactBlock {
+pub fn compact_block_message(block: &CompactBlock) -> wallet::CompactBlock {
     wallet::CompactBlock {
         height: block.height().value(),
         block_hash: encode_rpc_block_hash_hex(block.block_hash()),
@@ -116,14 +116,14 @@ pub fn compact_block_message(block: &CompactBlockArtifact) -> wallet::CompactBlo
 
 /// Encodes one compact block for canonical storage.
 #[must_use]
-pub fn encode_compact_block_artifact(block: &CompactBlockArtifact) -> Vec<u8> {
+pub fn encode_compact_block_artifact(block: &CompactBlock) -> Vec<u8> {
     compact_block_message(block).encode_to_vec()
 }
 
 /// Returns the exact encoded protobuf byte length of [`encode_compact_block_artifact`]
 /// without allocating intermediate transaction or output vectors.
 #[must_use]
-pub(crate) fn encoded_compact_block_artifact_len(block: &CompactBlockArtifact) -> usize {
+pub(crate) fn encoded_compact_block_artifact_len(block: &CompactBlock) -> usize {
     const RPC_HEX_FIELD_LEN: usize = 66;
     const TXID_FIELD_LEN: usize = 34;
 
@@ -190,7 +190,7 @@ fn u64_field_len(num: u64) -> usize {
 /// Decodes and validates one native compact block from canonical storage or the wire.
 pub fn compact_block_from_message(
     message: wallet::CompactBlock,
-) -> Result<CompactBlockArtifact, MempoolDecodeError> {
+) -> Result<CompactBlock, MempoolDecodeError> {
     zinder_proto::wire::compact_block_from_message(message).map_err(|error| {
         MempoolDecodeError::MalformedMessage {
             field: error.field(),
@@ -199,9 +199,7 @@ pub fn compact_block_from_message(
 }
 
 /// Decodes one canonical-storage compact block value.
-pub fn decode_compact_block_artifact(
-    encoded: &[u8],
-) -> Result<CompactBlockArtifact, MempoolDecodeError> {
+pub fn decode_compact_block_artifact(encoded: &[u8]) -> Result<CompactBlock, MempoolDecodeError> {
     let message = wallet::CompactBlock::decode(encoded).map_err(|_| {
         MempoolDecodeError::MalformedMessage {
             field: "compact_block",
@@ -733,9 +731,9 @@ fn block_hash_from_rpc_hex(
 #[cfg(test)]
 mod tests {
     use zinder_core::{
-        BlockHash, BlockHeight, BlockId, CompactBlockArtifact, CompactChainMetadata,
-        CompactSaplingOutput, CompactSaplingSpend, CompactShieldedAction, CompactTransaction,
-        CompactTransactionData, CompactTransparentInput, CompactTransparentOutput, TransactionId,
+        BlockHash, BlockHeight, BlockId, CompactBlock, CompactChainMetadata, CompactSaplingOutput,
+        CompactSaplingSpend, CompactShieldedAction, CompactTransaction, CompactTransactionData,
+        CompactTransparentInput, CompactTransparentOutput, TransactionId,
     };
 
     use super::{encode_compact_block_artifact, encoded_compact_block_artifact_len};
@@ -743,7 +741,7 @@ mod tests {
     #[test]
     fn encoded_compact_block_artifact_len_matches_wire_encoding()
     -> Result<(), Box<dyn std::error::Error>> {
-        let empty = CompactBlockArtifact::empty(
+        let empty = CompactBlock::empty(
             BlockId::new(BlockHeight::new(0), BlockHash::from_bytes([0x11; 32])),
             BlockHash::from_bytes([0x22; 32]),
             0,
@@ -766,7 +764,7 @@ mod tests {
         Ok(())
     }
 
-    fn sample_mixed_compact_block() -> Result<CompactBlockArtifact, Box<dyn std::error::Error>> {
+    fn sample_mixed_compact_block() -> Result<CompactBlock, Box<dyn std::error::Error>> {
         let tx0 = CompactTransaction {
             index: 0,
             transaction_id: TransactionId::from_bytes([0x01; 32]),
@@ -800,7 +798,7 @@ mod tests {
                 ..Default::default()
             },
         };
-        Ok(CompactBlockArtifact::new(
+        Ok(CompactBlock::new(
             BlockId::new(BlockHeight::new(987_654), BlockHash::from_bytes([0x33; 32])),
             BlockHash::from_bytes([0x44; 32]),
             1_750_000_123,

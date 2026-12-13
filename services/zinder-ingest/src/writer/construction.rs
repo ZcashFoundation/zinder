@@ -2907,7 +2907,7 @@ mod tests {
                 },
             }]
         };
-        let partial_compact_block = zinder_core::CompactBlockArtifact::new(
+        let partial_compact_block = zinder_core::CompactBlock::new(
             zinder_core::BlockId::new(height, hash),
             parent_hash,
             1_700_000_000_u32.saturating_add(height_value),

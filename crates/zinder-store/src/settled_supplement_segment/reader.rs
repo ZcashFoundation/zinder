@@ -14,7 +14,7 @@ use std::{
 
 use parking_lot::Mutex;
 use sha2::{Digest as _, Sha256};
-use zinder_core::{BlockHash, BlockHeaderArtifact, BlockHeight, CompactBlockArtifact};
+use zinder_core::{BlockHash, BlockHeaderArtifact, BlockHeight, CompactBlock};
 use zinder_proto::compat::lightwalletd::EncodedBlock;
 #[cfg(test)]
 use zinder_segments::supplement::SUPPLEMENT_VALIDATION_UNVALIDATED;
@@ -1128,7 +1128,7 @@ impl<S: PositionalByteSource> SettledSupplementSegmentReader<S> {
         Ok(true)
     }
 
-    /// Losslessly reconstructs one [`CompactBlockArtifact`] at `height` by combining
+    /// Losslessly reconstructs one [`CompactBlock`] at `height` by combining
     /// its `ZSHRNG02` `Slab 0` payload with this block's decoded supplement record.
     ///
     /// # Errors
@@ -1139,7 +1139,7 @@ impl<S: PositionalByteSource> SettledSupplementSegmentReader<S> {
         &self,
         height: BlockHeight,
         shielded_payload: &[u8],
-    ) -> Result<CompactBlockArtifact, SettledSupplementSegmentError> {
+    ) -> Result<CompactBlock, SettledSupplementSegmentError> {
         let mut reconstructed = self.reconstruct_range(height, &[shielded_payload])?;
         reconstructed.pop().ok_or_else(|| {
             SettledSupplementSegmentError::InvalidFormat(
@@ -1148,7 +1148,7 @@ impl<S: PositionalByteSource> SettledSupplementSegmentReader<S> {
         })
     }
 
-    /// Losslessly reconstructs a contiguous slice of [`CompactBlockArtifact`] records
+    /// Losslessly reconstructs a contiguous slice of [`CompactBlock`] records
     /// starting at `start_height`.
     ///
     /// # Errors
@@ -1159,7 +1159,7 @@ impl<S: PositionalByteSource> SettledSupplementSegmentReader<S> {
         &self,
         start_height: BlockHeight,
         shielded_payloads: &[P],
-    ) -> Result<Vec<CompactBlockArtifact>, SettledSupplementSegmentError> {
+    ) -> Result<Vec<CompactBlock>, SettledSupplementSegmentError> {
         if shielded_payloads.is_empty() {
             return Ok(Vec::new());
         }

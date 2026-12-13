@@ -5,11 +5,10 @@ use tempfile::TempDir;
 use zinder_core::{
     BlockHash, BlockHeaderArtifact, BlockHeight, BlockHeightRange, BlockId, CanonicalBlockFacts,
     CanonicalBlockFactsDigestVersion, CanonicalBlockReplayFormatVersion, CanonicalTransactionFacts,
-    ChainEpochId, ChainTipMetadata, CompactBlockArtifact, DisplacedBlockArchiveCoverage, LockTime,
-    Network, PrivacyShape, SerializedBytesDigest, TransactionBlobArtifact,
-    TransactionComponentCounts, TransactionId, TransactionIntrinsicValueBalances,
-    TransactionLocation, TransactionPublicFacts, TransactionVersion, UnixTimestampMillis,
-    UnsupportedSection, encode_canonical_block_replay,
+    ChainEpochId, ChainTipMetadata, CompactBlock, DisplacedBlockArchiveCoverage, LockTime, Network,
+    PrivacyShape, SerializedBytesDigest, TransactionBlobArtifact, TransactionComponentCounts,
+    TransactionId, TransactionIntrinsicValueBalances, TransactionLocation, TransactionPublicFacts,
+    TransactionVersion, UnixTimestampMillis, UnsupportedSection, encode_canonical_block_replay,
 };
 
 use super::note_commitment_trees_tests::NoteCommitmentTrees;
@@ -1835,7 +1834,7 @@ fn replacement_rejects_an_unrelated_frontier_with_matching_tree_sizes()
     unrelated.append_block_commitments(parent_height, &[[1; 32], [2; 32]], &[], &[])?;
     unrelated.append_block_commitments(height, &[], &[], &[])?;
     block.tip_metadata = unrelated.tip_metadata();
-    block.compact_block = CompactBlockArtifact::empty(
+    block.compact_block = CompactBlock::empty(
         block_id,
         BlockHash::from_bytes([2; 32]),
         height.value(),
@@ -2646,7 +2645,7 @@ pub(super) fn canonical_block(
         CanonicalBlockFactsDigestVersion::CURRENT,
     )?;
     Ok(CanonicalBuildBlock {
-        compact_block: CompactBlockArtifact::empty(
+        compact_block: CompactBlock::empty(
             BlockId::new(height, facts.block_header.block_hash),
             facts.block_header.parent_hash,
             height.value(),

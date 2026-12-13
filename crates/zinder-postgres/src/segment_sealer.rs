@@ -8,8 +8,8 @@ use bytes::Bytes;
 use tempfile::{NamedTempFile, TempDir};
 use zinder_core::{
     BlockHeight, BlockId, CanonicalBlockFacts, CanonicalBlockFactsDigest,
-    CanonicalBlockFactsSequenceDigest, CanonicalBlockFactsSequenceDigestBuilder,
-    CompactBlockArtifact, Network,
+    CanonicalBlockFactsSequenceDigest, CanonicalBlockFactsSequenceDigestBuilder, CompactBlock,
+    Network,
 };
 use zinder_segment_store::{SegmentBlobKey, SegmentBlobStore};
 use zinder_segments::{
@@ -33,7 +33,7 @@ pub const DEFAULT_MAX_SETTLED_SEGMENT_BYTES: u64 = 128 * 1024 * 1024;
 #[derive(Clone, Debug)]
 pub(crate) struct SettledSegmentBlock {
     pub(crate) facts: CanonicalBlockFacts,
-    pub(crate) compact_block: CompactBlockArtifact,
+    pub(crate) compact_block: CompactBlock,
     pub(crate) block_digest: CanonicalBlockFactsDigest,
     pub(crate) raw_block_bytes: Option<Vec<u8>>,
     pub(crate) raw_tx_slices: Option<Vec<RawBlockTransactionSlice>>,

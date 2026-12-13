@@ -1874,7 +1874,7 @@ async fn stored_replayed_and_latest_tree_states_return_the_canonical_frontiers()
 async fn subtree_pages_follow_an_append_and_reject_replacement_without_holding_a_reader()
 -> Result<()> {
     use tokio_stream::StreamExt as _;
-    use zinder_core::{BlockId, CompactBlockArtifact};
+    use zinder_core::{BlockId, CompactBlock};
     use zinder_query::RocksDbCanonicalReader;
 
     let (mut writer, chain) =
@@ -1908,7 +1908,7 @@ async fn subtree_pages_follow_an_append_and_reject_replacement_without_holding_a
         .blocks()
         .last()
         .ok_or_else(|| eyre!("missing appended block"))?;
-    let compact = CompactBlockArtifact::empty(
+    let compact = CompactBlock::empty(
         BlockId::new(block.height, block.hash),
         block.parent_hash,
         block.block_time_seconds,

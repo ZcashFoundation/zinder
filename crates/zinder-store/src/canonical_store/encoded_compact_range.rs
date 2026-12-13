@@ -1208,7 +1208,7 @@ mod tests {
     use tempfile::TempDir;
     use zinder_core::{
         BlockHash, BlockHeaderArtifact, BlockHeight, BlockHeightRange, BlockId,
-        CanonicalBlockFacts, CanonicalTransactionFacts, CompactBlockArtifact, CompactChainMetadata,
+        CanonicalBlockFacts, CanonicalTransactionFacts, CompactBlock, CompactChainMetadata,
         CompactSaplingOutput, CompactSaplingSpend, CompactShieldedAction, CompactTransaction,
         CompactTransactionData, CompactTransparentOutput, LockTime, Network, PrivacyShape,
         SerializedBytesDigest, TransactionComponentCounts, TransactionId,
@@ -1336,7 +1336,7 @@ mod tests {
     fn shielded_block_fixture(
         height_num: u32,
         shape: FixtureShape,
-    ) -> TestOutcome<(CompactBlockArtifact, CanonicalBlockFacts)> {
+    ) -> TestOutcome<(CompactBlock, CanonicalBlockFacts)> {
         let height = BlockHeight::new(height_num);
         let block_hash = hash_with_tag(height_num);
         let parent_hash = if height_num == 1 {
@@ -1345,7 +1345,7 @@ mod tests {
             hash_with_tag(height_num - 1)
         };
         let txs = build_fixture_transactions(height_num, shape);
-        let compact = CompactBlockArtifact::new(
+        let compact = CompactBlock::new(
             BlockId::new(height, block_hash),
             parent_hash,
             1_700_000_000 + height_num,
@@ -1360,7 +1360,7 @@ mod tests {
         Ok((compact, facts))
     }
 
-    fn build_facts_for_compact(compact: &CompactBlockArtifact) -> CanonicalBlockFacts {
+    fn build_facts_for_compact(compact: &CompactBlock) -> CanonicalBlockFacts {
         let tx_facts = compact
             .transactions()
             .iter()
@@ -1418,7 +1418,7 @@ mod tests {
         DB,
         Vec<SettledSegmentIndexEntry>,
         Arc<SettledSegmentReaderCache>,
-        Vec<CompactBlockArtifact>,
+        Vec<CompactBlock>,
     );
 
     fn seed_multi_segment_store(
@@ -2089,7 +2089,7 @@ mod tests {
                 hash_with_tag(h - 1)
             };
             let seed = u8::try_from(h)?;
-            let compact = CompactBlockArtifact::new(
+            let compact = CompactBlock::new(
                 BlockId::new(height, block_hash),
                 prev_hash,
                 1_700_000_000 + h,
@@ -2279,7 +2279,7 @@ mod tests {
             } else {
                 hash_with_tag(h - 1)
             };
-            let compact = CompactBlockArtifact::new(
+            let compact = CompactBlock::new(
                 BlockId::new(BlockHeight::new(h), hash_with_tag(h)),
                 parent_hash,
                 1_700_000_000 + h,
@@ -2483,14 +2483,14 @@ mod tests {
         height_num: u32,
         kind: FixtureBlockKind,
         parent_hash: BlockHash,
-    ) -> TestOutcome<(CompactBlockArtifact, CanonicalBlockFacts)> {
+    ) -> TestOutcome<(CompactBlock, CanonicalBlockFacts)> {
         let height = BlockHeight::new(height_num);
         let block_hash = hash_with_tag(height_num);
         let seed = u8::try_from(height_num % 200)
             .unwrap_or(1)
             .saturating_add(10);
         let transactions = fixture_txs_for_kind(height_num, kind, seed);
-        let compact = CompactBlockArtifact::new(
+        let compact = CompactBlock::new(
             BlockId::new(height, block_hash),
             parent_hash,
             1_700_000_000 + height_num,
@@ -2508,7 +2508,7 @@ mod tests {
     fn append_live_tail_splice_blocks(
         db: &DB,
         mut parent: BlockHash,
-        artifacts: &mut Vec<CompactBlockArtifact>,
+        artifacts: &mut Vec<CompactBlock>,
     ) -> TestOutcome {
         let live_cf = db
             .cf_handle(LIVE_TAIL_BLOCK_COLUMN_FAMILY)
@@ -2536,7 +2536,7 @@ mod tests {
     fn seed_spliced_settled_and_live_store(
         dir: &std::path::Path,
         settled_wide_fee: Option<u32>,
-    ) -> TestOutcome<(DB, Vec<CompactBlockArtifact>, SettledSegmentIndexEntry)> {
+    ) -> TestOutcome<(DB, Vec<CompactBlock>, SettledSegmentIndexEntry)> {
         use crate::canonical_store::rocksdb::SETTLED_SEGMENT_INDEX_COLUMN_FAMILY;
         use crate::canonical_store::settled_segments::{
             layout::SettledSegmentModules,
@@ -2581,7 +2581,7 @@ mod tests {
                 if let Some(first_tx) = txs.first_mut() {
                     first_tx.data.fee_zat = Some(u64::from(u32::MAX) + 1);
                 }
-                compact = CompactBlockArtifact::new(
+                compact = CompactBlock::new(
                     BlockId::new(compact.height(), compact.block_hash()),
                     compact.previous_block_hash(),
                     compact.time(),
@@ -2764,7 +2764,7 @@ mod tests {
     }
 
     fn reference_wire_bytes(
-        artifact: &CompactBlockArtifact,
+        artifact: &CompactBlock,
         projection: ShieldedProjectionSelection,
         include_transparent: bool,
         retain_all_transactions: bool,
@@ -2803,7 +2803,7 @@ mod tests {
     }
 
     fn expected_range_payloads(
-        artifacts: &[CompactBlockArtifact],
+        artifacts: &[CompactBlock],
         range: BlockHeightRange,
         order: HeightOrder,
         projection: ShieldedProjectionSelection,
@@ -2904,7 +2904,7 @@ mod tests {
 
     fn assert_spliced_range_budget_cancel_and_wide_fee(
         ctx: SegmentStoreContext<'_>,
-        artifacts: &[CompactBlockArtifact],
+        artifacts: &[CompactBlock],
     ) -> TestOutcome {
         let bounded = encoded_compact_block_range_for_context(
             ctx,
@@ -2985,7 +2985,7 @@ mod tests {
     fn assert_unary_parity_at(
         ctx: SegmentStoreContext<'_>,
         height: BlockHeight,
-        artifact: &CompactBlockArtifact,
+        artifact: &CompactBlock,
     ) -> TestOutcome {
         for selection in [
             CompactBlockSpliceSelection::FULL_BLOCK,

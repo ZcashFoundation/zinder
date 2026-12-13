@@ -11,7 +11,7 @@ use std::{
 use arc_swap::ArcSwap;
 use tokio::sync::watch;
 use tonic::Status;
-use zinder_core::{ChainEpoch, CompactBlockArtifact, NetworkUpgradeActivations};
+use zinder_core::{ChainEpoch, CompactBlock, NetworkUpgradeActivations};
 use zinder_proto::compat::lightwalletd::EncodedBlock;
 use zinder_query::{
     ArtifactKey, CanonicalReader, EncodedCompactBlockLookup, IntoArcServedReader, QueryError,
@@ -140,7 +140,7 @@ impl CompactBlockReads for CanonicalReaderSlot {
         &self,
         view: &Arc<ServedCanonicalReader>,
         block: RequestedBlock,
-    ) -> Result<CompactBlockArtifact, Status> {
+    ) -> Result<CompactBlock, Status> {
         match block {
             RequestedBlock::Height(height) => view
                 .compact_block_at(height)
@@ -235,7 +235,7 @@ impl CompactBlockReads for CanonicalReaderSlot {
     ) -> ChunkReadOutcome<Output>
     where
         Output: Send + 'static,
-        Convert: FnOnce(ChainEpoch, Vec<CompactBlockArtifact>) -> Output + Send + 'static,
+        Convert: FnOnce(ChainEpoch, Vec<CompactBlock>) -> Output + Send + 'static,
     {
         if self.is_postgres_view(&read.view) {
             return read_chunk_async(self, read, convert).await;
@@ -259,7 +259,7 @@ impl CompactBlockReads for CanonicalReaderSlot {
 async fn read_chunk_async<Output>(
     slot: &CanonicalReaderSlot,
     read: ChunkRead<Arc<ServedCanonicalReader>>,
-    convert: impl FnOnce(ChainEpoch, Vec<CompactBlockArtifact>) -> Output,
+    convert: impl FnOnce(ChainEpoch, Vec<CompactBlock>) -> Output,
 ) -> ChunkReadOutcome<Output> {
     let ChunkRead {
         chunk,
@@ -352,7 +352,7 @@ async fn read_encoded_chunk_async(
 fn read_chunk_on_this_thread<Output>(
     slot: &CanonicalReaderSlot,
     read: ChunkRead<Arc<ServedCanonicalReader>>,
-    convert: impl FnOnce(ChainEpoch, Vec<CompactBlockArtifact>) -> Output,
+    convert: impl FnOnce(ChainEpoch, Vec<CompactBlock>) -> Output,
 ) -> ChunkReadOutcome<Output> {
     let ChunkRead {
         chunk,

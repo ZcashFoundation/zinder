@@ -25,9 +25,9 @@ use tonic_types::{ErrorDetails, StatusExt as _};
 use zinder_core::wire::WireDecodeError;
 use zinder_core::{
     BlockHeight, BlockSelector, BroadcastAccepted, BroadcastDuplicate, BroadcastInvalidEncoding,
-    BroadcastQueued, BroadcastRejected, BroadcastUnknown, ChainEpoch, ChainEpochId,
-    CompactBlockArtifact, CompactTransaction, MAX_SUBTREE_ROOTS_PER_REQUEST, MinedTransaction,
-    Network, NetworkUpgradeActivations, RawTransactionBytes, ShieldedProtocol, SubtreeRootIndex,
+    BroadcastQueued, BroadcastRejected, BroadcastUnknown, ChainEpoch, ChainEpochId, CompactBlock,
+    CompactTransaction, MAX_SUBTREE_ROOTS_PER_REQUEST, MinedTransaction, Network,
+    NetworkUpgradeActivations, RawTransactionBytes, ShieldedProtocol, SubtreeRootIndex,
     SubtreeRootRange, TransactionBroadcastOutcome, TransactionId,
     TransparentAddressTxIndexArtifact, TransparentLockHash, TransparentUnspentOutput, TxStatus,
     wire::{
@@ -706,7 +706,7 @@ where
         &self,
         view: &WalletView,
         block: RequestedBlock,
-    ) -> Result<CompactBlockArtifact, Status> {
+    ) -> Result<CompactBlock, Status> {
         let height = resolve_block_height(self, view, block)
             .await
             .map_err(|error| status_from_query_error(&error))?;
@@ -817,7 +817,7 @@ where
     ) -> ChunkReadOutcome<Output>
     where
         Output: Send + 'static,
-        Convert: FnOnce(ChainEpoch, Vec<CompactBlockArtifact>) -> Output + Send + 'static,
+        Convert: FnOnce(ChainEpoch, Vec<CompactBlock>) -> Output + Send + 'static,
     {
         if read.cancel.load(Ordering::Acquire) {
             return ChunkReadOutcome::unread(ChunkReadFailure::Failed(Status::cancelled(

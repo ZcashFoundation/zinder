@@ -1466,7 +1466,7 @@ mod tests {
                 zinder_core::CanonicalBlockReplayFormatVersion::CURRENT,
                 zinder_core::CanonicalBlockFactsDigestVersion::CURRENT,
             )?,
-            compact_block: zinder_core::CompactBlockArtifact::empty(
+            compact_block: zinder_core::CompactBlock::empty(
                 tip,
                 facts.block_header.parent_hash,
                 block.block_time_seconds,

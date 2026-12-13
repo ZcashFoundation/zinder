@@ -289,7 +289,7 @@ unsealed heights `> sealed_tip`):
   admitted rows without another MultiGet. A changed READY generation starts
   with an empty cache. Before row sizes are known, encoded range reads
   request up to 16 rows in their first batch.
-- Settled `CompactBlockArtifact` reads combine `ZSHRNG02` and `ZSTSUP01`.
+- Settled `zinder_core::CompactBlock` reads combine `ZSHRNG02` and `ZSTSUP01`.
   When a single-block read finds its shielded reader uncached and claims
   the cache's open of its supplement reader, it opens the supplement reader
   on a scoped thread while the calling thread opens the shielded reader.
