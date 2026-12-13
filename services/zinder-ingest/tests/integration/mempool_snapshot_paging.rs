@@ -242,7 +242,7 @@ async fn receive_added_after_cursor(
     }
 }
 
-fn synthetic_source_entry(
+pub(super) fn synthetic_source_entry(
     sequence: u32,
     unlock_script_len: usize,
     lock_script_len: usize,

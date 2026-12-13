@@ -1390,6 +1390,58 @@ async fn postgres_mempool_snapshot_applies_removals_reported_while_it_loads() ->
     harness.finish().await
 }
 
+fn assert_completed_recoveries(
+    recorder: &metrics_exporter_prometheus::PrometheusRecorder,
+    expected: u64,
+) {
+    let rendered = recorder.handle().render();
+    let count = rendered
+        .lines()
+        .find_map(|line| line.strip_prefix("zinder_mempool_recovery_duration_seconds_count "))
+        .unwrap_or("0");
+    assert_eq!(count, expected.to_string(), "{rendered}");
+}
+
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn postgres_mempool_recovers_a_missed_removal_after_a_stream_error() -> eyre::Result<()> {
+    let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+    let _local_recorder = metrics::set_default_local_recorder(&recorder);
+    let mut harness = PostgresMempoolHarness::start("mempool_recovery", None).await?;
+    let removed = synthetic_mempool_source_entry(1)?;
+    let retained = synthetic_mempool_source_entry(2)?;
+    harness.source.push_added(removed.clone())?;
+    harness.source.push_added(retained.clone())?;
+    harness.certify_generation().await?;
+    let anchor = harness.latest_sequence().await?;
+
+    harness
+        .source
+        .push_error(zinder_source::SourceError::MempoolStreamUnavailable {
+            reason: "subscriber fell behind".to_owned(),
+        })?;
+    harness.wait_for_generation(2).await?;
+    harness.source.push_added(retained.clone())?;
+    harness.assert_certification_withdrawn().await?;
+    harness.certify_generation().await?;
+    assert_eq!(
+        harness.live_transactions().await?,
+        [retained.transaction_id]
+    );
+    assert_eq!(
+        harness.events_after(anchor).await?,
+        [(
+            removed.transaction_id,
+            zinder_store::MempoolEvent::Invalidated {
+                transaction_id: removed.transaction_id,
+                reason: zinder_core::MempoolEvictionReason::Unknown,
+            },
+        )]
+    );
+    assert_completed_recoveries(&recorder, 1);
+    harness.finish().await
+}
+
 /// A writer lease short enough to lapse within a test, with a one-second
 /// renewal cadence.
 const SHORT_WRITER_LEASE: Duration = Duration::from_secs(3);
@@ -1567,6 +1619,8 @@ async fn postgres_mempool_worker_stops_when_another_writer_takes_its_lease() -> 
 #[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
 async fn postgres_mempool_abandons_a_generation_when_a_transaction_fails_hydration()
 -> eyre::Result<()> {
+    let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+    let _local_recorder = metrics::set_default_local_recorder(&recorder);
     let mut harness = PostgresMempoolHarness::start("mempool_hydration_failure", None).await?;
     let kept = synthetic_mempool_source_entry(1)?;
     let malformed = zinder_source::MempoolSourceEntry {
@@ -1608,6 +1662,7 @@ async fn postgres_mempool_abandons_a_generation_when_a_transaction_fails_hydrati
         )]
     );
     assert_eq!(harness.live_transactions().await?, [kept.transaction_id]);
+    assert_completed_recoveries(&recorder, 2);
     harness.finish().await
 }
 
@@ -1697,6 +1752,8 @@ async fn postgres_tip_publication_refreshes_a_sleeping_mempool_poll() -> eyre::R
     use zinder_core::{BlockHash, BlockHeight, BlockId, TransactionId, UnixTimestampMillis};
     use zinder_postgres::{LiveAppendCommit, PostgresMempoolTransactionLookup};
 
+    let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+    let _local_recorder = metrics::set_default_local_recorder(&recorder);
     let genesis_tip = BlockId::new(BlockHeight::new(1), BlockHash::from_bytes([1; 32]));
     let next_tip = BlockId::new(BlockHeight::new(2), BlockHash::from_bytes([2; 32]));
     let (node_tip, observed_tip) = tokio::sync::watch::channel(genesis_tip);
@@ -1770,6 +1827,7 @@ async fn postgres_tip_publication_refreshes_a_sleeping_mempool_poll() -> eyre::R
             chain_epoch_id: epoch.id
         }
     );
+    assert_completed_recoveries(&recorder, 0);
     writer.release_lease().await?;
     drop_fixture_schema(&config.pool).await
 }

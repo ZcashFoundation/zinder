@@ -9,21 +9,17 @@
 //!
 //! # Reconnect contract
 //!
-//! Zebra's broadcast channel terminates the stream with `UNAVAILABLE` on
-//! `RecvError::Lagged`; the source treats this as a transient error and
-//! the consumer must reconnect. `mempool_change` only reports transitions
-//! from the moment it opens, so every `events()` call also resnapshots the
-//! upstream mempool via `getrawmempool` and emits a synthetic `Added` for
-//! each already-present transaction; otherwise a transaction that entered
-//! the mempool before the (re)connect would never be observed. The
-//! resnapshot runs concurrently with, not before, draining the wire
-//! stream. Wire observations are buffered until the resnapshot has been
-//! forwarded, then the source emits
-//! [`MempoolSourceEvent::InitialSnapshotComplete`]. The marker is a control
-//! event, not a mempool lifecycle transition: it is the consumer's proof that
-//! an initially empty index is complete enough to expose. Duplicate `Added`
-//! events the two passes both produce for the same txid are a safe no-op
-//! (`MempoolIndex::apply_added`).
+//! A lagging subscriber can receive `ABORTED` or, on older Zebra versions,
+//! `UNAVAILABLE`. Any stream error or EOF requires a fresh subscription and
+//! snapshot because `MempoolChange` has no replay. A tip change also ends the
+//! generation since a chain reset can clear the mempool without removals.
+//!
+//! Each `events()` call subscribes before fetching `getrawmempool` from the
+//! same node. The source forwards snapshot entries, then buffered changes,
+//! then [`MempoolSourceEvent::InitialSnapshotComplete`] at a stable tip.
+//! The consumer reconciles membership at that marker, including transactions
+//! missing from the new snapshot. The two RPCs share no sequence number, so
+//! a snapshot cannot recover every transition during a gap.
 //!
 //! # Hydration retry
 //!
@@ -326,6 +322,17 @@ fn spawn_wire_event_pump<WireStream>(
     });
 }
 
+fn record_mempool_stream_end(code: Option<tonic::Code>) {
+    let status = match code {
+        Some(tonic::Code::Aborted) => "aborted",
+        Some(tonic::Code::DeadlineExceeded) => "deadline_exceeded",
+        Some(tonic::Code::Unavailable) => "unavailable",
+        Some(_) => "other",
+        None => "eof",
+    };
+    metrics::counter!("zinder_mempool_stream_terminations_total", "status" => status).increment(1);
+}
+
 struct WireEventPump {
     hydration_json_rpc: ZebraJsonRpcSource,
     retry_policy: HydrationRetryPolicy,
@@ -372,7 +379,10 @@ impl WireEventPump {
                 message = wire_stream.next() => {
                     burst += 1;
                     match message {
-                        None => return,
+                        None => {
+                            record_mempool_stream_end(None);
+                            return;
+                        }
                         Some(Ok(change)) => {
                             let sender = self.wire_sender.clone();
                             tokio::select! {
@@ -381,6 +391,7 @@ impl WireEventPump {
                             }
                         }
                         Some(Err(status)) => {
+                            record_mempool_stream_end(Some(status.code()));
                             let _ = forward_error(SourceError::MempoolStreamUnavailable {
                                 reason: format!("indexer mempool_change stream ended: {}", grpc_status_diagnostic(&status)),
                             }, &self.wire_sender).await;
@@ -1972,6 +1983,58 @@ mod tests {
                 line.strip_prefix(series)
                     .and_then(|sample| sample.trim().parse().ok())
             })
+        }
+
+        #[tokio::test]
+        async fn stream_terminations_count_wire_status_and_eof_but_exclude_local_cancellation()
+        -> eyre::Result<()> {
+            let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+            let handle = recorder.handle();
+            let _local_recorder = metrics::set_default_local_recorder(&recorder);
+            let server = JsonRpcTestServer::start([])?;
+            let (wire, events) =
+                start_pump(hydration_source(&server)?, STREAMING_HYDRATION_RETRY_POLICY);
+            drop(events);
+            tokio::time::timeout(EVENT_DEADLINE, wire.closed()).await?;
+            assert!(
+                !handle
+                    .render()
+                    .contains("zinder_mempool_stream_terminations_total")
+            );
+
+            for (status, label) in [
+                (Some(tonic::Status::aborted("lost changes")), "aborted"),
+                (
+                    Some(tonic::Status::unavailable("lost changes")),
+                    "unavailable",
+                ),
+                (
+                    Some(tonic::Status::deadline_exceeded("stalled")),
+                    "deadline_exceeded",
+                ),
+                (Some(tonic::Status::internal("unknown")), "other"),
+                (None, "eof"),
+            ] {
+                let (wire, mut events) =
+                    start_pump(hydration_source(&server)?, STREAMING_HYDRATION_RETRY_POLICY);
+                if let Some(status) = status {
+                    wire.send(Err(status)).await?;
+                    assert!(matches!(
+                        next_event(&mut events).await?,
+                        Err(SourceError::MempoolStreamUnavailable { .. })
+                    ));
+                }
+                drop(wire);
+                assert!(
+                    tokio::time::timeout(EVENT_DEADLINE, events.recv())
+                        .await?
+                        .is_none()
+                );
+                let series =
+                    format!("zinder_mempool_stream_terminations_total{{status=\"{label}\"}}");
+                assert_eq!(counter_sample(&handle.render(), &series), Some(1));
+            }
+            Ok(())
         }
 
         const RETRIES_SERIES: &str =

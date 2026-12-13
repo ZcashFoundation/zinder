@@ -2164,7 +2164,11 @@ pub(crate) async fn run_postgres_mempool_worker(
         )
         .await;
         drop(stream);
-        ready_signal.withdraw_certification();
+        if matches!(generation, Ok(MempoolGenerationEnd::TipChanged(_))) || cancel.is_cancelled() {
+            ready_signal.withdraw_certification();
+        } else {
+            ready_signal.withdraw_for_rebuild();
+        }
         mempool_writer.withdraw_snapshot_certification().await?;
         let delay = match generation? {
             MempoolGenerationEnd::TipChanged(observed_at) => {
@@ -2348,7 +2352,7 @@ async fn drive_postgres_mempool_generation(
             _ = heartbeat.tick() => {
                 if let Err(error) = lease.refresh().await {
                     tracing::warn!(target: "zinder::ingest", event = "postgres_mempool_heartbeat_failed", %error, "mempool heartbeat failed");
-                    ready_signal.withdraw_certification();
+                    ready_signal.withdraw_for_rebuild();
                     if stop_mempool_worker(&error) {
                         return Err(error);
                     }
@@ -2410,12 +2414,12 @@ async fn handle_postgres_mempool_event(
 ) -> Result<Option<MempoolGenerationEnd>, PostgresStoreError> {
     match next_ev {
         None => {
-            ready_signal.withdraw_certification();
+            ready_signal.withdraw_for_rebuild();
             Ok(Some(MempoolGenerationEnd::Reconnect))
         }
         Some(Err(error)) => {
             tracing::warn!(target: "zinder::ingest", event = "postgres_mempool_stream_failed", %error, "mempool stream failed");
-            ready_signal.withdraw_certification();
+            ready_signal.withdraw_for_rebuild();
             Ok(Some(MempoolGenerationEnd::Reconnect))
         }
         Some(Ok(MempoolSourceEvent::InitialSnapshotComplete { source_tip })) => {
@@ -2500,7 +2504,7 @@ async fn complete_postgres_mempool_snapshot(
         .await
     {
         tracing::warn!(target: "zinder::ingest", event = "postgres_mempool_snapshot_failed", %error, "mempool snapshot persist failed");
-        ready_signal.withdraw_certification();
+        ready_signal.withdraw_for_rebuild();
         if stop_mempool_worker(&error) {
             return Err(error);
         }
@@ -2552,7 +2556,7 @@ async fn apply_pg_mempool_delta(
         .await
     {
         tracing::warn!(target: "zinder::ingest", event = "postgres_mempool_delta_failed", %error, "mempool delta persist failed");
-        ready_signal.withdraw_certification();
+        ready_signal.withdraw_for_rebuild();
         if stop_mempool_worker(&error) {
             return Err(error);
         }

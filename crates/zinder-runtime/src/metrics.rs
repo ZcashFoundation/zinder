@@ -253,6 +253,12 @@ fn prometheus_builder() -> Result<PrometheusBuilder, BuildError> {
             ],
         )?
         .set_buckets_for_metric(
+            Matcher::Full("zinder_mempool_recovery_duration_seconds".to_owned()),
+            &[
+                0.25, 0.5, 1.0, 2.0, 3.0, 5.0, 10.0, 15.0, 30.0, 60.0, 120.0, 300.0, 600.0,
+            ],
+        )?
+        .set_buckets_for_metric(
             Matcher::Full(
                 crate::chain_tip_visibility::CHAIN_TIP_VISIBILITY_DELAY_METRIC.to_owned(),
             ),
@@ -326,6 +332,31 @@ mod tests {
             assert!(text.lines().any(|line| line == format!(
                 "zinder_wallet_serving_pair_publisher_generation_wait_duration_seconds_bucket{{le=\"{le}\"}} {count}"
             )));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn mempool_recovery_buckets_distinguish_retries_beyond_ten_seconds()
+    -> Result<(), super::BuildError> {
+        let recorder = prometheus_builder()?.build_recorder();
+        metrics::with_local_recorder(&recorder, || {
+            let recovery = metrics::histogram!("zinder_mempool_recovery_duration_seconds");
+            recovery.record(2.1);
+            recovery.record(42.0);
+        });
+        let rendered = recorder.handle().render();
+        for (le, count) in [
+            ("2", 0),
+            ("3", 1),
+            ("5", 1),
+            ("30", 1),
+            ("60", 2),
+            ("600", 2),
+        ] {
+            let sample =
+                format!("zinder_mempool_recovery_duration_seconds_bucket{{le=\"{le}\"}} {count}");
+            assert!(rendered.lines().any(|line| line == sample), "{rendered}");
         }
         Ok(())
     }

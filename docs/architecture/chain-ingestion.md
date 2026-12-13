@@ -785,6 +785,17 @@ and invalidated events. Mempool state is not part of block commits. Readers get 
 through the private control API. See
 [ADR-0012](../adrs/0012-mempool-topology-and-retention.md).
 
+Zebra's `MempoolChange` stream has no replay. On a stream error or unexpected
+end, ingest withdraws the live view and reconnects with backoff. It subscribes
+before fetching `getrawmempool` from the same node, buffers changes during
+hydration, and checks that the tip stayed stable. This assumes Zebra's mempool
+is active. During initial sync, an empty response alone cannot establish that.
+
+The snapshot can restore current membership even if a removal was missed.
+A transaction that entered and left during the gap may never be observed.
+The [mempool metrics](../reference/metrics.md#mempool) report stream
+terminations and how long it takes to certify a replacement.
+
 When a new snapshot replaces the served one, ingest appends events only for
 the transactions that left or joined: a removal for each transaction the node
 no longer lists, and an `Added` event for each new one. A removal the node
