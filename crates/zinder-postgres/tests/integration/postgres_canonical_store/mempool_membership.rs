@@ -275,6 +275,37 @@ async fn a_write_after_the_lease_lapsed_reports_the_lost_fence() -> Result<()> {
     env.cleanup().await
 }
 
+/// A delta that changes no rows still renews and fences the lease, as an empty
+/// delta does, so a caller that sends only such deltas keeps its lease.
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn deltas_that_change_nothing_keep_the_lease() -> Result<()> {
+    let env = PostgresTestEnv::setup("mempool_idempotent_deltas").await?;
+    let lease_ttl = Duration::from_secs(2);
+    let mut store = MembershipStore::open_with_lease(&env, lease_ttl).await?;
+    store.replace_snapshot(&[1]).await?;
+    let at = UnixTimestampMillis::new(1_700_000_002_000);
+    let unchanged = PostgresMempoolDelta {
+        added: vec![(store.entry(1)?, at)],
+        invalidated: Vec::new(),
+        mined: Vec::new(),
+    };
+
+    let deadline = tokio::time::Instant::now() + lease_ttl * 2;
+    while tokio::time::Instant::now() < deadline {
+        store.mempool.apply_delta(&unchanged, 100).await?;
+        tokio::time::sleep(lease_ttl / 4).await;
+    }
+
+    store.mempool.heartbeat().refresh().await?;
+    assert_eq!(
+        env.count_query("SELECT count(*) FROM {schema}.mempool_event")
+            .await?,
+        1
+    );
+    env.cleanup().await
+}
+
 #[derive(Clone, Copy)]
 enum MempoolWrite {
     Delta,
@@ -380,7 +411,11 @@ struct MembershipStore {
 
 impl MembershipStore {
     async fn open(env: &PostgresTestEnv) -> Result<Self> {
-        let (writer, reader, epoch) = open_mempool_store(env, Duration::from_secs(30)).await?;
+        Self::open_with_lease(env, Duration::from_secs(30)).await
+    }
+
+    async fn open_with_lease(env: &PostgresTestEnv, lease_ttl: Duration) -> Result<Self> {
+        let (writer, reader, epoch) = open_mempool_store(env, lease_ttl).await?;
         let mempool = writer.open_mempool_writer().await?;
         Ok(Self {
             writer,

@@ -860,12 +860,15 @@ expired or that a newer term holds it, the writer stops.
 The mempool worker holds a separate mempool lease for the same 30 seconds
 and renews it every 10 seconds. Renewals continue while the worker waits for
 its node, between source generations, and while it writes a source event to
-PostgreSQL. A mempool write checks the lease without locking it when it
-starts, and locks and checks it again in its final statement, just before it
-commits. A renewal therefore waits only for that final statement and the
-commit, not for the whole write. A write that
-waits on the database for longer than the lease therefore keeps the lease,
-and readers keep serving the certified mempool meanwhile. A renewal succeeds
+PostgreSQL. Renewals use a connection of their own outside the
+`storage.postgres.max_connections` pool, so a write that holds every pooled
+connection does not block them. A mempool write checks the lease without
+locking it when it starts, and locks, checks, and renews it in its final
+statement, just before it commits, even when it changes no rows. A renewal
+therefore waits only for that final statement and the commit, not for the
+whole write. A write that waits on the database for longer than the lease
+therefore keeps the lease, and readers keep serving the certified mempool
+meanwhile. A renewal succeeds
 only while its term holds an unexpired lease. If a renewal or a write finds
 that the lease expired or that a newer term holds it, ingest stops.
 

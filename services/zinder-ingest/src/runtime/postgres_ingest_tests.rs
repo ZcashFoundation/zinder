@@ -1328,8 +1328,30 @@ async fn postgres_mempool_worker_keeps_its_lease_through_a_node_outage() -> eyre
 #[tokio::test]
 #[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
 async fn postgres_mempool_worker_keeps_its_lease_while_a_write_waits() -> eyre::Result<()> {
-    let mut harness =
-        PostgresMempoolHarness::start("mempool_slow_write", Some(SHORT_WRITER_LEASE)).await?;
+    let harness = PostgresMempoolHarness::start_with("mempool_slow_write", |config| {
+        config.lease_ttl = SHORT_WRITER_LEASE;
+    })
+    .await?;
+    Box::pin(check_lease_kept_while_a_write_waits(harness)).await
+}
+
+/// The heartbeat renews the lease on a connection of its own, so a writer
+/// pool of one connection, which the waiting write holds, does not starve it.
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn postgres_mempool_worker_with_one_pooled_connection_keeps_its_lease_while_a_write_waits()
+-> eyre::Result<()> {
+    let harness = PostgresMempoolHarness::start_with("mempool_slow_write_one_conn", |config| {
+        config.lease_ttl = SHORT_WRITER_LEASE;
+        config.pool.max_connections = std::num::NonZeroU16::MIN;
+    })
+    .await?;
+    Box::pin(check_lease_kept_while_a_write_waits(harness)).await
+}
+
+async fn check_lease_kept_while_a_write_waits(
+    mut harness: PostgresMempoolHarness,
+) -> eyre::Result<()> {
     harness.certify_generation().await?;
     let lease = harness.mempool_lease().await?;
     let anchor = harness.latest_sequence().await?;
