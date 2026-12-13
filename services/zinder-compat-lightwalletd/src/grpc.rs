@@ -2416,25 +2416,35 @@ impl AddressUtxoMerge {
     }
 
     /// Reads the first output of every added address, up to
-    /// [`ADDRESS_UTXO_FIRST_READ_CONCURRENCY`] reads at once, and fails with
-    /// the error of the first address in request order whose read fails.
+    /// [`ADDRESS_UTXO_FIRST_READ_CONCURRENCY`] reads at once, in request
+    /// order. The first address in request order whose read or reply fails
+    /// fails the request at once, and the reads still in progress stop.
     async fn read_first_outputs(&mut self) -> Result<(), Status> {
+        let address_count = self.addresses.len();
         // Collected first, so the stream type names no closure: a closure over
         // the borrowed streams would make the handler future fail the `Send`
         // bound for every lifetime. Each read starts only when polled.
         let reads: Vec<_> = self
             .addresses
             .iter_mut()
-            .map(|merged| merged.outputs.next_with_tx_index())
+            .map(|merged| async move {
+                let next = merged.outputs.next_with_tx_index().await;
+                next_address_utxo_reply(&merged.address, next)
+            })
             .collect();
-        let firsts: Vec<_> = futures_util::StreamExt::buffered(
-            stream::iter(reads),
-            ADDRESS_UTXO_FIRST_READ_CONCURRENCY,
-        )
-        .collect()
-        .await;
-        for (address_position, first) in firsts.into_iter().enumerate() {
-            self.push_next_output(address_position, first)?;
+        let replies = {
+            let mut firsts = std::pin::pin!(futures_util::StreamExt::buffered(
+                stream::iter(reads),
+                ADDRESS_UTXO_FIRST_READ_CONCURRENCY,
+            ));
+            let mut replies = Vec::with_capacity(address_count);
+            while let Some(first) = firsts.next().await {
+                replies.push(first?);
+            }
+            replies
+        };
+        for (address_position, reply) in replies.into_iter().enumerate() {
+            self.queue_next_output(address_position, reply);
         }
         Ok(())
     }
@@ -2444,31 +2454,24 @@ impl AddressUtxoMerge {
             return Ok(());
         };
         let next = merged.outputs.next_with_tx_index().await;
-        self.push_next_output(address_position, next)
+        let reply = next_address_utxo_reply(&merged.address, next)?;
+        self.queue_next_output(address_position, reply);
+        Ok(())
     }
 
-    /// Queues the output an address's stream yielded next, if any, for the
-    /// merge.
-    fn push_next_output(
+    /// Queues the reply for the output an address's stream yielded next, if
+    /// any, for the merge.
+    fn queue_next_output(
         &mut self,
         address_position: usize,
-        next: Option<Result<(u32, TransparentUnspentOutput), QueryError>>,
-    ) -> Result<(), Status> {
-        let Some(merged) = self.addresses.get(address_position) else {
-            return Ok(());
-        };
-        match next {
-            Some(Ok((tx_index, utxo))) => {
-                let reply = lightwalletd_address_utxo(&merged.address, utxo)?;
-                self.next_outputs.push(Reverse(NextAddressUtxo {
-                    reply,
-                    address_position,
-                    tx_index,
-                }));
-                Ok(())
-            }
-            Some(Err(error)) => Err(status_from_query_error(&error)),
-            None => Ok(()),
+        reply: Option<(u32, lightwalletd::GetAddressUtxosReply)>,
+    ) {
+        if let Some((tx_index, reply)) = reply {
+            self.next_outputs.push(Reverse(NextAddressUtxo {
+                reply,
+                address_position,
+                tx_index,
+            }));
         }
     }
 
@@ -2518,6 +2521,21 @@ impl AddressUtxoMerge {
         outputs
             .sort_unstable_by(|left, right| left.block_order_key().cmp(&right.block_order_key()));
         Ok(outputs)
+    }
+}
+
+/// Converts the output an address's UTXO stream yielded next, if any, into
+/// the reply for `address` and the position of its transaction in the block.
+fn next_address_utxo_reply(
+    address: &str,
+    next: Option<Result<(u32, TransparentUnspentOutput), QueryError>>,
+) -> Result<Option<(u32, lightwalletd::GetAddressUtxosReply)>, Status> {
+    match next {
+        Some(Ok((tx_index, utxo))) => {
+            Ok(Some((tx_index, lightwalletd_address_utxo(address, utxo)?)))
+        }
+        Some(Err(error)) => Err(status_from_query_error(&error)),
+        None => Ok(None),
     }
 }
 
