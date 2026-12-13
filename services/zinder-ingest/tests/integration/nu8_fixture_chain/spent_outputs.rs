@@ -307,7 +307,7 @@ async fn recorded_spent_outputs_equal_a_walk_of_the_node_answers() -> TestResult
     // The default bound keeps every output, no bound reads each earlier
     // output from its creating block, and a tiny bound evicts constantly. A
     // one-byte run size ends every run after its first block, as dense
-    // blocks do.
+    // blocks do, and a resolver keeps its outputs across those runs.
     for (max_outputs, max_run_bytes) in [
         (
             DEFAULT_SPENT_OUTPUT_CACHE_MAX_OUTPUTS,
@@ -316,6 +316,7 @@ async fn recorded_spent_outputs_equal_a_walk_of_the_node_answers() -> TestResult
         (0, DEFAULT_SPENT_OUTPUT_RUN_MAX_BYTES),
         (4, DEFAULT_SPENT_OUTPUT_RUN_MAX_BYTES),
         (0, 1),
+        (DEFAULT_SPENT_OUTPUT_CACHE_MAX_OUTPUTS, 1),
     ] {
         let (store, _source) = chain
             .published_store(
@@ -399,6 +400,26 @@ async fn live_and_settled_blocks_read_identical_resolved_facts() -> TestResult {
     Ok(())
 }
 
+/// Checks that a visit of `recorded..=unrecorded` sees the recorded block,
+/// then fails at the unrecorded one.
+fn assert_visit_stops_at_unrecorded(
+    store: &RocksDbCanonicalStore,
+    recorded: BlockHeight,
+    unrecorded: BlockHeight,
+) {
+    let mut visited = Vec::new();
+    let visit =
+        store.visit_resolved_block_facts_in_range(chain_range(recorded, unrecorded), |block| {
+            visited.push(block.block_header.height);
+            Ok::<_, CanonicalStoreError>(())
+        });
+    assert!(matches!(
+        visit,
+        Err(CanonicalStoreError::SpentOutputsNotRecorded { height }) if height == unrecorded
+    ));
+    assert_eq!(visited, [recorded]);
+}
+
 #[tokio::test]
 async fn a_replaced_block_loses_its_record_until_the_new_block_is_recorded() -> TestResult {
     let chain = Nu8Chain::load()?;
@@ -448,6 +469,7 @@ async fn a_replaced_block_loses_its_record_until_the_new_block_is_recorded() -> 
         store.resolved_block_facts_in_range(chain_range(spend_height, spend_height)),
         Err(CanonicalStoreError::SpentOutputsNotRecorded { height }) if height == spend_height
     ));
+    assert_visit_stops_at_unrecorded(&store, parent_height, spend_height);
     assert_eq!(
         store.record_spent_outputs_through_visible_tip(&mut resolver)?,
         Some(spend_height)

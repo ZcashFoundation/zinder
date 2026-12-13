@@ -662,6 +662,23 @@ macro_rules! impl_canonical_typed_reads {
                 super::spent_outputs::read_resolved_block_facts_in_range(self, range)
             }
 
+            /// Visits the connected blocks in `range` in height order, each
+            /// with the output every input spends.
+            ///
+            /// This fails as
+            /// [`resolved_block_facts_in_range`](Self::resolved_block_facts_in_range)
+            /// does, after visiting the blocks below the failing one. It holds
+            /// one block's spent outputs at a time, so a caller that keeps
+            /// only part of each block, such as values instead of scripts,
+            /// bounds its memory by what it keeps.
+            pub fn visit_resolved_block_facts_in_range<E: From<CanonicalStoreError>>(
+                &self,
+                range: BlockHeightRange,
+                visitor: impl FnMut(zinder_core::ResolvedBlockFacts) -> Result<(), E>,
+            ) -> Result<(), E> {
+                super::spent_outputs::visit_resolved_block_facts_in_range(self, range, visitor)
+            }
+
             /// Reads the recorded spent outputs of each block at `heights`, in
             /// request order.
             ///

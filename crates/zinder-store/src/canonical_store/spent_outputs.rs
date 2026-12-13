@@ -754,24 +754,32 @@ pub(super) fn read_resolved_block_facts_in_range(
     store: &impl CanonicalServingRead,
     range: BlockHeightRange,
 ) -> Result<Vec<ResolvedBlockFacts>, CanonicalStoreError> {
+    let mut blocks = Vec::new();
+    visit_resolved_block_facts_in_range(store, range, |block| {
+        blocks.push(block);
+        Ok::<_, CanonicalStoreError>(())
+    })?;
+    Ok(blocks)
+}
+
+/// Visits `range` in height order, each block with every input's spent
+/// output, reading one block's record at a time.
+pub(super) fn visit_resolved_block_facts_in_range<E: From<CanonicalStoreError>>(
+    store: &impl CanonicalServingRead,
+    range: BlockHeightRange,
+    mut visitor: impl FnMut(ResolvedBlockFacts) -> Result<(), E>,
+) -> Result<(), E> {
     let ready = store.serving_ready_evidence();
-    let blocks = CanonicalReplayRangeScan::new(store.serving_context(), &ready, range)?
-        .map(|replay| replay.map(zinder_core::ValidatedCanonicalBlockReplay::into_facts))
-        .collect::<Result<Vec<_>, _>>()?;
-    let heights = blocks
-        .iter()
-        .map(|block| block.block_header.height)
-        .collect::<Vec<_>>();
-    let rows = read_rows(store, &heights)?;
-    blocks
-        .into_iter()
-        .zip(rows)
-        .map(|(block, row)| {
-            let height = block.block_header.height;
-            let row = row.ok_or(CanonicalStoreError::SpentOutputsNotRecorded { height })?;
-            resolve_block(block, row)
-        })
-        .collect()
+    for replay in CanonicalReplayRangeScan::new(store.serving_context(), &ready, range)? {
+        let block = replay?.into_facts();
+        let height = block.block_header.height;
+        let row = read_rows(store, &[height])?
+            .pop()
+            .flatten()
+            .ok_or(CanonicalStoreError::SpentOutputsNotRecorded { height })?;
+        visitor(resolve_block(block, row)?)?;
+    }
+    Ok(())
 }
 
 /// Reads the spent outputs recorded for each of `heights`, in request order.
