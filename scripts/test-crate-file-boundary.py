@@ -34,6 +34,8 @@ FILES = {
     "crates/b/fixtures/unit-test.json": "{}\n",
     "crates/b/src/helper.rs": "pub const HELPER: u8 = 1;\n",
     "crates/b/build.rs": "fn main() {}\n",
+    # A binary that shares the library's name.
+    "crates/b/src/main.rs": "fn main() {}\n",
     "crates/b/fixtures/build.json": "{}\n",
     "crates/a/build.rs": 'fn main() {\n    let _ = include_str!("../b/fixtures/build.json");\n}\n',
     "crates/b/examples/demo.rs": "fn main() {}\n",
@@ -72,14 +74,14 @@ FILES = {
 }
 
 EXPECTED = [
-    "a target a reads crates/b/fixtures/block one.json, a file of b",
-    "a target a reads crates/b/fixtures/linked.json, a file of b",
-    "a target a reads crates/b/fixtures/unit-test.json, a file of b",
-    "a target acceptance reads crates/b/Cargo.toml, a file of b",
-    "a target acceptance reads crates/b/src/helper.rs, a file of b",
-    "a target borrowed compiles crates/b/tests/borrowed.rs, a file of b",
-    "a target borrowed reads crates/b/tests/borrowed.rs, a file of b",
-    "a target build-script-build reads crates/b/fixtures/build.json, a file of b",
+    "a lib target a reads crates/b/fixtures/block one.json, a file of b",
+    "a lib target a reads crates/b/fixtures/linked.json, a file of b",
+    "a lib target a reads crates/b/fixtures/unit-test.json, a file of b",
+    "a test target acceptance reads crates/b/Cargo.toml, a file of b",
+    "a test target acceptance reads crates/b/src/helper.rs, a file of b",
+    "a test target borrowed compiles crates/b/tests/borrowed.rs, a file of b",
+    "a test target borrowed reads crates/b/tests/borrowed.rs, a file of b",
+    "a custom-build target build-script-build reads crates/b/fixtures/build.json, a file of b",
 ]
 
 
@@ -123,7 +125,7 @@ class ScratchWorkspace(unittest.TestCase):
         return result.returncode, errors
 
     def test_rejects_each_read_the_compiler_recorded(self):
-        self.assertEqual(self.boundary_check(), (1, EXPECTED))
+        self.assertEqual(self.boundary_check(), (1, sorted(EXPECTED)))
 
     def test_passes_once_each_read_is_removed(self):
         self.assertEqual(self.boundary_check()[0], 1)
@@ -140,16 +142,27 @@ class ScratchWorkspace(unittest.TestCase):
         # The library's unit tests, the integration tests, and the example
         # never compile, so the check cannot vouch for them.
         self.assertEqual(self.boundary_check("--workspace", "--lib"), (1, sorted([
-            "a target a reads crates/b/fixtures/block one.json, a file of b",
-            "a target a reads crates/b/fixtures/linked.json, a file of b",
-            "a target build-script-build reads crates/b/fixtures/build.json, a file of b",
-            "a target borrowed compiles crates/b/tests/borrowed.rs, a file of b",
-            missing("a target a", "test"),
-            missing("a target acceptance", "test"),
-            missing("b target b", "test"),
-            missing("b target borrowed", "test"),
-            missing("b target demo", "normal"),
+            "a lib target a reads crates/b/fixtures/block one.json, a file of b",
+            "a lib target a reads crates/b/fixtures/linked.json, a file of b",
+            "a custom-build target build-script-build reads crates/b/fixtures/build.json, a file of b",
+            "a test target borrowed compiles crates/b/tests/borrowed.rs, a file of b",
+            missing("a lib target a", "test"),
+            missing("a test target acceptance", "test"),
+            missing("b lib target b", "test"),
+            missing("b test target borrowed", "test"),
+            missing("b bin target b", "normal"),
+            missing("b bin target b", "test"),
+            missing("b example target demo", "normal"),
         ])))
+
+    def test_a_library_unit_does_not_cover_a_binary_of_the_same_name(self):
+        # `--lib --tests` compiles library b both ways but binary b only
+        # under `cfg(test)`.
+        code, errors = self.boundary_check("--workspace", "--lib", "--tests")
+        self.assertEqual(code, 1)
+        self.assertIn(missing("b bin target b", "normal"), errors)
+        self.assertNotIn(missing("b lib target b", "normal"), errors)
+        self.assertNotIn(missing("b lib target b", "test"), errors)
 
 
 if __name__ == "__main__":

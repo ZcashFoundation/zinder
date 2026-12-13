@@ -77,6 +77,11 @@ def dep_info_file(artifact):
     return None
 
 
+def describe(target):
+    """`target` as its kind and name, such as `bin target zinder`."""
+    return f"{','.join(target['kind'])} target {target['name']}"
+
+
 def is_within(path, directory):
     return path == directory or directory in path.parents
 
@@ -96,7 +101,9 @@ class Workspace:
             package["name"]: Path(package["manifest_path"]).resolve().parent
             for package in packages
         }
-        # Every (package id, target, compilation) the build must report.
+        # Every (package id, target kind, target, compilation) the build must
+        # report. A package's lib and bin may share a name, so the kind is
+        # part of the key.
         self.needed = set()
         self.errors = []
         for package in packages:
@@ -105,12 +112,12 @@ class Workspace:
                 owner = self.owner(root)
                 if owner not in (None, package["name"]):
                     self.errors.append(
-                        f"{package['name']} target {target['name']} compiles "
+                        f"{package['name']} {describe(target)} compiles "
                         f"{self.relative(root)}, a file of {owner}"
                     )
                     continue
                 for kind in compilations(target):
-                    self.needed.add((package["id"], target["name"], kind))
+                    self.needed.add((package["id"], describe(target), kind))
 
     def owner(self, path):
         """The member whose directory holds `path`, the deepest one first."""
@@ -137,23 +144,23 @@ def check(workspace, artifacts):
         package_id = artifact["package_id"]
         if package_id not in workspace.names:
             continue
-        package, target = workspace.names[package_id], artifact["target"]["name"]
+        package, target = workspace.names[package_id], describe(artifact["target"])
         kind = TEST if artifact["profile"]["test"] else NORMAL
         built.add((package_id, target, kind))
         dep_info = next(filter(None, map(dep_info_file, artifact["filenames"])), None)
         if dep_info is None:
-            errors.append(f"{package} target {target} has no dep-info beside its {kind} artifact")
+            errors.append(f"{package} {target} has no dep-info beside its {kind} artifact")
             continue
         for listed in dict.fromkeys(dependencies(dep_info)):
             path = workspace.checked_path(listed)
             owner = path and workspace.owner(path)
             if owner not in (None, package):
                 errors.append(
-                    f"{package} target {target} reads {workspace.relative(path)}, a file of {owner}"
+                    f"{package} {target} reads {workspace.relative(path)}, a file of {owner}"
                 )
     for package_id, target, kind in workspace.needed - built:
         errors.append(
-            f"{workspace.names[package_id]} target {target} was not compiled for its {kind} "
+            f"{workspace.names[package_id]} {target} was not compiled for its {kind} "
             f"compilation; the check needs `cargo check {' '.join(BUILD)}`"
         )
     return sorted(set(errors))
