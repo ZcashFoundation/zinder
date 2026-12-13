@@ -3,6 +3,7 @@
 
   check    Check CPU, memory, storage, and configuration offline.
   start    Sync published data and serve encrypted queries.
+  alive    Check that the server answers and all five products are running.
   ready    Check all five products and show cache size while waiting.
   probe    Run encrypted lookups against public test records.
 """
@@ -58,21 +59,38 @@ def check_host():
         sys.exit(f"PIR needs writable {STATE} on a 500 GB filesystem with at least {free_gib} GiB free")
 
 
-def readiness_report():
+def management_report(path, statuses):
     with closing(HTTPConnection("127.0.0.1", 18081, timeout=3)) as connection:
-        connection.request("GET", "/ready")
+        connection.request("GET", path)
         response = connection.getresponse()
-        if response.status not in (200, 503):
-            sys.exit(f"/ready returned HTTP {response.status}")
+        if response.status not in statuses:
+            sys.exit(f"{path} returned HTTP {response.status}")
         body = response.read(METADATA_LIMIT + 1)
         if len(body) > METADATA_LIMIT:
-            sys.exit("/ready response exceeds 2 MiB")
+            sys.exit(f"{path} response exceeds 2 MiB")
         return response.status, json.loads(body)
+
+
+def alive():
+    try:
+        _, report = management_report("/health", (200,))
+    except ConnectionRefusedError:
+        sys.exit("PIR query server is not listening. Check docker compose logs pir")
+    products = report.get("products") if isinstance(report, dict) else None
+    if not isinstance(products, dict):
+        sys.exit("PIR health report has no products")
+    stopped = sorted(
+        name for name in PRODUCTS
+        if not isinstance(products.get(name), dict) or products[name].get("phase") != "running"
+    )
+    if stopped:
+        sys.exit(f"PIR is not running {', '.join(stopped)}. Check the replica logs before restarting")
+    print("All five PIR products are running")
 
 
 def ready():
     try:
-        status, report = readiness_report()
+        status, report = management_report("/ready", (200, 503))
     except ConnectionRefusedError:
         sys.exit("PIR waiting for the query server to start. Check docker compose logs pir if this persists")
     products = report["products"]
@@ -95,6 +113,8 @@ def ready():
 
 
 def run(action):
+    if action == "alive":
+        return alive()
     if action == "ready":
         return ready()
     address = socket.gethostbyname(socket.gethostname())
@@ -116,7 +136,7 @@ def run(action):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("action", choices=("check", "start", "ready", "probe"))
+    parser.add_argument("action", choices=("check", "start", "alive", "ready", "probe"))
     args = parser.parse_args()
     try:
         run(args.action)

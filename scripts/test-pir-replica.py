@@ -75,6 +75,47 @@ class PirReplica(unittest.TestCase):
         with self.assertRaisesRegex(SystemExit, "waiting for the query server to start"):
             replica.run("ready")
 
+    @patch.object(replica, "cached_mib")
+    @patch.object(replica, "HTTPConnection")
+    def test_health_requires_every_product_running_but_not_ready(self, management, cached):
+        loading = {"phase": "running", "ready": False}
+        products = dict.fromkeys(PRODUCTS, loading)
+        respond(management, {"ready": False, "products": products})
+        with patch("builtins.print"):
+            replica.run("alive")
+        management.return_value.request.assert_called_with("GET", "/health")
+        for name in PRODUCTS:
+            for state in (None, "not a product", dict(loading, phase="failed"), dict(loading, phase="stopping")):
+                with self.subTest(product=name, state=state):
+                    changed = products.copy()
+                    if state is None:
+                        del changed[name]
+                    else:
+                        changed[name] = state
+                    respond(management, {"ready": False, "products": changed})
+                    with self.assertRaisesRegex(SystemExit, f"PIR is not running {name}\\."):
+                        replica.run("alive")
+        for report in ([], {}, {"products": []}):
+            respond(management, report)
+            with self.assertRaisesRegex(SystemExit, "no products"):
+                replica.run("alive")
+        for status in (503, 500, 404):
+            respond(management, {"ready": True, "products": products}, status)
+            with self.assertRaisesRegex(SystemExit, f"/health returned HTTP {status}"):
+                replica.run("alive")
+        response = management.return_value.getresponse.return_value
+        response.status = 200
+        response.read.return_value = b"{"
+        with self.assertRaises(ValueError):
+            replica.run("alive")
+        response.read.return_value = b" " * (replica.METADATA_LIMIT + 1)
+        with self.assertRaisesRegex(SystemExit, "exceeds 2 MiB"):
+            replica.run("alive")
+        management.return_value.request.side_effect = ConnectionRefusedError()
+        with self.assertRaisesRegex(SystemExit, "not listening"):
+            replica.run("alive")
+        cached.assert_not_called()
+
     @patch.object(replica, "cached_mib", return_value=1250)
     @patch.object(replica, "HTTPConnection")
     def test_readiness_requires_every_product_running_and_ready(self, management, cached):

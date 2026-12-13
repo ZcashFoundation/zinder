@@ -216,9 +216,10 @@ if [[ -n "$compose_contract" ]]; then
         and .platform == "linux/amd64" and (.cpus | tonumber) >= 16
         and (.mem_limit | tonumber) >= 98784247808 and .memswap_limit == .mem_limit
         and .healthcheck.disable != true
-        and .healthcheck.test == ["CMD", "pir-replica", "ready"])
+        and .healthcheck.start_period == "30s"
+        and .healthcheck.test == ["CMD", "pir-replica", "alive"])
     ' "$compose_contract" >/dev/null || {
-      echo "PIR admission rejected: isolate the replica, publish only the loopback wallet port, and retain resource and readiness checks" >&2
+      echo "PIR admission rejected: isolate the replica, publish only the loopback wallet port, and retain resource and health checks" >&2
       exit 1
     }
     exit 0

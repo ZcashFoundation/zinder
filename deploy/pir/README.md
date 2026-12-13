@@ -59,12 +59,29 @@ docker compose logs --tail 20 pir
 
 The first command names the products still loading and shows the cache
 size in MiB. It exits zero once all five are ready. A cold start can take
-hours. After the three-hour startup grace period, Docker may show
-`unhealthy` while the replica continues downloading. A publisher update
-can also cause a temporary `404` in the logs. The replica retries and reuses
-verified files. Let it continue while the cache grows. If a product fails
-or progress stops, check disk space, publisher access, and the logs
-before restarting.
+hours. A publisher update can also cause a temporary `404` in the logs.
+The replica retries and reuses verified files. Let it continue while the
+cache grows. If a product fails or progress stops, check disk space,
+publisher access, and the logs before restarting.
+
+| Check | What a pass means |
+| --- | --- |
+| Docker health | The server answers and runs all five products. |
+| `pir-replica ready` | All five products report ready at that moment. |
+| `pir-replica probe` | Encrypted queries return the expected test answers. |
+| `zinder pir check` | Both transparent publications match the sync tip and the recent display bucket meets the privacy minimum. |
+
+Docker runs `pir-replica alive` with a 30-second startup grace period.
+The check fails if the server stops answering or a product is missing,
+failed, or stopping. A healthy container can still return `503` or serve
+stale data during a download or refresh. Verify readiness, encrypted
+queries, and coverage before routing wallet traffic to the replica.
+
+After startup, `pir-replica ready` can exit nonzero on a healthy replica
+while a product loads a new publication. Some products answer queries
+during this refresh. If the same product keeps appearing in the output
+for many blocks, check its logs and publisher access. Then run the
+checks in [Verify the wallet endpoint](#verify-the-wallet-endpoint).
 
 The replica follows new Enhance shards automatically. It reserves IDs 0
 through 5 and loads only published shards. Subject to its memory budget,

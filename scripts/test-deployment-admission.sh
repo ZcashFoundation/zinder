@@ -151,7 +151,8 @@ for mutation in '.ports[0].host_ip = "0.0.0.0"' '.ports[0].target = 18081' \
                 '.ports[0].published = "8080"' '.volumes[0].type = "bind"' '.volumes[0].read_only = true' \
                 'del(.tmpfs)' 'del(.stop_grace_period)' '.environment.ZINDER_NETWORK = "zcash-mainnet"' \
                 '.user = "0:0"' 'del(.healthcheck)' '.healthcheck.disable = true' 'del(.mem_limit)' \
-                'del(.restart)'; do
+                'del(.restart)' '.healthcheck.start_period = "3h0m0s"' \
+                '.healthcheck.test = ["CMD", "pir-replica", "ready"]'; do
   jq ".services.pir |= ($mutation)" "$pir_compose" >"$temporary_directory/invalid-pir.json"
   expect_rejected_because "PIR service with $mutation" "PIR admission rejected" \
     --pir-compose-contract "$temporary_directory/invalid-pir.json"
