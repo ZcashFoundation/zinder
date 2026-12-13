@@ -64,7 +64,6 @@ tokio-util.workspace = true
 tonic.workspace = true
 tonic-types.workspace = true
 zcash_primitives.workspace = true
-zcash_transparent.workspace = true
 zebra-chain.workspace = true
 zinder-client.workspace = true
 zinder-query.workspace = true

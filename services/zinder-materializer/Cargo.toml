@@ -32,7 +32,6 @@ zinder-store.workspace = true
 rustix.workspace = true
 
 [dev-dependencies]
-async-trait.workspace = true
 eyre.workspace = true
 metrics-exporter-prometheus.workspace = true
 rust-rocksdb.workspace = true

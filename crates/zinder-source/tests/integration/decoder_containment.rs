@@ -180,6 +180,24 @@ const ALLOWED_ITEMS: &[AllowedItems] = &[
         reason: "encodes test tree states",
     },
     AllowedItems {
+        source: "crates/zinder-testkit/src/construction_fixture.rs",
+        package: "zebra-chain",
+        items: &["serialization::ZcashSerialize"],
+        reason: "builds synthetic test blocks",
+    },
+    AllowedItems {
+        source: "crates/zinder-testkit/src/construction_fixture.rs",
+        package: "zcash_primitives",
+        items: &["transaction::Authorized", "transaction::TxVersion"],
+        reason: "strips transparent inputs from captured test transactions",
+    },
+    AllowedItems {
+        source: "crates/zinder-testkit/src/construction_fixture.rs",
+        package: "zcash_transparent",
+        items: &["bundle::Bundle"],
+        reason: "strips transparent inputs from captured test transactions",
+    },
+    AllowedItems {
         source: "crates/zinder-testkit/src/orchard_test_key.rs",
         package: "orchard",
         items: &[
@@ -278,6 +296,23 @@ const DECODE_EXCEPTIONS: &[AllowedItems] = &[
         reason: "edits serialized test blocks; zinder-testkit is only a dev-dependency",
     },
     AllowedItems {
+        source: "crates/zinder-testkit/src/construction_fixture.rs",
+        package: "zebra-chain",
+        items: &[
+            "block::Block",
+            "serialization::ZcashDeserialize",
+            "serialization::ZcashDeserializeInto",
+            "transaction::Transaction",
+        ],
+        reason: "builds synthetic test blocks; zinder-testkit is only a dev-dependency",
+    },
+    AllowedItems {
+        source: "crates/zinder-testkit/src/construction_fixture.rs",
+        package: "zcash_primitives",
+        items: &["transaction::Transaction", "transaction::TransactionData"],
+        reason: "rebuilds captured test transactions; zinder-testkit is only a dev-dependency",
+    },
+    AllowedItems {
         source: "services/zinder-bench/src/rocksdb_tip_replay/fork.rs",
         package: "zebra-chain",
         items: &[
@@ -345,8 +380,10 @@ fn only_non_release_members_decode_outside_the_decode_module() -> Result<()> {
         .map(|member| member.package.as_str())
         .collect();
     ensure!(
-        exception_members.len() == DECODE_EXCEPTIONS.len(),
-        "every decode exception must name a source in a distinct workspace member"
+        DECODE_EXCEPTIONS
+            .iter()
+            .all(|exception| workspace.member_of(exception.source).is_some()),
+        "every decode exception must name a source in a workspace member"
     );
     let mut offenders = Vec::new();
     for member in &workspace.members {

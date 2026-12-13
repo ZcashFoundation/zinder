@@ -6729,7 +6729,6 @@ dependencies = [
  "tonic-types",
  "tracing",
  "zcash_primitives",
- "zcash_transparent",
  "zebra-chain",
  "zinder-client",
  "zinder-core",
@@ -6768,7 +6767,6 @@ dependencies = [
 name = "zinder-materializer"
 version = "0.40.1"
 dependencies = [
- "async-trait",
  "clap",
  "eyre",
  "metrics",
