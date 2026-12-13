@@ -105,9 +105,9 @@ const ADDRESS_UTXO_MIN_FIRST_PAGE_SIZE: NonZeroU16 = NonZeroU16::MIN.saturating_
 /// Most first storage reads one UTXO request runs at once.
 ///
 /// A request reads the first output of each distinct address before it sends
-/// a row. Running these reads together bounds a many-address request's
-/// latency by the slowest read instead of their sum, and the bound keeps one
-/// request from taking more than this many blocking-pool threads.
+/// a row. Running these reads together makes a request wait for about one
+/// read per this many addresses instead of one per address, and the bound
+/// keeps one request from taking more than this many blocking-pool threads.
 const ADDRESS_UTXO_FIRST_READ_CONCURRENCY: usize = 16;
 /// Most distinct transactions one `GetMempoolStream` sends between tip changes.
 ///

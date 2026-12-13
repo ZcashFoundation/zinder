@@ -1820,8 +1820,8 @@ async fn address_utxos_read_each_address_of_a_small_request_in_one_page() -> eyr
 
 /// A many-address request reads its addresses' first outputs together.
 ///
-/// Its latency then follows the slowest first read rather than the sum of
-/// all of them, and it never has more than 16 of those reads in progress.
+/// It then waits for about one read per 16 addresses rather than one per
+/// address, and it never has more than 16 of those reads in progress.
 #[tokio::test]
 async fn address_utxos_read_the_first_outputs_of_many_addresses_together() -> eyre::Result<()> {
     const ADDRESSES: u32 = 40;

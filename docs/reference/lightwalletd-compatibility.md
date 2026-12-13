@@ -530,8 +530,8 @@ Both methods return confirmed unspent outputs mined at or above
 `startHeight`, ordered by block height, transaction position within the block,
 and output index. A repeated address counts once. Mempool state is excluded.
 In wallet serving, a request reads the first output of up to 16 of its
-addresses at once before it sends a row, so a request that lists many
-addresses waits about as long as its slowest first read.
+addresses at once before it sends a row, so it waits for about one storage
+read per 16 addresses it lists rather than one per address.
 
 A positive `maxEntries` caps the output count. If the next height would exceed
 the limit, the page ends before that height. An exact fit includes the whole
