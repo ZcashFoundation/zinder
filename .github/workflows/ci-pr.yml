@@ -782,14 +782,14 @@ jobs:
         run: cargo llvm-cov --workspace --all-features --no-report
 
   mutation:
-    name: mutation (shard ${{ matrix.shard }}/4)
+    name: mutation (shard ${{ matrix.shard }}/8)
     if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.extended)
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 180
     strategy:
       fail-fast: false
       matrix:
-        shard: [0, 1, 2, 3]
+        shard: [0, 1, 2, 3, 4, 5, 6, 7]
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -803,14 +803,19 @@ jobs:
 
       - name: Mutate critical contracts
         env:
-          MUTATION_SHARD: ${{ matrix.shard }}/4
+          MUTATION_SHARD: ${{ matrix.shard }}/8
+        # --timeout would also limit the unmutated baseline, which runs the
+        # tests of every package in the shard. The baseline instead runs
+        # without a test limit, and each mutant gets three times the baseline
+        # test time, at least 180 s, because three mutants share the runner.
         run: |
           cargo mutants \
             --workspace \
             --all-features \
             --cap-lints true \
             --jobs 3 \
-            --timeout 180 \
+            --minimum-test-timeout 180 \
+            --timeout-multiplier 3 \
             --shard "${MUTATION_SHARD:-0/1}" \
             --file crates/zinder-store/src/canonical_store/live_commit.rs \
             --file crates/zinder-store/src/canonical_store/live_replacement.rs \
