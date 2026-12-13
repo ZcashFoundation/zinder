@@ -7,7 +7,8 @@ use tonic::{Request, Response, Status};
 use zinder_core::{
     BlockFinalNoteCommitmentRoots as CoreFinalRoots, BlockHash, BlockHeight, BlockHeightRange,
     BlockId, CanonicalBlockFacts, CanonicalTransactionFacts, ChainEpoch, NetworkUpgradeActivations,
-    TransactionId, TransactionLocation, TransparentOutPoint, block_spent_outpoints,
+    TransactionId, TransactionLocation, TransparentLock, TransparentOutPoint,
+    block_spent_outpoints,
     wire::{decode_rpc_block_hash_hex, encode_height_key_ascending, encode_rpc_transaction_id_hex},
 };
 use zinder_materialized_views::MaterializedViewRead;
@@ -296,7 +297,10 @@ async fn read_recorded_block_prevouts(
             .into_iter()
             .zip(record.spent_outputs)
             .map(|(outpoint, spent)| {
-                let script_pub_key = spent.lock.script_pub_key().map(<[u8]>::to_vec);
+                let script_pub_key = match spent.lock {
+                    TransparentLock::Script { script_pub_key } => Some(script_pub_key),
+                    TransparentLock::PostQuantum { .. } => None,
+                };
                 (outpoint, (spent.value_zat, script_pub_key))
             })
             .collect(),
