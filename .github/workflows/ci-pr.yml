@@ -247,6 +247,10 @@ jobs:
       - name: Check canonical store defaults across runtimes
         run: python3 scripts/test-canonical-storage-defaults.py
 
+      # Reads the dep-info the archive build leaves in target/debug.
+      - name: Check that no crate reads another crate's files
+        run: python3 -B scripts/check-crate-file-boundary.py
+
       - name: Upload the test archive
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

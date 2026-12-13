@@ -251,6 +251,7 @@ Answer these questions in order. The first "yes" decides.
   `scripts/check-dependency-boundary.py` holds the tier table and enforces
   these rules over the dependency graph. It does not read source code.
   `scripts/check-crate-file-boundary.py` closes the edge the graph cannot
-  show: no Rust file includes or reads another crate's file by path, so
-  shared test fixtures live in `zinder-testkit`.
+  show: from the compiler's dep-info, it rejects any crate that compiles or
+  includes another crate's file, so shared test fixtures live in
+  `zinder-testkit`.
 - **Explorer state is never required for wallet serving.**

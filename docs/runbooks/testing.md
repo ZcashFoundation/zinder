@@ -83,7 +83,7 @@ Run these in addition to the default gate when your change touches the area.
 | --- | --- |
 | `zinder-core`, `zinder-proto`, `zinder-client`, their manifests, or generated protocol files | `scripts/verify-sdk-packages.sh` |
 | A crate's dependencies or a new workspace package | `python3 -B scripts/test-dependency-boundary.py` |
-| A path a Rust file includes or reads, or `scripts/check-crate-file-boundary.py` | `python3 -B scripts/test-crate-file-boundary.py` |
+| A file a crate includes, or `scripts/check-crate-file-boundary.py` | `python3 -B scripts/check-crate-file-boundary.py` after building the affected tests, and `python3 -B scripts/test-crate-file-boundary.py` |
 | The PostgreSQL benchmark path or its driver dependencies | The [PostgreSQL gate](#postgresql-gate) |
 | Storage commit paths, parsers, or the canonical live commit, replacement, or event lifecycle | The [heavy probes](#heavy-probes) |
 | Node-facing code | The [live tests](#live-tests) on Regtest |
@@ -285,9 +285,11 @@ them, so they must not depend on build-machine paths:
   that feature on the consumer's `zinder-testkit` dev-dependency.
 - Never include or read another crate's file by path, whether through
   `#[path]`, `include_str!`, or a path joined to `CARGO_MANIFEST_DIR`.
-  `scripts/check-crate-file-boundary.py` rejects such a path in any Rust file.
-  Workspace files outside every crate, such as `docs/` and `deploy/`, stay
-  readable.
+  After the `test build` job builds the archive,
+  `scripts/check-crate-file-boundary.py` reads the dep-info rustc wrote for
+  each unit and rejects any file it opened inside another crate. Workspace
+  files outside every crate, such as `docs/` and `deploy/`, stay readable.
+  Files read at run time are not in dep-info, so review those by hand.
 
 Process-crash tests kill a real writer at a named point inside a commit, then
 reopen the store and assert it holds exactly one complete batch. To cover a
