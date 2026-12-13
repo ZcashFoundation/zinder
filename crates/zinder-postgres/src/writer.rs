@@ -1330,6 +1330,12 @@ impl PostgresCanonicalWriter {
             self.visible_epoch.visible_tip_height,
             self.visible_epoch.visible_tip_hash,
         );
+        if !observed_activations.preserves_through(self.schedule.activations(), tip.height) {
+            return Err(PostgresStoreError::NetworkUpgradeScheduleConflict {
+                admitted_revision: self.schedule.revision(),
+                canonical_tip_height: tip.height,
+            });
+        }
         let next_schedule = self
             .schedule
             .next_revision(tip, observed_activations.clone())

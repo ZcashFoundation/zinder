@@ -797,6 +797,26 @@ pub enum CanonicalStoreError {
         requested_window_blocks: u32,
     },
 
+    /// The node's activation table differs from the admitted schedule at or
+    /// below the visible tip, so the writer refuses to open the store.
+    ///
+    /// The stored blocks were parsed under the admitted activations. A node on
+    /// a chain that shares this network's genesis but activates upgrades
+    /// differently, such as a test fork copied from public Testnet, is refused
+    /// here and needs its own data directory.
+    #[error(
+        "canonical store admission refused for {path:?}: node activation table differs from admitted schedule revision {admitted_revision} at or below canonical tip {tip}; a chain that activates upgrades differently needs its own data directory",
+        tip = .canonical_tip_height.value()
+    )]
+    NetworkUpgradeScheduleConflict {
+        /// Existing path that was inspected and left unchanged.
+        path: PathBuf,
+        /// Schedule revision the store admitted.
+        admitted_revision: u64,
+        /// Visible tip height through which the tables must agree.
+        canonical_tip_height: BlockHeight,
+    },
+
     /// The admitted store lacks data or history required by a reader.
     #[error(
         "canonical store at {path:?} lacks required {kind:?} coverage (required from {required_from:?}, available from {available_from:?})"

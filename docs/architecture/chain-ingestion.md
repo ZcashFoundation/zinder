@@ -770,6 +770,19 @@ Ingest requires one of these genesis hashes, so it refuses to start on a Zebra
 or Zakura test network with its own genesis block, checkpointed builds
 included.
 
+A chain that keeps a network's genesis block but activates upgrades
+differently, such as a test fork copied from public Testnet that activates
+NU8, is indistinguishable from that network by genesis. Give such a fork its
+own data directory, never a store built from the public network. Ingest
+guards an existing store only through its admitted activation schedule:
+
+- When the node's table differs from the admitted schedule at or below the
+  store's tip, ingest refuses to open the store and leaves it unchanged. The
+  error reads `node activation table differs from admitted schedule revision`.
+- When the tables differ only above the store's tip, the fork's table looks
+  like a node release that announces an upgrade. Ingest admits it as a new
+  schedule revision and follows the fork from then on.
+
 ## Invariants
 
 - Only `zinder-ingest` opens the canonical store for writes.

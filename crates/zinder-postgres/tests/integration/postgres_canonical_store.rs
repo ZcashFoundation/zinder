@@ -2035,6 +2035,81 @@ async fn failed_publication_and_ready_admission_release_the_writer_lease() -> Re
     env.cleanup().await
 }
 
+/// A node on a fork that shares the Testnet genesis but activates NU8 at or
+/// below the store's tip is refused when the writer opens the store, and the
+/// store keeps its tip and schedule.
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn ready_admission_refuses_a_fork_that_activates_an_upgrade_by_the_tip() -> Result<()> {
+    let env = PostgresTestEnv::setup("fork_schedule").await?;
+    let public = NetworkUpgradeActivations::new(
+        Network::ZcashTestnet,
+        sample_regtest_upgrade_activations().activations().to_vec(),
+    )?;
+    let network = public.network();
+    let blocks = build_synthetic_chain(network, 2, 1, false)?;
+    let tip = BlockId::new(BlockHeight::new(2), blocks[1].facts.block_header.block_hash);
+    let reorg = CanonicalReorgPolicy::new(10)?;
+    let plan = CanonicalStoreBuildPlan::complete(&public, 0, tip, RawBlobRetention::None, reorg)?;
+    let mut builder = PostgresCanonicalBuilder::begin_construction(
+        env.writer_config("publisher", 2, Duration::from_secs(60)),
+        plan,
+        CURSOR_AUTH_KEY,
+    )
+    .await?;
+    builder.bulk_load_blocks(blocks, Vec::new()).await?;
+    let (writer, _) = builder
+        .finish_baseline(tip, UnixTimestampMillis::new(1), &public)
+        .await?;
+    let fence = writer.event_fence();
+    writer.release_lease().await?;
+
+    let mut fork_entries = public.activations().to_vec();
+    fork_entries.push(zinder_core::NetworkUpgradeActivation {
+        branch_id: ConsensusBranchId::new(0x42e1_3092),
+        activation_height: tip.height,
+        name: "NU8".to_owned(),
+    });
+    let fork = NetworkUpgradeActivations::new(network, fork_entries)?;
+    let refused = PostgresCanonicalWriter::open_ready(
+        env.writer_config("fork", 2, Duration::from_secs(60)),
+        network,
+        RawBlobRetention::None,
+        reorg,
+        &fork,
+    )
+    .await;
+    assert!(
+        matches!(
+            &refused,
+            Err(PostgresStoreError::NetworkUpgradeScheduleConflict {
+                admitted_revision: 1,
+                canonical_tip_height,
+            }) if *canonical_tip_height == tip.height
+        ),
+        "{:?}",
+        refused.err()
+    );
+
+    let reopened = PostgresCanonicalWriter::open_ready(
+        env.writer_config("public", 2, Duration::from_secs(60)),
+        network,
+        RawBlobRetention::None,
+        reorg,
+        &public,
+    )
+    .await?;
+    assert_eq!(reopened.event_fence(), fence);
+    reopened.release_lease().await?;
+    let (_, snapshot, _) = PostgresCanonicalReader::open(env.reader_config(network, false)).await?;
+    let schedule = snapshot
+        .network_upgrade_schedule()
+        .ok_or_else(|| eyre!("the store must keep its admitted schedule"))?;
+    assert_eq!(schedule.revision(), 1);
+    assert_eq!(schedule.activations(), &public);
+    env.cleanup().await
+}
+
 #[tokio::test]
 #[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
 async fn construction_refuses_a_writer_missing_truncate_privilege() -> Result<()> {
