@@ -682,10 +682,11 @@ macro_rules! impl_canonical_typed_reads {
             /// Reads the recorded spent outputs of each block at `heights`, in
             /// request order.
             ///
-            /// A height outside the retained visible chain, or whose spent
-            /// outputs are not recorded yet, reads as `None`. A block that
-            /// spends an output created below the retained history fails with
-            /// [`CanonicalStoreError::SpentOutputBelowRetainedFloor`].
+            /// A height outside the retained visible chain, whose spent
+            /// outputs are not recorded yet, or whose block spends an output
+            /// created below the retained history reads as `None`. A record
+            /// that names another block than the store holds at its height
+            /// fails with [`CanonicalStoreError::SpentOutputRecordInvalid`].
             pub fn block_spent_outputs_at_heights(
                 &self,
                 heights: &[BlockHeight],
@@ -693,8 +694,30 @@ macro_rules! impl_canonical_typed_reads {
                 super::spent_outputs::read_block_spent_outputs_at_heights(self, heights)
             }
 
+            /// Reads the recorded spent outputs of the block at `height`,
+            /// keeping their scripts only while they fit `max_script_bytes`.
+            ///
+            /// The read stops at the first script that does not fit, as
+            /// [`BlockSpentOutputsWithinBudget`](zinder_core::BlockSpentOutputsWithinBudget)
+            /// describes, and reads no script past it. The height reads and
+            /// fails as
+            /// [`block_spent_outputs_at_heights`](Self::block_spent_outputs_at_heights)
+            /// reads it.
+            pub fn block_spent_outputs_within_budget(
+                &self,
+                height: BlockHeight,
+                max_script_bytes: u64,
+            ) -> Result<Option<zinder_core::BlockSpentOutputsWithinBudget>, CanonicalStoreError>
+            {
+                super::spent_outputs::read_block_spent_outputs_within_budget(
+                    self,
+                    height,
+                    max_script_bytes,
+                )
+            }
+
             /// Reads the values of the outputs recorded for each block at
-            /// `heights`, in request order, without decoding their scripts.
+            /// `heights`, in request order, without reading their scripts.
             ///
             /// Heights read and fail as
             /// [`block_spent_outputs_at_heights`](Self::block_spent_outputs_at_heights)
@@ -764,7 +787,7 @@ pub(super) fn read_block_header_at(
     .transpose()
 }
 
-fn read_block_headers_at(
+pub(super) fn read_block_headers_at(
     store: &impl CanonicalServingRead,
     heights: &[BlockHeight],
 ) -> Result<Vec<Option<BlockHeaderArtifact>>, CanonicalStoreError> {

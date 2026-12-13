@@ -38,6 +38,8 @@ mod secondary_tests;
 mod served_tree_state;
 mod settled_prefix;
 pub(crate) mod settled_segments;
+#[cfg(test)]
+mod spent_output_record_tests;
 mod spent_outputs;
 #[cfg(test)]
 mod stored_checkpoint_check_tests;

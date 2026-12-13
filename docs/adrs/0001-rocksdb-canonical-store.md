@@ -29,7 +29,7 @@ The candidates were RocksDB through `rust-rocksdb`, `fjall`, `redb`, and LMDB th
 
 ## Evidence
 
-- 2026-12-13. Decisions 2 and 5 add the `block_spent_outputs` family in Canonical Schema v5, which records the outputs each block spends after the block commits.
+- 2026-12-13. Decisions 2 and 5 add the `block_spent_outputs` and `block_spent_output_scripts` families in Canonical Schema v5, which record the outputs each block spends after the block commits.
 
 - Decision 1 is a judgment. Separate versions let a projection change without rewriting canonical history. A projection change that also requires different canonical facts reopens that boundary.
 

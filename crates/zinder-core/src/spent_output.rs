@@ -55,6 +55,34 @@ pub struct BlockSpentOutputValues {
     pub values_zat: Vec<u64>,
 }
 
+/// The outputs one block's inputs spend, keeping their scripts only while
+/// they fit a byte budget.
+///
+/// Outputs come in the order [`block_spent_outpoints`] lists the block's
+/// outpoints, and their scripts count against the budget in that order. The
+/// first script that does not fit ends the budget: that output and every
+/// later one with a script carry no lock. Values and post-quantum locks are
+/// always kept.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BlockSpentOutputsWithinBudget {
+    /// The spending block.
+    pub block: BlockId,
+    /// One spent output per outpoint the block spends.
+    pub spent_outputs: Vec<SpentOutputWithinBudget>,
+}
+
+/// One output of [`BlockSpentOutputsWithinBudget`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SpentOutputWithinBudget {
+    /// Value of the spent output in zatoshis.
+    pub value_zat: u64,
+    /// The spent output's lock, or `None` when its script did not fit the
+    /// budget.
+    pub lock: Option<TransparentLock>,
+    /// Height of the block that mined the spent output.
+    pub created_height: BlockHeight,
+}
+
 /// Returns every outpoint `block` spends, in the order a block's spent-output
 /// record lists them, with the kind of input that spends it.
 ///

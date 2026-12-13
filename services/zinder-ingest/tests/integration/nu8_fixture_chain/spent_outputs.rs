@@ -610,11 +610,12 @@ async fn a_store_without_genesis_history_refuses_reads_of_outputs_below_its_floo
             )?;
             readable += 1;
         } else {
-            assert!(matches!(
-                store.block_spent_outputs_at_heights(&[height]),
-                Err(CanonicalStoreError::SpentOutputBelowRetainedFloor { height: refused_height, .. })
-                    if refused_height == height
-            ));
+            // A block the record cannot complete reads as unrecorded.
+            assert_eq!(store.block_spent_outputs_at_heights(&[height])?, [None]);
+            assert_eq!(
+                store.block_spent_output_values_at_heights(&[height])?,
+                [None]
+            );
             assert!(matches!(
                 store.resolved_block_facts_in_range(single),
                 Err(CanonicalStoreError::SpentOutputBelowRetainedFloor { .. })

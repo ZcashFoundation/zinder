@@ -211,6 +211,7 @@ pub(super) const CHAIN_EVENT_COLUMN_FAMILY: &str = "chain_event";
 pub(super) const MEMPOOL_EVENT_COLUMN_FAMILY: &str = "mempool_event";
 pub(super) const DISPLACED_BLOCK_FACTS_COLUMN_FAMILY: &str = "displaced_block_facts";
 pub(super) const BLOCK_SPENT_OUTPUTS_COLUMN_FAMILY: &str = "block_spent_outputs";
+pub(super) const BLOCK_SPENT_OUTPUT_SCRIPTS_COLUMN_FAMILY: &str = "block_spent_output_scripts";
 
 #[derive(Clone)]
 pub(super) struct CanonicalStoreAdmissionExpectation {
@@ -1285,7 +1286,8 @@ impl CanonicalColumnFamilyOptions {
             TREE_STATE_CHECKPOINT_COLUMN_FAMILY
             | DISPLACED_BLOCK_FACTS_COLUMN_FAMILY
             | LIVE_TAIL_RAW_BLOCK_COLUMN_FAMILY
-            | BLOCK_SPENT_OUTPUTS_COLUMN_FAMILY => &self.cold,
+            | BLOCK_SPENT_OUTPUTS_COLUMN_FAMILY
+            | BLOCK_SPENT_OUTPUT_SCRIPTS_COLUMN_FAMILY => &self.cold,
             BLOCK_HASH_INDEX_COLUMN_FAMILY | TRANSACTION_LOCATION_COLUMN_FAMILY => {
                 &self.uncompressed
             }
@@ -1812,6 +1814,11 @@ mod tests {
                 DBCompressionType::Lz4,
                 Some(DBCompressionType::Zstd),
             ),
+            (
+                BLOCK_SPENT_OUTPUT_SCRIPTS_COLUMN_FAMILY,
+                DBCompressionType::Lz4,
+                Some(DBCompressionType::Zstd),
+            ),
         ] {
             let options = options.for_family(family);
             assert_eq!(options.get_compression_type(), Some(upper), "{family}");
@@ -1848,6 +1855,7 @@ mod tests {
         let mut expected = [
             "block_hash_index",
             "block_header",
+            "block_spent_output_scripts",
             "block_spent_outputs",
             "chain_epoch",
             "chain_event",
@@ -2727,7 +2735,8 @@ mod tests {
                     LIVE_TAIL_RAW_BLOCK_COLUMN_FAMILY
                     | TREE_STATE_CHECKPOINT_COLUMN_FAMILY
                     | DISPLACED_BLOCK_FACTS_COLUMN_FAMILY
-                    | BLOCK_SPENT_OUTPUTS_COLUMN_FAMILY => cold.clone(),
+                    | BLOCK_SPENT_OUTPUTS_COLUMN_FAMILY
+                    | BLOCK_SPENT_OUTPUT_SCRIPTS_COLUMN_FAMILY => cold.clone(),
                     BLOCK_HASH_INDEX_COLUMN_FAMILY | TRANSACTION_LOCATION_COLUMN_FAMILY => {
                         uncompressed.clone()
                     }

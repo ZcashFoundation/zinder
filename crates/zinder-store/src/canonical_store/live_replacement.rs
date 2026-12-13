@@ -31,10 +31,10 @@ use super::{
     },
     rocksdb::{
         BLOCK_HASH_INDEX_COLUMN_FAMILY, BLOCK_HEADER_COLUMN_FAMILY,
-        BLOCK_SPENT_OUTPUTS_COLUMN_FAMILY, CHAIN_EPOCH_COLUMN_FAMILY, CHAIN_EVENT_COLUMN_FAMILY,
-        LIVE_TAIL_BLOCK_COLUMN_FAMILY, LIVE_TAIL_RAW_BLOCK_COLUMN_FAMILY, STORE_CONTROL_KEY,
-        SUBTREE_ROOT_COLUMN_FAMILY, TRANSACTION_LOCATION_COLUMN_FAMILY,
-        TREE_STATE_CHECKPOINT_COLUMN_FAMILY,
+        BLOCK_SPENT_OUTPUT_SCRIPTS_COLUMN_FAMILY, BLOCK_SPENT_OUTPUTS_COLUMN_FAMILY,
+        CHAIN_EPOCH_COLUMN_FAMILY, CHAIN_EVENT_COLUMN_FAMILY, LIVE_TAIL_BLOCK_COLUMN_FAMILY,
+        LIVE_TAIL_RAW_BLOCK_COLUMN_FAMILY, STORE_CONTROL_KEY, SUBTREE_ROOT_COLUMN_FAMILY,
+        TRANSACTION_LOCATION_COLUMN_FAMILY, TREE_STATE_CHECKPOINT_COLUMN_FAMILY,
     },
     settled_segments::store_access,
     stored_set::required_subtree_root_ranges,
@@ -686,6 +686,9 @@ impl PreparedCanonicalDeletions {
                 BLOCK_SPENT_OUTPUTS_COLUMN_FAMILY,
             ] {
                 rows.push((family, height_key.clone()));
+            }
+            for key in super::spent_outputs::recorded_script_chunk_keys(store, height)? {
+                rows.push((BLOCK_SPENT_OUTPUT_SCRIPTS_COLUMN_FAMILY, key.to_vec()));
             }
             rows.push((
                 BLOCK_HASH_INDEX_COLUMN_FAMILY,

@@ -61,7 +61,8 @@ under `<store_root>/segments/`:
 | `chain_event` | Authenticated append and reorg history |
 | `mempool_event` | Retained mempool history. Decoded entries group compact and post-quantum facts in one payload. [Opaque entries](wallet-data-plane.md#opaque-mempool-entries) omit this payload. |
 | `displaced_block_facts` | Full `CanonicalBlockFacts` archived for blocks replaced by a reorg |
-| `block_spent_outputs` | The output each input of a block spends, one row per block keyed by height BE (see [Spent outputs](#spent-outputs)) |
+| `block_spent_outputs` | The output each input of a block spends, without scripts, one row per block keyed by height BE (see [Spent outputs](#spent-outputs)) |
+| `block_spent_output_scripts` | The scripts of those outputs, in chunks keyed by height BE and chunk index BE |
 
 `ZSLVTL01` records in the header whether the supplement has a fee wider
 than the lightwalletd `u32` field. A shielded read verifies the whole row
@@ -79,9 +80,9 @@ families (`block_hash_index`, `block_header`, `live_tail_block`,
 `live_tail_raw_block`, `settled_segment_index`, `transaction_location`,
 `tree_state_checkpoint`), verifies `canonical-construction-manifest.v2.json`
 (`CANONICAL_CONSTRUCTION_MANIFEST_FORMAT_VERSION = 2`), and verifies zero
-initial rows across the five post-publication families (`chain_epoch`,
+initial rows across the six post-publication families (`chain_epoch`,
 `chain_event`, `mempool_event`, `displaced_block_facts`,
-`block_spent_outputs`).
+`block_spent_outputs`, `block_spent_output_scripts`).
 
 Canonical Schema v5 retains the `72`-byte value for each `32`-byte transaction
 ID in `transaction_location`: `4`-byte big-endian block height, `32`-byte block
@@ -109,9 +110,10 @@ versions.
 
 A block's facts name each spent output only by its outpoint. The
 `block_spent_outputs` family records, for each block, the output every input
-spends: its value, its full script or post-quantum lock, and the height of
-the block that created it. A reader gets a block's input values, scripts,
-lock hashes, and fees without reading the creating blocks.
+spends: its value, its script length or post-quantum lock, and the height of
+the block that created it. The `block_spent_output_scripts` family holds the
+scripts. A reader gets a block's input values, scripts, lock hashes, and fees
+without reading the creating blocks, and a reader of values reads no script.
 
 The live commit stays block-local and writes no row. Ingest
 [records the rows afterwards](chain-ingestion.md#spent-output-recording), and
@@ -120,33 +122,44 @@ recorded height, or at the first retained block when none is recorded, and
 each row names the block the store holds at its height. A reorg replacement
 deletes the rows of the heights it replaces in the same batch. The recorded
 heights are therefore always a gapless prefix of the visible chain, and a row
-never outlives its block. Settled and live blocks read the same rows, so both
-return identical facts.
+and its scripts never outlive their block. Settled and live blocks read the
+same rows, so both return identical facts.
 
-Each row starts with format byte `1`, the spending block's 32-byte hash, and a
-big-endian `u32` entry count. Entries follow the block's transactions in
-order. A coinbase has none. Every other transaction lists its transparent
-inputs, then its post-quantum inputs, each in input order. A resolved entry
-is tag `0`, the value as a big-endian `u64`, the creating height as a
-big-endian `u32`, and the lock. A script lock is tag `0`, a big-endian `u32`
-length, and the script. A post-quantum lock is tag `1`, its format and scheme
-bytes, and its 32-byte commitment. A store whose history starts at a
-checkpoint cannot resolve an output created below its first retained block,
-so it records tag `1` for that entry, and a read of the block fails with
-`SpentOutputBelowRetainedFloor`. A read of a block above the recorded heights
-fails with `SpentOutputsNotRecorded`. Readers check the row's block hash and
-entry count against the block before they use it.
+Each row starts with format byte `1`, the spending block's 32-byte hash, a
+big-endian `u32` entry count, and a big-endian `u32` count of script chunks.
+Entries follow the block's transactions in order. A coinbase has none. Every
+other transaction lists its transparent inputs, then its post-quantum inputs,
+each in input order. A resolved entry is tag `0`, the value as a big-endian
+`u64`, the creating height as a big-endian `u32`, and the lock. A script lock
+is tag `0` and the script's big-endian `u32` length. A post-quantum lock is
+tag `1`, its format and scheme bytes, and its 32-byte commitment. A store
+whose history starts at a checkpoint cannot resolve an output created below
+its first retained block, so it records tag `1` for that entry.
+
+The block's scripts follow in entry order in `block_spent_output_scripts`,
+under keys of the height and a big-endian `u32` chunk index. A chunk ends
+after the script that brings it to 64 KiB, so the script lengths in the row
+locate every script, and a reader with a script budget reads only the chunks
+the budget reaches.
 
 `RocksDbCanonicalStore` and `RocksDbCanonicalSecondary` read the record with
-`resolved_block_facts_in_range`, which returns each block's
-`ResolvedBlockFacts`, and `block_spent_outputs_at_heights`. The PostgreSQL
-backend has no spent-output record.
+`resolved_block_facts_in_range` and `visit_resolved_block_facts_in_range`,
+which pair each block's facts with its record. They check the row's block
+hash and entry count against the block, fail with
+`SpentOutputBelowRetainedFloor` on an entry below the retained history, and
+fail with `SpentOutputsNotRecorded` above the recorded heights. The
+`block_spent_outputs_at_heights`, `block_spent_outputs_within_budget`, and
+`block_spent_output_values_at_heights` reads check the row's block hash
+against the stored header instead, and read a block as `None` when it is
+outside the retained visible chain, not recorded yet, or spends an output
+below the retained history. The PostgreSQL backend has no spent-output
+record.
 
 RocksDB applies these codecs per data column family:
 
 | Canonical column families | Upper levels | Bottommost level and bulk SSTs | Filter |
 | --- | --- | --- | --- |
-| `tree_state_checkpoint`, `displaced_block_facts`, `live_tail_raw_block`, `block_spent_outputs` | LZ4 | Zstandard level 3 | None |
+| `tree_state_checkpoint`, `displaced_block_facts`, `live_tail_raw_block`, `block_spent_outputs`, `block_spent_output_scripts` | LZ4 | Zstandard level 3 | None |
 | `block_hash_index`, `transaction_location` | None | None | Partitioned hybrid Ribbon (`10` bits/key) + two-level index (top-level blocks pinned) |
 | `chain_epoch`, `chain_event` | LZ4 | LZ4 | Full-table Bloom (`10` bits/key) |
 | `block_header`, `subtree_root`, `live_tail_block`, `settled_segment_index`, `mempool_event` | LZ4 | LZ4 | None |
@@ -736,7 +749,8 @@ together with every `settled_segment_index`-referenced external segment file
 modules). The construction manifest must bind the same raw-blob retention and
 build plan as the control record and carry evidence for the full family
 inventory, including zero-row checks on post-publication families (`chain_epoch`,
-`chain_event`, `mempool_event`, `displaced_block_facts`, `block_spent_outputs`) and on
+`chain_event`, `mempool_event`, `displaced_block_facts`, `block_spent_outputs`,
+`block_spent_output_scripts`) and on
 `live_tail_raw_block` when `raw_blob_policy = "none"`.
 
 The v2 manifest records the construction `tree_state_checkpoint_policy` as

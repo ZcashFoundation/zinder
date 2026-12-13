@@ -616,14 +616,14 @@ unspent outputs whose scripts total at most 32 bytes per output of that
 bound, about 260 MB, and drops those created at the oldest heights first, so
 the bound changes only how many creating blocks it reads, never a result. A
 store built from a checkpoint records a marker for an output created below its
-first retained block, and a read of a block that spends one fails.
+first retained block, and no reader can complete a block that spends one.
 
 The pass runs while ingest follows the tip, as the tree-state passes do. After
 fresh construction it records the whole retained history once. The store
 refuses a run that does not extend the recorded heights with the blocks it
 holds, as after a reorg replaced a block the run read, and the pass then
 resolves again from the recorded heights. A reorg replacement deletes the rows
-of the heights it replaces in its own batch. The PostgreSQL writer records no
+and scripts of the heights it replaces in its own batch. The PostgreSQL writer records no
 spent outputs. Progress is reported by the `zinder_ingest_spent_output*`
 metrics in [Metrics](../reference/metrics.md).
 
