@@ -37,6 +37,8 @@ use super::{
     spent_output_conformance, spent_outputs::SpentOutputHarness,
 };
 
+mod transaction_work;
+
 const DATABASE_URL_VARIABLE: &str = "ZINDER_TEST_POSTGRES_DATABASE_URL";
 const CURSOR_AUTH_KEY: [u8; 32] = [0x42; 32];
 
