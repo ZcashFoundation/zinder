@@ -24,10 +24,14 @@ WORKSPACE = (
 
 FILES = {
     "Cargo.toml": WORKSPACE,
-    "crates/a/Cargo.toml": MANIFEST.format(name="a"),
+    # A test target whose root file belongs to crate B.
+    "crates/a/Cargo.toml": MANIFEST.format(name="a")
+    + '\n[[test]]\nname = "borrowed"\npath = "../b/tests/borrowed.rs"\n',
+    "crates/b/tests/borrowed.rs": "#[test]\nfn borrowed() {}\n",
     "crates/b/Cargo.toml": MANIFEST.format(name="b"),
     "docs/page.md": "workspace page\n",
     "crates/b/fixtures/block one.json": "{}\n",
+    "crates/b/fixtures/linked.json": "{}\n",
     "crates/b/src/helper.rs": "pub const HELPER: u8 = 1;\n",
     # rustc resolves an inline module's `#[path]` from this directory.
     "crates/a/tests/inline/.keep": "",
@@ -38,6 +42,8 @@ FILES = {
         'pub const DOCS: &str = include_str!("../../../docs/page.md");\n'
         "/// Crate B's fixture.\n"
         'pub const BLOCK: &str = include_str ! (/* fixture */ "../../b/fixtures/blo\\x63k one.json");\n'
+        "/// Crate B's fixture through a link inside crate A.\n"
+        'pub const LINKED: &str = include_str!("../fixtures/linked.json");\n'
     ),
     "crates/a/tests/acceptance.rs": (
         "mod inline {\n"
@@ -58,9 +64,14 @@ FILES = {
 
 EXPECTED = [
     "a target a reads crates/b/fixtures/block one.json, a file of b",
+    "a target a reads crates/b/fixtures/linked.json, a file of b",
     "a target acceptance reads crates/b/Cargo.toml, a file of b",
     "a target acceptance reads crates/b/src/helper.rs, a file of b",
+    "a target borrowed compiles crates/b/tests/borrowed.rs, a file of b",
 ]
+
+
+NO_DEP_INFO = "has no current dep-info; run `cargo check --workspace --all-targets --all-features` first"
 
 
 class ScratchWorkspace(unittest.TestCase):
@@ -69,14 +80,18 @@ class ScratchWorkspace(unittest.TestCase):
         scratch.mkdir(exist_ok=True)
         self.root = Path(tempfile.mkdtemp(prefix="crate-file-boundary-", dir=scratch))
         self.addCleanup(shutil.rmtree, self.root)
+        written = time.time() - 100
         for relative, text in FILES.items():
             path = self.root / relative
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(text, encoding="utf-8")
-        self.environment = {
-            key: value for key, value in os.environ.items()
-            if not key.startswith(("CARGO_TARGET_DIR", "CARGO_BUILD_TARGET_DIR", "CARGO_BUILD_BUILD_DIR"))
-        }
+            os.utime(path, (written, written))
+        (self.root / "crates/a/fixtures").mkdir()
+        (self.root / "crates/a/fixtures/linked.json").symlink_to("../../b/fixtures/linked.json")
+        # Pin both directories so a user's Cargo configuration cannot move
+        # the build outside the scratch workspace.
+        target = str(self.root / "target")
+        self.environment = os.environ | {"CARGO_TARGET_DIR": target, "CARGO_BUILD_BUILD_DIR": target}
 
     def cargo_check(self):
         subprocess.run(
@@ -97,11 +112,14 @@ class ScratchWorkspace(unittest.TestCase):
         self.cargo_check()
         self.assertEqual(self.boundary_check(), (1, EXPECTED))
 
-    def test_accepts_own_and_workspace_files_and_skips_stale_dep_info(self):
+    def test_stale_dep_info_does_not_count_and_a_rebuild_passes(self):
         self.cargo_check()
-        # Fixing the sources without rebuilding leaves the violations only in
-        # dep-info older than the sources, which describes an earlier build.
-        time.sleep(1.1)
+        built = time.time() - 50
+        for dep_info in (self.root / "target").rglob("*.d"):
+            os.utime(dep_info, (built, built))
+        # Fixing crate A without rebuilding leaves its violations only in
+        # dep-info older than its sources, which describes an earlier build.
+        (self.root / "crates/a/Cargo.toml").write_text(MANIFEST.format(name="a"), encoding="utf-8")
         (self.root / "crates/a/src/lib.rs").write_text(
             '/// A workspace file.\npub const DOCS: &str = include_str!("../../../docs/page.md");\n',
             encoding="utf-8",
@@ -109,16 +127,18 @@ class ScratchWorkspace(unittest.TestCase):
         (self.root / "crates/a/tests/acceptance.rs").write_text(
             "#[test]\nfn reads() {}\n", encoding="utf-8",
         )
-        code, errors = self.boundary_check()
-        self.assertEqual((code, errors), (0, []))
+        self.assertEqual(
+            self.boundary_check(),
+            (1, [f"a target a {NO_DEP_INFO}", f"a target acceptance {NO_DEP_INFO}"]),
+        )
         self.cargo_check()
         self.assertEqual(self.boundary_check(), (0, []))
 
     def test_fails_without_a_build(self):
         code, errors = self.boundary_check()
         self.assertEqual(code, 1)
-        self.assertEqual(len(errors), 1)
-        self.assertIn("no current dep-info for a workspace target", errors[0])
+        self.assertIn(f"a target a {NO_DEP_INFO}", errors)
+        self.assertIn(f"b target b {NO_DEP_INFO}", errors)
 
 
 if __name__ == "__main__":

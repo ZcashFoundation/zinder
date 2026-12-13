@@ -83,7 +83,7 @@ Run these in addition to the default gate when your change touches the area.
 | --- | --- |
 | `zinder-core`, `zinder-proto`, `zinder-client`, their manifests, or generated protocol files | `scripts/verify-sdk-packages.sh` |
 | A crate's dependencies or a new workspace package | `python3 -B scripts/test-dependency-boundary.py` |
-| A file a crate includes, or `scripts/check-crate-file-boundary.py` | `python3 -B scripts/check-crate-file-boundary.py` after building the affected tests, and `python3 -B scripts/test-crate-file-boundary.py` |
+| A file a crate includes, or `scripts/check-crate-file-boundary.py` | `python3 -B scripts/check-crate-file-boundary.py` after `cargo check --workspace --all-targets --all-features`, and `python3 -B scripts/test-crate-file-boundary.py` |
 | The PostgreSQL benchmark path or its driver dependencies | The [PostgreSQL gate](#postgresql-gate) |
 | Storage commit paths, parsers, or the canonical live commit, replacement, or event lifecycle | The [heavy probes](#heavy-probes) |
 | Node-facing code | The [live tests](#live-tests) on Regtest |
@@ -285,9 +285,11 @@ them, so they must not depend on build-machine paths:
   that feature on the consumer's `zinder-testkit` dev-dependency.
 - Never include or read another crate's file by path, whether through
   `#[path]`, `include_str!`, or a path joined to `CARGO_MANIFEST_DIR`.
-  After the `test build` job builds the archive,
+  After the `lint` job runs
+  `cargo check --workspace --all-targets --all-features`,
   `scripts/check-crate-file-boundary.py` reads the dep-info rustc wrote for
-  each unit and rejects any file it opened inside another crate. Workspace
+  every workspace target and rejects any file it opened inside another crate.
+  A target without current dep-info fails the check. Workspace
   files outside every crate, such as `docs/` and `deploy/`, stay readable.
   Files read at run time are not in dep-info, so review those by hand.
 
@@ -347,7 +349,7 @@ The `ci-pr` jobs run in parallel where their inputs allow:
 | --- | --- |
 | `changes` | Decides whether the Rust jobs run. For a PR or a push to `main` whose first parent is the previous tip, they skip only when every changed file is under `.changes/`, `docs/adrs/`, or `docs/architecture/`, is `AGENTS.md` or `README.md`, or is a Markdown file under `scripts/wallet-clients/`. Anything else, including the runbooks, the reference pages, and `CLAUDE.md` that doc-contract tests read, runs them. |
 | `fmt` | `cargo fmt` and `git diff --check` |
-| `lint` | `cargo check`, the hermetic `zinder-proto` build, `cargo clippy`, and `cargo doc` |
+| `lint` | `cargo check`, the crate file boundary check, the hermetic `zinder-proto` build, `cargo clippy`, and `cargo doc` |
 | `test build` | Builds the workspace tests once, uploads them as a `cargo nextest archive` with the wallet reader fixture, and checks the canonical storage defaults of the built runtimes |
 | `test (shard N/4)` | The `ci` profile from the archive, split into four `hash` partitions |
 | `test tiers` | From the same archive: the nextest selector check, the paired wallet reader measurement, the ext4 protected-history tests, and the `ci-postgres`, `ci-parity`, and `ci-perf` profiles |
