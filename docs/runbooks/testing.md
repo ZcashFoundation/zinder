@@ -83,7 +83,7 @@ Run these in addition to the default gate when your change touches the area.
 | --- | --- |
 | `zinder-core`, `zinder-proto`, `zinder-client`, their manifests, or generated protocol files | `scripts/verify-sdk-packages.sh` |
 | A crate's dependencies or a new workspace package | `python3 -B scripts/test-dependency-boundary.py` |
-| A file a crate includes, or `scripts/check-crate-file-boundary.py` | `python3 -B scripts/check-crate-file-boundary.py` after `cargo check --workspace --all-targets --all-features`, and `python3 -B scripts/test-crate-file-boundary.py` |
+| A file a crate includes, or `scripts/check-crate-file-boundary.py` | `python3 -B scripts/check-crate-file-boundary.py`, and `python3 -B scripts/test-crate-file-boundary.py` |
 | The PostgreSQL benchmark path or its driver dependencies | The [PostgreSQL gate](#postgresql-gate) |
 | Storage commit paths, parsers, or the canonical live commit, replacement, or event lifecycle | The [heavy probes](#heavy-probes) |
 | Node-facing code | The [live tests](#live-tests) on Regtest |
@@ -285,12 +285,12 @@ them, so they must not depend on build-machine paths:
   that feature on the consumer's `zinder-testkit` dev-dependency.
 - Never include or read another crate's file by path, whether through
   `#[path]`, `include_str!`, or a path joined to `CARGO_MANIFEST_DIR`.
-  After the `lint` job runs
-  `cargo check --workspace --all-targets --all-features`,
-  `scripts/check-crate-file-boundary.py` reads the dep-info rustc wrote for
-  every workspace target and rejects any file it opened inside another crate.
-  A target without current dep-info for each way that command compiles it,
-  normally and under `cfg(test)`, fails the check. Workspace
+  In the `lint` job, `scripts/check-crate-file-boundary.py` repeats
+  `cargo check --workspace --all-targets --all-features` with JSON messages,
+  reads the dep-info rustc wrote for each unit Cargo reports, and rejects any
+  file it opened inside another crate. A target that the build did not
+  compile both normally and, when it has tests, under `cfg(test)` fails the
+  check. Workspace
   files outside every crate, such as `docs/` and `deploy/`, stay readable.
   Files read at run time are not in dep-info, so review those by hand.
 

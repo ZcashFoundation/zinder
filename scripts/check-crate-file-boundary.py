@@ -5,26 +5,27 @@ dependency on that crate, never by path. A path into a sibling crate is an
 edge `check-dependency-boundary.py` cannot see: moving or renaming the file
 breaks the other crate's build. Shared fixtures belong in `zinder-testkit`.
 
-The check reads the dep-info (`.d`) files rustc writes for each compiled
-unit. They list every source file the compiler opened: the crate's modules,
-`#[path]` modules, and `include!`, `include_str!`, and `include_bytes!`
-targets, with macros, escapes, and inline modules already resolved. Paths
-are compared after resolving symbolic links. Every listed file inside
+The check runs `cargo check --workspace --all-targets --all-features` with
+JSON messages, the same build as the CI `lint` job's check step, so after
+that step every unit is fresh and nothing recompiles. Cargo reports each
+compiled unit with its target and whether it compiled under `cfg(test)`.
+Beside each unit's artifact, rustc writes a dep-info (`.d`) file listing
+every source file the compiler opened: the crate's modules, `#[path]`
+modules, and `include!`, `include_str!`, and `include_bytes!` targets, with
+macros, escapes, and inline modules already resolved.
+
+Paths are compared after resolving symbolic links. Every listed file inside
 another workspace member's directory is rejected, as is a target whose root
 file belongs to another member. Files outside every member, such as
 `docs/`, `deploy/`, and `clippy.toml`, belong to the workspace and stay
 readable. Files under the target directory, such as build script output,
 and files outside the workspace, such as registry sources, are ignored.
 
-Run it after `cargo check --workspace --all-targets --all-features`. Every
-workspace target must have current dep-info for each way that command
-compiles it: normally, and with `cfg(test)` for a target with tests, since
-each compilation can open different files. Cargo's fingerprint directory
-beside the dep-info names the compilation; dep-info without one never
-counts, so a change to Cargo's build directory layout fails the check
-instead of passing it. A dep-info file older than a workspace file it lists
-describes an earlier build, as Cargo itself would judge, and does not count.
-Files a test reads at run time are not in dep-info and are not checked.
+The check fails closed. Every workspace target must be compiled each way
+that command compiles it, normally and under `cfg(test)` for a target with
+tests, since each compilation can open different files, and every unit's
+dep-info file must exist. Files a test reads at run time are not in
+dep-info and are not checked.
 """
 
 import argparse
@@ -32,6 +33,9 @@ import json
 from pathlib import Path
 import subprocess
 import sys
+
+BUILD = ["--workspace", "--all-targets", "--all-features"]
+NORMAL, TEST = "normal", "test"
 
 
 def dependencies(dep_info):
@@ -48,9 +52,6 @@ def dependencies(dep_info):
     return paths
 
 
-NORMAL, TEST = "normal", "test"
-
-
 def compilations(target):
     """How `cargo check --all-targets` compiles `target`."""
     kinds = set(target["kind"])
@@ -61,37 +62,19 @@ def compilations(target):
     return {NORMAL, TEST} if target["test"] else {NORMAL}
 
 
-def fingerprint_directories(dep_info):
-    """The fingerprint directories that may describe the unit of `dep_info`.
+def dep_info_file(artifact):
+    """The dep-info rustc wrote beside `artifact`, or None.
 
-    Cargo's build directory layout keeps it at `<package>/<hash>/fingerprint`
-    beside the unit's `out` directory. The older layout writes
-    `deps/<name>-<hash>.d` and keeps it at `.fingerprint/<package>-<hash>`.
+    rustc names it after the artifact without its `lib` prefix and extension:
+    `libname-hash.rmeta` has `name-hash.d`, and a build script executable
+    `build_script_build` has `build_script_build.d`.
     """
-    yield dep_info.parent.parent / "fingerprint"
-    if dep_info.parent.name == "deps" and "-" in dep_info.stem:
-        unit_hash = dep_info.stem.rsplit("-", 1)[1]
-        fingerprints = dep_info.parent.parent / ".fingerprint"
-        if fingerprints.is_dir():
-            yield from fingerprints.glob(f"*-{unit_hash}")
-
-
-def compilation(dep_info):
-    """The compilation that wrote `dep_info`, or None when Cargo did not say.
-
-    Cargo prefixes the fingerprint of a `cfg(test)` compilation with `test-`.
-    """
-    names = [
-        path.name
-        for fingerprint in fingerprint_directories(dep_info)
-        if fingerprint.is_dir()
-        for path in fingerprint.iterdir()
-        if path.is_file() and path.suffix != ".json"
-        and not path.name.startswith(("dep-", "output-", "invoked."))
-    ]
-    if not names:
-        return None
-    return TEST if any(name.startswith("test-") for name in names) else NORMAL
+    artifact = Path(artifact)
+    for stem in dict.fromkeys((artifact.stem.removeprefix("lib"), artifact.stem)):
+        candidate = artifact.with_name(f"{stem}.d")
+        if candidate.is_file():
+            return candidate
+    return None
 
 
 def is_within(path, directory):
@@ -108,13 +91,13 @@ class Workspace:
         }
         members = set(metadata["workspace_members"])
         packages = [package for package in metadata["packages"] if package["id"] in members]
+        self.names = {package["id"]: package["name"] for package in packages}
         self.directories = {
             package["name"]: Path(package["manifest_path"]).resolve().parent
             for package in packages
         }
-        # Each target root, keyed by its file, with the targets compiling it
-        # and the compilations each one needs.
-        self.targets = {}
+        # Every (package id, target, compilation) the build must report.
+        self.needed = set()
         self.errors = []
         for package in packages:
             for target in package["targets"]:
@@ -126,10 +109,8 @@ class Workspace:
                         f"{self.relative(root)}, a file of {owner}"
                     )
                     continue
-                entry = self.targets.setdefault(root, (package["name"], [], {}))
-                entry[1].append(target["name"])
                 for kind in compilations(target):
-                    entry[2].setdefault(kind, target["name"])
+                    self.needed.add((package["id"], target["name"], kind))
 
     def owner(self, path):
         """The member whose directory holds `path`, the deepest one first."""
@@ -148,58 +129,41 @@ class Workspace:
             return None
         return path
 
-    def dep_info_files(self):
-        for directory in sorted(self.build_directories):
-            if directory.is_dir():
-                yield from sorted(directory.rglob("*.d"))
 
-
-def unit_root(workspace, paths):
-    """The target root a unit compiles: the first one it lists.
-
-    rustc opens the crate root before any module or include, so a root that
-    a unit includes from another crate comes later.
-    """
-    return next((path for path in paths if path in workspace.targets), None)
-
-
-def is_current(dep_info, paths):
-    built = dep_info.stat().st_mtime_ns
-    for path in paths:
-        if path is None:
+def check(workspace, artifacts):
+    """Errors for the `compiler-artifact` messages Cargo reported."""
+    errors, built = list(workspace.errors), set()
+    for artifact in artifacts:
+        package_id = artifact["package_id"]
+        if package_id not in workspace.names:
             continue
-        try:
-            if path.stat().st_mtime_ns > built:
-                return False
-        except FileNotFoundError:
-            return False
-    return True
-
-
-def check(workspace):
-    errors, covered = list(workspace.errors), set()
-    for dep_info in workspace.dep_info_files():
-        paths = [workspace.checked_path(listed) for listed in dependencies(dep_info)]
-        root = unit_root(workspace, paths)
-        if root is None or not is_current(dep_info, paths):
+        package, target = workspace.names[package_id], artifact["target"]["name"]
+        kind = TEST if artifact["profile"]["test"] else NORMAL
+        built.add((package_id, target, kind))
+        dep_info = next(filter(None, map(dep_info_file, artifact["filenames"])), None)
+        if dep_info is None:
+            errors.append(f"{package} target {target} has no dep-info beside its {kind} artifact")
             continue
-        covered.add((root, compilation(dep_info)))
-        package, targets, _ = workspace.targets[root]
-        for path in dict.fromkeys(paths):
+        for listed in dict.fromkeys(dependencies(dep_info)):
+            path = workspace.checked_path(listed)
             owner = path and workspace.owner(path)
             if owner not in (None, package):
                 errors.append(
-                    f"{package} target {targets[0]} reads {workspace.relative(path)}, "
-                    f"a file of {owner}"
+                    f"{package} target {target} reads {workspace.relative(path)}, a file of {owner}"
                 )
-    for root, (package, _, needed) in workspace.targets.items():
-        for kind, target in needed.items():
-            if (root, kind) not in covered:
-                errors.append(
-                    f"{package} target {target} has no current dep-info for its {kind} "
-                    "compilation; run `cargo check --workspace --all-targets --all-features` first"
-                )
+    for package_id, target, kind in workspace.needed - built:
+        errors.append(
+            f"{workspace.names[package_id]} target {target} was not compiled for its {kind} "
+            f"compilation; the check needs `cargo check {' '.join(BUILD)}`"
+        )
     return sorted(set(errors))
+
+
+def cargo(manifest_path, *arguments):
+    return subprocess.run(
+        ["cargo", *arguments, "--manifest-path", str(manifest_path)],
+        stdout=subprocess.PIPE, check=True, text=True,
+    ).stdout
 
 
 def main():
@@ -210,12 +174,25 @@ def main():
         default=Path(__file__).resolve().parent.parent / "Cargo.toml",
         help="workspace manifest to check (default: this repository's)",
     )
+    parser.add_argument(
+        "build", nargs="*", default=BUILD,
+        help=f"cargo check selection, after `--` (default: {' '.join(BUILD)})",
+    )
     arguments = parser.parse_args()
-    metadata = json.loads(subprocess.check_output([
-        "cargo", "metadata", "--format-version", "1", "--no-deps",
-        "--manifest-path", str(arguments.manifest_path),
-    ]))
-    errors = check(Workspace(metadata))
+    metadata = json.loads(cargo(arguments.manifest_path, "metadata", "--format-version", "1", "--no-deps"))
+    try:
+        messages = cargo(
+            arguments.manifest_path, "check", "--message-format=json-render-diagnostics",
+            *arguments.build,
+        )
+    except subprocess.CalledProcessError as error:
+        print(f"crate file boundary: cargo check failed with exit code {error.returncode}", file=sys.stderr)
+        return 1
+    artifacts = [
+        message for message in map(json.loads, messages.splitlines())
+        if message.get("reason") == "compiler-artifact"
+    ]
+    errors = check(Workspace(metadata), artifacts)
     for error in errors:
         print(f"crate file boundary rejected: {error}", file=sys.stderr)
     return 1 if errors else 0
