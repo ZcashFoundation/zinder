@@ -84,6 +84,7 @@ pub(crate) async fn ensure_schema_initialized(
                 "unsupported schema_version {version}"
             )));
         }
+        add_writer_freshness_table(pool, schema).await?;
         verify_required_tables_present(pool, schema).await?;
         return add_missing_mempool_columns(pool, schema).await;
     }
@@ -213,6 +214,35 @@ async fn add_missing_mempool_columns(
         })
     })
     .await
+}
+
+/// Creates `writer_freshness` in a store created before it, or names the
+/// statement the schema owner must run.
+async fn add_writer_freshness_table(
+    pool: &PostgresClientPool,
+    schema: &str,
+) -> Result<(), PostgresStoreError> {
+    let (missing, can_create) = pool
+        .query_typed_opt(
+            "checking postgres writer freshness table",
+            "SELECT to_regclass($1 || '.writer_freshness') IS NULL, \
+                    has_schema_privilege(current_user, $1, 'CREATE')",
+            &[(&schema, Type::TEXT)],
+        )
+        .await?
+        .map_or((false, false), |row| (row.get(0), row.get(1)));
+    if !missing {
+        return Ok(());
+    }
+    let ddl = render_writer_freshness_ddl(schema);
+    if !can_create {
+        return Err(PostgresStoreError::admission(format!(
+            "the store lacks writer_freshness; the schema owner must run: {ddl} \
+             and grant the writer SELECT, INSERT, and UPDATE and the reader SELECT on it"
+        )));
+    }
+    pool.batch_execute("creating postgres writer freshness table", &ddl)
+        .await
 }
 
 /// Renders the idempotent PostgreSQL DDL for `schema`.

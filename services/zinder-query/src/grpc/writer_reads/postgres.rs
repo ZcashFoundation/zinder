@@ -118,7 +118,7 @@ impl PostgresLiveMempool {
             Ok(None) => ChainFreshness::unknown(),
             Err(error) => {
                 tracing::debug!(%error, "could not read postgres writer freshness");
-                return ChainFreshness::unknown();
+                ChainFreshness::unknown()
             }
         };
         let cached = CachedFreshness { freshness, read_at };
