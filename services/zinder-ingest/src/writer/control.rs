@@ -445,6 +445,12 @@ impl CanonicalControlHandle {
         });
     }
 
+    /// Resolves once the follower that owns the canonical primary has stopped
+    /// taking commands.
+    pub(crate) async fn owner_stopped(&self) {
+        self.sender.closed().await;
+    }
+
     /// Subscribes to the wallet projection fences the projector reports.
     pub(crate) fn subscribe_wallet_projection_fences(
         &self,

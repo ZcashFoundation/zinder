@@ -154,6 +154,22 @@ impl IngestControlFixture {
             .send_replace(Some(fence));
     }
 
+    /// Controls whether the wallet projection fence RPCs answer
+    /// `UNIMPLEMENTED`, as on a writer that predates them.
+    pub fn set_wallet_projection_fences_unimplemented(&self, unimplemented: bool) {
+        self.service
+            .wallet_projection_fences_unimplemented
+            .store(unimplemented, Ordering::SeqCst);
+    }
+
+    /// Controls whether `ReportWalletProjectionFence` calls hang without an
+    /// answer, as from a writer that stopped answering.
+    pub fn set_wallet_projection_fence_reports_stalled(&self, stalled: bool) {
+        self.service
+            .wallet_projection_fence_reports_stalled
+            .store(stalled, Ordering::SeqCst);
+    }
+
     /// The latest fence a client reported through
     /// `ReportWalletProjectionFence`, or set with
     /// [`Self::report_wallet_projection_fence`].
@@ -210,6 +226,8 @@ pub struct IngestControlFixtureService {
     writer_phase: Arc<Mutex<WriterPhase>>,
     freshness: Arc<Mutex<Option<chain::ChainFreshness>>>,
     wallet_projection_fences: Arc<watch::Sender<Option<WalletProjectionFence>>>,
+    wallet_projection_fence_reports_stalled: Arc<AtomicBool>,
+    wallet_projection_fences_unimplemented: Arc<AtomicBool>,
 }
 
 impl IngestControlFixtureService {
@@ -230,6 +248,8 @@ impl IngestControlFixtureService {
             writer_phase: Arc::new(Mutex::new(WriterPhase::FollowingTip)),
             freshness: Arc::new(Mutex::new(None)),
             wallet_projection_fences: Arc::new(watch::Sender::new(None)),
+            wallet_projection_fence_reports_stalled: Arc::new(AtomicBool::new(false)),
+            wallet_projection_fences_unimplemented: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -313,6 +333,12 @@ impl IngestControl for IngestControlFixtureService {
             .into_inner()
             .fence
             .ok_or_else(|| Status::invalid_argument("fence is required"))?;
+        if self
+            .wallet_projection_fence_reports_stalled
+            .load(Ordering::SeqCst)
+        {
+            std::future::pending::<()>().await;
+        }
         self.wallet_projection_fences.send_replace(Some(fence));
         Ok(Response::new(ReportWalletProjectionFenceResponse {}))
     }
@@ -321,6 +347,12 @@ impl IngestControl for IngestControlFixtureService {
         &self,
         _request: Request<WalletProjectionFencesRequest>,
     ) -> Result<Response<Self::WalletProjectionFencesStream>, Status> {
+        if self
+            .wallet_projection_fences_unimplemented
+            .load(Ordering::SeqCst)
+        {
+            return Err(Status::unimplemented("wallet projection fences"));
+        }
         let fences = WatchStream::new(self.wallet_projection_fences.subscribe())
             .filter_map(|fence| fence.map(Ok));
         Ok(Response::new(Box::pin(fences)))

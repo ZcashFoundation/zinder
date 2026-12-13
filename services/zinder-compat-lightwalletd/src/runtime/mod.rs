@@ -387,9 +387,8 @@ async fn execute_wallet(
     let (tip_change_watcher, chain_event_wake, tip_publisher_handle) =
         spawn_tip_change_feed(&ingest_control, &cancel);
     // It also retries a candidate pair as soon as the writer relays that the
-    // wallet projector published the transition the pair waits for. The
-    // subscription task ends with `cancel`.
-    let (wallet_projection_wake, _wallet_projection_wake_task) = spawn_wallet_projection_wake(
+    // wallet projector published the transition the pair waits for.
+    let (wallet_projection_wake, wallet_projection_wake_handle) = spawn_wallet_projection_wake(
         ingest_control.channel(),
         WALLET_PROJECTION_WAKE_RECONNECT_BACKOFF,
         cancel.clone(),
@@ -441,6 +440,7 @@ async fn execute_wallet(
 
     let tasks = WalletServingTasks {
         serving_pair_publisher: serving_pair_publisher_handle,
+        wallet_projection_wake: wallet_projection_wake_handle,
         node_readiness_probe: node_readiness_handle,
         forwarded_read_warnings,
         ingest_control_readiness_probe: ingest_control_readiness_handle,

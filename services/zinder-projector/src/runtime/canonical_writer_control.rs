@@ -235,11 +235,12 @@ impl CanonicalWriterControlClient {
     /// projector applies, through `IngestControl.ReportWalletProjectionFence`,
     /// so the writer can wake colocated readers on it.
     ///
-    /// Reports run on their own task and never hold up following: a report
-    /// still in flight when newer fences arrive is followed by the newest
-    /// one only. A writer that does not implement the RPC is not asked
-    /// again; any other failure is logged and the next fence is reported.
-    /// The task ends with `cancel` or when the returned reporter is dropped.
+    /// Reports run on their own task and never hold up following. Each
+    /// report is bounded by [`WALLET_PROJECTION_FENCE_REPORT_TIMEOUT`], and a
+    /// newer fence replaces a report still in flight. A writer that does not
+    /// implement the RPC is not asked again; any other failure is logged and
+    /// the next fence is reported. The task ends with `cancel` or when the
+    /// returned reporter is dropped, even while a report is in flight.
     pub(crate) fn spawn_wallet_projection_fence_reports(
         &self,
         cancel: &CancellationToken,
@@ -248,28 +249,49 @@ impl CanonicalWriterControlClient {
         let mut client = self.ingest_control.clone();
         let cancel = cancel.clone();
         tokio::spawn(async move {
+            // Whether a fence arrived while the previous one was reported.
+            let mut newer_pending = false;
             loop {
-                tokio::select! {
+                if !newer_pending {
+                    tokio::select! {
+                        biased;
+                        () = cancel.cancelled() => return,
+                        changed = fences.changed() => {
+                            if changed.is_err() {
+                                return;
+                            }
+                        }
+                    }
+                }
+                newer_pending = false;
+                let fence = *fences.borrow_and_update();
+                let Some(fence) = fence else {
+                    continue;
+                };
+                let report = tokio::time::timeout(
+                    WALLET_PROJECTION_FENCE_REPORT_TIMEOUT,
+                    client.report_wallet_projection_fence(ReportWalletProjectionFenceRequest {
+                        fence: Some(fence),
+                    }),
+                );
+                // A newer fence, cancellation, or a dropped reporter ends a
+                // report still in flight, so a writer that stops answering
+                // never holds the task.
+                let outcome = tokio::select! {
                     biased;
                     () = cancel.cancelled() => return,
                     changed = fences.changed() => {
                         if changed.is_err() {
                             return;
                         }
+                        newer_pending = true;
+                        continue;
                     }
-                }
-                let fence = *fences.borrow_and_update();
-                let Some(fence) = fence else {
-                    continue;
+                    outcome = report => outcome,
                 };
-                match client
-                    .report_wallet_projection_fence(ReportWalletProjectionFenceRequest {
-                        fence: Some(fence),
-                    })
-                    .await
-                {
-                    Ok(_) => {}
-                    Err(status) if status.code() == tonic::Code::Unimplemented => {
+                match outcome {
+                    Ok(Ok(_)) => {}
+                    Ok(Err(status)) if status.code() == tonic::Code::Unimplemented => {
                         tracing::info!(
                             target: "zinder::projector",
                             event = "wallet_projection_fence_reports_unsupported",
@@ -277,12 +299,19 @@ impl CanonicalWriterControlClient {
                         );
                         return;
                     }
-                    Err(status) => {
+                    Ok(Err(status)) => {
                         tracing::debug!(
                             target: "zinder::projector",
                             event = "wallet_projection_fence_report_failed",
                             code = ?status.code(),
                             "could not report a wallet projection fence"
+                        );
+                    }
+                    Err(_elapsed) => {
+                        tracing::debug!(
+                            target: "zinder::projector",
+                            event = "wallet_projection_fence_report_timed_out",
+                            "a wallet projection fence report timed out"
                         );
                     }
                 }
@@ -653,6 +682,37 @@ mod tests {
         writer.shutdown().await
     }
 
+    #[tokio::test]
+    async fn a_newer_fence_replaces_a_report_the_writer_never_answers() -> eyre::Result<()> {
+        use zinder_proto::v1::ingest::WalletProjectionFence;
+        let writer =
+            zinder_testkit::IngestControlFixture::spawn(zinder_core::Network::ZcashRegtest).await?;
+        let client = super::CanonicalWriterControlClient::connect(writer.endpoint(), None, None)
+            .await
+            .map_err(|error| eyre::eyre!("{error}"))?;
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let reports = client.spawn_wallet_projection_fence_reports(&cancel);
+        let fence = |event_sequence| WalletProjectionFence {
+            chain_epoch_id: event_sequence,
+            event_sequence,
+            visible_tip_height: 100,
+        };
+
+        writer.set_wallet_projection_fence_reports_stalled(true);
+        reports.report(fence(7));
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        writer.set_wallet_projection_fence_reports_stalled(false);
+        let reported = writer.next_reported_wallet_projection_fence();
+        reports.report(fence(8));
+        let reported =
+            tokio::time::timeout(super::WALLET_PROJECTION_FENCE_REPORT_TIMEOUT / 2, reported)
+                .await
+                .map_err(|_| eyre::eyre!("the newer fence waited for the stalled report"))??;
+        assert_eq!(reported, fence(8));
+        cancel.cancel();
+        writer.shutdown().await
+    }
+
     #[test]
     fn parked_following_lease_id_is_stable_across_path_spellings_and_isolated_per_wallet()
     -> Result<(), std::io::Error> {
@@ -745,6 +805,11 @@ mod tests {
         }
     }
 }
+
+/// Longest a wallet projection fence report may take before the reporter
+/// gives up on it and waits for the next fence.
+pub(crate) const WALLET_PROJECTION_FENCE_REPORT_TIMEOUT: std::time::Duration =
+    std::time::Duration::from_secs(1);
 
 /// Hands the fence of each applied wallet transition to the task that
 /// reports it to the canonical writer.

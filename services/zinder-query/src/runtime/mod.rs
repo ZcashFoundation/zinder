@@ -353,9 +353,8 @@ async fn serve_query(
     // they intentionally share one configured freshness cadence.
     let ingest_control_health_poll_interval = query_config.storage.secondary_catchup_interval;
     // The publisher retries a candidate pair as soon as the writer relays that
-    // the wallet projector published the transition the pair waits for. The
-    // subscription task ends with `cancel`.
-    let (wallet_projection_wake, _wallet_projection_wake_task) = spawn_wallet_projection_wake(
+    // the wallet projector published the transition the pair waits for.
+    let (wallet_projection_wake, wallet_projection_wake_handle) = spawn_wallet_projection_wake(
         ingest_control.channel(),
         WALLET_PROJECTION_WAKE_RECONNECT_BACKOFF,
         cancel.clone(),
@@ -398,6 +397,7 @@ async fn serve_query(
             server,
             SupervisedTasks::new()
                 .with_fallible("serving-pair publisher", publisher_handle)
+                .with("wallet-projection wake", wallet_projection_wake_handle)
                 .with("node-readiness probe", node_readiness_handle)
                 .with("forwarded-read refusal warnings", forwarded_read_warnings)
                 .with(

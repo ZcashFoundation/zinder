@@ -30,7 +30,8 @@ pub const WALLET_PROJECTION_WAKE_RECONNECT_BACKOFF: Duration = Duration::from_mi
 /// The wake exists before the task starts, so it misses no fence. After the
 /// stream fails or ends, the task subscribes again after `reconnect_backoff`.
 /// A writer that does not implement the RPC is not asked again, and the
-/// wake then never fires. The task ends with `cancel`.
+/// wake then never fires. The task ends only with `cancel`, so a supervisor
+/// can treat its early exit as a failure.
 #[must_use]
 pub fn spawn_wallet_projection_wake(
     channel: AuthenticatedChannel,
@@ -45,7 +46,11 @@ pub fn spawn_wallet_projection_wake(
                 .run_until_cancelled(run_wallet_projection_session(channel.clone(), &sender))
                 .await;
             match session {
-                None | Some(SessionEnd::Unsupported) => return,
+                None => return,
+                Some(SessionEnd::Unsupported) => {
+                    cancel.cancelled().await;
+                    return;
+                }
                 Some(SessionEnd::Retry) => {}
             }
             if cancel
@@ -167,6 +172,26 @@ mod tests {
         );
         cancel.cancel();
         task.await?;
+        writer.shutdown().await
+    }
+
+    #[tokio::test]
+    async fn a_writer_without_the_stream_leaves_the_task_waiting_for_cancellation()
+    -> eyre::Result<()> {
+        let writer = IngestControlFixture::spawn(Network::ZcashRegtest).await?;
+        writer.set_wallet_projection_fences_unimplemented(true);
+        let channel = connect_zinder_grpc(writer.endpoint(), None).await?;
+        let cancel = CancellationToken::new();
+        let (_wake, task) =
+            spawn_wallet_projection_wake(channel, Duration::from_millis(10), cancel.clone());
+
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(
+            !task.is_finished(),
+            "an unsupported writer must not end the task before cancellation"
+        );
+        cancel.cancel();
+        tokio::time::timeout(Duration::from_secs(5), task).await??;
         writer.shutdown().await
     }
 }
