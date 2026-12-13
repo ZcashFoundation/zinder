@@ -76,6 +76,7 @@ Every tracked script, harness, fixture helper, and policy asset under `scripts/`
 | --- | --- |
 | [capture-zakura-shielded-fixtures.sh](capture-zakura-shielded-fixtures.sh) | Captures deterministic shielded Regtest fixtures from a live Zakura node |
 | [generate-live-indexer-tls.sh](generate-live-indexer-tls.sh) | Generates ephemeral local TLS certificates for live node/indexer testing |
+| [load-nu8-regtest-chain.sh](load-nu8-regtest-chain.sh) | Loads the NU8 Regtest chain fixture into a fresh node on its schedule, replaying the transactions from NU8 onward at their original heights |
 | [mine-live-regtest.sh](mine-live-regtest.sh) | Advances blocks on a live Regtest Zebra or Zakura stack |
 | [observability-smoke.sh](observability-smoke.sh) | Smoke-tests Prometheus scrape targets, Grafana dashboards, and alert rules |
 | [prepare-wallet-tls-smoke.py](prepare-wallet-tls-smoke.py) | Prepares local Caddy TLS config and smoke checks for wallet endpoints |
@@ -89,7 +90,7 @@ Every tracked script, harness, fixture helper, and policy asset under `scripts/`
 | [test-verify-nu8-regtest.sh](test-verify-nu8-regtest.sh) | Tests that `verify-nu8-regtest.sh` defaults to ports outside Linux's ephemeral range, removes its PostgreSQL container even after a failed `docker run`, reads no `ZINDER_` setting that its Zinder processes would refuse, sends node and gRPC requests longer than one command-line argument, keeps every block range, outpoint batch, and page within the limit its method enforces, reads every page of each paged answer, passes each check on populated and empty answers that match the node, fails each check on a read that fails, an answer it cannot read, or an answer that lists an entry twice or lists one the node does not have, and reports a post-quantum output the Explorer omits |
 | [test-wallet-lifecycle.py](test-wallet-lifecycle.py) | Unit-tests `run-wallet-lifecycle.py` |
 | [trace-wallet-endpoint.py](trace-wallet-endpoint.py) | Captures diagnostic gRPC/HTTP traces against a live wallet endpoint |
-| [verify-nu8-regtest.sh](verify-nu8-regtest.sh) | Starts Zinder against a Zakura NU8 Regtest node and compares its answers with the node's, one line per NU8 outcome |
+| [verify-nu8-regtest.sh](verify-nu8-regtest.sh) | Starts Zinder against an NU8 Regtest node and compares its answers with the node's, one line per NU8 outcome |
 | [verify-wallet-tls.sh](verify-wallet-tls.sh) | Verifies TLS, ALPN (`h2`), HTTP/2, and gRPC-Web headers on a public proxy |
 | [wallet-lifecycle.example.json](wallet-lifecycle.example.json) | Example lifecycle scenario manifest for `run-wallet-lifecycle.py` |
 
