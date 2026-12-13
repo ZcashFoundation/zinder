@@ -172,6 +172,23 @@ impl LightwalletdGrpcAdapter<NodeBackedLightWallet> {
             .spawn_node_readiness_probe(readiness, interval, cancel)
     }
 
+    pub(crate) fn spawn_node_probe_with_tip_witness(
+        &self,
+        readiness: zinder_query::WalletServingReadiness,
+        interval: Duration,
+        cancel: tokio_util::sync::CancellationToken,
+        witness: crate::NodeTipWitness,
+    ) -> tokio::task::JoinHandle<()> {
+        self.query_api
+            .query
+            .clone()
+            .spawn_node_readiness_probe_with_tip(readiness, interval, cancel, move |reading| {
+                witness.observe(crate::node_tip_witness::node_tip_from_direct_reading(
+                    reading,
+                ));
+            })
+    }
+
     async fn light_wallet_transaction(
         &self,
         request: Request<lightwalletd::TxFilter>,

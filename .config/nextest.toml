@@ -159,6 +159,7 @@ test(/^integration::postgres::/)
 | test(=runtime::postgres::writer_freshness_tests::postgres_explorer_responses_carry_the_writers_attestation_and_coverage)
 | test(=runtime::postgres_serving::tests::postgres_mempool_stream_closes_cleanly_during_tip_recertification)
 | test(=runtime::postgres_serving::tests::postgres_transaction_waits_for_certification_during_writer_handoff)
+| test(=runtime::postgres_serving::tests::postgres_stale_tip_calls_follow_the_node_peer_health)
 | test(/^integration::light_wallet::postgres_tree_state::/)
 | (package(=zinder-query) & test(/^integration::read_conformance::postgres::/))
 | (package(=zinder-postgres) & (

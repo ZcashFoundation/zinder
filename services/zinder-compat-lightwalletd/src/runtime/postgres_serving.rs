@@ -2,7 +2,7 @@
 
 use std::{future::Future, pin::Pin, sync::Arc, time::Duration};
 
-use tokio::{net::TcpListener, sync::watch, task::JoinHandle, time::Instant};
+use tokio::{net::TcpListener, sync::watch, time::Instant};
 use tokio_util::sync::{CancellationToken, DropGuard};
 use zinder_core::wire::encode_zinder_native_chain_name;
 use zinder_postgres::{
@@ -19,7 +19,7 @@ use zinder_runtime::{
     ConfigError, Readiness, StartupPhase, SupervisedRuntime, SupervisedTasks,
     spawn_ops_endpoint_for,
 };
-use zinder_source::{DEFAULT_NODE_HEALTH_POLL_INTERVAL_MS, NodeSource as _, ZebraJsonRpcSource};
+use zinder_source::{DEFAULT_NODE_HEALTH_POLL_INTERVAL_MS, ZebraJsonRpcSource};
 
 use super::{
     LightwalletdConfig, LightwalletdConfigError, configured_ping, configured_tip_wait,
@@ -165,7 +165,7 @@ fn build_server_and_tasks(
     );
     let adapter = LightwalletdGrpcAdapter::for_light_wallet(
         slot,
-        source.clone(),
+        source,
         config.tree_state_replay_wait,
         config.tree_state_replay_waiters_per_slot,
         forwarded_reads.clone(),
@@ -180,13 +180,12 @@ fn build_server_and_tasks(
     .with_response_compression(config.response_compression)
     .with_mempool_surface(Arc::new(mempool))
     .with_tip_change_watcher(Arc::new(WatchTipChangeWatcher::new(tip_rx)));
-    let node_probe = adapter.spawn_node_readiness_probe(
+    let node_probe = adapter.spawn_node_probe_with_tip_witness(
         serving_readiness.dependencies(),
         poll_interval,
-        cancel.clone(),
+        cancel,
+        node_tip_witness,
     );
-    let witness_task =
-        spawn_direct_node_tip_witness(source, node_tip_witness, poll_interval, cancel);
     let server = listener::serve(runtime, adapter.into_server(), incoming, config, readiness)?;
     let (forwarded_read_warnings, stop_forwarded_read_warnings) = forwarded_reads
         .spawn_refusal_warnings(
@@ -198,7 +197,6 @@ fn build_server_and_tasks(
         .with("postgres mempool poller", mempool_poller)
         .with("light-wallet node probe", node_probe)
         .with("forwarded-read refusal warnings", forwarded_read_warnings)
-        .with("node-tip witness", witness_task)
         .with_operations_endpoint(ops_handle);
     Ok((server, tasks, stop_forwarded_read_warnings))
 }
@@ -299,29 +297,6 @@ fn publish_to_slot(
     }
 }
 
-fn spawn_direct_node_tip_witness(
-    source: ZebraJsonRpcSource,
-    witness: NodeTipWitness,
-    poll_interval: Duration,
-    cancel: CancellationToken,
-) -> JoinHandle<()> {
-    tokio::spawn(async move {
-        loop {
-            let Some(observed) = cancel.run_until_cancelled(source.tip_id()).await else {
-                return;
-            };
-            witness.observe(observed.ok().map(|block| block.height));
-            if cancel
-                .run_until_cancelled(tokio::time::sleep(poll_interval))
-                .await
-                .is_none()
-            {
-                return;
-            }
-        }
-    })
-}
-
 fn log_postgres_compat_started(
     config: &LightwalletdConfig,
     listen_addr: std::net::SocketAddr,
@@ -348,11 +323,12 @@ fn log_postgres_compat_started(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::task::JoinHandle;
     use zinder_core::{
         BlockHash, BlockHeight, BlockId, ChainEpoch, ChainTipMetadata, UnixTimestampMillis,
     };
     use zinder_postgres::{PostgresReaderConfig, PostgresStoreError};
-    use zinder_runtime::ReadinessCause;
+    use zinder_runtime::{ReadinessCause, ReadinessInput, ReadinessState};
     use zinder_store::{CanonicalEventFence, RawBlobRetention};
 
     #[tokio::test]
@@ -1153,5 +1129,298 @@ mod tests {
             transaction_blobs: Vec::new(),
             block_blob: None,
         })
+    }
+    /// What the test's `/ready` endpoint answers: Zebra's status and body, or
+    /// `None` to close each connection unanswered.
+    type ReadyAnswer = Option<(u16, &'static str)>;
+
+    const PEER_HEALTH_POLL_INTERVAL: Duration = Duration::from_millis(100);
+    const PEER_HEALTH_WITHDRAWAL_DELAY: Duration = Duration::from_millis(300);
+
+    /// Stale tip calls follow Zebra peer health while stored reads stay available.
+    #[tokio::test]
+    #[ignore = "requires a disposable PostgreSQL database"]
+    async fn postgres_stale_tip_calls_follow_the_node_peer_health() -> eyre::Result<()> {
+        let url = std::env::var("ZINDER_TEST_POSTGRES_DATABASE_URL")?;
+        let schema = format!("zpg_peer_health_{}", std::process::id());
+        let pool = zinder_postgres::PostgresPoolConfig::new(url.clone().into(), &schema);
+        let segments = tempfile::tempdir()?;
+        let blobs: Arc<dyn zinder_segment_store::SegmentBlobStore> = Arc::new(
+            zinder_segment_store::FsSegmentBlobStore::open(segments.path())?,
+        );
+        let schedule = zinder_testkit::sample_regtest_upgrade_activations();
+        let config = zinder_postgres::PostgresWriterConfig::new(
+            pool.clone(),
+            Arc::clone(&blobs),
+            "peer-health",
+        );
+        let _writer = build_slot_store(config, &schedule).await?;
+        let (_reader, snapshot, _) =
+            PgCanonicalReader::open(PostgresReaderConfig::new(pool, blobs, schedule.network()))
+                .await?;
+        let (ready_answer, answer_feed) =
+            watch::channel::<ReadyAnswer>(Some((503, "insufficient peers")));
+        let (ready_url, ready_server) = serve_ready_endpoint(answer_feed).await?;
+        let checked =
+            check_tip_calls_follow_peer_health(snapshot, &schedule, &ready_url, &ready_answer)
+                .await;
+        ready_server.abort();
+        let (client, conn) = tokio_postgres::connect(&url, tokio_postgres::NoTls).await?;
+        let driver = tokio::spawn(conn);
+        client
+            .batch_execute(&format!("DROP SCHEMA {schema} CASCADE"))
+            .await?;
+        driver.abort();
+        checked
+    }
+
+    async fn check_tip_calls_follow_peer_health(
+        snapshot: PostgresCanonicalSnapshot,
+        schedule: &zinder_core::NetworkUpgradeActivations,
+        ready_url: &str,
+        ready_answer: &watch::Sender<ReadyAnswer>,
+    ) -> eyre::Result<()> {
+        let tip = snapshot.chain_epoch();
+        let node = peer_health_node(
+            schedule,
+            BlockId::new(tip.visible_tip_height, tip.visible_tip_hash),
+        )?;
+        let target = zinder_source::NodeTarget::new(
+            schedule.network(),
+            node.url(),
+            zinder_source::NodeAuth::None,
+            Duration::from_secs(2),
+            zinder_source::DEFAULT_MAX_JSON_RPC_RESPONSE_BYTES,
+        )
+        .with_health(Some(zinder_source::NodeHealthConfig::new(
+            ready_url.to_owned(),
+            PEER_HEALTH_POLL_INTERVAL,
+            0.999,
+            10,
+        )));
+        let witness = NodeTipWitness::for_poll_interval(PEER_HEALTH_POLL_INTERVAL)
+            .with_outage_withdrawal_delay(PEER_HEALTH_WITHDRAWAL_DELAY);
+        let adapter = LightwalletdGrpcAdapter::for_light_wallet(
+            CanonicalReaderSlot::new(Arc::new(PostgresCanonicalReader::new(snapshot))),
+            ZebraJsonRpcSource::from_node_target(&target)?,
+            Duration::from_secs(1),
+            std::num::NonZeroU32::MIN,
+            ForwardedReadLimit::default(),
+        )
+        .with_stale_tip_limit(crate::StaleTipLimit::after(Duration::from_mins(25)))
+        .with_node_tip_witness(witness.clone());
+        let readiness = LightWalletServingReadiness::new(Readiness::default());
+        readiness.publish_storage(ReadinessState::ready(Some(tip.visible_tip_height.value())));
+        readiness
+            .dependencies()
+            .canonical_admission()
+            .publish_input(ReadinessInput::IngestControl, ReadinessCause::Ready);
+        eyre::ensure!(
+            tip_call_answers(&adapter).await? == (false, false),
+            "a stale tip without a reading must refuse"
+        );
+        let cancel = CancellationToken::new();
+        let probe = adapter.spawn_node_probe_with_tip_witness(
+            readiness.dependencies(),
+            PEER_HEALTH_POLL_INTERVAL,
+            cancel.clone(),
+            witness,
+        );
+        let checked = check_peer_health_transitions(&adapter, &readiness, ready_answer).await;
+        cancel.cancel();
+        probe.await?;
+        checked
+    }
+
+    async fn check_peer_health_transitions(
+        adapter: &LightwalletdGrpcAdapter<crate::NodeBackedLightWallet>,
+        readiness: &LightWalletServingReadiness,
+        ready_answer: &watch::Sender<ReadyAnswer>,
+    ) -> eyre::Result<()> {
+        wait_for_node_health(readiness, |cause| {
+            reports_reason(cause, "insufficient peers")
+        })
+        .await?;
+        eyre::ensure!(
+            tip_call_answers(adapter).await? == (false, false),
+            "the first peer report must not vouch"
+        );
+        eyre::ensure!(
+            readiness.runtime().report().is_ready,
+            "peer health must not close stored reads"
+        );
+        ready_answer.send_replace(Some((200, "ok")));
+        wait_for_tip_calls(adapter, true).await?;
+        for reason in ["syncing", "no tip", "insufficient peers"] {
+            ready_answer.send_replace(Some((503, reason)));
+            wait_for_node_health(readiness, |cause| reports_reason(cause, reason)).await?;
+            wait_for_tip_calls(adapter, false).await?;
+            ready_answer.send_replace(Some((200, "ok")));
+            wait_for_tip_calls(adapter, true).await?;
+        }
+        // A quiet chain raises Zebra's age-derived reports. An unanswered
+        // `/ready` falls back to JSON-RPC, which a Regtest node passes.
+        for answer in [
+            Some((503, "tip_age=1800s")),
+            Some((503, "lag=24 blocks")),
+            None,
+        ] {
+            ready_answer.send_replace(answer);
+            wait_for_node_health(readiness, |cause| match answer {
+                Some((_, reason)) => reports_reason(cause, reason),
+                None => *cause == ReadinessCause::Ready,
+            })
+            .await?;
+            tokio::time::sleep(PEER_HEALTH_WITHDRAWAL_DELAY + 3 * PEER_HEALTH_POLL_INTERVAL).await;
+            eyre::ensure!(
+                tip_call_answers(adapter).await? == (true, true),
+                "{answer:?} must keep vouching"
+            );
+        }
+        Ok(())
+    }
+
+    fn reports_reason(cause: &ReadinessCause, reason: &str) -> bool {
+        let ReadinessCause::UpstreamNotReady(detail) = cause else {
+            return false;
+        };
+        detail.upstream_health.source == zinder_source::UPSTREAM_HEALTH_SOURCE_ZEBRA_READY_ENDPOINT
+            && detail.upstream_health.reason == reason
+    }
+
+    async fn wait_for_node_health(
+        readiness: &LightWalletServingReadiness,
+        reported: impl Fn(&ReadinessCause) -> bool + Send + Sync,
+    ) -> eyre::Result<()> {
+        let node_health = readiness.dependencies();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !node_health
+                .canonical_admission()
+                .input_cause(ReadinessInput::NodeSource)
+                .is_some_and(|cause| reported(&cause))
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .map_err(|_| eyre::eyre!("the node probe never reported the expected health"))
+    }
+
+    async fn wait_for_tip_calls(
+        adapter: &LightwalletdGrpcAdapter<crate::NodeBackedLightWallet>,
+        answer: bool,
+    ) -> eyre::Result<()> {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while tip_call_answers(adapter).await? != (answer, answer) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            Ok::<_, eyre::Report>(())
+        })
+        .await
+        .map_err(|_| eyre::eyre!("tip calls never settled on answering={answer}"))?
+    }
+
+    /// Returns whether `GetLatestBlock` and `GetLightdInfo` answer, after
+    /// checking that each refusal is a stale-tip `UNAVAILABLE` and that the
+    /// stored tip block still answers.
+    async fn tip_call_answers(
+        adapter: &LightwalletdGrpcAdapter<crate::NodeBackedLightWallet>,
+    ) -> eyre::Result<(bool, bool)> {
+        use zinder_proto::compat::lightwalletd::{
+            BlockId as WireBlockId, ChainSpec, Empty,
+            compact_tx_streamer_server::CompactTxStreamer as _,
+        };
+        let latest = adapter
+            .get_latest_block(tonic::Request::new(ChainSpec::default()))
+            .await;
+        let info = adapter
+            .get_lightd_info(tonic::Request::new(Empty::default()))
+            .await;
+        for status in [latest.as_ref().err(), info.as_ref().err()]
+            .into_iter()
+            .flatten()
+        {
+            eyre::ensure!(status.code() == tonic::Code::Unavailable, "{status}");
+        }
+        let stored = adapter
+            .get_block(tonic::Request::new(WireBlockId {
+                height: 1,
+                hash: Vec::new(),
+            }))
+            .await?
+            .into_inner();
+        eyre::ensure!(stored.height == 1, "stored read returned {}", stored.height);
+        Ok((latest.is_ok(), info.is_ok()))
+    }
+
+    /// Serves Zebra's `/ready` with the answer `answer_feed` holds when each
+    /// request arrives.
+    async fn serve_ready_endpoint(
+        answer_feed: watch::Receiver<ReadyAnswer>,
+    ) -> eyre::Result<(String, JoinHandle<()>)> {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let url = format!("http://{}/ready", listener.local_addr()?);
+        let server = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                if stream.set_nodelay(true).is_err() {
+                    continue;
+                }
+                let mut request = [0_u8; 1024];
+                if stream.read(&mut request).await.is_err() {
+                    continue;
+                }
+                let reply = *answer_feed.borrow();
+                let Some((status, body)) = reply else {
+                    continue;
+                };
+                let response = format!(
+                    "HTTP/1.1 {status} {}\r\nContent-Length: {}\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\n{body}",
+                    if status == 200 {
+                        "OK"
+                    } else {
+                        "Service Unavailable"
+                    },
+                    body.len()
+                );
+                if stream.write_all(response.as_bytes()).await.is_ok() {
+                    stream.shutdown().await.ok();
+                }
+            }
+        });
+        Ok((url, server))
+    }
+
+    /// Starts a Regtest node that passes light-wallet verification for a
+    /// store serving `schedule` at `tip`, and reports `tip` as its own.
+    fn peer_health_node(
+        schedule: &zinder_core::NetworkUpgradeActivations,
+        tip: BlockId,
+    ) -> eyre::Result<zinder_testkit::JsonRpcTestServer> {
+        use serde_json::json;
+        use zinder_testkit::{RpcReply, method};
+        let height = tip.height.value();
+        let blockchain_info = RpcReply::blockchain_info(
+            json!({"blocks": height, "estimatedheight": height, "verificationprogress": 1.0}),
+            schedule,
+        )?;
+        zinder_testkit::JsonRpcTestServer::start([
+            method("rpc.discover").reply_with(|_| {
+                RpcReply::result(json!({"openrpc": "1.3.2", "methods": [
+                    {"name": "rpc.discover"},
+                    {"name": "sendrawtransaction"},
+                    {"name": "getstandardfee"},
+                ]}))
+            }),
+            method("getblockchaininfo").reply_with(move |_| blockchain_info.clone()),
+            method("getblockhash").reply_with(move |_| {
+                RpcReply::result(json!(zinder_core::wire::encode_rpc_block_hash_hex(
+                    tip.hash
+                )))
+            }),
+            method("getbestblockheightandhash").reply_with(move |_| {
+                RpcReply::result(json!({"height": height, "hash": tip.hash.as_bytes()}))
+            }),
+        ])
     }
 }
