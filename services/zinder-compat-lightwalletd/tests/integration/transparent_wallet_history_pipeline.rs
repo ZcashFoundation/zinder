@@ -21,7 +21,7 @@ use hyper_util::rt::TokioIo;
 use serde_json::{Value, json};
 use tokio::{
     net::TcpListener,
-    sync::{Notify, Semaphore},
+    sync::{Notify, Semaphore, watch},
     task::JoinSet,
     time::timeout,
 };
@@ -41,9 +41,9 @@ use zinder_core::{
 };
 use zinder_proto::compat::lightwalletd::{self, compact_tx_streamer_server::CompactTxStreamer};
 use zinder_query::{
-    ForwardedReadConfig, ForwardedReadLimit, OrderedBroadcaster, RocksDbCanonicalReader,
-    RocksDbWalletReader, WalletQueryApi as _, WalletServingPairSlot, WalletServingQuery,
-    WalletServingReadPair,
+    ForwardedReadConfig, ForwardedReadKind, ForwardedReadLimit, OrderedBroadcaster,
+    RocksDbCanonicalReader, RocksDbWalletReader, WalletQueryApi as _, WalletServingPairSlot,
+    WalletServingQuery, WalletServingReadPair,
 };
 use zinder_source::{NodeAuth, ZebraJsonRpcSource};
 use zinder_store::RawBlobRetention;
@@ -58,6 +58,9 @@ pub(crate) type LeanWalletQuery =
     WalletServingQuery<Option<OrderedBroadcaster<ZebraJsonRpcSource>>>;
 pub(crate) type LeanWalletAdapter = LightwalletdGrpcAdapter<LeanWalletQuery>;
 
+/// Longest a test waits for the node to see the stalled calls it expects.
+const STALLED_CALLS_WAIT: Duration = Duration::from_secs(5);
+
 #[derive(Clone)]
 pub(crate) struct StoredTxEntry {
     pub(crate) height: BlockHeight,
@@ -70,6 +73,8 @@ pub(crate) struct AsyncZebraNode {
     address: SocketAddr,
     active_raw_tx: Arc<AtomicUsize>,
     pub(crate) peak_raw_tx: Arc<AtomicUsize>,
+    stalled_raw_tx: watch::Sender<usize>,
+    peak_stalled_raw_tx: Arc<AtomicUsize>,
     gate_started: Arc<Notify>,
     gate_release: Arc<Semaphore>,
     timer: Arc<PreciseTimer>,
@@ -180,6 +185,8 @@ impl AsyncZebraNode {
             .collect();
         let active_raw_tx = Arc::new(AtomicUsize::new(0));
         let peak_raw_tx = Arc::new(AtomicUsize::new(0));
+        let stalled_raw_tx = watch::Sender::new(0);
+        let peak_stalled_raw_tx = Arc::new(AtomicUsize::new(0));
         let gate_started = Arc::new(Notify::new());
         let gate_release = Arc::new(Semaphore::new(0));
         let timer = PreciseTimer::start();
@@ -190,6 +197,8 @@ impl AsyncZebraNode {
             behavior,
             active_raw_tx: Arc::clone(&active_raw_tx),
             peak_raw_tx: Arc::clone(&peak_raw_tx),
+            stalled_raw_tx: stalled_raw_tx.clone(),
+            peak_stalled_raw_tx: Arc::clone(&peak_stalled_raw_tx),
             gate_started: Arc::clone(&gate_started),
             gate_release: Arc::clone(&gate_release),
             timer: Arc::clone(&timer),
@@ -199,6 +208,8 @@ impl AsyncZebraNode {
             address,
             active_raw_tx,
             peak_raw_tx,
+            stalled_raw_tx,
+            peak_stalled_raw_tx,
             gate_started,
             gate_release,
             timer,
@@ -212,6 +223,42 @@ impl AsyncZebraNode {
 
     fn release_stalled(&self) {
         self.gate_release.close();
+    }
+
+    /// Stalled `getrawtransaction` calls the node holds now.
+    ///
+    /// The limiter holds a node-call slot for as long as the call runs, so
+    /// each stalled call is one slot its read still owns.
+    fn stalled_calls(&self) -> usize {
+        *self.stalled_raw_tx.borrow()
+    }
+
+    /// Waits until the node holds exactly `expected` stalled calls.
+    ///
+    /// Fails as a limit violation when the node ever held more than
+    /// `history_cap` stalled calls at once, and as setup timing when the count
+    /// does not reach `expected` within [`STALLED_CALLS_WAIT`].
+    async fn wait_for_stalled_calls(&self, expected: usize, history_cap: usize) -> Result<()> {
+        let mut stalled = self.stalled_raw_tx.subscribe();
+        let reached = timeout(
+            STALLED_CALLS_WAIT,
+            stalled.wait_for(|count| *count == expected),
+        )
+        .await
+        .is_ok_and(|waited| waited.is_ok());
+        let peak = self.peak_stalled_raw_tx.load(Ordering::SeqCst);
+        if peak > history_cap {
+            return Err(eyre!(
+                "limit violation: the node held {peak} stalled history calls at once, above the History cap of {history_cap}"
+            ));
+        }
+        if !reached {
+            return Err(eyre!(
+                "setup timing: the node holds {} stalled calls after {STALLED_CALLS_WAIT:?}, expected {expected}",
+                self.stalled_calls(),
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -264,9 +311,31 @@ struct SharedNodeState {
     behavior: NodeBehavior,
     active_raw_tx: Arc<AtomicUsize>,
     peak_raw_tx: Arc<AtomicUsize>,
+    stalled_raw_tx: watch::Sender<usize>,
+    peak_stalled_raw_tx: Arc<AtomicUsize>,
     gate_started: Arc<Notify>,
     gate_release: Arc<Semaphore>,
     timer: Arc<PreciseTimer>,
+}
+
+/// Counts one stalled call from its arrival until it is released or its
+/// client goes away.
+struct StalledCallGuard<'state>(&'state watch::Sender<usize>);
+
+impl<'state> StalledCallGuard<'state> {
+    fn enter(stalled: &'state watch::Sender<usize>, peak: &AtomicUsize) -> Self {
+        stalled.send_modify(|count| {
+            *count += 1;
+            peak.fetch_max(*count, Ordering::SeqCst);
+        });
+        Self(stalled)
+    }
+}
+
+impl Drop for StalledCallGuard<'_> {
+    fn drop(&mut self) {
+        self.0.send_modify(|count| *count -= 1);
+    }
 }
 
 struct ActiveCallGuard<'state>(&'state AtomicUsize);
@@ -351,6 +420,8 @@ async fn handle_get_raw_transaction(
         .unwrap_or_default()
         .to_owned();
     if state.behavior.stalled_txids.contains(&txid_hex) {
+        let _stalled_guard =
+            StalledCallGuard::enter(&state.stalled_raw_tx, &state.peak_stalled_raw_tx);
         state.gate_started.notify_waiters();
         let _ = state.gate_release.acquire().await;
     }
@@ -745,10 +816,11 @@ async fn dropping_client_stream_cancels_in_flight_cold_reads_and_frees_admission
         Some(8),
         Some(0),
     )?);
+    let history_cap =
+        usize::try_from(tight_limit.max_concurrent(ForwardedReadKind::History).get())?;
     let (pair, _query, adapter) = build_lean_adapter(&mut fixture.store, node.url(), tight_limit)?;
     let idle_owners = Arc::strong_count(&pair);
 
-    let stalled_notified = node.gate_started.notified();
     let mut stream = adapter
         .get_taddress_txids(Request::new(history_filter(
             fixture.addresses[0].clone(),
@@ -763,12 +835,19 @@ async fn dropping_client_stream_cancels_in_flight_cold_reads_and_frees_admission
         .transpose()?
         .ok_or_else(|| eyre!("expected first row before gate"))?;
     assert_eq!(first, fixture.expected_per_address[0][0]);
-    timeout(Duration::from_secs(5), stalled_notified).await?;
+    node.wait_for_stalled_calls(history_cap, history_cap)
+        .await?;
     assert!(Arc::strong_count(&pair) > idle_owners);
 
     assert_history_saturated(&adapter, fixture.addresses[1].clone(), u64::from(BLOCKS)).await?;
+    assert_eq!(
+        node.stalled_calls(),
+        history_cap,
+        "the refused read must leave every History slot with the first stream",
+    );
 
     drop(stream);
+    node.wait_for_stalled_calls(0, history_cap).await?;
     wait_for_idle_pair(&pair, idle_owners, "dropped stream retained pair").await?;
 
     let mut recovered_stream = adapter
@@ -810,7 +889,9 @@ async fn assert_history_saturated(
         .await
         .ok_or_else(|| eyre!("expected refusal while slots are pinned"))?
         .err()
-        .ok_or_else(|| eyre!("expected UNAVAILABLE while History cap is stalled"))?;
+        .ok_or_else(|| {
+            eyre!("limit violation: History admitted a read while stalled calls held every slot")
+        })?;
     assert_eq!(saturated.code(), Code::Unavailable);
     Ok(())
 }
@@ -1279,9 +1360,9 @@ async fn point_get_transaction_succeeds_for_tx_queued_behind_saturated_history_s
         Some(8),
         None,
     )?);
+    let history_cap = usize::try_from(limit.max_concurrent(ForwardedReadKind::History).get())?;
     let (_pair, _query, adapter) = build_lean_adapter(&mut fixture.store, node.url(), limit)?;
 
-    let stalled_notified = node.gate_started.notified();
     let mut stalled_stream = adapter
         .get_taddress_txids(Request::new(history_filter(
             fixture.addresses[0].clone(),
@@ -1296,7 +1377,8 @@ async fn point_get_transaction_succeeds_for_tx_queued_behind_saturated_history_s
         .transpose()?
         .ok_or_else(|| eyre!("expected first row"))?;
     assert_eq!(first, fixture.expected_per_address[0][0]);
-    timeout(Duration::from_secs(5), stalled_notified).await?;
+    node.wait_for_stalled_calls(history_cap, history_cap)
+        .await?;
 
     let mut queued_stream = adapter
         .get_taddress_txids(Request::new(history_filter(
@@ -1306,7 +1388,6 @@ async fn point_get_transaction_succeeds_for_tx_queued_behind_saturated_history_s
         )))
         .await?
         .into_inner();
-    tokio::time::sleep(Duration::from_millis(15)).await;
 
     let target_txid = sequence_txid(0x41, 0);
     let point_reply = timeout(
@@ -1326,6 +1407,15 @@ async fn point_get_transaction_succeeds_for_tx_queued_behind_saturated_history_s
         .transpose()?
         .ok_or_else(|| eyre!("expected queued history row warmed by point lookup"))?;
     assert_eq!(warmed_history_row, fixture.expected_per_address[1][0]);
+    // Every History slot stayed with the stalled stream, so the queued row
+    // came from the point lookup's verified bytes, not from its own node call.
+    node.wait_for_stalled_calls(history_cap, history_cap)
+        .await?;
+    let peak = node.peak_raw_tx.load(Ordering::SeqCst);
+    assert!(
+        peak <= history_cap + 1,
+        "expected the History cap ({history_cap}) plus one point lookup at the node, observed {peak}",
+    );
 
     drop((queued_stream, stalled_stream));
     node.release_stalled();
