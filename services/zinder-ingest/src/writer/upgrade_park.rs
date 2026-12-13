@@ -64,6 +64,21 @@ pub(crate) struct UndecodableActivation {
     pub(crate) consensus_branch_id: ConsensusBranchId,
 }
 
+/// Returns whether any transaction in `block` carries an explicit consensus
+/// branch ID that differs from `admitted` at `block`'s height.
+pub(crate) fn block_branch_differs_from_admitted(
+    block: &zinder_core::CanonicalBlockFacts,
+    admitted: &NetworkUpgradeActivations,
+) -> bool {
+    let expected = admitted.consensus_branch_id_at(block.block_header.height);
+    block.transactions.iter().any(|transaction| {
+        transaction
+            .public_facts
+            .consensus_branch_id
+            .is_some_and(|branch| branch != expected)
+    })
+}
+
 /// Returns the lowest height at which `activations` makes a consensus branch
 /// this build does not decode the active one.
 ///
@@ -262,6 +277,37 @@ impl UpgradeSchedules {
             }
             node.next_read = now + interval;
         }
+        match self
+            .read_node_table(source, node_failover, true, (request_timeout, cancel))
+            .await
+        {
+            Ok(_) => NodeTableRead::Answered,
+            Err(error) => {
+                tracing::debug!(
+                    target: "zinder::ingest",
+                    event = "node_upgrade_table_read_failed",
+                    %error,
+                    "kept the node's upgrade table read before"
+                );
+                self.node.lock().failed_read_untaken = true;
+                NodeTableRead::Failed
+            }
+        }
+    }
+
+    /// Forces an immediate read of the node's upgrade table, bypassing the
+    /// periodic cache window and advancing `next_read` by `interval`.
+    pub(crate) async fn refresh_node_table_now<Source>(
+        &self,
+        interval: Duration,
+        source: &Source,
+        node_failover: Option<&crate::NodeFailover>,
+        (request_timeout, cancel): (Duration, &CancellationToken),
+    ) -> NodeTableRead
+    where
+        Source: NodeSource + ?Sized,
+    {
+        self.node.lock().next_read = tokio::time::Instant::now() + interval;
         match self
             .read_node_table(source, node_failover, true, (request_timeout, cancel))
             .await

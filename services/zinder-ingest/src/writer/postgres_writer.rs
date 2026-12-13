@@ -357,6 +357,7 @@ async fn run_postgres_live_loop(
         mempool_cancel.clone(),
     )));
     let (activations_tx, activations_rx) = watch::channel(Arc::clone(&params.activations));
+    let activations_tx = Arc::new(activations_tx);
     let verification = spawn_tree_state_verification(writer, params, activations_rx);
     let recording = spawn_spent_output_recording(writer, params)?;
     let mut follow_cfg = params.writer_config.follow.clone();
@@ -378,7 +379,7 @@ async fn run_postgres_live_loop(
         follow_cfg,
         (
             &params.activations,
-            Some(&activations_tx),
+            Some(Arc::clone(&activations_tx)),
             params.readiness,
             params.cancel,
             &epoch_tx,
@@ -714,7 +715,7 @@ fn finish_early_mempool_exit(
     }
 }
 
-async fn admit_or_construct_postgres_writer(
+pub(crate) async fn admit_or_construct_postgres_writer(
     nodes: &NodeSet<IngestNodeEndpoint>,
     activations: &NetworkUpgradeActivations,
     writer_config: &CanonicalWriterConfig,
@@ -936,6 +937,7 @@ struct PostgresFollowState {
     last_lease_renewal: TokioInstant,
     next_event_retention_check: TokioInstant,
     upgrade_schedules: UpgradeSchedules,
+    activations_tx: Option<Arc<ActivationsWatchTx>>,
     upgrade_park: UpgradePark,
     /// The upgrade park row the store holds, as this writer last read or
     /// wrote it.
@@ -949,6 +951,7 @@ impl PostgresFollowState {
     async fn open(
         writer: &PostgresCanonicalWriter,
         activations: &NetworkUpgradeActivations,
+        activations_tx: Option<Arc<ActivationsWatchTx>>,
         readiness: &ComposedReadiness,
         tip_evidence: PostgresTipEvidence,
     ) -> Result<Self, CanonicalFollowError> {
@@ -959,6 +962,7 @@ impl PostgresFollowState {
             last_lease_renewal: TokioInstant::now(),
             next_event_retention_check: TokioInstant::now(),
             upgrade_schedules: UpgradeSchedules::new(Arc::new(activations.clone())),
+            activations_tx,
             upgrade_park: UpgradePark::default(),
             stored_park: writer.upgrade_park().await?,
             stored_park_is_ours: false,
@@ -987,7 +991,6 @@ impl PostgresFollowState {
         writer: &mut PostgresCanonicalWriter,
         nodes: &NodeSet<IngestNodeEndpoint>,
         (config, cancel): (&crate::CanonicalFollowConfig, &CancellationToken),
-        activations_tx: Option<&ActivationsWatchTx>,
     ) -> Result<(), CanonicalFollowError> {
         renew_lease_while(
             async {
@@ -1006,13 +1009,59 @@ impl PostgresFollowState {
             &mut self.last_lease_renewal,
         )
         .await?;
-        adopt_pending_postgres_upgrade_schedule(
-            writer,
-            self,
-            config.node_failover.as_ref(),
-            activations_tx,
+        adopt_pending_postgres_upgrade_schedule(writer, self, config.node_failover.as_ref()).await
+    }
+
+    /// Forces an immediate node-table read and attempts runtime admission when
+    /// any block in `blocks` carries a consensus branch that differs from the
+    /// admitted schedule, returning the latest admitted schedule.
+    async fn ensure_schedule_for_blocks<'a>(
+        &mut self,
+        writer: &mut PostgresCanonicalWriter,
+        nodes: &NodeSet<IngestNodeEndpoint>,
+        (config, cancel): (&crate::CanonicalFollowConfig, &CancellationToken),
+        mut blocks: impl Iterator<Item = &'a zinder_core::CanonicalBlockFacts>,
+    ) -> Result<Arc<NetworkUpgradeActivations>, CanonicalFollowError> {
+        let admitted = self.upgrade_schedules.admitted();
+        if blocks.any(|facts| {
+            crate::writer::upgrade_park::block_branch_differs_from_admitted(
+                facts,
+                admitted.as_ref(),
+            )
+        }) {
+            self.refresh_upgrade_schedule_now(writer, nodes, (config, cancel))
+                .await?;
+        }
+        Ok(Arc::clone(self.upgrade_schedules.admitted()))
+    }
+
+    /// Forces an immediate node-table read and attempts runtime admission
+    /// before committing a block whose consensus branch differs from the
+    /// admitted schedule.
+    async fn refresh_upgrade_schedule_now(
+        &mut self,
+        writer: &mut PostgresCanonicalWriter,
+        nodes: &NodeSet<IngestNodeEndpoint>,
+        (config, cancel): (&crate::CanonicalFollowConfig, &CancellationToken),
+    ) -> Result<(), CanonicalFollowError> {
+        renew_lease_while(
+            async {
+                self.upgrade_schedules
+                    .refresh_node_table_now(
+                        DEFAULT_UPGRADE_PARK_RECHECK_INTERVAL,
+                        nodes,
+                        config.node_failover.as_ref(),
+                        (config.request_timeout, cancel),
+                    )
+                    .await;
+                Ok(())
+            },
+            || writer.renew_lease(),
+            self.lease_renew_interval,
+            &mut self.last_lease_renewal,
         )
-        .await
+        .await?;
+        adopt_pending_postgres_upgrade_schedule(writer, self, config.node_failover.as_ref()).await
     }
 }
 
@@ -1022,7 +1071,7 @@ pub(crate) async fn follow_postgres_writer(
     config: crate::CanonicalFollowConfig,
     (activations, activations_tx, readiness, cancel, epoch_tx): (
         &NetworkUpgradeActivations,
-        Option<&ActivationsWatchTx>,
+        Option<Arc<ActivationsWatchTx>>,
         &ComposedReadiness,
         &CancellationToken,
         &watch::Sender<ChainEpoch>,
@@ -1034,7 +1083,9 @@ pub(crate) async fn follow_postgres_writer(
         return Ok(());
     }
     observe_postgres_failover_fence(writer, config.node_failover.as_ref());
-    let mut state = PostgresFollowState::open(writer, activations, readiness, tip_evidence).await?;
+    let mut state =
+        PostgresFollowState::open(writer, activations, activations_tx, readiness, tip_evidence)
+            .await?;
     while !cancel.is_cancelled() {
         if postgres_target_reached(writer, &config, readiness, epoch_tx) {
             return Ok(());
@@ -1047,7 +1098,7 @@ pub(crate) async fn follow_postgres_writer(
         )
         .await?;
         state
-            .refresh_upgrade_schedule(writer, nodes, (&config, cancel), activations_tx)
+            .refresh_upgrade_schedule(writer, nodes, (&config, cancel))
             .await?;
         state.tip_evidence.observe();
         let tip_read = renew_lease_while(
@@ -1117,7 +1168,6 @@ async fn adopt_pending_postgres_upgrade_schedule(
     writer: &mut PostgresCanonicalWriter,
     state: &mut PostgresFollowState,
     node_failover: Option<&crate::NodeFailover>,
-    activations_tx: Option<&watch::Sender<Arc<NetworkUpgradeActivations>>>,
 ) -> Result<(), CanonicalFollowError> {
     if node_failover.is_some_and(|failover| failover.active_position() != 0) {
         return Ok(());
@@ -1130,12 +1180,15 @@ async fn adopt_pending_postgres_upgrade_schedule(
         return Ok(());
     };
     let previous_revision = writer.activation_schedule().revision();
+    // The admission transaction renews the lease before committing metadata,
+    // so record the start time rather than completion time.
+    let admission_started = TokioInstant::now();
     match writer
         .admit_network_upgrade_schedule(candidate.as_ref())
         .await
     {
         Ok(()) => {
-            state.last_lease_renewal = TokioInstant::now();
+            state.last_lease_renewal = admission_started;
             let new_revision = writer.activation_schedule().revision();
             state.upgrade_schedules.record_admitted(
                 Arc::clone(&candidate),
@@ -1143,7 +1196,7 @@ async fn adopt_pending_postgres_upgrade_schedule(
                 new_revision,
                 visible_tip_height,
             );
-            if let Some(tx) = activations_tx {
+            if let Some(tx) = state.activations_tx.as_ref() {
                 tx.send_replace(Arc::clone(&candidate));
             }
             if let Some(failover) = node_failover {
@@ -1575,11 +1628,7 @@ async fn follow_postgres_replacement(
         writer,
         nodes,
         config,
-        (
-            activations,
-            cancel,
-            (state.lease_renew_interval, &mut state.last_lease_renewal),
-        ),
+        (activations, cancel, state),
         (observed_tip, prefetched, boundary),
     )
     .await
@@ -1728,6 +1777,14 @@ async fn commit_postgres_live_append(
     )
     .await?;
     let settled_tip = resolve_append_settled_tip(writer, next_height, source_block.hash).await?;
+    let commit_activations = state
+        .ensure_schedule_for_blocks(
+            writer,
+            nodes,
+            (config, cancel),
+            std::iter::once(&prepared.block.facts),
+        )
+        .await?;
     track_postgres_append_renewal(
         &mut state.last_lease_renewal,
         Box::pin(writer.commit_live_append(
@@ -1737,7 +1794,7 @@ async fn commit_postgres_live_append(
                 settled_tip,
                 created_at: UnixTimestampMillis::now(),
             },
-            activations,
+            commit_activations.as_ref(),
         )),
     )
     .await?;
@@ -1837,10 +1894,10 @@ async fn apply_postgres_replacement(
     writer: &mut PostgresCanonicalWriter,
     nodes: &NodeSet<IngestNodeEndpoint>,
     config: &crate::CanonicalFollowConfig,
-    (activations, cancel, (renew_cadence, last_renewal)): (
+    (activations, cancel, state): (
         &NetworkUpgradeActivations,
         &CancellationToken,
-        (Duration, &mut TokioInstant),
+        &mut PostgresFollowState,
     ),
     (observed_tip, prefetched, boundary): (
         BlockId,
@@ -1848,6 +1905,8 @@ async fn apply_postgres_replacement(
         Option<UndecodableActivation>,
     ),
 ) -> Result<PostgresReplacement, CanonicalFollowError> {
+    let renew_cadence = state.lease_renew_interval;
+    let last_renewal = &mut state.last_lease_renewal;
     let mut memory = ReplacementMemory::new(config.max_replacement_bytes);
     let below_boundary =
         boundary.map(|boundary| BlockHeight::new(boundary.height.value().saturating_sub(1)));
@@ -1912,15 +1971,49 @@ async fn apply_postgres_replacement(
         last_renewal,
     )
     .await?;
+    commit_postgres_replacement_pairs(
+        writer,
+        nodes,
+        (config, cancel, state),
+        (first_replaced_height, pairs),
+    )
+    .await?;
+    Ok(PostgresReplacement::Committed(final_cp))
+}
+
+async fn commit_postgres_replacement_pairs(
+    writer: &mut PostgresCanonicalWriter,
+    nodes: &NodeSet<IngestNodeEndpoint>,
+    (config, cancel, state): (
+        &crate::CanonicalFollowConfig,
+        &CancellationToken,
+        &mut PostgresFollowState,
+    ),
+    (first_replaced_height, pairs): (
+        BlockHeight,
+        Vec<(
+            zinder_store::CanonicalBuildBlock,
+            Vec<zinder_store::CanonicalBuildSubtreeRoot>,
+        )>,
+    ),
+) -> Result<(), CanonicalFollowError> {
+    let commit_activations = state
+        .ensure_schedule_for_blocks(
+            writer,
+            nodes,
+            (config, cancel),
+            pairs.iter().map(|(block, _)| &block.facts),
+        )
+        .await?;
     writer
         .commit_live_replacement(
             first_replaced_height,
             pairs,
-            activations,
+            commit_activations.as_ref(),
             UnixTimestampMillis::now(),
         )
         .await?;
-    Ok(PostgresReplacement::Committed(final_cp))
+    Ok(())
 }
 
 async fn discover_postgres_fork(

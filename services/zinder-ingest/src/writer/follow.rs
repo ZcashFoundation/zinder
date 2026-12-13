@@ -972,6 +972,30 @@ where
         if follower.cancel.is_cancelled() {
             return Ok(store);
         }
+        // If a prepared block carries a consensus branch that differs from the
+        // admitted schedule, force an immediate primary-table refresh before
+        // committing so a newly-announced upgrade is admitted while the tip is
+        // still below its activation height.
+        if prepared.branch_differs_from_admitted() {
+            control
+                .serve_reads_until(
+                    &store,
+                    status.context(),
+                    follower.upgrade_schedules.refresh_node_table_now(
+                        DEFAULT_UPGRADE_PARK_RECHECK_INTERVAL,
+                        follower.source,
+                        follower.config.node_failover.as_ref(),
+                        (follower.config.request_timeout, follower.cancel),
+                    ),
+                )
+                .await;
+            if follower.cancel.is_cancelled() {
+                return Ok(store);
+            }
+            if adopt_pending_upgrade_schedule(&mut store, &mut follower)? {
+                continue;
+            }
+        }
 
         match prepared {
             FollowIteration::RetainedHistoryShortfall(shortfall) => {
@@ -1043,6 +1067,7 @@ where
                 append,
                 observed_tip,
                 tip_polled_at,
+                ..
             } => {
                 // The appended block's parent was the visible tip, so the
                 // committed store extends the node's branch.
@@ -1057,6 +1082,7 @@ where
                 common_parent,
                 observed_tip,
                 tip_polled_at,
+                ..
             } => {
                 store = follower.commit_replacement(
                     store,
@@ -1593,6 +1619,7 @@ enum FollowIteration {
         observed_tip: BlockId,
         /// When the node tip poll that found the block started.
         tip_polled_at: Instant,
+        branch_differs_from_admitted: bool,
     },
     Replacement {
         replacement: Box<CanonicalLiveReplacement>,
@@ -1600,7 +1627,26 @@ enum FollowIteration {
         observed_tip: BlockId,
         /// When the node tip poll that found the replacement started.
         tip_polled_at: Instant,
+        branch_differs_from_admitted: bool,
     },
+}
+
+impl FollowIteration {
+    const fn branch_differs_from_admitted(&self) -> bool {
+        match self {
+            Self::Append {
+                branch_differs_from_admitted,
+                ..
+            }
+            | Self::Replacement {
+                branch_differs_from_admitted,
+                ..
+            } => *branch_differs_from_admitted,
+            Self::RetainedHistoryShortfall(_)
+            | Self::UpgradeNotDecodable { .. }
+            | Self::AtTip { .. } => false,
+        }
+    }
 }
 
 #[expect(
@@ -1747,6 +1793,11 @@ where
         &prepared,
     )
     .await?;
+    let branch_differs_from_admitted =
+        crate::writer::upgrade_park::block_branch_differs_from_admitted(
+            &prepared.block.facts,
+            network_upgrade_activations.as_ref(),
+        );
     Ok(FollowIteration::Append {
         append: Box::new(CanonicalLiveAppend::new(
             anchor.event_fence(),
@@ -1757,6 +1808,7 @@ where
         )),
         observed_tip,
         tip_polled_at,
+        branch_differs_from_admitted,
     })
 }
 
@@ -1971,6 +2023,7 @@ where
         store.replacement_parent_checkpoint(common_parent, network_upgrade_activations.as_ref())?;
     let raw_blob_retention = store.raw_blob_retention();
     let mut replacement_blocks = Vec::new();
+    let mut branch_differs_from_admitted = false;
     let replacement_depth = replacement_tip_height
         .value()
         .saturating_sub(first_replacement_height.value())
@@ -2046,6 +2099,11 @@ where
                     .saturating_add(1),
             ));
         }
+        branch_differs_from_admitted |=
+            crate::writer::upgrade_park::block_branch_differs_from_admitted(
+                &prepared.block.facts,
+                network_upgrade_activations.as_ref(),
+            );
         replacement_blocks.push(CanonicalReplacementBlock::new(
             prepared.block,
             subtree_roots,
@@ -2077,6 +2135,7 @@ where
         common_parent,
         observed_tip,
         tip_polled_at,
+        branch_differs_from_admitted,
     })
 }
 

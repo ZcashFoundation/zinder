@@ -3,22 +3,27 @@
 use std::{collections::HashMap, num::NonZeroU32, sync::Arc};
 
 use eyre::eyre;
+use parking_lot::Mutex;
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 use zinder_core::{
     BlockHeight, BlockId, CanonicalTransactionFacts, CommitmentTreeCheckpoint,
-    CommitmentTreeFrontier, CommitmentTreeFrontiers, Network, TransparentInputFact,
-    TransparentLock, wire::encode_rpc_block_hash_hex,
+    CommitmentTreeFrontier, CommitmentTreeFrontiers, ConsensusBranchId, Network,
+    NetworkUpgradeActivations, TransparentInputFact, TransparentLock,
+    wire::encode_rpc_block_hash_hex,
 };
 use zinder_postgres::{PostgresCanonicalReader, PostgresReaderConfig, PostgresWriterConfig};
-use zinder_runtime::{ComposedReadiness, Readiness};
-use zinder_store::ChainEventStreamFamily;
+use zinder_runtime::{ComposedReadiness, Readiness, ReadinessCause};
+use zinder_store::{CanonicalReorgPolicy, ChainEventStreamFamily};
 use zinder_testkit::{
     JsonRpcTestServer, NU8_ACTIVATION_HEIGHT, Nu8RegtestChain, Nu8TransactionOracle, RpcReply,
     method,
 };
 
-use super::{drop_fixture_schema, fixture_writer_config, postgres_ingest_fixture, run_until};
+use super::{
+    drop_fixture_schema, fixture_writer_config, open_successor_writer, postgres_ingest_fixture,
+    run_until,
+};
 
 /// The PostgreSQL writer stores the NU8 fixture chain's post-quantum coins
 /// as the node reports them.
@@ -93,6 +98,114 @@ async fn postgres_ingest_follows_the_nu8_chain_and_stores_its_post_quantum_coins
     assert_eq!(post_quantum_counts, (14, 8));
     drop(snapshot);
     drop(reader);
+    drop_fixture_schema(&config.pool).await
+}
+
+fn pre_nu8_activations(chain: &Nu8RegtestChain) -> eyre::Result<Arc<NetworkUpgradeActivations>> {
+    const NU8_BRANCH: u32 = 0x42E1_3092;
+    let entries = chain
+        .activations()
+        .activations()
+        .iter()
+        .filter(|entry| entry.branch_id != ConsensusBranchId::new(NU8_BRANCH))
+        .cloned()
+        .collect::<Vec<_>>();
+    Ok(Arc::new(NetworkUpgradeActivations::new(
+        chain.activations().network(),
+        entries,
+    )?))
+}
+
+/// The PostgreSQL writer adopts a newly announced NU8 schedule at runtime.
+///
+/// Switching the node table within the 30-second cache window forces an
+/// immediate refresh before commit, updates the verification watch channel,
+/// crosses activation, and reopens cleanly on a successor writer.
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn postgres_ingest_adopts_nu8_at_runtime_without_waiting_for_periodic_refresh()
+-> eyre::Result<()> {
+    let chain = Nu8RegtestChain::load()?;
+    let tip = chain.tip()?;
+    let tip = BlockId::new(tip.height, tip.hash);
+    let below_height = BlockHeight::new(NU8_ACTIVATION_HEIGHT.value() - 1);
+    let below_block = chain
+        .source_blocks()
+        .get(&below_height)
+        .ok_or_else(|| eyre!("missing block below NU8"))?;
+    let below = BlockId::new(below_height, below_block.hash);
+    let pre_nu8 = pre_nu8_activations(&chain)?;
+    let state = Arc::new(Mutex::new((below, (*pre_nu8).clone())));
+    let mut fixture = postgres_ingest_fixture(
+        None,
+        "nu8_runtime_adoption",
+        CancellationToken::new(),
+        nu8_node_dynamic(&chain, &state)?,
+    )?;
+    fixture.command_config.runtime_config.reorg_window_blocks = 3;
+    let config = fixture_writer_config(&fixture)?;
+    let reorg = CanonicalReorgPolicy::new(3)?;
+    let writer_config =
+        crate::runtime::canonical_writer_config(&fixture.command_config, Arc::clone(&pre_nu8));
+    let readiness = ComposedReadiness::new(Readiness::default(), &[]);
+    let mut writer = crate::writer::postgres_writer::admit_or_construct_postgres_writer(
+        &fixture.nodes,
+        pre_nu8.as_ref(),
+        &writer_config,
+        config.clone(),
+        (&readiness, &fixture.cancel),
+    )
+    .await?;
+    assert_eq!(writer.activation_schedule().revision(), 1);
+
+    let mut follow_cfg = writer_config.follow;
+    follow_cfg.target_height = Some(tip.height);
+    let (epoch_tx, _epoch_rx) = tokio::sync::watch::channel(writer.visible_epoch());
+    let (activations_tx, activations_rx) = tokio::sync::watch::channel(Arc::clone(&pre_nu8));
+    let activations_tx = Arc::new(activations_tx);
+    let drive_state = Arc::clone(&state);
+    let drive_readiness = readiness.clone();
+    let full_activations = chain.activations().clone();
+    let drive = async move {
+        while drive_readiness.runtime_readiness().report().cause != ReadinessCause::Ready {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        // Switch the node schedule and advance across NU8 immediately without
+        // waiting for the 30-second periodic refresh.
+        *drive_state.lock() = (tip, full_activations);
+        Ok::<_, eyre::Report>(())
+    };
+    let (driven, followed) = tokio::join!(
+        drive,
+        crate::writer::postgres_writer::follow_postgres_writer(
+            &mut writer,
+            &fixture.nodes,
+            follow_cfg,
+            (
+                pre_nu8.as_ref(),
+                Some(Arc::clone(&activations_tx)),
+                &readiness,
+                &fixture.cancel,
+                &epoch_tx,
+            ),
+        ),
+    );
+    driven?;
+    followed?;
+
+    assert_eq!(writer.event_fence().visible_tip(), tip);
+    assert_eq!(writer.activation_schedule().revision(), 2);
+    assert_eq!(
+        writer.activation_schedule().activations(),
+        chain.activations()
+    );
+    assert_eq!(activations_rx.borrow().as_ref(), chain.activations());
+    writer.release_lease().await?;
+
+    let successor = open_successor_writer(config.clone(), reorg, chain.activations()).await?;
+    assert_eq!(successor.event_fence().visible_tip(), tip);
+    assert_eq!(successor.activation_schedule().revision(), 2);
+    successor.release_lease().await?;
     drop_fixture_schema(&config.pool).await
 }
 
@@ -176,6 +289,14 @@ pub(super) fn reader_config(config: &PostgresWriterConfig) -> PostgresReaderConf
 /// A node whose best chain is the fixture chain up to `tip`, answering
 /// blocks and tree states by height and by hash.
 pub(super) fn nu8_node(chain: &Nu8RegtestChain, tip: BlockId) -> eyre::Result<JsonRpcTestServer> {
+    let state = Arc::new(Mutex::new((tip, chain.activations().clone())));
+    nu8_node_dynamic(chain, &state)
+}
+
+fn nu8_node_dynamic(
+    chain: &Nu8RegtestChain,
+    state: &Arc<Mutex<(BlockId, NetworkUpgradeActivations)>>,
+) -> eyre::Result<JsonRpcTestServer> {
     let genesis = BlockId::new(BlockHeight::new(0), Network::ZcashRegtest.genesis_hash());
     let mut blocks = HashMap::from([(
         "0".to_owned(),
@@ -199,14 +320,23 @@ pub(super) fn nu8_node(chain: &Nu8RegtestChain, tip: BlockId) -> eyre::Result<Js
         blocks.insert(height.value().to_string(), raw_block.clone());
         blocks.insert(encode_rpc_block_hash_hex(block.hash), raw_block);
     }
-    let tip_json = json!({"height": tip.height.value(), "hash": tip.hash.as_bytes().to_vec()});
-    let blockchain_info = RpcReply::blockchain_info(
-        json!({"pruned": false, "blocks": tip.height.value()}),
-        chain.activations(),
-    )?;
+    let tip_state = Arc::clone(state);
+    let info_state = Arc::clone(state);
     JsonRpcTestServer::start([
-        method("getbestblockheightandhash").reply_with(move |_| RpcReply::result(tip_json.clone())),
-        method("getblockchaininfo").reply_with(move |_| blockchain_info.clone()),
+        method("getbestblockheightandhash").reply_with(move |_| {
+            let (tip, _) = tip_state.lock().clone();
+            RpcReply::result(
+                json!({"height": tip.height.value(), "hash": tip.hash.as_bytes().to_vec()}),
+            )
+        }),
+        method("getblockchaininfo").reply_with(move |_| {
+            let (tip, activations) = info_state.lock().clone();
+            RpcReply::blockchain_info(
+                json!({"pruned": false, "blocks": tip.height.value()}),
+                &activations,
+            )
+            .unwrap_or_else(|error| RpcReply::error_with_code(-1, error.to_string()))
+        }),
         method("getblock")
             .reply_with(move |params| keyed_reply(&blocks, params, |raw_block| json!(raw_block))),
         method("z_gettreestate")

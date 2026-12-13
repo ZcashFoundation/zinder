@@ -27,7 +27,7 @@ use zinder_testkit::{
 use super::canonical_follow::{
     RecordingParseableSource, SourceCall, publish_parseable_store, single_pass_follower,
 };
-use super::upgrade_park::{NU8_BRANCH, RECHECK_INTERVAL, UNKNOWN_BRANCH, follower_to, report_once};
+use super::upgrade_park::{NU8_BRANCH, UNKNOWN_BRANCH, follower_to, report_once};
 
 mod spent_outputs;
 mod wallet_follow;
@@ -744,8 +744,10 @@ async fn a_writer_adopts_a_newly_scheduled_nu8_at_runtime_and_commits_across_act
     let drive = async {
         let ready = report_once(&readiness, |cause| *cause == ReadinessCause::Ready).await?;
         assert_eq!(ready.current_height, Some(below.value()));
+        // Switch the node schedule and advance across NU8 immediately, within
+        // the 30-second periodic cache window, so only the branch-mismatch
+        // forced refresh can admit NU8 before block `NU8_ACTIVATION_HEIGHT`.
         source.serve_upgrade_schedule((*chain.activations).clone());
-        tokio::time::sleep(RECHECK_INTERVAL + std::time::Duration::from_secs(2)).await;
         source.replace_chain(chain.blocks.clone(), full_checkpoints, tip);
         Ok::<_, Box<dyn Error>>(())
     };
