@@ -1,4 +1,4 @@
-"""Plant boundary-breaking edges and references and check that each is rejected."""
+"""Plant boundary-breaking dependency edges and check that each is rejected."""
 
 import copy
 import importlib.util
@@ -6,7 +6,6 @@ import json
 from pathlib import Path
 import subprocess
 import tempfile
-import textwrap
 import unittest
 
 SCRIPT = Path(__file__).resolve().with_name("check-dependency-boundary.py")
@@ -114,28 +113,12 @@ class WorkspaceGraph(unittest.TestCase):
             "rule 3: zinder-explorer -> zinder",
         )
 
-    def test_no_package_renames_a_service_dependency(self):
-        metadata = copy.deepcopy(METADATA)
-        package(metadata, "zinder-compat-cipherscan")["dependencies"].append(
-            {"name": "zinder-query", "kind": None, "rename": "query"}
-        )
-        self.assert_rejected(
-            metadata, "rule 4: zinder-compat-cipherscan renames its dependency on zinder-query"
-        )
-
-    def test_composition_root_does_not_rename_a_role(self):
-        metadata = copy.deepcopy(METADATA)
-        package(metadata, "zinder")["dependencies"].append(
-            {"name": "zinder-explorer", "kind": None, "rename": "explorer"}
-        )
-        self.assert_rejected(metadata, "rule 4: zinder renames its dependency on zinder-explorer")
-
-    def test_every_core_service_is_a_started_role(self):
-        metadata = copy.deepcopy(METADATA)
-        package(metadata, "zinder")["manifest_path"] = str(
-            REPOSITORY / "services" / "zinder-missing" / "Cargo.toml"
-        )
-        self.assert_rejected(metadata, "zinder does not start core service zinder-query as a role")
+    def test_every_core_service_is_a_role_crate(self):
+        boundary.ROLE_CRATES.discard("zinder-query")
+        try:
+            self.assert_rejected(METADATA, "core service zinder-query is not a role crate")
+        finally:
+            boundary.ROLE_CRATES.add("zinder-query")
 
     def test_integration_names_a_product(self):
         tiers = dict(boundary.PACKAGES)
@@ -178,6 +161,7 @@ class WorkspaceGraph(unittest.TestCase):
             metadata,
             "zinder-explorer is in tier integration but sits at crates/zinder-explorer, "
             "outside services/",
+            "role crate zinder-explorer must live under services/",
         )
 
     def test_a_package_at_the_workspace_root_is_misplaced(self):
@@ -206,69 +190,6 @@ class WorkspaceGraph(unittest.TestCase):
             boundary.PACKAGES.clear()
             boundary.PACKAGES.update(tiers)
             del boundary.PATH_EXCEPTIONS["zinder-explorer"]
-
-
-class RoleStartup(unittest.TestCase):
-    """Rule 4 over source: only the composition root names a role's runtime."""
-
-    def workspace(self, root, sources):
-        packages = []
-        for name, files in sources.items():
-            directory = root / ("services/" + name)
-            for relative, text in files.items():
-                path = directory / relative
-                path.parent.mkdir(parents=True, exist_ok=True)
-                path.write_text(textwrap.dedent(text), encoding="utf-8")
-            packages.append({
-                "id": name,
-                "name": name,
-                "manifest_path": str(directory / "Cargo.toml"),
-                "dependencies": [],
-            })
-        return boundary.Workspace({
-            "workspace_root": str(root),
-            "workspace_members": list(sources),
-            "packages": packages,
-        })
-
-    def test_only_the_composition_root_names_a_role_runtime(self):
-        with tempfile.TemporaryDirectory() as scratch:
-            workspace = self.workspace(Path(scratch), {
-                "zinder": {"src/lib.rs": """
-                    fn start() { zinder_query::runtime::run_process_from_args("q", []); }
-                """},
-                "zinder-query": {"src/runtime/mod.rs": "pub fn run_process_from_args() {}"},
-                "zinder-explorer": {
-                    "src/lib.rs": """
-                        use zinder_query::{
-                            WalletQueryApi,
-                            runtime::run_process_from_args,
-                        };
-                    """,
-                    "src/alias.rs": "use zinder_query as query;",
-                    "src/braced_alias.rs": "use zinder_query::{WalletQueryApi, self as q};",
-                    "src/braced_glob.rs": "use zinder_query::{WalletQueryApi, *};",
-                    "src/leading_glob.rs": "use zinder_query::{ *, WalletQueryApi };",
-                    "src/glob.rs": "use zinder_query::*;",
-                    "src/serving_tests.rs": "use zinder_query::runtime::QueryConfig;",
-                    "src/grpc/tests/mod.rs": "use zinder_query::runtime::QueryConfig;",
-                    "tests/acceptance.rs": "use zinder_query::runtime::run_process_from_args;",
-                },
-                "zinder-bench": {"src/main.rs": "use zinder_query::runtime::run_process_from_args;"},
-            })
-            roles = boundary.role_crates(workspace)
-            self.assertEqual(roles, {"zinder-query"})
-            self.assertEqual(
-                boundary.check_runtime_references(workspace, roles),
-                [
-                    "rule 4: services/zinder-explorer/src/alias.rs aliases zinder_query",
-                    "rule 4: services/zinder-explorer/src/braced_alias.rs aliases zinder_query",
-                    "rule 4: services/zinder-explorer/src/braced_glob.rs glob-imports zinder_query",
-                    "rule 4: services/zinder-explorer/src/glob.rs glob-imports zinder_query",
-                    "rule 4: services/zinder-explorer/src/leading_glob.rs glob-imports zinder_query",
-                    "rule 4: services/zinder-explorer/src/lib.rs names zinder_query::runtime",
-                ],
-            )
 
 
 if __name__ == "__main__":

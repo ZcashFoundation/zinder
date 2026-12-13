@@ -82,7 +82,7 @@ Run these in addition to the default gate when your change touches the area.
 | You changed | Run |
 | --- | --- |
 | `zinder-core`, `zinder-proto`, `zinder-client`, their manifests, or generated protocol files | `scripts/verify-sdk-packages.sh` |
-| A crate's dependencies, a new workspace package, or a role's startup | `python3 -B scripts/test-dependency-boundary.py` |
+| A crate's dependencies or a new workspace package | `python3 -B scripts/test-dependency-boundary.py` |
 | The PostgreSQL benchmark path or its driver dependencies | The [PostgreSQL gate](#postgresql-gate) |
 | Storage commit paths, parsers, or the canonical live commit, replacement, or event lifecycle | The [heavy probes](#heavy-probes) |
 | Node-facing code | The [live tests](#live-tests) on Regtest |

@@ -223,11 +223,11 @@ Answer these questions in order. The first "yes" decides.
   - core code never depends on an integration;
   - an integration depends only on published and core crates, on
     `zinder-query`'s serving API, and on its own product's crates;
-  - only `zinder` composes roles or names a role crate's `runtime` module,
-    and no package renames, aliases, or glob-imports a role crate to hide
-    that name;
+  - only `zinder` composes roles, so no other package depends on a core
+    service or on `zinder`, apart from an integration's use of
+    `zinder-query`;
   - nothing depends on a tool outside its tests.
 
   `scripts/check-dependency-boundary.py` holds the tier table and enforces
-  these rules.
+  these rules over the dependency graph. It does not read source code.
 - **Explorer state is never required for wallet serving.**
