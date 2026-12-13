@@ -269,12 +269,18 @@ digest on first use unless the primary already verified the file in full.
 
 The primary tracks verified files in its reader cache. A secondary loads the
 primary's verification record at open and refreshes it on catch-up when the
-record changes or the corpus grows. If it cannot read the primary's database
-identity or verification record, it keeps first-read checks and retries on
-a later catch-up. A new reader can skip these checks only if the pinned
-entry and the shielded file's inode, length, and modification time match.
-A secondary reader opened before verification keeps its first-read checks
-for its lifetime, even when later generations share it.
+record changes or the corpus grows. The wallet and light-wallet publishers
+also call `RocksDbCanonicalSecondary::refresh_segment_verification` on the
+blocking pool during their periodic memory sweep. This picks up a completed
+scan even when the chain tip stays still, without advancing the reader's
+fence or adding a file lookup to each request.
+
+If a secondary cannot read the primary's database identity or verification
+record, it keeps first-read checks and retries on a later refresh. A new
+reader can skip these checks only if the pinned entry and the shielded
+file's inode, length, and modification time match. A secondary reader opened
+before verification keeps its first-read checks for its lifetime, even when
+later generations share it.
 
 Supplement readers reuse a Zstd decompressor on each reader thread. They share
 an LRU that retains up to 4 MiB of decompressed chunk payloads across the

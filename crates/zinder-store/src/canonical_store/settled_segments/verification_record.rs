@@ -38,9 +38,10 @@
 //! admission must verify unrecorded strides synchronously. An unsuccessful
 //! attempt to create the marker leaves first-read checks in force.
 //!
-//! Secondaries load [`PayloadVouchers`] at open and refresh them on catch-up
-//! when the record changes or the corpus grows. A reader opened without a
-//! matching voucher keeps its first-read digest checks.
+//! Secondaries load [`PayloadVouchers`] at open and refresh them on catch-up.
+//! A pinned secondary can also pick up a changed record without advancing
+//! its fence. A reader opened without a matching voucher keeps its first-read
+//! digest checks.
 
 use std::{
     collections::{HashMap, HashSet},

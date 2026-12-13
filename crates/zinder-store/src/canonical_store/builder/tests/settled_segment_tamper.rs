@@ -496,6 +496,27 @@ fn a_secondary_skips_the_payload_digest_only_for_files_the_record_vouches_for() 
 #[cfg(target_os = "linux")]
 #[test]
 fn shared_secondaries_pick_up_a_completed_scan_without_corpus_growth() -> TestResult {
+    check_shared_verification(|secondary| {
+        secondary.try_catch_up()?;
+        Ok(())
+    })
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_pinned_secondary_picks_up_verification_without_advancing_its_fence() -> TestResult {
+    check_shared_verification(|secondary| {
+        let before = secondary.event_fence();
+        secondary.refresh_segment_verification();
+        assert_eq!(secondary.event_fence(), before);
+        Ok(())
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn check_shared_verification(
+    refresh: impl FnOnce(&mut crate::RocksDbCanonicalSecondary) -> TestResult,
+) -> TestResult {
     let temporary = TempDir::new()?;
     let store_path = temporary.path().join("canonical");
     drop(published_sealed_store(&store_path)?);
@@ -525,7 +546,7 @@ fn shared_secondaries_pick_up_a_completed_scan_without_corpus_growth() -> TestRe
     // Under the simulated pin the flipped row reaches wire validation
     // only if the reader picked up the writer's verified file stamp.
     toggle_shielded_payload_byte(&store_path)?;
-    secondary.try_catch_up()?;
+    refresh(&mut secondary)?;
     let read = observer.compact_blocks_in_range(zinder_core::BlockHeightRange::inclusive(
         BlockHeight::new(1),
         BlockHeight::new(SETTLED_HEIGHT),

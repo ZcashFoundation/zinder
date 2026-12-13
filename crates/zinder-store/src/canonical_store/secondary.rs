@@ -536,6 +536,16 @@ impl RocksDbCanonicalSecondary {
         self.bounded_open.instance_memory()
     }
 
+    /// Picks up settled segments the primary has verified since this reader
+    /// opened, without advancing its canonical fence.
+    ///
+    /// A pinned reader can call this on a blocking thread between catch-ups.
+    /// Only newly opened segment readers use the updated record. If the record
+    /// is unavailable, they keep checking payload digests on first use.
+    pub fn refresh_segment_verification(&self) {
+        self.refresh_payload_vouchers(false);
+    }
+
     /// Catches up and authenticates the new visible replay tail.
     ///
     /// The initial open has already cold-validated every canonical family and

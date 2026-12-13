@@ -999,7 +999,7 @@ impl WalletServingPairPublisher {
             metrics_recorder: None,
         };
         publisher.publish_first_pair().await?;
-        publisher.record_resource_gauges().await;
+        publisher.maintain_readers().await;
         let Some(serving_pair_slot) = publisher.serving_pair_slot.clone() else {
             return Err(WalletServingPairError::PairSlotUnavailable);
         };
@@ -1081,7 +1081,7 @@ impl WalletServingPairPublisher {
         if refreshed.is_err() {
             self.end_generation_wait("interrupted");
         }
-        self.record_resource_gauges().await;
+        self.maintain_readers().await;
         let Err(error) = refreshed else {
             metrics::counter!(
                 "zinder_wallet_serving_pair_publisher_refresh_total",
@@ -1173,11 +1173,9 @@ impl WalletServingPairPublisher {
         self.converge_and_publish(generation).await
     }
 
-    /// Publishes shared cache usage, cumulative tickers, and the number of open
-    /// generations, and once per throttle interval the cache composition,
-    /// per-column-family properties of the newest published pair, and the
-    /// memory the open generations hold outside the caches.
-    async fn record_resource_gauges(&mut self) {
+    /// Publishes shared resource gauges and periodically refreshes the
+    /// readers even when the writer's fence has not moved.
+    async fn maintain_readers(&mut self) {
         self.store_resources
             .canonical
             .record_resource_gauges(StoreRole::CanonicalSecondary);
@@ -1193,38 +1191,33 @@ impl WalletServingPairPublisher {
             u32::try_from(open_generations).unwrap_or(u32::MAX),
         ));
         if self.instance_memory_throttle.should_sample() {
-            self.record_instance_memory().await;
+            self.refresh_verification_and_sample_memory().await;
         }
     }
 
-    /// Publishes cache composition and per-column-family properties for the
-    /// newest published pair, plus the memtable and table-reader memory of
-    /// every open generation summed for each store.
+    /// Picks up verified segments and samples cache and column family
+    /// properties for the newest published pair. Sums memtable and
+    /// table-reader memory across all open generations of each store.
     ///
     /// The sample looks up every table file's reader, so it runs on the
     /// blocking pool. Published readers are shared with that task, and a
     /// candidate moves to it and back as it does for catch-up. A task that
     /// fails drops the candidate, and a later refresh opens its slot cold.
-    async fn record_instance_memory(&mut self) {
-        let newest_published = self.published_generation.and_then(|generation| {
-            let SecondaryGenerationState::Published { readers, .. } =
-                &self.generations[generation].state
-            else {
-                return None;
-            };
-            Some((Arc::clone(&readers.canonical), Arc::clone(&readers.wallet)))
-        });
-        let published =
-            self.generations
-                .iter()
-                .filter_map(|generation| match &generation.state {
-                    SecondaryGenerationState::Published { readers, .. } => {
-                        Some((Arc::clone(&readers.canonical), Arc::clone(&readers.wallet)))
-                    }
-                    SecondaryGenerationState::Vacant
-                    | SecondaryGenerationState::Candidate { .. } => None,
-                })
-                .collect::<Vec<_>>();
+    async fn refresh_verification_and_sample_memory(&mut self) {
+        let published_readers = |generation: &SecondaryGeneration| match &generation.state {
+            SecondaryGenerationState::Published { readers, .. } => {
+                Some((Arc::clone(&readers.canonical), Arc::clone(&readers.wallet)))
+            }
+            SecondaryGenerationState::Vacant | SecondaryGenerationState::Candidate { .. } => None,
+        };
+        let newest_published = self
+            .published_generation
+            .and_then(|index| published_readers(&self.generations[index]));
+        let published = self
+            .generations
+            .iter()
+            .filter_map(published_readers)
+            .collect::<Vec<_>>();
         let candidates = self
             .generations
             .iter_mut()
@@ -1240,6 +1233,7 @@ impl WalletServingPairPublisher {
             if let Some((canonical, wallet)) =
                 newest_published.as_ref().or_else(|| published.first())
             {
+                canonical.refresh_segment_verification();
                 let record = || {
                     canonical.record_block_cache_entry_gauges();
                     canonical.record_column_family_property_gauges();
