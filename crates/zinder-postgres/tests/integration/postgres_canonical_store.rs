@@ -44,6 +44,7 @@ mod fee_commit_proxy;
 mod memory_seal_parity;
 mod mempool_membership;
 mod replica_admission;
+mod spent_output_record;
 mod stalled_tree_state_verification;
 mod tree_state_replay;
 

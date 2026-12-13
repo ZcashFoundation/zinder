@@ -37,7 +37,9 @@ use zinder_source::{
     MempoolSource, MempoolSourceEvent, MempoolSourceEventStream, NodeSet, NodeSource, SourceBlock,
     SourceError, TransactionBroadcaster as _,
 };
-use zinder_store::{CanonicalReorgPolicy, CanonicalSubtreeRootLoadCoverage};
+use zinder_store::{
+    CanonicalReorgPolicy, CanonicalSubtreeRootLoadCoverage, DEFAULT_SPENT_OUTPUT_CACHE_MAX_OUTPUTS,
+};
 
 use crate::{
     CanonicalFollowError, CanonicalWriterConfig, CanonicalWriterError, HistoricalWorkGate,
@@ -50,6 +52,9 @@ use crate::{
         SourceOutage, SourceRecoveryDecision, decide_recovery, default_recovery_backoff,
     },
     spawn_node_endpoint_monitor,
+    spent_output_recording::{
+        PostgresSpentOutputRecordingContext, spawn_postgres_spent_output_recording_task,
+    },
     tree_state_verification::{
         CanonicalStoreDamageSignal, PassSettings, run_postgres_tree_state_verification,
     },
@@ -230,6 +235,24 @@ async fn release_postgres_writer(writer: PostgresCanonicalWriter) {
 fn resolve_postgres_writer_config(
     command_config: &IngestCommandConfig,
 ) -> Result<PostgresWriterConfig, CanonicalWriterError> {
+    let (pool_cfg, blob_store) = resolve_postgres_store_settings(command_config)?;
+    let mut random_suffix = [0_u8; 16];
+    getrandom::fill(&mut random_suffix).map_err(|source| PostgresStoreError::Config {
+        reason: format!("failed to generate postgres writer owner_id: {source}"),
+    })?;
+    let owner_id = format!(
+        "zinder-ingest-{}-{}",
+        std::process::id(),
+        hex::encode(random_suffix)
+    );
+    Ok(PostgresWriterConfig::new(pool_cfg, blob_store, owner_id))
+}
+
+/// Resolves the pool and segment store the writer and its background passes
+/// open.
+fn resolve_postgres_store_settings(
+    command_config: &IngestCommandConfig,
+) -> Result<(PostgresPoolConfig, Arc<dyn SegmentBlobStore>), CanonicalWriterError> {
     let pg_settings = command_config
         .runtime_config
         .postgres_writer
@@ -245,17 +268,7 @@ fn resolve_postgres_writer_config(
             reason: "missing storage.segment_store settings".to_owned(),
         })?;
     let blob_store = build_writable_segment_blob_store(seg_settings)?;
-    let pool_cfg = build_postgres_pool_config(pg_settings);
-    let mut random_suffix = [0_u8; 16];
-    getrandom::fill(&mut random_suffix).map_err(|source| PostgresStoreError::Config {
-        reason: format!("failed to generate postgres writer owner_id: {source}"),
-    })?;
-    let owner_id = format!(
-        "zinder-ingest-{}-{}",
-        std::process::id(),
-        hex::encode(random_suffix)
-    );
-    Ok(PostgresWriterConfig::new(pool_cfg, blob_store, owner_id))
+    Ok((build_postgres_pool_config(pg_settings), blob_store))
 }
 
 async fn run_postgres_live_loop(
@@ -290,6 +303,7 @@ async fn run_postgres_live_loop(
         mempool_cancel.clone(),
     )));
     let verification = spawn_tree_state_verification(writer, &params);
+    let recording = spawn_spent_output_recording(writer, &params)?;
     let mut follow_cfg = params.writer_config.follow;
     follow_cfg.mempool_ready_gate = Some(mempool_ready_gate);
     let fees = refresh_postgres_standard_fees(
@@ -322,7 +336,8 @@ async fn run_postgres_live_loop(
             finish_early_mempool_exit(mempool_exit, params.cancel)?
         }
     };
-    stop_tree_state_verification(verification).await;
+    stop_background_pass(verification, "tree_state_verification").await;
+    stop_background_pass(recording, "spent_output_recording").await;
     match follow_outcome {
         Ok(()) | Err(CanonicalFollowError::Cancelled) => Ok(()),
         Err(error) => Err(CanonicalWriterError::from(error)),
@@ -350,15 +365,37 @@ fn spawn_tree_state_verification(
     (handle, cancel)
 }
 
-async fn stop_tree_state_verification(
+/// Starts recording the outputs each block spends for the writer's store,
+/// cancelled with the live loop.
+fn spawn_spent_output_recording(
+    writer: &PostgresCanonicalWriter,
+    params: &PostgresRunParams<'_>,
+) -> Result<(AbortOnDropHandle<()>, CancellationToken), CanonicalWriterError> {
+    let (pool, blob_store) = resolve_postgres_store_settings(params.command_config)?;
+    let network = params.command_config.runtime_config.node.network;
+    let cancel = params.cancel.child_token();
+    let handle = AbortOnDropHandle::new(spawn_postgres_spent_output_recording_task(
+        PostgresSpentOutputRecordingContext {
+            reader_config: PostgresReaderConfig::new(pool, blob_store, network),
+            writer: writer.spent_output_writer(),
+            gate: params.verification.0.clone(),
+            cache_max_outputs: DEFAULT_SPENT_OUTPUT_CACHE_MAX_OUTPUTS,
+        },
+        cancel.clone(),
+    ));
+    Ok((handle, cancel))
+}
+
+async fn stop_background_pass(
     (handle, cancel): (AbortOnDropHandle<()>, CancellationToken),
+    worker: &'static str,
 ) {
     cancel.cancel();
     if let Err(error) = handle.await {
         tracing::warn!(
             target: "zinder::ingest",
             event = "ingest_worker_join_failed",
-            worker = "tree_state_verification",
+            worker,
             %error,
             "ingest worker task did not shut down cleanly"
         );

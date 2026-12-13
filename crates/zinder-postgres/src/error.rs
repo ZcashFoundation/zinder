@@ -283,6 +283,20 @@ pub enum PostgresStoreError {
     /// Operation aborted via cooperative cancellation.
     #[error("postgres operation cancelled")]
     Cancelled,
+
+    /// A spent-output record or run broke the record's rules.
+    #[error("spent-output record: {source}")]
+    SpentOutputRecord {
+        /// The rule the record or run broke.
+        #[source]
+        source: zinder_store::CanonicalStoreError,
+    },
+}
+
+impl From<zinder_store::CanonicalStoreError> for PostgresStoreError {
+    fn from(source: zinder_store::CanonicalStoreError) -> Self {
+        Self::SpentOutputRecord { source }
+    }
 }
 
 impl PostgresStoreError {

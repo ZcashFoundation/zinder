@@ -152,8 +152,9 @@ fail with `SpentOutputsNotRecorded` above the recorded heights. The
 `block_spent_output_values_at_heights` reads check the row's block hash
 against the stored header instead, and read a block as `None` when it is
 outside the retained visible chain, not recorded yet, or spends an output
-below the retained history. The PostgreSQL backend has no spent-output
-record.
+below the retained history. The PostgreSQL engine stores the same rows and
+chunks and reads them by the same rules
+([PostgreSQL spent outputs](#postgresql-spent-outputs)).
 
 RocksDB applies these codecs per data column family:
 
@@ -820,6 +821,28 @@ and `deploy/bench/docker-compose.storage-benchmark.yml` run it.
 The displaced-block summary stores coinbase outputs in a single ordered list
 of output indices, amounts, and tagged locks. Each lock carries the script
 bytes or the post-quantum format, scheme, and commitment.
+
+### PostgreSQL spent outputs
+
+The `block_spent_output` table holds the [spent-output](#spent-outputs) row of
+each block in `row_bytes`, keyed by `height`, and `block_spent_output_script`
+holds its script chunks in `chunk_bytes`, keyed by `height` and `chunk_index`.
+Row and chunk bytes are those of the RocksDB families, so both engines read a
+block's record through one decoder and return identical facts.
+
+Ingest resolves runs from a reader snapshot of its own and commits each run
+on its own connection. The commit locks and renews the writer fence first,
+which orders it with block commits and replacements, then checks the run
+against the retained floor, the recorded heights, the visible tip, and the
+stored block hashes before it inserts the rows. A replacement deletes the
+rows and chunks of the heights it replaces in its own transaction. Readers
+check each row's block hash against the stored header in the same
+`REPEATABLE READ` view as the pinned branch. A values read selects no chunk,
+and a budgeted read selects only the chunks the budget reaches.
+
+On a least-privilege deployment, the schema owner grants the writer
+`SELECT`, `INSERT`, `DELETE`, and `TRUNCATE` on both tables and the reader
+`SELECT`.
 
 When a live append seals new segments, PostgreSQL commits the segment catalog
 with the new epoch. It keeps the newest sealed span in `live_tail_block` and

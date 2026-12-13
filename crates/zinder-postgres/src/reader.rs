@@ -10,7 +10,8 @@ use tokio_postgres::types::{ToSql, Type};
 use tokio_postgres::{Row, Transaction};
 use zinder_core::{
     ArtifactSchemaVersion, BlockBlobArtifact, BlockFinalNoteCommitmentRoots, BlockHash,
-    BlockHeaderArtifact, BlockHeight, BlockHeightRange, BlockId, CanonicalBlockFacts,
+    BlockHeaderArtifact, BlockHeight, BlockHeightRange, BlockId, BlockSpentOutputValues,
+    BlockSpentOutputs, BlockSpentOutputsWithinBudget, CanonicalBlockFacts,
     CanonicalBlockFactsSequenceDigest, CanonicalBlockFactsSequenceDigestVersion,
     CanonicalHistoryBounds, ChainEpoch, ChainEpochId, CommitmentTreeAccumulator,
     CommitmentTreeCheckpoint, CompactBlock, ConsensusBranchId, DisplacedBlockArchiveCoverage,
@@ -52,6 +53,7 @@ use crate::reader_segments::{
     read_settled_encoded_compact_block, read_settled_replay_facts_section, read_settled_tx_blob,
 };
 use crate::schema::{CANONICAL_SCHEMA_FORMAT_VERSION, validate_schema_name};
+use crate::spent_outputs::{ReadRecord, ScriptChunkRead, chunk_at, read_complete_records};
 use crate::tree_state_verification::ObservedVerification;
 use crate::{PostgresSnapshotInvalidation, PostgresStoreError};
 
@@ -1550,6 +1552,22 @@ impl PostgresCanonicalSnapshot {
         &self,
         transaction_ids: &[TransactionId],
     ) -> Result<Vec<Option<TransactionLocation>>, PostgresStoreError> {
+        let located = self.stored_transaction_locations(transaction_ids).await?;
+        let first_available_height = self.history_bounds.first_available_height();
+        if first_available_height.value() > 1 && located.iter().any(Option::is_none) {
+            return Err(PostgresStoreError::CanonicalHistoryUnavailable {
+                first_available_height,
+            });
+        }
+        Ok(located)
+    }
+
+    /// Reads the locations of `transaction_ids` at or below the snapshot's
+    /// tip, in request order, as `None` when no stored block holds one.
+    pub(crate) async fn stored_transaction_locations(
+        &self,
+        transaction_ids: &[TransactionId],
+    ) -> Result<Vec<Option<TransactionLocation>>, PostgresStoreError> {
         self.shared.pool.check_admission()?;
         if transaction_ids.is_empty() {
             return Ok(Vec::new());
@@ -1557,7 +1575,6 @@ impl PostgresCanonicalSnapshot {
         let schema = self.schema().to_owned();
         let pin = self.snapshot_pin();
         let tip_i64 = i64::from(pin.tip.height.value());
-        let first_h = self.history_bounds.first_available_height().value();
         let ids_raw: Vec<[u8; 32]> = transaction_ids
             .iter()
             .copied()
@@ -1591,19 +1608,145 @@ impl PostgresCanonicalSnapshot {
             }))
             .await?;
 
-        let mut results = Vec::with_capacity(transaction_ids.len());
-        for txid in transaction_ids {
-            match map.get(txid) {
-                Some(&loc) => results.push(Some(loc)),
-                None if first_h > 1 => {
-                    return Err(PostgresStoreError::CanonicalHistoryUnavailable {
-                        first_available_height: BlockHeight::new(first_h),
-                    });
-                }
-                None => results.push(None),
-            }
+        Ok(transaction_ids
+            .iter()
+            .map(|txid| map.get(txid).copied())
+            .collect())
+    }
+
+    /// Returns the highest height whose spent outputs are recorded, or
+    /// `None` when none are.
+    ///
+    /// The recorded heights run without a gap from the first retained block
+    /// through this height, which never exceeds the visible tip.
+    pub async fn spent_outputs_recorded_through(
+        &self,
+    ) -> Result<Option<BlockHeight>, PostgresStoreError> {
+        self.shared.pool.check_admission()?;
+        let schema = self.schema().to_owned();
+        self.shared
+            .pool
+            .with_read_transaction("reading recorded spent-output heights", move |txn| {
+                Box::pin(async move {
+                    let recorded =
+                        crate::spent_outputs::read_recorded_through(&txn, &schema).await?;
+                    Ok((txn, recorded))
+                })
+            })
+            .await
+    }
+
+    /// Reads the recorded spent outputs of each block at `heights`, in
+    /// request order.
+    ///
+    /// A height outside the snapshot's retained visible chain, whose spent
+    /// outputs are not recorded yet, or whose block spends an output created
+    /// below the retained history reads as `None`. A record that names
+    /// another block than the store holds at its height fails with
+    /// [`PostgresStoreError::SpentOutputRecord`].
+    pub async fn block_spent_outputs_at_heights(
+        &self,
+        heights: &[BlockHeight],
+    ) -> Result<Vec<Option<BlockSpentOutputs>>, PostgresStoreError> {
+        self.read_spent_output_records(heights, ScriptChunkRead::All)
+            .await?
+            .into_iter()
+            .map(|record| {
+                record
+                    .map(|(row, chunks)| {
+                        row.into_spent_outputs(|index| Ok(chunk_at(&chunks, index)))
+                    })
+                    .transpose()
+                    .map_err(PostgresStoreError::from)
+            })
+            .collect()
+    }
+
+    /// Reads the recorded spent outputs of the block at `height`, keeping
+    /// their scripts only while they fit `max_script_bytes`.
+    ///
+    /// The read stops at the first script that does not fit, as
+    /// [`BlockSpentOutputsWithinBudget`] describes, and reads no script chunk
+    /// past it. The height reads and fails as
+    /// [`block_spent_outputs_at_heights`](Self::block_spent_outputs_at_heights)
+    /// reads it.
+    pub async fn block_spent_outputs_within_budget(
+        &self,
+        height: BlockHeight,
+        max_script_bytes: u64,
+    ) -> Result<Option<BlockSpentOutputsWithinBudget>, PostgresStoreError> {
+        let record = self
+            .read_spent_output_records(&[height], ScriptChunkRead::WithinBudget(max_script_bytes))
+            .await?
+            .pop()
+            .flatten();
+        record
+            .map(|(row, chunks)| {
+                row.into_spent_outputs_within_budget(max_script_bytes, |index| {
+                    Ok(chunk_at(&chunks, index))
+                })
+            })
+            .transpose()
+            .map_err(PostgresStoreError::from)
+    }
+
+    /// Reads the values of the outputs recorded for each block at `heights`,
+    /// in request order, without reading their scripts.
+    ///
+    /// Heights read and fail as
+    /// [`block_spent_outputs_at_heights`](Self::block_spent_outputs_at_heights)
+    /// reads them.
+    pub async fn block_spent_output_values_at_heights(
+        &self,
+        heights: &[BlockHeight],
+    ) -> Result<Vec<Option<BlockSpentOutputValues>>, PostgresStoreError> {
+        self.read_spent_output_records(heights, ScriptChunkRead::Values)
+            .await?
+            .into_iter()
+            .map(|record| {
+                record
+                    .map(|(row, _)| row.into_values())
+                    .transpose()
+                    .map_err(PostgresStoreError::from)
+            })
+            .collect()
+    }
+
+    /// Reads the complete records at `heights` on the pinned branch, in
+    /// request order, with the script chunks `scripts` asks for.
+    async fn read_spent_output_records(
+        &self,
+        heights: &[BlockHeight],
+        scripts: ScriptChunkRead,
+    ) -> Result<Vec<Option<ReadRecord>>, PostgresStoreError> {
+        self.shared.pool.check_admission()?;
+        let retained = heights
+            .iter()
+            .copied()
+            .filter(|height| self.height_in_retained_window(*height))
+            .collect::<Vec<_>>();
+        if retained.is_empty() {
+            return Ok(heights.iter().map(|_| None).collect());
         }
-        Ok(results)
+        let schema = self.schema().to_owned();
+        let pin = self.snapshot_pin();
+        let records = self
+            .shared
+            .pool
+            .with_read_transaction("reading spent-output records", move |txn| {
+                Box::pin(async move {
+                    let ((), records) = tokio::try_join!(
+                        verify_pinned_branch_in_txn(&txn, &schema, &pin),
+                        read_complete_records(&txn, &schema, &retained, scripts),
+                    )?;
+                    Ok((txn, records))
+                })
+            })
+            .await?;
+        Ok(heights
+            .iter()
+            .map(|height| records.get(height).cloned())
+            .collect())
     }
 
     /// Reads canonical replay facts (`CanonicalBlockFacts`) for `heights` in request order.

@@ -6,7 +6,7 @@ use crate::PostgresStoreError;
 use crate::connection::PostgresClientPool;
 
 /// Durable PostgreSQL physical schema version identifier.
-pub const CANONICAL_SCHEMA_FORMAT_VERSION: i32 = 4;
+pub const CANONICAL_SCHEMA_FORMAT_VERSION: i32 = 5;
 
 const REQUIRED_TABLES: &[&str] = &[
     "store_metadata",
@@ -27,6 +27,8 @@ const REQUIRED_TABLES: &[&str] = &[
     "canonical_standard_fee",
     "canonical_writer_park",
     "tree_state_verification",
+    "block_spent_output",
+    "block_spent_output_script",
 ];
 
 /// Validates that a PostgreSQL schema identifier is a clean unquoted identifier (`^[a-z_][a-z0-9_]{0,62}$`).
@@ -142,13 +144,35 @@ pub fn render_schema_ddl(schema: &str) -> String {
 
 fn render_tables_ddl(schema: &str) -> String {
     format!(
-        "{}\n{}\n{}\n{}\n{}\n{}",
+        "{}\n{}\n{}\n{}\n{}\n{}\n{}",
         render_metadata_and_header_ddl(schema),
         render_segment_and_live_ddl(schema),
         render_archive_and_mempool_ddl(schema),
         render_standard_fee_ddl(schema),
         render_writer_park_ddl(schema),
         render_tree_state_verification_ddl(schema),
+        render_spent_output_ddl(schema),
+    )
+}
+
+/// The outputs each block spends, one encoded row per block keyed by height,
+/// and the block's scripts in the chunks its row locates.
+///
+/// The row holds every spent output's value, creating height, and lock kind
+/// without its script, so a values-only read never reads a script chunk.
+fn render_spent_output_ddl(schema: &str) -> String {
+    format!(
+        "CREATE TABLE IF NOT EXISTS {schema}.block_spent_output (
+            height INT8 PRIMARY KEY,
+            row_bytes BYTEA NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS {schema}.block_spent_output_script (
+            height INT8 NOT NULL,
+            chunk_index INT4 NOT NULL CHECK (chunk_index >= 0),
+            chunk_bytes BYTEA NOT NULL,
+            PRIMARY KEY (height, chunk_index)
+        );"
     )
 }
 

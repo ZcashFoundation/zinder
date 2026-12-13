@@ -165,7 +165,7 @@ async fn visible_tip_is(config: &PostgresWriterConfig, tip: BlockId) -> eyre::Re
     Ok(BlockId::new(epoch.visible_tip_height, epoch.visible_tip_hash) == tip)
 }
 
-fn reader_config(config: &PostgresWriterConfig) -> PostgresReaderConfig {
+pub(super) fn reader_config(config: &PostgresWriterConfig) -> PostgresReaderConfig {
     PostgresReaderConfig::new(
         config.pool.clone(),
         Arc::clone(&config.blob_store),
@@ -175,7 +175,7 @@ fn reader_config(config: &PostgresWriterConfig) -> PostgresReaderConfig {
 
 /// A node whose best chain is the fixture chain up to `tip`, answering
 /// blocks and tree states by height and by hash.
-fn nu8_node(chain: &Nu8RegtestChain, tip: BlockId) -> eyre::Result<JsonRpcTestServer> {
+pub(super) fn nu8_node(chain: &Nu8RegtestChain, tip: BlockId) -> eyre::Result<JsonRpcTestServer> {
     let genesis = BlockId::new(BlockHeight::new(0), Network::ZcashRegtest.genesis_hash());
     let mut blocks = HashMap::from([(
         "0".to_owned(),

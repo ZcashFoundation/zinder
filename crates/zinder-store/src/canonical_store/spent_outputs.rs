@@ -26,14 +26,19 @@
 //! every script. A reader of values never reads a script, and a reader with
 //! a script budget reads only the chunks the budget reaches.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::{
+    collections::{BTreeMap, HashMap, HashSet},
+    ops::ControlFlow,
+};
 
-use rust_rocksdb::WriteBatch;
+use rust_rocksdb::{BoundColumnFamily, DB, DBPinnableSlice, WriteBatch};
+use std::sync::Arc;
 use zinder_core::{
-    BlockHeight, BlockHeightRange, BlockId, BlockSpentOutputValues, BlockSpentOutputs,
+    BlockHash, BlockHeight, BlockHeightRange, BlockId, BlockSpentOutputValues, BlockSpentOutputs,
     BlockSpentOutputsWithinBudget, CanonicalBlockFacts, ResolvedBlockFacts, SpentOutput,
-    SpentOutputWithinBudget, TransactionId, TransparentLock, TransparentOutPoint,
-    TransparentOutputFact, block_spent_outpoints, wire::decode_height_key_ascending,
+    SpentOutputWithinBudget, TransactionId, TransactionLocation, TransparentLock,
+    TransparentOutPoint, TransparentOutputFact, block_spent_outpoints,
+    wire::decode_height_key_ascending,
 };
 
 use super::{
@@ -41,7 +46,7 @@ use super::{
     block_load::encode_block_position,
     block_replay::{CanonicalReplayRangeScan, visit_replay_facts_at_heights_with_cache},
     publication::column_family,
-    reader::{CanonicalServingRead, read_block_header_at, read_block_headers_at},
+    reader::{CanonicalServingRead, read_block_headers_at},
     rocksdb::{BLOCK_SPENT_OUTPUT_SCRIPTS_COLUMN_FAMILY, BLOCK_SPENT_OUTPUTS_COLUMN_FAMILY},
 };
 
@@ -88,6 +93,105 @@ const RESOLVE_BATCH_INPUTS: usize = 4_096;
 
 /// First height a store retains when its history is complete from genesis.
 const GENESIS_COMPLETE_FIRST_HEIGHT: BlockHeight = BlockHeight::new(1);
+
+/// Visits a creating block a spent-output run reads, by its index in the
+/// requested heights, or `None` when the store does not retain it.
+pub type SpentOutputBlockVisitor<'visit> =
+    dyn FnMut(usize, Option<&CanonicalBlockFacts>) -> Result<(), CanonicalStoreError> + 'visit;
+
+/// The canonical reads that resolve a spent-output run.
+///
+/// Each storage engine implements it over its own canonical reads, so every
+/// engine resolves runs and encodes their records by the same rules.
+pub trait SpentOutputSource {
+    /// Error the engine's reads return.
+    type Error: From<CanonicalStoreError>;
+
+    /// Returns the height of the first block the store retains.
+    fn first_retained_height(&self) -> BlockHeight;
+
+    /// Visits the facts of `range`'s blocks in height order until `visit`
+    /// breaks.
+    ///
+    /// # Errors
+    ///
+    /// Returns the engine's error when a block cannot be read.
+    fn visit_blocks_in_range(
+        &self,
+        range: BlockHeightRange,
+        visit: &mut dyn FnMut(CanonicalBlockFacts) -> ControlFlow<()>,
+    ) -> Result<(), Self::Error>;
+
+    /// Locates each of `transaction_ids`, in request order, as `None` when no
+    /// retained block holds it.
+    ///
+    /// # Errors
+    ///
+    /// Returns the engine's error when the locations cannot be read.
+    fn transaction_locations(
+        &self,
+        transaction_ids: &[TransactionId],
+    ) -> Result<Vec<Option<TransactionLocation>>, Self::Error>;
+
+    /// Visits the facts of the block at each of `heights`, in request order,
+    /// as `None` for a height outside the retained visible chain.
+    ///
+    /// # Errors
+    ///
+    /// Returns the engine's error when a block cannot be read, and the
+    /// error `visit` returns.
+    fn visit_blocks_at_heights(
+        &self,
+        heights: &[BlockHeight],
+        visit: &mut SpentOutputBlockVisitor<'_>,
+    ) -> Result<(), Self::Error>;
+}
+
+/// A `RocksDB` canonical reader's reads as a [`SpentOutputSource`].
+pub(super) struct ServingSource<'store, S>(pub(super) &'store S);
+
+impl<S: CanonicalServingRead> SpentOutputSource for ServingSource<'_, S> {
+    type Error = CanonicalStoreError;
+
+    fn first_retained_height(&self) -> BlockHeight {
+        self.0.serving_ready_evidence().first_retained_block.height
+    }
+
+    fn visit_blocks_in_range(
+        &self,
+        range: BlockHeightRange,
+        visit: &mut dyn FnMut(CanonicalBlockFacts) -> ControlFlow<()>,
+    ) -> Result<(), CanonicalStoreError> {
+        let ready = self.0.serving_ready_evidence();
+        for replay in CanonicalReplayRangeScan::new(self.0.serving_context(), &ready, range)? {
+            if visit(replay?.into_facts()).is_break() {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    fn transaction_locations(
+        &self,
+        transaction_ids: &[TransactionId],
+    ) -> Result<Vec<Option<TransactionLocation>>, CanonicalStoreError> {
+        super::reader::read_transaction_locations(self.0, transaction_ids)
+    }
+
+    fn visit_blocks_at_heights(
+        &self,
+        heights: &[BlockHeight],
+        visit: &mut SpentOutputBlockVisitor<'_>,
+    ) -> Result<(), CanonicalStoreError> {
+        let ready = self.0.serving_ready_evidence();
+        visit_replay_facts_at_heights_with_cache(
+            self.0.serving_context(),
+            &ready,
+            heights,
+            |index, block| visit(index, block.as_ref()),
+        )
+    }
+}
 
 /// Resolves the outputs blocks spend, remembering the unspent outputs of the
 /// blocks it walked.
@@ -148,6 +252,25 @@ impl SpentOutputResolver {
     pub const fn with_max_run_bytes(mut self, max_run_bytes: u64) -> Self {
         self.max_run_bytes = max_run_bytes;
         self
+    }
+
+    /// Resolves the outputs the blocks in `range` spend from `source`,
+    /// without recording them.
+    ///
+    /// `range` spans at most [`MAX_SPENT_OUTPUT_RUN_BLOCKS`] connected
+    /// blocks. The run ends early after the block that reaches the run size,
+    /// so it covers a prefix of `range` that holds at least its first block.
+    ///
+    /// # Errors
+    ///
+    /// Fails when `range` spans no block or too many, when a read fails, or
+    /// when a spend has no output to resolve.
+    pub fn resolve_run<S: SpentOutputSource>(
+        &mut self,
+        source: &S,
+        range: BlockHeightRange,
+    ) -> Result<SpentOutputRun, S::Error> {
+        resolve_spent_output_run(source, self, range)
     }
 
     /// Returns the number of unspent outputs the resolver keeps.
@@ -305,7 +428,7 @@ pub struct SpentOutputResolutionCounts {
 /// commit.
 #[derive(Clone, Debug)]
 pub struct SpentOutputRun {
-    records: Vec<EncodedRecord>,
+    records: Vec<EncodedSpentOutputRecord>,
     counts: SpentOutputResolutionCounts,
 }
 
@@ -326,31 +449,104 @@ impl SpentOutputRun {
     /// Returns the total encoded size of the run's rows and script chunks.
     #[must_use]
     pub fn row_bytes(&self) -> usize {
-        self.records.iter().map(EncodedRecord::len).sum()
+        self.records.iter().map(EncodedSpentOutputRecord::len).sum()
+    }
+
+    /// Returns the run's records, one per block in height order.
+    #[must_use]
+    pub fn records(&self) -> &[EncodedSpentOutputRecord] {
+        &self.records
+    }
+
+    /// Checks that the run may commit to a store that retains blocks from
+    /// `first_retained`, records spent outputs through `recorded_through`,
+    /// and shows `visible_tip`, given the hash of the block the store holds
+    /// at each of the run's heights, in run order.
+    ///
+    /// # Errors
+    ///
+    /// Fails with [`CanonicalStoreError::SpentOutputCommitRefused`] unless
+    /// the run starts right above the recorded heights, or at the first
+    /// retained block when none are recorded, ends at or below the visible
+    /// tip, and names the block the store holds at each height.
+    pub fn check_commit(
+        &self,
+        first_retained: BlockHeight,
+        recorded_through: Option<BlockHeight>,
+        visible_tip: BlockHeight,
+        stored_block_hashes: &[Option<BlockHash>],
+    ) -> Result<(), CanonicalStoreError> {
+        let refused = |reason: String| CanonicalStoreError::SpentOutputCommitRefused { reason };
+        let Some((first, last)) = self.blocks() else {
+            return Ok(());
+        };
+        if spent_output_run_start(recorded_through, first_retained) != Some(first.height) {
+            return Err(refused(format!(
+                "the run starts at height {}, not right above the recorded heights",
+                first.height.value()
+            )));
+        }
+        if last.height > visible_tip {
+            return Err(refused("the run ends above the visible tip".to_owned()));
+        }
+        if stored_block_hashes.len() != self.records.len() {
+            return Err(refused(
+                "the stored block hashes do not match the run's heights".to_owned(),
+            ));
+        }
+        for (record, stored) in self.records.iter().zip(stored_block_hashes) {
+            if *stored != Some(record.block.hash) {
+                return Err(refused(format!(
+                    "the run was resolved on another chain at height {}",
+                    record.block.height.value()
+                )));
+            }
+        }
+        Ok(())
     }
 }
 
-/// One block's encoded record: its row and the chunks of its scripts.
+/// One block's encoded spent-output record, as every storage engine stores
+/// it: a row keyed by the block's height, and the chunks of its scripts
+/// keyed by the height and the chunk index.
 #[derive(Clone, Debug)]
-struct EncodedRecord {
+pub struct EncodedSpentOutputRecord {
     block: BlockId,
     row: Vec<u8>,
     script_chunks: Vec<Vec<u8>>,
 }
 
-impl EncodedRecord {
+impl EncodedSpentOutputRecord {
+    /// Returns the block the record describes.
+    #[must_use]
+    pub const fn block(&self) -> BlockId {
+        self.block
+    }
+
+    /// Returns the encoded row.
+    #[must_use]
+    pub fn row(&self) -> &[u8] {
+        &self.row
+    }
+
+    /// Returns the script chunks in chunk-index order.
+    #[must_use]
+    pub fn script_chunks(&self) -> &[Vec<u8>] {
+        &self.script_chunks
+    }
+
     fn len(&self) -> usize {
         self.row.len() + self.script_chunks.iter().map(Vec::len).sum::<usize>()
     }
 }
 
-/// Resolves the spent outputs of `range` on `store`'s admitted chain, ending
-/// early after the block that reaches the resolver's run size.
-pub(super) fn resolve_spent_output_run(
-    store: &impl CanonicalServingRead,
+/// Resolves the spent outputs of `range` from `source`, ending early after
+/// the block that reaches the resolver's run size.
+fn resolve_spent_output_run<S: SpentOutputSource>(
+    source: &S,
     resolver: &mut SpentOutputResolver,
     range: BlockHeightRange,
-) -> Result<SpentOutputRun, CanonicalStoreError> {
+) -> Result<SpentOutputRun, S::Error> {
     let block_count =
         u64::from(range.end.value()).saturating_sub(u64::from(range.start.value())) + 1;
     if range.start > range.end || block_count > u64::from(MAX_SPENT_OUTPUT_RUN_BLOCKS) {
@@ -360,20 +556,21 @@ pub(super) fn resolve_spent_output_run(
                 range.start.value(),
                 range.end.value()
             ),
-        });
+        }
+        .into());
     }
-    let ready = store.serving_ready_evidence();
     let mut blocks = Vec::new();
     let mut transaction_bytes = 0_u64;
-    let range = resolver.planned_range(range);
-    for replay in CanonicalReplayRangeScan::new(store.serving_context(), &ready, range)? {
-        let block = replay?.into_facts();
+    let max_run_bytes = resolver.max_run_bytes;
+    source.visit_blocks_in_range(resolver.planned_range(range), &mut |block| {
         transaction_bytes = transaction_bytes.saturating_add(block_transaction_bytes(&block));
         blocks.push(block);
-        if transaction_bytes >= resolver.max_run_bytes {
-            break;
+        if transaction_bytes >= max_run_bytes {
+            ControlFlow::Break(())
+        } else {
+            ControlFlow::Continue(())
         }
-    }
+    })?;
     let Some(first) = blocks.first() else {
         return Ok(SpentOutputRun {
             records: Vec::new(),
@@ -381,13 +578,13 @@ pub(super) fn resolve_spent_output_run(
         });
     };
     resolver.connect(first);
-    let history_complete = ready.first_retained_block.height <= GENESIS_COMPLETE_FIRST_HEIGHT;
+    let history_complete = source.first_retained_height() <= GENESIS_COMPLETE_FIRST_HEIGHT;
     let mut counts = SpentOutputResolutionCounts::default();
     let (records, run_bytes) = encode_run_records(
         resolver,
         &blocks,
         &mut |missing, found, counts| {
-            read_created_outputs(store, missing, history_complete, found, counts)
+            read_created_outputs(source, missing, history_complete, found, counts)
         },
         &mut counts,
     )?;
@@ -422,11 +619,11 @@ enum ResolvedFrom {
 }
 
 /// Reads outputs the run neither created nor kept into the found map.
-type ReadMissing<'read> = dyn FnMut(
+type ReadMissing<'read, E> = dyn FnMut(
         &[TransparentOutPoint],
         &mut HashMap<TransparentOutPoint, FoundOutput>,
         &mut SpentOutputResolutionCounts,
-    ) -> Result<(), CanonicalStoreError>
+    ) -> Result<(), E>
     + 'read;
 
 /// Encodes the records of `blocks` in order through the block that reaches
@@ -436,12 +633,12 @@ type ReadMissing<'read> = dyn FnMut(
 /// returned size counts the transactions and records of the encoded blocks,
 /// and `counts` counts only their entries, so the spends of a batch's blocks
 /// past the run's end count in the run that encodes them.
-fn encode_run_records(
+fn encode_run_records<E: From<CanonicalStoreError>>(
     resolver: &SpentOutputResolver,
     blocks: &[CanonicalBlockFacts],
-    read_missing: &mut ReadMissing<'_>,
+    read_missing: &mut ReadMissing<'_, E>,
     counts: &mut SpentOutputResolutionCounts,
-) -> Result<(Vec<EncodedRecord>, u64), CanonicalStoreError> {
+) -> Result<(Vec<EncodedSpentOutputRecord>, u64), E> {
     let created = outputs_created_for_run(blocks);
     let mut records = Vec::with_capacity(blocks.len());
     let mut run_bytes = 0_u64;
@@ -502,13 +699,13 @@ fn outputs_created_for_run(
     created
 }
 
-fn find_spent_outputs(
+fn find_spent_outputs<E>(
     resolver: &SpentOutputResolver,
     created: &HashMap<TransparentOutPoint, (BlockHeight, &TransparentOutputFact)>,
     batch: &[CanonicalBlockFacts],
-    read_missing: &mut ReadMissing<'_>,
+    read_missing: &mut ReadMissing<'_, E>,
     counts: &mut SpentOutputResolutionCounts,
-) -> Result<HashMap<TransparentOutPoint, FoundOutput>, CanonicalStoreError> {
+) -> Result<HashMap<TransparentOutPoint, FoundOutput>, E> {
     let requested = batch
         .iter()
         .flat_map(block_spent_outpoints)
@@ -540,13 +737,13 @@ fn find_spent_outputs(
 }
 
 /// Reads each of `missing` from the block that created it.
-fn read_created_outputs(
-    store: &impl CanonicalServingRead,
+fn read_created_outputs<S: SpentOutputSource>(
+    source: &S,
     missing: &[TransparentOutPoint],
     history_complete: bool,
     found: &mut HashMap<TransparentOutPoint, FoundOutput>,
     counts: &mut SpentOutputResolutionCounts,
-) -> Result<(), CanonicalStoreError> {
+) -> Result<(), S::Error> {
     let mut by_transaction = BTreeMap::<TransactionId, Vec<TransparentOutPoint>>::new();
     for outpoint in missing {
         by_transaction
@@ -555,7 +752,7 @@ fn read_created_outputs(
             .push(*outpoint);
     }
     let transaction_ids = by_transaction.keys().copied().collect::<Vec<_>>();
-    let locations = super::reader::read_transaction_locations(store, &transaction_ids)?;
+    let locations = source.transaction_locations(&transaction_ids)?;
     let mut by_height = BTreeMap::<BlockHeight, Vec<(TransparentOutPoint, u32)>>::new();
     for ((_, outpoints), location) in by_transaction.into_iter().zip(locations) {
         let Some(location) = location else {
@@ -563,7 +760,8 @@ fn read_created_outputs(
                 return Err(unresolved(
                     outpoints[0],
                     "no retained transaction created the spent output",
-                ));
+                )
+                .into());
             }
             for outpoint in outpoints {
                 found.insert(outpoint, FoundOutput::BelowRetainedFloor);
@@ -578,29 +776,22 @@ fn read_created_outputs(
     }
     let heights = by_height.keys().copied().collect::<Vec<_>>();
     counts.creating_block_reads += heights.len() as u64;
-    let ready = store.serving_ready_evidence();
     let by_height = by_height.into_values().collect::<Vec<_>>();
-    visit_replay_facts_at_heights_with_cache(
-        store.serving_context(),
-        &ready,
-        &heights,
-        |index, block| {
-            let Some(outpoints) = by_height.get(index) else {
-                return Ok(());
-            };
-            for (outpoint, tx_index_in_block) in outpoints {
-                let block = block
-                    .as_ref()
-                    .ok_or_else(|| unresolved(*outpoint, "the creating block is not retained"))?;
-                let output = created_output(block, *outpoint, *tx_index_in_block)?;
-                found.insert(
-                    *outpoint,
-                    FoundOutput::Resolved(output, ResolvedFrom::Canonical),
-                );
-            }
-            Ok::<_, CanonicalStoreError>(())
-        },
-    )
+    source.visit_blocks_at_heights(&heights, &mut |index, block| {
+        let Some(outpoints) = by_height.get(index) else {
+            return Ok(());
+        };
+        for (outpoint, tx_index_in_block) in outpoints {
+            let block =
+                block.ok_or_else(|| unresolved(*outpoint, "the creating block is not retained"))?;
+            let output = created_output(block, *outpoint, *tx_index_in_block)?;
+            found.insert(
+                *outpoint,
+                FoundOutput::Resolved(output, ResolvedFrom::Canonical),
+            );
+        }
+        Ok(())
+    })
 }
 
 fn created_output(
@@ -638,7 +829,7 @@ fn encode_block_record(
     block: &CanonicalBlockFacts,
     found: &HashMap<TransparentOutPoint, FoundOutput>,
     counts: &mut SpentOutputResolutionCounts,
-) -> Result<EncodedRecord, CanonicalStoreError> {
+) -> Result<EncodedSpentOutputRecord, CanonicalStoreError> {
     let refused = |reason: &str| CanonicalStoreError::SpentOutputCommitRefused {
         reason: reason.to_owned(),
     };
@@ -687,7 +878,7 @@ fn encode_block_record(
     row.extend_from_slice(&count.to_be_bytes());
     row.extend_from_slice(&chunk_count.to_be_bytes());
     row.extend_from_slice(&entries);
-    Ok(EncodedRecord {
+    Ok(EncodedSpentOutputRecord {
         block: block_id(block),
         row,
         script_chunks,
@@ -789,7 +980,7 @@ fn script_chunk_key(height: BlockHeight, index: u32) -> [u8; 8] {
 /// One decoded row: the block it records, how many script chunks hold its
 /// scripts, and per entry the recorded output or `None` for an output
 /// created below the retained history.
-#[derive(Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 struct DecodedRow {
     block: BlockId,
     script_chunks: u32,
@@ -797,7 +988,7 @@ struct DecodedRow {
 }
 
 /// A resolved entry as its row records it.
-#[derive(Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 struct RecordedOutput {
     value_zat: u64,
     created_height: BlockHeight,
@@ -806,7 +997,7 @@ struct RecordedOutput {
 
 /// A recorded lock: a script, whose bytes are in the block's script chunks,
 /// or a post-quantum lock.
-#[derive(Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 enum RecordedLock {
     Script {
         len: usize,
@@ -980,22 +1171,33 @@ fn locate_locks<C: AsRef<[u8]>>(
     Ok(locks)
 }
 
-/// Reads the locks of `row`'s entries from the store's script chunks, as
-/// [`locate_locks`] takes them.
-fn read_locks(
-    store: &impl CanonicalServingRead,
-    row: &DecodedRow,
-    max_script_bytes: u64,
-) -> Result<Vec<Option<TransparentLock>>, CanonicalStoreError> {
-    let db = &store.serving_open().db;
-    let family = column_family(db, BLOCK_SPENT_OUTPUT_SCRIPTS_COLUMN_FAMILY)?;
-    locate_locks(row, max_script_bytes, |index| {
-        db.get_pinned_cf(&family, script_chunk_key(row.block.height, index))
+/// Reads a store's script chunks by height and chunk index.
+struct ScriptChunkReader<'db> {
+    db: &'db DB,
+    family: Arc<BoundColumnFamily<'db>>,
+}
+
+impl<'db> ScriptChunkReader<'db> {
+    fn open(store: &'db impl CanonicalServingRead) -> Result<Self, CanonicalStoreError> {
+        let db = &store.serving_open().db;
+        Ok(Self {
+            db,
+            family: column_family(db, BLOCK_SPENT_OUTPUT_SCRIPTS_COLUMN_FAMILY)?,
+        })
+    }
+
+    fn chunk(
+        &self,
+        height: BlockHeight,
+        index: u32,
+    ) -> Result<Option<DBPinnableSlice<'db>>, CanonicalStoreError> {
+        self.db
+            .get_pinned_cf(&self.family, script_chunk_key(height, index))
             .map_err(|source| CanonicalStoreError::RocksDbOperation {
                 operation: "spent-output script chunk read",
                 source,
             })
-    })
+    }
 }
 
 const fn block_id(block: &CanonicalBlockFacts) -> BlockId {
@@ -1033,8 +1235,41 @@ pub(super) fn read_recorded_through(
 pub(super) fn next_unrecorded_range(
     store: &impl CanonicalServingRead,
 ) -> Result<Option<BlockHeightRange>, CanonicalStoreError> {
-    let visible = store.serving_ready_evidence().visible_tip.height;
-    Ok(next_record_start(store)?.and_then(|start| run_range(start, visible)))
+    let ready = store.serving_ready_evidence();
+    Ok(next_spent_output_run_range(
+        read_recorded_through(store)?,
+        ready.first_retained_block.height,
+        ready.visible_tip.height,
+    ))
+}
+
+/// Returns the next run of blocks to record on a store that retains blocks
+/// from `first_retained`, records spent outputs through `recorded_through`,
+/// and shows `visible_tip`.
+///
+/// The run starts where [`spent_output_run_start`] says and spans at most
+/// [`MAX_SPENT_OUTPUT_RUN_BLOCKS`] blocks through the visible tip. It is
+/// `None` when every visible block is recorded.
+#[must_use]
+pub fn next_spent_output_run_range(
+    recorded_through: Option<BlockHeight>,
+    first_retained: BlockHeight,
+    visible_tip: BlockHeight,
+) -> Option<BlockHeightRange> {
+    spent_output_run_start(recorded_through, first_retained)
+        .and_then(|start| run_range(start, visible_tip))
+}
+
+/// Returns the height the next recorded run starts at: right above
+/// `recorded_through`, or `first_retained` when nothing is recorded.
+///
+/// It is `None` only when the recorded heights reach the highest height.
+#[must_use]
+pub fn spent_output_run_start(
+    recorded_through: Option<BlockHeight>,
+    first_retained: BlockHeight,
+) -> Option<BlockHeight> {
+    recorded_through.map_or(Some(first_retained), BlockHeight::next)
 }
 
 /// Returns the run of at most [`MAX_SPENT_OUTPUT_RUN_BLOCKS`] blocks from
@@ -1047,16 +1282,6 @@ fn run_range(start: BlockHeight, visible: BlockHeight) -> Option<BlockHeightRang
             .min(visible.value());
         BlockHeightRange::inclusive(start, BlockHeight::new(end))
     })
-}
-
-/// Returns the height the next recorded run starts at: right above the
-/// highest recorded height, or the first retained block when none is
-/// recorded.
-fn next_record_start(
-    store: &impl CanonicalServingRead,
-) -> Result<Option<BlockHeight>, CanonicalStoreError> {
-    let first_retained = store.serving_ready_evidence().first_retained_block.height;
-    Ok(read_recorded_through(store)?.map_or(Some(first_retained), BlockHeight::next))
 }
 
 /// Reads the rows at `heights`, in request order.
@@ -1165,7 +1390,8 @@ fn resolve_block(
 ) -> Result<ResolvedBlockFacts, CanonicalStoreError> {
     let height = block.block_header.height;
     check_row_spends(&block, &row)?;
-    let locks = read_locks(store, &row, u64::MAX)?;
+    let chunks = ScriptChunkReader::open(store)?;
+    let locks = locate_locks(&row, u64::MAX, |index| chunks.chunk(height, index))?;
     let spent = BlockSpentOutputs {
         block: row.block,
         spent_outputs: resolved_outputs(&block, row, locks)?,
@@ -1205,7 +1431,8 @@ fn check_row_spends(
 }
 
 /// Reads the rows at `heights`, in request order, and checks each against
-/// the block header the store holds at its height.
+/// the block header the store holds at its height, as
+/// [`SpentOutputRecordRow::complete_for`] checks it.
 ///
 /// A height outside the retained visible chain or without a row reads as
 /// `None`, and so does a row that records an output below the retained
@@ -1213,7 +1440,7 @@ fn check_row_spends(
 fn read_complete_rows(
     store: &impl CanonicalServingRead,
     heights: &[BlockHeight],
-) -> Result<Vec<Option<DecodedRow>>, CanonicalStoreError> {
+) -> Result<Vec<Option<SpentOutputRecordRow>>, CanonicalStoreError> {
     let ready = store.serving_ready_evidence();
     let visible = ready.first_retained_block.height..=ready.visible_tip.height;
     let rows = read_rows(store, heights)?;
@@ -1232,18 +1459,8 @@ fn read_complete_rows(
             complete.push(None);
             continue;
         };
-        let invalid = |reason: &str| CanonicalStoreError::SpentOutputRecordInvalid {
-            height: *height,
-            reason: reason.to_owned(),
-        };
-        let header = headers
-            .next()
-            .flatten()
-            .ok_or_else(|| invalid("the store holds a row but no block at its height"))?;
-        if row.block != BlockId::new(*height, header.block_hash) {
-            return Err(invalid("the row names another block than the store holds"));
-        }
-        complete.push(row.entries.iter().all(Option::is_some).then_some(row));
+        let stored = headers.next().flatten().map(|header| header.block_hash);
+        complete.push(SpentOutputRecordRow(row).complete_for(stored)?);
     }
     Ok(complete)
 }
@@ -1254,33 +1471,13 @@ pub(super) fn read_block_spent_outputs_at_heights(
     store: &impl CanonicalServingRead,
     heights: &[BlockHeight],
 ) -> Result<Vec<Option<BlockSpentOutputs>>, CanonicalStoreError> {
+    let chunks = ScriptChunkReader::open(store)?;
     read_complete_rows(store, heights)?
         .into_iter()
         .map(|row| {
             row.map(|row| {
-                let locks = read_locks(store, &row, u64::MAX)?;
-                let spent_outputs = row
-                    .entries
-                    .into_iter()
-                    .zip(locks)
-                    .filter_map(|(entry, lock)| Some((entry?, lock)))
-                    .map(|(entry, lock)| {
-                        Ok(SpentOutput {
-                            value_zat: entry.value_zat,
-                            lock: lock.ok_or_else(|| {
-                                CanonicalStoreError::SpentOutputRecordInvalid {
-                                    height: row.block.height,
-                                    reason: "a script is missing from its chunk".to_owned(),
-                                }
-                            })?,
-                            created_height: entry.created_height,
-                        })
-                    })
-                    .collect::<Result<_, CanonicalStoreError>>()?;
-                Ok(BlockSpentOutputs {
-                    block: row.block,
-                    spent_outputs,
-                })
+                let height = row.block().height;
+                row.into_spent_outputs(|index| chunks.chunk(height, index))
             })
             .transpose()
         })
@@ -1301,22 +1498,9 @@ pub(super) fn read_block_spent_outputs_within_budget(
     let Some(row) = read_complete_rows(store, &[height])?.pop().flatten() else {
         return Ok(None);
     };
-    let locks = read_locks(store, &row, max_script_bytes)?;
-    Ok(Some(BlockSpentOutputsWithinBudget {
-        block: row.block,
-        spent_outputs: row
-            .entries
-            .into_iter()
-            .zip(locks)
-            .filter_map(|(entry, lock)| {
-                entry.map(|entry| SpentOutputWithinBudget {
-                    value_zat: entry.value_zat,
-                    lock,
-                    created_height: entry.created_height,
-                })
-            })
-            .collect(),
-    }))
+    let chunks = ScriptChunkReader::open(store)?;
+    row.into_spent_outputs_within_budget(max_script_bytes, |index| chunks.chunk(height, index))
+        .map(Some)
 }
 
 /// Reads the values of the outputs recorded for each of `heights`, in request
@@ -1327,21 +1511,189 @@ pub(super) fn read_block_spent_output_values_at_heights(
     store: &impl CanonicalServingRead,
     heights: &[BlockHeight],
 ) -> Result<Vec<Option<BlockSpentOutputValues>>, CanonicalStoreError> {
-    Ok(read_complete_rows(store, heights)?
+    read_complete_rows(store, heights)?
         .into_iter()
-        .map(|row| {
-            row.map(|row| BlockSpentOutputValues {
-                block: row.block,
-                values_zat: row
-                    .entries
-                    .iter()
-                    .flatten()
-                    .map(|entry| entry.value_zat)
-                    .collect(),
-            })
-        })
-        .collect())
+        .map(|row| row.map(SpentOutputRecordRow::into_values).transpose())
+        .collect()
 }
+
+/// A stored spent-output row, decoded for reading.
+///
+/// Every storage engine reads its rows and script chunks through it, so a
+/// record reads the same whatever engine stores it.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SpentOutputRecordRow(DecodedRow);
+
+impl SpentOutputRecordRow {
+    /// Decodes the row a store holds at `height`.
+    ///
+    /// # Errors
+    ///
+    /// Fails with [`CanonicalStoreError::SpentOutputRecordInvalid`] when the
+    /// row is damaged or comes from another row format.
+    pub fn decode(height: BlockHeight, row: &[u8]) -> Result<Self, CanonicalStoreError> {
+        decode_row(height, row).map(Self)
+    }
+
+    /// Returns the block the row records.
+    #[must_use]
+    pub const fn block(&self) -> BlockId {
+        self.0.block
+    }
+
+    /// Returns how many script chunks hold the row's scripts.
+    #[must_use]
+    pub const fn script_chunk_count(&self) -> u32 {
+        self.0.script_chunks
+    }
+
+    /// Checks the row against `stored_block_hash`, the hash of the block the
+    /// store holds at the row's height, and returns the row when a reader
+    /// can complete its block from it.
+    ///
+    /// A row that records an output created below the retained history reads
+    /// as `None`.
+    ///
+    /// # Errors
+    ///
+    /// Fails with [`CanonicalStoreError::SpentOutputRecordInvalid`] when the
+    /// store holds no block at the row's height, or holds another block than
+    /// the row names.
+    pub fn complete_for(
+        self,
+        stored_block_hash: Option<BlockHash>,
+    ) -> Result<Option<Self>, CanonicalStoreError> {
+        let stored = stored_block_hash
+            .ok_or_else(|| self.invalid("the store holds a row but no block at its height"))?;
+        if stored != self.0.block.hash {
+            return Err(self.invalid("the row names another block than the store holds"));
+        }
+        Ok(self.0.entries.iter().all(Option::is_some).then_some(self))
+    }
+
+    /// Returns how many leading script chunks a read within
+    /// `max_script_bytes` takes, as
+    /// [`into_spent_outputs_within_budget`](Self::into_spent_outputs_within_budget)
+    /// reads them.
+    #[must_use]
+    pub fn script_chunks_within(&self, max_script_bytes: u64) -> u32 {
+        let mut cursor = ScriptCursor::default();
+        let mut remaining = max_script_bytes;
+        let mut chunks = 0;
+        for entry in self.0.entries.iter().flatten() {
+            let RecordedLock::Script { len } = entry.lock else {
+                continue;
+            };
+            let (index, _) = cursor.place(len);
+            if len as u64 > remaining {
+                break;
+            }
+            remaining -= len as u64;
+            if len > 0 {
+                chunks = index + 1;
+            }
+        }
+        chunks
+    }
+
+    /// Returns the values of the row's outputs, in entry order, without
+    /// reading a script.
+    ///
+    /// # Errors
+    ///
+    /// Fails with [`CanonicalStoreError::SpentOutputRecordInvalid`] when the
+    /// row records an output below the retained history.
+    pub fn into_values(self) -> Result<BlockSpentOutputValues, CanonicalStoreError> {
+        let values_zat = self
+            .0
+            .entries
+            .iter()
+            .map(|entry| entry.as_ref().map(|entry| entry.value_zat))
+            .collect::<Option<_>>()
+            .ok_or_else(|| self.invalid(BELOW_FLOOR_IN_READ))?;
+        Ok(BlockSpentOutputValues {
+            block: self.0.block,
+            values_zat,
+        })
+    }
+
+    /// Returns the row's outputs with their scripts, taking each chunk
+    /// from `chunk_at` by index.
+    ///
+    /// # Errors
+    ///
+    /// Fails with [`CanonicalStoreError::SpentOutputRecordInvalid`] when the
+    /// row records an output below the retained history or a chunk is
+    /// missing or short, and with the error `chunk_at` returns.
+    pub fn into_spent_outputs<C: AsRef<[u8]>>(
+        self,
+        chunk_at: impl FnMut(u32) -> Result<Option<C>, CanonicalStoreError>,
+    ) -> Result<BlockSpentOutputs, CanonicalStoreError> {
+        let locks = locate_locks(&self.0, u64::MAX, chunk_at)?;
+        let spent_outputs = self
+            .0
+            .entries
+            .iter()
+            .zip(locks)
+            .map(|(entry, lock)| {
+                entry.as_ref().zip(lock).map(|(entry, lock)| SpentOutput {
+                    value_zat: entry.value_zat,
+                    lock,
+                    created_height: entry.created_height,
+                })
+            })
+            .collect::<Option<_>>()
+            .ok_or_else(|| self.invalid(BELOW_FLOOR_IN_READ))?;
+        Ok(BlockSpentOutputs {
+            block: self.0.block,
+            spent_outputs,
+        })
+    }
+
+    /// Returns the row's outputs with their scripts only while they fit
+    /// `max_script_bytes`, as [`BlockSpentOutputsWithinBudget`] describes,
+    /// taking from `chunk_at` only the chunks the budget reaches.
+    ///
+    /// # Errors
+    ///
+    /// Fails as [`into_spent_outputs`](Self::into_spent_outputs) does.
+    pub fn into_spent_outputs_within_budget<C: AsRef<[u8]>>(
+        self,
+        max_script_bytes: u64,
+        chunk_at: impl FnMut(u32) -> Result<Option<C>, CanonicalStoreError>,
+    ) -> Result<BlockSpentOutputsWithinBudget, CanonicalStoreError> {
+        let locks = locate_locks(&self.0, max_script_bytes, chunk_at)?;
+        let spent_outputs = self
+            .0
+            .entries
+            .iter()
+            .zip(locks)
+            .map(|(entry, lock)| {
+                entry.as_ref().map(|entry| SpentOutputWithinBudget {
+                    value_zat: entry.value_zat,
+                    lock,
+                    created_height: entry.created_height,
+                })
+            })
+            .collect::<Option<_>>()
+            .ok_or_else(|| self.invalid(BELOW_FLOOR_IN_READ))?;
+        Ok(BlockSpentOutputsWithinBudget {
+            block: self.0.block,
+            spent_outputs,
+        })
+    }
+
+    fn invalid(&self, reason: &str) -> CanonicalStoreError {
+        CanonicalStoreError::SpentOutputRecordInvalid {
+            height: self.0.block.height,
+            reason: reason.to_owned(),
+        }
+    }
+}
+
+/// Why a read of a row that records an output below the retained history
+/// fails.
+const BELOW_FLOOR_IN_READ: &str = "the row records an output below the retained history";
 
 /// Rows a committed run wrote.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1365,38 +1717,30 @@ impl RocksDbCanonicalStore {
         &self,
         run: &SpentOutputRun,
     ) -> Result<Option<SpentOutputCommit>, CanonicalStoreError> {
-        let Some((first, last)) = run.blocks() else {
+        let Some((_, last)) = run.blocks() else {
             return Ok(None);
         };
-        let expected_start = next_record_start(self)?;
-        if expected_start != Some(first.height) {
-            return Err(CanonicalStoreError::SpentOutputCommitRefused {
-                reason: format!(
-                    "the run starts at height {}, not right above the recorded heights",
-                    first.height.value()
-                ),
-            });
-        }
-        if last.height > self.ready_evidence.visible_tip.height {
-            return Err(CanonicalStoreError::SpentOutputCommitRefused {
-                reason: "the run ends above the visible tip".to_owned(),
-            });
-        }
+        let heights = run
+            .records
+            .iter()
+            .map(|record| record.block.height)
+            .collect::<Vec<_>>();
+        let stored = read_block_headers_at(self, &heights)?
+            .into_iter()
+            .map(|header| header.map(|header| header.block_hash))
+            .collect::<Vec<_>>();
+        run.check_commit(
+            self.ready_evidence.first_retained_block.height,
+            read_recorded_through(self)?,
+            self.ready_evidence.visible_tip.height,
+            &stored,
+        )?;
         let db = &self.bounded_open.db;
         let rows = column_family(db, BLOCK_SPENT_OUTPUTS_COLUMN_FAMILY)?;
         let scripts = column_family(db, BLOCK_SPENT_OUTPUT_SCRIPTS_COLUMN_FAMILY)?;
         let mut batch = WriteBatch::default();
         for record in &run.records {
             let height = record.block.height;
-            let stored = read_block_header_at(self, height)?.map(|header| header.block_hash);
-            if stored != Some(record.block.hash) {
-                return Err(CanonicalStoreError::SpentOutputCommitRefused {
-                    reason: format!(
-                        "the run was resolved on another chain at height {}",
-                        height.value()
-                    ),
-                });
-            }
             batch.put_cf(&rows, encode_block_position(height), &record.row);
             for (index, chunk) in (0_u32..).zip(&record.script_chunks) {
                 batch.put_cf(&scripts, script_chunk_key(height, index), chunk);
@@ -1426,7 +1770,7 @@ impl RocksDbCanonicalStore {
         resolver: &mut SpentOutputResolver,
     ) -> Result<Option<BlockHeight>, CanonicalStoreError> {
         while let Some(range) = next_unrecorded_range(self)? {
-            let run = resolve_spent_output_run(self, resolver, range)?;
+            let run = resolver.resolve_run(&ServingSource(self), range)?;
             if self.commit_spent_outputs(&run)?.is_none() {
                 break;
             }
@@ -1563,6 +1907,10 @@ mod tests {
                 .ok()
                 .and_then(|index| chunks.get(index)))
         })?;
+        // The chunks a budget reaches are the leading chunks the read takes.
+        let within = SpentOutputRecordRow::decode(BlockHeight::new(10), row)?
+            .script_chunks_within(max_script_bytes);
+        assert_eq!(reads, (0..within).collect::<Vec<_>>());
         Ok((decoded, locks, reads))
     }
 
@@ -1809,7 +2157,7 @@ mod tests {
         blocks: &[CanonicalBlockFacts],
     ) -> Result<
         (
-            Vec<EncodedRecord>,
+            Vec<EncodedSpentOutputRecord>,
             u64,
             Vec<usize>,
             SpentOutputResolutionCounts,
@@ -1829,7 +2177,7 @@ mod tests {
                         FoundOutput::Resolved(output(1, lock, 1), ResolvedFrom::Canonical),
                     );
                 }
-                Ok(())
+                Ok::<_, CanonicalStoreError>(())
             };
         let mut counts = SpentOutputResolutionCounts::default();
         let (records, run_bytes) =
@@ -1878,6 +2226,120 @@ mod tests {
     }
 
     #[test]
+    fn a_record_reads_only_when_it_names_the_stored_block_and_is_complete()
+    -> Result<(), CanonicalStoreError> {
+        let height = BlockHeight::new(10);
+        let entries = [
+            Some(output(1, TransparentLock::script(vec![1, 2]), 3)),
+            Some(output(2, post_quantum(), 4)),
+        ];
+        let (row, chunks) = encoded([0x15; 32], &entries);
+        let stored = Some(BlockHash::from_bytes([0x15; 32]));
+        let read =
+            |row: &[u8], stored| SpentOutputRecordRow::decode(height, row)?.complete_for(stored);
+        for other in [None, Some(BlockHash::from_bytes([0x16; 32]))] {
+            assert!(matches!(
+                read(&row, other),
+                Err(CanonicalStoreError::SpentOutputRecordInvalid { .. })
+            ));
+        }
+        let chunk_at = |index: u32| {
+            Ok::<_, CanonicalStoreError>(
+                usize::try_from(index)
+                    .ok()
+                    .and_then(|index| chunks.get(index)),
+            )
+        };
+        let complete = |row| {
+            read(row, stored)?.ok_or_else(|| CanonicalStoreError::SpentOutputRecordInvalid {
+                height,
+                reason: "the complete row read as None".to_owned(),
+            })
+        };
+        assert_eq!(complete(&row)?.into_values()?.values_zat, [1, 2]);
+        assert_eq!(
+            complete(&row)?.into_spent_outputs(chunk_at)?.spent_outputs,
+            entries.iter().flatten().cloned().collect::<Vec<_>>()
+        );
+        let within = complete(&row)?.into_spent_outputs_within_budget(1, chunk_at)?;
+        assert_eq!(
+            within
+                .spent_outputs
+                .iter()
+                .map(|output| output.lock.clone())
+                .collect::<Vec<_>>(),
+            [None, Some(post_quantum())]
+        );
+
+        // A row that records an output below the retained history reads as
+        // `None`, and refuses every read that skips the check.
+        let (partial, _) = encoded([0x15; 32], &[entries[0].clone(), None]);
+        assert_eq!(read(&partial, stored)?, None);
+        let partial = || SpentOutputRecordRow::decode(height, &partial);
+        assert!(partial()?.into_values().is_err());
+        assert!(partial()?.into_spent_outputs(chunk_at).is_err());
+        assert!(
+            partial()?
+                .into_spent_outputs_within_budget(u64::MAX, chunk_at)
+                .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_run_commits_only_right_above_the_recorded_heights_of_the_stored_chain()
+    -> Result<(), CanonicalStoreError> {
+        let hash = |height: u8| Some(BlockHash::from_bytes([height; 32]));
+        let mut counts = SpentOutputResolutionCounts::default();
+        let records = [5, 6]
+            .into_iter()
+            .map(|height| {
+                encode_block_record(
+                    &spending_block(height, 10, &[]),
+                    &HashMap::new(),
+                    &mut counts,
+                )
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let run = SpentOutputRun { records, counts };
+        let check = |first, recorded: Option<u32>, visible, stored: &[Option<BlockHash>]| {
+            run.check_commit(
+                BlockHeight::new(first),
+                recorded.map(BlockHeight::new),
+                BlockHeight::new(visible),
+                stored,
+            )
+        };
+        let stored = [hash(5), hash(6)];
+        assert!(check(1, Some(4), 6, &stored).is_ok());
+        assert!(check(5, None, 9, &stored).is_ok());
+        for refused in [
+            check(1, Some(5), 6, &stored),
+            check(1, Some(3), 6, &stored),
+            check(4, None, 6, &stored),
+            check(1, Some(4), 5, &stored),
+            check(1, Some(4), 6, &[hash(5), hash(7)]),
+            check(1, Some(4), 6, &[hash(5), None]),
+            check(1, Some(4), 6, &[hash(5)]),
+        ] {
+            assert!(matches!(
+                refused,
+                Err(CanonicalStoreError::SpentOutputCommitRefused { .. })
+            ));
+        }
+        let empty = SpentOutputRun {
+            records: Vec::new(),
+            counts,
+        };
+        assert!(
+            empty
+                .check_commit(BlockHeight::new(1), None, BlockHeight::new(0), &[])
+                .is_ok()
+        );
+        Ok(())
+    }
+
+    #[test]
     fn a_run_range_spans_the_most_blocks_through_the_visible_tip() {
         let range = |start, end| {
             BlockHeightRange::inclusive(BlockHeight::new(start), BlockHeight::new(end))
@@ -1888,6 +2350,21 @@ mod tests {
         assert_eq!(run(10, 12), Some(range(10, 12)));
         assert_eq!(run(12, 12), Some(range(12, 12)));
         assert_eq!(run(13, 12), None);
+
+        let next = |recorded: Option<u32>, first, visible| {
+            next_spent_output_run_range(
+                recorded.map(BlockHeight::new),
+                BlockHeight::new(first),
+                BlockHeight::new(visible),
+            )
+        };
+        assert_eq!(next(None, 3, 10), Some(range(3, 10)));
+        assert_eq!(next(Some(9), 3, 10), Some(range(10, 10)));
+        assert_eq!(next(Some(10), 3, 10), None);
+        assert_eq!(
+            spent_output_run_start(Some(BlockHeight::new(u32::MAX)), BlockHeight::new(1)),
+            None
+        );
     }
 
     #[test]

@@ -60,7 +60,7 @@ const DELETE_SEALED_LIVE_TAIL: &str = "pruning sealed live_tail_block";
 // server-side statement timeout ends.
 const WRITER_LEASE_RELEASE_TIMEOUT: Duration =
     MAX_PRUNE_STATEMENT_TIME.saturating_add(Duration::from_secs(1));
-const CONSTRUCTION_RESET_TABLES: [&str; 11] = [
+const CONSTRUCTION_RESET_TABLES: [&str; 13] = [
     "chain_epoch",
     "settled_segment_catalog",
     "block_header",
@@ -72,6 +72,8 @@ const CONSTRUCTION_RESET_TABLES: [&str; 11] = [
     "displaced_block",
     "displaced_root",
     "tree_state_verification",
+    "block_spent_output",
+    "block_spent_output_script",
 ];
 const CONSTRUCTION_RESET_TIMEOUT: Duration = Duration::from_secs(120);
 
@@ -1185,6 +1187,20 @@ impl PostgresCanonicalWriter {
     #[must_use]
     pub fn tree_state_verifier(&self) -> crate::PostgresTreeStateVerifier {
         crate::PostgresTreeStateVerifier::new(
+            self.pool.isolated_write_pool(),
+            self.owner_id.clone(),
+            self.lease_term,
+            self.lease_ttl,
+        )
+    }
+
+    /// Returns a committer of spent-output runs for this writer's store.
+    ///
+    /// It commits on its own connection, and each commit checks and renews
+    /// this writer's fence.
+    #[must_use]
+    pub fn spent_output_writer(&self) -> crate::PostgresSpentOutputWriter {
+        crate::PostgresSpentOutputWriter::new(
             self.pool.isolated_write_pool(),
             self.owner_id.clone(),
             self.lease_term,
@@ -2376,6 +2392,8 @@ async fn delete_suffix_from_height_txn(
         "block_header",
         "transaction_location",
         "tree_state_checkpoint",
+        "block_spent_output",
+        "block_spent_output_script",
     ] {
         let col = if table == "transaction_location" {
             "block_height"

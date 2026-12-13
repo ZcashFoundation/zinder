@@ -15,6 +15,7 @@ mod reader_archive;
 mod reader_segments;
 mod schema;
 mod segment_sealer;
+mod spent_outputs;
 mod tls;
 mod tree_state_verification;
 mod writer;
@@ -36,6 +37,7 @@ pub use reader::{
 };
 pub use schema::{CANONICAL_SCHEMA_FORMAT_VERSION, render_schema_ddl, validate_schema_name};
 pub use segment_sealer::DEFAULT_MAX_SETTLED_SEGMENT_BYTES;
+pub use spent_outputs::{PostgresSpentOutputSource, PostgresSpentOutputWriter};
 pub use tls::PostgresSslMode;
 pub use tree_state_verification::{PostgresTreeStateVerificationRecord, PostgresTreeStateVerifier};
 pub use writer::{

@@ -744,7 +744,7 @@ macro_rules! impl_canonical_typed_reads {
                 resolver: &mut super::SpentOutputResolver,
                 range: BlockHeightRange,
             ) -> Result<super::SpentOutputRun, CanonicalStoreError> {
-                super::spent_outputs::resolve_spent_output_run(self, resolver, range)
+                resolver.resolve_run(&super::spent_outputs::ServingSource(self), range)
             }
         }
     };
