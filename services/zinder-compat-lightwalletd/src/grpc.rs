@@ -102,6 +102,13 @@ const MAX_TRANSPARENT_OUTPUTS_PER_BLOCK: usize = zinder_core::MAX_RAW_TRANSACTIO
 const ADDRESS_UTXO_STORAGE_PAGE_BUDGET: usize = 8 * 1_024;
 /// Fewest outputs the first page of one address's UTXO stream reads.
 const ADDRESS_UTXO_MIN_FIRST_PAGE_SIZE: NonZeroU16 = NonZeroU16::MIN.saturating_add(15);
+/// Most first storage reads one UTXO request runs at once.
+///
+/// A request reads the first output of each distinct address before it sends
+/// a row. Running these reads together bounds a many-address request's
+/// latency by the slowest read instead of their sum, and the bound keeps one
+/// request from taking more than this many blocking-pool threads.
+const ADDRESS_UTXO_FIRST_READ_CONCURRENCY: usize = 16;
 /// Most distinct transactions one `GetMempoolStream` sends between tip changes.
 ///
 /// The stream remembers each id it sent so it can skip repeats, and that set
@@ -940,7 +947,9 @@ where
 {
     /// Opens the merge of every requested address's unspent outputs at the
     /// visible chain epoch, and reads the first output of each, so a request
-    /// that cannot be served fails before any row is sent.
+    /// that cannot be served fails before any row is sent. Up to
+    /// [`ADDRESS_UTXO_FIRST_READ_CONCURRENCY`] of those first reads run at
+    /// once.
     ///
     /// Each distinct address is read once and its rows are sent once, however
     /// often the request lists it, as lightwalletd drops a repeated address
@@ -1009,8 +1018,9 @@ where
                 .await
                 .map_err(|error| status_from_query_error(&error))?
                 .with_on_demand_page_limit(page_size_limit);
-            merge.add_address(address, outputs).await?;
+            merge.add_address(address, outputs);
         }
+        merge.read_first_outputs().await?;
         Ok(merge)
     }
 
@@ -2399,21 +2409,55 @@ impl AddressUtxoMerge {
         }
     }
 
-    /// Adds one distinct address and reads its first output.
-    async fn add_address(
-        &mut self,
-        address: String,
-        outputs: TransparentAddressUnspentOutputs,
-    ) -> Result<(), Status> {
+    /// Adds one distinct address. Its outputs are read from
+    /// [`Self::read_first_outputs`] on.
+    fn add_address(&mut self, address: String, outputs: TransparentAddressUnspentOutputs) {
         self.addresses.push(MergedAddress { address, outputs });
-        self.read_next_output(self.addresses.len() - 1).await
+    }
+
+    /// Reads the first output of every added address, up to
+    /// [`ADDRESS_UTXO_FIRST_READ_CONCURRENCY`] reads at once, and fails with
+    /// the error of the first address in request order whose read fails.
+    async fn read_first_outputs(&mut self) -> Result<(), Status> {
+        // Collected first, so the stream type names no closure: a closure over
+        // the borrowed streams would make the handler future fail the `Send`
+        // bound for every lifetime. Each read starts only when polled.
+        let reads: Vec<_> = self
+            .addresses
+            .iter_mut()
+            .map(|merged| merged.outputs.next_with_tx_index())
+            .collect();
+        let firsts: Vec<_> = futures_util::StreamExt::buffered(
+            stream::iter(reads),
+            ADDRESS_UTXO_FIRST_READ_CONCURRENCY,
+        )
+        .collect()
+        .await;
+        for (address_position, first) in firsts.into_iter().enumerate() {
+            self.push_next_output(address_position, first)?;
+        }
+        Ok(())
     }
 
     async fn read_next_output(&mut self, address_position: usize) -> Result<(), Status> {
         let Some(merged) = self.addresses.get_mut(address_position) else {
             return Ok(());
         };
-        match merged.outputs.next_with_tx_index().await {
+        let next = merged.outputs.next_with_tx_index().await;
+        self.push_next_output(address_position, next)
+    }
+
+    /// Queues the output an address's stream yielded next, if any, for the
+    /// merge.
+    fn push_next_output(
+        &mut self,
+        address_position: usize,
+        next: Option<Result<(u32, TransparentUnspentOutput), QueryError>>,
+    ) -> Result<(), Status> {
+        let Some(merged) = self.addresses.get(address_position) else {
+            return Ok(());
+        };
+        match next {
             Some(Ok((tx_index, utxo))) => {
                 let reply = lightwalletd_address_utxo(&merged.address, utxo)?;
                 self.next_outputs.push(Reverse(NextAddressUtxo {

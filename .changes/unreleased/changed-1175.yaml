@@ -1,0 +1,7 @@
+kind: changed
+body: In wallet serving, `GetAddressUtxos` and `GetAddressUtxosStream` read the first output of up to 16 of the requested addresses at once instead of one address after another, so a request that lists many addresses waits about as long as its slowest first read rather than the sum of all of them.
+time: 2026-12-13T03:13:39Z
+custom:
+    Bump: patch
+    PR: "1175"
+    Upgrade: compatible
