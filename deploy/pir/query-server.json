@@ -1,0 +1,74 @@
+{
+  "enhance": {
+    "enabled": true,
+    "settings": {
+      "control_listen": "127.0.0.1:8096",
+      "data_dir": "/srv/wallet-pir-query/enhance",
+      "matvec": {
+        "cuda_device": null,
+        "matvec_backend": "cpu"
+      },
+      "role": "combined",
+      "sealed_shards": 6,
+      "synchronization": {
+        "cache_limit_bytes": 8589934592,
+        "download_budget_bytes": 8589934592,
+        "publisher_origin": "https://enhance-pir.valargroup.dev",
+        "shards": [
+          0
+        ],
+        "trusted_ca": null
+      }
+    }
+  },
+  "management_listen": "127.0.0.1:18081",
+  "public_listen": "127.0.0.1:8090",
+  "receiver": {
+    "enabled": true,
+    "settings": {
+      "activation_height": 3428143,
+      "genesis": [8, 206, 61, 151, 49, 176, 0, 192, 131, 56, 69, 92, 138, 74, 107, 208, 93, 161, 110, 38, 177, 29, 170, 27, 145, 113, 132, 236, 232, 15, 4, 0],
+      "publisher": "https://receiver-pir.valargroup.dev",
+      "retention_seconds": 600,
+      "state_dir": "/srv/wallet-pir-query/receiver",
+      "table_memory_mib": 4096
+    }
+  },
+  "status": {
+    "enabled": true,
+    "settings": {
+      "listen": "127.0.0.1:8481",
+      "network_hex": "08ce3d9731b000c08338455c8a4a6bd05da16e26b11daa1b917184ece80f0400",
+      "publisher": "https://enhance-pir.valargroup.dev",
+      "role": "combined",
+      "state_dir": "/srv/wallet-pir-query/status"
+    }
+  },
+  "transaction_details": {
+    "enabled": true,
+    "settings": {
+      "cache_bytes": 21474836480,
+      "listen": "127.0.0.1:8095",
+      "publisher": "https://enhance-pir.valargroup.dev",
+      "publisher_genesis": "00040fe8ec8471911baa1db1266ea15dd06b4a8a5c453883c000b031973dce08",
+      "publisher_network": "main",
+      "role": "combined",
+      "state_dir": "/srv/wallet-pir-query/details"
+    }
+  },
+  "transparent_history": {
+    "enabled": true,
+    "settings": {
+      "bootstrap_max_bytes": 103079215104,
+      "build_slots": 1,
+      "cache_bytes": 51539607552,
+      "full_holdings": true,
+      "listen": "127.0.0.1:8093",
+      "publisher": "https://enhance-pir.valargroup.dev",
+      "publisher_genesis": "00040fe8ec8471911baa1db1266ea15dd06b4a8a5c453883c000b031973dce08",
+      "publisher_network": "main",
+      "query_slots": 1,
+      "shard_dir": "/srv/wallet-pir-query/history"
+    }
+  }
+}

@@ -6,6 +6,9 @@ offering a pairing and when a wallet reports missing transparent history
 or transaction details. Existing wallets and Zinder's sync defaults stay
 unchanged.
 
+To host the private endpoint yourself, [run a Mainnet PIR replica](../../deploy/pir/README.md).
+You can also use an existing provider.
+
 ## Check the two endpoints
 
 Use the lightwalletd listener of a [Zinder deployment](deploying.md) and

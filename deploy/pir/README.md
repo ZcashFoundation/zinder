@@ -1,0 +1,124 @@
+# Run a Mainnet PIR replica
+
+Run a private query server alongside Zinder when you want to host the
+wallet endpoint yourself. If you already have a PIR provider, skip this
+deployment and [check the pairing](../../docs/runbooks/private-wallet-lookup.md).
+
+One container serves transparent history, transaction summaries, note
+enhancement, status, and receiver queries. It downloads prepared Mainnet
+data from the [configured publishers](query-server.json). They follow
+the chain, resolve previous outputs, and determine index completeness.
+You run the encrypted queries locally. You need no node credentials,
+Zinder store access, or wallet keys. Starting or stopping the replica
+leaves ordinary Zinder sync unchanged.
+
+## Before you start
+
+Use a dedicated Linux x86-64-v3 host with PCLMULQDQ, Docker Engine,
+Compose v2 with BuildKit, and cgroup v2. Plan for at least 16 vCPUs,
+128 GiB of RAM, and a 500 GB filesystem for Docker. The container gets
+16 CPUs and 112 GiB of memory with swap disabled. Leave at least 12 GiB
+for the host. A fresh data volume needs at least 126 GiB free. Leave
+room for the image build and for old and new publications to overlap.
+
+The [Dockerfile](Dockerfile) builds the
+[pinned server and probes](https://github.com/valargroup/wallet-pir/tree/de86a1c50b9d9dce6f2283f82ab2a18252182ce2)
+from source. The build needs access to GitHub, Docker Hub, and the Rust
+package registry. At runtime, allow outbound HTTPS to the two publisher
+origins. The first download is large. Transparent history and transaction
+details alone accounted for about 82 GiB in December 2026.
+
+## Start the replica
+
+From the repository root, run the preflight check and start the service.
+
+```bash
+cd deploy/pir
+docker compose run --build --rm --no-deps pir check
+docker compose up -d
+```
+
+The check validates the host and server configuration without starting a
+download. Startup discovers the current Enhance shards and checks the
+configuration again. The service listens on `127.0.0.1:8090` on the host.
+Only the container can reach its management listener.
+
+Check progress from `deploy/pir`.
+
+```bash
+docker compose exec pir pir-replica ready
+docker compose exec pir du -sh /srv/wallet-pir-query
+docker compose logs --tail 20 pir
+```
+
+The first command names the products still loading and exits nonzero
+until all five are ready. A cold start can take hours. The publisher may
+replace data during a download, producing a temporary `404` in the logs.
+The replica retries and reuses verified files. Let it continue while the
+cache grows. A failed product needs investigation. Check disk space,
+publisher access, and the reported failure before restarting.
+
+## Verify the wallet endpoint
+
+After the replica reports `All five PIR products are ready`, run both
+checks. Replace the sample sync URL with your Zinder lightwalletd origin.
+
+```bash
+docker compose exec pir pir-replica probe
+zinder pir check --lightwalletd https://sync.example.org --json
+```
+
+The probe sends real encrypted queries to this replica using public
+fixtures. It checks four known answers and an expected miss for a random
+transaction ID in the recent status index. A failure names the product.
+The independent `zinder` command checks the two transparent publications
+against the sync chain. Both commands exit zero on success. A server may
+answer the fixtures while lagging the chain. Treat a lagging result as
+pending and [check the reported heights](../../docs/runbooks/private-wallet-lookup.md#interpret-the-result).
+Neither check establishes wallet recovery or serving capacity.
+
+## Connect a wallet over HTTPS
+
+Use a separate HTTPS origin with a wallet-trusted certificate. The
+following Caddy 2 example runs on the replica host. Replace the sample
+hostname and keep HTTP/1.1 available to clients.
+
+```caddyfile
+pir.example.org {
+	@wallet path /enhance/v1/* /status/v1/* /transparent/v1/* /receiver/v1/*
+	handle @wallet {
+		reverse_proxy 127.0.0.1:8090 {
+			header_up -X-Forwarded-For
+			header_up -Forwarded
+			header_up -X-Real-IP
+		}
+	}
+	handle {
+		respond 404
+	}
+}
+```
+
+Preserve paths, response bodies, digest headers, and `Retry-After`.
+Avoid caching mutable responses and logging client addresses alongside
+queries. Direct connections expose the client's address to the TLS
+endpoint. The lightwalletd OHTTP route does not carry PIR requests.
+
+Check through the proxy before [configuring the wallet](../../docs/runbooks/private-wallet-lookup.md#configure-a-wallet).
+
+```bash
+zinder pir check --lightwalletd https://sync.example.org --server https://pir.example.org
+```
+
+## Restart or roll back
+
+`docker compose restart pir` refreshes shard assignments and reuses the
+data volume. After changing the pinned build or configuration, use
+`docker compose up -d --build` and repeat both checks. Allow pending
+downloads and writes to finish during shutdown.
+
+To take the endpoint out of service, first restore the previous private
+server in the wallet. Keep private queries enabled. Then run
+`docker compose down` from `deploy/pir`. This preserves the data volume
+for the next start. Adding `--volumes` deletes the cache and requires a
+fresh download.

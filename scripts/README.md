@@ -29,6 +29,7 @@ Every tracked script, harness, fixture helper, and policy asset under `scripts/`
 | [test-runtime-images.sh](test-runtime-images.sh) | Builds and smoke-tests a native Linux image from source or a verified binary export, then checks personal Compose |
 | [test-changelog.sh](test-changelog.sh) | Self-tests changelog fragment validation and release prep scripts |
 | [test-deployment-admission.sh](test-deployment-admission.sh) | Self-tests deployment admission checks against passing and failing deployment fixtures |
+| [test-pir-replica.py](test-pir-replica.py) | Checks replica resource limits, publisher discovery, readiness, and encrypted probe selection offline |
 | [test-compat-lightwalletd-caddyfile.sh](test-compat-lightwalletd-caddyfile.sh) | Validates the reference Caddyfile and checks its TLS protocols, readiness gate, and upstream forwarding with Docker |
 | [test-native-systemd-config.sh](test-native-systemd-config.sh) | Checks that the shipped native systemd configuration uses distinct loopback listeners |
 | [test-native-systemd-regtest.sh](test-native-systemd-regtest.sh) | Installs a GNU/Linux archive on a disposable systemd host and probes its services against the CI Regtest chain |

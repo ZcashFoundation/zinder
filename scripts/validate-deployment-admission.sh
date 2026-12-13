@@ -12,6 +12,7 @@ Usage:
   validate-deployment-admission.sh --prometheus-config PATH
   validate-deployment-admission.sh --kubernetes-manifest PATH
   validate-deployment-admission.sh --compose-contract RESOLVED_COMPOSE_JSON
+  validate-deployment-admission.sh --pir-compose-contract RESOLVED_COMPOSE_JSON
 
 CLASS is one of production, canary, or diagnostic.
 EOF
@@ -34,6 +35,7 @@ release_inputs_explicit=false
 prometheus_config=""
 kubernetes_manifest=""
 compose_contract=""
+pir_compose=false
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -105,8 +107,9 @@ while [[ $# -gt 0 ]]; do
       kubernetes_manifest="$2"
       shift 2
       ;;
-    --compose-contract)
-      [[ $# -ge 2 ]] || usage
+    --compose-contract|--pir-compose-contract)
+      [[ $# -ge 2 && -z "$compose_contract" ]] || usage
+      if [[ "$1" == --pir-compose-contract ]]; then pir_compose=true; fi
       compose_contract="$2"
       shift 2
       ;;
@@ -192,6 +195,32 @@ if [[ -n "$compose_contract" ]]; then
     echo "release admission rejected: cannot read resolved Compose contract $compose_contract" >&2
     exit 1
   }
+
+  if [[ "$pir_compose" == true ]]; then
+    jq -e '
+      (.services | keys == ["pir"])
+      and .volumes.data != null and .volumes.data.external != true
+      and .networks.default.external != true
+      and (.services.pir |
+        .network_mode == null and (.networks | keys == ["default"])
+        and (.ports | map([.host_ip, (.published | tostring), .target, .protocol]) == [["127.0.0.1", "8090", 8090, "tcp"]])
+        and .user == "10001:10001" and .read_only and .privileged != true
+        and .cap_drop == ["ALL"] and (.security_opt | index("no-new-privileges:true") != null)
+        and (.volumes | map([.type, .source, .target]) == [["volume", "data", "/srv/wallet-pir-query"]])
+        and .volumes[0].read_only != true and (.tmpfs | any(startswith("/tmp:")))
+        and .stop_grace_period == "-1s" and .restart == "unless-stopped"
+        and .ulimits.nofile >= 65536
+        and (.environment // {} | length == 0) and (.secrets // [] | length == 0)
+        and .platform == "linux/amd64" and (.cpus | tonumber) >= 16
+        and (.mem_limit | tonumber) >= 98784247808 and .memswap_limit == .mem_limit
+        and .healthcheck.disable != true
+        and .healthcheck.test == ["CMD", "pir-replica", "ready"])
+    ' "$compose_contract" >/dev/null || {
+      echo "PIR admission rejected: isolate the replica, publish only the loopback wallet port, and retain resource and readiness checks" >&2
+      exit 1
+    }
+    exit 0
+  fi
 
   validate_compose_open_file_limits "$compose_contract"
 
