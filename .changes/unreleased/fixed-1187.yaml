@@ -1,0 +1,7 @@
+kind: fixed
+body: On RocksDB stores protected by `fs-verity`, Zinder can serve requests sooner after an upgrade or restore. It verifies previously unrecorded shielded payloads in the background and checks each row’s digest on first use until verification finishes. To upgrade or roll back, restart with the desired binary against the same store. No migration or downtime beyond the restart is required.
+time: 2026-12-13T09:55:16.282986432Z
+custom:
+    Bump: patch
+    PR: "1187"
+    Upgrade: compatible
