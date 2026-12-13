@@ -151,9 +151,14 @@ for mutation in '.ports[0].host_ip = "0.0.0.0"' '.ports[0].target = 18081' \
                 '.ports[0].published = "8080"' '.volumes[0].type = "bind"' '.volumes[0].read_only = true' \
                 'del(.tmpfs)' 'del(.stop_grace_period)' '.environment.ZINDER_NETWORK = "zcash-mainnet"' \
                 '.user = "0:0"' 'del(.healthcheck)' '.healthcheck.disable = true' 'del(.mem_limit)' \
-                'del(.restart)' '.ulimits.nofile = 1024'; do
+                'del(.restart)'; do
   jq ".services.pir |= ($mutation)" "$pir_compose" >"$temporary_directory/invalid-pir.json"
   expect_rejected_because "PIR service with $mutation" "PIR admission rejected" \
+    --pir-compose-contract "$temporary_directory/invalid-pir.json"
+done
+for mutation in '.soft = 1024' '.hard = 1024' 'del(.hard)' '.soft = "65536"'; do
+  jq ".services.pir.ulimits.nofile |= ($mutation)" "$pir_compose" >"$temporary_directory/invalid-pir.json"
+  expect_rejected_because "PIR file limits with $mutation" "soft and hard open-file limits" \
     --pir-compose-contract "$temporary_directory/invalid-pir.json"
 done
 python3 -B "$repository_root/scripts/test-pir-replica.py"

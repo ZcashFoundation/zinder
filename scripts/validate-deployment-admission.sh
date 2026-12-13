@@ -146,14 +146,15 @@ validate_compose_open_file_limits() {
   jq -e '
     [
       "zinder-index",
-      "zinder-serve"
+      "zinder-serve",
+      "pir"
     ] as $store_services
     | .services as $services
     | all($store_services[] | . as $service | select($services | has($service));
         $services[.].ulimits.nofile
         | [.soft, .hard] | all(type == "number" and . >= 65536))
   ' "$contract_file" >/dev/null || {
-    echo "release admission rejected: every Zinder store-opening service in Compose requires soft and hard open-file limits of at least 65536" >&2
+    echo "release admission rejected: Zinder store services and PIR replicas require soft and hard open-file limits of at least 65536" >&2
     exit 1
   }
 }
@@ -196,6 +197,8 @@ if [[ -n "$compose_contract" ]]; then
     exit 1
   }
 
+  validate_compose_open_file_limits "$compose_contract"
+
   if [[ "$pir_compose" == true ]]; then
     jq -e '
       (.services | keys == ["pir"])
@@ -209,7 +212,6 @@ if [[ -n "$compose_contract" ]]; then
         and (.volumes | map([.type, .source, .target]) == [["volume", "data", "/srv/wallet-pir-query"]])
         and .volumes[0].read_only != true and (.tmpfs | any(startswith("/tmp:")))
         and .stop_grace_period == "-1s" and .restart == "unless-stopped"
-        and .ulimits.nofile >= 65536
         and (.environment // {} | length == 0) and (.secrets // [] | length == 0)
         and .platform == "linux/amd64" and (.cpus | tonumber) >= 16
         and (.mem_limit | tonumber) >= 98784247808 and .memswap_limit == .mem_limit
@@ -221,8 +223,6 @@ if [[ -n "$compose_contract" ]]; then
     }
     exit 0
   fi
-
-  validate_compose_open_file_limits "$compose_contract"
 
   jq -e '
     .services as $services

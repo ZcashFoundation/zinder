@@ -12,7 +12,9 @@ services:
     mem_limit: 112g
     memswap_limit: 112g
     ulimits:
-      nofile: 65536
+      nofile:
+        soft: 65536
+        hard: 65536
     restart: unless-stopped
     # The server finishes verified publication writes before it exits.
     stop_grace_period: -1s
