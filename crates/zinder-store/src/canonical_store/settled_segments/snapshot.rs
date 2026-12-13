@@ -40,9 +40,7 @@ use super::{
         read_segments_manifest, segment_file_path, validate_contiguous_index_entries,
         write_segments_manifest_atomic_in_dir,
     },
-    verification_record::{
-        PayloadScan, SegmentScanPlan, StrideFileStamps, StridePayloads, StrideVerification,
-    },
+    verification_record::{SegmentScanPlan, StrideFileStamps, StridePayloads, StrideVerification},
 };
 
 const COPY_CHUNK_BYTES: usize = 64 * 1024;
@@ -770,11 +768,7 @@ fn verify_single_entry_files(
         require_fs_verity,
         constrained,
     )?;
-    let payloads = match plan.payload_scan(entry, &stamps) {
-        PayloadScan::Recorded => StridePayloads::Recorded,
-        PayloadScan::Deferrable if readers.kernel_verified() => StridePayloads::Deferred,
-        PayloadScan::Required | PayloadScan::Deferrable => StridePayloads::Streamed,
-    };
+    let payloads = plan.payload_scan(entry, &stamps, readers.kernel_verified());
     let scan_payloads = payloads == StridePayloads::Streamed;
     let shielded_reader = &readers.shielded;
     // Kernel-verified reads skip the first-read payload digest, so a scan
@@ -802,7 +796,7 @@ fn verify_single_entry_files(
         first_shielded: &first_shielded,
         last_shielded: last_shielded.as_ref(),
         scan_payloads,
-        cross_check: payloads != StridePayloads::Recorded
+        cross_check: !matches!(payloads, StridePayloads::Recorded(_))
             && !cross_checked.is_some_and(|checked| checked.same_files(&stamps)),
     };
     if let (Some(sup_reader), Some(sup_id)) = (&readers.supplement, &entry.supplement_identity) {

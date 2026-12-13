@@ -223,7 +223,7 @@ impl DeferredPayloadScan {
             }
             match verifier.verify(stride, &pace) {
                 Ok(stamps) => {
-                    self.record.record_streamed(&stride.entry, &stamps);
+                    self.record.record_streamed(&stride.entry, stamps);
                     tally.vouched += 1;
                     metrics::counter!(DEFERRED_SCANS_METRIC, "outcome" => "vouched").increment(1);
                 }

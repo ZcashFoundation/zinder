@@ -4576,7 +4576,7 @@ fn a_failed_record_write_leaves_no_record() -> TestResult {
 #[test]
 fn rolling_plans_reverify_every_unchanged_stride_within_32_admissions() -> TestResult {
     use super::verification_record::{
-        PayloadScan, SegmentScanPlan, SegmentVerificationRecord, StrideFileStamps, StridePayloads,
+        SegmentScanPlan, SegmentVerificationRecord, StrideFileStamps, StridePayloads,
         StrideVerification,
     };
     let root = TempDir::new()?;
@@ -4621,10 +4621,7 @@ fn rolling_plans_reverify_every_unchanged_stride_within_32_admissions() -> TestR
             for (index, entry) in entries.iter().enumerate() {
                 // These files are not kernel-verified, so admission streams
                 // every stride the record does not vouch for.
-                let payloads = match plan.payload_scan(entry, &stamps) {
-                    PayloadScan::Recorded => StridePayloads::Recorded,
-                    PayloadScan::Required | PayloadScan::Deferrable => StridePayloads::Streamed,
-                };
+                let payloads = plan.payload_scan(entry, &stamps, false);
                 if payloads == StridePayloads::Streamed {
                     last_scan[index] = admission;
                 }
@@ -4644,12 +4641,14 @@ fn rolling_plans_reverify_every_unchanged_stride_within_32_admissions() -> TestR
                     .count(),
                 if admission == 0 { count } else { share }
             );
-            record = Some(SegmentVerificationRecord::after_admission(
+            let (next, deferred) = SegmentVerificationRecord::after_admission(
                 RECORD_TEST_DATABASE,
                 entries,
-                &outcomes,
+                outcomes,
                 &plan,
-            ));
+            );
+            assert!(deferred.is_empty());
+            record = Some(next);
         }
     }
     Ok(())
@@ -4794,12 +4793,22 @@ fn a_writer_streams_the_whole_stride_if_any_file_lacks_kernel_verification() -> 
         )?;
         strip_verity_by_replace(&path, false)?;
         let cache = SettledSegmentReaderCache::with_admitted_corpus(root.path(), &entries)?;
-        let (admission, _scan) = admit_deferring(&entries, &cache)?;
+        let (admission, scan) = admit_deferring(&entries, &cache)?;
         assert_eq!((admission.streamed, admission.deferred), (1, 1), "{kind:?}");
         let record = recorded_verification(root.path())?;
         assert_eq!(
             record["strides"][0]["start_height"],
             first.start_height.value()
+        );
+        scan.ok_or("second stride was not deferred")?
+            .spawn()?
+            .finish();
+        let completed = recorded_verification(root.path())?;
+        assert_eq!(recorded_stride_count(root.path())?, 2);
+        assert_eq!(completed["strides"][0], record["strides"][0]);
+        assert_eq!(
+            completed["strides"][1]["start_height"],
+            entries[1].start_height.value()
         );
     }
     Ok(())

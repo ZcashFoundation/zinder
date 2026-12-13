@@ -153,32 +153,16 @@ pub(super) fn verify_primary_segments_with_record_io(
         },
     );
     let outcomes = verify_pinned_segments_into_cache_with_plan(entries, false, cache, &plan)?;
-    let record =
-        SegmentVerificationRecord::after_admission(database_identity, entries, &outcomes, &plan);
-    persist_admission(root_dir, &record, record_io, scan_failed)?;
-    let deferred: Vec<DeferredStride> = entries
+    let streamed = outcomes
         .iter()
-        .zip(&outcomes)
-        .enumerate()
-        .filter(|(_, (_, outcome))| outcome.payloads == StridePayloads::Deferred)
-        .map(|(index, (entry, outcome))| DeferredStride {
-            entry: entry.clone(),
-            expected_prev_hash: index
-                .checked_sub(1)
-                .and_then(|previous| entries.get(previous))
-                .map(|previous| previous.end_block.hash),
-            stamps: outcome.stamps.clone(),
-        })
-        .collect();
-    let count = |payloads: StridePayloads| {
-        outcomes
-            .iter()
-            .filter(|outcome| outcome.payloads == payloads)
-            .count()
-    };
+        .filter(|outcome| outcome.payloads == StridePayloads::Streamed)
+        .count();
+    let (record, deferred) =
+        SegmentVerificationRecord::after_admission(database_identity, entries, outcomes, &plan);
+    persist_admission(root_dir, &record, record_io, scan_failed)?;
     let admission = PrimarySegmentAdmission {
         strides: entries.len(),
-        streamed: count(StridePayloads::Streamed),
+        streamed,
         rolling: plan.rolling_len(),
         deferred: deferred.len(),
     };
@@ -189,7 +173,7 @@ pub(super) fn verify_primary_segments_with_record_io(
         streamed = admission.streamed,
         rolling = admission.rolling,
         deferred = admission.deferred,
-        skipped = count(StridePayloads::Recorded),
+        skipped = admission.strides - admission.streamed - admission.deferred,
         "verified settled segments; recorded strides skipped their payload stream and kernel-verified unrecorded strides wait for the background scan"
     );
     let scan = (!deferred.is_empty())
@@ -462,23 +446,11 @@ pub(crate) struct StrideVerification {
 pub(crate) enum StridePayloads {
     /// Streamed through their digests in this admission.
     Streamed,
-    /// Skipped, because the record vouches for the stride.
-    Recorded,
+    /// Reused the verification from the given admission.
+    Recorded(u64),
     /// Left to the background scan; reads check each payload digest on
     /// first read until it vouches for the stride.
     Deferred,
-}
-
-/// What one admission must do with a stride's payloads.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum PayloadScan {
-    /// Skip the stream: the record vouches for the stride.
-    Recorded,
-    /// Stream them now.
-    Required,
-    /// Stream them now unless kernel `fs-verity` verifies every file of the
-    /// stride, in which case the background scan streams them.
-    Deferrable,
 }
 
 /// Which strides one admission streams in full.
@@ -549,23 +521,22 @@ impl SegmentScanPlan {
         &self,
         entry: &SettledSegmentIndexEntry,
         stamps: &StrideFileStamps,
-    ) -> PayloadScan {
+        kernel_verified: bool,
+    ) -> StridePayloads {
         let start = entry.start_height.value();
         if self.rolling.contains(&start) {
-            return PayloadScan::Required;
+            return StridePayloads::Streamed;
         }
-        let vouched = match (self.recorded.get(&start), stamps.0.as_ref()) {
-            (Some(recorded), Some(stamps)) => {
-                Some(recorded.entry_sha256) == entry_digest(entry) && recorded.files == *stamps
-            }
-            _ => false,
-        };
-        if vouched {
-            PayloadScan::Recorded
-        } else if self.defers_kernel_verified {
-            PayloadScan::Deferrable
+        if let (Some(recorded), Some(stamps)) = (self.recorded.get(&start), &stamps.0)
+            && recorded.files == *stamps
+            && Some(recorded.entry_sha256) == entry_digest(entry)
+        {
+            return StridePayloads::Recorded(recorded.verified_in_admission);
+        }
+        if self.defers_kernel_verified && kernel_verified {
+            StridePayloads::Deferred
         } else {
-            PayloadScan::Required
+            StridePayloads::Streamed
         }
     }
 
@@ -573,12 +544,6 @@ impl SegmentScanPlan {
     /// ago, whether or not they changed.
     pub(crate) fn rolling_len(&self) -> usize {
         self.rolling.len()
-    }
-
-    fn verified_in_admission(&self, entry: &SettledSegmentIndexEntry) -> Option<u64> {
-        self.recorded
-            .get(&entry.start_height.value())
-            .map(|stride| stride.verified_in_admission)
     }
 }
 
@@ -604,60 +569,59 @@ struct RecordedStride {
 }
 
 impl SegmentVerificationRecord {
-    /// Builds the record of an admission of `entries` that succeeded with
-    /// `outcomes`, keeping the admission that last streamed each stride
-    /// `plan` let it skip. Deferred strides stay out of it until the
-    /// background scan records them.
-    pub(crate) fn after_admission(
+    /// Each contiguous entry either contributes its last successful verification
+    /// or goes to the worker. Only the worker can add a deferred stride later.
+    pub(super) fn after_admission(
         database_identity: &[u8],
         entries: &[SettledSegmentIndexEntry],
-        outcomes: &[StrideVerification],
+        outcomes: Vec<StrideVerification>,
         plan: &SegmentScanPlan,
-    ) -> Self {
-        let admission = plan.recorded_admissions.saturating_add(1);
-        let strides = entries
-            .iter()
-            .zip(outcomes)
-            .filter_map(|(entry, outcome)| {
-                let files = outcome.stamps.0.clone()?;
-                let entry_sha256 = entry_digest(entry)?;
-                let verified_in_admission = match outcome.payloads {
-                    StridePayloads::Streamed => admission,
-                    StridePayloads::Recorded => plan.verified_in_admission(entry)?,
-                    StridePayloads::Deferred => return None,
-                };
-                Some(RecordedStride {
-                    start_height: entry.start_height.value(),
-                    entry_sha256,
-                    files,
-                    verified_in_admission,
-                })
-            })
-            .collect();
-        Self {
+    ) -> (Self, Vec<DeferredStride>) {
+        let mut record = Self {
             version: RECORD_FORMAT_VERSION,
             database_identity_sha256: Sha256::digest(database_identity).into(),
-            admissions: admission,
-            strides,
+            admissions: plan.recorded_admissions.saturating_add(1),
+            strides: Vec::with_capacity(entries.len()),
+        };
+        let mut deferred = Vec::new();
+        let mut expected_prev_hash = None;
+        for (entry, outcome) in entries.iter().zip(outcomes) {
+            match outcome.payloads {
+                StridePayloads::Recorded(admission) => {
+                    record.push(entry, outcome.stamps, admission)
+                }
+                StridePayloads::Streamed => record.record_streamed(entry, outcome.stamps),
+                StridePayloads::Deferred => deferred.push(DeferredStride {
+                    entry: entry.clone(),
+                    expected_prev_hash,
+                    stamps: outcome.stamps,
+                }),
+            }
+            expected_prev_hash = Some(entry.end_block.hash);
         }
+        (record, deferred)
     }
 
-    /// Records that the background scan streamed every payload of `entry`
-    /// in this record's admission, from the files `stamps` describes.
-    pub(crate) fn record_streamed(
+    pub(super) fn record_streamed(
         &mut self,
         entry: &SettledSegmentIndexEntry,
-        stamps: &StrideFileStamps,
+        stamps: StrideFileStamps,
     ) {
-        let start_height = entry.start_height.value();
-        self.strides
-            .retain(|stride| stride.start_height != start_height);
-        if let (Some(files), Some(entry_sha256)) = (stamps.0.clone(), entry_digest(entry)) {
+        self.push(entry, stamps, self.admissions);
+    }
+
+    fn push(
+        &mut self,
+        entry: &SettledSegmentIndexEntry,
+        stamps: StrideFileStamps,
+        verified_in_admission: u64,
+    ) {
+        if let (Some(files), Some(entry_sha256)) = (stamps.0, entry_digest(entry)) {
             self.strides.push(RecordedStride {
-                start_height,
+                start_height: entry.start_height.value(),
                 entry_sha256,
                 files,
-                verified_in_admission: self.admissions,
+                verified_in_admission,
             });
         }
     }
