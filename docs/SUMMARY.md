@@ -77,6 +77,7 @@
   - [ADR-0024: Verified edge snapshot bootstrap](adrs/0024-verified-edge-snapshot-bootstrap.md)
   - [ADR-0025: Terminate Oblivious HTTP at an external gateway](adrs/0025-oblivious-http-gateway-boundary.md)
   - [ADR-0026: Serve single-server PIR from an external sidecar](adrs/0026-private-information-retrieval-sidecar-boundary.md)
+  - [ADR-0027: Extend Zinder through external Rust plugins on the published crates](adrs/0027-plugin-architecture.md)
 - [Testing](runbooks/testing.md)
   - [Measure a wallet-serving deployment](runbooks/serving-census.md)
   - [Compare wallet reader performance](runbooks/wallet-performance-qualification.md)

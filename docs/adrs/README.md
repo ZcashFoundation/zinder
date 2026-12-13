@@ -70,13 +70,14 @@ stop the debate from being repeated.
 | [0017](0017-transparent-wallet-queries.md) | Transparent wallet queries | Only consumer-owned transparent methods are served, and wallet spend status comes from the wallet projection. |
 | [0018](0018-transaction-facts-status-and-broadcast.md) | Transaction facts, status, and broadcast | Transactions are parsed once, each fee has one derivation, "not found" is a typed proof, and broadcast outcomes are typed. |
 | [0019](0019-explorer-plane.md) | Explorer plane | The Explorer is an optional runtime over canonical data with explicit freshness and typed privacy refusals. |
-| [0020](0020-materialized-views.md) | Materialized views | Explorer views are rebuildable projections written by the isolated `zinder-materializer`, with exact schema admission, a durable per-batch transition record, and wallet serving that never waits on view work. |
+| [0020](0020-materialized-views.md) | Materialized views | Explorer views are rebuildable projections written by the isolated `explorer-materializer` role, with exact schema admission, a durable per-batch transition record, and wallet serving that never waits on view work. |
 | [0021](0021-shared-configuration-sections.md) | Shared configuration sections | Shared configuration sections live in `zinder-runtime` with zero-TOML `ZINDER_*` env-first loading, `storage.data_dir` derivation, sibling-section tolerance, and inline secret injection. |
 | [0022](0022-release-artifacts.md) | Release artifacts | Reproducible native archives and one OCI image ship with provenance. SDK distribution follows the versioned wire contract. |
 | [0023](0023-deployment-profiles.md) | Deployment profiles | Presets (`light-wallet`, `wallet`, `explorer`) plus orthogonal `--full-blocks` coordinate what Zinder's writers store and what its readers serve. |
 | [0024](0024-verified-edge-snapshot-bootstrap.md) | Verified edge snapshot bootstrap | Publisher signatures and validator attestation admit a private checkpoint. The ratified shared settled-segment pool uses a signed HTTPS catalog. |
 | [0025](0025-oblivious-http-gateway-boundary.md) | Oblivious HTTP gateway boundary | A third-party lightwalletd-gRPC gateway terminates OHTTP, bounded streams included, and Zinder serves it as a qualified backend that holds no HPKE keys. |
-| [0026](0026-private-information-retrieval-sidecar-boundary.md) | Single-server PIR sidecar boundary | An external PIR service consumes immutable sealed segments after a scheme and wallet agree on shard records. |
+| [0026](0026-private-information-retrieval-sidecar-boundary.md) | Single-server PIR sidecar boundary | An external PIR service builds datasets through the settled tip and publishes them after Zinder confirms them current, once a scheme and wallet agree on shard records. |
+| [0027](0027-plugin-architecture.md) | Plugin architecture | External Rust plugins extend Zinder through the published crates, learn freshness, coverage, rewinds, and missing capabilities as typed data, and read a native contract split into `ChainIndex` and `WalletIndex`. |
 
 ## Earlier numbering
 

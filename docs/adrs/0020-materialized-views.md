@@ -14,9 +14,8 @@ replay cost would grow with every view.
 Views must also survive change. A release must never open a store it would
 misread, and a schema change must name the view it changed.
 
-View work is heavy and optional. Resolving transparent spends across all of
-history holds hundreds of megabytes of cached outputs and issues random reads
-for every cache miss. A writer that does this inside the canonical writer's
+View work is heavy and optional. Replaying all of history reads every block
+and every output each transparent input spends. A writer that does this inside the canonical writer's
 process shares that process's memory, crash, restart, and readiness, even when
 no commit waits on it.
 
@@ -38,7 +37,8 @@ this one, or [ADR-0019](0019-explorer-plane.md) for Explorer paging.
 ### Ownership and inputs
 
 1. **One process writes the views, and wallet serving never depends on
-   it.** `zinder-materializer` (`zinder run materializer`) is the only writer
+   it.** The `explorer-materializer` role (`zinder run explorer-materializer`,
+   with its entry point in `zinder-explorer-views`) is the only writer
    of the view store, and the views derive only from canonical data, never
    from the node. `zinder-ingest` never opens the view store, never reads or
    waits on view state, and never deletes data because of view rows. On the
@@ -82,14 +82,12 @@ this one, or [ADR-0019](0019-explorer-plane.md) for Explorer paging.
    view the batch dispatches; a view's own historical backfill or build loads
    its own. Views never fetch block data themselves. Canonical commits never
    read earlier blocks ([ADR-0004](0004-storage-and-deployment-topologies.md)),
-   so the materializer resolves the output each transparent input spends: from
-   the blocks in hand, then a bounded cache of outputs earlier heights
-   produced, and last from the transaction location and the producing block at
-   the same fence. An input it cannot resolve stops replay, so view stores
-   require canonical history complete from height 1. This fallback stands
-   subject to the measured performance gate of
-   [#559](https://github.com/ZcashFoundation/zinder/issues/559); an indexed,
-   fence-bound spent-output source is built only if that gate fails.
+   so the materializer reads the output each transparent input spends from
+   the canonical spent-output record persisted once per block
+   ([ADR-0027](0027-plugin-architecture.md) decision 9), at the same fence.
+   That record replaces the materializer's own cache of earlier outputs and
+   its read of each producing block. An input it cannot resolve stops replay,
+   so view stores require canonical history complete from height 1.
 3. **A closed registry declares every bundled view.** Each entry names the
    view, its schema version, its column families, and how the materializer
    drives it. The store manifest and the materializer's dispatch derive from
@@ -235,7 +233,7 @@ this one, or [ADR-0019](0019-explorer-plane.md) for Explorer paging.
     backfills, and the transparent-address ranking build write view rows only
     while `IngestControl.WriterStatus` reports `FOLLOWING_TIP`, the memory
     governor permits, and, on the `rocksdb` topology, the volume holds more
-    than `materializer.min_free_bytes`. Replay checks these gates between
+    than `explorer_materializer.min_free_bytes`. Replay checks these gates between
     event pages, after it reads a batch's blocks, and again under the view
     write lock before every write, and pauses while the writer constructs,
     catches up, or cannot answer. The ranking build checks them under the
@@ -471,9 +469,11 @@ observes in this layer.
   memory limit and restart come only from a layout that gives it its own
   service. Running two writers, or a canonical commit or wallet role that
   waits on view state, reopens it.
-- Decision 2: judgment, not measured. The spent-output fallback's random-read
-  cost on Mainnet is measured by #559's performance gate; a failing gate
-  reopens it.
+- Decision 2: measured. Resolving each input by reading its producing block
+  limited Explorer view replay to about 350 to 400 Mainnet blocks per minute
+  ([#180](https://github.com/ZcashFoundation/zinder/issues/180)), so the
+  materializer reads the spent-output record that
+  [ADR-0027](0027-plugin-architecture.md) decision 9 persists.
 - Decision 5 is a judgment. Rebuilding unrelated views discards event
   history that canonical blocks cannot reproduce. A shared encoding change
   that makes another view unreadable requires a container change.
@@ -532,7 +532,7 @@ observes in this layer.
 - **Keep the writer inside `zinder-ingest`.** View memory, crashes, and
   restarts would stay coupled to the canonical writer, and ingest's
   historical passes would keep waiting on view progress.
-- **Make the writer a mode of `zinder-explorer`.** Serving availability would
+- **Make the writer a mode of the `explorer-query` role.** Serving availability would
   depend on writing, and two Explorer replicas would be two writers.
 - **Hold a canonical retention lease, as the projector does.** A lagging view
   would hold canonical event retention for an optional workload.
@@ -545,6 +545,8 @@ observes in this layer.
 
 ## Revision history
 
+- 2026-12-13. Decisions 1 and 10 name the `explorer-materializer` role and its `[explorer_materializer]` section ([ADR-0027](0027-plugin-architecture.md) decision 16).
+- 2026-12-13. Decision 2 reads spent outputs from the canonical record persisted per block ([ADR-0027](0027-plugin-architecture.md) decision 9), replacing the materializer's own cache and producing-block fallback.
 - 2026-12-13. Decision 1 limits the group drain to the exits of ingest, the projector, and the wallet readers, and keeps the Explorer beside `zinder-query` out of the supervisor's `/readyz`, following ADR-0015 decision 12 ([#1196](https://github.com/ZcashFoundation/zinder/issues/1196)).
 
 - 2026-12-12. Decision 5 scopes 1.x rebuilds to the changed views unless the container changes.
