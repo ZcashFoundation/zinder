@@ -63,11 +63,19 @@ const CACHED_SCRIPT_BYTES_PER_OUTPUT: usize = 32;
 /// Most blocks one resolved run spans.
 pub const MAX_SPENT_OUTPUT_RUN_BLOCKS: u32 = 1_024;
 
-/// Serialized transaction bytes after which a resolved run ends by default.
+/// Bytes of spending transactions and recorded rows after which a resolved
+/// run ends by default.
 ///
 /// A run ends after the block that reaches this size, so a run of dense
-/// blocks holds a bounded set of facts in memory.
+/// blocks, or of blocks that spend long scripts, holds a bounded set of facts
+/// and rows in memory.
 pub const DEFAULT_SPENT_OUTPUT_RUN_MAX_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Spent inputs a run resolves together before it encodes their rows.
+///
+/// A batch holds the outputs it found until then, so this bounds them apart
+/// from the run size, except for one block that spends more.
+const RESOLVE_BATCH_INPUTS: usize = 4_096;
 
 /// First height a store retains when its history is complete from genesis.
 const GENESIS_COMPLETE_FIRST_HEIGHT: BlockHeight = BlockHeight::new(1);
@@ -123,7 +131,7 @@ impl SpentOutputResolver {
     }
 
     /// Ends each run after the block that brings the serialized size of the
-    /// run's transactions to `max_run_bytes`, instead of
+    /// run's transactions plus its encoded rows to `max_run_bytes`, instead of
     /// [`DEFAULT_SPENT_OUTPUT_RUN_MAX_BYTES`].
     ///
     /// A run always holds its first block.
@@ -332,18 +340,13 @@ pub(super) fn resolve_spent_output_run(
     }
     let ready = store.serving_ready_evidence();
     let mut blocks = Vec::new();
-    let mut run_bytes = 0_u64;
+    let mut transaction_bytes = 0_u64;
     let range = resolver.planned_range(range);
     for replay in CanonicalReplayRangeScan::new(store.serving_context(), &ready, range)? {
         let block = replay?.into_facts();
-        run_bytes = block
-            .transactions
-            .iter()
-            .fold(run_bytes, |total, transaction| {
-                total.saturating_add(u64::from(transaction.public_facts.size_bytes))
-            });
+        transaction_bytes = transaction_bytes.saturating_add(block_transaction_bytes(&block));
         blocks.push(block);
-        if run_bytes >= resolver.max_run_bytes {
+        if transaction_bytes >= resolver.max_run_bytes {
             break;
         }
     }
@@ -354,18 +357,30 @@ pub(super) fn resolve_spent_output_run(
         });
     };
     resolver.connect(first);
-    resolver.run_bytes_per_block = u64::try_from(blocks.len())
-        .ok()
-        .map(|count| run_bytes / count.max(1));
     let history_complete = ready.first_retained_block.height <= GENESIS_COMPLETE_FIRST_HEIGHT;
     let mut counts = SpentOutputResolutionCounts::default();
-    let found = find_spent_outputs(store, resolver, &blocks, history_complete, &mut counts)?;
-    let rows = blocks
-        .iter()
-        .map(|block| Ok((block_id(block), encode_block_row(block, &found)?)))
-        .collect::<Result<Vec<_>, CanonicalStoreError>>()?;
+    let (rows, run_bytes) = encode_run_rows(
+        resolver,
+        &blocks,
+        &mut |missing, found, counts| {
+            read_created_outputs(store, missing, history_complete, found, counts)
+        },
+        &mut counts,
+    )?;
+    blocks.truncate(rows.len());
+    resolver.run_bytes_per_block = u64::try_from(rows.len())
+        .ok()
+        .map(|count| run_bytes / count.max(1));
     resolver.learn(&blocks);
     Ok(SpentOutputRun { rows, counts })
+}
+
+fn block_transaction_bytes(block: &CanonicalBlockFacts) -> u64 {
+    block
+        .transactions
+        .iter()
+        .map(|transaction| u64::from(transaction.public_facts.size_bytes))
+        .sum()
 }
 
 /// What a lookup found for one spent outpoint.
@@ -374,52 +389,124 @@ enum FoundOutput {
     BelowRetainedFloor,
 }
 
-fn find_spent_outputs(
-    store: &impl CanonicalServingRead,
+/// Reads outputs the run neither created nor kept into the found map.
+type ReadMissing<'read> = dyn FnMut(
+        &[TransparentOutPoint],
+        &mut HashMap<TransparentOutPoint, FoundOutput>,
+        &mut SpentOutputResolutionCounts,
+    ) -> Result<(), CanonicalStoreError>
+    + 'read;
+
+/// One block's encoded spent-output row.
+type EncodedRow = (BlockId, Vec<u8>);
+
+/// Encodes the rows of `blocks` in order through the block that reaches the
+/// resolver's run size.
+///
+/// Spends resolve in batches of about [`RESOLVE_BATCH_INPUTS`] inputs. The
+/// returned size counts the transactions and rows of the encoded blocks.
+fn encode_run_rows(
     resolver: &SpentOutputResolver,
     blocks: &[CanonicalBlockFacts],
-    history_complete: bool,
+    read_missing: &mut ReadMissing<'_>,
     counts: &mut SpentOutputResolutionCounts,
-) -> Result<HashMap<TransparentOutPoint, FoundOutput>, CanonicalStoreError> {
+) -> Result<(Vec<EncodedRow>, u64), CanonicalStoreError> {
+    let created = outputs_created_for_run(blocks);
+    let mut rows = Vec::with_capacity(blocks.len());
+    let mut run_bytes = 0_u64;
+    let mut start = 0;
+    while start < blocks.len() {
+        let batch = resolve_batch(blocks, start);
+        let found = find_spent_outputs(resolver, &created, batch, read_missing, counts)?;
+        for block in batch {
+            let row = encode_block_row(block, &found)?;
+            run_bytes = run_bytes
+                .saturating_add(block_transaction_bytes(block))
+                .saturating_add(row.len() as u64);
+            rows.push((block_id(block), row));
+            if run_bytes >= resolver.max_run_bytes {
+                return Ok((rows, run_bytes));
+            }
+        }
+        start += batch.len();
+    }
+    Ok((rows, run_bytes))
+}
+
+/// Returns the blocks from `start` through the one whose spends reach
+/// [`RESOLVE_BATCH_INPUTS`], or through the last block.
+fn resolve_batch(blocks: &[CanonicalBlockFacts], start: usize) -> &[CanonicalBlockFacts] {
+    let rest = blocks.get(start..).unwrap_or_default();
+    let mut inputs = 0_usize;
+    let len = rest
+        .iter()
+        .position(|block| {
+            inputs = inputs.saturating_add(block_spent_outpoints(block).count());
+            inputs >= RESOLVE_BATCH_INPUTS
+        })
+        .map_or(rest.len(), |last| last + 1);
+    rest.get(..len).unwrap_or_default()
+}
+
+/// Locates each output `blocks` create that one of them spends, without
+/// copying its lock.
+fn outputs_created_for_run(
+    blocks: &[CanonicalBlockFacts],
+) -> HashMap<TransparentOutPoint, (BlockHeight, &TransparentOutputFact)> {
     let requested = blocks
         .iter()
         .flat_map(block_spent_outpoints)
         .map(|(outpoint, _)| outpoint)
         .collect::<HashSet<_>>();
-    let mut found = HashMap::with_capacity(requested.len());
+    let mut created = HashMap::new();
     for block in blocks {
         for transaction in &block.transactions {
             let transaction_id = transaction.public_facts.transaction_id;
             for output in &transaction.transparent_outputs {
                 let outpoint = TransparentOutPoint::new(transaction_id, output.output_index);
                 if requested.contains(&outpoint) {
-                    found.insert(
-                        outpoint,
-                        FoundOutput::Resolved(SpentOutput {
-                            value_zat: output.value_zat,
-                            lock: output.lock.clone(),
-                            created_height: block.block_header.height,
-                        }),
-                    );
+                    created.insert(outpoint, (block.block_header.height, output));
                 }
             }
         }
     }
-    counts.in_run = found.len() as u64;
-    for outpoint in &requested {
-        if !found.contains_key(outpoint)
-            && let Some(output) = resolver.outputs.get(outpoint)
-        {
-            found.insert(*outpoint, FoundOutput::Resolved(output.clone()));
+    created
+}
+
+fn find_spent_outputs(
+    resolver: &SpentOutputResolver,
+    created: &HashMap<TransparentOutPoint, (BlockHeight, &TransparentOutputFact)>,
+    batch: &[CanonicalBlockFacts],
+    read_missing: &mut ReadMissing<'_>,
+    counts: &mut SpentOutputResolutionCounts,
+) -> Result<HashMap<TransparentOutPoint, FoundOutput>, CanonicalStoreError> {
+    let requested = batch
+        .iter()
+        .flat_map(block_spent_outpoints)
+        .map(|(outpoint, _)| outpoint)
+        .collect::<HashSet<_>>();
+    let mut found = HashMap::with_capacity(requested.len());
+    let mut missing = Vec::new();
+    for outpoint in requested {
+        if let Some((created_height, output)) = created.get(&outpoint) {
+            found.insert(
+                outpoint,
+                FoundOutput::Resolved(SpentOutput {
+                    value_zat: output.value_zat,
+                    lock: output.lock.clone(),
+                    created_height: *created_height,
+                }),
+            );
+            counts.in_run += 1;
+        } else if let Some(output) = resolver.outputs.get(&outpoint) {
+            found.insert(outpoint, FoundOutput::Resolved(output.clone()));
             counts.from_cache += 1;
+        } else {
+            missing.push(outpoint);
         }
     }
-    let missing = requested
-        .into_iter()
-        .filter(|outpoint| !found.contains_key(outpoint))
-        .collect::<Vec<_>>();
     if !missing.is_empty() {
-        read_created_outputs(store, &missing, history_complete, &mut found, counts)?;
+        read_missing(&missing, &mut found, counts)?;
     }
     Ok(found)
 }
@@ -463,7 +550,7 @@ fn read_created_outputs(
         );
     }
     let heights = by_height.keys().copied().collect::<Vec<_>>();
-    counts.creating_block_reads = heights.len() as u64;
+    counts.creating_block_reads += heights.len() as u64;
     let ready = store.serving_ready_evidence();
     let by_height = by_height.into_values().collect::<Vec<_>>();
     visit_replay_facts_at_heights_with_cache(
@@ -1083,9 +1170,80 @@ impl RocksDbCanonicalStore {
 
 #[cfg(test)]
 mod tests {
-    use zinder_core::{BlockHash, TransparentLock};
+    use zinder_core::{
+        BlockHash, BlockHeaderArtifact, CanonicalTransactionFacts, LockTime, PrivacyShape,
+        SerializedBytesDigest, TransactionComponentCounts, TransactionIntrinsicValueBalances,
+        TransactionPublicFacts, TransactionVersion, TransparentInputFact, TransparentLock,
+    };
 
     use super::*;
+
+    /// A block at `height` whose one transaction of `size_bytes` spends
+    /// `spent`.
+    fn spending_block(
+        height: u32,
+        size_bytes: u32,
+        spent: &[TransparentOutPoint],
+    ) -> CanonicalBlockFacts {
+        let tag = u8::try_from(height).unwrap_or(u8::MAX);
+        let transaction = CanonicalTransactionFacts {
+            public_facts: TransactionPublicFacts {
+                transaction_id: TransactionId::from_bytes([tag; 32]),
+                auth_digest: None,
+                wtxid: None,
+                version: TransactionVersion::Unsupported {
+                    effective_version: 0,
+                    version_group_id: None,
+                },
+                consensus_branch_id: None,
+                lock_time: LockTime::Unlocked,
+                expiry_height: None,
+                size_bytes,
+                counts: TransactionComponentCounts::EMPTY,
+                orchard_value_balance_zat: None,
+                orchard_anchor: None,
+                ironwood_value_balance_zat: None,
+                privacy_shape: PrivacyShape::Unclassified,
+                is_coinbase: false,
+                unsupported_sections: Vec::new(),
+                explicit_fee_zat: None,
+                zip233_amount_zat: None,
+            },
+            serialized_bytes_digest: SerializedBytesDigest::from_serialized_bytes(&[tag]),
+            intrinsic_value_balances: TransactionIntrinsicValueBalances::default(),
+            transparent_inputs: spent
+                .iter()
+                .zip(0..)
+                .map(|(outpoint, index)| TransparentInputFact::new(index, *outpoint))
+                .collect(),
+            transparent_outputs: Vec::new(),
+            post_quantum_inputs: Vec::new(),
+            lockbox_deposits: Vec::new(),
+        };
+        CanonicalBlockFacts {
+            block_header: BlockHeaderArtifact::new(
+                BlockHeight::new(height),
+                BlockHash::from_bytes([tag; 32]),
+                BlockHash::from_bytes([tag.wrapping_sub(1); 32]),
+                [3; 32],
+                [4; 32],
+                i64::from(height),
+                0x1d00_ffff,
+                [5; 32],
+                4,
+                128,
+            ),
+            serialized_bytes_digest: SerializedBytesDigest::from_serialized_bytes(&[]),
+            transactions: vec![transaction],
+        }
+    }
+
+    /// Outpoints of `count` outputs of the transaction tagged `tag`.
+    fn outpoints(tag: u8, count: u32) -> Vec<TransparentOutPoint> {
+        (0..count)
+            .map(|index| TransparentOutPoint::new(TransactionId::from_bytes([tag; 32]), index))
+            .collect()
+    }
 
     fn output(value_zat: u64, lock: TransparentLock, created_height: u32) -> SpentOutput {
         SpentOutput {
@@ -1271,5 +1429,56 @@ mod tests {
         }
         assert_eq!(resolver.script_bytes, 0);
         assert!(resolver.kept_per_height.is_empty());
+    }
+
+    /// Encodes `blocks`, resolving every spend through the canonical-read
+    /// path, and returns the rows, the run's bytes, and each lookup's size.
+    fn encode_with_lookups(
+        resolver: &SpentOutputResolver,
+        blocks: &[CanonicalBlockFacts],
+    ) -> Result<(Vec<EncodedRow>, u64, Vec<usize>), String> {
+        let mut lookups = Vec::new();
+        let mut read_missing =
+            |missing: &[TransparentOutPoint],
+             found: &mut HashMap<TransparentOutPoint, FoundOutput>,
+             _: &mut SpentOutputResolutionCounts| {
+                lookups.push(missing.len());
+                for outpoint in missing {
+                    let lock = TransparentLock::script(vec![0x51; 100]);
+                    found.insert(*outpoint, FoundOutput::Resolved(output(1, lock, 1)));
+                }
+                Ok(())
+            };
+        let mut counts = SpentOutputResolutionCounts::default();
+        let (rows, run_bytes) = encode_run_rows(resolver, blocks, &mut read_missing, &mut counts)
+            .map_err(|error| error.to_string())?;
+        Ok((rows, run_bytes, lookups))
+    }
+
+    #[test]
+    fn a_run_resolves_spends_in_batches_and_ends_at_its_size() -> Result<(), String> {
+        let blocks = [
+            spending_block(10, 10, &outpoints(1, 3_000)),
+            spending_block(11, 10, &outpoints(2, 3_000)),
+            spending_block(12, 10, &outpoints(3, 3_000)),
+        ];
+
+        // The first batch ends at the block whose spends reach the batch
+        // bound, and every block's row is encoded.
+        let (rows, run_bytes, lookups) =
+            encode_with_lookups(&SpentOutputResolver::new(0), &blocks)?;
+        assert_eq!(lookups, [6_000, 3_000]);
+        assert_eq!(rows.len(), 3);
+        let row_bytes = rows.iter().map(|(_, row)| row.len() as u64).sum::<u64>();
+        assert_eq!(run_bytes, 30 + row_bytes);
+
+        // A run size the first block's row reaches ends the run there, after
+        // resolving only the first batch.
+        let first_row_bytes = rows.first().map_or(0, |(_, row)| row.len() as u64);
+        let resolver = SpentOutputResolver::new(0).with_max_run_bytes(first_row_bytes);
+        let (rows, _, lookups) = encode_with_lookups(&resolver, &blocks)?;
+        assert_eq!(lookups, [6_000]);
+        assert_eq!(rows.len(), 1);
+        Ok(())
     }
 }

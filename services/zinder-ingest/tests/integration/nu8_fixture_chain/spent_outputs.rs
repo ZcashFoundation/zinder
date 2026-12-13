@@ -47,6 +47,10 @@ use super::{Nu8Chain, POST_QUANTUM_SPEND_HEIGHT, TestResult, follow_source_once}
 /// resolver's memory or from canonical storage rather than from their own
 /// run.
 const TEST_RUN_BLOCKS: u32 = 10;
+/// Outputs with long scripts the long-script test spends in one block.
+const LONG_SCRIPT_OUTPUTS: u32 = 64;
+/// Length of each long script, near the longest script a spend can satisfy.
+const LONG_SCRIPT_BYTES: usize = 9_600;
 /// Height of the newest block below the checkpointed store's retained
 /// history.
 const CHECKPOINT_HEIGHT: u32 = 110;
@@ -721,6 +725,46 @@ fn spend_of(spent: TransparentOutPoint, spent_value_zat: u64) -> TestResult<Arc<
     Ok(Arc::new(Transaction::zcash_deserialize(bytes.as_slice())?))
 }
 
+/// Serializes a version 4 transparent transaction whose inputs carry empty
+/// unlock scripts, which recording never checks.
+fn transparent_v4_transaction(
+    inputs: &[TransparentOutPoint],
+    outputs: &[(u64, &[u8])],
+) -> TestResult<Arc<Transaction>> {
+    let mut bytes = Vec::new();
+    bytes.extend_from_slice(&0x8000_0004_u32.to_le_bytes());
+    bytes.extend_from_slice(&0x892F_2085_u32.to_le_bytes());
+    push_compact_size(&mut bytes, inputs.len())?;
+    for input in inputs {
+        bytes.extend_from_slice(&input.transaction_id.as_bytes());
+        bytes.extend_from_slice(&input.output_index.to_le_bytes());
+        push_compact_size(&mut bytes, 0)?;
+        bytes.extend_from_slice(&u32::MAX.to_le_bytes());
+    }
+    push_compact_size(&mut bytes, outputs.len())?;
+    for (value_zat, script) in outputs {
+        bytes.extend_from_slice(&value_zat.to_le_bytes());
+        push_compact_size(&mut bytes, script.len())?;
+        bytes.extend_from_slice(script);
+    }
+    // Lock time, expiry height, and Sapling value balance, then no Sapling
+    // spends, Sapling outputs, or JoinSplits.
+    bytes.extend_from_slice(&[0; 4 + 4 + 8]);
+    bytes.extend_from_slice(&[0; 3]);
+    Ok(Arc::new(Transaction::zcash_deserialize(bytes.as_slice())?))
+}
+
+fn push_compact_size(bytes: &mut Vec<u8>, len: usize) -> TestResult {
+    match u8::try_from(len) {
+        Ok(len) if len < 0xfd => bytes.push(len),
+        Ok(_) | Err(_) => {
+            bytes.push(0xfd);
+            bytes.extend_from_slice(&u16::try_from(len)?.to_le_bytes());
+        }
+    }
+    Ok(())
+}
+
 /// Returns the first transparent output of the transaction at `index`, as a
 /// record lists it once spent.
 fn first_output_of(
@@ -803,5 +847,105 @@ async fn a_block_that_spends_an_output_it_created_records_and_reads_that_spend()
         .flat_map(|transaction| transaction.transparent_spent_outputs.clone())
         .collect::<Vec<_>>();
     assert_eq!(resolved_spends, spends_at_tip);
+    Ok(())
+}
+
+/// Builds five blocks: the second creates outputs locked by `long_script`,
+/// and the third spends them all in one small transaction.
+fn long_script_chain(long_script: &[u8]) -> TestResult<BTreeMap<BlockHeight, SourceBlock>> {
+    let first = chained_source_block(
+        BlockHeight::new(1),
+        Network::ZcashRegtest.genesis_hash(),
+        0,
+        Vec::new(),
+    )?;
+    let (coinbase, _) = first_output_of(&regtest_facts(&first)?, 0)?;
+    let long_outputs = (0..LONG_SCRIPT_OUTPUTS)
+        .map(|_| (1_000, long_script))
+        .collect::<Vec<_>>();
+    let funding = transparent_v4_transaction(&[coinbase], &long_outputs)?;
+    let second = chained_source_block(BlockHeight::new(2), first.hash, 0, vec![funding])?;
+    let (funding_output, _) = first_output_of(&regtest_facts(&second)?, 1)?;
+    let spent = (0..LONG_SCRIPT_OUTPUTS)
+        .map(|index| TransparentOutPoint::new(funding_output.transaction_id, index))
+        .collect::<Vec<_>>();
+    let spending = transparent_v4_transaction(&spent, &[(1_000, &[0x51])])?;
+    let third = chained_source_block(BlockHeight::new(3), second.hash, 0, vec![spending])?;
+    let fourth = chained_source_block(BlockHeight::new(4), third.hash, 0, Vec::new())?;
+    let fifth = chained_source_block(BlockHeight::new(5), fourth.hash, 0, Vec::new())?;
+    Ok([first, second, third, fourth, fifth]
+        .into_iter()
+        .map(|block| (block.height, block))
+        .collect())
+}
+
+#[tokio::test]
+async fn a_run_ends_after_the_block_whose_long_spent_scripts_reach_the_run_size() -> TestResult {
+    let activations = Arc::new(sample_regtest_upgrade_activations());
+    let long_script = vec![0x51; LONG_SCRIPT_BYTES];
+    let blocks = long_script_chain(&long_script)?;
+    let tip = blocks
+        .keys()
+        .next_back()
+        .copied()
+        .ok_or("the chain is empty")?;
+    let source = RecordingParseableSource::new(
+        blocks.clone(),
+        Nu8RegtestChain::tree_state_checkpoints_for(&blocks, &activations)?,
+        tip,
+    );
+    let temporary = tempdir()?;
+    let store = publish_parseable_store(
+        &source,
+        &blocks,
+        activations,
+        &temporary.path().join("canonical"),
+        4,
+        BlockHeight::new(1),
+    )
+    .await?;
+
+    // The blocks above the funding block hold a few kilobytes of
+    // transactions, so only the spent scripts in the third block's row can
+    // end a run there.
+    let run_size = 100_000;
+    let mut resolver = SpentOutputResolver::new(0).with_max_run_bytes(run_size);
+    let funded = store.resolve_spent_outputs(
+        &mut resolver,
+        chain_range(BlockHeight::new(1), BlockHeight::new(2)),
+    )?;
+    store
+        .commit_spent_outputs(&funded)?
+        .ok_or("the funding run recorded nothing")?;
+    let mut resolver = SpentOutputResolver::new(0).with_max_run_bytes(run_size);
+    let run = store.resolve_spent_outputs(&mut resolver, chain_range(BlockHeight::new(3), tip))?;
+    assert_eq!(
+        run.blocks()
+            .map(|(first, last)| (first.height.value(), last.height.value())),
+        Some((3, 3))
+    );
+    assert!(run.row_bytes() > usize::try_from(LONG_SCRIPT_OUTPUTS)? * LONG_SCRIPT_BYTES);
+    assert_eq!(
+        run.resolution_counts().from_canonical,
+        u64::from(LONG_SCRIPT_OUTPUTS)
+    );
+    store
+        .commit_spent_outputs(&run)?
+        .ok_or("the long-script run recorded nothing")?;
+    let recorded = store.record_spent_outputs_through_visible_tip(&mut resolver)?;
+    assert_eq!(recorded, Some(tip));
+    let record = store
+        .block_spent_outputs_at_heights(&[BlockHeight::new(3)])?
+        .pop()
+        .flatten()
+        .ok_or("the spending block has no record")?;
+    assert_eq!(
+        record.spent_outputs.len(),
+        usize::try_from(LONG_SCRIPT_OUTPUTS)?
+    );
+    assert!(record.spent_outputs.iter().all(|spent| {
+        spent.lock.script_pub_key() == Some(long_script.as_slice())
+            && spent.created_height == BlockHeight::new(2)
+    }));
     Ok(())
 }
