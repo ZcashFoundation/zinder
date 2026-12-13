@@ -7,8 +7,7 @@ use tokio::net::TcpListener;
 use zinder_proto::v1::ops::UpgradeNotDecodableDetail;
 use zinder_runtime::{
     ComposedReadiness, FollowWaitReason, OpsServer, OpsServerError, Readiness, ReadinessCause,
-    ReadinessInput, ReadinessState, RuntimeService, install_metrics_recorder_for_service,
-    spawn_ops_endpoint,
+    ReadinessInput, ReadinessState, install_metrics_recorder_for_service, spawn_ops_endpoint,
 };
 
 async fn get_json(listen_addr: SocketAddr, path: &str) -> Result<(u16, serde_json::Value)> {
@@ -59,7 +58,7 @@ fn process_gauge(metrics: &str, name: &str) -> Result<f64> {
     reason = "end-to-end test covers healthz, readyz, and metrics in a single fixture"
 )]
 async fn ops_endpoint_serves_health_readiness_and_metrics() -> Result<()> {
-    install_metrics_recorder_for_service(RuntimeService::Query, "0.0.0", "zcash-regtest")?;
+    install_metrics_recorder_for_service("zinder-query", "0.0.0", "zcash-regtest")?;
     metrics::counter!("zinder_runtime_metrics_emitted_before_ops_spawn_total").increment(7);
 
     let readiness = Readiness::new(ReadinessState::ready(Some(7)));
@@ -208,7 +207,7 @@ async fn ops_endpoint_serves_health_readiness_and_metrics() -> Result<()> {
     reason = "one fixture covers the degraded /readyz body, its dependency metrics, and recovery"
 )]
 async fn readyz_admits_traffic_and_lists_degraded_dependencies() -> Result<()> {
-    install_metrics_recorder_for_service(RuntimeService::Query, "0.0.0", "zcash-regtest")?;
+    install_metrics_recorder_for_service("zinder-query", "0.0.0", "zcash-regtest")?;
     let readiness = Readiness::default();
     let composed = ComposedReadiness::with_dependency_inputs(
         readiness.clone(),
@@ -335,7 +334,7 @@ async fn readyz_admits_traffic_and_lists_degraded_dependencies() -> Result<()> {
 
 #[tokio::test]
 async fn writer_halt_through_a_dependency_refuses_traffic_without_a_degraded_entry() -> Result<()> {
-    install_metrics_recorder_for_service(RuntimeService::Query, "0.0.0", "zcash-regtest")?;
+    install_metrics_recorder_for_service("zinder-query", "0.0.0", "zcash-regtest")?;
     let readiness = Readiness::default();
     let composed = ComposedReadiness::with_dependency_inputs(
         readiness.clone(),
@@ -411,7 +410,7 @@ async fn writer_halt_through_a_dependency_refuses_traffic_without_a_degraded_ent
 /// `upgrade_not_decodable` as the cause.
 #[tokio::test]
 async fn an_upgrade_hold_stays_reported_while_an_unconfirmed_tip_refuses_traffic() -> Result<()> {
-    install_metrics_recorder_for_service(RuntimeService::Query, "0.0.0", "zcash-regtest")?;
+    install_metrics_recorder_for_service("zinder-query", "0.0.0", "zcash-regtest")?;
     let readiness = Readiness::default();
     let composed = ComposedReadiness::new(readiness.clone(), &[]);
     composed.publish_admission_and_writer_upgrade_park(
@@ -510,7 +509,7 @@ async fn spawn_ops_endpoint_fails_before_returning_when_port_is_occupied() -> Re
 #[cfg(target_os = "linux")]
 #[test]
 fn installing_the_recorder_starts_its_upkeep_thread() -> Result<()> {
-    install_metrics_recorder_for_service(RuntimeService::Query, "0.0.0", "zcash-regtest")?;
+    install_metrics_recorder_for_service("zinder-query", "0.0.0", "zcash-regtest")?;
 
     // A new thread names itself once it starts running, so its name can
     // appear a little after the install returns.

@@ -4953,8 +4953,7 @@ async fn compact_blocks_listener_health_follows_readyz_through_readiness_and_shu
     drop(wallet);
     let readiness = Readiness::default();
     let serving_readiness = LightWalletServingReadiness::new(readiness.clone());
-    let runtime =
-        zinder_runtime::SupervisedRuntime::new(zinder_runtime::RuntimeService::CompatLightwalletd);
+    let runtime = zinder_runtime::SupervisedRuntime::new(crate::runtime::SERVICE.name);
     let router = runtime.public_grpc_router(
         light_wallet_adapter_for_test(CanonicalReaderSlot::new(Arc::new(
             RocksDbCanonicalReader::new(canonical)?,
@@ -5039,7 +5038,7 @@ async fn spawn_readyz(
 async fn compact_blocks_listener_serves_info_and_block_range_over_tls() -> eyre::Result<()> {
     use zinder_runtime::{
         ClientAddressSource, CorsOrigins, GrpcProxyProtocol, PublicGrpcTls, QueryTlsSection,
-        RangeAdmissionPolicy, RuntimeService, SecretInput, SupervisedRuntime,
+        RangeAdmissionPolicy, SecretInput, SupervisedRuntime,
     };
 
     let chain = zinder_testkit::ChainFixture::new(Network::ZcashRegtest).extend_blocks(2);
@@ -5066,7 +5065,7 @@ async fn compact_blocks_listener_serves_info_and_block_range_over_tls() -> eyre:
         },
         client_address,
     )?;
-    let runtime = SupervisedRuntime::new(RuntimeService::CompatLightwalletd);
+    let runtime = SupervisedRuntime::new(crate::runtime::SERVICE.name);
     let incoming = TcpListener::bind("127.0.0.1:0").await?;
     let addr = incoming.local_addr()?;
     let readiness = Readiness::default();

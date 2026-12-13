@@ -46,8 +46,8 @@ use zinder_query::{
     WalletServingQuery, WalletServingReadPair,
 };
 use zinder_runtime::{
-    ClientAddressSource, HttpListenerLimits, OpsEndpointHandle, Readiness, RuntimeService,
-    connect_zinder_grpc, serve_http, spawn_ops_endpoint_for,
+    ClientAddressSource, HttpListenerLimits, OpsEndpointHandle, Readiness, connect_zinder_grpc,
+    serve_http, spawn_ops_endpoint_for,
 };
 use zinder_store::{
     CanonicalReorgPolicy, CanonicalStoreRequirements, RawBlobRetention, RocksDbCanonicalSecondary,
@@ -580,7 +580,7 @@ async fn spawn_cipherscan_ops(
     readiness: Readiness,
 ) -> eyre::Result<(SocketAddr, OpsEndpointHandle)> {
     let ops_handle = spawn_ops_endpoint_for(
-        RuntimeService::CompatCipherscan,
+        zinder_compat_cipherscan::runtime::SERVICE.name,
         Some("127.0.0.1:0".parse()?),
         env!("CARGO_PKG_VERSION"),
         encode_zinder_native_chain_name(Network::ZcashRegtest),

@@ -40,7 +40,7 @@ use zinder_ingest::{
 use zinder_proto::v1::ingest::CanonicalWriterStatusResponse;
 use zinder_runtime::{
     ActiveNodeEndpoint, ComposedReadiness, Readiness, ReadinessCause, ReadinessInput,
-    RuntimeService, emit_runtime_error,
+    emit_runtime_error,
 };
 use zinder_source::{
     NodeAuth, NodeCapabilities, NodeCapability, NodeSet, NodeSource, NodeStorageMode, SourceBlock,
@@ -1485,7 +1485,7 @@ async fn construction_fatal_log_names_the_request_heights_attempts_and_transport
     };
 
     let capture = LogCapture::install_for_target("zinder::ingest");
-    let exit = emit_runtime_error(RuntimeService::Ingest, &error);
+    let exit = emit_runtime_error(zinder_ingest::runtime::SERVICE, &error);
     let logged = capture
         .events()
         .iter()

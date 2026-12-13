@@ -40,8 +40,7 @@ use tower::ServiceExt as _;
 use zinder_runtime::{
     ClientAddressSource, DEFAULT_GRPC_RECEIVE_SLOTS, DEFAULT_GRPC_SLOT_FREE_MESSAGE_BYTES,
     GrpcReceiveLimits, MAX_DECODING_MESSAGE_BYTES, PROXY_CLIENT_ADDRESS_HEADER, Readiness,
-    ReadinessState, RuntimeService, SupervisedRuntime, public_grpc_reflection,
-    public_grpc_server_with,
+    ReadinessState, SupervisedRuntime, public_grpc_reflection, public_grpc_server_with,
 };
 use zinder_testkit::{ServerFrameTally, TappedConnection};
 
@@ -1527,7 +1526,7 @@ async fn one_client_behind_a_trusted_proxy_cannot_lock_other_clients_out() -> Re
 
 #[tokio::test]
 async fn a_supervised_wallet_listener_tells_clients_behind_a_trusted_proxy_apart() -> Result<()> {
-    let runtime = SupervisedRuntime::new(RuntimeService::Query);
+    let runtime = SupervisedRuntime::new("zinder-query");
     let readiness = Readiness::new(ReadinessState::ready(Some(1)));
     let stand_in_wallet_service = tonic_reflection::server::Builder::configure()
         .register_encoded_file_descriptor_set(zinder_proto::ZINDER_V1_FILE_DESCRIPTOR_SET)

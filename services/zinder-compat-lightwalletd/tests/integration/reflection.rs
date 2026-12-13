@@ -42,7 +42,7 @@ async fn compat_listener() -> Result<Channel> {
     ));
     let adapter = LightwalletdGrpcAdapter::new(wallet_query).into_server();
     let runtime =
-        zinder_runtime::SupervisedRuntime::new(zinder_runtime::RuntimeService::CompatLightwalletd);
+        zinder_runtime::SupervisedRuntime::new(zinder_compat_lightwalletd::runtime::SERVICE.name);
     let router = runtime.public_grpc_router(
         adapter,
         LIGHTWALLETD_COMPAT_FILE_DESCRIPTOR_SET,

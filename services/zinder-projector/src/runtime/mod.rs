@@ -24,8 +24,8 @@ use zinder_proto::v1::ingest::{CreateStateBundleCaptureRequest, CreateStateBundl
 use zinder_runtime::{
     CanonicalFenceConvergence, CanonicalFenceConvergenceError, CanonicalFenceConvergencePolicy,
     CanonicalFenceLag, CanonicalFenceProbe, CanonicalFenceRelation, ChainTipVisibilityStage,
-    MergedConfig, OpsHealthcheckArgs, OpsServer, OpsServerError, Readiness, ReadinessState,
-    RoleCommand, RoleProcess, RuntimeService, StartupPhase, StartupPhaseGuard,
+    ErrorChain, MergedConfig, OpsHealthcheckArgs, OpsServer, OpsServerError, Readiness,
+    ReadinessState, RoleCommand, RoleProcess, ServiceIdentity, StartupPhase, StartupPhaseGuard,
     cancel_on_terminating_signal, classify_canonical_writer_fence, compare_canonical_writer_fences,
     converge_on_canonical_writer_fence, expected_writer_fence, install_metrics_recorder,
     run_role_process, spawn_ops_endpoint, writer_attests_network_upgrade_schedule,
@@ -159,6 +159,22 @@ impl From<Cli> for ProjectorConfigOverrides {
     }
 }
 
+/// How the shared runtime names this service and reports its fatal failure.
+pub const SERVICE: ServiceIdentity = ServiceIdentity {
+    name: "zinder-projector",
+    default_ops_listen_addr: "127.0.0.1:9110",
+    log_run_failure,
+};
+
+fn log_run_failure(error: &ErrorChain<'_>) {
+    tracing::error!(
+        target: "zinder::projector",
+        event = "projector_run_failed",
+        error = %error,
+        "projector failed"
+    );
+}
+
 struct ProjectorRole;
 
 impl RoleProcess for ProjectorRole {
@@ -166,7 +182,7 @@ impl RoleProcess for ProjectorRole {
     type Subcommand = recovery::RecoveryCommand;
     type Error = ProjectorError;
 
-    const SERVICE: RuntimeService = RuntimeService::Projector;
+    const SERVICE: ServiceIdentity = SERVICE;
 
     fn classify(mut cli: Cli) -> RoleCommand<Cli, recovery::RecoveryCommand> {
         match cli.command.take() {

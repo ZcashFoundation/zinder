@@ -14,8 +14,8 @@ use zinder_query::{
     build_postgres_pool_config, build_segment_blob_store,
 };
 use zinder_runtime::{
-    ConfigError, Readiness, ReadinessCause, ReadinessInput, ReadinessState, RuntimeService,
-    StartupPhase, SupervisedRuntime, SupervisedTasks, spawn_ops_endpoint_for,
+    ConfigError, Readiness, ReadinessCause, ReadinessInput, ReadinessState, StartupPhase,
+    SupervisedRuntime, SupervisedTasks, spawn_ops_endpoint_for,
 };
 use zinder_source::{DEFAULT_NODE_HEALTH_POLL_INTERVAL_MS, NodeSource as _, ZebraJsonRpcSource};
 use zinder_store::RawBlobRetention;
@@ -47,7 +47,7 @@ pub(super) async fn run_postgres_canonical(
     let open_storage_phase = StartupPhase::OpenStorage.start();
     let cancel = runtime.stopping();
     let mut ops_handle = spawn_ops_endpoint_for(
-        RuntimeService::CompatLightwalletd,
+        crate::runtime::SERVICE.name,
         config.ops_listen_addr,
         env!("CARGO_PKG_VERSION"),
         encode_zinder_native_chain_name(config.network),

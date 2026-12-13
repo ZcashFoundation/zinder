@@ -14,7 +14,7 @@ use zinder_projector::runtime::{projector_config_toml, resolve_projector_config_
 use zinder_query::runtime::{query_config_toml, resolve_query_config_from_raw};
 use zinder_runtime::OpsSection;
 
-use crate::cli::ServiceRole;
+use crate::roles::ServiceRole;
 
 use super::{RoleLaunchSpec, SupervisionPlan, UnifiedConfigError};
 

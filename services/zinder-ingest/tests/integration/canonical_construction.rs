@@ -31,8 +31,8 @@ use zinder_ingest::{
     load_fresh_canonical, load_fresh_canonical_blocks,
 };
 use zinder_runtime::{
-    ComposedReadiness, IngestPhase, OpsServer, Readiness, ReadinessCause, RuntimeService,
-    emit_runtime_error, install_metrics_recorder,
+    ComposedReadiness, IngestPhase, OpsServer, Readiness, ReadinessCause, emit_runtime_error,
+    install_metrics_recorder,
 };
 use zinder_source::{
     NodeCapabilities, NodeSource, SourceBlock, SourceBlockHeader, SourceChainSegment,
@@ -2286,7 +2286,7 @@ async fn an_indexer_status_message_is_redacted_in_the_fatal_log()
         return Err("construction must fail while the indexer refuses a block".into());
     };
     let capture = LogCapture::install_for_target("zinder::ingest");
-    let exit = emit_runtime_error(RuntimeService::Ingest, &error);
+    let exit = emit_runtime_error(zinder_ingest::runtime::SERVICE, &error);
     let logged = capture
         .events()
         .iter()

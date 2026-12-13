@@ -14,9 +14,9 @@ use tokio_util::sync::CancellationToken;
 use zinder_core::wire::encode_zinder_native_chain_name;
 use zinder_core::{BlockHeight, NetworkUpgradeActivations};
 use zinder_runtime::{
-    ComposedReadiness, ConfigError, MergedConfig, OpsEndpointHandle, OpsHealthcheckArgs,
-    OpsServerError, Readiness, ReadinessInput, ReadinessState, RoleCommand, RoleProcess,
-    RuntimeService, StartupPhase, cancel_on_terminating_signal, emit_runtime_error,
+    ComposedReadiness, ConfigError, ErrorChain, MergedConfig, OpsEndpointHandle,
+    OpsHealthcheckArgs, OpsServerError, Readiness, ReadinessInput, ReadinessState, RoleCommand,
+    RoleProcess, ServiceIdentity, StartupPhase, cancel_on_terminating_signal, emit_runtime_error,
     load_role_config, run_role_process, spawn_ops_endpoint_for,
 };
 use zinder_source::{
@@ -160,6 +160,22 @@ enum IngestSubcommand {
     Snapshot(edge_snapshot::SnapshotCommand),
 }
 
+/// How the shared runtime names this service and reports its fatal failure.
+pub const SERVICE: ServiceIdentity = ServiceIdentity {
+    name: zinder_runtime::INGEST_SERVICE_NAME,
+    default_ops_listen_addr: "127.0.0.1:9105",
+    log_run_failure,
+};
+
+fn log_run_failure(error: &ErrorChain<'_>) {
+    tracing::error!(
+        target: "zinder::ingest",
+        event = "ingest_run_failed",
+        error = %error,
+        "ingest run failed"
+    );
+}
+
 struct IngestRole;
 
 impl RoleProcess for IngestRole {
@@ -167,7 +183,7 @@ impl RoleProcess for IngestRole {
     type Subcommand = IngestSubcommand;
     type Error = IngestConfigError;
 
-    const SERVICE: RuntimeService = RuntimeService::Ingest;
+    const SERVICE: ServiceIdentity = SERVICE;
 
     fn classify(mut cli: Cli) -> RoleCommand<Cli, IngestSubcommand> {
         match cli.command.take() {
@@ -207,7 +223,7 @@ impl RoleProcess for IngestRole {
         match subcommand {
             IngestSubcommand::Probe => match run_probe(config_path, overrides).await {
                 Ok(()) => ExitCode::SUCCESS,
-                Err(error) => emit_runtime_error(RuntimeService::Ingest, &error),
+                Err(error) => emit_runtime_error(SERVICE, &error),
             },
             IngestSubcommand::Snapshot(command) => {
                 match Box::pin(edge_snapshot::run(command, config_path, overrides)).await {
@@ -312,7 +328,7 @@ async fn run_ingest(
     let _signal_handle = cancel_on_terminating_signal(termination.clone());
     let start_api_phase = StartupPhase::StartApi.start();
     let ops_handle = spawn_ops_endpoint_for(
-        RuntimeService::Ingest,
+        SERVICE.name,
         command_config.ops_listen_addr,
         env!("CARGO_PKG_VERSION"),
         encode_zinder_native_chain_name(command_config.runtime_config.node.network),

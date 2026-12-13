@@ -11,7 +11,6 @@ use thiserror::Error;
 
 use crate::{
     BUILD_GIT_COMMIT, OpsServer, public_grpc_server::RECEIVE_SLOTS_HELD_AT_ADMISSION_METRIC,
-    sections::RuntimeService,
 };
 
 static PROMETHEUS_HANDLE: OnceLock<MetricsHandle> = OnceLock::new();
@@ -141,18 +140,18 @@ pub fn install_metrics_recorder(server: &OpsServer) -> Result<MetricsHandle, Met
     )
 }
 
-/// Installs the global Prometheus recorder for a known runtime service and
-/// records its build identity.
+/// Installs the global Prometheus recorder for the service named
+/// `service_name` and records its build identity.
 ///
 /// Use this before startup work that emits metrics but precedes construction
 /// of an [`OpsServer`]. Later operational-endpoint startup reuses the same
 /// recorder through [`install_metrics_recorder`].
 pub fn install_metrics_recorder_for_service(
-    service: RuntimeService,
+    service_name: &'static str,
     service_version: &'static str,
     network_name: &'static str,
 ) -> Result<MetricsHandle, MetricsInstallError> {
-    install_metrics_recorder_with_identity(service.binary_name(), service_version, network_name)
+    install_metrics_recorder_with_identity(service_name, service_version, network_name)
 }
 
 fn install_metrics_recorder_with_identity(

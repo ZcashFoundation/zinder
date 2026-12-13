@@ -11,10 +11,10 @@ use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 use zinder_core::wire::encode_zinder_native_chain_name;
 use zinder_runtime::{
-    MergedConfig, OpsHealthcheckArgs, OpsServerError, Readiness, RoleCommand, RoleProcess,
-    RuntimeService, RuntimeSupervisionError, StartupPhase, SupervisedRuntime, SupervisedTasks,
-    guard_public_grpc_bind, install_metrics_recorder_for_service, load_role_config,
-    run_role_process, spawn_ops_endpoint_for,
+    ErrorChain, MergedConfig, OpsHealthcheckArgs, OpsServerError, Readiness, RoleCommand,
+    RoleProcess, RuntimeSupervisionError, ServiceIdentity, StartupPhase, SupervisedRuntime,
+    SupervisedTasks, guard_public_grpc_bind, install_metrics_recorder_for_service,
+    load_role_config, run_role_process, spawn_ops_endpoint_for,
 };
 use zinder_source::{DEFAULT_NODE_HEALTH_POLL_INTERVAL_MS, ZebraJsonRpcSource};
 
@@ -101,6 +101,22 @@ pub enum Command {
     },
 }
 
+/// How the shared runtime names this service and reports its fatal failure.
+pub const SERVICE: ServiceIdentity = ServiceIdentity {
+    name: "zinder-query",
+    default_ops_listen_addr: "127.0.0.1:9106",
+    log_run_failure,
+};
+
+fn log_run_failure(error: &ErrorChain<'_>) {
+    tracing::error!(
+        target: "zinder::query",
+        event = "query_run_failed",
+        error = %error,
+        "native query run failed"
+    );
+}
+
 struct QueryRole;
 
 impl RoleProcess for QueryRole {
@@ -108,7 +124,7 @@ impl RoleProcess for QueryRole {
     type Subcommand = SocketAddr;
     type Error = QueryConfigError;
 
-    const SERVICE: RuntimeService = RuntimeService::Query;
+    const SERVICE: ServiceIdentity = SERVICE;
 
     fn classify(mut cli: Cli) -> RoleCommand<Cli, SocketAddr> {
         match cli.command.take() {
@@ -170,7 +186,7 @@ pub async fn serve_supervised(
         query_config.tls.as_ref(),
     )?;
     query_config.ops_listen_addr = None;
-    let runtime = SupervisedRuntime::new(RuntimeService::Query);
+    let runtime = SupervisedRuntime::new(SERVICE.name);
     let shutdown = runtime.shutdown_request();
     let cancel_bridge = tokio::spawn(async move {
         cancel.cancelled().await;
@@ -190,14 +206,14 @@ async fn run_query(cli: Cli, merged: MergedConfig) -> Result<(), QueryConfigErro
     }
     if query_config.ops_listen_addr.is_some() {
         install_metrics_recorder_for_service(
-            RuntimeService::Query,
+            SERVICE.name,
             env!("CARGO_PKG_VERSION"),
             encode_zinder_native_chain_name(query_config.network),
         )
         .map_err(OpsServerError::from)?;
     }
 
-    let runtime = SupervisedRuntime::new(RuntimeService::Query);
+    let runtime = SupervisedRuntime::new(SERVICE.name);
     let _signal_handle = runtime.request_shutdown_on_terminating_signal();
     serve_query(query_config, runtime, Readiness::default(), None).await
 }
@@ -303,7 +319,7 @@ async fn serve_query(
     let advertised_capabilities = native_endpoint_capabilities.shared_identifiers();
     let start_api_phase = StartupPhase::StartApi.start();
     let ops_handle = spawn_ops_endpoint_for(
-        RuntimeService::Query,
+        SERVICE.name,
         query_config.ops_listen_addr,
         env!("CARGO_PKG_VERSION"),
         encode_zinder_native_chain_name(query_config.network),

@@ -38,15 +38,14 @@ async fn native_listener_counts_readiness_refusals_and_completed_ranges_once() -
     use tokio::net::TcpListener;
     use wallet::wallet_query_client::WalletQueryClient;
     use zinder_runtime::{
-        ClientAddressSource, Readiness, ReadinessState, RuntimeService, SupervisedRuntime,
-        WalletRpcMetricsLayer,
+        ClientAddressSource, Readiness, ReadinessState, SupervisedRuntime, WalletRpcMetricsLayer,
     };
 
     let recorder = PrometheusBuilder::new().build_recorder();
     let handle = recorder.handle();
     let _metrics = metrics::set_default_local_recorder(&recorder);
     let release = ReleaseAdapter::open().await?;
-    let runtime = SupervisedRuntime::new(RuntimeService::Query);
+    let runtime = SupervisedRuntime::new(zinder_query::runtime::SERVICE.name);
     let readiness = Readiness::new(ReadinessState::starting());
     let stream_shutdown = tokio_util::sync::CancellationToken::new();
     let router = runtime.public_grpc_router_with_transport(
@@ -129,8 +128,7 @@ async fn native_listener_refuses_only_tip_answers_while_the_writer_holds_at_an_u
     use wallet::wallet_query_client::WalletQueryClient;
     use zinder_proto::v1::ops::UpgradeNotDecodableDetail;
     use zinder_runtime::{
-        ClientAddressSource, Readiness, ReadinessState, RuntimeService, SupervisedRuntime,
-        WalletRpcMetricsLayer,
+        ClientAddressSource, Readiness, ReadinessState, SupervisedRuntime, WalletRpcMetricsLayer,
     };
 
     let mined = TransactionId::from_bytes([0x5A; 32]);
@@ -144,7 +142,7 @@ async fn native_listener_refuses_only_tip_answers_while_the_writer_holds_at_an_u
         .chain_epoch
         .id
         .value();
-    let runtime = SupervisedRuntime::new(RuntimeService::Query);
+    let runtime = SupervisedRuntime::new(zinder_query::runtime::SERVICE.name);
     let park = UpgradeNotDecodableDetail {
         height: 3,
         consensus_branch_id: UNDECODABLE_TEST_BRANCH_ID,
@@ -189,13 +187,12 @@ async fn an_upgrade_hold_leaves_a_post_quantum_spend_status_served() -> eyre::Re
     use zinder_core::TransparentOutPoint;
     use zinder_proto::{v1::ops::UpgradeNotDecodableDetail, wire::outpoint_message};
     use zinder_runtime::{
-        ClientAddressSource, Readiness, ReadinessState, RuntimeService, SupervisedRuntime,
-        WalletRpcMetricsLayer,
+        ClientAddressSource, Readiness, ReadinessState, SupervisedRuntime, WalletRpcMetricsLayer,
     };
 
     let funding = TransactionId::from_bytes([0x30; 32]);
     let release = ReleaseAdapter::open_over(chain_funding_a_post_quantum_coin(funding)?).await?;
-    let runtime = SupervisedRuntime::new(RuntimeService::Query);
+    let runtime = SupervisedRuntime::new(zinder_query::runtime::SERVICE.name);
     let park = UpgradeNotDecodableDetail {
         height: 3,
         consensus_branch_id: UNDECODABLE_TEST_BRANCH_ID,

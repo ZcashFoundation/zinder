@@ -9,8 +9,8 @@ use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 use zinder_core::wire::encode_zinder_native_chain_name;
 use zinder_runtime::{
-    ComposedReadiness, HttpListenerLimits, MergedConfig, OpsEndpointHandle, Readiness,
-    ReadinessInput, ReadinessState, RoleCommand, RoleProcess, RuntimeService, StartupPhase,
+    ComposedReadiness, ErrorChain, HttpListenerLimits, MergedConfig, OpsEndpointHandle, Readiness,
+    ReadinessInput, ReadinessState, RoleCommand, RoleProcess, ServiceIdentity, StartupPhase,
     cancel_on_terminating_signal, connect_zinder_grpc_at_startup, load_role_config,
     run_role_process, serve_http, spawn_ops_endpoint_for,
 };
@@ -61,6 +61,22 @@ pub struct Cli {
     pub bearer_token_path: Option<PathBuf>,
 }
 
+/// How the shared runtime names this service and reports its fatal failure.
+pub const SERVICE: ServiceIdentity = ServiceIdentity {
+    name: "zinder-compat-cipherscan",
+    default_ops_listen_addr: "127.0.0.1:9108",
+    log_run_failure,
+};
+
+fn log_run_failure(error: &ErrorChain<'_>) {
+    tracing::error!(
+        target: "zinder::compat::cipherscan",
+        event = "cipherscan_adapter_run_failed",
+        error = %error,
+        "Cipherscan-compatible REST adapter failed"
+    );
+}
+
 struct CompatCipherscanRole;
 
 impl RoleProcess for CompatCipherscanRole {
@@ -68,7 +84,7 @@ impl RoleProcess for CompatCipherscanRole {
     type Subcommand = ();
     type Error = CipherscanConfigError;
 
-    const SERVICE: RuntimeService = RuntimeService::CompatCipherscan;
+    const SERVICE: ServiceIdentity = SERVICE;
 
     fn classify(cli: Cli) -> RoleCommand<Cli> {
         if cli.print_config {
@@ -122,7 +138,7 @@ async fn run_standalone_cipherscan(
     let readiness = Readiness::default();
     readiness.set(ReadinessState::starting());
     let ops_handle = spawn_ops_endpoint_for(
-        RuntimeService::CompatCipherscan,
+        SERVICE.name,
         cipherscan_config.ops_listen_addr,
         env!("CARGO_PKG_VERSION"),
         encode_zinder_native_chain_name(cipherscan_config.network),

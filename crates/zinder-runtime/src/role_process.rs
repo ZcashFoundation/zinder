@@ -13,10 +13,10 @@ use std::{
 use clap::Parser;
 
 use crate::{
-    ErrorChain, MergedConfig, OpsHealthcheckArgs, RuntimeService, StartupPhase,
+    ErrorChain, MergedConfig, OpsHealthcheckArgs, ServiceIdentity, StartupPhase,
     TracingSubscriberError, host_cpu_meets_compiled_baseline,
     host_cpu_meets_pasta_backend_baseline, install_runtime_tracing_from_sources,
-    install_tracing_subscriber, section_defaults::default_ops_listen_addr,
+    install_tracing_subscriber,
 };
 
 /// Action selected after parsing a role's command-line arguments.
@@ -65,8 +65,8 @@ pub trait RoleProcess: Sized {
     /// Role-specific configuration or runtime error type.
     type Error: Error + 'static;
 
-    /// Which [`RuntimeService`] this role represents.
-    const SERVICE: RuntimeService;
+    /// The service this role runs as.
+    const SERVICE: ServiceIdentity;
 
     /// Classifies the parsed CLI into a healthcheck, `--print-config`,
     /// subcommand, or serving action.
@@ -135,7 +135,8 @@ where
         }
         RoleCommand::Serve { cli, config_path } => {
             let (tracing, merged) =
-                match install_runtime_tracing_from_sources(R::SERVICE, config_path.as_deref()) {
+                match install_runtime_tracing_from_sources(R::SERVICE.name, config_path.as_deref())
+                {
                     Ok(pair) => pair,
                     Err(error) => return emit_tracing_subscriber_error(binary_name, &error),
                 };
@@ -186,12 +187,12 @@ where
     reason = "the container runtime records the healthcheck's stderr as its failure reason"
 )]
 pub fn run_role_healthcheck(
-    service: RuntimeService,
+    service: ServiceIdentity,
     binary_name: &str,
     healthcheck: &OpsHealthcheckArgs,
     config_path: Option<&Path>,
 ) -> ExitCode {
-    match healthcheck.run(config_path, default_ops_listen_addr(service)) {
+    match healthcheck.run(config_path, service.default_ops_listen_addr) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("{binary_name}: healthcheck failed: {error}");
@@ -226,57 +227,13 @@ pub fn emit_tracing_subscriber_error(
     ExitCode::FAILURE
 }
 
-/// Logs a fatal role runtime failure on that role's structured tracing target
-/// and returns [`ExitCode::FAILURE`].
+/// Logs a fatal role runtime failure as the service's `*_run_failed` event,
+/// on its own tracing target, and returns [`ExitCode::FAILURE`].
 ///
 /// The `error` field renders the failure with every cause in its source chain,
 /// as [`ErrorChain`] describes.
-pub fn emit_runtime_error(service: RuntimeService, error: &(dyn Error + 'static)) -> ExitCode {
-    let error = ErrorChain(error);
-    match service {
-        RuntimeService::Ingest => tracing::error!(
-            target: "zinder::ingest",
-            event = "ingest_run_failed",
-            error = %error,
-            "ingest run failed"
-        ),
-        RuntimeService::Projector => tracing::error!(
-            target: "zinder::projector",
-            event = "projector_run_failed",
-            error = %error,
-            "projector failed"
-        ),
-        RuntimeService::Materializer => tracing::error!(
-            target: "zinder::materializer",
-            event = "materializer_run_failed",
-            error = %error,
-            "materialized-view writer run failed"
-        ),
-        RuntimeService::Query => tracing::error!(
-            target: "zinder::query",
-            event = "query_run_failed",
-            error = %error,
-            "native query run failed"
-        ),
-        RuntimeService::CompatLightwalletd => tracing::error!(
-            target: "zinder::compat_lightwalletd",
-            event = "compat_run_failed",
-            error = %error,
-            "compat run failed"
-        ),
-        RuntimeService::Explorer => tracing::error!(
-            target: "zinder::explorer",
-            event = "explorer_run_failed",
-            error = %error,
-            "explorer run failed"
-        ),
-        RuntimeService::CompatCipherscan => tracing::error!(
-            target: "zinder::compat::cipherscan",
-            event = "cipherscan_adapter_run_failed",
-            error = %error,
-            "Cipherscan-compatible REST adapter failed"
-        ),
-    }
+pub fn emit_runtime_error(service: ServiceIdentity, error: &(dyn Error + 'static)) -> ExitCode {
+    (service.log_run_failure)(&ErrorChain(error));
     ExitCode::FAILURE
 }
 
@@ -285,7 +242,7 @@ pub fn emit_runtime_error(service: RuntimeService, error: &(dyn Error + 'static)
     reason = "--print-config is a structured TOML data dump, not a log event"
 )]
 fn emit_rendered_config<E: Error + 'static>(
-    service: RuntimeService,
+    service: ServiceIdentity,
     outcome: Result<String, E>,
 ) -> ExitCode {
     match outcome {
@@ -305,7 +262,7 @@ mod tests {
     use zinder_testkit::LogCapture;
 
     use super::emit_runtime_error;
-    use crate::RuntimeService;
+    use crate::service_identity::TEST_SERVICE;
 
     #[derive(Debug, Error)]
     #[error("broken pipe")]
@@ -317,15 +274,15 @@ mod tests {
 
     #[test]
     fn the_fatal_event_carries_the_error_with_its_causes() {
-        let capture = LogCapture::install_for_target("zinder::projector");
+        let capture = LogCapture::install_for_target("zinder::test_service");
 
-        let exit = emit_runtime_error(RuntimeService::Projector, &Projection(Transport));
+        let exit = emit_runtime_error(TEST_SERVICE, &Projection(Transport));
 
         assert_eq!(exit, ExitCode::FAILURE);
         let events = capture.events();
         let fatal = events
             .iter()
-            .find(|event| event.field("event") == Some("projector_run_failed"));
+            .find(|event| event.field("event") == Some("test_service_run_failed"));
         assert_eq!(
             fatal.and_then(|event| event.field("error")),
             Some("wallet projection failed: broken pipe")

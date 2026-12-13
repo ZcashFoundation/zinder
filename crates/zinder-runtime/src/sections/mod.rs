@@ -13,7 +13,6 @@ mod ops;
 mod projector_control;
 mod retention;
 mod roles;
-mod runtime_service;
 mod security;
 mod storage;
 
@@ -47,7 +46,6 @@ pub use postgres_storage::{
     SegmentStoreSection, StorageEngine, resolve_postgres_reader_storage,
     resolve_postgres_writer_storage, resolve_segment_store_settings,
 };
-pub use runtime_service::RuntimeService;
 pub use security::{DEFAULT_ALLOW_PUBLIC_BIND, SecuritySection, resolve_allow_public_bind};
 pub use storage::{
     ResolvedCanonicalSecondaryStorage, ResolvedSecondaryStorage, RocksDbResourceBudgetSection,

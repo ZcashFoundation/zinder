@@ -48,8 +48,8 @@ use zinder_query::{
     WalletServingQuery, WalletServingReadPair,
 };
 use zinder_runtime::{
-    ComposedReadiness, Readiness, ReadinessState, RuntimeService, TrafficReadinessInterceptor,
-    WriterAttestation, refresh_within_stale_deadline,
+    ComposedReadiness, Readiness, ReadinessState, TrafficReadinessInterceptor, WriterAttestation,
+    refresh_within_stale_deadline,
 };
 use zinder_store::{
     ChainEvent, ChainEventStreamFamily, EventStreamStartPosition, MempoolEvent,
@@ -467,7 +467,7 @@ impl IngestControl for SharedKeyMempoolIngest {
     ) -> Result<Response<ingest::ServerInfoResponse>, Status> {
         let server_info = ops::ServerInfo {
             network: encode_zinder_native_chain_name(Network::ZcashRegtest).to_owned(),
-            service_name: RuntimeService::Ingest.binary_name().to_owned(),
+            service_name: zinder_runtime::INGEST_SERVICE_NAME.to_owned(),
             service_version: "test".to_owned(),
             build_git_commit: "test".to_owned(),
             contract_revision: CONTRACT_REVISION,

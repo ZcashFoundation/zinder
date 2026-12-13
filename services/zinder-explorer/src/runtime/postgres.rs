@@ -22,7 +22,7 @@ use zinder_query::{
 };
 use zinder_runtime::{
     ComposedReadiness, ConfigError, OpsServerError, Readiness, ReadinessCause, ReadinessInput,
-    ReadinessState, RuntimeService, StartupPhase, SupervisedRuntime, SupervisedTasks,
+    ReadinessState, StartupPhase, SupervisedRuntime, SupervisedTasks,
     install_metrics_recorder_for_service, spawn_ops_endpoint_for,
 };
 
@@ -123,7 +123,7 @@ pub(super) async fn serve_postgres_explorer(
     );
     let advertised_capabilities = grpc_adapter.advertised_capabilities();
     let ops_handle = spawn_ops_endpoint_for(
-        RuntimeService::Explorer,
+        crate::runtime::SERVICE.name,
         explorer_config.ops_listen_addr,
         env!("CARGO_PKG_VERSION"),
         encode_zinder_native_chain_name(explorer_config.network),
@@ -219,7 +219,7 @@ fn prepare_tls_and_metrics(explorer_config: &ExplorerConfig) -> Result<(), Explo
     }
     if explorer_config.ops_listen_addr.is_some() {
         install_metrics_recorder_for_service(
-            RuntimeService::Explorer,
+            crate::runtime::SERVICE.name,
             env!("CARGO_PKG_VERSION"),
             encode_zinder_native_chain_name(explorer_config.network),
         )

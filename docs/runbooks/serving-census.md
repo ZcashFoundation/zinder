@@ -109,9 +109,13 @@ operator access controls. Record skipped or rate-limited log intervals.
 [Railway logs](https://docs.railway.com/observability/logs)
 
 Separate a child exit, a supervisor decision, and a subsequent platform
-restart. Under `zinder serve`, an unexpected exit of any child role fails fast
-and drains sibling processes so the orchestrator restarts cleanly. A changed
-process start time confirms an observed new process. Planned construction
+restart. Under `zinder serve`, an unexpected exit of a core role, of
+`zinder-compat-lightwalletd`, or of the deployment's only reader fails fast and
+drains sibling processes so the orchestrator restarts cleanly. Explorer,
+Cipherscan, and the materializer fail alone beside `zinder-query` and cause no
+platform restart
+([Core and bundled roles](../architecture/overview.md#core-and-bundled-roles)).
+A changed process start time confirms an observed new process. Planned construction
 completion and forwarded shutdown have a different meaning. Keep brief
 readiness drains even when they never qualify as recurrence episodes. The
 unified supervisor exposes current readiness gauges

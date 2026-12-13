@@ -27,8 +27,8 @@ use zinder_proto::{
     wire::chain_epoch_from_message,
 };
 use zinder_runtime::{
-    AuthenticatedChannel, BearerToken, BearerTokenConnectError, NodeUnavailableDetail,
-    ReadinessCause, RuntimeService, connect_zinder_grpc,
+    AuthenticatedChannel, BearerToken, BearerTokenConnectError, INGEST_SERVICE_NAME,
+    NodeUnavailableDetail, ReadinessCause, connect_zinder_grpc,
 };
 use zinder_source::SourceFailureClass;
 /// Bound applied to native wallet unary ingest-control calls and stream establishment.
@@ -75,7 +75,7 @@ impl AdmittedIngestControl {
             .server_info
             .ok_or(IngestControlAdmissionError::ServerInfoMissing)?;
         let expected_network = encode_zinder_native_chain_name(expected_network);
-        let expected_service_name = RuntimeService::Ingest.binary_name();
+        let expected_service_name = INGEST_SERVICE_NAME;
         if server_info.service_name != expected_service_name {
             return Err(IngestControlAdmissionError::ServiceNameMismatch {
                 expected: expected_service_name,

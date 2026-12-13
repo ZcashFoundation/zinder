@@ -18,7 +18,7 @@ use zinder_proto::v1::wallet::{
 };
 use zinder_runtime::{
     ClientAddressSource, CorsOrigins, GrpcProxyProtocol, RangeAdmissionPolicy, Readiness,
-    ReadinessState, RuntimeService, SupervisedRuntime, install_runtime_tracing_from_sources,
+    ReadinessState, SupervisedRuntime, install_runtime_tracing_from_sources,
 };
 use zinder_testkit::{
     ChainFixture, IngestControlFixture, MockTransactionBroadcaster, WalletServingStoreFixture,
@@ -113,7 +113,7 @@ impl CapturedListener {
         };
         let runtime = server.runtime()?;
         let _entered = runtime.enter();
-        let supervision = SupervisedRuntime::new(RuntimeService::Query);
+        let supervision = SupervisedRuntime::new(crate::runtime::SERVICE.name);
         let readiness = Readiness::new(ReadinessState::ready(Some(TIP)));
         let incoming = std::net::TcpListener::bind("127.0.0.1:0")?;
         incoming.set_nonblocking(true)?;
@@ -278,7 +278,8 @@ async fn records_no_client_address_beside_request_parameters(
     if !is_trace_export_child() {
         return run_with_trace_export(module_path!(), test).await;
     }
-    let (_tracing, _merged) = install_runtime_tracing_from_sources(RuntimeService::Query, None)?;
+    let (_tracing, _merged) =
+        install_runtime_tracing_from_sources(crate::runtime::SERVICE.name, None)?;
     let listener = CapturedListener::start(origin).await?;
     let channel = OriginChannel::connect(listener.address, origin).await?;
     drive_transparent_and_transaction_methods(&mut WalletQueryClient::new(channel.clone())).await?;

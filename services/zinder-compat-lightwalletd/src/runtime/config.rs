@@ -23,8 +23,8 @@ use zinder_runtime::{
     GrpcProxyProtocol, IngestControlSection, NetworkSection, OpsSection, PostgresStorageSection,
     PublicGrpcTls, RangeAdmissionPolicy, RedactedCidrs, ResolvedCanonicalSecondaryStorage,
     ResolvedIngestControlReader, ResolvedPostgresPoolSettings, ResolvedSegmentStoreSettings,
-    ResponseCompression, RuntimeService, SecuritySection, SegmentStoreSection, StorageEngine,
-    StorageRoleSection, StorageSection, WalletSection, ZinderConfig, derive_canonical_path,
+    ResponseCompression, SecuritySection, SegmentStoreSection, StorageEngine, StorageRoleSection,
+    StorageSection, WalletSection, ZinderConfig, derive_canonical_path,
     derive_canonical_secondary_path, derive_wallet_path, derive_wallet_secondary_path,
     guard_optional_serving_bind, guard_public_grpc_bind, parse_socket_addr, require_field,
     resolve_allow_public_bind, resolve_canonical_reader_rocksdb_budget,
@@ -327,7 +327,7 @@ fn load_raw_config_from_loader(
     overrides: LightwalletdConfigOverrides,
 ) -> Result<ZinderConfig, ConfigError> {
     loader
-        .with_ops_section(RuntimeService::CompatLightwalletd)?
+        .with_ops_section(crate::runtime::SERVICE)?
         .with_security_section()?
         .with_override_if("network.name", overrides.network)?
         .with_override_if(

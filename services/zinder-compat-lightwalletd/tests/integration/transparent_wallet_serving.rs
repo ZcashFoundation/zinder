@@ -356,9 +356,7 @@ pub(super) const HELD_BELOW: u32 = 100_000_000;
 async fn tip_calls_refuse_while_the_writer_holds_at_an_undecodable_upgrade() -> eyre::Result<()> {
     use zinder_compat_lightwalletd::StaleTipLimit;
     use zinder_proto::v1::ops::UpgradeNotDecodableDetail;
-    use zinder_runtime::{
-        ClientAddressSource, RuntimeService, SupervisedRuntime, WalletRpcMetricsLayer,
-    };
+    use zinder_runtime::{ClientAddressSource, SupervisedRuntime, WalletRpcMetricsLayer};
 
     let mined = TransactionId::from_bytes([0x5A; 32]);
     let chain = chain_mining_at_height_one(RawBlobRetention::All, mined)?;
@@ -375,7 +373,7 @@ async fn tip_calls_refuse_while_the_writer_holds_at_an_undecodable_upgrade() -> 
     let adapter = build_wallet_serving_adapter(&mut store_fixture)?
         .with_stale_tip_limit(StaleTipLimit::after(Duration::from_secs(60)))
         .with_serving_readiness(readiness.clone());
-    let runtime = SupervisedRuntime::new(RuntimeService::CompatLightwalletd);
+    let runtime = SupervisedRuntime::new(zinder_compat_lightwalletd::runtime::SERVICE.name);
     let router = runtime.public_grpc_router_with_transport(
         (
             adapter.into_server(),
@@ -430,9 +428,7 @@ async fn tip_calls_refuse_while_the_writer_holds_at_an_undecodable_upgrade() -> 
 /// fixture chain while no hold is active, through the same readiness gate.
 #[tokio::test]
 async fn tip_calls_serve_the_nu8_chain_while_no_hold_is_active() -> eyre::Result<()> {
-    use zinder_runtime::{
-        ClientAddressSource, RuntimeService, SupervisedRuntime, WalletRpcMetricsLayer,
-    };
+    use zinder_runtime::{ClientAddressSource, SupervisedRuntime, WalletRpcMetricsLayer};
 
     let chain = zinder_testkit::Nu8RegtestChain::load()?;
     let tip = chain.tip()?.clone();
@@ -440,7 +436,7 @@ async fn tip_calls_serve_the_nu8_chain_while_no_hold_is_active() -> eyre::Result
     let readiness = Readiness::new(ReadinessState::ready(Some(tip.height.value())));
     let adapter =
         build_wallet_serving_adapter(&mut store_fixture)?.with_serving_readiness(readiness.clone());
-    let runtime = SupervisedRuntime::new(RuntimeService::CompatLightwalletd);
+    let runtime = SupervisedRuntime::new(zinder_compat_lightwalletd::runtime::SERVICE.name);
     let router = runtime.public_grpc_router_with_transport(
         (
             adapter.into_server(),
