@@ -74,17 +74,27 @@ BLOCK_COMMENT_EDGE = re.compile(r"/\*|\*/")
 def rust_string_literals(text):
     """Yield (line, literal, prefix) for every string literal outside comments.
 
-    `prefix` is the code before the literal since the last line that does not
-    open an include macro or path attribute, so a literal rustfmt moved to
-    the line after `include_str!(` still carries it.
+    `prefix` is the code before the literal, comments removed, since the last
+    line that does not open an include macro or path attribute, so a literal
+    rustfmt moved to the line after `include_str!(` still carries it.
     """
     position, line, line_start = 0, 1, 0
+    comments = []
+
+    def code(end):
+        pieces, start = [], line_start
+        for comment_start, comment_end in comments:
+            pieces.append(text[start:comment_start])
+            start = comment_end
+        pieces.append(text[start:end])
+        return " ".join(pieces)
+
     while (token := TOKEN.search(text, position)) is not None:
         kind, position = token.group(), token.end()
         if kind == "\n":
             line += 1
-            if not OPEN_INCLUDE.search(text[line_start:token.start()].rstrip()):
-                line_start = position
+            if not OPEN_INCLUDE.search(code(token.start()).rstrip()):
+                line_start, comments = position, []
         elif kind == "/*":
             depth = 1
             while depth and (edge := BLOCK_COMMENT_EDGE.search(text, position)) is not None:
@@ -93,7 +103,10 @@ def rust_string_literals(text):
                 position = edge.end()
             if depth:
                 return
-        elif kind.startswith(("//", "'")):
+            comments.append((token.start(), position))
+        elif kind.startswith("//"):
+            comments.append((token.start(), position))
+        elif kind.startswith("'"):
             continue
         else:
             if token.group("hashes") is not None:
@@ -104,7 +117,7 @@ def rust_string_literals(text):
                 end = STRING_BODY.match(text, position).end()
                 after = end + 1
             literal = text[position:end]
-            yield line, literal, text[line_start:token.start()]
+            yield line, literal, code(token.start())
             line += literal.count("\n")
             position = after
 
@@ -171,10 +184,10 @@ def check(workspace):
         directory = posixpath.dirname(relative)
         text = (workspace.root / relative).read_text(encoding="utf-8")
         for line, literal, prefix in rust_string_literals(text):
-            if not looks_like_path(literal):
-                continue
             location = f"{relative}:{line}"
             include = compile_time_include(prefix)
+            if not include and not looks_like_path(literal):
+                continue
             if include == "crate":
                 target = resolve(crate, literal.lstrip("/"))
             elif include == "file":

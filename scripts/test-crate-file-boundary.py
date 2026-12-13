@@ -120,6 +120,27 @@ class PlantedWorkspace(unittest.TestCase):
             ],
         )
 
+    def test_comments_inside_an_include_keep_it_an_include(self):
+        self.assertEqual(
+            self.errors(
+                "crates/a/src/lib.rs",
+                'const X: &str = include_str!(/* fixture */ "../../../../outside.json");\n'
+                "const Y: &str = include_str!( // fixture\n"
+                '    "../../../../outside.json"\n);\n',
+            ),
+            [
+                "crates/a/src/lib.rs:1 includes ../../../../outside.json, outside crates/a",
+                "crates/a/src/lib.rs:3 includes ../../../../outside.json, outside crates/a",
+            ],
+        )
+
+    def test_include_paths_with_spaces_are_resolved(self):
+        self.assert_rejected(
+            "crates/a/src/lib.rs",
+            'const X: &str = include_str!("../../b/fixtures/block one.json");\n',
+            "crates/a/src/lib.rs:1 includes ../../b/fixtures/block one.json, outside crates/a",
+        )
+
     def test_absolute_include_is_outside_the_crate(self):
         self.assert_rejected(
             "crates/a/src/lib.rs",
