@@ -82,7 +82,8 @@ pub struct WalletEndpointMetadata {
     pub build_git_commit: String,
     /// Canonical artifact schema version this build serves.
     pub schema_version: u32,
-    /// Configured reorg window depth in blocks.
+    /// Configured reorg window depth in blocks, reported while the served
+    /// reader exposes no writer-admitted window.
     pub reorg_window_blocks: u32,
 }
 

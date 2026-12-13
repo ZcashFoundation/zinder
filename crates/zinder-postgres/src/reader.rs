@@ -15,9 +15,9 @@ use zinder_core::{
     CanonicalBlockFactsSequenceDigest, CanonicalBlockFactsSequenceDigestVersion,
     CanonicalHistoryBounds, ChainEpoch, ChainEpochId, CommitmentTreeAccumulator,
     CommitmentTreeCheckpoint, CompactBlock, ConsensusBranchId, DisplacedBlockArchiveCoverage,
-    FinalNoteCommitmentRoot, Network, NetworkUpgradeActivations, StandardFee, SubtreeRootArtifact,
-    SubtreeRootHash, SubtreeRootIndex, SubtreeRootRange, TransactionBlobArtifact, TransactionId,
-    TransactionLocation, UnixTimestampMillis,
+    FinalNoteCommitmentRoot, Network, NetworkUpgradeActivations, ShieldedProtocol, StandardFee,
+    SubtreeRootArtifact, SubtreeRootHash, SubtreeRootIndex, SubtreeRootRange,
+    TransactionBlobArtifact, TransactionId, TransactionLocation, UnixTimestampMillis,
 };
 use zinder_proto::compat::lightwalletd::EncodedBlock;
 use zinder_segment_store::{SegmentBlobKey, SegmentBlobStore};
@@ -380,6 +380,7 @@ impl PostgresCanonicalReader {
             history_predecessor: Arc::new(init.history_predecessor),
             history_bounds: init.history_bounds,
             raw_blob_retention: init.raw_blob_retention,
+            reorg_window_blocks: init.reorg_window_blocks,
             shared: Arc::clone(&shared),
             chain_epoch: init.fence_status.epoch,
             event_fence: init.fence_status.fence,
@@ -452,6 +453,7 @@ impl PostgresCanonicalReader {
             history_predecessor: Arc::new(state.history_predecessor),
             history_bounds: state.history_bounds,
             raw_blob_retention: state.raw_blob_retention,
+            reorg_window_blocks: state.reorg_window_blocks,
             shared: Arc::clone(&self.shared),
             chain_epoch: state.fence_status.epoch,
             event_fence: state.fence_status.fence,
@@ -483,6 +485,7 @@ pub struct PostgresCanonicalSnapshot {
     shared: Arc<PostgresCanonicalShared>,
     catalog: Arc<SettledSegmentCatalog>,
     raw_blob_retention: RawBlobRetention,
+    reorg_window_blocks: u32,
     history_bounds: CanonicalHistoryBounds,
     history_predecessor: Arc<CommitmentTreeCheckpoint>,
     history_predecessor_digest: [u8; 32],
@@ -509,6 +512,13 @@ impl PostgresCanonicalSnapshot {
     #[must_use]
     pub fn raw_blob_retention(&self) -> RawBlobRetention {
         self.raw_blob_retention
+    }
+
+    /// Returns the replacement depth the writer admitted when this snapshot
+    /// was captured.
+    #[must_use]
+    pub const fn reorg_window_blocks(&self) -> u32 {
+        self.reorg_window_blocks
     }
 
     /// Returns the immutable canonical event fence captured with this snapshot.
@@ -841,15 +851,10 @@ impl PostgresCanonicalSnapshot {
         max_bytes: usize,
     ) -> Result<Vec<CompactBlock>, PostgresStoreError> {
         self.shared.pool.check_admission()?;
-        if range.start > range.end
-            || range.start < self.history_bounds.first_available_height()
-            || range.end > self.chain_epoch.visible_tip_height
-        {
-            return Err(PostgresStoreError::ArtifactUnavailable {
-                family: ArtifactFamily::CompactBlock,
-                height: range.start,
-            });
+        if range.start > range.end {
+            return Ok(Vec::new());
         }
+        self.require_retained_compact_blocks(range)?;
         let (_, (settled_read_end, descriptors, live_rows), _) = self
             .load_compact_read_plan(CompactReadTarget::Range(range))
             .await?;
@@ -865,6 +870,32 @@ impl PostgresCanonicalSnapshot {
             },
         )
         .await
+    }
+
+    /// Fails with [`PostgresStoreError::ArtifactUnavailable`] naming the
+    /// lowest height of a non-empty `range` below the first retained block or
+    /// above the visible tip, the height an ascending read of the whole range
+    /// finds absent first.
+    fn require_retained_compact_blocks(
+        &self,
+        range: BlockHeightRange,
+    ) -> Result<(), PostgresStoreError> {
+        let visible_tip = self.chain_epoch.visible_tip_height;
+        let unretained = if range.start < self.history_bounds.first_available_height()
+            || range.start > visible_tip
+        {
+            Some(range.start)
+        } else if range.end > visible_tip {
+            visible_tip.next()
+        } else {
+            None
+        };
+        unretained.map_or(Ok(()), |height| {
+            Err(PostgresStoreError::ArtifactUnavailable {
+                family: ArtifactFamily::CompactBlock,
+                height,
+            })
+        })
     }
 
     /// Reads one pre-encoded unary `EncodedBlock` at `height`.
@@ -909,14 +940,7 @@ impl PostgresCanonicalSnapshot {
             return Ok(None);
         }
         let range = request.range;
-        if range.start < self.history_bounds.first_available_height()
-            || range.end > self.chain_epoch.visible_tip_height
-        {
-            return Err(PostgresStoreError::ArtifactUnavailable {
-                family: ArtifactFamily::CompactBlock,
-                height: range.start,
-            });
-        }
+        self.require_retained_compact_blocks(range)?;
         let (_, (settled_read_end, descriptors, live_rows), _) = self
             .load_compact_read_plan(CompactReadTarget::Range(range))
             .await?;
@@ -1477,6 +1501,18 @@ impl PostgresCanonicalSnapshot {
         let pin = self.snapshot_pin();
         let tip_i64 = i64::from(pin.tip.height.value());
         let protocol = range.protocol;
+        // A root the tip has completed must be returned. Its row is absent
+        // when the block that completed it lies below the retained history.
+        let completed_through = self
+            .chain_epoch
+            .tip_metadata
+            .completed_subtree_count(protocol)
+            .min(
+                range
+                    .start_index
+                    .value()
+                    .saturating_add(range.max_entries.get()),
+            );
 
         self.shared
             .pool
@@ -1505,43 +1541,12 @@ impl PostgresCanonicalSnapshot {
                     },
                 )?;
 
-                let mut out = Vec::with_capacity(rows.len());
-                let mut expected_idx = range.start_index.value();
-                for row in rows {
-                    let raw_idx: i32 = row.get(0);
-                    let idx_u32 = u32::try_from(raw_idx).map_err(|_| {
-                        PostgresStoreError::corrupt(ArtifactFamily::SubtreeRoot, "negative subtree_index")
-                    })?;
-                    if idx_u32 != expected_idx {
-                        return Err(PostgresStoreError::SubtreeRootUnavailable {
-                            protocol,
-                            subtree_index: expected_idx,
-                        });
-                    }
-                    expected_idx = expected_idx.saturating_add(1);
-                    let root_raw: &[u8] = row.get(1);
-                    let completing_h = BlockHeight::new(i64_to_u32(
-                        row.get(2),
-                        ArtifactFamily::SubtreeRoot,
-                        "completing_height",
-                    )?);
-                    let completing_hash_raw: &[u8] = row.get(3);
-                    out.push(SubtreeRootArtifact {
-                        protocol,
-                        subtree_index: SubtreeRootIndex::new(idx_u32),
-                        root_hash: SubtreeRootHash::from_bytes(slice_to_array32(
-                            root_raw,
-                            ArtifactFamily::SubtreeRoot,
-                            "root_hash",
-                        )?),
-                        completing_block_height: completing_h,
-                        completing_block_hash: BlockHash::from_bytes(slice_to_array32(
-                            completing_hash_raw,
-                            ArtifactFamily::SubtreeRoot,
-                            "completing_block_hash",
-                        )?),
-                    });
-                }
+                let out = decode_contiguous_subtree_roots(
+                    &rows,
+                    protocol,
+                    range.start_index.value(),
+                    completed_through,
+                )?;
                 Ok((txn, out))
             }))
             .await
@@ -2642,6 +2647,63 @@ enum CatalogRead {
     Refresh(Arc<SettledSegmentCatalog>, Arc<StoreAdmission>),
 }
 
+/// Decodes subtree root rows ordered from `start_index`, requiring each index
+/// in turn and every index below `completed_through`.
+///
+/// A missing index is a root whose completing block lies below the retained
+/// history, so it fails with [`PostgresStoreError::SubtreeRootUnavailable`].
+fn decode_contiguous_subtree_roots(
+    rows: &[Row],
+    protocol: ShieldedProtocol,
+    start_index: u32,
+    completed_through: u32,
+) -> Result<Vec<SubtreeRootArtifact>, PostgresStoreError> {
+    let mut out = Vec::with_capacity(rows.len());
+    let mut expected_idx = start_index;
+    for row in rows {
+        let raw_idx: i32 = row.get(0);
+        let idx_u32 = u32::try_from(raw_idx).map_err(|_| {
+            PostgresStoreError::corrupt(ArtifactFamily::SubtreeRoot, "negative subtree_index")
+        })?;
+        if idx_u32 != expected_idx {
+            return Err(PostgresStoreError::SubtreeRootUnavailable {
+                protocol,
+                subtree_index: expected_idx,
+            });
+        }
+        expected_idx = expected_idx.saturating_add(1);
+        let root_raw: &[u8] = row.get(1);
+        let completing_h = BlockHeight::new(i64_to_u32(
+            row.get(2),
+            ArtifactFamily::SubtreeRoot,
+            "completing_height",
+        )?);
+        let completing_hash_raw: &[u8] = row.get(3);
+        out.push(SubtreeRootArtifact {
+            protocol,
+            subtree_index: SubtreeRootIndex::new(idx_u32),
+            root_hash: SubtreeRootHash::from_bytes(slice_to_array32(
+                root_raw,
+                ArtifactFamily::SubtreeRoot,
+                "root_hash",
+            )?),
+            completing_block_height: completing_h,
+            completing_block_hash: BlockHash::from_bytes(slice_to_array32(
+                completing_hash_raw,
+                ArtifactFamily::SubtreeRoot,
+                "completing_block_hash",
+            )?),
+        });
+    }
+    if expected_idx < completed_through {
+        return Err(PostgresStoreError::SubtreeRootUnavailable {
+            protocol,
+            subtree_index: expected_idx,
+        });
+    }
+    Ok(out)
+}
+
 fn admission_metadata_sql(schema: &str) -> String {
     format!(
         "SELECT schema_version, network, raw_blob_retention, reorg_window_blocks, \
@@ -3700,55 +3762,174 @@ async fn load_headers_map_for_heights(
     Ok(hdrs)
 }
 
+/// Heights one settled read of a byte-bounded page decodes at most, so the
+/// page stops reading segments once it fills.
+const BOUNDED_SETTLED_READ_HEIGHTS: u32 = 1_000;
+
 async fn assemble_compact_blocks_up_to(
     shared: &Arc<PostgresCanonicalShared>,
     input: CompactBlockAssemblyInput,
 ) -> Result<Vec<CompactBlock>, PostgresStoreError> {
-    let mut blocks = Vec::new();
-    let settled_end = input.range.end.min(input.settled_read_end);
-    if input.range.start <= settled_end {
-        for desc in &input.descriptors {
-            let s = input.range.start.max(desc.start_height);
-            let e = settled_end.min(desc.end_height);
-            if s <= e {
-                let sec = BlockHeightRange::inclusive(s, e);
-                let decoded = read_settled_compact_blocks_section(
-                    SegmentReadTarget {
-                        cache: &shared.index_cache,
-                        blob_store: shared.blob_store.as_ref(),
-                        network: shared.network,
-                        desc,
-                    },
-                    sec,
-                )
-                .await?;
-                blocks.extend(decoded);
-            }
+    let CompactBlockAssemblyInput {
+        range,
+        order,
+        max_bytes,
+        settled_read_end,
+        descriptors,
+        mut live_rows,
+    } = input;
+    let descending = order == HeightOrder::Descending;
+    // The live tail lies above every settled height, so a descending page
+    // reads it first.
+    live_rows.sort_unstable_by_key(|(height, ..)| *height);
+    let (live_first, live_last) = if descending {
+        live_rows.reverse();
+        (live_rows, Vec::new())
+    } else {
+        (Vec::new(), live_rows)
+    };
+    let mut page = BoundedCompactPage::new(max_bytes);
+    if !page.admit_live(live_first.into_iter())? {
+        return Ok(page.into_ascending(order));
+    }
+    let piece_heights = if max_bytes == usize::MAX {
+        u32::MAX
+    } else {
+        BOUNDED_SETTLED_READ_HEIGHTS
+    };
+    let settled_end = range.end.min(settled_read_end);
+    for (desc, piece) in
+        settled_read_pieces(&descriptors, range.start, settled_end, order, piece_heights)
+    {
+        let mut blocks = read_settled_compact_blocks_section(
+            SegmentReadTarget {
+                cache: &shared.index_cache,
+                blob_store: shared.blob_store.as_ref(),
+                network: shared.network,
+                desc,
+            },
+            piece,
+        )
+        .await?;
+        if descending {
+            blocks.reverse();
+        }
+        if !page.admit_all(blocks) {
+            return Ok(page.into_ascending(order));
         }
     }
-    for (_, cb_bytes, _, _) in input.live_rows {
-        let cb = decode_compact_block_artifact(&cb_bytes).map_err(|err| {
-            PostgresStoreError::corrupt(ArtifactFamily::CompactBlock, err.to_string())
-        })?;
-        blocks.push(cb);
-    }
-    if input.order == HeightOrder::Descending {
-        blocks.reverse();
-    }
-    if input.max_bytes < usize::MAX {
-        let mut used = 0_usize;
-        let mut kept = Vec::with_capacity(blocks.len());
-        for cb in blocks {
-            let approx = zinder_store::encode_compact_block_artifact(&cb).len();
-            if !kept.is_empty() && used.saturating_add(approx) > input.max_bytes {
+    page.admit_live(live_last.into_iter())?;
+    Ok(page.into_ascending(order))
+}
+
+/// Splits the settled part of a range into reads of at most
+/// `piece_heights` heights, in the order a page walks them.
+fn settled_read_pieces(
+    descriptors: &[SettledSegmentDescriptor],
+    start: BlockHeight,
+    settled_end: BlockHeight,
+    order: HeightOrder,
+    piece_heights: u32,
+) -> Vec<(&SettledSegmentDescriptor, BlockHeightRange)> {
+    let span = piece_heights.saturating_sub(1);
+    let mut pieces = Vec::new();
+    for desc in descriptors {
+        let section_start = start.max(desc.start_height).value();
+        let section_end = settled_end.min(desc.end_height).value();
+        let mut piece_start = section_start;
+        while piece_start <= section_end {
+            let piece_end = piece_start.saturating_add(span).min(section_end);
+            pieces.push((
+                desc,
+                BlockHeightRange::inclusive(
+                    BlockHeight::new(piece_start),
+                    BlockHeight::new(piece_end),
+                ),
+            ));
+            let Some(next) = piece_end.checked_add(1) else {
                 break;
-            }
-            used = used.saturating_add(approx);
-            kept.push(cb);
+            };
+            piece_start = next;
         }
-        return Ok(kept);
     }
-    Ok(blocks)
+    if order == HeightOrder::Descending {
+        pieces.reverse();
+    }
+    pieces
+}
+
+/// The blocks a byte-bounded page keeps, from the end its order names.
+///
+/// The first block is kept whatever its size; each later block is kept while
+/// the page stays within `max_bytes`.
+struct BoundedCompactPage {
+    max_bytes: usize,
+    used: usize,
+    full: bool,
+    kept: Vec<CompactBlock>,
+}
+
+impl BoundedCompactPage {
+    const fn new(max_bytes: usize) -> Self {
+        Self {
+            max_bytes,
+            used: 0,
+            full: false,
+            kept: Vec::new(),
+        }
+    }
+
+    /// Keeps `blocks` in order until the page fills, returning whether it
+    /// can take more.
+    fn admit_all(&mut self, blocks: Vec<CompactBlock>) -> bool {
+        for block in blocks {
+            if !self.admit(block) {
+                return false;
+            }
+        }
+        !self.full
+    }
+
+    /// Decodes and keeps live-tail rows in order until the page fills,
+    /// returning whether it can take more.
+    fn admit_live(
+        &mut self,
+        rows: impl Iterator<Item = LiveTailCompactRow>,
+    ) -> Result<bool, PostgresStoreError> {
+        for (_, cb_bytes, _, _) in rows {
+            let block = decode_compact_block_artifact(&cb_bytes).map_err(|err| {
+                PostgresStoreError::corrupt(ArtifactFamily::CompactBlock, err.to_string())
+            })?;
+            if !self.admit(block) {
+                return Ok(false);
+            }
+        }
+        Ok(!self.full)
+    }
+
+    fn admit(&mut self, block: CompactBlock) -> bool {
+        if self.full {
+            return false;
+        }
+        if self.max_bytes != usize::MAX {
+            let encoded_len = zinder_store::encode_compact_block_artifact(&block).len();
+            if !self.kept.is_empty() && self.used.saturating_add(encoded_len) > self.max_bytes {
+                self.full = true;
+                return false;
+            }
+            self.used = self.used.saturating_add(encoded_len);
+        }
+        self.kept.push(block);
+        true
+    }
+
+    /// Returns the kept blocks in ascending height order.
+    fn into_ascending(mut self, order: HeightOrder) -> Vec<CompactBlock> {
+        if order == HeightOrder::Descending {
+            self.kept.reverse();
+        }
+        self.kept
+    }
 }
 
 async fn wait_for_range_cancellation(cancel: Option<&AtomicBool>) {

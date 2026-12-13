@@ -26,6 +26,7 @@ use tokio::sync::mpsc;
 use tokio_stream::Stream;
 use tracing::Instrument as _;
 use zinder_core::{BlockHeight, ChainEpoch, TransparentLockHash, TransparentUnspentOutput};
+use zinder_proto::capabilities;
 use zinder_wallet_projection::{WalletAddressUnspentOutputKey, WalletUnspentOutput};
 
 use crate::{
@@ -417,7 +418,7 @@ async fn read_page(
     QueryError,
 > {
     let page = pair
-        .wallet()
+        .wallet_for(capabilities::WALLET_ADDRESS_TRANSPARENT_UNSPENT_OUTPUTS_V2)?
         .address_unspent_outputs_page_from_height(lock_hash, start_height, after, page_size)
         .await
         .map_err(QueryError::wallet_read)?;

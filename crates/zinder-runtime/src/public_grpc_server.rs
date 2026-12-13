@@ -106,6 +106,9 @@ use tower::{
 };
 use zinder_proto::compat::lightwalletd::compact_tx_streamer_server;
 
+const REFLECTION_V1_SERVICE_NAME: &str =
+    tonic_reflection::pb::v1::server_reflection_server::SERVICE_NAME;
+
 pub(crate) use self::call_termination::OpenGrpcCalls;
 pub use self::call_termination::{
     GrpcCallTermination, GrpcCallTerminationFuture, GrpcCallTerminationLayer,
@@ -345,13 +348,31 @@ where
     if !reflection {
         return Ok(router);
     }
+    // A descriptor set can describe services this listener does not serve,
+    // so reflection lists only the served names, health, and reflection.
+    let serves_v1alpha = S::NAME == compact_tx_streamer_server::SERVICE_NAME;
+    let reflection_names: &[&str] = if serves_v1alpha {
+        &[
+            REFLECTION_V1_SERVICE_NAME,
+            tonic_reflection::pb::v1alpha::server_reflection_server::SERVICE_NAME,
+        ]
+    } else {
+        &[REFLECTION_V1_SERVICE_NAME]
+    };
     let descriptors = || {
-        ReflectionBuilder::configure()
-            .register_encoded_file_descriptor_set(descriptor_set)
-            .register_encoded_file_descriptor_set(tonic_health::pb::FILE_DESCRIPTOR_SET)
+        served_services
+            .iter()
+            .chain([&tonic_health::pb::health_server::SERVICE_NAME])
+            .chain(reflection_names)
+            .fold(
+                ReflectionBuilder::configure()
+                    .register_encoded_file_descriptor_set(descriptor_set)
+                    .register_encoded_file_descriptor_set(tonic_health::pb::FILE_DESCRIPTOR_SET),
+                |builder, name| builder.with_service_name(*name),
+            )
     };
     let mut v1 = descriptors();
-    if S::NAME == compact_tx_streamer_server::SERVICE_NAME {
+    if serves_v1alpha {
         let alpha = descriptors()
             .register_encoded_file_descriptor_set(tonic_reflection::pb::v1::FILE_DESCRIPTOR_SET)
             .build_v1alpha()?

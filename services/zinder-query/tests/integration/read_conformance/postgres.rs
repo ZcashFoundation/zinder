@@ -1,5 +1,5 @@
-//! The chain event, coverage, and spent-output conformance cases run
-//! against the `PostgreSQL` reader.
+//! The canonical, chain event, coverage, `ChainIndex`, and spent-output
+//! conformance cases run against the `PostgreSQL` reader.
 //!
 //! Each harness keeps its store in its own schema of the database that
 //! `ZINDER_TEST_POSTGRES_DATABASE_URL` names, and drops the schema when it is
@@ -33,8 +33,9 @@ use zinder_testkit::{
 use zinder_store::{SpentOutputResolver, next_spent_output_run_range};
 
 use super::{
-    ReaderHarness, chain_event_conformance, coverage_conformance, sealed_segment_conformance,
-    spent_output_conformance, spent_outputs::SpentOutputHarness,
+    ReaderHarness, canonical_reader_conformance, chain_event_conformance, chain_index_conformance,
+    coverage_conformance, sealed_segment_conformance, spent_output_conformance,
+    spent_outputs::SpentOutputHarness,
 };
 
 const DATABASE_URL_VARIABLE: &str = "ZINDER_TEST_POSTGRES_DATABASE_URL";
@@ -330,6 +331,20 @@ mod coverage_cases {
 
 mod spent_output_cases {
     super::spent_output_conformance!(
+        #[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+        super::PostgresReaderHarness
+    );
+}
+
+mod canonical_cases {
+    super::canonical_reader_conformance!(
+        #[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+        super::PostgresReaderHarness
+    );
+}
+
+mod chain_index_cases {
+    super::chain_index_conformance!(
         #[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
         super::PostgresReaderHarness
     );

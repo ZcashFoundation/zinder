@@ -3609,6 +3609,96 @@ async fn assert_buffered_settled_state(
     Ok(())
 }
 
+/// A byte-bounded compact page reads only the segments holding the blocks
+/// it keeps, from the end its order names.
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn a_bounded_compact_page_reads_only_the_segments_it_keeps() -> Result<()> {
+    let env = PostgresTestEnv::setup("bounded_compact_page").await?;
+    let (network, keys) = build_prefetch_baseline(&env).await?;
+    let store = Arc::new(SegmentReadRefusal {
+        inner: Arc::clone(&env.blob_store),
+        keys,
+        refused: AtomicUsize::new(0),
+    });
+    let config = PostgresReaderConfig {
+        blob_store: Arc::clone(&store) as Arc<dyn SegmentBlobStore>,
+        ..env.reader_config(network, false)
+    };
+    let (_reader, snap, _) = PostgresCanonicalReader::open(config).await?;
+    let range = BlockHeightRange::inclusive(BlockHeight::new(1), BlockHeight::new(6));
+    // Segments hold heights 1-2, 3-4, 5-6, and 7-8. Each one-block page
+    // refuses the segments it must not read.
+    for (order, refused_segments, kept_height) in [
+        (HeightOrder::Ascending, 0b0110, 1),
+        (HeightOrder::Descending, 0b0011, 6),
+    ] {
+        store.refused.store(refused_segments, Ordering::SeqCst);
+        let page = snap.compact_blocks_in_range_up_to(range, order, 1).await?;
+        assert_eq!(
+            page.iter()
+                .map(|block| block.height().value())
+                .collect::<Vec<_>>(),
+            [kept_height],
+            "{order:?}"
+        );
+    }
+    store.refused.store(0, Ordering::SeqCst);
+    let whole = snap
+        .compact_blocks_in_range_up_to(range, HeightOrder::Descending, usize::MAX)
+        .await?;
+    assert!(whole.iter().map(|block| block.height().value()).eq(1..=6));
+    Ok(())
+}
+
+/// Delegates to a real blob store but refuses reads of the segments whose
+/// bit is set in `refused`, numbered in `keys` order.
+#[derive(Debug)]
+struct SegmentReadRefusal {
+    inner: Arc<dyn SegmentBlobStore>,
+    keys: Vec<SegmentBlobKey>,
+    refused: AtomicUsize,
+}
+
+#[async_trait::async_trait]
+impl SegmentBlobStore for SegmentReadRefusal {
+    async fn put(&self, key: SegmentBlobKey, content: Bytes) -> Result<(), SegmentBlobError> {
+        self.inner.put(key, content).await
+    }
+
+    async fn head(&self, key: SegmentBlobKey) -> Result<Option<u64>, SegmentBlobError> {
+        self.inner.head(key).await
+    }
+
+    async fn read_range(
+        &self,
+        key: SegmentBlobKey,
+        expected_len: u64,
+        offset: u64,
+        len: usize,
+    ) -> Result<Bytes, SegmentBlobError> {
+        let refused = self.refused.load(Ordering::SeqCst);
+        if let Some(position) = self.keys.iter().position(|candidate| *candidate == key)
+            && refused & (1 << position) != 0
+        {
+            return Err(SegmentBlobError::Transport {
+                operation: "GET",
+                reason: format!("segment {position} must not be read"),
+                retryable: false,
+            });
+        }
+        self.inner.read_range(key, expected_len, offset, len).await
+    }
+
+    async fn verify(&self, key: SegmentBlobKey, expected_len: u64) -> Result<(), SegmentBlobError> {
+        self.inner.verify(key, expected_len).await
+    }
+
+    async fn usage(&self) -> Result<Option<SegmentBlobStoreUsage>, SegmentBlobError> {
+        self.inner.usage().await
+    }
+}
+
 #[derive(Debug)]
 struct SegmentRangeProbe {
     inner: Arc<dyn SegmentBlobStore>,

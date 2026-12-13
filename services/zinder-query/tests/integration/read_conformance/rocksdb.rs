@@ -21,8 +21,9 @@ use zinder_testkit::{
 
 use super::{
     ReaderHarness, WalletReaderHarness, canonical_reader_conformance, chain_event_conformance,
-    coverage_conformance, sealed_segment_conformance, spent_output_conformance,
-    spent_outputs::SpentOutputHarness, stateless_serving_conformance, wallet_reader_conformance,
+    chain_index_conformance, coverage_conformance, sealed_segment_conformance,
+    spent_output_conformance, spent_outputs::SpentOutputHarness, stateless_serving_conformance,
+    wallet_reader_conformance,
 };
 
 /// A production canonical primary, with readers opened as `RocksDB`
@@ -238,6 +239,10 @@ mod chain_event_cases {
 
 mod spent_output_cases {
     super::spent_output_conformance!(super::RocksDbReaderHarness);
+}
+
+mod chain_index_cases {
+    super::chain_index_conformance!(super::RocksDbReaderHarness);
 }
 
 mod wallet_cases {

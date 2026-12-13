@@ -164,6 +164,10 @@ impl CanonicalReader for ObservedCanonicalReader {
         self.inner.raw_blob_retention()
     }
 
+    fn reorg_window_blocks(&self) -> Option<u32> {
+        self.inner.reorg_window_blocks()
+    }
+
     fn event_fence(&self) -> CanonicalEventFence {
         self.inner.event_fence()
     }

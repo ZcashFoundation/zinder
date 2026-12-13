@@ -20,7 +20,8 @@ use zinder_core::{
     TransparentLockHash, TransparentOutPoint, TransparentOutpointSpendStatus, TxStatus,
 };
 use zinder_proto::capabilities::{
-    CHAIN_BROADCAST_TRANSACTION_V1, CHAIN_READ_FULL_BLOCK_AT_V1, CHAIN_READ_FULL_BLOCK_RANGE_V1,
+    self, CHAIN_BROADCAST_TRANSACTION_V1, CHAIN_READ_FULL_BLOCK_AT_V1,
+    CHAIN_READ_FULL_BLOCK_RANGE_V1,
 };
 use zinder_source::TransactionBroadcaster;
 use zinder_store::{
@@ -555,6 +556,31 @@ impl WalletServingQuery<()> {
             broadcast_bytes: BroadcastByteBudget::process(),
             node_verifications: None,
             cold_transactions: None,
+        }
+    }
+}
+
+impl WalletServingQuery<()> {
+    /// Builds a storage-only `ChainIndex` query over a slot of
+    /// [canonical-only](WalletServingReadPair::canonical_only) pairs, for a
+    /// deployment that runs no wallet projection and no ingest control.
+    ///
+    /// It advertises no `WalletIndex` capability, and no transaction lookup
+    /// or mempool read, which need ingest control. Like
+    /// [`WalletServingQuery::from_serving_pair_slot`], it advertises no
+    /// transaction broadcast until
+    /// [`WalletServingQuery::with_node_broadcast`] installs a node endpoint.
+    #[must_use]
+    pub fn chain_index_only(serving_pair_slot: WalletServingPairSlot) -> Self {
+        let raw_blob_retention = serving_pair_slot
+            .capture_ephemeral()
+            .canonical()
+            .raw_blob_retention();
+        Self {
+            native_endpoint_capabilities: NativeWalletEndpointCapabilities::for_chain_index(
+                raw_blob_retention,
+            ),
+            ..Self::from_serving_pair_slot(serving_pair_slot)
         }
     }
 }
@@ -1293,6 +1319,11 @@ where
         &self.native_endpoint_capabilities
     }
 
+    fn served_reorg_window_blocks(&self) -> Option<u32> {
+        self.serving_pair_slot
+            .with_ephemeral(|pair| pair.canonical().reorg_window_blocks())
+    }
+
     fn upstream_node_identity(&self) -> Option<zinder_source::NodeBuildIdentity> {
         self.track_broadcast_height();
         self.node_verifications
@@ -1834,7 +1865,7 @@ where
                     NonZeroU16::new(u16::try_from(request.max_entries.get()).unwrap_or(u16::MAX))
                         .unwrap_or(NonZeroU16::MAX);
                 let page = pair
-                    .wallet()
+                    .wallet_for(capabilities::WALLET_ADDRESS_TRANSPARENT_HISTORY_V2)?
                     .address_transaction_history_range_page(
                         request.lock_hash,
                         BlockHeightRange::inclusive(request.start_height, request.end_height),
@@ -1896,7 +1927,7 @@ where
                     SpendStatusReadEnd::AllOutpoints
                 };
                 let statuses = pair
-                    .wallet()
+                    .wallet_for(capabilities::WALLET_READ_TRANSPARENT_OUTPOINT_SPEND_STATUS_V2)?
                     .outpoint_spend_statuses(outpoints, end)
                     .await
                     .map_err(QueryError::wallet_read)?
@@ -1938,7 +1969,7 @@ where
             serving_read::read_at(self.pin(at_epoch_id), move |pair| async move {
                 let chain_epoch = Self::chain_epoch(&pair, at_epoch_id)?;
                 let confirmed_zat = pair
-                    .wallet()
+                    .wallet_for(capabilities::WALLET_ADDRESS_TRANSPARENT_BALANCES_V2)?
                     .total_address_balance(addresses)
                     .await
                     .map_err(QueryError::wallet_read)?;

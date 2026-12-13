@@ -3,6 +3,7 @@
 pub mod config;
 mod grpc_healthcheck;
 mod listener;
+mod postgres;
 
 use std::{ffi::OsString, net::SocketAddr, path::PathBuf, process::ExitCode};
 
@@ -27,7 +28,7 @@ use crate::{
 };
 
 pub use config::{
-    QueryConfig, QueryConfigError, QueryConfigOverrides, load_query_config,
+    QueryConfig, QueryConfigError, QueryConfigOverrides, QueryPostgresStorage, load_query_config,
     load_query_config_with_env, query_config_toml, resolve_query_config_from_raw,
 };
 
@@ -228,6 +229,15 @@ async fn serve_query(
     readiness: Readiness,
     listener: Option<TcpListener>,
 ) -> Result<(), QueryConfigError> {
+    if query_config.postgres.is_some() {
+        return Box::pin(postgres::serve_postgres_chain_index(
+            query_config,
+            runtime,
+            readiness,
+            listener,
+        ))
+        .await;
+    }
     let startup_cancel = runtime.shutdown_requested();
     let serving_readiness = WalletServingReadiness::new(readiness.clone());
     let admit_ingest_control_phase = StartupPhase::AdmitIngestControl.start();
@@ -302,13 +312,7 @@ async fn serve_query(
             .with_tree_state_replay_waiters_per_slot(
                 query_config.tree_state_replay_waiters_per_slot,
             );
-    let endpoint_metadata = WalletEndpointMetadata {
-        network: encode_zinder_native_chain_name(query_config.network).to_owned(),
-        service_version: env!("CARGO_PKG_VERSION").to_owned(),
-        schema_version: u32::from(zinder_store::CURRENT_ARTIFACT_SCHEMA_VERSION.value()),
-        reorg_window_blocks: query_config.canonical_reorg_policy.reorg_window_blocks(),
-        ..WalletEndpointMetadata::default()
-    };
+    let endpoint_metadata = endpoint_metadata(&query_config);
     // `/healthz` keeps the capabilities it starts with, so a store without
     // transaction bodies takes its first archive sample of the byte node
     // before the snapshot. `ServerInfo` follows later samples.
@@ -330,14 +334,7 @@ async fn serve_query(
     let cancel = runtime.stopping();
     let node_readiness_handle = query.spawn_node_readiness_probe(
         serving_readiness.clone(),
-        query_config
-            .node
-            .as_ref()
-            .and_then(|node| node.health.as_ref())
-            .map_or_else(
-                || std::time::Duration::from_millis(DEFAULT_NODE_HEALTH_POLL_INTERVAL_MS),
-                |health| health.poll_interval,
-            ),
+        node_poll_interval(&query_config),
         cancel.clone(),
     );
     let grpc_adapter = NativeIndexGrpcAdapter::new(query, endpoint_metadata)
@@ -395,6 +392,27 @@ async fn serve_query(
         )
         .await?;
     Ok(())
+}
+
+fn endpoint_metadata(query_config: &QueryConfig) -> WalletEndpointMetadata {
+    WalletEndpointMetadata {
+        network: encode_zinder_native_chain_name(query_config.network).to_owned(),
+        service_version: env!("CARGO_PKG_VERSION").to_owned(),
+        schema_version: u32::from(zinder_store::CURRENT_ARTIFACT_SCHEMA_VERSION.value()),
+        reorg_window_blocks: query_config.canonical_reorg_policy.reorg_window_blocks(),
+        ..WalletEndpointMetadata::default()
+    }
+}
+
+fn node_poll_interval(query_config: &QueryConfig) -> std::time::Duration {
+    query_config
+        .node
+        .as_ref()
+        .and_then(|node| node.health.as_ref())
+        .map_or_else(
+            || std::time::Duration::from_millis(DEFAULT_NODE_HEALTH_POLL_INTERVAL_MS),
+            |health| health.poll_interval,
+        )
 }
 
 /// Takes the byte provider's first archive sample, or returns `false` as soon

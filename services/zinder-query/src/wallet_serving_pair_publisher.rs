@@ -8299,8 +8299,10 @@ mod tests {
                 held_fence.chain_epoch_id()
             );
             assert_eq!(
-                WalletCanonicalSourceIdentity::from_ready_evidence(held.wallet().ready_evidence()),
-                held.wallet_source()
+                held.wallet().map(|wallet| {
+                    WalletCanonicalSourceIdentity::from_ready_evidence(wallet.ready_evidence())
+                }),
+                Some(held.wallet_source())
             );
         }
         assert_eq!(

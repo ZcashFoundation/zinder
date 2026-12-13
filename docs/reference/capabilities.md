@@ -201,8 +201,8 @@ explorer.migration.denominations_v1
 `zinder-query` advertises the `chain.*` strings of `ChainIndex` and the
 `wallet.*` strings of `WalletIndex` in one list, from
 `ChainIndex.ServerInfo`. It derives that capability set once, after it admits its
-storage and its ingest control connection, and keeps it for the life of the
-process, with one exception: on a store without transaction bodies,
+storage and, on RocksDB storage, its ingest control connection, and keeps it
+for the life of the process, with one exception: on a store without transaction bodies,
 `chain.read.transaction_bytes_v2` follows its node's current standing and
 can appear or go away while the query runs. The admitted storage and
 dependencies determine the set.
@@ -210,7 +210,10 @@ dependencies determine the set.
 primary may retain additional blobs, and capabilities reflect the primary's
 persisted retention.
 
-"Always" below means every `zinder-query` that starts advertises it.
+"Always" below means every `zinder-query` that starts advertises it, and
+"With `WalletIndex`" means every `zinder-query` over RocksDB storage. A query
+over PostgreSQL storage serves `ChainIndex` only, so it advertises no
+`wallet.*` string.
 A `CompactBlocksInRange` request that asks for a descending range or a
 pool filter fails with `ENDPOINT_CAPABILITY_UNAVAILABLE` on a server that
 does not advertise `chain.read.compact_block_range_v3`.
@@ -229,8 +232,8 @@ does not advertise `chain.read.compact_block_range_v3`.
 | `chain.read.data_coverage_v1` | `coverage` on each `ChainView` whose epoch the answering reader can vouch for, and the `data_coverage` policy on `ServerInfo` ([Data coverage](../architecture/wallet-data-plane.md#data-coverage)) | Always |
 | `chain.read.compact_nullifier_range_v1` | `CompactNullifiersInRange` | Always |
 | `chain.read.standard_fee_v1` | `StandardFee` | With a configured upstream node; reads require verification |
-| `wallet.address.transparent_balances_v2` | `TransparentAddressBalances` | Always |
-| `wallet.address.transparent_batch_unspent_outputs_v2` | `TransparentAddressesUnspentOutputs` | Always |
+| `wallet.address.transparent_balances_v2` | `TransparentAddressBalances` | With `WalletIndex` |
+| `wallet.address.transparent_batch_unspent_outputs_v2` | `TransparentAddressesUnspentOutputs` | With `WalletIndex` |
 | `chain.read.compact_block_ironwood_v2` | Ironwood fields on compact blocks | Always |
 | `chain.read.full_block_at_v1` | `FullBlock` | The admitted canonical store retains all raw blobs |
 | `chain.read.full_block_range_v1` | `FullBlocksInRange` | The admitted canonical store retains all raw blobs |
@@ -249,15 +252,17 @@ does not advertise `chain.read.compact_block_range_v3`.
 | `chain.snapshot.mempool_v4` | `MempoolSnapshot` | Ingest control serves mempool snapshots |
 | `chain.events.mempool_v3` | `MempoolEvents` | Ingest control serves mempool events |
 | `chain.read.chain_value_pools_at_tip_v1` | `ChainValuePoolsAtTip` | Ingest control serves chain value pools, which it does when its node lists `getblockchaininfo` ([Node source boundary](../architecture/node-source-boundary.md#capabilities)) |
-| `wallet.address.transparent_unspent_outputs_v2` | `TransparentAddressUnspentOutputs` | Always |
-| `wallet.address.transparent_unspent_output_tx_index_v1` | `tx_index_in_block` on `TransparentAddressUnspentOutputs` and `TransparentAddressesUnspentOutputs` outputs | Always |
-| `wallet.address.transparent_history_v2` | `TransparentAddressTxIdsInRange` | Always |
-| `wallet.read.transparent_outpoint_spend_status_v2` | `TransparentOutpointSpendStatus` | Always |
-| `wallet.events.transparent_address_chain_v1` | `TransparentAddressChainEvents` | Always |
+| `wallet.address.transparent_unspent_outputs_v2` | `TransparentAddressUnspentOutputs` | With `WalletIndex` |
+| `wallet.address.transparent_unspent_output_tx_index_v1` | `tx_index_in_block` on `TransparentAddressUnspentOutputs` and `TransparentAddressesUnspentOutputs` outputs | With `WalletIndex` |
+| `wallet.address.transparent_history_v2` | `TransparentAddressTxIdsInRange` | With `WalletIndex` |
+| `wallet.read.transparent_outpoint_spend_status_v2` | `TransparentOutpointSpendStatus` | With `WalletIndex` |
+| `wallet.events.transparent_address_chain_v1` | `TransparentAddressChainEvents` | With `WalletIndex` |
 
 `zinder-ingest` serves every mempool lookup, so the three mempool
-conditions hold in a normal deployment. The query reads which methods ingest
-control serves once, when it admits ingest control at startup.
+conditions hold in a RocksDB deployment. The query reads which methods ingest
+control serves once, when it admits ingest control at startup. A query over
+PostgreSQL storage admits no ingest control, so it advertises none of the
+ingest-control conditions.
 
 The four `wallet.address.*_v2` capabilities accept a post-quantum address
 as well as a script address, and their unspent outputs carry a post-quantum
@@ -360,15 +365,24 @@ explorer method returns.
 
 ## Capabilities by preset
 
-The deployment preset decides which runtimes start, so it decides which
-capability strings a server can advertise.
+The deployment preset and storage engine decide which runtimes start, so they
+decide which capability strings a server can advertise.
 See [Features](../features.md#deployment-profiles) for what each preset stores.
 
 | Preset | Advertised strings |
 | --- | --- |
-| `light-wallet` | None. It runs no `zinder-query` and no `zinder-explorer`, and `CompactTxStreamer` has no capability strings. |
+| `light-wallet` on `rocksdb` | None. It runs no `zinder-query` and no `zinder-explorer`, and `CompactTxStreamer` has no capability strings. |
+| `light-wallet` on `postgres` | The `chain.*` strings the canonical store answers alone, and no `wallet.*` string. Its `zinder-query` serves `ChainIndex` without `WalletIndex`. |
 | `wallet` | The `chain.*` and `wallet.*` strings in [Native index capabilities](#native-index-capabilities), under the conditions in that table. |
 | `explorer` | The `chain.*` and `wallet.*` strings, plus the explorer strings whose conditions in [Explorer capabilities](#explorer-capabilities) hold. |
+
+A PostgreSQL deployment has no wallet projection and no ingest control, so
+its `ChainIndex` omits the strings that need them:
+`chain.read.transaction_by_id_v3`, `chain.read.transaction_status_v1`,
+`chain.read.transaction_bytes_v1`, `chain.read.transaction_bytes_v2`,
+`chain.snapshot.mempool_v4`, `chain.events.mempool_v3`, and
+`chain.read.chain_value_pools_at_tip_v1`. With a `[node]`, it advertises
+`chain.read.standard_fee_v1` and `chain.broadcast.transaction_v1`.
 
 On `wallet` and `explorer`, a default store retains no raw blobs, and these
 presets then require a `[node]`. As a result:

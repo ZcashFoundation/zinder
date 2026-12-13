@@ -19,8 +19,8 @@ mod storage;
 pub use deployment::{DeploymentProfile, DeploymentSection, resolve_manual_raw_blob_retention};
 pub use ingest_control::{
     IngestControlSection, ResolvedIngestControlReader, ResolvedIngestControlWriter,
-    resolve_ingest_control_reader, resolve_ingest_control_writer,
-    resolve_ingest_control_writer_with_data_dir,
+    resolve_engine_ingest_control_reader, resolve_ingest_control_reader,
+    resolve_ingest_control_writer, resolve_ingest_control_writer_with_data_dir,
 };
 pub use observability::ObservabilityConfig;
 pub use ops::{OpsSection, resolve_ops_listen_addr};
@@ -54,7 +54,7 @@ pub use storage::{
     derive_wallet_path, derive_wallet_secondary_path, resolve_canonical_reader_rocksdb_budget,
     resolve_canonical_secondary_storage, resolve_canonical_writer_rocksdb_budget,
     resolve_materialized_view_reader_rocksdb_budget,
-    resolve_materialized_view_writer_rocksdb_budget, resolve_secondary_storage,
-    resolve_wallet_projection_reader_rocksdb_budget,
+    resolve_materialized_view_writer_rocksdb_budget, resolve_postgres_reader_timing,
+    resolve_secondary_storage, resolve_wallet_projection_reader_rocksdb_budget,
     resolve_wallet_projection_writer_rocksdb_budget, validate_optional_data_dir,
 };

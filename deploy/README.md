@@ -8,7 +8,7 @@ Pass `--preset <preset>` (`light-wallet`, `wallet` default, or `explorer`) or se
 
 | Preset | Roles started | Ports |
 | --- | --- | --- |
-| `light-wallet` | `ingest`, `compat-lightwalletd` | `9067` (compat), `9105`/`9108` (ops) |
+| `light-wallet` | `ingest`, `compat-lightwalletd`, and `query` on PostgreSQL storage | `9067` (compat), `9102` (query, PostgreSQL), `9105`/`9108` (ops) |
 | `wallet` | `ingest`, `projector`, `query`, `compat-lightwalletd` | `9067` (compat), `9102` (query), `9105`/`9108` (ops) |
 | `explorer` | `wallet` roles + `materializer`, `explorer`, `compat-cipherscan` | `9067`, `9068` (explorer), `9070` (cipherscan), `9102`, `9105`/`9108` |
 

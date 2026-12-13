@@ -35,7 +35,8 @@ use zinder_store::{
 use zinder_testkit::{CanonicalBaseline, ChainFixture};
 
 use super::{
-    ReaderHarness, canonical_reader_conformance, chain_event_conformance, coverage_conformance,
+    ReaderHarness, canonical_reader_conformance, chain_event_conformance, chain_index_conformance,
+    coverage_conformance,
 };
 
 /// Bytes the engine counts for each stored compact block, plus one per
@@ -62,6 +63,7 @@ struct Snapshot {
     activations: NetworkUpgradeActivations,
     schedule: CanonicalActivationSchedule,
     raw_blob_retention: RawBlobRetention,
+    reorg_window_blocks: u32,
     history_bounds: CanonicalHistoryBounds,
     fence: CanonicalEventFence,
     chain_epoch: ChainEpoch,
@@ -150,6 +152,7 @@ impl ReaderHarness for InMemoryReaderHarness {
                 block_id(chain, tip)?,
             )?,
             raw_blob_retention: chain.raw_blob_retention(),
+            reorg_window_blocks: baseline.reorg_policy()?.reorg_window_blocks(),
             history_bounds,
             fence: fence_at(1, block_id(chain, tip)?, visible_block_count),
             chain_epoch: epoch_at(1, chain.network(), &blocks, block_id(chain, settled)?)?,
@@ -405,6 +408,10 @@ impl CanonicalReader for InMemoryCanonicalReader {
 
     fn raw_blob_retention(&self) -> RawBlobRetention {
         self.snapshot.raw_blob_retention
+    }
+
+    fn reorg_window_blocks(&self) -> Option<u32> {
+        Some(self.snapshot.reorg_window_blocks)
     }
 
     fn event_fence(&self) -> CanonicalEventFence {
@@ -1020,4 +1027,8 @@ mod chain_event_cases {
 
 mod coverage_cases {
     super::coverage_conformance!(super::InMemoryReaderHarness);
+}
+
+mod chain_index_cases {
+    super::chain_index_conformance!(super::InMemoryReaderHarness);
 }

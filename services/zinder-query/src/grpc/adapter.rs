@@ -955,6 +955,11 @@ where
         _request: Request<chain::ServerInfoRequest>,
     ) -> Result<Response<chain::ServerInfoResponse>, Status> {
         let mut server_info = self.server_info.clone();
+        // A writer can raise its reorg window above the configured minimum,
+        // so the served pair's admitted window is read per request.
+        if let Some(reorg_window_blocks) = self.query_api.served_reorg_window_blocks() {
+            server_info.reorg_window_blocks = reorg_window_blocks;
+        }
         // The node endpoint is verified after startup, so its capabilities
         // are read per request, and so is transaction-byte support that
         // follows the node's archive standing.

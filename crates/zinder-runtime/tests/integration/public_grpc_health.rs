@@ -192,8 +192,12 @@ async fn reflection_and_health_answer_while_the_wallet_service_is_refused() -> R
 
     let reflected = listener.probe.reflected_services().await?;
     assert!(
-        reflected.iter().any(|name| name == DESCRIBED_CHAIN_SERVICE),
-        "reflection did not describe {DESCRIBED_CHAIN_SERVICE}: {reflected:?}"
+        reflected.iter().any(|name| name == GATED_SERVICE),
+        "reflection did not list {GATED_SERVICE}: {reflected:?}"
+    );
+    assert!(
+        !reflected.iter().any(|name| name == DESCRIBED_CHAIN_SERVICE),
+        "reflection listed {DESCRIBED_CHAIN_SERVICE}, which the listener only describes: {reflected:?}"
     );
     assert!(
         reflected.iter().any(|name| name == HEALTH_SERVICE),

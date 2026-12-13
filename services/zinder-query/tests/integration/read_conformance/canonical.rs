@@ -67,7 +67,7 @@ pub(crate) async fn admitted_identity_matches_the_published_fence<H: ReaderHarne
 pub(crate) async fn single_block_reads_answer_retained_heights_and_absence<H: ReaderHarness>()
 -> eyre::Result<()> {
     let chain = chain(RawBlobRetention::All);
-    let reader = published::<H>(&CanonicalBaseline::new(&chain))?;
+    let (_harness, reader) = published::<H>(&CanonicalBaseline::new(&chain))?;
 
     for height in 1..=TIP {
         let block = fixture_block(&chain, height)?;
@@ -129,7 +129,7 @@ pub(crate) async fn single_block_reads_answer_retained_heights_and_absence<H: Re
 
 pub(crate) async fn compact_block_ranges_answer_their_ends<H: ReaderHarness>() -> eyre::Result<()> {
     let chain = chain(RawBlobRetention::None);
-    let reader = published::<H>(&CanonicalBaseline::new(&chain))?;
+    let (_harness, reader) = published::<H>(&CanonicalBaseline::new(&chain))?;
 
     let blocks = reader.compact_blocks_in_range(range(1, TIP)).await?;
     assert_eq!(heights(&blocks), (1..=TIP).collect::<Vec<_>>());
@@ -157,7 +157,7 @@ pub(crate) async fn compact_block_ranges_answer_their_ends<H: ReaderHarness>() -
 pub(crate) async fn byte_bounded_ranges_keep_whole_blocks_from_the_first_end<H: ReaderHarness>()
 -> eyre::Result<()> {
     let chain = chain(RawBlobRetention::None);
-    let reader = published::<H>(&CanonicalBaseline::new(&chain))?;
+    let (_harness, reader) = published::<H>(&CanonicalBaseline::new(&chain))?;
     let whole = range(1, TIP);
 
     let one_ascending = reader
@@ -188,7 +188,7 @@ pub(crate) async fn byte_bounded_ranges_keep_whole_blocks_from_the_first_end<H: 
 pub(crate) async fn block_blob_reads_follow_raw_blob_retention<H: ReaderHarness>()
 -> eyre::Result<()> {
     let retained = chain(RawBlobRetention::All);
-    let reader = published::<H>(&CanonicalBaseline::new(&retained))?;
+    let (_harness, reader) = published::<H>(&CanonicalBaseline::new(&retained))?;
     let blobs = reader.block_blobs_in_range(range(2, TIP)).await?;
     assert_eq!(blobs.len(), usize_of(TIP - 1));
     for (height, blob) in (2..=TIP).zip(&blobs) {
@@ -197,7 +197,7 @@ pub(crate) async fn block_blob_reads_follow_raw_blob_retention<H: ReaderHarness>
     }
 
     let unretained = chain(RawBlobRetention::None);
-    let reader = published::<H>(&CanonicalBaseline::new(&unretained))?;
+    let (_harness, reader) = published::<H>(&CanonicalBaseline::new(&unretained))?;
     assert_eq!(reader.raw_blob_retention(), RawBlobRetention::None);
     assert_eq!(reader.block_blob_at(BlockHeight::new(1)).await?, None);
     assert!(
@@ -213,7 +213,7 @@ pub(crate) async fn block_blob_reads_follow_raw_blob_retention<H: ReaderHarness>
 pub(crate) async fn mined_transactions_are_found_or_proven_absent<H: ReaderHarness>()
 -> eyre::Result<()> {
     let (chain, mined) = chain_with_mined_transaction(RawBlobRetention::All)?;
-    let reader = published::<H>(&CanonicalBaseline::new(&chain))?;
+    let (_harness, reader) = published::<H>(&CanonicalBaseline::new(&chain))?;
     let block = fixture_block(&chain, MINED_HEIGHT)?;
 
     let transaction = reader
@@ -250,7 +250,7 @@ pub(crate) async fn mined_transactions_are_found_or_proven_absent<H: ReaderHarne
     assert_eq!(reader.mined_transaction(never_mined()).await?, None);
 
     let (unretained_chain, mined) = chain_with_mined_transaction(RawBlobRetention::None)?;
-    let reader = published::<H>(&CanonicalBaseline::new(&unretained_chain))?;
+    let (_harness, reader) = published::<H>(&CanonicalBaseline::new(&unretained_chain))?;
     let transaction = reader
         .mined_transaction(mined)
         .await?
@@ -270,7 +270,8 @@ pub(crate) async fn a_checkpointed_store_cannot_prove_an_absence<H: ReaderHarnes
 -> eyre::Result<()> {
     let chain = chain(RawBlobRetention::None);
     let floor = BlockHeight::new(2);
-    let reader = published::<H>(&CanonicalBaseline::new(&chain).with_history_floor(floor))?;
+    let (_harness, reader) =
+        published::<H>(&CanonicalBaseline::new(&chain).with_history_floor(floor))?;
 
     assert!(
         reader
@@ -304,7 +305,7 @@ pub(crate) async fn a_checkpointed_store_cannot_prove_an_absence<H: ReaderHarnes
 
 pub(crate) async fn tree_states_are_stored_or_replayed<H: ReaderHarness>() -> eyre::Result<()> {
     let chain = chain(RawBlobRetention::None);
-    let reader = published::<H>(&CanonicalBaseline::new(&chain))?;
+    let (_harness, reader) = published::<H>(&CanonicalBaseline::new(&chain))?;
     let tip = block_id(&chain, TIP)?;
 
     let latest = reader
@@ -444,7 +445,7 @@ pub(crate) async fn subtree_roots_answer_the_completed_range<H: ReaderHarness>()
             completing_block_height: completing_height,
         });
     }
-    let reader = published::<H>(&baseline)?;
+    let (_harness, reader) = published::<H>(&baseline)?;
 
     let roots = reader
         .subtree_roots(SubtreeRootRange::new(
@@ -470,7 +471,7 @@ pub(crate) async fn a_subtree_root_below_retained_history_is_unavailable<H: Read
     // subtree does not hold that subtree's root.
     let (chain, completing_height) =
         chain_completing_subtrees(&sample_regtest_upgrade_activations())?;
-    let reader =
+    let (_harness, reader) =
         published::<H>(&CanonicalBaseline::new(&chain).with_history_floor(completing_height))?;
     assert_eq!(
         reader
@@ -507,7 +508,7 @@ pub(crate) async fn a_subtree_root_below_retained_history_is_unavailable<H: Read
 /// A chain whose block at the Ironwood activation height completes one
 /// subtree of every pool, followed by two blocks with no note commitments,
 /// and that height.
-fn chain_completing_subtrees(
+pub(super) fn chain_completing_subtrees(
     activations: &zinder_core::NetworkUpgradeActivations,
 ) -> eyre::Result<(ChainFixture, BlockHeight)> {
     let completing_height = activations
@@ -897,14 +898,6 @@ pub(crate) async fn a_reorg_replaces_blocks_only_for_readers_opened_after_it<H: 
     assert_ne!(displaced, replacement);
     assert!(after.chain_epoch().id > before.chain_epoch().id);
     assert_eq!(
-        before
-            .compact_block_at(replaced_height)
-            .await?
-            .as_ref()
-            .map(block_id_of),
-        Some(displaced)
-    );
-    assert_eq!(
         after
             .compact_block_at(replaced_height)
             .await?
@@ -912,9 +905,9 @@ pub(crate) async fn a_reorg_replaces_blocks_only_for_readers_opened_after_it<H: 
             .map(block_id_of),
         Some(replacement)
     );
-    assert_hashes_resolve_on_their_own_chain(&before, &after, displaced, replacement).await?;
-    assert!(before.mined_transaction(mined).await?.is_some());
+    assert_replacement_resolves_by_hash(&after, displaced, replacement).await?;
     assert_eq!(after.mined_transaction(mined).await?, None);
+    assert_reader_keeps_the_displaced_chain(&before, displaced, mined).await?;
     assert_eq!(
         after
             .compact_blocks_in_range(range(1, chain_tip(&replacement_chain)?))
@@ -929,10 +922,9 @@ pub(crate) async fn a_reorg_replaces_blocks_only_for_readers_opened_after_it<H: 
     Ok(())
 }
 
-/// Requires a block a reorg displaced to resolve by hash only for the reader
-/// opened before the reorg, and its replacement only for the one after it.
-async fn assert_hashes_resolve_on_their_own_chain(
-    before: &impl CanonicalReader,
+/// Requires a reader opened after a reorg to resolve the replacement block by
+/// hash and not the block it displaced.
+async fn assert_replacement_resolves_by_hash(
     after: &impl CanonicalReader,
     displaced: BlockId,
     replacement: BlockId,
@@ -949,10 +941,6 @@ async fn assert_hashes_resolve_on_their_own_chain(
         after.block_hash_lookup(replacement.hash).await?,
         BlockHashLookup::Resolved(replacement)
     );
-    assert_eq!(
-        before.block_hash_lookup(displaced.hash).await?,
-        BlockHashLookup::Resolved(displaced)
-    );
     assert_eq!(after.block_header_by_hash(displaced.hash).await?, None);
     assert_eq!(after.compact_block_by_hash(displaced.hash).await?, None);
     assert_eq!(
@@ -963,14 +951,48 @@ async fn assert_hashes_resolve_on_their_own_chain(
             .map(block_id_of),
         Some(replacement)
     );
-    assert_eq!(
-        before
-            .block_header_by_hash(displaced.hash)
-            .await?
-            .map(|header| BlockId::new(header.height, header.block_hash)),
-        Some(displaced)
-    );
     Ok(())
+}
+
+/// Requires a reader opened before a reorg to answer each read from the
+/// chain it opened on, or to refuse it as invalidated.
+///
+/// An engine that keeps only the best chain cannot serve a displaced block
+/// once the reorg commits, so its earlier reader refuses; the query then
+/// refuses a request pinned to that reader's epoch. No engine may answer
+/// from the replacement chain.
+async fn assert_reader_keeps_the_displaced_chain(
+    before: &impl CanonicalReader,
+    displaced: BlockId,
+    mined: TransactionId,
+) -> eyre::Result<()> {
+    if let Some(block) = kept_or_invalidated(before.compact_block_at(displaced.height).await)? {
+        assert_eq!(block.as_ref().map(block_id_of), Some(displaced));
+    }
+    if let Some(lookup) = kept_or_invalidated(before.block_hash_lookup(displaced.hash).await)? {
+        assert_eq!(lookup, BlockHashLookup::Resolved(displaced));
+    }
+    if let Some(header) = kept_or_invalidated(before.block_header_by_hash(displaced.hash).await)? {
+        assert_eq!(
+            header.map(|header| BlockId::new(header.height, header.block_hash)),
+            Some(displaced)
+        );
+    }
+    if let Some(transaction) = kept_or_invalidated(before.mined_transaction(mined).await)? {
+        assert!(transaction.is_some());
+    }
+    Ok(())
+}
+
+/// Returns the answer of a read, or `None` when its reader was invalidated.
+fn kept_or_invalidated<Output>(
+    read: Result<Output, StorageReadError>,
+) -> eyre::Result<Option<Output>> {
+    match read {
+        Ok(answer) => Ok(Some(answer)),
+        Err(StorageReadError::ReaderInvalidated { .. }) => Ok(None),
+        Err(error) => Err(error.into()),
+    }
 }
 
 pub(crate) async fn a_reorg_is_served_as_a_visible_chain_event<H: ReaderHarness>()
@@ -1009,9 +1031,9 @@ pub(crate) async fn a_reorg_is_served_as_a_visible_chain_event<H: ReaderHarness>
 }
 
 /// Height of the block that mines the transaction the transaction cases read.
-const MINED_HEIGHT: u32 = 3;
+pub(super) const MINED_HEIGHT: u32 = 3;
 /// Raw bytes of that transaction.
-const MINED_BYTES: &[u8] = b"conformance-mined-transaction";
+pub(super) const MINED_BYTES: &[u8] = b"conformance-mined-transaction";
 
 /// A [`TIP`]-block chain that retains `raw_blob_retention`.
 pub(super) fn chain(raw_blob_retention: RawBlobRetention) -> ChainFixture {
@@ -1022,7 +1044,7 @@ pub(super) fn chain(raw_blob_retention: RawBlobRetention) -> ChainFixture {
 
 /// A [`TIP`]-block chain whose block [`MINED_HEIGHT`] mines a coinbase and,
 /// at index 1, the returned transaction.
-fn chain_with_mined_transaction(
+pub(super) fn chain_with_mined_transaction(
     raw_blob_retention: RawBlobRetention,
 ) -> eyre::Result<(ChainFixture, TransactionId)> {
     let chain = chain(raw_blob_retention);
@@ -1065,8 +1087,15 @@ pub(super) fn with_coinbases(
 }
 
 /// Publishes `baseline` with the sample activations and opens a reader.
-fn published<H: ReaderHarness>(baseline: &CanonicalBaseline<'_>) -> eyre::Result<H::Canonical> {
-    H::publish(baseline, &sample_regtest_upgrade_activations())?.canonical_reader()
+///
+/// The harness is returned beside the reader because an engine may release
+/// the store when its harness drops.
+fn published<H: ReaderHarness>(
+    baseline: &CanonicalBaseline<'_>,
+) -> eyre::Result<(H, H::Canonical)> {
+    let mut harness = H::publish(baseline, &sample_regtest_upgrade_activations())?;
+    let reader = harness.canonical_reader()?;
+    Ok((harness, reader))
 }
 
 /// Publishes a [`TIP`]-block baseline and appends `appended` live blocks.
@@ -1116,7 +1145,7 @@ fn never_mined() -> TransactionId {
     TransactionId::from_bytes([0x99; 32])
 }
 
-fn fixture_block(chain: &ChainFixture, height: u32) -> eyre::Result<FixtureBlock> {
+pub(super) fn fixture_block(chain: &ChainFixture, height: u32) -> eyre::Result<FixtureBlock> {
     chain
         .block_at(BlockHeight::new(height))
         .cloned()

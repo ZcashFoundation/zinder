@@ -188,8 +188,10 @@ fn active_roles_for(
                 SupervisorMode::Index,
                 DeploymentProfile::LightWallet | DeploymentProfile::Explorer,
             ) => Ok(vec![ServiceRole::Ingest]),
+            // `PostgreSQL` holds no wallet projection, so its query serves
+            // `ChainIndex` alone.
             (SupervisorMode::Serve, DeploymentProfile::LightWallet) => {
-                Ok(vec![ServiceRole::CompatLightwalletd])
+                Ok(vec![ServiceRole::Query, ServiceRole::CompatLightwalletd])
             }
             (SupervisorMode::Serve, DeploymentProfile::Explorer) => Ok(vec![ServiceRole::Explorer]),
             _ => Err(UnifiedConfigError::Invalid(format!(
@@ -350,6 +352,7 @@ fn derive_wiring(
         ingest_control_url: sc.ingest_control_url,
         query_listen_addr,
         query_tls: base.query.tls.is_some(),
+        compat_reorg_window_blocks: base.compat.reorg_window_blocks,
         explorer_tls: base.explorer.tls.is_some(),
         explorer_listen_addr,
         generated_read_token: sc.generated_read_token,

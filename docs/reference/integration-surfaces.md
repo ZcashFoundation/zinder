@@ -197,7 +197,7 @@ bearer token, send it in the RPC's `authorization` metadata.
 
 ## Native gRPC clients
 
-`zinder-query` serves `ChainIndex` and `WalletIndex` on one listener and also exposes gRPC reflection:
+`zinder-query` serves `ChainIndex` and `WalletIndex` on one listener and also exposes gRPC reflection, which lists only the services that listener serves. On PostgreSQL storage the listener serves `ChainIndex` alone:
 
 ```bash
 grpcurl -plaintext -d '{}' 127.0.0.1:9102 \

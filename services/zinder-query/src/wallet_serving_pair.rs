@@ -111,7 +111,7 @@ impl<'reader> CanonicalAdmission<'reader> {
 /// current pair only until the publisher publishes its replacement.
 pub struct WalletServingReadPair {
     canonical: Arc<dyn CanonicalReader>,
-    wallet: Arc<dyn WalletProjectionReader>,
+    wallet: Option<Arc<dyn WalletProjectionReader>>,
     canonical_fence: CanonicalEventFence,
     wallet_source: WalletCanonicalSourceIdentity,
     network_upgrade_activations: NetworkUpgradeActivations,
@@ -135,6 +135,29 @@ impl WalletServingReadPair {
             wallet.ready_evidence(),
         )
         .map_err(|error| pair_admission_query_error(&error))?;
+        let wallet_source =
+            WalletCanonicalSourceIdentity::from_ready_evidence(wallet.ready_evidence());
+        Self::admitted(canonical, Some(wallet), chain_epoch, wallet_source)
+    }
+
+    /// Creates a pair that serves canonical reads only, for a deployment
+    /// that runs no wallet projection.
+    ///
+    /// Every wallet read on the pair fails with
+    /// [`QueryError::EndpointCapabilityUnavailable`].
+    pub fn canonical_only(canonical: Arc<dyn CanonicalReader>) -> Result<Self, QueryError> {
+        let (chain_epoch, canonical_source) =
+            Self::admitted_canonical_source(CanonicalAdmission::of(canonical.as_ref()))
+                .map_err(|error| pair_admission_query_error(&error))?;
+        Self::admitted(canonical, None, chain_epoch, canonical_source)
+    }
+
+    fn admitted(
+        canonical: Arc<dyn CanonicalReader>,
+        wallet: Option<Arc<dyn WalletProjectionReader>>,
+        chain_epoch: ChainEpoch,
+        wallet_source: WalletCanonicalSourceIdentity,
+    ) -> Result<Self, QueryError> {
         let network_upgrade_activations = canonical
             .network_upgrade_schedule()
             .map(|schedule| schedule.activations().clone())
@@ -145,9 +168,7 @@ impl WalletServingReadPair {
             })?;
         Ok(Self {
             canonical_fence: canonical.event_fence(),
-            wallet_source: WalletCanonicalSourceIdentity::from_ready_evidence(
-                wallet.ready_evidence(),
-            ),
+            wallet_source,
             network_upgrade_activations,
             chain_epoch,
             canonical,
@@ -178,6 +199,28 @@ impl WalletServingReadPair {
                 wallet: wallet_network,
             });
         }
+        let (canonical_epoch, canonical_source) = Self::admitted_canonical_source(canonical)?;
+        if canonical.event_fence.schema_version()
+            != zinder_wallet_projection::REQUIRED_CANONICAL_STORE_SCHEMA_VERSION
+        {
+            return Err(WalletServingAdmissionError::CanonicalFenceMismatch);
+        }
+        let wallet_source = WalletCanonicalSourceIdentity::from_ready_evidence(wallet_evidence);
+        if wallet_source != canonical_source {
+            return Err(WalletServingAdmissionError::WalletSourceMismatch {
+                canonical: Box::new(canonical_source),
+                wallet: Box::new(wallet_source),
+            });
+        }
+        Ok(canonical_epoch)
+    }
+
+    /// Checks that a canonical reader admitted as `canonical` carries a
+    /// network-upgrade schedule and an epoch that matches its fence, and
+    /// returns that epoch with the source identity the fence proves.
+    fn admitted_canonical_source(
+        canonical: CanonicalAdmission<'_>,
+    ) -> Result<(ChainEpoch, WalletCanonicalSourceIdentity), WalletServingAdmissionError> {
         if canonical.network_upgrade_schedule.is_none() {
             return Err(WalletServingAdmissionError::NetworkUpgradeScheduleNotAdmitted);
         }
@@ -187,9 +230,7 @@ impl WalletServingReadPair {
             canonical_epoch.visible_tip_height,
             canonical_epoch.visible_tip_hash,
         );
-        if canonical_fence.schema_version()
-            != zinder_wallet_projection::REQUIRED_CANONICAL_STORE_SCHEMA_VERSION
-            || canonical_epoch.network != canonical.network
+        if canonical_epoch.network != canonical.network
             || canonical_epoch.id != canonical_fence.chain_epoch_id()
             || canonical_visible_tip != canonical_fence.visible_tip()
         {
@@ -207,14 +248,7 @@ impl WalletServingReadPair {
                 canonical_epoch.settled_tip_hash,
             ),
         );
-        let wallet_source = WalletCanonicalSourceIdentity::from_ready_evidence(wallet_evidence);
-        if wallet_source != canonical_source {
-            return Err(WalletServingAdmissionError::WalletSourceMismatch {
-                canonical: Box::new(canonical_source),
-                wallet: Box::new(wallet_source),
-            });
-        }
-        Ok(canonical_epoch)
+        Ok((canonical_epoch, canonical_source))
     }
 
     /// Returns the canonical reader frozen for this pair's entire lifetime.
@@ -229,10 +263,21 @@ impl WalletServingReadPair {
         Arc::clone(&self.canonical)
     }
 
-    /// Returns the wallet reader frozen for this pair's entire lifetime.
+    /// Returns the wallet reader frozen for this pair's entire lifetime, or
+    /// `None` for a [canonical-only](Self::canonical_only) pair.
     #[must_use]
-    pub fn wallet(&self) -> &(dyn WalletProjectionReader + 'static) {
-        self.wallet.as_ref()
+    pub fn wallet(&self) -> Option<&(dyn WalletProjectionReader + 'static)> {
+        self.wallet.as_deref()
+    }
+
+    /// Returns the wallet reader for a read that needs `capability`, which a
+    /// canonical-only pair refuses.
+    pub(crate) fn wallet_for(
+        &self,
+        capability: &'static str,
+    ) -> Result<&(dyn WalletProjectionReader + 'static), QueryError> {
+        self.wallet()
+            .ok_or(QueryError::EndpointCapabilityUnavailable { capability })
     }
 
     /// Returns the exact canonical fence admitted for this pair.
@@ -241,7 +286,8 @@ impl WalletServingReadPair {
         self.canonical_fence
     }
 
-    /// Returns the exact wallet source admitted for this pair.
+    /// Returns the exact wallet source admitted for this pair. A
+    /// canonical-only pair takes it from its canonical fence.
     #[must_use]
     pub const fn wallet_source(&self) -> WalletCanonicalSourceIdentity {
         self.wallet_source

@@ -234,6 +234,10 @@ impl CanonicalReader for ServedCanonicalReader {
         delegate_served_reader!(self, raw_blob_retention())
     }
 
+    fn reorg_window_blocks(&self) -> Option<u32> {
+        delegate_served_reader!(self, reorg_window_blocks())
+    }
+
     fn event_fence(&self) -> CanonicalEventFence {
         delegate_served_reader!(self, event_fence())
     }

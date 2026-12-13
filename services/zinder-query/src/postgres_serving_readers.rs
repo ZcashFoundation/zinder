@@ -148,6 +148,10 @@ impl CanonicalReader for PostgresCanonicalReader {
         self.snapshot.network_upgrade_schedule()
     }
 
+    fn reorg_window_blocks(&self) -> Option<u32> {
+        Some(self.snapshot.reorg_window_blocks())
+    }
+
     async fn chain_epoch_at(
         &self,
         epoch_id: ChainEpochId,
