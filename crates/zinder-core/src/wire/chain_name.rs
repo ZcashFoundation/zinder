@@ -1,9 +1,7 @@
 //! Network chain name conversions across wire dialects.
 //!
-//! Two dialects live here: BIP70 (used verbatim by every Zcash protocol that
-//! Zinder talks to or speaks) and Zinder-native (the `zcash-mainnet`-style
-//! name used in config files, native protobuf, metrics labels, and operator
-//! tooling).
+//! Each protocol chooses its own name for the same chain. In particular,
+//! lightwalletd collapses Testnet and Regtest into one BIP70 name.
 
 use crate::Network;
 use crate::wire::WireDecodeError;
@@ -12,7 +10,7 @@ const ZINDER_NATIVE_DIALECT: &str = "zinder-native";
 
 /// Encode a [`Network`] as its BIP70 chain name.
 ///
-/// Every upstream Zcash wire surface that names the network uses this value:
+/// Used by:
 ///
 /// - lightwalletd protocol: `LightdInfo.chainName`, `TreeState.network`
 ///   (vendored proto `service.proto:103,178`).
@@ -30,6 +28,29 @@ pub const fn encode_bip70_chain_name(network: Network) -> &'static str {
     match network {
         Network::ZcashMainnet => "main",
         Network::ZcashTestnet | Network::ZcashRegtest => "test",
+    }
+}
+
+/// Encode a network for transparent PIR history and transaction display maps.
+///
+/// The Mainnet publication uses `main`. Testnet and Regtest publications
+/// distinguish their networks even though both use `test` in lightwalletd.
+#[must_use]
+pub const fn encode_transparent_pir_chain_name(network: Network) -> &'static str {
+    match network {
+        Network::ZcashMainnet => "main",
+        Network::ZcashTestnet => "testnet",
+        Network::ZcashRegtest => "regtest",
+    }
+}
+
+/// Encode a network for the `network` field in Cipherscan responses.
+#[must_use]
+pub const fn encode_cipherscan_chain_name(network: Network) -> &'static str {
+    match network {
+        Network::ZcashMainnet => "mainnet",
+        Network::ZcashTestnet => "testnet",
+        Network::ZcashRegtest => "regtest",
     }
 }
 

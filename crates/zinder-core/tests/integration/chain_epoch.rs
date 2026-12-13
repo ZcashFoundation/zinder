@@ -3,11 +3,26 @@
     reason = "Integration test names describe the behavior under test."
 )]
 
-use zinder_core::wire::{encode_rpc_block_hash_hex, encode_zinder_native_chain_name};
+use zinder_core::wire::{
+    encode_cipherscan_chain_name, encode_rpc_block_hash_hex, encode_transparent_pir_chain_name,
+    encode_zinder_native_chain_name,
+};
 use zinder_core::{
     ArtifactSchemaVersion, BlockHash, BlockHeight, BlockHeightRange, ChainEpoch, ChainEpochId,
     ChainTipMetadata, Network, UnixTimestampMillis,
 };
+
+#[test]
+fn transparent_publications_and_cipherscan_use_their_own_network_names() {
+    for (network, pir, cipherscan) in [
+        (Network::ZcashMainnet, "main", "mainnet"),
+        (Network::ZcashTestnet, "testnet", "testnet"),
+        (Network::ZcashRegtest, "regtest", "regtest"),
+    ] {
+        assert_eq!(encode_transparent_pir_chain_name(network), pir);
+        assert_eq!(encode_cipherscan_chain_name(network), cipherscan);
+    }
+}
 
 #[test]
 fn chain_epoch_carries_the_visible_consistency_boundary() {

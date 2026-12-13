@@ -10,7 +10,7 @@ use reqwest::Url;
 use tokio::time::{Instant, timeout_at};
 use zinder_core::{
     BlockHash, Network,
-    wire::{encode_bip70_chain_name, encode_zinder_native_chain_name},
+    wire::{encode_transparent_pir_chain_name, encode_zinder_native_chain_name},
 };
 
 use crate::{cli::PirCheckArgs, http_origin};
@@ -86,13 +86,9 @@ async fn compare(
     // A slow service must not discard the other publication's result.
     timeout_at(deadline, async {
         let publication = fetch.await?;
-        let expected = match network {
-            Network::ZcashMainnet => encode_bip70_chain_name(network),
-            Network::ZcashTestnet => "testnet",
-            Network::ZcashRegtest => "regtest",
-            _ => return Err(Problem::WrongNetwork),
-        };
-        if publication.genesis != network.genesis_hash() || publication.network != expected {
+        if publication.genesis != network.genesis_hash()
+            || publication.network != encode_transparent_pir_chain_name(network)
+        {
             return Err(Problem::WrongNetwork);
         }
         let anchor = if publication.end > chain.tip {

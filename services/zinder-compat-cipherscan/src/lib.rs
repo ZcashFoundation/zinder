@@ -63,8 +63,8 @@ use zinder_core::{
     BlockHeight, ConsensusBranchId, Network, NetworkUpgradeActivation, NetworkUpgradeActivations,
     TransactionComponentCounts as CoreTransactionComponentCounts, ZIP317_GRACE_ACTIONS,
     wire::{
-        POST_QUANTUM_LOOKUP_FORMAT, encode_bip70_chain_name, encode_post_quantum_lookup,
-        encode_rpc_transaction_id_hex, encode_zinder_native_chain_name,
+        POST_QUANTUM_LOOKUP_FORMAT, encode_bip70_chain_name, encode_cipherscan_chain_name,
+        encode_post_quantum_lookup, encode_rpc_transaction_id_hex, encode_zinder_native_chain_name,
     },
     zip317_fee_for_logical_actions_zat, zip317_marginal_fee_zat,
 };
@@ -13271,7 +13271,7 @@ fn migration_overview_json(
 
     Ok(json!({
         "success": true,
-        "network": cipherscan_network_name(network),
+        "network": encode_cipherscan_chain_name(network),
         "activationHeight": activation_height,
         "tipHeight": tip_height,
         "activated": activated,
@@ -13311,7 +13311,7 @@ fn migration_cohorts_json(network: Network, analytics_state: &MigrationAnalytics
         MigrationAnalyticsState::Unavailable(unavailable) => {
             return json!({
                 "success": true,
-                "network": cipherscan_network_name(network),
+                "network": encode_cipherscan_chain_name(network),
                 "boundaryModulus": MIGRATION_BOUNDARY_MODULUS,
                 "cohortCount": Value::Null,
                 "avgAnonymitySet": Value::Null,
@@ -13361,7 +13361,7 @@ fn migration_cohorts_json(network: Network, analytics_state: &MigrationAnalytics
 
     json!({
         "success": true,
-        "network": cipherscan_network_name(network),
+        "network": encode_cipherscan_chain_name(network),
         "boundaryModulus": MIGRATION_BOUNDARY_MODULUS,
         "cohortCount": cohort_count,
         "avgAnonymitySet": average_anonymity_set,
@@ -13382,7 +13382,7 @@ fn migration_denominations_json(
         MigrationAnalyticsState::Unavailable(unavailable) => {
             return json!({
                 "success": true,
-                "network": cipherscan_network_name(network),
+                "network": encode_cipherscan_chain_name(network),
                 "totalTx": Value::Null,
                 "bins": [],
                 "degraded": true,
@@ -13406,7 +13406,7 @@ fn migration_denominations_json(
 
     json!({
         "success": true,
-        "network": cipherscan_network_name(network),
+        "network": encode_cipherscan_chain_name(network),
         "totalTx": analytics.transaction_count,
         "bins": bins,
         "degraded": false,
@@ -15482,15 +15482,6 @@ fn migration_activation_height(network: Network) -> Option<u32> {
     NetworkUpgrade::Nu6_3
         .activation_height(&zebra_network)
         .map(|height| height.0)
-}
-
-fn cipherscan_network_name(network: Network) -> &'static str {
-    match network {
-        Network::ZcashMainnet => "mainnet",
-        Network::ZcashTestnet => "testnet",
-        Network::ZcashRegtest => "regtest",
-        _ => "unknown",
-    }
 }
 
 fn cipherscan_upgrade_name(upgrade: NetworkUpgrade) -> &'static str {
