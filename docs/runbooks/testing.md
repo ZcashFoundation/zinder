@@ -524,7 +524,7 @@ are set:
 | --- | --- |
 | `ZINDER_NODE__INDEXER_GRPC_ADDR` | The indexer mempool tests, including the node restart test. Add `ZINDER_NODE__INDEXER_TLS__CA_CERT_PATH`, `ZINDER_NODE__INDEXER_TLS__CLIENT_CERT_PATH`, and `ZINDER_NODE__INDEXER_TLS__CLIENT_KEY_PATH` for a mutual-TLS indexer, and `ZINDER_NODE__INDEXER_TLS__SERVER_NAME` when the certificate does not name the URL host. |
 | `ZINDER_TEST_INDEXER_CONTAINER_NAME` | The container the restart test restarts. It defaults to `z3_regtest_sidecar_zebra` and needs a Docker health check. |
-| `ZINDER_TEST_QUERY_GRPC_ADDR` | The standalone native `WalletQuery` smoke test against a running `zinder-query`. `live::nu7_activation` also broadcasts through it when set. |
+| `ZINDER_TEST_QUERY_GRPC_ADDR` | The standalone native `ChainIndex` and `WalletIndex` smoke test against a running `zinder-query`. `live::nu7_activation` also broadcasts through it when set. |
 | `ZINDER_TEST_NU7_BURST` | Set to `1` to run the lightwalletd NU7 broadcast burst on a fresh Regtest chain. |
 | `ZINDER_TEST_NU7_BURST_REPORT` | Set to `1` to log the NU7 broadcast measurements when running against Zebra. |
 | `ZINDER_TEST_PARITY_ZINDER_ADDR`, `ZINDER_TEST_PARITY_LIGHTWALLETD_ADDR` | The `live::parity_against_lightwalletd` tests |
@@ -1077,7 +1077,7 @@ ZINDER_TEST_LIVE=1 \
 
 Tests that mine or reorg the chain are limited to Regtest and pass without
 running. Set `ZINDER_TEST_QUERY_GRPC_ADDR` to also run the native
-`WalletQuery` smoke against a running `zinder-query`.
+`ChainIndex` and `WalletIndex` smoke against a running `zinder-query`.
 
 Two tests matter mostly on Testnet and Mainnet:
 
@@ -1578,41 +1578,42 @@ list equals the wallet and explorer rows of the
 
 <!-- capability-list:testing-runbook:start -->
 ```text
-wallet.read.visible_tip_block_v1
-wallet.read.settled_tip_block_v1
-wallet.read.block_id_by_selector_v1
-wallet.read.block_header_by_selector_v1
-wallet.read.compact_block_at_v2
-wallet.read.compact_block_range_v2
-wallet.read.compact_block_range_v3
-wallet.read.wide_compact_block_range_v1
-wallet.read.visible_tip_pin_v1
-wallet.read.compact_nullifier_range_v1
-wallet.read.standard_fee_v1
+chain.read.visible_tip_block_v1
+chain.read.settled_tip_block_v1
+chain.read.block_id_by_selector_v1
+chain.read.block_header_by_selector_v1
+chain.read.compact_block_at_v2
+chain.read.compact_block_range_v2
+chain.read.compact_block_range_v3
+chain.read.wide_compact_block_range_v1
+chain.read.visible_tip_pin_v1
+chain.read.compact_nullifier_range_v1
+chain.read.standard_fee_v1
+chain.read.compact_block_ironwood_v2
+chain.read.full_block_at_v1
+chain.read.full_block_range_v1
+chain.read.tree_state_at_height_v2
+chain.read.latest_tree_state_checkpoint_v2
+chain.read.subtree_roots_in_range_v1
+chain.read.subtree_roots_ironwood_v1
+chain.read.transaction_by_id_v3
+chain.read.transaction_status_v1
+chain.read.transaction_bytes_v1
+chain.read.transaction_bytes_v2
+chain.read.server_info_v2
+chain.read.network_upgrade_activations_v1
+chain.broadcast.transaction_v1
+chain.events.chain_v1
+chain.snapshot.mempool_v4
+chain.events.mempool_v3
+chain.read.chain_value_pools_at_tip_v1
 wallet.address.transparent_balances_v2
 wallet.address.transparent_batch_unspent_outputs_v2
-wallet.read.compact_block_ironwood_v2
-wallet.read.full_block_at_v1
-wallet.read.full_block_range_v1
-wallet.read.tree_state_at_height_v2
-wallet.read.latest_tree_state_checkpoint_v2
-wallet.read.subtree_roots_in_range_v1
-wallet.read.subtree_roots_ironwood_v1
-wallet.read.transaction_by_id_v3
-wallet.read.transaction_status_v1
-wallet.read.transaction_bytes_v1
-wallet.read.transaction_bytes_v2
-wallet.read.server_info_v2
-wallet.read.network_upgrade_activations_v1
-wallet.broadcast.transaction_v1
-wallet.events.chain_v1
-wallet.snapshot.mempool_v4
-wallet.events.mempool_v3
-wallet.read.chain_value_pools_at_tip_v1
 wallet.address.transparent_unspent_outputs_v2
 wallet.address.transparent_unspent_output_tx_index_v1
 wallet.address.transparent_history_v2
 wallet.read.transparent_outpoint_spend_status_v2
+wallet.events.transparent_address_chain_v1
 explorer.server_info_v1
 explorer.transaction.detail_v5
 explorer.block.summary_v1
@@ -1747,8 +1748,8 @@ consensus rules.
 
 | Wallet integration exercised | Zebra configuration under `deploy/zebra/` | Serving interface |
 | --- | --- | --- |
-| Zallet native backend | `regtest.toml` | Native WalletQuery with `--raw-blob-policy all` for full-block reads |
-| Zally native SDK | `regtest.toml` | Native WalletQuery |
+| Zallet native backend | `regtest.toml` | Native `ChainIndex` with `--raw-blob-policy all` for full-block reads |
+| Zally native SDK | `regtest.toml` | Native `ChainIndex` and `WalletIndex` |
 | Zingo CLI and zcash-devtool with the all-at-one schedule | `regtest-nu6-at-one.toml` | lightwalletd |
 | Zkool v6.37.0, the Cake Wallet v6.5.4 engine fork, and Vizor v0.0.65 configured for NU6.3 at 250 | `regtest-ironwood-at-250.toml` | lightwalletd |
 
@@ -1788,7 +1789,7 @@ scripts/regtest-fixture.py down --project zinder-fixture-review-a
 ```
 
 Choose an unused project name and port range for each run. Ports are loopback
-only: base + 32 is node RPC, + 2 is native WalletQuery, + 67 is lightwalletd,
+only: base + 32 is node RPC, + 2 is the native query listener, + 67 is lightwalletd,
 and + 5 and + 8 are the `zinder-index` and `zinder-serve` ops listeners. Each project owns distinct internal Compose networks and volumes. The node's
 peer listener binds container loopback; it has no published peer port. An owned
 Python TCP relay exposes only the selected loopback ports. On native Linux the
@@ -1872,7 +1873,7 @@ a new wallet and output directory on each run.
 | Cake Wallet | [Build and run the exact Zcash engine pinned by the app](../../scripts/wallet-clients/cake-regtest.md). |
 | zcash-devtool | Use [run-devtool-regtest.py](../../scripts/wallet-clients/run-devtool-regtest.py) with the Regtest-enabled CLI, its source revision and binary SHA-256, the readiness receipt, and a fresh output directory. |
 
-For native WalletQuery, select the lifecycle adapter from the exact Zallet
+For the native query listener, select the lifecycle adapter from the exact Zallet
 integration-tests or Zally revision under test. Zallet also requires canonical
 full blocks. Retain them during ingest and configure the query service with the
 same retention policy before starting the wallet.
@@ -2083,7 +2084,7 @@ and paired throughput campaigns remain separate evidence, using
 
 ## Compare wallet correctness across releases
 
-The [wallet coverage baseline](../../scripts/wallet-clients/coverage-v0.22.0.json) records each wallet build, interface, fixture, action, observed RPCs, and wallet assertions. A successful restore can prove persisted history even when its receipt identifies only the endpoint. Field handling requires a wallet observation or an inspection of the pinned consumer. Keep native WalletQuery and lightwalletd observations under their respective interfaces.
+The [wallet coverage baseline](../../scripts/wallet-clients/coverage-v0.22.0.json) records each wallet build, interface, fixture, action, observed RPCs, and wallet assertions. A successful restore can prove persisted history even when its receipt identifies only the endpoint. Field handling requires a wallet observation or an inspection of the pinned consumer. Keep native query and lightwalletd observations under their respective interfaces.
 
 Build the pinned Zingo CLI and Zkool example and generate the Python protobuf
 modules using the [client build instructions](../../scripts/wallet-clients/README.md#prerequisites).
@@ -2183,6 +2184,6 @@ python3 scripts/wallet-clients/coverage.py render "$evidence/coverage.json" > "$
 
 For Vizor, zcash-devtool, and Zally, the [counterparty payment procedure](../../scripts/wallet-clients/payment-roles.md) checks the engine and Zingo in both payment roles, the return spend, and persisted balances. It also shows how to compare the eighteen role observations against a release baseline.
 
-Use the [Zingo and Zallet round-trip procedure](../../scripts/wallet-clients/roundtrip.md) to verify a transfer through lightwalletd and native WalletQuery on the same chain. The disposable Regtest case controls mining and compares outcomes across independent runs. The live Testnet case can fund one payer through Fauzec and observe the payment through the selected release. Keep its private wallet state for interruption recovery. The [payment recovery cases](../../scripts/wallet-clients/payment-recovery.md) exercise a stopped wallet, a shallow rollback, and a running native wallet reconnecting to its endpoint.
+Use the [Zingo and Zallet round-trip procedure](../../scripts/wallet-clients/roundtrip.md) to verify a transfer through lightwalletd and the native query listener on the same chain. The disposable Regtest case controls mining and compares outcomes across independent runs. The live Testnet case can fund one payer through Fauzec and observe the payment through the selected release. Keep its private wallet state for interruption recovery. The [payment recovery cases](../../scripts/wallet-clients/payment-recovery.md) exercise a stopped wallet, a shallow rollback, and a running native wallet reconnecting to its endpoint.
 
 For Zkool’s internal-enabled and external-only profiles and Cake Wallet’s software Zcash engine, run the [two-party payment campaign](../../scripts/wallet-clients/zkool-payment.md). Each profile uses its own NU6.3-at-250 chain and verifies a spend from a note received from Zallet.

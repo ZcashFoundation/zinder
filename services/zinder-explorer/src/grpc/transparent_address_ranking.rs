@@ -12,13 +12,13 @@ use zinder_materialized_views::{
     TransparentAddressRankingPage,
 };
 use zinder_proto::capabilities::EXPLORER_TRANSPARENT_ADDRESS_RANKING_V2;
+use zinder_proto::v1::chain::chain_index_client::ChainIndexClient;
 use zinder_proto::v1::explorer::{
     TransparentAddressRankingCoverage, TransparentAddressRankingEntry,
     TransparentAddressRankingRequest, TransparentAddressRankingResponse,
     TransparentAddressScriptTypeSummary, TransparentScriptType,
     transparent_address_ranking_entry::Lock,
 };
-use zinder_proto::v1::wallet::wallet_query_client::WalletQueryClient;
 use zinder_proto::wire::post_quantum_lock_message;
 use zinder_runtime::AuthenticatedChannel;
 
@@ -35,7 +35,7 @@ const MAX_RANKING_LIMIT: u32 = 500;
 /// Executes one bounded transparent-address ranking read.
 pub(crate) async fn query_transparent_address_ranking(
     materialized_view_store: &MaterializedViewStore,
-    wallet_client: &mut WalletQueryClient<AuthenticatedChannel>,
+    chain_client: &mut ChainIndexClient<AuthenticatedChannel>,
     upstream_observation_cache: &UpstreamObservationCache,
     request: Request<TransparentAddressRankingRequest>,
 ) -> Result<Response<TransparentAddressRankingResponse>, Status> {
@@ -52,14 +52,14 @@ pub(crate) async fn query_transparent_address_ranking(
             "transparent-address ranking has no active materialized generation",
         )
     })?;
-    let chain_epoch = resolve_chain_epoch(wallet_client, None).await?;
+    let chain_epoch = resolve_chain_epoch(chain_client, None).await?;
     let freshness = attach_upstream_observation(
         upstream_observation_cache,
         admitted_view_freshness(
             materialized_view_store,
             EXPLORER_TRANSPARENT_ADDRESS_RANKING_V2,
             chain_epoch,
-            wallet_client,
+            chain_client,
         )
         .await?,
     )

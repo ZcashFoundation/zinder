@@ -8,7 +8,7 @@ pub struct ServerInfoRequest {}
 /// IngestControl ServerInfo response.
 ///
 /// Carries the cross-service `ops.ServerInfo` message. Operators probing
-/// the writer get the same descriptor shape they get from WalletQuery,
+/// the writer get the same descriptor shape they get from ChainIndex,
 /// without the wallet-specific retention or reorg-window fields.
 #[allow(clippy::all)]
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
@@ -39,7 +39,7 @@ pub struct WriterStatusResponse {
     /// has not committed a chain epoch yet, or while a parked writer can no
     /// longer read its epoch.
     #[prost(message, optional, tag = "1")]
-    pub chain_view: ::core::option::Option<super::wallet::ChainView>,
+    pub chain_view: ::core::option::Option<super::chain::ChainView>,
     /// Stable public network name, such as "zcash-regtest". Carried outside
     /// `chain_view` because it is known before the first commit.
     #[prost(string, tag = "2")]
@@ -1882,15 +1882,15 @@ pub mod ingest_control_client {
         /// Streams visible-tip chain-event history from the canonical writer.
         ///
         /// This private control stream exists so compatibility runtimes can observe
-        /// best-block changes without opening a source connection. Settled and
-        /// address-filtered streams belong to WalletQuery, not the writer control
-        /// plane.
+        /// best-block changes without opening a source connection. Settled streams
+        /// belong to ChainIndex, and address-filtered streams to WalletIndex, not the
+        /// writer control plane.
         pub async fn visible_chain_events(
             &mut self,
-            request: impl tonic::IntoRequest<super::super::wallet::EventStreamStart>,
+            request: impl tonic::IntoRequest<super::super::chain::EventStreamStart>,
         ) -> std::result::Result<
             tonic::Response<
-                tonic::codec::Streaming<super::super::wallet::ChainEventEnvelope>,
+                tonic::codec::Streaming<super::super::chain::ChainEventEnvelope>,
             >,
             tonic::Status,
         > {
@@ -1923,11 +1923,9 @@ pub mod ingest_control_client {
         /// mempool snapshots through this control RPC.
         pub async fn mempool_snapshot(
             &mut self,
-            request: impl tonic::IntoRequest<
-                super::super::wallet::MempoolSnapshotRequest,
-            >,
+            request: impl tonic::IntoRequest<super::super::chain::MempoolSnapshotRequest>,
         ) -> std::result::Result<
-            tonic::Response<super::super::wallet::MempoolSnapshotResponse>,
+            tonic::Response<super::super::chain::MempoolSnapshotResponse>,
             tonic::Status,
         > {
             self.inner
@@ -1951,7 +1949,7 @@ pub mod ingest_control_client {
         }
         /// Returns one transaction from the writer's live mempool index. The
         /// response uses the public wallet transaction-status shape so
-        /// `WalletQuery.Transaction` can preserve one location contract across
+        /// `ChainIndex.Transaction` can preserve one location contract across
         /// canonical and transient state without scanning a snapshot. A miss is
         /// NOT_FOUND with reason TRANSACTION_NOT_FOUND whose `chain_epoch_id`
         /// metadata names the writer epoch the mempool view was coherent with, so
@@ -1960,7 +1958,7 @@ pub mod ingest_control_client {
             &mut self,
             request: impl tonic::IntoRequest<super::MempoolTransactionRequest>,
         ) -> std::result::Result<
-            tonic::Response<super::super::wallet::TransactionStatusResponse>,
+            tonic::Response<super::super::chain::TransactionStatusResponse>,
             tonic::Status,
         > {
             self.inner
@@ -1988,10 +1986,10 @@ pub mod ingest_control_client {
         /// Streams mempool events from the writer's mempool event log.
         pub async fn mempool_events(
             &mut self,
-            request: impl tonic::IntoRequest<super::super::wallet::MempoolEventsRequest>,
+            request: impl tonic::IntoRequest<super::super::chain::MempoolEventsRequest>,
         ) -> std::result::Result<
             tonic::Response<
-                tonic::codec::Streaming<super::super::wallet::MempoolEventEnvelope>,
+                tonic::codec::Streaming<super::super::chain::MempoolEventEnvelope>,
             >,
             tonic::Status,
         > {
@@ -2020,10 +2018,10 @@ pub mod ingest_control_client {
         pub async fn chain_value_pools_at_tip(
             &mut self,
             request: impl tonic::IntoRequest<
-                super::super::wallet::ChainValuePoolsAtTipRequest,
+                super::super::chain::ChainValuePoolsAtTipRequest,
             >,
         ) -> std::result::Result<
-            tonic::Response<super::super::wallet::ChainValuePoolsAtTipResponse>,
+            tonic::Response<super::super::chain::ChainValuePoolsAtTipResponse>,
             tonic::Status,
         > {
             self.inner
@@ -2084,7 +2082,7 @@ pub mod ingest_control_server {
         /// Server streaming response type for the VisibleChainEvents method.
         type VisibleChainEventsStream: tonic::codegen::tokio_stream::Stream<
                 Item = std::result::Result<
-                    super::super::wallet::ChainEventEnvelope,
+                    super::super::chain::ChainEventEnvelope,
                     tonic::Status,
                 >,
             >
@@ -2093,12 +2091,12 @@ pub mod ingest_control_server {
         /// Streams visible-tip chain-event history from the canonical writer.
         ///
         /// This private control stream exists so compatibility runtimes can observe
-        /// best-block changes without opening a source connection. Settled and
-        /// address-filtered streams belong to WalletQuery, not the writer control
-        /// plane.
+        /// best-block changes without opening a source connection. Settled streams
+        /// belong to ChainIndex, and address-filtered streams to WalletIndex, not the
+        /// writer control plane.
         async fn visible_chain_events(
             &self,
-            request: tonic::Request<super::super::wallet::EventStreamStart>,
+            request: tonic::Request<super::super::chain::EventStreamStart>,
         ) -> std::result::Result<
             tonic::Response<Self::VisibleChainEventsStream>,
             tonic::Status,
@@ -2110,14 +2108,14 @@ pub mod ingest_control_server {
         /// mempool snapshots through this control RPC.
         async fn mempool_snapshot(
             &self,
-            request: tonic::Request<super::super::wallet::MempoolSnapshotRequest>,
+            request: tonic::Request<super::super::chain::MempoolSnapshotRequest>,
         ) -> std::result::Result<
-            tonic::Response<super::super::wallet::MempoolSnapshotResponse>,
+            tonic::Response<super::super::chain::MempoolSnapshotResponse>,
             tonic::Status,
         >;
         /// Returns one transaction from the writer's live mempool index. The
         /// response uses the public wallet transaction-status shape so
-        /// `WalletQuery.Transaction` can preserve one location contract across
+        /// `ChainIndex.Transaction` can preserve one location contract across
         /// canonical and transient state without scanning a snapshot. A miss is
         /// NOT_FOUND with reason TRANSACTION_NOT_FOUND whose `chain_epoch_id`
         /// metadata names the writer epoch the mempool view was coherent with, so
@@ -2126,13 +2124,13 @@ pub mod ingest_control_server {
             &self,
             request: tonic::Request<super::MempoolTransactionRequest>,
         ) -> std::result::Result<
-            tonic::Response<super::super::wallet::TransactionStatusResponse>,
+            tonic::Response<super::super::chain::TransactionStatusResponse>,
             tonic::Status,
         >;
         /// Server streaming response type for the MempoolEvents method.
         type MempoolEventsStream: tonic::codegen::tokio_stream::Stream<
                 Item = std::result::Result<
-                    super::super::wallet::MempoolEventEnvelope,
+                    super::super::chain::MempoolEventEnvelope,
                     tonic::Status,
                 >,
             >
@@ -2141,7 +2139,7 @@ pub mod ingest_control_server {
         /// Streams mempool events from the writer's mempool event log.
         async fn mempool_events(
             &self,
-            request: tonic::Request<super::super::wallet::MempoolEventsRequest>,
+            request: tonic::Request<super::super::chain::MempoolEventsRequest>,
         ) -> std::result::Result<
             tonic::Response<Self::MempoolEventsStream>,
             tonic::Status,
@@ -2151,9 +2149,9 @@ pub mod ingest_control_server {
         /// through this RPC because the wallet has no source handle.
         async fn chain_value_pools_at_tip(
             &self,
-            request: tonic::Request<super::super::wallet::ChainValuePoolsAtTipRequest>,
+            request: tonic::Request<super::super::chain::ChainValuePoolsAtTipRequest>,
         ) -> std::result::Result<
-            tonic::Response<super::super::wallet::ChainValuePoolsAtTipResponse>,
+            tonic::Response<super::super::chain::ChainValuePoolsAtTipResponse>,
             tonic::Status,
         >;
     }
@@ -2330,9 +2328,9 @@ pub mod ingest_control_server {
                     impl<
                         T: IngestControl,
                     > tonic::server::ServerStreamingService<
-                        super::super::wallet::EventStreamStart,
+                        super::super::chain::EventStreamStart,
                     > for VisibleChainEventsSvc<T> {
-                        type Response = super::super::wallet::ChainEventEnvelope;
+                        type Response = super::super::chain::ChainEventEnvelope;
                         type ResponseStream = T::VisibleChainEventsStream;
                         type Future = BoxFuture<
                             tonic::Response<Self::ResponseStream>,
@@ -2341,7 +2339,7 @@ pub mod ingest_control_server {
                         fn call(
                             &mut self,
                             request: tonic::Request<
-                                super::super::wallet::EventStreamStart,
+                                super::super::chain::EventStreamStart,
                             >,
                         ) -> Self::Future {
                             let inner = Arc::clone(&self.0);
@@ -2380,9 +2378,9 @@ pub mod ingest_control_server {
                     impl<
                         T: IngestControl,
                     > tonic::server::UnaryService<
-                        super::super::wallet::MempoolSnapshotRequest,
+                        super::super::chain::MempoolSnapshotRequest,
                     > for MempoolSnapshotSvc<T> {
-                        type Response = super::super::wallet::MempoolSnapshotResponse;
+                        type Response = super::super::chain::MempoolSnapshotResponse;
                         type Future = BoxFuture<
                             tonic::Response<Self::Response>,
                             tonic::Status,
@@ -2390,7 +2388,7 @@ pub mod ingest_control_server {
                         fn call(
                             &mut self,
                             request: tonic::Request<
-                                super::super::wallet::MempoolSnapshotRequest,
+                                super::super::chain::MempoolSnapshotRequest,
                             >,
                         ) -> Self::Future {
                             let inner = Arc::clone(&self.0);
@@ -2430,7 +2428,7 @@ pub mod ingest_control_server {
                         T: IngestControl,
                     > tonic::server::UnaryService<super::MempoolTransactionRequest>
                     for MempoolTransactionSvc<T> {
-                        type Response = super::super::wallet::TransactionStatusResponse;
+                        type Response = super::super::chain::TransactionStatusResponse;
                         type Future = BoxFuture<
                             tonic::Response<Self::Response>,
                             tonic::Status,
@@ -2475,9 +2473,9 @@ pub mod ingest_control_server {
                     impl<
                         T: IngestControl,
                     > tonic::server::ServerStreamingService<
-                        super::super::wallet::MempoolEventsRequest,
+                        super::super::chain::MempoolEventsRequest,
                     > for MempoolEventsSvc<T> {
-                        type Response = super::super::wallet::MempoolEventEnvelope;
+                        type Response = super::super::chain::MempoolEventEnvelope;
                         type ResponseStream = T::MempoolEventsStream;
                         type Future = BoxFuture<
                             tonic::Response<Self::ResponseStream>,
@@ -2486,7 +2484,7 @@ pub mod ingest_control_server {
                         fn call(
                             &mut self,
                             request: tonic::Request<
-                                super::super::wallet::MempoolEventsRequest,
+                                super::super::chain::MempoolEventsRequest,
                             >,
                         ) -> Self::Future {
                             let inner = Arc::clone(&self.0);
@@ -2524,9 +2522,9 @@ pub mod ingest_control_server {
                     impl<
                         T: IngestControl,
                     > tonic::server::UnaryService<
-                        super::super::wallet::ChainValuePoolsAtTipRequest,
+                        super::super::chain::ChainValuePoolsAtTipRequest,
                     > for ChainValuePoolsAtTipSvc<T> {
-                        type Response = super::super::wallet::ChainValuePoolsAtTipResponse;
+                        type Response = super::super::chain::ChainValuePoolsAtTipResponse;
                         type Future = BoxFuture<
                             tonic::Response<Self::Response>,
                             tonic::Status,
@@ -2534,7 +2532,7 @@ pub mod ingest_control_server {
                         fn call(
                             &mut self,
                             request: tonic::Request<
-                                super::super::wallet::ChainValuePoolsAtTipRequest,
+                                super::super::chain::ChainValuePoolsAtTipRequest,
                             >,
                         ) -> Self::Future {
                             let inner = Arc::clone(&self.0);

@@ -44,7 +44,7 @@ pub enum ChainEventStreamFamily {
     /// Every visible chain transition, including reorgs.
     Visible,
     /// Newly settled ranges, each ending at the settled tip of its full chain epoch.
-    /// The remote endpoint must support wallet contract revision 12 or later.
+    /// The remote endpoint must support native contract revision 12 or later.
     Settled,
 }
 
@@ -772,7 +772,7 @@ where
 /// endpoint operations.
 ///
 /// The public [`crate::RemoteChainIndex`] implements this trait over the native
-/// `WalletQuery` endpoint. Callers preflight the deployment's advertised
+/// query endpoint. Callers preflight the deployment's advertised
 /// capabilities before depending on optional reads.
 ///
 /// Some methods use live endpoint collaborators rather than stored chain
@@ -912,7 +912,7 @@ pub trait ChainIndex: Send + Sync + 'static {
     /// The Zinder header shape is independent of the lightwalletd compact
     /// header and the upstream node's JSON-RPC `getblockheader` shape.
     /// `zinder-query` serves it as `BlockHeaderBySelector` and advertises
-    /// `wallet.read.block_header_by_selector_v1`.
+    /// `chain.read.block_header_by_selector_v1`.
     ///
     /// # Examples
     ///
@@ -1017,7 +1017,7 @@ pub trait ChainIndex: Send + Sync + 'static {
     /// This is an optional protocol method. A serving implementation also
     /// requires retained block blobs (`raw_blob_policy = "all"`); heights with
     /// no retained blob return [`IndexerError::ArtifactUnavailable`]. Remote
-    /// callers must preflight `wallet.read.full_block_at_v1`; an admitted
+    /// callers must preflight `chain.read.full_block_at_v1`; an admitted
     /// wallet-serving endpoint advertises it only for `all` retention.
     ///
     /// # Examples
@@ -1039,7 +1039,7 @@ pub trait ChainIndex: Send + Sync + 'static {
     /// This is an optional protocol method. A serving implementation also
     /// requires retained block blobs (`raw_blob_policy = "all"`); the stream
     /// errors on the first height with no retained blob. Remote callers must
-    /// preflight `wallet.read.full_block_range_v1`; an admitted
+    /// preflight `chain.read.full_block_range_v1`; an admitted
     /// wallet-serving endpoint advertises it only for `all` retention.
     ///
     /// A stream that is still open when the server stops serving its epoch
@@ -1507,8 +1507,9 @@ pub trait ChainIndex: Send + Sync + 'static {
 
     /// Opens a visible chain-event stream, or resumes the family of a supplied cursor.
     ///
-    /// [`crate::RemoteChainIndex`] verifies native wallet contract revision `17`
-    /// or later via `ServerInfo` before opening the stream.
+    /// [`crate::RemoteChainIndex`] verifies the native contract revision against
+    /// [`crate::MIN_SUPPORTED_CONTRACT_REVISION`] via `ServerInfo` before opening
+    /// the stream.
     ///
     /// The stream fails with [`IndexerError::MalformedResponse`] instead of
     /// yielding an event whose `event_sequence` does not strictly increase or
@@ -1566,7 +1567,12 @@ pub trait ChainIndex: Send + Sync + 'static {
     /// empty list disables filtering and delivers every envelope. A non-empty
     /// list narrows commit envelopes to those whose block range touches at
     /// least one of the supplied addresses; reorgs always pass through
-    /// regardless of filter. The cursor remains opaque. After each received
+    /// regardless of filter. A non-empty list reads
+    /// `WalletIndex.TransparentAddressChainEvents`, takes at most 256
+    /// addresses, and fails with [`IndexerError::FailedPrecondition`] on a
+    /// server that does not advertise
+    /// [`Capability::TransparentAddressChainEvents`](crate::Capability::TransparentAddressChainEvents).
+    /// The cursor remains opaque. After each received
     /// envelope, read the address again with the transparent-address methods,
     /// such as [`ChainIndex::transparent_address_unspent_outputs`]: compact
     /// blocks leave out post-quantum inputs and outputs.

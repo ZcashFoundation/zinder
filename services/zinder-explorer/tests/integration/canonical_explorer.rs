@@ -13,7 +13,11 @@ use tempfile::TempDir;
 use tokio::{net::TcpListener, task::JoinHandle};
 use tokio_stream::wrappers::TcpListenerStream;
 use tokio_util::sync::CancellationToken;
-use tonic::{Code, Status, service::Interceptor as _, transport::Server};
+use tonic::{
+    Code, Status,
+    service::{Interceptor as _, interceptor::InterceptedService},
+    transport::Server,
+};
 use tonic_types::StatusExt as _;
 use zebra_chain::serialization::{ZcashDeserialize as _, ZcashSerialize as _};
 use zebra_chain::transaction::Transaction as ZebraTransaction;
@@ -57,12 +61,10 @@ use zinder_proto::v1::explorer::{
     block_detail_request, explorer_query_client::ExplorerQueryClient,
 };
 use zinder_proto::v1::ops::ErrorReason;
-use zinder_proto::v1::wallet::{
-    AddressLookup, address_lookup, wallet_query_server::WalletQueryServer,
-};
+use zinder_proto::v1::wallet::{AddressLookup, address_lookup};
 use zinder_query::{
-    AdmittedIngestControl, RocksDbCanonicalReader, RocksDbWalletReader, WalletEndpointMetadata,
-    WalletQueryGrpcAdapter, WalletServingPairSlot, WalletServingQuery, WalletServingReadPair,
+    AdmittedIngestControl, NativeIndexGrpcAdapter, RocksDbCanonicalReader, RocksDbWalletReader,
+    WalletEndpointMetadata, WalletServingPairSlot, WalletServingQuery, WalletServingReadPair,
 };
 use zinder_runtime::{AuthenticatedChannel, TrafficReadinessInterceptor, connect_zinder_grpc};
 use zinder_store::{
@@ -1079,26 +1081,31 @@ async fn serve_wallet_slot_with_traffic_readiness(
     )
     .await?;
     let query = WalletServingQuery::from_admitted_native_serving_pair(slot, ingest_control);
-    let mut adapter = WalletQueryGrpcAdapter::new(query, WalletEndpointMetadata::default());
-    let mut traffic_gate = traffic_readiness
+    let mut adapter = NativeIndexGrpcAdapter::new(query, WalletEndpointMetadata::default());
+    let traffic_gate = traffic_readiness
         .clone()
         .map(TrafficReadinessInterceptor::new);
     if let Some(readiness) = traffic_readiness {
         adapter = adapter.with_traffic_readiness(readiness);
     }
+    let gate = move |mut traffic_gate: Option<TrafficReadinessInterceptor>| {
+        move |request| match traffic_gate.as_mut() {
+            Some(gate) => gate.call(request),
+            None => Ok(request),
+        }
+    };
+    let servers = adapter.into_servers();
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let addr = listener.local_addr()?;
     let cancel = CancellationToken::new();
     let shutdown = cancel.clone();
     let task = tokio::spawn(async move {
         Server::builder()
-            .add_service(WalletQueryServer::with_interceptor(
-                adapter,
-                move |request| match traffic_gate.as_mut() {
-                    Some(gate) => gate.call(request),
-                    None => Ok(request),
-                },
+            .add_service(InterceptedService::new(
+                servers.chain,
+                gate(traffic_gate.clone()),
             ))
+            .add_service(InterceptedService::new(servers.wallet, gate(traffic_gate)))
             .serve_with_incoming_shutdown(
                 TcpListenerStream::new(listener),
                 shutdown.cancelled_owned(),

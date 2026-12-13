@@ -29,7 +29,7 @@ Start with [Integration surfaces](reference/integration-surfaces.md) for protoco
 
 - [Public endpoints](reference/public-endpoints.md): the Zcash Foundation's public hosts, their transports, and how clients should use them.
 - [Lightwalletd compatibility](reference/lightwalletd-compatibility.md): `CompactTxStreamer` serving modes, claim boundaries, and method behavior.
-- [Wallet data plane](architecture/wallet-data-plane.md): native `WalletQuery` methods, epoch pinning, and range limits.
+- [Wallet data plane](architecture/wallet-data-plane.md): native `ChainIndex` and `WalletIndex` methods, epoch pinning, and range limits.
 - [Chain events](architecture/chain-events.md): the resumable, reorg-aware event stream.
 - [Explorer plane](architecture/explorer-plane.md): `ExplorerQuery` setup, freshness, privacy refusals, and how Zinder derives paid and conventional fees.
 - [Cipherscan adapter](architecture/cipherscan-adapter.md): REST and WebSocket compatibility for an unchanged Cipherscan UI.

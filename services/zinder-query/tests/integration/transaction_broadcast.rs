@@ -14,7 +14,7 @@ use zinder_core::{
     TransactionBroadcastOutcome, TransactionId,
     wire::{encode_branch_id_hex, encode_rpc_block_hash_hex},
 };
-use zinder_proto::capabilities::WALLET_BROADCAST_TRANSACTION_V1;
+use zinder_proto::capabilities::CHAIN_BROADCAST_TRANSACTION_V1;
 use zinder_query::{OrderedBroadcaster, QueryError, WalletQueryApi, WalletServingQuery};
 use zinder_source::{
     DEFAULT_MAX_JSON_RPC_RESPONSE_BYTES, NodeAuth, NodeCapability, NodeTarget, SourceError,
@@ -196,7 +196,7 @@ async fn broadcast_before_node_verification_fails_without_sending() -> eyre::Res
     assert!(
         wallet_query
             .native_endpoint_capabilities()
-            .contains(WALLET_BROADCAST_TRANSACTION_V1)
+            .contains(CHAIN_BROADCAST_TRANSACTION_V1)
     );
     assert!(wallet_query.upstream_node_capabilities().is_none());
     let error = wallet_query
@@ -746,7 +746,7 @@ async fn read_only_wallet_query_reports_broadcast_disabled() -> eyre::Result<()>
         matches!(
             error,
             QueryError::EndpointCapabilityUnavailable {
-                capability: WALLET_BROADCAST_TRANSACTION_V1
+                capability: CHAIN_BROADCAST_TRANSACTION_V1
             }
         ),
         "unexpected read-only broadcast error: {error:?}"

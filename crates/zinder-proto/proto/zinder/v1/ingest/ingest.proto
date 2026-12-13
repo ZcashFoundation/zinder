@@ -4,7 +4,7 @@ package zinder.v1.ingest;
 
 import "zinder/v1/ops/readiness.proto";
 import "zinder/v1/ops/server_info.proto";
-import "zinder/v1/wallet/wallet.proto";
+import "zinder/v1/chain/chain.proto";
 
 // IngestControl ServerInfo request. Same shape as every Zinder ServerInfo;
 // orchestrators that probe the writer's identity and capability set use
@@ -14,7 +14,7 @@ message ServerInfoRequest {}
 // IngestControl ServerInfo response.
 //
 // Carries the cross-service `ops.ServerInfo` message. Operators probing
-// the writer get the same descriptor shape they get from WalletQuery,
+// the writer get the same descriptor shape they get from ChainIndex,
 // without the wallet-specific retention or reorg-window fields.
 message ServerInfoResponse {
   zinder.v1.ops.ServerInfo server_info = 1;
@@ -62,7 +62,7 @@ message WriterStatusResponse {
   // starts, or before it observes a node tip. Absent when the writer
   // has not committed a chain epoch yet, or while a parked writer can no
   // longer read its epoch.
-  optional zinder.v1.wallet.ChainView chain_view = 1;
+  optional zinder.v1.chain.ChainView chain_view = 1;
 
   // Stable public network name, such as "zcash-regtest". Carried outside
   // `chain_view` because it is known before the first commit.
@@ -420,33 +420,33 @@ service IngestControl {
   // Streams visible-tip chain-event history from the canonical writer.
   //
   // This private control stream exists so compatibility runtimes can observe
-  // best-block changes without opening a source connection. Settled and
-  // address-filtered streams belong to WalletQuery, not the writer control
-  // plane.
-  rpc VisibleChainEvents(zinder.v1.wallet.EventStreamStart) returns (stream zinder.v1.wallet.ChainEventEnvelope);
+  // best-block changes without opening a source connection. Settled streams
+  // belong to ChainIndex, and address-filtered streams to WalletIndex, not the
+  // writer control plane.
+  rpc VisibleChainEvents(zinder.v1.chain.EventStreamStart) returns (stream zinder.v1.chain.ChainEventEnvelope);
 
   // Returns a bounded snapshot of the writer's live mempool index.
   //
   // Secondary readers cannot observe the live in-process mempool index
   // through RocksDB-secondary catchup, so the wallet data plane proxies
   // mempool snapshots through this control RPC.
-  rpc MempoolSnapshot(zinder.v1.wallet.MempoolSnapshotRequest) returns (zinder.v1.wallet.MempoolSnapshotResponse);
+  rpc MempoolSnapshot(zinder.v1.chain.MempoolSnapshotRequest) returns (zinder.v1.chain.MempoolSnapshotResponse);
 
   // Returns one transaction from the writer's live mempool index. The
   // response uses the public wallet transaction-status shape so
-  // `WalletQuery.Transaction` can preserve one location contract across
+  // `ChainIndex.Transaction` can preserve one location contract across
   // canonical and transient state without scanning a snapshot. A miss is
   // NOT_FOUND with reason TRANSACTION_NOT_FOUND whose `chain_epoch_id`
   // metadata names the writer epoch the mempool view was coherent with, so
   // the query plane can pair it with a canonical miss at that same epoch.
-  rpc MempoolTransaction(MempoolTransactionRequest) returns (zinder.v1.wallet.TransactionStatusResponse);
+  rpc MempoolTransaction(MempoolTransactionRequest) returns (zinder.v1.chain.TransactionStatusResponse);
 
   // Streams mempool events from the writer's mempool event log.
-  rpc MempoolEvents(zinder.v1.wallet.MempoolEventsRequest) returns (stream zinder.v1.wallet.MempoolEventEnvelope);
+  rpc MempoolEvents(zinder.v1.chain.MempoolEventsRequest) returns (stream zinder.v1.chain.MempoolEventEnvelope);
 
   // Returns chain-wide value pool totals at the upstream node's tip by
   // calling `getblockchaininfo.valuePools`. The wallet data plane proxies
   // through this RPC because the wallet has no source handle.
-  rpc ChainValuePoolsAtTip(zinder.v1.wallet.ChainValuePoolsAtTipRequest)
-      returns (zinder.v1.wallet.ChainValuePoolsAtTipResponse);
+  rpc ChainValuePoolsAtTip(zinder.v1.chain.ChainValuePoolsAtTipRequest)
+      returns (zinder.v1.chain.ChainValuePoolsAtTipResponse);
 }

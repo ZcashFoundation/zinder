@@ -31,10 +31,10 @@ use zinder_client::{
 };
 use zinder_proto::{
     capabilities::{
-        WALLET_READ_COMPACT_BLOCK_RANGE_V2, WALLET_READ_COMPACT_BLOCK_RANGE_V3,
-        WALLET_READ_VISIBLE_TIP_PIN_V1, WALLET_READ_WIDE_COMPACT_BLOCK_RANGE_V1,
+        CHAIN_READ_COMPACT_BLOCK_RANGE_V2, CHAIN_READ_COMPACT_BLOCK_RANGE_V3,
+        CHAIN_READ_VISIBLE_TIP_PIN_V1, CHAIN_READ_WIDE_COMPACT_BLOCK_RANGE_V1,
     },
-    v1::wallet,
+    v1::chain,
 };
 
 use super::WalletRevision;
@@ -122,7 +122,7 @@ impl TestChain {
 
     /// Returns the epoch whose visible tip `tip` names, preferring the
     /// current one, or `u64::MAX` for a tip no epoch has.
-    fn pinned_epoch(&self, tip: &wallet::BlockTip) -> u64 {
+    fn pinned_epoch(&self, tip: &chain::BlockTip) -> u64 {
         [self.epoch(), EPOCH_ID]
             .into_iter()
             .find(|&epoch| {
@@ -134,7 +134,7 @@ impl TestChain {
 
     fn check_pin(
         &self,
-        at_visible_tip: Option<&wallet::BlockTip>,
+        at_visible_tip: Option<&chain::BlockTip>,
     ) -> std::result::Result<u64, Status> {
         let epoch = self.epoch();
         if at_visible_tip.is_some_and(|tip| self.pinned_epoch(tip) != epoch) {
@@ -161,7 +161,7 @@ fn expired_pin() -> Status {
 /// One `CompactBlocksInRange` request as the endpoint received it.
 type RecordedRange = (u32, u32, Option<u64>);
 
-/// A `WalletQuery` endpoint that answers every compact-block range at one
+/// A `ChainIndex` endpoint that answers every compact-block range at one
 /// epoch, refusing ranges wider than the bounded width unless it serves wide
 /// ranges, and records each range request.
 #[derive(Clone)]
@@ -242,19 +242,19 @@ impl RangeEndpoint {
             WalletRevision::WithCapabilities(
                 zinder_proto::CONTRACT_REVISION,
                 &[
-                    WALLET_READ_COMPACT_BLOCK_RANGE_V2,
-                    WALLET_READ_COMPACT_BLOCK_RANGE_V3,
-                    WALLET_READ_VISIBLE_TIP_PIN_V1,
-                    WALLET_READ_WIDE_COMPACT_BLOCK_RANGE_V1,
+                    CHAIN_READ_COMPACT_BLOCK_RANGE_V2,
+                    CHAIN_READ_COMPACT_BLOCK_RANGE_V3,
+                    CHAIN_READ_VISIBLE_TIP_PIN_V1,
+                    CHAIN_READ_WIDE_COMPACT_BLOCK_RANGE_V1,
                 ],
             )
         } else {
             WalletRevision::WithCapabilities(
                 zinder_proto::CONTRACT_REVISION,
                 &[
-                    WALLET_READ_COMPACT_BLOCK_RANGE_V2,
-                    WALLET_READ_COMPACT_BLOCK_RANGE_V3,
-                    WALLET_READ_VISIBLE_TIP_PIN_V1,
+                    CHAIN_READ_COMPACT_BLOCK_RANGE_V2,
+                    CHAIN_READ_COMPACT_BLOCK_RANGE_V3,
+                    CHAIN_READ_VISIBLE_TIP_PIN_V1,
                 ],
             )
         }
@@ -268,7 +268,7 @@ fn connect(endpoint: String, network: Network) -> Result<RemoteChainIndex> {
     })?)
 }
 
-fn chain_view(chain: &TestChain, epoch: u64) -> wallet::ChainView {
+fn chain_view(chain: &TestChain, epoch: u64) -> chain::ChainView {
     chain_view_reporting(chain, epoch, chain.tips(epoch))
 }
 
@@ -279,7 +279,7 @@ fn settled_tip_view(
     epoch: u64,
     settled: u32,
     contradicts: bool,
-) -> wallet::ChainView {
+) -> chain::ChainView {
     let tips = TestTips {
         settled,
         ..chain.tips(epoch)
@@ -296,19 +296,19 @@ fn settled_tip_view(
     header
 }
 
-fn chain_view_reporting(chain: &TestChain, epoch: u64, tips: TestTips) -> wallet::ChainView {
-    wallet::ChainView {
-        chain_epoch: Some(wallet::ChainEpoch {
+fn chain_view_reporting(chain: &TestChain, epoch: u64, tips: TestTips) -> chain::ChainView {
+    chain::ChainView {
+        chain_epoch: Some(chain::ChainEpoch {
             chain_epoch_id: epoch,
             network_name: zinder_core::wire::encode_zinder_native_chain_name(Network::ZcashRegtest)
                 .to_owned(),
             artifact_schema_version: 1,
             created_at_millis: 1_774_670_400_000,
-            visible_tip: Some(wallet::BlockTip {
+            visible_tip: Some(chain::BlockTip {
                 height: tips.visible,
                 hash: chain.hash(tips.visible, epoch),
             }),
-            settled_tip: Some(wallet::BlockTip {
+            settled_tip: Some(chain::BlockTip {
                 height: tips.settled,
                 hash: chain.hash(tips.settled, epoch),
             }),
@@ -331,18 +331,18 @@ fn wrong_fork_chunk(
     chain: &TestChain,
     epoch: u64,
     height: u32,
-) -> wallet::CompactBlocksInRangeChunk {
+) -> chain::CompactBlocksInRangeChunk {
     let mut chunk = block_chunk(chain, epoch, height);
-    if let Some(wallet::compact_blocks_in_range_chunk::Body::Item(block)) = &mut chunk.body {
+    if let Some(chain::compact_blocks_in_range_chunk::Body::Item(block)) = &mut chunk.body {
         block.block_hash = wrong_fork_hash(height);
     }
     chunk
 }
 
-fn block_chunk(chain: &TestChain, epoch: u64, height: u32) -> wallet::CompactBlocksInRangeChunk {
-    wallet::CompactBlocksInRangeChunk {
-        body: Some(wallet::compact_blocks_in_range_chunk::Body::Item(
-            wallet::CompactBlock {
+fn block_chunk(chain: &TestChain, epoch: u64, height: u32) -> chain::CompactBlocksInRangeChunk {
+    chain::CompactBlocksInRangeChunk {
+        body: Some(chain::compact_blocks_in_range_chunk::Body::Item(
+            chain::CompactBlock {
                 height,
                 block_hash: chain.hash(height, epoch),
                 previous_block_hash: if chain.wrong_parent_at == Some(height) {
@@ -352,14 +352,14 @@ fn block_chunk(chain: &TestChain, epoch: u64, height: u32) -> wallet::CompactBlo
                 },
                 time: height,
                 transactions: Vec::new(),
-                chain_metadata: Some(wallet::CompactChainMetadata::default()),
+                chain_metadata: Some(chain::CompactChainMetadata::default()),
             },
         )),
     }
 }
 
 impl NamedService for RangeEndpoint {
-    const NAME: &'static str = wallet::wallet_query_server::SERVICE_NAME;
+    const NAME: &'static str = chain::chain_index_server::SERVICE_NAME;
 }
 
 impl Service<http::Request<Body>> for RangeEndpoint {
@@ -376,22 +376,22 @@ impl Service<http::Request<Body>> for RangeEndpoint {
         Box::pin(async move {
             let path = request.uri().path().to_owned();
             Ok(match path.as_str() {
-                "/zinder.v1.wallet.WalletQuery/ServerInfo" => {
+                "/zinder.v1.chain.ChainIndex/ServerInfo" => {
                     tonic::server::Grpc::new(tonic_prost::ProstCodec::default())
                         .unary(endpoint.revision(), request)
                         .await
                 }
-                "/zinder.v1.wallet.WalletQuery/VisibleTipBlock" => {
+                "/zinder.v1.chain.ChainIndex/VisibleTipBlock" => {
                     tonic::server::Grpc::new(tonic_prost::ProstCodec::default())
                         .unary(VisibleTip(endpoint.chain), request)
                         .await
                 }
-                "/zinder.v1.wallet.WalletQuery/BlockIdBySelector" => {
+                "/zinder.v1.chain.ChainIndex/BlockIdBySelector" => {
                     tonic::server::Grpc::new(tonic_prost::ProstCodec::default())
                         .unary(BlockIdentity(endpoint.chain), request)
                         .await
                 }
-                "/zinder.v1.wallet.WalletQuery/SettledTipBlock" => {
+                "/zinder.v1.chain.ChainIndex/SettledTipBlock" => {
                     tonic::server::Grpc::new(tonic_prost::ProstCodec::default())
                         .unary(SettledTip(endpoint.chain), request)
                         .await
@@ -432,16 +432,16 @@ impl http_body::Body for WithoutTrailers {
 
 struct VisibleTip(TestChain);
 
-impl UnaryService<wallet::VisibleTipBlockRequest> for VisibleTip {
-    type Response = wallet::VisibleTipBlockResponse;
+impl UnaryService<chain::VisibleTipBlockRequest> for VisibleTip {
+    type Response = chain::VisibleTipBlockResponse;
     type Future = Ready<std::result::Result<Response<Self::Response>, Status>>;
 
-    fn call(&mut self, _: Request<wallet::VisibleTipBlockRequest>) -> Self::Future {
+    fn call(&mut self, _: Request<chain::VisibleTipBlockRequest>) -> Self::Future {
         let epoch = self.0.epoch();
         let tip = self.0.tips(epoch).visible;
-        ready(Ok(Response::new(wallet::VisibleTipBlockResponse {
+        ready(Ok(Response::new(chain::VisibleTipBlockResponse {
             chain_view: Some(chain_view(&self.0, epoch)),
-            visible_tip_block: Some(wallet::BlockId {
+            visible_tip_block: Some(chain::BlockId {
                 height: tip,
                 block_hash: self.0.hash(tip, epoch),
             }),
@@ -451,19 +451,19 @@ impl UnaryService<wallet::VisibleTipBlockRequest> for VisibleTip {
 
 struct SettledTip(TestChain);
 
-impl UnaryService<wallet::SettledTipBlockRequest> for SettledTip {
-    type Response = wallet::SettledTipBlockResponse;
+impl UnaryService<chain::SettledTipBlockRequest> for SettledTip {
+    type Response = chain::SettledTipBlockResponse;
     type Future = Ready<std::result::Result<Response<Self::Response>, Status>>;
 
-    fn call(&mut self, request: Request<wallet::SettledTipBlockRequest>) -> Self::Future {
+    fn call(&mut self, request: Request<chain::SettledTipBlockRequest>) -> Self::Future {
         ready(
             self.0
                 .check_pin(request.into_inner().at_visible_tip.as_ref())
                 .map(|epoch| {
                     let tip = self.0.tips(epoch).settled;
-                    Response::new(wallet::SettledTipBlockResponse {
+                    Response::new(chain::SettledTipBlockResponse {
                         chain_view: Some(chain_view(&self.0, epoch)),
-                        settled_tip_block: Some(wallet::BlockId {
+                        settled_tip_block: Some(chain::BlockId {
                             height: tip,
                             block_hash: self.0.hash(tip, epoch),
                         }),
@@ -475,13 +475,13 @@ impl UnaryService<wallet::SettledTipBlockRequest> for SettledTip {
 
 struct BlockIdentity(TestChain);
 
-impl UnaryService<wallet::BlockSelectorRequest> for BlockIdentity {
-    type Response = wallet::BlockIdResponse;
+impl UnaryService<chain::BlockSelectorRequest> for BlockIdentity {
+    type Response = chain::BlockIdResponse;
     type Future = Ready<std::result::Result<Response<Self::Response>, Status>>;
 
-    fn call(&mut self, request: Request<wallet::BlockSelectorRequest>) -> Self::Future {
+    fn call(&mut self, request: Request<chain::BlockSelectorRequest>) -> Self::Future {
         let request = request.into_inner();
-        let Some(wallet::block_selector::Selector::Height(height)) =
+        let Some(chain::block_selector::Selector::Height(height)) =
             request.selector.and_then(|selector| selector.selector)
         else {
             return ready(Err(Status::invalid_argument("expected a height selector")));
@@ -490,9 +490,9 @@ impl UnaryService<wallet::BlockSelectorRequest> for BlockIdentity {
             self.0
                 .check_pin(request.at_visible_tip.as_ref())
                 .map(|epoch| {
-                    Response::new(wallet::BlockIdResponse {
+                    Response::new(chain::BlockIdResponse {
                         chain_view: Some(chain_view(&self.0, epoch)),
-                        block_id: Some(wallet::BlockId {
+                        block_id: Some(chain::BlockId {
                             height,
                             block_hash: self.0.hash(height, epoch),
                         }),
@@ -503,15 +503,15 @@ impl UnaryService<wallet::BlockSelectorRequest> for BlockIdentity {
 }
 
 type RangeChunks = futures_util::stream::Iter<
-    std::vec::IntoIter<std::result::Result<wallet::CompactBlocksInRangeChunk, Status>>,
+    std::vec::IntoIter<std::result::Result<chain::CompactBlocksInRangeChunk, Status>>,
 >;
 
-impl ServerStreamingService<wallet::CompactBlocksInRangeRequest> for RangeEndpoint {
-    type Response = wallet::CompactBlocksInRangeChunk;
+impl ServerStreamingService<chain::CompactBlocksInRangeRequest> for RangeEndpoint {
+    type Response = chain::CompactBlocksInRangeChunk;
     type ResponseStream = RangeChunks;
     type Future = Ready<std::result::Result<Response<Self::ResponseStream>, Status>>;
 
-    fn call(&mut self, request: Request<wallet::CompactBlocksInRangeRequest>) -> Self::Future {
+    fn call(&mut self, request: Request<chain::CompactBlocksInRangeRequest>) -> Self::Future {
         let request = request.into_inner();
         let (start, end) = (request.start_height, request.end_height);
         let pin = request.at_visible_tip.as_ref();
@@ -611,12 +611,12 @@ impl RangeEndpoint {
         &self,
         epoch: u64,
         after_header: impl IntoIterator<
-            Item = std::result::Result<wallet::CompactBlocksInRangeChunk, Status>,
+            Item = std::result::Result<chain::CompactBlocksInRangeChunk, Status>,
         >,
     ) -> RangeChunks {
         let view = chain_view(&self.chain, epoch);
-        let header = wallet::CompactBlocksInRangeChunk {
-            body: Some(wallet::compact_blocks_in_range_chunk::Body::Header(view)),
+        let header = chain::CompactBlocksInRangeChunk {
+            body: Some(chain::compact_blocks_in_range_chunk::Body::Header(view)),
         };
         futures_util::stream::iter(
             std::iter::once(Ok(header))
@@ -629,7 +629,7 @@ impl RangeEndpoint {
         &self,
         (start, end): (u32, u32),
         epoch: u64,
-        header_view: wallet::ChainView,
+        header_view: chain::ChainView,
     ) -> RangeChunks {
         let retirement = self
             .chain
@@ -640,8 +640,8 @@ impl RangeEndpoint {
         } else {
             (end..=start).rev().collect()
         };
-        let header = wallet::CompactBlocksInRangeChunk {
-            body: Some(wallet::compact_blocks_in_range_chunk::Body::Header(
+        let header = chain::CompactBlocksInRangeChunk {
+            body: Some(chain::compact_blocks_in_range_chunk::Body::Header(
                 header_view,
             )),
         };

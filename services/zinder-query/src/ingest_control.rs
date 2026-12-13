@@ -21,8 +21,8 @@ use zinder_proto::{
         ServerInfoRequest, WriterStatusRequest, ingest_control_client::IngestControlClient,
     },
     v1::{
+        chain,
         ops::{ErrorReason, ReorgWindowExceededDetail, UpstreamNotReadyDetail},
-        wallet,
     },
     wire::chain_epoch_from_message,
 };
@@ -142,7 +142,7 @@ impl AdmittedIngestControl {
         let snapshot = match self
             .client()
             .mempool_snapshot(wallet_ingest_control_request(
-                wallet::MempoolSnapshotRequest {
+                chain::MempoolSnapshotRequest {
                     max_entries: 1,
                     from_cursor: Vec::new(),
                 },
@@ -192,8 +192,8 @@ pub fn wallet_ingest_control_request<T>(message: T) -> Request<T> {
 /// headers and an unrestricted subscription lifetime.
 #[must_use]
 pub fn wallet_mempool_events_request(
-    message: wallet::MempoolEventsRequest,
-) -> Request<wallet::MempoolEventsRequest> {
+    message: chain::MempoolEventsRequest,
+) -> Request<chain::MempoolEventsRequest> {
     let mut request = Request::new(message);
     let millis =
         u64::try_from(WALLET_INGEST_CONTROL_REQUEST_TIMEOUT.as_millis()).unwrap_or(u64::MAX);
@@ -207,7 +207,7 @@ pub fn wallet_mempool_events_request(
 #[cfg(test)]
 fn validate_health_observation(
     writer_status: &zinder_proto::v1::ingest::WriterStatusResponse,
-    snapshot: &wallet::MempoolSnapshotResponse,
+    snapshot: &chain::MempoolSnapshotResponse,
     expected_network: &str,
 ) -> Result<(), IngestControlHealthError> {
     let writer_epoch = validate_writer_status(writer_status, expected_network)?;
@@ -248,7 +248,7 @@ fn validate_writer_status(
 
 fn validate_snapshot_observation(
     writer_epoch: &ChainEpoch,
-    snapshot: &wallet::MempoolSnapshotResponse,
+    snapshot: &chain::MempoolSnapshotResponse,
     expected_network: &str,
 ) -> Result<(), IngestControlHealthError> {
     let snapshot_epoch_message = snapshot
@@ -451,9 +451,9 @@ mod tests {
     use tonic_types::{ErrorDetails, StatusExt as _};
     use zinder_core::Network;
     use zinder_proto::v1::{
+        chain,
         ingest::{WriterPhase, WriterStatusResponse},
         ops::UpstreamNotReadyDetail,
-        wallet,
     };
     use zinder_proto::{ZINDER_ERROR_DOMAIN, status_for_reason};
     use zinder_testkit::IngestControlFixture;
@@ -836,30 +836,30 @@ mod tests {
         }
     }
 
-    fn snapshot(epoch_id: u64, height: u32, hash_byte: &str) -> wallet::MempoolSnapshotResponse {
-        wallet::MempoolSnapshotResponse {
+    fn snapshot(epoch_id: u64, height: u32, hash_byte: &str) -> chain::MempoolSnapshotResponse {
+        chain::MempoolSnapshotResponse {
             chain_view: Some(chain_view(epoch_id, height, hash_byte)),
             source_tip: Some(block_tip(height, hash_byte)),
-            ..wallet::MempoolSnapshotResponse::default()
+            ..chain::MempoolSnapshotResponse::default()
         }
     }
 
-    fn chain_view(epoch_id: u64, height: u32, hash_byte: &str) -> wallet::ChainView {
-        wallet::ChainView {
-            chain_epoch: Some(wallet::ChainEpoch {
+    fn chain_view(epoch_id: u64, height: u32, hash_byte: &str) -> chain::ChainView {
+        chain::ChainView {
+            chain_epoch: Some(chain::ChainEpoch {
                 chain_epoch_id: epoch_id,
                 network_name: NETWORK.to_owned(),
                 artifact_schema_version: 1,
                 visible_tip: Some(block_tip(height, hash_byte)),
                 settled_tip: Some(block_tip(height, hash_byte)),
-                ..wallet::ChainEpoch::default()
+                ..chain::ChainEpoch::default()
             }),
-            ..wallet::ChainView::default()
+            ..chain::ChainView::default()
         }
     }
 
-    fn block_tip(height: u32, hash_byte: &str) -> wallet::BlockTip {
-        wallet::BlockTip {
+    fn block_tip(height: u32, hash_byte: &str) -> chain::BlockTip {
+        chain::BlockTip {
             height,
             hash: hash_byte.repeat(32),
         }

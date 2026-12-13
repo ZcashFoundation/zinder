@@ -87,7 +87,7 @@ Indexer TLS variables follow the same prefix (for example, `ZINDER_NODE_FALLBACK
 | Port | Serves | Reachable from |
 | --- | --- | --- |
 | `9067` | lightwalletd `CompactTxStreamer` gRPC (plaintext) | Platform/cluster private network |
-| `9102` | Native `WalletQuery` gRPC (plaintext) | Platform/cluster private network |
+| `9102` | Native `ChainIndex` and `WalletIndex` gRPC (plaintext) | Platform/cluster private network |
 | `9068` | `ExplorerQuery` gRPC (plaintext, `explorer` preset) | Platform/cluster private network |
 | `9070` | Cipherscan REST adapter (`explorer` preset) | Platform/cluster private network |
 | `9108` | Supervisor T=0 `/healthz`, `/readyz`, and aggregated `/metrics` | Private network + platform/cluster probes |

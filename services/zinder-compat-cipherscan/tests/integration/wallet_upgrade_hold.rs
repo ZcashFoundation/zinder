@@ -42,7 +42,7 @@ const HELD_AT: UpgradeNotDecodableDetail = UpgradeNotDecodableDetail {
 struct HeldWalletQuery;
 
 impl NamedService for HeldWalletQuery {
-    const NAME: &'static str = zinder_proto::v1::wallet::wallet_query_server::SERVICE_NAME;
+    const NAME: &'static str = zinder_proto::v1::chain::chain_index_server::SERVICE_NAME;
 }
 
 impl Service<http::Request<Body>> for HeldWalletQuery {

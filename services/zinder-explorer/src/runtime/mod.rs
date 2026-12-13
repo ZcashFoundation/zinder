@@ -86,7 +86,7 @@ pub struct Cli {
     /// Operational HTTP endpoint listen address for /healthz, /readyz, /metrics.
     #[arg(long = "ops-listen-addr")]
     pub ops_listen_addr: Option<SocketAddr>,
-    /// `WalletQuery` gRPC endpoint that backs the federated read paths.
+    /// `ChainIndex` gRPC endpoint that backs the federated read paths.
     /// Empty/unset disables every capability that needs upstream reads.
     #[arg(long = "wallet-query-endpoint")]
     pub wallet_query_endpoint: Option<String>,
@@ -339,7 +339,7 @@ async fn serve_explorer(
                 .with_grpc_web_transport(
                     explorer_config.grpc_web,
                     &explorer_config.cors_origins,
-                    SERVICE_NAME,
+                    &[SERVICE_NAME],
                 )
         },
     )?;
@@ -363,7 +363,7 @@ async fn serve_explorer(
         runtime.stopping(),
     );
     // The RocksDB Explorer has no channel to the canonical writer, so it
-    // learns the writer's upgrade hold from the `WalletQuery` it composes.
+    // learns the writer's upgrade hold from the `ChainIndex` it composes.
     let wallet_upgrade_hold = grpc_adapter
         .spawn_wallet_upgrade_hold_follower(composed_readiness.clone(), runtime.stopping());
     let tasks = supervised_tasks(

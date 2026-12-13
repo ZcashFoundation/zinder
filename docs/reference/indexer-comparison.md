@@ -37,7 +37,7 @@ On this page:
 | **Go lightwalletd** | Single-binary lightwalletd cache | You need a simple `CompactTxStreamer` cache with built-in TLS on Zebra, Zakura, or deprecated zcashd. | Follows one node with no failover; node-bound restores (`1.83 wallets/s` in Zebra benchmark) and fails at high concurrency. |
 | **Zingod** | Failover lightwalletd indexer | You need failover across up to 64 validators, built-in TLS, and cached shielded sync behind a pruned node. | Lacks `GetBlockNullifiers` and `Ping`; fails at `128–256` clients per IP; no full blocks or shared cross-process index. |
 | **ztreamer** | Zakura-coupled indexer | You run Zakura and want embedded single-process serving, maximum range throughput, or index replication. | Embedded mode and tests target Zakura only (Zebra/zcashd unverified, no failover, rejects Regtest in remote mode, no published v0.2.0 binaries/images). |
-| **Zinder** | Multi-protocol indexer (alpha) | You want lightwalletd gRPC, native `gRPC-Web` on each gRPC API, native `WalletQuery` (pinned epochs, resumable reorg events, outpoint spend status), optional Explorer views, validator failover, or verified edge snapshots. | Single-host `rocksdb` multi-process topology, non-resumable initial build before publication, and alpha stability. |
+| **Zinder** | Multi-protocol indexer (alpha) | You want lightwalletd gRPC, native `gRPC-Web` on each gRPC API, native `ChainIndex` and `WalletIndex` (pinned epochs, resumable reorg events, outpoint spend status), optional Explorer views, validator failover, or verified edge snapshots. | Single-host `rocksdb` multi-process topology, non-resumable initial build before publication, and alpha stability. |
 
 ## What each project is
 
@@ -210,10 +210,10 @@ Across all six projects, wallet keys, shielded scanning, signing, and invoice lo
 
 Among the reviewed projects, only Zinder offers these capabilities. The [Interfaces](#interfaces) and [Chain data](#chain-data) tables show each one.
 
-- **Native wallet API.** `WalletQuery` is a typed gRPC service beside the lightwalletd protocol. It includes the mined spender of a transparent outpoint.
+- **Native wallet API.** `ChainIndex` and `WalletIndex` are typed gRPC services beside the lightwalletd protocol. It includes the mined spender of a transparent outpoint.
 - **Pinned reads.** A client can pin several reads to one chain view.
 - **Resumable, reorg-aware events.** `ChainEvents` resumes from a cursor and sends `ChainReorged` when the chain reorganizes.
-- **Explorer API.** `ExplorerQuery` adds search and aggregate views across blocks, such as fees, pools, and supply. Search needs `zinder-explorer` with a `WalletQuery` endpoint. Aggregate views also need `zinder-materializer`.
+- **Explorer API.** `ExplorerQuery` adds search and aggregate views across blocks, such as fees, pools, and supply. Search needs `zinder-explorer` with a `ChainIndex` endpoint. Aggregate views also need `zinder-materializer`.
 
 ## Measured Mainnet workload behavior (Zebra 7.1.0, height 3,593,347)
 
@@ -309,7 +309,7 @@ Limits:
 
 Strengths:
 
-- Serves every vendored lightwalletd method (plus native `gRPC-Web` on each gRPC listener when `browser_origins` is set in `0.32.0`, and by default on unreleased `main` with browser CORS in `cors_origins`), alongside native `WalletQuery` (epoch-pinned reads, resumable reorg-aware `ChainEvents`, and `TransparentOutpointSpendStatus`) and optional `zinder-explorer` search and aggregate views.
+- Serves every vendored lightwalletd method (plus native `gRPC-Web` on each gRPC listener when `browser_origins` is set in `0.32.0`, and by default on unreleased `main` with browser CORS in `cors_origins`), alongside native `ChainIndex` and `WalletIndex` (epoch-pinned reads, resumable reorg-aware `ChainEvents`, and `TransparentOutpointSpendStatus`) and optional `zinder-explorer` search and aggregate views.
 - Runs several serving processes over one host's stores. [Measured Mainnet workload behavior](#measured-mainnet-workload-behavior-zebra-710-height-3593347) has range and restore results.
 - Fails over across ordered validators (`[node]` + `[node_fallbacks.N]`), stays ready during node outages while reporting `served_epoch_age_seconds`, and supports verified edge-snapshot bootstrap ([ADR-0024](../adrs/0024-verified-edge-snapshot-bootstrap.md)) and coherent private backups ([private-backups.md](../runbooks/private-backups.md)).
 
@@ -319,7 +319,7 @@ Limits:
 - Single-host `rocksdb` multi-process topology today (`postgres` horizontal serving is decided in [ADR-0004](../adrs/0004-storage-and-deployment-topologies.md), not implemented); public range endpoints need [memory headroom for settled-segment scans](../runbooks/deploying.md#step-3-size-your-host).
 - Initial builds restart from scratch if interrupted before publication, and building a store needs an archive validator. An existing store can follow a pruned validator that retains enough history.
 - Readers stop 5 minutes after ingest stops, by default (`storage.serving_pair_staleness_ceiling_ms`).
-- Built-in PEM TLS is opt-in for WalletQuery, lightwalletd compatibility, and ExplorerQuery ([Public gRPC TLS](configuration.md#public-grpc-tls)). WalletQuery can require client certificates, and ExplorerQuery can require a bearer token.
+- Built-in PEM TLS is opt-in for the native query listener, lightwalletd compatibility, and ExplorerQuery ([Public gRPC TLS](configuration.md#public-grpc-tls)). The native query listener can require client certificates, and ExplorerQuery can require a bearer token.
 - Lightwalletd client authentication, managed certificate issuance, HTTP/3, and per-client request-rate limits belong at an edge proxy.
 - Full blocks require `storage.raw_blob_policy = "all"`. Explorer views require `zinder-materializer` and `zinder-explorer`.
 
@@ -374,13 +374,13 @@ The tables reflect Zinder `0.32.0` (`ec54937`, reviewed 2026-11-30) alongside Go
 
 [^zakura-events]: `NonFinalizedStateChange` resumes from known tips, sends no revert events, and keeps no durable cursor ([indexer.proto](https://github.com/zakura-core/zakura/blob/dd25aa429cd97eb1af903b7bc6375fe208132015/crates/zakura-rpc/proto/indexer.proto#L74-L87)).
 
-[^zinder-retention]: Through `WalletQuery.ChainEvents`, retaining 168 hours of events by default ([chain-events.md](../architecture/chain-events.md#retention), [retention.rs](../../crates/zinder-runtime/src/sections/retention.rs#L21)).
+[^zinder-retention]: Through `ChainIndex.ChainEvents`, retaining 168 hours of events by default ([chain-events.md](../architecture/chain-events.md#retention), [retention.rs](../../crates/zinder-runtime/src/sections/retention.rs#L21)).
 
 [^zingod-pinned]: Zingod pins one snapshot per request or stream only ([service.rs](https://github.com/zingolabs/zingod/blob/3664ce0bbea3f1945c84c8730359795b84959ed2/packages/zingod-grpc/src/service.rs#L5-L6)).
 
 [^zinder-pinned]: A pinned chain view stays readable for 60 seconds by default after a newer epoch replaces it, and for up to 300 seconds with `query.epoch_pin_retention_seconds` ([configuration.md](configuration.md#environment-variables), [wallet_serving_pair_publisher.rs](../../services/zinder-query/src/wallet_serving_pair_publisher.rs#L103-L111)).
 
-[^zinder-explorer]: Canonical-only displaced-block RPCs (`DisplacedBlockHistory`, `DisplacedBlockDetail`) read `RocksDbCanonicalSecondary` directly once canonical ingest is `READY`; `BlockDetail`, `BlockProductionSeries`, `BlockProductionInTimeRange`, `BlockTransactions`, `CommitmentRootSearch`, fee/flow/ranking analytics, and Cipherscan REST compat additionally require `zinder-materializer` views (qualified by catch-up and backfill coverage) and/or `WalletQuery` under `zinder serve --preset explorer` ([explorer-plane.md](../architecture/explorer-plane.md#turn-it-on)).
+[^zinder-explorer]: Canonical-only displaced-block RPCs (`DisplacedBlockHistory`, `DisplacedBlockDetail`) read `RocksDbCanonicalSecondary` directly once canonical ingest is `READY`; `BlockDetail`, `BlockProductionSeries`, `BlockProductionInTimeRange`, `BlockTransactions`, `CommitmentRootSearch`, fee/flow/ranking analytics, and Cipherscan REST compat additionally require `zinder-materializer` views (qualified by catch-up and backfill coverage) and/or `ChainIndex` under `zinder serve --preset explorer` ([explorer-plane.md](../architecture/explorer-plane.md#turn-it-on)).
 
 [^ztr-replicator]: Replicator gRPC on the lightwalletd gRPC listener plus `export-snapshot` ([launcher.rs](https://github.com/zcashlabs/ztreamer/blob/498258159d868d5592ff44c75e9b311353d51e35/crates/daemon/src/launcher.rs#L183-L192), [replicate.proto](https://github.com/zcashlabs/ztreamer/blob/498258159d868d5592ff44c75e9b311353d51e35/crates/protocol/proto/ztreamer/replicate.proto#L9-L16)).
 
@@ -392,7 +392,7 @@ The tables reflect Zinder `0.32.0` (`ec54937`, reviewed 2026-11-30) alongside Go
 
 [^zinder-taddr-mode]: Local in `wallet` and `explorer` presets (`zinder-projector`); forwarded to the node in `light-wallet` preset ([ADR-0023](../adrs/0023-deployment-profiles.md), [lightwalletd-compatibility.md](lightwalletd-compatibility.md#node-forwarded-reads)).
 
-[^zinder-outpoint]: Through native `WalletQuery.TransparentOutpointSpendStatus` ([wallet.proto](../../crates/zinder-proto/proto/zinder/v1/wallet/wallet.proto#L1705-L1706)).
+[^zinder-outpoint]: Through native `WalletIndex.TransparentOutpointSpendStatus` ([wallet.proto](../../crates/zinder-proto/proto/zinder/v1/wallet/wallet.proto#L1705-L1706)).
 
 [^zebra-miner]: `getblocktemplate` needs `mining.miner_address` (unset by default); `submitblock` works without it ([get_block_template.rs](https://github.com/ZcashFoundation/zebra/blob/86f3ac7e4dcf7644a88222b8678790ed68734e63/zebra-rpc/src/methods/types/get_block_template.rs#L513-L517), [mining.rs](https://github.com/ZcashFoundation/zebra/blob/86f3ac7e4dcf7644a88222b8678790ed68734e63/zebra-rpc/src/config/mining.rs#L34-L41)).
 
@@ -508,7 +508,7 @@ The tables reflect Zinder `0.32.0` (`ec54937`, reviewed 2026-11-30) alongside Go
 
 [^ztr-auth]: No client authentication on the lightwalletd/Replicator listener ([README.md](https://github.com/zcashlabs/ztreamer/blob/498258159d868d5592ff44c75e9b311353d51e35/README.md#L81-L95)).
 
-[^zinder-auth]: The lightwalletd compatibility listener has no client authentication. `WalletQuery` can require client certificates ([Public gRPC TLS](configuration.md#public-grpc-tls)), and `ExplorerQuery` can require a bearer token ([Explorer opt-in](../architecture/explorer-plane.md#turn-it-on)).
+[^zinder-auth]: The lightwalletd compatibility listener has no client authentication. The native query listener can require client certificates ([Public gRPC TLS](configuration.md#public-grpc-tls)), and `ExplorerQuery` can require a bearer token ([Explorer opt-in](../architecture/explorer-plane.md#turn-it-on)).
 
 [^zinder-explorer-auth]: `zinder-explorer` can require a bearer token for application RPCs. [Explorer opt-in](../architecture/explorer-plane.md#turn-it-on).
 
@@ -582,4 +582,4 @@ The tables reflect Zinder `0.32.0` (`ec54937`, reviewed 2026-11-30) alongside Go
 
 [^lwd-reorg]: Cache truncates internally; `GetBlockRange` may return `ABORTED` during repair ([common.go](https://github.com/zcash/lightwalletd/blob/f8fe2cca7ede03b1f06b1d637a2ab467d151b79d/common/common.go#L746-L756)).
 
-[^zinder-reorg]: `ChainReorged` arrives on `WalletQuery.ChainEvents`; reorgs deeper than the 1,000-block window park `zinder-ingest` and readers refuse requests with `REORG_WINDOW_EXCEEDED` ([chain-events.md](../architecture/chain-events.md#event-contents), [ADR-0010](../adrs/0010-reorg-window-and-displaced-blocks.md), [lightwalletd-compatibility.md](lightwalletd-compatibility.md#getblockrange-and-getblockrangenullifiers)).
+[^zinder-reorg]: `ChainReorged` arrives on `ChainIndex.ChainEvents`; reorgs deeper than the 1,000-block window park `zinder-ingest` and readers refuse requests with `REORG_WINDOW_EXCEEDED` ([chain-events.md](../architecture/chain-events.md#event-contents), [ADR-0010](../adrs/0010-reorg-window-and-displaced-blocks.md), [lightwalletd-compatibility.md](lightwalletd-compatibility.md#getblockrange-and-getblockrangenullifiers)).

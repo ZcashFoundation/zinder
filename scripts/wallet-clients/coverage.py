@@ -17,9 +17,12 @@ from coverage_evidence import digest, interrupted_actions, load, native_expiry_a
 ROOT = Path(__file__).resolve().parents[2]
 BASELINE = Path(__file__).with_name("coverage-v0.22.0.json")
 PROTOCOLS = {
-    "lightwalletd": ("compat/lightwalletd/service.proto", "CompactTxStreamer"),
-    "native-wallet-query": ("zinder/v1/wallet/wallet.proto", "WalletQuery"),
+    "lightwalletd": (("compat/lightwalletd/service.proto", "CompactTxStreamer"),),
+    "native-wallet-query": (("zinder/v1/chain/chain.proto", "ChainIndex"),
+                            ("zinder/v1/wallet/wallet.proto", "WalletIndex")),
 }
+# Releases before the native service split serve one `WalletQuery` service.
+UNSPLIT_NATIVE = (("zinder/v1/wallet/wallet.proto", "WalletQuery"),)
 GATE = runpy.run_path(str(ROOT / "scripts/run-wallet-lifecycle.py"))
 STEPS = GATE["STEPS"]
 QUALIFICATIONS = ("target_endpoint_certified", "transaction_linkage_certified",
@@ -42,13 +45,27 @@ def selected_release(tag, revision=None):
     return release_identity(tag, commit)
 
 
+def proto_path(revision, source):
+    return f"{revision}:crates/zinder-proto/proto/{source}"
+
+
+def service_methods(revision, source, service):
+    proto = git("show", proto_path(revision, source))
+    body = re.search(r"^service " + service + r"\s*\{(.*?)^\}", proto, re.M | re.S)
+    require(body, f"missing service {service}")
+    return re.findall(r"^\s*rpc\s+(\w+)\s*\(", body[1], re.M)
+
+
 def inventories(revision):
+    split = subprocess.run(["git", "-C", str(ROOT), "cat-file", "-e",
+                            proto_path(revision, "zinder/v1/chain/chain.proto")],
+                           capture_output=True).returncode == 0
     result = {}
-    for interface, (source, service) in PROTOCOLS.items():
-        proto = git("show", f"{revision}:crates/zinder-proto/proto/{source}")
-        body = re.search(r"^service " + service + r"\s*\{(.*?)^\}", proto, re.M | re.S)
-        require(body, f"missing service {service}")
-        result[interface] = sorted(re.findall(r"^\s*rpc\s+(\w+)\s*\(", body[1], re.M))
+    for interface, services in PROTOCOLS.items():
+        if interface == "native-wallet-query" and not split:
+            services = UNSPLIT_NATIVE
+        result[interface] = sorted(method for source, service in services
+                                   for method in service_methods(revision, source, service))
     return result
 
 

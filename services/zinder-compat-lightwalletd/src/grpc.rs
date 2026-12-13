@@ -1157,7 +1157,7 @@ where
 const EMPTY_BALANCE_ADDRESSES: &str = "addresses list must not be empty";
 
 const POST_QUANTUM_ADDRESS_UNIMPLEMENTED: &str = "this lightwalletd endpoint does not serve \
-     this post-quantum transparent address; use the native WalletQuery API";
+     this post-quantum transparent address; use the native WalletIndex API";
 
 /// Parses a receivable address with the lightwalletd validation messages.
 fn parse_compat_receivable_address(
@@ -2744,7 +2744,7 @@ fn canonical_transaction_timeout() -> Status {
 ///
 /// A read refused for want of a forwarded-read slot is `UNAVAILABLE`, as a
 /// full block-range or tree-state rebuild limit is, so a wallet retries every
-/// admission limit the same way. Native `WalletQuery` keeps
+/// admission limit the same way. Native `ChainIndex` keeps
 /// `RESOURCE_EXHAUSTED` with its typed reason.
 fn forwarded_read_status(error: &QueryError) -> Status {
     if matches!(error, QueryError::ForwardedReadLimitReached { .. }) {

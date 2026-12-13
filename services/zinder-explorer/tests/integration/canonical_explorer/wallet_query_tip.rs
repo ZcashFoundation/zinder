@@ -25,11 +25,12 @@ use tonic_types::StatusExt as _;
 use zinder_core::Network;
 use zinder_explorer::runtime::{ExplorerConfigOverrides, load_explorer_config, serve_supervised};
 use zinder_explorer::{ExplorerQueryGrpcAdapter, ExplorerServerInfoSettings};
+use zinder_proto::v1::chain::VisibleTipBlockRequest;
+use zinder_proto::v1::chain::chain_index_client::ChainIndexClient;
 use zinder_proto::v1::explorer::{
     BlockDetailRequest, block_detail_request, explorer_query_client::ExplorerQueryClient,
 };
 use zinder_proto::v1::ops::UpgradeNotDecodableDetail;
-use zinder_proto::v1::wallet::{VisibleTipBlockRequest, wallet_query_client::WalletQueryClient};
 use zinder_query::{
     RocksDbCanonicalReader, RocksDbWalletReader, WalletServingPairSlot, WalletServingReadPair,
 };
@@ -124,7 +125,7 @@ struct DelayedUnconfirmedWalletQuery {
 }
 
 impl NamedService for DelayedUnconfirmedWalletQuery {
-    const NAME: &'static str = zinder_proto::v1::wallet::wallet_query_server::SERVICE_NAME;
+    const NAME: &'static str = zinder_proto::v1::chain::chain_index_server::SERVICE_NAME;
 }
 
 impl Service<http::Request<Body>> for DelayedUnconfirmedWalletQuery {
@@ -311,7 +312,7 @@ async fn spawn_follower(
         FOLLOW_INTERVAL,
         stopping.clone(),
         move || {
-            let mut wallet = WalletQueryClient::new(wallet_channel.clone());
+            let mut wallet = ChainIndexClient::new(wallet_channel.clone());
             async move {
                 wallet
                     .visible_tip_block(VisibleTipBlockRequest::default())

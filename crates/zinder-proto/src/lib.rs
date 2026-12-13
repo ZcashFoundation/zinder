@@ -26,14 +26,14 @@ pub use error_policy::{
 /// existing wire surface are revised in place. Consumers require the minimum
 /// revision they implement and may accept newer revisions when the server's
 /// advertised capabilities satisfy their requirements.
-pub const CONTRACT_REVISION: u32 = 19;
+pub const CONTRACT_REVISION: u32 = 20;
 
-/// Most heights one bounded `WalletQuery` range request may name.
+/// Most heights one bounded `ChainIndex` range request may name.
 ///
 /// From [`CONTRACT_REVISION`] 17, `CompactNullifiersInRange` and
 /// `FullBlocksInRange` are always bounded, and `CompactBlocksInRange` is
 /// bounded only on a server that does not advertise
-/// [`capabilities::WALLET_READ_WIDE_COMPACT_BLOCK_RANGE_V1`]. Earlier
+/// [`capabilities::CHAIN_READ_WIDE_COMPACT_BLOCK_RANGE_V1`]. Earlier
 /// revisions bound every native range method. A bounded server refuses a wider
 /// range with `BLOCK_RANGE_TOO_LARGE`.
 pub const BOUNDED_RANGE_MAX_BLOCKS: NonZeroU32 = NonZeroU32::MIN.saturating_add(999);
@@ -141,7 +141,32 @@ pub mod v1 {
         ));
     }
 
-    /// Native wallet and wallet-like application protocol messages.
+    /// Native chain protocol: the `ChainIndex` service and the chain, block,
+    /// transaction, tree-state, event, and mempool messages it shares with
+    /// every other native service.
+    pub mod chain {
+        #![allow(
+            clippy::allow_attributes_without_reason,
+            clippy::default_trait_access,
+            clippy::derive_partial_eq_without_eq,
+            clippy::disallowed_names,
+            clippy::doc_markdown,
+            clippy::large_enum_variant,
+            clippy::missing_fields_in_debug,
+            clippy::must_use_candidate,
+            clippy::too_many_lines,
+            missing_docs,
+            reason = "Generated protobuf code mirrors owned schemas."
+        )]
+
+        include!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/generated/zinder.v1.chain.rs"
+        ));
+    }
+
+    /// Native wallet projection protocol: the `WalletIndex` service and its
+    /// transparent-address and outpoint messages.
     pub mod wallet {
         #![allow(
             clippy::allow_attributes_without_reason,

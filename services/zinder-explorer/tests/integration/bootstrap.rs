@@ -39,6 +39,7 @@ use zinder_proto::capabilities::{
     EXPLORER_TRANSACTION_FEES_V1, EXPLORER_TRANSPARENT_ADDRESS_DELTAS_V2,
     EXPLORER_VALUE_POOL_BALANCE_HISTORY_V1, EXPLORER_VALUE_POOL_SUMMARY_V1,
 };
+use zinder_proto::v1::chain::{MaterializedViewHealth, MaterializedViewStatus};
 use zinder_proto::v1::explorer::{
     BlockActivityDistributionRequest, BlockSummariesInRangeRequest, BlockSummary,
     BlockSummaryRecord, ChainReorgHistoryRequest, MempoolEventCountsRequest,
@@ -47,14 +48,11 @@ use zinder_proto::v1::explorer::{
     TransparentDeltaKind, UnavailableReason, explorer_query_client::ExplorerQueryClient,
 };
 use zinder_proto::v1::ops::ErrorReason;
-use zinder_proto::v1::wallet::{
-    AddressLookup, MaterializedViewHealth, MaterializedViewStatus,
-    address_lookup::Selector as AddressSelector,
-};
+use zinder_proto::v1::wallet::{AddressLookup, address_lookup::Selector as AddressSelector};
 use zinder_proto::wire::{TRANSPARENT_DELTA_KIND_RECEIVED_BYTE, TRANSPARENT_DELTA_KIND_SPENT_BYTE};
 use zinder_query::{
-    AdmittedIngestControl, RocksDbCanonicalReader, RocksDbWalletReader, WalletEndpointMetadata,
-    WalletQueryGrpcAdapter, WalletServingPairSlot, WalletServingQuery, WalletServingReadPair,
+    AdmittedIngestControl, NativeIndexGrpcAdapter, RocksDbCanonicalReader, RocksDbWalletReader,
+    WalletEndpointMetadata, WalletServingPairSlot, WalletServingQuery, WalletServingReadPair,
 };
 use zinder_runtime::{
     BearerToken, BearerTokenClientInterceptor, MAX_DECODING_MESSAGE_BYTES, ResponseCompression,
@@ -861,10 +859,10 @@ async fn spawn_wallet_query_server(
     );
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let addr = listener.local_addr()?;
-    let adapter = WalletQueryGrpcAdapter::new(wallet_query, WalletEndpointMetadata::default());
+    let adapter = NativeIndexGrpcAdapter::new(wallet_query, WalletEndpointMetadata::default());
     let handle = tokio::spawn(async move {
         tonic::transport::Server::builder()
-            .add_service(adapter.into_server())
+            .add_routes(adapter.into_routes())
             .serve_with_incoming(TcpListenerStream::new(listener))
             .await
     });
@@ -1189,7 +1187,7 @@ fn assert_overview_wallet_fields_from_production_endpoint(
     );
     assert_eq!(
         response.value_pools,
-        [] as [zinder_proto::v1::wallet::ChainValuePool; 0]
+        [] as [zinder_proto::v1::chain::ChainValuePool; 0]
     );
     let freshness = response
         .freshness
@@ -1373,7 +1371,7 @@ async fn await_with_retry(addr: std::net::SocketAddr) -> Result<Channel> {
 /// path the overview-snapshot coherence assertions read.
 fn freshness_visible_tip(
     freshness: &zinder_proto::v1::explorer::ExplorerFreshness,
-) -> Result<zinder_proto::v1::wallet::BlockTip> {
+) -> Result<zinder_proto::v1::chain::BlockTip> {
     freshness
         .chain_view
         .as_ref()

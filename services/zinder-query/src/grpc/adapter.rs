@@ -1,10 +1,11 @@
-//! Native gRPC adapter for wallet query reads.
+//! Native gRPC adapter that serves `ChainIndex` and `WalletIndex` from one
+//! composed query.
 
-use std::{num::NonZeroU32, pin::Pin, time::Instant};
+use std::{num::NonZeroU32, pin::Pin, sync::Arc, time::Instant};
 
 use tokio_stream::{self as stream, Stream, StreamExt as _, wrappers::ReceiverStream};
 use tokio_util::sync::CancellationToken;
-use tonic::{Code, Request, Response, Status, codec::CompressionEncoding};
+use tonic::{Code, Request, Response, Status, codec::CompressionEncoding, service::Routes};
 use tonic_types::ErrorDetails;
 use zinder_core::wire::{
     decode_rpc_block_hash_hex, decode_rpc_transaction_id_hex, decode_zinder_native_chain_name,
@@ -18,9 +19,10 @@ use zinder_core::{
 use zinder_proto::{
     capabilities, status_for_reason, status_with_reason,
     v1::{
+        chain::{self, chain_index_server},
         ingest::{MempoolTransactionRequest, ingest_control_client::IngestControlClient},
         ops::ErrorReason,
-        wallet::{self, wallet_query_server},
+        wallet::{self, wallet_index_server},
     },
     wire::{
         CHAIN_EVENT_FAMILY_HEADER, TransactionAbsence, chain_epoch_pin_from_message,
@@ -71,12 +73,12 @@ use super::shutdown_stream::end_on_shutdown;
 use super::status_from_query_error;
 
 type WalletGrpcStream<Message> = Pin<Box<dyn Stream<Item = Result<Message, Status>> + Send>>;
-type ChainEventsStream = WalletGrpcStream<wallet::ChainEventEnvelope>;
-type MempoolEventsStream = WalletGrpcStream<wallet::MempoolEventEnvelope>;
+type ChainEventsStream = WalletGrpcStream<chain::ChainEventEnvelope>;
+type MempoolEventsStream = WalletGrpcStream<chain::MempoolEventEnvelope>;
 type TransparentUnspentOutputsStream = WalletGrpcStream<wallet::TransparentUnspentOutputsChunk>;
 type TransparentAddressTxIdsStream = WalletGrpcStream<wallet::TransparentAddressTxIdsChunk>;
-type CompactBlocksInRangeStream = WalletGrpcStream<wallet::CompactBlocksInRangeChunk>;
-type FullBlocksInRangeStream = WalletGrpcStream<wallet::FullBlocksInRangeChunk>;
+type CompactBlocksInRangeStream = WalletGrpcStream<chain::CompactBlocksInRangeChunk>;
+type FullBlocksInRangeStream = WalletGrpcStream<chain::FullBlocksInRangeChunk>;
 
 const TRANSACTION_NOT_FOUND_IN_CHAIN: &str =
     "transaction is not in the canonical chain of the requested epoch";
@@ -87,7 +89,7 @@ const TRANSACTION_NOT_FOUND_IN_CHAIN_OR_MEMPOOL: &str =
 async fn mempool_transaction(
     mut client: AuthenticatedIngestControlClient,
     transaction_id: TransactionId,
-) -> Result<wallet::TransactionStatusResponse, Status> {
+) -> Result<chain::TransactionStatusResponse, Status> {
     let started_at = Instant::now();
     let proxy_outcome = client
         .mempool_transaction(wallet_ingest_control_request(MempoolTransactionRequest {
@@ -112,7 +114,7 @@ async fn mempool_transaction_after_canonical_miss(
     client: AuthenticatedIngestControlClient,
     transaction_id: TransactionId,
     chain_epoch: ChainEpoch,
-) -> Result<wallet::TransactionStatusResponse, Status> {
+) -> Result<chain::TransactionStatusResponse, Status> {
     let status = match mempool_transaction(client, transaction_id).await {
         Ok(response) => return Ok(response),
         Err(status) => status,
@@ -160,28 +162,52 @@ async fn mempool_transaction_below_history_floor(
     client: AuthenticatedIngestControlClient,
     transaction_id: TransactionId,
     history_floor: Status,
-) -> Result<wallet::TransactionStatusResponse, Status> {
+) -> Result<chain::TransactionStatusResponse, Status> {
     match mempool_transaction(client, transaction_id).await {
         Err(status) if status.code() == Code::NotFound => Err(history_floor),
         outcome => outcome,
     }
 }
 
-/// gRPC adapter for a [`WalletQueryApi`] implementation.
+/// gRPC adapter that serves `ChainIndex` and `WalletIndex` over one
+/// [`WalletQueryApi`] implementation.
 ///
 /// The adapter owns no live-provider configuration or connection state. Its
 /// query was fully composed before this protocol boundary was constructed.
+/// Both services share the adapter, so a pin taken from either one names the
+/// same served view.
 #[derive(Clone, Debug)]
-pub struct WalletQueryGrpcAdapter<QueryApi> {
+pub struct NativeIndexGrpcAdapter<QueryApi> {
     query_api: QueryApi,
-    server_info: wallet::WalletServerInfo,
+    server_info: chain::IndexServerInfo,
     traffic_readiness: Option<Readiness>,
     shutdown: Option<CancellationToken>,
     compact_block_streams: CompactBlockStreamLimit,
     response_compression: ResponseCompression,
 }
 
-impl<QueryApi: WalletQueryApi> WalletQueryGrpcAdapter<QueryApi> {
+/// The `ChainIndex` and `WalletIndex` servers built from one
+/// [`NativeIndexGrpcAdapter`], for a listener that serves them side by side.
+#[derive(Clone, Debug)]
+pub struct NativeIndexServers<Adapter> {
+    /// The `zinder.v1.chain.ChainIndex` server.
+    pub chain: RepeatedFieldGuard<chain_index_server::ChainIndexServer<Adapter>>,
+    /// The `zinder.v1.wallet.WalletIndex` server.
+    pub wallet: RepeatedFieldGuard<wallet_index_server::WalletIndexServer<Adapter>>,
+}
+
+impl<Adapter> NativeIndexServers<Adapter>
+where
+    Adapter: chain_index_server::ChainIndex + wallet_index_server::WalletIndex,
+{
+    /// Routes both services, for a server that needs no per-service layers.
+    #[must_use]
+    pub fn into_routes(self) -> Routes {
+        Routes::new(self.chain).add_service(self.wallet)
+    }
+}
+
+impl<QueryApi: WalletQueryApi> NativeIndexGrpcAdapter<QueryApi> {
     /// Creates a gRPC adapter over a wallet query API with the deployment's
     /// `ServerCapabilities` descriptor.
     #[must_use]
@@ -266,26 +292,51 @@ impl<QueryApi: WalletQueryApi> WalletQueryGrpcAdapter<QueryApi> {
     /// while the canonical writer holds below a block it cannot decode.
     fn admit_chain_tip_answer(&self, method: &'static str) -> Result<(), Status> {
         self.traffic_readiness.as_ref().map_or(Ok(()), |readiness| {
-            readiness.admit_chain_tip_answer(WalletRpcMetricsLayer::WalletQuery, method)
+            readiness.admit_chain_tip_answer(WalletRpcMetricsLayer::NativeIndex, method)
         })
     }
 
-    /// Wraps this adapter in the generated tonic server type, behind the
-    /// pre-decode bounds of [`WALLET_QUERY_FIELD_LIMITS`](super::WALLET_QUERY_FIELD_LIMITS).
+    /// Wraps this adapter in the generated `ChainIndex` and `WalletIndex`
+    /// servers, behind the pre-decode bounds of
+    /// [`CHAIN_INDEX_FIELD_LIMITS`](super::CHAIN_INDEX_FIELD_LIMITS) and
+    /// [`WALLET_INDEX_FIELD_LIMITS`](super::WALLET_INDEX_FIELD_LIMITS).
     #[must_use]
-    pub fn into_server(self) -> RepeatedFieldGuard<wallet_query_server::WalletQueryServer<Self>>
+    pub fn into_servers(self) -> NativeIndexServers<Self>
     where
-        Self: wallet_query_server::WalletQuery,
+        Self: chain_index_server::ChainIndex + wallet_index_server::WalletIndex,
     {
         let response_compression = self.response_compression;
-        let server = response_compression.encodings().fold(
-            wallet_query_server::WalletQueryServer::new(self)
+        let adapter = Arc::new(self);
+        let chain = response_compression.encodings().fold(
+            chain_index_server::ChainIndexServer::from_arc(Arc::clone(&adapter))
                 .accept_compressed(CompressionEncoding::Gzip)
                 .accept_compressed(CompressionEncoding::Zstd)
                 .max_decoding_message_size(zinder_runtime::MAX_DECODING_MESSAGE_BYTES),
-            wallet_query_server::WalletQueryServer::send_compressed,
+            chain_index_server::ChainIndexServer::send_compressed,
         );
-        RepeatedFieldGuard::new(server, super::WALLET_QUERY_FIELD_LIMITS).with_request_compression()
+        let wallet = response_compression.encodings().fold(
+            wallet_index_server::WalletIndexServer::from_arc(adapter)
+                .accept_compressed(CompressionEncoding::Gzip)
+                .accept_compressed(CompressionEncoding::Zstd)
+                .max_decoding_message_size(zinder_runtime::MAX_DECODING_MESSAGE_BYTES),
+            wallet_index_server::WalletIndexServer::send_compressed,
+        );
+        NativeIndexServers {
+            chain: RepeatedFieldGuard::new(chain, super::CHAIN_INDEX_FIELD_LIMITS)
+                .with_request_compression(),
+            wallet: RepeatedFieldGuard::new(wallet, super::WALLET_INDEX_FIELD_LIMITS)
+                .with_request_compression(),
+        }
+    }
+
+    /// Routes both native services, for a server that needs no per-service
+    /// layers.
+    #[must_use]
+    pub fn into_routes(self) -> Routes
+    where
+        Self: chain_index_server::ChainIndex + wallet_index_server::WalletIndex,
+    {
+        self.into_servers().into_routes()
     }
 
     fn decode_address_batch(
@@ -329,7 +380,7 @@ impl<QueryApi: WalletQueryApi> WalletQueryGrpcAdapter<QueryApi> {
     fn epoch_pin(
         &self,
         at_epoch_id: Option<u64>,
-        at_visible_tip: Option<wallet::BlockTip>,
+        at_visible_tip: Option<chain::BlockTip>,
     ) -> Result<Option<ChainEpochId>, Status> {
         let at_epoch_id = at_epoch_id.map(ChainEpochId::new);
         let Some(visible_tip) = at_visible_tip else {
@@ -379,12 +430,15 @@ impl<Broadcaster> IngestControlClientAccess for WalletServingQuery<Broadcaster, 
 }
 
 #[tonic::async_trait]
-impl<QueryApi> wallet_query_server::WalletQuery for WalletQueryGrpcAdapter<QueryApi>
+impl<QueryApi> chain_index_server::ChainIndex for NativeIndexGrpcAdapter<QueryApi>
 where
     QueryApi: Clone + WalletQueryApi + IngestControlClientAccess + Send + Sync + 'static,
 {
-    type CompactNullifiersInRangeStream = WalletGrpcStream<wallet::CompactNullifiersInRangeChunk>;
-    type TransparentAddressesUnspentOutputsStream = Self::TransparentAddressUnspentOutputsStream;
+    type CompactNullifiersInRangeStream = WalletGrpcStream<chain::CompactNullifiersInRangeChunk>;
+    type CompactBlocksInRangeStream = CompactBlocksInRangeStream;
+    type FullBlocksInRangeStream = FullBlocksInRangeStream;
+    type ChainEventsStream = ChainEventsStream;
+    type MempoolEventsStream = MempoolEventsStream;
 
     #[allow(
         clippy::significant_drop_tightening,
@@ -392,11 +446,11 @@ where
     )]
     async fn compact_nullifiers_in_range(
         &self,
-        request: Request<wallet::CompactNullifiersInRangeRequest>,
+        request: Request<chain::CompactNullifiersInRangeRequest>,
     ) -> Result<Response<Self::CompactNullifiersInRangeStream>, Status> {
-        use wallet::compact_nullifiers_in_range_chunk::Body;
+        use chain::compact_nullifiers_in_range_chunk::Body;
 
-        self.require_endpoint_capability(capabilities::WALLET_READ_COMPACT_NULLIFIER_RANGE_V1)?;
+        self.require_endpoint_capability(capabilities::CHAIN_READ_COMPACT_NULLIFIER_RANGE_V1)?;
         let request = request.into_inner();
         let pools = decode_compact_pools(request.pool_types)?;
         if pools.contains(&CompactPool::Transparent) {
@@ -418,13 +472,13 @@ where
             self.epoch_pin(request.at_epoch_id, request.at_visible_tip)?,
         );
         let response = slot.clone().hold_during(open).await.map_err(query_status)?;
-        let header = stream::once(Ok(wallet::CompactNullifiersInRangeChunk {
+        let header = stream::once(Ok(chain::CompactNullifiersInRangeChunk {
             body: Some(Body::Header(build_chain_view_message(response.chain_epoch))),
         }));
         let blocks = ReceiverStream::new(response.blocks).map(move |block| {
             let _stream_slot = &slot;
             block
-                .map(|block| wallet::CompactNullifiersInRangeChunk {
+                .map(|block| chain::CompactNullifiersInRangeChunk {
                     body: Some(Body::Block(compact_block_nullifiers_message(&block))),
                 })
                 .map_err(query_status)
@@ -434,68 +488,18 @@ where
 
     async fn standard_fee(
         &self,
-        _: Request<wallet::StandardFeeRequest>,
-    ) -> Result<Response<wallet::StandardFeeResponse>, Status> {
-        self.require_endpoint_capability(capabilities::WALLET_READ_STANDARD_FEE_V1)?;
+        _: Request<chain::StandardFeeRequest>,
+    ) -> Result<Response<chain::StandardFeeResponse>, Status> {
+        self.require_endpoint_capability(capabilities::CHAIN_READ_STANDARD_FEE_V1)?;
         let fee = self.query_api.standard_fee().await.map_err(query_status)?;
         Ok(Response::new(standard_fee_message(fee)))
     }
 
-    async fn transparent_address_balances(
-        &self,
-        request: Request<wallet::TransparentAddressBalancesRequest>,
-    ) -> Result<Response<wallet::TransparentAddressBalancesResponse>, Status> {
-        self.require_endpoint_capability(capabilities::WALLET_ADDRESS_TRANSPARENT_BALANCES_V2)?;
-        let request = request.into_inner();
-        let addresses = self.decode_address_batch(request.addresses)?;
-        let balance = self
-            .query_api
-            .transparent_address_balance(
-                addresses,
-                self.epoch_pin(request.at_epoch_id, request.at_visible_tip)?,
-            )
-            .await
-            .map_err(query_status)?;
-        Ok(Response::new(wallet::TransparentAddressBalancesResponse {
-            chain_view: Some(build_chain_view_message(balance.chain_epoch)),
-            confirmed_zat: balance.confirmed_zat,
-            address_count: balance.address_count,
-        }))
-    }
-
-    async fn transparent_addresses_unspent_outputs(
-        &self,
-        request: Request<wallet::TransparentAddressesUnspentOutputsRequest>,
-    ) -> Result<Response<Self::TransparentAddressesUnspentOutputsStream>, Status> {
-        self.require_endpoint_capability(
-            capabilities::WALLET_ADDRESS_TRANSPARENT_BATCH_UNSPENT_OUTPUTS_V2,
-        )?;
-        let request = request.into_inner();
-        let addresses = self.decode_address_batch(request.addresses)?;
-        let response = self
-            .query_api
-            .transparent_addresses_unspent_outputs(
-                addresses,
-                BlockHeight::new(request.start_height),
-                self.epoch_pin(request.at_epoch_id, request.at_visible_tip)?,
-            )
-            .await
-            .map_err(query_status)?;
-        Ok(self.unspent_outputs_stream(response))
-    }
-
-    type CompactBlocksInRangeStream = CompactBlocksInRangeStream;
-    type FullBlocksInRangeStream = FullBlocksInRangeStream;
-    type ChainEventsStream = ChainEventsStream;
-    type MempoolEventsStream = MempoolEventsStream;
-    type TransparentAddressUnspentOutputsStream = TransparentUnspentOutputsStream;
-    type TransparentAddressTxIdsInRangeStream = TransparentAddressTxIdsStream;
-
     async fn visible_tip_block(
         &self,
-        request: Request<wallet::VisibleTipBlockRequest>,
-    ) -> Result<Response<wallet::VisibleTipBlockResponse>, Status> {
-        self.require_endpoint_capability(capabilities::WALLET_READ_VISIBLE_TIP_BLOCK_V1)?;
+        request: Request<chain::VisibleTipBlockRequest>,
+    ) -> Result<Response<chain::VisibleTipBlockResponse>, Status> {
+        self.require_endpoint_capability(capabilities::CHAIN_READ_VISIBLE_TIP_BLOCK_V1)?;
         let request = request.into_inner();
         let at_epoch_id = self.epoch_pin(request.at_epoch_id, request.at_visible_tip)?;
         if at_epoch_id.is_none() {
@@ -511,9 +515,9 @@ where
 
     async fn settled_tip_block(
         &self,
-        request: Request<wallet::SettledTipBlockRequest>,
-    ) -> Result<Response<wallet::SettledTipBlockResponse>, Status> {
-        self.require_endpoint_capability(capabilities::WALLET_READ_SETTLED_TIP_BLOCK_V1)?;
+        request: Request<chain::SettledTipBlockRequest>,
+    ) -> Result<Response<chain::SettledTipBlockResponse>, Status> {
+        self.require_endpoint_capability(capabilities::CHAIN_READ_SETTLED_TIP_BLOCK_V1)?;
         let request = request.into_inner();
         let at_epoch_id = self.epoch_pin(request.at_epoch_id, request.at_visible_tip)?;
         unary_response(
@@ -526,9 +530,9 @@ where
 
     async fn compact_block(
         &self,
-        request: Request<wallet::CompactBlockRequest>,
-    ) -> Result<Response<wallet::CompactBlockResponse>, Status> {
-        self.require_endpoint_capability(capabilities::WALLET_READ_COMPACT_BLOCK_AT_V2)?;
+        request: Request<chain::CompactBlockRequest>,
+    ) -> Result<Response<chain::CompactBlockResponse>, Status> {
+        self.require_endpoint_capability(capabilities::CHAIN_READ_COMPACT_BLOCK_AT_V2)?;
         let request = request.into_inner();
         let at_epoch_id = self.epoch_pin(request.at_epoch_id, request.at_visible_tip)?;
         unary_response(
@@ -541,9 +545,9 @@ where
 
     async fn full_block(
         &self,
-        request: Request<wallet::FullBlockRequest>,
-    ) -> Result<Response<wallet::FullBlockResponse>, Status> {
-        self.require_endpoint_capability(capabilities::WALLET_READ_FULL_BLOCK_AT_V1)?;
+        request: Request<chain::FullBlockRequest>,
+    ) -> Result<Response<chain::FullBlockResponse>, Status> {
+        self.require_endpoint_capability(capabilities::CHAIN_READ_FULL_BLOCK_AT_V1)?;
         let request = request.into_inner();
         let at_epoch_id = self.epoch_pin(request.at_epoch_id, request.at_visible_tip)?;
         unary_response(
@@ -556,9 +560,9 @@ where
 
     async fn block_id_by_selector(
         &self,
-        request: Request<wallet::BlockSelectorRequest>,
-    ) -> Result<Response<wallet::BlockIdResponse>, Status> {
-        self.require_endpoint_capability(capabilities::WALLET_READ_BLOCK_ID_BY_SELECTOR_V1)?;
+        request: Request<chain::BlockSelectorRequest>,
+    ) -> Result<Response<chain::BlockIdResponse>, Status> {
+        self.require_endpoint_capability(capabilities::CHAIN_READ_BLOCK_ID_BY_SELECTOR_V1)?;
         let request = request.into_inner();
         let selector = block_selector_from_request(request.selector)?;
         let at_epoch = self.epoch_pin(request.at_epoch_id, request.at_visible_tip)?;
@@ -572,9 +576,9 @@ where
 
     async fn block_header_by_selector(
         &self,
-        request: Request<wallet::BlockSelectorRequest>,
-    ) -> Result<Response<wallet::BlockHeaderResponse>, Status> {
-        self.require_endpoint_capability(capabilities::WALLET_READ_BLOCK_HEADER_BY_SELECTOR_V1)?;
+        request: Request<chain::BlockSelectorRequest>,
+    ) -> Result<Response<chain::BlockHeaderResponse>, Status> {
+        self.require_endpoint_capability(capabilities::CHAIN_READ_BLOCK_HEADER_BY_SELECTOR_V1)?;
         let request = request.into_inner();
         let selector = block_selector_from_request(request.selector)?;
         let at_epoch = self.epoch_pin(request.at_epoch_id, request.at_visible_tip)?;
@@ -588,14 +592,14 @@ where
 
     async fn transaction(
         &self,
-        request: Request<wallet::TransactionRequest>,
-    ) -> Result<Response<wallet::TransactionStatusResponse>, Status> {
-        self.require_endpoint_capability(capabilities::WALLET_READ_TRANSACTION_BY_ID_V3)?;
+        request: Request<chain::TransactionRequest>,
+    ) -> Result<Response<chain::TransactionStatusResponse>, Status> {
+        self.require_endpoint_capability(capabilities::CHAIN_READ_TRANSACTION_BY_ID_V3)?;
         let request = request.into_inner();
         let transaction_id = transaction_id_from_request(&request.transaction_id)?;
         let at_epoch_id = self.epoch_pin(request.at_epoch_id, request.at_visible_tip)?;
         let canonical_lookup = if request.status_only {
-            self.require_endpoint_capability(capabilities::WALLET_READ_TRANSACTION_STATUS_V1)?;
+            self.require_endpoint_capability(capabilities::CHAIN_READ_TRANSACTION_STATUS_V1)?;
             self.query_api
                 .transaction_status(transaction_id, at_epoch_id)
                 .await
@@ -653,20 +657,20 @@ where
     )]
     async fn compact_blocks_in_range(
         &self,
-        request: Request<wallet::CompactBlocksInRangeRequest>,
+        request: Request<chain::CompactBlocksInRangeRequest>,
     ) -> Result<Response<Self::CompactBlocksInRangeStream>, Status> {
-        self.require_endpoint_capability(capabilities::WALLET_READ_COMPACT_BLOCK_RANGE_V2)?;
+        self.require_endpoint_capability(capabilities::CHAIN_READ_COMPACT_BLOCK_RANGE_V2)?;
         let request = request.into_inner();
         let (block_range, order) = ordered_block_range(request.start_height, request.end_height);
         if order == HeightOrder::Descending || !request.pool_types.is_empty() {
-            self.require_endpoint_capability(capabilities::WALLET_READ_COMPACT_BLOCK_RANGE_V3)?;
+            self.require_endpoint_capability(capabilities::CHAIN_READ_COMPACT_BLOCK_RANGE_V3)?;
         }
         let pools = decode_compact_pools(request.pool_types)?;
         let at_epoch = self.epoch_pin(request.at_epoch_id, request.at_visible_tip)?;
         let wide = self
             .query_api
             .native_endpoint_capabilities()
-            .contains(capabilities::WALLET_READ_WIDE_COMPACT_BLOCK_RANGE_V1);
+            .contains(capabilities::CHAIN_READ_WIDE_COMPACT_BLOCK_RANGE_V1);
         // Only a valid range takes a slot. The query rejects any other range
         // before it reads, and records that rejection with its own error.
         // Endpoint order is already normalized, so every range is valid on an
@@ -707,8 +711,8 @@ where
                     if pools.is_empty() {
                         return compact_blocks_in_range_item(&compact_block);
                     }
-                    wallet::CompactBlocksInRangeChunk {
-                        body: Some(wallet::compact_blocks_in_range_chunk::Body::Item(
+                    chain::CompactBlocksInRangeChunk {
+                        body: Some(chain::compact_blocks_in_range_chunk::Body::Item(
                             compact_block_message_for_pools(&compact_block, &pools),
                         )),
                     }
@@ -721,9 +725,9 @@ where
 
     async fn full_blocks_in_range(
         &self,
-        request: Request<wallet::FullBlocksInRangeRequest>,
+        request: Request<chain::FullBlocksInRangeRequest>,
     ) -> Result<Response<Self::FullBlocksInRangeStream>, Status> {
-        self.require_endpoint_capability(capabilities::WALLET_READ_FULL_BLOCK_RANGE_V1)?;
+        self.require_endpoint_capability(capabilities::CHAIN_READ_FULL_BLOCK_RANGE_V1)?;
         let request = request.into_inner();
         let block_range = BlockHeightRange::inclusive(
             BlockHeight::new(request.start_height),
@@ -739,7 +743,7 @@ where
         let chain_view = build_chain_view_message(full_block_stream.chain_epoch);
         let full_block_chunks = ReceiverStream::new(full_block_stream.blocks).map(move |block| {
             block
-                .map(|block_blob| wallet::FullBlocksInRangeChunk {
+                .map(|block_blob| chain::FullBlocksInRangeChunk {
                     chain_view: Some(chain_view.clone()),
                     full_block: Some(build_full_block_message(block_blob)),
                 })
@@ -751,9 +755,9 @@ where
 
     async fn tree_state_at_height(
         &self,
-        request: Request<wallet::TreeStateAtHeightRequest>,
-    ) -> Result<Response<wallet::TreeStateResponse>, Status> {
-        self.require_endpoint_capability(capabilities::WALLET_READ_TREE_STATE_AT_HEIGHT_V2)?;
+        request: Request<chain::TreeStateAtHeightRequest>,
+    ) -> Result<Response<chain::TreeStateResponse>, Status> {
+        self.require_endpoint_capability(capabilities::CHAIN_READ_TREE_STATE_AT_HEIGHT_V2)?;
         let request = request.into_inner();
         let at_epoch_id = self.epoch_pin(request.at_epoch_id, request.at_visible_tip)?;
         unary_response(
@@ -766,11 +770,9 @@ where
 
     async fn latest_tree_state_checkpoint(
         &self,
-        request: Request<wallet::LatestTreeStateCheckpointRequest>,
-    ) -> Result<Response<wallet::TreeStateResponse>, Status> {
-        self.require_endpoint_capability(
-            capabilities::WALLET_READ_LATEST_TREE_STATE_CHECKPOINT_V2,
-        )?;
+        request: Request<chain::LatestTreeStateCheckpointRequest>,
+    ) -> Result<Response<chain::TreeStateResponse>, Status> {
+        self.require_endpoint_capability(capabilities::CHAIN_READ_LATEST_TREE_STATE_CHECKPOINT_V2)?;
         let request = request.into_inner();
         let at_epoch_id = self.epoch_pin(request.at_epoch_id, request.at_visible_tip)?;
         if at_epoch_id.is_none() {
@@ -786,13 +788,13 @@ where
 
     async fn subtree_roots(
         &self,
-        request: Request<wallet::SubtreeRootsRequest>,
-    ) -> Result<Response<wallet::SubtreeRootsResponse>, Status> {
-        self.require_endpoint_capability(capabilities::WALLET_READ_SUBTREE_ROOTS_IN_RANGE_V1)?;
+        request: Request<chain::SubtreeRootsRequest>,
+    ) -> Result<Response<chain::SubtreeRootsResponse>, Status> {
+        self.require_endpoint_capability(capabilities::CHAIN_READ_SUBTREE_ROOTS_IN_RANGE_V1)?;
         let request = request.into_inner();
         let protocol = shielded_protocol_from_request(request.shielded_protocol)?;
         if protocol == ShieldedProtocol::Ironwood {
-            self.require_endpoint_capability(capabilities::WALLET_READ_SUBTREE_ROOTS_IRONWOOD_V1)?;
+            self.require_endpoint_capability(capabilities::CHAIN_READ_SUBTREE_ROOTS_IRONWOOD_V1)?;
         }
         let max_entries = NonZeroU32::new(request.max_entries)
             .ok_or_else(|| Status::invalid_argument("max_entries must be non-zero"))?;
@@ -813,9 +815,9 @@ where
 
     async fn broadcast_transaction(
         &self,
-        request: Request<wallet::BroadcastTransactionRequest>,
-    ) -> Result<Response<wallet::BroadcastTransactionResponse>, Status> {
-        self.require_endpoint_capability(capabilities::WALLET_BROADCAST_TRANSACTION_V1)?;
+        request: Request<chain::BroadcastTransactionRequest>,
+    ) -> Result<Response<chain::BroadcastTransactionResponse>, Status> {
+        self.require_endpoint_capability(capabilities::CHAIN_BROADCAST_TRANSACTION_V1)?;
         let raw_transaction = RawTransactionBytes::new(request.into_inner().raw_transaction);
 
         unary_response(
@@ -828,48 +830,19 @@ where
 
     async fn chain_events(
         &self,
-        request: Request<wallet::ChainEventsRequest>,
+        request: Request<chain::ChainEventsRequest>,
     ) -> Result<Response<Self::ChainEventsStream>, Status> {
-        self.require_endpoint_capability(capabilities::WALLET_EVENTS_CHAIN_V1)?;
-        let started_at = Instant::now();
-        let outcome: Result<Response<ChainEventsStream>, Status> = async {
-            let request = request.into_inner();
-            let start = event_stream_start_from_request(request.start)?;
-            let requested_family = chain_event_stream_family_from_request(request.family)?;
-            let network = self.server_info_network()?;
-            let address_filter =
-                decode_address_filter(request.address_filter, network).map_err(query_status)?;
-            let resume = self
-                .query_api
-                .resolve_chain_events_start(start, requested_family)
-                .await
-                .map_err(query_status)?;
-            let family = resume.family;
-            let stream = chain_event_stream(
-                self.query_api.clone(),
-                resume,
-                address_filter,
-                self.traffic_readiness.clone(),
-            );
-            let mut response = self.server_stream(Box::pin(stream));
-            if family == ChainEventStreamFamily::Settled {
-                response.metadata_mut().insert(
-                    CHAIN_EVENT_FAMILY_HEADER,
-                    tonic::metadata::MetadataValue::from_static("settled"),
-                );
-            }
-            Ok(response)
-        }
-        .await;
-        record_proxy_outcome("chain_events", started_at, &outcome);
-        outcome
+        self.require_endpoint_capability(capabilities::CHAIN_EVENTS_CHAIN_V1)?;
+        let request = request.into_inner();
+        self.open_chain_events("chain_events", request.start, request.family, Vec::new())
+            .await
     }
 
     async fn mempool_snapshot(
         &self,
-        request: Request<wallet::MempoolSnapshotRequest>,
-    ) -> Result<Response<wallet::MempoolSnapshotResponse>, Status> {
-        self.require_endpoint_capability(capabilities::WALLET_SNAPSHOT_MEMPOOL_V4)?;
+        request: Request<chain::MempoolSnapshotRequest>,
+    ) -> Result<Response<chain::MempoolSnapshotResponse>, Status> {
+        self.require_endpoint_capability(capabilities::CHAIN_SNAPSHOT_MEMPOOL_V4)?;
         let started_at = Instant::now();
         let outcome = async {
             let mut client = self.ingest_control_client()?;
@@ -885,9 +858,9 @@ where
 
     async fn mempool_events(
         &self,
-        request: Request<wallet::MempoolEventsRequest>,
+        request: Request<chain::MempoolEventsRequest>,
     ) -> Result<Response<Self::MempoolEventsStream>, Status> {
-        self.require_endpoint_capability(capabilities::WALLET_EVENTS_MEMPOOL_V3)?;
+        self.require_endpoint_capability(capabilities::CHAIN_EVENTS_MEMPOOL_V3)?;
         let started_at = Instant::now();
         let outcome: Result<Response<MempoolEventsStream>, Status> = async {
             let mut client = self.ingest_control_client()?;
@@ -912,7 +885,7 @@ where
             Ok(self.server_stream(end_chain_tip_stream_on_upgrade_hold(
                 Box::pin(events),
                 self.traffic_readiness.as_ref(),
-                WalletRpcMetricsLayer::WalletQuery,
+                WalletRpcMetricsLayer::NativeIndex,
                 "MempoolEvents",
             )))
         }
@@ -923,9 +896,9 @@ where
 
     async fn chain_value_pools_at_tip(
         &self,
-        request: Request<wallet::ChainValuePoolsAtTipRequest>,
-    ) -> Result<Response<wallet::ChainValuePoolsAtTipResponse>, Status> {
-        self.require_endpoint_capability(capabilities::WALLET_READ_CHAIN_VALUE_POOLS_AT_TIP_V1)?;
+        request: Request<chain::ChainValuePoolsAtTipRequest>,
+    ) -> Result<Response<chain::ChainValuePoolsAtTipResponse>, Status> {
+        self.require_endpoint_capability(capabilities::CHAIN_READ_CHAIN_VALUE_POOLS_AT_TIP_V1)?;
         let started_at = Instant::now();
         let outcome = async {
             let mut client = self.ingest_control_client()?;
@@ -937,6 +910,97 @@ where
         .await;
         record_proxy_outcome("chain_value_pools_at_tip", started_at, &outcome);
         outcome
+    }
+
+    async fn server_info(
+        &self,
+        _request: Request<chain::ServerInfoRequest>,
+    ) -> Result<Response<chain::ServerInfoResponse>, Status> {
+        let mut server_info = self.server_info.clone();
+        // The node endpoint is verified after startup, so its capabilities
+        // are read per request, and so is transaction-byte support that
+        // follows the node's archive standing.
+        server_info.node = Some(build_node_capabilities_descriptor(
+            self.query_api.upstream_node_capabilities().as_ref(),
+        ));
+        if let Some(common) = server_info.common.as_mut() {
+            common.capabilities = self
+                .query_api
+                .native_endpoint_capabilities()
+                .iter()
+                .map(str::to_owned)
+                .collect();
+        }
+        Ok(Response::new(chain::ServerInfoResponse {
+            info: Some(server_info),
+        }))
+    }
+
+    async fn network_upgrade_activations(
+        &self,
+        _request: Request<chain::NetworkUpgradeActivationsRequest>,
+    ) -> Result<Response<chain::NetworkUpgradeActivationsResponse>, Status> {
+        self.require_endpoint_capability(capabilities::CHAIN_READ_NETWORK_UPGRADE_ACTIVATIONS_V1)?;
+        unary_response(
+            self.query_api
+                .network_upgrade_activations()
+                .await
+                .map(|activations| build_network_upgrade_activations_response(&activations)),
+        )
+    }
+}
+
+#[tonic::async_trait]
+impl<QueryApi> wallet_index_server::WalletIndex for NativeIndexGrpcAdapter<QueryApi>
+where
+    QueryApi: Clone + WalletQueryApi + IngestControlClientAccess + Send + Sync + 'static,
+{
+    type TransparentAddressChainEventsStream = ChainEventsStream;
+    type TransparentAddressesUnspentOutputsStream = Self::TransparentAddressUnspentOutputsStream;
+    type TransparentAddressUnspentOutputsStream = TransparentUnspentOutputsStream;
+    type TransparentAddressTxIdsInRangeStream = TransparentAddressTxIdsStream;
+
+    async fn transparent_address_balances(
+        &self,
+        request: Request<wallet::TransparentAddressBalancesRequest>,
+    ) -> Result<Response<wallet::TransparentAddressBalancesResponse>, Status> {
+        self.require_endpoint_capability(capabilities::WALLET_ADDRESS_TRANSPARENT_BALANCES_V2)?;
+        let request = request.into_inner();
+        let addresses = self.decode_address_batch(request.addresses)?;
+        let balance = self
+            .query_api
+            .transparent_address_balance(
+                addresses,
+                self.epoch_pin(request.at_epoch_id, request.at_visible_tip)?,
+            )
+            .await
+            .map_err(query_status)?;
+        Ok(Response::new(wallet::TransparentAddressBalancesResponse {
+            chain_view: Some(build_chain_view_message(balance.chain_epoch)),
+            confirmed_zat: balance.confirmed_zat,
+            address_count: balance.address_count,
+        }))
+    }
+
+    async fn transparent_addresses_unspent_outputs(
+        &self,
+        request: Request<wallet::TransparentAddressesUnspentOutputsRequest>,
+    ) -> Result<Response<Self::TransparentAddressesUnspentOutputsStream>, Status> {
+        self.require_endpoint_capability(
+            capabilities::WALLET_ADDRESS_TRANSPARENT_BATCH_UNSPENT_OUTPUTS_V2,
+        )?;
+        let request = request.into_inner();
+        let addresses = self.decode_address_batch(request.addresses)?;
+        let response = self
+            .query_api
+            .transparent_addresses_unspent_outputs(
+                addresses,
+                BlockHeight::new(request.start_height),
+                self.epoch_pin(request.at_epoch_id, request.at_visible_tip)?,
+            )
+            .await
+            .map_err(query_status)?;
+        Ok(self.unspent_outputs_stream(response))
     }
 
     async fn transparent_address_unspent_outputs(
@@ -1025,41 +1089,21 @@ where
         )
     }
 
-    async fn server_info(
+    async fn transparent_address_chain_events(
         &self,
-        _request: Request<wallet::ServerInfoRequest>,
-    ) -> Result<Response<wallet::ServerInfoResponse>, Status> {
-        let mut server_info = self.server_info.clone();
-        // The node endpoint is verified after startup, so its capabilities
-        // are read per request, and so is transaction-byte support that
-        // follows the node's archive standing.
-        server_info.node = Some(build_node_capabilities_descriptor(
-            self.query_api.upstream_node_capabilities().as_ref(),
-        ));
-        if let Some(common) = server_info.common.as_mut() {
-            common.capabilities = self
-                .query_api
-                .native_endpoint_capabilities()
-                .iter()
-                .map(str::to_owned)
-                .collect();
-        }
-        Ok(Response::new(wallet::ServerInfoResponse {
-            info: Some(server_info),
-        }))
-    }
-
-    async fn network_upgrade_activations(
-        &self,
-        _request: Request<wallet::NetworkUpgradeActivationsRequest>,
-    ) -> Result<Response<wallet::NetworkUpgradeActivationsResponse>, Status> {
-        self.require_endpoint_capability(capabilities::WALLET_READ_NETWORK_UPGRADE_ACTIVATIONS_V1)?;
-        unary_response(
-            self.query_api
-                .network_upgrade_activations()
-                .await
-                .map(|activations| build_network_upgrade_activations_response(&activations)),
+        request: Request<wallet::TransparentAddressChainEventsRequest>,
+    ) -> Result<Response<Self::TransparentAddressChainEventsStream>, Status> {
+        self.require_endpoint_capability(capabilities::WALLET_EVENTS_TRANSPARENT_ADDRESS_CHAIN_V1)?;
+        let request = request.into_inner();
+        let address_filter = decode_address_filter(request.addresses, self.server_info_network()?)
+            .map_err(query_status)?;
+        self.open_chain_events(
+            "transparent_address_chain_events",
+            request.start,
+            request.family,
+            address_filter,
         )
+        .await
     }
 }
 
@@ -1139,7 +1183,51 @@ fn clamp_max_entries(requested: NonZeroU32, cap: NonZeroU32) -> NonZeroU32 {
     if requested > cap { cap } else { requested }
 }
 
-impl<QueryApi> WalletQueryGrpcAdapter<QueryApi> {
+impl<QueryApi> NativeIndexGrpcAdapter<QueryApi>
+where
+    QueryApi: Clone + WalletQueryApi + Send + Sync + 'static,
+{
+    /// Opens a chain-event stream that delivers only the envelopes
+    /// `address_filter` admits, or every envelope when it is empty.
+    async fn open_chain_events(
+        &self,
+        operation: &'static str,
+        start: Option<chain::EventStreamStart>,
+        family: i32,
+        address_filter: Vec<TransparentLockHash>,
+    ) -> Result<Response<ChainEventsStream>, Status> {
+        let started_at = Instant::now();
+        let outcome: Result<Response<ChainEventsStream>, Status> = async {
+            let start = event_stream_start_from_request(start)?;
+            let requested_family = chain_event_stream_family_from_request(family)?;
+            let resume = self
+                .query_api
+                .resolve_chain_events_start(start, requested_family)
+                .await
+                .map_err(query_status)?;
+            let family = resume.family;
+            let stream = chain_event_stream(
+                self.query_api.clone(),
+                resume,
+                address_filter,
+                self.traffic_readiness.clone(),
+            );
+            let mut response = self.server_stream(Box::pin(stream));
+            if family == ChainEventStreamFamily::Settled {
+                response.metadata_mut().insert(
+                    CHAIN_EVENT_FAMILY_HEADER,
+                    tonic::metadata::MetadataValue::from_static("settled"),
+                );
+            }
+            Ok(response)
+        }
+        .await;
+        record_proxy_outcome(operation, started_at, &outcome);
+        outcome
+    }
+}
+
+impl<QueryApi> NativeIndexGrpcAdapter<QueryApi> {
     fn server_info_network(&self) -> Result<Network, Status> {
         let network = self
             .server_info
@@ -1172,16 +1260,16 @@ fn transaction_id_from_request(transaction_id_rpc_hex: &str) -> Result<Transacti
 }
 
 fn block_selector_from_request(
-    selector: Option<wallet::BlockSelector>,
+    selector: Option<chain::BlockSelector>,
 ) -> Result<BlockSelector, Status> {
     let inner = selector
         .and_then(|message| message.selector)
         .ok_or_else(|| Status::invalid_argument("block selector must be specified"))?;
     match inner {
-        wallet::block_selector::Selector::Height(height) => {
+        chain::block_selector::Selector::Height(height) => {
             Ok(BlockSelector::Height(BlockHeight::new(height)))
         }
-        wallet::block_selector::Selector::Hash(hash_rpc_hex) => {
+        chain::block_selector::Selector::Hash(hash_rpc_hex) => {
             let block_hash = decode_rpc_block_hash_hex(&hash_rpc_hex)
                 .map_err(|error| Status::invalid_argument(error.to_string()))?;
             Ok(BlockSelector::Hash(block_hash))
@@ -1190,11 +1278,11 @@ fn block_selector_from_request(
 }
 
 fn shielded_protocol_from_request(protocol: i32) -> Result<ShieldedProtocol, Status> {
-    match wallet::ShieldedProtocol::try_from(protocol) {
-        Ok(wallet::ShieldedProtocol::Sapling) => Ok(ShieldedProtocol::Sapling),
-        Ok(wallet::ShieldedProtocol::Orchard) => Ok(ShieldedProtocol::Orchard),
-        Ok(wallet::ShieldedProtocol::Ironwood) => Ok(ShieldedProtocol::Ironwood),
-        Ok(wallet::ShieldedProtocol::Unspecified) => Err(Status::invalid_argument(
+    match chain::ShieldedProtocol::try_from(protocol) {
+        Ok(chain::ShieldedProtocol::Sapling) => Ok(ShieldedProtocol::Sapling),
+        Ok(chain::ShieldedProtocol::Orchard) => Ok(ShieldedProtocol::Orchard),
+        Ok(chain::ShieldedProtocol::Ironwood) => Ok(ShieldedProtocol::Ironwood),
+        Ok(chain::ShieldedProtocol::Unspecified) => Err(Status::invalid_argument(
             "shielded_protocol must be specified",
         )),
         Err(_) => Err(Status::invalid_argument("shielded_protocol is unknown")),

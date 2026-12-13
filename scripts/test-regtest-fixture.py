@@ -328,8 +328,8 @@ def main():
         assert receipt(projects[1])['current_tip'] == peer['current_tip'] == 150
         assert receipt(projects[1])['current_hash'] == peer['current_hash']
         capabilities = peer['health']['serve']['capabilities']
-        assert 'wallet.read.full_block_at_v1' in capabilities
-        assert 'wallet.read.full_block_range_v1' in capabilities
+        assert 'chain.read.full_block_at_v1' in capabilities
+        assert 'chain.read.full_block_range_v1' in capabilities
         invoke('down', projects[0])
         # Fresh repeat after teardown, with the same ports and a delayed activation schedule.
         invoke('up', projects[2], *common, '--port-base', str(args.port_base),

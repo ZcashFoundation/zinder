@@ -1,6 +1,6 @@
 //! Live federation tests for the `ExplorerQuery` mempool views.
 //!
-//! Both handlers compose `WalletQuery.MempoolSnapshot` at request time
+//! Both handlers compose `ChainIndex.MempoolSnapshot` at request time
 //! and parse every entry via `zinder_source::parse_transaction_public_fact_set`.
 //! The tests stand up the production wallet endpoint in process over a
 //! regtest canonical store built from genesis, with mempool reads routed to an

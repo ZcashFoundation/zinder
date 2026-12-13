@@ -83,7 +83,7 @@ HARNESS_SOURCES = (
     SCRIPTS.parent / "deploy/docker-compose.yml",
     NODE_CONFIG,
 )
-PROTO_MODULES = ("compact_formats_pb2", "service_pb2", "zinder.v1.wallet.wallet_pb2",
+PROTO_MODULES = ("compact_formats_pb2", "service_pb2", "zinder.v1.chain.chain_pb2",
                  "zinder.v1.ops.server_info_pb2")
 
 
@@ -603,7 +603,7 @@ class Recovery:
     def wallet_surfaces(self):
         import grpc
         import service_pb2 as compat
-        from zinder.v1.wallet import wallet_pb2 as native
+        from zinder.v1.chain import chain_pb2 as native
 
         def call(channel, package, method, message, response):
             return channel.unary_unary(
@@ -615,7 +615,7 @@ class Recovery:
             tip = call(channel, service, "GetLatestBlock", compat.ChainSpec(), compat.BlockID)
             compat_tip = {"height": tip.height, "hash": tip.hash[::-1].hex()}
         with grpc.insecure_channel(urlsplit(self.ready["native_wallet_query"]).netloc) as channel:
-            service = native.DESCRIPTOR.services_by_name["WalletQuery"].full_name
+            service = native.DESCRIPTOR.services_by_name["ChainIndex"].full_name
             tip = call(channel, service, "VisibleTipBlock", native.VisibleTipBlockRequest(),
                        native.VisibleTipBlockResponse).visible_tip_block
             native_tip = {"height": tip.height, "hash": tip.block_hash}

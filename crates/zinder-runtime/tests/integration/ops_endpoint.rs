@@ -69,7 +69,7 @@ async fn ops_endpoint_serves_health_readiness_and_metrics() -> Result<()> {
             service_version: "0.0.0",
             network_name: "zcash-regtest",
             advertised_capabilities: Arc::from([
-                zinder_proto::capabilities::WALLET_READ_VISIBLE_TIP_BLOCK_V1,
+                zinder_proto::capabilities::CHAIN_READ_VISIBLE_TIP_BLOCK_V1,
             ]),
         },
         readiness.clone(),

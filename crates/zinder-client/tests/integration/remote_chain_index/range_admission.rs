@@ -20,7 +20,7 @@ use zinder_client::{
     BlockHeight, BlockHeightRange, ChainIndex, ErrorReason, Network, RemoteChainIndex,
     RemoteOpenOptions, RetryPolicy,
 };
-use zinder_proto::v1::wallet::{CompactBlocksInRangeChunk, CompactBlocksInRangeRequest};
+use zinder_proto::v1::chain::{CompactBlocksInRangeChunk, CompactBlocksInRangeRequest};
 use zinder_runtime::{
     ClientAddressSource, GrpcRangeAdmission, WalletRpcMetricsLayer, public_grpc_server,
 };
@@ -31,7 +31,7 @@ type RangeChunk = std::result::Result<CompactBlocksInRangeChunk, Status>;
 struct RangeProbe(mpsc::UnboundedSender<(SocketAddr, mpsc::UnboundedSender<RangeChunk>)>);
 
 impl NamedService for RangeProbe {
-    const NAME: &'static str = zinder_proto::v1::wallet::wallet_query_server::SERVICE_NAME;
+    const NAME: &'static str = zinder_proto::v1::chain::chain_index_server::SERVICE_NAME;
 }
 
 impl Service<http::Request<Body>> for RangeProbe {
@@ -79,7 +79,7 @@ async fn native_range_admission_refusals_preserve_the_channel_and_its_quota() ->
     let server = tokio::spawn(
         public_grpc_server(source)
             .layer(
-                WalletRpcMetricsLayer::WalletQuery.with_range_admission(
+                WalletRpcMetricsLayer::NativeIndex.with_range_admission(
                     GrpcRangeAdmission {
                         max_streams_per_client: NonZeroU32::MIN,
                         ..GrpcRangeAdmission::default()

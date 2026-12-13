@@ -337,7 +337,7 @@ def verify_fixture(ready, args, base=None):
     import grpc
     import compact_formats_pb2 as compact
     import service_pb2 as compat
-    from zinder.v1.wallet import wallet_pb2 as native
+    from zinder.v1.chain import chain_pb2 as native
 
     revision = args.revision
     require(ready["network"] == "zcash-regtest" and ready["zinder_commit"] == revision,
@@ -410,7 +410,7 @@ def verify_fixture(ready, args, base=None):
                 "serving tip is behind the anchor or on another chain")
 
     with grpc.insecure_channel(urlsplit(endpoints["native_wallet_query"]).netloc) as channel:
-        service = native.DESCRIPTOR.services_by_name["WalletQuery"].full_name
+        service = native.DESCRIPTOR.services_by_name["ChainIndex"].full_name
         info = call(channel, service, "ServerInfo", native.ServerInfoRequest(),
                     native.ServerInfoResponse).info.common
         require((info.service_name, info.network, info.build_git_commit) ==

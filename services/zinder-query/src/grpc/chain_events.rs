@@ -1,12 +1,13 @@
-//! `WalletQuery.ChainEvents` server-side filter logic.
+//! Chain-event streams for `ChainIndex.ChainEvents` and
+//! `WalletIndex.TransparentAddressChainEvents`.
 //!
-//! Owns the `address_filter` semantics defined in the chain-events
-//! architecture: clients pass a
-//! list of transparent addresses they care about; the server narrows
-//! delivered envelopes to those whose committed block range touches at
-//! least one of the supplied addresses. Reorged envelopes always pass
-//! through because consumers must invalidate cached derivations after a
-//! reorg regardless of which addresses they watch.
+//! Owns the address-filter semantics defined in the chain-events
+//! architecture: clients pass a list of transparent addresses they care
+//! about; the server narrows delivered envelopes to those whose committed
+//! block range touches at least one of the supplied addresses. Reorged
+//! envelopes always pass through because consumers must invalidate cached
+//! derivations after a reorg regardless of which addresses they watch.
+//! `ChainEvents` passes no filter and delivers every envelope.
 //!
 //! Cursor opacity is preserved: every emitted envelope carries the cursor
 //! the server would have emitted without a filter. A resuming client with
@@ -20,7 +21,7 @@ use tokio_stream::wrappers::ReceiverStream;
 
 use tokio::sync::mpsc;
 use zinder_core::{BlockHeight, Network, TransparentLockHash};
-use zinder_proto::v1::wallet;
+use zinder_proto::v1::{chain, wallet};
 use zinder_runtime::{Readiness, ReadinessCause, not_ready_status};
 use zinder_store::{ChainEventStreamResume, run_event_stream};
 
@@ -29,7 +30,7 @@ use crate::{
     grpc::encode::{address_lookup_to_lock_hash, build_chain_events_response},
 };
 
-/// Maximum addresses a single `chain_events.address_filter` may carry.
+/// Maximum addresses a single `TransparentAddressChainEvents` request may carry.
 ///
 /// Each request fans out to at most this many M4 transparent-address
 /// tx-history index probes per envelope; capping the filter bounds the
@@ -37,35 +38,28 @@ use crate::{
 /// workloads (which watch tens, not thousands, of addresses).
 pub(super) const MAX_CHAIN_EVENTS_ADDRESS_FILTER: usize = 256;
 
-/// Decodes the raw address strings in [`wallet::ChainEventsRequest::address_filter`]
-/// into typed lock hashes.
-///
-/// Reuses [`address_lookup_to_lock_hash`] so the parsing rules match every
-/// other transparent-address-accepting RPC (a base58check address or a
-/// post-quantum lookup string, with network-mismatch rejection).
+/// Decodes the selectors in
+/// [`wallet::TransparentAddressChainEventsRequest::addresses`] into typed lock
+/// hashes, with the rules of every other transparent-address RPC.
 ///
 /// # Errors
 ///
 /// Returns [`QueryError::InvalidAddress`] when an entry fails to parse or
-/// targets a different network, and when the filter exceeds
+/// targets a different network, and when the filter is empty or exceeds
 /// [`MAX_CHAIN_EVENTS_ADDRESS_FILTER`].
 pub(super) fn decode_address_filter(
-    raw_addresses: Vec<String>,
+    addresses: Vec<wallet::AddressLookup>,
     network: Network,
 ) -> Result<Vec<TransparentLockHash>, QueryError> {
-    if raw_addresses.len() > MAX_CHAIN_EVENTS_ADDRESS_FILTER {
+    if !(1..=MAX_CHAIN_EVENTS_ADDRESS_FILTER).contains(&addresses.len()) {
         return Err(QueryError::InvalidAddress {
-            reason: "chain_events address_filter exceeds the per-request cap",
+            reason: "addresses must contain between 1 and 256 transparent addresses",
         });
     }
-    let mut out = Vec::with_capacity(raw_addresses.len());
-    for raw in raw_addresses {
-        let lookup = wallet::AddressLookup {
-            selector: Some(wallet::address_lookup::Selector::Address(raw)),
-        };
-        out.push(address_lookup_to_lock_hash(Some(lookup), network)?);
-    }
-    Ok(out)
+    addresses
+        .into_iter()
+        .map(|lookup| address_lookup_to_lock_hash(Some(lookup), network))
+        .collect()
 }
 
 /// Reads every event into a bounded channel so the scan cursor advances
@@ -75,7 +69,7 @@ pub(super) fn chain_event_stream<Q>(
     resume: ChainEventStreamResume,
     address_filter: Vec<TransparentLockHash>,
     traffic_readiness: Option<Readiness>,
-) -> impl Stream<Item = Result<wallet::ChainEventEnvelope, tonic::Status>>
+) -> impl Stream<Item = Result<chain::ChainEventEnvelope, tonic::Status>>
 where
     Q: WalletQueryApi + Clone + 'static,
 {
@@ -126,8 +120,8 @@ fn writer_halt_status(readiness: &Readiness) -> Option<tonic::Status> {
         .map(|halt| not_ready_status(&ReadinessCause::from(halt)))
 }
 
-/// Returns true when `envelope` should be delivered to a client whose
-/// `address_filter` is `filter`.
+/// Returns true when `envelope` should be delivered to a client that watches
+/// the addresses in `filter`.
 ///
 /// Reorg envelopes always pass. Commit envelopes pass when at least one
 /// filter address has activity in the committed block range, as observed
@@ -135,7 +129,7 @@ fn writer_halt_status(readiness: &Readiness) -> Option<tonic::Status> {
 async fn envelope_passes_filter<Q: WalletQueryApi + ?Sized>(
     query_api: &Q,
     filter: &[TransparentLockHash],
-    envelope: &wallet::ChainEventEnvelope,
+    envelope: &chain::ChainEventEnvelope,
 ) -> Result<bool, QueryError> {
     let Some(event) = envelope.event.as_ref() else {
         // No event payload means an empty advertisement; let it through so
@@ -143,12 +137,12 @@ async fn envelope_passes_filter<Q: WalletQueryApi + ?Sized>(
         return Ok(true);
     };
     let committed = match event {
-        wallet::chain_event_envelope::Event::ChainReorged(_) => {
+        chain::chain_event_envelope::Event::ChainReorged(_) => {
             // Reorgs always pass; clients invalidate cached derivations
             // regardless of which addresses they were watching.
             return Ok(true);
         }
-        wallet::chain_event_envelope::Event::ChainCommitted(commit) => commit.committed.as_ref(),
+        chain::chain_event_envelope::Event::ChainCommitted(commit) => commit.committed.as_ref(),
     };
     let Some(committed) = committed else {
         return Ok(true);
@@ -192,32 +186,37 @@ mod tests {
     use super::{MAX_CHAIN_EVENTS_ADDRESS_FILTER, decode_address_filter};
     use crate::QueryError;
     use zinder_core::Network;
+    use zinder_proto::v1::wallet;
+
+    fn address(text: &str) -> wallet::AddressLookup {
+        wallet::AddressLookup {
+            selector: Some(wallet::address_lookup::Selector::Address(text.to_owned())),
+        }
+    }
 
     #[test]
-    fn empty_filter_decodes_to_empty_vec() -> Result<(), QueryError> {
-        let filter = decode_address_filter(Vec::new(), Network::ZcashRegtest)?;
-        assert_eq!(filter, [] as [zinder_core::TransparentLockHash; 0]);
-        Ok(())
+    fn empty_filter_is_rejected() {
+        let outcome = decode_address_filter(Vec::new(), Network::ZcashRegtest);
+        assert!(matches!(outcome, Err(QueryError::InvalidAddress { .. })));
     }
 
     #[test]
     fn unparseable_address_is_rejected() {
-        let outcome =
-            decode_address_filter(vec!["not-an-address".to_owned()], Network::ZcashRegtest);
+        let outcome = decode_address_filter(vec![address("not-an-address")], Network::ZcashRegtest);
         assert!(matches!(outcome, Err(QueryError::InvalidAddress { .. })));
     }
 
     #[test]
     fn oversized_filter_is_rejected() {
         let oversized = vec![
-            "t1tBLB1xQbCJtYDFRm3HsKpAaGfocrSsELT".to_owned();
+            address("t1tBLB1xQbCJtYDFRm3HsKpAaGfocrSsELT");
             MAX_CHAIN_EVENTS_ADDRESS_FILTER + 1
         ];
         let outcome = decode_address_filter(oversized, Network::ZcashRegtest);
         assert!(matches!(
             outcome,
             Err(QueryError::InvalidAddress {
-                reason: "chain_events address_filter exceeds the per-request cap"
+                reason: "addresses must contain between 1 and 256 transparent addresses"
             })
         ));
     }

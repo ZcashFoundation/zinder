@@ -3,7 +3,7 @@
 ///
 /// Every Zinder gRPC service that wants to advertise its identity and
 /// capability set returns this message from a `ServerInfo` rpc. Some
-/// services wrap it inside a richer descriptor (WalletQuery layers
+/// services wrap it inside a richer descriptor (ChainIndex layers
 /// reorg-window depth on top).
 #[allow(clippy::all)]
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
@@ -547,7 +547,7 @@ impl FollowWaitReason {
 ///
 /// Additive reasons reserve a new scalar code. Renaming, removing, or changing
 /// an existing reason's semantics is a breaking native-contract change: bump
-/// `WalletServerInfo.contract_revision`, reserve any removed name and scalar,
+/// `IndexServerInfo.contract_revision`, reserve any removed name and scalar,
 /// and cut controlled consumers over with the server.
 #[allow(clippy::all)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
@@ -622,7 +622,7 @@ pub enum ErrorReason {
     /// any structured cause detail.
     ServiceNotReady = 50,
     /// NOT_FOUND family.
-    /// Proven absence answered by `WalletQuery.Transaction`: the transaction is
+    /// Proven absence answered by `ChainIndex.Transaction`: the transaction is
     /// in neither the canonical chain of the answering epoch nor, for a lookup
     /// without an epoch pin, the writer's live mempool at that same epoch, and
     /// the store retains complete canonical history. ErrorInfo metadata carries
@@ -637,11 +637,11 @@ pub enum ErrorReason {
     /// query a store with complete history.
     CanonicalHistoryUnavailable = 52,
     /// INVALID_ARGUMENT family.
-    /// A `WalletQuery.TransparentOutpointSpendStatus` request carried no
+    /// A `WalletIndex.TransparentOutpointSpendStatus` request carried no
     /// outpoints or more than the 1,024-outpoint per-request cap.
     TransparentOutpointCountOutOfRange = 53,
     /// RESOURCE_EXHAUSTED family.
-    /// `WalletQuery.TreeStateAtHeight` named a height without a stored
+    /// `ChainIndex.TreeStateAtHeight` named a height without a stored
     /// checkpoint, and the server already reconstructs its limit of tree states
     /// from stored compact blocks at once. Retry with backoff; a height with a
     /// stored checkpoint is never refused this way.
@@ -652,7 +652,7 @@ pub enum ErrorReason {
     /// backoff; the budget always fits one maximum-size transaction.
     BroadcastBudgetExhausted = 55,
     /// RESOURCE_EXHAUSTED family.
-    /// `WalletQuery.CompactBlocksInRange` was refused because the server already
+    /// `ChainIndex.CompactBlocksInRange` was refused because the server already
     /// serves its limit of open block-range streams. Retry with backoff; a slot
     /// frees when an open stream ends.
     CompactBlockStreamLimitReached = 56,

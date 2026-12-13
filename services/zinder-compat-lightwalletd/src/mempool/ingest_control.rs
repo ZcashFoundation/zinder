@@ -47,9 +47,9 @@ use zinder_core::{
 use zinder_proto::{
     ZINDER_ERROR_DOMAIN,
     v1::{
+        chain,
         ingest::{MempoolTransactionRequest, ingest_control_client::IngestControlClient},
         ops::ErrorReason,
-        wallet,
     },
     wire::TransactionAbsence,
 };
@@ -138,7 +138,7 @@ impl MempoolSurface for IngestControlMempoolSurface {
                 let mut client = self.ingest_control_client();
                 client
                     .mempool_snapshot(wallet_ingest_control_request(
-                        wallet::MempoolSnapshotRequest {
+                        chain::MempoolSnapshotRequest {
                             max_entries,
                             from_cursor: from_cursor.unwrap_or_default(),
                         },
@@ -220,7 +220,7 @@ impl MempoolSurface for IngestControlMempoolSurface {
                 let mut client = self.ingest_control_client();
                 client
                     .mempool_events(zinder_query::wallet_mempool_events_request(
-                        wallet::MempoolEventsRequest {
+                        chain::MempoolEventsRequest {
                             start: Some(event_stream_start_message(&start)),
                         },
                     ))
@@ -252,7 +252,7 @@ impl MempoolSurface for IngestControlMempoolSurface {
             Ok(response) => response.into_inner(),
             Err(status) => return mempool_transaction_miss(&status),
         };
-        let Some(wallet::transaction_location::Location::InMempool(entry)) =
+        let Some(chain::transaction_location::Location::InMempool(entry)) =
             response.location.and_then(|location| location.location)
         else {
             return Err(MempoolSurfaceError::Unavailable {
@@ -274,7 +274,7 @@ impl MempoolSurface for IngestControlMempoolSurface {
 }
 
 struct IngestControlMempoolEventStream {
-    response_stream: Option<tonic::codec::Streaming<wallet::MempoolEventEnvelope>>,
+    response_stream: Option<tonic::codec::Streaming<chain::MempoolEventEnvelope>>,
 }
 
 impl Stream for IngestControlMempoolEventStream {
@@ -690,7 +690,7 @@ pub(crate) mod tests {
     }
 
     impl tokio_stream::Stream for DropSignalStream {
-        type Item = Result<wallet::MempoolEventEnvelope, tonic::Status>;
+        type Item = Result<chain::MempoolEventEnvelope, tonic::Status>;
 
         fn poll_next(
             self: std::pin::Pin<&mut Self>,
@@ -712,13 +712,13 @@ pub(crate) mod tests {
     impl zinder_proto::v1::ingest::ingest_control_server::IngestControl for IdleIngestControlServer {
         type VisibleChainEventsStream = std::pin::Pin<
             Box<
-                dyn tokio_stream::Stream<Item = Result<wallet::ChainEventEnvelope, tonic::Status>>
+                dyn tokio_stream::Stream<Item = Result<chain::ChainEventEnvelope, tonic::Status>>
                     + Send,
             >,
         >;
         type MempoolEventsStream = std::pin::Pin<
             Box<
-                dyn tokio_stream::Stream<Item = Result<wallet::MempoolEventEnvelope, tonic::Status>>
+                dyn tokio_stream::Stream<Item = Result<chain::MempoolEventEnvelope, tonic::Status>>
                     + Send,
             >,
         >;
@@ -741,21 +741,21 @@ pub(crate) mod tests {
 
         async fn visible_chain_events(
             &self,
-            _request: Request<wallet::EventStreamStart>,
+            _request: Request<chain::EventStreamStart>,
         ) -> Result<tonic::Response<Self::VisibleChainEventsStream>, tonic::Status> {
-            let envelope = wallet::ChainEventEnvelope {
+            let envelope = chain::ChainEventEnvelope {
                 event_sequence: 1,
-                chain_view: Some(wallet::ChainView {
-                    chain_epoch: Some(wallet::ChainEpoch {
+                chain_view: Some(chain::ChainView {
+                    chain_epoch: Some(chain::ChainEpoch {
                         chain_epoch_id: 1,
                         created_at_millis: UnixTimestampMillis::now()
                             .value()
                             .saturating_add(60_000),
-                        ..wallet::ChainEpoch::default()
+                        ..chain::ChainEpoch::default()
                     }),
-                    ..wallet::ChainView::default()
+                    ..chain::ChainView::default()
                 }),
-                ..wallet::ChainEventEnvelope::default()
+                ..chain::ChainEventEnvelope::default()
             };
             Ok(tonic::Response::new(Box::pin(
                 tokio_stream::StreamExt::chain(
@@ -767,21 +767,21 @@ pub(crate) mod tests {
 
         async fn mempool_snapshot(
             &self,
-            _request: Request<wallet::MempoolSnapshotRequest>,
-        ) -> Result<tonic::Response<wallet::MempoolSnapshotResponse>, tonic::Status> {
+            _request: Request<chain::MempoolSnapshotRequest>,
+        ) -> Result<tonic::Response<chain::MempoolSnapshotResponse>, tonic::Status> {
             Err(tonic::Status::unimplemented("unused in unit test"))
         }
 
         async fn mempool_transaction(
             &self,
             _request: Request<MempoolTransactionRequest>,
-        ) -> Result<tonic::Response<wallet::TransactionStatusResponse>, tonic::Status> {
+        ) -> Result<tonic::Response<chain::TransactionStatusResponse>, tonic::Status> {
             std::future::pending().await
         }
 
         async fn mempool_events(
             &self,
-            _request: Request<wallet::MempoolEventsRequest>,
+            _request: Request<chain::MempoolEventsRequest>,
         ) -> Result<tonic::Response<Self::MempoolEventsStream>, tonic::Status> {
             let closed_sender = self.closed_sender.lock().take();
             Ok(tonic::Response::new(Box::pin(DropSignalStream {
@@ -791,8 +791,8 @@ pub(crate) mod tests {
 
         async fn chain_value_pools_at_tip(
             &self,
-            _request: Request<wallet::ChainValuePoolsAtTipRequest>,
-        ) -> Result<tonic::Response<wallet::ChainValuePoolsAtTipResponse>, tonic::Status> {
+            _request: Request<chain::ChainValuePoolsAtTipRequest>,
+        ) -> Result<tonic::Response<chain::ChainValuePoolsAtTipResponse>, tonic::Status> {
             Err(tonic::Status::unimplemented("unused in unit test"))
         }
     }

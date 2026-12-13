@@ -298,13 +298,15 @@ pub(crate) fn public_grpc_transport(send_stall_timeout: Duration) -> PublicGrpcS
     PublicGrpcServer::new(send_stall_timeout)
 }
 
-/// Assembles a supervised listener that serves `application_service`
-/// behind the traffic gate, and reflection and health outside it.
+/// Assembles a supervised listener around `application_service`.
 ///
-/// Open health `Watch` streams end once `drain` is cancelled.
-pub(crate) fn supervised_router<S, L, T, ResponseBody>(
+/// `companion_service`, when present, is served beside it. Both sit behind
+/// the traffic gate, with reflection and health outside it, and health
+/// answers for every served name. Open health `Watch` streams end once
+/// `drain` is cancelled.
+pub(crate) fn supervised_router<S, C, L, T, ResponseBody>(
     server: PublicGrpcServer<L, T>,
-    application_service: S,
+    (application_service, companion_service): (S, Option<C>),
     descriptor_set: &'static [u8],
     readiness: &Readiness,
     drain: &CancellationToken,
@@ -317,17 +319,29 @@ where
         + Sync
         + 'static,
     S::Future: Send + 'static,
+    C: Service<http::Request<Body>, Response = http::Response<ResponseBody>, Error = Infallible>
+        + NamedService
+        + Clone
+        + Send
+        + Sync
+        + 'static,
+    C::Future: Send + 'static,
     ResponseBody: http_body::Body<Data = Bytes, Error: Into<axum::BoxError>> + Send + 'static,
 {
-    let health = public_grpc_health(readiness, drain, S::NAME);
-    let gated_application_service = InterceptedService::new(
-        application_service,
-        TrafficReadinessInterceptor::new(readiness.clone()),
-    );
+    let served_services: &'static [&'static str] = if companion_service.is_some() {
+        const { &[S::NAME, C::NAME] }
+    } else {
+        const { &[S::NAME] }
+    };
+    let health = public_grpc_health(readiness, drain, served_services);
+    let gate = || TrafficReadinessInterceptor::new(readiness.clone());
     let reflection = server.reflection();
     let mut router = server
-        .add_service(gated_application_service)
+        .add_service(InterceptedService::new(application_service, gate()))
         .add_service(health);
+    if let Some(companion_service) = companion_service {
+        router = router.add_service(InterceptedService::new(companion_service, gate()));
+    }
     if !reflection {
         return Ok(router);
     }

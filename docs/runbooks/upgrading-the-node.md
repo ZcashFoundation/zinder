@@ -33,7 +33,7 @@ Ingest admits network-upgrade table changes strictly above the store's tip (assi
 
    ```bash
    grpcurl -plaintext -d '{}' 127.0.0.1:9102 \
-     zinder.v1.wallet.WalletQuery/NetworkUpgradeActivations
+     zinder.v1.chain.ChainIndex/NetworkUpgradeActivations
    ```
 
 3. Confirm every `/readyz` endpoint returns `200`.
@@ -61,7 +61,7 @@ To resume:
 
 1. Upgrade Zinder to a release that decodes the held block. Run the same release across every runtime.
 2. With the node reachable, restart ingest and then the readers in the order in [Upgrade the node](#upgrade-the-node). Keep the existing stores if they are compatible with the new release.
-3. Watch reader `/readyz`. PostgreSQL can still show the recorded `upgrade_hold` after restarting on a release that decodes the branch. A PostgreSQL record with an unconfirmed tip keeps affected readers at HTTP 503 with `canonical_tip_unconfirmed`. RocksDB readers also refuse an unconfirmed tip when they observe the reopened writer. Cipherscan reports WalletQuery's refusal under `degraded`. See [Readiness](../reference/readiness.md#upgrade-not-decodable).
+3. Watch reader `/readyz`. PostgreSQL can still show the recorded `upgrade_hold` after restarting on a release that decodes the branch. A PostgreSQL record with an unconfirmed tip keeps affected readers at HTTP 503 with `canonical_tip_unconfirmed`. RocksDB readers also refuse an unconfirmed tip when they observe the reopened writer. Cipherscan reports the `ChainIndex` refusal under `degraded`. See [Readiness](../reference/readiness.md#upgrade-not-decodable).
 4. Wait for ingest to confirm the stored tip against the node or commit a replacement. Readers can serve that confirmed view once they refresh it. If the upgrade hold is still reported, tip-dependent calls stay refused. Use [the hold release conditions](../architecture/chain-ingestion.md#blocks-this-release-cannot-decode) to check why it remains.
 5. Confirm `upgrade_hold` and the `upgrade_not_decodable` cause have cleared on `/readyz` and `zinder_readiness_upgrade_not_decodable_height` returns to 0. Check tip-dependent requests once the affected runtimes are ready.
 

@@ -22,15 +22,14 @@ use zinder_core::{
     TransparentOutputFact, TransparentSpendFact, TransparentUnspentOutput,
 };
 use zinder_proto::capabilities::WALLET_READ_TRANSPARENT_OUTPOINT_SPEND_STATUS_V2;
-use zinder_proto::v1::{
-    ops,
-    wallet::{self, wallet_query_server::WalletQuery as WalletQueryService},
-};
+use zinder_proto::v1::chain::chain_index_server::ChainIndex as ChainIndexService;
+use zinder_proto::v1::wallet::wallet_index_server::WalletIndex as WalletIndexService;
+use zinder_proto::v1::{chain, ops, wallet};
 use zinder_proto::wire::{outpoint_message, transparent_outpoint_spend_status_entry_from_message};
 use zinder_query::{
-    QueryError, RocksDbCanonicalReader, RocksDbWalletReader, SpendStatusReadEnd, StorageReadError,
-    WalletEndpointMetadata, WalletProjectionReader, WalletQueryApi, WalletQueryGrpcAdapter,
-    WalletServingPairSlot, WalletServingQuery, WalletServingReadPair,
+    NativeIndexGrpcAdapter, QueryError, RocksDbCanonicalReader, RocksDbWalletReader,
+    SpendStatusReadEnd, StorageReadError, WalletEndpointMetadata, WalletProjectionReader,
+    WalletQueryApi, WalletServingPairSlot, WalletServingQuery, WalletServingReadPair,
 };
 use zinder_testkit::{
     CanonicalBaseline, CanonicalWriterFixture, ChainFixture, FixtureTransactionRows,
@@ -574,9 +573,9 @@ async fn native_endpoint_advertises_and_serves_spend_status_over_grpc() -> eyre:
     let spend_chain = spend_chain()?;
     let (query, _store_fixture, _ingest_control_fixture) =
         native_serving_query_over(&spend_chain.chain).await?;
-    let adapter = WalletQueryGrpcAdapter::new(query, WalletEndpointMetadata::default());
+    let adapter = NativeIndexGrpcAdapter::new(query, WalletEndpointMetadata::default());
     let server_info =
-        WalletQueryService::server_info(&adapter, Request::new(wallet::ServerInfoRequest {}))
+        ChainIndexService::server_info(&adapter, Request::new(chain::ServerInfoRequest {}))
             .await?
             .into_inner()
             .info
@@ -590,7 +589,7 @@ async fn native_endpoint_advertises_and_serves_spend_status_over_grpc() -> eyre:
     );
     let outpoints = [spend_chain.spent_by_input_one, spend_chain.unspent];
 
-    let response = WalletQueryService::transparent_outpoint_spend_status(
+    let response = WalletIndexService::transparent_outpoint_spend_status(
         &adapter,
         Request::new(wallet::TransparentOutpointSpendStatusRequest {
             outpoints: outpoints.iter().map(outpoint_message).collect(),
@@ -629,9 +628,9 @@ async fn native_endpoint_rejects_invalid_outpoint_requests_as_invalid_argument()
     let spend_chain = spend_chain()?;
     let (query, _store_fixture, _ingest_control_fixture) =
         native_serving_query_over(&spend_chain.chain).await?;
-    let adapter = WalletQueryGrpcAdapter::new(query, WalletEndpointMetadata::default());
+    let adapter = NativeIndexGrpcAdapter::new(query, WalletEndpointMetadata::default());
 
-    let Err(oversized) = WalletQueryService::transparent_outpoint_spend_status(
+    let Err(oversized) = WalletIndexService::transparent_outpoint_spend_status(
         &adapter,
         Request::new(wallet::TransparentOutpointSpendStatusRequest {
             outpoints: vec![
@@ -662,10 +661,10 @@ async fn native_endpoint_rejects_invalid_outpoint_requests_as_invalid_argument()
         Some("outpoints")
     );
 
-    let Err(malformed) = WalletQueryService::transparent_outpoint_spend_status(
+    let Err(malformed) = WalletIndexService::transparent_outpoint_spend_status(
         &adapter,
         Request::new(wallet::TransparentOutpointSpendStatusRequest {
-            outpoints: vec![wallet::OutPoint {
+            outpoints: vec![chain::OutPoint {
                 transaction_id: "not-hex".to_owned(),
                 output_index: 0,
             }],

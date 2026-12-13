@@ -1,6 +1,6 @@
 //! `ExplorerQuery.TransactionDetail` handler.
 //!
-//! Reads one transaction through `WalletQuery.Transaction` and surfaces the
+//! Reads one transaction through `ChainIndex.Transaction` and surfaces the
 //! status location alongside
 //! the cross-cutting [`ExplorerFreshness`] envelope. The handler owns the
 //! conversion between the `zinder_core::TransactionPublicFacts` shape and
@@ -30,16 +30,16 @@ use zinder_materialized_views::{
     TransactionFeesConsumer, TransparentOutpointSpendConsumer,
 };
 use zinder_proto::v1::{
+    chain::{
+        self, TransactionLocation as WireTransactionLocation, chain_index_client::ChainIndexClient,
+        transaction_location as wire_location,
+    },
     explorer::{
         LockTime as WireLockTime, LockTimeUnlocked, PostQuantumInput, PostQuantumOutput,
         TransactionComponentCounts, TransactionDetailRequest, TransactionDetailResponse,
         TransactionFeesRecord, TransactionPublicFacts as WireFacts, TransactionVersionKind,
         TransparentOutput as WireTransparentOutput, UnavailableField, UnavailableReason,
         lock_time as wire_lock_time,
-    },
-    wallet::{
-        self, TransactionLocation as WireTransactionLocation,
-        transaction_location as wire_location, wallet_query_client::WalletQueryClient,
     },
 };
 use zinder_runtime::AuthenticatedChannel;
@@ -70,7 +70,7 @@ pub(crate) struct TransactionDetailContext<'context> {
 
 /// Executes one `ExplorerQuery.TransactionDetail` request.
 pub(crate) async fn query_transaction_detail(
-    wallet_client: &mut WalletQueryClient<AuthenticatedChannel>,
+    chain_client: &mut ChainIndexClient<AuthenticatedChannel>,
     context: TransactionDetailContext<'_>,
     request: Request<TransactionDetailRequest>,
 ) -> Result<Response<TransactionDetailResponse>, Status> {
@@ -84,8 +84,8 @@ pub(crate) async fn query_transaction_detail(
     let transaction_id = decode_rpc_transaction_id_hex(&inner.transaction_id)
         .map_err(|error| ExplorerError::invalid_request(error.to_string()))?;
 
-    let status_response = wallet_client
-        .transaction(Request::new(wallet::TransactionRequest {
+    let status_response = chain_client
+        .transaction(Request::new(chain::TransactionRequest {
             transaction_id: encode_rpc_transaction_id_hex(transaction_id),
             at_epoch_id: inner.at_epoch_id,
             at_visible_tip: None,
@@ -96,12 +96,12 @@ pub(crate) async fn query_transaction_detail(
     let chain_epoch = status_response
         .chain_view
         .and_then(|chain_view| chain_view.chain_epoch)
-        .ok_or_else(|| ExplorerError::internal("WalletQuery.Transaction missing chain_epoch"))?;
+        .ok_or_else(|| ExplorerError::internal("ChainIndex.Transaction missing chain_epoch"))?;
     let location = status_response
         .location
         .and_then(|location| location.location)
         .ok_or_else(|| {
-            ExplorerError::internal("WalletQuery.Transaction response missing location")
+            ExplorerError::internal("ChainIndex.Transaction response missing location")
         })?;
 
     // A view read that fails leaves out the views' parts; only the
@@ -141,7 +141,7 @@ fn transaction_detail_response(
     materialized_view_store: Option<&MaterializedViewStore>,
     network_upgrade_activations: &NetworkUpgradeActivations,
     transaction_id: TransactionId,
-    chain_epoch: wallet::ChainEpoch,
+    chain_epoch: chain::ChainEpoch,
     location: wire_location::Location,
 ) -> Result<TransactionDetailResponse, Status> {
     let is_mined = matches!(location, wire_location::Location::Mined(_));
@@ -237,11 +237,11 @@ struct ResolvedTransparentRows {
 
 /// Canonical spend relations of a transaction's transparent outputs, keyed by
 /// outpoint, or `None` when the spend view does not cover the response epoch.
-type TransparentOutputSpends = Option<HashMap<TransparentOutPoint, wallet::TransparentSpend>>;
+type TransparentOutputSpends = Option<HashMap<TransparentOutPoint, chain::TransparentSpend>>;
 
 fn resolve_transparent_rows(
     transaction: &ResolvedTransactionDetail,
-    chain_epoch: &wallet::ChainEpoch,
+    chain_epoch: &chain::ChainEpoch,
     fees: Option<&TransactionFeesRecord>,
     materialized_view_store: Option<&MaterializedViewStore>,
 ) -> Result<ResolvedTransparentRows, Status> {
@@ -369,7 +369,7 @@ fn resolve_facts_and_location(
             .map_err(|error| ExplorerError::internal(error.to_string()))?;
             if fact_set.public_facts.transaction_id != transaction_id {
                 return Err(ExplorerError::internal(
-                    "WalletQuery.Transaction mined payload transaction id mismatch",
+                    "ChainIndex.Transaction mined payload transaction id mismatch",
                 )
                 .into());
             }
@@ -399,7 +399,7 @@ fn resolve_facts_and_location(
             .map_err(|error| ExplorerError::internal(error.to_string()))?;
             if fact_set.public_facts.transaction_id != transaction_id {
                 return Err(ExplorerError::internal(
-                    "WalletQuery.Transaction mempool payload transaction id mismatch",
+                    "ChainIndex.Transaction mempool payload transaction id mismatch",
                 )
                 .into());
             }
@@ -449,7 +449,7 @@ fn resolve_fee_record(
 }
 
 fn resolve_transparent_output_spends(
-    chain_epoch: &wallet::ChainEpoch,
+    chain_epoch: &chain::ChainEpoch,
     transaction: &ResolvedTransactionDetail,
     materialized_view_store: Option<&MaterializedViewStore>,
 ) -> Result<TransparentOutputSpends, Status> {
@@ -493,7 +493,7 @@ fn resolve_transparent_output_spends(
 
 fn resolve_materialized_transparent_output_spends(
     materialized_view_store: &MaterializedViewStore,
-    chain_epoch: &wallet::ChainEpoch,
+    chain_epoch: &chain::ChainEpoch,
     transaction: &ResolvedTransactionDetail,
     requested_outpoints: &[TransparentOutPoint],
 ) -> Result<TransparentOutputSpends, Status> {
@@ -565,7 +565,7 @@ fn spend_view_covers(
 fn encode_transparent_output_facts(
     transaction_id: TransactionId,
     outputs: &[TransparentOutputFact],
-    spends: &HashMap<TransparentOutPoint, wallet::TransparentSpend>,
+    spends: &HashMap<TransparentOutPoint, chain::TransparentSpend>,
 ) -> Vec<WireTransparentOutput> {
     // Post-quantum outputs have no script; `post_quantum_outputs` lists them.
     outputs
@@ -574,7 +574,7 @@ fn encode_transparent_output_facts(
             let outpoint = TransparentOutPoint::new(transaction_id, output.output_index);
             Some(WireTransparentOutput {
                 output_index: output.output_index,
-                output: Some(wallet::TransparentOutput {
+                output: Some(chain::TransparentOutput {
                     value_zat: output.value_zat,
                     script_pub_key: output.script_pub_key()?.to_vec(),
                 }),
@@ -584,9 +584,7 @@ fn encode_transparent_output_facts(
         .collect()
 }
 
-fn mined_consensus_branch_id(
-    mined: &wallet::MinedTransaction,
-) -> Result<ConsensusBranchId, Status> {
+fn mined_consensus_branch_id(mined: &chain::MinedTransaction) -> Result<ConsensusBranchId, Status> {
     let chain_context = mined
         .chain_context
         .as_ref()
@@ -908,9 +906,9 @@ mod tests {
             &activations,
             transaction_id,
             chain_epoch_message(chain_epoch_at(2)),
-            wire_location::Location::InMempool(wallet::MempoolEntry {
+            wire_location::Location::InMempool(chain::MempoolEntry {
                 raw_transaction_bytes: payload_bytes,
-                compact_transaction_data: Some(wallet::CompactTransactionData::default()),
+                compact_transaction_data: Some(chain::CompactTransactionData::default()),
                 first_seen_unix_millis: 1_700_000_000_000,
                 ..Default::default()
             }),
@@ -936,7 +934,7 @@ mod tests {
         let outcome = resolve_facts_and_location(
             &activations,
             zinder_core::TransactionId::from_bytes([0xEE; 32]),
-            wire_location::Location::InMempool(wallet::MempoolEntry {
+            wire_location::Location::InMempool(chain::MempoolEntry {
                 raw_transaction_bytes: vec![0xFF; 4],
                 compact_transaction_data: None,
                 ..Default::default()
@@ -970,9 +968,9 @@ mod tests {
             zinder_source::parse_transaction_public_fact_set(&payload_bytes, None, &activations)?;
         let transaction_id = parsed.public_facts.transaction_id;
         seed_stale_fee_record(&materialized_view_store, transaction_id)?;
-        let location = wire_location::Location::InMempool(wallet::MempoolEntry {
+        let location = wire_location::Location::InMempool(chain::MempoolEntry {
             raw_transaction_bytes: payload_bytes,
-            compact_transaction_data: Some(wallet::CompactTransactionData::default()),
+            compact_transaction_data: Some(chain::CompactTransactionData::default()),
             first_seen_unix_millis: 1_700_000_000_000,
             ..Default::default()
         });
@@ -1026,9 +1024,9 @@ mod tests {
             &activations,
             transaction_id,
             chain_epoch_message(chain_epoch_at(2)),
-            wire_location::Location::InMempool(wallet::MempoolEntry {
+            wire_location::Location::InMempool(chain::MempoolEntry {
                 raw_transaction_bytes: payload_bytes,
-                compact_transaction_data: Some(wallet::CompactTransactionData::default()),
+                compact_transaction_data: Some(chain::CompactTransactionData::default()),
                 first_seen_unix_millis: 1_700_000_000_000,
                 ..Default::default()
             }),
@@ -1057,9 +1055,9 @@ mod tests {
                 &activations,
                 transaction_id,
                 chain_epoch_message(mainnet_chain_epoch_at(visible_tip_height)),
-                wire_location::Location::InMempool(wallet::MempoolEntry {
+                wire_location::Location::InMempool(chain::MempoolEntry {
                     raw_transaction_bytes: payload_bytes.clone(),
-                    compact_transaction_data: Some(wallet::CompactTransactionData::default()),
+                    compact_transaction_data: Some(chain::CompactTransactionData::default()),
                     first_seen_unix_millis: 1_700_000_000_000,
                     ..Default::default()
                 }),
@@ -1259,14 +1257,14 @@ mod tests {
             Some(block_height),
             chain.activations(),
         )?;
-        Ok(wire_location::Location::Mined(wallet::MinedTransaction {
-            location: Some(wallet::MinedBlockLocation {
+        Ok(wire_location::Location::Mined(chain::MinedTransaction {
+            location: Some(chain::MinedBlockLocation {
                 transaction_id: encode_rpc_transaction_id_hex(parsed.public_facts.transaction_id),
                 block_height: block_height.value(),
                 block_hash: "00".repeat(32),
                 tx_index_in_block: 0,
             }),
-            chain_context: Some(wallet::MinedTransactionChainContext {
+            chain_context: Some(chain::MinedTransactionChainContext {
                 consensus_branch_id: 0xAABB_CCDD,
                 block_time: 1_700_000_000,
                 confirmations: 1,
@@ -1311,9 +1309,9 @@ mod tests {
         let resolved = resolve_facts_and_location(
             &activations,
             transaction_id,
-            wire_location::Location::InMempool(wallet::MempoolEntry {
+            wire_location::Location::InMempool(chain::MempoolEntry {
                 raw_transaction_bytes: payload_bytes,
-                compact_transaction_data: Some(wallet::CompactTransactionData::default()),
+                compact_transaction_data: Some(chain::CompactTransactionData::default()),
                 first_seen_unix_millis: 1_700_000_000_000,
                 ..Default::default()
             }),
@@ -1353,7 +1351,7 @@ mod tests {
             TransparentOutputFact::script(0, 1_000, script_pub_key.clone()),
             TransparentOutputFact::post_quantum(1, 9_000, 1, 1, [0x5a; 32]),
         ];
-        let spend = wallet::TransparentSpend {
+        let spend = chain::TransparentSpend {
             input_index: 2,
             ..Default::default()
         };
@@ -1481,14 +1479,14 @@ mod tests {
 
         Ok((
             transaction_id,
-            wire_location::Location::Mined(wallet::MinedTransaction {
-                location: Some(wallet::MinedBlockLocation {
+            wire_location::Location::Mined(chain::MinedTransaction {
+                location: Some(chain::MinedBlockLocation {
                     transaction_id: encode_rpc_transaction_id_hex(transaction_id),
                     block_height,
                     block_hash: "00".repeat(32),
                     tx_index_in_block: 0,
                 }),
-                chain_context: Some(wallet::MinedTransactionChainContext {
+                chain_context: Some(chain::MinedTransactionChainContext {
                     consensus_branch_id: 0xAABB_CCDD,
                     block_time: 1_700_000_000,
                     confirmations: 1,

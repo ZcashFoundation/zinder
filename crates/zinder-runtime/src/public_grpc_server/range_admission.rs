@@ -189,7 +189,7 @@ impl Refusal {
             Self::SchedulingDelay => "runtime overloaded; retry the block range",
         };
         let status = match surface {
-            WalletRpcMetricsLayer::WalletQuery => {
+            WalletRpcMetricsLayer::NativeIndex => {
                 status_for_reason(ErrorReason::BlockRangeAdmissionRefused, message)
             }
             WalletRpcMetricsLayer::Lightwalletd => Status::unavailable(message),

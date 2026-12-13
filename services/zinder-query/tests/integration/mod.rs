@@ -1,6 +1,7 @@
 mod address_lookup;
 mod broadcast_failover;
 mod compact_block_range;
+mod cross_service_pin;
 mod full_block_range;
 mod health;
 mod native_grpc;

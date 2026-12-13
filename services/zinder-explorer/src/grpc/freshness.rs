@@ -28,11 +28,12 @@ use super::chain_epoch::epoch_block;
 use super::error::ExplorerError;
 use zinder_core::BlockHeight;
 use zinder_core::wire::encode_rpc_block_hash_hex;
-use zinder_proto::v1::explorer::{BlockSummaryRecord, ExplorerFreshness};
-use zinder_proto::v1::wallet::{
-    self, ChainView, IndexedTip, MaterializedViewHealth, MaterializedViewStatus, UpstreamTip,
-    block_selector, wallet_query_client::WalletQueryClient,
+use zinder_proto::v1::chain::{self, chain_index_client::ChainIndexClient};
+use zinder_proto::v1::chain::{
+    ChainView, IndexedTip, MaterializedViewHealth, MaterializedViewStatus, UpstreamTip,
+    block_selector,
 };
+use zinder_proto::v1::explorer::{BlockSummaryRecord, ExplorerFreshness};
 use zinder_runtime::AuthenticatedChannel;
 use zinder_source::{NodeSource, UpstreamHealthSnapshot};
 
@@ -147,7 +148,7 @@ fn decode_indexed_tip(payload: &[u8]) -> Result<IndexedTip, Status> {
         .summary
         .ok_or_else(|| ExplorerError::internal("BlockSummaryRecord.summary missing"))?;
     Ok(IndexedTip {
-        tip: Some(wallet::BlockTip {
+        tip: Some(chain::BlockTip {
             height: summary.block_height,
             hash: summary.block_hash,
         }),
@@ -172,7 +173,7 @@ fn decode_indexed_tip(payload: &[u8]) -> Result<IndexedTip, Status> {
 pub(crate) fn build_explorer_freshness(
     materialized_view_store: Option<&MaterializedViewStore>,
     capability_version: &str,
-    chain_epoch: Option<wallet::ChainEpoch>,
+    chain_epoch: Option<chain::ChainEpoch>,
     snapshot_age_millis: u64,
 ) -> Result<ExplorerFreshness, Status> {
     let (indexed_tip, materialized_views) = match materialized_view_store {
@@ -206,7 +207,7 @@ pub(crate) fn build_explorer_freshness(
 pub(crate) fn optional_view_freshness(
     materialized_view_store: Option<&MaterializedViewStore>,
     capability_version: &str,
-    chain_epoch: Option<wallet::ChainEpoch>,
+    chain_epoch: Option<chain::ChainEpoch>,
     snapshot_age_millis: u64,
 ) -> ExplorerFreshness {
     build_explorer_freshness(
@@ -230,7 +231,7 @@ fn explorer_freshness(
     indexed_tip: Option<IndexedTip>,
     materialized_views: Option<MaterializedViewStatus>,
     capability_version: &str,
-    chain_epoch: Option<wallet::ChainEpoch>,
+    chain_epoch: Option<chain::ChainEpoch>,
     snapshot_age_millis: u64,
 ) -> ExplorerFreshness {
     let chain_view =
@@ -280,10 +281,10 @@ pub(crate) enum ViewAdmission {
 pub(crate) async fn admitted_view_freshness(
     materialized_view_store: &MaterializedViewStore,
     capability_version: &'static str,
-    chain_epoch: wallet::ChainEpoch,
-    wallet_client: &mut WalletQueryClient<AuthenticatedChannel>,
+    chain_epoch: chain::ChainEpoch,
+    chain_client: &mut ChainIndexClient<AuthenticatedChannel>,
 ) -> Result<ExplorerFreshness, Status> {
-    match view_admission(materialized_view_store, &chain_epoch, wallet_client).await? {
+    match view_admission(materialized_view_store, &chain_epoch, chain_client).await? {
         ViewAdmission::OnReportedChain => build_explorer_freshness(
             Some(materialized_view_store),
             capability_version,
@@ -315,8 +316,8 @@ pub(crate) struct FencedViewFreshness {
 pub(crate) async fn view_freshness_through(
     materialized_view_store: &MaterializedViewStore,
     capability_version: &'static str,
-    chain_epoch: wallet::ChainEpoch,
-    wallet_client: &mut WalletQueryClient<AuthenticatedChannel>,
+    chain_epoch: chain::ChainEpoch,
+    chain_client: &mut ChainIndexClient<AuthenticatedChannel>,
     end_height: u32,
 ) -> Result<FencedViewFreshness, Status> {
     let tip_fence = chain_epoch
@@ -326,13 +327,13 @@ pub(crate) async fn view_freshness_through(
     let range_fence = end_height.min(tip_fence);
     let mut fence = tip_fence;
     let mut admission =
-        view_admission_through(materialized_view_store, &chain_epoch, wallet_client, fence).await?;
+        view_admission_through(materialized_view_store, &chain_epoch, chain_client, fence).await?;
     // Views that are not on the reported chain at its tip may still hold its
     // block at a lower range end, below a displaced or unconfirmed suffix.
     if admission == ViewAdmission::NotEstablished && range_fence < tip_fence {
         fence = range_fence;
         admission =
-            view_admission_through(materialized_view_store, &chain_epoch, wallet_client, fence)
+            view_admission_through(materialized_view_store, &chain_epoch, chain_client, fence)
                 .await?;
     }
     if admission == ViewAdmission::NotEstablished {
@@ -359,14 +360,14 @@ pub(crate) async fn view_freshness_through(
 pub(crate) async fn fenced_view_freshness(
     materialized_view_store: &MaterializedViewStore,
     capability_version: &'static str,
-    chain_epoch: wallet::ChainEpoch,
-    wallet_client: &mut WalletQueryClient<AuthenticatedChannel>,
+    chain_epoch: chain::ChainEpoch,
+    chain_client: &mut ChainIndexClient<AuthenticatedChannel>,
 ) -> Result<ExplorerFreshness, Status> {
     Ok(view_freshness_through(
         materialized_view_store,
         capability_version,
         chain_epoch,
-        wallet_client,
+        chain_client,
         u32::MAX,
     )
     .await?
@@ -389,16 +390,10 @@ fn view_admission_refused(capability_version: &'static str, admission: ViewAdmis
 /// reports, up to its tip.
 pub(crate) async fn view_admission(
     materialized_view_store: &MaterializedViewStore,
-    chain_epoch: &wallet::ChainEpoch,
-    wallet_client: &mut WalletQueryClient<AuthenticatedChannel>,
+    chain_epoch: &chain::ChainEpoch,
+    chain_client: &mut ChainIndexClient<AuthenticatedChannel>,
 ) -> Result<ViewAdmission, Status> {
-    view_admission_through(
-        materialized_view_store,
-        chain_epoch,
-        wallet_client,
-        u32::MAX,
-    )
-    .await
+    view_admission_through(materialized_view_store, chain_epoch, chain_client, u32::MAX).await
 }
 
 /// Returns whether, and how far, the views are on the chain `chain_epoch`
@@ -408,12 +403,12 @@ pub(crate) async fn view_admission(
 /// view block is checked by hash: the views' newest block when it is at or
 /// below the fence, otherwise their block at the fence, which vouches only
 /// for rows at or below it. The reported tip is compared directly, and a
-/// lower block through `WalletQuery.BlockIdBySelector` pinned to the epoch.
+/// lower block through `ChainIndex.BlockIdBySelector` pinned to the epoch.
 /// Views with no block yet hold no rows to refuse.
 pub(crate) async fn view_admission_through(
     materialized_view_store: &MaterializedViewStore,
-    chain_epoch: &wallet::ChainEpoch,
-    wallet_client: &mut WalletQueryClient<AuthenticatedChannel>,
+    chain_epoch: &chain::ChainEpoch,
+    chain_client: &mut ChainIndexClient<AuthenticatedChannel>,
     fence_height: u32,
 ) -> Result<ViewAdmission, Status> {
     let Some(indexed) = read_indexed_tip(materialized_view_store)?.and_then(|tip| tip.tip) else {
@@ -437,7 +432,7 @@ pub(crate) async fn view_admission_through(
         checked.hash == visible.hash
     } else {
         epoch_block(
-            wallet_client,
+            chain_client,
             chain_epoch,
             block_selector::Selector::Height(checked.height),
         )
@@ -487,11 +482,11 @@ pub(crate) fn set_view_status(
 /// below its tip.
 pub(crate) async fn views_on_reported_chain(
     materialized_view_store: &MaterializedViewStore,
-    chain_epoch: &wallet::ChainEpoch,
-    wallet_client: &mut WalletQueryClient<AuthenticatedChannel>,
+    chain_epoch: &chain::ChainEpoch,
+    chain_client: &mut ChainIndexClient<AuthenticatedChannel>,
 ) -> Result<bool, Status> {
     Ok(
-        view_admission(materialized_view_store, chain_epoch, wallet_client).await?
+        view_admission(materialized_view_store, chain_epoch, chain_client).await?
             == ViewAdmission::OnReportedChain,
     )
 }
@@ -516,7 +511,7 @@ fn read_indexed_tip_at(
 /// supplied canonical chain epoch.
 pub(crate) fn indexed_tip_matches_chain_epoch(
     freshness: &ExplorerFreshness,
-    chain_epoch: &wallet::ChainEpoch,
+    chain_epoch: &chain::ChainEpoch,
 ) -> bool {
     freshness
         .chain_view
@@ -718,7 +713,7 @@ mod tests {
 
     fn synthetic_chain_view() -> ChainView {
         ChainView {
-            chain_epoch: Some(wallet::ChainEpoch::default()),
+            chain_epoch: Some(chain::ChainEpoch::default()),
             indexed_tip: None,
             upstream_tip: None,
             materialized_views: None,

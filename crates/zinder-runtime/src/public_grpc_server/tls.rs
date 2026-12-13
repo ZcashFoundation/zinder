@@ -56,7 +56,7 @@ impl PublicGrpcTlsSection {
     }
 }
 
-/// PEM settings for the native `WalletQuery` gRPC listener.
+/// PEM settings for the native `ChainIndex` and `WalletIndex` gRPC listener.
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct QueryTlsSection {

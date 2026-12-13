@@ -7,7 +7,7 @@
 //! lets per-card freshness diverge: the tile claims height N while the
 //! list shows height N+50 because the calls land on different RPC
 //! windows. This handler instead anchors every sub-field to the same
-//! `WalletQuery.VisibleTipBlock` tip and reads every materialized-view
+//! `ChainIndex.VisibleTipBlock` tip and reads every materialized-view
 //! column-family in one pass, so the response carries one
 //! `ExplorerFreshness`. The bundle's snapshot identity is
 //! `freshness.chain_view.chain_epoch`; consumers compare its
@@ -32,18 +32,18 @@ use zinder_materialized_views::{
 };
 use zinder_proto::ZINDER_ERROR_DOMAIN;
 use zinder_proto::capabilities::{
-    EXPLORER_OVERVIEW_SNAPSHOT_V1, WALLET_READ_CHAIN_VALUE_POOLS_AT_TIP_V1,
-    WALLET_SNAPSHOT_MEMPOOL_V4,
+    CHAIN_READ_CHAIN_VALUE_POOLS_AT_TIP_V1, CHAIN_SNAPSHOT_MEMPOOL_V4,
+    EXPLORER_OVERVIEW_SNAPSHOT_V1,
+};
+use zinder_proto::v1::chain::{self, chain_index_client::ChainIndexClient};
+use zinder_proto::v1::chain::{
+    BlockSelector, BlockSelectorRequest, ChainValuePoolsAtTipRequest, block_selector,
 };
 use zinder_proto::v1::explorer::{
     BlockSummary, BlockSummaryRecord, OverviewFeeSummary, OverviewMempool, OverviewSnapshotRequest,
     OverviewSnapshotResponse, TransactionHistoryEntry, UnavailableField, UnavailableReason,
 };
 use zinder_proto::v1::ops::ErrorReason;
-use zinder_proto::v1::wallet::{
-    self, BlockSelector, BlockSelectorRequest, ChainValuePoolsAtTipRequest, block_selector,
-    wallet_query_client::WalletQueryClient,
-};
 use zinder_proto::wire::{
     OVERVIEW_MEMPOOL_EVENTS_FIELD_PATH, OVERVIEW_MEMPOOL_FIELD_PATH,
     OVERVIEW_VALUE_POOLS_FIELD_PATH,
@@ -85,12 +85,12 @@ const DEFAULT_FEE_SUMMARY_BLOCK_COUNT: u32 = 50;
 /// Executes one `ExplorerQuery.OverviewSnapshot` request.
 pub(crate) async fn query_overview_snapshot(
     materialized_view_store: &MaterializedViewStore,
-    wallet_client: &mut WalletQueryClient<AuthenticatedChannel>,
+    chain_client: &mut ChainIndexClient<AuthenticatedChannel>,
     upstream_observation_cache: &UpstreamObservationCache,
     request: Request<OverviewSnapshotRequest>,
 ) -> Result<Response<OverviewSnapshotResponse>, Status> {
     let limits = RequestLimits::from_request(request.into_inner());
-    let anchor = anchor_to_wallet_tip(wallet_client).await?;
+    let anchor = anchor_to_wallet_tip(chain_client).await?;
     let block_records =
         read_block_summary_records(materialized_view_store, anchor.tip_height, &limits)?;
     let epoch_tip = epoch_tip_block(&anchor.chain_epoch)?;
@@ -98,12 +98,12 @@ pub(crate) async fn query_overview_snapshot(
         &block_records,
         limits.recent_blocks,
         epoch_tip,
-        &mut WalletEpochBlocks::new(wallet_client, &anchor.chain_epoch),
+        &mut WalletEpochBlocks::new(chain_client, &anchor.chain_epoch),
     )
     .await?;
     let fee_summary = aggregate_fee_summary(&block_records, limits.fee_summary_blocks);
     let tip_block_time_unix_seconds =
-        epoch_tip_block_time(wallet_client, &anchor.chain_epoch, epoch_tip).await?;
+        epoch_tip_block_time(chain_client, &anchor.chain_epoch, epoch_tip).await?;
     let recent_transactions = read_recent_transactions(
         materialized_view_store,
         anchor.tip_height,
@@ -111,13 +111,13 @@ pub(crate) async fn query_overview_snapshot(
     )?;
     let mempool_events =
         read_mempool_event_counts(materialized_view_store, limits.mempool_window_seconds)?;
-    let mempool = aggregate_mempool_summary(wallet_client).await?;
-    let value_pools = read_value_pools(wallet_client, epoch_tip).await?;
+    let mempool = aggregate_mempool_summary(chain_client).await?;
+    let value_pools = read_value_pools(chain_client, epoch_tip).await?;
     let mut freshness = fenced_view_freshness(
         materialized_view_store,
         EXPLORER_OVERVIEW_SNAPSHOT_V1,
         anchor.chain_epoch,
-        wallet_client,
+        chain_client,
     )
     .await?;
     if mempool.is_none() {
@@ -207,14 +207,14 @@ impl RequestLimits {
 
 /// Wallet-anchored snapshot identity (chain epoch + canonical tip height).
 struct WalletAnchor {
-    chain_epoch: wallet::ChainEpoch,
+    chain_epoch: chain::ChainEpoch,
     tip_height: u32,
 }
 
 async fn anchor_to_wallet_tip(
-    wallet_client: &mut WalletQueryClient<AuthenticatedChannel>,
+    chain_client: &mut ChainIndexClient<AuthenticatedChannel>,
 ) -> Result<WalletAnchor, Status> {
-    let (chain_epoch, tip_height) = resolve_visible_tip(wallet_client).await?;
+    let (chain_epoch, tip_height) = resolve_visible_tip(chain_client).await?;
     Ok(WalletAnchor {
         chain_epoch,
         tip_height,
@@ -277,14 +277,14 @@ async fn recent_blocks_at_epoch(
 /// view row: views that trail the epoch or hold a replaced block at the tip's
 /// height would otherwise report an older block's time as the tip's.
 async fn epoch_tip_block_time(
-    wallet_client: &mut WalletQueryClient<AuthenticatedChannel>,
-    chain_epoch: &wallet::ChainEpoch,
+    chain_client: &mut ChainIndexClient<AuthenticatedChannel>,
+    chain_epoch: &chain::ChainEpoch,
     epoch_tip: BlockId,
 ) -> Result<i64, Status> {
     let tip_hash = encode_rpc_block_hash_hex(epoch_tip.hash);
     let header = within_wallet_query_deadline(
         "BlockHeaderBySelector",
-        wallet_client.block_header_by_selector(Request::new(BlockSelectorRequest {
+        chain_client.block_header_by_selector(Request::new(BlockSelectorRequest {
             selector: Some(BlockSelector {
                 selector: Some(block_selector::Selector::Hash(tip_hash.clone())),
             }),
@@ -384,13 +384,13 @@ struct OverviewMempoolTotals {
 }
 
 async fn aggregate_mempool_summary(
-    wallet_client: &mut WalletQueryClient<AuthenticatedChannel>,
+    chain_client: &mut ChainIndexClient<AuthenticatedChannel>,
 ) -> Result<Option<OverviewMempool>, Status> {
     // Mempool is an optional Overview field. Structural absence is
     // represented through the response freshness envelope; transient
     // transport failures still fail the request.
     let drained = match drain_wallet_mempool_snapshot(
-        wallet_client,
+        chain_client,
         MAX_MEMPOOL_SNAPSHOT_ENTRIES_PER_REQUEST,
         OverviewMempoolTotals::default,
         |totals, _chain_epoch, entry| {
@@ -417,7 +417,7 @@ async fn aggregate_mempool_summary(
     .await
     {
         Ok(drained) => drained,
-        Err(status) if is_endpoint_capability_unavailable(&status, WALLET_SNAPSHOT_MEMPOOL_V4) => {
+        Err(status) if is_endpoint_capability_unavailable(&status, CHAIN_SNAPSHOT_MEMPOOL_V4) => {
             return Ok(None);
         }
         Err(status) => return Err(status),
@@ -440,7 +440,7 @@ async fn aggregate_mempool_summary(
 #[derive(Debug, PartialEq)]
 enum OverviewValuePools {
     /// The node reported these pools at the snapshot's tip.
-    AtSnapshotTip(Vec<wallet::ChainValuePool>),
+    AtSnapshotTip(Vec<chain::ChainValuePool>),
     /// The wallet query does not serve value pools.
     Unsupported,
     /// The node reported its pools at another tip, such as when it is ahead
@@ -449,12 +449,12 @@ enum OverviewValuePools {
 }
 
 async fn read_value_pools(
-    wallet_client: &mut WalletQueryClient<AuthenticatedChannel>,
+    chain_client: &mut ChainIndexClient<AuthenticatedChannel>,
     snapshot_tip: BlockId,
 ) -> Result<OverviewValuePools, Status> {
     match within_wallet_query_deadline(
         "ChainValuePoolsAtTip",
-        wallet_client.chain_value_pools_at_tip(Request::new(ChainValuePoolsAtTipRequest {})),
+        chain_client.chain_value_pools_at_tip(Request::new(ChainValuePoolsAtTipRequest {})),
     )
     .await?
     {
@@ -462,7 +462,7 @@ async fn read_value_pools(
         Err(status)
             if is_endpoint_capability_unavailable(
                 &status,
-                WALLET_READ_CHAIN_VALUE_POOLS_AT_TIP_V1,
+                CHAIN_READ_CHAIN_VALUE_POOLS_AT_TIP_V1,
             ) =>
         {
             Ok(OverviewValuePools::Unsupported)
@@ -474,7 +474,7 @@ async fn read_value_pools(
 /// Keeps the pools only when the node reported them at `snapshot_tip`, by
 /// height and hash.
 fn value_pools_at_snapshot_tip(
-    response: wallet::ChainValuePoolsAtTipResponse,
+    response: chain::ChainValuePoolsAtTipResponse,
     snapshot_tip: BlockId,
 ) -> Result<OverviewValuePools, Status> {
     let source_tip = response.source_tip.as_ref().ok_or_else(|| {
@@ -715,12 +715,12 @@ mod tests {
             ZINDER_ERROR_DOMAIN,
             endpoint_reason,
             endpoint_reason,
-            WALLET_SNAPSHOT_MEMPOOL_V4,
+            CHAIN_SNAPSHOT_MEMPOOL_V4,
         );
 
         assert!(is_endpoint_capability_unavailable(
             &status,
-            WALLET_SNAPSHOT_MEMPOOL_V4
+            CHAIN_SNAPSHOT_MEMPOOL_V4
         ));
     }
 
@@ -732,12 +732,12 @@ mod tests {
             ZINDER_ERROR_DOMAIN,
             endpoint_reason,
             endpoint_reason,
-            WALLET_SNAPSHOT_MEMPOOL_V4,
+            CHAIN_SNAPSHOT_MEMPOOL_V4,
         );
 
         assert!(!is_endpoint_capability_unavailable(
             &status,
-            WALLET_SNAPSHOT_MEMPOOL_V4
+            CHAIN_SNAPSHOT_MEMPOOL_V4
         ));
     }
 
@@ -749,12 +749,12 @@ mod tests {
             "foreign.example",
             endpoint_reason,
             endpoint_reason,
-            WALLET_SNAPSHOT_MEMPOOL_V4,
+            CHAIN_SNAPSHOT_MEMPOOL_V4,
         );
 
         assert!(!is_endpoint_capability_unavailable(
             &status,
-            WALLET_SNAPSHOT_MEMPOOL_V4
+            CHAIN_SNAPSHOT_MEMPOOL_V4
         ));
     }
 
@@ -766,12 +766,12 @@ mod tests {
             ZINDER_ERROR_DOMAIN,
             ErrorReason::DependencyNotConfigured.as_str_name(),
             endpoint_reason,
-            WALLET_SNAPSHOT_MEMPOOL_V4,
+            CHAIN_SNAPSHOT_MEMPOOL_V4,
         );
 
         assert!(!is_endpoint_capability_unavailable(
             &status,
-            WALLET_SNAPSHOT_MEMPOOL_V4
+            CHAIN_SNAPSHOT_MEMPOOL_V4
         ));
     }
 
@@ -783,12 +783,12 @@ mod tests {
             ZINDER_ERROR_DOMAIN,
             endpoint_reason,
             ErrorReason::DependencyNotConfigured.as_str_name(),
-            WALLET_SNAPSHOT_MEMPOOL_V4,
+            CHAIN_SNAPSHOT_MEMPOOL_V4,
         );
 
         assert!(!is_endpoint_capability_unavailable(
             &status,
-            WALLET_SNAPSHOT_MEMPOOL_V4
+            CHAIN_SNAPSHOT_MEMPOOL_V4
         ));
     }
 
@@ -800,12 +800,12 @@ mod tests {
             ZINDER_ERROR_DOMAIN,
             endpoint_reason,
             endpoint_reason,
-            WALLET_READ_CHAIN_VALUE_POOLS_AT_TIP_V1,
+            CHAIN_READ_CHAIN_VALUE_POOLS_AT_TIP_V1,
         );
 
         assert!(!is_endpoint_capability_unavailable(
             &status,
-            WALLET_SNAPSHOT_MEMPOOL_V4
+            CHAIN_SNAPSHOT_MEMPOOL_V4
         ));
     }
 
@@ -814,7 +814,7 @@ mod tests {
         let endpoint_reason = ErrorReason::EndpointCapabilityUnavailable.as_str_name();
         let mut details = ErrorDetails::with_precondition_failure_violation(
             endpoint_reason,
-            WALLET_SNAPSHOT_MEMPOOL_V4,
+            CHAIN_SNAPSHOT_MEMPOOL_V4,
             "test precondition",
         );
         details.add_precondition_failure_violation(
@@ -827,7 +827,7 @@ mod tests {
 
         assert!(!is_endpoint_capability_unavailable(
             &status,
-            WALLET_SNAPSHOT_MEMPOOL_V4
+            CHAIN_SNAPSHOT_MEMPOOL_V4
         ));
     }
 
@@ -886,19 +886,19 @@ mod tests {
 
         assert!(!is_endpoint_capability_unavailable(
             &status,
-            WALLET_SNAPSHOT_MEMPOOL_V4
+            CHAIN_SNAPSHOT_MEMPOOL_V4
         ));
     }
 
-    fn value_pools_reported_at(tip: BlockId) -> wallet::ChainValuePoolsAtTipResponse {
-        wallet::ChainValuePoolsAtTipResponse {
+    fn value_pools_reported_at(tip: BlockId) -> chain::ChainValuePoolsAtTipResponse {
+        chain::ChainValuePoolsAtTipResponse {
             chain_view: None,
-            pools: vec![wallet::ChainValuePool {
+            pools: vec![chain::ChainValuePool {
                 id: "sapling".to_owned(),
                 monitored: true,
                 chain_value_zat: Some(42),
             }],
-            source_tip: Some(wallet::BlockTip {
+            source_tip: Some(chain::BlockTip {
                 height: tip.height.value(),
                 hash: encode_rpc_block_hash_hex(tip.hash),
             }),

@@ -73,10 +73,10 @@ pub use forwarded_read::{
     MAX_FORWARDED_UTXO_RESPONSE_MAX_CONCURRENT,
 };
 pub use grpc::{
-    DEFAULT_MAX_CONCURRENT_COMPACT_BLOCK_STREAMS, WALLET_QUERY_FIELD_LIMITS,
-    WalletEndpointMetadata, WalletQueryGrpcAdapter, address_lookup_to_lock_hash,
-    compact_blocks_in_range_header, compact_blocks_in_range_item, parse_transparent_lock,
-    parse_transparent_lookup, status_from_query_error,
+    CHAIN_INDEX_FIELD_LIMITS, DEFAULT_MAX_CONCURRENT_COMPACT_BLOCK_STREAMS, NativeIndexGrpcAdapter,
+    NativeIndexServers, WALLET_INDEX_FIELD_LIMITS, WalletEndpointMetadata,
+    address_lookup_to_lock_hash, compact_blocks_in_range_header, compact_blocks_in_range_item,
+    parse_transparent_lock, parse_transparent_lookup, status_from_query_error,
 };
 pub use ingest_control::{
     AdmittedIngestControl, IngestControlAdmissionError, WALLET_INGEST_CONTROL_REQUEST_TIMEOUT,
@@ -298,7 +298,7 @@ pub trait WalletQueryApi: Send + Sync + 'static {
     ) -> Result<CompactBlockStream, QueryError> {
         let _ = (block_range, order, at_epoch_id);
         Err(QueryError::EndpointCapabilityUnavailable {
-            capability: zinder_proto::capabilities::WALLET_READ_COMPACT_BLOCK_RANGE_V3,
+            capability: zinder_proto::capabilities::CHAIN_READ_COMPACT_BLOCK_RANGE_V3,
         })
     }
 
@@ -311,7 +311,7 @@ pub trait WalletQueryApi: Send + Sync + 'static {
         _at_epoch_id: Option<ChainEpochId>,
     ) -> Result<CompactBlockStream<CompactBlockNullifiers>, QueryError> {
         Err(QueryError::EndpointCapabilityUnavailable {
-            capability: zinder_proto::capabilities::WALLET_READ_COMPACT_NULLIFIER_RANGE_V1,
+            capability: zinder_proto::capabilities::CHAIN_READ_COMPACT_NULLIFIER_RANGE_V1,
         })
     }
 
@@ -411,7 +411,7 @@ pub trait WalletQueryApi: Send + Sync + 'static {
     /// errors follow [`Self::transaction`].
     ///
     /// The default refuses with [`QueryError::EndpointCapabilityUnavailable`]
-    /// for `wallet.read.transaction_status_v1`, so an implementation that does
+    /// for `chain.read.transaction_status_v1`, so an implementation that does
     /// not override it never answers a status-only request with a body read.
     async fn transaction_status(
         &self,
@@ -419,7 +419,7 @@ pub trait WalletQueryApi: Send + Sync + 'static {
         _at_epoch_id: Option<ChainEpochId>,
     ) -> Result<TransactionStatus, QueryError> {
         Err(QueryError::EndpointCapabilityUnavailable {
-            capability: zinder_proto::capabilities::WALLET_READ_TRANSACTION_STATUS_V1,
+            capability: zinder_proto::capabilities::CHAIN_READ_TRANSACTION_STATUS_V1,
         })
     }
 
@@ -693,7 +693,7 @@ pub trait WalletQueryApi: Send + Sync + 'static {
 ///
 /// It bounds [`WalletQueryApi::compact_blocks_in_range_up_to`] and
 /// `CompactNullifiersInRange`. `CompactBlocksInRange` streams wider ranges on
-/// a query that advertises `wallet.read.wide_compact_block_range_v1`. The
+/// a query that advertises `chain.read.wide_compact_block_range_v1`. The
 /// value is the protocol's [`zinder_proto::BOUNDED_RANGE_MAX_BLOCKS`].
 pub const DEFAULT_MAX_COMPACT_BLOCK_RANGE: NonZeroU32 = zinder_proto::BOUNDED_RANGE_MAX_BLOCKS;
 
@@ -739,7 +739,7 @@ pub const FULL_BLOCK_STREAM_CHANNEL_CAPACITY: usize = 4;
 pub const MAX_TRANSPARENT_ADDRESS_BALANCE_ADDRESSES: u32 =
     zinder_core::MAX_TRANSPARENT_ADDRESSES_PER_BATCH as u32;
 
-/// Metric pair the `WalletQuery` adapter emits per request.
+/// Metric pair the native index adapter emits per request.
 const QUERY_RPC_METRICS: zinder_runtime::RpcMetricNames =
     zinder_runtime::RpcMetricNames::for_service(
         "zinder_query_request_duration_seconds",
@@ -752,10 +752,10 @@ const QUERY_RPC_METRICS: zinder_runtime::RpcMetricNames =
 /// the gRPC server records its first request. Delegates the RPC metric pair
 /// to [`zinder_runtime::describe_rpc_metrics`] so every Zinder service
 /// shares one description template; the compact-block-range, tree-state
-/// rebuild, and broadcast budget metrics are `WalletQuery`-specific and stay
+/// rebuild, and broadcast budget metrics are specific to the native index and stay
 /// registered here.
 pub fn describe_request_metrics() {
-    zinder_runtime::describe_rpc_metrics(QUERY_RPC_METRICS, "WalletQuery");
+    zinder_runtime::describe_rpc_metrics(QUERY_RPC_METRICS, "ChainIndex and WalletIndex");
     metrics::describe_histogram!(
         "zinder_query_compact_block_range_block_count",
         metrics::Unit::Count,
@@ -857,7 +857,7 @@ fn usize_to_u32_saturating(amount: usize) -> u32 {
     u32::try_from(amount).unwrap_or(u32::MAX)
 }
 
-/// Records duration + outcome for a `WalletQuery` RPC that the gRPC adapter
+/// Records duration + outcome for a native index RPC that the gRPC adapter
 /// proxies to the colocated ingest-control writer.
 ///
 /// Shares the `zinder_query_request_*` metric names with

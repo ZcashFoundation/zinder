@@ -21,12 +21,13 @@ use zinder_proto::{
     capabilities::{CapabilitySurface, capabilities_for_surface},
     status_for_reason,
     v1::{
+        chain,
         ingest::{
             MempoolTransactionRequest, ServerInfoRequest, ServerInfoResponse, WriterPhase,
             WriterStatusRequest, WriterStatusResponse,
             ingest_control_server::{IngestControl, IngestControlServer},
         },
-        ops, wallet,
+        ops,
     },
     wire::TransactionAbsence,
 };
@@ -47,8 +48,8 @@ use crate::{
 };
 
 type IngestControlStream<Message> = Pin<Box<dyn Stream<Item = Result<Message, Status>> + Send>>;
-type VisibleChainEventsStream = IngestControlStream<wallet::ChainEventEnvelope>;
-type MempoolEventsStream = IngestControlStream<wallet::MempoolEventEnvelope>;
+type VisibleChainEventsStream = IngestControlStream<chain::ChainEventEnvelope>;
+type MempoolEventsStream = IngestControlStream<chain::MempoolEventEnvelope>;
 
 const DEFAULT_MEMPOOL_SNAPSHOT_PAGE_SIZE: u32 = 256;
 /// Hard response entry-count bound shared by the private writer control APIs.
@@ -149,7 +150,7 @@ impl IngestControl for CanonicalIngestControlGrpcAdapter {
         Ok(Response::new(ServerInfoResponse {
             server_info: Some(ops::ServerInfo {
                 network: encode_zinder_native_chain_name(self.network).to_owned(),
-                service_name: env!("CARGO_PKG_NAME").to_owned(),
+                service_name: crate::runtime::SERVICE.name.to_owned(),
                 service_version: env!("CARGO_PKG_VERSION").to_owned(),
                 build_git_commit: zinder_runtime::BUILD_GIT_COMMIT.to_owned(),
                 capabilities: self.advertised_capabilities(),
@@ -201,7 +202,7 @@ impl IngestControl for CanonicalIngestControlGrpcAdapter {
 
     async fn visible_chain_events(
         &self,
-        request: Request<wallet::EventStreamStart>,
+        request: Request<chain::EventStreamStart>,
     ) -> Result<Response<Self::VisibleChainEventsStream>, Status> {
         let deadline = CanonicalReadDeadline::from_request(&request);
         let after_cursor = match request
@@ -209,9 +210,9 @@ impl IngestControl for CanonicalIngestControlGrpcAdapter {
             .position
             .ok_or_else(|| Status::invalid_argument("event stream start position is required"))?
         {
-            wallet::event_stream_start::Position::AfterCursor(cursor) => Some(cursor),
-            wallet::event_stream_start::Position::EarliestRetained(_) => None,
-            wallet::event_stream_start::Position::LiveTail(_) => {
+            chain::event_stream_start::Position::AfterCursor(cursor) => Some(cursor),
+            chain::event_stream_start::Position::EarliestRetained(_) => None,
+            chain::event_stream_start::Position::LiveTail(_) => {
                 let snapshot = deadline.wait(self.current_chain_epoch()).await?;
                 (snapshot.fence.chain_event_sequence() != 0)
                     .then(|| {
@@ -234,8 +235,8 @@ impl IngestControl for CanonicalIngestControlGrpcAdapter {
 
     async fn mempool_snapshot(
         &self,
-        request: Request<wallet::MempoolSnapshotRequest>,
-    ) -> Result<Response<wallet::MempoolSnapshotResponse>, Status> {
+        request: Request<chain::MempoolSnapshotRequest>,
+    ) -> Result<Response<chain::MempoolSnapshotResponse>, Status> {
         let deadline = CanonicalReadDeadline::from_request(&request);
         let request = request.into_inner();
         // The owner captures the canonical fence before touching the mempool
@@ -248,7 +249,7 @@ impl IngestControl for CanonicalIngestControlGrpcAdapter {
                 request.from_cursor,
             ))
             .await?;
-        let response = wallet::MempoolSnapshotResponse {
+        let response = chain::MempoolSnapshotResponse {
             chain_view: Some(chain_view_message(chain_epoch)),
             events_resume_cursor: page.events_resume_cursor,
             snapshot_age_millis: page.snapshot_age_millis,
@@ -274,7 +275,7 @@ impl IngestControl for CanonicalIngestControlGrpcAdapter {
     async fn mempool_transaction(
         &self,
         request: Request<MempoolTransactionRequest>,
-    ) -> Result<Response<wallet::TransactionStatusResponse>, Status> {
+    ) -> Result<Response<chain::TransactionStatusResponse>, Status> {
         let deadline = CanonicalReadDeadline::from_request(&request);
         let transaction_id = transaction_id_from_rpc_hex(&request.into_inner().transaction_id)?;
         let (chain_epoch, entry) = deadline
@@ -287,10 +288,10 @@ impl IngestControl for CanonicalIngestControlGrpcAdapter {
             TransactionAbsence::at_epoch(chain_epoch, true)
                 .into_status("transaction is not visible in the live mempool index")
         })?;
-        Ok(Response::new(wallet::TransactionStatusResponse {
+        Ok(Response::new(chain::TransactionStatusResponse {
             chain_view: Some(chain_view_message(chain_epoch)),
-            location: Some(wallet::TransactionLocation {
-                location: Some(wallet::transaction_location::Location::InMempool(
+            location: Some(chain::TransactionLocation {
+                location: Some(chain::transaction_location::Location::InMempool(
                     zinder_proto::wire::mempool_entry_message(&entry),
                 )),
             }),
@@ -299,7 +300,7 @@ impl IngestControl for CanonicalIngestControlGrpcAdapter {
 
     async fn mempool_events(
         &self,
-        request: Request<wallet::MempoolEventsRequest>,
+        request: Request<chain::MempoolEventsRequest>,
     ) -> Result<Response<Self::MempoolEventsStream>, Status> {
         let deadline = CanonicalReadDeadline::for_mempool_events(&request);
         let request = request.into_inner();
@@ -317,8 +318,8 @@ impl IngestControl for CanonicalIngestControlGrpcAdapter {
 
     async fn chain_value_pools_at_tip(
         &self,
-        request: Request<wallet::ChainValuePoolsAtTipRequest>,
-    ) -> Result<Response<wallet::ChainValuePoolsAtTipResponse>, Status> {
+        request: Request<chain::ChainValuePoolsAtTipRequest>,
+    ) -> Result<Response<chain::ChainValuePoolsAtTipResponse>, Status> {
         if !self
             .node_source
             .capabilities()
@@ -457,10 +458,10 @@ fn spawn_mempool_event_stream(
 
 fn canonical_event_message(
     event: CanonicalIngestEvent,
-) -> Result<wallet::ChainEventEnvelope, Status> {
+) -> Result<chain::ChainEventEnvelope, Status> {
     let event_body = match event.kind {
         CanonicalEventKind::Committed => {
-            wallet::chain_event_envelope::Event::ChainCommitted(wallet::ChainCommitted {
+            chain::chain_event_envelope::Event::ChainCommitted(chain::ChainCommitted {
                 committed: Some(chain_epoch_committed_message(
                     event.resulting_epoch,
                     event.committed_range,
@@ -474,8 +475,8 @@ fn canonical_event_message(
             let reverted_range = event.reverted_range.ok_or_else(|| {
                 Status::failed_precondition("retained reorg event has no reverted range")
             })?;
-            wallet::chain_event_envelope::Event::ChainReorged(wallet::ChainReorged {
-                reverted: Some(wallet::ChainRangeReverted {
+            chain::chain_event_envelope::Event::ChainReorged(chain::ChainReorged {
+                reverted: Some(chain::ChainRangeReverted {
                     chain_epoch: Some(chain_epoch_message(previous_epoch)),
                     start_height: reverted_range.start.value(),
                     end_height: reverted_range.end.value(),
@@ -487,7 +488,7 @@ fn canonical_event_message(
             })
         }
     };
-    Ok(wallet::ChainEventEnvelope {
+    Ok(chain::ChainEventEnvelope {
         cursor: event.cursor.as_bytes().to_vec(),
         event_sequence: event.cursor.event_sequence(),
         chain_view: Some(chain_view_message(event.resulting_epoch)),
@@ -498,8 +499,8 @@ fn canonical_event_message(
 fn chain_epoch_committed_message(
     chain_epoch: ChainEpoch,
     range: zinder_core::BlockHeightRange,
-) -> wallet::ChainEpochCommitted {
-    wallet::ChainEpochCommitted {
+) -> chain::ChainEpochCommitted {
+    chain::ChainEpochCommitted {
         chain_epoch: Some(chain_epoch_message(chain_epoch)),
         start_height: range.start.value(),
         end_height: range.end.value(),
@@ -585,14 +586,14 @@ fn writer_status_response(
 fn upstream_tip_from_readiness(
     followed_target: Option<u32>,
     upstream_not_ready: Option<&UpstreamNotReadyDetail>,
-) -> Option<wallet::UpstreamTip> {
+) -> Option<chain::UpstreamTip> {
     let committed_height = upstream_not_ready
         .and_then(|detail| detail.upstream_committed_height)
         .max(followed_target);
     let estimated_height = upstream_not_ready
         .and_then(|detail| detail.upstream_estimated_height)
         .map(|estimated| followed_target.map_or(estimated, |target| estimated.max(target)));
-    (committed_height.is_some() || estimated_height.is_some()).then_some(wallet::UpstreamTip {
+    (committed_height.is_some() || estimated_height.is_some()).then_some(chain::UpstreamTip {
         committed_height,
         estimated_height,
     })
@@ -601,14 +602,14 @@ fn upstream_tip_from_readiness(
 fn chain_value_pools_response(
     chain_epoch: ChainEpoch,
     value_pools: ChainValuePools,
-) -> wallet::ChainValuePoolsAtTipResponse {
+) -> chain::ChainValuePoolsAtTipResponse {
     let source_tip = value_pools.source_tip;
-    wallet::ChainValuePoolsAtTipResponse {
+    chain::ChainValuePoolsAtTipResponse {
         chain_view: Some(chain_view_message(chain_epoch)),
         pools: value_pools
             .pools
             .into_iter()
-            .map(|pool| wallet::ChainValuePool {
+            .map(|pool| chain::ChainValuePool {
                 id: pool.id,
                 monitored: pool.monitored,
                 chain_value_zat: pool.chain_value_zat,
@@ -673,15 +674,15 @@ mod tests {
     use zinder_proto::{
         capabilities::INGEST_CONTROL_VISIBLE_CHAIN_EVENTS_V1,
         v1::{
+            chain::{
+                ChainEventEnvelope, MempoolEventEnvelope, MempoolEventsRequest,
+                MempoolSnapshotRequest, chain_event_envelope, mempool_event_envelope,
+                transaction_location,
+            },
             ingest::{
                 CanonicalWriterStatusRequest, MempoolTransactionRequest, ServerInfoRequest,
                 WriterPhase, WriterStatusRequest, canonical_control_client::CanonicalControlClient,
                 ingest_control_client::IngestControlClient, ingest_control_server::IngestControl,
-            },
-            wallet::{
-                ChainEventEnvelope, MempoolEventEnvelope, MempoolEventsRequest,
-                MempoolSnapshotRequest, chain_event_envelope, mempool_event_envelope,
-                transaction_location,
             },
         },
     };
@@ -1350,7 +1351,7 @@ mod tests {
 
         let response = IngestControl::chain_value_pools_at_tip(
             &adapter,
-            Request::new(zinder_proto::v1::wallet::ChainValuePoolsAtTipRequest {}),
+            Request::new(zinder_proto::v1::chain::ChainValuePoolsAtTipRequest {}),
         )
         .await?
         .into_inner();
@@ -1393,7 +1394,7 @@ mod tests {
 
         let status = IngestControl::chain_value_pools_at_tip(
             &adapter,
-            Request::new(zinder_proto::v1::wallet::ChainValuePoolsAtTipRequest {}),
+            Request::new(zinder_proto::v1::chain::ChainValuePoolsAtTipRequest {}),
         )
         .await
         .err()
@@ -1436,7 +1437,7 @@ mod tests {
 
         let status = IngestControl::chain_value_pools_at_tip(
             &adapter,
-            Request::new(zinder_proto::v1::wallet::ChainValuePoolsAtTipRequest {}),
+            Request::new(zinder_proto::v1::chain::ChainValuePoolsAtTipRequest {}),
         )
         .await
         .err()
@@ -2109,7 +2110,7 @@ mod tests {
             .into_inner();
         assert!(matches!(
             writer_hit.location.and_then(|location| location.location),
-            Some(zinder_proto::v1::wallet::transaction_location::Location::InMempool(_))
+            Some(zinder_proto::v1::chain::transaction_location::Location::InMempool(_))
         ));
         fixture.shutdown().await
     }

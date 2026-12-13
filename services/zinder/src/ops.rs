@@ -805,7 +805,7 @@ async fn http_get_inner(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use zinder_proto::capabilities::WALLET_READ_FULL_BLOCK_AT_V1;
+    use zinder_proto::capabilities::CHAIN_READ_FULL_BLOCK_AT_V1;
 
     #[test]
     fn aggregated_metrics_inject_service_labels_without_clobbering_existing_ones() {
@@ -885,7 +885,7 @@ mod tests {
         query.current_height = Some(150);
         query.target_height = Some(151);
         query.capabilities = vec![
-            WALLET_READ_FULL_BLOCK_AT_V1.to_owned(),
+            CHAIN_READ_FULL_BLOCK_AT_V1.to_owned(),
             "wallet.read.address_txids_v1".to_owned(),
         ];
 
@@ -894,7 +894,7 @@ mod tests {
         compat.current_height = Some(148);
         compat.target_height = Some(150);
         compat.capabilities = vec![
-            WALLET_READ_FULL_BLOCK_AT_V1.to_owned(),
+            CHAIN_READ_FULL_BLOCK_AT_V1.to_owned(),
             "lightwalletd.compat.v1".to_owned(),
         ];
 
@@ -917,9 +917,9 @@ mod tests {
         assert_eq!(
             shared.capabilities_snapshot(),
             vec![
+                CHAIN_READ_FULL_BLOCK_AT_V1.to_owned(),
                 "lightwalletd.compat.v1".to_owned(),
                 "wallet.read.address_txids_v1".to_owned(),
-                WALLET_READ_FULL_BLOCK_AT_V1.to_owned(),
             ]
         );
     }

@@ -136,7 +136,7 @@ pub struct SupervisionPlan {
     pub wallet_path: Option<PathBuf>,
     /// Internal `IngestControl` socket address when co-supervising writer and readers.
     pub ingest_control_addr: Option<SocketAddr>,
-    /// Native `WalletQuery` socket address when explorer or cipherscan depends on it.
+    /// Native `ChainIndex` socket address when explorer or cipherscan depends on it.
     pub query_listen_addr: Option<SocketAddr>,
     /// `ExplorerQuery` socket address when cipherscan depends on it.
     pub explorer_listen_addr: Option<SocketAddr>,

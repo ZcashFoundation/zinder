@@ -21,6 +21,7 @@ use zinder_core::wire::{
 };
 use zinder_core::{BlockHash, BlockHeight, ChainEpochId, TransactionId};
 use zinder_proto::capabilities::EXPLORER_TRANSACTION_HISTORY_V2;
+use zinder_proto::v1::chain::chain_index_client::ChainIndexClient;
 use zinder_proto::v1::explorer::{
     ShieldedProtocol, TransactionFeesRecord, TransactionHistoryCountScope,
     TransactionHistoryCoverage, TransactionHistoryDirection, TransactionHistoryEntry,
@@ -28,7 +29,6 @@ use zinder_proto::v1::explorer::{
     TransactionHistoryResponse, TransactionIntrinsicValueBalances as WireIntrinsicValueBalances,
     transaction_history_request,
 };
-use zinder_proto::v1::wallet::wallet_query_client::WalletQueryClient;
 use zinder_runtime::AuthenticatedChannel;
 use zinder_store::chain_epoch_from_message;
 
@@ -221,7 +221,7 @@ pub(crate) struct TransactionHistoryContext<'store> {
 )]
 pub(crate) async fn transaction_history(
     context: TransactionHistoryContext<'_>,
-    wallet_client: &mut WalletQueryClient<AuthenticatedChannel>,
+    chain_client: &mut ChainIndexClient<AuthenticatedChannel>,
     request: Request<TransactionHistoryRequest>,
 ) -> Result<Response<TransactionHistoryResponse>, Status> {
     let inner = request.into_inner();
@@ -251,7 +251,7 @@ pub(crate) async fn transaction_history(
         snapshot_result.map_err(TransactionHistoryMaterializedViewReadError::into_status)?;
 
     let chain_epoch = resolve_transaction_history_chain_epoch(
-        wallet_client,
+        chain_client,
         snapshot_read.materialized_view_state,
     )
     .await?;
@@ -268,8 +268,8 @@ pub(crate) async fn transaction_history(
     // while the views are on the current chain, not just on the epoch their
     // state records.
     if let Some(store) = context.materialized_view_store {
-        let current = resolve_chain_epoch(wallet_client, None).await?;
-        if !views_on_reported_chain(store, &current, wallet_client).await? {
+        let current = resolve_chain_epoch(chain_client, None).await?;
+        if !views_on_reported_chain(store, &current, chain_client).await? {
             return Err(ExplorerError::upstream_unreachable(
                 "TransactionHistory is unavailable because the materialized views are not on \
                  the current chain; retry once they catch up",
@@ -323,27 +323,27 @@ pub(crate) async fn transaction_history(
 
 /// Returns whether the transaction history's recorded epoch resolves.
 ///
-/// The method's first wallet call resolves it through `WalletQuery`, so
+/// The method's first wallet call resolves it through `ChainIndex`, so
 /// `ServerInfo` advertises the history only while the method can answer.
 pub(crate) async fn transaction_history_epoch_resolves(
     reader: &dyn TransactionHistoryMaterializedViewReadApi,
-    wallet_client: &mut WalletQueryClient<AuthenticatedChannel>,
+    chain_client: &mut ChainIndexClient<AuthenticatedChannel>,
 ) -> bool {
     let Ok(TransactionHistoryMaterializedViewReadiness::Available(state)) = reader.readiness()
     else {
         return false;
     };
-    resolve_transaction_history_chain_epoch(wallet_client, state)
+    resolve_transaction_history_chain_epoch(chain_client, state)
         .await
         .is_ok()
 }
 
 async fn resolve_transaction_history_chain_epoch(
-    wallet_client: &mut WalletQueryClient<AuthenticatedChannel>,
+    chain_client: &mut ChainIndexClient<AuthenticatedChannel>,
     materialized_view_state: MaterializedViewState,
-) -> Result<zinder_proto::v1::wallet::ChainEpoch, Status> {
+) -> Result<zinder_proto::v1::chain::ChainEpoch, Status> {
     let chain_epoch = resolve_chain_epoch(
-        wallet_client,
+        chain_client,
         Some(materialized_view_state.chain_epoch_id.value()),
     )
     .await?;
@@ -351,7 +351,7 @@ async fn resolve_transaction_history_chain_epoch(
         .map_err(|error| ExplorerError::internal(error.to_string()))?;
     if wallet_epoch.id != materialized_view_state.chain_epoch_id {
         return Err(ExplorerError::unsatisfied_precondition(
-            "transaction-history materialized-view epoch is unavailable from WalletQuery",
+            "transaction-history materialized-view epoch is unavailable from ChainIndex",
         )
         .into());
     }

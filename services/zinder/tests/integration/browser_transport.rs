@@ -18,12 +18,12 @@ use zinder_ingest::{
     CanonicalStoreDamageSignal, canonical_control_channel,
 };
 use zinder_proto::v1::{
+    chain::{
+        self, chain_index_client::ChainIndexClient, chain_index_server,
+        compact_blocks_in_range_chunk::Body,
+    },
     explorer::{self, explorer_query_client::ExplorerQueryClient, explorer_query_server},
     ingest::{CanonicalWriterStatusResponse, ingest_control_server::IngestControlServer},
-    wallet::{
-        self, compact_blocks_in_range_chunk::Body, wallet_query_client::WalletQueryClient,
-        wallet_query_server,
-    },
 };
 use zinder_proto::wire::CHAIN_EVENT_FAMILY_HEADER;
 use zinder_query::runtime::{QueryConfigError, QueryConfigOverrides, load_query_config_with_env};
@@ -165,7 +165,7 @@ async fn assert_preflight_and_denied_post(listener: &NativeListener, http: &Clie
             http,
             BINARY,
             DENIED_ORIGIN,
-            ("ServerInfo", wallet::ServerInfoRequest {}),
+            ("ServerInfo", chain::ServerInfoRequest {}),
         )
         .await?;
     assert_eq!(denied.status(), StatusCode::FORBIDDEN);
@@ -178,7 +178,7 @@ async fn assert_preflight_and_denied_post(listener: &NativeListener, http: &Clie
 }
 
 async fn assert_native_only(listener: &NativeListener, http: &Client) -> Result<()> {
-    let request = wallet::ServerInfoRequest {};
+    let request = chain::ServerInfoRequest {};
     let http1 = listener
         .post(http, BINARY, ALLOWED_ORIGIN, ("ServerInfo", request))
         .await;
@@ -295,7 +295,7 @@ async fn assert_wallet_browser_compression(
             &http,
             BINARY,
             ALLOWED_ORIGIN,
-            ("ServerInfo", wallet::ServerInfoRequest {}),
+            ("ServerInfo", chain::ServerInfoRequest {}),
         )
         .await?;
     assert!(
@@ -312,7 +312,7 @@ async fn assert_wallet_browser_compression(
             .transpose()?,
         expected_encoding
     );
-    let messages = read_web_messages::<wallet::ServerInfoResponse>(response, BINARY).await?;
+    let messages = read_web_messages::<chain::ServerInfoResponse>(response, BINARY).await?;
     assert_eq!(messages.len(), 1);
     assert!(messages[0].info.is_some());
     Ok(())
@@ -326,10 +326,10 @@ async fn wallet_browser_calls(listener: &NativeListener, http: &Client) -> Resul
                 http,
                 encoding,
                 ALLOWED_ORIGIN,
-                ("ServerInfo", wallet::ServerInfoRequest {}),
+                ("ServerInfo", chain::ServerInfoRequest {}),
             )
             .await?;
-        let messages = read_web_messages::<wallet::ServerInfoResponse>(unary, encoding).await?;
+        let messages = read_web_messages::<chain::ServerInfoResponse>(unary, encoding).await?;
         assert_eq!(messages.len(), 1);
         assert!(messages[0].info.is_some());
 
@@ -340,7 +340,7 @@ async fn wallet_browser_calls(listener: &NativeListener, http: &Client) -> Resul
                 ALLOWED_ORIGIN,
                 (
                     "CompactBlocksInRange",
-                    wallet::CompactBlocksInRangeRequest {
+                    chain::CompactBlocksInRangeRequest {
                         start_height: 1,
                         end_height: 2,
                         at_epoch_id: None,
@@ -351,7 +351,7 @@ async fn wallet_browser_calls(listener: &NativeListener, http: &Client) -> Resul
             )
             .await?;
         let chunks =
-            read_web_messages::<wallet::CompactBlocksInRangeChunk>(stream, encoding).await?;
+            read_web_messages::<chain::CompactBlocksInRangeChunk>(stream, encoding).await?;
         ensure!(
             chunks.len() == 3,
             "expected one epoch header and two blocks, received {chunks:?}"
@@ -424,14 +424,13 @@ async fn assert_settled_chain_event_headers(
             ALLOWED_ORIGIN,
             (
                 "ChainEvents",
-                wallet::ChainEventsRequest {
-                    start: Some(wallet::EventStreamStart {
-                        position: Some(wallet::event_stream_start::Position::LiveTail(
-                            wallet::LiveTail {},
+                chain::ChainEventsRequest {
+                    start: Some(chain::EventStreamStart {
+                        position: Some(chain::event_stream_start::Position::LiveTail(
+                            chain::LiveTail {},
                         )),
                     }),
-                    family: wallet::ChainEventStreamFamily::Settled.into(),
-                    address_filter: Vec::new(),
+                    family: chain::ChainEventStreamFamily::Settled.into(),
                 },
             ),
         )
@@ -514,7 +513,7 @@ impl WalletFixture {
         let incoming = TcpListener::bind("127.0.0.1:0").await?;
         let listener = NativeListener {
             addr: incoming.local_addr()?,
-            service: wallet_query_server::SERVICE_NAME,
+            service: chain_index_server::SERVICE_NAME,
             bearer_token: None,
         };
         let config = load_query_config_with_env(
@@ -572,8 +571,8 @@ async fn wallet_query_serves_browser_unary_and_streaming_when_configured() -> Re
         let (listener, task) = wallet
             .start(browser_enabled, response_compression, &cancel)
             .await?;
-        let mut native = WalletQueryClient::connect(format!("http://{}", listener.addr)).await?;
-        native.server_info(wallet::ServerInfoRequest {}).await?;
+        let mut native = ChainIndexClient::connect(format!("http://{}", listener.addr)).await?;
+        native.server_info(chain::ServerInfoRequest {}).await?;
         if browser_enabled {
             wallet_browser_calls(&listener, &http).await?;
             assert_wallet_browser_compression(&listener, expected_encoding).await?;
@@ -797,8 +796,8 @@ async fn wallet_query_tls_requires_a_client_certificate_from_its_ca() -> Result<
         let denied = endpoint.clone().tls_config(tls)?.connect().await;
         if let Ok(channel) = denied {
             assert!(
-                WalletQueryClient::new(channel)
-                    .server_info(wallet::ServerInfoRequest {})
+                ChainIndexClient::new(channel)
+                    .server_info(chain::ServerInfoRequest {})
                     .await
                     .is_err()
             );
@@ -808,8 +807,8 @@ async fn wallet_query_tls_requires_a_client_certificate_from_its_ca() -> Result<
         .tls_config(tls.identity(client_identity(&ca)?))?
         .connect()
         .await?;
-    WalletQueryClient::new(channel)
-        .server_info(wallet::ServerInfoRequest {})
+    ChainIndexClient::new(channel)
+        .server_info(chain::ServerInfoRequest {})
         .await?;
     cancel.cancel();
     tokio::time::timeout(WAIT, task).await???;
@@ -1065,8 +1064,8 @@ async fn wait_for_tls_channel(
 
 #[cfg(unix)]
 async fn wallet_server_info(endpoint: &Endpoint) -> Result<()> {
-    WalletQueryClient::new(wait_for_channel(endpoint).await)
-        .server_info(wallet::ServerInfoRequest {})
+    ChainIndexClient::new(wait_for_channel(endpoint).await)
+        .server_info(chain::ServerInfoRequest {})
         .await?;
     Ok(())
 }

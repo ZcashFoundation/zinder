@@ -21,12 +21,12 @@ use zinder_proto::capabilities::{
     EXPLORER_BLOCK_PRODUCTION_SERIES_V2, EXPLORER_BLOCK_PRODUCTION_TIME_RANGE_V1,
 };
 use zinder_proto::v1::{
+    chain::BlockTip,
     explorer::{
         BlockProductionInTimeRangeRequest, BlockProductionInTimeRangeResponse,
         BlockProductionPoint, BlockProductionSeriesRequest, BlockProductionSeriesResponse,
         BlockProductionTimeRangeCoverage, BlockProductionTimeRangeReadFence, BlockSummary,
     },
-    wallet::BlockTip,
 };
 use zinder_query::CanonicalReader;
 use zinder_store::chain_epoch_message;

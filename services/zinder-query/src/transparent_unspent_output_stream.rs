@@ -959,8 +959,8 @@ mod tests {
         Ok(())
     }
 
-    type NativeBatchStream = <crate::WalletQueryGrpcAdapter<WalletServingQuery<(), crate::AdmittedIngestControl>>
-        as zinder_proto::v1::wallet::wallet_query_server::WalletQuery>::TransparentAddressesUnspentOutputsStream;
+    type NativeBatchStream = <crate::NativeIndexGrpcAdapter<WalletServingQuery<(), crate::AdmittedIngestControl>>
+        as zinder_proto::v1::wallet::wallet_index_server::WalletIndex>::TransparentAddressesUnspentOutputsStream;
 
     async fn assert_batch_epoch(
         fixture: &CountedPair,
@@ -1087,15 +1087,15 @@ mod tests {
             &self,
         ) -> Result<(NativeBatchStream, zinder_testkit::IngestControlFixture), Box<dyn Error>>
         {
-            use crate::{AdmittedIngestControl, WalletEndpointMetadata, WalletQueryGrpcAdapter};
-            use zinder_proto::v1::wallet::{self, wallet_query_server::WalletQuery};
+            use crate::{AdmittedIngestControl, NativeIndexGrpcAdapter, WalletEndpointMetadata};
+            use zinder_proto::v1::wallet::{self, wallet_index_server::WalletIndex as _};
             let ingest = zinder_testkit::IngestControlFixture::spawn(Network::ZcashRegtest).await?;
             let admitted =
                 AdmittedIngestControl::connect(ingest.endpoint(), None, Network::ZcashRegtest)
                     .await?;
             let query =
                 WalletServingQuery::from_admitted_native_serving_pair(self.slot.clone(), admitted);
-            let adapter = WalletQueryGrpcAdapter::new(query, WalletEndpointMetadata::default());
+            let adapter = NativeIndexGrpcAdapter::new(query, WalletEndpointMetadata::default());
             let empty = TransparentLockHash::of_script_pub_key(OTHER_SCRIPT_PUB_KEY);
             let last = TransparentLockHash::of_script_pub_key(FINAL_SCRIPT_PUB_KEY);
             let addresses = [self.address, empty, self.address, last, last]

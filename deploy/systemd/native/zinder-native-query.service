@@ -1,5 +1,5 @@
 [Unit]
-Description=Zinder WalletQuery
+Description=Zinder ChainIndex and WalletIndex
 Requires=zinder-native-projector.service
 After=zinder-native-projector.service
 PartOf=zinder-native.target

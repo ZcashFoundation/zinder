@@ -76,7 +76,7 @@ const STARTUP_DIAL_RETRY_DELAY: Duration = Duration::from_secs(1);
 /// The returned [`AuthenticatedChannel`] carries the bearer-token
 /// interceptor required by ADR-0011 and the HTTP/2 + TCP keep-alive
 /// policy required by ADR-0007. Callers wrap it in a generated tonic
-/// client (e.g. `WalletQueryClient::new(channel)`) and treat the
+/// client (e.g. `ChainIndexClient::new(channel)`) and treat the
 /// resulting client as `Clone`-cheap to share across tasks.
 pub async fn connect_zinder_grpc(
     endpoint: &str,

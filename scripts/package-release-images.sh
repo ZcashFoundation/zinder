@@ -100,7 +100,7 @@ describe_image() {
   local documentation_path
   case "$1" in
     zinder)
-      image_description="Unified Zinder node indexer, wallet projector, WalletQuery, lightwalletd compatibility, and Explorer server."
+      image_description="Unified Zinder node indexer, wallet projector, ChainIndex and WalletIndex, lightwalletd compatibility, and Explorer server."
       documentation_path=deploy/README.md
       ;;
     *)

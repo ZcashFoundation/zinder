@@ -32,7 +32,7 @@ use zinder_core::{
 };
 use zinder_proto::{
     status_for_reason,
-    v1::{ops::ErrorReason, wallet},
+    v1::{chain, ops::ErrorReason},
 };
 use zinder_source::{
     MempoolHydrationFailureReason, MempoolSource, MempoolSourceEvent, SourceError,
@@ -163,7 +163,7 @@ fn mined_block(event: &MempoolEvent) -> Option<BlockId> {
 #[derive(Clone, Debug)]
 pub(crate) struct LiveMempoolSnapshotPage {
     pub(crate) source_tip: BlockId,
-    pub(crate) entries: Vec<wallet::MempoolEntry>,
+    pub(crate) entries: Vec<chain::MempoolEntry>,
     pub(crate) events_resume_cursor: Vec<u8>,
     pub(crate) snapshot_age_millis: u64,
     pub(crate) next_cursor: Vec<u8>,
@@ -673,7 +673,7 @@ impl LiveMempoolOwner {
         &self,
         canonical: &CanonicalControlHandle,
         after_cursor: Option<StreamCursorTokenV1>,
-    ) -> Result<Vec<wallet::MempoolEventEnvelope>, Status> {
+    ) -> Result<Vec<chain::MempoolEventEnvelope>, Status> {
         let _mutation_guard = self.mutation_gate.lock().await;
         self.require_not_halted()?;
         let events = canonical
@@ -1621,7 +1621,7 @@ fn snapshot_envelope_encoded_len(
     events_resume_cursor: &[u8],
     snapshot_age_millis: u64,
 ) -> usize {
-    wallet::MempoolSnapshotResponse {
+    chain::MempoolSnapshotResponse {
         chain_view: Some(chain_view_message(chain_epoch)),
         events_resume_cursor: events_resume_cursor.to_vec(),
         snapshot_age_millis,
@@ -1636,7 +1636,7 @@ fn select_bounded_snapshot_entries(
     candidates: &super::MempoolSnapshotPage,
     base_encoded_bytes: usize,
     max_response_bytes: usize,
-) -> Result<(Vec<wallet::MempoolEntry>, Option<TransactionId>), Status> {
+) -> Result<(Vec<chain::MempoolEntry>, Option<TransactionId>), Status> {
     let mut encoded_bytes = base_encoded_bytes;
     let mut entries = Vec::with_capacity(candidates.entries.len());
     let mut last_emitted_transaction_id = None;
@@ -2094,7 +2094,7 @@ mod tests {
         ChainEpoch, CompactTransactionData, MempoolEntry, MempoolEvictionReason,
         MempoolObservation, RawTransactionBytes, TransactionId, UnixTimestampMillis,
     };
-    use zinder_proto::v1::ops::ErrorReason;
+    use zinder_proto::v1::{chain, ops::ErrorReason};
     use zinder_source::{MempoolSource as _, MempoolSourceEntry, decode::decode_transaction};
     use zinder_store::{
         MempoolEvent, MempoolEventRetentionConfig, MempoolEventRetentionStepBudget,
@@ -2381,7 +2381,7 @@ mod tests {
 
         assert_eq!(
             snapshot.entries,
-            [] as [zinder_proto::v1::wallet::MempoolEntry; 0]
+            [] as [zinder_proto::v1::chain::MempoolEntry; 0]
         );
         assert!(snapshot.snapshot_age_millis >= 5_000);
         command_task.abort();
@@ -2489,7 +2489,7 @@ mod tests {
         wait_for_staged_entries(&owner, 1).await?;
         assert_eq!(
             owner.event_page(&canonical, None).await?,
-            [] as [zinder_proto::v1::wallet::MempoolEventEnvelope; 0]
+            [] as [zinder_proto::v1::chain::MempoolEventEnvelope; 0]
         );
         source_control.complete_initial_snapshot(observed_source_tip)?;
         tokio::time::sleep(Duration::from_millis(75)).await;
@@ -2600,7 +2600,7 @@ mod tests {
         assert!(gate.admits_canonical_tip(tip));
         assert_eq!(
             owner.event_page(&canonical, Some(cursor.clone())).await?,
-            [] as [zinder_proto::v1::wallet::MempoolEventEnvelope; 0]
+            [] as [zinder_proto::v1::chain::MempoolEventEnvelope; 0]
         );
         // Another tip boundary cannot renew a certification which has stopped following its source.
         if !marker_received {
@@ -2631,7 +2631,7 @@ mod tests {
             .await?;
         assert_eq!(
             page.entries,
-            [] as [zinder_proto::v1::wallet::MempoolEntry; 0]
+            [] as [zinder_proto::v1::chain::MempoolEntry; 0]
         );
         cancel.cancel();
         task.await?;
@@ -2816,7 +2816,7 @@ mod tests {
             owner
                 .event_page(&canonical, Some(caught_up.clone()))
                 .await?,
-            [] as [zinder_proto::v1::wallet::MempoolEventEnvelope; 0]
+            [] as [zinder_proto::v1::chain::MempoolEventEnvelope; 0]
         );
 
         owner.withdraw_for_rebuild().await;
@@ -2862,7 +2862,7 @@ mod tests {
     async fn caught_up_streams_observe_expiry_while_reconciliation_holds_the_gate()
     -> Result<(), Box<dyn Error>> {
         use tokio_stream::StreamExt as _;
-        use zinder_proto::v1::{ingest::ingest_control_server::IngestControl as _, wallet};
+        use zinder_proto::v1::ingest::ingest_control_server::IngestControl as _;
         use zinder_store::EventStreamStartPosition::{EarliestRetained, LiveTail};
         let temporary = tempfile::TempDir::new()?;
         let store = published_fixture_store(&temporary.path().join("canonical"))?;
@@ -2891,7 +2891,7 @@ mod tests {
         feed.complete_initial_snapshot(tip)?;
         wait_for_hydration(&gate, true).await?;
         let subscribe = |position| {
-            adapter.mempool_events(tonic::Request::new(wallet::MempoolEventsRequest {
+            adapter.mempool_events(tonic::Request::new(chain::MempoolEventsRequest {
                 start: Some(zinder_store::event_stream_start_message(&position)),
             }))
         };
@@ -2935,13 +2935,13 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn stream_establishment_spends_one_deadline_across_the_gate_and_owner()
     -> Result<(), Box<dyn Error>> {
-        use zinder_proto::v1::{ingest::ingest_control_server::IngestControl as _, wallet};
+        use zinder_proto::v1::ingest::ingest_control_server::IngestControl as _;
         let (canonical, mut commands) = canonical_control_channel();
         let owner = LiveMempoolOwner::new();
         let adapter = mempool_adapter(canonical, owner.clone())?;
         for hold_gate in [true, false] {
             let gate = owner.mutation_gate.lock().await;
-            let mut request = tonic::Request::new(wallet::MempoolEventsRequest {
+            let mut request = tonic::Request::new(chain::MempoolEventsRequest {
                 start: Some(zinder_store::event_stream_start_message(
                     &zinder_store::EventStreamStartPosition::LiveTail,
                 )),
@@ -5097,7 +5097,7 @@ mod tests {
             ArtifactSchemaVersion, BlockHash, BlockHeight, ChainEpochId, ChainTipMetadata,
             CompactTransactionData, MempoolObservation, Network, RawTransactionBytes,
         };
-        use zinder_proto::v1::wallet::MempoolSnapshotResponse;
+        use zinder_proto::v1::chain::MempoolSnapshotResponse;
 
         let chain_epoch = ChainEpoch {
             id: ChainEpochId::new(7),

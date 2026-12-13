@@ -7,10 +7,10 @@ behind `ChainIndex`, `ChainSnapshot`, `ServerInfo`, and `IndexerError`.
 The [quickstart](https://github.com/ZcashFoundation/zinder/blob/main/docs/reference/integration-surfaces.md#quickstart)
 builds a complete program with this crate: the `Cargo.toml` dependencies, a
 `main` function, the endpoint and network to pass, and the output to expect.
-The SDK speaks Zinder's native `WalletQuery` protocol, so it needs a
+The SDK speaks Zinder's native `ChainIndex` and `WalletIndex` protocol, so it needs a
 `zinder-query` endpoint, not a lightwalletd one.
 
-Connect to a native `WalletQuery` endpoint and pin related reads to one chain
+Connect to a native query endpoint and pin related reads to one chain
 epoch:
 
 ```no_run
@@ -139,8 +139,8 @@ async fn scan_orchard_downward<T: ChainIndex>(index: &T) -> Result<(), IndexerEr
 ```
 
 A descending or pool-filtered block scan needs a server that advertises
-`wallet.read.compact_block_range_v3`, and a nullifier scan needs
-`wallet.read.compact_nullifier_range_v1`. Without the capability, the remote
+`chain.read.compact_block_range_v3`, and a nullifier scan needs
+`chain.read.compact_nullifier_range_v1`. Without the capability, the remote
 client fails the call with `IndexerError::FailedPrecondition` before it opens
 the scan.
 

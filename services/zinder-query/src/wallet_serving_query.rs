@@ -20,7 +20,7 @@ use zinder_core::{
     TransparentLockHash, TransparentOutPoint, TransparentOutpointSpendStatus, TxStatus,
 };
 use zinder_proto::capabilities::{
-    WALLET_BROADCAST_TRANSACTION_V1, WALLET_READ_FULL_BLOCK_AT_V1, WALLET_READ_FULL_BLOCK_RANGE_V1,
+    CHAIN_BROADCAST_TRANSACTION_V1, CHAIN_READ_FULL_BLOCK_AT_V1, CHAIN_READ_FULL_BLOCK_RANGE_V1,
 };
 use zinder_source::TransactionBroadcaster;
 use zinder_store::{
@@ -656,7 +656,7 @@ impl<NativeIngest>
     /// does not return fails with [`QueryError::TransactionBodyUnavailable`],
     /// never with an absence.
     ///
-    /// `wallet.read.transaction_bytes_v2` is advertised only while the node
+    /// `chain.read.transaction_bytes_v2` is advertised only while the node
     /// passes verification against the served chain and reports archive
     /// storage: a pruned node can drop historical bodies. The task
     /// [`Self::spawn_node_readiness_probe`] starts re-evaluates it once per
@@ -685,7 +685,7 @@ impl<NativeIngest>
 
     /// Re-evaluates whether the node that supplies omitted transaction
     /// bodies is a verified archive, which gates
-    /// `wallet.read.transaction_bytes_v2`, and returns the outcome.
+    /// `chain.read.transaction_bytes_v2`, and returns the outcome.
     ///
     /// The readiness probe calls this once per poll interval; a query
     /// without a node byte source returns `false`.
@@ -1604,7 +1604,7 @@ where
             move |pair| async move {
                 let chain_epoch = Self::chain_epoch(&pair, at_epoch_id)?;
                 if !pair.canonical().raw_blob_retention().retains_block_blobs() {
-                    return Err(unavailable(WALLET_READ_FULL_BLOCK_AT_V1));
+                    return Err(unavailable(CHAIN_READ_FULL_BLOCK_AT_V1));
                 }
                 let block_blob = pair
                     .canonical()
@@ -1633,7 +1633,7 @@ where
             let pair = self.serving_pair_slot.capture_at(at_epoch_id);
             let chain_epoch = Self::chain_epoch(&pair, at_epoch_id)?;
             if !pair.canonical().raw_blob_retention().retains_block_blobs() {
-                return Err(unavailable(WALLET_READ_FULL_BLOCK_RANGE_V1));
+                return Err(unavailable(CHAIN_READ_FULL_BLOCK_RANGE_V1));
             }
             let (blocks, receiver) = mpsc::channel(FULL_BLOCK_STREAM_CHANNEL_CAPACITY);
             tokio::spawn(
@@ -2119,9 +2119,9 @@ where
         serving_read::record("broadcast_transaction", None, async {
             if !self
                 .native_endpoint_capabilities
-                .contains(WALLET_BROADCAST_TRANSACTION_V1)
+                .contains(CHAIN_BROADCAST_TRANSACTION_V1)
             {
-                return Err(unavailable(WALLET_BROADCAST_TRANSACTION_V1));
+                return Err(unavailable(CHAIN_BROADCAST_TRANSACTION_V1));
             }
             let reservation = self
                 .broadcast_bytes
@@ -3379,15 +3379,15 @@ mod compact_block_stream_tests {
     use tokio_stream::StreamExt as _;
     use tonic::{Code, Request};
     use zinder_core::{BlockHeight, BlockHeightRange, ChainEpochId, Network};
-    use zinder_proto::v1::wallet::{self, wallet_query_server::WalletQuery as WalletQueryService};
+    use zinder_proto::v1::chain::{self, chain_index_server::ChainIndex as ChainIndexService};
     use zinder_testkit::{
         CanonicalBaseline, CanonicalWriterFixture, ChainFixture, IngestControlFixture,
         WalletServingStoreFixture, sample_regtest_upgrade_activations,
     };
 
     use crate::{
-        AdmittedIngestControl, QueryError, RocksDbCanonicalReader, RocksDbWalletReader,
-        WalletEndpointMetadata, WalletQueryApi, WalletQueryGrpcAdapter, WalletServingPairSlot,
+        AdmittedIngestControl, NativeIndexGrpcAdapter, QueryError, RocksDbCanonicalReader,
+        RocksDbWalletReader, WalletEndpointMetadata, WalletQueryApi, WalletServingPairSlot,
         WalletServingQuery, WalletServingReadPair,
     };
 
@@ -3424,7 +3424,7 @@ mod compact_block_stream_tests {
     /// A native adapter over three blocks that serves one stream at once,
     /// whose stream reads keep at most `sub_read_bytes` each.
     struct OneStreamAdapter {
-        adapter: WalletQueryGrpcAdapter<NativeQuery>,
+        adapter: NativeIndexGrpcAdapter<NativeQuery>,
         /// Counts the canonical reads the adapter's streams issue.
         reader: Arc<crate::observed_canonical_reader::ObservedCanonicalReader>,
         _store: WalletServingStoreFixture,
@@ -3451,7 +3451,7 @@ mod compact_block_stream_tests {
                 .await?;
         let mut query = WalletServingQuery::from_admitted_native_serving_pair(slot, ingest_control);
         query.compact_block_stream_sub_read_bytes = sub_read_bytes;
-        let adapter = WalletQueryGrpcAdapter::new(query, WalletEndpointMetadata::default())
+        let adapter = NativeIndexGrpcAdapter::new(query, WalletEndpointMetadata::default())
             .with_max_concurrent_compact_block_streams(NonZeroU32::MIN);
         Ok(OneStreamAdapter {
             adapter,
@@ -3461,8 +3461,8 @@ mod compact_block_stream_tests {
         })
     }
 
-    fn range_request(end_height: u32) -> Request<wallet::CompactBlocksInRangeRequest> {
-        Request::new(wallet::CompactBlocksInRangeRequest {
+    fn range_request(end_height: u32) -> Request<chain::CompactBlocksInRangeRequest> {
+        Request::new(chain::CompactBlocksInRangeRequest {
             start_height: 1,
             end_height,
             at_epoch_id: None,
@@ -3474,11 +3474,11 @@ mod compact_block_stream_tests {
     /// Asserts that opening a stream is refused at once because the only
     /// slot is still taken.
     async fn assert_slot_taken(
-        adapter: &WalletQueryGrpcAdapter<NativeQuery>,
+        adapter: &NativeIndexGrpcAdapter<NativeQuery>,
     ) -> Result<(), Box<dyn Error>> {
         let opened = tokio::time::timeout(
             Duration::from_secs(1),
-            WalletQueryService::compact_blocks_in_range(adapter, range_request(3)),
+            ChainIndexService::compact_blocks_in_range(adapter, range_request(3)),
         )
         .await
         .map_err(|_| "a stream took the slot a queued read still needs")?;
@@ -3491,11 +3491,11 @@ mod compact_block_stream_tests {
 
     /// Waits until a stream opens again once the queued read has ended.
     async fn wait_for_free_slot(
-        adapter: &WalletQueryGrpcAdapter<NativeQuery>,
+        adapter: &NativeIndexGrpcAdapter<NativeQuery>,
     ) -> Result<(), Box<dyn Error>> {
         let started = std::time::Instant::now();
         loop {
-            match WalletQueryService::compact_blocks_in_range(adapter, range_request(3)).await {
+            match ChainIndexService::compact_blocks_in_range(adapter, range_request(3)).await {
                 Ok(_) => return Ok(()),
                 Err(status) if status.code() == Code::ResourceExhausted => {}
                 Err(status) => return Err(format!("unexpected status {status:?}").into()),
@@ -3529,12 +3529,12 @@ mod compact_block_stream_tests {
 
         let cancelled = tokio::time::timeout(
             Duration::from_millis(100),
-            WalletQueryService::compact_blocks_in_range(adapter, range_request(3)),
+            ChainIndexService::compact_blocks_in_range(adapter, range_request(3)),
         )
         .await;
         assert!(cancelled.is_err(), "the stream opened without reading");
         let competing =
-            WalletQueryService::compact_nullifiers_in_range(adapter, nullifier_request(1, 3)).await;
+            ChainIndexService::compact_nullifiers_in_range(adapter, nullifier_request(1, 3)).await;
         assert!(matches!(competing, Err(status) if status.code() == Code::ResourceExhausted));
 
         held_pool.release().await?;
@@ -3552,7 +3552,7 @@ mod compact_block_stream_tests {
     async fn drop_a_stream_while_its_next_read_waits() -> Result<(), Box<dyn Error>> {
         let fixture = one_stream_adapter(1).await?;
         let adapter = &fixture.adapter;
-        let mut stream = WalletQueryService::compact_blocks_in_range(adapter, range_request(3))
+        let mut stream = ChainIndexService::compact_blocks_in_range(adapter, range_request(3))
             .await?
             .into_inner();
         assert_eq!(fixture.reader.reads(), 1, "only the first page was read");
@@ -3645,7 +3645,7 @@ mod compact_block_stream_tests {
     }
 
     struct NativeCompactScan {
-        adapter: WalletQueryGrpcAdapter<NativeQuery>,
+        adapter: NativeIndexGrpcAdapter<NativeQuery>,
         pair: Arc<WalletServingReadPair>,
         reader: Arc<crate::observed_canonical_reader::ObservedCanonicalReader>,
         blocks: Vec<zinder_core::CompactBlock>,
@@ -3701,7 +3701,7 @@ mod compact_block_stream_tests {
                 admitted,
             );
             query.compact_block_stream_sub_read_bytes = 1;
-            let adapter = WalletQueryGrpcAdapter::new(query, WalletEndpointMetadata::default())
+            let adapter = NativeIndexGrpcAdapter::new(query, WalletEndpointMetadata::default())
                 .with_max_concurrent_compact_block_streams(NonZeroU32::MIN);
             Ok(Self {
                 adapter,
@@ -3713,7 +3713,7 @@ mod compact_block_stream_tests {
             })
         }
 
-        fn expected_view(&self) -> wallet::ChainView {
+        fn expected_view(&self) -> chain::ChainView {
             zinder_store::chain_view_message(self.pair.chain_epoch())
         }
 
@@ -3737,18 +3737,18 @@ mod compact_block_stream_tests {
         }
 
         async fn assert_compact_range(&self, start: u32, end: u32) -> Result<(), Box<dyn Error>> {
-            use wallet::compact_blocks_in_range_chunk::Body;
+            use chain::compact_blocks_in_range_chunk::Body;
             use zinder_core::CompactPool;
             use zinder_proto::wire::compact_block_message_for_pools;
             let reads = self.reader.reads();
-            let mut stream = WalletQueryService::compact_blocks_in_range(
+            let mut stream = ChainIndexService::compact_blocks_in_range(
                 &self.adapter,
-                Request::new(wallet::CompactBlocksInRangeRequest {
+                Request::new(chain::CompactBlocksInRangeRequest {
                     start_height: start,
                     end_height: end,
                     at_epoch_id: Some(self.pair.chain_epoch().id.value()),
                     at_visible_tip: None,
-                    pool_types: vec![wallet::CompactPool::Orchard as i32],
+                    pool_types: vec![chain::CompactPool::Orchard as i32],
                 }),
             )
             .await?
@@ -3757,7 +3757,7 @@ mod compact_block_stream_tests {
                 stream.next().await.ok_or("missing chain view")??.body,
                 Some(Body::Header(self.expected_view()))
             );
-            let outcome = WalletQueryService::compact_nullifiers_in_range(
+            let outcome = ChainIndexService::compact_nullifiers_in_range(
                 &self.adapter,
                 nullifier_request(start, end),
             )
@@ -3780,9 +3780,9 @@ mod compact_block_stream_tests {
         }
 
         async fn assert_nullifier_range(&self, start: u32, end: u32) -> Result<(), Box<dyn Error>> {
-            use wallet::compact_nullifiers_in_range_chunk::Body;
+            use chain::compact_nullifiers_in_range_chunk::Body;
             let reads = self.reader.reads();
-            let mut stream = WalletQueryService::compact_nullifiers_in_range(
+            let mut stream = ChainIndexService::compact_nullifiers_in_range(
                 &self.adapter,
                 nullifier_request(start, end),
             )
@@ -3812,7 +3812,7 @@ mod compact_block_stream_tests {
     }
 
     fn assert_orchard_projection(
-        block: wallet::CompactBlockNullifiers,
+        block: chain::CompactBlockNullifiers,
         expected: &zinder_core::CompactBlock,
     ) -> Result<(), Box<dyn Error>> {
         let block = zinder_proto::wire::compact_block_nullifiers_from_message(block)?;
@@ -3841,13 +3841,13 @@ mod compact_block_stream_tests {
         Ok(())
     }
 
-    fn nullifier_request(start: u32, end: u32) -> Request<wallet::CompactNullifiersInRangeRequest> {
-        Request::new(wallet::CompactNullifiersInRangeRequest {
+    fn nullifier_request(start: u32, end: u32) -> Request<chain::CompactNullifiersInRangeRequest> {
+        Request::new(chain::CompactNullifiersInRangeRequest {
             start_height: start,
             end_height: end,
             at_epoch_id: None,
             at_visible_tip: None,
-            pool_types: vec![wallet::CompactPool::Orchard as i32],
+            pool_types: vec![chain::CompactPool::Orchard as i32],
         })
     }
 
@@ -3869,11 +3869,11 @@ mod compact_block_stream_tests {
     #[tokio::test]
     async fn native_nullifier_capability_covers_structured_only_readers()
     -> Result<(), Box<dyn Error>> {
-        use zinder_proto::capabilities::WALLET_READ_COMPACT_NULLIFIER_RANGE_V1;
+        use zinder_proto::capabilities::CHAIN_READ_COMPACT_NULLIFIER_RANGE_V1;
         let scan = NativeCompactScan::new(false).await?;
-        let server = WalletQueryService::server_info(
+        let server = ChainIndexService::server_info(
             &scan.adapter,
-            Request::new(wallet::ServerInfoRequest {}),
+            Request::new(chain::ServerInfoRequest {}),
         )
         .await?
         .into_inner()
@@ -3884,7 +3884,7 @@ mod compact_block_stream_tests {
             server
                 .capabilities
                 .iter()
-                .any(|capability| capability == WALLET_READ_COMPACT_NULLIFIER_RANGE_V1)
+                .any(|capability| capability == CHAIN_READ_COMPACT_NULLIFIER_RANGE_V1)
         );
         scan.assert_nullifier_range(1, 4).await?;
         scan.assert_nullifier_range(4, 1).await
@@ -3895,7 +3895,7 @@ mod compact_block_stream_tests {
         use tonic_types::StatusExt as _;
         one_blocking_thread_runtime()?.block_on(async {
             let scan = NativeCompactScan::new(true).await?;
-            let mut stream = WalletQueryService::compact_nullifiers_in_range(
+            let mut stream = ChainIndexService::compact_nullifiers_in_range(
                 &scan.adapter,
                 nullifier_request(4, 1),
             )
@@ -3904,9 +3904,9 @@ mod compact_block_stream_tests {
             let held_pool = HeldBlockingPool::hold().await?;
             assert!(matches!(
                 stream.next().await.ok_or("missing chain view")??.body,
-                Some(wallet::compact_nullifiers_in_range_chunk::Body::Header(_))
+                Some(chain::compact_nullifiers_in_range_chunk::Body::Header(_))
             ));
-            let Some(wallet::compact_nullifiers_in_range_chunk::Body::Block(first)) =
+            let Some(chain::compact_nullifiers_in_range_chunk::Body::Block(first)) =
                 stream.next().await.ok_or("missing first block")??.body
             else {
                 return Err("expected first nullifier block".into());

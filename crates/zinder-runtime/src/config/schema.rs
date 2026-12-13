@@ -67,7 +67,7 @@ pub struct ZinderConfig {
     /// Wallet projection builder/follower settings (`[projector]`).
     #[serde(default, skip_serializing_if = "ProjectorSection::is_empty")]
     pub projector: ProjectorSection,
-    /// `WalletQuery` server settings (`[query]`).
+    /// `ChainIndex` and `WalletIndex` server settings (`[query]`).
     #[serde(default, skip_serializing_if = "QuerySection::is_empty")]
     pub query: QuerySection,
     /// `lightwalletd`-compatible gRPC/gRPC-Web server settings (`[compat]`).

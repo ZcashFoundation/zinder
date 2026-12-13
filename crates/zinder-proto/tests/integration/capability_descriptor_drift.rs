@@ -2,8 +2,8 @@
 //!
 //! Cross-checks the single [`CAPABILITIES`] table against the compiled
 //! `FileDescriptorSet` so the two cannot drift. Every served RPC on
-//! `WalletQuery`, `ExplorerQuery`, and `IngestControl` must map to exactly one
-//! capability row, except for explicitly versioned additive capability rows
+//! `ChainIndex`, `WalletIndex`, `ExplorerQuery`, and `IngestControl` must map
+//! to exactly one capability row, except for explicitly versioned additive capability rows
 //! on one RPC. Every capability that names a method must name one the
 //! descriptor actually serves. Field-level capabilities (a capability that
 //! gates a field on another RPC rather than a method of its own) carry
@@ -33,12 +33,13 @@ const UNCAPABILITIED_METHODS: &[&str] = &[];
 /// its predecessor on the same method.
 const VERSIONED_CAPABILITY_METHODS: &[&str] = &[
     "zinder.v1.explorer.ExplorerQuery.TransactionHistory",
-    "zinder.v1.wallet.WalletQuery.CompactBlocksInRange",
+    "zinder.v1.chain.ChainIndex.CompactBlocksInRange",
 ];
 
 /// Proto service names that back each capability surface.
 const SURFACE_SERVICES: &[(CapabilitySurface, &str)] = &[
-    (CapabilitySurface::Wallet, "zinder.v1.wallet.WalletQuery"),
+    (CapabilitySurface::Chain, "zinder.v1.chain.ChainIndex"),
+    (CapabilitySurface::Wallet, "zinder.v1.wallet.WalletIndex"),
     (
         CapabilitySurface::Explorer,
         "zinder.v1.explorer.ExplorerQuery",

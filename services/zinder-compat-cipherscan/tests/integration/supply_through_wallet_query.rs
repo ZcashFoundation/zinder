@@ -19,22 +19,22 @@ use zinder_core::{Network, wire::encode_zinder_native_chain_name};
 use zinder_explorer::{ExplorerQueryGrpcAdapter, ExplorerServerInfoSettings};
 use zinder_proto::{
     capabilities::{
-        EXPLORER_VALUE_POOL_SUMMARY_V1, INGEST_CONTROL_CHAIN_VALUE_POOLS_AT_TIP_V1,
-        WALLET_READ_CHAIN_VALUE_POOLS_AT_TIP_V1,
+        CHAIN_READ_CHAIN_VALUE_POOLS_AT_TIP_V1, EXPLORER_VALUE_POOL_SUMMARY_V1,
+        INGEST_CONTROL_CHAIN_VALUE_POOLS_AT_TIP_V1,
     },
     v1::{
+        chain,
         explorer::{self, explorer_query_client::ExplorerQueryClient},
         ingest::{
             MempoolTransactionRequest, ServerInfoRequest, ServerInfoResponse, WriterStatusRequest,
             WriterStatusResponse,
             ingest_control_server::{IngestControl, IngestControlServer},
         },
-        wallet,
     },
 };
 use zinder_query::{
-    AdmittedIngestControl, RocksDbCanonicalReader, RocksDbWalletReader, WalletEndpointMetadata,
-    WalletQueryGrpcAdapter, WalletServingPairSlot, WalletServingQuery, WalletServingReadPair,
+    AdmittedIngestControl, NativeIndexGrpcAdapter, RocksDbCanonicalReader, RocksDbWalletReader,
+    WalletEndpointMetadata, WalletServingPairSlot, WalletServingQuery, WalletServingReadPair,
 };
 use zinder_runtime::{AuthenticatedChannel, connect_zinder_grpc};
 use zinder_testkit::{
@@ -89,36 +89,36 @@ impl IngestControl for ValuePoolIngestControl {
 
     async fn visible_chain_events(
         &self,
-        request: Request<wallet::EventStreamStart>,
+        request: Request<chain::EventStreamStart>,
     ) -> Result<Response<Self::VisibleChainEventsStream>, Status> {
         self.identity.visible_chain_events(request).await
     }
 
     async fn mempool_snapshot(
         &self,
-        request: Request<wallet::MempoolSnapshotRequest>,
-    ) -> Result<Response<wallet::MempoolSnapshotResponse>, Status> {
+        request: Request<chain::MempoolSnapshotRequest>,
+    ) -> Result<Response<chain::MempoolSnapshotResponse>, Status> {
         self.identity.mempool_snapshot(request).await
     }
 
     async fn mempool_transaction(
         &self,
         request: Request<MempoolTransactionRequest>,
-    ) -> Result<Response<wallet::TransactionStatusResponse>, Status> {
+    ) -> Result<Response<chain::TransactionStatusResponse>, Status> {
         self.identity.mempool_transaction(request).await
     }
 
     async fn mempool_events(
         &self,
-        request: Request<wallet::MempoolEventsRequest>,
+        request: Request<chain::MempoolEventsRequest>,
     ) -> Result<Response<Self::MempoolEventsStream>, Status> {
         self.identity.mempool_events(request).await
     }
 
     async fn chain_value_pools_at_tip(
         &self,
-        _request: Request<wallet::ChainValuePoolsAtTipRequest>,
-    ) -> Result<Response<wallet::ChainValuePoolsAtTipResponse>, Status> {
+        _request: Request<chain::ChainValuePoolsAtTipRequest>,
+    ) -> Result<Response<chain::ChainValuePoolsAtTipResponse>, Status> {
         let chain_view = self
             .identity
             .writer_status(Request::new(WriterStatusRequest {}))
@@ -129,11 +129,11 @@ impl IngestControl for ValuePoolIngestControl {
             .as_ref()
             .and_then(|view| view.chain_epoch.as_ref())
             .and_then(|epoch| epoch.visible_tip.clone());
-        Ok(Response::new(wallet::ChainValuePoolsAtTipResponse {
+        Ok(Response::new(chain::ChainValuePoolsAtTipResponse {
             chain_view,
             pools: NODE_VALUE_POOLS
                 .into_iter()
-                .map(|(id, chain_value_zat)| wallet::ChainValuePool {
+                .map(|(id, chain_value_zat)| chain::ChainValuePool {
                     id: id.to_owned(),
                     monitored: true,
                     chain_value_zat: Some(chain_value_zat),
@@ -187,7 +187,7 @@ impl SupplyStack {
             Arc::new(RocksDbCanonicalReader::new(canonical)?),
             Arc::new(RocksDbWalletReader::new(wallet)),
         )?));
-        let wallet_query = WalletQueryGrpcAdapter::new(
+        let wallet_query = NativeIndexGrpcAdapter::new(
             WalletServingQuery::from_admitted_native_serving_pair(slot, ingest_control),
             WalletEndpointMetadata {
                 network: encode_zinder_native_chain_name(NETWORK).to_owned(),
@@ -195,7 +195,7 @@ impl SupplyStack {
             },
         );
         let wallet_addr = serve(
-            Server::builder().add_service(wallet_query.into_server()),
+            Server::builder().add_routes(wallet_query.into_routes()),
             &cancel,
             &mut tasks,
         )
@@ -335,7 +335,7 @@ async fn supply_reports_the_capability_refusal_when_the_writer_serves_no_value_p
         .as_str()
         .ok_or_else(|| eyre!("/api/supply refusal omitted its error: {body}"))?;
     assert!(
-        error.contains(WALLET_READ_CHAIN_VALUE_POOLS_AT_TIP_V1),
+        error.contains(CHAIN_READ_CHAIN_VALUE_POOLS_AT_TIP_V1),
         "the refusal names the wallet capability: {body}"
     );
 

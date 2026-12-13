@@ -16,7 +16,7 @@ Zinder is a self-hosted Zcash indexer. It builds its index from an archive [Zebr
 
 ## Why choose Zinder
 
-- **One index, multiple protocols.** Serve [lightwalletd](https://github.com/zcash/lightwalletd) `CompactTxStreamer`, native `WalletQuery` / `zinder-client`, and optional `ExplorerQuery` + Cipherscan REST compatibility from one store. Each gRPC API accepts gRPC-Web by default, and serves browsers once you set its `cors_origins`.
+- **One index, multiple protocols.** Serve [lightwalletd](https://github.com/zcash/lightwalletd) `CompactTxStreamer`, native `ChainIndex` and `WalletIndex` / `zinder-client`, and optional `ExplorerQuery` + Cipherscan REST compatibility from one store. Each gRPC API accepts gRPC-Web by default, and serves browsers once you set its `cors_origins`.
 - **One binary, zero required config files.** Run `zinder serve --preset <light-wallet|wallet|explorer>` (or Compose `zinder-index` + `zinder-serve`) configured strictly via `ZINDER_*` environment variables, with optional TOML when needed.
 - **Reorg-safe snapshots and resumable events.** Pin multiple native calls to one chain epoch so syncs never mix competing tips, and follow blocks and reorgs through durable `ChainEvents` cursors.
 - **Serving through node outages.** Keep answering stored block, tree-state, and local transparent queries while the node is down, with ingest and broadcast failover across certified Zebra 7.3.0 and Zakura 1.9.1 nodes.
@@ -33,8 +33,8 @@ flowchart LR
     Ingest --> Canonical[("Canonical RocksDB")]
     Canonical --> Readers["zinder serve --readers-only"]
     Readers --> PresetLW["Preset: light-wallet (Compat :9067)"]
-    Readers --> PresetW["Preset: wallet (Compat :9067 + WalletQuery :9102)"]
-    Readers --> PresetE["Preset: explorer (Compat + WalletQuery + Explorer :9068 + Cipherscan :9070)"]
+    Readers --> PresetW["Preset: wallet (Compat :9067 + ChainIndex/WalletIndex :9102)"]
+    Readers --> PresetE["Preset: explorer (Compat + ChainIndex/WalletIndex + Explorer :9068 + Cipherscan :9070)"]
 ```
 
 ## Quickstart
@@ -65,12 +65,12 @@ Connect a lightwalletd wallet or `grpcurl` to the Zcash Foundation's public TLS 
 | --- | --- | --- |
 | lightwalletd `CompactTxStreamer` | `https://lwd.zfnd.org:443` | `https://testnet.lwd.zfnd.org:443` |
 
-The Foundation does not host native `WalletQuery` or `ExplorerQuery` endpoints. To use `zinder-client` or the Explorer, run your own deployment with the `wallet` or `explorer` preset.
+The Foundation does not host native `ChainIndex`, `WalletIndex`, or `ExplorerQuery` endpoints. To use `zinder-client` or the Explorer, run your own deployment with the `wallet` or `explorer` preset.
 
 ## Presets
 
 - **`light-wallet`:** `CompactTxStreamer`, with transparent reads and transaction bodies forwarded to the node.
-- **`wallet` (recommended default):** adds `WalletQuery` and local transparent indexes.
+- **`wallet` (recommended default):** adds `ChainIndex`, `WalletIndex`, and local transparent indexes.
 - **`explorer`:** adds `ExplorerQuery` and Cipherscan REST compatibility.
 
 Without `--full-blocks`, both wallet presets fetch mined transaction bodies from the node and check each against its stored digest.

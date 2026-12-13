@@ -82,7 +82,7 @@ pub fn decode_upgrade_not_decodable_metadata<Hasher: BuildHasher>(
 /// refused because its canonical writer holds below a block it cannot decode.
 ///
 /// A composing runtime, such as the Explorer or a compatibility adapter,
-/// reads the hold of the `WalletQuery` it calls this way.
+/// reads the hold of the `ChainIndex` it calls this way.
 #[cfg(feature = "grpc")]
 #[must_use]
 pub fn upgrade_not_decodable_refusal(status: &Status) -> Option<UpgradeNotDecodableDetail> {

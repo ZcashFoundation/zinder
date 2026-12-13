@@ -15,13 +15,13 @@ use tempfile::TempDir;
 use zinder_core::wire::encode_rpc_transaction_id_hex;
 use zinder_core::{BlockHeight, TransactionId, TransparentLockHash, TransparentOutPoint};
 use zinder_explorer::{ExplorerQueryGrpcAdapter, ExplorerServerInfoSettings};
+use zinder_proto::v1::chain::TransparentOutput;
 use zinder_proto::v1::explorer::{
     BlockDetailRequest, BlockProductionSeriesRequest, PostQuantumInput, PostQuantumOutput,
     TransactionDetailRequest, TransparentAddressActivityRequest, TransparentAddressDeltasRequest,
     TransparentAddressRankingRequest, TransparentAddressRankingResponse, block_detail_request,
     explorer_query_client::ExplorerQueryClient, transparent_address_ranking_entry,
 };
-use zinder_proto::v1::wallet::TransparentOutput;
 use zinder_proto::wire::{outpoint_from_message, post_quantum_lock_message};
 use zinder_query::{
     RocksDbCanonicalReader, RocksDbWalletReader, WalletServingPairSlot, WalletServingReadPair,

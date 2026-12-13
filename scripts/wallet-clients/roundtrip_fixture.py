@@ -13,7 +13,7 @@ GENESIS = {
     "regtest": "029f11d80ef9765602235e1bc9727e3eb6ba20839319f761fee920d63401e327",
     "testnet": "05a60a92d99d85997cce3b87616c089f6124d7342af37106edc76126334a2c38",
 }
-FULL_BLOCK_CAPS = {"wallet.read.full_block_at_v1", "wallet.read.full_block_range_v1"}
+FULL_BLOCK_CAPS = {"chain.read.full_block_at_v1", "chain.read.full_block_range_v1"}
 
 
 def require(condition, message):
@@ -68,7 +68,7 @@ def verify(ready: dict, network: str, revision: str) -> dict:
     import grpc
     import compact_formats_pb2 as compact
     import service_pb2 as compat
-    from zinder.v1.wallet import wallet_pb2 as native
+    from zinder.v1.chain import chain_pb2 as native
 
     require(network in GENESIS and ready["network"] == f"zcash-{network}", "fixture network mismatch")
     require(re.fullmatch(r"[0-9a-f]{40}", revision) and ready["zinder_commit"] == revision, "fixture commit mismatch")
@@ -118,7 +118,7 @@ def verify(ready: dict, network: str, revision: str) -> dict:
         compat_tip = current_chain_block(tip.height, tip.hash[::-1].hex())
 
     with grpc.insecure_channel(urlsplit(query_url).netloc) as channel:
-        service = native.DESCRIPTOR.services_by_name["WalletQuery"].full_name
+        service = native.DESCRIPTOR.services_by_name["ChainIndex"].full_name
         info = call(channel, service, "ServerInfo", native.ServerInfoRequest(), native.ServerInfoResponse).info.common
         require((info.service_name, info.network, info.build_git_commit) == ("zinder-query", name, revision),
                 "wrong native wallet-query server")

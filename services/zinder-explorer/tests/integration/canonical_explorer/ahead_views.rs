@@ -23,14 +23,14 @@ use zinder_proto::capabilities::{
     EXPLORER_BLOCK_TRANSACTIONS_V2, EXPLORER_MIGRATION_OVERVIEW_V1,
     EXPLORER_TRANSPARENT_ADDRESS_ACTIVITY_V3,
 };
+use zinder_proto::v1::chain::BlockTip;
+use zinder_proto::v1::chain::chain_index_server::ChainIndexServer;
 use zinder_proto::v1::explorer::{
     BlockActivityDistributionRequest, BlockDetailRequest, ExplorerFreshness, FeeSummaryRequest,
     MigrationOverviewRequest, ServerInfoRequest, TransparentAddressActivityRequest,
     TransparentAddressDeltasRequest, block_detail_request,
 };
-use zinder_proto::v1::wallet::{
-    AddressLookup, BlockTip, address_lookup, wallet_query_server::WalletQueryServer,
-};
+use zinder_proto::v1::wallet::{AddressLookup, address_lookup};
 use zinder_testkit::sample_regtest_upgrade_activations;
 
 use super::super::mempool_pagination::ScriptedWalletQuery;
@@ -244,7 +244,7 @@ async fn spawn_scripted_wallet(wallet: ScriptedWalletQuery) -> Result<ServerHand
     let shutdown = cancel.clone();
     let task = tokio::spawn(async move {
         Server::builder()
-            .add_service(WalletQueryServer::new(wallet))
+            .add_service(ChainIndexServer::new(wallet))
             .serve_with_incoming_shutdown(
                 TcpListenerStream::new(listener),
                 shutdown.cancelled_owned(),

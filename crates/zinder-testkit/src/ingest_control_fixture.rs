@@ -21,19 +21,20 @@ use zinder_proto::{
         INGEST_CONTROL_WRITER_STATUS_V1,
     },
     v1::{
+        chain,
         ingest::{
             MempoolTransactionRequest, ServerInfoRequest, ServerInfoResponse, WriterPhase,
             WriterStatusRequest, WriterStatusResponse,
             ingest_control_server::{IngestControl, IngestControlServer},
         },
-        ops, wallet,
+        ops,
     },
 };
 
 type VisibleChainEventsStream =
-    Pin<Box<dyn Stream<Item = Result<wallet::ChainEventEnvelope, Status>> + Send>>;
+    Pin<Box<dyn Stream<Item = Result<chain::ChainEventEnvelope, Status>> + Send>>;
 type MempoolEventsStream =
-    Pin<Box<dyn Stream<Item = Result<wallet::MempoolEventEnvelope, Status>> + Send>>;
+    Pin<Box<dyn Stream<Item = Result<chain::MempoolEventEnvelope, Status>> + Send>>;
 
 /// Running ingest-control endpoint with the structural contract required by wallet queries.
 pub struct IngestControlFixture {
@@ -97,7 +98,7 @@ impl IngestControlFixture {
 
     /// Replaces the events each new `MempoolEvents` stream replays, in order,
     /// before it stays open without further events.
-    pub fn set_mempool_events(&self, events: &[wallet::MempoolEventEnvelope]) {
+    pub fn set_mempool_events(&self, events: &[chain::MempoolEventEnvelope]) {
         self.service.set_mempool_events(events);
     }
 
@@ -146,8 +147,8 @@ pub struct IngestControlFixtureService {
     health_available: Arc<AtomicBool>,
     health_stalled: Arc<AtomicBool>,
     snapshot_error: Arc<Mutex<Option<Status>>>,
-    mempool_entries: Arc<Mutex<Vec<wallet::MempoolEntry>>>,
-    mempool_events: Arc<Mutex<Vec<wallet::MempoolEventEnvelope>>>,
+    mempool_entries: Arc<Mutex<Vec<chain::MempoolEntry>>>,
+    mempool_events: Arc<Mutex<Vec<chain::MempoolEventEnvelope>>>,
     mempool_transaction_error: Arc<Mutex<Option<Status>>>,
     reorg_window_exceeded: Arc<Mutex<Option<ops::ReorgWindowExceededDetail>>>,
     upstream_not_ready: Arc<Mutex<Option<ops::UpstreamNotReadyDetail>>>,
@@ -203,7 +204,7 @@ impl IngestControlFixtureService {
 
     /// Replaces the events each new `MempoolEvents` stream replays, in order,
     /// before it stays open without further events.
-    pub fn set_mempool_events(&self, events: &[wallet::MempoolEventEnvelope]) {
+    pub fn set_mempool_events(&self, events: &[chain::MempoolEventEnvelope]) {
         *self.mempool_events.lock() = events.to_vec();
     }
 
@@ -282,15 +283,15 @@ impl IngestControl for IngestControlFixtureService {
 
     async fn visible_chain_events(
         &self,
-        _request: Request<wallet::EventStreamStart>,
+        _request: Request<chain::EventStreamStart>,
     ) -> Result<Response<Self::VisibleChainEventsStream>, Status> {
         Ok(Response::new(Box::pin(tokio_stream::empty())))
     }
 
     async fn mempool_snapshot(
         &self,
-        _request: Request<wallet::MempoolSnapshotRequest>,
-    ) -> Result<Response<wallet::MempoolSnapshotResponse>, Status> {
+        _request: Request<chain::MempoolSnapshotRequest>,
+    ) -> Result<Response<chain::MempoolSnapshotResponse>, Status> {
         let snapshot_error = self.snapshot_error.lock().clone();
         if let Some(error) = snapshot_error {
             return Err(error);
@@ -305,7 +306,7 @@ impl IngestControl for IngestControlFixtureService {
             .chain_epoch
             .as_ref()
             .and_then(|epoch| epoch.visible_tip.clone());
-        Ok(Response::new(wallet::MempoolSnapshotResponse {
+        Ok(Response::new(chain::MempoolSnapshotResponse {
             chain_view: Some(chain_view),
             events_resume_cursor: Vec::new(),
             snapshot_age_millis: 0,
@@ -318,7 +319,7 @@ impl IngestControl for IngestControlFixtureService {
     async fn mempool_transaction(
         &self,
         request: Request<MempoolTransactionRequest>,
-    ) -> Result<Response<wallet::TransactionStatusResponse>, Status> {
+    ) -> Result<Response<chain::TransactionStatusResponse>, Status> {
         let transaction_error = self.mempool_transaction_error.lock().clone();
         if let Some(error) = transaction_error {
             return Err(error);
@@ -331,17 +332,17 @@ impl IngestControl for IngestControlFixtureService {
             .find(|entry| entry.transaction_id == transaction_id)
             .cloned()
             .ok_or_else(|| Status::not_found("fixture mempool does not hold the transaction"))?;
-        Ok(Response::new(wallet::TransactionStatusResponse {
+        Ok(Response::new(chain::TransactionStatusResponse {
             chain_view: Some(fixture_chain_view(self.network)),
-            location: Some(wallet::TransactionLocation {
-                location: Some(wallet::transaction_location::Location::InMempool(entry)),
+            location: Some(chain::TransactionLocation {
+                location: Some(chain::transaction_location::Location::InMempool(entry)),
             }),
         }))
     }
 
     async fn mempool_events(
         &self,
-        _request: Request<wallet::MempoolEventsRequest>,
+        _request: Request<chain::MempoolEventsRequest>,
     ) -> Result<Response<Self::MempoolEventsStream>, Status> {
         let events = self.mempool_events.lock().clone();
         Ok(Response::new(Box::pin(tokio_stream::StreamExt::chain(
@@ -352,26 +353,26 @@ impl IngestControl for IngestControlFixtureService {
 
     async fn chain_value_pools_at_tip(
         &self,
-        _request: Request<wallet::ChainValuePoolsAtTipRequest>,
-    ) -> Result<Response<wallet::ChainValuePoolsAtTipResponse>, Status> {
+        _request: Request<chain::ChainValuePoolsAtTipRequest>,
+    ) -> Result<Response<chain::ChainValuePoolsAtTipResponse>, Status> {
         Err(Status::unimplemented(
             "fixture does not implement chain value pools",
         ))
     }
 }
 
-fn fixture_chain_view(network: Network) -> wallet::ChainView {
-    wallet::ChainView {
-        chain_epoch: Some(wallet::ChainEpoch {
+fn fixture_chain_view(network: Network) -> chain::ChainView {
+    chain::ChainView {
+        chain_epoch: Some(chain::ChainEpoch {
             chain_epoch_id: 1,
             network_name: encode_zinder_native_chain_name(network).to_owned(),
             artifact_schema_version: 1,
             created_at_millis: 1,
-            visible_tip: Some(wallet::BlockTip {
+            visible_tip: Some(chain::BlockTip {
                 height: 1,
                 hash: "01".repeat(32),
             }),
-            settled_tip: Some(wallet::BlockTip {
+            settled_tip: Some(chain::BlockTip {
                 height: 1,
                 hash: "01".repeat(32),
             }),
@@ -390,11 +391,11 @@ mod tests {
     use std::time::Duration;
 
     use tonic::Code;
+    use zinder_proto::v1::chain;
     use zinder_proto::v1::ingest::{
         MempoolTransactionRequest, ServerInfoRequest, WriterStatusRequest,
         ingest_control_client::IngestControlClient,
     };
-    use zinder_proto::v1::wallet;
 
     use super::IngestControlFixture;
 
@@ -417,7 +418,7 @@ mod tests {
             .into_inner();
         assert!(writer_status.chain_view.is_some());
         let snapshot = client
-            .mempool_snapshot(wallet::MempoolSnapshotRequest {
+            .mempool_snapshot(chain::MempoolSnapshotRequest {
                 max_entries: 1,
                 from_cursor: Vec::new(),
             })
@@ -425,7 +426,7 @@ mod tests {
             .into_inner();
         assert_eq!(
             snapshot.entries,
-            [] as [zinder_proto::v1::wallet::MempoolEntry; 0]
+            [] as [zinder_proto::v1::chain::MempoolEntry; 0]
         );
         assert!(snapshot.chain_view.is_some());
         assert_eq!(
@@ -447,7 +448,7 @@ mod tests {
         assert_eq!(transaction_error.code(), Code::NotFound);
 
         let mut events = client
-            .mempool_events(wallet::MempoolEventsRequest { start: None })
+            .mempool_events(chain::MempoolEventsRequest { start: None })
             .await?
             .into_inner();
         assert!(

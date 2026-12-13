@@ -19,7 +19,7 @@ use zinder_source::SourceError;
 
 use crate::QueryError;
 
-pub use adapter::WalletQueryGrpcAdapter;
+pub use adapter::{NativeIndexGrpcAdapter, NativeIndexServers};
 pub(crate) use compact_block_stream_limit::CompactBlockStreamSlot;
 pub use compact_block_stream_limit::DEFAULT_MAX_CONCURRENT_COMPACT_BLOCK_STREAMS;
 pub(crate) use compact_block_stream_limit::describe_metrics as describe_compact_block_stream_metrics;
@@ -27,7 +27,7 @@ pub use encode::{
     WalletEndpointMetadata, address_lookup_to_lock_hash, compact_blocks_in_range_header,
     compact_blocks_in_range_item, parse_transparent_lock, parse_transparent_lookup,
 };
-pub use request_limits::WALLET_QUERY_FIELD_LIMITS;
+pub use request_limits::{CHAIN_INDEX_FIELD_LIMITS, WALLET_INDEX_FIELD_LIMITS};
 
 /// A served-view refusal sent nothing to the node and usually clears at the
 /// next verification, so it asks for a short fixed delay rather than the
@@ -38,7 +38,7 @@ const SERVED_VIEW_CHANGED_RETRY_PUSHBACK: Duration = Duration::from_millis(250);
 /// from the [error vocabulary](../../../docs/reference/error-vocabulary.md).
 ///
 /// This is the single source of truth for `QueryError` to gRPC translation.
-/// The native [`WalletQueryGrpcAdapter`] calls this function instead of
+/// The native [`NativeIndexGrpcAdapter`] calls this function instead of
 /// duplicating the mapping. The reason comes from [`QueryError::error_reason`] and the code
 /// from the shared reason policy; this function attaches the typed
 /// `BadRequest`/`PreconditionFailure`/`ResourceInfo` detail per variant.

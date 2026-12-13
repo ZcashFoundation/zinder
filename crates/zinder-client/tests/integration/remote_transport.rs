@@ -36,10 +36,7 @@ use zinder_client::{
 };
 use zinder_proto::{
     status_with_reason,
-    v1::{
-        ops::ErrorReason,
-        wallet::{self, compact_blocks_in_range_chunk::Body as RangeChunk},
-    },
+    v1::{chain, chain::compact_blocks_in_range_chunk::Body as RangeChunk, ops::ErrorReason},
     wire::{chain_epoch_message, chain_epoch_pin_message, compact_block_message},
 };
 use zinder_testkit::ChainFixture;
@@ -353,7 +350,7 @@ async fn compact_range_retries_opening_but_surfaces_errors_after_a_block() -> ey
         rpc_count: Arc::clone(&rpc_count),
         observed,
         opening_failure: transient_failure("350")?,
-        header: wallet::ChainView {
+        header: chain::ChainView {
             chain_epoch: Some(chain_epoch_message(epoch)),
             ..Default::default()
         },
@@ -380,7 +377,7 @@ async fn compact_range_retries_opening_but_surfaces_errors_after_a_block() -> ey
     assert!(second_attempt.duration_since(first_attempt) >= Duration::from_millis(350));
     assert_eq!(
         first_request,
-        wallet::CompactBlocksInRangeRequest {
+        chain::CompactBlocksInRangeRequest {
             start_height: range.start.value(),
             end_height: range.end.value(),
             at_epoch_id: None,
@@ -416,14 +413,14 @@ async fn compact_range_retries_opening_but_surfaces_errors_after_a_block() -> ey
 #[derive(Clone)]
 struct ScriptedCompactRange {
     rpc_count: Arc<AtomicUsize>,
-    observed: mpsc::Sender<(wallet::CompactBlocksInRangeRequest, Instant)>,
+    observed: mpsc::Sender<(chain::CompactBlocksInRangeRequest, Instant)>,
     opening_failure: Status,
-    header: wallet::ChainView,
-    block: wallet::CompactBlock,
+    header: chain::ChainView,
+    block: chain::CompactBlock,
 }
 
 impl NamedService for ScriptedCompactRange {
-    const NAME: &'static str = "zinder.v1.wallet.WalletQuery";
+    const NAME: &'static str = "zinder.v1.chain.ChainIndex";
 }
 
 impl Service<http::Request<TonicBody>> for ScriptedCompactRange {
@@ -438,16 +435,16 @@ impl Service<http::Request<TonicBody>> for ScriptedCompactRange {
     fn call(&mut self, request: http::Request<TonicBody>) -> Self::Future {
         struct ServerInfoMethod;
 
-        impl UnaryService<wallet::ServerInfoRequest> for ServerInfoMethod {
-            type Response = wallet::ServerInfoResponse;
+        impl UnaryService<chain::ServerInfoRequest> for ServerInfoMethod {
+            type Response = chain::ServerInfoResponse;
             type Future = BoxFuture<Response<Self::Response>, Status>;
 
-            fn call(&mut self, _request: Request<wallet::ServerInfoRequest>) -> Self::Future {
+            fn call(&mut self, _request: Request<chain::ServerInfoRequest>) -> Self::Future {
                 Box::pin(async move { Ok(Response::new(super::visible_tip_pin_server_info())) })
             }
         }
 
-        if request.uri().path() == "/zinder.v1.wallet.WalletQuery/ServerInfo" {
+        if request.uri().path() == "/zinder.v1.chain.ChainIndex/ServerInfo" {
             return Box::pin(async move {
                 Ok(tonic::server::Grpc::new(tonic_prost::ProstCodec::default())
                     .unary(ServerInfoMethod, request)
@@ -463,12 +460,12 @@ impl Service<http::Request<TonicBody>> for ScriptedCompactRange {
     }
 }
 
-impl ServerStreamingService<wallet::CompactBlocksInRangeRequest> for ScriptedCompactRange {
-    type Response = wallet::CompactBlocksInRangeChunk;
+impl ServerStreamingService<chain::CompactBlocksInRangeRequest> for ScriptedCompactRange {
+    type Response = chain::CompactBlocksInRangeChunk;
     type ResponseStream = Pin<Box<dyn Stream<Item = Result<Self::Response, Status>> + Send>>;
     type Future = BoxFuture<Response<Self::ResponseStream>, Status>;
 
-    fn call(&mut self, request: Request<wallet::CompactBlocksInRangeRequest>) -> Self::Future {
+    fn call(&mut self, request: Request<chain::CompactBlocksInRangeRequest>) -> Self::Future {
         let attempt = self.rpc_count.fetch_add(1, Ordering::Relaxed);
         let _ = self
             .observed
@@ -484,10 +481,10 @@ impl ServerStreamingService<wallet::CompactBlocksInRangeRequest> for ScriptedCom
                 return Err(opening_failure);
             }
             let chunks = tokio_stream::iter([
-                Ok(wallet::CompactBlocksInRangeChunk {
+                Ok(chain::CompactBlocksInRangeChunk {
                     body: Some(RangeChunk::Header(header)),
                 }),
-                Ok(wallet::CompactBlocksInRangeChunk {
+                Ok(chain::CompactBlocksInRangeChunk {
                     body: Some(RangeChunk::Item(block)),
                 }),
                 Err(Status::unavailable(

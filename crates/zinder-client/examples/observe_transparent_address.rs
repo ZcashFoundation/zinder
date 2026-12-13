@@ -10,7 +10,7 @@
 //!
 //! The example:
 //!
-//! 1. Connects to a remote Zinder `WalletQuery` endpoint.
+//! 1. Connects to a remote Zinder native query endpoint.
 //! 2. Reads the server's identity through `ServerInfo` so the operator can
 //!    confirm the deployment.
 //! 3. Snapshots current UTXOs for the watched address.

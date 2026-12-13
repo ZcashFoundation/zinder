@@ -41,7 +41,7 @@ use zinder_materializer::{
     MaterializerError, ReplayPrevoutCaches, TransparentAddressRankingBuildStep, VolumeSpaceGuard,
     spawn_materialized_view_tailer_task,
 };
-use zinder_proto::v1::wallet::{MaterializedViewHealth, MaterializedViewStatus};
+use zinder_proto::v1::chain::{MaterializedViewHealth, MaterializedViewStatus};
 use zinder_runtime::{ComposedReadiness, IngestPhase, Readiness};
 use zinder_source::SourceBlock;
 use zinder_store::{

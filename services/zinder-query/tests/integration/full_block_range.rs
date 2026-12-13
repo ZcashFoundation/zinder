@@ -13,8 +13,8 @@ use zinder_core::{
     TransactionId,
 };
 use zinder_proto::{
-    capabilities::{WALLET_READ_FULL_BLOCK_AT_V1, WALLET_READ_FULL_BLOCK_RANGE_V1},
-    v1::wallet,
+    capabilities::{CHAIN_READ_FULL_BLOCK_AT_V1, CHAIN_READ_FULL_BLOCK_RANGE_V1},
+    v1::chain,
 };
 use zinder_query::{
     ArtifactKey, DEFAULT_MAX_FULL_BLOCK_RANGE, FullBlockStream, QueryError, RocksDbCanonicalReader,
@@ -142,16 +142,16 @@ async fn full_block_range_chunk_uses_native_wallet_proto_shape() -> eyre::Result
         .into_iter()
         .next()
         .ok_or_else(|| eyre!("missing full block"))?;
-    let chunk = wallet::FullBlocksInRangeChunk {
+    let chunk = chain::FullBlocksInRangeChunk {
         chain_view: Some(zinder_store::chain_view_message(stream_chain_epoch)),
-        full_block: Some(wallet::FullBlock {
+        full_block: Some(chain::FullBlock {
             height: response_block_blob.height.value(),
             block_hash: encode_rpc_block_hash_hex(response_block_blob.block_hash),
             payload_bytes: response_block_blob.raw_block_bytes.clone(),
             parent_block_hash: encode_rpc_block_hash_hex(response_block_blob.parent_hash),
         }),
     };
-    let decoded_chunk = wallet::FullBlocksInRangeChunk::decode(chunk.encode_to_vec().as_slice())?;
+    let decoded_chunk = chain::FullBlocksInRangeChunk::decode(chunk.encode_to_vec().as_slice())?;
     let response_chain_epoch = decoded_chunk
         .chain_view
         .as_ref()
@@ -256,12 +256,12 @@ async fn serving_pair_with_all_retention_advertises_and_serves_full_blocks() -> 
     assert!(
         query
             .native_endpoint_capabilities()
-            .contains(WALLET_READ_FULL_BLOCK_AT_V1)
+            .contains(CHAIN_READ_FULL_BLOCK_AT_V1)
     );
     assert!(
         query
             .native_endpoint_capabilities()
-            .contains(WALLET_READ_FULL_BLOCK_RANGE_V1)
+            .contains(CHAIN_READ_FULL_BLOCK_RANGE_V1)
     );
 
     let tip = query.visible_tip_block(None).await?;
@@ -360,17 +360,17 @@ async fn serving_pair_without_block_retention_omits_and_rejects_full_blocks() ->
     assert!(
         !query
             .native_endpoint_capabilities()
-            .contains(WALLET_READ_FULL_BLOCK_AT_V1)
+            .contains(CHAIN_READ_FULL_BLOCK_AT_V1)
     );
     assert!(
         !query
             .native_endpoint_capabilities()
-            .contains(WALLET_READ_FULL_BLOCK_RANGE_V1)
+            .contains(CHAIN_READ_FULL_BLOCK_RANGE_V1)
     );
     assert!(matches!(
         query.full_block_at(BlockHeight::new(1), None).await,
         Err(QueryError::EndpointCapabilityUnavailable {
-            capability: WALLET_READ_FULL_BLOCK_AT_V1,
+            capability: CHAIN_READ_FULL_BLOCK_AT_V1,
         })
     ));
     assert!(matches!(
@@ -381,7 +381,7 @@ async fn serving_pair_without_block_retention_omits_and_rejects_full_blocks() ->
             )
             .await,
         Err(QueryError::EndpointCapabilityUnavailable {
-            capability: WALLET_READ_FULL_BLOCK_RANGE_V1,
+            capability: CHAIN_READ_FULL_BLOCK_RANGE_V1,
         })
     ));
     Ok(())

@@ -285,7 +285,7 @@ def snapshot(directory, state, timeout):
         if name == 'serve' and not health[name].get('capabilities'):
             raise RuntimeError(f'{name}: empty capabilities')
     if state['raw_blob_policy'] == 'all':
-        required = {'wallet.read.full_block_at_v1', 'wallet.read.full_block_range_v1'}
+        required = {'chain.read.full_block_at_v1', 'chain.read.full_block_range_v1'}
         if not required.issubset(health['serve'].get('capabilities', [])):
             raise RuntimeError('full-block query capabilities missing')
     if rpc(state, 'getpeerinfo', []):
