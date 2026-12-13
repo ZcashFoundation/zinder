@@ -156,7 +156,7 @@ impl MempoolSurface for PostgresMempoolSurface {
             .await
             .map_err(|error| map_pg_mempool_error(&error))?;
         Ok(match outcome {
-            PostgresMempoolTransactionLookup::Pending(entry) => {
+            PostgresMempoolTransactionLookup::Pending { entry, .. } => {
                 MempoolTransactionLookup::Pending(entry)
             }
             PostgresMempoolTransactionLookup::Absent { chain_epoch_id } => {

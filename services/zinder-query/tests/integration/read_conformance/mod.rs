@@ -188,7 +188,7 @@ macro_rules! chain_index_conformance {
             $harness,
             chain_index,
             server_info_reports_the_served_reorg_window,
-            a_chain_index_listener_advertises_no_wallet_or_ingest_reads,
+            a_canonical_only_listener_advertises_no_wallet_or_mempool_reads,
             chain_index_reads_answer_from_the_served_fence,
             chain_events_stream_the_reader_history,
             a_pin_on_a_replaced_epoch_answers_from_its_chain_or_is_refused,

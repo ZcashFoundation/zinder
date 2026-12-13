@@ -77,7 +77,7 @@ pub use forwarded_read::{
 };
 pub use grpc::{
     CHAIN_INDEX_FIELD_LIMITS, DEFAULT_MAX_CONCURRENT_COMPACT_BLOCK_STREAMS, NativeIndexGrpcAdapter,
-    NativeIndexServers, WALLET_INDEX_FIELD_LIMITS, WalletEndpointMetadata,
+    NativeIndexServers, PostgresLiveMempool, WALLET_INDEX_FIELD_LIMITS, WalletEndpointMetadata,
     address_lookup_to_lock_hash, compact_blocks_in_range_header, compact_blocks_in_range_item,
     parse_transparent_lock, parse_transparent_lookup, status_from_query_error,
 };

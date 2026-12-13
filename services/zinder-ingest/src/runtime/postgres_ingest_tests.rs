@@ -1539,7 +1539,10 @@ async fn postgres_mempool_serves_pending_post_quantum_outputs_and_spends() -> ey
         .reader
         .transaction_lookup(oracle.transaction_id)
         .await?;
-    let zinder_postgres::PostgresMempoolTransactionLookup::Pending(looked_up) = lookup else {
+    let zinder_postgres::PostgresMempoolTransactionLookup::Pending {
+        entry: looked_up, ..
+    } = lookup
+    else {
         return Err(eyre::eyre!(
             "the lookup does not find the transaction: {lookup:?}"
         ));

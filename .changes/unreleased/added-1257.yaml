@@ -1,0 +1,10 @@
+kind: added
+body: |-
+    On PostgreSQL storage, `zinder-query` now answers `Transaction` for pending transactions, `MempoolSnapshot`, and `MempoolEvents` from the mempool tables the writer publishes, and advertises their capabilities. With a `[node]` configured, it also answers `ChainValuePoolsAtTip` from that node and advertises `chain.read.chain_value_pools_at_tip_v1`. PostgreSQL mempool snapshot and event pages, which the lightwalletd-compatible API also reads, now load only the entries that fit the page's response budget. `snapshot_age_millis` counts from the writer's last snapshot certification rather than its last heartbeat.
+
+    Upgrade the PostgreSQL writer before its readers. On startup the writer adds the nullable `snapshot_certified_at` column to `mempool_writer_state`, and upgraded readers refuse mempool reads until it exists. A writer that does not own the tables refuses to start and names the `ALTER TABLE` statement for the schema owner to run. Earlier releases ignore the column, so redeploying them against the same store is safe.
+time: 2026-12-13T21:00:33.587542979Z
+custom:
+    Bump: minor
+    PR: "1257"
+    Upgrade: additive-schema

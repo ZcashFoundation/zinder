@@ -14,7 +14,7 @@ use tokio::sync::mpsc;
 use tokio_stream::{Stream, wrappers::ReceiverStream};
 use tonic::{Request, Response, Status, service::interceptor::InterceptedService};
 use zinder_core::{
-    ChainEpoch, ChainValuePools, Network, TransactionId,
+    ChainEpoch, ChainValuePoolsAtTip, Network, TransactionId,
     wire::{decode_rpc_transaction_id_hex, encode_zinder_native_chain_name},
 };
 use zinder_proto::{
@@ -38,8 +38,8 @@ use zinder_runtime::{
 };
 use zinder_source::{NodeCapability, NodeSource, SourceError};
 use zinder_store::{
-    CanonicalEventKind, block_tip_message, chain_epoch_message, chain_view_message,
-    event_stream_start_from_message,
+    CanonicalEventKind, block_tip_message, chain_epoch_message, chain_value_pools_at_tip_message,
+    chain_view_message, event_stream_start_from_message,
 };
 
 use crate::{
@@ -337,9 +337,8 @@ impl IngestControl for CanonicalIngestControlGrpcAdapter {
             .fetch_chain_value_pools_at_tip()
             .await
             .map_err(|error| status_from_source_error(&error))?;
-        Ok(Response::new(chain_value_pools_response(
-            snapshot.chain_epoch,
-            value_pools,
+        Ok(Response::new(chain_value_pools_at_tip_message(
+            ChainValuePoolsAtTip::from_source(snapshot.chain_epoch, value_pools),
         )))
     }
 }
@@ -597,26 +596,6 @@ fn upstream_tip_from_readiness(
         committed_height,
         estimated_height,
     })
-}
-
-fn chain_value_pools_response(
-    chain_epoch: ChainEpoch,
-    value_pools: ChainValuePools,
-) -> chain::ChainValuePoolsAtTipResponse {
-    let source_tip = value_pools.source_tip;
-    chain::ChainValuePoolsAtTipResponse {
-        chain_view: Some(chain_view_message(chain_epoch)),
-        pools: value_pools
-            .pools
-            .into_iter()
-            .map(|pool| chain::ChainValuePool {
-                id: pool.id,
-                monitored: pool.monitored,
-                chain_value_zat: pool.chain_value_zat,
-            })
-            .collect(),
-        source_tip: Some(block_tip_message(source_tip.height, source_tip.hash)),
-    }
 }
 
 #[allow(

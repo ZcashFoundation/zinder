@@ -159,7 +159,7 @@ A spent-output row stores the spending transaction ID, block height, transaction
 
 One `zinder-query` listener serves two services. `ChainIndex` serves canonical chain reads, the mempool, broadcast, and discovery, and runs on every deployment that serves the native protocol. `WalletIndex` serves transparent-address reads from the wallet projection, and runs only where a wallet projection is served. Both share one listener, one `ChainIndex.ServerInfo` capability list, and one set of chain epochs, so a visible-tip pin taken from a `ChainIndex` response pins a `WalletIndex` read to the same chain, and the other way around. A pin that a reader cannot honor fails with `CHAIN_EPOCH_PIN_UNAVAILABLE`, whichever service received it. `zinder-client` reaches both through one `RemoteChainIndex` handle.
 
-A `postgres` deployment holds no wallet projection and has no ingest control, so its `zinder-query` serves `ChainIndex` alone and omits the methods that need ingest control: `Transaction`, `MempoolSnapshot`, `MempoolEvents`, and `ChainValuePoolsAtTip`. Its reader keeps only the best chain, so after a reorg a request pinned to the replaced epoch fails with `CHAIN_EPOCH_PIN_UNAVAILABLE`, where a `rocksdb` reader can still answer it during the pin retention window. Both answers come from the pinned chain or not at all.
+A `postgres` deployment holds no wallet projection, so its `zinder-query` serves `ChainIndex` alone. It has no ingest control either, so it reads the live mempool from the writer's mempool tables, as [Mempool](#mempool) describes, and reads chain value pools from its own `[node]`. Its reader keeps only the best chain, so after a reorg a request pinned to the replaced epoch fails with `CHAIN_EPOCH_PIN_UNAVAILABLE`, where a `rocksdb` reader can still answer it during the pin retention window. Both answers come from the pinned chain or not at all.
 
 The listener advertises a method's capability string only when this deployment can answer it. Call `ServerInfo` and check the capability before you rely on a method. A method that is not advertised fails with `FAILED_PRECONDITION` and `ENDPOINT_CAPABILITY_UNAVAILABLE` before it reads anything.
 
@@ -179,7 +179,7 @@ The listener advertises a method's capability string only when this deployment c
 | `Transaction` | Mined or mempool status of one transaction | Always; mined bytes need retained full blocks or a `[node]` endpoint |
 | `ChainEvents` | Replayable chain events | Always |
 | `MempoolSnapshot`, `MempoolEvents` | Live mempool contents and changes | Always |
-| `ChainValuePoolsAtTip` | Chain value-pool totals at the node tip | Ingest control serves them |
+| `ChainValuePoolsAtTip` | Chain value-pool totals at the node tip | Ingest control serves them, or, on PostgreSQL storage, a `[node]` endpoint is configured |
 | `StandardFee` | Recommended marginal fee and estimator version | A `[node]` endpoint is configured |
 | `BroadcastTransaction` | Typed broadcast outcome | A `[node]` endpoint is configured |
 | `ServerInfo` | Network, contract revision, capabilities of both services, broadcast node | Always, not gated |
@@ -194,7 +194,7 @@ The listener advertises a method's capability string only when this deployment c
 | `TransparentOutpointSpendStatus` | Spend status of up to 1,024 outpoints | Always |
 | `TransparentAddressChainEvents` | Chain events filtered to blocks that touch 1 to 256 transparent addresses | Always |
 
-"Always" means in the release `zinder-query` binary, which requires ingest control and a wallet-serving store. `Transaction`, `MempoolSnapshot`, and `MempoolEvents` also need ingest control to serve mempool lookups, which a release `zinder-ingest` always does; [Capabilities](../reference/capabilities.md) lists each condition. Hashes in native messages are 64-character hex strings in RPC byte order. Compact transaction ids are 32 bytes in protocol byte order. [Public interfaces](public-interfaces.md#wire-conventions) owns these conventions.
+"Always" means in the release `zinder-query` binary, for every service it serves. Over RocksDB storage it requires ingest control and a wallet-serving store and serves both services; over PostgreSQL storage it serves `ChainIndex` alone. `Transaction`, `MempoolSnapshot`, and `MempoolEvents` also need the writer's live mempool, which a release `zinder-ingest` always serves; [Capabilities](../reference/capabilities.md) lists each condition. Hashes in native messages are 64-character hex strings in RPC byte order. Compact transaction ids are 32 bytes in protocol byte order. [Public interfaces](public-interfaces.md#wire-conventions) owns these conventions.
 
 ## Compact blocks
 
@@ -313,7 +313,7 @@ A single rebuild in dense history can exceed the default 2-second wait. Retry a 
 - `mined`: block height, hash, and position; `chain_context` with the consensus branch id, block time, and confirmations computed against the answering epoch's visible tip; and `raw_transaction_bytes`. The server reads retained full blocks or retrieves the exact bytes from the verified cold-byte source and checks them against the indexed digest. A located body the cold-byte source does not return fails the lookup with `TRANSACTION_BODY_UNAVAILABLE`. `chain.read.transaction_bytes_v2` says every body is available now; see [Capabilities](../reference/capabilities.md#native-index-capabilities).
 - `in_mempool`: the live `MempoolEntry`, including raw bytes. The [opaque-entry rules](#opaque-mempool-entries) describe when decoded facts are available.
 
-Without an epoch pin, the server reads the canonical chain first. On a miss, it asks the writer's live mempool through ingest control, with a 15-second timeout. With a pin, the lookup locates the transaction in that epoch's canonical chain and skips the mempool. To learn whether a transaction is pending, make an unpinned lookup.
+Without an epoch pin, the server reads the canonical chain first. On a miss, it asks the writer's live mempool: through ingest control with a 15-second timeout over RocksDB storage, or in the writer's mempool tables over PostgreSQL storage. With a pin, the lookup locates the transaction in that epoch's canonical chain and skips the mempool. To learn whether a transaction is pending, make an unpinned lookup.
 
 A caller that needs only where a transaction is, such as a wallet asking whether a payment is mined, sets `status_only` on the request. The `mined` arm then carries the block location and `chain_context` without `raw_transaction_bytes`, the server never reads the body, and a located transaction is never answered with `TRANSACTION_BODY_UNAVAILABLE`, even on a store that follows a pruned node. Pinning, the mempool fall-through, and absence work as without it. Servers advertise `chain.read.transaction_status_v1` from contract revision 19. A server without it ignores the field and reads the body, so `zinder-client`'s `transaction_status` checks the capability first and refuses with `FailedPrecondition` when it is missing. It also rejects a status-only answer that carries `raw_transaction_bytes` with `IndexerError::MalformedResponse`, because such a server ignored the selector or read the body. A request without `status_only` answers exactly as before.
 
@@ -346,7 +346,7 @@ On a store whose history starts after a checkpoint, an unpinned lookup still rep
 
 ## Mempool
 
-The writer, `zinder-ingest`, owns the live mempool view. `zinder-query` forwards mempool reads to it through ingest control and keeps no mempool copy of its own. [ADR-0012](../adrs/0012-mempool-topology-and-retention.md) describes the topology and retention.
+The writer, `zinder-ingest`, owns the live mempool view, and `zinder-query` keeps no mempool copy of its own. Over RocksDB storage, `zinder-query` forwards mempool reads to the writer through ingest control. Over PostgreSQL storage, the writer publishes its certified view, its event log, and a heartbeat to mempool tables, and `zinder-query` reads them there. [ADR-0012](../adrs/0012-mempool-topology-and-retention.md) describes the topology and retention.
 
 `MempoolSnapshot(max_entries, from_cursor)` returns one page of the current mempool:
 
@@ -359,6 +359,13 @@ The writer, `zinder-ingest`, owns the live mempool view. `zinder-query` forwards
 - A tampered page cursor fails with `SNAPSHOT_PAGE_CURSOR_INVALID`. A cursor ahead of the writer's applied events, or one whose pinned multi-page snapshot is no longer retained after the writer's applied events moved on, fails with `SNAPSHOT_PAGE_CURSOR_EXPIRED`.
 
 `MempoolEvents(start)` streams `Added`, `Invalidated`, and `Mined` envelopes with cursors. `start` works as in `ChainEvents`. `Mined` carries the mined height and block hash as the node reported them. A new block keeps the live stream open while the replacement mempool certifies, for up to 30 seconds. If the replacement misses that bound, or its node endpoint becomes inactive, snapshot and transaction reads return `NODE_UNAVAILABLE`. While the writer awaits a certified view, the stream replays retained events and then ends with `UNAVAILABLE` and `NODE_UNAVAILABLE`, so silence never looks like an unchanged mempool. Resubscribe from the last delivered cursor with backoff. Follow `ChainEvents` for tip changes.
+
+Over PostgreSQL storage, the same rules hold with four differences:
+
+- A multi-page walk keeps its entries while new transactions arrive. It fails with `SNAPSHOT_PAGE_CURSOR_EXPIRED` once an entry is removed or replaced, or the writer starts a new view, rather than after 30 seconds.
+- `MempoolEvents` reads the event table every 250 milliseconds once it has caught up, so an event reaches the stream up to 250 milliseconds after the writer commits it.
+- The 30-second bound runs from the new tip, or from the moment the writer last lost its certified view, such as when it starts or reconnects to its node. Within the bound, snapshot and transaction reads fail with `CHAIN_EPOCH_PIN_UNAVAILABLE` and the stream delivers nothing. After it, they fail with `NODE_UNAVAILABLE` and the stream ends with it.
+- Every mempool read fails with `NODE_UNAVAILABLE` while the writer's heartbeat has expired.
 
 Mempool events are retained for 60 minutes after mining and 24 hours after invalidation by default. An expired cursor fails with `MEMPOOL_EVENT_CURSOR_EXPIRED`.
 
@@ -472,7 +479,7 @@ Call `TransparentAddressBalances` with 1 to 256 selectors to sum confirmed unspe
 
 ## Value pools
 
-`ChainValuePoolsAtTip` returns the value-pool totals the writer's node reports in `getblockchaininfo`. `source_tip` is the node tip those totals describe, and the chain view is the writer's latest epoch, which can be ahead of the epoch this replica serves. `zinder-query` forwards the call to ingest control, as it does mempool reads, and advertises it only when ingest control does ([Capabilities](../reference/capabilities.md)). Without that capability, a call fails with `FAILED_PRECONDITION` and `ENDPOINT_CAPABILITY_UNAVAILABLE` without contacting ingest control.
+`ChainValuePoolsAtTip` returns the value-pool totals the writer's node reports in `getblockchaininfo`. `source_tip` is the node tip those totals describe, and the chain view is the writer's latest epoch, which can be ahead of the epoch this replica serves. `zinder-query` forwards the call to ingest control and advertises it only when ingest control does ([Capabilities](../reference/capabilities.md)). A query over PostgreSQL storage has no ingest control, so it reads the totals from its own `[node]` as `StandardFee` reads the fee, binds them to the epoch it serves, and advertises the method whenever a `[node]` is configured. A node that does not report value pools fails the call with `FAILED_PRECONDITION` and `NODE_CAPABILITY_MISSING`. Without the capability, a call fails with `FAILED_PRECONDITION` and `ENDPOINT_CAPABILITY_UNAVAILABLE` without contacting ingest control or a node.
 
 ## Broadcast
 

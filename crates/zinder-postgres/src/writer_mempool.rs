@@ -250,7 +250,8 @@ impl PostgresMempoolWriter {
                          SET snapshot_epoch = $1, latest_sequence = $2, \
                              heartbeat_expires_at = clock_timestamp() + make_interval(secs => $3), \
                              updated_at = clock_timestamp(), \
-                             certified_tip_height = $5, certified_tip_hash = $6 \
+                             certified_tip_height = $5, certified_tip_hash = $6, \
+                             snapshot_certified_at = clock_timestamp() \
                          WHERE id = 1 AND writer_term = $4 AND writer_identity = $7 \
                            AND heartbeat_expires_at >= clock_timestamp()"
                     );

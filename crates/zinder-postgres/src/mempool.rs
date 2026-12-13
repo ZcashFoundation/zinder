@@ -5,10 +5,11 @@ use std::{future::Future, num::NonZeroU32, sync::Arc, time::Duration};
 use tokio::{sync::Mutex, time::Instant};
 use tokio_postgres::types::Type;
 use zinder_core::{ChainEpochId, MempoolEntry, Network, TransactionId};
+use zinder_proto::wire::mempool_snapshot_entry_encoded_len;
 use zinder_store::{
     ArtifactFamily, MempoolEventEnvelope, MempoolEventPosition, SnapshotPageCursorAnchor,
     StreamCursorError, StreamCursorTokenV1, decode_mempool_entry,
-    decode_mempool_event_envelope_for_sequence, encode_mempool_entry,
+    decode_mempool_event_envelope_for_sequence,
 };
 
 use crate::PostgresStoreError;
@@ -19,6 +20,11 @@ use crate::schema::validate_schema_name;
 
 /// Default bounded snapshot page byte cap (`3.5 MiB`), matching the gRPC mempool wire budget.
 pub const DEFAULT_MEMPOOL_SNAPSHOT_MAX_BYTES: usize = 3_670_016;
+
+/// Stored envelope bytes one mempool event page reads beyond its first
+/// event, so a page of large `Added` events stays bounded by bytes as well as
+/// by count.
+const MEMPOOL_EVENT_PAGE_MAX_BYTES: i64 = 3_670_016;
 
 const MEMPOOL_TIP_TRANSITION_READ_WAIT: Duration = Duration::from_secs(5);
 const MEMPOOL_TIP_TRANSITION_POLL_INTERVAL: Duration = Duration::from_millis(75);
@@ -34,7 +40,8 @@ pub struct PostgresMempoolSnapshotPage {
     pub entries: Vec<MempoolEntry>,
     /// Authenticated continuation for the next page, if truncated.
     pub next_cursor: Option<StreamCursorTokenV1>,
-    /// Current wall-clock age in milliseconds since the mempool writer last renewed its lease.
+    /// Milliseconds since the writer certified the current snapshot. Lease
+    /// renewals and deltas applied to it do not reset this age.
     pub snapshot_age_millis: u64,
     /// Latest durable mempool event sequence when the lease was observed.
     pub latest_sequence: u64,
@@ -44,7 +51,12 @@ pub struct PostgresMempoolSnapshotPage {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum PostgresMempoolTransactionLookup {
     /// Transaction is currently present in the mempool.
-    Pending(Box<MempoolEntry>),
+    Pending {
+        /// The pending entry.
+        entry: Box<MempoolEntry>,
+        /// Canonical chain epoch visible when the entry was read.
+        chain_epoch_id: ChainEpochId,
+    },
     /// Live writer lease proves absence coherent with `chain_epoch_id`.
     Absent {
         /// Canonical chain epoch visible when absence was proven.
@@ -158,7 +170,9 @@ impl PostgresMempoolReader {
             })
     }
 
-    /// Reads one bounded mempool snapshot page (`<= max_encoded_bytes`, default 3.5 MiB).
+    /// Reads one bounded mempool snapshot page whose entries take at most
+    /// `max_encoded_bytes` in an encoded `MempoolSnapshotResponse` (default
+    /// 3.5 MiB). The first entry is returned even when it alone exceeds that.
     ///
     /// Pass the preceding page's `next_cursor` to preserve the original entries and event anchor
     /// across inserts. If an entry is removed or replaced, or the snapshot is reset, restart
@@ -213,9 +227,8 @@ impl PostgresMempoolReader {
             .map_err(snapshot_cursor_error)?;
         let after = continuation.map(|(cursor, _)| cursor.after_transaction_id);
         let generation = continuation.map(|(_, generation)| generation);
-        let limit = i64::from(max_entries.get().saturating_add(1));
         let rows = self
-            .read_snapshot_rows(after, generation, limit, expected_net)
+            .read_snapshot_rows(after, generation, max_entries, max_encoded_bytes.max(1))
             .await?;
         let (mut entries, mut status): (Vec<_>, Vec<_>) = rows
             .into_iter()
@@ -247,7 +260,7 @@ impl PostgresMempoolReader {
             events_resume_cursor,
             entries,
             next_cursor,
-            snapshot_age_millis: state.age_ms,
+            snapshot_age_millis: state.certified_age_ms,
             latest_sequence: state.latest_sequence,
         })
     }
@@ -268,14 +281,23 @@ impl PostgresMempoolReader {
             .await
     }
 
+    /// Reads the status row and the pending rows of one page.
+    ///
+    /// Pending rows carry their entry only while their stored bytes fit in
+    /// `max_encoded_bytes`, apart from the first row. The row after the last
+    /// one with an entry comes back without it, so the page knows another
+    /// follows without reading it.
     async fn read_snapshot_rows(
         &self,
         after: Option<TransactionId>,
         generation: Option<(u64, u64)>,
-        limit: i64,
-        expected_net: &str,
+        max_entries: NonZeroU32,
+        max_encoded_bytes: usize,
     ) -> Result<Vec<tokio_postgres::Row>, PostgresStoreError> {
         let schema = self.pool.schema_name();
+        let expected_net = zinder_core::wire::encode_zinder_native_chain_name(self.network);
+        let limit = i64::from(max_entries.get().saturating_add(1));
+        let byte_budget = i64::try_from(max_encoded_bytes).unwrap_or(i64::MAX);
         let state_sql = live_mempool_state_sql(schema, 6);
         let after = after.map(TransactionId::as_bytes);
         let after_bytes = after.as_ref().map(<[u8; 32]>::as_slice);
@@ -291,16 +313,27 @@ impl PostgresMempoolReader {
                  ON $1 IS NULL AND state.alive AND state.network = $3 AND state.certified
                  AND event.event_sequence = state.latest_sequence AND state.latest_sequence > 0
              UNION ALL
-             SELECT pending.transaction_id, pending.entry_bytes,
-                    NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL
+             SELECT pending.transaction_id,
+                    CASE WHEN pending.position = 1 OR pending.bytes_through <= $8
+                         THEN pending.entry_bytes END,
+                    NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL
              FROM state CROSS JOIN LATERAL (
-                 SELECT transaction_id, entry_bytes FROM {schema}.mempool_tx
-                 WHERE state.alive AND state.network = $3 AND state.certified
-                   AND ($4 IS NULL OR state.snapshot_epoch = $4)
-                   AND ($5 IS NULL OR ($5 BETWEEN 0 AND state.latest_sequence AND added_sequence <= $5))
-                   AND ($1 IS NULL OR transaction_id > $1)
-                 ORDER BY transaction_id LIMIT $2
-             ) pending"
+                 SELECT transaction_id, entry_bytes,
+                        ROW_NUMBER() OVER page AS position,
+                        SUM(octet_length(entry_bytes)) OVER page AS bytes_through,
+                        SUM(octet_length(entry_bytes)) OVER page - octet_length(entry_bytes)
+                            AS bytes_before
+                 FROM (
+                     SELECT transaction_id, entry_bytes FROM {schema}.mempool_tx
+                     WHERE state.alive AND state.network = $3 AND state.certified
+                       AND ($4 IS NULL OR state.snapshot_epoch = $4)
+                       AND ($5 IS NULL OR ($5 BETWEEN 0 AND state.latest_sequence AND added_sequence <= $5))
+                       AND ($1 IS NULL OR transaction_id > $1)
+                     ORDER BY transaction_id LIMIT $2
+                 ) limited
+                 WINDOW page AS (ORDER BY transaction_id)
+             ) pending
+             WHERE pending.position <= 2 OR pending.bytes_before <= $8"
         );
         self.pool
             .read_typed(
@@ -314,6 +347,7 @@ impl PostgresMempoolReader {
                     (&as_of_sequence, Type::INT8),
                     (&self.cursor_auth_key.as_slice(), Type::BYTEA),
                     (&self.store_generation.as_ref(), Type::TEXT),
+                    (&byte_budget, Type::INT8),
                 ],
             )
             .await
@@ -421,7 +455,10 @@ impl PostgresMempoolReader {
                                 err.to_string(),
                             )
                         })?;
-                        PostgresMempoolTransactionLookup::Pending(Box::new(entry))
+                        PostgresMempoolTransactionLookup::Pending {
+                            entry: Box::new(entry),
+                            chain_epoch_id: state.visible_epoch_id,
+                        }
                     } else {
                         PostgresMempoolTransactionLookup::Absent {
                             chain_epoch_id: state.visible_epoch_id,
@@ -434,6 +471,9 @@ impl PostgresMempoolReader {
     }
 
     /// Reads ordered durable events after `after_sequence` (or from oldest) while the visible tip is certified.
+    ///
+    /// A page holds at most `limit` events and ends early once their stored
+    /// envelopes reach 3.5 MiB, keeping its first event however large.
     pub async fn events_after(
         &self,
         after_sequence: Option<u64>,
@@ -500,33 +540,9 @@ impl PostgresMempoolReader {
                     if start_seq > state.latest_sequence {
                         return Ok((txn, Vec::new()));
                     }
-                    let start_i64 = u64_to_i64(start_seq, "mempool start sequence")?;
-                    let sql = format!(
-                        "SELECT event_sequence, envelope_bytes FROM {schema}.mempool_event \
-                     WHERE event_sequence >= $1 ORDER BY event_sequence ASC LIMIT $2"
-                    );
-                    let rows = txn
-                        .query_typed(&sql, &[(&start_i64, Type::INT8), (&limit_i64, Type::INT8)])
-                        .await
-                        .map_err(|err| {
-                            PostgresStoreError::sql("querying mempool_event stream", &err)
-                        })?;
-
-                    let mut events = Vec::with_capacity(rows.len());
-                    for row in rows {
-                        let seq =
-                            i64_to_u64(row.get(0), ArtifactFamily::MempoolEvent, "event_sequence")?;
-                        let raw: &[u8] = row.get(1);
-                        let env =
-                            decode_mempool_event_envelope_for_sequence(seq, raw, network, auth_key)
-                                .map_err(|err| {
-                                    PostgresStoreError::corrupt(
-                                        ArtifactFamily::MempoolEvent,
-                                        err.to_string(),
-                                    )
-                                })?;
-                        events.push(env);
-                    }
+                    let events =
+                        read_event_page(&txn, &schema, (start_seq, limit_i64), network, auth_key)
+                            .await?;
                     Ok((txn, events))
                 })
             })
@@ -535,14 +551,73 @@ impl PostgresMempoolReader {
 
     /// Reads current live mempool heartbeat metadata if active, or `Ok(None)` when expired/absent.
     pub async fn live_heartbeat_age(&self) -> Result<Option<Duration>, PostgresStoreError> {
+        match self.read_live_state("probing mempool heartbeat").await {
+            Ok(state) => Ok(Some(Duration::from_millis(state.age_ms))),
+            Err(PostgresStoreError::MempoolUnavailable) => Ok(None),
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Returns how long the writer has gone without certifying the visible
+    /// tip, from the later of the tip's publication and the writer's last loss
+    /// of certification, or `None` while its snapshot is certified for the
+    /// visible tip.
+    ///
+    /// Fails closed with [`PostgresStoreError::MempoolUnavailable`] when the
+    /// writer has no live heartbeat.
+    pub async fn uncertified_for(&self) -> Result<Option<Duration>, PostgresStoreError> {
+        let schema = self.pool.schema_name();
+        let state_sql = live_mempool_state_sql(schema, 1);
+        let sql = format!(
+            "SELECT state.*, \
+                    GREATEST(0, 1000 * EXTRACT(EPOCH FROM (clock_timestamp() \
+                        - GREATEST(m.certification_lost_at, s.visible_tip_published_at))))::INT8 \
+                        AS uncertified_ms \
+             FROM ({state_sql}) state, {schema}.store_metadata s, {schema}.mempool_writer_state m \
+             WHERE s.id = 1 AND m.id = 1"
+        );
+        let rows = self
+            .pool
+            .read_typed(
+                "measuring postgres mempool certification loss",
+                &sql,
+                &[
+                    (&self.cursor_auth_key.as_slice(), Type::BYTEA),
+                    (&self.store_generation.as_ref(), Type::TEXT),
+                ],
+            )
+            .await?;
+        let row = rows.first().ok_or(PostgresStoreError::MempoolUnavailable)?;
+        let expected_net = zinder_core::wire::encode_zinder_native_chain_name(self.network);
+        if decode_live_mempool_state(row, expected_net, 0)?.certified {
+            return Ok(None);
+        }
+        let uncertified_ms: i64 = row.get("uncertified_ms");
+        Ok(Some(Duration::from_millis(uncertified_ms.cast_unsigned())))
+    }
+
+    /// Reads the latest durable event sequence of a live mempool writer, the
+    /// position after which a stream that starts at the live tail reads.
+    ///
+    /// Fails closed with [`PostgresStoreError::MempoolUnavailable`] when the
+    /// writer's heartbeat has expired.
+    pub async fn latest_event_sequence(&self) -> Result<u64, PostgresStoreError> {
+        self.read_live_state("reading postgres mempool live tail")
+            .await
+            .map(|state| state.latest_sequence)
+    }
+
+    async fn read_live_state(
+        &self,
+        operation: &'static str,
+    ) -> Result<LiveMempoolState, PostgresStoreError> {
         let schema = self.pool.schema_name().to_owned();
         let expected_net =
             zinder_core::wire::encode_zinder_native_chain_name(self.network).to_owned();
         let auth_key = self.cursor_auth_key;
         let store_generation = Arc::clone(&self.store_generation);
-        match self
-            .pool
-            .with_read_transaction("probing mempool heartbeat", move |txn| {
+        self.pool
+            .with_read_transaction(operation, move |txn| {
                 Box::pin(async move {
                     let state = read_live_mempool_state(
                         &txn,
@@ -552,15 +627,10 @@ impl PostgresMempoolReader {
                         None,
                     )
                     .await?;
-                    Ok((txn, Duration::from_millis(state.age_ms)))
+                    Ok((txn, state))
                 })
             })
             .await
-        {
-            Ok(age) => Ok(Some(age)),
-            Err(PostgresStoreError::MempoolUnavailable) => Ok(None),
-            Err(err) => Err(err),
-        }
     }
 }
 
@@ -712,7 +782,10 @@ struct LiveMempoolState {
     certified: bool,
     latest_sequence: u64,
     oldest_retained_sequence: u64,
+    /// Time since the writer last renewed or changed its state.
     age_ms: u64,
+    /// Time since the writer certified its current snapshot.
+    certified_age_ms: u64,
 }
 
 impl LiveMempoolState {
@@ -772,7 +845,10 @@ fn live_mempool_state_sql(schema: &str, key_param: usize) -> String {
                 COALESCE(m.certified_tip_height = s.visible_tip_height \
                     AND m.certified_tip_hash = s.visible_tip_hash, FALSE) AS certified, \
                 LEAST({wait_ms}, GREATEST(0, {wait_ms} - 1000 * EXTRACT(EPOCH FROM (clock_timestamp() \
-                    - GREATEST(m.certification_lost_at, s.visible_tip_published_at)))))::INT8 AS tip_wait_remaining_ms \
+                    - GREATEST(m.certification_lost_at, s.visible_tip_published_at)))))::INT8 AS tip_wait_remaining_ms, \
+                GREATEST(0.0, EXTRACT(EPOCH FROM (clock_timestamp() \
+                    - COALESCE(m.snapshot_certified_at, m.updated_at))) * 1000.0)::FLOAT8 \
+                    AS certified_age_ms \
          FROM {schema}.store_metadata s \
          LEFT JOIN {schema}.mempool_writer_state m ON m.id = 1 \
          WHERE s.id = 1 AND s.ready \
@@ -796,6 +872,16 @@ fn verify_stream_epoch(
         return Err(PostgresStoreError::MempoolStreamEpochChanged);
     }
     Ok(())
+}
+
+/// Rounds an age the state query clamps at zero to whole milliseconds.
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "GREATEST(0.0, ...) ensures non-negative age milliseconds bounded in u64"
+)]
+fn age_millis(age: f64) -> u64 {
+    age.round() as u64
 }
 
 fn decode_live_mempool_state(
@@ -825,13 +911,6 @@ fn decode_live_mempool_state(
         ArtifactFamily::MempoolEvent,
         "oldest_retained_sequence",
     )?;
-    let age_f64: f64 = row.get(offset + 4);
-    #[allow(
-        clippy::cast_possible_truncation,
-        clippy::cast_sign_loss,
-        reason = "GREATEST(0.0, ...) ensures non-negative age milliseconds bounded in u64"
-    )]
-    let age_ms = age_f64.round() as u64;
     let epoch_raw = i64_to_u64(
         row.get(offset + 5),
         ArtifactFamily::BlockHeader,
@@ -847,8 +926,56 @@ fn decode_live_mempool_state(
         certified: row.get(offset + 7),
         latest_sequence,
         oldest_retained_sequence,
-        age_ms,
+        age_ms: age_millis(row.get(offset + 4)),
+        certified_age_ms: age_millis(row.get(offset + 9)),
     })
+}
+
+/// Reads the events of one page from `start_sequence`, at most `limit` of
+/// them. The page keeps its first event and then the events whose stored
+/// envelopes fit in [`MEMPOOL_EVENT_PAGE_MAX_BYTES`].
+async fn read_event_page(
+    txn: &tokio_postgres::Transaction<'_>,
+    schema: &str,
+    (start_sequence, limit): (u64, i64),
+    network: Network,
+    auth_key: [u8; 32],
+) -> Result<Vec<MempoolEventEnvelope>, PostgresStoreError> {
+    let start = u64_to_i64(start_sequence, "mempool start sequence")?;
+    let sql = format!(
+        "SELECT event_sequence, envelope_bytes FROM ( \
+             SELECT event_sequence, envelope_bytes, \
+                    ROW_NUMBER() OVER page AS position, \
+                    SUM(octet_length(envelope_bytes)) OVER page AS bytes_through \
+             FROM ( \
+                 SELECT event_sequence, envelope_bytes FROM {schema}.mempool_event \
+                 WHERE event_sequence >= $1 ORDER BY event_sequence ASC LIMIT $2 \
+             ) limited \
+             WINDOW page AS (ORDER BY event_sequence) \
+         ) sized \
+         WHERE position = 1 OR bytes_through <= $3 \
+         ORDER BY event_sequence ASC"
+    );
+    let rows = txn
+        .query_typed(
+            &sql,
+            &[
+                (&start, Type::INT8),
+                (&limit, Type::INT8),
+                (&MEMPOOL_EVENT_PAGE_MAX_BYTES, Type::INT8),
+            ],
+        )
+        .await
+        .map_err(|err| PostgresStoreError::sql("querying mempool_event stream", &err))?;
+    rows.iter()
+        .map(|row| {
+            let sequence = i64_to_u64(row.get(0), ArtifactFamily::MempoolEvent, "event_sequence")?;
+            decode_mempool_event_envelope_for_sequence(sequence, row.get(1), network, auth_key)
+                .map_err(|err| {
+                    PostgresStoreError::corrupt(ArtifactFamily::MempoolEvent, err.to_string())
+                })
+        })
+        .collect()
 }
 
 fn collect_bounded_mempool_rows(
@@ -861,8 +988,12 @@ fn collect_bounded_mempool_rows(
     let mut last_included_txid: Option<TransactionId> = None;
 
     for (idx, row) in rows.iter().enumerate() {
+        // A row past the page's stored-byte budget comes without its entry.
+        let entry_raw: Option<&[u8]> = row.get(1);
+        let Some(entry_raw) = entry_raw.filter(|_| idx < max_entries) else {
+            return Ok((entries, last_included_txid));
+        };
         let txid_raw: &[u8] = row.get(0);
-        let entry_raw: &[u8] = row.get(1);
         let txid = TransactionId::from_bytes(slice_to_array32(
             txid_raw,
             ArtifactFamily::MempoolEvent,
@@ -871,13 +1002,11 @@ fn collect_bounded_mempool_rows(
         let entry = decode_mempool_entry(entry_raw).map_err(|err| {
             PostgresStoreError::corrupt(ArtifactFamily::MempoolEvent, err.to_string())
         })?;
-        let approx_bytes = encode_mempool_entry(&entry).len().saturating_add(48);
-        if idx >= max_entries
-            || (!entries.is_empty() && used_bytes.saturating_add(approx_bytes) > byte_cap)
-        {
+        let encoded_bytes = mempool_snapshot_entry_encoded_len(&entry);
+        if !entries.is_empty() && used_bytes.saturating_add(encoded_bytes) > byte_cap {
             return Ok((entries, last_included_txid));
         }
-        used_bytes = used_bytes.saturating_add(approx_bytes);
+        used_bytes = used_bytes.saturating_add(encoded_bytes);
         last_included_txid = Some(txid);
         entries.push(entry);
     }

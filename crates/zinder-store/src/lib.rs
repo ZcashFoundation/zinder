@@ -118,11 +118,11 @@ pub use positional_source::{ByteRange, PositionalByteSource};
 pub use proto_codec::{
     ChainEventEncodeError, MempoolDecodeError, block_tip_message, chain_epoch_from_message,
     chain_epoch_message, chain_event_envelope_message, chain_event_stream_family_from_message,
-    chain_view_message, compact_block_from_message, compact_block_message,
-    decode_compact_block_artifact, encode_compact_block_artifact, event_stream_start_from_message,
-    event_stream_start_message, mempool_entry_from_message, mempool_entry_message,
-    mempool_event_envelope_from_message, mempool_event_envelope_message, outpoint_message,
-    stream_cursor_from_message_bytes, transparent_spend_message,
+    chain_value_pools_at_tip_message, chain_view_message, compact_block_from_message,
+    compact_block_message, decode_compact_block_artifact, encode_compact_block_artifact,
+    event_stream_start_from_message, event_stream_start_message, mempool_entry_from_message,
+    mempool_entry_message, mempool_event_envelope_from_message, mempool_event_envelope_message,
+    outpoint_message, stream_cursor_from_message_bytes, transparent_spend_message,
 };
 pub use raw_blob_retention::RawBlobRetention;
 pub use rocksdb_resource_budget::{RocksDbResourceBudget, RocksDbStatisticsLevel};

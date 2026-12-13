@@ -9,8 +9,8 @@ use zinder_core::wire::{
 };
 use zinder_core::{
     ArtifactSchemaVersion, BlockHash, BlockHeight, ChainEpoch, ChainEpochId, ChainTipMetadata,
-    CompactBlock, CompactChainMetadata, CompactShieldedAction, CompactTransaction,
-    CompactTransactionData, MempoolEntry, MempoolEvictionReason, TransactionId,
+    ChainValuePoolsAtTip, CompactBlock, CompactChainMetadata, CompactShieldedAction,
+    CompactTransaction, CompactTransactionData, MempoolEntry, MempoolEvictionReason, TransactionId,
     TransparentOutPoint, TransparentSpendEntry, UnixTimestampMillis,
 };
 use zinder_proto::v1::chain;
@@ -494,6 +494,30 @@ pub fn chain_view_message(chain_epoch: ChainEpoch) -> chain::ChainView {
         upstream_tip: None,
         materialized_views: None,
         coverage: None,
+    }
+}
+
+/// Encodes the chain value pools a node reported at its tip, with the chain
+/// epoch Zinder served when it read them.
+#[must_use]
+pub fn chain_value_pools_at_tip_message(
+    value_pools: ChainValuePoolsAtTip,
+) -> chain::ChainValuePoolsAtTipResponse {
+    chain::ChainValuePoolsAtTipResponse {
+        chain_view: Some(chain_view_message(value_pools.chain_epoch)),
+        pools: value_pools
+            .pools
+            .into_iter()
+            .map(|pool| chain::ChainValuePool {
+                id: pool.id,
+                monitored: pool.monitored,
+                chain_value_zat: pool.chain_value_zat,
+            })
+            .collect(),
+        source_tip: Some(block_tip_message(
+            value_pools.source_tip.height,
+            value_pools.source_tip.hash,
+        )),
     }
 }
 

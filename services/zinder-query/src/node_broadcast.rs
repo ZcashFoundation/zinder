@@ -5,19 +5,19 @@ use std::{sync::Arc, time::Duration};
 
 use arc_swap::ArcSwap;
 use async_trait::async_trait;
-use futures_util::future::join_all;
+use futures_util::future::{BoxFuture, join_all};
 use tokio::{
     sync::{Mutex, watch},
     time::Instant,
 };
 use zinder_core::{
     BlockHeight, BroadcastAccepted, BroadcastRejected, BroadcastRejectionReason, ChainEpochId,
-    ConsensusBranchId, NetworkUpgradeActivations, RawTransactionBytes, StandardFee,
-    TransactionBroadcastOutcome, TransactionId,
+    ChainValuePools, ConsensusBranchId, NetworkUpgradeActivations, RawTransactionBytes,
+    StandardFee, TransactionBroadcastOutcome, TransactionId,
 };
 use zinder_source::{
-    BroadcastNodeProbe, NodeCapability, NodeSet, NodeSetSwitch, NodeTarget, SourceError,
-    SourceFailureClass, TransactionBroadcaster, ZebraJsonRpcSource,
+    BroadcastNodeProbe, NodeCapability, NodeSet, NodeSetSwitch, NodeSource, NodeTarget,
+    SourceError, SourceFailureClass, TransactionBroadcaster, ZebraJsonRpcSource,
     decode::decode_transaction_prefix,
 };
 use zinder_store::{CanonicalActivationSchedule, CanonicalEventFence};
@@ -397,11 +397,34 @@ where
         attempt.exhausted()
     }
 
-    /// Reads the recommended fee from the first verified endpoint, in
-    /// preference order, that answers.
+    /// Reads the recommended fee as `first_verified_answer` reads a node
+    /// method.
+    async fn standard_fee(&self) -> Result<StandardFee, SourceError> {
+        self.first_verified_answer("getstandardfee", |source: &Source| source.standard_fee())
+            .await
+    }
+}
+
+impl<Source> OrderedBroadcaster<Source>
+where
+    Source: NodeSource,
+{
+    /// Reads the chain value pools at the node's tip as
+    /// [`OrderedBroadcaster::first_verified_answer`] reads a node method.
+    pub(crate) async fn chain_value_pools_at_tip(&self) -> Result<ChainValuePools, SourceError> {
+        self.first_verified_answer("getblockchaininfo value pools", |source: &Source| {
+            source.fetch_chain_value_pools_at_tip()
+        })
+        .await
+    }
+}
+
+impl<Source> OrderedBroadcaster<Source> {
+    /// Answers `read` of the node method `method` from the first verified
+    /// endpoint, in preference order, that answers.
     ///
     /// Moves to the next endpoint when one is unreachable, refuses the call
-    /// with HTTP 429, or does not implement `getstandardfee`, and leaves the
+    /// with HTTP 429, or does not implement the method, and leaves the
     /// preferred endpoint in place.
     /// Fails as unreachable when an endpoint was unreachable and none
     /// answered. Also fails as unreachable when an endpoint still awaits its
@@ -410,7 +433,16 @@ where
     /// every endpoint that could answer is verified and lacks the method.
     /// Any other failure, such as an unusable reply, ends the read with that
     /// endpoint's error.
-    async fn standard_fee(&self) -> Result<StandardFee, SourceError> {
+    async fn first_verified_answer<Answer>(
+        &self,
+        method: &str,
+        read: impl for<'source> Fn(&'source Source) -> BoxFuture<'source, Result<Answer, SourceError>>
+        + Send
+        + Sync,
+    ) -> Result<Answer, SourceError>
+    where
+        Source: Sync,
+    {
         let verifications = &self.inner.verifications;
         let mut unreachable = None;
         let mut capability_missing = None;
@@ -423,8 +455,8 @@ where
                 support_unknown |= verifications.awaits_verification(position);
                 continue;
             }
-            match source.standard_fee().await {
-                Ok(fee) => return Ok(fee),
+            match read(source).await {
+                Ok(answer) => return Ok(answer),
                 Err(error)
                     if matches!(
                         error.upstream_classification(),
@@ -445,10 +477,41 @@ where
         match capability_missing {
             Some(error) if !support_unknown => Err(error),
             Some(_) | None => Err(SourceError::NodeUnavailable {
-                reason: "no node endpoint that may implement getstandardfee has passed \
-                         first-contact verification"
-                    .to_owned(),
+                reason: format!(
+                    "no node endpoint that may implement {method} has passed first-contact \
+                     verification"
+                ),
             }),
+        }
+    }
+}
+
+/// The node endpoints a query reads chain value pools through, where its
+/// writer does not publish them.
+#[async_trait]
+pub(crate) trait NodeChainValuePools: Send + Sync {
+    /// Reads the chain value pools at the node's tip.
+    async fn chain_value_pools_at_tip(&self) -> Result<ChainValuePools, SourceError>;
+}
+
+#[async_trait]
+impl NodeChainValuePools for () {
+    async fn chain_value_pools_at_tip(&self) -> Result<ChainValuePools, SourceError> {
+        Err(SourceError::NodeCapabilityMissing {
+            capability: NodeCapability::ChainValuePools,
+        })
+    }
+}
+
+#[async_trait]
+impl<Source> NodeChainValuePools for Option<OrderedBroadcaster<Source>>
+where
+    Source: NodeSource,
+{
+    async fn chain_value_pools_at_tip(&self) -> Result<ChainValuePools, SourceError> {
+        match self {
+            Some(nodes) => nodes.chain_value_pools_at_tip().await,
+            None => ().chain_value_pools_at_tip().await,
         }
     }
 }

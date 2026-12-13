@@ -83,7 +83,8 @@ pub(crate) async fn ensure_schema_initialized(
                 "unsupported schema_version {version}"
             )));
         }
-        return verify_required_tables_present(pool, schema).await;
+        verify_required_tables_present(pool, schema).await?;
+        return add_snapshot_certification_time(pool, schema).await;
     }
 
     let schema_exists: bool = pool
@@ -131,6 +132,55 @@ async fn verify_required_tables_present(
         }
     }
     Ok(())
+}
+
+/// Adds `mempool_writer_state.snapshot_certified_at` to a store created
+/// before it, or names the statement the schema owner must run.
+async fn add_snapshot_certification_time(
+    pool: &PostgresClientPool,
+    schema: &str,
+) -> Result<(), PostgresStoreError> {
+    // ALTER takes an ACCESS EXCLUSIVE lock even when the column exists, so it
+    // runs only for a store that lacks the column, with a bounded lock wait.
+    let (missing, owned) = pool
+        .query_typed_opt(
+            "checking postgres mempool certification time",
+            "SELECT NOT EXISTS (SELECT 1 FROM pg_attribute \
+                     WHERE attrelid = to_regclass($1 || '.mempool_writer_state') \
+                       AND attname = 'snapshot_certified_at' AND NOT attisdropped), \
+                    EXISTS (SELECT 1 FROM pg_tables \
+                     WHERE schemaname = $1 AND tablename = 'mempool_writer_state' \
+                       AND tableowner = current_user)",
+            &[(&schema, Type::TEXT)],
+        )
+        .await?
+        .map_or((false, false), |row| (row.get(0), row.get(1)));
+    if !missing {
+        return Ok(());
+    }
+    let ddl = render_snapshot_certification_time_ddl(schema);
+    if !owned {
+        return Err(PostgresStoreError::admission(format!(
+            "mempool_writer_state lacks snapshot_certified_at; the schema owner must run: {ddl}"
+        )));
+    }
+    let ddl = format!("SET LOCAL lock_timeout = '5s'; {ddl}");
+    pool.with_write_transaction("adding postgres mempool certification time", |txn| {
+        Box::pin(async move {
+            txn.batch_execute(&ddl).await.map_err(|err| {
+                PostgresStoreError::sql("adding postgres mempool certification time", &err)
+            })?;
+            Ok((txn, ()))
+        })
+    })
+    .await
+}
+
+fn render_snapshot_certification_time_ddl(schema: &str) -> String {
+    format!(
+        "ALTER TABLE {schema}.mempool_writer_state \
+         ADD COLUMN IF NOT EXISTS snapshot_certified_at TIMESTAMPTZ;"
+    )
 }
 
 /// Renders the idempotent PostgreSQL DDL for `schema`.
@@ -415,6 +465,7 @@ CREATE TABLE IF NOT EXISTS {schema}.mempool_writer_state (
     certified_tip_height INT8,
     certified_tip_hash BYTEA,
     certification_lost_at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp(),
+    snapshot_certified_at TIMESTAMPTZ,
     CHECK ((certified_tip_height IS NULL) = (certified_tip_hash IS NULL)),
     latest_sequence INT8 NOT NULL,
     oldest_retained_sequence INT8 NOT NULL,

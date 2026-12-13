@@ -1324,6 +1324,12 @@ async fn verify_mempool_waits_for_appended_tip(
         mp_reader.snapshot_page(None, NonZeroU32::MIN, 1_200).await,
         Err(PostgresStoreError::MempoolTipCertificationPending)
     ));
+    // The appended tip was just published, so the writer is uncertified only
+    // since then, not since its last withdrawal.
+    assert!(matches!(
+        mp_reader.uncertified_for().await?,
+        Some(uncertified) if uncertified < Duration::from_secs(30)
+    ));
     let opening = mp_reader.snapshot_page_waiting_for_tip(NonZeroU32::MIN, 1_200);
     tokio::pin!(opening);
     tokio::select! {
@@ -1340,6 +1346,7 @@ async fn verify_mempool_waits_for_appended_tip(
     assert_eq!(certified.chain_epoch_id, epoch.id);
     assert_eq!(certified.entries.len(), 1);
     assert_eq!(certified.entries[0].transaction_id(), txid);
+    assert_eq!(mp_reader.uncertified_for().await?, None);
     Ok(txid)
 }
 
@@ -1382,6 +1389,19 @@ async fn assert_uncertified_reorg_hides_mempool(
     assert!(matches!(
         lookup,
         Err(PostgresStoreError::MempoolTipCertificationPending)
+    ));
+    assert_eq!(
+        env.count_query(
+            "WITH aged AS (UPDATE {schema}.mempool_writer_state
+             SET certification_lost_at = '2000-01-01 00:00:00+00' RETURNING id)
+             SELECT COUNT(*) FROM aged",
+        )
+        .await?,
+        1,
+    );
+    assert!(matches!(
+        reader.uncertified_for().await?,
+        Some(uncertified) if uncertified > Duration::from_secs(30)
     ));
     Ok(())
 }
@@ -2256,6 +2276,74 @@ async fn construction_refuses_a_writer_missing_truncate_privilege() -> Result<()
     env.cleanup().await
 }
 
+/// A store created before `snapshot_certified_at` gains the column from a
+/// writer that owns its tables, and refuses a writer that does not, naming
+/// the statement its owner must run.
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn writer_adds_the_snapshot_certification_time_to_an_existing_store() -> Result<()> {
+    let env = PostgresTestEnv::setup("certification_time").await?;
+    build_fee_test_writer(&env).await?.release_lease().await?;
+    let (client, connection) =
+        tokio_postgres::connect(env.write_url.expose_secret(), NoTls).await?;
+    let driver = tokio::spawn(connection);
+    let namespace = &env.schema_name;
+    let role = format!("{namespace}_writer");
+    client
+        .batch_execute(&format!(
+            "ALTER TABLE {namespace}.mempool_writer_state DROP COLUMN snapshot_certified_at;
+         CREATE ROLE {role};
+         GRANT USAGE ON SCHEMA {namespace} TO {role};
+         GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA {namespace} TO {role};"
+        ))
+        .await?;
+    let activations = sample_regtest_upgrade_activations();
+    let reorg_policy = CanonicalReorgPolicy::new(10)?;
+    let open = |config| {
+        PostgresCanonicalWriter::open_ready(
+            config,
+            activations.network(),
+            RawBlobRetention::None,
+            reorg_policy,
+            &activations,
+        )
+    };
+
+    let mut restricted = env.writer_config(&role, 3, Duration::from_secs(60));
+    let mut url = url::Url::parse(env.write_url.expose_secret())?;
+    url.query_pairs_mut()
+        .append_pair("options", &format!("-crole={role}"));
+    restricted.pool.database_url = SecretString::from(url.to_string());
+    let rejection = open(restricted)
+        .await
+        .err()
+        .ok_or_else(|| eyre!("a writer that does not own the tables cannot add the column"))?;
+    assert!(
+        matches!(&rejection, PostgresStoreError::AdmissionRefused { reason }
+            if reason.contains("ADD COLUMN IF NOT EXISTS snapshot_certified_at")),
+        "{rejection}"
+    );
+
+    open(env.writer_config("owner", 4, Duration::from_secs(60)))
+        .await?
+        .release_lease()
+        .await?;
+    assert_eq!(
+        env.count_query(
+            "SELECT COUNT(*) FROM pg_attribute \
+             WHERE attrelid = '{schema}.mempool_writer_state'::regclass \
+               AND attname = 'snapshot_certified_at' AND NOT attisdropped"
+        )
+        .await?,
+        1
+    );
+    client
+        .batch_execute(&format!("DROP OWNED BY {role}; DROP ROLE {role}"))
+        .await?;
+    driver.abort();
+    env.cleanup().await
+}
+
 #[tokio::test]
 #[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
 async fn mempool_writer_and_reader_enforce_byte_cap_and_heartbeat_liveness() -> Result<()> {
@@ -2380,7 +2468,7 @@ async fn verify_opaque_mempool_entry(
         )
         .await?;
 
-    let PostgresMempoolTransactionLookup::Pending(pending) = mp_reader
+    let PostgresMempoolTransactionLookup::Pending { entry: pending, .. } = mp_reader
         .transaction_lookup(opaque.transaction_id())
         .await?
     else {
@@ -2467,7 +2555,7 @@ async fn verify_opaque_entry_replacement(
     };
     mp_writer.apply_delta(&replacement, 100).await?;
     assert_eq!(event_count().await?, before + 1);
-    let PostgresMempoolTransactionLookup::Pending(pending) = mp_reader
+    let PostgresMempoolTransactionLookup::Pending { entry: pending, .. } = mp_reader
         .transaction_lookup(decoded.transaction_id())
         .await?
     else {
@@ -2559,7 +2647,7 @@ async fn verify_mempool_lifecycle(
         mp_reader
             .transaction_lookup(entries[0].transaction_id())
             .await?,
-        PostgresMempoolTransactionLookup::Pending(_)
+        PostgresMempoolTransactionLookup::Pending { .. }
     ));
     assert_membership_history(mp_reader).await?;
     verify_mempool_recertification(mp_writer, mp_reader, tip, absent).await?;
@@ -4393,7 +4481,7 @@ async fn verify_mempool_publication_gap(
         .await?;
     assert!(matches!(
         lookup.await?,
-        PostgresMempoolTransactionLookup::Pending(_)
+        PostgresMempoolTransactionLookup::Pending { .. }
     ));
     Ok(txid)
 }
