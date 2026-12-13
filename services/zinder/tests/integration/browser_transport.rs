@@ -1088,16 +1088,11 @@ async fn tls_supervisor_sigkill_terminates_all_children() -> Result<()> {
         .extend_blocks(2)
         .with_raw_blob_retention(zinder_store::RawBlobRetention::All);
     let fixture = WalletFixture::new(&chain).await?;
-    let listeners = [
-        TcpListener::bind("127.0.0.1:0").await?,
-        TcpListener::bind("127.0.0.1:0").await?,
-    ];
-    let [query_addr, compat_addr] = [listeners[0].local_addr()?, listeners[1].local_addr()?];
+    let (reservations, [query_addr, compat_addr]) = reserve_loopback_ports()?;
     let identity = rcgen::generate_simple_self_signed(vec!["127.0.0.1".to_owned()])?;
     let mut command = wallet_supervisor_command(&fixture, [query_addr, compat_addr])?;
     command.envs(listener_identity_env("QUERY", &identity));
 
-    drop(listeners);
     let mut supervisor = command.spawn()?;
     let supervisor_pid = supervisor
         .id()
@@ -1129,6 +1124,7 @@ async fn tls_supervisor_sigkill_terminates_all_children() -> Result<()> {
         Ok::<(), eyre::Report>(())
     }
     .await;
+    drop(reservations);
 
     if observed.is_err() {
         let _ = supervisor.kill().await;
