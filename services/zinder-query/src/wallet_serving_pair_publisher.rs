@@ -7683,9 +7683,12 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error>> {
         let mut primaries = AdvancingPrimaries::start().await?;
         let (publisher, slot) = primaries
-            .bootstrap_publisher_every(
+            .bootstrap_publisher_every_with_attempts(
                 zinder_runtime::Readiness::default(),
                 Duration::from_hours(1),
+                // The production default: the rounds span about 0.6 s, well past
+                // the 50 ms the projection waits.
+                std::num::NonZeroU8::new(12).ok_or("attempts must be nonzero")?,
             )
             .await?;
         let (event_sequences, received) = tokio::sync::watch::channel(0_u64);
@@ -9696,6 +9699,29 @@ mod tests {
         {
             let config = WalletServingPairConfig {
                 catchup_interval,
+                ..self.pair_config()?
+            };
+            Ok(bootstrap_test_publisher(
+                config,
+                pair_only_readiness(readiness),
+                &self.endpoint,
+                None,
+            )
+            .await?)
+        }
+
+        /// Bootstraps a publisher like [`Self::bootstrap_publisher_every`]
+        /// whose convergence makes `attempts` rounds.
+        async fn bootstrap_publisher_every_with_attempts(
+            &self,
+            readiness: zinder_runtime::Readiness,
+            catchup_interval: Duration,
+            attempts: std::num::NonZeroU8,
+        ) -> Result<(WalletServingPairPublisher, WalletServingPairSlot), Box<dyn std::error::Error>>
+        {
+            let config = WalletServingPairConfig {
+                catchup_interval,
+                convergence_attempts: attempts,
                 ..self.pair_config()?
             };
             Ok(bootstrap_test_publisher(
