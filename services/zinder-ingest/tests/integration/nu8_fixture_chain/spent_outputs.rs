@@ -30,9 +30,10 @@ use zinder_runtime::{ComposedReadiness, IngestPhase, Readiness};
 use zinder_source::SourceBlock;
 use zinder_store::{
     CanonicalBaselinePublication, CanonicalReorgPolicy, CanonicalStoreBuildPlan,
-    CanonicalStoreError, DEFAULT_SPENT_OUTPUT_CACHE_MAX_OUTPUTS, RawBlobRetention,
-    RocksDbCanonicalBuilder, RocksDbCanonicalStore, RocksDbResourceBudget, SpentOutputCommit,
-    SpentOutputResolutionCounts, SpentOutputResolver, SpentOutputRun,
+    CanonicalStoreError, DEFAULT_SPENT_OUTPUT_CACHE_MAX_OUTPUTS,
+    DEFAULT_SPENT_OUTPUT_RUN_MAX_BYTES, RawBlobRetention, RocksDbCanonicalBuilder,
+    RocksDbCanonicalStore, RocksDbResourceBudget, SpentOutputCommit, SpentOutputResolutionCounts,
+    SpentOutputResolver, SpentOutputRun,
 };
 use zinder_testkit::{
     Nu8RegtestChain, P2pkhSpendArgs, TransparentTestKey, coinbase_only_nu8_block,
@@ -114,13 +115,15 @@ fn chain_range(first: BlockHeight, tip: BlockHeight) -> BlockHeightRange {
     BlockHeightRange::inclusive(first, tip)
 }
 
-/// Resolves and commits every visible block in runs of [`TEST_RUN_BLOCKS`],
-/// returning where the runs found their spent outputs.
+/// Resolves and commits every visible block in runs of at most
+/// [`TEST_RUN_BLOCKS`], returning where the runs found their spent outputs and
+/// how many runs it committed.
 fn record_in_short_runs(
     store: &RocksDbCanonicalStore,
     resolver: &mut SpentOutputResolver,
-) -> TestResult<SpentOutputResolutionCounts> {
+) -> TestResult<(SpentOutputResolutionCounts, usize)> {
     let mut total = SpentOutputResolutionCounts::default();
+    let mut runs = 0;
     while let Some(range) = store.next_unrecorded_spent_output_range()? {
         let end = BlockHeight::new(
             range
@@ -138,8 +141,9 @@ fn record_in_short_runs(
         store
             .commit_spent_outputs(&run)?
             .ok_or("a nonempty run recorded nothing")?;
+        runs += 1;
     }
-    Ok(total)
+    Ok((total, runs))
 }
 
 fn recorded_spent_outputs(
@@ -301,17 +305,32 @@ async fn recorded_spent_outputs_equal_a_walk_of_the_node_answers() -> TestResult
     assert_eq!(post_quantum_spends, 8);
     let temporary = tempdir()?;
     // The default bound keeps every output, no bound reads each earlier
-    // output from its creating block, and a tiny bound evicts constantly.
-    for max_outputs in [DEFAULT_SPENT_OUTPUT_CACHE_MAX_OUTPUTS, 0, 4] {
+    // output from its creating block, and a tiny bound evicts constantly. A
+    // one-byte run size ends every run after its first block, as dense
+    // blocks do.
+    for (max_outputs, max_run_bytes) in [
+        (
+            DEFAULT_SPENT_OUTPUT_CACHE_MAX_OUTPUTS,
+            DEFAULT_SPENT_OUTPUT_RUN_MAX_BYTES,
+        ),
+        (0, DEFAULT_SPENT_OUTPUT_RUN_MAX_BYTES),
+        (4, DEFAULT_SPENT_OUTPUT_RUN_MAX_BYTES),
+        (0, 1),
+    ] {
         let (store, _source) = chain
             .published_store(
                 tip,
-                &temporary.path().join(format!("canonical-{max_outputs}")),
+                &temporary
+                    .path()
+                    .join(format!("canonical-{max_outputs}-{max_run_bytes}")),
             )
             .await?;
-        let mut resolver = SpentOutputResolver::new(max_outputs);
-        let counts = record_in_short_runs(&store, &mut resolver)?;
+        let mut resolver = SpentOutputResolver::new(max_outputs).with_max_run_bytes(max_run_bytes);
+        let (counts, runs) = record_in_short_runs(&store, &mut resolver)?;
         assert_eq!(store.spent_outputs_recorded_through()?, Some(tip));
+        if max_run_bytes == 1 {
+            assert_eq!(runs, heights.len());
+        }
         assert_eq!(counts.below_retained_floor, 0);
         if max_outputs == 0 {
             assert_eq!(counts.from_cache, 0);
@@ -523,7 +542,7 @@ async fn a_store_without_genesis_history_refuses_reads_of_outputs_below_its_floo
     let temporary = tempdir()?;
     let store = published_from_checkpoint(&chain, &temporary.path().join("canonical")).await?;
     let mut resolver = SpentOutputResolver::default();
-    let counts = record_in_short_runs(&store, &mut resolver)?;
+    let (counts, _) = record_in_short_runs(&store, &mut resolver)?;
     assert!(counts.below_retained_floor > 0);
     assert_eq!(store.spent_outputs_recorded_through()?, Some(tip));
 

@@ -681,7 +681,10 @@ macro_rules! impl_canonical_typed_reads {
             ///
             /// `range` spans at most
             /// [`MAX_SPENT_OUTPUT_RUN_BLOCKS`](super::MAX_SPENT_OUTPUT_RUN_BLOCKS)
-            /// connected blocks. The primary records the returned run with
+            /// connected blocks. The run ends early after the block that
+            /// reaches the resolver's run size, so it covers a prefix of
+            /// `range` that holds at least its first block. The primary
+            /// records the returned run with
             /// [`RocksDbCanonicalStore::commit_spent_outputs`].
             pub fn resolve_spent_outputs(
                 &self,

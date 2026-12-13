@@ -603,14 +603,16 @@ resolving it again.
 A background pass reads the store through its own canonical secondary. It
 resolves runs of up to 1,024 blocks above the recorded heights, starting at
 the first retained block, and the writer commits each run through its command
-queue between live commits. The writer serves that queue even without
-`ingest_control.listen_addr`. The pass finds each spent output in the run
-itself, then among the unspent outputs earlier runs created, and last in the
-block that created it. It keeps up to 1,600,000 unspent outputs, about
-260 MB, and drops those created at the oldest heights first, so the bound
-changes only how many creating blocks it reads, never a result. A store built
-from a checkpoint records a marker for an output created below its first
-retained block, and a read of a block that spends one fails.
+queue between live commits. A run also ends after the block that brings its
+transactions to 64 MiB, so dense blocks make shorter runs. The writer serves
+that queue even without `ingest_control.listen_addr`. The pass finds each
+spent output in the run itself, then among the unspent outputs earlier runs
+created, and last in the block that created it. It keeps up to 1,600,000
+unspent outputs whose scripts total at most 32 bytes per output of that
+bound, about 260 MB, and drops those created at the oldest heights first, so
+the bound changes only how many creating blocks it reads, never a result. A
+store built from a checkpoint records a marker for an output created below its
+first retained block, and a read of a block that spends one fails.
 
 The pass runs while ingest follows the tip, as the tree-state passes do. After
 fresh construction it records the whole retained history once. The store

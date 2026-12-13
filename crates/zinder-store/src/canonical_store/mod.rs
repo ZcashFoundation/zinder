@@ -130,8 +130,9 @@ pub use secondary::{CanonicalSecondaryCatchupOutcome, RocksDbCanonicalSecondary}
 pub use served_tree_state::ServedTreeState;
 pub use settled_segments::DEFAULT_SETTLED_SEGMENT_BLOCKS;
 pub use spent_outputs::{
-    DEFAULT_SPENT_OUTPUT_CACHE_MAX_OUTPUTS, MAX_SPENT_OUTPUT_RUN_BLOCKS, SpentOutputCommit,
-    SpentOutputResolutionCounts, SpentOutputResolver, SpentOutputRun,
+    DEFAULT_SPENT_OUTPUT_CACHE_MAX_OUTPUTS, DEFAULT_SPENT_OUTPUT_RUN_MAX_BYTES,
+    MAX_SPENT_OUTPUT_RUN_BLOCKS, SpentOutputCommit, SpentOutputResolutionCounts,
+    SpentOutputResolver, SpentOutputRun,
 };
 pub use subtree_load::{
     CanonicalBuildSubtreeRoot, CanonicalSubtreeRootLoadCoverage, CanonicalSubtreeRootLoadEvidence,

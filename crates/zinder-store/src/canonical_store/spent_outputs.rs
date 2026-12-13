@@ -25,7 +25,7 @@ use rust_rocksdb::{IteratorMode, WriteBatch};
 use zinder_core::{
     BlockHeight, BlockHeightRange, BlockId, BlockSpentOutputs, CanonicalBlockFacts,
     ResolvedBlockFacts, SpentOutput, TransactionId, TransparentLock, TransparentOutPoint,
-    block_spent_outpoints, wire::decode_height_key_ascending,
+    TransparentOutputFact, block_spent_outpoints, wire::decode_height_key_ascending,
 };
 
 use super::{
@@ -51,11 +51,22 @@ const ROW_HEADER_LEN: usize = 1 + 32 + 4;
 /// A full cache and the outputs one run adds before eviction fit the
 /// 1,835,008 entries a hash table of 2^21 slots holds, so the table does
 /// not double. With its slot and script, a cached P2PKH output costs about
-/// 160 bytes, so a full cache holds about 260 MB.
+/// 160 bytes, so a full cache holds about 260 MB. The script bound of
+/// [`SpentOutputResolver::new`] keeps outputs with longer scripts from
+/// raising that.
 pub const DEFAULT_SPENT_OUTPUT_CACHE_MAX_OUTPUTS: usize = 1_600_000;
+
+/// Script bytes a [`SpentOutputResolver`] keeps per output of its bound.
+const CACHED_SCRIPT_BYTES_PER_OUTPUT: usize = 32;
 
 /// Most blocks one resolved run spans.
 pub const MAX_SPENT_OUTPUT_RUN_BLOCKS: u32 = 1_024;
+
+/// Serialized transaction bytes after which a resolved run ends by default.
+///
+/// A run ends after the block that reaches this size, so a run of dense
+/// blocks holds a bounded set of facts in memory.
+pub const DEFAULT_SPENT_OUTPUT_RUN_MAX_BYTES: u64 = 64 * 1024 * 1024;
 
 /// First height a store retains when its history is complete from genesis.
 const GENESIS_COMPLETE_FIRST_HEIGHT: BlockHeight = BlockHeight::new(1);
@@ -67,19 +78,31 @@ const GENESIS_COMPLETE_FIRST_HEIGHT: BlockHeight = BlockHeight::new(1);
 /// the run itself, then from the outputs earlier runs produced and did not
 /// spend, and last from the block that created it. The memory answers only
 /// for a run that extends the chain the resolver last walked, and empties
-/// otherwise. When it holds more than its bound it drops the outputs created
-/// at the oldest heights first, down to three quarters of the bound, so the
-/// bound trades memory for canonical reads and never changes a result.
+/// otherwise. When it holds more outputs or script bytes than its bounds it
+/// drops the outputs created at the oldest heights first, down to three
+/// quarters of each bound, so the bounds trade memory for canonical reads and
+/// never change a result.
 #[derive(Debug)]
 pub struct SpentOutputResolver {
     max_outputs: usize,
+    max_script_bytes: usize,
+    max_run_bytes: u64,
     outputs: HashMap<TransparentOutPoint, SpentOutput>,
-    outputs_per_height: BTreeMap<BlockHeight, usize>,
+    script_bytes: usize,
+    kept_per_height: BTreeMap<BlockHeight, KeptAtHeight>,
     walked_through: Option<BlockId>,
 }
 
+/// The outputs a resolver keeps that one height created.
+#[derive(Clone, Copy, Debug, Default)]
+struct KeptAtHeight {
+    outputs: usize,
+    script_bytes: usize,
+}
+
 impl SpentOutputResolver {
-    /// Creates a resolver that keeps at most `max_outputs` unspent outputs.
+    /// Creates a resolver that keeps at most `max_outputs` unspent outputs,
+    /// whose scripts total at most 32 bytes per output of that bound.
     ///
     /// A bound of zero keeps nothing, so every output a run did not create
     /// is read from canonical storage.
@@ -87,10 +110,24 @@ impl SpentOutputResolver {
     pub fn new(max_outputs: usize) -> Self {
         Self {
             max_outputs,
+            max_script_bytes: max_outputs.saturating_mul(CACHED_SCRIPT_BYTES_PER_OUTPUT),
+            max_run_bytes: DEFAULT_SPENT_OUTPUT_RUN_MAX_BYTES,
             outputs: HashMap::new(),
-            outputs_per_height: BTreeMap::new(),
+            script_bytes: 0,
+            kept_per_height: BTreeMap::new(),
             walked_through: None,
         }
+    }
+
+    /// Ends each run after the block that brings the serialized size of the
+    /// run's transactions to `max_run_bytes`, instead of
+    /// [`DEFAULT_SPENT_OUTPUT_RUN_MAX_BYTES`].
+    ///
+    /// A run always holds its first block.
+    #[must_use]
+    pub const fn with_max_run_bytes(mut self, max_run_bytes: u64) -> Self {
+        self.max_run_bytes = max_run_bytes;
+        self
     }
 
     /// Returns the number of unspent outputs the resolver keeps.
@@ -102,7 +139,8 @@ impl SpentOutputResolver {
     /// Forgets every kept output and the chain position.
     pub fn clear(&mut self) {
         self.outputs.clear();
-        self.outputs_per_height.clear();
+        self.script_bytes = 0;
+        self.kept_per_height.clear();
         self.walked_through = None;
     }
 
@@ -125,11 +163,10 @@ impl SpentOutputResolver {
         }
         for block in blocks {
             let created_height = block.block_header.height;
-            let mut created = 0_usize;
             for transaction in &block.transactions {
                 let transaction_id = transaction.public_facts.transaction_id;
                 for output in &transaction.transparent_outputs {
-                    self.outputs.insert(
+                    self.keep(
                         TransparentOutPoint::new(transaction_id, output.output_index),
                         SpentOutput {
                             value_zat: output.value_zat,
@@ -137,15 +174,11 @@ impl SpentOutputResolver {
                             created_height,
                         },
                     );
-                    created += 1;
                 }
-            }
-            if created > 0 {
-                *self.outputs_per_height.entry(created_height).or_default() += created;
             }
             for (outpoint, _) in block_spent_outpoints(block) {
                 if let Some(spent) = self.outputs.remove(&outpoint) {
-                    self.forget_one_at(spent.created_height);
+                    self.forget(&spent);
                 }
             }
             self.walked_through = Some(block_id(block));
@@ -153,33 +186,60 @@ impl SpentOutputResolver {
         }
     }
 
-    fn forget_one_at(&mut self, created_height: BlockHeight) {
-        if let Some(count) = self.outputs_per_height.get_mut(&created_height) {
-            *count = count.saturating_sub(1);
-            if *count == 0 {
-                self.outputs_per_height.remove(&created_height);
+    fn keep(&mut self, outpoint: TransparentOutPoint, output: SpentOutput) {
+        let script_bytes = script_len(&output.lock);
+        let kept = self
+            .kept_per_height
+            .entry(output.created_height)
+            .or_default();
+        kept.outputs += 1;
+        kept.script_bytes += script_bytes;
+        self.script_bytes += script_bytes;
+        if let Some(replaced) = self.outputs.insert(outpoint, output) {
+            self.forget(&replaced);
+        }
+    }
+
+    fn forget(&mut self, output: &SpentOutput) {
+        let script_bytes = script_len(&output.lock);
+        self.script_bytes = self.script_bytes.saturating_sub(script_bytes);
+        if let Some(kept) = self.kept_per_height.get_mut(&output.created_height) {
+            kept.outputs = kept.outputs.saturating_sub(1);
+            kept.script_bytes = kept.script_bytes.saturating_sub(script_bytes);
+            if kept.outputs == 0 {
+                self.kept_per_height.remove(&output.created_height);
             }
         }
     }
 
     fn evict_over_bound(&mut self) {
-        if self.outputs.len() <= self.max_outputs {
+        if self.outputs.len() <= self.max_outputs && self.script_bytes <= self.max_script_bytes {
             return;
         }
-        let target = self.max_outputs / 4 * 3;
+        let target_outputs = self.max_outputs / 4 * 3;
+        let target_script_bytes = self.max_script_bytes / 4 * 3;
         let mut remaining = self.outputs.len();
         let mut cutoff = None;
-        while remaining > target {
-            let Some((height, count)) = self.outputs_per_height.pop_first() else {
+        while remaining > target_outputs || self.script_bytes > target_script_bytes {
+            let Some((height, kept)) = self.kept_per_height.pop_first() else {
                 break;
             };
-            remaining = remaining.saturating_sub(count);
+            remaining = remaining.saturating_sub(kept.outputs);
+            self.script_bytes = self.script_bytes.saturating_sub(kept.script_bytes);
             cutoff = Some(height);
         }
         if let Some(cutoff) = cutoff {
             self.outputs
                 .retain(|_, output| output.created_height > cutoff);
         }
+    }
+}
+
+/// Heap bytes a kept lock holds.
+fn script_len(lock: &TransparentLock) -> usize {
+    match lock {
+        TransparentLock::Script { script_pub_key } => script_pub_key.len(),
+        TransparentLock::PostQuantum { .. } => 0,
     }
 }
 
@@ -232,7 +292,8 @@ impl SpentOutputRun {
     }
 }
 
-/// Resolves the spent outputs of `range` on `store`'s admitted chain.
+/// Resolves the spent outputs of `range` on `store`'s admitted chain, ending
+/// early after the block that reaches the resolver's run size.
 pub(super) fn resolve_spent_output_run(
     store: &impl CanonicalServingRead,
     resolver: &mut SpentOutputResolver,
@@ -250,9 +311,21 @@ pub(super) fn resolve_spent_output_run(
         });
     }
     let ready = store.serving_ready_evidence();
-    let blocks = CanonicalReplayRangeScan::new(store.serving_context(), &ready, range)?
-        .map(|replay| replay.map(zinder_core::ValidatedCanonicalBlockReplay::into_facts))
-        .collect::<Result<Vec<_>, _>>()?;
+    let mut blocks = Vec::new();
+    let mut run_bytes = 0_u64;
+    for replay in CanonicalReplayRangeScan::new(store.serving_context(), &ready, range)? {
+        let block = replay?.into_facts();
+        run_bytes = block
+            .transactions
+            .iter()
+            .fold(run_bytes, |total, transaction| {
+                total.saturating_add(u64::from(transaction.public_facts.size_bytes))
+            });
+        blocks.push(block);
+        if run_bytes >= resolver.max_run_bytes {
+            break;
+        }
+    }
     let Some(first) = blocks.first() else {
         return Ok(SpentOutputRun {
             rows: Vec::new(),
@@ -400,10 +473,13 @@ fn created_output(
         .and_then(|index| block.transactions.get(index))
         .filter(|transaction| transaction.public_facts.transaction_id == outpoint.transaction_id)
         .ok_or_else(|| unresolved(outpoint, "the creating block lacks the located transaction"))?;
-    let output = transaction
-        .transparent_outputs
-        .iter()
-        .find(|output| output.output_index == outpoint.output_index)
+    let outputs = &transaction.transparent_outputs;
+    let matches = |output: &&TransparentOutputFact| output.output_index == outpoint.output_index;
+    let output = usize::try_from(outpoint.output_index)
+        .ok()
+        .and_then(|index| outputs.get(index))
+        .filter(matches)
+        .or_else(|| outputs.iter().find(matches))
         .ok_or_else(|| unresolved(outpoint, "the creating transaction has no such output"))?;
     Ok(SpentOutput {
         value_zat: output.value_zat,
@@ -987,29 +1063,55 @@ mod tests {
         assert!(decode_row(BlockHeight::new(5), &row).is_ok());
     }
 
-    #[test]
-    fn eviction_drops_the_oldest_heights_down_to_three_quarters() {
-        let mut resolver = SpentOutputResolver::new(8);
+    fn keep_outputs(resolver: &mut SpentOutputResolver, script_len: usize) {
         for height in 1..=10_u32 {
             let outpoint = TransparentOutPoint::new(
                 TransactionId::from_bytes([u8::try_from(height).unwrap_or(0); 32]),
                 0,
             );
-            resolver.outputs.insert(
+            resolver.keep(
                 outpoint,
-                output(1, TransparentLock::script(vec![1]), height),
+                output(1, TransparentLock::script(vec![1; script_len]), height),
             );
-            resolver
-                .outputs_per_height
-                .insert(BlockHeight::new(height), 1);
         }
+    }
+
+    #[test]
+    fn eviction_drops_the_oldest_heights_down_to_three_quarters() {
+        let mut resolver = SpentOutputResolver::new(8);
+        keep_outputs(&mut resolver, 1);
         resolver.evict_over_bound();
         assert_eq!(resolver.cached_outputs(), 6);
+        assert_eq!(resolver.script_bytes, 6);
         assert!(
             resolver
                 .outputs
                 .values()
                 .all(|output| output.created_height.value() > 4)
         );
+    }
+
+    #[test]
+    fn eviction_also_bounds_the_script_bytes_kept() {
+        // Eight outputs allow 256 script bytes, so ten 100-byte scripts
+        // exceed the bound and eviction keeps at most 192 bytes.
+        let mut resolver = SpentOutputResolver::new(8);
+        keep_outputs(&mut resolver, 100);
+        assert_eq!(resolver.script_bytes, 1_000);
+        resolver.evict_over_bound();
+        assert_eq!(resolver.cached_outputs(), 1);
+        assert_eq!(resolver.script_bytes, 100);
+        assert!(
+            resolver
+                .outputs
+                .values()
+                .all(|output| output.created_height.value() == 10)
+        );
+        let kept = resolver.outputs.values().cloned().collect::<Vec<_>>();
+        for output in &kept {
+            resolver.forget(output);
+        }
+        assert_eq!(resolver.script_bytes, 0);
+        assert!(resolver.kept_per_height.is_empty());
     }
 }
