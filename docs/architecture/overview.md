@@ -71,7 +71,7 @@ Each role also has an exit policy. Under a unified supervisor (`zinder serve` or
 
 The supervisor's `/readyz` waits only for roles whose exit drains every role ([Supervisor endpoint](../reference/readiness.md#supervisor-endpoint-zinder-serve--zinder-index)). A role that fails alone never holds it, so a fault in that role never takes the wallet listeners out of rotation. In the `explorer` preset, `/readyz` can therefore report ready before the Explorer and Cipherscan listen. Watch `zinder_supervisor_role_ready` for each role whose port you route to.
 
-One table in `services/zinder/src/roles.rs` defines every role: its name, service name, tier, entry point, startup gate, and exit policy. A new bundled role adds one row there, plus the wiring of its configuration sections in `services/zinder/src/config/`.
+One table in `services/zinder/src/roles.rs` defines every role: its name, service name, tier, entry point, startup gate, exit policy, and configuration. The configuration columns name the role sections the role reads, the gRPC endpoints it serves to and calls on the roles beside it, how the supervisor validates its configuration, and the function in `services/zinder/src/config/role_wiring.rs` that cuts its configuration from the shared one. A new bundled role adds one row and that function, a `RoleSection` for its own configuration section, if it has one, and its place in the presets that launch it.
 
 ### Logical architecture & presets
 
