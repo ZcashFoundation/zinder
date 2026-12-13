@@ -1209,7 +1209,7 @@ mod tests {
     /// handle that could commit a fork block. Above the store's tip, the
     /// fork's table is indistinguishable from a node release that announces
     /// NU8, so it is admitted as a future-only revision; such a fork needs its
-    /// own data directory.
+    /// own store.
     #[test]
     fn writer_refuses_a_testnet_fork_that_activates_nu8_at_or_below_the_store_tip()
     -> Result<(), Box<dyn Error>> {
@@ -1266,6 +1266,12 @@ mod tests {
         )?
         .ok_or("published canonical store should reopen")?;
         assert_eq!(admitted.network_upgrade_activations(), Some(&fork));
+        assert_eq!(
+            admitted
+                .network_upgrade_schedule()
+                .map(zinder_store::CanonicalActivationSchedule::revision),
+            Some(2)
+        );
         Ok(())
     }
 

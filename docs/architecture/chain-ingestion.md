@@ -773,7 +773,8 @@ included.
 A chain that keeps a network's genesis block but activates upgrades
 differently, such as a test fork copied from public Testnet that activates
 NU8, is indistinguishable from that network by genesis. Give such a fork its
-own data directory, never a store built from the public network. Ingest
+own store, never one built from the public network: its own data directory on
+RocksDB, or its own `storage.postgres.schema` on PostgreSQL. Ingest
 guards an existing store only through its admitted activation schedule:
 
 - When the node's table differs from the admitted schedule at or below the

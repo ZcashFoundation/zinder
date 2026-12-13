@@ -803,9 +803,9 @@ pub enum CanonicalStoreError {
     /// The stored blocks were parsed under the admitted activations. A node on
     /// a chain that shares this network's genesis but activates upgrades
     /// differently, such as a test fork copied from public Testnet, is refused
-    /// here and needs its own data directory.
+    /// here and needs its own store.
     #[error(
-        "canonical store admission refused for {path:?}: node activation table differs from admitted schedule revision {admitted_revision} at or below canonical tip {tip}; a chain that activates upgrades differently needs its own data directory",
+        "canonical store admission refused for {path:?}: node activation table differs from admitted schedule revision {admitted_revision} at or below canonical tip {tip}; a chain that activates upgrades differently needs its own store",
         tip = .canonical_tip_height.value()
     )]
     NetworkUpgradeScheduleConflict {

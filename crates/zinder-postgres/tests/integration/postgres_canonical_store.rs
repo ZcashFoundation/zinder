@@ -2064,13 +2064,16 @@ async fn ready_admission_refuses_a_fork_that_activates_an_upgrade_by_the_tip() -
     let fence = writer.event_fence();
     writer.release_lease().await?;
 
-    let mut fork_entries = public.activations().to_vec();
-    fork_entries.push(zinder_core::NetworkUpgradeActivation {
-        branch_id: ConsensusBranchId::new(0x42e1_3092),
-        activation_height: tip.height,
-        name: "NU8".to_owned(),
-    });
-    let fork = NetworkUpgradeActivations::new(network, fork_entries)?;
+    let fork_activating_at = |height: BlockHeight| {
+        let mut entries = public.activations().to_vec();
+        entries.push(zinder_core::NetworkUpgradeActivation {
+            branch_id: ConsensusBranchId::new(0x42e1_3092),
+            activation_height: height,
+            name: "NU8".to_owned(),
+        });
+        NetworkUpgradeActivations::new(network, entries)
+    };
+    let fork = fork_activating_at(tip.height)?;
     let refused = PostgresCanonicalWriter::open_ready(
         env.writer_config("fork", 2, Duration::from_secs(60)),
         network,
@@ -2101,13 +2104,39 @@ async fn ready_admission_refuses_a_fork_that_activates_an_upgrade_by_the_tip() -
     .await?;
     assert_eq!(reopened.event_fence(), fence);
     reopened.release_lease().await?;
-    let (_, snapshot, _) = PostgresCanonicalReader::open(env.reader_config(network, false)).await?;
-    let schedule = snapshot
-        .network_upgrade_schedule()
-        .ok_or_else(|| eyre!("the store must keep its admitted schedule"))?;
+    let schedule = admitted_schedule(&env, network).await?;
     assert_eq!(schedule.revision(), 1);
     assert_eq!(schedule.activations(), &public);
+
+    // Above the tip, the fork's table cannot be told from a node release
+    // that announces NU8, so it is admitted as the next revision.
+    let above_tip = fork_activating_at(BlockHeight::new(tip.height.value() + 1))?;
+    PostgresCanonicalWriter::open_ready(
+        env.writer_config("above-tip", 2, Duration::from_secs(60)),
+        network,
+        RawBlobRetention::None,
+        reorg,
+        &above_tip,
+    )
+    .await?
+    .release_lease()
+    .await?;
+    let schedule = admitted_schedule(&env, network).await?;
+    assert_eq!(schedule.revision(), 2);
+    assert_eq!(schedule.activations(), &above_tip);
     env.cleanup().await
+}
+
+/// Reads the schedule revision the writer admitted, as a reader serves it.
+async fn admitted_schedule(
+    env: &PostgresTestEnv,
+    network: Network,
+) -> Result<zinder_store::CanonicalActivationSchedule> {
+    let (_, snapshot, _) = PostgresCanonicalReader::open(env.reader_config(network, false)).await?;
+    snapshot
+        .network_upgrade_schedule()
+        .cloned()
+        .ok_or_else(|| eyre!("the store must keep its admitted schedule"))
 }
 
 #[tokio::test]

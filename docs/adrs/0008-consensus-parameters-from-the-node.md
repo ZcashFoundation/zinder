@@ -36,7 +36,7 @@ The table also changes over time. A node release can announce a future upgrade, 
 
 - A node release that announces a future upgrade needs an ingest restart, not a rebuild.
 - A table that changes an activation the store has crossed fails closed without modifying the store.
-- A fork that keeps a network's genesis block is identified as that network. Above the store's tip its table cannot be told from a node release that announces an upgrade, so a fork needs its own data directory ([Supported networks](../architecture/chain-ingestion.md#supported-networks)).
+- A fork that keeps a network's genesis block is identified as that network. Above the store's tip its table cannot be told from a node release that announces an upgrade, so a fork needs its own store ([Supported networks](../architecture/chain-ingestion.md#supported-networks)).
 - Regtest operators can move activations above the stored tip in their node configuration and restart ingest.
 - Ingest caches the admitted table for its lifetime. A node reconfigured mid-run takes effect at the next ingest restart, and until then the node's current table only holds the writer below an upgrade it cannot decode.
 - A node that activates an upgrade this release cannot decode holds ingest below the upgrade instead of stopping it. Serving the upgrade needs a restart on a release that decodes it, which admits the table under decision 4.
@@ -54,7 +54,7 @@ The table also changes over time. A node release can announce a future upgrade, 
 
 ## Revision history
 
-- 2026-12-13. Consequences state that a fork sharing a network's genesis block needs its own data directory.
+- 2026-12-13. Consequences state that a fork sharing a network's genesis block needs its own store.
 - 2026-12-11. Decision 1 separates the parameters the node supplies from those the pinned `zebra-chain` cohort supplies, and forbids durations written as fixed block counts. Decision 6 adds the Cipherscan adapter as a wallet-query reader of the table.
 - 2026-12-08. Decision 8 holds the writer below a version 7 transaction in a ZIP 248 draft this release does not decode, named by its version group ID, bundle, or post-quantum output format and scheme, where the table activates a branch that admits version 7.
 - 2026-12-06. Decision 8 lets a running writer read the node's current table, on a cadence and on a decoder refusal, to hold below an upgrade it cannot decode before it fetches a block of it, and ends a hold only on a commit past it or a table that no longer reaches it.
