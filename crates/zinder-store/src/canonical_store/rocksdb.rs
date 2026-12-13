@@ -580,14 +580,11 @@ impl RocksDbCanonicalStore {
             )
         })?;
         if !observed_activations.preserves_through(previous.activations(), visible_tip.height) {
-            return Err(CanonicalStoreError::admission(
-                self.bounded_open.db.path(),
-                format!(
-                    "node activation table differs from admitted schedule revision {} at or below canonical tip {}; refusing admission",
-                    previous.revision(),
-                    visible_tip.height.value(),
-                ),
-            ));
+            return Err(CanonicalStoreError::NetworkUpgradeScheduleConflict {
+                path: self.bounded_open.db.path().to_path_buf(),
+                admitted_revision: previous.revision(),
+                canonical_tip_height: visible_tip.height,
+            });
         }
         if observed_activations == previous.activations() {
             return Ok(None);

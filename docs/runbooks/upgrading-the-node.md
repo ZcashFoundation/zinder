@@ -81,7 +81,7 @@ Ingest exits without modifying the store. Match the error in ingest's logs:
 
 | Error contains | Meaning | Action |
 | --- | --- | --- |
-| `differs from admitted schedule revision` | Node added, changed, removed, or reordered an activation at or below the store's tip | Restore the earlier activations for passed heights, then restart ingest. If an upgrade really activated at or below the tip, rebuild stores into empty paths ([Initial sync](initial-sync.md)) |
+| `differs from admitted schedule revision` | Node added, changed, removed, or reordered an activation at or below the store's tip, or follows a fork that activates upgrades differently | Restore the earlier activations for passed heights, then restart ingest. If an upgrade really activated at or below the tip, rebuild stores into empty paths ([Initial sync](initial-sync.md)). Point a fork at its own store ([Supported networks](../architecture/chain-ingestion.md#supported-networks)) |
 
 A reader that reports `canonical reader carries no writer-admitted network-upgrade schedule` opened a store ingest has not yet opened; start `zinder-ingest` first, then restart the reader.
 

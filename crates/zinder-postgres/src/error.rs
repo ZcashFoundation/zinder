@@ -161,6 +161,22 @@ pub enum PostgresStoreError {
         reason: String,
     },
 
+    /// The node's activation table differs from the admitted schedule at or
+    /// below the visible tip, so the writer refuses the store unchanged.
+    ///
+    /// A chain that shares this network's genesis but activates upgrades
+    /// differently needs its own store.
+    #[error(
+        "postgres canonical admission refused: node activation table differs from admitted schedule revision {admitted_revision} at or below canonical tip {tip}; a chain that activates upgrades differently needs its own store",
+        tip = .canonical_tip_height.value()
+    )]
+    NetworkUpgradeScheduleConflict {
+        /// Schedule revision the store admitted.
+        admitted_revision: u64,
+        /// Visible tip height through which the tables must agree.
+        canonical_tip_height: BlockHeight,
+    },
+
     /// Writer fence lease was preempted or expired while executing a write transition.
     #[error("canonical writer fence term {expected_term} lost: {reason}")]
     WriterFenceLost {
@@ -322,6 +338,7 @@ impl PostgresStoreError {
             Self::Config { .. }
                 | Self::Tls { .. }
                 | Self::AdmissionRefused { .. }
+                | Self::NetworkUpgradeScheduleConflict { .. }
                 | Self::ArtifactCorrupt { .. }
         )
     }
@@ -334,6 +351,7 @@ impl PostgresStoreError {
             Self::Config { .. }
                 | Self::Tls { .. }
                 | Self::AdmissionRefused { .. }
+                | Self::NetworkUpgradeScheduleConflict { .. }
                 | Self::WriterFenceLost { .. }
                 | Self::ArtifactCorrupt { .. }
         )
