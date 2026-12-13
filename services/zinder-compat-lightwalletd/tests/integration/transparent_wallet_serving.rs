@@ -1269,7 +1269,8 @@ async fn wallet_utxo_pages_continue_past_the_response_row_limit() -> eyre::Resul
 async fn wallet_stream_with_zero_limit_returns_every_output_above_unary_limits() -> eyre::Result<()>
 {
     // A unary reply holds at most `DEFAULT_MAX_LIGHTWALLETD_ADDRESS_UTXOS`
-    // entries and 16 MiB of encoded entries. Each entry here encodes to about
+    // entries and 16 MiB of encoded entries (the crate-private
+    // `ADDRESS_UTXO_RESPONSE_MAX_BYTES`). Each entry here encodes to about
     // 105 bytes, so 165,000 outputs cross both limits with about 3% to spare.
     const UNARY_REPLY_MAX_BYTES: usize = 16 * 1024 * 1024;
     const HEIGHTS: u32 = 165;
