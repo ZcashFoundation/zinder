@@ -152,17 +152,20 @@ kills a mutant in the crate that owns the mutated file.
 Append `--list` to the mutation command to inspect the selected functions and
 mutations. The selection lists 846 mutants. CI splits them across eight
 shards of about 106 mutants, tests three mutants at a time with `--jobs 3`,
-and gives each shard a 150-minute job timeout. If a shard approaches the
+and gives each shard a 180-minute job timeout. If a shard approaches the
 timeout, increase the workflow matrix and the `--shard` denominator together.
 Use `--shard 0/8` to run one shard locally.
 
 Before it tests any mutant, cargo-mutants runs an unmutated baseline: the
-tests of every package the shard mutates. The baseline has no test time limit
-of its own, so only the job timeout bounds it. Each mutant then runs the tests
-of its own package, limited to twice the baseline test time and to at least
-180 seconds (`--timeout-multiplier 2 --minimum-test-timeout 180`). Do not pass
-`--timeout`: cargo-mutants applies it to the baseline as well, and a shard
-whose baseline exceeds it tests no mutants.
+tests of every package the shard mutates. In CI the baseline has no test time
+limit of its own, so only the job timeout bounds it. Each mutant then runs the
+tests of its own package, limited to three times the baseline test time and
+to at least 180 seconds. Three mutants share a runner, which slows each test
+run to between two and three times the baseline. CI passes these limits as
+`--timeout-multiplier 3 --minimum-test-timeout 180`; the command below
+leaves them out and uses the cargo-mutants defaults. Do not pass `--timeout`:
+cargo-mutants applies it to the baseline as well, and a shard whose baseline
+exceeds it tests no mutants.
 
 ```bash
 cargo llvm-cov --workspace --all-features --no-report
