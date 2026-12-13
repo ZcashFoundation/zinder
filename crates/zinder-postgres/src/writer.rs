@@ -3249,7 +3249,13 @@ fn admit_ready_metadata_policy(
         .reorg_window_blocks()
         .cmp(&stored_reorg_u32)
     {
-        std::cmp::Ordering::Greater => Ok(true),
+        std::cmp::Ordering::Greater => {
+            u32_to_i32(
+                params.expected_reorg.reorg_window_blocks(),
+                "reorg_window_blocks",
+            )?;
+            Ok(true)
+        }
         std::cmp::Ordering::Less => Err(PostgresStoreError::admission(format!(
             "configured reorg window {} < stored {stored_reorg_u32}",
             params.expected_reorg.reorg_window_blocks()

@@ -2110,23 +2110,46 @@ async fn ready_admission_refuses_a_fork_that_activates_an_upgrade_by_the_tip() -
     assert_eq!(schedule.revision(), 1);
     assert_eq!(schedule.activations(), &public);
 
-    // Above the tip, the fork's table cannot be told from a node release
-    // that announces NU8, so it is admitted as the next revision.
     let above_tip = fork_activating_at(BlockHeight::new(tip.height.value() + 1))?;
-    PostgresCanonicalWriter::open_ready(
+    admit_an_above_tip_fork_with_a_raised_window(&env, &above_tip, reorg).await?;
+    env.cleanup().await
+}
+
+/// Above the tip, a fork's table cannot be told from a node release that
+/// announces an upgrade, so it is admitted as the next revision, and the
+/// larger window that open requests is persisted with it.
+async fn admit_an_above_tip_fork_with_a_raised_window(
+    env: &PostgresTestEnv,
+    above_tip: &NetworkUpgradeActivations,
+    reorg: CanonicalReorgPolicy,
+) -> Result<()> {
+    let network = above_tip.network();
+    let raised = CanonicalReorgPolicy::new(1_000)?;
+    let admitted = PostgresCanonicalWriter::open_ready(
         env.writer_config("above-tip", 2, Duration::from_secs(60)),
         network,
         RawBlobRetention::None,
-        reorg,
-        &above_tip,
+        raised,
+        above_tip,
     )
-    .await?
-    .release_lease()
     .await?;
-    let schedule = admitted_schedule(&env, network).await?;
+    assert_eq!(admitted.reorg_policy(), raised);
+    admitted.release_lease().await?;
+    assert!(matches!(
+        PostgresCanonicalWriter::open_ready(
+            env.writer_config("lowered", 2, Duration::from_secs(60)),
+            network,
+            RawBlobRetention::None,
+            reorg,
+            above_tip,
+        )
+        .await,
+        Err(PostgresStoreError::AdmissionRefused { .. })
+    ));
+    let schedule = admitted_schedule(env, network).await?;
     assert_eq!(schedule.revision(), 2);
-    assert_eq!(schedule.activations(), &above_tip);
-    env.cleanup().await
+    assert_eq!(schedule.activations(), above_tip);
+    Ok(())
 }
 
 /// Reads the schedule revision the writer admitted, as a reader serves it.
