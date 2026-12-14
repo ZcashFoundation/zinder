@@ -1291,5 +1291,41 @@ async fn grpc_pool_subset_ranges_and_nullifiers_match_stock_wire_bytes_with_zero
                 == BlockHeightRange::inclusive(BlockHeight::new(1), BlockHeight::new(8))),
         "expected transparent + orchard range to stream via direct encoded wire splicing"
     );
+    assert_pool_type_5_range_behavior(&mut wallet).await?;
+    Ok(())
+}
+
+#[allow(
+    deprecated,
+    reason = "Compatibility covers GetBlockRangeNullifiers with PoolType 5."
+)]
+async fn assert_pool_type_5_range_behavior(wallet: &mut Endpoint) -> eyre::Result<()> {
+    let mut pq_range = block_range_request(1, 8);
+    pq_range.pool_types = vec![5];
+    let range_status = wallet
+        .client
+        .get_block_range(pq_range.clone())
+        .await
+        .err()
+        .ok_or_else(|| eyre::eyre!("expected PoolType 5 GetBlockRange to return UNIMPLEMENTED"))?;
+    assert_eq!(range_status.code(), tonic::Code::Unimplemented);
+
+    let default_nf = drain_slowly(
+        wallet
+            .client
+            .get_block_range_nullifiers(block_range_request(1, 8))
+            .await?
+            .into_inner(),
+    )
+    .await;
+    let pq_nf = drain_slowly(
+        wallet
+            .client
+            .get_block_range_nullifiers(pq_range)
+            .await?
+            .into_inner(),
+    )
+    .await;
+    assert_eq!(pq_nf.blocks, default_nf.blocks);
     Ok(())
 }

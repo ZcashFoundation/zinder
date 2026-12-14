@@ -99,6 +99,7 @@ impl CompactBlockShape {
     }
 
     fn select(pool_types: &[i32], payload: Payload) -> Result<Self, Status> {
+        const POOL_TYPE_POST_QUANTUM: i32 = 5;
         let mut selected = Self {
             sapling: false,
             orchard: false,
@@ -108,6 +109,19 @@ impl CompactBlockShape {
         };
         let mut use_default = true;
         for &pool_type in pool_types {
+            if pool_type == POOL_TYPE_POST_QUANTUM {
+                match payload {
+                    Payload::Nullifiers => continue,
+                    Payload::SelectedPools
+                    | Payload::Mempool
+                    | Payload::FullBlock
+                    | Payload::BlockNullifiers => {
+                        return Err(Status::unimplemented(
+                            "post-quantum compact block projection is not supported",
+                        ));
+                    }
+                }
+            }
             match lightwalletd::PoolType::try_from(pool_type) {
                 Ok(lightwalletd::PoolType::Sapling) => selected.sapling = true,
                 Ok(lightwalletd::PoolType::Orchard) => selected.orchard = true,
@@ -850,6 +864,62 @@ mod tests {
         assert_eq!(mapped.vin[0].prevout_index, 7);
         assert_eq!(mapped.vout[0].value, 99);
         assert_eq!(mapped.vout[0].script_pub_key, vec![0x51, 0x21]);
+        Ok(())
+    }
+
+    #[test]
+    fn pool_type_5_behavior_across_payloads() -> Result<(), Status> {
+        const POOL_TYPE_POST_QUANTUM: i32 = 5;
+        assert_eq!(
+            CompactBlockShape::for_range(&[POOL_TYPE_POST_QUANTUM])
+                .err()
+                .map(|status| status.code()),
+            Some(tonic::Code::Unimplemented)
+        );
+        assert_eq!(
+            CompactBlockShape::for_range(&[
+                lightwalletd::PoolType::Orchard as i32,
+                POOL_TYPE_POST_QUANTUM,
+            ])
+            .err()
+            .map(|status| status.code()),
+            Some(tonic::Code::Unimplemented)
+        );
+        assert_eq!(
+            CompactBlockShape::for_mempool(&[POOL_TYPE_POST_QUANTUM])
+                .err()
+                .map(|status| status.code()),
+            Some(tonic::Code::Unimplemented)
+        );
+        assert_eq!(
+            CompactBlockShape::for_nullifier_range(&[POOL_TYPE_POST_QUANTUM])?,
+            CompactBlockShape::DEFAULT_NULLIFIER_RANGE
+        );
+        assert_eq!(
+            CompactBlockShape::for_nullifier_range(&[
+                POOL_TYPE_POST_QUANTUM,
+                lightwalletd::PoolType::Orchard as i32,
+            ])?,
+            CompactBlockShape::for_nullifier_range(&[lightwalletd::PoolType::Orchard as i32])?
+        );
+        for unknown in [99, -1] {
+            let empty_range = CompactBlockShape::for_range(&[unknown])?;
+            assert_eq!(
+                empty_range.encoded_range_selection(),
+                Some((
+                    ShieldedProjectionSelection::new(false, false, false, false),
+                    false
+                ))
+            );
+            let empty_nullifiers = CompactBlockShape::for_nullifier_range(&[unknown])?;
+            assert_eq!(
+                empty_nullifiers.encoded_range_selection(),
+                Some((
+                    ShieldedProjectionSelection::new(false, false, false, true),
+                    false
+                ))
+            );
+        }
         Ok(())
     }
 }

@@ -118,6 +118,17 @@ async fn lightwalletd_get_mempool_tx_rejects_invalid_pool_type_before_surface_lo
         .ok_or_else(|| eyre!("expected invalid pool type"))?;
     assert_eq!(status.code(), Code::InvalidArgument);
     assert_eq!(status.message(), "invalid pool type requested");
+
+    let pq_outcome = adapter
+        .get_mempool_tx(Request::new(lightwalletd::GetMempoolTxRequest {
+            exclude_txid_suffixes: Vec::new(),
+            pool_types: vec![5],
+        }))
+        .await;
+    let pq_status = pq_outcome
+        .err()
+        .ok_or_else(|| eyre!("expected unimplemented PoolType 5"))?;
+    assert_eq!(pq_status.code(), Code::Unimplemented);
     Ok(())
 }
 
