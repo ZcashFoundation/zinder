@@ -14,6 +14,7 @@ use zinder_store::{
 };
 
 use super::{
+    fee_commit_proxy::CommitProxy,
     replay_facts_batch::execute,
     stalled_tree_state_verification::{STATEMENT_TIMEOUT, stalled_writer},
     *,
@@ -65,7 +66,7 @@ async fn recorded_blocks(
 /// Publishes blocks 1 through 4, settled through block 2, and returns the
 /// writer and the block hashes.
 async fn four_block_store(
-    env: &PostgresTestEnv,
+    config: PostgresWriterConfig,
     activations: &NetworkUpgradeActivations,
 ) -> Result<(PostgresCanonicalWriter, Vec<BlockHash>)> {
     let initial = build_synthetic_chain(activations.network(), 4, 1, true)?;
@@ -81,12 +82,8 @@ async fn four_block_store(
         RawBlobRetention::All,
         CanonicalReorgPolicy::new(10)?,
     )?;
-    let mut builder = PostgresCanonicalBuilder::begin_construction(
-        env.writer_config("writer-spent-outputs", 1, Duration::from_secs(30)),
-        plan,
-        CURSOR_AUTH_KEY,
-    )
-    .await?;
+    let mut builder =
+        PostgresCanonicalBuilder::begin_construction(config, plan, CURSOR_AUTH_KEY).await?;
     builder.bulk_load_blocks(initial, Vec::new()).await?;
     let (writer, _fence) = builder
         .finish_baseline(
@@ -96,6 +93,10 @@ async fn four_block_store(
         )
         .await?;
     Ok((writer, hashes))
+}
+
+fn writer_config(env: &PostgresTestEnv) -> PostgresWriterConfig {
+    env.writer_config("writer-spent-outputs", 1, Duration::from_secs(30))
 }
 
 /// Records blocks 1 through 4 from `snapshot`, which retains them from block
@@ -189,7 +190,7 @@ async fn the_record_extends_only_the_stored_chain_and_a_replacement_deletes_it()
     let env = PostgresTestEnv::setup("spent_output_record").await?;
     let activations = sample_regtest_upgrade_activations();
     let network = activations.network();
-    let (mut writer, hashes) = four_block_store(&env, &activations).await?;
+    let (mut writer, hashes) = four_block_store(writer_config(&env), &activations).await?;
     let recorder = writer.spent_output_writer();
     let (reader, before, _) =
         PostgresCanonicalReader::open(env.reader_config(network, true)).await?;
@@ -350,7 +351,7 @@ impl HeldRecordHeight {
 async fn a_slow_commit_holds_no_fence_and_checks_the_run_again() -> Result<()> {
     let env = PostgresTestEnv::setup("spent_output_slow_commit").await?;
     let activations = sample_regtest_upgrade_activations();
-    let (mut writer, hashes) = four_block_store(&env, &activations).await?;
+    let (mut writer, hashes) = four_block_store(writer_config(&env), &activations).await?;
     let recorder = writer.spent_output_writer();
     let (reader, before, _) =
         PostgresCanonicalReader::open(env.reader_config(activations.network(), true)).await?;
@@ -393,6 +394,43 @@ async fn a_slow_commit_holds_no_fence_and_checks_the_run_again() -> Result<()> {
     assert_eq!(after.spent_outputs_recorded_through().await?, None);
     drop(after);
     drop(before);
+    drop(reader);
+    drop(writer);
+    env.cleanup().await
+}
+
+/// A commit whose connection stops answering once it holds the writer fence
+/// releases the fence on the server, so the writer renews its lease while
+/// the commit still waits, and the run records nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn a_commit_stalled_on_the_fence_lets_the_writer_renew() -> Result<()> {
+    const LEASE: Duration = Duration::from_secs(6);
+    let env = PostgresTestEnv::setup("spent_output_fence_stall").await?;
+    let upstream = url::Url::parse(env.write_url.expose_secret())?;
+    let proxy = CommitProxy::start(&upstream).await?;
+    let mut config = env.writer_config("writer-spent-outputs", 1, LEASE);
+    config.pool.database_url = proxy.writer_url(upstream)?;
+    config.pool.ssl_mode = PostgresSslMode::Disable;
+    let activations = sample_regtest_upgrade_activations();
+    let (writer, _) = four_block_store(config, &activations).await?;
+    let (reader, snapshot, _) =
+        PostgresCanonicalReader::open(env.reader_config(activations.network(), true)).await?;
+    let run = resolve(&snapshot, (1, 4)).await?;
+    writer.renew_lease().await?;
+
+    let locked = proxy.withhold_response_to(b"FOR SHARE");
+    let recorder = writer.spent_output_writer();
+    let stalled = tokio::spawn(async move { recorder.commit_spent_outputs(run).await });
+    tokio::time::timeout(Duration::from_secs(10), locked).await??;
+    tokio::time::timeout(LEASE / 2, writer.renew_lease()).await??;
+    assert!(
+        !stalled.is_finished(),
+        "the commit still waits for its reply"
+    );
+    stalled.abort();
+    assert_eq!(snapshot.spent_outputs_recorded_through().await?, None);
+    drop(snapshot);
     drop(reader);
     drop(writer);
     env.cleanup().await

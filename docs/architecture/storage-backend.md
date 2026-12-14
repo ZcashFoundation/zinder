@@ -841,10 +841,12 @@ renewals never wait for that work. It then locks the fence row `FOR SHARE`,
 as the live-tail prune does, confirms the lease, and checks the run again
 before `COMMIT`. The lock orders the commit with block commits and
 replacements: a replacement that committed while the rows were inserted
-deleted none of them, so the second check refuses the run. The second check
-may take half of the lease time left or of the lease renewal interval,
-whichever is shorter, so a renewal that waits for the lock still finds the
-lease held. A replacement deletes the rows and chunks of the heights it
+deleted none of them, so the second check refuses the run. From the lock
+through `COMMIT`, PostgreSQL limits each statement, and each pause between
+statements, to an eighth of the lease renewal interval or of the lease time
+left, whichever is shorter. The commit therefore releases the lock within
+half of either, even when its client stops responding, and a renewal that
+waits for the lock still finds the lease held. A replacement deletes the rows and chunks of the heights it
 replaces in its own transaction. Readers
 check each row's block hash against the stored header in the same
 `REPEATABLE READ` view as the pinned branch. A values read selects no chunk,
@@ -860,7 +862,9 @@ prunes older rows in separate transactions of up to 256 rows. The writer skips
 locked rows and retries them on a later append. The five-second cleanup budget
 starts after the writer locks and verifies its fence. The lock wait is
 limited to four seconds. The prune holds the lock without renewing the
-lease. PostgreSQL rechecks the lease during each
+lease, and PostgreSQL ends its session after any pause between statements
+longer than the configured timeout, two seconds, or an eighth of the
+remaining lease, whichever is shortest. PostgreSQL rechecks the lease during each
 delete and limits the statement to the configured timeout, two seconds, or
 the remaining lease and cleanup budget, whichever is shortest. A delete
 timeout halves the batch and allows one smaller retry when at least 100 ms

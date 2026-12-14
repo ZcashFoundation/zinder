@@ -11,9 +11,12 @@ use zinder_postgres::PostgresFeeCommitFence;
 
 use super::*;
 
+type RequestIntercept = Mutex<Option<(&'static [u8], oneshot::Sender<()>)>>;
+
 pub(super) struct CommitProxy {
     address: std::net::SocketAddr,
     intercept: Arc<Mutex<Option<oneshot::Sender<()>>>>,
+    request_intercept: Arc<RequestIntercept>,
     relay: JoinHandle<io::Result<()>>,
 }
 
@@ -27,6 +30,8 @@ impl CommitProxy {
         let address = listener.local_addr()?;
         let intercept = Arc::new(Mutex::new(None));
         let intercepted_commit = Arc::clone(&intercept);
+        let request_intercept = Arc::new(Mutex::new(None));
+        let intercepted_request = Arc::clone(&request_intercept);
         let relay = tokio::spawn(async move {
             let mut connections = JoinSet::new();
             loop {
@@ -35,13 +40,15 @@ impl CommitProxy {
                         let (client, _) = accepted?;
                         let endpoint = upstream.clone();
                         let intercept = Arc::clone(&intercepted_commit);
+                        let request_intercept = Arc::clone(&intercepted_request);
                         connections.spawn(async move {
                             let upstream = TcpStream::connect(endpoint).await?;
-                            let (mut client_read, client_write) = client.into_split();
-                            let (upstream_read, mut upstream_write) = upstream.into_split();
+                            let (client_read, client_write) = client.into_split();
+                            let (upstream_read, upstream_write) = upstream.into_split();
+                            let armed = Mutex::new(None);
                             tokio::select! {
-                                copied = tokio::io::copy(&mut client_read, &mut upstream_write) => copied.map(|_| ()),
-                                relayed = relay_responses(upstream_read, client_write, &intercept) => relayed,
+                                copied = relay_requests(client_read, upstream_write, &request_intercept, &armed) => copied,
+                                relayed = relay_responses(upstream_read, client_write, &intercept, &armed) => relayed,
                             }
                         });
                     }
@@ -52,8 +59,18 @@ impl CommitProxy {
         Ok(Self {
             address,
             intercept,
+            request_intercept,
             relay,
         })
+    }
+
+    /// Withholds the completion of the next request whose bytes contain
+    /// `marker`, and every later response on its connection, while keeping
+    /// the connection open.
+    pub(super) fn withhold_response_to(&self, marker: &'static [u8]) -> oneshot::Receiver<()> {
+        let (seen_request, received) = oneshot::channel();
+        *self.request_intercept.lock() = Some((marker, seen_request));
+        received
     }
 
     pub(super) fn withhold_next_commit_response(&self) -> oneshot::Receiver<()> {
@@ -79,10 +96,38 @@ impl Drop for CommitProxy {
     }
 }
 
+/// Forwards requests, and arms `armed` with the intercepted request's signal
+/// before forwarding the request that contains its marker.
+async fn relay_requests(
+    mut client: tcp::OwnedReadHalf,
+    mut upstream: tcp::OwnedWriteHalf,
+    intercept: &RequestIntercept,
+    armed: &Mutex<Option<oneshot::Sender<()>>>,
+) -> io::Result<()> {
+    let mut buffer = vec![0; 64 * 1024];
+    loop {
+        let read = client.read(&mut buffer).await?;
+        if read == 0 {
+            return Ok(());
+        }
+        let request = &buffer[..read];
+        let matched = intercept.lock().take_if(|(marker, _)| {
+            request
+                .windows(marker.len())
+                .any(|window| window == *marker)
+        });
+        if let Some((_, seen_request)) = matched {
+            *armed.lock() = Some(seen_request);
+        }
+        upstream.write_all(request).await?;
+    }
+}
+
 async fn relay_responses(
     mut upstream: tcp::OwnedReadHalf,
     mut client: tcp::OwnedWriteHalf,
     intercept: &Mutex<Option<oneshot::Sender<()>>>,
+    armed: &Mutex<Option<oneshot::Sender<()>>>,
 ) -> io::Result<()> {
     loop {
         let tag = upstream.read_u8().await?;
@@ -90,10 +135,14 @@ async fn relay_responses(
         let payload_length = length.checked_sub(4).ok_or(io::ErrorKind::InvalidData)?;
         let mut payload = vec![0; usize::try_from(payload_length).map_err(io::Error::other)?];
         upstream.read_exact(&mut payload).await?;
-        if tag == b'C' && payload == b"COMMIT\0" {
-            let seen_commit = intercept.lock().take();
-            if let Some(seen_commit) = seen_commit {
-                let _ = seen_commit.send(());
+        if tag == b'C' {
+            let withheld = armed.lock().take().or_else(|| {
+                (payload == b"COMMIT\0")
+                    .then(|| intercept.lock().take())
+                    .flatten()
+            });
+            if let Some(withheld) = withheld {
+                let _ = withheld.send(());
                 return std::future::pending().await;
             }
         }

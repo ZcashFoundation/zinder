@@ -244,13 +244,15 @@ impl PostgresSpentOutputWriter {
     /// [`SpentOutputRun::check_commit`] checks it. Otherwise nothing is
     /// written. An empty run writes nothing.
     ///
-    /// The fence stays locked from the second check through COMMIT, and that
-    /// check may take half of the lease time left or of the lease renewal
-    /// interval, whichever is shorter, so a renewal that waits for it still
-    /// finds the lease held. Every other statement and COMMIT may take the
-    /// pool's statement timeout. A commit whose response has not arrived by
-    /// then fails instead of holding the caller, and its outcome is unknown
-    /// until the recorded heights are read again.
+    /// The fence stays locked from the second check through COMMIT. The
+    /// server limits each of those statements, and each pause between them,
+    /// to an eighth of the lease renewal interval or of the lease time left,
+    /// whichever is shorter, so the lock ends within half of either even if
+    /// this client stops responding, and a renewal that waits for it still
+    /// finds the lease held. Every earlier statement may take the pool's
+    /// statement timeout. A commit whose response has not arrived by then
+    /// fails instead of holding the caller, and its outcome is unknown until
+    /// the recorded heights are read again.
     ///
     /// # Errors
     ///
@@ -269,7 +271,10 @@ impl PostgresSpentOutputWriter {
         let schema = self.pool.schema_name().to_owned();
         let owner_id = self.owner_id.clone();
         let term = self.lease_term;
-        let renewal_interval = lease_renewal_interval(self.lease_ttl);
+        // The fence is held for a pause, the second check, a pause, and
+        // COMMIT, so four steps end within half the renewal interval.
+        let fence_step =
+            (lease_renewal_interval(self.lease_ttl) / 8).min(self.pool.statement_timeout());
         let rows_written = run.records().len();
         let deadline = self
             .pool
@@ -287,11 +292,7 @@ impl PostgresSpentOutputWriter {
                         owner: &owner_id,
                         term,
                     };
-                    let lease_left = lock_shared_fence(&txn, &fence).await?;
-                    let check_ms = (lease_left.min(renewal_interval) / 2).as_millis().max(1);
-                    txn.batch_execute(&format!("SET LOCAL statement_timeout = '{check_ms}ms'"))
-                        .await
-                        .map_err(|err| PostgresStoreError::sql(COMMIT_OPERATION, &err))?;
+                    lock_shared_fence(&txn, &fence, fence_step).await?;
                     // A replacement that committed after the first check
                     // deleted none of the uncommitted rows, so check again.
                     check_run_fits(&txn, &schema, &run, Some(first.height)).await?;
