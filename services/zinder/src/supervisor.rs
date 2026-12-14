@@ -951,11 +951,13 @@ async fn refresh_child_snapshot(entry: &mut ManagedChild) {
             (ready, ChildReadyzPayload::default(), Some(detail))
         }
     };
+    // A role can answer before it advertises anything: a PostgreSQL
+    // `zinder-query` publishes its capabilities only once it opens the store.
     if !entry.snapshot.capabilities_loaded
         && let Some(capabilities) = fetch_child_capabilities(entry.ops_addr).await
     {
+        entry.snapshot.capabilities_loaded = !capabilities.is_empty();
         entry.snapshot.capabilities = capabilities;
-        entry.snapshot.capabilities_loaded = true;
     }
     entry.snapshot.ready = is_ready;
     entry.snapshot.state = if is_ready {
@@ -1973,6 +1975,48 @@ mod tests {
                 .is_some_and(|line| line.ends_with(" 3")),
             "{metrics}"
         );
+        endpoint.shutdown().await?;
+        Ok(())
+    }
+
+    /// A role that answers before it advertises anything, as a `PostgreSQL`
+    /// `zinder-query` does until it opens the store, joins `/healthz` once it
+    /// publishes its capabilities.
+    #[tokio::test]
+    async fn capabilities_published_after_startup_reach_healthz() -> eyre::Result<()> {
+        use zinder_proto::capabilities::CHAIN_READ_VISIBLE_TIP_BLOCK_V1;
+
+        let sandbox = TempDir::new()?;
+        let plan = serve_plan(sandbox.path(), crate::cli::Preset::Wallet)?;
+        let spec = plan
+            .roles
+            .iter()
+            .find(|spec| spec.role == ServiceRole::Query)
+            .ok_or_else(|| eyre::eyre!("the wallet preset plans zinder-query"))?;
+        let program = role_program(sandbox.path(), "role.sh", "exec sleep 30")?;
+        let (child, endpoint) = running_role(spec, &program, &[]).await?;
+        let mut managed = [child];
+        let shared = shared_ops(&managed);
+
+        poll_children_and_publish(&mut managed, &shared, &CancellationToken::new()).await?;
+        assert_eq!(managed[0].snapshot.state, "ready");
+        let healthz = supervisor_get(&shared, "/healthz").await?.1;
+        assert!(
+            !advertises(&healthz, CHAIN_READ_VISIBLE_TIP_BLOCK_V1),
+            "{healthz}"
+        );
+
+        endpoint.advertise_capabilities(Arc::from([CHAIN_READ_VISIBLE_TIP_BLOCK_V1]));
+        poll_children_and_publish(&mut managed, &shared, &CancellationToken::new()).await?;
+        let healthz = supervisor_get(&shared, "/healthz").await?.1;
+        assert!(
+            advertises(&healthz, CHAIN_READ_VISIBLE_TIP_BLOCK_V1),
+            "{healthz}"
+        );
+
+        if let Some(mut process) = managed[0].process.take() {
+            process.kill().await?;
+        }
         endpoint.shutdown().await?;
         Ok(())
     }
