@@ -3087,28 +3087,96 @@ async fn get_block_range_rejects_malformed_requests_before_streaming() -> eyre::
     };
     assert_eq!(status.code(), Code::InvalidArgument);
 
-    let Err(status) = adapter
-        .get_block_range(Request::new(lightwalletd::BlockRange {
-            start: Some(lightwalletd::BlockId {
-                height: 1,
-                hash: Vec::new(),
-            }),
-            end: Some(lightwalletd::BlockId {
-                height: 1,
-                hash: Vec::new(),
-            }),
-            pool_types: vec![99, 0],
-        }))
-        .await
-    else {
-        return Err(eyre!("expected invalid-pool error, got a block stream"));
-    };
-    assert_eq!(status.code(), Code::Unknown);
-    assert_eq!(
-        status.message(),
-        "GetBlockRange: invalid pool type requested"
-    );
+    let pq = zinder_proto::wire::LIGHTWALLETD_POOL_TYPE_POST_QUANTUM;
+    for bad_pool_types in [
+        vec![99],
+        vec![pq, 99],
+        vec![99, pq],
+        vec![0],
+        vec![pq, 0],
+        vec![0, pq],
+        vec![99, 0],
+    ] {
+        assert_invalid_pool_types_rejected(&adapter, &bad_pool_types).await?;
+    }
 
+    Ok(())
+}
+
+#[allow(
+    deprecated,
+    reason = "Compatibility covers GetBlockRangeNullifiers alongside GetBlockRange and EncodedBlockRange."
+)]
+async fn assert_invalid_pool_types_rejected(
+    adapter: &LightwalletdGrpcAdapter<AcceptanceQuery>,
+    bad_pool_types: &[i32],
+) -> eyre::Result<()> {
+    let range = lightwalletd::BlockRange {
+        start: Some(lightwalletd::BlockId {
+            height: 1,
+            hash: Vec::new(),
+        }),
+        end: Some(lightwalletd::BlockId {
+            height: 1,
+            hash: Vec::new(),
+        }),
+        pool_types: bad_pool_types.to_vec(),
+    };
+    for status in [
+        adapter
+            .get_block_range(Request::new(range.clone()))
+            .await
+            .err()
+            .ok_or_else(|| eyre!("expected get_block_range error for {bad_pool_types:?}"))?,
+        lightwalletd::EncodedBlockRange::get_encoded_block_range(
+            adapter,
+            Request::new(range.clone()),
+        )
+        .await
+        .err()
+        .ok_or_else(|| eyre!("expected get_encoded_block_range error for {bad_pool_types:?}"))?,
+        lightwalletd::EncodedBlockRange::get_encoded_block_range_frames(
+            adapter,
+            Request::new(range.clone()),
+        )
+        .await
+        .err()
+        .ok_or_else(|| {
+            eyre!("expected get_encoded_block_range_frames error for {bad_pool_types:?}")
+        })?,
+        adapter
+            .get_block_range_nullifiers(Request::new(range.clone()))
+            .await
+            .err()
+            .ok_or_else(|| {
+                eyre!("expected get_block_range_nullifiers error for {bad_pool_types:?}")
+            })?,
+        lightwalletd::EncodedBlockRangeNullifiers::get_encoded_block_range_nullifiers(
+            adapter,
+            Request::new(range.clone()),
+        )
+        .await
+        .err()
+        .ok_or_else(|| {
+            eyre!("expected get_encoded_block_range_nullifiers error for {bad_pool_types:?}")
+        })?,
+        lightwalletd::EncodedBlockRangeNullifiers::get_encoded_block_range_nullifier_frames(
+            adapter,
+            Request::new(range),
+        )
+        .await
+        .err()
+        .ok_or_else(|| {
+            eyre!("expected get_encoded_block_range_nullifier_frames error for {bad_pool_types:?}")
+        })?,
+    ] {
+        assert_eq!(status.code(), Code::InvalidArgument, "{bad_pool_types:?}");
+        assert_eq!(
+            status.message(),
+            "invalid pool type requested",
+            "{bad_pool_types:?}"
+        );
+    }
     Ok(())
 }
 
@@ -3292,6 +3360,9 @@ async fn nullifier_range_pool_selection_matches_reference_transactions() -> eyre
 
     // Go lightwalletd v0.6.2 served the mixed transaction and Sapling output-only
     // deposit from nullifier_parity_store through its GetBlockRangeNullifiers handler.
+    // The four legacy unknown-pool cases ([99], [-1,99], [1,99], [99,4,4]) were removed
+    // from the parity fixture because Zinder aligns with lightwallet-protocol v0.7.0
+    // (zcash/zips#1530, lightwalletd#649) and rejects unknown pool values with INVALID_ARGUMENT.
     let cases: Vec<Case> = serde_json::from_str(include_str!(
         "fixtures/lightwalletd-v0.6.2-nullifier-pools.json"
     ))?;
@@ -3332,6 +3403,28 @@ async fn nullifier_range_pool_selection_matches_reference_transactions() -> eyre
                 .into_inner();
             assert_eq!(&single, block);
         }
+    }
+    let pq = zinder_proto::wire::LIGHTWALLETD_POOL_TYPE_POST_QUANTUM;
+    for rejected in [
+        vec![99],
+        vec![-1, 99],
+        vec![1, 99],
+        vec![99, 4, 4],
+        vec![pq, 99],
+        vec![99, pq],
+        vec![0],
+        vec![pq, 0],
+        vec![0, pq],
+    ] {
+        let status = adapter
+            .get_block_range_nullifiers(Request::new(lightwalletd::BlockRange {
+                pool_types: rejected.clone(),
+                ..block_range_request(1, 1)
+            }))
+            .await
+            .err()
+            .ok_or_else(|| eyre!("expected INVALID_ARGUMENT for {rejected:?}"))?;
+        assert_eq!(status.code(), Code::InvalidArgument, "{rejected:?}");
     }
     Ok(())
 }

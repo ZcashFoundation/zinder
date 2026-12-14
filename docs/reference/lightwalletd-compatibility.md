@@ -288,7 +288,7 @@ Go lightwalletd v0.6.3 leaves `CompactTx.fee` unset for every transaction. A cli
 
 Both serving modes answer every non-transparent `GetBlockRange` pool selection and every `GetBlockRangeNullifiers` pool selection directly from `zinder-store`'s canonical `ZSHRNG02` settled segments and `live_tail_block` (`ZSLVTL01`) column family via `encoded_compact_block_range_up_to`. Default shielded and nullifier selections, and `SAPLING`-and-`ORCHARD` selections whose highest requested height is proven below Ironwood activation on the admitted schedule, serve the stored frames directly without protobuf decoding or re-encoding; all other non-transparent pool subsets project protobuf wire fields from the authenticated stored frame (`Slab 1` for Sapling-omitting nullifier subsets, `Slab 0` otherwise) while sharing the same 16-read encoded-range concurrency limit, chunk sizing, 512 KiB slab allocation cap, and uncompressed 8 KiB / 32 KiB gRPC batching. Only `GetBlockRange` requests that include `TRANSPARENT` fall back to reconstructing canonical `zinder_core::CompactBlock` rows under the normal chunk budget.
 
-For both range methods, repeated pool values select a pool once, and unrecognized numeric values select no transactions. A list containing only unrecognized values still returns every requested block with an empty `vtx`. A mixed list selects the recognized pools. Raw `PoolType` 5 (post-quantum) is handled explicitly while `pqCompactSupport` is false: after validating every entry in `poolTypes` for `POOL_TYPE_INVALID` (0), `GetBlockRange` rejects `PoolType` 5 with `UNIMPLEMENTED`, and `GetBlockRangeNullifiers` ignores it like `TRANSPARENT` (falling back to the default shielded pools when no other recognized pool is requested).
+For both range methods, repeated pool values select a pool once. Aligning with `lightwallet-protocol` v0.7.0 (`zcash/zips#1530`, `lightwalletd#649`) rather than Go lightwalletd v0.6.3 empty selections, every entry in `poolTypes` is validated first and any value outside `{1, 2, 3, 4, 5}` (including `POOL_TYPE_INVALID` (0) and unrecognized numeric values) fails with `INVALID_ARGUMENT` before checking support. Otherwise, raw `PoolType` 5 (post-quantum) is handled explicitly while `pqCompactSupport` is false: `GetBlockRange` rejects `PoolType` 5 with `UNIMPLEMENTED`, and `GetBlockRangeNullifiers` ignores it like `TRANSPARENT` (falling back to the default shielded pools when no other recognized pool is requested).
 
 A Sapling-only request includes transactions with Sapling outputs even when they have no Sapling spends. For those transactions, the response contains only the transaction’s position in the block, its ID, and its fee.
 
@@ -300,7 +300,7 @@ These outcomes fail the call before any block is sent:
 | --- | --- |
 | Missing bound or height above `uint32` | `INVALID_ARGUMENT` |
 | No block-range stream slot returned within 10 seconds, or the queue for one is full | `UNAVAILABLE` |
-| An admitted request includes `POOL_TYPE_INVALID` (0) | `UNKNOWN` |
+| An admitted request includes `POOL_TYPE_INVALID` (0) or an unrecognized numeric value outside `{1, 2, 3, 4, 5}` | `INVALID_ARGUMENT` |
 | Higher bound above the visible tip, once the [tip wait](#waiting-for-a-height-just-past-the-tip) ends | `OUT_OF_RANGE` |
 | One of the first 1,000 heights the stream would send is outside retained history, including height 0 | `NOT_FOUND` |
 | A block missing inside retained history, where the read of the first chunk reaches it | `UNAVAILABLE` |
@@ -689,7 +689,7 @@ When suffixes overlap, the shortest matching suffix takes precedence, as in Go l
 
 Zinder omits an [opaque mempool entry](../architecture/wallet-data-plane.md#opaque-mempool-entries) because it carries no compact form. Its suffix still counts toward exclusion matching. `GetMempoolStream` and `GetTransaction` still return its raw bytes.
 
-A pool list containing only unrecognized numeric values yields an empty stream. A request containing `POOL_TYPE_INVALID` (0) anywhere in `poolTypes` fails with `INVALID_ARGUMENT` before checking `PoolType` 5 or sending any transaction, and otherwise raw `PoolType` 5 fails with `UNIMPLEMENTED` while compact post-quantum projection is unsupported. See [native mempool paging](../architecture/wallet-data-plane.md#mempool) for the snapshot limits.
+Aligning with `lightwallet-protocol` v0.7.0 (`zcash/zips#1530`, `lightwalletd#649`) rather than Go lightwalletd v0.6.3 empty selections, a request containing `POOL_TYPE_INVALID` (0) or any unrecognized numeric value outside `{1, 2, 3, 4, 5}` anywhere in `poolTypes` fails with `INVALID_ARGUMENT` before checking `PoolType` 5 or sending any transaction; otherwise raw `PoolType` 5 fails with `UNIMPLEMENTED` while compact post-quantum projection is unsupported. See [native mempool paging](../architecture/wallet-data-plane.md#mempool) for the snapshot limits.
 
 ### `GetMempoolStream`
 

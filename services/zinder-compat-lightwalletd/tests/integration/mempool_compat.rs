@@ -130,15 +130,14 @@ async fn lightwalletd_get_mempool_tx_rejects_invalid_pool_type_before_surface_lo
         .ok_or_else(|| eyre!("expected unimplemented PoolType 5"))?;
     assert_eq!(pq_status.code(), Code::Unimplemented);
 
+    let pq = zinder_proto::wire::LIGHTWALLETD_POOL_TYPE_POST_QUANTUM;
+    let invalid = lightwalletd::PoolType::Invalid as i32;
     for mixed in [
-        vec![
-            zinder_proto::wire::LIGHTWALLETD_POOL_TYPE_POST_QUANTUM,
-            lightwalletd::PoolType::Invalid as i32,
-        ],
-        vec![
-            lightwalletd::PoolType::Invalid as i32,
-            zinder_proto::wire::LIGHTWALLETD_POOL_TYPE_POST_QUANTUM,
-        ],
+        vec![99],
+        vec![pq, 99],
+        vec![99, pq],
+        vec![pq, invalid],
+        vec![invalid, pq],
     ] {
         let mixed_status = adapter
             .get_mempool_tx(Request::new(lightwalletd::GetMempoolTxRequest {
@@ -148,7 +147,7 @@ async fn lightwalletd_get_mempool_tx_rejects_invalid_pool_type_before_surface_lo
             .await
             .err()
             .ok_or_else(|| eyre!("expected INVALID_ARGUMENT for {mixed:?}"))?;
-        assert_eq!(mixed_status.code(), Code::InvalidArgument);
+        assert_eq!(mixed_status.code(), Code::InvalidArgument, "{mixed:?}");
     }
     Ok(())
 }
@@ -286,7 +285,8 @@ async fn lightwalletd_get_mempool_tx_drops_transactions_outside_requested_pool_t
 }
 
 #[tokio::test]
-async fn mempool_unknown_pool_values_select_only_recognized_components() -> eyre::Result<()> {
+async fn mempool_rejects_unknown_pool_values_and_deduplicates_recognized_components()
+-> eyre::Result<()> {
     let (wallet_query, _store_fixture) = single_block_serving_query()?;
     let surface = ScriptedMempoolSurface::with_entries(vec![
         synthetic_entry(0xC1, synthetic_chain_epoch())?,
@@ -297,8 +297,7 @@ async fn mempool_unknown_pool_values_select_only_recognized_components() -> eyre
     let transparent = lightwalletd::PoolType::Transparent as i32;
     for (pool_types, expected_ids) in [
         (vec![], vec![vec![0xC1; 32]]),
-        (vec![-1, 99], vec![]),
-        (vec![99, transparent, transparent], vec![vec![0xC2; 32]]),
+        (vec![transparent, transparent], vec![vec![0xC2; 32]]),
     ] {
         let stream = adapter
             .get_mempool_tx(Request::new(lightwalletd::GetMempoolTxRequest {
@@ -308,6 +307,17 @@ async fn mempool_unknown_pool_values_select_only_recognized_components() -> eyre
             .await?
             .into_inner();
         assert_eq!(collect_compact_txids(stream).await?, expected_ids);
+    }
+    for rejected in [vec![-1, 99], vec![99, transparent, transparent]] {
+        let status = adapter
+            .get_mempool_tx(Request::new(lightwalletd::GetMempoolTxRequest {
+                pool_types: rejected.clone(),
+                exclude_txid_suffixes: Vec::new(),
+            }))
+            .await
+            .err()
+            .ok_or_else(|| eyre!("expected INVALID_ARGUMENT for {rejected:?}"))?;
+        assert_eq!(status.code(), Code::InvalidArgument, "{rejected:?}");
     }
     Ok(())
 }
@@ -2071,7 +2081,6 @@ async fn lightwalletd_get_mempool_tx_empty_exclusions_matches_buffered_wire_pari
             lightwalletd::PoolType::Sapling as i32,
             lightwalletd::PoolType::Transparent as i32,
         ],
-        vec![-1, 99],
     ];
 
     for pages in [empty_snapshot_pages, multi_pool_pages] {

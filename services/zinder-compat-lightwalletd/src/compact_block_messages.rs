@@ -113,36 +113,25 @@ impl CompactBlockShape {
         let mut has_post_quantum = false;
         for &pool_type in pool_types {
             if pool_type == LIGHTWALLETD_POOL_TYPE_POST_QUANTUM {
-                match payload {
-                    Payload::Nullifiers => continue,
-                    Payload::SelectedPools
-                    | Payload::Mempool
-                    | Payload::FullBlock
-                    | Payload::BlockNullifiers => {
-                        has_post_quantum = true;
-                        use_default = false;
-                        continue;
-                    }
+                if payload.is_nullifiers_only() {
+                    continue;
                 }
+                has_post_quantum = true;
+                use_default = false;
+                continue;
             }
             match lightwalletd::PoolType::try_from(pool_type) {
                 Ok(lightwalletd::PoolType::Sapling) => selected.sapling = true,
                 Ok(lightwalletd::PoolType::Orchard) => selected.orchard = true,
                 Ok(lightwalletd::PoolType::Ironwood) => selected.ironwood = true,
-                Ok(lightwalletd::PoolType::Transparent) if payload == Payload::Nullifiers => {
+                Ok(lightwalletd::PoolType::Transparent) if payload.is_nullifiers_only() => {
                     continue;
                 }
                 Ok(lightwalletd::PoolType::Transparent) => selected.transparent = true,
-                Ok(lightwalletd::PoolType::Invalid) => {
-                    return Err(if payload == Payload::Mempool {
-                        Status::invalid_argument("invalid pool type requested")
-                    } else {
-                        Status::unknown("GetBlockRange: invalid pool type requested")
-                    });
+                Ok(lightwalletd::PoolType::Invalid) | Err(_) => {
+                    return Err(Status::invalid_argument("invalid pool type requested"));
                 }
-                Err(_) => {}
             }
-            // An unknown number selects no pool but still makes the selection explicit.
             use_default = false;
         }
         if has_post_quantum {
@@ -440,7 +429,6 @@ mod tests {
         let all = CompactBlockShape::FULL_BLOCK.message(block.clone())?;
         let shielded = CompactBlockShape::for_range(&[])?.message(block.clone())?;
         let transparent = CompactBlockShape::for_range(&[
-            99,
             lightwalletd::PoolType::Transparent as i32,
             lightwalletd::PoolType::Transparent as i32,
         ])?
@@ -534,13 +522,11 @@ mod tests {
                 false
             ))
         );
-        let empty_nullifiers = CompactBlockShape::for_nullifier_range(&[99])?;
+        let transparent_only_nullifiers =
+            CompactBlockShape::for_nullifier_range(&[lightwalletd::PoolType::Transparent as i32])?;
         assert_eq!(
-            empty_nullifiers.encoded_range_selection(),
-            Some((
-                ShieldedProjectionSelection::new(false, false, false, true),
-                false
-            ))
+            transparent_only_nullifiers,
+            CompactBlockShape::DEFAULT_NULLIFIER_RANGE
         );
         Ok(())
     }
@@ -879,72 +865,59 @@ mod tests {
     fn pool_type_5_behavior_across_payloads() -> Result<(), Status> {
         let pq = LIGHTWALLETD_POOL_TYPE_POST_QUANTUM;
         let invalid = lightwalletd::PoolType::Invalid as i32;
-        assert_eq!(
-            CompactBlockShape::for_range(&[pq])
-                .err()
-                .map(|status| status.code()),
-            Some(tonic::Code::Unimplemented)
-        );
-        assert_eq!(
-            CompactBlockShape::for_range(&[lightwalletd::PoolType::Orchard as i32, pq])
-                .err()
-                .map(|status| status.code()),
-            Some(tonic::Code::Unimplemented)
-        );
-        assert_eq!(
-            CompactBlockShape::for_mempool(&[pq])
-                .err()
-                .map(|status| status.code()),
-            Some(tonic::Code::Unimplemented)
-        );
-        for mixed in [[pq, invalid], [invalid, pq]] {
+        for payload in [Payload::SelectedPools, Payload::Mempool, Payload::FullBlock] {
             assert_eq!(
-                CompactBlockShape::for_range(&mixed)
+                CompactBlockShape::select(&[pq], payload)
                     .err()
                     .map(|status| status.code()),
-                Some(tonic::Code::Unknown),
-                "for_range {mixed:?}"
+                Some(tonic::Code::Unimplemented),
+                "payload {payload:?} [pq]"
             );
             assert_eq!(
-                CompactBlockShape::for_mempool(&mixed)
+                CompactBlockShape::select(&[lightwalletd::PoolType::Orchard as i32, pq], payload)
                     .err()
                     .map(|status| status.code()),
-                Some(tonic::Code::InvalidArgument),
-                "for_mempool {mixed:?}"
-            );
-            assert_eq!(
-                CompactBlockShape::for_nullifier_range(&mixed)
-                    .err()
-                    .map(|status| status.code()),
-                Some(tonic::Code::Unknown),
-                "for_nullifier_range {mixed:?}"
+                Some(tonic::Code::Unimplemented),
+                "payload {payload:?} [orchard, pq]"
             );
         }
-        assert_eq!(
-            CompactBlockShape::for_nullifier_range(&[pq])?,
-            CompactBlockShape::DEFAULT_NULLIFIER_RANGE
-        );
-        assert_eq!(
-            CompactBlockShape::for_nullifier_range(&[pq, lightwalletd::PoolType::Orchard as i32])?,
-            CompactBlockShape::for_nullifier_range(&[lightwalletd::PoolType::Orchard as i32])?
-        );
-        for unknown in [99, -1] {
-            let empty_range = CompactBlockShape::for_range(&[unknown])?;
+        for payload in [Payload::Nullifiers, Payload::BlockNullifiers] {
             assert_eq!(
-                empty_range.encoded_range_selection(),
-                Some((
-                    ShieldedProjectionSelection::new(false, false, false, false),
-                    false
-                ))
+                CompactBlockShape::select(&[pq], payload)?,
+                CompactBlockShape {
+                    payload,
+                    ..CompactBlockShape::DEFAULT_NULLIFIER_RANGE
+                }
             );
-            let empty_nullifiers = CompactBlockShape::for_nullifier_range(&[unknown])?;
             assert_eq!(
-                empty_nullifiers.encoded_range_selection(),
-                Some((
-                    ShieldedProjectionSelection::new(false, false, false, true),
-                    false
-                ))
+                CompactBlockShape::select(&[pq, lightwalletd::PoolType::Orchard as i32], payload)?,
+                CompactBlockShape::select(&[lightwalletd::PoolType::Orchard as i32], payload)?
             );
+        }
+        for bad_pool_types in [
+            vec![99],
+            vec![-1],
+            vec![pq, 99],
+            vec![99, pq],
+            vec![invalid],
+            vec![pq, invalid],
+            vec![invalid, pq],
+        ] {
+            for payload in [
+                Payload::SelectedPools,
+                Payload::Nullifiers,
+                Payload::Mempool,
+                Payload::FullBlock,
+                Payload::BlockNullifiers,
+            ] {
+                assert_eq!(
+                    CompactBlockShape::select(&bad_pool_types, payload)
+                        .err()
+                        .map(|status| status.code()),
+                    Some(tonic::Code::InvalidArgument),
+                    "payload {payload:?} {bad_pool_types:?}"
+                );
+            }
         }
         Ok(())
     }

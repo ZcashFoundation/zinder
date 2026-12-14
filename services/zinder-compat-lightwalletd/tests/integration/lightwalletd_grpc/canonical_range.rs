@@ -1256,7 +1256,6 @@ async fn grpc_pool_subset_ranges_and_nullifiers_match_stock_wire_bytes_with_zero
     let irw = PoolType::Ironwood as i32;
     for pools in [
         Vec::new(),
-        vec![99],
         vec![sap],
         vec![orc],
         vec![irw],
@@ -1311,6 +1310,10 @@ async fn assert_pool_type_5_range_behavior(wallet: &mut Endpoint) -> eyre::Resul
     assert_eq!(range_status.code(), tonic::Code::Unimplemented);
 
     for mixed in [
+        vec![99],
+        vec![zinder_proto::wire::LIGHTWALLETD_POOL_TYPE_POST_QUANTUM, 99],
+        vec![99, zinder_proto::wire::LIGHTWALLETD_POOL_TYPE_POST_QUANTUM],
+        vec![PoolType::Invalid as i32],
         vec![
             zinder_proto::wire::LIGHTWALLETD_POOL_TYPE_POST_QUANTUM,
             PoolType::Invalid as i32,
@@ -1322,13 +1325,20 @@ async fn assert_pool_type_5_range_behavior(wallet: &mut Endpoint) -> eyre::Resul
     ] {
         let mut req = block_range_request(1, 8);
         req.pool_types = mixed.clone();
-        let status = wallet
+        let range_err = wallet
             .client
-            .get_block_range(req)
+            .get_block_range(req.clone())
             .await
             .err()
-            .ok_or_else(|| eyre::eyre!("expected UNKNOWN for {mixed:?}"))?;
-        assert_eq!(status.code(), tonic::Code::Unknown);
+            .ok_or_else(|| eyre::eyre!("expected INVALID_ARGUMENT for {mixed:?}"))?;
+        assert_eq!(range_err.code(), Code::InvalidArgument, "{mixed:?}");
+        let nf_err = wallet
+            .client
+            .get_block_range_nullifiers(req)
+            .await
+            .err()
+            .ok_or_else(|| eyre::eyre!("expected INVALID_ARGUMENT nullifiers for {mixed:?}"))?;
+        assert_eq!(nf_err.code(), Code::InvalidArgument, "{mixed:?}");
     }
 
     let default_nf = drain_slowly(
