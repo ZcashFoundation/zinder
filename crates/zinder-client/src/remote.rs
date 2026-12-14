@@ -1122,8 +1122,12 @@ impl ChainIndex for RemoteChainIndex {
     async fn current_epoch_and_coverage(&self) -> Result<(ChainEpoch, DataCoverage), IndexerError> {
         // Coverage counts only from a channel whose descriptor advertises it.
         // A failed admission leaves coverage unknown and still captures the
-        // epoch.
-        let admitted = self.admitted_channel().await.ok();
+        // epoch, unless the handle requires admission for every call.
+        let admitted = match self.admitted_channel().await {
+            Ok(admitted) => Some(admitted),
+            Err(error) if self.required.is_some() => return Err(error),
+            Err(_) => None,
+        };
         let (slot, response) = self
             .read_rpc_on_optional_admitted(
                 admitted.as_ref(),

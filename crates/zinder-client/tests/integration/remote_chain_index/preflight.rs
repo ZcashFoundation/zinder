@@ -123,6 +123,7 @@ async fn preflight_reports_an_old_contract_revision_with_the_missing_capabilitie
 async fn a_replacement_channel_that_lost_a_required_capability_fails_preflight_again() -> Result<()>
 {
     let service = CountingServerInfo::new();
+    let server_info_calls = Arc::clone(&service.calls);
     let advertise_standard_fee = Arc::clone(&service.advertise_standard_fee);
     let fail_next_standard_fee_unavailable =
         Arc::clone(&service.fail_next_standard_fee_unavailable);
@@ -170,6 +171,16 @@ async fn a_replacement_channel_that_lost_a_required_capability_fails_preflight_a
         .err()
         .ok_or_else(|| eyre!("an unpinned read skipped preflight"))?;
     assert_incompatible(&refusal, &[Capability::StandardFee], None);
+
+    // A snapshot refuses the channel after a single ServerInfo.
+    let calls_before = server_info_calls.load(Ordering::SeqCst);
+    let refusal = index
+        .snapshot()
+        .await
+        .err()
+        .ok_or_else(|| eyre!("a snapshot skipped preflight"))?;
+    assert_incompatible(&refusal, &[Capability::StandardFee], None);
+    assert_eq!(server_info_calls.load(Ordering::SeqCst) - calls_before, 1);
 
     // The refusal is not cached: once the server advertises the capability
     // again, the next call admits the channel and succeeds.
