@@ -647,7 +647,10 @@ fn a_prefix_filtered_wallet_answers_address_reads_exactly_and_skips_files_withou
     // The build's cold validation scans across addresses and the reads below
     // stay inside one; both answer as the unfiltered contract test expects.
     assert_store(&outcome, &fixture)?;
+    // The public page reads for an address the files do not hold are
+    // answered by the prefix filters, without reading a data block.
     let absent = address_between(fixture.address_a, fixture.address_b);
+    let before = page_read_tickers(&outcome.store);
     assert_eq!(
         collect_address_unspent_outputs(&outcome.store, absent, NonZeroU16::MIN)?.len(),
         0
@@ -655,6 +658,15 @@ fn a_prefix_filtered_wallet_answers_address_reads_exactly_and_skips_files_withou
     assert_eq!(
         collect_address_transaction_history(&outcome.store, absent, NonZeroU16::MIN)?.len(),
         0
+    );
+    let after = page_read_tickers(&outcome.store);
+    assert!(
+        after.filtered >= before.filtered + 2,
+        "both page reads must skip files by prefix: {before:?} -> {after:?}"
+    );
+    assert_eq!(
+        after.data_blocks, before.data_blocks,
+        "no data block may be read"
     );
     drop(outcome.store);
 
@@ -718,6 +730,23 @@ fn a_wallet_built_without_prefix_filters_answers_the_same_once_they_are_turned_o
             .collect::<Vec<_>>()
     );
     Ok(())
+}
+
+/// Seek-filter skips and data-block reads a wallet store has counted.
+#[derive(Debug)]
+struct PageReadTickers {
+    filtered: u64,
+    data_blocks: u64,
+}
+
+fn page_read_tickers(store: &RocksDbWalletStore) -> PageReadTickers {
+    use rust_rocksdb::statistics::Ticker;
+    PageReadTickers {
+        filtered: store.rocksdb_ticker_count(Ticker::LastLevelSeekFiltered)
+            + store.rocksdb_ticker_count(Ticker::NonLastLevelSeekFiltered),
+        data_blocks: store.rocksdb_ticker_count(Ticker::BlockCacheDataHit)
+            + store.rocksdb_ticker_count(Ticker::BlockCacheDataMiss),
+    }
 }
 
 /// An address that sorts just after the smaller of `first` and `second`

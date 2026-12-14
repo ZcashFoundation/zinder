@@ -1155,6 +1155,13 @@ impl RocksDbWalletStore {
         })
     }
 
+    /// Returns the DB-wide `RocksDB` statistics ticker count since this
+    /// handle opened, or zero when the resource budget turned statistics off.
+    #[must_use]
+    pub fn rocksdb_ticker_count(&self, ticker: rust_rocksdb::statistics::Ticker) -> u64 {
+        self.bounded_open.statistics.get_ticker_count(ticker)
+    }
+
     /// Returns one address's current balance, with an absent row represented as zero.
     pub fn address_balance(
         &self,
