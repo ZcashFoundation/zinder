@@ -127,7 +127,7 @@ impl ReplayStores {
         settings: &StoreSettings,
         fixture: &TipReplayNodeSource,
     ) -> Result<Self, BenchError> {
-        let canonical = RocksDbCanonicalStore::open_ready_with_network_upgrade_schedule(
+        let mut canonical = RocksDbCanonicalStore::open_ready_with_network_upgrade_schedule(
             paths.canonical,
             &settings.fixture_activations,
             settings.raw_blob_retention,
@@ -145,6 +145,7 @@ impl ReplayStores {
                 })?,
         );
         let effective_reorg_policy = canonical.reorg_policy();
+        canonical.accept_admission();
         let secondary = RocksDbCanonicalSecondary::open_ready(
             paths.canonical,
             paths.canonical_secondary,

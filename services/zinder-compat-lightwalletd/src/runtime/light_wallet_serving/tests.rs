@@ -1134,14 +1134,14 @@ async fn generations_open_on_one_block_cache() -> Result<(), Box<dyn std::error:
             && line.contains("ticker=\"rocksdb.bytes.read\"")
     }));
     let generation_memtable_budget = u32::try_from(budget.memtable_budget_bytes)?;
-    publisher.record_resource_gauges().await;
+    publisher.maintain_readers().await;
     assert_eq!(
         gauge("zinder_store_memtable_budget_bytes"),
         Some(f64::from(generation_memtable_budget)),
         "the memory sample waits for its throttle interval after bootstrap"
     );
     publisher.instance_memory_throttle = ResourceGaugeThrottle::new(Duration::ZERO);
-    publisher.record_resource_gauges().await;
+    publisher.maintain_readers().await;
     assert_eq!(
         gauge("zinder_store_block_cache_capacity_bytes"),
         Some(f64::from(u32::try_from(budget.block_cache_bytes)?))
@@ -1291,7 +1291,7 @@ async fn publisher_exports_live_sst_size_for_active_generation_without_per_file_
     );
 
     publisher.instance_memory_throttle = ResourceGaugeThrottle::new(Duration::ZERO);
-    publisher.record_resource_gauges().await;
+    publisher.maintain_readers().await;
     let exposition = rendered_metrics.render();
     let live_tail_sst_gauge = exposition.lines().find_map(|line| {
         (line.starts_with("zinder_store_rocksdb_property{")

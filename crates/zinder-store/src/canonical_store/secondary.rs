@@ -47,7 +47,7 @@ use super::{
         cache::SettledSegmentReaderCache,
         layout::SettledSegmentIndexEntry,
         store_access::{self, SegmentStoreContext},
-        verification_record::PayloadVouchers,
+        verification_record::{PayloadVouchers, record_file_stamp},
     },
     stored_set::{CANONICAL_DATA_COLUMN_FAMILIES, validate_exact_column_families},
 };
@@ -283,7 +283,7 @@ impl RocksDbCanonicalSecondary {
         }
         let segment_cache =
             SettledSegmentReaderCache::with_admitted_corpus(&primary_path, &sealed_segments)?;
-        segment_cache.replace_payload_vouchers(recorded_payload_vouchers(&primary_path));
+        segment_cache.replace_payload_vouchers(recorded_payload_vouchers(segment_cache.root_dir()));
         admission.mark(AdmissionPhase::SettledSegments);
         let ctx = SegmentStoreContext {
             db: &bounded_open.db,
@@ -536,6 +536,16 @@ impl RocksDbCanonicalSecondary {
         self.bounded_open.instance_memory()
     }
 
+    /// Picks up settled segments the primary has verified since this reader
+    /// opened, without advancing its canonical fence.
+    ///
+    /// A pinned reader can call this on a blocking thread between catch-ups.
+    /// Only newly opened segment readers use the updated record. If the record
+    /// is unavailable, they keep checking payload digests on first use.
+    pub fn refresh_segment_verification(&self) {
+        self.refresh_payload_vouchers(false);
+    }
+
     /// Catches up and authenticates the new visible replay tail.
     ///
     /// The initial open has already cold-validated every canonical family and
@@ -659,19 +669,31 @@ impl RocksDbCanonicalSecondary {
             return Err(error);
         }
         self.ready_evidence = ready_evidence;
+        let grew = corpus_growth.is_some();
         if let Some((entries, growth)) = updated_sealed_segments.zip(corpus_growth) {
             self.read_caches.settled.admit_corpus_growth(growth, role);
-            self.read_caches
-                .settled
-                .replace_payload_vouchers(recorded_payload_vouchers(self.primary_path()));
             self.sealed_segment_ends = segment_ends(&entries);
             self.sealed_segments = entries;
         }
+        self.refresh_payload_vouchers(grew);
         self.activation_schedule = activation_schedule;
         Ok(CanonicalSecondaryCatchupOutcome {
             before,
             after: self.event_fence(),
         })
+    }
+
+    /// Rereads the primary's verification record when the corpus grew or the
+    /// record changed. The primary rewrites the record after each admission
+    /// and as its background scan vouches for strides, independently of the
+    /// corpus.
+    fn refresh_payload_vouchers(&self, corpus_grew: bool) {
+        let settled = &self.read_caches.settled;
+        if corpus_grew
+            || settled.payload_vouchers_record_stamp() != record_file_stamp(self.primary_path())
+        {
+            settled.replace_payload_vouchers(recorded_payload_vouchers(settled.root_dir()));
+        }
     }
 
     fn authenticate_catch_up_tail(
@@ -1155,9 +1177,9 @@ const MAX_ROCKSDB_IDENTITY_BYTES: usize = 4 * 1024;
 
 /// The payload vouchers of the primary's verification record, or none when
 /// the database identity the record is bound to cannot be read.
-fn recorded_payload_vouchers(primary_path: &Path) -> PayloadVouchers {
-    match read_primary_database_identity(primary_path) {
-        Ok(database_identity) => PayloadVouchers::recorded(primary_path, &database_identity),
+fn recorded_payload_vouchers(root: &VerifiedDir) -> PayloadVouchers {
+    match read_primary_database_identity(root) {
+        Ok(identity) => PayloadVouchers::recorded(root, &identity),
         Err(error) => {
             tracing::warn!(
                 target: "zinder::store",
@@ -1174,12 +1196,11 @@ fn recorded_payload_vouchers(primary_path: &Path) -> PayloadVouchers {
 ///
 /// A secondary instance reports an empty identity, so this reads the file
 /// `RocksDB` itself reads for a read-only open.
-fn read_primary_database_identity(primary_path: &Path) -> Result<Vec<u8>, SettledSegmentsError> {
-    let mut identity = VerifiedDir::open_existing(primary_path, &[])?
-        .read_bounded_regular_file_nofollow(
-            ROCKSDB_IDENTITY_FILE_NAME,
-            MAX_ROCKSDB_IDENTITY_BYTES,
-        )?;
+fn read_primary_database_identity(root: &VerifiedDir) -> Result<Vec<u8>, SettledSegmentsError> {
+    let (mut identity, _) = root.read_bounded_regular_file_nofollow(
+        ROCKSDB_IDENTITY_FILE_NAME,
+        MAX_ROCKSDB_IDENTITY_BYTES,
+    )?;
     if identity.last() == Some(&b'\n') {
         identity.pop();
     }

@@ -1471,8 +1471,8 @@ fn canonical_admissions_record_each_phase_under_their_store_role()
     let _recorder = metrics::set_default_local_recorder(&recorder);
     let capture = zinder_testkit::LogCapture::install_for_target("zinder::store");
     let mut store = open_store(&path, &activations, REORG_WINDOW)?;
-    store.record_admission_timing();
-    store.record_admission_timing();
+    store.accept_admission();
+    store.accept_admission();
     let _secondary = open_secondary(
         &path,
         temporary.path().join("secondary"),
@@ -1567,7 +1567,7 @@ fn a_writer_admission_records_only_once_the_writer_accepts_the_store()
         Some(admitted.revision() + 1)
     );
     assert_eq!(timed_admissions(&capture, "canonical_primary"), 0);
-    writer.record_admission_timing();
+    writer.accept_admission();
     assert_eq!(timed_admissions(&capture, "canonical_primary"), 1);
     Ok(())
 }

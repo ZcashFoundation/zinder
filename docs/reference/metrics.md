@@ -800,7 +800,7 @@ pair whose wallet store fails to open.
 | --- | --- |
 | `open` | Opening RocksDB. The writer first checks the control record, construction manifest, and mempool lifecycle through a read-only probe, then opens the primary. A secondary also catches up with the primary once. |
 | `control` | Checking the control record, mempool lifecycle, and activation schedule of the opened store. A secondary also checks the construction manifest here. The writer also reads its mempool event head, admits the node's activation schedule, raises the reorg window, and checks the retained history that ingest requires. |
-| `settled_segments` | Reading the settled segment index and admitting its files. For the writer, this includes the payload scans its [verification record](../architecture/storage-backend.md#external-settled-segments-and-cache) calls for. |
+| `settled_segments` | Reading the settled segment index and admitting its files. For the writer, this includes the payload scans its [verification record](../architecture/storage-backend.md#external-settled-segments-and-cache) calls for, but not the background scan of kernel-verified strides the record does not list. |
 | `ready_publication` | Checking the READY publication against the stored live history, reorg archive, and projection lifecycle. |
 
 | Metric | Type | Labels | Meaning |
@@ -831,11 +831,14 @@ last generation closes.
 | `zinder_store_settled_segment_pread_duration_seconds` | histogram | `kind` | Wall time per non-empty positional file read, including failed reads and retries within the operation. |
 | `zinder_store_settled_segment_reader_open_duration_seconds` | histogram | `kind`, `integrity` | Time to open one reader after a cache miss, including its index authentication, and admit it to the cache. Opens or admissions that fail, and lookups that joined an open in flight, record nothing. |
 | `zinder_store_settled_segment_frame_check_duration_seconds` | histogram | `check`, `integrity` | Time one `ZSHRNG02` frame read spent in one check: `payload_digest` (the SHA-256 of the row's payload) or `wire` (validating the `CompactBlock` wire fields, on a row's first read only). |
+| `zinder_store_settled_segment_deferred_payload_strides` | gauge | | Deferred strides that open writers have yet to verify successfully. This includes strides waiting for writer acceptance, strides in progress, and strides whose scan failed or could not start. Closing a writer removes its outstanding count. |
+| `zinder_store_settled_segment_deferred_payload_scans_total` | counter | `outcome` | Strides the background scan finished. `vouched` counts successful verification and `failed` counts verification errors, including I/O errors. A stride interrupted by shutdown counts toward neither outcome. A [persisted failure marker](../architecture/storage-backend.md#admission-and-background-verification) forces the next start to verify unrecorded strides before readiness. |
 | `zinder_store_settled_unary_read_phase_duration_seconds` | histogram | `phase` | Time one settled single-block read spent getting its shielded reader (`shielded_reader`) or supplement reader (`supplement_reader`) from the cache, reading its shielded slab (`shielded_slab`), or reading and splicing its supplement chunk (`supplement_chunk`). The reader phases include any open on a miss. When a read opens both readers, the two reader phases can run at the same time, so the phases can sum to more than the read's latency. |
 
 `integrity` names how a reader authenticates what it reads: `kernel` when
 Linux `fs-verity` verified the file, so only a row's first read records a
-wire check and, unless an admission vouched for the file, a payload digest;
+wire check and, unless an admission or its background scan vouched for the
+file, a payload digest;
 `portable` when the reader checks in-process page digests and the payload
 digest on every read; and `resident` for PostgreSQL readers,
 whose admitted index pages stay in memory and which check the payload digest

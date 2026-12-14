@@ -1196,12 +1196,7 @@ pub(super) fn encoded_block_from_payload(
 
 #[cfg(test)]
 mod tests {
-    use std::{
-        fs::OpenOptions,
-        io::{Seek, SeekFrom, Write},
-        sync::Arc,
-        sync::atomic::AtomicBool,
-    };
+    use std::sync::{Arc, atomic::AtomicBool};
 
     use prost::Message as _;
     use rust_rocksdb::DB;
@@ -1232,6 +1227,7 @@ mod tests {
                     SettledSegmentKind, SettledSegmentModules, format_segment_filename,
                     segment_dir_path,
                 },
+                replace_segment_file,
                 sealer::{
                     SettledSegmentBlockInput, SettledSegmentSealer, SettledSegmentSealerConfig,
                 },
@@ -1967,10 +1963,9 @@ mod tests {
         )?;
         let seg_file =
             segment_dir_path(live_wide_dir.path(), SettledSegmentKind::Shielded).join(seg_name);
-        let mut file = OpenOptions::new().read(true).write(true).open(&seg_file)?;
-        file.seek(SeekFrom::Start(200))?;
-        file.write_all(&[0xff, 0xaa, 0x55])?;
-        file.sync_all()?;
+        let mut bytes = std::fs::read(&seg_file)?;
+        bytes[200..203].copy_from_slice(&[0xff, 0xaa, 0x55]);
+        replace_segment_file(&seg_file, &bytes)?;
         assert!(matches!(
             encoded_compact_block_range_for_context(l_ctx, settled_req, None),
             Err(CanonicalStoreError::ArtifactCorrupt {

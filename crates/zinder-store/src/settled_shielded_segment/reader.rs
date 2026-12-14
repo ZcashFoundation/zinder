@@ -2,7 +2,7 @@
 
 use std::{
     fs::File,
-    ops::Deref,
+    ops::{ControlFlow, Deref},
     path::Path,
     sync::{
         Arc,
@@ -358,6 +358,12 @@ impl<S: PositionalByteSource> SettledShieldedSegmentReader<S> {
         }
     }
 
+    /// Marks this reader as backed by a deferred payload scan so unvalidated
+    /// rows do not skip slab reads on nullifiers-only requests.
+    pub(crate) fn defer_payload_verification(&mut self) {
+        self.index.inner.defer_payload_verification();
+    }
+
     /// Times this reader's payload-digest and wire checks in
     /// `zinder_store_settled_segment_frame_check_duration_seconds`.
     pub(crate) fn time_frame_checks(&mut self) {
@@ -388,7 +394,9 @@ impl<S: PositionalByteSource> SettledShieldedSegmentReader<S> {
         )?;
         let reader = Self { source, index };
         if options.verify_full_payload {
-            reader.verify_full_payload_with_raw(&header_bytes, &index_and_trailer)?;
+            reader.verify_full_payload_with_raw(&header_bytes, &index_and_trailer, &mut |_| {
+                ControlFlow::Continue(())
+            })?;
         }
         Ok(reader)
     }
@@ -401,11 +409,20 @@ impl<S: PositionalByteSource> SettledShieldedSegmentReader<S> {
     ///
     /// Returns [`SettledShieldedSegmentError`] on I/O failure or any body/wire mismatch.
     pub fn verify_full_payload(&self) -> Result<(), SettledShieldedSegmentError> {
+        self.verify_full_payload_paced(&mut |_| ControlFlow::Continue(()))
+    }
+
+    /// Like [`Self::verify_full_payload`], calling `pace` with the length of
+    /// each verified frame. Breaking cancels the scan before it can admit the file.
+    pub(crate) fn verify_full_payload_paced(
+        &self,
+        pace: &mut dyn FnMut(u64) -> ControlFlow<()>,
+    ) -> Result<(), SettledShieldedSegmentError> {
         let (header_bytes, index_and_trailer) = verify_opened_full_payload::<
             ShieldedSegmentContainer,
             S,
         >(&self.source, &self.index.identity())?;
-        self.verify_full_payload_with_raw(&header_bytes, &index_and_trailer)
+        self.verify_full_payload_with_raw(&header_bytes, &index_and_trailer, pace)
     }
 
     fn one_pass_drop_behind(&self) -> Option<ScanDropBehind<'_, S>> {
@@ -416,6 +433,7 @@ impl<S: PositionalByteSource> SettledShieldedSegmentReader<S> {
         &self,
         header_bytes: &[u8; HEADER_LEN],
         index_and_trailer: &[u8],
+        pace: &mut dyn FnMut(u64) -> ControlFlow<()>,
     ) -> Result<(), SettledShieldedSegmentError> {
         let raw_index_len = self.index.block_count() * ROW_INDEX_ENTRY_LEN;
         if index_and_trailer.len() != raw_index_len + TRAILER_LEN {
@@ -434,12 +452,18 @@ impl<S: PositionalByteSource> SettledShieldedSegmentReader<S> {
 
         let mut whole_digest = Sha256::new();
         whole_digest.update(*header_bytes);
+        let mut drop_behind = self.one_pass_drop_behind();
         verify_all_slab_frames(
             &self.source,
             &self.index,
             raw_index,
             &mut whole_digest,
-            self.one_pass_drop_behind(),
+            |frame| {
+                if let Some(scan) = &mut drop_behind {
+                    scan.consumed(frame);
+                }
+                pace(frame.len as u64)
+            },
         )?;
         whole_digest.update(raw_index);
         verify_whole_segment_sha256(
@@ -1028,7 +1052,7 @@ fn verify_all_slab_frames<S: PositionalByteSource>(
     index: &SettledShieldedSegmentIndex,
     raw_index: &[u8],
     whole_digest: &mut Sha256,
-    mut drop_behind: Option<ScanDropBehind<'_, S>>,
+    mut consumed: impl FnMut(ByteRange) -> ControlFlow<()>,
 ) -> Result<(), SettledShieldedSegmentError> {
     let mut reader =
         BufferedSourceSpan::new(source, index.slab_offset(), u64::from(index.slab_len()));
@@ -1078,11 +1102,9 @@ fn verify_all_slab_frames<S: PositionalByteSource>(
             return Err(err.into());
         }
         index.mark_row_valid(idx);
-        if let Some(scan) = &mut drop_behind {
-            scan.consumed(ByteRange::new(
-                index.slab_offset() + u64::from(rel_offset),
-                frame_len,
-            ));
+        let frame = ByteRange::new(index.slab_offset() + u64::from(rel_offset), frame_len);
+        if consumed(frame).is_break() {
+            return Err(SettledShieldedSegmentError::Cancelled);
         }
         prev_hash_wire = block_hash_wire;
     }

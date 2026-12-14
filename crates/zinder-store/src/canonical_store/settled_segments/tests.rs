@@ -65,6 +65,7 @@ use super::{
         segments_root_dir, write_segments_manifest_atomic,
         write_segments_manifest_atomic_in_dir_with_limit,
     },
+    replace_segment_file,
     sealer::{
         DEFAULT_MAX_SETTLED_SEGMENT_BYTES, SettledSegmentBlockInput, SettledSegmentSealer,
         SettledSegmentSealerConfig, cleanup_stale_staging_files,
@@ -1293,9 +1294,7 @@ fn strip_verity_by_replace(path: &Path, flip_last_byte: bool) -> TestResult {
         let last = bytes.last_mut().ok_or("empty segment file")?;
         *last ^= 0xff;
     }
-    let replaced = path.with_extension("replaced");
-    fs::write(&replaced, &bytes)?;
-    fs::rename(&replaced, path)?;
+    replace_segment_file(path, &bytes)?;
     Ok(())
 }
 
@@ -2215,6 +2214,12 @@ fn verified_dir_blocks_symlink_swap_outside_store() -> TestResult {
 
 #[test]
 fn snapshot_rejects_interior_block_raw_digest_mismatch() -> TestResult {
+    use super::{
+        deferred_payload_scan::DeferredStride,
+        snapshot::{StrideVerifier, verify_pinned_segments_into_cache_with_plan},
+        verification_record::SegmentScanPlan,
+    };
+
     let main_dir = TempDir::new()?;
     let alt_dir = TempDir::new()?;
     let modules = SettledSegmentModules {
@@ -2260,6 +2265,16 @@ fn snapshot_rejects_interior_block_raw_digest_mismatch() -> TestResult {
 
     let main_paths = SettledSegmentFilePaths::for_entry(main_dir.path(), &main_entry)?;
     let alt_paths = SettledSegmentFilePaths::for_entry(alt_dir.path(), &alt_entry)?;
+    let cache = SettledSegmentReaderCache::new(main_dir.path(), 1, false)?;
+    let stamps = verify_pinned_segments_into_cache_with_plan(
+        std::slice::from_ref(&main_entry),
+        false,
+        &cache,
+        &SegmentScanPlan::scan_all(),
+    )?
+    .pop()
+    .ok_or("missing verified stride")?
+    .stamps;
     replace_file_from(
         alt_paths.raw_block.as_ref().ok_or("missing alt raw")?,
         main_paths.raw_block.as_ref().ok_or("missing main raw")?,
@@ -2267,8 +2282,22 @@ fn snapshot_rejects_interior_block_raw_digest_mismatch() -> TestResult {
     let mut swapped_entry = main_entry;
     swapped_entry.raw_block_identity = alt_entry.raw_block_identity;
     assert!(matches!(
-        verify_pinned_segments(main_dir.path(), &[swapped_entry], false),
+        verify_pinned_segments(main_dir.path(), std::slice::from_ref(&swapped_entry), false),
         Err(SettledSegmentsError::Integrity(_))
+    ));
+
+    // Give the replacement its own valid pin so only the cross-check with
+    // the original supplement can detect the interior disagreement.
+    let stride = DeferredStride {
+        entry: swapped_entry,
+        expected_prev_hash: None,
+        stamps,
+    };
+    let verifier = StrideVerifier::for_deferred(std::slice::from_ref(&stride), &cache)?;
+    assert!(matches!(
+        verifier.verify_deferred(&stride, &mut |_| std::ops::ControlFlow::Continue(())),
+        Err(SettledSegmentsError::Integrity(message))
+            if message.contains("raw block digest at height 2 disagrees with ZSTSUP01")
     ));
     Ok(())
 }
@@ -3195,7 +3224,7 @@ fn portable_cold_admission_discards_verified_payload_but_keeps_indexes_when_cons
     for budget in [NonZeroU64::new(1), None] {
         let cache = SettledSegmentReaderCache::with_corpus_budget(dir.path(), entries, budget)?;
         let admission = zinder_testkit::LogCapture::install_for_target("zinder::store");
-        super::snapshot::verify_pinned_segments_into_cache(dir.path(), entries, false, &cache)?;
+        super::snapshot::verify_pinned_segments_into_cache(entries, false, &cache)?;
         let readers = cache.get_or_open(&entry)?;
         let supplement = readers.supplement.ok_or("missing cached supplement")?;
         let raw = readers.raw_block.ok_or("missing cached raw blocks")?;
@@ -3281,7 +3310,7 @@ fn assert_corrupt_cold_payloads_are_rejected(
         fs::write(path, &bytes)?;
         let cache =
             SettledSegmentReaderCache::with_corpus_budget(root, entries, NonZeroU64::new(1))?;
-        let err = super::snapshot::verify_pinned_segments_into_cache(root, entries, false, &cache)
+        let err = super::snapshot::verify_pinned_segments_into_cache(entries, false, &cache)
             .err()
             .ok_or("cold verification accepted a corrupt payload")?;
         assert!(
@@ -3802,7 +3831,7 @@ fn reader_cache_opens_modules_lazily_and_never_touches_raw_or_supplement_on_shie
     let entry_lazy = &entries[1];
 
     let paths_broken = SettledSegmentFilePaths::for_entry(dir.path(), entry_broken_aux)?;
-    fs::write(
+    replace_segment_file(
         paths_broken.supplement.as_ref().ok_or("missing sup")?,
         b"corrupted",
     )?;
@@ -3911,6 +3940,11 @@ fn a_reader_open_that_fails_admission_records_no_open() -> TestResult {
     let entry = seal_test_stride(dir.path(), 1..=4, 4, modules, None)?;
     let conflicting_reader = SettledSegmentReaderCache::with_default_capacity(dir.path(), false)?
         .get_or_open_shielded(&entry)?;
+    let integrity = if conflicting_reader.kernel_verified() {
+        "integrity=\"kernel\""
+    } else {
+        "integrity=\"portable\""
+    };
     let mut conflicting = entry.clone();
     conflicting.shielded_identity.sha256[0] ^= 0xff;
     let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
@@ -3922,7 +3956,7 @@ fn a_reader_open_that_fails_admission_records_no_open() -> TestResult {
             .find(|line| {
                 line.starts_with("zinder_store_settled_segment_reader_open_duration_seconds_count{")
                     && line.contains("kind=\"shielded\"")
-                    && line.contains("integrity=\"portable\"")
+                    && line.contains(integrity)
             })
             .and_then(|line| line.rsplit_once(' '))
             .and_then(|(_, count)| count.parse::<u64>().ok())
@@ -3992,7 +4026,7 @@ fn assert_singleflight_error_recovery(
 ) -> TestResult {
     let paths = SettledSegmentFilePaths::for_entry(store_root, entry)?;
     let backup = fs::read(&paths.shielded)?;
-    fs::write(&paths.shielded, b"corrupt")?;
+    replace_segment_file(&paths.shielded, b"corrupt")?;
     assert!(cache.evict(entry.start_height));
 
     let barrier = std::sync::Barrier::new(8);
@@ -4018,7 +4052,7 @@ fn assert_singleflight_error_recovery(
     })?;
     assert_eq!(errors.len(), 8);
 
-    fs::write(&paths.shielded, backup)?;
+    replace_segment_file(&paths.shielded, &backup)?;
     let recovered = cache.get_or_open_shielded(entry)?;
     assert_eq!(recovered.identity(), entry.shielded_identity);
     Ok(())
@@ -4039,12 +4073,9 @@ fn verify_pinned_segments_verifies_multi_stride_in_parallel_and_reports_earliest
     // Truncate stride 5 (InvalidFormat) and flip trailer of stride 2 (Integrity).
     // Lowest index (stride 2) must win deterministically.
     let paths_5 = SettledSegmentFilePaths::for_entry(dir.path(), &entries[5])?;
-    fs::write(&paths_5.shielded, b"short")?;
+    replace_segment_file(&paths_5.shielded, b"short")?;
     let paths_2 = SettledSegmentFilePaths::for_entry(dir.path(), &entries[2])?;
-    let mut bytes_2 = fs::read(&paths_2.shielded)?;
-    let last_2 = bytes_2.last_mut().ok_or("empty stride 2 shielded")?;
-    *last_2 ^= 0xff;
-    fs::write(&paths_2.shielded, bytes_2)?;
+    strip_verity_by_replace(&paths_2.shielded, true)?;
 
     let err = verify_pinned_segments(dir.path(), &entries, false)
         .err()
@@ -4254,10 +4285,32 @@ fn admit_primary_segments(
 ) -> Result<super::verification_record::PrimarySegmentAdmission, SettledSegmentsError> {
     let cache = SettledSegmentReaderCache::with_admitted_corpus(root, entries)?;
     super::verification_record::verify_primary_segments_into_cache(
-        root,
         RECORD_TEST_DATABASE,
         entries,
         &cache,
+        super::verification_record::UnvouchedPayloads::Stream,
+    )
+    .map(|(admission, _)| admission)
+}
+
+/// Admits `entries` as the canonical writer does, deferring the payloads of
+/// kernel-verified strides the record does not vouch for.
+#[cfg(target_os = "linux")]
+fn admit_deferring(
+    entries: &[SettledSegmentIndexEntry],
+    cache: &Arc<SettledSegmentReaderCache>,
+) -> Result<
+    (
+        super::verification_record::PrimarySegmentAdmission,
+        Option<super::deferred_payload_scan::DeferredPayloadScan>,
+    ),
+    SettledSegmentsError,
+> {
+    super::verification_record::verify_primary_segments_into_cache(
+        RECORD_TEST_DATABASE,
+        entries,
+        cache,
+        super::verification_record::UnvouchedPayloads::DeferKernelVerified,
     )
 }
 
@@ -4317,11 +4370,11 @@ fn a_reopen_skips_the_payload_stream_of_strides_unchanged_since_a_recorded_verif
 
     // A record written for another database vouches for nothing.
     let cache = SettledSegmentReaderCache::with_admitted_corpus(root.path(), &entries)?;
-    let other = super::verification_record::verify_primary_segments_into_cache(
-        root.path(),
+    let (other, _) = super::verification_record::verify_primary_segments_into_cache(
         b"another-database",
         &entries,
         &cache,
+        super::verification_record::UnvouchedPayloads::Stream,
     )?;
     assert_eq!(other.streamed, 3);
     Ok(())
@@ -4382,11 +4435,11 @@ fn damage_that_keeps_the_file_stamp_fails_its_reads_and_the_rolling_reverificati
     // Admission 3 rolls stride 1 and skips the damaged stride's payloads, so
     // it admits the store, but a read of the damaged block fails.
     let cache = SettledSegmentReaderCache::with_admitted_corpus(root.path(), &entries)?;
-    let third = super::verification_record::verify_primary_segments_into_cache(
-        root.path(),
+    let (third, _) = super::verification_record::verify_primary_segments_into_cache(
         RECORD_TEST_DATABASE,
         &entries,
         &cache,
+        super::verification_record::UnvouchedPayloads::Stream,
     )?;
     assert_eq!((third.streamed, third.rolling), (1, 1));
     let damaged_height = BlockHeight::new(victim.start_height.value() + 1);
@@ -4489,12 +4542,13 @@ fn admit_primary_segments_with_record_io(
 ) -> Result<super::verification_record::PrimarySegmentAdmission, SettledSegmentsError> {
     let cache = SettledSegmentReaderCache::with_admitted_corpus(root, entries)?;
     super::verification_record::verify_primary_segments_with_record_io(
-        root,
         RECORD_TEST_DATABASE,
         entries,
         &cache,
+        super::verification_record::UnvouchedPayloads::Stream,
         record_io,
     )
+    .map(|(admission, _)| admission)
 }
 
 /// A record that admission cannot remove vouches for nothing.
@@ -4513,6 +4567,7 @@ fn admission_fails_when_the_record_cannot_be_replaced_or_removed() -> TestResult
     let stuck = RecordIo {
         remove: |_| Err(injected_record_failure()),
         write: |_, _| Err(injected_record_failure()),
+        ..RecordIo::FILESYSTEM
     };
 
     for _ in 0..3 {
@@ -4549,9 +4604,26 @@ fn a_failed_record_write_leaves_no_record() -> TestResult {
 
 #[cfg(unix)]
 #[test]
+fn reusing_a_cross_check_requires_matching_stamps_for_every_file() -> TestResult {
+    use super::verification_record::StrideFileStamps;
+
+    let shielded = tempfile::tempfile()?;
+    let supplement = tempfile::tempfile()?;
+    let replacement = tempfile::tempfile()?;
+    let first = StrideFileStamps::of([&shielded, &supplement]);
+    assert!(first.same_files(&StrideFileStamps::of([&shielded, &supplement])));
+    assert!(!first.same_files(&StrideFileStamps::of([&shielded, &replacement])));
+    let missing = StrideFileStamps::default();
+    assert!(!missing.same_files(&missing));
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
 fn rolling_plans_reverify_every_unchanged_stride_within_32_admissions() -> TestResult {
     use super::verification_record::{
-        SegmentScanPlan, SegmentVerificationRecord, StrideFileStamps, StrideVerification,
+        SegmentScanPlan, SegmentVerificationRecord, StrideFileStamps, StridePayloads,
+        StrideVerification,
     };
     let root = TempDir::new()?;
     let template = seal_test_stride(
@@ -4583,14 +4655,20 @@ fn rolling_plans_reverify_every_unchanged_stride_within_32_admissions() -> TestR
         let mut record = None;
         let mut last_scan = vec![0; count];
         for admission in 0..=64 {
-            let plan = SegmentScanPlan::from_record(record, entries);
+            let plan = SegmentScanPlan::from_record(
+                record,
+                entries,
+                super::verification_record::UnvouchedPayloads::DeferKernelVerified,
+            );
             if admission > 0 {
                 assert_eq!(plan.rolling_len(), share);
             }
             let mut outcomes = Vec::new();
             for (index, entry) in entries.iter().enumerate() {
-                let payloads_scanned = plan.scans_payloads(entry, &stamps);
-                if payloads_scanned {
+                // These files are not kernel-verified, so admission streams
+                // every stride the record does not vouch for.
+                let payloads = plan.payload_scan(entry, &stamps, false);
+                if payloads == StridePayloads::Streamed {
                     last_scan[index] = admission;
                 }
                 assert!(
@@ -4599,19 +4677,24 @@ fn rolling_plans_reverify_every_unchanged_stride_within_32_admissions() -> TestR
                 );
                 outcomes.push(StrideVerification {
                     stamps: stamps.clone(),
-                    payloads_scanned,
+                    payloads,
                 });
             }
             assert_eq!(
-                outcomes.iter().filter(|scan| scan.payloads_scanned).count(),
+                outcomes
+                    .iter()
+                    .filter(|scan| scan.payloads == StridePayloads::Streamed)
+                    .count(),
                 if admission == 0 { count } else { share }
             );
-            record = Some(SegmentVerificationRecord::after_admission(
+            let (next, deferred) = SegmentVerificationRecord::after_admission(
                 RECORD_TEST_DATABASE,
                 entries,
-                &outcomes,
+                outcomes,
                 &plan,
-            ));
+            );
+            assert!(deferred.is_empty());
+            record = Some(next);
         }
     }
     Ok(())
@@ -4649,6 +4732,627 @@ fn stamp_preserving_damage_is_refused_within_the_rolling_bound() -> TestResult {
             }
         }
         assert_eq!(refused, Some(refused_on_reopen), "{stride_count} strides");
+    }
+    Ok(())
+}
+
+/// Makes the simulated kernel verify every file of `entries` under its
+/// sealed `fs-verity` pin, as on a filesystem with `fs-verity` enabled.
+#[cfg(target_os = "linux")]
+fn simulate_kernel_verity(
+    root: &Path,
+    entries: &[SettledSegmentIndexEntry],
+) -> Result<Vec<crate::segment_verity::simulated::SimulatedVerity>, Box<dyn std::error::Error>> {
+    let mut guards = Vec::new();
+    for entry in entries {
+        let paths = SettledSegmentFilePaths::for_entry(root, entry)?;
+        let files = [
+            (
+                Some(paths.shielded),
+                entry.shielded_identity.fs_verity_sha256,
+            ),
+            (
+                paths.supplement,
+                entry
+                    .supplement_identity
+                    .as_ref()
+                    .and_then(|identity| identity.fs_verity_sha256),
+            ),
+            (
+                paths.raw_block,
+                entry
+                    .raw_block_identity
+                    .as_ref()
+                    .and_then(|identity| identity.fs_verity_sha256),
+            ),
+        ];
+        for (path, pin) in files {
+            let Some(path) = path else {
+                continue;
+            };
+            let pin = pin.ok_or("a sealed segment has no fs-verity pin")?;
+            guards.push(crate::segment_verity::simulated::SimulatedVerity::new(
+                &fs::File::open(path)?,
+                pin,
+            )?);
+        }
+    }
+    Ok(guards)
+}
+
+#[cfg(target_os = "linux")]
+fn recorded_verification(root: &Path) -> Result<serde_json::Value, Box<dyn std::error::Error>> {
+    Ok(serde_json::from_slice(&fs::read(record_path(root))?)?)
+}
+
+#[cfg(target_os = "linux")]
+fn recorded_stride_count(root: &Path) -> Result<usize, Box<dyn std::error::Error>> {
+    Ok(recorded_verification(root)?["strides"]
+        .as_array()
+        .ok_or("record strides is not an array")?
+        .len())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn the_writer_defers_a_sealed_stride_only_with_native_verity() -> TestResult {
+    let root = TempDir::new()?;
+    let entries = seal_multi_test_strides(root.path(), 1, 4, all_modules())?;
+    let paths = SettledSegmentFilePaths::for_entry(root.path(), &entries[0])?;
+    let mut protected = true;
+    for path in std::iter::once(paths.shielded)
+        .chain(paths.supplement)
+        .chain(paths.raw_block)
+    {
+        protected &= crate::segment_verity::measure(&fs::File::open(path)?)?.is_some();
+    }
+    let cache = SettledSegmentReaderCache::with_admitted_corpus(root.path(), &entries)?;
+    let (admission, scan) = admit_deferring(&entries, &cache)?;
+    assert_eq!(admission.deferred, usize::from(protected));
+    assert_eq!(admission.streamed, usize::from(!protected));
+    assert_eq!(scan.is_some(), protected);
+    if let Some(scan) = scan {
+        assert_eq!(recorded_stride_count(root.path())?, 0);
+        scan.start().finish();
+    }
+    assert_eq!(recorded_stride_count(root.path())?, 1);
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_writer_streams_the_whole_stride_if_any_file_lacks_kernel_verification() -> TestResult {
+    for kind in [
+        SettledSegmentKind::Shielded,
+        SettledSegmentKind::Supplement,
+        SettledSegmentKind::RawBlock,
+    ] {
+        let root = TempDir::new()?;
+        let entries = seal_multi_test_strides(root.path(), 2, 4, all_modules())?;
+        let _verity = simulate_kernel_verity(root.path(), &entries)?;
+        let first = &entries[0];
+        let path = segment_file_path(
+            root.path(),
+            kind,
+            first.start_height,
+            first.end_block.height,
+        )?;
+        strip_verity_by_replace(&path, false)?;
+        let cache = SettledSegmentReaderCache::with_admitted_corpus(root.path(), &entries)?;
+        let (admission, scan) = admit_deferring(&entries, &cache)?;
+        assert_eq!((admission.streamed, admission.deferred), (1, 1), "{kind:?}");
+        let record = recorded_verification(root.path())?;
+        assert_eq!(
+            record["strides"][0]["start_height"],
+            first.start_height.value()
+        );
+        scan.ok_or("second stride was not deferred")?
+            .start()
+            .finish();
+        let completed = recorded_verification(root.path())?;
+        assert_eq!(recorded_stride_count(root.path())?, 2);
+        assert_eq!(completed["strides"][0], record["strides"][0]);
+        assert_eq!(
+            completed["strides"][1]["start_height"],
+            entries[1].start_height.value()
+        );
+    }
+    Ok(())
+}
+
+/// A first admission leaves kernel-verified payloads to a background scan.
+///
+/// The scan streams and records the strides no record vouched for, so the
+/// next admission streams only the rolling share.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_first_admission_defers_kernel_verified_payloads_to_a_recording_background_scan() -> TestResult
+{
+    let root = TempDir::new()?;
+    let entries = seal_multi_test_strides(root.path(), 3, 4, all_modules())?;
+    let _verity = simulate_kernel_verity(root.path(), &entries)?;
+
+    let capture = zinder_testkit::LogCapture::install_for_target("zinder::store");
+    let cache = SettledSegmentReaderCache::with_admitted_corpus(root.path(), &entries)?;
+    let (first, scan) = admit_deferring(&entries, &cache)?;
+    assert_eq!(
+        (first.strides, first.streamed, first.rolling, first.deferred),
+        (3, 0, 0, 3)
+    );
+    assert_eq!(recorded_stride_count(root.path())?, 0);
+
+    scan.ok_or("admission deferred no scan")?.start().finish();
+    assert_eq!(recorded_stride_count(root.path())?, 3);
+    assert!(!scan_failure_marked(root.path()));
+    assert!(capture.any(|event| {
+        event.field("event") == Some("settled_segment_payload_verification_finished")
+            && event.field("vouched") == Some("3")
+            && event.field("failed") == Some("0")
+    }));
+
+    let second = admit_primary_segments(root.path(), &entries)?;
+    assert_eq!(
+        (second.streamed, second.rolling, second.deferred),
+        (1, 1, 0)
+    );
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_deferred_scan_preserves_the_readers_and_lru_order_chosen_by_requests() -> TestResult {
+    let root = TempDir::new()?;
+    let entries = seal_multi_test_strides(root.path(), 3, 4, all_modules())?;
+    let _verity = simulate_kernel_verity(root.path(), &entries)?;
+    let cache = Arc::new(SettledSegmentReaderCache::new(root.path(), 2, false)?);
+    let (_, scan) = admit_deferring(&entries, &cache)?;
+    for entry in &entries {
+        cache.evict(entry.start_height);
+    }
+    cache.get_or_open_shielded(&entries[0])?;
+    let supplement = cache
+        .get_or_open_supplement(&entries[1])?
+        .ok_or("missing supplement")?;
+    scan.ok_or("admission deferred no scan")?.start().finish();
+
+    assert_eq!(recorded_stride_count(root.path())?, 3);
+    assert!(cache.contains_module(entries[0].start_height, SettledSegmentKind::Shielded));
+    assert!(!cache.contains_module(entries[1].start_height, SettledSegmentKind::Shielded));
+    assert!(!cache.contains_start_height(entries[2].start_height));
+    cache.get_or_open_shielded(&entries[2])?;
+    assert!(!cache.contains_start_height(entries[0].start_height));
+    let resident = cache
+        .get_or_open_supplement(&entries[1])?
+        .ok_or("lost supplement")?;
+    assert!(Arc::ptr_eq(&supplement, &resident));
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_deferred_scan_stays_with_the_admitted_store_after_a_rename() -> TestResult {
+    let parent = TempDir::new()?;
+    let current = parent.path().join("current");
+    let previous = parent.path().join("previous");
+    fs::create_dir(&current)?;
+    let entries = seal_multi_test_strides(&current, 1, 4, all_modules())?;
+    let _verity = simulate_kernel_verity(&current, &entries)?;
+    let cache = SettledSegmentReaderCache::with_admitted_corpus(&current, &entries)?;
+    let (_, scan) = admit_deferring(&entries, &cache)?;
+
+    fs::rename(&current, &previous)?;
+    fs::create_dir(&current)?;
+    let replacement = seal_multi_test_strides(&current, 2, 4, all_modules())?;
+    admit_primary_segments(&current, &replacement)?;
+    let original_record = fs::read(record_path(&current))?;
+    scan.ok_or("admission deferred no scan")?.start().finish();
+
+    assert_eq!(recorded_stride_count(&current)?, 2);
+    assert_eq!(fs::read(record_path(&current))?, original_record);
+    assert_eq!(recorded_stride_count(&previous)?, 1);
+    Ok(())
+}
+
+/// Three sealed test strides, the second damaged under its own pin.
+///
+/// That stride's shielded payload disagrees with its own index under the pin
+/// of its sealed bytes, as on a volume whose kernel-verified segment was
+/// re-pinned over inconsistent contents.
+#[cfg(target_os = "linux")]
+struct RepinnedDamage {
+    entries: Vec<SettledSegmentIndexEntry>,
+    _verity: Vec<crate::segment_verity::simulated::SimulatedVerity>,
+}
+
+#[cfg(target_os = "linux")]
+impl RepinnedDamage {
+    fn seal(root: &Path) -> Result<Self, Box<dyn std::error::Error>> {
+        let entries = seal_multi_test_strides(root, 3, 4, all_modules())?;
+        let victim = entries.get(1).ok_or("missing stride 2")?;
+        // A file sealed with native fs-verity cannot be opened for writing,
+        // so the victim becomes an identical plain file first. The in-place
+        // write then keeps the simulated kernel verifying it under the pin of
+        // its sealed bytes.
+        strip_verity_by_replace(
+            &SettledSegmentFilePaths::for_entry(root, victim)?.shielded,
+            false,
+        )?;
+        flip_interior_shielded_payload_byte(root, victim)?;
+        let verity = simulate_kernel_verity(root, &entries)?;
+        Ok(Self {
+            entries,
+            _verity: verity,
+        })
+    }
+
+    fn victim(&self) -> &SettledSegmentIndexEntry {
+        &self.entries[1]
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn scan_failure_marked(root: &Path) -> bool {
+    root.join(super::verification_record::PAYLOAD_SCAN_FAILED_FILE_NAME)
+        .is_file()
+}
+
+/// A stride whose pinned payload disagrees with its own index is admitted
+/// unvouched, its reads refuse the damaged row, the background scan marks
+/// the failure, and the next admission refuses the store.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_failed_background_scan_is_recorded_and_refuses_the_next_admission() -> TestResult {
+    let root = TempDir::new()?;
+    let damage = RepinnedDamage::seal(root.path())?;
+    let (entries, victim) = (&damage.entries, damage.victim());
+
+    let capture = zinder_testkit::LogCapture::install_for_target("zinder::store");
+    let cache = SettledSegmentReaderCache::with_admitted_corpus(root.path(), entries)?;
+    let (first, scan) = admit_deferring(entries, &cache)?;
+    assert_eq!((first.streamed, first.deferred), (0, 3));
+    let damaged_height = BlockHeight::new(victim.start_height.value() + 1);
+    assert!(matches!(
+        cache.get_or_open_shielded(victim)?.read_default_range(
+            BlockHeightRange::inclusive(damaged_height, damaged_height),
+            HeightOrder::Ascending,
+        ),
+        Err(SettledShieldedSegmentError::PayloadIntegrity(_))
+    ));
+
+    scan.ok_or("admission deferred no scan")?.start().finish();
+    let victim_start = victim.start_height.value().to_string();
+    assert!(capture.any(|event| {
+        event.field("event") == Some("settled_segment_payload_verification_failed")
+            && event.field("start_height") == Some(victim_start.as_str())
+    }));
+    assert!(scan_failure_marked(root.path()));
+    assert_eq!(recorded_stride_count(root.path())?, 2);
+
+    // The writer's next admission streams the unvouched stride instead of
+    // deferring it again, and refuses the store.
+    let cache = SettledSegmentReaderCache::with_admitted_corpus(root.path(), entries)?;
+    assert!(
+        admit_deferring(entries, &cache).is_err(),
+        "the next admission accepted a stride the background scan failed"
+    );
+    assert!(scan_failure_marked(root.path()));
+    Ok(())
+}
+
+/// Admits `entries` as the canonical writer does, through `record_io`.
+#[cfg(target_os = "linux")]
+fn admit_deferring_with_record_io(
+    entries: &[SettledSegmentIndexEntry],
+    cache: &Arc<SettledSegmentReaderCache>,
+    record_io: super::verification_record::RecordIo,
+) -> Result<
+    (
+        super::verification_record::PrimarySegmentAdmission,
+        Option<super::deferred_payload_scan::DeferredPayloadScan>,
+    ),
+    SettledSegmentsError,
+> {
+    super::verification_record::verify_primary_segments_with_record_io(
+        RECORD_TEST_DATABASE,
+        entries,
+        cache,
+        super::verification_record::UnvouchedPayloads::DeferKernelVerified,
+        record_io,
+    )
+}
+
+/// A failed background scan refuses the next admission even when no record
+/// write succeeds, as on a full disk.
+///
+/// The failure marker is an empty file, which needs no data blocks.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_failed_background_scan_refuses_the_next_admission_without_a_record_write() -> TestResult {
+    use super::verification_record::RecordIo;
+
+    let root = TempDir::new()?;
+    let damage = RepinnedDamage::seal(root.path())?;
+    let entries = &damage.entries;
+    let full_disk = RecordIo {
+        write: |_, _| Err(injected_record_failure()),
+        ..RecordIo::FILESYSTEM
+    };
+
+    let cache = SettledSegmentReaderCache::with_admitted_corpus(root.path(), entries)?;
+    let (first, scan) = admit_deferring_with_record_io(entries, &cache, full_disk)?;
+    assert_eq!(first.deferred, 3);
+    scan.ok_or("admission deferred no scan")?.start().finish();
+    assert!(!record_path(root.path()).exists());
+    assert!(scan_failure_marked(root.path()));
+
+    let cache = SettledSegmentReaderCache::with_admitted_corpus(root.path(), entries)?;
+    assert!(
+        admit_deferring(entries, &cache).is_err(),
+        "the next admission deferred a stride the background scan failed"
+    );
+    Ok(())
+}
+
+/// The scan retries a failure marker it could not create after each later
+/// stride.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_background_scan_retries_its_failure_marker() -> TestResult {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::verification_record::RecordIo;
+
+    static ATTEMPTS: AtomicUsize = AtomicUsize::new(0);
+    let root = TempDir::new()?;
+    let damage = RepinnedDamage::seal(root.path())?;
+    let entries = &damage.entries;
+    let transient = RecordIo {
+        mark_scan_failed: |dir| {
+            if ATTEMPTS.fetch_add(1, Ordering::SeqCst) == 0 {
+                return Err(injected_record_failure());
+            }
+            (RecordIo::FILESYSTEM.mark_scan_failed)(dir)
+        },
+        ..RecordIo::FILESYSTEM
+    };
+
+    let capture = zinder_testkit::LogCapture::install_for_target("zinder::store");
+    let cache = SettledSegmentReaderCache::with_admitted_corpus(root.path(), entries)?;
+    let (_, scan) = admit_deferring_with_record_io(entries, &cache, transient)?;
+    scan.ok_or("admission deferred no scan")?.start().finish();
+    assert_eq!(ATTEMPTS.load(Ordering::SeqCst), 2);
+    assert!(scan_failure_marked(root.path()));
+    assert_eq!(
+        capture
+            .events()
+            .into_iter()
+            .filter(|event| event.field("event")
+                == Some("settled_segment_payload_verification_failure_not_recorded"))
+            .count(),
+        1
+    );
+    Ok(())
+}
+
+/// While the failure marker exists, the writer's admission streams every
+/// stride the record does not vouch for, and a successful admission removes
+/// the marker.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_successful_admission_clears_the_failure_marker() -> TestResult {
+    let root = TempDir::new()?;
+    let entries = seal_multi_test_strides(root.path(), 3, 4, all_modules())?;
+    let _verity = simulate_kernel_verity(root.path(), &entries)?;
+    fs::File::create(
+        root.path()
+            .join(super::verification_record::PAYLOAD_SCAN_FAILED_FILE_NAME),
+    )?;
+
+    let cache = SettledSegmentReaderCache::with_admitted_corpus(root.path(), &entries)?;
+    let (admission, scan) = admit_deferring(&entries, &cache)?;
+    assert_eq!((admission.streamed, admission.deferred), (3, 0));
+    assert!(scan.is_none());
+    assert!(!scan_failure_marked(root.path()));
+    Ok(())
+}
+
+/// The record keeps the layout `v0.40.0` wrote and read, so a store that
+/// release verified keeps its vouchers.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_record_keeps_the_v0_40_layout() -> TestResult {
+    use std::collections::BTreeSet;
+
+    let keys = |value: &serde_json::Value| -> Result<BTreeSet<String>, Box<dyn std::error::Error>> {
+        Ok(value
+            .as_object()
+            .ok_or("not an object")?
+            .keys()
+            .cloned()
+            .collect())
+    };
+    let root = TempDir::new()?;
+    let entries = seal_multi_test_strides(root.path(), 3, 4, all_modules())?;
+    admit_primary_segments(root.path(), &entries)?;
+    let record = recorded_verification(root.path())?;
+    assert_eq!(
+        keys(&record)?,
+        BTreeSet::from(
+            [
+                "admissions",
+                "database_identity_sha256",
+                "strides",
+                "version"
+            ]
+            .map(String::from)
+        )
+    );
+    assert_eq!(record["version"], 2);
+    for stride in record["strides"]
+        .as_array()
+        .ok_or("strides is not an array")?
+    {
+        assert_eq!(
+            keys(stride)?,
+            BTreeSet::from(
+                [
+                    "entry_sha256",
+                    "files",
+                    "start_height",
+                    "verified_in_admission"
+                ]
+                .map(String::from)
+            )
+        );
+    }
+
+    let _verity = simulate_kernel_verity(root.path(), &entries)?;
+    let cache = SettledSegmentReaderCache::with_admitted_corpus(root.path(), &entries)?;
+    let (second, scan) = admit_deferring(&entries, &cache)?;
+    assert_eq!(
+        (second.streamed, second.rolling, second.deferred),
+        (1, 1, 0)
+    );
+    assert!(scan.is_none());
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_failed_scan_without_progress_leaves_the_record_untouched() -> TestResult {
+    use super::verification_record::record_file_stamp;
+
+    let root = TempDir::new()?;
+    let damage = RepinnedDamage::seal(root.path())?;
+    let entries = std::slice::from_ref(damage.victim());
+    let cache = SettledSegmentReaderCache::with_admitted_corpus(root.path(), entries)?;
+    let (_, scan) = admit_deferring(entries, &cache)?;
+    let before = record_file_stamp(root.path()).ok_or("missing admission record")?;
+    scan.ok_or("admission deferred no scan")?.start().finish();
+    assert!(scan_failure_marked(root.path()));
+    assert_eq!(record_file_stamp(root.path()), Some(before));
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn secondaries_cache_a_record_stamp_only_after_reading_the_file() -> TestResult {
+    use super::verification_record::{MAX_RECORD_BYTES, PayloadVouchers, record_file_stamp};
+
+    let root = TempDir::new()?;
+    let path = record_path(root.path());
+    let directory = VerifiedDir::open_existing(root.path(), &[])?;
+    let load = || PayloadVouchers::recorded(&directory, RECORD_TEST_DATABASE);
+    fs::File::create(&path)?.set_len(u64::try_from(MAX_RECORD_BYTES)? + 1)?;
+    assert!(record_file_stamp(root.path()).is_some());
+    assert_eq!(load().record_stamp(), None);
+
+    fs::write(&path, b"invalid JSON")?;
+    assert_eq!(load().record_stamp(), record_file_stamp(root.path()));
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn unverified_strides_stay_visible_until_verified_or_the_store_closes() -> TestResult {
+    let root = TempDir::new()?;
+    let damage = RepinnedDamage::seal(root.path())?;
+    let cache = SettledSegmentReaderCache::with_admitted_corpus(root.path(), &damage.entries)?;
+    let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+    let rendered = recorder.handle();
+    let unverified = || {
+        rendered.render().lines().find_map(|line| {
+            line.strip_prefix("zinder_store_settled_segment_deferred_payload_strides ")?
+                .parse::<usize>()
+                .ok()
+        })
+    };
+    let (_, scan) =
+        metrics::with_local_recorder(&recorder, || admit_deferring(&damage.entries, &cache))?;
+    assert_eq!(unverified(), Some(3));
+    drop(scan);
+    assert_eq!(unverified(), Some(0));
+
+    let (_, scan) =
+        metrics::with_local_recorder(&recorder, || admit_deferring(&damage.entries, &cache))?;
+    let mut handle = scan.ok_or("admission deferred no scan")?.start();
+    handle.finish();
+    assert_eq!(unverified(), Some(1));
+    drop(handle);
+    assert_eq!(unverified(), Some(0));
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_scan_that_cannot_open_its_directories_reports_no_completed_work() -> TestResult {
+    let root = TempDir::new()?;
+    let entries = seal_multi_test_strides(root.path(), 1, 4, all_modules())?;
+    let _verity = simulate_kernel_verity(root.path(), &entries)?;
+    let cache = SettledSegmentReaderCache::with_admitted_corpus(root.path(), &entries)?;
+    let (_, scan) = admit_deferring(&entries, &cache)?;
+    let capture = zinder_testkit::LogCapture::install_for_target("zinder::store");
+    fs::rename(segments_root_dir(root.path()), root.path().join("offline"))?;
+    scan.ok_or("admission deferred no scan")?.start().finish();
+    assert!(capture.any(|event| {
+        event.field("event") == Some("settled_segment_payload_verification_not_started")
+            && event.field("strides") == Some("1")
+    }));
+    assert!(!capture.any(|event| {
+        event.field("event") == Some("settled_segment_payload_verification_finished")
+    }));
+    assert_eq!(recorded_stride_count(root.path())?, 0);
+    assert!(!scan_failure_marked(root.path()));
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn dropping_the_background_scan_preserves_only_completed_strides() -> TestResult {
+    use super::verification_record::record_file_stamp;
+
+    for (frame, completed) in [(1, 0), (5, 1)] {
+        let root = TempDir::new()?;
+        let entries = seal_multi_test_strides(root.path(), 2, 4, all_modules())?;
+        let _verity = simulate_kernel_verity(root.path(), &entries)?;
+        let capture = zinder_testkit::LogCapture::install_for_target("zinder::store");
+        let cache = SettledSegmentReaderCache::with_admitted_corpus(root.path(), &entries)?;
+        let (_, scan) = admit_deferring(&entries, &cache)?;
+        let before = record_file_stamp(root.path());
+        let mut scan = scan.ok_or("admission deferred no scan")?;
+        let (started, in_progress) = std::sync::mpsc::channel();
+        scan.pause_on_frame = Some((frame, started));
+        let handle = scan.start();
+        in_progress.recv_timeout(Duration::from_secs(5))?;
+        drop(handle);
+
+        assert!(!scan_failure_marked(root.path()));
+        assert_eq!(recorded_stride_count(root.path())?, completed);
+        if completed == 0 {
+            assert_eq!(record_file_stamp(root.path()), before);
+        }
+        let finished = capture
+            .events()
+            .into_iter()
+            .find(|event| {
+                event.field("event") == Some("settled_segment_payload_verification_finished")
+            })
+            .ok_or("the scan did not finish when its handle dropped")?;
+        assert_eq!(
+            finished.field("vouched"),
+            Some(completed.to_string().as_str())
+        );
+        assert_eq!(finished.field("failed"), Some("0"));
+        assert_eq!(
+            finished.field("remaining"),
+            Some((2 - completed).to_string().as_str())
+        );
+        let (next, scan) = admit_deferring(&entries, &cache)?;
+        assert_eq!((next.rolling, next.deferred), (completed, 2 - completed));
+        scan.ok_or("interrupted stride was not retried")?
+            .start()
+            .finish();
+        assert_eq!(recorded_stride_count(root.path())?, 2);
     }
     Ok(())
 }

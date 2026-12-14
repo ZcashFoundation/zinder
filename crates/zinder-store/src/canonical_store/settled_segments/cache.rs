@@ -409,6 +409,16 @@ struct CachedSlot {
 }
 
 impl CachedSlot {
+    fn check_pin(&self, expected: &CacheIdentityPin) -> Result<(), SettledSegmentsError> {
+        if self.pin != *expected {
+            return Err(SettledSegmentsError::ChainLinkage(format!(
+                "cached segment at start_height {} does not match requested identity",
+                expected.start_height.value()
+            )));
+        }
+        Ok(())
+    }
+
     const fn empty(pin: CacheIdentityPin, last_used: u64) -> Self {
         Self {
             pin,
@@ -627,6 +637,11 @@ impl SettledSegmentReaderCache {
         })
     }
 
+    /// Keep scans and record writes on the admitted directory if the store path changes.
+    pub(in crate::canonical_store) const fn root_dir(&self) -> &VerifiedDir {
+        &self.root_dir
+    }
+
     /// The single-block read phase histograms this cache's reads record.
     pub(crate) const fn unary_read_phases(&self) -> &UnaryReadPhaseMetrics {
         &self.unary_read_phases
@@ -750,6 +765,12 @@ impl SettledSegmentReaderCache {
     /// verification record.
     pub(in crate::canonical_store) fn replace_payload_vouchers(&self, vouchers: PayloadVouchers) {
         *self.payload_vouchers.write() = vouchers;
+    }
+
+    /// Stamp of the verification record file the vouchers were last read
+    /// from.
+    pub(in crate::canonical_store) fn payload_vouchers_record_stamp(&self) -> Option<FileStamp> {
+        self.payload_vouchers.read().record_stamp()
     }
 
     /// Returns the configured maximum number of open segments held in the cache.
@@ -1002,21 +1023,31 @@ impl SettledSegmentReaderCache {
         Ok(())
     }
 
+    /// A sequential background scan must not evict readers or promote a
+    /// stride over one a request used more recently.
+    pub(super) fn refresh_resident_shielded(
+        &self,
+        entry: &SettledSegmentIndexEntry,
+        reader: SettledShieldedSegmentReader,
+    ) -> Result<(), SettledSegmentsError> {
+        if let Some(slot) = self.inner.lock().slots.get_mut(&entry.start_height) {
+            slot.check_pin(entry)?;
+            if slot.shielded.is_some() {
+                slot.set_module(
+                    LoadedModuleReader::Shielded(Arc::new(reader)),
+                    &self.metrics,
+                );
+            }
+        }
+        Ok(())
+    }
+
     fn verify_existing_slot_pin(
         &self,
         entry: &SettledSegmentIndexEntry,
     ) -> Result<(), SettledSegmentsError> {
-        let guard = self.inner.lock();
-        let mismatch = guard
-            .slots
-            .get(&entry.start_height)
-            .is_some_and(|slot| slot.pin != *entry);
-        drop(guard);
-        if mismatch {
-            return Err(SettledSegmentsError::ChainLinkage(format!(
-                "cached segment at start_height {} does not match requested identity",
-                entry.start_height.value()
-            )));
+        if let Some(slot) = self.inner.lock().slots.get(&entry.start_height) {
+            slot.check_pin(entry)?;
         }
         Ok(())
     }
@@ -1065,13 +1096,7 @@ impl SettledSegmentReaderCache {
         let mut guard = self.inner.lock();
         let state = &mut *guard;
         if let Some(slot) = state.slots.get_mut(&start_height) {
-            if slot.pin != *expected_pin {
-                drop(guard);
-                return Err(SettledSegmentsError::ChainLinkage(format!(
-                    "cached segment at start_height {} does not match requested identity",
-                    start_height.value()
-                )));
-            }
+            slot.check_pin(expected_pin)?;
             if let Some(reader) = slot.module(kind) {
                 state.access_clock = state.access_clock.wrapping_add(1);
                 slot.last_used = state.access_clock;
@@ -1257,6 +1282,8 @@ fn open_single_module(
             reader.time_frame_checks();
             if cache.payload_vouchers.read().vouches(entry, stamp) {
                 reader.admit_payloads();
+            } else {
+                reader.defer_payload_verification();
             }
             Ok(LoadedModuleReader::Shielded(Arc::new(reader)))
         }
