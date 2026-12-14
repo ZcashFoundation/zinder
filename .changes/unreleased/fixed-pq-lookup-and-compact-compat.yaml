@@ -1,0 +1,6 @@
+kind: fixed
+body: Post-quantum transparent lookup strings now enforce the strict single-receiver rule, rejecting companion Orchard and unrecognized data receivers with `INVALID_ARGUMENT` while accepting uppercase and metadata-bearing single-receiver spellings, deduplicating UTXO reads by lock hash, and normalizing reply addresses. Compact endpoints reject `PoolType` 5 with `UNIMPLEMENTED` on `GetBlockRange` and `GetMempoolTx` while ignoring it on `GetBlockRangeNullifiers`. Live-tail and settled unary compact-block reads honor `enforce_wire_fee_limit` consistently so wide fees above `u32::MAX` serve identically across live-tail and sealed storage, and checkpointed stores reject transparent history ranges below the first retained height. Upgrade or roll back by restarting the binaries against the same stores.
+time: 2026-12-14T23:22:00Z
+custom:
+    Bump: patch
+    Upgrade: compatible

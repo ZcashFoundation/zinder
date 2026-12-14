@@ -162,7 +162,7 @@ Block listing and block detail share one view: a `BlockSummaryRecord` per canoni
 - A number becomes a block candidate if a block exists at that height.
 - 64 hex characters are checked as a block hash and a transaction id. Two matches each get confidence 0.5.
 - Transparent, ZIP-320 TEX, and ZIP-316 unified addresses decode locally. Transparent receivers become address candidates.
-- A post-quantum lookup string goes through the parser the address reads use. It becomes a transparent address candidate keyed by its lock hash, with its canonical lookup string and its key in `post_quantum`. When an Orchard or unrecognized receiver sits beside the post-quantum receiver, a unified address candidate follows that lists the post-quantum receiver as routable, refuses the Orchard one, and reports an unrecognized one as unknown.
+- A single-receiver post-quantum lookup string goes through the parser the address reads use and becomes a transparent address candidate keyed by its lock hash, with its canonical lookup string and its key in `post_quantum`. A multi-receiver `tu` unified address with a post-quantum receiver beside Orchard or unrecognized receivers is refused as a standalone transparent lookup candidate and is decomposed as a unified address candidate that exposes its post-quantum receiver alongside the refused Orchard receiver and any unknown receivers.
 - Sapling and Sprout addresses, shielded receivers inside a unified address, and viewing keys return the typed `NotPubliclyIndexable` arm with a reason. A viewing key is never echoed back.
 - Unparseable input returns an unclassified candidate with a hint.
 

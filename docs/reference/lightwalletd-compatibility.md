@@ -288,7 +288,7 @@ Go lightwalletd v0.6.3 leaves `CompactTx.fee` unset for every transaction. A cli
 
 Both serving modes answer every non-transparent `GetBlockRange` pool selection and every `GetBlockRangeNullifiers` pool selection directly from `zinder-store`'s canonical `ZSHRNG02` settled segments and `live_tail_block` (`ZSLVTL01`) column family via `encoded_compact_block_range_up_to`. Default shielded and nullifier selections, and `SAPLING`-and-`ORCHARD` selections whose highest requested height is proven below Ironwood activation on the admitted schedule, serve the stored frames directly without protobuf decoding or re-encoding; all other non-transparent pool subsets project protobuf wire fields from the authenticated stored frame (`Slab 1` for Sapling-omitting nullifier subsets, `Slab 0` otherwise) while sharing the same 16-read encoded-range concurrency limit, chunk sizing, 512 KiB slab allocation cap, and uncompressed 8 KiB / 32 KiB gRPC batching. Only `GetBlockRange` requests that include `TRANSPARENT` fall back to reconstructing canonical `zinder_core::CompactBlock` rows under the normal chunk budget.
 
-For both range methods, repeated pool values select a pool once, and unrecognized numeric values select no transactions. A list containing only unrecognized values still returns every requested block with an empty `vtx`. A mixed list selects the recognized pools.
+For both range methods, repeated pool values select a pool once, and unrecognized numeric values select no transactions. A list containing only unrecognized values still returns every requested block with an empty `vtx`. A mixed list selects the recognized pools. Raw `PoolType` 5 (post-quantum) is handled explicitly while `pqCompactSupport` is false: `GetBlockRange` rejects it with `UNIMPLEMENTED`, and `GetBlockRangeNullifiers` ignores it like `TRANSPARENT` (falling back to the default shielded pools when no other recognized pool is requested).
 
 A Sapling-only request includes transactions with Sapling outputs even when they have no Sapling spends. For those transactions, the response contains only the transaction’s position in the block, its ID, and its fee.
 
@@ -628,18 +628,20 @@ Before sending a post-quantum address, check `GetLightdInfo.pqTransparentSupport
 When it is true, the RocksDB `wallet` preset serves that address through
 `GetTaddressTransactions`, `GetTaddressTxids`, `GetTaddressBalance`,
 `GetTaddressBalanceStream`, `GetAddressUtxos`, and `GetAddressUtxosStream`.
-The address must be the canonical lowercase ZIP 316 Revision 2 string
-(`tu1`, `tutest1`, or `turegtest1` for the served network), with one
-post-quantum receiver (typecode `0x04`, a scheme byte, and a 32-byte
-commitment) and no metadata.
+The address must be a valid ZIP 316 Revision 2 string (`tu1`, `tutest1`, or
+`turegtest1` for the served network) holding a single post-quantum receiver
+(typecode `0x04`, a scheme byte, and a 32-byte commitment) and optional valid
+metadata, in all-lowercase or all-uppercase Bech32m. Indexed UTXO replies return
+the canonical lowercase lookup string in `GetAddressUtxosReply.address`, and
+UTXO merges deduplicate addresses by lock hash.
 
-RocksDB and PostgreSQL `light-wallet` serving return `UNIMPLEMENTED` before
-forwarding a valid post-quantum address. PostgreSQL supports only
-`light-wallet` on this service. Indexed serving also returns
-`UNIMPLEMENTED` when NU8 is absent from the admitted schedule or when an
-otherwise valid address uses a noncanonical form, including an address with
-a companion receiver. Wrong-network and
-malformed addresses return `INVALID_ARGUMENT`.
+RocksDB and PostgreSQL `light-wallet` serving validate all requested addresses
+first (rejecting multi-receiver unified addresses, companion Orchard or
+unrecognized data receivers, wrong-network addresses, and malformed encodings
+with `INVALID_ARGUMENT`), and return `UNIMPLEMENTED` for valid post-quantum
+addresses when NU8 is absent from the admitted schedule or when wallet address
+indexing is unavailable. PostgreSQL supports only `light-wallet` on this
+service.
 
 The vendored v0.6.0 schema carries two additive fields from the
 [post-quantum protocol draft](https://github.com/zcash/lightwallet-protocol/pull/39).
@@ -687,7 +689,7 @@ When suffixes overlap, the shortest matching suffix takes precedence, as in Go l
 
 Zinder omits an [opaque mempool entry](../architecture/wallet-data-plane.md#opaque-mempool-entries) because it carries no compact form. Its suffix still counts toward exclusion matching. `GetMempoolStream` and `GetTransaction` still return its raw bytes.
 
-A pool list containing only unrecognized numeric values yields an empty stream. A request containing `POOL_TYPE_INVALID` (0) fails with `INVALID_ARGUMENT` before any transaction is sent. See [native mempool paging](../architecture/wallet-data-plane.md#mempool) for the snapshot limits.
+A pool list containing only unrecognized numeric values yields an empty stream. A request containing `POOL_TYPE_INVALID` (0) fails with `INVALID_ARGUMENT` before any transaction is sent, and raw `PoolType` 5 fails with `UNIMPLEMENTED` while compact post-quantum projection is unsupported. See [native mempool paging](../architecture/wallet-data-plane.md#mempool) for the snapshot limits.
 
 ### `GetMempoolStream`
 
