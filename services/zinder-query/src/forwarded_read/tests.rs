@@ -1694,3 +1694,56 @@ async fn a_lookup_after_an_expired_prefetch_waits_for_its_own_deadline() -> Resu
     assert_eq!(node.calls().len(), 1);
     Ok(())
 }
+
+#[tokio::test]
+async fn a_finished_prefetch_keeps_its_claim_until_it_is_consumed() -> Result<()> {
+    let mut node = TransactionNode::start(true, |_| RpcReply::result(json!("55")))?;
+    let source = node.source()?;
+    let limit = ForwardedReadLimit::default();
+    let target = mined(0x34, &[0x55]);
+    let id = target.location.transaction_id;
+    let first = limit
+        .prefetch_transaction_bytes(
+            &source,
+            id,
+            ForwardedReadKind::Transaction,
+            limit.deadline(),
+        )
+        .ok_or_else(|| eyre!("an uncached transaction must be prefetched"))?;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let mut called = false;
+        while !called || limit.node_call_counts(ForwardedReadKind::Transaction).0 != 0 {
+            called |= !node.calls().is_empty();
+            tokio::task::yield_now().await;
+        }
+    })
+    .await?;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    assert!(
+        limit
+            .prefetch_transaction_bytes(
+                &source,
+                id,
+                ForwardedReadKind::Transaction,
+                limit.deadline()
+            )
+            .is_none(),
+        "read but unserved bytes must still hold the claim"
+    );
+    assert_eq!(
+        first.matching(&target).await.as_deref(),
+        Some([0x55_u8].as_slice())
+    );
+    assert!(
+        limit
+            .prefetch_transaction_bytes(
+                &source,
+                id,
+                ForwardedReadKind::Transaction,
+                limit.deadline()
+            )
+            .is_some()
+    );
+    Ok(())
+}

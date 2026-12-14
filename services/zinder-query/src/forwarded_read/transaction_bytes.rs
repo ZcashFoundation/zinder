@@ -186,6 +186,15 @@ pub(super) struct PrefetchClaim {
     transaction_id: TransactionId,
 }
 
+impl std::fmt::Debug for PrefetchClaim {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("PrefetchClaim")
+            .field("transaction_id", &self.transaction_id)
+            .finish_non_exhaustive()
+    }
+}
+
 impl Drop for PrefetchClaim {
     fn drop(&mut self) {
         self.state.lock().prefetching.remove(&self.transaction_id);

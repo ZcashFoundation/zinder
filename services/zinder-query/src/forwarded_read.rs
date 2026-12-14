@@ -1008,8 +1008,8 @@ impl ForwardedReadLimit {
         let node = node.clone();
         Some(TransactionBytesPrefetch {
             kind,
+            _claim: claim,
             read: tokio::spawn(async move {
-                let _claim = claim;
                 limit
                     .node_call(
                         kind,
@@ -1162,6 +1162,10 @@ impl ForwardedReadLimit {
 #[derive(Debug)]
 pub struct TransactionBytesPrefetch {
     kind: ForwardedReadKind,
+    /// Held until the prefetch is consumed or dropped, not only while its
+    /// read runs, so bytes read but not yet served still block another early
+    /// read of the same transaction.
+    _claim: transaction_bytes::PrefetchClaim,
     read: JoinHandle<Option<zinder_core::RawTransactionBytes>>,
 }
 
