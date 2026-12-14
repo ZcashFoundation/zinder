@@ -1769,7 +1769,7 @@ async fn withdraw_and_wait_for_mempool_rebuild(
     cancel: &CancellationToken,
     reconnect_backoff: Duration,
 ) -> bool {
-    mempool_ready_signal.withdraw_certification();
+    mempool_ready_signal.withdraw_for_rebuild();
     owner.withdraw_for_rebuild().await;
     tracing::error!(
         target: "zinder::ingest",
