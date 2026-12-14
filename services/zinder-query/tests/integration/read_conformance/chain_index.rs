@@ -379,6 +379,54 @@ async fn cached_tree_state_at_a_replaced_pin<H: ReaderHarness>(
     endpoint.shut_down().await
 }
 
+/// A subtree-root read pinned to an epoch a reorg replaced answers as a
+/// block read at the pin does, even when it starts past every completed
+/// subtree and so reads no roots.
+pub(crate) async fn an_empty_subtree_root_read_at_a_replaced_pin_answers_as_a_block_read<
+    H: ReaderHarness,
+>() -> eyre::Result<()> {
+    let ReplaceableChain {
+        mut harness,
+        chain,
+        replacement,
+        mut endpoint,
+        pinned,
+    } = ReplaceableChain::<H>::serve().await?;
+    let pinned_read = PinnedRead::new(&chain, &pinned)?;
+    harness.replace_live_blocks(&replacement, pinned_read.height)?;
+    // The reorg is committed but its epoch is not published yet, and this
+    // is the first read at the pin since.
+    let roots = endpoint
+        .clients
+        .chain
+        .subtree_roots(chain::SubtreeRootsRequest {
+            shielded_protocol: chain::ShieldedProtocol::Sapling.into(),
+            start_index: 0,
+            max_entries: 1,
+            at_epoch_id: None,
+            at_visible_tip: Some(pinned_read.pin.clone()),
+        })
+        .await;
+    let roots_refused = match roots {
+        Ok(kept) => {
+            let kept = kept.into_inner();
+            assert_eq!(chain_epoch_of(kept.chain_view)?, pinned);
+            assert!(kept.subtree_roots.is_empty(), "{:?}", kept.subtree_roots);
+            false
+        }
+        Err(refusal) => {
+            assert_pin_unavailable(&refusal);
+            true
+        }
+    };
+    let refused = pinned_read.keeps_or_refuses(&mut endpoint.clients).await?;
+    ensure!(
+        roots_refused == refused,
+        "an empty subtree-root read refused the pin: {roots_refused}, a block read: {refused}"
+    );
+    endpoint.shut_down().await
+}
+
 /// Height of the first block a reorg of [`ReplaceableChain`] replaces.
 const REPLACED: u32 = SETTLED + 1;
 

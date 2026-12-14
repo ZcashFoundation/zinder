@@ -2164,7 +2164,14 @@ where
             validate_subtree_root_range(subtree_root_range)?;
             serving_read::read_at(self.pin(at_epoch_id), move |pair| async move {
                 let chain_epoch = Self::chain_epoch(&pair, at_epoch_id)?;
-                canonical_subtree_roots(pair.canonical(), chain_epoch, subtree_root_range).await
+                let roots =
+                    canonical_subtree_roots(pair.canonical(), chain_epoch, subtree_root_range)
+                        .await?;
+                // A range past the completed subtrees reads no storage.
+                if roots.subtree_roots.is_empty() {
+                    Self::confirm_cached_epoch(&pair, at_epoch_id).await?;
+                }
+                Ok(roots)
             })
             .await
         })
