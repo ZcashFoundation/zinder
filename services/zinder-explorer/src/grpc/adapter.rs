@@ -1112,7 +1112,6 @@ impl ExplorerQuery for ExplorerQueryGrpcAdapter {
                 query_mempool_summary(
                     views,
                     &mut client,
-                    self.settings.network,
                     &self.upstream_observation_cache,
                     request,
                 )

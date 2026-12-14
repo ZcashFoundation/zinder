@@ -30,6 +30,7 @@ use zinder_materialized_views::{
     BLOCK_SUMMARY_COLUMN_FAMILY, BLOCK_SUMMARY_CONSUMER_NAME, BlockSummaryConsumer,
     MaterializedViewStore, MaterializedViewStoreOptions,
 };
+use zinder_proto::v1::explorer::TransactionVersionKind;
 use zinder_proto::{
     ZINDER_ERROR_DOMAIN,
     v1::{
@@ -54,7 +55,7 @@ use zinder_runtime::{
     ComposedReadiness, Readiness, ReadinessCause, ReadinessState, not_ready_status,
 };
 use zinder_source::decode::decode_transaction;
-use zinder_testkit::ChainFixture;
+use zinder_testkit::{ChainFixture, NU8_ACTIVATION_HEIGHT, Nu8RegtestChain};
 
 const NINE_KIB_SCRIPT_BYTES: usize = 9 * 1_024;
 const PAGE_ONE_ENTRIES: u32 = 250;
@@ -406,6 +407,161 @@ async fn explorer_prices_every_snapshot_page_at_the_block_after_the_walk_epoch_t
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn explorer_mempool_preserves_pre_nu8_behavior_without_activation_table() -> Result<()> {
+    let activations = NetworkUpgradeActivations::empty(Network::ZcashRegtest);
+    let entries = build_grace_floor_wallet_entries(0, 2, 1_750_000_000_000, &activations)?;
+    let expected_ids = globally_sorted_txids(&[&entries]);
+    let wallet_service =
+        ScriptedWalletQuery::single_page_at_tip(Network::ZcashRegtest, 10, entries);
+    let (mut client, guard) = spawn_explorer_on(
+        Network::ZcashRegtest,
+        wallet_service,
+        tempfile::tempdir()?,
+        |adapter| adapter,
+    )
+    .await?;
+
+    let summary = client
+        .mempool_summary(MempoolSummaryRequest::default())
+        .await?
+        .into_inner();
+    let snapshot = client
+        .mempool_snapshot(MempoolSnapshotRequest {
+            max_entries: 10,
+            ..Default::default()
+        })
+        .await?
+        .into_inner();
+    let activity = client
+        .mempool_activity(MempoolActivityRequest {
+            max_entries: 10,
+            ..Default::default()
+        })
+        .await?
+        .into_inner();
+    guard.shutdown().await;
+
+    assert_eq!(summary.transaction_count, 2);
+    for (surface, rows) in [
+        ("snapshot", &snapshot.entries),
+        ("activity", &activity.entries),
+    ] {
+        let ids: Vec<String> = rows.iter().map(|row| row.transaction_id.clone()).collect();
+        assert_eq!(ids, expected_ids, "{surface} txid order");
+        for row in rows {
+            assert_eq!(row.logical_actions, 1, "{surface} logical_actions");
+            // Independently derived Regtest ZIP 317 fee: 1,000 zat/action * max(2, 1) actions.
+            assert_eq!(row.zip317_conventional_fee_zat, Some(2_000), "{surface}");
+            assert_eq!(row.paid_fee_zat, None, "{surface}");
+        }
+    }
+    Ok(())
+}
+
+fn nu8_mempool_entry() -> Result<(zinder_testkit::Nu8TransactionOracle, chain::MempoolEntry)> {
+    let chain = Nu8RegtestChain::load()?;
+    let nu8_height = BlockHeight::new(NU8_ACTIVATION_HEIGHT.value() + 1);
+    let oracle = chain.oracles(nu8_height).get(1).cloned().ok_or_else(|| {
+        eyre!(
+            "NU8 fixture block {} has no spend transaction",
+            nu8_height.value()
+        )
+    })?;
+    let raw_transaction_bytes = chain.transaction_bytes(nu8_height, 1)?;
+    let entry = chain::MempoolEntry {
+        transaction_id: encode_rpc_transaction_id_hex(oracle.transaction_id),
+        auth_digest: oracle
+            .auth_digest
+            .map_or_else(String::new, zinder_core::wire::encode_rpc_auth_digest_hex),
+        raw_transaction_bytes,
+        compact_transaction_data: Some(chain::CompactTransactionData::default()),
+        first_seen_unix_millis: 1_750_000_000_000,
+        first_seen_chain_epoch: None,
+        transparent_outputs: Vec::new(),
+        transparent_spends: Vec::new(),
+    };
+    Ok((oracle, entry))
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn explorer_mempool_serves_nu8_v7_transaction_without_activation_table() -> Result<()> {
+    let (oracle, entry) = nu8_mempool_entry()?;
+    let wallet_service = ScriptedWalletQuery::single_page_at_tip(
+        Network::ZcashRegtest,
+        NU8_ACTIVATION_HEIGHT.value(),
+        vec![entry],
+    );
+    let (mut client, guard) = spawn_explorer_on(
+        Network::ZcashRegtest,
+        wallet_service,
+        tempfile::tempdir()?,
+        |adapter| adapter,
+    )
+    .await?;
+
+    let summary = client
+        .mempool_summary(MempoolSummaryRequest::default())
+        .await?
+        .into_inner();
+    let snapshot = client
+        .mempool_snapshot(MempoolSnapshotRequest {
+            max_entries: 10,
+            ..Default::default()
+        })
+        .await?
+        .into_inner();
+    let activity = client
+        .mempool_activity(MempoolActivityRequest {
+            max_entries: 10,
+            ..Default::default()
+        })
+        .await?
+        .into_inner();
+    guard.shutdown().await;
+
+    assert_eq!(summary.transaction_count, 1);
+    for (surface, rows) in [
+        ("snapshot", &snapshot.entries),
+        ("activity", &activity.entries),
+    ] {
+        assert_eq!(rows.len(), 1, "{surface}");
+        let row = &rows[0];
+        assert_eq!(
+            row.version.as_ref().map(|version| version.kind),
+            Some(TransactionVersionKind::V7 as i32),
+            "{surface}"
+        );
+        assert_eq!(row.paid_fee_zat, oracle.explicit_fee_zat, "{surface}");
+        assert_eq!(
+            row.transparent_output_total_zat,
+            oracle.output_total_zat(),
+            "{surface}"
+        );
+        let counts = row
+            .component_counts
+            .as_ref()
+            .ok_or_else(|| eyre!("{surface} missing component_counts"))?;
+        assert_eq!(
+            usize::try_from(counts.transparent_input_count)?,
+            oracle.script_inputs.len() + oracle.post_quantum_inputs.len(),
+            "{surface}"
+        );
+        assert_eq!(
+            usize::try_from(counts.transparent_output_count)?,
+            oracle.script_outputs.len() + oracle.post_quantum_outputs.len(),
+            "{surface}"
+        );
+        // Independently derived Regtest ZIP 317 fee: 1,000 zat/action * max(2, logical_actions).
+        assert_eq!(
+            row.zip317_conventional_fee_zat,
+            Some(u64::from(row.logical_actions.max(2)) * 1_000),
+            "{surface}"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn explorer_preserves_point_in_time_membership_across_same_epoch_updates() -> Result<()> {
     let activations = NetworkUpgradeActivations::empty(Network::ZcashRegtest);
     let initial = build_wallet_entries(0, 2, 1_750_000_000_000, &activations)?;
@@ -586,6 +742,11 @@ enum WalletSnapshotBehavior {
     MainnetTipAdvancesAfterFirstPage {
         advanced: Arc<AtomicBool>,
         pages: [Vec<chain::MempoolEntry>; 2],
+    },
+    SinglePageAtTip {
+        network: Network,
+        visible_tip_height: u32,
+        entries: Vec<chain::MempoolEntry>,
     },
 }
 
@@ -782,6 +943,22 @@ impl ScriptedWalletQuery {
         Self::with_behavior(WalletSnapshotBehavior::MainnetTipAdvancesAfterFirstPage {
             advanced: Arc::new(AtomicBool::new(false)),
             pages,
+        })
+    }
+
+    fn single_page_at_tip(
+        network: Network,
+        visible_tip_height: u32,
+        entries: Vec<chain::MempoolEntry>,
+    ) -> Self {
+        Self::with_behavior(WalletSnapshotBehavior::SinglePageAtTip {
+            network,
+            visible_tip_height,
+            entries,
+        })
+        .reporting_tip(chain::BlockTip {
+            height: visible_tip_height,
+            hash: "22".repeat(32),
         })
     }
 
@@ -1126,6 +1303,40 @@ impl ScriptedWalletQuery {
                     } else {
                         3_589_998
                     }
+                })
+            }
+            WalletSnapshotBehavior::SinglePageAtTip {
+                network,
+                visible_tip_height,
+                entries,
+            } => {
+                if !from_cursor.is_empty() {
+                    return Err(Status::invalid_argument(format!(
+                        "unexpected cursor {from_cursor:?}"
+                    )));
+                }
+                let tip = chain::BlockTip {
+                    height: *visible_tip_height,
+                    hash: "22".repeat(32),
+                };
+                Ok(WalletMempoolSnapshotResponse {
+                    chain_view: Some(chain::ChainView {
+                        coverage: None,
+                        chain_epoch: Some(chain::ChainEpoch {
+                            chain_epoch_id: u64::from(tip.height),
+                            network_name: encode_zinder_native_chain_name(*network).to_owned(),
+                            visible_tip: Some(tip.clone()),
+                            settled_tip: Some(tip.clone()),
+                            artifact_schema_version: 1,
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    }),
+                    events_resume_cursor: Vec::new(),
+                    snapshot_age_millis: 25,
+                    entries: entries.clone(),
+                    next_cursor: Vec::new(),
+                    source_tip: Some(tip),
                 })
             }
         }
