@@ -134,6 +134,16 @@ for line in '      - test-tiers' '      - test' '        run: scripts/test-nexte
     --ci-pr-workflow "$temporary_directory/incomplete-reader-ci.yml"
 done
 
+sed 's/shard: \[1, 2, 3, 4\]/shard: [1, 2, 3]/' \
+  "$ci_pr_workflow" > "$temporary_directory/missing-reader-shard.yml"
+expect_rejected_because "missing reader shard" "must cover partitions" \
+  --ci-pr-workflow "$temporary_directory/missing-reader-shard.yml"
+
+sed '/^      - name: Test (unit + integration)$/,/^        run: |$/s/^        run: |$/        run: >/' \
+  "$ci_pr_workflow" > "$temporary_directory/folded-reader-step.yml"
+expect_rejected_because "folded reader command" "a folded run" \
+  --ci-pr-workflow "$temporary_directory/folded-reader-step.yml"
+
 sed 's/ --ignore-default-filter --run-ignored=all / --run-ignored=all /' \
   "$ci_pr_workflow" > "$temporary_directory/filtered-ci-pr.yml"
 expect_rejected_because \

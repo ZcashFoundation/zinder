@@ -42,9 +42,8 @@ SCOPED_FAMILIES = {
 
 NEXTEST_RUN = (("archived-nextest", "run"), ("cargo-nextest", "nextest", "run"),
                ("cargo", "nextest", "run"))
-# A listing reuses the archive and covers every partition, so these options
-# of a step's run do not change what it selects. Each takes a value.
-PLUMBING_OPTIONS = {"--archive-file", "--extract-to", "--workspace-remap", "--partition"}
+# The listing reuses the archive that the workflow extracts.
+PLUMBING_OPTIONS = {"--archive-file", "--extract-to", "--workspace-remap"}
 # The options and flags that choose what a run selects.
 SELECTION_OPTIONS = {"--profile", "--run-ignored", "-E", "--filterset", "--filter-expr"}
 SELECTION_FLAGS = {"--ignore-default-filter"}
@@ -84,13 +83,36 @@ def run_commands(step):
     if len(runs) != 1:
         raise SelectionError(f"expected one run in step {step[0].strip()!r}")
     value = step[runs[0]].removeprefix("        run:").strip()
-    if value in {"|", "|-", ">", ">-"}:
-        body = step[runs[0] + 1:block_end(step, runs[0], 8)]
+    body = step[runs[0] + 1:block_end(step, runs[0], 8)]
+    if value.startswith(">"):
+        raise SelectionError("a folded run can hide nextest options, use a literal block (|)")
+    if value in {"|", "|-", "|+"}:
         value = "\n".join(line[10:] for line in body)
+    elif any(line.strip() for line in body):
+        raise SelectionError("use a literal block (|) for a multiline run")
     return value.replace("\\\n", " ").splitlines()
 
 
-def selection_args(command):
+def check_partitions(value, step, job):
+    """Only a complete hash partition matrix selects the same tests as an unpartitioned list."""
+    partition = re.fullmatch(r"hash:\$\{SHARD\}/([1-9][0-9]*)", value)
+    if not partition or "          SHARD: ${{ matrix.shard }}" not in step:
+        raise SelectionError(f"cannot verify the nextest partition {value!r} against matrix.shard")
+    matrices = [index for index, line in enumerate(job) if line == "      matrix:"]
+    if len(matrices) != 1:
+        raise SelectionError("expected one matrix for the nextest partitions")
+    start = matrices[0]
+    entries = [line.strip() for line in job[start + 1:block_end(job, start, 6)]
+               if line.strip() and not line.lstrip().startswith("#")]
+    shards = re.fullmatch(r"shard: \[([0-9]+(?:, *[0-9]+)*)\]", entries[0]) if len(entries) == 1 else None
+    if not shards:
+        raise SelectionError("expected a single shard list covering every nextest partition")
+    actual = sorted(int(shard) for shard in shards[1].split(","))
+    if len(actual) != int(partition[1]) or actual != list(range(1, len(actual) + 1)):
+        raise SelectionError(f"matrix.shard {actual} must cover partitions 1 through {partition[1]}")
+
+
+def selection_args(command, step, job):
     words = shlex.split(command)
     tail = next((words[len(prefix):] for prefix in NEXTEST_RUN
                  if tuple(words[:len(prefix)]) == prefix), None)
@@ -99,8 +121,10 @@ def selection_args(command):
     selected = []
     words = iter(tail)
     for word in words:
-        option, separator, _ = word.partition("=")
-        if option in PLUMBING_OPTIONS:
+        option, separator, value = word.partition("=")
+        if option == "--partition":
+            check_partitions(value if separator else next(words, ""), step, job)
+        elif option in PLUMBING_OPTIONS:
             if not separator:
                 next(words, None)
         elif option in SELECTION_OPTIONS:
@@ -142,7 +166,8 @@ def postgres_major(step, job):
 def lane_args(workflow, lane):
     name, major = LANE_STEPS[lane]
     step, job = find_step(workflow.read_text().splitlines(), name)
-    selections = [args for args in map(selection_args, run_commands(step)) if args is not None]
+    selections = [args for command in run_commands(step)
+                  if (args := selection_args(command, step, job)) is not None]
     if len(selections) != 1:
         raise SelectionError(f"expected one nextest run in step {name!r}, found {len(selections)}")
     if major is not None and postgres_major(step, job) != major:

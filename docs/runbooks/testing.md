@@ -76,7 +76,11 @@ The same script checks the
 with `scripts/check-read-conformance-selection.py`. It lists each engine's
 lane with the selection arguments of the `ci-pr` step that runs it: the
 in-memory and `RocksDB` cases with the `test` shards, and the PostgreSQL cases,
-ignored ones included, with the PostgreSQL 18 driver step. It fails when an
+ignored ones included, with the PostgreSQL 18 driver step. Before listing
+the `test` shards together, the script checks that the matrix runs every
+hash partition exactly once. Use a single line or a literal YAML block
+(`run: |`) for these commands. The checker rejects folded blocks because
+folding can change which arguments belong to a command. It fails when an
 engine lacks a shared case another engine runs, when the canonical, chain
 event, or `ChainIndex` family is empty, when a lane omits or wrongly selects a
 case, or when the PostgreSQL step does not test PostgreSQL 18. The wallet

@@ -174,6 +174,30 @@ class LaneArguments(unittest.TestCase):
         self.assertEqual(outcome.returncode, 0, outcome.stderr)
         self.assertEqual(outcome.stdout.split("\0")[:-1], ["--profile=ci"])
 
+    def test_the_matrix_must_run_every_partition(self):
+        for old, new in (
+            ("shard: [1, 2, 3, 4]", "shard: [1, 2, 3]"),
+            ("shard: [1, 2, 3, 4]", "shard: [1, 2, 2, 4]"),
+            ("shard: [1, 2, 3, 4]", "shard: [1, 2, 3, 4]\n        exclude: [{shard: 4}]"),
+            ("          SHARD: ${{ matrix.shard }}", "          SHARD: 1"),
+            ("hash:${SHARD}/4", "hash:${SHARD}/5"),
+            ("hash:${SHARD}/4", "hash:1/4"),
+        ):
+            with self.subTest(change=new):
+                outcome = self.lane_args("ci", self.edited(old, new))
+                self.assertEqual(outcome.returncode, 2, outcome.stdout)
+                self.assertIn("partition", outcome.stderr)
+
+    def test_a_folded_run_cannot_hide_a_filter(self):
+        step = self.postgres_step()
+        for marker in (">", ">-"):
+            with self.subTest(marker=marker):
+                run = step.replace("run: archived-nextest run ",
+                                   f"run: {marker}\n          archived-nextest run\n          ")
+                outcome = self.lane_args("ci-postgres", self.edited(step, run))
+                self.assertEqual(outcome.returncode, 2, outcome.stdout)
+                self.assertIn("folded", outcome.stderr)
+
     def test_the_postgres_lane_runs_ignored_tests_of_the_query_package(self):
         outcome = self.lane_args("ci-postgres")
         self.assertEqual(outcome.returncode, 0, outcome.stderr)
