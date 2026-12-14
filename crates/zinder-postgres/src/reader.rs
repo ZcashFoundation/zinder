@@ -683,11 +683,16 @@ impl PostgresCanonicalSnapshot {
         zinder_store::StreamTokenAuthenticator::new(self.shared.cursor_auth_key)
     }
 
-    /// Reads an admitted historical [`ChainEpoch`] by `epoch_id` if still retained.
+    /// Reads a retained [`ChainEpoch`] by `epoch_id`, answering `None` for an
+    /// epoch above this snapshot's pinned epoch.
     pub async fn chain_epoch_at(
         &self,
         epoch_id: ChainEpochId,
     ) -> Result<Option<ChainEpoch>, PostgresStoreError> {
+        if epoch_id > self.chain_epoch.id {
+            self.validate_pin().await?;
+            return Ok(None);
+        }
         let schema = self.schema();
         let eid = u64_to_i64(epoch_id.value(), "epoch_id")?;
         let sql = format!(
@@ -743,7 +748,10 @@ impl PostgresCanonicalSnapshot {
         }))
     }
 
-    /// Checks that the opening tip and store generation still match the ready canonical store.
+    /// Checks that the store generation still matches and the opening tip is still canonical.
+    ///
+    /// An endpoint in the same generation that has yet to replay the pinned epoch
+    /// returns [`PostgresStoreError::StoreNotReady`]. The same pin can be retried.
     pub async fn validate_pin(&self) -> Result<(), PostgresStoreError> {
         self.read_pinned("validating canonical snapshot pin", "SELECT 1", &[])
             .await?;
@@ -2401,7 +2409,7 @@ impl PostgresCanonicalSnapshot {
             .pool
             .read_typed_with_cancel(operation, &sql, &all_params, cancel)
             .await?;
-        verify_observed_pin(rows.first(), &self.snapshot_pin())?;
+        verify_observed_pin(rows.first(), &self.snapshot_pin(), schema)?;
         Ok(rows)
     }
 
@@ -3835,6 +3843,7 @@ fn snapshot_pin_sql(schema: &str) -> String {
         "SELECT (SELECT block_hash FROM {schema}.block_header WHERE height = $1)
                     AS observed_tip_hash,
                 metadata.canonical_identity AS observed_store_generation,
+                metadata.visible_epoch_id AS observed_epoch_id,
                 visible_tip_height AS published_tip_height
          FROM (SELECT 1::smallint AS id) expected
          LEFT JOIN {schema}.store_metadata metadata ON metadata.id = expected.id AND metadata.ready"
@@ -3851,16 +3860,31 @@ async fn verify_pinned_branch_in_txn(
         .query_typed_one(&snapshot_pin_sql(schema), &[(&tip_height, Type::INT8)])
         .await
         .map_err(|err| PostgresStoreError::sql("verifying pinned canonical snapshot", &err))?;
-    verify_observed_pin(Some(&row), pin)
+    verify_observed_pin(Some(&row), pin, schema)
 }
 
-fn verify_observed_pin(row: Option<&Row>, pin: &SnapshotPin) -> Result<(), PostgresStoreError> {
+fn verify_observed_pin(
+    row: Option<&Row>,
+    pin: &SnapshotPin,
+    schema: &str,
+) -> Result<(), PostgresStoreError> {
     let observed_generation =
         row.and_then(|row| row.get::<_, Option<&str>>("observed_store_generation"));
     if observed_generation != Some(pin.generation.as_ref()) {
         return Err(PostgresStoreError::SnapshotInvalidated {
             epoch_id: pin.epoch_id,
             reason: PostgresSnapshotInvalidation::StoreGenerationChanged,
+        });
+    }
+    // A reorg can return to the same block hash under a newer epoch.
+    // A lagging replica can neither confirm that epoch nor prove it displaced.
+    let observed_epoch = row
+        .and_then(|row| row.get::<_, Option<i64>>("observed_epoch_id"))
+        .map(|epoch| i64_to_u64(epoch, ArtifactFamily::BlockHeader, "visible_epoch_id"))
+        .transpose()?;
+    if observed_epoch.is_some_and(|epoch| epoch < pin.epoch_id) {
+        return Err(PostgresStoreError::StoreNotReady {
+            schema: schema.to_owned(),
         });
     }
     let Some(observed) = row.and_then(|row| row.get("observed_tip_hash")) else {

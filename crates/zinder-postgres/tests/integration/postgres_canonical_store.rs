@@ -1662,6 +1662,132 @@ async fn verify_reorg_displaced_archive_and_cursor(
 
 #[tokio::test]
 #[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn a_pin_read_behind_its_epoch_is_retryable_while_a_reorg_refuses_it() -> Result<()> {
+    let env = PostgresTestEnv::setup("pin_behind").await?;
+    let activations = sample_regtest_upgrade_activations();
+    let mut writer = build_fee_test_writer(&env).await?;
+    let baseline = writer.visible_epoch();
+    let settled = BlockId::new(baseline.visible_tip_height, baseline.visible_tip_hash);
+    let block = build_synthetic_block(3, 1, settled.hash, false)?;
+    append_live(&mut writer, &activations, block, settled).await?;
+    let config = PostgresReaderConfig {
+        pool: env.write_pool_config(),
+        ..env.reader_config(activations.network(), false)
+    };
+    let (_reader, snapshot, _) = PostgresCanonicalReader::open(config).await?;
+    assert!(snapshot.chain_epoch().id > baseline.id);
+    let (client, connection) =
+        tokio_postgres::connect(env.write_url.expose_secret(), NoTls).await?;
+    let driver = tokio::spawn(connection);
+    check_older_pin_observations(&client, &env.schema_name, &snapshot, baseline.id.value()).await?;
+    driver.abort();
+    snapshot.validate_pin().await?;
+    snapshot.displaced_block_count().await?;
+
+    let fork = build_synthetic_block(3, 9, settled.hash, false)?;
+    writer
+        .commit_live_replacement(
+            BlockHeight::new(3),
+            vec![(fork, Vec::new())],
+            &activations,
+            UnixTimestampMillis::new(1_700_000_002_000),
+        )
+        .await?;
+    for error in pin_errors(&snapshot).await {
+        assert!(matches!(
+            error,
+            Some(PostgresStoreError::SnapshotInvalidated {
+                epoch_id,
+                reason: zinder_postgres::PostgresSnapshotInvalidation::TipReplaced { pinned_height },
+            }) if epoch_id == snapshot.chain_epoch().id.value() && pinned_height == BlockHeight::new(3)
+        ));
+    }
+    env.cleanup().await
+}
+
+async fn check_older_pin_observations(
+    client: &tokio_postgres::Client,
+    schema: &str,
+    snapshot: &zinder_postgres::PostgresCanonicalSnapshot,
+    earlier_epoch: u64,
+) -> Result<()> {
+    // Change only the columns the two pin checks observe. A standby can
+    // show the same hash, a displaced hash, or no block at the pinned height.
+    let pinned_epoch = snapshot.chain_epoch().id.value();
+    client
+        .batch_execute(&format!(
+        "CREATE TEMP TABLE saved_header AS SELECT * FROM {schema}.block_header WHERE height = 3;
+         CREATE TEMP TABLE saved_metadata AS SELECT canonical_identity FROM {schema}.store_metadata;"
+    ))
+        .await?;
+    for change in [
+        format!("UPDATE {schema}.store_metadata SET visible_epoch_id = {earlier_epoch}"),
+        format!(
+            "UPDATE {schema}.block_header SET block_hash = decode(repeat('00', 32), 'hex') WHERE height = 3"
+        ),
+        format!(
+            "DELETE FROM {schema}.block_header WHERE height = 3;
+                 UPDATE {schema}.store_metadata SET visible_tip_height = 2"
+        ),
+    ] {
+        client.batch_execute(&change).await?;
+        for error in pin_errors(snapshot).await {
+            assert!(
+                matches!(error, Some(PostgresStoreError::StoreNotReady { .. })),
+                "{change}: {error:?}"
+            );
+        }
+    }
+
+    client
+        .batch_execute(&format!(
+            "UPDATE {schema}.store_metadata SET canonical_identity = 'another-store'"
+        ))
+        .await?;
+    for error in pin_errors(snapshot).await {
+        assert!(matches!(
+            error,
+            Some(PostgresStoreError::SnapshotInvalidated {
+                reason: zinder_postgres::PostgresSnapshotInvalidation::StoreGenerationChanged,
+                ..
+            })
+        ));
+    }
+    client
+        .batch_execute(&format!(
+            "UPDATE {schema}.store_metadata SET visible_epoch_id = {pinned_epoch},
+         canonical_identity = (SELECT canonical_identity FROM saved_metadata)"
+        ))
+        .await?;
+    for error in pin_errors(snapshot).await {
+        assert!(matches!(
+            error,
+            Some(PostgresStoreError::SnapshotInvalidated {
+                reason: zinder_postgres::PostgresSnapshotInvalidation::TipLowered { .. },
+                ..
+            })
+        ));
+    }
+    client
+        .batch_execute(&format!(
+            "INSERT INTO {schema}.block_header SELECT * FROM saved_header;
+         UPDATE {schema}.store_metadata SET visible_tip_height = 3"
+        ))
+        .await?;
+    Ok(())
+}
+
+async fn pin_errors(
+    snapshot: &zinder_postgres::PostgresCanonicalSnapshot,
+) -> [Option<PostgresStoreError>; 2] {
+    [
+        snapshot.validate_pin().await.err(),
+        snapshot.displaced_block_count().await.err(),
+    ]
+}
+
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
 async fn writer_fence_rejects_split_brain_and_allows_expired_lease_takeover() -> Result<()> {
     let env = PostgresTestEnv::setup("fence").await?;
     let activations = sample_regtest_upgrade_activations();

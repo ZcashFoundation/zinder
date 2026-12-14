@@ -5,15 +5,21 @@
 //! responses. They are written only against those interfaces and against a
 //! [`ReaderHarness`], which builds the stored chain a case describes and
 //! opens readers at its current fence. A storage engine runs the suite by
-//! implementing the harness and instantiating the cases with
-//! [`canonical_reader_conformance`], [`chain_event_conformance`],
-//! [`chain_index_conformance`], [`follow_blocks_conformance`], and
-//! [`wallet_reader_conformance`]; only the wallet cases need a wallet
-//! reader. An engine whose cursors carry a store lineage also instantiates
-//! [`store_lineage_conformance`]. The `ChainIndex` cases serve the engine's canonical reader over
-//! gRPC, as a deployment without a wallet projection does, and the
-//! `FollowBlocks` cases also need the engine's path to the writer's
-//! freshness attestation.
+//! implementing the harness and registering the shared canonical, chain
+//! event, coverage, and `ChainIndex` cases at once with
+//! [`shared_reader_conformance`]. Only the wallet cases, registered with
+//! [`wallet_reader_conformance`], need a wallet reader. An engine that
+//! implements the follow and spent-output harnesses also registers
+//! [`follow_blocks_conformance`] and [`spent_output_conformance`], and one
+//! whose cursors carry a store lineage registers
+//! [`store_lineage_conformance`]. The `ChainIndex` cases serve the engine's
+//! canonical reader over gRPC, as a deployment without a wallet projection
+//! does, and the `FollowBlocks` cases also need the engine's path to the
+//! writer's freshness attestation.
+//!
+//! `scripts/check-read-conformance-selection.py` requires every engine to
+//! register the same shared cases and each CI job to select its engine's
+//! cases.
 //!
 //! Chains come from the testkit's [`ChainFixture`] and [`CanonicalBaseline`],
 //! which describe blocks, transactions, and transparent outputs without
@@ -47,10 +53,16 @@ pub(crate) mod wallet;
 ///
 /// The harness plays the canonical writer: it publishes a baseline, then
 /// appends and replaces blocks. Each reader it opens holds the fence that was
-/// current when it opened, however the harness moves on afterward.
+/// current when it opened while the harness appends. Once a reorg replaces
+/// blocks of that fence, the reader answers as [`Self::REPLACED_FENCE`]
+/// declares.
 pub(crate) trait ReaderHarness: Sized {
     /// Canonical reader of this engine.
     type Canonical: CanonicalReader;
+
+    /// How a reader this harness opened answers after a reorg replaces blocks
+    /// of its fence.
+    const REPLACED_FENCE: ReplacedFence;
 
     /// Publishes `baseline` as the first canonical fence, with
     /// `activations` as the writer-admitted network-upgrade schedule.
@@ -76,6 +88,23 @@ pub(crate) trait ReaderHarness: Sized {
 
     /// Opens a canonical reader at the current fence.
     fn canonical_reader(&mut self) -> eyre::Result<Self::Canonical>;
+}
+
+/// How a canonical reader answers after a reorg replaces blocks of the fence
+/// it opened at.
+///
+/// Each engine keeps one of these outcomes for every read, so a case can
+/// require it exactly rather than accept either.
+pub(crate) enum ReplacedFence {
+    /// The reader keeps answering from the chain it opened on, so a request
+    /// pinned to its epoch is answered from the displaced chain.
+    Kept,
+    /// The reader keeps only the best chain, so every read fails with
+    /// [`StorageReadError::ReaderInvalidated`] and a request pinned to its
+    /// epoch fails with `CHAIN_EPOCH_PIN_UNAVAILABLE`.
+    ///
+    /// [`StorageReadError::ReaderInvalidated`]: zinder_query::StorageReadError::ReaderInvalidated
+    Invalidated,
 }
 
 /// A [`ReaderHarness`] that also projects the wallet store.
@@ -107,6 +136,8 @@ macro_rules! canonical_reader_conformance {
             a_replay_reads_its_own_seed_not_one_built_outside_it,
             subtree_roots_answer_the_completed_range,
             a_subtree_root_below_retained_history_is_unavailable,
+            chain_epoch_lookups_stop_at_the_reader_fence,
+            a_reorg_keeps_displaced_epochs_and_hides_later_ones,
             a_reader_keeps_its_fence_while_the_writer_appends,
             a_reorg_replaces_blocks_only_for_readers_opened_after_it,
         );
@@ -250,6 +281,39 @@ macro_rules! follow_blocks_conformance {
     };
 }
 
+/// Registers the cases every engine runs, each ignored with `$reason` when given.
+macro_rules! shared_reader_conformance {
+    ($(#[ignore = $reason:literal])? $harness:ident) => {
+        mod canonical_cases {
+            $crate::integration::read_conformance::canonical_reader_conformance!(
+                $(#[ignore = $reason])?
+                super::$harness
+            );
+        }
+
+        mod chain_event_cases {
+            $crate::integration::read_conformance::chain_event_conformance!(
+                $(#[ignore = $reason])?
+                super::$harness
+            );
+        }
+
+        mod coverage_cases {
+            $crate::integration::read_conformance::coverage_conformance!(
+                $(#[ignore = $reason])?
+                super::$harness
+            );
+        }
+
+        mod chain_index_cases {
+            $crate::integration::read_conformance::chain_index_conformance!(
+                $(#[ignore = $reason])?
+                super::$harness
+            );
+        }
+    };
+}
+
 /// Instantiates every wallet conformance case as a test against
 /// `$harness`.
 macro_rules! wallet_reader_conformance {
@@ -309,6 +373,6 @@ macro_rules! stateless_serving_conformance {
 pub(crate) use {
     canonical_reader_conformance, chain_event_conformance, chain_index_conformance,
     conformance_cases, coverage_conformance, follow_blocks_conformance, sealed_segment_conformance,
-    spent_output_conformance, stateless_serving_conformance, store_lineage_conformance,
-    wallet_reader_conformance,
+    shared_reader_conformance, spent_output_conformance, stateless_serving_conformance,
+    store_lineage_conformance, wallet_reader_conformance,
 };

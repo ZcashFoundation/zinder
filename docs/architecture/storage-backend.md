@@ -762,31 +762,43 @@ metrics stays `canonical_store` or `wallet_store`:
 
 A conformance suite in `services/zinder-query/tests/integration/read_conformance/`
 defines how every implementation answers, including bounded pages, range
-ends, proven absence, a reader that keeps its fence while the writer moves,
-and reorg replacement. A reader opened before a reorg answers from the chain
-it opened on or fails as invalidated, and never from the replacement. Its
-chain event cases fix how the visible and settled
+ends, proven absence, a reader that keeps its fence while the writer appends,
+and reorg replacement. Its chain event cases fix how the visible and settled
 [chain event streams](chain-events.md) start, page, resume on another reader,
 hold or advance settlement across a reorg, hand off from a resume point
 exactly once, and refuse pruned cursors and cursors from a replaced store. It is
 written only against the interfaces and a harness that stores a chain the
 testkit describes. An engine runs it by implementing the harness and
-instantiating the canonical, chain event, `ChainIndex`, `FollowBlocks`, and
-wallet cases, which run separately. The `ChainIndex` cases serve the engine's canonical
-reader through the `ChainIndex` gRPC service, as a deployment without a wallet
-projection does, and require the same wire answers from every engine; a
-request pinned to an epoch a reorg replaced answers from that epoch's chain or
-fails with `CHAIN_EPOCH_PIN_UNAVAILABLE`. The `FollowBlocks` cases follow the
-chain through reorgs of 1, 2, and 50 blocks, an equal-height fork, and a
-shorter winning branch, both live and after a restart from a saved checkpoint,
-and require a `Rewind` to the exact common ancestor each time. They also
-require a quiet stream to relay the writer's freshness until it expires and
-the stream to refuse a checkpoint another store issued. The `RocksDB` harness runs every case
-in the default test tiers. A canonical reader that holds its chain in memory
-runs all but the wallet and `FollowBlocks` cases, which shows the canonical
-interface can be implemented without `RocksDB`. The PostgreSQL reader runs the
-canonical, chain event, `ChainIndex`, and `FollowBlocks` cases in the
-[PostgreSQL gate](../runbooks/testing.md#postgresql-gate).
+registering the shared canonical, chain event, coverage, and `ChainIndex`
+cases with one macro. Both persistent engines also run the segment sealing,
+store lineage, spent-output, and `FollowBlocks` cases. Only an engine with a wallet projection registers the wallet cases. The
+`ChainIndex` cases serve the engine's canonical reader through the
+`ChainIndex` gRPC service, as a deployment without a wallet projection does,
+and require the same wire answers from every engine. The `FollowBlocks` cases
+follow the chain through reorgs of 1, 2, and 50 blocks, an equal-height fork,
+and a shorter winning branch, both live and after a restart from a saved
+checkpoint, and require a `Rewind` to the exact common ancestor each time. They
+also require a quiet stream to relay the writer's freshness until it expires
+and the stream to refuse a checkpoint another store issued.
+
+A reader opened before a reorg never answers from the replacement chain. Each
+harness declares which of two outcomes its engine guarantees, and the reorg
+cases require that outcome for every read:
+
+| Engine | Reader opened before the reorg | Request pinned to the replaced epoch |
+| --- | --- | --- |
+| `RocksDB`, and the in-memory reader | Answers from the chain it opened on | Answers from that epoch's chain while the query retains the epoch |
+| PostgreSQL | Fails every read with `ReaderInvalidated` | Fails with `FAILED_PRECONDITION` and `CHAIN_EPOCH_PIN_UNAVAILABLE` |
+
+The `RocksDB` harness runs every case in the default test tiers. A canonical
+reader that holds its chain in memory runs the shared cases, which shows the
+canonical interface can be implemented without `RocksDB`. The PostgreSQL
+reader runs its cases in the
+[PostgreSQL gate](../runbooks/testing.md#postgresql-gate). The
+[nextest selector check](../runbooks/testing.md#default-validation-gate) fails
+when an engine lacks a shared case, when the persistent engines register
+different cases in a family only they run, or when an engine's CI job does not
+select one of its cases.
 
 ## Resource bounds
 
@@ -1020,9 +1032,14 @@ after failover or any timeline change, and route fresh admissions to endpoints
 that follow the same WAL history. See [PostgreSQL timelines](https://www.postgresql.org/docs/18/continuous-archiving.html#BACKUP-TIMELINES)
 and [WAL position functions](https://www.postgresql.org/docs/18/functions-admin.html#FUNCTIONS-ADMIN-BACKUP).
 
-SQL-backed and cached snapshot reads check readiness, the opening tip, and
-store generation in the same PostgreSQL view as any queried data. Retained
-mempool handles check readiness, generation, and cursor key before reading.
+SQL-backed and cached snapshot reads check readiness, store generation,
+epoch, and the opening tip in the same PostgreSQL view as any queried data.
+A replica in the same generation that has yet to replay the pinned epoch
+returns a retryable error. A reorg can return to the same tip hash under
+a later epoch, so even a matching hash cannot confirm that epoch. The
+original pin remains usable once the replica catches up.
+
+Retained mempool handles check readiness, generation, and cursor key before reading.
 Mempool snapshot, point, and event reads require certification for the
 current canonical tip. Point lookups and initial snapshot pages can wait for
 [the certification window described under `GetTransaction`](../reference/lightwalletd-compatibility.md#gettransaction).

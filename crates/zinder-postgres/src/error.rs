@@ -141,7 +141,7 @@ pub enum PostgresStoreError {
         reason: String,
     },
 
-    /// Store schema does not yet contain an admitted READY baseline.
+    /// The store has yet to publish a READY baseline or replay a required change.
     #[error("postgres canonical store in schema '{schema}' is not READY yet")]
     StoreNotReady {
         /// Target PostgreSQL schema name.

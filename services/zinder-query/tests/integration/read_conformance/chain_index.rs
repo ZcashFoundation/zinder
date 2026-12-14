@@ -1,10 +1,9 @@
 //! `ChainIndex` conformance cases, served over gRPC from a canonical reader
 //! alone.
 //!
-//! A deployment without a wallet projection serves `ChainIndex` from its
-//! canonical reader and no `WalletIndex`. These cases serve that listener
-//! over each engine's reader and require the same wire answers from every
-//! engine, including how a request pinned to a replaced epoch is answered.
+//! These cases exercise a canonical reader without a wallet projection.
+//! A request pinned to a replaced epoch must follow the engine's
+//! [`ReaderHarness::REPLACED_FENCE`] policy.
 //! The listener here has no live mempool; `postgres::chain_index_mempool`
 //! serves a `PostgreSQL` listener's mempool reads from the writer's tables.
 
@@ -42,7 +41,7 @@ use zinder_testkit::{
 };
 
 use super::{
-    ReaderHarness,
+    ReaderHarness, ReplacedFence,
     canonical::{
         MANY_EVENTS, MINED_HEIGHT, TIP, block_id, chain, chain_completing_subtrees,
         chain_with_mined_transaction, committed_range, fixture_block, with_coinbases,
@@ -372,14 +371,26 @@ async fn pin_on_a_replaced_epoch<H: ReaderHarness>(first_tip: TipRead) -> eyre::
     // The reorg is committed but its epoch is not published yet. A tip read
     // that comes first refuses the pin exactly when a block read does, as no
     // earlier read has found the reorg for it.
-    let tip_refused = pinned_read
-        .tip_keeps_or_refuses(&mut endpoint.clients, first_tip)
-        .await?;
-    let refused = pinned_read.keeps_or_refuses(&mut endpoint.clients).await?;
-    ensure!(
-        tip_refused == refused,
-        "a first {first_tip:?} read refused the pin: {tip_refused}, a block read: {refused}"
+    let refuses_pin = matches!(H::REPLACED_FENCE, ReplacedFence::Invalidated);
+    assert_eq!(
+        pinned_read
+            .tip_keeps_or_refuses(
+                &mut endpoint.clients,
+                first_tip,
+                None,
+                Some(pinned_read.pin.clone())
+            )
+            .await?,
+        refuses_pin,
+        "first {first_tip:?} read after replacement"
     );
+    assert_eq!(
+        pinned_read.keeps_or_refuses(&mut endpoint.clients).await?,
+        refuses_pin
+    );
+    pinned_read
+        .tips_keep_or_refuse(&mut endpoint.clients, refuses_pin)
+        .await?;
     // Once a read has found the pinned chain replaced, an unpinned tip read
     // waits for the replacement rather than name the replaced epoch.
     let mut unpinned_client = endpoint.clients.chain.clone();
@@ -393,7 +404,7 @@ async fn pin_on_a_replaced_epoch<H: ReaderHarness>(first_tip: TipRead) -> eyre::
     endpoint.publish(&mut harness)?;
     let unpinned = chain_epoch_of(unpinned.await??)?;
     ensure!(
-        !refused || unpinned.chain_epoch_id > pinned.chain_epoch_id,
+        !refuses_pin || unpinned.chain_epoch_id > pinned.chain_epoch_id,
         "an unpinned tip read named the replaced epoch {}",
         unpinned.chain_epoch_id
     );
@@ -405,10 +416,12 @@ async fn pin_on_a_replaced_epoch<H: ReaderHarness>(first_tip: TipRead) -> eyre::
 
     // Once a read has found the pinned chain replaced, no read answers the
     // pin from that epoch's cached tips.
-    let refused_after = pinned_read.keeps_or_refuses(&mut endpoint.clients).await?;
-    assert!(!refused || refused_after, "a refused pin must stay refused");
+    assert_eq!(
+        pinned_read.keeps_or_refuses(&mut endpoint.clients).await?,
+        refuses_pin
+    );
     pinned_read
-        .tips_keep_or_refuse(&mut endpoint.clients, refused_after)
+        .tips_keep_or_refuse(&mut endpoint.clients, refuses_pin)
         .await?;
     endpoint.shut_down().await
 }
@@ -462,10 +475,11 @@ async fn cached_tree_state_at_a_replaced_pin<H: ReaderHarness>(
             true
         }
     };
-    let refused = pinned_read.keeps_or_refuses(&mut endpoint.clients).await?;
-    ensure!(
-        tree_state_refused == refused,
-        "a cached {read:?} read refused the pin: {tree_state_refused}, a block read: {refused}"
+    let refuses_pin = matches!(H::REPLACED_FENCE, ReplacedFence::Invalidated);
+    assert_eq!(tree_state_refused, refuses_pin, "cached {read:?}");
+    assert_eq!(
+        pinned_read.keeps_or_refuses(&mut endpoint.clients).await?,
+        refuses_pin
     );
     endpoint.shut_down().await
 }
@@ -510,10 +524,11 @@ pub(crate) async fn an_empty_subtree_root_read_at_a_replaced_pin_answers_as_a_bl
             true
         }
     };
-    let refused = pinned_read.keeps_or_refuses(&mut endpoint.clients).await?;
-    ensure!(
-        roots_refused == refused,
-        "an empty subtree-root read refused the pin: {roots_refused}, a block read: {refused}"
+    let refuses_pin = matches!(H::REPLACED_FENCE, ReplacedFence::Invalidated);
+    assert_eq!(roots_refused, refuses_pin, "empty subtree-root read");
+    assert_eq!(
+        pinned_read.keeps_or_refuses(&mut endpoint.clients).await?,
+        refuses_pin
     );
     endpoint.shut_down().await
 }
@@ -649,11 +664,20 @@ impl<'a> PinnedRead<'a> {
         clients: &mut NativeIndexClients,
         refused: bool,
     ) -> eyre::Result<()> {
+        let epoch = Some(self.pinned.chain_epoch_id);
         for tip in [TipRead::Visible, TipRead::Settled] {
-            ensure!(
-                self.tip_keeps_or_refuses(clients, tip).await? == refused,
-                "a {tip:?} read at a pin a block read refused: {refused} disagreed"
-            );
+            for (form, at_epoch_id, at_visible_tip) in [
+                ("at_epoch_id", epoch, None),
+                ("at_visible_tip", None, Some(self.pin.clone())),
+                ("both", epoch, Some(self.pin.clone())),
+            ] {
+                assert_eq!(
+                    self.tip_keeps_or_refuses(clients, tip, at_epoch_id, at_visible_tip)
+                        .await?,
+                    refused,
+                    "{tip:?} with {form}"
+                );
+            }
         }
         Ok(())
     }
@@ -664,13 +688,14 @@ impl<'a> PinnedRead<'a> {
         &self,
         clients: &mut NativeIndexClients,
         tip: TipRead,
+        at_epoch_id: Option<u64>,
+        at_visible_tip: Option<chain::BlockTip>,
     ) -> eyre::Result<bool> {
-        let at_visible_tip = Some(self.pin.clone());
         let answer = match tip {
             TipRead::Visible => clients
                 .chain
                 .visible_tip_block(chain::VisibleTipBlockRequest {
-                    at_epoch_id: None,
+                    at_epoch_id,
                     at_visible_tip,
                 })
                 .await
@@ -678,7 +703,7 @@ impl<'a> PinnedRead<'a> {
             TipRead::Settled => clients
                 .chain
                 .settled_tip_block(chain::SettledTipBlockRequest {
-                    at_epoch_id: None,
+                    at_epoch_id,
                     at_visible_tip,
                 })
                 .await
