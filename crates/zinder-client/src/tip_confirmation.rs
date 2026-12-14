@@ -68,6 +68,13 @@ impl CurrentTip {
 /// [`Self::AboveServedTip`] and [`Self::Unconfirmed`]: a fresh attestation
 /// that confirms another block at the candidate's height displaces the
 /// candidate whether or not the server has reached that height.
+///
+/// One exception: when the writer confirmed a block above the candidate,
+/// the check reads that block's height again, and if the attestation in
+/// that second reply confirms a different block, the result is
+/// [`Self::Unconfirmed`], even when the new block is another block at the
+/// candidate's height. Ask again: a check that starts from the new
+/// attestation reports [`Self::Displaced`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum WithholdReason {
