@@ -212,6 +212,53 @@ async fn a_heartbeat_leaves_the_snapshot_age_unchanged() -> Result<()> {
     env.cleanup().await
 }
 
+/// An earlier writer that takes the lease owns the snapshot's age.
+///
+/// A release before `snapshot_certified_term` certifies without touching the
+/// certification columns, so the age follows its heartbeat rather than the
+/// certification an upgraded writer recorded before it.
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn an_earlier_writer_that_takes_the_lease_owns_the_snapshot_age() -> Result<()> {
+    let env = PostgresTestEnv::setup("mempool_rollback_age").await?;
+    let mut store = MembershipStore::open(&env).await?;
+    store.replace_snapshot(&[1]).await?;
+    let state = format!("\"{}\".mempool_writer_state", env.schema_name);
+    update_one_row(
+        &env,
+        &format!(
+            "UPDATE {state} \
+             SET snapshot_certified_at = snapshot_certified_at - interval '60 seconds', \
+                 updated_at = updated_at - interval '60 seconds'"
+        ),
+    )
+    .await?;
+
+    // The earlier writer takes the lease and certifies the same tip, writing
+    // only the columns its release knows.
+    update_one_row(
+        &env,
+        &format!(
+            "UPDATE {state} \
+             SET writer_term = writer_term + 1, writer_identity = 'earlier-release', \
+                 heartbeat_expires_at = clock_timestamp() + interval '30 seconds', \
+                 updated_at = clock_timestamp()"
+        ),
+    )
+    .await?;
+
+    let page = store
+        .reader
+        .snapshot_page(None, NonZeroU32::MAX, DEFAULT_MEMPOOL_SNAPSHOT_MAX_BYTES)
+        .await?;
+    assert!(
+        page.snapshot_age_millis < 60_000,
+        "the earlier writer renewed its snapshot just now, got {} ms",
+        page.snapshot_age_millis
+    );
+    env.cleanup().await
+}
+
 /// An event page stops once its events' stored bytes reach the page budget,
 /// without reading the event after them, and reports that more follow.
 #[tokio::test]

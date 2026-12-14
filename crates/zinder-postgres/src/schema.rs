@@ -137,15 +137,19 @@ async fn verify_required_tables_present(
 /// Mempool columns a store created before them lacks, as table, column, and
 /// definition.
 ///
-/// Both stay nullable, so an earlier writer redeployed against the store can
-/// still write its rows. A `mempool_tx` row without `snapshot_wire_bytes`
-/// fills a snapshot page alone.
-const ADDED_MEMPOOL_COLUMNS: [(&str, &str, &str); 2] = [
+/// All stay nullable, so an earlier writer redeployed against the store can
+/// still write its rows. Readers count a snapshot's age from
+/// `snapshot_certified_at` only while `snapshot_certified_term` names the
+/// current lease, because an earlier writer that takes the lease leaves both
+/// untouched. A `mempool_tx` row without `snapshot_wire_bytes` fills a
+/// snapshot page alone.
+const ADDED_MEMPOOL_COLUMNS: [(&str, &str, &str); 3] = [
     (
         "mempool_writer_state",
         "snapshot_certified_at",
         "TIMESTAMPTZ",
     ),
+    ("mempool_writer_state", "snapshot_certified_term", "INT8"),
     (
         "mempool_tx",
         "snapshot_wire_bytes",
@@ -493,6 +497,7 @@ CREATE TABLE IF NOT EXISTS {schema}.mempool_writer_state (
     certified_tip_hash BYTEA,
     certification_lost_at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp(),
     snapshot_certified_at TIMESTAMPTZ,
+    snapshot_certified_term INT8,
     CHECK ((certified_tip_height IS NULL) = (certified_tip_hash IS NULL)),
     latest_sequence INT8 NOT NULL,
     oldest_retained_sequence INT8 NOT NULL,

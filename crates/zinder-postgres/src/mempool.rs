@@ -864,7 +864,8 @@ fn live_mempool_state_sql(schema: &str, key_param: usize) -> String {
                 LEAST({wait_ms}, GREATEST(0, {wait_ms} - 1000 * EXTRACT(EPOCH FROM (clock_timestamp() \
                     - GREATEST(m.certification_lost_at, s.visible_tip_published_at)))))::INT8 AS tip_wait_remaining_ms, \
                 GREATEST(0.0, EXTRACT(EPOCH FROM (clock_timestamp() \
-                    - COALESCE(m.snapshot_certified_at, m.updated_at))) * 1000.0)::FLOAT8 \
+                    - CASE WHEN m.snapshot_certified_term = m.writer_term \
+                        THEN m.snapshot_certified_at ELSE m.updated_at END)) * 1000.0)::FLOAT8 \
                     AS certified_age_ms \
          FROM {schema}.store_metadata s \
          LEFT JOIN {schema}.mempool_writer_state m ON m.id = 1 \

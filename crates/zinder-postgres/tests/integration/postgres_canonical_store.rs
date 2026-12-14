@@ -2278,9 +2278,9 @@ async fn construction_refuses_a_writer_missing_truncate_privilege() -> Result<()
 
 /// A writer that owns an older store's tables adds its missing mempool columns.
 ///
-/// The store predates `snapshot_certified_at` and `snapshot_wire_bytes`. A
-/// writer that does not own its tables refuses, naming the statements its
-/// owner must run.
+/// The store predates `snapshot_certified_at`, `snapshot_certified_term`,
+/// and `snapshot_wire_bytes`. A writer that does not own its tables refuses,
+/// naming the statements its owner must run.
 #[tokio::test]
 #[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
 async fn writer_adds_the_missing_mempool_columns_to_an_existing_store() -> Result<()> {
@@ -2294,6 +2294,7 @@ async fn writer_adds_the_missing_mempool_columns_to_an_existing_store() -> Resul
     client
         .batch_execute(&format!(
             "ALTER TABLE {namespace}.mempool_writer_state DROP COLUMN snapshot_certified_at;
+         ALTER TABLE {namespace}.mempool_writer_state DROP COLUMN snapshot_certified_term;
          ALTER TABLE {namespace}.mempool_tx DROP COLUMN snapshot_wire_bytes;
          CREATE ROLE {role};
          GRANT USAGE ON SCHEMA {namespace} TO {role};
@@ -2324,6 +2325,7 @@ async fn writer_adds_the_missing_mempool_columns_to_an_existing_store() -> Resul
     assert!(
         matches!(&rejection, PostgresStoreError::AdmissionRefused { reason }
             if reason.contains("ADD COLUMN IF NOT EXISTS snapshot_certified_at")
+                && reason.contains("ADD COLUMN IF NOT EXISTS snapshot_certified_term")
                 && reason.contains("ADD COLUMN IF NOT EXISTS snapshot_wire_bytes")),
         "{rejection}"
     );
@@ -2336,13 +2338,13 @@ async fn writer_adds_the_missing_mempool_columns_to_an_existing_store() -> Resul
         env.count_query(
             "SELECT COUNT(*) FROM pg_attribute \
              WHERE (attrelid = '{schema}.mempool_writer_state'::regclass \
-                    AND attname = 'snapshot_certified_at' \
+                    AND attname IN ('snapshot_certified_at', 'snapshot_certified_term') \
                     OR attrelid = '{schema}.mempool_tx'::regclass \
                     AND attname = 'snapshot_wire_bytes') \
                AND NOT attisdropped"
         )
         .await?,
-        2
+        3
     );
     client
         .batch_execute(&format!("DROP OWNED BY {role}; DROP ROLE {role}"))
