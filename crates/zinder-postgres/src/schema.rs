@@ -84,7 +84,7 @@ pub(crate) async fn ensure_schema_initialized(
             )));
         }
         verify_required_tables_present(pool, schema).await?;
-        return add_snapshot_certification_time(pool, schema).await;
+        return add_missing_mempool_columns(pool, schema).await;
     }
 
     let schema_exists: bool = pool
@@ -134,53 +134,80 @@ async fn verify_required_tables_present(
     Ok(())
 }
 
-/// Adds `mempool_writer_state.snapshot_certified_at` to a store created
-/// before it, or names the statement the schema owner must run.
-async fn add_snapshot_certification_time(
+/// Mempool columns a store created before them lacks, as table, column, and
+/// definition.
+///
+/// Both stay nullable, so an earlier writer redeployed against the store can
+/// still write its rows. A `mempool_tx` row without `snapshot_wire_bytes`
+/// fills a snapshot page alone.
+const ADDED_MEMPOOL_COLUMNS: [(&str, &str, &str); 2] = [
+    (
+        "mempool_writer_state",
+        "snapshot_certified_at",
+        "TIMESTAMPTZ",
+    ),
+    (
+        "mempool_tx",
+        "snapshot_wire_bytes",
+        "INT8 CHECK (snapshot_wire_bytes > 0)",
+    ),
+];
+
+/// Adds the [`ADDED_MEMPOOL_COLUMNS`] a store created before them lacks, or
+/// names the statement the schema owner must run.
+async fn add_missing_mempool_columns(
     pool: &PostgresClientPool,
     schema: &str,
 ) -> Result<(), PostgresStoreError> {
-    // ALTER takes an ACCESS EXCLUSIVE lock even when the column exists, so it
-    // runs only for a store that lacks the column, with a bounded lock wait.
-    let (missing, owned) = pool
-        .query_typed_opt(
-            "checking postgres mempool certification time",
-            "SELECT NOT EXISTS (SELECT 1 FROM pg_attribute \
-                     WHERE attrelid = to_regclass($1 || '.mempool_writer_state') \
-                       AND attname = 'snapshot_certified_at' AND NOT attisdropped), \
-                    EXISTS (SELECT 1 FROM pg_tables \
-                     WHERE schemaname = $1 AND tablename = 'mempool_writer_state' \
-                       AND tableowner = current_user)",
-            &[(&schema, Type::TEXT)],
-        )
-        .await?
-        .map_or((false, false), |row| (row.get(0), row.get(1)));
-    if !missing {
+    let mut statements = Vec::new();
+    let mut owned = true;
+    for (table, column, column_type) in ADDED_MEMPOOL_COLUMNS {
+        // ALTER takes an ACCESS EXCLUSIVE lock even when the column exists, so
+        // it runs only for a store that lacks the column, with a bounded lock
+        // wait.
+        let (missing, table_owned) = pool
+            .query_typed_opt(
+                "checking postgres mempool columns",
+                "SELECT NOT EXISTS (SELECT 1 FROM pg_attribute \
+                         WHERE attrelid = to_regclass($1 || '.' || $2) \
+                           AND attname = $3 AND NOT attisdropped), \
+                        EXISTS (SELECT 1 FROM pg_tables \
+                         WHERE schemaname = $1 AND tablename = $2 \
+                           AND tableowner = current_user)",
+                &[
+                    (&schema, Type::TEXT),
+                    (&table, Type::TEXT),
+                    (&column, Type::TEXT),
+                ],
+            )
+            .await?
+            .map_or((false, false), |row| (row.get(0), row.get(1)));
+        if missing {
+            owned &= table_owned;
+            statements.push(format!(
+                "ALTER TABLE {schema}.{table} ADD COLUMN IF NOT EXISTS {column} {column_type};"
+            ));
+        }
+    }
+    if statements.is_empty() {
         return Ok(());
     }
-    let ddl = render_snapshot_certification_time_ddl(schema);
+    let ddl = statements.join(" ");
     if !owned {
         return Err(PostgresStoreError::admission(format!(
-            "mempool_writer_state lacks snapshot_certified_at; the schema owner must run: {ddl}"
+            "the mempool tables lack columns this release reads; the schema owner must run: {ddl}"
         )));
     }
     let ddl = format!("SET LOCAL lock_timeout = '5s'; {ddl}");
-    pool.with_write_transaction("adding postgres mempool certification time", |txn| {
+    pool.with_write_transaction("adding postgres mempool columns", |txn| {
         Box::pin(async move {
-            txn.batch_execute(&ddl).await.map_err(|err| {
-                PostgresStoreError::sql("adding postgres mempool certification time", &err)
-            })?;
+            txn.batch_execute(&ddl)
+                .await
+                .map_err(|err| PostgresStoreError::sql("adding postgres mempool columns", &err))?;
             Ok((txn, ()))
         })
     })
     .await
-}
-
-fn render_snapshot_certification_time_ddl(schema: &str) -> String {
-    format!(
-        "ALTER TABLE {schema}.mempool_writer_state \
-         ADD COLUMN IF NOT EXISTS snapshot_certified_at TIMESTAMPTZ;"
-    )
 }
 
 /// Renders the idempotent PostgreSQL DDL for `schema`.
@@ -477,7 +504,8 @@ CREATE TABLE IF NOT EXISTS {schema}.mempool_writer_state (
 CREATE TABLE IF NOT EXISTS {schema}.mempool_tx (
     transaction_id BYTEA PRIMARY KEY,
     added_sequence INT8 NOT NULL,
-    entry_bytes BYTEA NOT NULL
+    entry_bytes BYTEA NOT NULL,
+    snapshot_wire_bytes INT8 CHECK (snapshot_wire_bytes > 0)
 );
 
 CREATE TABLE IF NOT EXISTS {schema}.mempool_event (

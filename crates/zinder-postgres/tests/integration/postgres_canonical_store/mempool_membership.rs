@@ -75,6 +75,110 @@ async fn a_byte_bounded_snapshot_page_reads_only_the_entries_it_keeps() -> Resul
     env.cleanup().await
 }
 
+/// A snapshot page budgets each entry by the bytes it takes in the response,
+/// which exceed its stored bytes, so it reads no entry the response leaves
+/// out.
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn a_snapshot_page_reads_only_the_entries_its_response_keeps() -> Result<()> {
+    let env = PostgresTestEnv::setup("mempool_page_wire").await?;
+    let mut store = MembershipStore::open(&env).await?;
+    let entries = [1, 2]
+        .iter()
+        .map(|seed| make_mempool_entry(*seed, 512, store.epoch))
+        .collect::<Result<Vec<_>>>()?;
+    store.replace_snapshot_of_size(&[1, 2], 512).await?;
+    let mut stored = Vec::new();
+    for entry in &entries {
+        let filter = format!(
+            "transaction_id = decode(repeat('{:02x}', 32), 'hex')",
+            entry.transaction_id().as_bytes()[0]
+        );
+        let wire = env
+            .count_query(&format!(
+                "SELECT snapshot_wire_bytes FROM {{schema}}.mempool_tx WHERE {filter}"
+            ))
+            .await?;
+        let record = env
+            .count_query(&format!(
+                "SELECT octet_length(entry_bytes)::INT8 FROM {{schema}}.mempool_tx WHERE {filter}"
+            ))
+            .await?;
+        assert_eq!(
+            usize::try_from(wire)?,
+            zinder_proto::wire::mempool_snapshot_entry_encoded_len(entry)
+        );
+        stored.push((usize::try_from(record)?, usize::try_from(wire)?));
+    }
+    let [(_, first_wire), (second_record, second_wire)] = stored[..] else {
+        return Err(eyre!("expected two stored entries"));
+    };
+    // Both stored records fit in this budget, but the second response entry
+    // does not.
+    let budget = first_wire + second_record;
+    assert!(budget < first_wire + second_wire);
+
+    corrupt_stored_bytes(
+        &env,
+        "mempool_tx",
+        "entry_bytes",
+        "transaction_id = decode(repeat('02', 32), 'hex')",
+    )
+    .await?;
+    let first = store
+        .reader
+        .snapshot_page(None, NonZeroU32::MAX, budget)
+        .await?;
+    assert_eq!(seeds(&first.entries), [1]);
+    assert!(first.next_cursor.is_some());
+    let bounded_by_count = store
+        .reader
+        .snapshot_page(None, NonZeroU32::MIN, usize::MAX)
+        .await?;
+    assert_eq!(seeds(&bounded_by_count.entries), [1]);
+    assert!(bounded_by_count.next_cursor.is_some());
+    env.cleanup().await
+}
+
+/// An entry an earlier writer stored without its response size fills a page
+/// alone, so a walk still returns every entry once.
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn an_entry_without_a_stored_size_fills_a_page_alone() -> Result<()> {
+    let env = PostgresTestEnv::setup("mempool_page_unsized").await?;
+    let mut store = MembershipStore::open(&env).await?;
+    store.replace_snapshot_of_size(&[1, 2, 3], 64).await?;
+    update_rows(
+        &env,
+        &format!(
+            "UPDATE \"{schema}\".mempool_tx SET snapshot_wire_bytes = NULL \
+             WHERE transaction_id <> decode(repeat('03', 32), 'hex')",
+            schema = env.schema_name,
+        ),
+    )
+    .await?;
+
+    let mut pages = Vec::new();
+    let mut cursor = None;
+    loop {
+        let page = store
+            .reader
+            .snapshot_page(
+                cursor.as_ref(),
+                NonZeroU32::MAX,
+                DEFAULT_MEMPOOL_SNAPSHOT_MAX_BYTES,
+            )
+            .await?;
+        pages.push(seeds(&page.entries));
+        cursor = page.next_cursor;
+        if cursor.is_none() {
+            break;
+        }
+    }
+    assert_eq!(pages, [vec![1], vec![2], vec![3]]);
+    env.cleanup().await
+}
+
 /// A snapshot's age counts from its certification, so a heartbeat that
 /// renews the writer's lease leaves it unchanged.
 #[tokio::test]
@@ -733,6 +837,19 @@ async fn corrupt_stored_bytes(
         ),
     )
     .await
+}
+
+/// Runs `statements` against the store's database.
+async fn update_rows(env: &PostgresTestEnv, statements: &str) -> Result<()> {
+    let (client, connection) =
+        tokio_postgres::connect(env.write_url.expose_secret(), NoTls).await?;
+    let driver = tokio::spawn(async move {
+        let _ = connection.await;
+    });
+    let applied = client.batch_execute(statements).await;
+    drop(client);
+    driver.abort();
+    Ok(applied?)
 }
 
 /// Runs `update`, which must change exactly one row.

@@ -2276,12 +2276,14 @@ async fn construction_refuses_a_writer_missing_truncate_privilege() -> Result<()
     env.cleanup().await
 }
 
-/// A store created before `snapshot_certified_at` gains the column from a
-/// writer that owns its tables, and refuses a writer that does not, naming
-/// the statement its owner must run.
+/// A writer that owns an older store's tables adds its missing mempool columns.
+///
+/// The store predates `snapshot_certified_at` and `snapshot_wire_bytes`. A
+/// writer that does not own its tables refuses, naming the statements its
+/// owner must run.
 #[tokio::test]
 #[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
-async fn writer_adds_the_snapshot_certification_time_to_an_existing_store() -> Result<()> {
+async fn writer_adds_the_missing_mempool_columns_to_an_existing_store() -> Result<()> {
     let env = PostgresTestEnv::setup("certification_time").await?;
     build_fee_test_writer(&env).await?.release_lease().await?;
     let (client, connection) =
@@ -2292,6 +2294,7 @@ async fn writer_adds_the_snapshot_certification_time_to_an_existing_store() -> R
     client
         .batch_execute(&format!(
             "ALTER TABLE {namespace}.mempool_writer_state DROP COLUMN snapshot_certified_at;
+         ALTER TABLE {namespace}.mempool_tx DROP COLUMN snapshot_wire_bytes;
          CREATE ROLE {role};
          GRANT USAGE ON SCHEMA {namespace} TO {role};
          GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA {namespace} TO {role};"
@@ -2320,7 +2323,8 @@ async fn writer_adds_the_snapshot_certification_time_to_an_existing_store() -> R
         .ok_or_else(|| eyre!("a writer that does not own the tables cannot add the column"))?;
     assert!(
         matches!(&rejection, PostgresStoreError::AdmissionRefused { reason }
-            if reason.contains("ADD COLUMN IF NOT EXISTS snapshot_certified_at")),
+            if reason.contains("ADD COLUMN IF NOT EXISTS snapshot_certified_at")
+                && reason.contains("ADD COLUMN IF NOT EXISTS snapshot_wire_bytes")),
         "{rejection}"
     );
 
@@ -2331,11 +2335,14 @@ async fn writer_adds_the_snapshot_certification_time_to_an_existing_store() -> R
     assert_eq!(
         env.count_query(
             "SELECT COUNT(*) FROM pg_attribute \
-             WHERE attrelid = '{schema}.mempool_writer_state'::regclass \
-               AND attname = 'snapshot_certified_at' AND NOT attisdropped"
+             WHERE (attrelid = '{schema}.mempool_writer_state'::regclass \
+                    AND attname = 'snapshot_certified_at' \
+                    OR attrelid = '{schema}.mempool_tx'::regclass \
+                    AND attname = 'snapshot_wire_bytes') \
+               AND NOT attisdropped"
         )
         .await?,
-        1
+        2
     );
     client
         .batch_execute(&format!("DROP OWNED BY {role}; DROP ROLE {role}"))

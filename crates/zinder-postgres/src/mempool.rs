@@ -5,7 +5,6 @@ use std::{future::Future, num::NonZeroU32, sync::Arc, time::Duration};
 use tokio::{sync::Mutex, time::Instant};
 use tokio_postgres::types::Type;
 use zinder_core::{ChainEpochId, MempoolEntry, Network, TransactionId};
-use zinder_proto::wire::mempool_snapshot_entry_encoded_len;
 use zinder_store::{
     ArtifactFamily, MempoolEventEnvelope, MempoolEventPosition, SnapshotPageCursorAnchor,
     StreamCursorError, StreamCursorTokenV1, decode_mempool_entry,
@@ -238,11 +237,8 @@ impl PostgresMempoolReader {
         let state = decode_live_mempool_state(&status, expected_net, 2)?;
         state.require_snapshot(generation)?;
         entries.sort_unstable_by(|a, b| a.get::<_, &[u8]>(0).cmp(b.get::<_, &[u8]>(0)));
-        let (entries, next_after_txid) = collect_bounded_mempool_rows(
-            &entries,
-            max_entries.get() as usize,
-            max_encoded_bytes.max(1),
-        )?;
+        let (entries, next_after_txid) =
+            collect_bounded_mempool_rows(&entries, max_entries.get() as usize)?;
         let anchor = if let Some((cursor, _)) = continuation {
             cursor.events_resume_anchor
         } else {
@@ -283,10 +279,12 @@ impl PostgresMempoolReader {
 
     /// Reads the status row and the pending rows of one page.
     ///
-    /// Pending rows carry their entry only while their stored bytes fit in
-    /// `max_encoded_bytes`, apart from the first row. The row after the last
-    /// one with an entry comes back without it, so the page knows another
-    /// follows without reading it.
+    /// Pending rows carry their entry only while the bytes they take in a
+    /// `MempoolSnapshotResponse` fit in `max_encoded_bytes`, apart from the
+    /// first row, and only within `max_entries`. The row after the last one
+    /// with an entry comes back without it, so the page knows another follows
+    /// without reading it. A row written without its size fits only as the
+    /// first row.
     async fn read_snapshot_rows(
         &self,
         after: Option<TransactionId>,
@@ -297,7 +295,10 @@ impl PostgresMempoolReader {
         let schema = self.pool.schema_name();
         let expected_net = zinder_core::wire::encode_zinder_native_chain_name(self.network);
         let limit = i64::from(max_entries.get().saturating_add(1));
-        let byte_budget = i64::try_from(max_encoded_bytes).unwrap_or(i64::MAX);
+        // The query adds one to the budget for a row without a stored size.
+        let byte_budget = i64::try_from(max_encoded_bytes)
+            .unwrap_or(i64::MAX)
+            .min(i64::MAX - 1);
         let state_sql = live_mempool_state_sql(schema, 6);
         let after = after.map(TransactionId::as_bytes);
         let after_bytes = after.as_ref().map(<[u8; 32]>::as_slice);
@@ -314,17 +315,19 @@ impl PostgresMempoolReader {
                  AND event.event_sequence = state.latest_sequence AND state.latest_sequence > 0
              UNION ALL
              SELECT pending.transaction_id,
-                    CASE WHEN pending.position = 1 OR pending.bytes_through <= $8
+                    CASE WHEN pending.position < $2
+                              AND (pending.position = 1 OR pending.bytes_through <= $8)
                          THEN pending.entry_bytes END,
                     NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL
              FROM state CROSS JOIN LATERAL (
                  SELECT transaction_id, entry_bytes,
                         ROW_NUMBER() OVER page AS position,
-                        SUM(octet_length(entry_bytes)) OVER page AS bytes_through,
-                        SUM(octet_length(entry_bytes)) OVER page - octet_length(entry_bytes)
-                            AS bytes_before
+                        SUM(wire_bytes) OVER page AS bytes_through,
+                        SUM(wire_bytes) OVER page - wire_bytes AS bytes_before
                  FROM (
-                     SELECT transaction_id, entry_bytes FROM {schema}.mempool_tx
+                     SELECT transaction_id, entry_bytes,
+                            COALESCE(snapshot_wire_bytes, $8 + 1) AS wire_bytes
+                     FROM {schema}.mempool_tx
                      WHERE state.alive AND state.network = $3 AND state.certified
                        AND ($4 IS NULL OR state.snapshot_epoch = $4)
                        AND ($5 IS NULL OR ($5 BETWEEN 0 AND state.latest_sequence AND added_sequence <= $5))
@@ -981,14 +984,13 @@ async fn read_event_page(
 fn collect_bounded_mempool_rows(
     rows: &[tokio_postgres::Row],
     max_entries: usize,
-    byte_cap: usize,
 ) -> Result<(Vec<MempoolEntry>, Option<TransactionId>), PostgresStoreError> {
     let mut entries = Vec::with_capacity(rows.len().min(max_entries));
-    let mut used_bytes = 0_usize;
     let mut last_included_txid: Option<TransactionId> = None;
 
     for (idx, row) in rows.iter().enumerate() {
-        // A row past the page's stored-byte budget comes without its entry.
+        // The query sends an entry only while the page's response budget and
+        // entry count hold, so the row after the last one comes without it.
         let entry_raw: Option<&[u8]> = row.get(1);
         let Some(entry_raw) = entry_raw.filter(|_| idx < max_entries) else {
             return Ok((entries, last_included_txid));
@@ -1002,11 +1004,6 @@ fn collect_bounded_mempool_rows(
         let entry = decode_mempool_entry(entry_raw).map_err(|err| {
             PostgresStoreError::corrupt(ArtifactFamily::MempoolEvent, err.to_string())
         })?;
-        let encoded_bytes = mempool_snapshot_entry_encoded_len(&entry);
-        if !entries.is_empty() && used_bytes.saturating_add(encoded_bytes) > byte_cap {
-            return Ok((entries, last_included_txid));
-        }
-        used_bytes = used_bytes.saturating_add(encoded_bytes);
         last_included_txid = Some(txid);
         entries.push(entry);
     }
