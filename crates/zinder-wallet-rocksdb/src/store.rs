@@ -359,6 +359,10 @@ pub struct RocksDbWalletStore {
     /// transition reads the whole suffix.
     pub(crate) verified_undo_suffix_generation: Option<u64>,
     pub(crate) last_transition_footprint: Option<WalletTransitionFootprint>,
+    /// Whether the write-ahead log holds a published transition this handle
+    /// has not synced yet. At most one does: the next transition syncs it
+    /// before it plans.
+    pub(crate) transition_sync_pending: bool,
 }
 
 /// A cold-admitted READY wallet held only for canonical following.
@@ -733,6 +737,7 @@ impl ValidatedRocksDbWalletBuild {
             ready_evidence,
             block_hash_cache,
             verified_undo_suffix_generation: None,
+            transition_sync_pending: false,
             last_transition_footprint: None,
         }
     }
@@ -797,6 +802,7 @@ impl RocksDbWalletStore {
                 control,
                 block_hash_cache,
                 verified_undo_suffix_generation: None,
+                transition_sync_pending: false,
                 last_transition_footprint: None,
             },
         })
@@ -1488,6 +1494,13 @@ impl RocksDbWalletFollowingStore {
     #[must_use]
     pub const fn last_transition_footprint(&self) -> Option<WalletTransitionFootprint> {
         self.store.last_transition_footprint()
+    }
+
+    /// Waits until the transitions this handle published are on the disk.
+    ///
+    /// See [`RocksDbWalletStore::sync_published_transitions`].
+    pub fn sync_published_transitions(&mut self) -> Result<(), RocksDbWalletError> {
+        self.store.sync_published_transitions()
     }
 
     /// Returns the immutable network admitted from the persisted wallet control.

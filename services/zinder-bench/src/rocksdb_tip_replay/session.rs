@@ -312,6 +312,10 @@ impl ReplayStores {
             self.max_transition_logical_bytes,
             replay_rows,
         )?;
+        // The projector syncs each transition's log once it is published, so
+        // the measured apply includes that sync, as it did when the write
+        // itself waited for it.
+        self.wallet.sync_published_transitions()?;
         let elapsed = apply_started.elapsed();
         let tickers =
             tickers_before.map(|before| TickerSnapshot::read(&self.wallet).delta_since(&before));
@@ -414,16 +418,17 @@ impl ReplayStores {
     }
 
     /// Applies `reorg` the way `zinder-projector` applies one retained event,
-    /// returning the wallet transition's own outcome.
+    /// returning the wallet transition's own outcome and how long the log
+    /// sync after an admitted transition took.
     pub(super) fn apply_retained_reorg(
         &mut self,
         reorg: &RetainedReorg,
         max_logical_bytes: NonZeroU64,
-    ) -> Result<Result<(), RocksDbWalletError>, BenchError> {
+    ) -> Result<(Result<(), RocksDbWalletError>, Duration), BenchError> {
         let replay_rows = self
             .secondary
             .scan_canonical_replay_range(reorg.event.committed_range())?;
-        Ok(self.wallet.apply_canonical_event_range_cancellable(
+        let outcome = self.wallet.apply_canonical_event_range_cancellable(
             reorg.wallet_source,
             reorg.event,
             reorg.event.resulting_fence(),
@@ -431,7 +436,12 @@ impl ReplayStores {
             max_logical_bytes,
             replay_rows,
             || false,
-        ))
+        );
+        let sync_started = Instant::now();
+        if outcome.is_ok() {
+            self.wallet.sync_published_transitions()?;
+        }
+        Ok((outcome, sync_started.elapsed()))
     }
 
     /// Applies the one-block append that follows the applied reorg.

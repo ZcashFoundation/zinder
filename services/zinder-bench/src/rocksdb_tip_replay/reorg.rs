@@ -478,7 +478,7 @@ fn apply_wallet_reorg(
     let tickers_before = stores.wallet_tickers();
     let memory = MemoryProbe::start();
     let transition_started = Instant::now();
-    let outcome =
+    let (outcome, log_sync) =
         stores.apply_retained_reorg(&reorg, plan.settings.max_transition_logical_bytes)?;
     let elapsed = transition_started.elapsed();
     let memory = memory.finish();
@@ -504,7 +504,7 @@ fn apply_wallet_reorg(
                     plan.settings.max_transition_logical_bytes.get(),
                     elapsed,
                     memory,
-                    footprint,
+                    (footprint, log_sync),
                     WalletRecord::from(&finished.wallet),
                 ),
                 Some(IoModes::from(&finished.io_modes)),
@@ -776,9 +776,24 @@ struct FootprintReport {
     batch_records: u64,
     batch_bytes: u64,
     durable_point_reads: u64,
+    /// The batch write and the log sync after it.
     write_seconds: f64,
     /// `elapsed_seconds` less the write: planning and building the batch.
     plan_seconds: f64,
+}
+
+/// Splits a transition's `elapsed` time into its write, the batch write plus
+/// the log sync after it, and its planning, what remains.
+fn write_and_plan_seconds(
+    elapsed: Duration,
+    write_duration: Duration,
+    log_sync: Duration,
+) -> (f64, f64) {
+    let write = write_duration + log_sync;
+    (
+        write.as_secs_f64(),
+        elapsed.saturating_sub(write).as_secs_f64(),
+    )
 }
 
 impl WalletTransitionReport {
@@ -786,9 +801,11 @@ impl WalletTransitionReport {
         limit_bytes: u64,
         elapsed: Duration,
         memory: MemoryObservation,
-        footprint: WalletTransitionFootprint,
+        (footprint, log_sync): (WalletTransitionFootprint, Duration),
         final_wallet: WalletRecord,
     ) -> Self {
+        let (write_seconds, plan_seconds) =
+            write_and_plan_seconds(elapsed, footprint.write_duration, log_sync);
         Self {
             limit_bytes,
             outcome: TransitionOutcome::Admitted,
@@ -800,10 +817,8 @@ impl WalletTransitionReport {
                 batch_records: footprint.batch_records,
                 batch_bytes: footprint.batch_bytes,
                 durable_point_reads: footprint.durable_point_reads,
-                write_seconds: footprint.write_duration.as_secs_f64(),
-                plan_seconds: elapsed
-                    .saturating_sub(footprint.write_duration)
-                    .as_secs_f64(),
+                write_seconds,
+                plan_seconds,
             }),
             elapsed_seconds: elapsed.as_secs_f64(),
             memory,
@@ -830,5 +845,23 @@ impl WalletTransitionReport {
             wallet_ticker_deltas: None,
             final_wallet: None,
         }
+    }
+}
+
+#[cfg(test)]
+mod write_and_plan_tests {
+    use std::time::Duration;
+
+    use super::write_and_plan_seconds;
+
+    #[test]
+    fn the_log_sync_counts_as_write_time_not_planning() {
+        let (write, plan) = write_and_plan_seconds(
+            Duration::from_millis(10),
+            Duration::from_millis(1),
+            Duration::from_millis(3),
+        );
+        assert!((write - 0.004).abs() < 1e-9, "write was {write}");
+        assert!((plan - 0.006).abs() < 1e-9, "plan was {plan}");
     }
 }

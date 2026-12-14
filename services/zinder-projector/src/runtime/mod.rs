@@ -622,6 +622,10 @@ async fn run_continuous_wallet_following(
                     source.source_position().chain_epoch_id,
                     applied.committed_at,
                 );
+                // Readers can already see the transition; its log sync waits
+                // until it is recorded, and before the retention lease that
+                // protects its events is released.
+                wallet.sync_published_transitions()?;
                 clear_parked_retention_lease_after_advance(
                     &mut canonical_control,
                     &mut parked_lease,
