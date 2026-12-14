@@ -78,6 +78,7 @@ stop the debate from being repeated.
 | [0025](0025-oblivious-http-gateway-boundary.md) | Oblivious HTTP gateway boundary | A third-party lightwalletd-gRPC gateway terminates OHTTP, bounded streams included, and Zinder serves it as a qualified backend that holds no HPKE keys. |
 | [0026](0026-private-information-retrieval-sidecar-boundary.md) | Single-server PIR sidecar boundary | Operators can check external history and display coverage with `zinder pir check`. A settled-data exporter waits for a wallet to commit to a record format and a Zinder feed. |
 | [0027](0027-plugin-architecture.md) | Plugin architecture | External Rust plugins extend Zinder through the published crates, learn freshness, coverage, rewinds, and missing capabilities as typed data, and read a native contract split into `ChainIndex` and `WalletIndex`. |
+| [0028](0028-zip317-revision-3-action-counting.md) | ZIP 317 Revision 3 action counting | Transparent input sizes split into disjoint legacy and PQ fields, version 7 legacy inputs count `sighashInfo`, canonical fee facts drop `logical_actions`, and `logical_actions` derives from node-admitted NU8 activation with `ceil((5T + P) / 800)`. |
 
 ## Earlier numbering
 
