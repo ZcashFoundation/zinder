@@ -93,7 +93,15 @@ fn fixture_transaction(
 }
 
 fn regtest_activations() -> NetworkUpgradeActivations {
-    NetworkUpgradeActivations::empty(Network::ZcashRegtest)
+    NetworkUpgradeActivations::new(
+        Network::ZcashRegtest,
+        vec![zinder_core::NetworkUpgradeActivation {
+            branch_id: zinder_core::ConsensusBranchId::new(0x42E1_3092),
+            activation_height: NU8_ACTIVATION_HEIGHT,
+            name: zinder_core::ZIP317_REVISION_3_UPGRADE_NAME.to_owned(),
+        }],
+    )
+    .unwrap_or_else(|_| NetworkUpgradeActivations::empty(Network::ZcashRegtest))
 }
 
 /// E2: every transaction of every block keeps the node's identifiers.
@@ -264,10 +272,10 @@ fn post_quantum_transparent_facts_match_the_fact_set() -> Result<(), Box<dyn Err
 /// The transparent sizes of every version 7 fixture transaction reconcile
 /// with the bytes of its transparent bundle and the node's output scripts.
 ///
-/// ZIP 317 sizes a legacy input as a version 5 transaction encodes it,
-/// without the 2-byte `sighashInfo` that version 7 authorizing data adds, and
-/// a post-quantum input with it. The bundle's other bytes are its four
-/// `compactSize` list counts and, with any input, its 4-byte lock time.
+/// ZIP 317 Revision 3 counts the 2-byte `sighashInfo` on every version 7
+/// transparent input (both legacy `vin()` inputs and post-quantum inputs). The
+/// bundle's other bytes are its four `compactSize` list counts and, with any
+/// input, its 4-byte lock time.
 #[test]
 fn version_7_transparent_sizes_reconcile_with_the_transparent_bundle_bytes()
 -> Result<(), Box<dyn Error>> {
@@ -319,15 +327,29 @@ fn version_7_transparent_sizes_reconcile_with_the_transparent_bundle_bytes()
         let expected_size = if transparent_bytes == 0 {
             0
         } else {
-            transparent_bytes - framing - 2 * legacy_inputs
+            transparent_bytes - framing
         };
         assert_eq!(
-            usize::try_from(counts.transparent_input_size_bytes)?
+            usize::try_from(counts.transparent_input_size_bytes())?
                 + usize::try_from(counts.transparent_output_size_bytes)?,
             expected_size,
             "transparent sizes of {}",
             encode_rpc_transaction_id_hex(oracle.transaction_id)
         );
+        if legacy_inputs == 0 {
+            assert_eq!(counts.transparent_legacy_input_size_bytes, 0);
+        } else {
+            assert!(
+                counts.transparent_legacy_input_size_bytes >= u32::try_from(legacy_inputs)? * 43
+            );
+        }
+        if post_quantum_inputs == 0 {
+            assert_eq!(counts.transparent_pq_input_size_bytes, 0);
+        } else {
+            assert!(
+                counts.transparent_pq_input_size_bytes >= u32::try_from(post_quantum_inputs)? * 43
+            );
+        }
         sized.0 += legacy_inputs;
         sized.1 += post_quantum_inputs;
         sized.2 += oracle.post_quantum_outputs.len();
@@ -335,6 +357,36 @@ fn version_7_transparent_sizes_reconcile_with_the_transparent_bundle_bytes()
     assert!(
         sized.0 > 0 && sized.1 > 0 && sized.2 > 0,
         "version 7 fixtures lack a legacy input, a post-quantum input, or a post-quantum output: {sized:?}"
+    );
+    Ok(())
+}
+
+/// A version 7 transaction decoded with a mined height below NU8 activation
+/// is rejected as malformed rather than counted under pre-NU8 rules.
+#[test]
+fn version_7_transaction_mined_before_nu8_is_refused() -> Result<(), Box<dyn Error>> {
+    let activations = regtest_activations();
+    let chain = decoded_fixture_chain()?;
+    let v7_tx = chain
+        .iter()
+        .find(|transaction| transaction.oracle.version == 7)
+        .ok_or("fixture chain has no v7 transaction")?;
+    let before_nu8 = BlockHeight::new(NU8_ACTIVATION_HEIGHT.value() - 1);
+    assert!(matches!(
+        v7_tx.decoded.public_facts(Some(before_nu8), &activations),
+        Err(DecodeError::Malformed { .. })
+    ));
+    assert!(matches!(
+        v7_tx
+            .decoded
+            .public_fact_set(Some(before_nu8), &activations),
+        Err(DecodeError::Malformed { .. })
+    ));
+    assert!(
+        v7_tx
+            .decoded
+            .public_facts(Some(NU8_ACTIVATION_HEIGHT), &activations)
+            .is_ok()
     );
     Ok(())
 }
