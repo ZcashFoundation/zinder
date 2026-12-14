@@ -31,7 +31,7 @@ use bech32::primitives::iter::{ByteIterExt as _, Fe32IterExt as _};
 use zcash_address::constants::{mainnet, regtest, testnet};
 use zcash_address::unified::{
     Address as UnifiedAddress, Bech32mZip316, Container as _, Encoding as _, ParseError, Receiver,
-    Uitem,
+    Typecode, Uitem,
 };
 
 use crate::{Network, TransparentLockHash};
@@ -44,6 +44,9 @@ use crate::{Network, TransparentLockHash};
 pub const POST_QUANTUM_LOOKUP_MAX_LEN: usize = 256;
 
 /// Unified Address typecode of a post-quantum receiver (provisional).
+///
+/// Mirrors [`Typecode::PQ_P2SH`], whose [`Typecode::typecode_value`] is not
+/// `const` in `zcash_address` 0.15.0-pre.1; unit tests verify they stay equal.
 pub const POST_QUANTUM_RECEIVER_TYPECODE: u32 = 0x04;
 
 /// Post-quantum output format a lookup string's receiver names.
@@ -254,10 +257,9 @@ pub fn parse_post_quantum_lookup(
         .map_err(|_| PostQuantumLookupError::InvalidPadding)?;
 
     // The container decoder enforces item order and uniqueness, the Address
-    // Expiry encodings, the MUST-understand rule, and the F4Jumble padding.
-    // Lowercasing normalizes all-uppercase inputs whose Bech32m checks already passed.
-    let lowercase = text.to_ascii_lowercase();
-    let (_, _, address) = UnifiedAddress::decode(&lowercase).map_err(|error| {
+    // Expiry encodings, the MUST-understand rule, and the F4Jumble padding, and
+    // accepts all-uppercase Bech32m strings directly.
+    let (_, _, address) = UnifiedAddress::decode(text).map_err(|error| {
         if let ParseError::NotPermittedBesidePqP2sh(typecode) = &error {
             PostQuantumLookupError::NotPermittedBesidePostQuantum {
                 typecode: u32::from(*typecode),
@@ -273,7 +275,7 @@ pub fn parse_post_quantum_lookup(
     // With zero padding bits and canonical `CompactSize` items, a string with
     // no other item is the only encoding of its receiver.
     let canonical = if receiver.alone {
-        lowercase
+        text.to_ascii_lowercase()
     } else {
         encode_post_quantum_lookup(network, receiver.scheme, &receiver.commitment)
     };
@@ -295,7 +297,7 @@ pub fn encode_post_quantum_lookup(network: Network, scheme: u8, commitment: &[u8
     let mut message = [0_u8; JUMBLED_LEN];
     let (raw_item, padding) = message.split_at_mut(RAW_ITEM_LEN);
     let (header, receiver) = raw_item.split_at_mut(2);
-    header.copy_from_slice(&[POST_QUANTUM_RECEIVER_TYPECODE_BYTE, RECEIVER_LEN_BYTE]);
+    header.copy_from_slice(&[post_quantum_receiver_typecode_byte(), RECEIVER_LEN_BYTE]);
     let (scheme_byte, commitment_bytes) = receiver.split_at_mut(1);
     scheme_byte.copy_from_slice(&[scheme]);
     commitment_bytes.copy_from_slice(commitment);
@@ -316,11 +318,19 @@ pub fn encode_post_quantum_lookup(network: Network, scheme: u8, commitment: &[u8
         .collect()
 }
 
-#[allow(
-    clippy::cast_possible_truncation,
-    reason = "the typecode is a provisional constant below 0xfd"
-)]
-const POST_QUANTUM_RECEIVER_TYPECODE_BYTE: u8 = POST_QUANTUM_RECEIVER_TYPECODE as u8;
+/// One-byte `CompactSize` encoding of the provisional post-quantum receiver
+/// typecode, sourced from `zcash_address`.
+fn post_quantum_receiver_typecode_byte() -> u8 {
+    let typecode = Typecode::PQ_P2SH.typecode_value();
+    debug_assert!(u8::try_from(typecode).is_ok() && typecode < 0xfd);
+    #[allow(
+        clippy::cast_possible_truncation,
+        reason = "Typecode::PQ_P2SH is provisional typecode 0x04, below 0xfd"
+    )]
+    {
+        typecode as u8
+    }
+}
 
 #[allow(
     clippy::cast_possible_truncation,
@@ -490,7 +500,7 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error>> {
         let commitment = [7; 32];
         let padded = |metadata_len: u8| {
-            let receiver = [POST_QUANTUM_RECEIVER_TYPECODE_BYTE, RECEIVER_LEN_BYTE, 1];
+            let receiver = [post_quantum_receiver_typecode_byte(), RECEIVER_LEN_BYTE, 1];
             let metadata = [0xc0, metadata_len];
             let filler = vec![0x5a; usize::from(metadata_len)];
             encode_raw_items(
@@ -518,7 +528,7 @@ mod tests {
     /// Raw post-quantum receiver item with scheme 1 and `commitment`.
     fn raw_post_quantum_item(commitment: &[u8; 32]) -> Vec<u8> {
         [
-            &[POST_QUANTUM_RECEIVER_TYPECODE_BYTE, RECEIVER_LEN_BYTE, 1][..],
+            &[post_quantum_receiver_typecode_byte(), RECEIVER_LEN_BYTE, 1][..],
             commitment,
         ]
         .concat()
@@ -579,6 +589,60 @@ mod tests {
                 Err(PostQuantumLookupError::NotPermittedBesidePostQuantum { typecode })
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn typecode_matches_upstream_pq_p2sh() {
+        assert_eq!(
+            POST_QUANTUM_RECEIVER_TYPECODE,
+            Typecode::PQ_P2SH.typecode_value()
+        );
+        assert_eq!(
+            u32::from(post_quantum_receiver_typecode_byte()),
+            Typecode::PQ_P2SH.typecode_value()
+        );
+    }
+
+    #[test]
+    fn uppercase_with_metadata_and_invalid_padding_behave_unchanged()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let commitment = [7; 32];
+        let canonical = encode_post_quantum_lookup(Network::ZcashMainnet, 1, &commitment);
+        let with_metadata = encode_raw_items(
+            Network::ZcashMainnet,
+            &[
+                &raw_post_quantum_item(&commitment),
+                &[0xc0, 2, 0xaa, 0xbb][..],
+            ]
+            .concat(),
+        )?;
+        let uppercase =
+            parse_post_quantum_lookup(&with_metadata.to_ascii_uppercase(), Network::ZcashMainnet)?;
+        assert_eq!(uppercase.canonical(), canonical);
+
+        // Flip a trailing Bech32m padding bit on an otherwise valid encoding.
+        let hrp_text = transparent_including_hrp(Network::ZcashMainnet);
+        let mut padding = [0_u8; PADDING_LEN];
+        for (slot, byte) in padding.iter_mut().zip(hrp_text.bytes()) {
+            *slot = byte;
+        }
+        let mut message = [&raw_post_quantum_item(&commitment)[..], &padding].concat();
+        f4jumble::f4jumble_mut(&mut message)?;
+        let mut fes: Vec<bech32::Fe32> = message.iter().copied().bytes_to_fes().collect();
+        if let Some(last) = fes.last_mut() {
+            *last = bech32::Fe32::try_from(last.to_u8() ^ 1)
+                .map_err(|error| format!("flipped Fe32 out of range: {error:?}"))?;
+        }
+        let bad_padding: String = fes
+            .into_iter()
+            .with_checksum::<Bech32mZip316>(&Hrp::parse_unchecked(hrp_text))
+            .chars()
+            .collect();
+        assert_eq!(
+            parse_post_quantum_lookup(&bad_padding, Network::ZcashMainnet),
+            Err(PostQuantumLookupError::InvalidPadding)
+        );
         Ok(())
     }
 
