@@ -2566,27 +2566,36 @@ mod tests {
 
         let mut budget = RocksDbResourceBudget::for_local_tests();
         budget.block_cache_bytes = 64 * 1024 * 1024;
-        let secondary = open_bounded_rocksdb(
-            RocksDbOpenRole::Secondary {
-                primary_path: &primary_path,
-                secondary_path: &root.path().join("secondary"),
-            },
-            RocksDbOpenResources::for_spent_output_recording(budget),
-            rows_family,
-        )?;
-        assert_eq!(
-            usize_to_u64(secondary.block_cache.get_capacity()),
-            budget.block_cache_bytes
-        );
-        let hits = || {
-            secondary
-                .statistics
-                .get_ticker_count(Ticker::BlockCacheDataHit)
-        };
-        assert_eq!(read_row(&secondary)??.as_ref(), Some(&payload));
-        let hits_before = hits();
-        assert_eq!(read_row(&secondary)??.as_ref(), Some(&payload));
-        assert_eq!(hits(), hits_before + 1);
+        for (name, resources, expected_hits) in [
+            ("default", RocksDbOpenResources::from(budget), 0),
+            (
+                "recorder",
+                RocksDbOpenResources::for_spent_output_recording(budget),
+                1,
+            ),
+        ] {
+            let secondary = open_bounded_rocksdb(
+                RocksDbOpenRole::Secondary {
+                    primary_path: &primary_path,
+                    secondary_path: &root.path().join(name),
+                },
+                resources,
+                rows_family,
+            )?;
+            assert_eq!(
+                usize_to_u64(secondary.block_cache.get_capacity()),
+                budget.block_cache_bytes
+            );
+            let hits = || {
+                secondary
+                    .statistics
+                    .get_ticker_count(Ticker::BlockCacheDataHit)
+            };
+            assert_eq!(read_row(&secondary)??.as_ref(), Some(&payload));
+            let hits_before = hits();
+            assert_eq!(read_row(&secondary)??.as_ref(), Some(&payload));
+            assert_eq!(hits() - hits_before, expected_hits, "{name}");
+        }
         Ok(())
     }
 }
