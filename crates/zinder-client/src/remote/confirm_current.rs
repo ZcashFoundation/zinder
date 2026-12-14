@@ -108,9 +108,21 @@ impl RemoteChainIndex {
                 });
             }
             Ordering::Equal => confirmed == served.block,
-            Ordering::Greater => self.serves_on_epoch(confirmed, served.chain_epoch).await?,
+            Ordering::Greater => {
+                // A server that never answers cannot hold the check past the
+                // attestation.
+                let Ok(serves) = tokio::time::timeout_at(
+                    valid_until.into(),
+                    self.serves_on_epoch(confirmed, served.chain_epoch),
+                )
+                .await
+                else {
+                    return withheld(WithholdReason::StaleWriter { freshness });
+                };
+                serves?
+            }
         };
-        // A slow second read can outlast the attestation.
+        // The attestation can expire while the check runs.
         if Instant::now() >= valid_until {
             return withheld(WithholdReason::StaleWriter { freshness });
         }

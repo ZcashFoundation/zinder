@@ -612,23 +612,29 @@ async fn a_server_that_reaches_the_candidate_between_reads_confirms_it() -> Resu
 }
 
 #[tokio::test]
-async fn a_second_read_that_outlasts_the_attestation_withholds_the_candidate() -> Result<()> {
+async fn a_second_read_that_never_answers_withholds_the_candidate_when_the_attestation_expires()
+-> Result<()> {
     let chain = main_chain();
     let candidate = block_of(&chain, TIP - 4)?;
-    // The attestation has 200 milliseconds left, and the pinned read that
-    // shows the candidate under the writer's confirmation takes longer.
+    // The attestation has one second left, enough for both reads to reach
+    // the server, and the pinned read that shows the candidate under the
+    // writer's confirmation does not answer.
     let freshness = attested(
         ChainFreshnessState::CatchingUp,
-        Duration::from_millis(19_800),
+        Duration::from_secs(19),
         Some(block_of(&chain, TIP - 2)?),
     );
     let mut reader = AttestedReader::new(&chain, Some(freshness), true)?;
-    reader.pinned_delay = Duration::from_millis(600);
+    reader.pinned_delay = Duration::from_secs(3_600);
     let pinned_reads = Arc::clone(&reader.pinned_reads);
     let index = reader.serve().await?;
 
+    let confirmation =
+        tokio::time::timeout(Duration::from_secs(10), index.confirm_current(candidate))
+            .await
+            .map_err(|_| eyre!("the check outlived the attestation"))??;
     assert_eq!(
-        index.confirm_current(candidate).await?,
+        confirmation,
         TipConfirmation::Withheld(WithholdReason::StaleWriter { freshness })
     );
     assert_eq!(pinned_reads.load(Ordering::SeqCst), 1);
@@ -666,14 +672,14 @@ async fn a_second_read_that_outlasts_the_attestation_names_no_replacement() -> R
     let candidate = block_of(&chain, TIP - 2)?;
     let winner = chain.fork_at(BlockHeight::new(TIP - 2))?.extend_blocks(3);
     // The second read would show the writer confirmed the winning branch,
-    // but the attestation expires before it answers.
+    // but the attestation expires a second later, before it answers.
     let freshness = attested(
         ChainFreshnessState::Current,
-        Duration::from_millis(19_800),
+        Duration::from_secs(19),
         Some(block_of(&winner, TIP - 1)?),
     );
     let mut reader = AttestedReader::new(&winner, Some(freshness), true)?;
-    reader.pinned_delay = Duration::from_millis(600);
+    reader.pinned_delay = Duration::from_secs(3);
     let pinned_reads = Arc::clone(&reader.pinned_reads);
     let index = reader.serve().await?;
 
