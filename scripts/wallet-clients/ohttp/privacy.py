@@ -2,6 +2,9 @@
 
 Choose parameters absent from the records and from earlier rounds so unrelated
 heights in startup events and histogram bounds cannot be mistaken for requests.
+Scan both snapshots so a log rotation or a disappearing label cannot hide
+an identifier. Only the pinned build commit and known histogram bounds may
+look like identifiers, each on its own metric and label key.
 Each round must raise reader counters by at least the calls it sent, since a
 gateway cache hit would skip the listener. The gateway picks a reader at random,
 so later rounds repeat only the outcomes some reader has not yet served.
@@ -15,7 +18,7 @@ import time
 
 from blocks import OK, decode, encode
 from probe import CheckFailed, require
-from fleet import READERS
+from fleet import READERS, ZINDER_COMMIT
 from transport import samples
 
 NOT_FOUND, OUT_OF_RANGE = 5, 11
@@ -33,8 +36,19 @@ ANSI = re.compile(r'\x1b\[[0-9;]*m')
 LINE = re.compile(r'^\S+\s+(TRACE|DEBUG|INFO|WARN|ERROR)\s')
 EVENT = re.compile(r'\bevent="?([a-z_]+)')
 UUID = re.compile(r'\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b', re.I)
-# A new label value shaped like an identifier: long hex or a long digit run.
-IDENT = re.compile(r'^(?=.*\d)[0-9a-f-]{16,}$|\d{6,}', re.I)
+IDENT = re.compile(r'(?<![0-9a-z])(?=[0-9a-f-]*\d)[0-9a-f-]{16,}(?![0-9a-z])|\d{6,}', re.I)
+# Only the pinned reader's histogram bounds that match IDENT need an exception.
+DURATION_BOUNDS = ('0.000001', '0.000003')
+BUCKET_BOUNDS = {
+    'zinder_compat_block_range_slot_wait_duration_seconds_bucket': DURATION_BOUNDS,
+    'zinder_compat_block_range_stage_duration_seconds_bucket': DURATION_BOUNDS,
+    'zinder_forwarded_read_wait_duration_seconds_bucket': DURATION_BOUNDS,
+    'zinder_node_request_duration_seconds_bucket': DURATION_BOUNDS,
+    'zinder_store_settled_segment_frame_check_duration_seconds_bucket': DURATION_BOUNDS,
+    'zinder_store_settled_segment_pread_duration_seconds_bucket': ('0.000001', '0.000005'),
+    'zinder_wallet_rpc_block_range_blocks_bucket': ('100000',),
+    'zinder_wallet_rpc_duration_seconds_bucket': DURATION_BOUNDS,
+}
 ID_KEYS = frozenset((
     'request_id', 'req_id', 'call_id', 'correlation_id', 'connection_id', 'conn_id', 'stream_id',
     'session_id', 'trace_id', 'span_id', 'peer', 'peer_addr', 'peer_address', 'remote_addr',
@@ -52,6 +66,16 @@ def mention(text):
     return re.compile(r'(?<![\w.])' + re.escape(text) + r'(?!\w|\.\d)', re.I)
 
 
+def contains(text):
+    """Matches a complete hash spelling anywhere, even inside a longer token such as `0x...` or `tx_...`."""
+    return re.compile(re.escape(text), re.I)
+
+
+def txid_spellings(txid):
+    """Spells a transaction ID as hex and as the Rust `Debug` byte array, in wire and reversed order."""
+    return tuple(t for order in (txid, txid[::-1]) for t in (order.hex(), str(list(order))))
+
+
 def taddress(payload):
     """Spells a Regtest P2PKH address for a 20-byte key hash."""
     raw = REGTEST_P2PKH + payload
@@ -63,11 +87,10 @@ def taddress(payload):
     return text
 
 
-def _fresh(baseline, draw, spell=lambda v: (str(v),), avoid=()):
+def _fresh(baseline, draw, spell=lambda v: (str(v),), avoid=(), match=mention):
     for _ in range(64):
         candidate = draw()
-        spellings = spell(candidate)
-        if not any(t in avoid or mention(t).search(baseline) for t in spellings):
+        if not any(t in avoid or match(t).search(baseline) for t in spell(candidate)):
             return candidate
     raise CheckFailed('no request parameter absent from the listener records')
 
@@ -77,7 +100,7 @@ def _label(pair):
 
 
 def _requests(tip, records, pairs, used):
-    """Returns (method, body, status, kind, spellings) per pair, adding each spelling to `used`."""
+    """Returns (method, body, status, kind, patterns) per pair, adding each spelling to `used`."""
     require(tip >= 300, 'the fixture tip is too low for distinct request heights')
     historical = lambda: 100 + secrets.randbelow(tip - 200)
     above = lambda: tip + 1_000 + secrets.randbelow(8_000)
@@ -85,15 +108,17 @@ def _requests(tip, records, pairs, used):
     for method, status in pairs:
         if method == 'GetTaddressBalance':
             address = _fresh(records, lambda: taddress(secrets.token_bytes(20)), avoid=used)
-            call = (encode('AddressList', addresses=[address]), 'a requested transparent address', (address,))
+            call = (encode('AddressList', addresses=[address]), 'a requested transparent address', (address,),
+                    mention)
         elif method == 'GetTransaction':
-            txid = _fresh(records, lambda: secrets.token_bytes(32), lambda t: (t.hex(), t[::-1].hex()), used)
-            call = (encode('TxFilter', hash=txid), 'a requested transaction ID', (txid.hex(), txid[::-1].hex()))
+            txid = _fresh(records, lambda: secrets.token_bytes(32), txid_spellings, used, match=contains)
+            call = (encode('TxFilter', hash=txid), 'a requested transaction ID', txid_spellings(txid), contains)
         else:
             height = _fresh(records, historical if status == OK else above, avoid=used | {str(tip // 2)})
-            call = (encode('BlockID', height=height), 'a requested height', (str(height),))
-        used.update(call[2])
-        calls.append((method, call[0], status, *call[1:]))
+            call = (encode('BlockID', height=height), 'a requested height', (str(height),), mention)
+        body, kind, spellings, match = call
+        used.update(spellings)
+        calls.append((method, body, status, kind, tuple(map(match, spellings))))
     return calls
 
 
@@ -143,7 +168,7 @@ def _calls(metrics):
     return totals
 
 
-def _scan_logs(lines, mentions, baseline):
+def _scan_logs(lines, mentions):
     levels, events, findings = Counter(), set(), Counter()
     for line in lines:
         match = LINE.match(line)
@@ -152,12 +177,19 @@ def _scan_logs(lines, mentions, baseline):
         if level == 'INFO':
             events.update(EVENT.findall(line))
         findings.update(f'{level} log line names {kind}' for kind, pattern in mentions if pattern.search(line))
-        if ID_FIELD.search(line) or any(u not in baseline for u in UUID.findall(line)):
+        if ID_FIELD.search(line) or UUID.search(line):
             findings[f'{level} log line carries a per-call identifier'] += 1
     return levels, events, findings
 
 
-def _scan_labels(values, mentions, known):
+def _pinned(name, key, label):
+    """Whether an identifier-shaped label is the build commit or a bucket bound of its own histogram."""
+    if name == 'zinder_build_info' and key == 'git_commit':
+        return label == ZINDER_COMMIT
+    return key == 'le' and label in BUCKET_BOUNDS.get(name, ())
+
+
+def _scan_labels(values, mentions):
     findings = Counter()
     for s in values:
         for key, label in s.labels.items():
@@ -165,8 +197,8 @@ def _scan_labels(values, mentions, known):
                 findings[f'{s.name} has a per-call identifier label'] += 1
             findings.update(f'a {s.name} label names {kind}' for kind, pattern in mentions
                             if pattern.search(label))
-            if label not in known and IDENT.search(label):
-                findings[f'a new {s.name} label value looks like a per-call identifier'] += 1
+            if (UUID.search(label) or IDENT.search(label)) and not _pinned(s.name, key, label):
+                findings[f'a {s.name} label value looks like a per-call identifier'] += 1
     return findings
 
 
@@ -216,25 +248,32 @@ def _probe(fleet, route, metrics, baseline):
     return requests, fresh, sent, rounds
 
 
+def _scan(name, phase, lines, values, mentions):
+    levels, events, found = _scan_logs(lines, mentions)
+    require(levels['INFO'] > 0, f'{name} logged nothing at info')
+    require(levels['DEBUG'] == levels['TRACE'] == 0, f'{name} logged below info')
+    found.update(_scan_labels(values, mentions))
+    return levels, events, Counter({f'{name} {phase}: {k}': n for k, n in found.items()})
+
+
 def check_listener_privacy(fleet, route):
     """Checks reader logs and metric labels against ADR-0025 decision 7 after routed calls."""
     log_filter = _log_filter(fleet)
-    logs, metrics = _records(fleet)
-    baseline = _text(logs, metrics)
-    known = {v for values in metrics for s in values for v in s.labels.values()}
-    requests, fresh, sent, rounds = _probe(fleet, route, metrics, baseline)
+    initial = _records(fleet)
+    baseline = _text(*initial)
+    requests, fresh, sent, rounds = _probe(fleet, route, initial[1], baseline)
     logs, metrics = _records(fleet)
 
     mentions = [('the gateway address', mention(fleet.gateway_ip)),
                 ('the synthetic client address', mention('192.0.2.77'))]
-    mentions += [(kind, mention(t)) for _, _, _, kind, spellings in requests for t in spellings]
+    mentions += [(kind, pattern) for _, _, _, kind, patterns in requests for pattern in patterns]
     findings, readers = Counter(), {}
+    for name, lines, values in zip(READERS, *initial):
+        _, _, found = _scan(name, 'initial', lines, values, mentions)
+        findings.update(found)
     for name, lines, values, total, served in zip(READERS, logs, metrics, _calls(metrics), fresh):
-        levels, events, found = _scan_logs(lines, mentions, baseline)
-        findings.update({f'{name}: {k}': n for k, n in found.items()})
-        findings.update({f'{name}: {k}': n for k, n in _scan_labels(values, mentions, known).items()})
-        require(levels['INFO'] > 0, f'{name} logged nothing at info')
-        require(levels['DEBUG'] == levels['TRACE'] == 0, f'{name} logged below info')
+        levels, events, found = _scan(name, 'final', lines, values, mentions)
+        findings.update(found)
         readers[name] = dict(log_lines=len(lines), levels={k: levels[k] for k in (*LEVELS, 'other')},
                              info_events=sorted(events), label_values=sum(len(s.labels) for s in values),
                              completed_calls=int(sum(total.values())),

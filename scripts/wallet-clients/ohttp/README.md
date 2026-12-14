@@ -131,10 +131,13 @@ reads, an out-of-range block, and a missing transaction. The gateway
 chooses a reader for each call. The check repeats only missing outcomes
 with new parameters for up to 24 rounds.
 
-The check scans both readers' logs and metric labels for every parameter
-used, the gateway and synthetic client addresses, and per-call identifiers.
-It covers default listener output. A deployed ingress, sampled events, and
-exported spans need separate checks.
+The check scans each reader's default logs and metric labels before and
+after the probes. It looks for the gateway and synthetic client addresses,
+per-call identifiers, and every parameter used across all rounds. For
+transaction IDs it checks hex and Rust debug byte arrays in both byte
+orders. The pinned build commit and known histogram bounds are allowed
+only on their own metrics and label keys. A deployed ingress, sampled
+events, and exported spans need separate checks.
 
 The fixture then pauses both disposable readers for one uncached
 `GetTreeState` request. It releases them after the gateway starts a second
