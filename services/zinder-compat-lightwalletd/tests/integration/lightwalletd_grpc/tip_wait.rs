@@ -865,3 +865,79 @@ async fn recover_after_lean_publication(
     let status = |reply: Result<_, Status>| reply.err().ok_or_else(|| eyre!("expected a refusal"));
     Ok([status(wallet_reply)?, status(light_wallet_reply)?])
 }
+
+/// A wallet adapter that reads its pair from `pair` and, when given, its
+/// chain-only methods from `chain_view`.
+fn wallet_with_chain_view(
+    pair: &Generation,
+    chain_view: Option<&Generation>,
+) -> eyre::Result<LightwalletdGrpcAdapter<WalletServingQuery<()>>> {
+    let (slot, _updater) =
+        WalletServingPairSlot::with_updater(pair.read_pair()?, EpochPinRetention::default());
+    let adapter = LightwalletdGrpcAdapter::new(WalletServingQuery::from_serving_pair_slot(slot))
+        .with_tip_wait(tip_wait(Duration::from_millis(50)));
+    Ok(match chain_view {
+        Some(chain_view) => {
+            adapter.with_chain_view(CanonicalReaderSlot::new(Arc::clone(&chain_view.canonical)))
+        }
+        None => adapter,
+    })
+}
+
+#[tokio::test]
+async fn a_chain_view_ahead_of_the_pair_answers_the_chain_only_methods() -> eyre::Result<()> {
+    let readers = Readers::new(&NextBlock::Served)?;
+    let wallet = wallet_with_chain_view(&readers.lagging, Some(&readers.leading))?;
+
+    let tip = latest_block(&wallet).await?;
+    assert_eq!(tip.height, u64::from(SERVED_TIP));
+    let block = wallet
+        .get_block(Request::new(block_id(tip.height, &[])))
+        .await?
+        .into_inner();
+    assert_eq!(block.hash, tip.hash);
+    let blocks = drain(
+        wallet
+            .get_block_range(Request::new(range(u64::from(LAGGING_TIP), tip.height)))
+            .await,
+    )
+    .await
+    .map_err(|rejection| eyre!("the range was refused: {rejection:?}"))?;
+    assert_eq!(blocks.len(), 2);
+    let info = wallet
+        .get_lightd_info(Request::new(lightwalletd::Empty {}))
+        .await?
+        .into_inner();
+    assert_eq!(info.block_height, tip.height);
+    Ok(())
+}
+
+#[tokio::test]
+async fn methods_off_the_chain_view_keep_reading_the_converged_pair() -> eyre::Result<()> {
+    let readers = Readers::new(&NextBlock::Served)?;
+    let wallet = wallet_with_chain_view(&readers.lagging, Some(&readers.leading))?;
+
+    // The chain view is a block ahead, while tree states, like every method
+    // that reads wallet state, still answer from the pair.
+    assert_eq!(latest_block(&wallet).await?.height, u64::from(SERVED_TIP));
+    let tree_state = wallet
+        .get_latest_tree_state(Request::new(lightwalletd::Empty {}))
+        .await?
+        .into_inner();
+    assert_eq!(tree_state.height, u64::from(LAGGING_TIP));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_chain_view_level_with_or_behind_the_pair_is_never_read() -> eyre::Result<()> {
+    let readers = Readers::new(&NextBlock::Sibling)?;
+    let behind = wallet_with_chain_view(&readers.leading, Some(&readers.lagging))?;
+    let level = wallet_with_chain_view(&readers.leading, Some(&readers.lagging_next))?;
+
+    let pair_tip = latest_block(&wallet_with_chain_view(&readers.leading, None)?).await?;
+    assert_eq!(latest_block(&behind).await?, pair_tip);
+    // The sibling is at the same height on another branch: the pair's block
+    // is served, not the chain view's.
+    assert_eq!(latest_block(&level).await?, pair_tip);
+    Ok(())
+}

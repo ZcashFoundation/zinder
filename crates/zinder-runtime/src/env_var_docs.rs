@@ -1400,6 +1400,24 @@ const QUERY_COMPAT_DOCS: &[EnvVarDoc] = &[
                       `FAILED_PRECONDITION`.",
     },
     EnvVarDoc {
+        name: "ZINDER_COMPAT__CHAIN_VIEW_FAST_PUBLICATION",
+        toml_path: "compat.chain_view_fast_publication",
+        used_by: &["zinder-compat-lightwalletd"],
+        requirement: Requirement::Optional,
+        sensitive: false,
+        description: "In wallet serving, publishes each new canonical tip to the chain-only methods \
+                      (`GetLatestBlock`, `GetBlock`, `GetBlockNullifiers`, `GetBlockRange`, \
+                      `GetBlockRangeNullifiers`, and the height `GetLightdInfo` reports) as soon as \
+                      a dedicated canonical secondary admits the writer's commit, without waiting \
+                      for the wallet projection. Every other method keeps reading the converged \
+                      serving pair. The trade-off: for a few milliseconds after each block, those \
+                      methods can report a tip one block ahead of what UTXO, history and transaction \
+                      answers reflect; each answer still reads one pinned epoch, and the chain view \
+                      is used only while its tip is above the pair's. Costs one more canonical \
+                      secondary and its block cache. Light-wallet serving ignores it. Defaults to \
+                      `false`.",
+    },
+    EnvVarDoc {
         name: "ZINDER_COMPAT__PROXY_PROTOCOL_TRUSTED_CIDRS",
         toml_path: "compat.proxy_protocol_trusted_cidrs",
         used_by: &["zinder-compat-lightwalletd"],
@@ -2780,6 +2798,7 @@ mod tests {
                 "ZINDER_COMPAT__TIP_WAIT_MAX_WAITERS",
                 "ZINDER_COMPAT__DONATION_ADDRESS",
                 "ZINDER_COMPAT__PING_VERY_INSECURE",
+                "ZINDER_COMPAT__CHAIN_VIEW_FAST_PUBLICATION",
                 "ZINDER_COMPAT__PROXY_PROTOCOL_TRUSTED_CIDRS",
                 "ZINDER_COMPAT__RANGE_ADMISSION__MAX_STREAMS_PER_CLIENT",
                 "ZINDER_COMPAT__RANGE_ADMISSION__CLIENT_KEY",

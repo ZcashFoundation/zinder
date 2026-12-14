@@ -177,6 +177,7 @@ fn dummy_value_for(toml_path: &str) -> &'static str {
         | "ingest.tree_state_verification.enabled"
         | "query.trust_proxy_client_address"
         | "compat.ping_very_insecure"
+        | "compat.chain_view_fast_publication"
         | "compat.public_status"
         | "compat.grpc_reflection"
         | "compat.trust_proxy_client_address"

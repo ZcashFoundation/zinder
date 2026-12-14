@@ -584,6 +584,10 @@ pub struct CompatSection {
     /// Explicit acknowledgment required to enable `Ping` when enabled.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ping_very_insecure: Option<bool>,
+    /// Whether wallet serving publishes each new canonical tip to its
+    /// chain-only methods before the wallet projection converges.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub chain_view_fast_publication: Option<bool>,
     /// Serving contract mode (`wallet` or `light-wallet`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub serving: Option<CompatServing>,
@@ -642,6 +646,7 @@ impl Default for CompatSection {
             tip_wait_max_waiters: None,
             donation_address: None,
             ping_very_insecure: None,
+            chain_view_fast_publication: None,
             serving: None,
             trust_proxy_client_address: None,
             proxy_protocol_trusted_cidrs: RedactedCidrs::default(),
@@ -682,6 +687,7 @@ impl CompatSection {
             && self.tip_wait_max_waiters.is_none()
             && self.donation_address.is_none()
             && self.ping_very_insecure.is_none()
+            && self.chain_view_fast_publication.is_none()
             && self.serving.is_none()
             && self.trust_proxy_client_address.is_none()
             && self.proxy_protocol_trusted_cidrs.is_defaulted()

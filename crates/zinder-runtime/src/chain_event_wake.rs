@@ -18,7 +18,7 @@ use tokio::sync::watch;
 /// wake it once, so a reader refreshes at most once per wake and never more
 /// often than the writer commits. Once the source closes, the wake stays
 /// pending forever, and the reader refreshes on its catch-up tick alone.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct ChainEventWake {
     event_sequences: Option<watch::Receiver<u64>>,
 }

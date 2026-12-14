@@ -56,6 +56,21 @@ pub struct PublicRoutes {
     pub reflection: bool,
 }
 
+/// When wallet serving moves its chain-only methods to a new canonical tip
+/// (`compat.chain_view_fast_publication`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TipPublication {
+    /// Every method moves to a new tip together, once the serving pair
+    /// converges.
+    #[default]
+    Converged,
+    /// `GetLatestBlock`, `GetBlock`, `GetBlockRange` and the `GetLightdInfo`
+    /// height move as soon as a canonical-only view admits the writer's
+    /// commit, a few milliseconds before the pair converges; every other
+    /// method keeps the converged pair.
+    ChainViewFirst,
+}
+
 /// Resolved lightwalletd compatibility runtime configuration.
 #[derive(Clone, Debug)]
 pub struct LightwalletdConfig {
@@ -139,6 +154,8 @@ pub struct LightwalletdConfig {
     pub donation_address: Option<String>,
     /// Whether `Ping` answers, as `lightwalletd --ping-very-insecure` does.
     pub ping_very_insecure: bool,
+    /// When wallet serving moves its chain-only methods to a new tip.
+    pub tip_publication: TipPublication,
     /// Primary node target used for broadcast and node-backed wallet reads.
     pub broadcaster: Option<NodeTarget>,
     /// Endpoints wallet-mode broadcast tries after `broadcaster`, in position
@@ -482,6 +499,8 @@ fn build_compat_section(config: &LightwalletdConfig) -> CompatSection {
         tip_wait_max_waiters: Some(config.tip_wait_max_waiters.get()),
         donation_address: config.donation_address.clone(),
         ping_very_insecure: Some(config.ping_very_insecure),
+        chain_view_fast_publication: (config.tip_publication == TipPublication::ChainViewFirst)
+            .then_some(true),
         serving: config.profile.is_none().then_some(config.serving),
         trust_proxy_client_address: Some(config.client_address_source.trust_proxy_client_address()),
         proxy_protocol_trusted_cidrs: RedactedCidrs::from_resolved(
@@ -710,6 +729,11 @@ pub fn resolve_lightwalletd_config_from_raw(
         tip_wait_max_waiters,
         donation_address: resolve_donation_address(config.compat.donation_address, network)?,
         ping_very_insecure: config.compat.ping_very_insecure.unwrap_or(false),
+        tip_publication: if config.compat.chain_view_fast_publication.unwrap_or(false) {
+            TipPublication::ChainViewFirst
+        } else {
+            TipPublication::Converged
+        },
         broadcaster,
         node_fallbacks,
     })
