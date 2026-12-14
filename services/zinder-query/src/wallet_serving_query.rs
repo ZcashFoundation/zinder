@@ -1517,10 +1517,11 @@ where
     async fn displaced_block_by_hash(
         &self,
         block_hash: zinder_core::BlockHash,
+        at_epoch_id: Option<ChainEpochId>,
     ) -> Result<Option<zinder_core::DisplacedBlock>, QueryError> {
         serving_read::run(
             "displaced_block_by_hash",
-            self.ephemeral_pin(None),
+            self.ephemeral_pin(at_epoch_id),
             move |pair| async move {
                 pair.canonical()
                     .displaced_block_by_hash(block_hash)

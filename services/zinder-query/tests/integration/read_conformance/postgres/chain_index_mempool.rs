@@ -391,6 +391,9 @@ async fn a_postgres_chain_index_reads_value_pools_from_its_node() -> eyre::Resul
     if let Some(chain_view) = expected.chain_view.as_mut() {
         chain_view.coverage = Some(endpoint.served_coverage().await?);
     }
+    expected.chain_view = expected
+        .chain_view
+        .map(crate::common::with_unattested_freshness);
     assert_eq!(value_pools, expected);
     endpoint.shut_down().await
 }

@@ -207,16 +207,18 @@ pub trait WalletQueryApi: Send + Sync + 'static {
         None
     }
 
-    /// Reads a block the writer displaced in a reorg by its hash, or
-    /// `Ok(None)` when the store never displaced it or no longer archives it.
+    /// Reads a block the writer displaced in a reorg by its hash, as the
+    /// archive stood at `at_epoch_id`, or `Ok(None)` when the store had not
+    /// displaced it or no longer archives it.
     ///
     /// The default refuses with [`QueryError::EndpointCapabilityUnavailable`]
     /// for `chain.follow.blocks_v1`.
     async fn displaced_block_by_hash(
         &self,
         block_hash: zinder_core::BlockHash,
+        at_epoch_id: Option<ChainEpochId>,
     ) -> Result<Option<zinder_core::DisplacedBlock>, QueryError> {
-        let _ = block_hash;
+        let _ = (block_hash, at_epoch_id);
         Err(QueryError::EndpointCapabilityUnavailable {
             capability: zinder_proto::capabilities::CHAIN_FOLLOW_BLOCKS_V1,
         })

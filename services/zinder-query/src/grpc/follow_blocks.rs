@@ -384,7 +384,11 @@ where
         if self.is_on_chain(tip, chain_epoch).await? {
             return Ok(Reconciled::OnChain);
         }
-        let Some(displaced) = self.query_api.displaced_block_by_hash(tip.hash).await? else {
+        let Some(displaced) = self
+            .query_api
+            .displaced_block_by_hash(tip.hash, Some(chain_epoch.id))
+            .await?
+        else {
             return Ok(Reconciled::Unresolved);
         };
         if checkpoint.family == ChainEventStreamFamily::Settled {
@@ -420,7 +424,7 @@ where
             }
             displaced = self
                 .query_api
-                .displaced_block_by_hash(parent.hash)
+                .displaced_block_by_hash(parent.hash, Some(chain_epoch.id))
                 .await?
                 .ok_or(QueryError::ResnapshotRequired {
                     reason: "the displaced-block archive no longer reaches the common ancestor",
