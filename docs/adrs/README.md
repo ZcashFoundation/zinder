@@ -76,7 +76,7 @@ stop the debate from being repeated.
 | [0023](0023-deployment-profiles.md) | Deployment profiles | Presets (`light-wallet`, `wallet`, `explorer`) plus orthogonal `--full-blocks` coordinate what Zinder's writers store and what its readers serve. |
 | [0024](0024-verified-edge-snapshot-bootstrap.md) | Verified edge snapshot bootstrap | Publisher signatures and validator attestation admit a private checkpoint. The ratified shared settled-segment pool uses a signed HTTPS catalog. |
 | [0025](0025-oblivious-http-gateway-boundary.md) | Oblivious HTTP gateway boundary | A third-party lightwalletd-gRPC gateway terminates OHTTP, bounded streams included, and Zinder serves it as a qualified backend that holds no HPKE keys. |
-| [0026](0026-private-information-retrieval-sidecar-boundary.md) | Single-server PIR sidecar boundary | An external PIR service builds datasets through the settled tip and publishes them after Zinder confirms them current, once a scheme and wallet agree on shard records. |
+| [0026](0026-private-information-retrieval-sidecar-boundary.md) | Single-server PIR sidecar boundary | Operators can check external history and display coverage with `zinder pir check`. A settled-data exporter waits for a wallet to commit to a record format and a Zinder feed. |
 | [0027](0027-plugin-architecture.md) | Plugin architecture | External Rust plugins extend Zinder through the published crates, learn freshness, coverage, rewinds, and missing capabilities as typed data, and read a native contract split into `ChainIndex` and `WalletIndex`. |
 
 ## Earlier numbering
