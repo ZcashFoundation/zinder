@@ -2,6 +2,14 @@
     missing_docs,
     reason = "Integration test names and fixtures describe the ZIP 317 rules under test."
 )]
+//! Golden-vector and differential harness comparing `PreNu8` and `Nu8Weighted`
+//! ZIP 317 transparent input-weighting rules against current `zinder-core`
+//! production behavior.
+//!
+//! Scope limit: this harness models the two weighting formulas in isolation
+//! without a transaction-version (`V5`/`V6`/`V7`) or block-height / NU8
+//! activation dimension, so which rule applies to a given transaction version or
+//! chain height is untested here and remains for the production NU8 cutover.
 
 use zinder_core::{
     BlockHeight, LockTime, Network, TransactionComponentCounts, TransactionId,
@@ -115,14 +123,17 @@ fn billed_actions_u64(logical_actions: u64) -> u64 {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum VectorRealizability {
-    /// Legacy and/or pre-NU8 shielded components only: valid on real chains under both rules.
+    /// Legacy and/or pre-NU8 shielded components constructible on a real chain
+    /// under both rules.
     ChainRealizableBothRules,
-    /// Carries post-quantum transparent data: valid on real NU8+ chains under
-    /// `Nu8Weighted`; evaluating it under `PreNu8` is arithmetic-only because
-    /// post-quantum coins cannot exist on a real chain before NU8.
-    Nu8OnlyPreNu8ArithmeticOnly,
-    /// Cannot occur on a real chain under either rule (for example `u32::MAX`
-    /// byte counts or an empty zero-component transaction).
+    /// Realizable on an NU8+ chain using real 7,903 B Bonsai post-quantum
+    /// inputs and/or 42 B post-quantum outputs; `PreNu8` asserts the current
+    /// production tripwire behavior expected to change at NU8.
+    Nu8ChainRealizablePreNu8ProductionTripwire,
+    /// Synthetic arithmetic or boundary vector not constructible on a real
+    /// chain under either rule (for example empty zero-component shapes,
+    /// `u32::MAX` counts, or 59-61 B sub-Bonsai PQ inputs). On
+    /// `u32`-representable splits, `PreNu8` still tracks current production.
     ArithmeticOnly,
 }
 
@@ -194,6 +205,73 @@ const GOLDEN_VECTORS: &[GoldenVector] = &[
         expected_nu8_total: 15,
         expected_nu8_billed: 15,
     },
+    // Flips the 16-to-15 headline to 17-to-16 when legacy inputs weigh 151 bytes.
+    // Note: Zinder's decoder currently omits the 2-byte `sighashInfo` on v7 legacy
+    // inputs (`crates/zinder-source/src/decode/transaction.rs:672-677`,
+    // `crates/zinder-source/src/decode/nu8_tests.rs:267-269`), whereas ZIP 317
+    // Revision 3 requires counting it (`zip-0317.rst:195-197`), so the production
+    // NU8 task must settle the 151/152-byte basis for v7 legacy inputs.
+    GoldenVector {
+        name: "legacy_only_16_x_151_above_150_bound",
+        legacy_bytes: 16 * 151,
+        pq_bytes: 0,
+        has_pq_output: false,
+        counts: TransactionComponentCounts {
+            transparent_input_count: 16,
+            transparent_input_size_bytes: 16 * 151,
+            ..TransactionComponentCounts::EMPTY
+        },
+        fits_u32_combined_inputs: true,
+        realizability: VectorRealizability::ChainRealizableBothRules,
+        expected_pre_nu8_input: 17,
+        expected_pre_nu8_total: 17,
+        expected_pre_nu8_billed: 17,
+        expected_nu8_input: 16,
+        expected_nu8_total: 16,
+        expected_nu8_billed: 16,
+    },
+    GoldenVector {
+        name: "legacy_only_v5_v6_step_160",
+        legacy_bytes: 160,
+        pq_bytes: 0,
+        has_pq_output: false,
+        counts: TransactionComponentCounts {
+            transparent_input_count: 1,
+            transparent_output_count: 1,
+            transparent_input_size_bytes: 160,
+            transparent_output_size_bytes: P2PKH_OUTPUT_BYTES,
+            ..TransactionComponentCounts::EMPTY
+        },
+        fits_u32_combined_inputs: true,
+        realizability: VectorRealizability::ChainRealizableBothRules,
+        expected_pre_nu8_input: 2,
+        expected_pre_nu8_total: 2,
+        expected_pre_nu8_billed: 2,
+        expected_nu8_input: 1,
+        expected_nu8_total: 1,
+        expected_nu8_billed: 2,
+    },
+    GoldenVector {
+        name: "legacy_only_v5_v6_step_161",
+        legacy_bytes: 161,
+        pq_bytes: 0,
+        has_pq_output: false,
+        counts: TransactionComponentCounts {
+            transparent_input_count: 1,
+            transparent_output_count: 1,
+            transparent_input_size_bytes: 161,
+            transparent_output_size_bytes: P2PKH_OUTPUT_BYTES,
+            ..TransactionComponentCounts::EMPTY
+        },
+        fits_u32_combined_inputs: true,
+        realizability: VectorRealizability::ChainRealizableBothRules,
+        expected_pre_nu8_input: 2,
+        expected_pre_nu8_total: 2,
+        expected_pre_nu8_billed: 2,
+        expected_nu8_input: 2,
+        expected_nu8_total: 2,
+        expected_nu8_billed: 2,
+    },
     GoldenVector {
         name: "pq_only_single_bonsai_7903",
         legacy_bytes: 0,
@@ -205,7 +283,7 @@ const GOLDEN_VECTORS: &[GoldenVector] = &[
             ..TransactionComponentCounts::EMPTY
         },
         fits_u32_combined_inputs: true,
-        realizability: VectorRealizability::Nu8OnlyPreNu8ArithmeticOnly,
+        realizability: VectorRealizability::Nu8ChainRealizablePreNu8ProductionTripwire,
         expected_pre_nu8_input: 53,
         expected_pre_nu8_total: 53,
         expected_pre_nu8_billed: 53,
@@ -226,7 +304,7 @@ const GOLDEN_VECTORS: &[GoldenVector] = &[
             ..TransactionComponentCounts::EMPTY
         },
         fits_u32_combined_inputs: true,
-        realizability: VectorRealizability::Nu8OnlyPreNu8ArithmeticOnly,
+        realizability: VectorRealizability::Nu8ChainRealizablePreNu8ProductionTripwire,
         expected_pre_nu8_input: 106,
         expected_pre_nu8_total: 106,
         expected_pre_nu8_billed: 106,
@@ -247,7 +325,7 @@ const GOLDEN_VECTORS: &[GoldenVector] = &[
             ..TransactionComponentCounts::EMPTY
         },
         fits_u32_combined_inputs: true,
-        realizability: VectorRealizability::Nu8OnlyPreNu8ArithmeticOnly,
+        realizability: VectorRealizability::ArithmeticOnly,
         expected_pre_nu8_input: 2,
         expected_pre_nu8_total: 2,
         expected_pre_nu8_billed: 2,
@@ -268,7 +346,7 @@ const GOLDEN_VECTORS: &[GoldenVector] = &[
             ..TransactionComponentCounts::EMPTY
         },
         fits_u32_combined_inputs: true,
-        realizability: VectorRealizability::Nu8OnlyPreNu8ArithmeticOnly,
+        realizability: VectorRealizability::ArithmeticOnly,
         expected_pre_nu8_input: 2,
         expected_pre_nu8_total: 2,
         expected_pre_nu8_billed: 2,
@@ -289,7 +367,7 @@ const GOLDEN_VECTORS: &[GoldenVector] = &[
             ..TransactionComponentCounts::EMPTY
         },
         fits_u32_combined_inputs: true,
-        realizability: VectorRealizability::Nu8OnlyPreNu8ArithmeticOnly,
+        realizability: VectorRealizability::ArithmeticOnly,
         expected_pre_nu8_input: 2,
         expected_pre_nu8_total: 2,
         expected_pre_nu8_billed: 2,
@@ -311,7 +389,7 @@ const GOLDEN_VECTORS: &[GoldenVector] = &[
             ..TransactionComponentCounts::EMPTY
         },
         fits_u32_combined_inputs: true,
-        realizability: VectorRealizability::Nu8OnlyPreNu8ArithmeticOnly,
+        realizability: VectorRealizability::ArithmeticOnly,
         expected_pre_nu8_input: 2,
         expected_pre_nu8_total: 3,
         expected_pre_nu8_billed: 3,
@@ -333,7 +411,7 @@ const GOLDEN_VECTORS: &[GoldenVector] = &[
             ..TransactionComponentCounts::EMPTY
         },
         fits_u32_combined_inputs: true,
-        realizability: VectorRealizability::Nu8OnlyPreNu8ArithmeticOnly,
+        realizability: VectorRealizability::ArithmeticOnly,
         expected_pre_nu8_input: 2,
         expected_pre_nu8_total: 3,
         expected_pre_nu8_billed: 3,
@@ -355,13 +433,76 @@ const GOLDEN_VECTORS: &[GoldenVector] = &[
             ..TransactionComponentCounts::EMPTY
         },
         fits_u32_combined_inputs: true,
-        realizability: VectorRealizability::Nu8OnlyPreNu8ArithmeticOnly,
+        realizability: VectorRealizability::ArithmeticOnly,
         expected_pre_nu8_input: 2,
         expected_pre_nu8_total: 3,
         expected_pre_nu8_billed: 3,
         expected_nu8_input: 2,
         expected_nu8_total: 3,
         expected_nu8_billed: 3,
+    },
+    GoldenVector {
+        name: "mixed_boundary_5l_plus_p_799_with_pq_output",
+        legacy_bytes: 148,
+        pq_bytes: 59,
+        has_pq_output: true,
+        counts: TransactionComponentCounts {
+            transparent_input_count: 2,
+            transparent_output_count: 1,
+            transparent_input_size_bytes: P2PKH_SERIALIZED_INPUT_BYTES + 59,
+            transparent_output_size_bytes: PQ_OUTPUT_BYTES,
+            ..TransactionComponentCounts::EMPTY
+        },
+        fits_u32_combined_inputs: true,
+        realizability: VectorRealizability::ArithmeticOnly,
+        expected_pre_nu8_input: 2,
+        expected_pre_nu8_total: 2,
+        expected_pre_nu8_billed: 2,
+        expected_nu8_input: 1,
+        expected_nu8_total: 2,
+        expected_nu8_billed: 2,
+    },
+    GoldenVector {
+        name: "mixed_boundary_5l_plus_p_800_with_pq_output",
+        legacy_bytes: 148,
+        pq_bytes: 60,
+        has_pq_output: true,
+        counts: TransactionComponentCounts {
+            transparent_input_count: 2,
+            transparent_output_count: 1,
+            transparent_input_size_bytes: P2PKH_SERIALIZED_INPUT_BYTES + 60,
+            transparent_output_size_bytes: PQ_OUTPUT_BYTES,
+            ..TransactionComponentCounts::EMPTY
+        },
+        fits_u32_combined_inputs: true,
+        realizability: VectorRealizability::ArithmeticOnly,
+        expected_pre_nu8_input: 2,
+        expected_pre_nu8_total: 2,
+        expected_pre_nu8_billed: 2,
+        expected_nu8_input: 1,
+        expected_nu8_total: 2,
+        expected_nu8_billed: 2,
+    },
+    GoldenVector {
+        name: "mixed_boundary_5l_plus_p_801_with_pq_output",
+        legacy_bytes: 148,
+        pq_bytes: 61,
+        has_pq_output: true,
+        counts: TransactionComponentCounts {
+            transparent_input_count: 2,
+            transparent_output_count: 1,
+            transparent_input_size_bytes: P2PKH_SERIALIZED_INPUT_BYTES + 61,
+            transparent_output_size_bytes: PQ_OUTPUT_BYTES,
+            ..TransactionComponentCounts::EMPTY
+        },
+        fits_u32_combined_inputs: true,
+        realizability: VectorRealizability::ArithmeticOnly,
+        expected_pre_nu8_input: 2,
+        expected_pre_nu8_total: 2,
+        expected_pre_nu8_billed: 2,
+        expected_nu8_input: 2,
+        expected_nu8_total: 2,
+        expected_nu8_billed: 2,
     },
     GoldenVector {
         name: "output_dominated_legacy_p2sh",
@@ -398,7 +539,7 @@ const GOLDEN_VECTORS: &[GoldenVector] = &[
             ..TransactionComponentCounts::EMPTY
         },
         fits_u32_combined_inputs: true,
-        realizability: VectorRealizability::Nu8OnlyPreNu8ArithmeticOnly,
+        realizability: VectorRealizability::Nu8ChainRealizablePreNu8ProductionTripwire,
         expected_pre_nu8_input: 55,
         expected_pre_nu8_total: 57,
         expected_pre_nu8_billed: 57,
@@ -419,7 +560,7 @@ const GOLDEN_VECTORS: &[GoldenVector] = &[
             ..TransactionComponentCounts::EMPTY
         },
         fits_u32_combined_inputs: true,
-        realizability: VectorRealizability::Nu8OnlyPreNu8ArithmeticOnly,
+        realizability: VectorRealizability::Nu8ChainRealizablePreNu8ProductionTripwire,
         expected_pre_nu8_input: 53,
         expected_pre_nu8_total: 53,
         expected_pre_nu8_billed: 53,
@@ -514,13 +655,55 @@ const GOLDEN_VECTORS: &[GoldenVector] = &[
             ..TransactionComponentCounts::EMPTY
         },
         fits_u32_combined_inputs: true,
-        realizability: VectorRealizability::Nu8OnlyPreNu8ArithmeticOnly,
+        realizability: VectorRealizability::Nu8ChainRealizablePreNu8ProductionTripwire,
         expected_pre_nu8_input: 0,
         expected_pre_nu8_total: 4,
         expected_pre_nu8_billed: 4,
         expected_nu8_input: 0,
         expected_nu8_total: 4,
         expected_nu8_billed: 4,
+    },
+    // Non-saturated Sprout and Ironwood checks (also covered in unit tests at
+    // `crates/zinder-core/src/transaction_public_facts.rs:587,593`).
+    GoldenVector {
+        name: "non_saturated_sprout_joinsplit",
+        legacy_bytes: 148,
+        pq_bytes: 0,
+        has_pq_output: false,
+        counts: TransactionComponentCounts {
+            transparent_input_count: 1,
+            transparent_output_count: 1,
+            sprout_joinsplit_count: 1,
+            transparent_input_size_bytes: P2PKH_SERIALIZED_INPUT_BYTES,
+            transparent_output_size_bytes: P2PKH_OUTPUT_BYTES,
+            ..TransactionComponentCounts::EMPTY
+        },
+        fits_u32_combined_inputs: true,
+        realizability: VectorRealizability::ChainRealizableBothRules,
+        expected_pre_nu8_input: 1,
+        expected_pre_nu8_total: 3,
+        expected_pre_nu8_billed: 3,
+        expected_nu8_input: 1,
+        expected_nu8_total: 3,
+        expected_nu8_billed: 3,
+    },
+    GoldenVector {
+        name: "non_saturated_ironwood_actions",
+        legacy_bytes: 0,
+        pq_bytes: 0,
+        has_pq_output: false,
+        counts: TransactionComponentCounts {
+            ironwood_action_count: 3,
+            ..TransactionComponentCounts::EMPTY
+        },
+        fits_u32_combined_inputs: true,
+        realizability: VectorRealizability::ChainRealizableBothRules,
+        expected_pre_nu8_input: 0,
+        expected_pre_nu8_total: 3,
+        expected_pre_nu8_billed: 3,
+        expected_nu8_input: 0,
+        expected_nu8_total: 3,
+        expected_nu8_billed: 3,
     },
     GoldenVector {
         name: "u32_max_legacy_inputs_only",
@@ -653,8 +836,9 @@ fn assert_production_pre_nu8_parity(
         vector.name
     );
 
-    // Differential check against the production TransactionComponentCounts::logical_actions()
-    // and zip317_conventional_fee_zat() (which currently implement PreNu8).
+    // Current production tripwire: `TransactionComponentCounts::logical_actions()`
+    // and `zip317_conventional_fee_zat()` currently apply `PreNu8` even on V7/PQ
+    // shapes (`53` for a 7,903 B Bonsai input); this is expected to change at NU8.
     let expected_production_clamped = u32::try_from(pre_nu8_total).unwrap_or(u32::MAX);
     assert_eq!(
         vector.counts.logical_actions(),
@@ -754,9 +938,11 @@ fn golden_vectors_match_both_zip317_rules_and_grace_floor() {
 }
 
 #[test]
-fn pq_vectors_before_nu8_and_extreme_bounds_are_marked_arithmetic_only() {
+fn pq_vectors_and_synthetic_boundaries_match_construction_labels() {
     for vector in GOLDEN_VECTORS {
         let has_pq_data = vector.pq_bytes > 0 || vector.has_pq_output;
+        let sub_bonsai_pq_input =
+            vector.pq_bytes > 0 && vector.pq_bytes < u64::from(BONSAI_SINGLE_KEY_INPUT_BYTES);
         if has_pq_data {
             assert_ne!(
                 vector.realizability,
@@ -768,14 +954,20 @@ fn pq_vectors_before_nu8_and_extreme_bounds_are_marked_arithmetic_only() {
         match vector.realizability {
             VectorRealizability::ChainRealizableBothRules => {
                 assert!(!has_pq_data, "{}", vector.name);
+                assert_ne!(vector.counts, TransactionComponentCounts::EMPTY);
                 assert!(
                     vector.counts.transparent_sizes_fit_counts(),
                     "{}: realizable counts must satisfy minimum byte sizes",
                     vector.name
                 );
             }
-            VectorRealizability::Nu8OnlyPreNu8ArithmeticOnly => {
+            VectorRealizability::Nu8ChainRealizablePreNu8ProductionTripwire => {
                 assert!(has_pq_data, "{}", vector.name);
+                assert!(
+                    !sub_bonsai_pq_input,
+                    "{}: sub-Bonsai PQ inputs cannot occur on a real chain",
+                    vector.name
+                );
                 assert!(
                     vector.counts.transparent_sizes_fit_counts(),
                     "{}: NU8-realizable counts must satisfy minimum byte sizes",
@@ -787,7 +979,7 @@ fn pq_vectors_before_nu8_and_extreme_bounds_are_marked_arithmetic_only() {
                 let max_bytes = vector.legacy_bytes == u64::from(u32::MAX)
                     || vector.pq_bytes == u64::from(u32::MAX);
                 assert!(
-                    empty_shape || max_bytes,
+                    empty_shape || max_bytes || sub_bonsai_pq_input,
                     "{}: unexpected ArithmeticOnly classification",
                     vector.name
                 );
