@@ -6570,6 +6570,7 @@ dependencies = [
  "clap",
  "hex",
  "parking_lot 0.12.5",
+ "prost",
  "reqwest",
  "rusqlite",
  "serde",

@@ -11,6 +11,8 @@ For private transparent recovery and transaction display, run the
 It uses a disposable chain and removes wallet data at exit. The wallet uses a
 local publisher and has no ordinary address or transaction RPC fallback.
 To run the publisher by itself, see the [standalone publisher instructions](../../docs/runbooks/testing.md#run-the-private-lookup-publisher-independently).
+Add `--ohttp` to include compact sync through a local relay and gateway.
+PIR still uses the local publisher.
 
 For other engines, use the [Vizor build and replay](vizor.md), [Cake build and replay](cake-regtest.md), or [zcash-devtool build and replay](../../docs/runbooks/testing.md#gate-a-real-wallet-lifecycle).
 

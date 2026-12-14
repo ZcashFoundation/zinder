@@ -1,6 +1,7 @@
 //! Only the publisher sees transparent compact fields. The wallet verifies
 //! the publication against its own chain of shielded compact blocks.
 use anyhow::{Context, Result, ensure};
+use prost::Message;
 use zakura_pir_publisher::transparent::filter::BlockHash;
 use zinder_private_wallet_regtest::{MAX_TIP, START, dataset::Dataset};
 use zinder_proto::compat::lightwalletd::{BlockId, BlockRange, ChainSpec, CompactBlock, PoolType};
@@ -9,6 +10,16 @@ const RANGE: usize = 5_000;
 
 fn bytes(s: &[u8]) -> Result<[u8; 32]> {
     s.try_into().context("expected 32-byte identifier")
+}
+
+// The external OHTTP client opens the responses and preserves gRPC framing.
+fn frame<M: Message + Default>(wire: &mut &[u8]) -> Result<M> {
+    let (header, bytes) = wire.split_at_checked(5).context("missing gRPC header")?;
+    ensure!(header[0] == 0, "expected identity encoding");
+    let size = u32::from_be_bytes(header[1..].try_into()?) as usize;
+    let (body, rest) = bytes.split_at_checked(size).context("short gRPC body")?;
+    *wire = rest;
+    Ok(M::decode(body)?)
 }
 
 pub struct Chain {
@@ -43,6 +54,16 @@ impl Chain {
                 ensure!(blocks.len() < tip.height as usize);
                 blocks.push(block);
             }
+        }
+        Self::validate(Dataset::Regtest, tip, blocks)
+    }
+
+    pub fn relayed(mut wire: &[u8]) -> Result<Self> {
+        let tip = frame(&mut wire)?;
+        let mut blocks = Vec::new();
+        while !wire.is_empty() {
+            ensure!(blocks.len() < MAX_TIP as usize);
+            blocks.push(frame(&mut wire)?);
         }
         Self::validate(Dataset::Regtest, tip, blocks)
     }
@@ -127,5 +148,16 @@ mod tests {
             });
         assert!(Chain::validate(dataset, tip, blocks).is_err());
         Ok(())
+    }
+
+    #[test]
+    fn relayed_frames_require_complete_uncompressed_messages() {
+        for bytes in [
+            &[0, 0, 0, 0][..],
+            &[0, 0, 0, 0, 3, 8, 1],
+            &[1, 0, 0, 0, 2, 8, 1],
+        ] {
+            assert!(frame::<BlockId>(&mut &*bytes).is_err());
+        }
     }
 }

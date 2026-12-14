@@ -1949,6 +1949,27 @@ transaction display. An unresolved input or missing mixed-transaction fee
 prevents publication. Stop the publisher with Ctrl+C and stop the fixture
 when finished.
 
+### Add a local OHTTP relay
+
+Install `protoc`, then add `--ohttp` to the Regtest command to include
+compact sync through a local relay and gateway. The first run may also
+fetch the pinned relay source and container image.
+
+```bash
+python3 scripts/wallet-clients/private-lookup/regtest.py --ohttp
+```
+
+The wallet client fetches the tip and compact ranges through the relay. The
+runner restores those responses into a fresh wallet and compares its ledger
+and display with direct sync. PIR requests still go to the local publisher.
+A relay-stop control checks that the next request fails. The relay uses
+local HTTP and short-lived keys under private fixture scratch. Cleanup removes
+the generated services and keys.
+
+This checks local request routing with one operator. It does not establish
+public-network unlinkability, independent relay operation, retrieval of exact
+transaction bytes through PIR, or production performance.
+
 ## Gate a real wallet lifecycle
 
 Start the disposable fixture for the wallet's activation schedule, then use the
