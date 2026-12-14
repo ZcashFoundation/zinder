@@ -43,6 +43,7 @@ mod chain_event_retention;
 mod fee_commit_proxy;
 mod memory_seal_parity;
 mod mempool_membership;
+mod replay_facts_batch;
 mod replica_admission;
 mod spent_output_record;
 mod stalled_tree_state_verification;
