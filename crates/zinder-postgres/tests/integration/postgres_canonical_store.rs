@@ -560,6 +560,67 @@ fn make_mempool_entry(
     )?)
 }
 
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn permanent_login_and_permission_failures_stop_startup() -> Result<()> {
+    let env = PostgresTestEnv::setup("refusals").await?;
+    let role = &env.schema_name;
+    let password = "local_test_pass_only_1";
+    env.execute_sql(&format!("CREATE DATABASE {role}")).await?;
+    env.execute_sql(&format!(
+        "REVOKE CONNECT ON DATABASE {role} FROM PUBLIC;
+         CREATE ROLE {role} LOGIN PASSWORD '{password}';
+         CREATE SCHEMA {role};"
+    ))
+    .await?;
+    let login = replace_postgres_credentials(env.write_url.expose_secret(), role, password)?;
+    let mut database = url::Url::parse(login.expose_secret())?;
+    database.set_path(role);
+    let probe = async |url: SecretString| {
+        let mut pool = env.write_pool_config();
+        pool.database_url = url;
+        probe_ready_store(&pool, Network::ZcashRegtest).await
+    };
+    let schema = probe(login.clone()).await;
+    let denied = probe(database.as_str().to_owned().into()).await;
+    env.execute_sql(&format!("DROP DATABASE {role}")).await?;
+    let missing = probe(database.as_str().to_owned().into()).await;
+    let wrong = probe(replace_postgres_credentials(
+        env.write_url.expose_secret(),
+        role,
+        "wrong-password",
+    )?)
+    .await;
+    env.execute_sql(&format!("ALTER ROLE {role} NOLOGIN"))
+        .await?;
+    let disabled = probe(login).await;
+    env.execute_sql(&format!("DROP ROLE {role}")).await?;
+    env.cleanup().await?;
+
+    for (outcome, reason) in [
+        (wrong, "POSTGRES_AUTHENTICATION_FAILED"),
+        (disabled, "POSTGRES_AUTHENTICATION_FAILED"),
+        (missing, "POSTGRES_DATABASE_NOT_FOUND"),
+        (denied, "POSTGRES_CONNECT_DENIED"),
+        (schema, "POSTGRES_PERMISSION_DENIED"),
+    ] {
+        let error = outcome.err().ok_or_else(|| eyre!("expected {reason}"))?;
+        assert!(
+            error.is_fatal_for_reader() && error.is_fatal_for_writer(),
+            "{error:?}"
+        );
+        assert!(!error.is_connection_failure());
+        assert!(
+            matches!(
+                error,
+                PostgresStoreError::AdmissionRefused { reason: ref actual } if actual.starts_with(reason)
+            ),
+            "{error}"
+        );
+    }
+    Ok(())
+}
+
 /// A store probe whose connection opens and then gets no answer fails at
 /// the read deadline instead of holding startup.
 #[tokio::test]
@@ -2215,11 +2276,16 @@ async fn incomplete_construction_reset_truncates_tables() -> Result<()> {
             "CREATE FUNCTION {trigger_schema}.reject_delete() RETURNS trigger LANGUAGE plpgsql
              AS $$ BEGIN RAISE EXCEPTION 'construction reset must truncate'; END $$;
              CREATE TRIGGER reject_delete BEFORE DELETE ON {trigger_schema}.block_header
-             FOR EACH STATEMENT EXECUTE FUNCTION {trigger_schema}.reject_delete();"
+             FOR EACH STATEMENT EXECUTE FUNCTION {trigger_schema}.reject_delete();
+             CREATE FUNCTION {trigger_schema}.slow_reset() RETURNS trigger LANGUAGE plpgsql
+             AS $$ BEGIN PERFORM pg_sleep(2.5); RETURN NULL; END $$;
+             CREATE TRIGGER slow_reset BEFORE TRUNCATE ON {trigger_schema}.block_header
+             FOR EACH STATEMENT EXECUTE FUNCTION {trigger_schema}.slow_reset();"
         ))
         .await?;
 
-    let config = env.writer_config("restart", 2, Duration::from_secs(60));
+    let mut config = env.writer_config("restart", 2, Duration::from_secs(60));
+    config.pool.statement_timeout = Duration::from_secs(1);
     let restarted =
         PostgresCanonicalBuilder::begin_construction(config, plan, CURSOR_AUTH_KEY).await?;
     assert_eq!(

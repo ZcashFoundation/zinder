@@ -30,6 +30,43 @@ async fn open(
 
 #[tokio::test]
 #[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn stalled_live_append_commit_discards_the_connection_without_replaying() -> Result<()> {
+    let env = PostgresTestEnv::setup("stalled_append").await?;
+    let (proxy, config) = proxied_writer(&env).await?;
+    let mut writer = build_fee_test_writer_with_config(config).await?;
+    let before = writer.visible_epoch();
+    let block = build_synthetic_block(3, 1, before.visible_tip_hash, false)?;
+    let hash = block.facts.block_header.block_hash;
+    let activations = sample_regtest_upgrade_activations();
+    let mut withheld = proxy.withhold_next_commit_response();
+    let append = append_live(
+        &mut writer,
+        &activations,
+        block,
+        BlockId::new(before.settled_tip_height, before.settled_tip_hash),
+    );
+    let outcome = tokio::time::timeout(TIMEOUT, append).await;
+    assert!(withheld.try_recv().is_ok());
+    let failure = outcome?
+        .err()
+        .ok_or_else(|| eyre!("expected a stalled commit"))?;
+    let error = failure.downcast::<PostgresStoreError>()?;
+    assert!(matches!(
+        error,
+        PostgresStoreError::WriteDeadlineElapsed { .. }
+    ));
+    assert!(error.is_fatal_for_writer());
+    assert!(!error.is_connection_failure());
+    assert_eq!(writer.visible_epoch(), before);
+    tokio::time::timeout(TIMEOUT, writer.renew_lease()).await??;
+    let (_, snapshot, _) =
+        PostgresCanonicalReader::open(env.reader_config(before.network, false)).await?;
+    assert_eq!(snapshot.chain_epoch().visible_tip_hash, hash);
+    env.cleanup().await
+}
+
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
 async fn stalled_writer_read_reconnects_from_the_published_tip() -> Result<()> {
     let env = PostgresTestEnv::setup("stalled_writer").await?;
     let reorg = CanonicalReorgPolicy::new(10)?;

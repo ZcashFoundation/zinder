@@ -2165,8 +2165,10 @@ pub(crate) async fn run_postgres_mempool_worker(
         .await;
         drop(stream);
         ready_signal.withdraw_certification();
-        mempool_writer.withdraw_snapshot_certification().await?;
-        let delay = match generation? {
+        let withdrawal = mempool_writer.withdraw_snapshot_certification().await;
+        let end = generation?;
+        withdrawal?;
+        let delay = match end {
             MempoolGenerationEnd::TipChanged(observed_at) => {
                 tip_transition = Some(observed_at);
                 let now = TokioInstant::now();

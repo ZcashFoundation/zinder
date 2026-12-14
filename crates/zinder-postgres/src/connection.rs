@@ -25,6 +25,8 @@ pub const DEFAULT_MAX_CONNECTIONS: u16 = 8;
 pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const DEFAULT_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(10);
 const READ_RESPONSE_GRACE: Duration = Duration::from_millis(100);
+/// Allow the server to report its own statement timeout before disconnecting.
+const WRITE_RESPONSE_GRACE: Duration = Duration::from_secs(1);
 const MIN_READ_RETRY_DELAY_MS: u64 = 4;
 const READ_RETRY_JITTER_MS: u64 = 8;
 /// Default PostgreSQL per-transaction `SET LOCAL statement_timeout`.
@@ -333,6 +335,7 @@ impl PostgresClientPool {
             let port = ports.get(index).copied().unwrap_or(DEFAULT_PG_PORT);
             match self.dial_single_host(host, port).await {
                 Ok(conn) => return Ok(conn),
+                Err(error @ PostgresStoreError::AdmissionRefused { .. }) => return Err(error),
                 Err(err) => last_error = Some(err),
             }
         }
@@ -394,7 +397,7 @@ impl PostgresClientPool {
                             ),
                         })?
                         .map_err(|err| {
-                            PostgresStoreError::sql("connecting postgres unix socket", &err)
+                            PostgresStoreError::handshake("connecting postgres unix socket", &err)
                         })?;
                 let connection_task = tokio::spawn(async move {
                     if let Err(err) = connection.await {
@@ -466,10 +469,10 @@ impl PostgresClientPool {
         // A caller that drops this future mid-statement must not return a
         // connection that is still running the statement to the idle pool.
         conn.mark_discard_on_drop(true);
-        let executed = conn
-            .client()?
-            .execute_typed(statement, params)
+        let write = conn.client()?.execute_typed(statement, params);
+        let executed = tokio::time::timeout(self.write_budget(), write)
             .await
+            .map_err(|_| PostgresStoreError::WriteDeadlineElapsed { operation })?
             .map_err(|err| PostgresStoreError::sql(operation, &err));
         conn.mark_discard_on_drop(false);
         executed
@@ -482,9 +485,14 @@ impl PostgresClientPool {
         body: impl for<'a> FnOnce(Transaction<'a>) -> PgTxnFuture<'a, Output> + Clone + Send,
     ) -> Result<Output, PostgresStoreError> {
         self.retry_read(operation, move |deadline| {
-            Box::pin(self.with_transaction(operation, Some(deadline), body.clone()))
+            Box::pin(self.read_transaction_once(operation, deadline, body.clone()))
         })
         .await
+    }
+
+    pub(crate) fn write_budget(&self) -> Duration {
+        self.statement_timeout()
+            .saturating_add(WRITE_RESPONSE_GRACE)
     }
 
     /// Runs `body` inside an explicit read-write transaction with `SET LOCAL statement_timeout`.
@@ -493,7 +501,33 @@ impl PostgresClientPool {
         operation: &'static str,
         body: impl for<'a> FnOnce(Transaction<'a>) -> PgTxnFuture<'a, Output>,
     ) -> Result<Output, PostgresStoreError> {
-        self.with_transaction(operation, None, body).await
+        self.with_bounded_write_transaction(operation, self.write_budget(), body)
+            .await
+    }
+
+    /// Bounds checkout through COMMIT without replaying a possibly committed write.
+    pub(crate) async fn with_bounded_write_transaction<Output>(
+        &self,
+        operation: &'static str,
+        budget: Duration,
+        body: impl for<'a> FnOnce(Transaction<'a>) -> PgTxnFuture<'a, Output>,
+    ) -> Result<Output, PostgresStoreError> {
+        // Cancellation before COMMIT discards the connection and rolls back the transaction.
+        // Once COMMIT starts, only its acknowledgement can prove the outcome.
+        let cancelled = tokio::time::sleep(budget);
+        let write = self.with_write_transaction_until(
+            operation,
+            cancelled.deadline(),
+            body,
+            (cancelled, std::future::ready(Some(()))),
+        );
+        Box::pin(write)
+            .await?
+            .map(|(output, ())| output)
+            .ok_or_else(|| PostgresStoreError::Connect {
+                operation,
+                detail: "client deadline elapsed before COMMIT".to_owned(),
+            })
     }
 
     pub(crate) async fn with_write_transaction_until<Output, Permit>(
@@ -542,18 +576,15 @@ impl PostgresClientPool {
         Ok(Some(committed))
     }
 
-    async fn with_transaction<Output>(
+    async fn read_transaction_once<Output>(
         &self,
         operation: &'static str,
-        deadline: Option<ReadDeadline>,
+        deadline: ReadDeadline,
         body: impl for<'a> FnOnce(Transaction<'a>) -> PgTxnFuture<'a, Output>,
     ) -> Result<Output, PostgresStoreError> {
-        let mut conn = match deadline {
-            Some(deadline) => self.acquire_for_read(deadline).await?,
-            None => self.acquire().await?,
-        };
+        let mut conn = self.acquire_for_read(deadline).await?;
         let txn = self
-            .start_transaction(&mut conn, operation, deadline)
+            .start_transaction(&mut conn, operation, Some(deadline))
             .await?;
 
         let tx_outcome = {
@@ -571,9 +602,7 @@ impl PostgresClientPool {
         };
         // The transaction's Drop queues ROLLBACK before this probe. Wait for the
         // server to finish processing it before handing the connection to another read.
-        if tx_outcome.is_ok()
-            || (deadline.is_some() && conn.client()?.batch_execute("").await.is_ok())
-        {
+        if tx_outcome.is_ok() || conn.client()?.batch_execute("").await.is_ok() {
             conn.mark_discard_on_drop(false);
         }
         drop(conn);
@@ -822,7 +851,10 @@ async fn connect_pg_over_tcp(
                     detail: format!("handshake timed out after {connect_timeout:?}"),
                 })?
                 .map_err(|err| {
-                    PostgresStoreError::sql("authenticating postgres cleartext connection", &err)
+                    PostgresStoreError::handshake(
+                        "authenticating postgres cleartext connection",
+                        &err,
+                    )
                 })?;
         let connection_task = spawn_connection_driver(connection);
         return Ok(PooledClient {
@@ -849,7 +881,7 @@ async fn connect_pg_over_tcp(
                 detail: format!("handshake timed out after {connect_timeout:?}"),
             })?
             .map_err(|err| {
-                PostgresStoreError::sql("authenticating postgres TLS connection", &err)
+                PostgresStoreError::handshake("authenticating postgres TLS connection", &err)
             })?;
     let connection_task = spawn_connection_driver(connection);
     Ok(PooledClient {
@@ -878,6 +910,25 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn stalled_write_handshake_is_a_retryable_connection_failure() -> eyre::Result<()> {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let pool = PostgresClientPool::new(PostgresPoolConfig::new(
+            format!("postgres://test@{}/test", listener.local_addr()?).into(),
+            "public",
+        ))?;
+        let outcome = pool
+            .with_bounded_write_transaction("opening writer", Duration::from_millis(100), |txn| {
+                Box::pin(async move { Ok((txn, ())) })
+            })
+            .await;
+        assert!(
+            outcome
+                .is_err_and(|error| error.is_connection_failure() && !error.is_fatal_for_writer())
+        );
+        Ok(())
+    }
 
     #[tokio::test]
     async fn read_does_not_retry_after_its_original_budget() -> eyre::Result<()> {

@@ -1068,11 +1068,24 @@ the write returns or after it commits cannot let a retry displace a
 replacement. After a confirmed claim, only the matching UUID permits
 recovery, even after expiry.
 
+Zinder stops during startup if PostgreSQL rejects the login
+(`POSTGRES_AUTHENTICATION_FAILED`), cannot find the database
+(`POSTGRES_DATABASE_NOT_FOUND`), or denies `CONNECT` on it
+(`POSTGRES_CONNECT_DENIED`). After login, `POSTGRES_PERMISSION_DENIED`
+names the operation that needs a grant. Correct the connection settings or
+grants before restarting the role.
+
 If the database connection fails or a writer read exceeds its client deadline,
 ingest retries in process with a one-second delay. Ingest reopens the
 published tip under a new term and recertifies the mempool, so it can observe
 a commit whose acknowledgement was lost. If construction never published a
 ready store, ingest starts construction again.
+
+If the [write deadline](../reference/configuration.md#postgresql-statement-timeout)
+expires before the writer sends `COMMIT`, ingest can reconnect safely.
+If the deadline expires while a live append, replacement, or mempool write
+waits for the commit response, the writer stops. Its in-memory state may
+lag a committed transaction. Restart ingest to read the published state.
 
 The mempool worker holds a separate mempool lease for the same 30 seconds
 and renews it every 10 seconds. Renewals continue while the worker waits for

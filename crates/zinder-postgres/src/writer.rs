@@ -2996,7 +2996,9 @@ async fn reset_for_fresh_construction(
     let seg_blocks_i32 = u32_to_i32(init.segment_blocks.max(1), "segment_blocks")?;
     let cursor_auth_key = init.cursor_auth_key;
 
-    pool.with_write_transaction("initializing store_metadata for construction", move |txn| {
+    let operation = "initializing store_metadata for construction";
+    let budget = CONSTRUCTION_RESET_TIMEOUT.saturating_add(pool.write_budget());
+    pool.with_bounded_write_transaction(operation, budget, move |txn| {
         Box::pin(async move {
             verify_and_renew_fence_txn(
                 &txn,
