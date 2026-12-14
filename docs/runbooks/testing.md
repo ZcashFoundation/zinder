@@ -2007,14 +2007,21 @@ The host publisher and wallet scanner connect to
 `testnet.lwd.zfnd.org:443`. The wallet container has no network access and
 uses a local Unix socket for PIR. The publisher checkpoint remains in
 `.tmp/private-lookup-testnet-live/publisher.sqlite`. Only one run can use it
-at a time. Keep it to resume the same publication. A run without a checkpoint
-first tests a one-block gap, then catches up, checks an outage, and restarts
-from the checkpoint. Each run starts a fresh shielded wallet scan.
+at a time. The publisher verifies the checkpoint under an exclusive lock.
+A damaged or locked checkpoint stops the run.
+
+The publisher first holds one block before a known spend. An interruption
+can leave a database with no publication or with only that first publication.
+In either case, the next run repeats the one-block gap check. Only a later
+committed publication lets the runner skip it. The publisher then catches up
+to the tip. Each run starts a fresh shielded wallet scan, checks an outage,
+and restarts the publisher from its checkpoint.
 
 After restart, `--follow 2` waits for two publications at higher heights.
 The wallet scan and publisher must agree on each block hash. Each requested
 new tip must arrive within 15 minutes. The report records publications,
-wallet scans, source reads, and outage results. Check
+wallet scans, source reads, and outage results. Each publication records
+the height restored at startup in `checkpoint`, or `null` for a fresh start. Check
 `resumed_from_checkpoint` to see whether the run skipped the initial
 one-block gap.
 

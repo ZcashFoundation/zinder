@@ -18,9 +18,9 @@ enum Action {
         /// New Unix socket in a private directory.
         #[arg(long)]
         socket: PathBuf,
-        /// Hold a new publication at this height to check wallet catch-up.
+        /// Hold an initial publication here for the lag check. A later checkpoint follows the tip.
         #[arg(long)]
-        through: Option<u64>,
+        bootstrap_through: Option<u64>,
     },
     /// Update the wallet's shielded compact scan from a separate TLS connection.
     Scan {
@@ -38,8 +38,8 @@ async fn main() -> anyhow::Result<()> {
         Action::Publish {
             state,
             socket,
-            through,
-        } => zinder_private_wallet_regtest::follow_testnet(state, socket, through).await,
+            bootstrap_through,
+        } => zinder_private_wallet_regtest::follow_testnet(state, socket, bootstrap_through).await,
         Action::Scan { output, through } => {
             println!(
                 "{}",

@@ -110,6 +110,19 @@ async fn changes(remote: &mut Remote, state: &State, pin: ChainEpochPin) -> Resu
     })
 }
 
+// A crash can leave a valid first publication before the wallet checks its lag.
+// Hold it again until the journal contains a later publication.
+fn bootstrap_limit(through: Option<u64>, checkpoint: Option<u64>) -> Result<Option<u64>> {
+    if let (Some(limit), Some(height)) = (through, checkpoint) {
+        ensure!(
+            height >= limit,
+            "checkpoint predates the requested bootstrap"
+        );
+        return Ok((height == limit).then_some(limit));
+    }
+    Ok(through)
+}
+
 impl Follower {
     fn open_live(path: PathBuf) -> Result<Self> {
         let db = journal::open_for(Some(&path), LiveTestnet)?;
@@ -126,6 +139,7 @@ impl Follower {
         remote: &mut Remote,
         status: &Shared,
         through: Option<u64>,
+        checkpoint: Option<u64>,
     ) -> Result<()> {
         if self.state.is_none() {
             let db = self.db.clone();
@@ -174,6 +188,7 @@ impl Follower {
                 json!({
                     "publication": current.coverage,
                     "restored": current.restored,
+                    "checkpoint": checkpoint,
                     "reads": std::mem::take(&mut remote.reads),
                     "version": remote.info.version,
                     "commit": remote.info.git_commit,
@@ -184,7 +199,13 @@ impl Follower {
         Ok(())
     }
 
-    async fn follow_live(mut self, status: Shared, through: Option<u64>) {
+    async fn follow_live(mut self, status: Shared, bootstrap_through: Option<u64>) -> Result<()> {
+        let checkpoint = self
+            .state
+            .as_ref()
+            .and_then(State::published)
+            .map(|p| p.coverage.height);
+        let through = bootstrap_limit(bootstrap_through, checkpoint)?;
         let mut backoff = POLL;
         let mut connection = None;
         loop {
@@ -193,7 +214,8 @@ impl Follower {
                     Some(remote) => remote,
                     None => connection.insert(Remote::connect().await?),
                 };
-                self.publish_live(remote, &status, through).await
+                self.publish_live(remote, &status, through, checkpoint)
+                    .await
             }
             .await;
             match refresh {
@@ -221,18 +243,13 @@ impl Follower {
 }
 
 /// Follow Testnet using a private local socket and a resumable state file.
-pub async fn serve(state: PathBuf, socket: PathBuf, through: Option<u64>) -> Result<()> {
-    ensure!(
-        through.is_none() || !state.try_exists()?,
-        "a fixed-height bootstrap requires new Testnet state"
-    );
+pub async fn serve(state: PathBuf, socket: PathBuf, bootstrap_through: Option<u64>) -> Result<()> {
     let socket = UnixListener::bind(socket).context("bind a new local Testnet socket")?;
     let status = Arc::new(RwLock::new(Status::Starting));
     let app = router(status.clone());
     let follow = async move {
         let follower = tokio::task::spawn_blocking(move || Follower::open_live(state)).await??;
-        follower.follow_live(status, through).await;
-        anyhow::bail!("Testnet publisher stopped")
+        follower.follow_live(status, bootstrap_through).await
     };
     tokio::select! {
         outcome=axum::serve(socket,app).into_future()=>outcome?,
@@ -240,4 +257,56 @@ pub async fn serve(state: PathBuf, socket: PathBuf, through: Option<u64>) -> Res
         outcome=shutdown()=>outcome?,
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_later_commit_skips_the_bootstrap_limit() -> Result<()> {
+        assert_eq!(bootstrap_limit(None, None)?, None);
+        assert_eq!(bootstrap_limit(None, Some(7))?, None);
+        assert_eq!(bootstrap_limit(Some(7), None)?, Some(7));
+        assert_eq!(bootstrap_limit(Some(7), Some(7))?, Some(7));
+        assert_eq!(bootstrap_limit(Some(7), Some(8))?, None);
+        assert!(bootstrap_limit(Some(7), Some(6)).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn initialized_headless_state_bootstraps_and_damaged_state_fails_closed() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let headless = |name: &str| -> Result<PathBuf> {
+            let path = dir.path().join(name);
+            drop(journal::open_for(Some(&path), LiveTestnet)?);
+            Ok(path)
+        };
+        let path = headless("publisher.sqlite")?;
+        let follower = Follower::open_live(path.clone())?;
+        let state = follower.state.as_ref().context("missing initial state")?;
+        assert!(state.published().is_none());
+        assert!(Follower::open_live(path).is_err());
+
+        for (mutation, reason) in [
+            (
+                "INSERT INTO blocks VALUES (1, x'00', x'00')",
+                "missing publisher checkpoint",
+            ),
+            (
+                "INSERT INTO head VALUES (1, x'7b7d', zeroblob(32))",
+                "corrupt publisher checkpoint",
+            ),
+        ] {
+            let path = headless("damaged.sqlite")?;
+            rusqlite::Connection::open(&path)?.execute(mutation, [])?;
+            let err = Follower::open_live(path.clone())
+                .err()
+                .context("accepted damaged state")?;
+            assert!(format!("{err:#}").contains(reason), "{err:#}");
+            assert!(path.try_exists()?);
+            std::fs::remove_file(&path)?;
+        }
+        Ok(())
+    }
 }

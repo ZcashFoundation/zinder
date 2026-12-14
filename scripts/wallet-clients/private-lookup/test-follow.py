@@ -156,6 +156,46 @@ class VerifyTests(unittest.TestCase):
                 follow.audit("a", *follow.LiveTestnet.attempt(runner, "a", {"height": 100, "hash": "100"}))
 
 
+class CheckpointTests(unittest.TestCase):
+    def test_only_a_checkpoint_past_the_held_height_skips_the_gap_checks(self):
+        for checkpoint in (None, 99, 100, 102):
+            with self.subTest(checkpoint=checkpoint), tempfile.TemporaryDirectory() as directory:
+                path = Path(directory) / "publisher.sqlite"
+                path.touch()
+                first = {"checkpoint": checkpoint, "publication": {"height": max(99, checkpoint or 0)}}
+                runner = Mock(watches={"spent": WATCH}, report={"failures": {}, "publications": [{"scan": {}}]},
+                              start=Mock(return_value=first), advance_scan=Mock(return_value={"blocks": 1}))
+                with patch.object(follow, "CHECKPOINT", path):
+                    report = follow.LiveTestnet.exercise(runner, 0)
+                resumed = checkpoint in (100, 102)
+                self.assertIs(report["resumed_from_checkpoint"], resumed)
+                self.assertEqual("behind" in report["failures"], not resumed)
+                self.assertEqual(runner.start.call_args_list[0].kwargs, {"bootstrap_through": 99})
+                phases = [c.args[0] for c in runner.verify.call_args_list]
+                self.assertEqual(phases, ([] if resumed else ["before_spend"]) + ["caught_up", "restarted"])
+                self.assertIs(runner.verify.call_args_list[0].kwargs["first"], first)
+                self.assertTrue(path.exists())
+
+    def test_a_missing_checkpoint_cannot_skip_the_held_height(self):
+        runner = Mock(watches={"spent": WATCH}, report={},
+                      start=Mock(return_value={"checkpoint": None, "publication": {"height": 100}}))
+        with tempfile.TemporaryDirectory() as directory, patch.object(follow, "CHECKPOINT", Path(directory) / "db"):
+            with self.assertRaisesRegex(RuntimeError, "skipped the one-block gap"):
+                follow.LiveTestnet.exercise(runner, 0)
+        runner.verify.assert_not_called()
+
+    def test_a_restart_requires_a_committed_checkpoint(self):
+        with tempfile.TemporaryDirectory() as directory, patch.object(follow.subprocess, "Popen") as process:
+            root = Path(directory)
+            runner = SimpleNamespace(directory=root, binary="publisher", socket=root,
+                                     publication=Mock(return_value={"checkpoint": None}))
+            follow.LiveTestnet.start(runner, bootstrap_through=99)
+            self.assertEqual(process.call_args.args[0][-2:], ["--bootstrap-through", "99"])
+            with self.assertRaisesRegex(RuntimeError, "without its committed checkpoint"):
+                follow.LiveTestnet.start(runner)
+            self.assertNotIn("--bootstrap-through", process.call_args.args[0])
+
+
 class PublicationTests(unittest.TestCase):
     def harness(self, lines, replies):
         runner = Mock(previous={}, request=Mock(side_effect=replies))

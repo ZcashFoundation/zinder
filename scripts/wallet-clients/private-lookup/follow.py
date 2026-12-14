@@ -87,15 +87,19 @@ class LiveTestnet:
                            probe_sha256=sha(self.probe.read_bytes()), cargo_lock_sha256=sha((HERE / 'Cargo.lock').read_bytes()),
                            publications=[], superseded=[], failures={})
 
-    def start(self, through=None):
+    def start(self, bootstrap_through=None):
         self.log = self.directory / 'publications.jsonl'
         command = [self.binary, 'publish', '--state', CHECKPOINT, '--socket', 'lookup.sock']
-        if through is not None:
-            command.extend(['--through', str(through)])
+        if bootstrap_through is not None:
+            command.extend(['--bootstrap-through', str(bootstrap_through)])
         (self.socket / 'lookup.sock').unlink(missing_ok=True)
         with self.log.open('w') as stream:
             self.process = subprocess.Popen(command, cwd=self.socket, stdout=stream,
                                             env=dict(os.environ, RAYON_NUM_THREADS='6'))
+        first = self.publication(None, time.monotonic() + 900)
+        require(bootstrap_through is not None or first['checkpoint'] is not None,
+                'publisher restarted without its committed checkpoint')
+        return first
 
     def stop(self, sig=signal.SIGTERM):
         if self.process is not None and self.process.poll() is None:
@@ -182,10 +186,11 @@ class LiveTestnet:
         check_wallet(name, self.watches[name], result, target, status)
         return result
 
-    def verify(self, phase, names, after=None):
+    def verify(self, phase, names, after=None, *, first=None):
         deadline = time.monotonic() + 900
         while True:
-            info = self.publication(after, deadline)
+            info = first or self.publication(after, deadline)
+            first = None
             published = info['publication']
             scan = self.advance_scan(published['height'])
             if published['hash'] != scan['hash']:
@@ -220,23 +225,24 @@ class LiveTestnet:
 
     def exercise(self, updates):
         CHECKPOINT.parent.mkdir(exist_ok=True)
-        self.report['resumed_from_checkpoint'] = CHECKPOINT.exists()
+        # A real receipt and its spend straddle the held publication.
+        height = self.watches['spent']['events'][-1]['height']
+        first = self.start(bootstrap_through=height - 1)
+        checkpoint = first['checkpoint']
+        self.report['resumed_from_checkpoint'] = checkpoint is not None and checkpoint >= height
         if not self.report['resumed_from_checkpoint']:
-            # A real receipt and its spend straddle the initial publication.
-            height = self.watches['spent']['events'][-1]['height']
-            self.start(through=height - 1)
-            self.verify('before_spend', ['spent'])
+            require(first['publication']['height'] == height - 1, 'publisher skipped the one-block gap')
+            self.verify('before_spend', ['spent'], first=first)
             ahead = self.advance_scan(height)
             require(ahead['blocks'] == 1, 'expected exactly the spending block')
             self.report['failures']['behind'] = self.sync('spent', ahead, 'behind')
             self.stop()
-        self.start()
-        self.verify('caught_up', self.watches)
+            first = self.start()
+        self.verify('caught_up', self.watches, first=first)
         self.stop(signal.SIGKILL)
         last = self.report['publications'][-1]
         self.report['failures']['outage'] = self.sync('received', last['scan'], 'unavailable')
-        self.start()
-        target = self.verify('restarted', ['spent', 'received'])
+        target = self.verify('restarted', ['spent', 'received'], first=self.start())
         for _ in range(updates):
             target = self.verify('advance', ['spent', 'received'], after=target['height'])
         return self.report
