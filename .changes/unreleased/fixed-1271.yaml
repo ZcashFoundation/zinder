@@ -1,0 +1,7 @@
+kind: fixed
+body: PostgreSQL readers now return `UNAVAILABLE` with `STORAGE_UNAVAILABLE` when a compact block range reaches a missing block in retained history. Older readers could skip the missing height and serve blocks beyond it. Upgrade or roll back by restarting the reader with the same store and configuration.
+time: 2026-12-14T00:15:43.259042704Z
+custom:
+    Bump: patch
+    PR: "1271"
+    Upgrade: compatible
