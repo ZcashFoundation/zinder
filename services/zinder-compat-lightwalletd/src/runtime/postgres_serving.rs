@@ -469,11 +469,27 @@ mod tests {
         )?;
         let reader_cfg =
             PostgresReaderConfig::new(pool.clone(), Arc::clone(&blobs), schedule.network());
-        assert!(matches!(
-            open_postgres_canonical(&reader_cfg, &LightWalletServingReadiness::with_node_observed(Readiness::default()).dependencies()).await,
-            Err(PostgresStoreError::AdmissionRefused { reason })
-                if reason.contains(&schema)
-        ));
+        // Before the writer creates the schema, startup reports syncing and
+        // keeps waiting.
+        {
+            let starting = LightWalletServingReadiness::with_node_observed(Readiness::default());
+            let starting_inputs = starting.dependencies();
+            let wait = open_postgres_canonical(&reader_cfg, &starting_inputs);
+            tokio::pin!(wait);
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    tokio::select! {
+                        opened = &mut wait => return Err(eyre::eyre!("startup completed early: {:?}", opened.err())),
+                        () = tokio::time::sleep(Duration::from_millis(5)) => {
+                            if matches!(starting.runtime().report().cause, ReadinessCause::Syncing { .. }) {
+                                return Ok(());
+                            }
+                        }
+                    }
+                }
+            })
+            .await??;
+        }
         let config = zinder_postgres::PostgresWriterConfig::new(pool, blobs, "mempool-tip");
         let mut writer = build_slot_store(config, &schedule).await?;
         let (reader, opening, _) = PgCanonicalReader::open(reader_cfg).await?;

@@ -19,7 +19,7 @@ use eyre::eyre;
 use tempfile::TempDir;
 use tokio::runtime::{Handle, RuntimeFlavor};
 use zinder_core::{
-    BlockHeight, BlockHeightRange, BlockId, NetworkUpgradeActivations,
+    BlockHeight, BlockHeightRange, BlockId, Network, NetworkUpgradeActivations,
     wire::encode_zinder_native_chain_name,
 };
 use zinder_postgres::{
@@ -66,41 +66,7 @@ impl ReaderHarness for PostgresReaderHarness {
         baseline: &CanonicalBaseline<'_>,
         activations: &NetworkUpgradeActivations,
     ) -> eyre::Result<Self> {
-        let inputs = baseline.writer_inputs(activations)?;
-        let schema = TestSchema::create()?;
-        let segments = TempDir::new()?;
-        let blob_store: Arc<dyn SegmentBlobStore> =
-            Arc::new(FsSegmentBlobStore::open(segments.path())?);
-        let config = PostgresWriterConfig::new(
-            schema.pool_config(),
-            Arc::clone(&blob_store),
-            "read-conformance",
-        );
-        let writer = block_on(async {
-            let mut builder = PostgresCanonicalBuilder::begin_construction(
-                config,
-                inputs.build_plan,
-                CURSOR_AUTH_KEY,
-            )
-            .await?;
-            builder
-                .bulk_load_blocks(inputs.blocks, inputs.subtree_roots)
-                .await?;
-            builder
-                .confirm_source_tip_checkpoint(&inputs.tip_checkpoint)
-                .await?;
-            let (writer, _) = builder
-                .finish_baseline(inputs.settled_tip, inputs.created_at, activations)
-                .await?;
-            Ok::<_, zinder_postgres::PostgresStoreError>(writer)
-        })?;
-        Ok(Self {
-            writer,
-            activations: activations.clone(),
-            blob_store,
-            segments,
-            schema,
-        })
+        UnbuiltStore::create()?.build(baseline, activations)
     }
 
     fn append_live_block(
@@ -222,28 +188,7 @@ impl PostgresReaderHarness {
     /// The environment of a light-wallet query that reads this store as the
     /// reader role.
     fn query_environment(&self) -> eyre::Result<Vec<(String, String)>> {
-        let segments = self
-            .segments
-            .path()
-            .to_str()
-            .ok_or_else(|| eyre!("the segment directory path is not UTF-8"))?;
-        let read_url = self.schema.reader_database_url()?;
-        Ok([
-            (
-                "ZINDER_NETWORK__NAME",
-                encode_zinder_native_chain_name(self.activations.network()),
-            ),
-            ("ZINDER_DEPLOYMENT__PROFILE", "light-wallet"),
-            ("ZINDER_STORAGE__ENGINE", "postgres"),
-            ("ZINDER_STORAGE__POSTGRES__READ_URL", &read_url),
-            ("ZINDER_STORAGE__POSTGRES__SCHEMA", &self.schema.name),
-            ("ZINDER_STORAGE__POSTGRES__SSL_MODE", "disable"),
-            ("ZINDER_STORAGE__SEGMENT_STORE__BACKEND", "fs"),
-            ("ZINDER_STORAGE__SEGMENT_STORE__PATH", segments),
-        ]
-        .into_iter()
-        .map(|(key, setting)| (key.to_owned(), setting.to_owned()))
-        .collect())
+        query_environment(&self.schema, &self.segments, self.activations.network())
     }
 
     /// Admits `activations` as the store's network upgrade schedule.
@@ -255,6 +200,103 @@ impl PostgresReaderHarness {
         self.activations = activations.clone();
         Ok(())
     }
+}
+
+/// A schema and segment directory no writer has built a store in yet.
+pub(crate) struct UnbuiltStore {
+    segments: TempDir,
+    schema: TestSchema,
+}
+
+impl UnbuiltStore {
+    /// Names an empty schema and segment directory for a writer to build in.
+    pub(crate) fn create() -> eyre::Result<Self> {
+        Ok(Self {
+            segments: TempDir::new()?,
+            schema: TestSchema::create()?,
+        })
+    }
+
+    /// The environment of a light-wallet query that reads this store as the
+    /// reader role.
+    pub(crate) fn query_environment(
+        &self,
+        network: Network,
+    ) -> eyre::Result<Vec<(String, String)>> {
+        query_environment(&self.schema, &self.segments, network)
+    }
+
+    /// Builds the store `baseline` describes and publishes it.
+    pub(crate) fn build(
+        self,
+        baseline: &CanonicalBaseline<'_>,
+        activations: &NetworkUpgradeActivations,
+    ) -> eyre::Result<PostgresReaderHarness> {
+        let Self { segments, schema } = self;
+        let inputs = baseline.writer_inputs(activations)?;
+        let blob_store: Arc<dyn SegmentBlobStore> =
+            Arc::new(FsSegmentBlobStore::open(segments.path())?);
+        let config = PostgresWriterConfig::new(
+            schema.pool_config(),
+            Arc::clone(&blob_store),
+            "read-conformance",
+        );
+        let writer = block_on(async {
+            let mut builder = PostgresCanonicalBuilder::begin_construction(
+                config,
+                inputs.build_plan,
+                CURSOR_AUTH_KEY,
+            )
+            .await?;
+            builder
+                .bulk_load_blocks(inputs.blocks, inputs.subtree_roots)
+                .await?;
+            builder
+                .confirm_source_tip_checkpoint(&inputs.tip_checkpoint)
+                .await?;
+            let (writer, _) = builder
+                .finish_baseline(inputs.settled_tip, inputs.created_at, activations)
+                .await?;
+            Ok::<_, zinder_postgres::PostgresStoreError>(writer)
+        })?;
+        Ok(PostgresReaderHarness {
+            writer,
+            activations: activations.clone(),
+            blob_store,
+            segments,
+            schema,
+        })
+    }
+}
+
+/// The environment of a light-wallet query that reads `schema`, with settled
+/// segments in `segments`, as the reader role.
+fn query_environment(
+    schema: &TestSchema,
+    segments: &TempDir,
+    network: Network,
+) -> eyre::Result<Vec<(String, String)>> {
+    let segments = segments
+        .path()
+        .to_str()
+        .ok_or_else(|| eyre!("the segment directory path is not UTF-8"))?;
+    let read_url = schema.reader_database_url()?;
+    Ok([
+        (
+            "ZINDER_NETWORK__NAME",
+            encode_zinder_native_chain_name(network),
+        ),
+        ("ZINDER_DEPLOYMENT__PROFILE", "light-wallet"),
+        ("ZINDER_STORAGE__ENGINE", "postgres"),
+        ("ZINDER_STORAGE__POSTGRES__READ_URL", &read_url),
+        ("ZINDER_STORAGE__POSTGRES__SCHEMA", &schema.name),
+        ("ZINDER_STORAGE__POSTGRES__SSL_MODE", "disable"),
+        ("ZINDER_STORAGE__SEGMENT_STORE__BACKEND", "fs"),
+        ("ZINDER_STORAGE__SEGMENT_STORE__PATH", segments),
+    ]
+    .into_iter()
+    .map(|(key, setting)| (key.to_owned(), setting.to_owned()))
+    .collect())
 }
 
 /// One harness's schema, dropped with it.
@@ -296,15 +338,17 @@ impl TestSchema {
     }
 
     /// The URL of a reader that holds only `USAGE` on the schema and
-    /// `SELECT` on the tables it has now.
+    /// `SELECT` on its tables, including those the writer creates later.
     fn reader_database_url(&self) -> eyre::Result<String> {
         let role = self.reader_role();
         block_on(self.execute_batch(&format!(
             "DO $$ BEGIN CREATE ROLE {role}; \
              EXCEPTION WHEN duplicate_object THEN NULL; END $$; \
              GRANT {role} TO CURRENT_USER; \
+             CREATE SCHEMA IF NOT EXISTS {schema}; \
              GRANT USAGE ON SCHEMA {schema} TO {role}; \
-             GRANT SELECT ON ALL TABLES IN SCHEMA {schema} TO {role};",
+             GRANT SELECT ON ALL TABLES IN SCHEMA {schema} TO {role}; \
+             ALTER DEFAULT PRIVILEGES IN SCHEMA {schema} GRANT SELECT ON TABLES TO {role};",
             schema = self.name,
         )))?;
         let separator = if self.database_url.contains('?') {

@@ -16,6 +16,7 @@ use zinder_core::{ChainEpoch, Network};
 use zinder_postgres::{
     PostgresCanonicalReader as PgCanonicalReader, PostgresCanonicalSnapshot, PostgresMempoolReader,
     PostgresReaderConfig, PostgresStoreError, PostgresWriterFenceStatus, PostgresWriterUpgradePark,
+    probe_ready_store,
 };
 use zinder_runtime::{
     ReadinessCause, ReadinessInput, ReadinessState, ResolvedPostgresPoolSettings,
@@ -85,8 +86,10 @@ pub fn postgres_reader_config(
 
 /// Opens the first admitted snapshot of the store `reader_config` names.
 ///
-/// While the writer has not finished constructing the store, the role
-/// reports syncing storage and the open is retried.
+/// Until the writer has created the store's tables and finished
+/// constructing it, the role reports syncing storage and the open is
+/// retried. A store built for another network or schema version is refused
+/// at once.
 ///
 /// # Errors
 ///
@@ -97,22 +100,23 @@ pub async fn open_postgres_canonical(
 ) -> Result<OpenedPostgresCanonical, PostgresStoreError> {
     let mut first_wait = true;
     loop {
-        match PgCanonicalReader::open(reader_config.clone()).await {
-            Ok(opened) => return Ok(opened),
-            Err(PostgresStoreError::StoreNotReady { schema }) => {
-                if first_wait {
-                    tracing::info!(
-                        target: "zinder::postgres_canonical",
-                        %schema,
-                        "waiting for PostgreSQL canonical construction to become ready"
-                    );
-                    first_wait = false;
-                }
-                publish_storage(readiness, ReadinessState::syncing(None, None, None));
-                tokio::time::sleep(OPEN_RETRY_INTERVAL).await;
+        if probe_ready_store(&reader_config.pool, reader_config.expected_network).await? {
+            match PgCanonicalReader::open(reader_config.clone()).await {
+                Ok(opened) => return Ok(opened),
+                Err(PostgresStoreError::StoreNotReady { .. }) => {}
+                Err(error) => return Err(error),
             }
-            Err(error) => return Err(error),
         }
+        if first_wait {
+            tracing::info!(
+                target: "zinder::postgres_canonical",
+                schema = %reader_config.pool.schema_name,
+                "waiting for PostgreSQL canonical construction to become ready"
+            );
+            first_wait = false;
+        }
+        publish_storage(readiness, ReadinessState::syncing(None, None, None));
+        tokio::time::sleep(OPEN_RETRY_INTERVAL).await;
     }
 }
 

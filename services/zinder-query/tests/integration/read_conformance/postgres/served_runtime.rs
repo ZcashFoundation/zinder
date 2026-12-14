@@ -1,17 +1,26 @@
 //! The `PostgreSQL` query, started through its runtime, serves what the
 //! writer commits.
 
-use std::{future::Future, time::Duration};
+use std::{future::Future, net::SocketAddr, sync::Arc, time::Duration};
 
 use eyre::{ensure, eyre};
-use tokio::net::TcpListener;
+use tokio::{
+    io::{AsyncReadExt as _, AsyncWriteExt as _},
+    net::{TcpListener, TcpStream},
+};
 use tokio_util::sync::CancellationToken;
 use tonic::transport::Channel;
 use zinder_core::{
-    BlockHeight, BlockId, NetworkUpgradeActivations, wire::decode_rpc_block_hash_hex,
+    BlockHeight, BlockId, Network, NetworkUpgradeActivations, wire::decode_rpc_block_hash_hex,
 };
+use zinder_postgres::{PostgresReaderConfig, PostgresStoreError};
 use zinder_proto::v1::chain::{self, chain_index_client::ChainIndexClient};
-use zinder_query::runtime::{QueryConfigOverrides, load_query_config_with_env, serve_supervised};
+use zinder_query::{
+    WalletServingReadiness, open_postgres_canonical,
+    runtime::{
+        QueryConfigOverrides, load_query_config_with_env, run_process_from_args, serve_supervised,
+    },
+};
 use zinder_runtime::{Readiness, ReadinessCause};
 use zinder_store::{CanonicalReorgPolicy, RawBlobRetention};
 use zinder_testkit::{CanonicalBaseline, sample_regtest_upgrade_activations};
@@ -20,7 +29,7 @@ use super::super::{
     ReaderHarness,
     canonical::{TIP, block_id, chain, with_coinbases},
 };
-use super::PostgresReaderHarness;
+use super::{PostgresReaderHarness, UnbuiltStore};
 
 const WAIT: Duration = Duration::from_secs(10);
 const SETTLED: u32 = 2;
@@ -177,6 +186,193 @@ async fn a_read_that_finds_a_reorg_is_answered_before_the_next_refresh() -> eyre
     cancel.cancel();
     tokio::time::timeout(WAIT, serving).await???;
     Ok(())
+}
+
+/// A standalone query started before the writer creates the store's tables
+/// answers `/healthz` and reports that it waits for the store, then serves
+/// the store once it is built.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn a_standalone_postgres_query_waits_for_the_writer_to_create_the_store() -> eyre::Result<()>
+{
+    let activations = sample_regtest_upgrade_activations();
+    let store = UnbuiltStore::create()?;
+    let address = unused_local_address().await?;
+    let ops_address = unused_local_address().await?;
+    let mut config = config_file_settings(&store.query_environment(activations.network())?)?;
+    let query = settings_table(&mut config, "query")?;
+    query.insert("listen_addr".to_owned(), address.to_string().into());
+    query.insert(
+        "reorg_window_blocks".to_owned(),
+        i64::from(REORG_WINDOW).into(),
+    );
+    settings_table(&mut config, "ops")?
+        .insert("listen_addr".to_owned(), ops_address.to_string().into());
+    let config_dir = tempfile::TempDir::new()?;
+    let config_path = config_dir.path().join("query.toml");
+    std::fs::write(&config_path, toml::to_string(&config)?)?;
+    let config_path = config_path
+        .to_str()
+        .ok_or_else(|| eyre!("the configuration path is not UTF-8"))?
+        .to_owned();
+    let process = tokio::spawn(run_process_from_args(
+        "zinder-query",
+        [
+            "zinder-query".to_owned(),
+            "--config".to_owned(),
+            config_path,
+        ],
+    ));
+
+    let waited = eventually(
+        "the query to report that it waits for the store",
+        || async {
+            let readyz = http_get(ops_address, "/readyz").await.ok();
+            let healthz = http_get(ops_address, "/healthz").await.ok();
+            let syncing = readyz.is_some_and(|(status, body)| {
+                status == 503
+                    && serde_json::from_str::<serde_json::Value>(&body)
+                        .is_ok_and(|readiness| readiness["cause"]["syncing"].is_object())
+            });
+            Ok(syncing && healthz.is_some_and(|(status, _)| status == 200))
+        },
+    )
+    .await;
+    if process.is_finished() {
+        return Err(eyre!(
+            "the query stopped before the writer created the store: {:?}",
+            process.await?
+        ));
+    }
+    if let Err(error) = waited {
+        return Err(eyre!(
+            "{error}: /readyz {:?}, /healthz {:?}",
+            http_get(ops_address, "/readyz").await,
+            http_get(ops_address, "/healthz").await
+        ));
+    }
+
+    let chain = chain(RawBlobRetention::None);
+    let _harness = store.build(
+        &CanonicalBaseline::new(&chain)
+            .with_settled_tip(BlockHeight::new(SETTLED))
+            .with_reorg_policy(CanonicalReorgPolicy::new(REORG_WINDOW)?),
+        &activations,
+    )?;
+    eventually("the query to admit traffic", || async {
+        Ok(http_get(ops_address, "/readyz")
+            .await
+            .ok()
+            .map(|(status, _)| status)
+            == Some(200))
+    })
+    .await?;
+    // The standalone listener binds after the store opens.
+    eventually("the query to serve the built store", || async {
+        let Ok(mut client) = ChainIndexClient::connect(format!("http://{address}")).await else {
+            return Ok(false);
+        };
+        Ok(visible_tip_height(&mut client).await? == TIP)
+    })
+    .await?;
+    process.abort();
+    Ok(())
+}
+
+/// A query refuses a store built for another network or schema version at
+/// once, rather than waiting for it as it waits for an unbuilt store.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn a_postgres_query_refuses_a_store_it_cannot_serve() -> eyre::Result<()> {
+    let chain = chain(RawBlobRetention::None);
+    let harness = PostgresReaderHarness::publish(
+        &CanonicalBaseline::new(&chain).with_settled_tip(BlockHeight::new(SETTLED)),
+        &sample_regtest_upgrade_activations(),
+    )?;
+    ensure!(
+        refuses(&harness, Network::ZcashTestnet).await?,
+        "a query for another network must be refused"
+    );
+    harness.execute("UPDATE {schema}.store_metadata SET schema_version = schema_version + 1")?;
+    ensure!(
+        refuses(&harness, Network::ZcashRegtest).await?,
+        "a query for another schema version must be refused"
+    );
+    Ok(())
+}
+
+/// Whether a query for `network` is refused admission to the store.
+async fn refuses(harness: &PostgresReaderHarness, network: Network) -> eyre::Result<bool> {
+    let config = PostgresReaderConfig::new(
+        harness.schema.reader_pool_config()?,
+        Arc::clone(&harness.blob_store),
+        network,
+    );
+    let readiness = WalletServingReadiness::new(Readiness::default());
+    let opened = tokio::time::timeout(WAIT, open_postgres_canonical(&config, &readiness)).await?;
+    Ok(matches!(
+        opened,
+        Err(PostgresStoreError::AdmissionRefused { .. })
+    ))
+}
+
+/// The settings of a configuration file that sets what `environment` does.
+fn config_file_settings(environment: &[(String, String)]) -> eyre::Result<toml::Table> {
+    let mut config = toml::Table::new();
+    for (variable, setting) in environment {
+        let path = variable
+            .strip_prefix("ZINDER_")
+            .ok_or_else(|| eyre!("{variable} is not a Zinder setting"))?
+            .to_lowercase();
+        let (tables, key) = path
+            .rsplit_once("__")
+            .ok_or_else(|| eyre!("{variable} names no section"))?;
+        let mut table = &mut config;
+        for name in tables.split("__") {
+            table = settings_table(table, name)?;
+        }
+        table.insert(key.to_owned(), setting.clone().into());
+    }
+    Ok(config)
+}
+
+/// The `name` table of `table`, inserted empty when absent.
+fn settings_table<'table>(
+    table: &'table mut toml::Table,
+    name: &str,
+) -> eyre::Result<&'table mut toml::Table> {
+    table
+        .entry(name)
+        .or_insert_with(|| toml::Table::new().into())
+        .as_table_mut()
+        .ok_or_else(|| eyre!("{name} is not a table"))
+}
+
+/// A loopback address no listener holds.
+async fn unused_local_address() -> eyre::Result<SocketAddr> {
+    Ok(TcpListener::bind("127.0.0.1:0").await?.local_addr()?)
+}
+
+/// The HTTP status and body `path` answers at `address`.
+async fn http_get(address: SocketAddr, path: &str) -> eyre::Result<(u16, String)> {
+    let mut stream = TcpStream::connect(address).await?;
+    stream
+        .write_all(
+            format!("GET {path} HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\n\r\n")
+                .as_bytes(),
+        )
+        .await?;
+    let mut response = String::new();
+    stream.read_to_string(&mut response).await?;
+    let (head, body) = response
+        .split_once("\r\n\r\n")
+        .ok_or_else(|| eyre!("{path} answered no body delimiter"))?;
+    let status = head
+        .split_whitespace()
+        .nth(1)
+        .ok_or_else(|| eyre!("{path} answered no status"))?
+        .parse()?;
+    Ok((status, body.to_owned()))
 }
 
 /// The sample schedule with its next upgrade, which activates above the
