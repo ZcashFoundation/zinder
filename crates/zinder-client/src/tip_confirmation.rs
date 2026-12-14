@@ -64,10 +64,11 @@ impl CurrentTip {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum WithholdReason {
-    /// A reorg displaced the candidate: the chain holds `replacement` at the
-    /// candidate's height.
+    /// A reorg displaced the candidate: the chain the writer confirmed holds
+    /// `replacement` at the candidate's height.
     Displaced {
-        /// The block the chain holds at the candidate's height.
+        /// The block the writer's confirmed chain holds at the candidate's
+        /// height.
         replacement: BlockId,
     },
     /// The server's chain ends below the candidate, as on a replica that has
@@ -83,9 +84,10 @@ pub enum WithholdReason {
         /// The attestation the server relayed.
         freshness: ChainFreshness,
     },
-    /// The block the writer last confirmed does not yet show that the
-    /// candidate is on its chain: it is below the candidate, or above what
-    /// this server serves. Ask again shortly.
+    /// The writer has not yet confirmed the chain this server serves through
+    /// the candidate's height: the block it last confirmed is below the
+    /// candidate, or not on this server's chain, as on a replica that lags
+    /// its writer. Ask again shortly.
     Unconfirmed {
         /// The block the writer last confirmed against its node.
         confirmed: BlockId,

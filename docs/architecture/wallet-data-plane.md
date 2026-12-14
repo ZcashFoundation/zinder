@@ -296,13 +296,13 @@ A plugin publishes output built through a tip only after `zinder-client`'s `Remo
 
 | Result | Condition |
 | --- | --- |
-| `Withheld(Displaced)` | The served chain, or the writer's confirmed block, has another block at the candidate's height. The reason names that block. |
+| `Withheld(Displaced)` | The chain the writer confirmed has another block at the candidate's height: the confirmed block itself, or the served block there when the writer confirmed a block above it on the served chain. The reason names that block. |
 | `Withheld(AboveServedTip)` | The served chain ends below the candidate, as on a replica that has not caught up. |
 | `Withheld(StaleWriter)` | The attestation confirms no block: its state is neither `CURRENT` nor `CATCHING_UP`, or it is at least 20 seconds old. A server that relays no attestation always lands here. |
-| `Withheld(Unconfirmed)` | The writer's confirmed block is below the candidate, or above it but not on the chain this reader serves. Ask again shortly. |
+| `Withheld(Unconfirmed)` | The writer has not confirmed the served chain through the candidate's height: its confirmed block is below the candidate, or not on the chain this reader serves, as on a replica that lags its writer. Ask again shortly. |
 | `Current` | The served chain holds the candidate, and the writer confirmed the candidate or a block above it on the same chain. |
 
-When the confirmed block is above the candidate and below the served tip, the client reads the confirmed block's height a second time, pinned to the first read's epoch, so both reads see one chain. A reader that no longer retains that epoch leaves the candidate `Unconfirmed`. When the first read finds no block at the candidate's height but the visible tip has reached it, the client reads once more. A `Current` confirmation expires when the attestation turns 20 seconds old, the age at which a reader stops vouching for it, counted from when the first read was sent. A check whose second read ends after that returns `StaleWriter`. Publish before its `valid_until`, or confirm again.
+When the confirmed block is above the candidate and below the served tip, the client reads the confirmed block's height a second time, pinned to the first read's epoch, so both reads see one chain. A reader that no longer retains that epoch leaves the candidate `Unconfirmed`. When the first read finds no block at the candidate's height but the visible tip has reached it, the client reads once more. A `Current` confirmation expires when the attestation turns 20 seconds old, the age at which a reader stops vouching for it, counted from when the first read was sent. A check whose first or second read ends after that returns `StaleWriter`. The client checks the attestation before the served block, so a lagging replica never reports a block its writer abandoned as the replacement. Publish before its `valid_until`, or confirm again.
 
 ## Tree states and subtree roots
 

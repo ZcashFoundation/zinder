@@ -38,9 +38,10 @@ impl RemoteChainIndex {
     /// confirmation lasts until the writer's attestation is 20 seconds old,
     /// the age at which a server stops vouching for it. Publish before
     /// [`CurrentTip::valid_until`], or ask again. Otherwise it returns
-    /// [`TipConfirmation::Withheld`] with the reason: a reorg displaced the
-    /// candidate, the server has not reached it, the writer is stale, or the
-    /// writer's last confirmation does not cover it yet.
+    /// [`TipConfirmation::Withheld`] with the reason: a reorg the writer
+    /// confirmed displaced the candidate, the server has not reached it, the
+    /// writer is stale, or the writer has not yet confirmed the chain this
+    /// server serves through it.
     ///
     /// The endpoint must advertise `chain.read.block_id_by_selector_v1` and
     /// `chain.read.visible_tip_pin_v1`. A server that relays no writer
@@ -83,11 +84,6 @@ impl RemoteChainIndex {
         served: ServedBlock,
     ) -> Result<TipConfirmation, IndexerError> {
         let withheld = |reason| Ok(TipConfirmation::Withheld(reason));
-        if served.block != candidate_tip {
-            return withheld(WithholdReason::Displaced {
-                replacement: served.block,
-            });
-        }
         let freshness = served.freshness;
         let (Some(confirmed), Some(age)) = (freshness.confirmed_block, freshness.age) else {
             return withheld(WithholdReason::StaleWriter { freshness });
@@ -98,23 +94,33 @@ impl RemoteChainIndex {
         else {
             return withheld(WithholdReason::StaleWriter { freshness });
         };
-        let covers_candidate = match confirmed.height.cmp(&candidate_tip.height) {
+        let valid_until = served.sent_at + remaining;
+        if Instant::now() >= valid_until {
+            return withheld(WithholdReason::StaleWriter { freshness });
+        }
+        // A replica can lag its writer, so the served block at the
+        // candidate's height counts only once the writer confirmed it.
+        let confirms_served = match confirmed.height.cmp(&candidate_tip.height) {
             Ordering::Less => false,
             Ordering::Equal if confirmed != candidate_tip => {
                 return withheld(WithholdReason::Displaced {
                     replacement: confirmed,
                 });
             }
-            Ordering::Equal => true,
+            Ordering::Equal => confirmed == served.block,
             Ordering::Greater => self.serves_on_epoch(confirmed, served.chain_epoch).await?,
         };
-        if !covers_candidate {
-            return withheld(WithholdReason::Unconfirmed { confirmed });
-        }
         // A slow second read can outlast the attestation.
-        let valid_until = served.sent_at + remaining;
         if Instant::now() >= valid_until {
             return withheld(WithholdReason::StaleWriter { freshness });
+        }
+        if !confirms_served {
+            return withheld(WithholdReason::Unconfirmed { confirmed });
+        }
+        if served.block != candidate_tip {
+            return withheld(WithholdReason::Displaced {
+                replacement: served.block,
+            });
         }
         Ok(TipConfirmation::Current(CurrentTip::new(
             candidate_tip,

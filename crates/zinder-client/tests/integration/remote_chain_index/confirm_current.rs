@@ -56,6 +56,8 @@ struct AttestedReader {
     unpinned_misses: Arc<AtomicU64>,
     /// How long a pinned read takes to answer.
     pinned_delay: Duration,
+    /// How long an unpinned read takes to answer.
+    unpinned_delay: Duration,
 }
 
 impl AttestedReader {
@@ -80,6 +82,7 @@ impl AttestedReader {
             pinned_reads: Arc::new(AtomicU64::new(0)),
             unpinned_misses: Arc::new(AtomicU64::new(0)),
             pinned_delay: Duration::ZERO,
+            unpinned_delay: Duration::ZERO,
         })
     }
 
@@ -132,14 +135,17 @@ impl AttestedReader {
                     "the pinned epoch is no longer retained",
                 ));
             }
-        } else if self
-            .unpinned_misses
-            .try_update(Ordering::SeqCst, Ordering::SeqCst, |misses| {
-                misses.checked_sub(1)
-            })
-            .is_ok()
-        {
-            return Err(above_visible_tip());
+        } else {
+            tokio::time::sleep(self.unpinned_delay).await;
+            if self
+                .unpinned_misses
+                .try_update(Ordering::SeqCst, Ordering::SeqCst, |misses| {
+                    misses.checked_sub(1)
+                })
+                .is_ok()
+            {
+                return Err(above_visible_tip());
+            }
         }
         let height = match request.selector.and_then(|selector| selector.selector) {
             Some(chain::block_selector::Selector::Height(height)) => height,
@@ -419,6 +425,78 @@ async fn a_reorg_withholds_the_displaced_candidate_and_names_its_replacement() -
 }
 
 #[tokio::test]
+async fn a_reorg_the_writer_confirmed_above_the_candidate_names_the_served_replacement()
+-> Result<()> {
+    let chain = main_chain();
+    let candidate = block_of(&chain, TIP - 2)?;
+    let winner = chain.fork_at(BlockHeight::new(TIP - 2))?.extend_blocks(3);
+    let replacement = block_of(&winner, TIP - 2)?;
+    // At the served tip the first read shows the confirmation; below it, a
+    // second read at the first read's epoch does.
+    for (confirmed, second_reads) in [
+        (block_of(&winner, TIP)?, 0),
+        (block_of(&winner, TIP - 1)?, 1),
+    ] {
+        let freshness = attested(
+            ChainFreshnessState::Current,
+            Duration::from_secs(1),
+            Some(confirmed),
+        );
+        let (index, pinned_reads) =
+            AttestedReader::spawn_scripted(&winner, Some(freshness), true).await?;
+        assert_eq!(
+            index.confirm_current(candidate).await?,
+            TipConfirmation::Withheld(WithholdReason::Displaced { replacement }),
+            "confirmed {confirmed:?}"
+        );
+        assert_eq!(pinned_reads.load(Ordering::SeqCst), second_reads);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_replica_behind_its_writer_leaves_the_writers_candidate_unconfirmed() -> Result<()> {
+    // A reorg replaced this reader's tip, and its writer already confirmed the
+    // winning branch, which the reader has not reached.
+    let chain = main_chain();
+    let winner = chain.fork_at(BlockHeight::new(TIP - 1))?.extend_blocks(3);
+    let candidate = block_of(&winner, TIP)?;
+    for confirmed in [candidate, block_of(&winner, TIP + 1)?] {
+        let freshness = attested(
+            ChainFreshnessState::Current,
+            Duration::from_secs(1),
+            Some(confirmed),
+        );
+        let index = AttestedReader::spawn(&chain, freshness).await?;
+        assert_eq!(
+            index.confirm_current(candidate).await?,
+            TipConfirmation::Withheld(WithholdReason::Unconfirmed { confirmed }),
+            "confirmed {confirmed:?}"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_writer_that_confirms_nothing_names_no_replacement() -> Result<()> {
+    let chain = main_chain();
+    let candidate = block_of(&chain, TIP)?;
+    let winner = chain.fork_at(BlockHeight::new(TIP - 1))?.extend_blocks(2);
+    let freshness = attested(
+        ChainFreshnessState::Disconnected,
+        Duration::from_secs(1),
+        None,
+    );
+    let index = AttestedReader::spawn(&winner, freshness).await?;
+
+    assert_eq!(
+        index.confirm_current(candidate).await?,
+        TipConfirmation::Withheld(WithholdReason::StaleWriter { freshness })
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_stale_writer_withholds_the_candidate() -> Result<()> {
     let chain = main_chain();
     let tip = block_of(&chain, TIP)?;
@@ -545,6 +623,56 @@ async fn a_second_read_that_outlasts_the_attestation_withholds_the_candidate() -
         Some(block_of(&chain, TIP - 2)?),
     );
     let mut reader = AttestedReader::new(&chain, Some(freshness), true)?;
+    reader.pinned_delay = Duration::from_millis(600);
+    let pinned_reads = Arc::clone(&reader.pinned_reads);
+    let index = reader.serve().await?;
+
+    assert_eq!(
+        index.confirm_current(candidate).await?,
+        TipConfirmation::Withheld(WithholdReason::StaleWriter { freshness })
+    );
+    assert_eq!(pinned_reads.load(Ordering::SeqCst), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_first_read_that_outlasts_the_attestation_withholds_the_candidate_at_once() -> Result<()>
+{
+    let chain = main_chain();
+    let candidate = block_of(&chain, TIP - 4)?;
+    // The confirmation would need a second read, but the attestation expires
+    // during the first.
+    let freshness = attested(
+        ChainFreshnessState::CatchingUp,
+        Duration::from_millis(19_800),
+        Some(block_of(&chain, TIP - 2)?),
+    );
+    let mut reader = AttestedReader::new(&chain, Some(freshness), true)?;
+    reader.unpinned_delay = Duration::from_millis(600);
+    let pinned_reads = Arc::clone(&reader.pinned_reads);
+    let index = reader.serve().await?;
+
+    assert_eq!(
+        index.confirm_current(candidate).await?,
+        TipConfirmation::Withheld(WithholdReason::StaleWriter { freshness })
+    );
+    assert_eq!(pinned_reads.load(Ordering::SeqCst), 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_second_read_that_outlasts_the_attestation_names_no_replacement() -> Result<()> {
+    let chain = main_chain();
+    let candidate = block_of(&chain, TIP - 2)?;
+    let winner = chain.fork_at(BlockHeight::new(TIP - 2))?.extend_blocks(3);
+    // The second read would show the writer confirmed the winning branch,
+    // but the attestation expires before it answers.
+    let freshness = attested(
+        ChainFreshnessState::Current,
+        Duration::from_millis(19_800),
+        Some(block_of(&winner, TIP - 1)?),
+    );
+    let mut reader = AttestedReader::new(&winner, Some(freshness), true)?;
     reader.pinned_delay = Duration::from_millis(600);
     let pinned_reads = Arc::clone(&reader.pinned_reads);
     let index = reader.serve().await?;
