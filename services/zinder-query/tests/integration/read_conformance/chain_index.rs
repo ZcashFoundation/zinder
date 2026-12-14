@@ -312,7 +312,23 @@ async fn pin_on_a_replaced_epoch<H: ReaderHarness>(first_tip: TipRead) -> eyre::
         tip_refused == refused,
         "a first {first_tip:?} read refused the pin: {tip_refused}, a block read: {refused}"
     );
+    // Once a read has found the pinned chain replaced, an unpinned tip read
+    // waits for the replacement rather than name the replaced epoch.
+    let mut unpinned_client = endpoint.clients.chain.clone();
+    let unpinned = tokio::spawn(async move {
+        unpinned_client
+            .visible_tip_block(chain::VisibleTipBlockRequest::default())
+            .await
+            .map(|response| response.into_inner().chain_view)
+    });
+    tokio::time::sleep(Duration::from_millis(300)).await;
     endpoint.publish(&mut harness)?;
+    let unpinned = chain_epoch_of(unpinned.await??)?;
+    ensure!(
+        !refused || unpinned.chain_epoch_id > pinned.chain_epoch_id,
+        "an unpinned tip read named the replaced epoch {}",
+        unpinned.chain_epoch_id
+    );
 
     let replacement = block_id(&replacement_chain, replaced_height.value())?;
     let current = compact_block_at(&mut endpoint.clients, replaced_height, None).await?;

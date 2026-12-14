@@ -1213,16 +1213,18 @@ impl<Broadcaster, NativeIngest> WalletServingQuery<Broadcaster, NativeIngest> {
     /// Returns the epoch a tip read answers from.
     ///
     /// The pair read and validated its epoch when it was admitted, so an
-    /// unpinned tip needs no storage read. An explicit pin is confirmed
-    /// against the pair's snapshot, because a `PostgreSQL` reorg can replace
-    /// the pinned tip before the next refresh retires the pair.
+    /// unpinned tip on a pair no read has reported needs no storage read.
+    /// Any other tip is confirmed against the pair's snapshot, because a
+    /// `PostgreSQL` reorg can replace the tip before the next refresh retires
+    /// the pair: a pinned read is then refused, and an unpinned one answers
+    /// from the replacement.
     async fn tip_epoch(
         slot: &WalletServingPairSlot,
         at_epoch_id: Option<ChainEpochId>,
     ) -> Result<ChainEpoch, QueryError> {
         let pair = slot.capture_at(at_epoch_id);
         let chain_epoch = Self::pinned(pair.chain_epoch(), at_epoch_id)?;
-        if at_epoch_id.is_none() {
+        if at_epoch_id.is_none() && !pair.has_missing_table_file() {
             return Ok(chain_epoch);
         }
         serving_read::read_pair(slot, pair, at_epoch_id, move |pair| async move {
