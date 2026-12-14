@@ -28,6 +28,7 @@ use zodl_ohttp_client::{
     OuterResponse, Request, ResponseEvent, SizeGuard, SuccessStatus, check_size,
     classify_outer_response, encapsulate_chunked_request, encode_request,
 };
+use zodl_ohttp_gateway::hpke::{N_K, N_N};
 
 const CONFIG_URL: &str = "http://relay:8081/ohttp-configs";
 const RELAY_URL: &str = "http://relay:8081/relay";
@@ -41,6 +42,8 @@ const CONFIG_TIMEOUT: Duration = Duration::from_secs(10);
 const EXCHANGE_TIMEOUT: Duration = Duration::from_secs(100);
 // The simulator and gateway must each remove the synthetic address at their own hop.
 const SYNTHETIC_CLIENT_ADDRESS: &str = "192.0.2.77";
+// The response nonce is max(Nn, Nk) bytes (RFC 9458 §4.4).
+const RESPONSE_NONCE_BYTES: usize = if N_N > N_K { N_N } else { N_K };
 const OUTER_POLICY: OuterPolicy = OuterPolicy {
     success: SuccessStatus::Exactly200,
     body_window: Some(0),
@@ -297,12 +300,12 @@ fn run(job: Job, epoch: Instant, barrier: &Barrier, summary: bool) -> bool {
     let dispatched = Instant::now();
     let index = job.index;
     let mut grpc = GrpcResponse::new(!summary);
-    let mut guard = Limits::WALLET.response_guard();
-    let outcome = exchange(job, dispatched, &mut grpc, &mut guard);
+    let mut body = SealedBody::new(&job.opener, Limits::WALLET.max_sealed_response_bytes);
+    let outcome = exchange(job, dispatched, &mut grpc, &mut body);
     let measure = Measure {
         start_ns: dispatched.duration_since(epoch).as_nanos(),
         total_ns: dispatched.elapsed().as_nanos(),
-        sealed_bytes: guard.seen(),
+        sealed_bytes: body.seen(),
         ..grpc.measure()
     };
     let printed = match &outcome {
@@ -316,13 +319,13 @@ fn exchange(
     job: Job,
     dispatched: Instant,
     grpc: &mut GrpcResponse,
-    guard: &mut SizeGuard,
+    body: &mut SealedBody,
 ) -> Result<u32, String> {
     let Job {
         index,
         sealed,
-        opener,
         client,
+        ..
     } = job;
     let mut request = client.post(RELAY_URL).timeout(EXCHANGE_TIMEOUT);
     for (name, field) in relay_post_headers() {
@@ -354,35 +357,162 @@ fn exchange(
         _ => return Err(format!("outer_{status}")),
     }
     if let Some(declared) = response.content_length() {
-        guard
-            .check_declared(declared)
-            .map_err(|_| "too_large".to_owned())?;
+        body.check_declared(declared)?;
     }
 
-    let mut decoder = ChunkedResponseDecoder::from_opener(&opener);
     let mut buffer = vec![0; READ_BUFFER_BYTES];
     let mut print_message = |elapsed: u128, payload: &[u8]| {
         emit(|out| write_message_line(out, index, elapsed, payload))
     };
     loop {
         let read = match response.read(&mut buffer) {
-            Ok(0) => break,
             Ok(read) => read,
             Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
             Err(error) => return Err(read_category(&error).to_owned()),
         };
-        // The guard counts the bytes before it refuses them, so `seen` stays the true total.
-        guard.push(read).map_err(|_| "too_large".to_owned())?;
-        let events = decoder
-            .push(&buffer[..read])
-            .map_err(|error| decode_category(&error).to_owned())?;
-        grpc.apply(events, dispatched.elapsed().as_nanos(), &mut print_message)?;
+        // One timestamp per read, so the times do not depend on where chunks end inside it.
+        let now = dispatched.elapsed().as_nanos();
+        let mut apply = |events| grpc.apply(events, now, &mut print_message);
+        if read == 0 {
+            body.finish(&mut apply)?;
+            break;
+        }
+        body.read(&buffer[..read], &mut apply)?;
     }
-    let events = decoder
-        .finish()
-        .map_err(|error| decode_category(&error).to_owned())?;
-    grpc.apply(events, dispatched.elapsed().as_nanos(), &mut print_message)?;
     grpc.finish().map_err(str::to_owned)
+}
+
+/// The pinned decoder discards every event from a failed push. Split reads at chunk
+/// boundaries so a later error cannot erase a complete authenticated message.
+struct SealedBody {
+    decoder: ChunkedResponseDecoder,
+    cursor: ChunkCursor,
+    guard: SizeGuard,
+    limit: Option<usize>,
+}
+
+impl SealedBody {
+    fn new(opener: &ChunkedResponseOpener, limit: Option<usize>) -> Self {
+        Self {
+            decoder: ChunkedResponseDecoder::from_opener(opener),
+            cursor: ChunkCursor::Nonce(RESPONSE_NONCE_BYTES),
+            guard: SizeGuard::new(limit),
+            limit,
+        }
+    }
+
+    fn check_declared(&self, declared: u64) -> Result<(), String> {
+        self.guard
+            .check_declared(declared)
+            .map_err(|_| "too_large".to_owned())
+    }
+
+    /// Count the full read, including any bytes beyond the limit. Only decode the allowed prefix.
+    fn read(
+        &mut self,
+        bytes: &[u8],
+        apply: &mut impl FnMut(Vec<ResponseEvent>) -> Result<(), String>,
+    ) -> Result<(), String> {
+        let allowed = self
+            .limit
+            .map_or(bytes.len(), |limit| limit.saturating_sub(self.guard.seen()))
+            .min(bytes.len());
+        let counted = self.guard.push(bytes.len());
+        let mut rest = &bytes[..allowed];
+        while !rest.is_empty() {
+            let (head, tail) = rest.split_at(self.cursor.advance(rest));
+            apply(
+                self.decoder
+                    .push(head)
+                    .map_err(|error| decode_category(&error).to_owned())?,
+            )?;
+            rest = tail;
+        }
+        counted.map_err(|_| "too_large".to_owned())
+    }
+
+    fn finish(
+        &mut self,
+        apply: &mut impl FnMut(Vec<ResponseEvent>) -> Result<(), String>,
+    ) -> Result<(), String> {
+        apply(
+            self.decoder
+                .finish()
+                .map_err(|error| decode_category(&error).to_owned())?,
+        )
+    }
+
+    fn seen(&self) -> usize {
+        self.guard.seen()
+    }
+}
+
+/// Track framing across reads per draft-ietf-ohai-chunked-ohttp-08 §5 and RFC 9000 §16.
+/// A zero length starts the final chunk, which extends to EOF. The decoder enforces limits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ChunkCursor {
+    /// Nonce bytes still to come.
+    Nonce(usize),
+    /// Before a length prefix.
+    Prefix,
+    /// Inside a length prefix: the length so far and the prefix bytes still to come.
+    Length {
+        so_far: u64,
+        missing: usize,
+    },
+    /// Sealed bytes of a non-final chunk still to come.
+    Sealed(u64),
+    Final,
+}
+
+impl ChunkCursor {
+    /// How many leading bytes of `bytes` reach the end of the next non-final chunk, or all of
+    /// them when no chunk ends inside. At least one for non-empty `bytes`.
+    fn advance(&mut self, bytes: &[u8]) -> usize {
+        let mut at = 0;
+        while let Some(&byte) = bytes.get(at) {
+            let available = bytes.len() - at;
+            match *self {
+                Self::Nonce(missing) if missing <= available => {
+                    at += missing;
+                    *self = Self::Prefix;
+                }
+                Self::Nonce(missing) => {
+                    *self = Self::Nonce(missing - available);
+                    return bytes.len();
+                }
+                Self::Prefix => {
+                    at += 1;
+                    let width = 1_usize << (byte >> 6);
+                    *self = Self::length(u64::from(byte & 0x3f), width - 1);
+                }
+                Self::Length { so_far, missing } => {
+                    at += 1;
+                    *self = Self::length((so_far << 8) | u64::from(byte), missing - 1);
+                }
+                Self::Sealed(missing) => match usize::try_from(missing) {
+                    Ok(missing) if missing <= available => {
+                        *self = Self::Prefix;
+                        return at + missing;
+                    }
+                    _ => {
+                        *self = Self::Sealed(missing - available as u64);
+                        return bytes.len();
+                    }
+                },
+                Self::Final => return bytes.len(),
+            }
+        }
+        at
+    }
+
+    fn length(so_far: u64, missing: usize) -> Self {
+        match (missing, so_far) {
+            (0, 0) => Self::Final,
+            (0, _) => Self::Sealed(so_far),
+            _ => Self::Length { so_far, missing },
+        }
+    }
 }
 
 fn read_category(error: &io::Error) -> &'static str {
@@ -873,10 +1003,10 @@ mod tests {
     #[test]
     fn wallet_rejects_an_oversized_chunk_before_reading_its_payload() -> Result<(), String> {
         let (_, opener) = sample_request()?;
-        // The 16-byte nonce precedes a four-byte QUIC variable-length integer.
+        // The nonce precedes a four-byte QUIC variable-length integer.
         let prefix = |length: u32| {
             [
-                [0; 16].as_slice(),
+                [0; RESPONSE_NONCE_BYTES].as_slice(),
                 &(0x8000_0000_u32 | length).to_be_bytes(),
             ]
             .concat()
@@ -892,6 +1022,161 @@ mod tests {
             over_limit.push(&prefix(65_553)),
             Err(OhttpError::BhttpFormat(_))
         ));
+        Ok(())
+    }
+
+    /// Bytes the gateway seals for a real request: the nonce, a non-final chunk per part with
+    /// its length prefix rewritten to the given width, then the final chunk, whose zero length
+    /// takes eight bytes.
+    fn gateway_response(
+        parts: &[(&[u8], usize)],
+    ) -> Result<(ChunkedResponseOpener, Vec<Vec<u8>>), String> {
+        use zodl_ohttp_gateway::chunked_stream::ChunkSealer;
+        use zodl_ohttp_gateway::hpke::KeyState;
+        use zodl_ohttp_gateway::ohttp_chunked::decapsulate_chunked_request;
+
+        let text = |error: anyhow::Error| error.to_string();
+        let keys = KeyState::from_keys(&[(1, "15".repeat(32))], &[]).map_err(text)?;
+        let key = KeyConfig::select(&keys.public_config()).map_err(|error| error.to_string())?;
+        let (sealed, opener) =
+            encapsulate_chunked_request(&key, b"request").map_err(|error| error.to_string())?;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .map_err(|error| error.to_string())?;
+        let (_, context) = runtime
+            .block_on(decapsulate_chunked_request(&sealed[..], &keys))
+            .map_err(text)?;
+        let nonce = vec![13; RESPONSE_NONCE_BYTES];
+        let mut sealer = ChunkSealer::new(&context, &nonce).map_err(text)?;
+        let mut pieces = vec![nonce];
+        let mut chunk = |plaintext: &[u8], last: bool, width: usize| -> Result<Vec<u8>, String> {
+            let sealed = sealer.seal(plaintext, last).map_err(text)?;
+            let skip = 1 << (sealed[0] >> 6);
+            let length = if last { 0 } else { sealed.len() - skip };
+            Ok([&varint(length, width)[..], &sealed[skip..]].concat())
+        };
+        for &(plaintext, width) in parts {
+            pieces.push(chunk(plaintext, false, width)?);
+        }
+        pieces.push(chunk(b"\0\x0bgrpc-status\x010\0", true, 8)?);
+        Ok((opener, pieces))
+    }
+
+    /// `number` as a QUIC variable-length integer `width` bytes long.
+    fn varint(number: usize, width: usize) -> Vec<u8> {
+        let tag = u64::from(width.trailing_zeros()) << (8 * width - 2);
+        let encoded = tag | u64::try_from(number).unwrap_or(u64::MAX);
+        encoded.to_be_bytes()[8 - width..].to_vec()
+    }
+
+    /// Feeds the reads to a sealed body, timestamped 10, 20, 30, ... ns, then ends it.
+    fn drive_sealed(
+        opener: &ChunkedResponseOpener,
+        limit: Option<usize>,
+        reads: &[&[u8]],
+    ) -> (Driven, usize) {
+        let mut body = SealedBody::new(opener, limit);
+        let mut grpc = GrpcResponse::new(true);
+        let mut messages = Vec::new();
+        let mut collect = |at: u128, payload: &[u8]| {
+            messages.push((at, payload.to_vec()));
+            Ok(())
+        };
+        let mut outcome = Ok(());
+        let ended = reads.iter().copied().map(Some).chain([None]);
+        for (step, read) in (1u128..).zip(ended) {
+            let mut apply = |events| grpc.apply(events, step * 10, &mut collect);
+            outcome = match read {
+                Some(read) => body.read(read, &mut apply),
+                None => body.finish(&mut apply),
+            };
+            if outcome.is_err() {
+                break;
+            }
+        }
+        let outcome = outcome.and_then(|()| grpc.finish().map_err(str::to_owned));
+        let driven = Driven {
+            grpc,
+            messages,
+            outcome,
+        };
+        (driven, body.seen())
+    }
+
+    fn payloads(driven: &Driven) -> Vec<&[u8]> {
+        driven
+            .messages
+            .iter()
+            .map(|(_, payload)| &payload[..])
+            .collect()
+    }
+
+    #[test]
+    fn keeps_each_authenticated_chunk_however_reads_split_it() -> Result<(), String> {
+        let (opener, pieces) = gateway_response(&[
+            (
+                b"\x03\x40\xc8\x0ccontent-type\x10application/grpc\0\x06\0\0\0\0\x01a",
+                1,
+            ),
+            (b"\x06\0\0\0\0\x01b", 2),
+            (b"\x06\0\0\0\0\x01c", 4),
+            (b"\x06\0\0\0\0\x01d", 8),
+        ])?;
+        let body = pieces.concat();
+        let all: [&[u8]; 4] = [b"a", b"b", b"c", b"d"];
+        for size in [1, 3, 7, body.len()] {
+            let reads: Vec<&[u8]> = body.chunks(size).collect();
+            let (driven, seen) = drive_sealed(&opener, None, &reads);
+            assert_eq!(driven.outcome, Ok(0), "{size}-byte reads");
+            assert_eq!(payloads(&driven), all, "{size}-byte reads");
+            assert_eq!(seen, body.len());
+        }
+        let split: Vec<&[u8]> = pieces.iter().map(Vec::as_slice).collect();
+        let (driven, _) = drive_sealed(&opener, None, &split);
+        let times: Vec<u128> = driven.messages.iter().map(|(at, _)| *at).collect();
+        assert_eq!(times, [20, 30, 40, 50]);
+
+        // A chunk that fails to open, and a length past the chunk cap, after a good chunk.
+        let mut corrupt = pieces[2].clone();
+        if let Some(last) = corrupt.last_mut() {
+            *last ^= 1;
+        }
+        let oversized = 0x8001_0011_u32.to_be_bytes().to_vec();
+        for (bad, category) in [(corrupt, "open"), (oversized, "bhttp")] {
+            let good = [&pieces[0][..], &pieces[1]].concat();
+            let joined = [&good[..], &bad].concat();
+            // The pinned decoder loses the good chunk's events when both arrive in one push.
+            assert!(
+                ChunkedResponseDecoder::from_opener(&opener)
+                    .push(&joined)
+                    .is_err()
+            );
+            let fragments: Vec<&[u8]> = joined.chunks(1).collect();
+            for reads in [vec![&joined[..]], vec![&good[..], &bad], fragments] {
+                let (driven, seen) = drive_sealed(&opener, None, &reads);
+                assert_eq!(driven.outcome, Err(category.to_owned()));
+                assert_eq!(payloads(&driven), all[..1]);
+                assert_eq!(seen, joined.len());
+            }
+        }
+
+        // A read that crosses the limit decodes only the chunks that end within it.
+        let through_b = pieces[..3].iter().map(Vec::len).sum::<usize>();
+        for (limit, kept) in [(through_b - 1, 1), (through_b, 2), (body.len(), 4)] {
+            let (driven, seen) = drive_sealed(&opener, Some(limit), &[&body[..]]);
+            assert_eq!(payloads(&driven), all[..kept], "limit {limit}");
+            assert_eq!(seen, body.len());
+            let expected = if kept == 4 {
+                Ok(0)
+            } else {
+                Err("too_large".to_owned())
+            };
+            assert_eq!(driven.outcome, expected);
+        }
+        let fragments: Vec<&[u8]> = body.chunks(1).collect();
+        let (driven, seen) = drive_sealed(&opener, Some(through_b), &fragments);
+        assert_eq!(payloads(&driven), all[..2]);
+        assert_eq!(seen, through_b + 1);
         Ok(())
     }
 

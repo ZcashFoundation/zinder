@@ -55,16 +55,17 @@ def build(scratch=SCRATCH):
             require(fixture.digest(archive) == ARCHIVE_SHA256, 'unexpected cached gateway archive')
         with tarfile.open(archive, mode='r:gz') as package:
             package.extractall(root, filter='data')
-        for component in ('gateway', 'relay-simulator', 'e2e-client'):
+        for component in ('gateway', 'relay-simulator', 'client'):
             project = Path(root) / f'zodl-ohttp-{REVISION}' / component
             manifest = project / 'Cargo.toml'
             with manifest.open('a') as out:
                 out.write('\n[workspace]\n')
             args = ['--release', '--locked', '--manifest-path', manifest, '--target-dir', target]
-            if component == 'e2e-client':
+            if component == 'client':
+                # The client's lockfile includes the gateway encoder used by the chunk tests.
                 (project / 'examples').mkdir(exist_ok=True)
                 shutil.copyfile(Path(__file__).with_name('probe.rs'), project / 'examples/zinder-probe.rs')
-                args.extend(['--example', 'zinder-probe'])
+                args.extend(['--features', 'reqwest/blocking', '--example', 'zinder-probe'])
                 subprocess.run(['cargo', 'test', *args], check=True)
             subprocess.run(['cargo', 'build', *args], check=True)
     return target / 'release'

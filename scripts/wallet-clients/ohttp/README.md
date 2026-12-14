@@ -47,7 +47,11 @@ The probe runs as an example of the external
 It uses that library to seal requests, enforce the wallet byte limits, and
 authenticate response chunks. It reports each complete gRPC message as it
 arrives so the test can mine a block while a mempool stream is open.
-A partial stream keeps its byte counts and timings without a final status.
+If a later chunk fails, the report keeps the messages from earlier
+authenticated chunks, even when they arrived in the same read. It records
+the sealed bytes read and the partial timings without a final status.
+Messages completed in one read share its arrival time. The total time
+includes checking the authenticated end of the stream.
 
 Use Python 3.12 or later and the repository's Rust toolchain on Linux. The
 first build needs network access to download the pinned source archive and
