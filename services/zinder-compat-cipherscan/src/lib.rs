@@ -9338,10 +9338,10 @@ fn cipherscan_linkability_source(
             ))?;
     validate_transaction_detail_outputs(facts, detail)?;
     let Some(net_zat) =
-        cipherscan_linkability_transparent_net_zat(facts, counts, detail, shielded_net_zat)?
+        cipherscan_linkability_transparent_net_zat(counts, detail, shielded_net_zat)?
     else {
         return Ok(CipherscanLinkabilitySource::Unavailable(
-            "Version 7 deshielding flow requires resolved input values and paid fee to exclude ZIP 233 NSM removals.",
+            "A deshielding flow with transparent inputs requires their resolved values.",
         ));
     };
     if net_zat == 0 {
@@ -9367,17 +9367,18 @@ fn cipherscan_linkability_source(
     ))
 }
 
+/// Returns the signed value-pool flow the materialized flow events record.
+///
+/// A shielding flow is the value entering the shielded pools. A deshielding
+/// flow is the transaction's net transparent credit, its transparent and
+/// post-quantum output values minus its input values, which excludes the fee
+/// and any ZIP 233 NSM removal. Returns `None` when an input value is unknown.
 fn cipherscan_linkability_transparent_net_zat(
-    facts: &explorer::TransactionPublicFacts,
     counts: &explorer::TransactionComponentCounts,
     detail: &explorer::TransactionDetailResponse,
     shielded_net_zat: i64,
 ) -> Result<Option<i64>, CipherscanRestError> {
-    let is_v7 = facts
-        .version
-        .as_ref()
-        .is_some_and(|version| version.kind == explorer::TransactionVersionKind::V7 as i32);
-    if shielded_net_zat <= 0 || !is_v7 {
+    if shielded_net_zat < 0 {
         return Ok(Some(shielded_net_zat));
     }
     let expected_inputs = usize::try_from(counts.transparent_input_count).ok();
@@ -9386,25 +9387,15 @@ fn cipherscan_linkability_transparent_net_zat(
         return Ok(None);
     }
     let totals = cipherscan_transaction_detail_totals(detail, None);
-    let (Some(input_zat), Some(output_zat), Some(paid_fee_zat)) =
-        (totals.input, totals.output, detail.paid_fee_zat)
-    else {
+    let (Some(input_zat), Some(output_zat)) = (totals.input, totals.output) else {
         return Ok(None);
     };
-    let zip233_signed = i128::from(input_zat) + i128::from(shielded_net_zat)
-        - i128::from(output_zat)
-        - i128::from(paid_fee_zat);
-    if zip233_signed < 0 {
-        return Err(CipherscanRestError::InvalidUpstreamField(
-            "transaction_detail.intrinsic_value_balances",
-        ));
-    }
-    let remaining = i128::from(shielded_net_zat) - zip233_signed;
-    if remaining <= 0 {
+    let credit_zat = i128::from(output_zat) - i128::from(input_zat);
+    if credit_zat <= 0 {
         return Ok(Some(0));
     }
-    let net_zat = i64::try_from(remaining).map_err(|_| {
-        CipherscanRestError::InvalidUpstreamField("transaction_detail.intrinsic_value_balances")
+    let net_zat = i64::try_from(credit_zat).map_err(|_| {
+        CipherscanRestError::InvalidUpstreamField("transaction_detail.transparent_outputs")
     })?;
     Ok(Some(net_zat))
 }
@@ -22176,87 +22167,118 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn transaction_linkability_source_excludes_v7_zip233_nsm_from_deshield()
-    -> Result<(), CipherscanRestError> {
-        let base_detail = |ironwood_zat: i64, output_zat: u64, paid_fee_zat: Option<u64>| {
-            explorer::TransactionDetailResponse {
-                facts: Some(explorer::TransactionPublicFacts {
-                    transaction_id: SAMPLE_TRANSACTION_ID.to_owned(),
-                    version: Some(explorer::TransactionVersion {
-                        kind: explorer::TransactionVersionKind::V7 as i32,
-                        effective_version: 7,
-                        version_group_id: Some(0x8787_A320),
-                    }),
-                    counts: Some(explorer::TransactionComponentCounts {
-                        transparent_output_count: 1,
-                        ironwood_action_count: 1,
-                        ..Default::default()
-                    }),
+    fn linkability_flow_detail(
+        version: explorer::TransactionVersionKind,
+        ironwood_zat: i64,
+        input_values_zat: &[Option<u64>],
+        output_zat: u64,
+    ) -> explorer::TransactionDetailResponse {
+        explorer::TransactionDetailResponse {
+            facts: Some(explorer::TransactionPublicFacts {
+                transaction_id: SAMPLE_TRANSACTION_ID.to_owned(),
+                version: Some(explorer::TransactionVersion {
+                    kind: version as i32,
                     ..Default::default()
                 }),
-                location: Some(chain::TransactionLocation {
-                    location: Some(transaction_location::Location::Mined(
-                        chain::MinedTransaction {
-                            location: Some(chain::MinedBlockLocation {
-                                block_height: 133,
-                                ..Default::default()
-                            }),
-                            chain_context: Some(chain::MinedTransactionChainContext {
-                                block_time: 1_700_000_133,
-                                ..Default::default()
-                            }),
-                            raw_transaction_bytes: None,
-                        },
-                    )),
-                }),
-                paid_fee_zat,
-                transparent_outputs: vec![explorer::TransparentOutput {
-                    output: Some(zinder_proto::v1::chain::TransparentOutput {
-                        value_zat: output_zat,
-                        ..Default::default()
-                    }),
-                    ..Default::default()
-                }],
-                intrinsic_value_balances: Some(explorer::TransactionIntrinsicValueBalances {
-                    ironwood_zat,
+                counts: Some(explorer::TransactionComponentCounts {
+                    transparent_input_count: u32::try_from(input_values_zat.len())
+                        .unwrap_or(u32::MAX),
+                    transparent_output_count: 1,
+                    ironwood_action_count: 1,
                     ..Default::default()
                 }),
                 ..Default::default()
+            }),
+            location: Some(chain::TransactionLocation {
+                location: Some(transaction_location::Location::Mined(
+                    chain::MinedTransaction {
+                        location: Some(chain::MinedBlockLocation {
+                            block_height: 133,
+                            ..Default::default()
+                        }),
+                        chain_context: Some(chain::MinedTransactionChainContext {
+                            block_time: 1_700_000_133,
+                            ..Default::default()
+                        }),
+                        raw_transaction_bytes: None,
+                    },
+                )),
+            }),
+            transparent_inputs: input_values_zat
+                .iter()
+                .map(|value_zat| explorer::TransparentInput {
+                    value_zat: *value_zat,
+                    ..Default::default()
+                })
+                .collect(),
+            transparent_outputs: vec![explorer::TransparentOutput {
+                output: Some(zinder_proto::v1::chain::TransparentOutput {
+                    value_zat: output_zat,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }],
+            intrinsic_value_balances: Some(explorer::TransactionIntrinsicValueBalances {
+                ironwood_zat,
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn transaction_linkability_deshield_amount_is_the_net_transparent_credit()
+    -> Result<(), CipherscanRestError> {
+        let deshield_amount = |source: &CipherscanLinkabilitySource| match source {
+            CipherscanLinkabilitySource::Flow(flow)
+                if flow.direction == ValuePoolFlowDirection::Deshield =>
+            {
+                Some(flow.amount_zat)
             }
+            CipherscanLinkabilitySource::Flow(_)
+            | CipherscanLinkabilitySource::NoFlow
+            | CipherscanLinkabilitySource::Unavailable(_) => None,
         };
+        let v5 = explorer::TransactionVersionKind::V5;
+        let v7 = explorer::TransactionVersionKind::V7;
 
-        // Zero fee: 80,000 Ironwood -> 79,200 transparent + 800 NSM => Deshield 79,200.
-        let zero_fee = cipherscan_linkability_source(
+        // 30,000,000 leaves the shielded pools, 25,000 pays the fee, and
+        // 29,975,000 reaches the transparent output.
+        let without_inputs = cipherscan_linkability_source(
             Network::ZcashRegtest,
-            &base_detail(80_000, 79_200, Some(0)),
+            &linkability_flow_detail(v5, 30_000_000, &[], 29_975_000),
+        )?;
+        assert_eq!(deshield_amount(&without_inputs), Some(29_975_000));
+
+        // 80,000 from Ironwood: 78,200 out, 800 to the NSM, and a 1,000 fee.
+        let version_7 = cipherscan_linkability_source(
+            Network::ZcashRegtest,
+            &linkability_flow_detail(v7, 80_000, &[], 78_200),
+        )?;
+        assert_eq!(deshield_amount(&version_7), Some(78_200));
+
+        // A 50,000 input and 80,000 from Ironwood fund 128,200 out.
+        let with_inputs = cipherscan_linkability_source(
+            Network::ZcashRegtest,
+            &linkability_flow_detail(v7, 80_000, &[Some(50_000)], 128_200),
+        )?;
+        assert_eq!(deshield_amount(&with_inputs), Some(78_200));
+
+        let unresolved = cipherscan_linkability_source(
+            Network::ZcashRegtest,
+            &linkability_flow_detail(v5, 80_000, &[None], 128_200),
         )?;
         assert!(matches!(
-            zero_fee,
-            CipherscanLinkabilitySource::Flow(flow)
-                if flow.direction == ValuePoolFlowDirection::Deshield && flow.amount_zat == 79_200
-        ));
-
-        // Nonzero fee: 80,000 Ironwood -> 78,200 transparent + 800 NSM + 1,000 fee => Deshield 79,200.
-        let nonzero_fee = cipherscan_linkability_source(
-            Network::ZcashRegtest,
-            &base_detail(80_000, 78_200, Some(1_000)),
-        )?;
-        assert!(matches!(
-            nonzero_fee,
-            CipherscanLinkabilitySource::Flow(flow)
-                if flow.direction == ValuePoolFlowDirection::Deshield && flow.amount_zat == 79_200
-        ));
-
-        // Unresolved fee on v7 deshielding fails closed as Unavailable.
-        let missing_fee = cipherscan_linkability_source(
-            Network::ZcashRegtest,
-            &base_detail(80_000, 79_200, None),
-        )?;
-        assert!(matches!(
-            missing_fee,
+            unresolved,
             CipherscanLinkabilitySource::Unavailable(_)
         ));
+
+        // The withdrawal only pays the fee, so nothing reaches the transparent pool.
+        let fee_only = cipherscan_linkability_source(
+            Network::ZcashRegtest,
+            &linkability_flow_detail(v5, 10_000, &[Some(5_000)], 5_000),
+        )?;
+        assert!(matches!(fee_only, CipherscanLinkabilitySource::NoFlow));
         Ok(())
     }
 

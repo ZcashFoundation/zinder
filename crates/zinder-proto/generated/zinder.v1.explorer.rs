@@ -2321,6 +2321,11 @@ pub struct ValuePoolFlowEvent {
     pub direction: i32,
     #[prost(enumeration = "ValuePoolFlowPool", tag = "6")]
     pub pool: i32,
+    /// Value that crossed the boundary, in zatoshis. For `SHIELD`, the value
+    /// entering the shielded pools. For `DESHIELD`, the net transparent credit:
+    /// the transaction's transparent and post-quantum output values minus the
+    /// values its inputs spend, which excludes the fee and any ZIP 233 NSM
+    /// removal.
     #[prost(uint64, tag = "7")]
     pub amount_zat: u64,
     /// Signed transaction-intrinsic balances for every shielded pool.
@@ -3901,7 +3906,7 @@ pub enum ValuePoolFlowDirection {
     Unspecified = 0,
     /// Transparent value enters one or more shielded pools.
     Shield = 1,
-    /// Shielded value exits to the transparent pool.
+    /// Shielded value reaches the transparent pool.
     Deshield = 2,
 }
 impl ValuePoolFlowDirection {
