@@ -1044,6 +1044,9 @@ async fn converge_candidate<'a>(
 {
     let retry_delay = config.catchup_interval.min(CONVERGENCE_RETRY_DELAY_CAP);
     if shutdown.is_cancelled() {
+        // A recycled secondary is still open: close it on the blocking pool,
+        // never on the async worker.
+        close_unpublished_generation(generation.recycled.map(|secondary| *secondary)).await;
         return Ok(None);
     }
     let opened = if let Some(secondary) = generation.recycled {

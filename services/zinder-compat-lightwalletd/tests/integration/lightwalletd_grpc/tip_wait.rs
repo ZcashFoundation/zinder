@@ -1058,6 +1058,10 @@ async fn the_served_block_methods_read_the_chain_view() -> eyre::Result<()> {
         .await?
         .into_inner();
     assert_eq!(block.hash, tip.hash);
+    // The advertised tip is found by its hash alone too, though the pair
+    // does not have it yet.
+    let by_hash = client.get_block(block_id(0, &tip.hash)).await?.into_inner();
+    assert_eq!(by_hash.height, tip.height);
     let mut blocks = client
         .get_block_range(range(u64::from(LAGGING_TIP), tip.height))
         .await?
@@ -1068,5 +1072,46 @@ async fn the_served_block_methods_read_the_chain_view() -> eyre::Result<()> {
     }
     assert_eq!(heights, [u64::from(LAGGING_TIP), tip.height]);
     server.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_advertised_block_stays_readable_after_the_chain_view_moves_on() -> eyre::Result<()> {
+    // The chain view advertised the served tip a block above the pair, then
+    // admitted one more block while the pair stayed behind.
+    let chain = ChainFixture::new(Network::ZcashRegtest).extend_blocks(SERVED_TIP + 1);
+    let mut chain_view_writer = lagging_writer(&chain)?;
+    chain_view_writer.append_live_block(&chain)?;
+    chain_view_writer.append_live_block(&chain)?;
+    let chain_view = Generation::admit(&mut chain_view_writer)?;
+    let pair = Generation::admit(&mut lagging_writer(&chain)?)?;
+    let wallet = wallet_with_chain_view(&pair, Some(&chain_view))?;
+
+    // The tip answer stays with the pair, two blocks being too far ahead,
+    // but the block one above the pair is still served from the chain view.
+    assert_eq!(latest_block(&wallet).await?.height, u64::from(LAGGING_TIP));
+    let block = wallet
+        .get_block(Request::new(block_id(u64::from(SERVED_TIP), &[])))
+        .await?
+        .into_inner();
+    assert_eq!(block.height, u64::from(SERVED_TIP));
+    let blocks = drain(
+        wallet
+            .get_block_range(Request::new(range(
+                u64::from(LAGGING_TIP),
+                u64::from(SERVED_TIP),
+            )))
+            .await,
+    )
+    .await
+    .map_err(|rejection| eyre!("the range was refused: {rejection:?}"))?;
+    assert_eq!(blocks.len(), 2);
+    // Two blocks above the pair stays out of reach.
+    assert!(
+        wallet
+            .get_block(Request::new(block_id(u64::from(SERVED_TIP + 1), &[])))
+            .await
+            .is_err()
+    );
     Ok(())
 }

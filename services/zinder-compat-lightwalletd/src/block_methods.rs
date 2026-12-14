@@ -802,6 +802,16 @@ impl UnaryCompactBlock {
         }
     }
 
+    /// Returns the height of the block, decoding an encoded one.
+    pub(crate) fn height(&self) -> Result<u64, Status> {
+        match self {
+            Self::Encoded(encoded) => lightwalletd::CompactBlock::decode(encoded.payload())
+                .map(|block| block.height)
+                .map_err(|error| compact_block_decode_status(&error)),
+            Self::Message(message) => Ok(message.height),
+        }
+    }
+
     pub(crate) fn into_encoded(self) -> Result<EncodedBlock, Status> {
         match self {
             Self::Encoded(encoded) => Ok(encoded),

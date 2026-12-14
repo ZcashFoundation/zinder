@@ -1992,6 +1992,69 @@ fn cancelled_convergence_waits_for_the_blocking_pool_to_close_its_candidate()
     })
 }
 
+/// A convergence cancelled before it starts closes the recycled secondary it
+/// was handed on the blocking pool, never on the async worker.
+#[test]
+fn cancelled_convergence_closes_a_recycled_secondary_on_the_blocking_pool()
+-> Result<(), Box<dyn std::error::Error>> {
+    one_blocking_thread_runtime()?.block_on(async {
+        let temporary = tempfile::tempdir()?;
+        let config = light_wallet_serving_config(
+            &temporary,
+            Duration::from_millis(1),
+            Duration::from_mins(1),
+        )?;
+        let (primary, _) =
+            lifecycle_store(&config.canonical_primary_path, &lifecycle_activations())?;
+        let control = MutableCanonicalControl::new(lifecycle_writer_status(&primary));
+        let (endpoint, server_shutdown, server) = serve_control(&control).await?;
+        let mut client =
+            zinder_runtime::CanonicalWriterStatusClient::connect(&endpoint, None).await?;
+        let mut attestation =
+            super::WriterAttestation::new(config.network, config.staleness_ceiling);
+        let readiness = LightWalletServingReadiness::with_node_observed(Readiness::default());
+        let resources = super::SharedSecondaryResources::new(config.resource_budget);
+        let recycled = super::open_generation(
+            &config,
+            super::CandidateGeneration {
+                resources: &resources,
+                generation: 1,
+                recycled: None,
+            },
+        )
+        .await?;
+        let shutdown = CancellationToken::new();
+        shutdown.cancel();
+        {
+            let mut convergence = std::pin::pin!(super::converge_candidate(
+                &mut client,
+                &config,
+                super::CandidateGeneration {
+                    resources: &resources,
+                    generation: 1,
+                    recycled: Some(Box::new(recycled)),
+                },
+                super::ServedReader {
+                    attestation: &mut attestation,
+                    readiness: &readiness,
+                    active: None,
+                },
+                &shutdown,
+            ));
+            let held = BlockingGate::hold().await?;
+            assert!(
+                poll_once(&mut convergence).is_pending(),
+                "the recycled secondary must close on the held blocking thread"
+            );
+            held.release().await?;
+            assert!(convergence.await?.is_none());
+        }
+        let _ = server_shutdown.send(());
+        server.await??;
+        Ok(())
+    })
+}
+
 #[tokio::test]
 async fn shutdown_interrupts_the_initial_writer_read() -> Result<(), Box<dyn std::error::Error>> {
     assert_shutdown_interrupts_stalled_read(false).await
