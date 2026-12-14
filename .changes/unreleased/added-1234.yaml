@@ -1,0 +1,7 @@
+kind: added
+body: A wallet-mode `zinder-query` or `zinder-compat-lightwalletd` reader publishes a new tip as soon as the wallet projector has applied it, instead of on its next catch-up or backoff retry. The projector reports each transition's fence with the new `IngestControl.ReportWalletProjectionFence` (capability `ingest.control.report_wallet_projection_fence_v1`), and the writer relays the newest one on the new `IngestControl.WalletProjectionFences` stream (capability `ingest.control.wallet_projection_fences_v1`), which readers use only as a wake. Readers, writers, and projectors without the new RPCs keep their timers.
+time: 2026-12-13T16:53:28Z
+custom:
+    Bump: minor
+    PR: "1234"
+    Upgrade: compatible

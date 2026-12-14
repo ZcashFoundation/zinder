@@ -364,6 +364,26 @@ message ReadmitCanonicalOwnerCheckpointRequest {
   bytes expected_database_identity = 4;
 }
 
+// The canonical fence a wallet projector's latest published transition
+// reached. Readers use it only as a hint to catch their wallet secondary up
+// sooner; they still authenticate every pair against the writer's status.
+message WalletProjectionFence {
+  uint64 chain_epoch_id = 1;
+  uint64 event_sequence = 2;
+  uint32 visible_tip_height = 3;
+}
+
+// Reports the fence a wallet projector's latest transition reached.
+message ReportWalletProjectionFenceRequest {
+  WalletProjectionFence fence = 1;
+}
+
+// Acknowledges a reported wallet projection fence.
+message ReportWalletProjectionFenceResponse {}
+
+// Opens a stream of reported wallet projection fences.
+message WalletProjectionFencesRequest {}
+
 // Canonical-writer operations needed by projectors and secondary readers.
 // Every mutation is serialized by the canonical writer; clients never open a
 // second primary handle to acquire leases or change event retention.
@@ -457,4 +477,18 @@ service IngestControl {
   // through this RPC because the wallet has no source handle.
   rpc ChainValuePoolsAtTip(zinder.v1.chain.ChainValuePoolsAtTipRequest)
       returns (zinder.v1.chain.ChainValuePoolsAtTipResponse);
+
+  // Records the fence the wallet projector's latest published transition
+  // reached, so the writer can tell colocated readers through
+  // WalletProjectionFences. The writer neither checks nor stores it.
+  rpc ReportWalletProjectionFence(ReportWalletProjectionFenceRequest)
+      returns (ReportWalletProjectionFenceResponse);
+
+  // Streams the latest wallet projection fence the projector reported, first
+  // the one already reported, if any, and then each newer report. Fences
+  // reported faster than the stream is read are coalesced to the newest.
+  // A reader uses each fence only to catch its wallet secondary up sooner
+  // than its catch-up timer would.
+  rpc WalletProjectionFences(WalletProjectionFencesRequest)
+      returns (stream WalletProjectionFence);
 }

@@ -608,6 +608,17 @@ milliseconds behind it. It retries the pair after 2 ms, doubling the delay up
 to the catch-up interval and at most 100 ms, until both secondaries reach the
 same event or `pair_convergence_attempts` run out.
 
+A pair can only be published once the wallet projector has applied the event
+too. The projector reports the fence of each transition it publishes with
+`IngestControl.ReportWalletProjectionFence`, and the writer relays the newest
+one on `IngestControl.WalletProjectionFences`. A reader in wallet mode,
+`zinder-query` or `zinder-compat-lightwalletd`, subscribes to that stream and
+tries to publish on each relayed fence, and a candidate that is still waiting
+for its wallet retries at once instead of after its backoff delay. The writer
+neither checks nor stores the fence, and the reader treats it only as a wake:
+the checks above still admit the pair. A writer or projector without the RPC
+leaves the reader on its timers.
+
 The reader rotates through four generation slots. The current pair holds one.
 The others hold the next candidate, replaced pairs, or pairs still in use by
 in-flight requests. A slot is reused only once no pair and no storage read in

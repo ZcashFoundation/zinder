@@ -569,6 +569,18 @@ pub const INGEST_CONTROL_SERVER_INFO_V1: &str = "ingest.control.server_info_v1";
 pub const INGEST_CONTROL_WRITER_STATUS_V1: &str = "ingest.control.writer_status_v1";
 /// Capability advertised for `IngestControl.VisibleChainEvents`.
 pub const INGEST_CONTROL_VISIBLE_CHAIN_EVENTS_V1: &str = "ingest.control.visible_chain_events_v1";
+/// Capability advertised for `IngestControl.WalletProjectionFences`.
+///
+/// Signals that the writer relays the fence each wallet projector transition
+/// reaches, so a reader can catch its wallet secondary up on it.
+pub const INGEST_CONTROL_WALLET_PROJECTION_FENCES_V1: &str =
+    "ingest.control.wallet_projection_fences_v1";
+/// Capability advertised for `IngestControl.ReportWalletProjectionFence`.
+///
+/// Signals that the writer accepts the fence of each wallet projector
+/// transition, to relay on `IngestControl.WalletProjectionFences`.
+pub const INGEST_CONTROL_REPORT_WALLET_PROJECTION_FENCE_V1: &str =
+    "ingest.control.report_wallet_projection_fence_v1";
 /// Capability advertised for `IngestControl.MempoolSnapshot`, whose entries
 /// can be opaque and carry tagged output lock hashes.
 pub const INGEST_CONTROL_MEMPOOL_SNAPSHOT_V4: &str = "ingest.control.mempool_snapshot_v4";
@@ -1347,6 +1359,18 @@ pub const CAPABILITIES: &[CapabilitySpec] = &[
         INGEST_CONTROL_VISIBLE_CHAIN_EVENTS_V1,
         CapabilitySurface::Ingest,
         Some("zinder.v1.ingest.IngestControl.VisibleChainEvents"),
+        AdvertisePolicy::AlwaysOn,
+    ),
+    CapabilitySpec::new(
+        INGEST_CONTROL_REPORT_WALLET_PROJECTION_FENCE_V1,
+        CapabilitySurface::Ingest,
+        Some("zinder.v1.ingest.IngestControl.ReportWalletProjectionFence"),
+        AdvertisePolicy::AlwaysOn,
+    ),
+    CapabilitySpec::new(
+        INGEST_CONTROL_WALLET_PROJECTION_FENCES_V1,
+        CapabilitySurface::Ingest,
+        Some("zinder.v1.ingest.IngestControl.WalletProjectionFences"),
         AdvertisePolicy::AlwaysOn,
     ),
     CapabilitySpec::new(

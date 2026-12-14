@@ -14,8 +14,9 @@ use zinder_core::wire::encode_zinder_native_chain_name;
 use zinder_runtime::{
     ErrorChain, MergedConfig, OpsHealthcheckArgs, OpsServerError, Readiness, RoleCommand,
     RoleProcess, RuntimeSupervisionError, ServiceIdentity, StartupPhase, SupervisedRuntime,
-    SupervisedTasks, guard_public_grpc_bind, install_metrics_recorder_for_service,
-    load_role_config, run_role_process, spawn_ops_endpoint_for,
+    SupervisedTasks, WALLET_PROJECTION_WAKE_RECONNECT_BACKOFF, guard_public_grpc_bind,
+    install_metrics_recorder_for_service, load_role_config, run_role_process,
+    spawn_ops_endpoint_for, spawn_wallet_projection_wake,
 };
 use zinder_source::{DEFAULT_NODE_HEALTH_POLL_INTERVAL_MS, ZebraJsonRpcSource};
 
@@ -351,13 +352,22 @@ async fn serve_query(
     // Health and serving-pair refresh observe the same ingest control plane, so
     // they intentionally share one configured freshness cadence.
     let ingest_control_health_poll_interval = query_config.storage.secondary_catchup_interval;
+    // The publisher retries a candidate pair as soon as the writer relays that
+    // the wallet projector published the transition the pair waits for.
+    let (wallet_projection_wake, wallet_projection_wake_handle) = spawn_wallet_projection_wake(
+        ingest_control.channel(),
+        WALLET_PROJECTION_WAKE_RECONNECT_BACKOFF,
+        cancel.clone(),
+    );
     let ingest_control_readiness_handle = spawn_wallet_ingest_control_readiness_probe(
         ingest_control,
         serving_readiness.clone(),
         ingest_control_health_poll_interval,
         cancel.clone(),
     );
-    let publisher_handle = pair_publisher.spawn(cancel, runtime.serving_drained());
+    let publisher_handle = pair_publisher
+        .with_wallet_projection_wake(wallet_projection_wake)
+        .spawn(cancel, runtime.serving_drained());
     let servers = grpc_adapter.into_servers();
     let server = serve_listener(
         &runtime,
@@ -387,6 +397,7 @@ async fn serve_query(
             server,
             SupervisedTasks::new()
                 .with_fallible("serving-pair publisher", publisher_handle)
+                .with("wallet-projection wake", wallet_projection_wake_handle)
                 .with("node-readiness probe", node_readiness_handle)
                 .with("forwarded-read refusal warnings", forwarded_read_warnings)
                 .with(

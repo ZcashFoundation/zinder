@@ -21,8 +21,8 @@ use zinder_query::{
 use zinder_runtime::{
     ChainEventWake, ErrorChain, MergedConfig, OpsHealthcheckArgs, OpsServerError, Readiness,
     RoleCommand, RoleProcess, ServiceIdentity, StartupPhase, SupervisedRuntime,
-    install_metrics_recorder_for_service, load_role_config, run_role_process,
-    spawn_ops_endpoint_for,
+    WALLET_PROJECTION_WAKE_RECONNECT_BACKOFF, install_metrics_recorder_for_service,
+    load_role_config, run_role_process, spawn_ops_endpoint_for, spawn_wallet_projection_wake,
 };
 use zinder_source::{DEFAULT_NODE_HEALTH_POLL_INTERVAL_MS, NodeTarget, ZebraJsonRpcSource};
 
@@ -386,8 +386,16 @@ async fn execute_wallet(
     // the next catch-up tick.
     let (tip_change_watcher, chain_event_wake, tip_publisher_handle) =
         spawn_tip_change_feed(&ingest_control, &cancel);
+    // It also retries a candidate pair as soon as the writer relays that the
+    // wallet projector published the transition the pair waits for.
+    let (wallet_projection_wake, wallet_projection_wake_handle) = spawn_wallet_projection_wake(
+        ingest_control.channel(),
+        WALLET_PROJECTION_WAKE_RECONNECT_BACKOFF,
+        cancel.clone(),
+    );
     let serving_pair_publisher_handle = serving_pair_publisher
         .with_chain_event_wake(chain_event_wake)
+        .with_wallet_projection_wake(wallet_projection_wake)
         .spawn(cancel.clone(), runtime.serving_drained());
     metrics::gauge!("zinder_compat_serving_info", "serving" => "wallet").set(1.0);
     let grpc_adapter = with_ingest_mempool(grpc_adapter, &ingest_control, tip_change_watcher);
@@ -432,6 +440,7 @@ async fn execute_wallet(
 
     let tasks = WalletServingTasks {
         serving_pair_publisher: serving_pair_publisher_handle,
+        wallet_projection_wake: wallet_projection_wake_handle,
         node_readiness_probe: node_readiness_handle,
         forwarded_read_warnings,
         ingest_control_readiness_probe: ingest_control_readiness_handle,
