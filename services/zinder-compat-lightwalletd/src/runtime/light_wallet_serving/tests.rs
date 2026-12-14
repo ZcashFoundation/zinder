@@ -94,6 +94,8 @@ struct MutableCanonicalControl {
     /// Leaves writer-status calls pending once all queued answers have been served.
     stalled: Arc<std::sync::atomic::AtomicBool>,
     stalled_read: Arc<tokio::sync::Notify>,
+    /// Writer-status calls left pending so far.
+    stalled_reads: Arc<std::sync::atomic::AtomicUsize>,
     /// How long each writer-status call waits before it answers.
     answer_delay: Arc<Mutex<Duration>>,
 }
@@ -107,6 +109,7 @@ impl MutableCanonicalControl {
             available: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             stalled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             stalled_read: Arc::default(),
+            stalled_reads: Arc::default(),
             answer_delay: Arc::new(Mutex::new(Duration::ZERO)),
         }
     }
@@ -166,6 +169,8 @@ impl CanonicalControl for MutableCanonicalControl {
                 "fixture queued writer status outage",
             )),
             None if self.stalled.load(std::sync::atomic::Ordering::Relaxed) => {
+                self.stalled_reads
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 self.stalled_read.notify_one();
                 std::future::pending().await
             }
@@ -504,15 +509,32 @@ async fn bootstrap_reports_a_writer_that_never_answers_as_unavailable()
     let (endpoint, shutdown, server) = serve_control(&control).await?;
     let readiness = LightWalletServingReadiness::with_node_observed(Readiness::default());
     let bootstrap = spawn_single_attempt_bootstrap(config, readiness.clone(), endpoint);
+    let stalled_reads = || {
+        control
+            .stalled_reads
+            .load(std::sync::atomic::Ordering::Relaxed)
+    };
 
-    tokio::time::sleep(Duration::from_millis(500)).await;
-    assert!(
-        !bootstrap.is_finished(),
-        "bootstrap ended before the writer answered"
-    );
-    let waiting = readiness.runtime().report();
-    assert!(!waiting.is_ready);
-    assert_eq!(waiting.cause.metric_label(), "writer_status_unavailable");
+    // Until the first round ends, bootstrap may still report `starting`.
+    let first_round = ["starting", "writer_status_unavailable"];
+    hold_bootstrap_on_stalled_writer(&bootstrap, &readiness, &first_round, |_| {
+        stalled_reads() > 0
+    })
+    .await?;
+    hold_bootstrap_on_stalled_writer(&bootstrap, &readiness, &first_round, |cause| {
+        cause == "writer_status_unavailable"
+    })
+    .await?;
+    // A read after the next round's read starts only once that whole round
+    // has failed and republished its cause.
+    let reported_at = stalled_reads();
+    hold_bootstrap_on_stalled_writer(
+        &bootstrap,
+        &readiness,
+        &["writer_status_unavailable"],
+        |_| stalled_reads() >= reported_at + 2,
+    )
+    .await?;
 
     control
         .stalled
@@ -522,6 +544,42 @@ async fn bootstrap_reports_a_writer_that_never_answers_as_unavailable()
     let _ = shutdown.send(());
     server.await??;
     Ok(())
+}
+
+/// Polls a bootstrap the stalled writer holds until `reached` accepts its
+/// readiness cause.
+///
+/// Fails at once if bootstrap ends, turns ready, or reports a cause outside
+/// `allowed_causes`, and names the last cause if `reached` never holds.
+async fn hold_bootstrap_on_stalled_writer<T>(
+    bootstrap: &tokio::task::JoinHandle<T>,
+    readiness: &LightWalletServingReadiness,
+    allowed_causes: &[&str],
+    reached: impl Fn(&str) -> bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let report = readiness.runtime().report();
+        let cause = report.cause.metric_label();
+        if bootstrap.is_finished() {
+            return Err(
+                format!("bootstrap ended while the writer stalled, last cause {cause}").into(),
+            );
+        }
+        if report.is_ready {
+            return Err("bootstrap turned ready while the writer stalled".into());
+        }
+        if !allowed_causes.contains(&cause) {
+            return Err(format!("stalled writer reported as {cause}").into());
+        }
+        if reached(cause) {
+            return Ok(());
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Err(format!("stalled writer wait expired, last cause {cause}").into());
+        }
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
 }
 
 /// Shutdown ends a bootstrap whose open candidate awaits writer status.
