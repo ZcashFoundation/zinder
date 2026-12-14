@@ -391,10 +391,8 @@ fn resolve_facts_and_location(
                 )
                 .into());
             }
-            let fact_set = zinder_source::parse_transaction_public_fact_set(
+            let fact_set = zinder_source::parse_unmined_transaction_public_fact_set(
                 &mempool.raw_transaction_bytes,
-                None,
-                network_upgrade_activations,
             )
             .map_err(|error| ExplorerError::internal(error.to_string()))?;
             if fact_set.public_facts.transaction_id != transaction_id {

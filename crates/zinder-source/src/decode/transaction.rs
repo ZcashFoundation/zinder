@@ -364,6 +364,29 @@ impl DecodedTransaction {
         mined_height: Option<BlockHeight>,
         activations: &NetworkUpgradeActivations,
     ) -> Result<TransactionPublicFacts, DecodeError> {
+        let consensus_branch_id =
+            resolve_consensus_branch_id(&self.transaction, mined_height, activations);
+        self.public_facts_for_branch(consensus_branch_id)
+    }
+
+    /// Reads the scalar public facts of an unmined transaction without
+    /// consulting an activation table.
+    ///
+    /// Version 5 and later transactions carry their consensus branch ID in
+    /// the transaction header; earlier versions have no resolved branch ID
+    /// without a mined height, so `consensus_branch_id` is `None`.
+    ///
+    /// # Errors
+    ///
+    /// Returns the [`Self::public_facts`] errors.
+    pub fn unmined_public_facts(&self) -> Result<TransactionPublicFacts, DecodeError> {
+        self.public_facts_for_branch(unmined_consensus_branch_id(&self.transaction))
+    }
+
+    fn public_facts_for_branch(
+        &self,
+        consensus_branch_id: Option<ConsensusBranchId>,
+    ) -> Result<TransactionPublicFacts, DecodeError> {
         let transaction = &self.transaction;
         let version = classify_transaction_version(transaction);
         let counts = transaction_component_counts(transaction);
@@ -386,8 +409,6 @@ impl DecodedTransaction {
         } else {
             vec![UnsupportedSection::FutureVersionHeader]
         };
-        let consensus_branch_id =
-            resolve_consensus_branch_id(transaction, mined_height, activations);
         let (transaction_id, auth_digest, wtxid) = transaction_identifiers(transaction)?;
 
         Ok(TransactionPublicFacts {
@@ -425,10 +446,30 @@ impl DecodedTransaction {
         mined_height: Option<BlockHeight>,
         activations: &NetworkUpgradeActivations,
     ) -> Result<TransactionPublicFactSet, DecodeError> {
+        let consensus_branch_id =
+            resolve_consensus_branch_id(&self.transaction, mined_height, activations);
+        self.public_fact_set_for_branch(consensus_branch_id)
+    }
+
+    /// Reads the scalar facts, intrinsic value balances, ordered transparent
+    /// inputs and outputs, and a version 7 coinbase's lockbox deposits of an
+    /// unmined transaction without consulting an activation table.
+    ///
+    /// # Errors
+    ///
+    /// Returns the [`Self::public_fact_set`] errors.
+    pub fn unmined_public_fact_set(&self) -> Result<TransactionPublicFactSet, DecodeError> {
+        self.public_fact_set_for_branch(unmined_consensus_branch_id(&self.transaction))
+    }
+
+    fn public_fact_set_for_branch(
+        &self,
+        consensus_branch_id: Option<ConsensusBranchId>,
+    ) -> Result<TransactionPublicFactSet, DecodeError> {
         let transaction = &self.transaction;
         let bundle = transaction.transparent_bundle();
         Ok(TransactionPublicFactSet {
-            public_facts: self.public_facts(mined_height, activations)?,
+            public_facts: self.public_facts_for_branch(consensus_branch_id)?,
             intrinsic_value_balances: transaction_intrinsic_value_balances(transaction)?,
             transparent_inputs: bundle.map_or(Ok(Vec::new()), transparent_inputs)?,
             transparent_outputs: bundle.map_or(Ok(Vec::new()), transparent_outputs)?,
@@ -791,13 +832,19 @@ fn extract_expiry_height(transaction: &ZebraTransaction) -> Option<BlockHeight> 
         .map(|height| BlockHeight::new(height.0))
 }
 
+fn unmined_consensus_branch_id(transaction: &ZebraTransaction) -> Option<ConsensusBranchId> {
+    transaction
+        .network_upgrade()
+        .and_then(zebra_network_upgrade_branch_id)
+}
+
 fn resolve_consensus_branch_id(
     transaction: &ZebraTransaction,
     mined_height: Option<BlockHeight>,
     activations: &NetworkUpgradeActivations,
 ) -> Option<ConsensusBranchId> {
-    if let Some(network_upgrade) = transaction.network_upgrade() {
-        return zebra_network_upgrade_branch_id(network_upgrade);
+    if let Some(branch_id) = unmined_consensus_branch_id(transaction) {
+        return Some(branch_id);
     }
     match transaction.tx_version() {
         LibrustzcashTransactionVersion::Sprout(_) => None,

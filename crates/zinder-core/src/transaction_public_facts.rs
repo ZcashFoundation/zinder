@@ -2,8 +2,10 @@
 //!
 //! Single typed value the explorer plane returns when rendering a
 //! transaction page. Parsed once at the source boundary
-//! (`zinder_source::parse_transaction_public_fact_set`) from raw serialized
-//! transaction bytes plus the node-discovered network upgrade table.
+//! (`zinder_source::parse_transaction_public_fact_set` for mined
+//! transactions, or `zinder_source::parse_unmined_transaction_public_fact_set`
+//! for unmined transactions) from raw serialized transaction bytes, using the
+//! node-discovered network upgrade table when a mined height is present.
 //! Carries everything the wallet plane already publishes plus the
 //! ZIP-aware version, lock-time, expiry-height, component counts, and
 //! privacy classification the explorer needs.
@@ -316,8 +318,9 @@ impl TransactionComponentCounts {
 
 /// Read-model carrying every public fact the explorer renders for a transaction.
 ///
-/// Constructed once by `zinder_source::parse_transaction_public_fact_set` and
-/// surfaced verbatim on `ExplorerQuery.TransactionDetail`. Wallet ingest and
+/// Constructed once by `zinder_source::parse_transaction_public_fact_set`
+/// (or `zinder_source::parse_unmined_transaction_public_fact_set` for unmined
+/// transactions) and surfaced verbatim on `ExplorerQuery.TransactionDetail`. Wallet ingest and
 /// the mempool entry hydration path will adopt the same struct in subsequent
 /// slices so all three call sites share one parse. Adding a new field is a
 /// breaking change for external constructors; the struct stays passive on

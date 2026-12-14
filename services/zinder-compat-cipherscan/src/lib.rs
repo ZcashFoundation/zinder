@@ -6858,9 +6858,7 @@ async fn relay_mempool_events(adapter: CipherscanRestAdapter) {
                 }
             };
 
-            if let Err(error) =
-                publish_mempool_event(adapter.network, &realtime_sender, &mempool_event)
-            {
+            if let Err(error) = publish_mempool_event(&realtime_sender, &mempool_event) {
                 broadcast_realtime_source_unavailable(
                     &realtime_sender,
                     "mempool event decoding",
@@ -7140,7 +7138,6 @@ async fn publish_realtime_privacy_stats(
 }
 
 fn publish_mempool_event(
-    network: Network,
     realtime_sender: &broadcast::Sender<CipherscanRealtimeDispatch>,
     mempool_event: &chain::MempoolEventEnvelope,
 ) -> Result<(), CipherscanRestError> {
@@ -7156,7 +7153,7 @@ fn publish_mempool_event(
             if entry.compact_transaction_data.is_none() {
                 return Ok(());
             }
-            let fact_set = parse_realtime_mempool_facts(network, entry)?;
+            let fact_set = parse_realtime_mempool_facts(entry)?;
             let transaction_data = mempool_added_json(&fact_set, entry);
             broadcast_realtime_payload(realtime_sender, "mempool_tx", &transaction_data);
         }
@@ -7187,20 +7184,15 @@ fn publish_mempool_event(
 }
 
 fn parse_realtime_mempool_facts(
-    network: Network,
     entry: &chain::MempoolEntry,
 ) -> Result<TransactionPublicFactSet, CipherscanRestError> {
-    let activations = NetworkUpgradeActivations::empty(network);
-    let fact_set = zinder_source::parse_transaction_public_fact_set(
-        &entry.raw_transaction_bytes,
-        None,
-        &activations,
-    )
-    .map_err(|error| {
-        tonic::Status::data_loss(format!(
-            "mempool event contains invalid transaction bytes: {error}"
-        ))
-    })?;
+    let fact_set =
+        zinder_source::parse_unmined_transaction_public_fact_set(&entry.raw_transaction_bytes)
+            .map_err(|error| {
+                tonic::Status::data_loss(format!(
+                    "mempool event contains invalid transaction bytes: {error}"
+                ))
+            })?;
     let parsed_transaction_id = encode_rpc_transaction_id_hex(fact_set.public_facts.transaction_id);
     if parsed_transaction_id != entry.transaction_id {
         return Err(tonic::Status::data_loss(format!(
@@ -16354,8 +16346,8 @@ mod tests {
             ..Default::default()
         };
 
-        publish_mempool_event(Network::ZcashRegtest, &realtime_sender, &added)?;
-        publish_mempool_event(Network::ZcashRegtest, &realtime_sender, &invalidated)?;
+        publish_mempool_event(&realtime_sender, &added)?;
+        publish_mempool_event(&realtime_sender, &invalidated)?;
 
         let CipherscanRealtimeDispatch::Payload(payload) = realtime_events.try_recv()? else {
             return Err(std::io::Error::other("expected one realtime payload").into());
@@ -16371,9 +16363,8 @@ mod tests {
     fn mempool_added_json_uses_immutable_event_facts_and_output_total()
     -> Result<(), Box<dyn std::error::Error>> {
         let raw_transaction_bytes = transparent_transaction_bytes();
-        let activations = NetworkUpgradeActivations::empty(Network::ZcashRegtest);
         let parsed_facts = zinder_source::decode::decode_transaction(&raw_transaction_bytes)?
-            .public_facts(None, &activations)?;
+            .unmined_public_facts()?;
         let transaction_id = encode_rpc_transaction_id_hex(parsed_facts.transaction_id);
         let entry = chain::MempoolEntry {
             transaction_id: transaction_id.clone(),
@@ -16385,7 +16376,7 @@ mod tests {
             }],
             ..Default::default()
         };
-        let mut fact_set = parse_realtime_mempool_facts(Network::ZcashRegtest, &entry)?;
+        let mut fact_set = parse_realtime_mempool_facts(&entry)?;
         // The total comes from the parsed facts, which add a post-quantum
         // output the entry's list leaves out.
         fact_set.transparent_outputs = vec![

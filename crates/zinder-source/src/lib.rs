@@ -68,7 +68,9 @@ pub use source_chain_update::{
 };
 pub use source_error::{SourceError, SourceFailureClass};
 pub use source_subtree_root::{SourceSubtreeRoot, SourceSubtreeRoots};
-pub use source_transaction::parse_transaction_public_fact_set;
+pub use source_transaction::{
+    parse_transaction_public_fact_set, parse_unmined_transaction_public_fact_set,
+};
 pub use source_transparent_address::{
     MAX_TRANSPARENT_ADDRESS_LOOKUP_ADDRESSES, SourceTransparentAddressBalance,
     SourceTransparentUnspentOutput, SourceTransparentUtxoPage, TransparentAddressLookup,
