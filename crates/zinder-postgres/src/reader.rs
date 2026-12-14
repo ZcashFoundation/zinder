@@ -26,9 +26,10 @@ use zinder_store::{
     ChainEventEnvelope, ChainEventStreamFamily, ChainEventStreamResume,
     CompactBlockSpliceSelection, DisplacedBlockCursor, DisplacedBlockSummaryPage,
     DisplacedFinalRootPage, DisplacedRootCursor, EncodedCompactBlockRange,
-    EncodedCompactBlockRangeRequest, EventStreamStartPosition, HeightOrder, RawBlobRetention,
-    ServedTreeState, StreamCursorTokenV1, TREE_STATE_CHECKPOINT_STRIDE, TreeStateLookup,
-    TreeStateReplay, TreeStateReplayOutcome, decode_compact_block_artifact,
+    EncodedCompactBlockRangeRequest, EventStreamStartPosition, HeightOrder,
+    MAX_CANONICAL_INCREMENTAL_REPLAY_BLOCKS, RawBlobRetention, ServedTreeState,
+    StreamCursorTokenV1, TREE_STATE_CHECKPOINT_STRIDE, TreeStateLookup, TreeStateReplay,
+    TreeStateReplayOutcome, decode_compact_block_artifact,
 };
 
 use crate::connection::{PostgresClientPool, PostgresPoolConfig, check_read_cancellation};
@@ -54,7 +55,9 @@ use crate::reader_segments::{
 };
 use crate::schema::{CANONICAL_SCHEMA_FORMAT_VERSION, validate_schema_name};
 use crate::spent_outputs::{ReadRecord, ScriptChunkRead, chunk_at, read_complete_records};
-use crate::tree_state_verification::ObservedVerification;
+use crate::tree_state_verification::{
+    ObservedVerification, read_checkpoint_rows_in_txn, verified_final_roots_blocking,
+};
 use crate::{PostgresSnapshotInvalidation, PostgresStoreError};
 
 const DEFAULT_SEGMENT_INDEX_CACHE_ENTRIES: usize = usize::MAX;
@@ -1853,81 +1856,97 @@ impl PostgresCanonicalSnapshot {
             .await
     }
 
-    /// Reads stored final note commitment roots across `range` if checkpoints exist.
+    /// Reads the stored final note-commitment roots for each height of
+    /// `range`, as the `RocksDB` canonical reader does.
+    ///
+    /// `range` may span at most [`MAX_CANONICAL_INCREMENTAL_REPLAY_BLOCKS`]
+    /// heights; a longer one fails with [`PostgresStoreError::InvalidRequest`]
+    /// before anything is read or allocated. An inverted range returns
+    /// `Some` of an empty vector.
+    ///
+    /// Returns `Ok(None)` when the store has no admitted activation schedule,
+    /// or when `network_upgrade_activations` differs from it at or below
+    /// `range.end`. A table that differs only above `range.end` is accepted.
+    ///
+    /// Otherwise the result has one slot per height. A height outside
+    /// retained history or above the pinned tip, or one without a stored
+    /// checkpoint row, has `None`. Each stored row is read with its canonical
+    /// header in one statement and checked as the tree-state verification
+    /// pass checks it: its frontiers must be well framed and derive their
+    /// stored roots, it must carry exactly the pools active at its height,
+    /// and it must name the canonical block at its height with that block's
+    /// time. A row that fails this check fails the whole read with
+    /// [`PostgresStoreError::ArtifactCorrupt`] instead of reading as absent.
+    /// The check runs on a blocking thread after the read transaction ends.
     pub async fn stored_final_note_commitment_roots_in_range(
         &self,
         range: BlockHeightRange,
-        _activations: &NetworkUpgradeActivations,
+        network_upgrade_activations: &NetworkUpgradeActivations,
     ) -> Result<Option<Vec<Option<BlockFinalNoteCommitmentRoots>>>, PostgresStoreError> {
         self.shared.pool.check_admission()?;
+        let requested_heights =
+            (u64::from(range.end.value()) + 1).saturating_sub(u64::from(range.start.value()));
+        if requested_heights > u64::from(MAX_CANONICAL_INCREMENTAL_REPLAY_BLOCKS) {
+            return Err(PostgresStoreError::InvalidRequest {
+                reason: format!(
+                    "requested final-root range has {requested_heights} blocks; maximum is {MAX_CANONICAL_INCREMENTAL_REPLAY_BLOCKS}"
+                ),
+            });
+        }
         if range.start > range.end {
             return Ok(Some(Vec::new()));
         }
-        let len = range.into_iter().len();
+        let Some(schedule) = &self.activation_schedule else {
+            return Ok(None);
+        };
+        if !network_upgrade_activations.preserves_through(schedule.activations(), range.end) {
+            return Ok(None);
+        }
+        let mut roots = vec![None; range.into_iter().len()];
+        let overlap_start = range
+            .start
+            .max(self.history_bounds.first_available_height());
+        let overlap_end = range.end.min(self.chain_epoch.visible_tip_height);
+        if overlap_start > overlap_end {
+            return Ok(Some(roots));
+        }
+        let overlap = BlockHeightRange::inclusive(overlap_start, overlap_end);
         let schema = self.schema().to_owned();
         let pin = self.snapshot_pin();
-        let first = self.history_bounds.first_available_height();
-        let overlap_start = range.start.max(first);
-        let overlap_end = range.end.min(pin.tip.height);
-        let mut out = vec![None; len];
-        if overlap_start > overlap_end {
-            return Ok(Some(out));
-        }
-        let start_i64 = i64::from(overlap_start.value());
-        let end_i64 = i64::from(overlap_end.value());
         let rows = self
             .shared
             .pool
-            .with_read_transaction("reading tree_state_checkpoint final roots", move |txn| {
+            .with_read_transaction("reading stored final note commitment roots", move |txn| {
                 Box::pin(async move {
-                    let sql = format!(
-                        "SELECT height, block_hash, frontiers_bytes \
-                     FROM {schema}.tree_state_checkpoint \
-                     WHERE height BETWEEN $1 AND $2 ORDER BY height ASC"
-                    );
-                    let ((), fetched) = tokio::try_join!(
+                    let ((), rows) = tokio::try_join!(
                         verify_pinned_branch_in_txn(&txn, &schema, &pin),
-                        async {
-                            txn.query_typed(
-                                &sql,
-                                &[(&start_i64, Type::INT8), (&end_i64, Type::INT8)],
-                            )
-                            .await
-                            .map_err(|err| {
-                                PostgresStoreError::sql("querying stored final roots", &err)
-                            })
-                        },
+                        read_checkpoint_rows_in_txn(&txn, &schema, overlap),
                     )?;
-                    let mut pairs = Vec::with_capacity(fetched.len());
-                    for row in fetched {
-                        let h = BlockHeight::new(i64_to_u32(
-                            row.get(0),
-                            ArtifactFamily::TreeState,
-                            "height",
-                        )?);
-                        let hash = BlockHash::from_bytes(slice_to_array32(
-                            row.get(1),
-                            ArtifactFamily::TreeState,
-                            "block_hash",
-                        )?);
-                        let frontiers =
-                            decode_frontiers_bytes(row.get(2), ArtifactFamily::TreeState)?;
-                        pairs.push(frontiers.final_note_commitment_roots(BlockId::new(h, hash)));
-                    }
-                    Ok((txn, pairs))
+                    Ok((txn, rows))
                 })
             })
             .await?;
-
-        for roots in rows {
-            if let Some(offset) = roots.height.value().checked_sub(range.start.value())
-                && let Ok(idx) = usize::try_from(offset)
-                && let Some(slot) = out.get_mut(idx)
-            {
-                *slot = Some(roots);
-            }
+        let verified =
+            verified_final_roots_blocking(rows, network_upgrade_activations.clone()).await?;
+        for block_roots in verified {
+            let slot = block_roots
+                .height
+                .value()
+                .checked_sub(range.start.value())
+                .and_then(|offset| usize::try_from(offset).ok())
+                .and_then(|offset| roots.get_mut(offset))
+                .ok_or_else(|| {
+                    PostgresStoreError::corrupt(
+                        ArtifactFamily::TreeState,
+                        format!(
+                            "tree-state checkpoint height {} is outside the requested range",
+                            block_roots.height.value()
+                        ),
+                    )
+                })?;
+            *slot = Some(block_roots);
         }
-        Ok(Some(out))
+        Ok(Some(roots))
     }
 
     /// Reads one newest-first page of archived displaced blocks.
