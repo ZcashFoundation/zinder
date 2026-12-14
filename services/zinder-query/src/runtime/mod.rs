@@ -295,6 +295,10 @@ async fn serve_query(
             return Ok(());
         }
     };
+    let _recent_block_warm = crate::spawn_recent_block_warm(
+        pair_slot.clone(),
+        query_config.storage.recent_block_warm_blocks,
+    );
     let visible_height = pair_slot
         .capture_ephemeral()
         .canonical_fence()

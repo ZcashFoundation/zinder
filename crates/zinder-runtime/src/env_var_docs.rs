@@ -844,6 +844,18 @@ const OPS_CONTROL_STORAGE_DOCS: &[EnvVarDoc] = &[
                       300000 milliseconds. Must be greater than zero.",
     },
     EnvVarDoc {
+        name: "ZINDER_STORAGE__RECENT_BLOCK_WARM_BLOCKS",
+        toml_path: "storage.recent_block_warm_blocks",
+        used_by: &["zinder-query", "zinder-compat-lightwalletd"],
+        requirement: Requirement::Optional,
+        sensitive: false,
+        description: "For RocksDB wallet readers, the most recent compact blocks the reader reads \
+                      once after it publishes its first serving pair, from the visible tip down, so \
+                      the newest ranges are in its block cache before wallets ask for them. It runs \
+                      in the background and only reads; the blocks stay evictable in the canonical \
+                      block cache. `0` turns it off. At most 100000. Defaults to `0`.",
+    },
+    EnvVarDoc {
         name: "ZINDER_WALLET__PATH",
         toml_path: "wallet.path",
         used_by: &[
