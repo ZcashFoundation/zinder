@@ -182,7 +182,7 @@ impl Records {
 
     pub fn required_bodies(
         &self,
-        blocks: &[CompactBlockArtifact],
+        blocks: &[CompactBlock],
     ) -> Result<BTreeMap<TransactionId, Option<u64>>> {
         let mut requests = BTreeMap::new();
         let mut recent = BTreeMap::new();
@@ -387,16 +387,16 @@ impl Records {
                 continue;
             }
             let body = bodies.remove(&tx.transaction_id);
-            if live && !coinbase && !candidate(tx, total(&spent)?)? {
-                continue;
-            }
-            if let Some((at, raw)) = body {
-                ensure!(at == block.block_id.height, "mismatched transaction height");
+            if let Some((at, raw)) = &body {
+                ensure!(
+                    *at == block.block_id.height,
+                    "mismatched transaction height"
+                );
                 let Some(fee) = mined_fee(
                     tx,
                     block.block_id.height,
                     self.dataset.network(),
-                    &raw,
+                    raw,
                     &spent,
                 )?
                 else {
@@ -409,9 +409,14 @@ impl Records {
                 );
                 // Persist the verified fee with the compact record. Restart needs no body lookup.
                 tx.data.fee_zat = Some(fee);
-            } else {
+            }
+            // Decide eligibility with the same fee a checkpoint replay will see.
+            if live && !coinbase {
+                if !candidate(tx, total(&spent)?)? {
+                    continue;
+                }
                 ensure!(
-                    !live || coinbase,
+                    body.is_some(),
                     "missing the body for a Testnet display candidate"
                 );
             }
@@ -448,6 +453,9 @@ mod tests {
 
     #[test]
     fn transparent_display_excludes_zip233_removals_from_the_fee() -> Result<()> {
+        use zinder_client::{BlockHash, BlockId};
+        use zinder_core::CompactChainMetadata;
+
         let chain = Nu8RegtestChain::load().map_err(|err| anyhow::Error::from_boxed(err.into()))?;
         let wire = chain
             .raw_block_bytes(BlockHeight::new(133))
@@ -488,7 +496,55 @@ mod tests {
         assert_eq!(spent.value - paid.value, 510_000);
         assert_eq!(mined.zip233_amount_zat(), Some(500_000));
         assert!(!candidate(&tx, spent.value)?);
-        assert_eq!(display_entry(&tx, vec![spent], vec![paid])?.fee, 10_000);
+        assert_eq!(
+            display_entry(&tx, vec![spent.clone()], vec![paid])?.fee,
+            10_000
+        );
+
+        // A compact feed can omit the fee that identifies this value imbalance.
+        let first = Dataset::LiveTestnet.first();
+        let height = BlockHeight::new(u32::try_from(first)?);
+        let mut records = Records::new(Dataset::LiveTestnet);
+        records
+            .outputs
+            .insert((txid, outpoint.previous_output_index), (spent, false));
+        let id = tx.transaction_id;
+        tx.data.fee_zat = None;
+        let mut bodies = Bodies::from([(id, (height, wire[mined.byte_range()].to_vec()))]);
+        let live = CompactBlock::new(
+            BlockId::new(height, BlockHash::from_bytes([1; 32])),
+            BlockHash::from_bytes([0; 32]),
+            0,
+            vec![tx],
+            CompactChainMetadata {
+                sapling_commitment_tree_size: 0,
+                orchard_commitment_tree_size: 0,
+                ironwood_commitment_tree_size: 0,
+            },
+        )?;
+        assert_eq!(
+            records.required_bodies(std::slice::from_ref(&live))?,
+            BTreeMap::from([(id, Some(first))])
+        );
+        let stored = records.append(live, &mut bodies)?;
+        assert!(bodies.is_empty());
+        assert_eq!(stored.transactions()[0].data.fee_zat, Some(10_000));
+        let events = records.history[0].1.clone();
+        assert!(matches!(
+            events.as_slice(),
+            [
+                (_, TransparentEvent::Spend(_)),
+                (_, TransparentEvent::Receive(_))
+            ]
+        ));
+        let appended = records.display.clone();
+
+        // A restart replays the stored record, whose fee is now known.
+        records.truncate(first - 1)?;
+        records.append(stored, &mut Bodies::new())?;
+        assert_eq!(records.history[0].1, events);
+        assert_eq!(records.display, appended);
+        assert!(appended.is_empty());
         Ok(())
     }
 
