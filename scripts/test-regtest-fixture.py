@@ -170,6 +170,47 @@ source "$1" http://127.0.0.1:1 12
         self.assertEqual(len(set(subnets)), 2)
         self.assertNotIn('10.253.0.0/28', subnets)
 
+    def test_ownership_and_subnet_lookups_bound_every_command_only_when_asked(self):
+        def answer(args, **options):
+            commands.append((args[:3], options['timeout']))
+            if args[0] == 'ip':
+                output = '[{"dst": "10.253.0.16/28"}, {"dst": "default"}]'
+            elif '--format' in args:
+                output = '[{"Subnet": "10.253.0.0/28"}]'
+            elif 'inspect' in args:
+                output = json.dumps([{'Labels': {'io.zinder.fixture.owner': 'owner'}}])
+            else:
+                output = 'resource-id'
+            return subprocess.CompletedProcess(args, 0, stdout=output)
+
+        state = dict(project='fixture', owner='owner')
+        for options, expected in [({}, None), ({'timeout': 7}, 7)]:
+            commands = []
+            with (self.subTest(options=options), patch.object(subprocess, 'run', answer),
+                  patch.object(shutil, 'which', return_value='/usr/sbin/ip')):
+                operator['verify_owner'](state, **options)
+                subnets = operator['fixture_subnets']('10.253.0.0/26', direct_bridge=True, **options)
+                self.assertEqual(sorted(subnets), ['10.253.0.32/28', '10.253.0.48/28'])
+                self.assertEqual([command for command, _ in commands], [
+                    ('docker', 'ps', '-aq'), ('docker', 'container', 'inspect'),
+                    ('docker', 'network', 'ls'), ('docker', 'network', 'inspect'),
+                    ('docker', 'volume', 'ls'), ('docker', 'volume', 'inspect'),
+                    ('docker', 'network', 'ls'), ('docker', 'network', 'inspect'), ('ip', '-j', '-4'),
+                ])
+                self.assertEqual({timeout for _, timeout in commands}, {expected})
+
+    @unittest.skipUnless(os.name == 'posix', 'uses a POSIX shell stand-in for Docker')
+    def test_ownership_check_timeout_stops_a_hung_docker_command(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            docker = Path(scratch) / 'docker'
+            docker.write_text('#!/bin/sh\nexec sleep 60\n')
+            docker.chmod(0o755)
+            started = time.monotonic()
+            with (patch.dict(os.environ, PATH=scratch + os.pathsep + os.environ.get('PATH', '')),
+                  self.assertRaises(subprocess.TimeoutExpired)):
+                operator['verify_owner'](dict(project='fixture', owner='owner'), timeout=0.5)
+            self.assertLess(time.monotonic() - started, 30)
+
     def test_relay_starts_detached_on_each_host(self):
         for platform, direct_bridge, launch_options in [
             ('linux', True, dict(start_new_session=True)),

@@ -79,13 +79,13 @@ def compose(directory, *args):
     return run('docker', 'compose', '-p', directory.name, '-f', str(directory / 'compose.json'), *args)
 
 
-def verify_owner(state):
+def verify_owner(state, *, timeout=None):
     for kind, listing in [('container', ['ps', '-aq']), ('network', ['network', 'ls', '-q']),
                           ('volume', ['volume', 'ls', '-q'])]:
         identifiers = run('docker', *listing, '--filter',
-                          'label=com.docker.compose.project=' + state['project']).split()
+                          'label=com.docker.compose.project=' + state['project'], timeout=timeout).split()
         for identifier in identifiers:
-            resource = json.loads(run('docker', kind, 'inspect', identifier))[0]
+            resource = json.loads(run('docker', kind, 'inspect', identifier, timeout=timeout))[0]
             labels = resource.get('Config', resource).get('Labels', {})
             if labels.get('io.zinder.fixture.owner') != state['owner']:
                 raise RuntimeError('project name is owned by a different fixture instance')
@@ -236,22 +236,22 @@ def start_relay(directory, state, serving=False, direct_bridge=True):
         raise
 
 
-def fixture_subnets(pool, direct_bridge):
+def fixture_subnets(pool, direct_bridge, *, timeout=None):
     pool = ipaddress.ip_network(pool)
     if pool.version != 4 or not pool.is_private or not 16 <= pool.prefixlen <= 27:
         raise ValueError('--subnet-pool must be a private IPv4 /16 through /27')
     occupied = []
-    networks = run('docker', 'network', 'ls', '-q').split()
+    networks = run('docker', 'network', 'ls', '-q', timeout=timeout).split()
     if networks:
         for line in run('docker', 'network', 'inspect', *networks,
-                        '--format', '{{json .IPAM.Config}}').splitlines():
+                        '--format', '{{json .IPAM.Config}}', timeout=timeout).splitlines():
             for config in json.loads(line) or []:
                 if config.get('Subnet'):
                     occupied.append(ipaddress.ip_network(config['Subnet']))
     if direct_bridge:
         if not shutil.which('ip'):
             raise RuntimeError('install iproute2 to check host routes for the fixture bridges')
-        for route in json.loads(run('ip', '-j', '-4', 'route', 'show', 'table', 'all')):
+        for route in json.loads(run('ip', '-j', '-4', 'route', 'show', 'table', 'all', timeout=timeout)):
             if route.get('dst', 'default') != 'default':
                 occupied.append(ipaddress.ip_network(route['dst'], strict=False))
     candidates = list(pool.subnets(new_prefix=28))

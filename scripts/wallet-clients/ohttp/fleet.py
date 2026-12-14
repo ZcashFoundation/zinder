@@ -33,6 +33,7 @@ GATEWAY_PROFILE = ROOT / 'deploy/profiles/ohttp-gateway.env'
 MINER_ADDRESS = fixture.MINER_ADDRESS
 
 SUBNET_POOL = '10.252.0.0/16'
+COMMAND_TIMEOUT = 120
 OWNER_LABEL = 'io.zinder.fixture.owner'
 READERS = ('reader1', 'reader2')
 READERS_ALIAS = 'readers'
@@ -75,7 +76,7 @@ ALTER DEFAULT PRIVILEGES FOR ROLE {WRITER_ROLE} GRANT SELECT ON SEQUENCES TO {RE
 '''
 
 
-def run(*args, timeout=120, stdin_bytes=None):
+def run(*args, timeout=COMMAND_TIMEOUT, stdin_bytes=None):
     return fixture.run(*args, timeout=timeout, stdin_bytes=stdin_bytes)
 
 
@@ -278,7 +279,7 @@ class Fleet:
             return
         try:
             if self._started:
-                fixture.verify_owner(dict(project=self.project, owner=self.owner))
+                fixture.verify_owner(dict(project=self.project, owner=self.owner), timeout=COMMAND_TIMEOUT)
                 self.compose('down', '-v', '--remove-orphans', '--timeout', '10')
             leftovers = self._owned_resources()
             if leftovers:
@@ -327,7 +328,7 @@ class Fleet:
         return path
 
     def _write_model(self):
-        core_subnet, backend_subnet = fixture.fixture_subnets(SUBNET_POOL, True)
+        core_subnet, backend_subnet = fixture.fixture_subnets(SUBNET_POOL, True, timeout=COMMAND_TIMEOUT)
         self._layout = net = layout(core_subnet, backend_subnet)
         passwords = {name: secrets.token_hex(24) for name in ('admin', 'writer', 'reader')}
         host = net['core']['hosts']['postgres']

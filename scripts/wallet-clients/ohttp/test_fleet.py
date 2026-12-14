@@ -185,6 +185,38 @@ class LifecycleTests(unittest.TestCase):
                 instance.close()
         self.assertFalse(any(call.args[:3] == ('docker', 'compose', '-p') and 'down' in call.args
                              for call in run.call_args_list))
+        self.assertEqual({call.kwargs['timeout'] for call in run.call_args_list}, {fleet.COMMAND_TIMEOUT})
+
+    def test_ownership_timeout_keeps_resources_and_still_cleans_up_locally(self):
+        self.directory.mkdir()
+        previous = signal.getsignal(signal.SIGTERM)
+        self.addCleanup(signal.signal, signal.SIGTERM, previous)
+        instance = fleet.Fleet(self.directory)
+        instance._trap_sigterm()
+        instance._secret('reader-password', 'secret\n')
+        instance._started = True
+        hung = subprocess.TimeoutExpired(['docker', 'ps'], fleet.COMMAND_TIMEOUT)
+        with patch.object(fleet.fixture, 'verify_owner', side_effect=hung) as verify, \
+                patch.object(fleet, 'run') as run, patch.object(fleet.Fleet, '_owned_resources') as owned:
+            with self.assertRaises(subprocess.TimeoutExpired) as raised:
+                instance.close()
+        self.assertIs(raised.exception, hung)
+        verify.assert_called_once_with(dict(project=instance.project, owner=instance.owner),
+                                       timeout=fleet.COMMAND_TIMEOUT)
+        run.assert_not_called()
+        owned.assert_not_called()
+        self.assertFalse((self.directory / 'secrets').exists())
+        self.assertIs(signal.getsignal(signal.SIGTERM), previous)
+
+    def test_subnet_selection_and_commands_share_the_command_bound(self):
+        self.directory.mkdir()
+        with patch.object(fleet.fixture, 'fixture_subnets',
+                          return_value=['10.252.1.0/28', '10.252.2.16/28']) as subnets, \
+                patch.object(fleet.fixture, 'run') as run:
+            fleet.Fleet(self.directory)._write_model()
+            fleet.run('docker', 'version')
+        subnets.assert_called_once_with(fleet.SUBNET_POOL, True, timeout=fleet.COMMAND_TIMEOUT)
+        run.assert_called_once_with('docker', 'version', timeout=fleet.COMMAND_TIMEOUT, stdin_bytes=None)
 
 
 # Stands in for curl: records its pid and proxy bypass, then blocks like a hung RPC.
