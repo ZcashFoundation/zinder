@@ -37,7 +37,8 @@ pub type PostgresMempoolEvents =
 #[non_exhaustive]
 pub enum PostgresMempoolFeedError {
     /// The store refused or failed the read. Every stream the read served
-    /// shares the error.
+    /// shares the error, except that a corrupt event ends only the streams
+    /// whose cursor the failed read started from.
     #[error(transparent)]
     Store(Arc<PostgresStoreError>),
     /// The writer has not certified its visible tip within the feed's
@@ -299,6 +300,7 @@ where
         Err(error) => oldest_retained_sequence(error).map(|oldest| oldest.saturating_sub(1)),
     };
     let fetched = fetched.map(|page| EventBatch::from(page.events));
+    let failed_on_a_row = failed_on_a_read_row(&fetched);
     for _ in 0..pending.len() {
         let Some(request) = pending.pop_front() else {
             break;
@@ -306,7 +308,11 @@ where
         if request.reply.is_closed() {
             continue;
         }
-        let reply = if request.can_use_batch(after, opening_epoch) {
+        // A stream past the read's cursor may never reach a damaged row, so
+        // it keeps waiting and reads from its own cursor on a later tick.
+        let reply = if request.can_use_batch(after, opening_epoch)
+            && (request.after == after || !failed_on_a_row)
+        {
             event_reply(request.after, &fetched)
         } else {
             None
@@ -358,6 +364,16 @@ where
         }
         outcome => outcome,
     }
+}
+
+/// Whether a read failed on one of the rows it read rather than on the store,
+/// so the failure belongs only to streams that have to read that row.
+fn failed_on_a_read_row(fetched: &Result<EventBatch, PostgresMempoolFeedError>) -> bool {
+    matches!(
+        fetched,
+        Err(PostgresMempoolFeedError::Store(error))
+            if matches!(error.as_ref(), PostgresStoreError::ArtifactCorrupt { .. })
+    )
 }
 
 /// The reply a request waiting after `after` takes from a batch, or `None`

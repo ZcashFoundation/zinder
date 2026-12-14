@@ -205,6 +205,67 @@ async fn a_tip_subscriber_progresses_while_an_old_cursor_replays_full_or_byte_tr
     Ok(())
 }
 
+/// A replay after sequence 2 that meets corrupt event 3 ends with the
+/// corruption, while a tail after sequence 100, which never reads event 3,
+/// keeps waiting and then streams the next event.
+#[tokio::test(start_paused = true)]
+async fn a_corrupt_event_ends_only_the_streams_that_read_it() -> eyre::Result<()> {
+    let (requests, receiver) = mpsc::channel(4);
+    let mut replies = Vec::new();
+    for after in [2, 100] {
+        let (reply, batch) = oneshot::channel();
+        requests
+            .send(EventRequest {
+                opening_epoch: None,
+                after: Some(after),
+                reply,
+            })
+            .await?;
+        replies.push(batch);
+    }
+    let tail_reads = Arc::new(AtomicUsize::new(0));
+    let reads = Arc::clone(&tail_reads);
+    let task = tokio::spawn(poll_events(receiver, move |after, _| {
+        std::future::ready(match after {
+            Some(2) => Err(store(PostgresStoreError::ArtifactCorrupt {
+                family: zinder_store::ArtifactFamily::MempoolEvent,
+                reason: "mempool event 3 failed to decode".to_owned(),
+            })),
+            // The tail first finds nothing new, then the next event.
+            _ if reads.fetch_add(1, Ordering::Relaxed) == 0 => Ok(page([], false)),
+            _ => Ok(page([101], false)),
+        })
+    }));
+
+    let tail = replies
+        .pop()
+        .ok_or_else(|| eyre::eyre!("missing tail subscriber"))?;
+    let replay = replies
+        .pop()
+        .ok_or_else(|| eyre::eyre!("missing replay subscriber"))?;
+    let replayed = replay.await?;
+    assert!(
+        matches!(
+            &replayed,
+            Err(PostgresMempoolFeedError::Store(error))
+                if matches!(error.as_ref(), PostgresStoreError::ArtifactCorrupt { .. })
+        ),
+        "{replayed:?}"
+    );
+    let tailed = tail.await??;
+    assert_eq!(
+        tailed
+            .iter()
+            .map(|event| event.event_sequence)
+            .collect::<Vec<_>>(),
+        [101]
+    );
+    assert_eq!(tail_reads.load(Ordering::Relaxed), 2);
+    drop(requests);
+    task.await?;
+    Ok(())
+}
+
 #[tokio::test(start_paused = true)]
 async fn idle_streams_share_one_read_per_tick() -> eyre::Result<()> {
     const STREAMS: usize = 200;
