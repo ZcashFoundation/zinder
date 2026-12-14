@@ -144,6 +144,11 @@ sed '/^      - name: Test (unit + integration)$/,/^        run: |$/s/^        ru
 expect_rejected_because "folded reader command" "a folded run" \
   --ci-pr-workflow "$temporary_directory/folded-reader-step.yml"
 
+sed '/^      - name: Test (unit + integration)$/,/^          cargo-nextest nextest run /s/^          cargo-nextest/          exit 0\n          cargo-nextest/' \
+  "$ci_pr_workflow" > "$temporary_directory/skipped-reader-step.yml"
+expect_rejected_because "skipped reader command" "one unconditional nextest command" \
+  --ci-pr-workflow "$temporary_directory/skipped-reader-step.yml"
+
 sed 's/ --ignore-default-filter --run-ignored=all / --run-ignored=all /' \
   "$ci_pr_workflow" > "$temporary_directory/filtered-ci-pr.yml"
 expect_rejected_because \

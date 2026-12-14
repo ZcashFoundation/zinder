@@ -79,8 +79,10 @@ in-memory and `RocksDB` cases with the `test` shards, and the PostgreSQL cases,
 ignored ones included, with the PostgreSQL 18 driver step. Before listing
 the `test` shards together, the script checks that the matrix runs every
 hash partition exactly once. Use a single line or a literal YAML block
-(`run: |`) for these commands. The checker rejects folded blocks because
-folding can change which arguments belong to a command. It fails when an
+(`run: |`) for these commands. Each step must run nextest unconditionally.
+Only the directory creation for the extracted archive may precede it.
+The checker rejects folded blocks because folding can change which
+arguments belong to a command. It fails when an
 engine lacks a shared case another engine runs, when the canonical, chain
 event, or `ChainIndex` family is empty, when a lane omits or wrongly selects a
 case, or when the PostgreSQL step does not test PostgreSQL 18. The wallet

@@ -198,12 +198,42 @@ class LaneArguments(unittest.TestCase):
                 self.assertEqual(outcome.returncode, 2, outcome.stdout)
                 self.assertIn("folded", outcome.stderr)
 
+    def test_shell_commands_cannot_skip_nextest_or_mask_its_exit_status(self):
+        step = self.postgres_step()
+        prefix, run = step.split("        run: ", 1)
+        for body in (
+            f"if false; then\n  {run.strip()}\nfi",
+            f"exit 0\n{run.strip()}",
+            f"{run.strip()} || true",
+            f"{run.strip()}\nexit 0",
+        ):
+            with self.subTest(body=body):
+                edited = prefix + "        run: |\n          " + body.replace("\n", "\n          ") + "\n"
+                outcome = self.lane_args("ci-postgres", self.edited(step, edited))
+                self.assertEqual(outcome.returncode, 2, outcome.stdout)
+
     def test_the_postgres_lane_runs_ignored_tests_of_the_query_package(self):
         outcome = self.lane_args("ci-postgres")
         self.assertEqual(outcome.returncode, 0, outcome.stderr)
         words = outcome.stdout.split("\0")[:-1]
         self.assertEqual(words[:3], ["--profile=ci-postgres", "--run-ignored=all", "-E"])
         self.assertIn(QUERY_PACKAGE.strip(" |"), words[3])
+
+    def test_shell_operators_cannot_hide_in_option_values(self):
+        step = self.postgres_step()
+        remap = '--workspace-remap "${GITHUB_WORKSPACE}"'
+        shard = WORKFLOW.read_text().split("      - name: Test (unit + integration)\n", 1)[1]
+        shard = shard.split("\n\n", 1)[0]
+        self.assertIn(remap, shard)
+        for suffix in ("||true", "&"):
+            for lane, old, new in (
+                ("ci-postgres", step, step.rstrip() + suffix + "\n"),
+                ("ci", shard, shard.replace(remap, remap + suffix)),
+                ("ci", shard, shard.replace(remap, "--workspace-remap " + suffix)),
+            ):
+                with self.subTest(lane=lane, suffix=suffix):
+                    outcome = self.lane_args(lane, self.edited(old, new))
+                    self.assertEqual(outcome.returncode, 2, outcome.stdout)
 
     def test_the_listing_follows_the_run_step(self):
         step = self.postgres_step()

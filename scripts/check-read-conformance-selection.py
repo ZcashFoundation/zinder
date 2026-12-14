@@ -78,7 +78,7 @@ def find_step(lines, name):
     return lines[start:end], lines[jobs[-1]:block_end(lines, jobs[-1], 2)]
 
 
-def run_commands(step):
+def run_command(step):
     runs = [index for index, line in enumerate(step) if line.startswith("        run:")]
     if len(runs) != 1:
         raise SelectionError(f"expected one run in step {step[0].strip()!r}")
@@ -90,7 +90,12 @@ def run_commands(step):
         value = "\n".join(line[10:] for line in body)
     elif any(line.strip() for line in body):
         raise SelectionError("use a literal block (|) for a multiline run")
-    return value.replace("\\\n", " ").splitlines()
+    commands = [line.strip() for line in value.replace("\\\n", " ").splitlines() if line.strip()]
+    if commands and commands[0] == 'mkdir -p "${RUNNER_TEMP}/nextest-extracted"':
+        commands.pop(0)
+    if len(commands) != 1:
+        raise SelectionError("expected one unconditional nextest command after archive setup")
+    return commands[0]
 
 
 def check_partitions(value, step, job):
@@ -113,11 +118,16 @@ def check_partitions(value, step, job):
 
 
 def selection_args(command, step, job):
-    words = shlex.split(command)
+    lexer = shlex.shlex(command, posix=True, punctuation_chars=True)
+    lexer.whitespace_split = True
+    lexer.commenters = ""
+    words = list(lexer)
+    if any(re.fullmatch(r"[();<>|&]+", word) for word in words):
+        raise SelectionError("shell operators can skip nextest or mask a failure")
     tail = next((words[len(prefix):] for prefix in NEXTEST_RUN
                  if tuple(words[:len(prefix)]) == prefix), None)
     if tail is None:
-        return None
+        raise SelectionError("expected an unconditional nextest run")
     selected = []
     words = iter(tail)
     for word in words:
@@ -129,7 +139,7 @@ def selection_args(command, step, job):
                 next(words, None)
         elif option in SELECTION_OPTIONS:
             selected += [word] if separator else [word, next(words, "")]
-        elif word in SELECTION_FLAGS or not word.startswith("-"):
+        elif word in SELECTION_FLAGS:
             selected.append(word)
         else:
             raise SelectionError(f"cannot classify nextest argument {word!r}")
@@ -166,13 +176,10 @@ def postgres_major(step, job):
 def lane_args(workflow, lane):
     name, major = LANE_STEPS[lane]
     step, job = find_step(workflow.read_text().splitlines(), name)
-    selections = [args for command in run_commands(step)
-                  if (args := selection_args(command, step, job)) is not None]
-    if len(selections) != 1:
-        raise SelectionError(f"expected one nextest run in step {name!r}, found {len(selections)}")
+    selected = selection_args(run_command(step), step, job)
     if major is not None and postgres_major(step, job) != major:
         raise SelectionError(f"step {name!r} must test PostgreSQL {major}")
-    return selections[0]
+    return selected
 
 
 def load(path, required):
