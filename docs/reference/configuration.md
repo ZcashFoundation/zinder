@@ -458,10 +458,12 @@ limit each statement.
 
 For ordinary writes, including live appends and replacements, the client
 allows this timeout plus one second for the whole transaction, from pool
-checkout through `COMMIT`. The default is 16 seconds. If the deadline
-expires, Zinder discards the connection. PostgreSQL may have committed the
-write even if the acknowledgement never arrived, so the pool does not
-replay it.
+checkout through `COMMIT`. The default is 16 seconds. Resetting an
+incomplete store allows another 120 seconds for `TRUNCATE`.
+
+If the deadline expires, Zinder discards the connection. PostgreSQL may
+have committed the write even if the acknowledgement never arrived, so
+the pool does not replay it.
 
 Eligible reads can use a single statement when the executing backend already
 enforces a positive timeout at or below the Zinder setting. If the backend

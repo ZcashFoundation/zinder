@@ -1515,6 +1515,44 @@ async fn postgres_mempool_worker_keeps_its_lease_when_a_waiting_write_times_out(
     harness.finish().await
 }
 
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn stalled_certification_cleanup_preserves_the_mempool_commit_error() -> eyre::Result<()> {
+    let url = std::env::var("ZINDER_TEST_POSTGRES_DATABASE_URL")?;
+    let proxy = zinder_testkit::postgres::CommitProxy::start(&url.clone().into()).await?;
+    let mut harness = PostgresMempoolHarness::start_with("stalled_cleanup", |config| {
+        config.pool.database_url = proxy.writer_url();
+        config.pool.ssl_mode = zinder_postgres::PostgresSslMode::Disable;
+        config.pool.statement_timeout = Duration::from_secs(1);
+    })
+    .await?;
+    harness.certify_generation().await?;
+    let (mut client, connection) = tokio_postgres::connect(&url, tokio_postgres::NoTls).await?;
+    let driver = tokio::spawn(connection);
+    let lock = client.transaction().await?;
+    let withheld = proxy.withhold_next_commit_response();
+    harness
+        .source
+        .push_added(synthetic_mempool_source_entry(1)?)?;
+    tokio::time::timeout(Duration::from_secs(5), withheld).await??;
+    lock.batch_execute(&format!(
+        "LOCK TABLE {}.mempool_writer_state IN EXCLUSIVE MODE",
+        harness.config.pool.schema_name
+    ))
+    .await?;
+    let outcome = tokio::time::timeout(Duration::from_secs(7), &mut harness.worker).await;
+    lock.rollback().await?;
+    driver.abort();
+    assert!(matches!(
+        outcome??,
+        Err(zinder_postgres::PostgresStoreError::WriteDeadlineElapsed {
+            operation: "applying postgres mempool delta"
+        })
+    ));
+    harness.writer.release_lease().await?;
+    drop_fixture_schema(&harness.config.pool).await
+}
+
 /// A worker whose leases pass to another writer stops with a lost fence,
 /// even while its node is down.
 #[tokio::test]

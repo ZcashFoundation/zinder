@@ -2167,11 +2167,16 @@ async fn incomplete_construction_reset_truncates_tables() -> Result<()> {
             "CREATE FUNCTION {trigger_schema}.reject_delete() RETURNS trigger LANGUAGE plpgsql
              AS $$ BEGIN RAISE EXCEPTION 'construction reset must truncate'; END $$;
              CREATE TRIGGER reject_delete BEFORE DELETE ON {trigger_schema}.block_header
-             FOR EACH STATEMENT EXECUTE FUNCTION {trigger_schema}.reject_delete();"
+             FOR EACH STATEMENT EXECUTE FUNCTION {trigger_schema}.reject_delete();
+             CREATE FUNCTION {trigger_schema}.slow_reset() RETURNS trigger LANGUAGE plpgsql
+             AS $$ BEGIN PERFORM pg_sleep(2.5); RETURN NULL; END $$;
+             CREATE TRIGGER slow_reset BEFORE TRUNCATE ON {trigger_schema}.block_header
+             FOR EACH STATEMENT EXECUTE FUNCTION {trigger_schema}.slow_reset();"
         ))
         .await?;
 
-    let config = env.writer_config("restart", 2, Duration::from_secs(60));
+    let mut config = env.writer_config("restart", 2, Duration::from_secs(60));
+    config.pool.statement_timeout = Duration::from_secs(1);
     let restarted =
         PostgresCanonicalBuilder::begin_construction(config, plan, CURSOR_AUTH_KEY).await?;
     assert_eq!(

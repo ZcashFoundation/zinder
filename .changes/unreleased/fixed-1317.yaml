@@ -1,5 +1,5 @@
 kind: fixed
-body: Zinder stops during PostgreSQL startup if the login fails, the database is missing, or the role lacks access. Live writes now time out if PostgreSQL stops responding. Restart ingest after a write deadline to read back any commit whose acknowledgement was lost.
+body: Zinder stops during PostgreSQL startup if the login fails, the database is missing, or the role lacks access. Live writes now time out if PostgreSQL stops responding. If ingest stops while waiting for a commit response, restart it to read the published state.
 time: 2026-12-14T11:54:54.671376962Z
 custom:
     Bump: patch

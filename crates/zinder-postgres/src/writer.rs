@@ -2642,7 +2642,7 @@ async fn release_writer_fence(
     let schema = pool.schema_name().to_owned();
     let owner_id = owner_id.to_owned();
     let term = u64_to_i64(lease_term, "lease_term")?;
-    pool.with_bounded_write_transaction(OPERATION, WRITER_LEASE_RELEASE_TIMEOUT, move |txn| {
+    let release = pool.with_write_transaction(OPERATION, move |txn| {
         Box::pin(async move {
             txn.execute_typed(
                 &format!(
@@ -2665,8 +2665,12 @@ async fn release_writer_fence(
             .map_err(|err| PostgresStoreError::sql("releasing PostgreSQL writer leases", &err))?;
             Ok((txn, ()))
         })
-    })
-    .await
+    });
+    tokio::time::timeout(WRITER_LEASE_RELEASE_TIMEOUT, release)
+        .await
+        .map_err(|_| PostgresStoreError::WriteDeadlineElapsed {
+            operation: OPERATION,
+        })?
 }
 
 struct LiveTailPrune {
@@ -2991,7 +2995,9 @@ async fn reset_for_fresh_construction(
     let seg_blocks_i32 = u32_to_i32(init.segment_blocks.max(1), "segment_blocks")?;
     let cursor_auth_key = init.cursor_auth_key;
 
-    pool.with_write_transaction("initializing store_metadata for construction", move |txn| {
+    let operation = "initializing store_metadata for construction";
+    let budget = CONSTRUCTION_RESET_TIMEOUT.saturating_add(pool.write_budget());
+    pool.with_bounded_write_transaction(operation, budget, move |txn| {
         Box::pin(async move {
             verify_and_renew_fence_txn(
                 &txn,

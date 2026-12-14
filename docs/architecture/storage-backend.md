@@ -1064,10 +1064,11 @@ published tip under a new term and recertifies the mempool, so it can observe
 a commit whose acknowledgement was lost. If construction never published a
 ready store, ingest starts construction again.
 
-If a live append, replacement, or mempool write exceeds its
-[client deadline](../reference/configuration.md#postgresql-statement-timeout),
-the writer stops. Its in-memory state may lag a committed transaction.
-Restart ingest to read the published state.
+If the [write deadline](../reference/configuration.md#postgresql-statement-timeout)
+expires before the writer sends `COMMIT`, ingest can reconnect safely.
+If the deadline expires while a live append, replacement, or mempool write
+waits for the commit response, the writer stops. Its in-memory state may
+lag a committed transaction. Restart ingest to read the published state.
 
 The mempool worker holds a separate mempool lease for the same 30 seconds
 and renews it every 10 seconds. Renewals continue while the worker waits for
