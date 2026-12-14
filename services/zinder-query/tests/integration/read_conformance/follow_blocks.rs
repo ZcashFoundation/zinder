@@ -464,6 +464,33 @@ pub(crate) async fn the_settled_family_applies_only_settled_blocks<H: FollowHarn
     endpoint.shut_down().await
 }
 
+/// A height start settles only blocks it applied: nothing before its first
+/// block, and never below its first height.
+pub(crate) async fn a_height_start_settles_only_blocks_it_applied<H: FollowHarness>()
+-> eyre::Result<()> {
+    let chain = ChainFixture::new(Network::ZcashRegtest).extend_blocks(4);
+    let mut harness = H::publish(
+        &CanonicalBaseline::new(&chain)
+            .through(BlockHeight::new(4))
+            .with_settled_tip(BlockHeight::new(2)),
+        &sample_regtest_upgrade_activations(),
+    )?;
+    let (mut endpoint, _writer) = harness.serve_follow(IDLE).await?;
+    let mut above_the_tip = endpoint
+        .follow(Start::FromHeight(5), chain::ChainEventStreamFamily::Visible)
+        .await?;
+    next_idle(&mut above_the_tip).await?;
+    let mut above_the_settled_tip = endpoint
+        .follow(Start::FromHeight(3), chain::ChainEventStreamFamily::Visible)
+        .await?;
+    assert_eq!(
+        next_batch(&mut above_the_settled_tip).await?.steps,
+        applies(&chain, 3, 4)?
+    );
+    drop((above_the_tip, above_the_settled_tip));
+    endpoint.shut_down().await
+}
+
 pub(crate) async fn a_quiet_stream_reports_the_writer_attestation_until_it_expires<
     H: FollowHarness,
 >() -> eyre::Result<()> {

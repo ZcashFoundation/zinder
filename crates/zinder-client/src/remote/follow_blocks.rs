@@ -132,7 +132,9 @@ struct FollowState {
 ///
 /// Blocks extend the last applied block, and a rewind goes below it but
 /// never below a settled tip. A settled tip lies on the applied chain at or
-/// below the last block and never moves back.
+/// below the last block and never moves back. Once the first height is
+/// known, a settled tip is at or above it, so a height start settles nothing
+/// before its first block.
 ///
 /// The server never sends a block below the caller's first height, so a
 /// rewind below that height resumes at it. A height start names that height.
@@ -270,6 +272,15 @@ impl FollowProgress {
 
     fn settle(&mut self, settle: chain::FollowBlocksSettle) -> Result<FollowStep, IndexerError> {
         let settled_tip = block_id_from_message(settle.settled_tip)?;
+        if self
+            .first_height
+            .is_some_and(|first| self.last.is_none() || settled_tip.height < first)
+        {
+            return Err(IndexerError::malformed(
+                "follow_blocks_settle.settled_tip",
+                "settled tip is not a block this stream applied",
+            ));
+        }
         if self
             .last
             .is_some_and(|last| !at_or_above(last, settled_tip))
@@ -528,6 +539,12 @@ mod tests {
             );
         }
         follow.accept(apply(7, 17, 16))?;
+        assert_eq!(
+            malformed_field(&follow.accept(settle(6, 16))),
+            Some("follow_blocks_settle.settled_tip"),
+            "the skip showed that the stream applied nothing below 7"
+        );
+        follow.accept(settle(7, 17))?;
         Ok(())
     }
 
@@ -566,6 +583,36 @@ mod tests {
             "another block at the last height is off the applied chain"
         );
         follow.accept(settle(6, 6))?;
+        Ok(())
+    }
+
+    #[test]
+    fn a_height_start_settles_only_blocks_it_applied() -> Result<(), IndexerError> {
+        let mut follow = from_height(5);
+        for unapplied in [settle(100, 100), settle(4, 4)] {
+            assert_eq!(
+                malformed_field(&follow.accept(unapplied)),
+                Some("follow_blocks_settle.settled_tip"),
+                "nothing is applied before the first block"
+            );
+        }
+        follow.accept(apply(5, 5, 4))?;
+        assert_eq!(
+            malformed_field(&follow.accept(settle(4, 4))),
+            Some("follow_blocks_settle.settled_tip"),
+            "the stream never applied a block below its first height"
+        );
+        follow.accept(settle(5, 5))?;
+        Ok(())
+    }
+
+    #[test]
+    fn a_checkpoint_resume_settles_blocks_it_applied_before() -> Result<(), IndexerError> {
+        let start = FollowStart::Checkpoint(FollowCheckpoint::from_bytes(CHECKPOINT)?);
+        let mut follow = FollowProgress::new(FollowFamily::Visible, &start);
+        follow.accept(settle(4, 4))?;
+        follow.accept(apply(5, 5, 4))?;
+        follow.accept(settle(5, 5))?;
         Ok(())
     }
 
