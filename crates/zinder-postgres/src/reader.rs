@@ -879,11 +879,15 @@ impl PostgresCanonicalSnapshot {
         }
         self.read_compact_point(CompactReadTarget::Height(height))
             .await?
-            .into_encoded(&self.shared, selection)
+            .into_encoded(&self.shared, selection, false)
             .await
     }
 
     /// Reads one pre-encoded compact block for a visible best-chain hash.
+    ///
+    /// `None` when no block of the visible best chain has that hash. A
+    /// best-chain block whose compact block the store does not hold fails
+    /// with [`PostgresStoreError::ArtifactUnavailable`] at its height.
     pub async fn encoded_compact_block_by_hash(
         &self,
         block_hash: BlockHash,
@@ -891,7 +895,7 @@ impl PostgresCanonicalSnapshot {
     ) -> Result<Option<EncodedBlock>, PostgresStoreError> {
         self.read_compact_point(CompactReadTarget::Hash(block_hash))
             .await?
-            .into_encoded(&self.shared, selection)
+            .into_encoded(&self.shared, selection, true)
             .await
     }
 
@@ -2489,8 +2493,15 @@ impl CompactPoint {
         self,
         shared: &PostgresCanonicalShared,
         selection: CompactBlockSpliceSelection,
+        require_resolved_artifact: bool,
     ) -> Result<Option<EncodedBlock>, PostgresStoreError> {
         match self {
+            Self::Missing(height) if require_resolved_artifact => {
+                Err(PostgresStoreError::ArtifactUnavailable {
+                    family: ArtifactFamily::CompactBlock,
+                    height,
+                })
+            }
             Self::Absent | Self::Missing(_) => Ok(None),
             Self::Live(row) => {
                 encode_live_unary_compact_block(&row.compact, &row.proto, selection).map(Some)

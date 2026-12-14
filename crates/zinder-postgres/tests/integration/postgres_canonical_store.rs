@@ -31,7 +31,7 @@ use zinder_segment_store::{
     FsSegmentBlobStore, SegmentBlobError, SegmentBlobKey, SegmentBlobStore, SegmentBlobStoreUsage,
 };
 use zinder_store::{
-    CanonicalBuildBlock, CanonicalReorgPolicy, CanonicalStoreBuildPlan, ChainEvent,
+    ArtifactFamily, CanonicalBuildBlock, CanonicalReorgPolicy, CanonicalStoreBuildPlan, ChainEvent,
     ChainEventStreamFamily, CompactBlockSpliceSelection, EncodedCompactBlockOutput,
     EncodedCompactBlockPayload, EncodedCompactBlockRange, EncodedCompactBlockRangeRequest,
     EventStreamStartPosition, HeightOrder, RawBlobRetention, ShieldedProjectionSelection,
@@ -938,6 +938,149 @@ async fn verify_compact_plan_by_hash(
             .await?
             .is_none()
     );
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn a_resolved_hash_without_its_compact_block_reports_the_block_unavailable() -> Result<()> {
+    let env = PostgresTestEnv::setup("resolved_hash").await?;
+    let activations = sample_regtest_upgrade_activations();
+    let _writer = build_two_segment_store(&env, &activations).await?;
+    let (_, snapshot, _) =
+        PostgresCanonicalReader::open(env.reader_config(activations.network(), false)).await?;
+    remove_settled_and_live_compact_blocks(&env).await?;
+
+    for height in [2, 5] {
+        verify_missing_compact_block_by_hash(&snapshot, height).await?;
+    }
+    let unknown = synthetic_hash(7, 1);
+    assert!(snapshot.compact_block_by_hash(unknown).await?.is_none());
+    for selection in [
+        CompactBlockSpliceSelection::FULL_BLOCK,
+        CompactBlockSpliceSelection::BLOCK_NULLIFIERS,
+    ] {
+        assert!(
+            snapshot
+                .encoded_compact_block_by_hash(unknown, selection)
+                .await?
+                .is_none()
+        );
+        for height in [4, 6] {
+            let by_hash = snapshot
+                .encoded_compact_block_by_hash(synthetic_hash(height, 1), selection)
+                .await?;
+            assert!(by_hash.is_some(), "height {height} must serve by hash");
+            let by_height = snapshot
+                .encoded_compact_block_at(BlockHeight::new(height), selection)
+                .await?;
+            assert_eq!(by_hash, by_height);
+        }
+    }
+    env.cleanup().await
+}
+
+/// Builds heights 1 to 6 with two settled segments, 1 to 2 and 3 to 4, and a
+/// live tail of 5 and 6.
+async fn build_two_segment_store(
+    env: &PostgresTestEnv,
+    activations: &NetworkUpgradeActivations,
+) -> Result<PostgresCanonicalWriter> {
+    let blocks = build_synthetic_chain(activations.network(), 6, 1, true)?;
+    let plan = CanonicalStoreBuildPlan::complete(
+        activations,
+        0,
+        BlockId::new(BlockHeight::new(6), synthetic_hash(6, 1)),
+        RawBlobRetention::All,
+        CanonicalReorgPolicy::new(10)?,
+    )?;
+    let mut builder = PostgresCanonicalBuilder::begin_construction(
+        env.writer_config("builder-resolved-hash", 2, Duration::from_secs(30)),
+        plan,
+        CURSOR_AUTH_KEY,
+    )
+    .await?;
+    builder.bulk_load_blocks(blocks, Vec::new()).await?;
+    let (writer, _) = builder
+        .finish_baseline(
+            BlockId::new(BlockHeight::new(4), synthetic_hash(4, 1)),
+            UnixTimestampMillis::new(1_700_000_010_000),
+            activations,
+        )
+        .await?;
+    Ok(writer)
+}
+
+// Keep both block headers so their hashes still resolve.
+async fn remove_settled_and_live_compact_blocks(env: &PostgresTestEnv) -> Result<()> {
+    let removed_segment = env
+        .count_query(
+            "WITH removed AS (DELETE FROM {schema}.settled_segment_catalog
+                 WHERE start_height <= 2 AND end_height >= 2 RETURNING start_height)
+             SELECT COUNT(*) FROM removed",
+        )
+        .await?;
+    assert_eq!(removed_segment, 1);
+    let newest_segment = env
+        .count_query(
+            "SELECT COUNT(*) FROM {schema}.settled_segment_catalog
+             WHERE start_height > 2 AND end_height = 4",
+        )
+        .await?;
+    assert_eq!(
+        newest_segment, 1,
+        "height 2 must sit below the newest segment"
+    );
+    let removed_live = env
+        .count_query(
+            "WITH removed AS (DELETE FROM {schema}.live_tail_block WHERE height = 5
+                 RETURNING height)
+             SELECT COUNT(*) FROM removed",
+        )
+        .await?;
+    assert_eq!(removed_live, 1);
+    Ok(())
+}
+
+async fn verify_missing_compact_block_by_hash(
+    snapshot: &zinder_postgres::PostgresCanonicalSnapshot,
+    height: u32,
+) -> Result<()> {
+    let hash = synthetic_hash(height, 1);
+    let block_height = BlockHeight::new(height);
+    let is_missing_here = |error: &PostgresStoreError| {
+        matches!(
+            error,
+            PostgresStoreError::ArtifactUnavailable {
+                family: ArtifactFamily::CompactBlock,
+                height: missing,
+            } if *missing == block_height
+        )
+    };
+    let lossless = snapshot.compact_block_by_hash(hash).await;
+    assert!(
+        lossless.as_ref().is_err_and(is_missing_here),
+        "lossless read of height {height} by hash returned {lossless:?}"
+    );
+    for selection in [
+        CompactBlockSpliceSelection::FULL_BLOCK,
+        CompactBlockSpliceSelection::BLOCK_NULLIFIERS,
+    ] {
+        let encoded = snapshot
+            .encoded_compact_block_by_hash(hash, selection)
+            .await;
+        assert!(
+            encoded.as_ref().is_err_and(is_missing_here),
+            "encoded read of height {height} by hash returned {encoded:?}"
+        );
+        assert!(
+            snapshot
+                .encoded_compact_block_at(block_height, selection)
+                .await?
+                .is_none()
+        );
+    }
+    assert!(snapshot.compact_block_at(block_height).await?.is_none());
     Ok(())
 }
 

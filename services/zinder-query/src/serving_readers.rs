@@ -231,6 +231,12 @@ pub trait CanonicalReader: Send + Sync + 'static {
 
     /// Reads one wire-encoded unary compact block by `block_hash` when supported,
     /// resolving the best-chain height and splicing in one storage call.
+    ///
+    /// [`EncodedCompactBlockLookup::NotFound`] when no block of the visible
+    /// best chain has that hash. A best-chain block whose compact block the
+    /// store does not hold fails with [`StorageReadError::ArtifactUnavailable`]
+    /// for [`ArtifactFamily::CompactBlock`] at its height, as
+    /// [`Self::compact_block_by_hash`] does.
     async fn encoded_compact_block_by_hash(
         &self,
         _block_hash: BlockHash,
