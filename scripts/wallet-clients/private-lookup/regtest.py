@@ -25,8 +25,6 @@ FIXTURE = ROOT / 'scripts/regtest-fixture.py'
 SCRATCH = ROOT / '.tmp'
 # Host-built test binaries can require a newer libc than the release image.
 RUNTIME = 'debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0'
-IMAGE = 'ghcr.io/zcashfoundation/zinder@sha256:535509445cacfe147d9a5d7223bbf7f0e61b9297b6856a37588876bcfa2cc58a'
-REVISION = 'dd5747e0bfe677c2a8966a5b3d7f47cd534847a6'
 UNRELATED = 't26ovBdKAJLtrvBsE2QGF4nqBkEuptuPFZz'
 # The fixture pays the test signer at 11 and 12. One coinbase per block from
 # 11 through 10,009 gives the recent bucket one fewer than 10,000 records.
@@ -67,11 +65,16 @@ def watch_input(script, txids, *, address=None, display_txid=None):
     return dict(script=script, markers=markers, display_txid=display_txid)
 
 
-def build(*, publisher_only=False):
-    stage_client()
+def build_environment():
     target = Path(os.environ.get('CARGO_TARGET_DIR', SCRATCH / 'private-lookup-build')).resolve()
     env = dict(os.environ, CARGO_TARGET_DIR=str(target))
     env.setdefault('CARGO_PROFILE_DEV_DEBUG', '0')
+    return target, env
+
+
+def build(*, publisher_only=False):
+    stage_client()
+    target, env = build_environment()
     if not publisher_only:
         subprocess.run(['cargo', 'build', '--locked', '-p', 'zinder-testkit', '--example',
                         'sign_test_spend', '--example', 'print_broadcast_test_address'],
@@ -84,6 +87,15 @@ def build(*, publisher_only=False):
     return target / 'debug'
 
 
+def build_zinder():
+    revision = run('git', 'rev-parse', 'HEAD')
+    require(re.fullmatch('[a-f0-9]{40}', revision), 'no full checkout commit for zinder, pass --image and --revision')
+    target, env = build_environment()
+    env['ZINDER_BUILD_GIT_COMMIT'] = revision
+    subprocess.run(['cargo', 'build', '--locked', '-p', 'zinder', '--bin', 'zinder'], cwd=ROOT, env=env, check=True)
+    return revision, target / 'debug'
+
+
 class Fixture:
     def __init__(self, path, binaries, args):
         self.name = 'zinder-fixture-private-' + secrets.token_hex(6)
@@ -92,16 +104,23 @@ class Fixture:
         self.fixture = [sys.executable, FIXTURE, '--project', self.name, '--state-root', path]
         self.image = args.image
         self.revision = args.revision
+        self.bin_dir = args.bin_dir
         self.ports = args.port_base
-        self.report = {'schema_version': 4, 'network': 'zcash-regtest', 'cases': {}, 'publications': []}
+        self.report = {'schema_version': 5, 'network': 'zcash-regtest', 'cases': {}, 'publications': []}
         self.published_records = None
 
     def start(self):
         images = self.directory.parent / 'images.json'
         images.write_text(json.dumps({'zinder': self.image}))
-        run(*self.fixture, 'up', '--images', images, '--revision', self.revision,
+        mounted = ['--bin-dir', self.bin_dir] if self.bin_dir else []
+        run(*self.fixture, 'up', '--images', images, '--revision', self.revision, *mounted,
             '--port-base', str(self.ports), '--tip', '12', timeout=360)
         ready = self.ready()
+        built = None
+        if self.bin_dir:
+            with (self.bin_dir / 'zinder').open('rb') as binary:
+                built = hashlib.file_digest(binary, 'sha256').hexdigest()
+        require(ready['binaries'].get('zinder', {}).get('sha256') == built, 'the fixture ran a different zinder CLI')
         self.node = ready['node_rpc']
         self.metrics = ready['compat_ops'] + '/metrics'
         require(self.node == f'http://127.0.0.1:{self.ports + 32}' and
@@ -132,7 +151,8 @@ class Fixture:
         self.report['fixture'] = {
             'ready_sha256': sha((self.directory / 'ready.initial.json').read_bytes()),
             'zinder_version': ready['health']['serve']['version'], 'pir_versions': versions,
-            'zinder_revision': ready['zinder_commit'], 'zinder_image': ready['images']['zinder'],
+            'zinder_revision': ready['zinder_commit'], 'zinder_binary_sha256': built,
+            'zinder_image': ready['images']['zinder'],
             'probe_runtime': self.runtime,
             'node_image': ready['node_image'], 'node_build': self.rpc('getinfo')['build'],
             'activation_schedule_sha256': ready['activation_schedule_sha256'],
@@ -311,7 +331,7 @@ class Fixture:
 
     def native_ranges(self):
         totals = Counter()
-        for metric, method, value in self.samples('wallet_query'):
+        for metric, method, value in self.samples('native_index'):
             if method == 'CompactBlocksInRange':
                 totals['calls' if metric == 'zinder_wallet_rpc_requests_total' else 'blocks'] += value
             elif method == 'Transaction' and metric == 'zinder_wallet_rpc_requests_total':
@@ -604,7 +624,7 @@ def main():
     parser.add_argument('--port-base', type=int, default=27400,
                         help='first port in the disposable fixture range (default %(default)s)')
     parser.add_argument('--output', type=Path, help='new report file, defaults to a unique file in .tmp/')
-    parser.add_argument('--image', help='candidate Zinder image, requires --revision')
+    parser.add_argument('--image', help='candidate Zinder image instead of this checkout build, requires --revision')
     parser.add_argument('--revision', help='full candidate commit, requires --image')
     args = parser.parse_args()
     if args.build_publisher:
@@ -615,14 +635,16 @@ def main():
         return
     if bool(args.image) != bool(args.revision) or (args.revision and not re.fullmatch('[a-f0-9]{40}', args.revision)):
         parser.error('pass both --image and a full --revision, or neither')
-    args.image = args.image or IMAGE
-    args.revision = args.revision or REVISION
     os.umask(0o077)
     signal.signal(signal.SIGTERM, lambda *_: sys.exit('interrupted'))
     SCRATCH.mkdir(exist_ok=True)
     output = args.output or SCRATCH / f'private-lookup-{secrets.token_hex(6)}.json'
     if output.exists() or not output.parent.is_dir():
         parser.error('choose a new report file in an existing directory')
+    args.bin_dir = None
+    if not args.image:
+        args.revision, args.bin_dir = build_zinder()
+        args.image = RUNTIME
     binaries = build()
     with tempfile.TemporaryDirectory(dir=SCRATCH) as path:
         fixture = Fixture(Path(path), binaries, args)
