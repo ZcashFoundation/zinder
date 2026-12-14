@@ -1,6 +1,13 @@
 //! The PostgreSQL writer following the Zakura NU8 Regtest fixture chain.
 
-use std::{collections::HashMap, num::NonZeroU32, sync::Arc};
+use std::{
+    collections::{BTreeMap, HashMap},
+    num::NonZeroU32,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+};
 
 use eyre::eyre;
 use parking_lot::Mutex;
@@ -188,6 +195,7 @@ async fn postgres_ingest_adopts_nu8_at_runtime_without_waiting_for_periodic_refr
                 &fixture.cancel,
                 &epoch_tx,
             ),
+            crate::writer::postgres_writer::PostgresTipEvidence::new(&fixture.nodes).0,
         ),
     );
     driven?;
@@ -207,6 +215,194 @@ async fn postgres_ingest_adopts_nu8_at_runtime_without_waiting_for_periodic_refr
     assert_eq!(successor.activation_schedule().revision(), 2);
     successor.release_lease().await?;
     drop_fixture_schema(&config.pool).await
+}
+
+fn v4_coinbase_only_source_block(
+    base_block: &zinder_source::SourceBlock,
+) -> eyre::Result<zinder_source::SourceBlock> {
+    use zebra_chain::{
+        block::{Block, merkle::Root},
+        serialization::{ZcashDeserialize as _, ZcashSerialize as _},
+        transaction::Transaction,
+    };
+
+    let mut reader = base_block.raw_block_bytes.as_slice();
+    let mut parsed = Block::zcash_deserialize(&mut reader)?;
+    let coinbase = parsed
+        .transactions
+        .first()
+        .ok_or_else(|| eyre!("base block has no coinbase"))?;
+    let mut raw_tx = Vec::new();
+    raw_tx.extend_from_slice(&0x8000_0004_u32.to_le_bytes());
+    raw_tx.extend_from_slice(&0x892F_2085_u32.to_le_bytes());
+    let coinbase_input = zebra_chain::transparent::Input::Coinbase {
+        height: zebra_chain::block::Height(base_block.height.value()),
+        data: vec![0],
+        sequence: u32::MAX,
+    };
+    raw_tx.push(1);
+    raw_tx.extend_from_slice(&coinbase_input.zcash_serialize_to_vec()?);
+    raw_tx.push(1);
+    raw_tx.extend_from_slice(
+        &coinbase
+            .outputs()
+            .first()
+            .ok_or_else(|| eyre!("coinbase has no output"))?
+            .zcash_serialize_to_vec()?,
+    );
+    raw_tx.extend_from_slice(&[0; 4 + 4 + 8 + 3]);
+    let v4_coinbase = Transaction::zcash_deserialize(&mut raw_tx.as_slice())?;
+    parsed.transactions = vec![Arc::new(v4_coinbase)];
+    let header = Arc::make_mut(&mut parsed.header);
+    header.merkle_root = parsed.transactions.iter().collect::<Root>();
+    Ok(zinder_source::SourceBlock::from_raw_block_bytes(
+        Network::ZcashRegtest,
+        base_block.height,
+        parsed.zcash_serialize_to_vec()?,
+    )?)
+}
+
+struct V4ActivationFixture {
+    chain: Nu8RegtestChain,
+    below: BlockId,
+    v4_activation_id: BlockId,
+    v4_blocks: BTreeMap<BlockHeight, zinder_source::SourceBlock>,
+    v4_checkpoints: BTreeMap<BlockHeight, CommitmentTreeCheckpoint>,
+}
+
+fn build_v4_activation_fixture() -> eyre::Result<V4ActivationFixture> {
+    let chain = Nu8RegtestChain::load()?;
+    let below_height = BlockHeight::new(NU8_ACTIVATION_HEIGHT.value() - 1);
+    let below_block = chain
+        .source_blocks()
+        .get(&below_height)
+        .ok_or_else(|| eyre!("missing block below NU8"))?;
+    let below = BlockId::new(below_height, below_block.hash);
+    let base_activation = chain
+        .source_blocks()
+        .get(&NU8_ACTIVATION_HEIGHT)
+        .ok_or_else(|| eyre!("missing NU8 activation block"))?;
+    let v4_activation = v4_coinbase_only_source_block(base_activation)?;
+    let v4_activation_id = BlockId::new(NU8_ACTIVATION_HEIGHT, v4_activation.hash);
+    let mut v4_blocks = chain
+        .source_blocks()
+        .range(..NU8_ACTIVATION_HEIGHT)
+        .map(|(height, block)| (*height, block.clone()))
+        .collect::<BTreeMap<_, _>>();
+    v4_blocks.insert(NU8_ACTIVATION_HEIGHT, v4_activation);
+    let v4_checkpoints =
+        Nu8RegtestChain::tree_state_checkpoints_for(&v4_blocks, chain.activations())?;
+    Ok(V4ActivationFixture {
+        chain,
+        below,
+        v4_activation_id,
+        v4_blocks,
+        v4_checkpoints,
+    })
+}
+
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn postgres_ingest_retries_failed_upgrade_refresh_before_v4_activation_block()
+-> eyre::Result<()> {
+    const NU8_BRANCH: u32 = 0x42E1_3092;
+
+    let v4 = build_v4_activation_fixture()?;
+    let pre_nu8 = pre_nu8_activations(&v4.chain)?;
+    let state = Arc::new(Mutex::new((v4.below, (*pre_nu8).clone())));
+    let fail_schedule_reads = Arc::new(AtomicUsize::new(0));
+    let mut fixture = postgres_ingest_fixture(
+        None,
+        "nu8_v4_refresh_retry",
+        CancellationToken::new(),
+        nu8_node_dynamic_with_blocks(
+            &v4.v4_blocks,
+            &v4.v4_checkpoints,
+            &state,
+            Some(Arc::clone(&fail_schedule_reads)),
+        )?,
+    )?;
+    fixture.command_config.runtime_config.reorg_window_blocks = 3;
+    let config = fixture_writer_config(&fixture)?;
+    let writer_config =
+        crate::runtime::canonical_writer_config(&fixture.command_config, Arc::clone(&pre_nu8));
+    let readiness = ComposedReadiness::new(Readiness::default(), &[]);
+    let mut writer = crate::writer::postgres_writer::admit_or_construct_postgres_writer(
+        &fixture.nodes,
+        pre_nu8.as_ref(),
+        &writer_config,
+        config.clone(),
+        (&readiness, &fixture.cancel),
+    )
+    .await?;
+
+    let mut follow_cfg = writer_config.follow;
+    follow_cfg.target_height = Some(NU8_ACTIVATION_HEIGHT);
+    let (epoch_tx, _epoch_rx) = tokio::sync::watch::channel(writer.visible_epoch());
+    let (activations_tx, activations_rx) = tokio::sync::watch::channel(Arc::clone(&pre_nu8));
+    let activations_tx = Arc::new(activations_tx);
+    let drive_state = Arc::clone(&state);
+    let drive_readiness = readiness.clone();
+    let drive_failures = Arc::clone(&fail_schedule_reads);
+    let full_activations = v4.chain.activations().clone();
+    let v4_activation_id = v4.v4_activation_id;
+    let drive = async move {
+        while drive_readiness.runtime_readiness().report().cause != ReadinessCause::Ready {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        drive_failures.store(2, Ordering::SeqCst);
+        *drive_state.lock() = (v4_activation_id, full_activations);
+        Ok::<_, eyre::Report>(())
+    };
+    let (driven, followed) = tokio::join!(
+        drive,
+        crate::writer::postgres_writer::follow_postgres_writer(
+            &mut writer,
+            &fixture.nodes,
+            follow_cfg,
+            (
+                pre_nu8.as_ref(),
+                Some(Arc::clone(&activations_tx)),
+                &readiness,
+                &fixture.cancel,
+                &epoch_tx,
+            ),
+            crate::writer::postgres_writer::PostgresTipEvidence::new(&fixture.nodes).0,
+        ),
+    );
+    driven?;
+    followed?;
+
+    assert_eq!(writer.event_fence().visible_tip(), v4.v4_activation_id);
+    assert_eq!(writer.activation_schedule().revision(), 2);
+    assert_eq!(activations_rx.borrow().as_ref(), v4.chain.activations());
+    writer.release_lease().await?;
+    assert_v4_activation_stored_with_branch(&config, NU8_BRANCH).await?;
+    drop_fixture_schema(&config.pool).await
+}
+
+async fn assert_v4_activation_stored_with_branch(
+    config: &PostgresWriterConfig,
+    expected_branch: u32,
+) -> eyre::Result<()> {
+    let (reader, snapshot, _) = PostgresCanonicalReader::open(reader_config(config)).await?;
+    let stored = snapshot
+        .block_replay_facts_batch(&[NU8_ACTIVATION_HEIGHT])
+        .await?;
+    let facts = stored
+        .into_iter()
+        .next()
+        .flatten()
+        .ok_or_else(|| eyre!("missing stored NU8 activation block"))?;
+    assert_eq!(facts.transactions.len(), 1);
+    assert_eq!(
+        facts.transactions[0].public_facts.consensus_branch_id,
+        Some(ConsensusBranchId::new(expected_branch)),
+        "v4 coinbase at NU8 activation must be decoded under the newly admitted NU8 schedule"
+    );
+    drop(snapshot);
+    drop(reader);
+    Ok(())
 }
 
 /// Checks one stored transaction against the node's answer, and returns
@@ -297,6 +493,16 @@ fn nu8_node_dynamic(
     chain: &Nu8RegtestChain,
     state: &Arc<Mutex<(BlockId, NetworkUpgradeActivations)>>,
 ) -> eyre::Result<JsonRpcTestServer> {
+    let checkpoints = chain.tree_state_checkpoints()?;
+    nu8_node_dynamic_with_blocks(chain.source_blocks(), &checkpoints, state, None)
+}
+
+fn nu8_node_dynamic_with_blocks(
+    source_blocks: &BTreeMap<BlockHeight, zinder_source::SourceBlock>,
+    source_checkpoints: &BTreeMap<BlockHeight, CommitmentTreeCheckpoint>,
+    state: &Arc<Mutex<(BlockId, NetworkUpgradeActivations)>>,
+    fail_schedule_reads: Option<Arc<AtomicUsize>>,
+) -> eyre::Result<JsonRpcTestServer> {
     let genesis = BlockId::new(BlockHeight::new(0), Network::ZcashRegtest.genesis_hash());
     let mut blocks = HashMap::from([(
         "0".to_owned(),
@@ -306,7 +512,7 @@ fn nu8_node_dynamic(
     let genesis_checkpoint =
         CommitmentTreeCheckpoint::new(genesis, 0, CommitmentTreeFrontiers::default());
     for checkpoint in
-        std::iter::once(genesis_checkpoint).chain(chain.tree_state_checkpoints()?.into_values())
+        std::iter::once(genesis_checkpoint).chain(source_checkpoints.values().cloned())
     {
         let payload = checkpoint_json(&checkpoint);
         checkpoints.insert(
@@ -315,7 +521,7 @@ fn nu8_node_dynamic(
         );
         checkpoints.insert(encode_rpc_block_hash_hex(checkpoint.block_id.hash), payload);
     }
-    for (height, block) in chain.source_blocks() {
+    for (height, block) in source_blocks {
         let raw_block = hex::encode(&block.raw_block_bytes);
         blocks.insert(height.value().to_string(), raw_block.clone());
         blocks.insert(encode_rpc_block_hash_hex(block.hash), raw_block);
@@ -330,6 +536,18 @@ fn nu8_node_dynamic(
             )
         }),
         method("getblockchaininfo").reply_with(move |_| {
+            if let Some(failures) = &fail_schedule_reads
+                && failures
+                    .try_update(Ordering::SeqCst, Ordering::SeqCst, |count| {
+                        count.checked_sub(1)
+                    })
+                    .is_ok()
+            {
+                return RpcReply::error_with_code(
+                    -32603,
+                    "injected upgrade schedule refresh failure",
+                );
+            }
             let (tip, activations) = info_state.lock().clone();
             RpcReply::blockchain_info(
                 json!({"pruned": false, "blocks": tip.height.value()}),

@@ -1015,8 +1015,8 @@ impl PostgresFollowState {
                         config.node_failover.as_ref(),
                         (config.request_timeout, cancel),
                     )
-                    .await;
-                Ok(())
+                    .await
+                    .map(|_| ())
             },
             || writer.renew_lease(),
             self.lease_renew_interval,
@@ -1076,6 +1076,71 @@ impl PostgresFollowState {
     }
 }
 
+enum FollowStepInput<T> {
+    Ready(T),
+    Retry,
+    Cancelled,
+}
+
+async fn observe_postgres_tip_and_refresh_schedule(
+    writer: &mut PostgresCanonicalWriter,
+    nodes: &NodeSet<IngestNodeEndpoint>,
+    state: &mut PostgresFollowState,
+    (readiness, config, cancel): (
+        &ComposedReadiness,
+        &crate::CanonicalFollowConfig,
+        &CancellationToken,
+    ),
+) -> Result<FollowStepInput<BlockId>, CanonicalFollowError> {
+    let tip_read = renew_lease_while(
+        source_request(config.request_timeout, cancel, nodes.tip_id()),
+        || writer.renew_lease(),
+        state.lease_renew_interval,
+        &mut state.last_lease_renewal,
+    );
+    let observed_tip = match tip_read.await {
+        Ok(tip) => tip,
+        Err(CanonicalFollowError::Cancelled) => return Ok(FollowStepInput::Cancelled),
+        Err(CanonicalFollowError::Source(source_err)) => {
+            return if recover_postgres_source_failure(
+                writer,
+                source_err,
+                state,
+                (readiness, config, cancel),
+            )
+            .await?
+            {
+                Ok(FollowStepInput::Retry)
+            } else {
+                Ok(FollowStepInput::Cancelled)
+            };
+        }
+        Err(other) => return Err(other),
+    };
+    match state
+        .refresh_upgrade_schedule(writer, nodes, Some(observed_tip), (config, cancel))
+        .await
+    {
+        Ok(()) => Ok(FollowStepInput::Ready(observed_tip)),
+        Err(CanonicalFollowError::Cancelled) => Ok(FollowStepInput::Cancelled),
+        Err(CanonicalFollowError::Source(source_err)) => {
+            if recover_postgres_source_failure(
+                writer,
+                source_err,
+                state,
+                (readiness, config, cancel),
+            )
+            .await?
+            {
+                Ok(FollowStepInput::Retry)
+            } else {
+                Ok(FollowStepInput::Cancelled)
+            }
+        }
+        Err(other) => Err(other),
+    }
+}
+
 pub(crate) async fn follow_postgres_writer(
     writer: &mut PostgresCanonicalWriter,
     nodes: &NodeSet<IngestNodeEndpoint>,
@@ -1109,33 +1174,18 @@ pub(crate) async fn follow_postgres_writer(
         )
         .await?;
         state.tip_evidence.observe();
-        let tip_read = renew_lease_while(
-            source_request(config.request_timeout, cancel, nodes.tip_id()),
-            || writer.renew_lease(),
-            state.lease_renew_interval,
-            &mut state.last_lease_renewal,
-        );
-        let observed_tip = match tip_read.await {
-            Ok(tip) => tip,
-            Err(CanonicalFollowError::Cancelled) => return Ok(()),
-            Err(CanonicalFollowError::Source(source_err)) => {
-                if !recover_postgres_source_failure(
-                    writer,
-                    source_err,
-                    &mut state,
-                    (readiness, &config, cancel),
-                )
-                .await?
-                {
-                    return Ok(());
-                }
-                continue;
-            }
-            Err(other) => return Err(other),
+        let observed_tip = match observe_postgres_tip_and_refresh_schedule(
+            writer,
+            nodes,
+            &mut state,
+            (readiness, &config, cancel),
+        )
+        .await?
+        {
+            FollowStepInput::Ready(tip) => tip,
+            FollowStepInput::Retry => continue,
+            FollowStepInput::Cancelled => return Ok(()),
         };
-        state
-            .refresh_upgrade_schedule(writer, nodes, Some(observed_tip), (&config, cancel))
-            .await?;
         let stepped = step_or_park_postgres_follow_iteration(
             writer,
             nodes,
@@ -1449,12 +1499,13 @@ async fn step_postgres_follow_iteration(
         publish_postgres_follow_epoch(writer, Some(observed_tip), config, readiness, epoch_tx);
         return wait_postgres_at_tip(writer, config.poll_interval, state, cancel).await;
     }
-    if let Some(boundary) = boundary.filter(|boundary| {
+    let next_boundary = boundary.filter(|boundary| {
         visible_tip
             .height
             .next()
-            .is_some_and(|next_height| next_height >= boundary.height)
-    }) {
+            .is_some_and(|h| h >= boundary.height)
+    });
+    if let Some(boundary) = next_boundary {
         return hold_postgres_at_upgrade(
             writer,
             nodes,
@@ -1476,6 +1527,30 @@ async fn step_postgres_follow_iteration(
         )
         .await;
     }
+    commit_or_hold_postgres_append(
+        writer,
+        nodes,
+        source_block,
+        observed_tip,
+        (state, config, activations, readiness, cancel, epoch_tx),
+    )
+    .await
+}
+
+async fn commit_or_hold_postgres_append(
+    writer: &mut PostgresCanonicalWriter,
+    nodes: &NodeSet<IngestNodeEndpoint>,
+    source_block: zinder_source::SourceBlock,
+    observed_tip: BlockId,
+    (state, config, activations, readiness, cancel, epoch_tx): (
+        &mut PostgresFollowState,
+        &crate::CanonicalFollowConfig,
+        &NetworkUpgradeActivations,
+        &ComposedReadiness,
+        &CancellationToken,
+        &watch::Sender<ChainEpoch>,
+    ),
+) -> Result<PostgresStep, CanonicalFollowError> {
     let error = match commit_postgres_live_append(
         writer,
         nodes,

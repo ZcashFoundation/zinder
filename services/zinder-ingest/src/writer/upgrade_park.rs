@@ -120,8 +120,6 @@ struct NodeUpgradeTable {
     /// every follow iteration while the tip stays at or above that height.
     refused_admission: Option<(Arc<NetworkUpgradeActivations>, BlockHeight)>,
     next_read: tokio::time::Instant,
-    /// Whether a read failed since the follower last took the failure.
-    failed_read_untaken: bool,
 }
 
 /// What a due read of the node's upgrade table found.
@@ -131,8 +129,6 @@ pub(crate) enum NodeTableRead {
     NotDue,
     /// The node answered, with a table or without one.
     Answered,
-    /// The read failed and the table read before is kept.
-    Failed,
 }
 
 impl UpgradeSchedules {
@@ -147,7 +143,6 @@ impl UpgradeSchedules {
                 last_refreshed_tip: None,
                 refused_admission: None,
                 next_read: tokio::time::Instant::now(),
-                failed_read_untaken: false,
             }),
         }
     }
@@ -230,15 +225,6 @@ impl UpgradeSchedules {
         );
     }
 
-    /// Whether a read of the node's table failed since the last call.
-    ///
-    /// A failed read is only logged where it happens, and the iteration that
-    /// made it can be dropped before the follower sees it, so the failure is
-    /// kept here until the follower takes it.
-    pub(crate) fn take_failed_read(&self) -> bool {
-        std::mem::take(&mut self.node.lock().failed_read_untaken)
-    }
-
     /// The lowest undecodable activation either table names.
     ///
     /// When both name the same height, the node's table names the branch,
@@ -263,36 +249,41 @@ impl UpgradeSchedules {
     }
 
     /// Reads the node's table again once `interval` has passed since the last
-    /// read or when `observed_tip` differs from the last tip refreshed. A
-    /// failed read keeps the table read before, so a node outage never lifts a
-    /// hold.
+    /// successful read or when `observed_tip` differs from the last tip
+    /// refreshed. A failed read keeps the table read before, so a node outage
+    /// never lifts a hold, and does not advance `last_refreshed_tip` or
+    /// `next_read`, so the next iteration retries the refresh.
     pub(crate) async fn read_node_table_if_due<Source>(
         &self,
         (interval, observed_tip): (Duration, Option<BlockId>),
         source: &Source,
         node_failover: Option<&crate::NodeFailover>,
         (request_timeout, cancel): (Duration, &CancellationToken),
-    ) -> NodeTableRead
+    ) -> Result<NodeTableRead, CanonicalFollowError>
     where
         Source: NodeSource + ?Sized,
     {
         {
-            let mut node = self.node.lock();
+            let node = self.node.lock();
             let now = tokio::time::Instant::now();
             let tip_changed = observed_tip.is_some_and(|tip| node.last_refreshed_tip != Some(tip));
             if now < node.next_read && !tip_changed {
-                return NodeTableRead::NotDue;
-            }
-            node.next_read = now + interval;
-            if let Some(tip) = observed_tip {
-                node.last_refreshed_tip = Some(tip);
+                return Ok(NodeTableRead::NotDue);
             }
         }
         match self
             .read_node_table(source, node_failover, true, (request_timeout, cancel))
             .await
         {
-            Ok(_) => NodeTableRead::Answered,
+            Ok(_) => {
+                let mut node = self.node.lock();
+                node.next_read = tokio::time::Instant::now() + interval;
+                if let Some(tip) = observed_tip {
+                    node.last_refreshed_tip = Some(tip);
+                }
+                drop(node);
+                Ok(NodeTableRead::Answered)
+            }
             Err(error) => {
                 tracing::debug!(
                     target: "zinder::ingest",
@@ -300,8 +291,7 @@ impl UpgradeSchedules {
                     %error,
                     "kept the node's upgrade table read before"
                 );
-                self.node.lock().failed_read_untaken = true;
-                NodeTableRead::Failed
+                Err(error)
             }
         }
     }
@@ -330,10 +320,7 @@ impl UpgradeSchedules {
                 }
                 Ok(())
             }
-            Err(error) => {
-                self.node.lock().failed_read_untaken = true;
-                Err(error)
-            }
+            Err(error) => Err(error),
         }
     }
 
@@ -1190,35 +1177,59 @@ mod tests {
 
     #[tokio::test]
     async fn a_due_table_read_reports_and_keeps_its_failure() -> Result<(), String> {
+        use zinder_core::BlockHash;
         use zinder_testkit::mock_node_source::{MockNodeFault, MockNodeSource};
 
         let schedules = UpgradeSchedules::new(Arc::new(activations(&[(SAPLING_BRANCH, 1)])?));
         let cancel = CancellationToken::new();
         let node = MockNodeSource::empty();
         let timeout = (Duration::from_secs(5), &cancel);
+        let tip = BlockId::new(BlockHeight::new(1), BlockHash::from_bytes([1; 32]));
         assert_eq!(
             schedules
-                .read_node_table_if_due((Duration::ZERO, None), &node, None, timeout)
-                .await,
+                .read_node_table_if_due((Duration::ZERO, Some(tip)), &node, None, timeout)
+                .await
+                .map_err(|err| err.to_string())?,
             NodeTableRead::Answered
         );
-        assert!(!schedules.take_failed_read(), "an answer is no failure");
+        let next_tip = BlockId::new(BlockHeight::new(2), BlockHash::from_bytes([2; 32]));
         node.set_fault(Some(MockNodeFault::unavailable("connection refused")));
-        assert_eq!(
-            schedules
-                .read_node_table_if_due((Duration::from_hours(1), None), &node, None, timeout)
-                .await,
-            NodeTableRead::Failed
-        );
         assert!(
-            schedules.take_failed_read(),
-            "the failure is kept until taken"
+            schedules
+                .read_node_table_if_due(
+                    (Duration::from_hours(1), Some(next_tip)),
+                    &node,
+                    None,
+                    timeout
+                )
+                .await
+                .is_err(),
+            "a failing refresh must return an error"
         );
-        assert!(!schedules.take_failed_read(), "a failure is taken once");
+        node.set_fault(None);
         assert_eq!(
             schedules
-                .read_node_table_if_due((Duration::from_hours(1), None), &node, None, timeout)
-                .await,
+                .read_node_table_if_due(
+                    (Duration::from_hours(1), Some(next_tip)),
+                    &node,
+                    None,
+                    timeout
+                )
+                .await
+                .map_err(|err| err.to_string())?,
+            NodeTableRead::Answered,
+            "a failed refresh must not advance last_refreshed_tip or next_read"
+        );
+        assert_eq!(
+            schedules
+                .read_node_table_if_due(
+                    (Duration::from_hours(1), Some(next_tip)),
+                    &node,
+                    None,
+                    timeout
+                )
+                .await
+                .map_err(|err| err.to_string())?,
             NodeTableRead::NotDue
         );
         Ok(())

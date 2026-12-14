@@ -614,6 +614,7 @@ impl RewoundFollower {
             follow,
             (
                 &self.activations,
+                None,
                 &readiness,
                 &self.fixture.cancel,
                 &epoch_tx,

@@ -794,3 +794,133 @@ async fn a_writer_adopts_a_newly_scheduled_nu8_at_runtime_and_commits_across_act
         chain.activations.as_ref(),
     )
 }
+
+fn v4_coinbase_only_block(base_block: &SourceBlock) -> TestResult<SourceBlock> {
+    use zebra_chain::{
+        block::{Block, merkle::Root},
+        serialization::{ZcashDeserialize as _, ZcashSerialize as _},
+        transaction::Transaction,
+    };
+
+    let mut reader = base_block.raw_block_bytes.as_slice();
+    let mut parsed = Block::zcash_deserialize(&mut reader)?;
+    let coinbase = parsed
+        .transactions
+        .first()
+        .ok_or("base block has no coinbase")?;
+    let mut raw_tx = Vec::new();
+    raw_tx.extend_from_slice(&0x8000_0004_u32.to_le_bytes());
+    raw_tx.extend_from_slice(&0x892F_2085_u32.to_le_bytes());
+    let coinbase_input = zebra_chain::transparent::Input::Coinbase {
+        height: zebra_chain::block::Height(base_block.height.value()),
+        data: vec![0],
+        sequence: u32::MAX,
+    };
+    raw_tx.push(1);
+    raw_tx.extend_from_slice(&coinbase_input.zcash_serialize_to_vec()?);
+    raw_tx.push(1);
+    raw_tx.extend_from_slice(
+        &coinbase
+            .outputs()
+            .first()
+            .ok_or("coinbase has no output")?
+            .zcash_serialize_to_vec()?,
+    );
+    raw_tx.extend_from_slice(&[0; 4 + 4 + 8 + 3]);
+    let v4_coinbase = Transaction::zcash_deserialize(&mut raw_tx.as_slice())?;
+    parsed.transactions = vec![Arc::new(v4_coinbase)];
+    let header = Arc::make_mut(&mut parsed.header);
+    header.merkle_root = parsed.transactions.iter().collect::<Root>();
+    Ok(SourceBlock::from_raw_block_bytes(
+        Network::ZcashRegtest,
+        base_block.height,
+        parsed.zcash_serialize_to_vec()?,
+    )?)
+}
+
+#[tokio::test]
+async fn a_failed_upgrade_table_refresh_on_a_v4_only_activation_block_retries_before_commit()
+-> TestResult {
+    let chain = Nu8Chain::load()?;
+    let below = BlockHeight::new(NU8_ACTIVATION_HEIGHT.value() - 1);
+    let pre_nu8_entries = chain
+        .activations
+        .activations()
+        .iter()
+        .filter(|entry| entry.branch_id != ConsensusBranchId::new(NU8_BRANCH))
+        .cloned()
+        .collect::<Vec<_>>();
+    let pre_nu8 = Arc::new(NetworkUpgradeActivations::new(
+        chain.activations.network(),
+        pre_nu8_entries,
+    )?);
+
+    let base_activation = chain
+        .blocks
+        .get(&NU8_ACTIVATION_HEIGHT)
+        .ok_or("missing NU8 activation block")?;
+    let v4_activation = v4_coinbase_only_block(base_activation)?;
+    let mut v4_blocks = chain
+        .blocks
+        .range(..NU8_ACTIVATION_HEIGHT)
+        .map(|(height, block)| (*height, block.clone()))
+        .collect::<BTreeMap<_, _>>();
+    v4_blocks.insert(NU8_ACTIVATION_HEIGHT, v4_activation.clone());
+    let v4_checkpoints =
+        Nu8RegtestChain::tree_state_checkpoints_for(&v4_blocks, &chain.activations)?;
+
+    let temporary = tempdir()?;
+    let store_path = temporary.path().join("canonical");
+    let (store, source) = chain
+        .published_store_with_activations(below, Arc::clone(&pre_nu8), &store_path)
+        .await?;
+    source.serve_upgrade_schedule((*pre_nu8).clone());
+    source.clear_calls();
+
+    let readiness = ComposedReadiness::new(Readiness::default(), &[]);
+    let cancel = CancellationToken::new();
+    let follower = paused_time_follower(
+        &source,
+        &pre_nu8,
+        NU8_ACTIVATION_HEIGHT,
+        (&readiness, &cancel),
+    );
+    let drive = async {
+        let ready = report_once(&readiness, |cause| *cause == ReadinessCause::Ready).await?;
+        assert_eq!(ready.current_height, Some(below.value()));
+        // Fail the initial refresh on tip change to the v4-only activation
+        // block so we prove the writer retries the refresh instead of decoding
+        // and committing the implicit-branch block under the stale schedule.
+        source.fail_next_upgrade_schedule_reads(2);
+        source.serve_upgrade_schedule((*chain.activations).clone());
+        source.replace_chain(v4_blocks, v4_checkpoints, NU8_ACTIVATION_HEIGHT);
+        Ok::<_, Box<dyn Error>>(())
+    };
+    let (driven, writer_exit) = tokio::join!(drive, follow_canonical_tip(store, follower));
+    driven?;
+    let store = writer_exit?;
+
+    assert_eq!(
+        store.event_fence().visible_tip(),
+        BlockId::new(NU8_ACTIVATION_HEIGHT, v4_activation.hash)
+    );
+    let schedule = store
+        .network_upgrade_schedule()
+        .ok_or("store must carry an admitted activation schedule")?;
+    assert_eq!(schedule.revision(), 2);
+    assert_eq!(schedule.activations(), chain.activations.as_ref());
+
+    let stored = stored_facts(&store)?;
+    let activation_facts = stored
+        .get(&NU8_ACTIVATION_HEIGHT.value())
+        .ok_or("missing stored NU8 activation block")?;
+    assert_eq!(activation_facts.transactions.len(), 1);
+    assert_eq!(
+        activation_facts.transactions[0]
+            .public_facts
+            .consensus_branch_id,
+        Some(ConsensusBranchId::new(NU8_BRANCH)),
+        "v4 coinbase at NU8 activation must be decoded under the newly admitted NU8 schedule"
+    );
+    Ok(())
+}

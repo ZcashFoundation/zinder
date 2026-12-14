@@ -235,7 +235,7 @@ struct FailoverEndpoint {
     /// drops its connection once ingest has read a block but before it
     /// commits.
     fail_storage_after_block_read: Arc<AtomicBool>,
-    /// Fails every upgrade-table read.
+    /// Fails the next upgrade-table read.
     fail_activation_reads: Arc<AtomicBool>,
     /// Whether a block was read since the last storage-mode read.
     block_read_since_storage: Arc<AtomicBool>,
@@ -401,7 +401,7 @@ impl NodeSource for FailoverEndpoint {
         &self,
     ) -> Result<NetworkUpgradeActivations, SourceError> {
         self.answer().await?;
-        if self.fail_activation_reads.load(Ordering::SeqCst) {
+        if self.fail_activation_reads.swap(false, Ordering::SeqCst) {
             return Err(SourceError::NodeUnavailable {
                 reason: "connection refused".to_owned(),
             });

@@ -121,6 +121,7 @@ pub(super) struct RecordingParseableSource {
     switch_back_after_subtree_read: Arc<Mutex<Option<(BlockHeight, PendingChainSwitch)>>>,
     subtree_roots: Arc<Mutex<Vec<(ShieldedProtocol, SourceSubtreeRoot)>>>,
     upgrade_schedule: Arc<Mutex<Option<NetworkUpgradeActivations>>>,
+    fail_upgrade_schedule_reads: Arc<Mutex<usize>>,
 }
 
 /// A best-chain switch the source applies before a later read, after it
@@ -178,6 +179,7 @@ impl RecordingParseableSource {
             switch_back_after_subtree_read: Arc::new(Mutex::new(None)),
             subtree_roots: Arc::new(Mutex::new(Vec::new())),
             upgrade_schedule: Arc::default(),
+            fail_upgrade_schedule_reads: Arc::default(),
         }
     }
 
@@ -185,6 +187,10 @@ impl RecordingParseableSource {
     /// the source reports the table unavailable, as the default source does.
     pub(super) fn serve_upgrade_schedule(&self, schedule: NetworkUpgradeActivations) {
         *self.upgrade_schedule.lock() = Some(schedule);
+    }
+
+    pub(super) fn fail_next_upgrade_schedule_reads(&self, count: usize) {
+        *self.fail_upgrade_schedule_reads.lock() = count;
     }
 
     /// Switches to `switch` when the tree state at `height` is next read.
@@ -314,6 +320,16 @@ impl NodeSource for RecordingParseableSource {
     async fn fetch_network_upgrade_activations(
         &self,
     ) -> Result<NetworkUpgradeActivations, SourceError> {
+        {
+            let mut remaining = self.fail_upgrade_schedule_reads.lock();
+            if *remaining > 0 {
+                *remaining -= 1;
+                drop(remaining);
+                return Err(SourceError::NodeUnavailable {
+                    reason: "injected upgrade schedule refresh failure".to_owned(),
+                });
+            }
+        }
         self.upgrade_schedule
             .lock()
             .clone()

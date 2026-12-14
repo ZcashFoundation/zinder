@@ -843,7 +843,7 @@ where
             let Some(sampled) = control
                 .serve_reads_until(
                     &store,
-                    status.context(),
+                    || status.context(),
                     Box::pin(await_follow_preparation_or_mempool_change(
                         retained_history_sample(&store, &follower, settled_tip),
                         &mut mempool_hydration_changes,
@@ -882,7 +882,7 @@ where
         let Some(tip_read) = control
             .serve_reads_until(
                 &store,
-                status.context(),
+                || status.context(),
                 Box::pin(await_follow_preparation_or_mempool_change(
                     source_request(
                         follower.config.request_timeout,
@@ -909,9 +909,9 @@ where
         // Refresh the node's upgrade table whenever the periodic timer is due
         // or the node's tip changed, and admit any future-only revision before
         // reading or decoding blocks or checkpoints for `observed_tip`.
-        Box::pin(control.serve_reads_until(
+        match Box::pin(control.serve_reads_until(
             &store,
-            status.context(),
+            || status.context(),
             follower.upgrade_schedules.read_node_table_if_due(
                 (DEFAULT_UPGRADE_PARK_RECHECK_INTERVAL, Some(observed_tip)),
                 follower.source,
@@ -919,7 +919,15 @@ where
                 (follower.config.request_timeout, follower.cancel),
             ),
         ))
-        .await;
+        .await
+        {
+            Ok(_) => {}
+            Err(CanonicalFollowError::Source(source_error)) => {
+                recover_from_source_failure!(source_error);
+            }
+            Err(CanonicalFollowError::Cancelled) => return Ok(store),
+            Err(error) => return Err(error),
+        }
         if follower.cancel.is_cancelled() {
             return Ok(store);
         }
@@ -991,13 +999,6 @@ where
             return Ok(store);
         }
 
-        // A failed upgrade-table read is a failed read of the node, so a
-        // commit no longer rests on an archive answer sent before it.
-        if let Some(check) = retained_history.as_mut()
-            && follower.upgrade_schedules.take_failed_read()
-        {
-            check.require_now();
-        }
         // The last check runs after the drain, so no control write, such as
         // an owner checkpoint, runs between the node's answer and the commit.
         let prepared = match prepared {
@@ -1055,7 +1056,7 @@ where
         if prepared.branch_differs_from_admitted() {
             match Box::pin(control.serve_reads_until(
                 &store,
-                status.context(),
+                || status.context(),
                 follower.upgrade_schedules.require_node_table_refresh(
                     (DEFAULT_UPGRADE_PARK_RECHECK_INTERVAL, Some(observed_tip)),
                     follower.source,
@@ -1565,7 +1566,6 @@ where
     })
 }
 
-
 /// Admits the node's latest activation table into the canonical store when it
 /// differs from the admitted schedule and is a future-only revision from
 /// `[node]`.
@@ -1654,18 +1654,13 @@ where
     Source: NodeSource,
 {
     let mut tip_evidence = TipConfirmation::Unconfirmed;
-    let error = match read_follow_iteration(
-        store,
-        follower,
-        status,
-        tip_observation,
-        &mut tip_evidence,
-    )
-    .await
-    {
-        Ok(iteration) => return Ok(iteration),
-        Err(error) => error,
-    };
+    let error =
+        match read_follow_iteration(store, follower, status, tip_observation, &mut tip_evidence)
+            .await
+        {
+            Ok(iteration) => return Ok(iteration),
+            Err(error) => error,
+        };
     let upgrade = classify_preparation_failure(
         error,
         &follower.upgrade_schedules,
