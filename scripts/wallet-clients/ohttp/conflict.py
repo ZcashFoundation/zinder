@@ -5,12 +5,11 @@ import subprocess
 
 from blocks import decode, direct, encode
 from probe import CheckFailed, require
-from transactions import SIGN_TIMEOUT_SECONDS, mature_outputs, sign
+from transactions import ALREADY_IN_CHAIN, SIGN_TIMEOUT_SECONDS, mature_outputs, sign
 
 DUPLICATE_NULLIFIER = 'duplicate nullifier'
 FRESH_REJECTION = -25
 CACHED_REJECTION = -1
-ALREADY_IN_CHAIN = -27
 
 
 def _pending(fleet):

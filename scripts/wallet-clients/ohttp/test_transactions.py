@@ -248,7 +248,8 @@ class CheckTransactionsTests(unittest.TestCase):
 
     def test_correct_route_passes_and_leaves_a_clean_node_two_blocks_higher(self):
         sim = Sim()
-        report = self.run_check(sim)
+        report, mined = self.run_check(sim)
+        self.assertEqual(mined, sim.stale[0])
         self.assertEqual((report['start_height'], report['final_height']), (TIP, TIP + 2))
         self.assertEqual(sim.pending, {})
         self.assertEqual(sim.compose_calls, [('stop', 'replica'), ('start', 'replica')])
@@ -299,7 +300,8 @@ class CheckTransactionsTests(unittest.TestCase):
 
     def test_result_carries_no_transaction_ids_addresses_or_payloads(self):
         sim = Sim()
-        text = json.dumps(self.run_check(sim))
+        report, _ = self.run_check(sim)
+        text = json.dumps(report)
         secrets = [transactions.MINER_ADDRESS] + [u['txid'] for u in sim.utxos]
         for block in sim.blocks.values():
             secrets += [block['hash']] + block['tx'][1:]

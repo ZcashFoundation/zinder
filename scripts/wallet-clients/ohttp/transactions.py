@@ -22,6 +22,7 @@ from probe import CheckFailed, require
 from fleet import MINER_ADDRESS, ROOT
 
 UNAVAILABLE = 14
+ALREADY_IN_CHAIN = -27
 COINBASE_MATURITY = 100
 SIGN_TIMEOUT_SECONDS = 600
 # The gateway also ends an idle poll with OK after LONG_POLL_IDLE_SECS (default 3).
@@ -199,7 +200,8 @@ def check_transactions(fleet, route, signer):
     `route` reaches the gateway through the relay and controls the security
     store's replica; `fleet` names the node and direct readers; `signer` is the
     built `sign_test_spend` example. The node must start with an empty mempool
-    and ends with one again, two blocks higher.
+    and ends with one again, two blocks higher. Keep the mined spend for the
+    optional load check separate from the redacted report.
     """
     start = int(fleet.rpc('getblockcount', []))
     require(not _pending(fleet), 'the node mempool is not empty')
@@ -220,7 +222,8 @@ def check_transactions(fleet, route, signer):
     reopened = _stream_across_block(fleet, route, second, second_txid, 'reopened mempool stream')
     final = int(fleet.rpc('getblockcount', []))
     require(final == start + 2 and not _pending(fleet), 'the node is not clean two blocks higher')
-    return dict(start_height=start, final_height=final, node_pending=0,
-                send=dict(withheld_replica=withheld, accepted=accepted),
-                mempool=dict(observed=observed,
-                             reopened=dict(reopened, first_transaction_absent=True)))
+    report = dict(start_height=start, final_height=final, node_pending=0,
+                  send=dict(withheld_replica=withheld, accepted=accepted),
+                  mempool=dict(observed=observed,
+                               reopened=dict(reopened, first_transaction_absent=True)))
+    return report, raw
