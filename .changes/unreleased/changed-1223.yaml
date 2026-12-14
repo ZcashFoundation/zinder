@@ -1,7 +1,0 @@
-kind: changed
-body: Ingest now refuses, with a typed NetworkUpgradeScheduleConflict error, to open a store when its node activates upgrades differently at or below the store's tip, such as a test fork copied from public Testnet. The store is left unchanged on RocksDB and PostgreSQL. Run such a fork with its own store; above the tip its schedule cannot be told from a node release that announces an upgrade. No migration is required.
-time: 2026-12-13T15:38:40.313772466Z
-custom:
-    Bump: minor
-    PR: "1223"
-    Upgrade: compatible

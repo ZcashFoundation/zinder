@@ -1,7 +1,0 @@
-kind: fixed
-body: 'PostgreSQL stores now serve the Settled chain event stream the way RocksDB stores do: each event covers only the blocks that became settled, Settled cursors resume from the settled tip, and resuming a cursor whose events were pruned returns CHAIN_EVENT_CURSOR_EXPIRED instead of skipping events. Upgrade or roll back by restarting with the desired binary on the same store. No migration or extra downtime is required.'
-time: 2026-12-13T16:22:20.338018741Z
-custom:
-    Bump: patch
-    PR: "1232"
-    Upgrade: compatible

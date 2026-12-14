@@ -1,7 +1,0 @@
-kind: added
-body: The OHTTP compatibility guide identifies dense 10,000-block Mainnet ranges that exceed the client’s response limit. Operators can use the runbook to distinguish gateway refusals from reader refusals and check a deployment before routing wallets through it.
-time: 2026-12-14T04:11:08.241202097Z
-custom:
-    Bump: patch
-    PR: "1296"
-    Upgrade: compatible
