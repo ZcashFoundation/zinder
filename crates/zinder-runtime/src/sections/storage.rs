@@ -324,13 +324,20 @@ pub struct WalletSection {
         skip_serializing_if = "RocksDbResourceBudgetSection::is_empty"
     )]
     pub rocksdb: RocksDbResourceBudgetSection,
+    /// Whether the two address-index families build prefix filters on the
+    /// lock hash; see [`RocksDbResourceBudget::wallet_address_prefix_filter`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub address_prefix_filter: Option<bool>,
 }
 
 impl WalletSection {
     /// Reports whether every field in `[wallet]` is unset.
     #[must_use]
     pub const fn is_empty(&self) -> bool {
-        self.path.is_none() && self.secondary_path.is_none() && self.rocksdb.is_empty()
+        self.path.is_none()
+            && self.secondary_path.is_none()
+            && self.rocksdb.is_empty()
+            && self.address_prefix_filter.is_none()
     }
 
     /// Builds a `[wallet]` projection for a wallet projection writer.
@@ -340,6 +347,7 @@ impl WalletSection {
             path: Some(path),
             secondary_path: None,
             rocksdb: RocksDbResourceBudgetSection::from_resolved(budget),
+            address_prefix_filter: Some(budget.wallet_address_prefix_filter),
         }
     }
 
@@ -354,6 +362,7 @@ impl WalletSection {
             path: Some(path),
             secondary_path: Some(secondary_path),
             rocksdb: RocksDbResourceBudgetSection::from_resolved(budget),
+            address_prefix_filter: Some(budget.wallet_address_prefix_filter),
         }
     }
 }

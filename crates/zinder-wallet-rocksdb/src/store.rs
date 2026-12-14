@@ -939,7 +939,7 @@ impl RocksDbWalletStore {
         // more 0xFF bytes than a key carries after the prefix, so the scan
         // stops at the address boundary instead of stepping over the deleted
         // rows of the addresses after it.
-        let mut read_options = ReadOptions::default();
+        let mut read_options = address_prefix_read_options();
         read_options.set_iterate_upper_bound(
             [
                 address_prefix.as_slice(),
@@ -1096,11 +1096,11 @@ impl RocksDbWalletStore {
         {
             let cache_guard = self.block_hash_cache.state.read();
             let mut last_chunk = None;
-            for row in self
-                .bounded_open
-                .db
-                .iterator_cf(&family, IteratorMode::From(start, Direction::Forward))
-            {
+            for row in self.bounded_open.db.iterator_cf_opt(
+                &family,
+                address_prefix_read_options(),
+                IteratorMode::From(start, Direction::Forward),
+            ) {
                 let (key_bytes, encoded_transaction) = row.map_err(|source| {
                     RocksDbWalletError::rocksdb("address transaction history page scan", source)
                 })?;
@@ -1755,10 +1755,15 @@ pub(crate) struct WalletColumnFamilyOptions {
 
 impl WalletColumnFamilyOptions {
     pub(crate) fn new(block_cache: &Cache, resource_budget: RocksDbResourceBudget) -> Self {
-        let (address_range, address_range_bulk_sst) = wallet_compressed_options(
+        let (mut address_range, mut address_range_bulk_sst) = wallet_compressed_options(
             &point_lookup_table_options(block_cache, ADDRESS_RANGE_BLOCK_SIZE_BYTES),
             resource_budget,
         );
+        if resource_budget.wallet_address_prefix_filter {
+            for options in [&mut address_range, &mut address_range_bulk_sst] {
+                set_address_prefix_extractor(options);
+            }
+        }
         let (outpoint_point_lookup, outpoint_point_lookup_bulk_sst) = wallet_compressed_options(
             &point_lookup_table_options(block_cache, OUTPOINT_POINT_LOOKUP_BLOCK_SIZE_BYTES),
             resource_budget,
@@ -1854,6 +1859,34 @@ fn wallet_compressed_options(
     bulk.set_compression_type(DBCompressionType::Zstd);
     bulk.set_compression_options(ZSTD_COMPRESSION_WINDOW_BITS, ZSTD_COMPRESSION_LEVEL, 0, 0);
     (live, bulk)
+}
+
+/// Bytes of the lock hash every key of the two address-index families
+/// starts with.
+const ADDRESS_INDEX_PREFIX_BYTES: usize = 32;
+
+/// Makes an address-index family's filters record each key's lock hash.
+///
+/// The filters keep the 32-byte lock hash prefix of every key beside the whole
+/// key, so a seek for an address that a file does not hold skips that file
+/// without reading a data block.
+///
+/// `RocksDB` stores the extractor in each file's properties and uses a prefix
+/// filter only in files built with the same extractor, so files written
+/// before the setting was turned on keep answering as they did. Whole-key
+/// filtering stays on, so point reads are unchanged.
+fn set_address_prefix_extractor(options: &mut Options) {
+    options.set_prefix_extractor(rust_rocksdb::SliceTransform::create_fixed_prefix(
+        ADDRESS_INDEX_PREFIX_BYTES,
+    ));
+}
+
+/// Read options for a scan that stays inside one address's key prefix: it
+/// may use the family's prefix filters, when they exist, to skip files.
+fn address_prefix_read_options() -> ReadOptions {
+    let mut options = ReadOptions::default();
+    options.set_prefix_same_as_start(true);
+    options
 }
 
 fn wallet_uncompressed_options(
@@ -3687,6 +3720,9 @@ pub(crate) fn column_family<'db>(
 
 fn validation_read_options() -> ReadOptions {
     let mut options = ReadOptions::default();
+    // Validation scans cross address prefixes, so they never consult the
+    // address families' prefix filters.
+    options.set_total_order_seek(true);
     options.fill_cache(false);
     options.set_readahead_size(2 * 1024 * 1024);
     options
