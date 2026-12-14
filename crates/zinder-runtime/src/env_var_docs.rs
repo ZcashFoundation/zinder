@@ -863,6 +863,26 @@ const OPS_CONTROL_STORAGE_DOCS: &[EnvVarDoc] = &[
         sensitive: false,
         description: "Wallet-serving reader root for immutable wallet-secondary generations. Defaults to `<storage.data_dir>/wallet-secondary/<service>` or `/var/lib/zinder/wallet-secondary/<service>` when all storage paths are omitted; required when explicit storage paths omit it. Must be distinct from every primary and canonical-secondary path.",
     },
+    EnvVarDoc {
+        name: "ZINDER_WALLET__ADDRESS_PREFIX_FILTER",
+        toml_path: "wallet.address_prefix_filter",
+        used_by: &[
+            "zinder-projector",
+            "zinder-query",
+            "zinder-compat-lightwalletd",
+        ],
+        requirement: Requirement::Optional,
+        sensitive: false,
+        description: "When `true`, the wallet's two address-index families (unspent outputs and \
+                      transaction history by address) build prefix filters on the 32-byte lock hash \
+                      every key starts with, so a per-address read skips the files that hold no key \
+                      of that address instead of reading a data block from each. Whole-key filters \
+                      stay on. Files written before it was turned on keep answering as before and \
+                      gain prefix filters as they are flushed, compacted or rebuilt; turning it off \
+                      is equally safe. Set it on the projector and on the wallet-serving readers: \
+                      the projector writes the filters and the readers use them. Defaults to \
+                      `false`.",
+    },
 ];
 
 const WALLET_ROCKSDB_DOCS: [EnvVarDoc; 8] = rocksdb_env_var_docs!(

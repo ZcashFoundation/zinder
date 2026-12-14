@@ -577,8 +577,10 @@ pub fn resolve_projector_config_from_raw(
     )?;
     let canonical_rocksdb_budget =
         resolve_canonical_reader_rocksdb_budget(raw.storage.canonical.rocksdb)?;
-    let wallet_rocksdb_budget =
+    let mut wallet_rocksdb_budget =
         resolve_wallet_projection_writer_rocksdb_budget(raw.wallet.rocksdb)?;
+    wallet_rocksdb_budget.wallet_address_prefix_filter =
+        raw.wallet.address_prefix_filter.unwrap_or(false);
     let reorg_window_blocks = require_nonzero_u32(
         raw.projector
             .reorg_window_blocks

@@ -597,8 +597,10 @@ fn resolve_query_stores(
     storage_engine: StorageEngine,
     config: &mut ZinderConfig,
 ) -> Result<ResolvedQueryStores, QueryConfigError> {
-    let wallet_rocksdb_budget =
+    let mut wallet_rocksdb_budget =
         resolve_wallet_projection_reader_rocksdb_budget(config.wallet.rocksdb.clone())?;
+    wallet_rocksdb_budget.wallet_address_prefix_filter =
+        config.wallet.address_prefix_filter.unwrap_or(false);
     if storage_engine == StorageEngine::Postgres {
         if !config.wallet.is_empty() {
             return Err(ConfigError::invalid(

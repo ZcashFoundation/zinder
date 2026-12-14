@@ -622,6 +622,197 @@ fn bulk_built_hash_keyed_families_carry_partitioned_filters_and_the_rest_do_not(
     Ok(())
 }
 
+#[test]
+fn a_prefix_filtered_wallet_answers_address_reads_exactly_and_skips_files_without_the_address()
+-> Result<(), Box<dyn std::error::Error>> {
+    let temporary = TempDir::new()?;
+    let fixture = wallet_baseline_fixture();
+    let canonical_store = build_ready_canonical_store(&temporary, &fixture)?;
+    let wallet_path = temporary.path().join("wallet");
+    let budget = RocksDbResourceBudget {
+        wallet_address_prefix_filter: true,
+        ..RocksDbResourceBudget::for_local_tests()
+    };
+    let outcome = build_wallet_from_canonical(
+        &canonical_store,
+        &wallet_path,
+        RocksDbWalletBuildOptions {
+            resource_budget: budget,
+            max_secondary_sort_memory_bytes_per_sorter: 128,
+            supported_reorg_depth: 2,
+            ..RocksDbWalletBuildOptions::for_local_tests()
+        },
+    )?;
+
+    // The build's cold validation scans across addresses and the reads below
+    // stay inside one; both answer as the unfiltered contract test expects.
+    assert_store(&outcome, &fixture)?;
+    // The public page reads for an address the files do not hold are
+    // answered by the prefix filters, without reading a data block.
+    let absent = address_between(fixture.address_a, fixture.address_b);
+    let before = page_read_tickers(&outcome.store);
+    assert_eq!(
+        collect_address_unspent_outputs(&outcome.store, absent, NonZeroU16::MIN)?.len(),
+        0
+    );
+    assert_eq!(
+        collect_address_transaction_history(&outcome.store, absent, NonZeroU16::MIN)?.len(),
+        0
+    );
+    let after = page_read_tickers(&outcome.store);
+    assert!(
+        after.filtered >= before.filtered + 2,
+        "both page reads must skip files by prefix: {before:?} -> {after:?}"
+    );
+    assert_eq!(
+        after.data_blocks, before.data_blocks,
+        "no data block may be read"
+    );
+    drop(outcome.store);
+
+    assert!(address_seek_checks_prefix_filters(
+        &wallet_path,
+        fixture.address_a
+    )?);
+    Ok(())
+}
+
+#[test]
+fn a_wallet_built_without_prefix_filters_answers_the_same_once_they_are_turned_on()
+-> Result<(), Box<dyn std::error::Error>> {
+    let temporary = TempDir::new()?;
+    let fixture = wallet_baseline_fixture();
+    let canonical_store = build_ready_canonical_store(&temporary, &fixture)?;
+    let wallet_path = temporary.path().join("wallet");
+    let outcome = build_wallet_from_canonical(
+        &canonical_store,
+        &wallet_path,
+        RocksDbWalletBuildOptions {
+            max_secondary_sort_memory_bytes_per_sorter: 128,
+            supported_reorg_depth: 2,
+            ..RocksDbWalletBuildOptions::for_local_tests()
+        },
+    )?;
+    let expected_source = outcome.report.canonical_source_identity();
+    let expected_outputs =
+        collect_address_unspent_outputs(&outcome.store, fixture.address_a, NonZeroU16::MIN)?;
+    let expected_history =
+        collect_address_transaction_history(&outcome.store, fixture.address_a, NonZeroU16::MIN)?;
+    drop(outcome.store);
+    // Its files carry no prefix filter, so a prefix seek never consults one.
+    assert!(!address_seek_checks_prefix_filters(
+        &wallet_path,
+        fixture.address_a
+    )?);
+
+    let reopened = RocksDbWalletStore::open_ready(
+        &wallet_path,
+        Network::ZcashRegtest,
+        expected_source,
+        RocksDbResourceBudget {
+            wallet_address_prefix_filter: true,
+            ..RocksDbResourceBudget::for_local_tests()
+        },
+    )?;
+
+    assert_eq!(
+        collect_address_unspent_outputs(&reopened, fixture.address_a, NonZeroU16::MIN)?,
+        expected_outputs
+    );
+    assert_eq!(
+        collect_address_transaction_history(&reopened, fixture.address_a, NonZeroU16::MIN)?
+            .iter()
+            .map(|transaction| transaction.key)
+            .collect::<Vec<_>>(),
+        expected_history
+            .iter()
+            .map(|transaction| transaction.key)
+            .collect::<Vec<_>>()
+    );
+    Ok(())
+}
+
+/// Seek-filter skips and data-block reads a wallet store has counted.
+#[derive(Debug)]
+struct PageReadTickers {
+    filtered: u64,
+    data_blocks: u64,
+}
+
+fn page_read_tickers(store: &RocksDbWalletStore) -> PageReadTickers {
+    use rust_rocksdb::statistics::Ticker;
+    PageReadTickers {
+        filtered: store.rocksdb_ticker_count(Ticker::LastLevelSeekFiltered)
+            + store.rocksdb_ticker_count(Ticker::NonLastLevelSeekFiltered),
+        data_blocks: store.rocksdb_ticker_count(Ticker::BlockCacheDataHit)
+            + store.rocksdb_ticker_count(Ticker::BlockCacheDataMiss),
+    }
+}
+
+/// An address that sorts just after the smaller of `first` and `second`
+/// and is neither.
+fn address_between(first: TransparentLockHash, second: TransparentLockHash) -> TransparentLockHash {
+    let mut bytes = first.as_bytes().min(second.as_bytes());
+    bytes[31] = bytes[31].wrapping_add(1);
+    TransparentLockHash::from_bytes(bytes)
+}
+
+/// Reports whether seeking `address` in the wallet consulted a prefix filter.
+///
+/// The seek reads the unspent-by-address family of the wallet at
+/// `wallet_path` for `address`, which it holds. `RocksDB` consults a file's
+/// prefix filter only in files built with the same prefix extractor.
+fn address_seek_checks_prefix_filters(
+    wallet_path: &std::path::Path,
+    address: TransparentLockHash,
+) -> Result<bool, Box<dyn std::error::Error>> {
+    let mut options = rust_rocksdb::Options::default();
+    options.enable_statistics();
+    let families = rust_rocksdb::DB::list_cf(&options, wallet_path)?;
+    let cache = rust_rocksdb::Cache::new_lru_cache(8 * 1024 * 1024);
+    let descriptors = families.iter().map(|name| {
+        let mut family_options = rust_rocksdb::Options::default();
+        family_options.set_block_based_table_factory(
+            &zinder_store::build_point_lookup_block_based_table_factory(&cache),
+        );
+        if name.starts_with("transparent_unspent_output_by_address")
+            || name.starts_with("transparent_address_transaction")
+        {
+            family_options
+                .set_prefix_extractor(rust_rocksdb::SliceTransform::create_fixed_prefix(32));
+        }
+        rust_rocksdb::ColumnFamilyDescriptor::new(name, family_options)
+    });
+    let wallet =
+        rust_rocksdb::DB::open_cf_descriptors_read_only(&options, wallet_path, descriptors, false)?;
+    let family = wallet
+        .cf_handle("transparent_unspent_output_by_address")
+        .ok_or("the address family is absent")?;
+    let mut read_options = rust_rocksdb::ReadOptions::default();
+    read_options.set_prefix_same_as_start(true);
+    let seek_key = WalletAddressUnspentOutputKey::first_at_or_after(address, BlockHeight::new(0));
+    let mut iterator = wallet.raw_iterator_cf_opt(&family, read_options);
+    iterator.seek(seek_key.as_bytes());
+    assert!(
+        iterator
+            .key()
+            .is_some_and(|key| key.starts_with(&address.as_bytes()))
+    );
+    iterator.status()?;
+    // An iterator seek counts each consulted file filter as a match or a
+    // skip, per level kind.
+    let consulted = [
+        rust_rocksdb::statistics::Ticker::LastLevelSeekFiltered,
+        rust_rocksdb::statistics::Ticker::LastLevelSeekFilterMatch,
+        rust_rocksdb::statistics::Ticker::NonLastLevelSeekFiltered,
+        rust_rocksdb::statistics::Ticker::NonLastLevelSeekFilterMatch,
+    ]
+    .into_iter()
+    .map(|ticker| options.get_ticker_count(ticker))
+    .sum::<u64>();
+    Ok(consulted > 0)
+}
+
 /// Reads one numeric field of the family's `rocksdb.aggregated-table-properties`.
 ///
 /// The aggregate sums the family's live SST files and never carries a filter
