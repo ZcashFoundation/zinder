@@ -3678,6 +3678,9 @@ async fn load_headers_map_for_heights(
     schema: &str,
     heights_i64: &[i64],
 ) -> Result<HashMap<BlockHeight, BlockHeaderArtifact>, PostgresStoreError> {
+    if heights_i64.is_empty() {
+        return Ok(HashMap::new());
+    }
     let hdr_sql =
         format!("SELECT height, header_bytes FROM {schema}.block_header WHERE height = ANY($1)");
     let hdr_rows = txn
