@@ -39,3 +39,33 @@ The test checks cleanup on success and after an interrupted start. It uses
 one PostgreSQL instance without TLS and a shared volume for segments. Its
 results cover local reader isolation. Hosted storage latency, an independent
 relay, and a released wallet require [separate qualification](../../../docs/reference/lightwalletd-compatibility.md#behind-an-oblivious-http-gateway).
+
+## Build and test the streaming client
+
+The probe runs as an example of the external
+[ZODL client](https://github.com/zodl-inc/zodl-ohttp/tree/ecf9134b2db8178837fa82f246833d2191b82219/client).
+It uses that library to seal requests, enforce the wallet byte limits, and
+authenticate response chunks. It reports each complete gRPC message as it
+arrives so the test can mine a block while a mempool stream is open.
+If a later chunk fails, the report keeps the messages from earlier
+authenticated chunks, even when they arrived in the same read. It records
+the sealed bytes read and the partial timings without a final status.
+Messages completed in one read share its arrival time. The total time
+includes checking the authenticated end of the stream.
+
+Use Python 3.12 or later and the repository's Rust toolchain on Linux. The
+first build needs network access to download the pinned source archive and
+Cargo dependencies. The build verifies the archive digest, uses the upstream
+lockfiles, and keeps the gateway, relay simulator, and client outside the
+Zinder workspace under `.tmp/ohttp/`. No wallet or Docker daemon is needed
+for these checks.
+
+```bash
+python3 -B scripts/wallet-clients/ohttp/test_probe.py
+python3 -B scripts/wallet-clients/ohttp/probe.py
+```
+
+The client only contacts the simulator named `relay` on the isolated network.
+It fetches a plain key configuration there and never retries a request. This
+setup cannot establish who operates a public relay or how a released wallet
+verifies the gateway's signing key.
