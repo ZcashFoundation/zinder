@@ -374,7 +374,12 @@ async fn pin_on_a_replaced_epoch<H: ReaderHarness>(first_tip: TipRead) -> eyre::
     let refuses_pin = matches!(H::REPLACED_FENCE, ReplacedFence::Invalidated);
     assert_eq!(
         pinned_read
-            .tip_keeps_or_refuses(&mut endpoint.clients, first_tip)
+            .tip_keeps_or_refuses(
+                &mut endpoint.clients,
+                first_tip,
+                None,
+                Some(pinned_read.pin.clone())
+            )
             .await?,
         refuses_pin,
         "first {first_tip:?} read after replacement"
@@ -383,6 +388,9 @@ async fn pin_on_a_replaced_epoch<H: ReaderHarness>(first_tip: TipRead) -> eyre::
         pinned_read.keeps_or_refuses(&mut endpoint.clients).await?,
         refuses_pin
     );
+    pinned_read
+        .tips_keep_or_refuse(&mut endpoint.clients, refuses_pin)
+        .await?;
     // Once a read has found the pinned chain replaced, an unpinned tip read
     // waits for the replacement rather than name the replaced epoch.
     let mut unpinned_client = endpoint.clients.chain.clone();
@@ -656,11 +664,20 @@ impl<'a> PinnedRead<'a> {
         clients: &mut NativeIndexClients,
         refused: bool,
     ) -> eyre::Result<()> {
+        let epoch = Some(self.pinned.chain_epoch_id);
         for tip in [TipRead::Visible, TipRead::Settled] {
-            ensure!(
-                self.tip_keeps_or_refuses(clients, tip).await? == refused,
-                "a {tip:?} read at a pin a block read refused: {refused} disagreed"
-            );
+            for (form, at_epoch_id, at_visible_tip) in [
+                ("at_epoch_id", epoch, None),
+                ("at_visible_tip", None, Some(self.pin.clone())),
+                ("both", epoch, Some(self.pin.clone())),
+            ] {
+                assert_eq!(
+                    self.tip_keeps_or_refuses(clients, tip, at_epoch_id, at_visible_tip)
+                        .await?,
+                    refused,
+                    "{tip:?} with {form}"
+                );
+            }
         }
         Ok(())
     }
@@ -671,13 +688,14 @@ impl<'a> PinnedRead<'a> {
         &self,
         clients: &mut NativeIndexClients,
         tip: TipRead,
+        at_epoch_id: Option<u64>,
+        at_visible_tip: Option<chain::BlockTip>,
     ) -> eyre::Result<bool> {
-        let at_visible_tip = Some(self.pin.clone());
         let answer = match tip {
             TipRead::Visible => clients
                 .chain
                 .visible_tip_block(chain::VisibleTipBlockRequest {
-                    at_epoch_id: None,
+                    at_epoch_id,
                     at_visible_tip,
                 })
                 .await
@@ -685,7 +703,7 @@ impl<'a> PinnedRead<'a> {
             TipRead::Settled => clients
                 .chain
                 .settled_tip_block(chain::SettledTipBlockRequest {
-                    at_epoch_id: None,
+                    at_epoch_id,
                     at_visible_tip,
                 })
                 .await
