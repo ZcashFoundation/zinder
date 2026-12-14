@@ -17,7 +17,7 @@ use tokio_stream::wrappers::ReceiverStream;
 use tonic::Status;
 use zinder_core::{
     BlockHeight, BlockHeightRange, BlockId, BlockSelector, ChainEpoch, CompactBlock,
-    DisplacedBlock, Network,
+    DEFAULT_CHAIN_FRESHNESS_MAX_AGE, DisplacedBlock, Network,
 };
 use zinder_proto::{
     BOUNDED_RANGE_MAX_BLOCKS,
@@ -35,8 +35,10 @@ use super::{
 };
 use crate::{QueryError, WalletQueryApi};
 
-/// Default time a quiet follow stream waits before it sends an `Idle` step.
-pub(super) const DEFAULT_FOLLOW_IDLE_INTERVAL: Duration = Duration::from_secs(10);
+/// Default time a quiet follow stream waits before it sends an `Idle` step:
+/// half the default freshness bound, as [`freshness_max_age`] derives it.
+pub(super) const DEFAULT_FOLLOW_IDLE_INTERVAL: Duration =
+    Duration::from_secs(DEFAULT_CHAIN_FRESHNESS_MAX_AGE.as_secs() / 2);
 
 /// Age past which a reader reports the writer's attestation as `Unknown`:
 /// two idle intervals, so one late observation is tolerated.
@@ -808,6 +810,14 @@ mod tests {
             Some("checkpoint version is unsupported")
         );
         Ok(())
+    }
+
+    #[test]
+    fn the_default_idle_interval_expires_freshness_at_the_published_bound() {
+        assert_eq!(
+            freshness_max_age(DEFAULT_FOLLOW_IDLE_INTERVAL),
+            DEFAULT_CHAIN_FRESHNESS_MAX_AGE
+        );
     }
 
     #[test]

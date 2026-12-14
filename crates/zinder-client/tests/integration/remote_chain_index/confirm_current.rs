@@ -1,0 +1,375 @@
+//! The publication check for a candidate tip against a reader that serves
+//! one chain and relays one writer attestation.
+
+use std::{
+    convert::Infallible,
+    future::{Ready, ready},
+    sync::Arc,
+    task::{Context, Poll},
+    time::{Duration, Instant, SystemTime},
+};
+
+use eyre::{OptionExt as _, Result, eyre};
+use tokio::net::TcpListener;
+use tokio_stream::wrappers::TcpListenerStream;
+use tonic::{
+    Request, Response, Status,
+    body::Body,
+    codegen::{BoxFuture, Service, http},
+    server::{NamedService, UnaryService},
+    transport::Server,
+};
+use zinder_client::{
+    BlockHash, BlockHeight, BlockId, ChainEpochId, ChainFreshness, ChainFreshnessState,
+    IndexerError, Network, RemoteChainIndex, RemoteOpenOptions, TipConfirmation, UpstreamHeights,
+    WithholdReason,
+};
+use zinder_core::wire::encode_rpc_block_hash_hex;
+use zinder_proto::{
+    capabilities::{CHAIN_READ_BLOCK_ID_BY_SELECTOR_V1, CHAIN_READ_VISIBLE_TIP_PIN_V1},
+    status_for_reason,
+    v1::{chain, ops::ErrorReason},
+    wire::{chain_epoch_message, chain_freshness_message},
+};
+use zinder_testkit::ChainFixture;
+
+use super::WalletRevision;
+
+const TIP: u32 = 10;
+
+/// Reader that serves `blocks`, at heights 1 through the tip, and relays
+/// `freshness` in every chain view.
+#[derive(Clone)]
+struct AttestedReader {
+    blocks: Arc<Vec<BlockId>>,
+    chain_view: chain::ChainView,
+}
+
+impl AttestedReader {
+    async fn spawn(chain: &ChainFixture, freshness: ChainFreshness) -> Result<RemoteChainIndex> {
+        let epoch = chain
+            .chain_epoch(ChainEpochId::new(7))
+            .ok_or_eyre("empty fixture chain")?;
+        let reader = Self {
+            blocks: Arc::new(fixture_blocks(chain)),
+            chain_view: chain::ChainView {
+                chain_epoch: Some(chain_epoch_message(epoch)),
+                freshness: Some(chain_freshness_message(&freshness)),
+                ..Default::default()
+            },
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let endpoint = format!("http://{}", listener.local_addr()?);
+        tokio::spawn(
+            Server::builder()
+                .add_service(reader)
+                .serve_with_incoming(TcpListenerStream::new(listener)),
+        );
+        Ok(RemoteChainIndex::connect(RemoteOpenOptions {
+            endpoint,
+            network: Network::ZcashRegtest,
+        })?)
+    }
+
+    fn visible_tip(&self) -> Option<&BlockId> {
+        self.blocks.last()
+    }
+}
+
+impl NamedService for AttestedReader {
+    const NAME: &'static str = chain::chain_index_server::SERVICE_NAME;
+}
+
+impl Service<http::Request<Body>> for AttestedReader {
+    type Response = http::Response<Body>;
+    type Error = Infallible;
+    type Future = BoxFuture<Self::Response, Self::Error>;
+
+    fn poll_ready(&mut self, _: &mut Context<'_>) -> Poll<std::result::Result<(), Self::Error>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn call(&mut self, request: http::Request<Body>) -> Self::Future {
+        let reader = self.clone();
+        Box::pin(async move {
+            Ok(match request.uri().path() {
+                "/zinder.v1.chain.ChainIndex/ServerInfo" => {
+                    tonic::server::Grpc::new(tonic_prost::ProstCodec::default())
+                        .unary(
+                            WalletRevision::WithCapabilities(
+                                zinder_proto::CONTRACT_REVISION,
+                                &[
+                                    CHAIN_READ_BLOCK_ID_BY_SELECTOR_V1,
+                                    CHAIN_READ_VISIBLE_TIP_PIN_V1,
+                                ],
+                            ),
+                            request,
+                        )
+                        .await
+                }
+                "/zinder.v1.chain.ChainIndex/VisibleTipBlock" => {
+                    tonic::server::Grpc::new(tonic_prost::ProstCodec::default())
+                        .unary(VisibleTip(reader), request)
+                        .await
+                }
+                _ => {
+                    tonic::server::Grpc::new(tonic_prost::ProstCodec::default())
+                        .unary(reader, request)
+                        .await
+                }
+            })
+        })
+    }
+}
+
+impl UnaryService<chain::BlockSelectorRequest> for AttestedReader {
+    type Response = chain::BlockIdResponse;
+    type Future = Ready<std::result::Result<Response<Self::Response>, Status>>;
+
+    fn call(&mut self, request: Request<chain::BlockSelectorRequest>) -> Self::Future {
+        let height = match request
+            .into_inner()
+            .selector
+            .and_then(|selector| selector.selector)
+        {
+            Some(chain::block_selector::Selector::Height(height)) => height,
+            Some(chain::block_selector::Selector::Hash(_)) | None => {
+                return ready(Err(Status::invalid_argument("expected a height selector")));
+            }
+        };
+        let served = self
+            .blocks
+            .iter()
+            .find(|block| block.height.value() == height);
+        ready(match served {
+            Some(block) => Ok(Response::new(chain::BlockIdResponse {
+                chain_view: Some(self.chain_view.clone()),
+                block_id: Some(block_id_message(*block)),
+            })),
+            None => Err(status_for_reason(
+                ErrorReason::BlockNotInBestChain,
+                "height is above the visible tip",
+            )),
+        })
+    }
+}
+
+struct VisibleTip(AttestedReader);
+
+impl UnaryService<chain::VisibleTipBlockRequest> for VisibleTip {
+    type Response = chain::VisibleTipBlockResponse;
+    type Future = Ready<std::result::Result<Response<Self::Response>, Status>>;
+
+    fn call(&mut self, _: Request<chain::VisibleTipBlockRequest>) -> Self::Future {
+        ready(Ok(Response::new(chain::VisibleTipBlockResponse {
+            chain_view: Some(self.0.chain_view.clone()),
+            visible_tip_block: self.0.visible_tip().copied().map(block_id_message),
+        })))
+    }
+}
+
+fn block_id_message(block: BlockId) -> chain::BlockId {
+    chain::BlockId {
+        height: block.height.value(),
+        block_hash: encode_rpc_block_hash_hex(block.hash),
+    }
+}
+
+fn fixture_blocks(chain: &ChainFixture) -> Vec<BlockId> {
+    (1..=TIP + 2)
+        .map_while(|height| chain.block_at(BlockHeight::new(height)))
+        .map(|block| BlockId::new(block.height, block.hash))
+        .collect()
+}
+
+fn block_of(chain: &ChainFixture, height: u32) -> Result<BlockId> {
+    let block = chain
+        .block_at(BlockHeight::new(height))
+        .ok_or_else(|| eyre!("fixture has no block at height {height}"))?;
+    Ok(BlockId::new(block.height, block.hash))
+}
+
+fn attested(
+    state: ChainFreshnessState,
+    age: Duration,
+    confirmed: Option<BlockId>,
+) -> ChainFreshness {
+    // The wire carries the observation time in whole milliseconds.
+    let since_epoch = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap_or_default();
+    let observed_at = SystemTime::UNIX_EPOCH
+        + Duration::from_millis(u64::try_from(since_epoch.as_millis()).unwrap_or(u64::MAX));
+    ChainFreshness::observed(
+        state,
+        observed_at,
+        age,
+        confirmed,
+        UpstreamHeights::default(),
+    )
+}
+
+fn main_chain() -> ChainFixture {
+    ChainFixture::new(Network::ZcashRegtest).extend_blocks(TIP)
+}
+
+#[tokio::test]
+async fn a_fresh_writer_confirms_its_tip_until_the_attestation_ages_out() -> Result<()> {
+    let chain = main_chain();
+    let tip = block_of(&chain, TIP)?;
+    let freshness = attested(
+        ChainFreshnessState::Current,
+        Duration::from_secs(2),
+        Some(tip),
+    );
+    let index = AttestedReader::spawn(&chain, freshness).await?;
+
+    let asked_at = Instant::now();
+    let TipConfirmation::Current(confirmation) = index.confirm_current(tip).await? else {
+        return Err(eyre!("a fresh writer's tip was withheld"));
+    };
+
+    assert_eq!(confirmation.tip(), tip);
+    assert_eq!(confirmation.freshness(), freshness);
+    assert!(confirmation.is_valid());
+    // A server stops vouching for an attestation 20 seconds old, and this one
+    // was 2 seconds old when relayed.
+    assert!(confirmation.valid_until() >= asked_at + Duration::from_secs(18));
+    assert!(confirmation.valid_until() <= Instant::now() + Duration::from_secs(18));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_writer_confirmation_higher_on_the_same_chain_confirms_the_candidate() -> Result<()> {
+    let chain = main_chain();
+    let candidate = block_of(&chain, TIP - 2)?;
+    let freshness = attested(
+        ChainFreshnessState::CatchingUp,
+        Duration::from_secs(1),
+        Some(block_of(&chain, TIP)?),
+    );
+    let index = AttestedReader::spawn(&chain, freshness).await?;
+
+    assert!(matches!(
+        index.confirm_current(candidate).await?,
+        TipConfirmation::Current(confirmation) if confirmation.tip() == candidate
+    ));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_reorg_withholds_the_displaced_candidate_and_names_its_replacement() -> Result<()> {
+    let chain = main_chain();
+    let candidate = block_of(&chain, TIP)?;
+    let winner = chain.fork_at(BlockHeight::new(TIP - 1))?.extend_blocks(2);
+    let replacement = block_of(&winner, TIP)?;
+    let freshness = attested(
+        ChainFreshnessState::Current,
+        Duration::from_secs(1),
+        Some(replacement),
+    );
+    let index = AttestedReader::spawn(&winner, freshness).await?;
+
+    assert_eq!(
+        index.confirm_current(candidate).await?,
+        TipConfirmation::Withheld(WithholdReason::Displaced { replacement })
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_stale_writer_withholds_the_candidate() -> Result<()> {
+    let chain = main_chain();
+    let tip = block_of(&chain, TIP)?;
+    for freshness in [
+        attested(
+            ChainFreshnessState::Disconnected,
+            Duration::from_secs(1),
+            None,
+        ),
+        attested(
+            ChainFreshnessState::Current,
+            Duration::from_secs(25),
+            Some(tip),
+        ),
+        ChainFreshness::unknown(),
+    ] {
+        let index = AttestedReader::spawn(&chain, freshness).await?;
+        assert_eq!(
+            index.confirm_current(tip).await?,
+            TipConfirmation::Withheld(WithholdReason::StaleWriter { freshness }),
+            "freshness {freshness:?}"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_candidate_the_server_has_not_reached_is_withheld() -> Result<()> {
+    let chain = main_chain();
+    let served_tip = block_of(&chain, TIP)?;
+    let index = AttestedReader::spawn(
+        &chain,
+        attested(
+            ChainFreshnessState::Current,
+            Duration::from_secs(1),
+            Some(served_tip),
+        ),
+    )
+    .await?;
+
+    let candidate = BlockId::new(BlockHeight::new(TIP + 2), BlockHash::from_bytes([7; 32]));
+    assert_eq!(
+        index.confirm_current(candidate).await?,
+        TipConfirmation::Withheld(WithholdReason::AboveServedTip { served_tip })
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_writer_confirmation_below_the_candidate_leaves_it_unconfirmed() -> Result<()> {
+    let chain = main_chain();
+    let confirmed = block_of(&chain, TIP - 3)?;
+    let index = AttestedReader::spawn(
+        &chain,
+        attested(
+            ChainFreshnessState::CatchingUp,
+            Duration::from_secs(1),
+            Some(confirmed),
+        ),
+    )
+    .await?;
+
+    assert_eq!(
+        index.confirm_current(block_of(&chain, TIP)?).await?,
+        TipConfirmation::Withheld(WithholdReason::Unconfirmed { confirmed })
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_server_without_the_required_capabilities_cannot_run_the_check() -> Result<()> {
+    let endpoint = super::spawn_malformed_event_service::<
+        chain::ChainEventsRequest,
+        chain::ChainEventEnvelope,
+    >(
+        "/zinder.v1.chain.ChainIndex/ChainEvents",
+        Vec::new(),
+        WalletRevision::WithCapabilities(
+            zinder_proto::CONTRACT_REVISION,
+            &[CHAIN_READ_BLOCK_ID_BY_SELECTOR_V1],
+        ),
+    )
+    .await?;
+    let index = RemoteChainIndex::connect(RemoteOpenOptions {
+        endpoint,
+        network: Network::ZcashRegtest,
+    })?;
+
+    let tip = block_of(&main_chain(), TIP)?;
+    assert!(matches!(
+        index.confirm_current(tip).await,
+        Err(IndexerError::FailedPrecondition { .. })
+    ));
+    Ok(())
+}

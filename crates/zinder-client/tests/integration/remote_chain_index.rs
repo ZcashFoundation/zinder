@@ -4,8 +4,10 @@
 )]
 
 mod compact_block_ranges;
+mod confirm_current;
 mod coverage_advertisement;
 mod data_coverage;
+mod preflight;
 mod range_admission;
 mod range_rewind;
 mod snapshot_settlement_ceiling;

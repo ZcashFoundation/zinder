@@ -70,7 +70,9 @@ pub use chain_epoch::{
     ArtifactSchemaVersion, BlockHash, BlockHeight, BlockHeightRange, BlockHeightRangeIter,
     ChainEpoch, ChainEpochId, ChainEpochPin, ChainTipMetadata, Network, UnixTimestampMillis,
 };
-pub use chain_freshness::{ChainFreshness, ChainFreshnessState, UpstreamHeights};
+pub use chain_freshness::{
+    ChainFreshness, ChainFreshnessState, DEFAULT_CHAIN_FRESHNESS_MAX_AGE, UpstreamHeights,
+};
 pub use chain_value_pools::{
     BlockValuePoolBalances, ChainValuePool, ChainValuePools, ChainValuePoolsAtTip, ValuePoolBalance,
 };

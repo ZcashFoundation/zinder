@@ -8,6 +8,10 @@ use std::time::{Duration, SystemTime};
 
 use crate::{BlockHeight, BlockId};
 
+/// Age at which a reader with the default `FollowBlocks` idle interval stops
+/// vouching for the writer's attestation and reports it as `Unknown`.
+pub const DEFAULT_CHAIN_FRESHNESS_MAX_AGE: Duration = Duration::from_secs(20);
+
 /// What the writer last confirmed about its node.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 #[non_exhaustive]

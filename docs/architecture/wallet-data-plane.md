@@ -290,6 +290,20 @@ Only `CURRENT` and `CATCHING_UP` carry the confirmed block. When conditions over
 
 Over `rocksdb` storage, the reader takes the attestation from the writer's ingest-control `WriterStatus`. Over `postgres` storage, the writer publishes it to the `writer_freshness` table every second while it holds the writer lease, and the reader measures its age with the database clock, so the two hosts' clocks do not need to agree. The reader reuses one read of the table for 500 milliseconds and ages it in between. The reader counts an attestation only while its lease term is the current one, so a writer that takes the lease, including a release that publishes no attestation, never inherits its predecessor's. A `postgres` writer exits on a reorg deeper than its window instead of parking, so its readers report `UNKNOWN` once the last attestation expires. Native reads never refuse a stale tip; the client decides from the state.
 
+### Confirm a tip before publishing
+
+A plugin publishes output built through a tip only after `zinder-client`'s `RemoteChainIndex::confirm_current(candidate_tip)` confirms that tip. The call reads the block at the candidate's height with `BlockIdBySelector` and decides from the block and the attestation in the same `ChainView`:
+
+| Result | Condition |
+| --- | --- |
+| `Withheld(Displaced)` | The served chain, or the writer's confirmed block, has another block at the candidate's height. The reason names that block. |
+| `Withheld(AboveServedTip)` | The served chain ends below the candidate, as on a replica that has not caught up. |
+| `Withheld(StaleWriter)` | The attestation confirms no block: its state is neither `CURRENT` nor `CATCHING_UP`, or it is at least 20 seconds old. A server that relays no attestation always lands here. |
+| `Withheld(Unconfirmed)` | The writer's confirmed block is below the candidate, or above it but not on the chain this reader serves. Ask again shortly. |
+| `Current` | The served chain holds the candidate, and the writer confirmed the candidate or a block above it on the same chain. |
+
+When the confirmed block is above the candidate, the client reads it again pinned to the first read's epoch, so both reads see one chain. A `Current` confirmation expires when the attestation turns 20 seconds old, the age at which a reader stops vouching for it. Publish before its `valid_until`, or confirm again.
+
 ## Tree states and subtree roots
 
 `TreeStateAtHeight(height, at_epoch_id)` returns the Sapling, Orchard, and Ironwood note commitment tree states after the block at exactly `height`. The response height always equals the requested height. The server never asks the node.

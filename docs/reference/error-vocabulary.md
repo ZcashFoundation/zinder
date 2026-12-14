@@ -67,6 +67,8 @@ than the wire disposition:
 
 A `FollowBlocks` stream resolves forks on the server, so a reorg arrives as a `Rewind` step rather than an error. A stream that drops or fails with `RetryWithBackoff` resumes from the last checkpoint the caller saved. `RESNAPSHOT_REQUIRED` is the one error that discards followed state.
 
+`IndexerError::IncompatibleServer` has no wire reason. A handle from `RemoteChainIndex::connect_and_preflight` raises it when the server, or a replacement channel's server, lacks a required capability or speaks a contract revision older than the client supports. It lists every shortfall at once, and its policy is `OperatorActionRequired`.
+
 ```rust
 use zinder_client::{IndexerError, RetryPolicy};
 
