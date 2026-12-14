@@ -191,13 +191,10 @@ pub async fn probe_ready_store(
         .read_typed("probing store_metadata ready flag", &sql, &[])
         .await?;
     // An absent row reads as no row, or as one row of NULL columns.
-    let Some((schema_ver, stored_net, ready)) = rows.first().and_then(|row| {
-        Some((
-            row.get::<_, Option<i32>>(0)?,
-            row.get::<_, Option<String>>(1)?,
-            row.get::<_, Option<bool>>(2)?,
-        ))
-    }) else {
+    let Some((schema_ver, row)) = rows
+        .first()
+        .and_then(|row| Some((row.get::<_, Option<i32>>(0)?, row)))
+    else {
         return Ok(false);
     };
     if schema_ver != CANONICAL_SCHEMA_FORMAT_VERSION {
@@ -205,6 +202,14 @@ pub async fn probe_ready_store(
             "unsupported postgres canonical schema_version {schema_ver} != {CANONICAL_SCHEMA_FORMAT_VERSION}"
         )));
     }
+    let (Some(stored_net), Some(ready)) = (
+        row.get::<_, Option<String>>(1),
+        row.get::<_, Option<bool>>(2),
+    ) else {
+        return Err(PostgresStoreError::admission(
+            "postgres store_metadata has no network or ready flag",
+        ));
+    };
     if stored_net != expected_net {
         return Err(PostgresStoreError::admission(format!(
             "postgres store network '{stored_net}' != expected '{expected_net}'"

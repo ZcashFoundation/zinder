@@ -1461,6 +1461,7 @@ where
             }
             let pair = self.serving_pair_slot.capture_ephemeral();
             serving_read::read_ephemeral_pair(&self.serving_pair_slot, pair, |pair| async move {
+                Self::confirm_cached_epoch(&pair, None).await?;
                 Ok(ServedTipSnapshot {
                     chain_epoch: pair.chain_epoch(),
                     block_time_unix_seconds: pair.visible_tip_block_time().await?,

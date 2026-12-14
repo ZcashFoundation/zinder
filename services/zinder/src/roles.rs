@@ -226,6 +226,9 @@ pub struct RoleDefinition {
     pub readiness: ReadinessRule,
     /// Whether the role reports the wallet chain it serves.
     pub reports_served_chain: bool,
+    /// Whether the role advertises capabilities on its `/healthz`. The
+    /// supervisor asks such a role again until it lists some.
+    pub advertises_capabilities: bool,
     /// How a launch plan configures the role.
     pub config: RoleConfig,
 }
@@ -273,6 +276,7 @@ impl ServiceRole {
                 exit_policy: ExitPolicy::StopDeployment,
                 readiness: ReadinessRule::FollowsFailureScope,
                 reports_served_chain: false,
+                advertises_capabilities: true,
                 config: RoleConfig {
                     sections: &[RoleSection::Ingest, RoleSection::Retention],
                     serves: Some(InternalEndpoint::IngestControl),
@@ -304,6 +308,7 @@ impl ServiceRole {
                 exit_policy: ExitPolicy::StopDeployment,
                 readiness: ReadinessRule::FollowsFailureScope,
                 reports_served_chain: false,
+                advertises_capabilities: false,
                 config: RoleConfig {
                     sections: &[RoleSection::Projector, RoleSection::ProjectorControl],
                     serves: None,
@@ -340,6 +345,7 @@ impl ServiceRole {
                 exit_policy: ExitPolicy::Restart,
                 readiness: ReadinessRule::FollowsFailureScope,
                 reports_served_chain: false,
+                advertises_capabilities: false,
                 config: RoleConfig {
                     sections: &[RoleSection::Materializer, RoleSection::Retention],
                     serves: None,
@@ -372,6 +378,7 @@ impl ServiceRole {
                 exit_policy: ExitPolicy::StopDeployment,
                 readiness: ReadinessRule::FollowsFailureScope,
                 reports_served_chain: true,
+                advertises_capabilities: true,
                 config: RoleConfig {
                     sections: &[RoleSection::Query],
                     serves: Some(InternalEndpoint::WalletQuery),
@@ -407,6 +414,7 @@ impl ServiceRole {
                 exit_policy: ExitPolicy::RestartBesideCoreReader,
                 readiness: ReadinessRule::Always,
                 reports_served_chain: true,
+                advertises_capabilities: false,
                 config: RoleConfig {
                     sections: &[RoleSection::Compat],
                     serves: None,
@@ -438,6 +446,7 @@ impl ServiceRole {
                 exit_policy: ExitPolicy::RestartBesideCoreReader,
                 readiness: ReadinessRule::FollowsFailureScope,
                 reports_served_chain: false,
+                advertises_capabilities: true,
                 config: RoleConfig {
                     sections: &[RoleSection::Explorer],
                     serves: Some(InternalEndpoint::ExplorerQuery),
@@ -471,6 +480,7 @@ impl ServiceRole {
                     exit_policy: ExitPolicy::RestartBesideCoreReader,
                     readiness: ReadinessRule::FollowsFailureScope,
                     reports_served_chain: false,
+                    advertises_capabilities: false,
                     config: RoleConfig {
                         sections: &[RoleSection::Cipherscan],
                         serves: None,
