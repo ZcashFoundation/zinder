@@ -184,6 +184,35 @@ class LaneArguments(unittest.TestCase):
         self.assertEqual(outcome.returncode, 0, outcome.stderr)
         self.assertEqual(outcome.stdout.split("\0")[:-1], ["--profile=ci"])
 
+    def test_required_steps_cannot_inherit_or_replace_their_shell(self):
+        steps = (
+            ("ci", "test", "Test (unit + integration)"),
+            ("ci-postgres", "test-tiers", "Test (PostgreSQL 18 driver)"),
+            ("ci", "test-tiers", "Check configured nextest selectors"),
+            ("ci", "dependencies", "Test read conformance selection policy"),
+            ("ci", "dependencies", "Test deployment admission"),
+        )
+        workflow = WORKFLOW.read_text()
+        shell = "bash -c 'true' {0}"
+        for lane, job, name in steps:
+            header = f"      - name: {name}\n"
+            pinned = header + "        shell: bash\n"
+            self.assertEqual(workflow.count(pinned), 1)
+            for scope, key, indent in (("job", f"  {job}:\n", "    "), ("workflow", "jobs:\n", "")):
+                with self.subTest(step=name, scope=scope):
+                    defaults = f'{indent}defaults:\n{indent}  run:\n{indent}    shell: "{shell}"\n'
+                    override = key + defaults if indent else defaults + key
+                    path = self.edited(key, override)
+                    control = self.lane_args(lane, path)
+                    self.assertEqual(control.returncode, 0, control.stderr)
+                    path.write_text(path.read_text().replace(pinned, header))
+                    outcome = self.lane_args(lane, path)
+                    self.assertEqual(outcome.returncode, 2, outcome.stdout)
+                    self.assertIn("shell: bash", outcome.stderr)
+            with self.subTest(step=name, scope="step"):
+                path = self.edited(pinned, f'{header}        shell: "{shell}"\n')
+                self.assertEqual(self.lane_args(lane, path).returncode, 2)
+
     def test_comments_after_run_cannot_hide_step_conditions(self):
         step = self.postgres_step()
         original = self.lane_args("ci-postgres")

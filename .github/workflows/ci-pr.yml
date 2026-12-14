@@ -284,6 +284,7 @@ jobs:
           path: ${{ runner.temp }}/nextest-archive
 
       - name: Test (unit + integration)
+        shell: bash
         env:
           SHARD: ${{ matrix.shard }}
         run: |
@@ -390,6 +391,7 @@ jobs:
           echo "NEXTEST_EXTRACTED=${extracted}" >> "${GITHUB_ENV}"
 
       - name: Check configured nextest selectors
+        shell: bash
         env:
           NEXTEST_ARCHIVE_FILE: ${{ runner.temp }}/nextest-archive/nextest.tar.zst
         run: scripts/test-nextest-selectors.sh
@@ -402,6 +404,7 @@ jobs:
             --writer "${RUNNER_TEMP}/nextest-archive/wallet-reader-fixture"
 
       - name: Test (PostgreSQL 18 driver)
+        shell: bash
         env:
           ZINDER_TEST_POSTGRES_DATABASE_URL: postgresql://zinder_bench:zinder_bench_ci_only@127.0.0.1:5432/zinder_bench
         run: archived-nextest run --profile=ci-postgres --run-ignored=all -E 'package(=zinder-bench) | package(=zinder-postgres) | package(=zinder-compat-lightwalletd) | package(=zinder-ingest) | package(=zinder-explorer) | package(=zinder-query)'
@@ -473,6 +476,7 @@ jobs:
         run: python3 -B scripts/test-crate-file-boundary.py
 
       - name: Test read conformance selection policy
+        shell: bash
         run: python3 -B scripts/test-read-conformance-selection.py
 
       - name: Lint runbook shell blocks
@@ -521,6 +525,7 @@ jobs:
         run: scripts/test-release-sbom.sh
 
       - name: Test deployment admission
+        shell: bash
         run: scripts/test-deployment-admission.sh
 
       - name: Test native systemd listener defaults

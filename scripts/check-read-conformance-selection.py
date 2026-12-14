@@ -32,6 +32,7 @@ CHECK_STEPS = {
     "Test read conformance selection policy": (
         "dependencies", "python3 -B scripts/test-read-conformance-selection.py"
     ),
+    "Test deployment admission": ("dependencies", "scripts/test-deployment-admission.sh"),
 }
 # Every engine registers these through `shared_reader_conformance!`, and they
 # must not be empty.
@@ -98,8 +99,11 @@ def find_step(lines, name, job_name):
         raise SelectionError(f"expected one step named {name!r}, found {len(starts)}")
     start = starts[0]
     step = lines[start:block_end(lines, start, 6)]
-    if any(key in {"if", "continue-on-error", "shell"} for key, _ in mapping_fields(step, 8)):
+    fields = list(mapping_fields(step, 8))
+    if any(key in {"if", "continue-on-error"} for key, _ in fields):
         raise SelectionError(f"step {name!r} must run unconditionally and fail its job on errors")
+    if [line for key, line in fields if key == "shell"] != ["        shell: bash"]:
+        raise SelectionError(f"step {name!r} must set shell: bash explicitly")
     jobs = [index for index in range(start) if re.fullmatch(r"  [A-Za-z0-9_-]+:", lines[index])]
     if not jobs or lines[jobs[-1]] != f"  {job_name}:":
         raise SelectionError(f"step {name!r} must run in {job_name}")

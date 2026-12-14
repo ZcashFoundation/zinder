@@ -142,6 +142,12 @@ for step in 'Check configured nextest selectors' 'Test read conformance selectio
   done
 done
 
+sed -e '/^  test:$/a\    defaults:\n      run:\n        shell: "bash -c true {0}"' \
+    -e '/^      - name: Test (unit + integration)$/,/^        env:$/ { /^        shell: bash$/d; }' \
+    "$ci_pr_workflow" > "$temporary_directory/inherited-reader-shell.yml"
+expect_rejected_because "a shard with an inherited shell" "must set shell: bash explicitly" \
+  --ci-pr-workflow "$temporary_directory/inherited-reader-shell.yml"
+
 sed '/^      - name: Test (PostgreSQL 18 driver)$/,/^        run: /s/^        run: .*/&\n      # Driver\n        if: false/' \
   "$ci_pr_workflow" > "$temporary_directory/disabled-postgres-driver.yml"
 expect_rejected_because "disabled PostgreSQL driver after a comment" "must run unconditionally" \
