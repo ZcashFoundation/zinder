@@ -207,7 +207,7 @@ impl ColdTransactionSource {
         let bytes = match prefetch {
             Some(prefetch) => {
                 self.reads
-                    .mined_transaction_bytes_after_prefetch(&self.node, mined, prefetch)
+                    .mined_transaction_bytes_after_prefetch(&self.node, mined, deadline, prefetch)
                     .await?
             }
             None => {
@@ -651,8 +651,14 @@ mod tests {
     async fn a_lookup_the_store_cannot_place_serves_no_prefetched_body() -> Result<()> {
         use crate::WalletQueryApi as _;
 
-        let PrefetchQuery { query, epoch, .. } =
-            prefetch_query(|tip| raw_and_verbose_transaction_stub(tip, "55", "55")).await?;
+        // The node stays up, so the early read for the unknown id succeeds
+        // and its bytes must still not be served.
+        let PrefetchQuery {
+            query,
+            node: _node,
+            epoch,
+            ..
+        } = prefetch_query(|tip| raw_and_verbose_transaction_stub(tip, "55", "55")).await?;
 
         let lookup = query
             .transaction(TransactionId::from_bytes([0x77; 32]), Some(epoch), None)

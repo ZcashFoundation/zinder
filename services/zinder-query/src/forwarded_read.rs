@@ -1008,7 +1008,6 @@ impl ForwardedReadLimit {
         let node = node.clone();
         Some(TransactionBytesPrefetch {
             kind,
-            deadline,
             read: tokio::spawn(async move {
                 let _claim = claim;
                 limit
@@ -1025,9 +1024,10 @@ impl ForwardedReadLimit {
         })
     }
 
-    /// Returns [`Self::mined_transaction_bytes`] of `mined` for the kind and
-    /// deadline `prefetch` was started with, serving the bytes it read when
-    /// they match the digest ingest committed.
+    /// Returns [`Self::mined_transaction_bytes`] of `mined` for the kind
+    /// `prefetch` was started with and `deadline`, serving the bytes it read
+    /// when they match the digest ingest committed. The verified fetch waits
+    /// for its slot until `deadline`, not the prefetch's own deadline.
     ///
     /// Cached bytes, or a fetch of that kind already running for `mined`, are
     /// used as before, and `prefetch` is then cancelled. While the early read
@@ -1043,9 +1043,10 @@ impl ForwardedReadLimit {
         &self,
         node: &ZebraJsonRpcSource,
         mined: MinedTransactionDigest,
+        deadline: Instant,
         prefetch: TransactionBytesPrefetch,
     ) -> Result<Arc<[u8]>, ForwardedTransactionError> {
-        let (kind, deadline) = (prefetch.kind, prefetch.deadline);
+        let kind = prefetch.kind;
         let fetch = match self.inner.transactions.lookup(mined, kind, || {
             let limit = self.clone();
             let node = node.clone();
@@ -1161,7 +1162,6 @@ impl ForwardedReadLimit {
 #[derive(Debug)]
 pub struct TransactionBytesPrefetch {
     kind: ForwardedReadKind,
-    deadline: Instant,
     read: JoinHandle<Option<zinder_core::RawTransactionBytes>>,
 }
 

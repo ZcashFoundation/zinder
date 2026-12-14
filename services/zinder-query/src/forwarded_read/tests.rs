@@ -1608,7 +1608,12 @@ async fn a_prefetch_waiting_for_a_slot_serves_bytes_another_lookup_caches() -> R
         let (limit, source) = (limit.clone(), source.clone());
         async move {
             limit
-                .mined_transaction_bytes_after_prefetch(&source, target, prefetch)
+                .mined_transaction_bytes_after_prefetch(
+                    &source,
+                    target,
+                    Instant::now() + Duration::from_secs(5),
+                    prefetch,
+                )
                 .await
         }
     });
@@ -1636,5 +1641,56 @@ async fn a_prefetch_waiting_for_a_slot_serves_bytes_another_lookup_caches() -> R
     assert_eq!(bytes.as_ref(), [0x55]);
     assert_eq!(node.calls().len(), 1);
     drop(held);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_lookup_after_an_expired_prefetch_waits_for_its_own_deadline() -> Result<()> {
+    let mut node = TransactionNode::start(true, mined_reply)?;
+    let source = node.source()?;
+    let limit = ForwardedReadLimit::new(ForwardedReadConfig::resolve(
+        Some(4),
+        Some(5_000),
+        Some(4),
+        None,
+    )?);
+    let mut held = Vec::new();
+    while let Ok(slot) = limit
+        .node_call_slot(
+            ForwardedReadKind::Transaction,
+            Instant::now() + Duration::from_millis(20),
+        )
+        .await
+    {
+        held.push(slot);
+    }
+    let target = mined(0x33, &[0x55]);
+    let prefetch = limit
+        .prefetch_transaction_bytes(
+            &source,
+            target.location.transaction_id,
+            ForwardedReadKind::Transaction,
+            Instant::now() + Duration::from_millis(20),
+        )
+        .ok_or_else(|| eyre!("an uncached transaction must be prefetched"))?;
+    let served = tokio::spawn({
+        let (limit, source) = (limit.clone(), source.clone());
+        async move {
+            limit
+                .mined_transaction_bytes_after_prefetch(
+                    &source,
+                    target,
+                    Instant::now() + Duration::from_secs(5),
+                    prefetch,
+                )
+                .await
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    drop(held);
+
+    let bytes = tokio::time::timeout(Duration::from_secs(5), served).await???;
+    assert_eq!(bytes.as_ref(), [0x55]);
+    assert_eq!(node.calls().len(), 1);
     Ok(())
 }
