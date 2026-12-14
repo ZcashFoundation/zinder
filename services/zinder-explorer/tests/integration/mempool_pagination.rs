@@ -407,7 +407,7 @@ async fn explorer_prices_every_snapshot_page_at_the_block_after_the_walk_epoch_t
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn explorer_mempool_preserves_pre_nu8_behavior_without_activation_table() -> Result<()> {
+async fn explorer_mempool_serves_pre_nu8_entries() -> Result<()> {
     let activations = NetworkUpgradeActivations::empty(Network::ZcashRegtest);
     let entries = build_grace_floor_wallet_entries(0, 2, 1_750_000_000_000, &activations)?;
     let expected_ids = globally_sorted_txids(&[&entries]);
@@ -484,7 +484,7 @@ fn nu8_mempool_entry() -> Result<(zinder_testkit::Nu8TransactionOracle, chain::M
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn explorer_mempool_serves_nu8_v7_transaction_without_activation_table() -> Result<()> {
+async fn explorer_mempool_serves_nu8_v7_entry() -> Result<()> {
     let (oracle, entry) = nu8_mempool_entry()?;
     let wallet_service = ScriptedWalletQuery::single_page_at_tip(
         Network::ZcashRegtest,
@@ -551,12 +551,10 @@ async fn explorer_mempool_serves_nu8_v7_transaction_without_activation_table() -
             oracle.script_outputs.len() + oracle.post_quantum_outputs.len(),
             "{surface}"
         );
-        // Independently derived Regtest ZIP 317 fee: 1,000 zat/action * max(2, logical_actions).
-        assert_eq!(
-            row.zip317_conventional_fee_zat,
-            Some(u64::from(row.logical_actions.max(2)) * 1_000),
-            "{surface}"
-        );
+        // Block 111 tx 1 has 1 script input and 1 script + 1 post-quantum output (3 logical actions),
+        // priced at Regtest Revision 2 (1,000 zat/action).
+        assert_eq!(row.logical_actions, 3, "{surface}");
+        assert_eq!(row.zip317_conventional_fee_zat, Some(3_000), "{surface}");
     }
     Ok(())
 }

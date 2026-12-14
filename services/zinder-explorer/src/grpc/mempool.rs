@@ -866,8 +866,7 @@ mod tests {
     }
 
     #[test]
-    fn snapshot_page_prices_nu8_v7_mempool_entry_without_activation_table()
-    -> Result<(), Box<dyn std::error::Error>> {
+    fn snapshot_page_prices_nu8_v7_mempool_entry() -> Result<(), Box<dyn std::error::Error>> {
         let chain = zinder_testkit::Nu8RegtestChain::load()?;
         let nu8_height = BlockHeight::new(zinder_testkit::NU8_ACTIVATION_HEIGHT.value() + 1);
         let oracle = chain
@@ -891,11 +890,10 @@ mod tests {
         let row = &page.entries[0];
         assert_eq!(row.paid_fee_zat, oracle.explicit_fee_zat);
         assert_eq!(row.transparent_output_total_zat, oracle.output_total_zat());
-        // Independently derived Regtest Revision 2 ZIP 317 fee: 1,000 zat/action, 2-action floor.
-        assert_eq!(
-            row.zip317_conventional_fee_zat,
-            Some(u64::from(row.logical_actions.max(2)) * 1_000)
-        );
+        // Block 111 tx 1 has 1 script input and 1 script + 1 post-quantum output (3 logical actions),
+        // priced at Regtest Revision 2 (1,000 zat/action).
+        assert_eq!(row.logical_actions, 3);
+        assert_eq!(row.zip317_conventional_fee_zat, Some(3_000));
         Ok(())
     }
 
