@@ -52,8 +52,8 @@ use super::{
 /// Height of the last settled block of the published baseline.
 const SETTLED: u32 = 2;
 
-/// `ServerInfo` reports the reorg window the writer admitted with the served
-/// chain, which can exceed the window the endpoint was configured with.
+/// `ServerInfo` reports the served chain's window even when the endpoint
+/// metadata still carries its default.
 pub(crate) async fn server_info_reports_the_served_reorg_window<H: ReaderHarness>()
 -> eyre::Result<()> {
     const ADMITTED_WINDOW: u32 = 2_000;
