@@ -913,6 +913,18 @@ revokes the previous writer's mempool certification before publishing a
 replacement store. Mempool lease acquisition checks the current canonical
 owner and lease term in the same transaction.
 
+A transaction batch lookup reads its distinct IDs in one read transaction,
+at most 1,000 IDs per statement, and checks the snapshot pin in that
+transaction. A batch that needs transaction bodies fetches each live block
+once, even when IDs in different statements refer to that block. The reader
+checks each transaction's offset and length against the shared block bytes.
+It reads settled transaction bytes after the transaction ends.
+Object-store reads therefore hold no pooled connection. A batch answers
+`None` for each ID that retained history does not mine, even on history that
+starts after a checkpoint. A single-ID lookup there fails with
+`CanonicalHistoryUnavailable` instead, because the transaction may be mined
+below the first retained height.
+
 The store generation is the UUID in `store_metadata`. Construction
 publishes a fresh UUID on every rebuild, including one with the same tip.
 Keep a publisher and its logical subscriber in separate reader pools.

@@ -122,9 +122,9 @@ ZINDER_TEST_POSTGRES_DATABASE_URL='postgresql://zinder_bench:zinder_bench_local_
 ```
 
 The `transaction_work` cases compare two PostgreSQL batch reads with RocksDB
-on a full-history store. Each read of 32 transaction IDs must use one
-`transaction_location` statement. Reading the same IDs individually must
-produce the same answers and count 32 statements. These counts measure
+on stores with full and checkpointed history. Each read of 32 transaction IDs
+must use one `transaction_location` statement. Reading the same IDs
+individually must produce the same answers and count 32 statements. These counts measure
 database work only.
 
 Set `ZINDER_TEST_POSTGRES_READER_DATABASE_URL` to a `PgBouncer` endpoint in

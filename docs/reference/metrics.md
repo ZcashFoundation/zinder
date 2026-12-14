@@ -679,7 +679,7 @@ Any runtime that calls a node exports these series. `source` is
 | Metric | Type | Labels | Meaning |
 | --- | --- | --- | --- |
 | `zinder_postgres_read_transaction_fallbacks_total` | counter | `reason` | Eligible reads that use a pipelined transaction to enforce the statement timeout. `backend_timeout` records an absent or excessive backend timeout. `remaining_budget` records a backend timeout that exceeds the time left for the read attempt. |
-| `zinder_postgres_transaction_location_queries_total` | counter | `read` | Transaction lookup statements executed by canonical reads, including a retry after a serialization failure. `transaction_locations` counts location lookups. `mined_transactions` counts mined transaction lookups, with or without the body. Compare this count with the number of batches to detect reads that issue a statement for each ID. |
+| `zinder_postgres_transaction_location_queries_total` | counter | `read` | Transaction lookup statements executed by canonical reads, including a retry after a serialization failure. `transaction_locations` counts location lookups. `mined_transactions` counts mined transaction lookups, with or without the body. On complete and checkpointed history, each group of up to 1,000 distinct IDs uses one statement. An empty batch uses none. |
 
 ## Storage
 
