@@ -36,19 +36,19 @@ changes its default.
 
 `RocksDbCanonicalStore` is the writer's handle, and
 `RocksDbCanonicalSecondary` is a reader's handle. The store's identity is
-`canonical`, and `CANONICAL_STORE_SCHEMA_VERSION = 5` versions its layout
-(`Canonical Schema v5`). Callers use domain operations; column family names and
+`canonical`, and `CANONICAL_STORE_SCHEMA_VERSION = 6` versions its layout
+(`Canonical Schema v6`). Callers use domain operations; column family names and
 keys stay internal to `zinder-store`, while the pure sans-I/O segment codecs
 (`ZSHRNG02`, `ZSTSUP01`, `ZSBLKB01`), byte-interval planners, SHA-256
 authenticators, and portable `SegmentCatalog` live in `zinder-segments`.
 
-Schema v5 separates compact hot indexes and unsealed recent blocks (in RocksDB)
+Schema v6 separates compact hot indexes and unsealed recent blocks (in RocksDB)
 from immutable settled block payloads stored in external aligned segment files
 under `<store_root>/segments/`:
 
 | Column family | Contents |
 | --- | --- |
-| `default` | Store control (`store_control`: identity, schema `v5`, network, activation binding, retention, reorg window, manifest binding, READY evidence, cursor auth key) |
+| `default` | Store control (`store_control`: identity, schema `v6`, network, activation binding, retention, reorg window, manifest binding, READY evidence, cursor auth key) |
 | `block_header` | Fixed `184`-byte header (including `32`-byte `commitment_bytes`) keyed by height BE |
 | `block_hash_index` | `4`-byte height BE keyed by `32`-byte block hash |
 | `transaction_location` | `72`-byte location and serialized-transaction SHA-256 digest keyed by `32`-byte txid |
@@ -84,13 +84,14 @@ initial rows across the six post-publication families (`chain_epoch`,
 `chain_event`, `mempool_event`, `displaced_block_facts`,
 `block_spent_outputs`, `block_spent_output_scripts`).
 
-Canonical Schema v5 retains the `72`-byte value for each `32`-byte transaction
+Canonical Schema v6 retains the `72`-byte value for each `32`-byte transaction
 ID in `transaction_location`: `4`-byte big-endian block height, `32`-byte block
 hash, `4`-byte big-endian transaction index, and the `32`-byte SHA-256 digest of
 the exact serialized transaction bytes. A location lookup returns this digest
 even when `storage.raw_blob_policy = "none"`.
 
-Replay format 3 carries each block's `CanonicalBlockFacts`, including the
+Replay format 4 carries each block's `CanonicalBlockFacts`, including
+[canonical fee facts](#canonical-fee-facts) and the
 serialized sizes of transparent inputs and outputs used to
 [count logical actions](explorer-plane.md#fees). It carries a version 7
 transaction's explicit fee, optional ZIP 233 NSM removal amount, post-quantum
@@ -98,9 +99,9 @@ inputs and outputs, and lockbox deposits. The encoder and decoder reject
 payloads that put version 7 facts on other transaction versions. Each
 transparent size is zero when the corresponding count is zero. Otherwise the
 minimum is 41 bytes per input and 9 bytes per output. Replay readers require
-format 3.
+format 4.
 
-Facts digest version 3 hashes the transparent sizes and encodes each
+Facts digest version 4 hashes the fee facts and transparent sizes. It encodes each
 version 7 field, including any ZIP 233 NSM removal amount, under its own tag
 when present. For each output it hashes the value, index, and lock. A script
 lock contributes the script bytes directly. Readers reject other digest
@@ -476,7 +477,8 @@ The wallet store holds transparent address data. Shielded data, such as
 compact blocks and tree states, stays in the canonical store. The wallet store
 is versioned by `WALLET_ROCKSDB_SCHEMA_VERSION` (`WALLET_PROJECTION_SCHEMA_VERSION = 5`) for its layout and
 `WALLET_PROJECTION_VALUE_ENCODING_VERSION` (`4`) for its row values; older schemas fail closed on open and require a fresh wallet rebuild. Its control
-record holds one of two states. `BUILDING` names the canonical target of an
+record pins the RocksDB canonical schema through
+`REQUIRED_CANONICAL_STORE_SCHEMA_VERSION` and holds one of two states. `BUILDING` names the canonical target of an
 unpublished build. `READY` binds the store to one canonical source identity and
 records the chain event it has reached and a digest of its rows.
 
@@ -823,8 +825,8 @@ read-only probe before a primary opens for writes. Their secondaries validate
 through the bounded secondary handle. The open fails without changing anything when any of these
 differ from what the process expects:
 
-- the store identity or layout version (`CANONICAL_STORE_SCHEMA_VERSION = 5`);
-- the canonical replay format (`3`) and facts digest (`3`), which canonical
+- the store identity or layout version (`CANONICAL_STORE_SCHEMA_VERSION = 6`);
+- the canonical replay format (`4`) and facts digest (`4`), which canonical
   READY evidence records. The wallet store's control record binds them as
   `REQUIRED_CANONICAL_REPLAY_FORMAT_VERSION` and
   `REQUIRED_CANONICAL_FACTS_DIGEST_VERSION`, which `zinder-wallet-projection`
@@ -836,7 +838,7 @@ differ from what the process expects:
 - the reorg window;
 - for the wallet store, the canonical source it was built from.
 
-Canonical Schema v5 requires all 13 data column families plus `default` listed
+Canonical Schema v6 requires all 13 data column families plus `default` listed
 above, `canonical-construction-manifest.v2.json`, and `segments-manifest.json`
 together with every `settled_segment_index`-referenced external segment file
 (`ZSHRNG02`, plus `ZSTSUP01` and `ZSBLKB01` according to the admitted
@@ -886,7 +888,13 @@ The recorded reorg window can grow but never shrink; see
 Each format has its own version constant. Compare a version only with earlier
 values of the same constant.
 
-When a store fails admission, build a fresh store. A materialized-view store with the wrong format returns
+Both engines require [canonical fee facts](#canonical-fee-facts) in live and
+settled history. RocksDB refuses schema 5 and PostgreSQL refuses schema 6 at
+open, before reading those records. Rebuild the canonical store, the wallet
+projection, and any Explorer materialized views on fresh storage. Capture new
+state bundles and edge snapshots after the rebuild.
+
+A materialized-view store with the wrong format returns
 `SchemaMismatch` and is left on disk unchanged.
 
 ## Checkpoints
@@ -902,7 +910,8 @@ With `storage.engine = "postgres"`, the `zinder-postgres` crate stores
 canonical and mempool data in PostgreSQL, and settled segments in the
 deployment's `SegmentBlobStore`. One fenced `zinder index` writer commits, and
 stateless `light-wallet` and canonical Explorer readers serve from the
-database and the segment store.
+database and the segment store. Readers and writers require
+`store_metadata.schema_version` to equal `CANONICAL_SCHEMA_FORMAT_VERSION` (7).
 [Stateless readers on PostgreSQL](../runbooks/deploying.md#stateless-readers-on-postgresql)
 describes the deployment.
 

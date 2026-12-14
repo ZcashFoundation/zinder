@@ -3643,8 +3643,8 @@ fn build_admitted_store_state(
 
 /// Reads the writer's upgrade park row, whatever lease term recorded it.
 ///
-/// The table is part of the `postgres-canonical-v4` schema, so a store
-/// without it returns the SQL error rather than a store with no hold.
+/// The canonical schema requires this table. A missing table returns a SQL
+/// error so a reader cannot mistake it for an absent hold.
 pub(crate) async fn read_writer_upgrade_park(
     pool: &PostgresClientPool,
     schema: &str,

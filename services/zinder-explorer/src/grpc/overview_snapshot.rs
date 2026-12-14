@@ -141,25 +141,7 @@ pub(crate) async fn query_overview_snapshot(
             human_reason: OVERVIEW_FEES_NOT_INDEXED.to_owned(),
         });
     }
-    let value_pools = match value_pools {
-        OverviewValuePools::AtSnapshotTip(value_pools) => value_pools,
-        OverviewValuePools::Unsupported => {
-            freshness
-                .unavailable
-                .push(build_wallet_capability_unavailable_field(
-                    OVERVIEW_VALUE_POOLS_FIELD_PATH,
-                ));
-            Vec::new()
-        }
-        OverviewValuePools::AtAnotherTip => {
-            freshness.unavailable.push(UnavailableField {
-                field_path: OVERVIEW_VALUE_POOLS_FIELD_PATH.to_owned(),
-                reason: UnavailableReason::UnavailableStale as i32,
-                human_reason: VALUE_POOLS_AT_ANOTHER_TIP.to_owned(),
-            });
-            Vec::new()
-        }
-    };
+    let value_pools = value_pools.into_pools(&mut freshness.unavailable);
     let freshness = attach_upstream_observation(upstream_observation_cache, freshness).await;
     Ok(Response::new(OverviewSnapshotResponse {
         freshness: Some(freshness),
@@ -430,6 +412,24 @@ enum OverviewValuePools {
     /// The node reported its pools at another tip, such as when it is ahead
     /// of the wallet reader or advanced after the snapshot was anchored.
     AtAnotherTip,
+}
+
+impl OverviewValuePools {
+    fn into_pools(self, unavailable: &mut Vec<UnavailableField>) -> Vec<chain::ChainValuePool> {
+        let field = match self {
+            Self::AtSnapshotTip(pools) => return pools,
+            Self::Unsupported => {
+                build_wallet_capability_unavailable_field(OVERVIEW_VALUE_POOLS_FIELD_PATH)
+            }
+            Self::AtAnotherTip => UnavailableField {
+                field_path: OVERVIEW_VALUE_POOLS_FIELD_PATH.to_owned(),
+                reason: UnavailableReason::UnavailableStale as i32,
+                human_reason: VALUE_POOLS_AT_ANOTHER_TIP.to_owned(),
+            },
+        };
+        unavailable.push(field);
+        Vec::new()
+    }
 }
 
 async fn read_value_pools(

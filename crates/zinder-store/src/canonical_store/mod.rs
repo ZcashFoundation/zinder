@@ -165,9 +165,10 @@ pub const CANONICAL_STORE_IDENTITY: &str = "canonical";
 /// format version 3 and block facts digest version 3 to persist and authenticate
 /// version 7 ZIP 233 NSM removal amounts (`zip233_amount_zat`), which schema 3
 /// readers cannot decode. Schema 5 adds the `block_spent_outputs` family,
-/// which records the outputs each block's inputs spend. Store admission
-/// requires this exact layout.
-pub const CANONICAL_STORE_SCHEMA_VERSION: u16 = 5;
+/// which records the outputs each block's inputs spend. Schema 6 requires
+/// fee facts in the live tail and settled supplements, replay format 4,
+/// and block facts digest version 4.
+pub const CANONICAL_STORE_SCHEMA_VERSION: u16 = 6;
 /// Durable artifact schema version written by this binary.
 ///
 /// The current artifact contract includes structured compact blocks and shared
