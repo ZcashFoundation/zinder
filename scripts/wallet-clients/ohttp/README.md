@@ -160,9 +160,17 @@ test seed. No wallet credentials or external account are needed.
 With the replay replica stopped, a send must return `UNAVAILABLE` without
 reaching a reader. Reads must still succeed. When the replica catches up,
 a fresh sealed request with the same transaction must reach one reader
-and enter Zebra's mempool unchanged. The client mines a block as soon as
-the mempool stream delivers that transaction. The stream must end before
-the idle cutoff. A new stream must deliver only the next transaction.
+and enter Zebra's mempool unchanged. Each `SendTransaction` with gRPC
+status `OK` must finish in under 80 seconds at the client. This target
+includes the relay and is separate from the gateway's upstream deadline.
+
+After the stream delivers the pending transaction, the fixture waits
+200 ms and checks that the gateway still has a subscriber and an open
+upstream stream. It then mines a block containing the transaction. The
+client must receive the authenticated end after mining and less than
+2.5 seconds after the message, ahead of the three-second idle cutoff.
+A new stream must deliver only the next transaction and pass the same
+checks.
 
 The final check funds one Ironwood note and mines one of two spends with
 the same nullifier. The gateway gets the other spend first, so Zebra must

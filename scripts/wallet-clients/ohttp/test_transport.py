@@ -11,7 +11,7 @@ import unittest
 import urllib.error
 from unittest.mock import patch
 
-from blocks import SERVICE, _METHODS
+from blocks import SERVICE, _METHODS, encode
 from fleet import COMMAND_TIMEOUT
 from probe import CheckFailed
 import transport
@@ -42,6 +42,42 @@ class Measurements(unittest.TestCase):
                 else:
                     with self.assertRaisesRegex(CheckFailed, 'qualification'):
                         route.call('GetSubtreeRoots')
+
+
+    def test_send_total_target_applies_to_every_ok_answer(self):
+        route = Route(SimpleNamespace(directory=Path('fleet'), gateway_ip='unused'), None)
+        limit = transport.SEND_TOTAL_NS
+        self.assertEqual(limit, 80 * 10**9)
+        rejection = [encode('SendResponse', errorCode=-26, errorMessage='rejected')]
+        for reply in ([encode('SendResponse', errorCode=0)], rejection):
+            for total in (limit - 1, limit, limit + 1):
+                row = dict(status=0, sealed_bytes=100, total_ns=total)
+                with self.subTest(total=total, reply=reply), \
+                        patch.object(route, 'probe', return_value=([row], [reply])):
+                    if total < limit:
+                        self.assertEqual(route.call('SendTransaction', b'tx'), reply)
+                    else:
+                        with self.assertRaisesRegex(CheckFailed, 'send reached the client total time limit'):
+                            route.call('SendTransaction', b'tx')
+
+    def test_send_refusals_and_transport_failures_stay_distinct_from_the_target(self):
+        route = Route(SimpleNamespace(directory=Path('fleet'), gateway_ip='unused'), None)
+        late = transport.SEND_TOTAL_NS + 1
+        refused = dict(status=4, sealed_bytes=80, total_ns=late)
+        with patch.object(route, 'probe', return_value=([refused], [[]])):
+            self.assertEqual(route.call('SendTransaction', b'tx', expected=4), [])
+            with self.assertRaisesRegex(CheckFailed, 'ended with 4, expected 0'):
+                route.call('SendTransaction', b'tx')
+        failure = dict(error='timeout', sealed_bytes=0, total_ns=late)
+        with patch.object(route, 'probe', return_value=([failure], [[]])), \
+                self.assertRaisesRegex(CheckFailed, 'transport failed'):
+            route.call('SendTransaction', b'tx')
+
+    def test_send_target_does_not_bound_other_unary_calls(self):
+        route = Route(SimpleNamespace(directory=Path('fleet'), gateway_ip='unused'), None)
+        row = dict(status=0, sealed_bytes=100, total_ns=transport.SEND_TOTAL_NS + 1)
+        with patch.object(route, 'probe', return_value=([row], [[b'tip']])):
+            self.assertEqual(route.call('GetLatestBlock'), [b'tip'])
 
 
 def health_response(body=b''):

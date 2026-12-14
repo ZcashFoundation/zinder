@@ -5,9 +5,10 @@ the test signer. With the security store's replica stopped, the gateway must
 refuse one sealed SendTransaction before it reaches Zinder while reads still
 work. With the replica back, the same transaction must go upstream once and
 reach the node unchanged. A GetMempoolStream through the relay must then show
-the pending bytes, end because of the block mined on sight, and after the new
-tip show only a second pending transaction. Results carry counts, heights,
-sizes, and durations only, never transaction ids, addresses, or payloads.
+the pending bytes, stay open until a block is mined, end because of that block,
+and after the new tip show only a second pending transaction. Results carry
+counts, heights, sizes, and relative durations only, never transaction ids,
+addresses, payloads, or clock readings.
 """
 
 import json
@@ -23,11 +24,10 @@ from fleet import MINER_ADDRESS, ROOT
 UNAVAILABLE = 14
 COINBASE_MATURITY = 100
 SIGN_TIMEOUT_SECONDS = 600
-# The gateway cuts a mempool subscriber LONG_POLL_IDLE_SECS (default 3) after
-# its last message and ends that poll with OK, like a block would. An end
-# well inside that window, with an upstream session ending, came from the block.
-IDLE_SECONDS = 3.0
-IDLE_MARGIN_SECONDS = 0.5
+# The gateway also ends an idle poll with OK after LONG_POLL_IDLE_SECS (default 3).
+# Leave half a second between the measured end and that cutoff.
+HOLD_SECONDS = 0.2
+END_LIMIT_SECONDS = 2.5
 TXID = re.compile('[0-9a-f]{64}')
 
 
@@ -145,33 +145,52 @@ def _accepted_send(fleet, route, raw, body):
 
 
 def _stream_across_block(fleet, route, raw, txid, label):
-    """Requires the stream to send `raw` pending, mines on sight, and requires the block to end it."""
+    """Requires the stream to send `raw` pending, stay open until mining, and end at the block.
+
+    The callback runs when the host reads the probe's record, which may lag the
+    probe, so the stream may already have ended. After a hold it mines only if
+    the gateway still has one subscriber on a new upstream session that has not
+    ended. The host clock starts before the probe dispatches the call, so a
+    probe total above the host time through `generate` places the
+    authenticated end after mining without comparing the two clocks' epochs.
+    """
     expected = encode('RawTransaction', data=raw, height=0)
     height = int(fleet.rpc('getblockcount', [])) + 1
-    seen, mined = [], []
+    mined, mining_ns = None, None
+    before = _counts(route)
 
     def on_message(payload):
-        seen.append(time.monotonic())
-        require(len(seen) == 1 and payload == expected,
+        nonlocal mined, mining_ns
+        require(mined is None and payload == expected,
                 f'{label}: the stream sent other bytes than the one pending transaction')
-        mined.extend(fleet.rpc('generate', [1]))
+        time.sleep(HOLD_SECONDS)
+        require(route.gateway_count('ohttp_mempool_subscribers') == 1,
+                f'{label}: the gateway did not hold one mempool subscriber before mining')
+        _expect_changes(before, route, f'{label} before mining', upstream_streams=1, block_ends=0,
+                        error_ends=0)
+        mined = fleet.rpc('generate', [1])
+        mining_ns = time.monotonic_ns() - start
 
-    before = _counts(route)
+    start = time.monotonic_ns()
     replies = route.call('GetMempoolStream', encode('Empty'), on_message=on_message)
-    ended = time.monotonic()
-    require(replies == [expected] and len(mined) == 1,
+    result = route.calls[-1]
+    require(replies == [expected] and mined and len(mined) == 1 and result['method'] == 'GetMempoolStream',
             f'{label}: the stream ended without the pending transaction')
     _expect_changes(before, route, label, upstream_streams=1, block_ends=1, error_ends=0)
-    gap = ended - seen[0]
-    require(gap < IDLE_SECONDS - IDLE_MARGIN_SECONDS,
-            f'{label}: the stream ended {gap:.2f} s after the transaction, by the idle cut')
+    gap = (result['total_ns'] - result['last_ns']) / 1e9
+    require(gap >= HOLD_SECONDS, f'{label}: the stream ended {gap:.3f} s after the transaction, inside the hold')
+    require(gap < END_LIMIT_SECONDS,
+            f'{label}: the stream ended {gap:.2f} s after the transaction, too close to the idle cut')
+    require(result['total_ns'] > mining_ns, f'{label}: the probe cannot place the stream end after mining')
     route.wait_tip(height)
     block = fleet.rpc('getblock', [str(height), 1])
     require(block['hash'] == mined[0] and txid in block['tx'],
             f'{label}: the mined block does not hold the pending transaction')
     require(not _pending(fleet), f'{label}: the mined transaction is still pending')
     return dict(messages=1, height=0, message_bytes=len(expected), end_seconds=round(gap, 3),
-                upstream_streams=1, block_ends=1, mined_height=height)
+                upstream_streams=1, block_ends=1, mined_height=height, hold_seconds=HOLD_SECONDS,
+                subscribers_before_mining=1,
+                end_after_mining_min_seconds=(result['total_ns'] - mining_ns) / 1e9)
 
 
 def check_transactions(fleet, route, signer):

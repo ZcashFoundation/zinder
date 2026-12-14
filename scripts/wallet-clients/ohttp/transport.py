@@ -27,6 +27,8 @@ WAIT_MS = 100
 SEALED_TARGET = 256 << 20
 RANGE_IDLE_NS = 20 * 10**9
 RANGE_TOTAL_NS = 80 * 10**9
+# Include the relay round trip in the client's target for a send.
+SEND_TOTAL_NS = 80 * 10**9
 RELAY_PORT = 8081
 RELAY_HEADERS = {'content-type', 'content-length', 'host', 'user-agent', 'x-relay-secret',
                  'x-request-id', 'accept'}
@@ -225,6 +227,8 @@ class Route:
         if method == 'GetBlockRange' and not expected:
             require(range_idle_ns(result) < RANGE_IDLE_NS, 'range reached the client idle limit')
             require(result['total_ns'] < RANGE_TOTAL_NS, 'range reached the client total time limit')
+        if method == 'SendTransaction' and not expected:
+            require(result['total_ns'] < SEND_TOTAL_NS, 'send reached the client total time limit')
         return replies[0]
 
     def wait_tip(self, height):

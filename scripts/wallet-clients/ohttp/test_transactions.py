@@ -4,7 +4,10 @@
 `Sim` keeps one fake node, gateway counters, and replica state in memory. The
 fake route behaves as a correct gateway unless a test turns on one fault,
 such as a refused send that still goes upstream, a hedged send, a cached or
-stale mempool stream, or a stream cut by the idle timer. Each fault must fail.
+stale mempool stream, a stream that ends before mining, or a stream cut by the
+idle timer. Each fault must fail. `Clock` is the host clock: it moves only on a
+sleep or a fake delay, and the fake probe measures from a dispatch after the
+call starts, so stream timings are exact.
 The signer tests run a stand-in signer script as a real subprocess.
 """
 import hashlib
@@ -23,6 +26,8 @@ from probe import CheckFailed  # noqa: E402
 
 TIP = 1_100
 READER = '127.0.0.1:19067'
+MS = 1_000_000
+IDLE_NS = 3_000 * MS
 
 
 def txid_of(raw):
@@ -49,6 +54,14 @@ class Sim:
         self.metrics = {}
         self.stale = []
         self.signed = {}
+        self.clock = Clock()
+        self.calls = []
+        # Host delays: call start to probe dispatch, dispatch to the frame, the
+        # frame to its callback, generate, its return to the stream end, and the
+        # end to the host reading the probe's final record.
+        self.dispatch_ns, self.frame_ns, self.consume_ns = 5 * MS, 2 * MS, 1 * MS
+        self.mine_ns, self.end_ns, self.drain_ns = 40 * MS, 20 * MS, 0
+        self.generated_at = None
 
     # Fake node ------------------------------------------------------------
 
@@ -65,7 +78,10 @@ class Sim:
         if method == 'sendrawtransaction':
             return self.accept(bytes.fromhex(params[0]))
         if method == 'generate':
-            return [self.mine()]
+            self.clock.now += self.mine_ns
+            block_hash = self.mine()
+            self.generated_at = self.clock.now
+            return [block_hash]
         if method == 'getblock':
             return self.blocks[int(params[0])]
         raise AssertionError(method)
@@ -104,7 +120,8 @@ class Sim:
                ('ohttp_mempool_upstream_streams_total', 'new_block'): 'new_block',
                ('ohttp_mempool_upstream_streams_total', 'upstream_end'): 'upstream_end',
                ('ohttp_mempool_upstream_streams_total', 'error'): 'error',
-               ('ohttp_mempool_upstream_streams_total', 'stream_error'): 'stream_error'}
+               ('ohttp_mempool_upstream_streams_total', 'stream_error'): 'stream_error',
+               ('ohttp_mempool_subscribers', None): 'subscribers'}
         label = labels.get('result') or labels.get('rpc') or labels.get('reason')
         return float(self.metrics.get(key[(metric, label)], 0))
 
@@ -126,6 +143,8 @@ class Sim:
         self.tip_waits.append(height)
 
     def call(self, method, body=b'', *, timeout='-', expected=0, on_message=None):
+        if method != 'GetMempoolStream':
+            self.calls.append(dict(method=method))
         if method == 'GetLatestBlock':
             assert expected == 0
             return [encode('BlockID', height=self.height, hash=b'\x01' * 32)]
@@ -153,44 +172,79 @@ class Sim:
         return [encode('SendResponse', errorCode=0, errorMessage=named)]
 
     def stream(self, on_message):
+        dispatched = self.clock.now + self.dispatch_ns
+        frame_at = dispatched + self.frame_ns
+        consume = self.consume_ns
         if 'cached stream' not in self.faults:
             self.count('upstream_streams')
+        self.count('subscribers')
         frames = list(self.pending.values())
         if 'stale stream' in self.faults:
             frames = self.stale + frames
         if 'duplicate frame' in self.faults:
             frames = frames * 2
+        ended_at = None
+        if 'snapshot end' in self.faults:
+            # The upstream session ends after the snapshot, before the host reads
+            # it, and the subscriber's own drop is not yet recorded.
+            ended_at = frame_at + MS
+            self.count('upstream_end')
+            self.count('subscribers')
+        elif 'subscriber gone' in self.faults:
+            ended_at = frame_at + MS
+        elif 'buffered idle eof' in self.faults:
+            # The frame and the idle cut's end are both buffered before the callback runs.
+            ended_at = frame_at + IDLE_NS
+            consume = IDLE_NS + 500 * MS
+        if ended_at is not None:
+            self.count('subscribers', -1)
+        self.clock.now = frame_at + consume
         sent = []
         for raw in frames:
             payload = encode('RawTransaction', data=raw, height=0)
             sent.append(payload)
             on_message(payload)
-        if 'idle cut' not in self.faults:
-            self.count('new_block' if len(self.stale) % 2 else 'upstream_end')
+        if ended_at is None:
+            self.count('subscribers', -1)
+            if 'idle cut' in self.faults:
+                ended_at = frame_at + IDLE_NS
+            else:
+                ended_at = self.generated_at + self.end_ns
+                self.count('new_block' if len(self.stale) % 2 else 'upstream_end')
+        self.clock.now = max(self.clock.now, ended_at) + self.drain_ns
+        self.calls.append(dict(method='GetMempoolStream', status=0, messages=len(sent),
+                               first_ns=frame_at - dispatched, last_ns=frame_at - dispatched,
+                               total_ns=ended_at - dispatched))
         return sent
 
 
 class Clock:
-    """Monotonic time that advances `step` seconds per reading."""
+    """Host monotonic time in nanoseconds; reading it does not advance it."""
 
-    def __init__(self, step):
-        self.now, self.step = 0.0, step
+    def __init__(self):
+        self.now = 0
 
-    def monotonic(self):
-        self.now += self.step
+    def monotonic_ns(self):
         return self.now
+
+    def sleep(self, seconds):
+        self.now += round(seconds * 1e9)
 
 
 class CheckTransactionsTests(unittest.TestCase):
-    def run_check(self, sim, clock=None):
+    def run_check(self, sim):
         with patch.object(transactions, 'sign', sim.sign), \
                 patch.object(transactions, 'direct', lambda *_args, **_kw: sim.call('GetLatestBlock')), \
-                patch.object(transactions, 'time', clock or Clock(0.1)):
+                patch.object(transactions, 'time', sim.clock):
             return transactions.check_transactions(sim, sim, Path('/unused/sign_test_spend'))
 
-    def refused(self, sim, pattern, clock=None):
+    def refused(self, sim, pattern):
         with self.assertRaisesRegex(CheckFailed, pattern):
-            self.run_check(sim, clock)
+            self.run_check(sim)
+
+    def refused_before_mining(self, sim, pattern):
+        self.refused(sim, pattern)
+        self.assertEqual((sim.height, len(sim.pending), len(sim.blocks)), (TIP, 1, 0))
 
     def test_correct_route_passes_and_leaves_a_clean_node_two_blocks_higher(self):
         sim = Sim()
@@ -204,6 +258,44 @@ class CheckTransactionsTests(unittest.TestCase):
         self.assertEqual(report['mempool']['observed']['mined_height'], TIP + 1)
         self.assertEqual(report['mempool']['reopened']['mined_height'], TIP + 2)
         self.assertEqual(sim.metrics['upstream_sends'], 1)
+        self.assertEqual((sim.metrics['new_block'], sim.metrics['upstream_end']), (1, 1))
+        for stream in ('observed', 'reopened'):
+            receipt = report['mempool'][stream]
+            # The callback's delay, the hold, generate, and the end after it.
+            self.assertEqual(receipt['end_seconds'], 0.261)
+            self.assertEqual(receipt['end_after_mining_min_seconds'], 0.015)
+            self.assertEqual((receipt['hold_seconds'], receipt['subscribers_before_mining']), (0.2, 1))
+            self.assertEqual((receipt['messages'], receipt['block_ends']), (1, 1))
+
+    def test_late_read_of_a_valid_probe_finish_passes(self):
+        sim = Sim()
+        sim.drain_ns = 10_000 * MS
+        self.assertEqual(self.run_check(sim)['final_height'], TIP + 2)
+
+    def test_stream_ending_with_its_snapshot_fails_without_mining(self):
+        self.refused_before_mining(Sim('snapshot end'),
+                                   'first mempool stream before mining: block_ends changed by 1')
+
+    def test_subscriber_already_gone_fails_without_mining(self):
+        self.refused_before_mining(Sim('subscriber gone'), 'did not hold one mempool subscriber')
+
+    def test_frame_and_idle_end_buffered_before_the_callback_fail_without_mining(self):
+        self.refused_before_mining(Sim('buffered idle eof'), 'did not hold one mempool subscriber')
+
+    def test_end_during_mining_fails(self):
+        sim = Sim()
+        sim.end_ns = -10 * MS
+        self.refused(sim, 'first mempool stream: the probe cannot place the stream end after mining')
+
+    def test_end_equal_to_the_host_time_through_mining_fails(self):
+        sim = Sim()
+        # The probe dispatch delay is unknown to the check, so an end this soon is unproven.
+        sim.end_ns = sim.dispatch_ns
+        self.refused(sim, 'first mempool stream: the probe cannot place the stream end after mining')
+        sim = Sim()
+        sim.end_ns = sim.dispatch_ns + 1
+        report = self.run_check(sim)
+        self.assertEqual(report['mempool']['observed']['end_after_mining_min_seconds'], 1e-9)
 
     def test_result_carries_no_transaction_ids_addresses_or_payloads(self):
         sim = Sim()
@@ -234,10 +326,22 @@ class CheckTransactionsTests(unittest.TestCase):
         self.refused(Sim('idle cut'), 'first mempool stream: block_ends changed by 0')
 
     def test_stream_ending_after_the_idle_window_fails_despite_a_block_end(self):
-        self.refused(Sim(), r'ended 3\.00 s after the transaction, by the idle cut', Clock(3.0))
+        sim = Sim()
+        sim.end_ns = IDLE_NS
+        self.refused(sim, r'ended 3\.24 s after the transaction, too close to the idle cut')
 
-    def test_cached_stream_without_an_upstream_call_fails(self):
-        self.refused(Sim('cached stream'), 'first mempool stream: upstream_streams changed by 0')
+    def test_idle_margin_is_strict(self):
+        sim = Sim()
+        sim.end_ns = 2_500 * MS - sim.consume_ns - 200 * MS - sim.mine_ns
+        self.refused(sim, 'too close to the idle cut')
+        sim = Sim()
+        sim.end_ns = 2_500 * MS - sim.consume_ns - 200 * MS - sim.mine_ns - 1
+        self.assertEqual(self.run_check(sim)['final_height'], TIP + 2)
+
+    def test_cached_stream_without_an_upstream_call_fails_without_mining(self):
+        sim = Sim('cached stream')
+        self.refused(sim, 'first mempool stream before mining: upstream_streams changed by 0')
+        self.assertEqual(sim.height, TIP)
 
     def test_reopened_stream_that_replays_the_mined_transaction_fails(self):
         sim = Sim('stale stream')
