@@ -631,7 +631,7 @@ fn open_writer_sealed_store(
 #[cfg(target_os = "linux")]
 fn read_sealed_stride(
     store: &RocksDbCanonicalStore,
-) -> Result<Vec<CompactBlockArtifact>, CanonicalStoreError> {
+) -> Result<Vec<CompactBlock>, CanonicalStoreError> {
     store.compact_blocks_in_range(zinder_core::BlockHeightRange::inclusive(
         BlockHeight::new(1),
         BlockHeight::new(SETTLED_HEIGHT),
