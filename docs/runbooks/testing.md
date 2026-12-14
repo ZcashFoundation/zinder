@@ -1863,6 +1863,50 @@ Run the platform-selection and relay shutdown unit tests without Docker:
 python3 -m unittest scripts/test-regtest-fixture.py
 ```
 
+## Run the private lookup publisher independently
+
+Use this loopback service to test private information retrieval (PIR) for
+transparent history and transaction display. It follows the disposable
+Regtest chain, including recent blocks. It runs outside the release
+workspace and does not change the production coverage in
+[ADR-0026](../adrs/0026-private-information-retrieval-sidecar-boundary.md).
+
+Start the [disposable wallet Regtest fixture](#disposable-wallet-regtest-fixtures)
+with a Zinder build from this checkout and leave it running. The publisher
+uses `ChainIndex`, which requires native contract revision 20 or later.
+Use port base 42100 for the loopback addresses below.
+
+The publisher checks the writer's readiness and compares the native query
+endpoint's tip hash with the Regtest node's. After a replacement at the same
+height, the publisher stays unavailable until the hashes match.
+
+Before running Cargo, prepare the pinned `zakura-pir-client` 0.0.1-rc7
+archive. The helper verifies its digest and changes only the test copy's
+`rusqlite` dependency to 0.41 for
+[RUSTSEC-2026-0459](https://rustsec.org/advisories/RUSTSEC-2026-0459.html).
+
+```bash
+python3 scripts/wallet-clients/private-lookup/prepare.py
+cargo run --locked \
+  --manifest-path scripts/wallet-clients/private-lookup/Cargo.toml \
+  --bin zinder-pir-regtest -- \
+  --rpc 127.0.0.1:42102 --index-ops 127.0.0.1:42105 \
+  --node-rpc 127.0.0.1:42132 --state .tmp/regtest-publisher.sqlite3
+```
+
+The publisher reads compact blocks from Zinder, resolves spent outputs, and
+serves private history and transaction display on loopback. Check its
+`/healthz` and `/readyz` endpoints at `127.0.0.1:19090`. Give each fixture a
+separate state file and reuse it to resume after a stop. A reorganization
+across sealed history makes the publisher unavailable.
+
+This Regtest check covers transparent activity from height 11 through a tip
+of at most 24,000. Shielded-only transactions do not add display records.
+Below 10,000 display records, the wallet can recover history but skips
+transaction display. An unresolved input or missing mixed-transaction fee
+prevents publication. Stop the publisher with Ctrl+C and stop the fixture
+when finished.
+
 ## Gate a real wallet lifecycle
 
 Start the disposable fixture for the wallet's activation schedule, then use the
