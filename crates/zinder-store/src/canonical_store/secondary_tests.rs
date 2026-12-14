@@ -3443,12 +3443,12 @@ fn boundary_tx_variant(
     }
 }
 
-fn boundary_tx_and_facts(
-    height_num: u32,
-) -> (
+type BoundaryTransaction = (
     zinder_core::CompactTransaction,
     zinder_core::CanonicalTransactionFacts,
-) {
+);
+
+fn boundary_tx_and_facts(height_num: u32) -> BoundaryTransaction {
     use zinder_core::{
         CanonicalTransactionFacts, CompactTransaction, SerializedBytesDigest, TransactionId,
         TransactionIntrinsicValueBalances,
@@ -3488,6 +3488,22 @@ fn boundary_build_block(
     activations: &NetworkUpgradeActivations,
     with_checkpoint: bool,
 ) -> Result<crate::CanonicalBuildBlock, Box<dyn std::error::Error>> {
+    boundary_block_with_transaction(
+        height_num,
+        parent_hash,
+        activations,
+        with_checkpoint,
+        boundary_tx_and_facts(height_num),
+    )
+}
+
+fn boundary_block_with_transaction(
+    height_num: u32,
+    parent_hash: [u8; 32],
+    activations: &NetworkUpgradeActivations,
+    with_checkpoint: bool,
+    (compact_tx, tx_facts): BoundaryTransaction,
+) -> Result<crate::CanonicalBuildBlock, Box<dyn std::error::Error>> {
     use zinder_core::{
         BlockHeaderArtifact, CanonicalBlockFacts, CanonicalBlockFactsDigestVersion,
         CanonicalBlockReplayFormatVersion, CompactChainMetadata, SerializedBytesDigest,
@@ -3496,7 +3512,6 @@ fn boundary_build_block(
 
     let height = BlockHeight::new(height_num);
     let block_hash = boundary_det_hash(height_num);
-    let (compact_tx, tx_facts) = boundary_tx_and_facts(height_num);
     let facts = CanonicalBlockFacts {
         block_header: BlockHeaderArtifact::new(
             height,
@@ -3736,6 +3751,14 @@ fn published_boundary_store(
     store_path: &std::path::Path,
     tip_height: u32,
 ) -> Result<(RocksDbCanonicalStore, NetworkUpgradeActivations), Box<dyn std::error::Error>> {
+    published_boundary_store_with_transactions(store_path, tip_height, boundary_tx_and_facts)
+}
+
+fn published_boundary_store_with_transactions(
+    store_path: &std::path::Path,
+    tip_height: u32,
+    transaction: fn(u32) -> BoundaryTransaction,
+) -> Result<(RocksDbCanonicalStore, NetworkUpgradeActivations), Box<dyn std::error::Error>> {
     use crate::{
         CanonicalBaselinePublication, CanonicalStoreBuildPlan, RocksDbCanonicalBuilder,
         TREE_STATE_CHECKPOINT_STRIDE,
@@ -3766,7 +3789,8 @@ fn published_boundary_store(
     let mut parent = Network::ZcashTestnet.genesis_hash().as_bytes();
     for h in 1_u32..=tip_height {
         let with_ckpt = h == tip_height || h.is_multiple_of(TREE_STATE_CHECKPOINT_STRIDE);
-        let blk = boundary_build_block(h, parent, &activations, with_ckpt)?;
+        let blk =
+            boundary_block_with_transaction(h, parent, &activations, with_ckpt, transaction(h))?;
         parent = blk.facts.block_header.block_hash.as_bytes();
         blocks.push(Ok(blk));
     }
@@ -4557,3 +4581,5 @@ fn a_generation_over_a_rebuilt_store_does_not_read_through_the_old_readers()
     drop(rebuilt);
     Ok(())
 }
+
+mod spent_output_header_cache;

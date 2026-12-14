@@ -1002,6 +1002,7 @@ pub(super) fn visit_replay_facts_at_heights_with_cache<E>(
     ctx: SegmentStoreContext<'_>,
     ready_evidence: &CanonicalStoreReadyEvidence,
     heights: &[BlockHeight],
+    header_reads: &ReadOptions,
     mut visit: impl FnMut(usize, Option<CanonicalBlockFacts>) -> Result<(), E>,
 ) -> Result<(), E>
 where
@@ -1037,6 +1038,7 @@ where
                     ctx.db,
                     &supplement,
                     target_height,
+                    header_reads,
                 )?;
                 visit(orig_index, Some(replay.into_facts()))?;
                 cursor += 1;

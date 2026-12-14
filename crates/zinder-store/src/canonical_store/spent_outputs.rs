@@ -49,6 +49,7 @@ use super::{
     publication::column_family,
     reader::{CanonicalServingRead, read_block_headers_at},
     rocksdb::{BLOCK_SPENT_OUTPUT_SCRIPTS_COLUMN_FAMILY, BLOCK_SPENT_OUTPUTS_COLUMN_FAMILY},
+    settled_segments::store_access,
 };
 
 /// Row format this binary writes and reads.
@@ -202,6 +203,7 @@ impl<S: CanonicalServingRead> SpentOutputSource for ServingSource<'_, S> {
             self.0.serving_context(),
             &ready,
             heights,
+            &store_access::verified_read_options(),
             |index, block| visit(index, block.as_ref()),
         )
     }

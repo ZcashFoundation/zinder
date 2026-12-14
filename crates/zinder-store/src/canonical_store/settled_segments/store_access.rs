@@ -386,17 +386,17 @@ pub(in crate::canonical_store) const fn segment_modules_for_stored_set(
     }
 }
 
-/// Reads and decodes one canonical [`BlockHeaderArtifact`] without polluting the block cache.
 fn read_block_header_from_db(
     db: &DB,
     height: BlockHeight,
+    header_reads: &ReadOptions,
 ) -> Result<Option<BlockHeaderArtifact>, CanonicalStoreError> {
     let family = db
         .cf_handle(BLOCK_HEADER_COLUMN_FAMILY)
         .ok_or_else(|| CanonicalStoreError::publication("block_header column family is absent"))?;
     let key = encode_height_key_ascending(height);
     let Some(encoded) = db
-        .get_cf_opt(&family, key, &uncached_read_options())
+        .get_cf_opt(&family, key, header_reads)
         .map_err(|source| CanonicalStoreError::RocksDbOperation {
             operation: "block header read",
             source,
@@ -615,8 +615,9 @@ pub(in crate::canonical_store) fn reconstruct_replay_from_segment(
     db: &DB,
     supplement: &SettledSupplementSegmentReader,
     height: BlockHeight,
+    header_reads: &ReadOptions,
 ) -> Result<ValidatedCanonicalBlockReplay, CanonicalStoreError> {
-    let header = read_block_header_from_db(db, height)?.ok_or_else(|| {
+    let header = read_block_header_from_db(db, height, header_reads)?.ok_or_else(|| {
         CanonicalStoreError::block_replay_sequence(format!(
             "block header at settled height {} is absent",
             height.value()
@@ -768,7 +769,8 @@ pub(in crate::canonical_store) fn read_replay_step_split(
 ) -> Result<PersistedReplayStep, CanonicalStoreError> {
     if let Some(entry) = resolve_settled_segment_for_height(ctx.db, ctx.sealed_segments, height)? {
         let supplement = open_replay_supplement_reader(ctx, &entry)?;
-        let replay = reconstruct_replay_from_segment(ctx.db, &supplement, height)?;
+        let replay =
+            reconstruct_replay_from_segment(ctx.db, &supplement, height, &uncached_read_options())?;
         return replay_step_from_validated(replay);
     }
     if let Some(encoded) =
