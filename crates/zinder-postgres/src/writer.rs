@@ -32,7 +32,8 @@ use crate::encoding::{
 };
 use crate::reader::PostgresWriterUpgradePark;
 use crate::schema::{
-    CANONICAL_SCHEMA_FORMAT_VERSION, ensure_schema_initialized, validate_schema_name,
+    CANONICAL_SCHEMA_FORMAT_VERSION, ensure_schema_initialized, require_empty_store,
+    validate_schema_name,
 };
 use crate::segment_sealer::{
     DEFAULT_MAX_SETTLED_SEGMENT_BYTES, SealBatchParams, SealedSegmentBundle, SettledSegmentBlock,
@@ -3083,6 +3084,8 @@ async fn check_construction_reset(
                 schema: schema.to_owned(),
             });
         }
+    } else {
+        require_empty_store(txn, schema).await?;
     }
 
     let missing = txn

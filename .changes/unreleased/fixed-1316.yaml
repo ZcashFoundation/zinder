@@ -1,0 +1,7 @@
+kind: fixed
+body: The PostgreSQL writer now refuses to erase a populated canonical store when its metadata row is missing. An interrupted first build can still restart if only the writer lease remains. Healthy stores need no migration or extra downtime. To roll back, redeploy the previous binary only after confirming the metadata is intact.
+time: 2026-12-14T11:52:19.927907679Z
+custom:
+    Bump: patch
+    PR: "1316"
+    Upgrade: compatible

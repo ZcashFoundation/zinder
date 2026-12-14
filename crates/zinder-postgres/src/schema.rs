@@ -1,5 +1,6 @@
 //! PostgreSQL canonical schema definition (`postgres-canonical-v4`) and least-privilege setup.
 
+use tokio_postgres::Transaction;
 use tokio_postgres::types::Type;
 
 use crate::PostgresStoreError;
@@ -86,6 +87,9 @@ pub(crate) async fn ensure_schema_initialized(
         }
         add_writer_freshness_table(pool, schema).await?;
         verify_required_tables_present(pool, schema).await?;
+        if version.is_none() {
+            initialize_empty_schema(pool, schema, None).await?;
+        }
         return add_missing_mempool_columns(pool, schema).await;
     }
 
@@ -103,8 +107,51 @@ pub(crate) async fn ensure_schema_initialized(
     } else {
         render_schema_ddl(schema)
     };
-    pool.batch_execute("initializing postgres canonical schema DDL", &ddl)
+    initialize_empty_schema(pool, schema, Some(ddl)).await
+}
+
+async fn initialize_empty_schema(
+    pool: &PostgresClientPool,
+    schema: &str,
+    ddl: Option<String>,
+) -> Result<(), PostgresStoreError> {
+    let schema = schema.to_owned();
+    pool.with_write_transaction("initializing postgres canonical schema", move |txn| {
+        Box::pin(async move {
+            // IF NOT EXISTS can also recreate a lost metadata table in a populated schema.
+            if let Some(ddl) = ddl {
+                txn.batch_execute(&ddl).await.map_err(|err| {
+                    PostgresStoreError::sql("initializing postgres canonical schema DDL", &err)
+                })?;
+            }
+            require_empty_store(&txn, &schema).await?;
+            Ok((txn, ()))
+        })
+    })
+    .await
+}
+
+pub(crate) async fn require_empty_store(
+    txn: &Transaction<'_>,
+    schema: &str,
+) -> Result<(), PostgresStoreError> {
+    // The fence commits separately and can survive an interrupted first construction.
+    let rows = REQUIRED_TABLES
+        .iter()
+        .filter(|table| **table != "canonical_writer_fence")
+        .map(|table| format!("SELECT 1 FROM {schema}.{table}"))
+        .collect::<Vec<_>>()
+        .join(" UNION ALL ");
+    let populated = txn
+        .query_typed_one(&format!("SELECT EXISTS ({rows})"), &[])
         .await
+        .map_err(|err| PostgresStoreError::sql("checking for existing canonical rows", &err))?;
+    if populated.get(0) {
+        return Err(PostgresStoreError::admission(format!(
+            "schema '{schema}' contains canonical rows without store_metadata row 1"
+        )));
+    }
+    Ok(())
 }
 
 async fn verify_required_tables_present(

@@ -1031,6 +1031,12 @@ cancelled while it waited on one, the builder refuses further batches and
 publication. Chunk boundaries, segment bytes, and catalog rows
 match staged sealing.
 
+If row 1 of `store_metadata` is missing, the writer refuses construction
+unless every required table except `canonical_writer_fence` is empty.
+It checks before claiming the lease and again in the reset transaction
+under the fence. The lease commits separately, so a fence alone can remain
+after an interrupted first construction.
+
 Construction truncates the canonical tables and resets
 the build metadata in one transaction, with a five-second lock timeout and a
 two-minute statement timeout for the reset. Under the writer fence, the
