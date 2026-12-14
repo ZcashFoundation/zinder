@@ -7,39 +7,20 @@
 //! `a231c16a0f22dfaaf3fc8d0c845d2dbfd3c9b4c37bd619cb8013c468b269c793`). An
 //! independent encoder wrote the vectors from the specifications.
 //!
-//! The vectors mark an address with an Orchard receiver beside the
-//! post-quantum receiver valid but not a lookup string. The draft ZIP
-//! *Post-Quantum Transparent Protocol* ([zcash/zips#1518]) permits the pair,
-//! and Zinder looks such an address up by its post-quantum receiver. The
-//! vectors also refuse an unrecognized receiver beside the post-quantum
-//! receiver, which the draft requires a consumer to ignore; Zinder looks those
-//! addresses up by their post-quantum receiver too.
-//!
-//! [zcash/zips#1518]: https://github.com/zcash/zips/pull/1518
+//! Both the vectors and Zinder enforce the strict single-receiver rule: a
+//! lookup string contains only a single post-quantum receiver (`0x04`) plus
+//! valid metadata. Companion Orchard or unrecognized receivers are refused
+//! alongside P2PKH, P2SH, and Sapling receivers.
 
 use eyre::{Result, eyre};
 use serde_json::Value;
 use zinder_core::wire::{
-    POST_QUANTUM_LOOKUP_FORMAT, POST_QUANTUM_LOOKUP_MAX_LEN, PostQuantumLookup,
-    PostQuantumLookupError, encode_post_quantum_lookup, parse_post_quantum_lookup,
+    POST_QUANTUM_LOOKUP_FORMAT, POST_QUANTUM_LOOKUP_MAX_LEN, PostQuantumLookupError,
+    encode_post_quantum_lookup, parse_post_quantum_lookup,
 };
 use zinder_core::{Network, TransparentLockHash};
 
 const VECTORS_JSON: &str = include_str!("../fixtures/pq_ua_lookup_vectors.json");
-
-/// Vectors of valid `tu` addresses that hold an Orchard receiver beside the
-/// post-quantum receiver.
-const ORCHARD_BESIDE_POST_QUANTUM: [&str; 2] = ["orchard_and_pq", "orchard_and_pq_with_metadata"];
-
-/// Vectors that call an address invalid because it holds an unrecognized
-/// receiver (typecode `0x05`) beside the post-quantum receiver.
-///
-/// They predate zcash/zips#1518 commit `975b6c456`, under which a consumer
-/// ignores a receiver whose typecode it does not recognize and refuses only a
-/// P2PKH, P2SH, or Sapling receiver beside the post-quantum one. Zinder
-/// follows the draft, so each names its network's `pq_only` key.
-const UNRECOGNIZED_BESIDE_POST_QUANTUM: [&str; 2] =
-    ["pq_and_unknown_receiver", "orchard_pq_and_unknown_receiver"];
 
 fn vectors() -> Result<Value> {
     Ok(serde_json::from_str(VECTORS_JSON)?)
@@ -66,53 +47,6 @@ fn number(case: &Value, field: &str) -> Result<u64> {
         .ok_or_else(|| eyre!("vector field {field} is not a number"))
 }
 
-/// The bare lookup string vector on `network`, which holds the same
-/// post-quantum receiver as that network's companion vectors.
-fn post_quantum_only_case<'a>(cases: &'a [Value], network: &str) -> Result<&'a Value> {
-    cases
-        .iter()
-        .find(|case| case["name"] == "pq_only" && case["network"] == network)
-        .ok_or_else(|| eyre!("no pq_only vector on {network}"))
-}
-
-/// Asserts that a vector with a receiver beside the post-quantum one names the
-/// same key as its network's bare `pq_only` vector.
-fn assert_names_the_post_quantum_only_key(
-    cases: &[Value],
-    case: &Value,
-    lookup: &PostQuantumLookup,
-) -> Result<()> {
-    let name = text(case, "name")?;
-    let network = network(text(case, "network")?)?;
-    let post_quantum_only = post_quantum_only_case(cases, text(case, "network")?)?;
-    assert_eq!(
-        lookup.canonical(),
-        text(post_quantum_only, "canonical")?,
-        "{name} ({network:?}): the canonical string names the post-quantum receiver alone"
-    );
-    assert_eq!(
-        u64::from(lookup.format()),
-        number(post_quantum_only, "format")?,
-        "{name} ({network:?})"
-    );
-    assert_eq!(
-        u64::from(lookup.scheme()),
-        number(post_quantum_only, "scheme")?,
-        "{name} ({network:?})"
-    );
-    assert_eq!(
-        hex::encode(lookup.commitment()),
-        text(post_quantum_only, "commitment_hex")?,
-        "{name} ({network:?})"
-    );
-    assert_eq!(
-        lookup.lock_hash(),
-        parse_post_quantum_lookup(text(post_quantum_only, "address")?, network)?.lock_hash(),
-        "{name} ({network:?}): the companion receiver does not change the key"
-    );
-    Ok(())
-}
-
 #[test]
 fn max_length_matches_the_vectors() -> Result<()> {
     let max_length = number(&vectors()?, "max_lookup_length")?;
@@ -127,8 +61,6 @@ fn lookup_matches_every_shared_vector() -> Result<()> {
         .as_array()
         .ok_or_else(|| eyre!("cases is not an array"))?;
     assert_eq!(cases.len(), 74);
-    let mut orchard_companions = 0_usize;
-    let mut unrecognized_companions = 0_usize;
     for case in cases {
         let name = text(case, "name")?;
         let network = network(text(case, "network")?)?;
@@ -136,18 +68,6 @@ fn lookup_matches_every_shared_vector() -> Result<()> {
             .as_bool()
             .ok_or_else(|| eyre!("{name}: lookup_eligible is not a bool"))?;
         let parsed = parse_post_quantum_lookup(text(case, "address")?, network);
-        if ORCHARD_BESIDE_POST_QUANTUM.contains(&name) {
-            assert_eq!(case["ua_valid"].as_bool(), Some(true), "{name}");
-            assert_names_the_post_quantum_only_key(cases, case, &parsed?)?;
-            orchard_companions += 1;
-            continue;
-        }
-        if UNRECOGNIZED_BESIDE_POST_QUANTUM.contains(&name) {
-            assert_eq!(case["ua_valid"].as_bool(), Some(false), "{name}");
-            assert_names_the_post_quantum_only_key(cases, case, &parsed?)?;
-            unrecognized_companions += 1;
-            continue;
-        }
         assert_eq!(
             parsed.is_ok(),
             eligible,
@@ -189,8 +109,6 @@ fn lookup_matches_every_shared_vector() -> Result<()> {
             "{name}: the canonical string is its own canonical form"
         );
     }
-    assert_eq!(orchard_companions, 4);
-    assert_eq!(unrecognized_companions, 4);
     Ok(())
 }
 
@@ -238,22 +156,22 @@ fn refusals_name_the_rule_the_string_breaks() -> Result<()> {
         refusal("pq_only_revision_0")?,
         PostQuantumLookupError::NotTransparentRevision2
     );
-    assert_eq!(
-        refusal("pq_and_p2pkh")?,
-        PostQuantumLookupError::NotPermittedBesidePostQuantum { typecode: 0x00 }
-    );
-    assert_eq!(
-        refusal("pq_and_p2sh")?,
-        PostQuantumLookupError::NotPermittedBesidePostQuantum { typecode: 0x01 }
-    );
-    assert_eq!(
-        refusal("pq_and_sapling")?,
-        PostQuantumLookupError::NotPermittedBesidePostQuantum { typecode: 0x02 }
-    );
-    assert_eq!(
-        refusal("p2pkh_orchard_and_pq")?,
-        PostQuantumLookupError::NotPermittedBesidePostQuantum { typecode: 0x00 }
-    );
+    for (vector_name, typecode) in [
+        ("pq_and_p2pkh", 0x00),
+        ("pq_and_p2sh", 0x01),
+        ("pq_and_sapling", 0x02),
+        ("p2pkh_orchard_and_pq", 0x00),
+        ("orchard_and_pq", 0x03),
+        ("orchard_and_pq_with_metadata", 0x03),
+        ("pq_and_unknown_receiver", 0x05),
+        ("orchard_pq_and_unknown_receiver", 0x03),
+    ] {
+        assert_eq!(
+            refusal(vector_name)?,
+            PostQuantumLookupError::NotPermittedBesidePostQuantum { typecode },
+            "{vector_name}"
+        );
+    }
     for no_post_quantum_receiver in ["unknown_receiver_only", "p2pkh_only"] {
         assert_eq!(
             refusal(no_post_quantum_receiver)?,

@@ -9,16 +9,17 @@
 //! Protocol* ([zcash/zips#1518]). The lookup rule and the test vectors follow
 //! `zcash_address::unified::pq_lookup` in Zakura Common (`zakura-core/common`)
 //! at commit `f5805b7c12ed3b83f3a758103091cefb2eb5fe82`, from which
-//! `zakura-address` 7.0.0-alpha.5 was published. Those vectors call an address
-//! with an Orchard receiver beside the post-quantum one valid but not a lookup
-//! string; Zinder accepts it, as the draft permits the pair. They also refuse
-//! an unrecognized receiver beside the post-quantum one, which the draft
-//! requires a consumer to ignore, so Zinder accepts that address too.
+//! `zakura-address` 7.0.0-alpha.5 was published. Both the vectors and Zinder
+//! enforce the strict single-receiver rule: only a single post-quantum
+//! receiver (`0x04`) plus valid metadata may be present. Companion Orchard or
+//! unrecognized data receivers are refused alongside P2PKH, P2SH, and Sapling.
 //!
 //! `zcash_address` decodes the receiver and refuses a P2PKH, P2SH, or Sapling
-//! receiver beside it. It still accepts the receiver under a `zu` prefix and
-//! skips the padding bits, so this module adds those rules. The typecode is
-//! provisional; lookup strings change when the ZIP process assigns one.
+//! receiver beside it. It still accepts the receiver under a `zu` prefix,
+//! permits companion Orchard or unrecognized data receivers at container
+//! parse time, and skips the Bech32m padding bits, so this module enforces
+//! those lookup rules on top. The typecode is provisional; lookup strings change
+//! when the ZIP process assigns one.
 //!
 //! [ZIP 316]: https://zips.z.cash/zip-0316
 //! [zcash/zips#1518]: https://github.com/zcash/zips/pull/1518
@@ -80,6 +81,16 @@ pub struct PostQuantumLookup {
 }
 
 impl PostQuantumLookup {
+    /// Builds a post-quantum lookup descriptor from a decoded receiver on `network`.
+    #[must_use]
+    pub(crate) fn from_receiver(network: Network, scheme: u8, commitment: [u8; 32]) -> Self {
+        Self {
+            scheme,
+            commitment,
+            canonical: encode_post_quantum_lookup(network, scheme, &commitment),
+        }
+    }
+
     /// Post-quantum output format of the key, always
     /// [`POST_QUANTUM_LOOKUP_FORMAT`].
     #[must_use]
@@ -162,7 +173,8 @@ pub enum PostQuantumLookupError {
     #[error("lookup string holds no post-quantum receiver")]
     NoPostQuantumReceiver,
     /// The address holds a receiver that may not sit beside a post-quantum
-    /// receiver: a P2PKH, P2SH, or Sapling receiver.
+    /// receiver in a lookup string: P2PKH, P2SH, Sapling, Orchard, or an
+    /// unrecognized data receiver.
     #[error("receiver typecode {typecode:#04x} is not permitted beside a post-quantum receiver")]
     NotPermittedBesidePostQuantum {
         /// Typecode of the refused receiver.
@@ -197,11 +209,10 @@ pub fn has_post_quantum_lookup_prefix(text: &str) -> bool {
 /// - It holds one post-quantum receiver: typecode `0x04`, holding a scheme byte
 ///   and the 32-byte commitment to the spending script that a post-quantum
 ///   output stores. The typecode implies output format 0, the only format
-///   defined. An Orchard receiver (`0x03`) may sit beside it, as may a
-///   receiver whose typecode Zinder does not recognize: any data typecode
-///   above `0x04`, outside the metadata range `0xC0` to `0xFC`. The lookup
-///   uses the post-quantum receiver and ignores the others. A P2PKH (`0x00`),
-///   P2SH (`0x01`), or Sapling (`0x02`) receiver makes the address invalid.
+///   defined. No other data receiver may sit beside it: P2PKH (`0x00`),
+///   P2SH (`0x01`), Sapling (`0x02`), Orchard (`0x03`), and unrecognized data
+///   receivers are refused. Valid metadata items (such as Address Expiry) are
+///   accepted and omitted from [`PostQuantumLookup::canonical`].
 /// - Address Expiry items are parsed and ignored, because an expired address
 ///   can still hold coins. Unknown SHOULD-understand metadata is ignored and
 ///   unknown MUST-understand metadata refuses the string, as ZIP 316 requires.
@@ -394,26 +405,39 @@ struct PostQuantumReceiver {
     alone: bool,
 }
 
-/// The address's post-quantum receiver. The container decoder already
-/// refuses a repeated typecode and a receiver that may not sit beside it.
+/// The address's single post-quantum receiver.
+///
+/// The container decoder already refuses repeated typecodes and P2PKH, P2SH, or
+/// Sapling receivers beside `0x04`. This check also enforces the strict
+/// single-receiver rule for lookup strings, refusing companion Orchard or
+/// unrecognized data receivers while still permitting metadata items.
 fn post_quantum_receiver(
     address: &UnifiedAddress,
 ) -> Result<PostQuantumReceiver, PostQuantumLookupError> {
-    let receiver = address
-        .items_as_parsed()
-        .iter()
-        .find_map(|address_item| match address_item {
-            Uitem::Data(Receiver::PqP2sh(receiver)) => Some(receiver),
-            Uitem::Data(
-                Receiver::P2pkh(_)
-                | Receiver::P2sh(_)
-                | Receiver::Sapling(_)
-                | Receiver::Orchard(_)
-                | Receiver::Unknown { .. },
-            )
-            | Uitem::Metadata(_) => None,
-        })
-        .ok_or(PostQuantumLookupError::NoPostQuantumReceiver)?;
+    let mut found_receiver = None;
+    let mut companion_typecode = None;
+    for address_item in address.items_as_parsed() {
+        match address_item {
+            Uitem::Data(Receiver::PqP2sh(receiver)) => {
+                found_receiver = Some(receiver);
+            }
+            Uitem::Data(other) if companion_typecode.is_none() => {
+                companion_typecode = Some(match other {
+                    Receiver::P2pkh(_) => 0x00,
+                    Receiver::P2sh(_) => 0x01,
+                    Receiver::Sapling(_) => 0x02,
+                    Receiver::Orchard(_) => 0x03,
+                    Receiver::Unknown { typecode, .. } => *typecode,
+                    Receiver::PqP2sh(_) => POST_QUANTUM_RECEIVER_TYPECODE,
+                });
+            }
+            Uitem::Data(_) | Uitem::Metadata(_) => {}
+        }
+    }
+    let receiver = found_receiver.ok_or(PostQuantumLookupError::NoPostQuantumReceiver)?;
+    if let Some(typecode) = companion_typecode {
+        return Err(PostQuantumLookupError::NotPermittedBesidePostQuantum { typecode });
+    }
     Ok(PostQuantumReceiver {
         scheme: receiver.scheme().to_u8(),
         commitment: *receiver.commitment(),
@@ -534,36 +558,42 @@ mod tests {
         .concat()
     }
 
-    /// A receiver with a typecode Zinder does not recognize is ignored,
-    /// with or without an Orchard receiver, so the address names the same key
-    /// and canonical string as the post-quantum receiver alone.
+    /// Companion Orchard and unrecognized data receivers beside a post-quantum
+    /// receiver are refused under the strict single-receiver lookup rule.
     #[test]
-    fn unrecognized_receivers_beside_the_post_quantum_receiver_are_ignored()
+    fn companion_orchard_and_unrecognized_receivers_are_refused()
     -> Result<(), Box<dyn std::error::Error>> {
         let commitment = [7; 32];
         let post_quantum = raw_post_quantum_item(&commitment);
         let orchard = [&[0x03, 43][..], &[9; 43]].concat();
-        let canonical = encode_post_quantum_lookup(Network::ZcashMainnet, 1, &commitment);
         // CompactSize typecodes: 0x05 and 0xbf bound the one-byte data range,
         // and 0xfd is the first data typecode past the metadata range.
-        for unknown in [
-            &[0x05, 2, 0xaa, 0xbb][..],
-            &[0xbf, 1, 0xaa][..],
-            &[0xfd, 0xfd, 0x00, 1, 0xaa][..],
+        for (unknown, expected_unknown_typecode) in [
+            (&[0x05, 2, 0xaa, 0xbb][..], 0x05),
+            (&[0xbf, 1, 0xaa][..], 0xbf),
+            (&[0xfd, 0xfd, 0x00, 1, 0xaa][..], 0xfd),
         ] {
-            for items in [
-                [&post_quantum[..], unknown].concat(),
-                [&orchard[..], &post_quantum, unknown].concat(),
-            ] {
-                let address = encode_raw_items(Network::ZcashMainnet, &items)?;
-                let lookup = parse_post_quantum_lookup(&address, Network::ZcashMainnet)?;
-                assert_eq!(lookup.canonical(), canonical, "{address}");
-                assert_eq!(
-                    lookup.lock_hash(),
-                    TransparentLockHash::of_post_quantum(0, 1, &commitment),
-                    "{address}"
-                );
-            }
+            let pq_and_unknown = encode_raw_items(
+                Network::ZcashMainnet,
+                &[&post_quantum[..], unknown].concat(),
+            )?;
+            assert_eq!(
+                parse_post_quantum_lookup(&pq_and_unknown, Network::ZcashMainnet),
+                Err(PostQuantumLookupError::NotPermittedBesidePostQuantum {
+                    typecode: expected_unknown_typecode,
+                }),
+                "{pq_and_unknown}"
+            );
+
+            let orchard_pq_and_unknown = encode_raw_items(
+                Network::ZcashMainnet,
+                &[&orchard[..], &post_quantum, unknown].concat(),
+            )?;
+            assert_eq!(
+                parse_post_quantum_lookup(&orchard_pq_and_unknown, Network::ZcashMainnet),
+                Err(PostQuantumLookupError::NotPermittedBesidePostQuantum { typecode: 0x03 }),
+                "{orchard_pq_and_unknown}"
+            );
         }
         Ok(())
     }

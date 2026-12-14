@@ -2,7 +2,8 @@ use eyre::{Result, eyre};
 use tokio_stream::StreamExt as _;
 use tonic::transport::Channel;
 use zinder_core::wire::{
-    encode_internal_block_hash, encode_internal_transaction_id, parse_post_quantum_lookup,
+    PostQuantumLookupError, encode_internal_block_hash, encode_internal_transaction_id,
+    parse_post_quantum_lookup,
 };
 use zinder_query::WalletQueryApi as _;
 use zinder_testkit::{NU8_ACTIVATION_HEIGHT, Nu8AddressAnswer, Nu8ChainState, Nu8RegtestChain};
@@ -39,6 +40,14 @@ async fn wallet_preset_serves_captured_post_quantum_history_balances_and_outputs
             assert_balances_and_utxos(&mut client, &query, address, &capture.answers[address])
                 .await?;
         }
+        assert_non_canonical_single_receiver_accepted(
+            &mut client,
+            &chain,
+            &capture.answers[SPENT_ADDRESS],
+            &capture.answers[UNSPENT_ADDRESS],
+            capture.tip,
+        )
+        .await?;
         assert_companion_receiver_refused(&mut client).await?;
         assert_unadmitted_index_refused(&query).await?;
         let mut reorg_store = publish_replaced_tip(&chain).await?;
@@ -248,7 +257,7 @@ async fn assert_balances_and_utxos(
         assert_eq!(native.value_zat, fact.value_zat);
         assert_eq!(native.block_height, fact.block_height);
         assert_eq!(native.lock.lock_hash(), lock_hash);
-        assert_eq!(reply.address, address);
+        assert_eq!(reply.address, key.canonical());
         assert_eq!(
             reply.txid,
             encode_internal_transaction_id(fact.outpoint.transaction_id)
@@ -270,6 +279,82 @@ async fn assert_balances_and_utxos(
     Ok(())
 }
 
+async fn assert_non_canonical_single_receiver_accepted(
+    client: &mut CompactTxStreamerClient<Channel>,
+    chain: &Nu8RegtestChain,
+    spent_answer: &Nu8AddressAnswer,
+    unspent_answer: &Nu8AddressAnswer,
+    tip: zinder_core::BlockId,
+) -> Result<()> {
+    // Uppercase single-receiver spelling is accepted, deduplicated against its
+    // canonical lowercase form, and replies report the canonical address.
+    let uppercase_unspent = UNSPENT_ADDRESS.to_ascii_uppercase();
+    let balance = client
+        .get_taddress_balance(lightwalletd::AddressList {
+            addresses: vec![UNSPENT_ADDRESS.to_owned(), uppercase_unspent.clone()],
+        })
+        .await?
+        .into_inner();
+    assert_eq!(
+        balance.value_zat,
+        i64::try_from(unspent_answer.balance_zat)?
+    );
+
+    let utxos = client
+        .get_address_utxos(lightwalletd::GetAddressUtxosArg {
+            addresses: vec![UNSPENT_ADDRESS.to_owned(), uppercase_unspent.clone()],
+            ..Default::default()
+        })
+        .await?
+        .into_inner()
+        .address_utxos;
+    assert_eq!(utxos.len(), unspent_answer.unspent_outputs.len());
+    for utxo in &utxos {
+        assert_eq!(utxo.address, UNSPENT_ADDRESS);
+    }
+
+    let streamed_utxos = client
+        .get_address_utxos_stream(lightwalletd::GetAddressUtxosArg {
+            addresses: vec![uppercase_unspent],
+            ..Default::default()
+        })
+        .await?
+        .into_inner()
+        .collect::<Result<Vec<_>, _>>()
+        .await?;
+    assert_eq!(streamed_utxos, utxos);
+
+    let uppercase_spent = SPENT_ADDRESS.to_ascii_uppercase();
+    assert_history(
+        client,
+        chain,
+        &uppercase_spent,
+        spent_answer,
+        &lightwalletd::BlockId {
+            height: u64::from(tip.height.value()),
+            hash: encode_internal_block_hash(tip.hash).to_vec(),
+        },
+    )
+    .await?;
+
+    // Single-receiver PQ address carrying Address Expiry metadata (`pq_expiry_height` regtest vector).
+    let with_expiry = concat!(
+        "turegtest1hk7793e4xk9k7vseukkrqc9d46n289gswm2nt3kem5tpy6hvtx3xgqvq9kx",
+        "prj9rj4asq99e4km3n2pevjsmqgv05gcs5g7ghr"
+    );
+    let parsed_expiry = parse_post_quantum_lookup(with_expiry, Network::ZcashRegtest)?;
+    let expiry_utxos = client
+        .get_address_utxos(lightwalletd::GetAddressUtxosArg {
+            addresses: vec![with_expiry.to_owned(), parsed_expiry.canonical().to_owned()],
+            ..Default::default()
+        })
+        .await?
+        .into_inner()
+        .address_utxos;
+    assert_eq!(expiry_utxos, [] as [lightwalletd::GetAddressUtxosReply; 0]);
+    Ok(())
+}
+
 // The Orchard + PQ Regtest vector from zakura-address 7.0.0-alpha.5.
 async fn assert_companion_receiver_refused(
     client: &mut CompactTxStreamerClient<Channel>,
@@ -279,9 +364,9 @@ async fn assert_companion_receiver_refused(
         "spz9pcksj0q0nccenc94e8r7h6g9mchg0e8xgnxcvajuartwhfmgadm8whhmhefnq4qsecgwtmw",
         "qekakawzvmwy2r6srv"
     );
-    assert_ne!(
-        parse_post_quantum_lookup(address, Network::ZcashRegtest)?.canonical(),
-        address,
+    assert_eq!(
+        parse_post_quantum_lookup(address, Network::ZcashRegtest),
+        Err(PostQuantumLookupError::NotPermittedBesidePostQuantum { typecode: 0x03 }),
     );
     let status = client
         .get_address_utxos(lightwalletd::GetAddressUtxosArg {
@@ -291,7 +376,7 @@ async fn assert_companion_receiver_refused(
         .await
         .err()
         .ok_or_else(|| eyre!("accepted a post-quantum address with an Orchard receiver"))?;
-    assert_eq!(status.code(), Code::Unimplemented);
+    assert_eq!(status.code(), Code::InvalidArgument);
     Ok(())
 }
 
@@ -312,6 +397,26 @@ async fn assert_unadmitted_index_refused(query: &WalletServingQuery<()>) -> Resu
         .err()
         .ok_or_else(|| eyre!("an adapter without an admitted index returned a balance"))?;
     assert_eq!(status.code(), Code::Unimplemented);
+
+    // Every address is validated before returning UNIMPLEMENTED for unsupported PQ.
+    let invalid_utxo_status = no_index
+        .get_address_utxos(Request::new(lightwalletd::GetAddressUtxosArg {
+            addresses: vec![UNSPENT_ADDRESS.to_owned(), "not-an-address".to_owned()],
+            ..Default::default()
+        }))
+        .await
+        .err()
+        .ok_or_else(|| eyre!("accepted an invalid address after a PQ address"))?;
+    assert_eq!(invalid_utxo_status.code(), Code::InvalidArgument);
+
+    let invalid_balance_status = no_index
+        .get_taddress_balance(Request::new(lightwalletd::AddressList {
+            addresses: vec![UNSPENT_ADDRESS.to_owned(), "not-an-address".to_owned()],
+        }))
+        .await
+        .err()
+        .ok_or_else(|| eyre!("accepted an invalid balance address after a PQ address"))?;
+    assert_eq!(invalid_balance_status.code(), Code::InvalidArgument);
     Ok(())
 }
 
