@@ -718,18 +718,78 @@ The streaming limits in the table bound specific waits. Whether a response meets
 
 ## Behind an Oblivious HTTP gateway
 
-ZODL wallets sync through a third-party Oblivious HTTP gateway by default. [ADR-0025](../adrs/0025-oblivious-http-gateway-boundary.md) records the route and the backend profile a gateway-fronted listener must meet. [Serve wallets behind an Oblivious HTTP gateway](../runbooks/oblivious-http-gateway.md) applies that profile. This listener is not yet qualified behind a running gateway. Measured against the profile:
+**No public route is qualified.** Zinder v0.40.1 served Regtest, a frozen Mainnet snapshot, and a live Testnet payment through a relay simulator. Some dense Mainnet ranges exceeded the client limit. [ADR-0025](../adrs/0025-oblivious-http-gateway-boundary.md) defines the backend profile for the third-party gateway that ZODL wallets use by default. The [operator runbook](../runbooks/oblivious-http-gateway.md#qualify-a-route) describes how to qualify a deployment.
 
 | Profile requirement | Current behavior |
 | --- | --- |
 | Cleartext HTTP/2 (h2c) from the gateway over a private network | Served on a private bind |
 | `identity` responses, `grpc-status` in trailers, `grpc-timeout` honored | Met. Responses are compressed only when `compat.response_compression` enables an encoding that the request lists, and the gateway lists only `identity` |
-| Every unary call answered or refused retryably within 10 seconds | The listener starts a response within its [9-second unary budget](#rpc-wait-budgets) or returns `UNAVAILABLE` with retry pushback. |
-| A stream's next message within 20 seconds, and the whole stream within 80 seconds | Headers arrive within the tip wait plus the 10-second slot wait. Whether a dense 10,000-block Mainnet range ends within 80 seconds is unmeasured |
+| Ordinary unary calls answered or refused retryably within 10 seconds | The listener starts a response within its [9-second unary budget](#rpc-wait-budgets) or returns `UNAVAILABLE` with retry pushback. The gateway applies [longer deadlines to some methods](../runbooks/oblivious-http-gateway.md#stay-inside-the-gateways-deadlines) |
+| Ordinary streams below 20 seconds idle, 80 seconds total, and 256 MiB sealed | [Mainnet range results](#mainnet-range-results) depend on the block contents. The client library accepts up to 269,484,032 sealed bytes, including framing |
 | The gateway admitted as one aggregator peer | Met when `compat.range_admission.trusted_aggregator_cidrs` names the gateway. Its block ranges then count only against process-wide limits ([Wallet block-range admission](configuration.md#wallet-block-range-admission)) |
-| Every reader the gateway reaches gives the same answer at the same tip | Holds on one reader. Each gateway process serves `GetLatestBlock` from its chain follower while the tip is fresh. Without a fresh tip, it asks a reader and can expose differences between readers' tips. [Several readers behind the gateway](../architecture/service-operations.md#several-readers-behind-the-zodl-ohttp-gateway) lists the settings |
+| Every reader the gateway reaches gives the same answer at the same tip | The two readers agreed in the checks below. Each gateway process serves `GetLatestBlock` from its chain follower while the tip is fresh. Without a fresh tip, it asks a reader and can expose differences between readers' tips. [Several readers behind the gateway](../architecture/service-operations.md#several-readers-behind-the-zodl-ohttp-gateway) lists the settings |
 
-The deployed gateway treats blocks 100 or more below its tip as final and caches them, while Zinder can replace blocks up to its 1,000-block reorg window ([GetBlockRange](#getblockrange-and-getblockrangenullifiers)). The deployed OHTTP clients support Mainnet and Testnet only.
+The gateway caches blocks at least 100 deep as final. Zinder can replace blocks within its [1,000-block reorg window](#getblockrange-and-getblockrangenullifiers). The checks started with empty gateway caches and exclude warm-cache reorgs and cache reuse across backends.
+
+### Simulated route checks
+
+Deployed OHTTP clients support Mainnet and Testnet only. A test client exercised Regtest and a frozen Mainnet snapshot at height 3,593,347. Each network ran on one host with Zebra 7.3.0, one writer, two stateless `light-wallet` readers, and shared filesystem segments. PostgreSQL 18.7 ran without TLS or a standby. A separate Mainnet control used one RocksDB reader.
+
+The client used `zodl-ohttp-client` 2.6.0 with the 2.0.0 relay simulator and gateway. It fetched unsigned key configurations on an isolated network. The gateway hedged reads after 150 ms, allowed 128 upstream calls including 32 heavy calls, and waited up to two seconds for a permit. Writes required one Redis replica to acknowledge the replay digest within 100 ms.
+
+The readers used the [gateway profile](../../deploy/profiles/ohttp-gateway.env). Only the gateway received the range quota exception. The tests disabled stale-tip rejection on both isolated networks and enabled delayed `Ping` calls on Regtest only.
+
+- **Regtest** passed a 1,152-block range across Ironwood activation. The latest hash matched the compact block and Zebra. Each reader received the hedged `GetTreeState` once. The winning response matched both direct reads byte for byte. A delayed `Ping` completed in 8.01 seconds. Longer calls returned `UNAVAILABLE` with pushback after 9.01 seconds, or 1.76 seconds with a two-second client timeout.
+- **Broadcasts** stopped before reaching a reader when the replay replica went offline. After recovery, the same transaction arrived once. Successive mempool streams delivered distinct transactions and closed on mining. The gateway preserved Zebra's fresh (`-25`) and cached (`-1`) duplicate-nullifier codes and message bytes.
+- **Ironwood subtree roots** were empty as expected on the short Regtest chain. On Mainnet the first root, its completing height of 3,451,206, and the block hash matched Zebra and both readers.
+
+### Mainnet range results
+
+The PostgreSQL runs used connection pooling and a fresh gateway cache per trial. Client idle time is the longest wait from dispatch to the first message, between messages, or from the last message to authenticated completion. The table shows maxima rounded up to 0.01 ms. When the client stopped at its byte limit, timing covered only the partial stream and there was no final status.
+
+| Inclusive heights | Calls | Sealed bytes read per call | Longest idle | Time to end or failure | Result |
+| --- | ---: | ---: | ---: | ---: | --- |
+| 1,719,000 to 1,728,999 | 3 | 262,332,781 | 21.42 ms | 544.67 ms | 10,000 blocks, OK |
+| 1,720,000 to 1,729,999 | 1 | 269,484,928 | 23.00 ms | 968.60 ms | Byte limit after 9,408 messages |
+| 1,730,000 to 1,739,999 | 3 | 269,484,928 | 39.52 ms | 1,008.67 ms | Byte limit after 2,898 messages |
+| Same heights in five separate 2,000-block calls | 5 | 190,040,353 to 240,597,481 | 12.46 ms | 450.90 ms | All five OK |
+
+The first range met all three targets. Its longest gap between messages was 12.13 ms. A separate comparison matched every message in order against both readers.
+
+The byte count includes the read that crossed the limit. Message counts show what the client decoded before that read. The RocksDB control starting at 1,730,000 also stopped at 2,898 messages. The five shorter calls reproduced both readers' 1,083,157,403 gRPC bytes in order. The single 10,000-block request still failed.
+
+### Refusals under concurrency
+
+Each client made one call. Mainnet ranges started at height 1,730,000. Starting heights advanced by 400 for disjoint 400-block ranges and by one for overlapping 1,000-block ranges. Medians include inner gRPC refusals. Each pair of columns shows results with gateway connection pooling off and on.
+
+| Workload | Clients | Refused, off | Refused, on | Median, off | Median, on |
+| --- | ---: | --- | --- | ---: | ---: |
+| Disjoint ranges | 32 | 0 | 0 | 641 ms | 722 ms |
+| Disjoint ranges, five trials | 128 | 3, 0, 0, 0, 0 | 73, 18, 18, 20, 22 | 1.42 to 1.53 s | 1.69 to 2.07 s |
+| Overlapping ranges | 32 | 0 | 0 | 1.32 s | 1.82 s |
+| Overlapping ranges | 128 | 0 | 0 | 3.65 s | 3.92 s |
+| Regtest duplicate sends | 32 | 0 | 0 | 32 ms | 30 ms |
+| Regtest duplicate sends | 128 | 0 | 0 | 87 ms | 79 ms |
+
+All five pairs reached 128 simultaneous calls. Each burst of 128 successful disjoint ranges transferred about 4.54 GB sealed. In each burst the `UNAVAILABLE` count matched the increase in the gateway's heavy-call refusal counter. Reader refusal counts stayed at zero. With an 8-second permit wait for diagnosis, all eight 128-call bursts passed. The gateway could combine overlapping reads. Host load and database cache state limit comparisons between modes.
+
+Every 208-byte Regtest send returned the expected duplicate code `-27`. The table shows a run that reached both concurrency targets. Three earlier bursts of 128 sends peaked at 121 to 123 calls. These results establish no public capacity figure.
+
+### Live Testnet payment with the Vizor wallet engine
+
+After NU8 activation, a restored wallet running the prerelease [Vizor v0.0.68-bonsai.8](https://github.com/chainapsis/vizor-wallet/tree/d69f98cba57ffd21dd1f0df6527bdf35c3270cb9) engine sent 0.1 TAZ through Zinder v0.40.1 on Testnet. The gateway forwarded the payment once. The recipient saw it pending before it was mined in block 4,743,729. Restoring both wallets from seed into fresh databases reproduced their addresses, balances, and transaction histories.
+
+A local driver called the engine's wallet and mempool APIs. A loopback gRPC adapter sealed each request with the ZODL 2.6.0 client. The same operator ran the relay simulator and gateway 2.0.0 on one development host with Zebra 8.0.0-rc.1 and two Zinder readers on PostgreSQL. The gateway started with fresh keys and empty stores.
+
+Stopping the relay made the wallet's tip lookup fail while it fetched the key configuration. The gateway received no request during the outage, and the lookup succeeded after the relay restarted. Network isolation blocked every direct connection, so the run leaves a released app's fallback behavior unverified.
+
+### Privacy and qualification limits
+
+In one Regtest run, all 38 posts came from the simulator. The gateway received no forwarded address header. All six observed backend connections came from the gateway and used h2c. No forwarded client address reached a reader.
+
+In a separate [Regtest privacy check](../../scripts/wallet-clients/ohttp/README.md#check-hedging-deadlines-and-reader-privacy), each reader served all five success and refusal cases. The scans before and after the probes found none of the tested addresses, request parameters, or per-call identifiers in either reader's default `info` logs or metric labels. The scans covered transaction IDs in hex and Rust debug byte arrays in both byte orders.
+
+The target deployment still needs its own range timings and ingress log checks. On Testnet a released wallet must restore, sync, send, and observe the mempool with private mode required. When its independent relay is unavailable, the wallet must report failure without retrying directly.
 
 ## Request limits
 

@@ -200,6 +200,14 @@ refusal, the receive limit's included. Run
 `ZINDER_TEST_BENCH_REPORT_PATH=<file> cargo nextest run --profile=ci-perf -p zinder-compat-lightwalletd -E 'test(/ohttp_gateway_capacity/)'`
 to record the numbers on your own hardware.
 
+Compare refusals for the same workload and limit. With the earlier receive
+limit, the pooled mix saw up to 65 refusals in 832 calls (7.8%). A burst
+of 128 small duplicate sends over separate connections saw none. Neither
+test used an external gateway. In the
+[development range tests](../reference/lightwalletd-compatibility.md#refusals-under-concurrency)
+each client requested one dense range. The gateway refused some disjoint
+reads before they reached a reader.
+
 ## Check the listener
 
 - `zinder_grpc_block_range_admission_refusals_total{reason="client_quota"}`
@@ -210,4 +218,63 @@ to record the numbers on your own hardware.
   limits refusing calls. Lower the gateway's in-flight limits or raise the
   Zinder stream limit, as the table above describes.
 
-[Metrics](../reference/metrics.md) describes each metric.
+For a gateway refusal, check `ohttp_lwd_shed_total` by class. The gateway
+takes a heavy permit before a general permit for any upstream range over
+`lwd_heavy_block_range` (100 blocks by default). Each class allows four
+waiters per permit by default. When the queue fills or the wait reaches
+`lwd_permit_wait_ms` (2,000 ms by default), the gateway can return
+`UNAVAILABLE` without reaching Zinder.
+
+Read the inner gRPC status. The gateway can record a block range as an HTTP
+success before it starts streaming. It increments `ohttp_upstream_calls_total`
+after cache lookup and request coalescing, before admission. This includes
+refused attempts. Hedges, retries, and background tip checks can change the
+number of calls readers see. Compare deltas over the same interval at both
+layers.
+
+[Metrics](../reference/metrics.md) describes the Zinder counters.
+
+## Qualify a route
+
+The [compatibility reference](../reference/lightwalletd-compatibility.md#behind-an-oblivious-http-gateway)
+records the measured configurations and remaining limits. Repeat these checks
+on the target deployment before claiming support for a wallet and route.
+
+1. Run the [isolated Regtest check](../../scripts/wallet-clients/ohttp/README.md#run-the-isolated-route).
+   Add `--load` to compare 32 and 128 calls with and without connection
+   pooling. The relay simulator and gateway share one host.
+2. Get operator approval for the live tests. Record the network, versions of
+   all components, storage and reader topology, and effective settings.
+   Verify the trusted ranges against the gateway addresses. Check that
+   `zinder config print` redacts the ranges and shows disabled proxy address
+   trust. Record the gateway's read routes, connection pooling, permits,
+   wait limits, hedge delay, and replay replica policy.
+3. Start with an empty response and block cache. Preserve replay protection.
+   The gateway treats blocks 100 deep as final. Zinder can replace up to
+   1,000 blocks. A fresh cache leaves deep reorganizations through a warm
+   cache and reuse across backends untested.
+4. On Testnet, restore and sync a funded test account in a released wallet
+   configured to require private mode. Record its version and fallback
+   policy. Verify that an independently operated relay reaches this gateway.
+   Send once, observe the pending transaction, and check that mining closes
+   the stream. Block access to every configured relay during a retry
+   window. Monitor attempted connections and traffic on existing connections
+   at the test network boundary. Keep the wallet's routing policy unchanged
+   and block direct requests before they reach a public server. Confirm
+   that the wallet reports failure without attempting a direct gRPC
+   connection or reusing one. Restore the route and check transaction status
+   before considering a resubmission.
+5. On the target Mainnet deployment, use a release build. Request a dense
+   10,000-block range in one call. Time dispatch to the first message, gaps
+   between messages, and the last message to authenticated completion.
+   Require each interval below 20 seconds, total time below 80 seconds,
+   status OK, 10,000 blocks, and fewer than 268,435,456 sealed bytes. If the
+   client stops at its byte limit, record a failure. Report shorter requests
+   separately.
+6. Verify that only the relay posts to the gateway and only the gateway
+   opens h2c connections to Zinder. Check both hops for forwarded client
+   identity. Check successful and refused calls against default listener
+   logs and metric labels. Inspect ingress access logs, trace exports,
+   and downstream sinks separately for addresses, request parameters, and
+   identifiers that link the hops. Record access and retention policies.
+   Keep only redacted observations.
