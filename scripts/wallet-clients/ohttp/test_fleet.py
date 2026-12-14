@@ -218,6 +218,16 @@ class LifecycleTests(unittest.TestCase):
         subnets.assert_called_once_with(fleet.SUBNET_POOL, True, timeout=fleet.COMMAND_TIMEOUT)
         run.assert_called_once_with('docker', 'version', timeout=fleet.COMMAND_TIMEOUT, stdin_bytes=None)
 
+    def test_leftover_listings_share_the_command_bound(self):
+        listed = subprocess.CompletedProcess([], 0, stdout='abc\n')
+        with patch.object(subprocess, 'run', return_value=listed) as run:
+            self.assertEqual(owned_leftovers('zinder-fleet-test'), ['abc'] * 3)
+        self.assertEqual([call.kwargs['timeout'] for call in run.call_args_list], [fleet.COMMAND_TIMEOUT] * 3)
+        hung = subprocess.TimeoutExpired(['docker', 'ps'], fleet.COMMAND_TIMEOUT)
+        with patch.object(subprocess, 'run', side_effect=hung), self.assertRaises(subprocess.TimeoutExpired) as raised:
+            owned_leftovers('zinder-fleet-test')
+        self.assertIs(raised.exception, hung)
+
 
 # Stands in for curl: records its pid and proxy bypass, then blocks like a hung RPC.
 BLOCKING_CURL = r'''#!/bin/sh
@@ -261,16 +271,17 @@ def kill_pidfd(pidfd):
         signal.pidfd_send_signal(pidfd, signal.SIGKILL)
 
 
-def stop(process):
+def stop(process, grace=10):
     if process.poll() is None:
         process.terminate()
         try:
-            process.wait(timeout=10)
+            process.wait(timeout=grace)
         except subprocess.TimeoutExpired:
             process.kill()
             process.wait()
-    process.stdout.close()
-    process.stderr.close()
+    for stream in (process.stdout, process.stderr):
+        if stream:
+            stream.close()
 
 
 @unittest.skipUnless(hasattr(os, 'pidfd_open'), 'needs Linux pidfds')
@@ -322,7 +333,8 @@ def owned_leftovers(project):
     found = []
     for listing in (('ps', '-aq'), ('network', 'ls', '-q'), ('volume', 'ls', '-q')):
         found += subprocess.run(['docker', *listing, '--filter', 'label=com.docker.compose.project=' + project],
-                                check=True, capture_output=True, text=True).stdout.split()
+                                check=True, capture_output=True, text=True,
+                                timeout=fleet.COMMAND_TIMEOUT).stdout.split()
     return found
 
 
@@ -394,9 +406,8 @@ with InterruptibleFleet(sys.argv[2], tip=400):
             child.send_signal(signal.SIGTERM)
             output = child.communicate(timeout=300)[0].decode(errors='replace')
         finally:
-            if child.poll() is None:
-                child.terminate()
-                child.wait(timeout=300)
+            # A SIGTERM lets the fleet tear down its containers before the kill fallback.
+            stop(child, grace=300)
         self.assertNotEqual(child.returncode, 0)
         self.assertIn('fleet interrupted', output)
         self.assertEqual(owned_leftovers(project), [])
