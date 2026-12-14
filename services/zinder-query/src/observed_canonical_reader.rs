@@ -1,6 +1,9 @@
-//! A canonical reader for tests that delegates to the `RocksDB` reader,
-//! counts the storage reads made through it, and can hold its tree-state
-//! replays until the test releases them.
+//! A canonical reader for tests that delegates to the `RocksDB` reader and
+//! counts the storage reads made through it.
+//!
+//! It can hold its tree-state replays and checkpoint loads until the test
+//! releases them, and can report its snapshot replaced as a `PostgreSQL`
+//! reorg does.
 
 use std::{
     num::NonZeroU32,
@@ -41,12 +44,14 @@ pub(crate) struct ObservedCanonicalReader {
     fail_latest_checkpoint: AtomicBool,
     fail_mined_transaction: AtomicBool,
     replays: Arc<ReplayGate>,
+    checkpoint_loads: Mutex<Option<Arc<ReplayGate>>>,
+    snapshot_replaced: AtomicBool,
     encoded_ranges: bool,
     after_header_read: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
-/// Holds every tree-state replay of an [`ObservedCanonicalReader`] until
-/// [`ReplayGate::release`].
+/// Holds the tree-state replays or checkpoint loads of an
+/// [`ObservedCanonicalReader`] until [`ReplayGate::release`].
 pub(crate) struct ReplayGate {
     open: Semaphore,
     started: Notify,
@@ -55,6 +60,22 @@ pub(crate) struct ReplayGate {
 }
 
 impl ReplayGate {
+    fn held() -> Self {
+        Self {
+            open: Semaphore::new(0),
+            started: Notify::new(),
+            runs: AtomicUsize::new(0),
+            seed_lookups: AtomicUsize::new(0),
+        }
+    }
+
+    /// Notes that a read started and waits until the gate is released.
+    async fn hold(&self) {
+        self.started.notify_one();
+        // A released gate is closed, so it refuses the permit at once.
+        let _released = self.open.acquire().await;
+    }
+
     /// Waits until a replay has started and is held.
     pub(crate) async fn replay_started(&self) {
         self.started.notified().await;
@@ -69,12 +90,7 @@ impl ReplayGate {
 impl ObservedCanonicalReader {
     /// Observes `inner`, letting its replays run.
     pub(crate) fn new(inner: RocksDbCanonicalReader) -> Self {
-        let replays = ReplayGate {
-            open: Semaphore::new(0),
-            started: Notify::new(),
-            runs: AtomicUsize::new(0),
-            seed_lookups: AtomicUsize::new(0),
-        };
+        let replays = ReplayGate::held();
         replays.release();
         Self {
             inner,
@@ -82,6 +98,8 @@ impl ObservedCanonicalReader {
             fail_latest_checkpoint: AtomicBool::new(false),
             fail_mined_transaction: AtomicBool::new(false),
             replays: Arc::new(replays),
+            checkpoint_loads: Mutex::new(None),
+            snapshot_replaced: AtomicBool::new(false),
             encoded_ranges: true,
             after_header_read: Mutex::new(None),
         }
@@ -90,12 +108,7 @@ impl ObservedCanonicalReader {
     /// Observes `inner`, holding every replay until the returned gate
     /// releases it.
     pub(crate) fn holding_replays(inner: RocksDbCanonicalReader) -> (Self, Arc<ReplayGate>) {
-        let replays = Arc::new(ReplayGate {
-            open: Semaphore::new(0),
-            started: Notify::new(),
-            runs: AtomicUsize::new(0),
-            seed_lookups: AtomicUsize::new(0),
-        });
+        let replays = Arc::new(ReplayGate::held());
         (
             Self {
                 inner,
@@ -103,6 +116,8 @@ impl ObservedCanonicalReader {
                 fail_latest_checkpoint: AtomicBool::new(false),
                 fail_mined_transaction: AtomicBool::new(false),
                 replays: Arc::clone(&replays),
+                checkpoint_loads: Mutex::new(None),
+                snapshot_replaced: AtomicBool::new(false),
                 encoded_ranges: true,
                 after_header_read: Mutex::new(None),
             },
@@ -120,6 +135,21 @@ impl ObservedCanonicalReader {
     /// [`StorageReadError::ReaderInvalidated`].
     pub(crate) fn fail_next_latest_checkpoint(&self) {
         self.fail_latest_checkpoint.store(true, Ordering::Release);
+    }
+
+    /// Holds every later `tree_state_checkpoint_at_or_before` call until the
+    /// returned gate releases it.
+    pub(crate) fn hold_latest_checkpoints(&self) -> Arc<ReplayGate> {
+        let gate = Arc::new(ReplayGate::held());
+        *self.checkpoint_loads.lock() = Some(Arc::clone(&gate));
+        gate
+    }
+
+    /// Makes every later snapshot validation fail with
+    /// [`StorageReadError::ReaderInvalidated`], as a `PostgreSQL` reader does
+    /// once a reorg replaces the tip of its snapshot.
+    pub(crate) fn replace_snapshot(&self) {
+        self.snapshot_replaced.store(true, Ordering::Release);
     }
 
     /// Forces the next mined-transaction read to report an invalidated reader.
@@ -151,6 +181,21 @@ impl CanonicalReader for ObservedCanonicalReader {
 
     fn network_upgrade_schedule(&self) -> Option<&CanonicalActivationSchedule> {
         self.inner.network_upgrade_schedule()
+    }
+
+    async fn validate_snapshot(&self) -> Result<(), StorageReadError> {
+        if self.snapshot_replaced.load(Ordering::Acquire) {
+            let chain_epoch = self.inner.chain_epoch();
+            return Err(StorageReadError::ReaderInvalidated {
+                source: Box::new(zinder_postgres::PostgresStoreError::SnapshotInvalidated {
+                    epoch_id: chain_epoch.id.value(),
+                    reason: zinder_postgres::PostgresSnapshotInvalidation::TipReplaced {
+                        pinned_height: chain_epoch.visible_tip_height,
+                    },
+                }),
+            });
+        }
+        self.inner.validate_snapshot().await
     }
 
     async fn chain_epoch_at(
@@ -356,6 +401,10 @@ impl CanonicalReader for ObservedCanonicalReader {
                 source: Box::new(std::io::Error::other("simulated missing table file")),
             });
         }
+        let gate = self.checkpoint_loads.lock().clone();
+        if let Some(gate) = gate {
+            gate.hold().await;
+        }
         self.count()
             .tree_state_checkpoint_at_or_before(height)
             .await
@@ -389,14 +438,13 @@ impl CanonicalReader for ObservedCanonicalReader {
         cancel: Option<Arc<AtomicBool>>,
     ) -> Result<Option<TreeStateReplayOutcome>, StorageReadError> {
         self.replays.runs.fetch_add(1, Ordering::Relaxed);
-        self.replays.started.notify_one();
         if let Some(cancelled) = &cancel {
+            self.replays.started.notify_one();
             while !self.replays.open.is_closed() && !cancelled.load(Ordering::Relaxed) {
                 tokio::time::sleep(std::time::Duration::from_millis(1)).await;
             }
         } else {
-            // A released gate is closed, so it refuses the permit at once.
-            let _released = self.replays.open.acquire().await;
+            self.replays.hold().await;
         }
         self.count().replay_tree_state(replay, cancel).await
     }

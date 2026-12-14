@@ -1173,14 +1173,19 @@ impl<Broadcaster, NativeIngest> WalletServingQuery<Broadcaster, NativeIngest> {
             if !generation.ptr_eq(&Arc::downgrade(&pair)) {
                 return Ok(ControlFlow::Continue(subscription.carry(&slot)));
             }
+            let replaying = Arc::clone(&pair);
             let replayed = subscription
                 .replay_shared(slot, |cancelled| async move {
-                    read_missing_height(pair.canonical(), height, cancelled).await
+                    read_missing_height(replaying.canonical(), height, cancelled).await
                 })
                 .await?;
-            Ok(replayed.map_or(ControlFlow::Continue(None), |replayed| {
-                ControlFlow::Break((epoch, ServedState::Replayed(replayed)))
-            }))
+            let Some(replayed) = replayed else {
+                return Ok(ControlFlow::Continue(None));
+            };
+            // A read can join a replay that another read started before a
+            // reorg.
+            Self::confirm_cached_epoch(&pair, at_epoch_id).await?;
+            Ok(ControlFlow::Break((epoch, ServedState::Replayed(replayed))))
         })
         .await
     }
@@ -1268,15 +1273,18 @@ impl<Broadcaster, NativeIngest> WalletServingQuery<Broadcaster, NativeIngest> {
     }
 
     /// Returns the latest tree-state checkpoint of `pair`, confirming its
-    /// epoch as [`Self::confirm_cached_epoch`] does when the pair cached it.
+    /// epoch as [`Self::confirm_cached_epoch`] does.
+    ///
+    /// The pair loads its checkpoint once, so a caller can receive a load
+    /// that another read started before a reorg. The epoch is confirmed
+    /// after the checkpoint arrives, whoever loaded it.
     async fn latest_checkpoint(
         pair: &WalletServingReadPair,
         at_epoch_id: Option<ChainEpochId>,
     ) -> Result<&Arc<CachedTreeState>, QueryError> {
-        if pair.cached_latest_tree_state_checkpoint().is_some() {
-            Self::confirm_cached_epoch(pair, at_epoch_id).await?;
-        }
-        pair.latest_tree_state_checkpoint().await
+        let checkpoint = pair.latest_tree_state_checkpoint().await?;
+        Self::confirm_cached_epoch(pair, at_epoch_id).await?;
+        Ok(checkpoint)
     }
 
     async fn block_id_at(
@@ -2729,16 +2737,16 @@ mod tree_state_replay_limit_tests {
 
     use metrics_exporter_prometheus::PrometheusBuilder;
 
-    use zinder_core::{BlockHeight, Network};
+    use zinder_core::{BlockHeight, ChainEpochId, Network};
     use zinder_testkit::{
         CanonicalBaseline, CanonicalWriterFixture, ChainFixture, WalletServingStoreFixture,
         sample_regtest_upgrade_activations,
     };
 
     use crate::{
-        QueryError, RocksDbCanonicalReader, RocksDbWalletReader, WalletQueryApi,
+        QueryError, RocksDbCanonicalReader, RocksDbWalletReader, TreeState, WalletQueryApi,
         WalletServingPairSlot, WalletServingQuery, WalletServingReadPair,
-        observed_canonical_reader::ObservedCanonicalReader,
+        observed_canonical_reader::{ObservedCanonicalReader, ReplayGate},
         tree_state_replay_limit::TreeStateReplayLimit,
     };
 
@@ -2797,6 +2805,113 @@ mod tree_state_replay_limit_tests {
             query.tree_state_at(reconstructed, None).await?.height,
             reconstructed
         );
+        Ok(())
+    }
+
+    /// A query serving a chain through an observed reader whose replays wait
+    /// for `replays`, and the epoch the chain is served at.
+    struct HeldReplayQuery {
+        _store: WalletServingStoreFixture,
+        reader: Arc<ObservedCanonicalReader>,
+        replays: Arc<ReplayGate>,
+        query: WalletServingQuery<()>,
+        pin: ChainEpochId,
+    }
+
+    fn held_replay_query(blocks: u32) -> Result<HeldReplayQuery, Box<dyn Error>> {
+        let chain = ChainFixture::new(Network::ZcashRegtest).extend_blocks(blocks);
+        let mut store =
+            WalletServingStoreFixture::from_chain(&chain, &sample_regtest_upgrade_activations())?;
+        let (canonical, wallet) = store.take_readers()?;
+        let (reader, replays) =
+            ObservedCanonicalReader::holding_replays(RocksDbCanonicalReader::new(canonical)?);
+        let reader = Arc::new(reader);
+        let pair = Arc::new(WalletServingReadPair::new(
+            Arc::<ObservedCanonicalReader>::clone(&reader),
+            Arc::new(RocksDbWalletReader::new(wallet)),
+        )?);
+        let pin = pair.chain_epoch().id;
+        Ok(HeldReplayQuery {
+            _store: store,
+            reader,
+            replays,
+            query: WalletServingQuery::from_serving_pair_slot(WalletServingPairSlot::new(pair)),
+            pin,
+        })
+    }
+
+    fn refuses_pin(answer: &Result<TreeState, QueryError>, pin: ChainEpochId) -> bool {
+        matches!(
+            answer,
+            Err(QueryError::ChainEpochPinUnavailable { chain_epoch_id }) if *chain_epoch_id == pin
+        )
+    }
+
+    /// A pinned read that receives the pair's checkpoint load, which another
+    /// read started before a reorg replaced the pinned tip, is refused.
+    #[tokio::test]
+    async fn a_pinned_read_joining_a_checkpoint_load_from_before_a_reorg_is_refused()
+    -> Result<(), Box<dyn Error>> {
+        let HeldReplayQuery {
+            _store,
+            reader,
+            replays,
+            query,
+            pin,
+        } = held_replay_query(5)?;
+        replays.release();
+        let loads = reader.hold_latest_checkpoints();
+        let request = || {
+            let query = query.clone();
+            tokio::spawn(async move { query.latest_tree_state_checkpoint(Some(pin)).await })
+        };
+        let first = request();
+        loads.replay_started().await;
+        reader.replace_snapshot();
+        let joined = request();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!joined.is_finished(), "the second read joins the load");
+        loads.release();
+
+        for (name, answer) in [("first", first.await?), ("joined", joined.await?)] {
+            assert!(refuses_pin(&answer, pin), "{name} read answered {answer:?}");
+        }
+        Ok(())
+    }
+
+    /// A pinned read that joins a tree-state replay, which another read
+    /// started before a reorg replaced the pinned tip, is refused.
+    #[tokio::test]
+    async fn a_pinned_read_joining_a_replay_from_before_a_reorg_is_refused()
+    -> Result<(), Box<dyn Error>> {
+        let HeldReplayQuery {
+            _store,
+            reader,
+            replays,
+            query,
+            pin,
+        } = held_replay_query(3)?;
+        let height = BlockHeight::new(2);
+        let request = || {
+            let query = query.clone();
+            tokio::spawn(async move { query.tree_state_at(height, Some(pin)).await })
+        };
+        let first = request();
+        replays.replay_started().await;
+        reader.replace_snapshot();
+        let joined = request();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while query.tree_state_replays.waiter_count() == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await?;
+        replays.release();
+
+        for (name, answer) in [("first", first.await?), ("joined", joined.await?)] {
+            assert!(refuses_pin(&answer, pin), "{name} read answered {answer:?}");
+        }
+        assert_eq!(replays.runs.load(std::sync::atomic::Ordering::Relaxed), 1);
         Ok(())
     }
 
