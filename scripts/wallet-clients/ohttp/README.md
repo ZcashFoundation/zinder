@@ -150,3 +150,22 @@ seconds. With a two-second client timeout, the refusal must arrive at
 least 1.75 seconds after dispatch and before two seconds elapse. Both
 refusals must return `UNAVAILABLE` and retry pushback. These delayed calls
 require the isolated fixture's `Ping` override.
+
+## Check broadcasts and the mempool
+
+The command builds the two `zinder-testkit` signing examples with the
+workspace lockfile. It uses only fresh Regtest coinbases and the public
+test seed. No wallet credentials or external account are needed.
+
+With the replay replica stopped, a send must return `UNAVAILABLE` without
+reaching a reader. Reads must still succeed. When the replica catches up,
+a fresh sealed request with the same transaction must reach one reader
+and enter Zebra's mempool unchanged. The client mines a block as soon as
+the mempool stream delivers that transaction. The stream must end before
+the idle cutoff. A new stream must deliver only the next transaction.
+
+The final check funds one Ironwood note, constructs two spends with the
+same nullifier, and mines the first. It compares both the fresh and cached
+Zebra rejections with the second spend's relayed error code and exact
+UTF-8 message bytes. Only the codes and lengths appear in the report.
+Resending the mined transaction must return `-27`.
