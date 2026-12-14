@@ -108,6 +108,7 @@ fn typed_detail_for(error: &QueryError) -> ErrorDetails {
         | QueryError::BroadcastTransactionTooLarge { .. } => bad_request_details(error),
         QueryError::EndpointCapabilityUnavailable { .. }
         | QueryError::ChainEventCursorExpired { .. }
+        | QueryError::ChainEventStoreReplaced { .. }
         | QueryError::ResnapshotRequired { .. }
         | QueryError::ChainEpochPinUnavailable { .. }
         | QueryError::VisibleTipPinUnavailable { .. } => precondition_failure_details(error),
@@ -219,6 +220,9 @@ fn precondition_failure_details(error: &QueryError) -> ErrorDetails {
                 "checkpoint",
                 *reason,
             )
+        }
+        QueryError::ChainEventStoreReplaced { reason } => {
+            ErrorDetails::with_precondition_failure_violation("STORE_REPLACED", "cursor", *reason)
         }
         QueryError::ChainEpochPinUnavailable { chain_epoch_id } => {
             ErrorDetails::with_precondition_failure_violation(

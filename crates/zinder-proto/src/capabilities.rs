@@ -182,6 +182,11 @@ pub const CHAIN_READ_CHAIN_VALUE_POOLS_AT_TIP_V1: &str = "chain.read.chain_value
 pub const CHAIN_BROADCAST_TRANSACTION_V1: &str = "chain.broadcast.transaction_v1";
 /// Capability advertised for `ChainIndex.ChainEvents`.
 pub const CHAIN_EVENTS_CHAIN_V1: &str = "chain.events.chain_v1";
+/// Capability advertised for `ChainIndex.ChainEventsResumePoint`.
+///
+/// The response pairs a snapshot with the chain-event cursor that resumes
+/// exactly after it, from one admission.
+pub const CHAIN_EVENTS_RESUME_POINT_V1: &str = "chain.events.resume_point_v1";
 /// Capability advertised for `ChainIndex.FollowBlocks`.
 ///
 /// The stream resolves forks against the writer's chain and reports
@@ -1015,6 +1020,12 @@ pub const CAPABILITIES: &[CapabilitySpec] = &[
         AdvertisePolicy::RequiresChainEvents,
     ),
     CapabilitySpec::new(
+        CHAIN_EVENTS_RESUME_POINT_V1,
+        CapabilitySurface::Chain,
+        Some("zinder.v1.chain.ChainIndex.ChainEventsResumePoint"),
+        AdvertisePolicy::RequiresChainEvents,
+    ),
+    CapabilitySpec::new(
         CHAIN_FOLLOW_BLOCKS_V1,
         CapabilitySurface::Chain,
         Some("zinder.v1.chain.ChainIndex.FollowBlocks"),
@@ -1409,6 +1420,9 @@ pub enum Capability {
     Broadcast,
     /// Cursor-resumable chain-event stream (`chain.events.chain_v1`).
     ChainEvents,
+    /// Snapshot paired with the chain-event cursor that resumes after it
+    /// (`chain.events.resume_point_v1`).
+    ChainEventsResumePoint,
     /// Fork-resolving block follow stream (`chain.follow.blocks_v1`).
     FollowBlocks,
     /// Tip-certified bounded mempool snapshot (`chain.snapshot.mempool_v4`).
@@ -1433,6 +1447,7 @@ impl Capability {
         match self {
             Self::Broadcast => CHAIN_BROADCAST_TRANSACTION_V1,
             Self::ChainEvents => CHAIN_EVENTS_CHAIN_V1,
+            Self::ChainEventsResumePoint => CHAIN_EVENTS_RESUME_POINT_V1,
             Self::FollowBlocks => CHAIN_FOLLOW_BLOCKS_V1,
             Self::MempoolSnapshot => CHAIN_SNAPSHOT_MEMPOOL_V4,
             Self::MempoolEvents => CHAIN_EVENTS_MEMPOOL_V3,

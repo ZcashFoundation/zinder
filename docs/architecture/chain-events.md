@@ -24,9 +24,9 @@ Each message on the stream is a `ChainEventEnvelope`:
 | `cursor` | Opaque bytes. Send them back to resume strictly after this event. |
 | `event_sequence` | Position of the event in the stream. It increases with every event; a filtered stream skips numbers. |
 | `chain_view` | The chain state after the event. `chain_view.chain_epoch` holds the visible tip, the settled tip, and the note commitment tree sizes. |
-| `chain_committed` or `chain_reorged` | The event itself. |
+| `chain_committed`, `chain_reorged`, or `cursor_advanced` | The event itself. |
 
-The two event types:
+The three event types:
 
 - **`ChainCommitted`** reports the block range that joined the selected
   family. On the Visible stream, the first publication covers every stored
@@ -34,6 +34,10 @@ The two event types:
 - **`ChainReorged`** carries a `reverted` range and a `committed` range that
   start at the same height. The blocks in `reverted` are no longer on the
   chain. The blocks in `committed` replace them and may extend past them.
+- **`CursorAdvanced`** carries no range. A Settled stream sends it when it
+  read transitions that left the settled tip in place and had nothing else to
+  deliver. Store its cursor; no block changed. It keeps a quiet consumer's
+  cursor inside retention. A Visible stream never sends it.
 
 Every range is inclusive and non-empty. There is no rollback event without a
 replacement range.
@@ -69,8 +73,9 @@ your application's policy, at any depth between those two tips.
   publication starts at the first stored block. For example, if the settled
   tip moves from 40 to 42 while the visible tip reaches 45, the event covers
   blocks 41 and 42. Its cursor points to block 42. Transitions that leave the
-  settled tip in place produce no Settled event. This family never delivers
-  a reorg.
+  settled tip in place produce no `ChainCommitted`. A read that finds only
+  such transitions ends with one `CursorAdvanced` at the last of them. This
+  family never delivers a reorg.
 
 A cursor records its family. With `after_cursor`, the cursor's family applies.
 The request's `family` must be left at its default or match the cursor, or the
@@ -83,6 +88,25 @@ resolved family is Settled, including on cursor resume. A server below revision
 `ServerInfo` before subscribing to Settled; `zinder-client` requires
 `contract_revision` 17 or later and validates the serving channel before
 subscribing.
+
+### Start from a snapshot
+
+A consumer that seeds its state from block reads and then follows events
+calls `ChainIndex.ChainEventsResumePoint` with the family it will follow.
+From one admission, the response carries:
+
+- `chain_view`, the snapshot to pin every seeding read to;
+- `through_block`, the last block the family covers in that snapshot: the
+  visible tip for Visible and the settled tip for Settled;
+- `resume_cursor`, which resumes the family strictly after `through_block`;
+- `store_lineage_id`, which identifies the store that issued the cursor.
+
+Seed state through `through_block`, then subscribe with `after_cursor` set to
+`resume_cursor`. The stream delivers every later change exactly once. A
+snapshot and a separately opened `live_tail` stream can miss or repeat the
+changes between them. Servers that serve the call advertise
+`chain.events.resume_point_v1`, and `zinder-client` exposes it as
+`RemoteChainIndex::chain_events_resume_point`.
 
 ## Resume with a cursor
 
@@ -133,6 +157,16 @@ Reconnect with your last saved cursor.
 A `SETTLED` cursor whose block is no longer on the chain is always expired,
 because a settled stream never carries a reorg.
 
+A cursor is valid only on the store that issued it. Each cursor carries its
+store's lineage, and the event it names must have committed the cursor's
+block in the serving store's history. A rebuilt store, or one bootstrapped
+from a snapshot, has a new lineage. A restored backup of the same store keeps
+its lineage, but once it re-ingests past a cursor on another branch, the
+cursor's event names a different block. The server refuses a cursor that
+fails either check with `STORE_REPLACED`, when the stream opens or as a
+later item, and never resumes it from the earliest retained event. Discard
+the state built from the stream and start again from a new resume point.
+
 ## Filter by transparent address
 
 `WalletIndex.TransparentAddressChainEvents` takes the same start position and
@@ -147,6 +181,8 @@ quiet blocks, not a per-address feed:
   transaction in the committed range.
 - A `ChainReorged` always passes, because a client must invalidate cached data
   after any reorg.
+- A `CursorAdvanced` always passes. The filtered stream does not add its own
+  for the commits it skips.
 
 While your subscription is open, the server scans past every examined event,
 including a full page of quiet blocks. Delivered events keep their original
@@ -164,9 +200,10 @@ rest. `0` disables pruning. Events that a running projector build has leased
 are kept. See [Configuration](../reference/configuration.md).
 
 If the server cannot recover a cursor after pruning, the client gets
-`CHAIN_EVENT_CURSOR_EXPIRED`. It must rebuild its state from Zinder's block and
-address queries and then open a new stream with `earliest_retained` or
-`live_tail`.
+`CHAIN_EVENT_CURSOR_EXPIRED`. It must rebuild its state, either from a new
+[resume point](#start-from-a-snapshot) or by replaying the stream from
+`earliest_retained`. A consumer that keeps reading does not expire while
+quiet, because `CursorAdvanced` moves its cursor.
 
 A slow client never delays a commit. The stream reads retained history, so a
 slow client only falls behind, and its cursor can expire.
@@ -175,8 +212,9 @@ slow client only falls behind, and its cursor can expire.
 
 | Status and reason | Cause | What the client does |
 | --- | --- | --- |
-| `INVALID_ARGUMENT`, `CHAIN_EVENT_CURSOR_INVALID` | The cursor fails authentication, belongs to another network, store, or family, or names a sequence outside the event history | Do not retry with this cursor. Restart from a known position. |
-| `FAILED_PRECONDITION`, `CHAIN_EVENT_CURSOR_EXPIRED` | The cursor is older than retention, or its chain cannot be matched to the current chain | Rebuild state, then start with `earliest_retained` or `live_tail`. The error detail names the oldest retained sequence. |
+| `INVALID_ARGUMENT`, `CHAIN_EVENT_CURSOR_INVALID` | The cursor fails authentication, belongs to another network or family, names a sequence outside the event history, or predates `contract_revision` 21 | Do not retry with this cursor. Restart from a known position. |
+| `FAILED_PRECONDITION`, `CHAIN_EVENT_CURSOR_EXPIRED` | The cursor is older than retention, or its chain cannot be matched to the current chain | Rebuild state from a new resume point, or replay from `earliest_retained`. The error detail names the oldest retained sequence. |
+| `FAILED_PRECONDITION`, `STORE_REPLACED` | Another store issued the cursor, or the event it names committed a different block in this store's history | Discard the state built from the stream, take a new resume point, and follow from its cursor. `zinder-client` reports `IndexerError::StoreReplaced` with policy `Resnapshot`. |
 | `FAILED_PRECONDITION`, `REORG_WINDOW_EXCEEDED` | Ingest found a reorg deeper than its window and stopped following | The server ends every open stream with this status. Reconnect after an operator resolves it. |
 | `INVALID_ARGUMENT`, `INVALID_ADDRESS` | A `TransparentAddressChainEvents` address is invalid, or the request has no addresses or more than 256 | Fix the request. |
 

@@ -49,6 +49,7 @@ chain_view_field!(
     chain::TreeStateResponse,
     chain::SubtreeRootsResponse,
     chain::ChainEventEnvelope,
+    chain::ChainEventsResumePointResponse,
     chain::MempoolSnapshotResponse,
     chain::ChainValuePoolsAtTipResponse,
     wallet::TransparentAddressBalancesResponse,

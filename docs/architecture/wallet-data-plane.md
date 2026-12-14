@@ -179,6 +179,7 @@ The listener advertises a method's capability string only when this deployment c
 | `NetworkUpgradeActivations` | Network-upgrade schedule | Always |
 | `Transaction` | Mined or mempool status of one transaction | Always; mined bytes need retained full blocks or a `[node]` endpoint |
 | `ChainEvents` | Replayable chain events | Always |
+| `ChainEventsResumePoint` | A snapshot and the chain-event cursor that resumes exactly after it | Always |
 | `MempoolSnapshot`, `MempoolEvents` | Live mempool contents and changes | Always |
 | `ChainValuePoolsAtTip` | Chain value-pool totals at the node tip | Ingest control serves them, or, on PostgreSQL storage, a `[node]` endpoint is configured |
 | `StandardFee` | Recommended marginal fee and estimator version | A `[node]` endpoint is configured |

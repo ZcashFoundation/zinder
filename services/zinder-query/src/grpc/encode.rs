@@ -691,6 +691,21 @@ fn map_chain_event_encode_error(error: ChainEventEncodeError) -> QueryError {
     }
 }
 
+pub(super) fn build_chain_events_resume_point_response(
+    coverage: Option<ChainCoverage>,
+    point: &zinder_store::ChainEventsResumePoint,
+) -> chain::ChainEventsResumePointResponse {
+    chain::ChainEventsResumePointResponse {
+        chain_view: Some(chain_view_message(point.chain_epoch, coverage)),
+        through_block: Some(build_block_id_message(
+            point.through_block.height,
+            point.through_block.hash,
+        )),
+        resume_cursor: point.resume_cursor.as_bytes().to_vec(),
+        store_lineage_id: point.store_lineage_id.as_bytes().to_vec(),
+    }
+}
+
 pub(super) fn build_block_id_message(
     height: BlockHeight,
     block_hash: zinder_core::BlockHash,

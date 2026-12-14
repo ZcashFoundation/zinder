@@ -1305,9 +1305,16 @@ message ChainReorged {
   ChainEpochCommitted committed = 2;
 }
 
+// The stream moved its cursor past events that left its family unchanged.
+//
+// Such events include visible commits that do not advance the settled tip.
+// There is nothing to apply: save the envelope's cursor, so a resume starts
+// after those events instead of reading them again.
+message CursorAdvanced {}
+
 // Cursor-bound chain event envelope.
 message ChainEventEnvelope {
-  // Opaque StreamCursorTokenV1 bytes for resuming strictly after this event.
+  // Opaque cursor bytes for resuming strictly after this event.
   bytes cursor = 1;
 
   // Monotonic sequence in the chain-event stream.
@@ -1322,7 +1329,34 @@ message ChainEventEnvelope {
   oneof event {
     ChainCommitted chain_committed = 10;
     ChainReorged chain_reorged = 11;
+    CursorAdvanced cursor_advanced = 12;
   }
+}
+
+// Request for `ChainIndex.ChainEventsResumePoint`.
+message ChainEventsResumePointRequest {
+  // Stream family the resume cursor follows.
+  ChainEventStreamFamily family = 1;
+}
+
+// A snapshot paired with the chain-event cursor that resumes exactly after
+// it, read from one admission.
+message ChainEventsResumePointResponse {
+  // The snapshot. Pin reads to `chain_view.chain_epoch` to build state
+  // through `through_block`.
+  ChainView chain_view = 1;
+
+  // Last block the family covers in the snapshot: the visible tip for
+  // VISIBLE, and the settled tip for SETTLED.
+  BlockId through_block = 2;
+
+  // Opaque cursor that resumes the family's stream strictly after the
+  // snapshot. Send it as `after_cursor` in `ChainEvents`.
+  bytes resume_cursor = 3;
+
+  // Opaque identity of the store that issued the cursor. It changes when
+  // the store is replaced, and only cursors of the current lineage resume.
+  bytes store_lineage_id = 4;
 }
 
 // Request for `ChainIndex.FollowBlocks`.
@@ -1839,7 +1873,17 @@ service ChainIndex {
   // address-filtered stream. From contract revision 12, a subscription
   // whose resolved family is Settled carries initial gRPC metadata
   // `zinder-chain-event-family: settled`, including when resuming from a cursor.
+  // A cursor issued by a replaced store fails with FAILED_PRECONDITION and
+  // `STORE_REPLACED`, at open or as the stream's last item.
   rpc ChainEvents(ChainEventsRequest) returns (stream ChainEventEnvelope);
+
+  // Return a snapshot together with the cursor that resumes the family's
+  // chain-event stream exactly after it, from one admission. A consumer
+  // seeds its state from the snapshot, then follows `ChainEvents` from the
+  // cursor without missing or repeating a change.
+  // Capability: `chain.events.resume_point_v1`.
+  rpc ChainEventsResumePoint(ChainEventsResumePointRequest)
+      returns (ChainEventsResumePointResponse);
 
   // Follow blocks from a height or a saved checkpoint, with forks resolved
   // against the writer's chain. The stream applies blocks in order, rewinds

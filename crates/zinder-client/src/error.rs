@@ -195,6 +195,20 @@ pub enum IndexerError {
         reason: String,
     },
 
+    /// A chain-event cursor was issued by a different store than the one
+    /// serving the request, for example after the operator rebuilt the store
+    /// or bootstrapped it from a snapshot. Resuming from the earliest retained
+    /// event would skip or replay changes, so the server refuses the cursor.
+    ///
+    /// Discard the state derived from the event stream, rebuild it from a new
+    /// `RemoteChainIndex::chain_events_resume_point`, and follow from its
+    /// resume cursor.
+    #[error("chain event cursor belongs to a replaced store: {reason}")]
+    StoreReplaced {
+        /// Why the server refused the cursor.
+        reason: String,
+    },
+
     /// A chain-event cursor points before the retained event window.
     #[error("chain event cursor expired; restart from the earliest retained event")]
     ChainEventCursorExpired {
@@ -449,6 +463,10 @@ impl IndexerError {
             return Self::ResnapshotRequired { reason: message };
         }
 
+        if matches!(&zinder_reason, ErrorReason::StoreReplaced) {
+            return Self::StoreReplaced { reason: message };
+        }
+
         if matches!(&zinder_reason, ErrorReason::ReorgWindowExceeded) {
             let halt = details.error_info().map_or_default(|error_info| {
                 decode_reorg_window_exceeded_metadata(&error_info.metadata)
@@ -502,6 +520,7 @@ impl IndexerError {
             }
             Self::CompactRangeInterrupted { cause, .. } => cause.reason(),
             Self::ResnapshotRequired { .. } => Some(ErrorReason::ResnapshotRequired),
+            Self::StoreReplaced { .. } => Some(ErrorReason::StoreReplaced),
             Self::ChainEventCursorExpired { .. } => Some(ErrorReason::ChainEventCursorExpired),
             Self::ReorgWindowExceeded { .. } => Some(ErrorReason::ReorgWindowExceeded),
             Self::ArtifactUnavailable { .. } => Some(ErrorReason::ArtifactUnavailable),
@@ -567,7 +586,7 @@ impl IndexerError {
             | Self::FailedPrecondition { .. }
             | Self::DataLoss { .. }
             | Self::NetworkMismatch { .. } => RetryPolicy::OperatorActionRequired,
-            Self::ResnapshotRequired { .. } => RetryPolicy::Resnapshot,
+            Self::ResnapshotRequired { .. } | Self::StoreReplaced { .. } => RetryPolicy::Resnapshot,
             Self::InvalidRequest { .. } | Self::MalformedResponse { .. } => {
                 RetryPolicy::ClientError
             }
@@ -636,6 +655,7 @@ impl IndexerError {
             Self::NoVisibleChainEpoch
             | Self::ChainEpochPinUnavailable
             | Self::ResnapshotRequired { .. }
+            | Self::StoreReplaced { .. }
             | Self::ChainEventCursorExpired { .. }
             | Self::ReorgWindowExceeded { .. }
             | Self::CanonicalHistoryUnavailable { .. }
@@ -744,7 +764,7 @@ const fn retry_policy_for_remote(reason: &ErrorReason, code: Code) -> RetryPolic
         | ErrorReason::SnapshotPageCursorInvalid
         | ErrorReason::FollowCheckpointInvalid
         | ErrorReason::BroadcastTransactionTooLarge => RetryPolicy::ClientError,
-        ErrorReason::ResnapshotRequired => RetryPolicy::Resnapshot,
+        ErrorReason::ResnapshotRequired | ErrorReason::StoreReplaced => RetryPolicy::Resnapshot,
         ErrorReason::MempoolEventCursorExpired | ErrorReason::SnapshotPageCursorExpired => {
             RetryPolicy::RefreshMempoolSnapshot
         }
@@ -952,6 +972,25 @@ mod tests {
             error.retry_policy(),
             RetryPolicy::RestartFromEarliestRetained
         );
+    }
+
+    #[test]
+    fn replaced_store_cursor_round_trips_as_a_resnapshot() {
+        let status = zinder_query::status_from_query_error(
+            &zinder_query::QueryError::ChainEventStoreReplaced {
+                reason: "cursor was issued by another store lineage",
+            },
+        );
+        assert_eq!(status.code(), Code::FailedPrecondition);
+
+        let error = IndexerError::from_status(status);
+
+        assert!(matches!(
+            &error,
+            IndexerError::StoreReplaced { reason } if reason.contains("another store lineage")
+        ));
+        assert_eq!(error.reason(), Some(ErrorReason::StoreReplaced));
+        assert_eq!(error.retry_policy(), RetryPolicy::Resnapshot);
     }
 
     #[test]

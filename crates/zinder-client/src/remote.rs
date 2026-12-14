@@ -56,6 +56,8 @@ mod confirm_current;
 mod explorer_index;
 mod follow_blocks;
 mod preflight;
+mod resume_point;
+
 use crate::{
     BlockId, Capability, CapabilityDescriptor, ChainEpochCommitted, ChainEvent, ChainEventCursor,
     ChainEventEnvelope, ChainEventStream, ChainEventStreamFamily, ChainIndex, ChainRangeReverted,
@@ -71,6 +73,7 @@ pub use explorer_index::{
     ExplorerIndex, ExplorerPages, ExplorerResponse, ExplorerServerInfo, ExplorerSnapshot,
     explorer_messages,
 };
+pub use resume_point::{ChainEventsResumePoint, StoreLineageId};
 
 /// Options for opening a remote handle: [`RemoteChainIndex`] or
 /// [`ExplorerIndex`].
@@ -3499,6 +3502,7 @@ fn chain_event_envelope_from_message(
                 committed,
             }
         }
+        chain::chain_event_envelope::Event::CursorAdvanced(_) => ChainEvent::CursorAdvanced,
     };
 
     Ok(ChainEventEnvelope {
@@ -3628,6 +3632,17 @@ impl ChainEventStreamProgression {
     }
 
     fn validate(&mut self, envelope: &ChainEventEnvelope) -> Result<(), IndexerError> {
+        // A visible stream delivers every transition, and an address filter
+        // passes through only the steps its source stream sends, so neither
+        // has a cursor-only step.
+        if matches!(envelope.event, ChainEvent::CursorAdvanced)
+            && self.family == ChainEventStreamFamily::Visible
+        {
+            return Err(IndexerError::malformed(
+                "event",
+                "visible streams cannot advance the cursor without an event",
+            ));
+        }
         if let Some(previous) = &self.previous_epoch {
             if envelope.chain_epoch.id <= previous.id {
                 return Err(IndexerError::malformed(
@@ -3653,6 +3668,18 @@ impl ChainEventStreamProgression {
                         "settled ranges must advance without gaps unless address-filtered",
                     ));
                 }
+            }
+            // An unfiltered settled stream reports every settled-tip advance
+            // as a commit, so a cursor-only step must keep the settled tip.
+            if self.family == ChainEventStreamFamily::Settled
+                && !self.address_filtered
+                && matches!(envelope.event, ChainEvent::CursorAdvanced)
+                && envelope.chain_epoch.settled_tip_height != previous.settled_tip_height
+            {
+                return Err(IndexerError::malformed(
+                    "chain_view.chain_epoch.settled_tip",
+                    "a cursor-only step cannot move the settled tip",
+                ));
             }
             // The cursor's own settlement is checked after detecting a legacy locator below it.
             if let ChainEvent::ChainReorged { reverted, .. } = &envelope.event
@@ -4611,7 +4638,8 @@ mod tests {
     ) -> Option<&mut chain::ChainEpochCommitted> {
         match message.event.as_mut()? {
             chain::chain_event_envelope::Event::ChainCommitted(event) => event.committed.as_mut(),
-            chain::chain_event_envelope::Event::ChainReorged(_) => None,
+            chain::chain_event_envelope::Event::ChainReorged(_)
+            | chain::chain_event_envelope::Event::CursorAdvanced(_) => None,
         }
     }
 
@@ -4980,6 +5008,57 @@ mod tests {
             assert_eq!(
                 progression.validate(&settled_event(3, 40, 41)?).is_ok(),
                 address_filtered
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn cursor_only_steps_keep_the_settled_tip_and_never_reach_visible_streams()
+    -> Result<(), IndexerError> {
+        let event_at = |family, sequence: u8, settled_height: u32, cursor_only: bool| {
+            let mut epoch = synthetic_chain_epoch(EXPECTED_NETWORK);
+            epoch.chain_epoch_id = u64::from(sequence);
+            epoch.settled_tip = Some(chain::BlockTip {
+                height: settled_height,
+                hash: "22".repeat(32),
+            });
+            let mut message = committed_event_at_epoch(epoch, u64::from(sequence), vec![sequence]);
+            if cursor_only {
+                message.event = Some(chain::chain_event_envelope::Event::CursorAdvanced(
+                    chain::CursorAdvanced {},
+                ));
+            } else if let Some(committed) = committed_payload_mut(&mut message) {
+                committed.start_height = settled_height;
+                committed.end_height = settled_height;
+            }
+            chain_event_envelope_from_message(EXPECTED_NETWORK, family, message)
+        };
+        let settled = ChainEventStreamFamily::Settled;
+
+        let step = event_at(settled, 2, 39, true)?;
+        assert_eq!(step.event, ChainEvent::CursorAdvanced);
+        let mut progression = ChainEventStreamProgression::new(settled, false);
+        progression.validate(&event_at(settled, 1, 39, false)?)?;
+        progression.validate(&step)?;
+        progression.validate(&event_at(settled, 3, 40, false)?)?;
+        // A settled-tip advance must arrive as a commit.
+        assert!(
+            progression
+                .validate(&event_at(settled, 4, 41, true)?)
+                .is_err()
+        );
+        // A filtered stream skips commits for other addresses, so its step can.
+        let mut filtered = ChainEventStreamProgression::new(settled, true);
+        filtered.validate(&event_at(settled, 1, 39, false)?)?;
+        filtered.validate(&event_at(settled, 2, 41, true)?)?;
+
+        let visible = ChainEventStreamFamily::Visible;
+        for address_filtered in [false, true] {
+            assert!(
+                ChainEventStreamProgression::new(visible, address_filtered)
+                    .validate(&event_at(visible, 1, 40, true)?)
+                    .is_err()
             );
         }
         Ok(())

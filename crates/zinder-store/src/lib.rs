@@ -83,7 +83,8 @@ pub use cgroup_memory::{
 };
 pub use chain_event::{
     ChainEpochCommitted, ChainEvent, ChainEventEnvelope, ChainEventHistoryRequest,
-    ChainRangeReverted, DEFAULT_MAX_CHAIN_EVENT_HISTORY_EVENTS,
+    ChainEventsResumePoint, ChainRangeReverted, DEFAULT_MAX_CHAIN_EVENT_HISTORY_EVENTS,
+    chain_event_family_tip,
 };
 pub use event_stream::{
     ChainEventStreamResume, EventEnvelope, EventStreamStartPosition, run_event_stream,
@@ -94,9 +95,10 @@ pub use event_stream_wire::{
 pub use format::{
     AddressOutputCursorPayload, CHAIN_EVENT_LOCATOR_MAX, ChainEventCursorAnchor,
     ChainEventCursorPayload, ChainEventLocator, ChainEventStreamFamily, MempoolEventCursorPayload,
-    SNAPSHOT_PAGE_CURSOR_LEN, STREAM_CURSOR_TOKEN_V1_LEN, SnapshotPageCursorAnchor,
-    SnapshotPageCursorPayload, StreamCursorError, StreamCursorTokenV1, StreamTokenAuthenticator,
-    decode_mempool_entry, decode_mempool_event_envelope_for_sequence, encode_mempool_entry,
+    SNAPSHOT_PAGE_CURSOR_LEN, STORE_LINEAGE_ID_LEN, STREAM_CURSOR_TOKEN_V1_LEN,
+    SnapshotPageCursorAnchor, SnapshotPageCursorPayload, StoreLineageId, StreamCursorError,
+    StreamCursorTokenV1, StreamTokenAuthenticator, decode_mempool_entry,
+    decode_mempool_event_envelope_for_sequence, encode_mempool_entry,
     encode_mempool_event_envelope,
 };
 pub use kv::{

@@ -38,7 +38,7 @@ use zinder_core::{
 use zinder_proto::compat::lightwalletd::EncodedBlock;
 use zinder_store::{
     ArtifactFamily, BlockHashLookup, CanonicalActivationSchedule, CanonicalEventFence,
-    ChainEventEnvelope, ChainEventStreamFamily, ChainEventStreamResume,
+    ChainEventEnvelope, ChainEventStreamFamily, ChainEventStreamResume, ChainEventsResumePoint,
     CompactBlockSpliceSelection, DisplacedBlockCursor, DisplacedBlockSummaryPage,
     DisplacedFinalRootPage, DisplacedRootCursor, EncodedCompactBlockRange,
     EncodedCompactBlockRangeRequest, EventStreamStartPosition, HeightOrder, RawBlobRetention,
@@ -594,6 +594,13 @@ pub trait CanonicalReader: Send + Sync + 'static {
         start: EventStreamStartPosition,
         requested_family: ChainEventStreamFamily,
     ) -> Result<ChainEventStreamResume, StorageReadError>;
+
+    /// Reads this reader's admitted epoch together with the cursor that
+    /// resumes `family`'s chain-event stream exactly after it.
+    async fn wallet_chain_event_resume_point(
+        &self,
+        family: ChainEventStreamFamily,
+    ) -> Result<ChainEventsResumePoint, StorageReadError>;
 }
 
 /// Wallet projection state read at one immutable READY source identity.
@@ -730,6 +737,13 @@ pub enum StorageReadError {
     #[error("chain-event cursor is invalid: {reason}")]
     ChainEventCursorInvalid {
         /// Cursor validation failure reason.
+        reason: &'static str,
+    },
+
+    /// A chain-event cursor was issued by a store this one replaced.
+    #[error("chain-event cursor was issued by a replaced store: {reason}")]
+    ChainEventStoreReplaced {
+        /// Why the cursor names another store.
         reason: &'static str,
     },
 

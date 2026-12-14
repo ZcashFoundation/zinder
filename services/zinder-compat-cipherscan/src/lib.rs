@@ -6742,7 +6742,7 @@ async fn relay_chain_events(adapter: CipherscanRestAdapter) {
         let mut event_stream = match response {
             Ok(response) => response.into_inner(),
             Err(status) => {
-                if status.code() == Code::FailedPrecondition {
+                if refuses_resume_cursor(&status) {
                     resume_cursor = None;
                 }
                 broadcast_realtime_source_unavailable(&realtime_sender, "chain", &status);
@@ -6769,7 +6769,7 @@ async fn relay_chain_events(adapter: CipherscanRestAdapter) {
                     break;
                 }
                 Err(status) => {
-                    if status.code() == Code::FailedPrecondition {
+                    if refuses_resume_cursor(&status) {
                         resume_cursor = None;
                     }
                     broadcast_realtime_source_unavailable(&realtime_sender, "chain", &status);
@@ -6882,6 +6882,18 @@ async fn wait_for_realtime_retry(realtime_cancel: &CancellationToken) -> bool {
     }
 }
 
+/// Returns whether `status` refuses the held chain-event cursor.
+///
+/// The relay then restarts at the live tail. The request names only the
+/// cursor and the visible family, so an invalid argument can only be the
+/// cursor, such as one issued before an upgrade changed the cursor format.
+fn refuses_resume_cursor(status: &tonic::Status) -> bool {
+    matches!(
+        status.code(),
+        Code::FailedPrecondition | Code::InvalidArgument
+    )
+}
+
 fn realtime_event_stream_start(after_cursor: Option<&[u8]>) -> chain::EventStreamStart {
     let position = after_cursor.map_or_else(
         || event_stream_start::Position::LiveTail(chain::LiveTail {}),
@@ -6904,6 +6916,8 @@ async fn publish_chain_event(
         Some(chain_event_envelope::Event::ChainReorged(chain_reorged)) => {
             chain_reorged.committed.as_ref()
         }
+        // A cursor-only step changes no block; the caller still saves its cursor.
+        Some(chain_event_envelope::Event::CursorAdvanced(_)) => return Ok(()),
         None => None,
     }
     .ok_or(CipherscanRestError::MissingUpstreamField(

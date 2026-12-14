@@ -83,6 +83,7 @@ const CHAIN_INDEX_METHODS: MethodTable = {
         ("SubtreeRoots", Unary),
         ("BroadcastTransaction", Unary),
         ("ChainEvents", Stream),
+        ("ChainEventsResumePoint", Unary),
         ("FollowBlocks", BlockFollow),
         ("MempoolSnapshot", Unary),
         ("MempoolEvents", Stream),

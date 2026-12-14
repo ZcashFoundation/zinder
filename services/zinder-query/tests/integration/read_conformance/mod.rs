@@ -9,7 +9,8 @@
 //! [`canonical_reader_conformance`], [`chain_event_conformance`],
 //! [`chain_index_conformance`], [`follow_blocks_conformance`], and
 //! [`wallet_reader_conformance`]; only the wallet cases need a wallet
-//! reader. The `ChainIndex` cases serve the engine's canonical reader over
+//! reader. An engine whose cursors carry a store lineage also instantiates
+//! [`store_lineage_conformance`]. The `ChainIndex` cases serve the engine's canonical reader over
 //! gRPC, as a deployment without a wallet projection does, and the
 //! `FollowBlocks` cases also need the engine's path to the writer's
 //! freshness attestation.
@@ -137,6 +138,27 @@ macro_rules! chain_event_conformance {
             pruning_keeps_settled_ranges_and_expires_older_cursors,
             chain_event_cursors_resume_on_a_second_reader,
             a_resume_across_a_prune_expires_or_delivers_contiguous_events,
+            a_resume_point_delivers_each_later_change_exactly_once,
+        );
+    };
+}
+
+/// Instantiates the cases that need two stores of one engine, each with its
+/// own lineage, as tests against `$harness`, each ignored with `$reason`
+/// when given.
+macro_rules! store_lineage_conformance {
+    ($(#[ignore = $reason:literal])? $harness:ty) => {
+        $crate::integration::read_conformance::conformance_cases!(
+            $(#[ignore = $reason])?
+            $harness,
+            chain_events,
+            a_cursor_from_a_replaced_store_is_refused,
+        );
+        $crate::integration::read_conformance::conformance_cases!(
+            $(#[ignore = $reason])?
+            $harness,
+            chain_index,
+            a_replaced_store_cursor_is_refused_as_store_replaced,
         );
     };
 }
@@ -194,6 +216,7 @@ macro_rules! chain_index_conformance {
             a_canonical_only_listener_advertises_no_wallet_or_mempool_reads,
             chain_index_reads_answer_from_the_served_fence,
             chain_events_stream_the_reader_history,
+            chain_events_resume_point_answers_from_the_served_fence,
             a_pin_on_a_replaced_epoch_answers_from_its_chain_or_is_refused,
             a_cached_tree_state_at_a_replaced_pin_answers_as_a_block_read,
             an_empty_subtree_root_read_at_a_replaced_pin_answers_as_a_block_read,
@@ -286,5 +309,6 @@ macro_rules! stateless_serving_conformance {
 pub(crate) use {
     canonical_reader_conformance, chain_event_conformance, chain_index_conformance,
     conformance_cases, coverage_conformance, follow_blocks_conformance, sealed_segment_conformance,
-    spent_output_conformance, stateless_serving_conformance, wallet_reader_conformance,
+    spent_output_conformance, stateless_serving_conformance, store_lineage_conformance,
+    wallet_reader_conformance,
 };

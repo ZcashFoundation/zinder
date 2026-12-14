@@ -269,5 +269,6 @@ fn visible_event_end_height(envelope: &ChainEventEnvelope) -> Option<u32> {
         chain_event_envelope::Event::ChainReorged(reorged) => {
             reorged.committed.as_ref().map(|range| range.end_height)
         }
+        chain_event_envelope::Event::CursorAdvanced(_) => None,
     }
 }

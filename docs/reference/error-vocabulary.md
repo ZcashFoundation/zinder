@@ -63,7 +63,7 @@ than the wire disposition:
 | `RefreshMempoolSnapshot` | Discard the expired cursor and any partial snapshot. Start a new mempool snapshot and subscribe from its events resume cursor. |
 | `OperatorActionRequired` | Alert an operator. Do not retry until the deployment changes. |
 | `ClientError` | Fix the request. |
-| `Resnapshot` | Discard the state built from the follow stream, rebuild it from a fresh snapshot, and follow again from the snapshot's height. `IndexerError::ResnapshotRequired` reports it. |
+| `Resnapshot` | Discard the state built from the stream, rebuild it from a fresh snapshot, and follow again from the snapshot's position. `IndexerError::ResnapshotRequired` reports it for `FollowBlocks`, and `IndexerError::StoreReplaced` for chain events. |
 
 A `FollowBlocks` stream resolves forks on the server, so a reorg arrives as a `Rewind` step rather than an error. A stream that drops or fails with `RetryWithBackoff` resumes from the last checkpoint the caller saved. `RESNAPSHOT_REQUIRED` is the one error that discards followed state.
 
@@ -116,7 +116,7 @@ disposition and the Rust client's policy.
 | `SUBTREE_ROOT_RANGE_TOO_LARGE` | `max_entries` is above 1,024. |
 | `TRANSPARENT_OUTPOINT_COUNT_OUT_OF_RANGE` | A `TransparentOutpointSpendStatus` request has no outpoints or more than 1,024. |
 | `TRANSPARENT_BALANCE_ADDRESS_COUNT_EXCEEDED` | A lightwalletd transparent balance request has no addresses or more than 256. |
-| `CHAIN_EVENT_CURSOR_INVALID` | The cursor does not parse, belongs to another network, store, or stream family, or disagrees with the requested family. |
+| `CHAIN_EVENT_CURSOR_INVALID` | The cursor does not parse, belongs to another network or stream family, disagrees with the requested family, or predates `contract_revision` 21. |
 | `ADDRESS_OUTPUT_CURSOR_INVALID` | The same, for address-output streams. |
 | `TRANSPARENT_HISTORY_CURSOR_INVALID` | The same, for transparent-history streams. |
 | `SNAPSHOT_PAGE_CURSOR_INVALID` | The same, for `MempoolSnapshot` page cursors. |
@@ -136,7 +136,8 @@ with a `type` and `subject`.
 
 | Reason | Meaning |
 | --- | --- |
-| `CHAIN_EVENT_CURSOR_EXPIRED` | The cursor is older than retained chain events. Client policy: `RestartFromEarliestRetained`. |
+| `CHAIN_EVENT_CURSOR_EXPIRED` | The cursor is older than retained chain events. A consumer that cannot replay the retained window rebuilds from a new `ChainEventsResumePoint` instead. Client policy: `RestartFromEarliestRetained`. |
+| `STORE_REPLACED` | A chain-event cursor was issued by another store, such as one the operator rebuilt or bootstrapped from a snapshot, or the event it names committed a different block in this store's history. The server refuses it when the stream opens or as a later item, and never resumes it from the earliest retained event. Discard the state built from the stream, rebuild it from a new `ChainEventsResumePoint`, and follow from its cursor. Violation type `STORE_REPLACED`, subject `cursor`. Client policy: `Resnapshot`. |
 | `RESNAPSHOT_REQUIRED` | A `FollowBlocks` stream has no trusted point that reaches the caller's last block, for example after a reorg deeper than the displaced-block archive, or a settled block that left the chain. The stream fails with it at open or sends it as its last item, and no step was applied for it. Discard the followed state, rebuild it from a fresh snapshot, and follow again from the snapshot's height. Violation type `RESNAPSHOT_REQUIRED`, subject `checkpoint`. Client policy: `Resnapshot`. |
 | `MEMPOOL_EVENT_CURSOR_EXPIRED` | The event cursor is older than retained mempool events. The client reports `RefreshMempoolSnapshot`. |
 | `SNAPSHOT_PAGE_CURSOR_EXPIRED` | The snapshot page cursor is ahead of the writer’s applied events, or its pinned multi-page snapshot is no longer retained after the writer’s applied events moved on. Over PostgreSQL storage, it also means an entry was removed or replaced, or the writer started a new view, during the walk. The client reports `RefreshMempoolSnapshot`. |

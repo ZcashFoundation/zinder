@@ -2185,7 +2185,7 @@ impl MaterializedViewStore {
         let committed = match chain_event {
             ChainEvent::ChainCommitted { committed }
             | ChainEvent::ChainReorged { committed, .. } => committed.block_range,
-            _ => return Ok(()),
+            ChainEvent::CursorAdvanced | _ => return Ok(()),
         };
         let handle = self.consumer_column_family(column_family)?;
         for height in committed {
@@ -3293,7 +3293,7 @@ where
             apply_chain_reorged_in_memory(consumer, &event, ctx, blocks)
                 .map_err(MaterializedViewError::Consumer)
         }
-        _ => Err(MaterializedViewError::UnsupportedChainEvent),
+        ChainEvent::CursorAdvanced | _ => Err(MaterializedViewError::UnsupportedChainEvent),
     }
 }
 
@@ -3308,7 +3308,7 @@ where
         ChainEvent::ChainCommitted { committed } | ChainEvent::ChainReorged { committed, .. } => {
             Some(committed.block_range)
         }
-        _ => None,
+        ChainEvent::CursorAdvanced | _ => None,
     };
     let projected_tip = projected_range.and_then(|range| {
         if range.start > range.end {
@@ -3376,7 +3376,7 @@ where
                 .apply_chain_reorged(&event, ctx)
                 .map_err(MaterializedViewError::Consumer)
         }
-        _ => Err(MaterializedViewError::UnsupportedChainEvent),
+        ChainEvent::CursorAdvanced | _ => Err(MaterializedViewError::UnsupportedChainEvent),
     }
 }
 

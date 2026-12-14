@@ -26,8 +26,8 @@ use zinder_proto::capabilities::{
 use zinder_source::TransactionBroadcaster;
 use zinder_store::{
     ArtifactFamily, BlockHashLookup, ChainEventStreamFamily, ChainEventStreamResume,
-    EncodedCompactBlockRange, EncodedCompactBlockRangeRequest, EventStreamStartPosition,
-    HeightOrder, RawBlobRetention, ServedTreeState, StreamCursorTokenV1,
+    ChainEventsResumePoint, EncodedCompactBlockRange, EncodedCompactBlockRangeRequest,
+    EventStreamStartPosition, HeightOrder, RawBlobRetention, ServedTreeState, StreamCursorTokenV1,
 };
 use zinder_wallet_projection::{
     WalletAddressTransactionKey, WalletCanonicalSourceIdentity, WalletProjectionSourcePosition,
@@ -2372,6 +2372,19 @@ where
         serving_read::read_at(self.pin(None), move |pair| async move {
             pair.canonical()
                 .resolve_wallet_chain_event_stream_start(start, requested_family)
+                .await
+                .map_err(QueryError::canonical_read)
+        })
+        .await
+    }
+
+    async fn chain_events_resume_point(
+        &self,
+        family: ChainEventStreamFamily,
+    ) -> Result<ChainEventsResumePoint, QueryError> {
+        serving_read::read_at(self.pin(None), move |pair| async move {
+            pair.canonical()
+                .wallet_chain_event_resume_point(family)
                 .await
                 .map_err(QueryError::canonical_read)
         })

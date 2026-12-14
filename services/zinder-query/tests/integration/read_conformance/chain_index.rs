@@ -106,6 +106,7 @@ pub(crate) async fn a_canonical_only_listener_advertises_no_wallet_or_mempool_re
         capabilities::CHAIN_READ_COMPACT_BLOCK_RANGE_V3,
         capabilities::CHAIN_READ_TREE_STATE_AT_HEIGHT_V2,
         capabilities::CHAIN_EVENTS_CHAIN_V1,
+        capabilities::CHAIN_EVENTS_RESUME_POINT_V1,
     ] {
         ensure!(
             advertised.iter().any(|capability| capability == served),
@@ -258,6 +259,94 @@ pub(crate) async fn chain_events_stream_the_reader_history<H: ReaderHarness>() -
     }
     drop(reader);
     endpoint.shut_down().await
+}
+
+/// `ChainEventsResumePoint` answers with the epoch, family tip, cursor, and
+/// lineage of the reader the listener serves.
+pub(crate) async fn chain_events_resume_point_answers_from_the_served_fence<H: ReaderHarness>()
+-> eyre::Result<()> {
+    let (mut harness, _chain, mut endpoint) = published::<H>().await?;
+    let reader = harness.canonical_reader()?;
+    for (family, wire_family) in [
+        (
+            ChainEventStreamFamily::Visible,
+            chain::ChainEventStreamFamily::Visible,
+        ),
+        (
+            ChainEventStreamFamily::Settled,
+            chain::ChainEventStreamFamily::Settled,
+        ),
+    ] {
+        let expected = reader.wallet_chain_event_resume_point(family).await?;
+        let response = endpoint
+            .clients
+            .chain
+            .chain_events_resume_point(chain::ChainEventsResumePointRequest {
+                family: wire_family.into(),
+            })
+            .await?
+            .into_inner();
+        let chain_epoch = chain_epoch_of(response.chain_view)?;
+        assert_eq!(chain_epoch.chain_epoch_id, expected.chain_epoch.id.value());
+        assert_eq!(block_id_of(response.through_block)?, expected.through_block);
+        assert_eq!(response.resume_cursor, expected.resume_cursor.as_bytes());
+        assert_eq!(
+            response.store_lineage_id,
+            expected.store_lineage_id.as_bytes()
+        );
+    }
+    drop(reader);
+    endpoint.shut_down().await
+}
+
+/// A `ChainEvents` cursor from another store of the engine is refused with
+/// `STORE_REPLACED`, which tells the caller to rebuild.
+pub(crate) async fn a_replaced_store_cursor_is_refused_as_store_replaced<H: ReaderHarness>()
+-> eyre::Result<()> {
+    let (_original, _chain, mut original_endpoint) = published::<H>().await?;
+    let (_rebuilt, _rebuilt_chain, mut rebuilt_endpoint) = published::<H>().await?;
+    let point = original_endpoint
+        .clients
+        .chain
+        .chain_events_resume_point(chain::ChainEventsResumePointRequest {
+            family: chain::ChainEventStreamFamily::Settled.into(),
+        })
+        .await?
+        .into_inner();
+    let opened = rebuilt_endpoint
+        .clients
+        .chain
+        .chain_events(chain::ChainEventsRequest {
+            start: Some(chain::EventStreamStart {
+                position: Some(chain::event_stream_start::Position::AfterCursor(
+                    point.resume_cursor,
+                )),
+            }),
+            family: chain::ChainEventStreamFamily::Settled.into(),
+        })
+        .await;
+    // A server may refuse the cursor when the stream opens or as its first item.
+    let refusal = match opened {
+        Err(refusal) => refusal,
+        Ok(response) => match response.into_inner().message().await {
+            Err(refusal) => refusal,
+            Ok(message) => {
+                return Err(eyre!(
+                    "a cursor from a replaced store must be refused, got {message:?}"
+                ));
+            }
+        },
+    };
+    assert_eq!(refusal.code(), Code::FailedPrecondition, "{refusal:?}");
+    assert_eq!(
+        refusal
+            .get_details_error_info()
+            .map(|error_info| error_info.reason),
+        Some("STORE_REPLACED".to_owned()),
+        "{refusal:?}"
+    );
+    original_endpoint.shut_down().await?;
+    rebuilt_endpoint.shut_down().await
 }
 
 pub(crate) async fn a_pin_on_a_replaced_epoch_answers_from_its_chain_or_is_refused<

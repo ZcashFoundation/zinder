@@ -2,11 +2,11 @@
 
 use std::num::NonZeroU32;
 
-use zinder_core::{BlockHeight, BlockHeightRange, ChainEpoch};
+use zinder_core::{BlockHeight, BlockHeightRange, BlockId, ChainEpoch};
 
 use crate::{
     CanonicalEventKind, CanonicalRetainedEvent, CanonicalStoreError, ChainEventStreamFamily,
-    StreamCursorTokenV1,
+    StoreLineageId, StreamCursorTokenV1,
 };
 
 /// Default maximum chain events returned by one history read.
@@ -93,6 +93,39 @@ impl ChainEventEnvelope {
     }
 }
 
+/// A chain epoch paired with the chain-event cursor that resumes a family's
+/// stream exactly after it, read from one admission.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ChainEventsResumePoint {
+    /// Epoch every snapshot read pins to.
+    pub chain_epoch: ChainEpoch,
+    /// Last block the family covers in `chain_epoch`: the visible tip for
+    /// [`ChainEventStreamFamily::Visible`], the settled tip for
+    /// [`ChainEventStreamFamily::Settled`].
+    pub through_block: BlockId,
+    /// Cursor that resumes the family's stream strictly after `chain_epoch`.
+    pub resume_cursor: StreamCursorTokenV1,
+    /// Lineage of the store that issued `resume_cursor`.
+    pub store_lineage_id: StoreLineageId,
+}
+
+/// Returns the tip a chain-event cursor of `family` is anchored at in
+/// `chain_epoch`.
+#[must_use]
+pub const fn chain_event_family_tip(
+    chain_epoch: ChainEpoch,
+    family: ChainEventStreamFamily,
+) -> BlockId {
+    match family {
+        ChainEventStreamFamily::Visible => {
+            BlockId::new(chain_epoch.visible_tip_height, chain_epoch.visible_tip_hash)
+        }
+        ChainEventStreamFamily::Settled => {
+            BlockId::new(chain_epoch.settled_tip_height, chain_epoch.settled_tip_hash)
+        }
+    }
+}
+
 /// Post-commit canonical chain transition.
 #[derive(Clone, Debug, Eq, PartialEq)]
 #[non_exhaustive]
@@ -109,6 +142,10 @@ pub enum ChainEvent {
         /// Replacement range committed by this transition.
         committed: ChainEpochCommitted,
     },
+    /// The stream read transitions that leave its family unchanged and
+    /// delivered nothing else, so this envelope only moves the resume cursor
+    /// past them.
+    CursorAdvanced,
 }
 
 impl ChainEvent {

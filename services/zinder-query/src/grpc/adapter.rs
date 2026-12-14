@@ -57,7 +57,8 @@ use super::compact_block_stream_limit::{
 };
 use super::encode::{
     WalletEndpointMetadata, address_lookup_to_lock_hash, build_block_header_response,
-    build_block_id_response, build_broadcast_transaction_response, build_compact_block_response,
+    build_block_id_response, build_broadcast_transaction_response,
+    build_chain_events_resume_point_response, build_compact_block_response,
     build_data_coverage_policy_message, build_full_block_message, build_full_block_response,
     build_network_upgrade_activations_response, build_node_capabilities_descriptor,
     build_settled_tip_block_response, build_subtree_roots_response,
@@ -878,6 +879,27 @@ where
         let request = request.into_inner();
         self.open_chain_events("chain_events", request.start, request.family, Vec::new())
             .await
+    }
+
+    async fn chain_events_resume_point(
+        &self,
+        request: Request<chain::ChainEventsResumePointRequest>,
+    ) -> Result<Response<chain::ChainEventsResumePointResponse>, Status> {
+        self.require_endpoint_capability(capabilities::CHAIN_EVENTS_RESUME_POINT_V1)?;
+        let family = chain_event_stream_family_from_request(request.into_inner().family)?;
+        self.admit_chain_tip_answer("ChainEventsResumePoint")?;
+        self.view_response(
+            self.query_api
+                .chain_events_resume_point(family)
+                .await
+                .map(|point| {
+                    build_chain_events_resume_point_response(
+                        self.coverage(&point.chain_epoch),
+                        &point,
+                    )
+                }),
+        )
+        .await
     }
 
     async fn follow_blocks(

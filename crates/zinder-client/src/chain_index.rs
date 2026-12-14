@@ -111,6 +111,10 @@ pub enum ChainEvent {
         /// Replacement range committed by this transition.
         committed: ChainEpochCommitted,
     },
+    /// The stream moved its resume cursor past transitions that left this
+    /// stream's blocks unchanged, such as visible commits below an unchanged
+    /// settled tip. Save the envelope's cursor; nothing else changed.
+    CursorAdvanced,
 }
 
 impl ChainEvent {
@@ -431,6 +435,21 @@ where
             chain_epoch,
             coverage,
         })
+    }
+
+    /// Builds a snapshot from an epoch and coverage that one response stated
+    /// together, without reading the epoch again.
+    #[cfg(feature = "remote")]
+    pub(crate) const fn from_stated_epoch(
+        chain_index: H,
+        chain_epoch: ChainEpoch,
+        coverage: DataCoverage,
+    ) -> Self {
+        Self {
+            chain_index,
+            chain_epoch,
+            coverage,
+        }
     }
 
     fn index(&self) -> &H::Target {

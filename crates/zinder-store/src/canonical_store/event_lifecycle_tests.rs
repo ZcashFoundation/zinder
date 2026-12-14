@@ -98,8 +98,8 @@ fn settled_family_delivers_each_height_once_as_the_reorg_window_advances()
 }
 
 #[test]
-fn wallet_cursor_from_another_canonical_store_is_rejected() -> Result<(), Box<dyn std::error::Error>>
-{
+fn wallet_cursor_from_another_canonical_store_is_refused_as_replaced()
+-> Result<(), Box<dyn std::error::Error>> {
     let first_directory = TempDir::new()?;
     let second_directory = TempDir::new()?;
     let (_first_store, first_secondary) = store_with_two_live_appends(first_directory.path())?;
@@ -122,7 +122,7 @@ fn wallet_cursor_from_another_canonical_store_is_rejected() -> Result<(), Box<dy
     assert!(
         matches!(
             error,
-            CanonicalStoreError::CanonicalEventCursorMalformed { .. }
+            CanonicalStoreError::CanonicalEventCursorStoreReplaced { .. }
         ),
         "unexpected foreign-cursor error: {error:?}"
     );
@@ -136,9 +136,90 @@ fn wallet_cursor_from_another_canonical_store_is_rejected() -> Result<(), Box<dy
     assert!(
         matches!(
             start_error,
-            CanonicalStoreError::CanonicalEventCursorMalformed { .. }
+            CanonicalStoreError::CanonicalEventCursorStoreReplaced { .. }
         ),
         "unexpected foreign stream-start error: {start_error:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn wallet_cursor_from_a_diverged_copy_of_the_store_is_refused_as_replaced()
+-> Result<(), Box<dyn std::error::Error>> {
+    fn copy_tree(from: &Path, to: &Path) -> std::io::Result<()> {
+        std::fs::create_dir(to)?;
+        for child in std::fs::read_dir(from)? {
+            let child = child?;
+            let target = to.join(child.file_name());
+            if child.file_type()?.is_dir() {
+                copy_tree(&child.path(), &target)?;
+            } else {
+                std::fs::copy(child.path(), target)?;
+            }
+        }
+        Ok(())
+    }
+
+    let directory = TempDir::new()?;
+    let activations = super::test_network_upgrade_activations(Network::ZcashTestnet)?;
+    let original_path = directory.path().join("original");
+    let restored_path = directory.path().join("restored");
+    drop(published_store(
+        &original_path,
+        REORG_WINDOW,
+        BlockHeight::new(4),
+        BlockHeight::new(2),
+    )?);
+    // A restored copy keeps the store's key, so it keeps its lineage.
+    copy_tree(&original_path, &restored_path)?;
+
+    let original = open_store(&original_path, &activations, REORG_WINDOW)?;
+    let _original = append_block(original, &activations, 5, BlockHeight::new(3), 1)?;
+    let restored = open_store(&restored_path, &activations, REORG_WINDOW)?;
+    let fence = restored.event_fence();
+    let (_restored, _) = restored.commit_live_append(
+        CanonicalLiveAppend::new(
+            fence,
+            replacement_block(BlockHeight::new(5), [0x55; 32], [4; 32], 105)?,
+            Vec::new(),
+            BlockId::new(BlockHeight::new(3), BlockHash::from_bytes([3; 32])),
+            UnixTimestampMillis::new(BASELINE_CREATED_AT + 1),
+        ),
+        &activations,
+    )?;
+    let original_secondary =
+        open_secondary(&original_path, &directory.path().join("original-secondary"))?;
+    let restored_secondary =
+        open_secondary(&restored_path, &directory.path().join("restored-secondary"))?;
+    assert_eq!(
+        original_secondary.cursor_auth_key,
+        restored_secondary.cursor_auth_key
+    );
+
+    let cursor = wallet_history(
+        &original_secondary,
+        None,
+        ChainEventStreamFamily::Visible,
+        10,
+    )?
+    .pop()
+    .ok_or("the original store recorded no event")?
+    .cursor;
+    // Event 2 exists in both copies but committed a different block in each.
+    let error = wallet_history(
+        &restored_secondary,
+        Some(&cursor),
+        ChainEventStreamFamily::Visible,
+        10,
+    )
+    .err()
+    .ok_or("a cursor from another history must be refused")?;
+    assert!(
+        matches!(
+            error,
+            CanonicalStoreError::CanonicalEventCursorStoreReplaced { .. }
+        ),
+        "unexpected diverged-cursor error: {error:?}"
     );
     Ok(())
 }

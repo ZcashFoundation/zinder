@@ -657,6 +657,15 @@ impl PersistedChainEventRecord {
         })
     }
 
+    /// Returns the epoch this transition made visible.
+    pub(crate) fn chain_epoch(
+        &self,
+        network: Network,
+        artifact_schema_version: ArtifactSchemaVersion,
+    ) -> ChainEpoch {
+        self.decode_visible_epoch(network, artifact_schema_version)
+    }
+
     /// Returns the settled tip this transition published.
     pub(crate) fn settled_tip(&self) -> ChainEventCursorAnchor {
         ChainEventCursorAnchor {

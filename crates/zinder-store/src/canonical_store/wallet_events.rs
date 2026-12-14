@@ -5,9 +5,10 @@ use std::num::NonZeroU32;
 use zinder_core::{BlockHeight, BlockHeightRange, ChainEpoch, ChainEpochId};
 
 use crate::{
-    ChainEpochCommitted, ChainEvent, ChainEventEnvelope, ChainEventHistoryRequest,
-    ChainEventStreamFamily, ChainEventStreamResume, ChainRangeReverted, EventStreamStartPosition,
-    StreamCursorTokenV1,
+    ArtifactFamily, ChainEpochCommitted, ChainEvent, ChainEventEnvelope, ChainEventHistoryRequest,
+    ChainEventStreamFamily, ChainEventStreamResume, ChainEventsResumePoint, ChainRangeReverted,
+    EventStreamStartPosition, StoreLineageId, StreamCursorError, StreamCursorTokenV1,
+    chain_event_family_tip,
     format::{
         CHAIN_EVENT_LOCATOR_MAX, ChainEventCursorAnchor, ChainEventCursorPayload, ChainEventLocator,
     },
@@ -34,16 +35,13 @@ impl RocksDbCanonicalSecondary {
                 request.max_events,
             );
         };
-        let payload = cursor
-            .decode_chain_event(self.network(), self.cursor_auth_key)
-            .map_err(|_| CanonicalStoreError::CanonicalEventCursorMalformed {
-                reason: "cursor token failed validation",
-            })?;
+        let payload = self.decode_wallet_event_cursor(cursor)?;
         if payload.event_sequence == 0 || payload.event_sequence > current_event_sequence {
             return Err(CanonicalStoreError::CanonicalEventCursorMalformed {
                 reason: "cursor sequence is outside canonical history",
             });
         }
+        let cursor_epoch = self.check_cursor_history(&payload)?;
         let start_sequence = payload.event_sequence.checked_add(1).ok_or(
             CanonicalStoreError::CanonicalEventCursorMalformed {
                 reason: "cursor sequence cannot advance",
@@ -65,8 +63,12 @@ impl RocksDbCanonicalSecondary {
         }
         for &anchor in &payload.locator.entries()[1..] {
             if self.anchor_is_canonical(anchor)? {
-                let reorg =
-                    self.synthesize_wallet_reorg(&payload, anchor, oldest_retained_sequence)?;
+                let reorg = self.synthesize_wallet_reorg(
+                    &payload,
+                    cursor_epoch,
+                    anchor,
+                    oldest_retained_sequence,
+                )?;
                 return Ok(vec![reorg]);
             }
         }
@@ -80,8 +82,10 @@ impl RocksDbCanonicalSecondary {
         max_events: NonZeroU32,
     ) -> Result<Vec<ChainEventEnvelope>, CanonicalStoreError> {
         let mut envelopes = Vec::new();
+        let mut last_scanned = None;
         for sequence in start_sequence..=self.ready_evidence.visible_event_sequence {
             let event = read_retained_event_from_db(&self.bounded_open.db, sequence)?;
+            last_scanned = Some((sequence, event.resulting_epoch_id()));
             if let Some(envelope) = self.wallet_event_envelope(event, family)? {
                 envelopes.push(envelope);
                 if envelopes.len() == max_events.get() as usize {
@@ -89,7 +93,118 @@ impl RocksDbCanonicalSecondary {
                 }
             }
         }
+        if envelopes.is_empty()
+            && let Some((event_sequence, epoch_id)) = last_scanned
+        {
+            // Every scanned transition left the family unchanged. Moving the
+            // cursor past them keeps a quiet stream from expiring with
+            // nothing missed and from reading them again on every poll.
+            let chain_epoch = self.chain_epoch_at(epoch_id)?;
+            envelopes.push(ChainEventEnvelope::new(
+                self.mint_wallet_event_cursor(chain_epoch, family, event_sequence)?,
+                event_sequence,
+                chain_epoch,
+                chain_epoch.settled_tip_height,
+                ChainEvent::CursorAdvanced,
+            ));
+        }
         Ok(envelopes)
+    }
+
+    /// Reads the admitted epoch together with the cursor that resumes
+    /// `family`'s stream exactly after it.
+    ///
+    /// The cursor carries the head event sequence, so the stream delivers
+    /// every transition committed after the epoch and none before it.
+    pub fn wallet_chain_event_resume_point(
+        &self,
+        family: ChainEventStreamFamily,
+    ) -> Result<ChainEventsResumePoint, CanonicalStoreError> {
+        let (chain_epoch, resume_cursor) = self.head_wallet_event_cursor(family)?;
+        let store_lineage_id =
+            StoreLineageId::from_cursor_auth_key(self.cursor_auth_key).map_err(|_| {
+                CanonicalStoreError::CanonicalEventCursorMalformed {
+                    reason: "cursor authentication failed",
+                }
+            })?;
+        Ok(ChainEventsResumePoint {
+            chain_epoch,
+            through_block: chain_event_family_tip(chain_epoch, family),
+            resume_cursor,
+            store_lineage_id,
+        })
+    }
+
+    fn head_wallet_event_cursor(
+        &self,
+        family: ChainEventStreamFamily,
+    ) -> Result<(ChainEpoch, StreamCursorTokenV1), CanonicalStoreError> {
+        let chain_epoch = self.chain_epoch()?;
+        let cursor = self.mint_wallet_event_cursor(
+            chain_epoch,
+            family,
+            self.ready_evidence.visible_event_sequence,
+        )?;
+        Ok((chain_epoch, cursor))
+    }
+
+    fn decode_wallet_event_cursor(
+        &self,
+        cursor: &StreamCursorTokenV1,
+    ) -> Result<ChainEventCursorPayload, CanonicalStoreError> {
+        cursor
+            .decode_chain_event(self.network(), self.cursor_auth_key)
+            .map_err(|error| {
+                if matches!(error, StreamCursorError::StoreLineageMismatch) {
+                    CanonicalStoreError::CanonicalEventCursorStoreReplaced {
+                        reason: "cursor was issued by another store lineage",
+                    }
+                } else {
+                    CanonicalStoreError::CanonicalEventCursorMalformed {
+                        reason: "cursor token failed validation",
+                    }
+                }
+            })
+    }
+
+    /// Returns the epoch the cursor's event committed, refusing a cursor
+    /// whose tip is not the tip its family followed in that epoch.
+    ///
+    /// The store mints every cursor of its lineage at exactly that tip, and
+    /// epoch records are never pruned, so a different tip means another
+    /// history numbered the cursor, such as a restored backup that
+    /// re-ingested past it.
+    fn check_cursor_history(
+        &self,
+        payload: &ChainEventCursorPayload,
+    ) -> Result<ChainEpoch, CanonicalStoreError> {
+        let chain_epoch = self
+            .chain_epoch_at(ChainEpochId::new(payload.event_sequence))
+            .map_err(|error| {
+                if matches!(error, CanonicalStoreError::CanonicalEpochNotRetained { .. }) {
+                    CanonicalStoreError::ArtifactCorrupt {
+                        family: ArtifactFamily::BlockHeader,
+                        reason: format!(
+                            "chain event {} has no chain epoch",
+                            payload.event_sequence
+                        ),
+                    }
+                } else {
+                    error
+                }
+            })?;
+        let tip = chain_event_family_tip(chain_epoch, payload.family);
+        if payload.locator.tip()
+            != (ChainEventCursorAnchor {
+                height: tip.height,
+                hash: tip.hash,
+            })
+        {
+            return Err(CanonicalStoreError::CanonicalEventCursorStoreReplaced {
+                reason: "cursor tip does not match its historical chain epoch",
+            });
+        }
+        Ok(chain_epoch)
     }
 
     /// Resolves and authenticates one wallet subscription start position.
@@ -100,11 +215,7 @@ impl RocksDbCanonicalSecondary {
     ) -> Result<ChainEventStreamResume, CanonicalStoreError> {
         match start {
             EventStreamStartPosition::AfterCursor(cursor) => {
-                let payload = cursor
-                    .decode_chain_event(self.network(), self.cursor_auth_key)
-                    .map_err(|_| CanonicalStoreError::CanonicalEventCursorMalformed {
-                        reason: "cursor token failed validation",
-                    })?;
+                let payload = self.decode_wallet_event_cursor(cursor)?;
                 if requested_family != ChainEventStreamFamily::Visible
                     && requested_family != payload.family
                 {
@@ -129,13 +240,9 @@ impl RocksDbCanonicalSecondary {
                         family: requested_family,
                     });
                 }
-                let chain_epoch = self.chain_epoch()?;
+                let (_, cursor) = self.head_wallet_event_cursor(requested_family)?;
                 Ok(ChainEventStreamResume {
-                    cursor: Some(self.mint_wallet_event_cursor(
-                        chain_epoch,
-                        requested_family,
-                        event_sequence,
-                    )?),
+                    cursor: Some(cursor),
                     family: requested_family,
                 })
             }
@@ -154,20 +261,10 @@ impl RocksDbCanonicalSecondary {
     fn synthesize_wallet_reorg(
         &self,
         payload: &ChainEventCursorPayload,
+        reverted_epoch: ChainEpoch,
         mut fork_point: ChainEventCursorAnchor,
         oldest_retained_sequence: u64,
     ) -> Result<ChainEventEnvelope, CanonicalStoreError> {
-        let reverted_epoch = self.chain_epoch_at(ChainEpochId::new(payload.event_sequence))?;
-        if payload.locator.tip()
-            != (ChainEventCursorAnchor {
-                height: reverted_epoch.visible_tip_height,
-                hash: reverted_epoch.visible_tip_hash,
-            })
-        {
-            return Err(CanonicalStoreError::CanonicalEventCursorMalformed {
-                reason: "cursor tip does not match its historical chain epoch",
-            });
-        }
         let expired = || CanonicalStoreError::CanonicalEventCursorExpired {
             event_sequence: payload.event_sequence,
             oldest_retained_sequence,

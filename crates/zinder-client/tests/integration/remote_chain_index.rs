@@ -10,6 +10,7 @@ mod data_coverage;
 mod preflight;
 mod range_admission;
 mod range_rewind;
+mod resume_point;
 mod snapshot_settlement_ceiling;
 
 use std::{

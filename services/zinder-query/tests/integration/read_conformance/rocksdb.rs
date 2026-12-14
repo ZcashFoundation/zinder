@@ -34,7 +34,7 @@ use super::{
     },
     follow_blocks_conformance, sealed_segment_conformance, spent_output_conformance,
     spent_outputs::SpentOutputHarness,
-    stateless_serving_conformance, wallet_reader_conformance,
+    stateless_serving_conformance, store_lineage_conformance, wallet_reader_conformance,
 };
 
 /// Period of the query's ingest-control probe, which records each
@@ -303,6 +303,10 @@ mod canonical_cases {
 
 mod chain_event_cases {
     super::chain_event_conformance!(super::RocksDbReaderHarness);
+}
+
+mod store_lineage_cases {
+    super::store_lineage_conformance!(super::RocksDbReaderHarness);
 }
 
 mod spent_output_cases {

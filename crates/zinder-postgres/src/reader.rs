@@ -24,7 +24,7 @@ use zinder_segment_store::{SegmentBlobKey, SegmentBlobStore};
 use zinder_segments::ShieldedRangeByteBudget;
 use zinder_store::{
     ArtifactFamily, BlockHashLookup, CanonicalActivationSchedule, CanonicalEventFence,
-    ChainEventEnvelope, ChainEventStreamFamily, ChainEventStreamResume,
+    ChainEventEnvelope, ChainEventStreamFamily, ChainEventStreamResume, ChainEventsResumePoint,
     CompactBlockSpliceSelection, DisplacedBlockCursor, DisplacedBlockSummaryPage,
     DisplacedFinalRootPage, DisplacedRootCursor, EncodedCompactBlockRange,
     EncodedCompactBlockRangeRequest, EventStreamStartPosition, HeightOrder,
@@ -45,8 +45,8 @@ use crate::reader_archive::{
     ArchiveReadIdentity, DisplacedRootPageQuery, WalletChainEventHistoryQuery,
     read_displaced_block_archive_coverage, read_displaced_block_by_hash,
     read_displaced_block_count, read_displaced_block_summary_page,
-    read_wallet_chain_event_history_txn, resolve_wallet_chain_event_stream_start_txn,
-    search_displaced_roots_page,
+    read_wallet_chain_event_history_txn, read_wallet_chain_event_resume_point_txn,
+    resolve_wallet_chain_event_stream_start_txn, search_displaced_roots_page,
 };
 use crate::reader_segments::{
     EncodedRangeAccumulator, PlannedEncodedSection, ReplayBlockCommitments, SegmentIndexCache,
@@ -2260,6 +2260,29 @@ impl PostgresCanonicalSnapshot {
                     )
                     .await?;
                     Ok((txn, events))
+                })
+            })
+            .await
+    }
+
+    /// Reads this snapshot's epoch together with the cursor that resumes
+    /// `family`'s chain-event stream exactly after it.
+    pub async fn wallet_chain_event_resume_point(
+        &self,
+        family: ChainEventStreamFamily,
+    ) -> Result<ChainEventsResumePoint, PostgresStoreError> {
+        let schema = self.schema().to_owned();
+        let pin = self.snapshot_pin();
+        let identity = self.archive_identity();
+        self.shared
+            .pool
+            .with_read_transaction("reading a chain event resume point", move |txn| {
+                Box::pin(async move {
+                    verify_pinned_branch_in_txn(&txn, &schema, &pin).await?;
+                    let point =
+                        read_wallet_chain_event_resume_point_txn(&txn, &schema, &identity, family)
+                            .await?;
+                    Ok((txn, point))
                 })
             })
             .await
