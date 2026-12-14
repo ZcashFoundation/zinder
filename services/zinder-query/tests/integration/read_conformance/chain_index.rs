@@ -269,38 +269,15 @@ pub(crate) async fn a_pin_on_a_replaced_epoch_answers_from_its_chain_or_is_refus
 }
 
 async fn pin_on_a_replaced_epoch<H: ReaderHarness>(first_tip: TipRead) -> eyre::Result<()> {
-    let replaced_height = BlockHeight::new(SETTLED + 1);
-    // The writer archives each block a reorg displaces, which must start
-    // with a coinbase.
-    let chain = with_coinbases(chain(RawBlobRetention::None), SETTLED + 1..=TIP)?;
-    let replacement_chain = chain.fork_at(replaced_height)?.extend_blocks(TIP - SETTLED);
-    let mut harness = H::publish(
-        &CanonicalBaseline::new(&chain).with_settled_tip(BlockHeight::new(SETTLED)),
-        &sample_regtest_upgrade_activations(),
-    )?;
-    let mut endpoint = ChainIndexEndpoint::serve(&mut harness).await?;
-    let pinned = chain_epoch_of(
-        endpoint
-            .clients
-            .chain
-            .visible_tip_block(chain::VisibleTipBlockRequest::default())
-            .await?
-            .into_inner()
-            .chain_view,
-    )?;
-    let pin = pinned
-        .visible_tip
-        .clone()
-        .ok_or_else(|| eyre!("the served epoch omitted its visible tip"))?;
-
-    let displaced = block_id(&chain, replaced_height.value())?;
-    let pinned_read = PinnedRead {
-        height: replaced_height,
-        pin,
-        pinned: &pinned,
-        displaced,
-    };
-    harness.replace_live_blocks(&replacement_chain, replaced_height)?;
+    let ReplaceableChain {
+        mut harness,
+        chain,
+        replacement,
+        mut endpoint,
+        pinned,
+    } = ReplaceableChain::<H>::serve().await?;
+    let pinned_read = PinnedRead::new(&chain, &pinned)?;
+    harness.replace_live_blocks(&replacement, pinned_read.height)?;
     // The reorg is committed but its epoch is not published yet. A tip read
     // that comes first refuses the pin exactly when a block read does, as no
     // earlier read has found the reorg for it.
@@ -330,10 +307,10 @@ async fn pin_on_a_replaced_epoch<H: ReaderHarness>(first_tip: TipRead) -> eyre::
         unpinned.chain_epoch_id
     );
 
-    let replacement = block_id(&replacement_chain, replaced_height.value())?;
-    let current = compact_block_at(&mut endpoint.clients, replaced_height, None).await?;
+    let replaced = block_id(&replacement, REPLACED)?;
+    let current = compact_block_at(&mut endpoint.clients, pinned_read.height, None).await?;
     assert!(chain_epoch_of(current.chain_view)?.chain_epoch_id > pinned.chain_epoch_id);
-    assert_eq!(served_block_id(current.compact_block)?, replacement);
+    assert_eq!(served_block_id(current.compact_block)?, replaced);
 
     // Once a read has found the pinned chain replaced, no read answers the
     // pin from that epoch's cached tips.
@@ -345,6 +322,148 @@ async fn pin_on_a_replaced_epoch<H: ReaderHarness>(first_tip: TipRead) -> eyre::
     endpoint.shut_down().await
 }
 
+/// A tree-state read pinned to an epoch a reorg replaced answers as a block
+/// read at the pin does, even when an earlier read at the pin left its
+/// answer cached.
+pub(crate) async fn a_cached_tree_state_at_a_replaced_pin_answers_as_a_block_read<
+    H: ReaderHarness,
+>() -> eyre::Result<()> {
+    for read in [
+        TreeStateRead::LatestCheckpoint,
+        TreeStateRead::AtHeight(TIP),
+        TreeStateRead::AtHeight(SETTLED),
+    ] {
+        cached_tree_state_at_a_replaced_pin::<H>(read).await?;
+    }
+    Ok(())
+}
+
+async fn cached_tree_state_at_a_replaced_pin<H: ReaderHarness>(
+    read: TreeStateRead,
+) -> eyre::Result<()> {
+    let ReplaceableChain {
+        mut harness,
+        chain,
+        replacement,
+        mut endpoint,
+        pinned,
+    } = ReplaceableChain::<H>::serve().await?;
+    let pinned_read = PinnedRead::new(&chain, &pinned)?;
+    let cached = read
+        .at(&mut endpoint.clients.chain, &pinned_read.pin)
+        .await?;
+    assert_eq!(
+        chain_epoch_of(cached.chain_view.clone())?,
+        pinned,
+        "{read:?}"
+    );
+
+    harness.replace_live_blocks(&replacement, pinned_read.height)?;
+    // The reorg is committed but its epoch is not published yet, so the
+    // pair that cached the answer still serves the pin.
+    let tree_state_refused = match read.at(&mut endpoint.clients.chain, &pinned_read.pin).await {
+        Ok(kept) => {
+            assert_eq!(kept, cached, "{read:?}");
+            false
+        }
+        Err(refusal) => {
+            assert_pin_unavailable(&refusal);
+            true
+        }
+    };
+    let refused = pinned_read.keeps_or_refuses(&mut endpoint.clients).await?;
+    ensure!(
+        tree_state_refused == refused,
+        "a cached {read:?} read refused the pin: {tree_state_refused}, a block read: {refused}"
+    );
+    endpoint.shut_down().await
+}
+
+/// Height of the first block a reorg of [`ReplaceableChain`] replaces.
+const REPLACED: u32 = SETTLED + 1;
+
+/// A served chain whose blocks from [`REPLACED`] a reorg can replace, and
+/// the epoch a client pinned before the reorg.
+///
+/// The harness is kept because an engine may release the store when its
+/// harness drops.
+struct ReplaceableChain<H> {
+    harness: H,
+    chain: ChainFixture,
+    replacement: ChainFixture,
+    endpoint: ChainIndexEndpoint,
+    pinned: chain::ChainEpoch,
+}
+
+impl<H: ReaderHarness> ReplaceableChain<H> {
+    async fn serve() -> eyre::Result<Self> {
+        // The writer archives each block a reorg displaces, which must start
+        // with a coinbase.
+        let chain = with_coinbases(chain(RawBlobRetention::None), REPLACED..=TIP)?;
+        let replacement = chain
+            .fork_at(BlockHeight::new(REPLACED))?
+            .extend_blocks(TIP - SETTLED);
+        let mut harness = H::publish(
+            &CanonicalBaseline::new(&chain).with_settled_tip(BlockHeight::new(SETTLED)),
+            &sample_regtest_upgrade_activations(),
+        )?;
+        let mut endpoint = ChainIndexEndpoint::serve(&mut harness).await?;
+        let pinned = chain_epoch_of(
+            endpoint
+                .clients
+                .chain
+                .visible_tip_block(chain::VisibleTipBlockRequest::default())
+                .await?
+                .into_inner()
+                .chain_view,
+        )?;
+        Ok(Self {
+            harness,
+            chain,
+            replacement,
+            endpoint,
+            pinned,
+        })
+    }
+}
+
+/// A `ChainIndex` tree-state read.
+#[derive(Clone, Copy, Debug)]
+enum TreeStateRead {
+    LatestCheckpoint,
+    AtHeight(u32),
+}
+
+impl TreeStateRead {
+    async fn at(
+        self,
+        clients: &mut ChainIndexClient<Channel>,
+        pin: &chain::BlockTip,
+    ) -> Result<chain::TreeStateResponse, Status> {
+        let at_visible_tip = Some(pin.clone());
+        match self {
+            Self::LatestCheckpoint => {
+                clients
+                    .latest_tree_state_checkpoint(chain::LatestTreeStateCheckpointRequest {
+                        at_epoch_id: None,
+                        at_visible_tip,
+                    })
+                    .await
+            }
+            Self::AtHeight(height) => {
+                clients
+                    .tree_state_at_height(chain::TreeStateAtHeightRequest {
+                        height,
+                        at_epoch_id: None,
+                        at_visible_tip,
+                    })
+                    .await
+            }
+        }
+        .map(tonic::Response::into_inner)
+    }
+}
+
 /// A compact-block read pinned to an epoch a reorg replaced.
 struct PinnedRead<'a> {
     height: BlockHeight,
@@ -353,7 +472,20 @@ struct PinnedRead<'a> {
     displaced: BlockId,
 }
 
-impl PinnedRead<'_> {
+impl<'a> PinnedRead<'a> {
+    /// The block read at [`REPLACED`] on `chain`, pinned to its visible tip.
+    fn new(chain: &ChainFixture, pinned: &'a chain::ChainEpoch) -> eyre::Result<Self> {
+        Ok(Self {
+            height: BlockHeight::new(REPLACED),
+            pin: pinned
+                .visible_tip
+                .clone()
+                .ok_or_else(|| eyre!("the served epoch omitted its visible tip"))?,
+            pinned,
+            displaced: block_id(chain, REPLACED)?,
+        })
+    }
+
     /// Checks that the read answers from the pinned chain, or fails with
     /// `CHAIN_EPOCH_PIN_UNAVAILABLE`, at once, and returns whether it failed.
     async fn keeps_or_refuses(&self, clients: &mut NativeIndexClients) -> eyre::Result<bool> {

@@ -50,8 +50,8 @@ use crate::{
     node_broadcast::EndpointVerifications,
     serving_read,
     tree_state_replay_limit::{
-        DEFAULT_TREE_STATE_REPLAY_WAIT, ReaderGeneration, ReadyState, ReplayKey, ReplayedState,
-        Selection, TreeStateReplayLimit, read_missing_height,
+        CachedTreeState, DEFAULT_TREE_STATE_REPLAY_WAIT, ReaderGeneration, ReadyState, ReplayKey,
+        ReplayedState, Selection, TreeStateReplayLimit, read_missing_height,
     },
     validate_block_range, validate_subtree_root_range,
 };
@@ -1064,6 +1064,7 @@ impl<Broadcaster, NativeIngest> WalletServingQuery<Broadcaster, NativeIngest> {
                         &pair,
                     )
                 }) {
+                    Self::confirm_cached_epoch(&pair, at_epoch_id).await?;
                     return Ok(ControlFlow::Break((epoch, ready)));
                 }
                 let req_deadline = *deadline_ref.get_or_init(|| self.tree_state_replays.deadline());
@@ -1082,6 +1083,9 @@ impl<Broadcaster, NativeIngest> WalletServingQuery<Broadcaster, NativeIngest> {
                 )
                 .await?
                 {
+                    if matches!(ready, ReadyState::Cached(_)) {
+                        Self::confirm_cached_epoch(&pair, at_epoch_id).await?;
+                    }
                     return Ok(ControlFlow::Break((
                         epoch,
                         pair.remember_tip_ready_state(ready),
@@ -1151,6 +1155,13 @@ impl<Broadcaster, NativeIngest> WalletServingQuery<Broadcaster, NativeIngest> {
                 .select(key, cache_gen, req_deadline, carried)?
             {
                 Selection::Ready(state) => {
+                    if at_epoch_id.is_some() {
+                        serving_read::read_at(pin, move |pair| async move {
+                            Self::chain_epoch(&pair, at_epoch_id)?;
+                            Self::confirm_cached_epoch(&pair, at_epoch_id).await
+                        })
+                        .await?;
+                    }
                     return Ok(ControlFlow::Break((epoch, ServedState::Ready(state))));
                 }
                 Selection::Waiting(subscription) => subscription,
@@ -1228,13 +1239,44 @@ impl<Broadcaster, NativeIngest> WalletServingQuery<Broadcaster, NativeIngest> {
             return Ok(chain_epoch);
         }
         serving_read::read_pair(slot, pair, at_epoch_id, move |pair| async move {
+            Self::confirm_cached_epoch(&pair, at_epoch_id).await?;
+            Self::pinned(pair.chain_epoch(), at_epoch_id)
+        })
+        .await
+    }
+
+    /// Confirms that `pair` still serves its epoch before a read answers
+    /// from what the pair cached rather than from storage.
+    ///
+    /// A `PostgreSQL` reorg can replace the tip of a pair's snapshot before
+    /// the next refresh retires the pair, and an answer cached earlier still
+    /// names the replaced epoch. A pinned read, and any read of a pair that
+    /// another read already reported, confirms the snapshot first. Run inside
+    /// [`serving_read`], a pinned read is then refused, and an unpinned one
+    /// answers from the replacement.
+    async fn confirm_cached_epoch(
+        pair: &WalletServingReadPair,
+        at_epoch_id: Option<ChainEpochId>,
+    ) -> Result<(), QueryError> {
+        if at_epoch_id.is_some() || pair.has_missing_table_file() {
             pair.canonical()
                 .validate_snapshot()
                 .await
                 .map_err(QueryError::canonical_read)?;
-            Self::pinned(pair.chain_epoch(), at_epoch_id)
-        })
-        .await
+        }
+        Ok(())
+    }
+
+    /// Returns the latest tree-state checkpoint of `pair`, confirming its
+    /// epoch as [`Self::confirm_cached_epoch`] does when the pair cached it.
+    async fn latest_checkpoint(
+        pair: &WalletServingReadPair,
+        at_epoch_id: Option<ChainEpochId>,
+    ) -> Result<&Arc<CachedTreeState>, QueryError> {
+        if pair.cached_latest_tree_state_checkpoint().is_some() {
+            Self::confirm_cached_epoch(pair, at_epoch_id).await?;
+        }
+        pair.latest_tree_state_checkpoint().await
     }
 
     async fn block_id_at(
@@ -2072,7 +2114,7 @@ where
             self.pin(at_epoch_id),
             move |pair| async move {
                 let chain_epoch = Self::chain_epoch(&pair, at_epoch_id)?;
-                let cached = pair.latest_tree_state_checkpoint().await?;
+                let cached = Self::latest_checkpoint(&pair, at_epoch_id).await?;
                 Ok(tree_state_response(chain_epoch, cached.state().clone()))
             },
         )
@@ -2096,7 +2138,7 @@ where
             }
             serving_read::read_at(self.ephemeral_pin(at_epoch_id), move |pair| async move {
                 let chain_epoch = Self::chain_epoch(&pair, at_epoch_id)?;
-                let cached = pair.latest_tree_state_checkpoint().await?;
+                let cached = Self::latest_checkpoint(&pair, at_epoch_id).await?;
                 Ok(cached.to_hex(chain_epoch.network))
             })
             .await

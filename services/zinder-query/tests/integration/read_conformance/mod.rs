@@ -192,6 +192,7 @@ macro_rules! chain_index_conformance {
             chain_index_reads_answer_from_the_served_fence,
             chain_events_stream_the_reader_history,
             a_pin_on_a_replaced_epoch_answers_from_its_chain_or_is_refused,
+            a_cached_tree_state_at_a_replaced_pin_answers_as_a_block_read,
             every_stored_chain_read_answers_from_the_served_chain,
             every_chain_index_answer_states_its_coverage,
             subtree_roots_answer_the_completed_range_over_grpc,
