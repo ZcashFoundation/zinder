@@ -1210,6 +1210,31 @@ impl<Broadcaster, NativeIngest> WalletServingQuery<Broadcaster, NativeIngest> {
         Ok(chain_epoch)
     }
 
+    /// Returns the epoch a tip read answers from.
+    ///
+    /// The pair read and validated its epoch when it was admitted, so an
+    /// unpinned tip needs no storage read. An explicit pin is confirmed
+    /// against the pair's snapshot, because a `PostgreSQL` reorg can replace
+    /// the pinned tip before the next refresh retires the pair.
+    async fn tip_epoch(
+        slot: &WalletServingPairSlot,
+        at_epoch_id: Option<ChainEpochId>,
+    ) -> Result<ChainEpoch, QueryError> {
+        let pair = slot.capture_at(at_epoch_id);
+        let chain_epoch = Self::pinned(pair.chain_epoch(), at_epoch_id)?;
+        if at_epoch_id.is_none() {
+            return Ok(chain_epoch);
+        }
+        serving_read::read_pair(slot, pair, at_epoch_id, move |pair| async move {
+            pair.canonical()
+                .validate_snapshot()
+                .await
+                .map_err(QueryError::canonical_read)?;
+            Self::pinned(pair.chain_epoch(), at_epoch_id)
+        })
+        .await
+    }
+
     async fn block_id_at(
         pair: &WalletServingReadPair,
         height: BlockHeight,
@@ -1348,11 +1373,8 @@ where
         &self,
         at_epoch_id: Option<ChainEpochId>,
     ) -> Result<VisibleTipBlock, QueryError> {
-        // The pair read and validated its epoch when it was admitted, so the
-        // tip needs no storage read and no blocking hop.
         serving_read::record("visible_tip_block", None, async {
-            let pair = self.serving_pair_slot.capture_at(at_epoch_id);
-            let chain_epoch = Self::pinned(pair.chain_epoch(), at_epoch_id)?;
+            let chain_epoch = Self::tip_epoch(&self.serving_pair_slot, at_epoch_id).await?;
             Ok(VisibleTipBlock {
                 height: chain_epoch.visible_tip_height,
                 block_hash: chain_epoch.visible_tip_hash,
@@ -1409,11 +1431,8 @@ where
         &self,
         at_epoch_id: Option<ChainEpochId>,
     ) -> Result<SettledTipBlock, QueryError> {
-        // The pair read and validated its epoch when it was admitted, so the
-        // settled tip needs no storage read.
         serving_read::record("settled_tip_block", None, async {
-            let pair = self.serving_pair_slot.capture_at(at_epoch_id);
-            let chain_epoch = Self::pinned(pair.chain_epoch(), at_epoch_id)?;
+            let chain_epoch = Self::tip_epoch(&self.serving_pair_slot, at_epoch_id).await?;
             Ok(SettledTipBlock {
                 height: chain_epoch.settled_tip_height,
                 block_hash: chain_epoch.settled_tip_hash,

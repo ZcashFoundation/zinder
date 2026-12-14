@@ -261,6 +261,14 @@ pub(crate) async fn chain_events_stream_the_reader_history<H: ReaderHarness>() -
 pub(crate) async fn a_pin_on_a_replaced_epoch_answers_from_its_chain_or_is_refused<
     H: ReaderHarness,
 >() -> eyre::Result<()> {
+    // Each tip read is once the first read at the pin after the reorg.
+    for first_tip in [TipRead::Visible, TipRead::Settled] {
+        pin_on_a_replaced_epoch::<H>(first_tip).await?;
+    }
+    Ok(())
+}
+
+async fn pin_on_a_replaced_epoch<H: ReaderHarness>(first_tip: TipRead) -> eyre::Result<()> {
     let replaced_height = BlockHeight::new(SETTLED + 1);
     // The writer archives each block a reorg displaces, which must start
     // with a coinbase.
@@ -293,8 +301,17 @@ pub(crate) async fn a_pin_on_a_replaced_epoch_answers_from_its_chain_or_is_refus
         displaced,
     };
     harness.replace_live_blocks(&replacement_chain, replaced_height)?;
-    // The reorg is committed but its epoch is not published yet.
+    // The reorg is committed but its epoch is not published yet. A tip read
+    // that comes first refuses the pin exactly when a block read does, as no
+    // earlier read has found the reorg for it.
+    let tip_refused = pinned_read
+        .tip_keeps_or_refuses(&mut endpoint.clients, first_tip)
+        .await?;
     let refused = pinned_read.keeps_or_refuses(&mut endpoint.clients).await?;
+    ensure!(
+        tip_refused == refused,
+        "a first {first_tip:?} read refused the pin: {tip_refused}, a block read: {refused}"
+    );
     endpoint.publish(&mut harness)?;
 
     let replacement = block_id(&replacement_chain, replaced_height.value())?;
@@ -345,37 +362,59 @@ impl PinnedRead<'_> {
         clients: &mut NativeIndexClients,
         refused: bool,
     ) -> eyre::Result<()> {
-        let visible = clients
-            .chain
-            .visible_tip_block(chain::VisibleTipBlockRequest {
-                at_epoch_id: None,
-                at_visible_tip: Some(self.pin.clone()),
-            })
-            .await
-            .map(|response| response.into_inner().chain_view);
-        let settled = clients
-            .chain
-            .settled_tip_block(chain::SettledTipBlockRequest {
-                at_epoch_id: None,
-                at_visible_tip: Some(self.pin.clone()),
-            })
-            .await
-            .map(|response| response.into_inner().chain_view);
-        for tip in [visible, settled] {
-            match tip {
-                Ok(chain_view) if !refused => {
-                    assert_eq!(&chain_epoch_of(chain_view)?, self.pinned);
-                }
-                Ok(chain_view) => {
-                    return Err(eyre!(
-                        "a pin a block read refused answered from {chain_view:?}"
-                    ));
-                }
-                Err(refusal) => assert_pin_unavailable(&refusal),
-            }
+        for tip in [TipRead::Visible, TipRead::Settled] {
+            ensure!(
+                self.tip_keeps_or_refuses(clients, tip).await? == refused,
+                "a {tip:?} read at a pin a block read refused: {refused} disagreed"
+            );
         }
         Ok(())
     }
+
+    /// Checks that the `tip` read answers from the pinned epoch, or fails
+    /// with `CHAIN_EPOCH_PIN_UNAVAILABLE`, and returns whether it failed.
+    async fn tip_keeps_or_refuses(
+        &self,
+        clients: &mut NativeIndexClients,
+        tip: TipRead,
+    ) -> eyre::Result<bool> {
+        let at_visible_tip = Some(self.pin.clone());
+        let answer = match tip {
+            TipRead::Visible => clients
+                .chain
+                .visible_tip_block(chain::VisibleTipBlockRequest {
+                    at_epoch_id: None,
+                    at_visible_tip,
+                })
+                .await
+                .map(|response| response.into_inner().chain_view),
+            TipRead::Settled => clients
+                .chain
+                .settled_tip_block(chain::SettledTipBlockRequest {
+                    at_epoch_id: None,
+                    at_visible_tip,
+                })
+                .await
+                .map(|response| response.into_inner().chain_view),
+        };
+        match answer {
+            Ok(chain_view) => {
+                assert_eq!(&chain_epoch_of(chain_view)?, self.pinned, "{tip:?}");
+                Ok(false)
+            }
+            Err(refusal) => {
+                assert_pin_unavailable(&refusal);
+                Ok(true)
+            }
+        }
+    }
+}
+
+/// A `ChainIndex` tip read.
+#[derive(Clone, Copy, Debug)]
+enum TipRead {
+    Visible,
+    Settled,
 }
 
 fn assert_pin_unavailable(refusal: &Status) {

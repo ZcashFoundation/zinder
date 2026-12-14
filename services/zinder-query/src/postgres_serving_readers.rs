@@ -152,6 +152,13 @@ impl CanonicalReader for PostgresCanonicalReader {
         Some(self.snapshot.reorg_window_blocks())
     }
 
+    async fn validate_snapshot(&self) -> Result<(), StorageReadError> {
+        self.snapshot
+            .validate_pin()
+            .await
+            .map_err(map_postgres_store_error)
+    }
+
     async fn chain_epoch_at(
         &self,
         epoch_id: ChainEpochId,

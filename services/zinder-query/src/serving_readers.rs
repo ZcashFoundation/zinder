@@ -105,6 +105,16 @@ pub trait CanonicalReader: Send + Sync + 'static {
         Ok(None)
     }
 
+    /// Confirms that the snapshot this reader pins still serves its chain
+    /// epoch.
+    ///
+    /// A `PostgreSQL` snapshot pins a tip that a reorg can replace, after
+    /// which this fails with [`StorageReadError::ReaderInvalidated`]. A reader
+    /// whose snapshot cannot be displaced confirms it without a read.
+    async fn validate_snapshot(&self) -> Result<(), StorageReadError> {
+        Ok(())
+    }
+
     /// Returns a fresh writer-published fee for the pinned tip, if available.
     async fn published_standard_fee(&self) -> Option<StandardFee> {
         None
