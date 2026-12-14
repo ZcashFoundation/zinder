@@ -160,6 +160,10 @@ impl PostgresWriterUpgradePark {
 }
 
 /// Probes whether `pool_config`'s schema exists and holds a READY baseline for `expected_network`.
+///
+/// Each query runs under the pool's read deadline. A schema or metadata row
+/// the writer has not created yet reads as not ready, and a store built for
+/// another network or schema version is refused.
 pub async fn probe_ready_store(
     pool_config: &PostgresPoolConfig,
     expected_network: Network,
@@ -168,38 +172,44 @@ pub async fn probe_ready_store(
     let schema = validate_schema_name(pool.schema_name())?.to_owned();
     let expected_net = zinder_core::wire::encode_zinder_native_chain_name(expected_network);
     let table_name = format!("{schema}.store_metadata");
-    let exists: Option<String> = pool
-        .query_typed_opt(
+    let exists = pool
+        .read_typed(
             "probing store_metadata existence",
             "SELECT to_regclass($1)::text",
             &[(&table_name, Type::TEXT)],
         )
         .await?
-        .and_then(|row| row.get(0));
-    if exists.is_none() {
+        .first()
+        .and_then(|row| row.get::<_, Option<String>>(0))
+        .is_some();
+    if !exists {
         return Ok(false);
     }
     let sql =
         format!("SELECT schema_version, network, ready FROM {schema}.store_metadata WHERE id = 1");
-    let Some(row) = pool
-        .query_typed_opt("probing store_metadata ready flag", &sql, &[])
-        .await?
-    else {
+    let rows = pool
+        .read_typed("probing store_metadata ready flag", &sql, &[])
+        .await?;
+    // An absent row reads as no row, or as one row of NULL columns.
+    let Some((schema_ver, stored_net, ready)) = rows.first().and_then(|row| {
+        Some((
+            row.get::<_, Option<i32>>(0)?,
+            row.get::<_, Option<String>>(1)?,
+            row.get::<_, Option<bool>>(2)?,
+        ))
+    }) else {
         return Ok(false);
     };
-    let schema_ver: i32 = row.get(0);
     if schema_ver != CANONICAL_SCHEMA_FORMAT_VERSION {
         return Err(PostgresStoreError::admission(format!(
             "unsupported postgres canonical schema_version {schema_ver} != {CANONICAL_SCHEMA_FORMAT_VERSION}"
         )));
     }
-    let stored_net: String = row.get(1);
     if stored_net != expected_net {
         return Err(PostgresStoreError::admission(format!(
             "postgres store network '{stored_net}' != expected '{expected_net}'"
         )));
     }
-    let ready: bool = row.get(2);
     Ok(ready)
 }
 

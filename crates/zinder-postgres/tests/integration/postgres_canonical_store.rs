@@ -542,6 +542,30 @@ fn make_mempool_entry(
     )?)
 }
 
+/// A store probe whose connection opens and then gets no answer fails at
+/// the read deadline instead of holding startup.
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn a_store_probe_that_gets_no_answer_fails_at_its_deadline() -> Result<()> {
+    const STATEMENT_TIMEOUT: Duration = Duration::from_secs(1);
+    let env = PostgresTestEnv::setup("probe_no_answer").await?;
+    let upstream = url::Url::parse(env.read_url.expose_secret())?;
+    let proxy = fee_commit_proxy::CommitProxy::start(&upstream).await?;
+    proxy.stop_answering_after_startup();
+    let mut pool = env.read_pool_config();
+    pool.database_url = proxy.proxied_url(upstream)?;
+    pool.ssl_mode = PostgresSslMode::Disable;
+    pool.statement_timeout = STATEMENT_TIMEOUT;
+
+    let probe = probe_ready_store(&pool, Network::ZcashRegtest);
+    let outcome = tokio::time::timeout(STATEMENT_TIMEOUT * 3, probe).await?;
+    assert!(
+        matches!(outcome, Err(PostgresStoreError::ReadDeadlineElapsed { .. })),
+        "{outcome:?}"
+    );
+    env.cleanup().await
+}
+
 #[tokio::test]
 #[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
 async fn cold_baseline_seals_external_segments_and_serves_settled_and_live_reads() -> Result<()> {
