@@ -1049,6 +1049,7 @@ mod tests {
                     (1_000, &[1, 2, 3]),
                     (2_000, &[4, 5, 6]),
                     (3_000, &[7, 8, 9]),
+                    (5_000, &[10]),
                 ],
             ),
             transaction(
@@ -1057,6 +1058,7 @@ mod tests {
                     outpoint(0x71, 0),
                     outpoint(0x71, 1),
                     outpoint(0x71, 2),
+                    outpoint(0x71, 3),
                     outpoint(0x73, 0),
                     outpoint(0x71, 9),
                 ],
@@ -1067,17 +1069,18 @@ mod tests {
         let outputs = BlockOutputs::index(&transactions);
         let prevouts = same_block_prevouts(&transactions, &outputs, 7);
         assert_eq!(
-            [0, 1, 2].map(|index| prevouts.get(&outpoint(0x71, index)).cloned()),
+            [0, 1, 2, 3].map(|index| prevouts.get(&outpoint(0x71, index)).cloned()),
             [
                 Some((1_000, Some(vec![1, 2, 3]))),
                 Some((2_000, Some(vec![4, 5, 6]))),
                 Some((3_000, None)),
+                Some((5_000, None)),
             ],
-            "scripts stop at the first that does not fit, and values continue"
+            "scripts stop at the first that does not fit, even where a later one would, and values continue"
         );
         assert_eq!(
             prevouts.len(),
-            3,
+            4,
             "an output created later in the block, or never, resolves nothing"
         );
     }
