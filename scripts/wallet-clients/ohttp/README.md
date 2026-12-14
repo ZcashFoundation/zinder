@@ -125,7 +125,18 @@ include the relay. The gateway applies its own deadlines on the reader hop.
 
 ## Check hedging, deadlines, and reader privacy
 
-The same command pauses both disposable readers for one uncached
+With `RUST_LOG` unset, both readers must record fresh calls for five
+outcomes. These cover successful block, tree state, and address balance
+reads, an out-of-range block, and a missing transaction. The gateway
+chooses a reader for each call. The check repeats only missing outcomes
+with new parameters for up to 24 rounds.
+
+The check scans both readers' logs and metric labels for every parameter
+used, the gateway and synthetic client addresses, and per-call identifiers.
+It covers default listener output. A deployed ingress, sampled events, and
+exported spans need separate checks.
+
+The fixture then pauses both disposable readers for one uncached
 `GetTreeState` request. It releases them after the gateway starts a second
 attempt. Each reader must count exactly one call. The reply must match
 both direct answers before and after the hedge at the same chain tip.
@@ -136,10 +147,3 @@ seconds. With a two-second client timeout, the refusal must arrive at
 least 1.75 seconds after dispatch and before two seconds elapse. Both
 refusals must return `UNAVAILABLE` and retry pushback. These delayed calls
 require the isolated fixture's `Ping` override.
-
-With `RUST_LOG` unset, the check reads both readers' logs and metric
-labels after successful and refused calls. It checks for the gateway and
-synthetic client addresses, per-call identifiers, and fresh request
-parameters. Method and status counters must confirm each call reached a
-reader. The check covers the default listener output. It does not inspect
-a deployed ingress, sampled events, or exported spans.

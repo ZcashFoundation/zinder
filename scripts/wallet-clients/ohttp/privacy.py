@@ -1,8 +1,10 @@
-"""Check default reader logs and metric labels after both readers serve the hedged call.
+"""Check default reader logs and metric labels after each reader serves every probe outcome.
 
-Choose parameters absent from the baseline so unrelated heights in startup
-events and histogram bounds cannot be mistaken for requests. Require every
-outcome at a reader, since a gateway cache hit would skip the listener.
+Choose parameters absent from the records and from earlier rounds so unrelated
+heights in startup events and histogram bounds cannot be mistaken for requests.
+Each round must raise reader counters by at least the calls it sent, since a
+gateway cache hit would skip the listener. The gateway picks a reader at random,
+so later rounds repeat only the outcomes some reader has not yet served.
 """
 
 from collections import Counter
@@ -21,6 +23,9 @@ CODE_LABELS = {OK: 'ok', NOT_FOUND: 'not_found', OUT_OF_RANGE: 'out_of_range'}
 REQUESTS = 'zinder_wallet_rpc_requests_total'
 SURFACE = 'lightwalletd'
 LEVELS = ('TRACE', 'DEBUG', 'INFO', 'WARN', 'ERROR')
+PAIRS = (('GetBlock', OK), ('GetTreeState', OK), ('GetTaddressBalance', OK),
+         ('GetBlock', OUT_OF_RANGE), ('GetTransaction', NOT_FOUND))
+MAX_ROUNDS = 24
 SETTLE_SECONDS = 5.0
 POLL_SECONDS = 0.05
 
@@ -61,29 +66,35 @@ def taddress(payload):
 def _fresh(baseline, draw, spell=lambda v: (str(v),), avoid=()):
     for _ in range(64):
         candidate = draw()
-        if candidate not in avoid and not any(mention(t).search(baseline) for t in spell(candidate)):
+        spellings = spell(candidate)
+        if not any(t in avoid or mention(t).search(baseline) for t in spellings):
             return candidate
     raise CheckFailed('no request parameter absent from the listener records')
 
 
-def _requests(tip, baseline):
-    """Returns (method, body, status, kind, spellings) for each triggered call."""
+def _label(pair):
+    return f'{pair[0]} {CODE_LABELS[pair[1]]}'
+
+
+def _requests(tip, records, pairs, used):
+    """Returns (method, body, status, kind, spellings) per pair, adding each spelling to `used`."""
     require(tip >= 300, 'the fixture tip is too low for distinct request heights')
     historical = lambda: 100 + secrets.randbelow(tip - 200)
-    block = _fresh(baseline, historical, avoid={tip // 2})
-    tree = _fresh(baseline, historical, avoid={tip // 2, block})
-    above = _fresh(baseline, lambda: tip + 1_000 + secrets.randbelow(8_000))
-    address = _fresh(baseline, lambda: taddress(secrets.token_bytes(20)))
-    txid = _fresh(baseline, lambda: secrets.token_bytes(32), lambda t: (t.hex(), t[::-1].hex()))
-    return [
-        ('GetBlock', encode('BlockID', height=block), OK, 'a requested height', (str(block),)),
-        ('GetTreeState', encode('BlockID', height=tree), OK, 'a requested height', (str(tree),)),
-        ('GetTaddressBalance', encode('AddressList', addresses=[address]), OK,
-         'a requested transparent address', (address,)),
-        ('GetBlock', encode('BlockID', height=above), OUT_OF_RANGE, 'a requested height', (str(above),)),
-        ('GetTransaction', encode('TxFilter', hash=txid), NOT_FOUND, 'a requested transaction ID',
-         (txid.hex(), txid[::-1].hex())),
-    ]
+    above = lambda: tip + 1_000 + secrets.randbelow(8_000)
+    calls = []
+    for method, status in pairs:
+        if method == 'GetTaddressBalance':
+            address = _fresh(records, lambda: taddress(secrets.token_bytes(20)), avoid=used)
+            call = (encode('AddressList', addresses=[address]), 'a requested transparent address', (address,))
+        elif method == 'GetTransaction':
+            txid = _fresh(records, lambda: secrets.token_bytes(32), lambda t: (t.hex(), t[::-1].hex()), used)
+            call = (encode('TxFilter', hash=txid), 'a requested transaction ID', (txid.hex(), txid[::-1].hex()))
+        else:
+            height = _fresh(records, historical if status == OK else above, avoid=used | {str(tip // 2)})
+            call = (encode('BlockID', height=height), 'a requested height', (str(height),))
+        used.update(call[2])
+        calls.append((method, call[0], status, *call[1:]))
+    return calls
 
 
 def _verify_reply(method, body, status, replies):
@@ -107,6 +118,11 @@ def _log_filter(fleet):
         require(not any(k.startswith('ZINDER_OBSERVABILITY__') for k in environment),
                 f'{name} overrides the default observability settings')
     return dict(rust_log='unset', default='info', observability_overrides=[])
+
+
+def _text(logs, metrics):
+    return '\n'.join(['\n'.join(lines) for lines in logs] +
+                     [v for values in metrics for s in values for v in s.labels.values()])
 
 
 def _records(fleet):
@@ -155,53 +171,79 @@ def _scan_labels(values, mentions, known):
 
 
 def _settle(fleet, before, expected):
+    """Require a reader to record each outcome requested in this round."""
     deadline = time.monotonic() + SETTLE_SECONDS
     while True:
-        metrics = [samples(url) for url in fleet.ops]
-        after = _calls(metrics)
-        change = Counter()
-        for old, new in zip(before, after):
-            change.update({key: new[key] - old[key] for key in expected})
+        after = _calls([samples(url) for url in fleet.ops])
+        deltas = [Counter({key: new[key] - old[key] for key in expected}) for old, new in zip(before, after)]
+        require(all(n >= 0 for delta in deltas for n in delta.values()), 'reader counter reset')
+        change = sum(deltas, Counter())
         missing = sorted(f'{m} {c}' for (m, c), n in expected.items() if change[m, c] < n)
         if not missing or time.monotonic() >= deadline:
             require(not missing, f'readers did not record {missing}')
-            return after, change
+            return deltas
         time.sleep(POLL_SECONDS)
+
+
+def _uncovered(fresh):
+    return [(name, pair) for name, served in zip(READERS, fresh) for pair in PAIRS
+            if served[pair[0], CODE_LABELS[pair[1]]] <= 0]
+
+
+def _probe(fleet, route, metrics, baseline):
+    """Repeat missing outcomes with fresh parameters until both readers have served them."""
+    tip, used, requests = int(fleet.tip), set(), []
+    fresh, sent = [Counter() for _ in READERS], Counter()
+    pending, rounds, records = PAIRS, 0, baseline
+    while pending and rounds < MAX_ROUNDS:
+        rounds += 1
+        if rounds > 1:
+            logs, metrics = _records(fleet)
+            records = baseline + '\n' + _text(logs, metrics)
+        batch = _requests(tip, records, pending, used)
+        before = _calls(metrics)
+        for method, body, status, _, _ in batch:
+            _verify_reply(method, body, status, route.call(method, body, expected=status))
+        expected = Counter((method, CODE_LABELS[status]) for method, _, status, _, _ in batch)
+        for served, delta in zip(fresh, _settle(fleet, before, expected)):
+            served.update(delta)
+        sent.update(expected)
+        requests += batch
+        needed = {pair for _, pair in _uncovered(fresh)}
+        pending = [pair for pair in PAIRS if pair in needed]
+    missing = [f'{name} {_label(pair)}' for name, pair in _uncovered(fresh)]
+    require(not missing, f'readers recorded no fresh calls for {missing} after {rounds} rounds')
+    return requests, fresh, sent, rounds
 
 
 def check_listener_privacy(fleet, route):
     """Checks reader logs and metric labels against ADR-0025 decision 7 after routed calls."""
     log_filter = _log_filter(fleet)
     logs, metrics = _records(fleet)
-    baseline = '\n'.join(['\n'.join(lines) for lines in logs] +
-                         [v for values in metrics for s in values for v in s.labels.values()])
+    baseline = _text(logs, metrics)
     known = {v for values in metrics for s in values for v in s.labels.values()}
-    before = _calls(metrics)
-    requests = _requests(int(fleet.tip), baseline)
-    for method, body, status, _, _ in requests:
-        _verify_reply(method, body, status, route.call(method, body, expected=status))
-    expected = Counter((method, CODE_LABELS[status]) for method, _, status, _, _ in requests)
-    after, change = _settle(fleet, before, expected)
+    requests, fresh, sent, rounds = _probe(fleet, route, metrics, baseline)
     logs, metrics = _records(fleet)
 
     mentions = [('the gateway address', mention(fleet.gateway_ip)),
                 ('the synthetic client address', mention('192.0.2.77'))]
     mentions += [(kind, mention(t)) for _, _, _, kind, spellings in requests for t in spellings]
     findings, readers = Counter(), {}
-    for name, lines, values, total in zip(READERS, logs, metrics, after):
+    for name, lines, values, total, served in zip(READERS, logs, metrics, _calls(metrics), fresh):
         levels, events, found = _scan_logs(lines, mentions, baseline)
         findings.update({f'{name}: {k}': n for k, n in found.items()})
         findings.update({f'{name}: {k}': n for k, n in _scan_labels(values, mentions, known).items()})
         require(levels['INFO'] > 0, f'{name} logged nothing at info')
         require(levels['DEBUG'] == levels['TRACE'] == 0, f'{name} logged below info')
-        served = sum(total.values())
-        require(served > 0, f'{name} recorded no compatibility calls')
         readers[name] = dict(log_lines=len(lines), levels={k: levels[k] for k in (*LEVELS, 'other')},
                              info_events=sorted(events), label_values=sum(len(s.labels) for s in values),
-                             completed_calls=int(served))
+                             completed_calls=int(sum(total.values())),
+                             fresh_calls={_label(p): int(served[p[0], CODE_LABELS[p[1]]]) for p in PAIRS})
     require(not findings, f'listener records break ADR-0025 decision 7: {sorted(findings)}')
     return dict(
         log_filter=log_filter, readers=readers,
-        calls=[dict(method=method, status=status) for method, _, status, _, _ in requests],
-        recorded={f'{m} {c}': int(change[m, c]) for m, c in sorted(expected)},
-        parameters_checked=sorted({kind for kind, _ in mentions}), findings=0)
+        calls=[dict(method=method, status=status) for method, status in PAIRS], rounds=rounds,
+        sent={_label(p): int(sent[p[0], CODE_LABELS[p[1]]]) for p in PAIRS},
+        recorded={_label(p): int(sum(f[p[0], CODE_LABELS[p[1]]] for f in fresh)) for p in PAIRS},
+        parameters_checked=sorted({kind for kind, _ in mentions}),
+        parameter_spellings_checked=sum(len(r[4]) for r in requests), findings=0)

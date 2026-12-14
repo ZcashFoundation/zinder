@@ -2,8 +2,10 @@
 """Synthetic checks for privacy.py: no Docker, gateway, relay, node, or Zinder runs.
 
 `Sim` is one fake fleet and route whose readers log in the release's ANSI text
-format, including the readiness tip and hash at `info`. It behaves as a
-compliant listener unless a test turns on one fault, which must fail the check.
+format, including the readiness tip and hash at `info`. Earlier phases left every
+probe outcome in both readers' lifetime counters. The gateway alternates readers
+unless `picks` routes each call. It behaves as a compliant listener unless a test
+turns on one fault, which must fail the check.
 """
 from collections import Counter
 import hashlib
@@ -58,13 +60,12 @@ class Sim:
 
     readers, ops, tip, gateway_ip = ('10.0.0.1:9067', '10.0.0.2:9067'), OPS, TIP, GATEWAY
 
-    def __init__(self, *faults):
+    def __init__(self, *faults, picks=None):
         self.faults = set(faults)
+        self.picks = picks or (lambda turn, method: turn % 2)
         self.logs = {name: startup(f'10.0.0.{n}') for n, name in enumerate(READERS, 1)}
-        # The hedge check left one GetTreeState at each reader.
-        self.counts = [Counter({('GetTreeState', 'ok'): 1}), Counter()]
-        if 'one reader' not in self.faults:
-            self.counts[1]['GetTreeState', 'ok'] = 1
+        prior = Counter({privacy._label(pair): 1 for pair in privacy.PAIRS})
+        self.counts = [Counter({tuple(k.split()): n for k, n in prior.items()}) for _ in READERS]
         self.labels = [[], []]
         self.env = ['PATH=/usr/bin', 'ZINDER_COMPAT__LISTEN_ADDR=10.0.0.1:9067']
         if 'debug filter' in self.faults:
@@ -75,6 +76,7 @@ class Sim:
             self.env.append('ZINDER_OBSERVABILITY__WALLET_RPC_LOG_SAMPLING_RATE=1')
         self.turn = 0
         self.spellings = [GATEWAY]
+        self.sent = []
 
     def compose(self, *args):
         require(args[:3] == ('logs', '--no-log-prefix', '--no-color') and len(args) == 4, 'unexpected compose')
@@ -104,16 +106,34 @@ class Sim:
             self.spellings += [txid.hex(), txid[::-1].hex()]
             status, reply, leaked = privacy.NOT_FOUND, b'', txid[::-1].hex()
         require(status == expected, f'{method} ended with {status}, expected {expected}')
-        reader = 0 if 'one reader' in self.faults else self.turn % 2
-        self.turn += 1
-        if 'cache hit' not in self.faults and not ('no refusal' in self.faults and status != OK):
-            self.counts[reader][method, privacy.CODE_LABELS[status]] += 1
+        reader = self._pick(method)
+        self.sent.append((method, privacy.CODE_LABELS[status]))
+        if not self._cached(status):
+            self.counts[reader][method, privacy.CODE_LABELS[status]] += 2 if self._surplus() else 1
         self._leak(READERS[reader], method, status, body)
+        self.turn += 1
         return [reply] if status == OK else []
+
+    def _pick(self, method):
+        if 'one reader' in self.faults or ('pinned' in self.faults and method == 'GetTransaction'):
+            return 0
+        return self.picks(self.turn, method)
+
+    def _cached(self, status):
+        """A first round of five calls precedes any later round."""
+        return ('cache hit' in self.faults or ('no refusal' in self.faults and status != OK) or
+                ('surplus' in self.faults and self.turn >= 5))
+
+    def _surplus(self):
+        return 'surplus' in self.faults and self.turn < 5
 
     def _leak(self, name, method, status, body):
         logs, faults = self.logs[name], self.faults
         logs.append(line('INFO', 'light-wallet generation unchanged', height=TIP))
+        if self.turn >= 5 and 'earlier leak' in faults:
+            logs.append(line('WARN', 'slow read', height=self.spellings[1]))
+        if self.turn >= 5 and 'later leak' in faults and method == 'GetTaddressBalance':
+            logs.append(line('INFO', 'balance read', address=decode('AddressList', body).addresses[0]))
         if method == 'GetBlock' and status == OK:
             height = decode('BlockID', body).height
             if 'height log' in faults:
@@ -165,31 +185,48 @@ class CompliantTests(unittest.TestCase):
         receipt = run(sim)
         self.assertEqual(receipt['findings'], 0)
         self.assertEqual(receipt['log_filter']['default'], 'info')
-        self.assertEqual(receipt['recorded'], {'GetBlock ok': 1, 'GetBlock out_of_range': 1,
-                                               'GetTaddressBalance ok': 1, 'GetTransaction not_found': 1,
-                                               'GetTreeState ok': 1})
+        pairs = [privacy._label(p) for p in privacy.PAIRS]
+        self.assertEqual(receipt['rounds'], 2)
+        self.assertEqual(receipt['sent'], dict.fromkeys(pairs, 2))
+        self.assertEqual(receipt['recorded'], dict.fromkeys(pairs, 2))
+        self.assertEqual(receipt['parameter_spellings_checked'], 12)
         for name in READERS:
             reader = receipt['readers'][name]
             self.assertGreater(reader['levels']['INFO'], 0)
             self.assertEqual(reader['levels']['DEBUG'], 0)
             self.assertIn('compat_started', reader['info_events'])
-            self.assertGreater(reader['completed_calls'], 0)
+            self.assertEqual(reader['fresh_calls'], dict.fromkeys(pairs, 1))
+            self.assertEqual(reader['completed_calls'], 10)
         text = json.dumps(receipt)
         for spelling in sim.spellings:
             self.assertIsNone(privacy.mention(spelling).search(text), 'the receipt names a parameter')
+
+    def test_rounds_repeat_only_missing_pairs_with_fresh_parameters(self):
+        route = [0] * 5 + [1, 1, 1, 0, 0] + [1, 1]
+        sim = Sim(picks=lambda turn, method: route[turn])
+        receipt = run(sim)
+        self.assertEqual(receipt['rounds'], 3)
+        self.assertEqual(sim.sent[10:], [('GetBlock', 'out_of_range'), ('GetTransaction', 'not_found')])
+        self.assertEqual(receipt['sent'], {'GetBlock ok': 2, 'GetTreeState ok': 2, 'GetTaddressBalance ok': 2,
+                                           'GetBlock out_of_range': 3, 'GetTransaction not_found': 3})
+        self.assertEqual(receipt['readers'][READERS[0]]['fresh_calls']['GetBlock out_of_range'], 2)
+        self.assertEqual(receipt['readers'][READERS[1]]['fresh_calls']['GetBlock out_of_range'], 1)
+        parameters = sim.spellings[1:]
+        self.assertEqual(len(parameters), len(set(parameters)))
 
     def test_parameters_avoid_the_tip_and_existing_records(self):
         sim = Sim()
         run(sim)
         heights = [int(s) for s in sim.spellings[1:] if s.isdigit()]
-        self.assertEqual(len(heights), 3)
+        self.assertEqual(len(heights), 6)
+        self.assertEqual(len(set(heights)), 6)
         self.assertNotIn(TIP, heights)
         self.assertNotIn(TIP // 2, heights)
         self.assertTrue(all(h != TIP and len(str(h)) >= 3 for h in heights))
 
     def test_fresh_skips_spellings_already_recorded(self):
         draws = iter([537, 550, 612])
-        chosen = privacy._fresh('height=537 elapsed', lambda: next(draws), avoid={550})
+        chosen = privacy._fresh('height=537 elapsed', lambda: next(draws), avoid={'550'})
         self.assertEqual(chosen, 612)
 
     def test_mention_matches_whole_tokens_only(self):
@@ -212,10 +249,14 @@ class CompliantTests(unittest.TestCase):
 
 class FaultTests(unittest.TestCase):
     def assertFails(self, fault, reason):
+        sim = Sim(fault)
         with self.assertRaises(CheckFailed) as caught:
-            run(Sim(fault))
-        self.assertIn(reason, str(caught.exception))
-        return str(caught.exception)
+            run(sim)
+        message = str(caught.exception)
+        self.assertIn(reason, message)
+        for spelling in sim.spellings:
+            self.assertIsNone(privacy.mention(spelling).search(message), 'the failure names a parameter')
+        return message
 
     def test_leaks_in_logs_and_labels_fail_without_echoing_them(self):
         cases = {'height log': 'INFO log line names a requested height',
@@ -249,7 +290,29 @@ class FaultTests(unittest.TestCase):
         self.assertFails('cache hit', 'readers did not record')
         self.assertFails('no refusal', "readers did not record ['GetBlock out_of_range', "
                                        "'GetTransaction not_found']")
-        self.assertFails('one reader', 'reader2 recorded no compatibility calls')
+
+    def test_reader_without_fresh_calls_fails_despite_positive_baselines(self):
+        message = self.assertFails('one reader', 'after 24 rounds')
+        for pair in privacy.PAIRS:
+            self.assertIn(f'reader2 {privacy._label(pair)}', message)
+        self.assertNotIn('reader1', message)
+
+    def test_one_pair_missing_at_a_reader_fails_after_the_bound(self):
+        sim = Sim('pinned')
+        with self.assertRaises(CheckFailed) as caught:
+            run(sim)
+        self.assertEqual(str(caught.exception),
+                         "readers recorded no fresh calls for ['reader2 GetTransaction not_found'] after 24 rounds")
+        self.assertEqual(len(sim.sent), 5 + 5 + 22)
+        self.assertEqual(Counter(sim.sent)['GetTransaction', 'not_found'], 24)
+
+    def test_earlier_surplus_does_not_mask_a_later_cache_hit(self):
+        self.assertFails('surplus', "readers did not record ['GetBlock ok', 'GetBlock out_of_range', "
+                                    "'GetTaddressBalance ok', 'GetTransaction not_found', 'GetTreeState ok']")
+
+    def test_leak_of_an_earlier_or_later_round_parameter_fails(self):
+        self.assertFails('earlier leak', 'WARN log line names a requested height')
+        self.assertFails('later leak', 'INFO log line names a requested transparent address')
 
     def test_wrong_reply_fails(self):
         self.assertFails('wrong reply', 'answered another height')
