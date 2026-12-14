@@ -162,9 +162,10 @@ message ChainEventFloor {
   // Event family the floor applies to.
   ChainEventStreamFamily family = 1;
 
-  // Lowest `ChainEventEnvelope.event_sequence` the family still retains. A
-  // cursor taken at sequence `s` resumes without a rebuild while `s + 1` is
-  // at or above this floor.
+  // Lowest `ChainEventEnvelope.event_sequence` the family retained as of the
+  // server's newest admitted epoch. A cursor taken at sequence `s` has expired
+  // when `s + 1` is below this floor. The store can prune again before its
+  // next epoch, so a cursor at or above the floor can still expire.
   uint64 oldest_retained_event_sequence = 2;
 }
 
@@ -173,7 +174,7 @@ message ChainEventFloor {
 // Coverage is ordered `sealed_tip <= settled_tip <= visible_tip`, and every
 // covered class is contiguous from its first height through the visible tip.
 // A class missing from `classes` is not covered by this response. The event
-// floors are those of the reader that answered, which can be newer than the
+// floors are the newest the server admitted, which can be newer than the
 // response's chain epoch.
 message ChainCoverage {
   // First height of retained canonical history: 1 for a store built from

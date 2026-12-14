@@ -142,9 +142,10 @@ pub struct ChainEventFloor {
     /// Event family the floor applies to.
     #[prost(enumeration = "ChainEventStreamFamily", tag = "1")]
     pub family: i32,
-    /// Lowest `ChainEventEnvelope.event_sequence` the family still retains. A
-    /// cursor taken at sequence `s` resumes without a rebuild while `s + 1` is
-    /// at or above this floor.
+    /// Lowest `ChainEventEnvelope.event_sequence` the family retained as of the
+    /// server's newest admitted epoch. A cursor taken at sequence `s` has expired
+    /// when `s + 1` is below this floor. The store can prune again before its
+    /// next epoch, so a cursor at or above the floor can still expire.
     #[prost(uint64, tag = "2")]
     pub oldest_retained_event_sequence: u64,
 }
@@ -153,7 +154,7 @@ pub struct ChainEventFloor {
 /// Coverage is ordered `sealed_tip <= settled_tip <= visible_tip`, and every
 /// covered class is contiguous from its first height through the visible tip.
 /// A class missing from `classes` is not covered by this response. The event
-/// floors are those of the reader that answered, which can be newer than the
+/// floors are the newest the server admitted, which can be newer than the
 /// response's chain epoch.
 #[allow(clippy::all)]
 #[derive(Clone, PartialEq, ::prost::Message)]

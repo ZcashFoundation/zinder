@@ -90,24 +90,22 @@ pub(crate) fn data_coverage_policy(
 /// response at `chain_epoch`.
 ///
 /// `answering` is the reader that holds the response's epoch, current or
-/// retained, or the current reader when none does. It can be newer than the
-/// response. Every block at or below a settled tip is final, so its sealed
-/// segments up to the response's settled tip and its history floor hold for
-/// the response too. The event floor is the newer of `answering`'s and
-/// `current`'s, which never claims an event the store no longer retains.
+/// retained, or the current reader when none does. The event floor is the
+/// newer of `answering`'s and `current`'s, each read when that reader was
+/// admitted. The store can prune further before its next epoch, so the floor
+/// only marks events that are certainly gone.
 ///
-/// Returns `None`, so the response states no coverage, when `answering`
-/// cannot vouch for the response's epoch: it serves another network, has not
-/// admitted that epoch yet, names another chain at the same epoch or settled
-/// height, or is behind the response's tips, as after a reorg to a shorter
-/// branch once the response's epoch is no longer retained.
+/// Returns `None`, so the response states no coverage, unless `answering`
+/// holds exactly the response's epoch. A newer reader cannot vouch for an
+/// older epoch without reading the chain, because a reorg since then may
+/// have displaced that epoch's tip.
 pub(crate) fn chain_coverage_at(
     answering: &dyn CanonicalReader,
     current: &dyn CanonicalReader,
     capabilities: &NativeWalletEndpointCapabilities,
     chain_epoch: &ChainEpoch,
 ) -> Option<ChainCoverage> {
-    if !vouches_for(&answering.chain_epoch(), chain_epoch) {
+    if !holds_epoch(&answering.chain_epoch(), chain_epoch) {
         return None;
     }
     let history_floor = answering.history_bounds().first_available_height();
@@ -126,32 +124,23 @@ pub(crate) fn chain_coverage_at(
     coverage.check_against(chain_epoch).ok().map(|()| coverage)
 }
 
-/// Returns whether a reader at `served_epoch` can state coverage for a
-/// response at `chain_epoch`.
+/// Returns whether a reader at `served_epoch` holds the response's
+/// `chain_epoch`: the same epoch of the same chain.
 ///
-/// Epoch ids grow with every commit to one store, and its settled tip never
-/// moves back. A reader at an older id or a lower tip has not admitted the
-/// response's epoch, and one at the same id with other tips, or at the same
-/// settled height with another hash, reads another chain.
-fn vouches_for(served_epoch: &ChainEpoch, chain_epoch: &ChainEpoch) -> bool {
-    let tips = |epoch: &ChainEpoch| {
+/// An epoch id names one commit to one store, so the tips must match too, or
+/// the response comes from another store.
+fn holds_epoch(served_epoch: &ChainEpoch, chain_epoch: &ChainEpoch) -> bool {
+    let identity = |epoch: &ChainEpoch| {
         (
+            epoch.network,
+            epoch.id,
             epoch.visible_tip_height,
             epoch.visible_tip_hash,
             epoch.settled_tip_height,
             epoch.settled_tip_hash,
         )
     };
-    let other_chain_at_same_epoch =
-        served_epoch.id == chain_epoch.id && tips(served_epoch) != tips(chain_epoch);
-    let other_settled_chain = served_epoch.settled_tip_height == chain_epoch.settled_tip_height
-        && served_epoch.settled_tip_hash != chain_epoch.settled_tip_hash;
-    served_epoch.network == chain_epoch.network
-        && served_epoch.id >= chain_epoch.id
-        && served_epoch.visible_tip_height >= chain_epoch.visible_tip_height
-        && served_epoch.settled_tip_height >= chain_epoch.settled_tip_height
-        && !other_chain_at_same_epoch
-        && !other_settled_chain
+    identity(served_epoch) == identity(chain_epoch)
 }
 
 /// Returns the `ChainView` a native endpoint over `pair` answers with at
@@ -201,48 +190,35 @@ mod tests {
     }
 
     #[test]
-    fn a_reader_vouches_for_its_own_and_older_epochs_on_its_chain() {
+    fn a_reader_holds_only_its_own_epoch() {
         let served = epoch(7, 12, 10);
-        assert!(vouches_for(&served, &served));
-        assert!(vouches_for(&served, &epoch(5, 11, 9)));
+        assert!(holds_epoch(&served, &served));
+        assert!(!holds_epoch(&served, &epoch(6, 11, 10)), "older epoch");
+        assert!(!holds_epoch(&served, &epoch(8, 13, 10)), "newer epoch");
     }
 
     #[test]
-    fn a_reader_does_not_vouch_for_an_epoch_it_has_not_admitted() {
+    fn an_epoch_with_the_same_id_on_another_chain_or_network_is_not_held() {
         let served = epoch(7, 12, 10);
-        assert!(!vouches_for(&served, &epoch(8, 12, 10)), "newer epoch id");
-        assert!(
-            !vouches_for(&served, &epoch(6, 13, 10)),
-            "higher visible tip"
-        );
-        assert!(
-            !vouches_for(&served, &epoch(6, 12, 11)),
-            "higher settled tip"
-        );
-    }
-
-    #[test]
-    fn a_reader_does_not_vouch_for_another_chain_or_network() {
-        let served = epoch(7, 12, 10);
-        let same_epoch_other_tip = ChainEpoch {
-            visible_tip_hash: BlockHash::from_bytes([0xee; 32]),
-            ..served
-        };
-        let same_epoch_other_settled_tip = ChainEpoch {
-            settled_tip_height: BlockHeight::new(9),
-            ..served
-        };
-        let same_settled_height_other_hash = ChainEpoch {
-            settled_tip_hash: BlockHash::from_bytes([0xee; 32]),
-            ..epoch(5, 11, 10)
-        };
-        let other_network = ChainEpoch {
-            network: Network::ZcashTestnet,
-            ..served
-        };
-        assert!(!vouches_for(&served, &same_epoch_other_tip));
-        assert!(!vouches_for(&served, &same_epoch_other_settled_tip));
-        assert!(!vouches_for(&served, &same_settled_height_other_hash));
-        assert!(!vouches_for(&served, &other_network));
+        for other in [
+            ChainEpoch {
+                visible_tip_hash: BlockHash::from_bytes([0xee; 32]),
+                ..served
+            },
+            ChainEpoch {
+                settled_tip_hash: BlockHash::from_bytes([0xee; 32]),
+                ..served
+            },
+            ChainEpoch {
+                settled_tip_height: BlockHeight::new(9),
+                ..served
+            },
+            ChainEpoch {
+                network: Network::ZcashTestnet,
+                ..served
+            },
+        ] {
+            assert!(!holds_epoch(&served, &other), "{other:?}");
+        }
     }
 }
