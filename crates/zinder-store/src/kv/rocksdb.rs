@@ -1336,7 +1336,9 @@ pub fn open_live_table_readers(
     let sought = std::sync::atomic::AtomicUsize::new(0);
     std::thread::scope(|scope| {
         for _ in 0..threads.get().min(files.len()) {
-            scope.spawn(|| {
+            // A worker the OS cannot start is skipped like a failed read; the
+            // workers that did start take its files.
+            let _worker = std::thread::Builder::new().spawn_scoped(scope, || {
                 while !stop() {
                     let Some(file) =
                         files.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
@@ -2617,6 +2619,54 @@ mod tests {
             open_live_table_readers(&db, std::num::NonZeroUsize::MIN, &|| true),
             0
         );
+        Ok(())
+    }
+
+    #[test]
+    fn opened_table_readers_leave_interior_point_reads_no_index_or_filter_miss()
+    -> Result<(), Box<dyn std::error::Error>> {
+        const FILES: u32 = 16;
+        const KEYS_PER_FILE: u32 = 400;
+        let key = |file: u32, entry: u32| format!("{file:08}-{entry:08}").into_bytes();
+        let options_with_cache = || {
+            let cache = build_block_cache(64 * 1024 * 1024);
+            let mut options = Options::default();
+            options.create_if_missing(true);
+            options.set_disable_auto_compactions(true);
+            // Few table readers stay open, so most files are not opened by
+            // the database itself when it opens.
+            options.set_max_open_files(20);
+            options.enable_statistics();
+            options.set_block_based_table_factory(&build_point_lookup_block_based_table_factory(
+                &cache,
+            ));
+            options
+        };
+        let directory = tempfile::tempdir()?;
+        {
+            let db = DB::open(&options_with_cache(), directory.path())?;
+            for file in 0..FILES {
+                for entry in 0..KEYS_PER_FILE {
+                    db.put(key(file, entry), b"value")?;
+                }
+                db.flush()?;
+            }
+        }
+        let options = options_with_cache();
+        let db = DB::open(&options, directory.path())?;
+        let metadata_misses = || {
+            options.get_ticker_count(Ticker::BlockCacheIndexMiss)
+                + options.get_ticker_count(Ticker::BlockCacheFilterMiss)
+        };
+
+        let sought = open_live_table_readers(&db, std::num::NonZeroUsize::MIN, &|| false);
+        let misses_after_warm = metadata_misses();
+        for file in 0..FILES {
+            assert!(db.get(key(file, KEYS_PER_FILE / 2))?.is_some());
+        }
+
+        assert_eq!(sought, usize::try_from(FILES)?);
+        assert_eq!(metadata_misses() - misses_after_warm, 0);
         Ok(())
     }
 }
