@@ -3633,15 +3633,15 @@ fn collect_replay_header_heights(
 /// Splits sorted `heights` in one segment into the sections a settled read
 /// decodes.
 ///
-/// Heights closer than a supplement chunk share a section. Heights farther
-/// apart get their own, so a sparse read decodes no long stretch between
-/// them.
+/// A section spans less than a supplement chunk, so heights that share
+/// decoded chunks share a section, and a sparse read decodes at most a
+/// chunk's length of blocks per section, however its gaps chain.
 fn replay_sections(heights: &[BlockHeight]) -> Vec<BlockHeightRange> {
-    let gap = u32::from(zinder_segments::SETTLED_SUPPLEMENT_DEFAULT_CHUNK_BLOCKS);
+    let span = u32::from(zinder_segments::SETTLED_SUPPLEMENT_DEFAULT_CHUNK_BLOCKS);
     let mut sections: Vec<BlockHeightRange> = Vec::new();
     for &height in heights {
         match sections.last_mut() {
-            Some(section) if height.value().saturating_sub(section.end.value()) < gap => {
+            Some(section) if height.value().saturating_sub(section.start.value()) < span => {
                 section.end = height;
             }
             Some(_) | None => sections.push(BlockHeightRange::inclusive(height, height)),
@@ -3905,7 +3905,10 @@ async fn read_settled_facts_into_map(
             )
             .await?;
             for fact in decoded {
-                let _ = out_map.insert(fact.block_header.height, fact);
+                let height = fact.block_header.height;
+                if covered.binary_search(&height).is_ok() {
+                    let _ = out_map.insert(height, fact);
+                }
             }
         }
     }
@@ -4229,6 +4232,44 @@ fn replay_compact_blocks_sync(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn settled_segment(start: u32, end: u32) -> SettledSegmentDescriptor {
+        SettledSegmentDescriptor {
+            start_height: BlockHeight::new(start),
+            end_height: BlockHeight::new(end),
+            end_hash: BlockHash::from_bytes([0; 32]),
+            modules_mask: 0,
+            shielded_content_key: SegmentBlobKey::from_sha256([0; 32]),
+            shielded_file_sha256: [0; 32],
+            shielded_index_sha256: [0; 32],
+            shielded_byte_len: 0,
+            supplement_content_key: None,
+            supplement_file_sha256: None,
+            supplement_index_sha256: None,
+            supplement_byte_len: None,
+            raw_block_content_key: None,
+            raw_block_file_sha256: None,
+            raw_block_index_sha256: None,
+            raw_block_byte_len: None,
+        }
+    }
+
+    #[test]
+    fn chained_short_gaps_decode_at_most_a_chunk_per_section() {
+        let segments = [settled_segment(1, 256), settled_segment(257, 512)];
+        let requested = (0..32)
+            .map(|step| BlockHeight::new(1 + 15 * step))
+            .collect::<Vec<_>>();
+        let decoded = collect_replay_header_heights(&segments, &requested, BlockHeight::new(512));
+        // Pairs 15 blocks apart share a 16-block section; joining every
+        // 15-block gap would decode 452 blocks.
+        assert_eq!(decoded.len(), 16 * 16);
+        assert!(
+            replay_sections(&requested)
+                .iter()
+                .all(|section| section.end.value() - section.start.value() < 16)
+        );
+    }
 
     #[test]
     fn live_tail_cache_charges_all_representations_and_evicts_by_bytes() {
