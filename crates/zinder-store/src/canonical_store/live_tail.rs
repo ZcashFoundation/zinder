@@ -42,7 +42,7 @@ use crate::{
 use super::settled_segments::{ByteReader, SettledSegmentsError, push_len_prefixed_bytes};
 
 /// Binary format version for encoded [`LiveTailBlockRecord`] (`ZSLVTL01`) blobs.
-pub(crate) const LIVE_TAIL_RECORD_VERSION_V1: u16 = 1;
+pub(crate) const LIVE_TAIL_RECORD_VERSION: u16 = 2;
 /// Binary format version for encoded [`LiveTailRawBlock`] (`ZSLVRB01`) blobs.
 pub(crate) const LIVE_TAIL_RAW_BLOCK_VERSION_V1: u16 = 1;
 
@@ -670,7 +670,7 @@ impl LiveTailBlockRecord {
         }
         let mut out = Vec::with_capacity(self.shielded_payload.len() + 256);
         out.extend_from_slice(LIVE_TAIL_MAGIC);
-        out.extend_from_slice(&LIVE_TAIL_RECORD_VERSION_V1.to_be_bytes());
+        out.extend_from_slice(&LIVE_TAIL_RECORD_VERSION.to_be_bytes());
         out.push(flags);
         out.push(0);
         out.extend_from_slice(&self.block_id.height.value().to_be_bytes());
@@ -878,7 +878,7 @@ impl LiveTailBlockRecord {
             ));
         }
         let version = cursor.read_u16_be("live_tail.version")?;
-        if version != LIVE_TAIL_RECORD_VERSION_V1 {
+        if version != LIVE_TAIL_RECORD_VERSION {
             return Err(SettledSegmentsError::InvalidFormat(format!(
                 "unsupported live-tail record version {version}"
             )));
@@ -1154,7 +1154,7 @@ fn parse_authenticated_header_v1(
         ));
     }
     let version = cursor.read_u16_be("live_tail.version")?;
-    if version != LIVE_TAIL_RECORD_VERSION_V1 {
+    if version != LIVE_TAIL_RECORD_VERSION {
         return Err(SettledSegmentsError::InvalidFormat(format!(
             "unsupported live-tail record version {version}"
         )));
@@ -2094,7 +2094,7 @@ fn decode_public_facts(
     let lock_time = decode_lock_time(cursor)?;
     let expiry_height = decode_opt_u32(cursor, "public_facts.expiry")?.map(BlockHeight::new);
     let size_bytes = cursor.read_u32_be("public_facts.size_bytes")?;
-    let counts = decode_component_counts(cursor)?;
+    let counts = decode_component_counts(cursor, version)?;
     let orchard_value_balance_zat = decode_opt_i64(cursor, "public_facts.orchard_vb")?;
     let orchard_anchor = decode_opt_fixed::<32>(cursor, "public_facts.orchard_anchor")?;
     let ironwood_value_balance_zat = decode_opt_i64(cursor, "public_facts.ironwood_vb")?;
@@ -2180,8 +2180,8 @@ fn decode_lock_time(cursor: &mut ByteReader<'_>) -> Result<LockTime, SettledSegm
     }
 }
 
-/// Encoded width of [`TransactionComponentCounts`]: nine big-endian `u32`s.
-const COMPONENT_COUNTS_LEN: usize = 9 * 4;
+/// Encoded width of [`TransactionComponentCounts`]: ten big-endian `u32`s.
+const COMPONENT_COUNTS_LEN: usize = 10 * 4;
 
 fn encode_component_counts(out: &mut Vec<u8>, counts: TransactionComponentCounts) {
     out.extend_from_slice(&counts.transparent_input_count.to_be_bytes());
@@ -2191,12 +2191,14 @@ fn encode_component_counts(out: &mut Vec<u8>, counts: TransactionComponentCounts
     out.extend_from_slice(&counts.orchard_action_count.to_be_bytes());
     out.extend_from_slice(&counts.ironwood_action_count.to_be_bytes());
     out.extend_from_slice(&counts.sprout_joinsplit_count.to_be_bytes());
-    out.extend_from_slice(&counts.transparent_input_size_bytes.to_be_bytes());
+    out.extend_from_slice(&counts.transparent_legacy_input_size_bytes.to_be_bytes());
+    out.extend_from_slice(&counts.transparent_pq_input_size_bytes.to_be_bytes());
     out.extend_from_slice(&counts.transparent_output_size_bytes.to_be_bytes());
 }
 
 fn decode_component_counts(
     cursor: &mut ByteReader<'_>,
+    version: TransactionVersion,
 ) -> Result<TransactionComponentCounts, SettledSegmentsError> {
     let counts = TransactionComponentCounts {
         transparent_input_count: cursor.read_u32_be("counts.vin")?,
@@ -2206,10 +2208,11 @@ fn decode_component_counts(
         orchard_action_count: cursor.read_u32_be("counts.orchard")?,
         ironwood_action_count: cursor.read_u32_be("counts.ironwood")?,
         sprout_joinsplit_count: cursor.read_u32_be("counts.sprout")?,
-        transparent_input_size_bytes: cursor.read_u32_be("counts.vin_size")?,
+        transparent_legacy_input_size_bytes: cursor.read_u32_be("counts.legacy_vin_size")?,
+        transparent_pq_input_size_bytes: cursor.read_u32_be("counts.pq_vin_size")?,
         transparent_output_size_bytes: cursor.read_u32_be("counts.vout_size")?,
     };
-    if !counts.transparent_sizes_fit_counts() {
+    if !counts.transparent_sizes_fit_counts(version) {
         return Err(SettledSegmentsError::Integrity(
             "transparent sizes cannot hold the counted inputs and outputs".to_owned(),
         ));
@@ -2639,7 +2642,7 @@ pub(super) fn build_raw_v1_record_with_outer_checksum(
 ) -> Result<Vec<u8>, SettledSegmentsError> {
     let mut out = Vec::with_capacity(128 + shielded_payload.len());
     out.extend_from_slice(LIVE_TAIL_MAGIC);
-    out.extend_from_slice(&LIVE_TAIL_RECORD_VERSION_V1.to_be_bytes());
+    out.extend_from_slice(&LIVE_TAIL_RECORD_VERSION.to_be_bytes());
     out.push(0); // flags: no supplement or embedded canonical_facts
     out.push(0); // reserved
     out.extend_from_slice(&record.block_id.height.value().to_be_bytes());
@@ -2695,7 +2698,8 @@ mod tests {
                     transparent_input_count: 1,
                     transparent_output_count: 1,
                     sprout_joinsplit_count: 0,
-                    transparent_input_size_bytes: 43,
+                    transparent_legacy_input_size_bytes: 43,
+                    transparent_pq_input_size_bytes: 0,
                     transparent_output_size_bytes: 9 + u32::try_from(script.len())
                         .unwrap_or(u32::MAX),
                     sapling_spend_count: 0,
@@ -2856,6 +2860,16 @@ mod tests {
         transaction.public_facts.consensus_branch_id = Some(ConsensusBranchId::new(0x42E1_3092));
         transaction.public_facts.explicit_fee_zat = Some(21_200);
         transaction.public_facts.zip233_amount_zat = Some(100);
+        transaction.public_facts.counts.transparent_input_count += 1;
+        transaction
+            .public_facts
+            .counts
+            .transparent_pq_input_size_bytes = 7_903;
+        transaction.public_facts.counts.transparent_output_count += 1;
+        transaction
+            .public_facts
+            .counts
+            .transparent_output_size_bytes += 42;
         transaction
             .transparent_outputs
             .push(TransparentOutputFact::post_quantum(
@@ -3004,27 +3018,44 @@ mod tests {
         let sized = TransactionComponentCounts {
             transparent_input_count: 2,
             transparent_output_count: 1,
-            transparent_input_size_bytes: 2 * 148,
+            transparent_legacy_input_size_bytes: 2 * 148,
+            transparent_pq_input_size_bytes: 0,
             transparent_output_size_bytes: 34,
             ..TransactionComponentCounts::EMPTY
         };
         let mut encoded = Vec::new();
         encode_component_counts(&mut encoded, sized);
         assert_eq!(
-            decode_component_counts(&mut ByteReader::new(&encoded))?,
+            decode_component_counts(&mut ByteReader::new(&encoded), TransactionVersion::V5)?,
             sized
         );
 
         let unsized_counts = TransactionComponentCounts {
-            transparent_input_size_bytes: 0,
+            transparent_legacy_input_size_bytes: 0,
             ..sized
         };
         let mut encoded = Vec::new();
         encode_component_counts(&mut encoded, unsized_counts);
         assert!(matches!(
-            decode_component_counts(&mut ByteReader::new(&encoded)),
+            decode_component_counts(&mut ByteReader::new(&encoded), TransactionVersion::V5),
             Err(SettledSegmentsError::Integrity(_))
         ));
+
+        let pq_on_pre_v7 = TransactionComponentCounts {
+            transparent_input_count: 1,
+            transparent_pq_input_size_bytes: 43,
+            ..TransactionComponentCounts::EMPTY
+        };
+        let mut encoded = Vec::new();
+        encode_component_counts(&mut encoded, pq_on_pre_v7);
+        assert!(matches!(
+            decode_component_counts(&mut ByteReader::new(&encoded), TransactionVersion::V5),
+            Err(SettledSegmentsError::Integrity(_))
+        ));
+        assert_eq!(
+            decode_component_counts(&mut ByteReader::new(&encoded), TransactionVersion::V7)?,
+            pq_on_pre_v7
+        );
         Ok(())
     }
 

@@ -1050,4 +1050,125 @@ mod tests {
         }
         Ok(())
     }
+
+    fn v7_replay_parity_fixture(height: BlockHeight) -> CanonicalBlockFacts {
+        use zinder_core::{
+            BlockHeaderArtifact, CanonicalTransactionFacts, ConsensusBranchId, LockTime,
+            LockboxDeposit, PrivacyShape, SerializedBytesDigest, TransactionComponentCounts,
+            TransactionId, TransactionIntrinsicValueBalances, TransactionPublicFacts,
+            TransactionVersion, TransparentInputFact, TransparentOutPoint, TransparentOutputFact,
+        };
+
+        let counts = TransactionComponentCounts {
+            transparent_input_count: 2,
+            transparent_output_count: 1,
+            transparent_legacy_input_size_bytes: 179,
+            transparent_pq_input_size_bytes: 1_506,
+            transparent_output_size_bytes: 42,
+            ..TransactionComponentCounts::EMPTY
+        };
+        let tx = CanonicalTransactionFacts {
+            public_facts: TransactionPublicFacts {
+                transaction_id: TransactionId::from_bytes([0x44; 32]),
+                auth_digest: Some(zinder_core::AuthDigest::from_bytes([0x55; 32])),
+                wtxid: Some(zinder_core::Wtxid::from_bytes([0x66; 64])),
+                version: TransactionVersion::V7,
+                consensus_branch_id: Some(ConsensusBranchId::new(0x42E1_3092)),
+                lock_time: LockTime::Unlocked,
+                expiry_height: None,
+                size_bytes: 1_750,
+                counts,
+                orchard_value_balance_zat: None,
+                orchard_anchor: None,
+                ironwood_value_balance_zat: None,
+                privacy_shape: PrivacyShape::TransparentOnly,
+                is_coinbase: false,
+                unsupported_sections: Vec::new(),
+                explicit_fee_zat: Some(4_000),
+                zip233_amount_zat: Some(100),
+            },
+            serialized_bytes_digest: SerializedBytesDigest::from_bytes([0x77; 32]),
+            intrinsic_value_balances: TransactionIntrinsicValueBalances::new(0, 0, 0, 0),
+            transparent_inputs: vec![TransparentInputFact::new(
+                0,
+                TransparentOutPoint::new(TransactionId::from_bytes([0x12; 32]), 0),
+            )],
+            post_quantum_inputs: vec![TransparentInputFact::new(
+                0,
+                TransparentOutPoint::new(TransactionId::from_bytes([0x13; 32]), 1),
+            )],
+            transparent_outputs: vec![TransparentOutputFact::post_quantum(
+                0, 9_000, 0, 1, [0x88; 32],
+            )],
+            lockbox_deposits: vec![LockboxDeposit::new(0, 500)],
+        };
+        CanonicalBlockFacts {
+            block_header: BlockHeaderArtifact::new(
+                height,
+                BlockHash::from_bytes([0x02; 32]),
+                BlockHash::from_bytes([0x01; 32]),
+                [0xAA; 32],
+                [0xBB; 32],
+                1_750_000_000,
+                0x1d00_ffff,
+                [0xCC; 32],
+                4,
+                2_000,
+            ),
+            serialized_bytes_digest: SerializedBytesDigest::from_bytes([0xDD; 32]),
+            transactions: vec![tx],
+        }
+    }
+
+    #[test]
+    fn canonical_replay_v5_preserves_disjoint_input_sizes_for_postgres_and_rocksdb_parity()
+    -> Result<(), PostgresStoreError> {
+        use zinder_core::{
+            ActionCountingRule, CanonicalBlockFactsDigestVersion,
+            CanonicalBlockReplayFormatVersion, ConsensusBranchId, NetworkUpgradeActivation,
+            NetworkUpgradeActivations, ZIP317_REVISION_3_UPGRADE_NAME,
+            encode_canonical_block_replay,
+        };
+
+        let height = BlockHeight::new(115);
+        let facts = v7_replay_parity_fixture(height);
+        let envelope = encode_canonical_block_replay(
+            &facts,
+            CanonicalBlockReplayFormatVersion::V5,
+            CanonicalBlockFactsDigestVersion::V5,
+        )
+        .map_err(|err| {
+            PostgresStoreError::corrupt(ArtifactFamily::CompactBlock, err.to_string())
+        })?;
+        let pg_decoded = decode_canonical_replay_for_block(envelope.as_bytes())?;
+        assert_eq!(pg_decoded, facts);
+
+        let activations = NetworkUpgradeActivations::new(
+            Network::ZcashRegtest,
+            vec![NetworkUpgradeActivation {
+                branch_id: ConsensusBranchId::new(0x42E1_3092),
+                activation_height: BlockHeight::new(110),
+                name: ZIP317_REVISION_3_UPGRADE_NAME.to_owned(),
+            }],
+        )
+        .map_err(|err| {
+            PostgresStoreError::corrupt(ArtifactFamily::CompactBlock, err.to_string())
+        })?;
+        let tx_facts = &pg_decoded.transactions[0];
+        assert_eq!(
+            tx_facts
+                .public_facts
+                .zip317_logical_actions(&activations, height),
+            Some(4)
+        );
+        assert_eq!(
+            tx_facts
+                .public_facts
+                .counts
+                .logical_actions(ActionCountingRule::Revision3),
+            Some(4)
+        );
+        assert_eq!(tx_facts.fee_facts(), facts.transactions[0].fee_facts());
+        Ok(())
+    }
 }

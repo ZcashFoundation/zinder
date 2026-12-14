@@ -675,6 +675,17 @@ fn with_version_7_facts(mut block: CanonicalBuildBlock) -> Result<CanonicalBuild
         transaction.public_facts.version = TransactionVersion::V7;
         transaction.public_facts.unsupported_sections = Vec::new();
         transaction.public_facts.explicit_fee_zat = Some(21_200);
+        let counts = &mut transaction.public_facts.counts;
+        let existing_legacy_inputs = counts.transparent_input_count;
+        if existing_legacy_inputs > 0 {
+            counts.transparent_legacy_input_size_bytes = counts
+                .transparent_legacy_input_size_bytes
+                .max(existing_legacy_inputs.saturating_mul(43));
+        }
+        counts.transparent_input_count = existing_legacy_inputs.saturating_add(1);
+        counts.transparent_pq_input_size_bytes = 7_903;
+        counts.transparent_output_count = 1;
+        counts.transparent_output_size_bytes = 42;
         transaction.transparent_outputs = vec![zinder_core::TransparentOutputFact::post_quantum(
             0, 9_000, 1, 1, [0x5a; 32],
         )];
@@ -4750,7 +4761,7 @@ async fn previous_canonical_schema_is_refused_without_acquiring_the_writer_lease
     let activations = sample_regtest_upgrade_activations();
     let network = activations.network();
     let _writer = rebuild_catalog_fixture(&env, 4, 21, 2, CURSOR_AUTH_KEY).await?;
-    for version in [6, 5] {
+    for version in [7, 6, 5] {
         env.execute_sql(&format!(
             "UPDATE {{schema}}.store_metadata SET schema_version = {version}"
         ))

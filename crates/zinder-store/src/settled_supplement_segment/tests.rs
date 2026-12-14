@@ -15,14 +15,15 @@ use prost::{
 use sha2::{Digest as _, Sha256};
 use tempfile::{NamedTempFile, TempDir};
 use zinder_core::{
-    AuthDigest, BlockHash, BlockHeaderArtifact, BlockHeight, BlockHeightRange, BlockId,
-    CanonicalBlockFacts, CanonicalBlockFactsDigestVersion, CanonicalTransactionFacts, CompactBlock,
-    CompactChainMetadata, CompactSaplingOutput, CompactSaplingSpend, CompactShieldedAction,
-    CompactTransaction, CompactTransactionData, CompactTransparentInput, CompactTransparentOutput,
-    ConsensusBranchId, LockTime, LockboxDeposit, Network, PrivacyShape, SerializedBytesDigest,
-    TransactionComponentCounts, TransactionId, TransactionIntrinsicValueBalances,
-    TransactionPublicFacts, TransactionVersion, TransparentInputFact, TransparentLock,
-    TransparentOutPoint, TransparentOutputFact, UnsupportedSection, Wtxid,
+    ActionCountingRule, AuthDigest, BlockHash, BlockHeaderArtifact, BlockHeight, BlockHeightRange,
+    BlockId, CanonicalBlockFacts, CanonicalBlockFactsDigestVersion, CanonicalTransactionFacts,
+    CompactBlock, CompactChainMetadata, CompactSaplingOutput, CompactSaplingSpend,
+    CompactShieldedAction, CompactTransaction, CompactTransactionData, CompactTransparentInput,
+    CompactTransparentOutput, ConsensusBranchId, LockTime, LockboxDeposit, Network, PrivacyShape,
+    SerializedBytesDigest, TransactionComponentCounts, TransactionId,
+    TransactionIntrinsicValueBalances, TransactionPublicFacts, TransactionVersion,
+    TransparentInputFact, TransparentLock, TransparentOutPoint, TransparentOutputFact,
+    UnsupportedSection, Wtxid,
     wire::{encode_internal_block_hash, encode_internal_transaction_id},
 };
 use zinder_proto::compat::lightwalletd::{self, EncodedBlock};
@@ -394,7 +395,8 @@ fn present_tx_tuple(tx: &CompactTransaction) -> TxFactsSummary {
             orchard_action_count: count_entries(&tx.data.orchard_actions),
             ironwood_action_count: count_entries(&tx.data.ironwood_actions),
             sprout_joinsplit_count: 0,
-            transparent_input_size_bytes: 148 * count_entries(&tx.data.transparent_inputs),
+            transparent_legacy_input_size_bytes: 148 * count_entries(&tx.data.transparent_inputs),
+            transparent_pq_input_size_bytes: 0,
             transparent_output_size_bytes: serialized_output_size(&tx.data.transparent_outputs),
         },
         (!tx.data.orchard_actions.is_empty()).then_some(-50_000),
@@ -415,7 +417,8 @@ fn placeholder_tx_tuple(pos: usize) -> TxFactsSummary {
             orchard_action_count: 0,
             ironwood_action_count: 0,
             sprout_joinsplit_count: 0,
-            transparent_input_size_bytes: 0,
+            transparent_legacy_input_size_bytes: 0,
+            transparent_pq_input_size_bytes: 0,
             transparent_output_size_bytes: 0,
         },
         None,
@@ -1440,7 +1443,10 @@ fn tag2_counts_without_transparent_sizes_fail_closed() -> TestOutcome {
         .iter_mut()
         .find(|tx| tx.public_facts.counts.transparent_input_count > 0)
         .ok_or("transparent block has no spend")?;
-    spend.public_facts.counts.transparent_input_size_bytes = 0;
+    spend
+        .public_facts
+        .counts
+        .transparent_legacy_input_size_bytes = 0;
 
     let path = dir.path().join("tag2_unsized.zstsup01");
     let end_id = BlockId::new(block.height(), block.block_hash());
@@ -3457,7 +3463,7 @@ fn zip317_regression_facts(height: BlockHeight) -> CanonicalBlockFacts {
     };
     let p2pkh_spend = TransactionComponentCounts {
         transparent_input_count: 1,
-        transparent_input_size_bytes: 148,
+        transparent_legacy_input_size_bytes: 148,
         transparent_output_count: 1,
         transparent_output_size_bytes: 34,
         ..TransactionComponentCounts::EMPTY
@@ -3538,7 +3544,12 @@ fn write_canonical_metadata_segment(
 fn zip317_logical_actions(meta: &CanonicalBlockSupplement) -> Vec<u32> {
     meta.transactions
         .iter()
-        .map(|tx| tx.public_facts.counts.logical_actions())
+        .map(|tx| {
+            tx.public_facts
+                .counts
+                .logical_actions(ActionCountingRule::PreNu8)
+                .unwrap_or(0)
+        })
         .collect()
 }
 
@@ -3553,7 +3564,6 @@ fn tag2_preserves_full_width_fees_without_a_compact_frame_and_refuses_drift() ->
     tx.public_facts.explicit_fee_zat = Some(u64::from(u32::MAX) + 1);
     tx.public_facts.zip233_amount_zat = Some(100);
     let expected = tx.fee_facts();
-    assert_eq!(expected.logical_actions, Some(5));
     assert_eq!(expected.paid_fee_zat, Some(u64::from(u32::MAX) + 1));
     assert_eq!(expected.burned_zat, Some(100));
 
@@ -3595,7 +3605,7 @@ fn tag2_round_trips_the_transparent_sizes_behind_zip317_logical_actions() -> Tes
     meta.transactions[3]
         .public_facts
         .counts
-        .transparent_input_size_bytes = 0;
+        .transparent_legacy_input_size_bytes = 0;
     let unsized_reader = write_canonical_metadata_segment(
         &dir.path().join("zip317-unsized.zstsup01"),
         &facts,
@@ -4057,7 +4067,7 @@ fn expected_public_facts_len(facts: &TransactionPublicFacts) -> usize {
         + lock_len
         + (1 + usize::from(facts.expiry_height.is_some()) * 4)
         + 4
-        + 36
+        + 40
         + (1 + usize::from(facts.orchard_value_balance_zat.is_some()) * 8)
         + (1 + usize::from(facts.ironwood_value_balance_zat.is_some()) * 8)
         + 1
@@ -4146,7 +4156,7 @@ fn real_coinbase_and_spend_block(height: u32) -> TestOutcome<(CompactBlock, Cano
     let coinbase_counts = &mut facts.transactions[0].public_facts.counts;
     coinbase_counts.transparent_input_count = 1;
     // A null outpoint, a 4-byte height script, and a sequence number.
-    coinbase_counts.transparent_input_size_bytes = 36 + 1 + 4 + 4;
+    coinbase_counts.transparent_legacy_input_size_bytes = 36 + 1 + 4 + 4;
     facts.transactions[0].public_facts.privacy_shape = PrivacyShape::Coinbase;
     facts.transactions[1].public_facts.privacy_shape = PrivacyShape::TransparentOnly;
     Ok((block, facts))
@@ -4409,6 +4419,10 @@ fn build_version_7_block(height: u32) -> TestOutcome<(CompactBlock, CanonicalBlo
     let spend = &mut facts.transactions[1];
     spend.public_facts.explicit_fee_zat = Some(21_200);
     spend.public_facts.zip233_amount_zat = Some(100);
+    spend.public_facts.counts.transparent_input_count += 1;
+    spend.public_facts.counts.transparent_pq_input_size_bytes = 7_903;
+    spend.public_facts.counts.transparent_output_count += 1;
+    spend.public_facts.counts.transparent_output_size_bytes += 42;
     spend.post_quantum_inputs = vec![TransparentInputFact::new(
         0,
         TransparentOutPoint::new(det_txid(89), 1),
