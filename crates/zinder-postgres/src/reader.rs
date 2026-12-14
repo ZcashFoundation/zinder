@@ -922,9 +922,11 @@ impl PostgresCanonicalSnapshot {
     /// Reads the live-tail rows of `live` that fit `page`, in `order`, and
     /// closes the page at the first row that does not fit.
     ///
-    /// The budget applies in SQL to the stored encoded rows, so the read
-    /// transfers only the rows the page keeps and the height of the row after
-    /// them. Returns the first height the page reaches without a row.
+    /// `PostgreSQL` walks the rows one height at a time from the end `order`
+    /// names with a running byte total. It stops after the first row that does
+    /// not fit or at the first height without a row, so the read touches only
+    /// the rows the page keeps and the one after them, and transfers only the
+    /// kept rows. Returns the first height the page reaches without a row.
     async fn admit_live_compact_rows(
         &self,
         page: &mut BoundedCompactPage,
@@ -934,32 +936,30 @@ impl PostgresCanonicalSnapshot {
         if page.is_closed() {
             return Ok(None);
         }
-        let direction = match order {
-            HeightOrder::Ascending => "ASC",
-            HeightOrder::Descending => "DESC",
+        let (direction, first, step) = match order {
+            HeightOrder::Ascending => ("ASC", "$3", "+"),
+            HeightOrder::Descending => ("DESC", "$4", "-"),
         };
         let schema = self.schema();
         let sql = format!(
-            "SELECT height, CASE WHEN kept THEN compact_block_bytes END AS compact_block_bytes
-             FROM (
-                 SELECT height, compact_block_bytes, position, kept,
-                        COUNT(*) FILTER (WHERE kept) OVER () AS kept_rows
-                 FROM (
-                     SELECT height, compact_block_bytes, position,
-                            (position = 1 AND $5) OR bytes_through <= $6 AS kept
-                     FROM (
-                         SELECT height, compact_block_bytes,
-                                ROW_NUMBER() OVER live_page AS position,
-                                SUM(octet_length(compact_block_bytes)) OVER live_page
-                                    AS bytes_through
-                         FROM {schema}.live_tail_block
-                         WHERE height BETWEEN $3 AND $4 AND height <= $1
-                         WINDOW live_page AS (ORDER BY height {direction})
-                     ) sized
-                 ) admitted
-             ) live
-             WHERE position <= kept_rows + 1
-             ORDER BY height {direction}"
+            "WITH RECURSIVE walk (height, position, bytes_through) AS (
+                 SELECT height, 1::INT8, octet_length(compact_block_bytes)::INT8
+                 FROM {schema}.live_tail_block
+                 WHERE height = {first} AND height <= $1
+                 UNION ALL
+                 SELECT next.height, walk.position + 1,
+                        walk.bytes_through + octet_length(next.compact_block_bytes)
+                 FROM walk
+                 JOIN {schema}.live_tail_block next ON next.height = walk.height {step} 1
+                 WHERE walk.bytes_through <= $6
+                   AND next.height BETWEEN $3 AND $4 AND next.height <= $1
+             )
+             SELECT walk.height,
+                    CASE WHEN (walk.position = 1 AND $5) OR walk.bytes_through <= $6
+                         THEN block.compact_block_bytes END AS compact_block_bytes
+             FROM walk
+             JOIN {schema}.live_tail_block block ON block.height = walk.height
+             ORDER BY walk.height {direction}"
         );
         let start = i64::from(live.start.value());
         let end = i64::from(live.end.value());
