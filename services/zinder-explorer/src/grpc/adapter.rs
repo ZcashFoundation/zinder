@@ -1133,10 +1133,14 @@ impl ExplorerQuery for ExplorerQueryGrpcAdapter {
         self.serve_canonical_rpc(OP, async {
             with_optional_views!(self, views => async {
                 let mut client = self.chain_client(OP.method).await?;
+                let network_upgrade_activations = self
+                    .network_upgrade_activations
+                    .current(&mut client)
+                    .await?;
                 query_mempool_snapshot(
                     views,
                     &mut client,
-                    self.settings.network,
+                    &network_upgrade_activations,
                     &self.upstream_observation_cache,
                     request,
                 )
@@ -1158,10 +1162,14 @@ impl ExplorerQuery for ExplorerQueryGrpcAdapter {
         self.serve_canonical_rpc(OP, async {
             with_optional_views!(self, views => async {
                 let mut client = self.chain_client(OP.method).await?;
+                let network_upgrade_activations = self
+                    .network_upgrade_activations
+                    .current(&mut client)
+                    .await?;
                 query_mempool_activity(
                     views,
                     &mut client,
-                    self.settings.network,
+                    &network_upgrade_activations,
                     &self.upstream_observation_cache,
                     request,
                 )

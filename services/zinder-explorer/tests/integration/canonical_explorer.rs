@@ -602,6 +602,9 @@ fn assemble_block(
     let commit_context = BlockCommitContext::new(
         BlockCommitInput {
             network: zinder_core::Network::ZcashRegtest,
+            activations: std::sync::Arc::new(zinder_core::NetworkUpgradeActivations::empty(
+                zinder_core::Network::ZcashRegtest,
+            )),
             height,
             block_hash,
             previous_block_hash: parent_hash,
@@ -623,6 +626,7 @@ fn clone_commit_context(ctx: &BlockCommitContext) -> BlockCommitContext {
     BlockCommitContext::new(
         BlockCommitInput {
             network: ctx.network,
+            activations: std::sync::Arc::clone(&ctx.activations),
             height: ctx.height,
             block_hash: ctx.block_hash,
             previous_block_hash: ctx.previous_block_hash,

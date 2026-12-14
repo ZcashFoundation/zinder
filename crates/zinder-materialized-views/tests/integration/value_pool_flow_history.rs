@@ -208,6 +208,9 @@ fn flow_block(height: u32, time: i64, flows: &[Flow], spends: Spends) -> BlockCo
     BlockCommitContext::new(
         BlockCommitInput {
             network: zinder_core::Network::ZcashRegtest,
+            activations: std::sync::Arc::new(zinder_core::NetworkUpgradeActivations::empty(
+                zinder_core::Network::ZcashRegtest,
+            )),
             height,
             block_hash,
             previous_block_hash: BlockHash::from_bytes([0; 32]),

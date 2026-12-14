@@ -1017,6 +1017,9 @@ mod tests {
         Ok(BlockCommitContext::new(
             BlockCommitInput {
                 network: zinder_core::Network::ZcashRegtest,
+                activations: std::sync::Arc::new(zinder_core::NetworkUpgradeActivations::empty(
+                    zinder_core::Network::ZcashRegtest,
+                )),
                 height: block_height,
                 block_hash,
                 previous_block_hash: test_block_hash(height.saturating_sub(1)),

@@ -15,8 +15,9 @@ use tonic::{Request, Response, Status};
 use tonic_types::StatusExt as _;
 use zinder_core::wire::{decode_rpc_transaction_id_hex, encode_rpc_transaction_id_hex};
 use zinder_core::{
-    BlockHeight, TransactionFeeBasis, TransactionPublicFacts as CoreFacts,
-    TransactionVersion as CoreTransactionVersion, zip317_conventional_fee_zat,
+    ActionCountingRule, BlockHeight, NetworkUpgradeActivations, TransactionFeeBasis,
+    TransactionPublicFacts as CoreFacts, TransactionVersion as CoreTransactionVersion,
+    zip317_conventional_fee_zat,
 };
 use zinder_proto::ZINDER_ERROR_DOMAIN;
 use zinder_proto::capabilities::{EXPLORER_MEMPOOL_ACTIVITY_V1, EXPLORER_MEMPOOL_SUMMARY_V1};
@@ -207,7 +208,7 @@ pub(crate) async fn query_mempool_summary(
 pub(crate) async fn query_mempool_snapshot(
     materialized_view_store: Option<&MaterializedViewStore>,
     chain_client: &mut ChainIndexClient<AuthenticatedChannel>,
-    network: zinder_core::Network,
+    activations: &NetworkUpgradeActivations,
     upstream_observation_cache: &UpstreamObservationCache,
     request: Request<MempoolSnapshotRequest>,
 ) -> Result<Response<MempoolSnapshotResponse>, Status> {
@@ -224,7 +225,7 @@ pub(crate) async fn query_mempool_snapshot(
         || (MempoolSummaryBuilder::default(), Vec::new()),
         |(summary, rows), chain_epoch, entry| {
             let fee_height = next_block_height(chain_epoch);
-            observe_snapshot_entry(summary, rows, entry, (network, fee_height), cursor)
+            observe_snapshot_entry(summary, rows, entry, (activations, fee_height), cursor)
         },
     )
     .await?;
@@ -254,7 +255,7 @@ fn observe_snapshot_entry(
     summary: &mut MempoolSummaryBuilder,
     rows: &mut Vec<ProjectedActivityRow>,
     entry: &MempoolEntry,
-    (network, fee_height): (zinder_core::Network, Option<BlockHeight>),
+    (activations, fee_height): (&NetworkUpgradeActivations, Option<BlockHeight>),
     cursor: Option<(u64, u32)>,
 ) -> Result<(), Status> {
     let fact_set = parse_fact_set(entry)?;
@@ -266,7 +267,7 @@ fn observe_snapshot_entry(
     if cursor.is_none_or(|cursor_key| sort_key < cursor_key) {
         rows.push(ProjectedActivityRow {
             sort_key,
-            activity: build_mempool_activity_entry(entry, &fact_set, network, fee_height),
+            activity: build_mempool_activity_entry(entry, &fact_set, activations, fee_height),
         });
     }
     Ok(())
@@ -289,7 +290,7 @@ fn finish_mempool_snapshot_page(
 #[cfg(test)]
 fn build_mempool_snapshot_page(
     snapshot: &chain::MempoolSnapshotResponse,
-    network: zinder_core::Network,
+    activations: &NetworkUpgradeActivations,
     max_entries: u32,
     cursor: Option<(u64, u32)>,
     now_unix_millis: u64,
@@ -306,7 +307,7 @@ fn build_mempool_snapshot_page(
             &mut summary,
             &mut rows,
             entry,
-            (network, fee_height),
+            (activations, fee_height),
             cursor,
         )?;
     }
@@ -339,7 +340,7 @@ fn select_activity_rows(
 pub(crate) async fn query_mempool_activity(
     materialized_view_store: Option<&MaterializedViewStore>,
     chain_client: &mut ChainIndexClient<AuthenticatedChannel>,
-    network: zinder_core::Network,
+    activations: &NetworkUpgradeActivations,
     upstream_observation_cache: &UpstreamObservationCache,
     request: Request<MempoolActivityRequest>,
 ) -> Result<Response<MempoolActivityResponse>, Status> {
@@ -368,7 +369,7 @@ pub(crate) async fn query_mempool_activity(
                 activity: build_mempool_activity_entry(
                     entry,
                     &fact_set,
-                    network,
+                    activations,
                     next_block_height(chain_epoch),
                 ),
             });
@@ -586,21 +587,34 @@ pub(super) fn pending_paid_fee_zat(fact_set: &TransactionPublicFactSet) -> Optio
 fn build_mempool_activity_entry(
     entry: &MempoolEntry,
     fact_set: &TransactionPublicFactSet,
-    network: zinder_core::Network,
+    activations: &NetworkUpgradeActivations,
     fee_height: Option<BlockHeight>,
 ) -> MempoolActivityEntry {
     let facts = &fact_set.public_facts;
     let counts = facts.counts;
+    let zip317_conventional_fee_zat = fee_height
+        .and_then(|fee_height| zip317_conventional_fee_zat(facts, activations, fee_height));
+    let logical_actions = fee_height.map_or_else(
+        || {
+            counts
+                .logical_actions(ActionCountingRule::PreNu8)
+                .unwrap_or(0)
+        },
+        |fee_height| {
+            facts
+                .zip317_logical_actions(activations, fee_height)
+                .unwrap_or(0)
+        },
+    );
     MempoolActivityEntry {
         transaction_id: encode_rpc_transaction_id_hex(facts.transaction_id),
         first_seen_unix_millis: entry.first_seen_unix_millis,
         size_bytes: facts.size_bytes,
         privacy_shape: encode_privacy_shape(facts.privacy_shape) as i32,
         version: Some(encode_transaction_version(facts.version)),
-        zip317_conventional_fee_zat: fee_height
-            .and_then(|fee_height| zip317_conventional_fee_zat(facts, network, fee_height)),
+        zip317_conventional_fee_zat,
         paid_fee_zat: pending_paid_fee_zat(fact_set),
-        logical_actions: counts.logical_actions(),
+        logical_actions,
         component_counts: Some(encode_component_counts(counts)),
         transparent_output_total_zat: transparent_output_total_zat(fact_set),
     }
@@ -712,7 +726,10 @@ mod tests {
     )]
 
     use super::{build_mempool_activity_entry, build_mempool_snapshot_page};
-    use zinder_core::{BlockHeight, Network, TransactionId, wire::encode_rpc_transaction_id_hex};
+    use zinder_core::{
+        BlockHeight, Network, NetworkUpgradeActivations, TransactionId,
+        wire::encode_rpc_transaction_id_hex,
+    };
     use zinder_proto::v1::chain;
     use zinder_source::{decode::decode_transaction, parse_unmined_transaction_public_fact_set};
 
@@ -739,7 +756,7 @@ mod tests {
         let activity = build_mempool_activity_entry(
             &entry,
             &fact_set,
-            Network::ZcashMainnet,
+            &NetworkUpgradeActivations::empty(Network::ZcashMainnet),
             Some(BlockHeight::new(1)),
         );
         // One transparent input and two outputs are two logical actions,
@@ -785,7 +802,7 @@ mod tests {
         let activity = build_mempool_activity_entry(
             &entry,
             &fact_set,
-            Network::ZcashRegtest,
+            chain.activations(),
             Some(BlockHeight::new(121)),
         );
 
@@ -811,7 +828,7 @@ mod tests {
                 entries: vec![first, newer],
                 ..Default::default()
             },
-            Network::ZcashRegtest,
+            &NetworkUpgradeActivations::empty(Network::ZcashRegtest),
             1,
             None,
             1_700_000_001_000,
@@ -847,7 +864,7 @@ mod tests {
                     entries: vec![entry.clone()],
                     ..Default::default()
                 },
-                Network::ZcashMainnet,
+                &NetworkUpgradeActivations::empty(Network::ZcashMainnet),
                 10,
                 None,
                 1_700_000_001_000,
@@ -880,7 +897,7 @@ mod tests {
                 entries: vec![nu8_entry],
                 ..Default::default()
             },
-            Network::ZcashRegtest,
+            chain.activations(),
             10,
             None,
             1_700_000_001_000,

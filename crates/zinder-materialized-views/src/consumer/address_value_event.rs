@@ -211,6 +211,9 @@ mod tests {
     fn block_with(transactions: Vec<TransactionFactsArtifact>) -> BlockCommitContext {
         let payload = BlockCommitInput {
             network: zinder_core::Network::ZcashRegtest,
+            activations: std::sync::Arc::new(zinder_core::NetworkUpgradeActivations::empty(
+                zinder_core::Network::ZcashRegtest,
+            )),
             height: BlockHeight::new(100),
             block_hash: BlockHash::from_bytes([1; 32]),
             previous_block_hash: BlockHash::from_bytes([0; 32]),

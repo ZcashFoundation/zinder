@@ -158,16 +158,23 @@ impl<'canonical> CanonicalBlockContextReader<'canonical> {
         };
         let intrinsic_value_balances = Arc::new(intrinsic_value_balances(&blocks));
         let network = self.secondary.network();
+        let activations = Arc::new(self.activations.clone());
         let mut contexts = Vec::with_capacity(blocks.len());
         for block in blocks {
             let height = block.block_header.height;
-            contexts.push(block_commit_context(
+            let context = block_commit_context(
                 network,
+                Arc::clone(&activations),
                 block,
                 roots.remove(&height),
                 transparent_spends.clone(),
-                &intrinsic_value_balances,
-            )?);
+            )?
+            .with_transaction_intrinsic_value_balances(
+                TransactionIntrinsicValueBalanceFacts::from_map(Arc::clone(
+                    &intrinsic_value_balances,
+                )),
+            );
+            contexts.push(context);
         }
         Ok(contexts)
     }
@@ -481,16 +488,17 @@ fn intrinsic_value_balances(
 
 fn block_commit_context(
     network: Network,
+    activations: Arc<NetworkUpgradeActivations>,
     block: HydratedBlock,
     final_note_commitment_roots: Option<BlockFinalNoteCommitmentRoots>,
     transparent_spends: TransparentSpendFacts,
-    intrinsic_value_balances: &Arc<HashMap<TransactionId, TransactionIntrinsicValueBalances>>,
 ) -> Result<BlockCommitContext, MaterializerError> {
     let block_header = block.block_header;
     let transactions = transaction_facts(&block_header, block.transactions)?;
     Ok(BlockCommitContext::new(
         BlockCommitInput {
             network,
+            activations,
             height: block_header.height,
             block_hash: block_header.block_hash,
             previous_block_hash: block_header.parent_hash,
@@ -500,9 +508,6 @@ fn block_commit_context(
             final_note_commitment_roots,
         },
         transparent_spends,
-    )
-    .with_transaction_intrinsic_value_balances(
-        TransactionIntrinsicValueBalanceFacts::from_map(Arc::clone(intrinsic_value_balances)),
     ))
 }
 

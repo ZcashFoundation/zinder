@@ -1197,7 +1197,20 @@ impl ChainIndex for ScriptedWalletQuery {
         &self,
         _request: Request<chain::NetworkUpgradeActivationsRequest>,
     ) -> Result<Response<chain::NetworkUpgradeActivationsResponse>, Status> {
-        unused_wallet_method()
+        let activations = if self.reported_tip.height >= NU8_ACTIVATION_HEIGHT.value()
+            && self.reported_tip.height < 3_000_000
+        {
+            vec![chain::NetworkUpgradeActivation {
+                consensus_branch_id: 0x42E1_3092,
+                name: "NU8".to_owned(),
+                activation_height: NU8_ACTIVATION_HEIGHT.value(),
+            }]
+        } else {
+            Vec::new()
+        };
+        Ok(Response::new(chain::NetworkUpgradeActivationsResponse {
+            activations,
+        }))
     }
 
     async fn visible_tip_block(

@@ -16393,7 +16393,8 @@ mod tests {
             orchard_action_count: 1,
             ironwood_action_count: 3,
             sprout_joinsplit_count: 0,
-            transparent_input_size_bytes: 6 * 148,
+            transparent_legacy_input_size_bytes: 6 * 148,
+            transparent_pq_input_size_bytes: 0,
             transparent_output_size_bytes: 2 * 34,
         };
 

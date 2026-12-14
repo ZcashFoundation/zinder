@@ -672,6 +672,9 @@ mod tests {
         BlockCommitContext::new(
             BlockCommitInput {
                 network: zinder_core::Network::ZcashRegtest,
+                activations: std::sync::Arc::new(zinder_core::NetworkUpgradeActivations::empty(
+                    zinder_core::Network::ZcashRegtest,
+                )),
                 height,
                 block_hash: hash,
                 previous_block_hash: block_hash(hash_seed.wrapping_sub(1)),
@@ -874,6 +877,9 @@ mod tests {
         let block = BlockCommitContext::new(
             BlockCommitInput {
                 network: zinder_core::Network::ZcashRegtest,
+                activations: std::sync::Arc::new(zinder_core::NetworkUpgradeActivations::empty(
+                    zinder_core::Network::ZcashRegtest,
+                )),
                 height: BlockHeight::new(100),
                 block_hash: block_hash(7),
                 previous_block_hash: block_hash(6),
@@ -904,6 +910,9 @@ mod tests {
         let block = BlockCommitContext::new(
             BlockCommitInput {
                 network: zinder_core::Network::ZcashRegtest,
+                activations: std::sync::Arc::new(zinder_core::NetworkUpgradeActivations::empty(
+                    zinder_core::Network::ZcashRegtest,
+                )),
                 height: BlockHeight::new(100),
                 block_hash: block_hash(7),
                 previous_block_hash: block_hash(6),
@@ -931,6 +940,9 @@ mod tests {
         let block = BlockCommitContext::new(
             BlockCommitInput {
                 network: zinder_core::Network::ZcashRegtest,
+                activations: std::sync::Arc::new(zinder_core::NetworkUpgradeActivations::empty(
+                    zinder_core::Network::ZcashRegtest,
+                )),
                 height: BlockHeight::new(100),
                 block_hash: block_hash(1),
                 previous_block_hash: block_hash(0),

@@ -607,8 +607,8 @@ fn version_7_zip_233_nsm_block_preserves_nsm_fact_and_compact_fee() -> Result<()
 
     let source_block =
         SourceBlock::from_raw_block_bytes(Network::ZcashRegtest, height, block_bytes)?;
-    let activations = NetworkUpgradeActivations::empty(Network::ZcashRegtest);
-    let prepared = prepare_canonical_block(&source_block, &activations, RawBlobPolicy::None)?;
+    let prepared =
+        prepare_canonical_block(&source_block, fixture.activations(), RawBlobPolicy::None)?;
     let positioned =
         super::position_canonical_block(prepared, &mut CommitmentTreeSizes::default())?;
 

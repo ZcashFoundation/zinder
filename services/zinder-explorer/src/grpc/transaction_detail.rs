@@ -181,11 +181,7 @@ fn transaction_detail_response(
         None => (pending_paid_fee_zat(&transaction.fact_set), 0),
     };
     let zip317_conventional_fee_zat = transaction.fee_height.and_then(|fee_height| {
-        zip317_conventional_fee_zat(
-            &transaction.facts,
-            network_upgrade_activations.network(),
-            fee_height,
-        )
+        zip317_conventional_fee_zat(&transaction.facts, network_upgrade_activations, fee_height)
     });
     Ok(TransactionDetailResponse {
         freshness: Some(freshness),

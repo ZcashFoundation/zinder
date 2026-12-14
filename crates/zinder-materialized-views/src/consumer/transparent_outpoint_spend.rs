@@ -409,6 +409,9 @@ mod tests {
         BlockCommitContext::new(
             BlockCommitInput {
                 network: zinder_core::Network::ZcashRegtest,
+                activations: std::sync::Arc::new(zinder_core::NetworkUpgradeActivations::empty(
+                    zinder_core::Network::ZcashRegtest,
+                )),
                 height: SPEND_HEIGHT,
                 block_hash: block_hash(5),
                 previous_block_hash: block_hash(4),
@@ -435,6 +438,9 @@ mod tests {
         BlockCommitContext::new(
             BlockCommitInput {
                 network: zinder_core::Network::ZcashRegtest,
+                activations: std::sync::Arc::new(zinder_core::NetworkUpgradeActivations::empty(
+                    zinder_core::Network::ZcashRegtest,
+                )),
                 height: BlockHeight::new(106),
                 block_hash: block_hash(6),
                 previous_block_hash: block_hash(5),
@@ -758,6 +764,9 @@ mod tests {
         BlockCommitContext::new(
             BlockCommitInput {
                 network: zinder_core::Network::ZcashRegtest,
+                activations: std::sync::Arc::new(zinder_core::NetworkUpgradeActivations::empty(
+                    zinder_core::Network::ZcashRegtest,
+                )),
                 height: SPEND_HEIGHT,
                 block_hash: block_hash(REPLACEMENT_HASH_SEED),
                 previous_block_hash: block_hash(4),
