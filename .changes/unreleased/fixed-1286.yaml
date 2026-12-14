@@ -1,0 +1,7 @@
+kind: fixed
+body: PostgreSQL and RocksDB readers now treat epochs committed after the reader opened as absent. A reader whose snapshot is invalid still reports the failed pin. Upgrade or roll back by restarting the readers with the chosen binary. Neither storage engine needs a migration or extra downtime.
+time: 2026-12-14T01:15:19.738630836Z
+custom:
+    Bump: patch
+    PR: "1286"
+    Upgrade: compatible
