@@ -14,8 +14,8 @@ use zinder_runtime::{Readiness, ReadinessCause, ReadinessInput, ReadinessState};
 use zinder_store::CanonicalEventFence;
 
 use super::{
-    EpochFloor, RefreshTaskParams, ServedSettings, publish_pg_readiness,
-    publish_postgres_storage_readiness, publish_storage,
+    EpochFloor, RefreshTaskParams, publish_pg_readiness, publish_postgres_storage_readiness,
+    publish_storage,
 };
 use crate::WalletServingReadiness;
 
@@ -72,10 +72,7 @@ async fn postgres_catchup_sleep_and_stalled_refresh_degrade_at_attestation_deadl
         let started = Instant::now();
         let mut params = RefreshTaskParams {
             epoch_floor: EpochFloor(published),
-            served_settings: ServedSettings {
-                reorg_window_blocks: 1,
-                activation_schedule: None,
-            },
+            served_schedule: None,
             last_active_lease_at: Some(started),
             catchup_interval: Duration::from_secs(60),
             staleness_ceiling: Duration::from_secs(10),

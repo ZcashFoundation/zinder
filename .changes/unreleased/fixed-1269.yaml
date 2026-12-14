@@ -1,0 +1,7 @@
+kind: fixed
+body: On PostgreSQL, stale `GetLatestBlock` and `GetLightdInfo` calls now return `UNAVAILABLE` after the withdrawal delay when Zebra reports `syncing`, `insufficient peers`, or `no tip`. Quiet chains with age-only warnings keep answering. Upgrade or roll back by restarting the reader with the same store and configuration.
+time: 2026-12-14T00:04:32.739413695Z
+custom:
+    Bump: patch
+    PR: "1269"
+    Upgrade: compatible

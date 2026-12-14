@@ -9,6 +9,8 @@
 //! `WriterStatus` from ingest control, which reports the node's committed tip
 //! while the writer reaches its node, omits it while the node is unreachable,
 //! and carries `upstream_not_ready` while the node reports itself behind.
+//! With PostgreSQL, the light-wallet node probe supplies the tip and health
+//! together. Both paths apply the same peer-health rule.
 
 use std::{sync::Arc, time::Duration};
 
@@ -16,15 +18,12 @@ use arc_swap::ArcSwapOption;
 use tokio::{task::JoinHandle, time::Instant};
 use tokio_util::sync::CancellationToken;
 use zinder_core::{BlockHeight, Network, wire::encode_zinder_native_chain_name};
-use zinder_proto::v1::{
-    ingest::{
-        WriterStatusRequest, WriterStatusResponse, ingest_control_client::IngestControlClient,
-    },
-    ops::UpstreamNotReadyDetail,
+use zinder_proto::v1::ingest::{
+    WriterStatusRequest, WriterStatusResponse, ingest_control_client::IngestControlClient,
 };
 use zinder_query::wallet_ingest_control_request;
 use zinder_runtime::{AuthenticatedChannel, BearerToken, connect_zinder_grpc};
-use zinder_source::upstream_health_shows_node_behind_peers;
+use zinder_source::{UpstreamHealthSnapshot, upstream_health_shows_node_behind_peers};
 
 /// Shortest time one `WriterStatus` reading vouches for a served tip.
 ///
@@ -125,6 +124,14 @@ impl NodeTipWitness {
                 MAX_NODE_OUTAGE_WITHDRAWAL_DELAY,
             ),
         }
+    }
+
+    /// Returns this witness with readings that name no node tip withdrawing
+    /// after `delay`, so a test over real connections need not wait seconds.
+    #[cfg(test)]
+    pub(crate) const fn with_outage_withdrawal_delay(mut self, delay: Duration) -> Self {
+        self.withdrawal_delay = delay;
+        self
     }
 
     /// Records that the writer reported its node at `node_tip_height`, or
@@ -246,7 +253,12 @@ pub fn node_tip_from_writer_status(
         || writer_status
             .upstream_not_ready
             .as_ref()
-            .is_some_and(node_reports_it_is_behind_its_peers)
+            .is_some_and(|detail| {
+                upstream_health_shows_node_behind_peers(
+                    &detail.upstream_health_source,
+                    &detail.upstream_health_reason,
+                )
+            })
         || writer_status.network_name != encode_zinder_native_chain_name(network)
     {
         return None;
@@ -260,11 +272,19 @@ pub fn node_tip_from_writer_status(
         .map(BlockHeight::new)
 }
 
-/// Returns whether a node's not-ready report shows it behind its peers.
-fn node_reports_it_is_behind_its_peers(detail: &UpstreamNotReadyDetail) -> bool {
-    upstream_health_shows_node_behind_peers(
-        &detail.upstream_health_source,
-        &detail.upstream_health_reason,
+/// Uses the higher committed height if the fallback observed another block
+/// between the tip and health requests, as ingest does for `WriterStatus`.
+pub(crate) fn node_tip_from_direct_reading(
+    reading: Option<(BlockHeight, &UpstreamHealthSnapshot)>,
+) -> Option<BlockHeight> {
+    let (height, health) = reading?;
+    if upstream_health_shows_node_behind_peers(health.source, &health.reason) {
+        return None;
+    }
+    Some(
+        health
+            .upstream_committed_height
+            .map_or(height, |committed| height.max(BlockHeight::new(committed))),
     )
 }
 
@@ -347,13 +367,35 @@ mod tests {
     };
 
     use zinder_runtime::DEFAULT_ZINDER_GRPC_CONNECT_TIMEOUT;
+    use zinder_source::UpstreamHealthSnapshot;
 
     use super::{
-        NODE_TIP_OBSERVATION_MAX_AGE, NodeTipWitness, SUPERSEDED_NODE_TIP_GRACE,
-        node_tip_from_writer_status, read_node_tip,
+        NODE_OUTAGE_WITHDRAWAL_DELAY, NODE_TIP_OBSERVATION_MAX_AGE, NodeTipWitness,
+        SUPERSEDED_NODE_TIP_GRACE, node_tip_from_direct_reading, node_tip_from_writer_status,
+        read_node_tip,
     };
 
     const NETWORK: Network = Network::ZcashTestnet;
+
+    /// Every health report the peer-health rule distinguishes, with whether
+    /// it shows the node behind its peers.
+    const HEALTH_REPORTS: [(&str, &str, bool); 7] = [
+        ("zebra_ready_endpoint", "syncing", true),
+        ("zebra_ready_endpoint", "insufficient peers", true),
+        ("zebra_ready_endpoint", "no tip", true),
+        ("zebra_ready_endpoint", "tip_age=1800s", false),
+        ("zebra_ready_endpoint", "lag=24 blocks", false),
+        (
+            "verification_progress_fallback",
+            "estimated_gap_above_floor",
+            false,
+        ),
+        (
+            "verification_progress_fallback",
+            "verification_progress_below_floor",
+            false,
+        ),
+    ];
 
     fn writer_status(upstream_committed_height: Option<u32>) -> WriterStatusResponse {
         WriterStatusResponse {
@@ -429,6 +471,75 @@ mod tests {
             None,
             "a writer of another network vouches for nothing here"
         );
+    }
+
+    #[test]
+    fn a_direct_reading_and_writer_status_share_the_peer_health_rule() {
+        let tip = BlockHeight::new(120);
+        for (source, reason, behind) in HEALTH_REPORTS {
+            let health = UpstreamHealthSnapshot::not_ready(source, reason, None, None, None);
+            let expected = if behind { None } else { Some(tip) };
+            assert_eq!(
+                node_tip_from_direct_reading(Some((tip, &health))),
+                expected,
+                "direct reading, {source}: {reason}"
+            );
+            let writer_status = WriterStatusResponse {
+                upstream_not_ready: Some(UpstreamNotReadyDetail {
+                    upstream_health_source: source.to_owned(),
+                    upstream_health_reason: reason.to_owned(),
+                    ..UpstreamNotReadyDetail::default()
+                }),
+                ..writer_status(Some(120))
+            };
+            assert_eq!(
+                node_tip_from_writer_status(&writer_status, NETWORK),
+                expected,
+                "writer status, {source}: {reason}"
+            );
+        }
+        assert_eq!(node_tip_from_direct_reading(None), None);
+        for (committed, expected) in [(None, 120), (Some(119), 120), (Some(121), 121)] {
+            let ready = UpstreamHealthSnapshot::ready(
+                "verification_progress_fallback",
+                committed,
+                None,
+                None,
+            );
+            assert_eq!(
+                node_tip_from_direct_reading(Some((tip, &ready))),
+                Some(BlockHeight::new(expected))
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_node_behind_its_peers_withdraws_after_the_delay_and_recovers_at_once() {
+        let witness = NodeTipWitness::default();
+        let served = BlockHeight::new(120);
+        let ready = UpstreamHealthSnapshot::ready("zebra_ready_endpoint", None, None, None);
+        let behind = UpstreamHealthSnapshot::not_ready(
+            "zebra_ready_endpoint",
+            "insufficient peers",
+            None,
+            None,
+            None,
+        );
+        witness.observe(node_tip_from_direct_reading(Some((served, &ready))));
+        assert!(witness.vouches_for(served));
+
+        witness.observe(node_tip_from_direct_reading(Some((served, &behind))));
+        tokio::time::sleep(NODE_OUTAGE_WITHDRAWAL_DELAY).await;
+        witness.observe(node_tip_from_direct_reading(Some((served, &behind))));
+        assert!(
+            witness.vouches_for(served),
+            "a report shorter than the withdrawal delay keeps vouching"
+        );
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(!witness.vouches_for(served));
+
+        witness.observe(node_tip_from_direct_reading(Some((served, &ready))));
+        assert!(witness.vouches_for(served), "a ready node vouches again");
     }
 
     #[tokio::test(start_paused = true)]

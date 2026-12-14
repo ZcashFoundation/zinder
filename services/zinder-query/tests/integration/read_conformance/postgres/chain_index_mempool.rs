@@ -471,14 +471,14 @@ impl MempoolStore {
 }
 
 /// `ChainIndex` served by the query a `PostgreSQL` reader composes.
-struct MempoolEndpoint {
-    clients: NativeIndexClients,
+pub(super) struct MempoolEndpoint {
+    pub(super) clients: NativeIndexClients,
     shutdown: CancellationToken,
     server: JoinHandle<Result<(), tonic::transport::Error>>,
 }
 
 impl MempoolEndpoint {
-    async fn serve(harness: &mut PostgresReaderHarness) -> eyre::Result<Self> {
+    pub(super) async fn serve(harness: &mut PostgresReaderHarness) -> eyre::Result<Self> {
         Self::serve_with_node(harness, None).await
     }
 
@@ -633,7 +633,7 @@ impl MempoolEndpoint {
 
     /// Stops the listener, so it releases its readers before the harness
     /// that opened them drops.
-    async fn shut_down(self) -> eyre::Result<()> {
+    pub(super) async fn shut_down(self) -> eyre::Result<()> {
         self.shutdown.cancel();
         drop(self.clients);
         self.server.await??;
@@ -752,7 +752,7 @@ fn snapshot_transactions(
         .collect()
 }
 
-fn assert_reason(status: &Status, reason: ErrorReason) {
+pub(super) fn assert_reason(status: &Status, reason: ErrorReason) {
     assert_eq!(
         status
             .get_error_details()

@@ -143,6 +143,10 @@ To exercise reader admission against a lagging replica, include
 `-p zinder-postgres` and set `ZINDER_TEST_POSTGRES_STANDBY_DATABASE_URL` to
 the same database on a disposable physical standby. The test pauses and
 resumes WAL replay, so the standby connection must permit both operations.
+The reader refresh test holds a metadata read open while the standby
+replays a reorg window raise. The stale snapshot must return `StoreNotReady`.
+The next refresh on that standby must recover without losing the original
+pin. A later confirmed raise must still refuse the reader.
 
 ### Heavy probes
 

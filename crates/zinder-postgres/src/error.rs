@@ -222,13 +222,23 @@ pub enum PostgresStoreError {
         reason: String,
     },
 
-    /// Requested subtree root is missing from retained storage.
+    /// Requested subtree root completed below the store's retained history.
     #[error("subtree root ({protocol:?}, {subtree_index}) is unavailable")]
     SubtreeRootUnavailable {
         /// Shielded pool protocol.
         protocol: ShieldedProtocol,
         /// Zero-based subtree index.
         subtree_index: u32,
+    },
+
+    /// Data the published snapshot advertises is absent from storage.
+    ///
+    /// The store is damaged or incompletely published. A reader stays up and
+    /// refuses the affected request as a storage failure.
+    #[error("canonical publication refused: {reason}")]
+    PublicationRefused {
+        /// The advertised data that is absent.
+        reason: String,
     },
 
     /// Stored canonical row or segment payload failed integrity validation.
@@ -323,6 +333,12 @@ impl PostgresStoreError {
     pub(crate) fn corrupt(family: ArtifactFamily, reason: impl Into<String>) -> Self {
         Self::ArtifactCorrupt {
             family,
+            reason: reason.into(),
+        }
+    }
+
+    pub(crate) fn publication(reason: impl Into<String>) -> Self {
+        Self::PublicationRefused {
             reason: reason.into(),
         }
     }

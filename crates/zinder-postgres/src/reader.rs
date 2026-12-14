@@ -75,7 +75,10 @@ pub struct PostgresReaderConfig {
     pub expected_network: Network,
     /// Fail closed if store metadata reports `RawBlobRetention::None`.
     pub require_raw_blobs: bool,
-    /// Minimum canonical reorg retention window required at admission.
+    /// Smallest canonical reorg window the store may hold at admission.
+    ///
+    /// [`PostgresCanonicalReader::open_with_reorg_policy`] also requires an
+    /// exact window.
     pub min_reorg_window_blocks: u32,
     /// Refuses a store whose block history starts above this height, as one
     /// built from a checkpoint does.
@@ -324,7 +327,6 @@ struct PostgresCanonicalShared {
     catalog: tokio::sync::Mutex<Arc<SettledSegmentCatalog>>,
     network: Network,
     require_raw_blobs: bool,
-    min_reorg_window_blocks: u32,
     cursor_auth_key: [u8; 32],
     admission: Arc<StoreAdmission>,
     /// Newest tree-state verification record this reader has observed.
@@ -336,6 +338,26 @@ pub struct PostgresCanonicalReader {
     shared: Arc<PostgresCanonicalShared>,
 }
 
+fn require_reader_window(
+    stored: u32,
+    minimum: u32,
+    policy: Option<zinder_store::CanonicalReorgPolicy>,
+) -> Result<(), PostgresStoreError> {
+    if stored < minimum {
+        return Err(PostgresStoreError::admission(format!(
+            "store reorg_window_blocks {stored} < required {minimum}"
+        )));
+    }
+    if let Some(expected) = policy.map(zinder_store::CanonicalReorgPolicy::reorg_window_blocks)
+        && stored != expected
+    {
+        return Err(PostgresStoreError::admission(format!(
+            "store reorg_window_blocks {stored} != configured {expected}"
+        )));
+    }
+    Ok(())
+}
+
 impl PostgresCanonicalReader {
     /// Validates reader pool and TLS settings without opening network connections.
     pub fn validate_config(config: &PostgresReaderConfig) -> Result<(), PostgresStoreError> {
@@ -344,8 +366,34 @@ impl PostgresCanonicalReader {
     }
 
     /// Opens the pool, verifies schema identity and READY admission, and captures an initial snapshot.
+    ///
+    /// The reader adopts the reorg window the store holds at open, which must
+    /// be at least `config.min_reorg_window_blocks`. A refresh that finds a
+    /// raised window fails with [`PostgresStoreError::AdmissionRefused`], and
+    /// so does every later call until a new reader opens.
     pub async fn open(
         config: PostgresReaderConfig,
+    ) -> Result<(Self, PostgresCanonicalSnapshot, PostgresWriterFenceStatus), PostgresStoreError>
+    {
+        Self::open_admitting(config, None).await
+    }
+
+    /// Opens like [`Self::open`], but admits only a store whose reorg window
+    /// equals `reorg_policy`'s.
+    ///
+    /// Serving roles use this so they never serve a store whose window
+    /// differs from the one they are configured with.
+    pub async fn open_with_reorg_policy(
+        config: PostgresReaderConfig,
+        reorg_policy: zinder_store::CanonicalReorgPolicy,
+    ) -> Result<(Self, PostgresCanonicalSnapshot, PostgresWriterFenceStatus), PostgresStoreError>
+    {
+        Self::open_admitting(config, Some(reorg_policy)).await
+    }
+
+    async fn open_admitting(
+        config: PostgresReaderConfig,
+        reorg_policy: Option<zinder_store::CanonicalReorgPolicy>,
     ) -> Result<(Self, PostgresCanonicalSnapshot, PostgresWriterFenceStatus), PostgresStoreError>
     {
         let pool = PostgresClientPool::new_async(config.pool).await?;
@@ -370,12 +418,11 @@ impl PostgresCanonicalReader {
                 "raw block retention is disabled in store_metadata while require_raw_blobs is set",
             ));
         }
-        if init.reorg_window_blocks < config.min_reorg_window_blocks {
-            return Err(PostgresStoreError::admission(format!(
-                "store reorg_window_blocks {} < required {}",
-                init.reorg_window_blocks, config.min_reorg_window_blocks
-            )));
-        }
+        require_reader_window(
+            init.reorg_window_blocks,
+            config.min_reorg_window_blocks,
+            reorg_policy,
+        )?;
         require_stored_history(
             (
                 config.required_history_from,
@@ -393,7 +440,6 @@ impl PostgresCanonicalReader {
             catalog: tokio::sync::Mutex::new(Arc::clone(&init.catalog)),
             network: config.expected_network,
             require_raw_blobs: config.require_raw_blobs,
-            min_reorg_window_blocks: config.min_reorg_window_blocks,
             cursor_auth_key: init.cursor_auth_key,
             admission: init.admission.ok_or_else(|| {
                 PostgresStoreError::admission("READY store has no admission state")
@@ -459,12 +505,6 @@ impl PostgresCanonicalReader {
             return Err(PostgresStoreError::admission(
                 "raw block retention is disabled in store_metadata while require_raw_blobs is set",
             ));
-        }
-        if state.reorg_window_blocks < self.shared.min_reorg_window_blocks {
-            return Err(PostgresStoreError::admission(format!(
-                "store reorg_window_blocks {} < required {}",
-                state.reorg_window_blocks, self.shared.min_reorg_window_blocks
-            )));
         }
         if state.cursor_auth_key != self.shared.cursor_auth_key {
             return Err(PostgresStoreError::admission(
@@ -1661,45 +1701,46 @@ impl PostgresCanonicalSnapshot {
         Ok((blocks, header))
     }
 
-    /// Reads completed subtree roots across a contiguous range bounded by `visible_tip_height`.
+    /// Reads the completed subtree roots `range` requests, ascending.
+    ///
+    /// The page ends at the last root the pinned tip completed. A root that
+    /// completed below the retained history is
+    /// [`PostgresStoreError::SubtreeRootUnavailable`]. A covered root, or its
+    /// completing header, that storage lacks is
+    /// [`PostgresStoreError::PublicationRefused`].
     pub async fn subtree_roots(
         &self,
         range: SubtreeRootRange,
     ) -> Result<Vec<SubtreeRootArtifact>, PostgresStoreError> {
         let proto_i16 = protocol_to_i16(range.protocol)?;
-        let start_idx = u32_to_i32(range.start_index.value(), "start_index")?;
-        let max_count_i64 = i64::from(range.max_entries.get());
+        let page = SubtreeRootPage::new(
+            range,
+            self.history_predecessor
+                .tip_metadata()
+                .completed_subtree_count(range.protocol),
+            self.chain_epoch
+                .tip_metadata
+                .completed_subtree_count(range.protocol),
+        );
+        let bounds = page.sql_bounds()?;
         let schema = self.schema().to_owned();
         let pin = self.snapshot_pin();
         let tip_i64 = i64::from(pin.tip.height.value());
-        let protocol = range.protocol;
-        // Construction loads the roots the retained history completes, so a
-        // root below the history predecessor's count is unavailable, and any
-        // other absent root is damage.
-        let coverage_start = self
-            .history_predecessor
-            .tip_metadata()
-            .completed_subtree_count(protocol);
-        let completed_through = self
-            .chain_epoch
-            .tip_metadata
-            .completed_subtree_count(protocol)
-            .min(
-                range
-                    .start_index
-                    .value()
-                    .saturating_add(range.max_entries.get()),
-            );
 
         self.shared
             .pool
             .with_read_transaction("reading postgres subtree_root range", move |txn| Box::pin(async move {
+                let Some((start_idx, end_idx)) = bounds else {
+                    verify_pinned_branch_in_txn(&txn, &schema, &pin).await?;
+                    return Ok((txn, Vec::new()));
+                };
                 let sql = format!(
                     "SELECT sr.subtree_index, sr.root_hash, sr.completing_height, bh.block_hash \
                      FROM {schema}.subtree_root sr \
-                     JOIN {schema}.block_header bh ON bh.height = sr.completing_height \
-                     WHERE sr.protocol = $1 AND sr.subtree_index >= $2 AND sr.completing_height <= $3 \
-                     ORDER BY sr.subtree_index ASC LIMIT $4"
+                     LEFT JOIN {schema}.block_header bh ON bh.height = sr.completing_height \
+                     WHERE sr.protocol = $1 AND sr.subtree_index >= $2 AND sr.subtree_index < $3 \
+                       AND sr.completing_height <= $4 \
+                     ORDER BY sr.subtree_index ASC"
                 );
                 let ((), rows) = tokio::try_join!(
                     verify_pinned_branch_in_txn(&txn, &schema, &pin),
@@ -1709,8 +1750,8 @@ impl PostgresCanonicalSnapshot {
                             &[
                                 (&proto_i16, Type::INT2),
                                 (&start_idx, Type::INT4),
+                                (&end_idx, Type::INT4),
                                 (&tip_i64, Type::INT8),
-                                (&max_count_i64, Type::INT8),
                             ],
                         )
                         .await
@@ -1718,12 +1759,12 @@ impl PostgresCanonicalSnapshot {
                     },
                 )?;
 
-                let out = decode_contiguous_subtree_roots(
-                    &rows,
-                    protocol,
-                    range.start_index.value(),
-                    (coverage_start, completed_through),
-                )?;
+                let out = page.decode(rows.iter().map(|row| StoredSubtreeRoot {
+                    subtree_index: row.get(0),
+                    root_hash: row.get(1),
+                    completing_height: row.get(2),
+                    completing_block_hash: row.get(3),
+                }))?;
                 Ok((txn, out))
             }))
             .await
@@ -3006,6 +3047,9 @@ fn encode_live_unary_compact_block(
 struct StoreAdmission {
     generation: Arc<str>,
     wal_lsn: String,
+    /// Reorg window the reader opened with. The writer can raise it in place
+    /// without a new epoch, and a raised store needs a new reader.
+    reorg_window_blocks: u32,
 }
 
 struct AdmittedStoreState {
@@ -3031,72 +3075,135 @@ enum CatalogRead {
     Refresh(Arc<SettledSegmentCatalog>, Arc<StoreAdmission>),
 }
 
-/// Decodes subtree root rows ordered from `start_index`, requiring each index
-/// in turn and every index below `completed_through`.
+/// One stored subtree-root row and its completing header's hash, if present.
+struct StoredSubtreeRoot<'a> {
+    subtree_index: i32,
+    root_hash: &'a [u8],
+    completing_height: i64,
+    completing_block_hash: Option<&'a [u8]>,
+}
+
+/// The subtree roots one read must return.
 ///
-/// A missing index below `coverage_start` is a root whose completing block
-/// lies below the retained history, so it fails with
-/// [`PostgresStoreError::SubtreeRootUnavailable`]. A missing index at or above
-/// it is a damaged store.
-fn decode_contiguous_subtree_roots(
-    rows: &[Row],
+/// The page covers indices `start..end`, ending at the last root the pinned
+/// tip completed. Indices below `coverage_start` completed at or before the
+/// history predecessor, so the store holds no row for them.
+#[derive(Clone, Copy, Debug)]
+struct SubtreeRootPage {
     protocol: ShieldedProtocol,
-    start_index: u32,
-    (coverage_start, completed_through): (u32, u32),
-) -> Result<Vec<SubtreeRootArtifact>, PostgresStoreError> {
-    let missing = |subtree_index: u32| {
-        if subtree_index < coverage_start {
-            PostgresStoreError::SubtreeRootUnavailable {
+    start: u32,
+    end: u32,
+    coverage_start: u32,
+}
+
+impl SubtreeRootPage {
+    fn new(range: SubtreeRootRange, coverage_start: u32, completed_count: u32) -> Self {
+        let start = range.start_index.value();
+        let end = start
+            .saturating_add(range.max_entries.get())
+            .min(completed_count)
+            .max(start);
+        Self {
+            protocol: range.protocol,
+            start,
+            end,
+            coverage_start,
+        }
+    }
+
+    /// Returns the SQL index bounds, or `None` for an empty page.
+    fn sql_bounds(self) -> Result<Option<(i32, i32)>, PostgresStoreError> {
+        if self.start == self.end {
+            return Ok(None);
+        }
+        Ok(Some((
+            u32_to_i32(self.start, "start_index")?,
+            u32_to_i32(self.end, "end_index")?,
+        )))
+    }
+
+    /// Requires one row for each index of the page, in ascending order.
+    fn decode<'a>(
+        self,
+        rows: impl IntoIterator<Item = StoredSubtreeRoot<'a>>,
+    ) -> Result<Vec<SubtreeRootArtifact>, PostgresStoreError> {
+        let protocol = self.protocol;
+        let mut out = Vec::new();
+        let mut expected = self.start;
+        for row in rows {
+            if expected == self.end {
+                break;
+            }
+            let index = u32::try_from(row.subtree_index).map_err(|_| {
+                PostgresStoreError::corrupt(ArtifactFamily::SubtreeRoot, "negative subtree_index")
+            })?;
+            if index != expected {
+                return Err(self.missing_root(expected));
+            }
+            let completing_height = BlockHeight::new(i64_to_u32(
+                row.completing_height,
+                ArtifactFamily::SubtreeRoot,
+                "completing_height",
+            )?);
+            let Some(completing_hash) = row.completing_block_hash else {
+                return Err(self.missing_header(index, completing_height));
+            };
+            out.push(SubtreeRootArtifact {
                 protocol,
+                subtree_index: SubtreeRootIndex::new(index),
+                root_hash: SubtreeRootHash::from_bytes(slice_to_array32(
+                    row.root_hash,
+                    ArtifactFamily::SubtreeRoot,
+                    "root_hash",
+                )?),
+                completing_block_height: completing_height,
+                completing_block_hash: BlockHash::from_bytes(slice_to_array32(
+                    completing_hash,
+                    ArtifactFamily::SubtreeRoot,
+                    "completing_block_hash",
+                )?),
+            });
+            expected = expected.saturating_add(1);
+        }
+        if expected < self.end {
+            return Err(self.missing_root(expected));
+        }
+        Ok(out)
+    }
+
+    fn missing_root(self, subtree_index: u32) -> PostgresStoreError {
+        self.unavailable_or(subtree_index, || {
+            format!(
+                "advertised {:?} subtree root {subtree_index} is absent",
+                self.protocol
+            )
+        })
+    }
+
+    fn missing_header(self, subtree_index: u32, height: BlockHeight) -> PostgresStoreError {
+        self.unavailable_or(subtree_index, || {
+            format!(
+                "header at height {} completing advertised {:?} subtree root {subtree_index} is absent",
+                height.value(),
+                self.protocol
+            )
+        })
+    }
+
+    fn unavailable_or(
+        self,
+        subtree_index: u32,
+        publication_reason: impl FnOnce() -> String,
+    ) -> PostgresStoreError {
+        if subtree_index < self.coverage_start {
+            PostgresStoreError::SubtreeRootUnavailable {
+                protocol: self.protocol,
                 subtree_index,
             }
         } else {
-            PostgresStoreError::corrupt(
-                ArtifactFamily::SubtreeRoot,
-                format!(
-                    "{protocol:?} subtree root {subtree_index} is absent within the retained history"
-                ),
-            )
+            PostgresStoreError::publication(publication_reason())
         }
-    };
-    let mut out = Vec::with_capacity(rows.len());
-    let mut expected_idx = start_index;
-    for row in rows {
-        let raw_idx: i32 = row.get(0);
-        let idx_u32 = u32::try_from(raw_idx).map_err(|_| {
-            PostgresStoreError::corrupt(ArtifactFamily::SubtreeRoot, "negative subtree_index")
-        })?;
-        if idx_u32 != expected_idx {
-            return Err(missing(expected_idx));
-        }
-        expected_idx = expected_idx.saturating_add(1);
-        let root_raw: &[u8] = row.get(1);
-        let completing_h = BlockHeight::new(i64_to_u32(
-            row.get(2),
-            ArtifactFamily::SubtreeRoot,
-            "completing_height",
-        )?);
-        let completing_hash_raw: &[u8] = row.get(3);
-        out.push(SubtreeRootArtifact {
-            protocol,
-            subtree_index: SubtreeRootIndex::new(idx_u32),
-            root_hash: SubtreeRootHash::from_bytes(slice_to_array32(
-                root_raw,
-                ArtifactFamily::SubtreeRoot,
-                "root_hash",
-            )?),
-            completing_block_height: completing_h,
-            completing_block_hash: BlockHash::from_bytes(slice_to_array32(
-                completing_hash_raw,
-                ArtifactFamily::SubtreeRoot,
-                "completing_block_hash",
-            )?),
-        });
     }
-    if expected_idx < completed_through {
-        return Err(missing(expected_idx));
-    }
-    Ok(out)
 }
 
 fn admission_metadata_sql(schema: &str) -> String {
@@ -3173,7 +3280,7 @@ async fn load_admitted_state(
                             schema: schema_owned,
                         });
                     }
-                    if ready_store_generation(&row)? != admission.generation.as_ref() {
+                    if let Some(error) = admission.mismatch(&row)? {
                         if row.get::<_, bool>("standby_behind_admission") {
                             return Err(PostgresStoreError::StoreNotReady {
                                 schema: schema_owned,
@@ -3182,7 +3289,6 @@ async fn load_admitted_state(
                         if row.get::<_, bool>("on_standby") {
                             return Ok((txn, None));
                         }
-                        let error = store_generation_changed();
                         admission_pool.latch_admission_refusal(&error);
                         return Err(error);
                     }
@@ -3226,6 +3332,7 @@ async fn load_ready_catalog(
             refresh_segment_catalog(txn, schema, catalog, epoch_id, sealed_tip).await?
         } else {
             state.admission = Some(Arc::new(StoreAdmission {
+                reorg_window_blocks: state.reorg_window_blocks,
                 generation: Arc::from(ready_store_generation(row)?),
                 wal_lsn: row
                     .get::<_, Option<String>>("admission_lsn")
@@ -3272,16 +3379,15 @@ async fn confirm_standby_replacement(
                 .map_err(|err| PostgresStoreError::sql("checking standby replay position", &err))?
                 .get(0);
             let sql = format!(
-                "SELECT canonical_identity FROM {schema}.store_metadata WHERE id = 1 AND ready",
+                "SELECT canonical_identity, reorg_window_blocks FROM {schema}.store_metadata WHERE id = 1 AND ready",
             );
             if !behind
                 && let Some(row) = txn
                     .query_typed_opt(&sql, &[])
                     .await
-                    .map_err(|err| PostgresStoreError::sql("confirming standby generation", &err))?
-                && ready_store_generation(&row)? != admission.generation.as_ref()
+                    .map_err(|err| PostgresStoreError::sql("confirming standby admission", &err))?
+                && let Some(error) = admission.mismatch(&row)?
             {
-                let error = store_generation_changed();
                 admission_pool.latch_admission_refusal(&error);
                 return Err(error);
             }
@@ -3301,8 +3407,23 @@ pub(crate) fn ready_store_generation(row: &Row) -> Result<&str, PostgresStoreErr
         })
 }
 
-fn store_generation_changed() -> PostgresStoreError {
-    PostgresStoreError::admission("canonical store generation changed while the reader was open")
+impl StoreAdmission {
+    // A standby must confirm either mismatch against a fresh snapshot after
+    // replay reaches the opening LSN. A raise need not change the generation.
+    fn mismatch(&self, row: &Row) -> Result<Option<PostgresStoreError>, PostgresStoreError> {
+        if ready_store_generation(row)? != self.generation.as_ref() {
+            return Ok(Some(PostgresStoreError::admission(
+                "canonical store generation changed while the reader was open",
+            )));
+        }
+        let stored = row.get::<_, i32>("reorg_window_blocks");
+        Ok((i64::from(stored) != i64::from(self.reorg_window_blocks)).then(|| {
+            PostgresStoreError::admission(format!(
+                "store reorg_window_blocks changed from {} to {stored} while the reader was open",
+                self.reorg_window_blocks
+            ))
+        }))
+    }
 }
 
 async fn refresh_segment_catalog(
@@ -5129,5 +5250,157 @@ mod tests {
         cache.insert(key, oversized);
         assert!(cache.get(key).is_none());
         assert!(cache.get(other_store).is_some());
+    }
+
+    const ROOT: [u8; 32] = [7; 32];
+    const HEADER: [u8; 32] = [9; 32];
+
+    fn page(start: u32, max_entries: u32, coverage_start: u32, completed: u32) -> SubtreeRootPage {
+        SubtreeRootPage::new(
+            SubtreeRootRange::new(
+                ShieldedProtocol::Orchard,
+                SubtreeRootIndex::new(start),
+                NonZeroU32::new(max_entries).unwrap_or(NonZeroU32::MIN),
+            ),
+            coverage_start,
+            completed,
+        )
+    }
+
+    fn stored(indices: &[i32]) -> Vec<StoredSubtreeRoot<'static>> {
+        indices
+            .iter()
+            .map(|&subtree_index| StoredSubtreeRoot {
+                subtree_index,
+                root_hash: &ROOT,
+                completing_height: i64::from(subtree_index) + 10,
+                completing_block_hash: Some(&HEADER),
+            })
+            .collect()
+    }
+
+    fn served_indices(roots: &[SubtreeRootArtifact]) -> Vec<u32> {
+        roots
+            .iter()
+            .map(|root| root.subtree_index.value())
+            .collect()
+    }
+
+    fn is_publication_refused(
+        decoded: &Result<Vec<SubtreeRootArtifact>, PostgresStoreError>,
+    ) -> bool {
+        matches!(decoded, Err(PostgresStoreError::PublicationRefused { .. }))
+    }
+
+    fn is_unavailable_at(
+        decoded: &Result<Vec<SubtreeRootArtifact>, PostgresStoreError>,
+        index: u32,
+    ) -> bool {
+        matches!(
+            decoded,
+            Err(PostgresStoreError::SubtreeRootUnavailable {
+                protocol: ShieldedProtocol::Orchard,
+                subtree_index,
+            }) if *subtree_index == index
+        )
+    }
+
+    #[test]
+    fn subtree_root_page_serves_every_covered_root() -> Result<(), PostgresStoreError> {
+        let roots = page(0, 4, 0, 4).decode(stored(&[0, 1, 2, 3]))?;
+        assert_eq!(served_indices(&roots), [0, 1, 2, 3]);
+        assert!(roots.iter().all(|root| {
+            root.root_hash == SubtreeRootHash::from_bytes(ROOT)
+                && root.completing_block_hash == BlockHash::from_bytes(HEADER)
+                && root.protocol == ShieldedProtocol::Orchard
+        }));
+        assert_eq!(roots[1].completing_block_height, BlockHeight::new(11));
+        Ok(())
+    }
+
+    #[test]
+    fn subtree_root_page_ends_at_the_pinned_completed_count() -> Result<(), PostgresStoreError> {
+        let bounded = page(1, 1_024, 0, 3);
+        assert_eq!(bounded.sql_bounds()?, Some((1, 3)));
+        // Rows past the completed count belong to a later tip.
+        let roots = bounded.decode(stored(&[1, 2, 3, 4]))?;
+        assert_eq!(served_indices(&roots), [1, 2]);
+
+        let requested = page(0, 2, 0, 5);
+        assert_eq!(requested.sql_bounds()?, Some((0, 2)));
+        assert_eq!(
+            served_indices(&requested.decode(stored(&[0, 1, 2]))?),
+            [0, 1]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn subtree_root_page_at_or_past_the_completed_count_is_empty() -> Result<(), PostgresStoreError>
+    {
+        for start in [3, 4, 0x8000_0000, u32::MAX] {
+            let past = page(start, 1_024, 0, 3);
+            assert_eq!(past.sql_bounds()?, None, "start {start}");
+            assert!(past.decode(stored(&[]))?.is_empty(), "start {start}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_missing_covered_subtree_root_is_refused_publication() {
+        for (case, rows) in [
+            ("leading", stored(&[1, 2, 3])),
+            ("middle", stored(&[0, 1, 3])),
+            ("suffix", stored(&[0, 1, 2])),
+        ] {
+            assert!(
+                is_publication_refused(&page(0, 4, 0, 4).decode(rows)),
+                "{case} gap"
+            );
+        }
+        assert!(
+            is_publication_refused(&page(2, 1, 0, 4).decode(stored(&[]))),
+            "sole root"
+        );
+    }
+
+    #[test]
+    fn a_missing_completing_header_of_a_covered_root_is_refused_publication() {
+        let mut rows = stored(&[0, 1, 2]);
+        rows[1].completing_block_hash = None;
+        assert!(is_publication_refused(&page(0, 3, 0, 3).decode(rows)));
+    }
+
+    #[test]
+    fn checkpointed_coverage_separates_uncovered_from_damaged_roots() {
+        // The history predecessor completed roots 0 and 1.
+        assert!(is_unavailable_at(
+            &page(0, 4, 2, 4).decode(stored(&[2, 3])),
+            0
+        ));
+        assert!(is_unavailable_at(
+            &page(1, 3, 2, 4).decode(stored(&[2, 3])),
+            1
+        ));
+        assert!(is_publication_refused(
+            &page(1, 3, 2, 4).decode(stored(&[1, 3]))
+        ));
+        assert!(is_publication_refused(
+            &page(2, 2, 2, 4).decode(stored(&[2]))
+        ));
+
+        let mut uncovered_header = stored(&[1, 2]);
+        uncovered_header[0].completing_block_hash = None;
+        assert!(is_unavailable_at(
+            &page(1, 2, 2, 3).decode(uncovered_header),
+            1
+        ));
+    }
+
+    #[test]
+    fn checkpointed_coverage_serves_its_covered_roots() -> Result<(), PostgresStoreError> {
+        let roots = page(2, 1_024, 2, 4).decode(stored(&[2, 3]))?;
+        assert_eq!(served_indices(&roots), [2, 3]);
+        Ok(())
     }
 }

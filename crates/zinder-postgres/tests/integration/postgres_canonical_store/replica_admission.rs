@@ -95,23 +95,13 @@ async fn check_replica_admission(
     unrelated
         .batch_execute("BEGIN; CREATE TEMP TABLE admission_unrelated (id int)")
         .await?;
-    let mut primary_url = url::Url::parse(env.write_url.expose_secret())?;
-    let primary_addr = address(&primary_url).await?;
-    let standby_addr = address(&url::Url::parse(standby_url)?).await?;
-    let proxy = TcpListener::bind("127.0.0.1:0").await?;
-    primary_url.set_host(Some("127.0.0.1"))?;
-    primary_url
-        .set_port(Some(proxy.local_addr()?.port()))
-        .map_err(|()| eyre!("invalid proxy port"))?;
-    let (backend, route) = watch::channel(primary_addr);
-    let proxy_task = tokio::spawn(relay(proxy, route));
-    let config = PostgresReaderConfig {
-        pool: PostgresPoolConfig::new(
-            SecretString::from(primary_url.to_string()),
-            &env.schema_name,
-        ),
-        ..env.reader_config(Network::ZcashRegtest, false)
-    };
+    let ProxiedReader {
+        config,
+        backend,
+        primary_addr,
+        standby_addr,
+        task: proxy_task,
+    } = ProxiedReader::start(env, standby_url).await?;
     let outcome = async {
         let (old_reader, old_snapshot, _) = PostgresCanonicalReader::open(config.clone()).await?;
         let old_mempool = old_reader.mempool_reader();
@@ -159,6 +149,180 @@ async fn check_replica_admission(
     proxy_task.abort();
     unrelated_task.abort();
     outcome
+}
+
+/// Reader configuration whose connections a local proxy routes to the
+/// primary or to the standby.
+struct ProxiedReader {
+    config: PostgresReaderConfig,
+    backend: watch::Sender<SocketAddr>,
+    primary_addr: SocketAddr,
+    standby_addr: SocketAddr,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl ProxiedReader {
+    async fn start(env: &PostgresTestEnv, standby_url: &str) -> Result<Self> {
+        let mut primary_url = url::Url::parse(env.write_url.expose_secret())?;
+        let primary_addr = address(&primary_url).await?;
+        let standby_addr = address(&url::Url::parse(standby_url)?).await?;
+        let proxy = TcpListener::bind("127.0.0.1:0").await?;
+        primary_url.set_host(Some("127.0.0.1"))?;
+        primary_url
+            .set_port(Some(proxy.local_addr()?.port()))
+            .map_err(|()| eyre!("invalid proxy port"))?;
+        let (backend, route) = watch::channel(primary_addr);
+        let task = tokio::spawn(relay(proxy, route));
+        let config = PostgresReaderConfig {
+            pool: PostgresPoolConfig::new(
+                SecretString::from(primary_url.to_string()),
+                &env.schema_name,
+            ),
+            ..env.reader_config(Network::ZcashRegtest, false)
+        };
+        Ok(Self {
+            config,
+            backend,
+            primary_addr,
+            standby_addr,
+            task,
+        })
+    }
+}
+
+/// A standby replaying WAL from before a reorg window raise keeps the
+/// refresh retryable, and a caught-up standby confirms a later raise.
+pub(super) async fn verify_standby_reorg_window_raise(
+    env: &PostgresTestEnv,
+    standby_url: &str,
+) -> Result<()> {
+    let (primary, primary_task) = connect(env.write_url.expose_secret()).await?;
+    let (mut standby, standby_task) = connect(standby_url).await?;
+    let writer = rebuild_catalog_fixture(env, 4, 28, 2, CURSOR_AUTH_KEY).await?;
+    writer.release_lease().await?;
+    // The view blocks after the standby takes its snapshot but before it
+    // samples the replay position. WAL replay itself never takes this lock.
+    let schema = &env.schema_name;
+    primary
+        .batch_execute(&format!(
+            "ALTER TABLE {schema}.store_metadata RENAME TO metadata_rows;
+             CREATE VIEW {schema}.store_metadata AS SELECT * FROM {schema}.metadata_rows
+             WHERE NOT pg_is_in_recovery() OR pg_advisory_xact_lock_shared(
+                 '{schema}.metadata_rows'::regclass::oid::bigint
+             ) IS NOT NULL"
+        ))
+        .await?;
+    wait_for_replay(&primary, &standby).await?;
+    standby.execute("SELECT pg_wal_replay_pause()", &[]).await?;
+    let outcome = check_standby_reorg_window_raise(env, standby_url, &primary, &mut standby).await;
+    let resumed = standby.execute("SELECT pg_wal_replay_resume()", &[]).await;
+    primary_task.abort();
+    standby_task.abort();
+    resumed?;
+    outcome
+}
+
+async fn check_standby_reorg_window_raise(
+    env: &PostgresTestEnv,
+    standby_url: &str,
+    primary: &tokio_postgres::Client,
+    standby: &mut tokio_postgres::Client,
+) -> Result<()> {
+    wait_for_pause(standby).await?;
+    raise_reorg_window(env, 5).await?;
+    let proxy = ProxiedReader::start(env, standby_url).await?;
+    let outcome = async {
+        let (reader, original, _) = PostgresCanonicalReader::open_with_reorg_policy(
+            proxy.config.clone(),
+            CanonicalReorgPolicy::new(5)?,
+        )
+        .await?;
+        proxy.backend.send_replace(proxy.standby_addr);
+        for _ in 0..3 {
+            let refresh = refresh_after_switch(&reader).await;
+            eyre::ensure!(
+                matches!(refresh, Err(PostgresStoreError::StoreNotReady { .. })),
+                "a standby still showing the window from before the raise must stay retryable: {:?}",
+                refresh.err(),
+            );
+        }
+        proxy.backend.send_replace(proxy.primary_addr);
+        let _ = refresh_after_switch(&reader).await?;
+
+        proxy.backend.send_replace(proxy.standby_addr);
+        replay_during_window_refresh(&env.schema_name, primary, standby, &reader).await?;
+        let (recovered, _) = reader.refresh_snapshot().await?;
+        assert_eq!(recovered.chain_epoch(), original.chain_epoch());
+        original.validate_pin().await?;
+
+        raise_reorg_window(env, 7).await?;
+        wait_for_replay(primary, standby).await?;
+        for _ in 0..2 {
+            eyre::ensure!(
+                matches!(
+                    refresh_after_switch(&reader).await,
+                    Err(PostgresStoreError::AdmissionRefused { .. })
+                ),
+                "a caught-up standby must confirm the raise",
+            );
+        }
+        Ok(())
+    }
+    .await;
+    proxy.task.abort();
+    outcome
+}
+
+async fn replay_during_window_refresh(
+    schema: &str,
+    primary: &tokio_postgres::Client,
+    standby: &mut tokio_postgres::Client,
+    reader: &PostgresCanonicalReader,
+) -> Result<()> {
+    let lock = standby.transaction().await?;
+    let pid = lock
+        .query_one(
+            &format!(
+                "SELECT pg_backend_pid(), pg_advisory_xact_lock(
+                    '{schema}.metadata_rows'::regclass::oid::bigint
+                )"
+            ),
+            &[],
+        )
+        .await?
+        .get(0);
+    let advance = async {
+        wait_for_lock_waiter(&lock, pid).await?;
+        lock.execute("SELECT pg_wal_replay_resume()", &[]).await?;
+        wait_for_replay(primary, lock.client()).await?;
+        lock.rollback().await?;
+        Ok::<(), eyre::Report>(())
+    };
+    let refresh = async {
+        let stale_window = refresh_after_switch(reader).await;
+        eyre::ensure!(
+            matches!(stale_window, Err(PostgresStoreError::StoreNotReady { .. })),
+            "a stale window after replay must stay retryable: {:?}",
+            stale_window.err()
+        );
+        Ok(())
+    };
+    tokio::try_join!(advance, refresh)?;
+    Ok(())
+}
+
+async fn raise_reorg_window(env: &PostgresTestEnv, blocks: u32) -> Result<()> {
+    PostgresCanonicalWriter::open_ready(
+        env.writer_config("reorg-raise", 2, Duration::from_secs(30)),
+        Network::ZcashRegtest,
+        RawBlobRetention::None,
+        CanonicalReorgPolicy::new(blocks)?,
+        &sample_regtest_upgrade_activations(),
+    )
+    .await?
+    .release_lease()
+    .await?;
+    Ok(())
 }
 
 async fn wait_for_pause(standby: &tokio_postgres::Client) -> Result<()> {

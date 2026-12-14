@@ -230,11 +230,14 @@ async fn open_chain_index_pair(
         query_config.network,
         &postgres.reader,
         &postgres.segment_store,
-        query_config.canonical_reorg_policy,
         &query_config.canonical_requirements(),
     )?;
     let (pg_reader, snapshot, fence) = tokio::select! {
-        opened = open_postgres_canonical(&reader_config, serving_readiness) => {
+        opened = open_postgres_canonical(
+            &reader_config,
+            query_config.canonical_reorg_policy,
+            serving_readiness,
+        ) => {
             opened.map_err(PostgresCanonicalFollowError::from)?
         }
         () = startup_cancel.cancelled() => {
