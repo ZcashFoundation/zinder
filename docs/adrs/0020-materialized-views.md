@@ -319,8 +319,11 @@ this one, or [ADR-0019](0019-explorer-plane.md) for Explorer paging.
 12. **Fee views use the same canonical facts before and after settlement.**
     [Canonical fee facts](../architecture/storage-backend.md#canonical-fee-facts)
     preserve each value's availability. Rebuild stores that predate them.
-    Views price logical actions at the block's network and height and resolve
-    spent outputs when a paid fee needs them. A total with an unknown
+    Views compute `logical_actions` and `zip317_conventional_fee_zat` in
+    `apply_block` from canonical transparent byte counts, the admitted
+    `NetworkUpgradeActivations`, and the block's network and height
+    ([ADR-0028](0028-zip317-revision-3-action-counting.md)), and resolve spent
+    outputs when a paid fee needs them. A total with an unknown
     contributor must be absent or explicitly labeled as a known subset with
     a count of unknown contributors. The bundled views omit incomplete
     paid totals and label partial conventional totals as known subsets.
@@ -542,6 +545,11 @@ observes in this layer.
   saturate the volume that ingest and wallet serving share.
 
 ## Revision history
+
+- 2026-12-14. Decision 12 updates fee and transaction views to compute
+  `logical_actions` and `zip317_conventional_fee_zat` in `apply_block` from
+  canonical transparent byte counts and the admitted `NetworkUpgradeActivations`
+  under [ADR-0028](0028-zip317-revision-3-action-counting.md).
 
 - 2026-12-13. Decisions 1 and 10 name the `explorer-materializer` role and its `[explorer_materializer]` section ([ADR-0027](0027-plugin-architecture.md) decision 16).
 - 2026-12-13. Decision 2 reads spent outputs from the canonical record persisted per block ([ADR-0027](0027-plugin-architecture.md) decision 9), replacing the materializer's own cache and producing-block fallback.

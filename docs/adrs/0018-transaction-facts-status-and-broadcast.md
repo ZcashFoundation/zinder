@@ -120,6 +120,11 @@ matched substrings of node messages broke whenever the wording changed.
     `zinder_core::transaction_fee_zat` and the conventional fee from
     `zinder_core::zip317_conventional_fee_zat`. The shared derivations give
     views and request handlers the same fee from the same facts.
+    `zip317_conventional_fee_zat` derives `logical_actions` from the
+    writer-admitted `NetworkUpgradeActivations` and height under
+    [ADR-0028](0028-zip317-revision-3-action-counting.md), while
+    `zip317_marginal_fee_zat` keeps the `(Network, BlockHeight)` ZIP 2009
+    schedule.
     [Explorer fees](../architecture/explorer-plane.md#fees) specifies when
     each fee is known and how transactions are priced.
 13. **Every transparent address index keys a coin by its lock.**
@@ -235,6 +240,12 @@ with their retry rules are in
   short outputs, and understates it for multisig inputs and long scripts.
 
 ## Revision history
+
+- 2026-12-14. Decision 12 aligns conventional-fee action counting with
+  [ADR-0028](0028-zip317-revision-3-action-counting.md), deriving
+  `logical_actions` from `(NetworkUpgradeActivations, BlockHeight)` instead of
+  persisting it in `CanonicalFeeFacts` while keeping the `(Network, BlockHeight)`
+  marginal-fee schedule.
 
 - 2026-12-11. Decision 9 adds the status-only selector on `WalletQuery.Transaction` ([#810](https://github.com/ZcashFoundation/zinder/issues/810)), advertised as `wallet.read.transaction_status_v1` at `contract_revision` 19. A status watcher on a store that follows a pruned node no longer retries `TRANSACTION_BODY_UNAVAILABLE` without end. Answering the existing request with the mined arm and no bytes was rejected, because clients at revision 18 accept that shape and would not fail closed. The full lookup keeps whole-lookup unavailability and its retry classification.
 
