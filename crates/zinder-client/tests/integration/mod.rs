@@ -1,4 +1,5 @@
 mod address_lock_hash;
+mod call_deadline;
 mod capability_coverage;
 mod chain_event_resume;
 mod error_reason_roundtrip;

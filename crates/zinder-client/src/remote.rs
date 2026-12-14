@@ -89,8 +89,8 @@ pub struct RemoteOpenOptions {
 /// Optional transport and read retry settings for [`RemoteChainIndex`] and
 /// [`ExplorerIndex`].
 ///
-/// The default uses system TLS roots, a direct connection, and one attempt
-/// per RPC.
+/// The default uses system TLS roots, a direct connection, one attempt per
+/// RPC, and a 60-second deadline for each read and stream opening.
 #[derive(Clone, Default)]
 #[must_use]
 pub struct RemoteClientOptions {
@@ -99,6 +99,7 @@ pub struct RemoteClientOptions {
     tls_spki_pin: Option<[u8; 32]>,
     socks5_proxy: Option<String>,
     retry_reads: bool,
+    call_deadline: Option<Duration>,
 }
 
 impl RemoteClientOptions {
@@ -144,6 +145,53 @@ impl RemoteClientOptions {
         self.retry_reads = true;
         self
     }
+
+    /// Bound each read attempt and each stream opening to `deadline`, in
+    /// place of the 60-second default.
+    ///
+    /// An attempt that has no response by the deadline, or a stream whose
+    /// server has not started it, fails with
+    /// [`IndexerError::DeadlineExceeded`] and
+    /// [`RetryPolicy::RetryWithBackoff`]. With
+    /// [`with_read_retries`](Self::with_read_retries), the read retries like
+    /// any other retryable failure. The deadline does not bound a stream after
+    /// it opens, nor a broadcast. A zero deadline fails when the handle is
+    /// built.
+    pub const fn with_call_deadline(mut self, deadline: Duration) -> Self {
+        self.call_deadline = Some(deadline);
+        self
+    }
+
+    /// Returns the per-call deadline, refusing a zero one.
+    fn resolved_call_deadline(&self) -> Result<Duration, IndexerError> {
+        match self.call_deadline {
+            None => Ok(DEFAULT_CALL_DEADLINE),
+            Some(deadline) if deadline.is_zero() => Err(IndexerError::invalid_request(
+                "call deadline must be greater than zero",
+            )),
+            Some(deadline) => Ok(deadline),
+        }
+    }
+}
+
+/// Default deadline for one read attempt or stream opening. It is longer
+/// than the server's own bounds on a read, such as a forwarded node call, so
+/// a slow server's typed refusal arrives first.
+const DEFAULT_CALL_DEADLINE: Duration = Duration::from_mins(1);
+
+/// Runs one read attempt or stream opening, ending it with
+/// `DEADLINE_EXCEEDED` when it has no response by `deadline`.
+pub(super) async fn within_call_deadline<T>(
+    deadline: Duration,
+    call: impl Future<Output = Result<T, tonic::Status>>,
+) -> Result<T, tonic::Status> {
+    tokio::time::timeout(deadline, call)
+        .await
+        .unwrap_or_else(|_| {
+            Err(tonic::Status::deadline_exceeded(format!(
+                "no response within the {deadline:?} call deadline"
+            )))
+        })
 }
 
 #[derive(Clone)]
@@ -298,6 +346,7 @@ pub struct RemoteChainIndex {
     proxy: Option<Socks5Proxy>,
     network: Network,
     retry_reads: bool,
+    call_deadline: Duration,
     /// Capabilities every channel must advertise before a call uses it, as
     /// [`Self::connect_and_preflight`] records them. `None` for a lazy handle.
     required: Option<Arc<[Capability]>>,
@@ -394,6 +443,7 @@ impl RemoteChainIndex {
         options: RemoteOpenOptions,
         client_options: RemoteClientOptions,
     ) -> Result<Self, IndexerError> {
+        let call_deadline = client_options.resolved_call_deadline()?;
         let endpoint = tls::configure(
             build_endpoint(options.endpoint)?,
             client_options.tls_roots.as_ref(),
@@ -414,6 +464,7 @@ impl RemoteChainIndex {
             proxy,
             network: options.network,
             retry_reads: client_options.retry_reads,
+            call_deadline,
             required: None,
         })
     }
@@ -559,7 +610,12 @@ impl RemoteChainIndex {
         if self.retry_reads {
             let mut backoff = ReadBackoff::new();
             for _ in 1..MAX_READ_ATTEMPTS {
-                match invoke(slot.client(), request.clone()).await {
+                match within_call_deadline(
+                    self.call_deadline,
+                    invoke(slot.client(), request.clone()),
+                )
+                .await
+                {
                     Ok(response) => return Ok((slot, response)),
                     Err(status) => {
                         let Some(delay) =
@@ -581,7 +637,7 @@ impl RemoteChainIndex {
                 }
             }
         }
-        match invoke(slot.client(), request).await {
+        match within_call_deadline(self.call_deadline, invoke(slot.client(), request)).await {
             Ok(response) => Ok((slot, response)),
             Err(status) => Err(SlotRpcFailure::Status { slot, status }),
         }
@@ -1956,33 +2012,41 @@ impl ChainIndex for RemoteChainIndex {
             let admitted = self
                 .require_capabilities_channel(&[Capability::TransparentAddressChainEvents])
                 .await?;
-            let response = admitted
-                .client()
-                .wallet
-                .transparent_address_chain_events(Request::new(
-                    wallet::TransparentAddressChainEventsRequest {
-                        start: wire_start,
-                        family: wire_family,
-                        addresses: address_filter
-                            .into_iter()
-                            .map(|address| wallet::AddressLookup {
-                                selector: Some(wallet::address_lookup::Selector::Address(address)),
-                            })
-                            .collect(),
-                    },
-                ))
-                .await;
+            let response = within_call_deadline(
+                self.call_deadline,
+                admitted
+                    .client()
+                    .wallet
+                    .transparent_address_chain_events(Request::new(
+                        wallet::TransparentAddressChainEventsRequest {
+                            start: wire_start,
+                            family: wire_family,
+                            addresses: address_filter
+                                .into_iter()
+                                .map(|address| wallet::AddressLookup {
+                                    selector: Some(wallet::address_lookup::Selector::Address(
+                                        address,
+                                    )),
+                                })
+                                .collect(),
+                        },
+                    )),
+            )
+            .await;
             (admitted, response)
         } else {
             let admitted = self.admitted_channel().await?;
-            let response = admitted
-                .client()
-                .chain
-                .chain_events(Request::new(chain::ChainEventsRequest {
-                    start: wire_start,
-                    family: wire_family,
-                }))
-                .await;
+            let response = within_call_deadline(
+                self.call_deadline,
+                admitted
+                    .client()
+                    .chain
+                    .chain_events(Request::new(chain::ChainEventsRequest {
+                        start: wire_start,
+                        family: wire_family,
+                    })),
+            )
+            .await;
             (admitted, response)
         };
         let response =
@@ -2042,16 +2106,18 @@ impl ChainIndex for RemoteChainIndex {
         start: EventStreamStart<MempoolEventCursor>,
     ) -> Result<MempoolEventStream, IndexerError> {
         let slot = self.serving_slot().await?;
-        let response = slot
-            .client()
-            .chain
-            .mempool_events(Request::new(chain::MempoolEventsRequest {
-                start: Some(event_stream_start_to_message(&start, |cursor| {
-                    cursor.as_bytes()
+        let response = within_call_deadline(
+            self.call_deadline,
+            slot.client()
+                .chain
+                .mempool_events(Request::new(chain::MempoolEventsRequest {
+                    start: Some(event_stream_start_to_message(&start, |cursor| {
+                        cursor.as_bytes()
+                    })),
                 })),
-            }))
-            .await
-            .map_err(|status| self.map_status_for_slot(&slot, status))?;
+        )
+        .await
+        .map_err(|status| self.map_status_for_slot(&slot, status))?;
         let expected_network = self.network;
         let recovery = self.clone();
         let mut progression = EventStreamProgression::new(MEMPOOL_EVENT_STREAM_LABELS);
