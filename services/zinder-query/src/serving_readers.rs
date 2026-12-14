@@ -28,11 +28,11 @@ use async_trait::async_trait;
 use thiserror::Error;
 use zinder_core::{
     BlockBlobArtifact, BlockFinalNoteCommitmentRoots, BlockHash, BlockHeaderArtifact, BlockHeight,
-    BlockHeightRange, CanonicalBlockFacts, CanonicalHistoryBounds, ChainEpoch, ChainEpochId,
-    CompactBlock, DisplacedBlock, DisplacedBlockArchiveCoverage, FinalNoteCommitmentRoot, Network,
-    NetworkUpgradeActivations, StandardFee, SubtreeRootArtifact, SubtreeRootRange,
-    TransactionBlobArtifact, TransactionId, TransactionLocation, TransparentLockHash,
-    TransparentOutPoint, TransparentOutpointSpendStatus,
+    BlockHeightRange, BlockId, CanonicalBlockFacts, CanonicalHistoryBounds, ChainEpoch,
+    ChainEpochId, CompactBlock, DisplacedBlock, DisplacedBlockArchiveCoverage,
+    FinalNoteCommitmentRoot, Network, NetworkUpgradeActivations, StandardFee, SubtreeRootArtifact,
+    SubtreeRootRange, TransactionBlobArtifact, TransactionId, TransactionLocation,
+    TransparentLockHash, TransparentOutPoint, TransparentOutpointSpendStatus,
 };
 use zinder_proto::compat::lightwalletd::EncodedBlock;
 use zinder_store::{
@@ -120,6 +120,17 @@ pub trait CanonicalReader: Send + Sync + 'static {
 
     /// Returns the canonical history range the store retains.
     fn history_bounds(&self) -> CanonicalHistoryBounds;
+
+    /// Returns the last block of the highest settled segment the reader
+    /// admitted that ends at or below `height`, or `None` when none does.
+    ///
+    /// Sealed segments are immutable, so the answer holds for every epoch
+    /// whose settled tip is at or above `height`.
+    fn sealed_tip_at_or_below(&self, height: BlockHeight) -> Option<BlockId>;
+
+    /// Returns the oldest canonical event sequence the store retained when the
+    /// reader admitted it. Both chain-event families share this floor.
+    fn oldest_retained_event_sequence(&self) -> u64;
 
     /// Returns a 32-byte digest of the store's full admitted history predecessor
     /// checkpoint (block ID, timestamp, and every shielded seed frontier), or

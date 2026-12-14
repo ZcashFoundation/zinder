@@ -2,7 +2,7 @@
 
 use std::{num::NonZeroU32, ops::Deref, pin::Pin, sync::Arc};
 
-use crate::{IndexerError, ServerInfo};
+use crate::{DataCoverage, IndexerError, ServerInfo};
 use async_trait::async_trait;
 use futures_core::Stream;
 use zinder_core::{
@@ -377,6 +377,7 @@ pub struct TransparentOutpointSpendStatuses {
 pub struct ChainSnapshot<H> {
     chain_index: H,
     chain_epoch: ChainEpoch,
+    coverage: DataCoverage,
 }
 
 /// Range stream that reports at most the snapshot's settled tip as its
@@ -424,10 +425,11 @@ where
 {
     /// Captures the chain index's current visible epoch exactly once.
     pub async fn capture(chain_index: H) -> Result<Self, IndexerError> {
-        let chain_epoch = chain_index.current_epoch().await?;
+        let (chain_epoch, coverage) = chain_index.current_epoch_and_coverage().await?;
         Ok(Self {
             chain_index,
             chain_epoch,
+            coverage,
         })
     }
 
@@ -439,6 +441,16 @@ where
     #[must_use]
     pub const fn chain_epoch(&self) -> ChainEpoch {
         self.chain_epoch
+    }
+
+    /// Returns the data coverage the server stated for the snapshot's epoch.
+    ///
+    /// Check it before a read that needs history from a given height or an
+    /// optional data class. Coverage is unknown, and fails every check, when
+    /// the server stated none.
+    #[must_use]
+    pub const fn coverage(&self) -> DataCoverage {
+        self.coverage
     }
 
     /// Caps the settlement cutoff of every error `stream` reports at the
@@ -813,6 +825,26 @@ pub trait ChainIndex: Send + Sync + 'static {
     /// # let _ = epoch; Ok(()) }
     /// ```
     async fn current_epoch(&self) -> Result<ChainEpoch, IndexerError>;
+
+    /// Returns the current visible chain epoch and the data coverage the
+    /// server states for it.
+    ///
+    /// [`ChainSnapshot::capture`] calls this method. The default
+    /// implementation reports unknown coverage; an index that knows its
+    /// coverage overrides it.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// # use zinder_client::{ChainIndex, IndexerError};
+    /// # async fn demo<T: ChainIndex>(client: &T) -> Result<(), IndexerError> {
+    /// let (epoch, coverage) = client.current_epoch_and_coverage().await?;
+    /// # let _ = (epoch, coverage); Ok(()) }
+    /// ```
+    async fn current_epoch_and_coverage(&self) -> Result<(ChainEpoch, DataCoverage), IndexerError> {
+        let chain_epoch = self.current_epoch().await?;
+        Ok((chain_epoch, DataCoverage::unknown(&chain_epoch)))
+    }
 
     /// Returns the immutable network-upgrade activation table advertised by
     /// this index.

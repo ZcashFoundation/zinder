@@ -970,9 +970,12 @@ mod tests {
         let header = stream.next().await.ok_or("missing stream header")??;
         assert_eq!(
             header.body,
-            Some(Body::Header(zinder_store::chain_view_message(
-                fixture.pair.chain_epoch()
-            )))
+            Some(Body::Header(
+                crate::data_coverage::served_chain_view_for_test(
+                    &fixture.pair,
+                    fixture.pair.chain_epoch(),
+                )
+            ))
         );
         Ok(())
     }

@@ -39,7 +39,7 @@ use zinder_proto::v1::{
     },
     ops, wallet,
 };
-use zinder_proto::wire::TransactionAbsence;
+use zinder_proto::wire::{TransactionAbsence, chain_coverage_from_message};
 use zinder_query::{
     AdmittedIngestControl, DEFAULT_MAX_COMPACT_BLOCK_RANGE, IngestControlAdmissionError,
     NativeIndexGrpcAdapter, OrderedBroadcaster, RocksDbCanonicalReader, RocksDbWalletReader,
@@ -246,6 +246,51 @@ async fn chain_value_pools_at_tip_forwards_the_writer_answer() -> eyre::Result<(
     .into_inner();
     assert_eq!(response, chain_value_pools_response());
     assert_eq!(ingest_control.chain_value_pools_call_count(), 1);
+
+    cancel.cancel();
+    server_task.await??;
+    Ok(())
+}
+
+/// The writer's views carry no coverage. Query states its own on a writer
+/// answer at an epoch its reader has admitted, and none on a newer one.
+#[tokio::test]
+async fn writer_answers_state_coverage_only_at_an_admitted_epoch() -> eyre::Result<()> {
+    let ingest_control =
+        StaticIngestControl::new().with_chain_value_pools(Ok(chain_value_pools_response()));
+    let (adapter, _store_fixture, cancel, server_task) =
+        native_serving_adapter_with_ingest_control(ingest_control.clone()).await?;
+    let value_pools_view = || async {
+        ChainIndexService::chain_value_pools_at_tip(
+            &adapter,
+            Request::new(chain::ChainValuePoolsAtTipRequest {}),
+        )
+        .await
+        .map(|response| response.into_inner().chain_view)
+    };
+
+    let ahead_of_reader = value_pools_view()
+        .await?
+        .ok_or_else(|| eyre!("value pools answer omitted its chain view"))?;
+    assert_eq!(ahead_of_reader.coverage, None);
+
+    let reader_view = ChainIndexService::visible_tip_block(
+        &adapter,
+        Request::new(chain::VisibleTipBlockRequest::default()),
+    )
+    .await?
+    .into_inner()
+    .chain_view
+    .ok_or_else(|| eyre!("visible tip answer omitted its chain view"))?;
+    assert!(reader_view.coverage.is_some(), "{reader_view:?}");
+    ingest_control.set_chain_value_pools(Ok(chain::ChainValuePoolsAtTipResponse {
+        chain_view: Some(chain::ChainView {
+            coverage: None,
+            ..reader_view.clone()
+        }),
+        ..chain_value_pools_response()
+    }));
+    assert_eq!(value_pools_view().await?, Some(reader_view));
 
     cancel.cancel();
     server_task.await??;
@@ -1573,14 +1618,23 @@ async fn native_grpc_service_streams_chain_events_from_the_store() -> eyre::Resu
         .ok_or_else(|| eyre!("chain-events stream closed before first event"))??;
 
     assert_eq!(first_event.event_sequence, 1);
+    let chain_view = first_event
+        .chain_view
+        .ok_or_else(|| eyre!("missing chain view"))?;
     assert_eq!(
-        first_event
-            .chain_view
-            .and_then(|chain_view| chain_view.chain_epoch)
+        chain_view
+            .chain_epoch
             .ok_or_else(|| eyre!("missing chain epoch"))?
             .chain_epoch_id,
         1
     );
+    let coverage = chain_coverage_from_message(
+        &chain_view
+            .coverage
+            .ok_or_else(|| eyre!("the envelope states no coverage"))?,
+    )?;
+    assert_eq!(coverage.sealed_tip(), None);
+    assert_eq!(coverage.visible_event_floor(), Some(1));
     assert!(matches!(
         first_event.event,
         Some(chain::chain_event_envelope::Event::ChainCommitted(committed))
@@ -2578,9 +2632,11 @@ struct StaticIngestControl {
     mempool_transaction_calls: Arc<AtomicUsize>,
     mempool_transaction_miss: Arc<parking_lot::Mutex<Option<Status>>>,
     mempool_events_establishment_stalled: bool,
-    chain_value_pools: Option<Result<chain::ChainValuePoolsAtTipResponse, Status>>,
+    chain_value_pools: Arc<parking_lot::Mutex<Option<ChainValuePoolsAnswer>>>,
     chain_value_pools_calls: Arc<AtomicUsize>,
 }
+
+type ChainValuePoolsAnswer = Result<chain::ChainValuePoolsAtTipResponse, Status>;
 
 impl StaticIngestControl {
     fn new() -> Self {
@@ -2607,24 +2663,26 @@ impl StaticIngestControl {
             mempool_transaction_calls: Arc::new(AtomicUsize::new(0)),
             mempool_transaction_miss: Arc::new(parking_lot::Mutex::new(None)),
             mempool_events_establishment_stalled: false,
-            chain_value_pools: None,
+            chain_value_pools: Arc::new(parking_lot::Mutex::new(None)),
             chain_value_pools_calls: Arc::new(AtomicUsize::new(0)),
         }
     }
 
     /// Advertises `ChainValuePoolsAtTip` and answers it with `answer`, as a
     /// writer whose node reports value pools does.
-    fn with_chain_value_pools(
-        mut self,
-        answer: Result<chain::ChainValuePoolsAtTipResponse, Status>,
-    ) -> Self {
+    fn with_chain_value_pools(mut self, answer: ChainValuePoolsAnswer) -> Self {
         if let Some(server_info) = self.server_info.as_mut() {
             server_info
                 .capabilities
                 .push(INGEST_CONTROL_CHAIN_VALUE_POOLS_AT_TIP_V1.to_owned());
         }
-        self.chain_value_pools = Some(answer);
+        self.set_chain_value_pools(answer);
         self
+    }
+
+    /// Replaces the answer every later `ChainValuePoolsAtTip` call returns.
+    fn set_chain_value_pools(&self, answer: ChainValuePoolsAnswer) {
+        *self.chain_value_pools.lock() = Some(answer);
     }
 
     fn chain_value_pools_call_count(&self) -> usize {
@@ -2718,6 +2776,7 @@ impl IngestControl for StaticIngestControl {
     ) -> Result<Response<WriterStatusResponse>, Status> {
         Ok(Response::new(WriterStatusResponse {
             chain_view: Some(chain::ChainView {
+                coverage: None,
                 chain_epoch: Some(chain::ChainEpoch {
                     chain_epoch_id: 11,
                     network_name: "zcash-regtest".to_owned(),
@@ -2735,7 +2794,7 @@ impl IngestControl for StaticIngestControl {
                     orchard_commitment_tree_size: 0,
                     ironwood_commitment_tree_size: 0,
                 }),
-                indexed_tip: None,
+                materialized_tip: None,
                 upstream_tip: None,
                 materialized_views: None,
             }),
@@ -2767,8 +2826,9 @@ impl IngestControl for StaticIngestControl {
         Ok(Response::new(chain::MempoolSnapshotResponse {
             source_tip: chain_epoch.visible_tip.clone(),
             chain_view: Some(chain::ChainView {
+                coverage: None,
                 chain_epoch: Some(chain_epoch),
-                indexed_tip: None,
+                materialized_tip: None,
                 upstream_tip: None,
                 materialized_views: None,
             }),
@@ -2813,7 +2873,7 @@ impl IngestControl for StaticIngestControl {
         _request: Request<chain::ChainValuePoolsAtTipRequest>,
     ) -> Result<Response<chain::ChainValuePoolsAtTipResponse>, Status> {
         self.chain_value_pools_calls.fetch_add(1, Ordering::SeqCst);
-        self.chain_value_pools.clone().map_or_else(
+        self.chain_value_pools.lock().clone().map_or_else(
             || {
                 Err(Status::unimplemented(
                     "upstream node does not advertise chain_value_pools",
@@ -2830,8 +2890,9 @@ fn chain_value_pools_response() -> chain::ChainValuePoolsAtTipResponse {
     chain::ChainValuePoolsAtTipResponse {
         source_tip: chain_epoch.visible_tip.clone(),
         chain_view: Some(chain::ChainView {
+            coverage: None,
             chain_epoch: Some(chain_epoch),
-            indexed_tip: None,
+            materialized_tip: None,
             upstream_tip: None,
             materialized_views: None,
         }),
@@ -2853,8 +2914,9 @@ fn in_mempool_status_response(
 ) -> chain::TransactionStatusResponse {
     chain::TransactionStatusResponse {
         chain_view: Some(chain::ChainView {
+            coverage: None,
             chain_epoch: Some(test_chain_epoch()),
-            indexed_tip: None,
+            materialized_tip: None,
             upstream_tip: None,
             materialized_views: None,
         }),
@@ -3251,9 +3313,14 @@ fn assert_balance_batch(
 ) {
     assert_eq!(balance.address_count, 2);
     assert_eq!(balance.confirmed_zat, confirmed_zat);
+    let chain_view = balance.chain_view.as_ref();
     assert_eq!(
-        balance.chain_view,
-        Some(zinder_store::chain_view_message(epoch))
+        chain_view.and_then(|chain_view| chain_view.chain_epoch.as_ref()),
+        zinder_store::chain_view_message(epoch).chain_epoch.as_ref()
+    );
+    assert!(
+        chain_view.is_some_and(|chain_view| chain_view.coverage.is_some()),
+        "the balance states its coverage"
     );
 }
 

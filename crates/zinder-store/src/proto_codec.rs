@@ -483,16 +483,17 @@ pub fn chain_epoch_message(chain_epoch: ChainEpoch) -> chain::ChainEpoch {
 
 /// Wraps chain-epoch metadata in the cross-plane [`chain::ChainView`] envelope.
 ///
-/// Leaves the materialized-view axes (`indexed_tip`, `upstream_tip`, `materialized_views`)
-/// absent. The wallet plane owns the epoch; the explorer and ingest planes fill
-/// the remaining axes from their own state.
+/// Leaves the materialized-view axes (`materialized_tip`, `upstream_tip`, `materialized_views`)
+/// and `coverage` absent, which means unknown. The wallet plane owns the
+/// epoch; each serving plane fills the remaining axes from its own state.
 #[must_use]
 pub fn chain_view_message(chain_epoch: ChainEpoch) -> chain::ChainView {
     chain::ChainView {
         chain_epoch: Some(chain_epoch_message(chain_epoch)),
-        indexed_tip: None,
+        materialized_tip: None,
         upstream_tip: None,
         materialized_views: None,
+        coverage: None,
     }
 }
 

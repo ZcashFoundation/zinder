@@ -746,6 +746,7 @@ pub(crate) mod tests {
             let envelope = chain::ChainEventEnvelope {
                 event_sequence: 1,
                 chain_view: Some(chain::ChainView {
+                    coverage: None,
                     chain_epoch: Some(chain::ChainEpoch {
                         chain_epoch_id: 1,
                         created_at_millis: UnixTimestampMillis::now()

@@ -435,6 +435,7 @@ impl SharedKeyMempoolHandle {
         };
         Ok(chain::MempoolSnapshotResponse {
             chain_view: Some(chain::ChainView {
+                coverage: None,
                 chain_epoch: Some(chain_epoch_message(self.chain_epoch)),
                 ..chain::ChainView::default()
             }),
@@ -489,6 +490,7 @@ impl IngestControl for SharedKeyMempoolIngest {
     ) -> Result<Response<ingest::WriterStatusResponse>, Status> {
         Ok(Response::new(ingest::WriterStatusResponse {
             chain_view: Some(chain::ChainView {
+                coverage: None,
                 chain_epoch: Some(chain_epoch_message(self.handle.chain_epoch)),
                 ..chain::ChainView::default()
             }),

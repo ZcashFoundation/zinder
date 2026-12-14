@@ -1112,6 +1112,7 @@ fn serve_mainnet_pages(
     };
     Ok(WalletMempoolSnapshotResponse {
         chain_view: Some(chain::ChainView {
+            coverage: None,
             chain_epoch: Some(chain::ChainEpoch {
                 chain_epoch_id: u64::from(tip.height),
                 network_name: encode_zinder_native_chain_name(Network::ZcashMainnet).to_owned(),
@@ -1351,7 +1352,7 @@ async fn a_view_write_during_a_mempool_snapshot_serves_the_canonical_page() -> R
         .ok_or_else(|| eyre!("the snapshot reports its chain"))?;
     assert!(chain_view.chain_epoch.is_some());
     assert_eq!(
-        (chain_view.indexed_tip, chain_view.materialized_views),
+        (chain_view.materialized_tip, chain_view.materialized_views),
         (None, None),
         "the views' parts are withheld"
     );
@@ -1474,7 +1475,7 @@ async fn a_stalled_view_read_after_the_mempool_walk_serves_the_wallet_page() -> 
         .ok_or_else(|| eyre!("the snapshot reports its chain"))?;
     assert!(chain_view.chain_epoch.is_some());
     assert_eq!(
-        (chain_view.indexed_tip, chain_view.materialized_views),
+        (chain_view.materialized_tip, chain_view.materialized_views),
         (None, None),
         "the views' parts are withheld"
     );
@@ -1503,11 +1504,11 @@ async fn a_stalled_view_read_during_search_serves_the_candidates() -> Result<()>
         .map_err(|status| eyre!("the search was refused: {status:?}"))?
         .into_inner();
     assert!(!search.candidates.is_empty(), "{search:?}");
-    let indexed_tip = search
+    let materialized_tip = search
         .freshness
         .and_then(|freshness| freshness.chain_view)
-        .and_then(|chain_view| chain_view.indexed_tip);
-    assert_eq!(indexed_tip, None, "the views' parts are withheld");
+        .and_then(|chain_view| chain_view.materialized_tip);
+    assert_eq!(materialized_tip, None, "the views' parts are withheld");
     Ok(())
 }
 
@@ -2037,7 +2038,7 @@ async fn views_ahead_of_the_reported_tip_serve_only_rows_at_or_below_it() -> Res
     assert_eq!(
         fees.freshness
             .and_then(|freshness| freshness.chain_view)
-            .and_then(|chain_view| chain_view.indexed_tip)
+            .and_then(|chain_view| chain_view.materialized_tip)
             .and_then(|indexed| indexed.tip)
             .map(|tip| tip.height),
         Some(1),
@@ -2412,6 +2413,7 @@ fn snapshot_response_with_resume(
 
 fn test_chain_view(epoch_id: u64) -> chain::ChainView {
     chain::ChainView {
+        coverage: None,
         chain_epoch: Some(chain::ChainEpoch {
             chain_epoch_id: epoch_id,
             network_name: "zcash-regtest".to_owned(),

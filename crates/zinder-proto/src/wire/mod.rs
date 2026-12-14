@@ -18,6 +18,7 @@ mod activation_schedule;
 mod canonical_store_damaged;
 mod canonical_writer_fence;
 mod compact_range_settled_tip;
+mod data_coverage;
 mod explorer_field_path;
 mod lightwalletd;
 mod mempool_entry_size;
@@ -39,6 +40,10 @@ pub use compact_range_settled_tip::{
     COMPACT_RANGE_SETTLED_TIP_HASH_KEY, COMPACT_RANGE_SETTLED_TIP_HEIGHT_KEY,
     CompactRangeSettledTipError, decode_compact_range_settled_tip,
     encode_compact_range_settled_tip,
+};
+pub use data_coverage::{
+    ChainCoverageWireError, chain_coverage_from_message, chain_coverage_message, decode_data_class,
+    decode_history_retention, encode_data_class, encode_history_retention,
 };
 pub use explorer_field_path::{
     OVERVIEW_MEMPOOL_EVENTS_FIELD_PATH, OVERVIEW_MEMPOOL_FIELD_PATH,

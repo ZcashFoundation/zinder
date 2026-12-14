@@ -351,6 +351,7 @@ async fn compact_range_retries_opening_but_surfaces_errors_after_a_block() -> ey
         observed,
         opening_failure: transient_failure("350")?,
         header: chain::ChainView {
+            coverage: None,
             chain_epoch: Some(chain_epoch_message(epoch)),
             ..Default::default()
         },

@@ -194,7 +194,10 @@ async fn native_compact_range_preserves_stream_items_and_message_size_limit() ->
             None,
         )
         .await?;
-    let header = compact_blocks_in_range_header(blocks.chain_epoch);
+    let header = compact_blocks_in_range_header(
+        query.chain_coverage_at(&blocks.chain_epoch),
+        blocks.chain_epoch,
+    );
     let items: Vec<_> = blocks
         .compact_blocks
         .iter()
@@ -305,7 +308,7 @@ async fn compact_block_range_stream_sends_one_header_then_blocks() -> eyre::Resu
         .first()
         .cloned()
         .ok_or_else(|| eyre!("missing compact block"))?;
-    let decoded_chunks = std::iter::once(compact_blocks_in_range_header(chain_epoch))
+    let decoded_chunks = std::iter::once(compact_blocks_in_range_header(None, chain_epoch))
         .chain(
             compact_block_range
                 .compact_blocks

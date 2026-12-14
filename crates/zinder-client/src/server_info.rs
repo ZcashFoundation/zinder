@@ -4,7 +4,7 @@ use std::num::NonZeroU32;
 
 use zinder_core::{ArtifactSchemaVersion, Network};
 
-use crate::{Capability, CapabilityDescriptor};
+use crate::{Capability, CapabilityDescriptor, DataCoveragePolicy};
 
 /// Metadata of the node endpoint a query broadcasts transactions through.
 ///
@@ -66,6 +66,9 @@ pub struct ServerInfo {
     /// with no version and no capabilities, so check `capabilities.is_empty()`
     /// rather than `is_none()`; `None` means the server sent no descriptor.
     pub node: Option<NodeServerInfo>,
+    /// Data classes the endpoint serves, or `None` when it advertises no
+    /// policy. Endpoints with [`Capability::DataCoverage`] set it.
+    pub data_coverage: Option<DataCoveragePolicy>,
 }
 
 impl CapabilityDescriptor for ServerInfo {
@@ -95,6 +98,7 @@ impl ServerInfo {
             schema_version: ArtifactSchemaVersion::new(1),
             reorg_window_blocks: 0,
             node: None,
+            data_coverage: None,
         }
     }
 

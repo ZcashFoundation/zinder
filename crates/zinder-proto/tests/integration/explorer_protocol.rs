@@ -59,8 +59,9 @@ fn upstream_tip_optional_fields_default_to_none() -> eyre::Result<()> {
 fn explorer_freshness_carries_chain_view_with_every_axis() -> eyre::Result<()> {
     let freshness = explorer::ExplorerFreshness {
         chain_view: Some(chain::ChainView {
+            coverage: None,
             chain_epoch: Some(chain::ChainEpoch::default()),
-            indexed_tip: Some(chain::IndexedTip {
+            materialized_tip: Some(chain::MaterializedTip {
                 tip: Some(chain::BlockTip {
                     height: 2_529_999,
                     hash: "11".repeat(32),
@@ -92,11 +93,11 @@ fn explorer_freshness_carries_chain_view_with_every_axis() -> eyre::Result<()> {
         .ok_or_else(|| eyre!("upstream_tip not set"))?;
     assert_eq!(upstream.committed_height, Some(2_530_000));
     assert_eq!(upstream.estimated_height, Some(2_544_375));
-    let indexed_tip = chain_view
-        .indexed_tip
-        .ok_or_else(|| eyre!("indexed_tip not set"))?;
+    let materialized_tip = chain_view
+        .materialized_tip
+        .ok_or_else(|| eyre!("materialized_tip not set"))?;
     assert_eq!(
-        indexed_tip
+        materialized_tip
             .tip
             .ok_or_else(|| eyre!("indexed tip missing"))?
             .height,
@@ -105,14 +106,15 @@ fn explorer_freshness_carries_chain_view_with_every_axis() -> eyre::Result<()> {
     Ok(())
 }
 
-/// An absent `indexed_tip` means "materialized-view head unknown", never "at tip"; the
+/// An absent `materialized_tip` means "materialized-view head unknown", never "at tip"; the
 /// proto3 optional message survives the round trip as `None`.
 #[test]
-fn explorer_freshness_absent_indexed_tip_means_unknown() -> eyre::Result<()> {
+fn explorer_freshness_absent_materialized_tip_means_unknown() -> eyre::Result<()> {
     let freshness = explorer::ExplorerFreshness {
         chain_view: Some(chain::ChainView {
+            coverage: None,
             chain_epoch: Some(chain::ChainEpoch::default()),
-            indexed_tip: None,
+            materialized_tip: None,
             upstream_tip: None,
             materialized_views: None,
         }),
@@ -125,7 +127,7 @@ fn explorer_freshness_absent_indexed_tip_means_unknown() -> eyre::Result<()> {
     let chain_view = decoded
         .chain_view
         .ok_or_else(|| eyre!("chain_view not set"))?;
-    assert!(chain_view.indexed_tip.is_none());
+    assert!(chain_view.materialized_tip.is_none());
     assert!(chain_view.upstream_tip.is_none());
     Ok(())
 }

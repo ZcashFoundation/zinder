@@ -1587,6 +1587,7 @@ chain.read.compact_block_range_v2
 chain.read.compact_block_range_v3
 chain.read.wide_compact_block_range_v1
 chain.read.visible_tip_pin_v1
+chain.read.data_coverage_v1
 chain.read.compact_nullifier_range_v1
 chain.read.standard_fee_v1
 chain.read.compact_block_ironwood_v2

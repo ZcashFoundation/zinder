@@ -12,7 +12,7 @@ use zinder_proto::wire::{
     upgrade_not_decodable_refusal,
 };
 
-use crate::{CompactBlockSyncCheckpoint, ErrorReason};
+use crate::{CompactBlockSyncCheckpoint, CoverageError, ErrorReason};
 
 /// Renders [`IndexerError::ReorgWindowExceeded`] from whichever details the
 /// server reported; servers that predate a field omit it.
@@ -354,6 +354,16 @@ pub enum IndexerError {
         actual: String,
     },
 
+    /// The snapshot's data coverage does not cover the requested data.
+    ///
+    /// [`crate::DataCoverage::require`] returns the cause.
+    #[error("requested data is not covered: {source}")]
+    DataNotCovered {
+        /// Class or bound the coverage fails.
+        #[from]
+        source: CoverageError,
+    },
+
     /// A blocking local read task failed unexpectedly.
     #[error("blocking task failed: {reason}")]
     BlockingTaskFailed {
@@ -505,6 +515,7 @@ impl IndexerError {
             | Self::StorageUnavailable { .. }
             | Self::ServiceUnavailable { .. }
             | Self::BlockingTaskFailed { .. }
+            | Self::DataNotCovered { .. }
             | Self::MalformedResponse { .. }
             | Self::NetworkMismatch { .. } => None,
         }
@@ -541,6 +552,12 @@ impl IndexerError {
             | Self::StorageUnavailable { .. }
             | Self::BlockingTaskFailed { .. } => RetryPolicy::RetryWithBackoff,
             Self::RemoteFailure { retry_policy, .. } => *retry_policy,
+            Self::DataNotCovered { source } => match source {
+                CoverageError::AboveVisibleTip { .. } => RetryPolicy::RefreshChainEpoch,
+                CoverageError::Unknown
+                | CoverageError::ClassNotServed { .. }
+                | CoverageError::BelowFirstHeight { .. } => RetryPolicy::OperatorActionRequired,
+            },
             Self::ReorgWindowExceeded { .. }
             | Self::CompactBlockSyncBasisChanged { .. }
             | Self::CanonicalHistoryUnavailable { .. }
@@ -634,6 +651,7 @@ impl IndexerError {
             | Self::StorageUnavailable { .. }
             | Self::ServiceUnavailable { .. }
             | Self::BlockingTaskFailed { .. }
+            | Self::DataNotCovered { .. }
             | Self::MalformedResponse { .. }
             | Self::NetworkMismatch { .. }
             | Self::RemoteFailure { .. } => None,

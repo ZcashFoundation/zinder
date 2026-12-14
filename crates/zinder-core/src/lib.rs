@@ -19,6 +19,7 @@ mod chain_value_pools;
 #[cfg(feature = "commitment-tree-codec")]
 mod commitment_tree_codec;
 mod compact_scan;
+mod data_coverage;
 mod displaced_block;
 pub mod explorer_reasons;
 pub mod explorer_search;
@@ -79,6 +80,7 @@ pub use commitment_tree_codec::{
     MAX_COMMITMENT_TREE_FRONTIER_FINAL_STATE_BYTES,
 };
 pub use compact_scan::{CompactBlockNullifiers, CompactPool, CompactTransactionNullifiers};
+pub use data_coverage::{ChainCoverage, ChainCoverageError, DataClass, HistoryRetention};
 pub use displaced_block::{
     DisplacedBlock, DisplacedBlockArchiveCoverage, DisplacedRootArchiveCoverage,
     DisplacedRootCandidate,

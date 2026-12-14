@@ -45,7 +45,11 @@ are optional explorer aggregates. Use `canonical`, `wallet projection`, and
 | `visible_tip` | The best block in a chain epoch. | `ChainEpoch` |
 | `settled_tip` | The highest block buried at least `reorg_window_blocks` deep. | `ChainEpoch` |
 | `artifact_schema_version` | The durable artifact schema version of the serving binary, the version of the contract for compact blocks and scan data. It equals `schema_version` in `IndexServerInfo`; it is not the store layout version. Every served epoch carries it, including the first-seen epoch of a mempool entry. | `ChainEpoch` |
-| `ChainView` | Response envelope: a `ChainEpoch` plus optional `indexed_tip`, `upstream_tip`, and `materialized_views` status. | `zinder.v1.chain` |
+| `ChainView` | Response envelope: a `ChainEpoch` plus optional `materialized_tip`, `upstream_tip`, `materialized_views` status, and `coverage`. | `zinder.v1.chain` |
+| `sealed_tip` | The highest settled block stored in an immutable settled segment. It is never above the settled tip. | `ChainCoverage` |
+| `DataClass` | A kind of served data, such as compact blocks or tree states, that coverage is stated for. | `zinder-core` |
+| `ChainCoverage` | What one chain epoch covers: the history floor, the first height of each data class, the sealed tip, and the chain event floors. Absent on the wire means unknown. [Data coverage](wallet-data-plane.md#data-coverage) describes it. | `zinder-core`, `zinder.v1.chain` |
+| `DataCoverage` | The client's view of a snapshot's `ChainCoverage`, which fails every check when coverage is unknown. | `zinder-client` |
 | `CanonicalEventFence` | Proof of one writer position: chain epoch, event sequence, visible tip, and sequence digest. A reader compares fences to prove it sees exactly what the writer committed. | `zinder-store` |
 | `CanonicalWriterFence` | The wire form of the writer's fence, returned by `CanonicalControl.WriterStatus`. Writer and readers both encode it with `zinder_proto::wire::canonical_writer_fence_message`. | `zinder.v1.ingest` |
 | `CanonicalActivationSchedule` | The network-upgrade activation table the writer admitted, with its revision and admission tip. | `zinder-store` |

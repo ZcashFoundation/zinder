@@ -904,6 +904,7 @@ mod tests {
 
     fn chain_view_at(visible_tip_height: u32) -> chain::ChainView {
         chain::ChainView {
+            coverage: None,
             chain_epoch: Some(chain::ChainEpoch {
                 visible_tip: Some(chain::BlockTip {
                     height: visible_tip_height,

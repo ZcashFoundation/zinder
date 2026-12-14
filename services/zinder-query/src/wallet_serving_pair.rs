@@ -916,6 +916,23 @@ impl WalletServingPairSlot {
         read(&published.current)
     }
 
+    /// Runs a synchronous, non-pinning read against the pair that answers a
+    /// pin on `chain_epoch_id`, and the current pair.
+    ///
+    /// The first pair is the current one, a retained one at that epoch, or
+    /// the current one again when no readable pair holds the epoch. Neither
+    /// pair is kept readable for later pins.
+    pub(crate) fn with_pinned_and_current<Output>(
+        &self,
+        chain_epoch_id: ChainEpochId,
+        read: impl FnOnce(&WalletServingReadPair, &WalletServingReadPair) -> Output,
+    ) -> Output {
+        let published = self.published.load();
+        let pinned =
+            published.pinned_pair(chain_epoch_id, Instant::now(), self.epoch_pin_retention);
+        read(&pinned, &published.current)
+    }
+
     /// Subscribes to the slot's publications.
     ///
     /// The receiver reports a change for every pair published after this
@@ -1266,7 +1283,8 @@ mod tests {
         EpochPinRetention, WalletServingPairSlot, WalletServingPairUpdateError,
         WalletServingReadPair,
     };
-    use crate::{RocksDbCanonicalReader, RocksDbWalletReader};
+    use crate::data_coverage::chain_coverage_at;
+    use crate::{NativeWalletEndpointCapabilities, RocksDbCanonicalReader, RocksDbWalletReader};
 
     fn serving_pair_from_writer(
         writer: &mut CanonicalWriterFixture,
@@ -1539,6 +1557,52 @@ mod tests {
             &slot.capture_at(Some(initial.chain_epoch().id)),
             &initial
         ));
+        Ok(())
+    }
+
+    /// A read pinned to a retained epoch states coverage from the pair that
+    /// answered it, though a reorg to a shorter branch left the current pair
+    /// below that epoch's visible tip.
+    #[test]
+    fn coverage_comes_from_the_retained_pair_after_a_reorg_to_a_shorter_branch()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let chain = ChainFixture::new(Network::ZcashRegtest)
+            .with_raw_blob_retention(RawBlobRetention::None)
+            .extend_blocks(4);
+        let chain = with_coinbase(with_coinbase(chain, 3, 0x41)?, 4, 0x42)?;
+        let shorter = chain.fork_at(BlockHeight::new(3))?.extend_blocks(1);
+        let mut writer = CanonicalWriterFixture::publish(
+            &CanonicalBaseline::new(&chain).with_settled_tip(BlockHeight::new(2)),
+            &sample_regtest_upgrade_activations(),
+        )?;
+        let (_s1, original) = serving_pair_from_writer(&mut writer)?;
+        writer.replace_live_blocks(&shorter, BlockHeight::new(3))?;
+        let (_s2, reorged) = serving_pair_from_writer(&mut writer)?;
+        let (slot, updater) = WalletServingPairSlot::with_updater(
+            Arc::clone(&original),
+            EpochPinRetention::default(),
+        );
+        let _observed_original = slot.capture();
+        assert!(updater.publish(Arc::clone(&reorged))?.is_empty());
+
+        let pinned = original.chain_epoch();
+        assert!(reorged.chain_epoch().visible_tip_height < pinned.visible_tip_height);
+        let capabilities =
+            NativeWalletEndpointCapabilities::for_wallet_serving_pair(RawBlobRetention::None);
+        let coverage_from = |answering: &WalletServingReadPair, current: &WalletServingReadPair| {
+            chain_coverage_at(
+                answering.canonical(),
+                current.canonical(),
+                &capabilities,
+                &pinned,
+            )
+        };
+        let coverage = slot.with_pinned_and_current(pinned.id, coverage_from);
+        assert_eq!(
+            coverage.map(|coverage| coverage.history_floor()),
+            Some(BlockHeight::new(1))
+        );
+        assert_eq!(slot.with_ephemeral(|pair| coverage_from(pair, pair)), None);
         Ok(())
     }
 

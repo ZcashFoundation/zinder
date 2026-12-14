@@ -19291,17 +19291,17 @@ mod tests {
             },
             Vec::new(),
         );
-        let indexed_tip = activity
+        let materialized_tip = activity
             .freshness
             .as_mut()
             .and_then(|freshness| freshness.chain_view.as_mut())
-            .and_then(|chain_view| chain_view.indexed_tip.as_mut())
-            .and_then(|indexed_tip| indexed_tip.tip.as_mut())
+            .and_then(|chain_view| chain_view.materialized_tip.as_mut())
+            .and_then(|materialized_tip| materialized_tip.tip.as_mut())
             .ok_or(CipherscanRestError::MissingUpstreamField(
-                "test.indexed_tip",
+                "test.materialized_tip",
             ))?;
-        indexed_tip.height += 1;
-        indexed_tip.hash = "22".repeat(32);
+        materialized_tip.height += 1;
+        materialized_tip.hash = "22".repeat(32);
 
         let response = address_detail_json(&CipherscanAddressDetailInput {
             network: Network::ZcashTestnet,
@@ -19593,13 +19593,13 @@ mod tests {
         explorer::TransparentAddressActivityResponse {
             freshness: Some(explorer::ExplorerFreshness {
                 chain_view: Some(chain::ChainView {
-                    indexed_tip: chain_epoch
-                        .visible_tip
-                        .clone()
-                        .map(|tip| chain::IndexedTip {
+                    coverage: None,
+                    materialized_tip: chain_epoch.visible_tip.clone().map(|tip| {
+                        chain::MaterializedTip {
                             tip: Some(tip),
                             block_time_unix_seconds: 0,
-                        }),
+                        }
+                    }),
                     chain_epoch: Some(chain_epoch),
                     ..Default::default()
                 }),
@@ -19838,6 +19838,7 @@ mod tests {
     fn rich_list_freshness(visible_tip_height: u32) -> explorer::ExplorerFreshness {
         explorer::ExplorerFreshness {
             chain_view: Some(chain::ChainView {
+                coverage: None,
                 chain_epoch: Some(chain::ChainEpoch {
                     visible_tip: Some(chain::BlockTip {
                         height: visible_tip_height,
@@ -22790,6 +22791,7 @@ mod tests {
     fn common_amounts_requires_complete_matching_native_context() {
         let response = |epoch_id| explorer::ExplorerFreshness {
             chain_view: Some(chain::ChainView {
+                coverage: None,
                 chain_epoch: Some(chain::ChainEpoch {
                     chain_epoch_id: epoch_id,
                     ..Default::default()

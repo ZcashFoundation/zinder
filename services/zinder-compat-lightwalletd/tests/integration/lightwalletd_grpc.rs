@@ -434,6 +434,7 @@ async fn tip_calls_refuse_an_old_tip_while_the_node_reports_it_is_behind() -> ey
             network_name: zinder_core::wire::encode_zinder_native_chain_name(Network::ZcashRegtest)
                 .to_owned(),
             chain_view: Some(zinder_proto::v1::chain::ChainView {
+                coverage: None,
                 upstream_tip: Some(zinder_proto::v1::chain::UpstreamTip {
                     committed_height: Some(tip),
                     estimated_height: None,

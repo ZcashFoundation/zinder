@@ -30,7 +30,7 @@ use zinder_core::BlockHeight;
 use zinder_core::wire::encode_rpc_block_hash_hex;
 use zinder_proto::v1::chain::{self, chain_index_client::ChainIndexClient};
 use zinder_proto::v1::chain::{
-    ChainView, IndexedTip, MaterializedViewHealth, MaterializedViewStatus, UpstreamTip,
+    ChainView, MaterializedTip, MaterializedViewHealth, MaterializedViewStatus, UpstreamTip,
     block_selector,
 };
 use zinder_proto::v1::explorer::{BlockSummaryRecord, ExplorerFreshness};
@@ -108,8 +108,9 @@ pub(crate) async fn attach_upstream_observation(
             }
             None => {
                 freshness.chain_view = Some(ChainView {
+                    coverage: None,
                     chain_epoch: None,
-                    indexed_tip: None,
+                    materialized_tip: None,
                     upstream_tip: Some(upstream_tip),
                     materialized_views: None,
                 });
@@ -125,9 +126,9 @@ pub(crate) async fn attach_upstream_observation(
 ///
 /// All chain-event materialized-view consumers advance under one shared cursor, so the
 /// block-summary head is an accurate indexed tip for every capability.
-pub(crate) fn read_indexed_tip(
+pub(crate) fn read_materialized_tip(
     materialized_view_store: &MaterializedViewStore,
-) -> Result<Option<IndexedTip>, Status> {
+) -> Result<Option<MaterializedTip>, Status> {
     if !materialized_view_store.has_consumer(BLOCK_SUMMARY_CONSUMER_NAME) {
         return Ok(None);
     }
@@ -137,17 +138,17 @@ pub(crate) fn read_indexed_tip(
     else {
         return Ok(None);
     };
-    decode_indexed_tip(&payload).map(Some)
+    decode_materialized_tip(&payload).map(Some)
 }
 
-fn decode_indexed_tip(payload: &[u8]) -> Result<IndexedTip, Status> {
+fn decode_materialized_tip(payload: &[u8]) -> Result<MaterializedTip, Status> {
     let summary = BlockSummaryRecord::decode(payload)
         .map_err(|error| {
             ExplorerError::internal(format!("BlockSummaryRecord decode failed: {error}"))
         })?
         .summary
         .ok_or_else(|| ExplorerError::internal("BlockSummaryRecord.summary missing"))?;
-    Ok(IndexedTip {
+    Ok(MaterializedTip {
         tip: Some(chain::BlockTip {
             height: summary.block_height,
             hash: summary.block_hash,
@@ -163,7 +164,7 @@ fn decode_indexed_tip(payload: &[u8]) -> Result<IndexedTip, Status> {
 /// (`chain_epoch`), the materialized-view plane's indexed tip (the block the response
 /// actually reflects), and the persisted materialized-view status. Consumers read index
 /// lag as `chain_view.chain_epoch.visible_tip.height -
-/// chain_view.indexed_tip.tip.height`. The materialized-view identity (indexed tip
+/// chain_view.materialized_tip.tip.height`. The materialized-view identity (indexed tip
 /// and materialized-view status) is carried whenever `materialized_view_store` is wired, so the
 /// bootstrap `ServerInfo` call reports how far the materialized views have
 /// materialized even though its `chain_epoch` is absent because it makes no
@@ -176,11 +177,11 @@ pub(crate) fn build_explorer_freshness(
     chain_epoch: Option<chain::ChainEpoch>,
     snapshot_age_millis: u64,
 ) -> Result<ExplorerFreshness, Status> {
-    let (indexed_tip, materialized_views) = match materialized_view_store {
+    let (materialized_tip, materialized_views) = match materialized_view_store {
         Some(store) => {
-            let indexed_tip = read_indexed_tip(store)?;
+            let materialized_tip = read_materialized_tip(store)?;
             let on_reported_tip = chain_epoch.as_ref().map(|epoch| {
-                indexed_tip
+                materialized_tip
                     .as_ref()
                     .and_then(|indexed| indexed.tip.as_ref())
                     == epoch.visible_tip.as_ref()
@@ -188,12 +189,12 @@ pub(crate) fn build_explorer_freshness(
             let current = !store.replay_stop_watch().stopped();
             let status = read_materialized_view_status(Some(store))?
                 .map(|status| vouched_view_status(status, current, on_reported_tip));
-            (indexed_tip, status)
+            (materialized_tip, status)
         }
         None => (None, None),
     };
     Ok(explorer_freshness(
-        indexed_tip,
+        materialized_tip,
         materialized_views,
         capability_version,
         chain_epoch,
@@ -228,17 +229,18 @@ pub(crate) fn optional_view_freshness(
 }
 
 fn explorer_freshness(
-    indexed_tip: Option<IndexedTip>,
+    materialized_tip: Option<MaterializedTip>,
     materialized_views: Option<MaterializedViewStatus>,
     capability_version: &str,
     chain_epoch: Option<chain::ChainEpoch>,
     snapshot_age_millis: u64,
 ) -> ExplorerFreshness {
     let chain_view =
-        if chain_epoch.is_some() || indexed_tip.is_some() || materialized_views.is_some() {
+        if chain_epoch.is_some() || materialized_tip.is_some() || materialized_views.is_some() {
             Some(ChainView {
+                coverage: None,
                 chain_epoch,
-                indexed_tip,
+                materialized_tip,
                 upstream_tip: None,
                 materialized_views,
             })
@@ -348,7 +350,7 @@ pub(crate) async fn view_freshness_through(
     if admission == ViewAdmission::AheadOfFence
         && let Some(chain_view) = freshness.chain_view.as_mut()
     {
-        chain_view.indexed_tip = read_indexed_tip_at(materialized_view_store, fence)?;
+        chain_view.materialized_tip = read_materialized_tip_at(materialized_view_store, fence)?;
     }
     Ok(FencedViewFreshness {
         freshness,
@@ -411,7 +413,8 @@ pub(crate) async fn view_admission_through(
     chain_client: &mut ChainIndexClient<AuthenticatedChannel>,
     fence_height: u32,
 ) -> Result<ViewAdmission, Status> {
-    let Some(indexed) = read_indexed_tip(materialized_view_store)?.and_then(|tip| tip.tip) else {
+    let Some(indexed) = read_materialized_tip(materialized_view_store)?.and_then(|tip| tip.tip)
+    else {
         return Ok(ViewAdmission::OnReportedChain);
     };
     let Some(visible) = chain_epoch.visible_tip.as_ref() else {
@@ -422,7 +425,7 @@ pub(crate) async fn view_admission_through(
         (indexed, ViewAdmission::OnReportedChain)
     } else {
         let Some(at_fence) =
-            read_indexed_tip_at(materialized_view_store, fence)?.and_then(|tip| tip.tip)
+            read_materialized_tip_at(materialized_view_store, fence)?.and_then(|tip| tip.tip)
         else {
             return Ok(ViewAdmission::NotEstablished);
         };
@@ -451,7 +454,7 @@ pub(crate) async fn view_admission_through(
 /// them.
 pub(crate) fn withhold_view_freshness(freshness: &mut ExplorerFreshness) {
     if let Some(chain_view) = freshness.chain_view.as_mut() {
-        chain_view.indexed_tip = None;
+        chain_view.materialized_tip = None;
         chain_view.materialized_views = None;
         if chain_view.chain_epoch.is_none() && chain_view.upstream_tip.is_none() {
             freshness.chain_view = None;
@@ -491,10 +494,10 @@ pub(crate) async fn views_on_reported_chain(
     )
 }
 
-fn read_indexed_tip_at(
+fn read_materialized_tip_at(
     materialized_view_store: &MaterializedViewStore,
     height: u32,
-) -> Result<Option<IndexedTip>, Status> {
+) -> Result<Option<MaterializedTip>, Status> {
     let Some(payload) = materialized_view_store
         .get_consumer(
             BLOCK_SUMMARY_COLUMN_FAMILY,
@@ -504,22 +507,22 @@ fn read_indexed_tip_at(
     else {
         return Ok(None);
     };
-    decode_indexed_tip(&payload).map(Some)
+    decode_materialized_tip(&payload).map(Some)
 }
 
 /// Returns true when the materialized-view indexed tip is the visible tip of the
 /// supplied canonical chain epoch.
-pub(crate) fn indexed_tip_matches_chain_epoch(
+pub(crate) fn materialized_tip_matches_chain_epoch(
     freshness: &ExplorerFreshness,
     chain_epoch: &chain::ChainEpoch,
 ) -> bool {
     freshness
         .chain_view
         .as_ref()
-        .and_then(|chain_view| chain_view.indexed_tip.as_ref())
-        .and_then(|indexed_tip| indexed_tip.tip.as_ref())
+        .and_then(|chain_view| chain_view.materialized_tip.as_ref())
+        .and_then(|materialized_tip| materialized_tip.tip.as_ref())
         .zip(chain_epoch.visible_tip.as_ref())
-        .is_some_and(|(indexed_tip, visible_tip)| indexed_tip == visible_tip)
+        .is_some_and(|(materialized_tip, visible_tip)| materialized_tip == visible_tip)
 }
 
 /// How old a persisted view status may be before a response stops vouching.
@@ -713,8 +716,9 @@ mod tests {
 
     fn synthetic_chain_view() -> ChainView {
         ChainView {
+            coverage: None,
             chain_epoch: Some(chain::ChainEpoch::default()),
-            indexed_tip: None,
+            materialized_tip: None,
             upstream_tip: None,
             materialized_views: None,
         }

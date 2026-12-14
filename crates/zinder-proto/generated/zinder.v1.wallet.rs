@@ -81,7 +81,7 @@ pub struct TransparentAddressBalancesRequest {
 }
 /// Confirmed balance across the requested addresses at one chain epoch.
 #[allow(clippy::all)]
-#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+#[derive(Clone, PartialEq, ::prost::Message)]
 pub struct TransparentAddressBalancesResponse {
     /// Chain view used for every address.
     #[prost(message, optional, tag = "1")]
@@ -171,7 +171,7 @@ pub mod transparent_unspent_output {
 /// makes the stream-wide single-epoch guarantee structural: a consumer reads
 /// the epoch once from the leading header and never reconciles it across items.
 #[allow(clippy::all)]
-#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+#[derive(Clone, PartialEq, ::prost::Message)]
 pub struct TransparentUnspentOutputsChunk {
     #[prost(oneof = "transparent_unspent_outputs_chunk::Body", tags = "1, 2")]
     pub body: ::core::option::Option<transparent_unspent_outputs_chunk::Body>,
@@ -179,7 +179,7 @@ pub struct TransparentUnspentOutputsChunk {
 /// Nested message and enum types in `TransparentUnspentOutputsChunk`.
 pub mod transparent_unspent_outputs_chunk {
     #[allow(clippy::all)]
-    #[derive(Clone, PartialEq, Eq, Hash, ::prost::Oneof)]
+    #[derive(Clone, PartialEq, ::prost::Oneof)]
     pub enum Body {
         /// Leading header carrying the chain epoch pinned for the entire stream
         /// (ADR-0003, ADR-0014). Sent once, before any item.
@@ -348,7 +348,7 @@ pub struct TransparentAddressTxId {
 /// makes the stream-wide single-epoch guarantee structural rather than a
 /// per-item repetition.
 #[allow(clippy::all)]
-#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+#[derive(Clone, PartialEq, ::prost::Message)]
 pub struct TransparentAddressTxIdsChunk {
     #[prost(oneof = "transparent_address_tx_ids_chunk::Body", tags = "1, 2")]
     pub body: ::core::option::Option<transparent_address_tx_ids_chunk::Body>,
@@ -356,7 +356,7 @@ pub struct TransparentAddressTxIdsChunk {
 /// Nested message and enum types in `TransparentAddressTxIdsChunk`.
 pub mod transparent_address_tx_ids_chunk {
     #[allow(clippy::all)]
-    #[derive(Clone, PartialEq, Eq, Hash, ::prost::Oneof)]
+    #[derive(Clone, PartialEq, ::prost::Oneof)]
     pub enum Body {
         /// Leading header carrying the chain epoch pinned for the entire stream
         /// (ADR-0003, ADR-0014). Sent once, before any item.

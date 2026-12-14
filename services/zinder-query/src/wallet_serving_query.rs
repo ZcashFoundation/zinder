@@ -1268,6 +1268,27 @@ where
         )
     }
 
+    fn chain_coverage_at(&self, chain_epoch: &ChainEpoch) -> Option<zinder_core::ChainCoverage> {
+        self.serving_pair_slot
+            .with_pinned_and_current(chain_epoch.id, |answering, current| {
+                crate::data_coverage::chain_coverage_at(
+                    answering.canonical(),
+                    current.canonical(),
+                    &self.native_endpoint_capabilities,
+                    chain_epoch,
+                )
+            })
+    }
+
+    fn data_coverage_policy(&self) -> Option<crate::DataCoveragePolicy> {
+        Some(self.serving_pair_slot.with_ephemeral(|pair| {
+            crate::data_coverage::data_coverage_policy(
+                pair.canonical(),
+                &self.native_endpoint_capabilities,
+            )
+        }))
+    }
+
     fn native_endpoint_capabilities(&self) -> &NativeWalletEndpointCapabilities {
         &self.native_endpoint_capabilities
     }
@@ -3714,7 +3735,7 @@ mod compact_block_stream_tests {
         }
 
         fn expected_view(&self) -> chain::ChainView {
-            zinder_store::chain_view_message(self.pair.chain_epoch())
+            crate::data_coverage::served_chain_view_for_test(&self.pair, self.pair.chain_epoch())
         }
 
         /// One read per block, plus the read of the tail hashes when the range

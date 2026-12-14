@@ -9,10 +9,10 @@ use std::{
 use async_trait::async_trait;
 use zinder_core::{
     BlockBlobArtifact, BlockFinalNoteCommitmentRoots, BlockHash, BlockHeaderArtifact, BlockHeight,
-    BlockHeightRange, CanonicalBlockFacts, CanonicalHistoryBounds, ChainEpoch, ChainEpochId,
-    CompactBlock, DisplacedBlock, DisplacedBlockArchiveCoverage, FinalNoteCommitmentRoot, Network,
-    NetworkUpgradeActivations, SubtreeRootArtifact, SubtreeRootRange, TransactionId,
-    TransactionLocation,
+    BlockHeightRange, BlockId, CanonicalBlockFacts, CanonicalHistoryBounds, ChainEpoch,
+    ChainEpochId, CompactBlock, DisplacedBlock, DisplacedBlockArchiveCoverage,
+    FinalNoteCommitmentRoot, Network, NetworkUpgradeActivations, SubtreeRootArtifact,
+    SubtreeRootRange, TransactionId, TransactionLocation,
 };
 use zinder_store::{
     BlockHashLookup, CanonicalActivationSchedule, CanonicalEventFence, ChainEventEnvelope,
@@ -247,6 +247,14 @@ impl CanonicalReader for ServedCanonicalReader {
 
     fn history_predecessor_digest(&self) -> Option<[u8; 32]> {
         delegate_served_reader!(self, history_predecessor_digest())
+    }
+
+    fn sealed_tip_at_or_below(&self, height: BlockHeight) -> Option<BlockId> {
+        delegate_served_reader!(self, sealed_tip_at_or_below(height))
+    }
+
+    fn oldest_retained_event_sequence(&self) -> u64 {
+        delegate_served_reader!(self, oldest_retained_event_sequence())
     }
 
     async fn block_header_at(

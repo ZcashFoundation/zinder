@@ -117,6 +117,38 @@ The server is trusted for this consistency. A client can still check what the re
 
 A reader keeps at most three replaced epochs open. While retained epochs and slow streams hold all of them, it postpones publishing new blocks. After the last retained epoch expires, streams have up to 30 seconds to release their read views. All generations share the configured block cache for each store. The [storage backend](storage-backend.md#how-readers-pin-a-consistent-view) describes the per-generation memory. A burst of blocks that no workflow reads by epoch does not wait on retention, and on a compatibility reader only requests still running when a block arrives can postpone it.
 
+## Data coverage
+
+A server that advertises `chain.read.data_coverage_v1` states which data it holds, so a client can tell missing data from data that does not exist. It states it in two places: an endpoint policy in `ServerInfo.data_coverage`, and the coverage of each response's epoch in `chain_view.coverage`.
+
+The policy names the data classes the endpoint serves:
+
+| Data class | Data | Served |
+| --- | --- | --- |
+| `BLOCK_HEADERS` | Block identities and headers | Always |
+| `COMPACT_BLOCKS` | Compact blocks and compact nullifiers | Always |
+| `FULL_BLOCKS` | Consensus-serialized blocks | With `storage.raw_blob_policy = "all"` |
+| `TREE_STATES` | Note commitment tree states and subtree roots | Always |
+| `POST_QUANTUM_DATA` | Post-quantum inputs and outputs of version 7 transactions | With full blocks |
+| `TRANSPARENT_ADDRESS_INDEX` | `WalletIndex` address balances, unspent outputs, history, and spend status | Where the endpoint serves `WalletIndex` |
+
+It also says whether history starts at genesis or at a checkpoint (`history_retention`), and lists the methods that leave a data class out of their responses (`method_omissions`). Compact block methods omit post-quantum data, so a client that needs it reads full blocks.
+
+A response's coverage describes its own epoch:
+
+- `history_floor_height` is the first height the store holds.
+- `classes` gives the first height each served class covers. Every class is contiguous from that height through the epoch's visible tip.
+- `sealed_tip` is the highest settled block stored in an immutable settled segment, or `nothing_sealed` when no block is. It is never above the settled tip. Settled blocks are sealed in segments of up to 4,096 blocks, so the sealed tip usually trails the settled tip. How far it trails depends on the storage engine: RocksDB segments end at multiples of 4,096, and PostgreSQL segments start after the last sealed block.
+- `event_floors` gives the oldest retained event of each chain event family, as of the server's newest admitted epoch. A cursor whose next event is below the floor has expired. The store can prune again before its next epoch, so a cursor at or above the floor can still expire, and resuming it then fails with `CHAIN_EVENT_CURSOR_EXPIRED`. Both families share one floor.
+
+Absent coverage means unknown, never complete. A server states coverage only from a reader that holds the response's epoch, current or retained for pins. It leaves coverage out when no reader does: the writer answered at an epoch the reader has not admitted or has moved past, as mempool snapshots, value pools, and pending transactions can, or a chain event comes from an epoch the reader no longer retains. `zinder-client` reads it as `ChainSnapshot::coverage`, and treats coverage that contradicts its epoch, such as a sealed tip above the settled tip, as unknown. `DataCoverage::require` fails on unknown coverage, so a consumer that checks before reading never mistakes missing metadata for complete history:
+
+```rust,ignore
+snapshot
+    .coverage()
+    .require(&[DataClass::CompactBlocks, DataClass::TreeStates], range)?;
+```
+
 ## Wallet projection construction
 
 The projector bulk-loads the retained canonical block facts through the settled tip and validates the loaded rows after a cold reopen. It refreshes its canonical secondary and applies the remaining replay tail with the wallet transition planner. The tail rows and the READY control record commit together. Following starts at the authenticated canonical cursor in that record.

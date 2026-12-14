@@ -7,7 +7,7 @@ import "zinder/v1/ops/server_info.proto";
 // One named chain height with the block hash at that height.
 //
 // Reused for every `{role}_tip` in the chain-view family (`visible_tip`,
-// `settled_tip`, `indexed_tip`) so the height/hash pairing has one shape.
+// `settled_tip`, `materialized_tip`) so the height/hash pairing has one shape.
 message BlockTip {
   // Block height for this tip.
   uint32 height = 1;
@@ -57,7 +57,7 @@ message ChainEpoch {
 // replays canonical chain events asynchronously and trails the canonical tip
 // while catching up. This is the height every materialized-view-backed read response can
 // actually answer for.
-message IndexedTip {
+message MaterializedTip {
   // Materialized block tip.
   BlockTip tip = 1;
 
@@ -97,7 +97,7 @@ message ChainView {
   // Materialized-view replay ceiling. Optional because responses that do not read the
   // materialized-view store, and cold starts before the first materialized block, leave
   // it unset. Absent means "unknown", never "at tip".
-  optional IndexedTip indexed_tip = 2;
+  optional MaterializedTip materialized_tip = 2;
 
   // Upstream node's view of the chain at response-construction time. Optional
   // because the source-plane probe is async; an early response may fire before
@@ -106,6 +106,98 @@ message ChainView {
 
   // Materialized-view status. Absent on responses without materialized views.
   optional MaterializedViewStatus materialized_views = 4;
+
+  // Data coverage behind this response, stated at `chain_epoch`. Absent means
+  // the server does not state coverage for this response; a consumer then
+  // treats every data class as not covered.
+  optional ChainCoverage coverage = 5;
+}
+
+// A kind of chain data whose retention a response states.
+//
+// A class names data, not a method. Discovery lists the classes a deployment
+// serves, and each `ChainCoverage` states the heights it covers.
+enum DataClass {
+  DATA_CLASS_UNSPECIFIED = 0;
+
+  // Block headers and block identities.
+  DATA_CLASS_BLOCK_HEADERS = 1;
+
+  // Compact blocks: shielded scan data and transparent script inputs and
+  // outputs.
+  DATA_CLASS_COMPACT_BLOCKS = 2;
+
+  // Raw blocks and the raw bytes of mined transactions. Served only by a
+  // deployment that retains block and transaction blobs.
+  DATA_CLASS_FULL_BLOCKS = 3;
+
+  // Note commitment tree states and completed subtree roots.
+  DATA_CLASS_TREE_STATES = 4;
+
+  // Post-quantum inputs and outputs of version 7 transactions, block by
+  // block. Compact blocks omit them.
+  DATA_CLASS_POST_QUANTUM_DATA = 5;
+
+  // Transparent and post-quantum address balances, unspent outputs, address
+  // history, and outpoint spend status, served by `WalletIndex`.
+  DATA_CLASS_TRANSPARENT_ADDRESS_INDEX = 6;
+}
+
+// Retention of one data class: every height from `first_height` through
+// `chain_epoch.visible_tip` is covered.
+message DataClassCoverage {
+  // Covered data class.
+  DataClass data_class = 1;
+
+  // First covered height. At or above `ChainCoverage.history_floor_height`.
+  uint32 first_height = 2;
+}
+
+// Marker for a store that has sealed no settled segment at or below the
+// response's settled tip.
+message NothingSealed {}
+
+// Oldest retained event of one chain-event family.
+message ChainEventFloor {
+  // Event family the floor applies to.
+  ChainEventStreamFamily family = 1;
+
+  // Lowest `ChainEventEnvelope.event_sequence` the family retained as of the
+  // server's newest admitted epoch. A cursor taken at sequence `s` has expired
+  // when `s + 1` is below this floor. The store can prune again before its
+  // next epoch, so a cursor at or above the floor can still expire.
+  uint64 oldest_retained_event_sequence = 2;
+}
+
+// Data coverage of one response, stated at its `ChainView.chain_epoch`.
+//
+// Coverage is ordered `sealed_tip <= settled_tip <= visible_tip`, and every
+// covered class is contiguous from its first height through the visible tip.
+// A class missing from `classes` is not covered by this response. The event
+// floors are the newest the server admitted, which can be newer than the
+// response's chain epoch.
+message ChainCoverage {
+  // First height of retained canonical history: 1 for a store built from
+  // genesis, or the height after the checkpoint a store was bootstrapped
+  // from. No class is covered below it.
+  uint32 history_floor_height = 1;
+
+  // Covered data classes, each with its first covered height.
+  repeated DataClassCoverage classes = 2;
+
+  // Physical sealing of settled history. Exactly one arm is set. A consumer
+  // treats a coverage without one as malformed, and so as unknown.
+  oneof sealing {
+    // Highest block whose settled segment is sealed, at or below
+    // `chain_epoch.settled_tip`.
+    BlockId sealed_tip = 3;
+
+    // No settled segment is sealed at or below `chain_epoch.settled_tip`.
+    NothingSealed nothing_sealed = 4;
+  }
+
+  // Oldest retained event of each chain-event family the server serves.
+  repeated ChainEventFloor event_floors = 5;
 }
 
 // Materialized-view lifecycle. Separates healthy replay from stalled replay,
@@ -1199,6 +1291,47 @@ message IndexServerInfo {
   // preference order. Empty while no endpoint has passed first-contact
   // verification, and when no node is configured.
   NodeCapabilitiesDescriptor node = 8;
+
+  // Static data coverage of the deployment. Absent when the server does not
+  // state it. Each response states its moving coverage in
+  // `ChainView.coverage`.
+  DataCoveragePolicy data_coverage = 9;
+}
+
+// How much canonical history a deployment keeps.
+enum HistoryRetention {
+  HISTORY_RETENTION_UNSPECIFIED = 0;
+
+  // Every block from height 1 through the visible tip.
+  HISTORY_RETENTION_FROM_GENESIS = 1;
+
+  // Every block after the checkpoint the store was bootstrapped from.
+  // `ChainCoverage.history_floor_height` names the first one.
+  HISTORY_RETENTION_FROM_CHECKPOINT = 2;
+}
+
+// Data classes one method leaves out of the data it returns.
+message MethodOmission {
+  // Capability string that names the method, such as
+  // `chain.read.compact_block_range_v3`.
+  string capability = 1;
+
+  // Classes the method's responses omit.
+  repeated DataClass omitted_classes = 2;
+}
+
+// Static data coverage of a deployment, stated in discovery.
+message DataCoveragePolicy {
+  // Data classes the deployment serves. `DATA_CLASS_FULL_BLOCKS` is present
+  // only when it retains raw blocks and transaction bytes.
+  repeated DataClass served_classes = 1;
+
+  // How much canonical history the deployment keeps.
+  HistoryRetention history_retention = 2;
+
+  // Classes that methods otherwise carrying a class's data leave out, keyed
+  // by the capability that names each method. Only served methods appear.
+  repeated MethodOmission method_omissions = 3;
 }
 
 // Broadcast node endpoint capability descriptor. Empty while no endpoint has

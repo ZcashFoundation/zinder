@@ -846,6 +846,7 @@ mod tests {
 
     fn chain_view(epoch_id: u64, height: u32, hash_byte: &str) -> chain::ChainView {
         chain::ChainView {
+            coverage: None,
             chain_epoch: Some(chain::ChainEpoch {
                 chain_epoch_id: epoch_id,
                 network_name: NETWORK.to_owned(),

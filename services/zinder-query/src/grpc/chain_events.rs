@@ -87,7 +87,11 @@ where
                 reader
                     .chain_events(cursor, resume.family)
                     .await
-                    .and_then(|chain_events| build_chain_events_response(&chain_events))
+                    .and_then(|chain_events| {
+                        build_chain_events_response(&chain_events, |chain_epoch| {
+                            reader.chain_coverage_at(chain_epoch)
+                        })
+                    })
                     .map_err(|error| crate::grpc::status_from_query_error(&error))
             }
         },
