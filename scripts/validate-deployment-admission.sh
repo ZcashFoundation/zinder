@@ -179,9 +179,7 @@ if [[ -n "$ci_pr_workflow" ]]; then
     exit 1
   fi
   if ! grep -Fxq '      - test-tiers' <<< "$ci_gate" \
-    || ! grep -Fxq '      - test' <<< "$ci_gate" \
-    || ! grep -Fxq '        run: scripts/test-nextest-selectors.sh' "$ci_pr_workflow" \
-    || ! grep -Fxq '        run: python3 -B scripts/test-read-conformance-selection.py' "$ci_pr_workflow"; then
+    || ! grep -Fxq '      - test' <<< "$ci_gate"; then
     echo "CI admission rejected: retain both reader test lanes and the read conformance checks" >&2
     exit 1
   fi

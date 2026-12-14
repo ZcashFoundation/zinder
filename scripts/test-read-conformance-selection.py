@@ -188,6 +188,42 @@ class LaneArguments(unittest.TestCase):
                 self.assertEqual(outcome.returncode, 2, outcome.stdout)
                 self.assertIn("partition", outcome.stderr)
 
+    def test_the_selector_and_its_policy_checks_must_run(self):
+        for name in ("Check configured nextest selectors", "Test read conformance selection policy"):
+            step = f"      - name: {name}"
+            for option in ("if: false", "continue-on-error: true"):
+                with self.subTest(step=name, option=option):
+                    workflow = self.edited(step, f"{step}\n        {option}")
+                    outcome = self.lane_args("ci", workflow)
+                    self.assertEqual(outcome.returncode, 2, outcome.stdout)
+                    self.assertIn(name, outcome.stderr)
+
+    def test_other_steps_cannot_stand_in_for_the_required_checks(self):
+        for command in ("scripts/test-nextest-selectors.sh",
+                        "python3 -B scripts/test-read-conformance-selection.py"):
+            with self.subTest(command=command):
+                run = f"        run: {command}"
+                workflow = self.edited(run, f"        run: true\n      - name: Optional\n"
+                                           f"        if: false\n{run}")
+                outcome = self.lane_args("ci", workflow)
+                self.assertEqual(outcome.returncode, 2, outcome.stdout)
+                self.assertIn(command, outcome.stderr)
+
+    def test_a_required_reader_job_cannot_be_disabled_or_made_optional(self):
+        for lane, job in (("ci", "test"), ("ci-postgres", "test-tiers"), ("ci", "dependencies")):
+            header = f"  {job}:"
+            for option in ("if: false", "continue-on-error: true"):
+                with self.subTest(job=job, option=option):
+                    old = WORKFLOW.read_text().split(f"\n{header}\n", 1)[1].split("    runs-on:", 1)[0]
+                    before = f"{header}\n{old}"
+                    after = before
+                    if option == "if: false":
+                        after = before.replace("    if: needs.changes.outputs.rust_needed == 'true'\n", "")
+                    workflow = self.edited(before, f"{after}    {option}\n")
+                    outcome = self.lane_args(lane, workflow)
+                    self.assertEqual(outcome.returncode, 2, outcome.stdout)
+                    self.assertIn(job, outcome.stderr)
+
     def test_a_folded_run_cannot_hide_a_filter(self):
         step = self.postgres_step()
         for marker in (">", ">-"):

@@ -127,11 +127,19 @@ for pattern in 'path: dist/image-evidence/' 'pattern: signed-manifest-*' 'name: 
     --release-workflow "$temporary_directory/incomplete-image-evidence.yml"
 done
 
-for line in '      - test-tiers' '      - test' '        run: scripts/test-nextest-selectors.sh' \
-  '        run: python3 -B scripts/test-read-conformance-selection.py'; do
+for line in '      - test-tiers' '      - test'; do
   grep -Fxv "$line" "$ci_pr_workflow" > "$temporary_directory/incomplete-reader-ci.yml"
   expect_rejected_because "missing reader gate $line" "retain both reader test lanes" \
     --ci-pr-workflow "$temporary_directory/incomplete-reader-ci.yml"
+done
+
+for step in 'Check configured nextest selectors' 'Test read conformance selection policy'; do
+  for option in 'if: false' 'continue-on-error: true'; do
+    sed "/^      - name: $step$/a\        $option" \
+      "$ci_pr_workflow" > "$temporary_directory/optional-reader-check.yml"
+    expect_rejected_because "$step with $option" "must run unconditionally" \
+      --ci-pr-workflow "$temporary_directory/optional-reader-check.yml"
+  done
 done
 
 sed 's/shard: \[1, 2, 3, 4\]/shard: [1, 2, 3]/' \

@@ -81,6 +81,9 @@ the `test` shards together, the script checks that the matrix runs every
 hash partition exactly once. Use a single line or a literal YAML block
 (`run: |`) for these commands. Each step must run nextest unconditionally.
 Only the directory creation for the extracted archive may precede it.
+The selector check runs in `test-tiers` and its policy tests run in
+`dependencies`. Both steps must run whenever their jobs run, and a failure
+must fail the job.
 The checker rejects folded blocks because folding can change which
 arguments belong to a command. It fails when an
 engine lacks a shared case another engine runs, when the canonical, chain

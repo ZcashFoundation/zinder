@@ -21,11 +21,17 @@ PREFIX = "zinder-query::acceptance integration::read_conformance::"
 
 # The lane that runs each engine's cases.
 ENGINE_LANES = {"in_memory": "ci", "rocksdb": "ci", "postgres": "ci-postgres"}
-# The `ci-pr` step that runs each lane, and the PostgreSQL major version its
+# The `ci-pr` job and step running each lane, and the PostgreSQL major version its
 # test database must run, if it needs one.
 LANE_STEPS = {
-    "ci": ("Test (unit + integration)", None),
-    "ci-postgres": ("Test (PostgreSQL 18 driver)", "18"),
+    "ci": ("test", "Test (unit + integration)", None),
+    "ci-postgres": ("test-tiers", "Test (PostgreSQL 18 driver)", "18"),
+}
+CHECK_STEPS = {
+    "Check configured nextest selectors": ("test-tiers", "scripts/test-nextest-selectors.sh"),
+    "Test read conformance selection policy": (
+        "dependencies", "python3 -B scripts/test-read-conformance-selection.py"
+    ),
 }
 # Every engine registers these through `shared_reader_conformance!`, and they
 # must not be empty.
@@ -64,18 +70,23 @@ def block_end(lines, start, depth):
                  if lines[index].strip() and indent(lines[index]) <= depth), len(lines))
 
 
-def find_step(lines, name):
+def find_step(lines, name, job_name):
     starts = [index for index, line in enumerate(lines) if line == f"      - name: {name}"]
     if len(starts) != 1:
         raise SelectionError(f"expected one step named {name!r}, found {len(starts)}")
     start = starts[0]
     end = block_end(lines, start, 6)
-    if any(line.startswith(("        if:", "        continue-on-error:")) for line in lines[start:end]):
+    if any(re.match(r"^        (if|continue-on-error|shell) *:", line) for line in lines[start:end]):
         raise SelectionError(f"step {name!r} must run unconditionally and fail its job on errors")
     jobs = [index for index in range(start) if re.fullmatch(r"  [A-Za-z0-9_-]+:", lines[index])]
-    if not jobs:
-        raise SelectionError(f"step {name!r} belongs to no job")
-    return lines[start:end], lines[jobs[-1]:block_end(lines, jobs[-1], 2)]
+    if not jobs or lines[jobs[-1]] != f"  {job_name}:":
+        raise SelectionError(f"step {name!r} must run in {job_name}")
+    job = lines[jobs[-1]:block_end(lines, jobs[-1], 2)]
+    conditions = [line for line in job if re.match(r"^    (if|continue-on-error) *:", line)]
+    required = [] if job_name == "dependencies" else ["    if: needs.changes.outputs.rust_needed == 'true'"]
+    if conditions != required:
+        raise SelectionError(f"job {job_name} must keep its CI scope and fail on errors")
+    return lines[start:end], job
 
 
 def run_command(step):
@@ -174,8 +185,13 @@ def postgres_major(step, job):
 
 
 def lane_args(workflow, lane):
-    name, major = LANE_STEPS[lane]
-    step, job = find_step(workflow.read_text().splitlines(), name)
+    lines = workflow.read_text().splitlines()
+    for name, (job_name, command) in CHECK_STEPS.items():
+        check, _ = find_step(lines, name, job_name)
+        if run_command(check) != command:
+            raise SelectionError(f"step {name!r} must run {command!r}")
+    job_name, name, major = LANE_STEPS[lane]
+    step, job = find_step(lines, name, job_name)
     selected = selection_args(run_command(step), step, job)
     if major is not None and postgres_major(step, job) != major:
         raise SelectionError(f"step {name!r} must test PostgreSQL {major}")
