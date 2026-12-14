@@ -35,12 +35,12 @@ use zinder_postgres::{
 };
 use zinder_store::{
     CanonicalReorgPolicy, CanonicalStoreError, RawBlobRetention, RocksDbCanonicalSecondary,
-    RocksDbResourceBudget, SpentOutputCommit, SpentOutputResolver, SpentOutputRun,
-    next_spent_output_run_range,
+    RocksDbOpenResources, RocksDbResourceBudget, SpentOutputCommit, SpentOutputResolver,
+    SpentOutputRun, next_spent_output_run_range,
 };
 
 use crate::{
-    background_pass::BackgroundSecondary,
+    background_pass::{BackgroundSecondary, BackgroundSecondaryHandle, SecondaryOpening},
     runtime_config::{
         HistoricalWorkGate, sleep_or_cancel, wait_until_historical_work_or_cancelled,
     },
@@ -195,7 +195,7 @@ async fn run_spent_output_recording<Writer: SpentOutputRunWriter>(
     context: SpentOutputRecordingContext<Writer>,
     cancel: CancellationToken,
 ) {
-    let Some(secondary) = BackgroundSecondary {
+    let Some(runs) = BackgroundSecondary {
         canonical_primary_path: &context.canonical_primary_path,
         secondary_path: &context.secondary_path,
         network_upgrade_activations: &context.network_upgrade_activations,
@@ -203,7 +203,7 @@ async fn run_spent_output_recording<Writer: SpentOutputRunWriter>(
         reorg_policy: context.reorg_policy,
         resource_budget: context.resource_budget,
     }
-    .open_when_published(
+    .open_when_published::<SecondaryRuns>(
         || context.gate.record_open_metric(),
         &cancel,
         "spent_output_recording_secondary_unavailable",
@@ -213,7 +213,7 @@ async fn run_spent_output_recording<Writer: SpentOutputRunWriter>(
         return;
     };
     record_spent_outputs(
-        SecondaryRuns(secondary),
+        runs,
         &context.writer,
         (&context.gate, context.cache_max_outputs),
         &cancel,
@@ -326,6 +326,14 @@ fn unavailable(error: impl ToString) -> SpentOutputRunWriteError {
 
 /// A `RocksDB` canonical secondary of the writer's primary.
 struct SecondaryRuns(RocksDbCanonicalSecondary);
+
+impl BackgroundSecondaryHandle for SecondaryRuns {
+    fn open_ready(opening: &SecondaryOpening) -> Result<Self, CanonicalStoreError> {
+        opening
+            .open_canonical_secondary(RocksDbOpenResources::for_spent_output_recording)
+            .map(Self)
+    }
+}
 
 impl RunSource for SecondaryRuns {
     fn resolve_next_run(

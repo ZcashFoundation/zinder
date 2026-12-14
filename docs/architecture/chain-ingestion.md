@@ -636,6 +636,12 @@ the bound changes only how many creating blocks it reads, never a result. A
 store built from a checkpoint records a marker for an output created below its
 first retained block, and no reader can complete a block that spends one.
 
+On RocksDB, the recorder caches verified header lookups for the settled
+blocks that created those outputs. A header index can exceed 1 MiB, so
+the recorder divides its private 64 MiB block cache into 16 shards.
+Smaller budgets use fewer shards to keep at least 4 MiB per shard.
+Sequential scans and live-tail reads still skip cache insertion.
+
 The pass runs while ingest follows the tip, as the tree-state passes do.
 Shutdown ends it without waiting for a run: the run being resolved ends after
 the block it is reading, a lookup stops within 32 creating blocks and drops

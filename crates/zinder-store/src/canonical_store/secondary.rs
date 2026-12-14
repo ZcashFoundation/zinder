@@ -1103,6 +1103,7 @@ impl RocksDbCanonicalSecondary {
             self.segment_context(),
             &self.ready_evidence,
             heights,
+            &store_access::uncached_read_options(),
             visit,
         )
     }
