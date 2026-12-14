@@ -500,7 +500,7 @@ pub(crate) async fn a_quiet_stream_reports_the_writer_attestation_until_it_expir
         &sample_regtest_upgrade_activations(),
     )?;
     let tip = block_id(&chain, 3)?;
-    let (mut endpoint, writer) = harness.serve_follow(IDLE).await?;
+    let (mut endpoint, writer) = harness.serve_follow(ATTESTATION_IDLE).await?;
     let upstream = UpstreamHeights {
         committed_height: Some(tip.height),
         estimated_height: Some(tip.height),
@@ -529,7 +529,7 @@ pub(crate) async fn a_quiet_stream_reports_the_writer_attestation_until_it_expir
     assert_eq!(idle.confirmed_block, Some(tip));
     assert_eq!(idle.upstream, upstream);
     ensure!(
-        idle.observed_at.is_some() && idle.age.is_some_and(|age| age < 2 * IDLE),
+        idle.observed_at.is_some() && idle.age.is_some_and(|age| age < 2 * ATTESTATION_IDLE),
         "a fresh attestation carries its observation time and age: {idle:?}"
     );
 
@@ -560,7 +560,7 @@ pub(crate) async fn a_quiet_stream_reports_the_writer_attestation_until_it_expir
             break idle;
         }
         ensure!(
-            attested_at.elapsed() < 3 * IDLE + STALE_SLACK,
+            attested_at.elapsed() < 3 * ATTESTATION_IDLE + STALE_SLACK,
             "an expired attestation was still reported {:?} after it was made",
             attested_at.elapsed()
         );
@@ -569,11 +569,12 @@ pub(crate) async fn a_quiet_stream_reports_the_writer_attestation_until_it_expir
     assert_eq!(expired.state, ChainFreshnessState::Unknown, "{expired:?}");
     assert_eq!(expired.confirmed_block, None);
     ensure!(
-        expired.age.is_some_and(|age| age > 2 * IDLE),
+        expired.age.is_some_and(|age| age > 2 * ATTESTATION_IDLE),
         "an expired attestation keeps its age: {expired:?}"
     );
     ensure!(
-        expired_after + OBSERVATION_RESOLUTION > 2 * IDLE && expired_after < 3 * IDLE + STALE_SLACK,
+        expired_after + OBSERVATION_RESOLUTION > 2 * ATTESTATION_IDLE
+            && expired_after < 3 * ATTESTATION_IDLE + STALE_SLACK,
         "the attestation expired {expired_after:?} after it was made"
     );
     drop(stream);
@@ -582,6 +583,11 @@ pub(crate) async fn a_quiet_stream_reports_the_writer_attestation_until_it_expir
 
 /// Scheduling slack for an `Idle` step sent at the end of its interval.
 const STALE_SLACK: Duration = Duration::from_millis(600);
+
+/// Idle interval of the attestation case, longer than the 500 ms a
+/// `PostgreSQL` reader reuses one freshness read, so every `Idle` step reads
+/// the writer's latest attestation and reports it before it expires.
+const ATTESTATION_IDLE: Duration = Duration::from_millis(600);
 
 /// Resolution of the observation time or age a reader measures from, in
 /// whole milliseconds, which can make an attestation read up to this much
@@ -608,7 +614,7 @@ async fn visible_tip_freshness(
     endpoint: &mut FollowEndpoint,
     state: ChainFreshnessState,
 ) -> eyre::Result<ChainFreshness> {
-    let deadline = Instant::now() + IDLE;
+    let deadline = Instant::now() + ATTESTATION_IDLE;
     loop {
         let freshness = endpoint
             .clients
