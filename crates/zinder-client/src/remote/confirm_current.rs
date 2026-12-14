@@ -9,7 +9,7 @@ use zinder_core::{
 use zinder_proto::{v1::chain, wire::chain_epoch_pin_message, wire::decode_chain_freshness};
 
 use super::{
-    AdmittedChannel, RemoteChainIndex, block_id_from_message, block_selector_to_message,
+    RemoteChainIndex, block_id_from_message, block_selector_to_message,
     chain_epoch_from_chain_view_with_pin, ensure_block_id_matches_selector_and_visible_tip,
 };
 use crate::{
@@ -51,11 +51,7 @@ impl RemoteChainIndex {
         &self,
         candidate_tip: BlockId,
     ) -> Result<TipConfirmation, IndexerError> {
-        let admitted = self.require_capabilities_channel(REQUIRED).await?;
-        let served = match self
-            .served_block_at(&admitted, candidate_tip.height, None)
-            .await
-        {
+        let served = match self.served_block_at(candidate_tip.height, None).await {
             Ok(served) => served,
             Err(IndexerError::NotFound { resource }) => {
                 let chain_epoch = self.current_epoch().await?;
@@ -68,10 +64,7 @@ impl RemoteChainIndex {
                 }
                 // The server reached the candidate's height between the two
                 // reads, so read the block once more.
-                match self
-                    .served_block_at(&admitted, candidate_tip.height, None)
-                    .await
-                {
+                match self.served_block_at(candidate_tip.height, None).await {
                     Ok(served) => served,
                     Err(IndexerError::NotFound { .. }) => {
                         return Err(IndexerError::NotFound { resource });
@@ -81,12 +74,11 @@ impl RemoteChainIndex {
             }
             Err(error) => return Err(error),
         };
-        self.confirm_served(&admitted, candidate_tip, served).await
+        self.confirm_served(candidate_tip, served).await
     }
 
     async fn confirm_served(
         &self,
-        admitted: &AdmittedChannel,
         candidate_tip: BlockId,
         served: ServedBlock,
     ) -> Result<TipConfirmation, IndexerError> {
@@ -114,10 +106,7 @@ impl RemoteChainIndex {
                 });
             }
             Ordering::Equal => true,
-            Ordering::Greater => {
-                self.serves_on_epoch(admitted, confirmed, served.chain_epoch)
-                    .await?
-            }
+            Ordering::Greater => self.serves_on_epoch(confirmed, served.chain_epoch).await?,
         };
         if !covers_candidate {
             return withheld(WithholdReason::Unconfirmed { confirmed });
@@ -138,7 +127,6 @@ impl RemoteChainIndex {
     /// lower block on that chain is an ancestor of it.
     async fn serves_on_epoch(
         &self,
-        admitted: &AdmittedChannel,
         block: BlockId,
         chain_epoch: ChainEpoch,
     ) -> Result<bool, IndexerError> {
@@ -148,12 +136,13 @@ impl RemoteChainIndex {
             Ordering::Less => {}
         }
         match self
-            .served_block_at(admitted, block.height, Some(chain_epoch.pin()))
+            .served_block_at(block.height, Some(chain_epoch.pin()))
             .await
         {
             Ok(served) => Ok(served.block == block),
-            // The server dropped the epoch since the first read; the next
-            // check reads a newer one.
+            // The server dropped the epoch since the first read, or the
+            // handle moved to an endpoint without it; the next check reads
+            // a newer one.
             Err(IndexerError::ChainEpochPinUnavailable) => Ok(false),
             Err(error) => Err(error),
         }
@@ -161,15 +150,15 @@ impl RemoteChainIndex {
 
     async fn served_block_at(
         &self,
-        admitted: &AdmittedChannel,
         height: BlockHeight,
         at_epoch: Option<ChainEpochPin>,
     ) -> Result<ServedBlock, IndexerError> {
         let selector = BlockSelector::Height(height);
+        let admitted = self.require_capabilities_channel(REQUIRED).await?;
         let sent_at = Instant::now();
         let (_slot, response) = self
             .read_rpc_on_admitted(
-                admitted,
+                &admitted,
                 REQUIRED,
                 chain::BlockSelectorRequest {
                     selector: Some(block_selector_to_message(selector)?),

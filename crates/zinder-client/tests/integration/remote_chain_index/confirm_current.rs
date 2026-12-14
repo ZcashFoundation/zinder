@@ -51,11 +51,54 @@ struct AttestedReader {
     /// as if the epoch left retention.
     retains_pins: bool,
     pinned_reads: Arc<AtomicU64>,
+    /// How many unpinned reads answer as if the block were above the
+    /// visible tip, as on a server still reaching it.
+    unpinned_misses: Arc<AtomicU64>,
+    /// How long a pinned read takes to answer.
+    pinned_delay: Duration,
 }
 
 impl AttestedReader {
+    /// A reader that relays `freshness`, or no attestation.
+    fn new(
+        chain: &ChainFixture,
+        freshness: Option<ChainFreshness>,
+        retains_pins: bool,
+    ) -> Result<Self> {
+        let epoch = chain
+            .chain_epoch(ChainEpochId::new(7))
+            .ok_or_eyre("empty fixture chain")?;
+        Ok(Self {
+            blocks: Arc::new(fixture_blocks(chain)),
+            chain_view: chain::ChainView {
+                chain_epoch: Some(chain_epoch_message(epoch)),
+                freshness: freshness.as_ref().map(chain_freshness_message),
+                ..Default::default()
+            },
+            visible_tip_pin: chain_epoch_pin_message(epoch.pin()),
+            retains_pins,
+            pinned_reads: Arc::new(AtomicU64::new(0)),
+            unpinned_misses: Arc::new(AtomicU64::new(0)),
+            pinned_delay: Duration::ZERO,
+        })
+    }
+
+    async fn serve(self) -> Result<RemoteChainIndex> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let endpoint = format!("http://{}", listener.local_addr()?);
+        tokio::spawn(
+            Server::builder()
+                .add_service(self)
+                .serve_with_incoming(TcpListenerStream::new(listener)),
+        );
+        Ok(RemoteChainIndex::connect(RemoteOpenOptions {
+            endpoint,
+            network: Network::ZcashRegtest,
+        })?)
+    }
+
     async fn spawn(chain: &ChainFixture, freshness: ChainFreshness) -> Result<RemoteChainIndex> {
-        Ok(Self::spawn_scripted(chain, Some(freshness), true).await?.0)
+        Self::new(chain, Some(freshness), true)?.serve().await
     }
 
     /// Spawns a reader that relays `freshness`, or no attestation, and
@@ -65,33 +108,54 @@ impl AttestedReader {
         freshness: Option<ChainFreshness>,
         retains_pins: bool,
     ) -> Result<(RemoteChainIndex, Arc<AtomicU64>)> {
-        let epoch = chain
-            .chain_epoch(ChainEpochId::new(7))
-            .ok_or_eyre("empty fixture chain")?;
-        let pinned_reads = Arc::new(AtomicU64::new(0));
-        let reader = Self {
-            blocks: Arc::new(fixture_blocks(chain)),
-            chain_view: chain::ChainView {
-                chain_epoch: Some(chain_epoch_message(epoch)),
-                freshness: freshness.as_ref().map(chain_freshness_message),
-                ..Default::default()
-            },
-            visible_tip_pin: chain_epoch_pin_message(epoch.pin()),
-            retains_pins,
-            pinned_reads: Arc::clone(&pinned_reads),
+        let reader = Self::new(chain, freshness, retains_pins)?;
+        let pinned_reads = Arc::clone(&reader.pinned_reads);
+        Ok((reader.serve().await?, pinned_reads))
+    }
+
+    async fn block_id(
+        &self,
+        request: chain::BlockSelectorRequest,
+    ) -> std::result::Result<Response<chain::BlockIdResponse>, Status> {
+        let above_visible_tip = || {
+            status_for_reason(
+                ErrorReason::BlockNotInBestChain,
+                "height is above the visible tip",
+            )
         };
-        let listener = TcpListener::bind("127.0.0.1:0").await?;
-        let endpoint = format!("http://{}", listener.local_addr()?);
-        tokio::spawn(
-            Server::builder()
-                .add_service(reader)
-                .serve_with_incoming(TcpListenerStream::new(listener)),
-        );
-        let index = RemoteChainIndex::connect(RemoteOpenOptions {
-            endpoint,
-            network: Network::ZcashRegtest,
-        })?;
-        Ok((index, pinned_reads))
+        if let Some(pin) = request.at_visible_tip {
+            self.pinned_reads.fetch_add(1, Ordering::SeqCst);
+            tokio::time::sleep(self.pinned_delay).await;
+            if !self.retains_pins || pin != self.visible_tip_pin {
+                return Err(status_for_reason(
+                    ErrorReason::ChainEpochPinUnavailable,
+                    "the pinned epoch is no longer retained",
+                ));
+            }
+        } else if self
+            .unpinned_misses
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |misses| {
+                misses.checked_sub(1)
+            })
+            .is_ok()
+        {
+            return Err(above_visible_tip());
+        }
+        let height = match request.selector.and_then(|selector| selector.selector) {
+            Some(chain::block_selector::Selector::Height(height)) => height,
+            Some(chain::block_selector::Selector::Hash(_)) | None => {
+                return Err(Status::invalid_argument("expected a height selector"));
+            }
+        };
+        let served = self
+            .blocks
+            .iter()
+            .find(|block| block.height.value() == height)
+            .ok_or_else(above_visible_tip)?;
+        Ok(Response::new(chain::BlockIdResponse {
+            chain_view: Some(self.chain_view.clone()),
+            block_id: Some(block_id_message(*served)),
+        }))
     }
 
     fn visible_tip(&self) -> Option<&BlockId> {
@@ -147,39 +211,11 @@ impl Service<http::Request<Body>> for AttestedReader {
 
 impl UnaryService<chain::BlockSelectorRequest> for AttestedReader {
     type Response = chain::BlockIdResponse;
-    type Future = Ready<std::result::Result<Response<Self::Response>, Status>>;
+    type Future = BoxFuture<Response<Self::Response>, Status>;
 
     fn call(&mut self, request: Request<chain::BlockSelectorRequest>) -> Self::Future {
-        let request = request.into_inner();
-        if let Some(pin) = request.at_visible_tip {
-            self.pinned_reads.fetch_add(1, Ordering::SeqCst);
-            if !self.retains_pins || pin != self.visible_tip_pin {
-                return ready(Err(status_for_reason(
-                    ErrorReason::ChainEpochPinUnavailable,
-                    "the pinned epoch is no longer retained",
-                )));
-            }
-        }
-        let height = match request.selector.and_then(|selector| selector.selector) {
-            Some(chain::block_selector::Selector::Height(height)) => height,
-            Some(chain::block_selector::Selector::Hash(_)) | None => {
-                return ready(Err(Status::invalid_argument("expected a height selector")));
-            }
-        };
-        let served = self
-            .blocks
-            .iter()
-            .find(|block| block.height.value() == height);
-        ready(match served {
-            Some(block) => Ok(Response::new(chain::BlockIdResponse {
-                chain_view: Some(self.chain_view.clone()),
-                block_id: Some(block_id_message(*block)),
-            })),
-            None => Err(status_for_reason(
-                ErrorReason::BlockNotInBestChain,
-                "height is above the visible tip",
-            )),
-        })
+        let reader = self.clone();
+        Box::pin(async move { reader.block_id(request.into_inner()).await })
     }
 }
 
@@ -464,6 +500,60 @@ async fn a_writer_confirmation_below_the_candidate_leaves_it_unconfirmed() -> Re
         index.confirm_current(block_of(&chain, TIP)?).await?,
         TipConfirmation::Withheld(WithholdReason::Unconfirmed { confirmed })
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_server_that_reaches_the_candidate_between_reads_confirms_it() -> Result<()> {
+    let chain = main_chain();
+    let tip = block_of(&chain, TIP)?;
+    let freshness = attested(
+        ChainFreshnessState::Current,
+        Duration::from_secs(1),
+        Some(tip),
+    );
+
+    let reader = AttestedReader::new(&chain, Some(freshness), true)?;
+    reader.unpinned_misses.store(1, Ordering::SeqCst);
+    let index = reader.serve().await?;
+    assert!(matches!(
+        index.confirm_current(tip).await?,
+        TipConfirmation::Current(confirmation) if confirmation.tip() == tip
+    ));
+
+    // A tip at the candidate's height with no block there is an error, not
+    // a reason to withhold.
+    let reader = AttestedReader::new(&chain, Some(freshness), true)?;
+    reader.unpinned_misses.store(2, Ordering::SeqCst);
+    let index = reader.serve().await?;
+    assert!(matches!(
+        index.confirm_current(tip).await,
+        Err(IndexerError::NotFound { .. })
+    ));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_second_read_that_outlasts_the_attestation_withholds_the_candidate() -> Result<()> {
+    let chain = main_chain();
+    let candidate = block_of(&chain, TIP - 4)?;
+    // The attestation has 200 milliseconds left, and the pinned read that
+    // shows the candidate under the writer's confirmation takes longer.
+    let freshness = attested(
+        ChainFreshnessState::CatchingUp,
+        Duration::from_millis(19_800),
+        Some(block_of(&chain, TIP - 2)?),
+    );
+    let mut reader = AttestedReader::new(&chain, Some(freshness), true)?;
+    reader.pinned_delay = Duration::from_millis(600);
+    let pinned_reads = Arc::clone(&reader.pinned_reads);
+    let index = reader.serve().await?;
+
+    assert_eq!(
+        index.confirm_current(candidate).await?,
+        TipConfirmation::Withheld(WithholdReason::StaleWriter { freshness })
+    );
+    assert_eq!(pinned_reads.load(Ordering::SeqCst), 1);
     Ok(())
 }
 
