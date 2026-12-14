@@ -259,6 +259,20 @@ class CounterDeltas(unittest.TestCase):
         for hidden in (SECRET, 'leaky-status', 'wallet_query', *OPS, '10.9.0'):
             self.assertNotIn(hidden, text)
 
+    def test_stale_tip_refusals_keep_reader_method_labels(self):
+        metric = 'zinder_compat_stale_tip_refusals_total'
+        route = Route([done(i) for i in range(32)], bumps=(
+            (OPS[0], sample(metric, 3, method='get_latest_block')),
+            (OPS[0], sample(metric, 2, method='get_lightd_info')),
+            (OPS[1], sample(metric, 1, method=SECRET)),
+        ))
+        report = run(route, load.range_wave, 32, 1, 10)
+        first, second = report['readers']
+        self.assertEqual(first['stale_tip_refusals'], {'get_latest_block': 3, 'get_lightd_info': 2})
+        self.assertEqual(second['stale_tip_refusals'], {'other': 1})
+        self.assertEqual(report['refusals_by_source']['reader_stale_tip'], 6)
+        self.assertNotIn(SECRET, json.dumps(report))
+
     def test_counter_reset_is_a_violation(self):
         route = Route([done(i) for i in range(32)])
         route.metrics[GATEWAY] = [sample('ohttp_upstream_calls_total', 50, rpc='GetBlockRange')]

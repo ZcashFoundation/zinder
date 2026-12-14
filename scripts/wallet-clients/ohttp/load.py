@@ -69,7 +69,8 @@ READER_COUNTERS = (
      ({'request', 'client_stream'},), {}),
     ('receive_timeouts', 'zinder_grpc_request_receive_timeouts_total', ('pool',),
      ({'request', 'client_stream'},), {}),
-    ('stale_tip_refusals', 'zinder_compat_stale_tip_refusals_total', ('method',), (METHODS,), {}),
+    ('stale_tip_refusals', 'zinder_compat_stale_tip_refusals_total', ('method',),
+     ({'get_latest_block', 'get_lightd_info'},), {}),
     ('send_stalls', 'zinder_grpc_response_send_stalls_total', (), (), {}),
 )
 
