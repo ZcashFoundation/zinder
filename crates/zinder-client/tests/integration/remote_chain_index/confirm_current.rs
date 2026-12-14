@@ -54,6 +54,9 @@ struct AttestedReader {
     /// How many unpinned reads answer as if the block were above the
     /// visible tip, as on a server still reaching it.
     unpinned_misses: Arc<AtomicU64>,
+    /// The attestation a pinned read relays instead, as from a writer whose
+    /// state changed after the first read.
+    pinned_freshness: Option<ChainFreshness>,
     /// How long a pinned read takes to answer.
     pinned_delay: Duration,
     /// How long an unpinned read takes to answer.
@@ -81,6 +84,7 @@ impl AttestedReader {
             retains_pins,
             pinned_reads: Arc::new(AtomicU64::new(0)),
             unpinned_misses: Arc::new(AtomicU64::new(0)),
+            pinned_freshness: None,
             pinned_delay: Duration::ZERO,
             unpinned_delay: Duration::ZERO,
         })
@@ -126,8 +130,12 @@ impl AttestedReader {
                 "height is above the visible tip",
             )
         };
+        let mut chain_view = self.chain_view.clone();
         if let Some(pin) = request.at_visible_tip {
             self.pinned_reads.fetch_add(1, Ordering::SeqCst);
+            if let Some(latest) = &self.pinned_freshness {
+                chain_view.freshness = Some(chain_freshness_message(latest));
+            }
             tokio::time::sleep(self.pinned_delay).await;
             if !self.retains_pins || pin != self.visible_tip_pin {
                 return Err(status_for_reason(
@@ -159,7 +167,7 @@ impl AttestedReader {
             .find(|block| block.height.value() == height)
             .ok_or_else(above_visible_tip)?;
         Ok(Response::new(chain::BlockIdResponse {
-            chain_view: Some(self.chain_view.clone()),
+            chain_view: Some(chain_view),
             block_id: Some(block_id_message(*served)),
         }))
     }
@@ -638,6 +646,74 @@ async fn a_second_read_that_never_answers_withholds_the_candidate_when_the_attes
         TipConfirmation::Withheld(WithholdReason::StaleWriter { freshness })
     );
     assert_eq!(pinned_reads.load(Ordering::SeqCst), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_writer_that_stops_confirming_during_the_second_read_withholds_the_candidate()
+-> Result<()> {
+    let chain = main_chain();
+    let candidate = block_of(&chain, TIP - 4)?;
+    let freshness = attested(
+        ChainFreshnessState::CatchingUp,
+        Duration::from_secs(1),
+        Some(block_of(&chain, TIP - 2)?),
+    );
+    // The reader still serves the first read's epoch, but by the pinned read
+    // its writer saw the node switch branches, or lost the node.
+    for latest in [
+        attested(
+            ChainFreshnessState::AwaitingReplacement,
+            Duration::from_millis(100),
+            None,
+        ),
+        attested(
+            ChainFreshnessState::Disconnected,
+            Duration::from_millis(100),
+            None,
+        ),
+    ] {
+        let mut reader = AttestedReader::new(&chain, Some(freshness), true)?;
+        reader.pinned_freshness = Some(latest);
+        let pinned_reads = Arc::clone(&reader.pinned_reads);
+        let index = reader.serve().await?;
+        assert_eq!(
+            index.confirm_current(candidate).await?,
+            TipConfirmation::Withheld(WithholdReason::StaleWriter { freshness: latest }),
+            "latest {latest:?}"
+        );
+        assert_eq!(pinned_reads.load(Ordering::SeqCst), 1);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_writer_confirmation_that_moves_during_the_second_read_leaves_the_candidate_unconfirmed()
+-> Result<()> {
+    let chain = main_chain();
+    let candidate = block_of(&chain, TIP - 4)?;
+    let freshness = attested(
+        ChainFreshnessState::CatchingUp,
+        Duration::from_secs(1),
+        Some(block_of(&chain, TIP - 2)?),
+    );
+    // By the pinned read, the writer confirmed a block on another branch.
+    let moved = block_of(
+        &chain.fork_at(BlockHeight::new(TIP - 3))?.extend_blocks(3),
+        TIP - 1,
+    )?;
+    let mut reader = AttestedReader::new(&chain, Some(freshness), true)?;
+    reader.pinned_freshness = Some(attested(
+        ChainFreshnessState::Current,
+        Duration::from_millis(100),
+        Some(moved),
+    ));
+    let index = reader.serve().await?;
+
+    assert_eq!(
+        index.confirm_current(candidate).await?,
+        TipConfirmation::Withheld(WithholdReason::Unconfirmed { confirmed: moved })
+    );
     Ok(())
 }
 

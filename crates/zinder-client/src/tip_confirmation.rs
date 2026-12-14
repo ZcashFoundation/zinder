@@ -87,7 +87,8 @@ pub enum WithholdReason {
     /// The writer has not yet confirmed the chain this server serves through
     /// the candidate's height: the block it last confirmed is below the
     /// candidate, or not on this server's chain, as on a replica that lags
-    /// its writer. Ask again shortly.
+    /// its writer, or it confirmed another block while the check ran. Ask
+    /// again shortly.
     Unconfirmed {
         /// The block the writer last confirmed against its node.
         confirmed: BlockId,

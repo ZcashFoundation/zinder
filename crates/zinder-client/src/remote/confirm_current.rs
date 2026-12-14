@@ -29,6 +29,19 @@ struct ServedBlock {
     sent_at: Instant,
 }
 
+/// What a read pinned to the first read's epoch shows about the block the
+/// writer confirmed.
+enum PinnedConfirmation {
+    /// The epoch holds the confirmed block.
+    Holds,
+    /// The epoch does not hold the confirmed block, or the server no longer
+    /// serves the epoch.
+    Lacks,
+    /// The writer's latest attestation, which the pinned reply carried, no
+    /// longer vouches for the confirmed block.
+    Withheld(WithholdReason),
+}
+
 impl RemoteChainIndex {
     /// Checks that `candidate_tip` is still on the chain this server serves,
     /// and that its writer recently confirmed that chain against its node,
@@ -85,19 +98,12 @@ impl RemoteChainIndex {
     ) -> Result<TipConfirmation, IndexerError> {
         let withheld = |reason| Ok(TipConfirmation::Withheld(reason));
         let freshness = served.freshness;
-        let (Some(confirmed), Some(age)) = (freshness.confirmed_block, freshness.age) else {
+        let (Some(confirmed), Some(valid_until)) = (
+            freshness.confirmed_block,
+            attestation_deadline(freshness, served.sent_at),
+        ) else {
             return withheld(WithholdReason::StaleWriter { freshness });
         };
-        let Some(remaining) = DEFAULT_CHAIN_FRESHNESS_MAX_AGE
-            .checked_sub(age)
-            .filter(|remaining| !remaining.is_zero())
-        else {
-            return withheld(WithholdReason::StaleWriter { freshness });
-        };
-        let valid_until = served.sent_at + remaining;
-        if Instant::now() >= valid_until {
-            return withheld(WithholdReason::StaleWriter { freshness });
-        }
         // A replica can lag its writer, so the served block at the
         // candidate's height counts only once the writer confirmed it.
         let confirms_served = match confirmed.height.cmp(&candidate_tip.height) {
@@ -111,15 +117,19 @@ impl RemoteChainIndex {
             Ordering::Greater => {
                 // A server that never answers cannot hold the check past the
                 // attestation.
-                let Ok(serves) = tokio::time::timeout_at(
+                let Ok(pinned) = tokio::time::timeout_at(
                     valid_until.into(),
-                    self.serves_on_epoch(confirmed, served.chain_epoch),
+                    self.confirmed_on_epoch(confirmed, served.chain_epoch),
                 )
                 .await
                 else {
                     return withheld(WithholdReason::StaleWriter { freshness });
                 };
-                serves?
+                match pinned? {
+                    PinnedConfirmation::Holds => true,
+                    PinnedConfirmation::Lacks => false,
+                    PinnedConfirmation::Withheld(reason) => return withheld(reason),
+                }
             }
         };
         // The attestation can expire while the check runs.
@@ -143,27 +153,51 @@ impl RemoteChainIndex {
 
     /// Whether the chain of `chain_epoch` holds `block`, which shows that a
     /// lower block on that chain is an ancestor of it.
-    async fn serves_on_epoch(
+    async fn confirmed_on_epoch(
         &self,
         block: BlockId,
         chain_epoch: ChainEpoch,
-    ) -> Result<bool, IndexerError> {
+    ) -> Result<PinnedConfirmation, IndexerError> {
+        let holds = |holds| {
+            Ok(if holds {
+                PinnedConfirmation::Holds
+            } else {
+                PinnedConfirmation::Lacks
+            })
+        };
         match block.height.cmp(&chain_epoch.visible_tip_height) {
-            Ordering::Greater => return Ok(false),
-            Ordering::Equal => return Ok(block.hash == chain_epoch.visible_tip_hash),
+            Ordering::Greater => return holds(false),
+            Ordering::Equal => return holds(block.hash == chain_epoch.visible_tip_hash),
             Ordering::Less => {}
         }
-        match self
+        let served = match self
             .served_block_at(block.height, Some(chain_epoch.pin()))
             .await
         {
-            Ok(served) => Ok(served.block == block),
+            Ok(served) => served,
             // The server dropped the epoch since the first read, or the
             // handle moved to an endpoint without it; the next check reads
             // a newer one.
-            Err(IndexerError::ChainEpochPinUnavailable) => Ok(false),
-            Err(error) => Err(error),
+            Err(IndexerError::ChainEpochPinUnavailable) => return holds(false),
+            Err(error) => return Err(error),
+        };
+        // The reply carries the writer's attestation as of this read, which
+        // supersedes the one the check started from.
+        let latest = served.freshness;
+        if attestation_deadline(latest, served.sent_at).is_none() {
+            return Ok(PinnedConfirmation::Withheld(WithholdReason::StaleWriter {
+                freshness: latest,
+            }));
         }
+        if let Some(moved) = latest
+            .confirmed_block
+            .filter(|confirmed| *confirmed != block)
+        {
+            return Ok(PinnedConfirmation::Withheld(WithholdReason::Unconfirmed {
+                confirmed: moved,
+            }));
+        }
+        holds(served.block == block)
     }
 
     async fn served_block_at(
@@ -205,6 +239,20 @@ impl RemoteChainIndex {
             sent_at,
         })
     }
+}
+
+/// When `freshness` stops vouching for the chain, counted from when the read
+/// that carried it was sent.
+///
+/// `None` means it vouches for nothing now: it confirms no block, or it
+/// reached the age at which a server stops vouching for it.
+fn attestation_deadline(freshness: ChainFreshness, sent_at: Instant) -> Option<Instant> {
+    let age = freshness.confirmed_block.and(freshness.age)?;
+    let remaining = DEFAULT_CHAIN_FRESHNESS_MAX_AGE
+        .checked_sub(age)
+        .filter(|remaining| !remaining.is_zero())?;
+    let deadline = sent_at + remaining;
+    (Instant::now() < deadline).then_some(deadline)
 }
 
 /// The writer attestation a chain view carries. A server that predates
