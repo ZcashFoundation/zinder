@@ -3,7 +3,15 @@ use anyhow::{Result, ensure};
 use parking_lot::Mutex;
 use reqwest::blocking::Client;
 use serde::Serialize;
-use std::{collections::BTreeMap, io::Read, sync::Arc, time::Duration};
+use std::{
+    collections::BTreeMap,
+    io::Read,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
 use tonic::{
     GrpcMethod, Request, Status,
     service::{Interceptor, interceptor::InterceptedService},
@@ -79,12 +87,17 @@ impl Interceptor for RpcAudit {
     }
 }
 
-pub fn http_client(timeout: Duration) -> Result<Client> {
-    Ok(Client::builder()
+pub fn http_client(dataset: Dataset, timeout: Duration) -> Result<Client> {
+    let builder = Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
-        .timeout(timeout)
-        .build()?)
+        .timeout(timeout);
+    let builder = if dataset == Dataset::LiveTestnet {
+        builder.unix_socket("/pir/lookup.sock")
+    } else {
+        builder
+    };
+    Ok(builder.build()?)
 }
 
 fn contains_marker(bytes: &[u8], marker: &[u8]) -> bool {
@@ -105,6 +118,7 @@ pub struct Exchange<'a> {
     chain: &'a StaticChain,
     dataset: Dataset,
     address: &'static str,
+    replaced: AtomicBool,
 }
 
 impl<'a> Exchange<'a> {
@@ -116,7 +130,7 @@ impl<'a> Exchange<'a> {
         frozen: bool,
     ) -> Result<Self> {
         ensure!(!markers.is_empty() && markers.iter().all(|m| m.len() >= 20));
-        let client = http_client(Duration::from_secs(30))?;
+        let client = http_client(dataset, Duration::from_secs(30))?;
         Ok(Self {
             client,
             attempts,
@@ -124,7 +138,13 @@ impl<'a> Exchange<'a> {
             chain,
             dataset,
             address: if frozen { FROZEN_ADDRESS } else { PIR_ADDRESS },
+            replaced: AtomicBool::new(false),
         })
+    }
+
+    /// Whether a display map named a tip or branch other than the wallet's.
+    pub fn replaced(&self) -> bool {
+        self.replaced.load(Ordering::Relaxed)
     }
 
     fn permitted(&self, request: &HttpRequest) -> bool {
@@ -138,29 +158,44 @@ impl<'a> Exchange<'a> {
             })
     }
 
-    fn accepts_entry(&self, entry: &DisplayMapEntry) -> bool {
+    fn private_entry(&self, entry: &DisplayMapEntry) -> bool {
         entry.start_height >= self.dataset.first()
-            && self.chain.hashes.get(&(entry.start_height - 1)) == Some(&entry.parent_block_hash)
-            && self.chain.hashes.get(&entry.end_height) == Some(&entry.terminal_block_hash)
             && (!entry.sealed || entry.min_bucket_records >= MIN_RECENT_FLOOR)
+    }
+
+    fn anchored(&self, entry: &DisplayMapEntry) -> bool {
+        self.chain.hashes.get(&(entry.start_height - 1)) == Some(&entry.parent_block_hash)
+            && self.chain.hashes.get(&entry.end_height) == Some(&entry.terminal_block_hash)
+    }
+
+    fn accepts_entry(&self, entry: &DisplayMapEntry) -> bool {
+        self.private_entry(entry) && self.anchored(entry)
     }
 
     fn accepts_display_map(&self, bytes: &[u8]) -> bool {
         let Ok(map) = serde_json::from_slice::<DisplayRecentMap>(bytes) else {
             return false;
         };
-        self.dataset
-            .accepts(&map.network, &map.genesis_hash, map.start_height)
-            && map.seal.archive_target >= MIN_RECENT_FLOOR
-            && map.check_shape().is_ok()
-            && map.recent.as_ref().is_some_and(|entry| {
-                self.accepts_entry(entry)
-                    && self
-                        .chain
-                        .hashes
-                        .last_key_value()
-                        .is_some_and(|(&h, _)| h == entry.end_height)
-            })
+        let Some(entry) = map.recent.as_ref().filter(|entry| {
+            self.dataset
+                .accepts(&map.network, &map.genesis_hash, map.start_height)
+                && map.seal.archive_target >= MIN_RECENT_FLOOR
+                && map.check_shape().is_ok()
+                && self.private_entry(entry)
+        }) else {
+            return false;
+        };
+        // Only a valid map for another tip records a replacement.
+        let current = self.anchored(entry)
+            && self
+                .chain
+                .hashes
+                .last_key_value()
+                .is_some_and(|(&h, _)| h == entry.end_height);
+        if !current {
+            self.replaced.store(true, Ordering::Relaxed);
+        }
+        current
     }
 }
 

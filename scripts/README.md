@@ -207,6 +207,11 @@ and print its path.
 Add `--ohttp` to include compact sync through a local relay and gateway.
 PIR still uses the local publisher.
 
+Run the [fixed Testnet sample](../docs/runbooks/testing.md#replay-a-fixed-public-testnet-range)
+or check two higher tips with `python3 scripts/wallet-clients/private-lookup/testnet.py --follow 2`.
+See the [live Testnet instructions](../docs/runbooks/testing.md#follow-live-testnet-tips)
+for checkpoint behavior and coverage limits.
+
 ### Matrix orchestration, coverage & protocol harnesses (`scripts/wallet-clients/`)
 
 - **Matrix & shared fixtures:**

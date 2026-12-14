@@ -72,17 +72,17 @@ def build_environment():
     return target, env
 
 
-def build(*, publisher_only=False):
+def build(*, service='zinder-pir-regtest', publisher_only=False):
     stage_client()
     target, env = build_environment()
-    if not publisher_only:
+    if not publisher_only and service == 'zinder-pir-regtest':
         subprocess.run(['cargo', 'build', '--locked', '-p', 'zinder-testkit', '--example',
                         'sign_test_spend', '--example', 'print_broadcast_test_address'],
                        cwd=ROOT, env=env, check=True)
     command = ['cargo', 'build', '--locked', '--manifest-path', HERE / 'Cargo.toml']
     if not publisher_only:
         command.extend(['--bin', 'zinder-private-wallet-regtest'])
-    command.extend(['--bin', 'zinder-pir-regtest'])
+    command.extend(['--bin', service])
     subprocess.run(command, cwd=ROOT, env=env, check=True)
     return target / 'debug'
 

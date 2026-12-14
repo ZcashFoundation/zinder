@@ -25,7 +25,7 @@ sha2 = "0.10"
 tempfile = "3"
 tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal", "time"] }
 tokio-stream = "0.1"
-tonic = { version = "0.14", default-features = false, features = ["transport"] }
+tonic = { version = "0.14", default-features = false, features = ["transport", "tls-aws-lc", "tls-native-roots"] }
 tower = { version = "0.5", features = ["util"] }
 # Both proof libraries share maybe-rayon. Zinder's decoder enables threads,
 # so the PIR client's verifier must use the parallel iterator traits, too.

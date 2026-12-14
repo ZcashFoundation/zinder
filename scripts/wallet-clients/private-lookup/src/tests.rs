@@ -330,11 +330,12 @@ fn a_mixed_receipt_can_have_no_transparent_inputs() -> Result<()> {
 
 #[test]
 fn network_and_coverage_are_part_of_both_map_identities() {
-    use dataset::Dataset::Regtest;
+    use dataset::Dataset::{Regtest, Testnet};
     assert!(Regtest.accepts("regtest", GENESIS, START));
-    assert!(!Regtest.accepts("testnet", GENESIS, START));
-    assert!(!Regtest.accepts("regtest", GENESIS, START - 1));
-    assert!(!Regtest.accepts("regtest", "", START));
+    assert!(!Testnet.accepts("regtest", GENESIS, START));
+    assert!(Testnet.accepts("testnet", &Testnet.genesis(), Testnet.first()));
+    assert!(!Testnet.accepts("testnet", GENESIS, Testnet.first()));
+    assert!(!Testnet.accepts("testnet", &Testnet.genesis(), Testnet.first() - 1));
 }
 
 #[tokio::test]
@@ -417,6 +418,7 @@ async fn in_flight_queries_keep_their_publication_during_replacement() -> Result
     );
     let ready = |routes, generation| {
         Status::Ready(Arc::new(Publication {
+            restored: false,
             pin: ChainEpochPin::new(
                 BlockHeight::new(12),
                 BlockHash::from_bytes([generation; 32]),
@@ -491,6 +493,7 @@ fn reopening_validates_the_journal_and_tables_before_serving() -> Result<()> {
     let mut db = journal::open(Some(&path))?;
     let restored = State::restore(&db)?;
     let saved = restored.published().context("missing restored data")?;
+    assert!(saved.restored);
     assert_eq!(saved.coverage.generation, 1);
     assert_eq!(saved.coverage.read_from, None);
     assert_eq!(saved.coverage.records, 3);
@@ -560,13 +563,17 @@ fn failed_publication_leaves_the_previous_tables_and_branch_intact() -> Result<(
     let old = State::restore(&db)?;
     assert_eq!(old.chain.tip(), 11);
     let new = old.advance(&mut db, changes(&full, 11, 0)?, Withhold::Nothing)?;
-    let view = &new.published().context("missing spend")?.coverage;
+    let published = new.published().context("missing spend")?;
+    assert!(!published.restored);
+    let view = &published.coverage;
     assert_eq!(
         (view.generation, view.read_from, view.records),
         (2, Some(12), 3)
     );
     let rewound = new.advance(&mut db, changes(&prefix, 11, 0)?, Withhold::Nothing)?;
-    let view = &rewound.published().context("missing rollback")?.coverage;
+    let published = rewound.published().context("missing rollback")?;
+    assert!(!published.restored);
+    let view = &published.coverage;
     assert_eq!(
         (view.generation, view.read_from, view.records),
         (3, None, 1)
@@ -689,5 +696,107 @@ fn append_never_rewrites_archives_or_existing_blocks_and_rejects_a_deep_fork() -
         .context("accepted a replacement below the seal")?;
     assert_eq!(err.to_string(), "replacement crosses sealed PIR history");
     assert_eq!(journal::load(&db)?.context("lost checkpoint")?.0, before);
+    Ok(())
+}
+
+#[test]
+fn live_history_preserves_original_positions_and_filters_unrepresentable_displays() -> Result<()> {
+    use crate::dataset::Dataset::LiveTestnet;
+    use zakura_pir_publisher::transparent::events::TransparentEvent;
+    let first = u32::try_from(LiveTestnet.first())?;
+    let before = BlockHash::from_bytes(
+        *zakura_pir_publisher::transparent::filter::BlockHash::from_display_hex(
+            LiveTestnet.parent().1,
+        )?
+        .internal_bytes(),
+    );
+    let mut records = Records::new(LiveTestnet);
+    let mut bodies = records::Bodies::new();
+    let empty = records.append(block(first, before, vec![])?, &mut bodies)?;
+    let id = TransactionId::from_bytes([17; 32]);
+    let received = CompactTransaction {
+        index: 3,
+        transaction_id: id,
+        data: CompactTransactionData {
+            fee_zat: Some(53_000),
+            transparent_outputs: vec![CompactTransparentOutput {
+                value_zat: 945_000,
+                script_pub_key: vec![0x51],
+            }],
+            ..Default::default()
+        },
+    };
+    let spent = CompactTransaction {
+        index: 7,
+        transaction_id: TransactionId::from_bytes([19; 32]),
+        data: CompactTransactionData {
+            fee_zat: Some(2_000),
+            transparent_inputs: vec![CompactTransparentInput {
+                previous_transaction_id: id,
+                previous_output_index: 0,
+            }],
+            ..Default::default()
+        },
+    };
+    let next = block(first + 1, empty.block_hash(), vec![received, spent])?;
+    assert!(
+        records
+            .required_bodies(std::slice::from_ref(&next))?
+            .is_empty()
+    );
+    records.append(next.clone(), &mut bodies)?;
+    assert!(records.history[0].1.is_empty());
+    let events = &records.history[1].1;
+    assert_eq!(events.len(), 2);
+    assert!(
+        matches!(&events[0].1,TransparentEvent::Receive(r) if r.transaction_index==3 && r.value==945_000)
+    );
+    assert!(matches!(&events[1].1,TransparentEvent::Spend(s) if s.transaction_index==7));
+    assert!(records.display.is_empty());
+    records.truncate(u64::from(first))?;
+    records.append(next, &mut bodies)?;
+    assert_eq!(records.history[1].1.len(), 2);
+    Ok(())
+}
+
+#[test]
+fn testnet_checkpoints_cannot_be_opened_as_regtest_or_vice_versa() -> Result<()> {
+    use crate::dataset::Dataset::LiveTestnet;
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("testnet.sqlite");
+    drop(journal::open_for(Some(&path), LiveTestnet)?);
+    let before = std::fs::read(&path)?;
+    assert!(journal::open(Some(&path)).is_err());
+    assert_eq!(std::fs::read(&path)?, before);
+    let path = dir.path().join("regtest.sqlite");
+    drop(journal::open(Some(&path))?);
+    let before = std::fs::read(&path)?;
+    assert!(journal::open_for(Some(&path), LiveTestnet).is_err());
+    assert_eq!(std::fs::read(&path)?, before);
+    Ok(())
+}
+
+#[test]
+fn live_inputs_are_removed_on_rewind_and_checked_on_restore() -> Result<()> {
+    use crate::dataset::Dataset::LiveTestnet;
+    let first = u32::try_from(LiveTestnet.first())?;
+    let mut db = journal::open_for(None, LiveTestnet)?;
+    let previous = TransactionId::from_bytes([1; 32]);
+    let recent = TransactionId::from_bytes([2; 32]);
+    let inputs = records::Bodies::from([
+        (previous, (BlockHeight::new(first - 1), vec![3, 4])),
+        (recent, (BlockHeight::new(first), vec![5, 6])),
+    ]);
+    let tx = db.transaction()?;
+    journal::update_inputs(&tx, u64::from(first - 1), &inputs)?;
+    tx.commit()?;
+    assert_eq!(journal::inputs(&db)?, inputs);
+    let tx = db.transaction()?;
+    journal::update_inputs(&tx, u64::from(first - 1), &Default::default())?;
+    tx.commit()?;
+    let kept = journal::inputs(&db)?;
+    assert!(kept.contains_key(&previous) && !kept.contains_key(&recent));
+    db.execute("UPDATE inputs SET height=height-1", [])?;
+    assert!(journal::inputs(&db).is_err());
     Ok(())
 }

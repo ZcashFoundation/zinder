@@ -1,0 +1,194 @@
+{
+  "sha256": {
+    "publisher/blocks.pb": "6e5861c0da1a533486674f8a8e97fd26ef396923add6a3b59a60bcad2ab4dba0",
+    "publisher/transactions.pb": "be489d1817ab48c3d7908e23f00aa02cead54fe2c0d8e056d0bc197fe503c159",
+    "wallet.pb": "7c3109c38443807fbd17c0657af8c4c83191f4561cc0771dd5a30df29e3398ee"
+  },
+  "cases": {
+    "sapling_receipt": {
+      "script": "76a9141ae5509e34c76258821f9ef588c4a1cc7d7d08b888ac",
+      "txids": [
+        "016a7cf4da86bbd7d79bd63015d4a6c26aa2e819f13bdfc456180546ee73e38e"
+      ],
+      "unresolved": 0,
+      "receipts": 1,
+      "spends": 0,
+      "balance": 11086513,
+      "ledger_sha256": "767326724750a93e00b13d86b6f32895fbfcf398015f1e2b70a8e2bc936f0dc3",
+      "display": {
+        "result": "found",
+        "coinbase": false,
+        "shielded": true,
+        "mixed_funding": false,
+        "tx": "fd12ab9cd7be0cfbd1ab2360a1ee33ef3e49886ebbb2e8422c3b65a02f8a5f6a",
+        "height": 1842110,
+        "inputs": 0,
+        "outputs": 1,
+        "fee": 1000,
+        "source": null,
+        "destination": "9a9d17515582c13ed5a154017199fe859a56569efaa1140e9265e8f5df301d10",
+        "value": 11086513,
+        "missing": "absent_in_shard"
+      }
+    },
+    "orchard_receipt": {
+      "script": "76a91468f7f77b0db3fa20450eef8370bd6d5ccac0ec1088ac",
+      "txids": [
+        "28872e4204bbec16b826ea39c6da5a0665e75e26d9c00aab8c4022a69b78032d"
+      ],
+      "unresolved": 0,
+      "receipts": 1,
+      "spends": 0,
+      "balance": 6435043,
+      "ledger_sha256": "6a1ca5a3d785c024eb842c38ec215d0d9560a95523eeba0354c77b13f736533a",
+      "display": {
+        "result": "found",
+        "coinbase": false,
+        "shielded": true,
+        "mixed_funding": false,
+        "tx": "6fe9b6510e84e6fc97b83b0ba380f087779e0ba9c8b15e92a1220e814ff2cc5a",
+        "height": 1842732,
+        "inputs": 0,
+        "outputs": 1,
+        "fee": 1000,
+        "source": null,
+        "destination": "dcadf8bdd062b9cae46f9f9e4ac83b8b0739f4a0bdc478f09a43952497cef30f",
+        "value": 6435043,
+        "missing": "absent_in_shard"
+      }
+    },
+    "zero_fee_receipt": {
+      "script": "76a91404788e1696ae51bb648dde6c3ad08f9b80bc9b1f88ac",
+      "txids": [
+        "1918cecd58695162be33b9d3a7cb83d5298291deed13e9a6aa91ef31c0c59c28"
+      ],
+      "unresolved": 0,
+      "receipts": 1,
+      "spends": 0,
+      "balance": 1000000000,
+      "ledger_sha256": "31d45faf80588648879938b459c86d4143915f99ec6048bd43865f67034cdf1c",
+      "display": {
+        "result": "found",
+        "coinbase": false,
+        "shielded": true,
+        "mixed_funding": false,
+        "tx": "2f1ad26a9be57d099da0ea454afebf9064f22a4fd651b381a4ab65df0678b338",
+        "height": 1843308,
+        "inputs": 0,
+        "outputs": 1,
+        "fee": 0,
+        "source": null,
+        "destination": "9be16cee934238b51f0b925167c359ee1ef9c7580a5ca9f76742de224d278d81",
+        "value": 1000000000,
+        "missing": "absent_in_shard"
+      }
+    },
+    "sapling_shield": {
+      "script": "76a91475f513fd45c23f1ba363f09b23e83cc298a3bf1e88ac",
+      "txids": [
+        "cb9a22c3ba5356be02993752821524a5f2092aed41bb8a884c4454b11642278b",
+        "6ebbfad2faca6d828e10b7f16772574a7c5d68097b038d1448dea795ec4889e8"
+      ],
+      "unresolved": 0,
+      "receipts": 1,
+      "spends": 1,
+      "balance": 0,
+      "ledger_sha256": "ec381750be51fa46cd491b0b9f1c070205dfcaf133c85db53d8919e77ee02f3b",
+      "display": {
+        "result": "found",
+        "coinbase": false,
+        "shielded": true,
+        "mixed_funding": false,
+        "tx": "ffbdf8c9231c88816b69f471a0ab4bbae48e50305ca8fec633963f1caa6d4315",
+        "height": 1834629,
+        "inputs": 1,
+        "outputs": 0,
+        "fee": 1000,
+        "source": "2c1dabd984701f82aeafe0a7c87e968d48bc1d098b5193a27ef33c931fa4523f",
+        "destination": null,
+        "value": null,
+        "missing": "absent_in_shard"
+      }
+    },
+    "sapling_with_orchard_actions": {
+      "script": "76a9145235643a2f55cc1c42ff6d9d82615dc63a227b3088ac",
+      "txids": [
+        "97f8538961a0156e1ce45f2d3e53385af9050745ff1bef2141ee87ddff4c2edb",
+        "e8d30aa2b4c2826541f6fdb7bf976631dc44ba724726c8ad90753160b3461bfd"
+      ],
+      "unresolved": 0,
+      "receipts": 1,
+      "spends": 1,
+      "balance": 0,
+      "ledger_sha256": "3c46bdd442f0fed9e954a8468c2eb103278d5ac55f358c918401dd79f7b1a644",
+      "display": {
+        "result": "found",
+        "coinbase": false,
+        "shielded": true,
+        "mixed_funding": false,
+        "tx": "43a5b51aee33e13cea11dc51ad19221b3b866f1cc8db2fbc578f69cf9761b48b",
+        "height": 1842887,
+        "inputs": 1,
+        "outputs": 0,
+        "fee": 1000,
+        "source": "fcbe62307c7d3b161e6dcde5239c8ff9c005804c932c203b47f2f567f68010c2",
+        "destination": null,
+        "value": null,
+        "missing": "absent_in_shard"
+      }
+    },
+    "prior_receipt": {
+      "script": "76a914889901bc0ce49035e3eee9e62275a39c4c22291888ac",
+      "txids": [
+        "271f0abf034ae16e028b0775b190a8e03c1f2533b03734051c2cddd6a799fca2",
+        "8a74e67955a5770afbecc7b64333270974ad80e92d3de3f3c929ea8a17ded22f"
+      ],
+      "unresolved": 1
+    },
+    "multi_input_orchard": {
+      "script": "76a91455afe8c2c9bb273cdd319c64a0f2f5a5cb4a8eb988ac",
+      "txids": [
+        "dc415e590d3447879472d143799378a70fd9c5d440db6f234740a9257ba9ff67",
+        "8a74e67955a5770afbecc7b64333270974ad80e92d3de3f3c929ea8a17ded22f"
+      ],
+      "unresolved": 0,
+      "receipts": 51,
+      "spends": 51,
+      "balance": 0,
+      "ledger_sha256": "b57c4aa0079d558f13236c05ee573adf2ae2714cfafbbf709168c0875371889c",
+      "display": {
+        "result": "found",
+        "coinbase": false,
+        "shielded": true,
+        "mixed_funding": false,
+        "tx": "f4310e0ae5e3b7fae48100c7c33bb8e77f2ce10e868ca7837dc5eb05bf23b34f",
+        "height": 1842574,
+        "inputs": 278,
+        "outputs": 0,
+        "fee": 1000,
+        "source": "77cd22cca317e5d42722fbc03a427381e8e1950b769b928330a6feb9b60f6a86",
+        "destination": null,
+        "value": null,
+        "missing": "absent_in_shard"
+      },
+      "selected": {
+        "txid": "501f8523d4f8e351ee236d77b12f86c63b2891936f685ff8405024948d7d5367",
+        "display": {
+          "result": "found",
+          "coinbase": false,
+          "shielded": true,
+          "mixed_funding": false,
+          "tx": "80a07393238dbb0579e4dac181ed91329e603d8edc23475c938ccbeabf5c2eb1",
+          "height": 1842432,
+          "inputs": 50,
+          "outputs": 0,
+          "fee": 1000,
+          "source": "9f0a3d2ea984dca37b1688bc4d966830a3d39c6f50fd2a277b4c573a0514f520",
+          "destination": null,
+          "value": null,
+          "missing": "absent_in_shard"
+        }
+      }
+    }
+  }
+}

@@ -32,7 +32,7 @@ impl Activity {
     pub fn record(&mut self, packing: &Packing<'_>) {
         match packing {
             Packing::Restore(_) => self.loaded += 1,
-            Packing::Update(_) => self.built += 1,
+            Packing::Update(_) | Packing::Transient => self.built += 1,
         }
     }
 }
@@ -50,6 +50,7 @@ pub(crate) struct Coverage {
 
 pub(crate) struct Publication {
     pub pin: ChainEpochPin,
+    pub restored: bool,
     pub coverage: Coverage,
     pub routes: Router,
 }
@@ -120,6 +121,7 @@ impl Generation {
         let chain = build.chain;
         let published = Arc::new(Publication {
             pin: chain.pin().context("empty chain")?,
+            restored: matches!(build.packing, Packing::Restore(_)),
             coverage: Coverage {
                 generation,
                 height: chain.tip(),
@@ -185,16 +187,37 @@ pub(crate) struct State {
 }
 
 impl State {
+    pub fn replay(chain: &Chain, records: &Records, settled: u64) -> Result<Arc<Publication>> {
+        ensure!(settled < chain.tip(), "missing recent interval");
+        let build = Build {
+            chain,
+            records,
+            settled,
+            packing: Packing::Transient,
+            withhold: Withhold::Nothing,
+        };
+        let first = u32::try_from(chain.dataset.first())?;
+        Ok(Generation::assemble(build, 1, Some(first), None)?.published)
+    }
+
     pub fn restore(db: &Connection) -> Result<Self> {
-        let dataset = Dataset::Regtest;
-        let Some((head, chain)) = journal::load(db)? else {
+        Self::restore_for(db, Dataset::Regtest)
+    }
+
+    pub fn restore_for(db: &Connection, dataset: Dataset) -> Result<Self> {
+        let Some((head, chain)) = journal::load_for(db, dataset)? else {
             return Ok(Self {
                 chain: Chain::new(dataset),
                 records: Records::new(dataset),
                 current: None,
             });
         };
-        let records = Records::load(&chain, Default::default())?;
+        let bodies = if dataset == Dataset::LiveTestnet {
+            journal::inputs(db)?
+        } else {
+            Default::default()
+        };
+        let records = Records::load(&chain, bodies)?;
         let build = Build {
             chain: &chain,
             records: &records,
@@ -252,6 +275,10 @@ impl State {
             self.records.truncate(common)?;
         }
         let tx = db.transaction()?;
+        if dataset == Dataset::LiveTestnet {
+            journal::update_inputs(&tx, common, &bodies)?;
+            self.records.seed_bodies(&mut bodies)?;
+        }
         let read_from = blocks.first().map(|b| b.height().value());
         for block in blocks {
             let block = self.records.append(block, &mut bodies)?;
@@ -261,7 +288,11 @@ impl State {
         let tip = self.chain.tip();
         ensure!(
             self.chain.pin() == Some(pin)
-                && (START..=MAX_TIP).contains(&tip)
+                && (if dataset == Dataset::LiveTestnet {
+                    tip >= dataset.first()
+                } else {
+                    (START..=MAX_TIP).contains(&tip)
+                })
                 && (dataset.parent().0..=tip).contains(&settled)
                 && self.chain.block_hash(settled) == settled_hash,
             "incomplete or conflicting pinned compact range"

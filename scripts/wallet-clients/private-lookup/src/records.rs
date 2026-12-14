@@ -31,6 +31,26 @@ pub(crate) fn needs_body(tx: &CompactTransaction) -> bool {
         && tx.data.fee_zat.is_none()
 }
 
+// Live compact blocks cannot distinguish ZIP 233 from unrepresented
+// post-quantum value flows. Keep their events and skip ambiguous displays.
+fn candidate(tx: &CompactTransaction, spent_zat: u64) -> Result<bool> {
+    let scan = &tx.data;
+    if shielded(scan) {
+        return Ok(true);
+    }
+    if scan.transparent_inputs.is_empty() || scan.transparent_outputs.is_empty() {
+        return Ok(false);
+    }
+    let paid = scan
+        .transparent_outputs
+        .iter()
+        .try_fold(0_u64, |sum, o| sum.checked_add(o.value_zat))
+        .context("transparent amount overflow")?;
+    Ok(scan
+        .fee_zat
+        .is_none_or(|fee| paid.checked_add(fee) == Some(spent_zat)))
+}
+
 fn mined_fee(
     tx: &CompactTransaction,
     height: BlockHeight,
@@ -130,8 +150,83 @@ impl Records {
         }
     }
 
+    // Earlier outputs supply spend values and scripts but never add receipts
+    // to the wallet's covered history.
+    pub fn seed_bodies(&mut self, bodies: &mut Bodies) -> Result<()> {
+        let first = self.dataset.first();
+        for (id, (height, raw)) in bodies.extract_if(.., |_, (h, _)| u64::from(h.value()) < first) {
+            let tx = decode_transaction(&raw)?;
+            ensure!(
+                height.value() > 0 && id == tx.transaction_id(),
+                "wrong previous transaction"
+            );
+            for (i, o) in tx
+                .compact_transaction_data()?
+                .transparent_outputs
+                .into_iter()
+                .enumerate()
+            {
+                let output = DisplayOutput {
+                    value: o.value_zat,
+                    script: o.script_pub_key,
+                };
+                let key = (Txid(id.as_bytes()), i.try_into()?);
+                ensure!(
+                    self.outputs.insert(key, (output, false)).is_none(),
+                    "repeated previous output"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    pub fn required_bodies(
+        &self,
+        blocks: &[CompactBlock],
+    ) -> Result<BTreeMap<TransactionId, Option<u64>>> {
+        let mut requests = BTreeMap::new();
+        let mut recent = BTreeMap::new();
+        for block in blocks {
+            for tx in block.transactions() {
+                let scan = &tx.data;
+                let mut inputs = 0u64;
+                let mut complete = true;
+                for i in &scan.transparent_inputs {
+                    let key = (
+                        Txid(i.previous_transaction_id.as_bytes()),
+                        i.previous_output_index,
+                    );
+                    let amount = recent
+                        .get(&key)
+                        .copied()
+                        .or_else(|| self.outputs.get(&key).map(|(o, _)| o.value));
+                    if let Some(zat) = amount {
+                        inputs = inputs.checked_add(zat).context("input value overflow")?;
+                    } else {
+                        requests.insert(i.previous_transaction_id, None);
+                        complete = false;
+                    }
+                }
+                for (i, output) in scan.transparent_outputs.iter().enumerate() {
+                    recent.insert(
+                        (Txid(tx.transaction_id.as_bytes()), i.try_into()?),
+                        output.value_zat,
+                    );
+                }
+                if tx.index != 0
+                    && !(scan.transparent_inputs.is_empty() && scan.transparent_outputs.is_empty())
+                    && (!complete || candidate(tx, inputs)?)
+                {
+                    requests.insert(tx.transaction_id, Some(u64::from(block.height().value())));
+                }
+            }
+        }
+        Ok(requests)
+    }
+
     pub fn load(chain: &Chain, mut bodies: Bodies) -> Result<Self> {
         let mut records = Self::new(chain.dataset);
+        records.seed_bodies(&mut bodies)?;
         for block in chain.after(chain.dataset.parent().0) {
             records.append(block.clone(), &mut bodies)?;
         }
@@ -206,6 +301,7 @@ impl Records {
         let height = block.height().value();
         // Blocks before coverage publish nothing, but later spends need their outputs.
         let covered = u64::from(height) >= self.dataset.first();
+        let live = self.dataset == Dataset::LiveTestnet;
         if covered {
             ensure!(
                 u64::from(height) == self.dataset.first() + self.history.len() as u64,
@@ -213,7 +309,7 @@ impl Records {
             );
             // The feed omits payload-free transactions, so indexes can be sparse.
             ensure!(
-                block
+                live || block
                     .transactions()
                     .first()
                     .is_some_and(|tx| tx.index == 0 && !tx.data.transparent_outputs.is_empty()),
@@ -231,7 +327,7 @@ impl Records {
             let has_outputs = !tx.data.transparent_outputs.is_empty();
             ensure!(
                 !(coinbase && has_inputs)
-                    && (shielded(&tx.data) || ((coinbase || has_inputs) && has_outputs)),
+                    && (live || shielded(&tx.data) || ((coinbase || has_inputs) && has_outputs)),
                 "incomplete transaction at {height}"
             );
             if !has_inputs && !has_outputs {
@@ -291,22 +387,38 @@ impl Records {
                 continue;
             }
             let body = bodies.remove(&tx.transaction_id);
-            if let Some((at, raw)) = body {
-                ensure!(at == block.block_id.height, "mismatched transaction height");
-                let fee = mined_fee(
+            if let Some((at, raw)) = &body {
+                ensure!(
+                    *at == block.block_id.height,
+                    "mismatched transaction height"
+                );
+                let Some(fee) = mined_fee(
                     tx,
                     block.block_id.height,
                     self.dataset.network(),
-                    &raw,
+                    raw,
                     &spent,
                 )?
-                .context("unsupported post-quantum payment")?;
+                else {
+                    ensure!(live, "unsupported post-quantum payment");
+                    continue;
+                };
                 ensure!(
                     tx.data.fee_zat.is_none_or(|f| f == fee),
                     "inconsistent mined fee"
                 );
                 // Persist the verified fee with the compact record. Restart needs no body lookup.
                 tx.data.fee_zat = Some(fee);
+            }
+            // Decide eligibility with the same fee a checkpoint replay will see.
+            if live && !coinbase {
+                if !candidate(tx, total(&spent)?)? {
+                    continue;
+                }
+                ensure!(
+                    body.is_some(),
+                    "missing the body for a Testnet display candidate"
+                );
             }
             self.display.push(display_entry(tx, spent, outputs)?);
         }
@@ -341,6 +453,9 @@ mod tests {
 
     #[test]
     fn transparent_display_excludes_zip233_removals_from_the_fee() -> Result<()> {
+        use zinder_client::{BlockHash, BlockId};
+        use zinder_core::CompactChainMetadata;
+
         let chain = Nu8RegtestChain::load().map_err(|err| anyhow::Error::from_boxed(err.into()))?;
         let wire = chain
             .raw_block_bytes(BlockHeight::new(133))
@@ -380,7 +495,56 @@ mod tests {
         };
         assert_eq!(spent.value - paid.value, 510_000);
         assert_eq!(mined.zip233_amount_zat(), Some(500_000));
-        assert_eq!(display_entry(&tx, vec![spent], vec![paid])?.fee, 10_000);
+        assert!(!candidate(&tx, spent.value)?);
+        assert_eq!(
+            display_entry(&tx, vec![spent.clone()], vec![paid])?.fee,
+            10_000
+        );
+
+        // A compact feed can omit the fee that identifies this value imbalance.
+        let first = Dataset::LiveTestnet.first();
+        let height = BlockHeight::new(u32::try_from(first)?);
+        let mut records = Records::new(Dataset::LiveTestnet);
+        records
+            .outputs
+            .insert((txid, outpoint.previous_output_index), (spent, false));
+        let id = tx.transaction_id;
+        tx.data.fee_zat = None;
+        let mut bodies = Bodies::from([(id, (height, wire[mined.byte_range()].to_vec()))]);
+        let live = CompactBlock::new(
+            BlockId::new(height, BlockHash::from_bytes([1; 32])),
+            BlockHash::from_bytes([0; 32]),
+            0,
+            vec![tx],
+            CompactChainMetadata {
+                sapling_commitment_tree_size: 0,
+                orchard_commitment_tree_size: 0,
+                ironwood_commitment_tree_size: 0,
+            },
+        )?;
+        assert_eq!(
+            records.required_bodies(std::slice::from_ref(&live))?,
+            BTreeMap::from([(id, Some(first))])
+        );
+        let stored = records.append(live, &mut bodies)?;
+        assert!(bodies.is_empty());
+        assert_eq!(stored.transactions()[0].data.fee_zat, Some(10_000));
+        let events = records.history[0].1.clone();
+        assert!(matches!(
+            events.as_slice(),
+            [
+                (_, TransparentEvent::Spend(_)),
+                (_, TransparentEvent::Receive(_))
+            ]
+        ));
+        let appended = records.display.clone();
+
+        // A restart replays the stored record, whose fee is now known.
+        records.truncate(first - 1)?;
+        records.append(stored, &mut Bodies::new())?;
+        assert_eq!(records.history[0].1, events);
+        assert_eq!(records.display, appended);
+        assert!(appended.is_empty());
         Ok(())
     }
 

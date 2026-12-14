@@ -1,6 +1,6 @@
 //! Persist the branch and both sets of tables in one transaction. The follower
 //! checks this cache against Zinder before it serves any revision.
-use crate::{MAX_TIP, START, dataset::Dataset, source::Chain};
+use crate::{MAX_TIP, START, dataset::Dataset, records::Bodies, source::Chain};
 use anyhow::{Context, Result, ensure};
 use rusqlite::{
     Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, params,
@@ -9,9 +9,11 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{path::Path, time::Duration};
 use zakura_pir_publisher::transparent::manifest::PublishedRevision;
+use zinder_client::{BlockHeight, TransactionId};
 use zinder_proto::wire::{decode_compact_block, encode_compact_block};
 
 const APPLICATION: i32 = i32::from_be_bytes(*b"ZPIR");
+const TESTNET: i32 = i32::from_be_bytes(*b"ZPIT");
 const VERSION: i32 = 1;
 
 #[derive(Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -26,6 +28,15 @@ pub(crate) struct Head {
 }
 
 pub(crate) fn open(path: Option<&Path>) -> Result<Connection> {
+    open_for(path, Dataset::Regtest)
+}
+
+pub(crate) fn open_for(path: Option<&Path>, dataset: Dataset) -> Result<Connection> {
+    let identity = match dataset {
+        Dataset::Regtest => APPLICATION,
+        Dataset::LiveTestnet => TESTNET,
+        Dataset::Testnet => anyhow::bail!("the Testnet replay has no journal"),
+    };
     let (mut db, fresh) = if let Some(path) = path {
         ensure!(
             !path.as_os_str().is_empty() && path != Path::new(":memory:"),
@@ -72,11 +83,16 @@ pub(crate) fn open(path: Option<&Path>) -> Result<Connection> {
                 PRIMARY KEY(kind,id)
             ) STRICT;"
         )?;
-        tx.pragma_update(None, "application_id", APPLICATION)?;
+        if dataset == Dataset::LiveTestnet {
+            tx.execute_batch("CREATE TABLE inputs (
+                txid BLOB PRIMARY KEY, height INTEGER NOT NULL, raw BLOB NOT NULL, digest BLOB NOT NULL
+            ) STRICT; CREATE INDEX input_height ON inputs (height);")?;
+        }
+        tx.pragma_update(None, "application_id", identity)?;
         tx.pragma_update(None, "user_version", VERSION)?;
     } else {
         ensure!(
-            app == APPLICATION && version == VERSION,
+            app == identity && version == VERSION,
             "unrecognized or incompatible publisher state, use a new file"
         );
     }
@@ -84,8 +100,12 @@ pub(crate) fn open(path: Option<&Path>) -> Result<Connection> {
     Ok(db)
 }
 
+#[cfg(test)]
 pub(crate) fn load(db: &Connection) -> Result<Option<(Head, Chain)>> {
-    let dataset = Dataset::Regtest;
+    load_for(db, Dataset::Regtest)
+}
+
+pub(crate) fn load_for(db: &Connection, dataset: Dataset) -> Result<Option<(Head, Chain)>> {
     let head: Option<(Vec<u8>, Vec<u8>)> = db
         .query_row("SELECT body,digest FROM head WHERE id=1", [], |r| {
             Ok((r.get(0)?, r.get(1)?))
@@ -95,6 +115,9 @@ pub(crate) fn load(db: &Connection) -> Result<Option<(Head, Chain)>> {
     let Some((bytes, digest)) = head else {
         ensure!(
             count == 0
+                && (dataset != Dataset::LiveTestnet
+                    || db.query_row("SELECT count(*) FROM inputs", [], |r| r.get::<_, u64>(0))?
+                        == 0)
                 && db.query_row("SELECT count(*) FROM blocks", [], |r| r.get::<_, u64>(0))? == 0,
             "missing publisher checkpoint"
         );
@@ -108,10 +131,21 @@ pub(crate) fn load(db: &Connection) -> Result<Option<(Head, Chain)>> {
     ensure!(
         head.genesis == dataset.genesis()
             && head.generation > 0
-            && (START..=MAX_TIP).contains(&head.height)
+            && match dataset {
+                Dataset::Regtest => (START..=MAX_TIP).contains(&head.height),
+                Dataset::LiveTestnet =>
+                    (dataset.first()..=u64::from(u32::MAX)).contains(&head.height)
+                        && head.settled >= dataset.parent().0,
+                Dataset::Testnet => false,
+            }
             && head.settled < head.height
             && count == (head.history.len() + head.display.len()) as u64,
-        "invalid Regtest publisher checkpoint"
+        "invalid {} publisher checkpoint",
+        if dataset == Dataset::Regtest {
+            "Regtest"
+        } else {
+            "Testnet"
+        }
     );
     let mut statement = db.prepare("SELECT height,wire,digest FROM blocks ORDER BY height")?;
     let mut rows = statement.query([])?;
@@ -131,6 +165,48 @@ pub(crate) fn load(db: &Connection) -> Result<Option<(Head, Chain)>> {
         "journal does not reach its checkpoint"
     );
     Ok(Some((head, chain)))
+}
+
+fn body_digest(id: TransactionId, height: BlockHeight, bytes: &[u8]) -> [u8; 32] {
+    Sha256::new()
+        .chain_update(id.as_bytes())
+        .chain_update(height.value().to_le_bytes())
+        .chain_update(bytes)
+        .finalize()
+        .into()
+}
+
+// Keep funding outputs and the bodies that determine display eligibility in
+// the same commit as the compact branch. A restart needs no historical RPC.
+pub(crate) fn update_inputs(tx: &Transaction<'_>, common: u64, bodies: &Bodies) -> Result<()> {
+    tx.execute("DELETE FROM inputs WHERE height > ?", [common])?;
+    let mut insert = tx.prepare("INSERT INTO inputs VALUES (?1,?2,?3,?4)")?;
+    for (&id, (height, bytes)) in bodies {
+        insert.execute(params![
+            id.as_bytes(),
+            height.value(),
+            bytes,
+            body_digest(id, *height, bytes)
+        ])?;
+    }
+    Ok(())
+}
+
+pub(crate) fn inputs(db: &Connection) -> Result<Bodies> {
+    let mut statement = db.prepare("SELECT txid,height,raw,digest FROM inputs")?;
+    let mut rows = statement.query([])?;
+    let mut bodies = Bodies::new();
+    while let Some(row) = rows.next()? {
+        let id = TransactionId::from_bytes(row.get(0)?);
+        let height = BlockHeight::new(row.get(1)?);
+        let bytes: Vec<u8> = row.get(2)?;
+        ensure!(
+            body_digest(id, height, &bytes).as_slice() == row.get_ref(3)?.as_blob()?,
+            "damaged Testnet input"
+        );
+        bodies.insert(id, (height, bytes));
+    }
+    Ok(bodies)
 }
 
 pub(crate) fn commit(tx: Transaction<'_>, chain: &Chain, common: u64, head: &Head) -> Result<()> {
@@ -163,6 +239,7 @@ pub(crate) struct Packed {
 }
 
 pub(crate) enum Packing<'a> {
+    Transient,
     Restore(&'a Connection),
     Update(&'a Transaction<'a>),
 }
@@ -206,6 +283,7 @@ impl Packing<'_> {
         build: impl FnOnce() -> Result<Packed>,
     ) -> Result<Packed> {
         match self {
+            Self::Transient => build(),
             Self::Restore(db) => db
                 .query_row(
                     "SELECT manifest,directory,filter,pages FROM shards WHERE kind=?1 AND id=?2",

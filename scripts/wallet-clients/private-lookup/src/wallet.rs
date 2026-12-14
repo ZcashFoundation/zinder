@@ -7,10 +7,11 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use zakura_pir_client::transparent::{
-    FilterSource, ShardTransport, TransparentPirHttp, TxidDisplayClient, TxidHttp, TxidLookup,
+    FilterSource, ShardTransport, TransparentPirHttp, TxidDisplayClient, TxidError, TxidHttp,
+    TxidLookup,
     engine::{
         self, Anchor, Completion, IncompleteReason, Ledger, ScriptEntry, ScriptOrigin, StaticChain,
-        StaticScripts, WalletStore, WorkLimits,
+        StaticScripts, SyncError, WalletStore, WorkLimits,
     },
     engine_store::SqliteStore,
 };
@@ -136,14 +137,18 @@ pub fn sync(chain: Chain, attempts: Attempts, frozen: bool) -> Result<Value> {
     }) {
         return Ok(json!({"status":"anchor_conflict"}));
     }
-    let (init, _) = shards.init().map_err(anyhow::Error::from_boxed)?;
+    let (init, _) = match shards.init() {
+        Ok(init) => init,
+        Err(_) if routes.outage() => return Ok(json!({"status":"unavailable"})),
+        Err(error) => return Err(anyhow::Error::from_boxed(error)),
+    };
     let geometry = engine::parse_init(&init).map_err(anyhow::Error::from_boxed)?;
     let mut scripts = StaticScripts(vec![ScriptEntry {
         script: hex::decode(watch.script)?,
         origin: ScriptOrigin::Imported,
         required_from: dataset.first(),
     }]);
-    let report = engine::sync_into(
+    let synced = engine::sync_into(
         &mut store,
         &map,
         len,
@@ -154,7 +159,18 @@ pub fn sync(chain: Chain, attempts: Attempts, frozen: bool) -> Result<Value> {
         &mut shards,
         &WorkLimits::UNLIMITED,
         &target,
-    )?;
+    );
+    // The engine's own replacement and capacity refusals mean the publication
+    // changed or stopped serving. Every other failure stays an error.
+    let report = match synced {
+        Ok(report) => report,
+        Err(_) if routes.outage() => return Ok(json!({"status":"unavailable"})),
+        Err(SyncError::Overloaded { .. }) => return Ok(json!({"status":"unavailable"})),
+        Err(SyncError::StaleRevision { .. } | SyncError::MapDiverged(_)) => {
+            return Ok(json!({"status":"anchor_conflict"}));
+        }
+        Err(error) => return Err(error.into()),
+    };
     let mut outcome = json!({
         "covered_through": report.covered_through,
         "rollback": report.rolled_back_to,
@@ -166,9 +182,22 @@ pub fn sync(chain: Chain, attempts: Attempts, frozen: bool) -> Result<Value> {
                 report.covered_through == target.height && report.ledger.unresolved().is_empty(),
                 "incomplete coverage"
             );
+            let shown = match display(&report.ledger, &http, watch.display_txid.as_deref()) {
+                Ok(shown) => shown,
+                Err(error) => {
+                    return match error.downcast_ref::<TxidError>() {
+                        Some(TxidError::Unavailable { .. }) => Ok(json!({"status":"unavailable"})),
+                        Some(TxidError::Stale) => Ok(json!({"status":"anchor_conflict"})),
+                        Some(TxidError::Transport(_)) if http.replaced() => {
+                            Ok(json!({"status":"anchor_conflict"}))
+                        }
+                        _ => Err(error),
+                    };
+                }
+            };
             outcome["status"] = json!("complete");
             outcome["state"] = state(&report.ledger);
-            outcome["display"] = display(&report.ledger, &http, watch.display_txid.as_deref())?;
+            outcome["display"] = shown;
             ensure!(
                 state(&store.ledger()?) == outcome["state"],
                 "history changed after display"
@@ -182,6 +211,14 @@ pub fn sync(chain: Chain, attempts: Attempts, frozen: bool) -> Result<Value> {
             reason: IncompleteReason::UnresolvedSpends,
             ..
         } => outcome["status"] = json!("unresolved"),
+        Completion::Incomplete {
+            reason: IncompleteReason::Overloaded { .. },
+            ..
+        } => return Ok(json!({"status":"unavailable"})),
+        Completion::Incomplete {
+            reason: IncompleteReason::ChainUnknown { .. },
+            ..
+        } => return Ok(json!({"status":"anchor_conflict"})),
         _ => bail!("unexpected history outcome"),
     }
     Ok(outcome)
