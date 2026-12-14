@@ -242,7 +242,7 @@ no `reader_published` sample.
 | `zinder_ingest_tree_state_densification_replayed_commitments_total` | counter | | Note commitments the pass appended while replaying strides. |
 | `zinder_ingest_tree_state_densification_stride_duration_seconds` | histogram | | Time to replay one stride. |
 | `zinder_ingest_tree_state_densification_retries_total` | counter | | Steps the pass retried after a store or writer error. |
-| `zinder_ingest_spent_outputs_recorded_height` | gauge | | Highest height whose spent outputs the store has recorded, read at each step of the recording pass. Every visible block from the first retained block through it has a record. |
+| `zinder_ingest_spent_outputs_recorded_height` | gauge | | Highest height whose spent outputs the store has recorded, read at each step of the recording pass. Every visible block from the first retained block through it has a record. It reads 0 while nothing is recorded, such as after a replacement removes every record. |
 | `zinder_ingest_spent_output_resolutions_total` | counter | `source` | Distinct spent outputs the recording pass resolved: `run` when the resolved run created them, `cache` when an earlier run's kept outputs held them, `canonical` when the pass read the block that created them, or `below_retained_floor` when they were created below a checkpointed store's first retained block. |
 | `zinder_ingest_spent_output_creating_block_reads_total` | counter | | Creating blocks the recording pass read from canonical storage. |
 | `zinder_ingest_spent_output_recorded_bytes_total` | counter | | Encoded bytes of the spent-output rows the recording pass committed, before compression. |

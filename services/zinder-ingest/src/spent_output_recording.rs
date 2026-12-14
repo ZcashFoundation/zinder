@@ -413,8 +413,11 @@ impl RunSource for PostgresRuns {
     }
 }
 
-fn set_recorded_height(height: BlockHeight) {
-    metrics::gauge!("zinder_ingest_spent_outputs_recorded_height").set(f64::from(height.value()));
+/// Sets the recorded-height gauge, which reads 0 while nothing is recorded,
+/// such as after a replacement removes every record.
+fn set_recorded_height(height: Option<BlockHeight>) {
+    metrics::gauge!("zinder_ingest_spent_outputs_recorded_height")
+        .set(height.map_or(0.0, |height| f64::from(height.value())));
 }
 
 /// Resolves and commits the next run, returning
@@ -451,9 +454,7 @@ async fn record_next_run<Source: RunSource>(
         recorded_through,
         run,
     } = next?;
-    if let Some(recorded_through) = recorded_through {
-        set_recorded_height(recorded_through);
-    }
+    set_recorded_height(recorded_through);
     let Some(run) = run else {
         return Ok(StepOutcome::CaughtUp);
     };
@@ -478,6 +479,33 @@ async fn record_next_run<Source: RunSource>(
     metrics::counter!("zinder_ingest_spent_output_creating_block_reads_total")
         .increment(counts.creating_block_reads);
     metrics::counter!("zinder_ingest_spent_output_recorded_bytes_total").increment(row_bytes);
-    set_recorded_height(commit.recorded_through);
+    set_recorded_height(Some(commit.recorded_through));
     Ok(StepOutcome::Recorded)
+}
+
+#[cfg(test)]
+mod tests {
+    use metrics_exporter_prometheus::PrometheusBuilder;
+    use zinder_core::BlockHeight;
+
+    use super::set_recorded_height;
+
+    #[test]
+    fn the_recorded_height_reads_zero_once_no_record_remains() -> Result<(), String> {
+        let recorder = PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let sample = || {
+            handle
+                .render()
+                .lines()
+                .find_map(|line| line.strip_prefix("zinder_ingest_spent_outputs_recorded_height "))
+                .map(str::to_owned)
+                .ok_or_else(|| "missing recorded-height sample".to_owned())
+        };
+        metrics::with_local_recorder(&recorder, || set_recorded_height(Some(BlockHeight::new(7))));
+        assert_eq!(sample()?, "7");
+        metrics::with_local_recorder(&recorder, || set_recorded_height(None));
+        assert_eq!(sample()?, "0");
+        Ok(())
+    }
 }
