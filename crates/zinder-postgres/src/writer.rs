@@ -60,7 +60,7 @@ const DELETE_SEALED_LIVE_TAIL: &str = "pruning sealed live_tail_block";
 // server-side statement timeout ends.
 const WRITER_LEASE_RELEASE_TIMEOUT: Duration =
     MAX_PRUNE_STATEMENT_TIME.saturating_add(Duration::from_secs(1));
-const CONSTRUCTION_RESET_TABLES: [&str; 11] = [
+const CONSTRUCTION_RESET_TABLES: [&str; 13] = [
     "chain_epoch",
     "settled_segment_catalog",
     "block_header",
@@ -72,6 +72,8 @@ const CONSTRUCTION_RESET_TABLES: [&str; 11] = [
     "displaced_block",
     "displaced_root",
     "tree_state_verification",
+    "block_spent_output",
+    "block_spent_output_script",
 ];
 const CONSTRUCTION_RESET_TIMEOUT: Duration = Duration::from_secs(120);
 
@@ -123,6 +125,11 @@ impl Drop for LeaseHeartbeatGuard {
     }
 }
 
+/// Time between the background renewals of a lease that lasts `lease_ttl`.
+pub(crate) fn lease_renewal_interval(lease_ttl: Duration) -> Duration {
+    (lease_ttl / 3).max(Duration::from_millis(250))
+}
+
 fn spawn_lease_heartbeat(
     pool: PostgresClientPool,
     owner_id: String,
@@ -130,7 +137,7 @@ fn spawn_lease_heartbeat(
     lease_ttl: Duration,
 ) -> LeaseHeartbeatGuard {
     let (stop_tx, mut stop_rx) = tokio::sync::watch::channel(false);
-    let interval = (lease_ttl / 3).max(Duration::from_millis(250));
+    let interval = lease_renewal_interval(lease_ttl);
     let handle = tokio::spawn(async move {
         let schema = pool.schema_name().to_owned();
         loop {
@@ -1185,6 +1192,20 @@ impl PostgresCanonicalWriter {
     #[must_use]
     pub fn tree_state_verifier(&self) -> crate::PostgresTreeStateVerifier {
         crate::PostgresTreeStateVerifier::new(
+            self.pool.isolated_write_pool(),
+            self.owner_id.clone(),
+            self.lease_term,
+            self.lease_ttl,
+        )
+    }
+
+    /// Returns a committer of spent-output runs for this writer's store.
+    ///
+    /// It commits on its own connection, and each commit checks and renews
+    /// this writer's fence.
+    #[must_use]
+    pub fn spent_output_writer(&self) -> crate::PostgresSpentOutputWriter {
+        crate::PostgresSpentOutputWriter::new(
             self.pool.isolated_write_pool(),
             self.owner_id.clone(),
             self.lease_term,
@@ -2376,6 +2397,8 @@ async fn delete_suffix_from_height_txn(
         "block_header",
         "transaction_location",
         "tree_state_checkpoint",
+        "block_spent_output",
+        "block_spent_output_script",
     ] {
         let col = if table == "transaction_location" {
             "block_height"
@@ -2559,12 +2582,13 @@ impl LiveTailPrune {
         let outcome = pool
             .with_write_transaction("pruning sealed live tail", move |mut txn| {
                 Box::pin(async move {
-                    let fence = PruneFence {
+                    let fence = SharedFence {
                         schema: &schema,
                         owner: &owner_id,
                         term,
                     };
-                    let lease_remaining = lock_prune_fence(&txn, &fence).await?;
+                    let lease_remaining =
+                        lock_shared_fence(&txn, &fence, max_statement_time).await?;
                     let deadline = Instant::now() + lease_remaining.min(LIVE_APPEND_PRUNE_BUDGET);
                     let batch = prune_under_fence(
                         &mut txn,
@@ -2613,13 +2637,15 @@ impl LiveTailPrune {
     }
 }
 
-struct PruneFence<'a> {
-    schema: &'a str,
-    owner: &'a str,
-    term: u64,
+/// A writer's fence, which a background transaction locks without renewing
+/// the lease.
+pub(crate) struct SharedFence<'a> {
+    pub(crate) schema: &'a str,
+    pub(crate) owner: &'a str,
+    pub(crate) term: u64,
 }
 
-impl PruneFence<'_> {
+impl SharedFence<'_> {
     fn lost(&self) -> PostgresStoreError {
         PostgresStoreError::WriterFenceLost {
             expected_term: self.term,
@@ -2628,26 +2654,52 @@ impl PruneFence<'_> {
     }
 }
 
-async fn lock_prune_fence(
+/// Locks `fence` until `txn` ends and returns the lease time left, or fails
+/// with [`PostgresStoreError::WriterFenceLost`] when the lease expired or
+/// another owner or term holds the fence.
+///
+/// The lock orders `txn` with the writer's block commits, replacements, and
+/// renewals, which wait for it. From the lock on, the server ends each later
+/// statement of `txn`, and the session after each pause between statements,
+/// at `step` or an eighth of the lease time left, whichever is shorter, so
+/// the lock ends even when the caller stops responding.
+pub(crate) async fn lock_shared_fence(
     txn: &Transaction<'_>,
-    fence: &PruneFence<'_>,
+    fence: &SharedFence<'_>,
+    step: Duration,
 ) -> Result<Duration, PostgresStoreError> {
     let schema = fence.schema;
     let term_i64 = u64_to_i64(fence.term, "lease_term")?;
+    let step_ms = i64::try_from(step.as_millis()).unwrap_or(i64::MAX);
     txn.batch_execute("SET LOCAL lock_timeout = '4s'")
         .await
-        .map_err(|error| PostgresStoreError::sql("setting live tail prune lock timeout", &error))?;
+        .map_err(|error| {
+            PostgresStoreError::sql("setting the writer fence lock timeout", &error)
+        })?;
     // Check expiry after acquiring the lock. FOR SHARE excludes even non-key
     // updates, including a replacement writer's change of owner and term.
+    // The limits take effect in the statement that takes the lock, so no
+    // pause after it goes unbounded.
     let row = txn.query_typed_opt(
         &format!("WITH locked AS MATERIALIZED (
             SELECT lease_expires_at FROM {schema}.canonical_writer_fence
             WHERE id = 1 AND owner_id = $1 AND lease_term = $2 FOR SHARE
+        ), lease AS MATERIALIZED (
+            SELECT GREATEST(0, FLOOR(EXTRACT(EPOCH FROM (lease_expires_at - clock_timestamp())) * 1000))::BIGINT AS left_ms
+            FROM locked
+        ), step AS (
+            SELECT left_ms, GREATEST(1, LEAST($3, left_ms / 8))::TEXT AS ms FROM lease
         )
-        SELECT GREATEST(0, FLOOR(EXTRACT(EPOCH FROM (lease_expires_at - clock_timestamp())) * 1000))::BIGINT
-        FROM locked"),
-        &[(&fence.owner, Type::TEXT), (&term_i64, Type::INT8)],
-    ).await.map_err(|error| PostgresStoreError::sql("locking the live tail prune fence", &error))?;
+        SELECT left_ms,
+            set_config('statement_timeout', ms, true),
+            set_config('idle_in_transaction_session_timeout', ms, true)
+        FROM step"),
+        &[
+            (&fence.owner, Type::TEXT),
+            (&term_i64, Type::INT8),
+            (&step_ms, Type::INT8),
+        ],
+    ).await.map_err(|error| PostgresStoreError::sql("locking the writer fence", &error))?;
     let remaining_ms = row.map_or(0, |row| row.get::<_, i64>(0));
     if remaining_ms == 0 {
         return Err(fence.lost());
@@ -2665,7 +2717,7 @@ struct PrunedLiveTail {
 
 async fn prune_under_fence(
     txn: &mut Transaction<'_>,
-    fence: &PruneFence<'_>,
+    fence: &SharedFence<'_>,
     baseline_end_exclusive: Option<i64>,
     mut batch: i64,
     (deadline, attempts, max_statement_time): (Instant, u8, Duration),
@@ -2722,7 +2774,7 @@ async fn prune_under_fence(
 
 async fn prune_live_tail_batch(
     txn: &Transaction<'_>,
-    fence: &PruneFence<'_>,
+    fence: &SharedFence<'_>,
     baseline_end_exclusive: Option<i64>,
     limit: i64,
     timeout_ms: u128,
@@ -3819,12 +3871,16 @@ mod tests {
             .await?;
         let txn = env.client.transaction().await?;
         let term = env.term;
-        let fence = PruneFence {
+        let fence = SharedFence {
             schema,
             owner: "pruner",
             term,
         };
-        let remaining = lock_prune_fence(&txn, &fence).await?;
+        let remaining = lock_shared_fence(&txn, &fence, Duration::from_secs(2)).await?;
+        // The lock limits pauses to an eighth of the lease left; lift that
+        // limit to reach the expiry the delete must check.
+        txn.batch_execute("SET LOCAL idle_in_transaction_session_timeout = 0")
+            .await?;
         tokio::time::sleep(remaining + Duration::from_millis(100)).await;
 
         let outcome = prune_live_tail_batch(&txn, &fence, Some(9), 1, 2000).await;
@@ -3840,6 +3896,40 @@ mod tests {
             .get(0);
         assert_eq!(remaining_rows, 8);
         txn.rollback().await?;
+        env.cleanup().await
+    }
+
+    #[tokio::test]
+    #[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+    async fn a_pause_after_locking_the_fence_ends_the_session() -> eyre::Result<()> {
+        let env = PruneTestEnv::setup("pause", Duration::from_secs(15)).await?;
+        let schema = &env.schema;
+        let url = std::env::var("ZINDER_TEST_POSTGRES_DATABASE_URL")?;
+        let (mut holder, connection) = tokio_postgres::connect(&url, tokio_postgres::NoTls).await?;
+        let holder_driver = tokio::spawn(connection);
+        let txn = holder.transaction().await?;
+        let fence = SharedFence {
+            schema,
+            owner: "pruner",
+            term: env.term,
+        };
+        lock_shared_fence(&txn, &fence, Duration::from_millis(200)).await?;
+
+        // The holder sends nothing more, as a client whose connection stalled.
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            renew_fence_once(
+                &env.pool,
+                schema,
+                "pruner",
+                env.term,
+                Duration::from_secs(30),
+            ),
+        )
+        .await??;
+        assert!(txn.batch_execute("SELECT 1").await.is_err());
+        drop(txn);
+        holder_driver.abort();
         env.cleanup().await
     }
 

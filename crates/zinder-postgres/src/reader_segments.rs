@@ -291,7 +291,7 @@ impl<V: Send + Sync> IndexCache<V> {
             .get_or_try_init(|| async {
                 let cached = self.ready.lock().get(&key);
                 if let Some(hit) = cached {
-                    return Ok(hit);
+                    return Ok::<_, PostgresStoreError>(hit);
                 }
                 let decoded = Arc::new(load.await?);
                 Ok(self.ready.lock().insert(key, decoded))

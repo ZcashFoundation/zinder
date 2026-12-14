@@ -26,6 +26,7 @@ use super::canonical_follow::{
 };
 use super::upgrade_park::{UNKNOWN_BRANCH, follower_to, report_once};
 
+mod spent_outputs;
 mod wallet_follow;
 
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;

@@ -16,6 +16,7 @@ mod retained_history;
 pub mod runtime;
 mod runtime_config;
 mod source_recovery;
+mod spent_output_recording;
 mod subtree_verification;
 mod tree_state_densification;
 mod tree_state_verification;
@@ -53,6 +54,10 @@ pub use runtime_config::{
     CanonicalConstructionSettings, CanonicalFollowSettings, CanonicalRunOverrides,
     DEFAULT_TIP_FOLLOW_LAG_THRESHOLD_BLOCKS, HistoricalWorkGate, IngestRuntimeConfig,
     MempoolIngestSettings, PhaseClassificationConfig,
+};
+pub use spent_output_recording::{
+    SpentOutputRecordingContext, SpentOutputRunWriteError, SpentOutputRunWriter,
+    spawn_spent_output_recording_task,
 };
 pub use tree_state_densification::{
     DEFAULT_TREE_STATE_COMMITMENT_BUDGET, DEFAULT_TREE_STATE_DENSIFICATION_MAX_BLOCKS_PER_SECOND,

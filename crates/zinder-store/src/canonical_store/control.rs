@@ -956,7 +956,7 @@ mod tests {
                 encoded[identity_end..identity_end + 2].copy_from_slice(&2_u16.to_le_bytes());
                 (
                     encoded,
-                    "store schema version 2 does not equal required version 4",
+                    "store schema version 2 does not equal required version 5",
                 )
             },
             {
@@ -964,7 +964,15 @@ mod tests {
                 encoded[identity_end..identity_end + 2].copy_from_slice(&3_u16.to_le_bytes());
                 (
                     encoded,
-                    "store schema version 3 does not equal required version 4",
+                    "store schema version 3 does not equal required version 5",
+                )
+            },
+            {
+                let mut encoded = base.clone();
+                encoded[identity_end..identity_end + 2].copy_from_slice(&4_u16.to_le_bytes());
+                (
+                    encoded,
+                    "store schema version 4 does not equal required version 5",
                 )
             },
             {
@@ -972,7 +980,7 @@ mod tests {
                 encoded[identity_end..identity_end + 2].copy_from_slice(&7_u16.to_le_bytes());
                 (
                     encoded,
-                    "store schema version 7 does not equal required version 4",
+                    "store schema version 7 does not equal required version 5",
                 )
             },
             {

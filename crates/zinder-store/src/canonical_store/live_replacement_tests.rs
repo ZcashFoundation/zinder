@@ -2289,6 +2289,7 @@ pub(super) fn published_store_with_retention(
             fork_tag: 0,
             note_commitments: false,
             history_floor: None,
+            edit_block: None,
         },
     )
 }
@@ -2315,6 +2316,7 @@ pub(super) fn published_fork_store(
             fork_tag,
             note_commitments: false,
             history_floor: None,
+            edit_block: None,
         },
     )
 }
@@ -2341,6 +2343,7 @@ pub(super) fn published_note_commitment_store(
             fork_tag: 0,
             note_commitments: true,
             history_floor,
+            edit_block: None,
         },
     )
 }
@@ -2353,6 +2356,43 @@ struct PublishedChain {
     note_commitments: bool,
     /// Height of the history predecessor, or `None` for complete history.
     history_floor: Option<BlockHeight>,
+    /// Changes each block's facts before the block is encoded.
+    edit_block: Option<fn(&mut CanonicalBuildBlock)>,
+}
+
+/// A [`published_edited_store`] chain.
+#[derive(Clone, Copy)]
+pub(super) struct EditedChain {
+    /// The [`published_fork_store`] tag of the chain's block hashes.
+    pub(super) fork_tag: u8,
+    /// Height of the history predecessor, or `None` for complete history.
+    pub(super) history_floor: Option<BlockHeight>,
+    /// Changes each block's facts, such as its transparent inputs and
+    /// outputs, before the block is encoded.
+    pub(super) edit_block: fn(&mut CanonicalBuildBlock),
+}
+
+/// Publishes the [`published_store`] chain with the facts `chain` edits.
+pub(super) fn published_edited_store(
+    path: &Path,
+    reorg_window: u32,
+    build_tip_height: BlockHeight,
+    settled_height: BlockHeight,
+    chain: EditedChain,
+) -> Result<RocksDbCanonicalStore, Box<dyn std::error::Error>> {
+    published_chain_store(
+        path,
+        reorg_window,
+        build_tip_height,
+        settled_height,
+        PublishedChain {
+            raw_blob_retention: RawBlobRetention::All,
+            fork_tag: chain.fork_tag,
+            note_commitments: false,
+            history_floor: chain.history_floor,
+            edit_block: Some(chain.edit_block),
+        },
+    )
 }
 
 fn fork_block_hash(height: u32, fork_tag: u8) -> Result<[u8; 32], std::num::TryFromIntError> {
@@ -2456,7 +2496,15 @@ fn published_blocks(
             parent_hash,
             transaction_tag,
         )?;
-        apply_raw_blob_retention(&mut block, chain.raw_blob_retention, transaction_tag)?;
+        if let Some(edit_block) = chain.edit_block {
+            edit_block(&mut block);
+            block.replay_envelope = encode_canonical_block_replay(
+                &block.facts,
+                CanonicalBlockReplayFormatVersion::CURRENT,
+                CanonicalBlockFactsDigestVersion::CURRENT,
+            )?;
+        }
+        apply_raw_blob_retention(&mut block, chain.raw_blob_retention)?;
         if let Some(trees) = trees.as_mut() {
             trees.append_block(&mut block)?;
         }
@@ -2553,12 +2601,12 @@ pub(super) fn replacement_block_with_retention(
     raw_blob_retention: RawBlobRetention,
 ) -> Result<CanonicalBuildBlock, Box<dyn std::error::Error>> {
     let mut block = canonical_block(height, block_hash, parent_hash, transaction_tag)?;
-    apply_raw_blob_retention(&mut block, raw_blob_retention, transaction_tag)?;
+    apply_raw_blob_retention(&mut block, raw_blob_retention)?;
     add_checkpoint(&mut block)?;
     Ok(block)
 }
 
-fn replacement_suffix(
+pub(super) fn replacement_suffix(
     start_height: u32,
     end_height: u32,
     mut parent_hash: [u8; 32],
@@ -2667,15 +2715,19 @@ pub(super) fn canonical_block(
     })
 }
 
+/// Keeps or drops `block`'s raw bytes, which end with its transactions'.
 fn apply_raw_blob_retention(
     block: &mut CanonicalBuildBlock,
     raw_blob_retention: RawBlobRetention,
-    block_tag: u8,
 ) -> Result<(), zinder_core::CanonicalBlockReplayEncodeError> {
     match raw_blob_retention {
         RawBlobRetention::None => block.transaction_blobs.clear(),
         RawBlobRetention::All => {
-            let raw_block_bytes = vec![block_tag];
+            let raw_block_bytes = block
+                .transaction_blobs
+                .iter()
+                .flat_map(|blob| blob.raw_transaction_bytes.iter().copied())
+                .collect::<Vec<_>>();
             block.facts.serialized_bytes_digest =
                 SerializedBytesDigest::from_serialized_bytes(&raw_block_bytes);
             block.block_blob = Some(zinder_core::BlockBlobArtifact::new(

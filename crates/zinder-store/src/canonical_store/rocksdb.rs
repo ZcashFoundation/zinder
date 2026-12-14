@@ -210,6 +210,8 @@ pub(super) const CHAIN_EPOCH_COLUMN_FAMILY: &str = "chain_epoch";
 pub(super) const CHAIN_EVENT_COLUMN_FAMILY: &str = "chain_event";
 pub(super) const MEMPOOL_EVENT_COLUMN_FAMILY: &str = "mempool_event";
 pub(super) const DISPLACED_BLOCK_FACTS_COLUMN_FAMILY: &str = "displaced_block_facts";
+pub(super) const BLOCK_SPENT_OUTPUTS_COLUMN_FAMILY: &str = "block_spent_outputs";
+pub(super) const BLOCK_SPENT_OUTPUT_SCRIPTS_COLUMN_FAMILY: &str = "block_spent_output_scripts";
 
 #[derive(Clone)]
 pub(super) struct CanonicalStoreAdmissionExpectation {
@@ -1283,7 +1285,9 @@ impl CanonicalColumnFamilyOptions {
         match name {
             TREE_STATE_CHECKPOINT_COLUMN_FAMILY
             | DISPLACED_BLOCK_FACTS_COLUMN_FAMILY
-            | LIVE_TAIL_RAW_BLOCK_COLUMN_FAMILY => &self.cold,
+            | LIVE_TAIL_RAW_BLOCK_COLUMN_FAMILY
+            | BLOCK_SPENT_OUTPUTS_COLUMN_FAMILY
+            | BLOCK_SPENT_OUTPUT_SCRIPTS_COLUMN_FAMILY => &self.cold,
             BLOCK_HASH_INDEX_COLUMN_FAMILY | TRANSACTION_LOCATION_COLUMN_FAMILY => {
                 &self.uncompressed
             }
@@ -1805,6 +1809,16 @@ mod tests {
                 DBCompressionType::Lz4,
                 Some(DBCompressionType::Zstd),
             ),
+            (
+                BLOCK_SPENT_OUTPUTS_COLUMN_FAMILY,
+                DBCompressionType::Lz4,
+                Some(DBCompressionType::Zstd),
+            ),
+            (
+                BLOCK_SPENT_OUTPUT_SCRIPTS_COLUMN_FAMILY,
+                DBCompressionType::Lz4,
+                Some(DBCompressionType::Zstd),
+            ),
         ] {
             let options = options.for_family(family);
             assert_eq!(options.get_compression_type(), Some(upper), "{family}");
@@ -1841,6 +1855,8 @@ mod tests {
         let mut expected = [
             "block_hash_index",
             "block_header",
+            "block_spent_output_scripts",
+            "block_spent_outputs",
             "chain_epoch",
             "chain_event",
             "default",
@@ -2213,7 +2229,7 @@ mod tests {
             assert!(
                 error
                     .to_string()
-                    .contains("schema version 7 does not equal required version 4"),
+                    .contains("schema version 7 does not equal required version 5"),
                 "{retention}: {error}"
             );
             assert_eq!(read_control(&path)?, control, "{retention}");
@@ -2321,7 +2337,7 @@ mod tests {
     #[test]
     fn contract_identity_and_schema_are_exact() {
         assert_eq!(CANONICAL_STORE_IDENTITY, "canonical");
-        assert_eq!(CANONICAL_STORE_SCHEMA_VERSION, 4);
+        assert_eq!(CANONICAL_STORE_SCHEMA_VERSION, 5);
     }
 
     fn read_control(path: &Path) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
@@ -2718,7 +2734,9 @@ mod tests {
                 let cf_options = match name {
                     LIVE_TAIL_RAW_BLOCK_COLUMN_FAMILY
                     | TREE_STATE_CHECKPOINT_COLUMN_FAMILY
-                    | DISPLACED_BLOCK_FACTS_COLUMN_FAMILY => cold.clone(),
+                    | DISPLACED_BLOCK_FACTS_COLUMN_FAMILY
+                    | BLOCK_SPENT_OUTPUTS_COLUMN_FAMILY
+                    | BLOCK_SPENT_OUTPUT_SCRIPTS_COLUMN_FAMILY => cold.clone(),
                     BLOCK_HASH_INDEX_COLUMN_FAMILY | TRANSACTION_LOCATION_COLUMN_FAMILY => {
                         uncompressed.clone()
                     }

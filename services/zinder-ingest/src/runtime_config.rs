@@ -183,11 +183,18 @@ pub(crate) async fn wait_until_historical_work_or_cancelled(
     wait_for_work_or_cancelled(|| gate.record_open_metric(), cancel).await
 }
 
+/// Waits until `has_work` holds, checking cancellation first.
+///
+/// Returns `true` when cancellation wins, even if work is ready, so a loop
+/// that always finds work still stops.
 pub(crate) async fn wait_for_work_or_cancelled(
     has_work: impl Fn() -> bool + Send,
     cancel: &CancellationToken,
 ) -> bool {
     loop {
+        if cancel.is_cancelled() {
+            return true;
+        }
         if has_work() {
             return false;
         }
@@ -244,6 +251,16 @@ mod tests {
         let cancel = CancellationToken::new();
         cancel.cancel();
 
+        assert!(wait_until_historical_work_or_cancelled(&gate, &cancel).await);
+    }
+
+    #[tokio::test]
+    async fn background_work_gate_exits_when_cancelled_while_following_the_tip() {
+        let gate = HistoricalWorkGate::new(composed_in_phase(IngestPhase::FollowingTip));
+        let cancel = CancellationToken::new();
+        assert!(!wait_until_historical_work_or_cancelled(&gate, &cancel).await);
+
+        cancel.cancel();
         assert!(wait_until_historical_work_or_cancelled(&gate, &cancel).await);
     }
 }

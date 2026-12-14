@@ -1,0 +1,511 @@
+//! Background recording of the outputs each block spends.
+//!
+//! A live commit stays block-local, so the canonical store records the
+//! outputs each block's inputs spend after the block commits. This pass
+//! resolves runs of blocks above the recorded heights from its own view of
+//! the store, remembering the unspent outputs it walked in a bounded
+//! [`SpentOutputResolver`], and the writer commits each run between live
+//! commits. On `RocksDB` the view is a canonical secondary and the writer
+//! commits through its command queue; on PostgreSQL the view is a reader
+//! snapshot and each commit takes the writer's fence. The store refuses a
+//! run that no longer extends the recorded heights on the chain it holds, as
+//! after a reorg replaced a block the run read, and the pass resolves again
+//! from the recorded heights. The pass runs only while historical work may
+//! run, and cancellation ends it between runs, ends the run it is resolving
+//! after the block being read, and abandons a commit it is waiting for.
+
+use std::{
+    future::Future,
+    path::PathBuf,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
+
+use parking_lot::Mutex;
+use thiserror::Error;
+use tokio::{runtime::Handle, task::JoinHandle};
+use tokio_util::sync::CancellationToken;
+use zinder_core::{BlockHeight, NetworkUpgradeActivations};
+use zinder_postgres::{
+    PostgresCanonicalReader, PostgresReaderConfig, PostgresSpentOutputSource,
+    PostgresSpentOutputWriter, PostgresStoreError,
+};
+use zinder_store::{
+    CanonicalReorgPolicy, CanonicalStoreError, RawBlobRetention, RocksDbCanonicalSecondary,
+    RocksDbResourceBudget, SpentOutputCommit, SpentOutputResolver, SpentOutputRun,
+    next_spent_output_run_range,
+};
+
+use crate::{
+    background_pass::BackgroundSecondary,
+    runtime_config::{
+        HistoricalWorkGate, sleep_or_cancel, wait_until_historical_work_or_cancelled,
+    },
+    writer::control::CanonicalControlHandle,
+};
+
+/// How long the pass waits before looking for new blocks once every visible
+/// block is recorded, or after the writer refused a run.
+const CAUGHT_UP_POLL_INTERVAL: Duration = Duration::from_secs(1);
+/// How long the pass waits before retrying after a store or writer error.
+const RETRY_INTERVAL: Duration = Duration::from_secs(10);
+
+/// The canonical writer the pass hands resolved runs to.
+pub trait SpentOutputRunWriter: Send + Sync + 'static {
+    /// Records `run` between live commits and returns the recorded height,
+    /// or `None` for an empty run.
+    fn commit_spent_outputs(
+        &self,
+        run: SpentOutputRun,
+    ) -> impl Future<Output = Result<Option<SpentOutputCommit>, SpentOutputRunWriteError>> + Send;
+}
+
+/// Why the writer did not record a resolved run.
+#[derive(Debug, Error)]
+#[non_exhaustive]
+pub enum SpentOutputRunWriteError {
+    /// The run no longer extends the recorded heights on the writer's chain,
+    /// so the pass resolves again from them.
+    #[error("canonical writer refused the spent-output run: {reason}")]
+    Refused {
+        /// Why the run does not fit.
+        reason: String,
+    },
+    /// The writer could not commit now, so the pass retries later.
+    #[error("canonical writer did not record the spent-output run: {reason}")]
+    Unavailable {
+        /// Why the writer failed or did not answer.
+        reason: String,
+    },
+}
+
+impl SpentOutputRunWriter for CanonicalControlHandle {
+    async fn commit_spent_outputs(
+        &self,
+        run: SpentOutputRun,
+    ) -> Result<Option<SpentOutputCommit>, SpentOutputRunWriteError> {
+        Self::commit_spent_outputs(self, run)
+            .await
+            .map_err(|status| {
+                let reason = status.message().to_owned();
+                if status.code() == tonic::Code::Aborted {
+                    SpentOutputRunWriteError::Refused { reason }
+                } else {
+                    SpentOutputRunWriteError::Unavailable { reason }
+                }
+            })
+    }
+}
+
+impl SpentOutputRunWriter for PostgresSpentOutputWriter {
+    async fn commit_spent_outputs(
+        &self,
+        run: SpentOutputRun,
+    ) -> Result<Option<SpentOutputCommit>, SpentOutputRunWriteError> {
+        Self::commit_spent_outputs(self, run)
+            .await
+            .map_err(|error| {
+                let reason = error.to_string();
+                if matches!(
+                    error,
+                    PostgresStoreError::SpentOutputRecord {
+                        source: CanonicalStoreError::SpentOutputCommitRefused { .. },
+                    }
+                ) {
+                    SpentOutputRunWriteError::Refused { reason }
+                } else {
+                    SpentOutputRunWriteError::Unavailable { reason }
+                }
+            })
+    }
+}
+
+/// Everything the pass needs to open its canonical secondary and reach the
+/// writer.
+pub struct SpentOutputRecordingContext<Writer> {
+    /// Path of the canonical primary the writer publishes.
+    pub canonical_primary_path: PathBuf,
+    /// Path of this pass's own canonical secondary.
+    pub secondary_path: PathBuf,
+    /// Node-observed activations used to admit the store.
+    pub network_upgrade_activations: Arc<NetworkUpgradeActivations>,
+    /// Raw-blob retention the canonical store was built with.
+    pub raw_blob_retention: RawBlobRetention,
+    /// Reorg policy the canonical store was built with.
+    pub reorg_policy: CanonicalReorgPolicy,
+    /// `RocksDB` budget of the secondary.
+    pub resource_budget: RocksDbResourceBudget,
+    /// Writer that records resolved runs.
+    pub writer: Writer,
+    /// Gate that admits historical work while the writer follows the tip.
+    pub gate: HistoricalWorkGate,
+    /// Most unspent outputs the resolver keeps between runs.
+    pub cache_max_outputs: usize,
+}
+
+/// Everything the pass needs to read a PostgreSQL canonical store and
+/// commit to it.
+pub(crate) struct PostgresSpentOutputRecordingContext {
+    /// Configuration of the pass's own reader of the store.
+    pub(crate) reader_config: PostgresReaderConfig,
+    /// Committer under the writer's fence.
+    pub(crate) writer: PostgresSpentOutputWriter,
+    /// Gate that admits historical work while the writer follows the tip.
+    pub(crate) gate: HistoricalWorkGate,
+    /// Most unspent outputs the resolver keeps between runs.
+    pub(crate) cache_max_outputs: usize,
+}
+
+/// Spawns the recording pass, which returns once `cancel` fires.
+#[must_use]
+pub fn spawn_spent_output_recording_task<Writer: SpentOutputRunWriter>(
+    context: SpentOutputRecordingContext<Writer>,
+    cancel: CancellationToken,
+) -> JoinHandle<()> {
+    tokio::spawn(run_spent_output_recording(context, cancel))
+}
+
+/// Spawns the recording pass of a PostgreSQL store, which returns once
+/// `cancel` fires.
+#[must_use]
+pub(crate) fn spawn_postgres_spent_output_recording_task(
+    context: PostgresSpentOutputRecordingContext,
+    cancel: CancellationToken,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let source = PostgresRuns {
+            config: context.reader_config,
+            reader: None,
+            runtime: Handle::current(),
+        };
+        record_spent_outputs(
+            source,
+            &context.writer,
+            (&context.gate, context.cache_max_outputs),
+            &cancel,
+        )
+        .await;
+    })
+}
+
+async fn run_spent_output_recording<Writer: SpentOutputRunWriter>(
+    context: SpentOutputRecordingContext<Writer>,
+    cancel: CancellationToken,
+) {
+    let Some(secondary) = BackgroundSecondary {
+        canonical_primary_path: &context.canonical_primary_path,
+        secondary_path: &context.secondary_path,
+        network_upgrade_activations: &context.network_upgrade_activations,
+        raw_blob_retention: context.raw_blob_retention,
+        reorg_policy: context.reorg_policy,
+        resource_budget: context.resource_budget,
+    }
+    .open_when_published(
+        || context.gate.record_open_metric(),
+        &cancel,
+        "spent_output_recording_secondary_unavailable",
+    )
+    .await
+    else {
+        return;
+    };
+    record_spent_outputs(
+        SecondaryRuns(secondary),
+        &context.writer,
+        (&context.gate, context.cache_max_outputs),
+        &cancel,
+    )
+    .await;
+}
+
+/// Records runs from `source` through `writer` until `cancel` fires.
+async fn record_spent_outputs<Source: RunSource>(
+    source: Source,
+    writer: &impl SpentOutputRunWriter,
+    (gate, cache_max_outputs): (&HistoricalWorkGate, usize),
+    cancel: &CancellationToken,
+) {
+    tracing::info!(
+        target: "zinder::ingest",
+        event = "spent_output_recording_started",
+        cache_max_outputs,
+        "spent-output recording started"
+    );
+    let stop = Arc::new(AtomicBool::new(false));
+    let pass = Arc::new(Mutex::new(RecordingPass {
+        source,
+        resolver: SpentOutputResolver::new(cache_max_outputs).with_stop_signal(Arc::clone(&stop)),
+    }));
+    loop {
+        if wait_until_historical_work_or_cancelled(gate, cancel).await {
+            return;
+        }
+        let pause = match record_next_run(&pass, writer, (cancel, &stop)).await {
+            Ok(StepOutcome::Cancelled) => return,
+            Ok(StepOutcome::Recorded) => continue,
+            Ok(StepOutcome::CaughtUp) => CAUGHT_UP_POLL_INTERVAL,
+            Err(SpentOutputRunWriteError::Refused { reason }) => {
+                metrics::counter!("zinder_ingest_spent_output_runs_refused_total").increment(1);
+                tracing::info!(
+                    target: "zinder::ingest",
+                    event = "spent_output_run_refused",
+                    reason = %reason,
+                    "the canonical writer refused a spent-output run, so the pass resolves it again"
+                );
+                CAUGHT_UP_POLL_INTERVAL
+            }
+            Err(SpentOutputRunWriteError::Unavailable { reason }) => {
+                metrics::counter!("zinder_ingest_spent_output_recording_retries_total")
+                    .increment(1);
+                tracing::warn!(
+                    target: "zinder::ingest",
+                    event = "spent_output_recording_retry",
+                    reason = %reason,
+                    retry_interval_seconds = RETRY_INTERVAL.as_secs(),
+                    "spent-output recording stopped on a transient error and will retry"
+                );
+                RETRY_INTERVAL
+            }
+        };
+        if sleep_or_cancel(pause, cancel).await {
+            return;
+        }
+    }
+}
+
+enum StepOutcome {
+    Recorded,
+    CaughtUp,
+    Cancelled,
+}
+
+/// The view of the store the pass reads and the outputs it remembers between
+/// runs.
+struct RecordingPass<Source> {
+    source: Source,
+    resolver: SpentOutputResolver,
+}
+
+impl<Source: RunSource> RecordingPass<Source> {
+    /// Resolves the next run and counts the outputs the resolver keeps.
+    fn resolve_next_run(&mut self) -> (Result<NextRun, SpentOutputRunWriteError>, usize) {
+        let run = self.source.resolve_next_run(&mut self.resolver);
+        (run, self.resolver.cached_outputs())
+    }
+}
+
+/// A view of the canonical store the pass resolves runs from.
+trait RunSource: Send + 'static {
+    /// Brings the view up to the store's visible chain and resolves the next
+    /// run above the recorded heights, blocking the calling thread.
+    fn resolve_next_run(
+        &mut self,
+        resolver: &mut SpentOutputResolver,
+    ) -> Result<NextRun, SpentOutputRunWriteError>;
+}
+
+/// The heights the store had recorded when the pass looked, and the next run
+/// above them, or `None` when every visible block is recorded.
+struct NextRun {
+    recorded_through: Option<BlockHeight>,
+    run: Option<SpentOutputRun>,
+}
+
+#[allow(
+    clippy::needless_pass_by_value,
+    reason = "map_err hands the error over by value"
+)]
+fn unavailable(error: impl ToString) -> SpentOutputRunWriteError {
+    SpentOutputRunWriteError::Unavailable {
+        reason: error.to_string(),
+    }
+}
+
+/// A `RocksDB` canonical secondary of the writer's primary.
+struct SecondaryRuns(RocksDbCanonicalSecondary);
+
+impl RunSource for SecondaryRuns {
+    fn resolve_next_run(
+        &mut self,
+        resolver: &mut SpentOutputResolver,
+    ) -> Result<NextRun, SpentOutputRunWriteError> {
+        let secondary = &mut self.0;
+        secondary.try_catch_up_following().map_err(unavailable)?;
+        let recorded_through = secondary
+            .spent_outputs_recorded_through()
+            .map_err(unavailable)?;
+        let Some(range) = secondary
+            .next_unrecorded_spent_output_range()
+            .map_err(unavailable)?
+        else {
+            return Ok(NextRun {
+                recorded_through,
+                run: None,
+            });
+        };
+        let run = secondary
+            .resolve_spent_outputs(resolver, range)
+            .map_err(unavailable)?;
+        Ok(NextRun {
+            recorded_through,
+            run: Some(run),
+        })
+    }
+}
+
+/// A PostgreSQL reader of the writer's store, opened on first use and again
+/// after a read refuses its admission.
+struct PostgresRuns {
+    config: PostgresReaderConfig,
+    reader: Option<PostgresCanonicalReader>,
+    runtime: Handle,
+}
+
+impl PostgresRuns {
+    fn read_next_run(
+        &self,
+        reader: &PostgresCanonicalReader,
+        resolver: &mut SpentOutputResolver,
+    ) -> Result<NextRun, PostgresStoreError> {
+        let (snapshot, _) = self.runtime.block_on(reader.refresh_snapshot())?;
+        let recorded_through = self
+            .runtime
+            .block_on(snapshot.spent_outputs_recorded_through())?;
+        let Some(range) = next_spent_output_run_range(
+            recorded_through,
+            snapshot.history_bounds().first_available_height(),
+            snapshot.chain_epoch().visible_tip_height,
+        ) else {
+            return Ok(NextRun {
+                recorded_through,
+                run: None,
+            });
+        };
+        let source = PostgresSpentOutputSource::new(&snapshot, self.runtime.clone());
+        let run = resolver.resolve_run(&source, range)?;
+        Ok(NextRun {
+            recorded_through,
+            run: Some(run),
+        })
+    }
+}
+
+impl RunSource for PostgresRuns {
+    fn resolve_next_run(
+        &mut self,
+        resolver: &mut SpentOutputResolver,
+    ) -> Result<NextRun, SpentOutputRunWriteError> {
+        let reader = if let Some(reader) = self.reader.take() {
+            reader
+        } else {
+            let (reader, _, _) = self
+                .runtime
+                .block_on(PostgresCanonicalReader::open(self.config.clone()))
+                .map_err(unavailable)?;
+            reader
+        };
+        let next = self.read_next_run(&reader, resolver).map_err(unavailable)?;
+        self.reader = Some(reader);
+        Ok(next)
+    }
+}
+
+/// Sets the recorded-height gauge, which reads 0 while nothing is recorded,
+/// such as after a replacement removes every record.
+fn set_recorded_height(height: Option<BlockHeight>) {
+    metrics::gauge!("zinder_ingest_spent_outputs_recorded_height")
+        .set(height.map_or(0.0, |height| f64::from(height.value())));
+}
+
+/// Resolves and commits the next run, returning
+/// [`StepOutcome::Cancelled`] as soon as `cancel` fires.
+///
+/// Cancellation during resolution sets `stop`, so the blocking resolution
+/// ends after the block it is reading instead of finishing the run.
+/// Cancellation during a commit leaves the commit whole: the writer applies
+/// a queued run in one batch, and PostgreSQL rolls back a transaction whose
+/// connection closes before COMMIT.
+async fn record_next_run<Source: RunSource>(
+    pass: &Arc<Mutex<RecordingPass<Source>>>,
+    writer: &impl SpentOutputRunWriter,
+    (cancel, stop): (&CancellationToken, &AtomicBool),
+) -> Result<StepOutcome, SpentOutputRunWriteError> {
+    let resolving = Arc::clone(pass);
+    let resolve = tokio::task::spawn_blocking(move || resolving.lock().resolve_next_run());
+    let resolved = tokio::select! {
+        resolved = resolve => resolved.map_err(|error| SpentOutputRunWriteError::Unavailable {
+            reason: error.to_string(),
+        })?,
+        () = cancel.cancelled() => {
+            stop.store(true, Ordering::Relaxed);
+            return Ok(StepOutcome::Cancelled);
+        }
+    };
+    let (next, cached_outputs) = resolved;
+    #[allow(
+        clippy::cast_precision_loss,
+        reason = "the cached output count is a gauge; f64 precision suffices"
+    )]
+    metrics::gauge!("zinder_ingest_spent_output_cached_outputs").set(cached_outputs as f64);
+    let NextRun {
+        recorded_through,
+        run,
+    } = next?;
+    set_recorded_height(recorded_through);
+    let Some(run) = run else {
+        return Ok(StepOutcome::CaughtUp);
+    };
+    let counts = run.resolution_counts();
+    let row_bytes = u64::try_from(run.row_bytes()).unwrap_or(u64::MAX);
+    let committed = tokio::select! {
+        committed = writer.commit_spent_outputs(run) => committed?,
+        () = cancel.cancelled() => return Ok(StepOutcome::Cancelled),
+    };
+    let Some(commit) = committed else {
+        return Ok(StepOutcome::CaughtUp);
+    };
+    for (source, resolved) in [
+        ("run", counts.in_run),
+        ("cache", counts.from_cache),
+        ("canonical", counts.from_canonical),
+        ("below_retained_floor", counts.below_retained_floor),
+    ] {
+        metrics::counter!("zinder_ingest_spent_output_resolutions_total", "source" => source)
+            .increment(resolved);
+    }
+    metrics::counter!("zinder_ingest_spent_output_creating_block_reads_total")
+        .increment(counts.creating_block_reads);
+    metrics::counter!("zinder_ingest_spent_output_recorded_bytes_total").increment(row_bytes);
+    set_recorded_height(Some(commit.recorded_through));
+    Ok(StepOutcome::Recorded)
+}
+
+#[cfg(test)]
+mod tests {
+    use metrics_exporter_prometheus::PrometheusBuilder;
+    use zinder_core::BlockHeight;
+
+    use super::set_recorded_height;
+
+    #[test]
+    fn the_recorded_height_reads_zero_once_no_record_remains() -> Result<(), String> {
+        let recorder = PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let sample = || {
+            handle
+                .render()
+                .lines()
+                .find_map(|line| line.strip_prefix("zinder_ingest_spent_outputs_recorded_height "))
+                .map(str::to_owned)
+                .ok_or_else(|| "missing recorded-height sample".to_owned())
+        };
+        metrics::with_local_recorder(&recorder, || set_recorded_height(Some(BlockHeight::new(7))));
+        assert_eq!(sample()?, "7");
+        metrics::with_local_recorder(&recorder, || set_recorded_height(None));
+        assert_eq!(sample()?, "0");
+        Ok(())
+    }
+}

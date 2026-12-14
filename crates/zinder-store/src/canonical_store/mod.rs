@@ -39,6 +39,9 @@ mod served_tree_state;
 mod settled_prefix;
 pub(crate) mod settled_segments;
 #[cfg(test)]
+mod spent_output_record_tests;
+mod spent_outputs;
+#[cfg(test)]
 mod stored_checkpoint_check_tests;
 mod stored_set;
 #[cfg(test)]
@@ -128,6 +131,13 @@ pub use rocksdb::{
 pub use secondary::{CanonicalSecondaryCatchupOutcome, RocksDbCanonicalSecondary};
 pub use served_tree_state::ServedTreeState;
 pub use settled_segments::DEFAULT_SETTLED_SEGMENT_BLOCKS;
+pub use spent_outputs::{
+    DEFAULT_SPENT_OUTPUT_CACHE_MAX_OUTPUTS, DEFAULT_SPENT_OUTPUT_RUN_MAX_BYTES,
+    EncodedSpentOutputRecord, MAX_SPENT_OUTPUT_RUN_BLOCKS, SPENT_OUTPUT_READ_BATCH_BLOCKS,
+    SpentOutputBlockVisitor, SpentOutputCommit, SpentOutputRecordRow, SpentOutputResolutionCounts,
+    SpentOutputResolver, SpentOutputRun, SpentOutputSource, next_spent_output_run_range,
+    spent_output_run_start,
+};
 pub use subtree_load::{
     CanonicalBuildSubtreeRoot, CanonicalSubtreeRootLoadCoverage, CanonicalSubtreeRootLoadEvidence,
 };
@@ -154,8 +164,10 @@ pub const CANONICAL_STORE_IDENTITY: &str = "canonical";
 /// in `live_tail_block` and `live_tail_raw_block`. Schema 4 adopts replay
 /// format version 3 and block facts digest version 3 to persist and authenticate
 /// version 7 ZIP 233 NSM removal amounts (`zip233_amount_zat`), which schema 3
-/// readers cannot decode. Store admission requires this exact layout.
-pub const CANONICAL_STORE_SCHEMA_VERSION: u16 = 4;
+/// readers cannot decode. Schema 5 adds the `block_spent_outputs` family,
+/// which records the outputs each block's inputs spend. Store admission
+/// requires this exact layout.
+pub const CANONICAL_STORE_SCHEMA_VERSION: u16 = 5;
 /// Durable artifact schema version written by this binary.
 ///
 /// The current artifact contract includes structured compact blocks and shared
@@ -703,6 +715,54 @@ pub enum CanonicalStoreError {
     /// The caller cancelled a commitment-tree reconstruction.
     #[error("tree-state replay cancelled")]
     ReplayCancelled,
+
+    /// The canonical writer has not recorded the outputs a block spends yet.
+    #[error(
+        "the outputs the canonical block at height {} spends are not recorded yet",
+        .height.value()
+    )]
+    SpentOutputsNotRecorded {
+        /// Height of the first requested block without a record.
+        height: BlockHeight,
+    },
+
+    /// A block spends an output created below this store's retained
+    /// history, so the store cannot resolve its inputs.
+    #[error(
+        "the block at height {} spends {outpoint:?}, which was created below the retained history",
+        .height.value()
+    )]
+    SpentOutputBelowRetainedFloor {
+        /// Height of the spending block.
+        height: BlockHeight,
+        /// Outpoint the store cannot resolve.
+        outpoint: zinder_core::TransparentOutPoint,
+    },
+
+    /// A spent output cannot be resolved from retained canonical history.
+    #[error("spent output {outpoint:?} cannot be resolved: {reason}")]
+    SpentOutputUnresolved {
+        /// Outpoint that did not resolve.
+        outpoint: zinder_core::TransparentOutPoint,
+        /// Why it did not resolve.
+        reason: &'static str,
+    },
+
+    /// A recorded spent-output row failed to decode or does not fit its block.
+    #[error("spent-output record at height {} is invalid: {reason}", .height.value())]
+    SpentOutputRecordInvalid {
+        /// Height of the row.
+        height: BlockHeight,
+        /// Decoding or alignment failure.
+        reason: String,
+    },
+
+    /// The primary refused a run of spent-output rows.
+    #[error("spent-output commit refused: {reason}")]
+    SpentOutputCommitRefused {
+        /// Why the run does not extend the recorded heights on this chain.
+        reason: String,
+    },
 
     /// An admitted canonical artifact failed integrity or wire verification on read.
     #[error("corrupt {family:?} artifact: {reason}")]

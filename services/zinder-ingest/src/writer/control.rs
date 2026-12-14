@@ -45,8 +45,8 @@ use zinder_store::{
     EventStreamStartPosition, MempoolEvent, MempoolEventEnvelope, MempoolEventHistoryRequest,
     MempoolEventPosition, MempoolEventRetentionConfig, MempoolEventRetentionStepBudget,
     MempoolEventRetentionStepOutcome, ProjectionBuildAnchor, ProjectionBuildLease,
-    ProjectionBuildLeaseId, RocksDbCanonicalStore, RocksDbResourceBudget, StreamCursorTokenV1,
-    TreeStateStrideCommit,
+    ProjectionBuildLeaseId, RocksDbCanonicalStore, RocksDbResourceBudget, SpentOutputCommit,
+    SpentOutputRun, StreamCursorTokenV1, TreeStateStrideCommit,
 };
 
 use crate::tree_state_verification::{CanonicalStoreDamage, CanonicalStoreDamageSignal};
@@ -562,6 +562,21 @@ impl CanonicalControlHandle {
         .await
     }
 
+    /// Records one resolved run of spent-output rows through the writer.
+    ///
+    /// A run that no longer extends the recorded heights on the chain the
+    /// writer holds fails with `ABORTED`; any other refusal is transient.
+    pub(crate) async fn commit_spent_outputs(
+        &self,
+        run: SpentOutputRun,
+    ) -> Result<Option<SpentOutputCommit>, Status> {
+        self.request(|reply| CanonicalControlCommand::CommitSpentOutputs {
+            run: Box::new(run),
+            reply,
+        })
+        .await
+    }
+
     /// Enqueues one bounded retained-event page read.
     pub async fn event_page(
         &self,
@@ -841,6 +856,14 @@ pub enum CanonicalControlCommand {
         /// One-shot response carrying the rows written.
         reply: oneshot::Sender<Result<TreeStateStrideCommit, Status>>,
     },
+    /// Record one resolved run of the outputs blocks spend.
+    CommitSpentOutputs {
+        /// Rows resolved on a canonical secondary for consecutive blocks.
+        run: Box<SpentOutputRun>,
+        /// One-shot response carrying the recorded height, or `None` for an
+        /// empty run.
+        reply: oneshot::Sender<Result<Option<SpentOutputCommit>, Status>>,
+    },
     /// Read one ordered bounded retained-event page.
     EventPage {
         /// Validated bounded-page input received from the gRPC adapter.
@@ -958,6 +981,10 @@ pub(crate) fn apply_following_canonical_control_command(
         }
         CanonicalControlCommand::CommitTreeStateStride { stride, reply } => {
             commit_tree_state_stride(store, &stride, reply);
+            return CanonicalControlScheduling::YieldToCanonical;
+        }
+        CanonicalControlCommand::CommitSpentOutputs { run, reply } => {
+            commit_spent_outputs(store, &run, reply);
             return CanonicalControlScheduling::YieldToCanonical;
         }
         CanonicalControlCommand::PruneMempoolEvents {
@@ -1084,6 +1111,7 @@ pub(crate) fn answer_canonical_control_read(
         write @ (CanonicalControlCommand::AppendMempoolEvent { .. }
         | CanonicalControlCommand::AppendMempoolEvents { .. }
         | CanonicalControlCommand::CommitTreeStateStride { .. }
+        | CanonicalControlCommand::CommitSpentOutputs { .. }
         | CanonicalControlCommand::PruneMempoolEvents { .. }
         | CanonicalControlCommand::CreateOwnerCheckpoint { .. }
         | CanonicalControlCommand::AcquireLease { .. }
@@ -1171,6 +1199,7 @@ pub(crate) fn apply_parked_canonical_control_command(
         }
         CanonicalControlCommand::PruneMempoolEvents { reply, .. } => refuse_parked(reply, halt),
         CanonicalControlCommand::CommitTreeStateStride { reply, .. } => refuse_parked(reply, halt),
+        CanonicalControlCommand::CommitSpentOutputs { reply, .. } => refuse_parked(reply, halt),
         command @ (CanonicalControlCommand::ChainEpoch { .. }
         | CanonicalControlCommand::IngestEventPage { .. }
         | CanonicalControlCommand::EventPage { .. }
@@ -1199,6 +1228,21 @@ fn commit_tree_state_stride(
                 map_store_error(&error)
             }
         });
+    send_control_response(reply, outcome);
+}
+
+fn commit_spent_outputs(
+    store: &RocksDbCanonicalStore,
+    run: &SpentOutputRun,
+    reply: oneshot::Sender<Result<Option<SpentOutputCommit>, Status>>,
+) {
+    let outcome = store.commit_spent_outputs(run).map_err(|error| {
+        if matches!(error, CanonicalStoreError::SpentOutputCommitRefused { .. }) {
+            Status::aborted(error.to_string())
+        } else {
+            map_store_error(&error)
+        }
+    });
     send_control_response(reply, outcome);
 }
 

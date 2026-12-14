@@ -1795,6 +1795,16 @@ mod tests {
         let partial =
             CanonicalReplayRangeScan::new(ctx, &ready, range)?.collect::<Result<Vec<_>, _>>()?;
         assert_eq!(partial, expected[1..274]);
+        // A smaller settled batch reconstructs only that many blocks ahead
+        // and still yields the same connected range.
+        let mut batched =
+            CanonicalReplayRangeScan::new(ctx, &ready, range)?.with_settled_batch_blocks(8);
+        let first_batched = batched.next().ok_or("the batched scan yielded nothing")??;
+        assert_eq!(batched.buffered_blocks(), 7);
+        let batched = std::iter::once(Ok(first_batched))
+            .chain(batched)
+            .collect::<Result<Vec<_>, _>>()?;
+        assert_eq!(batched, expected[1..274]);
         assert_eq!(
             read_replay_step_split(ctx, range.end)?.replay,
             expected[273]

@@ -592,6 +592,52 @@ node's tree state. Densification compares existing checkpoints with replayed
 values only when a stride needs more checkpoints. A stride that already meets
 the selection passes the coverage check without that comparison.
 
+### Spent-output recording
+
+A live commit stays block-local: it never reads the outputs its block spends.
+The writer records them afterwards in the canonical store's
+[spent-output record](storage-backend.md#spent-outputs), so readers get each
+input's value, script or post-quantum lock, and creating height without
+resolving it again. Both engines record the same rows by the same rules.
+
+A background pass reads the store through its own view: a canonical secondary
+on RocksDB and a reader snapshot on PostgreSQL. It resolves runs of up to
+1,024 blocks above the recorded heights, starting at the first retained
+block. A RocksDB writer commits each run through its command queue between
+live commits. On PostgreSQL the pass commits each run on its own connection
+and holds the writer's fence only for a final check and `COMMIT`, which
+orders it with block commits
+([PostgreSQL spent outputs](storage-backend.md#postgresql-spent-outputs)). A run also ends after the block that brings its
+transactions and recorded rows to 64 MiB, so dense blocks and blocks that
+spend long scripts make shorter runs, and each run reads only the blocks the
+previous run's size per block says fit, at most eight blocks ahead of the one
+it measures. A run resolves its spends in batches
+that end at the block bringing a batch to 4,096 inputs, so it holds the spent
+outputs of one batch at a time. A RocksDB writer serves its queue even without
+`ingest_control.listen_addr`. The pass finds each
+spent output in the run itself, then among the unspent outputs earlier runs
+created, and last in the block that created it. It keeps up to 1,600,000
+unspent outputs whose scripts total at most 32 bytes per output of that
+bound, about 260 MB, and drops those created at the oldest heights first, so
+the bound changes only how many creating blocks it reads, never a result. A
+store built from a checkpoint records a marker for an output created below its
+first retained block, and no reader can complete a block that spends one.
+
+The pass runs while ingest follows the tip, as the tree-state passes do.
+Shutdown ends it without waiting for a run: the run being resolved ends after
+the block it is reading, a lookup stops within 32 creating blocks and drops
+its batch, and a commit in flight is abandoned whole, since the
+RocksDB writer applies a queued run in one batch and PostgreSQL rolls back a
+transaction whose connection closes before `COMMIT`. A PostgreSQL commit whose
+response does not arrive within its statement timeouts fails, and the pass
+retries it. After fresh construction it records the whole retained history
+once. The store
+refuses a run that does not extend the recorded heights with the blocks it
+holds, as after a reorg replaced a block the run read, and the pass then
+resolves again from the recorded heights. A reorg replacement deletes the rows
+and scripts of the heights it replaces in its own batch or transaction. Progress is reported by the `zinder_ingest_spent_output*`
+metrics in [Metrics](../reference/metrics.md).
+
 ## Node endpoint failover
 
 You can list fallback nodes after `[node]` as `[node_fallbacks.1]`,

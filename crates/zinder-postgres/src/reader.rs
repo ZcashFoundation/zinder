@@ -10,7 +10,8 @@ use tokio_postgres::types::{ToSql, Type};
 use tokio_postgres::{Row, Transaction};
 use zinder_core::{
     ArtifactSchemaVersion, BlockBlobArtifact, BlockFinalNoteCommitmentRoots, BlockHash,
-    BlockHeaderArtifact, BlockHeight, BlockHeightRange, BlockId, CanonicalBlockFacts,
+    BlockHeaderArtifact, BlockHeight, BlockHeightRange, BlockId, BlockSpentOutputValues,
+    BlockSpentOutputs, BlockSpentOutputsWithinBudget, CanonicalBlockFacts,
     CanonicalBlockFactsSequenceDigest, CanonicalBlockFactsSequenceDigestVersion,
     CanonicalHistoryBounds, ChainEpoch, ChainEpochId, CommitmentTreeAccumulator,
     CommitmentTreeCheckpoint, CompactBlock, ConsensusBranchId, DisplacedBlockArchiveCoverage,
@@ -52,6 +53,7 @@ use crate::reader_segments::{
     read_settled_encoded_compact_block, read_settled_replay_facts_section, read_settled_tx_blob,
 };
 use crate::schema::{CANONICAL_SCHEMA_FORMAT_VERSION, validate_schema_name};
+use crate::spent_outputs::{ReadRecord, ScriptChunkRead, chunk_at, read_complete_records};
 use crate::tree_state_verification::ObservedVerification;
 use crate::{PostgresSnapshotInvalidation, PostgresStoreError};
 
@@ -1550,6 +1552,22 @@ impl PostgresCanonicalSnapshot {
         &self,
         transaction_ids: &[TransactionId],
     ) -> Result<Vec<Option<TransactionLocation>>, PostgresStoreError> {
+        let located = self.stored_transaction_locations(transaction_ids).await?;
+        let first_available_height = self.history_bounds.first_available_height();
+        if first_available_height.value() > 1 && located.iter().any(Option::is_none) {
+            return Err(PostgresStoreError::CanonicalHistoryUnavailable {
+                first_available_height,
+            });
+        }
+        Ok(located)
+    }
+
+    /// Reads the locations of `transaction_ids` at or below the snapshot's
+    /// tip, in request order, as `None` when no stored block holds one.
+    pub(crate) async fn stored_transaction_locations(
+        &self,
+        transaction_ids: &[TransactionId],
+    ) -> Result<Vec<Option<TransactionLocation>>, PostgresStoreError> {
         self.shared.pool.check_admission()?;
         if transaction_ids.is_empty() {
             return Ok(Vec::new());
@@ -1557,7 +1575,6 @@ impl PostgresCanonicalSnapshot {
         let schema = self.schema().to_owned();
         let pin = self.snapshot_pin();
         let tip_i64 = i64::from(pin.tip.height.value());
-        let first_h = self.history_bounds.first_available_height().value();
         let ids_raw: Vec<[u8; 32]> = transaction_ids
             .iter()
             .copied()
@@ -1591,19 +1608,148 @@ impl PostgresCanonicalSnapshot {
             }))
             .await?;
 
-        let mut results = Vec::with_capacity(transaction_ids.len());
-        for txid in transaction_ids {
-            match map.get(txid) {
-                Some(&loc) => results.push(Some(loc)),
-                None if first_h > 1 => {
-                    return Err(PostgresStoreError::CanonicalHistoryUnavailable {
-                        first_available_height: BlockHeight::new(first_h),
-                    });
-                }
-                None => results.push(None),
-            }
+        Ok(transaction_ids
+            .iter()
+            .map(|txid| map.get(txid).copied())
+            .collect())
+    }
+
+    /// Returns the highest height whose spent outputs are recorded, or
+    /// `None` when none are.
+    ///
+    /// The recorded heights run without a gap from the first retained block
+    /// through this height, which never exceeds the visible tip.
+    pub async fn spent_outputs_recorded_through(
+        &self,
+    ) -> Result<Option<BlockHeight>, PostgresStoreError> {
+        self.shared.pool.check_admission()?;
+        let schema = self.schema().to_owned();
+        let pin = self.snapshot_pin();
+        self.shared
+            .pool
+            .with_read_transaction("reading recorded spent-output heights", move |txn| {
+                Box::pin(async move {
+                    let ((), recorded) = tokio::try_join!(
+                        verify_pinned_branch_in_txn(&txn, &schema, &pin),
+                        crate::spent_outputs::read_recorded_through(&txn, &schema, pin.tip.height),
+                    )?;
+                    Ok((txn, recorded))
+                })
+            })
+            .await
+    }
+
+    /// Reads the recorded spent outputs of each block at `heights`, in
+    /// request order.
+    ///
+    /// A height outside the snapshot's retained visible chain, whose spent
+    /// outputs are not recorded yet, or whose block spends an output created
+    /// below the retained history reads as `None`. A record that names
+    /// another block than the store holds at its height fails with
+    /// [`PostgresStoreError::SpentOutputRecord`].
+    pub async fn block_spent_outputs_at_heights(
+        &self,
+        heights: &[BlockHeight],
+    ) -> Result<Vec<Option<BlockSpentOutputs>>, PostgresStoreError> {
+        self.read_spent_output_records(heights, ScriptChunkRead::All)
+            .await?
+            .into_iter()
+            .map(|record| {
+                record
+                    .map(|(row, chunks)| {
+                        row.into_spent_outputs(|index| Ok(chunk_at(&chunks, index)))
+                    })
+                    .transpose()
+                    .map_err(PostgresStoreError::from)
+            })
+            .collect()
+    }
+
+    /// Reads the recorded spent outputs of the block at `height`, keeping
+    /// their scripts only while they fit `max_script_bytes`.
+    ///
+    /// The read stops at the first script that does not fit, as
+    /// [`BlockSpentOutputsWithinBudget`] describes, and reads no script chunk
+    /// past it. The height reads and fails as
+    /// [`block_spent_outputs_at_heights`](Self::block_spent_outputs_at_heights)
+    /// reads it.
+    pub async fn block_spent_outputs_within_budget(
+        &self,
+        height: BlockHeight,
+        max_script_bytes: u64,
+    ) -> Result<Option<BlockSpentOutputsWithinBudget>, PostgresStoreError> {
+        let record = self
+            .read_spent_output_records(&[height], ScriptChunkRead::WithinBudget(max_script_bytes))
+            .await?
+            .pop()
+            .flatten();
+        record
+            .map(|(row, chunks)| {
+                row.into_spent_outputs_within_budget(max_script_bytes, |index| {
+                    Ok(chunk_at(&chunks, index))
+                })
+            })
+            .transpose()
+            .map_err(PostgresStoreError::from)
+    }
+
+    /// Reads the values of the outputs recorded for each block at `heights`,
+    /// in request order, without reading their scripts.
+    ///
+    /// Heights read and fail as
+    /// [`block_spent_outputs_at_heights`](Self::block_spent_outputs_at_heights)
+    /// reads them.
+    pub async fn block_spent_output_values_at_heights(
+        &self,
+        heights: &[BlockHeight],
+    ) -> Result<Vec<Option<BlockSpentOutputValues>>, PostgresStoreError> {
+        self.read_spent_output_records(heights, ScriptChunkRead::Values)
+            .await?
+            .into_iter()
+            .map(|record| {
+                record
+                    .map(|(row, _)| row.into_values())
+                    .transpose()
+                    .map_err(PostgresStoreError::from)
+            })
+            .collect()
+    }
+
+    /// Reads the complete records at `heights` on the pinned branch, in
+    /// request order, with the script chunks `scripts` asks for.
+    async fn read_spent_output_records(
+        &self,
+        heights: &[BlockHeight],
+        scripts: ScriptChunkRead,
+    ) -> Result<Vec<Option<ReadRecord>>, PostgresStoreError> {
+        self.shared.pool.check_admission()?;
+        let retained = heights
+            .iter()
+            .copied()
+            .filter(|height| self.height_in_retained_window(*height))
+            .collect::<Vec<_>>();
+        if retained.is_empty() {
+            return Ok(heights.iter().map(|_| None).collect());
         }
-        Ok(results)
+        let schema = self.schema().to_owned();
+        let pin = self.snapshot_pin();
+        let records = self
+            .shared
+            .pool
+            .with_read_transaction("reading spent-output records", move |txn| {
+                Box::pin(async move {
+                    let ((), records) = tokio::try_join!(
+                        verify_pinned_branch_in_txn(&txn, &schema, &pin),
+                        read_complete_records(&txn, &schema, &retained, scripts),
+                    )?;
+                    Ok((txn, records))
+                })
+            })
+            .await?;
+        Ok(heights
+            .iter()
+            .map(|height| records.get(height).cloned())
+            .collect())
     }
 
     /// Reads canonical replay facts (`CanonicalBlockFacts`) for `heights` in request order.
@@ -1623,27 +1769,19 @@ impl PostgresCanonicalSnapshot {
         if retained_heights.is_empty() {
             return Ok(vec![None; heights.len()]);
         }
-        let (settled_tip, descriptors, live_map, headers_map) =
-            self.load_replay_facts_sources(&retained_heights).await?;
+        let sources = self.load_replay_facts_sources(&retained_heights).await?;
 
         let mut facts_map: HashMap<BlockHeight, CanonicalBlockFacts> =
             HashMap::with_capacity(retained_heights.len());
-        let mut needed_settled = Vec::new();
-        for &h in &retained_heights {
-            if let Some(raw_replay) = live_map.get(&h) {
-                let _ = facts_map.insert(h, decode_canonical_replay_for_block(raw_replay)?);
-            } else if h <= settled_tip {
-                needed_settled.push(h);
-            }
+        for (&h, raw_replay) in &sources.live {
+            let _ = facts_map.insert(h, decode_canonical_replay_for_block(raw_replay)?);
         }
-        needed_settled.sort_unstable();
-        needed_settled.dedup();
-        if !needed_settled.is_empty() {
+        if !sources.settled.is_empty() {
             read_settled_facts_into_map(
                 &self.shared,
-                &descriptors,
-                &headers_map,
-                &needed_settled,
+                &sources.descriptors,
+                &sources.headers,
+                &sources.settled,
                 &mut facts_map,
             )
             .await?;
@@ -1655,17 +1793,6 @@ impl PostgresCanonicalSnapshot {
         &self,
         retained_heights: &[BlockHeight],
     ) -> Result<ReplayFactsSources, PostgresStoreError> {
-        let min_h = retained_heights
-            .iter()
-            .copied()
-            .min()
-            .unwrap_or(BlockHeight::new(1));
-        let max_h = retained_heights
-            .iter()
-            .copied()
-            .max()
-            .unwrap_or(BlockHeight::new(1));
-        let span = BlockHeightRange::inclusive(min_h, max_h);
         let schema = self.schema().to_owned();
         let pin = self.snapshot_pin();
         let retained_owned = retained_heights.to_vec();
@@ -1685,7 +1812,7 @@ impl PostgresCanonicalSnapshot {
                     let ((), sealed_tip, descriptors, lt_rows) = tokio::try_join!(
                         verify_pinned_branch_in_txn(&txn, &schema, &pin),
                         read_sealed_tip_in_txn(&txn, &schema),
-                        load_segment_descriptors(&txn, &schema, span),
+                        load_segment_descriptors_holding(&txn, &schema, &query_h_i64),
                         async {
                             txn.query_typed(&lt_sql, &[(&query_h_i64, Type::INT8_ARRAY)])
                                 .await
@@ -1704,10 +1831,20 @@ impl PostgresCanonicalSnapshot {
                         let raw: Vec<u8> = row.get(1);
                         let _ = live.insert(h, raw);
                     }
+                    let settled = settled_replay_heights(&retained_owned, &live, sealed_tip);
                     let header_heights =
-                        collect_replay_header_heights(&descriptors, &retained_owned, sealed_tip);
-                    let hdrs = load_headers_map_for_heights(&txn, &schema, &header_heights).await?;
-                    Ok((txn, (sealed_tip, descriptors, live, hdrs)))
+                        collect_replay_header_heights(&descriptors, &settled, sealed_tip);
+                    let headers =
+                        load_headers_map_for_heights(&txn, &schema, &header_heights).await?;
+                    Ok((
+                        txn,
+                        ReplayFactsSources {
+                            descriptors,
+                            live,
+                            settled,
+                            headers,
+                        },
+                    ))
                 })
             })
             .await
@@ -3345,6 +3482,32 @@ async fn load_segment_descriptors(
     Ok(descriptors)
 }
 
+/// Loads the descriptors of the settled segments that hold any of
+/// `heights`, in height order, without reading the segments between them.
+async fn load_segment_descriptors_holding(
+    txn: &Transaction<'_>,
+    schema: &str,
+    heights: &[i64],
+) -> Result<Vec<SettledSegmentDescriptor>, PostgresStoreError> {
+    let sql = format!(
+        "SELECT DISTINCT ON (segment.start_height) segment.* \
+         FROM unnest($1::int8[]) AS requested(height) \
+         CROSS JOIN LATERAL ( \
+             SELECT {SEGMENT_DESCRIPTOR_COLUMNS} \
+             FROM {schema}.settled_segment_catalog \
+             WHERE start_height <= requested.height \
+             ORDER BY start_height DESC LIMIT 1 \
+         ) AS segment \
+         WHERE segment.end_height >= requested.height \
+         ORDER BY segment.start_height"
+    );
+    let rows = txn
+        .query_typed(&sql, &[(&heights, Type::INT8_ARRAY)])
+        .await
+        .map_err(|err| PostgresStoreError::sql("querying settled_segment_catalog", &err))?;
+    rows.iter().map(parse_segment_descriptor_row).collect()
+}
+
 fn parse_segment_descriptor_row(
     row: &tokio_postgres::Row,
 ) -> Result<SettledSegmentDescriptor, PostgresStoreError> {
@@ -3410,12 +3573,33 @@ type BlockBlobSources = (
     HashMap<BlockHeight, Vec<u8>>,
 );
 
-type ReplayFactsSources = (
-    BlockHeight,
-    Vec<SettledSegmentDescriptor>,
-    HashMap<BlockHeight, Vec<u8>>,
-    HashMap<BlockHeight, BlockHeaderArtifact>,
-);
+/// What a batch replay reads, planned in one transaction.
+struct ReplayFactsSources {
+    descriptors: Vec<SettledSegmentDescriptor>,
+    /// Canonical replay bytes of the requested heights the live tail holds.
+    live: HashMap<BlockHeight, Vec<u8>>,
+    /// The sorted heights read from settled segments, which the headers
+    /// cover with the sections between them.
+    settled: Vec<BlockHeight>,
+    headers: HashMap<BlockHeight, BlockHeaderArtifact>,
+}
+
+/// Returns the sorted `retained` heights at or below `sealed_tip` that `live`
+/// does not hold, which a batch replay reads from settled segments.
+fn settled_replay_heights(
+    retained: &[BlockHeight],
+    live: &HashMap<BlockHeight, Vec<u8>>,
+    sealed_tip: BlockHeight,
+) -> Vec<BlockHeight> {
+    let mut settled = retained
+        .iter()
+        .copied()
+        .filter(|height| *height <= sealed_tip && !live.contains_key(height))
+        .collect::<Vec<_>>();
+    settled.sort_unstable();
+    settled.dedup();
+    settled
+}
 
 struct CompactBlockAssemblyInput {
     range: BlockHeightRange,
@@ -3442,26 +3626,26 @@ async fn load_headers_map_for_range(
     load_headers_map_for_heights(txn, schema, &heights).await
 }
 
+/// Returns `settled_heights` and every height a settled section read
+/// decodes between them.
 fn collect_replay_header_heights(
     descriptors: &[SettledSegmentDescriptor],
-    retained_heights: &[BlockHeight],
+    settled_heights: &[BlockHeight],
     settled_tip: BlockHeight,
 ) -> Vec<i64> {
-    let mut expanded = retained_heights.to_vec();
+    let mut requested = settled_heights.to_vec();
+    requested.sort_unstable();
+    requested.dedup();
+    let mut expanded = requested.clone();
     for desc in descriptors {
         let seg_end = desc.end_height.min(settled_tip);
-        let mut min_in_seg: Option<BlockHeight> = None;
-        let mut max_in_seg: Option<BlockHeight> = None;
-        for &h in retained_heights {
-            if h >= desc.start_height && h <= seg_end {
-                min_in_seg = Some(min_in_seg.map_or(h, |cur| cur.min(h)));
-                max_in_seg = Some(max_in_seg.map_or(h, |cur| cur.max(h)));
-            }
-        }
-        if let (Some(first), Some(last)) = (min_in_seg, max_in_seg) {
-            for h in BlockHeightRange::inclusive(first, last) {
-                expanded.push(h);
-            }
+        let covered = requested
+            .iter()
+            .copied()
+            .filter(|&h| h >= desc.start_height && h <= seg_end)
+            .collect::<Vec<_>>();
+        for section in replay_sections(&covered) {
+            expanded.extend(section);
         }
     }
     expanded.sort_unstable();
@@ -3469,11 +3653,34 @@ fn collect_replay_header_heights(
     expanded.into_iter().map(|h| i64::from(h.value())).collect()
 }
 
+/// Splits sorted `heights` in one segment into the sections a settled read
+/// decodes.
+///
+/// A section spans less than a supplement chunk, so heights that share
+/// decoded chunks share a section, and a sparse read decodes at most a
+/// chunk's length of blocks per section, however its gaps chain.
+fn replay_sections(heights: &[BlockHeight]) -> Vec<BlockHeightRange> {
+    let span = u32::from(zinder_segments::SETTLED_SUPPLEMENT_DEFAULT_CHUNK_BLOCKS);
+    let mut sections: Vec<BlockHeightRange> = Vec::new();
+    for &height in heights {
+        match sections.last_mut() {
+            Some(section) if height.value().saturating_sub(section.start.value()) < span => {
+                section.end = height;
+            }
+            Some(_) | None => sections.push(BlockHeightRange::inclusive(height, height)),
+        }
+    }
+    sections
+}
+
 async fn load_headers_map_for_heights(
     txn: &Transaction<'_>,
     schema: &str,
     heights_i64: &[i64],
 ) -> Result<HashMap<BlockHeight, BlockHeaderArtifact>, PostgresStoreError> {
+    if heights_i64.is_empty() {
+        return Ok(HashMap::new());
+    }
     let hdr_sql =
         format!("SELECT height, header_bytes FROM {schema}.block_header WHERE height = ANY($1)");
     let hdr_rows = txn
@@ -3701,38 +3908,34 @@ async fn read_settled_facts_into_map(
             .copied()
             .filter(|&h| h >= desc.start_height && h <= desc.end_height)
             .collect();
-        if covered.is_empty() {
-            continue;
-        }
-        let sec = BlockHeightRange::inclusive(
-            *covered.first().unwrap_or(&desc.start_height),
-            *covered.last().unwrap_or(&desc.end_height),
-        );
-        let mut sec_headers = Vec::with_capacity(sec.into_iter().len());
-        for h in sec {
-            let hdr =
-                headers_map
-                    .get(&h)
-                    .cloned()
-                    .ok_or(PostgresStoreError::ArtifactUnavailable {
+        for sec in replay_sections(&covered) {
+            let mut sec_headers = Vec::with_capacity(sec.into_iter().len());
+            for h in sec {
+                let hdr = headers_map.get(&h).cloned().ok_or(
+                    PostgresStoreError::ArtifactUnavailable {
                         family: ArtifactFamily::BlockHeader,
                         height: h,
-                    })?;
-            sec_headers.push(hdr);
-        }
-        let decoded = read_settled_replay_facts_section(
-            SegmentReadTarget {
-                cache: &shared.index_cache,
-                blob_store: shared.blob_store.as_ref(),
-                network: shared.network,
-                desc,
-            },
-            sec,
-            sec_headers,
-        )
-        .await?;
-        for fact in decoded {
-            let _ = out_map.insert(fact.block_header.height, fact);
+                    },
+                )?;
+                sec_headers.push(hdr);
+            }
+            let decoded = read_settled_replay_facts_section(
+                SegmentReadTarget {
+                    cache: &shared.index_cache,
+                    blob_store: shared.blob_store.as_ref(),
+                    network: shared.network,
+                    desc,
+                },
+                sec,
+                sec_headers,
+            )
+            .await?;
+            for fact in decoded {
+                let height = fact.block_header.height;
+                if covered.binary_search(&height).is_ok() {
+                    let _ = out_map.insert(height, fact);
+                }
+            }
         }
     }
     Ok(())
@@ -4055,6 +4258,44 @@ fn replay_compact_blocks_sync(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn settled_segment(start: u32, end: u32) -> SettledSegmentDescriptor {
+        SettledSegmentDescriptor {
+            start_height: BlockHeight::new(start),
+            end_height: BlockHeight::new(end),
+            end_hash: BlockHash::from_bytes([0; 32]),
+            modules_mask: 0,
+            shielded_content_key: SegmentBlobKey::from_sha256([0; 32]),
+            shielded_file_sha256: [0; 32],
+            shielded_index_sha256: [0; 32],
+            shielded_byte_len: 0,
+            supplement_content_key: None,
+            supplement_file_sha256: None,
+            supplement_index_sha256: None,
+            supplement_byte_len: None,
+            raw_block_content_key: None,
+            raw_block_file_sha256: None,
+            raw_block_index_sha256: None,
+            raw_block_byte_len: None,
+        }
+    }
+
+    #[test]
+    fn chained_short_gaps_decode_at_most_a_chunk_per_section() {
+        let segments = [settled_segment(1, 256), settled_segment(257, 512)];
+        let requested = (0..32)
+            .map(|step| BlockHeight::new(1 + 15 * step))
+            .collect::<Vec<_>>();
+        let decoded = collect_replay_header_heights(&segments, &requested, BlockHeight::new(512));
+        // Pairs 15 blocks apart share a 16-block section; joining every
+        // 15-block gap would decode 452 blocks.
+        assert_eq!(decoded.len(), 16 * 16);
+        assert!(
+            replay_sections(&requested)
+                .iter()
+                .all(|section| section.end.value() - section.start.value() < 16)
+        );
+    }
 
     #[test]
     fn live_tail_cache_charges_all_representations_and_evicts_by_bytes() {

@@ -13,6 +13,7 @@ use zinder_runtime::ComposedReadiness;
 use zinder_source::ZebraJsonRpcSource;
 
 mod nu8_chain;
+mod spent_outputs;
 mod tree_state_verification;
 
 #[tokio::test]

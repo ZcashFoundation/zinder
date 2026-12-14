@@ -624,6 +624,128 @@ macro_rules! impl_canonical_typed_reads {
             ) -> Result<Vec<SubtreeRootArtifact>, CanonicalStoreError> {
                 read_subtree_roots(self, range)
             }
+
+            /// Returns the highest height whose spent outputs are recorded, or
+            /// `None` when none are.
+            ///
+            /// The recorded heights always run without a gap from the first
+            /// retained block through this height, which never exceeds the
+            /// visible tip.
+            pub fn spent_outputs_recorded_through(
+                &self,
+            ) -> Result<Option<BlockHeight>, CanonicalStoreError> {
+                super::spent_outputs::read_recorded_through(self)
+            }
+
+            /// Returns the next run of visible blocks whose spent outputs are
+            /// not recorded yet, at most
+            /// [`MAX_SPENT_OUTPUT_RUN_BLOCKS`](super::MAX_SPENT_OUTPUT_RUN_BLOCKS)
+            /// blocks long, or `None` when every visible block is recorded.
+            pub fn next_unrecorded_spent_output_range(
+                &self,
+            ) -> Result<Option<BlockHeightRange>, CanonicalStoreError> {
+                super::spent_outputs::next_unrecorded_range(self)
+            }
+
+            /// Reads the connected blocks in `range` with the output every
+            /// input spends.
+            ///
+            /// The range follows the bounds of a replay range scan. A block
+            /// whose spent outputs are not recorded yet fails with
+            /// [`CanonicalStoreError::SpentOutputsNotRecorded`], and a block
+            /// that spends an output created below the retained history fails
+            /// with [`CanonicalStoreError::SpentOutputBelowRetainedFloor`].
+            pub fn resolved_block_facts_in_range(
+                &self,
+                range: BlockHeightRange,
+            ) -> Result<Vec<zinder_core::ResolvedBlockFacts>, CanonicalStoreError> {
+                super::spent_outputs::read_resolved_block_facts_in_range(self, range)
+            }
+
+            /// Visits the connected blocks in `range` in height order, each
+            /// with the output every input spends.
+            ///
+            /// This fails as
+            /// [`resolved_block_facts_in_range`](Self::resolved_block_facts_in_range)
+            /// does, after visiting the blocks below the failing one. It holds
+            /// one block's spent outputs at a time, so a caller that keeps
+            /// only part of each block, such as values instead of scripts,
+            /// bounds its memory by what it keeps.
+            pub fn visit_resolved_block_facts_in_range<E: From<CanonicalStoreError>>(
+                &self,
+                range: BlockHeightRange,
+                visitor: impl FnMut(zinder_core::ResolvedBlockFacts) -> Result<(), E>,
+            ) -> Result<(), E> {
+                super::spent_outputs::visit_resolved_block_facts_in_range(self, range, visitor)
+            }
+
+            /// Reads the recorded spent outputs of each block at `heights`, in
+            /// request order.
+            ///
+            /// A height outside the retained visible chain, whose spent
+            /// outputs are not recorded yet, or whose block spends an output
+            /// created below the retained history reads as `None`. A record
+            /// that names another block than the store holds at its height
+            /// fails with [`CanonicalStoreError::SpentOutputRecordInvalid`].
+            pub fn block_spent_outputs_at_heights(
+                &self,
+                heights: &[BlockHeight],
+            ) -> Result<Vec<Option<zinder_core::BlockSpentOutputs>>, CanonicalStoreError> {
+                super::spent_outputs::read_block_spent_outputs_at_heights(self, heights)
+            }
+
+            /// Reads the recorded spent outputs of the block at `height`,
+            /// keeping their scripts only while they fit `max_script_bytes`.
+            ///
+            /// The read stops at the first script that does not fit, as
+            /// [`BlockSpentOutputsWithinBudget`](zinder_core::BlockSpentOutputsWithinBudget)
+            /// describes, and reads no script past it. The height reads and
+            /// fails as
+            /// [`block_spent_outputs_at_heights`](Self::block_spent_outputs_at_heights)
+            /// reads it.
+            pub fn block_spent_outputs_within_budget(
+                &self,
+                height: BlockHeight,
+                max_script_bytes: u64,
+            ) -> Result<Option<zinder_core::BlockSpentOutputsWithinBudget>, CanonicalStoreError>
+            {
+                super::spent_outputs::read_block_spent_outputs_within_budget(
+                    self,
+                    height,
+                    max_script_bytes,
+                )
+            }
+
+            /// Reads the values of the outputs recorded for each block at
+            /// `heights`, in request order, without reading their scripts.
+            ///
+            /// Heights read and fail as
+            /// [`block_spent_outputs_at_heights`](Self::block_spent_outputs_at_heights)
+            /// reads them.
+            pub fn block_spent_output_values_at_heights(
+                &self,
+                heights: &[BlockHeight],
+            ) -> Result<Vec<Option<zinder_core::BlockSpentOutputValues>>, CanonicalStoreError> {
+                super::spent_outputs::read_block_spent_output_values_at_heights(self, heights)
+            }
+
+            /// Resolves the outputs the blocks in `range` spend without
+            /// recording them.
+            ///
+            /// `range` spans at most
+            /// [`MAX_SPENT_OUTPUT_RUN_BLOCKS`](super::MAX_SPENT_OUTPUT_RUN_BLOCKS)
+            /// connected blocks. The run ends early after the block that
+            /// reaches the resolver's run size, so it covers a prefix of
+            /// `range` that holds at least its first block. The primary
+            /// records the returned run with
+            /// [`RocksDbCanonicalStore::commit_spent_outputs`].
+            pub fn resolve_spent_outputs(
+                &self,
+                resolver: &mut super::SpentOutputResolver,
+                range: BlockHeightRange,
+            ) -> Result<super::SpentOutputRun, CanonicalStoreError> {
+                resolver.resolve_run(&super::spent_outputs::ServingSource(self), range)
+            }
         }
     };
 }
@@ -665,7 +787,7 @@ pub(super) fn read_block_header_at(
     .transpose()
 }
 
-fn read_block_headers_at(
+pub(super) fn read_block_headers_at(
     store: &impl CanonicalServingRead,
     heights: &[BlockHeight],
 ) -> Result<Vec<Option<BlockHeaderArtifact>>, CanonicalStoreError> {
@@ -1165,7 +1287,7 @@ fn read_transaction_location(
     .transpose()
 }
 
-fn read_transaction_locations(
+pub(super) fn read_transaction_locations(
     store: &impl CanonicalServingRead,
     transaction_ids: &[TransactionId],
 ) -> Result<Vec<Option<TransactionLocation>>, CanonicalStoreError> {

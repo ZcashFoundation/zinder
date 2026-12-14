@@ -36,19 +36,19 @@ changes its default.
 
 `RocksDbCanonicalStore` is the writer's handle, and
 `RocksDbCanonicalSecondary` is a reader's handle. The store's identity is
-`canonical`, and `CANONICAL_STORE_SCHEMA_VERSION = 4` versions its layout
-(`Canonical Schema v4`). Callers use domain operations; column family names and
+`canonical`, and `CANONICAL_STORE_SCHEMA_VERSION = 5` versions its layout
+(`Canonical Schema v5`). Callers use domain operations; column family names and
 keys stay internal to `zinder-store`, while the pure sans-I/O segment codecs
 (`ZSHRNG02`, `ZSTSUP01`, `ZSBLKB01`), byte-interval planners, SHA-256
 authenticators, and portable `SegmentCatalog` live in `zinder-segments`.
 
-Schema v4 separates compact hot indexes and unsealed recent blocks (in RocksDB)
+Schema v5 separates compact hot indexes and unsealed recent blocks (in RocksDB)
 from immutable settled block payloads stored in external aligned segment files
 under `<store_root>/segments/`:
 
 | Column family | Contents |
 | --- | --- |
-| `default` | Store control (`store_control`: identity, schema `v4`, network, activation binding, retention, reorg window, manifest binding, READY evidence, cursor auth key) |
+| `default` | Store control (`store_control`: identity, schema `v5`, network, activation binding, retention, reorg window, manifest binding, READY evidence, cursor auth key) |
 | `block_header` | Fixed `184`-byte header (including `32`-byte `commitment_bytes`) keyed by height BE |
 | `block_hash_index` | `4`-byte height BE keyed by `32`-byte block hash |
 | `transaction_location` | `72`-byte location and serialized-transaction SHA-256 digest keyed by `32`-byte txid |
@@ -61,6 +61,8 @@ under `<store_root>/segments/`:
 | `chain_event` | Authenticated append and reorg history |
 | `mempool_event` | Retained mempool history. Decoded entries group compact and post-quantum facts in one payload. [Opaque entries](wallet-data-plane.md#opaque-mempool-entries) omit this payload. |
 | `displaced_block_facts` | Full `CanonicalBlockFacts` archived for blocks replaced by a reorg |
+| `block_spent_outputs` | The output each input of a block spends, without scripts, one row per block keyed by height BE (see [Spent outputs](#spent-outputs)) |
+| `block_spent_output_scripts` | The scripts of those outputs, in chunks keyed by height BE and chunk index BE |
 
 `ZSLVTL01` records in the header whether the supplement has a fee wider
 than the lightwalletd `u32` field. A shielded read verifies the whole row
@@ -78,10 +80,11 @@ families (`block_hash_index`, `block_header`, `live_tail_block`,
 `live_tail_raw_block`, `settled_segment_index`, `transaction_location`,
 `tree_state_checkpoint`), verifies `canonical-construction-manifest.v2.json`
 (`CANONICAL_CONSTRUCTION_MANIFEST_FORMAT_VERSION = 2`), and verifies zero
-initial rows across the four post-publication families (`chain_epoch`,
-`chain_event`, `mempool_event`, `displaced_block_facts`).
+initial rows across the six post-publication families (`chain_epoch`,
+`chain_event`, `mempool_event`, `displaced_block_facts`,
+`block_spent_outputs`, `block_spent_output_scripts`).
 
-Canonical Schema v4 retains the `72`-byte value for each `32`-byte transaction
+Canonical Schema v5 retains the `72`-byte value for each `32`-byte transaction
 ID in `transaction_location`: `4`-byte big-endian block height, `32`-byte block
 hash, `4`-byte big-endian transaction index, and the `32`-byte SHA-256 digest of
 the exact serialized transaction bytes. A location lookup returns this digest
@@ -103,11 +106,64 @@ when present. For each output it hashes the value, index, and lock. A script
 lock contributes the script bytes directly. Readers reject other digest
 versions.
 
+### Spent outputs
+
+A block's facts name each spent output only by its outpoint. The
+`block_spent_outputs` family records, for each block, the output every input
+spends: its value, its script length or post-quantum lock, and the height of
+the block that created it. The `block_spent_output_scripts` family holds the
+scripts. A reader gets a block's input values, scripts, lock hashes, and fees
+without reading the creating blocks, and a reader of values reads no script.
+
+The live commit stays block-local and writes no row. Ingest
+[records the rows afterwards](chain-ingestion.md#spent-output-recording), and
+the store accepts a run of rows only when it starts right above the highest
+recorded height, or at the first retained block when none is recorded, and
+each row names the block the store holds at its height. A reorg replacement
+deletes the rows of the heights it replaces in the same batch. The recorded
+heights are therefore always a gapless prefix of the visible chain, and a row
+and its scripts never outlive their block. Settled and live blocks read the
+same rows, so both return identical facts.
+
+Each row starts with format byte `1`, the spending block's 32-byte hash, a
+big-endian `u32` entry count, and a big-endian `u32` count of script chunks.
+Entries follow the block's transactions in order. A coinbase has none. Every
+other transaction lists its transparent inputs, then its post-quantum inputs,
+each in input order. A resolved entry is tag `0`, the value as a big-endian
+`u64`, the creating height as a big-endian `u32`, and the lock. A script lock
+is tag `0` and the script's big-endian `u32` length. A post-quantum lock is
+tag `1`, its format and scheme bytes, and its 32-byte commitment. A store
+whose history starts at a checkpoint cannot resolve an output created below
+its first retained block, so it records tag `1` for that entry.
+
+The block's scripts follow in entry order in `block_spent_output_scripts`,
+under keys of the height and a big-endian `u32` chunk index. A chunk ends
+after the script that brings it to 64 KiB, so the script lengths in the row
+locate every script, and a reader with a script budget reads only the chunks
+the budget reaches.
+
+`RocksDbCanonicalStore` and `RocksDbCanonicalSecondary` read the record with
+`resolved_block_facts_in_range` and `visit_resolved_block_facts_in_range`,
+which pair each block's facts with the value, lock hash, and creating height
+of every output it spends. They hash each script inside the chunk that holds
+it, so a block holds one chunk at a time and never its scripts, and read at
+most eight settled blocks ahead of the block they hand over. They check the
+row's block hash and entry count against the block, fail with
+`SpentOutputBelowRetainedFloor` on an entry below the retained history, and
+fail with `SpentOutputsNotRecorded` above the recorded heights. The
+`block_spent_outputs_at_heights`, `block_spent_outputs_within_budget`, and
+`block_spent_output_values_at_heights` reads check the row's block hash
+against the stored header instead, and read a block as `None` when it is
+outside the retained visible chain, not recorded yet, or spends an output
+below the retained history. The PostgreSQL engine stores the same rows and
+chunks and reads them by the same rules
+([PostgreSQL spent outputs](#postgresql-spent-outputs)).
+
 RocksDB applies these codecs per data column family:
 
 | Canonical column families | Upper levels | Bottommost level and bulk SSTs | Filter |
 | --- | --- | --- | --- |
-| `tree_state_checkpoint`, `displaced_block_facts`, `live_tail_raw_block` | LZ4 | Zstandard level 3 | None |
+| `tree_state_checkpoint`, `displaced_block_facts`, `live_tail_raw_block`, `block_spent_outputs`, `block_spent_output_scripts` | LZ4 | Zstandard level 3 | None |
 | `block_hash_index`, `transaction_location` | None | None | Partitioned hybrid Ribbon (`10` bits/key) + two-level index (top-level blocks pinned) |
 | `chain_epoch`, `chain_event` | LZ4 | LZ4 | Full-table Bloom (`10` bits/key) |
 | `block_header`, `subtree_root`, `live_tail_block`, `settled_segment_index`, `mempool_event` | LZ4 | LZ4 | None |
@@ -677,7 +733,7 @@ read-only probe before a primary opens for writes. Their secondaries validate
 through the bounded secondary handle. The open fails without changing anything when any of these
 differ from what the process expects:
 
-- the store identity or layout version (`CANONICAL_STORE_SCHEMA_VERSION = 4`);
+- the store identity or layout version (`CANONICAL_STORE_SCHEMA_VERSION = 5`);
 - the canonical replay format (`3`) and facts digest (`3`), which canonical
   READY evidence records. The wallet store's control record binds them as
   `REQUIRED_CANONICAL_REPLAY_FORMAT_VERSION` and
@@ -690,14 +746,15 @@ differ from what the process expects:
 - the reorg window;
 - for the wallet store, the canonical source it was built from.
 
-Canonical Schema v4 requires all 12 data column families plus `default` listed
+Canonical Schema v5 requires all 13 data column families plus `default` listed
 above, `canonical-construction-manifest.v2.json`, and `segments-manifest.json`
 together with every `settled_segment_index`-referenced external segment file
 (`ZSHRNG02`, plus `ZSTSUP01` and `ZSBLKB01` according to the admitted
 modules). The construction manifest must bind the same raw-blob retention and
 build plan as the control record and carry evidence for the full family
 inventory, including zero-row checks on post-publication families (`chain_epoch`,
-`chain_event`, `mempool_event`, `displaced_block_facts`) and on
+`chain_event`, `mempool_event`, `displaced_block_facts`, `block_spent_outputs`,
+`block_spent_output_scripts`) and on
 `live_tail_raw_block` when `raw_blob_policy = "none"`.
 
 The v2 manifest records the construction `tree_state_checkpoint_policy` as
@@ -768,13 +825,46 @@ The displaced-block summary stores coinbase outputs in a single ordered list
 of output indices, amounts, and tagged locks. Each lock carries the script
 bytes or the post-quantum format, scheme, and commitment.
 
+### PostgreSQL spent outputs
+
+The `block_spent_output` table holds the [spent-output](#spent-outputs) row of
+each block in `row_bytes`, keyed by `height`, and `block_spent_output_script`
+holds its script chunks in `chunk_bytes`, keyed by `height` and `chunk_index`.
+Row and chunk bytes are those of the RocksDB families, so both engines read a
+block's record through one decoder and return identical facts.
+
+Ingest resolves runs from a reader snapshot of its own and commits each run
+on its own connection. The commit checks the run against the retained floor,
+the recorded heights, the visible tip, and the stored block hashes, then
+inserts the rows without the writer fence, so block commits and lease
+renewals never wait for that work. It then locks the fence row `FOR SHARE`,
+as the live-tail prune does, confirms the lease, and checks the run again
+before `COMMIT`. The lock orders the commit with block commits and
+replacements: a replacement that committed while the rows were inserted
+deleted none of them, so the second check refuses the run. From the lock
+through `COMMIT`, PostgreSQL limits each statement, and each pause between
+statements, to an eighth of the lease renewal interval or of the lease time
+left, whichever is shorter. The commit therefore releases the lock within
+half of either, even when its client stops responding, and a renewal that
+waits for the lock still finds the lease held. A replacement deletes the rows and chunks of the heights it
+replaces in its own transaction. Readers
+check each row's block hash against the stored header in the same
+`REPEATABLE READ` view as the pinned branch. A values read selects no chunk,
+and a budgeted read selects only the chunks the budget reaches.
+
+On a least-privilege deployment, the schema owner grants the writer
+`SELECT`, `INSERT`, `DELETE`, and `TRUNCATE` on both tables and the reader
+`SELECT`.
+
 When a live append seals new segments, PostgreSQL commits the segment catalog
 with the new epoch. It keeps the newest sealed span in `live_tail_block` and
 prunes older rows in separate transactions of up to 256 rows. The writer skips
 locked rows and retries them on a later append. The five-second cleanup budget
 starts after the writer locks and verifies its fence. The lock wait is
 limited to four seconds. The prune holds the lock without renewing the
-lease. PostgreSQL rechecks the lease during each
+lease, and PostgreSQL ends its session after any pause between statements
+longer than the configured timeout, two seconds, or an eighth of the
+remaining lease, whichever is shortest. PostgreSQL rechecks the lease during each
 delete and limits the statement to the configured timeout, two seconds, or
 the remaining lease and cleanup budget, whichever is shortest. A delete
 timeout halves the batch and allows one smaller retry when at least 100 ms
