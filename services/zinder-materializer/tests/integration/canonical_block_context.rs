@@ -623,7 +623,7 @@ async fn materialized_view_hydration_requires_genesis_complete_history()
 async fn stored_sparse_and_mixed_checkpoints_hydrate_byte_identical_roots()
 -> Result<(), Box<dyn Error>> {
     const MIXED_TIP: u32 = 6;
-    let activations = sample_regtest_upgrade_activations();
+    let activations = nu5_regtest_activations()?;
     let blocks = shielded_chain_through(MIXED_TIP)?;
     let expected = independent_final_roots(&blocks, &activations)?;
     let full_range = BlockHeightRange::inclusive(BlockHeight::new(1), BlockHeight::new(MIXED_TIP));
@@ -710,7 +710,7 @@ async fn pre_sapling_activation_boundaries_omit_roots_identically_for_sparse_and
 async fn dense_checkpoints_hydrate_final_roots_without_reading_compact_blocks()
 -> Result<(), Box<dyn Error>> {
     const DENSE_TIP: u32 = 6;
-    let activations = sample_regtest_upgrade_activations();
+    let activations = nu5_regtest_activations()?;
     let blocks = shielded_chain_through(DENSE_TIP)?;
     let expected = independent_final_roots(&blocks, &activations)?;
     let full_range = BlockHeightRange::inclusive(BlockHeight::new(1), BlockHeight::new(DENSE_TIP));
@@ -782,6 +782,23 @@ fn shielded_chain_through(
         }
         Ok(Vec::new())
     })
+}
+
+fn nu5_regtest_activations() -> Result<NetworkUpgradeActivations, Box<dyn Error>> {
+    // `shielded_chain_through` places an NU5 Orchard transaction at height 4,
+    // so the test schedule activates Sapling at height 1 and keeps NU5 active
+    // across height 4.
+    Ok(NetworkUpgradeActivations::new(
+        Network::ZcashRegtest,
+        sample_regtest_upgrade_activations()
+            .activations()
+            .iter()
+            .filter(|activation| {
+                activation.activation_height <= BlockHeight::new(2) && activation.name != "NU6"
+            })
+            .cloned()
+            .collect(),
+    )?)
 }
 
 fn staged_pool_activations() -> Result<NetworkUpgradeActivations, Box<dyn Error>> {
