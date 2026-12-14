@@ -67,26 +67,7 @@ async fn a_postgres_chain_index_serves_the_writer_mempool() -> eyre::Result<()> 
         .await?;
     let mut endpoint = MempoolEndpoint::serve(&mut store.harness).await?;
 
-    let advertised = endpoint.capabilities().await?;
-    for served in [
-        capabilities::CHAIN_READ_TRANSACTION_BY_ID_V3,
-        capabilities::CHAIN_READ_TRANSACTION_STATUS_V1,
-        capabilities::CHAIN_SNAPSHOT_MEMPOOL_V4,
-        capabilities::CHAIN_EVENTS_MEMPOOL_V3,
-    ] {
-        ensure!(
-            advertised.iter().any(|capability| capability == served),
-            "a PostgreSQL ChainIndex must advertise {served}, got {advertised:?}"
-        );
-    }
-    ensure!(
-        advertised
-            .iter()
-            .all(|capability| capability.starts_with("chain.")
-                && capability != capabilities::CHAIN_READ_TRANSACTION_BYTES_V1
-                && capability != capabilities::CHAIN_READ_CHAIN_VALUE_POOLS_AT_TIP_V1),
-        "a PostgreSQL ChainIndex without transaction bodies or ingest control advertised {advertised:?}"
-    );
+    assert_mempool_capabilities(&endpoint.capabilities().await?)?;
 
     let snapshot = endpoint
         .clients
@@ -101,9 +82,14 @@ async fn a_postgres_chain_index_serves_the_writer_mempool() -> eyre::Result<()> 
         snapshot_transactions(&snapshot)?,
         [transaction(1), transaction(2)]
     );
-    let chain_epoch = snapshot
+    let served_coverage = endpoint.served_coverage().await?;
+    let chain_view = snapshot
         .chain_view
-        .and_then(|chain_view| chain_view.chain_epoch)
+        .clone()
+        .ok_or_else(|| eyre!("a snapshot names its chain view"))?;
+    assert_eq!(chain_view.coverage.as_ref(), Some(&served_coverage));
+    let chain_epoch = chain_view
+        .chain_epoch
         .ok_or_else(|| eyre!("a snapshot names its chain epoch"))?;
     assert_eq!(chain_epoch.chain_epoch_id, store.epoch.id.value());
     let source_tip = snapshot
@@ -113,6 +99,13 @@ async fn a_postgres_chain_index_serves_the_writer_mempool() -> eyre::Result<()> 
     assert!(snapshot.next_cursor.is_empty(), "two entries fit one page");
 
     let pending = endpoint.transaction(transaction(1)).await?.into_inner();
+    assert_eq!(
+        pending
+            .chain_view
+            .as_ref()
+            .and_then(|chain_view| chain_view.coverage.as_ref()),
+        Some(&served_coverage)
+    );
     let Some(chain::transaction_location::Location::InMempool(entry)) =
         pending.location.and_then(|location| location.location)
     else {
@@ -341,6 +334,13 @@ async fn a_postgres_chain_index_finds_a_mined_transaction() -> eyre::Result<()> 
     let mut endpoint = MempoolEndpoint::serve(&mut store.harness).await?;
 
     let mined = endpoint.transaction(store.mined).await?.into_inner();
+    assert_eq!(
+        mined
+            .chain_view
+            .as_ref()
+            .and_then(|chain_view| chain_view.coverage.as_ref()),
+        Some(&endpoint.served_coverage().await?)
+    );
     let Some(chain::transaction_location::Location::Mined(mined)) =
         mined.location.and_then(|location| location.location)
     else {
@@ -384,14 +384,40 @@ async fn a_postgres_chain_index_reads_value_pools_from_its_node() -> eyre::Resul
         .chain_value_pools_at_tip(chain::ChainValuePoolsAtTipRequest {})
         .await?
         .into_inner();
-    assert_eq!(
-        value_pools,
-        chain_value_pools_at_tip_message(ChainValuePoolsAtTip::from_source(
-            store.epoch,
-            ChainValuePools::new(node_tip, pools),
-        ))
-    );
+    let mut expected = chain_value_pools_at_tip_message(ChainValuePoolsAtTip::from_source(
+        store.epoch,
+        ChainValuePools::new(node_tip, pools),
+    ));
+    if let Some(chain_view) = expected.chain_view.as_mut() {
+        chain_view.coverage = Some(endpoint.served_coverage().await?);
+    }
+    assert_eq!(value_pools, expected);
     endpoint.shut_down().await
+}
+
+/// Checks that a `PostgreSQL` `ChainIndex` without a node advertises the
+/// mempool reads and no read that needs transaction bodies or ingest control.
+fn assert_mempool_capabilities(advertised: &[String]) -> eyre::Result<()> {
+    for served in [
+        capabilities::CHAIN_READ_TRANSACTION_BY_ID_V3,
+        capabilities::CHAIN_READ_TRANSACTION_STATUS_V1,
+        capabilities::CHAIN_SNAPSHOT_MEMPOOL_V4,
+        capabilities::CHAIN_EVENTS_MEMPOOL_V3,
+    ] {
+        ensure!(
+            advertised.iter().any(|capability| capability == served),
+            "a PostgreSQL ChainIndex must advertise {served}, got {advertised:?}"
+        );
+    }
+    ensure!(
+        advertised
+            .iter()
+            .all(|capability| capability.starts_with("chain.")
+                && capability != capabilities::CHAIN_READ_TRANSACTION_BYTES_V1
+                && capability != capabilities::CHAIN_READ_CHAIN_VALUE_POOLS_AT_TIP_V1),
+        "a PostgreSQL ChainIndex without transaction bodies or ingest control advertised {advertised:?}"
+    );
+    Ok(())
 }
 
 /// A published `PostgreSQL` store with one mined transaction, and the epoch
@@ -512,6 +538,18 @@ impl MempoolEndpoint {
             .and_then(|server_info| server_info.common)
             .ok_or_else(|| eyre!("ServerInfo omitted its common information"))?
             .capabilities)
+    }
+
+    /// The coverage the reader states for the epoch it serves.
+    async fn served_coverage(&mut self) -> eyre::Result<chain::ChainCoverage> {
+        self.clients
+            .chain
+            .visible_tip_block(chain::VisibleTipBlockRequest::default())
+            .await?
+            .into_inner()
+            .chain_view
+            .and_then(|chain_view| chain_view.coverage)
+            .ok_or_else(|| eyre!("VisibleTipBlock stated no coverage"))
     }
 
     async fn transaction(
