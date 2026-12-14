@@ -886,8 +886,9 @@ pub enum WalletServingPairError {
     PairPublication(crate::QueryError),
 }
 
-/// Probes the required `RocksDB` primaries before contacting ingest. A missing
-/// table file can race compaction, so retry it after one catch-up interval.
+/// Probes the required `RocksDB` primaries before contacting ingest.
+///
+/// If compaction removes a table file, retry after one catch-up interval.
 /// The secondary opens still enforce READY and the serving fence.
 pub async fn probe_reader_stores(
     storage: &zinder_runtime::ResolvedCanonicalSecondaryStorage,
