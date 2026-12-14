@@ -1,0 +1,6 @@
+kind: changed
+body: In light-wallet mode, `LightWalletPublisher` catches the retired generation's canonical secondary up in place on commit instead of opening a fresh secondary every time, falling back to a cold open when a request still holds the retired generation or catch-up fails. It exports `zinder_compat_light_wallet_candidate_prepared_total{kind}` (`recycled` or `cold`).
+time: 2026-12-14T12:30:00Z
+custom:
+    Bump: patch
+    Upgrade: compatible

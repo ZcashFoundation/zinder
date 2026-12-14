@@ -647,6 +647,7 @@ every request.
 | `zinder_compat_stale_tip_refusals_total` | counter | `method` | `GetLatestBlock` (`get_latest_block`) and `GetLightdInfo` (`get_lightd_info`) calls refused with `UNAVAILABLE` because the served tip was older than `compat.stale_tip_limit_ms` and the writer's node did not vouch for it. |
 | `zinder_compat_block_range_reorg_endings_total` | counter | `cause` | Streams ended early by a reorg: `chain_replaced` or `tip_lowered`. Clients retry. |
 | `zinder_compat_light_wallet_refresh_failures_total` | counter | `cause` | Light-wallet mode: failed canonical-secondary refreshes, by readiness cause. |
+| `zinder_compat_light_wallet_candidate_prepared_total` | counter | `kind` | Light-wallet mode: candidates prepared, `cold` for a newly opened canonical secondary, `recycled` for the retired generation's secondary caught up in place. More than two `cold` means refreshes keep failing or requests keep holding the retired generation. |
 
 ## zinder-explorer
 
