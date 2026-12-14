@@ -369,7 +369,7 @@ fn receivers_beside_post_quantum(
     query: &str,
     transparent: &TransparentAddressClassification,
 ) -> Option<Vec<UnifiedAddressReceiverClassification>> {
-    let (_, _, unified) = UnifiedAddressData::decode(&query.to_ascii_lowercase()).ok()?;
+    let (_, _, unified) = UnifiedAddressData::decode(query).ok()?;
     let receivers: Vec<_> = unified
         .items_as_parsed()
         .iter()

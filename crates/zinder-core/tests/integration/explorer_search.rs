@@ -262,6 +262,10 @@ fn orchard_beside_post_quantum_reports_both_receivers() -> Result<()> {
                 kind: ShieldedReceiverKind::Orchard,
             })
     );
+    assert_eq!(
+        classify_search_input(&address.to_ascii_uppercase(), Network::ZcashRegtest),
+        candidates
+    );
     Ok(())
 }
 
