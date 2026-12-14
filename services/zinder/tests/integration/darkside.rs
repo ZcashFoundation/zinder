@@ -34,6 +34,8 @@ use zinder_testkit::{
     grpc_web::{decode_grpc_web_message, decode_grpc_web_messages, encode_grpc_web_frame},
 };
 
+mod pir;
+
 const BROWSER_ORIGIN: &str = "http://127.0.0.1:5173";
 
 struct TestProcess {

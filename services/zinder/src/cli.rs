@@ -50,9 +50,39 @@ pub enum Command {
     Config(ConfigArgs),
     /// Probe the operational `/healthz` or `/readyz` HTTP endpoint.
     Healthcheck(HealthcheckArgs),
+    /// Inspect a private information retrieval (PIR) service alongside Zinder.
+    #[command(subcommand)]
+    Pir(PirCommand),
     /// Run standalone developer test tools.
     #[command(subcommand)]
     Dev(DevCommand),
+}
+
+/// Read-only checks for an independently operated PIR service.
+#[derive(Debug, Subcommand)]
+pub enum PirCommand {
+    /// Compare transparent history and transaction display with the lightwalletd tip.
+    ///
+    /// Reads public metadata only. Each publication must reach the observed
+    /// tip and match its block hash. No wallet address or transaction ID is needed.
+    Check(PirCheckArgs),
+}
+
+/// Endpoint pair for `zinder pir check`.
+#[derive(Debug, Args)]
+pub struct PirCheckArgs {
+    /// PIR server origin without a product path. HTTP is accepted only on loopback.
+    #[arg(long, value_name = "URL", default_value = "http://127.0.0.1:8090")]
+    pub server: String,
+    /// Zinder lightwalletd gRPC origin. HTTP is accepted only on loopback.
+    #[arg(long, value_name = "URL", default_value = "http://127.0.0.1:9067")]
+    pub lightwalletd: String,
+    /// Expected chain (zcash-mainnet, zcash-testnet, or zcash-regtest).
+    #[arg(long, default_value = "zcash-mainnet", value_parser = decode_zinder_native_chain_name)]
+    pub network: Network,
+    /// Print one JSON report, including when a publication is behind or unavailable.
+    #[arg(long)]
+    pub json: bool,
 }
 
 /// Developer tools isolated from the indexing and serving runtimes.

@@ -21,9 +21,8 @@
 //! consensus branch ids have a single canonical wire form (the `{:08x}`
 //! lowercase hex string used by lightwalletd and Zebra `getblockchaininfo`);
 //! there is no byte-order companion to disambiguate against.
-//! [`encode_version_group_id_hex`] has the same single form. The single-form
-//! chain-name encoders ([`encode_bip70_chain_name`],
-//! [`encode_zinder_native_chain_name`]) follow the same pattern.
+//! [`encode_version_group_id_hex`] has the same single form. The chain-name
+//! encoders identify the wire dialect in place of a byte order.
 //!
 //! Adding a new wire field or a new ingress dialect MUST route through a
 //! function here. Inline `transaction_id.as_bytes()`, inline
@@ -58,7 +57,8 @@ pub use block_hash::{
 };
 pub use branch_id::{decode_branch_id_hex, encode_branch_id_hex};
 pub use chain_name::{
-    decode_zinder_native_chain_name, encode_bip70_chain_name, encode_zinder_native_chain_name,
+    decode_zinder_native_chain_name, encode_bip70_chain_name, encode_cipherscan_chain_name,
+    encode_transparent_pir_chain_name, encode_zinder_native_chain_name,
 };
 pub use height_key::{
     HEIGHT_KEY_LEN, ascending_height_key_scan_start, decode_height_key_ascending,

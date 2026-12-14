@@ -11,7 +11,7 @@ use std::{
 use futures_util::{Stream, stream};
 use http::{HeaderValue, Method, header};
 use parking_lot::Mutex;
-use reqwest::{Client, Url};
+use reqwest::Client;
 use thiserror::Error;
 use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
@@ -132,30 +132,13 @@ struct FixtureOrigin {
 
 impl FixtureOrigin {
     fn new(input: &str) -> Result<Arc<Self>, StartError> {
-        let origin = parse_origin(input, "--fixture-origin")?;
-        let client = Client::builder()
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(Duration::from_secs(15))
+        let origin = crate::http_origin::parse(input)
+            .ok_or(StartError::InvalidOrigin("--fixture-origin"))?;
+        let client = crate::http_origin::direct_client(Duration::from_secs(15))
             .build()
             .map_err(StartError::Fixtures)?;
         Ok(Arc::new(Self { client, origin }))
     }
-}
-
-fn parse_origin(input: &str, flag: &'static str) -> Result<Url, StartError> {
-    let origin = Url::parse(input).map_err(|_| StartError::InvalidOrigin(flag))?;
-    if !matches!(origin.scheme(), "http" | "https")
-        || origin.host().is_none()
-        || !origin.username().is_empty()
-        || origin.password().is_some()
-        || origin.path() != "/"
-        || origin.query().is_some()
-        || origin.fragment().is_some()
-    {
-        return Err(StartError::InvalidOrigin(flag));
-    }
-    Ok(origin)
 }
 
 pub(crate) async fn run(args: DarksideArgs) -> Result<(), StartError> {
@@ -167,7 +150,7 @@ pub(crate) async fn run(args: DarksideArgs) -> Result<(), StartError> {
         .as_deref()
         .map(|input| {
             let flag = "--grpc-web-origin";
-            let origin = parse_origin(input, flag)?;
+            let origin = crate::http_origin::parse(input).ok_or(StartError::InvalidOrigin(flag))?;
             HeaderValue::from_str(&origin.origin().ascii_serialization())
                 .map_err(|_| StartError::InvalidOrigin(flag))
         })

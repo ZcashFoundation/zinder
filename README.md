@@ -57,6 +57,10 @@ zinder serve --preset wallet --data-dir /var/lib/zinder
 
 Select `--preset light-wallet`, `--preset wallet` (default), or `--preset explorer`, and add `--full-blocks` on any preset to retain full raw block bytes.
 
+For private transparent history and transaction summaries, [check a wallet's
+PIR server alongside Zinder](docs/runbooks/private-wallet-lookup.md). Pairing
+is optional and leaves existing wallet sync unchanged.
+
 ## Try it without deploying
 
 Connect a lightwalletd wallet or `grpcurl` to the Zcash Foundation's public TLS endpoints (not websites; see [Public endpoints](docs/reference/public-endpoints.md) for transports and client guidance):

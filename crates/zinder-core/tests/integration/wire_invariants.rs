@@ -227,6 +227,9 @@ fn network_to_wire_string_match_lives_only_in_wire_module() -> Result<()> {
             for line in code_lines(&contents) {
                 let names_wire_string = line.contains("\"main\"")
                     || line.contains("\"test\"")
+                    || line.contains("\"mainnet\"")
+                    || line.contains("\"testnet\"")
+                    || line.contains("\"regtest\"")
                     || line.contains("\"zcash-mainnet\"")
                     || line.contains("\"zcash-testnet\"")
                     || line.contains("\"zcash-regtest\"");
@@ -250,8 +253,8 @@ fn network_to_wire_string_match_lives_only_in_wire_module() -> Result<()> {
     assert!(
         offenders.is_empty(),
         "Network to wire-string tables must live in \
-         `crates/zinder-core/src/wire/chain_name.rs`; call \
-         `encode_bip70_chain_name` or `encode_zinder_native_chain_name` \
+         `crates/zinder-core/src/wire/chain_name.rs`; call the \
+         corresponding `zinder_core::wire` chain-name encoder \
          instead. Found at:\n  {formatted_offenders}",
     );
     Ok(())
