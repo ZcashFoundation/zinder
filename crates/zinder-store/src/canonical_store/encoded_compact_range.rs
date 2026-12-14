@@ -146,7 +146,7 @@ pub(in crate::canonical_store) fn encoded_compact_block_at_for_context(
         })?;
     let wire = LiveTailBlockRecord::decode_splice_wire_v1(&raw_row, height)
         .map_err(map_settled_segments_read_error)?;
-    if wire.has_unrepresentable_wire_fee {
+    if selection.enforce_wire_fee_limit && wire.has_unrepresentable_wire_fee {
         return Err(CanonicalStoreError::ArtifactCorrupt {
             family: ArtifactFamily::CompactBlock,
             reason: "compact transaction fee exceeds u32".to_owned(),
@@ -179,7 +179,7 @@ fn read_settled_unary_compact_block(
         let (has_wide_fee, has_transparent) = sup
             .unary_splice_flags_at(height)
             .map_err(map_supplement_read_error)?;
-        if has_wide_fee {
+        if selection.enforce_wire_fee_limit && has_wide_fee {
             return Err(CanonicalStoreError::ArtifactCorrupt {
                 family: ArtifactFamily::CompactBlock,
                 reason: "supplement compact transaction fee exceeds u32".to_owned(),
@@ -194,7 +194,12 @@ fn read_settled_unary_compact_block(
         let proj = unary_shielded_projection(selection);
         let mut blocks = phases
             .time(UnaryReadPhase::ShieldedSlab, || {
-                shielded.read_projected_range(single_range, HeightOrder::Ascending, proj)
+                shielded.read_projected_range_with_wire_fee_limit(
+                    single_range,
+                    HeightOrder::Ascending,
+                    proj,
+                    selection.enforce_wire_fee_limit,
+                )
             })
             .map_err(map_shielded_read_error)?;
         return blocks
@@ -209,7 +214,7 @@ fn read_settled_unary_compact_block(
     })?;
     let mut blocks = phases
         .time(UnaryReadPhase::ShieldedSlab, || {
-            shielded.read_default_range(single_range, HeightOrder::Ascending)
+            shielded.read_default_range_for_reconstruction(single_range, HeightOrder::Ascending)
         })
         .map_err(map_shielded_read_error)?;
     let shielded_block = blocks
@@ -1947,13 +1952,14 @@ mod tests {
             segment_cache: Some(&l_cache),
             sealed_segments: Some(&l_entries),
         };
-        assert!(matches!(
-            encoded_compact_block_range_for_context(l_ctx, settled_req, None),
-            Err(CanonicalStoreError::ArtifactCorrupt {
-                family: ArtifactFamily::CompactBlock,
-                ..
-            })
-        ));
+        assert_eq!(
+            encoded_compact_block_range_for_context(l_ctx, relaxed_req, None)?
+                .ok_or("relaxed live read")?
+                .block_count,
+            4
+        );
+        assert_unary_wide_fee_respects_limit(s_ctx, BlockHeight::new(2))?;
+        assert_unary_wide_fee_respects_limit(l_ctx, BlockHeight::new(4))?;
 
         l_cache.clear();
         let seg_name = format_segment_filename(
@@ -1973,6 +1979,32 @@ mod tests {
                 ..
             })
         ));
+        Ok(())
+    }
+
+    fn assert_unary_wide_fee_respects_limit(
+        ctx: SegmentStoreContext<'_>,
+        wide_height: BlockHeight,
+    ) -> TestOutcome {
+        for strict in [
+            CompactBlockSpliceSelection::FULL_BLOCK,
+            CompactBlockSpliceSelection::BLOCK_NULLIFIERS,
+        ] {
+            assert!(matches!(
+                encoded_compact_block_at_for_context(ctx, wide_height, strict),
+                Err(CanonicalStoreError::ArtifactCorrupt {
+                    family: ArtifactFamily::CompactBlock,
+                    ..
+                })
+            ));
+            let relaxed = strict.without_wire_fee_limit();
+            let encoded = encoded_compact_block_at_for_context(ctx, wide_height, relaxed)?;
+            let decoded = zinder_proto::compat::lightwalletd::CompactBlock::decode(
+                encoded.payload().as_ref(),
+            )?;
+            assert_eq!(decoded.height, u64::from(wide_height.value()));
+            assert!(decoded.vtx.iter().any(|tx| tx.fee == 0));
+        }
         Ok(())
     }
 

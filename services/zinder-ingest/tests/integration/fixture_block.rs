@@ -932,9 +932,15 @@ fn regtest_ironwood_block_compact_artifact_carries_ironwood_actions() -> Result<
 fn ironwood_fee_vector(
     keep_transparent_inputs: bool,
 ) -> Result<Arc<ZebraTransaction>, Box<dyn Error>> {
+    ironwood_fee_vector_with_balance(keep_transparent_inputs, 42_000)
+}
+
+fn ironwood_fee_vector_with_balance(
+    keep_transparent_inputs: bool,
+    balance_zat: i64,
+) -> Result<Arc<ZebraTransaction>, Box<dyn Error>> {
     use zcash_primitives::transaction::{Authorized, Transaction, TxVersion};
 
-    const IRONWOOD_BALANCE_ZAT: i64 = 42_000;
     let fixture: ZebraBlock = fixture_ironwood_source_block()?
         .raw_block_bytes
         .as_slice()
@@ -964,7 +970,7 @@ fn ironwood_fee_vector(
             Ok,
             |bundle| {
                 bundle
-                    .map(|bundle| bundle.try_map_value_balance(|_| IRONWOOD_BALANCE_ZAT.try_into()))
+                    .map(|bundle| bundle.try_map_value_balance(|_| balance_zat.try_into()))
                     .transpose()
             },
         )?
@@ -1059,6 +1065,77 @@ async fn version_six_ironwood_fee_is_served_from_live_and_settled_storage()
     assert_eq!(served_tx.vin, [] as [lightwalletd::CompactTxIn; 0]);
     assert_eq!(served_tx.vout, [] as [lightwalletd::TxOut; 0]);
     assert_eq!(served_tx.fee, 42_000);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn wide_fee_above_u32_serves_identically_in_live_and_settled_storage()
+-> Result<(), Box<dyn Error>> {
+    let wide_fee = i64::from(u32::MAX) + 77;
+    let wide_fee_u64 = u64::try_from(wide_fee)?;
+    let ironwood_tx = ironwood_fee_vector_with_balance(false, wide_fee)?;
+    let height = BlockHeight::new(DEFAULT_SETTLED_SEGMENT_BLOCKS);
+    let tip_height = height.value() + 2;
+    let activations = Arc::new(regtest_activations(height.value(), tip_height + 100)?);
+    let source =
+        MultiBlockConstructionSource::build_with_transactions(tip_height, &activations, |h| {
+            Ok(if h == height.value() {
+                vec![Arc::clone(&ironwood_tx)]
+            } else {
+                Vec::new()
+            })
+        })?;
+    let mut full_blocks = Vec::new();
+    let mut nullifier_blocks = Vec::new();
+    for reorg_window in [2, 1] {
+        let temporary = TempDir::new()?;
+        let mut config = multi_block_writer_config(
+            temporary.path().join("canonical"),
+            Arc::clone(&activations),
+            false,
+        );
+        config.reorg_window_blocks = reorg_window;
+        config.checkpoint_height = Some(BlockHeight::new(height.value() - 1));
+        let store = admit_canonical_store(
+            &source,
+            Arc::clone(&activations),
+            &config,
+            &ComposedReadiness::new(Readiness::default(), &[]),
+            &CancellationToken::new(),
+        )
+        .await?;
+        let full = store
+            .encoded_compact_block_at(height, CompactBlockSpliceSelection::FULL_BLOCK)?
+            .ok_or("missing FULL_BLOCK")?;
+        let nullifiers = store
+            .encoded_compact_block_at(height, CompactBlockSpliceSelection::BLOCK_NULLIFIERS)?
+            .ok_or("missing BLOCK_NULLIFIERS")?;
+        full_blocks.push(full.payload().to_vec());
+        nullifier_blocks.push(nullifiers.payload().to_vec());
+
+        let facts = store
+            .scan_canonical_replay()?
+            .collect::<Result<Vec<_>, _>>()?
+            .into_iter()
+            .map(zinder_core::ValidatedCanonicalBlockReplay::into_facts)
+            .find(|block| block.block_header.height == height)
+            .ok_or("missing canonical block facts")?;
+        let tx_facts = facts
+            .transactions
+            .get(1)
+            .ok_or("missing wide-fee tx facts")?;
+        assert_eq!(tx_facts.fee_facts().paid_fee_zat, Some(wide_fee_u64));
+    }
+
+    assert_eq!(full_blocks[0], full_blocks[1]);
+    assert_eq!(nullifier_blocks[0], nullifier_blocks[1]);
+    let decoded = lightwalletd::CompactBlock::decode(full_blocks[0].as_slice())?;
+    let served_tx = decoded
+        .vtx
+        .iter()
+        .find(|tx| tx.index == 1)
+        .ok_or("the wide-fee transaction must be served")?;
+    assert_eq!(served_tx.fee, 0);
     Ok(())
 }
 

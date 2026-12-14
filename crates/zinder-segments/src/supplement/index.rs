@@ -851,7 +851,7 @@ impl SettledSupplementSegmentIndex {
         let (first_row, last_row) = self.row_range_for(start_height, end_height)?;
         for row_idx in first_row..=last_row {
             self.ensure_row_not_invalid(row_idx)?;
-            if self.rows[row_idx].has_wide_fee() {
+            if selection.enforce_wire_fee_limit && self.rows[row_idx].has_wide_fee() {
                 return Err(SettledSupplementSegmentError::PayloadIntegrity(
                     "supplement compact transaction fee exceeds u32".to_owned(),
                 ));

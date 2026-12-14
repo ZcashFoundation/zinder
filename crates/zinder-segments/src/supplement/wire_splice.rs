@@ -65,7 +65,11 @@ const EMPTY_CHAIN_METADATA_WIRE: [u8; 2] = [0x42, 0x00];
 
 /// Selection flags controlling how [`splice_compact_block_wire`] merges
 /// `ZSTSUP01` Tag-1 supplements onto a `ZSHRNG02` `CompactBlock`.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "Independent orthogonal boolean flags configure compact-block splicing modes."
+)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct CompactBlockSpliceSelection {
     /// Merge transparent inputs (`vin`), outputs (`vout`), and transparent-only transactions.
     pub include_transparent: bool,
@@ -75,6 +79,14 @@ pub struct CompactBlockSpliceSelection {
     /// transactions omitted by shielded or transparent pool filtering (`GetBlock` /
     /// `GetBlockNullifiers`), instead of dropping unmatched Tag-1 entries.
     pub retain_all_transactions: bool,
+    /// Reject transactions whose compact fee exceeds `u32::MAX` (`wire: 0` when false).
+    pub enforce_wire_fee_limit: bool,
+}
+
+impl Default for CompactBlockSpliceSelection {
+    fn default() -> Self {
+        Self::DEFAULT_SHIELDED
+    }
 }
 
 impl CompactBlockSpliceSelection {
@@ -83,6 +95,7 @@ impl CompactBlockSpliceSelection {
         include_transparent: true,
         nullifiers_only: false,
         retain_all_transactions: true,
+        enforce_wire_fee_limit: true,
     };
 
     /// Filtered range splice (`GetBlockRange` with transparent pool enabled),
@@ -92,6 +105,7 @@ impl CompactBlockSpliceSelection {
         include_transparent: true,
         nullifiers_only: false,
         retain_all_transactions: false,
+        enforce_wire_fee_limit: true,
     };
 
     /// Default shielded range (`GetBlockRange` without transparent pool).
@@ -99,6 +113,7 @@ impl CompactBlockSpliceSelection {
         include_transparent: false,
         nullifiers_only: false,
         retain_all_transactions: false,
+        enforce_wire_fee_limit: true,
     };
 
     /// Default nullifier range (`GetBlockRangeNullifiers`).
@@ -106,6 +121,7 @@ impl CompactBlockSpliceSelection {
         include_transparent: false,
         nullifiers_only: true,
         retain_all_transactions: false,
+        enforce_wire_fee_limit: true,
     };
 
     /// Unary nullifier block (`GetBlockNullifiers`), retaining non-shielded
@@ -114,6 +130,7 @@ impl CompactBlockSpliceSelection {
         include_transparent: false,
         nullifiers_only: true,
         retain_all_transactions: true,
+        enforce_wire_fee_limit: true,
     };
 
     /// Constructs a range splice selection from `include_transparent` and `nullifiers_only`.
@@ -123,6 +140,7 @@ impl CompactBlockSpliceSelection {
             include_transparent,
             nullifiers_only,
             retain_all_transactions: false,
+            enforce_wire_fee_limit: true,
         }
     }
 
@@ -131,6 +149,13 @@ impl CompactBlockSpliceSelection {
     #[must_use]
     pub const fn with_retain_all_transactions(mut self, retain_all: bool) -> Self {
         self.retain_all_transactions = retain_all;
+        self
+    }
+
+    /// Relaxes the `u32` wire-fee check so unrepresentable fees encode as `0`.
+    #[must_use]
+    pub const fn without_wire_fee_limit(mut self) -> Self {
+        self.enforce_wire_fee_limit = false;
         self
     }
 }
@@ -358,7 +383,9 @@ pub fn splice_compact_block_wire_into(
     scratch: &mut SpliceScratch,
 ) -> Result<(), SettledSupplementSegmentError> {
     validate_transparent_supplement_order(target.transparent)?;
-    validate_transparent_supplement_wire_fees(target.transparent)?;
+    if target.selection.enforce_wire_fee_limit {
+        validate_transparent_supplement_wire_fees(target.transparent)?;
+    }
     let frame_start = out.len();
     out.resize(frame_start + FRAME_PREFIX_LEN, 0);
     let mut ctx = BlockSpliceContext {
@@ -625,7 +652,7 @@ fn process_vtx_field(
         && ctx.transparent[ctx.sup_cursor].index == tx_meta.index
     {
         let sup_tx = &ctx.transparent[ctx.sup_cursor];
-        verify_mixed_tx_match(&tx_meta, sup_tx)?;
+        verify_mixed_tx_match(&tx_meta, sup_tx, ctx.selection.enforce_wire_fee_limit)?;
         emit_mixed_tx(tx_bytes, sup_tx, ctx)?;
         ctx.sup_cursor += 1;
     } else {
@@ -655,7 +682,7 @@ fn emit_transparent_only_if_selected(
 ) -> Result<(), SettledSupplementSegmentError> {
     let has_transparent =
         !sup_tx.transparent_inputs.is_empty() || !sup_tx.transparent_outputs.is_empty();
-    let fee = fee_to_wire_u32(sup_tx.fee_zat)?;
+    let fee = fee_to_wire_u32(sup_tx.fee_zat, selection.enforce_wire_fee_limit)?;
     if selection.nullifiers_only {
         if selection.retain_all_transactions {
             encode_shell_compact_tx(sup_tx.index, sup_tx.transaction_id, fee, out);
@@ -909,6 +936,7 @@ const fn varint_len(mut num: u64) -> usize {
 fn verify_mixed_tx_match(
     wire_tx: &WireTxMeta<'_>,
     sup_tx: &CompactTransparentSupplementTx,
+    enforce_wire_fee_limit: bool,
 ) -> Result<(), SettledSupplementSegmentError> {
     let expected_txid = encode_internal_transaction_id(sup_tx.transaction_id);
     if wire_tx.txid_bytes != expected_txid {
@@ -916,7 +944,7 @@ fn verify_mixed_tx_match(
             "mixed transaction txid disagrees between shielded and supplement segments".to_owned(),
         ));
     }
-    let expected_fee = fee_to_wire_u32(sup_tx.fee_zat)?;
+    let expected_fee = fee_to_wire_u32(sup_tx.fee_zat, enforce_wire_fee_limit)?;
     if wire_tx.fee != expected_fee {
         return Err(SettledSupplementSegmentError::PayloadIntegrity(
             "mixed transaction fee disagrees between shielded and supplement segments".to_owned(),
@@ -925,16 +953,17 @@ fn verify_mixed_tx_match(
     Ok(())
 }
 
-fn fee_to_wire_u32(fee_zat: Option<u64>) -> Result<u32, SettledSupplementSegmentError> {
-    fee_zat
-        .map(u32::try_from)
-        .transpose()
-        .map_err(|_| {
-            SettledSupplementSegmentError::PayloadIntegrity(
-                "supplement compact transaction fee exceeds u32".to_owned(),
-            )
-        })
-        .map(Option::unwrap_or_default)
+fn fee_to_wire_u32(
+    fee_zat: Option<u64>,
+    enforce_wire_fee_limit: bool,
+) -> Result<u32, SettledSupplementSegmentError> {
+    fee_zat.map_or(Ok(0), |fee| match u32::try_from(fee) {
+        Ok(wire_fee) => Ok(wire_fee),
+        Err(_) if !enforce_wire_fee_limit => Ok(0),
+        Err(_) => Err(SettledSupplementSegmentError::PayloadIntegrity(
+            "supplement compact transaction fee exceeds u32".to_owned(),
+        )),
+    })
 }
 
 fn validate_transparent_supplement_order(
@@ -955,7 +984,7 @@ fn validate_transparent_supplement_wire_fees(
     transparent_supplement: &[CompactTransparentSupplementTx],
 ) -> Result<(), SettledSupplementSegmentError> {
     for sup_tx in transparent_supplement {
-        fee_to_wire_u32(sup_tx.fee_zat)?;
+        fee_to_wire_u32(sup_tx.fee_zat, true)?;
     }
     Ok(())
 }

@@ -817,6 +817,23 @@ impl<S: PositionalByteSource> SettledShieldedSegmentReader<S> {
         self.read_projected_range_inner(range, order, selection, true)
     }
 
+    /// Reads and projects `CompactBlock` frames across `range` with explicit
+    /// `enforce_wire_fee_limit` control.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SettledShieldedSegmentError`] on height, I/O, wire-fee, or
+    /// integrity errors.
+    pub fn read_projected_range_with_wire_fee_limit(
+        &self,
+        range: BlockHeightRange,
+        order: HeightOrder,
+        selection: ShieldedProjectionSelection,
+        enforce_wire_fee_limit: bool,
+    ) -> Result<Vec<EncodedBlock>, SettledShieldedSegmentError> {
+        self.read_projected_range_inner(range, order, selection, enforce_wire_fee_limit)
+    }
+
     fn read_projected_range_inner(
         &self,
         range: BlockHeightRange,

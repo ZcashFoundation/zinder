@@ -3026,14 +3026,16 @@ fn encode_live_unary_compact_block(
     let cb = decode_compact_block_artifact(cb_bytes).map_err(|err| {
         PostgresStoreError::corrupt(ArtifactFamily::CompactBlock, err.to_string())
     })?;
-    for tx in cb.transactions() {
-        if let Some(fee) = tx.data.fee_zat
-            && u32::try_from(fee).is_err()
-        {
-            return Err(PostgresStoreError::corrupt(
-                ArtifactFamily::CompactBlock,
-                "compact transaction fee exceeds u32",
-            ));
+    if selection.enforce_wire_fee_limit {
+        for tx in cb.transactions() {
+            if let Some(fee) = tx.data.fee_zat
+                && u32::try_from(fee).is_err()
+            {
+                return Err(PostgresStoreError::corrupt(
+                    ArtifactFamily::CompactBlock,
+                    "compact transaction fee exceeds u32",
+                ));
+            }
         }
     }
     let transparent = zinder_segments::supplement::transparent_supplement_from_compact(&cb);
