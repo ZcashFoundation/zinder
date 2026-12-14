@@ -276,14 +276,13 @@ impl PostgresSpentOutputWriter {
         let fence_step =
             (lease_renewal_interval(self.lease_ttl) / 8).min(self.pool.statement_timeout());
         let rows_written = run.records().len();
-        let deadline = self
+        let budget = self
             .pool
             .statement_timeout()
             .saturating_mul(COMMIT_STATEMENTS)
             .saturating_add(COMMIT_RESPONSE_GRACE);
-        let commit = self
-            .pool
-            .with_write_transaction(COMMIT_OPERATION, move |txn| {
+        self.pool
+            .with_bounded_write_transaction(COMMIT_OPERATION, budget, move |txn| {
                 Box::pin(async move {
                     check_run_fits(&txn, &schema, &run, None).await?;
                     insert_run(&txn, &schema, &run).await?;
@@ -298,14 +297,8 @@ impl PostgresSpentOutputWriter {
                     check_run_fits(&txn, &schema, &run, Some(first.height)).await?;
                     Ok((txn, ()))
                 })
-            });
-        // Dropping the transaction at the deadline discards its connection,
-        // so a commit never lands on a connection the pool reuses.
-        tokio::time::timeout(deadline, commit).await.map_err(|_| {
-            PostgresStoreError::WriteDeadlineElapsed {
-                operation: COMMIT_OPERATION,
-            }
-        })??;
+            })
+            .await?;
         Ok(Some(SpentOutputCommit {
             recorded_through: last.height,
             rows_written,

@@ -2642,7 +2642,7 @@ async fn release_writer_fence(
     let schema = pool.schema_name().to_owned();
     let owner_id = owner_id.to_owned();
     let term = u64_to_i64(lease_term, "lease_term")?;
-    let release = pool.with_write_transaction(OPERATION, move |txn| {
+    pool.with_bounded_write_transaction(OPERATION, WRITER_LEASE_RELEASE_TIMEOUT, move |txn| {
         Box::pin(async move {
             txn.execute_typed(
                 &format!(
@@ -2665,12 +2665,8 @@ async fn release_writer_fence(
             .map_err(|err| PostgresStoreError::sql("releasing PostgreSQL writer leases", &err))?;
             Ok((txn, ()))
         })
-    });
-    tokio::time::timeout(WRITER_LEASE_RELEASE_TIMEOUT, release)
-        .await
-        .map_err(|_| PostgresStoreError::WriteDeadlineElapsed {
-            operation: OPERATION,
-        })?
+    })
+    .await
 }
 
 struct LiveTailPrune {

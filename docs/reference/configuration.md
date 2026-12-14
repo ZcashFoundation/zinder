@@ -453,8 +453,15 @@ See [Tree-state densification](../architecture/chain-ingestion.md#tree-state-den
 
 `storage.postgres.statement_timeout_ms`
 (`ZINDER_STORAGE__POSTGRES__STATEMENT_TIMEOUT_MS`) defaults to 15,000 ms.
-Explicit PostgreSQL read transactions apply this value with
-`SET LOCAL statement_timeout` at the start of the transaction.
+Explicit PostgreSQL transactions use `SET LOCAL statement_timeout` to
+limit each statement.
+
+For ordinary writes, including live appends and replacements, the client
+allows this timeout plus one second for the whole transaction, from pool
+checkout through `COMMIT`. The default is 16 seconds. If the deadline
+expires, Zinder discards the connection. PostgreSQL may have committed the
+write even if the acknowledgement never arrived, so the pool does not
+replay it.
 
 Eligible reads can use a single statement when the executing backend already
 enforces a positive timeout at or below the Zinder setting. If the backend

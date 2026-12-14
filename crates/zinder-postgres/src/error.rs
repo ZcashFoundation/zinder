@@ -333,7 +333,21 @@ impl PostgresStoreError {
         }
     }
 
+    pub(crate) fn handshake(operation: &'static str, error: &tokio_postgres::Error) -> Self {
+        match error.code() {
+            Some(&SqlState::INVALID_PASSWORD | &SqlState::INVALID_AUTHORIZATION_SPECIFICATION) => {
+                Self::admission("POSTGRES_AUTHENTICATION_FAILED")
+            }
+            Some(&SqlState::INVALID_CATALOG_NAME) => Self::admission("POSTGRES_DATABASE_NOT_FOUND"),
+            Some(&SqlState::INSUFFICIENT_PRIVILEGE) => Self::admission("POSTGRES_CONNECT_DENIED"),
+            _ => Self::sql(operation, error),
+        }
+    }
+
     pub(crate) fn sql(operation: &'static str, error: &tokio_postgres::Error) -> Self {
+        if error.code() == Some(&SqlState::INSUFFICIENT_PRIVILEGE) {
+            return Self::admission(format!("POSTGRES_PERMISSION_DENIED during {operation}"));
+        }
         if error.is_closed()
             || std::error::Error::source(error)
                 .and_then(<dyn std::error::Error>::downcast_ref::<std::io::Error>)
@@ -423,6 +437,8 @@ impl PostgresStoreError {
                 | Self::Tls { .. }
                 | Self::AdmissionRefused { .. }
                 | Self::NetworkUpgradeScheduleConflict { .. }
+                // An unacknowledged commit can leave the writer's in-memory sequence stale.
+                | Self::WriteDeadlineElapsed { .. }
                 | Self::WriterFenceLost { .. }
                 | Self::ArtifactCorrupt { .. }
         )
@@ -441,7 +457,11 @@ mod tests {
             detail: String::new(),
         };
         assert!(sql("08006").is_connection_failure());
-        assert!(sql("57P03").is_connection_failure());
+        for code in ["57P01", "57P03"] {
+            let restart = sql(code);
+            assert!(restart.is_connection_failure());
+            assert!(!restart.is_fatal_for_reader() && !restart.is_fatal_for_writer());
+        }
         assert!(!sql("28P01").is_connection_failure());
         assert!(!sql("42P01").is_connection_failure());
         assert!(!sql("57014").is_connection_failure());
