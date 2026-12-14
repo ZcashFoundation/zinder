@@ -114,3 +114,55 @@ async fn a_batch_replay_read_skips_the_segments_and_blocks_between_sparse_height
     assert_batch_reads(&snapshot, &heights, &hashes).await?;
     env.cleanup().await
 }
+
+/// A live-tail block below settled blocks of its segment, as a prune that
+/// skipped a locked row leaves, does not widen the settled sections whose
+/// headers the read loads.
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn a_live_block_below_settled_blocks_leaves_their_sections_readable() -> Result<()> {
+    let env = PostgresTestEnv::setup("mixed_replay").await?;
+    let activations = sample_regtest_upgrade_activations();
+    let (mut writer, _) = sealed_chain(&env, &activations).await?;
+    // Appending through block 234 settles and seals blocks 193 through 224,
+    // which the live tail keeps as the newest sealed span.
+    let blocks = build_synthetic_chain(activations.network(), 234, 7, false)?;
+    let hashes = blocks
+        .iter()
+        .map(|block| block.facts.block_header.block_hash)
+        .collect::<Vec<_>>();
+    for block in blocks.into_iter().skip(200) {
+        let settled = block.facts.block_header.height.value() - 8;
+        let settled_hash = hashes[usize::try_from(settled)? - 1];
+        writer
+            .commit_live_append(
+                LiveAppendCommit {
+                    block,
+                    subtree_roots: Vec::new(),
+                    settled_tip: BlockId::new(BlockHeight::new(settled), settled_hash),
+                    created_at: UnixTimestampMillis::new(1_700_000_001_000),
+                },
+                &activations,
+            )
+            .await?;
+    }
+    assert_eq!(writer.sealed_tip_height(), BlockHeight::new(224));
+    execute(
+        &env,
+        "DELETE FROM {schema}.live_tail_block WHERE height BETWEEN 194 AND 224",
+    )
+    .await?;
+    assert_eq!(
+        env.count_query("SELECT COUNT(*) FROM {schema}.live_tail_block WHERE height = 193")
+            .await?,
+        1,
+        "block 193 stays in the live tail"
+    );
+    let (_reader, snapshot, _) =
+        PostgresCanonicalReader::open(env.reader_config(activations.network(), false)).await?;
+
+    // Block 193 is read from the live tail, and 208 and 222 share a settled
+    // section whose headers the read must load.
+    assert_batch_reads(&snapshot, &[193, 208, 222], &hashes).await?;
+    env.cleanup().await
+}

@@ -1769,27 +1769,19 @@ impl PostgresCanonicalSnapshot {
         if retained_heights.is_empty() {
             return Ok(vec![None; heights.len()]);
         }
-        let (settled_tip, descriptors, live_map, headers_map) =
-            self.load_replay_facts_sources(&retained_heights).await?;
+        let sources = self.load_replay_facts_sources(&retained_heights).await?;
 
         let mut facts_map: HashMap<BlockHeight, CanonicalBlockFacts> =
             HashMap::with_capacity(retained_heights.len());
-        let mut needed_settled = Vec::new();
-        for &h in &retained_heights {
-            if let Some(raw_replay) = live_map.get(&h) {
-                let _ = facts_map.insert(h, decode_canonical_replay_for_block(raw_replay)?);
-            } else if h <= settled_tip {
-                needed_settled.push(h);
-            }
+        for (&h, raw_replay) in &sources.live {
+            let _ = facts_map.insert(h, decode_canonical_replay_for_block(raw_replay)?);
         }
-        needed_settled.sort_unstable();
-        needed_settled.dedup();
-        if !needed_settled.is_empty() {
+        if !sources.settled.is_empty() {
             read_settled_facts_into_map(
                 &self.shared,
-                &descriptors,
-                &headers_map,
-                &needed_settled,
+                &sources.descriptors,
+                &sources.headers,
+                &sources.settled,
                 &mut facts_map,
             )
             .await?;
@@ -1839,10 +1831,20 @@ impl PostgresCanonicalSnapshot {
                         let raw: Vec<u8> = row.get(1);
                         let _ = live.insert(h, raw);
                     }
+                    let settled = settled_replay_heights(&retained_owned, &live, sealed_tip);
                     let header_heights =
-                        collect_replay_header_heights(&descriptors, &retained_owned, sealed_tip);
-                    let hdrs = load_headers_map_for_heights(&txn, &schema, &header_heights).await?;
-                    Ok((txn, (sealed_tip, descriptors, live, hdrs)))
+                        collect_replay_header_heights(&descriptors, &settled, sealed_tip);
+                    let headers =
+                        load_headers_map_for_heights(&txn, &schema, &header_heights).await?;
+                    Ok((
+                        txn,
+                        ReplayFactsSources {
+                            descriptors,
+                            live,
+                            settled,
+                            headers,
+                        },
+                    ))
                 })
             })
             .await
@@ -3571,12 +3573,33 @@ type BlockBlobSources = (
     HashMap<BlockHeight, Vec<u8>>,
 );
 
-type ReplayFactsSources = (
-    BlockHeight,
-    Vec<SettledSegmentDescriptor>,
-    HashMap<BlockHeight, Vec<u8>>,
-    HashMap<BlockHeight, BlockHeaderArtifact>,
-);
+/// What a batch replay reads, planned in one transaction.
+struct ReplayFactsSources {
+    descriptors: Vec<SettledSegmentDescriptor>,
+    /// Canonical replay bytes of the requested heights the live tail holds.
+    live: HashMap<BlockHeight, Vec<u8>>,
+    /// The sorted heights read from settled segments, which the headers
+    /// cover with the sections between them.
+    settled: Vec<BlockHeight>,
+    headers: HashMap<BlockHeight, BlockHeaderArtifact>,
+}
+
+/// Returns the sorted `retained` heights at or below `sealed_tip` that `live`
+/// does not hold, which a batch replay reads from settled segments.
+fn settled_replay_heights(
+    retained: &[BlockHeight],
+    live: &HashMap<BlockHeight, Vec<u8>>,
+    sealed_tip: BlockHeight,
+) -> Vec<BlockHeight> {
+    let mut settled = retained
+        .iter()
+        .copied()
+        .filter(|height| *height <= sealed_tip && !live.contains_key(height))
+        .collect::<Vec<_>>();
+    settled.sort_unstable();
+    settled.dedup();
+    settled
+}
 
 struct CompactBlockAssemblyInput {
     range: BlockHeightRange,
@@ -3603,14 +3626,14 @@ async fn load_headers_map_for_range(
     load_headers_map_for_heights(txn, schema, &heights).await
 }
 
-/// Returns `retained_heights` and every height a settled section read
+/// Returns `settled_heights` and every height a settled section read
 /// decodes between them.
 fn collect_replay_header_heights(
     descriptors: &[SettledSegmentDescriptor],
-    retained_heights: &[BlockHeight],
+    settled_heights: &[BlockHeight],
     settled_tip: BlockHeight,
 ) -> Vec<i64> {
-    let mut requested = retained_heights.to_vec();
+    let mut requested = settled_heights.to_vec();
     requested.sort_unstable();
     requested.dedup();
     let mut expanded = requested.clone();
