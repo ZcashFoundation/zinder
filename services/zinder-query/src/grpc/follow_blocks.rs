@@ -27,8 +27,11 @@ use zinder_proto::{
 use zinder_store::{ArtifactFamily, ChainEventStreamFamily, HeightOrder, StreamTokenAuthenticator};
 
 use super::{
-    chain_view_freshness::writer_freshness_message, encode::build_block_id_message,
-    status_from_query_error, writer_reads::WriterReads,
+    chain_view_freshness::writer_freshness_message,
+    compact_block_stream_limit::{CompactBlockStreamLimit, CompactBlockStreamSlot},
+    encode::build_block_id_message,
+    status_from_query_error,
+    writer_reads::WriterReads,
 };
 use crate::{QueryError, WalletQueryApi};
 
@@ -221,16 +224,30 @@ struct Follower<Q> {
     query_api: Q,
     authenticator: StreamTokenAuthenticator,
     idle_interval: Duration,
+    stream_slots: CompactBlockStreamLimit,
 }
+
+/// One pass's steps and the compact-block stream slot it holds until they
+/// are delivered.
+type FollowPass = (Vec<chain::FollowBlocksStep>, CompactBlockStreamSlot);
 
 /// Opens a follow stream.
 ///
 /// A caller whose position no trusted point reaches fails here when the open
 /// pass proves it, and otherwise receives the same refusal as the stream's
 /// last item.
+///
+/// Each pass holds one of `stream_slots` from its first read until its steps
+/// are queued, so an idle stream holds none. Opening fails when every slot is
+/// taken, and a later pass waits for one.
+#[allow(
+    clippy::significant_drop_tightening,
+    reason = "the first pass's stream slot stays taken until its steps are queued"
+)]
 pub(super) async fn open_follow_blocks<Q>(
     query_api: Q,
     request: FollowRequest,
+    stream_slots: CompactBlockStreamLimit,
 ) -> Result<ReceiverStream<FollowStepResult>, QueryError>
 where
     Q: WalletQueryApi + WriterReads + Clone + 'static,
@@ -256,10 +273,12 @@ where
             reason: "checkpoint was issued for the other follow family",
         });
     }
+    let slot = stream_slots.try_open()?;
     let follower = Follower {
         query_api,
         authenticator,
         idle_interval: request.idle_interval,
+        stream_slots,
     };
     let publications = follower.query_api.subscribe_publications();
     let mut position = FollowPosition {
@@ -267,9 +286,12 @@ where
         last_settled: None,
         unresolved_waits: 0,
     };
-    let first_steps = follower.next_pass(&mut position).await?;
+    let first_steps = slot
+        .clone()
+        .hold_during(follower.next_pass(&mut position))
+        .await?;
     let (sender, receiver) = mpsc::channel(FOLLOW_STEP_BUFFER);
-    tokio::spawn(follower.run(position, first_steps, publications, sender));
+    tokio::spawn(follower.run(position, (first_steps, slot), publications, sender));
     Ok(ReceiverStream::new(receiver))
 }
 
@@ -278,16 +300,22 @@ where
     Q: WalletQueryApi + WriterReads + Clone + 'static,
 {
     /// Delivers steps until the client leaves or the stream fails.
+    #[allow(
+        clippy::significant_drop_tightening,
+        reason = "each pass's stream slot stays taken until its steps are queued"
+    )]
     async fn run(
         self,
         mut position: FollowPosition,
-        mut steps: Vec<chain::FollowBlocksStep>,
+        mut pass: FollowPass,
         mut publications: Option<watch::Receiver<()>>,
         sender: mpsc::Sender<FollowStepResult>,
     ) {
         let mut last_step_at = Instant::now();
         loop {
+            let (steps, slot) = pass;
             if steps.is_empty() {
+                drop(slot);
                 let idle_at = last_step_at + self.idle_interval;
                 tokio::select! {
                     () = sender.closed() => return,
@@ -300,15 +328,24 @@ where
                     () = next_publication(&mut publications) => {}
                 }
             } else {
-                for step in std::mem::take(&mut steps) {
+                for step in steps {
                     if sender.send(Ok(step)).await.is_err() {
                         return;
                     }
                 }
+                drop(slot);
                 last_step_at = Instant::now();
             }
-            match self.next_pass(&mut position).await {
-                Ok(next_steps) => steps = next_steps,
+            let slot = tokio::select! {
+                () = sender.closed() => return,
+                slot = self.stream_slots.open() => slot,
+            };
+            match slot
+                .clone()
+                .hold_during(self.next_pass(&mut position))
+                .await
+            {
+                Ok(next_steps) => pass = (next_steps, slot),
                 Err(error) => {
                     let _ignored = sender.send(Err(status_from_query_error(&error))).await;
                     return;

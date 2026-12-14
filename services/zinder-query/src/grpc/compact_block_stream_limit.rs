@@ -1,4 +1,5 @@
-//! Bound on concurrent native `CompactBlocksInRange` streams.
+//! Bound on concurrent native compact-block streams: `CompactBlocksInRange`
+//! and the passes of `FollowBlocks`.
 
 use std::{future::Future, num::NonZeroU32, sync::Arc};
 
@@ -6,8 +7,8 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::QueryError;
 
-/// Counter of `CompactBlocksInRange` streams refused because every slot was
-/// taken.
+/// Counter of `CompactBlocksInRange` and `FollowBlocks` streams refused
+/// because every slot was taken.
 const STREAM_REFUSALS_COUNTER: &str = "zinder_query_compact_block_range_stream_refusals_total";
 
 /// Default number of `CompactBlocksInRange` streams one adapter serves at
@@ -57,6 +58,19 @@ impl CompactBlockStreamLimit {
             _permit: Arc::new(permit),
         })
     }
+
+    /// Takes a slot for one stream, waiting until one is free.
+    pub(super) async fn open(&self) -> CompactBlockStreamSlot {
+        let permit = loop {
+            // The limit never closes its semaphore, so acquiring only waits.
+            if let Ok(permit) = Arc::clone(&self.slots).acquire_owned().await {
+                break permit;
+            }
+        };
+        CompactBlockStreamSlot {
+            _permit: Arc::new(permit),
+        }
+    }
 }
 
 /// One open stream's slot, returned to the limit when the last clone drops.
@@ -92,8 +106,8 @@ pub(crate) fn describe_metrics() {
     metrics::describe_counter!(
         STREAM_REFUSALS_COUNTER,
         metrics::Unit::Count,
-        "Native CompactBlocksInRange streams refused because the adapter already \
-         serves its limit of open streams."
+        "Native CompactBlocksInRange and FollowBlocks streams refused because the \
+         adapter already serves its limit of open compact-block streams."
     );
 }
 

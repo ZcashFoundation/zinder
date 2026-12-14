@@ -4,7 +4,7 @@
 //! and readers measure its age with the same clock in the query that reads
 //! it, so writer and reader clocks never meet.
 
-use std::time::{Duration, UNIX_EPOCH};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use tokio_postgres::types::Type;
 use zinder_core::{BlockHash, BlockHeight, BlockId, ChainFreshness, UpstreamHeights};
@@ -29,8 +29,9 @@ impl PostgresWriterFreshnessPublisher {
     /// the row was written.
     ///
     /// The row stores the observation time as the database's statement time
-    /// minus `age`. A publication from an older lease term never replaces one
-    /// from a newer term.
+    /// minus `age` plus the time this call waited before sending the
+    /// statement, such as for a pool connection. A publication from an older
+    /// lease term never replaces one from a newer term.
     pub async fn publish(
         &self,
         freshness: &ChainFreshness,
@@ -77,10 +78,13 @@ impl PostgresWriterFreshnessPublisher {
             .map(|height| i64::from(height.value()));
         let owner_id = self.owner_id.clone();
         let lease_term = u64_to_i64(self.lease_term, "lease_term")?;
-        let age_secs = age.as_secs_f64();
+        let called_at = Instant::now();
         self.pool
             .with_write_transaction(OPERATION, move |txn| {
                 Box::pin(async move {
+                    // Age the observation through every wait before the
+                    // statement, so readers never see it younger than it is.
+                    let age_secs = age.saturating_add(called_at.elapsed()).as_secs_f64();
                     let rows = txn
                         .execute_typed(
                             &sql,

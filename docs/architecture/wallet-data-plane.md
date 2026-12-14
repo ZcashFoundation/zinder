@@ -255,7 +255,9 @@ Apply each step's effects and save its checkpoint in one transaction, then resum
 
 On every pass, the server checks the caller's last block against the current chain. A block still on the chain continues the stream above it. A block a reorg displaced is looked up in the displaced-block archive and walked back to the first ancestor still on the chain, which the `Rewind` names, so the same rewind arrives after a restart from a saved checkpoint as on a live stream. A block above this reader's visible tip, as after a failover to a lagging replica, waits until the reader reaches it. A block that is neither on the chain nor in the archive gets two more passes, for a reader that has not yet reached the epoch that issued it. When the archive no longer reaches the common ancestor, or those passes do not resolve the block, the stream fails with `FAILED_PRECONDITION` and `RESNAPSHOT_REQUIRED`, at open or as its last item, and the consumer rebuilds its state from a fresh snapshot.
 
-The `SETTLED` family sends only blocks at or below the settled tip and never rewinds. If a block it sent leaves the chain, it ends with `RESNAPSHOT_REQUIRED`. `zinder-client` exposes the stream as `RemoteChainIndex::follow_blocks`, which also fails with `IndexerError::MalformedResponse` when the server sends a block that does not extend the last one, a rewind that does not go below it, or a settled tip above it.
+The `SETTLED` family sends only blocks at or below the settled tip and never rewinds. If a block it sent leaves the chain, it ends with `RESNAPSHOT_REQUIRED`. `zinder-client` exposes the stream as `RemoteChainIndex::follow_blocks`, which also fails with `IndexerError::MalformedResponse` when the server sends a block that does not extend the last one, a rewind that does not go below it, or a settled tip above it. Only the first block after a rewind below the caller's first height may skip ahead, and only to that height.
+
+Each pass holds one of the process's compact-block stream places, described under [compact blocks](#compact-blocks), while it reads and sends its blocks, so a quiet stream holds none. A stream that opens while every place is taken fails with `RESOURCE_EXHAUSTED` and `COMPACT_BLOCK_STREAM_LIMIT_REACHED`, and a later pass waits for a place. An open stream also counts against its client's block-range quota until it closes, and an excess stream fails with `UNAVAILABLE` and `BLOCK_RANGE_ADMISSION_REFUSED`.
 
 ## Full blocks
 
@@ -279,7 +281,7 @@ Every native `ChainView`, every chain event, and every `Idle` step of `FollowBlo
 | --- | --- |
 | `CURRENT` | Ready, and the node has no block the writer has not committed. |
 | `CATCHING_UP` | Committing, but the node reports blocks the writer has not committed, or the node reports that it is still syncing from its peers. |
-| `AWAITING_REPLACEMENT` | The writer has not yet confirmed that its node still holds the stored tip, as after switching to a node whose chain diverged from it. |
+| `AWAITING_REPLACEMENT` | The writer has not yet confirmed that its node still holds the stored tip: while it starts, while it replaces a tip its node abandoned, or after it switches to another node. |
 | `DISCONNECTED` | The writer cannot reach its node, or the node lacks a required capability. |
 | `PARKED` | The writer stopped committing and needs an operator, as after a reorg deeper than its window or below an upgrade this build cannot decode. |
 | `UNKNOWN` | No writer observation, or one older than 20 seconds, twice the `Idle` interval. |

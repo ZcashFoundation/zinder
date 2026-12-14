@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use futures_util::stream::try_unfold;
 use tonic::{Request, Streaming};
-use zinder_core::{BlockId, ChainFreshness, CompactBlock};
+use zinder_core::{BlockHeight, BlockId, ChainFreshness, CompactBlock};
 use zinder_proto::{
     v1::chain::{self, follow_blocks_step::Step},
     wire::decode_chain_freshness,
@@ -75,6 +75,7 @@ impl RemoteChainIndex {
         let admitted = self
             .require_capabilities_channel(&[Capability::FollowBlocks])
             .await?;
+        let progress = FollowProgress::new(family, &start);
         let request = chain::FollowBlocksRequest {
             start: Some(match start {
                 FollowStart::Height(height) => {
@@ -94,11 +95,7 @@ impl RemoteChainIndex {
             .map_err(|status| self.map_status_for_slot(admitted.slot(), status))?;
         let state = FollowState {
             wire: response.into_inner(),
-            progress: FollowProgress {
-                family,
-                last: None,
-                after_rewind: false,
-            },
+            progress,
             index: self.clone(),
             slot: Arc::clone(admitted.slot()),
         };
@@ -134,13 +131,33 @@ struct FollowState {
 /// The stream's contract as far as the client can check it: blocks extend
 /// the last applied block, a rewind goes below it, and a settled tip never
 /// passes it.
+///
+/// The server never sends a block below the caller's first height, so a
+/// rewind below that height resumes at it. A height start names that height.
+/// A checkpoint resume hides it, so the first height is at most the lowest
+/// block this stream applied, and it is known once a rewind skips up to it.
 struct FollowProgress {
     family: FollowFamily,
+    first_height: Option<BlockHeight>,
+    lowest_applied: Option<BlockHeight>,
     last: Option<BlockId>,
     after_rewind: bool,
 }
 
 impl FollowProgress {
+    const fn new(family: FollowFamily, start: &FollowStart) -> Self {
+        Self {
+            family,
+            first_height: match start {
+                FollowStart::Height(height) => Some(*height),
+                FollowStart::Checkpoint(_) => None,
+            },
+            lowest_applied: None,
+            last: None,
+            after_rewind: false,
+        }
+    }
+
     fn accept(&mut self, message: chain::FollowBlocksStep) -> Result<FollowStep, IndexerError> {
         let step = message.step.ok_or_else(|| {
             IndexerError::malformed("follow_blocks_step.step", "field is missing")
@@ -168,16 +185,26 @@ impl FollowProgress {
     }
 
     /// Whether `block` continues the stream: the block after the last one
-    /// links to it, and the first block after a rewind below the stream's
-    /// first height starts at that height, above the fork point.
+    /// links to it, and only the first block after a rewind below the
+    /// caller's first height skips, landing on that height.
     fn continues_with(&self, block: &CompactBlock) -> bool {
+        let height = block.height();
         let Some(last) = self.last else {
-            return true;
+            return self.first_height.is_none_or(|first| height == first);
         };
-        if last.height.next() == Some(block.height()) {
-            return block.previous_block_hash() == last.hash;
+        let links = last.height.next() == Some(height) && block.previous_block_hash() == last.hash;
+        if !self.after_rewind {
+            return links;
         }
-        self.after_rewind && block.height() > last.height
+        match self.first_height {
+            Some(first) if last.height.next().is_some_and(|next| next < first) => height == first,
+            Some(_) => links,
+            None => {
+                links
+                    || (last.height.next().is_some_and(|next| height > next)
+                        && self.lowest_applied.is_none_or(|lowest| height <= lowest))
+            }
+        }
     }
 
     fn apply(&mut self, apply: chain::FollowBlocksApply) -> Result<FollowStep, IndexerError> {
@@ -190,7 +217,15 @@ impl FollowProgress {
                 "block does not extend the last applied block",
             ));
         }
-        self.last = Some(BlockId::new(block.height(), block.block_hash()));
+        let height = block.height();
+        if self.after_rewind && self.last.and_then(|last| last.height.next()) != Some(height) {
+            self.first_height = Some(height);
+        }
+        self.lowest_applied = Some(
+            self.lowest_applied
+                .map_or(height, |lowest| lowest.min(height)),
+        );
+        self.last = Some(BlockId::new(height, block.block_hash()));
         self.after_rewind = false;
         Ok(FollowStep::Apply {
             block,
@@ -209,9 +244,12 @@ impl FollowProgress {
             ));
         }
         let fork_point = block_id_from_message(rewind.fork_point)?;
-        if self
-            .last
-            .is_some_and(|last| fork_point.height >= last.height)
+        // A height start has applied nothing to rewind until its first block.
+        let nothing_to_rewind = self.last.is_none() && self.first_height.is_some();
+        if nothing_to_rewind
+            || self
+                .last
+                .is_some_and(|last| fork_point.height >= last.height)
         {
             return Err(IndexerError::malformed(
                 "follow_blocks_rewind.fork_point",
@@ -309,12 +347,33 @@ mod tests {
         chain::FollowBlocksStep { step: Some(step) }
     }
 
+    /// Progress for a checkpoint resume, which hides the caller's first
+    /// height.
     const fn progress(family: FollowFamily) -> FollowProgress {
         FollowProgress {
             family,
+            first_height: None,
+            lowest_applied: None,
             last: None,
             after_rewind: false,
         }
+    }
+
+    const fn from_height(height: u32) -> FollowProgress {
+        FollowProgress::new(
+            FollowFamily::Visible,
+            &FollowStart::Height(BlockHeight::new(height)),
+        )
+    }
+
+    fn apply_chain(
+        follow: &mut FollowProgress,
+        heights: std::ops::RangeInclusive<u8>,
+    ) -> Result<(), IndexerError> {
+        for height in heights {
+            follow.accept(apply(u32::from(height), height, height - 1))?;
+        }
+        Ok(())
     }
 
     fn malformed_field(outcome: &Result<FollowStep, IndexerError>) -> Option<&'static str> {
@@ -381,6 +440,62 @@ mod tests {
             "only the first block after a rewind may start above the fork point"
         );
         follow.accept(apply(6, 16, 15))?;
+        Ok(())
+    }
+
+    #[test]
+    fn a_block_after_a_rewind_never_skips_above_the_first_height() -> Result<(), IndexerError> {
+        for mut follow in [from_height(5), progress(FollowFamily::Visible)] {
+            apply_chain(&mut follow, 5..=9)?;
+            follow.accept(rewind(6, 6))?;
+            assert_eq!(
+                malformed_field(&follow.accept(apply(8, 18, 17))),
+                Some("follow_blocks_apply.block"),
+                "height 7 is above the first height, so the branch resumes there"
+            );
+            follow.accept(apply(7, 17, 6))?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_height_start_begins_and_resumes_at_its_height() -> Result<(), IndexerError> {
+        let mut follow = from_height(5);
+        assert_eq!(
+            malformed_field(&follow.accept(rewind(4, 4))),
+            Some("follow_blocks_rewind.fork_point"),
+            "nothing is applied yet"
+        );
+        assert_eq!(
+            malformed_field(&follow.accept(apply(6, 6, 5))),
+            Some("follow_blocks_apply.block")
+        );
+        apply_chain(&mut follow, 5..=6)?;
+        follow.accept(rewind(2, 2))?;
+        for below_or_past in [apply(3, 13, 2), apply(6, 16, 15)] {
+            assert_eq!(
+                malformed_field(&follow.accept(below_or_past)),
+                Some("follow_blocks_apply.block")
+            );
+        }
+        follow.accept(apply(5, 15, 14))?;
+        Ok(())
+    }
+
+    #[test]
+    fn a_resumed_stream_learns_its_first_height_from_a_skip() -> Result<(), IndexerError> {
+        let mut follow = progress(FollowFamily::Visible);
+        follow.accept(rewind(2, 2))?;
+        follow.accept(apply(7, 7, 6))?;
+        follow.accept(apply(8, 8, 7))?;
+        follow.accept(rewind(3, 3))?;
+        for off_the_first_height in [apply(4, 14, 3), apply(8, 18, 17), apply(6, 16, 15)] {
+            assert_eq!(
+                malformed_field(&follow.accept(off_the_first_height)),
+                Some("follow_blocks_apply.block")
+            );
+        }
+        follow.accept(apply(7, 17, 16))?;
         Ok(())
     }
 

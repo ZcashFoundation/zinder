@@ -889,6 +889,7 @@ where
                 network: self.server_info_network()?,
                 idle_interval: self.follow_idle_interval,
             },
+            self.compact_block_streams.clone(),
         )
         .await
         .map(|steps| self.server_stream(Box::pin(steps) as FollowBlocksStream))

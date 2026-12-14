@@ -294,6 +294,7 @@ async fn run_postgres_live_loop(
     let mempool_ready_signal =
         mempool_ready_signal.following_node_endpoints(params.nodes.subscribe_switches());
     let (epoch_tx, epoch_rx) = watch::channel(writer.visible_epoch());
+    let (tip_evidence, tip_confirmation) = PostgresTipEvidence::new(params.nodes);
     let mempool_source = params.nodes.mempool_source(
         params
             .command_config
@@ -316,7 +317,7 @@ async fn run_postgres_live_loop(
     let freshness = publish_postgres_freshness(
         writer.writer_freshness_publisher(),
         params.readiness,
-        epoch_rx.clone(),
+        (epoch_rx.clone(), tip_confirmation),
     );
     let fees = refresh_postgres_standard_fees(
         fee_publisher,
@@ -334,6 +335,7 @@ async fn run_postgres_live_loop(
             params.cancel,
             &epoch_tx,
         ),
+        tip_evidence,
     );
     let follow_outcome = tokio::select! {
         outcome = async { tokio::select! {
@@ -415,13 +417,90 @@ async fn stop_background_pass(
     }
 }
 
+/// The follower's evidence that the active node endpoint's best chain holds
+/// the visible tip.
+pub(crate) struct PostgresTipEvidence {
+    confirmed: watch::Sender<bool>,
+    switches: watch::Receiver<usize>,
+}
+
+impl PostgresTipEvidence {
+    /// Builds unconfirmed evidence and the freshness publisher's view of it.
+    pub(crate) fn new(nodes: &NodeSet<IngestNodeEndpoint>) -> (Self, PostgresTipConfirmation) {
+        let (confirmed, evidence) = watch::channel(false);
+        (
+            Self {
+                confirmed,
+                switches: nodes.subscribe_switches(),
+            },
+            PostgresTipConfirmation {
+                evidence,
+                switches: nodes.subscribe_switches(),
+                switched: false,
+            },
+        )
+    }
+
+    /// Starts a node observation that only the endpoint active now can
+    /// answer.
+    fn observe(&mut self) {
+        self.switches.mark_unchanged();
+    }
+
+    /// Records that the observed endpoint holds the visible tip, unless the
+    /// node set switched endpoints since the observation started.
+    fn confirm(&self) {
+        // The borrow blocks a switch until the evidence is sent, so the
+        // publisher sees any later switch after this confirmation.
+        let active = self.switches.borrow();
+        if !active.has_changed() {
+            self.confirmed.send_replace(true);
+        }
+        drop(active);
+    }
+
+    /// Records that the node's best chain may have abandoned the visible tip.
+    fn withdraw(&self) {
+        self.confirmed.send_replace(false);
+    }
+}
+
+/// The freshness publisher's view of [`PostgresTipEvidence`]: a
+/// confirmation counts until the node set switches endpoints.
+pub(crate) struct PostgresTipConfirmation {
+    evidence: watch::Receiver<bool>,
+    switches: watch::Receiver<usize>,
+    switched: bool,
+}
+
+impl PostgresTipConfirmation {
+    /// Whether the follower confirmed the visible tip on the active
+    /// endpoint.
+    pub(crate) fn tip_confirmed(&mut self) -> bool {
+        // The borrow blocks a switch while the evidence is read.
+        let active = self.switches.borrow_and_update();
+        if active.has_changed() {
+            self.evidence.mark_unchanged();
+            self.switched = true;
+        }
+        let evidence = self.evidence.borrow_and_update();
+        if evidence.has_changed() {
+            self.switched = false;
+        }
+        let confirmed = !self.switched && *evidence;
+        drop(evidence);
+        drop(active);
+        confirmed
+    }
+}
+
 /// Publishes the writer's freshness attestation for its readers once per
 /// cadence, so a running writer's attestation never ages past one cadence
 /// plus a database round trip.
 async fn publish_postgres_freshness(
     publisher: PostgresWriterFreshnessPublisher,
     readiness: &ComposedReadiness,
-    epochs: watch::Receiver<ChainEpoch>,
+    (epochs, mut tip_confirmation): (watch::Receiver<ChainEpoch>, PostgresTipConfirmation),
 ) {
     let mut cadence = tokio::time::interval(POSTGRES_FRESHNESS_CADENCE);
     cadence.set_missed_tick_behavior(MissedTickBehavior::Delay);
@@ -435,9 +514,7 @@ async fn publish_postgres_freshness(
             upstream_tip.as_ref().map_or_default(|upstream_tip| {
                 upstream_heights(upstream_tip.committed_height, upstream_tip.estimated_height)
             }),
-            // This writer leaves its tip unconfirmed only while it holds below
-            // an undecodable upgrade, which its admission reports as parked.
-            true,
+            tip_confirmation.tip_confirmed(),
         ) else {
             continue;
         };
@@ -823,6 +900,7 @@ struct PostgresFollowState {
     stored_park: Option<PostgresWriterUpgradePark>,
     /// Whether this writer's lease term wrote `stored_park`.
     stored_park_is_ours: bool,
+    tip_evidence: PostgresTipEvidence,
 }
 
 impl PostgresFollowState {
@@ -830,6 +908,7 @@ impl PostgresFollowState {
         writer: &PostgresCanonicalWriter,
         activations: &NetworkUpgradeActivations,
         readiness: &ComposedReadiness,
+        tip_evidence: PostgresTipEvidence,
     ) -> Result<Self, CanonicalFollowError> {
         let mut state = Self {
             tip_checkpoint: resolve_writer_tip_checkpoint(writer).await?,
@@ -841,6 +920,7 @@ impl PostgresFollowState {
             upgrade_park: UpgradePark::default(),
             stored_park: writer.upgrade_park().await?,
             stored_park_is_ours: false,
+            tip_evidence,
         };
         let Some(park) = state.stored_park else {
             return Ok(state);
@@ -895,13 +975,14 @@ pub(crate) async fn follow_postgres_writer(
         &CancellationToken,
         &watch::Sender<ChainEpoch>,
     ),
+    tip_evidence: PostgresTipEvidence,
 ) -> Result<(), CanonicalFollowError> {
     readiness.update_admission(|admission| admission.phase = Some(IngestPhase::FollowingTip));
     if postgres_target_reached(writer, &config, readiness, epoch_tx) {
         return Ok(());
     }
     observe_postgres_failover_fence(writer, config.node_failover.as_ref());
-    let mut state = PostgresFollowState::open(writer, activations, readiness).await?;
+    let mut state = PostgresFollowState::open(writer, activations, readiness, tip_evidence).await?;
     while !cancel.is_cancelled() {
         if postgres_target_reached(writer, &config, readiness, epoch_tx) {
             return Ok(());
@@ -916,6 +997,7 @@ pub(crate) async fn follow_postgres_writer(
         state
             .refresh_upgrade_schedule(writer, nodes, (config.request_timeout, cancel))
             .await?;
+        state.tip_evidence.observe();
         let tip_read = renew_lease_while(
             source_request(config.request_timeout, cancel, nodes.tip_id()),
             || writer.renew_lease(),
@@ -1187,7 +1269,8 @@ async fn step_postgres_follow_iteration(
     });
     if effective_target <= visible_tip.height {
         publish_postgres_follow_epoch(writer, Some(observed_tip), config, readiness, epoch_tx);
-        return wait_postgres_poll(writer, config.poll_interval, state, cancel).await;
+        return wait_postgres_at_tip(writer, (config.poll_interval, observed_tip), state, cancel)
+            .await;
     }
     if let Some(boundary) = boundary.filter(|boundary| {
         visible_tip
@@ -1278,12 +1361,17 @@ async fn hold_on_postgres_refusal(
     })
 }
 
-async fn wait_postgres_poll(
+/// Waits one poll interval at the node's tip, after confirming the visible
+/// tip when the node reported it.
+async fn wait_postgres_at_tip(
     writer: &PostgresCanonicalWriter,
-    poll_interval: Duration,
+    (poll_interval, observed_tip): (Duration, BlockId),
     state: &mut PostgresFollowState,
     cancel: &CancellationToken,
 ) -> Result<PostgresStep, CanonicalFollowError> {
+    if observed_tip == writer.event_fence().visible_tip() {
+        state.tip_evidence.confirm();
+    }
     let proceed = wait_postgres_tip_or_cancel(
         || writer.renew_lease(),
         poll_interval,
@@ -1338,6 +1426,7 @@ async fn hold_postgres_at_upgrade(
         std::cmp::Ordering::Less => false,
     };
     if holds_visible_tip {
+        state.tip_evidence.confirm();
         return Ok(PostgresStep::Held {
             upgrade: UndecodableUpgrade::scheduled(boundary),
             tip_unconfirmed: false,
@@ -1357,6 +1446,9 @@ async fn hold_postgres_at_upgrade(
 
 /// Replaces the visible tip's branch by the node's below `boundary`, or
 /// holds with an unconfirmed tip when the fork lies at or above it.
+///
+/// The node's branch abandoned the visible tip, so readers see the tip
+/// unconfirmed until the replacement commits.
 async fn follow_postgres_replacement(
     writer: &mut PostgresCanonicalWriter,
     nodes: &NodeSet<IngestNodeEndpoint>,
@@ -1374,6 +1466,7 @@ async fn follow_postgres_replacement(
         &watch::Sender<ChainEpoch>,
     ),
 ) -> Result<PostgresStep, CanonicalFollowError> {
+    state.tip_evidence.withdraw();
     let replaced = match apply_postgres_replacement(
         writer,
         nodes,
@@ -1404,6 +1497,7 @@ async fn follow_postgres_replacement(
     match replaced {
         PostgresReplacement::Committed(tip_checkpoint) => {
             state.tip_checkpoint = tip_checkpoint;
+            state.tip_evidence.confirm();
             publish_postgres_follow_epoch(writer, Some(observed_tip), config, readiness, epoch_tx);
             state.last_lease_renewal = TokioInstant::now();
             Ok(PostgresStep::TipConfirmed)
@@ -1544,6 +1638,8 @@ async fn commit_postgres_live_append(
     )
     .await?;
     state.tip_checkpoint = source_checkpoint;
+    // The appended block's parent was the visible tip on the node's branch.
+    state.tip_evidence.confirm();
     publish_postgres_follow_epoch(writer, Some(observed_tip), config, readiness, epoch_tx);
     Ok(())
 }

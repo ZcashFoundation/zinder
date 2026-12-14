@@ -3856,6 +3856,57 @@ mod compact_block_stream_tests {
         }
     }
 
+    fn follow_request() -> Request<chain::FollowBlocksRequest> {
+        Request::new(chain::FollowBlocksRequest {
+            start: Some(chain::follow_blocks_request::Start::FromHeight(1)),
+            family: chain::ChainEventStreamFamily::Visible as i32,
+        })
+    }
+
+    /// `FollowBlocks` shares the compact-block stream slots: it is refused
+    /// while every slot is taken, and a stream that delivered its blocks
+    /// holds no slot while it waits for more.
+    #[tokio::test]
+    async fn a_follow_stream_holds_a_compact_block_slot_only_while_a_pass_runs()
+    -> Result<(), Box<dyn Error>> {
+        let fixture = one_stream_adapter(crate::COMPACT_BLOCK_STREAM_SUB_READ_BYTES).await?;
+        let adapter = &fixture.adapter;
+        let range = ChainIndexService::compact_blocks_in_range(adapter, range_request(3)).await?;
+        let refused = ChainIndexService::follow_blocks(adapter, follow_request())
+            .await
+            .err()
+            .map(|status| status.code());
+        assert_eq!(refused, Some(Code::ResourceExhausted));
+        drop(range);
+
+        let started = std::time::Instant::now();
+        let mut follow = loop {
+            match ChainIndexService::follow_blocks(adapter, follow_request()).await {
+                Ok(follow) => break follow.into_inner(),
+                Err(status) if status.code() == Code::ResourceExhausted => {}
+                Err(status) => return Err(format!("unexpected status {status:?}").into()),
+            }
+            if started.elapsed() > Duration::from_secs(5) {
+                return Err("the range stream never returned its slot".into());
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
+        loop {
+            let step = follow
+                .next()
+                .await
+                .ok_or("the follow stream ended")??
+                .step
+                .ok_or("a step without a body")?;
+            if matches!(&step, chain::follow_blocks_step::Step::Apply(apply)
+                if apply.block.as_ref().is_some_and(|block| block.height == 3))
+            {
+                break;
+            }
+        }
+        wait_for_free_slot(adapter).await
+    }
+
     fn one_blocking_thread_runtime() -> std::io::Result<tokio::runtime::Runtime> {
         tokio::runtime::Builder::new_current_thread()
             .enable_all()

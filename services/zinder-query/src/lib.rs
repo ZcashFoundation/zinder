@@ -1521,10 +1521,10 @@ pub enum QueryError {
         max_concurrent_replays: NonZeroU32,
     },
 
-    /// The adapter already serves its limit of open native
-    /// `CompactBlocksInRange` streams.
+    /// The adapter already serves its limit of open native compact-block
+    /// streams: `CompactBlocksInRange` calls and `FollowBlocks` passes.
     #[error(
-        "this server already serves {max_streams} CompactBlocksInRange streams; retry after a short delay"
+        "this server already serves {max_streams} compact-block streams; retry after a short delay"
     )]
     CompactBlockStreamLimitReached {
         /// Most streams the adapter serves at once.

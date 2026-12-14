@@ -115,6 +115,66 @@ async fn postgres_follower_stops_when_the_node_forks_at_the_settled_tip() -> eyr
     follower.assert_tip_intact().await
 }
 
+/// A PostgreSQL follower withdraws its tip confirmation when the node rewinds.
+///
+/// It confirms the visible tip once its node reports it, and withdraws the
+/// confirmation as soon as the node reports a lower tip, so readers see
+/// `AwaitingReplacement` rather than a displaced tip.
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn postgres_follower_withdraws_its_tip_confirmation_when_the_node_rewinds() -> eyre::Result<()>
+{
+    let (chain, _) = rewind_test_chain()?;
+    let [_, lower_tip, visible_tip] = chain.as_slice() else {
+        return Err(eyre::eyre!("the test chain has three blocks"));
+    };
+    let node_tip = Arc::new(parking_lot::Mutex::new(*visible_tip));
+    let reported_tip = Arc::clone(&node_tip);
+    let tip_reply = zinder_testkit::method("getbestblockheightandhash").reply_with(move |_| {
+        let tip = *reported_tip.lock();
+        zinder_testkit::RpcReply::result(serde_json::json!({
+            "height": tip.height.value(),
+            "hash": tip.hash.as_bytes(),
+        }))
+    });
+    let follower = RewoundFollower::start_with(tip_reply, "tip_evidence").await?;
+    let mut writer = zinder_postgres::PostgresCanonicalWriter::open_ready(
+        follower.config.clone(),
+        follower.activations.network(),
+        zinder_store::RawBlobRetention::None,
+        follower.reorg,
+        &follower.activations,
+    )
+    .await?;
+    let (tip_evidence, mut tip_confirmation) =
+        crate::writer::postgres_writer::PostgresTipEvidence::new(&follower.fixture.nodes);
+    let observe = async {
+        while !tip_confirmation.tip_confirmed() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        *node_tip.lock() = *lower_tip;
+        while tip_confirmation.tip_confirmed() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        follower.fixture.cancel.cancel();
+    };
+    let (follow_outcome, ()) = tokio::time::timeout(Duration::from_secs(8), async {
+        tokio::join!(
+            Box::pin(follower.follow(&mut writer, tip_evidence)),
+            observe
+        )
+    })
+    .await
+    .map_err(|_| eyre::eyre!("the follower kept its tip confirmation"))?;
+    // Cancellation can interrupt the replacement the lower tip started.
+    match follow_outcome {
+        Ok(()) | Err(crate::CanonicalFollowError::Cancelled) => {}
+        Err(error) => return Err(error.into()),
+    }
+    writer.release_lease().await?;
+    follower.assert_tip_intact().await
+}
+
 /// Tip reads that answer do not end an outage that a later read of the same
 /// iteration keeps failing, so repeated checkpoint failures reach failover.
 #[tokio::test]
@@ -374,6 +434,8 @@ impl SlowNodeFollower {
         follow.target_height = Some(self.next_tip.height);
         let readiness = ComposedReadiness::new(zinder_runtime::Readiness::default(), &[]);
         let (epoch_tx, _epochs) = tokio::sync::watch::channel(writer.visible_epoch());
+        let (tip_evidence, _tip_confirmation) =
+            crate::writer::postgres_writer::PostgresTipEvidence::new(&self.fixture.nodes);
         crate::writer::postgres_writer::follow_postgres_writer(
             writer,
             &self.fixture.nodes,
@@ -384,6 +446,7 @@ impl SlowNodeFollower {
                 &self.fixture.cancel,
                 &epoch_tx,
             ),
+            tip_evidence,
         )
         .await
     }
@@ -491,11 +554,14 @@ struct RewoundFollower {
 
 impl RewoundFollower {
     async fn start(node_tip: zinder_core::BlockId, label: &str) -> eyre::Result<Self> {
+        Self::start_with(tip_stub(node_tip), label).await
+    }
+
+    /// Starts a follower whose node answers tip reads with `tip_reply`.
+    async fn start_with(tip_reply: zinder_testkit::JsonRpcStub, label: &str) -> eyre::Result<Self> {
         let (chain, served_block) = rewind_test_chain()?;
-        let server = zinder_testkit::JsonRpcTestServer::start([
-            tip_stub(node_tip),
-            block_stub(&served_block),
-        ])?;
+        let server =
+            zinder_testkit::JsonRpcTestServer::start([tip_reply, block_stub(&served_block)])?;
         let fixture = postgres_ingest_fixture(None, label, CancellationToken::new(), server)?;
         let activations = Arc::new(zinder_testkit::sample_regtest_upgrade_activations());
         let config = fixture_writer_config(&fixture)?;
@@ -519,6 +585,34 @@ impl RewoundFollower {
             reorg,
             activations,
         })
+    }
+
+    /// Follows the node with `writer` until the fixture is cancelled.
+    async fn follow(
+        &self,
+        writer: &mut zinder_postgres::PostgresCanonicalWriter,
+        tip_evidence: crate::writer::postgres_writer::PostgresTipEvidence,
+    ) -> Result<(), crate::CanonicalFollowError> {
+        let follow = super::canonical_writer_config(
+            &self.fixture.command_config,
+            Arc::clone(&self.activations),
+        )
+        .follow;
+        let readiness = ComposedReadiness::new(zinder_runtime::Readiness::default(), &[]);
+        let (epoch_tx, _epochs) = tokio::sync::watch::channel(writer.visible_epoch());
+        crate::writer::postgres_writer::follow_postgres_writer(
+            writer,
+            &self.fixture.nodes,
+            follow,
+            (
+                &self.activations,
+                &readiness,
+                &self.fixture.cancel,
+                &epoch_tx,
+            ),
+            tip_evidence,
+        )
+        .await
     }
 
     /// Checks that a successor writer opens the store at block 3, then drops it.
