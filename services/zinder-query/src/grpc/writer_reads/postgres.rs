@@ -1,6 +1,6 @@
 //! The live mempool a `PostgreSQL` writer publishes to its mempool tables.
 
-use std::{future::Future, num::NonZeroU32, sync::Arc, time::Duration};
+use std::{borrow::Borrow, future::Future, num::NonZeroU32, time::Duration};
 
 use futures_util::{StreamExt as _, TryStreamExt as _, stream};
 use prost::Message as _;
@@ -25,8 +25,8 @@ use zinder_store::{
 
 use super::MempoolEventMessages;
 use crate::{
-    PostgresMempoolEventFeed, PostgresMempoolFeedError, QueryError, StorageReadError,
-    grpc::status_from_query_error, map_postgres_store_error,
+    PostgresMempoolEventFeed, PostgresMempoolFeedError, QueryError, grpc::status_from_query_error,
+    postgres_serving_readers::map_shared_postgres_store_error,
 };
 
 /// The `MempoolSnapshot` page size for a request that names none, as
@@ -276,46 +276,10 @@ fn event_messages(
 /// Names the failure that ended a stream reading the shared poller.
 fn feed_status(error: PostgresMempoolFeedError) -> Status {
     match error {
-        PostgresMempoolFeedError::Store(shared) => match Arc::try_unwrap(shared) {
-            Ok(error) => mempool_status(error, MempoolCursor::Event),
-            // Other streams hold the same failure.
-            Err(shared) => shared_mempool_status(shared),
-        },
+        PostgresMempoolFeedError::Store(shared) => mempool_status(shared, MempoolCursor::Event),
         PostgresMempoolFeedError::TipCertificationLapsed => missed_tip_transition_grace(),
         // The poller stops only when the query shuts down.
         stopped @ PostgresMempoolFeedError::Stopped => Status::unavailable(stopped.to_string()),
-    }
-}
-
-/// Names a failure several streams share, matching [`mempool_status`] for
-/// the refusals an event stream can meet and reporting any other failure as
-/// unavailable storage.
-#[allow(
-    clippy::wildcard_enum_match_arm,
-    reason = "PostgresStoreError is non-exhaustive; every other failure is a storage failure"
-)]
-fn shared_mempool_status(error: Arc<PostgresStoreError>) -> Status {
-    match error.as_ref() {
-        PostgresStoreError::MempoolUnavailable => {
-            mempool_status(PostgresStoreError::MempoolUnavailable, MempoolCursor::Event)
-        }
-        PostgresStoreError::EventCursorExpired {
-            event_sequence,
-            oldest_retained_sequence,
-        } => mempool_status(
-            PostgresStoreError::EventCursorExpired {
-                event_sequence: *event_sequence,
-                oldest_retained_sequence: *oldest_retained_sequence,
-            },
-            MempoolCursor::Event,
-        ),
-        PostgresStoreError::EventCursorInvalid { reason } => mempool_status(
-            PostgresStoreError::EventCursorInvalid { reason },
-            MempoolCursor::Event,
-        ),
-        _ => status_from_query_error(&QueryError::canonical_read(StorageReadError::Unavailable {
-            source: Box::new(error),
-        })),
     }
 }
 
@@ -377,12 +341,17 @@ fn missed_tip_transition_grace() -> Status {
     )
 }
 
+/// Names the refusal of a mempool read. A failure the shared poller hands
+/// to several streams arrives in an `Arc` and maps the same way.
 #[allow(
     clippy::wildcard_enum_match_arm,
     reason = "PostgresStoreError is non-exhaustive; every other failure is a storage failure"
 )]
-fn mempool_status(error: PostgresStoreError, cursor: MempoolCursor) -> Status {
-    match error {
+fn mempool_status<E>(error: E, cursor: MempoolCursor) -> Status
+where
+    E: Borrow<PostgresStoreError> + std::error::Error + Send + Sync + 'static,
+{
+    match error.borrow() {
         PostgresStoreError::MempoolUnavailable => status_for_reason(
             ErrorReason::NodeUnavailable,
             "the PostgreSQL mempool writer has no live heartbeat",
@@ -408,8 +377,8 @@ fn mempool_status(error: PostgresStoreError, cursor: MempoolCursor) -> Status {
         PostgresStoreError::EventCursorInvalid { .. } => {
             Status::invalid_argument("mempool event cursor is invalid")
         }
-        other => {
-            status_from_query_error(&QueryError::canonical_read(map_postgres_store_error(other)))
-        }
+        _ => status_from_query_error(&QueryError::canonical_read(
+            map_shared_postgres_store_error(error),
+        )),
     }
 }

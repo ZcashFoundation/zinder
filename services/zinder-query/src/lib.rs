@@ -1620,6 +1620,11 @@ impl QueryError {
         };
         source
             .downcast_ref::<zinder_postgres::PostgresStoreError>()
+            .or_else(|| {
+                source
+                    .downcast_ref::<Arc<zinder_postgres::PostgresStoreError>>()
+                    .map(Arc::as_ref)
+            })
             .filter(|error| {
                 matches!(
                     error,

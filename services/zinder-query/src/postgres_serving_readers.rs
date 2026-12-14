@@ -6,6 +6,7 @@
 //! the Tokio reactor.
 
 use std::{
+    borrow::Borrow,
     collections::VecDeque,
     num::NonZeroU32,
     sync::{Arc, atomic::AtomicBool},
@@ -695,17 +696,40 @@ pub fn build_segment_blob_store(
 #[must_use]
 #[allow(
     clippy::wildcard_enum_match_arm,
-    reason = "PostgresStoreError is non-exhaustive; unmapped transport or store errors surface as StorageReadError::Unavailable"
+    reason = "only a spent-output record failure needs its owned source; every other failure maps the same owned or shared"
 )]
 pub fn map_postgres_store_error(error: PostgresStoreError) -> StorageReadError {
     match error {
+        PostgresStoreError::SpentOutputRecord { source } => {
+            crate::map_canonical_store_error(source)
+        }
+        other => map_shared_postgres_store_error(other),
+    }
+}
+
+/// Converts a [`PostgresStoreError`], owned or shared through an
+/// [`Arc`], into the backend-neutral [`StorageReadError`] boundary.
+///
+/// A shared failure keeps its classification, so every holder of one
+/// failure reports the same error. A spent-output record failure, which
+/// only an owned spent-output read returns, reports as unavailable here.
+#[must_use]
+#[allow(
+    clippy::wildcard_enum_match_arm,
+    reason = "PostgresStoreError is non-exhaustive; unmapped transport or store errors surface as StorageReadError::Unavailable"
+)]
+pub(crate) fn map_shared_postgres_store_error<E>(error: E) -> StorageReadError
+where
+    E: Borrow<PostgresStoreError> + std::error::Error + Send + Sync + 'static,
+{
+    match error.borrow() {
         PostgresStoreError::SnapshotInvalidated { .. } => StorageReadError::ReaderInvalidated {
             source: Box::new(error),
         },
         PostgresStoreError::ArtifactUnavailable { family, height } => {
             StorageReadError::ArtifactUnavailable {
-                family,
-                key: ArtifactKey::BlockHeight(height),
+                family: *family,
+                key: ArtifactKey::BlockHeight(*height),
             }
         }
         PostgresStoreError::SubtreeRootUnavailable {
@@ -714,45 +738,40 @@ pub fn map_postgres_store_error(error: PostgresStoreError) -> StorageReadError {
         } => StorageReadError::ArtifactUnavailable {
             family: ArtifactFamily::SubtreeRoot,
             key: ArtifactKey::SubtreeRootIndex {
-                protocol,
-                index: SubtreeRootIndex::new(subtree_index),
+                protocol: *protocol,
+                index: SubtreeRootIndex::new(*subtree_index),
             },
         },
         PostgresStoreError::CanonicalHistoryUnavailable {
             first_available_height,
         } => StorageReadError::CanonicalHistoryUnavailable {
-            first_available_height,
+            first_available_height: *first_available_height,
         },
         PostgresStoreError::EventCursorExpired {
             event_sequence,
             oldest_retained_sequence,
         } => StorageReadError::ChainEventCursorExpired {
-            event_sequence,
-            oldest_retained_sequence,
+            event_sequence: *event_sequence,
+            oldest_retained_sequence: *oldest_retained_sequence,
         },
         PostgresStoreError::EventCursorInvalid { reason } => {
             StorageReadError::ChainEventCursorInvalid { reason }
         }
         PostgresStoreError::ArtifactCorrupt { family, reason } => {
-            StorageReadError::ArtifactCorrupt { family, reason }
+            StorageReadError::ArtifactCorrupt {
+                family: *family,
+                reason: reason.clone(),
+            }
         }
-        PostgresStoreError::AdmissionRefused { reason } => {
-            StorageReadError::AdmissionRefused { reason }
-        }
-        PostgresStoreError::InvalidRequest { reason } => {
-            StorageReadError::InvalidRequest { reason }
-        }
-        PostgresStoreError::Cancelled => StorageReadError::Cancelled,
-        PostgresStoreError::SpentOutputRecord { source } => {
-            crate::map_canonical_store_error(source)
-        }
-        PostgresStoreError::SerializationFailure { .. }
-        | PostgresStoreError::ReadDeadlineElapsed { .. }
-        | PostgresStoreError::TreeStateUnavailable { .. } => StorageReadError::Unavailable {
-            source: Box::new(error),
+        PostgresStoreError::AdmissionRefused { reason } => StorageReadError::AdmissionRefused {
+            reason: reason.clone(),
         },
-        other => StorageReadError::Unavailable {
-            source: Box::new(other),
+        PostgresStoreError::InvalidRequest { reason } => StorageReadError::InvalidRequest {
+            reason: reason.clone(),
+        },
+        PostgresStoreError::Cancelled => StorageReadError::Cancelled,
+        _ => StorageReadError::Unavailable {
+            source: Box::new(error),
         },
     }
 }

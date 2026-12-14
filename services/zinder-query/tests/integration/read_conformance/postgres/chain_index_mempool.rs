@@ -294,6 +294,40 @@ async fn mempool_reads_follow_the_writer_through_a_lost_tip_certification() -> e
     endpoint.shut_down().await
 }
 
+/// A corrupt event ends every stream that reads it from the shared poller
+/// with the same refusal, whether the poller hands the failure to one stream
+/// or to several.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn a_corrupt_mempool_event_ends_shared_and_lone_streams_alike() -> eyre::Result<()> {
+    let mut store = MempoolStore::publish()?;
+    let mut mempool = store.harness.mempool_writer()?;
+    mempool
+        .replace_snapshot(&[store.entry(1)?], &[], OBSERVED_AT, store.tip)
+        .await?;
+    let mut endpoint = MempoolEndpoint::serve(&mut store.harness).await?;
+
+    // A tail waiting at the head reads the next event in the poller's next
+    // read, so the first corrupt event fails one tail and the second fails
+    // two tails at once.
+    let mut lone = endpoint.live_tail().await?;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    append_corrupt_event(&store.harness)?;
+    let mut refusals = vec![stream_refusal(&mut lone).await?];
+    let mut shared = [endpoint.live_tail().await?, endpoint.live_tail().await?];
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    append_corrupt_event(&store.harness)?;
+    for tail in &mut shared {
+        refusals.push(stream_refusal(tail).await?);
+    }
+    for refusal in &refusals {
+        assert_eq!(refusal.code(), Code::DataLoss, "{refusal:?}");
+        assert_reason(refusal, ErrorReason::ArtifactCorrupt);
+    }
+    drop((lone, shared));
+    endpoint.shut_down().await
+}
+
 /// `Transaction` answers a mined transaction from the canonical tables before
 /// it consults the writer's mempool.
 #[tokio::test(flavor = "multi_thread")]
@@ -638,6 +672,33 @@ async fn next_added(
         envelope.cursor,
         decode_rpc_transaction_id_hex(&entry.transaction_id)?,
     ))
+}
+
+/// Appends an event whose stored envelope does not decode.
+fn append_corrupt_event(harness: &PostgresReaderHarness) -> eyre::Result<()> {
+    let appended = harness.execute(
+        "WITH corrupt AS ( \
+             INSERT INTO {schema}.mempool_event (event_sequence, envelope_bytes) \
+             SELECT latest_sequence + 1, decode('00', 'hex') \
+             FROM {schema}.mempool_writer_state WHERE id = 1 \
+             RETURNING event_sequence) \
+         UPDATE {schema}.mempool_writer_state \
+         SET latest_sequence = (SELECT event_sequence FROM corrupt) WHERE id = 1",
+    )?;
+    ensure!(appended == 1, "the corrupt event must extend the log");
+    Ok(())
+}
+
+/// Returns the refusal that ends `events`.
+async fn stream_refusal(
+    events: &mut tonic::Streaming<chain::MempoolEventEnvelope>,
+) -> eyre::Result<Status> {
+    tokio::time::timeout(Duration::from_secs(10), events.next())
+        .await
+        .map_err(|_| eyre!("a stream must end at a corrupt event"))?
+        .ok_or_else(|| eyre!("a stream must name why it ended"))?
+        .err()
+        .ok_or_else(|| eyre!("a corrupt event must end the stream with a refusal"))
 }
 
 fn snapshot_transactions(
