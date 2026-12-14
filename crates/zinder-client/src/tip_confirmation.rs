@@ -61,11 +61,19 @@ impl CurrentTip {
 }
 
 /// Why [`TipConfirmation::Withheld`] withholds a candidate tip.
+///
+/// When more than one reason applies, [`Self::StaleWriter`] wins, because
+/// an attestation the server no longer vouches for cannot show a
+/// replacement. Otherwise [`Self::Displaced`] wins over
+/// [`Self::AboveServedTip`] and [`Self::Unconfirmed`]: a fresh attestation
+/// that confirms another block at the candidate's height displaces the
+/// candidate whether or not the server has reached that height.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum WithholdReason {
     /// A reorg displaced the candidate: the chain the writer confirmed holds
-    /// `replacement` at the candidate's height.
+    /// `replacement` at the candidate's height. The server need not serve
+    /// that height yet.
     Displaced {
         /// The block the writer's confirmed chain holds at the candidate's
         /// height.
@@ -73,7 +81,8 @@ pub enum WithholdReason {
     },
     /// The server's chain ends below the candidate, as on a replica that has
     /// not caught up with it, while its writer's attestation still confirms
-    /// a block and is under 20 seconds old.
+    /// a block and is under 20 seconds old, and that block is not another
+    /// block at the candidate's height.
     AboveServedTip {
         /// The server's visible tip.
         served_tip: BlockId,
