@@ -71,7 +71,7 @@ use zinder_store::{
     CanonicalBaselinePublication, CanonicalBuildBlock, CanonicalLiveAppend,
     CanonicalLiveReplacement, CanonicalReorgPolicy, CanonicalReplacementBlock,
     CanonicalStoreBuildPlan, CanonicalStoreRequirements, RawBlobRetention, RocksDbCanonicalBuilder,
-    RocksDbCanonicalSecondary, RocksDbCanonicalStore, RocksDbResourceBudget,
+    RocksDbCanonicalSecondary, RocksDbCanonicalStore, RocksDbResourceBudget, SpentOutputResolver,
 };
 use zinder_testkit::{
     IngestControlFixture, WalletServingStoreFixture,
@@ -804,6 +804,8 @@ fn publish_baseline_store(
         UnixTimestampMillis::new(1_750_000_000_000),
     ))?;
     let canonical_primary = validated.publish_baseline(publication)?;
+    canonical_primary
+        .record_spent_outputs_through_visible_tip(&mut SpentOutputResolver::default())?;
     let mv_primary = open_test_materialized_view_store_for_canonical(canonical_path)?;
     let tail_canonical = Arc::new(RwLock::new(RocksDbCanonicalSecondary::open_ready(
         canonical_path,
@@ -946,6 +948,7 @@ fn apply_live_reorg_and_append(
         mid_primary,
         tx_b2_spend_id,
     )?;
+    next_primary.record_spent_outputs_through_visible_tip(&mut SpentOutputResolver::default())?;
     baseline.tail_canonical.write().try_catch_up()?;
     build_tailer(
         Arc::clone(&baseline.tail_canonical),
@@ -2170,6 +2173,7 @@ fn append_block3_with_shared_root(
         ),
         activations,
     )?;
+    next_primary.record_spent_outputs_through_visible_tip(&mut SpentOutputResolver::default())?;
     baseline.tail_canonical.write().try_catch_up()?;
     build_tailer(
         Arc::clone(&baseline.tail_canonical),

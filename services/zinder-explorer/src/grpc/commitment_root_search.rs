@@ -1035,6 +1035,7 @@ mod tests {
             &zinder_testkit::CanonicalBaseline::new(&chain).through(b1.height),
             &activations,
         )?;
+        writer.record_spent_outputs()?;
         let work_dir = tempfile::TempDir::new()?;
         let tail_secondary = Arc::new(parking_lot::RwLock::new(open_mv_search_secondary(
             writer.canonical_primary_path(),
@@ -1057,7 +1058,6 @@ mod tests {
             reorg_window_blocks: 100,
             chain_event_retention_window: Some(std::time::Duration::from_hours(168)),
             cursor_at_risk_warning: std::time::Duration::from_hours(24),
-            prevout_caches: zinder_materializer::ReplayPrevoutCaches::default(),
             volume_space_guard: None,
         };
         tailer.catch_up()?;
@@ -1065,6 +1065,7 @@ mod tests {
             &chain,
             zinder_core::BlockId::new(b1.height, b1.hash),
         )?;
+        writer.record_spent_outputs()?;
         tail_secondary.write().try_catch_up()?;
         tailer.catch_up()?;
 
@@ -1081,6 +1082,7 @@ mod tests {
 
         let replacement = chain.fork_at(b2_old.height)?.extend_blocks(1);
         writer.replace_live_blocks(&replacement, b2_old.height)?;
+        writer.record_spent_outputs()?;
         tail_secondary.write().try_catch_up()?;
         let epoch2 = tail_secondary.read().chain_epoch()?;
 

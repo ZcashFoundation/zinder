@@ -666,7 +666,7 @@ async fn explorer_query_serves_authenticated_browser_calls_when_configured() -> 
     std::fs::create_dir(&secondary_path)?;
     let wallet = WalletFixture::new(&build_fixture_chain()?).await?;
     let canonical_path = wallet.writer.canonical_primary_path();
-    let (_tail_dir, _views) = prepare_materialized_views(canonical_path)?;
+    let (_tail_dir, _views) = prepare_materialized_views(&wallet.writer)?;
     let wallet_cancel = CancellationToken::new();
     let _cancel_wallet_on_drop = wallet_cancel.clone().drop_guard();
     let (wallet_listener, wallet_task) = wallet.start(false, None, &wallet_cancel).await?;
@@ -822,7 +822,7 @@ async fn explorer_query_serves_server_info_over_tls() -> Result<()> {
     std::fs::create_dir(&secondary_path)?;
     let wallet = WalletFixture::new(&build_fixture_chain()?).await?;
     let canonical_path = wallet.writer.canonical_primary_path();
-    let (_tail_dir, _views) = prepare_materialized_views(canonical_path)?;
+    let (_tail_dir, _views) = prepare_materialized_views(&wallet.writer)?;
     let identity = rcgen::generate_simple_self_signed(vec!["127.0.0.1".to_owned()])?;
     let incoming = TcpListener::bind("127.0.0.1:0").await?;
     let listener = NativeListener {

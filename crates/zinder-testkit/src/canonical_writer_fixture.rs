@@ -31,7 +31,7 @@ use zinder_store::{
     CanonicalEventFence, CanonicalEventRetentionReport, CanonicalLiveAppend,
     CanonicalLiveReplacement, CanonicalReorgPolicy, CanonicalReplacementBlock,
     CanonicalStoreBuildPlan, RocksDbCanonicalBuilder, RocksDbCanonicalStore, RocksDbResourceBudget,
-    TREE_STATE_CHECKPOINT_STRIDE, TreeStateCheckpointSelection,
+    SpentOutputResolver, TREE_STATE_CHECKPOINT_STRIDE, TreeStateCheckpointSelection,
 };
 
 use crate::{ChainFixture, FixtureBlock, FixtureTransactionRows, WalletServingStoreFixture};
@@ -545,6 +545,22 @@ impl CanonicalWriterFixture {
         )?;
         self.canonical_primary = Some(canonical_primary);
         Ok(fence)
+    }
+
+    /// Records the outputs each visible block spends, through the visible tip,
+    /// as the ingest spent-output pass does once the writer follows the tip.
+    ///
+    /// Materialized-view replay hydrates only recorded blocks, so tests that
+    /// run a tailer call this after each canonical transition.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when a block spends an output the store cannot
+    /// resolve, or the store refuses the record.
+    pub fn record_spent_outputs(&self) -> eyre::Result<Option<BlockHeight>> {
+        Ok(self
+            .canonical_primary()?
+            .record_spent_outputs_through_visible_tip(&mut SpentOutputResolver::default())?)
     }
 
     /// Prunes retained canonical events below `oldest_retained_sequence`.

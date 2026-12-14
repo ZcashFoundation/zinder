@@ -532,8 +532,9 @@ fn next_backfill_height<V: SettledBackfillView>(
 
 /// Hydrates one connected settled range into ordered block contexts.
 ///
-/// The contexts carry no final note-commitment roots: the backfills and tail
-/// seeds that call this never read them.
+/// The contexts carry no final note-commitment roots and no transparent spend
+/// facts: the backfills and tail seeds that call this never read them, so
+/// they also never wait for the spent-output record.
 fn read_canonical_context_batch(
     canonical: &RocksDbCanonicalSecondary,
     activations: &NetworkUpgradeActivations,
@@ -541,6 +542,7 @@ fn read_canonical_context_batch(
 ) -> Result<Vec<BlockCommitContext>, MaterializerError> {
     let contexts = CanonicalBlockContextReader::new(canonical, activations)
         .without_final_roots()
+        .without_transparent_spends()
         .read_ordered_block_commit_contexts(range)?;
     if contexts.len() != range.into_iter().len() {
         return Err(dispatch_error(format!(

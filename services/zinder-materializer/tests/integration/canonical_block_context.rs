@@ -11,7 +11,6 @@ use std::{
     time::Duration,
 };
 
-use metrics_exporter_prometheus::PrometheusBuilder;
 use parking_lot::RwLock;
 use tempfile::TempDir;
 use tokio_util::sync::CancellationToken;
@@ -32,24 +31,25 @@ use zinder_materialized_views::{
     BLOCK_SUMMARY_SCHEMA, BlockCommitContext, COMMITMENT_ROOT_SEARCH_SCHEMA,
     CONVENTIONAL_FEE_DISTRIBUTION_CONSUMER_NAME, CommitmentRootSearchConsumer,
     ConventionalFeeDistributionBackfillCoverage, ConventionalFeeDistributionConsumer,
-    MaterializedViewConsumerSchema, MaterializedViewStore, MaterializedViewStoreOptions,
-    TRANSACTION_COMPONENT_SUMMARY_CONSUMER_NAME, TRANSPARENT_ADDRESS_RANKING_SCHEMA,
+    MaterializedViewConsumerSchema, MaterializedViewRead as _, MaterializedViewStore,
+    MaterializedViewStoreOptions, TRANSACTION_COMPONENT_SUMMARY_CONSUMER_NAME,
+    TRANSPARENT_ADDRESS_RANKING_SCHEMA, TRANSPARENT_OUTPOINT_SPEND_CONSUMER_NAME,
     TRANSPARENT_OUTPOINT_SPEND_SCHEMA, TransactionComponentBackfillCoverage,
     TransactionComponentSummaryConsumer, TransparentAddressRankingConsumer,
     bundled_materialized_view_consumer_definitions,
 };
 use zinder_materializer::{
     CanonicalBlockContextReader, MaterializedViewReplayConfig, MaterializedViewTailer,
-    MaterializerError, PrevoutCache, ReplayPrevoutCaches, SettledBackfillConfig,
-    SettledBackfillContext, require_genesis_complete_history,
-    spawn_conventional_fee_distribution_backfill_task, spawn_transaction_component_backfill_task,
+    MaterializerError, SettledBackfillConfig, SettledBackfillContext,
+    require_genesis_complete_history, spawn_conventional_fee_distribution_backfill_task,
+    spawn_transaction_component_backfill_task,
 };
 use zinder_runtime::{ComposedReadiness, Readiness};
 use zinder_source::SourceBlock;
 use zinder_store::{
     CanonicalBaselinePublication, CanonicalReorgPolicy, CanonicalStoreBuildPlan,
     CanonicalStoreError, RocksDbCanonicalBuilder, RocksDbCanonicalSecondary, RocksDbCanonicalStore,
-    RocksDbResourceBudget,
+    RocksDbResourceBudget, SpentOutputResolver,
 };
 use zinder_testkit::{
     LogCapture, MockNodeSource, Nu8RegtestChain, P2pkhSpendArgs, TransparentTestKey,
@@ -86,9 +86,6 @@ const BACKFILL_TIMEOUT: Duration = Duration::from_secs(10);
 const RANKING_ACTIVATED_EVENT: &str = "transparent_address_ranking_activated";
 /// First NU8 fixture block whose transactions spend post-quantum outputs.
 const NU8_POST_QUANTUM_SPEND_HEIGHT: u32 = 124;
-/// Holds every output the NU8 fixture creates below its first post-quantum
-/// spend, so the cache evicts none of them.
-const NU8_PREVOUT_CACHE_CAPACITY: usize = 16_384;
 
 #[tokio::test]
 async fn canonical_block_contexts_carry_header_transaction_and_intrinsic_facts()
@@ -418,77 +415,7 @@ async fn cross_block_transparent_spends_resolve_from_the_producing_block()
 }
 
 #[tokio::test]
-async fn a_prevout_cache_resolves_spends_from_earlier_ranges_without_reading_the_producing_block()
--> Result<(), Box<dyn Error>> {
-    let harness = CanonicalHarness::genesis_complete().await?;
-    let activations = sample_regtest_upgrade_activations();
-    let expected = CanonicalBlockContextReader::new(harness.secondary(), &activations)
-        .read_block_commit_contexts(chain_range())?;
-    let mut prevouts = PrevoutCache::new(1_024);
-
-    let (paged, reads) = with_prevout_metrics(|| {
-        let mut reader = CanonicalBlockContextReader::with_prevout_cache(
-            harness.secondary(),
-            &activations,
-            &mut prevouts,
-        );
-        let mut contexts = HashMap::new();
-        for height in chain_range() {
-            contexts.extend(
-                reader.read_block_commit_contexts(BlockHeightRange::inclusive(height, height))?,
-            );
-        }
-        Ok(contexts)
-    })?;
-
-    assert_same_spends(&paged, &expected)?;
-    assert_eq!(reads.producing_block_reads, 0);
-    assert_eq!(reads.from_cache, 1);
-    assert_eq!(reads.from_canonical, 0);
-    Ok(())
-}
-
-#[tokio::test]
-async fn a_prevout_cache_reads_canonical_storage_after_a_disconnected_range()
--> Result<(), Box<dyn Error>> {
-    let harness = CanonicalHarness::genesis_complete().await?;
-    let activations = sample_regtest_upgrade_activations();
-    let expected = CanonicalBlockContextReader::new(harness.secondary(), &activations)
-        .read_block_commit_contexts(chain_range())?;
-    let mut prevouts = PrevoutCache::new(1_024);
-    let first = BlockHeightRange::inclusive(BlockHeight::new(1), BlockHeight::new(1));
-    let spending = BlockHeightRange::inclusive(
-        BlockHeight::new(SPENDING_BLOCK_HEIGHT),
-        BlockHeight::new(SPENDING_BLOCK_HEIGHT),
-    );
-
-    let (contexts, reads) = with_prevout_metrics(|| {
-        let mut contexts = CanonicalBlockContextReader::with_prevout_cache(
-            harness.secondary(),
-            &activations,
-            &mut prevouts,
-        )
-        .read_block_commit_contexts(first)?;
-        contexts.extend(
-            CanonicalBlockContextReader::with_prevout_cache(
-                harness.secondary(),
-                &activations,
-                &mut prevouts,
-            )
-            .read_block_commit_contexts(spending)?,
-        );
-        Ok(contexts)
-    })?;
-
-    assert_same_spends(&contexts, &expected)?;
-    assert_eq!(reads.from_cache, 0);
-    assert_eq!(reads.from_canonical, 1);
-    assert_eq!(reads.producing_block_reads, 1);
-    Ok(())
-}
-
-#[tokio::test]
-async fn a_prevout_cache_rereads_outputs_whose_producing_block_a_reorg_replaced()
+async fn hydration_after_a_reorg_reads_the_outputs_the_replacing_chain_created()
 -> Result<(), Box<dyn Error>> {
     let activations = sample_regtest_upgrade_activations();
     let ForkedSpendChains {
@@ -497,36 +424,16 @@ async fn a_prevout_cache_rereads_outputs_whose_producing_block_a_reorg_replaced(
         first_spend_output,
     } = forked_spend_chains()?;
     let mut harness = CanonicalHarness::forkable(original).await?;
-    let mut prevouts = PrevoutCache::new(1_024);
-    {
-        let mut reader = CanonicalBlockContextReader::with_prevout_cache(
-            harness.secondary(),
-            &activations,
-            &mut prevouts,
-        );
-        for height in chain_range() {
-            reader.read_block_commit_contexts(BlockHeightRange::inclusive(height, height))?;
-        }
-    }
-    assert!(!prevouts.is_empty());
+    CanonicalBlockContextReader::new(harness.secondary(), &activations)
+        .read_block_commit_contexts(chain_range())?;
 
     harness.reorg_to(replacement).await?;
-    let tip = BlockHeightRange::inclusive(
-        BlockHeight::new(REPLACEMENT_TIP_HEIGHT),
-        BlockHeight::new(REPLACEMENT_TIP_HEIGHT),
-    );
-    let expected = CanonicalBlockContextReader::new(harness.secondary(), &activations)
-        .read_block_commit_contexts(tip)?;
-    let (contexts, reads) = with_prevout_metrics(|| {
-        CanonicalBlockContextReader::with_prevout_cache(
-            harness.secondary(),
-            &activations,
-            &mut prevouts,
-        )
-        .read_block_commit_contexts(tip)
-    })?;
+    let contexts = CanonicalBlockContextReader::new(harness.secondary(), &activations)
+        .read_block_commit_contexts(BlockHeightRange::inclusive(
+            BlockHeight::new(REPLACEMENT_TIP_HEIGHT),
+            BlockHeight::new(REPLACEMENT_TIP_HEIGHT),
+        ))?;
 
-    assert_same_spends(&contexts, &expected)?;
     let spends = contexts
         .get(&BlockHeight::new(REPLACEMENT_TIP_HEIGHT))
         .and_then(|context| context.transparent_spends())
@@ -535,18 +442,20 @@ async fn a_prevout_cache_rereads_outputs_whose_producing_block_a_reorg_replaced(
         .get(&first_spend_output)
         .ok_or("the replacement tip must spend the first spend's output")?;
     assert_eq!(
+        spend.spent_block_height,
+        BlockHeight::new(SPENDING_BLOCK_HEIGHT)
+    );
+    assert_eq!(
         spend.spent_block_hash,
         harness
             .block_at(BlockHeight::new(SPENDING_BLOCK_HEIGHT))?
             .hash
     );
-    assert_eq!(reads.from_cache, 0);
-    assert_eq!(reads.from_canonical, 1);
     Ok(())
 }
 
 #[tokio::test]
-async fn post_quantum_spends_resolve_in_range_and_from_canonical_storage()
+async fn post_quantum_spends_hydrate_with_and_without_their_producing_block_in_range()
 -> Result<(), Box<dyn Error>> {
     let PostQuantumSpendChain {
         chain,
@@ -554,93 +463,138 @@ async fn post_quantum_spends_resolve_in_range_and_from_canonical_storage()
         expected,
     } = PostQuantumSpendChain::publish().await?;
     let spending_height = BlockHeight::new(NU8_POST_QUANTUM_SPEND_HEIGHT);
-    let whole_chain = BlockHeightRange::inclusive(BlockHeight::new(1), spending_height);
 
-    let (in_range, range_reads) = with_prevout_metrics(|| {
-        CanonicalBlockContextReader::new(harness.secondary(), chain.activations())
-            .read_block_commit_contexts(whole_chain)
-    })?;
+    let in_range = CanonicalBlockContextReader::new(harness.secondary(), chain.activations())
+        .read_block_commit_contexts(BlockHeightRange::inclusive(
+            BlockHeight::new(1),
+            spending_height,
+        ))?;
     assert_post_quantum_spends(&chain, &in_range, &expected)?;
-    assert_eq!(range_reads.from_cache, 0);
-    assert_eq!(range_reads.from_canonical, 0);
-    assert_eq!(range_reads.producing_block_reads, 0);
 
-    let (from_storage, storage_reads) = with_prevout_metrics(|| {
-        CanonicalBlockContextReader::new(harness.secondary(), chain.activations())
-            .read_block_commit_contexts(BlockHeightRange::inclusive(
-                spending_height,
-                spending_height,
-            ))
-    })?;
-    assert_post_quantum_spends(&chain, &from_storage, &expected)?;
-    assert_eq!(storage_reads.in_range, 0);
-    assert_eq!(storage_reads.from_cache, 0);
-    assert_eq!(storage_reads.from_canonical, u64::try_from(expected.len())?);
-    Ok(())
-}
-
-#[tokio::test]
-async fn a_prevout_cache_resolves_post_quantum_spends_from_earlier_ranges()
--> Result<(), Box<dyn Error>> {
-    let PostQuantumSpendChain {
-        chain,
-        harness,
-        expected,
-    } = PostQuantumSpendChain::publish().await?;
-    let spending_height = BlockHeight::new(NU8_POST_QUANTUM_SPEND_HEIGHT);
-    let mut prevouts = PrevoutCache::new(NU8_PREVOUT_CACHE_CAPACITY);
-    CanonicalBlockContextReader::with_prevout_cache(
-        harness.secondary(),
-        chain.activations(),
-        &mut prevouts,
-    )
-    .read_block_commit_contexts(BlockHeightRange::inclusive(
-        BlockHeight::new(1),
-        BlockHeight::new(NU8_POST_QUANTUM_SPEND_HEIGHT - 1),
-    ))?;
-
-    let (contexts, reads) = with_prevout_metrics(|| {
-        CanonicalBlockContextReader::with_prevout_cache(
-            harness.secondary(),
-            chain.activations(),
-            &mut prevouts,
-        )
+    let alone = CanonicalBlockContextReader::new(harness.secondary(), chain.activations())
         .read_block_commit_contexts(BlockHeightRange::inclusive(
             spending_height,
             spending_height,
-        ))
-    })?;
-
-    assert_post_quantum_spends(&chain, &contexts, &expected)?;
-    assert_eq!(reads.in_range, 0);
-    assert_eq!(reads.from_cache, u64::try_from(expected.len())?);
-    assert_eq!(reads.from_canonical, 0);
-    assert_eq!(reads.producing_block_reads, 0);
+        ))?;
+    assert_post_quantum_spends(&chain, &alone, &expected)?;
     Ok(())
 }
 
 #[tokio::test]
-async fn unresolvable_transparent_prevouts_fail_hydration() -> Result<(), Box<dyn Error>> {
+async fn an_unresolvable_spend_is_never_recorded_and_its_block_never_hydrates()
+-> Result<(), Box<dyn Error>> {
     let fabricated = TransactionId::from_bytes([0x5c; 32]);
-    let harness = CanonicalHarness::spending(TransparentOutPoint::new(fabricated, 0)).await?;
+    let mut harness =
+        CanonicalHarness::spending_unrecorded(TransparentOutPoint::new(fabricated, 0)).await?;
     let activations = sample_regtest_upgrade_activations();
-    let mut reader = CanonicalBlockContextReader::new(harness.secondary(), &activations);
 
-    let error = reader
+    let refusal = harness
+        .record_spent_outputs()
+        .err()
+        .ok_or("recording must refuse an unresolvable spend")?;
+    let Some(CanonicalStoreError::SpentOutputUnresolved { outpoint, .. }) =
+        refusal.downcast_ref::<CanonicalStoreError>()
+    else {
+        return Err(format!("expected an unresolved spend, got {refusal:?}").into());
+    };
+    assert_eq!(*outpoint, TransparentOutPoint::new(fabricated, 0));
+    assert_eq!(harness.secondary().spent_outputs_recorded_through()?, None);
+    let error = CanonicalBlockContextReader::new(harness.secondary(), &activations)
         .read_block_commit_contexts(chain_range())
         .err()
-        .ok_or("hydration must refuse an unresolvable prevout")?;
+        .ok_or("hydration must refuse a block without a record")?;
+    assert!(
+        matches!(
+            error,
+            MaterializerError::CanonicalStore(CanonicalStoreError::SpentOutputsNotRecorded {
+                height
+            }) if height == chain_range().start
+        ),
+        "{error:?}"
+    );
+    Ok(())
+}
 
-    let MaterializerError::TransparentPrevoutUnresolved {
-        transaction_id,
-        output_index,
-        ..
-    } = error
-    else {
-        return Err(format!("expected an unresolved prevout error, got {error:?}").into());
-    };
-    assert_eq!(transaction_id, fabricated);
-    assert_eq!(output_index, 0);
+#[tokio::test]
+async fn replay_waits_for_the_spent_output_record_and_resumes_once_it_lands()
+-> Result<(), Box<dyn Error>> {
+    let mut harness = CanonicalHarness::genesis_complete_unrecorded().await?;
+    let directory = TempDir::new()?;
+    let view = open_root_and_ranking_view_store(directory.path())?;
+    let tailer = harness.tailer(&view, "replay-secondary")?;
+
+    tailer.catch_up()?;
+    assert_eq!(
+        view.consumer_state(TRANSPARENT_OUTPOINT_SPEND_CONSUMER_NAME)?,
+        None
+    );
+
+    harness.record_spent_outputs()?;
+    tailer.catch_up()?;
+    let state = view
+        .consumer_state(TRANSPARENT_OUTPOINT_SPEND_CONSUMER_NAME)?
+        .ok_or("replay must materialize the recorded heights")?;
+    assert_eq!(state.tip_height, BlockHeight::new(CHAIN_TIP_HEIGHT));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_record_ending_inside_a_transition_resumes_it_once_the_record_extends()
+-> Result<(), Box<dyn Error>> {
+    let mut harness = CanonicalHarness::genesis_complete_unrecorded().await?;
+    let directory = TempDir::new()?;
+    let view = open_root_and_ranking_view_store(directory.path())?;
+    let tailer = harness.tailer(&view, "replay-secondary")?;
+
+    let recorded_through = BlockHeight::new(SPENDING_BLOCK_HEIGHT - 1);
+    harness.record_spent_outputs_through(recorded_through)?;
+    tailer.catch_up()?;
+    let progress = view
+        .chain_event_transition()?
+        .ok_or("a record ending inside the transition must leave it in progress")?;
+    assert_eq!(progress.surviving_tip.height, recorded_through);
+    assert_eq!(
+        progress.next_height,
+        BlockHeight::new(SPENDING_BLOCK_HEIGHT)
+    );
+    assert!(!progress.reverted);
+    let applied = view
+        .consumer_state(TRANSPARENT_OUTPOINT_SPEND_CONSUMER_NAME)?
+        .ok_or("the recorded prefix must be applied")?;
+    assert_eq!(applied.tip_height, recorded_through);
+    let consumers: Vec<_> = view.chain_event_consumer_names().collect();
+    assert!(consumers.contains(&TRANSPARENT_OUTPOINT_SPEND_CONSUMER_NAME));
+    for &consumer in &consumers {
+        assert_eq!(
+            view.get_chain_event_cursor(consumer)?,
+            None,
+            "only the transition's last page advances the chain-event cursors"
+        );
+    }
+
+    harness.record_spent_outputs()?;
+    tailer.catch_up()?;
+    assert_eq!(view.chain_event_transition()?, None);
+    let state = view
+        .consumer_state(TRANSPARENT_OUTPOINT_SPEND_CONSUMER_NAME)?
+        .ok_or("the resumed transition must reach the tip")?;
+    assert_eq!(state.tip_height, BlockHeight::new(CHAIN_TIP_HEIGHT));
+    for &consumer in &consumers {
+        assert!(view.get_chain_event_cursor(consumer)?.is_some());
+    }
+
+    let rebuilt_directory = TempDir::new()?;
+    let rebuilt = open_root_and_ranking_view_store(rebuilt_directory.path())?;
+    harness.tailer(&rebuilt, "rebuilt-secondary")?.catch_up()?;
+    for schema in ROOT_AND_RANKING_CONSUMERS {
+        for &column_family in schema.column_families {
+            assert_eq!(
+                view_rows(&view, column_family)?,
+                view_rows(&rebuilt, column_family)?,
+                "{column_family} must match a replay over the complete record"
+            );
+        }
+    }
     Ok(())
 }
 
@@ -918,93 +872,6 @@ fn forked_spend_chains() -> Result<ForkedSpendChains, Box<dyn Error>> {
         replacement,
         first_spend_output,
     })
-}
-
-/// Prevout resolution counters recorded while one closure hydrated.
-struct PrevoutReads {
-    in_range: u64,
-    from_cache: u64,
-    from_canonical: u64,
-    producing_block_reads: u64,
-}
-
-fn with_prevout_metrics<T>(
-    hydrate: impl FnOnce() -> Result<T, MaterializerError>,
-) -> Result<(T, PrevoutReads), Box<dyn Error>> {
-    let recorder = PrometheusBuilder::new().build_recorder();
-    let handle = recorder.handle();
-    let hydrated = metrics::with_local_recorder(&recorder, hydrate)?;
-    let rendered = handle.render();
-    Ok((
-        hydrated,
-        PrevoutReads {
-            in_range: counter_value(
-                &rendered,
-                "zinder_materialized_view_prevout_resolutions_total",
-                "source=\"range\"",
-            ),
-            from_cache: counter_value(
-                &rendered,
-                "zinder_materialized_view_prevout_resolutions_total",
-                "source=\"cache\"",
-            ),
-            from_canonical: counter_value(
-                &rendered,
-                "zinder_materialized_view_prevout_resolutions_total",
-                "source=\"canonical\"",
-            ),
-            producing_block_reads: counter_value(
-                &rendered,
-                "zinder_materialized_view_prevout_block_reads_total",
-                "",
-            ),
-        },
-    ))
-}
-
-/// Sums every rendered sample of `metric` whose labels contain `label`,
-/// whatever other labels the sample carries.
-fn counter_value(rendered: &str, metric: &str, label: &str) -> u64 {
-    rendered
-        .lines()
-        .filter_map(|line| {
-            let (series, sample) = line.rsplit_once(' ')?;
-            let labels = series.strip_prefix(metric)?;
-            let matches = (labels.is_empty() || labels.starts_with('{')) && labels.contains(label);
-            matches.then(|| sample.parse::<u64>().ok()).flatten()
-        })
-        .sum()
-}
-
-/// Asserts that every block in `hydrated` carries the spend facts the
-/// uncached whole-range hydration derived for that block's inputs.
-fn assert_same_spends(
-    hydrated: &HashMap<BlockHeight, Arc<BlockCommitContext>>,
-    expected: &HashMap<BlockHeight, Arc<BlockCommitContext>>,
-) -> Result<(), Box<dyn Error>> {
-    for (height, context) in hydrated {
-        let expected_context = expected
-            .get(height)
-            .ok_or_else(|| format!("expected hydration must cover height {}", height.value()))?;
-        let spends = context
-            .transparent_spends()
-            .ok_or("transparent spends must be hydrated")?;
-        let expected_spends = expected_context
-            .transparent_spends()
-            .ok_or("transparent spends must be hydrated")?;
-        for input in context
-            .transactions
-            .iter()
-            .flat_map(|transaction| &transaction.transparent_inputs)
-            .filter(|input| !input.spent_outpoint.is_coinbase_sentinel())
-        {
-            let spend = spends
-                .get(&input.spent_outpoint)
-                .ok_or("every non-coinbase input must resolve")?;
-            assert_eq!(Some(spend), expected_spends.get(&input.spent_outpoint));
-        }
-    }
-    Ok(())
 }
 
 /// The NU8 fixture cut at its first post-quantum spend and published as a
@@ -1288,15 +1155,25 @@ struct CanonicalHarness {
 
 impl CanonicalHarness {
     async fn genesis_complete() -> Result<Self, Box<dyn Error>> {
+        let mut harness = Self::genesis_complete_unrecorded().await?;
+        harness.record_spent_outputs()?;
+        Ok(harness)
+    }
+
+    /// Publishes the genesis-complete chain without recording the outputs
+    /// its blocks spend.
+    async fn genesis_complete_unrecorded() -> Result<Self, Box<dyn Error>> {
         let blocks = coinbase_chain()?;
         let produced = blocks
             .get(&BlockHeight::new(1))
             .ok_or("the chain must start at height 1")?;
         let spent_outpoint = TransparentOutPoint::new(coinbase_transaction_id(produced)?, 0);
-        Self::spending(spent_outpoint).await
+        Self::spending_unrecorded(spent_outpoint).await
     }
 
-    async fn spending(spent_outpoint: TransparentOutPoint) -> Result<Self, Box<dyn Error>> {
+    async fn spending_unrecorded(
+        spent_outpoint: TransparentOutPoint,
+    ) -> Result<Self, Box<dyn Error>> {
         let blocks = spending_chain(spent_outpoint)?;
         let first_block = blocks
             .values()
@@ -1310,7 +1187,13 @@ impl CanonicalHarness {
             zinder_store::RawBlobRetention::None,
             CanonicalReorgPolicy::new(REORG_WINDOW_BLOCKS)?,
         )?;
-        Self::publish(blocks, build_plan).await
+        Self::publish_unrecorded(
+            blocks,
+            build_plan,
+            CHAIN_TIP_HEIGHT,
+            &sample_regtest_upgrade_activations(),
+        )
+        .await
     }
 
     async fn checkpointed_at_height_one() -> Result<Self, Box<dyn Error>> {
@@ -1375,6 +1258,17 @@ impl CanonicalHarness {
         blocks: BTreeMap<BlockHeight, SourceBlock>,
         activations: &NetworkUpgradeActivations,
     ) -> Result<Self, Box<dyn Error>> {
+        let mut harness = Self::publish_chain_unrecorded(blocks, activations).await?;
+        harness.record_spent_outputs()?;
+        Ok(harness)
+    }
+
+    /// Publishes every block of `blocks` as settled history without
+    /// recording the outputs they spend.
+    async fn publish_chain_unrecorded(
+        blocks: BTreeMap<BlockHeight, SourceBlock>,
+        activations: &NetworkUpgradeActivations,
+    ) -> Result<Self, Box<dyn Error>> {
         let first_block = blocks
             .values()
             .next()
@@ -1393,7 +1287,7 @@ impl CanonicalHarness {
             zinder_store::RawBlobRetention::None,
             CanonicalReorgPolicy::new(REORG_WINDOW_BLOCKS)?,
         )?;
-        Self::publish_settled_with_activations(blocks, build_plan, tip_height, activations).await
+        Self::publish_unrecorded(blocks, build_plan, tip_height, activations).await
     }
 
     /// Publishes block 1 and live-follows every subsequent block so every
@@ -1412,7 +1306,21 @@ impl CanonicalHarness {
         Ok(harness)
     }
 
+    /// Publishes `blocks` and records the outputs every block spends, as
+    /// ingest does once it follows the tip.
     async fn publish_settled_with_activations(
+        blocks: BTreeMap<BlockHeight, SourceBlock>,
+        build_plan: CanonicalStoreBuildPlan,
+        settled_height: u32,
+        activations: &NetworkUpgradeActivations,
+    ) -> Result<Self, Box<dyn Error>> {
+        let mut harness =
+            Self::publish_unrecorded(blocks, build_plan, settled_height, activations).await?;
+        harness.record_spent_outputs()?;
+        Ok(harness)
+    }
+
+    async fn publish_unrecorded(
         blocks: BTreeMap<BlockHeight, SourceBlock>,
         build_plan: CanonicalStoreBuildPlan,
         settled_height: u32,
@@ -1578,8 +1486,38 @@ impl CanonicalHarness {
             &cancel,
         );
         self.store = Some(follow_canonical_tip(store, follower).await?);
-        self.secondary.try_catch_up()?;
         self.blocks = blocks;
+        self.record_spent_outputs()
+    }
+
+    /// Records the outputs every visible block spends on the primary and
+    /// catches the secondary up.
+    fn record_spent_outputs(&mut self) -> Result<(), Box<dyn Error>> {
+        self.store
+            .as_ref()
+            .ok_or("the canonical store must be open")?
+            .record_spent_outputs_through_visible_tip(&mut SpentOutputResolver::default())?;
+        self.secondary.try_catch_up()?;
+        Ok(())
+    }
+
+    /// Records the outputs spent by blocks through `end` only, as a recording
+    /// pass that has not reached the tip leaves them.
+    fn record_spent_outputs_through(&mut self, end: BlockHeight) -> Result<(), Box<dyn Error>> {
+        let store = self
+            .store
+            .as_ref()
+            .ok_or("the canonical store must be open")?;
+        let mut resolver = SpentOutputResolver::default();
+        while let Some(range) = store.next_unrecorded_spent_output_range()? {
+            if range.start > end {
+                break;
+            }
+            let range = BlockHeightRange::inclusive(range.start, range.end.min(end));
+            let run = store.resolve_spent_outputs(&mut resolver, range)?;
+            store.commit_spent_outputs(&run)?;
+        }
+        self.secondary.try_catch_up()?;
         Ok(())
     }
 
@@ -1629,7 +1567,6 @@ impl CanonicalHarness {
             reorg_window_blocks: REORG_WINDOW_BLOCKS,
             chain_event_retention_window: Some(Duration::from_hours(168)),
             cursor_at_risk_warning: Duration::from_hours(24),
-            prevout_caches: ReplayPrevoutCaches::default(),
             volume_space_guard: None,
         })
     }

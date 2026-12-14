@@ -4,4 +4,3 @@
 )]
 
 mod integration;
-mod perf;

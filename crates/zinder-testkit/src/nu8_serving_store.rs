@@ -18,17 +18,16 @@ use tempfile::TempDir;
 use zinder_core::{BlockId, NetworkUpgradeActivations, UnixTimestampMillis};
 use zinder_ingest::{CanonicalConstructionConfig, load_fresh_canonical};
 use zinder_materialized_views::MaterializedViewStore;
-use zinder_materializer::{
-    MaterializedViewReplayConfig, MaterializedViewTailer, ReplayPrevoutCaches,
-};
+use zinder_materializer::{MaterializedViewReplayConfig, MaterializedViewTailer};
 use zinder_store::{
     CanonicalBaselinePublication, CanonicalReorgPolicy, CanonicalStoreBuildPlan,
     CanonicalStoreRequirements, RawBlobRetention, RocksDbCanonicalBuilder,
-    RocksDbCanonicalSecondary, RocksDbCanonicalStore, RocksDbResourceBudget,
+    RocksDbCanonicalSecondary, RocksDbCanonicalStore, RocksDbResourceBudget, SpentOutputResolver,
 };
 
 /// Builds and publishes the canonical store from every fixture block through
-/// production construction, returning the directory that holds it.
+/// production construction and records the outputs each block spends,
+/// returning the directory that holds it.
 ///
 /// # Errors
 ///
@@ -71,6 +70,7 @@ pub async fn build_nu8_canonical(
         UnixTimestampMillis::new(1_783_933_200_000),
     ))?;
     let store = validated.publish_baseline(publication)?;
+    store.record_spent_outputs_through_visible_tip(&mut SpentOutputResolver::default())?;
     Ok((temporary, store_path, store))
 }
 
@@ -121,7 +121,6 @@ pub fn build_tailer(
         reorg_window_blocks,
         chain_event_retention_window: Some(Duration::from_hours(168)),
         cursor_at_risk_warning: Duration::from_hours(24),
-        prevout_caches: ReplayPrevoutCaches::default(),
         volume_space_guard: None,
     }
 }

@@ -17,8 +17,9 @@
 //! The suite runs against the `RocksDB` readers and, for the canonical and
 //! chain event cases, against a reader that keeps its chain in memory and
 //! builds every value from that description, which shows a second engine can
-//! implement the canonical interface. The chain event cases also run against
-//! the `PostgreSQL` reader when a test database is configured.
+//! implement the canonical interface. The chain event and spent-output cases
+//! also run against the `PostgreSQL` reader when a test database is
+//! configured.
 
 use zinder_core::{BlockHeight, BlockId, NetworkUpgradeActivations};
 use zinder_query::{CanonicalReader, WalletProjectionReader};
@@ -30,6 +31,7 @@ pub(crate) mod coverage;
 mod in_memory;
 mod postgres;
 mod rocksdb;
+pub(crate) mod spent_outputs;
 pub(crate) mod stateless_serving;
 pub(crate) mod wallet;
 
@@ -160,6 +162,19 @@ macro_rules! sealed_segment_conformance {
     };
 }
 
+/// Instantiates every spent-output case as a test against `$harness`, each
+/// ignored with `$reason` when given.
+macro_rules! spent_output_conformance {
+    ($(#[ignore = $reason:literal])? $harness:ty) => {
+        $crate::integration::read_conformance::conformance_cases!(
+            $(#[ignore = $reason])?
+            $harness,
+            spent_outputs,
+            recorded_spent_outputs_read_values_and_scripts_within_a_budget,
+        );
+    };
+}
+
 /// Instantiates every wallet conformance case as a test against
 /// `$harness`.
 macro_rules! wallet_reader_conformance {
@@ -218,5 +233,6 @@ macro_rules! stateless_serving_conformance {
 
 pub(crate) use {
     canonical_reader_conformance, chain_event_conformance, conformance_cases, coverage_conformance,
-    sealed_segment_conformance, stateless_serving_conformance, wallet_reader_conformance,
+    sealed_segment_conformance, spent_output_conformance, stateless_serving_conformance,
+    wallet_reader_conformance,
 };

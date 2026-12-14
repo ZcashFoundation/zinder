@@ -15,10 +15,10 @@ use parking_lot::Mutex;
 use tokio::sync::{Notify, Semaphore};
 use zinder_core::{
     BlockBlobArtifact, BlockFinalNoteCommitmentRoots, BlockHash, BlockHeaderArtifact, BlockHeight,
-    BlockHeightRange, CanonicalBlockFacts, CanonicalHistoryBounds, ChainEpoch, ChainEpochId,
-    CompactBlock, DisplacedBlock, DisplacedBlockArchiveCoverage, FinalNoteCommitmentRoot, Network,
-    NetworkUpgradeActivations, SubtreeRootArtifact, SubtreeRootRange, TransactionId,
-    TransactionLocation,
+    BlockHeightRange, BlockSpentOutputValues, BlockSpentOutputsWithinBudget, CanonicalBlockFacts,
+    CanonicalHistoryBounds, ChainEpoch, ChainEpochId, CompactBlock, DisplacedBlock,
+    DisplacedBlockArchiveCoverage, FinalNoteCommitmentRoot, Network, NetworkUpgradeActivations,
+    SubtreeRootArtifact, SubtreeRootRange, TransactionId, TransactionLocation,
 };
 use zinder_store::{
     BlockHashLookup, CanonicalActivationSchedule, CanonicalEventFence, ChainEventEnvelope,
@@ -423,6 +423,25 @@ impl CanonicalReader for ObservedCanonicalReader {
         heights: Vec<BlockHeight>,
     ) -> CanonicalReplayFactsStream<'_> {
         self.count().stream_block_replay_facts_at_heights(heights)
+    }
+
+    async fn block_spent_outputs_within_budget(
+        &self,
+        height: BlockHeight,
+        max_script_bytes: u64,
+    ) -> Result<Option<BlockSpentOutputsWithinBudget>, StorageReadError> {
+        self.count()
+            .block_spent_outputs_within_budget(height, max_script_bytes)
+            .await
+    }
+
+    async fn block_spent_output_values_at_heights(
+        &self,
+        heights: &[BlockHeight],
+    ) -> Result<Vec<Option<BlockSpentOutputValues>>, StorageReadError> {
+        self.count()
+            .block_spent_output_values_at_heights(heights)
+            .await
     }
 
     async fn stored_final_note_commitment_roots_in_range(

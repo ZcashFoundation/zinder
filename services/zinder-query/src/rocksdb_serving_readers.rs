@@ -21,11 +21,11 @@ use parking_lot::RwLock;
 use tokio::sync::OnceCell;
 use zinder_core::{
     BlockBlobArtifact, BlockFinalNoteCommitmentRoots, BlockHash, BlockHeaderArtifact, BlockHeight,
-    BlockHeightRange, BlockId, CanonicalBlockFacts, CanonicalHistoryBounds, ChainEpoch,
-    ChainEpochId, CompactBlock, DisplacedBlock, DisplacedBlockArchiveCoverage,
-    FinalNoteCommitmentRoot, Network, NetworkUpgradeActivations, SubtreeRootArtifact,
-    SubtreeRootRange, TransactionId, TransactionLocation, TransparentLockHash, TransparentOutPoint,
-    TransparentOutpointSpendStatus,
+    BlockHeightRange, BlockId, BlockSpentOutputValues, BlockSpentOutputsWithinBudget,
+    CanonicalBlockFacts, CanonicalHistoryBounds, ChainEpoch, ChainEpochId, CompactBlock,
+    DisplacedBlock, DisplacedBlockArchiveCoverage, FinalNoteCommitmentRoot, Network,
+    NetworkUpgradeActivations, SubtreeRootArtifact, SubtreeRootRange, TransactionId,
+    TransactionLocation, TransparentLockHash, TransparentOutPoint, TransparentOutpointSpendStatus,
 };
 use zinder_store::{
     ArtifactFamily, BlockHashLookup, CanonicalActivationSchedule, CanonicalEventFence,
@@ -865,6 +865,29 @@ macro_rules! impl_rocksdb_canonical_reader_ops {
             heights: Vec<BlockHeight>,
         ) -> CanonicalReplayFactsStream<'_> {
             self.stream_replay_facts(heights)
+        }
+
+        async fn block_spent_outputs_within_budget(
+            &self,
+            height: BlockHeight,
+            max_script_bytes: u64,
+        ) -> Result<Option<BlockSpentOutputsWithinBudget>, StorageReadError> {
+            self.read(move |secondary| {
+                secondary.block_spent_outputs_within_budget(height, max_script_bytes)
+            })
+            .await
+        }
+
+        async fn block_spent_output_values_at_heights(
+            &self,
+            heights: &[BlockHeight],
+        ) -> Result<Vec<Option<BlockSpentOutputValues>>, StorageReadError> {
+            if heights.is_empty() {
+                return Ok(Vec::new());
+            }
+            let heights = heights.to_vec();
+            self.read(move |secondary| secondary.block_spent_output_values_at_heights(&heights))
+                .await
         }
 
         async fn stored_final_note_commitment_roots_in_range(
