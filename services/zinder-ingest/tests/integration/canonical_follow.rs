@@ -31,9 +31,9 @@ use zinder_core::{
 use zinder_ingest::{
     CanonicalConstructionConfig, CanonicalControlCommand, CanonicalControlHandle,
     CanonicalFollowConfig, CanonicalFollower, CheckpointComponent, CommitmentTreeSizes,
-    PositionedCanonicalBlock, RawBlobPolicy, RetainedRawBlobs, canonical_control_channel,
-    follow_canonical_tip, follow_canonical_tip_with_control, load_fresh_canonical,
-    position_canonical_block, prepare_canonical_block,
+    PositionedCanonicalBlock, RawBlobPolicy, RetainedRawBlobs, SourceTipWake,
+    canonical_control_channel, follow_canonical_tip, follow_canonical_tip_with_control,
+    load_fresh_canonical, position_canonical_block, prepare_canonical_block,
 };
 use zinder_proto::v1::ingest::{CanonicalEventPageRequest, CanonicalWriterStatusResponse};
 use zinder_runtime::{
@@ -580,6 +580,7 @@ async fn canonical_follower_settles_from_local_header_without_historical_source_
             max_replacement_bytes: zinder_ingest::DEFAULT_MAX_REPLACEMENT_BYTES,
             node_failover: None,
             retained_history_check_interval: None,
+            source_tip_wake: None,
         },
         &readiness,
         &cancel,
@@ -653,6 +654,7 @@ async fn canonical_follower_cancellation_after_reorg_preparation_preserves_origi
             max_replacement_bytes: zinder_ingest::DEFAULT_MAX_REPLACEMENT_BYTES,
             node_failover: None,
             retained_history_check_interval: None,
+            source_tip_wake: None,
         },
         &readiness,
         &cancel,
@@ -751,6 +753,7 @@ async fn canonical_follower_replaces_shallow_fork_reopens_and_continues_appendin
             max_replacement_bytes: zinder_ingest::DEFAULT_MAX_REPLACEMENT_BYTES,
             node_failover: None,
             retained_history_check_interval: None,
+            source_tip_wake: None,
         },
         &readiness,
         &cancel,
@@ -833,6 +836,7 @@ async fn canonical_follower_replaces_shallow_fork_reopens_and_continues_appendin
             max_replacement_bytes: zinder_ingest::DEFAULT_MAX_REPLACEMENT_BYTES,
             node_failover: None,
             retained_history_check_interval: None,
+            source_tip_wake: None,
         },
         &append_readiness,
         &append_cancel,
@@ -911,6 +915,7 @@ async fn canonical_follower_refuses_a_fork_below_settlement_without_mutation()
             max_replacement_bytes: zinder_ingest::DEFAULT_MAX_REPLACEMENT_BYTES,
             node_failover: None,
             retained_history_check_interval: None,
+            source_tip_wake: None,
         },
         &readiness,
         &cancel,
@@ -1562,6 +1567,7 @@ async fn canonical_follower_follows_a_deeper_fork_after_an_in_place_window_raise
             max_replacement_bytes: zinder_ingest::DEFAULT_MAX_REPLACEMENT_BYTES,
             node_failover: None,
             retained_history_check_interval: None,
+            source_tip_wake: None,
         },
         &readiness,
         &cancel,
@@ -1769,6 +1775,7 @@ async fn follow_fork_with_replacement_budget(
             max_replacement_bytes,
             node_failover: None,
             retained_history_check_interval: None,
+            source_tip_wake: None,
         },
         &readiness,
         &cancel,
@@ -1810,6 +1817,7 @@ fn follower_to_target<'a, Source: NodeSource>(
             max_replacement_bytes: zinder_ingest::DEFAULT_MAX_REPLACEMENT_BYTES,
             node_failover: None,
             retained_history_check_interval: None,
+            source_tip_wake: None,
         },
         readiness,
         cancel,
@@ -1836,6 +1844,7 @@ pub(super) fn single_pass_follower<'a>(
             max_replacement_bytes: zinder_ingest::DEFAULT_MAX_REPLACEMENT_BYTES,
             node_failover: None,
             retained_history_check_interval: None,
+            source_tip_wake: None,
         },
         readiness,
         cancel,
@@ -1924,6 +1933,7 @@ async fn retention_steps_yield_to_canonical_source_observation()
                 max_replacement_bytes: zinder_ingest::DEFAULT_MAX_REPLACEMENT_BYTES,
                 node_failover: None,
                 retained_history_check_interval: None,
+                source_tip_wake: None,
             },
             &readiness,
             &cancel,
@@ -1944,6 +1954,113 @@ async fn retention_steps_yield_to_canonical_source_observation()
     assert!(second_outcome.has_immediate_work());
     let _store = tokio::time::timeout(Duration::from_secs(1), follower_task).await???;
     assert_eq!(source.calls(), vec![SourceCall::Tip, SourceCall::Tip]);
+    Ok(())
+}
+
+/// Follows a published store whose tip equals the node's, with a one-hour
+/// poll interval and `wake`, and returns the source and the follower task.
+async fn follow_at_tip_with_an_hour_poll(
+    store_path: &std::path::Path,
+    wake: Option<SourceTipWake>,
+    cancel: &CancellationToken,
+) -> Result<
+    (
+        RecordingParseableSource,
+        tokio::task::JoinHandle<
+            Result<zinder_store::RocksDbCanonicalStore, zinder_ingest::CanonicalFollowError>,
+        >,
+    ),
+    Box<dyn std::error::Error>,
+> {
+    let blocks = parseable_multi_block_chain()?;
+    let activations = Arc::new(sample_regtest_upgrade_activations());
+    let checkpoints = checkpoints_for_parseable_chain(&blocks, &activations)?;
+    let source = RecordingParseableSource::new(blocks.clone(), checkpoints, BlockHeight::new(4));
+    let store = publish_parseable_store(
+        &source,
+        &blocks,
+        Arc::clone(&activations),
+        store_path,
+        4,
+        BlockHeight::new(4),
+    )
+    .await?;
+    source.clear_calls();
+    source.cancel_after_tip_call(2, cancel.clone());
+    let follower_source = source.clone();
+    let follower_cancel = cancel.clone();
+    let follower_task = tokio::spawn(async move {
+        let readiness = ComposedReadiness::new(Readiness::default(), &[]);
+        let follower = CanonicalFollower::new(
+            &follower_source,
+            activations,
+            CanonicalFollowConfig {
+                request_timeout: Duration::from_secs(5),
+                poll_interval: Duration::from_hours(1),
+                lag_threshold_blocks: 0,
+                target_height: None,
+                event_retention_window: None,
+                event_retention_check_interval: Duration::from_hours(1),
+                mempool_ready_gate: None,
+                max_replacement_bytes: zinder_ingest::DEFAULT_MAX_REPLACEMENT_BYTES,
+                node_failover: None,
+                retained_history_check_interval: None,
+                source_tip_wake: wake,
+            },
+            &readiness,
+            &follower_cancel,
+        );
+        follow_canonical_tip(store, follower).await
+    });
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while source.tip_call_count() < 1 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the follower never observed the node's tip"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    Ok((source, follower_task))
+}
+
+/// A follower waiting at the tip observes the node again as soon as the node
+/// announces a new tip, long before its poll interval passes.
+#[tokio::test]
+async fn an_announced_node_tip_ends_the_wait_at_the_tip_before_the_poll_interval()
+-> Result<(), Box<dyn std::error::Error>> {
+    let temporary = tempdir()?;
+    let wake = SourceTipWake::new();
+    let cancel = CancellationToken::new();
+    let (source, follower_task) = follow_at_tip_with_an_hour_poll(
+        &temporary.path().join("canonical"),
+        Some(wake.clone()),
+        &cancel,
+    )
+    .await?;
+
+    wake.announce();
+
+    let _store = tokio::time::timeout(Duration::from_secs(5), follower_task)
+        .await
+        .map_err(|_| "the announcement did not end the wait at the tip")???;
+    assert_eq!(source.calls(), vec![SourceCall::Tip, SourceCall::Tip]);
+    Ok(())
+}
+
+/// Without a wake, the follower at the tip observes the node again only when
+/// its poll interval passes.
+#[tokio::test]
+async fn a_follower_without_a_node_tip_wake_waits_for_its_poll_interval()
+-> Result<(), Box<dyn std::error::Error>> {
+    let temporary = tempdir()?;
+    let cancel = CancellationToken::new();
+    let (source, follower_task) =
+        follow_at_tip_with_an_hour_poll(&temporary.path().join("canonical"), None, &cancel).await?;
+
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(source.calls(), vec![SourceCall::Tip]);
+    cancel.cancel();
+    let _store = tokio::time::timeout(Duration::from_secs(5), follower_task).await???;
     Ok(())
 }
 
@@ -1994,6 +2111,7 @@ async fn canonical_follower_reports_source_outage_and_resumes_after_recovery()
                 max_replacement_bytes: zinder_ingest::DEFAULT_MAX_REPLACEMENT_BYTES,
                 node_failover: None,
                 retained_history_check_interval: None,
+                source_tip_wake: None,
             },
             &follower_readiness,
             &cancel,
@@ -2104,6 +2222,7 @@ async fn reports_around_stalled_block_read(
             max_replacement_bytes: zinder_ingest::DEFAULT_MAX_REPLACEMENT_BYTES,
             node_failover: None,
             retained_history_check_interval: None,
+            source_tip_wake: None,
         },
         &readiness,
         &cancel,
@@ -2307,6 +2426,7 @@ pub(super) fn follower_with_default_request_timeout<'a>(
             max_replacement_bytes: zinder_ingest::DEFAULT_MAX_REPLACEMENT_BYTES,
             node_failover: None,
             retained_history_check_interval: None,
+            source_tip_wake: None,
         },
         readiness,
         cancel,
@@ -4094,6 +4214,7 @@ fn fixed_tip_follower<'a>(
             max_replacement_bytes: zinder_ingest::DEFAULT_MAX_REPLACEMENT_BYTES,
             node_failover: None,
             retained_history_check_interval: None,
+            source_tip_wake: None,
         },
         readiness,
         cancel,
@@ -4224,6 +4345,7 @@ fn mempool_gated_follower<'a>(
             max_replacement_bytes: zinder_ingest::DEFAULT_MAX_REPLACEMENT_BYTES,
             node_failover: None,
             retained_history_check_interval: None,
+            source_tip_wake: None,
         },
         readiness,
         cancel,
@@ -4551,6 +4673,10 @@ async fn verify_bounded_retention_steps_with_control(
 }
 
 #[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "the interleaving proof keeps its retention steps, control reads, and appends in one timeline"
+)]
 async fn canonical_follower_interleaves_bounded_retention_with_control_reads_and_block_appends()
 -> Result<(), Box<dyn std::error::Error>> {
     let activations = Arc::new(sample_regtest_upgrade_activations());
@@ -4607,6 +4733,7 @@ async fn canonical_follower_interleaves_bounded_retention_with_control_reads_and
             max_replacement_bytes: zinder_ingest::DEFAULT_MAX_REPLACEMENT_BYTES,
             node_failover: None,
             retained_history_check_interval: None,
+            source_tip_wake: None,
         },
         &readiness,
         &cancel,
@@ -4754,6 +4881,7 @@ async fn sustained_concurrent_reads_do_not_starve_at_tip_poll_or_shutdown()
                 max_replacement_bytes: zinder_ingest::DEFAULT_MAX_REPLACEMENT_BYTES,
                 node_failover: None,
                 retained_history_check_interval: None,
+                source_tip_wake: None,
             },
             &readiness,
             &follower_cancel,

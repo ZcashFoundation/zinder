@@ -1819,8 +1819,10 @@ const TAIL_DOCS: &[EnvVarDoc] = &[
         used_by: &["zinder-ingest"],
         requirement: Requirement::Optional,
         sensitive: false,
-        description: "Canonical follower poll cadence in milliseconds. Must be greater than zero. \
-                      Defaults to 1000.",
+        description: "Canonical follower poll cadence in milliseconds. With the RocksDB storage \
+                      engine, when the primary node's `indexer_grpc_addr` is set, the node's \
+                      chain-tip stream also wakes the follower on each new tip, and this poll \
+                      is the fallback. Must be greater than zero. Defaults to 1000.",
     },
     EnvVarDoc {
         name: "ZINDER_INGEST__FOLLOW__LAG_THRESHOLD_BLOCKS",

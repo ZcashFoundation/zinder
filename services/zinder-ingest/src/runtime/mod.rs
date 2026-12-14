@@ -534,6 +534,11 @@ async fn execute_ingest(
                 })
             });
             let control_commands = canonical_control_tasks.commands.take();
+            let source_tip_subscription = start_source_tip_wake(
+                &command_config.runtime_config.node,
+                &mut writer_config.follow,
+                &worker_cancel,
+            );
             let writer = follow_admitted_canonical_store(
                 store,
                 &nodes,
@@ -542,13 +547,17 @@ async fn execute_ingest(
                 &worker_cancel,
                 control_commands,
             );
-            Box::pin(supervise_canonical_writer(
+            let followed = Box::pin(supervise_canonical_writer(
                 writer,
                 &worker_cancel,
                 &mut canonical_control_tasks,
             ))
             .await
-            .map(drop)
+            .map(drop);
+            if let Some(subscription) = source_tip_subscription {
+                subscription.abort();
+            }
+            followed
         }
         Err(crate::CanonicalWriterError::Cancelled) => Ok(()),
         Err(error) => Err(error),
@@ -1099,8 +1108,30 @@ fn canonical_writer_config(
                     |health| health.poll_interval,
                 ),
             ),
+            source_tip_wake: None,
         },
     }
+}
+
+/// Wakes the canonical follower on the primary node's chain-tip stream.
+///
+/// Returns the subscription task when that node's indexer endpoint is
+/// configured. Without the endpoint the follow poll alone finds new tips.
+/// The PostgreSQL writer keeps its own poll and does not use the wake.
+fn start_source_tip_wake(
+    node: &NodeTarget,
+    follow: &mut CanonicalFollowConfig,
+    cancel: &CancellationToken,
+) -> Option<tokio::task::JoinHandle<()>> {
+    let target = ZebraIndexerSourceTarget::from_node_target(node)?;
+    let wake = crate::SourceTipWake::new();
+    follow.source_tip_wake = Some(wake.clone());
+    Some(crate::spawn_source_tip_subscription(
+        zinder_source::ZebraIndexerChainTipSource::new(target),
+        wake,
+        crate::SourceTipResubscribeBackoff::default(),
+        cancel.clone(),
+    ))
 }
 
 fn log_canonical_writer_start(

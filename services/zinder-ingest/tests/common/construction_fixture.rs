@@ -357,6 +357,7 @@ pub(crate) fn held_construction_writer_config(
             max_replacement_bytes: DEFAULT_MAX_REPLACEMENT_BYTES,
             node_failover: None,
             retained_history_check_interval: None,
+            source_tip_wake: None,
         },
     }
 }
