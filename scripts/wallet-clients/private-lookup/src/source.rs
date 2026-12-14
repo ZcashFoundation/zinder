@@ -10,8 +10,8 @@ use std::net::SocketAddrV4;
 use tokio_stream::StreamExt;
 use zakura_pir_publisher::transparent::filter::BlockHash;
 use zinder_client::{
-    BlockHeight, BlockHeightRange, BlockSelector, ChainEpochPin, ChainSnapshot,
-    CompactBlockArtifact, Network, RemoteChainIndex, TxStatus,
+    BlockHeight, BlockHeightRange, BlockSelector, ChainEpochPin, ChainSnapshot, CompactBlock,
+    Network, RemoteChainIndex, TxStatus,
 };
 use zinder_source::{NodeAuth, ZebraJsonRpcSource};
 
@@ -72,7 +72,7 @@ impl WriterReadiness {
         let response = self.client.get(&self.readiness).send().await?;
         ensure!(response.status() == 200, "Regtest index is not ready");
         let ready: Readiness = serde_json::from_slice(&response.bytes().await?)?;
-        // Writer readiness reports only height. WalletQuery may still expose
+        // Writer readiness reports only height. ChainIndex may still expose
         // the displaced block after a same-height reorganization.
         let node_hash = self.node.fetch_block_hash(pin.visible_tip_height).await?;
         ensure!(
@@ -86,7 +86,7 @@ impl WriterReadiness {
 #[derive(Default)]
 pub(crate) struct Chain {
     pub dataset: Dataset,
-    blocks: Vec<CompactBlockArtifact>,
+    blocks: Vec<CompactBlock>,
 }
 
 impl Chain {
@@ -97,7 +97,7 @@ impl Chain {
         }
     }
 
-    pub fn after(&self, height: u64) -> &[CompactBlockArtifact] {
+    pub fn after(&self, height: u64) -> &[CompactBlock] {
         &self.blocks[height.saturating_sub(self.dataset.parent().0) as usize..]
     }
 
@@ -126,7 +126,7 @@ impl Chain {
         self.block_hash(height).to_display_hex()
     }
 
-    pub fn append(&mut self, block: CompactBlockArtifact) -> Result<()> {
+    pub fn append(&mut self, block: CompactBlock) -> Result<()> {
         let previous = match self.blocks.last() {
             Some(last) => last.block_hash().as_bytes(),
             None => *BlockHash::from_display_hex(self.dataset.parent().1)?.internal_bytes(),
@@ -255,7 +255,7 @@ impl Chain {
 
 pub(crate) struct Changes {
     pub common: u64,
-    pub blocks: Vec<CompactBlockArtifact>,
+    pub blocks: Vec<CompactBlock>,
     pub bodies: Bodies,
     pub pin: ChainEpochPin,
     pub settled: u64,

@@ -8,7 +8,7 @@ use zakura_pir_publisher::transparent::{
     filter::ScriptBytes,
     txid::{DisplayEntry, DisplayFacts, DisplayOutput},
 };
-use zinder_client::{BlockHeight, CompactBlockArtifact, Network, TransactionId};
+use zinder_client::{BlockHeight, CompactBlock, Network, TransactionId};
 use zinder_core::{
     CompactTransaction, CompactTransactionData, NetworkUpgradeActivations, transaction_fee_zat,
 };
@@ -187,11 +187,7 @@ impl Records {
         Ok(())
     }
 
-    pub fn append(
-        &mut self,
-        block: CompactBlockArtifact,
-        bodies: &mut Bodies,
-    ) -> Result<CompactBlockArtifact> {
+    pub fn append(&mut self, block: CompactBlock, bodies: &mut Bodies) -> Result<CompactBlock> {
         let height = block.height().value();
         // Blocks before coverage publish nothing, but later spends need their outputs.
         let covered = u64::from(height) >= self.dataset.first();
@@ -305,7 +301,7 @@ impl Records {
                 .push(height_counts(&SEAL, &self.display[begin..]));
             self.ends.push(self.display.len());
         }
-        Ok(CompactBlockArtifact::new(
+        Ok(CompactBlock::new(
             block.block_id,
             block.previous_block_hash,
             block.time,
@@ -318,19 +314,23 @@ impl Records {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use zinder_core::wire::encode_rpc_transaction_id_hex;
     use zinder_source::decode::decode_block;
+    use zinder_testkit::{
+        block_fixtures::{
+            ZCASH_TESTNET_ORCHARD_BLOCK_1842462, ZCASH_TESTNET_SAPLING_BLOCK_1842432,
+            fixture_block_bytes,
+        },
+        nu8_regtest_chain::Nu8RegtestChain,
+    };
 
     #[test]
     fn transparent_display_excludes_zip233_removals_from_the_fee() -> Result<()> {
-        let fixture: serde_json::Value = serde_json::from_str(include_str!(
-            "../../../../services/zinder-ingest/tests/fixtures/zakura-nu8-regtest-chain.json"
-        ))?;
-        let wire = hex::decode(
-            fixture["blocks"][133]["raw_block_hex"]
-                .as_str()
-                .context("missing NU8 block")?,
-        )?;
-        let block = decode_block(&wire)?;
+        let chain = Nu8RegtestChain::load().map_err(|err| anyhow::Error::from_boxed(err.into()))?;
+        let wire = chain
+            .raw_block_bytes(BlockHeight::new(133))
+            .context("missing NU8 block")?;
+        let block = decode_block(wire)?;
         let mined = &block.transactions()[3];
         let mut tx = CompactTransaction {
             transaction_id: mined.transaction_id(),
@@ -338,18 +338,25 @@ mod tests {
             data: mined.compact_transaction_data()?,
         };
         tx.data.fee_zat = mined.stated_fee_zat()?;
-        let previous = &fixture["blocks"][124]["transactions"][1];
+        let previous = chain
+            .oracles(BlockHeight::new(124))
+            .get(1)
+            .context("missing previous transaction")?;
         let outpoint = &tx.data.transparent_inputs[0];
         let txid = Txid(outpoint.previous_transaction_id.as_bytes());
-        assert_eq!(txid.to_display_hex(), previous["txid"]);
-        let input = &previous["vout"][outpoint.previous_output_index as usize];
+        assert_eq!(
+            txid.to_display_hex(),
+            encode_rpc_transaction_id_hex(previous.transaction_id)
+        );
+        let (&(_, value), script) = previous
+            .script_outputs
+            .iter()
+            .zip(&previous.script_pub_keys)
+            .find(|((index, _), _)| *index == outpoint.previous_output_index)
+            .context("missing spent output")?;
         let spent = DisplayOutput {
-            value: input["value_zat"].as_u64().context("missing spent value")?,
-            script: hex::decode(
-                input["script_hex"]
-                    .as_str()
-                    .context("missing spent script")?,
-            )?,
+            value,
+            script: script.clone(),
         };
         let output = &tx.data.transparent_outputs[0];
         let paid = DisplayOutput {
@@ -365,26 +372,15 @@ mod tests {
     #[test]
     fn fee_includes_sapling_and_orchard_balances_from_pinned_blocks() -> Result<()> {
         let fixtures = [
+            (ZCASH_TESTNET_SAPLING_BLOCK_1842432, vec![250_000_000; 50]),
             (
-                include_str!(
-                    "../../../../services/zinder-ingest/tests/fixtures/zcash-testnet-sapling-block-1842432.json"
-                ),
-                vec![250_000_000; 50],
-            ),
-            (
-                include_str!(
-                    "../../../../services/zinder-ingest/tests/fixtures/zcash-testnet-orchard-block-1842462.json"
-                ),
+                ZCASH_TESTNET_ORCHARD_BLOCK_1842462,
                 vec![250_028_000, 250_001_000],
             ),
         ];
         for (fixture, values) in fixtures {
-            let fixture: serde_json::Value = serde_json::from_str(fixture)?;
-            let wire = hex::decode(
-                fixture["raw_block_hex"]
-                    .as_str()
-                    .context("missing block bytes")?,
-            )?;
+            let wire = fixture_block_bytes(fixture)
+                .map_err(|err| anyhow::Error::from_boxed(err.into()))?;
             let block = decode_block(&wire)?;
             let height = block.coinbase_height().context("missing height")?;
             let mined = &block.transactions()[1];

@@ -4,7 +4,7 @@ use std::net::SocketAddrV4;
 /// Follow Zinder Regtest and publish private transparent history and transaction display.
 #[derive(Parser)]
 struct Args {
-    /// Local Zinder WalletQuery endpoint (IPv4 loopback).
+    /// Local Zinder ChainIndex endpoint (IPv4 loopback).
     #[arg(long, value_name = "IP:PORT")]
     rpc: SocketAddrV4,
     /// Local zinder-index operations endpoint for writer readiness (IPv4 loopback).

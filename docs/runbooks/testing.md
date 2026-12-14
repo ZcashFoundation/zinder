@@ -1870,10 +1870,13 @@ workspace and does not change the production coverage in
 [ADR-0026](../adrs/0026-private-information-retrieval-sidecar-boundary.md).
 
 Start the [disposable wallet Regtest fixture](#disposable-wallet-regtest-fixtures)
-and leave it running. Use an owned fixture with port base 42100 for these
-loopback addresses. The publisher checks the writer's readiness and confirms
-the wallet endpoint's tip hash with the Regtest node. A replacement block at
-the same height keeps the publisher unavailable until both branches agree.
+with a Zinder build from this checkout and leave it running. The publisher
+uses `ChainIndex`, which requires native contract revision 20 or later.
+Use port base 42100 for the loopback addresses below.
+
+The publisher checks the writer's readiness and compares the native query
+endpoint's tip hash with the Regtest node's. After a replacement at the same
+height, the publisher stays unavailable until the hashes match.
 
 Before running Cargo, prepare the pinned `zakura-pir-client` 0.0.1-rc7
 archive. The helper verifies its digest and changes only the test copy's

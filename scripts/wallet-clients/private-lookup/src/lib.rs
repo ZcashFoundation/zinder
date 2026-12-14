@@ -201,7 +201,7 @@ async fn shutdown() -> std::io::Result<()> {
     tokio::signal::ctrl_c().await
 }
 
-/// Follow a local Zinder WalletQuery endpoint until the listener stops.
+/// Follow a local Zinder ChainIndex endpoint until the listener stops.
 pub async fn serve(
     rpc: SocketAddrV4,
     index_ops: SocketAddrV4,
@@ -215,7 +215,7 @@ pub async fn serve(
     );
     ensure!(
         rpc != listen && index_ops != listen && rpc != index_ops,
-        "use separate addresses for WalletQuery, index ops, and PIR"
+        "use separate addresses for ChainIndex, index ops, and PIR"
     );
     let index = source(rpc)?;
     let writer = WriterReadiness::new(index_ops, node_rpc)?;

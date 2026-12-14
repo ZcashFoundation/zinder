@@ -1,22 +1,16 @@
 use super::*;
 use crate::{publication::Coverage, records::Records, source::Chain};
 use axum::body::{Body, to_bytes};
-use zinder_client::{
-    BlockHash, BlockHeight, BlockId, ChainEpochPin, CompactBlockArtifact, TransactionId,
-};
+use zinder_client::{BlockHash, BlockHeight, BlockId, ChainEpochPin, CompactBlock, TransactionId};
 use zinder_core::{
     CompactChainMetadata, CompactTransaction, CompactTransactionData, CompactTransparentInput,
     CompactTransparentOutput,
 };
 
-fn block(
-    height: u32,
-    parent: BlockHash,
-    txs: Vec<CompactTransaction>,
-) -> Result<CompactBlockArtifact> {
+fn block(height: u32, parent: BlockHash, txs: Vec<CompactTransaction>) -> Result<CompactBlock> {
     let mut hash = [0; 32];
     hash[..4].copy_from_slice(&height.to_le_bytes());
-    Ok(CompactBlockArtifact::new(
+    Ok(CompactBlock::new(
         BlockId::new(BlockHeight::new(height), BlockHash::from_bytes(hash)),
         parent,
         0,

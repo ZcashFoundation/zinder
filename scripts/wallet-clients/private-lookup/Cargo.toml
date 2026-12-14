@@ -35,6 +35,9 @@ zinder-core = { path = "../../../crates/zinder-core", default-features = false }
 zinder-proto = { path = "../../../crates/zinder-proto" }
 zinder-source = { path = "../../../crates/zinder-source" }
 
+[dev-dependencies]
+zinder-testkit = { path = "../../../crates/zinder-testkit" }
+
 # prepare.py stages the published client with a patched SQLite dependency.
 [patch.crates-io]
 zakura-pir-client = { path = "../../../.tmp/zakura-pir-client-0.0.1-rc7" }
