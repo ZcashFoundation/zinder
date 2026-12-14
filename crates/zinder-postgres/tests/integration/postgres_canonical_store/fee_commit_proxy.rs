@@ -65,8 +65,8 @@ impl CommitProxy {
     }
 
     /// Withholds the completion of the next request whose bytes contain
-    /// `marker`, and every later response on its connection, while keeping
-    /// the connection open.
+    /// `marker`, shorter than 256 bytes, and every later response on its
+    /// connection, while keeping the connection open.
     pub(super) fn withhold_response_to(&self, marker: &'static [u8]) -> oneshot::Receiver<()> {
         let (seen_request, received) = oneshot::channel();
         *self.request_intercept.lock() = Some((marker, seen_request));
@@ -96,8 +96,12 @@ impl Drop for CommitProxy {
     }
 }
 
+/// The request bytes kept between reads, so a marker shorter than this that
+/// TCP splits across reads still matches.
+const CARRIED_REQUEST_BYTES: usize = 256;
+
 /// Forwards requests, and arms `armed` with the intercepted request's signal
-/// before forwarding the request that contains its marker.
+/// before forwarding the bytes that complete its marker.
 async fn relay_requests(
     mut client: tcp::OwnedReadHalf,
     mut upstream: tcp::OwnedWriteHalf,
@@ -105,21 +109,81 @@ async fn relay_requests(
     armed: &Mutex<Option<oneshot::Sender<()>>>,
 ) -> io::Result<()> {
     let mut buffer = vec![0; 64 * 1024];
+    let mut recent = Vec::with_capacity(CARRIED_REQUEST_BYTES);
     loop {
         let read = client.read(&mut buffer).await?;
         if read == 0 {
             return Ok(());
         }
-        let request = &buffer[..read];
+        let carried = recent.len();
+        recent.extend_from_slice(&buffer[..read]);
+        // A match must end in this read, so a marker that an earlier
+        // request already carried does not arm a later one.
         let matched = intercept.lock().take_if(|(marker, _)| {
-            request
+            let from = carried.saturating_sub(marker.len().saturating_sub(1));
+            recent[from..]
                 .windows(marker.len())
                 .any(|window| window == *marker)
         });
         if let Some((_, seen_request)) = matched {
             *armed.lock() = Some(seen_request);
         }
-        upstream.write_all(request).await?;
+        upstream.write_all(&buffer[..read]).await?;
+        recent.drain(..recent.len().saturating_sub(CARRIED_REQUEST_BYTES));
+    }
+}
+
+async fn connected_pair() -> io::Result<(TcpStream, TcpStream)> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let connecting = TcpStream::connect(listener.local_addr()?);
+    let (connected, accepted) = tokio::join!(connecting, listener.accept());
+    Ok((connected?, accepted?.0))
+}
+
+async fn forwarded(upstream: &mut TcpStream, expected: &[u8]) -> io::Result<()> {
+    let mut received = vec![0; expected.len()];
+    upstream.read_exact(&mut received).await?;
+    assert_eq!(received, expected);
+    Ok(())
+}
+
+/// A marker that TCP delivers in two reads arms the intercept, and a marker
+/// an earlier request already carried does not arm a later intercept.
+#[tokio::test]
+async fn a_marker_split_across_reads_arms_the_intercept() -> Result<()> {
+    let (mut client, proxy_client) = connected_pair().await?;
+    let (proxy_upstream, mut upstream) = connected_pair().await?;
+    let intercept = Mutex::new(None);
+    let armed = Mutex::new(None);
+    let (seen_request, _received) = oneshot::channel();
+    *intercept.lock() = Some((b"FOR SHARE".as_slice(), seen_request));
+    let relay = relay_requests(
+        proxy_client.into_split().0,
+        proxy_upstream.into_split().1,
+        &intercept,
+        &armed,
+    );
+    let requests = async {
+        client.write_all(b"SELECT 1 FOR SH").await?;
+        forwarded(&mut upstream, b"SELECT 1 FOR SH").await?;
+        assert!(armed.lock().is_none());
+        client.write_all(b"ARE").await?;
+        forwarded(&mut upstream, b"ARE").await?;
+        assert!(armed.lock().take().is_some(), "the split marker arms");
+
+        let (seen_request, _received) = oneshot::channel();
+        *intercept.lock() = Some((b"FOR SHARE".as_slice(), seen_request));
+        client.write_all(b"SELECT 2").await?;
+        forwarded(&mut upstream, b"SELECT 2").await?;
+        assert!(
+            armed.lock().is_none(),
+            "an earlier request's marker does not arm"
+        );
+        io::Result::Ok(())
+    };
+    tokio::select! {
+        relayed = relay => Err(eyre!("the relay stopped: {relayed:?}")),
+        checked = requests => Ok(checked?),
     }
 }
 
