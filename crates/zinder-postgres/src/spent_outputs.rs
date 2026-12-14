@@ -254,12 +254,11 @@ impl PostgresSpentOutputWriter {
     /// when the response does not arrive in time, and with SQL errors.
     pub async fn commit_spent_outputs(
         &self,
-        run: &SpentOutputRun,
+        run: SpentOutputRun,
     ) -> Result<Option<SpentOutputCommit>, PostgresStoreError> {
         let Some((_, last)) = run.blocks() else {
             return Ok(None);
         };
-        let run = run.clone();
         let schema = self.pool.schema_name().to_owned();
         let owner_id = self.owner_id.clone();
         let (term, ttl) = (self.lease_term, self.lease_ttl);

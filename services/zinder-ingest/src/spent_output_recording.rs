@@ -105,7 +105,7 @@ impl SpentOutputRunWriter for PostgresSpentOutputWriter {
         &self,
         run: SpentOutputRun,
     ) -> Result<Option<SpentOutputCommit>, SpentOutputRunWriteError> {
-        Self::commit_spent_outputs(self, &run)
+        Self::commit_spent_outputs(self, run)
             .await
             .map_err(|error| {
                 let reason = error.to_string();

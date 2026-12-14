@@ -103,17 +103,17 @@ async fn record_blocks_1_through_4(
 ) -> Result<()> {
     let skipping = resolve(snapshot, (2, 4)).await?;
     assert!(
-        refused(&recorder.commit_spent_outputs(&skipping).await),
+        refused(&recorder.commit_spent_outputs(skipping).await),
         "a run must start at the first retained block"
     );
     let whole = resolve(snapshot, (1, 4)).await?;
-    let commit = recorder.commit_spent_outputs(&whole).await?;
+    let commit = recorder.commit_spent_outputs(whole.clone()).await?;
     assert_eq!(
         commit.map(|commit| commit.recorded_through),
         Some(BlockHeight::new(4))
     );
     assert!(
-        refused(&recorder.commit_spent_outputs(&whole).await),
+        refused(&recorder.commit_spent_outputs(whole).await),
         "a recorded run does not commit again"
     );
     assert_eq!(
@@ -174,7 +174,7 @@ async fn append_and_record_block_6(
     let (latest, _) = reader.refresh_snapshot().await?;
     writer
         .spent_output_writer()
-        .commit_spent_outputs(&resolve(&latest, (6, 6)).await?)
+        .commit_spent_outputs(resolve(&latest, (6, 6)).await?)
         .await?;
     Ok(latest)
 }
@@ -215,13 +215,13 @@ async fn the_record_extends_only_the_stored_chain_and_a_replacement_deletes_it()
         [Some(hashes[2]), None, None]
     );
     assert!(
-        refused(&recorder.commit_spent_outputs(&stale).await),
+        refused(&recorder.commit_spent_outputs(stale).await),
         "a run that read a replaced block does not commit"
     );
     let gap = resolve(&after, (5, 5)).await?;
-    assert!(refused(&recorder.commit_spent_outputs(&gap).await));
+    assert!(refused(&recorder.commit_spent_outputs(gap).await));
     let replacement = resolve(&after, (4, 5)).await?;
-    recorder.commit_spent_outputs(&replacement).await?;
+    recorder.commit_spent_outputs(replacement.clone()).await?;
     assert_eq!(
         recorded_blocks(&after, &[4, 5]).await?,
         fork_hashes.map(Some)
@@ -243,7 +243,7 @@ async fn the_record_extends_only_the_stored_chain_and_a_replacement_deletes_it()
 
     writer.release_lease().await?;
     assert!(matches!(
-        recorder.commit_spent_outputs(&replacement).await,
+        recorder.commit_spent_outputs(replacement).await,
         Err(PostgresStoreError::WriterFenceLost { .. })
     ));
     drop(latest);
@@ -273,7 +273,7 @@ async fn a_commit_whose_response_never_arrives_fails_at_its_deadline() -> Result
     let mut withheld = proxy.withhold_next_commit_response();
     let commit = writer.spent_output_writer();
     let outcome =
-        tokio::time::timeout(STATEMENT_TIMEOUT * 12, commit.commit_spent_outputs(&run)).await?;
+        tokio::time::timeout(STATEMENT_TIMEOUT * 12, commit.commit_spent_outputs(run)).await?;
 
     assert!(withheld.try_recv().is_ok(), "the commit must reach COMMIT");
     assert!(
