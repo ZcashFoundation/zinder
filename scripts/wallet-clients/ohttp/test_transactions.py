@@ -366,8 +366,9 @@ class CheckTransactionsTests(unittest.TestCase):
 class MatureOutputTests(unittest.TestCase):
     def test_only_outputs_the_next_block_can_spend_oldest_first(self):
         sim = Sim()
+        sim.height = 1_148
         self.assertEqual([u['height'] for u in transactions.mature_outputs(sim)], [11, 12])
-        sim.height = 1_150
+        sim.height = 1_149
         self.assertEqual([u['height'] for u in transactions.mature_outputs(sim)], [11, 12, 1_050])
 
 

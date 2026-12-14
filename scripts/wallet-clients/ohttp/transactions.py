@@ -52,10 +52,10 @@ def build_signers():
 
 def mature_outputs(fleet):
     """Returns the node's unspent miner coinbase outputs that the next block can spend, oldest first."""
-    tip = int(fleet.rpc('getblockcount', []))
+    spend_height = int(fleet.rpc('getblockcount', [])) + 1
     outputs = fleet.rpc('getaddressutxos', [dict(addresses=[MINER_ADDRESS])])
     return sorted((output for output in outputs
-                   if int(output['height']) + COINBASE_MATURITY <= tip),
+                   if int(output['height']) + COINBASE_MATURITY <= spend_height),
                   key=lambda output: (int(output['height']), int(output['outputIndex'])))
 
 
