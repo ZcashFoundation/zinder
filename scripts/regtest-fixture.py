@@ -21,7 +21,9 @@ import tomllib
 import urllib.request
 
 ROOT = Path(__file__).resolve().parents[1]
+MINING_SCRIPT = ROOT / 'scripts/mine-live-regtest.sh'
 NODE_IMAGE = 'docker.io/zfnd/zebra:7.3.0@sha256:c1c46dc115a080ac9c760da3d279038e5f108b58929c5c97c70c4a3a3ffc4d9e'
+MINER_ADDRESS = 'tmDpFafuBHKGUYmuwLsrxWJrwcnSyzEEtYx'
 SERVICES = {'index': 5, 'serve': 8}
 NODE_RELAY_PORT = (32, 39232)
 ZINDER_RELAY_PORTS = [(2, 9102), (5, 9105), (8, 9108), (67, 9067)]
@@ -35,6 +37,11 @@ def run(*args, env=None, timeout=None, stdin_bytes=None):
                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env, timeout=timeout)
     output = completed.stdout
     return (output.decode(errors='replace') if isinstance(output, bytes) else output).strip()
+
+
+def mining_script():
+    # Bash reads this from binary stdin, where a CRLF checkout would make `set -o pipefail\r` fail.
+    return MINING_SCRIPT.read_bytes().replace(b'\r\n', b'\n')
 
 
 def digest(path):
@@ -78,13 +85,13 @@ def compose(directory, *args):
     return run('docker', 'compose', '-p', directory.name, '-f', str(directory / 'compose.json'), *args)
 
 
-def verify_owner(state):
+def verify_owner(state, *, timeout=None):
     for kind, listing in [('container', ['ps', '-aq']), ('network', ['network', 'ls', '-q']),
                           ('volume', ['volume', 'ls', '-q'])]:
         identifiers = run('docker', *listing, '--filter',
-                          'label=com.docker.compose.project=' + state['project']).split()
+                          'label=com.docker.compose.project=' + state['project'], timeout=timeout).split()
         for identifier in identifiers:
-            resource = json.loads(run('docker', kind, 'inspect', identifier))[0]
+            resource = json.loads(run('docker', kind, 'inspect', identifier, timeout=timeout))[0]
             labels = resource.get('Config', resource).get('Labels', {})
             if labels.get('io.zinder.fixture.owner') != state['owner']:
                 raise RuntimeError('project name is owned by a different fixture instance')
@@ -235,22 +242,22 @@ def start_relay(directory, state, serving=False, direct_bridge=True):
         raise
 
 
-def fixture_subnets(pool, direct_bridge):
+def fixture_subnets(pool, direct_bridge, *, timeout=None):
     pool = ipaddress.ip_network(pool)
     if pool.version != 4 or not pool.is_private or not 16 <= pool.prefixlen <= 27:
         raise ValueError('--subnet-pool must be a private IPv4 /16 through /27')
     occupied = []
-    networks = run('docker', 'network', 'ls', '-q').split()
+    networks = run('docker', 'network', 'ls', '-q', timeout=timeout).split()
     if networks:
         for line in run('docker', 'network', 'inspect', *networks,
-                        '--format', '{{json .IPAM.Config}}').splitlines():
+                        '--format', '{{json .IPAM.Config}}', timeout=timeout).splitlines():
             for config in json.loads(line) or []:
                 if config.get('Subnet'):
                     occupied.append(ipaddress.ip_network(config['Subnet']))
     if direct_bridge:
         if not shutil.which('ip'):
             raise RuntimeError('install iproute2 to check host routes for the fixture bridges')
-        for route in json.loads(run('ip', '-j', '-4', 'route', 'show', 'table', 'all')):
+        for route in json.loads(run('ip', '-j', '-4', 'route', 'show', 'table', 'all', timeout=timeout)):
             if route.get('dst', 'default') != 'default':
                 occupied.append(ipaddress.ip_network(route['dst'], strict=False))
     candidates = list(pool.subnets(new_prefix=28))
@@ -432,7 +439,7 @@ def provision(args, directory):
     model['services']['node'] = dict(image=node_image, pull_policy='never', restart='no',
         networks=['node'], environment={'CONFIG_FILE_PATH': '/etc/zebrad/zebrad.toml',
         'ZEBRA_RPC__LISTEN_ADDR': '0.0.0.0:39232', 'ZEBRA_NETWORK__LISTEN_ADDR': '127.0.0.1:18233', 'ZEBRA_RPC__ENABLE_COOKIE_AUTH': 'false',
-        'ZEBRA_MINING__MINER_ADDRESS': 'tmDpFafuBHKGUYmuwLsrxWJrwcnSyzEEtYx'},
+        'ZEBRA_MINING__MINER_ADDRESS': MINER_ADDRESS},
         volumes=[{'type': 'bind', 'source': str(directory / 'zebra.toml'),
                   'target': '/etc/zebrad/zebrad.toml', 'read_only': True},
                  'node-state:/home/zebra/.cache/zebra'])
@@ -459,9 +466,7 @@ def provision(args, directory):
         start_relay(directory, state, direct_bridge=direct_bridge)
         wait(lambda: rpc(state, 'getblockcount', []), lambda h: h == 0, args.timeout)
         if default_schedule:
-            # Binary stdin preserves the shell script's LF line endings on Windows.
-            mining_script = (ROOT / 'scripts/mine-live-regtest.sh').read_bytes().replace(b'\r\n', b'\n')
-            run(bash, '-s', '--', state['node_rpc'], str(args.tip), stdin_bytes=mining_script)
+            run(bash, '-s', '--', state['node_rpc'], str(args.tip), stdin_bytes=mining_script())
         else:
             rpc(state, 'generate', [args.tip])
         mined_tip = rpc(state, 'getblockcount', [])

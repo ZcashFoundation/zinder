@@ -51,18 +51,19 @@ curl() {
     *) return 1 ;;
   esac
 }
-source "$1" http://127.0.0.1:1 12
 '''
-        script_bytes = (ROOT / 'scripts/mine-live-regtest.sh').read_bytes().replace(b'\r\n', b'\n')
+        script_bytes = operator['mining_script']()
         for line_endings, newline in [('LF', b'\n'), ('CRLF', b'\r\n')]:
             with self.subTest(line_endings=line_endings), tempfile.TemporaryDirectory() as scratch:
-                checkout_bytes = script_bytes.replace(b'\n', newline)
                 mining_script = Path(scratch) / 'mine-live-regtest.sh'
-                mining_script.write_bytes(checkout_bytes.replace(b'\r\n', b'\n'))
+                mining_script.write_bytes(script_bytes.replace(b'\n', newline))
+                with patch.dict(operator, MINING_SCRIPT=mining_script):
+                    normalized = operator['mining_script']()
                 tip_path = Path(scratch) / 'tip'
                 tip_path.write_text('0')
                 output = operator['run'](
-                    shutil.which('bash'), '-c', shell, 'test-mining', mining_script.as_posix(),
+                    shutil.which('bash'), '-s', '--', 'http://127.0.0.1:1', '12',
+                    stdin_bytes=shell.encode() + normalized,
                     env=dict(os.environ, MINED_TIP=tip_path.as_posix()), timeout=10)
                 self.assertEqual(tip_path.read_text().strip(), '12')
                 self.assertEqual(output.splitlines(), [
@@ -183,6 +184,47 @@ source "$1" http://127.0.0.1:1 12
             self.assertEqual(operator['run'].call_count, 2)
         self.assertEqual(len(set(subnets)), 2)
         self.assertNotIn('10.253.0.0/28', subnets)
+
+    def test_ownership_and_subnet_lookups_bound_every_command_only_when_asked(self):
+        def answer(args, **options):
+            commands.append((args[:3], options['timeout']))
+            if args[0] == 'ip':
+                output = '[{"dst": "10.253.0.16/28"}, {"dst": "default"}]'
+            elif '--format' in args:
+                output = '[{"Subnet": "10.253.0.0/28"}]'
+            elif 'inspect' in args:
+                output = json.dumps([{'Labels': {'io.zinder.fixture.owner': 'owner'}}])
+            else:
+                output = 'resource-id'
+            return subprocess.CompletedProcess(args, 0, stdout=output)
+
+        state = dict(project='fixture', owner='owner')
+        for options, expected in [({}, None), ({'timeout': 7}, 7)]:
+            commands = []
+            with (self.subTest(options=options), patch.object(subprocess, 'run', answer),
+                  patch.object(shutil, 'which', return_value='/usr/sbin/ip')):
+                operator['verify_owner'](state, **options)
+                subnets = operator['fixture_subnets']('10.253.0.0/26', direct_bridge=True, **options)
+                self.assertEqual(sorted(subnets), ['10.253.0.32/28', '10.253.0.48/28'])
+                self.assertEqual([command for command, _ in commands], [
+                    ('docker', 'ps', '-aq'), ('docker', 'container', 'inspect'),
+                    ('docker', 'network', 'ls'), ('docker', 'network', 'inspect'),
+                    ('docker', 'volume', 'ls'), ('docker', 'volume', 'inspect'),
+                    ('docker', 'network', 'ls'), ('docker', 'network', 'inspect'), ('ip', '-j', '-4'),
+                ])
+                self.assertEqual({timeout for _, timeout in commands}, {expected})
+
+    @unittest.skipUnless(os.name == 'posix', 'uses a POSIX shell stand-in for Docker')
+    def test_ownership_check_timeout_stops_a_hung_docker_command(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            docker = Path(scratch) / 'docker'
+            docker.write_text('#!/bin/sh\nexec sleep 60\n')
+            docker.chmod(0o755)
+            started = time.monotonic()
+            with (patch.dict(os.environ, PATH=scratch + os.pathsep + os.environ.get('PATH', '')),
+                  self.assertRaises(subprocess.TimeoutExpired)):
+                operator['verify_owner'](dict(project='fixture', owner='owner'), timeout=0.5)
+            self.assertLess(time.monotonic() - started, 30)
 
     def test_relay_starts_detached_on_each_host(self):
         for platform, direct_bridge, launch_options in [
