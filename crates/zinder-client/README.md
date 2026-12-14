@@ -122,6 +122,40 @@ followed state and rebuild it from a fresh snapshot.
 `FollowFamily::Settled` delivers only blocks below the server's settled
 watermark and never rewinds.
 
+A plugin can check every capability it needs when it connects.
+`RemoteChainIndex::connect_and_preflight` fails with one
+`IndexerError::IncompatibleServer` that lists each missing capability and an
+unsupported contract revision, and checks each replacement channel the same
+way. Before it publishes output built through a tip, the plugin calls
+`confirm_current`. The tip is confirmed only while the server still serves it
+and its writer recently confirmed that chain against its node:
+
+```no_run
+use zinder_client::{
+    BlockId, Capability, IndexerError, RemoteChainIndex, RemoteOpenOptions, TipConfirmation,
+};
+
+async fn publish_through(options: RemoteOpenOptions, tip: BlockId) -> Result<(), IndexerError> {
+    let index = RemoteChainIndex::connect_and_preflight(
+        options,
+        &[Capability::BlockIdBySelector, Capability::VisibleTipPin],
+    )
+    .await?;
+    match index.confirm_current(tip).await? {
+        TipConfirmation::Current(confirmation) => {
+            // Publish before `confirmation.valid_until()`.
+            let _ = confirmation;
+        }
+        TipConfirmation::Withheld(reason) => {
+            // Keep the previous output. `reason` says why, such as a reorg
+            // that displaced `tip` or a writer that lost its node.
+            let _ = reason;
+        }
+    }
+    Ok(())
+}
+```
+
 Use `snapshot.compact_blocks_in_range(range)` when tree states or other reads
 must share exactly one epoch with the blocks. To inspect the endpoint's per-call
 limit, use `ServerInfo::compact_block_range_limit()`. The SDK also exports

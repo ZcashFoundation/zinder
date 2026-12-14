@@ -52,7 +52,9 @@ use crate::proxy::Socks5Proxy;
 use crate::retry::{MAX_READ_ATTEMPTS, ReadBackoff, ReadRetry};
 use crate::tls::{self, TlsRoots};
 
+mod confirm_current;
 mod follow_blocks;
+mod preflight;
 use crate::{
     BlockId, Capability, CapabilityDescriptor, ChainEpochCommitted, ChainEvent, ChainEventCursor,
     ChainEventEnvelope, ChainEventStream, ChainEventStreamFamily, ChainIndex, ChainRangeReverted,
@@ -285,6 +287,9 @@ pub struct RemoteChainIndex {
     proxy: Option<Socks5Proxy>,
     network: Network,
     retry_reads: bool,
+    /// Capabilities every channel must advertise before a call uses it, as
+    /// [`Self::connect_and_preflight`] records them. `None` for a lazy handle.
+    required: Option<Arc<[Capability]>>,
 }
 
 /// Cadence at which HTTP/2 PING frames are sent over the channel; with
@@ -398,6 +403,7 @@ impl RemoteChainIndex {
             proxy,
             network: options.network,
             retry_reads: client_options.retry_reads,
+            required: None,
         })
     }
 
@@ -534,7 +540,10 @@ impl RemoteChainIndex {
     {
         let (mut slot, retry_capabilities) = match target {
             Some((admitted_slot, required)) => (admitted_slot, Some(required)),
-            None => (self.channel_slot.load_full(), None),
+            None => (
+                self.serving_slot().await.map_err(SlotRpcFailure::Error)?,
+                None,
+            ),
         };
         if self.retry_reads {
             let mut backoff = ReadBackoff::new();
@@ -555,7 +564,7 @@ impl RemoteChainIndex {
                                     .map_err(SlotRpcFailure::Error)?
                                     .slot
                             }
-                            None => self.channel_slot.load_full(),
+                            None => self.serving_slot().await.map_err(SlotRpcFailure::Error)?,
                         };
                     }
                 }
@@ -664,6 +673,16 @@ impl RemoteChainIndex {
     /// validation.
     pub(super) async fn admitted_channel(&self) -> Result<AdmittedChannel, IndexerError> {
         self.admit_channel(false).await
+    }
+
+    /// Returns the channel a call that needs no capability uses. A handle
+    /// with preflighted requirements admits each replacement channel first,
+    /// so no call reaches a server that no longer meets them.
+    async fn serving_slot(&self) -> Result<Arc<RemoteChannelSlot>, IndexerError> {
+        if self.required.is_none() {
+            return Ok(self.channel_slot.load_full());
+        }
+        Ok(self.admitted_channel().await?.slot)
     }
 
     fn is_current_slot(&self, slot: &Arc<RemoteChannelSlot>) -> bool {
@@ -1005,7 +1024,7 @@ impl RemoteChainIndex {
         let wallet_info = response
             .info
             .ok_or_else(|| IndexerError::malformed("info", "field is missing"))?;
-        server_info_from_message(self.network, wallet_info)
+        server_info_from_message(self.network, wallet_info, self.required.as_deref())
     }
 
     /// Reads one request-sized batch of outpoint spend statuses.
@@ -1103,8 +1122,12 @@ impl ChainIndex for RemoteChainIndex {
     async fn current_epoch_and_coverage(&self) -> Result<(ChainEpoch, DataCoverage), IndexerError> {
         // Coverage counts only from a channel whose descriptor advertises it.
         // A failed admission leaves coverage unknown and still captures the
-        // epoch.
-        let admitted = self.admitted_channel().await.ok();
+        // epoch, unless the handle requires admission for every call.
+        let admitted = match self.admitted_channel().await {
+            Ok(admitted) => Some(admitted),
+            Err(error) if self.required.is_some() => return Err(error),
+            Err(_) => None,
+        };
         let (slot, response) = self
             .read_rpc_on_optional_admitted(
                 admitted.as_ref(),
@@ -1885,7 +1908,7 @@ impl ChainIndex for RemoteChainIndex {
         &self,
         raw_transaction: RawTransactionBytes,
     ) -> Result<TransactionBroadcastOutcome, IndexerError> {
-        let slot = self.channel_slot.load_full();
+        let slot = self.serving_slot().await?;
         let response = slot
             .client()
             .chain
@@ -2007,7 +2030,7 @@ impl ChainIndex for RemoteChainIndex {
         &self,
         start: EventStreamStart<MempoolEventCursor>,
     ) -> Result<MempoolEventStream, IndexerError> {
-        let slot = self.channel_slot.load_full();
+        let slot = self.serving_slot().await?;
         let response = slot
             .client()
             .chain
@@ -2226,12 +2249,12 @@ fn ensure_advertised_capability(
 fn server_info_from_message(
     expected_network: Network,
     wallet_info: chain::IndexServerInfo,
+    required: Option<&[Capability]>,
 ) -> Result<ServerInfo, IndexerError> {
     let common = wallet_info
         .common
         .ok_or_else(|| IndexerError::malformed("info.common", "field is missing"))?;
     ensure_network_name(expected_network, &common.network)?;
-    ensure_supported_contract_revision(common.contract_revision)?;
     let schema_version = u16::try_from(wallet_info.schema_version).map_err(|_| {
         IndexerError::malformed(
             "info.schema_version",
@@ -2239,7 +2262,7 @@ fn server_info_from_message(
         )
     })?;
 
-    Ok(ServerInfo {
+    let server_info = ServerInfo {
         network: expected_network,
         service_name: common.service_name,
         service_version: common.service_version,
@@ -2259,6 +2282,34 @@ fn server_info_from_message(
         data_coverage: wallet_info
             .data_coverage
             .map(|policy| data_coverage_policy_from_message(&policy)),
+    };
+    ensure_compatible(&server_info, required)?;
+    Ok(server_info)
+}
+
+/// Refuses a server older than this client supports and, for a handle with
+/// preflighted requirements, one that lacks any of them, naming every unmet
+/// requirement in one error.
+fn ensure_compatible(
+    server_info: &ServerInfo,
+    required: Option<&[Capability]>,
+) -> Result<(), IndexerError> {
+    let Some(required) = required else {
+        return ensure_supported_contract_revision(server_info.contract_revision);
+    };
+    let missing_capabilities: Vec<Capability> = required
+        .iter()
+        .filter(|capability| !server_info.supports((*capability).clone()))
+        .cloned()
+        .collect();
+    let unsupported_contract_revision = Some(server_info.contract_revision)
+        .filter(|revision| *revision < MIN_SUPPORTED_CONTRACT_REVISION);
+    if missing_capabilities.is_empty() && unsupported_contract_revision.is_none() {
+        return Ok(());
+    }
+    Err(IndexerError::IncompatibleServer {
+        missing_capabilities,
+        unsupported_contract_revision,
     })
 }
 
@@ -2415,6 +2466,7 @@ mod server_info_conversion_tests {
         let server_info = server_info_from_message(
             Network::ZcashRegtest,
             wallet_server_info(u32::from(u16::MAX)),
+            None,
         )?;
 
         assert_eq!(server_info.schema_version.value(), u16::MAX);
@@ -2426,6 +2478,7 @@ mod server_info_conversion_tests {
         let error = server_info_from_message(
             Network::ZcashRegtest,
             wallet_server_info(u32::from(u16::MAX) + 1),
+            None,
         );
 
         assert!(matches!(
@@ -2450,7 +2503,7 @@ mod server_info_conversion_tests {
             "wallet.read.future_v7".to_owned(),
         ];
 
-        let server_info = server_info_from_message(Network::ZcashRegtest, message)?;
+        let server_info = server_info_from_message(Network::ZcashRegtest, message, None)?;
 
         assert!(server_info.supports(Capability::FullBlock));
         assert!(server_info.supports(Capability::VisibleTipBlock));
@@ -4311,6 +4364,7 @@ mod tests {
         let rev17 = Arc::new(server_info_from_message(
             Network::ZcashRegtest,
             super::server_info_conversion_tests::wallet_server_info(1),
+            None,
         )?);
 
         slot.invalidate_descriptor();

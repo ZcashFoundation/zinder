@@ -14,6 +14,28 @@ use zinder_proto::wire::{
 
 use crate::{CoverageError, ErrorReason};
 
+/// Renders [`IndexerError::IncompatibleServer`] with every unmet requirement.
+fn incompatible_server_message(
+    missing_capabilities: &[crate::Capability],
+    unsupported_contract_revision: Option<u32>,
+) -> String {
+    let mut unmet = Vec::new();
+    if !missing_capabilities.is_empty() {
+        let names = missing_capabilities
+            .iter()
+            .map(crate::Capability::as_str)
+            .collect::<Vec<_>>()
+            .join(", ");
+        unmet.push(format!("does not advertise {names}"));
+    }
+    if let Some(revision) = unsupported_contract_revision {
+        unmet.push(format!(
+            "speaks native contract revision {revision}, older than this client supports"
+        ));
+    }
+    format!("incompatible server: it {}", unmet.join(" and "))
+}
+
 /// Renders [`IndexerError::ReorgWindowExceeded`] from whichever details the
 /// server reported; servers that predate a field omit it.
 fn reorg_window_exceeded_message(
@@ -267,6 +289,23 @@ pub enum IndexerError {
         reason: String,
     },
 
+    /// The server lacks what this client requires: capabilities it does not
+    /// advertise, a native contract revision older than
+    /// `MIN_SUPPORTED_CONTRACT_REVISION`, or both.
+    ///
+    /// A remote handle that preflights its requirements, through
+    /// `RemoteChainIndex::connect_and_preflight`, reports this for every
+    /// channel it opens, so a server that loses a capability fails the next
+    /// call on a new channel too.
+    #[error("{}", incompatible_server_message(missing_capabilities, *unsupported_contract_revision))]
+    IncompatibleServer {
+        /// Every required capability the server does not advertise.
+        missing_capabilities: Vec<crate::Capability>,
+        /// The server's contract revision, when it is older than this client
+        /// supports.
+        unsupported_contract_revision: Option<u32>,
+    },
+
     /// Requested operation is unavailable until the deployment is reconfigured.
     #[error("operation failed precondition: {reason}")]
     FailedPrecondition {
@@ -474,6 +513,7 @@ impl IndexerError {
             | Self::NotFound { .. }
             | Self::TransactionAbsenceUnverified { .. }
             | Self::InvalidRequest { .. }
+            | Self::IncompatibleServer { .. }
             | Self::FailedPrecondition { .. }
             | Self::DataLoss { .. }
             | Self::StorageUnavailable { .. }
@@ -523,6 +563,7 @@ impl IndexerError {
             Self::ReorgWindowExceeded { .. }
             | Self::CanonicalHistoryUnavailable { .. }
             | Self::TransactionAbsenceUnverified { .. }
+            | Self::IncompatibleServer { .. }
             | Self::FailedPrecondition { .. }
             | Self::DataLoss { .. }
             | Self::NetworkMismatch { .. } => RetryPolicy::OperatorActionRequired,
@@ -602,6 +643,7 @@ impl IndexerError {
             | Self::NotFound { .. }
             | Self::ArtifactUnavailable { .. }
             | Self::InvalidRequest { .. }
+            | Self::IncompatibleServer { .. }
             | Self::FailedPrecondition { .. }
             | Self::DataLoss { .. }
             | Self::StorageUnavailable { .. }

@@ -416,13 +416,17 @@ Zinder confirms it is current:
 ```rust
 use futures::StreamExt;
 use zinder_client::{
-    BlockHeightRange, Capability, Confirmation, DataClass, RemoteChainIndex,
+    BlockHeightRange, Capability, DataClass, RemoteChainIndex, TipConfirmation,
 };
 
 async fn publish_pir_dataset(options: Options, out: &mut Dataset) -> Result<(), PluginError> {
     let index = RemoteChainIndex::connect_and_preflight(
         options,
-        &[Capability::BlockFactsInRange, Capability::ConfirmCurrent],
+        &[
+            Capability::BlockFactsInRange,
+            Capability::BlockIdBySelector,
+            Capability::VisibleTipPin,
+        ],
     )
     .await?;
     let snapshot = index.snapshot().await?;
@@ -438,8 +442,8 @@ async fn publish_pir_dataset(options: Options, out: &mut Dataset) -> Result<(), 
     }
     let candidate = out.seal(settled_tip)?;
     match index.confirm_current(settled_tip).await? {
-        Confirmation::Current(confirmation) => out.publish(candidate, &confirmation)?,
-        Confirmation::Withhold(reason) => out.withhold(candidate, reason)?,
+        TipConfirmation::Current(confirmation) => out.publish(candidate, &confirmation)?,
+        TipConfirmation::Withheld(reason) => out.withhold(candidate, reason)?,
     }
     Ok(())
 }

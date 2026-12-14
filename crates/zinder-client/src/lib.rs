@@ -23,6 +23,8 @@ mod remote;
 mod retry;
 mod server_info;
 #[cfg(feature = "remote")]
+mod tip_confirmation;
+#[cfg(feature = "remote")]
 mod tls;
 
 pub use capability::{Capability, CapabilityDescriptor};
@@ -45,6 +47,8 @@ pub use remote::{
     MIN_SUPPORTED_CONTRACT_REVISION, RemoteChainIndex, RemoteClientOptions, RemoteOpenOptions,
 };
 pub use server_info::{NodeServerInfo, ServerInfo};
+#[cfg(feature = "remote")]
+pub use tip_confirmation::{CurrentTip, TipConfirmation, WithholdReason};
 pub use zinder_core::{
     ArtifactSchemaVersion, BlockBlobArtifact, BlockHash, BlockHeader, BlockHeight,
     BlockHeightRange, BlockId, BlockSelector, BroadcastAccepted, BroadcastDuplicate,
