@@ -7,7 +7,8 @@
 //! holds the block's scripts in the chunks its row locates, keyed by height
 //! and chunk index. [`zinder_store::SpentOutputResolver`] resolves runs from a
 //! pinned snapshot through [`PostgresSpentOutputSource`],
-//! [`PostgresSpentOutputWriter`] commits them under the writer fence, and
+//! [`PostgresSpentOutputWriter`] commits them in order with the writer's
+//! block commits, and
 //! readers decode rows with [`zinder_store::SpentOutputRecordRow`]. A
 //! replacement deletes the rows and chunks of the heights it replaces in its
 //! own transaction, so the recorded heights stay a prefix of the visible
@@ -27,8 +28,9 @@ use zinder_store::{
 };
 
 use crate::{
-    PostgresCanonicalSnapshot, PostgresStoreError, connection::PostgresClientPool,
-    writer::verify_and_renew_fence_txn,
+    PostgresCanonicalSnapshot, PostgresStoreError,
+    connection::PostgresClientPool,
+    writer::{SharedFence, lease_renewal_interval, lock_shared_fence},
 };
 
 /// Blocks one read of the blocks a run spends from takes, which bounds the
@@ -37,8 +39,8 @@ const CREATING_BLOCK_READ_BLOCKS: usize = 32;
 
 const COMMIT_OPERATION: &str = "committing spent-output records";
 
-/// Statements a commit runs, counting COMMIT: the fence update, the two
-/// reads that check the run, the two inserts, and COMMIT.
+/// Statements a commit runs, counting COMMIT: the check, the two inserts,
+/// the fence lock, the check under it, and COMMIT.
 const COMMIT_STATEMENTS: u32 = 6;
 
 /// Time past the commit's statement timeouts in which its response must
@@ -206,10 +208,12 @@ pub(crate) fn chunk_at(chunks: &[Vec<u8>], index: u32) -> Option<&Vec<u8>> {
 /// Commits resolved spent-output runs to a PostgreSQL canonical store.
 ///
 /// It uses its own connection, so a commit never waits for a pooled writer
-/// connection. Every commit checks and renews the fence of the writer that
-/// created it before anything else, which orders it with that writer's
-/// block commits and replacements: a run commits only on the chain the
-/// store holds when it commits, and a later replacement deletes its rows.
+/// connection. A commit checks and inserts a run without the fence of the
+/// writer that created it, so the writer's block commits and lease renewals
+/// never wait for that work. It then locks the fence, confirms the lease, and
+/// checks the run again before COMMIT, which orders it with the writer's
+/// block commits and replacements: a run commits only on the chain the store
+/// holds when it commits, and a later replacement deletes its rows.
 pub struct PostgresSpentOutputWriter {
     pool: PostgresClientPool,
     owner_id: String,
@@ -240,10 +244,13 @@ impl PostgresSpentOutputWriter {
     /// [`SpentOutputRun::check_commit`] checks it. Otherwise nothing is
     /// written. An empty run writes nothing.
     ///
-    /// Every statement and COMMIT may take the pool's statement timeout. A
-    /// commit whose response has not arrived by then fails instead of
-    /// holding the caller, and its outcome is unknown until the recorded
-    /// heights are read again.
+    /// The fence stays locked from the second check through COMMIT, and that
+    /// check may take half of the lease time left or of the lease renewal
+    /// interval, whichever is shorter, so a renewal that waits for it still
+    /// finds the lease held. Every other statement and COMMIT may take the
+    /// pool's statement timeout. A commit whose response has not arrived by
+    /// then fails instead of holding the caller, and its outcome is unknown
+    /// until the recorded heights are read again.
     ///
     /// # Errors
     ///
@@ -256,12 +263,13 @@ impl PostgresSpentOutputWriter {
         &self,
         run: SpentOutputRun,
     ) -> Result<Option<SpentOutputCommit>, PostgresStoreError> {
-        let Some((_, last)) = run.blocks() else {
+        let Some((first, last)) = run.blocks() else {
             return Ok(None);
         };
         let schema = self.pool.schema_name().to_owned();
         let owner_id = self.owner_id.clone();
-        let (term, ttl) = (self.lease_term, self.lease_ttl);
+        let term = self.lease_term;
+        let renewal_interval = lease_renewal_interval(self.lease_ttl);
         let rows_written = run.records().len();
         let deadline = self
             .pool
@@ -272,9 +280,21 @@ impl PostgresSpentOutputWriter {
             .pool
             .with_write_transaction(COMMIT_OPERATION, move |txn| {
                 Box::pin(async move {
-                    verify_and_renew_fence_txn(&txn, &schema, &owner_id, term, ttl).await?;
-                    check_run_fits(&txn, &schema, &run).await?;
+                    check_run_fits(&txn, &schema, &run, None).await?;
                     insert_run(&txn, &schema, &run).await?;
+                    let fence = SharedFence {
+                        schema: &schema,
+                        owner: &owner_id,
+                        term,
+                    };
+                    let lease_left = lock_shared_fence(&txn, &fence).await?;
+                    let check_ms = (lease_left.min(renewal_interval) / 2).as_millis().max(1);
+                    txn.batch_execute(&format!("SET LOCAL statement_timeout = '{check_ms}ms'"))
+                        .await
+                        .map_err(|err| PostgresStoreError::sql(COMMIT_OPERATION, &err))?;
+                    // A replacement that committed after the first check
+                    // deleted none of the uncommitted rows, so check again.
+                    check_run_fits(&txn, &schema, &run, Some(first.height)).await?;
                     Ok((txn, ()))
                 })
             });
@@ -293,20 +313,34 @@ impl PostgresSpentOutputWriter {
 }
 
 /// Checks `run` against the store's retained history, recorded heights,
-/// visible tip, and stored headers, read after the fence update.
+/// visible tip, and stored headers in one statement.
+///
+/// With `recorded_below`, only heights recorded below it count, so a check
+/// after the run's own inserts reads the recorded heights the run extends.
 async fn check_run_fits(
     txn: &Transaction<'_>,
     schema: &str,
     run: &SpentOutputRun,
+    recorded_below: Option<BlockHeight>,
 ) -> Result<(), PostgresStoreError> {
+    let heights = run
+        .records()
+        .iter()
+        .map(|record| i64::from(record.block().height.value()))
+        .collect::<Vec<_>>();
+    let below = recorded_below.map_or(i64::MAX, |height| i64::from(height.value()));
     let state = txn
         .query_typed_one(
             &format!(
                 "SELECT m.history_first_height, m.visible_tip_height, \
-                        (SELECT max(height) FROM {schema}.block_spent_output) \
+                        (SELECT max(height) FROM {schema}.block_spent_output WHERE height < $2), \
+                        ARRAY(SELECT h.block_hash \
+                              FROM unnest($1::int8[]) WITH ORDINALITY AS run(height, position) \
+                              LEFT JOIN {schema}.block_header h ON h.height = run.height \
+                              ORDER BY run.position) \
                  FROM {schema}.store_metadata m WHERE m.id = 1"
             ),
-            &[],
+            &[(&heights, Type::INT8_ARRAY), (&below, Type::INT8)],
         )
         .await
         .map_err(|err| PostgresStoreError::sql(COMMIT_OPERATION, &err))?;
@@ -316,28 +350,13 @@ async fn check_run_fits(
         .get::<_, Option<i64>>(2)
         .map(record_height)
         .transpose()?;
-    let heights = run
-        .records()
-        .iter()
-        .map(|record| i64::from(record.block().height.value()))
-        .collect::<Vec<_>>();
-    let headers = txn
-        .query_typed(
-            &format!("SELECT height, block_hash FROM {schema}.block_header WHERE height = ANY($1)"),
-            &[(&heights, Type::INT8_ARRAY)],
-        )
-        .await
-        .map_err(|err| PostgresStoreError::sql(COMMIT_OPERATION, &err))?;
-    let stored = headers
-        .iter()
-        .map(|row| {
-            let hash = <[u8; 32]>::try_from(row.get::<_, &[u8]>(1)).ok();
-            (row.get::<_, i64>(0), hash.map(BlockHash::from_bytes))
+    let stored = state
+        .get::<_, Vec<Option<&[u8]>>>(3)
+        .into_iter()
+        .map(|hash| {
+            hash.and_then(|hash| <[u8; 32]>::try_from(hash).ok())
+                .map(BlockHash::from_bytes)
         })
-        .collect::<HashMap<_, _>>();
-    let stored = heights
-        .iter()
-        .map(|height| stored.get(height).copied().flatten())
         .collect::<Vec<_>>();
     run.check_commit(first_retained, recorded_through, visible_tip, &stored)?;
     Ok(())

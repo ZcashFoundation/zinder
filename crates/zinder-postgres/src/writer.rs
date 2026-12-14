@@ -125,6 +125,11 @@ impl Drop for LeaseHeartbeatGuard {
     }
 }
 
+/// Time between the background renewals of a lease that lasts `lease_ttl`.
+pub(crate) fn lease_renewal_interval(lease_ttl: Duration) -> Duration {
+    (lease_ttl / 3).max(Duration::from_millis(250))
+}
+
 fn spawn_lease_heartbeat(
     pool: PostgresClientPool,
     owner_id: String,
@@ -132,7 +137,7 @@ fn spawn_lease_heartbeat(
     lease_ttl: Duration,
 ) -> LeaseHeartbeatGuard {
     let (stop_tx, mut stop_rx) = tokio::sync::watch::channel(false);
-    let interval = (lease_ttl / 3).max(Duration::from_millis(250));
+    let interval = lease_renewal_interval(lease_ttl);
     let handle = tokio::spawn(async move {
         let schema = pool.schema_name().to_owned();
         loop {
@@ -2577,12 +2582,12 @@ impl LiveTailPrune {
         let outcome = pool
             .with_write_transaction("pruning sealed live tail", move |mut txn| {
                 Box::pin(async move {
-                    let fence = PruneFence {
+                    let fence = SharedFence {
                         schema: &schema,
                         owner: &owner_id,
                         term,
                     };
-                    let lease_remaining = lock_prune_fence(&txn, &fence).await?;
+                    let lease_remaining = lock_shared_fence(&txn, &fence).await?;
                     let deadline = Instant::now() + lease_remaining.min(LIVE_APPEND_PRUNE_BUDGET);
                     let batch = prune_under_fence(
                         &mut txn,
@@ -2631,13 +2636,15 @@ impl LiveTailPrune {
     }
 }
 
-struct PruneFence<'a> {
-    schema: &'a str,
-    owner: &'a str,
-    term: u64,
+/// A writer's fence, which a background transaction locks without renewing
+/// the lease.
+pub(crate) struct SharedFence<'a> {
+    pub(crate) schema: &'a str,
+    pub(crate) owner: &'a str,
+    pub(crate) term: u64,
 }
 
-impl PruneFence<'_> {
+impl SharedFence<'_> {
     fn lost(&self) -> PostgresStoreError {
         PostgresStoreError::WriterFenceLost {
             expected_term: self.term,
@@ -2646,15 +2653,23 @@ impl PruneFence<'_> {
     }
 }
 
-async fn lock_prune_fence(
+/// Locks `fence` until `txn` ends and returns the lease time left, or fails
+/// with [`PostgresStoreError::WriterFenceLost`] when the lease expired or
+/// another owner or term holds the fence.
+///
+/// The lock orders `txn` with the writer's block commits, replacements, and
+/// renewals, which wait for it, so the caller bounds its remaining work.
+pub(crate) async fn lock_shared_fence(
     txn: &Transaction<'_>,
-    fence: &PruneFence<'_>,
+    fence: &SharedFence<'_>,
 ) -> Result<Duration, PostgresStoreError> {
     let schema = fence.schema;
     let term_i64 = u64_to_i64(fence.term, "lease_term")?;
     txn.batch_execute("SET LOCAL lock_timeout = '4s'")
         .await
-        .map_err(|error| PostgresStoreError::sql("setting live tail prune lock timeout", &error))?;
+        .map_err(|error| {
+            PostgresStoreError::sql("setting the writer fence lock timeout", &error)
+        })?;
     // Check expiry after acquiring the lock. FOR SHARE excludes even non-key
     // updates, including a replacement writer's change of owner and term.
     let row = txn.query_typed_opt(
@@ -2665,7 +2680,7 @@ async fn lock_prune_fence(
         SELECT GREATEST(0, FLOOR(EXTRACT(EPOCH FROM (lease_expires_at - clock_timestamp())) * 1000))::BIGINT
         FROM locked"),
         &[(&fence.owner, Type::TEXT), (&term_i64, Type::INT8)],
-    ).await.map_err(|error| PostgresStoreError::sql("locking the live tail prune fence", &error))?;
+    ).await.map_err(|error| PostgresStoreError::sql("locking the writer fence", &error))?;
     let remaining_ms = row.map_or(0, |row| row.get::<_, i64>(0));
     if remaining_ms == 0 {
         return Err(fence.lost());
@@ -2683,7 +2698,7 @@ struct PrunedLiveTail {
 
 async fn prune_under_fence(
     txn: &mut Transaction<'_>,
-    fence: &PruneFence<'_>,
+    fence: &SharedFence<'_>,
     baseline_end_exclusive: Option<i64>,
     mut batch: i64,
     (deadline, attempts, max_statement_time): (Instant, u8, Duration),
@@ -2740,7 +2755,7 @@ async fn prune_under_fence(
 
 async fn prune_live_tail_batch(
     txn: &Transaction<'_>,
-    fence: &PruneFence<'_>,
+    fence: &SharedFence<'_>,
     baseline_end_exclusive: Option<i64>,
     limit: i64,
     timeout_ms: u128,
@@ -3837,12 +3852,12 @@ mod tests {
             .await?;
         let txn = env.client.transaction().await?;
         let term = env.term;
-        let fence = PruneFence {
+        let fence = SharedFence {
             schema,
             owner: "pruner",
             term,
         };
-        let remaining = lock_prune_fence(&txn, &fence).await?;
+        let remaining = lock_shared_fence(&txn, &fence).await?;
         tokio::time::sleep(remaining + Duration::from_millis(100)).await;
 
         let outcome = prune_live_tail_batch(&txn, &fence, Some(9), 1, 2000).await;

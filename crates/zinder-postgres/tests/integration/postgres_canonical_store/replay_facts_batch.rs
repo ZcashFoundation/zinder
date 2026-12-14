@@ -42,7 +42,7 @@ async fn sealed_chain(
 
 /// Runs `sql`, with `{schema}` naming the test schema, on a direct
 /// connection.
-async fn execute(env: &PostgresTestEnv, sql: &str) -> Result<()> {
+pub(super) async fn execute(env: &PostgresTestEnv, sql: &str) -> Result<()> {
     let (client, connection) =
         tokio_postgres::connect(env.write_url.expose_secret(), NoTls).await?;
     let driver = tokio::spawn(connection);

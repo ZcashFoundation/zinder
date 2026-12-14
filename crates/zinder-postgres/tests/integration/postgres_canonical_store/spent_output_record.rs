@@ -1,6 +1,9 @@
 //! The PostgreSQL spent-output record commits only runs that extend the
-//! recorded heights with the stored blocks, and a replacement deletes the
-//! records of the heights it replaces.
+//! recorded heights with the stored blocks.
+//!
+//! A replacement deletes the records of the heights it replaces. A commit
+//! holds the writer fence only for its final check, so a slow commit never
+//! holds the writer.
 
 use zinder_postgres::{
     PostgresCanonicalSnapshot, PostgresSpentOutputSource, PostgresSpentOutputWriter,
@@ -11,6 +14,7 @@ use zinder_store::{
 };
 
 use super::{
+    replay_facts_batch::execute,
     stalled_tree_state_verification::{STATEMENT_TIMEOUT, stalled_writer},
     *,
 };
@@ -241,11 +245,7 @@ async fn the_record_extends_only_the_stored_chain_and_a_replacement_deletes_it()
         "a snapshot reads no recorded height above its visible tip"
     );
 
-    writer.release_lease().await?;
-    assert!(matches!(
-        recorder.commit_spent_outputs(replacement).await,
-        Err(PostgresStoreError::WriterFenceLost { .. })
-    ));
+    drop(replacement);
     drop(latest);
     drop(after);
     drop(before);
@@ -284,6 +284,115 @@ async fn a_commit_whose_response_never_arrives_fails_at_its_deadline() -> Result
         "{outcome:?}"
     );
     drop(snapshot);
+    drop(reader);
+    drop(writer);
+    env.cleanup().await
+}
+
+/// An uncommitted record row at one height, which holds a commit that
+/// inserts the same height until the row is released.
+struct HeldRecordHeight {
+    client: tokio_postgres::Client,
+    driver: tokio::task::JoinHandle<()>,
+}
+
+impl HeldRecordHeight {
+    async fn hold(env: &PostgresTestEnv, height: u32) -> Result<Self> {
+        let (client, connection) =
+            tokio_postgres::connect(env.write_url.expose_secret(), NoTls).await?;
+        let driver = tokio::spawn(async move {
+            let _ = connection.await;
+        });
+        client
+            .batch_execute(&format!(
+                "BEGIN; INSERT INTO {}.block_spent_output (height, row_bytes) \
+                 VALUES ({height}, '\\x00')",
+                env.schema_name
+            ))
+            .await?;
+        Ok(Self { client, driver })
+    }
+
+    /// Returns once a commit waits to insert the held height.
+    async fn wait_for_a_commit(&self, env: &PostgresTestEnv) -> Result<()> {
+        let started = Instant::now();
+        while env
+            .count_query(
+                "SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock' \
+                 AND query LIKE 'INSERT INTO {schema}.block_spent_output (%'",
+            )
+            .await?
+            == 0
+        {
+            if started.elapsed() > Duration::from_secs(30) {
+                return Err(eyre!("no commit waited for the held height"));
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        Ok(())
+    }
+
+    async fn release(self) -> Result<()> {
+        self.client.batch_execute("ROLLBACK").await?;
+        drop(self.client);
+        self.driver.abort();
+        Ok(())
+    }
+}
+
+/// A commit that waits while inserting its rows holds no fence.
+///
+/// The writer renews its lease and commits a replacement meanwhile, and the
+/// commit then refuses the run that read the replaced block, or fails once
+/// the lease is gone, recording nothing either way.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn a_slow_commit_holds_no_fence_and_checks_the_run_again() -> Result<()> {
+    let env = PostgresTestEnv::setup("spent_output_slow_commit").await?;
+    let activations = sample_regtest_upgrade_activations();
+    let (mut writer, hashes) = four_block_store(&env, &activations).await?;
+    let recorder = writer.spent_output_writer();
+    let (reader, before, _) =
+        PostgresCanonicalReader::open(env.reader_config(activations.network(), true)).await?;
+    let stale = resolve(&before, (1, 4)).await?;
+
+    let held = HeldRecordHeight::hold(&env, 4).await?;
+    let waiting = tokio::spawn(async move { recorder.commit_spent_outputs(stale).await });
+    held.wait_for_a_commit(&env).await?;
+    tokio::time::timeout(Duration::from_secs(2), writer.renew_lease()).await??;
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        replace_blocks_4_and_5(&mut writer, &activations, hashes[2]),
+    )
+    .await??;
+    held.release().await?;
+    assert!(
+        refused(&waiting.await?),
+        "a run whose block a replacement replaced while it waited does not commit"
+    );
+    let (after, _) = reader.refresh_snapshot().await?;
+    assert_eq!(after.spent_outputs_recorded_through().await?, None);
+
+    let fitting = resolve(&after, (1, 5)).await?;
+    let held = HeldRecordHeight::hold(&env, 5).await?;
+    let recorder = writer.spent_output_writer();
+    let waiting = tokio::spawn(async move { recorder.commit_spent_outputs(fitting).await });
+    held.wait_for_a_commit(&env).await?;
+    execute(
+        &env,
+        "UPDATE {schema}.canonical_writer_fence \
+         SET lease_expires_at = clock_timestamp() - interval '1 millisecond'",
+    )
+    .await?;
+    held.release().await?;
+    let outcome = waiting.await?;
+    assert!(
+        matches!(outcome, Err(PostgresStoreError::WriterFenceLost { .. })),
+        "{outcome:?}"
+    );
+    assert_eq!(after.spent_outputs_recorded_through().await?, None);
+    drop(after);
+    drop(before);
     drop(reader);
     drop(writer);
     env.cleanup().await

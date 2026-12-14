@@ -834,11 +834,18 @@ Row and chunk bytes are those of the RocksDB families, so both engines read a
 block's record through one decoder and return identical facts.
 
 Ingest resolves runs from a reader snapshot of its own and commits each run
-on its own connection. The commit locks and renews the writer fence first,
-which orders it with block commits and replacements, then checks the run
-against the retained floor, the recorded heights, the visible tip, and the
-stored block hashes before it inserts the rows. A replacement deletes the
-rows and chunks of the heights it replaces in its own transaction. Readers
+on its own connection. The commit checks the run against the retained floor,
+the recorded heights, the visible tip, and the stored block hashes, then
+inserts the rows without the writer fence, so block commits and lease
+renewals never wait for that work. It then locks the fence row `FOR SHARE`,
+as the live-tail prune does, confirms the lease, and checks the run again
+before `COMMIT`. The lock orders the commit with block commits and
+replacements: a replacement that committed while the rows were inserted
+deleted none of them, so the second check refuses the run. The second check
+may take half of the lease time left or of the lease renewal interval,
+whichever is shorter, so a renewal that waits for the lock still finds the
+lease held. A replacement deletes the rows and chunks of the heights it
+replaces in its own transaction. Readers
 check each row's block hash against the stored header in the same
 `REPEATABLE READ` view as the pinned branch. A values read selects no chunk,
 and a budgeted read selects only the chunks the budget reaches.

@@ -605,7 +605,8 @@ on RocksDB and a reader snapshot on PostgreSQL. It resolves runs of up to
 1,024 blocks above the recorded heights, starting at the first retained
 block. A RocksDB writer commits each run through its command queue between
 live commits. On PostgreSQL the pass commits each run on its own connection
-under the writer's fence, which orders it with block commits
+and holds the writer's fence only for a final check and `COMMIT`, which
+orders it with block commits
 ([PostgreSQL spent outputs](storage-backend.md#postgresql-spent-outputs)). A run also ends after the block that brings its
 transactions and recorded rows to 64 MiB, so dense blocks and blocks that
 spend long scripts make shorter runs, and each run reads only the blocks the
