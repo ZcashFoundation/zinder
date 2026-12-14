@@ -1828,12 +1828,12 @@ async fn address_utxos_read_each_address_of_a_small_request_in_one_page() -> eyr
 
 /// A many-address request reads its addresses' first outputs together.
 ///
-/// It then waits for about one read per 64 addresses rather than one per
-/// address, and it never has more than 64 of those reads in progress.
+/// It then waits for about one read per 16 addresses rather than one per
+/// address, and it never has more than 16 of those reads in progress.
 #[tokio::test]
 async fn address_utxos_read_the_first_outputs_of_many_addresses_together() -> eyre::Result<()> {
     const ADDRESSES: u32 = 100;
-    const FIRST_READ_CONCURRENCY: usize = 64;
+    const FIRST_READ_CONCURRENCY: usize = 16;
     let (mut store_fixture, addresses) = busy_addresses_fixture(0x40, ADDRESSES, 1)?;
     let gate = ConcurrentPageReadGate::new(FIRST_READ_CONCURRENCY);
     let (adapter, reads) =

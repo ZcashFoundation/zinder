@@ -801,10 +801,7 @@ fn resolve_wallet_storage(
     }
     let wallet_primary_path = require_field(wallet.path, "wallet.path")?;
     let wallet_secondary_root = require_field(wallet.secondary_path, "wallet.secondary_path")?;
-    let mut wallet_rocksdb_budget =
-        resolve_wallet_projection_reader_rocksdb_budget(wallet.rocksdb)?;
-    wallet_rocksdb_budget.wallet_address_prefix_filter =
-        wallet.address_prefix_filter.unwrap_or(false);
+    let wallet_rocksdb_budget = resolve_wallet_projection_reader_rocksdb_budget(wallet.rocksdb)?;
     require_distinct_storage_paths(
         &storage.path,
         &storage.secondary_path,

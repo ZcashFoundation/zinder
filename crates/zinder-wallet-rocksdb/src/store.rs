@@ -1824,10 +1824,8 @@ impl WalletColumnFamilyOptions {
             &point_lookup_table_options(block_cache, ADDRESS_RANGE_BLOCK_SIZE_BYTES),
             resource_budget,
         );
-        if resource_budget.wallet_address_prefix_filter {
-            for options in [&mut address_range, &mut address_range_bulk_sst] {
-                set_address_prefix_extractor(options);
-            }
+        for options in [&mut address_range, &mut address_range_bulk_sst] {
+            set_address_prefix_extractor(options);
         }
         let (outpoint_point_lookup, outpoint_point_lookup_bulk_sst) = wallet_compressed_options(
             &point_lookup_table_options(block_cache, OUTPOINT_POINT_LOOKUP_BLOCK_SIZE_BYTES),
@@ -6237,21 +6235,25 @@ mod tests {
         }
         flush_wallet_rows(&bounded_open)?;
 
-        for (name, filtered) in [
-            (TRANSPARENT_UNSPENT_OUTPUT_COLUMN_FAMILY, true),
-            (TRANSPARENT_UNSPENT_OUTPUT_BY_ADDRESS_COLUMN_FAMILY, true),
-            (TRANSPARENT_SPENT_OUTPUT_COLUMN_FAMILY, true),
-            (TRANSPARENT_ADDRESS_TRANSACTION_COLUMN_FAMILY, true),
-            (TRANSPARENT_ADDRESS_BALANCE_COLUMN_FAMILY, false),
-            (REORG_UNDO_COLUMN_FAMILY, false),
-            (BLOCK_HASH_BY_HEIGHT_COLUMN_FAMILY, false),
-            (DEFAULT_COLUMN_FAMILY_NAME, false),
+        for (name, expected_filter_entries) in [
+            (TRANSPARENT_UNSPENT_OUTPUT_COLUMN_FAMILY, Some(1)),
+            (TRANSPARENT_UNSPENT_OUTPUT_BY_ADDRESS_COLUMN_FAMILY, Some(2)),
+            (TRANSPARENT_SPENT_OUTPUT_COLUMN_FAMILY, Some(1)),
+            (TRANSPARENT_ADDRESS_TRANSACTION_COLUMN_FAMILY, Some(2)),
+            (TRANSPARENT_ADDRESS_BALANCE_COLUMN_FAMILY, None),
+            (REORG_UNDO_COLUMN_FAMILY, None),
+            (BLOCK_HASH_BY_HEIGHT_COLUMN_FAMILY, None),
+            (DEFAULT_COLUMN_FAMILY_NAME, None),
         ] {
             let property = |field| aggregated_table_property(&bounded_open, name, field);
             assert_eq!(property("# entries")?, Some(1), "{name} was not flushed");
-            if filtered {
+            if let Some(expected_entries) = expected_filter_entries {
                 assert!(property("filter block size")? > Some(0), "{name}");
-                assert_eq!(property("# entries for filter")?, Some(1), "{name}");
+                assert_eq!(
+                    property("# entries for filter")?,
+                    Some(expected_entries),
+                    "{name}"
+                );
                 assert!(property("# index partitions")? > Some(0), "{name}");
             } else {
                 assert_eq!(property("filter block size")?, Some(0), "{name}");

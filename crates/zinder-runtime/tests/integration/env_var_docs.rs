@@ -181,7 +181,6 @@ fn dummy_value_for(toml_path: &str) -> &'static str {
         | "compat.grpc_reflection"
         | "compat.trust_proxy_client_address"
         | "explorer.trust_proxy_client_address"
-        | "wallet.address_prefix_filter"
         | "projector.follow.warm_wallet_table_readers" => "false",
         "storage.raw_blob_policy" => "none",
         "storage.engine" => "rocksdb",

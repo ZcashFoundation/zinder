@@ -595,23 +595,27 @@ fn bulk_built_hash_keyed_families_carry_partitioned_filters_and_the_rest_do_not(
         &families,
         false,
     )?;
-    for (name, filtered) in [
-        ("transparent_unspent_output", true),
-        ("transparent_unspent_output_by_address", true),
-        ("transparent_spent_output", true),
-        ("transparent_address_transaction", true),
-        ("transparent_address_balance", false),
-        ("block_hash_by_height", false),
+    for (name, filtered, has_prefix_filter) in [
+        ("transparent_unspent_output", true, false),
+        ("transparent_unspent_output_by_address", true, true),
+        ("transparent_spent_output", true, false),
+        ("transparent_address_transaction", true, true),
+        ("transparent_address_balance", false, false),
+        ("block_hash_by_height", false, false),
     ] {
         let property = |field| aggregated_table_property(&wallet, name, field);
-        assert!(property("# entries")? > Some(0), "{name} has no SST rows");
+        let entries = property("# entries")?;
+        assert!(entries > Some(0), "{name} has no SST rows");
         if filtered {
             assert!(property("filter block size")? > Some(0), "{name}");
-            assert_eq!(
-                property("# entries for filter")?,
-                property("# entries")?,
-                "{name}"
-            );
+            if has_prefix_filter {
+                assert!(
+                    property("# entries for filter")? > entries,
+                    "{name} should record both whole-key and prefix filter entries"
+                );
+            } else {
+                assert_eq!(property("# entries for filter")?, entries, "{name}");
+            }
             assert!(property("# index partitions")? > Some(0), "{name}");
         } else {
             assert_eq!(property("filter block size")?, Some(0), "{name}");
@@ -629,15 +633,10 @@ fn a_prefix_filtered_wallet_answers_address_reads_exactly_and_skips_files_withou
     let fixture = wallet_baseline_fixture();
     let canonical_store = build_ready_canonical_store(&temporary, &fixture)?;
     let wallet_path = temporary.path().join("wallet");
-    let budget = RocksDbResourceBudget {
-        wallet_address_prefix_filter: true,
-        ..RocksDbResourceBudget::for_local_tests()
-    };
     let outcome = build_wallet_from_canonical(
         &canonical_store,
         &wallet_path,
         RocksDbWalletBuildOptions {
-            resource_budget: budget,
             max_secondary_sort_memory_bytes_per_sorter: 128,
             supported_reorg_depth: 2,
             ..RocksDbWalletBuildOptions::for_local_tests()
@@ -674,61 +673,6 @@ fn a_prefix_filtered_wallet_answers_address_reads_exactly_and_skips_files_withou
         &wallet_path,
         fixture.address_a
     )?);
-    Ok(())
-}
-
-#[test]
-fn a_wallet_built_without_prefix_filters_answers_the_same_once_they_are_turned_on()
--> Result<(), Box<dyn std::error::Error>> {
-    let temporary = TempDir::new()?;
-    let fixture = wallet_baseline_fixture();
-    let canonical_store = build_ready_canonical_store(&temporary, &fixture)?;
-    let wallet_path = temporary.path().join("wallet");
-    let outcome = build_wallet_from_canonical(
-        &canonical_store,
-        &wallet_path,
-        RocksDbWalletBuildOptions {
-            max_secondary_sort_memory_bytes_per_sorter: 128,
-            supported_reorg_depth: 2,
-            ..RocksDbWalletBuildOptions::for_local_tests()
-        },
-    )?;
-    let expected_source = outcome.report.canonical_source_identity();
-    let expected_outputs =
-        collect_address_unspent_outputs(&outcome.store, fixture.address_a, NonZeroU16::MIN)?;
-    let expected_history =
-        collect_address_transaction_history(&outcome.store, fixture.address_a, NonZeroU16::MIN)?;
-    drop(outcome.store);
-    // Its files carry no prefix filter, so a prefix seek never consults one.
-    assert!(!address_seek_checks_prefix_filters(
-        &wallet_path,
-        fixture.address_a
-    )?);
-
-    let reopened = RocksDbWalletStore::open_ready(
-        &wallet_path,
-        Network::ZcashRegtest,
-        expected_source,
-        RocksDbResourceBudget {
-            wallet_address_prefix_filter: true,
-            ..RocksDbResourceBudget::for_local_tests()
-        },
-    )?;
-
-    assert_eq!(
-        collect_address_unspent_outputs(&reopened, fixture.address_a, NonZeroU16::MIN)?,
-        expected_outputs
-    );
-    assert_eq!(
-        collect_address_transaction_history(&reopened, fixture.address_a, NonZeroU16::MIN)?
-            .iter()
-            .map(|transaction| transaction.key)
-            .collect::<Vec<_>>(),
-        expected_history
-            .iter()
-            .map(|transaction| transaction.key)
-            .collect::<Vec<_>>()
-    );
     Ok(())
 }
 
