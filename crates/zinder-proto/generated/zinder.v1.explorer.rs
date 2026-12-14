@@ -447,8 +447,9 @@ pub struct BlockSummary {
     /// Sum of the fees the block's non-coinbase transactions paid, each their
     /// transparent input values plus shielded value balances minus transparent
     /// output values. Absent when any transaction's fee is unknown, such as a
-    /// fee that needs a previous output's value before ingest has recorded the
-    /// outputs the block spends; consumers fall back to `fees_collected_zat`.
+    /// fee that needs the value of an output from an earlier block before
+    /// ingest has recorded the outputs the block spends; consumers fall back to
+    /// `fees_collected_zat`.
     #[prost(uint64, optional, tag = "8")]
     pub paid_fees_collected_zat: ::core::option::Option<u64>,
     /// Sum of transparent coinbase outputs, in zatoshis. Shielded coinbase
@@ -841,8 +842,9 @@ pub struct BlockTransaction {
     pub transparent_outputs: ::prost::alloc::vec::Vec<super::chain::TransparentOutput>,
     /// Transparent inputs in ascending input-index order. Each entry identifies
     /// the spent outpoint and carries the spent output's value and scriptPubKey
-    /// once ingest has recorded the outputs the block spends; until then both
-    /// are absent. A response copies scriptPubKeys in block order while they
+    /// once ingest has recorded the outputs the block spends; until then only
+    /// an entry that spends an output created earlier in the same block carries
+    /// them. A response copies scriptPubKeys in block order while they
     /// fit in 32,000,000 bytes, and from the first script that does not fit,
     /// inputs carry only their values. Missing facts remain absent, never zero
     /// or an empty script. Address decoding stays at the product edge.

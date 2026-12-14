@@ -448,8 +448,9 @@ impl RecordNeeds {
 /// output from an earlier block, and returns the values the fees need.
 ///
 /// The reads decode values only and keep those of the charged inputs. A
-/// block that ingest has not recorded yet gets no values, so its paid fees
-/// stay unknown.
+/// block that ingest has not recorded yet gets no values, so a fee that
+/// needs an output from an earlier block stays unknown, and so does the
+/// block's total.
 async fn read_recorded_prevouts(
     reader: &dyn CanonicalReader,
     chunk_matched: &[(BlockHeight, BlockHash, u32, BlockSummary)],
