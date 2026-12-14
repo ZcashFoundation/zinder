@@ -288,7 +288,7 @@ Every native `ChainView`, every chain event, and every `Idle` step of `FollowBlo
 
 Only `CURRENT` and `CATCHING_UP` carry the confirmed block. When conditions overlap, `PARKED` comes first, then `DISCONNECTED`, then `AWAITING_REPLACEMENT`. A node that only reports an old tip does not make the writer `CATCHING_UP`, because a quiet chain reports the same.
 
-Over `rocksdb` storage, the reader takes the attestation from the writer's ingest-control `WriterStatus`. Over `postgres` storage, the writer publishes it to the `writer_freshness` table every second while it holds the writer lease, and the reader measures its age with the database clock, so the two hosts' clocks do not need to agree. A `postgres` writer exits on a reorg deeper than its window instead of parking, so its readers report `UNKNOWN` once the last attestation expires. Native reads never refuse a stale tip; the client decides from the state.
+Over `rocksdb` storage, the reader takes the attestation from the writer's ingest-control `WriterStatus`. Over `postgres` storage, the writer publishes it to the `writer_freshness` table every second while it holds the writer lease, and the reader measures its age with the database clock, so the two hosts' clocks do not need to agree. The reader counts an attestation only while its lease term is the current one, so a writer that takes the lease, including a release that publishes no attestation, never inherits its predecessor's. A `postgres` writer exits on a reorg deeper than its window instead of parking, so its readers report `UNKNOWN` once the last attestation expires. Native reads never refuse a stale tip; the client decides from the state.
 
 ## Tree states and subtree roots
 

@@ -108,10 +108,14 @@ impl PostgresWriterFreshnessPublisher {
     }
 }
 
-/// Reads the writer's latest attestation from the ready store whose
-/// generation is `store_generation`, with its age on the database clock.
+/// Reads the attestation of the writer that holds the current lease term
+/// in the ready store whose generation is `store_generation`, with its age
+/// on the database clock.
 ///
-/// Returns `None` when no writer has published one.
+/// Returns `None` when the current term has published none. A writer that
+/// takes the lease advances the term, so an attestation from an earlier
+/// term never speaks for it, including for a release that predates the
+/// table and publishes nothing.
 pub(crate) async fn read_writer_freshness(
     pool: &PostgresClientPool,
     store_generation: &str,
@@ -124,7 +128,9 @@ pub(crate) async fn read_writer_freshness(
                 GREATEST((EXTRACT(EPOCH FROM now() - w.observed_at) * 1000)::INT8, 0)
            FROM {schema}.writer_freshness w
            JOIN {schema}.store_metadata s ON s.id = 1
-          WHERE w.id = 1 AND s.ready AND s.canonical_identity = $1"
+           JOIN {schema}.canonical_writer_fence f ON f.id = 1
+          WHERE w.id = 1 AND s.ready AND s.canonical_identity = $1
+            AND w.lease_term = f.lease_term"
     );
     let rows = pool
         .read_typed(

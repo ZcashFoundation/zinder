@@ -161,6 +161,33 @@ async fn check_attestation(
         .ok_or_else(|| eyre!("the current writer's attestation stays readable"))?;
     assert_eq!(kept.state, ChainFreshnessState::Current);
     writer.release_lease().await?;
+    check_successor_term(env, roles, epoch, &mempool).await
+}
+
+/// A writer that takes the lease and publishes nothing, as a release that
+/// predates the table would, leaves no attestation for its term.
+async fn check_successor_term(
+    env: &PostgresTestEnv,
+    roles: &LeastPrivilegeRoles,
+    epoch: ChainEpoch,
+    mempool: &zinder_postgres::PostgresMempoolReader,
+) -> Result<()> {
+    let mut successor_config = env.writer_config("successor-writer", 2, Duration::from_secs(60));
+    successor_config.pool.database_url = role_url(env, &roles.writer)?;
+    let successor = PostgresCanonicalWriter::open_ready(
+        successor_config,
+        epoch.network,
+        RawBlobRetention::None,
+        CanonicalReorgPolicy::new(10)?,
+        &sample_regtest_upgrade_activations(),
+    )
+    .await?;
+    assert_eq!(
+        mempool.writer_freshness().await?,
+        None,
+        "an attestation from an earlier lease term never speaks for the current writer"
+    );
+    successor.release_lease().await?;
     Ok(())
 }
 
