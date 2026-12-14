@@ -181,38 +181,22 @@ query counts, failures, and the distance from each publication to the
 wallet target. Raw transaction bytes, private mempool status, memo
 recovery, and IP protection need separate tests.
 
-### Recorded Mainnet smoke test
-
-On 2026-12-13 UTC the signed Linux x86-64 v0.0.67 AppImage restored an
-empty test account. **Private queries** was off on the clean profile.
-After enabling it and setting both origins, the dashboard appeared
-within 40 seconds. The wallet's private history coverage and compact
-scan both reached block 3,674,134. At that height `zinder pir check`
-reported both maps current.
-
-During a device-local interruption of the private service, compact sync
-advanced to 3,674,143 while private coverage stayed at 3,674,134.
-Within 46 seconds of reconnecting, coverage reached 3,674,143 and then
-continued advancing. A Testnet endpoint was rejected, and the Mainnet
-selection persisted. These are sample bounds from one run. The sync
-endpoint reported Zinder v0.40.0 in a follow-up check. The deployment
-profile and remote PIR build were unverified.
-
+Use the [empty-account test](https://github.com/ZcashFoundation/zinder/pull/1280)
+to check setup, interruption, recovery, and network selection.
 [Release qualification](https://github.com/ZcashFoundation/zinder/issues/1190)
-remains open. This test had no funded activity, independent ledger
-comparison, request trace, or byte counts. It cannot establish the
-wallet's handling of missing details or rule out public retries.
+also requires funded activity, an independent ledger comparison, and
+request counts across retries. An empty account cannot establish how the
+wallet handles missing transaction details.
 
 ### Investigate a stalled restore
 
-Check the wallet's requested start height with its maintainer. In an
-offline `zakura-pir-client` 0.0.1-rc7 test, an unresolved spend before
-that height produced `Stalled` when its shard overlapped the requested
-range. The same spend in an earlier shard did not. A receipt before the
-start and a spend after it produced `Complete`, but the exported events
-contained only the spend. These are SDK results. Verify the wallet's
-actual ledger before treating a balance as current. Share only versions,
-heights, and counts when reporting a discrepancy.
+Check the wallet's requested start height with its maintainer. With
+`zakura-pir-client` 0.0.1-rc7, an unresolved spend before that height
+can produce `Stalled` if its shard overlaps the requested range.
+Conversely, a `Complete` export can include a spend without its receipt
+when the receipt predates the start height. Check both sides of the
+spend in the wallet's ledger before treating the balance as current.
+Share only versions, heights, and counts when reporting a discrepancy.
 
 ## What each service can observe
 
