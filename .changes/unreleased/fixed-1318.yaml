@@ -1,0 +1,7 @@
+kind: fixed
+body: RocksDB query and lightwalletd readers now answer health checks and report local store readiness while connecting to ingest. If compaction removes a table file during startup, the reader retries after one catch-up interval instead of exiting.
+time: 2026-12-14T12:04:26.116083044Z
+custom:
+    Bump: patch
+    PR: "1318"
+    Upgrade: compatible

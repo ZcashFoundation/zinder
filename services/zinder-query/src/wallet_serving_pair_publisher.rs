@@ -35,7 +35,7 @@
 use std::{
     borrow::Cow,
     num::{NonZeroU8, NonZeroU32},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{Arc, Weak},
     time::Duration,
 };
@@ -884,6 +884,59 @@ pub enum WalletServingPairError {
     /// Pair construction changed after pre-publication validation.
     #[error("wallet-serving read pair changed during publication: {0}")]
     PairPublication(crate::QueryError),
+}
+
+/// Probes the required `RocksDB` primaries before contacting ingest.
+///
+/// If compaction removes a table file, retry after one catch-up interval.
+/// The secondary opens still enforce READY and the serving fence.
+pub async fn probe_reader_stores(
+    storage: &zinder_runtime::ResolvedCanonicalSecondaryStorage,
+    wallet_primary: Option<&Path>,
+    network: Network,
+    readiness: &Readiness,
+) -> Result<(), WalletServingPairError> {
+    wait_for_reader_store_probe(readiness, storage.secondary_catchup_interval, || async {
+        let canonical = storage.path.clone();
+        let wallet = wallet_primary.map(Path::to_owned);
+        tokio::task::spawn_blocking(move || {
+            let ready =
+                zinder_store::RocksDbCanonicalStore::read_ready_summary(canonical)?.is_some();
+            let wallet_ready = match wallet {
+                Some(path) => RocksDbWalletSecondary::primary_is_ready(path, network)?,
+                None => true,
+            };
+            Ok(ready && wallet_ready)
+        })
+        .await?
+    })
+    .await
+}
+
+async fn wait_for_reader_store_probe<F: Future<Output = Result<bool, WalletServingPairError>>>(
+    readiness: &Readiness,
+    interval: Duration,
+    mut probe: impl FnMut() -> F,
+) -> Result<(), WalletServingPairError> {
+    loop {
+        match probe().await {
+            Ok(ready) => {
+                readiness.set(if ready {
+                    ReadinessState::starting()
+                } else {
+                    ReadinessState::not_ready(ReadinessCause::StorageUnavailable)
+                });
+                return Ok(());
+            }
+            Err(error) if candidate_failure_is_transient(&error) => {
+                readiness.set(ReadinessState::not_ready(
+                    ReadinessCause::StorageUnavailable,
+                ));
+                tokio::time::sleep(interval).await;
+            }
+            Err(error) => return Err(error),
+        }
+    }
 }
 
 /// Typed candidate outcome used for readiness and metrics classification.
@@ -2654,7 +2707,7 @@ mod tests {
         classify_canonical_writer_fence, classify_pair_admission, error_with_sources,
         missing_table_file_reported, pair_convergence_policy, refresh_failure_is_routine_lag,
         refresh_failure_not_ready_cause, spawn_wallet_ingest_control_readiness_probe,
-        spawn_wallet_node_probe, wallet_source_writer_fence,
+        spawn_wallet_node_probe, wait_for_reader_store_probe, wallet_source_writer_fence,
     };
     use crate::{
         AdmittedIngestControl, NativeIndexGrpcAdapter, NativeWalletEndpointCapabilities,
@@ -4253,6 +4306,71 @@ mod tests {
                 "{not_lag} is not routine lag"
             );
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn reader_store_probe_retries_compacted_tables_after_one_interval()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory = TempDir::new()?;
+        let options = rust_rocksdb::Options::default();
+        let mut writer = rust_rocksdb::SstFileWriter::create(&options);
+        let source = writer
+            .open(directory.path().join("absent/000001.sst"))
+            .err()
+            .ok_or("an SST in a missing directory must fail to open")?;
+        for failure in [
+            WalletServingPairError::Canonical(CanonicalStoreError::RocksDbOperation {
+                operation: "read-only open",
+                source: source.clone(),
+            }),
+            WalletServingPairError::Wallet(
+                zinder_wallet_rocksdb::RocksDbWalletError::RocksDbOperation {
+                    operation: "wallet readiness probe",
+                    source,
+                },
+            ),
+        ] {
+            let readiness = zinder_runtime::Readiness::default();
+            let interval = Duration::from_secs(3);
+            let start = tokio::time::Instant::now();
+            let mut first = Some(failure);
+            wait_for_reader_store_probe(&readiness, interval, || {
+                if let Some(error) = first.take() {
+                    return std::future::ready(Err(error));
+                }
+                assert_eq!(
+                    readiness.report().cause,
+                    zinder_runtime::ReadinessCause::StorageUnavailable
+                );
+                std::future::ready(Ok(true))
+            })
+            .await?;
+            assert_eq!(start.elapsed(), interval);
+            assert_eq!(
+                readiness.report().cause,
+                zinder_runtime::ReadinessCause::Starting
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn reader_store_probe_rejects_permanent_admission_errors_immediately() {
+        let readiness = zinder_runtime::Readiness::default();
+        let mut failure = Some(CanonicalStoreError::AdmissionRefused {
+            path: PathBuf::from("canonical"),
+            reason: "store identity is absent".to_owned(),
+        });
+        let outcome = wait_for_reader_store_probe(&readiness, Duration::from_secs(3), || {
+            std::future::ready(failure.take().map_or(Ok(true), |error| Err(error.into())))
+        })
+        .await;
+        assert!(matches!(
+            outcome,
+            Err(WalletServingPairError::Canonical(
+                CanonicalStoreError::AdmissionRefused { .. }
+            ))
+        ));
     }
 
     #[test]

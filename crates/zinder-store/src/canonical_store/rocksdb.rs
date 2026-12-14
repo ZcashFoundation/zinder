@@ -1085,7 +1085,11 @@ impl RocksDbCanonicalStore {
         }
         let mut column_families = DB::list_cf(&Options::default(), path)
             .map_err(|source| ready_summary_open_error(path, "column-family discovery", source))?;
-        validate_exact_column_families(path, &mut column_families)?;
+        // The builder persists BUILDING before it creates the data families.
+        let identity_only = column_families == [rust_rocksdb::DEFAULT_COLUMN_FAMILY_NAME];
+        if !identity_only {
+            validate_exact_column_families(path, &mut column_families)?;
+        }
         let bounded_open = open_bounded_rocksdb_read_only_probe(
             path,
             &column_families,
@@ -1104,6 +1108,12 @@ impl RocksDbCanonicalStore {
         let CanonicalStoreBuildState::Ready(ready_evidence) = control.build_state else {
             return Ok(None);
         };
+        if identity_only {
+            return Err(CanonicalStoreError::admission(
+                path,
+                "READY store has no data column families",
+            ));
+        }
         let (visible_tip, settled_tip) = read_chain_epoch_tips(db, ready_evidence.visible_epoch)?;
         if visible_tip != ready_evidence.visible_tip {
             return Err(CanonicalStoreError::admission(
@@ -2352,6 +2362,39 @@ mod tests {
                 "{retention}"
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn read_ready_summary_waits_for_data_families_after_building_identity()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temporary = TempDir::new()?;
+        let path = temporary.path().join("canonical");
+        create_fresh_directory(&path)?;
+        initialize_store_identity(
+            &path,
+            &complete_build_plan()?,
+            [1; 32],
+            RocksDbResourceBudget::for_local_tests(),
+        )?;
+        assert_eq!(RocksDbCanonicalStore::read_ready_summary(&path)?, None);
+        Ok(())
+    }
+
+    #[test]
+    fn read_ready_summary_refuses_ready_identity_without_data_families()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temporary = TempDir::new()?;
+        let path = temporary.path().join("canonical");
+        let store = published_store(&path, 2, BlockHeight::new(4), BlockHeight::new(2))?;
+        for family in CANONICAL_DATA_COLUMN_FAMILIES {
+            store.bounded_open.db.drop_cf(family)?;
+        }
+        drop(store);
+        assert!(matches!(
+            RocksDbCanonicalStore::read_ready_summary(&path),
+            Err(CanonicalStoreError::AdmissionRefused { .. })
+        ));
         Ok(())
     }
 
