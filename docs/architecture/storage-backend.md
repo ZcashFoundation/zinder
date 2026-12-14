@@ -999,9 +999,14 @@ after failover or any timeline change, and route fresh admissions to endpoints
 that follow the same WAL history. See [PostgreSQL timelines](https://www.postgresql.org/docs/18/continuous-archiving.html#BACKUP-TIMELINES)
 and [WAL position functions](https://www.postgresql.org/docs/18/functions-admin.html#FUNCTIONS-ADMIN-BACKUP).
 
-SQL-backed and cached snapshot reads check readiness, the opening tip, and
-store generation in the same PostgreSQL view as any queried data. Retained
-mempool handles check readiness, generation, and cursor key before reading.
+SQL-backed and cached snapshot reads check readiness, store generation,
+epoch, and the opening tip in the same PostgreSQL view as any queried data.
+A replica in the same generation that has yet to replay the pinned epoch
+returns a retryable error. A reorg can return to the same tip hash under
+a later epoch, so even a matching hash cannot confirm that epoch. The
+original pin remains usable once the replica catches up.
+
+Retained mempool handles check readiness, generation, and cursor key before reading.
 Mempool snapshot, point, and event reads require certification for the
 current canonical tip. Point lookups and initial snapshot pages can wait for
 [the certification window described under `GetTransaction`](../reference/lightwalletd-compatibility.md#gettransaction).
