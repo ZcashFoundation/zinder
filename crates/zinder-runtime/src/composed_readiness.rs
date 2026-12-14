@@ -12,7 +12,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use parking_lot::Mutex;
@@ -105,6 +105,8 @@ struct Composition {
     /// Dependency inputs that refuse traffic while they report `starting`.
     startup_held_inputs: BTreeSet<ReadinessInput>,
     writer_upgrade_park: Option<UpgradeNotDecodableDetail>,
+    /// When an admission owner last wrote the admission state, parked or not.
+    admission_written_at: Option<Instant>,
 }
 
 impl ComposedReadiness {
@@ -178,6 +180,7 @@ impl ComposedReadiness {
                 dependency_inputs,
                 startup_held_inputs: BTreeSet::new(),
                 writer_upgrade_park: None,
+                admission_written_at: None,
             })),
         };
         composed.publish_with(|_| {});
@@ -220,6 +223,7 @@ impl ComposedReadiness {
     /// A [parked](Self::park_admission) admission ignores the write.
     pub fn publish_admission(&self, admission: ReadinessState) {
         self.publish_with(|composition| {
+            composition.admission_written_at = Some(Instant::now());
             if !composition.is_parked {
                 composition.admission = admission.replacing(&composition.admission);
             }
@@ -238,7 +242,10 @@ impl ComposedReadiness {
     /// progress keeps its cause. A park that must not replace another uses
     /// [`Self::park_admission_unless_parked`].
     pub fn park_admission(&self, admission: ReadinessState) {
-        self.publish_with(|composition| composition.park(admission));
+        self.publish_with(|composition| {
+            composition.admission_written_at = Some(Instant::now());
+            composition.park(admission);
+        });
     }
 
     /// Parks the admission state as [`Self::park_admission`] does unless it
@@ -251,6 +258,7 @@ impl ComposedReadiness {
     pub fn park_admission_unless_parked(&self, admission: ReadinessState) -> bool {
         let mut parked = false;
         self.publish_with(|composition| {
+            composition.admission_written_at = Some(Instant::now());
             if !composition.is_parked {
                 composition.park(admission);
                 parked = true;
@@ -268,6 +276,7 @@ impl ComposedReadiness {
     /// A [parked](Self::park_admission) admission ignores the update.
     pub fn update_admission(&self, update: impl FnOnce(&mut ReadinessState)) {
         self.publish_with(|composition| {
+            composition.admission_written_at = Some(Instant::now());
             if !composition.is_parked {
                 update(&mut composition.admission);
             }
@@ -297,6 +306,22 @@ impl ComposedReadiness {
     #[must_use]
     pub fn admission_state(&self) -> ReadinessState {
         self.composition.lock().admission.clone()
+    }
+
+    /// Returns the admission state with the time an admission owner last
+    /// wrote it, read under one lock.
+    ///
+    /// A canonical writer writes its admission after every node observation,
+    /// so the time dates its latest observation. A parked admission ignores
+    /// later writes but still records their time. The time is `None` before
+    /// the first write.
+    #[must_use]
+    pub fn admission_observation(&self) -> (ReadinessState, Option<Instant>) {
+        let composition = self.composition.lock();
+        (
+            composition.admission.clone(),
+            composition.admission_written_at,
+        )
     }
 
     /// Replaces one input's latest cause.
@@ -352,6 +377,7 @@ impl ComposedReadiness {
         park: Option<UpgradeNotDecodableDetail>,
     ) {
         self.publish_with(|composition| {
+            composition.admission_written_at = Some(Instant::now());
             if !composition.is_parked {
                 update(&mut composition.admission);
             }
@@ -723,6 +749,7 @@ mod tests {
                 is_shutting_down,
                 is_parked: false,
                 admission,
+                admission_written_at: None,
                 inputs: inputs.into_iter().collect(),
                 dependency_inputs: BTreeSet::new(),
                 startup_held_inputs: BTreeSet::new(),
@@ -834,6 +861,7 @@ mod tests {
                 is_shutting_down,
                 is_parked: false,
                 admission,
+                admission_written_at: None,
                 inputs: inputs.into_iter().collect(),
                 dependency_inputs: BTreeSet::from([
                     ReadinessInput::NodeSource,
@@ -978,6 +1006,7 @@ mod tests {
             is_shutting_down: false,
             is_parked: false,
             admission: ready_admission.clone(),
+            admission_written_at: None,
             inputs: BTreeMap::from([(ReadinessInput::NodeSource, ReadinessCause::Ready)]),
             dependency_inputs: BTreeSet::new(),
             startup_held_inputs: BTreeSet::new(),

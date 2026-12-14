@@ -134,7 +134,7 @@ async fn run(
                 RetryPolicy::RefreshChainEpoch | RetryPolicy::RestartFromEarliestRetained => {}
                 RetryPolicy::OperatorActionRequired
                 | RetryPolicy::ClientError
-                | RetryPolicy::RewindLocalState
+                | RetryPolicy::Resnapshot
                 | RetryPolicy::RefreshMempoolSnapshot => {
                     return Err(error);
                 }

@@ -51,6 +51,8 @@ use crate::error::ZINDER_ERROR_DOMAIN;
 use crate::proxy::Socks5Proxy;
 use crate::retry::{MAX_READ_ATTEMPTS, ReadBackoff, ReadRetry};
 use crate::tls::{self, TlsRoots};
+
+mod follow_blocks;
 use crate::{
     BlockId, Capability, CapabilityDescriptor, ChainEpochCommitted, ChainEvent, ChainEventCursor,
     ChainEventEnvelope, ChainEventStream, ChainEventStreamFamily, ChainIndex, ChainRangeReverted,
@@ -662,16 +664,6 @@ impl RemoteChainIndex {
     /// validation.
     pub(super) async fn admitted_channel(&self) -> Result<AdmittedChannel, IndexerError> {
         self.admit_channel(false).await
-    }
-
-    /// Network this index was opened for.
-    pub(super) const fn expected_network(&self) -> Network {
-        self.network
-    }
-
-    pub(super) fn slot_matches_active(&self, admitted: &AdmittedChannel) -> bool {
-        Arc::ptr_eq(admitted.slot(), &self.channel_slot.load_full())
-            && admitted.slot().cached_descriptor().is_some()
     }
 
     fn is_current_slot(&self, slot: &Arc<RemoteChannelSlot>) -> bool {
@@ -4371,6 +4363,7 @@ mod tests {
             materialized_tip: None,
             upstream_tip: None,
             materialized_views: None,
+            freshness: None,
         }
     }
 
@@ -4577,6 +4570,7 @@ mod tests {
                 materialized_tip: None,
                 upstream_tip: None,
                 materialized_views: None,
+                freshness: None,
             }),
             event: Some(chain::chain_event_envelope::Event::ChainReorged(
                 chain::ChainReorged {
@@ -4944,6 +4938,7 @@ mod tests {
             materialized_tip: None,
             upstream_tip: None,
             materialized_views: None,
+            freshness: None,
         });
         if let Some(committed) = committed_payload_mut(&mut message) {
             committed.chain_epoch = Some(chain_epoch);

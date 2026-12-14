@@ -527,6 +527,18 @@ impl<Broadcaster, NativeIngest> std::fmt::Debug for WalletServingQuery<Broadcast
     }
 }
 
+/// The served canonical reader's raw-blob retention, and whether it issues
+/// follow checkpoints.
+fn served_canonical_traits(serving_pair_slot: &WalletServingPairSlot) -> (RawBlobRetention, bool) {
+    serving_pair_slot.with_ephemeral(|pair| {
+        let canonical = pair.canonical();
+        (
+            canonical.raw_blob_retention(),
+            canonical.stream_token_authenticator().is_some(),
+        )
+    })
+}
+
 impl WalletServingQuery<()> {
     /// Builds a storage-only query over a swappable slot of already-admitted
     /// immutable pairs.
@@ -538,14 +550,11 @@ impl WalletServingQuery<()> {
     /// [`WalletServingQuery::with_node_broadcast`] installs a node endpoint.
     #[must_use]
     pub fn from_serving_pair_slot(serving_pair_slot: WalletServingPairSlot) -> Self {
-        let raw_blob_retention = serving_pair_slot
-            .capture_ephemeral()
-            .canonical()
-            .raw_blob_retention();
+        let (raw_blob_retention, issues_checkpoints) = served_canonical_traits(&serving_pair_slot);
         Self {
-            native_endpoint_capabilities: NativeWalletEndpointCapabilities::for_wallet_serving_pair(
-                raw_blob_retention,
-            ),
+            native_endpoint_capabilities:
+                NativeWalletEndpointCapabilities::for_wallet_serving_pair(raw_blob_retention)
+                    .with_follow_checkpoints(issues_checkpoints),
             serving_pair_slot,
             broadcaster: (),
             native_ingest: (),
@@ -573,14 +582,12 @@ impl WalletServingQuery<()> {
     /// [`WalletServingQuery::with_node_broadcast`] installs a node endpoint.
     #[must_use]
     pub fn chain_index_only(serving_pair_slot: WalletServingPairSlot) -> Self {
-        let raw_blob_retention = serving_pair_slot
-            .capture_ephemeral()
-            .canonical()
-            .raw_blob_retention();
+        let (raw_blob_retention, issues_checkpoints) = served_canonical_traits(&serving_pair_slot);
         Self {
             native_endpoint_capabilities: NativeWalletEndpointCapabilities::for_chain_index(
                 raw_blob_retention,
-            ),
+            )
+            .with_follow_checkpoints(issues_checkpoints),
             ..Self::from_serving_pair_slot(serving_pair_slot)
         }
     }
@@ -601,14 +608,12 @@ impl WalletServingQuery<(), PostgresLiveMempool> {
         serving_pair_slot: WalletServingPairSlot,
         mempool: PostgresLiveMempool,
     ) -> Self {
-        let raw_blob_retention = serving_pair_slot
-            .capture_ephemeral()
-            .canonical()
-            .raw_blob_retention();
+        let (raw_blob_retention, issues_checkpoints) = served_canonical_traits(&serving_pair_slot);
         let storage_only = WalletServingQuery::from_serving_pair_slot(serving_pair_slot);
         Self {
             native_endpoint_capabilities:
-                NativeWalletEndpointCapabilities::for_postgres_chain_index(raw_blob_retention),
+                NativeWalletEndpointCapabilities::for_postgres_chain_index(raw_blob_retention)
+                    .with_follow_checkpoints(issues_checkpoints),
             serving_pair_slot: storage_only.serving_pair_slot,
             broadcaster: (),
             native_ingest: mempool,
@@ -661,16 +666,14 @@ impl WalletServingQuery<(), AdmittedIngestControl> {
         serving_pair_slot: WalletServingPairSlot,
         ingest_control: AdmittedIngestControl,
     ) -> Self {
-        let raw_blob_retention = serving_pair_slot
-            .capture_ephemeral()
-            .canonical()
-            .raw_blob_retention();
+        let (raw_blob_retention, issues_checkpoints) = served_canonical_traits(&serving_pair_slot);
         Self {
             native_endpoint_capabilities:
                 NativeWalletEndpointCapabilities::for_admitted_native_wallet_query(
                     raw_blob_retention,
                     &ingest_control,
-                ),
+                )
+                .with_follow_checkpoints(issues_checkpoints),
             serving_pair_slot,
             broadcaster: (),
             native_ingest: ingest_control,
@@ -1504,6 +1507,29 @@ where
             .serving_pair_slot
             .with_ephemeral(|pair| pair.network_upgrade_activations().clone());
         serving_read::record("network_upgrade_activations", None, ready(Ok(activations))).await
+    }
+
+    fn stream_token_authenticator(&self) -> Option<zinder_store::StreamTokenAuthenticator> {
+        self.serving_pair_slot
+            .with_ephemeral(|pair| pair.canonical().stream_token_authenticator())
+    }
+
+    async fn displaced_block_by_hash(
+        &self,
+        block_hash: zinder_core::BlockHash,
+        at_epoch_id: Option<ChainEpochId>,
+    ) -> Result<Option<zinder_core::DisplacedBlock>, QueryError> {
+        serving_read::run(
+            "displaced_block_by_hash",
+            self.ephemeral_pin(at_epoch_id),
+            move |pair| async move {
+                pair.canonical()
+                    .displaced_block_by_hash(block_hash)
+                    .await
+                    .map_err(QueryError::canonical_read)
+            },
+        )
+        .await
     }
 
     async fn visible_tip_block(
@@ -3700,7 +3726,7 @@ mod compact_block_stream_tests {
     use std::{error::Error, num::NonZeroU32, sync::Arc, time::Duration};
 
     use tokio_stream::StreamExt as _;
-    use tonic::{Code, Request};
+    use tonic::{Code, Request, Response, Status};
     use zinder_core::{BlockHeight, BlockHeightRange, ChainEpochId, Network};
     use zinder_proto::v1::chain::{self, chain_index_server::ChainIndex as ChainIndexService};
     use zinder_testkit::{
@@ -3750,8 +3776,18 @@ mod compact_block_stream_tests {
         adapter: NativeIndexGrpcAdapter<NativeQuery>,
         /// Counts the canonical reads the adapter's streams issue.
         reader: Arc<crate::observed_canonical_reader::ObservedCanonicalReader>,
+        pair: Arc<WalletServingReadPair>,
+        pair_slot: WalletServingPairSlot,
         _store: WalletServingStoreFixture,
         _ingest: IngestControlFixture,
+    }
+
+    impl OneStreamAdapter {
+        /// Publishes the current pair again, which wakes waiting follow
+        /// streams without changing what they read.
+        fn republish(&self) {
+            self.pair_slot.publish_for_test(Arc::clone(&self.pair));
+        }
     }
 
     async fn one_stream_adapter(sub_read_bytes: usize) -> Result<OneStreamAdapter, Box<dyn Error>> {
@@ -3764,21 +3800,25 @@ mod compact_block_stream_tests {
                 RocksDbCanonicalReader::new(canonical)?,
             ),
         );
-        let slot = WalletServingPairSlot::new(Arc::new(WalletServingReadPair::new(
+        let pair = Arc::new(WalletServingReadPair::new(
             Arc::<crate::observed_canonical_reader::ObservedCanonicalReader>::clone(&reader),
             Arc::new(RocksDbWalletReader::new(wallet)),
-        )?));
+        )?);
+        let slot = WalletServingPairSlot::new(Arc::clone(&pair));
         let ingest_fixture = IngestControlFixture::spawn(Network::ZcashRegtest).await?;
         let ingest_control =
             AdmittedIngestControl::connect(ingest_fixture.endpoint(), None, Network::ZcashRegtest)
                 .await?;
-        let mut query = WalletServingQuery::from_admitted_native_serving_pair(slot, ingest_control);
+        let mut query =
+            WalletServingQuery::from_admitted_native_serving_pair(slot.clone(), ingest_control);
         query.compact_block_stream_sub_read_bytes = sub_read_bytes;
         let adapter = NativeIndexGrpcAdapter::new(query, WalletEndpointMetadata::default())
             .with_max_concurrent_compact_block_streams(NonZeroU32::MIN);
         Ok(OneStreamAdapter {
             adapter,
             reader,
+            pair,
+            pair_slot: slot,
             _store: store,
             _ingest: ingest_fixture,
         })
@@ -3830,6 +3870,182 @@ mod compact_block_stream_tests {
         }
     }
 
+    fn follow_request() -> Request<chain::FollowBlocksRequest> {
+        Request::new(chain::FollowBlocksRequest {
+            start: Some(chain::follow_blocks_request::Start::FromHeight(1)),
+            family: chain::ChainEventStreamFamily::Visible as i32,
+        })
+    }
+
+    /// Reads `follow` until it settles the block at `height`, the last step
+    /// the stream queues over the three-block fixture.
+    async fn read_through_settle(
+        follow: &mut (impl tokio_stream::Stream<Item = Result<chain::FollowBlocksStep, Status>> + Unpin),
+        height: u32,
+    ) -> Result<(), Box<dyn Error>> {
+        loop {
+            let step = next_follow_step(follow).await?;
+            if matches!(&step, chain::follow_blocks_step::Step::Settle(settle)
+                if settle.settled_tip.as_ref().is_some_and(|tip| tip.height == height))
+            {
+                return Ok(());
+            }
+        }
+    }
+
+    /// Reads `follow` until it applies the block at `height`.
+    async fn read_through_apply(
+        follow: &mut (impl tokio_stream::Stream<Item = Result<chain::FollowBlocksStep, Status>> + Unpin),
+        height: u32,
+    ) -> Result<(), Box<dyn Error>> {
+        loop {
+            let step = next_follow_step(follow).await?;
+            if matches!(&step, chain::follow_blocks_step::Step::Apply(apply)
+                if apply.block.as_ref().is_some_and(|block| block.height == height))
+            {
+                return Ok(());
+            }
+        }
+    }
+
+    async fn next_follow_step(
+        follow: &mut (impl tokio_stream::Stream<Item = Result<chain::FollowBlocksStep, Status>> + Unpin),
+    ) -> Result<chain::follow_blocks_step::Step, Box<dyn Error>> {
+        let step = tokio::time::timeout(Duration::from_secs(5), follow.next())
+            .await
+            .map_err(|_| "the follow stream sent nothing")?
+            .ok_or("the follow stream ended")??
+            .step
+            .ok_or("a step without a body")?;
+        Ok(step)
+    }
+
+    /// Retries `open` while every stream slot is taken.
+    async fn open_when_free<T, Open, Opening>(open: Open) -> Result<T, Box<dyn Error>>
+    where
+        Open: Fn() -> Opening,
+        Opening: std::future::Future<Output = Result<Response<T>, Status>>,
+    {
+        let started = std::time::Instant::now();
+        loop {
+            match open().await {
+                Ok(opened) => return Ok(opened.into_inner()),
+                Err(status) if status.code() == Code::ResourceExhausted => {}
+                Err(status) => return Err(format!("unexpected status {status:?}").into()),
+            }
+            if started.elapsed() > Duration::from_secs(5) {
+                return Err("no stream slot was returned".into());
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    /// `FollowBlocks` shares the compact-block stream slots: it is refused
+    /// while every slot is taken, and a stream that delivered its blocks
+    /// holds no slot while it waits for more.
+    #[tokio::test]
+    async fn a_follow_stream_holds_a_compact_block_slot_only_while_a_pass_runs()
+    -> Result<(), Box<dyn Error>> {
+        let fixture = one_stream_adapter(crate::COMPACT_BLOCK_STREAM_SUB_READ_BYTES).await?;
+        let adapter = &fixture.adapter;
+        let range = ChainIndexService::compact_blocks_in_range(adapter, range_request(3)).await?;
+        let refused = ChainIndexService::follow_blocks(adapter, follow_request())
+            .await
+            .err()
+            .map(|status| status.code());
+        assert_eq!(refused, Some(Code::ResourceExhausted));
+        drop(range);
+
+        let mut follow =
+            open_when_free(|| ChainIndexService::follow_blocks(adapter, follow_request())).await?;
+        read_through_settle(&mut follow, 3).await?;
+        wait_for_free_slot(adapter).await
+    }
+
+    /// A follow stream keeps its slot until the client takes every step it
+    /// queued, so queued blocks count against the slot limit.
+    #[tokio::test]
+    async fn a_follow_stream_keeps_its_slot_until_its_queued_steps_are_taken()
+    -> Result<(), Box<dyn Error>> {
+        let fixture = one_stream_adapter(crate::COMPACT_BLOCK_STREAM_SUB_READ_BYTES).await?;
+        let adapter = &fixture.adapter;
+        let mut follow = ChainIndexService::follow_blocks(adapter, follow_request())
+            .await?
+            .into_inner();
+        // Gives the stream time to queue its blocks and find nothing more.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_slot_taken(adapter).await?;
+
+        read_through_apply(&mut follow, 3).await?;
+        assert_slot_taken(adapter).await?;
+        read_through_settle(&mut follow, 3).await?;
+        wait_for_free_slot(adapter).await
+    }
+
+    /// A follow stream whose pass fails keeps its slot until the client takes
+    /// every step queued before the failure, and the failure itself.
+    #[tokio::test]
+    async fn a_failed_follow_pass_keeps_its_slot_until_its_queued_steps_are_taken()
+    -> Result<(), Box<dyn Error>> {
+        let fixture = one_stream_adapter(crate::COMPACT_BLOCK_STREAM_SUB_READ_BYTES).await?;
+        let adapter = &fixture.adapter;
+        // The first pass reads no header, so the second pass's check that
+        // the caller's block is still on the chain fails.
+        fixture.reader.fail_next_header_read();
+        let mut follow = ChainIndexService::follow_blocks(adapter, follow_request())
+            .await?
+            .into_inner();
+        // Gives the stream time to queue its blocks and fail its next pass.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_slot_taken(adapter).await?;
+
+        read_through_settle(&mut follow, 3).await?;
+        assert_slot_taken(adapter).await?;
+        let failure = tokio::time::timeout(Duration::from_secs(5), follow.next())
+            .await
+            .map_err(|_| "the follow stream sent nothing")?;
+        match failure {
+            Some(Err(status)) if status.code() == Code::NotFound => {}
+            other => return Err(format!("expected the failed pass, got {other:?}").into()),
+        }
+        wait_for_free_slot(adapter).await
+    }
+
+    /// A follow stream that needs a slot while every slot is taken keeps
+    /// sending `Idle` steps until one frees.
+    #[tokio::test]
+    async fn a_follow_stream_reports_idle_while_it_waits_for_a_slot() -> Result<(), Box<dyn Error>>
+    {
+        let mut fixture = one_stream_adapter(crate::COMPACT_BLOCK_STREAM_SUB_READ_BYTES).await?;
+        fixture.adapter = fixture
+            .adapter
+            .with_follow_idle_interval(Duration::from_millis(100));
+        let adapter = &fixture.adapter;
+        let mut follow = ChainIndexService::follow_blocks(adapter, follow_request())
+            .await?
+            .into_inner();
+        read_through_settle(&mut follow, 3).await?;
+        let range = open_when_free(|| {
+            ChainIndexService::compact_blocks_in_range(adapter, range_request(3))
+        })
+        .await?;
+
+        // The publication starts a pass, which waits for the slot the range
+        // holds.
+        fixture.republish();
+        for _ in 0..3 {
+            let step = next_follow_step(&mut follow).await?;
+            assert!(
+                matches!(step, chain::follow_blocks_step::Step::Idle(_)),
+                "unexpected step {step:?}"
+            );
+        }
+        drop(range);
+        let step = next_follow_step(&mut follow).await?;
+        assert!(matches!(step, chain::follow_blocks_step::Step::Idle(_)));
+        Ok(())
+    }
+
     fn one_blocking_thread_runtime() -> std::io::Result<tokio::runtime::Runtime> {
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -3856,6 +4072,36 @@ mod compact_block_stream_tests {
         )
         .await;
         assert!(cancelled.is_err(), "the stream opened without reading");
+        let competing =
+            ChainIndexService::compact_nullifiers_in_range(adapter, nullifier_request(1, 3)).await;
+        assert!(matches!(competing, Err(status) if status.code() == Code::ResourceExhausted));
+
+        held_pool.release().await?;
+        wait_for_free_slot(adapter).await
+    }
+
+    /// A follow request cancelled while its first pass waits on the blocking
+    /// pool keeps its stream slot until that pass ends.
+    #[test]
+    fn a_cancelled_follow_open_keeps_its_slot_until_its_first_pass_ends()
+    -> Result<(), Box<dyn Error>> {
+        one_blocking_thread_runtime()?.block_on(cancel_a_follow_while_its_first_pass_waits())
+    }
+
+    async fn cancel_a_follow_while_its_first_pass_waits() -> Result<(), Box<dyn Error>> {
+        let fixture = one_stream_adapter(crate::COMPACT_BLOCK_STREAM_SUB_READ_BYTES).await?;
+        let adapter = &fixture.adapter;
+        let held_pool = HeldBlockingPool::hold().await?;
+
+        let cancelled = tokio::time::timeout(
+            Duration::from_millis(100),
+            ChainIndexService::follow_blocks(adapter, follow_request()),
+        )
+        .await;
+        assert!(
+            cancelled.is_err(),
+            "the follow stream opened without reading"
+        );
         let competing =
             ChainIndexService::compact_nullifiers_in_range(adapter, nullifier_request(1, 3)).await;
         assert!(matches!(competing, Err(status) if status.code() == Code::ResourceExhausted));
@@ -4036,8 +4282,16 @@ mod compact_block_stream_tests {
             })
         }
 
+        /// The range header's view, which carries no writer attestation here.
         fn expected_view(&self) -> chain::ChainView {
-            crate::data_coverage::served_chain_view_for_test(&self.pair, self.pair.chain_epoch())
+            let mut view = crate::data_coverage::served_chain_view_for_test(
+                &self.pair,
+                self.pair.chain_epoch(),
+            );
+            view.freshness = Some(zinder_proto::wire::chain_freshness_message(
+                &zinder_core::ChainFreshness::unknown(),
+            ));
+            view
         }
 
         /// One read per block, plus the read of the tail hashes when the range

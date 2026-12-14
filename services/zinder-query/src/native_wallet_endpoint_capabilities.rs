@@ -137,6 +137,25 @@ impl NativeWalletEndpointCapabilities {
         }
     }
 
+    /// Drops `FollowBlocks` from an endpoint whose canonical reader issues no
+    /// follow checkpoints, so the endpoint never advertises a stream it
+    /// refuses.
+    pub(crate) fn with_follow_checkpoints(self, issues_checkpoints: bool) -> Self {
+        if issues_checkpoints {
+            return self;
+        }
+        Self {
+            ordered: self
+                .ordered
+                .iter()
+                .copied()
+                .filter(|capability| *capability != capabilities::CHAIN_FOLLOW_BLOCKS_V1)
+                .collect::<Vec<_>>()
+                .into(),
+            ..self
+        }
+    }
+
     /// Adds transaction broadcast and the standard fee for a query with a
     /// configured node endpoint, and chain value pools for a query whose
     /// writer does not publish them.
@@ -251,6 +270,7 @@ impl NativeWalletEndpointCapabilities {
                 | capabilities::CHAIN_READ_SERVER_INFO_V2
                 | capabilities::CHAIN_READ_NETWORK_UPGRADE_ACTIVATIONS_V1
                 | capabilities::CHAIN_EVENTS_CHAIN_V1
+                | capabilities::CHAIN_FOLLOW_BLOCKS_V1
                 | capabilities::WALLET_ADDRESS_TRANSPARENT_UNSPENT_OUTPUTS_V2
                 | capabilities::WALLET_ADDRESS_TRANSPARENT_UNSPENT_OUTPUT_TX_INDEX_V1
                 | capabilities::WALLET_ADDRESS_TRANSPARENT_BATCH_UNSPENT_OUTPUTS_V2

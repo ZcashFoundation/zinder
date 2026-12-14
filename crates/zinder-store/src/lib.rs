@@ -95,8 +95,8 @@ pub use format::{
     AddressOutputCursorPayload, CHAIN_EVENT_LOCATOR_MAX, ChainEventCursorAnchor,
     ChainEventCursorPayload, ChainEventLocator, ChainEventStreamFamily, MempoolEventCursorPayload,
     SNAPSHOT_PAGE_CURSOR_LEN, STREAM_CURSOR_TOKEN_V1_LEN, SnapshotPageCursorAnchor,
-    SnapshotPageCursorPayload, StreamCursorError, StreamCursorTokenV1, decode_mempool_entry,
-    decode_mempool_event_envelope_for_sequence, encode_mempool_entry,
+    SnapshotPageCursorPayload, StreamCursorError, StreamCursorTokenV1, StreamTokenAuthenticator,
+    decode_mempool_entry, decode_mempool_event_envelope_for_sequence, encode_mempool_entry,
     encode_mempool_event_envelope,
 };
 pub use kv::{

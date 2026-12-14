@@ -111,6 +111,7 @@ fn chain_view(epoch: u64) -> chain::ChainView {
         materialized_tip: None,
         upstream_tip: None,
         materialized_views: None,
+        freshness: None,
     }
 }
 

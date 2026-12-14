@@ -29,6 +29,7 @@ const REQUIRED_TABLES: &[&str] = &[
     "tree_state_verification",
     "block_spent_output",
     "block_spent_output_script",
+    "writer_freshness",
 ];
 
 /// Validates that a PostgreSQL schema identifier is a clean unquoted identifier (`^[a-z_][a-z0-9_]{0,62}$`).
@@ -83,6 +84,7 @@ pub(crate) async fn ensure_schema_initialized(
                 "unsupported schema_version {version}"
             )));
         }
+        add_writer_freshness_table(pool, schema).await?;
         verify_required_tables_present(pool, schema).await?;
         return add_missing_mempool_columns(pool, schema).await;
     }
@@ -214,6 +216,35 @@ async fn add_missing_mempool_columns(
     .await
 }
 
+/// Creates `writer_freshness` in a store created before it, or names the
+/// statement the schema owner must run.
+async fn add_writer_freshness_table(
+    pool: &PostgresClientPool,
+    schema: &str,
+) -> Result<(), PostgresStoreError> {
+    let (missing, can_create) = pool
+        .query_typed_opt(
+            "checking postgres writer freshness table",
+            "SELECT to_regclass($1 || '.writer_freshness') IS NULL, \
+                    has_schema_privilege(current_user, $1, 'CREATE')",
+            &[(&schema, Type::TEXT)],
+        )
+        .await?
+        .map_or((false, false), |row| (row.get(0), row.get(1)));
+    if !missing {
+        return Ok(());
+    }
+    let ddl = render_writer_freshness_ddl(schema);
+    if !can_create {
+        return Err(PostgresStoreError::admission(format!(
+            "the store lacks writer_freshness; the schema owner must run: {ddl} \
+             and grant the writer SELECT, INSERT, and UPDATE and the reader SELECT on it"
+        )));
+    }
+    pool.batch_execute("creating postgres writer freshness table", &ddl)
+        .await
+}
+
 /// Renders the idempotent PostgreSQL DDL for `schema`.
 #[must_use]
 pub fn render_schema_ddl(schema: &str) -> String {
@@ -225,7 +256,7 @@ pub fn render_schema_ddl(schema: &str) -> String {
 
 fn render_tables_ddl(schema: &str) -> String {
     format!(
-        "{}\n{}\n{}\n{}\n{}\n{}\n{}",
+        "{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}",
         render_metadata_and_header_ddl(schema),
         render_segment_and_live_ddl(schema),
         render_archive_and_mempool_ddl(schema),
@@ -233,6 +264,7 @@ fn render_tables_ddl(schema: &str) -> String {
         render_writer_park_ddl(schema),
         render_tree_state_verification_ddl(schema),
         render_spent_output_ddl(schema),
+        render_writer_freshness_ddl(schema),
     )
 }
 
@@ -297,6 +329,30 @@ fn render_tree_state_verification_ddl(schema: &str) -> String {
             recorded_at TIMESTAMPTZ NOT NULL,
             CHECK ((damage_height IS NULL) = (damage_site IS NULL OR damage_site = 'unknown')),
             CHECK (damage_pool IS NULL OR damage_site IS NOT NULL)
+        );"
+    )
+}
+
+/// The writer's latest freshness attestation, which readers relay as
+/// `ChainFreshness` with an age measured by the database clock.
+///
+/// `state` holds the `zinder.v1.chain.ChainFreshnessState` wire value. Only
+/// the writer holding the live lease replaces the row; a row whose writer
+/// stopped ages until readers report it as unknown.
+fn render_writer_freshness_ddl(schema: &str) -> String {
+    format!(
+        "CREATE TABLE IF NOT EXISTS {schema}.writer_freshness (
+            id SMALLINT PRIMARY KEY CHECK (id = 1),
+            state INT2 NOT NULL,
+            confirmed_height INT8 NULL CHECK (confirmed_height BETWEEN 0 AND 4294967295),
+            confirmed_hash BYTEA NULL CHECK (octet_length(confirmed_hash) = 32),
+            upstream_committed_height INT8 NULL
+                CHECK (upstream_committed_height BETWEEN 0 AND 4294967295),
+            upstream_estimated_height INT8 NULL
+                CHECK (upstream_estimated_height BETWEEN 0 AND 4294967295),
+            lease_term INT8 NOT NULL,
+            observed_at TIMESTAMPTZ NOT NULL,
+            CHECK ((confirmed_height IS NULL) = (confirmed_hash IS NULL))
         );"
     )
 }

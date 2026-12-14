@@ -198,6 +198,10 @@ impl CanonicalReader for PostgresCanonicalReader {
         self.snapshot.oldest_retained_event_sequence()
     }
 
+    fn stream_token_authenticator(&self) -> Option<zinder_store::StreamTokenAuthenticator> {
+        Some(self.snapshot.stream_token_authenticator())
+    }
+
     async fn block_header_at(
         &self,
         height: BlockHeight,

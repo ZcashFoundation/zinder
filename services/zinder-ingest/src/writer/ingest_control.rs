@@ -29,7 +29,7 @@ use zinder_proto::{
         },
         ops,
     },
-    wire::TransactionAbsence,
+    wire::{TransactionAbsence, chain_freshness_message},
 };
 use zinder_runtime::{
     BearerToken, BearerTokenServerInterceptor, ChainTipVisibilityStage, ComposedReadiness,
@@ -45,6 +45,7 @@ use zinder_store::{
 use crate::{
     CanonicalControlHandle, LiveMempoolOwner,
     writer::control::{CanonicalIngestEvent, CanonicalReadDeadline, CanonicalWriterSnapshot},
+    writer::freshness::{WriterAttestation, upstream_heights},
 };
 
 type IngestControlStream<Message> = Pin<Box<dyn Stream<Item = Result<Message, Status>> + Send>>;
@@ -136,6 +137,31 @@ impl CanonicalIngestControlGrpcAdapter {
     async fn current_chain_epoch(&self) -> Result<CanonicalWriterSnapshot, Status> {
         self.canonical.chain_epoch().await
     }
+
+    /// Reads the exact current epoch and whether the follower has confirmed
+    /// that its node still holds the epoch's visible tip.
+    async fn attested_chain_epoch(&self) -> Result<(ChainEpoch, bool), Status> {
+        let status = self.canonical.writer_status().await?;
+        let snapshot = self.current_chain_epoch().await?;
+        let tip_confirmed = confirms_epoch(&status, &snapshot.chain_epoch);
+        Ok((snapshot.chain_epoch, tip_confirmed))
+    }
+}
+
+/// Whether `status` confirms the visible tip of `chain_epoch`.
+///
+/// The status and the epoch are separate owner reads. A commit between them
+/// leaves the confirmation describing the earlier epoch, so it counts only
+/// when the status names `chain_epoch`.
+fn confirms_epoch(
+    status: &zinder_proto::v1::ingest::CanonicalWriterStatusResponse,
+    chain_epoch: &ChainEpoch,
+) -> bool {
+    !status.tip_unconfirmed
+        && status
+            .fence
+            .as_ref()
+            .is_some_and(|fence| fence.chain_epoch_id == chain_epoch.id.value())
 }
 
 #[tonic::async_trait]
@@ -170,6 +196,7 @@ impl IngestControl for CanonicalIngestControlGrpcAdapter {
             return Ok(Response::new(writer_status_response(
                 self.network,
                 None,
+                true,
                 &readiness_report,
                 &self.readiness,
             )));
@@ -177,24 +204,25 @@ impl IngestControl for CanonicalIngestControlGrpcAdapter {
         // A parked writer reports its frozen fence while it still answers;
         // once its owner loop has stopped, readers still need the typed halt
         // rather than an unavailable control channel.
-        let chain_epoch = match CanonicalReadDeadline::from_request(&request)
-            .wait(self.current_chain_epoch())
+        let (chain_epoch, tip_confirmed) = match CanonicalReadDeadline::from_request(&request)
+            .wait(self.attested_chain_epoch())
             .await
         {
-            Ok(snapshot) => Some(snapshot.chain_epoch),
+            Ok((chain_epoch, tip_confirmed)) => (Some(chain_epoch), tip_confirmed),
             Err(_)
                 if matches!(
                     readiness_report.cause,
                     ReadinessCause::ReorgWindowExceeded { .. }
                 ) =>
             {
-                None
+                (None, true)
             }
             Err(status) => return Err(status),
         };
         Ok(Response::new(writer_status_response(
             self.network,
             chain_epoch,
+            tip_confirmed,
             &readiness_report,
             &self.readiness,
         )))
@@ -530,27 +558,14 @@ impl FollowedNode {
 fn writer_status_response(
     network: Network,
     chain_epoch: Option<ChainEpoch>,
+    tip_confirmed: bool,
     readiness_report: &ReadinessReport,
     readiness: &ComposedReadiness,
 ) -> WriterStatusResponse {
-    let followed_node = FollowedNode::of(readiness);
     let node_source_observation = readiness.input_cause(ReadinessInput::NodeSource);
-    let upstream_not_ready = if let ReadinessCause::UpstreamNotReady(detail) =
-        node_source_observation
-            .as_ref()
-            .unwrap_or(&readiness_report.cause)
-    {
-        Some(detail)
-    } else {
-        None
-    };
-    let upstream_tip = if followed_node.is_unavailable
-        || matches!(readiness_report.cause, ReadinessCause::NodeUnavailable(_))
-    {
-        None
-    } else {
-        upstream_tip_from_readiness(followed_node.target_height, upstream_not_ready)
-    };
+    let upstream_not_ready =
+        upstream_not_ready_detail(node_source_observation.as_ref(), readiness_report);
+    let upstream_tip = writer_upstream_tip(readiness, readiness_report);
     let gap_blocks = upstream_tip
         .as_ref()
         .and_then(|upstream_tip| upstream_tip.committed_height)
@@ -558,6 +573,15 @@ fn writer_status_response(
         .map(|(upstream_height, chain_epoch)| {
             upstream_height.saturating_sub(chain_epoch.visible_tip_height.value())
         });
+    let freshness = WriterAttestation::observe(
+        readiness,
+        chain_epoch,
+        upstream_tip.as_ref().map_or_default(|upstream_tip| {
+            upstream_heights(upstream_tip.committed_height, upstream_tip.estimated_height)
+        }),
+        tip_confirmed,
+    )
+    .map(|attestation| chain_freshness_message(&attestation.freshness()));
     let chain_view = chain_epoch.map(|chain_epoch| {
         let mut chain_view = chain_view_message(chain_epoch);
         chain_view.upstream_tip = upstream_tip;
@@ -573,6 +597,41 @@ fn writer_status_response(
         gap_blocks,
         upstream_not_ready: upstream_not_ready.map(ops::UpstreamNotReadyDetail::from),
         reorg_window_exceeded: readiness_report.cause.reorg_window_exceeded_detail(),
+        freshness,
+    }
+}
+
+/// Returns the node tip the writer reports: `None` while the writer cannot
+/// reach its node.
+pub(crate) fn writer_upstream_tip(
+    readiness: &ComposedReadiness,
+    readiness_report: &ReadinessReport,
+) -> Option<chain::UpstreamTip> {
+    let followed_node = FollowedNode::of(readiness);
+    if followed_node.is_unavailable
+        || matches!(readiness_report.cause, ReadinessCause::NodeUnavailable(_))
+    {
+        return None;
+    }
+    let node_source_observation = readiness.input_cause(ReadinessInput::NodeSource);
+    upstream_tip_from_readiness(
+        followed_node.target_height,
+        upstream_not_ready_detail(node_source_observation.as_ref(), readiness_report),
+    )
+}
+
+/// Returns the node-health probe's not-ready report, from its own input when
+/// it has one and otherwise from the composed cause.
+fn upstream_not_ready_detail<'cause>(
+    node_source_observation: Option<&'cause ReadinessCause>,
+    readiness_report: &'cause ReadinessReport,
+) -> Option<&'cause UpstreamNotReadyDetail> {
+    if let ReadinessCause::UpstreamNotReady(detail) =
+        node_source_observation.unwrap_or(&readiness_report.cause)
+    {
+        Some(detail)
+    } else {
+        None
     }
 }
 
@@ -688,7 +747,7 @@ mod tests {
     };
 
     use super::{
-        CanonicalIngestControlGrpcAdapter, canonical_event_message,
+        CanonicalIngestControlGrpcAdapter, canonical_event_message, confirms_epoch,
         spawn_visible_chain_event_stream,
     };
 
@@ -2711,6 +2770,27 @@ mod tests {
             tip_metadata: ChainTipMetadata::empty(),
             created_at: UnixTimestampMillis::new(1_750_000_000_000),
         }
+    }
+
+    #[test]
+    fn a_tip_confirmation_counts_only_for_the_epoch_its_status_names() {
+        let chain_epoch = fixture_epoch(7, 10, 1);
+        let status = |chain_epoch_id, tip_unconfirmed| {
+            zinder_proto::v1::ingest::CanonicalWriterStatusResponse {
+                fence: Some(zinder_proto::v1::ingest::CanonicalWriterFence {
+                    chain_epoch_id,
+                    ..Default::default()
+                }),
+                tip_unconfirmed,
+                ..Default::default()
+            }
+        };
+        assert!(confirms_epoch(&status(7, false), &chain_epoch));
+        assert!(
+            !confirms_epoch(&status(6, false), &chain_epoch),
+            "a commit between the two reads voids the confirmation"
+        );
+        assert!(!confirms_epoch(&status(7, true), &chain_epoch));
     }
 
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]

@@ -821,6 +821,7 @@ impl ChainIndex for ScriptedWalletQuery {
     type CompactBlocksInRangeStream = EmptyWalletStream<chain::CompactBlocksInRangeChunk>;
     type FullBlocksInRangeStream = EmptyWalletStream<chain::FullBlocksInRangeChunk>;
     type ChainEventsStream = EmptyWalletStream<chain::ChainEventEnvelope>;
+    type FollowBlocksStream = EmptyWalletStream<chain::FollowBlocksStep>;
     type MempoolEventsStream = EmptyWalletStream<chain::MempoolEventEnvelope>;
 
     async fn settled_tip_block(
@@ -965,6 +966,13 @@ impl ChainIndex for ScriptedWalletQuery {
         &self,
         _request: Request<chain::MempoolEventsRequest>,
     ) -> Result<Response<Self::MempoolEventsStream>, Status> {
+        unused_wallet_method()
+    }
+
+    async fn follow_blocks(
+        &self,
+        _request: Request<chain::FollowBlocksRequest>,
+    ) -> Result<Response<Self::FollowBlocksStream>, Status> {
         unused_wallet_method()
     }
 

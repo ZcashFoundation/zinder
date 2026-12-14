@@ -1081,7 +1081,7 @@ const QUERY_COMPAT_DOCS: &[EnvVarDoc] = &[
         used_by: &["zinder-query"],
         requirement: Requirement::Optional,
         sensitive: false,
-        description: "Maximum concurrent block-range calls per client, including calls waiting to start. Must be greater than zero. Defaults to 4.",
+        description: "Maximum concurrent block-range calls per client, including calls waiting to start and open `FollowBlocks` streams. Must be greater than zero. Defaults to 4.",
     },
     EnvVarDoc {
         name: "ZINDER_QUERY__RANGE_ADMISSION__CLIENT_KEY",

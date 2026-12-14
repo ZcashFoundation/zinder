@@ -1,7 +1,12 @@
 //! Native gRPC adapter that serves `ChainIndex` and `WalletIndex` from one
 //! composed query.
 
-use std::{num::NonZeroU32, pin::Pin, sync::Arc, time::Instant};
+use std::{
+    num::NonZeroU32,
+    pin::Pin,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use tokio_stream::{self as stream, Stream, StreamExt as _, wrappers::ReceiverStream};
 use tokio_util::sync::CancellationToken;
@@ -46,6 +51,7 @@ use crate::{
 };
 
 use super::chain_events::{chain_event_stream, decode_address_filter};
+use super::chain_view_freshness::{CarriesChainView, writer_freshness_message};
 use super::compact_block_stream_limit::{
     CompactBlockStreamLimit, DEFAULT_MAX_CONCURRENT_COMPACT_BLOCK_STREAMS,
 };
@@ -61,6 +67,9 @@ use super::encode::{
     build_tree_state_response, build_visible_tip_block_response, build_wallet_server_info,
     chain_view_message, compact_blocks_in_range_header, compact_blocks_in_range_item,
 };
+use super::follow_blocks::{
+    DEFAULT_FOLLOW_IDLE_INTERVAL, FollowRequest, FollowStart, freshness_max_age, open_follow_blocks,
+};
 use super::request_limits::MAX_COMPACT_RANGE_POOLS;
 use super::shutdown_stream::end_on_shutdown;
 use super::status_from_query_error;
@@ -73,6 +82,7 @@ type TransparentUnspentOutputsStream = WalletGrpcStream<wallet::TransparentUnspe
 type TransparentAddressTxIdsStream = WalletGrpcStream<wallet::TransparentAddressTxIdsChunk>;
 type CompactBlocksInRangeStream = WalletGrpcStream<chain::CompactBlocksInRangeChunk>;
 type FullBlocksInRangeStream = WalletGrpcStream<chain::FullBlocksInRangeChunk>;
+type FollowBlocksStream = WalletGrpcStream<chain::FollowBlocksStep>;
 
 const TRANSACTION_NOT_FOUND_IN_CHAIN: &str =
     "transaction is not in the canonical chain of the requested epoch";
@@ -161,6 +171,7 @@ pub struct NativeIndexGrpcAdapter<QueryApi> {
     shutdown: Option<CancellationToken>,
     compact_block_streams: CompactBlockStreamLimit,
     response_compression: ResponseCompression,
+    follow_idle_interval: Duration,
 }
 
 /// The `ChainIndex` and `WalletIndex` servers built from one
@@ -203,10 +214,23 @@ impl<QueryApi: WalletQueryApi> NativeIndexGrpcAdapter<QueryApi> {
                 DEFAULT_MAX_CONCURRENT_COMPACT_BLOCK_STREAMS,
             ),
             response_compression: ResponseCompression::DISABLED,
+            follow_idle_interval: DEFAULT_FOLLOW_IDLE_INTERVAL,
         }
     }
 
-    /// Admits up to `max_streams` active compact-block and nullifier ranges.
+    /// Sends an `Idle` step on a quiet `FollowBlocks` stream every
+    /// `idle_interval`, and reports the writer's attestation as `Unknown`
+    /// on every chain view once it is older than two intervals.
+    ///
+    /// The default is ten seconds.
+    #[must_use]
+    pub const fn with_follow_idle_interval(mut self, idle_interval: Duration) -> Self {
+        self.follow_idle_interval = idle_interval;
+        self
+    }
+
+    /// Admits up to `max_streams` active compact-block and nullifier ranges
+    /// and `FollowBlocks` streams that are reading or delivering blocks.
     /// Additional streams fail with `RESOURCE_EXHAUSTED`.
     ///
     /// The default is
@@ -334,14 +358,19 @@ impl<QueryApi: WalletQueryApi> NativeIndexGrpcAdapter<QueryApi> {
             .collect()
     }
 
-    fn unspent_outputs_stream(
+    async fn unspent_outputs_stream(
         &self,
         response: TransparentAddressUnspentOutputs,
-    ) -> Response<TransparentUnspentOutputsStream> {
-        let header = Ok(build_transparent_unspent_outputs_header(
-            self.coverage(&response.chain_epoch),
-            response.chain_epoch,
-        ));
+    ) -> Response<TransparentUnspentOutputsStream>
+    where
+        QueryApi: WriterReads + Sync,
+    {
+        let header = Ok(self
+            .stamped(build_transparent_unspent_outputs_header(
+                self.coverage(&response.chain_epoch),
+                response.chain_epoch,
+            ))
+            .await);
         let outputs = response.map(|output| {
             output
                 .map(|output| build_transparent_unspent_output_message(&output))
@@ -396,6 +425,7 @@ where
     type CompactBlocksInRangeStream = CompactBlocksInRangeStream;
     type FullBlocksInRangeStream = FullBlocksInRangeStream;
     type ChainEventsStream = ChainEventsStream;
+    type FollowBlocksStream = FollowBlocksStream;
     type MempoolEventsStream = MempoolEventsStream;
 
     #[allow(
@@ -430,9 +460,12 @@ where
             self.epoch_pin(request.at_epoch_id, request.at_visible_tip)?,
         );
         let response = slot.clone().hold_during(open).await.map_err(query_status)?;
-        let header = stream::once(Ok(chain::CompactNullifiersInRangeChunk {
-            body: Some(Body::Header(self.chain_view(response.chain_epoch))),
-        }));
+        let header = self
+            .stamped(chain::CompactNullifiersInRangeChunk {
+                body: Some(Body::Header(self.chain_view(response.chain_epoch))),
+            })
+            .await;
+        let header = stream::once(Ok(header));
         let blocks = ReceiverStream::new(response.blocks).map(move |block| {
             let _stream_slot = &slot;
             block
@@ -463,7 +496,7 @@ where
         if at_epoch_id.is_none() {
             self.admit_chain_tip_answer("VisibleTipBlock")?;
         }
-        unary_response(
+        self.view_response(
             self.query_api
                 .visible_tip_block(at_epoch_id)
                 .await
@@ -471,6 +504,7 @@ where
                     build_visible_tip_block_response(self.coverage(&response.chain_epoch), response)
                 }),
         )
+        .await
     }
 
     async fn settled_tip_block(
@@ -480,7 +514,7 @@ where
         self.require_endpoint_capability(capabilities::CHAIN_READ_SETTLED_TIP_BLOCK_V1)?;
         let request = request.into_inner();
         let at_epoch_id = self.epoch_pin(request.at_epoch_id, request.at_visible_tip)?;
-        unary_response(
+        self.view_response(
             self.query_api
                 .settled_tip_block(at_epoch_id)
                 .await
@@ -488,6 +522,7 @@ where
                     build_settled_tip_block_response(self.coverage(&response.chain_epoch), response)
                 }),
         )
+        .await
     }
 
     async fn compact_block(
@@ -497,7 +532,7 @@ where
         self.require_endpoint_capability(capabilities::CHAIN_READ_COMPACT_BLOCK_AT_V2)?;
         let request = request.into_inner();
         let at_epoch_id = self.epoch_pin(request.at_epoch_id, request.at_visible_tip)?;
-        unary_response(
+        self.view_response(
             self.query_api
                 .compact_block_at(BlockHeight::new(request.height), at_epoch_id)
                 .await
@@ -508,6 +543,7 @@ where
                     )
                 }),
         )
+        .await
     }
 
     async fn full_block(
@@ -517,7 +553,7 @@ where
         self.require_endpoint_capability(capabilities::CHAIN_READ_FULL_BLOCK_AT_V1)?;
         let request = request.into_inner();
         let at_epoch_id = self.epoch_pin(request.at_epoch_id, request.at_visible_tip)?;
-        unary_response(
+        self.view_response(
             self.query_api
                 .full_block_at(BlockHeight::new(request.height), at_epoch_id)
                 .await
@@ -525,6 +561,7 @@ where
                     build_full_block_response(self.coverage(&response.chain_epoch), response)
                 }),
         )
+        .await
     }
 
     async fn block_id_by_selector(
@@ -535,7 +572,7 @@ where
         let request = request.into_inner();
         let selector = block_selector_from_request(request.selector)?;
         let at_epoch = self.epoch_pin(request.at_epoch_id, request.at_visible_tip)?;
-        unary_response(
+        self.view_response(
             self.query_api
                 .block_id_by_selector(selector, at_epoch)
                 .await
@@ -543,6 +580,7 @@ where
                     build_block_id_response(self.coverage(&response.chain_epoch), response)
                 }),
         )
+        .await
     }
 
     async fn block_header_by_selector(
@@ -553,7 +591,7 @@ where
         let request = request.into_inner();
         let selector = block_selector_from_request(request.selector)?;
         let at_epoch = self.epoch_pin(request.at_epoch_id, request.at_visible_tip)?;
-        unary_response(
+        self.view_response(
             self.query_api
                 .block_header_by_selector(selector, at_epoch)
                 .await
@@ -561,6 +599,7 @@ where
                     build_block_header_response(self.coverage(&response.chain_epoch), &response)
                 }),
         )
+        .await
     }
 
     async fn transaction(
@@ -590,7 +629,7 @@ where
                     build_transaction_status_response(self.coverage(&chain_epoch), status)
                         .map_err(query_status)?
                 {
-                    return Ok(Response::new(response));
+                    return Ok(Response::new(self.stamped(response).await));
                 }
                 chain_epoch
             }
@@ -598,14 +637,12 @@ where
                 if at_epoch_id.is_none() =>
             {
                 self.admit_chain_tip_answer("Transaction")?;
-                return mempool_transaction_below_history_floor(
+                let mut response = mempool_transaction_below_history_floor(
                     self.mempool_transaction(transaction_id).await,
                     query_status(error),
-                )
-                .map(|mut response| {
-                    self.state_coverage(response.chain_view.as_mut());
-                    Response::new(response)
-                });
+                )?;
+                self.state_coverage(response.chain_view.as_mut());
+                return Ok(Response::new(self.stamped(response).await));
             }
             Err(error) => return Err(query_status(error)),
         };
@@ -619,14 +656,12 @@ where
         // A transaction the store does not hold may be in the mempool or in
         // a block above the held one, so no answer is current.
         self.admit_chain_tip_answer("Transaction")?;
-        mempool_transaction_after_canonical_miss(
+        let mut response = mempool_transaction_after_canonical_miss(
             self.mempool_transaction(transaction_id).await,
             chain_epoch,
-        )
-        .map(|mut response| {
-            self.state_coverage(response.chain_view.as_mut());
-            Response::new(response)
-        })
+        )?;
+        self.state_coverage(response.chain_view.as_mut());
+        Ok(Response::new(self.stamped(response).await))
     }
 
     #[allow(
@@ -677,10 +712,13 @@ where
             None => open.await,
         }
         .map_err(query_status)?;
-        let header = stream::once(Ok(compact_blocks_in_range_header(
-            self.coverage(&compact_block_stream.chain_epoch),
-            compact_block_stream.chain_epoch,
-        )));
+        let header = self
+            .stamped(compact_blocks_in_range_header(
+                self.coverage(&compact_block_stream.chain_epoch),
+                compact_block_stream.chain_epoch,
+            ))
+            .await;
+        let header = stream::once(Ok(header));
         // The item closure keeps the slot while the client holds the stream,
         // so blocks queued for it count against the limit.
         let items = ReceiverStream::new(compact_block_stream.blocks).map(move |block| {
@@ -720,14 +758,27 @@ where
             .await
             .map_err(query_status)?;
         let chain_view = self.chain_view(full_block_stream.chain_epoch);
-        let full_block_chunks = ReceiverStream::new(full_block_stream.blocks).map(move |block| {
-            block
-                .map(|block_blob| chain::FullBlocksInRangeChunk {
-                    chain_view: Some(chain_view.clone()),
-                    full_block: Some(build_full_block_message(block_blob)),
-                })
-                .map_err(query_status)
-        });
+        let freshness_source = self.query_api.clone();
+        let max_age = freshness_max_age(self.follow_idle_interval);
+        // Each chunk carries the attestation as of its send, so a long range
+        // never repeats one that has since gone stale.
+        let full_block_chunks = futures_util::StreamExt::then(
+            ReceiverStream::new(full_block_stream.blocks),
+            move |block| {
+                let freshness_source = freshness_source.clone();
+                let chain_view = chain_view.clone();
+                async move {
+                    let mut chunk = chain::FullBlocksInRangeChunk {
+                        chain_view: Some(chain_view),
+                        full_block: Some(build_full_block_message(block.map_err(query_status)?)),
+                    };
+                    chunk.stamp_freshness(
+                        &writer_freshness_message(&freshness_source, max_age).await,
+                    );
+                    Ok(chunk)
+                }
+            },
+        );
 
         Ok(self.server_stream(Box::pin(full_block_chunks)))
     }
@@ -739,7 +790,7 @@ where
         self.require_endpoint_capability(capabilities::CHAIN_READ_TREE_STATE_AT_HEIGHT_V2)?;
         let request = request.into_inner();
         let at_epoch_id = self.epoch_pin(request.at_epoch_id, request.at_visible_tip)?;
-        unary_response(
+        self.view_response(
             self.query_api
                 .tree_state_at(BlockHeight::new(request.height), at_epoch_id)
                 .await
@@ -747,6 +798,7 @@ where
                     build_tree_state_response(self.coverage(&tree_state.chain_epoch), &tree_state)
                 }),
         )
+        .await
     }
 
     async fn latest_tree_state_checkpoint(
@@ -759,7 +811,7 @@ where
         if at_epoch_id.is_none() {
             self.admit_chain_tip_answer("LatestTreeStateCheckpoint")?;
         }
-        unary_response(
+        self.view_response(
             self.query_api
                 .latest_tree_state_checkpoint(at_epoch_id)
                 .await
@@ -767,6 +819,7 @@ where
                     build_tree_state_response(self.coverage(&tree_state.chain_epoch), &tree_state)
                 }),
         )
+        .await
     }
 
     async fn subtree_roots(
@@ -788,7 +841,7 @@ where
         );
         let at_epoch = self.epoch_pin(request.at_epoch_id, request.at_visible_tip)?;
 
-        unary_response(
+        self.view_response(
             self.query_api
                 .subtree_roots(subtree_root_range, at_epoch)
                 .await
@@ -799,6 +852,7 @@ where
                     )
                 }),
         )
+        .await
     }
 
     async fn broadcast_transaction(
@@ -826,20 +880,50 @@ where
             .await
     }
 
+    async fn follow_blocks(
+        &self,
+        request: Request<chain::FollowBlocksRequest>,
+    ) -> Result<Response<Self::FollowBlocksStream>, Status> {
+        use chain::follow_blocks_request::Start;
+
+        self.require_endpoint_capability(capabilities::CHAIN_FOLLOW_BLOCKS_V1)?;
+        let request = request.into_inner();
+        let start = match request.start {
+            Some(Start::FromHeight(height)) => FollowStart::Height(BlockHeight::new(height)),
+            Some(Start::Checkpoint(checkpoint)) => FollowStart::Checkpoint(checkpoint),
+            None => return Err(Status::invalid_argument("start must be set")),
+        };
+        let started_at = Instant::now();
+        let outcome = open_follow_blocks(
+            self.query_api.clone(),
+            FollowRequest {
+                start,
+                family: chain_event_stream_family_from_request(request.family)?,
+                network: self.server_info_network()?,
+                idle_interval: self.follow_idle_interval,
+            },
+            self.compact_block_streams.clone(),
+        )
+        .await
+        .map(|steps| self.server_stream(Box::pin(steps) as FollowBlocksStream))
+        .map_err(query_status);
+        record_proxy_outcome("follow_blocks", started_at, &outcome);
+        outcome
+    }
+
     async fn mempool_snapshot(
         &self,
         request: Request<chain::MempoolSnapshotRequest>,
     ) -> Result<Response<chain::MempoolSnapshotResponse>, Status> {
         self.require_endpoint_capability(capabilities::CHAIN_SNAPSHOT_MEMPOOL_V4)?;
         let started_at = Instant::now();
-        let outcome = self
-            .query_api
-            .mempool_snapshot(request.into_inner())
-            .await
-            .map(|mut response| {
+        let outcome = match self.query_api.mempool_snapshot(request.into_inner()).await {
+            Ok(mut response) => {
                 self.state_coverage(response.chain_view.as_mut());
-                Response::new(response)
-            });
+                Ok(Response::new(self.stamped(response).await))
+            }
+            Err(status) => Err(status),
+        };
         record_proxy_outcome("mempool_snapshot", started_at, &outcome);
         outcome
     }
@@ -870,14 +954,17 @@ where
     ) -> Result<Response<chain::ChainValuePoolsAtTipResponse>, Status> {
         self.require_endpoint_capability(capabilities::CHAIN_READ_CHAIN_VALUE_POOLS_AT_TIP_V1)?;
         let started_at = Instant::now();
-        let outcome = self
+        let outcome = match self
             .query_api
             .chain_value_pools_at_tip(request.into_inner())
             .await
-            .map(|mut response| {
+        {
+            Ok(mut response) => {
                 self.state_coverage(response.chain_view.as_mut());
-                Response::new(response)
-            });
+                Ok(Response::new(self.stamped(response).await))
+            }
+            Err(status) => Err(status),
+        };
         record_proxy_outcome("chain_value_pools_at_tip", started_at, &outcome);
         outcome
     }
@@ -957,11 +1044,12 @@ where
             )
             .await
             .map_err(query_status)?;
-        Ok(Response::new(wallet::TransparentAddressBalancesResponse {
+        let response = wallet::TransparentAddressBalancesResponse {
             chain_view: Some(self.chain_view(balance.chain_epoch)),
             confirmed_zat: balance.confirmed_zat,
             address_count: balance.address_count,
-        }))
+        };
+        Ok(Response::new(self.stamped(response).await))
     }
 
     async fn transparent_addresses_unspent_outputs(
@@ -982,7 +1070,7 @@ where
             )
             .await
             .map_err(query_status)?;
-        Ok(self.unspent_outputs_stream(response))
+        Ok(self.unspent_outputs_stream(response).await)
     }
 
     async fn transparent_address_unspent_outputs(
@@ -1005,7 +1093,7 @@ where
             )
             .await
             .map_err(query_status)?;
-        Ok(self.unspent_outputs_stream(response))
+        Ok(self.unspent_outputs_stream(response).await)
     }
 
     async fn transparent_address_tx_ids_in_range(
@@ -1023,10 +1111,12 @@ where
             .transparent_address_tx_ids_in_range(typed_request, None)
             .await
             .map_err(query_status)?;
-        let header = Ok(build_transparent_address_tx_ids_header(
-            self.coverage(&response.chain_epoch),
-            response.chain_epoch,
-        ));
+        let header = Ok(self
+            .stamped(build_transparent_address_tx_ids_header(
+                self.coverage(&response.chain_epoch),
+                response.chain_epoch,
+            ))
+            .await);
         let next_cursor_bytes = response
             .next_cursor
             .map_or_default(|cursor| cursor.as_bytes().to_vec());
@@ -1062,7 +1152,7 @@ where
             .collect::<Result<Vec<_>, _>>()
             .map_err(|error| Status::invalid_argument(error.to_string()))?;
         let at_epoch_id = self.epoch_pin(request.at_epoch_id, request.at_visible_tip)?;
-        unary_response(
+        self.view_response(
             self.query_api
                 .transparent_outpoint_spend_status(outpoints.clone(), at_epoch_id)
                 .await
@@ -1074,6 +1164,7 @@ where
                     )
                 }),
         )
+        .await
     }
 
     async fn transparent_address_chain_events(
@@ -1182,7 +1273,10 @@ where
         start: Option<chain::EventStreamStart>,
         family: i32,
         address_filter: Vec<TransparentLockHash>,
-    ) -> Result<Response<ChainEventsStream>, Status> {
+    ) -> Result<Response<ChainEventsStream>, Status>
+    where
+        QueryApi: WriterReads,
+    {
         let started_at = Instant::now();
         let outcome: Result<Response<ChainEventsStream>, Status> = async {
             let start = event_stream_start_from_request(start)?;
@@ -1193,11 +1287,25 @@ where
                 .await
                 .map_err(query_status)?;
             let family = resume.family;
-            let stream = chain_event_stream(
-                self.query_api.clone(),
-                resume,
-                address_filter,
-                self.traffic_readiness.clone(),
+            let freshness_source = self.query_api.clone();
+            let max_age = freshness_max_age(self.follow_idle_interval);
+            let stream = futures_util::StreamExt::then(
+                chain_event_stream(
+                    self.query_api.clone(),
+                    resume,
+                    address_filter,
+                    self.traffic_readiness.clone(),
+                ),
+                move |envelope| {
+                    let freshness_source = freshness_source.clone();
+                    async move {
+                        let mut envelope = envelope?;
+                        envelope.stamp_freshness(
+                            &writer_freshness_message(&freshness_source, max_age).await,
+                        );
+                        Ok(envelope)
+                    }
+                },
             );
             let mut response = self.server_stream(Box::pin(stream));
             if family == ChainEventStreamFamily::Settled {
@@ -1240,6 +1348,42 @@ impl<QueryApi: WalletQueryApi> NativeIndexGrpcAdapter<QueryApi> {
                 .as_ref()
                 .map(chain_coverage_message);
         }
+    }
+}
+
+impl<QueryApi> NativeIndexGrpcAdapter<QueryApi> {
+    /// Encodes the writer's attestation for a chain view served now.
+    async fn chain_freshness(&self) -> chain::ChainFreshness
+    where
+        QueryApi: WriterReads + Sync,
+    {
+        writer_freshness_message(
+            &self.query_api,
+            freshness_max_age(self.follow_idle_interval),
+        )
+        .await
+    }
+
+    /// Stamps the writer's attestation on `message`'s chain view.
+    async fn stamped<Message: CarriesChainView>(&self, mut message: Message) -> Message
+    where
+        QueryApi: WriterReads + Sync,
+    {
+        message.stamp_freshness(&self.chain_freshness().await);
+        message
+    }
+
+    /// Wraps an encoded query answer that carries a chain view as a unary
+    /// gRPC response, with the writer's attestation stamped on the view.
+    async fn view_response<Message: CarriesChainView>(
+        &self,
+        outcome: Result<Message, QueryError>,
+    ) -> Result<Response<Message>, Status>
+    where
+        QueryApi: WriterReads + Sync,
+    {
+        let message = outcome.map_err(query_status)?;
+        Ok(Response::new(self.stamped(message).await))
     }
 }
 

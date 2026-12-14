@@ -1052,6 +1052,67 @@ async fn parked_follower_serves_its_frozen_fence_until_termination()
     Ok(())
 }
 
+/// A writer that confirmed its tip reports it unconfirmed as soon as the
+/// node moves to an equal-height fork, while the replacement that follows
+/// that fork is still being prepared.
+#[tokio::test]
+async fn a_displaced_tip_reads_unconfirmed_while_its_replacement_is_prepared()
+-> Result<(), Box<dyn std::error::Error>> {
+    let activations = Arc::new(sample_regtest_upgrade_activations());
+    let original = parseable_multi_block_chain()?;
+    let source = RecordingParseableSource::new(
+        original.clone(),
+        checkpoints_for_parseable_chain(&original, &activations)?,
+        BlockHeight::new(4),
+    );
+    let temporary = tempdir()?;
+    let store = publish_parseable_store(
+        &source,
+        &original,
+        Arc::clone(&activations),
+        &temporary.path().join("canonical"),
+        3,
+        BlockHeight::new(1),
+    )
+    .await?;
+    let fork = forked_parseable_chain(&original, 4, 4, 7)?;
+    let fork_checkpoints = checkpoints_for_parseable_chain(&fork, &activations)?;
+    let (second_tip_read, resume_tip_read) = source.pause_tip_call(2);
+    let readiness = ComposedReadiness::new(Readiness::default(), &[]);
+    let cancel = CancellationToken::new();
+    let (canonical, commands) = zinder_ingest::canonical_control_channel();
+    let follower = single_pass_follower(&source, &activations, &readiness, &cancel);
+    let observe = async {
+        second_tip_read.notified().await;
+        let confirmed = canonical.writer_status().await?;
+        source.replace_chain(fork, fork_checkpoints, BlockHeight::new(4));
+        let (entered, stalled) = oneshot::channel();
+        *source.stall_block_read.lock() = Some(entered);
+        resume_tip_read.notify_one();
+        stalled.await?;
+        let preparing = canonical.writer_status().await?;
+        cancel.cancel();
+        Ok::<_, Box<dyn std::error::Error>>((confirmed, preparing))
+    };
+    let (statuses, outcome) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(
+            observe,
+            follow_canonical_tip_with_control(store, follower, commands)
+        )
+    })
+    .await?;
+    let (confirmed, preparing) = statuses?;
+    outcome?;
+
+    assert!(!confirmed.tip_unconfirmed);
+    assert!(preparing.tip_unconfirmed);
+    assert_eq!(
+        confirmed.fence, preparing.fence,
+        "the displaced tip is still the visible one while its replacement is prepared"
+    );
+    Ok(())
+}
+
 /// A reopened writer reports its persisted tip as unconfirmed until a source
 /// observation finds that tip on the node's branch, including while the
 /// source is unreachable, and only then as confirmed.

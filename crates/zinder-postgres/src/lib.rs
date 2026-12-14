@@ -19,6 +19,7 @@ mod spent_outputs;
 mod tls;
 mod tree_state_verification;
 mod writer;
+mod writer_freshness;
 mod writer_mempool;
 mod writer_sql;
 
@@ -44,6 +45,7 @@ pub use writer::{
     LiveAppendCommit, PostgresCanonicalBuilder, PostgresCanonicalWriter, PostgresFeeCommitFence,
     PostgresStandardFeePublisher, PostgresWriterConfig,
 };
+pub use writer_freshness::PostgresWriterFreshnessPublisher;
 pub use writer_mempool::{
     PostgresMempoolDelta, PostgresMempoolHeartbeat, PostgresMempoolRemoval, PostgresMempoolWriter,
 };

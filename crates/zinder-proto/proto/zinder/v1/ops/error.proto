@@ -49,6 +49,9 @@ enum ErrorReason {
   SNAPSHOT_PAGE_CURSOR_INVALID = 44;
   BROADCAST_TRANSACTION_TOO_LARGE = 46;
   SUBTREE_ROOT_RANGE_TOO_LARGE = 49;
+  // A FollowBlocks checkpoint was not issued by this store for this network,
+  // or is malformed. The follower keeps its state and checks its endpoint.
+  FOLLOW_CHECKPOINT_INVALID = 63;
 
   // FAILED_PRECONDITION family.
   CHAIN_EVENT_CURSOR_EXPIRED = 12;
@@ -60,6 +63,10 @@ enum ErrorReason {
   REORG_WINDOW_EXCEEDED = 19;
   CHAIN_EPOCH_CONFLICT = 20;
   CHAIN_EPOCH_NETWORK_MISMATCH = 21;
+  // No trusted point remains to resume a FollowBlocks stream from, such as a
+  // reorg whose displaced blocks are no longer archived. The follower
+  // rebuilds its state from a snapshot.
+  RESNAPSHOT_REQUIRED = 64;
 
   // NOT_FOUND family.
   ARTIFACT_UNAVAILABLE = 22;

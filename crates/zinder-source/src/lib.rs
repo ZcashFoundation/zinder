@@ -89,6 +89,7 @@ pub use upstream_health::{
     UPSTREAM_HEALTH_REASON_VERIFICATION_PROGRESS_BELOW_FLOOR,
     UPSTREAM_HEALTH_SOURCE_VERIFICATION_PROGRESS_FALLBACK,
     UPSTREAM_HEALTH_SOURCE_ZEBRA_READY_ENDPOINT, UpstreamHealthSnapshot,
+    upstream_health_shows_node_behind_peers,
 };
 pub use zebra_indexer_block::{ZebraIndexerBlockSource, ZebraIndexerBlockSourceOptions};
 pub use zebra_indexer_chain_tip::{

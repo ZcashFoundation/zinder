@@ -172,6 +172,17 @@ async fn assert_native_range_byte_budget(
     Ok(())
 }
 
+/// `header` as a reader sends it while no writer attestation has arrived.
+fn unattested_header(header: chain::CompactBlocksInRangeChunk) -> chain::CompactBlocksInRangeChunk {
+    use chain::compact_blocks_in_range_chunk::Body;
+    chain::CompactBlocksInRangeChunk {
+        body: header.body.map(|body| match body {
+            Body::Header(view) => Body::Header(crate::common::with_unattested_freshness(view)),
+            block @ Body::Item(_) => block,
+        }),
+    }
+}
+
 #[tokio::test]
 async fn native_compact_range_preserves_stream_items_and_message_size_limit() -> eyre::Result<()> {
     use chain::{chain_index_client::ChainIndexClient, chain_index_server::ChainIndexServer};
@@ -194,10 +205,10 @@ async fn native_compact_range_preserves_stream_items_and_message_size_limit() ->
             None,
         )
         .await?;
-    let header = compact_blocks_in_range_header(
+    let header = unattested_header(compact_blocks_in_range_header(
         query.chain_coverage_at(&blocks.chain_epoch),
         blocks.chain_epoch,
-    );
+    ));
     let items: Vec<_> = blocks
         .compact_blocks
         .iter()

@@ -57,12 +57,15 @@ enum RpcShape {
     Upload,
     BlockRange,
     CompactRangeWithHeader,
+    /// A stream that delivers blocks for as long as it is open, so it holds
+    /// a range admission without reporting range metrics.
+    BlockFollow,
 }
 
 type MethodTable = &'static [(&'static str, RpcShape)];
 
 const CHAIN_INDEX_METHODS: MethodTable = {
-    use RpcShape::{BlockRange, CompactRangeWithHeader, Stream, Unary};
+    use RpcShape::{BlockFollow, BlockRange, CompactRangeWithHeader, Stream, Unary};
     &[
         ("VisibleTipBlock", Unary),
         ("SettledTipBlock", Unary),
@@ -80,6 +83,7 @@ const CHAIN_INDEX_METHODS: MethodTable = {
         ("SubtreeRoots", Unary),
         ("BroadcastTransaction", Unary),
         ("ChainEvents", Stream),
+        ("FollowBlocks", BlockFollow),
         ("MempoolSnapshot", Unary),
         ("MempoolEvents", Stream),
         ("ChainValuePoolsAtTip", Unary),
@@ -317,7 +321,11 @@ where
         request.extensions_mut().insert(method);
         let mut rpc = ObservedRpc::start(method, shape, transport);
         rpc.deadline = request.extensions().get::<GrpcRequestDeadline>().cloned();
-        if let Some(admissions) = self.range_admissions.as_ref().filter(|_| rpc.is_range()) {
+        if let Some(admissions) = self
+            .range_admissions
+            .as_ref()
+            .filter(|_| rpc.claims_range_admission())
+        {
             match admissions.claim(&request, self.surface) {
                 Ok(permit) => rpc.range_permit = Some(permit),
                 Err(status) => {
@@ -574,6 +582,10 @@ impl ObservedRpc {
             self.shape,
             RpcShape::BlockRange | RpcShape::CompactRangeWithHeader
         )
+    }
+
+    fn claims_range_admission(&self) -> bool {
+        self.is_range() || self.shape == RpcShape::BlockFollow
     }
 }
 
@@ -906,6 +918,89 @@ mod tests {
         let admitted = service.oneshot(request(http::Method::POST)?).await?;
         assert_eq!(admitted.status(), http::StatusCode::OK);
         assert_eq!(calls.load(Ordering::Relaxed), 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn open_follow_streams_count_against_the_client_range_quota() -> Result<()> {
+        let service = WalletRpcMetricsLayer::NativeIndex
+            .with_range_admission(
+                RangeAdmissionPolicy::default(),
+                ClientAddressSource::Connection,
+            )
+            .layer(service_fn(|_| {
+                future::ready(Ok::<_, Infallible>(Response::new(Body::new(
+                    StreamBody::new(
+                        futures_util::stream::pending::<Result<Frame<Bytes>, Status>>(),
+                    ),
+                ))))
+            }));
+        let call = |method: &str| {
+            Request::post(format!("/zinder.v1.chain.ChainIndex/{method}")).body(Body::empty())
+        };
+        let refusal = |response: &Response<Body>| {
+            Status::from_header_map(response.headers())
+                .and_then(|status| status.get_details_error_info())
+                .map(|error_info| error_info.reason)
+        };
+
+        let mut follows = Vec::new();
+        for _ in 0..RangeAdmissionPolicy::default()
+            .section()
+            .max_streams_per_client
+            .get()
+        {
+            let follow = service.clone().oneshot(call("FollowBlocks")?).await?;
+            assert_eq!(refusal(&follow), None);
+            follows.push(follow);
+        }
+        for method in ["FollowBlocks", "CompactBlocksInRange"] {
+            let refused = service.clone().oneshot(call(method)?).await?;
+            assert_eq!(
+                refusal(&refused).as_deref(),
+                Some("BLOCK_RANGE_ADMISSION_REFUSED"),
+                "{method}"
+            );
+        }
+        drop(follows.pop());
+        let admitted = service.oneshot(call("CompactBlocksInRange")?).await?;
+        assert_eq!(refusal(&admitted), None);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_follow_stream_records_requests_without_range_metrics() -> Result<()> {
+        let recorder = PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let _metrics = metrics::set_default_local_recorder(&recorder);
+        let service = WalletRpcMetricsLayer::NativeIndex.layer(service_fn(|_| async {
+            let frames = [Frame::data(Bytes::from_static(b"\0\0\0\0\x01x"))];
+            Ok::<_, Status>(Response::new(Body::new(StreamBody::new(
+                tokio_stream::iter(frames.map(Ok::<_, Status>)),
+            ))))
+        }));
+        let mut stream = service
+            .oneshot(Request::post("/zinder.v1.chain.ChainIndex/FollowBlocks").body(Body::empty())?)
+            .await?
+            .into_body();
+        while let Some(frame) = stream.frame().await {
+            frame?;
+        }
+        drop(stream);
+
+        let rendered = handle.render();
+        let follow_samples = |family: &str| {
+            rendered
+                .lines()
+                .filter(|line| {
+                    line.starts_with(family) && line.contains(r#"method="FollowBlocks""#)
+                })
+                .count()
+        };
+        assert!(follow_samples(REQUESTS) > 0, "{rendered}");
+        for family in [RANGE_BLOCKS, RANGE_DURATION] {
+            assert_eq!(follow_samples(family), 0, "{rendered}");
+        }
         Ok(())
     }
 

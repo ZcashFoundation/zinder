@@ -666,7 +666,7 @@ impl PostgresClientPool {
     }
 
     /// Runs a single read under the configured timeout, using the backend's own guard
-    /// when it is already active. The read must return a status row even for an empty result.
+    /// when it is already active. Either way, an empty result returns no rows.
     pub(crate) async fn read_typed(
         &self,
         operation: &'static str,
@@ -719,7 +719,8 @@ impl PostgresClientPool {
                          backend
                  ) guard
                  LEFT JOIN LATERAL (
-                    SELECT read_rows.* FROM ({statement}) read_rows WHERE guard.active OFFSET 0
+                    SELECT read_rows.*, TRUE AS zinder_read_row
+                    FROM ({statement}) read_rows WHERE guard.active OFFSET 0
                  ) payload ON true"
             );
             conn.mark_discard_on_drop(true);
@@ -730,7 +731,7 @@ impl PostgresClientPool {
                 .first()
                 .and_then(|row| row.get::<_, Option<bool>>(row.len() - 1))
             {
-                Some(true) => return Ok(rows),
+                Some(true) => return Ok(without_empty_read_padding(rows)),
                 Some(false) => {
                     if self.inner.use_unnamed_reads.swap(false, Ordering::Relaxed) {
                         tracing::warn!(
@@ -793,6 +794,17 @@ impl PostgresClientPool {
         begin.map_err(|err| PostgresStoreError::sql(operation, &err))?;
         rows.map_err(|err| PostgresStoreError::sql(operation, &err))
     }
+}
+
+/// Drops the single row a guarded read pads an empty result with, which
+/// has a NULL `zinder_read_row` marker before the guard column.
+fn without_empty_read_padding(rows: Vec<Row>) -> Vec<Row> {
+    let padded = rows.first().is_some_and(|row| {
+        row.len()
+            .checked_sub(2)
+            .is_some_and(|marker| row.get::<_, Option<bool>>(marker).is_none())
+    });
+    if padded { Vec::new() } else { rows }
 }
 
 async fn connect_pg_over_tcp(
@@ -956,7 +968,7 @@ mod tests {
         let pool = PostgresClientPool::new(config)?;
         let sql = "SELECT (EXTRACT(EPOCH FROM current_setting('statement_timeout')::INTERVAL) * 1000)::BIGINT";
         for (setup, expected_ms, columns) in [
-            ("SET statement_timeout = '500ms'", 500..=500, 2),
+            ("SET statement_timeout = '500ms'", 500..=500, 3),
             ("SET statement_timeout = '0'", 1..=1_999, 1),
         ] {
             pool.batch_execute("setting test backend timeout", setup)
@@ -965,6 +977,10 @@ mod tests {
             assert_eq!(rows.len(), 1);
             assert_eq!(rows[0].len(), columns);
             assert!(expected_ms.contains(&rows[0].get::<_, i64>(0)));
+            let empty = pool
+                .read_typed("checking an empty read", "SELECT 1::INT2 WHERE false", &[])
+                .await?;
+            assert!(empty.is_empty(), "{setup}: an empty read returns no rows");
         }
         let rows = pool
             .query_typed("checking transaction timeout was local", sql, &[])

@@ -2,8 +2,10 @@
 
 mod adapter;
 mod chain_events;
+mod chain_view_freshness;
 mod compact_block_stream_limit;
 mod encode;
+mod follow_blocks;
 mod request_limits;
 mod shutdown_stream;
 mod writer_reads;
@@ -99,12 +101,14 @@ fn typed_detail_for(error: &QueryError) -> ErrorDetails {
         | QueryError::SubtreeRootRangeTooLarge { .. }
         | QueryError::ChainEventCursorInvalid { .. }
         | QueryError::TransparentHistoryCursorInvalid { .. }
+        | QueryError::FollowCheckpointInvalid { .. }
         | QueryError::InvalidAddress { .. }
         | QueryError::UnsupportedShieldedProtocol { .. }
         | QueryError::TransparentOutpointCountOutOfRange { .. }
         | QueryError::BroadcastTransactionTooLarge { .. } => bad_request_details(error),
         QueryError::EndpointCapabilityUnavailable { .. }
         | QueryError::ChainEventCursorExpired { .. }
+        | QueryError::ResnapshotRequired { .. }
         | QueryError::ChainEpochPinUnavailable { .. }
         | QueryError::VisibleTipPinUnavailable { .. } => precondition_failure_details(error),
         QueryError::ArtifactUnavailable { family, key } => ErrorDetails::with_resource_info(
@@ -160,6 +164,9 @@ fn bad_request_details(error: &QueryError) -> ErrorDetails {
         | QueryError::TransparentHistoryCursorInvalid { reason } => {
             ErrorDetails::with_bad_request_violation("from_cursor", *reason)
         }
+        QueryError::FollowCheckpointInvalid { reason } => {
+            ErrorDetails::with_bad_request_violation("checkpoint", *reason)
+        }
         QueryError::InvalidAddress { reason } => {
             ErrorDetails::with_bad_request_violation("address", *reason)
         }
@@ -206,6 +213,13 @@ fn precondition_failure_details(error: &QueryError) -> ErrorDetails {
             format!("chain_event:{event_sequence}"),
             format!("oldest retained chain event sequence is {oldest_retained_sequence}"),
         )]),
+        QueryError::ResnapshotRequired { reason } => {
+            ErrorDetails::with_precondition_failure_violation(
+                "RESNAPSHOT_REQUIRED",
+                "checkpoint",
+                *reason,
+            )
+        }
         QueryError::ChainEpochPinUnavailable { chain_epoch_id } => {
             ErrorDetails::with_precondition_failure_violation(
                 "CHAIN_EPOCH_PIN_UNAVAILABLE",

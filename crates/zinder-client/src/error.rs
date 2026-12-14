@@ -12,7 +12,7 @@ use zinder_proto::wire::{
     upgrade_not_decodable_refusal,
 };
 
-use crate::{CompactBlockSyncCheckpoint, CoverageError, ErrorReason};
+use crate::{CoverageError, ErrorReason};
 
 /// Renders [`IndexerError::ReorgWindowExceeded`] from whichever details the
 /// server reported; servers that predate a field omit it.
@@ -77,8 +77,9 @@ pub enum RetryPolicy {
     /// The request itself is malformed or out of bounds. Clients fix the
     /// request and re-issue; retrying the same input will fail again.
     ClientError,
-    /// Roll back derived wallet state before resuming compact-block sync.
-    RewindLocalState,
+    /// Discard the state derived from the follow stream, rebuild it from a
+    /// fresh snapshot, and follow again from the snapshot's position.
+    Resnapshot,
 }
 
 /// Recovery position for an expired chain-event cursor.
@@ -159,59 +160,17 @@ pub enum IndexerError {
         cause: Box<Self>,
     },
 
-    /// The wallet must roll back compact-block sync state before resuming.
-    #[error("compact-block sync requires a rewind from {last_applied:?} to {rewind_to:?}")]
-    CompactBlockSyncRewindRequired {
-        /// Last applied block before the rewind.
-        last_applied: BlockId,
-        /// Checkpoint to persist with the rolled-back wallet state. Keep its block
-        /// and discard derived changes above it. If absent, restore the trusted
-        /// state preceding the original range before starting another sync.
-        rewind_to: Option<Box<CompactBlockSyncCheckpoint>>,
-    },
-
-    /// A compact-block call broke the stream contract. Restore the checkpoint
-    /// at the start of that call and surface the cause.
-    #[error("compact-block sync call broke its contract: {cause}")]
-    CompactBlockSyncRangeInvalid {
-        /// Checkpoint to restore. If absent, restore the trusted state
-        /// preceding the original range.
-        rewind_to: Option<Box<CompactBlockSyncCheckpoint>>,
-        /// Contract error, which can carry range interruption diagnostics.
-        #[source]
-        cause: Box<Self>,
-    },
-
-    /// The applied settlement block is absent from the refreshed chain.
-    #[error("compact-block sync serving basis changed from {protected:?} to {observed:?}")]
-    CompactBlockSyncBasisChanged {
-        /// Highest applied block previously reported as settled.
-        protected: BlockId,
-        /// Refreshed reader's settlement cutoff.
-        observed: BlockId,
-    },
-
-    /// The refreshed reader still has the applied settlement block on its
-    /// chain and has yet to settle it.
-    #[error("compact-block sync is waiting for settlement of {protected:?}; observed {observed:?}")]
-    CompactBlockSyncSettlementPending {
-        /// Highest applied block previously reported as settled.
-        protected: BlockId,
-        /// Refreshed reader's settlement cutoff.
-        observed: BlockId,
-    },
-
-    /// The compact-block sync target is ahead of the refreshed chain.
-    #[error(
-        "compact-block sync target {} is ahead of visible tip {}",
-        target.value(),
-        visible_tip.value()
-    )]
-    CompactBlockSyncTargetNotVisible {
-        /// Height the reader must make visible to sync or verify the saved checkpoint.
-        target: BlockHeight,
-        /// Highest height currently available. Higher requested heights remain pending.
-        visible_tip: BlockHeight,
+    /// A follow stream has no trusted point that reaches the caller's
+    /// state, for example after a reorg deeper than the server's
+    /// displaced-block archive. The stream fails at open or ends with this
+    /// error, and no step was applied for it.
+    ///
+    /// Discard the state derived from the stream, rebuild it from a fresh
+    /// snapshot, and follow again from the snapshot's position.
+    #[error("follow stream needs a fresh snapshot: {reason}")]
+    ResnapshotRequired {
+        /// Why the server found no trusted point.
+        reason: String,
     },
 
     /// A chain-event cursor points before the retained event window.
@@ -385,6 +344,18 @@ pub enum IndexerError {
 
 impl IndexerError {
     #[cfg(feature = "remote")]
+    fn chain_epoch_pin_unavailable(details: &tonic_types::ErrorDetails) -> Self {
+        let settled_tip = details.error_info().map_or(Ok(None), |error_info| {
+            decode_compact_range_settled_tip(&error_info.metadata)
+        });
+        match settled_tip {
+            Ok(None) => Self::ChainEpochPinUnavailable,
+            Ok(Some(settled_tip)) => Self::CompactRangeEpochUnavailable { settled_tip },
+            Err(error) => Self::malformed("error_info.metadata.settled_tip", error.to_string()),
+        }
+    }
+
+    #[cfg(feature = "remote")]
     #[allow(
         clippy::needless_pass_by_value,
         reason = "tonic::Status is consumed through map_err adapters at gRPC boundaries"
@@ -432,14 +403,11 @@ impl IndexerError {
         }
 
         if matches!(&zinder_reason, ErrorReason::ChainEpochPinUnavailable) {
-            let settled_tip = details.error_info().map_or(Ok(None), |error_info| {
-                decode_compact_range_settled_tip(&error_info.metadata)
-            });
-            return match settled_tip {
-                Ok(None) => Self::ChainEpochPinUnavailable,
-                Ok(Some(settled_tip)) => Self::CompactRangeEpochUnavailable { settled_tip },
-                Err(error) => Self::malformed("error_info.metadata.settled_tip", error.to_string()),
-            };
+            return Self::chain_epoch_pin_unavailable(&details);
+        }
+
+        if matches!(&zinder_reason, ErrorReason::ResnapshotRequired) {
+            return Self::ResnapshotRequired { reason: message };
         }
 
         if matches!(&zinder_reason, ErrorReason::ReorgWindowExceeded) {
@@ -493,8 +461,8 @@ impl IndexerError {
             Self::ChainEpochPinUnavailable | Self::CompactRangeEpochUnavailable { .. } => {
                 Some(ErrorReason::ChainEpochPinUnavailable)
             }
-            Self::CompactRangeInterrupted { cause, .. }
-            | Self::CompactBlockSyncRangeInvalid { cause, .. } => cause.reason(),
+            Self::CompactRangeInterrupted { cause, .. } => cause.reason(),
+            Self::ResnapshotRequired { .. } => Some(ErrorReason::ResnapshotRequired),
             Self::ChainEventCursorExpired { .. } => Some(ErrorReason::ChainEventCursorExpired),
             Self::ReorgWindowExceeded { .. } => Some(ErrorReason::ReorgWindowExceeded),
             Self::ArtifactUnavailable { .. } => Some(ErrorReason::ArtifactUnavailable),
@@ -503,10 +471,6 @@ impl IndexerError {
             }
             Self::RemoteFailure { reason, .. } => Some(reason.clone()),
             Self::NoVisibleChainEpoch
-            | Self::CompactBlockSyncRewindRequired { .. }
-            | Self::CompactBlockSyncBasisChanged { .. }
-            | Self::CompactBlockSyncSettlementPending { .. }
-            | Self::CompactBlockSyncTargetNotVisible { .. }
             | Self::NotFound { .. }
             | Self::TransactionAbsenceUnverified { .. }
             | Self::InvalidRequest { .. }
@@ -540,12 +504,10 @@ impl IndexerError {
                 | RetryPolicy::RefreshMempoolSnapshot
                 | RetryPolicy::OperatorActionRequired
                 | RetryPolicy::ClientError
-                | RetryPolicy::RewindLocalState) => policy,
+                | RetryPolicy::Resnapshot) => policy,
             },
             Self::ChainEventCursorExpired { .. } => RetryPolicy::RestartFromEarliestRetained,
             Self::NoVisibleChainEpoch
-            | Self::CompactBlockSyncSettlementPending { .. }
-            | Self::CompactBlockSyncTargetNotVisible { .. }
             | Self::NotFound { .. }
             | Self::ArtifactUnavailable { .. }
             | Self::ServiceUnavailable { .. }
@@ -559,14 +521,12 @@ impl IndexerError {
                 | CoverageError::BelowFirstHeight { .. } => RetryPolicy::OperatorActionRequired,
             },
             Self::ReorgWindowExceeded { .. }
-            | Self::CompactBlockSyncBasisChanged { .. }
             | Self::CanonicalHistoryUnavailable { .. }
             | Self::TransactionAbsenceUnverified { .. }
             | Self::FailedPrecondition { .. }
             | Self::DataLoss { .. }
             | Self::NetworkMismatch { .. } => RetryPolicy::OperatorActionRequired,
-            Self::CompactBlockSyncRewindRequired { .. }
-            | Self::CompactBlockSyncRangeInvalid { .. } => RetryPolicy::RewindLocalState,
+            Self::ResnapshotRequired { .. } => RetryPolicy::Resnapshot,
             Self::InvalidRequest { .. } | Self::MalformedResponse { .. } => {
                 RetryPolicy::ClientError
             }
@@ -634,11 +594,7 @@ impl IndexerError {
             | Self::CompactRangeInterrupted { settled_tip, .. } => Some(*settled_tip),
             Self::NoVisibleChainEpoch
             | Self::ChainEpochPinUnavailable
-            | Self::CompactBlockSyncRewindRequired { .. }
-            | Self::CompactBlockSyncRangeInvalid { .. }
-            | Self::CompactBlockSyncBasisChanged { .. }
-            | Self::CompactBlockSyncSettlementPending { .. }
-            | Self::CompactBlockSyncTargetNotVisible { .. }
+            | Self::ResnapshotRequired { .. }
             | Self::ChainEventCursorExpired { .. }
             | Self::ReorgWindowExceeded { .. }
             | Self::CanonicalHistoryUnavailable { .. }
@@ -744,7 +700,9 @@ const fn retry_policy_for_remote(reason: &ErrorReason, code: Code) -> RetryPolic
         | ErrorReason::TransparentBalanceAddressCountExceeded
         | ErrorReason::TransparentOutpointCountOutOfRange
         | ErrorReason::SnapshotPageCursorInvalid
+        | ErrorReason::FollowCheckpointInvalid
         | ErrorReason::BroadcastTransactionTooLarge => RetryPolicy::ClientError,
+        ErrorReason::ResnapshotRequired => RetryPolicy::Resnapshot,
         ErrorReason::MempoolEventCursorExpired | ErrorReason::SnapshotPageCursorExpired => {
             RetryPolicy::RefreshMempoolSnapshot
         }

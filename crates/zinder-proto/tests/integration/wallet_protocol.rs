@@ -71,6 +71,7 @@ fn chain_view_round_trips_through_prost() -> eyre::Result<()> {
             lag_blocks: 1,
             observed_at_millis: 1_774_670_400_000,
         }),
+        freshness: None,
     };
     let decoded = round_trip(&chain_view)?;
 
@@ -1434,6 +1435,7 @@ fn writer_status_response_round_trips_through_prost() -> eyre::Result<()> {
             upstream_health_reason: "ok".to_owned(),
         }),
         reorg_window_exceeded: None,
+        freshness: None,
     };
     let decoded_response = round_trip(&response)?;
 
@@ -1542,6 +1544,7 @@ fn writer_phase_enum_round_trips_each_variant() -> eyre::Result<()> {
             gap_blocks: None,
             upstream_not_ready: None,
             reorg_window_exceeded: None,
+            freshness: None,
         };
         let decoded = round_trip(&response)?;
         assert_eq!(decoded.phase(), phase, "phase round-trip failed: {phase:?}");
@@ -1563,6 +1566,7 @@ fn parked_writer_status_round_trips_its_reorg_halt_without_a_chain_view() -> eyr
             configured: 1_000,
             covered: Some(1_000),
         }),
+        freshness: None,
     };
     let decoded = round_trip(&response)?;
     assert_eq!(decoded.chain_view, None);
@@ -1826,6 +1830,7 @@ fn synthetic_chain_view() -> chain::ChainView {
         materialized_tip: None,
         upstream_tip: None,
         materialized_views: None,
+        freshness: None,
     }
 }
 
@@ -2158,6 +2163,7 @@ fn mempool_snapshot_response_round_trips_events_resume_cursor() -> eyre::Result<
             materialized_tip: None,
             upstream_tip: None,
             materialized_views: None,
+            freshness: None,
         }),
         events_resume_cursor: vec![0xC4; 82],
         snapshot_age_millis: 250,

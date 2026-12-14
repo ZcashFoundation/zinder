@@ -387,6 +387,16 @@ impl PostgresMempoolReader {
             .transpose()
     }
 
+    /// Reads the canonical writer's latest freshness attestation, with its
+    /// age measured by the database clock in the same query, or `None` when
+    /// no writer of this store has published one.
+    pub async fn writer_freshness(
+        &self,
+    ) -> Result<Option<zinder_core::ChainFreshness>, PostgresStoreError> {
+        self.pool.check_admission()?;
+        crate::writer_freshness::read_writer_freshness(&self.pool, &self.store_generation).await
+    }
+
     /// Looks up a transaction in a live snapshot certified for the visible tip,
     /// waiting for certification only within five seconds of certification loss or visible tip publication, whichever is later.
     pub async fn transaction_lookup(

@@ -7,10 +7,12 @@
 //! opens readers at its current fence. A storage engine runs the suite by
 //! implementing the harness and instantiating the cases with
 //! [`canonical_reader_conformance`], [`chain_event_conformance`],
-//! [`chain_index_conformance`], and [`wallet_reader_conformance`]; only the
-//! wallet cases need a wallet reader. The `ChainIndex` cases serve the
-//! engine's canonical reader over gRPC, as a deployment without a wallet
-//! projection does.
+//! [`chain_index_conformance`], [`follow_blocks_conformance`], and
+//! [`wallet_reader_conformance`]; only the wallet cases need a wallet
+//! reader. The `ChainIndex` cases serve the engine's canonical reader over
+//! gRPC, as a deployment without a wallet projection does, and the
+//! `FollowBlocks` cases also need the engine's path to the writer's
+//! freshness attestation.
 //!
 //! Chains come from the testkit's [`ChainFixture`] and [`CanonicalBaseline`],
 //! which describe blocks, transactions, and transparent outputs without
@@ -31,6 +33,7 @@ pub(crate) mod canonical;
 pub(crate) mod chain_events;
 pub(crate) mod chain_index;
 pub(crate) mod coverage;
+pub(crate) mod follow_blocks;
 mod in_memory;
 mod postgres;
 mod rocksdb;
@@ -201,6 +204,29 @@ macro_rules! chain_index_conformance {
     };
 }
 
+/// Instantiates every `FollowBlocks` case as a test against `$harness`,
+/// each ignored with `$reason` when given.
+macro_rules! follow_blocks_conformance {
+    ($(#[ignore = $reason:literal])? $harness:ty) => {
+        $crate::integration::read_conformance::conformance_cases!(
+            $(#[ignore = $reason])?
+            $harness,
+            follow_blocks,
+            a_one_block_reorg_rewinds_to_its_parent,
+            a_two_block_reorg_rewinds_to_the_common_ancestor,
+            a_fifty_block_reorg_rewinds_to_the_common_ancestor,
+            an_equal_height_fork_rewinds_to_the_common_ancestor,
+            a_shorter_winning_branch_rewinds_to_the_common_ancestor,
+            a_restart_from_a_saved_checkpoint_rewinds_to_the_common_ancestor,
+            a_reorg_below_the_first_height_resumes_the_winning_branch_there,
+            the_settled_family_applies_only_settled_blocks,
+            a_height_start_settles_only_blocks_it_applied,
+            a_quiet_stream_reports_the_writer_attestation_until_it_expires,
+            a_checkpoint_another_store_issued_is_refused,
+        );
+    };
+}
+
 /// Instantiates every wallet conformance case as a test against
 /// `$harness`.
 macro_rules! wallet_reader_conformance {
@@ -259,6 +285,6 @@ macro_rules! stateless_serving_conformance {
 
 pub(crate) use {
     canonical_reader_conformance, chain_event_conformance, chain_index_conformance,
-    conformance_cases, coverage_conformance, sealed_segment_conformance, spent_output_conformance,
-    stateless_serving_conformance, wallet_reader_conformance,
+    conformance_cases, coverage_conformance, follow_blocks_conformance, sealed_segment_conformance,
+    spent_output_conformance, stateless_serving_conformance, wallet_reader_conformance,
 };

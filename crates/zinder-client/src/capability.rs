@@ -3,10 +3,11 @@
 
 use zinder_proto::capabilities::{
     CHAIN_BROADCAST_TRANSACTION_V1, CHAIN_EVENTS_CHAIN_V1, CHAIN_EVENTS_MEMPOOL_V3,
-    CHAIN_READ_BLOCK_ID_BY_SELECTOR_V1, CHAIN_READ_CHAIN_VALUE_POOLS_AT_TIP_V1,
-    CHAIN_READ_COMPACT_BLOCK_IRONWOOD_V2, CHAIN_READ_COMPACT_BLOCK_RANGE_V2,
-    CHAIN_READ_COMPACT_BLOCK_RANGE_V3, CHAIN_READ_COMPACT_NULLIFIER_RANGE_V1,
-    CHAIN_READ_DATA_COVERAGE_V1, CHAIN_READ_FULL_BLOCK_AT_V1, CHAIN_READ_FULL_BLOCK_RANGE_V1,
+    CHAIN_FOLLOW_BLOCKS_V1, CHAIN_READ_BLOCK_ID_BY_SELECTOR_V1,
+    CHAIN_READ_CHAIN_VALUE_POOLS_AT_TIP_V1, CHAIN_READ_COMPACT_BLOCK_IRONWOOD_V2,
+    CHAIN_READ_COMPACT_BLOCK_RANGE_V2, CHAIN_READ_COMPACT_BLOCK_RANGE_V3,
+    CHAIN_READ_COMPACT_NULLIFIER_RANGE_V1, CHAIN_READ_DATA_COVERAGE_V1,
+    CHAIN_READ_FULL_BLOCK_AT_V1, CHAIN_READ_FULL_BLOCK_RANGE_V1,
     CHAIN_READ_NETWORK_UPGRADE_ACTIVATIONS_V1, CHAIN_READ_SERVER_INFO_V2,
     CHAIN_READ_SETTLED_TIP_BLOCK_V1, CHAIN_READ_STANDARD_FEE_V1,
     CHAIN_READ_SUBTREE_ROOTS_IN_RANGE_V1, CHAIN_READ_SUBTREE_ROOTS_IRONWOOD_V1,
@@ -87,6 +88,8 @@ pub enum Capability {
     /// Chain-event stream narrowed to transparent addresses, served by
     /// `WalletIndex`.
     TransparentAddressChainEvents,
+    /// Compact-block follow stream whose server resolves every fork.
+    FollowBlocks,
     /// Tip-certified bounded mempool snapshot.
     MempoolSnapshot,
     /// Replayable mempool-event stream.
@@ -150,6 +153,7 @@ impl Capability {
             }
             Self::ChainEvents => CHAIN_EVENTS_CHAIN_V1,
             Self::TransparentAddressChainEvents => WALLET_EVENTS_TRANSPARENT_ADDRESS_CHAIN_V1,
+            Self::FollowBlocks => CHAIN_FOLLOW_BLOCKS_V1,
             Self::MempoolSnapshot => CHAIN_SNAPSHOT_MEMPOOL_V4,
             Self::MempoolEvents => CHAIN_EVENTS_MEMPOOL_V3,
             Self::ChainValuePools => CHAIN_READ_CHAIN_VALUE_POOLS_AT_TIP_V1,
@@ -197,6 +201,7 @@ impl Capability {
             }
             CHAIN_EVENTS_CHAIN_V1 => Self::ChainEvents,
             WALLET_EVENTS_TRANSPARENT_ADDRESS_CHAIN_V1 => Self::TransparentAddressChainEvents,
+            CHAIN_FOLLOW_BLOCKS_V1 => Self::FollowBlocks,
             CHAIN_SNAPSHOT_MEMPOOL_V4 => Self::MempoolSnapshot,
             CHAIN_EVENTS_MEMPOOL_V3 => Self::MempoolEvents,
             CHAIN_READ_CHAIN_VALUE_POOLS_AT_TIP_V1 => Self::ChainValuePools,

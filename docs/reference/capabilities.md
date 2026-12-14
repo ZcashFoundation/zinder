@@ -140,6 +140,7 @@ chain.read.server_info_v2
 chain.read.network_upgrade_activations_v1
 chain.broadcast.transaction_v1
 chain.events.chain_v1
+chain.follow.blocks_v1
 chain.snapshot.mempool_v4
 chain.events.mempool_v3
 chain.read.chain_value_pools_at_tip_v1
@@ -249,6 +250,7 @@ does not advertise `chain.read.compact_block_range_v3`.
 | `chain.read.network_upgrade_activations_v1` | `NetworkUpgradeActivations` | Always |
 | `chain.broadcast.transaction_v1` | `BroadcastTransaction` | A `[node]` endpoint is configured |
 | `chain.events.chain_v1` | `ChainEvents` | Always |
+| `chain.follow.blocks_v1` | `FollowBlocks` | Always |
 | `chain.snapshot.mempool_v4` | `MempoolSnapshot` | The live mempool serves snapshots |
 | `chain.events.mempool_v3` | `MempoolEvents` | The live mempool serves events |
 | `chain.read.chain_value_pools_at_tip_v1` | `ChainValuePoolsAtTip` | Ingest control serves chain value pools, which it does when its node lists `getblockchaininfo` ([Node source boundary](../architecture/node-source-boundary.md#capabilities)). On PostgreSQL storage, a `[node]` endpoint is configured |

@@ -24,7 +24,8 @@ use zinder_postgres::{
     DEFAULT_MEMPOOL_SNAPSHOT_MAX_BYTES, LiveAppendCommit, PostgresCanonicalBuilder,
     PostgresCanonicalReader, PostgresCanonicalWriter, PostgresMempoolDelta,
     PostgresMempoolTransactionLookup, PostgresPoolConfig, PostgresReaderConfig, PostgresSslMode,
-    PostgresStoreError, PostgresWriterConfig, PostgresWriterUpgradePark, probe_ready_store,
+    PostgresStoreError, PostgresWriterConfig, PostgresWriterFreshnessPublisher,
+    PostgresWriterUpgradePark, probe_ready_store,
 };
 use zinder_proto::wire::decode_projected_block_nullifiers;
 use zinder_segment_store::{
@@ -49,6 +50,7 @@ mod replica_admission;
 mod spent_output_record;
 mod stalled_tree_state_verification;
 mod tree_state_replay;
+mod writer_freshness;
 
 const CURSOR_AUTH_KEY: [u8; 32] = [0x42; 32];
 

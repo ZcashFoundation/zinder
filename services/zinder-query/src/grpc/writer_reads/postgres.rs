@@ -1,14 +1,21 @@
 //! The live mempool a `PostgreSQL` writer publishes to its mempool tables.
 
-use std::{borrow::Borrow, future::Future, num::NonZeroU32, time::Duration};
+use std::{
+    borrow::Borrow,
+    future::Future,
+    num::NonZeroU32,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use futures_util::{StreamExt as _, TryStreamExt as _, stream};
+use parking_lot::Mutex;
 use prost::Message as _;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use tonic::Status;
 use tonic_types::ErrorDetails;
-use zinder_core::{ChainEpoch, ChainEpochId, TransactionId};
+use zinder_core::{ChainEpoch, ChainEpochId, ChainFreshness, TransactionId};
 use zinder_postgres::{
     DEFAULT_MEMPOOL_SNAPSHOT_MAX_BYTES, PostgresMempoolEventPage, PostgresMempoolReader,
     PostgresMempoolSnapshotPage, PostgresMempoolTransactionLookup, PostgresStoreError,
@@ -35,6 +42,8 @@ const DEFAULT_SNAPSHOT_PAGE_ENTRIES: u32 = 256;
 /// The largest `MempoolSnapshot` page, as `zinder-ingest` bounds it.
 const MAX_SNAPSHOT_PAGE_ENTRIES: u32 = 1_024;
 const EVENT_PAGE_ENTRIES: NonZeroU32 = NonZeroU32::MIN.saturating_add(255);
+/// How long responses reuse one read of the writer's freshness attestation.
+const FRESHNESS_REUSE: Duration = Duration::from_millis(500);
 /// How long the writer may go without certifying the visible tip before its
 /// mempool reads fail as unavailable, matching the grace `zinder-ingest`
 /// gives its replacement mempool after a new block.
@@ -53,6 +62,15 @@ const SNAPSHOT_ENTRY_BUDGET_BYTES: usize =
 pub struct PostgresLiveMempool {
     reader: PostgresMempoolReader,
     events: PostgresMempoolEventFeed,
+    freshness: Arc<Mutex<Option<CachedFreshness>>>,
+}
+
+/// One database read of the writer's attestation, reused for
+/// [`FRESHNESS_REUSE`] with its age advanced by the reader's monotonic clock.
+#[derive(Clone, Copy, Debug)]
+struct CachedFreshness {
+    freshness: ChainFreshness,
+    read_at: Instant,
 }
 
 /// Which cursor a mempool read decoded, which names its refusal.
@@ -72,7 +90,44 @@ impl PostgresLiveMempool {
     ) -> (Self, JoinHandle<()>) {
         let (events, poller) =
             PostgresMempoolEventFeed::spawn(reader.clone(), Some(TIP_TRANSITION_GRACE), cancel);
-        (Self { reader, events }, poller)
+        (
+            Self {
+                reader,
+                events,
+                freshness: Arc::default(),
+            },
+            poller,
+        )
+    }
+
+    /// Reads the writer's freshness attestation from the writer's table,
+    /// aged by the database clock.
+    ///
+    /// Responses within [`FRESHNESS_REUSE`] of one read share it, with the
+    /// time since the read added to its age. A failed read or a store whose
+    /// writer has published nothing returns [`ChainFreshness::unknown`].
+    pub(super) async fn writer_freshness(&self) -> ChainFreshness {
+        if let Some(cached) = *self.freshness.lock()
+            && cached.read_at.elapsed() < FRESHNESS_REUSE
+        {
+            return aged(cached);
+        }
+        let freshness = match self.reader.writer_freshness().await {
+            Ok(Some(freshness)) => freshness,
+            Ok(None) => ChainFreshness::unknown(),
+            Err(error) => {
+                tracing::debug!(%error, "could not read postgres writer freshness");
+                ChainFreshness::unknown()
+            }
+        };
+        // The database aged the attestation when the statement ran, so only
+        // time after the read returns adds to it.
+        let cached = CachedFreshness {
+            freshness,
+            read_at: Instant::now(),
+        };
+        *self.freshness.lock() = Some(cached);
+        aged(cached)
     }
 
     /// Looks `transaction_id` up in the mempool tables, answering at the
@@ -381,4 +436,14 @@ where
             map_shared_postgres_store_error(error),
         )),
     }
+}
+
+/// Returns the cached attestation with the time since its read added to its
+/// age.
+fn aged(cached: CachedFreshness) -> ChainFreshness {
+    let mut freshness = cached.freshness;
+    freshness.age = freshness
+        .age
+        .map(|age| age.saturating_add(cached.read_at.elapsed()));
+    freshness
 }

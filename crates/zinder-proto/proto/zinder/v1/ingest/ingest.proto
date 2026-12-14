@@ -90,6 +90,14 @@ message WriterStatusResponse {
   // Carries the same payload `ReadinessReport` surfaces under
   // `cause=reorg_window_exceeded`. ADR-0010.
   optional zinder.v1.ops.ReorgWindowExceededDetail reorg_window_exceeded = 9;
+
+  // The writer's freshness attestation: its state, the canonical tip it
+  // confirmed against its node, the node's heights, and the time of the
+  // observation by the writer's clock. A reader relays it on its own
+  // `ChainView` responses and reports `UNKNOWN` once it ages past the
+  // reader's bound. `age_millis` is the age when the writer answered; a
+  // reader measures the age again from `observed_at`.
+  optional zinder.v1.chain.ChainFreshness freshness = 10;
 }
 
 // Private point lookup for one transaction in the writer's live mempool

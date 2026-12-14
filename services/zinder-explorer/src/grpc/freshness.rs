@@ -113,6 +113,7 @@ pub(crate) async fn attach_upstream_observation(
                     materialized_tip: None,
                     upstream_tip: Some(upstream_tip),
                     materialized_views: None,
+                    freshness: None,
                 });
             }
         }
@@ -243,6 +244,7 @@ fn explorer_freshness(
                 materialized_tip,
                 upstream_tip: None,
                 materialized_views,
+                freshness: None,
             })
         } else {
             None
@@ -721,6 +723,7 @@ mod tests {
             materialized_tip: None,
             upstream_tip: None,
             materialized_views: None,
+            freshness: None,
         }
     }
 

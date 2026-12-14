@@ -86,6 +86,33 @@ pub struct UpstreamTip {
     #[prost(uint32, optional, tag = "2")]
     pub estimated_height: ::core::option::Option<u32>,
 }
+/// Writer-attested freshness carried on every `ChainView` a `ChainIndex` or
+/// `WalletIndex` response returns, and on every `FollowBlocks` idle step.
+#[allow(clippy::all)]
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct ChainFreshness {
+    /// Freshness state. `UNKNOWN` when no observation is recent enough.
+    #[prost(enumeration = "ChainFreshnessState", tag = "1")]
+    pub state: i32,
+    /// Time the writer made the observation, in Unix milliseconds by the
+    /// writer's clock. Absent when no writer observation reached this reader.
+    #[prost(uint64, optional, tag = "2")]
+    pub observed_at_unix_millis: ::core::option::Option<u64>,
+    /// Age of the observation when the server built this message, in
+    /// milliseconds, rounded up from the server's measurement. PostgreSQL
+    /// readers measure it with the database clock; RocksDB readers compare
+    /// their own clock with `observed_at_unix_millis`. Absent with
+    /// `observed_at_unix_millis`.
+    #[prost(uint64, optional, tag = "3")]
+    pub age_millis: ::core::option::Option<u64>,
+    /// Canonical tip the writer confirmed against its node at the observation.
+    /// Absent unless `state` is `CURRENT` or `CATCHING_UP`.
+    #[prost(message, optional, tag = "4")]
+    pub confirmed_block: ::core::option::Option<BlockId>,
+    /// The node's committed and estimated heights at the observation.
+    #[prost(message, optional, tag = "5")]
+    pub upstream_tip: ::core::option::Option<UpstreamTip>,
+}
 /// Cross-plane chain-state envelope carried at field tag 1 on every
 /// `ChainIndex`, `WalletIndex`, `ExplorerQuery`, and `IngestControl` read
 /// response.
@@ -117,6 +144,10 @@ pub struct ChainView {
     /// treats every data class as not covered.
     #[prost(message, optional, tag = "5")]
     pub coverage: ::core::option::Option<ChainCoverage>,
+    /// Writer-attested freshness. `ChainIndex` and `WalletIndex` responses set
+    /// it; other services leave it absent.
+    #[prost(message, optional, tag = "6")]
+    pub freshness: ::core::option::Option<ChainFreshness>,
 }
 /// Retention of one data class: every height from `first_height` through
 /// `chain_epoch.visible_tip` is covered.
@@ -1370,6 +1401,97 @@ pub mod chain_event_envelope {
         ChainReorged(super::ChainReorged),
     }
 }
+/// Request for `ChainIndex.FollowBlocks`.
+#[allow(clippy::all)]
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct FollowBlocksRequest {
+    /// Blocks to follow. `VISIBLE` delivers every visible block and rewinds on
+    /// reorgs. `SETTLED` delivers blocks up to the settled tip and never
+    /// rewinds. With `checkpoint`, it must match the family the checkpoint was
+    /// issued for.
+    #[prost(enumeration = "ChainEventStreamFamily", tag = "3")]
+    pub family: i32,
+    /// Where the follow starts. Exactly one is required.
+    #[prost(oneof = "follow_blocks_request::Start", tags = "1, 2")]
+    pub start: ::core::option::Option<follow_blocks_request::Start>,
+}
+/// Nested message and enum types in `FollowBlocksRequest`.
+pub mod follow_blocks_request {
+    /// Where the follow starts. Exactly one is required.
+    #[allow(clippy::all)]
+    #[derive(Clone, PartialEq, Eq, Hash, ::prost::Oneof)]
+    pub enum Start {
+        /// First height to deliver, for a follower with no saved progress.
+        #[prost(uint32, tag = "1")]
+        FromHeight(u32),
+        /// Opaque checkpoint from the last `apply` or `rewind` step the follower
+        /// saved. Only the store that issued it accepts it.
+        #[prost(bytes, tag = "2")]
+        Checkpoint(::prost::alloc::vec::Vec<u8>),
+    }
+}
+/// Apply one block on top of the follower's state.
+#[allow(clippy::all)]
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct FollowBlocksApply {
+    /// The next block, whose parent is the follower's last applied block.
+    #[prost(message, optional, tag = "1")]
+    pub block: ::core::option::Option<CompactBlock>,
+    /// Opaque checkpoint to save in the same transaction as the block's effects.
+    #[prost(bytes = "vec", tag = "2")]
+    pub checkpoint: ::prost::alloc::vec::Vec<u8>,
+}
+/// Remove every block above `fork_point` from the follower's state.
+#[allow(clippy::all)]
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct FollowBlocksRewind {
+    /// The exact common ancestor of the follower's branch and the writer's
+    /// branch. Below the follow's first height, the follower removes every
+    /// block it applied.
+    #[prost(message, optional, tag = "1")]
+    pub fork_point: ::core::option::Option<BlockId>,
+    /// Opaque checkpoint to save in the same transaction as the rewind.
+    #[prost(bytes = "vec", tag = "2")]
+    pub checkpoint: ::prost::alloc::vec::Vec<u8>,
+}
+/// The settled tip advanced. Blocks at or below it are never rewound.
+#[allow(clippy::all)]
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct FollowBlocksSettle {
+    /// Highest settled block the follower has applied.
+    #[prost(message, optional, tag = "1")]
+    pub settled_tip: ::core::option::Option<BlockId>,
+}
+/// No block arrived for one idle interval.
+#[allow(clippy::all)]
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct FollowBlocksIdle {
+    /// Writer-attested freshness when the step was built.
+    #[prost(message, optional, tag = "1")]
+    pub freshness: ::core::option::Option<ChainFreshness>,
+}
+/// One step of a `ChainIndex.FollowBlocks` stream.
+#[allow(clippy::all)]
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct FollowBlocksStep {
+    #[prost(oneof = "follow_blocks_step::Step", tags = "1, 2, 3, 4")]
+    pub step: ::core::option::Option<follow_blocks_step::Step>,
+}
+/// Nested message and enum types in `FollowBlocksStep`.
+pub mod follow_blocks_step {
+    #[allow(clippy::all)]
+    #[derive(Clone, PartialEq, ::prost::Oneof)]
+    pub enum Step {
+        #[prost(message, tag = "1")]
+        Apply(super::FollowBlocksApply),
+        #[prost(message, tag = "2")]
+        Rewind(super::FollowBlocksRewind),
+        #[prost(message, tag = "3")]
+        Settle(super::FollowBlocksSettle),
+        #[prost(message, tag = "4")]
+        Idle(super::FollowBlocksIdle),
+    }
+}
 /// Native index server descriptor returned by `ChainIndex.ServerInfo`.
 ///
 /// One descriptor covers both services on the listener. `common` carries the
@@ -1773,6 +1895,68 @@ pub struct ChainValuePoolsAtTipResponse {
     /// both height and hash against a canonical chain identity.
     #[prost(message, optional, tag = "4")]
     pub source_tip: ::core::option::Option<BlockTip>,
+}
+/// What the writer last confirmed about its node, as relayed by a reader.
+///
+/// A reader never reports its own readiness here. Once the writer's observation
+/// is older than two follow idle intervals, the reader reports `UNKNOWN` instead
+/// of the state the writer last recorded.
+#[allow(clippy::all)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum ChainFreshnessState {
+    /// Default scalar so an unset field does not read as a real state.
+    Unspecified = 0,
+    /// The writer confirmed its canonical tip against its node and has no
+    /// missing blocks to commit.
+    Current = 1,
+    /// The writer is reachable and committing, but its node reports blocks the
+    /// writer has not committed yet.
+    CatchingUp = 2,
+    /// The writer's stored tip is no longer on its node's chain and the writer
+    /// has not committed the replacement branch yet.
+    AwaitingReplacement = 3,
+    /// The writer cannot reach its node or the node lacks a required
+    /// capability.
+    Disconnected = 4,
+    /// The writer stopped committing on purpose, for example at a reorg deeper
+    /// than its window or at an upgrade it cannot decode, and needs an operator.
+    Parked = 5,
+    /// No recent writer observation, or the writer is in a state that confirms
+    /// nothing about the chain.
+    Unknown = 6,
+}
+impl ChainFreshnessState {
+    /// String value of the enum field names used in the ProtoBuf definition.
+    ///
+    /// The values are not transformed in any way and thus are considered stable
+    /// (if the ProtoBuf definition does not change) and safe for programmatic use.
+    pub fn as_str_name(&self) -> &'static str {
+        match self {
+            Self::Unspecified => "CHAIN_FRESHNESS_STATE_UNSPECIFIED",
+            Self::Current => "CHAIN_FRESHNESS_STATE_CURRENT",
+            Self::CatchingUp => "CHAIN_FRESHNESS_STATE_CATCHING_UP",
+            Self::AwaitingReplacement => "CHAIN_FRESHNESS_STATE_AWAITING_REPLACEMENT",
+            Self::Disconnected => "CHAIN_FRESHNESS_STATE_DISCONNECTED",
+            Self::Parked => "CHAIN_FRESHNESS_STATE_PARKED",
+            Self::Unknown => "CHAIN_FRESHNESS_STATE_UNKNOWN",
+        }
+    }
+    /// Creates an enum from field names used in the ProtoBuf definition.
+    pub fn from_str_name(value: &str) -> ::core::option::Option<Self> {
+        match value {
+            "CHAIN_FRESHNESS_STATE_UNSPECIFIED" => Some(Self::Unspecified),
+            "CHAIN_FRESHNESS_STATE_CURRENT" => Some(Self::Current),
+            "CHAIN_FRESHNESS_STATE_CATCHING_UP" => Some(Self::CatchingUp),
+            "CHAIN_FRESHNESS_STATE_AWAITING_REPLACEMENT" => {
+                Some(Self::AwaitingReplacement)
+            }
+            "CHAIN_FRESHNESS_STATE_DISCONNECTED" => Some(Self::Disconnected),
+            "CHAIN_FRESHNESS_STATE_PARKED" => Some(Self::Parked),
+            "CHAIN_FRESHNESS_STATE_UNKNOWN" => Some(Self::Unknown),
+            _ => None,
+        }
+    }
 }
 /// A kind of chain data whose retention a response states.
 ///
@@ -2680,6 +2864,39 @@ pub mod chain_index_client {
                 .insert(GrpcMethod::new("zinder.v1.chain.ChainIndex", "ChainEvents"));
             self.inner.server_streaming(req, path, codec).await
         }
+        /// Follow blocks from a height or a saved checkpoint, with forks resolved
+        /// against the writer's chain. The stream applies blocks in order, rewinds
+        /// to the exact common ancestor on a reorg, reports settlement, and sends an
+        /// idle step with writer-attested freshness after each idle interval
+        /// without a block. When no trusted point remains, the stream fails with
+        /// FAILED_PRECONDITION and `RESNAPSHOT_REQUIRED`, at open or as its last
+        /// item. A checkpoint issued by another store or for another network fails
+        /// with INVALID_ARGUMENT and `FOLLOW_CHECKPOINT_INVALID`.
+        /// Capability: `chain.follow.blocks_v1`.
+        pub async fn follow_blocks(
+            &mut self,
+            request: impl tonic::IntoRequest<super::FollowBlocksRequest>,
+        ) -> std::result::Result<
+            tonic::Response<tonic::codec::Streaming<super::FollowBlocksStep>>,
+            tonic::Status,
+        > {
+            self.inner
+                .ready()
+                .await
+                .map_err(|e| {
+                    tonic::Status::unknown(
+                        format!("Service was not ready: {}", e.into()),
+                    )
+                })?;
+            let codec = tonic_prost::ProstCodec::default();
+            let path = http::uri::PathAndQuery::from_static(
+                "/zinder.v1.chain.ChainIndex/FollowBlocks",
+            );
+            let mut req = request.into_request();
+            req.extensions_mut()
+                .insert(GrpcMethod::new("zinder.v1.chain.ChainIndex", "FollowBlocks"));
+            self.inner.server_streaming(req, path, codec).await
+        }
         /// Return a bounded snapshot of the live mempool index.
         pub async fn mempool_snapshot(
             &mut self,
@@ -3016,6 +3233,28 @@ pub mod chain_index_server {
             request: tonic::Request<super::ChainEventsRequest>,
         ) -> std::result::Result<
             tonic::Response<Self::ChainEventsStream>,
+            tonic::Status,
+        >;
+        /// Server streaming response type for the FollowBlocks method.
+        type FollowBlocksStream: tonic::codegen::tokio_stream::Stream<
+                Item = std::result::Result<super::FollowBlocksStep, tonic::Status>,
+            >
+            + std::marker::Send
+            + 'static;
+        /// Follow blocks from a height or a saved checkpoint, with forks resolved
+        /// against the writer's chain. The stream applies blocks in order, rewinds
+        /// to the exact common ancestor on a reorg, reports settlement, and sends an
+        /// idle step with writer-attested freshness after each idle interval
+        /// without a block. When no trusted point remains, the stream fails with
+        /// FAILED_PRECONDITION and `RESNAPSHOT_REQUIRED`, at open or as its last
+        /// item. A checkpoint issued by another store or for another network fails
+        /// with INVALID_ARGUMENT and `FOLLOW_CHECKPOINT_INVALID`.
+        /// Capability: `chain.follow.blocks_v1`.
+        async fn follow_blocks(
+            &self,
+            request: tonic::Request<super::FollowBlocksRequest>,
+        ) -> std::result::Result<
+            tonic::Response<Self::FollowBlocksStream>,
             tonic::Status,
         >;
         /// Return a bounded snapshot of the live mempool index.
@@ -3885,6 +4124,52 @@ pub mod chain_index_server {
                     let inner = self.inner.clone();
                     let fut = async move {
                         let method = ChainEventsSvc(inner);
+                        let codec = tonic_prost::ProstCodec::default();
+                        let mut grpc = tonic::server::Grpc::new(codec)
+                            .apply_compression_config(
+                                accept_compression_encodings,
+                                send_compression_encodings,
+                            )
+                            .apply_max_message_size_config(
+                                max_decoding_message_size,
+                                max_encoding_message_size,
+                            );
+                        let res = grpc.server_streaming(method, req).await;
+                        Ok(res)
+                    };
+                    Box::pin(fut)
+                }
+                "/zinder.v1.chain.ChainIndex/FollowBlocks" => {
+                    #[allow(non_camel_case_types)]
+                    struct FollowBlocksSvc<T: ChainIndex>(pub Arc<T>);
+                    impl<
+                        T: ChainIndex,
+                    > tonic::server::ServerStreamingService<super::FollowBlocksRequest>
+                    for FollowBlocksSvc<T> {
+                        type Response = super::FollowBlocksStep;
+                        type ResponseStream = T::FollowBlocksStream;
+                        type Future = BoxFuture<
+                            tonic::Response<Self::ResponseStream>,
+                            tonic::Status,
+                        >;
+                        fn call(
+                            &mut self,
+                            request: tonic::Request<super::FollowBlocksRequest>,
+                        ) -> Self::Future {
+                            let inner = Arc::clone(&self.0);
+                            let fut = async move {
+                                <T as ChainIndex>::follow_blocks(&inner, request).await
+                            };
+                            Box::pin(fut)
+                        }
+                    }
+                    let accept_compression_encodings = self.accept_compression_encodings;
+                    let send_compression_encodings = self.send_compression_encodings;
+                    let max_decoding_message_size = self.max_decoding_message_size;
+                    let max_encoding_message_size = self.max_encoding_message_size;
+                    let inner = self.inner.clone();
+                    let fut = async move {
+                        let method = FollowBlocksSvc(inner);
                         let codec = tonic_prost::ProstCodec::default();
                         let mut grpc = tonic::server::Grpc::new(codec)
                             .apply_compression_config(

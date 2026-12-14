@@ -969,15 +969,14 @@ mod tests {
     ) -> Result<(), Box<dyn Error>> {
         use zinder_proto::v1::wallet::transparent_unspent_outputs_chunk::Body;
         let header = stream.next().await.ok_or("missing stream header")??;
-        assert_eq!(
-            header.body,
-            Some(Body::Header(
-                crate::data_coverage::served_chain_view_for_test(
-                    &fixture.pair,
-                    fixture.pair.chain_epoch(),
-                )
-            ))
+        let mut expected_view = crate::data_coverage::served_chain_view_for_test(
+            &fixture.pair,
+            fixture.pair.chain_epoch(),
         );
+        expected_view.freshness = Some(zinder_proto::wire::chain_freshness_message(
+            &zinder_core::ChainFreshness::unknown(),
+        ));
+        assert_eq!(header.body, Some(Body::Header(expected_view)));
         Ok(())
     }
 

@@ -198,6 +198,32 @@ pub trait WalletQueryApi: Send + Sync + 'static {
             .map(|chain_epoch| chain_epoch.id)
     }
 
+    /// Returns the authenticator of opaque tokens the store serving now
+    /// issues, or `None` when this query issues none.
+    ///
+    /// A follow checkpoint carries a tag from it, so only the store that
+    /// issued the checkpoint accepts it.
+    fn stream_token_authenticator(&self) -> Option<zinder_store::StreamTokenAuthenticator> {
+        None
+    }
+
+    /// Reads a block the writer displaced in a reorg by its hash, as the
+    /// archive stood at `at_epoch_id`, or `Ok(None)` when the store had not
+    /// displaced it or no longer archives it.
+    ///
+    /// The default refuses with [`QueryError::EndpointCapabilityUnavailable`]
+    /// for `chain.follow.blocks_v1`.
+    async fn displaced_block_by_hash(
+        &self,
+        block_hash: zinder_core::BlockHash,
+        at_epoch_id: Option<ChainEpochId>,
+    ) -> Result<Option<zinder_core::DisplacedBlock>, QueryError> {
+        let _ = (block_hash, at_epoch_id);
+        Err(QueryError::EndpointCapabilityUnavailable {
+            capability: zinder_proto::capabilities::CHAIN_FOLLOW_BLOCKS_V1,
+        })
+    }
+
     /// Returns the immutable structural capability set derived when this query
     /// was composed and admitted.
     fn native_endpoint_capabilities(&self) -> &NativeWalletEndpointCapabilities;
@@ -846,6 +872,8 @@ fn query_error_class(error: Option<&QueryError>) -> &'static str {
         Some(QueryError::UnsupportedShieldedProtocol { .. }) => "unsupported_shielded_protocol",
         Some(QueryError::ChainEventCursorInvalid { .. }) => "chain_event_cursor_invalid",
         Some(QueryError::ChainEventCursorExpired { .. }) => "chain_event_cursor_expired",
+        Some(QueryError::FollowCheckpointInvalid { .. }) => "follow_checkpoint_invalid",
+        Some(QueryError::ResnapshotRequired { .. }) => "resnapshot_required",
         Some(QueryError::TransparentHistoryCursorInvalid { .. }) => {
             "transparent_history_cursor_invalid"
         }
@@ -1345,6 +1373,22 @@ pub enum QueryError {
         reason: &'static str,
     },
 
+    /// Follow checkpoint failed validation: it is malformed, names another
+    /// family, or another store or network issued it.
+    #[error("follow checkpoint is invalid: {reason}")]
+    FollowCheckpointInvalid {
+        /// Checkpoint validation failure reason.
+        reason: &'static str,
+    },
+
+    /// A follow stream cannot reach a block the caller's state still holds,
+    /// so the caller must rebuild its state from a fresh snapshot.
+    #[error("follow stream needs a fresh snapshot: {reason}")]
+    ResnapshotRequired {
+        /// Why no trusted resume point exists.
+        reason: &'static str,
+    },
+
     /// Chain-event cursor points before retained event history.
     #[error(
         "chain-event cursor expired: event sequence {event_sequence}, oldest retained {oldest_retained_sequence}"
@@ -1477,10 +1521,10 @@ pub enum QueryError {
         max_concurrent_replays: NonZeroU32,
     },
 
-    /// The adapter already serves its limit of open native
-    /// `CompactBlocksInRange` streams.
+    /// The adapter already serves its limit of open native compact-block
+    /// streams: `CompactBlocksInRange` calls and `FollowBlocks` passes.
     #[error(
-        "this server already serves {max_streams} CompactBlocksInRange streams; retry after a short delay"
+        "this server already serves {max_streams} compact-block streams; retry after a short delay"
     )]
     CompactBlockStreamLimitReached {
         /// Most streams the adapter serves at once.
@@ -1697,6 +1741,8 @@ impl zinder_proto::BoundaryError for QueryError {
                 ErrorReason::EndpointCapabilityUnavailable
             }
             Self::ChainEventCursorExpired { .. } => ErrorReason::ChainEventCursorExpired,
+            Self::FollowCheckpointInvalid { .. } => ErrorReason::FollowCheckpointInvalid,
+            Self::ResnapshotRequired { .. } => ErrorReason::ResnapshotRequired,
             Self::ChainEpochPinUnavailable { .. }
             | Self::VisibleTipPinUnavailable { .. }
             | Self::CompactRangeEpochUnavailable { .. } => ErrorReason::ChainEpochPinUnavailable,
@@ -1827,6 +1873,8 @@ mod error_reason_tests {
             QueryError::TransparentHistoryCursorInvalid { reason: "probe" },
             QueryError::InvalidAddress { reason: "probe" },
             QueryError::ChainEventCursorInvalid { reason: "probe" },
+            QueryError::FollowCheckpointInvalid { reason: "probe" },
+            QueryError::ResnapshotRequired { reason: "probe" },
             QueryError::ChainEventCursorExpired {
                 event_sequence: 1,
                 oldest_retained_sequence: 2,

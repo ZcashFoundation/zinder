@@ -212,6 +212,7 @@ fn typed_chain_index_covers_every_advertised_wallet_capability() {
     assert_wallet_chain_index_methods_compile::<RemoteChainIndex>();
     assert_chain_snapshot_methods_compile::<RemoteChainIndex>();
     assert_owned_chain_snapshot_methods_compile::<RemoteChainIndex>();
+    let _ = RemoteChainIndex::follow_blocks;
 
     let coverage_rows = [
         (CHAIN_READ_STANDARD_FEE_V1, "ChainIndex::standard_fee"),
@@ -316,6 +317,7 @@ fn typed_chain_index_covers_every_advertised_wallet_capability() {
             "ChainIndex::broadcast_transaction",
         ),
         (CHAIN_EVENTS_CHAIN_V1, "ChainIndex::chain_events"),
+        (CHAIN_FOLLOW_BLOCKS_V1, "RemoteChainIndex::follow_blocks"),
         (
             WALLET_EVENTS_TRANSPARENT_ADDRESS_CHAIN_V1,
             "ChainIndex::chain_events_with_filter",
