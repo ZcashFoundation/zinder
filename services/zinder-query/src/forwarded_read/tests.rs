@@ -1747,3 +1747,25 @@ async fn a_finished_prefetch_keeps_its_claim_until_it_is_consumed() -> Result<()
     );
     Ok(())
 }
+
+#[test]
+fn a_claim_released_while_the_cache_state_is_locked_does_not_deadlock() -> Result<()> {
+    let bytes = Arc::new(transaction_bytes::TransactionBytes::new(1024));
+    let id = TransactionId::from_bytes([0x35; 32]);
+    let claim = bytes
+        .claim_prefetch(id)
+        .ok_or_else(|| eyre!("an unknown id must be claimable"))?;
+    let (released, release_seen) = std::sync::mpsc::channel();
+    let holder = Arc::clone(&bytes);
+    // Dropping the last handle of a running fetch under the state lock drops
+    // the claim it owns there; the release must not need that lock.
+    let _thread = std::thread::spawn(move || {
+        holder.with_state_locked(|| drop(claim));
+        let _ = released.send(());
+    });
+    release_seen
+        .recv_timeout(Duration::from_secs(5))
+        .map_err(|_| eyre!("releasing a claim under the state lock deadlocked"))?;
+    assert!(bytes.claim_prefetch(id).is_some());
+    Ok(())
+}
