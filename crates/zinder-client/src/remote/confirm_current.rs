@@ -24,6 +24,9 @@ struct ServedBlock {
     chain_epoch: ChainEpoch,
     freshness: ChainFreshness,
     block: BlockId,
+    /// When the read was sent. The server measured the attestation's age
+    /// later, so a deadline counted from here never outlasts it.
+    sent_at: Instant,
 }
 
 impl RemoteChainIndex {
@@ -63,7 +66,18 @@ impl RemoteChainIndex {
                         served_tip,
                     }));
                 }
-                return Err(IndexerError::NotFound { resource });
+                // The server reached the candidate's height between the two
+                // reads, so read the block once more.
+                match self
+                    .served_block_at(&admitted, candidate_tip.height, None)
+                    .await
+                {
+                    Ok(served) => served,
+                    Err(IndexerError::NotFound { .. }) => {
+                        return Err(IndexerError::NotFound { resource });
+                    }
+                    Err(error) => return Err(error),
+                }
             }
             Err(error) => return Err(error),
         };
@@ -108,10 +122,15 @@ impl RemoteChainIndex {
         if !covers_candidate {
             return withheld(WithholdReason::Unconfirmed { confirmed });
         }
+        // A slow second read can outlast the attestation.
+        let valid_until = served.sent_at + remaining;
+        if Instant::now() >= valid_until {
+            return withheld(WithholdReason::StaleWriter { freshness });
+        }
         Ok(TipConfirmation::Current(CurrentTip::new(
             candidate_tip,
             freshness,
-            Instant::now() + remaining,
+            valid_until,
         )))
     }
 
@@ -123,8 +142,10 @@ impl RemoteChainIndex {
         block: BlockId,
         chain_epoch: ChainEpoch,
     ) -> Result<bool, IndexerError> {
-        if block.height > chain_epoch.visible_tip_height {
-            return Ok(false);
+        match block.height.cmp(&chain_epoch.visible_tip_height) {
+            Ordering::Greater => return Ok(false),
+            Ordering::Equal => return Ok(block.hash == chain_epoch.visible_tip_hash),
+            Ordering::Less => {}
         }
         match self
             .served_block_at(admitted, block.height, Some(chain_epoch.pin()))
@@ -145,6 +166,7 @@ impl RemoteChainIndex {
         at_epoch: Option<ChainEpochPin>,
     ) -> Result<ServedBlock, IndexerError> {
         let selector = BlockSelector::Height(height);
+        let sent_at = Instant::now();
         let (_slot, response) = self
             .read_rpc_on_admitted(
                 admitted,
@@ -173,6 +195,7 @@ impl RemoteChainIndex {
             chain_epoch,
             freshness,
             block,
+            sent_at,
         })
     }
 }

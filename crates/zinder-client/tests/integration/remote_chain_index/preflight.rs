@@ -162,5 +162,18 @@ async fn a_replacement_channel_that_lost_a_required_capability_fails_preflight_a
         .err()
         .ok_or_else(|| eyre!("a replacement channel skipped preflight"))?;
     assert_incompatible(&refusal, &[Capability::StandardFee], None);
+
+    // So does a call that needs no capability at all.
+    let refusal = index
+        .current_epoch()
+        .await
+        .err()
+        .ok_or_else(|| eyre!("an unpinned read skipped preflight"))?;
+    assert_incompatible(&refusal, &[Capability::StandardFee], None);
+
+    // The refusal is not cached: once the server advertises the capability
+    // again, the next call admits the channel and succeeds.
+    advertise_standard_fee.store(true, Ordering::SeqCst);
+    assert_eq!(index.standard_fee().await?.fee_zat(), 1_000);
     Ok(())
 }

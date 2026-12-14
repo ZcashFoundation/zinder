@@ -291,12 +291,12 @@ pub enum IndexerError {
 
     /// The server lacks what this client requires: capabilities it does not
     /// advertise, a native contract revision older than
-    /// [`crate::MIN_SUPPORTED_CONTRACT_REVISION`], or both.
+    /// `MIN_SUPPORTED_CONTRACT_REVISION`, or both.
     ///
-    /// A client that
-    /// [preflights its requirements](crate::RemoteChainIndex::connect_and_preflight)
-    /// reports this for every channel it opens, so a server that loses a
-    /// capability fails the next call on a new channel too.
+    /// A remote handle that preflights its requirements, through
+    /// `RemoteChainIndex::connect_and_preflight`, reports this for every
+    /// channel it opens, so a server that loses a capability fails the next
+    /// call on a new channel too.
     #[error("{}", incompatible_server_message(missing_capabilities, *unsupported_contract_revision))]
     IncompatibleServer {
         /// Every required capability the server does not advertise.
